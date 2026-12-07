@@ -183,7 +183,8 @@ struct Globals {
     sunrise: [f32; 4],
     clouds: [f32; 4],
     projection: Mat4,
-    /// x: sun/moon alpha (rain), y: fog mode (0 linear, 1 water, 2 lava, 3 Nether linear).
+    /// x: sun/moon alpha (rain), y: fog mode (0 linear, 1 water, 2 lava, 3 Nether linear),
+    /// z: precipitation strength (cloud greying), w: unscaled view distance (cloud fade).
     effects: [f32; 4],
 }
 #[derive(Clone, Copy)]
@@ -536,7 +537,12 @@ impl BtaRenderer {
             f.partial_tick,
             f.gamma,
             self.config.colorized_lightmap,
+            self.extra.sky_darkness,
         );
+        let sky_darkness = self
+            .extra
+            .sky_darkness
+            .unwrap_or_else(|| f.season.sky_darkness(f.partial_tick));
 
         let dist = self.config.view_distance;
         let camera_light = |p: Vec3| {
@@ -572,7 +578,7 @@ impl BtaRenderer {
             &self.extra,
             nether_fog_rgb,
             camera_light(eye),
-            f.season.sky_darkness(f.partial_tick),
+            sky_darkness,
             rd,
             f.underwater || in_lava,
             caller_supplied,
@@ -599,9 +605,7 @@ impl BtaRenderer {
                 .map_or(0x3f76e4, |m| m.sample(temperature.unwrap_or(0.5), 0.5));
             let light = sky::brightness_ramp({
                 let l = camera_light(eye);
-                (l >> 4)
-                    .saturating_sub(f.season.sky_darkness(f.partial_tick))
-                    .max(l & 15)
+                (l >> 4).saturating_sub(sky_darkness).max(l & 15)
             });
             [16, 8, 0].map(|s| f32::from((water >> s) as u8) / 255. * 0.5 * light.max(0.2))
         } else {
@@ -648,7 +652,12 @@ impl BtaRenderer {
                 u32::from(g.format().is_srgb()),
                 0,
             ],
-            effects: [plan.celestial_alpha, fog_mode, 0., 0.],
+            effects: [
+                plan.celestial_alpha,
+                fog_mode,
+                self.extra.weather.precipitation.clamp(0., 1.),
+                dist,
+            ],
         };
         q.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         self.sprites.clear();

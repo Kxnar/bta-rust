@@ -20,7 +20,6 @@ pub mod screens;
 pub mod sheets;
 
 use crate::config::{GameConfig, OPTIONS_RENDER_DISTANCE, PrismWorldSummary, WorldSummary};
-use crate::tiles::TileHost;
 use bta_assets::PreparedAssets;
 use bta_render::{UiDrawList, UiSprite};
 use bta_world::{BlockPos, ItemStack, Sim, WorldType};
@@ -622,6 +621,11 @@ pub struct GuiState {
     pub guide: screens::GuideState,
     pub ach_view: screens::AchievementView,
     pub achievements: achievements::Achievements,
+    /// Player score shown on the pause screen (`PlayerLocal.getScore`).
+    pub score: i32,
+    /// Save's `HotbarOffset` (0, 9, 18 or 27): the Sim rotates the inventory so the
+    /// active hotbar page is slots 0..9; container panels show the unrotated order.
+    pub hotbar_offset: usize,
     pub sign: Option<screens::SignEdit>,
     /// Keybind waiting for a key on the Controls screen.
     pub rebinding: Option<&'static str>,
@@ -666,6 +670,8 @@ impl Default for GuiState {
             guide: screens::GuideState::default(),
             ach_view: screens::AchievementView::default(),
             achievements: achievements::Achievements::default(),
+            score: 0,
+            hotbar_offset: 0,
             sign: None,
             rebinding: None,
             slot_drag: None,
@@ -693,8 +699,6 @@ pub struct GuiContext<'a> {
     pub info: &'a SystemInfo,
     pub debug: Option<&'a DebugInfo>,
     pub preparing: bool,
-    /// Client tile entities (machines, signs).
-    pub tiles: Option<&'a dyn TileHost>,
 }
 
 /// Seed text: integers are used as-is, anything else hashes like Java's `String.hashCode`.
@@ -1384,7 +1388,7 @@ impl GuiState {
                 Some(Screen::Create) => self.create(&mut ui, ctx, &mut actions),
                 Some(Screen::AssetPacks) => self.asset_packs(&mut ui, ctx, &mut actions),
                 Some(Screen::Options) => self.options(&mut ui, ctx, &mut actions),
-                Some(Screen::Pause) => self.pause(&mut ui, &mut actions),
+                Some(Screen::Pause) => self.pause(&mut ui, ctx, &mut actions),
                 Some(Screen::Inventory) => self.container(&mut ui, ctx, &mut actions),
                 Some(Screen::Chat) => self.chat(&mut ui, ctx, &mut actions),
                 Some(Screen::Guidebook) => self.guidebook(&mut ui, ctx, &mut actions),
@@ -1980,34 +1984,57 @@ impl GuiState {
         }
     }
 
-    /// `ScreenGameMenu` over the live world.
-    fn pause(&mut self, ui: &mut Ui<'_>, out: &mut Vec<Action>) {
+    /// `ScreenPause` over the live world: title, yellow score, the BTA 8.0.1 button
+    /// grid (`y0 = -16` offsets from `height / 4`) and the bug-report button.
+    fn pause(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>, out: &mut Vec<Action>) {
         let (lw, lh) = (ui.lw, ui.lh);
         let cx = (lw / 2.0).floor();
-        let q = (lh / 4.0).floor();
+        let q = (lh / 4.0).floor() - 16.0;
         ui.world_scrim();
-        ui.centered(cx, 40.0, "Game menu", WHITE);
-        if ui.button([cx - 100.0, q + 8.0, 200.0, 20.0], "Back to Game", true) {
+        ui.centered(cx, 40.0, "Game Menu", WHITE);
+        let score = format!("Score: \u{a7}e{}", self.score);
+        ui.centered(cx, 56.0, &score, [0xFE, 0xFE, 0xFE, 0xFF]);
+        if ui.button([cx - 100.0, q + 24.0, 200.0, 20.0], "Back to game", true) {
             out.push(Action::Resume);
         }
-        if ui.button([cx - 100.0, q + 32.0, 200.0, 20.0], "Save World", true) {
-            out.push(Action::SaveWorld);
-        }
-        if ui.button([cx - 100.0, q + 56.0, 98.0, 20.0], "Achievements", true) {
+        if ui.button([cx - 100.0, q + 48.0, 98.0, 20.0], "Achievements", true) {
             self.push(Screen::Achievements);
         }
-        if ui.button([cx + 2.0, q + 56.0, 98.0, 20.0], "Guidebook", true) {
-            self.push(Screen::Guidebook);
+        if ui.button([cx + 2.0, q + 48.0, 98.0, 20.0], "Statistics", true) {
+            self.push(Screen::Achievements);
         }
-        if ui.button([cx - 100.0, q + 80.0, 200.0, 20.0], "Options...", true) {
+        if ui.button([cx - 100.0, q + 96.0, 98.0, 20.0], "Options...", true) {
             self.push(Screen::Options);
         }
+        if ui.button([cx + 2.0, q + 96.0, 98.0, 20.0], "Photo Mode...", true) {
+            // No photo-mode camera yet: the closest view is the HUD-less world.
+            self.hud_hidden = true;
+            out.push(Action::Resume);
+        }
         if ui.button(
-            [cx - 100.0, q + 104.0, 200.0, 20.0],
-            "Save and Quit to Title",
+            [cx - 100.0, q + 120.0, 200.0, 20.0],
+            "Save and quit to title",
             true,
         ) {
             out.push(Action::SaveQuit);
+        }
+        // `button_support` replaces the stone body; it opens the bug tracker in Java.
+        let support = [cx - 124.0, q + 120.0, 20.0, 20.0];
+        let tex = if ui.hovered(support) {
+            "gui/sprites/misc/button_support_highlighted.png"
+        } else {
+            "gui/sprites/misc/button_support.png"
+        };
+        match sheets::pixel_sprite(ctx.assets, tex) {
+            Some(sprite) => {
+                ui.pixel_sprite(&sprite, support[0], support[1], 1.0);
+                if ui.clicked(support) {
+                    ui.clicks += 1;
+                }
+            }
+            None => {
+                ui.button(support, "?", true);
+            }
         }
     }
 

@@ -312,6 +312,31 @@ pub(crate) fn build(
             );
         }
     }
+    // EntityRendererSnowball: the projectile's item icon, turned to face the camera.
+    let eye = frame.camera_pos.as_vec3();
+    for e in &extra.entities {
+        let ExtraEntity::Projectile { item: id, scale } = e.kind else {
+            continue;
+        };
+        let p = e.position.as_vec3();
+        let to_cam = eye - p;
+        let yaw = to_cam.x.atan2(to_cam.z).to_degrees();
+        let basis =
+            Mat4::from_translation(p) * ry(yaw) * Mat4::from_scale(Vec3::splat(0.5 * scale));
+        item(
+            cache,
+            out,
+            assets,
+            atlas,
+            Some(id),
+            atlas.item_layers.get(&id).copied().unwrap_or(0),
+            0,
+            basis,
+            sample_light(p),
+            false,
+            [255; 4],
+        );
+    }
     let mut flashes = Vec::new();
     block_entities(cache, out, &mut flashes, extra, frame, assets, sample_light);
     paintings(out, extra, atlas, sample_light);
@@ -499,7 +524,9 @@ fn shadows(
             ExtraEntity::Spider => 1.,
             ExtraEntity::Squid { .. } | ExtraEntity::Ghast { .. } => 0.,
             ExtraEntity::Boat | ExtraEntity::Minecart => 0.5,
-            ExtraEntity::Arrow { .. } | ExtraEntity::Painting { .. } => 0.,
+            ExtraEntity::Arrow { .. }
+            | ExtraEntity::Painting { .. }
+            | ExtraEntity::Projectile { .. } => 0.,
             ExtraEntity::FireflyCluster { .. } => 0.,
             _ => 0.5,
         };

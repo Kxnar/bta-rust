@@ -66,6 +66,13 @@ fn appearance(p: &Particle, assets: &PreparedAssets) -> (u32, [[f32; 2]; 4], u32
         ),
         ParticleKind::Note => (misc::NOTE, full, misc_flags, c),
         ParticleKind::Firefly => (misc::FIREFLY, full, glow, c),
+        // One flake cell of the snow sheet.
+        ParticleKind::Snowflake => (
+            misc::SNOW,
+            [[0., 0.25], [0.25, 0.25], [0.25, 0.], [0., 0.]],
+            misc_flags,
+            c,
+        ),
     }
 }
 

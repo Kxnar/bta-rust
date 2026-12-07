@@ -4,10 +4,11 @@
 //! drops, double-click gathering and the creative palette/trash slots.
 //!
 //! The GUI only reads a [`MenuState`] while drawing and emits [`MenuOp`]s; the app
-//! applies them with [`apply`] against the live [`Sim`] and the [`TileHost`].
+//! applies them with [`apply`] against the live [`Sim`], whose native tile entities
+//! (chests, furnaces, blast furnaces, trommels, dispensers) are authoritative.
 
 use crate::gui::recipes::{Category, RecipeBook, fuel_ticks};
-use crate::tiles::{MachineKind, TileHost};
+use crate::tiles::{self, MachineKind};
 use bta_world::{BlockPos, ItemStack, Sim, containers::Container, entities::EntityKind};
 use glam::DVec3;
 
@@ -149,7 +150,6 @@ pub fn armor_index(sim: &Sim, id: u16) -> Option<usize> {
 struct Menu<'a> {
     st: &'a mut MenuState,
     sim: &'a mut Sim,
-    tiles: &'a mut dyn TileHost,
     book: &'a RecipeBook,
     events: Vec<MenuEvent>,
 }
@@ -191,7 +191,7 @@ impl Menu<'_> {
                 let MenuKind::Machine(p, _) = self.st.kind else {
                     return None;
                 };
-                self.tiles.machine(p)?.slots.get(i).copied().flatten()
+                tiles::machine(self.sim, p)?.slots.get(i).copied().flatten()
             }
             SlotRef::Palette(s) => Some(s),
             SlotRef::Trash => None,
@@ -238,11 +238,8 @@ impl Menu<'_> {
                 }
             }
             SlotRef::Machine(i) => {
-                if let MenuKind::Machine(p, _) = self.st.kind
-                    && let Some(m) = self.tiles.machine_mut(p)
-                    && let Some(s) = m.slots.get_mut(i)
-                {
-                    *s = v;
+                if let MenuKind::Machine(p, _) = self.st.kind {
+                    tiles::set_machine_slot(self.sim, p, i, v);
                 }
             }
             SlotRef::CraftOut | SlotRef::Palette(_) | SlotRef::Trash => {}
@@ -279,8 +276,18 @@ impl Menu<'_> {
     fn take_output(&mut self, slot: SlotRef) -> Option<ItemStack> {
         match slot {
             SlotRef::CraftOut => {
-                let (idx, _) = self.st.matched?;
-                let out = self.book.craft(idx, &mut self.st.craft)?;
+                let (idx, expected) = self.st.matched?;
+                // Authoritative crafting: `Sim::craft_3x3` consumes the grid and records
+                // the crafted-item stats and achievements in the world save. The client
+                // recipe book is the fallback for recipes the simulation does not match.
+                let mut grid = self.st.craft;
+                let out = match self.sim.craft_3x3(&mut grid) {
+                    Some(out) if same(out, expected) && out.count == expected.count => {
+                        self.st.craft = grid;
+                        out
+                    }
+                    _ => self.book.craft(idx, &mut self.st.craft)?,
+                };
                 self.st.refresh(self.book);
                 self.events.push(MenuEvent::Crafted(out));
                 Some(out)
@@ -716,18 +723,11 @@ pub fn drop_stack(sim: &mut Sim, stack: ItemStack) {
 }
 
 /// Apply one GUI gesture.
-pub fn apply(
-    st: &mut MenuState,
-    op: MenuOp,
-    sim: &mut Sim,
-    tiles: &mut dyn TileHost,
-    book: &RecipeBook,
-) -> Vec<MenuEvent> {
+pub fn apply(st: &mut MenuState, op: MenuOp, sim: &mut Sim, book: &RecipeBook) -> Vec<MenuEvent> {
     st.refresh(book);
     let mut m = Menu {
         st,
         sim,
-        tiles,
         book,
         events: vec![],
     };
@@ -780,7 +780,6 @@ pub fn close(st: &mut MenuState, sim: &mut Sim) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tiles::ClientTiles;
     use bta_world::{World, WorldType};
 
     fn sim() -> Sim {
@@ -791,7 +790,6 @@ mod tests {
 
     fn click(st: &mut MenuState, s: &mut Sim, slot: SlotRef, button: Button, shift: bool) {
         let book = RecipeBook::build(&s.registry);
-        let mut tiles = ClientTiles::default();
         apply(
             st,
             MenuOp::Click {
@@ -800,7 +798,6 @@ mod tests {
                 shift,
             },
             s,
-            &mut tiles,
             &book,
         );
     }
@@ -835,7 +832,6 @@ mod tests {
     fn distribute_gather_and_close() {
         let mut s = sim();
         let book = RecipeBook::build(&s.registry);
-        let mut tiles = ClientTiles::default();
         let mut st = MenuState {
             cursor: Some(ItemStack::new(3, 9)),
             ..Default::default()
@@ -848,20 +844,13 @@ mod tests {
                 right: false,
             },
             &mut s,
-            &mut tiles,
             &book,
         );
         assert_eq!(st.cursor, None);
         assert_eq!(s.inventory.slots[9], Some(ItemStack::new(3, 3)));
         assert_eq!(st.craft[0], Some(ItemStack::new(3, 3)));
         st.cursor = Some(ItemStack::new(3, 1));
-        apply(
-            &mut st,
-            MenuOp::Gather(SlotRef::Inv(9)),
-            &mut s,
-            &mut tiles,
-            &book,
-        );
+        apply(&mut st, MenuOp::Gather(SlotRef::Inv(9)), &mut s, &book);
         assert_eq!(st.cursor, Some(ItemStack::new(3, 10)));
         st.craft[4] = Some(ItemStack::new(8, 2));
         close(&mut st, &mut s);

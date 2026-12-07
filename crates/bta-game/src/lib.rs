@@ -3,6 +3,7 @@
 //! Rendering: [`app`] dispatches to the windowed client ([`live`], [`gui`]) or the
 //! headless Vulkan runner ([`headless`]); [`streaming`] loads chunks off-thread.
 
+pub mod actors;
 pub mod app;
 pub mod bench;
 pub mod camera;

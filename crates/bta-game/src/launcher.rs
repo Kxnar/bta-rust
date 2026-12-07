@@ -217,6 +217,9 @@ pub fn play_options(
         hud: false,
         f3: false,
         screenshot_dir: None,
+        dimension: None,
+        weather: None,
+        screen: None,
     }
 }
 

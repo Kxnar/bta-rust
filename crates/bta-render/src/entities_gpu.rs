@@ -958,6 +958,7 @@ impl Models {
             ExtraEntity::FireflyCluster { .. }
             | ExtraEntity::FallingBlock { .. }
             | ExtraEntity::PrimedTnt { .. }
+            | ExtraEntity::Projectile { .. }
             | ExtraEntity::Painting { .. } => {}
         }
     }
@@ -1102,12 +1103,19 @@ impl Models {
         let default_player = PlayerModel::default();
         for spec in previews {
             let p = extra.preview_player.as_ref().unwrap_or(&default_player);
-            // GuiInventory.drawPlayerModel: yaw follows atan(mouse / 40).
-            let body_yaw = (spec.mouse[0] / 40.).atan() * 20.;
+            // ScreenInventory.drawPlayerModel: the whole model tilts by
+            // `-atan(f6 / 40) * 20` about X, the body yaws by `atan(f5 / 40) * 20` and
+            // the head by twice that (Java's radians-times-20 read as degrees). This
+            // frame's yaw and head-pitch axes run opposite to GL's, so those signs are
+            // flipped (checked against the BtaVisualOracle `flat_inventory` capture).
+            let yaw = -(spec.mouse[0] / 40.).atan() * 20.;
+            let pitch = (spec.mouse[1] / 40.).atan() * 20.;
+            let body_yaw = yaw;
+            let tilt = -pitch;
             let model = PlayerModel {
                 body_yaw,
-                head_yaw: (spec.mouse[0] / 40.).atan() * 40.,
-                head_pitch: -(spec.mouse[1] / 40.).atan() * 20.,
+                head_yaw: 2. * yaw,
+                head_pitch: pitch,
                 limb_swing: 0.,
                 limb_swing_amount: 0.,
                 swing_progress: 0.,
@@ -1115,6 +1123,7 @@ impl Models {
             };
             let root = Mat4::from_translation(Vec3::new(spec.feet[0], spec.feet[1], 0.))
                 * Mat4::from_scale(Vec3::new(spec.scale, -spec.scale, spec.scale))
+                * Mat4::from_rotation_x(tilt.to_radians())
                 * Mat4::from_rotation_y(-body_yaw.to_radians())
                 * Mat4::from_scale(Vec3::splat(1. / 16.));
             self.player(geo, &model, root, 0xf0, FLAG_SCREEN | 4, Group::Preview);

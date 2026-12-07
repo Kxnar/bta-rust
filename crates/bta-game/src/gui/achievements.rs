@@ -4,7 +4,7 @@
 
 use bta_core::registry::{AchievementDef, RegistryBundle};
 use bta_world::ItemStack;
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -67,6 +67,8 @@ pub struct Achievements {
     unlocked: BTreeSet<String>,
     toasts: VecDeque<(String, Instant)>,
     path: Option<PathBuf>,
+    /// The simulation's statistics (`Sim::stats`: blocks mined, items crafted, kills...).
+    pub stats: BTreeMap<String, i64>,
 }
 
 pub fn default_path() -> PathBuf {
@@ -83,7 +85,41 @@ impl Achievements {
             unlocked,
             toasts: VecDeque::new(),
             path: Some(path),
+            stats: BTreeMap::new(),
         }
+    }
+
+    /// Mirror the simulation's authoritative unlocks. `ids` are the achievement ids
+    /// `Sim::unlocked_achievements` / `Sim::drain_achievement_toasts` report; they map
+    /// onto registry keys and unlock regardless of parents (the world already decided).
+    /// With `toast`, newly mirrored ones slide in. Returns the newly unlocked keys.
+    pub fn sync_from_sim<'a>(
+        &mut self,
+        reg: &RegistryBundle,
+        ids: impl IntoIterator<Item = &'a str>,
+        toast: bool,
+    ) -> Vec<String> {
+        let mut out = vec![];
+        for id in ids {
+            let Some(a) = reg.achievements.iter().find(|a| a.id == id || a.key == id) else {
+                continue;
+            };
+            if self.unlocked.insert(a.key.clone()) {
+                if toast {
+                    self.toasts.push_back((a.key.clone(), Instant::now()));
+                }
+                out.push(a.key.clone());
+            }
+        }
+        if !out.is_empty() {
+            self.save();
+        }
+        out
+    }
+
+    /// A statistic mirrored from the simulation (0 when never counted).
+    pub fn stat(&self, key: &str) -> i64 {
+        self.stats.get(key).copied().unwrap_or(0)
     }
 
     fn save(&self) {
@@ -250,6 +286,20 @@ mod tests {
         assert_eq!(back.count(), 2);
         let _ = std::fs::remove_file(path);
         assert!(toast_slide(TOAST_SECONDS / 2.0) < 1e-6);
+        // Simulation unlocks mirror in by id, ignoring parents.
+        let mut reg2 = reg.clone();
+        reg2.achievements[1].id = "minecraft:mine_wood".into();
+        let mut b = Achievements::default();
+        assert_eq!(
+            b.sync_from_sim(&reg2, ["minecraft:mine_wood"], true),
+            vec!["achievement/mine_wood".to_string()]
+        );
+        assert!(b.is_unlocked("achievement/mine_wood"));
+        assert!(b.current_toast().is_some());
+        assert!(
+            b.sync_from_sim(&reg2, ["minecraft:mine_wood"], true)
+                .is_empty()
+        );
         assert!((toast_slide(0.0) - 1.0).abs() < 1e-6);
     }
 }

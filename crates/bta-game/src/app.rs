@@ -125,6 +125,23 @@ pub struct PlayOptions {
     pub f3: bool,
     /// Directory for scenario checkpoint screenshots.
     pub screenshot_dir: Option<PathBuf>,
+    /// Play in this dimension (0 overworld, 1 Nether), travelling there on open.
+    pub dimension: Option<i32>,
+    /// `WeatherManager.overrideWeather(weather, 24000, 1.0)` on open.
+    pub weather: Option<bta_world::Weather>,
+    /// Screen opened over the world in headless captures.
+    pub screen: Option<StartScreen>,
+}
+
+/// A GUI screen a headless capture opens over the world (`BtaVisualOracle` `screen`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum StartScreen {
+    /// `ScreenPause` (Game Menu).
+    Pause,
+    /// `ScreenInventory` with the 3D player preview and 2x2 crafting.
+    Inventory,
+    /// `ScreenInventoryCreative`.
+    Creative,
 }
 
 impl PlayOptions {
@@ -187,15 +204,78 @@ fn open_world_impl(
             (w, Some(temp), root)
         }
     };
-    let sim = match assets {
+    let mut sim = match assets {
         Some(a) => Sim::with_registry(world, Arc::new(a.registry.clone()))?,
         None => Sim::new(world)?,
     };
+    apply_world_overrides(&mut sim, opts)?;
     Ok(OpenedWorld {
         sim,
         temp,
         save_root,
     })
+}
+
+/// Apply `--dimension` and `--weather` to a freshly opened world.
+///
+/// `--dimension 1` travels through the save's linked Nether (`Minecraft.usePortal`
+/// in `BtaVisualOracle`), arriving at the camera position when one is given and at
+/// the scaled player position otherwise. The weather override then applies to the
+/// dimension the player ends up in.
+/// Saved player fields the client shows but the Sim does not model.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SavedPlayerInfo {
+    /// `Score`, shown on `ScreenPause` (`PlayerLocal.getScore`).
+    pub score: i32,
+    /// `HotbarOffset` rounded to a page (0, 9, 18 or 27), as the Sim applies it.
+    pub hotbar_offset: usize,
+}
+
+/// Read [`SavedPlayerInfo`] from a save (`players/<LastPlayerUUID>.dat`, else the
+/// `level.dat` `Player` compound). Defaults when unreadable.
+pub fn saved_player_info(root: &std::path::Path) -> SavedPlayerInfo {
+    let Ok(level) = bta_core::level::LevelData::from_world_dir(root) else {
+        return SavedPlayerInfo::default();
+    };
+    let file = level
+        .last_player_uuid
+        .as_deref()
+        .filter(|u| u.len() == 36 && u.bytes().all(|c| c == b'-' || c.is_ascii_hexdigit()))
+        .and_then(|u| {
+            bta_core::nbt::read_gzip_file(root.join("players").join(format!("{u}.dat"))).ok()
+        })
+        .map(|(_, t)| t);
+    let Some(tag) = file.or_else(|| level.player.map(bta_core::nbt::NbtTag::Compound)) else {
+        return SavedPlayerInfo::default();
+    };
+    SavedPlayerInfo {
+        score: tag.get_int("Score").unwrap_or(0),
+        hotbar_offset: (tag.get_int("HotbarOffset").unwrap_or(0).clamp(0, 27) / 9 * 9) as usize,
+    }
+}
+
+pub fn apply_world_overrides(sim: &mut Sim, opts: &PlayOptions) -> Result<()> {
+    if let Some(dim) = opts.dimension
+        && dim != sim.dimension
+    {
+        let position = match opts.camera {
+            Some(c) => DVec3::from(c.pos),
+            None => {
+                bta_world::portal::destination(sim.dimension, sim.player.position)
+                    .context("no portal link from this dimension")?
+                    .position
+            }
+        };
+        sim.travel_to(bta_world::portal::PortalDestination {
+            dimension: dim,
+            position,
+        })
+        .with_context(|| format!("travelling to dimension {dim}"))?;
+    }
+    if let Some(w) = opts.weather {
+        sim.weather_manager.override_weather(w, 24000, 1.0);
+    }
+    Ok(())
 }
 
 /// True once `bta-render` is wired in.
@@ -266,20 +346,20 @@ pub fn frame_details(
     }
 }
 
-/// [`frame_details`] for a frame that also hands the renderer `extra`: the sky colour
-/// is pre-compensated so rain desaturates it once (see [`crate::effects::compensate_sky`]).
+/// [`frame_details`] for a frame that also hands the renderer `extra`.
+///
+/// `Sim::atmosphere` already applies BTA's single `Weather.modifySkyColor`
+/// desaturation, and `bta-render` skips its own precipitation desaturation whenever
+/// the caller supplies the atmosphere (`caller_supplied` in `sky::finalize`), so the
+/// sky colour is passed through unchanged: rain/snow skies are desaturated exactly once.
 pub fn frame_details_for<'a>(
     sim: &'a Sim,
     render_distance: u32,
     partial_tick: f32,
     show_hand: bool,
-    extra: &bta_render::RenderExtraState,
+    _extra: &bta_render::RenderExtraState,
 ) -> FrameDetails<'a> {
-    let mut d = frame_details(sim, render_distance, partial_tick, show_hand);
-    if let Some(a) = &mut d.atmosphere {
-        a.sky_color = crate::effects::compensate_sky(a.sky_color, extra.weather.precipitation);
-    }
-    d
+    frame_details(sim, render_distance, partial_tick, show_hand)
 }
 
 /// Unit look vector for yaw/pitch in degrees (BTA convention: yaw 0 faces +Z).
@@ -467,6 +547,46 @@ impl FrameWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn saved_player_info_reads_player_file_then_level_dat() {
+        use bta_core::nbt::{NbtTag, write_gzip_file};
+        let compound = |pairs: Vec<(&str, NbtTag)>| {
+            NbtTag::Compound(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+        };
+        let dir = TempDir::new("saved-player").unwrap();
+        let root = dir.path();
+        assert_eq!(saved_player_info(root), SavedPlayerInfo::default());
+
+        let embedded = compound(vec![
+            ("Score", NbtTag::Int(7)),
+            ("HotbarOffset", NbtTag::Int(20)),
+        ]);
+        let level = compound(vec![("Data", compound(vec![("Player", embedded)]))]);
+        write_gzip_file(root.join("level.dat"), "", &level).unwrap();
+        let info = saved_player_info(root);
+        assert_eq!((info.score, info.hotbar_offset), (7, 18));
+
+        let uuid = "ed0f6908-5beb-4eb2-aa18-ae2afbc984d5";
+        let level = compound(vec![(
+            "Data",
+            compound(vec![("LastPlayerUUID", NbtTag::String(uuid.into()))]),
+        )]);
+        write_gzip_file(root.join("level.dat"), "", &level).unwrap();
+        std::fs::create_dir_all(root.join("players")).unwrap();
+        let player = compound(vec![
+            ("Score", NbtTag::Int(120)),
+            ("HotbarOffset", NbtTag::Int(9)),
+        ]);
+        write_gzip_file(
+            root.join("players").join(format!("{uuid}.dat")),
+            "",
+            &player,
+        )
+        .unwrap();
+        let info = saved_player_info(root);
+        assert_eq!((info.score, info.hotbar_offset), (120, 9));
+    }
 
     #[test]
     fn parse_camera_and_resolution() {

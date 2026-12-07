@@ -70,6 +70,8 @@ pub enum ParticleKind {
     Crit,
     Note,
     Firefly,
+    /// A falling snowflake: one flake cell of `environment/snow.png`.
+    Snowflake,
 }
 
 /// A camera-facing particle. `age` is the life fraction 0..=1.
@@ -177,7 +179,8 @@ impl Default for PlayerModel {
     }
 }
 
-/// Mobs and objects that `bta_world` does not model yet.
+/// Mobs, vehicles and objects beyond the passive/hostile mobs `FrameDetails` carries
+/// (filled from `bta_world::Sim::extended_entities`).
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExtraEntity {
     /// `size` is 1, 2 or 4; `squish` is `MobSlime.squishAmount`.
@@ -223,6 +226,12 @@ pub enum ExtraEntity {
     FallingBlock {
         block: u16,
         meta: u8,
+    },
+    /// A thrown or fired item (snowball, egg, pebble, fireball, cannonball): drawn like
+    /// `EntityRendererSnowball`, the item's icon facing the camera at `scale`.
+    Projectile {
+        item: u16,
+        scale: f32,
     },
     /// Remaining fuse ticks (BTA flashes white every 5 ticks).
     PrimedTnt {
@@ -281,4 +290,8 @@ pub struct RenderExtraState {
     pub animation_tick: Option<u64>,
     /// Draw ground shadow blobs (`misc/shadow.png`) under entities.
     pub entity_shadows: bool,
+    /// `World.skylightSubtracted` (`Sim::sky_darkness`): the night darkening plus
+    /// `Weather.lightSubtracted` (rain 3, snow 1, storm 5). `None` derives it from
+    /// the season clock alone (clear weather).
+    pub sky_darkness: Option<u8>,
 }
