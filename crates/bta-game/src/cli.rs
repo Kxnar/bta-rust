@@ -1,0 +1,616 @@
+//! Command-line interface for the `bta-rust` binary.
+
+use crate::{
+    app::{self, Camera, RenderBenchOptions, Resolution},
+    bench::{self, SimBenchOptions},
+    config::{GameConfig, RENDER_DISTANCE_RANGE, WorldManager},
+    desktop::DesktopInstall,
+    launcher::{self, Launcher, LauncherPaths},
+    probe::{self, ProbeCommand},
+    scenario::{self, Scenario, ScenarioWorld},
+};
+use anyhow::{Context, Result, bail, ensure};
+use bta_prepare::PrepareOptions;
+use bta_world::WorldType;
+use clap::{Args, Parser, Subcommand, ValueEnum};
+use std::{path::PathBuf, process::ExitCode};
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "bta-rust",
+    version,
+    about = "Native Rust client for Better than Adventure! 8.0.1",
+    propagate_version = true
+)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Extract and prepare BTA 8.0.1 assets into the cache.
+    Prepare(PrepareArgs),
+    /// Play a world (live window or headless), or replay a scripted scenario.
+    Play(PlayArgs),
+    /// Standalone launcher: worlds, Prism imports and asset preparation.
+    Launcher(LauncherArgs),
+    /// Benchmarks: GPU (needs bta-render) or `--sim-only` generation and tick latency.
+    Bench(BenchArgs),
+    /// Differential parity probes for tools/parity/run_parity.py (JSON on stdout).
+    Probe {
+        #[command(subcommand)]
+        command: ProbeCommand,
+    },
+    /// Install a desktop menu entry and a ~/.local/bin/bta-rust symlink.
+    InstallDesktop(InstallDesktopArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct PrepareArgs {
+    /// BTA 8.0.1 client `.jar`, `.mmc.zip`, or Prism instance directory.
+    #[arg(long)]
+    pub source: Option<PathBuf>,
+    /// Rebuild even if a valid cache exists.
+    #[arg(long)]
+    pub force: bool,
+    /// Cache root (default `$XDG_CACHE_HOME/bta-rust/v8.0.1`).
+    #[arg(long)]
+    pub cache: Option<PathBuf>,
+}
+
+/// World types accepted on the command line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum WorldTypeArg {
+    Flat,
+    Overworld,
+    Extended,
+}
+
+impl From<WorldTypeArg> for WorldType {
+    fn from(v: WorldTypeArg) -> Self {
+        match v {
+            WorldTypeArg::Flat => WorldType::Flat,
+            WorldTypeArg::Overworld => WorldType::OverworldDefault,
+            WorldTypeArg::Extended => WorldType::OverworldExtended,
+        }
+    }
+}
+
+fn render_distance(s: &str) -> Result<u32, String> {
+    let v: u32 = s.parse().map_err(|e| format!("{e}"))?;
+    if RENDER_DISTANCE_RANGE.contains(&v) {
+        Ok(v)
+    } else {
+        Err(format!(
+            "must be in {}..={}",
+            RENDER_DISTANCE_RANGE.start(),
+            RENDER_DISTANCE_RANGE.end()
+        ))
+    }
+}
+
+#[derive(Debug, Args)]
+pub struct PlayArgs {
+    /// Save directory, native world directory name, or level name.
+    #[arg(long)]
+    pub world: Option<String>,
+    /// Seed for a generated world (or overrides a scenario's generated seed).
+    #[arg(long, allow_hyphen_values = true)]
+    pub seed: Option<i64>,
+    #[arg(long, value_enum)]
+    pub world_type: Option<WorldTypeArg>,
+    /// Chunk render distance (4..=32); defaults to the config value.
+    #[arg(long, value_parser = render_distance)]
+    pub render_distance: Option<u32>,
+    #[arg(long)]
+    pub vsync: bool,
+    /// Force a software (CPU) GPU adapter.
+    #[arg(long)]
+    pub software: bool,
+    #[arg(long, default_value = "1280x720")]
+    pub resolution: Resolution,
+    /// Render offscreen without a window.
+    #[arg(long)]
+    pub headless: bool,
+    /// Camera override `x,y,z,yaw,pitch`.
+    #[arg(long, allow_hyphen_values = true)]
+    pub camera: Option<Camera>,
+    /// Write a PNG of the final frame (requires the renderer).
+    #[arg(long)]
+    pub screenshot: Option<PathBuf>,
+    /// Frames (render) or ticks (simulation-only) to run before exiting.
+    #[arg(long)]
+    pub frames: Option<u32>,
+    /// JSON scenario to replay. Without --screenshot it runs as a pure simulation.
+    #[arg(long)]
+    pub scenario: Option<PathBuf>,
+    /// Write the scenario report as JSON.
+    #[arg(long, requires = "scenario")]
+    pub report: Option<PathBuf>,
+    /// Use the built-in fallback registry even if prepared assets exist.
+    #[arg(long)]
+    pub fallback_registry: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct LauncherArgs {
+    /// List native and Prism worlds and exit.
+    #[arg(long)]
+    pub list_worlds: bool,
+    /// Import a Prism world (`instance/world`) into native saves.
+    #[arg(long, value_name = "INSTANCE/WORLD", requires = "as_name")]
+    pub import_prism: Option<String>,
+    /// Native name for --import-prism.
+    #[arg(long = "as", value_name = "NAME", requires = "import_prism")]
+    pub as_name: Option<String>,
+    /// Prepare assets with the configured BTA source.
+    #[arg(long)]
+    pub prepare: bool,
+    /// With --prepare: rebuild the cache.
+    #[arg(long, requires = "prepare")]
+    pub force: bool,
+    /// Create a new native world with this directory name.
+    #[arg(long, value_name = "NAME")]
+    pub create: Option<String>,
+    #[arg(long, allow_hyphen_values = true, requires = "create")]
+    pub seed: Option<i64>,
+    #[arg(long, value_enum, requires = "create")]
+    pub world_type: Option<WorldTypeArg>,
+    /// Delete a native world (permanent).
+    #[arg(long, value_name = "NAME")]
+    pub delete: Option<String>,
+    /// Remember a BTA source (`.jar`, `.mmc.zip`, or instance dir) in the config.
+    #[arg(long, value_name = "PATH")]
+    pub set_source: Option<PathBuf>,
+    /// Prism Launcher data directory (default `$XDG_DATA_HOME/PrismLauncher`).
+    #[arg(long, value_name = "DIR")]
+    pub prism_root: Option<PathBuf>,
+    /// Print status as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Args)]
+pub struct BenchArgs {
+    #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
+    pub seed: i64,
+    #[arg(long, value_enum, default_value = "overworld")]
+    pub world_type: WorldTypeArg,
+    #[arg(long, default_value_t = 8)]
+    pub render_distance: u32,
+    /// Frames (GPU) or ticks (`--sim-only`).
+    #[arg(long, default_value_t = 600)]
+    pub frames: u32,
+    #[arg(long, default_value = "1280x720")]
+    pub resolution: Resolution,
+    #[arg(long)]
+    pub flythrough: bool,
+    /// Benchmark chunk generation and simulation ticks only (no GPU).
+    #[arg(long)]
+    pub sim_only: bool,
+    /// Write results as JSON.
+    #[arg(long)]
+    pub output: Option<PathBuf>,
+}
+
+#[derive(Debug, Args)]
+pub struct InstallDesktopArgs {
+    /// Binary to launch (default: this executable).
+    #[arg(long)]
+    pub bin: Option<PathBuf>,
+    /// Print what would be written without changing anything.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Override the applications directory.
+    #[arg(long)]
+    pub applications_dir: Option<PathBuf>,
+    /// Override the directory for the `bta-rust` symlink.
+    #[arg(long)]
+    pub bin_dir: Option<PathBuf>,
+    /// Skip the symlink and point the entry at the binary directly.
+    #[arg(long)]
+    pub no_symlink: bool,
+}
+
+pub fn run(cli: Cli) -> Result<ExitCode> {
+    match cli.command {
+        Command::Prepare(a) => prepare(a),
+        Command::Play(a) => play(a),
+        Command::Launcher(a) => launcher(a),
+        Command::Bench(a) => bench(a),
+        Command::Probe { command } => {
+            probe::run(&command)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::InstallDesktop(a) => install_desktop(a),
+    }
+}
+
+fn prepare(a: PrepareArgs) -> Result<ExitCode> {
+    let config = GameConfig::load()?;
+    let outcome = bta_prepare::prepare(&PrepareOptions {
+        source: a.source.or(config.selected_bta_source),
+        cache_root: a.cache,
+        force: a.force,
+        ..Default::default()
+    })?;
+    println!("{}", launcher::format_prepare(&outcome));
+    Ok(ExitCode::SUCCESS)
+}
+
+fn write_json(path: &std::path::Path, value: &impl serde::Serialize) -> Result<()> {
+    let mut bytes = serde_json::to_vec_pretty(value)?;
+    bytes.push(b'\n');
+    crate::config::write_atomic(path, &bytes)
+}
+
+fn play(a: PlayArgs) -> Result<ExitCode> {
+    let config = GameConfig::load()?;
+    let world_path = a
+        .world
+        .as_deref()
+        .map(|w| WorldManager::open_default().resolve(w))
+        .transpose()?;
+    let kind: WorldType = a.world_type.map_or(WorldType::OverworldDefault, Into::into);
+    let mut opts = launcher::play_options(&config, world_path.clone(), (kind, a.seed.unwrap_or(0)));
+    opts.render_distance = a.render_distance.unwrap_or(opts.render_distance);
+    opts.vsync |= a.vsync;
+    opts.force_software |= a.software;
+    opts.resolution = a.resolution;
+    opts.headless = a.headless;
+    opts.camera = a.camera;
+    opts.screenshot = a.screenshot.clone();
+    opts.frames = a.frames;
+
+    let load_assets = || -> Result<Option<bta_assets::PreparedAssets>> {
+        if a.fallback_registry {
+            return Ok(None);
+        }
+        launcher::load_assets_if_prepared(&bta_assets::paths::version_root())
+    };
+
+    if let Some(path) = &a.scenario {
+        let mut s = Scenario::load(path)?;
+        apply_world_overrides(&mut s, &a, world_path)?;
+        scenario::validate(&s)?;
+        if a.screenshot.is_some() {
+            // Screenshot steps need GPU frames, so this goes through the renderer entry
+            // point, which will drive `run_scenario` with a rendering screenshot hook.
+            let assets = load_assets()?.context("rendered scenarios need prepared assets")?;
+            let world = app::open_world(&opts, Some(&assets))?;
+            app::run(&opts, &assets, world)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        let assets = load_assets()?;
+        let report = scenario::run_scenario(&s, assets.as_ref(), &mut scenario::no_renderer)?;
+        println!("{}", scenario::format_report(&report));
+        if let Some(out) = &a.report {
+            write_json(out, &report)?;
+        }
+        return Ok(if report.passed {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::FAILURE
+        });
+    }
+
+    if opts.headless && opts.screenshot.is_none() {
+        // Simulation-only headless session: tick the world and report its state.
+        let ticks = opts.frames.unwrap_or(200);
+        let mut s = Scenario {
+            name: "headless".into(),
+            world: opts.scenario_world(),
+            initial_player: opts.camera.map(|c| scenario::InitialPlayer {
+                pos: c.pos,
+                yaw: c.yaw,
+                pitch: c.pitch,
+                creative: true,
+                flying: true,
+            }),
+            steps: vec![scenario::ScenarioStep::Tick {
+                count: ticks,
+                input: Default::default(),
+            }],
+        };
+        s.steps.push(scenario::ScenarioStep::Screenshot {
+            name: "final".into(),
+            path: String::new(),
+        });
+        let assets = load_assets()?;
+        let report = scenario::run_scenario(&s, assets.as_ref(), &mut scenario::no_renderer)?;
+        println!("{}", scenario::format_report(&report));
+        return Ok(ExitCode::SUCCESS);
+    }
+
+    let assets = load_assets()?.context(
+        "no prepared BTA 8.0.1 assets; run `bta-rust prepare` (or `bta-rust launcher --prepare`)",
+    )?;
+    let world = app::open_world(&opts, Some(&assets))?;
+    app::run(&opts, &assets, world)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+/// `--world`, `--seed` and `--world-type` override the scenario's world source.
+fn apply_world_overrides(
+    s: &mut Scenario,
+    a: &PlayArgs,
+    world_path: Option<PathBuf>,
+) -> Result<()> {
+    if let Some(path) = world_path {
+        ensure!(
+            a.seed.is_none() && a.world_type.is_none(),
+            "--world cannot be combined with --seed or --world-type"
+        );
+        s.world = ScenarioWorld::CopySave { path };
+        return Ok(());
+    }
+    if a.seed.is_none() && a.world_type.is_none() {
+        return Ok(());
+    }
+    let (kind, seed) = match &s.world {
+        ScenarioWorld::Flat { seed } => (WorldType::Flat, *seed),
+        ScenarioWorld::Overworld { seed } => (WorldType::OverworldDefault, *seed),
+        ScenarioWorld::Extended { seed } => (WorldType::OverworldExtended, *seed),
+        ScenarioWorld::CopySave { .. } => {
+            bail!("--seed/--world-type cannot override a copy_save scenario")
+        }
+    };
+    s.world = ScenarioWorld::generated(
+        a.world_type.map_or(kind, Into::into),
+        a.seed.unwrap_or(seed),
+    );
+    Ok(())
+}
+
+fn launcher(a: LauncherArgs) -> Result<ExitCode> {
+    let mut paths = LauncherPaths::default();
+    if let Some(root) = &a.prism_root {
+        paths.prism_root = Some(root.clone());
+    }
+    let mut l = Launcher::open(paths)?;
+    let mut acted = false;
+    if let Some(src) = &a.set_source {
+        ensure!(src.exists(), "{} does not exist", src.display());
+        l.config.selected_bta_source = Some(src.canonicalize()?);
+        l.save_config()?;
+        println!("BTA source set to {}", src.display());
+        acted = true;
+    }
+    if a.prepare {
+        let outcome = l.prepare(a.force)?;
+        println!("{}", launcher::format_prepare(&outcome));
+        acted = true;
+    }
+    if let (Some(reference), Some(name)) = (&a.import_prism, &a.as_name) {
+        let w = l.import_prism(reference, name)?;
+        println!(
+            "imported {reference:?} as {:?} (seed {}, {}) into {}",
+            w.dir_name,
+            w.seed,
+            w.world_type,
+            w.path.display()
+        );
+        acted = true;
+    }
+    if let Some(name) = &a.create {
+        let kind = a.world_type.map_or(WorldType::OverworldDefault, Into::into);
+        let seed = a.seed.unwrap_or_else(random_seed);
+        let w = l.create_world(name, seed, kind)?;
+        println!(
+            "created {:?} (seed {}, {}) at {}",
+            w.dir_name,
+            w.seed,
+            w.world_type,
+            w.path.display()
+        );
+        acted = true;
+    }
+    if let Some(name) = &a.delete {
+        l.delete_world(name)?;
+        println!("deleted {name:?}");
+        acted = true;
+    }
+    if a.list_worlds || !acted {
+        let status = l.status()?;
+        if a.json {
+            println!("{}", serde_json::to_string_pretty(&status)?);
+        } else {
+            print!("{}", launcher::format_status(&status, a.list_worlds));
+            if !a.list_worlds && !app::RENDERER_AVAILABLE {
+                println!(
+                    "\nThe graphical launcher arrives with bta-render. Replay a scenario with \
+                     `bta-rust play --scenario scenarios/flat_build_and_reopen.json`."
+                );
+            }
+        }
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn random_seed() -> i64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos() as u64;
+    // SplitMix64 finalizer over the clock for a well-spread seed.
+    let mut z = nanos.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    (z ^ (z >> 31)) as i64
+}
+
+fn bench(a: BenchArgs) -> Result<ExitCode> {
+    let value = if a.sim_only {
+        let report = bench::run_sim_bench(&SimBenchOptions {
+            seed: a.seed,
+            world_type: a.world_type.into(),
+            render_distance: a.render_distance,
+            ticks: a.frames,
+            flythrough: a.flythrough,
+        })?;
+        eprintln!(
+            "{} chunks: single-thread gen {:.1} chunks/s, world load {:.1} chunks/s ({} threads); \
+             {} ticks: mean {:.3} ms, p99 {:.3} ms, max {:.3} ms ({:.1}% of 50 ms budget)",
+            report.chunks,
+            report.generate_single_thread_chunks_per_sec,
+            report.world_load_chunks_per_sec,
+            report.threads,
+            report.ticks,
+            report.tick_ms.mean,
+            report.tick_ms.p99,
+            report.tick_ms.max,
+            report.tick_budget_used * 100.0
+        );
+        serde_json::to_value(report)?
+    } else {
+        app::render_bench(&RenderBenchOptions {
+            seed: a.seed,
+            world_type: a.world_type.into(),
+            render_distance: a.render_distance,
+            frames: a.frames,
+            resolution: a.resolution,
+            flythrough: a.flythrough,
+        })?
+    };
+    match &a.output {
+        Some(path) => write_json(path, &value)?,
+        None => println!("{}", serde_json::to_string_pretty(&value)?),
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn install_desktop(a: InstallDesktopArgs) -> Result<ExitCode> {
+    let exec = match a.bin {
+        Some(p) => p
+            .canonicalize()
+            .with_context(|| format!("{} not found", p.display()))?,
+        None => std::env::current_exe()?.canonicalize()?,
+    };
+    let mut install = DesktopInstall::user_default(exec)?;
+    if let Some(d) = a.applications_dir {
+        install.applications_dir = d;
+    }
+    if let Some(d) = a.bin_dir {
+        install.bin_dir = Some(d);
+    }
+    if a.no_symlink {
+        install.bin_dir = None;
+    }
+    install.dry_run = a.dry_run;
+    let report = install.install()?;
+    let verb = if report.dry_run {
+        "would write"
+    } else {
+        "wrote"
+    };
+    println!("{verb} {}", report.desktop_file.display());
+    if let Some(link) = &report.symlink {
+        println!(
+            "{} {} -> {}",
+            if report.dry_run {
+                "would link"
+            } else {
+                "linked"
+            },
+            link.display(),
+            install.exec.display()
+        );
+    }
+    if report.dry_run {
+        print!("{}", report.contents);
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_is_consistent() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn probe_args_match_run_parity() {
+        // Exactly the argument vectors tools/parity/run_parity.py sends.
+        for args in [
+            vec!["probe", "rng", "-123456789", "16"],
+            vec!["probe", "rng", "9223372036854775807", "16"],
+            vec!["probe", "noise", "-123456789"],
+            vec!["probe", "chunk-gen", "overworld.extended", "0", "-1", "-1"],
+            vec!["probe", "lightmap", "4", "0.65", "0.25", "true"],
+            vec!["probe", "chunk-read", "/tmp/r.0.2.mcr", "11", "68"],
+        ] {
+            let cli = Cli::try_parse_from(std::iter::once("bta-rust").chain(args.iter().copied()))
+                .unwrap_or_else(|e| panic!("{args:?}: {e}"));
+            assert!(matches!(cli.command, Command::Probe { .. }));
+        }
+    }
+
+    #[test]
+    fn play_and_launcher_flags_parse() {
+        let cli = Cli::try_parse_from([
+            "bta-rust",
+            "play",
+            "--seed",
+            "-5",
+            "--world-type",
+            "extended",
+            "--render-distance",
+            "16",
+            "--camera",
+            "0,80,0,-90,10",
+            "--resolution",
+            "1920x1080",
+            "--headless",
+            "--frames",
+            "3",
+        ])
+        .unwrap();
+        let Command::Play(p) = cli.command else {
+            panic!()
+        };
+        assert_eq!(p.seed, Some(-5));
+        assert_eq!(p.world_type, Some(WorldTypeArg::Extended));
+        assert_eq!(p.camera.unwrap().yaw, -90.0);
+        assert!(Cli::try_parse_from(["bta-rust", "play", "--render-distance", "64"]).is_err());
+        assert!(
+            Cli::try_parse_from(["bta-rust", "launcher", "--import-prism", "a/b"]).is_err(),
+            "--import-prism requires --as"
+        );
+        Cli::try_parse_from(["bta-rust", "launcher", "--import-prism", "a/b", "--as", "c"])
+            .unwrap();
+        Cli::try_parse_from(["bta-rust", "bench", "--sim-only", "--frames", "10"]).unwrap();
+    }
+
+    #[test]
+    fn scenario_world_overrides() {
+        let parse = |args: &[&str]| {
+            let cli = Cli::try_parse_from(
+                ["bta-rust", "play", "--scenario", "x.json"]
+                    .iter()
+                    .chain(args),
+            )
+            .unwrap();
+            let Command::Play(p) = cli.command else {
+                panic!()
+            };
+            p
+        };
+        let mut s = Scenario {
+            name: "s".into(),
+            world: ScenarioWorld::Flat { seed: 1 },
+            initial_player: None,
+            steps: vec![],
+        };
+        apply_world_overrides(&mut s, &parse(&["--seed", "9"]), None).unwrap();
+        assert_eq!(s.world, ScenarioWorld::Flat { seed: 9 });
+        apply_world_overrides(&mut s, &parse(&["--world-type", "overworld"]), None).unwrap();
+        assert_eq!(s.world, ScenarioWorld::Overworld { seed: 9 });
+        apply_world_overrides(&mut s, &parse(&[]), Some("/w".into())).unwrap();
+        assert_eq!(s.world, ScenarioWorld::CopySave { path: "/w".into() });
+    }
+}

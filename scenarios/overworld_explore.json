@@ -1,0 +1,37 @@
+{
+  "name": "overworld_explore",
+  "world": { "kind": "overworld", "seed": 12345 },
+  "initial_player": { "pos": [0.5, 110.0, 0.5], "yaw": 45.0, "pitch": 10.0, "creative": true, "flying": true },
+  "steps": [
+    { "tick": { "count": 5 } },
+    { "assert": { "player_near": { "pos": [0.5, 110.0, 0.5], "tolerance": 0.01 } } },
+    { "assert": { "loaded_chunks_at_least": 9 } },
+    { "assert": { "block_at": { "pos": [0, 0, 0], "block_id": 260 } } },
+    { "assert": { "light_at": { "pos": [0, 200, 0], "min_sky": 15 } } },
+    { "screenshot": { "name": "spawn", "path": "target/scenarios/overworld_spawn.png" } },
+
+    { "tick": { "count": 200, "input": { "forward": 1.0, "sprint": true, "yaw": 45.0 } } },
+    { "assert": { "loaded_chunks_at_least": 60 } },
+    { "screenshot": { "name": "flight", "path": "target/scenarios/overworld_flight.png" } },
+
+    { "command": { "set_time": 6000 } },
+    { "command": { "teleport": [1000.5, 120.0, -1000.5] } },
+    { "tick": { "count": 10 } },
+    { "assert": { "player_near": { "pos": [1000.5, 120.0, -1000.5], "tolerance": 0.01 } } },
+    { "assert": { "block_at": { "pos": [1000, 0, -1001], "block_id": 260 } } },
+
+    { "command": "toggle_fly" },
+    { "tick": { "count": 200 } },
+    { "assert": { "loaded_chunks_at_least": 69 } },
+    { "screenshot": { "name": "landed", "path": "target/scenarios/overworld_landed.png" } },
+
+    { "command": { "pick_creative": 1 } },
+    { "tick": { "count": 1, "input": { "pitch": 90.0, "attack_held": true } } },
+    "save_and_reopen",
+    { "assert": { "loaded_chunks_at_least": 9 } },
+    { "assert": { "player_near": { "pos": [1000.5, 84.0, -1000.5], "tolerance": 0.05 } } },
+    { "assert": { "inventory_contains": { "item_id": 1, "min_count": 1 } } },
+    { "tick": { "count": 20, "input": { "forward": 1.0, "yaw": 180.0 } } },
+    { "screenshot": { "name": "walked", "path": "target/scenarios/overworld_walked.png" } }
+  ]
+}

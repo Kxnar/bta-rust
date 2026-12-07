@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "bta_game"
+path = "src/lib.rs"
+
 [[bin]]
 name = "bta-rust"
 path = "src/main.rs"
@@ -21,8 +25,10 @@ dirs.workspace = true
 glam.workspace = true
 parking_lot.workspace = true
 pollster.workspace = true
+rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 winit.workspace = true

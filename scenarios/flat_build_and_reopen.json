@@ -1,0 +1,44 @@
+{
+  "name": "flat_build_and_reopen",
+  "world": { "kind": "flat", "seed": 20261207 },
+  "initial_player": { "pos": [0.5, 7.0, 0.5], "yaw": 0.0, "pitch": 0.0, "creative": true },
+  "steps": [
+    { "tick": { "count": 5 } },
+    { "assert": { "player_near": { "pos": [0.5, 7.0, 0.5], "tolerance": 0.01 } } },
+    { "assert": { "block_at": { "pos": [0, 6, 0], "block_id": 200 } } },
+    { "assert": { "block_at": { "pos": [0, 0, 0], "block_id": 260 } } },
+    { "assert": { "light_at": { "pos": [0, 7, 0], "min_sky": 15 } } },
+    { "assert": { "loaded_chunks_at_least": 9 } },
+
+    { "tick": { "count": 20, "input": { "forward": 1.0 } } },
+    { "assert": { "player_near": { "pos": [0.5, 7.0, 4.558], "tolerance": 0.05 } } },
+    { "tick": { "count": 20, "input": { "forward": -1.0 } } },
+    { "command": { "teleport": [0.5, 7.0, 0.5] } },
+    { "tick": { "count": 2 } },
+    { "assert": { "player_near": { "pos": [0.5, 7.0, 0.5], "tolerance": 0.01 } } },
+
+    { "command": { "select_hotbar": 0 } },
+    { "command": { "pick_creative": 10 } },
+    { "assert": { "inventory_contains": { "item_id": 10, "min_count": 1 } } },
+    { "tick": { "count": 1, "input": { "yaw": 0.0, "pitch": 40.0, "use_pressed": true } } },
+    { "assert": { "block_at": { "pos": [0, 7, 2], "block_id": 10 } } },
+    { "screenshot": { "name": "placed_cobble", "path": "target/scenarios/flat_placed.png" } },
+
+    { "tick": { "count": 1, "input": { "pitch": 40.0, "attack_held": true } } },
+    { "assert": { "block_at": { "pos": [0, 7, 2], "block_id": 0 } } },
+
+    { "command": { "pick_creative": 50 } },
+    { "tick": { "count": 1, "input": { "pitch": 40.0, "use_pressed": true } } },
+    { "assert": { "block_at": { "pos": [0, 7, 2], "block_id": 50 } } },
+    { "command": { "teleport": [3.5, 7.0, -2.5] } },
+    { "tick": { "count": 3 } },
+
+    "save_and_reopen",
+    { "assert": { "block_at": { "pos": [0, 7, 2], "block_id": 50 } } },
+    { "assert": { "block_at": { "pos": [0, 6, 2], "block_id": 200 } } },
+    { "assert": { "player_near": { "pos": [3.5, 7.0, -2.5], "tolerance": 0.05 } } },
+    { "tick": { "count": 10 } },
+    { "assert": { "block_at": { "pos": [0, 7, 2], "block_id": 50 } } },
+    { "screenshot": { "name": "after_reopen", "path": "target/scenarios/flat_reopened.png" } }
+  ]
+}
