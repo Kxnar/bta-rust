@@ -643,29 +643,37 @@ fn live_swamp_tree_entropy_replay() {
     if !jar_present() {
         return;
     }
-    let java = live_oracle(&[["swamp", "12345", "-34", "34"].map(str::to_owned).to_vec()]);
-    let (blocks, entropy) = java.split_at(196608);
-    let (words, tail) = entropy.as_chunks::<8>();
-    assert!(tail.is_empty() && !words.is_empty());
-    let seeds = words
-        .iter()
-        .map(|&b| i64::from_be_bytes(b))
-        .collect::<Vec<_>>();
     let g = WorldGenerator::new(12345, WorldType::OverworldDefault);
-    let mut c = g.generate(-34, 34);
-    g.decorate_with_swamp_seeds(&mut c, &seeds);
-    for (i, &[lo, hi, meta]) in blocks.as_chunks::<3>().0.iter().enumerate() {
-        let (x, y, z) = (i & 15, i >> 8, i >> 4 & 15);
-        assert_eq!(
-            (
-                c.get_block(x, y, z),
-                c.sections[y / 16]
-                    .as_ref()
-                    .map_or(0, |s| s.get_meta(x, y % 16, z))
-            ),
-            (u16::from_le_bytes([lo, hi]), meta),
-            "swamp at ({x},{y},{z})"
+    let mut previous = Vec::new();
+    for capture in 0..2 {
+        let java = live_oracle(&[["swamp", "12345", "-34", "34"].map(str::to_owned).to_vec()]);
+        let (blocks, entropy) = java.split_at(196608);
+        let (words, tail) = entropy.as_chunks::<8>();
+        assert!(tail.is_empty() && !words.is_empty());
+        let seeds = words
+            .iter()
+            .map(|&b| i64::from_be_bytes(b))
+            .collect::<Vec<_>>();
+        assert_ne!(
+            seeds, previous,
+            "independent JVMs must supply distinct entropy streams"
         );
+        let mut c = g.generate(-34, 34);
+        g.decorate_with_swamp_seeds(&mut c, &seeds);
+        for (i, &[lo, hi, meta]) in blocks.as_chunks::<3>().0.iter().enumerate() {
+            let (x, y, z) = (i & 15, i >> 8, i >> 4 & 15);
+            assert_eq!(
+                (
+                    c.get_block(x, y, z),
+                    c.sections[y / 16]
+                        .as_ref()
+                        .map_or(0, |s| s.get_meta(x, y % 16, z))
+                ),
+                (u16::from_le_bytes([lo, hi]), meta),
+                "swamp capture {capture} at ({x},{y},{z})"
+            );
+        }
+        previous = seeds;
     }
 }
 
