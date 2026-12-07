@@ -51,6 +51,19 @@ fn live_prepare_and_warm_load() {
     );
     let default_load = PreparedAssets::load_default().expect("load_default");
     assert_eq!(default_load.cache_dir, first.cache_dir);
+    check_parity_assets(&default_load);
+    let mut best_default = f64::MAX;
+    for _ in 0..5 {
+        let t = Instant::now();
+        let a = PreparedAssets::load_default().expect("load_default");
+        best_default = best_default.min(t.elapsed().as_secs_f64() * 1e3);
+        drop(a);
+    }
+    eprintln!("WARM PreparedAssets::load_default best={best_default:.1}ms");
+    assert!(
+        best_default < 60.0,
+        "warm load_default {best_default:.1}ms exceeds the 60ms budget"
+    );
 
     // 1b. Fresh temp cache: full cold prepare.
     let tmp_root = std::env::temp_dir().join(format!("bta-rust-live-{}", std::process::id()));
@@ -95,6 +108,7 @@ fn live_prepare_and_warm_load() {
         assets = Some(a);
     }
     let assets = assets.unwrap();
+    check_parity_assets(&assets);
     eprintln!(
         "WARM PreparedAssets::load best={best:.1}ms (binaries {:.1}ms, side {:.1}ms, visuals {:.1}ms, on-demand atlas={})",
         assets.timings.binaries.as_secs_f64() * 1e3,
@@ -184,4 +198,129 @@ fn live_prepare_and_warm_load() {
     }
 
     let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+/// Font, GUI sprites, block masks, item hints, and entity models from the parity pass.
+fn check_parity_assets(assets: &PreparedAssets) {
+    eprintln!(
+        "ui assets loaded in {:.1}ms",
+        assets.timings.ui_assets.as_secs_f64() * 1e3
+    );
+    // Font.
+    let f = &assets.font;
+    let gi = f.glyph('i').expect("glyph i");
+    let gw = f.glyph('W').expect("glyph W");
+    let sp = f.glyph(' ').expect("glyph space");
+    eprintln!(
+        "font: pages={} sizes={}B i={gi:?} W.advance={} space.advance={}",
+        f.page_count,
+        f.glyph_sizes.len(),
+        gw.advance_px,
+        sp.advance_px
+    );
+    assert_eq!(f.glyph_sizes.len(), 3072);
+    assert_eq!(f.page_count, 12);
+    assert!(gi.advance_px < gw.advance_px);
+    assert_eq!(sp.advance_px, 4.0);
+    assert_eq!(gi.height_px, 8.0);
+    assert_eq!(gi.advance_px, gi.width_px + 1.0);
+    assert!(f.measure_width("Hello World", 1.0) > f.measure_width("Hi", 1.0));
+    assert_eq!(f.measure_width("§cHi", 2.0), f.measure_width("Hi", 1.0) * 2.0);
+
+    // GUI sprites.
+    let g = &assets.gui_sprites;
+    assert!(g.missing.is_empty(), "missing gui sprites: {:?}", g.missing);
+    let dims = |i: &bta_assets::RgbaImage| (i.width, i.height);
+    assert_eq!(dims(&g.mclogo), (274, 50));
+    assert_eq!(dims(&g.button), (200, 20));
+    assert_eq!(dims(&g.hotbar), (182, 22));
+    assert_eq!(dims(&g.crosshair), (15, 15));
+    assert_eq!(dims(&g.clouds), (256, 256));
+    assert_eq!(dims(&g.sun), (32, 32));
+    assert_eq!(dims(&g.moon), (32, 32));
+    assert_eq!(g.font_pages.len(), 12);
+    assert!(g.font_pages.iter().all(|p| dims(p) == (256, 256)));
+    assert!(g.scaling_of("button").is_some());
+    eprintln!(
+        "gui: mclogo {:?} button {:?} hotbar {:?} crosshair {:?} heart {:?} inventory {:?} tooltip_border {:?} title_backgrounds={}",
+        dims(&g.mclogo),
+        dims(&g.button),
+        dims(&g.hotbar),
+        dims(&g.crosshair),
+        dims(&g.heart_full),
+        dims(&g.container_inventory),
+        dims(&g.tooltip_border),
+        g.title_backgrounds.len()
+    );
+    assert!(g.title_backgrounds.len() >= 30);
+    let bg = g.load_title_background(0).expect("title background 0");
+    assert!(bg.width > 0 && bg.height > 0);
+
+    // Block masks.
+    let atlas = &assets.atlas;
+    assert_eq!(atlas.cmask_bytes.len(), atlas.layers as usize * 256);
+    assert_eq!(atlas.emiss_bytes.len(), atlas.layers as usize * 256);
+    assert!(
+        atlas.layer_names.iter().all(|n| !n.ends_with(".cmask") && !n.ends_with(".emiss")),
+        "mask PNGs must not be atlas layers"
+    );
+    let side = atlas.layer("minecraft:block/grass/side");
+    assert_ne!(side, 0);
+    let m = atlas.layer_cmask(side);
+    let top: u32 = m[..16].iter().map(|&v| v as u32).sum();
+    let bottom: u32 = m[15 * 16..].iter().map(|&v| v as u32).sum();
+    eprintln!(
+        "grass/side cmask rows: top sum={top} bottom sum={bottom}; cmask layers={} emissive layers={}",
+        atlas.layer_has_cmask.iter().filter(|&&b| b).count(),
+        atlas.layer_is_emissive.iter().filter(|&&b| b).count()
+    );
+    assert!(top > 0 && bottom == 0);
+    assert!(atlas.layer_cmask(atlas.layer("minecraft:block/stone")).iter().all(|&v| v == 255));
+    assert!(atlas.layer_is_emissive.iter().any(|&b| b));
+
+    // Item render hints.
+    let item = |name: &str| {
+        let ns = format!("minecraft:{name}");
+        assets
+            .registry
+            .items
+            .iter()
+            .find(|i| i.namespace_id == ns)
+            .unwrap_or_else(|| panic!("item {name} missing"))
+            .id
+    };
+    for name in [
+        "block/stone",
+        "block/planks_oak",
+        "block/grass",
+        "block/stairs_planks_oak",
+        "block/slab_planks_oak",
+    ] {
+        assert!(assets.item_is_render_3d(item(name)), "{name} must render 3D");
+    }
+    assert!(!assets.item_is_render_3d(item("block/torch_coal")), "coal torch must be 2D");
+    eprintln!(
+        "item hints: {} items, {} 3D, {} full-bright",
+        assets.item_hints.len(),
+        assets.item_hints.hints.values().filter(|h| h.render_3d).count(),
+        assets.item_hints.hints.values().filter(|h| h.full_bright).count()
+    );
+
+    // Entity models.
+    let geo = &assets.entity_geo;
+    assert!(geo.errors.is_empty(), "entity geo errors: {:?}", geo.errors);
+    for name in bta_assets::entity_geo::CORE_ENTITIES {
+        let m = geo.model(name).unwrap_or_else(|| panic!("entity model {name} missing"));
+        assert!(m.cube_count() > 0, "{name} has no cubes");
+    }
+    for (key, _) in bta_assets::entity_geo::ENTITY_TEXTURES {
+        assert!(geo.texture(key).is_some_and(|t| t.width > 0), "texture {key}");
+    }
+    eprintln!(
+        "entity geo: {} models; pig bones={} player cubes={} textures={}",
+        geo.models.len(),
+        geo.model("pig").unwrap().bones.len(),
+        geo.model("player").unwrap().cube_count(),
+        geo.textures.len()
+    );
 }

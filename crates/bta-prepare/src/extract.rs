@@ -6,15 +6,21 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{Context, Result, bail};
 
 /// JAR prefixes copied into the cache.
+///
+/// `textures/` covers block textures with their `.cmask.png`/`.emiss.png` siblings,
+/// `gui/**` (sprites, containers, `font/default/{font_XX.png,glyph_sizes.bin}`),
+/// `terrain/{sun,moon}.png`, `environment/clouds.png`, and `entity/**`; `models/`
+/// covers `models/entity/**.geo.json`.
 pub const EXTRACT_PREFIXES: &[&str] = &[
     "assets/minecraft/textures/",
     "assets/minecraft/models/",
     "assets/minecraft/lang/",
     "assets/minecraft/sounds/",
     "recipes/",
+    "bg/",
 ];
 /// Exact JAR entries copied into the cache.
-pub const EXTRACT_FILES: &[&str] = &["terrain.tiles", "items.tiles"];
+pub const EXTRACT_FILES: &[&str] = &["terrain.tiles", "items.tiles", "font.txt"];
 const MAX_ENTRY_BYTES: u64 = 64 << 20;
 
 #[derive(Debug, Clone, Default)]
@@ -23,6 +29,10 @@ pub struct ExtractStats {
     pub bytes: u64,
     pub textures: usize,
     pub models: usize,
+    /// `.cmask.png` + `.emiss.png` mask siblings.
+    pub masks: usize,
+    /// Title-screen background PNGs under `bg/`.
+    pub backgrounds: usize,
 }
 
 pub fn wanted(name: &str) -> bool {
@@ -103,6 +113,12 @@ pub fn extract_jar(jar: &Path, dest: &Path) -> Result<ExtractStats> {
         if name.starts_with("assets/minecraft/models/") && name.ends_with(".json") {
             stats.models += 1;
         }
+        if bta_assets::atlas::is_mask_png(&name) {
+            stats.masks += 1;
+        }
+        if name.starts_with("bg/") && name.ends_with(".png") {
+            stats.backgrounds += 1;
+        }
     }
     Ok(stats)
 }
@@ -169,6 +185,30 @@ mod tests {
         assert!(wanted("assets/minecraft/models/block/stone.json"));
         assert!(wanted("recipes/workbench.json"));
         assert!(wanted("terrain.tiles"));
+        for p in [
+            "font.txt",
+            "bg/backgrounds.json",
+            "bg/wildedit_1.png",
+            "assets/minecraft/textures/gui/font/default/glyph_sizes.bin",
+            "assets/minecraft/textures/gui/font/default/font_0B.png",
+            "assets/minecraft/textures/gui/title/mclogo.png",
+            "assets/minecraft/textures/gui/background.png",
+            "assets/minecraft/textures/gui/sprites/widgets/button/button.png",
+            "assets/minecraft/textures/gui/sprites/hud/heart/survival/full.png",
+            "assets/minecraft/textures/gui/container/furnace.png",
+            "assets/minecraft/textures/gui/sprites/tooltip/default/border.png",
+            "assets/minecraft/textures/terrain/sun.png",
+            "assets/minecraft/textures/terrain/moon.png",
+            "assets/minecraft/textures/environment/clouds.png",
+            "assets/minecraft/textures/entity/sheep/wool_overlay.png",
+            "assets/minecraft/models/entity/pig/pig.geo.json",
+            "assets/minecraft/textures/block/grass/side.cmask.png",
+            "assets/minecraft/textures/block/block_nethercoal.emiss.png",
+        ] {
+            assert!(wanted(p), "{p}");
+        }
+        assert!(!wanted("bg/"));
+        assert!(!wanted("holidays/xmas/assets/minecraft/textures/gui/title/mclogo.png"));
         assert!(!wanted("net/minecraft/client/Minecraft.class"));
         assert!(!wanted("assets/minecraft/textures/"));
         assert!(!wanted(
@@ -203,12 +243,26 @@ mod tests {
             z.write_all(b"cafebabe").unwrap();
             z.start_file("terrain.tiles", o).unwrap();
             z.write_all(b"size=32x32").unwrap();
+            z.start_file("assets/minecraft/textures/block/a.cmask.png", o)
+                .unwrap();
+            z.write_all(b"png").unwrap();
+            z.start_file("font.txt", o).unwrap();
+            z.write_all(b"# x\n abc\n").unwrap();
+            z.start_file("bg/backgrounds.json", o).unwrap();
+            z.write_all(br#"{"backgrounds": ["a"]}"#).unwrap();
+            z.start_file("bg/a.png", o).unwrap();
+            z.write_all(b"png").unwrap();
             z.finish().unwrap();
         }
         let out = dir.join("out");
         let s = extract_jar(&jar, &out).unwrap();
-        assert_eq!((s.files, s.textures, s.models), (3, 1, 1));
+        assert_eq!(
+            (s.files, s.textures, s.models, s.masks, s.backgrounds),
+            (7, 2, 1, 1, 1)
+        );
         assert!(out.join("terrain.tiles").is_file());
+        assert!(out.join("font.txt").is_file());
+        assert!(out.join("bg/backgrounds.json").is_file());
         assert!(!out.join("Foo.class").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -7,6 +7,8 @@
 // Usage: java -Djava.awt.headless=true -cp <bta.jar>:<build> BtaExporter <tempGameDir> <out.json>
 //
 // The output JSON matches `bta_core::registry::RegistryBundle` field-for-field.
+// A sidecar `item_render_hints.json` (item id -> {render_3d, full_bright, is_block}) is
+// written next to it from `ItemModelDispatcher`.
 
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
@@ -42,7 +44,9 @@ import net.minecraft.client.render.block.model.BlockModel;
 import net.minecraft.client.render.block.model.BlockModelDispatcher;
 import net.minecraft.client.render.block.model.generic.BlockModelGeneric;
 import net.minecraft.client.render.item.model.ItemModel;
+import net.minecraft.client.render.item.model.ItemModelBlock;
 import net.minecraft.client.render.item.model.ItemModelDispatcher;
+import net.minecraft.client.render.item.model.ItemModelStandard;
 import net.minecraft.client.render.texture.stitcher.IconCoordinate;
 import net.minecraft.client.render.texture.stitcher.TextureRegistry;
 import net.minecraft.client.render.window.GameWindow;
@@ -151,10 +155,12 @@ public final class BtaExporter {
 
         JsonArray items = new JsonArray();
         JsonArray itemBindings = new JsonArray();
+        JsonObject renderHints = new JsonObject();
         for (int id = 0; id <= Item.highestItemId && id < Item.itemsList.length; id++) {
             Item it = Item.itemsList[id];
             if (it == null) continue;
             exportItem(it, itemModels, items, itemBindings);
+            renderHints.add(Integer.toString(it.id), exportItemRenderHint(it, itemModels));
         }
         bundle.add("items", items);
         bundle.add("biomes", exportBiomes());
@@ -166,13 +172,10 @@ public final class BtaExporter {
         phase("rest", t0);
 
         Gson gson = new GsonBuilder().disableHtmlEscaping().serializeNulls().create();
-        File tmp = new File(outFile.getPath() + ".tmp");
-        try (Writer w = Files.newBufferedWriter(tmp.toPath(), StandardCharsets.UTF_8)) {
-            gson.toJson(bundle, w);
-        }
-        if (!tmp.renameTo(outFile)) {
-            Files.move(tmp.toPath(), outFile.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
-        }
+        // Sidecar first: the registry JSON appearing signals a finished export.
+        File parent = outFile.getAbsoluteFile().getParentFile();
+        writeJson(gson, renderHints, new File(parent, "item_render_hints.json"));
+        writeJson(gson, bundle, outFile);
         long ms = (System.nanoTime() - t0) / 1_000_000L;
         File warnFile = new File(outFile.getPath() + ".warnings.txt");
         Files.write(warnFile.toPath(), warnings, StandardCharsets.UTF_8);
@@ -452,6 +455,48 @@ public final class BtaExporter {
         bindings.add(b);
     }
 
+    /**
+     * Render hints straight from the dispatched {@link ItemModel}: an {@link ItemModelBlock}
+     * renders 3D iff its block model's {@code shouldItemRender3d()}; full-bright comes from
+     * {@code ItemModelStandard.itemfullBright}.
+     */
+    private static JsonObject exportItemRenderHint(Item it, ItemModelDispatcher models) {
+        JsonObject o = new JsonObject();
+        o.addProperty("namespace_id", str(it.namespaceID));
+        ItemStack stack = safe(() -> new ItemStack(it));
+        ItemModel m = stack == null ? null : safe(() -> models.getDispatch(stack));
+        boolean isBlock = m instanceof ItemModelBlock;
+        boolean render3d = false;
+        if (isBlock) {
+            Object bm = fieldValue(m, "blockModel");
+            if (bm instanceof BlockModel) {
+                render3d = safe(() -> ((BlockModel<?>) bm).shouldItemRender3d(), false);
+            } else {
+                warn("ItemModelBlock without blockModel for " + it.namespaceID);
+            }
+        }
+        boolean fullBright = false;
+        if (m instanceof ItemModelStandard) {
+            Object fb = fieldValue(m, "itemfullBright");
+            fullBright = fb instanceof Boolean && (Boolean) fb;
+        }
+        o.addProperty("model", m == null ? "none" : m.getClass().getSimpleName());
+        o.addProperty("render_3d", render3d);
+        o.addProperty("full_bright", fullBright);
+        o.addProperty("is_block", isBlock);
+        return o;
+    }
+
+    private static void writeJson(Gson gson, JsonElement value, File out) throws Exception {
+        File tmp = new File(out.getPath() + ".tmp");
+        try (Writer w = Files.newBufferedWriter(tmp.toPath(), StandardCharsets.UTF_8)) {
+            gson.toJson(value, w);
+        }
+        if (!tmp.renameTo(out)) {
+            Files.move(tmp.toPath(), out.toPath(), java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+        }
+    }
+
     // ------------------------------------------------------------------ biomes
 
     private static JsonArray exportBiomes() {
@@ -692,6 +737,22 @@ public final class BtaExporter {
         } catch (Throwable t) {
             return null;
         }
+    }
+
+    /** Reflectively read a (possibly private/inherited) field; null if absent. */
+    private static Object fieldValue(Object o, String name) {
+        for (Class<?> c = o.getClass(); c != null; c = c.getSuperclass()) {
+            try {
+                Field f = c.getDeclaredField(name);
+                f.setAccessible(true);
+                return f.get(o);
+            } catch (NoSuchFieldException e) {
+                // keep walking
+            } catch (Throwable t) {
+                return null;
+            }
+        }
+        return null;
     }
 
     private static int intField(Object o, String name) {

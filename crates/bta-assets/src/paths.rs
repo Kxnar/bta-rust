@@ -6,7 +6,10 @@
 //!   <sha256_prefix16>/
 //!     manifest.json  ready.stamp
 //!     registry.json  registry.bin  models.bin  atlas_blocks.bin
+//!     item_render_hints.json     -> ItemModelDispatcher 3D/full-bright hints (exporter sidecar)
 //!     assets/minecraft/{textures,models,lang,sounds}/...  recipes/  terrain.tiles  items.tiles
+//!     font.txt                   -> FontDefault character table
+//!     bg/backgrounds.json  bg/*.png  -> title-screen backgrounds
 //!     sounds/                    -> OGG files (JAR + symlinks into Prism resources)
 //! ```
 
@@ -23,10 +26,30 @@ pub const ATLAS_BIN: &str = "atlas_blocks.bin";
 pub const CURRENT_POINTER: &str = "current";
 pub const ASSETS_DIR: &str = "assets/minecraft";
 pub const SOUNDS_DIR: &str = "sounds";
+/// Exporter sidecar: item id -> `{render_3d, full_bright, is_block}`.
+pub const ITEM_HINTS_JSON: &str = "item_render_hints.json";
+/// `FontDefault` character table (root of the JAR).
+pub const FONT_TXT: &str = "font.txt";
+/// Title-screen background index (root of the JAR).
+pub const BACKGROUNDS_JSON: &str = "bg/backgrounds.json";
+pub const BACKGROUNDS_DIR: &str = "bg";
+
+/// Files (relative to the cache dir) that must exist for a cache to count as complete.
+pub const REQUIRED_FILES: &[&str] = &[
+    REGISTRY_BIN,
+    MODELS_BIN,
+    ATLAS_BIN,
+    ITEM_HINTS_JSON,
+    FONT_TXT,
+    BACKGROUNDS_JSON,
+];
 
 /// Version of the binary cache encodings in this crate (bumped whenever a `.bin`
 /// layout changes). Recorded in `ready.stamp` next to `PREPARED_SCHEMA_VERSION`.
-pub const CACHE_FORMAT_VERSION: u32 = 1;
+///
+/// * 2: `BlockTextureArray` gained `cmask_bytes`/`emiss_bytes` (mask PNGs are no longer
+///   layers); caches gained `font.txt`, `bg/`, and `item_render_hints.json`.
+pub const CACHE_FORMAT_VERSION: u32 = 2;
 
 /// Exact contents of a valid `ready.stamp`.
 pub fn ready_stamp_contents() -> String {
