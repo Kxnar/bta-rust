@@ -215,6 +215,61 @@ def default_shots(saves_dir: Path) -> list[dict]:
     return shots
 
 
+def extended_shots(saves_dir: Path) -> list[dict]:
+    """Additional BTA 8.0.1 parity shots covering Nether, Rain/Snow weather, and GUI screens."""
+    shots: list[dict] = []
+    if (saves_dir / "flat test").is_dir():
+        shots.append({
+            "name": "flat_pause",
+            "kind": "world",
+            "save": "flat test",
+            "camera": [0.5, 11.0, 0.5, 45.0, 18.0],
+            "time": 6000,
+            "hud": True,
+            "screen": "pause",
+        })
+        shots.append({
+            "name": "flat_inventory",
+            "kind": "world",
+            "save": "flat test",
+            "camera": [0.5, 11.0, 0.5, 45.0, 18.0],
+            "time": 6000,
+            "hud": True,
+            "screen": "inventory",
+        })
+    shots.append({
+        "name": "overworld_12345_rain",
+        "kind": "world",
+        "create_seed": 12345,
+        "world_type": "overworld",
+        "weather": "rain",
+        "camera": [104.0, 82.0, -597.0, 170.0, 15.0],
+        "time": 6000,
+        "hud": False,
+    })
+    shots.append({
+        "name": "overworld_12345_winter",
+        "kind": "world",
+        "create_seed": 12345,
+        "world_type": "winter",
+        "weather": "snow",
+        "camera": [0.5, 92.0, 0.5, 45.0, 18.0],
+        "time": 6000,
+        "hud": False,
+    })
+    shots.append({
+        "name": "nether_12345_day",
+        "kind": "world",
+        "create_seed": 12345,
+        "world_type": "overworld",
+        "dimension": 1,
+        "camera": [0.5, 112.0, 0.5, 45.0, 15.0],
+        "time": 6000,
+        "hud": False,
+    })
+    return shots
+
+
 def compute_metrics(java_img: Image.Image, rust_img: Image.Image) -> tuple[dict, Image.Image]:
     """Compute MAE, RMSE, PSNR, SSIM, and mean RGB bias; return (metrics, diff_heatmap)."""
     a = java_img.convert("RGB")
@@ -416,6 +471,12 @@ def run_rust_shot(rust_bin: Path, shot: dict, saves_dir: Path, width: int, heigh
         cmd += ["--time", str(shot["time"])]
     if shot.get("hud"):
         cmd += ["--hud"]
+    if shot.get("dimension") is not None:
+        cmd += ["--dimension", str(shot["dimension"])]
+    if shot.get("weather"):
+        cmd += ["--weather", str(shot["weather"])]
+    if shot.get("screen"):
+        cmd += ["--screen", str(shot["screen"])]
 
     proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=180)
     if proc.returncode != 0:
@@ -433,6 +494,7 @@ def main() -> int:
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("--render-distance", type=int, default=8)
     parser.add_argument("--shots-file", type=Path, help="Optional JSON file overriding the default shot list")
+    parser.add_argument("--extended", action="store_true", help="Include extended Nether, weather, and GUI shots")
     parser.add_argument("--only", nargs="+", help="Run only named shots")
     parser.add_argument("--java-only", action="store_true", help="Only capture Java BTA reference PNGs")
     parser.add_argument("--rust-only", action="store_true", help="Reuse existing Java reference PNGs and run Rust + diff")
@@ -449,6 +511,8 @@ def main() -> int:
         shots = json.loads(args.shots_file.read_text(encoding="utf-8"))
     else:
         shots = default_shots(saves_dir)
+        if args.extended:
+            shots += extended_shots(saves_dir)
     if args.only:
         wanted = set(args.only)
         shots = [s for s in shots if s["name"] in wanted]
