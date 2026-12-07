@@ -909,7 +909,15 @@ class WorldOracle {
         for (int x = 0; x <= 15; x++)
             for (int z = 0; z <= 8; z++) world.setBlockAndMetadataRaw(x, 19, z, Blocks.STONE.id(), 0);
         for (boolean sitting : new boolean[] {false, true}) {
-            var follower = new net.minecraft.core.entity.animal.MobWolf(world);
+            var follower = new net.minecraft.core.entity.animal.MobWolf(world) {
+                {
+                    // Seed look/jump draws and disable idle 1/80 roaming so owner-follow is deterministic.
+                    random.setSeed(0x5EEDL);
+                }
+
+                @Override
+                protected void roamRandomPath() {}
+            };
             follower.setWolfTamed(true);
             follower.setWolfOwner(player.uuid);
             follower.setWolfSitting(sitting);
