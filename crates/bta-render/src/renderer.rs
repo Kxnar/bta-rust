@@ -551,6 +551,15 @@ impl BtaRenderer {
         let world_at = |x: i32, z: i32| details.world.and_then(|w| w.temperature_at(x, z));
         let (ex, ez) = (eye.x.floor() as i32, eye.z.floor() as i32);
         let temperature = world_at(ex, ez);
+        let nether_fog_rgb = self.assets.colormaps.get("fog", "nether").map(|cm| {
+            let t = temperature.unwrap_or(1.0);
+            let c = cm.sample(t, 0.0);
+            [
+                ((c >> 16) & 255) as f32 / 255.,
+                ((c >> 8) & 255) as f32 / 255.,
+                (c & 255) as f32 / 255.,
+            ]
+        });
         let caller_supplied = details.atmosphere.is_some();
         let base = details
             .atmosphere
@@ -561,6 +570,7 @@ impl BtaRenderer {
             base,
             details.world.map(|w| w.generator.world_type),
             &self.extra,
+            nether_fog_rgb,
             camera_light(eye),
             f.season.sky_darkness(f.partial_tick),
             rd,

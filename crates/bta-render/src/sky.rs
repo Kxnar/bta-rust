@@ -55,6 +55,7 @@ pub(crate) fn finalize(
     mut a: AtmosphereState,
     world_type: Option<WorldType>,
     extra: &RenderExtraState,
+    nether_fog_rgb: Option<[f32; 3]>,
     camera_light: u8,
     sky_darkness: u8,
     render_distance_chunks: u32,
@@ -73,8 +74,15 @@ pub(crate) fn finalize(
         fog_distance_scale: 1.,
     };
     if extra.dimension == Dimension::Nether {
-        // WorldTypeFXNether: no sky or clouds, constant red-brown fog.
-        a.fog_color = [0.235_294_12, 0., 0.];
+        // WorldTypeFXNether + Colorizers.fog (colormap/fog/nether.png), mixed toward
+        // Nether sky [0,0,0] by FogManager weight and scaled by Nether FogManager brightness (min 0.15).
+        let raw = nether_fog_rgb.unwrap_or([0.235_294_12, 0., 0.]);
+        let mixed = raw.map(|c| c * (1. - weight));
+        let darkness = 1. - f32::from((camera_light & 15).min(15)) / 15.;
+        let nether_ramp = (1. - darkness) / (darkness * 3. + 1.) * 0.85 + 0.15;
+        let d = (32 - rd) as f32 / 32.;
+        let brightness = nether_ramp * (1. - d) + d;
+        a.fog_color = mixed.map(|c| c * brightness);
         a.sky_color = a.fog_color;
         a.star_brightness = 0.;
         a.sunrise_sunset_color = None;
@@ -108,7 +116,7 @@ pub(crate) fn finalize(
         a.star_brightness *= plan.celestial_alpha.powi(3);
         plan.fog_distance_scale = 1. - (1. - w.fog_distance_multiplier) * precipitation;
     }
-    if !caller_supplied {
+    if !caller_supplied && extra.dimension != Dimension::Nether {
         // FogManager.updateBrightness fallback when Sim::atmosphere() wasn't supplied.
         let sky = (camera_light >> 4).saturating_sub(sky_darkness);
         let level = sky.max(camera_light & 15);
