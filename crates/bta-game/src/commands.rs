@@ -1,9 +1,10 @@
 //! Chat `/` commands for singleplayer (`/time`, `/gamemode`, `/tp`, `/weather`, `/seed`,
-//! `/give`, `/clear`, `/help`), with Tab completion.
+//! `/give`, `/clear`, `/setblock`, `/summon`, `/kill`, `/gamerule`, `/spawn`, `/help`),
+//! with Tab completion.
 //!
-//! [`CommandHost::execute_command`] is tried first so a simulation-side command system
-//! (`Sim::execute_command`) can take over any command; returning `None` falls back to
-//! the client implementations here.
+//! Commands handled with client-side [`InputCommand`] queueing stay here so the live
+//! loop can replay/record them cleanly; simulation-only world commands (`/setblock`,
+//! `/summon`, `/kill`, `/gamerule`, `/spawn`) dispatch directly to [`Sim::execute_command`].
 
 use bta_world::{InputCommand, ItemStack, Sim, Weather};
 
@@ -29,25 +30,17 @@ impl CommandOutput {
     }
 }
 
-/// Hook for a simulation-side command implementation.
-pub trait CommandHost {
-    /// Run `line` (without the leading `/`); `None` when the host does not know it.
-    fn execute_command(&mut self, line: &str) -> Option<CommandOutput>;
-}
-
-/// `bta-world` has no command system yet: everything falls through to the client.
-impl CommandHost for Sim {
-    fn execute_command(&mut self, _line: &str) -> Option<CommandOutput> {
-        None
-    }
-}
-
 pub const COMMANDS: &[(&str, &str)] = &[
     ("clear", "/clear - empties your inventory"),
     ("gamemode", "/gamemode <survival|creative>"),
+    ("gamerule", "/gamerule <rule> [value]"),
     ("give", "/give <item> [count] [meta]"),
     ("help", "/help - lists commands"),
+    ("kill", "/kill - kills the player"),
     ("seed", "/seed - shows the world seed"),
+    ("setblock", "/setblock <x> <y> <z> <block> [meta]"),
+    ("spawn", "/spawn - teleports to world spawn"),
+    ("summon", "/summon <entity> [x y z]"),
     ("time", "/time <set|add> <value|day|noon|night|midnight>"),
     ("tp", "/tp <x> <y> <z> (~ for relative)"),
     ("weather", "/weather <clear|rain|snow|storm|fog> [seconds]"),
@@ -121,14 +114,15 @@ pub fn execute(line: &str, player: &str, sim: &mut Sim) -> CommandOutput {
     let Some(cmd) = line.strip_prefix('/') else {
         return CommandOutput::say(format!("<{player}> {line}"));
     };
-    if let Some(out) = sim.execute_command(cmd) {
-        return out;
-    }
     let args: Vec<&str> = cmd.split_whitespace().collect();
     let Some(&name) = args.first() else {
         return CommandOutput::error("Unknown command. Try /help");
     };
     match name.to_ascii_lowercase().as_str() {
+        "setblock" | "summon" | "kill" | "gamerule" | "spawn" => CommandOutput {
+            lines: sim.execute_command(cmd),
+            commands: vec![],
+        },
         "help" | "?" => CommandOutput {
             lines: std::iter::once("§eAvailable commands:".to_string())
                 .chain(COMMANDS.iter().map(|(_, h)| h.to_string()))
