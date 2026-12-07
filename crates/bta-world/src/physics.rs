@@ -1,0 +1,183 @@
+use crate::{Aabb, BlockPos, Direction, World};
+use glam::DVec3;
+
+pub fn bounds_at(world: &World, p: BlockPos, id: u16, meta: u8) -> Aabb {
+    let mut b = world.blocks.bounds(id);
+    use crate::ids::*;
+    match id {
+        DOOR_PLANKS_OAK_BOTTOM | DOOR_PLANKS_OAK_TOP => {
+            b = [0., 0., 0., 1., 1., 1.];
+            match (meta.wrapping_sub(u8::from(meta & 4 == 0))) & 3 {
+                0 => b[5] = 0.1875,
+                1 => b[0] = 0.8125,
+                2 => b[2] = 0.8125,
+                _ => b[3] = 0.1875,
+            }
+        }
+        TORCH_COAL => {
+            b = match meta & 7 {
+                1 => [0., 0.2, 0.35, 0.3, 0.8, 0.65],
+                2 => [0.7, 0.2, 0.35, 1., 0.8, 0.65],
+                3 => [0.35, 0.2, 0., 0.65, 0.8, 0.3],
+                4 => [0.35, 0.2, 0.7, 0.65, 0.8, 1.],
+                _ => [0.4, 0., 0.4, 0.6, 0.6, 0.6],
+            };
+        }
+        SLAB_COBBLE_STONE if meta & 8 == 0 => {
+            b[1] = 0.;
+            b[4] = 0.5;
+        }
+        SLAB_COBBLE_STONE if meta & 8 != 0 => {
+            b[1] = 0.5;
+            b[4] = 1.
+        }
+        _ => {}
+    }
+    let [min_x, min_y, min_z, max_x, max_y, max_z] = b.map(f64::from);
+    Aabb {
+        min_x,
+        min_y,
+        min_z,
+        max_x,
+        max_y,
+        max_z,
+    }
+    .offset(p.x as f64, p.y as f64, p.z as f64)
+}
+pub fn obstacles(world: &World, b: Aabb) -> Vec<Aabb> {
+    let mut out = Vec::new();
+    for y in (b.min_y.floor() as i32).max(0)..=(b.max_y.floor() as i32).min(255) {
+        for x in b.min_x.floor() as i32..=b.max_x.floor() as i32 {
+            for z in b.min_z.floor() as i32..=b.max_z.floor() as i32 {
+                let p = BlockPos { x, y, z };
+                let id = world.block(p);
+                if world.blocks.is_collidable(id) {
+                    let a = bounds_at(world, p, id, world.meta(p));
+                    if a.intersects(&b) {
+                        out.push(a);
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+pub struct Motion {
+    pub delta: DVec3,
+    pub grounded: bool,
+}
+pub fn move_body(world: &World, body: Aabb, velocity: DVec3, grounded: bool, step: f64) -> Motion {
+    let sweep = body.expand(velocity.x, velocity.y, velocity.z);
+    let hits = obstacles(world, sweep);
+    let clip = |b: Aabb, v: DVec3, obs: &[Aabb]| {
+        let (x, y, z) = b.clip_movement(obs, v.x, v.y, v.z);
+        DVec3::new(x, y, z)
+    };
+    let mut delta = clip(body, velocity, &hits);
+    let mut floor = velocity.y < 0. && delta.y != velocity.y;
+    if step > 0. && (grounded || floor) && (delta.x != velocity.x || delta.z != velocity.z) {
+        let lifted = velocity.with_y(step);
+        let above = obstacles(world, body.expand(lifted.x, step, lifted.z));
+        let mut next = clip(body, lifted, &above);
+        let moved = body.offset(next.x, next.y, next.z);
+        let down = velocity.y - next.y;
+        let support = obstacles(world, moved.expand(0., down, 0.));
+        let descend = clip(moved, DVec3::Y * down, &support).y;
+        next.y += descend;
+        if next.x * next.x + next.z * next.z > delta.x * delta.x + delta.z * delta.z {
+            delta = next;
+            floor = descend != down;
+        }
+    }
+    Motion {
+        delta,
+        grounded: floor,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RaycastHit {
+    pub pos: BlockPos,
+    pub face: Direction,
+    pub distance: f64,
+}
+fn ray_box(o: DVec3, d: DVec3, b: Aabb, reach: f64) -> Option<(f64, Direction)> {
+    let mut near = 0.;
+    let mut far = reach;
+    let mut face = Direction::Up;
+    for (axis, (lo, hi, neg, pos)) in [
+        (b.min_x, b.max_x, Direction::West, Direction::East),
+        (b.min_y, b.max_y, Direction::Down, Direction::Up),
+        (b.min_z, b.max_z, Direction::North, Direction::South),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if d[axis] == 0. {
+            if o[axis] < lo || o[axis] > hi {
+                return None;
+            }
+            continue;
+        }
+        let a = (lo - o[axis]) / d[axis];
+        let b = (hi - o[axis]) / d[axis];
+        if a.min(b) >= near {
+            near = a.min(b);
+            face = if d[axis] > 0. { neg } else { pos };
+        }
+        far = far.min(a.max(b));
+        if far < near {
+            return None;
+        }
+    }
+    Some((near, face))
+}
+pub fn raycast_block(
+    world: &World,
+    origin: DVec3,
+    direction: DVec3,
+    reach: f64,
+) -> Option<RaycastHit> {
+    let d = direction.try_normalize()?;
+    if !origin.is_finite() || !reach.is_finite() || reach < 0. {
+        return None;
+    }
+    let mut cell = origin.floor().as_ivec3();
+    let mut next = DVec3::splat(f64::INFINITY);
+    for i in 0..3 {
+        if d[i] != 0. {
+            next[i] = (f64::from(cell[i]) + f64::from(d[i] > 0.) - origin[i]) / d[i];
+        }
+    }
+    loop {
+        let p = BlockPos {
+            x: cell.x,
+            y: cell.y,
+            z: cell.z,
+        };
+        let id = world.block(p);
+        if id != 0
+            && !world.blocks.is_liquid(id)
+            && let Some((distance, face)) =
+                ray_box(origin, d, bounds_at(world, p, id, world.meta(p)), reach)
+        {
+            return Some(RaycastHit {
+                pos: p,
+                face,
+                distance,
+            });
+        }
+        let i = if next.x < next.y && next.x < next.z {
+            0
+        } else if next.y < next.z {
+            1
+        } else {
+            2
+        };
+        if next[i] > reach {
+            return None;
+        }
+        cell[i] = cell[i].checked_add(if d[i] > 0. { 1 } else { -1 })?;
+        next[i] += 1. / d[i].abs();
+    }
+}

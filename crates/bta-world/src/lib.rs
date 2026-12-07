@@ -1,1 +1,43 @@
-//! Authoritative BTA 8.0.1 simulation, worldgen, lighting, seasons, physics, and save engine.
+//! BTA terrain, persistence, and tick-based gameplay, independent of a graphics backend.
+//!
+//! Use [WorldGenerator::generate] for the Java base-generation stage and
+//! [WorldGenerator::decorate] for population. [World::ensure_chunk] reads an existing
+//! chunk or generates and populates a missing one. Block queries on unloaded chunks
+//! return air. [Sim::step] loads the player neighborhood and advances one 50 ms tick.
+//! Call [Sim::save_dirty_chunks] to checkpoint the player, entities, and terrain.
+//! Consumers can move a [SectionNeighborhood] to a worker thread and compare its
+//! revision to a fresh snapshot before publishing a mesh.
+
+pub mod block_props;
+pub mod containers;
+pub mod entities;
+pub mod ids;
+pub mod input;
+pub mod inventory;
+pub mod lighting;
+mod math;
+pub mod physics;
+pub mod player;
+mod save_state;
+pub mod seasons;
+pub mod sim;
+pub mod storage;
+pub mod world;
+pub mod worldgen;
+
+pub use block_props::BlockTable;
+pub use bta_core::{
+    chunk::{ChunkData, ChunkSection},
+    pos::{Aabb, BlockPos, ChunkPos, Direction, SectionPos},
+};
+pub use input::{InputCommand, InputFrame};
+pub use inventory::{Inventory, ItemStack};
+pub use player::Player;
+pub use seasons::SeasonState;
+pub use sim::{Sim, SimEvent};
+pub use storage::WorldStorage;
+pub use world::{SectionNeighborhood, World};
+pub use worldgen::{WorldGenerator, WorldType};
+
+#[cfg(test)]
+mod tests;

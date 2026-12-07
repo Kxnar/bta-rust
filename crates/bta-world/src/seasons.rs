@@ -1,0 +1,97 @@
+use glam::Vec3;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Season {
+    Spring,
+    Summer,
+    Fall,
+    Winter,
+}
+const SEASONS: [Season; 4] = [Season::Spring, Season::Summer, Season::Fall, Season::Winter];
+const DAYS: [f32; 4] = [0.5, 0.6, 0.5, 0.3];
+pub const SEASON_TICKS: i64 = 14 * 24000;
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SeasonState {
+    pub time: i64,
+}
+fn cos_bta(x: f32) -> f32 {
+    crate::math::trig(x, true)
+}
+impl SeasonState {
+    pub fn season(&self) -> Season {
+        SEASONS[self.time.div_euclid(SEASON_TICKS).rem_euclid(4) as usize]
+    }
+    pub fn progress(&self) -> f32 {
+        self.time.rem_euclid(SEASON_TICKS) as f32 / SEASON_TICKS as f32
+    }
+    /// Daylight interpolates between adjacent seasonal lengths using a cosine curve.
+    pub fn blend(&self) -> (Season, Season, f32) {
+        let i = self.season() as usize;
+        let p = self.progress();
+        let weight = (cos_bta((p * 2. - 1.) * std::f32::consts::PI) + 1.) / 4. + 0.5;
+        if p < 0.5 {
+            (SEASONS[(i + 3) % 4], SEASONS[i], weight)
+        } else {
+            (SEASONS[i], SEASONS[(i + 1) % 4], 1. - weight)
+        }
+    }
+    pub fn day_length(&self) -> f32 {
+        let (a, b, t) = self.blend();
+        DAYS[a as usize] * (1. - t) + DAYS[b as usize] * t
+    }
+    pub fn celestial_angle(&self, partial: f32) -> f32 {
+        let day = (self.day_length() * 24000.) as i32 as f32;
+        let night = 24000. - day;
+        let mut t = (self.time.rem_euclid(24000) + 18000).rem_euclid(24000) as f32 + partial;
+        for (i, span) in [day / 2., night / 2., night / 2., day / 2.]
+            .into_iter()
+            .enumerate()
+        {
+            if t < span {
+                return (i as f32 + t / span) * 0.25;
+            }
+            t -= span;
+        }
+        0.
+    }
+    fn sun(&self, partial: f32) -> f32 {
+        cos_bta(self.celestial_angle(partial) * std::f32::consts::TAU) * 2.
+    }
+    pub fn sky_darkness(&self, partial: f32) -> u8 {
+        ((0.5 - self.sun(partial)).clamp(0., 1.) * 11.) as u8
+    }
+    pub fn ambient_brightness(&self, partial: f32) -> f32 {
+        (self.sun(partial) + 0.2).clamp(0., 1.) * 0.8 + 0.2
+    }
+    pub fn fog_rgb(&self, partial: f32) -> [f32; 3] {
+        let s = (self.sun(partial) + 0.5).clamp(0., 1.);
+        [
+            0.7529412 * (s * 0.94 + 0.06),
+            0.8470588 * (s * 0.94 + 0.06),
+            s * 0.91 + 0.09,
+        ]
+    }
+    pub fn sky_rgb(&self, biome_sky: [f32; 3], partial: f32) -> [f32; 3] {
+        (Vec3::from(biome_sky) * (self.sun(partial) + 0.5).clamp(0., 1.)).to_array()
+    }
+    /// Sample four prepared grass or foliage RGB maps in Spring, Summer, Fall, Winter order.
+    pub fn tint(&self, maps: [&[u32]; 4], temperature: f64, humidity: f64) -> Option<[u8; 3]> {
+        let temp = temperature.clamp(0., 1.);
+        let x = ((1. - temp) * 255.) as usize;
+        let y = ((1. - humidity.clamp(0., 1.) * temp) * 255.) as usize;
+        // Colorizers advance their blend at day boundaries, with a linear fade.
+        let i = self.season() as usize;
+        let day = (self.progress() * SEASON_TICKS as f32) as i32 / 24000;
+        let progress = day as f32 / 14.;
+        let (a, b, t) = if progress < 0.5 {
+            (SEASONS[(i + 3) % 4], SEASONS[i], 0.5 + progress)
+        } else {
+            (SEASONS[i], SEASONS[(i + 1) % 4], progress - 0.5)
+        };
+        let a = *maps[a as usize].get(x + y * 256)?;
+        let b = *maps[b as usize].get(x + y * 256)?;
+        Some([16, 8, 0].map(|s| {
+            (((a >> s) & 255u32) as f32 * (1. - t) + ((b >> s) & 255u32) as f32 * t) as u8
+        }))
+    }
+}
