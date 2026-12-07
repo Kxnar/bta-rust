@@ -55,6 +55,9 @@ impl SeasonState {
         }
         self.time.rem_euclid(SEASON_TICKS) as f32 / SEASON_TICKS as f32
     }
+    pub fn modifier(&self) -> f32 {
+        (cos_bta((self.progress() * 2. - 1.) * std::f32::consts::PI) + 1.) / 2.
+    }
     /// Daylight interpolates between adjacent seasonal lengths using a cosine curve.
     pub fn blend(&self) -> (Season, Season, f32) {
         if let Some(s) = self.fixed {
@@ -62,7 +65,7 @@ impl SeasonState {
         }
         let i = self.season() as usize;
         let p = self.progress();
-        let weight = (cos_bta((p * 2. - 1.) * std::f32::consts::PI) + 1.) / 4. + 0.5;
+        let weight = self.modifier() / 2. + 0.5;
         if p < 0.5 {
             (SEASONS[(i + 3) % 4], SEASONS[i], weight)
         } else {

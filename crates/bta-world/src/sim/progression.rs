@@ -91,33 +91,40 @@ impl Sim {
     }
     pub(super) fn receive_item(&mut self, s: ItemStack, crafted: bool) {
         self.item_stat(s.id, if crafted { "crafted" } else { "picked_up" }, s.count);
-        let key = match s.id {
-            280..=287 => "mine_wood",
-            WORKBENCH if crafted => "build_workbench",
-            TOOL_PICKAXE_WOOD if crafted => "build_pickaxe",
-            TOOL_PICKAXE_STONE if crafted => "build_better_pickaxe",
-            FURNACE_STONE_IDLE if crafted => "build_furnace",
-            16393 => "acquire_iron",
-            DIAMOND => "get_diamonds",
-            FURNACE_BLAST_IDLE if crafted => "blast_furnace",
-            16488 => "get_nethercoal",
-            16563 if crafted => "craft_steel_bucket",
-            FOOD_BREAD if crafted => "make_bread",
-            FOOD_CAKE if crafted => "bake_cake",
-            16418..=16422 | 16497 if crafted => "build_hoe",
-            _ => {
-                if self
-                    .registry
-                    .items
-                    .iter()
-                    .any(|i| i.id == s.id && i.namespace_id == "minecraft:item/ingot_steel")
-                {
-                    "obtain_steel"
-                } else {
-                    return;
-                }
+        let key = match (crafted, s.id) {
+            (false, 280..=287) => "mine_wood",
+            (false, 16462) => "kill_cow",
+            (false, DIAMOND) => "get_diamonds",
+            (false, 16488) => "get_nethercoal",
+            (_, 16498) => "obtain_steel",
+            (true, WORKBENCH) => "build_workbench",
+            (true, TOOL_PICKAXE_WOOD) => "build_pickaxe",
+            (
+                true,
+                TOOL_PICKAXE_STONE | TOOL_PICKAXE_IRON | TOOL_PICKAXE_GOLD | TOOL_PICKAXE_DIAMOND
+                | TOOL_PICKAXE_STEEL,
+            ) => {
+                self.award("build_better_pickaxe");
+                "build_pickaxe"
             }
+            (true, 16395 | 16396 | 16400 | 16404 | 16411 | 16493) => "build_sword",
+            (true, FURNACE_STONE_IDLE) => "build_furnace",
+            (true, FURNACE_BLAST_IDLE) => "blast_furnace",
+            (true, 16563) => "craft_steel_bucket",
+            (true, FOOD_CAKE) => "bake_cake",
+            (true, 16418..=16422 | 16497) => "build_hoe",
+            _ => return,
         };
         self.award(key);
+    }
+    pub(super) fn smelted_item(&mut self, s: ItemStack) {
+        self.item_stat(s.id, "crafted", s.count);
+        match s.id {
+            16393 => self.award("acquire_iron"),
+            FOOD_BREAD => self.award("make_bread"),
+            FOOD_FISH_COOKED => self.award("cook_fish"),
+            16498 => self.award("obtain_steel"),
+            _ => {}
+        }
     }
 }

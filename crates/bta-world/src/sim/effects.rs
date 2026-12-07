@@ -80,7 +80,7 @@ impl Sim {
             (434 | 793 | 390..=394 | 400..=404, _) => 8,
             (682 | 683, _) => 10,
             (PERMAFROST | ICE, _) | (_, Some("permafrost" | "ice")) => 9,
-            (STONE | COBBLE_STONE, _)
+            (STONE | COBBLE_STONE | 436, _)
             | (
                 _,
                 Some(
@@ -91,7 +91,7 @@ impl Sim {
             (SAND, _) | (_, Some("sand")) => 2,
             (GLASS, _) | (_, Some("glass")) => 3,
             (LOG_OAK | PLANKS_OAK, _) | (_, Some("wood")) => 4,
-            (_, Some("soul_sand")) => 5,
+            (810, _) | (_, Some("soul_sand")) => 5,
             (_, Some("steel")) => 6,
             _ => 0,
         };

@@ -78,6 +78,7 @@ impl SectionNeighborhood {
 }
 use bta_core::nbt::NbtTag as Tag;
 struct Loaded {
+    has_sky: bool,
     resident_entities: Vec<Tag>,
     entities_loaded: bool,
     meta: ChunkData,
@@ -91,6 +92,9 @@ struct Loaded {
 }
 impl Loaded {
     fn direct_sky(&self, x: usize, y: usize, z: usize, blocks: &BlockTable) -> u8 {
+        if !self.has_sky {
+            return 0;
+        }
         let h = self.height[x + 16 * z].max(0) as usize;
         if self.sections[15].is_none() && y >= h {
             return 15;
@@ -190,7 +194,7 @@ impl World {
                     .map(|s| s.map(|s| Box::new(Arc::unwrap_or_clone(s)))),
                 ..Default::default()
             };
-            lighting::recalc_chunk_lighting(&mut data, &self.blocks);
+            lighting::solve_chunk_lighting(&mut data, &self.blocks, c.has_sky);
             c.sections = data.sections.map(|s| s.map(Arc::from));
             c.height = Arc::new(data.height_map);
             c.meta.average_block_height = data.average_block_height;
@@ -453,6 +457,7 @@ impl World {
         }
         let sections = std::mem::take(&mut c.sections).map(|s| s.map(Arc::from));
         let loaded = Loaded {
+            has_sky: self.generator.world_type.has_sky(),
             resident_entities: vec![],
             entities_loaded: false,
             height: Arc::new(c.height_map),
@@ -719,6 +724,30 @@ impl World {
         }
         seeds
     }
+    /// Transfer a piston-carried block with its complete tile NBT, including unknown fields.
+    pub(crate) fn move_block(&mut self, from: BlockPos, to: BlockPos) {
+        let (id, meta) = (self.block(from), self.meta(from));
+        let tiles = &mut self
+            .chunks
+            .get_mut(&from.chunk())
+            .unwrap()
+            .meta
+            .tile_entities;
+        let tile = tiles
+            .iter()
+            .position(|t| containers::position(t) == Some(from))
+            .map(|i| tiles.swap_remove(i));
+        self.set_block(from, crate::ids::AIR, 0);
+        self.set_block(to, id, meta);
+        if let Some(Tag::Compound(mut fields)) = tile {
+            for (key, coord) in [("x", to.x), ("y", to.y), ("z", to.z)] {
+                fields.insert(key.into(), Tag::Int(coord));
+            }
+            let tiles = &mut self.chunks.get_mut(&to.chunk()).unwrap().meta.tile_entities;
+            tiles.retain(|t| containers::position(t) != Some(to));
+            tiles.push(Tag::Compound(fields));
+        }
+    }
     pub fn set_block(&mut self, p: BlockPos, id: u16, meta: u8) -> bool {
         if !self.contains(p) || id > 0x3fff {
             return false;
@@ -817,17 +846,19 @@ impl World {
         if c.sections[center.y as usize].is_none() {
             let mut s = ChunkSection::new(center.y as u8);
             let base_y = center.y as usize * 16;
-            for z in 0..16 {
-                for x in 0..16 {
-                    let h = c.height[x + 16 * z].max(0) as usize;
-                    if c.sections[15].is_none() && base_y >= h {
-                        for y in 0..16 {
-                            s.set_sky_light(x, y, z, 15);
-                        }
-                    } else {
-                        let (col, _) = lighting::direct_column(|yy| c.block(x, yy, z), blocks);
-                        for y in 0..16 {
-                            s.set_sky_light(x, y, z, col[base_y + y]);
+            if c.has_sky {
+                for z in 0..16 {
+                    for x in 0..16 {
+                        let h = c.height[x + 16 * z].max(0) as usize;
+                        if c.sections[15].is_none() && base_y >= h {
+                            for y in 0..16 {
+                                s.set_sky_light(x, y, z, 15);
+                            }
+                        } else {
+                            let (col, _) = lighting::direct_column(|yy| c.block(x, yy, z), blocks);
+                            for y in 0..16 {
+                                s.set_sky_light(x, y, z, col[base_y + y]);
+                            }
                         }
                     }
                 }
@@ -879,10 +910,17 @@ impl World {
             pos: p,
             revision,
             sections: std::array::from_fn(|i| {
-                neighbors[i % 9]?
-                    .sections
-                    .get((p.y + i as i32 / 9 - 1) as usize)?
-                    .clone()
+                let neighbor = neighbors[i % 9]?;
+                let section_y = usize::try_from(p.y + i as i32 / 9 - 1).ok()?;
+                let section = neighbor.sections.get(section_y)?;
+                section.clone().or_else(|| {
+                    // Empty skyless sections have explicit zero light in render snapshots.
+                    static DARK_AIR: std::sync::LazyLock<[Arc<ChunkSection>; 16]> =
+                        std::sync::LazyLock::new(|| {
+                            std::array::from_fn(|i| Arc::new(ChunkSection::new(i as u8)))
+                        });
+                    (!neighbor.has_sky).then(|| DARK_AIR[section_y].clone())
+                })
             }),
             loaded: std::array::from_fn(|i| neighbors[i % 9].is_some()),
             height_maps: neighbors.map(|c| c.map(|c| c.height.clone())),

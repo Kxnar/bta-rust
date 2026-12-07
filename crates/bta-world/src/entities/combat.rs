@@ -191,6 +191,7 @@ impl Entities {
         let peaceful = w.storage.as_ref().is_some_and(|s| s.level.difficulty == 0);
         let mut blasts = Vec::new();
         let mut shots = Vec::new();
+        let mut attackers = Vec::new();
         let mut ai = |id: u64,
                       motion: &mut DVec3,
                       pose_pos: DVec3,
@@ -282,7 +283,11 @@ impl Entities {
                     && pose_pos.y + f64::from(a.height) > player.position.y
                     && pose_pos.y < player.bounds().max_y
                 {
+                    let before = player.health;
                     player.damage(a.attack_strength);
+                    if player.health < before {
+                        attackers.push((id, species));
+                    }
                     data.insert(key.into(), Tag::Short(20));
                 }
             }
@@ -341,6 +346,9 @@ impl Entities {
             }
             true
         });
+        for (id, species) in attackers {
+            self.alert_wolves(w, player.position, id, species, false);
+        }
         for (owner, kind, pos, v) in shots {
             let id = self.spawn_extended(kind, pos, v);
             self.data_mut(id)

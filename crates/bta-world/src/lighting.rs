@@ -107,6 +107,11 @@ pub(crate) fn direct_sky_at(
 }
 /// Full isolated-chunk solve. World insertion also reconciles shared faces.
 pub fn recalc_chunk_lighting(c: &mut ChunkData, table: &BlockTable) {
+    solve_chunk_lighting(c, table, true);
+}
+
+pub(crate) fn solve_chunk_lighting(c: &mut ChunkData, table: &BlockTable, has_sky: bool) {
+    let full_sky = if has_sky { 15 } else { 0 };
     LIGHT_SCRATCH.with(|cell| {
         let mut scratch = cell.borrow_mut();
         let LightScratch {
@@ -124,14 +129,14 @@ pub fn recalc_chunk_lighting(c: &mut ChunkData, table: &BlockTable) {
         let max_y = (top_section * 16).min(256);
         let upper_start = max_y * 256;
         if upper_start < 65536 {
-            light[upper_start..].fill(0xf0 | air_emit);
+            light[upper_start..].fill((full_sky << 4) | air_emit);
             opacity[upper_start..].fill(air_op);
         }
         let mut max_h: usize = 0;
         let mut any_emissive = air_emit > 0;
         for z in 0..16 {
             for x in 0..16 {
-                let mut sky: u8 = 15;
+                let mut sky = full_sky;
                 let mut height: i16 = 0;
                 let xz = x + 16 * z;
                 for sy in (0..top_section).rev() {
@@ -173,8 +178,12 @@ pub fn recalc_chunk_lighting(c: &mut ChunkData, table: &BlockTable) {
         let mut spread = [false; 16];
         // Include the sunlit air layer immediately above `max_h` so direct skylight (15)
         // seeds downward into translucent canopy blocks (e.g. leaves with opacity 1).
-        let seed_limit = if air_emit > 0 {
-            65536
+        let seed_limit = if any_emissive {
+            if air_emit > 0 {
+                65536
+            } else {
+                ((max_h + 1).min(256) * 256).max(upper_start)
+            }
         } else {
             (max_h + 1).min(256) * 256
         };
@@ -313,6 +322,7 @@ pub(crate) fn neighbors(pos: BlockPos) -> impl Iterator<Item = BlockPos> {
     })
 }
 pub(crate) fn relax(world: &mut World, seeds: impl IntoIterator<Item = BlockPos>) {
+    let has_sky = world.generator.world_type.has_sky();
     let mut queued = rustc_hash::FxHashSet::default();
     let mut queue: VecDeque<_> = seeds.into_iter().filter(|p| queued.insert(*p)).collect();
     while let Some(pos) = queue.pop_front() {
@@ -327,7 +337,9 @@ pub(crate) fn relax(world: &mut World, seeds: impl IntoIterator<Item = BlockPos>
         if cost < 15 {
             for n in neighbors(pos) {
                 let light = world.packed_light(n);
-                sky = sky.max((light >> 4).saturating_sub(cost));
+                if has_sky {
+                    sky = sky.max((light >> 4).saturating_sub(cost));
+                }
                 block = block.max((light & 15).saturating_sub(cost));
             }
         }

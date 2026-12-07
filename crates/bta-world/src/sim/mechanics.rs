@@ -184,7 +184,7 @@ impl Sim {
             .unwrap_or(Direction::North);
         let (x, y, z) = dir.normal();
         let axis = DVec3::new(x.into(), y.into(), z.into());
-        let origin = super::effects::center(p) + axis * 0.7;
+        let origin = super::effects::center(p) + axis * 0.6;
         use crate::entities::WorldEntityKind::*;
         let projectile = match item.id {
             16390 => Some(Arrow),
@@ -235,8 +235,7 @@ impl Sim {
             }
             for _ in 0..length {
                 let from = far.offset(dir.opposite());
-                self.world
-                    .set_block(far, self.world.block(from), self.world.meta(from));
+                self.world.move_block(from, far);
                 far = from;
             }
             self.world.set_block(head, 522, base & 31);
@@ -246,16 +245,11 @@ impl Sim {
             if self.world.block(head) == 522 {
                 self.world.set_block(head, AIR, 0);
                 let q = head.offset(dir);
-                let block = self.world.block(q);
                 if id == 521
-                    && self.world.contains(q)
-                    && block != AIR
-                    && !matches!(block, OBSIDIAN | BEDROCK | 520..=525)
-                    && self.world.blocks.hardness(block) >= 0.
-                    && self.world.container(q).is_none()
+                    && crate::redstone::piston_movable(&self.world, q)
+                    && !self.world.blocks.is_replaceable(self.world.block(q))
                 {
-                    self.world.set_block(head, block, self.world.meta(q));
-                    self.world.set_block(q, AIR, 0);
+                    self.world.move_block(q, head);
                 }
             }
             self.world.set_block(p, id, base);

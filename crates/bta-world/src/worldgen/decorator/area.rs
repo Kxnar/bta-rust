@@ -215,6 +215,13 @@ impl Area {
             meta
         };
         self.write(p, id, meta);
+        if id == 1025 {
+            let tag = bta_core::nbt::NbtTag::Compound(entity(
+                "minecraft:thermal_vent",
+                self.world_pos(p),
+            ));
+            self.tile_entity(p, id, tag);
+        }
         if removed {
             for x in -1..=1 {
                 for y in -1..=1 {

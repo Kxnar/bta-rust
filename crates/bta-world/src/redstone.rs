@@ -152,23 +152,28 @@ pub(crate) fn propagate(w: &mut World, changed: &mut BTreeSet<BlockPos>) {
     }
 }
 
+pub(crate) fn piston_movable(w: &World, p: BlockPos) -> bool {
+    let id = w.block(p);
+    w.contains(p)
+        && p.y < w.generator.world_type.height() as i32
+        && !matches!(id, AIR | BEDROCK | OBSIDIAN | MOB_SPAWNER | 522 | 523)
+        && w.blocks.hardness(id) >= 0.
+        && !(matches!(id, 520 | 521 | 524) && w.meta(p) & 64 != 0)
+}
+
 /// Length of the movable line ahead of a normal or sticky piston.
 pub fn piston_push_length(w: &World, base: BlockPos, dir: Direction) -> Option<usize> {
     let mut p = base;
     for length in 0..=12 {
         p = p.offset(dir);
-        if !w.contains(p) {
+        if !w.contains(p) || p.y >= w.generator.world_type.height() as i32 {
             return None;
         }
         let id = w.block(p);
         if id == AIR || w.blocks.is_replaceable(id) {
             return Some(length);
         }
-        if matches!(id, BEDROCK | OBSIDIAN | 522 | 523)
-            || w.blocks.hardness(id) < 0.
-            || w.container(p).is_some()
-            || (matches!(id, 520 | 521 | 524) && w.meta(p) & 64 != 0)
-        {
+        if !piston_movable(w, p) {
             return None;
         }
     }

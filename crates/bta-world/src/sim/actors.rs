@@ -1,5 +1,5 @@
 use super::*;
-use crate::entities::{MobSpecies, WorldEntityKind};
+use crate::entities::{MobSpecies, WorldEntityKind, local_owner, owned_wolf, tamed_wolf};
 use bta_core::nbt::NbtTag as Tag;
 impl Sim {
     pub fn mounted_entity(&self) -> Option<u64> {
@@ -34,37 +34,49 @@ impl Sim {
             self.particle(ParticleKind::Crit, self.player.eye() + self.player.look());
         }
         let push = self.player.look() * DVec3::new(0.4, 0., 0.4) + DVec3::Y * 0.4;
-        if matches!(species, MobSpecies::Wolf | MobSpecies::ZombiePigman) {
-            let pos = self.player.position;
+        if species == MobSpecies::Wolf {
+            self.entities.anger_wolves(id);
+        } else if species == MobSpecies::ZombiePigman {
             let nearby: Vec<_> = self
                 .extended_entities()
-                .filter(|e| e.pose.kind == k && e.pose.position.distance_squared(pos) < 32. * 32.)
+                .filter(|e| {
+                    e.pose.kind == k
+                        && e.pose.position.distance_squared(self.player.position) < 32. * 32.
+                })
                 .map(|e| e.pose.id)
                 .collect();
             for i in nearby {
                 if let Some(data) = self.entities.data_mut(i) {
-                    if species == MobSpecies::Wolf {
-                        data.insert("Angry".into(), Tag::Byte(1));
-                    } else {
-                        data.insert(
-                            "Anger".into(),
-                            Tag::Short(400 + self.drop_rng.next_int_bounded(400) as i16),
-                        );
-                    }
+                    data.insert(
+                        "Anger".into(),
+                        Tag::Short(400 + self.drop_rng.next_int_bounded(400) as i16),
+                    );
                 }
             }
         }
         if self.entities.hurt_actor(id, species, damage, push) {
             self.count_stat("minecraft:kills_mob", 1);
-            if (species as u8) < 30 {
+            if matches!(
+                species,
+                MobSpecies::Zombie
+                    | MobSpecies::ArmoredZombie
+                    | MobSpecies::ZombiePigman
+                    | MobSpecies::Creeper
+                    | MobSpecies::Skeleton
+                    | MobSpecies::Spider
+                    | MobSpecies::Giant
+                    | MobSpecies::Scorpion
+            ) {
                 self.award("kill_enemy");
-            } else if species == MobSpecies::Cow {
-                self.award("kill_cow");
             }
+        } else {
+            self.entities
+                .alert_wolves(&self.world, self.player.position, id, species, true);
         }
     }
     pub(super) fn use_actor(&mut self, id: u64, k: WorldEntityKind) -> bool {
         let held = self.inventory.held();
+        let owner = local_owner(&self.world);
         let Some(data) = self.entities.data_mut(id) else {
             return false;
         };
@@ -113,9 +125,17 @@ impl Sim {
                 }
             }
             WorldEntityKind::Mob(MobSpecies::Wolf) => {
-                if held.is_some_and(|s| s.id == 16480) && data.get("Angry") != Some(&Tag::Byte(1)) {
+                if !tamed_wolf(data)
+                    && held.is_some_and(|s| s.id == 16480)
+                    && data.get("Angry") != Some(&Tag::Byte(1))
+                {
                     if self.player.creative || self.drop_rng.next_int_bounded(3) == 0 {
-                        data.insert("BtaRustTamed".into(), Tag::Byte(1));
+                        if let Some(uuid) = owner {
+                            data.insert("OwnerUUID_msb".into(), Tag::Long((uuid >> 64) as i64));
+                            data.insert("OwnerUUID_lsb".into(), Tag::Long(uuid as i64));
+                        } else {
+                            data.insert("BtaRustTamed".into(), Tag::Byte(1));
+                        }
                         data.insert("Sitting".into(), Tag::Byte(1));
                         data.insert("Health".into(), Tag::Short(20));
                         self.particle(ParticleKind::Heart, self.player.eye() + self.player.look());
@@ -123,7 +143,26 @@ impl Sim {
                     if !self.player.creative {
                         self.inventory.take_one();
                     }
-                } else if data.get("BtaRustTamed") == Some(&Tag::Byte(1)) {
+                } else if tamed_wolf(data)
+                    && let Some(item) = held.filter(|s| {
+                        matches!(
+                            s.id,
+                            FOOD_PORKCHOP_RAW | FOOD_PORKCHOP_COOKED | 16550 | 16551
+                        )
+                    })
+                    && let Some(Tag::Short(hp)) = data.get_mut("Health")
+                    && *hp < 20
+                {
+                    let heal = match item.id {
+                        16550 => 3,
+                        16551 => 12,
+                        _ => inventory::food_healing(item.id) as i16,
+                    };
+                    *hp = hp.saturating_add(heal).min(20);
+                    if !self.player.creative {
+                        self.inventory.take_one();
+                    }
+                } else if owned_wolf(data, owner) {
                     let sit = data.get("Sitting") != Some(&Tag::Byte(1));
                     data.insert("Sitting".into(), Tag::Byte(i8::from(sit)));
                 } else {

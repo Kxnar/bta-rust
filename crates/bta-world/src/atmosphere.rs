@@ -55,13 +55,34 @@ pub fn fog_color(
     if underwater {
         return [0.02, 0.02, 0.2];
     }
+    mix_fog(
+        world_fog_color(crate::WorldType::OverworldDefault, angle, 0.),
+        sky,
+        render_distance_chunks,
+    )
+}
+
+/// WorldTypeFX fog before camera distance, brightness and weather are applied.
+pub fn world_fog_color(kind: crate::WorldType, angle: f32, temperature: f32) -> [f32; 3] {
+    if kind.is_nether() {
+        return [
+            0.23529412 * ((temperature - 0.25) * 4.).clamp(0., 1.),
+            0.,
+            0.,
+        ];
+    }
+    if matches!(
+        kind,
+        crate::WorldType::Flat | crate::WorldType::OverworldHell
+    ) {
+        return [1.; 3];
+    }
     let d = daylight(angle);
-    let base = [
-        192. / 255. * (0.94 * d + 0.06),
-        216. / 255. * (0.94 * d + 0.06),
+    [
+        0.7529412 * (0.94 * d + 0.06),
+        0.8470588 * (0.94 * d + 0.06),
         0.91 * d + 0.09,
-    ];
-    mix_fog(base, sky, render_distance_chunks)
+    ]
 }
 pub fn mix_fog(base: [f32; 3], sky: [f32; 3], render_distance_chunks: u32) -> [f32; 3] {
     let weight =
@@ -83,6 +104,27 @@ impl FogBrightness {
         self.light + self.distance * (32 - distance.min(32)) as f32 / 32.
     }
 }
+pub fn sky_darkness(kind: crate::WorldType, angle: f32, weather_reduction: f32) -> u8 {
+    if kind.is_nether() {
+        return 0;
+    }
+    let night = (0.5 - 2. * solar_cos(angle)).clamp(0., 1.);
+    (night * (11. - weather_reduction) + weather_reduction) as u8
+}
+
+pub fn world_sunrise_color(kind: crate::WorldType, angle: f32) -> Option<[f32; 4]> {
+    if kind.is_nether()
+        || matches!(
+            kind,
+            crate::WorldType::OverworldHell | crate::WorldType::Flat
+        )
+    {
+        Some([0.; 4])
+    } else {
+        sunrise_sunset_color(angle)
+    }
+}
+
 pub fn star_brightness(angle: f32) -> f32 {
     (0.25 - 2. * solar_cos(angle)).clamp(0., 1.).powi(2)
 }

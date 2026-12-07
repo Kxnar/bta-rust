@@ -32,7 +32,7 @@ impl Weather {
         .get(usize::try_from(id).ok()?)
         .copied()
     }
-    fn default_for(kind: WorldType) -> Self {
+    pub fn default_for(kind: WorldType) -> Self {
         match kind {
             WorldType::Nether | WorldType::NetherBeta173 | WorldType::NetherSkyblock => {
                 Self::Nether

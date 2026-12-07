@@ -38,17 +38,28 @@ pub enum ProbeCommand {
         #[arg(allow_hyphen_values = true)]
         seed: i64,
     },
-    /// Base terrain generation (no decoration) for one chunk.
-    ChunkGen {
-        /// `overworld.default`, `overworld.extended` or `flat`.
+    /// Base terrain in the seed viewer's blank-neighbor provider.
+    ChunkGen(ChunkArgs),
+    /// Base terrain from the regular world provider.
+    ChunkGenReal(ChunkArgs),
+    /// Terrain after all four overlapping owners have populated it.
+    ChunkDecorated(ChunkArgs),
+    /// World type, climate and sky at a camera position.
+    Atmosphere {
         world_type: String,
         #[arg(allow_hyphen_values = true)]
         seed: i64,
         #[arg(allow_hyphen_values = true)]
-        cx: i32,
+        time: i64,
         #[arg(allow_hyphen_values = true)]
-        cz: i32,
+        x: f64,
+        #[arg(allow_hyphen_values = true)]
+        y: f64,
+        #[arg(allow_hyphen_values = true)]
+        z: f64,
     },
+    /// Counts and keys in the installed prepared registry.
+    RegistrySummary,
     /// Gray or colorized 16x16 lightmap.
     Lightmap {
         sky_darken: i32,
@@ -68,17 +79,53 @@ pub enum ProbeCommand {
     },
 }
 
+#[derive(Debug, Clone, clap::Args)]
+pub struct ChunkArgs {
+    world_type: String,
+    #[arg(allow_hyphen_values = true)]
+    seed: i64,
+    #[arg(allow_hyphen_values = true)]
+    cx: i32,
+    #[arg(allow_hyphen_values = true)]
+    cz: i32,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ChunkStage {
+    SeedViewer,
+    Base,
+    Decorated,
+}
+
 /// Evaluate a probe command to the JSON value the oracle would print.
 pub fn evaluate(cmd: &ProbeCommand) -> Result<Value> {
     match cmd {
         ProbeCommand::Rng { seed, count } => rng(*seed, *count),
         ProbeCommand::Noise { seed } => Ok(noise(*seed)),
-        ProbeCommand::ChunkGen {
+        ProbeCommand::ChunkGen(args) => chunk_gen(&args.world_type, args.seed, args.cx, args.cz),
+        ProbeCommand::ChunkGenReal(args) => chunk_report(
+            &args.world_type,
+            args.seed,
+            args.cx,
+            args.cz,
+            ChunkStage::Base,
+        ),
+        ProbeCommand::ChunkDecorated(args) => chunk_report(
+            &args.world_type,
+            args.seed,
+            args.cx,
+            args.cz,
+            ChunkStage::Decorated,
+        ),
+        ProbeCommand::RegistrySummary => registry_summary(),
+        ProbeCommand::Atmosphere {
             world_type,
             seed,
-            cx,
-            cz,
-        } => chunk_gen(world_type, *seed, *cx, *cz),
+            time,
+            x,
+            y,
+            z,
+        } => atmosphere(world_type, *seed, *time, [*x, *y, *z]),
         ProbeCommand::Lightmap {
             sky_darken,
             ambient,
@@ -235,8 +282,19 @@ fn column(c: &ChunkData, x: usize, z: usize, height: usize) -> Vec<u16> {
 }
 
 pub fn chunk_gen(world_type: &str, seed: i64, cx: i32, cz: i32) -> Result<Value> {
-    let kind = world_type.parse::<WorldType>()?;
-    let chunk = WorldGenerator::new(seed, kind).generate_seed_viewer(cx, cz);
+    chunk_report(world_type, seed, cx, cz, ChunkStage::SeedViewer)
+}
+
+fn chunk_report(world_type: &str, seed: i64, cx: i32, cz: i32, stage: ChunkStage) -> Result<Value> {
+    let g = WorldGenerator::new(seed, world_type.parse()?);
+    let mut chunk = if stage == ChunkStage::SeedViewer {
+        g.generate_seed_viewer(cx, cz)
+    } else {
+        g.generate(cx, cz)
+    };
+    if stage == ChunkStage::Decorated {
+        g.decorate(&mut chunk);
+    }
 
     // Section order, local x fastest, then z, then y; absent sections are air.
     let mut bytes = Vec::with_capacity(2 * SIDE * SIDE * HEIGHT);
@@ -258,6 +316,19 @@ pub fn chunk_gen(world_type: &str, seed: i64, cx: i32, cz: i32) -> Result<Value>
     }
     let count = |id: u16| counts[usize::from(id)];
 
+    let mut report = json!({
+        "cx": cx, "cz": cz, "world_type": world_type, "seed": seed,
+        "height_map": chunk.height_map.to_vec(),
+        "non_air_count": (SIDE * SIDE * HEIGHT) as u32 - count(ids::AIR),
+        "water_count": count(ids::FLUID_WATER_FLOWING) + count(ids::FLUID_WATER_STILL),
+        "bedrock_count": count(ids::BEDROCK), "stone_count": count(ids::STONE),
+        "dirt_count": count(ids::DIRT), "grass_count": count(ids::GRASS),
+        "blocks_sha256": hex(&Sha256::digest(&bytes)),
+    });
+    if stage == ChunkStage::Decorated {
+        decorated_fields(&mut report, &chunk, &counts)?;
+        return Ok(report);
+    }
     let mut columns = Map::new();
     for (x, z) in [(0, 0), (7, 7), (15, 15), (3, 12)] {
         columns.insert(format!("{x},{z}"), json!(column(&chunk, x, z, HEIGHT)));
@@ -274,24 +345,263 @@ pub fn chunk_gen(world_type: &str, seed: i64, cx: i32, cz: i32) -> Result<Value>
         biomes.insert(format!("{v},{v}"), json!(key));
     }
 
+    report["sample_columns"] = json!(columns);
+    report["biomes_sample"] = json!(biomes);
+    report["temperature_map"] = json!(chunk.temperature_map[..SIDE]);
+    report["humidity_map"] = json!(chunk.humidity_map[..SIDE]);
+    Ok(report)
+}
+
+fn decorated_fields(report: &mut Value, chunk: &ChunkData, counts: &[u32]) -> Result<()> {
+    let count = |id: u16| counts[usize::from(id)];
+    let reg = registry()?;
+    let predicates = [
+        ("logs", "log."),
+        ("leaves", "leaves."),
+        ("sugarcane", "sugarcane"),
+        ("flowers", "flower."),
+        ("tallgrass", "tallgrass"),
+        ("tallgrass", "spinifex"),
+        ("tallgrass", "fern"),
+        ("mushrooms", "mushroom."),
+        ("cacti", "cactus"),
+        ("pumpkins", "pumpkin"),
+        ("coal_ore", "ore.coal."),
+        ("iron_ore", "ore.iron."),
+        ("gold_ore", "ore.gold."),
+        ("redstone_ore", "ore.redstone."),
+        ("diamond_ore", "ore.diamond."),
+        ("lapis_ore", "ore.lapis."),
+        ("nether_ore", "ore.nethercoal"),
+        ("chests", "chest."),
+        ("spawners", "mobspawner"),
+        ("mossy_cobble", "cobble."),
+        ("cobble", "cobble."),
+        ("ice", ".permaice"),
+        ("snow_layer", "layer.snow"),
+    ];
+    let mut features = std::collections::BTreeMap::new();
+    for (name, _) in predicates {
+        features.insert(name, 0u32);
+    }
+    for name in ["clay", "sand", "gravel"] {
+        features.insert(name, 0);
+    }
+    let mut logs = vec![false; counts.len()];
+    let mut canes = logs.clone();
+    for b in &reg.blocks {
+        let key = &b.translation_key;
+        let id = usize::from(b.id);
+        logs[id] = key.contains("log.");
+        canes[id] = key.contains("sugarcane");
+        if let Some(name) = predicates
+            .iter()
+            .find(|(name, p)| key.contains(p) && (*name != "mossy_cobble" || key.contains("mossy")))
+            .map(|(k, _)| *k)
+            .or_else(|| {
+                [
+                    ("ice", ".ice"),
+                    ("clay", ".clay"),
+                    ("sand", ".sand"),
+                    ("gravel", ".gravel"),
+                ]
+                .into_iter()
+                .find(|(_, p)| key.ends_with(p))
+                .map(|(k, _)| k)
+            })
+        {
+            *features.get_mut(name).unwrap() += counts[id];
+        }
+    }
+    let mut log_columns = vec![];
+    let mut cane_columns = vec![];
+    for x in 0..SIDE {
+        for z in 0..SIDE {
+            let mut log = None;
+            let mut cane = None;
+            for y in 0..HEIGHT {
+                let id = usize::from(masked(chunk, x, y, z));
+                if logs[id] {
+                    log.get_or_insert([x, z, y, y, id])[3] = y;
+                }
+                if canes[id] {
+                    cane.get_or_insert([x, z, y, 0])[3] += 1;
+                }
+            }
+            log_columns.extend(log);
+            cane_columns.extend(cane);
+        }
+    }
+    let mut meta = Sha256::new();
+    for section in &chunk.sections {
+        meta.update(section.as_ref().map_or(&[0; 4096], |section| &section.data));
+    }
+    for (key, name) in [
+        ("netherrack_count", "tile.netherrack"),
+        ("soul_sand_count", "tile.soulsand"),
+        ("glowstone_count", "tile.glowstone"),
+    ] {
+        let id = reg
+            .blocks
+            .iter()
+            .find(|b| b.translation_key == name)
+            .with_context(|| format!("Missing block {name}"))?
+            .id;
+        report[key] = json!(count(id));
+    }
+    report["lava_count"] = json!(count(ids::FLUID_LAVA_FLOWING) + count(ids::FLUID_LAVA_STILL));
+    report["feature_counts"] = json!(features);
+    report["log_columns"] = json!(log_columns);
+    report["sugarcane_columns"] = json!(cane_columns);
+    report["tile_entity_count"] = json!(chunk.tile_entities.len());
+    report["meta_sha256"] = json!(hex(&meta.finalize()));
+    Ok(())
+}
+
+fn registry() -> Result<bta_core::registry::RegistryBundle> {
+    use bta_assets::paths;
+    let dir = paths::current_cache_dir(&paths::version_root())
+        .context("Run bta-rust prepare to create the local 8.0.1 registry")?;
+    bta_assets::read_bin(&dir.join(paths::REGISTRY_BIN))
+}
+
+fn registry_summary() -> Result<Value> {
+    let r = registry()?;
+    let sorted = |mut keys: Vec<String>| {
+        keys.sort();
+        keys
+    };
+    let biomes = sorted(r.biomes.iter().map(|b| b.registry_key.clone()).collect());
+    let achievements = sorted(r.achievements.iter().map(|a| a.id.clone()).collect());
+    let entities = sorted(r.entities.iter().map(|e| e.key.clone()).collect());
+    let weathers = [
+        "clear",
+        "rain",
+        "snow",
+        "storm",
+        "fog",
+        "hell.clear",
+        "woods.clear",
+        "winter.snow",
+        "rain.blood",
+    ]
+    .map(|key| format!("weather.overworld.{key}"));
+    let mut types = Map::new();
+    for t in &r.world_types {
+        let kind = t.key.parse::<WorldType>().ok();
+        let info = json!({
+            "language_key": t.translation_key,
+            "ocean_y": t.ocean_y,
+            "has_floor": kind.is_some_and(WorldType::has_floor),
+            "has_ceiling": kind.is_some_and(WorldType::has_ceiling),
+            "day_night_ticks": if t.key == "minecraft:drift.default" { 56 * 24000 } else { 24000 },
+            "default_weather": t.default_weather,
+        });
+        types.insert(t.key.clone(), info);
+    }
+    let workbench = r
+        .recipes
+        .iter()
+        .filter(|recipe| {
+            recipe.recipe_type.starts_with("minecraft:crafting/")
+                || recipe.recipe_type.starts_with("procedural:")
+        })
+        .count();
     Ok(json!({
-        "cx": cx,
-        "cz": cz,
-        "world_type": world_type,
-        "seed": seed,
-        "height_map": chunk.height_map.to_vec(),
-        "sample_columns": columns,
-        "biomes_sample": biomes,
-        "temperature_map": chunk.temperature_map[..SIDE].to_vec(),
-        "humidity_map": chunk.humidity_map[..SIDE].to_vec(),
-        "non_air_count": (SIDE * SIDE * HEIGHT) as u32 - count(ids::AIR),
-        "water_count": count(ids::FLUID_WATER_FLOWING) + count(ids::FLUID_WATER_STILL),
-        "bedrock_count": count(ids::BEDROCK),
-        "stone_count": count(ids::STONE),
-        "dirt_count": count(ids::DIRT),
-        "grass_count": count(ids::GRASS),
-        "blocks_sha256": hex(&Sha256::digest(&bytes)),
+        "block_count": r.blocks.len(),
+        "highest_block_id": r.blocks.iter().map(|b| b.id).max(),
+        "item_count": r.items.len(),
+        "highest_item_id": r.items.iter().map(|i| i.id).max(),
+        "biome_count": biomes.len(),
+        "biomes": biomes,
+        "world_type_count": types.len(),
+        "world_types": types,
+        "weather_count": weathers.len(),
+        "weathers": weathers,
+        "workbench_recipe_count": workbench,
+        "furnace_recipe_count": r.recipes.iter().filter(|r| r.recipe_type == "minecraft:smelting").count(),
+        "blast_furnace_recipe_count": r.blast_furnace_recipes.len(),
+        "trommel_recipe_count": r.trommel_recipes.len(),
+        "achievement_count": achievements.len(),
+        "achievements": achievements,
+        "entity_count": entities.len(),
+        "entities": entities,
     }))
+}
+
+fn atmosphere(world_type: &str, seed: i64, time: i64, [x, y, z]: [f64; 3]) -> Result<Value> {
+    use bta_world::{
+        atmosphere as sky,
+        seasons::{Season, SeasonConfig},
+    };
+    let kind: WorldType = world_type.parse()?;
+    let [px, py, pz] = [x, y, z].map(|p| p.floor() as i32);
+    let generator = WorldGenerator::new(seed, kind);
+    let c = generator.generate(px >> 4, pz >> 4);
+    let (lx, lz) = ((px & 15) as usize, (pz & 15) as usize);
+    let i = lx * SIDE + lz;
+    let temperature = c.temperature_map[i];
+    let humidity = generator.provider_humidity(px, pz, &c);
+    let y_index = py.clamp(0, 255) as usize;
+    let section = c.sections[y_index / 16]
+        .as_deref()
+        .or_else(|| c.sections.iter().rev().flatten().next().map(Box::as_ref))
+        .context("chunk lacks biome data")?;
+    let biome = c
+        .biome_key(section.get_biome(lx, y_index % 16, lz).into())
+        .context("missing biome")?;
+    let config = kind.season_config();
+    let state = config.state(time);
+    let season = match (config, state.season()) {
+        (SeasonConfig::None, _) => "null",
+        (SeasonConfig::Hell, _) => "overworld.hell",
+        (SeasonConfig::Fixed(Season::Winter), _) => "overworld.winter.endless",
+        (_, Season::Spring) => "overworld.spring",
+        (_, Season::Summer) => "overworld.summer",
+        (_, Season::Fall) => "overworld.fall",
+        (_, Season::Winter) => "overworld.winter",
+    };
+    let angle = kind.celestial_angle(&state, 0.);
+    let default_weather = match kind {
+        WorldType::OverworldHell => "weather.overworld.hell.clear",
+        WorldType::OverworldWoods => "weather.overworld.woods.clear",
+        _ => "weather.overworld.clear",
+    };
+    let weather = bta_world::Weather::default_for(kind);
+    let mut v = json!({
+        "world_type": world_type,
+        "dimension": kind.dimension(),
+        "seed": seed,
+        "world_time": time,
+        "x": x, "y": y, "z": z,
+        "min_y": 0,
+        "max_y": kind.height() - 1,
+        "ocean_y": kind.ocean_y(),
+        "has_ceiling": kind.has_ceiling(),
+        "has_floor": kind.has_floor(),
+        "has_sky": kind.has_sky(),
+        "has_clouds": kind.has_clouds(),
+        "has_ground": kind != WorldType::Empty,
+        "cloud_height": kind.cloud_height(),
+        "celestial_angle": f64::from(angle),
+        "time_of_day": f64::from(state.celestial_angle(0.)),
+        "sky_darken": sky::sky_darkness(kind, angle, f32::from(weather.light_subtracted())),
+        "star_brightness": f64::from(sky::star_brightness(angle)),
+        "sky_color": sky::sky_color(angle, temperature as f32, state.season()).map(f64::from),
+        "fog_color": sky::world_fog_color(kind, angle, temperature as f32).map(f64::from),
+        "biome": biome,
+        "temperature": temperature,
+        "humidity": humidity,
+        "season": season,
+        "season_progress": f64::from(state.progress()),
+        "season_modifier": f64::from(state.modifier()),
+        "day_in_season": if config == SeasonConfig::Cycle {time.div_euclid(24000).rem_euclid(14)} else {0},
+        "default_weather": default_weather,
+    });
+    if let Some(rgb) = sky::world_sunrise_color(kind, angle) {
+        v["sunrise_color"] = json!(rgb.map(f64::from));
+    }
+    Ok(v)
 }
 
 fn hex(bytes: &[u8]) -> String {

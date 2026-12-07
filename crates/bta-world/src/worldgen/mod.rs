@@ -7,7 +7,7 @@ mod ice;
 mod nether;
 mod overworld;
 mod skyblock;
-use crate::{BlockTable, lighting::recalc_chunk_lighting};
+use crate::{BlockTable, lighting::solve_chunk_lighting};
 use bta_core::chunk::{ChunkData, ChunkSection};
 use std::sync::Arc;
 
@@ -51,16 +51,24 @@ impl WorldGenerator {
     pub(crate) fn set_table(&mut self, table: BlockTable) {
         self.table = table;
     }
+    /// The modern Nether provider returns raw downfall noise for unloaded-point queries.
+    /// Generated chunks store a normalized humidity map instead.
+    pub fn provider_humidity(&self, x: i32, z: i32, chunk: &ChunkData) -> f64 {
+        if self.world_type == WorldType::Nether {
+            return self.nether.as_ref().unwrap().point_humidity(x, z);
+        }
+        chunk.humidity_map[((x & 15) * 16 + (z & 15)) as usize]
+    }
     pub fn generate(&self, cx: i32, cz: i32) -> ChunkData {
         let mut c = self.generate_unlit(cx, cz);
-        recalc_chunk_lighting(&mut c, &self.table);
+        solve_chunk_lighting(&mut c, &self.table, self.world_type.has_sky());
         c
     }
     /// Base terrain as observed by BTA's seed viewer, whose chunk provider
     /// returns blank chunks for world-level biome lookups during generation.
     pub fn generate_seed_viewer(&self, cx: i32, cz: i32) -> ChunkData {
         let mut c = self.base(cx, cz, true);
-        recalc_chunk_lighting(&mut c, &self.table);
+        solve_chunk_lighting(&mut c, &self.table, self.world_type.has_sky());
         c
     }
     /// Base terrain without lighting; used by the decorator neighbor cache and
@@ -136,7 +144,7 @@ impl WorldGenerator {
         }
         if self.terrain.is_some() || self.nether.is_some() {
             decorator::populate_region(self, c, self.world_type.height(), seeds);
-            recalc_chunk_lighting(c, table);
+            solve_chunk_lighting(c, table, self.world_type.has_sky());
             if self.nether.is_none() && !self.world_type.is_skyblock() {
                 crate::entities::populate_animals(c, feature_seed(self.seed, c.x_pos, c.z_pos));
             }
@@ -144,7 +152,7 @@ impl WorldGenerator {
             if self.world_type == WorldType::Empty && (c.x_pos, c.z_pos) == (0, 0) {
                 put(c, 0, 0, 0, crate::ids::BEDROCK);
             }
-            recalc_chunk_lighting(c, table);
+            solve_chunk_lighting(c, table, self.world_type.has_sky());
         }
         c.terrain_populated = true;
     }

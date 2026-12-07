@@ -435,6 +435,7 @@ impl BlockTable {
         for id in [510, 511, 540, 541, 542] {
             entries[id].bounds[4] = 0.125;
         }
+        entries[820].emission = 15;
         entries[461].emission = 7;
         entries[610].bounds[4] = 0.5625;
         entries[700].bounds[4] = 0.9375;
