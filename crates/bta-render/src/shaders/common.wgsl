@@ -6,6 +6,9 @@ struct Globals {
     sky_angle: vec4f,
     screen: vec4f,
     flags: vec4u,
+    sunrise: vec4f,
+    clouds: vec4f,
+    projection: mat4x4f,
 }
 
 struct Section {
@@ -26,4 +29,9 @@ fn display_color(color: vec4f) -> vec4f {
         return vec4f(linear, color.a);
     }
     return color;
+}
+
+fn radial_fog(d: f32) -> f32 {
+    if g.screen.w > 0.5 { return 1. - exp(-0.1 * d); }
+    return clamp((d / g.fog.w - 0.25) / 0.75, 0., 1.);
 }

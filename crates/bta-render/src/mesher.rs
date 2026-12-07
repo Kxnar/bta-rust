@@ -88,15 +88,19 @@ fn smooth(cells: &[Cell], base: usize, dir: usize) -> ([u8; 4], [u8; 4]) {
         let s = cells[base.wrapping_add_signed(a)];
         let t = cells[base.wrapping_add_signed(b)];
         let corner = cells[base.wrapping_add_signed(a + b)];
-        ao[i] = if s.opaque && t.opaque {
-            3
-        } else {
-            u8::from(s.opaque) + u8::from(t.opaque) + u8::from(corner.opaque)
-        };
+        ao[i] = u8::from(front.opaque)
+            + if s.opaque && t.opaque {
+                3
+            } else {
+                u8::from(s.opaque) + u8::from(t.opaque) + u8::from(corner.opaque)
+            };
         let diagonal = if s.opaque && t.opaque { s } else { corner };
+        // A solid sample contributes occlusion, but its internal (usually zero)
+        // light index is replaced by the center index in StaticBlockModelMojang.
+        let index = |c: Cell| if c.opaque { front.light } else { c.light };
         light[i] = average_light(
-            average_light(front.light, s.light),
-            average_light(t.light, diagonal.light),
+            average_light(front.light, index(s)),
+            average_light(index(t), index(diagonal)),
         );
     }
     (light, ao)
@@ -161,6 +165,8 @@ struct BlockMesh<'a> {
     visual: BlockVisual,
     tint: u32,
     greedy: bool,
+    smooth_lighting: bool,
+    item: bool,
 }
 impl BlockMesh<'_> {
     fn neighbor(&self, dir: usize) -> Cell {
@@ -234,18 +240,56 @@ impl BlockMesh<'_> {
         if delta[u] <= 0. || delta[v] <= 0. {
             return;
         }
-        let idx = if face.cull_face.is_some()
-            || (lo[axis] == 0. && dir.is_multiple_of(2))
-            || (hi[axis] == 16. && dir % 2 == 1)
-        {
-            self.index.wrapping_add_signed(normal(dir))
+        let front = self.index.wrapping_add_signed(normal(dir));
+        let depth = (if dir.is_multiple_of(2) {
+            lo[axis]
         } else {
-            self.index
+            16. - hi[axis]
+        }) / 16.;
+        let outer =
+            depth <= 1. / 16. && rotation.is_none() || self.visual.archetype == Archetype::Fluid;
+        let idx = if outer { front } else { self.index };
+        let emission = self.table.light_emission(self.id);
+        let (mut lights, mut occlusion) = if ambient && shaded && self.smooth_lighting {
+            let (outer_light, outer_ao) = smooth(&self.scratch.cells, front, dir);
+            let (light, ao) = if outer {
+                (outer_light, outer_ao.map(f32::from))
+            } else {
+                let (inner_light, inner_ao) = smooth(&self.scratch.cells, idx, dir);
+                (
+                    inner_light,
+                    std::array::from_fn(|i| {
+                        f32::from(outer_ao[i])
+                            + depth.clamp(0., 1.)
+                                * (f32::from(inner_ao[i]) - f32::from(outer_ao[i]))
+                    }),
+                )
+            };
+            if lo[u] == 0. && lo[v] == 0. && hi[u] == 16. && hi[v] == 16. {
+                (light, ao)
+            } else {
+                (
+                    light,
+                    CORNERS.map(|[x, y]| {
+                        let u = (lo[u] + delta[u] * x as f32) / 16.;
+                        let v = (lo[v] + delta[v] * y as f32) / 16.;
+                        (ao[0] * (1. - u) + ao[1] * u) * (1. - v)
+                            + (ao[3] * (1. - u) + ao[2] * u) * v
+                    }),
+                )
+            }
+        } else {
+            ([self.scratch.cells[idx].light; 4], [0.; 4])
         };
-        let (lights, mut ao) = smooth(&self.scratch.cells, idx, dir);
-        if !ambient {
-            ao = [0; 4]
+        if emission > 0 {
+            for l in &mut lights {
+                *l = (*l & 0xf0) | (*l & 15).max(emission);
+            }
+            for a in &mut occlusion {
+                *a *= 1. - f32::from(emission) / 15.;
+            }
         }
+        let ao = occlusion.map(|a| a.round() as u8);
         let tint = if face.tint_index >= 0 {
             self.tint
         } else {
@@ -253,7 +297,11 @@ impl BlockMesh<'_> {
         };
         let start = Vec3::from_array(self.p.map(|x| (x * 16) as f32)) + anchor;
         let def = default_uv(dir as u8, lo.to_array(), hi.to_array());
-        if rotation.is_none()
+        if !self.item
+            && occlusion
+                .iter()
+                .all(|&a| (0.0..=3.0).contains(&a) && a.fract() == 0.)
+            && rotation.is_none()
             && face.rotation == 0
             && face.uv == def
             && shaded
@@ -309,7 +357,7 @@ impl BlockMesh<'_> {
                 [face.uv[2 * x] / 16., face.uv[1 + 2 * y] / 16.]
             });
             let shade = if shaded {
-                [0.5, 1., 0.8, 0.8, 0.6, 0.6][dir]
+                [0.5, 1., 0.782958, 0.782958, 0.580845, 0.580845][dir]
             } else {
                 1.
             };
@@ -318,7 +366,7 @@ impl BlockMesh<'_> {
                 uv,
                 face.layer,
                 lights,
-                ao.map(|a| (255. * shade * [1., 0.8, 0.6, 0.42][a as usize]) as u8),
+                occlusion.map(|a| (255. * shade * (1. - a * 0.25).clamp(0., 1.)).round() as u8),
                 tint,
             );
         }
@@ -556,12 +604,16 @@ fn greedy_plane(mask: &mut [PackedQuad], out: &mut Vec<PackedQuad>) {
         if q.0[1] == 0 {
             continue;
         }
+        let f = q.unpack();
+        let equal = |a: usize, b: usize| f.ao[a] == f.ao[b] && f.light[a] == f.light[b];
+        let flat_x = equal(0, 1) && equal(2, 3);
+        let flat_y = equal(0, 3) && equal(1, 2);
         let mut w = 1;
-        while i % 16 + w < 16 && same(mask[i + w], q) {
+        while flat_x && i % 16 + w < 16 && same(mask[i + w], q) {
             w += 1;
         }
         let mut h = 1;
-        while i / 16 + h < 16 && (0..w).all(|x| same(mask[i + h * 16 + x], q)) {
+        while flat_y && i / 16 + h < 16 && (0..w).all(|x| same(mask[i + h * 16 + x], q)) {
             h += 1;
         }
         for y in 0..h {
@@ -578,6 +630,16 @@ pub fn mesh_section(
     table: &BlockTable,
     season: SeasonState,
     options: MeshOptions,
+) -> SectionMesh {
+    mesh_section_lit(n, assets, table, season, options, true)
+}
+fn mesh_section_lit(
+    n: &SectionNeighborhood,
+    assets: &PreparedAssets,
+    table: &BlockTable,
+    season: SeasonState,
+    options: MeshOptions,
+    smooth_lighting: bool,
 ) -> SectionMesh {
     let mut mesh = SectionMesh::default();
     let Some(center) = n.get(0, 0, 0).filter(|s| !s.is_empty()) else {
@@ -617,6 +679,8 @@ pub fn mesh_section(
                 visual,
                 tint,
                 greedy: options.greedy_meshing,
+                smooth_lighting,
+                item: false,
             }
             .emit();
         }
@@ -635,6 +699,47 @@ pub fn mesh_section(
         }
     });
     mesh
+}
+/// Reuse the terrain model/archetype implementation for the standalone item.
+pub(crate) fn item_vertices(
+    assets: &PreparedAssets,
+    table: &BlockTable,
+    id: u16,
+    meta: u8,
+) -> Vec<CustomVertex> {
+    let mut mesh = SectionMesh::default();
+    SCRATCH.with_borrow_mut(|scratch| {
+        let p = [0; 3];
+        let index = cell_index(p);
+        scratch.cells.clear();
+        scratch.cells.resize(
+            18 * 18 * 18,
+            Cell {
+                id: AIR,
+                opaque: false,
+                light: 0xff,
+            },
+        );
+        scratch.cells[index].id = id;
+        BlockMesh {
+            scratch,
+            mesh: &mut mesh,
+            assets,
+            table,
+            p,
+            index,
+            id,
+            meta,
+            visual: *assets.visuals.get(id as usize, meta),
+            tint: 0,
+            greedy: false,
+            smooth_lighting: false,
+            item: true,
+        }
+        .emit();
+    });
+    mesh.custom_opaque.append(&mut mesh.custom_translucent);
+    mesh.custom_opaque
 }
 pub(crate) struct MeshResult {
     pub pos: SectionPos,
@@ -668,6 +773,7 @@ impl MeshWorkerPool {
             rx,
         })
     }
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn submit(
         &self,
         n: SectionNeighborhood,
@@ -675,6 +781,7 @@ impl MeshWorkerPool {
         table: Arc<BlockTable>,
         season: SeasonState,
         options: MeshOptions,
+        smooth_lighting: bool,
         cancelled: Arc<AtomicBool>,
     ) {
         let tx = self.tx.clone();
@@ -682,7 +789,7 @@ impl MeshWorkerPool {
             if cancelled.load(Ordering::Relaxed) {
                 return;
             }
-            let mesh = mesh_section(&n, &assets, &table, season, options);
+            let mesh = mesh_section_lit(&n, &assets, &table, season, options, smooth_lighting);
             let result = MeshResult {
                 pos: n.pos,
                 revision: n.revision,
@@ -699,6 +806,32 @@ impl MeshWorkerPool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_solid_edge_occludes_without_averaging_in_its_dark_interior() {
+        let mut cells = vec![
+            Cell {
+                id: AIR,
+                opaque: false,
+                light: 0xfa
+            };
+            18 * 18 * 18
+        ];
+        let base = cell_index([8, 8, 8]);
+        let solid = Cell {
+            id: STONE,
+            opaque: true,
+            light: 0,
+        };
+        cells[base - 1] = solid;
+        let (light, ao) = smooth(&cells, base, 1);
+        assert_eq!(light, [0xfa; 4]);
+        assert_eq!(ao, [1, 0, 0, 1]);
+        cells[base - 18] = solid;
+        let (light, ao) = smooth(&cells, base, 1);
+        assert_eq!(light, [0xfa; 4]);
+        assert_eq!(ao, [3, 1, 0, 1]);
+    }
 
     #[test]
     fn seasonal_tint_samples_across_chunk_edges_and_corners() {

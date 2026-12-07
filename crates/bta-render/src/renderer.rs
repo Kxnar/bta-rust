@@ -30,6 +30,11 @@ pub struct RendererConfig {
     pub mesh_options: MeshOptions,
     pub upload_budget_bytes: usize,
     pub gpu_culling: bool,
+    pub smooth_lighting: bool,
+    pub colorized_lightmap: bool,
+    pub vsync: bool,
+    /// Overrides the per-frame projection when supplied.
+    pub vertical_fov_radians: Option<f32>,
 }
 impl Default for RendererConfig {
     fn default() -> Self {
@@ -42,6 +47,10 @@ impl Default for RendererConfig {
             mesh_options: Default::default(),
             upload_budget_bytes: 4 << 20,
             gpu_culling: true,
+            smooth_lighting: true,
+            colorized_lightmap: true,
+            vsync: false,
+            vertical_fov_radians: None,
         }
     }
 }
@@ -76,6 +85,76 @@ impl Default for RenderFrameInput {
         }
     }
 }
+/// Optional per-frame data for callers which have a simulation. Coordinates in
+/// selected_bounds are block-local [min_x, min_y, min_z, max_x, max_y, max_z].
+#[derive(Clone)]
+pub struct FrameDetails<'a> {
+    pub atmosphere: Option<bta_world::AtmosphereState>,
+    pub swing_progress: f32,
+    pub equip_progress: f32,
+    pub walk_dist: f32,
+    pub bob_velocity: f32,
+    pub held_item_id: Option<u16>,
+    pub held_item_meta: u8,
+    pub selected_bounds: Option<[f32; 6]>,
+    pub hostiles: Vec<bta_world::entities::EntityRenderState<bta_world::entities::HostileKind>>,
+    pub spiders: Vec<EntityRenderState<crate::Spider>>,
+    pub world: Option<&'a World>,
+    pub show_hand: bool,
+}
+impl Default for FrameDetails<'_> {
+    fn default() -> Self {
+        Self {
+            atmosphere: None,
+            swing_progress: 0.,
+            equip_progress: 1.,
+            walk_dist: 0.,
+            bob_velocity: 0.,
+            held_item_id: None,
+            held_item_meta: 0,
+            selected_bounds: None,
+            hostiles: Vec::new(),
+            spiders: Vec::new(),
+            world: None,
+            show_hand: true,
+        }
+    }
+}
+impl<'a> FrameDetails<'a> {
+    /// Sample the state that accompanies a game camera for a partial simulation tick.
+    pub fn from_sim(
+        sim: &'a bta_world::Sim,
+        render_distance_chunks: u32,
+        partial_tick: f32,
+    ) -> Self {
+        let p = &sim.player;
+        let t = partial_tick.clamp(0., 1.);
+        let lerp = |a: f32, b: f32| a + (b - a) * t;
+        let swing = (p.swing_progress - p.prev_swing_progress).rem_euclid(1.);
+        let held = sim.inventory.held();
+        let selected_bounds = sim.target().map(|hit| {
+            let p = hit.pos;
+            let b =
+                bta_world::physics::bounds_at(&sim.world, p, sim.world.block(p), sim.world.meta(p))
+                    .offset(-f64::from(p.x), -f64::from(p.y), -f64::from(p.z));
+            [b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z].map(|v| v as f32)
+        });
+        Self {
+            atmosphere: Some(sim.atmosphere(render_distance_chunks)),
+            walk_dist: lerp(p.prev_walk_dist, p.walk_dist),
+            bob_velocity: lerp(p.prev_bob_velocity, p.bob_velocity),
+            swing_progress: (p.prev_swing_progress + t * swing).fract(),
+            equip_progress: lerp(p.prev_equip_progress, p.equip_progress),
+            held_item_id: held.map(|s| s.id),
+            held_item_meta: held.map_or(0, |s| s.meta as u8),
+            selected_bounds,
+            hostiles: sim.entities.hostile_render_states().cloned().collect(),
+            spiders: Vec::new(),
+            world: Some(&sim.world),
+            show_hand: true,
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct FrameStats {
     /// Headless mode waits for GPU completion. Window mode measures through presentation submission.
@@ -98,6 +177,9 @@ struct Globals {
     sky_angle: [f32; 4],
     screen: [f32; 4],
     flags: [u32; 4],
+    sunrise: [f32; 4],
+    clouds: [f32; 4],
+    projection: Mat4,
 }
 struct Visible {
     slot: u32,
@@ -111,6 +193,8 @@ pub struct BtaRenderer {
     scene: Scene,
     atlas: AtlasGpu,
     pipes: Pipelines,
+    sky: sky::SkyGeometry,
+    models: crate::entities_gpu::Models,
     culler: Option<Culler>,
     depth: TextureView,
     globals: Buffer,
@@ -118,7 +202,9 @@ pub struct BtaRenderer {
     bind: BindGroup,
     arena_generation: u64,
     ui: Stream,
+    sprites: Vec<crate::ui::Sprite>,
     overlay: Stream,
+    items: overlay::ItemMeshes,
     overlay_vertices: Vec<overlay::OverlayVertex>,
     visible: Vec<Visible>,
     visibility_camera: Option<Mat4>,
@@ -142,11 +228,16 @@ impl BtaRenderer {
         let gpu = GpuContext::new_for_window(window, config.force_software)?;
         Self::new(gpu, assets.into(), config)
     }
-    fn new(gpu: GpuContext, assets: Arc<PreparedAssets>, config: RendererConfig) -> Result<Self> {
+    fn new(
+        mut gpu: GpuContext,
+        assets: Arc<PreparedAssets>,
+        config: RendererConfig,
+    ) -> Result<Self> {
         ensure!(
             config.view_distance.is_finite() && config.view_distance > 0.,
             "view distance must be positive"
         );
+        gpu.set_vsync(config.vsync);
         let d = &gpu.device;
         let scene = Scene::new(&gpu, &config)?;
         let atlas = AtlasGpu::new(d, &gpu.queue, &assets)?;
@@ -159,11 +250,24 @@ impl BtaRenderer {
             BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         );
         let records = Stream::new(d, "section records", BufferUsages::STORAGE);
-        let bind = pipes.bind(d, &globals, &records.buf, &scene.quads.buffer, &atlas);
+        let models = crate::entities_gpu::Models::new(d, &gpu.queue, &assets.entity_geo);
+        let bind = pipes.bind(
+            d,
+            &globals,
+            &records.buf,
+            &scene.quads.buffer,
+            &atlas,
+            &models.poses.buf,
+        );
         let depth = Self::depth_buffer(&gpu);
         let ui = Stream::new(d, "UI sprites", BufferUsages::VERTEX);
         let overlay = Stream::new(d, "selection entities and hand", BufferUsages::VERTEX);
+        let sky = sky::SkyGeometry::new(d, &gpu.queue, &assets);
+        let items = overlay::ItemMeshes::new(&assets);
         Ok(Self {
+            items,
+            sky,
+            models,
             gpu,
             config,
             assets,
@@ -177,6 +281,7 @@ impl BtaRenderer {
             bind,
             arena_generation: 0,
             ui,
+            sprites: vec![],
             overlay,
             overlay_vertices: vec![],
             visible: vec![],
@@ -200,6 +305,41 @@ impl BtaRenderer {
     /// Prepared block or item icon layer for UiDrawList::atlas_icon and held_layer.
     pub fn item_icon_layer(&self, item_id: u16) -> u16 {
         self.atlas.item_layers.get(&item_id).copied().unwrap_or(0)
+    }
+    pub fn update_config(&mut self, cfg: RendererConfig) {
+        self.gpu.set_vsync(cfg.vsync);
+        if cfg.mesh_options.greedy_meshing != self.config.mesh_options.greedy_meshing
+            || cfg.smooth_lighting != self.config.smooth_lighting
+        {
+            self.scene.invalidate_meshes();
+        }
+        if cfg.gpu_culling != self.config.gpu_culling {
+            self.culler =
+                (self.gpu.supports_mdi && cfg.gpu_culling).then(|| Culler::new(&self.gpu.device));
+        }
+        self.visibility_camera = None;
+        self.config = cfg;
+    }
+    pub fn set_title_backdrop(&mut self, index: usize) -> Result<()> {
+        let image = self.assets.gui_sprites.load_title_background(index)?;
+        self.atlas.backdrop = crate::atlas_gpu::image_view(
+            &self.gpu.device,
+            &self.gpu.queue,
+            "title backdrop",
+            &image,
+        );
+        self.bind = self.pipes.bind(
+            &self.gpu.device,
+            &self.globals,
+            &self.records.buf,
+            &self.scene.quads.buffer,
+            &self.atlas,
+            &self.models.poses.buf,
+        );
+        Ok(())
+    }
+    pub fn measure_text(&self, text: &str, scale: f32) -> f32 {
+        crate::ui::measure_text(&self.assets.font, text, scale)
     }
     pub fn adapter_info(&self) -> &AdapterInfo {
         self.gpu.adapter_info()
@@ -251,6 +391,21 @@ impl BtaRenderer {
         self.gpu.save_offscreen_png(path)
     }
     pub fn render_frame(&mut self, f: &RenderFrameInput, ui: &UiDrawList) -> Result<FrameStats> {
+        self.render_frame_with_details(
+            f,
+            &FrameDetails {
+                show_hand: f.held_layer.is_some(),
+                ..Default::default()
+            },
+            ui,
+        )
+    }
+    pub fn render_frame_with_details(
+        &mut self,
+        f: &RenderFrameInput,
+        details: &FrameDetails<'_>,
+        ui: &UiDrawList,
+    ) -> Result<FrameStats> {
         let start = Instant::now();
         self.season = f.season;
         let (view, surface) = self.gpu.acquire()?;
@@ -263,11 +418,15 @@ impl BtaRenderer {
             .forward
             .try_normalize()
             .ok_or_else(|| anyhow::anyhow!("invalid camera direction"))?;
+        let fov = self
+            .config
+            .vertical_fov_radians
+            .unwrap_or(f.vertical_fov_radians);
         ensure!(
             eye.is_finite()
                 && f.near > 0.
                 && f.near.is_finite()
-                && (0.001..std::f32::consts::PI).contains(&f.vertical_fov_radians),
+                && (0.001..std::f32::consts::PI).contains(&fov),
             "invalid camera projection"
         );
         let up = if forward.y.abs() > 0.9999 {
@@ -275,33 +434,78 @@ impl BtaRenderer {
         } else {
             Vec3::Y
         };
-        let vp = Mat4::perspective_infinite_reverse_rh(
-            f.vertical_fov_radians,
-            width as f32 / height as f32,
-            f.near,
-        ) * Mat4::look_to_rh(eye, forward, up);
+        let projection =
+            Mat4::perspective_infinite_reverse_rh(fov, width as f32 / height as f32, f.near);
+        let vp = projection * Mat4::look_to_rh(eye, forward, up);
         let scene_changed = self.scene.rebuild();
         let changed = scene_changed && self.records.write(d, q, &self.scene.records);
-        if changed || self.arena_generation != self.scene.quads.generation {
+        let covered = ui.opaque_background(width, height, self.atlas.background_opaque);
+        let sample_light = |p: Vec3| {
+            let [x, y, z] = p.floor().as_ivec3().to_array();
+            let pos = bta_world::BlockPos { x, y, z };
+            details.world.map_or_else(
+                || self.scene.packed_light(pos),
+                |world| world.packed_light(pos),
+            )
+        };
+        let poses_changed = !covered
+            && self
+                .models
+                .prepare(d, q, &self.assets.entity_geo, f, details, &sample_light);
+        if poses_changed || changed || self.arena_generation != self.scene.quads.generation {
             self.bind = self.pipes.bind(
                 d,
                 &self.globals,
                 &self.records.buf,
                 &self.scene.quads.buffer,
                 &self.atlas,
+                &self.models.poses.buf,
             );
             self.arena_generation = self.scene.quads.generation;
         }
         let n = self.scene.records.len() as u32;
-        let covered = ui.opaque_background(width, height, self.atlas.background_opaque);
+
         if let Some(culler) = &mut self.culler {
             culler.prepare(d, &self.globals, &self.records.buf, n, changed);
         }
         let culler = self.culler.as_ref().filter(|_| g.supports_mdi && !covered);
-        self.atlas.update(q, f.season, f.partial_tick, f.gamma);
-        let (fog, sky) = sky::colors(f);
+        self.atlas.update(
+            q,
+            f.season,
+            f.partial_tick,
+            f.gamma,
+            self.config.colorized_lightmap,
+        );
+
         let dist = self.config.view_distance;
+        let atmosphere = details
+            .atmosphere
+            .unwrap_or_else(|| sky::atmosphere(f, dist));
+        if !covered && !f.underwater {
+            self.sky.prepare(
+                d,
+                q,
+                &self.assets.gui_sprites.clouds,
+                eye,
+                &atmosphere,
+                dist,
+            );
+        }
+        let fog = if f.underwater {
+            [0.02, 0.02, 0.2]
+        } else {
+            atmosphere.fog_color
+        };
+        let sky = atmosphere.sky_color;
         let globals = Globals {
+            sunrise: atmosphere.sunrise_sunset_color.unwrap_or([0.; 4]),
+            clouds: [
+                atmosphere.cloud_offset[0],
+                atmosphere.cloud_offset[1],
+                atmosphere.cloud_height,
+                atmosphere.star_brightness,
+            ],
+            projection,
             vp,
             inv_vp: vp.inverse(),
             camera_distance: eye.extend(dist).to_array(),
@@ -311,12 +515,7 @@ impl BtaRenderer {
                 fog[2],
                 if f.underwater { 16. } else { dist },
             ],
-            sky_angle: [
-                sky[0],
-                sky[1],
-                sky[2],
-                f.season.celestial_angle(f.partial_tick),
-            ],
+            sky_angle: [sky[0], sky[1], sky[2], atmosphere.celestial_angle],
             screen: [
                 width as f32,
                 height as f32,
@@ -331,11 +530,22 @@ impl BtaRenderer {
             ],
         };
         q.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
-        self.ui.write(d, q, &ui.sprites);
-        let line_count = overlay::build(
+        ui.resolve(
+            &self.assets.font,
+            &self.assets.gui_sprites,
+            &mut self.sprites,
+        );
+        for s in &mut self.sprites {
+            s.fit_texture(&self.atlas.sprite_sizes);
+        }
+        self.ui.write(d, q, &self.sprites);
+        let (line_count, held_start) = overlay::build(
+            &mut self.items,
+            &sample_light,
             f,
+            details,
             &self.assets,
-            &self.atlas.item_layers,
+            &self.atlas,
             &mut self.overlay_vertices,
         );
         self.overlay.write(d, q, &self.overlay_vertices);
@@ -410,6 +620,19 @@ impl BtaRenderer {
             if !covered {
                 pass.set_pipeline(&self.pipes.sky);
                 pass.draw(0..3, 0..1);
+                if !f.underwater {
+                    if atmosphere.sunrise_sunset_color.is_some() {
+                        pass.set_pipeline(&self.pipes.sunrise);
+                        pass.draw(0..48, 0..1);
+                    }
+                    pass.set_pipeline(&self.pipes.celestial);
+                    pass.draw(0..6, 0..2);
+                    if atmosphere.star_brightness > 0. {
+                        pass.set_pipeline(&self.pipes.stars);
+                        pass.set_vertex_buffer(0, self.sky.stars.buf.slice(..));
+                        pass.draw(0..self.sky.star_vertices, 0..1);
+                    }
+                }
                 pass.set_pipeline(&self.pipes.solid);
                 if let Some(culler) = culler.filter(|_| n > 0) {
                     if g.supports_mdi_count {
@@ -445,8 +668,16 @@ impl BtaRenderer {
                         pass.draw(range.clone(), v.slot..v.slot + 1);
                     }
                 }
+                self.models.draw(&mut pass, &self.pipes.entity, false);
+                if !f.underwater && self.sky.cloud_faces > 0 {
+                    pass.set_vertex_buffer(0, self.sky.clouds.buf.slice(..));
+                    for pipeline in [&self.pipes.cloud_depth, &self.pipes.cloud] {
+                        pass.set_pipeline(pipeline);
+                        pass.draw(0..6, 0..self.sky.cloud_faces);
+                    }
+                }
                 let overlay_end = self.overlay_vertices.len() as u32;
-                let held_start = overlay_end - if f.held_layer.is_some() { 36 } else { 0 };
+
                 if held_start > 0 {
                     pass.set_vertex_buffer(0, self.overlay.buf.slice(..));
                     if line_count > 0 {
@@ -473,16 +704,27 @@ impl BtaRenderer {
                         pass.draw(extra.custom_water.clone(), v.slot..v.slot + 1);
                     }
                 }
+                self.models.draw(&mut pass, &self.pipes.entity, true);
                 if held_start < overlay_end {
                     pass.set_pipeline(&self.pipes.boxes);
                     pass.set_vertex_buffer(0, self.overlay.buf.slice(..));
                     pass.draw(held_start..overlay_end, 0..1);
                 }
             }
-            if !ui.sprites.is_empty() {
+            if !self.sprites.is_empty() {
                 pass.set_pipeline(&self.pipes.ui);
                 pass.set_vertex_buffer(0, self.ui.buf.slice(..));
-                pass.draw(0..6, 0..ui.sprites.len() as u32);
+                let mut first = 0;
+                for batch in self.sprites.chunk_by(|a, b| a.inverted() == b.inverted()) {
+                    pass.set_pipeline(if batch[0].inverted() {
+                        &self.pipes.invert
+                    } else {
+                        &self.pipes.ui
+                    });
+                    let end = first + batch.len() as u32;
+                    pass.draw(0..6, first..end);
+                    first = end;
+                }
             }
         }
         q.submit([enc.finish()]);

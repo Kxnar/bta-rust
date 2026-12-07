@@ -2,6 +2,8 @@
 pub mod arena;
 mod atlas_gpu;
 pub mod cull;
+mod entities_gpu;
+mod fallback_font;
 pub mod gpu;
 pub mod mesh;
 pub mod mesher;
@@ -11,11 +13,12 @@ mod renderer;
 mod scene;
 mod sky;
 pub mod ui;
+pub use entities_gpu::Spider;
 pub use gpu::{GpuContext, RenderTarget};
 pub use mesh::{CustomVertex, PackedQuad};
 pub use mesher::MeshOptions;
-pub use renderer::{BtaRenderer, FrameStats, RenderFrameInput, RendererConfig};
-pub use ui::{UiDrawList, UiTexture};
+pub use renderer::{BtaRenderer, FrameDetails, FrameStats, RenderFrameInput, RendererConfig};
+pub use ui::{UiDrawList, UiSprite, UiTexture};
 
 macro_rules! shader {
     ($device:expr,$name:literal) => {

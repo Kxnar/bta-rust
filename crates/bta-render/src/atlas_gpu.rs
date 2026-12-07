@@ -9,14 +9,22 @@ use wgpu::*;
 pub(crate) struct AtlasGpu {
     pub atlas: TextureView,
     pub item_layers: BTreeMap<u16, u16>,
+    pub cmask: TextureView,
+    pub emiss: TextureView,
+    pub icon_pixels: Vec<[u16; 16]>,
     pub light: TextureView,
     pub font: TextureView,
+    pub sprites: TextureView,
+    pub backdrop: TextureView,
+    pub skins: TextureView,
+    pub celestial: TextureView,
+    pub sprite_sizes: Vec<[f32; 2]>,
     pub background: TextureView,
     pub background_opaque: bool,
     pub nearest: Sampler,
     pub linear: Sampler,
     light_texture: Texture,
-    last_light: Option<(f32, f32)>,
+    last_light: Option<(f32, f32, Option<u8>)>,
 }
 fn write(q: &Queue, t: &Texture, mip: u32, size: Extent3d, bytes: &[u8]) {
     q.write_texture(
@@ -27,13 +35,20 @@ fn write(q: &Queue, t: &Texture, mip: u32, size: Extent3d, bytes: &[u8]) {
         bytes,
         TexelCopyBufferLayout {
             offset: 0,
-            bytes_per_row: Some(size.width * 4),
+            bytes_per_row: Some(
+                size.width
+                    * if t.format() == TextureFormat::R8Unorm {
+                        1
+                    } else {
+                        4
+                    },
+            ),
             rows_per_image: Some(size.height),
         },
         size,
     );
 }
-fn image_view(d: &Device, q: &Queue, name: &str, image: &RgbaImage) -> TextureView {
+pub(crate) fn image_view(d: &Device, q: &Queue, name: &str, image: &RgbaImage) -> TextureView {
     let t = texture(
         d,
         name,
@@ -44,6 +59,57 @@ fn image_view(d: &Device, q: &Queue, name: &str, image: &RgbaImage) -> TextureVi
     );
     write(q, &t, 0, t.size(), &image.rgba);
     t.create_view(&Default::default())
+}
+// Keep each image at native texel density. The caller scales UVs into the occupied rectangle.
+fn image_array(
+    d: &Device,
+    q: &Queue,
+    label: &str,
+    images: &[&RgbaImage],
+) -> (TextureView, Vec<[f32; 2]>) {
+    let w = images.iter().map(|i| i.width).max().unwrap_or(1).max(1);
+    let h = images.iter().map(|i| i.height).max().unwrap_or(1).max(1);
+    let t = texture(
+        d,
+        label,
+        extent(w, h, images.len().max(1) as u32),
+        TextureFormat::Rgba8Unorm,
+        TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+        1,
+    );
+    let sizes = images
+        .iter()
+        .enumerate()
+        .map(|(layer, im)| {
+            if im.width > 0 && im.height > 0 {
+                q.write_texture(
+                    TexelCopyTextureInfo {
+                        origin: Origin3d {
+                            x: 0,
+                            y: 0,
+                            z: layer as u32,
+                        },
+                        ..t.as_image_copy()
+                    },
+                    &im.rgba,
+                    TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(im.width * 4),
+                        rows_per_image: Some(im.height),
+                    },
+                    extent(im.width, im.height, 1),
+                );
+            }
+            [im.width as f32 / w as f32, im.height as f32 / h as f32]
+        })
+        .collect();
+    (
+        t.create_view(&TextureViewDescriptor {
+            dimension: Some(TextureViewDimension::D2Array),
+            ..Default::default()
+        }),
+        sizes,
+    )
 }
 impl AtlasGpu {
     pub fn new(d: &Device, q: &Queue, assets: &PreparedAssets) -> Result<Self> {
@@ -118,6 +184,39 @@ impl AtlasGpu {
             5,
         );
         write(q, &tex, 0, tex.size(), &base);
+        let icon_pixels = base
+            .as_chunks::<1024>()
+            .0
+            .iter()
+            .map(|tile| {
+                std::array::from_fn(|y| {
+                    (0..16).fold(0, |bits, x| {
+                        bits | (u16::from(tile[(y * 16 + x) * 4 + 3] > 0) << x)
+                    })
+                })
+            })
+            .collect();
+        let mask_view = |label, bytes: &[u8]| -> Result<TextureView> {
+            ensure!(
+                bytes.len() == a.layers as usize * 256,
+                "invalid {label} array"
+            );
+            let tex = texture(
+                d,
+                label,
+                extent(16, 16, a.layers),
+                TextureFormat::R8Unorm,
+                usage,
+                1,
+            );
+            write(q, &tex, 0, tex.size(), bytes);
+            Ok(tex.create_view(&TextureViewDescriptor {
+                dimension: Some(TextureViewDimension::D2Array),
+                ..Default::default()
+            }))
+        };
+        let cmask = mask_view("block color masks", &a.cmask_bytes)?;
+        let emiss = mask_view("block emission masks", &a.emiss_bytes)?;
         let mut pixels = base;
         for mip in 1..5 {
             let w = 16usize >> mip;
@@ -176,14 +275,53 @@ impl AtlasGpu {
             mag_filter: FilterMode::Linear,
             ..Default::default()
         });
-        let font = assets
-            .gui
-            .get("font/default/font_00.png")
-            .or_else(|| assets.gui.get("ascii.png"))
-            .map_or_else(
-                || image_view(d, q, "fallback ASCII", &crate::ui::fallback_font()),
-                |img| image_view(d, q, "BTA font", img),
-            );
+        let gui = &assets.gui_sprites;
+        let (font, _) = if assets.font.page_count > 0 {
+            image_array(
+                d,
+                q,
+                "BTA font pages",
+                &gui.font_pages.iter().collect::<Vec<_>>(),
+            )
+        } else {
+            let fallback;
+            let image = if let Some(image) = assets.gui.get("ascii.png") {
+                image
+            } else {
+                fallback = crate::fallback_font::fallback_font();
+                &fallback
+            };
+            image_array(d, q, "fallback ASCII font", &[image])
+        };
+        let images = crate::ui::UiSprite::KEYS
+            .iter()
+            .map(|k| gui.get(k).unwrap())
+            .collect::<Vec<_>>();
+        let (sprites, sprite_sizes) = image_array(d, q, "native UI sprites", &images);
+        let (celestial, _) = image_array(d, q, "sun and moon", &[&gui.sun, &gui.moon]);
+        let empty = RgbaImage::default();
+        let images = bta_assets::entity_geo::ENTITY_TEXTURES
+            .iter()
+            .map(|(key, _)| assets.entity_geo.texture(key).unwrap_or(&empty))
+            .collect::<Vec<_>>();
+        let (skins, _) = image_array(d, q, "entity skins", &images);
+        let backdrop = gui
+            .load_title_background(0)
+            .ok()
+            .filter(|im| im.width > 0)
+            .map(|im| image_view(d, q, "title backdrop", &im))
+            .unwrap_or_else(|| {
+                image_view(
+                    d,
+                    q,
+                    "blank backdrop",
+                    &RgbaImage {
+                        width: 1,
+                        height: 1,
+                        rgba: vec![0, 0, 0, 255],
+                    },
+                )
+            });
         let background = image_view(
             d,
             q,
@@ -196,9 +334,17 @@ impl AtlasGpu {
         );
         Ok(Self {
             atlas,
+            cmask,
+            emiss,
+            icon_pixels,
             item_layers,
             light,
             font,
+            sprites,
+            backdrop,
+            skins,
+            celestial,
+            sprite_sizes,
             background,
             background_opaque: assets
                 .gui
@@ -210,12 +356,26 @@ impl AtlasGpu {
             last_light: None,
         })
     }
-    pub fn update(&mut self, q: &Queue, season: SeasonState, partial: f32, gamma: f32) {
-        let key = (season.ambient_brightness(partial), gamma.clamp(0., 1.));
+    pub fn update(
+        &mut self,
+        q: &Queue,
+        season: SeasonState,
+        partial: f32,
+        gamma: f32,
+        colorized: bool,
+    ) {
+        let key = (
+            season.ambient_brightness(partial),
+            gamma.clamp(0., 1.),
+            (!colorized).then(|| season.sky_darkness(partial)),
+        );
         if self.last_light == Some(key) {
             return;
         }
-        let rgba = LightmapHelper::generate_colorized_lightmap(key.0, key.1);
+        let rgba = match key.2 {
+            Some(dark) => LightmapHelper::generate_gray_lightmap(dark, key.1),
+            None => LightmapHelper::generate_colorized_lightmap(key.0, key.1),
+        };
         write(
             q,
             &self.light_texture,

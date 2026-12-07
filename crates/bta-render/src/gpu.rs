@@ -21,6 +21,7 @@ pub struct GpuContext {
     pub supports_mdi: bool,
     pub supports_mdi_count: bool,
     info: AdapterInfo,
+    unlocked_present_mode: PresentMode,
     window: Option<(Instance, Arc<Window>)>,
 }
 impl GpuContext {
@@ -79,18 +80,19 @@ impl GpuContext {
                 required_limits: adapter.limits(),
                 ..Default::default()
             }))?;
+            let mut unlocked_present_mode = PresentMode::Fifo;
             let target = if let (Some(surface), Some(w)) = (surface, &window) {
                 let s = w.inner_size();
                 let mut config = surface
                     .get_default_config(&adapter, s.width.max(1), s.height.max(1))
                     .context("incompatible window surface")?;
                 // Terrain, lightmap and UI are authored in display color space.
-                if let Some(f) = surface
-                    .get_capabilities(&adapter)
-                    .formats
+                let capabilities = surface.get_capabilities(&adapter);
+                unlocked_present_mode = [PresentMode::Immediate, PresentMode::Mailbox]
                     .into_iter()
-                    .find(|f| !f.is_srgb())
-                {
+                    .find(|m| capabilities.present_modes.contains(m))
+                    .unwrap_or(PresentMode::Fifo);
+                if let Some(f) = capabilities.formats.into_iter().find(|f| !f.is_srgb()) {
                     config.format = f;
                 }
                 surface.configure(&device, &config);
@@ -103,6 +105,7 @@ impl GpuContext {
                 queue,
                 target,
                 info,
+                unlocked_present_mode,
                 window: window.map(|w| (instance, w)),
                 supports_mdi,
                 supports_mdi_count: supports_mdi
@@ -110,6 +113,19 @@ impl GpuContext {
             });
         }
         bail!("no compatible graphics adapter (force_software={software})")
+    }
+    pub(crate) fn set_vsync(&mut self, vsync: bool) {
+        if let RenderTarget::Surface(surface, config) = &mut self.target {
+            let mode = if vsync {
+                PresentMode::Fifo
+            } else {
+                self.unlocked_present_mode
+            };
+            if mode != config.present_mode {
+                config.present_mode = mode;
+                surface.configure(&self.device, config);
+            }
+        }
     }
     pub fn adapter_info(&self) -> &AdapterInfo {
         &self.info
