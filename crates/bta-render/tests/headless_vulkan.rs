@@ -128,6 +128,10 @@ fn fixture_section() -> bta_world::SectionNeighborhood {
         pos: Default::default(),
         revision: 0,
         sections: std::array::from_fn(|_| None),
+        loaded: [false; 27],
+        height_maps: Default::default(),
+        temperature_maps: Default::default(),
+        humidity_maps: Default::default(),
         temperature_map: Arc::new([0.65; 256]),
         humidity_map: Arc::new([0.8; 256]),
         biome_registry: Default::default(),
@@ -157,6 +161,33 @@ fn check_mesher(assets: &PreparedAssets, table: &BlockTable) {
             },
         )
     };
+    let mut sparse = bta_core::chunk::ChunkData {
+        height_map: [128; 256],
+        ..Default::default()
+    };
+    let mut section = Box::new(ChunkSection::new(7));
+    section.set_block(8, 15, 8, GRASS);
+    section.set_block(15, 15, 8, GRASS);
+    sparse.sections[7] = Some(section);
+    assert!(sparse.sections[8..].iter().all(Option::is_none));
+    let mut world = World::new(0, WorldType::Flat);
+    world.blocks = table.clone();
+    world.insert_chunk(sparse, false);
+    let snapshot = world
+        .snapshot_section_3x3(bta_world::SectionPos { x: 0, y: 7, z: 0 })
+        .unwrap();
+    let grass = mesh(&snapshot, false);
+    let tops = &grass.quads[grass.buckets[1].start as usize..grass.buckets[1].end as usize];
+    let [top, edge] = tops else {
+        panic!("expected two grass top faces, got {}", tops.len());
+    };
+    let [top, edge] = [top.unpack(), edge.unpack()];
+    assert_eq!(top.origin, [128, 256, 128]);
+    assert_eq!(top.light, [0xf0; 4]);
+    // The corners facing the unloaded east chunk average its unknown light.
+    assert_eq!(edge.origin, [240, 256, 128]);
+    assert_eq!(edge.light, [0xf0, 0x70, 0x70, 0xf0]);
+
     let raw = mesh(&n, false);
     let merged = mesh(&n, true);
     assert_eq!(raw.buckets[1].len(), 64);
@@ -224,7 +255,7 @@ fn headless_vulkan() -> Result<()> {
     let assets = Arc::new(PreparedAssets::load_default()?);
     let blocks = BlockTable::from_registry(&assets.registry);
     check_mesher(&assets, &blocks);
-    let mut renderer = BtaRenderer::new_headless(assets, RendererConfig::default())?;
+    let mut renderer = BtaRenderer::new_headless(assets.clone(), RendererConfig::default())?;
     let info = renderer.adapter_info();
     println!(
         "Adapter {info:?}; MDI={}, MDI count={}",
@@ -402,5 +433,13 @@ fn headless_vulkan() -> Result<()> {
         &p[(4 * 317 + 3) * 4..(4 * 317 + 3) * 4 + 4],
         &[230, 40, 75, 255]
     );
+    let mut sim = bta_world::Sim::with_registry(prism, Arc::new(assets.registry.clone()))?;
+    sim.player.position = frame.camera_pos + DVec3::X * 2048.;
+    let unloaded = sim.unload_chunks_outside_radius(0)?;
+    assert!(!unloaded.is_empty());
+    renderer.evict_sections(&unloaded);
+    let stats = renderer.render_frame(&frame, &ui)?;
+    assert_eq!(stats.resident_sections, 0);
+    assert_eq!(stats.drawn_quads, 0);
     Ok(())
 }
