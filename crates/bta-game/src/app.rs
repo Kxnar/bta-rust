@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use bta_assets::PreparedAssets;
-use bta_render::{BtaRenderer, MeshOptions, RenderFrameInput, RendererConfig};
+use bta_render::{BtaRenderer, FrameDetails, MeshOptions, RenderFrameInput, RendererConfig};
 use bta_world::{BlockPos, Sim, World, WorldType, ids};
 use glam::{DVec3, Vec3};
 use serde::Serialize;
@@ -118,8 +118,10 @@ pub struct PlayOptions {
     pub colorized_lightmap: bool,
     pub master_volume: f32,
     pub mouse_sensitivity: f32,
-    /// Draw the HUD (and F3 overlay) into headless screenshots.
+    /// Draw the HUD into headless screenshots.
     pub hud: bool,
+    /// Also draw the F3 debug overlay into headless screenshots (implies `hud`).
+    pub f3: bool,
     /// Directory for scenario checkpoint screenshots.
     pub screenshot_dir: Option<PathBuf>,
 }
@@ -241,7 +243,25 @@ pub fn renderer_config(opts: &PlayOptions) -> RendererConfig {
             greedy_meshing: opts.greedy_meshing,
         },
         gpu_culling: opts.gpu_culling,
+        smooth_lighting: opts.smooth_lighting,
+        colorized_lightmap: opts.colorized_lightmap,
+        vsync: opts.vsync,
         ..Default::default()
+    }
+}
+
+/// Simulation-driven per-frame render state: BTA atmosphere (sky, fog, sunrise,
+/// celestial bodies, stars, clouds), the first-person hand with its swing/equip/bob
+/// animation and held item, the block-bounds selection outline and animated mobs.
+pub fn frame_details(
+    sim: &Sim,
+    render_distance: u32,
+    partial_tick: f32,
+    show_hand: bool,
+) -> FrameDetails<'_> {
+    FrameDetails {
+        show_hand: show_hand && !sim.player.dead,
+        ..FrameDetails::from_sim(sim, render_distance, partial_tick)
     }
 }
 

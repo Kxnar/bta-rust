@@ -124,9 +124,12 @@ pub struct PlayArgs {
     /// Render scenario screenshot checkpoints into this directory (implies rendering).
     #[arg(long)]
     pub screenshot_dir: Option<PathBuf>,
-    /// Draw the HUD and F3 overlay into headless screenshots.
+    /// Draw the in-game HUD into headless screenshots.
     #[arg(long)]
     pub hud: bool,
+    /// Draw the F3 debug overlay into headless screenshots (implies --hud).
+    #[arg(long)]
+    pub f3: bool,
     /// Frames (render) or ticks (simulation-only) to run before exiting.
     #[arg(long)]
     pub frames: Option<u32>,
@@ -274,7 +277,8 @@ fn play(a: PlayArgs) -> Result<ExitCode> {
     opts.camera = a.camera;
     opts.screenshot = a.screenshot.clone();
     opts.frames = a.frames;
-    opts.hud = a.hud;
+    opts.hud = a.hud || a.f3;
+    opts.f3 = a.f3;
     opts.screenshot_dir = a.screenshot_dir.clone();
 
     let load_assets = || -> Result<Option<bta_assets::PreparedAssets>> {

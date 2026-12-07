@@ -214,6 +214,7 @@ pub fn play_options(
         master_volume: config.master_volume,
         mouse_sensitivity: config.mouse_sensitivity,
         hud: false,
+        f3: false,
         screenshot_dir: None,
     }
 }

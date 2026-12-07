@@ -79,7 +79,6 @@ struct Session {
     use_timer: u32,
     hotbar: Option<u8>,
     last_space: Option<Instant>,
-    oxygen: f32,
     in_flight: usize,
 }
 
@@ -95,7 +94,8 @@ struct LiveApp {
     render_distance: u32,
     window: Option<Arc<Window>>,
     renderer: Option<BtaRenderer>,
-    renderer_key: Option<(u32, bool, bool)>,
+    /// Title backdrop currently uploaded to the renderer.
+    backdrop: Option<usize>,
     info: SystemInfo,
     audio: AudioEngine,
     materials: HashMap<u16, String>,
@@ -148,7 +148,7 @@ impl LiveApp {
             render_distance,
             window: None,
             renderer: None,
-            renderer_key: None,
+            backdrop: None,
             info: SystemInfo::default(),
             audio,
             materials,
@@ -190,19 +190,31 @@ impl LiveApp {
                 greedy_meshing: c.greedy_meshing,
             },
             gpu_culling: c.gpu_culling,
+            smooth_lighting: c.smooth_lighting,
+            colorized_lightmap: c.colorized_lightmap,
+            vsync: c.vsync || self.cli.as_ref().is_some_and(|o| o.vsync),
             ..Default::default()
         }
     }
 
+    /// Push the current options (VSync, smooth lighting, colorized lightmap, greedy
+    /// meshing, GPU culling, render distance) into the live renderer.
+    fn apply_renderer_config(&mut self) {
+        let mut config = self.renderer_config();
+        if let Some(r) = &mut self.renderer {
+            let (w, h) = r.gpu.dimensions();
+            (config.width, config.height) = (w, h);
+            r.update_config(config);
+            self.info.gpu_culling = self.launcher.config.gpu_culling && r.gpu.supports_mdi;
+        }
+    }
+
     fn ensure_renderer(&mut self) -> Result<()> {
-        let c = &self.launcher.config;
-        let key = (self.render_distance, c.greedy_meshing, c.gpu_culling);
-        if self.renderer.is_some() && self.renderer_key == Some(key) {
+        if self.renderer.is_some() {
+            self.apply_renderer_config();
             return Ok(());
         }
         let window = self.window.clone().context("no window")?;
-        // Release the old surface before creating a new one on the same window.
-        self.renderer = None;
         let config = self.renderer_config();
         let r = BtaRenderer::new_windowed(window, self.assets.clone(), config)
             .context("creating the Vulkan renderer")?;
@@ -215,7 +227,7 @@ impl LiveApp {
             self.info.gpu_culling
         );
         self.renderer = Some(r);
-        self.renderer_key = Some(key);
+        self.backdrop = None;
         Ok(())
     }
 
@@ -266,7 +278,6 @@ impl LiveApp {
             use_timer: 0,
             hotbar: None,
             last_space: None,
-            oxygen: 1.0,
             in_flight: 0,
         });
         self.gui.stack.clear();
@@ -389,7 +400,7 @@ impl LiveApp {
             }
             KeyCode::F2 => self.screenshot = true,
             KeyCode::Escape => match self.gui.top().cloned() {
-                Some(Screen::Title) | Some(Screen::Loading(_)) => {}
+                Some(Screen::Title) | Some(Screen::Loading(_)) | Some(Screen::Death) => {}
                 Some(Screen::Inventory) => {
                     self.gui.pop();
                     self.close_inventory();
@@ -524,10 +535,21 @@ impl LiveApp {
                 SimEvent::Pickup(_) => self.audio.play_event("random.pop", 0.2, 1.4),
             }
         }
-        if app::eye_underwater(&s.sim, eye) && !s.sim.player.creative {
-            s.oxygen = (s.oxygen - 1.0 / 300.0).max(0.0);
-        } else {
-            s.oxygen = (s.oxygen + 1.0 / 60.0).min(1.0);
+        // Doors, trapdoors, buttons, levers, chests... queued by this tick.
+        for &(pos, key) in s.sim.interaction_sounds() {
+            self.audio
+                .play_positional(key, center(pos), listener, 1.0, 1.0);
+        }
+        // Death opens the game-over screen; a respawn closes it again.
+        let dead = s.sim.player.dead;
+        if dead && self.gui.top() != Some(&Screen::Death) {
+            if self.gui.top() == Some(&Screen::Inventory) {
+                self.gui.pop();
+                s.sim.screen = None;
+            }
+            self.gui.push(Screen::Death);
+        } else if !dead && self.gui.top() == Some(&Screen::Death) {
+            self.gui.pop();
         }
         // Using a workbench/chest/furnace opens the inventory screen.
         if s.sim.screen.is_some() && self.gui.in_game() {
@@ -634,6 +656,14 @@ impl LiveApp {
                     }
                 }
                 Action::Resume => self.gui.stack.clear(),
+                Action::Respawn => self.queue(InputCommand::Respawn),
+                Action::DeleteWorld(dir) => {
+                    match self.launcher.worlds.delete_world(&dir) {
+                        Ok(()) => self.gui.set_status(format!("Deleted {dir}")),
+                        Err(e) => self.gui.set_status(format!("delete failed: {e:#}")),
+                    }
+                    self.refresh_worlds();
+                }
                 Action::SaveWorld => match self.save_session() {
                     Ok(()) if self.session.as_ref().is_some_and(|s| !s.persistent) => self
                         .gui
@@ -646,16 +676,15 @@ impl LiveApp {
                     let _ = self.save_session();
                     el.exit();
                 }
-                Action::ConfigChanged { rebuild } => {
+                Action::ConfigChanged { rebuild: _ } => {
                     if let Err(e) = self.launcher.save_config() {
                         self.gui.set_status(format!("saving options failed: {e:#}"));
                     }
                     self.audio
                         .set_master_volume(self.launcher.config.master_volume);
                     self.render_distance = self.launcher.config.render_distance;
-                    if rebuild && self.renderer.is_some() {
-                        self.ensure_renderer()?;
-                    }
+                    // Applied live: no renderer or surface rebuild.
+                    self.apply_renderer_config();
                 }
                 Action::Craft(name) => self.queue(InputCommand::Craft(name)),
                 Action::PickCreative(id) => self.queue(InputCommand::PickCreative(id)),
@@ -686,7 +715,13 @@ impl LiveApp {
         let mut off = BtaRenderer::new_headless(self.assets.clone(), config)?;
         off.set_season(s.sim.seasons);
         off.flush_all_meshes(&mut s.sim.world, input.camera_pos)?;
-        off.render_frame(input, &self.ui)?;
+        let details = app::frame_details(
+            &s.sim,
+            self.render_distance,
+            input.partial_tick,
+            self.gui.shows_hand(),
+        );
+        off.render_frame_with_details(input, &details, &self.ui)?;
         let millis = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -785,7 +820,7 @@ impl LiveApp {
                 fov,
                 alpha as f32,
                 |id| renderer.item_icon_layer(id),
-                true,
+                self.gui.shows_hand(),
             );
         }
         let debug = {
@@ -816,15 +851,16 @@ impl LiveApp {
         };
         let renderer = self.renderer.as_ref().unwrap();
         let icon = |id| renderer.item_icon_layer(id);
+        let measure = |t: &str| renderer.measure_text(t, 1.0);
         let mut config = self.launcher.config.clone();
         let mut ctx = GuiContext {
             config: &mut config,
             sim: self.session.as_ref().map(|s| &s.sim),
             assets: &self.assets,
             icon: &icon,
+            measure: &measure,
             info: &self.info,
             debug: Some(&debug),
-            oxygen: self.session.as_ref().map(|s| s.oxygen),
             preparing: self.preparing.is_some(),
         };
         let actions = self
@@ -832,7 +868,25 @@ impl LiveApp {
             .draw(&mut self.ui, w as f32, h as f32, &self.input, &mut ctx);
         self.launcher.config = config;
         let renderer = self.renderer.as_mut().unwrap();
-        match renderer.render_frame(&input, &self.ui) {
+        if let Some(i) = self.gui.backdrop.filter(|i| self.backdrop != Some(*i)) {
+            if let Err(e) = renderer.set_title_backdrop(i) {
+                tracing::warn!("title backdrop {i}: {e:#}");
+            }
+            self.backdrop = Some(i);
+        }
+        let details = match &self.session {
+            Some(s) => app::frame_details(
+                &s.sim,
+                self.render_distance,
+                alpha as f32,
+                self.gui.shows_hand(),
+            ),
+            None => bta_render::FrameDetails {
+                show_hand: false,
+                ..Default::default()
+            },
+        };
+        match renderer.render_frame_with_details(&input, &details, &self.ui) {
             Ok(stats) => {
                 self.frame_errors = 0;
                 // Frame-to-frame interval: what the player actually sees.

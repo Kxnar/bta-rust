@@ -1,25 +1,69 @@
-//! Native Vulkan 2D GUI built on [`bta_render::UiDrawList`]: launcher/title screen,
-//! world selection and creation, options, pause menu, inventory/crafting overlay,
-//! the in-game HUD and the F3 performance/debug overlay.
+//! Native Vulkan 2D GUI built on [`bta_render::UiDrawList`], laid out like Better than
+//! Adventure! 8.0.1: title screen (`ScreenMainMenu`), world selection and creation,
+//! asset packs, options, pause menu, death screen, inventory/crafting containers, the
+//! in-game HUD and the F3 debug overlay.
+//!
+//! Layout happens in Minecraft's logical "GUI pixels" (`lw x lh`, see [`gui_scale`]);
+//! [`Ui`] multiplies by the integer GUI scale when emitting draw commands, so every
+//! sprite lands on whole device pixels. Widgets use the real BTA sprites (9-slice stone
+//! buttons, hotbar, hearts, container backgrounds, tooltips) and the proportional BTA
+//! font through a measuring callback (`BtaRenderer::measure_text`).
 //!
 //! Everything here is immediate mode and pure: screens draw into a draw list from
 //! read-only game state and return [`Action`]s that the app applies afterwards.
 
 use crate::config::{GameConfig, PrismWorldSummary, RENDER_DISTANCE_RANGE, WorldSummary};
 use bta_assets::PreparedAssets;
-use bta_render::{UiDrawList, UiTexture};
+use bta_render::{UiDrawList, UiSprite};
 use bta_world::{BlockPos, ItemStack, Sim, WorldType, inventory::block_item};
 use std::path::PathBuf;
+use std::time::{Duration, Instant};
 
 pub type Rgba = [u8; 4];
 pub const WHITE: Rgba = [255, 255, 255, 255];
+/// `0xA0A0A0`: labels, hints and disabled button text.
 pub const GRAY: Rgba = [160, 160, 160, 255];
-pub const DARK: Rgba = [80, 80, 80, 255];
-pub const YELLOW: Rgba = [255, 255, 160, 255];
-pub const GREEN: Rgba = [120, 255, 120, 255];
-pub const RED: Rgba = [255, 96, 96, 255];
+/// `0x808080`: secondary world-list lines.
+pub const DARK_GRAY: Rgba = [128, 128, 128, 255];
+/// `0x404040`: container titles (drawn without shadow).
+pub const CONTAINER_TEXT: Rgba = [64, 64, 64, 255];
+pub const BUTTON_TEXT: Rgba = [0xE0, 0xE0, 0xE0, 255];
+pub const BUTTON_HOVER: Rgba = [0xFF, 0xFF, 0xA0, 255];
+pub const BUTTON_DISABLED: Rgba = [0xA0, 0xA0, 0xA0, 255];
+pub const YELLOW: Rgba = [0xFF, 0xFF, 0xA0, 255];
+pub const SPLASH: Rgba = [0xFF, 0xFF, 0x00, 255];
+pub const RED: Rgba = [0xFF, 0x55, 0x55, 255];
 
-/// Mouse and keyboard state the GUI reads for one frame.
+/// 9-slice borders `[left, top, right, bottom]` of `button.png`/`button_highlighted.png`.
+pub const BUTTON_CUTS: [f32; 4] = [2.0, 2.0, 2.0, 3.0];
+/// 9-slice border of `button_disabled.png`.
+pub const BUTTON_DISABLED_CUTS: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+/// 9-slice border of `tooltip/default/border.png`.
+pub const TOOLTIP_CUTS: [f32; 4] = [3.0, 3.0, 3.0, 3.0];
+/// Seconds each title backdrop is shown.
+pub const BACKDROP_SECONDS: f32 = 20.0;
+const BACKDROP_FADE: f32 = 0.6;
+const DOUBLE_CLICK: Duration = Duration::from_millis(300);
+
+/// `176x166` container backgrounds inside their `256x256` textures.
+const CONTAINER_UV: [f32; 4] = [0.0, 0.0, 176.0 / 256.0, 166.0 / 256.0];
+/// One `18x18` slot frame cut from `inventory.png` (the first main-inventory slot).
+const SLOT_UV: [f32; 4] = [7.0 / 256.0, 83.0 / 256.0, 25.0 / 256.0, 101.0 / 256.0];
+
+/// Slot item origins (top-left of the 16x16 icon) inside `inventory.png`.
+pub mod layout {
+    pub const MAIN: [f32; 2] = [8.0, 84.0];
+    pub const HOTBAR: [f32; 2] = [8.0, 142.0];
+    pub const ARMOR: [f32; 2] = [8.0, 8.0];
+    pub const CRAFT_2X2: [f32; 2] = [88.0, 26.0];
+    pub const CRAFT_2X2_OUT: [f32; 2] = [144.0, 36.0];
+    /// `crafting.png`: 3x3 grid and result slot.
+    pub const CRAFT_3X3: [f32; 2] = [30.0, 17.0];
+    pub const CRAFT_3X3_OUT: [f32; 2] = [124.0, 35.0];
+    pub const PITCH: f32 = 18.0;
+}
+
+/// Mouse and keyboard state the GUI reads for one frame (device pixels).
 #[derive(Clone, Debug, Default)]
 pub struct UiInput {
     pub mouse: [f32; 2],
@@ -48,26 +92,31 @@ impl UiInput {
     }
 }
 
-/// Minecraft-style GUI scale: the largest integer scale keeping a 320x240 canvas.
+/// Minecraft/BTA integer GUI scale (2..=4): 1280x720 -> 3, a `427x240` logical canvas.
 pub fn gui_scale(w: f32, h: f32) -> f32 {
-    let mut s = 1.0;
-    while s < 4.0 && w / (s + 1.0) >= 320.0 && h / (s + 1.0) >= 240.0 {
-        s += 1.0;
-    }
-    s
+    ((w / 320.0).min(h / 240.0).floor().max(0.0) as u32).clamp(2, 4) as f32
 }
 
 fn inside(r: [f32; 4], p: [f32; 2]) -> bool {
     p[0] >= r[0] && p[1] >= r[1] && p[0] < r[0] + r[2] && p[1] < r[1] + r[3]
 }
 
-/// Immediate-mode drawing helper bound to one frame.
+/// Immediate-mode drawing helper bound to one frame. All coordinates are logical
+/// GUI pixels unless a method says otherwise.
 pub struct Ui<'a> {
     pub list: &'a mut UiDrawList,
+    /// Device pixel size of the target.
     pub w: f32,
     pub h: f32,
+    /// Integer GUI scale.
     pub s: f32,
+    /// Logical (scaled) size: `ceil(w / s) x ceil(h / s)`.
+    pub lw: f32,
+    pub lh: f32,
     pub input: &'a UiInput,
+    /// Cursor in logical pixels.
+    pub mouse: [f32; 2],
+    measure: &'a dyn Fn(&str) -> f32,
     drag: &'a mut Option<u32>,
     next_id: u32,
     /// Set when a widget consumed the click this frame.
@@ -75,106 +124,164 @@ pub struct Ui<'a> {
 }
 
 impl<'a> Ui<'a> {
+    /// `measure` returns a string's width in logical pixels at scale 1.
     pub fn new(
         list: &'a mut UiDrawList,
         w: f32,
         h: f32,
         input: &'a UiInput,
         drag: &'a mut Option<u32>,
+        measure: &'a dyn Fn(&str) -> f32,
     ) -> Self {
         if !input.down {
             *drag = None;
         }
+        let s = gui_scale(w, h);
         Self {
             list,
             w,
             h,
-            s: gui_scale(w, h),
+            s,
+            lw: (w / s).ceil(),
+            lh: (h / s).ceil(),
             input,
+            mouse: [input.mouse[0] / s, input.mouse[1] / s],
+            measure,
             drag,
             next_id: 0,
             consumed: false,
         }
     }
 
-    pub fn background(&mut self) {
-        let tile = 32.0 * self.s;
-        self.list.textured_rect(
-            [0.0, 0.0, self.w, self.h],
-            UiTexture::Background,
-            [0.0, 0.0, self.w / tile, self.h / tile],
-            [64, 64, 64, 255],
-        );
+    /// Logical rectangle to device pixels.
+    pub fn px(&self, r: [f32; 4]) -> [f32; 4] {
+        r.map(|v| v * self.s)
     }
 
-    pub fn dim(&mut self) {
-        self.list
-            .rect([0.0, 0.0, self.w, self.h], [16, 16, 16, 150]);
+    pub fn fill(&mut self, r: [f32; 4], color: Rgba) {
+        let r = self.px(r);
+        self.list.rect(r, color);
     }
 
-    pub fn text(&mut self, pos: [f32; 2], t: &str, color: Rgba) {
-        self.list.text_shadow(pos, t, self.s, color);
-    }
-
-    pub fn text_scaled(&mut self, pos: [f32; 2], t: &str, scale: f32, color: Rgba) {
-        self.list.text_shadow(pos, t, scale, color);
-    }
-
-    pub fn text_width(&self, t: &str) -> f32 {
-        t.chars().count() as f32 * 8.0 * self.s
-    }
-
-    /// Largest integer text scale (at most the GUI scale) at which `t` fits `width`.
-    pub fn fit_scale(&self, t: &str, width: f32) -> f32 {
-        let n = t.chars().count().max(1) as f32;
-        let mut sc = self.s;
-        while sc > 1.0 && n * 8.0 * sc > width {
-            sc -= 1.0;
+    /// Vertical gradient, one band per logical row (Minecraft's `drawGradientRect`).
+    pub fn gradient(&mut self, r: [f32; 4], top: Rgba, bottom: Rgba) {
+        let rows = r[3].ceil().max(1.0) as usize;
+        for i in 0..rows {
+            let t = if rows > 1 {
+                i as f32 / (rows - 1) as f32
+            } else {
+                0.0
+            };
+            let c: Rgba = std::array::from_fn(|k| {
+                (f32::from(top[k]) * (1.0 - t) + f32::from(bottom[k]) * t) as u8
+            });
+            let h = (r[3] - i as f32).min(1.0);
+            self.fill([r[0], r[1] + i as f32, r[2], h], c);
         }
-        sc
     }
 
-    /// Label centered inside a widget rectangle, shrunk to fit its width.
-    fn label_in(&mut self, r: [f32; 4], t: &str, color: Rgba) {
-        let sc = self.fit_scale(t, r[2] - 4.0 * self.s);
-        let tw = t.chars().count() as f32 * 8.0 * sc;
-        self.list.text_shadow(
-            [r[0] + (r[2] - tw) / 2.0, r[1] + (r[3] - 8.0 * sc) / 2.0],
-            t,
-            sc,
-            color,
-        );
-    }
-
-    pub fn centered(&mut self, cx: f32, y: f32, t: &str, color: Rgba) {
-        let x = cx - self.text_width(t) / 2.0;
-        self.text([x, y], t, color);
-    }
-
-    pub fn panel(&mut self, r: [f32; 4]) {
+    pub fn sprite(&mut self, sprite: UiSprite, x: f32, y: f32, w: f32, h: f32, tint: Rgba) {
         let s = self.s;
-        self.list.rect(r, [0, 0, 0, 255]);
-        self.list.rect(
-            [r[0] + s, r[1] + s, r[2] - 2.0 * s, r[3] - 2.0 * s],
-            [198, 198, 198, 255],
-        );
-        self.list.rect(
-            [
-                r[0] + 2.0 * s,
-                r[1] + 2.0 * s,
-                r[2] - 4.0 * s,
-                r[3] - 4.0 * s,
-            ],
-            [170, 170, 170, 255],
+        self.list.sprite(sprite, x * s, y * s, w * s, h * s, tint);
+    }
+
+    pub fn sprite_uv(&mut self, sprite: UiSprite, r: [f32; 4], uv: [f32; 4], tint: Rgba) {
+        let [x, y, w, h] = self.px(r);
+        self.list.sprite_uv(sprite, x, y, w, h, uv, tint);
+    }
+
+    /// 9-slice sprite with source borders `cuts` (texels; 1 texel = 1 logical pixel).
+    pub fn nine(&mut self, sprite: UiSprite, r: [f32; 4], cuts: [f32; 4], tint: Rgba) {
+        let [x, y, w, h] = self.px(r);
+        self.list.nine_slice(sprite, x, y, w, h, cuts, self.s, tint);
+    }
+
+    /// Opaque full-screen black first, so the renderer can skip the 3D scene.
+    pub fn opaque_base(&mut self) {
+        self.list.rect([0.0, 0.0, self.w, self.h], [0, 0, 0, 255]);
+    }
+
+    /// BTA options-style background: `background.png` tiled every 32 logical pixels,
+    /// tinted `#404040`.
+    pub fn dirt_background(&mut self) {
+        self.opaque_base();
+        self.dirt([0.0, 0.0, self.lw, self.lh], [64, 64, 64, 255]);
+    }
+
+    /// Dirt tiles over a logical rectangle (tile origin follows the rectangle).
+    pub fn dirt(&mut self, r: [f32; 4], tint: Rgba) {
+        let [x, y, w, h] = self.px(r);
+        // background.png is 16x16; one tile spans 32 logical pixels.
+        self.list.nine_slice(
+            UiSprite::DirtBackground,
+            x,
+            y,
+            w,
+            h,
+            [0.0; 4],
+            2.0 * self.s,
+            tint,
         );
     }
 
-    pub fn dark_panel(&mut self, r: [f32; 4]) {
-        self.list.rect(r, [0, 0, 0, 170]);
+    /// `drawDefaultBackground` over a live world: dark translucent gradient.
+    pub fn world_scrim(&mut self) {
+        let r = [0.0, 0.0, self.lw, self.lh];
+        self.gradient(r, [16, 16, 16, 0xC0], [16, 16, 16, 0xD0]);
+    }
+
+    /// Text width in logical pixels.
+    pub fn width(&self, t: &str) -> f32 {
+        (self.measure)(t)
+    }
+
+    /// Shadowed text at a logical position (snapped to device pixels).
+    pub fn text(&mut self, x: f32, y: f32, t: &str, color: Rgba) {
+        let s = self.s;
+        self.list
+            .text_shadow([(x * s).round(), (y * s).round()], t, s, color);
+    }
+
+    /// Text without shadow (container titles).
+    pub fn text_flat(&mut self, x: f32, y: f32, t: &str, color: Rgba) {
+        let s = self.s;
+        self.list
+            .text([(x * s).round(), (y * s).round()], t, s, color);
+    }
+
+    /// Shadowed text centered on `cx`.
+    pub fn centered(&mut self, cx: f32, y: f32, t: &str, color: Rgba) {
+        let x = cx - self.width(t) / 2.0;
+        self.text(x, y, t, color);
+    }
+
+    /// Shadowed text drawn at an extra integer `zoom` over the GUI scale.
+    pub fn text_zoom(&mut self, cx: f32, y: f32, t: &str, zoom: f32, color: Rgba) {
+        let s = self.s * zoom;
+        let x = cx * self.s - self.width(t) * s / 2.0;
+        self.list
+            .text_shadow([x.round(), (y * self.s).round()], t, s, color);
+    }
+
+    /// `t` shortened with "..." so it fits `max` logical pixels.
+    pub fn ellipsize(&self, t: &str, max: f32) -> String {
+        if self.width(t) <= max {
+            return t.to_string();
+        }
+        let dots = self.width("...");
+        let mut out = String::new();
+        for c in t.chars() {
+            out.push(c);
+            if self.width(&out) + dots > max {
+                out.pop();
+                break;
+            }
+        }
+        out + "..."
     }
 
     pub fn hovered(&self, r: [f32; 4]) -> bool {
-        inside(r, self.input.mouse)
+        inside(r, self.mouse)
     }
 
     fn clicked(&mut self, r: [f32; 4]) -> bool {
@@ -185,47 +292,38 @@ impl<'a> Ui<'a> {
         hit
     }
 
+    /// The stone button body (normal, highlighted or disabled sprite).
+    fn button_body(&mut self, r: [f32; 4], enabled: bool, hover: bool) {
+        match (enabled, hover) {
+            (false, _) => self.nine(UiSprite::ButtonDisabled, r, BUTTON_DISABLED_CUTS, WHITE),
+            (true, true) => self.nine(UiSprite::ButtonHighlighted, r, BUTTON_CUTS, WHITE),
+            (true, false) => self.nine(UiSprite::Button, r, BUTTON_CUTS, WHITE),
+        }
+    }
+
+    fn button_label(&mut self, r: [f32; 4], label: &str, color: Rgba) {
+        let t = self.ellipsize(label, r[2] - 6.0);
+        self.centered(r[0] + r[2] / 2.0, r[1] + (r[3] - 8.0) / 2.0, &t, color);
+    }
+
+    /// BTA 9-slice stone button; returns true when clicked.
     pub fn button(&mut self, r: [f32; 4], label: &str, enabled: bool) -> bool {
-        let s = self.s;
         let hover = enabled && self.hovered(r);
-        let fill = match (enabled, hover) {
-            (false, _) => [44, 44, 44, 255],
-            (true, true) => [126, 136, 191, 255],
-            (true, false) => [111, 111, 111, 255],
-        };
-        self.list.rect(r, [0, 0, 0, 255]);
-        self.list
-            .rect([r[0] + s, r[1] + s, r[2] - 2.0 * s, r[3] - 2.0 * s], fill);
-        let hi = if enabled {
-            [170, 170, 170, 255]
-        } else {
-            [70, 70, 70, 255]
-        };
-        self.list.rect([r[0] + s, r[1] + s, r[2] - 2.0 * s, s], hi);
-        self.list.rect(
-            [r[0] + s, r[1] + r[3] - 2.0 * s, r[2] - 2.0 * s, s],
-            [60, 60, 60, 255],
-        );
+        self.button_body(r, enabled, hover);
         let color = match (enabled, hover) {
-            (false, _) => GRAY,
-            (true, true) => YELLOW,
-            _ => [224, 224, 224, 255],
+            (false, _) => BUTTON_DISABLED,
+            (true, true) => BUTTON_HOVER,
+            (true, false) => BUTTON_TEXT,
         };
-        self.label_in(r, label, color);
+        self.button_label(r, label, color);
         enabled && self.clicked(r)
     }
 
-    /// Horizontal slider over `0..=1`. Returns `Some(v)` while dragging; the caller
-    /// commits when [`Ui::slider_released`] reports the drag ended.
+    /// Horizontal slider over `0..=1`: disabled-button track with an 8 px stone knob.
+    /// Returns `Some(v)` while dragging; [`Ui::dragging`] reports when the drag ends.
     pub fn slider(&mut self, r: [f32; 4], label: &str, value: f32) -> Option<f32> {
         let id = self.next_id;
         self.next_id += 1;
-        let s = self.s;
-        self.list.rect(r, [0, 0, 0, 255]);
-        self.list.rect(
-            [r[0] + s, r[1] + s, r[2] - 2.0 * s, r[3] - 2.0 * s],
-            [40, 40, 40, 255],
-        );
         if self.input.pressed && !self.consumed && self.hovered(r) {
             *self.drag = Some(id);
             self.consumed = true;
@@ -233,24 +331,13 @@ impl<'a> Ui<'a> {
         let active = *self.drag == Some(id);
         let mut v = value.clamp(0.0, 1.0);
         if active {
-            v = ((self.input.mouse[0] - r[0] - 4.0 * s) / (r[2] - 8.0 * s)).clamp(0.0, 1.0);
+            v = ((self.mouse[0] - r[0] - 4.0) / (r[2] - 8.0)).clamp(0.0, 1.0);
         }
-        let knob = [r[0] + v * (r[2] - 8.0 * s), r[1], 8.0 * s, r[3]];
-        self.list.rect(knob, [0, 0, 0, 255]);
-        self.list.rect(
-            [
-                knob[0] + s,
-                knob[1] + s,
-                knob[2] - 2.0 * s,
-                knob[3] - 2.0 * s,
-            ],
-            if active || self.hovered(r) {
-                [160, 170, 220, 255]
-            } else {
-                [140, 140, 140, 255]
-            },
-        );
-        self.label_in(r, label, WHITE);
+        let hover = active || self.hovered(r);
+        self.nine(UiSprite::ButtonDisabled, r, BUTTON_DISABLED_CUTS, WHITE);
+        let knob = [(r[0] + v * (r[2] - 8.0)).round(), r[1], 8.0, r[3]];
+        self.button_body(knob, true, hover);
+        self.button_label(r, label, if hover { BUTTON_HOVER } else { BUTTON_TEXT });
         active.then_some(v)
     }
 
@@ -258,7 +345,7 @@ impl<'a> Ui<'a> {
         self.drag.is_some()
     }
 
-    /// Single-line text field; returns true when the text changed.
+    /// Minecraft text field (`#A0A0A0` frame, black body); returns true on edits.
     pub fn text_field(
         &mut self,
         r: [f32; 4],
@@ -266,13 +353,8 @@ impl<'a> Ui<'a> {
         focused: bool,
         max: usize,
     ) -> bool {
-        let s = self.s;
-        self.list
-            .rect(r, if focused { WHITE } else { [160, 160, 160, 255] });
-        self.list.rect(
-            [r[0] + s, r[1] + s, r[2] - 2.0 * s, r[3] - 2.0 * s],
-            [0, 0, 0, 255],
-        );
+        self.fill([r[0] - 1.0, r[1] - 1.0, r[2] + 2.0, r[3] + 2.0], GRAY);
+        self.fill(r, [0, 0, 0, 255]);
         let mut changed = false;
         if focused {
             for c in self.input.text.chars() {
@@ -285,59 +367,51 @@ impl<'a> Ui<'a> {
                 changed |= text.pop().is_some();
             }
         }
-        let caret = if focused { "_" } else { "" };
-        let shown = format!("{text}{caret}");
-        let fit = ((r[2] - 8.0 * s) / (8.0 * s)).max(1.0) as usize;
-        let tail: String = shown
-            .chars()
-            .skip(shown.chars().count().saturating_sub(fit))
-            .collect();
-        self.text(
-            [r[0] + 4.0 * s, r[1] + (r[3] - 8.0 * s) / 2.0],
-            &tail,
-            WHITE,
-        );
+        let shown = if focused {
+            format!("{text}_")
+        } else {
+            text.clone()
+        };
+        let room = r[2] - 8.0;
+        let mut tail: Vec<char> = shown.chars().collect();
+        while !tail.is_empty() && self.width(&tail.iter().collect::<String>()) > room {
+            tail.remove(0);
+        }
+        let tail: String = tail.into_iter().collect();
+        self.text(r[0] + 4.0, r[1] + (r[3] - 8.0) / 2.0, &tail, BUTTON_TEXT);
         changed
     }
 
-    /// Inventory slot with optional item icon and count; returns true when clicked.
-    pub fn slot(
-        &mut self,
-        x: f32,
-        y: f32,
-        item: Option<ItemStack>,
-        icon: &dyn Fn(u16) -> u16,
-        highlight: bool,
-    ) -> bool {
-        let s = self.s;
-        let r = [x, y, 18.0 * s, 18.0 * s];
-        self.list.rect(r, [55, 55, 55, 255]);
-        self.list.rect(
-            [x + s, y + s, 16.0 * s + s, 16.0 * s + s],
-            [255, 255, 255, 255],
+    /// One `18x18` slot frame whose 16x16 item area starts at `(x, y)`.
+    pub fn slot_frame(&mut self, x: f32, y: f32) {
+        self.sprite_uv(
+            UiSprite::ContainerInventory,
+            [x - 1.0, y - 1.0, 18.0, 18.0],
+            SLOT_UV,
+            WHITE,
         );
-        self.list.rect(
-            [x + s, y + s, 16.0 * s, 16.0 * s],
-            if highlight {
-                [200, 200, 120, 255]
-            } else {
-                [139, 139, 139, 255]
-            },
-        );
-        if let Some(it) = item {
-            self.list
-                .atlas_icon([x + s, y + s, 16.0 * s, 16.0 * s], icon(it.id));
-            if it.count > 1 {
-                let t = it.count.to_string();
-                let tx = x + 17.0 * s - self.text_width(&t);
-                self.text([tx, y + 10.0 * s], &t, WHITE);
-            }
+    }
+
+    /// BTA tooltip: tiled `inner.png` under a 9-slice `border.png`.
+    pub fn tooltip(&mut self, lines: &[String]) {
+        if lines.is_empty() {
+            return;
         }
-        if self.hovered(r) {
-            self.list
-                .rect([x + s, y + s, 16.0 * s, 16.0 * s], [255, 255, 255, 80]);
+        let tw = lines.iter().map(|l| self.width(l)).fold(0.0, f32::max);
+        let th = 8.0 + 10.0 * (lines.len() - 1) as f32;
+        let mut x = self.mouse[0] + 12.0;
+        let mut y = self.mouse[1] - 12.0;
+        if x + tw + 4.0 > self.lw {
+            x = (self.mouse[0] - 16.0 - tw).max(4.0);
         }
-        self.clicked(r)
+        y = y.clamp(4.0, (self.lh - th - 4.0).max(4.0));
+        let r = [x - 4.0, y - 4.0, tw + 8.0, th + 8.0];
+        self.nine(UiSprite::TooltipInner, r, [0.0; 4], WHITE);
+        self.nine(UiSprite::TooltipBorder, r, TOOLTIP_CUTS, WHITE);
+        for (i, l) in lines.iter().enumerate() {
+            let c = if i == 0 { WHITE } else { GRAY };
+            self.text(x, y + i as f32 * 10.0, l, c);
+        }
     }
 }
 
@@ -376,9 +450,13 @@ pub enum Screen {
     Title,
     Worlds,
     Create,
+    AssetPacks,
     Options,
     Pause,
     Inventory,
+    Death,
+    /// Confirm deleting the native world with this directory name.
+    ConfirmDelete(String),
     Loading(String),
 }
 
@@ -417,6 +495,7 @@ pub enum Action {
     QuickOverworld,
     Prepare,
     ImportPrism(usize),
+    DeleteWorld(String),
     CreateWorld {
         name: String,
         seed: i64,
@@ -426,8 +505,9 @@ pub enum Action {
     Resume,
     SaveWorld,
     SaveQuit,
+    Respawn,
     Quit,
-    /// Options changed; `rebuild` means the renderer must be recreated.
+    /// Options changed; `rebuild` means meshes/renderer state must be refreshed.
     ConfigChanged {
         rebuild: bool,
     },
@@ -449,27 +529,50 @@ pub struct GuiState {
     pub stack: Vec<Screen>,
     pub drag: Option<u32>,
     pub selected_world: Option<usize>,
+    pub selected_prism: Option<usize>,
+    /// World list scroll, logical pixels.
     pub scroll: f32,
     pub form: CreateForm,
     pub native: Vec<WorldSummary>,
     pub prism: Vec<PrismWorldSummary>,
-    pub status: Option<(String, std::time::Instant)>,
+    pub status: Option<(String, Instant)>,
     pub show_f3: bool,
     pub tab: InvTab,
     pub held_slot: Option<usize>,
     pub palette_scroll: f32,
+    pub craft_page: usize,
     pub craftable: Vec<Craftable>,
+    /// Title backdrop the screen wants displayed (`BtaRenderer::set_title_backdrop`).
+    pub backdrop: Option<usize>,
+    /// Splash shown under the logo.
+    pub splash: &'static str,
     craft_key: Option<[Option<ItemStack>; 36]>,
     /// Pending options commit (slider drag ended).
     options_dirty: Option<bool>,
+    title_since: Instant,
+    backdrop_seed: usize,
+    held_name: Option<(u16, Instant)>,
+    last_click: Option<(usize, Instant)>,
 }
+
+const SPLASHES: &[&str] = &[
+    "Better than Adventure!",
+    "Now in Rust!",
+    "Vulkan powered!",
+    "Seasons included!",
+    "100% native!",
+];
 
 impl Default for GuiState {
     fn default() -> Self {
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs() as usize);
         Self {
             stack: vec![],
             drag: None,
             selected_world: None,
+            selected_prism: None,
             scroll: 0.0,
             form: CreateForm::default(),
             native: vec![],
@@ -479,9 +582,16 @@ impl Default for GuiState {
             tab: InvTab::Inventory,
             held_slot: None,
             palette_scroll: 0.0,
+            craft_page: 0,
             craftable: vec![],
+            backdrop: None,
+            splash: SPLASHES[0],
             craft_key: None,
             options_dirty: None,
+            title_since: Instant::now(),
+            backdrop_seed: seed,
+            held_name: None,
+            last_click: None,
         }
     }
 }
@@ -491,10 +601,12 @@ pub struct GuiContext<'a> {
     pub config: &'a mut GameConfig,
     pub sim: Option<&'a Sim>,
     pub assets: &'a PreparedAssets,
+    /// Atlas layer of an item's 2D icon (`BtaRenderer::item_icon_layer`).
     pub icon: &'a dyn Fn(u16) -> u16,
+    /// Logical width of a string at scale 1 (`BtaRenderer::measure_text(t, 1.0)`).
+    pub measure: &'a dyn Fn(&str) -> f32,
     pub info: &'a SystemInfo,
     pub debug: Option<&'a DebugInfo>,
-    pub oxygen: Option<f32>,
     pub preparing: bool,
 }
 
@@ -550,6 +662,69 @@ pub fn item_name(assets: &PreparedAssets, id: u16) -> String {
         )
 }
 
+const SEASON_COLORMAPS: [&str; 4] = [
+    "overworld_spring",
+    "overworld_summer",
+    "overworld_fall",
+    "overworld_winter",
+];
+
+/// Draw an item icon at logical `(x, y)`: blocks whose BTA item model renders in 3D
+/// (`item_render_hints.json`) become isometric cubes from their top/south/east faces
+/// with the inventory grass/foliage tint; everything else (torches, tools, food...)
+/// uses its flat 2D item sprite.
+pub fn draw_item_icon(
+    ui: &mut Ui<'_>,
+    ctx: &GuiContext<'_>,
+    stack: ItemStack,
+    x: f32,
+    y: f32,
+    size: f32,
+) {
+    let assets = ctx.assets;
+    let id = stack.id;
+    if assets.item_is_render_3d(id) {
+        let block = assets
+            .registry
+            .items
+            .iter()
+            .find(|i| i.id == id)
+            .and_then(|i| i.block_id)
+            .unwrap_or(id);
+        let v = assets
+            .visuals
+            .get(usize::from(block), stack.meta.clamp(0, 15) as u8);
+        let [_, top, _, south, _, east] = v.side_layers;
+        if top != 0 || south != 0 || east != 0 {
+            let season = ctx.sim.map_or(1, |s| s.seasons.season() as usize);
+            let tint = v
+                .tint
+                .colormap_name()
+                .and_then(|k| assets.colormaps.get(k, SEASON_COLORMAPS[season]))
+                .map_or(WHITE, |map| {
+                    let c = map.sample(0.5, 1.0);
+                    [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]
+                });
+            let s = ui.s;
+            ui.list
+                .iso_block_icon(top, south, east, tint, tint, x * s, y * s, size * s);
+            return;
+        }
+    }
+    let r = ui.px([x, y, size, size]);
+    ui.list.atlas_icon(r, (ctx.icon)(id));
+}
+
+/// Icon plus the shadowed stack count (bottom-right, like `renderItemOverlayIntoGUI`).
+fn draw_stack(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, stack: ItemStack, x: f32, y: f32) {
+    draw_item_icon(ui, ctx, stack, x, y, 16.0);
+    if stack.count > 1 {
+        let t = stack.count.to_string();
+        let tx = x + 17.0 - ui.width(&t);
+        ui.text(tx, y + 9.0, &t, WHITE);
+    }
+}
+
 fn facing(yaw: f32) -> &'static str {
     match (((yaw.rem_euclid(360.0) + 45.0) / 90.0) as i32) % 4 {
         0 => "south (+Z)",
@@ -578,93 +753,100 @@ fn biome_at(sim: &Sim, p: BlockPos) -> Option<String> {
         .map(|(k, _)| short_world_type(k).to_string())
 }
 
-/// In-game HUD: crosshair, hotbar, held item name, survival bars, mining progress,
-/// plus the F3 overlay when `debug` is set.
-pub fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, show_f3: bool) {
+/// Hotbar origin (top-left of `hotbar.png`) in logical pixels.
+pub fn hotbar_origin(lw: f32, lh: f32) -> [f32; 2] {
+    (((lw - 182.0) / 2.0).floor(), lh - 22.0).into()
+}
+
+/// BTA bubble counts `(full, popping)` for an air supply out of 300.
+pub fn air_bubbles(air: i32) -> (i32, i32) {
+    let ceil_div = |a: i32| (a * 10 + 299).div_euclid(300);
+    let full = ceil_div(air - 2).max(0);
+    let pop = (ceil_div(air) - full).max(0);
+    (full, pop)
+}
+
+/// In-game HUD: inverted crosshair, hotbar, held item name, hearts, armor and air,
+/// plus the F3 overlay when `show_f3` is set.
+fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, held_alpha: f32, show_f3: bool) {
     let Some(sim) = ctx.sim else { return };
-    let (w, h, s) = (ui.w, ui.h, ui.s);
-    // Crosshair.
-    let (cx, cy) = ((w / 2.0).floor(), (h / 2.0).floor());
-    ui.list.rect(
-        [cx - 5.0 * s, cy - s / 2.0, 10.0 * s, s],
-        [230, 230, 230, 220],
-    );
-    ui.list.rect(
-        [cx - s / 2.0, cy - 5.0 * s, s, 10.0 * s],
-        [230, 230, 230, 220],
-    );
-    // Hotbar.
-    let bw = 182.0 * s;
-    let x0 = ((w - bw) / 2.0).floor();
-    let y0 = h - 22.0 * s;
-    ui.list.rect([x0, y0, bw, 22.0 * s], [0, 0, 0, 150]);
-    for (i, slot) in sim.inventory.slots.iter().take(9).enumerate() {
-        let x = x0 + (1.0 + 20.0 * i as f32) * s;
-        ui.list
-            .rect([x, y0 + s, 20.0 * s, 20.0 * s], [90, 90, 90, 160]);
-        ui.list
-            .rect([x + s, y0 + 2.0 * s, 18.0 * s, 18.0 * s], [30, 30, 30, 180]);
-        if let Some(it) = *slot {
-            ui.list.atlas_icon(
-                [x + 2.0 * s, y0 + 3.0 * s, 16.0 * s, 16.0 * s],
-                (ctx.icon)(it.id),
-            );
-            if it.count > 1 {
-                let t = it.count.to_string();
-                let tx = x + 19.0 * s - ui.text_width(&t);
-                ui.text([tx, y0 + 12.0 * s], &t, WHITE);
-            }
-        }
+    let (lw, lh, s) = (ui.lw, ui.lh, ui.s);
+    if !sim.player.dead {
+        let x = ((lw - 15.0) / 2.0).floor();
+        let y = ((lh - 15.0) / 2.0).floor();
+        ui.list.crosshair_inverted(x * s, y * s, 15.0 * s);
     }
+    let [hx, hy] = hotbar_origin(lw, lh);
+    ui.sprite(UiSprite::Hotbar, hx, hy, 182.0, 22.0, WHITE);
     let sel = f32::from(sim.inventory.selected.min(8));
-    let sx = x0 + (20.0 * sel - 0.0) * s;
-    for r in [
-        [sx, y0 - s, 22.0 * s, 2.0 * s],
-        [sx, y0 + 21.0 * s, 22.0 * s, 2.0 * s],
-        [sx, y0 - s, 2.0 * s, 24.0 * s],
-        [sx + 20.0 * s, y0 - s, 2.0 * s, 24.0 * s],
-    ] {
-        ui.list.rect(r, WHITE);
-    }
-    // Held item name.
-    if let Some(it) = sim.inventory.held() {
-        let name = item_name(ctx.assets, it.id);
-        let y = y0 - if sim.player.creative { 14.0 } else { 34.0 } * s;
-        ui.centered(w / 2.0, y, &name, WHITE);
-    }
-    // Survival status: health (no damage model yet, always full) and oxygen.
-    if !sim.player.creative {
-        let by = y0 - 10.0 * s;
-        for i in 0..10 {
-            let x = x0 + (i as f32 * 8.0) * s;
-            ui.list.rect([x, by, 7.0 * s, 7.0 * s], [0, 0, 0, 200]);
-            ui.list
-                .rect([x + s, by + s, 5.0 * s, 5.0 * s], [220, 30, 30, 255]);
+    ui.sprite(
+        UiSprite::HotbarSelection,
+        hx - 1.0 + sel * 20.0,
+        hy - 1.0,
+        24.0,
+        24.0,
+        WHITE,
+    );
+    for (i, slot) in sim.inventory.slots.iter().take(9).enumerate() {
+        if let Some(it) = *slot {
+            draw_stack(ui, ctx, it, hx + 3.0 + i as f32 * 20.0, hy + 3.0);
         }
-        if let Some(o) = ctx.oxygen.filter(|o| *o < 1.0) {
-            let n = (o * 10.0).ceil() as i32;
-            for i in 0..n {
-                let x = x0 + bw - (i as f32 * 8.0 + 8.0) * s;
-                ui.list.rect([x, by, 7.0 * s, 7.0 * s], [0, 0, 0, 200]);
-                ui.list
-                    .rect([x + s, by + s, 5.0 * s, 5.0 * s], [80, 160, 255, 255]);
+    }
+    let survival = !sim.player.creative;
+    if survival {
+        let p = &sim.player;
+        let hearts_y = hy - 11.0;
+        for i in 0..10 {
+            let x = hx + i as f32 * 8.0;
+            // Hearts shake at low health (GuiIngame uses a per-tick random).
+            let jitter = if p.health <= 4 {
+                ((sim.ticks as i64 * 312_871 + i as i64 * 7).rem_euclid(3) - 1) as f32
+            } else {
+                0.0
+            };
+            let y = hearts_y + jitter;
+            ui.sprite(UiSprite::HeartContainer, x, y, 9.0, 9.0, WHITE);
+            let n = i * 2 + 1;
+            if n < p.health {
+                ui.sprite(UiSprite::HeartFull, x, y, 9.0, 9.0, WHITE);
+            } else if n == p.health {
+                ui.sprite(UiSprite::HeartHalf, x, y, 9.0, 9.0, WHITE);
+            }
+        }
+        if p.armor_points > 0 {
+            let y = hearts_y - 10.0;
+            for i in 0..10 {
+                let n = i * 2 + 1;
+                let sprite = if n < p.armor_points {
+                    UiSprite::ArmorFull
+                } else if n == p.armor_points {
+                    UiSprite::ArmorHalf
+                } else {
+                    UiSprite::ArmorEmpty
+                };
+                ui.sprite(sprite, hx + i as f32 * 8.0, y, 9.0, 9.0, WHITE);
+            }
+        }
+        if p.air_supply < 300 {
+            let (full, pop) = air_bubbles(p.air_supply);
+            let x0 = hx + 182.0 - 81.0;
+            for i in 0..(full + pop).min(10) {
+                let sprite = if i < full {
+                    UiSprite::AirFull
+                } else {
+                    UiSprite::AirPop
+                };
+                ui.sprite(sprite, x0 + i as f32 * 8.0, hearts_y, 9.0, 9.0, WHITE);
             }
         }
     }
-    // Mining progress.
-    if let Some(m) = sim.mining.filter(|m| m.progress > 0.0) {
-        let bw = 60.0 * s;
-        let r = [cx - bw / 2.0, cy + 10.0 * s, bw, 4.0 * s];
-        ui.list.rect(r, [0, 0, 0, 180]);
-        ui.list.rect(
-            [
-                r[0] + s,
-                r[1] + s,
-                (bw - 2.0 * s) * m.progress.clamp(0.0, 1.0),
-                2.0 * s,
-            ],
-            [120, 220, 120, 255],
-        );
+    if held_alpha > 0.0
+        && let Some(it) = sim.inventory.held()
+    {
+        let name = item_name(ctx.assets, it.id);
+        let y = lh - if survival { 59.0 } else { 45.0 };
+        let a = (held_alpha.clamp(0.0, 1.0) * 255.0) as u8;
+        ui.centered(lw / 2.0, y, &name, [255, 255, 255, a]);
     }
     if show_f3 {
         draw_f3(ui, ctx, sim);
@@ -674,52 +856,46 @@ pub fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, show_f3: bool) {
 fn draw_f3(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
     let p = sim.player.position;
     let eye = sim.player.eye();
-    let bp = BlockPos {
-        x: p.x.floor() as i32,
-        y: p.y.floor() as i32,
-        z: p.z.floor() as i32,
+    let block = |v: glam::DVec3| BlockPos {
+        x: v.x.floor() as i32,
+        y: v.y.floor() as i32,
+        z: v.z.floor() as i32,
     };
-    let ebp = BlockPos {
-        x: eye.x.floor() as i32,
-        y: eye.y.floor() as i32,
-        z: eye.z.floor() as i32,
-    };
+    let (bp, ebp) = (block(p), block(eye));
     let light = sim.world.packed_light(ebp);
     let t = sim.seasons.time;
-    let day_time = t.rem_euclid(24000);
     let mut left = vec![format!(
         "BTA-Rust {} (Better than Adventure! 8.0.1)",
         env!("CARGO_PKG_VERSION")
     )];
     if let Some(d) = ctx.debug {
         left.push(format!(
-            "{:.0} fps  median {:.2} ms  p95 {:.2} ms  p99 {:.2} ms",
+            "{:.0} fps ({:.2} ms, p95 {:.2}, p99 {:.2})",
             d.fps, d.median_ms, d.p95_ms, d.p99_ms
         ));
-        left.push(format!("CPU submit {:.2} ms", d.cpu_submit_ms));
         left.push(format!(
-            "Sections {} drawn / {} resident, {} quads, {} mesh jobs",
+            "C: {}/{} sections, {} quads, {} jobs",
             d.drawn_sections, d.resident_sections, d.drawn_quads, d.mesh_jobs
         ));
         left.push(format!(
-            "Chunks {} loaded, {} streaming, render distance {}",
+            "Chunks: {} loaded, {} streaming, RD {}",
             d.chunks_loaded, d.chunks_in_flight, d.render_distance
         ));
     }
     left.push(String::new());
     left.push(format!("XYZ: {:.3} / {:.5} / {:.3}", p.x, p.y, p.z));
+    left.push(format!("Block: {} {} {}", bp.x, bp.y, bp.z));
     left.push(format!(
-        "Block: {} {} {}  Chunk: {} {} in {} {}",
-        bp.x,
-        bp.y,
-        bp.z,
+        "Chunk: {} {} {} in {} {} {}",
         bp.x & 15,
+        bp.y & 15,
         bp.z & 15,
         bp.x >> 4,
+        bp.y >> 4,
         bp.z >> 4
     ));
     left.push(format!(
-        "Facing: {} (yaw {:.1} / pitch {:.1})",
+        "Facing: {} ({:.1} / {:.1})",
         facing(sim.player.yaw),
         sim.player.yaw,
         sim.player.pitch
@@ -729,13 +905,18 @@ fn draw_f3(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
         biome_at(sim, bp).unwrap_or_else(|| "?".into())
     ));
     left.push(format!(
-        "Season: {:?} ({:.0}%)  Day {}  Time {}",
+        "Season: {:?} ({:.0}%), day {}",
         sim.seasons.season(),
         sim.seasons.progress() * 100.0,
-        t.div_euclid(24000),
-        day_time
+        t.div_euclid(24000)
     ));
-    left.push(format!("Light: sky {} block {}", light >> 4, light & 15));
+    left.push(format!("Time: {}", t.rem_euclid(24000)));
+    left.push(format!(
+        "Light: {} ({} sky, {} block)",
+        (light >> 4).max(light & 15),
+        light >> 4,
+        light & 15
+    ));
     left.push(format!(
         "Mode: {}{}",
         if sim.player.creative {
@@ -745,63 +926,73 @@ fn draw_f3(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
         },
         if sim.player.flying { ", flying" } else { "" }
     ));
-    match sim.target() {
-        Some(hit) => left.push(format!(
-            "Targeted block: {} {} {} = {} ({}:{}) face {:?}",
-            hit.pos.x,
-            hit.pos.y,
-            hit.pos.z,
+    if let Some(hit) = sim.target() {
+        left.push(format!(
+            "Looking at: {} {} {} ({:?})",
+            hit.pos.x, hit.pos.y, hit.pos.z, hit.face
+        ));
+        left.push(format!(
+            "{} ({}:{})",
             block_name(ctx.assets, sim.world.block(hit.pos)),
             sim.world.block(hit.pos),
-            sim.world.meta(hit.pos),
-            hit.face
-        )),
-        None => left.push("Targeted block: none".into()),
+            sim.world.meta(hit.pos)
+        ));
     }
     let info = ctx.info;
     let mut right = vec![
+        format!("Rust {} / wgpu", info.backend),
         format!("GPU: {}", info.gpu_name),
-        format!("{} {}", info.backend, info.driver),
+        info.driver.clone(),
         format!(
-            "MDI: {}  count: {}  compute cull: {}",
+            "MDI {}, count {}, cull {}",
             yes(info.mdi),
             yes(info.mdi_count),
             yes(info.gpu_culling)
         ),
     ];
     if let Some(d) = ctx.debug {
-        right.push(format!("RSS: {:.0} MiB", d.rss_mib));
+        right.push(format!("Mem: {:.0} MiB", d.rss_mib));
     }
     right.push(format!("Ticks: {}", sim.ticks));
-    // Largest text scale at which both columns fit side by side.
-    let chars = |v: &[String]| v.iter().map(|l| l.chars().count()).max().unwrap_or(0) as f32;
-    let (lc, rc) = (chars(&left), chars(&right));
-    let saved = ui.s;
-    let mut s = saved;
-    while s > 1.0 && (lc + rc + 4.0) * 8.0 * s > ui.w {
-        s -= 1.0;
+    right.retain(|l| !l.is_empty());
+
+    // Lay out in device pixels at the largest text scale where both columns fit
+    // side by side; otherwise stack the right column under the left one.
+    let lws: Vec<f32> = left.iter().map(|l| ui.width(l)).collect();
+    let rws: Vec<f32> = right.iter().map(|l| ui.width(l)).collect();
+    let max_l = lws.iter().copied().fold(0.0, f32::max);
+    let max_r = rws.iter().copied().fold(0.0, f32::max);
+    let fits = |fs: f32| (max_l + max_r + 8.0) * fs <= ui.w;
+    let mut fs = ui.s;
+    while fs > 1.0 && !fits(fs) {
+        fs -= 1.0;
     }
-    ui.s = s;
-    let line = 10.0 * s;
-    for (i, l) in left.iter().enumerate() {
-        if l.is_empty() {
-            continue;
+    let side_by_side = fits(fs);
+    let line = 9.0 * fs;
+    let bg = [0x50, 0x50, 0x50, 0x90];
+    let mut draw = |l: &str, w: f32, x: f32, y: f32| {
+        ui.list.rect([x - fs, y - fs, w * fs + 2.0 * fs, line], bg);
+        ui.list.text([x, y], l, fs, BUTTON_TEXT);
+    };
+    for (i, (l, w)) in left.iter().zip(&lws).enumerate() {
+        if !l.is_empty() {
+            draw(l, *w, 2.0 * fs, 2.0 * fs + i as f32 * line);
         }
-        let y = 2.0 * s + i as f32 * line;
-        ui.list
-            .rect([s, y - s, ui.text_width(l) + 2.0 * s, line], [0, 0, 0, 110]);
-        ui.text([2.0 * s, y], l, [224, 224, 224, 255]);
     }
-    for (i, l) in right.iter().enumerate() {
-        let y = 2.0 * s + i as f32 * line;
-        let x = ui.w - ui.text_width(l) - 2.0 * s;
-        ui.list.rect(
-            [x - s, y - s, ui.text_width(l) + 2.0 * s, line],
-            [0, 0, 0, 110],
-        );
-        ui.text([x, y], l, [224, 224, 224, 255]);
+    let right_y0 = if side_by_side {
+        2.0 * fs
+    } else {
+        2.0 * fs + (left.len() as f32 + 1.0) * line
+    };
+    let screen_w = ui.w;
+    for (i, (l, w)) in right.iter().zip(&rws).enumerate() {
+        let x = if side_by_side {
+            screen_w - w * fs - 2.0 * fs
+        } else {
+            2.0 * fs
+        };
+        draw(l, *w, x, right_y0 + i as f32 * line);
     }
-    ui.s = saved;
 }
 
 fn yes(b: bool) -> &'static str {
@@ -818,14 +1009,27 @@ impl GuiState {
         self.stack.is_empty()
     }
 
-    /// The simulation keeps running under the inventory but not under menus.
+    /// The simulation keeps running under the inventory and death screens only.
     pub fn sim_paused(&self) -> bool {
-        self.stack.iter().any(|s| *s != Screen::Inventory)
+        self.stack
+            .iter()
+            .any(|s| !matches!(s, Screen::Inventory | Screen::Death))
+    }
+
+    /// Whether the first-person hand should be drawn under the current screens.
+    pub fn shows_hand(&self) -> bool {
+        !self
+            .stack
+            .iter()
+            .any(|s| matches!(s, Screen::Death | Screen::Loading(_) | Screen::Title))
     }
 
     pub fn push(&mut self, s: Screen) {
         self.scroll = 0.0;
         self.held_slot = None;
+        if s == Screen::Title {
+            self.title_since = Instant::now();
+        }
         self.stack.push(s);
     }
 
@@ -836,7 +1040,7 @@ impl GuiState {
     }
 
     pub fn set_status(&mut self, msg: impl Into<String>) {
-        self.status = Some((msg.into(), std::time::Instant::now()));
+        self.status = Some((msg.into(), Instant::now()));
     }
 
     pub fn refresh_worlds(&mut self, native: Vec<WorldSummary>, prism: Vec<PrismWorldSummary>) {
@@ -844,6 +1048,9 @@ impl GuiState {
         self.prism = prism;
         if self.selected_world.is_some_and(|i| i >= self.native.len()) {
             self.selected_world = None;
+        }
+        if self.selected_prism.is_some_and(|i| i >= self.prism.len()) {
+            self.selected_prism = None;
         }
     }
 
@@ -881,6 +1088,25 @@ impl GuiState {
         }
     }
 
+    /// Opacity of the held-item name above the hotbar (2 s, then a short fade).
+    fn held_name_alpha(&mut self, sim: Option<&Sim>) -> f32 {
+        let held = sim.and_then(|s| s.inventory.held()).map(|s| s.id);
+        match (held, self.held_name) {
+            (None, _) => {
+                self.held_name = None;
+                0.0
+            }
+            (Some(id), Some((cur, at))) if cur == id => {
+                let t = at.elapsed().as_secs_f32();
+                (1.0 - (t - 2.0) / 0.5).clamp(0.0, 1.0)
+            }
+            (Some(id), _) => {
+                self.held_name = Some((id, Instant::now()));
+                1.0
+            }
+        }
+    }
+
     /// Draw the active screen (or the HUD) and return the actions it requested.
     pub fn draw(
         &mut self,
@@ -898,34 +1124,51 @@ impl GuiState {
         {
             self.update_craftable(sim);
         }
+        if !matches!(screen, Some(Screen::Title)) {
+            self.backdrop = None;
+        }
+        let held_alpha = self.held_name_alpha(ctx.sim);
         let mut drag = self.drag;
+        let measure = ctx.measure;
         {
-            let mut ui = Ui::new(list, w, h, input, &mut drag);
-            if ctx.sim.is_some() && !matches!(screen, Some(Screen::Loading(_))) {
-                draw_hud(&mut ui, ctx, self.show_f3 && screen.is_none());
+            let mut ui = Ui::new(list, w, h, input, &mut drag, measure);
+            let covered = matches!(
+                screen,
+                Some(Screen::Loading(_) | Screen::Title | Screen::Worlds | Screen::Create)
+                    | Some(Screen::AssetPacks | Screen::ConfirmDelete(_))
+            );
+            if ctx.sim.is_some() && !covered {
+                let held_alpha = if screen.is_none() { held_alpha } else { 0.0 };
+                draw_hud(&mut ui, ctx, held_alpha, self.show_f3 && screen.is_none());
             }
             match screen {
                 None => {}
                 Some(Screen::Title) => self.title(&mut ui, ctx, &mut actions),
                 Some(Screen::Worlds) => self.worlds(&mut ui, &mut actions),
                 Some(Screen::Create) => self.create(&mut ui, &mut actions),
+                Some(Screen::AssetPacks) => self.asset_packs(&mut ui, ctx, &mut actions),
                 Some(Screen::Options) => self.options(&mut ui, ctx, &mut actions),
                 Some(Screen::Pause) => self.pause(&mut ui, &mut actions),
                 Some(Screen::Inventory) => self.inventory(&mut ui, ctx, &mut actions),
+                Some(Screen::Death) => self.death(&mut ui, &mut actions),
+                Some(Screen::ConfirmDelete(dir)) => {
+                    self.confirm_delete(&mut ui, &dir, &mut actions)
+                }
                 Some(Screen::Loading(msg)) => {
-                    ui.background();
-                    ui.centered(w / 2.0, h / 2.0 - 4.0 * ui.s, &msg, WHITE);
+                    ui.dirt_background();
+                    let (lw, lh) = (ui.lw, ui.lh);
+                    ui.centered(lw / 2.0, lh / 2.0 - 4.0, &msg, WHITE);
                 }
             }
             if let Some((msg, at)) = &self.status {
                 if at.elapsed().as_secs_f32() < 4.0 {
-                    let s = ui.s;
-                    let tw = ui.text_width(msg);
-                    ui.list.rect(
-                        [(w - tw) / 2.0 - 4.0 * s, 4.0 * s, tw + 8.0 * s, 12.0 * s],
-                        [0, 0, 0, 170],
-                    );
-                    ui.centered(w / 2.0, 6.0 * s, msg, YELLOW);
+                    let tw = ui.width(msg).min(ui.lw - 16.0);
+                    let msg = ui.ellipsize(msg, tw);
+                    let r = [((ui.lw - tw) / 2.0).floor() - 4.0, 4.0, tw + 8.0, 16.0];
+                    ui.nine(UiSprite::TooltipInner, r, [0.0; 4], WHITE);
+                    ui.nine(UiSprite::TooltipBorder, r, TOOLTIP_CUTS, WHITE);
+                    let lw = ui.lw;
+                    ui.centered(lw / 2.0, 8.0, &msg, YELLOW);
                 } else {
                     self.status = None;
                 }
@@ -935,218 +1178,233 @@ impl GuiState {
         actions
     }
 
+    /// `ScreenMainMenu`: panorama backdrop, logo, splash and the BTA button column.
     fn title(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>, out: &mut Vec<Action>) {
-        let (w, h, s) = (ui.w, ui.h, ui.s);
-        ui.background();
-        let big = (s * 4.0).max(4.0);
-        let title = "BTA-RUST";
-        let tw = title.len() as f32 * 8.0 * big;
-        let ty = (h * 0.06).max(4.0 * s);
-        ui.text_scaled([(w - tw) / 2.0, ty], title, big, [255, 220, 120, 255]);
-        ui.centered(
-            w / 2.0,
-            ty + 8.0 * big + 4.0 * s,
-            "Better than Adventure! 8.0.1 - native Rust client",
-            GRAY,
-        );
-        let bw = 200.0 * s;
-        let bh = 20.0 * s;
-        let x = (w - bw) / 2.0;
-        let mut y = ty + 8.0 * big + 14.0 * s;
-        let ready = ctx.info.cache.is_some();
-        let buttons: [(&str, Action, bool); 5] = [
-            (
-                "Singleplayer Worlds",
-                Action::OpenWorld(PathBuf::new()),
-                true,
-            ),
-            ("Import Prism World", Action::ImportPrism(usize::MAX), true),
-            ("Quick Overworld", Action::QuickOverworld, ready),
-            ("Options", Action::ConfigChanged { rebuild: false }, true),
-            ("Quit", Action::Quit, true),
-        ];
-        for (label, action, enabled) in buttons {
-            if ui.button([x, y, bw, bh], label, enabled) {
-                match action {
-                    Action::OpenWorld(_) | Action::ImportPrism(_) => {
-                        self.push(Screen::Worlds);
-                        if label.starts_with("Import") {
-                            self.scroll = self.native.len() as f32;
-                        }
-                    }
-                    Action::ConfigChanged { .. } => self.push(Screen::Options),
-                    a => out.push(a),
-                }
+        let (lw, lh) = (ui.lw, ui.lh);
+        let n = ctx.assets.gui_sprites.title_backgrounds.len();
+        if n > 0 {
+            let t = self.title_since.elapsed().as_secs_f32();
+            let cycle = (t / BACKDROP_SECONDS) as usize;
+            self.backdrop = Some((self.backdrop_seed + cycle) % n);
+            ui.opaque_base();
+            let (w, h) = (ui.w, ui.h);
+            ui.list
+                .sprite(UiSprite::TitleBackdrop, 0.0, 0.0, w, h, WHITE);
+            let phase = t % BACKDROP_SECONDS;
+            let fade_in = if cycle == 0 {
+                0.0
+            } else {
+                1.0 - phase / BACKDROP_FADE
+            };
+            let fade_out = (phase - (BACKDROP_SECONDS - BACKDROP_FADE)) / BACKDROP_FADE;
+            let fade = fade_in.max(fade_out).clamp(0.0, 1.0);
+            if fade > 0.0 {
+                ui.fill([0.0, 0.0, lw, lh], [0, 0, 0, (fade * 255.0) as u8]);
             }
-            y += bh + 3.0 * s;
-        }
-        let prepare_label = if ctx.preparing {
-            "Preparing BTA 8.0.1..."
-        } else if ready {
-            "Re-prepare BTA 8.0.1 Cache"
         } else {
-            "Prepare BTA 8.0.1"
-        };
-        if ui.button([x, y + 3.0 * s, bw, bh], prepare_label, !ctx.preparing) {
-            out.push(Action::Prepare);
+            self.backdrop = None;
+            ui.dirt_background();
         }
-        // System info footer.
-        let info = ctx.info;
-        let lines = [
-            format!("GPU: {} ({} {})", info.gpu_name, info.backend, info.driver),
-            format!(
-                "Multi-draw indirect: {}{}  GPU culling: {}",
-                yes(info.mdi),
-                if info.mdi_count { " (+count)" } else { "" },
-                yes(info.gpu_culling)
-            ),
-            match &info.cache {
-                Some(p) => format!("Prepared cache: {}", p.display()),
-                None => "Prepared cache: missing - press Prepare BTA 8.0.1".into(),
-            },
-        ];
-        let longest = lines.iter().max_by_key(|l| l.chars().count()).unwrap();
-        let fs = ui.fit_scale(longest, w - 4.0).min((s - 1.0).max(1.0));
-        for (i, l) in lines.iter().enumerate() {
-            let y = h - (lines.len() - i) as f32 * 10.0 * fs - 2.0 * fs;
-            let color = if i == 2 && !ready { RED } else { GRAY };
-            ui.text_scaled([2.0 * fs, y], l, fs, color);
+        let cx = (lw / 2.0).floor();
+        ui.sprite(UiSprite::McLogo, cx - 137.0, 30.0, 274.0, 50.0, WHITE);
+        ui.centered(cx + 90.0, 82.0, self.splash, SPLASH);
+
+        let y = (lh / 4.0).floor() + 48.0;
+        let ready = ctx.info.cache.is_some();
+        if ui.button([cx - 100.0, y, 200.0, 20.0], "Singleplayer", true) {
+            self.selected_prism = None;
+            self.push(Screen::Worlds);
+        }
+        let mp = [cx - 100.0, y + 24.0, 200.0, 20.0];
+        ui.button(mp, "Multiplayer", false);
+        let mp_hover = ui.hovered(mp);
+        if ui.button([cx - 100.0, y + 48.0, 200.0, 20.0], "Asset Packs", true) {
+            self.push(Screen::AssetPacks);
+        }
+        if ui.button([cx - 100.0, y + 84.0, 98.0, 20.0], "Options...", true) {
+            self.push(Screen::Options);
+        }
+        if ui.button([cx + 2.0, y + 84.0, 98.0, 20.0], "Quit Game", true) {
+            out.push(Action::Quit);
+        }
+        ui.text(2.0, lh - 10.0, "Better than Adventure! 8.0.1", WHITE);
+        let footer = if ready {
+            format!("{} - {}", ctx.info.backend, ctx.info.gpu_name)
+        } else {
+            "Assets not prepared - open Asset Packs".to_string()
+        };
+        let footer = ui.ellipsize(&footer, lw / 2.0 - 8.0);
+        let fx = lw - ui.width(&footer) - 2.0;
+        ui.text(fx, lh - 10.0, &footer, if ready { GRAY } else { RED });
+        if mp_hover {
+            ui.tooltip(&["Multiplayer".into(), "Not available in BTA-Rust yet".into()]);
         }
     }
 
+    /// `ScreenSelectWorld`: native saves plus PrismLauncher BTA worlds to import.
     fn worlds(&mut self, ui: &mut Ui<'_>, out: &mut Vec<Action>) {
-        let (w, h, s) = (ui.w, ui.h, ui.s);
-        ui.background();
-        ui.centered(w / 2.0, 8.0 * s, "Select World", WHITE);
-        let list_x = (w - 270.0 * s).max(0.0) / 2.0;
-        let list_w = (270.0 * s).min(w);
-        let top = 22.0 * s;
-        let bottom = h - 56.0 * s;
-        ui.dark_panel([0.0, top, w, bottom - top]);
-        let row = 30.0 * s;
-        let rows = self.native.len() + 1 + self.prism.len().max(1);
-        let visible = ((bottom - top) / row).floor().max(1.0);
-        let max_scroll = (rows as f32 - visible).max(0.0);
-        if ui.hovered([0.0, top, w, bottom - top]) {
-            self.scroll -= ui.input.scroll;
+        let (lw, lh) = (ui.lw, ui.lh);
+        let cx = (lw / 2.0).floor();
+        ui.dirt_background();
+        let top = 32.0;
+        let bottom = (lh - 64.0).max(top + 36.0);
+        ui.dirt([0.0, top, lw, bottom - top], [32, 32, 32, 255]);
+        // Rows: (height, kind)
+        enum Row {
+            Native(usize),
+            Header(&'static str),
+            Prism(usize),
+            Note(&'static str),
         }
-        self.scroll = self.scroll.clamp(0.0, max_scroll);
-        let first = self.scroll.floor() as usize;
-        let mut idx = 0usize;
-        let draw_row = |ui: &mut Ui<'_>, idx: usize, f: &mut dyn FnMut(&mut Ui<'_>, [f32; 4])| {
-            if idx < first {
-                return;
-            }
-            let y = top + (idx - first) as f32 * row + 2.0 * s;
-            if y + row > bottom {
-                return;
-            }
-            f(ui, [list_x, y, list_w, row - 4.0 * s]);
-        };
+        let mut rows: Vec<Row> = (0..self.native.len()).map(Row::Native).collect();
         if self.native.is_empty() {
-            draw_row(ui, idx, &mut |ui, r| {
-                ui.text(
-                    [r[0] + 4.0 * s, r[1] + 4.0 * s],
-                    "No native worlds yet - create one below.",
-                    GRAY,
-                );
-            });
-            idx += 1;
+            rows.push(Row::Note("No worlds yet - create one below."));
         }
-        let mut open: Option<PathBuf> = None;
-        for (i, wsum) in self.native.iter().enumerate() {
-            let selected = self.selected_world == Some(i);
-            let mut clicked = false;
-            draw_row(ui, idx, &mut |ui, r| {
-                if selected {
-                    ui.list.rect(r, [128, 128, 128, 255]);
-                    ui.list.rect(
-                        [r[0] + s, r[1] + s, r[2] - 2.0 * s, r[3] - 2.0 * s],
-                        [0, 0, 0, 255],
-                    );
-                } else if ui.hovered(r) {
-                    ui.list.rect(r, [255, 255, 255, 30]);
-                }
-                ui.text([r[0] + 4.0 * s, r[1] + 3.0 * s], &wsum.name, WHITE);
-                let sub = format!(
-                    "{} - seed {} - {}",
-                    wsum.dir_name,
-                    wsum.seed,
-                    short_world_type(&wsum.world_type)
-                );
-                ui.text([r[0] + 4.0 * s, r[1] + 14.0 * s], &sub, GRAY);
-                clicked = ui.clicked(r);
-            });
-            if clicked {
-                if selected {
-                    open = Some(wsum.path.clone());
-                }
-                self.selected_world = Some(i);
-            }
-            idx += 1;
-        }
-        draw_row(ui, idx, &mut |ui, r| {
-            ui.text(
-                [r[0] + 4.0 * s, r[1] + 12.0 * s],
-                "Prism worlds (copied on import):",
-                YELLOW,
-            );
-        });
-        idx += 1;
+        rows.push(Row::Header("PrismLauncher BTA worlds"));
         if self.prism.is_empty() {
-            draw_row(ui, idx, &mut |ui, r| {
-                ui.text(
-                    [r[0] + 4.0 * s, r[1] + 4.0 * s],
-                    "No Prism BTA worlds found.",
-                    GRAY,
-                );
-            });
+            rows.push(Row::Note("No PrismLauncher BTA worlds found."));
         }
-        for (i, p) in self.prism.iter().enumerate() {
-            let mut import = false;
-            draw_row(ui, idx, &mut |ui, r| {
-                let name = p
-                    .summary
-                    .as_ref()
-                    .map_or(p.dir_name.as_str(), |s| s.name.as_str());
-                ui.text([r[0] + 4.0 * s, r[1] + 3.0 * s], name, WHITE);
-                let sub = match &p.summary {
-                    Some(sm) => format!(
-                        "{} - seed {} - {}",
-                        p.reference(),
-                        sm.seed,
-                        short_world_type(&sm.world_type)
-                    ),
-                    None => format!("{} - unreadable level.dat", p.reference()),
-                };
-                ui.text([r[0] + 4.0 * s, r[1] + 14.0 * s], &sub, GRAY);
-                let b = [r[0] + r[2] - 64.0 * s, r[1] + 3.0 * s, 60.0 * s, 20.0 * s];
-                import = ui.button(b, "Import", p.summary.is_some());
-            });
-            if import {
-                out.push(Action::ImportPrism(i));
+        rows.extend((0..self.prism.len()).map(Row::Prism));
+        let row_h = |r: &Row| match r {
+            Row::Native(_) | Row::Prism(_) => 36.0,
+            Row::Header(_) | Row::Note(_) => 16.0,
+        };
+        let content: f32 = rows.iter().map(row_h).sum::<f32>() + 4.0;
+        let view = bottom - top;
+        if ui.hovered([0.0, top, lw, view]) {
+            self.scroll -= ui.input.scroll * 18.0;
+        }
+        self.scroll = self.scroll.clamp(0.0, (content - view).max(0.0));
+        let x = cx - 110.0;
+        let mut y = top + 4.0 - self.scroll.round();
+        let mut open: Option<PathBuf> = None;
+        let mouse_in_list = ui.hovered([0.0, top, lw, view]);
+        for row in &rows {
+            let h = row_h(row);
+            let visible = y + h > top && y < bottom;
+            match *row {
+                Row::Native(i) if visible => {
+                    let wsum = &self.native[i];
+                    let r = [x - 2.0, y - 2.0, 224.0, 36.0];
+                    if self.selected_world == Some(i) {
+                        ui.fill(r, DARK_GRAY);
+                        ui.fill(
+                            [r[0] + 1.0, r[1] + 1.0, r[2] - 2.0, r[3] - 2.0],
+                            [0, 0, 0, 255],
+                        );
+                    }
+                    let name = ui.ellipsize(&wsum.name, 216.0);
+                    ui.text(x + 2.0, y + 1.0, &name, WHITE);
+                    let sub =
+                        ui.ellipsize(&format!("{} (seed {})", wsum.dir_name, wsum.seed), 216.0);
+                    ui.text(x + 2.0, y + 12.0, &sub, DARK_GRAY);
+                    ui.text(
+                        x + 2.0,
+                        y + 22.0,
+                        short_world_type(&wsum.world_type),
+                        DARK_GRAY,
+                    );
+                    if mouse_in_list && ui.clicked(r) {
+                        let double = self.selected_world == Some(i)
+                            && self
+                                .last_click
+                                .is_some_and(|(j, t)| j == i && t.elapsed() < DOUBLE_CLICK);
+                        if double {
+                            open = Some(wsum.path.clone());
+                        }
+                        self.selected_world = Some(i);
+                        self.selected_prism = None;
+                        self.last_click = Some((i, Instant::now()));
+                    }
+                }
+                Row::Prism(i) if visible => {
+                    let p = &self.prism[i];
+                    let r = [x - 2.0, y - 2.0, 224.0, 36.0];
+                    if self.selected_prism == Some(i) {
+                        ui.fill(r, DARK_GRAY);
+                        ui.fill(
+                            [r[0] + 1.0, r[1] + 1.0, r[2] - 2.0, r[3] - 2.0],
+                            [0, 0, 0, 255],
+                        );
+                    }
+                    let name = p
+                        .summary
+                        .as_ref()
+                        .map_or(p.dir_name.as_str(), |s| s.name.as_str());
+                    let name = ui.ellipsize(name, 216.0);
+                    ui.text(x + 2.0, y + 1.0, &name, WHITE);
+                    let sub = ui.ellipsize(&p.reference(), 216.0);
+                    ui.text(x + 2.0, y + 12.0, &sub, DARK_GRAY);
+                    let third = match &p.summary {
+                        Some(sm) => {
+                            format!("{} - seed {}", short_world_type(&sm.world_type), sm.seed)
+                        }
+                        None => "unreadable level.dat".into(),
+                    };
+                    let third = ui.ellipsize(&third, 216.0);
+                    ui.text(x + 2.0, y + 22.0, &third, DARK_GRAY);
+                    if mouse_in_list && ui.clicked(r) {
+                        self.selected_prism = Some(i);
+                        self.selected_world = None;
+                    }
+                }
+                Row::Header(t) if visible => ui.text(x + 2.0, y + 4.0, t, YELLOW),
+                Row::Note(t) if visible => ui.text(x + 2.0, y + 4.0, t, GRAY),
+                _ => {}
             }
-            idx += 1;
+            y += h;
         }
-        let bw = 150.0 * s;
-        let bh = 20.0 * s;
-        let gap = 4.0 * s;
-        let x0 = w / 2.0 - bw - gap / 2.0;
-        let y0 = h - 50.0 * s;
-        let sel = self.selected_world.and_then(|i| self.native.get(i));
-        if ui.button([x0, y0, bw, bh], "Play Selected World", sel.is_some())
-            && let Some(sel) = sel
+        // Scrollbar.
+        if content > view {
+            let sx = cx + 124.0;
+            ui.fill([sx, top, 6.0, view], [0, 0, 0, 255]);
+            let th = (view * view / content).clamp(32.0, view - 8.0).min(view);
+            let ty = top + (self.scroll / (content - view)) * (view - th);
+            ui.fill([sx, ty, 6.0, th], DARK_GRAY);
+            ui.fill([sx, ty, 5.0, th - 1.0], [192, 192, 192, 255]);
+        }
+        // Cover rows that scrolled past the list edges, then shade the edges.
+        ui.dirt([0.0, 0.0, lw, top], [64, 64, 64, 255]);
+        ui.dirt([0.0, bottom, lw, lh - bottom], [64, 64, 64, 255]);
+        ui.gradient([0.0, top, lw, 4.0], [0, 0, 0, 255], [0, 0, 0, 0]);
+        ui.gradient([0.0, bottom - 4.0, lw, 4.0], [0, 0, 0, 0], [0, 0, 0, 255]);
+        ui.centered(cx, 16.0, "Select World", WHITE);
+
+        let sel = self
+            .selected_world
+            .and_then(|i| self.native.get(i))
+            .map(|w| (w.path.clone(), w.dir_name.clone()));
+        let prism_ok = self
+            .selected_prism
+            .and_then(|i| self.prism.get(i))
+            .is_some_and(|p| p.summary.is_some());
+        let (r1, r2) = (lh - 52.0, lh - 28.0);
+        if ui.button(
+            [cx - 154.0, r1, 150.0, 20.0],
+            "Play Selected World",
+            sel.is_some(),
+        ) && let Some((path, _)) = &sel
         {
-            open = Some(sel.path.clone());
+            open = Some(path.clone());
         }
-        if ui.button([x0 + bw + gap, y0, bw, bh], "Create New World", true) {
+        if ui.button([cx + 4.0, r1, 150.0, 20.0], "Create New World", true) {
             self.form = CreateForm::default();
             self.push(Screen::Create);
         }
-        if ui.button([x0, y0 + bh + gap, bw, bh], "Quick Overworld", true) {
-            out.push(Action::QuickOverworld);
+        if ui.button(
+            [cx - 154.0, r2, 150.0, 20.0],
+            "Import Prism World",
+            prism_ok,
+        ) && let Some(i) = self.selected_prism
+        {
+            out.push(Action::ImportPrism(i));
         }
-        if ui.button([x0 + bw + gap, y0 + bh + gap, bw, bh], "Back", true) {
+        if ui.button([cx + 4.0, r2, 72.0, 20.0], "Delete", sel.is_some())
+            && let Some((_, dir)) = sel
+        {
+            self.push(Screen::ConfirmDelete(dir));
+        }
+        if ui.button([cx + 80.0, r2, 74.0, 20.0], "Cancel", true) {
             self.pop();
         }
         if let Some(p) = open {
@@ -1154,58 +1412,88 @@ impl GuiState {
         }
     }
 
+    /// `ScreenYesNo` for world deletion.
+    fn confirm_delete(&mut self, ui: &mut Ui<'_>, dir: &str, out: &mut Vec<Action>) {
+        let (lw, lh) = (ui.lw, ui.lh);
+        let cx = (lw / 2.0).floor();
+        ui.dirt_background();
+        let name = self
+            .native
+            .iter()
+            .find(|w| w.dir_name == dir)
+            .map_or(dir, |w| w.name.as_str())
+            .to_string();
+        ui.centered(
+            cx,
+            70.0,
+            "Are you sure you want to delete this world?",
+            WHITE,
+        );
+        let line = ui.ellipsize(
+            &format!("'{name}' will be lost forever! (A long time!)"),
+            lw - 8.0,
+        );
+        ui.centered(cx, 90.0, &line, WHITE);
+        let y = (lh / 6.0).floor() + 96.0;
+        if ui.button([cx - 155.0, y, 150.0, 20.0], "Delete", true) {
+            out.push(Action::DeleteWorld(dir.to_string()));
+            self.pop();
+            self.selected_world = None;
+        }
+        if ui.button([cx + 5.0, y, 150.0, 20.0], "Cancel", true) {
+            self.pop();
+        }
+    }
+
+    /// `ScreenCreateWorld`.
     fn create(&mut self, ui: &mut Ui<'_>, out: &mut Vec<Action>) {
-        let (w, h, s) = (ui.w, ui.h, ui.s);
-        ui.background();
-        ui.centered(w / 2.0, 16.0 * s, "Create New World", WHITE);
-        let fw = 200.0 * s;
-        let x = (w - fw) / 2.0;
-        let mut y = 40.0 * s;
+        let (lw, lh) = (ui.lw, ui.lh);
+        let cx = (lw / 2.0).floor();
+        ui.dirt_background();
+        ui.centered(cx, 12.0, "Create New World", WHITE);
+        let x = cx - 100.0;
         if ui.input.tab {
             self.form.focus = (self.form.focus + 1) % 2;
         }
-        ui.text([x, y], "World Name", GRAY);
-        y += 10.0 * s;
-        let r = [x, y, fw, 20.0 * s];
+        ui.text(x, 28.0, "World Name", GRAY);
+        let r = [x, 39.0, 200.0, 20.0];
         if ui.input.pressed && ui.hovered(r) {
             self.form.focus = 0;
         }
         let focus = self.form.focus;
         ui.text_field(r, &mut self.form.name, focus == 0, 64);
-        y += 28.0 * s;
-        ui.text([x, y], "Seed (blank for random)", GRAY);
-        y += 10.0 * s;
-        let r = [x, y, fw, 20.0 * s];
+        let saved = ui.ellipsize(
+            &format!("Will be saved in: {}", self.form.name.trim()),
+            200.0,
+        );
+        ui.text(x, 63.0, &saved, GRAY);
+        ui.text(x, 78.0, "Seed for the World Generator", GRAY);
+        let r = [x, 89.0, 200.0, 20.0];
         if ui.input.pressed && ui.hovered(r) {
             self.form.focus = 1;
         }
         ui.text_field(r, &mut self.form.seed, focus == 1, 32);
-        y += 28.0 * s;
+        ui.text(x, 113.0, "Leave blank for a random seed", GRAY);
         let label = format!("World Type: {}", world_type_label(self.form.world_type));
-        if ui.button([x, y, fw, 20.0 * s], &label, true) {
+        if ui.button([x, 126.0, 200.0, 20.0], &label, true) {
             self.form.world_type = match self.form.world_type {
                 WorldType::OverworldDefault => WorldType::OverworldExtended,
                 WorldType::OverworldExtended => WorldType::Flat,
                 WorldType::Flat => WorldType::OverworldDefault,
             };
         }
-        y += 24.0 * s;
-        let label = format!(
-            "Game Mode: {}",
-            if self.form.creative {
-                "Creative"
-            } else {
-                "Survival"
-            }
-        );
-        if ui.button([x, y, fw, 20.0 * s], &label, true) {
+        let mode = if self.form.creative {
+            "Creative"
+        } else {
+            "Survival"
+        };
+        if ui.button([x, 150.0, 200.0, 20.0], &format!("Game Mode: {mode}"), true) {
             self.form.creative = !self.form.creative;
         }
         let name_ok = crate::config::validate_world_dir_name(self.form.name.trim()).is_ok();
-        let by = (h - 30.0 * s).max(y + 30.0 * s);
-        let bw = 98.0 * s;
-        if (ui.button([x, by, bw, 20.0 * s], "Create", name_ok) || ui.input.enter && name_ok)
-            && name_ok
+        let by = (lh - 28.0).max(178.0);
+        if ui.button([cx - 155.0, by, 150.0, 20.0], "Create New World", name_ok)
+            || ui.input.enter && name_ok
         {
             let seed = parse_seed(&self.form.seed).unwrap_or_else(crate::cli::random_seed);
             out.push(Action::CreateWorld {
@@ -1215,38 +1503,110 @@ impl GuiState {
                 creative: self.form.creative,
             });
         }
-        if ui.button([x + fw - bw, by, bw, 20.0 * s], "Cancel", true) {
+        if ui.button([cx + 5.0, by, 150.0, 20.0], "Cancel", true) {
             self.pop();
         }
         if !name_ok {
-            ui.centered(w / 2.0, by - 12.0 * s, "Invalid world name", RED);
+            ui.centered(cx, by - 12.0, "Invalid world name", RED);
         }
     }
 
-    fn options(&mut self, ui: &mut Ui<'_>, ctx: &mut GuiContext<'_>, out: &mut Vec<Action>) {
-        let (w, h, s) = (ui.w, ui.h, ui.s);
-        if ctx.sim.is_some() {
-            ui.dim();
-        } else {
-            ui.background();
+    /// Asset/cache information with the BTA 8.0.1 (re-)prepare action.
+    fn asset_packs(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>, out: &mut Vec<Action>) {
+        let (lw, lh) = (ui.lw, ui.lh);
+        let cx = (lw / 2.0).floor();
+        ui.dirt_background();
+        ui.centered(cx, 16.0, "Asset Packs", WHITE);
+        let a = ctx.assets;
+        let g = &a.gui_sprites;
+        let sprite_total = bta_assets::gui_sprites::SPRITE_PATHS.len();
+        let ready = ctx.info.cache.is_some();
+        let lines: Vec<(String, Rgba)> = vec![
+            ("Better than Adventure! 8.0.1 (default)".into(), WHITE),
+            (
+                match &ctx.info.cache {
+                    Some(p) => format!("Cache: {}", p.display()),
+                    None => "Cache: not prepared".into(),
+                },
+                if ready { GRAY } else { RED },
+            ),
+            (
+                format!(
+                    "GUI sprites: {} of {} loaded",
+                    sprite_total.saturating_sub(g.missing.len()),
+                    sprite_total
+                ),
+                GRAY,
+            ),
+            (
+                format!("Title backgrounds: {}", g.title_backgrounds.len()),
+                GRAY,
+            ),
+            (format!("Font pages: {}", g.font_pages.len()), GRAY),
+            (format!("Item render hints: {}", a.item_hints.len()), GRAY),
+            (format!("Block textures: {} layers", a.atlas.layers), GRAY),
+            (
+                format!("Entity models: {}", a.entity_geo.models.len()),
+                GRAY,
+            ),
+        ];
+        let top = 32.0;
+        let bottom = (lh - 64.0).max(top + 20.0);
+        ui.dirt([0.0, top, lw, bottom - top], [32, 32, 32, 255]);
+        ui.gradient([0.0, top, lw, 4.0], [0, 0, 0, 255], [0, 0, 0, 0]);
+        ui.gradient([0.0, bottom - 4.0, lw, 4.0], [0, 0, 0, 0], [0, 0, 0, 255]);
+        for (i, (l, c)) in lines.iter().enumerate() {
+            let y = top + 8.0 + i as f32 * 12.0;
+            if y + 8.0 > bottom {
+                break;
+            }
+            let l = ui.ellipsize(l, lw - 16.0);
+            ui.centered(cx, y, &l, *c);
         }
-        ui.centered(w / 2.0, 12.0 * s, "Options", WHITE);
+        let label = if ctx.preparing {
+            "Preparing BTA 8.0.1..."
+        } else if ready {
+            "Re-prepare BTA 8.0.1 Cache"
+        } else {
+            "Prepare BTA 8.0.1"
+        };
+        if ui.button([cx - 100.0, lh - 52.0, 200.0, 20.0], label, !ctx.preparing) {
+            out.push(Action::Prepare);
+        }
+        if ui.button([cx - 100.0, lh - 28.0, 200.0, 20.0], "Done", true) {
+            self.pop();
+        }
+    }
+
+    /// `ScreenOptions`: two columns of 150-wide controls from `h/6`, Done below.
+    fn options(&mut self, ui: &mut Ui<'_>, ctx: &mut GuiContext<'_>, out: &mut Vec<Action>) {
+        let (lw, lh) = (ui.lw, ui.lh);
+        let cx = (lw / 2.0).floor();
+        if ctx.sim.is_some() {
+            ui.world_scrim();
+        } else {
+            ui.dirt_background();
+        }
+        ui.centered(cx, 20.0, "Options", WHITE);
         let c = &mut *ctx.config;
-        let bw = 150.0 * s;
-        let bh = 20.0 * s;
-        let gap = 4.0 * s;
-        let x0 = w / 2.0 - bw - gap / 2.0;
-        let x1 = w / 2.0 + gap / 2.0;
-        let mut y = 30.0 * s;
+        let y0 = (lh / 6.0).floor();
+        let pos = |i: usize| {
+            [
+                cx - 155.0 + (i % 2) as f32 * 160.0,
+                y0 + 24.0 * (i / 2) as f32,
+                150.0,
+                20.0,
+            ]
+        };
         let (lo, hi) = (
             *RENDER_DISTANCE_RANGE.start() as f32,
             *RENDER_DISTANCE_RANGE.end() as f32,
         );
-        // Sliders: value updates live; commit (save) when the drag ends.
-        let mut committed_rebuild = None;
+        // Sliders: values update live; the change is committed when the drag ends.
+        let mut committed = None;
         let rd = (c.render_distance as f32 - lo) / (hi - lo);
         if let Some(v) = ui.slider(
-            [x0, y, bw, bh],
+            pos(0),
             &format!("Render Distance: {}", c.render_distance),
             rd,
         ) {
@@ -1256,85 +1616,100 @@ impl GuiState {
                 self.options_dirty = Some(true);
             }
         }
-        if let Some(v) = ui.slider(
-            [x1, y, bw, bh],
-            &format!("FOV: {:.0}", c.fov),
-            (c.fov - 30.0) / 80.0,
-        ) {
+        let fov_label = if (c.fov - 70.0).abs() < 0.5 {
+            "FOV: Normal".to_string()
+        } else {
+            format!("FOV: {:.0}", c.fov)
+        };
+        if let Some(v) = ui.slider(pos(1), &fov_label, (c.fov - 30.0) / 80.0) {
             c.fov = (30.0 + v * 80.0).round();
             self.options_dirty.get_or_insert(false);
         }
-        y += bh + gap;
-        if let Some(v) = ui.slider(
-            [x0, y, bw, bh],
-            &format!("Master Volume: {:.0}%", c.master_volume * 100.0),
-            c.master_volume,
-        ) {
+        let vol = if c.master_volume <= 0.0 {
+            "Sound Volume: OFF".to_string()
+        } else {
+            format!("Sound Volume: {:.0}%", c.master_volume * 100.0)
+        };
+        if let Some(v) = ui.slider(pos(2), &vol, c.master_volume) {
             c.master_volume = (v * 100.0).round() / 100.0;
             self.options_dirty.get_or_insert(false);
         }
         if let Some(v) = ui.slider(
-            [x1, y, bw, bh],
+            pos(3),
             &format!("Sensitivity: {:.0}%", c.mouse_sensitivity / 0.3 * 100.0),
             c.mouse_sensitivity / 0.6,
         ) {
             c.mouse_sensitivity = (v * 0.6).max(0.005);
             self.options_dirty.get_or_insert(false);
         }
-        y += bh + gap;
         let on = |b: bool| if b { "ON" } else { "OFF" };
         let toggles: [(&str, &mut bool, bool); 5] = [
-            ("VSync", &mut c.vsync, true),
-            ("Smooth Lighting", &mut c.smooth_lighting, false),
-            ("Greedy Meshing", &mut c.greedy_meshing, true),
-            ("GPU Culling", &mut c.gpu_culling, true),
+            ("Smooth Lighting", &mut c.smooth_lighting, true),
             ("Colorized Lightmap", &mut c.colorized_lightmap, false),
+            ("VSync", &mut c.vsync, false),
+            ("Greedy Meshing", &mut c.greedy_meshing, true),
+            ("GPU Culling", &mut c.gpu_culling, false),
         ];
         for (i, (label, value, rebuild)) in toggles.into_iter().enumerate() {
-            let x = if i % 2 == 0 { x0 } else { x1 };
-            if ui.button([x, y, bw, bh], &format!("{label}: {}", on(*value)), true) {
+            if ui.button(pos(4 + i), &format!("{label}: {}", on(*value)), true) {
                 *value = !*value;
-                committed_rebuild = Some(committed_rebuild.unwrap_or(false) | rebuild);
-            }
-            if i % 2 == 1 {
-                y += bh + gap;
+                committed = Some(committed.unwrap_or(false) | rebuild);
             }
         }
         if !ui.dragging()
             && let Some(rebuild) = self.options_dirty.take()
         {
-            committed_rebuild = Some(committed_rebuild.unwrap_or(false) | rebuild);
+            committed = Some(committed.unwrap_or(false) | rebuild);
         }
-        if let Some(rebuild) = committed_rebuild {
+        if let Some(rebuild) = committed {
             out.push(Action::ConfigChanged { rebuild });
         }
-        let by = (h - 30.0 * s).max(y + bh + gap * 2.0);
-        if ui.button([(w - 200.0 * s) / 2.0, by, 200.0 * s, bh], "Done", true) {
+        let by = (y0 + 168.0).min(lh - 26.0).max(y0 + 24.0 * 5.0 + 4.0);
+        if ui.button([cx - 100.0, by, 200.0, 20.0], "Done", true) {
             self.pop();
         }
     }
 
+    /// `ScreenGameMenu` over the live world.
     fn pause(&mut self, ui: &mut Ui<'_>, out: &mut Vec<Action>) {
-        let (w, h, s) = (ui.w, ui.h, ui.s);
-        ui.dim();
-        ui.centered(w / 2.0, h / 4.0 - 16.0 * s, "Game Menu", WHITE);
-        let bw = 200.0 * s;
-        let bh = 20.0 * s;
-        let x = (w - bw) / 2.0;
-        let mut y = h / 4.0;
-        if ui.button([x, y, bw, bh], "Back to Game", true) {
+        let (lw, lh) = (ui.lw, ui.lh);
+        let cx = (lw / 2.0).floor();
+        let q = (lh / 4.0).floor();
+        ui.world_scrim();
+        ui.centered(cx, 40.0, "Game menu", WHITE);
+        if ui.button([cx - 100.0, q + 8.0, 200.0, 20.0], "Back to Game", true) {
             out.push(Action::Resume);
         }
-        y += bh + 4.0 * s;
-        if ui.button([x, y, bw, bh], "Save World", true) {
+        if ui.button([cx - 100.0, q + 32.0, 200.0, 20.0], "Save World", true) {
             out.push(Action::SaveWorld);
         }
-        y += bh + 4.0 * s;
-        if ui.button([x, y, bw, bh], "Options...", true) {
+        if ui.button([cx - 100.0, q + 80.0, 200.0, 20.0], "Options...", true) {
             self.push(Screen::Options);
         }
-        y += bh + 16.0 * s;
-        if ui.button([x, y, bw, bh], "Save and Quit to Title", true) {
+        if ui.button(
+            [cx - 100.0, q + 104.0, 200.0, 20.0],
+            "Save and Quit to Title",
+            true,
+        ) {
+            out.push(Action::SaveQuit);
+        }
+    }
+
+    /// `ScreenGameOver`: red gradient, "You died!" and respawn/title buttons.
+    fn death(&mut self, ui: &mut Ui<'_>, out: &mut Vec<Action>) {
+        let (lw, lh) = (ui.lw, ui.lh);
+        let cx = (lw / 2.0).floor();
+        ui.gradient(
+            [0.0, 0.0, lw, lh],
+            [0x50, 0, 0, 0x60],
+            [0x80, 0x30, 0x30, 0xA0],
+        );
+        ui.text_zoom(cx, 30.0, "You died!", 2.0, WHITE);
+        let q = (lh / 4.0).floor();
+        if ui.button([cx - 100.0, q + 72.0, 200.0, 20.0], "Respawn", true) {
+            out.push(Action::Respawn);
+        }
+        if ui.button([cx - 100.0, q + 96.0, 200.0, 20.0], "Title menu", true) {
             out.push(Action::SaveQuit);
         }
     }
@@ -1344,14 +1719,10 @@ impl GuiState {
             self.pop();
             return;
         };
-        let (w, h, s) = (ui.w, ui.h, ui.s);
-        ui.dim();
-        let pw = 176.0 * s;
-        let ph = 196.0 * s;
-        let px = ((w - pw) / 2.0).floor();
-        let py = ((h - ph) / 2.0).floor().max(0.0);
-        ui.panel([px, py, pw, ph]);
-        // Tabs.
+        let (lw, lh) = (ui.lw, ui.lh);
+        ui.world_scrim();
+        let gx = ((lw - 176.0) / 2.0).floor();
+        let gy = ((lh - 166.0) / 2.0).floor();
         let creative = sim.player.creative;
         if !creative && self.tab == InvTab::Creative {
             self.tab = InvTab::Inventory;
@@ -1368,60 +1739,90 @@ impl GuiState {
                 (InvTab::Crafting, "Crafting"),
             ]
         };
-        let tw = (pw - 8.0 * s) / tabs.len() as f32;
+        let tab_w = (176.0 - 2.0 * (tabs.len() - 1) as f32) / tabs.len() as f32;
         for (i, (tab, label)) in tabs.iter().enumerate() {
-            let r = [
-                px + 4.0 * s + i as f32 * tw,
-                py + 4.0 * s,
-                tw - 2.0 * s,
-                14.0 * s,
-            ];
-            let label = if *tab == self.tab {
-                format!("[{label}]")
-            } else {
-                label.to_string()
-            };
-            if ui.button(r, &label, true) {
+            let r = [gx + i as f32 * (tab_w + 2.0), gy - 22.0, tab_w, 20.0];
+            if *tab == self.tab {
+                ui.button_body(r, false, false);
+                ui.button_label(r, label, WHITE);
+            } else if ui.button(r, label, true) {
                 self.tab = *tab;
                 self.held_slot = None;
+                self.craft_page = 0;
             }
         }
-        let gx = px + 7.0 * s;
-        let content_y = py + 22.0 * s;
-        let icon = ctx.icon;
-        let mut tooltip: Option<String> = None;
+        let sprite = if self.tab == InvTab::Crafting {
+            UiSprite::ContainerCrafting
+        } else {
+            UiSprite::ContainerInventory
+        };
+        ui.sprite_uv(sprite, [gx, gy, 176.0, 166.0], CONTAINER_UV, WHITE);
+        let mut tooltip: Option<Vec<String>> = None;
+        let slot_rect = |x: f32, y: f32| [x - 1.0, y - 1.0, 18.0, 18.0];
+        let hover_fill = |ui: &mut Ui<'_>, x: f32, y: f32| {
+            ui.fill([x, y, 16.0, 16.0], [255, 255, 255, 0x80]);
+        };
         match self.tab {
             InvTab::Inventory => {
-                let label = match sim.screen {
-                    Some(bta_world::sim::Screen::Workbench(_)) => "Workbench (use Crafting tab)",
-                    Some(bta_world::sim::Screen::Chest(_)) => "Chest",
-                    Some(bta_world::sim::Screen::Furnace(_)) => "Furnace",
-                    _ => "Click two slots to swap them",
-                };
-                ui.text([gx, content_y + 2.0 * s], label, [64, 64, 64, 255]);
+                ui.text_flat(gx + 86.0, gy + 16.0, "Crafting", CONTAINER_TEXT);
+                for k in 0..4 {
+                    let [ax, ay] = layout::ARMOR;
+                    if let Some(it) = sim.player.armor[3 - k] {
+                        draw_stack(ui, ctx, it, gx + ax, gy + ay + k as f32 * layout::PITCH);
+                    }
+                }
+                let _ = (layout::CRAFT_2X2, layout::CRAFT_2X2_OUT);
             }
             InvTab::Crafting => {
-                ui.text([gx, content_y], "Craftable now:", [64, 64, 64, 255]);
-                if self.craftable.is_empty() {
-                    ui.text(
-                        [gx, content_y + 12.0 * s],
-                        "Nothing - gather materials",
-                        [90, 90, 90, 255],
-                    );
+                ui.text_flat(gx + 28.0, gy + 6.0, "Crafting", CONTAINER_TEXT);
+                ui.text_flat(gx + 8.0, gy + 72.0, "Inventory", CONTAINER_TEXT);
+                let pages = self.craftable.len().div_ceil(9).max(1);
+                let [ox, oy] = [gx + 8.0, gy + 8.0];
+                if ui.hovered([ox, oy, 160.0, 70.0]) && ui.input.scroll != 0.0 {
+                    let d = -ui.input.scroll.signum() as isize;
+                    self.craft_page =
+                        (self.craft_page as isize + d).clamp(0, pages as isize - 1) as usize;
                 }
-                for (i, c) in self.craftable.iter().take(18).enumerate() {
-                    let x = gx + (i % 9) as f32 * 18.0 * s;
-                    let y = content_y + 10.0 * s + (i / 9) as f32 * 18.0 * s;
+                self.craft_page = self.craft_page.min(pages - 1);
+                let mut preview = None;
+                for (i, c) in self
+                    .craftable
+                    .iter()
+                    .skip(self.craft_page * 9)
+                    .take(9)
+                    .enumerate()
+                {
+                    let [bx, by] = layout::CRAFT_3X3;
+                    let x = gx + bx + (i % 3) as f32 * layout::PITCH;
+                    let y = gy + by + (i / 3) as f32 * layout::PITCH;
                     let stack = ItemStack::new(c.item, c.count);
-                    if ui.slot(x, y, Some(stack), icon, false) {
+                    draw_stack(ui, ctx, stack, x, y);
+                    if ui.hovered(slot_rect(x, y)) {
+                        hover_fill(ui, x, y);
+                        preview = Some(stack);
+                        tooltip = Some(vec![
+                            item_name(ctx.assets, c.item),
+                            format!("Click to craft x{}", c.count),
+                        ]);
+                    }
+                    if ui.clicked(slot_rect(x, y)) {
                         out.push(Action::Craft(c.name.clone()));
                     }
-                    if ui.hovered([x, y, 18.0 * s, 18.0 * s]) {
-                        tooltip = Some(format!("{} x{}", item_name(ctx.assets, c.item), c.count));
-                    }
                 }
+                if let Some(stack) = preview {
+                    let [px, py] = layout::CRAFT_3X3_OUT;
+                    draw_stack(ui, ctx, stack, gx + px, gy + py);
+                }
+                let page = if self.craftable.is_empty() {
+                    "Nothing to craft".to_string()
+                } else {
+                    format!("{}/{}", self.craft_page + 1, pages)
+                };
+                let pw = ui.width(&page);
+                ui.text_flat(gx + 168.0 - pw, gy + 72.0, &page, CONTAINER_TEXT);
             }
             InvTab::Creative => {
+                ui.fill([gx + 7.0, gy + 7.0, 162.0, 72.0], [198, 198, 198, 255]);
                 let palette: Vec<u16> = sim
                     .world
                     .blocks
@@ -1431,54 +1832,63 @@ impl GuiState {
                     .filter(|&id| id != 0)
                     .collect();
                 let rows = palette.len().div_ceil(9);
-                let shown_rows = 4usize;
-                let area = [gx, content_y, 162.0 * s, shown_rows as f32 * 18.0 * s];
+                let area = [gx + 7.0, gy + 7.0, 162.0, 72.0];
                 if ui.hovered(area) {
                     self.palette_scroll -= ui.input.scroll;
                 }
                 self.palette_scroll = self
                     .palette_scroll
-                    .clamp(0.0, rows.saturating_sub(shown_rows) as f32);
+                    .clamp(0.0, rows.saturating_sub(4) as f32);
                 let first = self.palette_scroll.floor() as usize * 9;
-                for (i, &id) in palette.iter().skip(first).take(shown_rows * 9).enumerate() {
-                    let x = gx + (i % 9) as f32 * 18.0 * s;
-                    let y = content_y + (i / 9) as f32 * 18.0 * s;
+                for i in 0..36 {
+                    let x = gx + 8.0 + (i % 9) as f32 * layout::PITCH;
+                    let y = gy + 8.0 + (i / 9) as f32 * layout::PITCH;
+                    ui.slot_frame(x, y);
+                    let Some(&id) = palette.get(first + i) else {
+                        continue;
+                    };
                     let item = block_item(&sim.registry, id);
-                    if ui.slot(x, y, Some(ItemStack::new(item, 1)), icon, false) {
-                        out.push(Action::PickCreative(id));
+                    draw_stack(ui, ctx, ItemStack::new(item, 1), x, y);
+                    if ui.hovered(slot_rect(x, y)) {
+                        hover_fill(ui, x, y);
+                        tooltip = Some(vec![block_name(ctx.assets, id)]);
                     }
-                    if ui.hovered([x, y, 18.0 * s, 18.0 * s]) {
-                        tooltip = Some(block_name(ctx.assets, id));
+                    if ui.clicked(slot_rect(x, y)) {
+                        out.push(Action::PickCreative(id));
                     }
                 }
             }
         }
-        // Player inventory: 27 main slots and the hotbar.
-        let inv_y = py + ph - 90.0 * s;
+        // Player inventory: 27 main slots and the hotbar, as in inventory.png.
         let mut clicked = None;
-        for (i, &slot) in sim.inventory.slots.iter().enumerate().skip(9) {
-            let x = gx + ((i - 9) % 9) as f32 * 18.0 * s;
-            let y = inv_y + ((i - 9) / 9) as f32 * 18.0 * s;
-            if ui.slot(x, y, slot, icon, self.held_slot == Some(i)) {
-                clicked = Some(i);
-            }
+        for (i, &slot) in sim.inventory.slots.iter().enumerate() {
+            let (x, y) = if i < 9 {
+                (
+                    gx + layout::HOTBAR[0] + i as f32 * layout::PITCH,
+                    gy + layout::HOTBAR[1],
+                )
+            } else {
+                let j = i - 9;
+                (
+                    gx + layout::MAIN[0] + (j % 9) as f32 * layout::PITCH,
+                    gy + layout::MAIN[1] + (j / 9) as f32 * layout::PITCH,
+                )
+            };
             if let Some(it) = slot
-                && ui.hovered([x, y, 18.0 * s, 18.0 * s])
+                && self.held_slot != Some(i)
             {
-                tooltip = Some(item_name(ctx.assets, it.id));
+                draw_stack(ui, ctx, it, x, y);
             }
-        }
-        for i in 0..9 {
-            let x = gx + i as f32 * 18.0 * s;
-            let y = inv_y + 58.0 * s;
-            let hl = self.held_slot == Some(i) || sim.inventory.selected as usize == i;
-            if ui.slot(x, y, sim.inventory.slots[i], icon, hl) {
+            if ui.hovered(slot_rect(x, y)) {
+                hover_fill(ui, x, y);
+                if let Some(it) = slot
+                    && self.held_slot.is_none()
+                {
+                    tooltip = Some(vec![item_name(ctx.assets, it.id)]);
+                }
+            }
+            if ui.clicked(slot_rect(x, y)) {
                 clicked = Some(i);
-            }
-            if let Some(it) = sim.inventory.slots[i]
-                && ui.hovered([x, y, 18.0 * s, 18.0 * s])
-            {
-                tooltip = Some(item_name(ctx.assets, it.id));
             }
         }
         if let Some(i) = clicked {
@@ -1489,17 +1899,14 @@ impl GuiState {
                 None => {}
             }
         }
-        if ui.input.pressed && !ui.consumed && !ui.hovered([px, py, pw, ph]) {
+        if ui.input.pressed && !ui.consumed && !ui.hovered([gx, gy - 22.0, 176.0, 188.0]) {
             out.push(Action::CloseScreen);
         }
-        if let Some(t) = tooltip {
-            let [mx, my] = ui.input.mouse;
-            let tw = ui.text_width(&t);
-            ui.list.rect(
-                [mx + 8.0 * s, my - 12.0 * s, tw + 6.0 * s, 12.0 * s],
-                [16, 0, 16, 240],
-            );
-            ui.text([mx + 11.0 * s, my - 10.0 * s], &t, WHITE);
+        if let Some(it) = self.held_slot.and_then(|i| sim.inventory.slots[i]) {
+            let [mx, my] = ui.mouse;
+            draw_stack(ui, ctx, it, mx - 8.0, my - 8.0);
+        } else if let Some(t) = tooltip {
+            ui.tooltip(&t);
         }
     }
 }
@@ -1507,6 +1914,10 @@ impl GuiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn measure(t: &str) -> f32 {
+        t.chars().count() as f32 * 6.0
+    }
 
     #[test]
     fn seeds_and_scale() {
@@ -1516,9 +1927,27 @@ mod tests {
         // Java "hello".hashCode() == 99162322
         assert_eq!(parse_seed("hello"), Some(99_162_322));
         assert_eq!(gui_scale(1280.0, 720.0), 3.0);
+        assert_eq!(gui_scale(1920.0, 1080.0), 4.0);
+        assert_eq!(gui_scale(854.0, 480.0), 2.0);
         assert_eq!(gui_scale(640.0, 480.0), 2.0);
-        assert_eq!(gui_scale(320.0, 240.0), 1.0);
+        assert_eq!(gui_scale(320.0, 240.0), 2.0);
         assert_eq!(gui_scale(3840.0, 2160.0), 4.0);
+        let mut list = UiDrawList::new();
+        let mut drag = None;
+        let input = UiInput::default();
+        let ui = Ui::new(&mut list, 1280.0, 720.0, &input, &mut drag, &measure);
+        assert_eq!((ui.lw, ui.lh), (427.0, 240.0));
+        assert_eq!(hotbar_origin(ui.lw, ui.lh), [122.0, 218.0]);
+    }
+
+    #[test]
+    fn air_bubble_counts() {
+        assert_eq!(air_bubbles(300), (10, 0));
+        assert_eq!(air_bubbles(299), (10, 0));
+        assert_eq!(air_bubbles(150), (5, 0));
+        assert_eq!(air_bubbles(152), (5, 1));
+        assert_eq!(air_bubbles(0), (0, 0));
+        assert_eq!(air_bubbles(-10), (0, 0));
     }
 
     #[test]
@@ -1531,17 +1960,20 @@ mod tests {
             down: true,
             ..Default::default()
         };
-        let mut ui = Ui::new(&mut list, 640.0, 480.0, &input, &mut drag);
-        assert!(ui.button([0.0, 0.0, 100.0, 40.0], "A", true));
+        let mut ui = Ui::new(&mut list, 640.0, 480.0, &input, &mut drag, &measure);
+        assert_eq!(ui.mouse, [25.0, 7.5]);
+        assert!(ui.button([0.0, 0.0, 50.0, 20.0], "A", true));
         // A click is consumed by the first widget only.
-        assert!(!ui.button([0.0, 0.0, 100.0, 40.0], "B", true));
+        assert!(!ui.button([0.0, 0.0, 50.0, 20.0], "B", true));
         let mut drag = None;
         let mut list = UiDrawList::new();
-        let mut ui = Ui::new(&mut list, 640.0, 480.0, &input, &mut drag);
-        // Scale 2: the knob is 16 px wide, so x=50 maps to (50 - 8) / (116 - 16).
-        let v = ui.slider([0.0, 0.0, 116.0, 40.0], "S", 0.0).unwrap();
+        let mut ui = Ui::new(&mut list, 640.0, 480.0, &input, &mut drag, &measure);
+        // The 8 px knob centres on the cursor: (25 - 4) / (58 - 8).
+        let v = ui.slider([0.0, 0.0, 58.0, 20.0], "S", 0.0).unwrap();
         assert!((v - 0.42).abs() < 1e-4, "{v}");
         assert!(ui.dragging());
+        assert_eq!(ui.ellipsize("abcdefghij", 30.0), "ab...");
+        assert_eq!(ui.ellipsize("abc", 30.0), "abc");
     }
 
     #[test]
@@ -1551,5 +1983,15 @@ mod tests {
         assert_eq!(facing(180.0), "north (-Z)");
         assert_eq!(facing(270.0), "east (+X)");
         assert_eq!(facing(359.0), "south (+Z)");
+    }
+
+    #[test]
+    fn screens_pause_and_hand() {
+        let mut g = GuiState::default();
+        assert!(!g.sim_paused() && g.shows_hand());
+        g.push(Screen::Death);
+        assert!(!g.sim_paused() && !g.shows_hand());
+        g.stack = vec![Screen::Pause];
+        assert!(g.sim_paused() && g.shows_hand());
     }
 }
