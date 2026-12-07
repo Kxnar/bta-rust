@@ -10,6 +10,27 @@ pub struct Player {
     pub crouched: bool,
     pub creative: bool,
     pub flying: bool,
+    pub health: i32,
+    pub invulnerable_ticks: u32,
+    pub air_supply: i32,
+    pub armor_points: i32,
+    /// Native armor slots in head, chest, legs, boots order.
+    pub armor: [Option<crate::ItemStack>; 4],
+    damage_rng: bta_core::rng::JavaRandom,
+    pub fall_distance: f64,
+    pub dead: bool,
+    pub walk_dist: f32,
+    pub prev_walk_dist: f32,
+    pub bob_velocity: f32,
+    pub prev_bob_velocity: f32,
+    pub swing_progress: f32,
+    pub prev_swing_progress: f32,
+    pub equip_progress: f32,
+    pub prev_equip_progress: f32,
+    healing: std::collections::BTreeMap<u16, (i32, u8)>,
+    swing_tick: u8,
+    equipped: Option<(u16, i16)>,
+    last_damage: i32,
 }
 impl Player {
     pub fn new(position: DVec3) -> Self {
@@ -22,6 +43,28 @@ impl Player {
             crouched: false,
             creative: false,
             flying: false,
+            health: 20,
+            invulnerable_ticks: 0,
+            air_supply: 300,
+            armor_points: 0,
+            armor: [None; 4],
+            damage_rng: bta_core::rng::JavaRandom::new(
+                position.x.to_bits() as i64 ^ position.z.to_bits() as i64,
+            ),
+            fall_distance: 0.,
+            dead: false,
+            walk_dist: 0.,
+            prev_walk_dist: 0.,
+            bob_velocity: 0.,
+            prev_bob_velocity: 0.,
+            swing_progress: 0.,
+            prev_swing_progress: 0.,
+            equip_progress: 0.,
+            prev_equip_progress: 0.,
+            healing: Default::default(),
+            swing_tick: 0,
+            equipped: None,
+            last_damage: 0,
         }
     }
     pub fn bounds(&self) -> Aabb {
@@ -46,7 +89,177 @@ impl Player {
     pub fn reach(&self) -> f64 {
         if self.creative { 6. } else { 4.5 }
     }
+    pub fn underwater(&self, w: &World) -> bool {
+        let eye = self.eye();
+        let p = BlockPos {
+            x: eye.x.floor() as i32,
+            y: eye.y.floor() as i32,
+            z: eye.z.floor() as i32,
+        };
+        let level = w.meta(p) & 15;
+        let depth = if level >= 8 { 0 } else { level };
+        matches!(
+            w.block(p),
+            crate::ids::FLUID_WATER_STILL | crate::ids::FLUID_WATER_FLOWING
+        ) && eye.y < f64::from((p.y + 1) as f32 - (f32::from(depth + 1) / 8. - 0.2))
+    }
+    /// Apply armor-reducible damage (for example a mob attack).
+    pub fn damage(&mut self, amount: i32) {
+        self.hurt_with_armor(amount, Some(0));
+    }
+    pub(crate) fn refresh_armor(&mut self) {
+        self.armor_points = (self.protection(0) * 20.).round() as i32;
+    }
+    fn protection(&self, kind: usize) -> f32 {
+        self.armor
+            .iter()
+            .flatten()
+            .filter_map(|s| crate::inventory::armor_properties(s.id))
+            .map(|piece| piece.resist[kind] * piece.weight)
+            .sum()
+    }
+    fn hurt(&mut self, amount: i32) {
+        self.hurt_with_armor(amount, None);
+    }
+    fn hurt_with_armor(&mut self, amount: i32, kind: Option<usize>) {
+        if self.dead || self.creative || amount <= 0 {
+            return;
+        }
+        let actual = if self.invulnerable_ticks > 10 {
+            (amount - self.last_damage).max(0)
+        } else {
+            self.invulnerable_ticks = 20;
+            amount
+        };
+        if actual > 0 {
+            self.last_damage = amount;
+            let reduced = if let Some(kind) = kind {
+                let scaled = actual as f32 * (1. - self.protection(kind)).max(0.01);
+                let reduced = if self.damage_rng.next_float() > 0.5 {
+                    scaled.floor()
+                } else {
+                    scaled.ceil()
+                } as i32;
+                let wear = ((actual - reduced + 3) / 4) as i16;
+                for slot in &mut self.armor {
+                    if let Some(s) = slot
+                        && let Some(piece) = crate::inventory::armor_properties(s.id)
+                    {
+                        s.meta = s.meta.saturating_add(wear);
+                        if s.meta > piece.durability {
+                            *slot = None;
+                        }
+                    }
+                }
+                self.refresh_armor();
+                reduced
+            } else {
+                actual
+            };
+            self.health = self.health.saturating_sub(reduced).max(0);
+            self.dead = self.health == 0;
+        }
+    }
+    pub fn remaining_healing(&self) -> i32 {
+        self.healing.values().map(|&(hp, _)| hp).sum()
+    }
+    pub(crate) fn eat_food(&mut self, id: u16, instant: bool) {
+        let hp = crate::inventory::food_healing(id);
+        if instant || crate::inventory::ticks_per_heal(id) == 0 {
+            self.heal(hp);
+        } else {
+            self.healing.entry(id).or_default().0 += hp;
+        }
+    }
+    pub(crate) fn heal(&mut self, hp: i32) {
+        if !self.dead && hp > 0 {
+            self.health = (self.health + hp).min(20);
+            self.invulnerable_ticks = 10;
+        }
+    }
+    pub(crate) fn update_equip(&mut self, held: Option<crate::ItemStack>) {
+        let held = held.map(|s| (s.id, s.meta));
+        self.prev_equip_progress = self.equip_progress;
+        let target = if held == self.equipped { 1.0 } else { 0.0 };
+        self.equip_progress += (target - self.equip_progress).clamp(-0.4, 0.4);
+        if self.equip_progress < 0.1 {
+            self.equipped = held;
+        }
+    }
     pub fn tick(&mut self, w: &World, input: &InputFrame) {
+        self.prev_walk_dist = self.walk_dist;
+        self.prev_bob_velocity = self.bob_velocity;
+        self.prev_swing_progress = self.swing_progress;
+        self.invulnerable_ticks = self.invulnerable_ticks.saturating_sub(1);
+        if self.dead {
+            return;
+        }
+        if input.attack_held && self.swing_tick == 0 {
+            self.swing_tick = 8;
+        }
+        self.swing_progress = if self.swing_tick > 0 {
+            self.swing_tick -= 1;
+            (7 - self.swing_tick) as f32 / 8.
+        } else {
+            0.
+        };
+        let mut recovered = 0;
+        self.healing.retain(|&id, (hp, ticks)| {
+            *ticks += 1;
+            if *ticks >= crate::inventory::ticks_per_heal(id) {
+                *hp -= 1;
+                *ticks = 0;
+                recovered += 1;
+            }
+            *hp > 0
+        });
+        self.heal(recovered);
+        let old = self.position;
+        self.move_player(w, input);
+        let moved = self.position - old;
+        self.walk_dist += (moved.x.hypot(moved.z) * 0.6) as f32;
+        let speed = if self.grounded {
+            self.velocity.x.hypot(self.velocity.z).min(0.1) as f32
+        } else {
+            0.
+        };
+        self.bob_velocity += (speed - self.bob_velocity) * 0.4;
+        let feet = self.position.floor().as_ivec3();
+        let fluid = w.block(BlockPos {
+            x: feet.x,
+            y: feet.y,
+            z: feet.z,
+        });
+        if self.creative || w.blocks.is_liquid(fluid) {
+            self.fall_distance = 0.;
+        } else {
+            if self.grounded {
+                self.hurt_with_armor((self.fall_distance - 3.).ceil() as i32, Some(1));
+                self.fall_distance = 0.;
+            } else if moved.y < 0. {
+                self.fall_distance = f64::from(self.fall_distance as f32 - moved.y as f32);
+            }
+        }
+        if matches!(
+            fluid,
+            crate::ids::FLUID_LAVA_FLOWING | crate::ids::FLUID_LAVA_STILL
+        ) {
+            self.hurt_with_armor(4, Some(2));
+        }
+        if !self.creative && self.underwater(w) {
+            self.air_supply -= 1;
+            if self.air_supply <= -20 {
+                self.air_supply = 0;
+                self.hurt(2);
+            }
+        } else {
+            self.air_supply = 300;
+        }
+        if self.position.y < -64. {
+            self.hurt(4);
+        }
+    }
+    fn move_player(&mut self, w: &World, input: &InputFrame) {
         self.yaw = (input.yaw.unwrap_or(self.yaw) + input.look_delta[0]).rem_euclid(360.);
         self.pitch = (input.pitch.unwrap_or(self.pitch) + input.look_delta[1]).clamp(-90., 90.);
         let mut standing = self.bounds();
@@ -61,6 +274,9 @@ impl Player {
         };
         let fluid = w.block(block_at(0.1));
         let wet = w.blocks.is_liquid(fluid);
+        if !self.flying {
+            self.velocity += w.water_current(block_at(0.1));
+        }
         let friction: f32 = if self.grounded {
             0.91 * w.blocks.friction(w.block(block_at(-0.01)))
         } else {

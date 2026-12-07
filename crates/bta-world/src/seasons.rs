@@ -40,19 +40,7 @@ impl SeasonState {
         DAYS[a as usize] * (1. - t) + DAYS[b as usize] * t
     }
     pub fn celestial_angle(&self, partial: f32) -> f32 {
-        let day = (self.day_length() * 24000.) as i32 as f32;
-        let night = 24000. - day;
-        let mut t = (self.time.rem_euclid(24000) + 18000).rem_euclid(24000) as f32 + partial;
-        for (i, span) in [day / 2., night / 2., night / 2., day / 2.]
-            .into_iter()
-            .enumerate()
-        {
-            if t < span {
-                return (i as f32 + t / span) * 0.25;
-            }
-            t -= span;
-        }
-        0.
+        angle_with_length(self.time, partial, self.day_length())
     }
     fn sun(&self, partial: f32) -> f32 {
         cos_bta(self.celestial_angle(partial) * std::f32::consts::TAU) * 2.
@@ -94,4 +82,27 @@ impl SeasonState {
             (((a >> s) & 255u32) as f32 * (1. - t) + ((b >> s) & 255u32) as f32 * t) as u8
         }))
     }
+}
+
+/// Celestial angle in revolutions at the specified season's day length.
+pub fn celestial_angle(time_of_day: i64, season: Season) -> f32 {
+    angle_with_length(time_of_day, 0., DAYS[season as usize])
+}
+
+fn angle_with_length(time: i64, partial: f32, day_length: f32) -> f32 {
+    let day = (day_length * 24000.) as i32 as f32;
+    let night = 24000. - day;
+    let t = (time.wrapping_add(18000) % 24000) as f32 + partial;
+    let day = day * 0.5;
+    let night = night * 0.5;
+    let angle = if t < day {
+        t / day * 0.25
+    } else if t < day + night {
+        0.25 + (t - day) / night * 0.25
+    } else if t < day + night + night {
+        0.5 + (t - day - night) / night * 0.25
+    } else {
+        0.75 + (t - day - night - night) / day * 0.25
+    };
+    angle.rem_euclid(1.)
 }

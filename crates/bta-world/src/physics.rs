@@ -5,7 +5,7 @@ pub fn bounds_at(world: &World, p: BlockPos, id: u16, meta: u8) -> Aabb {
     let mut b = world.blocks.bounds(id);
     use crate::ids::*;
     match id {
-        DOOR_PLANKS_OAK_BOTTOM | DOOR_PLANKS_OAK_TOP => {
+        590..=599 => {
             b = [0., 0., 0., 1., 1., 1.];
             match (meta.wrapping_sub(u8::from(meta & 4 == 0))) & 3 {
                 0 => b[5] = 0.1875,
@@ -13,6 +13,28 @@ pub fn bounds_at(world: &World, p: BlockPos, id: u16, meta: u8) -> Aabb {
                 2 => b[2] = 0.8125,
                 _ => b[3] = 0.1875,
             }
+        }
+        CAKE => {
+            b = [
+                (1. + 2. * f32::from(meta)) / 16.,
+                0.,
+                0.0625,
+                0.9375,
+                0.5,
+                0.9375,
+            ]
+        }
+        id if crate::block_props::is_button(id) => {
+            let d = if meta & 8 == 0 { 0.125 } else { 0.0625 };
+            b = match meta & 7 {
+                1 => [0., 0.375, 0.3125, d, 0.625, 0.6875],
+                2 => [1. - d, 0.375, 0.3125, 1., 0.625, 0.6875],
+                3 => [0.3125, 0.375, 0., 0.6875, 0.625, d],
+                4 => [0.3125, 0.375, 1. - d, 0.6875, 0.625, 1.],
+                5 => [0.3125, 1. - d, 0.375, 0.6875, 1., 0.625],
+                6 => [0.3125, 0., 0.375, 0.6875, d, 0.625],
+                _ => b,
+            };
         }
         TORCH_COAL => {
             b = match meta & 7 {
@@ -23,13 +45,28 @@ pub fn bounds_at(world: &World, p: BlockPos, id: u16, meta: u8) -> Aabb {
                 _ => [0.4, 0., 0.4, 0.6, 0.6, 0.6],
             };
         }
-        SLAB_COBBLE_STONE if meta & 8 == 0 => {
-            b[1] = 0.;
-            b[4] = 0.5;
+        id if crate::block_props::is_slab(id) => {
+            b = [0., 0., 0., 1., 1., 1.];
+            match meta & 3 {
+                0 => b[4] = 0.5,
+                1 => {}
+                _ => b[1] = 0.5,
+            }
         }
-        SLAB_COBBLE_STONE if meta & 8 != 0 => {
-            b[1] = 0.5;
-            b[4] = 1.
+        570..=574 => {
+            b = [0., 0., 0., 1., 1., 1.];
+            if meta & 4 != 0 {
+                match meta & 3 {
+                    0 => b[2] = 0.8125,
+                    1 => b[5] = 0.1875,
+                    2 => b[0] = 0.8125,
+                    _ => b[3] = 0.1875,
+                }
+            } else if meta & 8 != 0 {
+                b[1] = 0.8125;
+            } else {
+                b[4] = 0.1875;
+            }
         }
         _ => {}
     }

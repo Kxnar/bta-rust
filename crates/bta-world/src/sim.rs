@@ -42,7 +42,14 @@ pub struct Sim {
     pub screen: Option<Screen>,
     pub ticks: u64,
     pending: BTreeSet<BlockPos>,
+    fluid_ticks: std::collections::BTreeMap<(BlockPos, u16), u64>,
     walked: f64,
+    clouds: atmosphere::Clouds,
+    spawn_position: DVec3,
+    death_processed: bool,
+    drop_rng: bta_core::rng::JavaRandom,
+    sounds: Vec<(BlockPos, &'static str)>,
+    button_releases: std::collections::BTreeMap<BlockPos, u64>,
     original_player: bta_core::nbt::NbtTag,
 }
 pub(crate) fn column(p: DVec3) -> ChunkPos {
@@ -84,6 +91,12 @@ impl Sim {
         let mut entities = Entities::default();
         world.load_entities(&mut entities);
         Ok(Self {
+            clouds: atmosphere::Clouds::new(world.generator.seed),
+            spawn_position: p,
+            death_processed: false,
+            drop_rng: bta_core::rng::JavaRandom::new(world.generator.seed),
+            sounds: Vec::new(),
+            button_releases: Default::default(),
             world,
             player,
             inventory,
@@ -95,12 +108,13 @@ impl Sim {
             screen: None,
             ticks: 0,
             pending: Default::default(),
+            fluid_ticks: Default::default(),
             walked: 0.,
         })
     }
     /// Checkpoint terrain, moving entities and the active player to their native NBT records.
     pub fn save_dirty_chunks(&mut self) -> io::Result<()> {
-        let destinations = self.entities.render_states().map(|e| column(e.position));
+        let destinations = self.entities.positions().map(column);
         self.world.ensure_chunks(destinations)?;
         self.world.load_entities(&mut self.entities);
         self.world.store_entities(self.entities.records());
@@ -121,10 +135,7 @@ impl Sim {
         let radius = radius.max(0) as u32;
         let keep = |p: ChunkPos| p.x.abs_diff(center.x).max(p.z.abs_diff(center.z)) <= radius;
         if self.world.loaded_chunks().all(keep)
-            && self
-                .entities
-                .render_states()
-                .all(|e| keep(column(e.position)))
+            && self.entities.positions().all(|p| keep(column(p)))
         {
             return Ok(Vec::new());
         }
@@ -134,6 +145,38 @@ impl Sim {
         self.entities.retain_chunks(keep);
         Ok(unloaded)
     }
+    pub fn atmosphere(&self, render_distance_chunks: u32) -> AtmosphereState {
+        let eye = self.player.eye().floor().as_ivec3();
+        let angle = self.seasons.celestial_angle(0.);
+        let temperature = self.world.temperature_at(eye.x, eye.z).unwrap_or(0.5) as f32;
+        let sky = atmosphere::sky_color(angle, temperature, self.seasons.season());
+        let (sin, cos) = (angle * std::f32::consts::TAU).sin_cos();
+        AtmosphereState {
+            celestial_angle: angle,
+            sun_direction: [-sin, cos, 0.],
+            moon_direction: [sin, -cos, 0.],
+            sky_color: sky,
+            fog_color: atmosphere::fog_color(
+                angle,
+                sky,
+                render_distance_chunks,
+                self.player.underwater(&self.world),
+            ),
+            star_brightness: atmosphere::star_brightness(angle),
+            sunrise_sunset_color: atmosphere::sunrise_sunset_color(angle),
+            cloud_offset: self.clouds.offset(),
+            cloud_height: if self.world.generator.world_type == WorldType::OverworldDefault {
+                108.33
+            } else {
+                236.33
+            },
+        }
+    }
+    /// Interaction sound keys for this simulation tick.
+    pub fn interaction_sounds(&self) -> &[(BlockPos, &'static str)] {
+        &self.sounds
+    }
+
     pub fn target(&self) -> Option<RaycastHit> {
         physics::raycast_block(
             &self.world,
@@ -194,7 +237,24 @@ impl Sim {
         }
     }
     fn command(&mut self, cmd: InputCommand) {
+        if self.player.dead && !matches!(cmd, InputCommand::Respawn | InputCommand::SetTime(_)) {
+            return;
+        }
         match cmd {
+            InputCommand::Respawn => {
+                if self.player.dead {
+                    let armor = self.player.armor;
+                    self.player = Player::new(self.spawn_position);
+                    if self.rule("keepInventory") {
+                        self.player.armor = armor;
+                        self.player.refresh_armor();
+                    }
+                    self.death_processed = false;
+                    self.screen = None;
+                    self.mining = None;
+                    self.walked = 0.;
+                }
+            }
             InputCommand::PickCreative(id) => {
                 self.select_creative(id);
             }
@@ -237,6 +297,7 @@ impl Sim {
             InputCommand::Teleport(p) => {
                 let pos = DVec3::from(p);
                 if pos.is_finite() && pos.abs().max_element() < 30_000_000. {
+                    self.player.fall_distance = 0.;
                     self.player.position = pos;
                     self.player.velocity = DVec3::ZERO;
                     self.player.grounded = false;
@@ -258,7 +319,17 @@ impl Sim {
             self.mining
                 .filter(|s| s.pos == p && s.block == id)
                 .map_or(0., |s| s.progress)
-                + 1. / (30. * h)
+                + crate::inventory::mining_progress_with_penalty(
+                    id,
+                    h,
+                    self.inventory.held(),
+                    (if self.player.grounded { 1. } else { 5. })
+                        * (if self.player.underwater(&self.world) {
+                            5.
+                        } else {
+                            1.
+                        }),
+                )
         };
         if progress < 1. {
             self.mining = Some(Mining {
@@ -279,36 +350,104 @@ impl Sim {
                 self.drop_stack(s, center, DVec3::Y * 0.1);
             }
         }
-        if matches!(id, DOOR_PLANKS_OAK_TOP | DOOR_PLANKS_OAK_BOTTOM) {
-            let other = if id == DOOR_PLANKS_OAK_BOTTOM {
+        if (590..=599).contains(&id) {
+            let other = if id.is_multiple_of(2) {
                 Direction::Up
             } else {
                 Direction::Down
             };
             let q = p.offset(other);
-            if matches!(
-                self.world.block(q),
-                DOOR_PLANKS_OAK_TOP | DOOR_PLANKS_OAK_BOTTOM
-            ) {
+            if self.world.block(q) == (id ^ 1) {
                 self.world.set_block(q, AIR, 0);
             }
         }
+        let data = self.world.meta(p);
         if self.world.set_block(p, AIR, 0) {
             events.push(SimEvent::BlockBroken { pos: p, id });
             if !self.player.creative {
-                let drop = match id {
-                    STONE => COBBLE_STONE,
-                    GRASS => DIRT,
-                    DOOR_PLANKS_OAK_TOP => DOOR_PLANKS_OAK_BOTTOM,
-                    _ => id,
-                };
+                if let Some(stack) = crate::inventory::harvest_drop(
+                    &self.registry,
+                    id,
+                    data,
+                    self.inventory.held(),
+                    &mut self.drop_rng,
+                ) {
+                    self.drop_stack(stack, center, DVec3::Y * 0.12);
+                }
+                self.inventory.wear_tool(h);
+            }
+        }
+    }
+    fn rule(&self, name: &str) -> bool {
+        self.world
+            .storage
+            .as_ref()
+            .and_then(|s| s.level.game_rules.get(name))
+            == Some(&bta_core::nbt::NbtTag::Byte(1))
+    }
+    fn on_death(&mut self) {
+        if !self.player.dead || self.death_processed {
+            return;
+        }
+        self.death_processed = true;
+        self.screen = None;
+        self.mining = None;
+        if !self.rule("keepInventory") {
+            for item in std::mem::take(&mut self.inventory)
+                .slots
+                .into_iter()
+                .chain(std::mem::take(&mut self.player.armor))
+                .flatten()
+            {
+                let angle = f64::from(self.drop_rng.next_float()) * std::f64::consts::TAU;
+                let speed = f64::from(self.drop_rng.next_float()) * 0.5;
                 self.drop_stack(
-                    ItemStack::new(block_item(&self.registry, drop), 1),
-                    center,
-                    DVec3::Y * 0.12,
+                    item,
+                    self.player.eye(),
+                    DVec3::new(-angle.sin() * speed, 0.2, angle.cos() * speed),
                 );
             }
         }
+    }
+    fn use_held_item(&mut self) -> bool {
+        if let Some(held) = self.inventory.held()
+            && let Some(piece) = crate::inventory::armor_properties(held.id)
+        {
+            self.inventory.slots[self.inventory.selected as usize] =
+                self.player.armor[piece.slot].replace(held);
+            self.player.refresh_armor();
+            return true;
+        }
+        self.eat()
+    }
+    fn eat(&mut self) -> bool {
+        if self.player.creative
+            || self.player.dead
+            || self.player.health + self.player.remaining_healing() >= 20
+        {
+            return false;
+        }
+        let Some(stack) = self.inventory.held() else {
+            return false;
+        };
+        let hp = crate::inventory::food_healing(stack.id);
+        if hp == 0 {
+            return false;
+        }
+        self.inventory.take_one();
+        let instant = self.rule("doInstantHealing");
+        self.player.eat_food(stack.id, instant);
+        if stack.id == crate::ids::FOOD_STEW_MUSHROOM {
+            let bowl = ItemStack::new(crate::ids::BOWL, 1);
+            if self.inventory.held().is_none() {
+                self.inventory.slots[self.inventory.selected as usize] = Some(bowl);
+                return true;
+            }
+            if self.inventory.insert(bowl, &self.registry) > 0 {
+                self.drop_stack(bowl, self.player.position, DVec3::ZERO);
+            }
+        }
+        true
     }
     fn use_block(&mut self, hit: RaycastHit, events: &mut Vec<SimEvent>) {
         let p = hit.pos;
@@ -316,6 +455,15 @@ impl Sim {
         let meta = self.world.meta(p);
         if !self.player.crouched {
             match id {
+                CAKE if self.player.health < 20 => {
+                    self.player.heal(3);
+                    if meta >= 5 {
+                        self.world.set_block(p, AIR, 0);
+                    } else {
+                        self.world.set_block(p, CAKE, meta + 1);
+                    }
+                    return;
+                }
                 WORKBENCH => {
                     self.screen = Some(Screen::Workbench(p));
                     return;
@@ -330,23 +478,62 @@ impl Sim {
                 }
                 LEVER_COBBLE_STONE => {
                     self.world.set_block(p, id, meta ^ 16);
+                    self.sounds.push((p, "random.click"));
                     return;
                 }
-                DOOR_PLANKS_OAK_BOTTOM | DOOR_PLANKS_OAK_TOP => {
-                    let other = p.offset(if id == DOOR_PLANKS_OAK_BOTTOM {
-                        Direction::Up
-                    } else {
-                        Direction::Down
-                    });
-                    self.world.set_block(p, id, meta ^ 4);
-                    let oid = self.world.block(other);
-                    if matches!(oid, DOOR_PLANKS_OAK_TOP | DOOR_PLANKS_OAK_BOTTOM) {
-                        self.world.set_block(other, oid, meta ^ 4);
+                id if block_props::is_button(id) => {
+                    if meta & 8 == 0 {
+                        self.world.set_block(p, id, meta | 8);
+                        self.button_releases.insert(
+                            p,
+                            self.ticks + if matches!(id, 471 | 472) { 30 } else { 20 },
+                        );
+                        self.sounds.push((p, "random.click"));
                     }
+                    return;
+                }
+                570 | 572 | 573 => {
+                    self.world.set_block(p, id, meta ^ 4);
+                    self.sounds.push((
+                        p,
+                        if meta & 4 == 0 {
+                            "random.door_open"
+                        } else {
+                            "random.door_close"
+                        },
+                    ));
+                    return;
+                }
+                590 | 591 | 594..=597 => {
+                    let lower = if id.is_multiple_of(2) {
+                        p
+                    } else {
+                        p.offset(Direction::Down)
+                    };
+                    if self.world.block(lower) != id & !1 {
+                        return;
+                    }
+                    let toggled = self.world.meta(lower) ^ 4;
+                    self.world.set_block(lower, id & !1, toggled);
+                    let upper = lower.offset(Direction::Up);
+                    if self.world.block(upper) == id | 1 {
+                        self.world.set_block(upper, id | 1, toggled);
+                    }
+                    self.sounds.push((
+                        lower,
+                        if self.drop_rng.next_boolean() {
+                            "random.door_open"
+                        } else {
+                            "random.door_close"
+                        },
+                    ));
                     return;
                 }
                 _ => {}
             }
+        }
+        if self.use_held_item() {
+            return;
         }
         let Some(stack) = self.inventory.held() else {
             return;
@@ -357,8 +544,25 @@ impl Sim {
         if id == AIR || !self.world.blocks.palette.contains(&id) {
             return;
         }
-        if id == DOOR_PLANKS_OAK_TOP {
-            id = DOOR_PLANKS_OAK_BOTTOM;
+        if (590..=599).contains(&id) {
+            id &= !1;
+        }
+        let hit_y = self.player.eye().y + self.player.look().y * hit.distance - f64::from(p.y);
+        let data = stack.meta as u8;
+        if id == self.world.block(p)
+            && block_props::is_slab(id)
+            && meta & !3 == data
+            && ((meta & 3 == 0 && hit_y >= 0.5 - 1. / 4096.)
+                || (meta & 3 == 2 && hit_y <= 0.5 + 1. / 4096.))
+        {
+            if !physics::bounds_at(&self.world, p, id, data | 1).intersects(&self.player.bounds()) {
+                self.world.set_block(p, id, data | 1);
+                if !self.player.creative {
+                    self.inventory.take_one();
+                }
+                events.push(SimEvent::BlockPlaced { pos: p, id });
+            }
+            return;
         }
         let q = if self.world.blocks.is_replaceable(self.world.block(p)) {
             p
@@ -369,8 +573,23 @@ impl Sim {
             return;
         }
         let rotation = ((self.player.yaw / 90.).round() as i32).rem_euclid(4) as u8;
+        let upper = hit.face == Direction::Down
+            || (Direction::HORIZONTAL.contains(&hit.face) && hit_y > 0.5);
         let meta = match id {
-            TORCH_COAL | LEVER_COBBLE_STONE => {
+            id if block_props::is_slab(id) => data & !3 | if upper { 2 } else { 0 },
+            id if block_props::is_stairs(id) => {
+                [2, 1, 3, 0][rotation as usize] | if upper { 8 } else { 0 }
+            }
+            570..=574 => {
+                (match hit.face {
+                    Direction::South => 1,
+                    Direction::North => 0,
+                    Direction::East => 3,
+                    Direction::West => 2,
+                    _ => [0, 3, 1, 2][rotation as usize],
+                }) | if upper { 8 } else { 0 }
+            }
+            id if matches!(id, TORCH_COAL | LEVER_COBBLE_STONE) || block_props::is_button(id) => {
                 if !self.world.blocks.is_solid(self.world.block(p)) {
                     return;
                 }
@@ -379,23 +598,73 @@ impl Sim {
                     Direction::West => 2,
                     Direction::South => 3,
                     Direction::North => 4,
+                    Direction::Up if block_props::is_button(id) => 6,
+                    Direction::Down if block_props::is_button(id) => 5,
+                    Direction::Up if id == LEVER_COBBLE_STONE => {
+                        5 + u8::from(rotation.is_multiple_of(2))
+                    }
                     Direction::Up => 5,
-                    Direction::Down if id == LEVER_COBBLE_STONE => 7,
+                    Direction::Down if id == LEVER_COBBLE_STONE => {
+                        7 + u8::from(rotation.is_multiple_of(2))
+                    }
                     _ => return,
                 }
             }
-            DOOR_PLANKS_OAK_BOTTOM => rotation,
-            CHEST_PLANKS_OAK | FURNACE_STONE_IDLE => [2, 5, 3, 4][rotation as usize],
+            590..=599 => {
+                let left = Direction::HORIZONTAL[((rotation + 1) % 4) as usize];
+                let right = left.opposite();
+                let support = |dir| {
+                    [q, q.offset(Direction::Up)]
+                        .into_iter()
+                        .filter(|&block| {
+                            self.world
+                                .blocks
+                                .is_solid(self.world.block(block.offset(dir)))
+                        })
+                        .count()
+                };
+                let door_at = |dir| self.world.block(q.offset(dir)) == id;
+                let mirrored = if door_at(left) && !door_at(right) {
+                    self.world.meta(q.offset(left)) & 8 == 0
+                } else {
+                    let (l, r) = (support(left), support(right));
+                    !(l > 0 && hit.face == right) && ((r > 0 && hit.face == left) || r > l)
+                };
+                let facing = (rotation + 1) % 4;
+                let hinge = if mirrored {
+                    facing.wrapping_sub(1) & 3 | 12
+                } else {
+                    facing
+                };
+                hinge
+                    | if id == 594 {
+                        (15 - (data & 15)) << 4
+                    } else {
+                        0
+                    }
+            }
+            680..=683 => rotation | (data & 0xf0),
+            790..=793 if self.player.pitch < -45. => Direction::Down as u8,
+            790..=793 if self.player.pitch > 45. => Direction::Up as u8,
+            790..=793 | 660..=663 => [2, 5, 3, 4][rotation as usize],
             _ => stack.meta as u8,
         };
         let collides = |p, id| {
             self.world.blocks.is_collidable(id)
                 && physics::bounds_at(&self.world, p, id, meta).intersects(&self.player.bounds())
         };
+        if id == CAKE
+            && !self
+                .world
+                .blocks
+                .is_solid(self.world.block(q.offset(Direction::Down)))
+        {
+            return;
+        }
         if collides(q, id) {
             return;
         }
-        if id == DOOR_PLANKS_OAK_BOTTOM {
+        if (590..=599).contains(&id) {
             let up = q.offset(Direction::Up);
             if !self.world.contains(up)
                 || !self.world.blocks.is_replaceable(self.world.block(up))
@@ -403,11 +672,11 @@ impl Sim {
                     .world
                     .blocks
                     .is_solid(self.world.block(q.offset(Direction::Down)))
-                || collides(up, DOOR_PLANKS_OAK_TOP)
+                || collides(up, id + 1)
             {
                 return;
             }
-            self.world.set_block(up, DOOR_PLANKS_OAK_TOP, meta);
+            self.world.set_block(up, id + 1, meta);
         }
         if self.world.set_block(q, id, meta) {
             if !self.player.creative {
@@ -418,8 +687,50 @@ impl Sim {
     }
     fn scheduled_blocks(&mut self) {
         for p in self.world.take_changes() {
-            self.pending.insert(p);
-            self.pending.extend(Direction::ALL.map(|d| p.offset(d)));
+            let id = self.world.block(p);
+            if block_props::is_button(id) && self.world.meta(p) & 8 != 0 {
+                self.button_releases
+                    .entry(p)
+                    .or_insert(self.ticks + if matches!(id, 471 | 472) { 30 } else { 20 });
+            } else {
+                self.button_releases.remove(&p);
+            }
+            for q in std::iter::once(p).chain(Direction::ALL.map(|d| p.offset(d))) {
+                let id = self.world.block(q);
+                let (flow, delay) = match id {
+                    FLUID_WATER_FLOWING | FLUID_WATER_STILL => (FLUID_WATER_FLOWING, 5),
+                    FLUID_LAVA_FLOWING | FLUID_LAVA_STILL => (FLUID_LAVA_FLOWING, 30),
+                    _ => {
+                        self.pending.insert(q);
+                        continue;
+                    }
+                };
+                self.fluid_ticks
+                    .entry((q, flow))
+                    .or_insert(self.ticks + delay - 1);
+            }
+        }
+        self.button_releases.retain(|&p, deadline| {
+            if *deadline > self.ticks {
+                return true;
+            }
+            let id = self.world.block(p);
+            if block_props::is_button(id) && self.world.meta(p) & 8 != 0 {
+                self.world.set_block(p, id, self.world.meta(p) & !8);
+                self.sounds.push((p, "random.click"));
+            }
+            false
+        });
+        let due: Vec<_> = self
+            .fluid_ticks
+            .extract_if(.., |_, tick| *tick <= self.ticks)
+            .map(|(key, _)| key)
+            .collect();
+        for (p, flow) in due {
+            let id = self.world.block(p);
+            if id == flow || id == flow + 1 {
+                self.flow(p, flow);
+            }
         }
         if !self.ticks.is_multiple_of(4) {
             return;
@@ -436,7 +747,6 @@ impl Sim {
                     self.world.set_block(p, AIR, 0);
                     self.world.set_block(down, id, m);
                 }
-                FLUID_WATER_STILL | FLUID_WATER_FLOWING => self.water(p, id),
                 TORCH_COAL => {
                     let dir = match self.world.meta(p) & 7 {
                         1 => Direction::West,
@@ -458,14 +768,29 @@ impl Sim {
             }
         }
     }
-    fn water(&mut self, p: BlockPos, id: u16) {
+    fn flow(&mut self, p: BlockPos, flowing: u16) {
+        let still = flowing + 1;
+        let water = flowing == FLUID_WATER_FLOWING;
+        let step = if water { 1 } else { 2 };
         let level = |w: &World, p| match w.block(p) {
-            FLUID_WATER_STILL => 0,
-            FLUID_WATER_FLOWING => w.meta(p) & 15,
+            id if id == still || id == flowing => w.meta(p) & 15,
             _ => 16,
         };
         let mut depth = level(&self.world, p);
-        if id == FLUID_WATER_FLOWING {
+        let down = p.offset(Direction::Down);
+        if depth > 0
+            && water
+            && (self.world.blocks.is_solid(self.world.block(down)) || level(&self.world, down) == 0)
+            && Direction::HORIZONTAL
+                .iter()
+                .filter(|&&d| level(&self.world, p.offset(d)) == 0)
+                .count()
+                >= 2
+        {
+            self.world.set_block(p, still, 0);
+            depth = 0;
+        }
+        if depth > 0 {
             let above = level(&self.world, p.offset(Direction::Up));
             let feed = if above < 16 {
                 8
@@ -474,37 +799,40 @@ impl Sim {
                     .into_iter()
                     .map(|d| {
                         let n = level(&self.world, p.offset(d));
-                        if n == 8 { 0 } else { n }
+                        if (8..16).contains(&n) { 0 } else { n }
                     })
                     .min()
                     .unwrap()
-                    + 1
+                    + step
             };
             if feed > 7 && above >= 16 {
                 self.world.set_block(p, AIR, 0);
                 return;
             }
             if feed != depth {
-                self.world.set_block(p, id, feed);
+                self.world.set_block(p, flowing, feed);
                 depth = feed;
             }
         }
-        let down = p.offset(Direction::Down);
-        if self.world.contains(down) && self.world.block(down) == AIR {
-            self.world.set_block(down, FLUID_WATER_FLOWING, 8);
+        let can_replace = |w: &World, q| {
+            w.contains(q) && w.blocks.is_replaceable(w.block(q)) && !w.blocks.is_liquid(w.block(q))
+        };
+        if can_replace(&self.world, down) {
+            self.world.set_block(down, flowing, 8);
             return;
         }
-        if level(&self.world, down) == 8 {
+        if depth > 0 && self.world.blocks.is_liquid(self.world.block(down)) {
             return;
         }
-        let depth = if depth >= 8 { 1 } else { depth + 1 };
+        let depth = if depth >= 8 { 1 } else { depth + step };
         if depth > 7 {
             return;
         }
-        for d in Direction::HORIZONTAL {
+        let directions = spread_directions(&self.world, p, flowing, (8 - depth) / step);
+        for (i, d) in Direction::HORIZONTAL.into_iter().enumerate() {
             let q = p.offset(d);
-            if self.world.contains(q) && self.world.block(q) == AIR {
-                self.world.set_block(q, FLUID_WATER_FLOWING, depth);
+            if directions & (1 << i) != 0 && can_replace(&self.world, q) {
+                self.world.set_block(q, flowing, depth);
             }
         }
     }
@@ -512,6 +840,9 @@ impl Sim {
         // Load all chunks needed by this input before mutating player or clock state.
         let mut dest = self.player.position;
         for cmd in &input.commands {
+            if matches!(cmd, InputCommand::Respawn) && self.player.dead {
+                dest = self.spawn_position;
+            }
             if let InputCommand::Teleport(p) = cmd {
                 let v = DVec3::from(*p);
                 if v.is_finite() && v.abs().max_element() < 30_000_000. {
@@ -527,14 +858,18 @@ impl Sim {
             })
         }))?;
         self.world.load_entities(&mut self.entities);
+        self.on_death();
         for cmd in input.commands.iter().cloned() {
             self.command(cmd)
         }
+        self.sounds.clear();
         let old = self.player.position;
         self.player.tick(&self.world, &input);
+        self.on_death();
         let mut events = Vec::new();
         let hit = self.target();
-        if self.screen.is_none()
+        if !self.player.dead
+            && self.screen.is_none()
             && input.attack_held
             && let Some(hit) = hit
         {
@@ -542,12 +877,14 @@ impl Sim {
         } else {
             self.mining = None;
         }
-        if self.screen.is_none()
-            && input.use_pressed
-            && let Some(hit) = self.target()
-        {
-            self.use_block(hit, &mut events);
+        if !self.player.dead && self.screen.is_none() && input.use_pressed {
+            if let Some(hit) = self.target() {
+                self.use_block(hit, &mut events);
+            } else {
+                self.use_held_item();
+            }
         }
+        self.player.update_equip(self.inventory.held());
         if self.player.grounded {
             let d = self.player.position - old;
             self.walked += d.x.hypot(d.z);
@@ -571,6 +908,7 @@ impl Sim {
             s.level.time = self.seasons.time;
             s.level.total_time = s.level.total_time.wrapping_add(1);
         }
+        self.clouds.tick(self.seasons.time);
         self.scheduled_blocks();
         for p in self.world.furnaces() {
             if let Some(Container::Furnace(mut f)) = self.world.container(p) {
@@ -600,7 +938,13 @@ impl Sim {
             let x = center.x * 16 + r.next_int_bounded(32) - 8;
             let z = center.z * 16 + r.next_int_bounded(32) - 8;
             if let Some(y) = self.world.height(x, z)
-                && self.world.block(BlockPos { x, y: y - 1, z }) == GRASS
+                && matches!(
+                    self.world.block(BlockPos { x, y: y - 1, z }),
+                    GRASS | 201 | GRASS_SCORCHED
+                )
+                && (self.world.packed_light(BlockPos { x, y, z }) >> 4)
+                    .saturating_sub(self.seasons.sky_darkness(0.))
+                    > 8
             {
                 let kind = [MobKind::Pig, MobKind::Sheep, MobKind::Cow, MobKind::Chicken]
                     [r.next_int_bounded(4) as usize];
@@ -611,9 +955,14 @@ impl Sim {
                 );
             }
         }
+        let pickup_position = if self.player.dead {
+            DVec3::splat(f64::INFINITY)
+        } else {
+            self.player.position
+        };
         for stack in self.entities.tick(
             &self.world,
-            self.player.position,
+            pickup_position,
             &mut self.inventory,
             &self.registry,
         ) {
@@ -621,4 +970,50 @@ impl Sim {
         }
         Ok(events)
     }
+}
+
+/// Propagate the direction of each shortest path to an outlet. Where there
+/// is no reachable outlet all unblocked horizontal neighbors receive fluid.
+fn spread_directions(world: &World, p: BlockPos, flowing: u16, radius: u8) -> u8 {
+    if radius == 0 {
+        return 0;
+    }
+    let mut visited = BTreeSet::from([p]);
+    let mut frontier = std::collections::BTreeMap::from([(p, 0u8)]);
+    let mut adjacent = 0;
+    for distance in 1..=radius {
+        let mut next = std::collections::BTreeMap::new();
+        for (from, path) in frontier {
+            for (i, dir) in Direction::HORIZONTAL.into_iter().enumerate() {
+                let q = from.offset(dir);
+                if visited.contains(&q) || !world.contains(q) {
+                    continue;
+                }
+                let id = world.block(q);
+                if (!world.blocks.is_replaceable(id) && !world.blocks.is_liquid(id))
+                    || ((id == flowing || id == flowing + 1) && world.meta(q) == 0)
+                {
+                    continue;
+                }
+                let mask = if distance == 1 { 1 << i } else { path };
+                *next.entry(q).or_insert(0u8) |= mask;
+                if distance == 1 {
+                    adjacent |= mask;
+                }
+            }
+        }
+        let mut drains = 0;
+        for (&q, &path) in &next {
+            let down = q.offset(Direction::Down);
+            if world.contains(down) && world.blocks.is_replaceable(world.block(down)) {
+                drains |= path;
+            }
+        }
+        if drains != 0 {
+            return drains;
+        }
+        visited.extend(next.keys().copied());
+        frontier = next;
+    }
+    adjacent
 }

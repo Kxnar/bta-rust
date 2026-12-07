@@ -8,6 +8,7 @@
 //! Consumers can move a [SectionNeighborhood] to a worker thread and compare its
 //! revision to a fresh snapshot before publishing a mesh.
 
+pub mod atmosphere;
 pub mod block_props;
 pub mod containers;
 pub mod entities;
@@ -25,6 +26,7 @@ pub mod storage;
 pub mod world;
 pub mod worldgen;
 
+pub use atmosphere::AtmosphereState;
 pub use block_props::BlockTable;
 pub use bta_core::{
     chunk::{ChunkData, ChunkSection},

@@ -63,6 +63,19 @@ const CORE: &[(u16, f32)] = &[
     (LEVER_COBBLE_STONE, 0.5),
     (DOOR_PLANKS_OAK_BOTTOM, 3.0),
     (DOOR_PLANKS_OAK_TOP, 3.0),
+    (592, 5.),
+    (593, 5.),
+    (594, 3.),
+    (595, 3.),
+    (596, 1.),
+    (597, 1.),
+    (598, 6.),
+    (599, 6.),
+    (662, 7.),
+    (663, 7.),
+    (680, 2.5),
+    (681, 2.5),
+    (683, 2.5),
     (WORKBENCH, 2.5),
     (FURNACE_STONE_IDLE, 3.5),
     (FURNACE_STONE_ACTIVE, 3.5),
@@ -72,6 +85,147 @@ const CORE: &[(u16, f32)] = &[
     (PERMAICE, 1.5),
     (BLOCK_SNOW, 0.2),
     (BLOCK_CLAY, 0.6),
+    (OVERLAY_PEBBLES, 0.),
+    (MUSHROOM_RED, 0.),
+    (MUSHROOM_BROWN, 0.),
+    (240, 1.5),
+    (241, 1.5),
+    (242, 1.5),
+    (243, 1.5),
+    (140, 2.0),
+    (142, 2.0),
+    (143, 2.0),
+    (144, 2.0),
+    (145, 2.0),
+    (146, 2.0),
+    (147, 2.0),
+    (148, 2.0),
+    (149, 2.0),
+    (150, 2.0),
+    (151, 2.0),
+    (152, 2.0),
+    (153, 2.0),
+    (154, 2.0),
+    (155, 2.0),
+    (156, 2.0),
+    (157, 2.0),
+    (158, 2.0),
+    (159, 2.0),
+    (160, 2.0),
+    (STAIRS_COBBLE_STONE, 2.0),
+    (162, 2.0),
+    (163, 2.0),
+    (164, 2.0),
+    (165, 2.0),
+    (166, 2.0),
+    (167, 2.0),
+    (168, 2.0),
+    (169, 2.0),
+    (170, 2.0),
+    (171, 2.0),
+    (172, 2.0),
+    (173, 2.0),
+    (174, 2.0),
+    (175, 2.0),
+    (176, 2.0),
+    (177, 2.0),
+    (DIRT_SCORCHED_RICH, 0.6),
+    (LOG_CHERRY, 2.0),
+    (LOG_EUCALYPTUS, 2.0),
+    (LOG_OAK_MOSSY, 2.0),
+    (LOG_THORN, 2.0),
+    (LOG_PALM, 2.0),
+    (291, 0.2),
+    (LEAVES_CHERRY, 0.2),
+    (LEAVES_EUCALYPTUS, 0.2),
+    (LEAVES_SHRUB, 0.2),
+    (297, 0.2),
+    (LEAVES_CACAO, 0.2),
+    (LEAVES_THORN, 0.2),
+    (LEAVES_PALM, 0.2),
+    (310, 0.0),
+    (311, 0.0),
+    (312, 0.0),
+    (313, 0.0),
+    (314, 0.0),
+    (315, 0.0),
+    (316, 0.0),
+    (317, 0.0),
+    (318, 0.0),
+    (319, 0.0),
+    (TALLGRASS_FERN, 0.0),
+    (DEADBUSH, 0.0),
+    (SPINIFEX, 0.0),
+    (FLOWER_PINK, 0.0),
+    (FLOWER_PURPLE, 0.0),
+    (FLOWER_LIGHT_BLUE, 0.0),
+    (FLOWER_ORANGE, 0.0),
+    (ORE_LAPIS_STONE, 3.0),
+    (381, 3.0),
+    (382, 3.0),
+    (383, 3.0),
+    (384, 3.0),
+    (BUTTON_STONE, 0.5),
+    (471, 0.5),
+    (472, 0.5),
+    (TRAPDOOR_PLANKS_OAK, 3.0),
+    (571, 5.0),
+    (572, 0.3),
+    (573, 3.0),
+    (574, 5.0),
+    (CACTUS, 0.4),
+    (SUGARCANE, 0.0),
+    (PUMPKIN, 1.0),
+    (791, 1.0),
+    (792, 1.0),
+    (793, 1.0),
+    (805, 0.4),
+    (806, 0.4),
+    (807, 0.4),
+    (808, 0.4),
+    (809, 0.4),
+    (CAKE, 0.5),
+    (841, 0.5),
+    (998, 2.0),
+    (999, 2.0),
+    (1000, 2.0),
+    (1001, 2.0),
+    (1002, 2.0),
+    (1003, 2.0),
+    (1004, 2.0),
+    (1005, 2.0),
+    (1006, 2.0),
+    (1007, 2.0),
+    (1008, 2.0),
+    (1009, 2.0),
+    (1035, 2.0),
+    (1036, 2.0),
+    (1037, 2.0),
+    (1038, 1.5),
+    (1039, 1.5),
+    (1048, 2.0),
+    (1049, 2.0),
+    (1050, 2.0),
+    (1051, 2.0),
+    (1052, 2.0),
+    (1053, 2.0),
+    (1054, 2.0),
+    (1055, 2.0),
+    (1071, 2.0),
+    (1087, 2.0),
+    (1088, 2.0),
+    (1090, 2.0),
+    (1091, 2.0),
+    (1120, 0.5),
+    (1121, 0.5),
+    (1122, 0.5),
+    (1123, 0.5),
+    (1124, 0.1),
+    (1125, 0.5),
+    (1126, 0.4),
+    (1127, 0.9),
+    (1128, 0.5),
+    (1129, 0.5),
 ];
 #[derive(Debug, Clone, Copy)]
 struct Properties {
@@ -144,12 +298,27 @@ impl BlockTable {
                         p.absorption = 255;
                     }
                 }
-                TORCH_COAL | TALLGRASS | FLOWER_RED | FLOWER_YELLOW | LEVER_COBBLE_STONE => {
+                MUSHROOM_RED
+                | MUSHROOM_BROWN
+                | OVERLAY_PEBBLES
+                | TORCH_COAL
+                | 310..=323
+                | 330..=335
+                | LEVER_COBBLE_STONE
+                | SUGARCANE
+                | 470..=472
+                | 1120..=1129 => {
                     *p = Properties {
                         hardness,
-                        replace: matches!(id, TALLGRASS | FLOWER_RED | FLOWER_YELLOW),
+                        replace: matches!(id, 320..=323 | 330..=335|MUSHROOM_RED|MUSHROOM_BROWN|OVERLAY_PEBBLES),
                         ..air
                     };
+                    if id == OVERLAY_PEBBLES {
+                        p.bounds[4] = 0.125;
+                    }
+                    if id == MUSHROOM_BROWN {
+                        p.emission = 1;
+                    }
                     if id == TORCH_COAL {
                         p.emission = 14;
                         p.bounds = [0.4, 0., 0.4, 0.6, 0.6, 0.6];
@@ -159,7 +328,7 @@ impl BlockTable {
                         p.bounds = [0.3, 0., 0.3, 0.7, 0.6, 0.7];
                     }
                 }
-                ICE | GLASS | LEAVES_BIRCH | LEAVES_PINE | LEAVES_OAK => {
+                ICE | GLASS | 290..=300 => {
                     p.opaque = false;
                     p.absorption = match id {
                         GLASS => 0,
@@ -170,14 +339,14 @@ impl BlockTable {
                         p.friction = 0.98;
                     }
                 }
-                LAYER_SNOW | SLAB_COBBLE_STONE => {
+                id if id == LAYER_SNOW || is_slab(id) => {
                     p.opaque = false;
                     p.absorption = 0;
                     p.bounds[4] = if id == LAYER_SNOW { 0.125 } else { 0.5 };
                     p.replace = id == LAYER_SNOW;
-                    p.absorption = u8::from(id == SLAB_COBBLE_STONE);
+                    p.absorption = u8::from(is_slab(id));
                 }
-                DOOR_PLANKS_OAK_BOTTOM | DOOR_PLANKS_OAK_TOP => {
+                590..=599 => {
                     p.opaque = false;
                     p.absorption = 0;
                     p.bounds[5] = 0.1875;
@@ -265,5 +434,133 @@ impl BlockTable {
     }
     pub fn bounds(&self, id: u16) -> [f32; 6] {
         self.props(id).bounds
+    }
+}
+
+// Registered numeric IDs and mining tags from Blocks in BTA 8.0.1.
+pub(crate) fn is_slab(id: u16) -> bool {
+    matches!(id,140..=159 | 805..=807 | 998..=1009 | 1035..=1037 | 1071 | 1087 | 1090)
+}
+pub(crate) fn is_stairs(id: u16) -> bool {
+    matches!(id,160..=177 | 808..=809 | 1038..=1039 | 1048..=1055 | 1088 | 1091)
+}
+pub(crate) fn is_button(id: u16) -> bool {
+    matches!(id,470..=472 | 1120..=1129)
+}
+pub(crate) fn effective_tool(id: u16) -> Option<crate::inventory::ToolKind> {
+    use crate::inventory::ToolKind::*;
+    match id {
+        1..=7
+        | 10..=18
+        | 20..=21
+        | 30
+        | 40..=46
+        | 120..=137
+        | 141..=153
+        | 155..=159
+        | 161..=170
+        | 172..=177
+        | 180
+        | 190..=192
+        | 226
+        | 232..=233
+        | 240..=243
+        | 261
+        | 350..=354
+        | 360..=364
+        | 370..=374
+        | 380..=384
+        | 390..=394
+        | 400..=404
+        | 410..=414
+        | 420..=422
+        | 430..=440
+        | 470
+        | 480
+        | 490
+        | 492
+        | 500..=501
+        | 510..=512
+        | 520..=522
+        | 524..=525
+        | 540..=542
+        | 550
+        | 560..=561
+        | 571..=572
+        | 574
+        | 592..=593
+        | 596..=601
+        | 631..=632
+        | 640..=641
+        | 660..=663
+        | 670..=671
+        | 722
+        | 730..=731
+        | 800..=809
+        | 811
+        | 820..=827
+        | 850..=853
+        | 860..=867
+        | 870..=874
+        | 890
+        | 892
+        | 920..=923
+        | 998..=1021
+        | 1025
+        | 1030
+        | 1032..=1041
+        | 1048..=1055
+        | 1060..=1061
+        | 1065
+        | 1070..=1071
+        | 1075..=1082
+        | 1086..=1092
+        | 1100..=1105
+        | 1110..=1129 => Some(Pickaxe),
+        200..=202
+        | 210
+        | 220..=222
+        | 225
+        | 250..=251
+        | 700
+        | 720
+        | 723
+        | 740..=741
+        | 760
+        | 810
+        | 1031
+        | 1085
+        | 1098 => Some(Shovel),
+        50..=51
+        | 70
+        | 80..=81
+        | 90..=91
+        | 100
+        | 140
+        | 154
+        | 160
+        | 171
+        | 280..=287
+        | 290..=300
+        | 471..=472
+        | 491
+        | 493
+        | 530
+        | 570
+        | 573
+        | 590..=591
+        | 594..=595
+        | 610..=611
+        | 650
+        | 680..=683
+        | 710..=714
+        | 721
+        | 771..=772
+        | 780
+        | 790..=793
+        | 891
+        | 910
+        | 1072 => Some(Axe),
+        _ => None,
     }
 }

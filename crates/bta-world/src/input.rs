@@ -22,6 +22,7 @@ pub enum InputCommand {
     PickCreative(u16),
     StoreItem { player_slot: u8, container_slot: u8 },
     TakeItem { container_slot: u8 },
+    Respawn,
     ToggleFly,
     ToggleGamemode,
     Craft(String),

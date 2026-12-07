@@ -1,0 +1,227 @@
+use super::*;
+
+fn offset(r: &mut JavaRandom, bound: i32) -> i32 {
+    r.next_int_bounded(bound) - r.next_int_bounded(bound)
+}
+
+fn scatter(c: &mut Area, r: &mut JavaRandom, height: i32, ids: &[u16], count: i32) {
+    scatter_patch(c, r, height, ids, count, false);
+}
+fn scatter_patch(
+    c: &mut Area,
+    r: &mut JavaRandom,
+    height: i32,
+    ids: &[u16],
+    count: i32,
+    tall_cane: bool,
+) {
+    let id = ids[0];
+    let x = r.next_int_bounded(16) + 8;
+    let surface = matches!(id, SUGARCANE | PUMPKIN);
+    let mut y = if surface {
+        0
+    } else {
+        r.next_int_bounded(height)
+    };
+    let z = r.next_int_bounded(16) + 8;
+    if surface {
+        y = surface_y(c, x, z, height);
+    }
+    if matches!(id, TALLGRASS | TALLGRASS_FERN | DEADBUSH | SPINIFEX) || (ids.len() > 1) {
+        while y > 0 && matches!(get(c, IVec3::new(x, y, z)), AIR | 290..=300) {
+            y -= 1;
+        }
+    }
+    let spread = if matches!(id, SPINIFEX | SUGARCANE) {
+        4
+    } else {
+        8
+    };
+    for _ in 0..count {
+        let px = x + offset(r, spread);
+        let py = y + match id {
+            SUGARCANE => 0,
+            SPINIFEX => offset(r, 2),
+            _ => offset(r, 4),
+        };
+        let p = IVec3::new(px, py, z + offset(r, spread));
+        let id = if ids.len() > 1 {
+            ids[r.next_int_bounded(ids.len() as i32) as usize]
+        } else {
+            id
+        };
+        if !inside(p) || p.y <= 0 || p.y >= height || get(c, p) != AIR {
+            continue;
+        }
+        let ground = p - IVec3::Y;
+        let soil = get(c, ground);
+        let flowers = matches!(soil,GRASS|201|GRASS_SCORCHED|DIRT|DIRT_SCORCHED|DIRT_SCORCHED_RICH|MUD|MUD_BAKED|240..=243|LOG_OAK_MOSSY|11|16..=18|122);
+        let valid = match id {
+            DEADBUSH => soil == SAND || flowers,
+            CACTUS => matches!(
+                soil,
+                SAND | GRASS_SCORCHED | DIRT_SCORCHED | DIRT_SCORCHED_RICH | MUD_BAKED | MUD
+            ),
+            SPINIFEX => flowers,
+            OVERLAY_PEBBLES => matches!(
+                soil,
+                GRASS
+                    | SAND
+                    | DIRT
+                    | SANDSTONE
+                    | DIRT_SCORCHED
+                    | DIRT_SCORCHED_RICH
+                    | GRASS_SCORCHED
+            ),
+            MUSHROOM_BROWN | MUSHROOM_RED => {
+                soil != AIR && !is_water(soil) && p.y < c.base_height(p.x, p.z) - 1
+            }
+            SUGARCANE => {
+                (flowers || soil == SAND) && neighbors(ground).any(|q| is_water(get(c, q)))
+            }
+            PUMPKIN => soil == GRASS,
+            _ => flowers,
+        };
+        if !valid {
+            continue;
+        }
+        if matches!(id, CACTUS | SUGARCANE) {
+            let bound = r.next_int_bounded(if tall_cane { 10 } else { 3 }) + 1;
+            let min = if tall_cane {
+                5
+            } else {
+                1 + i32::from(id == SUGARCANE)
+            };
+            let layers = min + r.next_int_bounded(bound);
+            for dy in 0..layers {
+                let q = p + IVec3::Y * dy;
+                if q.y >= height
+                    || get(c, q) != AIR
+                    || id == CACTUS && neighbors(q).any(|n| get(c, n) != AIR)
+                {
+                    break;
+                }
+                set(c, q, id);
+            }
+        } else {
+            let (block, meta) = match id {
+                330..=335 => (
+                    id,
+                    32 * match r.next_int_bounded(15) {
+                        0..8 => 0,
+                        8..12 => 1,
+                        12..14 => 2,
+                        _ => 3,
+                    },
+                ),
+                OVERLAY_PEBBLES => (
+                    id,
+                    match r.next_int_bounded(18) {
+                        0..8 => 0,
+                        8..14 => 1,
+                        _ => 2,
+                    },
+                ),
+                PUMPKIN if r.next_int_bounded(50) == 0 => (791, r.next_int_bounded(4) as u8),
+                _ => (id, 0),
+            };
+            c.put(p, block, meta);
+        }
+    }
+}
+
+pub(super) fn populate(c: &mut Area, r: &mut JavaRandom, h: i32, b: i8) {
+    let (grass, blue, orange, yellow, meadow, heather) = match b {
+        FOREST => (2, 2, 0, 2, 0, 0),
+        SWAMPLAND => (4, 3, 0, 2, 0, 0),
+        RAINFOREST => (10, 4, 0, 0, 0, 0),
+        BIRCH_FOREST => (2, 0, 0, 0, 3, 0),
+        SEASONAL_FOREST => (2, 0, 0, 0, 1, 0),
+        TAIGA => (1, 0, 0, 2, 0, 1),
+        BOREAL_FOREST => (5, 0, 0, 0, 0, 2),
+        MEADOW => (2, 0, 0, 0, 0, 3),
+        SHRUBLAND => (0, 0, 0, 0, 0, 1),
+        GRASSLANDS => (8, 0, 1, 0, 0, 0),
+        PLAINS => (0, 0, 5, 3, 0, 0),
+        OUTBACK | OUTBACK_GRASSY => (0, 0, 3, 2, 0, 0),
+        CAATINGA | CAATINGA_PLAINS => (if b == CAATINGA { 2 } else { 0 }, 3, 5, 5, 0, 0),
+        _ => (0, 0, 0, 0, 0, 0),
+    };
+    if b == RAINFOREST {
+        scatter_patch(c, r, h, &[SUGARCANE], 20, true);
+    }
+    for _ in 0..meadow {
+        scatter(c, r, h, &[FLOWER_YELLOW, FLOWER_PINK, FLOWER_RED], 128);
+    }
+    for _ in 0..heather {
+        let mut flower = if r.next_int_bounded(12) == 0 {
+            FLOWER_RED
+        } else {
+            FLOWER_PURPLE
+        };
+        if r.next_int_bounded(6) == 0 {
+            flower = FLOWER_YELLOW;
+        }
+        scatter(c, r, h, &[flower], 128);
+    }
+    for (id, patches) in [
+        (FLOWER_LIGHT_BLUE, blue),
+        (FLOWER_ORANGE, orange),
+        (FLOWER_YELLOW, yellow),
+    ] {
+        for _ in 0..patches {
+            scatter(c, r, h, &[id], 64);
+        }
+    }
+    for _ in 0..grass {
+        let fern = matches!(b, RAINFOREST | SWAMPLAND | BOREAL_FOREST | TAIGA)
+            && r.next_int_bounded(3) != 0;
+        scatter(
+            c,
+            r,
+            h,
+            &[if fern { TALLGRASS_FERN } else { TALLGRASS }],
+            128,
+        );
+    }
+    if matches!(b, OUTBACK | OUTBACK_GRASSY) {
+        for _ in 0..2 {
+            scatter(c, r, h, &[SPINIFEX], 64);
+        }
+    }
+    let arid = matches!(b, DESERT | CAATINGA | CAATINGA_PLAINS);
+    if arid {
+        for _ in 0..if b == DESERT { 2 } else { 1 } {
+            scatter(c, r, h, &[DEADBUSH], 4);
+        }
+    }
+    if r.next_int_bounded(2) == 0 {
+        scatter(c, r, h, &[FLOWER_RED], 64);
+    }
+    if r.next_int_bounded(4) == 0 {
+        scatter(c, r, h, &[MUSHROOM_BROWN], 64);
+    }
+    if r.next_int_bounded(8) == 0 {
+        scatter(c, r, h, &[MUSHROOM_RED], 64);
+    }
+    if r.next_int_bounded(5) == 0 {
+        scatter(c, r, h, &[SUGARCANE], 20);
+    }
+    if r.next_int_bounded(128) == 0 {
+        scatter(c, r, h, &[PUMPKIN], 64);
+    }
+    if arid {
+        for _ in 0..10 {
+            scatter(c, r, h, &[CACTUS], 10);
+        }
+    }
+    let pebbles = match b {
+        FOREST | SWAMPLAND | GRASSLANDS | OUTBACK | OUTBACK_GRASSY => 2,
+        PLAINS | SHRUBLAND => 3,
+        DESERT | CAATINGA | CAATINGA_PLAINS => 5,
+        _ => 0,
+    };
+    for _ in 0..pebbles {
+        scatter(c, r, h, &[OVERLAY_PEBBLES], 16);
+    }
+}
