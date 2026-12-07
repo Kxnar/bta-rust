@@ -154,22 +154,23 @@ fn render_view(
     hud: Option<Hud<'_>>,
     display: (f32, f32),
 ) -> Result<FrameStats> {
+    let photo = hud.and_then(|h| h.screen) == Some(app::StartScreen::PhotoMode);
     if hud.is_some() {
         // HudIngame.renderVignette runs once per rendered HUD frame.
         fx.step_vignette(effects::player_brightness(sim, 0.0));
     }
+    // Photo Mode returns before the in-game HUD: no HUD overlays and no vignette.
     let extra = fx.render_state(
         sim,
         0.0,
         FrameOptions {
-            hud_visible: hud.is_some(),
-            vignette: true,
+            hud_visible: hud.is_some() && !photo,
+            vignette: !photo,
             // Headless captures animate from the pinned world time (deterministic).
             tick_animations: false,
         },
     );
     let mut extra = extra;
-    let photo = hud.and_then(|h| h.screen) == Some(app::StartScreen::PhotoMode);
     if let Some(h) = hud {
         app::apply_display_settings(
             &mut extra,
@@ -185,7 +186,7 @@ fn render_view(
     if photo {
         let p = crate::gui::photo::PhotoState::default();
         view = app::photo_view(sim, &p);
-        extra.photo_ortho = Some(p.ortho());
+        extra.photo_ortho = Some(p.ortho(renderer.gpu.dimensions().1 as f32));
         extra.third_person_player = extra.preview_player.clone();
         show_hand = false;
     }
@@ -364,9 +365,9 @@ pub fn run_headless(
     let saved = app::saved_player_info(&save_root);
     let config = capture_config(opts);
     if draw_hud {
-        // BtaVisualOracle renders its settle frames (HudIngame converging the
-        // vignette) before the capture; match the same total frame count.
-        fx.settle_vignette(&sim, effects::ORACLE_CAPTURE_FRAMES.saturating_sub(frames));
+        // Captures show the converged vignette (`1 - brightness`), like the Java
+        // oracle's steady state, instead of a transient from 1.0.
+        fx.settle_vignette_steady(&sim);
     }
     let mut times = Vec::with_capacity(frames as usize);
     let mut submit = Vec::with_capacity(frames as usize);
@@ -519,7 +520,7 @@ pub fn run_rendered_scenario(
         let ready_ms = ms_since(t);
         let mut stats = None;
         let mut fx = ClientEffects::new(sim);
-        fx.settle_vignette(sim, effects::ORACLE_CAPTURE_FRAMES - 3);
+        fx.settle_vignette_steady(sim);
         let config = capture_config(opts);
         for _ in 0..3 {
             let debug = debug_info(stats.as_ref(), &frame_times, sim, radius);
@@ -1310,6 +1311,7 @@ mod gallery {
                         meta: m,
                     })
                 }),
+                flipped: true,
             },
         );
         let fx = crate::effects::ClientEffects::new(&sim);

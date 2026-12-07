@@ -19,7 +19,6 @@ const SPACING: f32 = 4.0;
 const SEPARATOR: f32 = 8.0;
 const PAD: f32 = 8.0;
 const PAGE_H: f32 = 20.0;
-const SIDEBAR_W: f32 = 106.0;
 const ROW: f32 = 24.0;
 const HEADER: f32 = 18.0;
 const SCROLLBAR_W: f32 = 6.0;
@@ -29,6 +28,58 @@ const DIM: Rgba = [0x80, 0x80, 0x80, 255];
 const HAIRLINE: Rgba = [128, 128, 128, 90];
 /// The extra darkening of the title/bottom bands and the column separator.
 const BAND: Rgba = [0, 0, 0, 0x60];
+
+/// `ScreenOptions.init` geometry for a `w`-wide scaled screen.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OptionsLayout {
+    /// Sidebar width `S = int(W * 0.25)`.
+    pub sidebar: f32,
+    /// Sidebar page rows: `x = 4`, width `S - 8`.
+    pub page_x: f32,
+    pub page_w: f32,
+    /// Sidebar scrollbar `x = S - 6`.
+    pub page_scrollbar_x: f32,
+    /// Top-level content rows: `x = S + 16`, width `W - S - 32`.
+    pub row_x: f32,
+    pub row_w: f32,
+    /// Option rows inside a category: indented 16, same right edge.
+    pub child_x: f32,
+    pub child_w: f32,
+    /// Main control (`100x20`) right-aligned in the child row.
+    pub control_x: f32,
+    /// Reset button (`20x20`) directly left of the control, no gap.
+    pub reset_x: f32,
+    /// Content scrollbar `x = W - 6`, width 6.
+    pub scrollbar_x: f32,
+}
+
+/// Main option control size.
+pub const CONTROL_W: f32 = 100.0;
+/// `KeyBindingComponent`: binding button and clear button widths (no gap).
+pub const KEY_W: f32 = 88.0;
+pub const KEY_CLEAR_W: f32 = 12.0;
+
+impl OptionsLayout {
+    pub fn new(w: f32) -> Self {
+        let sidebar = (w * 0.25).floor();
+        let row_x = sidebar + 16.0;
+        let row_w = w - sidebar - 32.0;
+        let control_x = row_x + row_w - CONTROL_W;
+        Self {
+            sidebar,
+            page_x: 4.0,
+            page_w: sidebar - 8.0,
+            page_scrollbar_x: sidebar - SCROLLBAR_W,
+            row_x,
+            row_w,
+            child_x: row_x + 16.0,
+            child_w: row_w - 16.0,
+            control_x,
+            reset_x: control_x - 20.0,
+            scrollbar_x: w - SCROLLBAR_W,
+        }
+    }
+}
 
 /// `OptionsPages` in sidebar order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -515,7 +566,8 @@ impl Opt {
     pub fn set_slider(self, c: &mut GameConfig, v: f32, gui_max: u32) {
         let v = v.clamp(0.0, 1.0);
         match self {
-            Opt::Fov => c.fov = (30.0 + v * 100.0).round().min(110.0),
+            // BTA `int(cameraFov * 100 + 30)`: 30..=130 degrees.
+            Opt::Fov => c.fov = (30.0 + v * 100.0).round().clamp(30.0, 130.0),
             Opt::Difficulty => c.difficulty = from_step(v, 4) as u8,
             Opt::PlacementMode => c.placement_mode = from_step(v, 4) as u8,
             Opt::GuiScale => {
@@ -876,8 +928,9 @@ impl GuiState {
     ) {
         let (lw, lh) = (ui.lw, ui.lh);
         let in_world = ctx.sim.is_some();
-        let pane_x = SIDEBAR_W + SEPARATOR;
-        ui.options_frame(in_world, Some(SIDEBAR_W));
+        let geo = OptionsLayout::new(lw);
+        let pane_x = geo.sidebar + SEPARATOR;
+        ui.options_frame(in_world, Some(geo.sidebar));
         let cx = (lw / 2.0).floor();
         ui.centered(cx, 5.0, "Options", WHITE);
         let gui_max = super::max_gui_scale(ui.w, ui.h);
@@ -896,22 +949,34 @@ impl GuiState {
         }
 
         // ---- page list
-        let page_area = [0.0, TOP, SIDEBAR_W, bottom - TOP];
+        let page_area = [0.0, TOP, geo.sidebar, bottom - TOP];
+        let pages_h = Page::ALL.len() as f32 * PAGE_H + SPACING * 2.0;
+        let page_max = (pages_h - (bottom - TOP)).max(0.0);
         if ui.hovered(page_area) && ui.input.scroll != 0.0 {
-            let max = (Page::ALL.len() as f32 * PAGE_H + SPACING * 2.0 - (bottom - TOP)).max(0.0);
             self.options.page_scroll =
-                (self.options.page_scroll - ui.input.scroll * 10.0).clamp(0.0, max);
+                (self.options.page_scroll - ui.input.scroll * 10.0).clamp(0.0, page_max);
+        }
+        if page_max > 0.0 {
+            let track = [geo.page_scrollbar_x, TOP, SCROLLBAR_W, bottom - TOP];
+            ui.fill(track, [0, 0, 0, 255]);
+            let th = ((track[3] / pages_h) * track[3]).clamp(32.0, track[3]);
+            let ty = TOP + (track[3] - th) * self.options.page_scroll / page_max;
+            ui.fill([track[0], ty, SCROLLBAR_W, th], [128, 128, 128, 255]);
+            ui.fill(
+                [track[0], ty, SCROLLBAR_W - 1.0, th - 1.0],
+                [192, 192, 192, 255],
+            );
         }
         for (i, page) in Page::ALL.iter().enumerate() {
             let y = TOP + SPACING + PAGE_H * i as f32 - self.options.page_scroll;
             if y + PAGE_H <= TOP || y >= bottom {
                 continue;
             }
-            let r = [0.0, y, SIDEBAR_W, PAGE_H];
+            let r = [geo.page_x, y, geo.page_w, PAGE_H];
             let selected = *page == self.options.page;
             let hover = ui.hovered(r) && ui.mouse[1] < bottom;
             if let Some(id) = icon_item(ctx, page.icon()) {
-                draw_item_icon(ui, ctx, ItemStack::new(id, 1), 4.0, y + 1.0, 16.0);
+                draw_item_icon(ui, ctx, ItemStack::new(id, 1), r[0], y + 1.0, 16.0);
             }
             let c = if selected {
                 WHITE
@@ -920,7 +985,7 @@ impl GuiState {
             } else {
                 DIM
             };
-            ui.text(23.0, y + 6.0, page.title(), c);
+            ui.text(r[0] + 19.0, y + 6.0, page.title(), c);
             if hover && ui.input.pressed && !ui.consumed {
                 ui.consumed = true;
                 ui.clicks += 1;
@@ -933,7 +998,7 @@ impl GuiState {
         }
 
         // ---- option pane
-        let pane_r = lw - SCROLLBAR_W;
+        let pane_r = geo.scrollbar_x;
         let mut y0 = TOP + PAD;
         if self.options.page == Page::Search {
             let field = [
@@ -969,11 +1034,9 @@ impl GuiState {
                 (self.options.scroll - ui.input.scroll * 24.0).clamp(0.0, max_scroll);
         }
         self.options.scroll = self.options.scroll.clamp(0.0, max_scroll);
-        let ww = ((pane_r - pane_x - 2.0 * PAD) / 3.0)
-            .floor()
-            .clamp(100.0, 150.0);
-        let wx = pane_r - PAD - 2.0 - ww;
-        let label_x = pane_x + PAD + 16.0;
+        let ww = CONTROL_W;
+        let wx = geo.control_x;
+        let label_x = geo.child_x;
         let clip = [clip[0].max(y0 - PAD), clip[1]];
         let mut y = y0 - self.options.scroll;
         let mut toggle_section = None;
@@ -1008,7 +1071,7 @@ impl GuiState {
                         ui.text(label_x, wy + 6.0, &l, WHITE);
                     }
                     let changed = opt.changed(ctx.config, gui_max);
-                    let reset_x = wx - 20.0;
+                    let reset_x = geo.reset_x;
                     let line_from = label_x + ui.width(&label).min(wx - label_x - 40.0) + 9.0;
                     let line_to = if changed { reset_x - 8.0 } else { wx - 8.0 };
                     if line_to > line_from {
@@ -1101,12 +1164,12 @@ impl GuiState {
                             } else {
                                 key_display(&key)
                             };
-                            let kr = [wx, wy, ww - 14.0, 20.0];
+                            let kr = [wx, wy, KEY_W, 20.0];
                             if wy >= clip[0] && wy + 20.0 <= clip[1] {
                                 if ui.button(kr, &shown, true) {
                                     self.options.rebinding = Some(action);
                                 }
-                                let cr = [wx + ww - 12.0, wy, 12.0, 20.0];
+                                let cr = [wx + KEY_W, wy, KEY_CLEAR_W, 20.0];
                                 let tex = if ui.hovered(cr) {
                                     "gui/sprites/screen/options/clear_highlighted.png"
                                 } else {
@@ -1230,7 +1293,27 @@ mod tests {
         Opt::Key("guidebook").reset(&mut c);
         assert_eq!(c.key_for("guidebook"), "KeyR");
         Opt::Fov.set_slider(&mut c, 1.0, 3);
-        assert_eq!(c.fov, 110.0);
+        assert_eq!(c.fov, 130.0);
+        assert_eq!(Opt::Fov.widget(&c, 3), Widget::Slider(1.0, "130°".into()));
+        Opt::Fov.set_slider(&mut c, 0.0, 3);
+        assert_eq!(c.fov, 30.0);
+    }
+
+    #[test]
+    fn options_geometry_matches_screen_options() {
+        // 1280x720 at GUI scale 3: W = 426.
+        let g = OptionsLayout::new(426.0);
+        assert_eq!(g.sidebar, 106.0);
+        assert_eq!((g.page_x, g.page_w, g.page_scrollbar_x), (4.0, 98.0, 100.0));
+        assert_eq!((g.row_x, g.row_w), (122.0, 288.0));
+        assert_eq!((g.child_x, g.child_w), (138.0, 272.0));
+        assert_eq!((g.control_x, g.reset_x), (310.0, 290.0));
+        assert_eq!(g.control_x + CONTROL_W, 426.0 - 16.0);
+        assert_eq!(g.scrollbar_x, 420.0);
+        assert_eq!(KEY_W + KEY_CLEAR_W, CONTROL_W);
+        // 1920x1080 at GUI scale 4: W = 480.
+        let g = OptionsLayout::new(480.0);
+        assert_eq!((g.sidebar, g.row_x, g.control_x), (120.0, 136.0, 364.0));
     }
 
     #[test]

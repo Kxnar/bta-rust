@@ -14,9 +14,11 @@
 
 pub mod achievements;
 pub mod containers;
+pub mod flag;
 pub mod menu;
 pub mod options;
 pub mod overlays;
+pub mod painting;
 pub mod photo;
 pub mod recipes;
 pub mod screens;
@@ -344,9 +346,10 @@ impl<'a> Ui<'a> {
             .text([(x * s).round(), (y * s).round()], t, s, color);
     }
 
-    /// Shadowed text centered on `cx`.
+    /// Shadowed text centered on `cx` like `drawCenteredString`:
+    /// `int(cx) - width / 2` with integer division.
     pub fn centered(&mut self, cx: f32, y: f32, t: &str, color: Rgba) {
-        let x = cx - self.width(t) / 2.0;
+        let x = centered_left(cx, self.width(t));
         self.text(x, y, t, color);
     }
 
@@ -494,6 +497,32 @@ impl<'a> Ui<'a> {
         changed
     }
 
+    /// [`Ui::text_field`] that shows a dimmed `hint` (and no cursor) while empty.
+    pub fn text_field_hint(
+        &mut self,
+        r: [f32; 4],
+        text: &mut String,
+        focused: bool,
+        max: usize,
+        hint: &str,
+        hint_color: Rgba,
+    ) -> bool {
+        let empty_before = text.is_empty();
+        let typed = focused && (!self.input.text.is_empty() || self.input.backspace);
+        if empty_before && !typed {
+            self.fill([r[0] - 1.0, r[1] - 1.0, r[2] + 2.0, r[3] + 2.0], GRAY);
+            self.fill(r, [0, 0, 0, 255]);
+            self.text(r[0] + 4.0, r[1] + (r[3] - 8.0) / 2.0, hint, hint_color);
+            return false;
+        }
+        let changed = self.text_field(r, text, focused, max);
+        if text.is_empty() {
+            self.fill(r, [0, 0, 0, 255]);
+            self.text(r[0] + 4.0, r[1] + (r[3] - 8.0) / 2.0, hint, hint_color);
+        }
+        changed
+    }
+
     /// One `18x18` slot frame whose 16x16 item area starts at `(x, y)`.
     pub fn slot_frame(&mut self, x: f32, y: f32) {
         self.sprite_uv(
@@ -584,6 +613,8 @@ pub enum Screen {
     WorldSettings,
     /// `ScreenSleepSP`: in bed until the night skips.
     Sleep,
+    /// `ScreenPaintingPicker` (using a painting in the air).
+    PaintingPicker,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -664,6 +695,8 @@ pub enum Action {
     PhotoScreenshot,
     /// Open a web page in the desktop browser.
     OpenUrl(String),
+    /// `ScreenPaintingPicker` choice: index into `bta_world::art::ART`.
+    SetPaintingArt(usize),
 }
 
 pub struct GuiState {
@@ -695,12 +728,14 @@ pub struct GuiState {
     guide_tip: Option<String>,
     pub stats: overlays::StatsState,
     pub photo: photo::PhotoState,
+    /// `ScreenPaintingPicker` carousel.
+    pub painting: painting::PaintingPicker,
     /// `MusicToast`: `(title, artist, shown at)`.
     pub music_toast: Option<(String, String, Instant)>,
     /// Stack under the cursor in a container screen this frame (`R`/`U` lookups).
     pub hover_item: Option<bta_world::ItemStack>,
     /// `ScreenFlag` tool and colour.
-    pub flag: containers::FlagEditor,
+    pub flag: flag::FlagEditor,
     /// Inventory overlay icon clicked this frame (toggles `config.overlays[i]`).
     overlay_click: Option<usize>,
     pub ach_view: screens::AchievementView,
@@ -754,10 +789,11 @@ impl Default for GuiState {
             guide_tip: None,
             stats: overlays::StatsState::default(),
             photo: photo::PhotoState::default(),
+            painting: painting::PaintingPicker::default(),
             music_toast: None,
             hover_item: None,
             overlay_click: None,
-            flag: containers::FlagEditor::default(),
+            flag: flag::FlagEditor::default(),
             ach_view: screens::AchievementView::default(),
             achievements: achievements::Achievements::default(),
             score: 0,
@@ -1119,6 +1155,25 @@ pub fn hotbar_origin(lw: f32, lh: f32) -> [f32; 2] {
     [x, y]
 }
 
+/// `HudComponentCrosshair` (15x15, `LayoutAbsolute(0.5, 0.5, CENTER)`): top-left
+/// `pad + (int)(0.5 * (w - 2 pad)) - (int)(15 * 0.5)` on each axis.
+pub fn crosshair_origin(lw: f32, lh: f32) -> [f32; 2] {
+    let pad = HUD_PADDING;
+    let axis = |v: f32| pad + ((0.5 * ((v as i32) as f32 - 2.0 * pad)) as i32) as f32 - 7.0;
+    [axis(lw), axis(lh)]
+}
+
+/// `drawStringCentered`: the left edge `int(cx) - int(width / 2)`.
+pub fn centered_left(cx: f32, width: f32) -> f32 {
+    cx.floor() - (width / 2.0).floor()
+}
+
+/// `HudComponentDynamicTooltip` text top: `LayoutSnap(HOTBAR, ..., 0, -29)`, the
+/// same in survival and creative.
+pub fn held_tooltip_y(lh: f32) -> f32 {
+    lh - 59.0
+}
+
 /// `HudComponentHotbar`: the page strip index `((HotbarOffset + 27) % 36) / 9`.
 pub fn hotbar_selector_index(offset: u8) -> u8 {
     ((offset % 36 + 27) % 36) / 9
@@ -1138,8 +1193,7 @@ fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, held_alpha: f32, show_f3: boo
     let Some(sim) = ctx.sim else { return };
     let (lw, lh, s) = (ui.lw, ui.lh, ui.s);
     if !sim.player.dead {
-        let x = ((lw - 15.0) / 2.0).floor();
-        let y = ((lh - 15.0) / 2.0).floor();
+        let [x, y] = crosshair_origin(lw, lh);
         ui.list.crosshair_inverted(x * s, y * s, 15.0 * s);
     }
     // HudComponentHotbar.drawOrientedBackgrounds: hotbar at +5, the page strip
@@ -1236,7 +1290,7 @@ fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, held_alpha: f32, show_f3: boo
         && let Some(it) = sim.inventory.held()
     {
         let name = stack_name(ctx.assets, it.id, it.meta);
-        let y = lh - if survival { 59.0 } else { 45.0 };
+        let y = held_tooltip_y(lh);
         let a = (held_alpha.clamp(0.0, 1.0) * 255.0) as u8;
         ui.centered(lw / 2.0, y, &name, [255, 255, 255, a]);
     }
@@ -1403,6 +1457,16 @@ impl GuiState {
         self.stack.is_empty()
     }
 
+    /// `ScreenSleepSP`: open while the player is in bed (from the game view only)
+    /// and close again once they wake up.
+    pub fn sync_sleep(&mut self, sleeping: bool) {
+        if sleeping && self.in_game() {
+            self.push(Screen::Sleep);
+        } else if !sleeping && self.top() == Some(&Screen::Sleep) {
+            self.pop();
+        }
+    }
+
     /// Like singleplayer BTA, only menus such as pause/options stop the world; the
     /// inventory, chat, guidebook, sign editor and death screens keep it running.
     pub fn sim_paused(&self) -> bool {
@@ -1521,7 +1585,8 @@ impl GuiState {
             let hud =
                 ctx.sim.is_some() && !covered && !self.hud_hidden && ctx.config.immersive_mode == 0;
             if hud {
-                let held_alpha = if screen.is_none() { held_alpha } else { 0.0 };
+                // The HUD (with the held-item tooltip) keeps rendering behind
+                // translucent screens such as ScreenPause and ScreenOptions.
                 draw_hud(&mut ui, ctx, held_alpha, self.show_f3 && screen.is_none());
                 let chat_open = matches!(screen, Some(Screen::Chat));
                 if screen.is_none() || chat_open {
@@ -1541,6 +1606,9 @@ impl GuiState {
                 Some(Screen::PhotoMode) => self.photo_screen(&mut ui, ctx, &mut actions),
                 Some(Screen::WorldSettings) => self.world_settings(&mut ui, ctx),
                 Some(Screen::Sleep) => self.sleep_screen(&mut ui, &mut actions),
+                Some(Screen::PaintingPicker) => {
+                    self.painting_picker_screen(&mut ui, ctx, &mut actions)
+                }
                 Some(Screen::Pause) => self.pause(&mut ui, ctx, &mut actions),
                 Some(Screen::Inventory) => {
                     self.container(&mut ui, ctx, &mut actions);
@@ -1901,15 +1969,14 @@ impl GuiState {
             } else {
                 (&mut self.form.seed, 32)
             };
-            ui.text_field(r, value, focus, max);
-            if value.is_empty() && !focus {
-                let hint = if i == 0 {
-                    "New World".to_string()
-                } else {
-                    self.form.seed_hint.to_string()
-                };
-                ui.text(x + 4.0, y + 6.0, &hint, HINT);
-            }
+            // An empty field shows its dimmed placeholder (`New World` / the
+            // random seed) instead of a bare cursor, as in the Java capture.
+            let hint = if i == 0 {
+                "New World".to_string()
+            } else {
+                self.form.seed_hint.to_string()
+            };
+            ui.text_field_hint(r, value, focus, max, &hint, HINT);
             // `button_random`: a fresh name or seed.
             let rb = [x + 180.0, y, 20.0, 20.0];
             if self.icon_button(ui, ctx, rb, "gui/sprites/misc/button_random") {
@@ -2299,6 +2366,63 @@ mod tests {
         assert_eq!(facing(180.0), "north (-Z)");
         assert_eq!(facing(270.0), "east (+X)");
         assert_eq!(facing(359.0), "south (+Z)");
+    }
+
+    #[test]
+    fn sleep_screen_opens_in_bed_and_leave_bed_wakes() {
+        use bta_world::{BlockPos, ChunkPos, Sim, World, WorldType};
+        let mut w = World::new(3, WorldType::Flat);
+        w.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+        let mut sim = Sim::new(w).unwrap();
+        let foot = BlockPos { x: 4, y: 10, z: 4 };
+        let head = BlockPos { x: 4, y: 10, z: 5 };
+        sim.world.set_block(foot, 610, 0);
+        sim.world.set_block(head, 610, 8);
+        sim.player.position = glam::DVec3::new(4.5, 10.0, 3.5);
+        sim.seasons.time = 18000;
+        sim.sleep_at(foot);
+        assert!(sim.player.sleeping, "{:?}", sim.drain_feedback());
+        let mut g = GuiState::default();
+        g.sync_sleep(sim.player.sleeping);
+        assert_eq!(g.top(), Some(&Screen::Sleep));
+        assert!(!g.sim_paused(), "ScreenSleepSP keeps the world ticking");
+        g.sync_sleep(true);
+        assert_eq!(g.stack.len(), 1, "opened once");
+        // "Leave Bed" at (cx - 100, lh - 40, 200, 20): 640x480 is GUI scale 2.
+        let mut list = UiDrawList::new();
+        let mut drag = None;
+        let input = UiInput {
+            mouse: [320.0, 420.0],
+            pressed: true,
+            down: true,
+            ..Default::default()
+        };
+        let mut ui = Ui::new(&mut list, 640.0, 480.0, &input, &mut drag, &measure);
+        let mut out = vec![];
+        g.sleep_screen(&mut ui, &mut out);
+        assert!(matches!(out.as_slice(), [Action::WakeUp]));
+        sim.wake_up();
+        assert!(!sim.player.sleeping);
+        assert_eq!(sim.world.meta(head) & 4, 0, "the bed is free again");
+        g.sync_sleep(sim.player.sleeping);
+        assert!(g.in_game());
+        // Never opens over another screen.
+        g.stack = vec![Screen::Pause];
+        g.sync_sleep(true);
+        assert_eq!(g.top(), Some(&Screen::Pause));
+    }
+
+    #[test]
+    fn crosshair_tooltip_and_centered_text_alignment() {
+        // 1280x720 at GUI scale 3: the 15x15 crosshair at int(0.5 * w) - 7.
+        assert_eq!(crosshair_origin(427.0, 240.0), [206.0, 113.0]);
+        assert_eq!(crosshair_origin(426.0, 240.0), [206.0, 113.0]);
+        // The held-item tooltip snaps 29 px above the hotbar top (h - 22 - 29 - 8).
+        assert_eq!(held_tooltip_y(240.0), 181.0);
+        // `drawStringCentered`: `x - width / 2` in ints (floors both parts).
+        assert_eq!(centered_left(213.5, 41.0), 193.0);
+        assert_eq!(centered_left(213.0, 40.0), 193.0);
+        assert_eq!(centered_left(10.9, 3.0), 9.0);
     }
 
     #[test]

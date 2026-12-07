@@ -14,6 +14,22 @@ use bta_render::UiSprite;
 use bta_world::{ItemStack, Sim, containers::Container};
 use std::time::Instant;
 
+/// `ScreenContainer` for a storage minecart: centered 176x167 (`ySize = 113 + 18 * 3`).
+pub fn cart_window(lw: f32, lh: f32) -> [f32; 4] {
+    let h = 113.0 + 18.0 * 3.0;
+    [
+        ((lw - 176.0) / 2.0).floor(),
+        ((lh - h) / 2.0).floor(),
+        176.0,
+        h,
+    ]
+}
+
+/// `MenuContainer` storage slot `i` (panel-relative): `(8 + 18 col, 18 + 18 row)`.
+pub fn cart_slot(i: usize) -> [f32; 2] {
+    [8.0 + 18.0 * (i % 9) as f32, 18.0 + 18.0 * (i / 9) as f32]
+}
+
 /// One drawn slot: where its 16x16 icon goes and what it holds.
 #[derive(Clone, Copy, Debug)]
 pub struct SlotView {
@@ -115,6 +131,9 @@ pub fn slot_item(
         SlotRef::Craft(i) => st.menu.craft.get(i).copied().flatten(),
         SlotRef::CraftOut => st.menu.output(),
         SlotRef::Chest(i) => {
+            if let MenuKind::Cart(id) = st.menu.kind {
+                return sim.cart_slots(id)?.get(i).copied().flatten();
+            }
             let p = match st.menu.kind {
                 MenuKind::Chest(a, _) if i < 27 => a,
                 MenuKind::Chest(_, Some(b)) => b,
@@ -145,123 +164,7 @@ pub fn slot_item(
     }
 }
 
-/// `ScreenFlag` editing state: the tool (`0..3` brush sizes 1-3, fill, rectangle,
-/// circle, line), the colour slot painted with (0 = blank, 1..=3) and a shape drag.
-#[derive(Clone, Debug)]
-pub struct FlagEditor {
-    pub tool: u8,
-    pub color: u8,
-    /// Press cell and whether the right button (erase) started it.
-    drag: Option<((i32, i32), bool)>,
-}
-
-impl Default for FlagEditor {
-    fn default() -> Self {
-        Self {
-            tool: 0,
-            color: 1,
-            drag: None,
-        }
-    }
-}
-
-/// Flag canvas size in pixels (`TileEntityFlag`).
-pub const FLAG_W: i32 = 24;
-pub const FLAG_H: i32 = 16;
-
-/// Canvas cells a flag tool touches between `a` (press) and `b` (cursor).
-pub fn flag_cells(tool: u8, a: (i32, i32), b: (i32, i32), grid: &[u8], color: u8) -> Vec<usize> {
-    let inside = |x: i32, y: i32| (0..FLAG_W).contains(&x) && (0..FLAG_H).contains(&y);
-    let idx = |x: i32, y: i32| (y * FLAG_W + x) as usize;
-    let mut out = vec![];
-    match tool {
-        0..=2 => {
-            let r = i32::from(tool);
-            for y in b.1 - r..=b.1 + r {
-                for x in b.0 - r..=b.0 + r {
-                    if inside(x, y) && (r < 2 || (x - b.0).abs() + (y - b.1).abs() <= 3) {
-                        out.push(idx(x, y));
-                    }
-                }
-            }
-        }
-        3 => {
-            // Flood fill of the clicked colour.
-            if !inside(b.0, b.1) {
-                return out;
-            }
-            let from = grid.get(idx(b.0, b.1)).copied().unwrap_or(0);
-            if from == color {
-                return out;
-            }
-            let mut seen = vec![false; (FLAG_W * FLAG_H) as usize];
-            let mut stack = vec![b];
-            while let Some((x, y)) = stack.pop() {
-                if !inside(x, y) || seen[idx(x, y)] || grid[idx(x, y)] != from {
-                    continue;
-                }
-                seen[idx(x, y)] = true;
-                out.push(idx(x, y));
-                stack.extend([(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)]);
-            }
-        }
-        4 => {
-            let (x0, x1) = (a.0.min(b.0), a.0.max(b.0));
-            let (y0, y1) = (a.1.min(b.1), a.1.max(b.1));
-            for y in y0..=y1 {
-                for x in x0..=x1 {
-                    if inside(x, y) && (x == x0 || x == x1 || y == y0 || y == y1) {
-                        out.push(idx(x, y));
-                    }
-                }
-            }
-        }
-        5 => {
-            let (cx, cy) = (f64::from(a.0 + b.0) / 2.0, f64::from(a.1 + b.1) / 2.0);
-            let (rx, ry) = (
-                (f64::from((b.0 - a.0).abs()) / 2.0).max(0.5),
-                (f64::from((b.1 - a.1).abs()) / 2.0).max(0.5),
-            );
-            for y in a.1.min(b.1)..=a.1.max(b.1) {
-                for x in a.0.min(b.0)..=a.0.max(b.0) {
-                    let d = ((f64::from(x) - cx) / rx).powi(2) + ((f64::from(y) - cy) / ry).powi(2);
-                    let inner = ((f64::from(x) - cx) / (rx - 1.0).max(0.1)).powi(2)
-                        + ((f64::from(y) - cy) / (ry - 1.0).max(0.1)).powi(2);
-                    if inside(x, y) && d <= 1.05 && (inner > 1.0 || rx < 1.5 || ry < 1.5) {
-                        out.push(idx(x, y));
-                    }
-                }
-            }
-        }
-        _ => {
-            // Bresenham line.
-            let (mut x, mut y) = a;
-            let (dx, dy) = ((b.0 - a.0).abs(), -(b.1 - a.1).abs());
-            let (sx, sy) = ((b.0 - a.0).signum(), (b.1 - a.1).signum());
-            let mut err = dx + dy;
-            loop {
-                if inside(x, y) {
-                    out.push(idx(x, y));
-                }
-                if (x, y) == b {
-                    break;
-                }
-                let e2 = 2 * err;
-                if e2 >= dy {
-                    err += dy;
-                    x += sx;
-                }
-                if e2 <= dx {
-                    err += dx;
-                    y += sy;
-                }
-            }
-        }
-    }
-    out
-}
-
-fn player_slots(
+pub(super) fn player_slots(
     st: &GuiState,
     ctx: &GuiContext<'_>,
     sim: &Sim,
@@ -293,7 +196,14 @@ fn player_slots(
         .collect()
 }
 
-fn view(st: &GuiState, ctx: &GuiContext<'_>, sim: &Sim, slot: SlotRef, x: f32, y: f32) -> SlotView {
+pub(super) fn view(
+    st: &GuiState,
+    ctx: &GuiContext<'_>,
+    sim: &Sim,
+    slot: SlotRef,
+    x: f32,
+    y: f32,
+) -> SlotView {
     SlotView {
         slot,
         x,
@@ -409,7 +319,7 @@ fn preview(ui: &mut Ui<'_>, gx: f32, gy: f32) {
 }
 
 /// Draw a sheet region or a plain panel when the sheet atlas is unavailable.
-fn sheet_or_panel(ui: &mut Ui<'_>, name: &str, src: [f32; 4], x: f32, y: f32) {
+pub(super) fn sheet_or_panel(ui: &mut Ui<'_>, name: &str, src: [f32; 4], x: f32, y: f32) {
     if !ui.sheet(name, src, x, y) {
         ui.panel([x, y, src[2], src[3]]);
     }
@@ -691,129 +601,34 @@ impl GuiState {
                 [gx, gy, 176.0, 166.0]
             }
             MenuKind::Tile(p, TileUi::Flag) => self.flag_screen(ui, ctx, sim, p, &mut slots, out),
+            MenuKind::Cart(id) => {
+                let usable = sim.cart_slots(id).is_some()
+                    && sim
+                        .entities
+                        .entity_position(id)
+                        .is_some_and(|c| c.distance_squared(sim.player.position) <= 64.0);
+                if !usable {
+                    // The cart broke, lost its chest, unloaded or rolled out of reach.
+                    out.push(Action::CloseScreen);
+                    return;
+                }
+                let window = cart_window(lw, lh);
+                let [gx, gy, _, _] = window;
+                // `container.png`: the 3-row top `(0, 0, 176, 71)` and the inventory
+                // `(0, 126, 176, 96)` at y + 71.
+                sheet_or_panel(ui, "container", [0.0, 0.0, 176.0, 71.0], gx, gy);
+                sheet_or_panel(ui, "container", [0.0, 126.0, 176.0, 96.0], gx, gy + 71.0);
+                ui.text_flat(gx + 8.0, gy + 6.0, "Minecart", CONTAINER_TEXT);
+                ui.text_flat(gx + 8.0, gy + 73.0, "Inventory", CONTAINER_TEXT);
+                for i in 0..27 {
+                    let [x, y] = cart_slot(i);
+                    slots.push(view(self, ctx, sim, SlotRef::Chest(i), gx + x, gy + y));
+                }
+                slots.extend(player_slots(self, ctx, sim, gx, gy, 85.0, 143.0));
+                window
+            }
         };
         self.slots_ui(ui, ctx, sim, &slots, window, out);
-    }
-
-    /// `ScreenFlag` (176x192 `flag_editor.png`): the 24x16 canvas at (27, 8) in
-    /// 4 px cells, the three dye slots at (129, 10 + 22 i), the seven tools at
-    /// (11 + 22 i, 75) and the inventory. Left paints with the selected colour
-    /// (the wheel over the canvas cycles blank/1/2/3), right erases.
-    fn flag_screen(
-        &mut self,
-        ui: &mut Ui<'_>,
-        ctx: &GuiContext<'_>,
-        sim: &Sim,
-        p: bta_world::BlockPos,
-        slots: &mut Vec<SlotView>,
-        out: &mut Vec<Action>,
-    ) -> [f32; 4] {
-        let (lw, lh) = (ui.lw, ui.lh);
-        let (gx, gy) = (((lw - 176.0) / 2.0).floor(), ((lh - 192.0) / 2.0).floor());
-        sheet_or_panel(ui, "flag_editor", [0.0, 0.0, 176.0, 192.0], gx, gy);
-        let Some(Container::Flag { pixels, colors }) = sim.world.container(p) else {
-            return [gx, gy, 176.0, 192.0];
-        };
-        let palette = colors.map(|c| c.map(|s| tiles::dye_rgb(s.meta)));
-        let (cx0, cy0) = (gx + 27.0, gy + 8.0);
-        for (i, &px) in pixels.iter().enumerate() {
-            let Some(rgb) = px.checked_sub(1).and_then(|k| palette[usize::from(k)]) else {
-                continue;
-            };
-            let (x, y) = ((i as i32 % FLAG_W) as f32, (i as i32 / FLAG_W) as f32);
-            ui.fill(
-                [cx0 + x * 4.0, cy0 + y * 4.0, 4.0, 4.0],
-                [rgb[0], rgb[1], rgb[2], 255],
-            );
-        }
-        // Tools: dark = unavailable, grey = idle, blue = selected.
-        for t in 0..7u8 {
-            let r = [gx + 11.0 + 22.0 * f32::from(t), gy + 75.0, 20.0, 21.0];
-            let row = if t == self.flag.tool { 2.0 } else { 1.0 };
-            ui.sheet(
-                "flag_editor",
-                [20.0 * f32::from(t), 192.0 + 21.0 * row, 20.0, 21.0],
-                r[0],
-                r[1],
-            );
-            if ui.hovered(r) && ui.input.pressed && !ui.consumed {
-                ui.consumed = true;
-                ui.clicks += 1;
-                self.flag.tool = t;
-            }
-        }
-        // Selected colour slot outline.
-        if self.flag.color > 0 {
-            let y = gy + 10.0 + 22.0 * f32::from(self.flag.color - 1);
-            ui.fill([gx + 127.0, y - 2.0, 20.0, 1.0], WHITE);
-            ui.fill([gx + 127.0, y + 17.0, 20.0, 1.0], WHITE);
-            ui.fill([gx + 127.0, y - 2.0, 1.0, 20.0], WHITE);
-            ui.fill([gx + 146.0, y - 2.0, 1.0, 20.0], WHITE);
-        }
-        let canvas = [cx0, cy0, 96.0, 64.0];
-        if ui.hovered(canvas) && ui.input.scroll != 0.0 {
-            let d = if ui.input.scroll > 0.0 { 3 } else { 1 };
-            self.flag.color = (self.flag.color + d) % 4;
-        }
-        let cell = |ui: &Ui<'_>| {
-            (
-                ((ui.mouse[0] - cx0) / 4.0).floor() as i32,
-                ((ui.mouse[1] - cy0) / 4.0).floor() as i32,
-            )
-        };
-        let shape = self.flag.tool >= 4;
-        if ui.hovered(canvas) && (ui.input.pressed || ui.input.right_pressed) && !ui.consumed {
-            ui.consumed = true;
-            self.flag.drag = Some((cell(ui), ui.input.right_pressed));
-        }
-        if let Some((start, erase)) = self.flag.drag {
-            let color = if erase { 0 } else { self.flag.color };
-            let held = ui.input.down || ui.input.right_down;
-            let at = cell(ui);
-            if !shape && held {
-                let cells = flag_cells(self.flag.tool, at, at, &pixels, color);
-                if self.flag.tool == 3 {
-                    self.flag.drag = None;
-                }
-                if !cells.is_empty() {
-                    out.push(Action::Menu(MenuOp::PaintFlag {
-                        pixels: cells,
-                        color,
-                    }));
-                }
-            } else if shape && held {
-                // Preview the shape outline.
-                for i in flag_cells(self.flag.tool, start, at, &pixels, color) {
-                    let (x, y) = ((i as i32 % FLAG_W) as f32, (i as i32 / FLAG_W) as f32);
-                    ui.fill(
-                        [cx0 + x * 4.0, cy0 + y * 4.0, 4.0, 4.0],
-                        [255, 255, 255, 0x80],
-                    );
-                }
-            } else {
-                if shape {
-                    let cells = flag_cells(self.flag.tool, start, at, &pixels, color);
-                    out.push(Action::Menu(MenuOp::PaintFlag {
-                        pixels: cells,
-                        color,
-                    }));
-                }
-                self.flag.drag = None;
-            }
-        }
-        ui.text_flat(gx + 8.0, gy + 102.0, "Inventory", CONTAINER_TEXT);
-        for i in 0..3 {
-            slots.push(view(
-                self,
-                ctx,
-                sim,
-                SlotRef::Tile(i),
-                gx + 129.0,
-                gy + 10.0 + 22.0 * i as f32,
-            ));
-        }
-        slots.extend(player_slots(self, ctx, sim, gx, gy, 113.0, 171.0));
-        [gx, gy, 176.0, 192.0]
     }
 
     /// `ScreenInventoryCreative` (298x166 `creative.png`): the survival half, the
@@ -1127,20 +942,6 @@ fn draw_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn flag_tools_cover_the_expected_cells() {
-        let grid = [0u8; 384];
-        assert_eq!(flag_cells(0, (3, 3), (3, 3), &grid, 1), vec![3 * 24 + 3]);
-        assert_eq!(flag_cells(1, (0, 0), (0, 0), &grid, 1).len(), 4);
-        assert_eq!(flag_cells(3, (0, 0), (5, 5), &grid, 1).len(), 384);
-        assert!(flag_cells(3, (0, 0), (5, 5), &[1; 384], 1).is_empty());
-        let rect = flag_cells(4, (2, 2), (5, 4), &grid, 1);
-        assert_eq!(rect.len(), 2 * 4 + 2);
-        let line = flag_cells(6, (0, 0), (23, 0), &grid, 1);
-        assert_eq!(line.len(), 24);
-        assert!(flag_cells(5, (0, 0), (8, 8), &grid, 1).len() > 8);
-    }
 
     #[test]
     fn creative_catalog_has_1008_slots_and_no_mystery_names() {

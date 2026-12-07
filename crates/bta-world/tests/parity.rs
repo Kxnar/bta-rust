@@ -1042,7 +1042,7 @@ fn live_typed_tiles() {
         let value = w.container(pos(i)).unwrap();
         match &value {
             Container::Basket { items } => assert_eq!(items.get(&(16388, 0)), Some(&123)),
-            Container::Flag { pixels, colors } => {
+            Container::Flag { pixels, colors, .. } => {
                 assert!(pixels.iter().enumerate().all(|(i, &v)| v as usize == i % 4));
                 assert_eq!(colors[1], apple);
             }

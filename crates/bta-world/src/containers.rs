@@ -14,6 +14,8 @@ pub enum Container {
     Flag {
         pixels: [u8; 384],
         colors: [Option<ItemStack>; 3],
+        /// `TileEntityFlag.flipped` (`Flip`): new flags start flipped.
+        flipped: bool,
     },
     Activator {
         slots: [Option<ItemStack>; 9],
@@ -64,6 +66,7 @@ impl Container {
             712 => Some(Self::Flag {
                 pixels: [0; 384],
                 colors: [None; 3],
+                flipped: true,
             }),
             561 => Some(Self::Activator {
                 slots: [None; 9],
@@ -154,6 +157,7 @@ impl Container {
                 Some(Self::Flag {
                     pixels,
                     colors: decode_slots(t),
+                    flipped: t.get_byte("Flip").is_some_and(|b| b != 0),
                 })
             }
             "minecraft:activator" => Some(Self::Activator {
@@ -239,7 +243,9 @@ impl Container {
                 fields.insert("Items".into(), basket_tags(items, old));
                 "minecraft:basket"
             }
-            Self::Flag { pixels, .. } => {
+            Self::Flag {
+                pixels, flipped, ..
+            } => {
                 let packed = pixels
                     .as_chunks::<4>()
                     .0
@@ -250,7 +256,7 @@ impl Container {
                             .fold(0, |b, (i, v)| b | (v & 3) << (2 * i))
                     })
                     .collect();
-                fields.entry("Flip".into()).or_insert(Tag::Byte(1));
+                fields.insert("Flip".into(), Tag::Byte(i8::from(*flipped)));
                 fields.insert("Colors".into(), Tag::ByteArray(packed));
                 "minecraft:flag"
             }

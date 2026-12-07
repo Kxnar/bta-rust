@@ -82,6 +82,13 @@ impl Sim {
     }
     pub(super) fn use_actor(&mut self, id: u64, k: WorldEntityKind) -> bool {
         let held = self.inventory.held();
+        if k == WorldEntityKind::Minecart
+            && held.is_none()
+            && self.player.crouched
+            && self.cart_slots(id).is_some()
+        {
+            return self.pickup_cart_chest(id);
+        }
         let owner = local_owner(&self.world);
         let Some(data) = self.entities.data_mut(id) else {
             return false;

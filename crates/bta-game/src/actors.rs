@@ -62,19 +62,28 @@ pub fn motive_key(motive: &str) -> String {
     out
 }
 
-/// Painting size in blocks (`EnumArt` sizeX/sizeY / 16).
+/// Painting size in blocks (`ArtType` sizeX/sizeY / 16) for a texture suffix or key.
 pub fn painting_size(key: &str) -> (u8, u8) {
-    match key {
-        "allegory" | "courbet" | "creebet" | "pool" | "sea" | "sunset" => (2, 1),
-        "graham" | "monologue" | "wanderer" => (1, 2),
-        "bust" | "match" | "skull_and_roses" | "stage" | "void" => (2, 2),
-        "fighters" | "the_bull" => (4, 2),
-        "dod_fagel" | "dresses" | "the_blanket" => (3, 3),
-        "the_box" | "the_golden_apple" => (3, 4),
-        "death_and_the_maiden" | "donkey_kong" | "skeleton" => (4, 3),
-        "burning_skull" | "pigscene" | "pointer" => (4, 4),
-        _ => (1, 1),
-    }
+    bta_world::art::by_key(key).blocks()
+}
+
+/// `MobButterfly` variants (`id, name`): blue, orange, pink, silver.
+pub const BUTTERFLY_VARIANTS: [&str; 4] = ["blue", "orange", "pink", "silver"];
+
+/// Representative wing colour of a butterfly `Color` byte (unsigned; unknown = blue),
+/// taken from the bundled `entity/butterfly/<name>/0_0.png` skins.
+pub fn butterfly_color(color: i32) -> [f32; 3] {
+    let rgb: u32 = match color & 0xFF {
+        1 => 0xFF6500,
+        2 => 0xFF439A,
+        3 => 0xCBCBCB,
+        _ => 0x007AFB,
+    };
+    [
+        f32::from((rgb >> 16) as u8) / 255.0,
+        f32::from((rgb >> 8) as u8) / 255.0,
+        f32::from(rgb as u8) / 255.0,
+    ]
 }
 
 /// `MobWolf.getTailRotation`.
@@ -147,14 +156,9 @@ pub fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option<ExtraE
                 },
             },
             // MobButterfly: wings flap ~1.3 times a second with a per-entity phase.
+            // `Color` 0..3 = blue, orange, pink, silver (dominant texel of each skin).
             MobSpecies::Butterfly => ExtraEntity::Butterfly {
-                color: match int(d, "Variant").or_else(|| int(d, "Color")).unwrap_or(0) {
-                    1 => [0.35, 0.55, 1.0],
-                    2 => [1.0, 0.85, 0.25],
-                    3 => [1.0, 0.45, 0.75],
-                    4 => [0.95, 0.95, 0.95],
-                    _ => [1.0, 0.55, 0.15],
-                },
+                color: butterfly_color(int(d, "Color").unwrap_or(0)),
                 wing_phase: time * 0.4 + id,
             },
         },

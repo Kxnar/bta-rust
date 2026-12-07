@@ -1092,3 +1092,200 @@ fn fill_score_and_difficulty_commands_affect_simulation_state() {
     .unwrap();
     assert_eq!((sim.player.health, sim.player.queued_healing()), (15, 0));
 }
+
+fn count_paintings(s: &Sim) -> usize {
+    s.extended_entities()
+        .filter(|e| e.pose.kind == crate::entities::WorldEntityKind::Painting)
+        .count()
+}
+
+#[test]
+fn painting_places_selected_art_or_opens_the_picker() {
+    use crate::art::{ART, PAINTING_ITEM};
+    let mut s = Sim::new(flat()).unwrap();
+    s.player.position = DVec3::new(4.5, 7., 4.5);
+    s.world.set_block(p(4, 8, 5), STONE, 0);
+    s.inventory.slots = [None; 36];
+    s.inventory.slots[0] = Some(ItemStack::new(PAINTING_ITEM, 3));
+    let use_key = InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    };
+    // Kebab (index 0) on the north face of the stone.
+    s.step(use_key.clone()).unwrap();
+    assert_eq!(count_paintings(&s), 1);
+    let e = s
+        .extended_entities()
+        .find(|e| e.pose.kind == crate::entities::WorldEntityKind::Painting)
+        .unwrap();
+    assert_eq!(
+        e.data.get("Motive"),
+        Some(&bta_core::nbt::NbtTag::String("Kebab".into()))
+    );
+    assert_eq!(e.pose.yaw, 0.0);
+    assert!(
+        (e.pose.position - DVec3::new(4.5, 8.5, 4.97)).length() < 1e-9,
+        "{:?}",
+        e.pose.position
+    );
+    assert_eq!(s.inventory.held().map(|i| i.count), Some(2));
+    assert!(!s.take_painting_picker_request());
+    // The spot is taken: placement fails, so the item use opens the picker instead.
+    s.step(use_key.clone()).unwrap();
+    assert_eq!(count_paintings(&s), 1);
+    assert!(s.take_painting_picker_request());
+    assert!(!s.take_painting_picker_request());
+    // A 2x2 art needs a 2x2 wall; a single stone block cannot hold it.
+    s.set_painting_art(22);
+    assert_eq!(s.painting_art().key, "SkullAndRoses");
+    let art = s.painting_art();
+    s.world.set_block(p(8, 8, 5), STONE, 0);
+    let at = sim::painting_position(p(8, 8, 5), 0, art);
+    assert!((at - DVec3::new(8.0, 9.0, 4.97)).length() < 1e-9);
+    assert!(!s.painting_can_stay(at, 0, art));
+    for (x, y) in [(7, 8), (7, 9), (8, 9)] {
+        s.world.set_block(p(x, y, 5), STONE, 0);
+    }
+    assert!(s.painting_can_stay(at, 0, art));
+    // ...but not over the Kebab already hanging at (4, 8).
+    let over = sim::painting_position(p(4, 8, 5), 0, art);
+    for (x, y) in [(3, 8), (3, 9), (4, 9)] {
+        s.world.set_block(p(x, y, 5), STONE, 0);
+    }
+    assert!(!s.painting_can_stay(over, 0, art));
+    // Sneaking never opens the picker; looking at the sky (air) without sneaking does.
+    s.set_painting_art(ART.len() + 1);
+    assert_eq!(s.painting_art().key, "Aztec");
+    s.player.pitch = -90.;
+    s.step(InputFrame {
+        use_pressed: true,
+        sneak: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!s.take_painting_picker_request());
+    s.step(use_key).unwrap();
+    assert!(s.take_painting_picker_request());
+    assert_eq!(sim::painting_direction(Direction::Up), None);
+    assert_eq!(sim::painting_direction(Direction::East), Some(3));
+}
+
+#[test]
+fn storage_minecart_slots_and_sneak_chest_pickup() {
+    use crate::entities::WorldEntityKind;
+    let mut s = Sim::new(flat()).unwrap();
+    s.player.position = DVec3::new(4.5, 7., 4.5);
+    let id = s.entities.spawn_extended(
+        WorldEntityKind::Minecart,
+        DVec3::new(4.5, 8.6, 6.0),
+        DVec3::ZERO,
+    );
+    assert_eq!(s.cart_slots(id), None, "a plain cart has no storage");
+    s.entities
+        .data_mut(id)
+        .unwrap()
+        .insert("Type".into(), bta_core::nbt::NbtTag::Int(1));
+    let mut slots = s.cart_slots(id).unwrap();
+    assert!(slots.iter().all(Option::is_none));
+    slots[0] = Some(ItemStack::new(COBBLE_STONE, 64));
+    slots[26] = Some(ItemStack::new(LOG_OAK, 5));
+    assert!(s.set_cart_slots(id, slots));
+    assert_eq!(s.cart_slots(id).unwrap(), slots);
+    // Using it opens the 27-slot screen.
+    s.inventory.slots = [None; 36];
+    s.step(InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        s.open_cart(),
+        Some(id),
+        "{:?} {:?}",
+        s.screen,
+        s.entities.entity_position(id)
+    );
+    s.screen = None;
+    // Sneak + empty hand: the chest and its contents move to the player.
+    s.step(InputFrame {
+        use_pressed: true,
+        sneak: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(s.cart_slots(id), None);
+    let have = |s: &Sim, id: u16| {
+        s.inventory
+            .slots
+            .iter()
+            .flatten()
+            .filter(|i| i.id == id)
+            .map(|i| u32::from(i.count))
+            .sum::<u32>()
+    };
+    assert_eq!(have(&s, 682), 1);
+    assert_eq!(have(&s, COBBLE_STONE), 64);
+    assert_eq!(have(&s, LOG_OAK), 5);
+    assert_eq!(s.open_cart(), None);
+}
+
+#[test]
+fn basket_withdraws_without_a_gui_and_absorbs_drops_up_to_1728_units() {
+    let mut s = Sim::new(flat()).unwrap();
+    s.player.position = DVec3::new(4.5, 7., 4.5);
+    let b = p(4, 7, 6);
+    s.world.set_block(b, 900, 0);
+    // Withdrawing an empty basket does nothing (the use falls through).
+    assert!(!s.withdraw_basket(b));
+    let mut items = sim::BasketItems::new();
+    items.insert((COBBLE_STONE, 0), 100);
+    items.insert((QUIVER, 0), 2);
+    assert!(s.set_basket(b, items.clone()));
+    assert_eq!(s.basket_used_units(&items), 100 + 2 * 64);
+    // Only one free slot: 64 cobblestone fit, the rest stays in the basket.
+    s.inventory.slots = [Some(ItemStack::new(LOG_OAK, 64)); 36];
+    s.inventory.slots[5] = None;
+    assert!(s.withdraw_basket(b));
+    assert_eq!(s.inventory.slots[5], Some(ItemStack::new(COBBLE_STONE, 64)));
+    let left = s.basket(b).unwrap();
+    assert_eq!(left.get(&(COBBLE_STONE, 0)), Some(&36));
+    assert_eq!(left.get(&(QUIVER, 0)), Some(&2));
+    // A held stack is never inserted; the use withdraws instead (no screen opens).
+    s.inventory.slots = [None; 36];
+    s.inventory.slots[0] = Some(ItemStack::new(LOG_OAK, 10));
+    s.player.pitch = 40.;
+    s.step(InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(s.screen, None);
+    assert!(s.basket(b).unwrap().is_empty());
+    assert_eq!(s.inventory.slots[0], Some(ItemStack::new(LOG_OAK, 10)));
+    // Absorb drops above the basket: 1728 units of 64-stack items, no more.
+    s.player.position = DVec3::new(30.5, 7., 30.5);
+    let b2 = p(12, 7, 12);
+    s.world.set_block(b2, 900, 0);
+    for _ in 0..28 {
+        s.entities.spawn(
+            EntityKind::Dropped(ItemStack::new(COBBLE_STONE, 64)),
+            DVec3::new(12.5, 7.6, 12.5),
+            DVec3::ZERO,
+        );
+    }
+    s.step(Default::default()).unwrap();
+    let got = s.basket(b2).unwrap();
+    assert_eq!(got.get(&(COBBLE_STONE, 0)), Some(&1728));
+    let loose: u32 = s
+        .entities
+        .render_states()
+        .filter_map(|e| match e.kind {
+            EntityKind::Dropped(st) => Some(u32::from(st.count)),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(loose, 28 * 64 - 1728);
+    // `dropContents` empties the basket into item entities.
+    assert!(s.basket_drop_contents(b2));
+    assert!(s.basket(b2).unwrap().is_empty());
+}

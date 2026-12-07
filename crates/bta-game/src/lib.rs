@@ -21,3 +21,4 @@ pub mod probe;
 pub mod scenario;
 pub mod streaming;
 pub mod tiles;
+pub mod zoom;

@@ -341,10 +341,10 @@ pub fn render(sim: &Sim, partial: f32, open_chest: Option<BlockPos>) -> Vec<Tile
                     facing: meta & 3,
                     double: (meta >> 2) & 3 != 0,
                 },
-                Container::Flag { pixels, colors } if id == FLAG => TileEntityKind::Flag {
+                Container::Flag { pixels, colors, .. } if id == FLAG => TileEntityKind::Flag {
                     facing: meta & 15,
                     pixels: pixels.to_vec(),
-                    palette: colors.map(|c| c.map_or([238, 238, 238], |s| dye_rgb(s.meta))),
+                    palette: colors.map(|c| c.map_or([238, 238, 238], |s| flag_rgb(s.meta))),
                 },
                 _ => return None,
             };
@@ -356,14 +356,30 @@ pub fn render(sim: &Sim, partial: f32, open_chest: Option<BlockPos>) -> Vec<Tile
 /// `minecraft:block/flag` (`TileEntityFlag`).
 pub const FLAG: u16 = 712;
 
+/// `DyeColor` RGB in block-metadata order (white .. black).
+pub const DYE_COLORS: [u32; 16] = [
+    0xF0F0F0, 0xEB8844, 0xC354CD, 0x6689D3, 0xDECF2A, 0x41CD34, 0xD88198, 0x434343, 0x9A9A9A,
+    0x287697, 0x7B2FBE, 0x253192, 0x51301A, 0x3B511A, 0xB3312C, 0x1E1B1B,
+];
+
+/// `textures/misc/colors_flag.png` (`Colors.allFlagColors`) in block-metadata order.
+pub const FLAG_COLORS: [u32; 16] = [
+    0xFFFFFF, 0xF76527, 0xC02DD0, 0x4E7ED8, 0xD6C512, 0x2AB71D, 0xE9648C, 0x484848, 0x949E9E,
+    0x1E6C8D, 0x6222BC, 0x192796, 0x492B17, 0x334715, 0x9E1D1A, 0x1B1616,
+];
+
+fn rgb(c: u32) -> [u8; 3] {
+    [(c >> 16) as u8, (c >> 8) as u8, c as u8]
+}
+
 /// RGB of a dye stack's colour (`ItemDye` metadata 0..15, black..white).
 pub fn dye_rgb(meta: i16) -> [u8; 3] {
-    const DYES: [u32; 16] = [
-        0x1E1B1B, 0xB3312C, 0x3B511A, 0x51301A, 0x253192, 0x7B2FBE, 0x287697, 0xABABAB, 0x434343,
-        0xD88198, 0x41CD34, 0xDECF2A, 0x6689D3, 0xC354CD, 0xEB8844, 0xF0F0F0,
-    ];
-    let c = DYES[meta.clamp(0, 15) as usize];
-    [(c >> 16) as u8, (c >> 8) as u8, c as u8]
+    rgb(DYE_COLORS[15 - (meta & 15) as usize])
+}
+
+/// Flag canvas colour of a dye stack: `allFlagColors[15 - itemMeta]`.
+pub fn flag_rgb(meta: i16) -> [u8; 3] {
+    rgb(FLAG_COLORS[15 - (meta & 15) as usize])
 }
 
 /// Import a pre-Wave-2.5 `client_tiles.json` (machines and signs kept outside the world)

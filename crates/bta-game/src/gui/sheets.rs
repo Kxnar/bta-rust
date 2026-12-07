@@ -151,6 +151,57 @@ pub const SHEETS: &[(&str, &str, Option<[u32; 4]>)] = &[
 ];
 
 /// A small sprite as horizontal runs of identical pixels.
+macro_rules! art_sheet {
+    ($s:literal, $w:literal, $h:literal) => {
+        (
+            concat!("art_", $s),
+            concat!("art/", $s, ".png"),
+            Some([0, 0, $w, $h]),
+        )
+    };
+}
+
+/// `ScreenPaintingPicker` art textures (`minecraft:art/<suffix>`), sheet `art_<suffix>`,
+/// in `ArtType` order.
+pub const ART_SHEETS: &[(&str, &str, Option<[u32; 4]>)] = &[
+    art_sheet!("kebab", 16, 16),
+    art_sheet!("aztec", 16, 16),
+    art_sheet!("alban", 16, 16),
+    art_sheet!("aztec2", 16, 16),
+    art_sheet!("bomb", 16, 16),
+    art_sheet!("plant", 16, 16),
+    art_sheet!("wasteland", 16, 16),
+    art_sheet!("geology", 16, 16),
+    art_sheet!("cactus_bird", 16, 16),
+    art_sheet!("pool", 32, 16),
+    art_sheet!("courbet", 32, 16),
+    art_sheet!("sea", 32, 16),
+    art_sheet!("sunset", 32, 16),
+    art_sheet!("creebet", 32, 16),
+    art_sheet!("allegory", 32, 16),
+    art_sheet!("wanderer", 16, 32),
+    art_sheet!("graham", 16, 32),
+    art_sheet!("monologue", 16, 32),
+    art_sheet!("match", 32, 32),
+    art_sheet!("bust", 32, 32),
+    art_sheet!("stage", 32, 32),
+    art_sheet!("void", 32, 32),
+    art_sheet!("skull_and_roses", 32, 32),
+    art_sheet!("fighters", 64, 32),
+    art_sheet!("the_bull", 64, 32),
+    art_sheet!("dresses", 48, 48),
+    art_sheet!("the_blanket", 48, 48),
+    art_sheet!("dod_fagel", 48, 48),
+    art_sheet!("skeleton", 64, 48),
+    art_sheet!("donkey_kong", 64, 48),
+    art_sheet!("death_and_the_maiden", 64, 48),
+    art_sheet!("the_box", 48, 64),
+    art_sheet!("the_golden_apple", 48, 64),
+    art_sheet!("pointer", 64, 64),
+    art_sheet!("pigscene", 64, 64),
+    art_sheet!("burning_skull", 64, 64),
+];
+
 #[derive(Clone, Debug, Default)]
 pub struct PixelSprite {
     pub width: u32,
@@ -328,7 +379,7 @@ fn atlas_path(assets: &PreparedAssets) -> PathBuf {
     crate::config::data_dir().join("gui-cache").join(format!(
         "sheets-{tag}-x{ATLAS_UPSCALE}-v{}-{}.png",
         2,
-        SHEETS.len()
+        SHEETS.len() + ART_SHEETS.len()
     ))
 }
 
@@ -352,7 +403,7 @@ pub fn install(assets: &mut PreparedAssets) -> anyhow::Result<()> {
         return Ok(());
     }
     let mut images = vec![];
-    for (name, rel, region) in SHEETS {
+    for (name, rel, region) in SHEETS.iter().chain(ART_SHEETS) {
         if let Ok(img) = assets.load_texture(rel) {
             images.push((*name, crop(&img, *region)));
         }

@@ -314,6 +314,12 @@ impl ClientEffects {
         self.vignette += (target - self.vignette) * 0.01;
     }
 
+    /// Jump to the converged vignette `clamp(1 - brightness, 0, 1)` (what a capture
+    /// after a long settle shows; the Java oracle renders the steady state too).
+    pub fn settle_vignette_steady(&mut self, sim: &Sim) {
+        self.vignette = (1.0 - player_brightness(sim, 0.0)).clamp(0.0, 1.0);
+    }
+
     /// Run `frames` vignette updates (what the Java oracle renders before a capture).
     pub fn settle_vignette(&mut self, sim: &Sim, frames: u32) {
         let b = player_brightness(sim, 0.0);
@@ -809,6 +815,30 @@ mod tests {
         assert!((fx.vignette() - 0.95).abs() < 1e-3);
         assert!((brightness_ramp(15, 0.05) - 1.0).abs() < 1e-6);
         assert!((brightness_ramp(0, 0.05) - 0.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn headless_captures_use_the_steady_state_vignette() {
+        let s = sim();
+        let mut fx = ClientEffects::new(&s);
+        fx.settle_vignette_steady(&s);
+        let target = (1.0 - player_brightness(&s, 0.0)).clamp(0.0, 1.0);
+        assert!((fx.vignette() - target).abs() < 1e-6);
+        // Already converged: another HUD frame does not move it.
+        fx.step_vignette(player_brightness(&s, 0.0));
+        assert!((fx.vignette() - target).abs() < 1e-6);
+        assert!(fx.vignette() < 0.5, "daylight captures have no dark ring");
+        // Photo Mode: no HUD, no vignette.
+        let st = fx.render_state(
+            &s,
+            0.0,
+            FrameOptions {
+                hud_visible: false,
+                vignette: false,
+                ..Default::default()
+            },
+        );
+        assert_eq!(st.screen.vignette, 0.0);
     }
 
     #[test]

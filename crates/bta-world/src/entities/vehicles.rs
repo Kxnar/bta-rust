@@ -216,3 +216,97 @@ impl Entities {
             .map(|e| &e.original)
     }
 }
+
+impl Entities {
+    /// Set the facing of a simulated non-mob entity (paintings, vehicles).
+    pub(crate) fn set_extra_yaw(&mut self, id: u64, yaw: f32) {
+        if let Some(e) = self.extra.iter_mut().find(|e| e.state.id == id) {
+            e.state.yaw = yaw;
+            e.state.body_yaw = yaw;
+            e.state.head_yaw = yaw;
+        }
+    }
+    /// Wall boxes of every loaded painting (`EntityPainting.bb`).
+    pub(crate) fn painting_boxes(&self) -> Vec<Aabb> {
+        self.extra
+            .iter()
+            .filter(|e| e.state.kind == WorldEntityKind::Painting)
+            .map(|e| {
+                let art = crate::art::by_key(match e.original.get("Motive") {
+                    Some(Tag::String(m)) => m,
+                    _ => "Kebab",
+                });
+                let dir = (e.state.yaw / 90.0).round().rem_euclid(4.0) as u8;
+                crate::sim::painting_box(e.state.position, dir, art)
+            })
+            .collect()
+    }
+    /// Offer every dropped item stack inside `area` to `take`, which returns how
+    /// many items it accepted; fully taken item entities are removed.
+    pub(crate) fn absorb_dropped(&mut self, area: Aabb, mut take: impl FnMut(ItemStack) -> u16) {
+        for e in &mut self.list {
+            let EntityKind::Dropped(stack) = &mut e.state.kind else {
+                continue;
+            };
+            // Stacks carrying item data (named, charged, stateful) are not merged.
+            if stack.count == 0
+                || e.original
+                    .get("Item")
+                    .and_then(|t| t.get("Data"))
+                    .is_some_and(|d| d.as_compound().is_some_and(|c| !c.is_empty()))
+            {
+                continue;
+            }
+            let p = e.state.position;
+            let inside = p.x >= area.min_x
+                && p.x <= area.max_x
+                && p.y >= area.min_y
+                && p.y <= area.max_y
+                && p.z >= area.min_z
+                && p.z <= area.max_z;
+            if inside {
+                let n = take(*stack).min(stack.count);
+                stack.count -= n;
+            }
+        }
+        self.list.retain(|e| {
+            !matches!(
+                e.state.kind,
+                EntityKind::Dropped(ItemStack { count: 0, .. })
+            )
+        });
+    }
+    /// Replace a storage minecart's `Items`.
+    pub(crate) fn set_cart_items(&mut self, id: u64, items: Tag) -> bool {
+        match self.extra.iter_mut().find(|e| {
+            e.state.id == id
+                && e.state.kind == WorldEntityKind::Minecart
+                && e.original.get("Type") == Some(&Tag::Int(1))
+        }) {
+            Some(e) => {
+                e.original.insert("Items".into(), items);
+                true
+            }
+            None => false,
+        }
+    }
+    /// Position of a simulated entity.
+    pub fn entity_position(&self, id: u64) -> Option<DVec3> {
+        self.list
+            .iter()
+            .find(|e| e.state.id == id)
+            .map(|e| e.state.position)
+            .or_else(|| {
+                self.hostiles
+                    .iter()
+                    .find(|e| e.state.id == id)
+                    .map(|e| e.state.position)
+            })
+            .or_else(|| {
+                self.extra
+                    .iter()
+                    .find(|e| e.state.id == id)
+                    .map(|e| e.state.position)
+            })
+    }
+}

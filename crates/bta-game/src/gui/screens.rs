@@ -417,10 +417,11 @@ impl GuiState {
                 [0xF0, 0xC8, 0x20, 255],
             );
         }
+        // Aligned to the Java `guidebook_cover` capture (text box at bx + 74, by + 150).
         let v = "8.0.1";
         ui.centered(
-            bx + PAGE_W / 2.0 + 1.0,
-            by + 153.0,
+            bx + PAGE_W / 2.0 + 5.0,
+            by + 150.0,
             v,
             [0xC2, 0x9B, 0x1C, 255],
         );
@@ -1052,4 +1053,62 @@ pub fn screen_for_action(action: &str) -> Option<Screen> {
         "achievements" => Screen::Achievements,
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bta_world::{Sim, World, WorldType};
+
+    #[test]
+    fn r_and_u_open_the_guidebook_on_recipes_and_uses() {
+        let sim = Sim::new(World::new(1, WorldType::Empty)).unwrap();
+        let reg = &sim.registry;
+        let book = RecipeBook::shared(reg);
+        // `R` with no hovered item: the front cover.
+        let mut g = GuiState::default();
+        g.open_guidebook_cover();
+        assert_eq!(g.top(), Some(&Screen::Guidebook));
+        assert!(g.guide.cover && g.guide.filter.is_none());
+        // Items with no recipe / no use: nothing opens.
+        let mut g = GuiState::default();
+        assert!(!g.guide_lookup(reg, "Nothing".into(), u16::MAX, false));
+        assert!(!g.guide_lookup(reg, "Nothing".into(), u16::MAX, true));
+        assert!(g.in_game());
+        let Some(made) = (1..u16::MAX).find(|&id| !book.producing(id).is_empty()) else {
+            return; // registry without recipes
+        };
+        let used = (1..u16::MAX)
+            .find(|&id| !book.using(id).is_empty())
+            .unwrap();
+        // `R` on an item: "Recipes for X".
+        assert!(g.guide_lookup(reg, "Made".into(), made, false));
+        assert_eq!(g.top(), Some(&Screen::Guidebook));
+        assert!(!g.guide.cover);
+        let (label, list) = g.guide.filter.clone().unwrap();
+        assert_eq!(label, "Recipes for Made");
+        assert_eq!(list, book.producing(made));
+        // `U` from inside the open book: "Uses of X", without stacking a second book.
+        assert!(g.guide_lookup(reg, "Used".into(), used, true));
+        assert_eq!(g.stack, vec![Screen::Guidebook]);
+        let (label, list) = g.guide.filter.clone().unwrap();
+        assert_eq!(label, "Uses of Used");
+        assert_eq!(list, book.using(used));
+    }
+
+    #[test]
+    fn p_opens_photo_mode_with_fresh_state() {
+        let mut g = GuiState::default();
+        g.photo.zoom = 3.0;
+        g.photo.shader = 4;
+        g.stack = vec![Screen::Pause];
+        g.open_photo_mode();
+        assert!(g.photo_active());
+        assert_eq!(g.stack, vec![Screen::PhotoMode]);
+        assert_eq!(g.photo, crate::gui::photo::PhotoState::default());
+        let c = crate::config::GameConfig::default();
+        assert_eq!(c.key_for("photo_mode"), "KeyP");
+        assert_eq!(c.key_for("guidebook"), "KeyR");
+        assert_eq!(c.key_for("show_usage"), "KeyU");
+    }
 }

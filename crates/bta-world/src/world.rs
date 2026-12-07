@@ -532,6 +532,7 @@ impl World {
                                 | "minecraft:trommel"
                                 | "minecraft:mob_spawner"
                                 | "MobSpawner"
+                                | "minecraft:basket"
                         )
                     )
                 })
@@ -541,7 +542,7 @@ impl World {
                         && (0..256).contains(&b.y)
                         && matches!(
                             local.block((b.x & 15) as usize, b.y as usize, (b.z & 15) as usize),
-                            660..=663 | 670..=671 | 640
+                            660..=663 | 670..=671 | 640 | 900
                         )
                 }),
         );
@@ -780,7 +781,7 @@ impl World {
                 self.triggers.remove(&p);
             }
             let new = Container::empty(id);
-            if matches!(id, 660..=663 | 670..=671 | 640) {
+            if matches!(id, 660..=663 | 670..=671 | 640 | 900) {
                 self.furnaces.insert(p);
             } else {
                 self.furnaces.remove(&p);
