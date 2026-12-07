@@ -341,11 +341,29 @@ pub fn render(sim: &Sim, partial: f32, open_chest: Option<BlockPos>) -> Vec<Tile
                     facing: meta & 3,
                     double: (meta >> 2) & 3 != 0,
                 },
+                Container::Flag { pixels, colors } if id == FLAG => TileEntityKind::Flag {
+                    facing: meta & 15,
+                    pixels: pixels.to_vec(),
+                    palette: colors.map(|c| c.map_or([238, 238, 238], |s| dye_rgb(s.meta))),
+                },
                 _ => return None,
             };
             Some(TileEntityRender { pos, kind })
         })
         .collect()
+}
+
+/// `minecraft:block/flag` (`TileEntityFlag`).
+pub const FLAG: u16 = 712;
+
+/// RGB of a dye stack's colour (`ItemDye` metadata 0..15, black..white).
+pub fn dye_rgb(meta: i16) -> [u8; 3] {
+    const DYES: [u32; 16] = [
+        0x1E1B1B, 0xB3312C, 0x3B511A, 0x51301A, 0x253192, 0x7B2FBE, 0x287697, 0xABABAB, 0x434343,
+        0xD88198, 0x41CD34, 0xDECF2A, 0x6689D3, 0xC354CD, 0xEB8844, 0xF0F0F0,
+    ];
+    let c = DYES[meta.clamp(0, 15) as usize];
+    [(c >> 16) as u8, (c >> 8) as u8, c as u8]
 }
 
 /// Import a pre-Wave-2.5 `client_tiles.json` (machines and signs kept outside the world)

@@ -15,11 +15,14 @@
 pub mod achievements;
 pub mod containers;
 pub mod menu;
+pub mod options;
+pub mod overlays;
+pub mod photo;
 pub mod recipes;
 pub mod screens;
 pub mod sheets;
 
-use crate::config::{GameConfig, OPTIONS_RENDER_DISTANCE, PrismWorldSummary, WorldSummary};
+use crate::config::{GameConfig, PrismWorldSummary, WorldSummary};
 use bta_assets::PreparedAssets;
 use bta_render::{UiDrawList, UiSprite};
 use bta_world::{BlockPos, ItemStack, Sim, WorldType};
@@ -118,9 +121,23 @@ impl UiInput {
     }
 }
 
-/// Minecraft/BTA integer GUI scale (2..=4): 1280x720 -> 3, a `427x240` logical canvas.
+/// Java `ScaledResolution.getMaxScale`: `max(1, min(w / 320, h / 240))` (integer
+/// division in window pixels).
+pub fn max_gui_scale(w: f32, h: f32) -> u32 {
+    let (w, h) = (w.max(0.0) as u32, h.max(0.0) as u32);
+    (w / 320).min(h / 240).max(1)
+}
+
+/// Java `ScaledResolution.setScale(GameSettings.GUI_SCALE)`: `0` (Auto) uses the
+/// maximum, any explicit `n` is capped by it. 1280x720 -> 3 (a `427x240` canvas).
+pub fn scaled_resolution(w: f32, h: f32, setting: u32) -> u32 {
+    let max = max_gui_scale(w, h);
+    if setting == 0 { max } else { setting.min(max) }
+}
+
+/// Automatic GUI scale (`GUI_SCALE = 0`).
 pub fn gui_scale(w: f32, h: f32) -> f32 {
-    ((w / 320.0).min(h / 240.0).floor().max(0.0) as u32).clamp(2, 4) as f32
+    scaled_resolution(w, h, 0) as f32
 }
 
 fn inside(r: [f32; 4], p: [f32; 2]) -> bool {
@@ -161,10 +178,23 @@ impl<'a> Ui<'a> {
         drag: &'a mut Option<u32>,
         measure: &'a dyn Fn(&str) -> f32,
     ) -> Self {
+        Self::with_scale(list, w, h, 0, input, drag, measure)
+    }
+
+    /// [`Ui::new`] with Java's `GUI_SCALE` setting (`0` = Auto).
+    pub fn with_scale(
+        list: &'a mut UiDrawList,
+        w: f32,
+        h: f32,
+        scale_setting: u32,
+        input: &'a UiInput,
+        drag: &'a mut Option<u32>,
+        measure: &'a dyn Fn(&str) -> f32,
+    ) -> Self {
         if !input.down {
             *drag = None;
         }
-        let s = gui_scale(w, h);
+        let s = scaled_resolution(w, h, scale_setting) as f32;
         Self {
             list,
             w,
@@ -412,6 +442,21 @@ impl<'a> Ui<'a> {
         self.drag.is_some()
     }
 
+    /// Allocate the next positional widget id (sliders, drags).
+    pub fn next_widget_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    pub fn set_drag(&mut self, id: u32) {
+        *self.drag = Some(id);
+    }
+
+    pub fn is_dragging(&self, id: u32) -> bool {
+        *self.drag == Some(id)
+    }
+
     /// Minecraft text field (`#A0A0A0` frame, black body); returns true on edits.
     pub fn text_field(
         &mut self,
@@ -529,7 +574,16 @@ pub enum Screen {
     Guidebook,
     Achievements,
     SignEdit,
+    /// Opens the Options screen on its Controls page.
     Controls,
+    /// `ScreenStats` (General / Blocks / Items).
+    Stats,
+    /// `ScreenPhotoMode` (isometric orthographic camera).
+    PhotoMode,
+    /// `ScreenWorldSettings` opened from Create World.
+    WorldSettings,
+    /// `ScreenSleepSP`: in bed until the night skips.
+    Sleep,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -547,17 +601,26 @@ pub struct CreateForm {
     pub creative: bool,
     pub cheats: bool,
     pub focus: u8,
+    /// `Survival`, `Creative`, `Hardcore`, `Adventure`.
+    pub mode: u8,
+    /// Placeholder seed shown in the empty Seed field (used when it stays empty).
+    pub seed_hint: i64,
+    /// Game rules toggled on World Settings (`doDaylightCycle`, ...).
+    pub rules: [bool; 4],
 }
 
 impl Default for CreateForm {
     fn default() -> Self {
         Self {
-            name: "New World".into(),
+            name: String::new(),
             seed: String::new(),
             world_type: WorldType::OverworldDefault,
             creative: false,
-            cheats: true,
+            cheats: false,
             focus: 0,
+            mode: 0,
+            seed_hint: 0,
+            rules: [true, true, true, true],
         }
     }
 }
@@ -593,6 +656,14 @@ pub enum Action {
     /// Sign text confirmed in the editor.
     SignDone(BlockPos, [String; 4]),
     CloseScreen,
+    /// Open a directory in the desktop file manager.
+    OpenFolder(PathBuf),
+    /// `InputCommand::WakeUp` from the sleep screen.
+    WakeUp,
+    /// Photo Mode "Take Screenshot".
+    PhotoScreenshot,
+    /// Open a web page in the desktop browser.
+    OpenUrl(String),
 }
 
 pub struct GuiState {
@@ -619,6 +690,19 @@ pub struct GuiState {
     pub creative: containers::CreativeState,
     pub chat: screens::ChatState,
     pub guide: screens::GuideState,
+    pub options: options::OptionsState,
+    /// Hovered guidebook ribbon label (tooltip drawn last).
+    guide_tip: Option<String>,
+    pub stats: overlays::StatsState,
+    pub photo: photo::PhotoState,
+    /// `MusicToast`: `(title, artist, shown at)`.
+    pub music_toast: Option<(String, String, Instant)>,
+    /// Stack under the cursor in a container screen this frame (`R`/`U` lookups).
+    pub hover_item: Option<bta_world::ItemStack>,
+    /// `ScreenFlag` tool and colour.
+    pub flag: containers::FlagEditor,
+    /// Inventory overlay icon clicked this frame (toggles `config.overlays[i]`).
+    overlay_click: Option<usize>,
     pub ach_view: screens::AchievementView,
     pub achievements: achievements::Achievements,
     /// Player score shown on the pause screen (`PlayerLocal.getScore`).
@@ -631,8 +715,6 @@ pub struct GuiState {
     pub rebinding: Option<&'static str>,
     slot_drag: Option<(menu::Button, Vec<menu::SlotRef>)>,
     last_slot_click: Option<(menu::SlotRef, Instant)>,
-    /// Pending options commit (slider drag ended).
-    options_dirty: Option<bool>,
     title_since: Instant,
     epoch: Instant,
     backdrop_seed: usize,
@@ -668,6 +750,14 @@ impl Default for GuiState {
             creative: containers::CreativeState::default(),
             chat: screens::ChatState::default(),
             guide: screens::GuideState::default(),
+            options: options::OptionsState::default(),
+            guide_tip: None,
+            stats: overlays::StatsState::default(),
+            photo: photo::PhotoState::default(),
+            music_toast: None,
+            hover_item: None,
+            overlay_click: None,
+            flag: containers::FlagEditor::default(),
             ach_view: screens::AchievementView::default(),
             achievements: achievements::Achievements::default(),
             score: 0,
@@ -676,7 +766,6 @@ impl Default for GuiState {
             rebinding: None,
             slot_drag: None,
             last_slot_click: None,
-            options_dirty: None,
             title_since: Instant::now(),
             epoch: Instant::now(),
             backdrop_seed: seed,
@@ -692,8 +781,8 @@ pub struct GuiContext<'a> {
     pub config: &'a mut GameConfig,
     pub sim: Option<&'a Sim>,
     pub assets: &'a PreparedAssets,
-    /// Atlas layer of an item's 2D icon (`BtaRenderer::item_icon_layer`).
-    pub icon: &'a dyn Fn(u16) -> u16,
+    /// Atlas layer of a stack's 2D icon (`BtaRenderer::item_stack_icon_layer`).
+    pub icon: &'a dyn Fn(u16, i16) -> u16,
     /// Logical width of a string at scale 1 (`BtaRenderer::measure_text(t, 1.0)`).
     pub measure: &'a dyn Fn(&str) -> f32,
     pub info: &'a SystemInfo,
@@ -784,6 +873,15 @@ pub fn block_name(assets: &PreparedAssets, id: u16) -> String {
         )
 }
 
+/// `Lang.item_stack_name`: the subtype-aware display name of a stack (wool
+/// colours, log species...), falling back to the base item's translation.
+pub fn stack_name(assets: &PreparedAssets, id: u16, meta: i16) -> String {
+    match assets.lang.item_stack_name(&assets.registry, id, meta) {
+        Some(n) => n.to_string(),
+        None => item_name(assets, id),
+    }
+}
+
 pub fn item_name(assets: &PreparedAssets, id: u16) -> String {
     assets
         .registry
@@ -840,13 +938,21 @@ pub fn draw_item_icon(
                     [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]
                 });
             let s = ui.s;
-            ui.list
-                .iso_block_icon(top, south, east, tint, tint, x * s, y * s, size * s);
+            // Real model cuboids (slabs, stairs, fences, chests...); plain cubes
+            // fall back to the three-face icon.
+            let meta = stack.meta.clamp(0, 15) as u8;
+            if !ui
+                .list
+                .iso_block_model(assets, block, meta, tint, tint, x * s, y * s, size * s)
+            {
+                ui.list
+                    .iso_block_icon(top, south, east, tint, tint, x * s, y * s, size * s);
+            }
             return;
         }
     }
     let r = ui.px([x, y, size, size]);
-    ui.list.atlas_icon(r, (ctx.icon)(id));
+    ui.list.atlas_icon(r, (ctx.icon)(id, stack.meta));
 }
 
 /// Icon plus the shadowed stack count (bottom-right, like `renderItemOverlayIntoGUI`).
@@ -951,18 +1057,21 @@ fn draw_info_overlay(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
     let show_calendar = creative || has_item_containing(sim, ctx.assets, "tool_calendar");
     let mut lines: Vec<String> = Vec::with_capacity(5);
     let p = sim.player.position;
-    if show_compass {
+    let on = ctx.config.overlays;
+    if show_compass && on[0] {
         lines.push(format!(
             "x: {} y: {} z: {}",
             format_floor10(p.x),
             format_floor10(p.y),
             format_floor10(p.z),
         ));
+    }
+    if show_compass && on[1] {
         let dir = ["North", "East", "South", "West"]
             [((sim.player.yaw * 4.0 / 360.0 + 0.5).floor() as i32 + 2).rem_euclid(4) as usize];
         lines.push(dir.into());
     }
-    if show_clock {
+    if show_clock && on[2] {
         let t = sim.seasons.time;
         let ticks = t.rem_euclid(24000);
         let hours = (ticks / 1000 + 6) % 24;
@@ -970,7 +1079,7 @@ fn draw_info_overlay(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
         let day = t.div_euclid(24000);
         lines.push(format!("{hours}:{mins:02} Day {day}"));
     }
-    if show_calendar {
+    if show_calendar && on[3] {
         let season = match sim.seasons.season() {
             bta_world::seasons::Season::Spring => "Spring",
             bta_world::seasons::Season::Summer => "Summer",
@@ -978,6 +1087,8 @@ fn draw_info_overlay(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
             bta_world::seasons::Season::Winter => "Winter",
         };
         lines.push(season.into());
+    }
+    if show_calendar && on[4] {
         let bp = BlockPos {
             x: p.x.floor() as i32,
             y: p.y.floor() as i32,
@@ -1008,6 +1119,11 @@ pub fn hotbar_origin(lw: f32, lh: f32) -> [f32; 2] {
     [x, y]
 }
 
+/// `HudComponentHotbar`: the page strip index `((HotbarOffset + 27) % 36) / 9`.
+pub fn hotbar_selector_index(offset: u8) -> u8 {
+    ((offset % 36 + 27) % 36) / 9
+}
+
 /// BTA bubble counts `(full, popping)` for an air supply out of 300.
 pub fn air_bubbles(air: i32) -> (i32, i32) {
     let ceil_div = |a: i32| (a * 10 + 299).div_euclid(300);
@@ -1027,11 +1143,16 @@ fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, held_alpha: f32, show_f3: boo
         ui.list.crosshair_inverted(x * s, y * s, 15.0 * s);
     }
     // HudComponentHotbar.drawOrientedBackgrounds: hotbar at +5, the page strip
-    // `hotbar_selector<row>` (row 3 for the first hotbar page) and the selection.
+    // `hotbar_selector<n>` with `n = ((HotbarOffset + 27) % 36) / 9` (3 for the
+    // first page) and the selection.
     let [cx, hy] = hotbar_origin(lw, lh);
     let hx = cx + 5.0;
     ui.sprite(UiSprite::Hotbar, hx, hy, 182.0, 22.0, WHITE);
-    if let Some(strip) = sheets::pixel_sprite(ctx.assets, "gui/sprites/hud/hotbar_selector3.png") {
+    let strip = format!(
+        "gui/sprites/hud/hotbar_selector{}.png",
+        hotbar_selector_index(sim.inventory.hotbar_offset)
+    );
+    if let Some(strip) = sheets::pixel_sprite(ctx.assets, &strip) {
         ui.pixel_sprite(&strip, cx, hy, 1.0);
     }
     let sel = f32::from(sim.inventory.selected.min(8));
@@ -1043,7 +1164,7 @@ fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, held_alpha: f32, show_f3: boo
         24.0,
         WHITE,
     );
-    for (i, slot) in sim.inventory.slots.iter().take(9).enumerate() {
+    for (i, slot) in sim.inventory.hotbar().iter().enumerate() {
         if let Some(it) = *slot {
             draw_stack(ui, ctx, it, cx + 8.0 + i as f32 * 20.0, hy + 3.0);
         }
@@ -1067,6 +1188,21 @@ fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, held_alpha: f32, show_f3: boo
                 ui.sprite(UiSprite::HeartFull, x, y, 9.0, 9.0, WHITE);
             } else if n == p.health {
                 ui.sprite(UiSprite::HeartHalf, x, y, 9.0, 9.0, WHITE);
+            }
+            // Queued food healing: preview hearts up to `health + queued`.
+            let goal = (p.health + p.queued_healing()).min(20);
+            let queued = |hp: i32| hp > p.health && hp <= goal;
+            let name = match (queued(n), queued(n + 1)) {
+                (true, true) => Some("full"),
+                (false, true) => Some("half_right"),
+                (true, false) => Some("half"),
+                _ => None,
+            };
+            if let Some(name) = name {
+                let rel = format!("gui/sprites/hud/heart/survival/preview/{name}.png");
+                if let Some(spr) = sheets::pixel_sprite(ctx.assets, &rel) {
+                    ui.pixel_sprite(&spr, x, y, 1.0);
+                }
             }
         }
         if p.armor_points > 0 {
@@ -1099,7 +1235,7 @@ fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, held_alpha: f32, show_f3: boo
     if held_alpha > 0.0
         && let Some(it) = sim.inventory.held()
     {
-        let name = item_name(ctx.assets, it.id);
+        let name = stack_name(ctx.assets, it.id, it.meta);
         let y = lh - if survival { 59.0 } else { 45.0 };
         let a = (held_alpha.clamp(0.0, 1.0) * 255.0) as u8;
         ui.centered(lw / 2.0, y, &name, [255, 255, 255, a]);
@@ -1278,6 +1414,7 @@ impl GuiState {
                     | Screen::Chat
                     | Screen::Guidebook
                     | Screen::SignEdit
+                    | Screen::Sleep
             )
         })
     }
@@ -1291,6 +1428,11 @@ impl GuiState {
     }
 
     pub fn push(&mut self, s: Screen) {
+        if s == Screen::Controls {
+            self.options.page = options::Page::Controls;
+            self.options.scroll = 0.0;
+            return self.push(Screen::Options);
+        }
         self.scroll = 0.0;
         self.slot_drag = None;
         if s == Screen::Title {
@@ -1304,6 +1446,7 @@ impl GuiState {
         self.stack.pop();
         self.slot_drag = None;
         self.rebinding = None;
+        self.options.rebinding = None;
         self.drag = None;
     }
 
@@ -1357,6 +1500,7 @@ impl GuiState {
     ) -> Vec<Action> {
         list.clear();
         let mut actions = vec![];
+        self.hover_item = None;
         let screen = self.top().cloned();
         if !matches!(screen, Some(Screen::Title)) {
             // Outside the title screen the backdrop slot holds the GUI sheet atlas.
@@ -1366,13 +1510,16 @@ impl GuiState {
         let mut drag = self.drag;
         let measure = ctx.measure;
         {
-            let mut ui = Ui::new(list, w, h, input, &mut drag, measure);
+            let mut ui =
+                Ui::with_scale(list, w, h, ctx.config.gui_scale, input, &mut drag, measure);
             let covered = matches!(
                 screen,
                 Some(Screen::Loading(_) | Screen::Title | Screen::Worlds | Screen::Create)
-                    | Some(Screen::AssetPacks | Screen::ConfirmDelete(_))
+                    | Some(Screen::AssetPacks | Screen::ConfirmDelete(_) | Screen::WorldSettings)
+                    | Some(Screen::PhotoMode)
             );
-            let hud = ctx.sim.is_some() && !covered && !self.hud_hidden;
+            let hud =
+                ctx.sim.is_some() && !covered && !self.hud_hidden && ctx.config.immersive_mode == 0;
             if hud {
                 let held_alpha = if screen.is_none() { held_alpha } else { 0.0 };
                 draw_hud(&mut ui, ctx, held_alpha, self.show_f3 && screen.is_none());
@@ -1387,14 +1534,25 @@ impl GuiState {
                 Some(Screen::Worlds) => self.worlds(&mut ui, &mut actions),
                 Some(Screen::Create) => self.create(&mut ui, ctx, &mut actions),
                 Some(Screen::AssetPacks) => self.asset_packs(&mut ui, ctx, &mut actions),
-                Some(Screen::Options) => self.options(&mut ui, ctx, &mut actions),
+                Some(Screen::Options | Screen::Controls) => {
+                    self.options_screen(&mut ui, ctx, &mut actions)
+                }
+                Some(Screen::Stats) => self.stats_screen(&mut ui, ctx, &mut actions),
+                Some(Screen::PhotoMode) => self.photo_screen(&mut ui, ctx, &mut actions),
+                Some(Screen::WorldSettings) => self.world_settings(&mut ui, ctx),
+                Some(Screen::Sleep) => self.sleep_screen(&mut ui, &mut actions),
                 Some(Screen::Pause) => self.pause(&mut ui, ctx, &mut actions),
-                Some(Screen::Inventory) => self.container(&mut ui, ctx, &mut actions),
+                Some(Screen::Inventory) => {
+                    self.container(&mut ui, ctx, &mut actions);
+                    if let Some(k) = self.overlay_click.take() {
+                        ctx.config.overlays[k] = !ctx.config.overlays[k];
+                        actions.push(Action::ConfigChanged { rebuild: false });
+                    }
+                }
                 Some(Screen::Chat) => self.chat(&mut ui, ctx, &mut actions),
                 Some(Screen::Guidebook) => self.guidebook(&mut ui, ctx, &mut actions),
                 Some(Screen::Achievements) => self.achievements_screen(&mut ui, ctx, &mut actions),
                 Some(Screen::SignEdit) => self.sign_editor(&mut ui, &mut actions),
-                Some(Screen::Controls) => self.controls(&mut ui, ctx, &mut actions),
                 Some(Screen::Death) => self.death(&mut ui, &mut actions),
                 Some(Screen::ConfirmDelete(dir)) => {
                     self.confirm_delete(&mut ui, &dir, &mut actions)
@@ -1407,6 +1565,9 @@ impl GuiState {
             }
             if ctx.sim.is_some() && !covered {
                 self.draw_toast(&mut ui, ctx);
+            }
+            if self.top() != Some(&Screen::PhotoMode) {
+                self.draw_music_toast(&mut ui, ctx);
             }
             self.button_clicked |= ui.clicks > 0;
             if let Some((msg, at)) = &self.status {
@@ -1707,41 +1868,151 @@ impl GuiState {
         }
     }
 
-    /// `ScreenCreateWorld`.
+    /// `ScreenCreateWorld`: name and seed fields with random buttons, gamemode and
+    /// cheats toggles, World Settings, Create New World and Cancel (layout measured
+    /// on the live Java capture `create_world`).
     fn create(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>, out: &mut Vec<Action>) {
-        let (lw, lh) = (ui.lw, ui.lh);
+        let _ = ctx;
+        let lw = ui.lw;
         let cx = (lw / 2.0).floor();
         ui.dirt_background();
-        ui.centered(cx, 12.0, "Create New World", WHITE);
+        ui.centered(cx, 20.0, "Create New World", WHITE);
         let x = cx - 100.0;
         if ui.input.tab {
             self.form.focus = (self.form.focus + 1) % 2;
         }
-        ui.text(x, 28.0, "World Name", GRAY);
-        let r = [x, 39.0, 200.0, 20.0];
-        if ui.input.pressed && ui.hovered(r) {
-            self.form.focus = 0;
+        if self.form.seed_hint == 0 {
+            self.form.seed_hint = crate::cli::random_seed();
         }
-        let focus = self.form.focus;
-        ui.text_field(r, &mut self.form.name, focus == 0, 64);
-        let saved = ui.ellipsize(
-            &format!("Will be saved in: {}", self.form.name.trim()),
-            200.0,
-        );
-        ui.text(x, 63.0, &saved, GRAY);
-        ui.text(x, 78.0, "Seed for the World Generator", GRAY);
-        let r = [x, 89.0, 200.0, 20.0];
-        if ui.input.pressed && ui.hovered(r) {
-            self.form.focus = 1;
+        const HINT: Rgba = [0x60, 0x60, 0x60, 255];
+        for (i, (label, y)) in [("World Name", 60.0), ("Seed", 100.0)]
+            .into_iter()
+            .enumerate()
+        {
+            ui.text(x, y - 13.0, label, GRAY);
+            let r = [x, y, 176.0, 20.0];
+            if ui.input.pressed && ui.hovered(r) {
+                self.form.focus = i as u8;
+                ui.consumed = true;
+            }
+            let focus = self.form.focus == i as u8;
+            let (value, max) = if i == 0 {
+                (&mut self.form.name, 32)
+            } else {
+                (&mut self.form.seed, 32)
+            };
+            ui.text_field(r, value, focus, max);
+            if value.is_empty() && !focus {
+                let hint = if i == 0 {
+                    "New World".to_string()
+                } else {
+                    self.form.seed_hint.to_string()
+                };
+                ui.text(x + 4.0, y + 6.0, &hint, HINT);
+            }
+            // `button_random`: a fresh name or seed.
+            let rb = [x + 180.0, y, 20.0, 20.0];
+            if self.icon_button(ui, ctx, rb, "gui/sprites/misc/button_random") {
+                if i == 0 {
+                    const NAMES: [&str; 8] = [
+                        "Adventure Land",
+                        "Better World",
+                        "Sunny Meadows",
+                        "Pine Ridge",
+                        "Outback",
+                        "Retro Valley",
+                        "Birch Shore",
+                        "Frozen Peaks",
+                    ];
+                    let k =
+                        (crate::cli::random_seed().unsigned_abs() % NAMES.len() as u64) as usize;
+                    self.form.name = NAMES[k].to_string();
+                } else {
+                    self.form.seed = crate::cli::random_seed().to_string();
+                }
+            }
         }
-        ui.text_field(r, &mut self.form.seed, focus == 1, 32);
-        ui.text(x, 113.0, "Leave blank for a random seed", GRAY);
+        const MODES: [&str; 4] = ["Survival", "Creative", "Hardcore", "Adventure"];
+        let mode = MODES[usize::from(self.form.mode.min(3))];
+        if ui.button([x, 124.0, 98.0, 20.0], &format!("Mode: {mode}"), true) {
+            self.form.mode = (self.form.mode + 1) % 4;
+            self.form.creative = self.form.mode == 1;
+            if self.form.mode == 1 {
+                self.form.cheats = true;
+            }
+        }
+        let cheats = if self.form.cheats { "ON" } else { "OFF" };
+        if ui.button(
+            [x + 102.0, 124.0, 98.0, 20.0],
+            &format!("Cheats: {cheats}"),
+            self.form.mode != 2,
+        ) {
+            self.form.cheats = !self.form.cheats;
+        }
+        if ui.button([x, 148.0, 200.0, 20.0], "World Settings", true) {
+            self.push(Screen::WorldSettings);
+        }
+        if ui.button([x, 176.0, 200.0, 20.0], "Create New World", true) || ui.input.enter {
+            let seed = parse_seed(&self.form.seed).unwrap_or(self.form.seed_hint);
+            let name = if self.form.name.trim().is_empty() {
+                "New World".to_string()
+            } else {
+                self.form.name.trim().to_string()
+            };
+            out.push(Action::CreateWorld {
+                name,
+                seed,
+                world_type: self.form.world_type,
+                creative: self.form.mode == 1,
+                cheats: self.form.cheats,
+            });
+            self.form.seed_hint = 0;
+        }
+        if ui.button([x, 200.0, 200.0, 20.0], "Cancel", true) {
+            self.pop();
+        }
+    }
+
+    /// A `20x20` sprite button (`<base>.png` / `<base>_highlighted.png`), with a
+    /// stone fallback when the sprite is missing.
+    pub(crate) fn icon_button(
+        &mut self,
+        ui: &mut Ui<'_>,
+        ctx: &GuiContext<'_>,
+        r: [f32; 4],
+        base: &str,
+    ) -> bool {
+        let hover = ui.hovered(r);
+        let tex = if hover {
+            format!("{base}_highlighted.png")
+        } else {
+            format!("{base}.png")
+        };
+        match sheets::pixel_sprite(ctx.assets, &tex) {
+            Some(sprite) => ui.pixel_sprite(&sprite, r[0], r[1], 1.0),
+            None => {
+                ui.button(r, "?", true);
+                return false;
+            }
+        }
+        let hit = ui.clicked(r);
+        ui.clicks += u32::from(hit);
+        hit
+    }
+
+    /// `ScreenWorldSettings`: world type and game rules for the pending world.
+    fn world_settings(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>) {
+        let (lw, lh) = (ui.lw, ui.lh);
+        let cx = (lw / 2.0).floor();
+        ui.dirt_background();
+        ui.centered(cx, 20.0, "World Settings", WHITE);
+        let x = cx - 100.0;
+        let types = creatable_world_types();
         let label = format!(
             "World Type: {}",
             world_type_name(ctx.assets, self.form.world_type)
         );
-        let types = creatable_world_types();
-        let wt = [x, 126.0, 200.0, 20.0];
+        let wt = [x, 48.0, 200.0, 20.0];
         if ui.button(wt, &label, true) {
             let i = types
                 .iter()
@@ -1756,47 +2027,37 @@ impl GuiState {
                 .map_or(0, |i| (i + types.len() - 1) % types.len());
             self.form.world_type = types[i];
         }
-        let mode = if self.form.creative {
-            "Creative"
-        } else {
-            "Survival"
-        };
-        if ui.button([x, 150.0, 98.0, 20.0], &format!("Mode: {mode}"), true) {
-            self.form.creative = !self.form.creative;
+        ui.text(x, 80.0, "Game Rules", GRAY);
+        const RULES: [&str; 4] = [
+            "Daylight Cycle",
+            "Mob Spawning",
+            "Keep Inventory Off",
+            "Fire Spread",
+        ];
+        for (i, rule) in RULES.iter().enumerate() {
+            let on = self.form.rules[i];
+            let r = [
+                x + (i % 2) as f32 * 102.0,
+                92.0 + (i / 2) as f32 * 24.0,
+                98.0,
+                20.0,
+            ];
+            if ui.button(
+                r,
+                &format!("{rule}: {}", if on { "ON" } else { "OFF" }),
+                true,
+            ) {
+                self.form.rules[i] = !on;
+            }
         }
-        let cheats = if self.form.cheats { "ON" } else { "OFF" };
-        if ui.button(
-            [x + 102.0, 150.0, 98.0, 20.0],
-            &format!("Cheats: {cheats}"),
-            true,
-        ) {
-            self.form.cheats = !self.form.cheats;
-        }
-        let type_tip = ui
+        let tip = ui
             .hovered(wt)
             .then(|| world_type_description(ctx.assets, self.form.world_type))
             .flatten();
-        let name_ok = crate::config::validate_world_dir_name(self.form.name.trim()).is_ok();
-        let by = (lh - 28.0).max(178.0);
-        if ui.button([cx - 155.0, by, 150.0, 20.0], "Create New World", name_ok)
-            || ui.input.enter && name_ok
-        {
-            let seed = parse_seed(&self.form.seed).unwrap_or_else(crate::cli::random_seed);
-            out.push(Action::CreateWorld {
-                name: self.form.name.trim().to_string(),
-                seed,
-                world_type: self.form.world_type,
-                creative: self.form.creative,
-                cheats: self.form.cheats,
-            });
-        }
-        if ui.button([cx + 5.0, by, 150.0, 20.0], "Cancel", true) {
+        if ui.button([x, lh - 28.0, 200.0, 20.0], "Done", true) {
             self.pop();
         }
-        if !name_ok {
-            ui.centered(cx, by - 12.0, "Invalid world name", RED);
-        }
-        if let Some(t) = type_tip {
+        if let Some(t) = tip {
             ui.tooltip(&t);
         }
     }
@@ -1868,122 +2129,6 @@ impl GuiState {
         }
     }
 
-    /// `ScreenOptions`: two columns of 150-wide controls from `h/6`, Done below.
-    fn options(&mut self, ui: &mut Ui<'_>, ctx: &mut GuiContext<'_>, out: &mut Vec<Action>) {
-        let (lw, lh) = (ui.lw, ui.lh);
-        let cx = (lw / 2.0).floor();
-        if ctx.sim.is_some() {
-            ui.world_scrim();
-        } else {
-            ui.dirt_background();
-        }
-        ui.centered(cx, 20.0, "Options", WHITE);
-        let c = &mut *ctx.config;
-        let y0 = (lh / 6.0).floor().min(36.0);
-        let pos = |i: usize| {
-            [
-                cx - 155.0 + (i % 2) as f32 * 160.0,
-                y0 + 22.0 * (i / 2) as f32,
-                150.0,
-                20.0,
-            ]
-        };
-        let (lo, hi) = (
-            *OPTIONS_RENDER_DISTANCE.start() as f32,
-            *OPTIONS_RENDER_DISTANCE.end() as f32,
-        );
-        // Sliders: values update live; the change is committed when the drag ends.
-        let mut committed = None;
-        let rd = (c.render_distance as f32 - lo) / (hi - lo);
-        if let Some(v) = ui.slider(
-            pos(0),
-            &format!("Render Distance: {} chunks", c.render_distance),
-            rd.clamp(0.0, 1.0),
-        ) {
-            let new = (lo + v * (hi - lo)).round() as u32;
-            if new != c.render_distance {
-                c.render_distance = new;
-                self.options_dirty = Some(true);
-            }
-        }
-        let fov_label = if (c.fov - 70.0).abs() < 0.5 {
-            "FOV: Normal".to_string()
-        } else if c.fov >= 109.5 {
-            "FOV: Quake Pro".to_string()
-        } else {
-            format!("FOV: {:.0}", c.fov)
-        };
-        if let Some(v) = ui.slider(pos(1), &fov_label, (c.fov - 30.0) / 80.0) {
-            c.fov = (30.0 + v * 80.0).round();
-            self.options_dirty.get_or_insert(false);
-        }
-        let pct = |label: &str, v: f32| {
-            if v <= 0.0 {
-                format!("{label}: OFF")
-            } else {
-                format!("{label}: {:.0}%", v * 100.0)
-            }
-        };
-        let sliders: [(String, &mut f32); 3] = [
-            (pct("Master Volume", c.master_volume), &mut c.master_volume),
-            (pct("Music", c.music_volume), &mut c.music_volume),
-            (pct("Sound", c.sfx_volume), &mut c.sfx_volume),
-        ];
-        for (i, (label, value)) in sliders.into_iter().enumerate() {
-            if let Some(v) = ui.slider(pos(2 + i), &label, *value) {
-                *value = (v * 100.0).round() / 100.0;
-                self.options_dirty.get_or_insert(false);
-            }
-        }
-        let bright = match c.brightness {
-            b if b <= 0.0 => "Brightness: Moody".to_string(),
-            b if b >= 1.0 => "Brightness: Bright".to_string(),
-            b => format!("Brightness: +{:.0}%", b * 100.0),
-        };
-        if let Some(v) = ui.slider(pos(5), &bright, c.brightness) {
-            c.brightness = (v * 100.0).round() / 100.0;
-            self.options_dirty.get_or_insert(false);
-        }
-        if let Some(v) = ui.slider(
-            pos(6),
-            &format!("Sensitivity: {:.0}%", c.mouse_sensitivity / 0.3 * 100.0),
-            c.mouse_sensitivity / 0.6,
-        ) {
-            c.mouse_sensitivity = (v * 0.6).max(0.005);
-            self.options_dirty.get_or_insert(false);
-        }
-        let on = |b: bool| if b { "ON" } else { "OFF" };
-        let toggles: [(&str, &mut bool, bool); 6] = [
-            ("Smooth Lighting", &mut c.smooth_lighting, true),
-            ("Vignette", &mut c.vignette, false),
-            ("Colorized Lightmap", &mut c.colorized_lightmap, false),
-            ("VSync", &mut c.vsync, false),
-            ("Greedy Meshing", &mut c.greedy_meshing, true),
-            ("GPU Culling", &mut c.gpu_culling, false),
-        ];
-        for (i, (label, value, rebuild)) in toggles.into_iter().enumerate() {
-            if ui.button(pos(7 + i), &format!("{label}: {}", on(*value)), true) {
-                *value = !*value;
-                committed = Some(committed.unwrap_or(false) | rebuild);
-            }
-        }
-        if ui.button(pos(13), "Controls...", true) {
-            self.push(Screen::Controls);
-        }
-        if !ui.dragging()
-            && let Some(rebuild) = self.options_dirty.take()
-        {
-            committed = Some(committed.unwrap_or(false) | rebuild);
-        }
-        if let Some(rebuild) = committed {
-            out.push(Action::ConfigChanged { rebuild });
-        }
-        let by = (y0 + 22.0 * 7.0 + 6.0).min(lh - 24.0);
-        if ui.button([cx - 100.0, by, 200.0, 20.0], "Done", true) {
-            self.pop();
-        }
-    }
-
     /// `ScreenPause` over the live world: title, yellow score, the BTA 8.0.1 button
     /// grid (`y0 = -16` offsets from `height / 4`) and the bug-report button.
     fn pause(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>, out: &mut Vec<Action>) {
@@ -2001,15 +2146,14 @@ impl GuiState {
             self.push(Screen::Achievements);
         }
         if ui.button([cx + 2.0, q + 48.0, 98.0, 20.0], "Statistics", true) {
-            self.push(Screen::Achievements);
+            self.stats = overlays::StatsState::default();
+            self.push(Screen::Stats);
         }
         if ui.button([cx - 100.0, q + 96.0, 98.0, 20.0], "Options...", true) {
-            self.push(Screen::Options);
+            self.open_options(options::Page::General);
         }
         if ui.button([cx + 2.0, q + 96.0, 98.0, 20.0], "Photo Mode...", true) {
-            // No photo-mode camera yet: the closest view is the HUD-less world.
-            self.hud_hidden = true;
-            out.push(Action::Resume);
+            self.open_photo_mode();
         }
         if ui.button(
             [cx - 100.0, q + 120.0, 200.0, 20.0],
@@ -2030,6 +2174,7 @@ impl GuiState {
                 ui.pixel_sprite(&sprite, support[0], support[1], 1.0);
                 if ui.clicked(support) {
                     ui.clicks += 1;
+                    out.push(Action::OpenUrl(BUG_TRACKER.into()));
                 }
             }
             None => {
@@ -2038,7 +2183,8 @@ impl GuiState {
         }
     }
 
-    /// `ScreenGameOver`: red gradient, "You died!" and respawn/title buttons.
+    /// `ScreenGameOver`: red gradient, "Game Over!", the yellow score, Respawn and
+    /// Title Screen.
     fn death(&mut self, ui: &mut Ui<'_>, out: &mut Vec<Action>) {
         let (lw, lh) = (ui.lw, ui.lh);
         let cx = (lw / 2.0).floor();
@@ -2047,16 +2193,31 @@ impl GuiState {
             [0x50, 0, 0, 0x60],
             [0x80, 0x30, 0x30, 0xA0],
         );
-        ui.text_zoom(cx, 30.0, "You died!", 2.0, WHITE);
+        ui.text_zoom(cx, 30.0, "Game Over!", 2.0, WHITE);
+        let score = format!("Score: \u{a7}e{}", self.score);
+        ui.centered(cx, 100.0, &score, WHITE);
         let q = (lh / 4.0).floor();
         if ui.button([cx - 100.0, q + 72.0, 200.0, 20.0], "Respawn", true) {
             out.push(Action::Respawn);
         }
-        if ui.button([cx - 100.0, q + 96.0, 200.0, 20.0], "Title menu", true) {
+        if ui.button([cx - 100.0, q + 96.0, 200.0, 20.0], "Title Screen", true) {
             out.push(Action::SaveQuit);
         }
     }
+
+    /// `ScreenSleepSP`: the darkened in-bed view with a Leave Bed button.
+    fn sleep_screen(&mut self, ui: &mut Ui<'_>, out: &mut Vec<Action>) {
+        let (lw, lh) = (ui.lw, ui.lh);
+        let cx = (lw / 2.0).floor();
+        ui.fill([0.0, 0.0, lw, lh], [0, 0, 0, 0x60]);
+        if ui.button([cx - 100.0, lh - 40.0, 200.0, 20.0], "Leave Bed", true) {
+            out.push(Action::WakeUp);
+        }
+    }
 }
+
+/// `ScreenPause` button 10 (`button_support`): the BTA issue tracker.
+pub const BUG_TRACKER: &str = "https://github.com/Better-than-Adventure/bta-issue-tracker/issues";
 
 #[cfg(test)]
 mod tests {
@@ -2077,8 +2238,15 @@ mod tests {
         assert_eq!(gui_scale(1920.0, 1080.0), 4.0);
         assert_eq!(gui_scale(854.0, 480.0), 2.0);
         assert_eq!(gui_scale(640.0, 480.0), 2.0);
-        assert_eq!(gui_scale(320.0, 240.0), 2.0);
-        assert_eq!(gui_scale(3840.0, 2160.0), 4.0);
+        // Java ScaledResolution: max(1, min(w / 320, h / 240)), no upper cap.
+        assert_eq!(gui_scale(320.0, 240.0), 1.0);
+        assert_eq!(gui_scale(3840.0, 2160.0), 9.0);
+        assert_eq!(scaled_resolution(1280.0, 720.0, 2), 2);
+        assert_eq!(scaled_resolution(1280.0, 720.0, 5), 3);
+        assert_eq!(scaled_resolution(1280.0, 720.0, 0), 3);
+        assert_eq!(hotbar_selector_index(0), 3);
+        assert_eq!(hotbar_selector_index(9), 0);
+        assert_eq!(hotbar_selector_index(27), 2);
         let mut list = UiDrawList::new();
         let mut drag = None;
         let input = UiInput::default();

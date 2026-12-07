@@ -9,6 +9,9 @@ use wgpu::*;
 pub(crate) struct AtlasGpu {
     pub atlas: TextureView,
     pub item_layers: BTreeMap<u16, u16>,
+    /// Creative-catalog stacks whose icon depends on the metadata (dye colours,
+    /// coloured items...): `(id, meta) -> layer`.
+    pub stack_layers: BTreeMap<(u16, i16), u16>,
     pub cmask: TextureView,
     pub emiss: TextureView,
     pub layer_flags: Buffer,
@@ -339,6 +342,14 @@ impl AtlasGpu {
             .items
             .iter()
             .filter_map(|item| item.icon_texture.as_deref())
+            .chain(
+                assets
+                    .registry
+                    .creative_catalog
+                    .iter()
+                    .flatten()
+                    .filter_map(|c| c.icon_texture.as_deref()),
+            )
             .filter_map(|id| id.strip_prefix("minecraft:item/"))
             .collect::<Vec<_>>();
         names.sort_unstable();
@@ -397,6 +408,20 @@ impl AtlasGpu {
                     .and_then(|n| icon_layers.get(n).copied())
                     .unwrap_or_else(|| a.layer(icon));
                 (i.id, layer)
+            })
+            .collect::<BTreeMap<u16, u16>>();
+        let stack_layers = assets
+            .registry
+            .creative_catalog
+            .iter()
+            .flatten()
+            .filter_map(|c| {
+                let icon = c.icon_texture.as_deref()?;
+                let layer = icon
+                    .strip_prefix("minecraft:item/")
+                    .and_then(|n| icon_layers.get(n).copied())
+                    .unwrap_or_else(|| a.layer(icon));
+                (item_layers.get(&c.id) != Some(&layer)).then_some(((c.id, c.meta), layer))
             })
             .collect();
         let usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
@@ -576,6 +601,7 @@ impl AtlasGpu {
             layer_flags,
             icon_pixels,
             item_layers,
+            stack_layers,
             light,
             font,
             sprites,

@@ -91,7 +91,7 @@ fn wolf_tail(d: &Compound, health: i32) -> f32 {
 
 /// The renderer appearance of one simulated entity, or `None` when `FrameDetails`
 /// already draws it (or BTA draws nothing for it).
-pub fn appearance(e: &WorldEntity, time: f32) -> Option<ExtraEntity> {
+pub fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option<ExtraEntity> {
     let d = &e.data;
     let id = e.pose.id as f32;
     Some(match e.pose.kind {
@@ -146,9 +146,20 @@ pub fn appearance(e: &WorldEntity, time: f32) -> Option<ExtraEntity> {
                     _ => [0.6, 1.0, 0.3],
                 },
             },
-            MobSpecies::Butterfly => return None,
+            // MobButterfly: wings flap ~1.3 times a second with a per-entity phase.
+            MobSpecies::Butterfly => ExtraEntity::Butterfly {
+                color: match int(d, "Variant").or_else(|| int(d, "Color")).unwrap_or(0) {
+                    1 => [0.35, 0.55, 1.0],
+                    2 => [1.0, 0.85, 0.25],
+                    3 => [1.0, 0.45, 0.75],
+                    4 => [0.95, 0.95, 0.95],
+                    _ => [1.0, 0.55, 0.15],
+                },
+                wing_phase: time * 0.4 + id,
+            },
         },
-        WorldEntityKind::Dropped(_) | WorldEntityKind::FishingBobber => return None,
+        WorldEntityKind::Dropped(_) => return None,
+        WorldEntityKind::FishingBobber => ExtraEntity::FishingBobber { owner_eye },
         WorldEntityKind::PrimedTnt => ExtraEntity::PrimedTnt {
             fuse: f32::from(e.fuse.unwrap_or(80).max(0)),
         },
@@ -201,9 +212,8 @@ pub fn appearance(e: &WorldEntity, time: f32) -> Option<ExtraEntity> {
             item: PEBBLE,
             scale: 1.0,
         },
-        WorldEntityKind::Cannonball => ExtraEntity::Projectile {
-            item: CANNONBALL,
-            scale: 1.0,
+        WorldEntityKind::Cannonball => ExtraEntity::Cannonball {
+            bouncy: d.get("BtaRustBounceFuse").is_some(),
         },
     })
 }
@@ -214,7 +224,7 @@ pub fn render_states(sim: &Sim, partial: f32) -> Vec<EntityRenderState<ExtraEnti
     let time = sim.ticks as f32 + partial;
     sim.extended_entities()
         .filter_map(|e| {
-            let kind = appearance(&e, time)?;
+            let kind = appearance(&e, time, sim.player.eye())?;
             let p = &e.pose;
             // `lastTickPos + (pos - lastTickPos) * partial` with lastTickPos ≈ pos - motion.
             let position = match kind {

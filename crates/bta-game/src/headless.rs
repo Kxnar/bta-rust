@@ -34,11 +34,28 @@ struct Hud<'a> {
     screen: Option<app::StartScreen>,
     /// Saved player fields (pause-screen score, inventory hotbar page).
     saved: app::SavedPlayerInfo,
+    /// Settings shown on Options pages and used for the GUI scale.
+    config: &'a GameConfig,
+}
+
+/// The settings a headless capture runs with (the `BtaVisualOracle` defaults:
+/// view bobbing off, brightness/gamma/GUI scale from the command line).
+fn capture_config(opts: &PlayOptions) -> GameConfig {
+    GameConfig {
+        fov: opts.fov,
+        brightness: opts.brightness,
+        gamma: opts.gamma,
+        gui_scale: opts.gui_scale,
+        colorblind: opts.colorblind,
+        view_bobbing: false,
+        render_distance: opts.render_distance,
+        ..GameConfig::default()
+    }
 }
 
 /// The GUI stack and container menu for a headless `--screen`.
 fn open_screen(gui: &mut GuiState, screen: app::StartScreen) {
-    use crate::gui::{Screen, menu::MenuKind};
+    use crate::gui::{Screen, menu::MenuKind, options::Page};
     match screen {
         app::StartScreen::Pause => gui.stack = vec![Screen::Pause],
         app::StartScreen::Inventory => {
@@ -49,6 +66,16 @@ fn open_screen(gui: &mut GuiState, screen: app::StartScreen) {
             gui.menu.kind = MenuKind::Creative;
             gui.stack = vec![Screen::Inventory];
         }
+        app::StartScreen::OptionsGeneral => gui.open_options(Page::General),
+        app::StartScreen::OptionsVideo => gui.open_options(Page::Video),
+        app::StartScreen::OptionsControls => gui.open_options(Page::Controls),
+        app::StartScreen::Guidebook => gui.open_guidebook_cover(),
+        app::StartScreen::PhotoMode => gui.open_photo_mode(),
+        app::StartScreen::CreateWorld => {
+            gui.form.seed_hint = 1_694_224_006_195_277_731;
+            gui.stack = vec![Screen::Create];
+        }
+        app::StartScreen::Stats => gui.stack = vec![Screen::Stats],
     }
 }
 
@@ -58,7 +85,7 @@ fn hud_list(
     assets: &PreparedAssets,
     sim: &Sim,
     hud: Hud<'_>,
-) -> UiDrawList {
+) -> (UiDrawList, Option<usize>) {
     let (w, h) = renderer.gpu.dimensions();
     let mut list = UiDrawList::new();
     let mut gui = GuiState::default();
@@ -68,12 +95,13 @@ fn hud_list(
     if let Some(screen) = hud.screen {
         open_screen(&mut gui, screen);
     }
-    let mut config = GameConfig::default();
-    let icon = |id| renderer.item_icon_layer(id);
+    let mut config = hud.config.clone();
+    let icon = |id, meta| renderer.item_stack_icon_layer(id, meta);
     let measure = |t: &str| renderer.measure_text(t, 1.0);
+    let covered = hud.screen.is_some_and(app::StartScreen::covers_world);
     let mut ctx = GuiContext {
         config: &mut config,
-        sim: Some(sim),
+        sim: (!covered).then_some(sim),
         assets,
         icon: &icon,
         measure: &measure,
@@ -88,7 +116,7 @@ fn hud_list(
         ..UiInput::default()
     };
     gui.draw(&mut list, w as f32, h as f32, &input, &mut ctx);
-    list
+    (list, gui.backdrop)
 }
 
 fn debug_info(stats: Option<&FrameStats>, frames: &[f64], sim: &Sim, rd: u32) -> DebugInfo {
@@ -124,6 +152,7 @@ fn render_view(
     render_distance: u32,
     show_hand: bool,
     hud: Option<Hud<'_>>,
+    display: (f32, f32),
 ) -> Result<FrameStats> {
     if hud.is_some() {
         // HudIngame.renderVignette runs once per rendered HUD frame.
@@ -139,8 +168,27 @@ fn render_view(
             tick_animations: false,
         },
     );
-    let view = crate::camera::camera_view(&sim.world, app::View::of_player(sim), fx.camera);
-    let show_hand = show_hand && !fx.camera.is_third_person();
+    let mut extra = extra;
+    let photo = hud.and_then(|h| h.screen) == Some(app::StartScreen::PhotoMode);
+    if let Some(h) = hud {
+        app::apply_display_settings(
+            &mut extra,
+            h.config.brightness,
+            h.config.gamma,
+            h.config.colorblind,
+        );
+    } else {
+        app::apply_display_settings(&mut extra, display.0, display.1, 0);
+    }
+    let mut view = crate::camera::camera_view(&sim.world, app::View::of_player(sim), fx.camera);
+    let mut show_hand = show_hand && !fx.camera.is_third_person();
+    if photo {
+        let p = crate::gui::photo::PhotoState::default();
+        view = app::photo_view(sim, &p);
+        extra.photo_ortho = Some(p.ortho());
+        extra.third_person_player = extra.preview_player.clone();
+        show_hand = false;
+    }
     let input = app::frame_input(
         sim,
         view,
@@ -152,7 +200,16 @@ fn render_view(
     let details = app::frame_details_for(sim, render_distance, 0.0, show_hand, &extra);
     renderer.set_extra_state(extra);
     let ui = match hud {
-        Some(hud) => hud_list(renderer, assets, sim, hud),
+        Some(hud) => {
+            let (list, backdrop) = hud_list(renderer, assets, sim, hud);
+            // Container sheets live in the backdrop slot (see `gui::sheets`).
+            if let Some(i) = backdrop
+                && let Err(e) = renderer.set_title_backdrop(i)
+            {
+                tracing::warn!("GUI sheet atlas {i}: {e:#}");
+            }
+            list
+        }
         None => UiDrawList::new(),
     };
     renderer.render_frame_with_details(&input, &details, &ui)
@@ -305,6 +362,7 @@ pub fn run_headless(
     let mut fx = ClientEffects::new(&sim);
     let draw_hud = opts.hud || opts.screen.is_some();
     let saved = app::saved_player_info(&save_root);
+    let config = capture_config(opts);
     if draw_hud {
         // BtaVisualOracle renders its settle frames (HudIngame converging the
         // vignette) before the capture; match the same total frame count.
@@ -321,6 +379,7 @@ pub fn run_headless(
             f3: opts.f3,
             screen: opts.screen,
             saved,
+            config: &config,
         });
         let stats = render_view(
             &mut renderer,
@@ -331,6 +390,7 @@ pub fn run_headless(
             opts.render_distance,
             draw_hud,
             hud,
+            (opts.brightness, opts.gamma),
         )?;
         if i >= warmup {
             times.push(stats.frame_time_ms);
@@ -460,6 +520,7 @@ pub fn run_rendered_scenario(
         let mut stats = None;
         let mut fx = ClientEffects::new(sim);
         fx.settle_vignette(sim, effects::ORACLE_CAPTURE_FRAMES - 3);
+        let config = capture_config(opts);
         for _ in 0..3 {
             let debug = debug_info(stats.as_ref(), &frame_times, sim, radius);
             let hud = opts.hud.then_some(Hud {
@@ -468,6 +529,7 @@ pub fn run_rendered_scenario(
                 f3: opts.f3,
                 screen: None,
                 saved: app::SavedPlayerInfo::default(),
+                config: &config,
             });
             stats = Some(render_view(
                 &mut renderer,
@@ -478,6 +540,7 @@ pub fn run_rendered_scenario(
                 radius,
                 true,
                 hud,
+                (opts.brightness, opts.gamma),
             )?);
             frame_times.push(stats.as_ref().unwrap().frame_time_ms);
         }
@@ -691,6 +754,7 @@ pub fn render_bench(opts: &RenderBenchOptions) -> Result<RenderBenchReport> {
             opts.render_distance,
             false,
             None,
+            (0.5, 0.5),
         )?;
         loop_ms.push(ms_since(t));
         frame_ms.push(stats.frame_time_ms);
@@ -959,6 +1023,12 @@ mod gallery {
             g.chat_line("§eAvailable commands:");
             g.chat.input = "/time set no".into();
         }
+        fn cover_prep(g: &mut GuiState) {
+            g.guide.cover = true;
+        }
+        fn pages_prep(g: &mut GuiState) {
+            g.guide.cover = false;
+        }
         fn sign_prep(g: &mut GuiState) {
             g.sign = Some(SignEdit {
                 pos: BlockPos { x: 0, y: 64, z: 0 },
@@ -1089,13 +1159,16 @@ mod gallery {
                     survival,
                 )
             },
-            shot(
-                "guidebook",
-                vec![Screen::Guidebook],
-                [cx - 120.0, 50.0],
-                true,
-                survival,
-            ),
+            Shot {
+                prep: pages_prep,
+                ..shot(
+                    "guidebook",
+                    vec![Screen::Guidebook],
+                    [cx - 120.0, 50.0],
+                    true,
+                    survival,
+                )
+            },
             shot(
                 "achievements",
                 vec![Screen::Achievements],
@@ -1119,6 +1192,69 @@ mod gallery {
                 creative_arm,
             ),
             shot("death", vec![Screen::Death], [cx, q + 82.0], true, dead),
+            shot(
+                "stats",
+                vec![Screen::Pause, Screen::Stats],
+                [cx, 60.0],
+                true,
+                survival,
+            ),
+            shot(
+                "photo_mode",
+                vec![Screen::PhotoMode],
+                [cx, lh - 10.0],
+                true,
+                none,
+            ),
+            shot(
+                "world_settings",
+                vec![
+                    Screen::Title,
+                    Screen::Worlds,
+                    Screen::Create,
+                    Screen::WorldSettings,
+                ],
+                [cx, 60.0],
+                false,
+                none,
+            ),
+            shot(
+                "sleep",
+                vec![Screen::Sleep],
+                [cx, lh - 30.0],
+                true,
+                survival,
+            ),
+            Shot {
+                prep: cover_prep,
+                ..shot(
+                    "guidebook_cover",
+                    vec![Screen::Guidebook],
+                    [cx - 100.0, 60.0],
+                    true,
+                    survival,
+                )
+            },
+            Shot {
+                menu: MenuKind::Tile(machine_pos(3), crate::gui::menu::TileUi::Activator),
+                ..shot(
+                    "activator",
+                    vec![Screen::Inventory],
+                    [gx, gy],
+                    true,
+                    survival,
+                )
+            },
+            Shot {
+                menu: MenuKind::Tile(machine_pos(4), crate::gui::menu::TileUi::Flag),
+                ..shot(
+                    "flag_editor",
+                    vec![Screen::Inventory],
+                    [gx + 60.0, gy + 30.0],
+                    true,
+                    survival,
+                )
+            },
             shot("hud_survival", vec![], [0.0, 0.0], true, survival),
             shot("hud_creative_arm", vec![], [0.0, 0.0], true, creative_arm),
             shot("hud_grass_hand", vec![], [0.0, 0.0], true, grass_in_hand),
@@ -1149,6 +1285,33 @@ mod gallery {
         disp.slots[4] = item("ammo_arrow").map(|id| ItemStack::new(id, 64));
         sim.world.set_block(machine_pos(2), tiles::DISPENSER, 0);
         tiles::put_machine(&mut sim, machine_pos(2), &disp);
+        sim.world.set_block(machine_pos(3), 561, 0);
+        let mut act = [None; 9];
+        act[2] = item("ammo_arrow").map(|id| ItemStack::new(id, 16));
+        sim.world.set_container(
+            machine_pos(3),
+            bta_world::containers::Container::Activator {
+                slots: act,
+                stack_selector: 2,
+            },
+        );
+        sim.world.set_block(machine_pos(4), tiles::FLAG, 0);
+        let dye = item("item/dye");
+        let pixels =
+            std::array::from_fn(|i| ((i % 24) / 8 + 1) as u8 * u8::from((i / 24) % 4 != 0));
+        sim.world.set_container(
+            machine_pos(4),
+            bta_world::containers::Container::Flag {
+                pixels,
+                colors: [1i16, 11, 4].map(|m| {
+                    dye.map(|id| ItemStack {
+                        id,
+                        count: 1,
+                        meta: m,
+                    })
+                }),
+            },
+        );
         let fx = crate::effects::ClientEffects::new(&sim);
         let mut out = vec![];
         for s in shots {
@@ -1173,7 +1336,7 @@ mod gallery {
             gui.refresh_worlds(sample_worlds(), vec![]);
             gui.selected_world = Some(0);
             let mut cfg = GameConfig::default();
-            let icon = |id| r.item_icon_layer(id);
+            let icon = |id, meta| r.item_stack_icon_layer(id, meta);
             let measure = |t: &str| r.measure_text(t, 1.0);
             let input = UiInput {
                 mouse: [s.mouse[0] * scale + 1.0, s.mouse[1] * scale + 1.0],

@@ -342,6 +342,15 @@ impl BtaRenderer {
     pub fn item_icon_layer(&self, item_id: u16) -> u16 {
         self.atlas.item_layers.get(&item_id).copied().unwrap_or(0)
     }
+    /// Icon layer for a specific stack: the creative catalog's per-metadata sprite
+    /// (`ItemDye` colours...) when it differs, else [`Self::item_icon_layer`].
+    pub fn item_stack_icon_layer(&self, item_id: u16, meta: i16) -> u16 {
+        self.atlas
+            .stack_layers
+            .get(&(item_id, meta))
+            .copied()
+            .unwrap_or_else(|| self.item_icon_layer(item_id))
+    }
     pub fn update_config(&mut self, cfg: RendererConfig) {
         self.gpu.set_vsync(cfg.vsync);
         if cfg.mesh_options.greedy_meshing != self.config.mesh_options.greedy_meshing

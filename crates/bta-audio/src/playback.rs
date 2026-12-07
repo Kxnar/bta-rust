@@ -91,6 +91,11 @@ pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<
                     let path = sounds.find_file(sound.file)?;
                     let file = std::fs::File::open(path).ok()?;
                     let decoder = Decoder::new_vorbis(std::io::BufReader::new(file)).ok()?;
+                    if let Some((title, artist)) = sound.credit
+                        && let Ok(mut now) = controls.now_playing.lock()
+                    {
+                        *now = Some((title.to_owned(), artist.to_owned()));
+                    }
                     Some(Voice::new(stream.mixer(), decoder, sound, music_gain))
                 });
                 controls.music_playing.store(track.is_some(), Relaxed);
@@ -141,6 +146,8 @@ struct ResolvedSound<'a> {
     file: &'a str,
     volume: f32,
     pitch: f32,
+    /// MusicToast credit (`title`, `author`) of the chosen entry.
+    credit: Option<(&'a str, &'a str)>,
 }
 
 fn resolve<'a>(
@@ -188,6 +195,10 @@ fn resolve<'a>(
                 volume,
                 // Keep Rodio's resampling rate and duration in a practical range.
                 pitch: pitch.clamp(0.125, 8.0),
+                credit: entry
+                    .title
+                    .as_deref()
+                    .map(|t| (t, entry.artist.as_deref().unwrap_or(""))),
             });
         }
         event = &entry.name;
@@ -301,6 +312,7 @@ mod tests {
                     file: "",
                     volume: 1.0,
                     pitch: 1.0,
+                    credit: None,
                 },
                 1.0,
             ))

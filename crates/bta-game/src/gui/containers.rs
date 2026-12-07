@@ -3,11 +3,11 @@
 //! furnace, trommel, dispenser and the creative inventory (palette, search, tabs,
 //! pages, delete slot). One slot-interaction routine drives every screen.
 
-use super::menu::{Button, MenuKind, MenuOp, SlotRef, max_stack};
+use super::menu::{Button, MenuKind, MenuOp, SlotRef, TileUi, max_stack, tile_slot};
 use super::recipes::RecipeBook;
 use super::{
-    Action, CONTAINER_TEXT, CONTAINER_UV, DOUBLE_CLICK, GRAY, GuiContext, GuiState, Ui, WHITE,
-    draw_stack, item_name, layout, sheets,
+    Action, CONTAINER_TEXT, CONTAINER_UV, DOUBLE_CLICK, GuiContext, GuiState, Ui, WHITE,
+    draw_stack, layout, sheets, stack_name,
 };
 use crate::tiles::{self, MachineKind};
 use bta_render::UiSprite;
@@ -23,131 +23,12 @@ pub struct SlotView {
     pub item: Option<ItemStack>,
 }
 
-/// Creative palette tabs.
-pub const CREATIVE_TABS: [(&str, &str); 6] = [
-    ("All", "All Items"),
-    ("Blocks", "Building Blocks"),
-    ("Tools", "Tools & Combat"),
-    ("Redstone", "Redstone & Machines"),
-    ("Nature", "Food & Nature"),
-    ("Misc", "Miscellaneous"),
-];
-
-/// Creative tab (index into [`CREATIVE_TABS`], excluding "All") of an item.
-pub fn creative_tab(namespace: &str, is_block: bool) -> usize {
-    let n = namespace.rsplit('/').next().unwrap_or(namespace);
-    let has = |keys: &[&str]| keys.iter().any(|k| n.contains(k));
-    if has(&[
-        "tool_",
-        "armor_",
-        "ammo_",
-        "handcannon",
-        "bow",
-        "sword",
-        "quiver",
-        "shears",
-        "flint_and",
-    ]) {
-        2
-    } else if has(&[
-        "redstone",
-        "repeater",
-        "piston",
-        "dispenser",
-        "rail",
-        "lever",
-        "button",
-        "pressure_plate",
-        "motion_sensor",
-        "noteblock",
-        "trapdoor",
-        "door",
-        "mesh",
-        "trommel",
-        "furnace",
-        "minecart",
-        "activator",
-        "detector",
-        "tnt",
-        "conduit",
-        "pumpkin_redstone",
-    ]) {
-        3
-    } else if has(&[
-        "food_",
-        "seeds",
-        "sapling",
-        "leaves",
-        "flower",
-        "mushroom",
-        "wheat",
-        "sugarcane",
-        "pumpkin",
-        "cactus",
-        "log_",
-        "grass",
-        "dirt",
-        "bone",
-        "egg",
-        "feather",
-        "spinifex",
-        "deadbush",
-        "algae",
-        "moss",
-        "lantern_firefly",
-        "cherry",
-        "apple",
-    ]) {
-        4
-    } else if is_block {
-        1
-    } else {
-        5
-    }
-}
 const PALETTE_COLS: usize = 6;
 const PALETTE_ROWS: usize = 6;
-
-/// `CreativeMenuContents.addNaturalTypes`: the first creative page, six to a row
-/// (`None` is a `newLine` gap). The remaining items follow in registry order.
-const NATURAL_PAGE: [Option<&str>; 36] = [
-    Some("grass"),
-    Some("grass_retro"),
-    Some("dirt"),
-    Some("path_dirt"),
-    Some("farmland_dirt"),
-    Some("gravel"),
-    Some("grass_scorched"),
-    Some("dirt_scorched"),
-    Some("dirt_scorched_rich"),
-    Some("mud"),
-    Some("mud_baked"),
-    Some("block_clay"),
-    Some("sand"),
-    Some("brimsand"),
-    Some("brimthaw"),
-    Some("glowstone"),
-    Some("sulfur"),
-    None,
-    Some("ice"),
-    Some("permaice"),
-    Some("block_snow"),
-    Some("layer_snow"),
-    Some("block_ash"),
-    Some("layer_ash"),
-    Some("brick_clay"),
-    Some("stairs_brick_clay"),
-    Some("slab_brick_clay"),
-    Some("boneshale"),
-    Some("bedrock"),
-    Some("obsidian"),
-    Some("magma"),
-    Some("soulsand"),
-    Some("soulschist"),
-    Some("thermal_vent"),
-    Some("ember"),
-    None,
-];
+/// Placeholder colour of BTA text fields (`Search...`).
+const SEARCH_HINT: [u8; 4] = [95, 95, 95, 255];
+/// `TextFieldEditor` limit of the creative search box.
+pub const SEARCH_MAX: usize = 14;
 
 /// A palette gap (`CreativeMenuContents.addGap`): drawn and clicked as nothing.
 const GAP: ItemStack = ItemStack {
@@ -159,60 +40,23 @@ const GAP: ItemStack = ItemStack {
 #[derive(Clone, Debug, Default)]
 pub struct CreativeState {
     pub search: String,
-    pub tab: usize,
     pub page: usize,
     pub focus: bool,
-    key: Option<(String, usize)>,
+    key: Option<String>,
+    /// The palette: the ordered 1,008-slot `CreativeMenuContents` catalog (gaps
+    /// kept) or, while searching, the matching stacks packed together.
     pub items: Vec<ItemStack>,
 }
 
 impl CreativeState {
-    /// Every placeable block item and item in id order (dyes in all 16 colours),
-    /// filtered by tab and search text.
-    pub fn refresh(&mut self, ctx: &GuiContext<'_>, sim: &Sim) {
-        let key = (self.search.to_lowercase(), self.tab);
-        if self.key.as_ref() == Some(&key) {
+    /// Rebuild [`Self::items`] from `RegistryBundle::creative_catalog` when the
+    /// search text changed.
+    pub fn refresh(&mut self, assets: &bta_assets::PreparedAssets, sim: &Sim) {
+        let key = self.search.to_lowercase();
+        if self.key.as_ref() == Some(&key) && !self.items.is_empty() {
             return;
         }
-        let reg = &sim.registry;
-        let mut items = vec![];
-        for i in &reg.items {
-            if i.id == 0 {
-                continue;
-            }
-            let block = i.is_block_item || i.block_id.is_some() || i.id < 16384;
-            if self.tab != 0 && creative_tab(&i.namespace_id, block) != self.tab {
-                continue;
-            }
-            if !key.0.is_empty() && !item_name(ctx.assets, i.id).to_lowercase().contains(&key.0) {
-                continue;
-            }
-            if i.namespace_id == "minecraft:item/dye" {
-                items.extend((0..16).map(|m| ItemStack {
-                    id: i.id,
-                    count: 1,
-                    meta: m,
-                }));
-            } else {
-                items.push(ItemStack::new(i.id, 1));
-            }
-        }
-        if self.tab == 0 && key.0.is_empty() {
-            let id_of = |name: &str| {
-                let ns = format!("minecraft:block/{name}");
-                reg.items
-                    .iter()
-                    .find(|i| i.namespace_id == ns)
-                    .map(|i| i.id)
-            };
-            let page: Vec<ItemStack> = NATURAL_PAGE
-                .iter()
-                .map(|n| n.and_then(id_of).map_or(GAP, |id| ItemStack::new(id, 1)))
-                .collect();
-            items.retain(|it| !page.iter().any(|p| p.id == it.id));
-            items.splice(0..0, page);
-        }
-        self.items = items;
+        self.items = creative_palette(assets, &sim.registry, &key);
         self.key = Some(key);
         self.page = self.page.min(self.pages() - 1);
     }
@@ -223,6 +67,39 @@ impl CreativeState {
             .div_ceil(PALETTE_COLS * PALETTE_ROWS)
             .max(1)
     }
+}
+
+/// `MenuInventoryCreative.searchPage`: the catalog in Java order with gaps, or
+/// the stacks whose translated name contains `search` (lowercase) without gaps.
+pub fn creative_palette(
+    assets: &bta_assets::PreparedAssets,
+    reg: &bta_core::registry::RegistryBundle,
+    search: &str,
+) -> Vec<ItemStack> {
+    let stack = |c: &bta_core::registry::CreativeItemDef| ItemStack {
+        id: c.id,
+        count: u16::from(c.count.max(1)),
+        meta: c.meta,
+    };
+    if search.is_empty() {
+        return reg
+            .creative_catalog
+            .iter()
+            .map(|c| c.as_ref().map_or(GAP, stack))
+            .collect();
+    }
+    reg.creative_catalog
+        .iter()
+        .flatten()
+        .filter(|c| {
+            let name = assets
+                .lang
+                .get(&format!("{}.name", c.item_key))
+                .unwrap_or(&c.display_name);
+            name.to_lowercase().contains(search)
+        })
+        .map(stack)
+        .collect()
 }
 
 /// Read-only view of a slot's contents (mirrors `menu::Menu::get`).
@@ -259,9 +136,129 @@ pub fn slot_item(
             MenuKind::Machine(p, _) => tiles::machine(sim, p)?.slots.get(i).copied().flatten(),
             _ => None,
         },
+        SlotRef::Tile(i) => match st.menu.kind {
+            MenuKind::Tile(p, _) => tile_slot(sim, p, i),
+            _ => None,
+        },
         SlotRef::Palette(s) => Some(s),
         SlotRef::Trash => None,
     }
+}
+
+/// `ScreenFlag` editing state: the tool (`0..3` brush sizes 1-3, fill, rectangle,
+/// circle, line), the colour slot painted with (0 = blank, 1..=3) and a shape drag.
+#[derive(Clone, Debug)]
+pub struct FlagEditor {
+    pub tool: u8,
+    pub color: u8,
+    /// Press cell and whether the right button (erase) started it.
+    drag: Option<((i32, i32), bool)>,
+}
+
+impl Default for FlagEditor {
+    fn default() -> Self {
+        Self {
+            tool: 0,
+            color: 1,
+            drag: None,
+        }
+    }
+}
+
+/// Flag canvas size in pixels (`TileEntityFlag`).
+pub const FLAG_W: i32 = 24;
+pub const FLAG_H: i32 = 16;
+
+/// Canvas cells a flag tool touches between `a` (press) and `b` (cursor).
+pub fn flag_cells(tool: u8, a: (i32, i32), b: (i32, i32), grid: &[u8], color: u8) -> Vec<usize> {
+    let inside = |x: i32, y: i32| (0..FLAG_W).contains(&x) && (0..FLAG_H).contains(&y);
+    let idx = |x: i32, y: i32| (y * FLAG_W + x) as usize;
+    let mut out = vec![];
+    match tool {
+        0..=2 => {
+            let r = i32::from(tool);
+            for y in b.1 - r..=b.1 + r {
+                for x in b.0 - r..=b.0 + r {
+                    if inside(x, y) && (r < 2 || (x - b.0).abs() + (y - b.1).abs() <= 3) {
+                        out.push(idx(x, y));
+                    }
+                }
+            }
+        }
+        3 => {
+            // Flood fill of the clicked colour.
+            if !inside(b.0, b.1) {
+                return out;
+            }
+            let from = grid.get(idx(b.0, b.1)).copied().unwrap_or(0);
+            if from == color {
+                return out;
+            }
+            let mut seen = vec![false; (FLAG_W * FLAG_H) as usize];
+            let mut stack = vec![b];
+            while let Some((x, y)) = stack.pop() {
+                if !inside(x, y) || seen[idx(x, y)] || grid[idx(x, y)] != from {
+                    continue;
+                }
+                seen[idx(x, y)] = true;
+                out.push(idx(x, y));
+                stack.extend([(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)]);
+            }
+        }
+        4 => {
+            let (x0, x1) = (a.0.min(b.0), a.0.max(b.0));
+            let (y0, y1) = (a.1.min(b.1), a.1.max(b.1));
+            for y in y0..=y1 {
+                for x in x0..=x1 {
+                    if inside(x, y) && (x == x0 || x == x1 || y == y0 || y == y1) {
+                        out.push(idx(x, y));
+                    }
+                }
+            }
+        }
+        5 => {
+            let (cx, cy) = (f64::from(a.0 + b.0) / 2.0, f64::from(a.1 + b.1) / 2.0);
+            let (rx, ry) = (
+                (f64::from((b.0 - a.0).abs()) / 2.0).max(0.5),
+                (f64::from((b.1 - a.1).abs()) / 2.0).max(0.5),
+            );
+            for y in a.1.min(b.1)..=a.1.max(b.1) {
+                for x in a.0.min(b.0)..=a.0.max(b.0) {
+                    let d = ((f64::from(x) - cx) / rx).powi(2) + ((f64::from(y) - cy) / ry).powi(2);
+                    let inner = ((f64::from(x) - cx) / (rx - 1.0).max(0.1)).powi(2)
+                        + ((f64::from(y) - cy) / (ry - 1.0).max(0.1)).powi(2);
+                    if inside(x, y) && d <= 1.05 && (inner > 1.0 || rx < 1.5 || ry < 1.5) {
+                        out.push(idx(x, y));
+                    }
+                }
+            }
+        }
+        _ => {
+            // Bresenham line.
+            let (mut x, mut y) = a;
+            let (dx, dy) = ((b.0 - a.0).abs(), -(b.1 - a.1).abs());
+            let (sx, sy) = ((b.0 - a.0).signum(), (b.1 - a.1).signum());
+            let mut err = dx + dy;
+            loop {
+                if inside(x, y) {
+                    out.push(idx(x, y));
+                }
+                if (x, y) == b {
+                    break;
+                }
+                let e2 = 2 * err;
+                if e2 >= dy {
+                    err += dy;
+                    x += sx;
+                }
+                if e2 <= dx {
+                    err += dx;
+                    y += sy;
+                }
+            }
+        }
+    }
+    out
 }
 
 fn player_slots(
@@ -284,9 +281,8 @@ fn player_slots(
                     gy + main_y + (j / 9) as f32 * 18.0,
                 )
             };
-            // The Sim keeps the active hotbar page in 0..9; the panel shows Java's
-            // fixed slot order, so undo the save's `HotbarOffset` rotation.
-            let slot = SlotRef::Inv((i + 36 - st.hotbar_offset % 36) % 36);
+            // Java's fixed slot order: the hotbar row is always slots 0..9.
+            let slot = SlotRef::Inv(i);
             SlotView {
                 slot,
                 x,
@@ -361,9 +357,15 @@ fn armor_outlines(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim, gx: f32, gy:
 }
 
 /// `ScreenInventory.updateOverlayButtons`: the info-overlay toggles above the panel
-/// (11x11 cells, 1 px margin, from `(width / 2 - 88, height / 2 - 93)`), each a 9x9
-/// icon from `inventory.png` at `u = 176, v = 9 + 9 * index`.
-fn overlay_toggles(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
+/// (11x11 cells, 1 px margin, from `(x, y - 10)` of the panel), each a 9x9 icon
+/// from `inventory.png` at `u = 176, v = 9 + 9 * index`. Returns a clicked index.
+fn overlay_toggles(
+    ui: &mut Ui<'_>,
+    ctx: &GuiContext<'_>,
+    sim: &Sim,
+    gx: f32,
+    gy: f32,
+) -> Option<usize> {
     let creative = sim.player.creative;
     let has = |needle| creative || super::has_item_containing(sim, ctx.assets, needle);
     let mut icons = vec![];
@@ -376,18 +378,26 @@ fn overlay_toggles(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
     if has("tool_calendar") {
         icons.extend([3, 4, 5]);
     }
-    let x0 = (ui.lw.floor() / 2.0).floor() - 88.0;
-    let y0 = (ui.lh.floor() / 2.0).floor() - 93.0;
+    let y0 = gy - 10.0;
+    let mut clicked = None;
     for (i, &k) in icons.iter().enumerate() {
-        let x = x0 + i as f32 * 12.0 + 1.0;
+        let x = gx + i as f32 * 12.0 + 1.0;
         let v = 9.0 + 9.0 * k as f32;
+        let on = ctx.config.overlays[k];
+        let cell = [x - 1.0, y0, 11.0, 11.0];
+        let tint = if on { WHITE } else { [96, 96, 96, 255] };
         ui.sprite_uv(
             UiSprite::ContainerInventory,
             [x, y0 + 1.0, 9.0, 9.0],
             [176.0 / 256.0, v / 256.0, 185.0 / 256.0, (v + 9.0) / 256.0],
-            WHITE,
+            tint,
         );
+        if ui.hovered(cell) && ui.input.pressed && !ui.consumed {
+            ui.consumed = true;
+            clicked = Some(k);
+        }
     }
+    clicked
 }
 
 fn preview(ui: &mut Ui<'_>, gx: f32, gy: f32) {
@@ -440,13 +450,13 @@ impl GuiState {
                 preview(ui, gx, gy);
                 armor_and_grid(self, ctx, sim, gx, gy, &mut slots);
                 armor_outlines(ui, ctx, sim, gx, gy);
-                overlay_toggles(ui, ctx, sim);
+                self.overlay_click = overlay_toggles(ui, ctx, sim, gx, gy).or(self.overlay_click);
                 slots.extend(player_slots(self, ctx, sim, gx, gy, 84.0, 142.0));
                 if sim.player.creative {
                     // A creative player's `inventoryMenu` is `MenuInventoryCreative`:
                     // `ScreenInventory` draws its palette slots (no slot art) at the
                     // creative positions beside the survival panel.
-                    self.creative.refresh(ctx, sim);
+                    self.creative.refresh(ctx.assets, sim);
                     let per = PALETTE_COLS * PALETTE_ROWS;
                     let first = self.creative.page * per;
                     for (i, &it) in self.creative.items.iter().skip(first).take(per).enumerate() {
@@ -649,106 +659,245 @@ impl GuiState {
                 slots.extend(player_slots(self, ctx, sim, gx, gy, h - 82.0, h - 24.0));
                 [gx, gy, 176.0, h]
             }
+            MenuKind::Tile(p, TileUi::Activator) => {
+                let (gx, gy) = (((lw - 176.0) / 2.0).floor(), ((lh - 166.0) / 2.0).floor());
+                sheet_or_panel(ui, "activator", [0.0, 0.0, 176.0, 166.0], gx, gy);
+                let title = "Activator";
+                let w = ui.width(title);
+                ui.text_flat(gx + 88.0 - w / 2.0, gy + 6.0, title, CONTAINER_TEXT);
+                ui.text_flat(gx + 8.0, gy + 72.0, "Inventory", CONTAINER_TEXT);
+                // `stackSelector`: the arrow over the slot used next.
+                let sel = match sim.world.container(p) {
+                    Some(Container::Activator { stack_selector, .. }) => stack_selector.min(8),
+                    _ => 0,
+                };
+                ui.sheet(
+                    "activator",
+                    [180.0, 0.0, 10.0, 6.0],
+                    gx + 11.0 + 18.0 * f32::from(sel),
+                    gy + 27.0,
+                );
+                for i in 0..9 {
+                    slots.push(view(
+                        self,
+                        ctx,
+                        sim,
+                        SlotRef::Tile(i),
+                        gx + 8.0 + 18.0 * i as f32,
+                        gy + 35.0,
+                    ));
+                }
+                slots.extend(player_slots(self, ctx, sim, gx, gy, 84.0, 142.0));
+                [gx, gy, 176.0, 166.0]
+            }
+            MenuKind::Tile(p, TileUi::Flag) => self.flag_screen(ui, ctx, sim, p, &mut slots, out),
         };
         self.slots_ui(ui, ctx, sim, &slots, window, out);
     }
 
-    /// `ScreenInventoryCreative`: the survival half plus the item palette.
+    /// `ScreenFlag` (176x192 `flag_editor.png`): the 24x16 canvas at (27, 8) in
+    /// 4 px cells, the three dye slots at (129, 10 + 22 i), the seven tools at
+    /// (11 + 22 i, 75) and the inventory. Left paints with the selected colour
+    /// (the wheel over the canvas cycles blank/1/2/3), right erases.
+    fn flag_screen(
+        &mut self,
+        ui: &mut Ui<'_>,
+        ctx: &GuiContext<'_>,
+        sim: &Sim,
+        p: bta_world::BlockPos,
+        slots: &mut Vec<SlotView>,
+        out: &mut Vec<Action>,
+    ) -> [f32; 4] {
+        let (lw, lh) = (ui.lw, ui.lh);
+        let (gx, gy) = (((lw - 176.0) / 2.0).floor(), ((lh - 192.0) / 2.0).floor());
+        sheet_or_panel(ui, "flag_editor", [0.0, 0.0, 176.0, 192.0], gx, gy);
+        let Some(Container::Flag { pixels, colors }) = sim.world.container(p) else {
+            return [gx, gy, 176.0, 192.0];
+        };
+        let palette = colors.map(|c| c.map(|s| tiles::dye_rgb(s.meta)));
+        let (cx0, cy0) = (gx + 27.0, gy + 8.0);
+        for (i, &px) in pixels.iter().enumerate() {
+            let Some(rgb) = px.checked_sub(1).and_then(|k| palette[usize::from(k)]) else {
+                continue;
+            };
+            let (x, y) = ((i as i32 % FLAG_W) as f32, (i as i32 / FLAG_W) as f32);
+            ui.fill(
+                [cx0 + x * 4.0, cy0 + y * 4.0, 4.0, 4.0],
+                [rgb[0], rgb[1], rgb[2], 255],
+            );
+        }
+        // Tools: dark = unavailable, grey = idle, blue = selected.
+        for t in 0..7u8 {
+            let r = [gx + 11.0 + 22.0 * f32::from(t), gy + 75.0, 20.0, 21.0];
+            let row = if t == self.flag.tool { 2.0 } else { 1.0 };
+            ui.sheet(
+                "flag_editor",
+                [20.0 * f32::from(t), 192.0 + 21.0 * row, 20.0, 21.0],
+                r[0],
+                r[1],
+            );
+            if ui.hovered(r) && ui.input.pressed && !ui.consumed {
+                ui.consumed = true;
+                ui.clicks += 1;
+                self.flag.tool = t;
+            }
+        }
+        // Selected colour slot outline.
+        if self.flag.color > 0 {
+            let y = gy + 10.0 + 22.0 * f32::from(self.flag.color - 1);
+            ui.fill([gx + 127.0, y - 2.0, 20.0, 1.0], WHITE);
+            ui.fill([gx + 127.0, y + 17.0, 20.0, 1.0], WHITE);
+            ui.fill([gx + 127.0, y - 2.0, 1.0, 20.0], WHITE);
+            ui.fill([gx + 146.0, y - 2.0, 1.0, 20.0], WHITE);
+        }
+        let canvas = [cx0, cy0, 96.0, 64.0];
+        if ui.hovered(canvas) && ui.input.scroll != 0.0 {
+            let d = if ui.input.scroll > 0.0 { 3 } else { 1 };
+            self.flag.color = (self.flag.color + d) % 4;
+        }
+        let cell = |ui: &Ui<'_>| {
+            (
+                ((ui.mouse[0] - cx0) / 4.0).floor() as i32,
+                ((ui.mouse[1] - cy0) / 4.0).floor() as i32,
+            )
+        };
+        let shape = self.flag.tool >= 4;
+        if ui.hovered(canvas) && (ui.input.pressed || ui.input.right_pressed) && !ui.consumed {
+            ui.consumed = true;
+            self.flag.drag = Some((cell(ui), ui.input.right_pressed));
+        }
+        if let Some((start, erase)) = self.flag.drag {
+            let color = if erase { 0 } else { self.flag.color };
+            let held = ui.input.down || ui.input.right_down;
+            let at = cell(ui);
+            if !shape && held {
+                let cells = flag_cells(self.flag.tool, at, at, &pixels, color);
+                if self.flag.tool == 3 {
+                    self.flag.drag = None;
+                }
+                if !cells.is_empty() {
+                    out.push(Action::Menu(MenuOp::PaintFlag {
+                        pixels: cells,
+                        color,
+                    }));
+                }
+            } else if shape && held {
+                // Preview the shape outline.
+                for i in flag_cells(self.flag.tool, start, at, &pixels, color) {
+                    let (x, y) = ((i as i32 % FLAG_W) as f32, (i as i32 / FLAG_W) as f32);
+                    ui.fill(
+                        [cx0 + x * 4.0, cy0 + y * 4.0, 4.0, 4.0],
+                        [255, 255, 255, 0x80],
+                    );
+                }
+            } else {
+                if shape {
+                    let cells = flag_cells(self.flag.tool, start, at, &pixels, color);
+                    out.push(Action::Menu(MenuOp::PaintFlag {
+                        pixels: cells,
+                        color,
+                    }));
+                }
+                self.flag.drag = None;
+            }
+        }
+        ui.text_flat(gx + 8.0, gy + 102.0, "Inventory", CONTAINER_TEXT);
+        for i in 0..3 {
+            slots.push(view(
+                self,
+                ctx,
+                sim,
+                SlotRef::Tile(i),
+                gx + 129.0,
+                gy + 10.0 + 22.0 * i as f32,
+            ));
+        }
+        slots.extend(player_slots(self, ctx, sim, gx, gy, 113.0, 171.0));
+        [gx, gy, 176.0, 192.0]
+    }
+
+    /// `ScreenInventoryCreative` (298x166 `creative.png`): the survival half, the
+    /// search box at (183, 7) with its clear button at (280, 6), the 6x6 palette at
+    /// (184, 30) over the ordered catalog, and the `<` / `>` page buttons at
+    /// (182, 140) / (272, 140) (Shift: `|<` / `>|`) around the `page/pages` text.
     fn creative_screen(
         &mut self,
         ui: &mut Ui<'_>,
         ctx: &GuiContext<'_>,
         sim: &Sim,
         slots: &mut Vec<SlotView>,
-        out: &mut Vec<Action>,
+        _out: &mut Vec<Action>,
     ) -> [f32; 4] {
         let (lw, lh) = (ui.lw, ui.lh);
         let (w, h) = (298.0, 166.0);
-        let mut tab_tip: Option<String> = None;
         let (gx, gy) = (((lw - w) / 2.0).floor(), ((lh - h) / 2.0).floor());
-        // Tabs above the palette.
-        let tab_w = (w / CREATIVE_TABS.len() as f32).floor();
-        for (i, (label, full)) in CREATIVE_TABS.iter().enumerate() {
-            let r = [gx + i as f32 * tab_w, gy - 14.0, tab_w - 1.0, 14.0];
-            if i == self.creative.tab {
-                ui.panel(r);
-                let tw = ui.width(label);
-                ui.text_flat(r[0] + (r[2] - tw) / 2.0, r[1] + 3.0, label, CONTAINER_TEXT);
-            } else if ui.button(r, label, true) {
-                self.creative.tab = i;
-                self.creative.page = 0;
-            }
-            if ui.hovered(r) {
-                tab_tip = Some(full.to_string());
-            }
-        }
-        sheet_or_panel(ui, "creative", [0.0, 0.0, w, 168.0], gx, gy);
+        sheet_or_panel(ui, "creative", [0.0, 0.0, w, h], gx, gy);
+        ui.text_flat(gx + 86.0, gy + 16.0, "Crafting", CONTAINER_TEXT);
         preview(ui, gx, gy);
         armor_and_grid(self, ctx, sim, gx, gy, slots);
+        armor_outlines(ui, ctx, sim, gx, gy);
+        self.overlay_click = overlay_toggles(ui, ctx, sim, gx, gy).or(self.overlay_click);
         slots.extend(player_slots(self, ctx, sim, gx, gy, 84.0, 142.0));
 
-        // Search field.
-        let field = [gx + 184.0, gy + 8.0, 95.0, 17.0];
+        // Search box.
+        let field = [gx + 183.0, gy + 7.0, 96.0, 18.0];
         if ui.input.pressed && ui.hovered(field) {
             self.creative.focus = true;
             ui.consumed = true;
         } else if ui.input.pressed && !ui.hovered(field) {
             self.creative.focus = false;
         }
-        if self.creative.focus {
-            let before = self.creative.search.clone();
+        let cs = &mut self.creative;
+        if cs.focus {
+            let before = cs.search.clone();
             for c in ui.input.text.chars() {
-                if !c.is_control() && self.creative.search.chars().count() < 32 {
-                    self.creative.search.push(c);
+                if !c.is_control() && cs.search.chars().count() < SEARCH_MAX {
+                    cs.search.push(c);
                 }
             }
             if ui.input.backspace {
-                self.creative.search.pop();
+                cs.search.pop();
             }
-            if before != self.creative.search {
-                self.creative.page = 0;
+            if before != cs.search {
+                cs.page = 0;
             }
         }
-        let caret = if self.creative.focus
-            && (self.title_since.elapsed().as_millis() / 300).is_multiple_of(2)
-        {
-            "_"
+        let blink = (self.title_since.elapsed().as_millis() / 300).is_multiple_of(2);
+        let cs = &mut self.creative;
+        let (tx, ty) = (field[0] + 4.0, field[1] + 5.0);
+        if cs.search.is_empty() && !cs.focus {
+            ui.text(tx, ty, "Search...", SEARCH_HINT);
         } else {
-            ""
+            let caret = if cs.focus && blink { "_" } else { "" };
+            ui.text(tx, ty, &format!("{}{caret}", cs.search), super::BUTTON_TEXT);
+        }
+        let clear = [gx + 280.0, gy + 6.0, 12.0, 20.0];
+        let hot = ui.hovered(clear);
+        let rel = if hot {
+            "gui/sprites/screen/creative/clear_highlighted.png"
+        } else {
+            "gui/sprites/screen/creative/clear.png"
         };
-        let shown = ui.ellipsize(&format!("{}{caret}", self.creative.search), 88.0);
-        if self.creative.search.is_empty() && !self.creative.focus {
-            ui.text(field[0] + 3.0, field[1] + 5.0, "Search...", GRAY);
-        } else {
-            ui.text(field[0] + 3.0, field[1] + 5.0, &shown, WHITE);
+        if let Some(sprite) = sheets::pixel_sprite(ctx.assets, rel) {
+            ui.pixel_sprite(&sprite, clear[0], clear[1], 1.0);
         }
-        let clear = [gx + 279.0, gy + 6.0, 12.0, 20.0];
-        if !self.creative.search.is_empty() {
-            ui.centered(
-                clear[0] + 6.0,
-                clear[1] + 6.0,
-                "x",
-                if ui.hovered(clear) { WHITE } else { GRAY },
-            );
-            if ui.input.pressed && ui.hovered(clear) {
-                self.creative.search.clear();
-                ui.consumed = true;
-            }
+        if hot && ui.input.pressed && !ui.consumed {
+            ui.consumed = true;
+            cs.search.clear();
+            cs.page = 0;
+            ui.clicks += 1;
         }
-        self.creative.refresh(ctx, sim);
-        let pages = self.creative.pages();
+
+        cs.refresh(ctx.assets, sim);
+        let pages = cs.pages();
         let area = [gx + 183.0, gy + 29.0, 108.0, 108.0];
         if ui.hovered(area) && ui.input.scroll != 0.0 {
             let d = -ui.input.scroll.signum() as isize;
-            self.creative.page =
-                (self.creative.page as isize + d).clamp(0, pages as isize - 1) as usize;
+            cs.page = (cs.page as isize + d).clamp(0, pages as isize - 1) as usize;
         }
         let per = PALETTE_COLS * PALETTE_ROWS;
-        let first = self.creative.page * per;
-        for i in 0..per {
-            let Some(&it) = self.creative.items.get(first + i) else {
-                break;
-            };
+        let first = cs.page * per;
+        for (i, &it) in cs.items.iter().skip(first).take(per).enumerate() {
             if it.id == 0 {
                 continue;
             }
@@ -759,63 +908,24 @@ impl GuiState {
                 item: Some(it),
             });
         }
-        // Page buttons and the delete slot between them.
-        let prev = [gx + 182.0, gy + 140.0, 20.0, 20.0];
-        let next = [gx + 272.0, gy + 140.0, 20.0, 20.0];
-        for (r, label, d) in [(prev, "<", -1isize), (next, ">", 1)] {
-            let enabled = (self.creative.page as isize + d) >= 0
-                && (self.creative.page as isize + d) < pages as isize;
-            let c = if !enabled {
-                GRAY
-            } else if ui.hovered(r) {
-                super::YELLOW
-            } else {
-                WHITE
-            };
-            ui.centered(r[0] + 10.0, r[1] + 6.0, label, c);
-            if enabled && ui.input.pressed && ui.hovered(r) {
-                self.creative.page = (self.creative.page as isize + d) as usize;
-                ui.consumed = true;
-            }
+        let shift = ui.input.shift;
+        let (back, fwd) = if shift { ("|<", ">|") } else { ("<", ">") };
+        let page = self.creative.page;
+        if ui.button([gx + 182.0, gy + 140.0, 20.0, 20.0], back, page > 0) {
+            self.creative.page = if shift { 0 } else { page - 1 };
         }
-        let trash = [gx + 204.0, gy + 140.0, 66.0, 20.0];
-        if self.menu.cursor.is_some() {
-            let hot = ui.hovered(trash);
-            ui.fill(
-                trash,
-                if hot {
-                    [160, 40, 40, 200]
-                } else {
-                    [90, 30, 30, 160]
-                },
-            );
-            ui.centered(trash[0] + 33.0, trash[1] + 6.0, "Delete", WHITE);
-            if hot && (ui.input.pressed || ui.input.right_pressed) {
-                ui.consumed = true;
-                out.push(Action::Menu(MenuOp::Click {
-                    slot: SlotRef::Trash,
-                    button: Button::Left,
-                    shift: false,
-                }));
-            }
-        } else {
-            let label = format!("{}/{}", self.creative.page + 1, pages);
-            ui.centered(trash[0] + 33.0, trash[1] + 6.0, &label, CONTAINER_TEXT);
-            if ui.hovered(trash) && ui.input.shift && ui.input.pressed {
-                ui.consumed = true;
-                out.push(Action::Menu(MenuOp::Click {
-                    slot: SlotRef::Trash,
-                    button: Button::Left,
-                    shift: true,
-                }));
-            }
+        if ui.button([gx + 272.0, gy + 140.0, 20.0, 20.0], fwd, page + 1 < pages) {
+            self.creative.page = if shift { pages - 1 } else { page + 1 };
         }
-        if let Some(t) = tab_tip
-            && self.menu.cursor.is_none()
-        {
-            ui.tooltip(&[t]);
-        }
-        [gx, gy - 14.0, w, h + 14.0]
+        let label = format!("{}/{}", self.creative.page + 1, pages);
+        let tw = ui.width(&label);
+        ui.text_flat(
+            gx + 238.0 - (tw / 2.0).floor(),
+            gy + 146.0,
+            &label,
+            CONTAINER_TEXT,
+        );
+        [gx, gy, w, h]
     }
 
     /// Draw slot contents and turn mouse/keyboard gestures into [`MenuOp`]s.
@@ -958,7 +1068,8 @@ impl GuiState {
         } else if let Some(h) = hovered
             && let Some(it) = h.item
         {
-            let mut lines = vec![item_name(ctx.assets, it.id)];
+            self.hover_item = Some(it);
+            let mut lines = vec![stack_name(ctx.assets, it.id, it.meta)];
             let max = sim
                 .registry
                 .items
@@ -1018,11 +1129,39 @@ mod tests {
     use super::*;
 
     #[test]
-    fn creative_tabs_classify_items() {
-        assert_eq!(creative_tab("minecraft:item/tool_pickaxe_iron", false), 2);
-        assert_eq!(creative_tab("minecraft:block/rail", true), 3);
-        assert_eq!(creative_tab("minecraft:item/food_bread", false), 4);
-        assert_eq!(creative_tab("minecraft:block/stone", true), 1);
-        assert_eq!(creative_tab("minecraft:item/book", false), 5);
+    fn flag_tools_cover_the_expected_cells() {
+        let grid = [0u8; 384];
+        assert_eq!(flag_cells(0, (3, 3), (3, 3), &grid, 1), vec![3 * 24 + 3]);
+        assert_eq!(flag_cells(1, (0, 0), (0, 0), &grid, 1).len(), 4);
+        assert_eq!(flag_cells(3, (0, 0), (5, 5), &grid, 1).len(), 384);
+        assert!(flag_cells(3, (0, 0), (5, 5), &[1; 384], 1).is_empty());
+        let rect = flag_cells(4, (2, 2), (5, 4), &grid, 1);
+        assert_eq!(rect.len(), 2 * 4 + 2);
+        let line = flag_cells(6, (0, 0), (23, 0), &grid, 1);
+        assert_eq!(line.len(), 24);
+        assert!(flag_cells(5, (0, 0), (8, 8), &grid, 1).len() > 8);
+    }
+
+    #[test]
+    fn creative_catalog_has_1008_slots_and_no_mystery_names() {
+        let Ok(Some(assets)) =
+            crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root())
+        else {
+            return; // no prepared BTA cache on this machine
+        };
+        let reg = &assets.registry;
+        let all = creative_palette(&assets, reg, "");
+        assert_eq!(all.len(), 1008);
+        assert_eq!(all.len().div_ceil(36), 28);
+        for c in reg.creative_catalog.iter().flatten() {
+            let name = assets
+                .lang
+                .item_stack_name(reg, c.id, c.meta)
+                .unwrap_or(&c.display_name);
+            assert!(!name.contains("Mystery"), "{} {} -> {name}", c.id, c.meta);
+        }
+        // Searching packs matches without gaps and is case-insensitive.
+        let wool = creative_palette(&assets, reg, "wool");
+        assert!(wool.len() >= 16 && wool.iter().all(|s| s.id != 0));
     }
 }

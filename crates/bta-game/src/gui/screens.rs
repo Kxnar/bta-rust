@@ -4,9 +4,9 @@ use super::achievements::{TOAST_SECONDS, toast_slide};
 use super::recipes::{Category, Choice, RecipeBook};
 use super::{
     Action, BUTTON_TEXT, CONTAINER_TEXT, GRAY, GuiContext, GuiState, SPLASH, Screen, Ui, WHITE,
-    draw_item_icon, draw_stack, item_name,
+    draw_item_icon, draw_stack, stack_name,
 };
-use crate::config::{KEYBINDS, key_display};
+use crate::config::key_display;
 use bta_world::{BlockPos, ItemStack};
 use std::time::Instant;
 
@@ -40,6 +40,8 @@ type GuidePlace = (Category, usize, Option<GuideFilter>);
 
 #[derive(Clone, Debug)]
 pub struct GuideState {
+    /// Showing the closed front cover (`GuidebookPageCover`).
+    pub cover: bool,
     pub category: Category,
     pub spread: usize,
     /// "Recipes for X" / "Uses of X" lookups.
@@ -50,6 +52,7 @@ pub struct GuideState {
 impl Default for GuideState {
     fn default() -> Self {
         Self {
+            cover: true,
             category: Category::Crafting,
             spread: 0,
             filter: None,
@@ -81,6 +84,38 @@ fn ay(a: &bta_core::registry::AchievementDef) -> i32 {
 }
 
 const PAGE_W: f32 = 158.0;
+
+/// `ScreenGuidebook` sections: `(label, icon, ribbon color, outline color)`.
+pub const GUIDE_TABS: [(&str, &str, u32, u32); 8] = [
+    (
+        "Cover",
+        "minecraft:block/motion_sensor_active",
+        10759465,
+        12753692,
+    ),
+    ("Index", "minecraft:item/tool_compass", 38143, 12753692),
+    ("Search", "minecraft:block/glass", 8421504, 16777215),
+    ("Crafting", "minecraft:block/workbench", 11035445, 10823970),
+    (
+        "Furnace",
+        "minecraft:block/furnace_stone_active",
+        6316128,
+        4210752,
+    ),
+    (
+        "Blast Furnace",
+        "minecraft:block/furnace_blast_active",
+        10526880,
+        8421504,
+    ),
+    (
+        "Trommel",
+        "minecraft:block/trommel_active",
+        2105376,
+        4210752,
+    ),
+    ("Mobs", "minecraft:item/bone", 6723115, 12753692),
+];
 const PAGE_H: f32 = 220.0;
 
 fn per_page(c: Category) -> usize {
@@ -88,15 +123,6 @@ fn per_page(c: Category) -> usize {
         Category::Crafting => 3,
         Category::Furnace | Category::Blast => 8,
         Category::Trommel => 1,
-    }
-}
-
-fn icon_for(c: Category) -> &'static str {
-    match c {
-        Category::Crafting => "minecraft:block/workbench",
-        Category::Furnace => "minecraft:block/furnace_stone_idle",
-        Category::Blast => "minecraft:block/furnace_blast_idle",
-        Category::Trommel => "minecraft:block/trommel_idle",
     }
 }
 
@@ -310,7 +336,104 @@ impl GuiState {
         self.guide.spread = 0;
     }
 
-    /// `ScreenGuidebook`: two pages of recipes with bookmark tabs per category.
+    /// Open the guidebook on its front cover (first open, `R` with no slot).
+    pub fn open_guidebook_cover(&mut self) {
+        self.guide.cover = true;
+        self.push(Screen::Guidebook);
+    }
+
+    /// Jump to ribbon `i` (`GUIDE_TABS`).
+    fn guide_select(&mut self, i: usize) {
+        self.guide.cover = i == 0 || i == 7;
+        self.guide.filter = None;
+        self.guide.spread = 0;
+        self.guide.history.clear();
+        self.guide.category = match i {
+            4 => Category::Furnace,
+            5 => Category::Blast,
+            6 => Category::Trommel,
+            _ => Category::Crafting,
+        };
+    }
+
+    /// `ScreenGuidebook$Tab`: eight `36x24` ribbons at `bookX - 36, bookY + 7 + 26 i`
+    /// (the selected one sticks out 16 px further), tinted with the bytecode color
+    /// pairs, each with its section icon. Returns a clicked ribbon.
+    fn guide_ribbons(
+        &mut self,
+        ui: &mut Ui<'_>,
+        ctx: &GuiContext<'_>,
+        book_x: f32,
+        book_y: f32,
+        selected: usize,
+    ) -> Option<usize> {
+        let rgb = |c: u32| [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255];
+        let mut clicked = None;
+        let mut tip = None;
+        for (i, (label, icon, fill, line)) in GUIDE_TABS.iter().enumerate() {
+            let y = book_y + 7.0 + 26.0 * i as f32;
+            let x = book_x - 36.0 + if i == selected { 0.0 } else { 16.0 };
+            let fill_r = [x, y, 98.0, 24.0];
+            if super::sheets::atlas().is_some() {
+                ui.sheet_tinted("guidebook", [158.0, 0.0, 98.0, 24.0], fill_r, rgb(*fill));
+                ui.sheet_tinted("guidebook", [158.0, 24.0, 98.0, 24.0], fill_r, rgb(*line));
+            } else {
+                ui.fill([x, y, 36.0, 24.0], rgb(*fill));
+            }
+            if let Some(id) = ns_item(ctx, icon) {
+                draw_item_icon(ui, ctx, ItemStack::new(id, 1), x + 15.0, y + 4.0, 16.0);
+            }
+            let hit = [x, y, book_x - x, 24.0];
+            if ui.hovered(hit) {
+                tip = Some(label.to_string());
+                if ui.input.pressed && !ui.consumed {
+                    ui.consumed = true;
+                    ui.clicks += 1;
+                    clicked = Some(i);
+                }
+            }
+        }
+        if let Some(t) = tip {
+            self.guide_tip = Some(t);
+        }
+        clicked
+    }
+
+    /// `GuidebookPageCover`: the closed red and gold book with the version.
+    fn guidebook_cover(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>) {
+        let (lw, lh) = (ui.lw, ui.lh);
+        let bx = ((lw - PAGE_W) / 2.0).floor();
+        let by = ((lh - PAGE_H) / 2.0).floor().max(0.0);
+        if let Some(i) = self.guide_ribbons(ui, ctx, bx, by, 0) {
+            self.guide_select(i);
+        }
+        let r = [bx, by, PAGE_W, PAGE_H];
+        if !ui.sheet("guide_cover", [0.0, 0.0, PAGE_W, PAGE_H], bx, by) {
+            ui.fill(r, [0xA4, 0x10, 0x04, 255]);
+            ui.centered(
+                bx + PAGE_W / 2.0,
+                by + 60.0,
+                "BTA! GUIDEBOOK",
+                [0xF0, 0xC8, 0x20, 255],
+            );
+        }
+        let v = "8.0.1";
+        ui.centered(
+            bx + PAGE_W / 2.0 + 1.0,
+            by + 153.0,
+            v,
+            [0xC2, 0x9B, 0x1C, 255],
+        );
+        if ui.hovered(r) && ui.input.pressed && !ui.consumed {
+            ui.consumed = true;
+            ui.clicks += 1;
+            self.guide.cover = false;
+            self.guide.category = Category::Crafting;
+            self.guide.spread = 0;
+        }
+    }
+
+    /// `ScreenGuidebook`: two pages of recipes with bookmark ribbons per section.
     pub(super) fn guidebook(
         &mut self,
         ui: &mut Ui<'_>,
@@ -319,12 +442,31 @@ impl GuiState {
     ) {
         let _ = out;
         ui.world_scrim();
+        self.guide_tip = None;
+        if self.guide.cover {
+            self.guidebook_cover(ui, ctx);
+            if let Some(t) = self.guide_tip.take() {
+                ui.tooltip(&[t]);
+            }
+            return;
+        }
         let book = RecipeBook::shared(&ctx.assets.registry);
         let (lw, lh) = (ui.lw, ui.lh);
         let cx = (lw / 2.0).floor();
         let py = ((lh - PAGE_H) / 2.0).floor().max(0.0);
         let left = [cx - PAGE_W, py];
         let right = [cx, py];
+        // Bookmark ribbons on the left edge, tucked under the pages.
+        let selected = match (&self.guide.filter, self.guide.category) {
+            (Some(_), _) => 1,
+            (None, Category::Crafting) => 3,
+            (None, Category::Furnace) => 4,
+            (None, Category::Blast) => 5,
+            (None, Category::Trommel) => 6,
+        };
+        if let Some(i) = self.guide_ribbons(ui, ctx, left[0], py, selected) {
+            self.guide_select(i);
+        }
         // Left page mirrored, right page as drawn in the sheet.
         if let Some(uv) =
             super::sheets::atlas().and_then(|a| a.uv("guidebook", [0.0, 0.0, PAGE_W, PAGE_H]))
@@ -343,33 +485,6 @@ impl GuiState {
             );
         } else {
             ui.panel([left[0], left[1], PAGE_W * 2.0, PAGE_H]);
-        }
-        // Bookmark tabs on the right edge.
-        for (i, c) in Category::ALL.iter().enumerate() {
-            let y = py + 8.0 + i as f32 * 26.0;
-            let selected = *c == self.guide.category && self.guide.filter.is_none();
-            let (src, x) = if selected {
-                ([163.0, 0.0, 31.0, 24.0], right[0] + PAGE_W + 5.0 - 5.0)
-            } else {
-                ([157.0, 48.0, 32.0, 24.0], right[0] + PAGE_W - 1.0)
-            };
-            let r = [x, y, src[2], src[3]];
-            if !ui.sheet("guidebook", src, r[0], r[1]) {
-                ui.panel(r);
-            }
-            if let Some(id) = ns_item(ctx, icon_for(*c)) {
-                draw_item_icon(ui, ctx, ItemStack::new(id, 1), x + 8.0, y + 4.0, 16.0);
-            }
-            if ui.hovered(r) {
-                ui.tooltip(&[format!("{} ({})", c.label(), book.category(*c).len())]);
-                if ui.input.pressed {
-                    ui.consumed = true;
-                    self.guide.category = *c;
-                    self.guide.filter = None;
-                    self.guide.spread = 0;
-                    self.guide.history.clear();
-                }
-            }
         }
         let entries = self.guide_entries(&book);
         let per = per_page(self.guide.category);
@@ -442,7 +557,8 @@ impl GuiState {
                         ui.sheet("guidebook", [234.0, 0.0, 22.0, 15.0], x0 + 22.0, y + 1.0);
                         self.guide_slot(ui, ctx, x0 + 48.0, y, e.output, &mut hover, None);
                         if let Some(o) = e.output {
-                            let name = ui.ellipsize(&item_name(ctx.assets, o.id), PAGE_W - 92.0);
+                            let name =
+                                ui.ellipsize(&stack_name(ctx.assets, o.id, o.meta), PAGE_W - 92.0);
                             ui.text_flat(x0 + 68.0, y + 4.0, &name, CONTAINER_TEXT);
                         }
                     }
@@ -458,7 +574,8 @@ impl GuiState {
                             input,
                         );
                         if let Some(s) = input.and_then(|c| c.shown(tick)) {
-                            let name = ui.ellipsize(&item_name(ctx.assets, s.id), PAGE_W - 50.0);
+                            let name =
+                                ui.ellipsize(&stack_name(ctx.assets, s.id, s.meta), PAGE_W - 50.0);
                             ui.text_flat(x0 + 22.0, y0 + 4.0, &name, CONTAINER_TEXT);
                         }
                         let total: f64 = e.weighted.iter().map(|w| w.weight).sum();
@@ -531,7 +648,7 @@ impl GuiState {
         }
         // Click-to-jump: left = how to make it, right = what it is used in.
         if let Some((stack, extra)) = hover {
-            let name = item_name(ctx.assets, stack.id);
+            let name = stack_name(ctx.assets, stack.id, stack.meta);
             let made = book.producing(stack.id).to_vec();
             let used = book.using(stack.id).to_vec();
             let mut lines = vec![name.clone()];
@@ -551,7 +668,42 @@ impl GuiState {
             } else if ui.input.right_pressed && !used.is_empty() {
                 self.guide_jump(&book, format!("Uses of {name}"), used);
             }
+        } else if let Some(t) = self.guide_tip.take() {
+            ui.tooltip(&[t]);
         }
+    }
+
+    /// `KEY_SHOW_RECIPE` (`R`) / `KEY_SHOW_USAGE` (`U`) on an item: open the
+    /// guidebook on its recipes or uses. Returns false when there are none.
+    pub fn guide_lookup(
+        &mut self,
+        ctx_reg: &bta_core::registry::RegistryBundle,
+        name: String,
+        id: u16,
+        usage: bool,
+    ) -> bool {
+        let book = RecipeBook::shared(ctx_reg);
+        let list = if usage {
+            book.using(id).to_vec()
+        } else {
+            book.producing(id).to_vec()
+        };
+        if list.is_empty() {
+            return false;
+        }
+        self.guide.cover = false;
+        self.guide.filter = None;
+        self.guide.history.clear();
+        let label = if usage {
+            format!("Uses of {name}")
+        } else {
+            format!("Recipes for {name}")
+        };
+        self.guide_jump(&book, label, list);
+        if self.top() != Some(&Screen::Guidebook) {
+            self.push(Screen::Guidebook);
+        }
+        true
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -865,74 +1017,6 @@ impl GuiState {
         ) {
             out.push(Action::SignDone(sign.pos, sign.lines.clone()));
             self.sign = None;
-            self.pop();
-        }
-    }
-
-    // ------------------------------------------------------------- controls
-
-    /// `GuiControls`: click a binding, then press the new key (Escape cancels).
-    pub(super) fn controls(
-        &mut self,
-        ui: &mut Ui<'_>,
-        ctx: &mut GuiContext<'_>,
-        out: &mut Vec<Action>,
-    ) {
-        let (lw, lh) = (ui.lw, ui.lh);
-        let cx = (lw / 2.0).floor();
-        if ctx.sim.is_some() {
-            ui.world_scrim();
-        } else {
-            ui.dirt_background();
-        }
-        ui.centered(cx, 12.0, "Controls", WHITE);
-        if let Some(action) = self.rebinding
-            && let Some(key) = ui.input.key.clone()
-        {
-            if key != "Escape" {
-                ctx.config.keybinds.insert(action.to_string(), key);
-                out.push(Action::ConfigChanged { rebuild: false });
-            }
-            self.rebinding = None;
-        }
-        let rows = KEYBINDS.len().div_ceil(2);
-        let top = 28.0;
-        let visible = ((lh - top - 34.0) / 22.0).floor().max(1.0) as usize;
-        let max_scroll = rows.saturating_sub(visible);
-        if ui.input.scroll != 0.0 {
-            self.scroll = (self.scroll - ui.input.scroll).clamp(0.0, max_scroll as f32);
-        }
-        let first = self.scroll as usize;
-        for (i, (action, label, _)) in KEYBINDS.iter().enumerate() {
-            let row = i / 2;
-            if row < first || row >= first + visible {
-                continue;
-            }
-            let x = cx - 155.0 + (i % 2) as f32 * 160.0;
-            let y = top + (row - first) as f32 * 22.0;
-            let key = ctx.config.key_for(action).to_string();
-            let clash = KEYBINDS
-                .iter()
-                .any(|(a, _, _)| a != action && ctx.config.key_for(a) == key);
-            let shown = if self.rebinding == Some(*action) {
-                "> ??? <".to_string()
-            } else if clash {
-                format!("§c{}", key_display(&key))
-            } else {
-                key_display(&key)
-            };
-            if ui.button([x, y, 70.0, 20.0], &shown, true) {
-                self.rebinding = Some(action);
-            }
-            ui.text(x + 76.0, y + 6.0, label, WHITE);
-        }
-        let by = lh - 26.0;
-        if ui.button([cx - 155.0, by, 150.0, 20.0], "Reset Keys", true) {
-            ctx.config.keybinds = crate::config::default_keybinds();
-            out.push(Action::ConfigChanged { rebuild: false });
-        }
-        if ui.button([cx + 5.0, by, 150.0, 20.0], "Done", true) {
-            self.rebinding = None;
             self.pop();
         }
     }

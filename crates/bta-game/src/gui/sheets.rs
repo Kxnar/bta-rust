@@ -36,6 +36,16 @@ pub const SHEETS: &[(&str, &str, Option<[u32; 4]>)] = &[
         Some([0, 0, 176, 166]),
     ),
     (
+        "activator",
+        "gui/container/activator.png",
+        Some([0, 0, 190, 166]),
+    ),
+    (
+        "flag_editor",
+        "gui/container/flag_editor.png",
+        Some([0, 0, 176, 255]),
+    ),
+    (
         "trommel",
         "gui/container/trommel.png",
         Some([0, 0, 256, 192]),
@@ -77,6 +87,66 @@ pub const SHEETS: &[(&str, &str, Option<[u32; 4]>)] = &[
         None,
     ),
     ("toast", "gui/sprites/toast.png", None),
+    (
+        "toast_music",
+        "gui/sprites/toast_music.png",
+        Some([0, 0, 160, 32]),
+    ),
+    (
+        "guide_cover",
+        "gui/container/guidebook/cover.png",
+        Some([0, 0, 256, 256]),
+    ),
+    (
+        "guide_mob",
+        "gui/container/guidebook/mob.png",
+        Some([0, 0, 256, 256]),
+    ),
+    (
+        "switch",
+        "gui/sprites/widgets/switch/switch.png",
+        Some([0, 0, 200, 20]),
+    ),
+    (
+        "switch_hl",
+        "gui/sprites/widgets/switch/switch_highlighted.png",
+        Some([0, 0, 200, 20]),
+    ),
+    (
+        "switch_bg",
+        "gui/sprites/widgets/switch/switch_background.png",
+        Some([0, 0, 200, 20]),
+    ),
+    (
+        "switch_dis",
+        "gui/sprites/widgets/switch/switch_disabled.png",
+        Some([0, 0, 200, 20]),
+    ),
+    (
+        "slider_bg",
+        "gui/sprites/widgets/slider/slider_background.png",
+        Some([0, 0, 200, 20]),
+    ),
+    (
+        "slider",
+        "gui/sprites/widgets/slider/slider.png",
+        Some([0, 0, 8, 20]),
+    ),
+    (
+        "slider_hl",
+        "gui/sprites/widgets/slider/slider_highlighted.png",
+        Some([0, 0, 8, 20]),
+    ),
+    (
+        "button",
+        "gui/sprites/widgets/button/button.png",
+        Some([0, 0, 200, 20]),
+    ),
+    (
+        "button_hl",
+        "gui/sprites/widgets/button/button_highlighted.png",
+        Some([0, 0, 200, 20]),
+    ),
     ("guide_slot", "gui/sprites/screen/guidebook/slot.png", None),
 ];
 
@@ -255,9 +325,11 @@ fn atlas_path(assets: &PreparedAssets) -> PathBuf {
         .chars()
         .filter(|c| c.is_ascii_alphanumeric())
         .collect();
-    crate::config::data_dir()
-        .join("gui-cache")
-        .join(format!("sheets-{tag}-x{ATLAS_UPSCALE}-v1.png"))
+    crate::config::data_dir().join("gui-cache").join(format!(
+        "sheets-{tag}-x{ATLAS_UPSCALE}-v{}-{}.png",
+        2,
+        SHEETS.len()
+    ))
 }
 
 /// Install the sheet atlas (logging failures) and share the assets.
