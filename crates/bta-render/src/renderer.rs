@@ -726,15 +726,14 @@ impl BtaRenderer {
             );
         }
         let prefix = self.sprites.len();
-        let mut resolved = std::mem::take(&mut self.sprites);
-        let mut tail = Vec::new();
-        ui.resolve(&self.assets.font, &self.assets.gui_sprites, &mut tail);
-        for s in &mut tail {
+        ui.resolve(
+            &self.assets.font,
+            &self.assets.gui_sprites,
+            &mut self.sprites,
+        );
+        for s in &mut self.sprites[prefix..] {
             s.fit_texture(&self.atlas.sprite_sizes);
         }
-        resolved.truncate(prefix);
-        resolved.append(&mut tail);
-        self.sprites = resolved;
         self.ui.write(d, q, &self.sprites);
         let scene_ref = &self.scene;
         let height_fn = |x: i32, z: i32| {
