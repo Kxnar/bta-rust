@@ -1,0 +1,187 @@
+//! Compiles and runs the bundled headless Java exporter against the user's BTA JAR.
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{Context, Result, bail};
+use sha2::{Digest, Sha256};
+
+/// Java 17 source, embedded so the Rust binary is self-contained.
+pub const EXPORTER_SOURCE: &str = include_str!("../java/BtaExporter.java");
+const EXPORTER_CLASS: &str = "BtaExporter";
+const EXPORT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+
+#[derive(Debug, Clone)]
+pub struct JavaTools {
+    pub java: PathBuf,
+    pub javac: PathBuf,
+}
+
+/// Locate `java`/`javac`: `$JAVA_HOME/bin` first, then `$PATH`.
+pub fn find_java() -> Result<JavaTools> {
+    let from_home = std::env::var_os("JAVA_HOME").map(|h| PathBuf::from(h).join("bin"));
+    let find = |name: &str| -> Option<PathBuf> {
+        if let Some(b) = &from_home {
+            let p = b.join(name);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        std::env::split_paths(&std::env::var_os("PATH")?)
+            .map(|d| d.join(name))
+            .find(|p| p.is_file())
+    };
+    match (find("java"), find("javac")) {
+        (Some(java), Some(javac)) => Ok(JavaTools { java, javac }),
+        _ => bail!(
+            "a Java 17+ JDK (java + javac) is required to export BTA registries; set JAVA_HOME or add it to PATH"
+        ),
+    }
+}
+
+fn classpath(jar: &Path, extra: &[PathBuf], classes: Option<&Path>) -> std::ffi::OsString {
+    let mut parts: Vec<PathBuf> = vec![jar.to_path_buf()];
+    parts.extend(extra.iter().cloned());
+    if let Some(c) = classes {
+        parts.push(c.to_path_buf());
+    }
+    std::env::join_paths(parts).unwrap_or_default()
+}
+
+/// Compile the exporter into `<build_root>/<key>/classes` (reused when the source and
+/// JAR are unchanged) and return the classes directory.
+pub fn compile(
+    tools: &JavaTools,
+    jar: &Path,
+    jar_sha256: &str,
+    extra_cp: &[PathBuf],
+    build_root: &Path,
+) -> Result<PathBuf> {
+    let mut h = Sha256::new();
+    h.update(EXPORTER_SOURCE.as_bytes());
+    h.update(jar_sha256.as_bytes());
+    let key = hex(&h.finalize())[..16].to_string();
+    let dir = build_root.join(key);
+    let classes = dir.join("classes");
+    let done = dir.join("compiled.ok");
+    if done.is_file() && classes.join(format!("{EXPORTER_CLASS}.class")).is_file() {
+        return Ok(classes);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&classes)?;
+    let src = dir.join(format!("{EXPORTER_CLASS}.java"));
+    std::fs::write(&src, EXPORTER_SOURCE)?;
+    let out = Command::new(&tools.javac)
+        .args(["-nowarn", "-encoding", "UTF-8", "-cp"])
+        .arg(classpath(jar, extra_cp, None))
+        .arg("-d")
+        .arg(&classes)
+        .arg(&src)
+        .stdin(Stdio::null())
+        .output()
+        .with_context(|| format!("running {}", tools.javac.display()))?;
+    if !out.status.success() {
+        bail!(
+            "javac failed for BtaExporter.java:\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+    std::fs::write(&done, b"ok")?;
+    Ok(classes)
+}
+
+/// Run the exporter headlessly; writes `RegistryBundle` JSON to `out_json`.
+/// `work_dir` holds the throwaway game directory and logs.
+pub fn run(
+    tools: &JavaTools,
+    jar: &Path,
+    extra_cp: &[PathBuf],
+    classes: &Path,
+    work_dir: &Path,
+    out_json: &Path,
+) -> Result<Duration> {
+    let t0 = Instant::now();
+    let game_dir = work_dir.join("exporter-game");
+    let _ = std::fs::remove_dir_all(&game_dir);
+    std::fs::create_dir_all(&game_dir)?;
+    let log_path = work_dir.join("exporter.log");
+    let log = std::fs::File::create(&log_path)?;
+    let mut child = Command::new(&tools.java)
+        .env_remove("DISPLAY")
+        .env_remove("WAYLAND_DISPLAY")
+        .arg("-Djava.awt.headless=true")
+        .arg("-Xss4m")
+        .arg("-cp")
+        .arg(classpath(jar, extra_cp, Some(classes)))
+        .arg(EXPORTER_CLASS)
+        .arg(&game_dir)
+        .arg(out_json)
+        .current_dir(&game_dir)
+        .stdin(Stdio::null())
+        .stdout(log.try_clone()?)
+        .stderr(log)
+        .spawn()
+        .with_context(|| format!("running {}", tools.java.display()))?;
+    let status = loop {
+        if let Some(s) = child.try_wait()? {
+            break s;
+        }
+        if t0.elapsed() > EXPORT_TIMEOUT {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!(
+                "BtaExporter timed out after {:?}; see {}",
+                EXPORT_TIMEOUT,
+                log_path.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let _ = std::fs::remove_dir_all(&game_dir);
+    if !status.success() || !out_json.is_file() {
+        let log = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let tail: Vec<&str> = log
+            .lines()
+            .rev()
+            .take(40)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        bail!(
+            "BtaExporter failed ({status}); last log lines:\n{}",
+            tail.join("\n")
+        );
+    }
+    Ok(t0.elapsed())
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    use std::fmt::Write;
+    bytes
+        .iter()
+        .fold(String::with_capacity(bytes.len() * 2), |mut s, b| {
+            let _ = write!(s, "{b:02x}");
+            s
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_is_embedded() {
+        assert!(EXPORTER_SOURCE.contains("public final class BtaExporter"));
+        assert!(
+            EXPORTER_SOURCE.contains("java.awt")
+                || EXPORTER_SOURCE.contains("Proxy.newProxyInstance")
+        );
+    }
+
+    #[test]
+    fn hex_encoding() {
+        assert_eq!(hex(&[0x00, 0xab, 0x10]), "00ab10");
+    }
+}

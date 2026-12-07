@@ -4,9 +4,14 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[[bin]]
+name = "bta-prepare"
+path = "src/bin/bta-prepare.rs"
+
 [dependencies]
 anyhow.workspace = true
 bincode.workspace = true
+bta-assets.workspace = true
 bta-core.workspace = true
 crc32fast.workspace = true
 dirs.workspace = true
