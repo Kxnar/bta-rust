@@ -23,28 +23,36 @@ fn ms_since(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }
 
-/// Draw the HUD (with F3) for a headless frame.
+/// HUD settings for a headless frame.
+#[derive(Clone, Copy)]
+struct Hud<'a> {
+    info: &'a SystemInfo,
+    debug: &'a DebugInfo,
+    f3: bool,
+}
+
+/// Draw the HUD (optionally with F3) for a headless frame.
 fn hud_list(
     renderer: &BtaRenderer,
     assets: &PreparedAssets,
     sim: &Sim,
-    info: &SystemInfo,
-    debug: &DebugInfo,
+    hud: Hud<'_>,
 ) -> UiDrawList {
     let (w, h) = renderer.gpu.dimensions();
     let mut list = UiDrawList::new();
     let mut gui = GuiState::default();
-    gui.show_f3 = true;
+    gui.show_f3 = hud.f3;
     let mut config = GameConfig::default();
     let icon = |id| renderer.item_icon_layer(id);
+    let measure = |t: &str| renderer.measure_text(t, 1.0);
     let mut ctx = GuiContext {
         config: &mut config,
         sim: Some(sim),
         assets,
         icon: &icon,
-        info,
-        debug: Some(debug),
-        oxygen: None,
+        measure: &measure,
+        info: hud.info,
+        debug: Some(hud.debug),
         preparing: false,
     };
     gui.draw(&mut list, w as f32, h as f32, &UiInput::default(), &mut ctx);
@@ -70,13 +78,16 @@ fn debug_info(stats: Option<&FrameStats>, frames: &[f64], sim: &Sim, rd: u32) ->
     }
 }
 
-/// Render one frame of the player's view (optionally with HUD).
+/// Render one frame of the player's view (optionally with HUD) with the full
+/// simulation-driven details: BTA atmosphere, first-person hand, selection, mobs.
 fn render_view(
     renderer: &mut BtaRenderer,
     assets: &PreparedAssets,
     sim: &Sim,
     fov: f32,
-    hud: Option<(&SystemInfo, &DebugInfo)>,
+    render_distance: u32,
+    show_hand: bool,
+    hud: Option<Hud<'_>>,
 ) -> Result<FrameStats> {
     let input = app::frame_input(
         sim,
@@ -84,13 +95,14 @@ fn render_view(
         fov,
         0.0,
         |id| renderer.item_icon_layer(id),
-        hud.is_some(),
+        show_hand,
     );
+    let details = app::frame_details(sim, render_distance, 0.0, show_hand);
     let ui = match hud {
-        Some((info, debug)) => hud_list(renderer, assets, sim, info, debug),
+        Some(hud) => hud_list(renderer, assets, sim, hud),
         None => UiDrawList::new(),
     };
-    renderer.render_frame(&input, &ui)
+    renderer.render_frame_with_details(&input, &details, &ui)
 }
 
 fn write_png(renderer: &BtaRenderer, path: &Path) -> Result<u64> {
@@ -236,8 +248,20 @@ pub fn run_headless(
     let mut last: Option<FrameStats> = None;
     for i in 0..frames {
         let debug = debug_info(last.as_ref(), &times, &sim, opts.render_distance);
-        let hud = opts.hud.then_some((&info, &debug));
-        let stats = render_view(&mut renderer, &assets, &sim, opts.fov, hud)?;
+        let hud = opts.hud.then_some(Hud {
+            info: &info,
+            debug: &debug,
+            f3: opts.f3,
+        });
+        let stats = render_view(
+            &mut renderer,
+            &assets,
+            &sim,
+            opts.fov,
+            opts.render_distance,
+            true,
+            hud,
+        )?;
         if i >= warmup {
             times.push(stats.frame_time_ms);
             submit.push(stats.cpu_submit_ms);
@@ -366,8 +390,20 @@ pub fn run_rendered_scenario(
         let mut stats = None;
         for _ in 0..3 {
             let debug = debug_info(stats.as_ref(), &frame_times, sim, radius);
-            let hud = opts.hud.then_some((&info, &debug));
-            stats = Some(render_view(&mut renderer, &assets, sim, opts.fov, hud)?);
+            let hud = opts.hud.then_some(Hud {
+                info: &info,
+                debug: &debug,
+                f3: opts.f3,
+            });
+            stats = Some(render_view(
+                &mut renderer,
+                &assets,
+                sim,
+                opts.fov,
+                radius,
+                true,
+                hud,
+            )?);
             frame_times.push(stats.as_ref().unwrap().frame_time_ms);
         }
         let stats = stats.unwrap();
@@ -564,7 +600,15 @@ pub fn render_bench(opts: &RenderBenchOptions) -> Result<RenderBenchReport> {
             renderer.set_season(sim.seasons);
             renderer.sync_world(&mut sim.world, sim.player.eye())?;
         }
-        let stats = render_view(&mut renderer, &assets, &sim, 70.0, None)?;
+        let stats = render_view(
+            &mut renderer,
+            &assets,
+            &sim,
+            70.0,
+            opts.render_distance,
+            false,
+            None,
+        )?;
         loop_ms.push(ms_since(t));
         frame_ms.push(stats.frame_time_ms);
         submit += stats.cpu_submit_ms;
@@ -673,11 +717,11 @@ mod tests {
         assert!(m.drawn_quads > 0 && m.screenshot_bytes.unwrap() > 0);
     }
 
-    /// Render every GUI screen offscreen (title, worlds, create, options, pause,
-    /// inventory) and check each produced a varied image. Skipped without assets/GPU.
+    /// Render every GUI screen and HUD variant offscreen at 1280x720 into
+    /// `/tmp/bta-parity-gui/` (or `$BTA_PARITY_GUI_DIR`) and check each produced a
+    /// varied image. Skipped without prepared assets or a GPU adapter.
     #[test]
     fn gui_screens_render_offscreen() {
-        use crate::gui::{InvTab, Screen};
         let Some(assets) =
             crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root())
                 .ok()
@@ -686,86 +730,301 @@ mod tests {
             eprintln!("skipping: no prepared BTA assets");
             return;
         };
-        let assets = Arc::new(assets);
+        let dir = std::env::var_os("BTA_PARITY_GUI_DIR")
+            .map_or_else(|| PathBuf::from("/tmp/bta-parity-gui"), PathBuf::from);
+        match gallery::render(Arc::new(assets), &dir, 1280, 720) {
+            Ok(shots) => {
+                for (name, path, colors) in shots {
+                    println!("{name}: {} ({colors} colors)", path.display());
+                    assert!(colors > 8, "{name} looks blank");
+                }
+            }
+            Err(e) if format!("{e:#}").contains("adapter") => eprintln!("skipping: {e:#}"),
+            Err(e) => panic!("{e:#}"),
+        }
+    }
+}
+
+/// Offscreen gallery of every GUI screen, used by the GUI parity test.
+#[cfg(test)]
+mod gallery {
+    use super::*;
+    use crate::gui::{InvTab, Screen};
+    use bta_world::{ItemStack, inventory::block_item};
+
+    fn find_item(reg: &bta_core::registry::RegistryBundle, needle: &str) -> Option<u16> {
+        reg.items
+            .iter()
+            .find(|i| i.namespace_id.contains(needle))
+            .map(|i| i.id)
+    }
+
+    struct Shot {
+        name: &'static str,
+        stack: Vec<Screen>,
+        tab: InvTab,
+        with_sim: bool,
+        f3: bool,
+        /// Cursor in logical GUI pixels.
+        mouse: [f32; 2],
+        setup: fn(&mut Sim),
+    }
+
+    pub fn render(
+        assets: Arc<PreparedAssets>,
+        dir: &Path,
+        width: u32,
+        height: u32,
+    ) -> Result<Vec<(&'static str, PathBuf, usize)>> {
+        std::fs::create_dir_all(dir)?;
+        let rd = 6;
         let config = RendererConfig {
-            width: 854,
-            height: 480,
-            view_distance: 64.0,
+            width,
+            height,
+            view_distance: rd as f32 * 16.0,
             ..Default::default()
         };
-        let mut r = match BtaRenderer::new_headless(assets.clone(), config) {
-            Ok(r) => r,
-            Err(e) => {
-                eprintln!("skipping: {e:#}");
-                return;
-            }
-        };
+        let mut r = BtaRenderer::new_headless(assets.clone(), config)?;
         let mut info = app::system_info(&r, true);
         info.cache = Some("/cache/bta-rust/v8.0.1".into());
-        let mut sim = Sim::with_registry(
-            World::new(5, bta_world::WorldType::Flat),
-            Arc::new(assets.registry.clone()),
-        )
-        .unwrap();
+        let temp = TempDir::new("gui-gallery")?;
+        let world = World::create_new(
+            temp.path().join("world"),
+            "Gallery",
+            12345,
+            bta_world::WorldType::OverworldDefault,
+        )?;
+        let mut sim = Sim::with_registry(world, Arc::new(assets.registry.clone()))?;
+        app::apply_camera(
+            &mut sim,
+            Camera {
+                pos: [0.5, 100.0, 0.5],
+                yaw: 45.0,
+                pitch: 20.0,
+            },
+        );
+        let c = streaming::player_chunk(&sim);
+        sim.world
+            .ensure_chunks(streaming::spiral(rd).iter().map(|&(dx, dz)| ChunkPos {
+                x: c.x + dx,
+                z: c.z + dz,
+            }))?;
+        let reg = sim.registry.clone();
+        let mut put = |slot: usize, id: Option<u16>, n: u16| {
+            if let Some(id) = id {
+                sim.inventory.slots[slot] = Some(ItemStack::new(id, n));
+            }
+        };
+        let block = |ns: &str| {
+            reg.blocks
+                .iter()
+                .find(|b| b.namespace_id == format!("minecraft:block/{ns}"))
+                .map(|b| block_item(&reg, b.id))
+        };
+        put(0, block("grass"), 64);
+        put(1, block("torch_coal"), 32);
+        put(2, find_item(&reg, "pickaxe_iron"), 1);
+        put(3, block("stone"), 48);
+        put(4, find_item(&reg, "food_apple"), 5);
+        put(5, block("planks_oak"), 16);
+        put(6, find_item(&reg, "sword_iron"), 1);
+        put(9, block("dirt"), 12);
+        put(12, find_item(&reg, "item/stick"), 7);
+        put(13, block("log_oak"), 20);
+        put(20, block("leaves_oak"), 64);
+        put(30, block("sand"), 33);
+        put(31, block("cobble_stone"), 64);
+        put(32, block("glass"), 9);
         sim.player.creative = true;
-        sim.inventory.slots[0] = Some(bta_world::ItemStack::new(
-            bta_world::inventory::block_item(&sim.registry, 50),
-            64,
-        ));
-        sim.inventory.slots[12] = Some(bta_world::ItemStack::new(
-            bta_world::inventory::block_item(&sim.registry, 280),
-            7,
-        ));
-        r.flush_all_meshes(&mut sim.world, sim.player.eye())
-            .unwrap();
-        let dir = std::env::temp_dir().join("bta-rust-gui-test");
-        std::fs::create_dir_all(&dir).unwrap();
-        let screens: [(&str, Vec<Screen>, bool); 6] = [
-            ("title", vec![Screen::Title], false),
-            ("worlds", vec![Screen::Title, Screen::Worlds], false),
-            ("create", vec![Screen::Title, Screen::Create], false),
-            ("options", vec![Screen::Pause, Screen::Options], true),
-            ("pause", vec![Screen::Pause], true),
-            ("inventory", vec![Screen::Inventory], true),
+
+        fn none(_: &mut Sim) {}
+        fn survival(sim: &mut Sim) {
+            sim.player.creative = false;
+            sim.player.flying = false;
+            sim.player.health = 13;
+            sim.player.armor_points = 7;
+            sim.player.air_supply = 152;
+            sim.inventory.selected = 1;
+        }
+        fn creative_arm(sim: &mut Sim) {
+            sim.player.creative = true;
+            sim.inventory.selected = 8;
+        }
+        fn grass_in_hand(sim: &mut Sim) {
+            survival(sim);
+            sim.player.air_supply = 300;
+            sim.inventory.selected = 0;
+        }
+        fn dead(sim: &mut Sim) {
+            survival(sim);
+            sim.player.health = 0;
+            sim.player.dead = true;
+        }
+        let (lw, lh) = (
+            (width as f32 / crate::gui::gui_scale(width as f32, height as f32)).ceil(),
+            (height as f32 / crate::gui::gui_scale(width as f32, height as f32)).ceil(),
+        );
+        let cx = (lw / 2.0).floor();
+        let gx = ((lw - 176.0) / 2.0).floor();
+        let gy = ((lh - 166.0) / 2.0).floor();
+        let q = (lh / 4.0).floor();
+        let shot = |name, stack, mouse, with_sim, setup| Shot {
+            name,
+            stack,
+            tab: InvTab::Inventory,
+            with_sim,
+            f3: false,
+            mouse,
+            setup,
+        };
+        let shots = vec![
+            shot("title", vec![Screen::Title], [cx, q + 58.0], false, none),
+            shot(
+                "worlds",
+                vec![Screen::Title, Screen::Worlds],
+                [cx + 60.0, lh - 42.0],
+                false,
+                none,
+            ),
+            shot(
+                "create",
+                vec![Screen::Title, Screen::Worlds, Screen::Create],
+                [cx, 136.0],
+                false,
+                none,
+            ),
+            shot(
+                "asset_packs",
+                vec![Screen::Title, Screen::AssetPacks],
+                [cx, lh - 18.0],
+                false,
+                none,
+            ),
+            shot(
+                "options",
+                vec![Screen::Pause, Screen::Options],
+                [cx - 80.0, q + 30.0],
+                true,
+                creative_arm,
+            ),
+            shot(
+                "pause",
+                vec![Screen::Pause],
+                [cx, q + 18.0],
+                true,
+                creative_arm,
+            ),
+            shot(
+                "inventory",
+                vec![Screen::Inventory],
+                [gx + 16.0, gy + 150.0],
+                true,
+                survival,
+            ),
+            Shot {
+                tab: InvTab::Crafting,
+                ..shot(
+                    "crafting",
+                    vec![Screen::Inventory],
+                    [gx + 38.0, gy + 25.0],
+                    true,
+                    survival,
+                )
+            },
+            Shot {
+                tab: InvTab::Creative,
+                ..shot(
+                    "creative",
+                    vec![Screen::Inventory],
+                    [gx + 34.0, gy + 16.0],
+                    true,
+                    creative_arm,
+                )
+            },
+            shot("death", vec![Screen::Death], [cx, q + 82.0], true, dead),
+            shot("hud_survival", vec![], [0.0, 0.0], true, survival),
+            shot("hud_creative_arm", vec![], [0.0, 0.0], true, creative_arm),
+            shot("hud_grass_hand", vec![], [0.0, 0.0], true, grass_in_hand),
+            Shot {
+                f3: true,
+                ..shot("hud_f3", vec![], [0.0, 0.0], true, grass_in_hand)
+            },
         ];
-        for (name, stack, with_sim) in screens {
+        r.set_season(sim.seasons);
+        r.flush_all_meshes(&mut sim.world, sim.player.eye())?;
+        let mut out = vec![];
+        for s in shots {
+            sim.player.creative = true;
+            sim.player.flying = true;
+            sim.player.health = 20;
+            sim.player.armor_points = 0;
+            sim.player.air_supply = 300;
+            sim.player.dead = false;
+            sim.inventory.selected = 0;
+            // A ticking game raises the hand to full equip; this sim never ticks.
+            sim.player.equip_progress = 1.0;
+            sim.player.prev_equip_progress = 1.0;
+            (s.setup)(&mut sim);
+            let scale = crate::gui::gui_scale(width as f32, height as f32);
             let mut gui = GuiState::default();
-            gui.stack = stack;
-            gui.tab = InvTab::Creative;
+            gui.stack = s.stack.clone();
+            gui.tab = s.tab;
+            gui.show_f3 = s.f3;
+            gui.refresh_worlds(sample_worlds(), vec![]);
+            gui.selected_world = Some(0);
             let mut cfg = GameConfig::default();
             let icon = |id| r.item_icon_layer(id);
-            let mut list = UiDrawList::new();
+            let measure = |t: &str| r.measure_text(t, 1.0);
             let input = UiInput {
-                mouse: [427.0, 200.0],
+                mouse: [s.mouse[0] * scale + 1.0, s.mouse[1] * scale + 1.0],
                 ..Default::default()
             };
+            let debug = debug_info(None, &[16.6, 16.8, 17.0], &sim, rd);
+            let mut list = UiDrawList::new();
             let mut ctx = GuiContext {
                 config: &mut cfg,
-                sim: with_sim.then_some(&sim),
+                sim: s.with_sim.then_some(&sim),
                 assets: &assets,
                 icon: &icon,
+                measure: &measure,
                 info: &info,
-                debug: None,
-                oxygen: None,
+                debug: Some(&debug),
                 preparing: false,
             };
-            gui.draw(&mut list, 854.0, 480.0, &input, &mut ctx);
+            gui.draw(&mut list, width as f32, height as f32, &input, &mut ctx);
+            if let Some(i) = gui.backdrop {
+                r.set_title_backdrop(i)?;
+            }
             let frame = app::frame_input(
                 &sim,
                 app::View::of_player(&sim),
                 70.0,
                 0.0,
                 |id| r.item_icon_layer(id),
-                false,
+                gui.shows_hand(),
             );
-            r.render_frame(&frame, &list).unwrap();
-            let path = dir.join(format!("{name}.png"));
-            r.capture_screenshot_png(&path).unwrap();
-            let (_, _, px) = r.capture_offscreen_rgba().unwrap();
+            let details = app::frame_details(&sim, rd, 0.0, gui.shows_hand());
+            r.render_frame_with_details(&frame, &details, &list)?;
+            let path = dir.join(format!("{}.png", s.name));
+            r.capture_screenshot_png(&path)?;
+            let (_, _, px) = r.capture_offscreen_rgba()?;
             let distinct: std::collections::HashSet<[u8; 4]> =
                 px.as_chunks::<4>().0.iter().copied().collect();
-            println!("{name}: {} ({} colors)", path.display(), distinct.len());
-            assert!(distinct.len() > 8, "{name} looks blank");
+            out.push((s.name, path, distinct.len()));
         }
+        Ok(out)
+    }
+
+    fn sample_worlds() -> Vec<crate::config::WorldSummary> {
+        (0..3)
+            .map(|i| crate::config::WorldSummary {
+                dir_name: format!("World{}", i + 1),
+                path: PathBuf::from(format!("/saves/World{}", i + 1)),
+                name: ["My Survival World", "Creative Build", "Seasons Test"][i].into(),
+                seed: [12345, -42, 8008135][i],
+                last_played: 0,
+                world_type: "minecraft:overworld.default".into(),
+            })
+            .collect()
     }
 }
