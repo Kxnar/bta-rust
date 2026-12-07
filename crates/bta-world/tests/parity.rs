@@ -218,6 +218,8 @@ fn live_preset_terrain_and_decoration() {
         (WorldType::Nether, 12345, 57, -57, true),
         (WorldType::Nether, 12345, 60, -60, true),
         (WorldType::Nether, 12345, 60, -61, true),
+        (WorldType::Nether, 12345, 3, 2, true),
+        (WorldType::Nether, 12345, 64, -62, true),
         (WorldType::OverworldDefault, 0, 2, 1, true),
         (WorldType::OverworldDefault, 12345, 60, 55, true),
         (WorldType::OverworldDefault, 12345, -3, -12, true),
