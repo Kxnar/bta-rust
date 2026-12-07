@@ -4,7 +4,7 @@ Native **Rust + Vulkan** rewrite of **Minecraft Beta 1.7.3 + Better than Adventu
 
 Designed for **1:1 BTA 8.0.1 look, worldgen, saves, audio, UI, and gameplay parity** — verified continuously against the **actual running Java BTA 8.0.1 JVM and OpenGL client** — with Horizon-inspired GPU-driven Vulkan rendering and sub-200 ms warm startup.
 
-> **Legal / Asset Boundary:** No Mojang or BTA proprietary assets, JARs, textures, sounds, saves, or decompiled code are committed to this repository (enforced by `tools/check_public_tree.py`, 0 leaks across 189 tracked files). Run `bta-rust prepare` once to extract assets and authoritative runtime registries from your own local BTA 8.0.1 installation into `$XDG_CACHE_HOME/bta-rust/v8.0.1/`.
+> **Legal / Asset Boundary:** No Mojang or BTA proprietary assets, JARs, textures, sounds, saves, or decompiled code are committed to this repository (enforced by `tools/check_public_tree.py`, 0 leaks across 190 tracked files). Run `bta-rust prepare` once to extract assets and authoritative runtime registries from your own local BTA 8.0.1 installation into `$XDG_CACHE_HOME/bta-rust/v8.0.1/`.
 
 ---
 
@@ -67,7 +67,7 @@ Captured side-by-side via `python3 tools/parity/run_visual_parity.py --extended 
   - 11 world types: `nether.default`, `nether.beta_173`, `overworld.floating`, `overworld.hell`, `overworld.winter`, `overworld.woods`, `overworld.paradise`, `overworld.inland`, `overworld.amplified`, `overworld.retro`, `empty`.
   - 8 atmosphere probes: Overworld day/sunset, Flat, Extended, Floating, Hell, Winter, Nether.
   - 1 full registry summary: exact match on all 455 blocks, 647 items, 41 biomes, 22 world types, 9 weathers, 690 recipes (594 workbench, 27 furnace, 60 blast furnace, 9 trommel), 57 achievements, 39 entities, and all 1,008 ordered creative catalog positions (767 stacks, 241 gaps, 10 NBT-bearing bucket variants across 28 pages).
-- **`cargo test --workspace`: 234/234 PASS (0 failed, 0 ignored)**, including **18 live-JVM integration tests** in `crates/bta-world/tests/parity.rs` verifying:
+- **`cargo test --workspace`: 245/245 PASS (0 failed, 0 ignored)**, including **19 live-JVM integration tests** in `crates/bta-world/tests/parity.rs` verifying:
   - 24 complete byte-exact live-JVM lightmaps (`k = BRIGHTNESS - 0.5`, Gray & Colorized, Overworld & Nether), 55 mining block/tool combinations (obsidian hardness = 10, golden-tool Silk Touch), and all 96 machine recipes (27 furnace, 60 blast furnace, 576 seeded trommel rolls, fuel values for all 647 items).
   - All 14 BTA foods (including Golden Apple, Cherry, Raw/Cooked Venison, Pumpkin Pie) + queued healing preview, native `HotbarOffset` row swapping + NBT roundtrip, configurable Ctrl flight/noclip, ladder/rope climbing, cobwebs, retractable spikes, quivers, hand cannons, 25 paintbrush dye cases, 10 BTA tile entities (`Basket`, `Flag`, `Activator`, `Sensor`, `Seat`, `Timer`, `FlowerJar`, `JarButterfly`, `MeshGold`, `NoteBlock`), bed sleep timing, all 20 mob kill scores, and item clumping.
   - Redstone circuits (wire 15→0, torch switching, all 4 repeater delays, 10-tick wooden buttons, sticky pistons including BTA chest/furnace pushing and fixed spawners, dispensers, note blocks), explosions, 24 armor pieces, wolf taming, steel vs iron buckets, Nether cross-chunk blocklight, and full `.mcr` + multi-dimension portal persistence.
@@ -79,7 +79,7 @@ Captured side-by-side via `python3 tools/parity/run_visual_parity.py --extended 
 - **Worldgen & Dimensions:** All Overworld & Nether world types (`overworld.default`, `extended`, `flat`, `winter`, `woods`, `paradise`, `hell`, `floating`, `amplified`, `inland`, `retro`, `beta_173`, `islands`, `skyblock`, `empty`, `nether.default`, `nether.beta_173`), cross-chunk 4-corner decoration, BTA seasons & 9 weathers, and Nether portal travel (`Dimension.NETHER = +1`, `0.125` scale).
 - **BTA Controls, Gameplay & Simulation:**
   - `Tab` / `Shift+Tab` native `HotbarOffset` row swapping (`hotbar_selector{3,0,1,2}`), `Left Ctrl` (<400 ms tap) creative fly/noclip toggle + `Ctrl+wheel` flight speed, hold-`C` logistic zoom (`0.45×` base FOV + wheel curve + `0.25×` sensitivity), `R` / `U` Guidebook recipe & usage lookup, `P` Photo Mode, `F1` 3-mode Immersive Mode, `F5` 3-mode camera, Placement Mode, Easy Bridge + wireframe outline, Auto Hit, Item Clumping.
-  - Survival & Creative modes, all 1,008 ordered creative catalog positions with Java-localized metadata names, 690 recipes, all 14 BTA foods with queued healing preview hearts, real bed sleep state machine (`ScreenSleepSP`), Hand Cannon, Quivers, Paintbrush, Basket item collection/withdrawal, 36-art Painting Picker & placement, Storage Minecart 27-slot container, and 18 typed tile entities persisted in `.mcr` NBT.
+  - Survival & Creative modes, all 1,008 ordered creative catalog positions with Java-localized metadata names, 690 recipes, all 14 BTA foods with queued healing preview hearts, real bed sleep state machine (`ScreenSleepSP`), Hand Cannon, Quivers, Paintbrush, full BTA Carry system (`HeldObject` pickup/placement/drop/NBT persistence across all 7 pickup-capable tile classes, live carried-Basket item collection up to 1,728 units, bidirectional Storage Minecart ↔ carried Chest 27-slot transfer), Redstone Activator rising-edge 2-tick firing & Basket discharge, 36-art Painting Picker & placement, Storage Minecart 27-slot container, and 18 typed tile entities persisted in `.mcr` NBT.
   - Redstone & pistons, farming/crops/bonemeal, passive/hostile/BTA mobs (including 4-color butterflies) & vehicles, combat/armor/explosions, achievements/stats with toasts, and singleplayer `/` commands with Tab completion.
 - **Vulkan Renderer, UI & Audio:**
   - 16-byte `PackedQuad`, reversed-Z, GPU compute culling with batched per-section atomics + counted MDI, fast-path `display_color` (`pow(rgb, 1.5 - GAMMA)` + 4 Daltonization colorblind modes), exact `k = BRIGHTNESS - 0.5` lightmap, fixed 70° first-person hand projection + exact `ItemModelStandard` held pose & directional lighting, `EntityCameraIsometric` orthographic Photo Mode, exact `Rx(30°) * Ry(225°/135°) * S(0.625)` 3D inventory block icons (`Lighting.enableInventoryLight`), dynamic procedural textures, connected blocks, sloped fluids, rain/lightning/particles, FishingBobber/Butterfly/Cannonball/Flag rendering.
@@ -148,7 +148,7 @@ The Vulkan renderer is decoupled from `winit` swapchains (`RenderTarget::Surface
 ## Parity & Quality Gates
 
 ```sh
-# Full repository gate: public-tree leak check, rustfmt, clippy, workspace tests (234), core Java parity (14/14)
+# Full repository gate: public-tree leak check, rustfmt, clippy, workspace tests (245), core Java parity (14/14)
 python3 tools/gate.py --parity
 
 # Full 39-case live Java BTA 8.0.1 JVM parity suite (core + decorated + 11 world types + 8 atmosphere + registry)
