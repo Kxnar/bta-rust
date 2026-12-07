@@ -1,0 +1,382 @@
+//! Dimension-local weather state and BTA's two-stage transition clock.
+use crate::{
+    BlockPos, WorldType,
+    seasons::{Season, SeasonConfig},
+};
+use bta_core::{level::Weather as SavedWeather, rng::JavaRandom};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i32)]
+pub enum Weather {
+    Clear,
+    Rain,
+    Snow,
+    Storm,
+    Fog,
+    HellClear,
+    WoodsClear,
+    WinterSnow,
+    BloodRain,
+    Nether,
+}
+impl Weather {
+    fn from_id(id: i32) -> Option<Self> {
+        [
+            Self::Clear,
+            Self::Rain,
+            Self::Snow,
+            Self::Storm,
+            Self::Fog,
+            Self::HellClear,
+            Self::WoodsClear,
+            Self::WinterSnow,
+            Self::BloodRain,
+        ]
+        .get(usize::try_from(id).ok()?)
+        .copied()
+    }
+    fn default_for(kind: WorldType) -> Self {
+        match kind {
+            WorldType::Nether | WorldType::NetherBeta173 => Self::Nether,
+            WorldType::OverworldHell => Self::HellClear,
+            WorldType::OverworldWoods => Self::WoodsClear,
+            _ => Self::Clear,
+        }
+    }
+    pub fn precipitation(self, biome: &str) -> Option<Self> {
+        match (
+            self,
+            biome.strip_prefix("minecraft:overworld.").unwrap_or(biome),
+        ) {
+            (Self::Rain | Self::Snow | Self::Storm, "desert")
+            | (
+                Self::Snow,
+                "grasslands" | "outback" | "outback.grassy" | "caatinga" | "caatinga.plains"
+                | "rainforest",
+            ) => None,
+            (Self::Rain | Self::Storm, _) => Some(Self::Rain),
+            (Self::Snow | Self::WinterSnow, _) => Some(Self::Snow),
+            (Self::BloodRain, _) => Some(Self::BloodRain),
+            _ => None,
+        }
+    }
+    pub fn modify_sky_color(self, sky: [f32; 3], strength: f32) -> [f32; 3] {
+        let [r, g, b] = sky;
+        let gray = match self {
+            Self::Fog => (r * 0.5 + g * 0.5 + b * 0.5) * 0.6,
+            Self::Rain | Self::Snow | Self::Storm | Self::WinterSnow | Self::BloodRain => {
+                (r * 0.3 + g * 0.59 + b * 0.11) * 0.6
+            }
+            _ => return sky,
+        };
+        let color_weight = 1. - strength * 0.75;
+        sky.map(|channel| channel * color_weight + gray * (1. - color_weight))
+    }
+    pub fn fog_distance_multiplier(self) -> f32 {
+        match self {
+            Self::Rain | Self::Snow => 0.5,
+            Self::Storm | Self::BloodRain => 0.4,
+            Self::Fog => 0.125,
+            _ => 1.,
+        }
+    }
+    pub fn modify_fog_color(self, [r, g, b]: [f32; 3], strength: f32) -> [f32; 3] {
+        let rg = 1. - 0.5 * strength;
+        match self {
+            Self::Rain => [r * rg, g * rg, b * (1. - 0.4 * strength)],
+            Self::Storm | Self::BloodRain => {
+                [r * rg * rg, g * rg * rg, b * (1. - 0.4 * strength) * rg]
+            }
+            _ => [r, g, b],
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WeatherSnapshot {
+    pub current: Weather,
+    pub next: Option<Weather>,
+    pub duration: i64,
+    pub intensity: f32,
+    pub power: f32,
+    pub lightning_flash: u8,
+    pub rainbow_ticks: u16,
+    /// Strike location for the tick on which a bolt is spawned.
+    pub lightning_strike: Option<BlockPos>,
+}
+impl WeatherSnapshot {
+    pub fn strength(self) -> f32 {
+        self.intensity * self.power
+    }
+    pub fn fog_distance(self) -> f32 {
+        1. - (1. - self.current.fog_distance_multiplier()) * self.strength()
+    }
+}
+pub struct WeatherManager {
+    state: WeatherSnapshot,
+    rng: JavaRandom,
+    initial: bool,
+}
+impl WeatherManager {
+    pub fn new(seed: i64, kind: WorldType) -> Self {
+        Self {
+            state: WeatherSnapshot {
+                current: Weather::default_for(kind),
+                next: None,
+                duration: 24000,
+                intensity: 1.,
+                power: 1.,
+                lightning_flash: 0,
+                rainbow_ticks: 0,
+                lightning_strike: None,
+            },
+            rng: JavaRandom::new(seed),
+            initial: true,
+        }
+    }
+    pub fn snapshot(&self) -> WeatherSnapshot {
+        self.state
+    }
+    pub fn override_weather(&mut self, weather: Weather, duration: i64, power: f32) {
+        self.state.current = weather;
+        self.state.duration = duration;
+        self.state.intensity = 1.;
+        self.state.next = None;
+        self.state.power = power.clamp(0., 1.);
+        self.initial = false;
+    }
+    pub(crate) fn restore(&mut self, saved: &SavedWeather) {
+        if let Some(current) = Weather::from_id(saved.current_id) {
+            self.override_weather(current, saved.duration, saved.power);
+            self.state.next = Weather::from_id(saved.next_id);
+            self.state.intensity = saved.intensity.clamp(0., 1.);
+        }
+    }
+    pub(crate) fn saved(&self) -> SavedWeather {
+        SavedWeather {
+            current_id: if self.initial || self.state.current == Weather::Nether {
+                -1
+            } else {
+                self.state.current as i32
+            },
+            next_id: self.state.next.map_or(-1, |w| w as i32),
+            duration: self.state.duration,
+            intensity: self.state.intensity,
+            power: self.state.power,
+        }
+    }
+    fn duration(&mut self) -> i64 {
+        (self.rng.next_float() * 36000. + 6000.) as i64
+    }
+    pub fn tick(&mut self, kind: WorldType, season: Season, cycling: bool) {
+        self.state.rainbow_ticks = self.state.rainbow_ticks.saturating_sub(1);
+        let config = kind.season_config();
+        if matches!(config, SeasonConfig::None) {
+            return;
+        }
+        if self.initial {
+            self.state.duration = self.duration();
+            self.initial = false;
+        }
+        if let Some(next) = self.state.next {
+            self.state.intensity = (self.state.intensity - 0.002).max(0.);
+            if self.state.intensity < 0.5
+                && self.state.rainbow_ticks == 0
+                && matches!(self.state.current, Weather::Rain | Weather::Storm)
+                && matches!(next, Weather::Clear | Weather::Fog | Weather::WoodsClear)
+            {
+                self.state.rainbow_ticks = (600 + self.rng.next_int_bounded(1800)) as u16;
+            }
+            if self.state.intensity == 0. {
+                self.state.current = next;
+                self.state.next = None;
+                self.state.power = self.rng.next_float() * 0.5 + 0.5;
+            }
+        } else {
+            self.state.intensity = (self.state.intensity + 0.002).min(1.);
+        }
+        if cycling {
+            self.state.duration -= 1;
+        }
+        if self.state.duration <= 0 {
+            let default = Weather::default_for(kind);
+            let next = if self.state.current != default {
+                default
+            } else {
+                use Weather::*;
+                let choices: &[(Weather, f32)] = match (kind, season) {
+                    (WorldType::OverworldWinter, _) => &[(WinterSnow, 1.)],
+                    (WorldType::OverworldHell, _) => &[],
+                    (_, Season::Spring) => &[(Rain, 0.3), (Fog, 0.3)],
+                    (_, Season::Summer) => &[(Rain, 0.1), (Storm, 0.1)],
+                    (_, Season::Fall) => &[(Rain, 0.2), (Storm, 0.05), (Fog, 0.5)],
+                    (_, Season::Winter) => &[(Snow, 0.5), (Fog, 0.25)],
+                };
+                let roll = self.rng.next_float();
+                let mut cumulative = 0.;
+                choices
+                    .iter()
+                    .find(|(_, weight)| {
+                        cumulative += weight;
+                        roll < cumulative
+                    })
+                    .map_or(default, |entry| entry.0)
+            };
+            self.state.next = Some(next);
+            self.state.duration = self.duration();
+        }
+    }
+    pub(crate) fn environmental_tick(
+        &mut self,
+        world: &crate::World,
+        entities: &crate::entities::Entities,
+        player: crate::Aabb,
+    ) {
+        self.state.lightning_flash = self.state.lightning_flash.saturating_sub(1);
+        self.state.lightning_strike = None;
+        if self.state.current != Weather::Storm {
+            return;
+        }
+        let mut loaded: Vec<_> = world.loaded_chunks().collect();
+        loaded.sort_unstable();
+        for pos in loaded {
+            let chance = (100000. * (1. / self.state.power)) as i32;
+            if self.rng.next_int_bounded(chance.max(1)) != 0 {
+                continue;
+            }
+            let x = pos.x * 16 + self.rng.next_int_bounded(16);
+            let z = pos.z * 16 + self.rng.next_int_bounded(16);
+            let mobs: Vec<_> = entities.mob_bounds().chain([player]).collect();
+            if let Some(target) = lightning_target(world, &mut self.rng, x, z, &mobs) {
+                self.state.lightning_strike = Some(target);
+                self.state.lightning_flash = 2;
+            }
+        }
+    }
+}
+
+/// Search the exposed columns used by WeatherStorm, preserving Java's tie order.
+fn lightning_target(
+    world: &crate::World,
+    rng: &mut JavaRandom,
+    x: i32,
+    z: i32,
+    mobs: &[crate::Aabb],
+) -> Option<BlockPos> {
+    let mut best = i32::MIN;
+    let mut target = None;
+    for dx in -32..=32 {
+        for dz in -32..32 {
+            let x = x.wrapping_add(dx);
+            let z = z.wrapping_add(dz);
+            let Some(y) = world.height(x, z) else {
+                continue;
+            };
+            let p = BlockPos { x, y, z };
+            if world
+                .biome_at(p)
+                .is_none_or(|b| Weather::Storm.precipitation(b).is_none())
+            {
+                continue;
+            }
+            let surface = world.block(BlockPos { x, y: y - 1, z });
+            let bounds = crate::Aabb {
+                min_x: f64::from(x),
+                min_y: f64::from(y),
+                min_z: f64::from(z),
+                max_x: f64::from(x) + 1.,
+                max_y: f64::from(y) + 1.,
+                max_z: f64::from(z) + 1.,
+            };
+            let mob_bonus = if mobs.iter().any(|b| b.intersects(&bounds)) {
+                4
+            } else {
+                0
+            };
+            let distance = (f64::from(dx * dx + dz * dz).sqrt() / 4.).floor() as i32;
+            let weight =
+                rng.next_int_bounded(10) + y + conductivity(surface) + mob_bonus - distance;
+            if weight > best {
+                best = weight;
+                target = Some(p);
+            }
+        }
+    }
+    target
+}
+
+// Material conductivity of blocks in the pinned BTA registry.
+fn conductivity(id: u16) -> i32 {
+    match id {
+        190..=192 | 500..=501 | 572 | 596..=597 | 870..=874 | 920..=923 => -20,
+        1..=7
+        | 10..=18
+        | 20..=21
+        | 30
+        | 40..=46
+        | 120..=123
+        | 125..=132
+        | 135..=137
+        | 141..=153
+        | 155..=159
+        | 161..=170
+        | 172..=177
+        | 180
+        | 232..=233
+        | 260..=261
+        | 350..=354
+        | 360..=364
+        | 370..=374
+        | 380..=384
+        | 390..=394
+        | 400..=404
+        | 410..=414
+        | 420..=422
+        | 430
+        | 433..=436
+        | 438..=440
+        | 490
+        | 492
+        | 560..=561
+        | 640..=641
+        | 660..=661
+        | 670..=671
+        | 722
+        | 800..=809
+        | 811
+        | 820..=822
+        | 824
+        | 826..=827
+        | 850..=853
+        | 860..=867
+        | 998..=1003
+        | 1007..=1021
+        | 1025
+        | 1032..=1041
+        | 1048..=1049
+        | 1053..=1055
+        | 1065
+        | 1070..=1071
+        | 1075..=1082
+        | 1086..=1092
+        | 1100..=1105
+        | 1110..=1119 => -5,
+        270..=271 | 1062..=1063 => 5,
+        124
+        | 133..=134
+        | 226
+        | 431..=432
+        | 437
+        | 550
+        | 571
+        | 574
+        | 592..=593
+        | 598..=601
+        | 631..=632
+        | 662..=663
+        | 890
+        | 892
+        | 1004..=1006
+        | 1050..=1052 => 20,
+        _ => 0,
+    }
+}

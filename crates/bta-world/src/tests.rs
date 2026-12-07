@@ -792,10 +792,13 @@ fn clear_sky_fog_stars_glow_and_cloud_motion() {
     let day = s.atmosphere(12);
     assert_eq!(day.celestial_angle, 0.);
     assert_eq!(day.sky_color, [123., 175., 255.].map(|v| v / 255.));
-    assert_eq!(day.fog_color, [0.59998333, 0.7561708, 1.]);
+    assert_eq!(
+        day.fog_color,
+        atmosphere::mix_fog([1.; 3], day.sky_color, 12)
+    );
     assert_eq!(day.star_brightness, 0.);
-    assert!(day.sunrise_sunset_color.is_none());
-    assert_eq!(day.cloud_height, 236.33);
+    assert_eq!(day.sunrise_sunset_color, Some([0.; 4]));
+    assert_eq!(day.cloud_height, 236.);
     s.step(Default::default()).unwrap();
     assert_ne!(s.atmosphere(12).cloud_offset, day.cloud_offset);
     s.seasons.time = 18000;

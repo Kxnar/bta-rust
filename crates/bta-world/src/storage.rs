@@ -196,6 +196,11 @@ impl WorldStorage {
     }
     pub fn open_dimension(path: impl AsRef<Path>, dim: i32) -> io::Result<Self> {
         let root = path.as_ref().to_owned();
+        let dim = if dim == -1 && !root.join("dimensions/-1/dimension.dat").is_file() {
+            1
+        } else {
+            dim
+        };
         Ok(Self {
             io_gate: save_gate(&root)?,
             level: LevelData::from_world_dir(&root)?,
@@ -226,6 +231,7 @@ impl WorldStorage {
         level.time = 75000;
         let mut dimension = DimensionData::from_nbt(&blank)?;
         dimension.world_type = kind.key().into();
+        dimension.weather = crate::WeatherManager::new(seed, kind).saved();
         let s = Self {
             io_gate: save_gate(&root)?,
             root,

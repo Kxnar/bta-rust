@@ -25,7 +25,7 @@ thread_local! {
 /// Packed RGBA8 in texture upload order (block light varies fastest).
 pub type Lightmap = [[u8; 4]; 256];
 pub struct LightmapHelper;
-fn ramp(level: u8) -> f32 {
+pub(crate) fn ramp(level: u8) -> f32 {
     let darkness = 1. - f32::from(level) / 15.;
     (1. - darkness) / (darkness * 3. + 1.) * 0.95 + 0.05
 }

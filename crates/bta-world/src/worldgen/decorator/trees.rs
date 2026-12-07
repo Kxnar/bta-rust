@@ -17,6 +17,7 @@ struct Tree {
     leaf: u16,
     height: i32,
     crown: Crown,
+    branch_rng: Option<JavaRandom>,
 }
 fn species(b: i8, r: &mut JavaRandom) -> Tree {
     use Crown::*;
@@ -78,12 +79,15 @@ fn species(b: i8, r: &mut JavaRandom) -> Tree {
         _ if r.next_int_bounded(10) == 0 => (LOG_OAK, LEAVES_OAK, 5, Branches),
         _ => (LOG_OAK, LEAVES_OAK, 4, Round),
     };
+    let mut branch_rng =
+        matches!(crown, Branches | Eucalyptus).then(|| JavaRandom::new(r.next_long()));
     let height = h + match crown {
         TallPine | TallBirch => r.next_int_bounded(5),
         Palm if h >= 11 => r.next_int_bounded(7),
         Pine => r.next_int_bounded(2) + r.next_int_bounded(4),
-        Eucalyptus | Swamp => r.next_int_bounded(4),
-        Branches => r.next_int_bounded(12),
+        Eucalyptus => branch_rng.as_mut().unwrap().next_int_bounded(4),
+        Swamp => r.next_int_bounded(4),
+        Branches => 5 - h + branch_rng.as_mut().unwrap().next_int_bounded(12),
         Shrub => 0,
         _ => r.next_int_bounded(3),
     };
@@ -92,6 +96,7 @@ fn species(b: i8, r: &mut JavaRandom) -> Tree {
         leaf,
         height,
         crown,
+        branch_rng,
     }
 }
 
@@ -100,58 +105,88 @@ fn leaves(c: &mut Area, p: IVec3, id: u16) {
         set(c, p, id);
     }
 }
-fn branch(c: &mut Area, a: IVec3, b: IVec3, id: u16) {
-    let n = (b - a).abs().max_element().max(1);
-    for i in 0..=n {
-        let p = (a.as_dvec3() + (b - a).as_dvec3() * (f64::from(i) / f64::from(n)) + 0.5)
+fn line(a: IVec3, b: IVec3, round: bool) -> impl Iterator<Item = IVec3> {
+    let delta = b - a;
+    let steps = delta.abs().max_element();
+    let stride = delta.as_dvec3() / f64::from(steps.max(1));
+    (0..=steps).map(move |i| {
+        (a.as_dvec3() + stride * f64::from(i) + if round { 0.5 } else { 0. })
             .floor()
-            .as_ivec3();
-        if matches!(get(c, p), AIR | 290..=300) {
-            set(c, p, id);
-        }
-    }
+            .as_ivec3()
+    })
 }
+
 fn branching(c: &mut Area, p: IVec3, t: &Tree, r: &mut JavaRandom) {
     let eucalyptus = matches!(t.crown, Crown::Eucalyptus);
     let h = t.height;
-    let trunk = (f64::from(h) * if eucalyptus { 0.381 } else { 0.6 }) as i32;
-    let density = if eucalyptus { 7. } else { 13. };
-    let clusters = (1.4 + (f64::from(h) / density).powi(2)) as usize;
+    let (trunk_fraction, branch_slope, density, base) = if eucalyptus {
+        (0.381, 0.381, 7., 1.381)
+    } else {
+        (0.618, 0.381, 13., 1.4)
+    };
+    let trunk = (f64::from(h) * trunk_fraction) as i32;
+    let count = (base + (f64::from(h) / density).powi(2)) as usize;
     let mut nodes = vec![(p + IVec3::Y * (h - 5), trunk)];
-    for y in ((h * 3 / 10)..=h - 5).rev() {
-        let spread = (f64::from(y * (h - y))).sqrt() * 0.5;
-        for _ in 0..clusters {
+    let clear = |q| get(c, q) == AIR || get(c, q) == t.leaf;
+    for layer in (0..=h - 5).rev() {
+        if f64::from(layer) < f64::from(h) * 0.3 {
+            break;
+        }
+        let spread = f64::from((f64::from(layer * (h - layer)).sqrt() as f32) * 0.5);
+        for _ in 0..count {
             let distance = spread * (f64::from(r.next_float()) + 0.328);
-            let angle = f64::from(r.next_float()) * std::f64::consts::TAU;
-            let (dx, dz) = angle.sin_cos();
-            let node = p + IVec3::new(
-                (distance * dx).round() as i32,
-                y - 1,
-                (distance * dz).round() as i32,
-            );
-            if (0..5).all(|i| matches!(get(c, node + IVec3::Y * i), AIR | 290..=300)) {
-                nodes.push((node, trunk.min((f64::from(y - 1) - distance * 0.4) as i32)));
+            // Eucalyptus uses the literal 3.14159 in the Java generator.
+            let pi = if eucalyptus {
+                314159. / 100000.
+            } else {
+                std::f64::consts::PI
+            };
+            let angle = f64::from(r.next_float()) * 2. * pi;
+            let dx = (angle.sin() * distance + 0.5).floor() as i32;
+            let dz = (angle.cos() * distance + 0.5).floor() as i32;
+            let node = p + IVec3::new(dx, layer - 1, dz);
+            if !(0..=5).all(|dy| clear(node + IVec3::Y * dy)) {
+                continue;
+            }
+            let branch_y =
+                (f64::from(node.y) - f64::from(dx).hypot(f64::from(dz)) * branch_slope) as i32;
+            let from = trunk.min(branch_y - p.y);
+            if line(p + IVec3::Y * from, node, false).all(clear) {
+                nodes.push((node, from));
             }
         }
     }
-    for (node, from) in nodes {
+    for &(node, _) in &nodes {
         for dy in 0..5 {
             let radius = if dy == 0 || dy == 4 { 2. } else { 3. };
             for dx in -3i32..=3 {
                 for dz in -3i32..=3 {
-                    if (f64::from(dx.abs()) + 0.5).hypot(f64::from(dz.abs()) + 0.5) <= radius {
+                    let x = f64::from(dx.abs()) + 0.5;
+                    let z = f64::from(dz.abs()) + 0.5;
+                    let metric = if eucalyptus {
+                        x.powi(4) + z.powi(4)
+                    } else {
+                        x * x + z * z
+                    };
+                    if metric <= radius * radius {
                         leaves(c, node + IVec3::new(dx, dy, dz), t.leaf);
                     }
                 }
             }
         }
-        if from >= h / 5 {
-            branch(c, p + IVec3::Y * from, node, t.log);
+    }
+    for q in line(p, p + IVec3::Y * trunk, true) {
+        set(c, q, t.log);
+    }
+    for (node, from) in nodes {
+        if f64::from(from) >= f64::from(h) * 0.2 {
+            for q in line(p + IVec3::Y * from, node, true) {
+                set(c, q, t.log);
+            }
         }
     }
-    branch(c, p, p + IVec3::Y * trunk, t.log);
 }
-fn grow(c: &mut Area, mut p: IVec3, t: Tree, r: &mut JavaRandom, height: i32) {
+fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32) {
     use Crown::*;
     let mut sink = 0;
     while matches!(t.crown, Swamp) && get(c, p - IVec3::Y) == FLUID_WATER_STILL && sink < 4 {
@@ -161,32 +196,59 @@ fn grow(c: &mut Area, mut p: IVec3, t: Tree, r: &mut JavaRandom, height: i32) {
     let ground = get(c, p - IVec3::Y);
     if !(matches!(
         ground,
-        GRASS | DIRT | GRASS_SCORCHED | DIRT_SCORCHED | DIRT_SCORCHED_RICH | MUD | MUD_BAKED
+        GRASS | 201 | DIRT | GRASS_SCORCHED | DIRT_SCORCHED | DIRT_SCORCHED_RICH | MUD | MUD_BAKED
     ) || matches!(t.crown, Palm)
         && ground == SAND
         && neighbors(p - IVec3::Y).any(|q| is_water(get(c, q))))
     {
         return;
     }
+    if matches!(t.crown, Branches | Eucalyptus)
+        && let Some(y) = (0..t.height).find(|&dy| {
+            let b = get(c, p + IVec3::Y * dy);
+            b != AIR && b != t.leaf
+        })
+    {
+        if y < 6 {
+            return;
+        }
+        t.height = y;
+    }
     let h = t.height + sink;
     if p.y < 1
         || p.y + h + 1 >= height
-        || !(sink..=h).all(|i| matches!(get(c, p + IVec3::Y * i), AIR | 290..=300))
+        || (matches!(t.crown, Round | TallBirch)
+            && !(0..=h + 1).all(|dy| {
+                let radius = if dy >= h - 1 { 2 } else { i32::from(dy > 0) };
+                (-radius..=radius).all(|x| {
+                    (-radius..=radius).all(|z| {
+                        let block = get(c, p + IVec3::new(x, dy, z));
+                        block == AIR || block == t.leaf
+                    })
+                })
+            }))
+        || (!matches!(t.crown, Branches | Eucalyptus)
+            && !(sink..=h).all(|i| matches!(get(c, p + IVec3::Y * i), AIR | 290..=300)))
     {
         return;
     }
-    if matches!(ground, GRASS | GRASS_SCORCHED) {
+    if matches!(ground, GRASS | 201 | GRASS_SCORCHED) {
         set(
             c,
             p - IVec3::Y,
-            if ground == GRASS { DIRT } else { DIRT_SCORCHED },
+            if ground != GRASS_SCORCHED {
+                DIRT
+            } else {
+                DIRT_SCORCHED
+            },
         );
     }
     let top = p + IVec3::Y * h;
     let mut trunk = h;
     match t.crown {
         Branches | Eucalyptus => {
-            branching(c, p, &t, r);
+            let mut local = t.branch_rng.take().unwrap();
+            branching(c, p, &t, &mut local);
             return;
         }
         Pine | TallPine => {
@@ -359,11 +421,76 @@ pub(super) fn place(c: &mut Area, r: &mut JavaRandom, height: i32, noise: f64, b
             TUNDRA => -20,
             _ => 0,
         };
+    let count = if c.world_type == crate::WorldType::OverworldWoods {
+        50
+    } else {
+        count
+    };
     for _ in 0..count {
         let x = r.next_int_bounded(16) + 8;
         let z = r.next_int_bounded(16) + 8;
-        let p = IVec3::new(x, surface_y(c, x, z, height), z);
+        let p = IVec3::new(x, height_value(c, x, z, height), z);
         let t = species(b, r);
         grow(c, p, t, r, height);
+    }
+}
+
+pub(super) fn preset_trees(c: &mut Area, r: &mut JavaRandom, noise: f64, hell: bool) {
+    let density = ((noise / 8. + r.next_double() * 4. + 4.) / 3.) as i32;
+    let bonus = i32::from(r.next_int_bounded(10) == 0);
+    let n = if hell {
+        (density + bonus) / 2
+    } else {
+        density.max(0) + bonus
+    };
+    let fancy_retro = !hell && r.next_int_bounded(10) == 0;
+    let mut retro_height = None;
+    for _ in 0..n {
+        let leaf = if !hell {
+            291
+        } else if r.next_int_bounded(1234) == 0 {
+            LEAVES_OAK
+        } else {
+            AIR
+        };
+        let x = 8 + r.next_int_bounded(16);
+        let z = 8 + r.next_int_bounded(16);
+        let p = IVec3::new(x, height_value(c, x, z, 128), z);
+        if fancy_retro || (hell && r.next_int_bounded(10) == 0) {
+            let mut local = JavaRandom::new(r.next_long());
+            let height = if hell {
+                5 + local.next_int_bounded(12)
+            } else {
+                *retro_height.get_or_insert_with(|| 5 + local.next_int_bounded(12))
+            };
+            grow(
+                c,
+                p,
+                Tree {
+                    log: LOG_OAK,
+                    leaf,
+                    height,
+                    crown: Crown::Branches,
+                    branch_rng: Some(local),
+                },
+                r,
+                128,
+            );
+        } else {
+            let height = 4 + r.next_int_bounded(3);
+            grow(
+                c,
+                p,
+                Tree {
+                    log: LOG_OAK,
+                    leaf,
+                    height,
+                    crown: Crown::Round,
+                    branch_rng: None,
+                },
+                r,
+                128,
+            );
+        }
     }
 }

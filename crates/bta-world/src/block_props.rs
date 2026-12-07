@@ -3,6 +3,9 @@ use bta_core::registry::RegistryBundle;
 use std::sync::Arc;
 const CORE: &[(u16, f32)] = &[
     (STONE, 1.5),
+    (OBSIDIAN, 50.),
+    (FIRE, 0.),
+    (PORTAL_NETHER, -1.),
     (BASALT, 1.5),
     (LIMESTONE, 1.5),
     (GRANITE, 1.5),
@@ -298,7 +301,9 @@ impl BlockTable {
                         p.absorption = 255;
                     }
                 }
-                MUSHROOM_RED
+                FIRE
+                | PORTAL_NETHER
+                | MUSHROOM_RED
                 | MUSHROOM_BROWN
                 | OVERLAY_PEBBLES
                 | TORCH_COAL
@@ -315,6 +320,12 @@ impl BlockTable {
                     };
                     if id == OVERLAY_PEBBLES {
                         p.bounds[4] = 0.125;
+                    }
+                    if id == FIRE {
+                        p.emission = 15;
+                    }
+                    if id == PORTAL_NETHER {
+                        p.emission = 11;
                     }
                     if id == MUSHROOM_BROWN {
                         p.emission = 1;

@@ -70,16 +70,26 @@ const RANGES: &[(i8, [f64; 6])] = &[
     (RAINFOREST, [0.95, 1.0, 0.85, 1.0, 0.0, 1.0]),
 ];
 pub(super) struct Climate {
+    kind: super::WorldType,
     fields: [FractalNoise2D<SimplexNoise>; 4],
 }
 impl Climate {
-    pub fn new(seed: i64) -> Self {
+    pub fn new(seed: i64, kind: super::WorldType) -> Self {
         Self {
+            kind,
             fields: [
                 (9871, 4, 0.25),
                 (39811, 4, 0.3),
                 (1, 4, 0.3),
-                (543321, 2, 1.),
+                (
+                    543321,
+                    2,
+                    if kind == super::WorldType::OverworldFloating {
+                        0.025
+                    } else {
+                        1.
+                    },
+                ),
             ]
             .map(|(mult, n, l)| {
                 let mut f =
@@ -96,10 +106,23 @@ impl Climate {
             self.fields[index].add_region_2d(&mut out, origin, [16; 2], [scale; 2], 1.);
             out
         };
-        let t = sample(0, 0.0125);
-        let h = sample(1, 0.025);
+        use super::WorldType::*;
+        if matches!(self.kind, OverworldHell | OverworldRetro) {
+            c.temperature_map.fill(1.);
+            c.humidity_map.fill(1.);
+            let ids = [if self.kind == OverworldHell {
+                HELL
+            } else {
+                RETRO
+            }; 256];
+            store(c, &ids);
+            return ids;
+        }
+        let floating = self.kind == OverworldFloating;
+        let t = sample(0, if floating { 0.00625 } else { 0.0125 });
+        let h = sample(1, if floating { 0.0125 } else { 0.025 });
         let v = sample(2, 0.25);
-        let fuzz = sample(3, 0.25);
+        let fuzz = sample(3, if floating { 8. } else { 0.25 });
         let ids = std::array::from_fn(|i| {
             let f = (fuzz[i] * 1.1 + 0.5) * 0.01;
             let temp = ((t[i] * 0.15 + 0.7) * 0.99 + f).clamp(0., 1.);
@@ -140,6 +163,8 @@ pub(super) fn store(c: &mut ChunkData, ids: &[i8; 256]) {
 }
 pub(super) fn surface(id: i8) -> (u16, u16) {
     match id {
+        RETRO => (201, DIRT),
+        HELL => (DIRT_SCORCHED, DIRT_SCORCHED),
         DESERT => (SAND, SAND),
         GLACIER => (BLOCK_SNOW, BLOCK_SNOW),
         OUTBACK => (DIRT_SCORCHED, DIRT_SCORCHED),

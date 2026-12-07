@@ -1,0 +1,190 @@
+import java.nio.ByteBuffer;
+import java.nio.ByteOrder;
+import java.util.HashMap;
+import java.util.Map;
+import net.minecraft.client.render.worldtype.WorldTypeFXDispatcher;
+import net.minecraft.client.world.WorldClient;
+import net.minecraft.core.block.Blocks;
+import net.minecraft.core.world.Dimension;
+import net.minecraft.core.world.biome.Biome;
+import net.minecraft.core.world.chunk.Chunk;
+import net.minecraft.core.world.chunk.provider.ChunkProvider;
+import net.minecraft.core.world.pos.ChunkPosc;
+import net.minecraft.core.world.pos.TilePos;
+import net.minecraft.core.world.save.LevelStorage;
+import net.minecraft.core.world.save.LevelStorageDummy;
+import net.minecraft.core.world.settings.WorldConfiguration;
+import net.minecraft.core.world.type.WorldTypeGroups;
+import net.minecraft.core.world.type.WorldTypes;
+import net.minecraft.core.world.weather.Weathers;
+import org.useless.seedviewer.bta.worldloader.ChunkLoaderEmpty;
+
+/** Run the installed game's generator against real, writable neighboring chunks. */
+class WorldOracle {
+    record Pos(int x, int z) {}
+    static final class Camera implements net.minecraft.client.render.camera.ICamera {
+        public void tick() {}
+        public void applyGlTransformations() {}
+        public boolean showPlayer() {
+            return false;
+        }
+        public double getX(float dt) {
+            return 0.5;
+        }
+        public double getY(float dt) {
+            return 220.5;
+        }
+        public double getZ(float dt) {
+            return 0.5;
+        }
+        public double getXRot(float dt) {
+            return 0;
+        }
+        public double getYRot(float dt) {
+            return 0;
+        }
+        public double getFov() {
+            return 70;
+        }
+        public net.minecraft.client.render.culling.CameraFrustum getFrustum() {
+            return null;
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        var output = System.out;
+        System.setOut(System.err);
+        for (int i = 0, start = 0; i <= args.length; i++) {
+            if (i == args.length || args[i].equals("--")) {
+                run(java.util.Arrays.copyOfRange(args, start, i), output);
+                start = i + 1;
+            }
+        }
+    }
+    static void run(String[] args, java.io.PrintStream output) throws Exception {
+        Class.forName("org.useless.seedviewer.bta.BTAChunkProvider");
+        var type = (net.minecraft.core.world.type.WorldType) WorldTypes.class.getField(args[1]).get(null);
+        var dimension = (type == WorldTypes.NETHER_DEFAULT || type == WorldTypes.NETHER_BETA_173)
+            ? Dimension.NETHER
+            : Dimension.OVERWORLD;
+        var config = new WorldConfiguration();
+        config.setNumericSeed(Long.parseLong(args[2]));
+        config.setWorldTypeGroup(new WorldTypeGroups.Group(type).with(dimension, type));
+        Map<Pos, Chunk> loaded = new HashMap<>();
+        var world = new WorldClient(null, new LevelStorageDummy(), config, dimension) {
+            @Override
+            protected void getInitialSpawnLocation(Biome biome) {}
+            @Override
+            protected ChunkProvider createChunkProvider(LevelStorage unused) {
+                return new ChunkLoaderEmpty(this) {
+                    @Override
+                    public boolean isChunkLoaded(ChunkPosc pos) {
+                        return loaded.containsKey(new Pos(pos.x(), pos.z()));
+                    }
+                    @Override
+                    public Chunk provideChunk(ChunkPosc pos, boolean load) {
+                        return loaded.getOrDefault(new Pos(pos.x(), pos.z()), blankChunk);
+                    }
+                    @Override
+                    public Chunk prepareChunk(ChunkPosc pos, boolean load) {
+                        return provideChunk(pos, load);
+                    }
+                };
+            }
+        };
+        if (world.getWorldType() != type)
+            throw new AssertionError("wrong world type");
+        if (args[0].equals("properties")) {
+            world.setWorldTime(23500L);
+            var fx = WorldTypeFXDispatcher.getInstance().getDispatch(type);
+            var season = world.getSeasonManager().getCurrentSeason();
+            output.printf("%d %d %s %.9f %.1f\n", type.getMaxY(world) + 1, type.getOceanY(),
+                season == null ? "-" : season.getId(), type.getCelestialAngle(world, 23500L, 0f),
+                fx.getCloudHeight(world));
+            return;
+        }
+        if (args[0].equals("atmosphere")) {
+            net.minecraft.client.render.colorizer.Colorizers.registerColorizers();
+            var camera = new Camera();
+            var chunk = type.createChunkGenerator(world).generate(0, 0);
+            loaded.put(new Pos(0, 0), chunk);
+            var fx = WorldTypeFXDispatcher.getInstance().getDispatch(type);
+            for (long time : new long[] {6000, 16000, 23500}) {
+                world.setWorldTime(time);
+                world.updateSkyBrightness();
+                for (var weather : new net.minecraft.core.world.weather.Weather[] {
+                         Weathers.OVERWORLD_CLEAR, Weathers.OVERWORLD_STORM, Weathers.OVERWORLD_FOG}) {
+                    world.getWeatherManager().overrideWeather(weather, 1000, 0.8f);
+                    var sky = world.getSkyColor(camera, 0f);
+                    var fog = world.getFogColor(camera, 0f);
+                    output.printf("%d %b %b %.9f %.9f %.9f %.9f %.9f %.9f %.9f %.9f%n", world.dimension.id,
+                        fx.hasSky(), fx.hasClouds(), world.getCelestialAngle(0f),
+                        world.getStarBrightness(0f), sky.x(), sky.y(), sky.z(), fog.x(), fog.y(), fog.z());
+                }
+            }
+            return;
+        }
+        if (args[0].equals("weather")) {
+            world.setWorldTime(0);
+            world.rand.setSeed(Long.parseLong(args[2]));
+            var wm = world.getWeatherManager();
+            wm.overrideWeather(Weathers.OVERWORLD_STORM, 1, 0.8f);
+            for (int i = 0; i < 1005; i++) {
+                wm.tick();
+                if (i == 0 || i == 250 || i == 501 || i == 1004)
+                    output.printf("%d %d %d %.9f %.9f%n", wm.getCurrentWeather().getId(),
+                        wm.getNextWeather() == null ? -1 : wm.getNextWeather().getId(),
+                        wm.getWeatherDuration(), wm.getWeatherIntensity(), wm.getWeatherPower());
+            }
+            return;
+        }
+        var gen = type.createChunkGenerator(world);
+        int cx = Integer.parseInt(args[3]), cz = Integer.parseInt(args[4]);
+        boolean decorated = args[0].equals("decorated");
+        int radius = decorated ? 2 : 0;
+        for (int dz = -radius; dz <= radius; dz++) {
+            for (int dx = -radius; dx <= radius; dx++) {
+                var pos = new Pos(cx + dx, cz + dz);
+                loaded.put(pos, gen.generate(pos.x(), pos.z()));
+            }
+        }
+        if (args[0].equals("portal")) {
+            for (int axis = 0; axis < 2; axis++) {
+                final int z0 = 2 + axis * 6;
+                for (int w = 0; w < 4; w++)
+                    for (int h = 0; h < 5; h++) {
+                        int x = 2 + (axis == 0 ? w : 0), z = z0 + (axis == 1 ? w : 0);
+                        if (w == 0 || w == 3 || h == 0 || h == 4)
+                            world.setBlock(x, 20 + h, z, Blocks.OBSIDIAN.id());
+                    }
+                var origin = new TilePos(2 + (axis == 0 ? 1 : 0), 21, z0 + (axis == 1 ? 1 : 0));
+                world.setBlock(origin.x, origin.y, origin.z, Blocks.FIRE.id());
+                var logic = (net.minecraft.core.block.BlockLogicPortal) Blocks.PORTAL_NETHER.getLogic();
+                if (world.getBlockId(origin.x, origin.y, origin.z) != Blocks.PORTAL_NETHER.id())
+                    logic.tryToCreatePortal(world, origin, null);
+                for (int w = 1; w <= 2; w++)
+                    for (int h = 1; h <= 3; h++) {
+                        int x = 2 + (axis == 0 ? w : 0), z = z0 + (axis == 1 ? w : 0);
+                        output.printf("%d %d%n", world.getBlockId(x, 20 + h, z),
+                            world.getBlockMetadata(x, 20 + h, z));
+                    }
+            }
+            return;
+        }
+        if (decorated) {
+            // Fluid and fire callbacks use the independent world tick RNG.
+            world.rand.setSeed(Long.parseLong(args[2]));
+            for (int dz = -1; dz <= 0; dz++)
+                for (int dx = -1; dx <= 0; dx++) gen.decorate(loaded.get(new Pos(cx + dx, cz + dz)));
+        }
+        var chunk = loaded.get(new Pos(cx, cz));
+        var data = ByteBuffer.allocate(196608).order(ByteOrder.LITTLE_ENDIAN);
+        for (int y = 0; y < 256; y++)
+            for (int z = 0; z < 16; z++)
+                for (int x = 0; x < 16; x++) {
+                    data.putShort((short) chunk.getBlockID(x, y, z));
+                    data.put((byte) chunk.getBlockMetadata(x, y, z));
+                }
+        output.write(data.array());
+    }
+}

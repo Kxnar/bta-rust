@@ -7,6 +7,8 @@ use std::f32::consts::{FRAC_PI_2, PI};
 struct Target<'a> {
     c: &'a mut ChunkData,
     origin: DVec3,
+    min_y: i32,
+    kind: super::WorldType,
     biomes: &'a [i8; 256],
 }
 struct Tunnel {
@@ -19,7 +21,7 @@ struct Tunnel {
     flatten: f64,
 }
 impl Target<'_> {
-    fn tunnel(&mut self, seed: i64, t: Tunnel) {
+    fn tunnel(&mut self, owner: &mut JavaRandom, seed: i64, t: Tunnel) {
         let Tunnel {
             mut p,
             radius,
@@ -58,12 +60,17 @@ impl Target<'_> {
             turn = turn * 0.75 + (r.next_float() - r.next_float()) * r.next_float() * 4.;
             if !room && step == split && radius > 1. {
                 for direction in [-1., 1.] {
-                    let seed = r.next_long();
+                    let (seed, radius) = if self.kind == super::WorldType::OverworldRetro {
+                        (owner.next_long(), r.next_float() * 0.5 + 0.5)
+                    } else {
+                        (r.next_long(), r.next_float() * 0.5 + 0.5)
+                    };
                     self.tunnel(
+                        owner,
                         seed,
                         Tunnel {
                             p,
-                            radius: r.next_float() * 0.5 + 0.5,
+                            radius,
                             yaw: yaw + direction * FRAC_PI_2,
                             pitch: pitch / 3.,
                             start: step,
@@ -97,7 +104,16 @@ impl Target<'_> {
         };
         let xs = span(p.x, w, 0, 16);
         let zs = span(p.z, w, 0, 16);
-        let ys = span(p.y, h, 1, 248);
+        let ys = span(
+            p.y,
+            h,
+            self.min_y + 1,
+            if self.kind == super::WorldType::OverworldRetro {
+                120
+            } else {
+                248
+            },
+        );
         if ys.is_empty() {
             return false;
         }
@@ -106,7 +122,21 @@ impl Target<'_> {
                 let edge = x == xs.start || x + 1 == xs.end || z == zs.start || z + 1 == zs.end;
                 for y in ys.start - 1..=ys.end + 1 {
                     if (edge || y == ys.start - 1 || y == ys.end + 1)
-                        && self.c.get_block(x as usize, y as usize, z as usize) == FLUID_WATER_STILL
+                        && match (
+                            self.kind,
+                            self.c.get_block(x as usize, y as usize, z as usize),
+                        ) {
+                            (
+                                super::WorldType::Nether | super::WorldType::OverworldHell,
+                                FLUID_LAVA_STILL,
+                            ) => true,
+                            (
+                                super::WorldType::OverworldInland | super::WorldType::OverworldHell,
+                                _,
+                            ) => false,
+                            (_, FLUID_WATER_STILL) => true,
+                            _ => false,
+                        }
                     {
                         return false;
                     }
@@ -129,7 +159,12 @@ impl Target<'_> {
                     }
                     let by = y as usize + 1;
                     let id = self.c.get_block(x, by, z);
-                    surface |= matches!(id, GRASS | GRASS_SCORCHED);
+                    surface |= matches!(id, GRASS | 201 | GRASS_SCORCHED);
+                    if self.kind == super::WorldType::OverworldRetro
+                        && !matches!(id, STONE | DIRT | GRASS)
+                    {
+                        continue;
+                    }
                     if !matches!(
                         id,
                         STONE
@@ -137,6 +172,20 @@ impl Target<'_> {
                             | GRANITE
                             | LIMESTONE
                             | PERMAFROST
+                            | 800
+                            | 803
+                            | 1032
+                            | 1033
+                            | 823
+                            | 201
+                            | 222
+                            | 741
+                            | 810
+                            | 1065
+                            | 1085
+                            | 1086
+                            | 1089
+                            | 1098
                             | SANDSTONE
                             | GRASS
                             | GRASS_SCORCHED
@@ -168,14 +217,25 @@ impl Target<'_> {
         true
     }
 }
-pub(super) fn carve(c: &mut ChunkData, seed: i64, biomes: &[i8; 256]) {
+pub(super) fn carve(c: &mut ChunkData, seed: i64, biomes: &[i8; 256], kind: super::WorldType) {
+    let min_y = if kind == super::WorldType::Nether {
+        64
+    } else {
+        0
+    };
     let (cx, cz) = (c.x_pos, c.z_pos);
     let origin = DVec3::new(
         f64::from(cx.wrapping_mul(16)),
         0.,
         f64::from(cz.wrapping_mul(16)),
     );
-    let mut target = Target { c, origin, biomes };
+    let mut target = Target {
+        c,
+        origin,
+        biomes,
+        min_y,
+        kind,
+    };
     for dx in -8..=8 {
         for dz in -8..=8 {
             let (x, z) = (cx.wrapping_add(dx), cz.wrapping_add(dz));
@@ -188,18 +248,29 @@ pub(super) fn carve(c: &mut ChunkData, seed: i64, biomes: &[i8; 256]) {
             }
             for _ in 0..count {
                 let px = x.wrapping_mul(16).wrapping_add(r.next_int_bounded(16));
-                let max = r.next_int_bounded(248) + 8;
-                let py = r.next_int_bounded(max);
+                let max_y = if kind == super::WorldType::OverworldRetro {
+                    128
+                } else {
+                    256
+                };
+                let max = r.next_int_bounded(max_y - 8 - min_y) + 8;
+                let py = min_y + r.next_int_bounded(max);
                 let pz = z.wrapping_mul(16).wrapping_add(r.next_int_bounded(16));
                 let p = DVec3::new(px.into(), py.into(), pz.into());
                 let mut branches = 1;
                 if r.next_int_bounded(4) == 0 {
-                    let s = r.next_long();
+                    let (s, radius) = if kind == super::WorldType::OverworldRetro {
+                        let radius = 1. + r.next_float() * 6.;
+                        (r.next_long(), radius)
+                    } else {
+                        (r.next_long(), 1. + r.next_float() * 6.)
+                    };
                     target.tunnel(
+                        &mut r,
                         s,
                         Tunnel {
                             p,
-                            radius: 1. + r.next_float() * 6.,
+                            radius,
                             yaw: 0.,
                             pitch: 0.,
                             start: -1,
@@ -213,8 +284,10 @@ pub(super) fn carve(c: &mut ChunkData, seed: i64, biomes: &[i8; 256]) {
                     let yaw = r.next_float() * PI * 2.;
                     let pitch = (r.next_float() - 0.5) * 0.25;
                     let radius = r.next_float() * 2. + r.next_float();
+                    let seed = r.next_long();
                     target.tunnel(
-                        r.next_long(),
+                        &mut r,
+                        seed,
                         Tunnel {
                             p,
                             radius,

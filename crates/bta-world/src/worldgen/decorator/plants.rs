@@ -4,7 +4,7 @@ fn offset(r: &mut JavaRandom, bound: i32) -> i32 {
     r.next_int_bounded(bound) - r.next_int_bounded(bound)
 }
 
-fn scatter(c: &mut Area, r: &mut JavaRandom, height: i32, ids: &[u16], count: i32) {
+pub(super) fn scatter(c: &mut Area, r: &mut JavaRandom, height: i32, ids: &[u16], count: i32) {
     scatter_patch(c, r, height, ids, count, false);
 }
 fn scatter_patch(
@@ -17,11 +17,16 @@ fn scatter_patch(
 ) {
     let id = ids[0];
     let x = r.next_int_bounded(16) + 8;
-    let surface = matches!(id, SUGARCANE | PUMPKIN);
+    let surface =
+        matches!(id, SUGARCANE | PUMPKIN) && c.world_type != crate::WorldType::OverworldRetro;
     let mut y = if surface {
         0
     } else {
-        r.next_int_bounded(height)
+        r.next_int_bounded(if ids.len() > 1 || ids == [FLOWER_PURPLE] {
+            256
+        } else {
+            height
+        })
     };
     let z = r.next_int_bounded(16) + 8;
     if surface {
@@ -99,6 +104,25 @@ fn scatter_patch(
             continue;
         }
         let flowers = is_flower_soil(soil);
+        if matches!(id, 320..=335) && flowers {
+            let mut light = 15_u8;
+            for sy in (p.y..height_value(c, p.x, p.z, 256)).rev() {
+                let block = get(c, IVec3::new(p.x, sy, p.z));
+                let opacity = match block {
+                    AIR | 310..=345 | OVERLAY_PEBBLES => 1,
+                    290..=300 => 1,
+                    270 | 271 | ICE => 3,
+                    _ => 15,
+                };
+                light = light.saturating_sub(opacity);
+                if light < 8 {
+                    break;
+                }
+            }
+            if light < 8 {
+                continue;
+            }
+        }
         let valid = match id {
             DEADBUSH => soil == SAND || flowers,
             CACTUS => matches!(
@@ -159,6 +183,44 @@ fn scatter_patch(
             };
             c.put(p, block, meta);
         }
+    }
+}
+
+fn sponge(c: &mut Area, r: &mut JavaRandom, height: i32) {
+    let x = 8 + r.next_int_bounded(16);
+    let z = 8 + r.next_int_bounded(16);
+    let mut y = height_value(c, x, z, height);
+    if get(c, IVec3::new(x, y - 1, z)) != FLUID_WATER_STILL {
+        return;
+    }
+    for _ in 0..16 {
+        let px = x + offset(r, 8);
+        let pz = z + offset(r, 8);
+        while get(c, IVec3::new(px, y - 1, pz)) == FLUID_WATER_STILL {
+            y -= 1;
+        }
+        let p = IVec3::new(px, y, pz);
+        if matches!(get(c, p - IVec3::Y), SAND | DIRT) && get(c, p + IVec3::Y) != AIR {
+            set(c, p, SPONGE_WET);
+        }
+    }
+}
+
+fn spring_attempts(r: &mut JavaRandom, height: i32) {
+    // WorldFeatureLiquid requires the same upper neighbor to be both stone
+    // and cobbled netherrack. Selecting the position still advances the RNG.
+    for attempt in 0..70 {
+        r.next_int_bounded(16);
+        let mut bound = if attempt < 50 {
+            r.next_int_bounded(height - height / 16) + height / 16
+        } else {
+            r.next_int_bounded(height - height / 8) + height / 16
+        };
+        if attempt >= 50 {
+            bound = r.next_int_bounded(bound) + height / 16;
+        }
+        r.next_int_bounded(bound);
+        r.next_int_bounded(16);
     }
 }
 
@@ -242,11 +304,15 @@ pub(super) fn populate(c: &mut Area, r: &mut JavaRandom, h: i32, b: i8) {
     if r.next_int_bounded(128) == 0 {
         scatter(c, r, h, &[PUMPKIN], 64);
     }
+    if r.next_int_bounded(64) == 0 {
+        sponge(c, r, h);
+    }
     if arid {
         for _ in 0..10 {
             scatter(c, r, h, &[CACTUS], 10);
         }
     }
+    spring_attempts(r, h);
     let pebbles = match b {
         FOREST | SWAMPLAND | GRASSLANDS | OUTBACK | OUTBACK_GRASSY => 2,
         PLAINS | SHRUBLAND => 3,

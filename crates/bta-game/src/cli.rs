@@ -407,6 +407,7 @@ fn apply_world_overrides(
         ScenarioWorld::Flat { seed } => (WorldType::Flat, *seed),
         ScenarioWorld::Overworld { seed } => (WorldType::OverworldDefault, *seed),
         ScenarioWorld::Extended { seed } => (WorldType::OverworldExtended, *seed),
+        ScenarioWorld::Preset { world_type, seed } => (world_type.parse()?, *seed),
         ScenarioWorld::CopySave { .. } => {
             bail!("--seed/--world-type cannot override a copy_save scenario")
         }

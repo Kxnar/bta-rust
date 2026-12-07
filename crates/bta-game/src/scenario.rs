@@ -57,6 +57,10 @@ pub enum ScenarioWorld {
     Extended {
         seed: i64,
     },
+    Preset {
+        world_type: String,
+        seed: i64,
+    },
     /// Copied to a temporary directory first; the original is never opened for writing.
     CopySave {
         path: PathBuf,
@@ -69,6 +73,10 @@ impl ScenarioWorld {
             WorldType::Flat => Self::Flat { seed },
             WorldType::OverworldDefault => Self::Overworld { seed },
             WorldType::OverworldExtended => Self::Extended { seed },
+            preset => Self::Preset {
+                world_type: preset.key().to_owned(),
+                seed,
+            },
         }
     }
     fn describe(&self) -> String {
@@ -76,6 +84,7 @@ impl ScenarioWorld {
             Self::Flat { seed } => format!("flat seed {seed}"),
             Self::Overworld { seed } => format!("overworld seed {seed}"),
             Self::Extended { seed } => format!("extended seed {seed}"),
+            Self::Preset { world_type, seed } => format!("{world_type} seed {seed}"),
             Self::CopySave { path } => format!("copy of {}", path.display()),
         }
     }
@@ -428,6 +437,9 @@ pub fn run_scenario(
         }
         ScenarioWorld::Extended { seed } => {
             World::create_new(&save, &scenario.name, *seed, WorldType::OverworldExtended)?;
+        }
+        ScenarioWorld::Preset { world_type, seed } => {
+            World::create_new(&save, &scenario.name, *seed, world_type.parse()?)?;
         }
         ScenarioWorld::CopySave { path } => {
             ensure!(

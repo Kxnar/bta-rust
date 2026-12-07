@@ -6,8 +6,11 @@ use glam::IVec3;
 mod area;
 use area::Area;
 pub(super) use area::TerrainCache;
+mod dungeon;
 mod lake;
+mod nether;
 mod plants;
+mod presets;
 mod trees;
 
 pub(super) type Density = FractalNoise2D<ImprovedPerlinNoise>;
@@ -21,6 +24,19 @@ fn get(c: &Area, p: IVec3) -> u16 {
     c.block(p)
 }
 fn set(c: &mut Area, p: IVec3, id: u16) {
+    if c.world_type == crate::WorldType::OverworldRetro && id != 291 && get(c, p) == 291 {
+        // The retro decorator leaves decay enabled while trunks replace foliage.
+        for x in -1..=1 {
+            for y in -1..=1 {
+                for z in -1..=1 {
+                    let q = p + IVec3::new(x, y, z);
+                    if get(c, q) == 291 {
+                        c.put(q, 291, 8);
+                    }
+                }
+            }
+        }
+    }
     c.put(p, id, 0)
 }
 fn neighbors(p: IVec3) -> impl Iterator<Item = IVec3> {
@@ -96,6 +112,18 @@ fn vein(c: &mut Area, r: &mut JavaRandom, start: glam::DVec3, size: i32, ore: u1
                     }
                     let pos = IVec3::new(x, y, z);
                     let host = get(c, pos);
+                    if matches!(ore, 420 | 810 | 1098) {
+                        let replace = match (ore, host) {
+                            (420, 800) => 420,
+                            (420, 12) => 421,
+                            (420, 1033) => 422,
+                            (810, 1032 | 1033 | 741 | 6) => 810,
+                            (1098, 1086 | 1085) => 1098,
+                            _ => continue,
+                        };
+                        set(c, pos, replace);
+                        continue;
+                    }
                     if matches!(ore, BLOCK_CLAY | PERMAICE) {
                         if (ore == BLOCK_CLAY && host == SAND)
                             || (ore == PERMAICE && host == PERMAFROST)
@@ -114,6 +142,21 @@ fn vein(c: &mut Area, r: &mut JavaRandom, start: glam::DVec3, size: i32, ore: u1
                     }
                     if matches!(ore, DIRT | GRAVEL) && host == PERMAFROST {
                         continue;
+                    }
+                    if ore == GRAVEL && matches!(host, STONE | BASALT | LIMESTONE | GRANITE) {
+                        let replaceable = |b| matches!(b,AIR|FIRE|270..=273|310..=345|LAYER_SNOW);
+                        let mut landing = pos - IVec3::Y;
+                        if replaceable(get(c, landing)) {
+                            c.set_notify(pos, AIR);
+                            while landing.y > 0 && replaceable(get(c, landing)) {
+                                landing.y -= 1;
+                            }
+                            // The instant-fall path replaces the cell where its search stopped.
+                            if landing.y > 0 {
+                                c.set_notify(landing, GRAVEL);
+                            }
+                            continue;
+                        }
                     }
                     if let Some(i) = [STONE, BASALT, LIMESTONE, GRANITE, PERMAFROST]
                         .iter()
@@ -161,13 +204,63 @@ pub(super) fn populate_region(g: &crate::WorldGenerator, c: &mut ChunkData, heig
         }
     });
     let noise = g.tree_density.get_or_init(|| density(g.seed));
-    Area::new(tiles).populate_target(c, g.seed, height, noise);
+    let mut area = Area::new(tiles);
+    area.world_type = g.world_type;
+    area.populate_target(c, g.seed, height, noise);
+}
+const VEINS: [(u16, i32, i32, i32); 9] = [
+    (DIRT, 20, 32, 1),
+    (GRAVEL, 10, 32, 1),
+    (ORE_COAL_STONE, 20, 16, 1),
+    (ORE_IRON_STONE, 20, 8, 2),
+    (ORE_GOLD_STONE, 2, 8, 4),
+    (ORE_REDSTONE_STONE, 8, 7, 8),
+    (ORE_DIAMOND_STONE, 1, 7, 8),
+    (MOSS_STONE, 1, 32, 2),
+    (ORE_LAPIS_STONE, 1, 6, 8),
+];
+fn place_ore(
+    c: &mut Area,
+    r: &mut JavaRandom,
+    height: i32,
+    ore: u16,
+    count: i32,
+    size: i32,
+    divisor: i32,
+) {
+    for _ in 0..count {
+        let x = r.next_int_bounded(16);
+        let mut y = r.next_int_bounded(height / divisor);
+        if ore == ORE_LAPIS_STONE {
+            y += r.next_int_bounded(height / 8);
+        }
+        let p = IVec3::new(x, y, r.next_int_bounded(16));
+        if ore != BLOCK_CLAY || is_water(get(c, p)) {
+            vein(c, r, p.as_dvec3(), size, ore);
+        }
+    }
+}
+fn keyed_random(seed: i64, prefix: &str, key: &str) -> JavaRandom {
+    let hash = prefix
+        .bytes()
+        .chain(key.bytes())
+        .fold(0i32, |v, b| v.wrapping_mul(31).wrapping_add(i32::from(b)));
+    JavaRandom::new(seed ^ i64::from(hash))
 }
 fn populate_owner(c: &mut Area, seed: i64, height: usize, density: &Density) {
     let height = height.clamp(16, 256) as i32;
     let mut r = JavaRandom::new(feature_seed(seed, c.x_pos, c.z_pos));
+    if matches!(
+        c.world_type,
+        crate::WorldType::OverworldRetro | crate::WorldType::OverworldHell
+    ) {
+        let tree_noise = density.get_value_2d(f64::from(c.x_pos) * 8., f64::from(c.z_pos) * 8.);
+        presets::populate(c, seed, tree_noise);
+        return;
+    }
     let b = c.biome(16, 16);
     lake::populate(c, &mut r, b, height);
+    dungeon::populate(c, &mut r, height);
     for _ in 0..20 * height / 128 {
         let p = IVec3::new(
             r.next_int_bounded(16),
@@ -204,26 +297,8 @@ fn populate_owner(c: &mut Area, seed: i64, height: usize, density: &Density) {
             vein(c, &mut r, p.as_dvec3(), size, PERMAICE);
         }
     }
-    for (ore, count, size, divisor) in [
-        (DIRT, 20, 32, 1),
-        (GRAVEL, 10, 32, 1),
-        (ORE_COAL_STONE, 20, 16, 1),
-        (ORE_IRON_STONE, 20, 8, 2),
-        (ORE_GOLD_STONE, 2, 8, 4),
-        (ORE_REDSTONE_STONE, 8, 7, 8),
-        (ORE_DIAMOND_STONE, 1, 7, 8),
-        (MOSS_STONE, 1, 32, 2),
-        (ORE_LAPIS_STONE, 1, 6, 8),
-    ] {
-        for _ in 0..count * height / 128 {
-            let x = r.next_int_bounded(16);
-            let mut y = r.next_int_bounded(height / divisor);
-            if ore == ORE_LAPIS_STONE {
-                y += r.next_int_bounded(height / 8);
-            }
-            let z = r.next_int_bounded(16);
-            vein(c, &mut r, IVec3::new(x, y, z).as_dvec3(), size, ore);
-        }
+    for (ore, count, size, divisor) in VEINS {
+        place_ore(c, &mut r, height, ore, count * height / 128, size, divisor);
     }
     let noise = density.get_value_2d(f64::from(c.x_pos) * 8., f64::from(c.z_pos) * 8.);
     trees::place(c, &mut r, height, noise, b);
@@ -232,13 +307,14 @@ fn populate_owner(c: &mut Area, seed: i64, height: usize, density: &Density) {
 fn snow(c: &mut Area, height: i32) {
     for x in 0..16 {
         for z in 0..16 {
-            if !matches!(c.biome(x, z), TAIGA | TUNDRA | GLACIER) {
+            let endless = c.world_type == crate::WorldType::OverworldWinter;
+            if !endless && !matches!(c.biome(x, z), TAIGA | TUNDRA | GLACIER) {
                 continue;
             }
-            let y = surface_y(c, x, z, height);
+            let y = height_value(c, x, z, height);
             let p = IVec3::new(x, y, z);
             let supports_snow = |id| !matches!(id,AIR|270..=273|310..=335|340..=341|ICE|PERMAICE|LAYER_SNOW|OVERLAY_PEBBLES);
-            if y > 0 && y < height && supports_snow(get(c, p - IVec3::Y)) {
+            if y > 0 && y < height && get(c, p) == AIR && supports_snow(get(c, p - IVec3::Y)) {
                 set(c, p, LAYER_SNOW);
             }
             let mut canopy = false;
@@ -259,7 +335,7 @@ fn snow(c: &mut Area, height: i32) {
                 }
             }
             let water = IVec3::new(p.x, height / 2 - 1, p.z);
-            if c.biome(x, z) != GLACIER && is_water(get(c, water)) {
+            if (endless || c.biome(x, z) != GLACIER) && is_water(get(c, water)) {
                 set(c, water, ICE);
             }
         }

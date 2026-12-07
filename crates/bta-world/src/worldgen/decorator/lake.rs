@@ -2,16 +2,14 @@ use super::*;
 
 /// Intersecting ellipsoids occupy the inner 14 x 6 x 14 cells. Validate their
 /// entire shell before cutting the upper cavity or filling the lower half.
-fn place(c: &mut Area, r: &mut JavaRandom, fluid: u16, start: IVec3, height: i32) {
+pub(super) fn place(c: &mut Area, r: &mut JavaRandom, fluid: u16, start: IVec3, _height: i32) {
     let mut origin = start;
-    origin.y = origin.y.min(height - 5);
+
     while origin.y > 0 && get(c, origin) == AIR {
         origin.y -= 1;
     }
     origin.y -= 4;
-    if origin.y < 1 {
-        return;
-    }
+
     let mut cavity = [false; 2048];
     let index = |p: IVec3| ((p.x * 16 + p.z) * 8 + p.y) as usize;
     let ellipsoids = 4 + r.next_int_bounded(4);
@@ -63,7 +61,8 @@ fn place(c: &mut Area, r: &mut JavaRandom, fluid: u16, start: IVec3, height: i32
             continue;
         }
         if cavity[index(p)] {
-            set(c, q, if p.y < 4 { fluid } else { AIR });
+            let block = if p.y < 4 { fluid } else { AIR };
+            c.set_notify(q, block);
             if p.y >= 4 && get(c, q - IVec3::Y) == DIRT && q.y + 1 >= c.base_height(q.x, q.z) {
                 set(c, q - IVec3::Y, GRASS);
             }

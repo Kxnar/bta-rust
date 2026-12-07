@@ -92,7 +92,7 @@ pub const FLOWER_LIGHT_BLUE: u16 = 334;
 pub const FLOWER_PINK: u16 = 332;
 pub const CACTUS: u16 = 750;
 pub const PUMPKIN: u16 = 790;
-pub const SUGARCANE: u16 = 16466;
+pub const SUGARCANE: u16 = 770;
 pub const BUTTON_STONE: u16 = 470;
 pub const TRAPDOOR_PLANKS_OAK: u16 = 570;
 pub const STAIRS_COBBLE_STONE: u16 = 161;
@@ -136,3 +136,9 @@ pub const OVERLAY_PEBBLES: u16 = 880;
 pub const MUSHROOM_BROWN: u16 = 340;
 pub const MUSHROOM_RED: u16 = 341;
 pub const MOSS_STONE: u16 = 240;
+
+pub const OBSIDIAN: u16 = 180;
+pub const FIRE: u16 = 630;
+pub const PORTAL_NETHER: u16 = 830;
+
+pub const SPONGE_WET: u16 = 231;

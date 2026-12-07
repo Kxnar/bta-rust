@@ -7,6 +7,22 @@ pub enum Season {
     Fall,
     Winter,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SeasonConfig {
+    Cycle,
+    Fixed(Season),
+    Hell,
+    None,
+}
+impl SeasonConfig {
+    pub fn state(self, time: i64) -> SeasonState {
+        match self {
+            Self::Cycle => SeasonState::new(time),
+            Self::Fixed(season) => SeasonState::fixed(time, season),
+            Self::Hell | Self::None => SeasonState::fixed(time, Season::Spring),
+        }
+    }
+}
 const SEASONS: [Season; 4] = [Season::Spring, Season::Summer, Season::Fall, Season::Winter];
 const DAYS: [f32; 4] = [0.5, 0.6, 0.5, 0.3];
 pub const SEASON_TICKS: i64 = 14 * 24000;
