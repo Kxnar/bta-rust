@@ -21,6 +21,7 @@ import org.useless.seedviewer.bta.worldloader.ChunkLoaderEmpty;
 
 /** Run the installed game's generator against real, writable neighboring chunks. */
 class WorldOracle {
+    static long scheduledDelay;
     record Pos(int x, int z) {}
     static final class Camera implements net.minecraft.client.render.camera.ICamera {
         public void tick() {}
@@ -78,6 +79,11 @@ class WorldOracle {
                 strike[1] = (int) bolt.y;
                 strike[2] = (int) bolt.z;
                 return true;
+            }
+            @Override
+            public void scheduleBlockUpdate(net.minecraft.core.world.pos.TilePosc pos,net.minecraft.core.block.Block<?> b,long delay){
+                if(args[0].equals("gameplay")) scheduledDelay=delay;
+                else super.scheduleBlockUpdate(pos,b,delay);
             }
             @Override
             protected void getInitialSpawnLocation(Biome biome) {}
@@ -171,6 +177,12 @@ class WorldOracle {
                         wm.getNextWeather() == null ? -1 : wm.getNextWeather().getId(),
                         wm.getWeatherDuration(), wm.getWeatherIntensity(), wm.getWeatherPower());
             }
+            return;
+        }
+        if (args[0].equals("gameplay")) {
+            for (int x=-1;x<=1;x++) for (int z=-1;z<=1;z++)
+                loaded.put(new Pos(x,z), new Chunk(world,x,z));
+            gameplay(world,output);
             return;
         }
         var gen = type.createChunkGenerator(world);
@@ -277,5 +289,154 @@ class WorldOracle {
                     data.put((byte) chunk.getBlockMetadata(x, y, z));
                 }
         output.write(data.array());
+    }
+
+    // Query the installed client. Only the scenario and output format live in this project.
+    static void gameplay(WorldClient world, java.io.PrintStream out) throws Exception {
+        var p = new net.minecraft.core.entity.player.Player(world) {
+            public void animate4() {}
+            public void sendMessage(boolean b, net.minecraft.core.net.command.TextFormatting.Base f, String msg) {}
+            public void sendMessageTranslated(
+                boolean b, net.minecraft.core.net.command.TextFormatting.Base f, String msg, String... args) {}
+        };
+        p.setGamemodeOnLogin(net.minecraft.core.player.gamemode.Gamemodes.SURVIVAL);
+        p.setPos(8.5, 65, 8.5);
+        p.onGround = true;
+        var where = new TilePos(8, 65, 8);
+        for (var b : new net.minecraft.core.block.Block<?>[] {
+                 Blocks.STONE, Blocks.LOG_OAK, Blocks.OBSIDIAN, Blocks.ORE_IRON_STONE, Blocks.DIRT}) {
+            for (int id : new int[] {0, 16398, 16402, 16385, 16406, 16413, 16495, 16399, 16414, 16384, 16412}) {
+                var item = id == 0 ? null : new net.minecraft.core.item.ItemStack(id, 1, 0);
+                p.inventory.setItem(0, item);
+                boolean silk = item != null && item.getItem() instanceof net.minecraft.core.item.tool.ItemTool t
+                    && t.isSilkTouch() && item.getStrVsBlock(b) > 1;
+                out.printf("M %d %d %s %s %s %s %s%n", b.id(), id, b.getHardness(), p.getCurrentPlayerStrVsBlock(b),
+                    p.canHarvestBlock(b), silk,
+                    b.getStrength(world, where, net.minecraft.core.util.helper.Side.TOP, p));
+            }
+        }
+        for (var i : net.minecraft.core.item.Item.itemsList) {
+            if (i != null) {
+                var defaultStack = i.getDefaultStack();
+                out.printf("FUEL %d %d %d%n", i.id,
+                    net.minecraft.core.crafting.LookupFuelFurnace.instance.getFuelYield(defaultStack),
+                    net.minecraft.core.crafting.LookupFuelFurnaceBlast.instance.getFuelYield(defaultStack));
+            }
+            if (i instanceof net.minecraft.core.item.ItemArmor<?> a)
+                out.printf("A %d %s %d %s%n", i.id,
+                    a.getArmorPieceProtectionPercentage()
+                        * a.getArmorMaterial().getProtection(net.minecraft.core.util.helper.DamageType.COMBAT),
+                    i.getMaxDamage(),
+                    a.getArmorPieceProtectionPercentage()
+                        * a.getArmorMaterial().getProtection(net.minecraft.core.util.helper.DamageType.BLAST));
+        }
+        net.minecraft.core.entity.EntityDispatcher.init();
+        var strength = net.minecraft.core.entity.monster.MobMonster.class.getDeclaredField("attackStrength");
+        strength.setAccessible(true);
+        for (int id = 19; id <= 38; id++) {
+            var mob =
+                (net.minecraft.core.entity.Mob) net.minecraft.core.entity.EntityDispatcher.getInstance().createEntity(
+                    id, world);
+            if (mob instanceof net.minecraft.core.entity.animal.MobFireflyCluster f)
+                f.setClusterSize(2);
+            if (mob != null)
+                out.printf("E %d %d %s %s %d%n", id, mob.getMaxHealth(), mob.bbWidth, mob.bbHeight,
+                    mob instanceof net.minecraft.core.entity.monster.MobMonster ? strength.getInt(mob) : 0);
+        }
+        world.isClientSide = false;
+        for (int x = -2; x <= 19; x++) world.setBlockAndMetadataRaw(x, 14, 0, Blocks.STONE.id(), 0);
+        for (int x = 0; x < 17; x++) world.setBlockAndMetadataRaw(x, 15, 0, Blocks.WIRE_REDSTONE.id(), 0);
+        world.setBlockAndMetadataRaw(-1, 15, 0, Blocks.LEVER_COBBLE_STONE.id(), 21);
+        var update = net.minecraft.core.block.BlockLogicWireRedstone.class.getDeclaredMethod(
+            "updatePowerStrength", net.minecraft.core.world.World.class, net.minecraft.core.world.pos.TilePosc.class);
+        update.setAccessible(true);
+        update.invoke(Blocks.WIRE_REDSTONE.getLogic(), world, new TilePos(0, 15, 0));
+        out.print("WIRE");
+        for (int x = 0; x < 17; x++) out.print(" " + (world.getBlockMetadata(x, 15, 0) & 15));
+        out.println();
+        var torch = new TilePos(-1, 16, 0);
+        world.setBlockAndMetadataRaw(-1, 15, 0, Blocks.STONE.id(), 0);
+        world.setBlockAndMetadataRaw(-2, 15, 0, Blocks.LEVER_COBBLE_STONE.id(), 18);
+        world.setBlockAndMetadataRaw(-1, 16, 0, Blocks.TORCH_REDSTONE_ACTIVE.id(), 5);
+        Blocks.TORCH_REDSTONE_ACTIVE.updateTick(world, torch, new java.util.Random(1), false);
+        out.printf("TORCH %d %d%n", world.getBlockId(-1, 16, 0), Blocks.TORCH_REDSTONE_ACTIVE.tickDelay());
+        for (int m = 0; m < 4; m++) {
+            var rp = new TilePos(6, 20, 0);
+            world.setBlockAndMetadataRaw(6, 20, 0, Blocks.REPEATER_IDLE.id(), m << 2);
+            world.setBlockAndMetadataRaw(6, 19, 0, Blocks.STONE.id(), 0);
+            world.setBlockAndMetadataRaw(6, 20, 1, Blocks.LEVER_COBBLE_STONE.id(), 21);
+            Blocks.REPEATER_IDLE.onNeighborChanged(world, rp, Blocks.LEVER_COBBLE_STONE);
+            out.printf("DELAY %d %d%n", m, scheduledDelay);
+        }
+        for (int n : new int[] {1, 12, 13, -1}) {
+            for (int x = 1; x <= 14; x++)
+                world.setBlockAndMetadataRaw(x, 18, 0, x <= n ? Blocks.STONE.id() : Blocks.AIR.id(), 0);
+            if (n < 0)
+                world.setBlockAndMetadataRaw(1, 18, 0, Blocks.OBSIDIAN.id(), 0);
+            int info = Blocks.PISTON_BASE.getLogic().testPushLine(
+                world, new TilePos(0, 18, 0), net.minecraft.core.util.helper.Direction.EAST);
+            out.printf("PISTON %d %d%n", n, info);
+        }
+        world.isClientSide = true;
+        for (var material : new net.minecraft.core.block.Block<?>[] {Blocks.STONE, Blocks.DIRT, Blocks.OBSIDIAN}) {
+            for (int x = 3; x <= 13; x++)
+                for (int y = 59; y <= 69; y++)
+                    for (int z = 3; z <= 13; z++) world.setBlock(x, y, z, material.id());
+            var blast = new net.minecraft.core.world.Explosion(world, null, 8.5, 64.5, 8.5, 4) {
+                void sample() {
+                    calculateBlocksToDestroy();
+                }
+            };
+            world.rand.setSeed(9981);
+            blast.sample();
+            out.printf("X %d %s", material.id(), material.blastResistance);
+            blast.destroyedBlockPositions.stream()
+                .map(q -> q.x + "," + q.y + "," + q.z)
+                .sorted()
+                .forEach(q -> out.print(" " + q));
+            out.println();
+        }
+        for (String file : new String[] {"furnace", "blast_furnace", "trommel"})
+            net.minecraft.core.data.DataLoader.loadRecipesFromFile("/recipes/" + file + ".json");
+        var recipes = net.minecraft.core.data.registry.Registries.RECIPES;
+        for (var r : recipes.getAllFurnaceRecipes()) {
+            var s = r.getInput().resolve().get(0).copy();
+            var f = new net.minecraft.core.block.entity.TileEntityFurnace();
+            f.setItem(0, s.copy());
+            f.setItem(1, new net.minecraft.core.item.ItemStack(net.minecraft.core.item.Items.COAL));
+            for (int i = 0; i < f.maxCookTime; i++) f.tick();
+            out.printf("F %s - %s %s %d %d%n", stack(s), stack(r.getOutput()), stack(f.getItem(2)), f.maxCookTime,
+                f.currentBurnTime);
+        }
+        for (var r : recipes.getAllBlastFurnaceRecipes()) {
+            var a = r.getInput()[0].resolve().get(0).copy();
+            var b = r.getInput().length > 1 && r.getInput()[1] != null ? r.getInput()[1].resolve().get(0).copy() : null;
+            var f = new net.minecraft.core.block.entity.TileEntityFurnaceBlast();
+            f.setItem(1, a.copy());
+            f.setItem(0, b == null ? null : b.copy());
+            f.setItem(2, new net.minecraft.core.item.ItemStack(net.minecraft.core.item.Items.NETHERCOAL));
+            for (int i = 0; i < f.maxCookTime; i++) f.tick();
+            out.printf("B %s %s %s %s %d %d%n", stack(a), stack(b), stack(r.getOutput()), stack(f.getItem(3)),
+                f.maxCookTime, f.currentBurnTime);
+        }
+        for (var r : recipes.getAllTrommelRecipes()) {
+            var input = r.getInput().resolve().get(0);
+            out.print("T " + stack(input));
+            for (var entry : r.getOutput().getEntriesWithWeights()) {
+                var l = entry.getObject();
+                out.printf(" %s:%s:%d:%d:%d:%d", stack(l.getDefinedItemStack()), entry.getWeight(),
+                    l.isRandomYield() ? l.getMinYield() : l.getFixedYield(),
+                    l.isRandomYield() ? l.getMaxYield() : l.getFixedYield(), l.isRandomMeta() ? l.getMinMeta() : -1,
+                    l.isRandomMeta() ? l.getMaxMeta() : -1);
+            }
+            out.println();
+            var random = new java.util.Random(42);
+            out.print("R");
+            for (int i = 0; i < 64; i++) out.print(" " + stack(r.getOutput().getRandom(random).getItemStack(random)));
+            out.println();
+        }
+    }
+    static String stack(net.minecraft.core.item.ItemStack s) {
+        return s == null ? "-" : s.itemID + "," + s.stackSize + "," + s.getMetadata();
     }
 }

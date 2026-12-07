@@ -144,3 +144,21 @@ fn angle_with_length(time: i64, partial: f32, day_length: f32) -> f32 {
     };
     angle.rem_euclid(1.)
 }
+
+impl Season {
+    pub const fn crop_growth_factor(self) -> f32 {
+        match self {
+            Self::Spring => 1.5,
+            Self::Winter => 0.25,
+            _ => 1.,
+        }
+    }
+    pub const fn sapling_drop_factor(self) -> f32 {
+        match self {
+            Self::Spring => 2.,
+            Self::Fall => 0.5,
+            Self::Winter => 0.1,
+            Self::Summer => 1.,
+        }
+    }
+}

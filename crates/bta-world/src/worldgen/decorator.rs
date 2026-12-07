@@ -356,6 +356,30 @@ fn snow(c: &mut Area, height: i32) {
     }
 }
 
+pub(crate) fn grow_sapling(
+    world: &mut crate::World,
+    p: crate::BlockPos,
+    r: &mut bta_core::rng::JavaRandom,
+) -> bool {
+    let Some((mut area, at)) = Area::for_growth(world, p) else {
+        return false;
+    };
+    let id = area.block(at);
+    area.put(at, AIR, 0);
+    trees::sapling(
+        &mut area,
+        at,
+        id,
+        r,
+        world.generator.world_type.height() as i32,
+    );
+    if matches!(area.block(at), AIR | 310..=319) {
+        return false;
+    }
+    area.apply_growth(world);
+    true
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

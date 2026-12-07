@@ -654,3 +654,39 @@ pub(super) fn starter_oak(c: &mut Area, p: IVec3) {
     };
     grow(c, p, t, &mut r, 256);
 }
+
+pub(super) fn sapling(area: &mut Area, p: IVec3, id: u16, r: &mut JavaRandom, limit: i32) {
+    let (log, leaf, h, crown) = match id {
+        310 => (LOG_OAK, LEAVES_OAK, 4, Crown::Round),
+        311 => (LOG_OAK, 291, 4, Crown::Round),
+        312 => (LOG_PINE, LEAVES_PINE, 6, Crown::Pine),
+        313 => (LOG_BIRCH, LEAVES_BIRCH, 5, Crown::Round),
+        314 => (LOG_CHERRY, LEAVES_CHERRY, 4, Crown::Round),
+        315 => (LOG_EUCALYPTUS, LEAVES_EUCALYPTUS, 7, Crown::Eucalyptus),
+        316 => (LOG_OAK, LEAVES_SHRUB, 1, Crown::Shrub),
+        317 => (LOG_OAK_MOSSY, LEAVES_CACAO, 4, Crown::Round),
+        318 => (LOG_THORN, LEAVES_THORN, 1, Crown::Thorn),
+        319 => (LOG_PALM, LEAVES_PALM, 5, Crown::Palm),
+        _ => return,
+    };
+    let mut branch_rng = matches!(crown, Crown::Eucalyptus).then(|| JavaRandom::new(r.next_long()));
+    let height = h + match crown {
+        Crown::Pine => r.next_int_bounded(2) + r.next_int_bounded(4),
+        Crown::Eucalyptus => branch_rng.as_mut().unwrap().next_int_bounded(4),
+        Crown::Round => r.next_int_bounded(3),
+        _ => 0,
+    };
+    grow(
+        area,
+        p,
+        Tree {
+            log,
+            leaf,
+            height,
+            crown,
+            branch_rng,
+        },
+        r,
+        limit,
+    );
+}

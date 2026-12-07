@@ -372,3 +372,41 @@ impl Area {
         );
     }
 }
+
+impl Area {
+    // Gameplay growth commits every touched chunk, including branches spanning a seam.
+    pub(super) fn for_growth(world: &crate::World, p: crate::BlockPos) -> Option<(Self, IVec3)> {
+        let owner = p.chunk();
+        let mut chunks = Vec::with_capacity(9);
+        for z in -1..=1 {
+            for x in -1..=1 {
+                chunks.push(Arc::new(world.chunk_data(ChunkPos {
+                    x: owner.x + x,
+                    z: owner.z + z,
+                })?));
+            }
+        }
+        let mut area = Self::new(chunks.try_into().ok()?);
+        area.world_type = world.generator.world_type;
+        area.origin = IVec3::new(8, 0, 8);
+        area.x_pos = owner.x;
+        area.z_pos = owner.z;
+        Some((area, IVec3::new(8 + (p.x & 15), p.y, 8 + (p.z & 15))))
+    }
+    pub(super) fn apply_growth(self, w: &mut crate::World) {
+        let mut changes: Vec<_> = self.overlay.into_iter().collect();
+        changes.sort_unstable();
+        for (key, (id, meta)) in changes {
+            let chunk = &self.tiles[(key >> 16) as usize];
+            w.set_block(
+                crate::BlockPos {
+                    x: chunk.x_pos * 16 + (key as i32 & 15),
+                    y: (key >> 8 & 255) as i32,
+                    z: chunk.z_pos * 16 + (key as i32 >> 4 & 15),
+                },
+                id,
+                meta,
+            );
+        }
+    }
+}

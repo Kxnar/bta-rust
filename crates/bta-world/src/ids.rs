@@ -142,3 +142,17 @@ pub const FIRE: u16 = 630;
 pub const PORTAL_NETHER: u16 = 830;
 
 pub const SPONGE_WET: u16 = 231;
+
+pub const FURNACE_BLAST_IDLE: u16 = 662;
+pub const FURNACE_BLAST_ACTIVE: u16 = 663;
+pub const TROMMEL_IDLE: u16 = 670;
+pub const TROMMEL_ACTIVE: u16 = 671;
+pub const DISPENSER: u16 = 560;
+pub const JUKEBOX: u16 = 780;
+pub const MOB_SPAWNER: u16 = 640;
+pub const NOTE_BLOCK: u16 = 530;
+pub const REDSTONE_WIRE: u16 = 450;
+pub const REDSTONE_TORCH_IDLE: u16 = 460;
+pub const REDSTONE_TORCH_ACTIVE: u16 = 461;
+pub const REPEATER_IDLE: u16 = 510;
+pub const REPEATER_ACTIVE: u16 = 511;

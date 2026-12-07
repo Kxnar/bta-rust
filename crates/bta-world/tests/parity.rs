@@ -158,6 +158,9 @@ fn live_oracle(cases: &[Vec<String>]) -> Vec<u8> {
     cmd.current_dir(&dir)
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
+        // The parallel JVMs exchange binary records on stdout. HotSpot writes
+        // perf-data lock warnings there even when Java logging uses stderr.
+        .arg("-XX:-UsePerfData")
         .arg("-cp")
         .arg(oracle_jar().canonicalize().unwrap());
     if cases[0][0] == "swamp" {
@@ -712,3 +715,5 @@ fn live_season_calendar() {
         }
     }
 }
+
+mod gameplay;

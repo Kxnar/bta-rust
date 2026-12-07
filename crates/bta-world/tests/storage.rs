@@ -427,3 +427,66 @@ fn portal_trip_preserves_both_dimensions_and_the_player() -> io::Result<()> {
     assert_eq!(sim.world.block(marker), STONE);
     Ok(())
 }
+
+#[test]
+fn machines_signs_double_chest_and_entities_roundtrip() -> io::Result<()> {
+    use bta_world::{
+        entities::{MobSpecies, WorldEntityKind},
+        machines::BlastFurnace,
+    };
+    let tmp = Temp::new()?;
+    let mut sim = Sim::new(World::create_new(&tmp.0, "Machines", 3, WorldType::Flat)?)?;
+    let p = |x| BlockPos { x, y: 15, z: 4 };
+    let machine = Container::BlastFurnace(BlastFurnace {
+        slots: [
+            Some(ItemStack::new(16393, 1)),
+            None,
+            Some(ItemStack::new(16488, 2)),
+            None,
+        ],
+        burn_ticks: 140,
+        cook_ticks: 32,
+        max_burn_ticks: 1600,
+    });
+    sim.world.set_block(p(2), FURNACE_BLAST_IDLE, 3);
+    assert!(sim.world.set_container(p(2), machine.clone()));
+    sim.world.set_block(p(2), FURNACE_BLAST_ACTIVE, 3);
+    assert_eq!(sim.world.container(p(2)), Some(machine.clone()));
+    let lines = [
+        "quarry".into(),
+        "".into(),
+        "← north".into(),
+        "line four".into(),
+    ];
+    sim.world.set_block(p(3), 710, 0);
+    assert!(sim.set_sign_lines(p(3), lines.clone()));
+    sim.world.set_block(p(4), CHEST_PLANKS_OAK, 8);
+    sim.world.set_block(p(5), CHEST_PLANKS_OAK, 4);
+    sim.inventory.slots[1] = Some(ItemStack::new(DIAMOND, 2));
+    assert!(sim.click_container_slot(p(5), 53, Some(1)));
+    assert_eq!(
+        sim.container_slots(p(4))[53],
+        Some(ItemStack::new(DIAMOND, 2))
+    );
+    assert!(sim.inventory.slots[1].is_none());
+    let pos = glam::DVec3::new(8., 15., 4.);
+    sim.entities.spawn_extended(
+        WorldEntityKind::Mob(MobSpecies::Deer),
+        pos,
+        glam::DVec3::ZERO,
+    );
+    sim.save_dirty_chunks()?;
+    let reopened = Sim::new(World::open_save_dir(&tmp.0)?)?;
+    assert_eq!(reopened.world.container(p(2)), Some(machine));
+    assert_eq!(reopened.world.container(p(3)), Some(Container::Sign(lines)));
+    assert_eq!(
+        reopened.container_slots(p(5))[53],
+        Some(ItemStack::new(DIAMOND, 2))
+    );
+    assert!(
+        reopened.extended_entities().any(
+            |e| e.pose.kind == WorldEntityKind::Mob(MobSpecies::Deer) && e.pose.position == pos
+        )
+    );
+    Ok(())
+}

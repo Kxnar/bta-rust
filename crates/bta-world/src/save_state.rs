@@ -65,23 +65,56 @@ pub(crate) fn stack(t: &Tag) -> Option<ItemStack> {
     if count <= 0 {
         return None;
     }
-    Some(ItemStack {
+    let mut stack = ItemStack {
         id,
         count: count as u16,
         meta: t.get_short("Damage").unwrap_or(0),
-    })
+    };
+    if stack.bucket_capacity() > 0
+        && let Some(data) = t.get("Data")
+        && let Some(state) = data
+            .get_string("State")
+            .and_then(crate::bucket::BucketContent::from_key)
+    {
+        stack.bucket_fill(
+            state,
+            data.get_int("Charges").unwrap_or(0).clamp(0, 255) as u8,
+        );
+    }
+    Some(stack)
 }
 pub(crate) fn write_stack(s: ItemStack, original: Option<&Tag>) -> Compound {
     let mut fields = original
         .filter(|t| {
-            t.get_short("id") == Some(s.id as i16) && t.get_short("Damage").unwrap_or(0) == s.meta
+            t.get_short("id") == Some(s.id as i16)
+                && (s.bucket_capacity() > 0 || t.get_short("Damage").unwrap_or(0) == s.meta)
         })
         .and_then(Tag::as_compound)
         .cloned()
         .unwrap_or_default();
+    let mut damage = s.meta;
+    if s.bucket_capacity() > 0 {
+        let mut data = fields
+            .remove("Data")
+            .and_then(|v| v.as_compound().cloned())
+            .unwrap_or_default();
+        if let Some((state, charges)) = s.bucket_contents() {
+            data.insert("State".into(), Tag::String(state.key().into()));
+            data.insert("Charges".into(), Tag::Int(i32::from(charges)));
+            damage = 0;
+        } else if data.get("State").is_some_and(
+            |v| matches!(v,Tag::String(k) if crate::bucket::BucketContent::from_key(k).is_some()),
+        ) {
+            data.remove("State");
+            data.remove("Charges");
+        }
+        if !data.is_empty() {
+            fields.insert("Data".into(), Tag::Compound(data));
+        }
+    }
     for (key, v) in [
         ("id", Tag::Short(s.id as i16)),
-        ("Damage", Tag::Short(s.meta)),
+        ("Damage", Tag::Short(damage)),
         ("Count", Tag::Byte(s.count.clamp(1, 127) as i8)),
         ("Expanded", Tag::Byte(1)),
         ("Version", Tag::Int(19135)),
@@ -91,6 +124,7 @@ pub(crate) fn write_stack(s: ItemStack, original: Option<&Tag>) -> Compound {
     fields
 }
 pub(crate) fn read_player(t: &Tag, player: &mut Player, inv: &mut Inventory) {
+    player.fire_ticks = t.get_short("Fire").unwrap_or(0).max(0) as u16;
     if let Some(p) = vector(t, "Pos")
         && p.abs().max_element() < 30_000_000.
     {
@@ -190,6 +224,10 @@ pub(crate) fn write_player(old: &Tag, p: &Player, inv: &Inventory) -> Tag {
         fields.insert(k.into(), t);
     }
     fields.insert("Health".into(), Tag::Short(p.health as i16));
+    fields.insert(
+        "Fire".into(),
+        Tag::Short(p.fire_ticks.min(i16::MAX as u16) as i16),
+    );
     fields.insert("FallDistance".into(), Tag::Float(p.fall_distance as f32));
     fields.insert("Air".into(), Tag::Short(p.air_supply as i16));
     fields.entry("Format".into()).or_insert(Tag::Int(1));

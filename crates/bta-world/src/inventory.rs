@@ -19,6 +19,10 @@ pub fn block_item(reg: &RegistryBundle, block: u16) -> u16 {
 }
 pub fn placed_block(reg: &RegistryBundle, id: u16) -> Option<u16> {
     if let Some(bottom) = match id {
+        crate::ids::DUST_REDSTONE => Some(crate::ids::REDSTONE_WIRE),
+        16451 => Some(710),
+        16483 => Some(610),
+        16484 => Some(crate::ids::REPEATER_IDLE),
         crate::ids::DOOR_OAK => Some(590),
         16458 => Some(592),
         16532 => Some(594),
@@ -36,7 +40,7 @@ pub fn placed_block(reg: &RegistryBundle, id: u16) -> Option<u16> {
         .find(|i| i.id == id)
         .map_or_else(|| Some(id), |i| i.block_id)
 }
-fn resolve(reg: &RegistryBundle, s: &ItemStackSpec) -> Option<ItemStack> {
+pub(crate) fn resolve(reg: &RegistryBundle, s: &ItemStackSpec) -> Option<ItemStack> {
     let id = reg
         .items
         .iter()
@@ -54,7 +58,11 @@ fn resolve(reg: &RegistryBundle, s: &ItemStackSpec) -> Option<ItemStack> {
         meta: s.meta,
     })
 }
-fn required(reg: &RegistryBundle, ingredient: &RecipeIngredient, item: ItemStack) -> Option<u16> {
+pub(crate) fn required(
+    reg: &RegistryBundle,
+    ingredient: &RecipeIngredient,
+    item: ItemStack,
+) -> Option<u16> {
     let amount = |s: &ItemStackSpec| {
         let stack = resolve(reg, s)?;
         (stack.id == item.id
@@ -71,13 +79,13 @@ fn required(reg: &RegistryBundle, ingredient: &RecipeIngredient, item: ItemStack
         .iter()
         .find_map(amount)
 }
-fn maximum(reg: &RegistryBundle, id: u16) -> u16 {
+pub(crate) fn maximum(reg: &RegistryBundle, id: u16) -> u16 {
     reg.items
         .iter()
         .find(|i| i.id == id)
         .map_or(64, |i| i.max_stack_size.max(1))
 }
-fn put(slot: &mut Option<ItemStack>, item: &mut ItemStack, limit: u16) {
+pub(crate) fn put(slot: &mut Option<ItemStack>, item: &mut ItemStack, limit: u16) {
     if item.count == 0 {
         return;
     }
@@ -88,7 +96,7 @@ fn put(slot: &mut Option<ItemStack>, item: &mut ItemStack, limit: u16) {
         item.count -= n;
     }
 }
-fn consume(slot: &mut Option<ItemStack>, n: u16) {
+pub(crate) fn consume(slot: &mut Option<ItemStack>, n: u16) {
     if let Some(s) = slot {
         s.count -= n;
         if s.count == 0 {
@@ -129,7 +137,11 @@ impl Inventory {
     }
     /// Returns the uninserted remainder, allowing partial pickup without losing items.
     pub fn insert(&mut self, mut item: ItemStack, reg: &RegistryBundle) -> u16 {
-        let limit = maximum(reg, item.id);
+        let limit = if item.bucket_contents().is_some() {
+            1
+        } else {
+            maximum(reg, item.id)
+        };
         for slot in self.slots.iter_mut().filter(|s| s.is_some()) {
             put(slot, &mut item, limit);
         }
@@ -294,26 +306,9 @@ impl Furnace {
             self.cook_ticks = 0;
             return;
         };
-        if self.burn_ticks == 0
-            && let Some(f) = self.fuel
-        {
-            let fuel = reg
-                .items
-                .iter()
-                .find(|i| i.id == f.id)
-                .map(|i| i.namespace_id.as_str())
-                .unwrap_or("");
-            self.burn_ticks = if matches!(fuel, "minecraft:item/coal" | "minecraft:item/charcoal") {
-                1600
-            } else if fuel.contains("planks") || fuel.contains("/log_") {
-                300
-            } else {
-                0
-            };
-            if self.burn_ticks > 0 {
-                self.max_burn_ticks = self.burn_ticks;
-                consume(&mut self.fuel, 1);
-            }
+        if self.burn_ticks == 0 && self.fuel.is_some() {
+            self.burn_ticks = ignite_fuel(reg, &mut self.fuel);
+            self.max_burn_ticks = self.burn_ticks;
         }
         if self.burn_ticks == 0 {
             self.cook_ticks = 0;
@@ -326,6 +321,35 @@ impl Furnace {
             put(&mut self.output, &mut item, maximum(reg, out.id));
             self.cook_ticks = 0;
         }
+    }
+}
+
+pub(crate) fn ignite_fuel(reg: &RegistryBundle, slot: &mut Option<ItemStack>) -> u16 {
+    let Some(stack) = slot else { return 0 };
+    if let Some((crate::bucket::BucketContent::Lava, n)) = stack.bucket_contents() {
+        stack.bucket_fill(crate::bucket::BucketContent::Lava, n - 1);
+        return 12800;
+    }
+    let ticks = fuel_ticks(reg, stack.id);
+    if ticks > 0 {
+        consume(slot, 1);
+    }
+    ticks
+}
+pub(crate) fn fuel_ticks(reg: &RegistryBundle, id: u16) -> u16 {
+    if let Some(props) = reg.item_props(id) {
+        return props.fuel_ticks.clamp(0, i32::from(u16::MAX)) as u16;
+    }
+    // Registries from before the property exporter used item names for fuel.
+    match reg
+        .items
+        .iter()
+        .find(|i| i.id == id)
+        .map(|i| i.namespace_id.as_str())
+    {
+        Some("minecraft:item/coal" | "minecraft:item/charcoal") => 1600,
+        Some(key) if key.contains("planks") || key.contains("/log_") => 300,
+        _ => 0,
     }
 }
 
@@ -353,6 +377,14 @@ pub(crate) fn fallback_registry() -> RegistryBundle {
             block_id: block.then_some(id),
             icon_texture: None,
         });
+    }
+    for (id, ticks) in [
+        (COAL, 1600),
+        (PLANKS_OAK, 300),
+        (LOG_OAK, 300),
+        (WORKBENCH, 300),
+    ] {
+        r.item_properties.entry(id).or_default().fuel_ticks = ticks;
     }
     let stack = |key: &str, amount| ItemStackSpec {
         id: format!("minecraft:block/{key}"),
@@ -422,7 +454,11 @@ pub(crate) fn transfer(
         return false;
     };
     let before = item.count;
-    let limit = maximum(reg, item.id);
+    let limit = if item.bucket_contents().is_some() {
+        1
+    } else {
+        maximum(reg, item.id)
+    };
     put(dest, &mut item, limit);
     if item.count == before {
         return false;
@@ -479,7 +515,7 @@ fn mining_tool(id: u16) -> Option<Tool> {
     })
 }
 impl Inventory {
-    pub(crate) fn wear_tool(&mut self, hardness: f32) {
+    pub(crate) fn wear_tool(&mut self, hardness: f32, reg: &RegistryBundle) {
         let Some(Some(s)) = self.slots.get_mut(self.selected as usize) else {
             return;
         };
@@ -487,47 +523,126 @@ impl Inventory {
             && (hardness > 0. || tool.silk)
         {
             s.meta = s.meta.saturating_add(1);
-            if s.meta > tool.durability {
+            if i32::from(s.meta)
+                > reg
+                    .item_props(s.id)
+                    .map_or(i32::from(tool.durability), |p| p.max_damage)
+            {
                 self.take_one();
             }
         }
     }
 }
-fn harvestable(block: u16, tool: Option<Tool>) -> bool {
+fn fallback_harvestable(block: u16, tool: Option<Tool>) -> bool {
     use crate::block_props::effective_tool;
     if effective_tool(block) != Some(ToolKind::Pickaxe) {
         return true;
     }
     let level = match block {
+        crate::ids::OBSIDIAN => 3,
         360..=363 | 380..=383 => 1,
         370..=373 | 390..=393 | 400..=403 | 410..=413 => 2,
         _ => 0,
     };
     tool.is_some_and(|t| t.kind == ToolKind::Pickaxe && t.level >= level)
 }
-pub fn mining_progress(block: u16, hardness: f32, held: Option<ItemStack>) -> f32 {
-    mining_progress_with_penalty(block, hardness, held, 1.)
+/// The survival mining result at full footing. The caller applies water and air
+/// penalties to tool speed only when the block is harvestable.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MiningProperties {
+    pub harvestable: bool,
+    pub speed: f32,
+    pub silk_touch: bool,
 }
-pub(crate) fn mining_progress_with_penalty(
-    block: u16,
-    hardness: f32,
-    held: Option<ItemStack>,
-    penalty: f32,
-) -> f32 {
-    if hardness < 0. {
-        return 0.;
+impl MiningProperties {
+    pub fn for_block(reg: &RegistryBundle, block: u16, held: Option<ItemStack>) -> Self {
+        Self::calculate(Some(reg), block, held)
     }
-    if hardness == 0. {
-        return 1.;
+    fn calculate(reg: Option<&RegistryBundle>, block: u16, held: Option<ItemStack>) -> Self {
+        let tool = held.and_then(|s| mining_tool(s.id));
+        let props = reg.and_then(|r| r.block_props(block));
+        let effective = tool.is_some_and(|t| {
+            props.map_or_else(
+                || Some(t.kind) == crate::block_props::effective_tool(block),
+                |p| {
+                    p.tags.iter().any(|tag| {
+                        tag == match t.kind {
+                            ToolKind::Pickaxe => "MINEABLE_BY_PICKAXE",
+                            ToolKind::Axe => "MINEABLE_BY_AXE",
+                            ToolKind::Shovel => "MINEABLE_BY_SHOVEL",
+                        }
+                    })
+                },
+            )
+        });
+        let material = reg
+            .and_then(|r| r.blocks.iter().find(|b| b.id == block))
+            .map(|b| b.material.as_str());
+        let harvestable = match (material, props) {
+            (Some(mat), Some(p)) => {
+                !matches!(
+                    mat,
+                    "stone"
+                        | "basalt"
+                        | "limestone"
+                        | "granite"
+                        | "permafrost"
+                        | "marble"
+                        | "slate"
+                        | "netherrack"
+                        | "gloomstone"
+                        | "metal"
+                        | "diamond"
+                        | "iron"
+                        | "gold"
+                        | "lapis"
+                        | "olivine"
+                        | "quartz"
+                        | "steel"
+                        | "top_snow"
+                        | "snow"
+                        | "top_ash"
+                        | "ash"
+                        | "web"
+                        | "moss"
+                ) || tool.is_some_and(|t| {
+                    if t.kind == ToolKind::Pickaxe && p.mining_level.is_some() {
+                        Some(t.level) >= p.mining_level
+                    } else {
+                        effective
+                    }
+                })
+            }
+            _ => fallback_harvestable(block, tool),
+        };
+        let item = held.and_then(|s| reg?.item_props(s.id));
+        let speed = if effective {
+            item.map(|p| p.mining_speed)
+                .or(tool.map(|t| t.efficiency))
+                .unwrap_or(1.)
+        } else {
+            1.
+        };
+        Self {
+            harvestable,
+            speed,
+            silk_touch: tool.is_some_and(|t| t.silk) && effective,
+        }
     }
-    let tool = held.and_then(|s| mining_tool(s.id));
-    if !harvestable(block, tool) {
-        return 1. / hardness / 100.;
+    pub fn progress(self, hardness: f32, penalty: f32) -> f32 {
+        if hardness < 0. {
+            0.
+        } else if hardness == 0. {
+            1.
+        } else if self.harvestable {
+            self.speed / penalty / hardness / 30.
+        } else {
+            1. / hardness / 100.
+        }
     }
-    let speed = tool
-        .filter(|t| Some(t.kind) == crate::block_props::effective_tool(block))
-        .map_or(1., |t| t.efficiency);
-    speed / penalty / hardness / 30.
+}
+pub fn mining_progress(block: u16, hardness: f32, held: Option<ItemStack>) -> f32 {
+    MiningProperties::calculate(None, block, held).progress(hardness, 1.)
 }
 pub(crate) fn harvest_drop(
     reg: &RegistryBundle,
@@ -537,8 +652,8 @@ pub(crate) fn harvest_drop(
     rng: &mut bta_core::rng::JavaRandom,
 ) -> Option<ItemStack> {
     use crate::ids::*;
-    let tool = held.and_then(|s| mining_tool(s.id));
-    if !harvestable(block, tool) {
+    let props = MiningProperties::for_block(reg, block, held);
+    if !props.harvestable {
         return None;
     }
     let mut count = 1;
@@ -549,12 +664,21 @@ pub(crate) fn harvest_drop(
             meta = i16::from(data & 0xf0);
             block
         }
-        _ if tool.is_some_and(|t| {
-            t.silk && Some(t.kind) == crate::block_props::effective_tool(block)
-        }) =>
-        {
-            block
+        _ if props.silk_touch => block,
+        690 => {
+            count = if data == 7 {
+                1 + rng.next_int_bounded(3) as u16
+            } else {
+                1
+            };
+            16423
         }
+        691 => 16530,
+        700 => DIRT,
+        REDSTONE_WIRE => DUST_REDSTONE,
+        610 => 16483,
+        REPEATER_ACTIVE | REPEATER_IDLE => 16484,
+        REDSTONE_TORCH_IDLE => REDSTONE_TORCH_ACTIVE,
         STONE => COBBLE_STONE,
         BASALT => 12,
         LIMESTONE => 13,
@@ -609,21 +733,21 @@ pub(crate) fn ticks_per_heal(id: u16) -> u8 {
     }
 }
 
-pub(crate) struct ArmorPiece {
+pub struct ArmorPiece {
     pub slot: usize,
     pub weight: f32,
     pub durability: i16,
-    /// Damage multipliers prevented by a full suit, for combat, falls and fire.
-    pub resist: [f32; 3],
+    /// Damage fractions prevented by a full suit, for combat, falls, fire and blasts.
+    pub resist: [f32; 4],
 }
-pub(crate) fn armor_properties(id: u16) -> Option<ArmorPiece> {
+pub fn armor_properties(id: u16) -> Option<ArmorPiece> {
     let (first, base, resist) = match id {
-        16426..=16429 => (16426, 180., [0.20, 1.20, 0.20]),
-        16430..=16433 => (16430, 240., [1.20, 0.35, 0.35]),
-        16434..=16437 => (16434, 200., [0.45; 3]),
-        16438..=16441 => (16438, 800., [0.66, 0.66, 1.24]),
-        16442..=16445 => (16442, 120., [0.70; 3]),
-        16489..=16492 => (16489, 1200., [0.55; 3]),
+        16426..=16429 => (16426, 180., [0.20, 1.20, 0.20, 0.20]),
+        16430..=16433 => (16430, 240., [1.20, 0.35, 0.35, 0.35]),
+        16434..=16437 => (16434, 200., [0.45; 4]),
+        16438..=16441 => (16438, 800., [0.66, 0.66, 1.24, 0.66]),
+        16442..=16445 => (16442, 120., [0.70; 4]),
+        16489..=16492 => (16489, 1200., [0.55, 0.55, 0.55, 1.5]),
         _ => return None,
     };
     let slot = usize::from(id - first);
