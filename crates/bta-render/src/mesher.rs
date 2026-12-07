@@ -1,0 +1,698 @@
+use crate::mesh::*;
+use bta_assets::{
+    Archetype, BlockVisual, PreparedAssets, TintSource,
+    models::{BakedFace, default_uv},
+};
+use bta_world::{BlockTable, SeasonState, SectionNeighborhood, SectionPos, ids::*};
+use crossbeam_channel::{Receiver, Sender};
+use glam::{Quat, Vec3};
+use std::{cell::RefCell, sync::Arc};
+
+#[derive(Debug, Clone, Copy)]
+pub struct MeshOptions {
+    pub greedy_meshing: bool,
+}
+impl Default for MeshOptions {
+    fn default() -> Self {
+        Self {
+            greedy_meshing: true,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+struct Cell {
+    id: u16,
+    opaque: bool,
+    light: u8,
+}
+const STRIDE: [isize; 3] = [1, 324, 18];
+fn cell_index(p: [usize; 3]) -> usize {
+    p[0] + 1 + (p[1] + 1) * 324 + (p[2] + 1) * 18
+}
+fn normal(dir: usize) -> isize {
+    STRIDE[AXES[dir][0]] * if dir.is_multiple_of(2) { -1 } else { 1 }
+}
+#[derive(Default)]
+struct Scratch {
+    cells: Vec<Cell>,
+    mask: Vec<PackedQuad>,
+    buckets: [Vec<PackedQuad>; 7],
+}
+thread_local! { static SCRATCH:RefCell<Scratch>=RefCell::default(); }
+impl Scratch {
+    fn fill(&mut self, n: &SectionNeighborhood, table: &BlockTable) {
+        self.cells.clear();
+        self.cells.reserve(18 * 18 * 18);
+        for y in -1i32..17 {
+            for z in -1i32..17 {
+                for x in -1i32..17 {
+                    let cell = if let Some(s) = n.get(x >> 4, y >> 4, z >> 4) {
+                        let [x, y, z] = [x, y, z].map(|v| (v & 15) as usize);
+                        let id = s.get_block(x, y, z) & 0x3fff;
+                        Cell {
+                            id,
+                            opaque: table.is_opaque(id),
+                            light: s.get_packed_light(x, y, z),
+                        }
+                    } else {
+                        Cell {
+                            light: if n.pos.y == 0 && y < 0 { 0 } else { 0xf0 },
+                            ..Default::default()
+                        }
+                    };
+                    self.cells.push(cell);
+                }
+            }
+        }
+        self.mask.clear();
+        self.mask.resize(6 * 4096, PackedQuad::default());
+        for bucket in &mut self.buckets {
+            bucket.clear();
+        }
+    }
+}
+// LightIndexHelper.avg(a,b,c,d) uses two pairwise averages before the final
+// average. Integer rounding after each pair is visible at light boundaries.
+fn average_light(a: u8, b: u8) -> u8 {
+    ((((a >> 4) + (b >> 4)) / 2) << 4) | (((a & 15) + (b & 15)) / 2)
+}
+fn smooth(cells: &[Cell], base: usize, dir: usize) -> ([u8; 4], [u8; 4]) {
+    let [_, u, v] = AXES[dir];
+    let front = cells[base];
+    let mut light = [0; 4];
+    let mut ao = [0; 4];
+    for (i, [x, y]) in CORNERS.into_iter().enumerate() {
+        let a = STRIDE[u] * (2 * x as isize - 1);
+        let b = STRIDE[v] * (2 * y as isize - 1);
+        let s = cells[base.wrapping_add_signed(a)];
+        let t = cells[base.wrapping_add_signed(b)];
+        let corner = cells[base.wrapping_add_signed(a + b)];
+        ao[i] = if s.opaque && t.opaque {
+            3
+        } else {
+            u8::from(s.opaque) + u8::from(t.opaque) + u8::from(corner.opaque)
+        };
+        let diagonal = if s.opaque && t.opaque { s } else { corner };
+        light[i] = average_light(
+            average_light(front.light, s.light),
+            average_light(t.light, diagonal.light),
+        );
+    }
+    (light, ao)
+}
+fn tint_palette(
+    assets: &PreparedAssets,
+    source: TintSource,
+    n: &SectionNeighborhood,
+    season: SeasonState,
+) -> [u32; 256] {
+    let Some(name) = source.colormap_name() else {
+        return [0xffffff; 256];
+    };
+    let day = season.time.div_euclid(24000).rem_euclid(56);
+    let prev = (day + 49) / 14 % 4;
+    let t = ((day + 7) % 14) as f32 / 14.;
+    let variants = [
+        "overworld_spring",
+        "overworld_summer",
+        "overworld_fall",
+        "overworld_winter",
+    ];
+    let maps =
+        [prev as usize, (prev as usize + 1) % 4].map(|k| assets.colormaps.get(name, variants[k]));
+    std::array::from_fn(|i| {
+        let [a, b] = maps.map(|m| {
+            m.map_or(0xffffff, |m| {
+                m.sample(n.temperature_map[i], n.humidity_map[i])
+            })
+        });
+        [0, 8, 16].into_iter().fold(0, |color, k| {
+            color
+                | (((((a >> k) & 255u32) as f32 * (1. - t) + ((b >> k) & 255u32) as f32 * t)
+                    as u32)
+                    << k)
+        })
+    })
+}
+struct BlockMesh<'a> {
+    scratch: &'a mut Scratch,
+    mesh: &'a mut SectionMesh,
+    assets: &'a PreparedAssets,
+    table: &'a BlockTable,
+    p: [usize; 3],
+    index: usize,
+    id: u16,
+    meta: u8,
+    visual: BlockVisual,
+    tint: u32,
+    greedy: bool,
+}
+impl BlockMesh<'_> {
+    fn neighbor(&self, dir: usize) -> Cell {
+        self.scratch.cells[self.index.wrapping_add_signed(normal(dir))]
+    }
+    fn hidden(&self, dir: usize) -> bool {
+        let n = self.neighbor(dir);
+        n.opaque
+            || (self.visual.archetype == Archetype::Fluid
+                && n.id != 0
+                && (self.id == n.id
+                    || matches!(
+                        (self.id, n.id),
+                        (270..=271, 270..=271) | (272..=273, 272..=273)
+                    )))
+            || (self.visual.archetype == Archetype::Cube
+                && self.visual.render_layer == 1
+                && self.id == n.id)
+    }
+    fn transparent(&self) -> bool {
+        self.visual.render_layer == 1 && !matches!(self.id, FLUID_LAVA_FLOWING | FLUID_LAVA_STILL)
+    }
+    fn custom(
+        &mut self,
+        points: [Vec3; 4],
+        uv: [[f32; 2]; 4],
+        layer: u16,
+        lights: [u8; 4],
+        shade: [u8; 4],
+        tint: u32,
+    ) {
+        let mut base = Vec3::from_array(self.p.map(|x| x as f32));
+        if self.visual.archetype == Archetype::Torch && (1..=4).contains(&self.meta) {
+            let wall = [Vec3::NEG_X, Vec3::X, Vec3::NEG_Z, Vec3::Z][(self.meta - 1) as usize];
+            base += wall * 0.5 + Vec3::Y * (3.5 / 16.);
+        }
+        let vertices = if self.transparent() {
+            &mut self.mesh.custom_translucent
+        } else {
+            &mut self.mesh.custom_opaque
+        };
+        vertices.extend(TRI.map(|i| CustomVertex {
+            pos: (base + points[i] / 16.).to_array(),
+            uv: uv[i],
+            tex_layer: layer.into(),
+            light_and_shade: u32::from(lights[i]) | u32::from(shade[i]) << 8,
+            tint_rgba: tint | 0xff000000,
+        }));
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn face(
+        &mut self,
+        lo: Vec3,
+        hi: Vec3,
+        dir: usize,
+        face: BakedFace,
+        rotation: Option<(Vec3, Quat, Vec3)>,
+        shaded: bool,
+        ambient: bool,
+        merge: bool,
+    ) {
+        if face.cull_face.is_some_and(|d| self.hidden(d as usize)) {
+            return;
+        }
+        let [axis, u, v] = AXES[dir];
+        let mut anchor = lo;
+        if dir % 2 == 1 {
+            anchor[axis] = hi[axis];
+        }
+        let delta = hi - lo;
+        if delta[u] <= 0. || delta[v] <= 0. {
+            return;
+        }
+        let idx = if face.cull_face.is_some()
+            || (lo[axis] == 0. && dir.is_multiple_of(2))
+            || (hi[axis] == 16. && dir % 2 == 1)
+        {
+            self.index.wrapping_add_signed(normal(dir))
+        } else {
+            self.index
+        };
+        let (lights, mut ao) = smooth(&self.scratch.cells, idx, dir);
+        if !ambient {
+            ao = [0; 4]
+        }
+        let tint = if face.tint_index >= 0 {
+            self.tint
+        } else {
+            0xffffff
+        };
+        let start = Vec3::from_array(self.p.map(|x| (x * 16) as f32)) + anchor;
+        let def = default_uv(dir as u8, lo.to_array(), hi.to_array());
+        if rotation.is_none()
+            && face.rotation == 0
+            && face.uv == def
+            && shaded
+            && start.min_element() >= 0.
+            && start.max_element() <= 256.
+            && (0..3).all(|i| start[i].fract() == 0.)
+            && delta[u].fract() == 0.
+            && delta[v].fract() == 0.
+            && start[u] + delta[u] <= 256.
+            && start[v] + delta[v] <= 256.
+        {
+            let packed = PackedQuad::pack(QuadFace {
+                origin: start.to_array().map(|x| x as u16),
+                size: [delta[u] as u16, delta[v] as u16],
+                direction: dir as u8,
+                layer: face.layer,
+                light: lights,
+                ao,
+                tint,
+                flip: ao[0] + ao[2] > ao[1] + ao[3],
+                cutout: self.assets.atlas.layer_has_alpha[face.layer as usize]
+                    && !self.transparent(),
+            });
+            if self.transparent() {
+                self.mesh.translucent_quads.push(packed);
+            } else if self.greedy && merge {
+                let i = dir * 4096 + self.p[axis] * 256 + self.p[v] * 16 + self.p[u];
+                self.scratch.mask[i] = packed;
+            } else {
+                let bucket = if face.cull_face.is_none() { 6 } else { dir };
+                self.scratch.buckets[bucket].push(packed);
+            }
+        } else {
+            let points = CORNERS.map(|[x, y]| {
+                let mut point = anchor;
+                point[u] += delta[u] * x as f32;
+                point[v] += delta[v] * y as f32;
+                if let Some((pivot, q, scale)) = rotation {
+                    point = pivot + q * ((point - pivot) * scale);
+                }
+                point
+            });
+            let uv = CORNERS.map(|[mut x, mut y]| {
+                if matches!(dir, 2 | 5) {
+                    x = 1 - x;
+                }
+                if dir != 1 {
+                    y = 1 - y;
+                }
+                for _ in 0..face.rotation / 90 {
+                    (x, y) = (y, 1 - x);
+                }
+                [face.uv[2 * x] / 16., face.uv[1 + 2 * y] / 16.]
+            });
+            let shade = if shaded {
+                [0.5, 1., 0.8, 0.8, 0.6, 0.6][dir]
+            } else {
+                1.
+            };
+            self.custom(
+                points,
+                uv,
+                face.layer,
+                lights,
+                ao.map(|a| (255. * shade * [1., 0.8, 0.6, 0.42][a as usize]) as u8),
+                tint,
+            );
+        }
+    }
+    fn cuboid(&mut self, lo: [f32; 3], hi: [f32; 3], rot: Option<(Vec3, Quat, Vec3)>) {
+        for (dir, [axis, _, _]) in AXES.into_iter().enumerate() {
+            let edge = if dir % 2 == 0 {
+                lo[axis] == 0.
+            } else {
+                hi[axis] == 16.
+            };
+            let cull = edge || self.visual.archetype == Archetype::Fluid;
+            self.face(
+                lo.into(),
+                hi.into(),
+                dir,
+                BakedFace {
+                    layer: self.visual.side_layers[dir],
+                    uv: default_uv(dir as u8, lo, hi),
+                    cull_face: cull.then_some(dir as u8),
+                    rotation: 0,
+                    tint_index: 0,
+                },
+                rot,
+                true,
+                true,
+                lo == [0.; 3] && hi == [16.; 3] && self.table.is_opaque(self.id),
+            );
+        }
+    }
+    fn emit(&mut self) {
+        use Archetype::*;
+        let v = self.visual;
+        let meta = self.meta;
+        let full = [16.; 3];
+        let zero = [0.; 3];
+        let upright = |angle: f32, axis: Vec3| {
+            Some((
+                Vec3::new(8., 0., 8.),
+                Quat::from_axis_angle(axis, angle.to_radians()),
+                Vec3::ONE,
+            ))
+        };
+        match v.archetype {
+            Empty => return,
+            Cross | Fire => {
+                for (a, b) in [(0., 16.), (16., 0.)] {
+                    self.custom(
+                        [[0., 0., a], [16., 0., b], [16., 16., b], [0., 16., a]]
+                            .map(Vec3::from_array),
+                        [[0., 1.], [1., 1.], [1., 0.], [0., 0.]],
+                        v.side_layers[1],
+                        [self.scratch.cells[self.index].light; 4],
+                        [255; 4],
+                        self.tint,
+                    );
+                }
+                return;
+            }
+            Fluid => {
+                let h = if self.neighbor(1).id == AIR { 14. } else { 16. };
+                self.cuboid(zero, [16., h, 16.], None);
+                return;
+            }
+            Stairs => {
+                // BTA stores facing in bits 0..1 and upside-down in bit 3.
+                let axis = if meta & 2 == 0 { 0 } else { 2 };
+                let positive = meta & 1 == 0;
+                let mut low_min = zero;
+                let mut low_max = full;
+                let mut high_min = zero;
+                let mut high_max = full;
+                if positive {
+                    low_max[axis] = 8.;
+                    high_min[axis] = 8.;
+                } else {
+                    low_min[axis] = 8.;
+                    high_max[axis] = 8.;
+                }
+                if meta & 8 == 0 {
+                    low_max[1] = 8.;
+                } else {
+                    low_min[1] = 8.;
+                }
+                self.cuboid(low_min, low_max, None);
+                self.cuboid(high_min, high_max, None);
+                return;
+            }
+            Fence => {
+                self.cuboid([6., 0., 6.], [10., 16., 10.], None);
+                for (dir, &[axis, _, _]) in AXES.iter().enumerate().skip(2) {
+                    let cell = self.neighbor(dir);
+                    if cell.opaque
+                        || self.assets.visuals.get(cell.id as usize, 0).archetype == Fence
+                    {
+                        for y in [6., 12.] {
+                            let mut lo = [7., y, 7.];
+                            let mut hi = [9., y + 3., 9.];
+                            lo[axis] = if dir % 2 == 0 { 0. } else { 10. };
+                            hi[axis] = if dir % 2 == 0 { 6. } else { 16. };
+                            self.cuboid(lo, hi, None);
+                        }
+                    }
+                }
+                return;
+            }
+            Rail | Wire => {
+                let shape = if self.id == 540 { meta & 15 } else { meta & 7 };
+                let layer = if v.archetype == Rail && shape >= 6 {
+                    self.assets.atlas.layer("minecraft:block/rail/turn")
+                } else {
+                    v.side_layers[1]
+                };
+                let turns = match shape {
+                    1..=3 | 7 => 1,
+                    8 => 2,
+                    9 => 3,
+                    _ => 0,
+                };
+                let uv = CORNERS.map(|[mut x, mut z]| {
+                    for _ in 0..turns {
+                        (x, z) = (z, 1 - x);
+                    }
+                    [x as f32, z as f32]
+                });
+                let h = |x: usize, z: usize| match shape {
+                    2 => x,
+                    3 => 1 - x,
+                    4 => 1 - z,
+                    5 => z,
+                    _ => 0,
+                };
+                let points = CORNERS.map(|[x, z]| {
+                    Vec3::new(
+                        x as f32 * 16.,
+                        0.25 + if v.archetype == Rail {
+                            h(x, z) as f32 * 16.
+                        } else {
+                            0.
+                        },
+                        z as f32 * 16.,
+                    )
+                });
+                self.custom(
+                    points,
+                    uv,
+                    layer,
+                    [self.scratch.cells[self.index].light; 4],
+                    [255; 4],
+                    self.tint,
+                );
+                return;
+            }
+            _ => {}
+        }
+        let torch_rot = if v.archetype == Torch {
+            match meta {
+                1 => upright(-22.5, Vec3::Z),
+                2 => upright(22.5, Vec3::Z),
+                3 => upright(22.5, Vec3::X),
+                4 => upright(-22.5, Vec3::X),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        if let Some(model) = self
+            .assets
+            .visuals
+            .model(&v)
+            .filter(|m| !m.elements.is_empty())
+        {
+            for e in &model.elements {
+                let a = Vec3::from(e.from);
+                let b = Vec3::from(e.to);
+                let lo = a.min(b);
+                let hi = a.max(b);
+                let rotation = e
+                    .rotation
+                    .as_ref()
+                    .map(|r| {
+                        let axis = [Vec3::X, Vec3::Y, Vec3::Z][r.axis as usize];
+                        let angle = r.angle.to_radians();
+                        let scale = if r.rescale {
+                            axis + (Vec3::ONE - axis) / angle.cos().abs().max(0.01)
+                        } else {
+                            Vec3::ONE
+                        };
+                        (
+                            Vec3::from(r.origin),
+                            Quat::from_axis_angle(axis, angle),
+                            scale,
+                        )
+                    })
+                    .or(torch_rot);
+                for (dir, face) in e.faces.iter().enumerate() {
+                    if let Some(face) = face {
+                        self.face(
+                            lo,
+                            hi,
+                            dir,
+                            *face,
+                            rotation,
+                            e.shade,
+                            model.ambient_occlusion,
+                            model.elements.len() == 1
+                                && lo == Vec3::ZERO
+                                && hi == Vec3::splat(16.)
+                                && self.table.is_opaque(self.id),
+                        );
+                    }
+                }
+            }
+        } else {
+            match v.archetype {
+                Slab => self.cuboid(zero, [16., 8., 16.], None),
+                Torch => self.cuboid([7., 0., 7.], [9., 10., 9.], torch_rot),
+                Layer => self.cuboid(zero, [16., (meta.min(7) + 1) as f32 * 2., 16.], None),
+                _ => {
+                    let b = self.table.bounds(self.id);
+                    self.cuboid(
+                        [b[0] * 16., b[1] * 16., b[2] * 16.],
+                        [b[3] * 16., b[4] * 16., b[5] * 16.],
+                        None,
+                    )
+                }
+            }
+        }
+    }
+}
+fn greedy_plane(mask: &mut [PackedQuad], out: &mut Vec<PackedQuad>) {
+    let same = |a: PackedQuad, b: PackedQuad| a.0[1..] == b.0[1..] && a.0[0] >> 27 == b.0[0] >> 27;
+    for i in 0..256 {
+        let q = mask[i];
+        if q.0[1] == 0 {
+            continue;
+        }
+        let mut w = 1;
+        while i % 16 + w < 16 && same(mask[i + w], q) {
+            w += 1;
+        }
+        let mut h = 1;
+        while i / 16 + h < 16 && (0..w).all(|x| same(mask[i + h * 16 + x], q)) {
+            h += 1;
+        }
+        for y in 0..h {
+            mask[i + y * 16..i + y * 16 + w].fill(PackedQuad::default());
+        }
+        let mut q = q.unpack();
+        q.size = [(w * 16) as u16, (h * 16) as u16];
+        out.push(PackedQuad::pack(q));
+    }
+}
+pub fn mesh_section(
+    n: &SectionNeighborhood,
+    assets: &PreparedAssets,
+    table: &BlockTable,
+    season: SeasonState,
+    options: MeshOptions,
+) -> SectionMesh {
+    let mut mesh = SectionMesh::default();
+    let Some(center) = n.get(0, 0, 0).filter(|s| !s.is_empty()) else {
+        return mesh;
+    };
+    SCRATCH.with_borrow_mut(|scratch| {
+        scratch.fill(n, table);
+        let mut palettes: [Option<[u32; 256]>; 16] = [None; 16];
+        for (i, &raw) in center.blocks.iter().enumerate() {
+            let id = raw & 0x3fff;
+            if id == 0 {
+                continue;
+            }
+            let p = [i % 16, i / 256, i / 16 % 16];
+            let index = cell_index(p);
+            let meta = center.data[i];
+            let visual = *assets.visuals.get(id as usize, meta);
+            // Solid interior blocks have no visible surfaces.
+            if table.is_opaque(id)
+                && visual.archetype == Archetype::Cube
+                && (0..6).all(|d| scratch.cells[index.wrapping_add_signed(normal(d))].opaque)
+            {
+                continue;
+            }
+            let tint = palettes[visual.tint as usize]
+                .get_or_insert_with(|| tint_palette(assets, visual.tint, n, season))
+                [p[2] + 16 * p[0]];
+            BlockMesh {
+                scratch,
+                mesh: &mut mesh,
+                assets,
+                table,
+                p,
+                index,
+                id,
+                meta,
+                visual,
+                tint,
+                greedy: options.greedy_meshing,
+            }
+            .emit();
+        }
+        for (dir, bucket) in scratch.buckets.iter_mut().enumerate() {
+            if options.greedy_meshing && dir < 6 {
+                for plane in scratch.mask[dir * 4096..(dir + 1) * 4096]
+                    .as_chunks_mut::<256>()
+                    .0
+                {
+                    greedy_plane(plane, bucket)
+                }
+            }
+            let start = mesh.quads.len() as u32;
+            mesh.quads.append(bucket);
+            mesh.buckets[dir] = start..mesh.quads.len() as u32;
+        }
+    });
+    mesh
+}
+pub(crate) struct MeshResult {
+    pub pos: SectionPos,
+    pub revision: u64,
+    pub day: i64,
+    pub mesh: SectionMesh,
+}
+pub struct MeshWorkerPool {
+    pool: rayon::ThreadPool,
+    tx: Sender<MeshResult>,
+    pub(crate) rx: Receiver<MeshResult>,
+}
+impl MeshWorkerPool {
+    pub(crate) fn threads(&self) -> usize {
+        self.pool.current_num_threads()
+    }
+    pub fn new(threads: usize) -> anyhow::Result<Self> {
+        let (tx, rx) = crossbeam_channel::unbounded();
+        Ok(Self {
+            pool: rayon::ThreadPoolBuilder::new()
+                .num_threads(threads)
+                .thread_name(|n| format!("bta-mesh-{n}"))
+                .build()?,
+            tx,
+            rx,
+        })
+    }
+    pub(crate) fn submit(
+        &self,
+        n: SectionNeighborhood,
+        assets: Arc<PreparedAssets>,
+        table: Arc<BlockTable>,
+        season: SeasonState,
+        options: MeshOptions,
+    ) {
+        let tx = self.tx.clone();
+        self.pool.spawn(move || {
+            let mesh = mesh_section(&n, &assets, &table, season, options);
+            let _ = tx.send(MeshResult {
+                pos: n.pos,
+                revision: n.revision,
+                day: season.time.div_euclid(24000),
+                mesh,
+            });
+        });
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn greedy_rectangles_preserve_signature() {
+        let mut mask = [PackedQuad::default(); 256];
+        for y in 0..3 {
+            for x in 0..5 {
+                mask[y * 16 + x] = PackedQuad::pack(QuadFace {
+                    origin: [x as u16 * 16, 16, y as u16 * 16],
+                    size: [16; 2],
+                    direction: 1,
+                    layer: 4,
+                    light: [0xf0; 4],
+                    ao: [0; 4],
+                    tint: if x == 4 { 0 } else { 0xffffff },
+                    flip: false,
+                    cutout: false,
+                });
+            }
+        }
+        let mut out = vec![];
+        greedy_plane(&mut mask, &mut out);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].unpack().size, [64, 48]);
+        assert_eq!(out[1].unpack().size, [16, 48]);
+    }
+}

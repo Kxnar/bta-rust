@@ -1,0 +1,286 @@
+use crate::{
+    RendererConfig,
+    arena::QuadArena,
+    cull::SectionGpuRecord,
+    gpu::GpuContext,
+    mesh::SectionMesh,
+    mesher::{MeshResult, MeshWorkerPool},
+};
+use anyhow::Result;
+use bta_assets::PreparedAssets;
+use bta_world::{BlockTable, SeasonState, SectionPos, World};
+use glam::DVec3;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    ops::Range,
+    sync::Arc,
+};
+use wgpu::BufferUsages;
+
+#[derive(Clone, Default)]
+pub(crate) struct Ranges {
+    pub custom: Range<u32>,
+    pub water: Range<u32>,
+    pub custom_water: Range<u32>,
+}
+struct Resident {
+    packed: Range<u32>,
+    vertices: Range<u32>,
+    record: SectionGpuRecord,
+    ranges: Ranges,
+}
+pub(crate) struct Scene {
+    pub quads: QuadArena,
+    pub custom: QuadArena,
+    mesh_pool: MeshWorkerPool,
+    table: Option<Arc<BlockTable>>,
+    resident: BTreeMap<SectionPos, Resident>,
+    ready: BTreeSet<SectionPos>,
+    jobs: BTreeSet<SectionPos>,
+    deferred: Option<MeshResult>,
+    dirty: BTreeSet<SectionPos>,
+    region: Option<(i32, i32, i32, i64)>,
+    pub changed: bool,
+    pub records: Vec<SectionGpuRecord>,
+    pub ranges: Vec<Ranges>,
+}
+impl Scene {
+    pub fn new(g: &GpuContext, c: &RendererConfig) -> Result<Self> {
+        Ok(Self {
+            quads: QuadArena::new(&g.device, 64 << 20, 16, BufferUsages::STORAGE),
+            custom: QuadArena::new(&g.device, 1 << 20, 32, BufferUsages::VERTEX),
+            mesh_pool: MeshWorkerPool::new(c.mesh_threads)?,
+            table: None,
+            resident: Default::default(),
+            ready: Default::default(),
+            jobs: Default::default(),
+            deferred: None,
+            dirty: Default::default(),
+            region: None,
+            changed: true,
+            records: vec![],
+            ranges: vec![],
+        })
+    }
+    pub fn active(&self) -> usize {
+        self.jobs.len() + self.dirty.len()
+    }
+    fn remove(&mut self, p: SectionPos) {
+        if let Some(old) = self.resident.remove(&p) {
+            self.quads.release(old.packed);
+            self.custom.release(old.vertices);
+            self.changed = true;
+        }
+    }
+    pub fn reset(&mut self) -> Result<()> {
+        if let Some(r) = self.deferred.take() {
+            self.jobs.remove(&r.pos);
+        }
+        while !self.jobs.is_empty() {
+            let r = self.mesh_pool.rx.recv()?;
+            self.jobs.remove(&r.pos);
+        }
+        for p in self.ready.clone() {
+            self.remove(p);
+        }
+        self.ready.clear();
+        self.dirty.clear();
+        self.table = None;
+        self.region = None;
+        Ok(())
+    }
+    fn in_range(region: (i32, i32, i32, i64), p: SectionPos) -> bool {
+        (p.x - region.0).abs().max((p.z - region.1).abs()) <= region.2
+    }
+    fn discover(&mut self, world: &mut World, camera: DVec3, distance: f32, season: SeasonState) {
+        let reg = (
+            camera.x.floor() as i32 >> 4,
+            camera.z.floor() as i32 >> 4,
+            (distance / 16.).ceil() as i32,
+            season.time.div_euclid(24000),
+        );
+        if self.region != Some(reg) {
+            let day_changed = self.region.is_some_and(|r| r.3 != reg.3);
+            self.region = Some(reg);
+            let expired = self
+                .ready
+                .iter()
+                .copied()
+                .filter(|p| !Self::in_range(reg, *p))
+                .collect::<Vec<_>>();
+            for p in expired {
+                self.remove(p);
+                self.ready.remove(&p);
+            }
+            self.dirty.retain(|p| Self::in_range(reg, *p));
+            for c in world.loaded_chunks() {
+                for y in 0..16 {
+                    let p = SectionPos { x: c.x, y, z: c.z };
+                    if Self::in_range(reg, p) && (day_changed || !self.ready.contains(&p)) {
+                        self.dirty.insert(p);
+                    }
+                }
+            }
+        }
+        self.dirty.extend(
+            world
+                .take_dirty_sections()
+                .into_iter()
+                .filter(|p| Self::in_range(reg, *p)),
+        );
+        if self.table.is_none() {
+            self.table = Some(Arc::new(world.blocks.clone()));
+        }
+    }
+    fn dispatch(
+        &mut self,
+        world: &World,
+        assets: &Arc<PreparedAssets>,
+        season: SeasonState,
+        c: &RendererConfig,
+    ) {
+        let limit = (self.mesh_pool.threads() * 3).max(1);
+        while self.jobs.len() < limit {
+            let Some(p) = self.dirty.pop_first() else {
+                break;
+            };
+            if self.jobs.contains(&p) {
+                continue;
+            } // Completion checks the current world revision.
+            let Some(n) = world.snapshot_section_3x3(p) else {
+                self.remove(p);
+                self.ready.remove(&p);
+                continue;
+            };
+            if n.sections[13].is_none() {
+                self.remove(p);
+                self.ready.insert(p);
+                continue;
+            }
+            self.jobs.insert(p);
+            self.mesh_pool.submit(
+                n,
+                assets.clone(),
+                self.table.as_ref().unwrap().clone(),
+                season,
+                c.mesh_options,
+            );
+        }
+    }
+    fn upload(&mut self, g: &GpuContext, p: SectionPos, mut mesh: SectionMesh) -> Result<()> {
+        if mesh.bytes() == 0 {
+            self.remove(p);
+            return Ok(());
+        }
+        let solid = mesh.quads.len() as u32;
+        let custom_len = mesh.custom_opaque.len() as u32;
+        mesh.quads.append(&mut mesh.translucent_quads);
+        mesh.custom_opaque.append(&mut mesh.custom_translucent);
+        let packed = self.quads.upload(&g.device, &g.queue, &mesh.quads)?;
+        let vertices = match self.custom.upload(&g.device, &g.queue, &mesh.custom_opaque) {
+            Ok(v) => v,
+            Err(e) => {
+                self.quads.release(packed);
+                return Err(e);
+            }
+        };
+        let record = SectionGpuRecord {
+            origin_blocks: [(p.x * 16) as f32, (p.y * 16) as f32, (p.z * 16) as f32, 0.],
+            bucket_offsets: std::array::from_fn(|i| packed.start + mesh.buckets[i].start),
+            bucket_counts: std::array::from_fn(|i| mesh.buckets[i].end - mesh.buckets[i].start),
+            total_quads: solid,
+            pad: 0,
+        };
+        let ranges = Ranges {
+            water: packed.start + solid..packed.end,
+            custom: vertices.start..vertices.start + custom_len,
+            custom_water: vertices.start + custom_len..vertices.end,
+        };
+        self.remove(p);
+        self.resident.insert(
+            p,
+            Resident {
+                packed,
+                vertices,
+                record,
+                ranges,
+            },
+        );
+        self.changed = true;
+        Ok(())
+    }
+    fn finish(&mut self, g: &GpuContext, world: &World, r: MeshResult) -> Result<usize> {
+        self.jobs.remove(&r.pos);
+        let reg = self.region.unwrap();
+        if !Self::in_range(reg, r.pos) {
+            return Ok(0);
+        }
+        if world.section_revision(r.pos) != Some(r.revision) || r.day != reg.3 {
+            self.dirty.insert(r.pos);
+            return Ok(0);
+        }
+        let size = r.mesh.bytes();
+        self.dirty.remove(&r.pos);
+        if let Err(e) = self.upload(g, r.pos, r.mesh) {
+            self.dirty.insert(r.pos);
+            return Err(e);
+        }
+        self.ready.insert(r.pos);
+        Ok(size)
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn sync(
+        &mut self,
+        g: &GpuContext,
+        assets: &Arc<PreparedAssets>,
+        config: &RendererConfig,
+        world: &mut World,
+        camera: DVec3,
+        season: SeasonState,
+        flush: bool,
+    ) -> Result<()> {
+        self.discover(world, camera, config.view_distance, season);
+        let limit = config.upload_budget_bytes.max(1);
+        let mut budget = limit;
+        loop {
+            self.dispatch(world, assets, season, config);
+            if self.jobs.is_empty() {
+                break;
+            }
+            let r = if let Some(r) = self.deferred.take() {
+                r
+            } else if flush {
+                self.mesh_pool.rx.recv()?
+            } else if let Ok(r) = self.mesh_pool.rx.try_recv() {
+                r
+            } else {
+                break;
+            };
+            // A single oversized mesh may use a whole frame to guarantee progress.
+            if !flush && budget != limit && r.mesh.bytes() > budget {
+                self.deferred = Some(r);
+                break;
+            }
+            let bytes = self.finish(g, world, r)?;
+            if !flush {
+                budget = budget.saturating_sub(bytes);
+                if budget == 0 {
+                    break;
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn rebuild(&mut self) -> bool {
+        if !std::mem::take(&mut self.changed) {
+            return false;
+        }
+        self.records.clear();
+        self.ranges.clear();
+        for r in self.resident.values() {
+            self.records.push(r.record);
+            self.ranges.push(r.ranges.clone());
+        }
+        true
+    }
+}
