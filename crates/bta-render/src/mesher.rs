@@ -29,6 +29,8 @@ impl Default for MeshOptions {
 #[derive(Clone, Copy)]
 struct Cell {
     id: u16,
+    /// Block metadata (fluid level, etc.).
+    meta: u8,
     opaque: bool,
     light: u8,
     /// Ambient occlusion strength in tenths (10 = solid opaque, 8 = leaves TREE_SHADOWS, 0 = none).
@@ -71,6 +73,7 @@ impl Scratch {
                 18 * 18 * 18,
                 Cell {
                     id: 0,
+                    meta: 0,
                     opaque: false,
                     light: 0,
                     ao: 0,
@@ -93,6 +96,7 @@ impl Scratch {
                     let opaque = table.is_opaque(id);
                     self.cells[row + x] = Cell {
                         id,
+                        meta: center.data[i],
                         opaque,
                         light: (sky << 4) | blk,
                         ao: cell_ao(id, opaque),
@@ -102,12 +106,14 @@ impl Scratch {
         }
         // Border shell (1736 cells where at least one coordinate is -1 or 16).
         let sample = |x: i32, y: i32, z: i32| -> Cell {
-            let id = n.get(x >> 4, y >> 4, z >> 4).map_or(0, |s| {
-                s.get_block((x & 15) as usize, (y & 15) as usize, (z & 15) as usize) & 0x3fff
+            let (id, meta) = n.get(x >> 4, y >> 4, z >> 4).map_or((0, 0), |s| {
+                let (lx, ly, lz) = ((x & 15) as usize, (y & 15) as usize, (z & 15) as usize);
+                (s.get_block(lx, ly, lz) & 0x3fff, s.get_meta(lx, ly, lz))
             });
             let opaque = table.is_opaque(id);
             Cell {
                 id,
+                meta,
                 opaque,
                 light: n.packed_light(x, y, z),
                 ao: cell_ao(id, opaque),
@@ -483,6 +489,190 @@ impl BlockMesh<'_> {
             );
         }
     }
+    fn cell_at(&self, dx: isize, dy: isize, dz: isize) -> Cell {
+        let offset = dx * STRIDE[0] + dy * STRIDE[1] + dz * STRIDE[2];
+        self.scratch.cells[self.index.wrapping_add_signed(offset)]
+    }
+    /// `BlockModelFluid`: per-corner heights from `getFluidHeight`, flowing
+    /// texture rotated along the flow vector, sides down to each edge's corners.
+    fn fluid(&mut self) {
+        let same = |id: u16| fluid_kind(id) == fluid_kind(self.id);
+        let percent = |meta: u8| f32::from(if meta >= 8 { 0 } else { meta } + 1) / 9.;
+        let above_same = same(self.neighbor(1).id);
+        // RenderBlocks.getFluidHeight for the corner at (+cx, +cz) of this block.
+        let corner = |cx: isize, cz: isize| -> f32 {
+            let (mut sum, mut count) = (0f32, 0f32);
+            for (dx, dz) in [(cx - 1, cz - 1), (cx, cz - 1), (cx - 1, cz), (cx, cz)] {
+                if same(self.cell_at(dx, 1, dz).id) {
+                    return 1.;
+                }
+                let c = self.cell_at(dx, 0, dz);
+                if same(c.id) {
+                    let m = c.meta;
+                    if m >= 8 || m == 0 {
+                        sum += percent(m) * 10.;
+                        count += 10.;
+                    }
+                    sum += percent(m);
+                    count += 1.;
+                } else if !self.table.is_solid(c.id) {
+                    sum += 1.;
+                    count += 1.;
+                }
+            }
+            if count == 0. { 1. } else { 1. - sum / count }
+        };
+        // Corner heights in CORNERS order over (x, z): (0,0), (1,0), (1,1), (0,1).
+        let h = if above_same {
+            [1.; 4]
+        } else {
+            [corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)]
+        };
+        // BlockFluid.getFlowVector: toward lower levels and open drops.
+        let level = |c: Cell| if c.meta >= 8 { 0 } else { i32::from(c.meta) };
+        let me = level(self.scratch.cells[self.index]);
+        let mut flow = Vec3::ZERO;
+        for (dir, (dx, dz)) in [(2usize, (0isize, -1isize)), (3, (0, 1)), (4, (-1, 0)), (5, (1, 0))] {
+            let n = self.neighbor(dir);
+            let d = if same(n.id) {
+                Some(level(n) - me)
+            } else if !self.table.is_solid(n.id) {
+                let below = self.cell_at(dx, -1, dz);
+                same(below.id).then(|| level(below) - (me - 8))
+            } else {
+                None
+            };
+            if let Some(d) = d {
+                flow += Vec3::new(dx as f32, 0., dz as f32) * d as f32;
+            }
+        }
+        let lights = [self.scratch.cells[self.index].light; 4];
+        let v = self.visual;
+        let flowing = self.assets.atlas.layer(if fluid_kind(self.id) == 2 {
+            "minecraft:block/fluid/lava/flowing"
+        } else {
+            "minecraft:block/fluid/water/flowing"
+        });
+        let flat = h.iter().all(|&y| (y - h[0]).abs() < 1. / 32.) && flow == Vec3::ZERO;
+        if flat || above_same {
+            // Level surfaces keep the packed fast path.
+            let top = (h[0] * 16.).round().clamp(1., 16.);
+            self.cuboid([0.; 3], [16., top, 16.], None);
+            return;
+        }
+        if !self.hidden(1) {
+            let (layer, uv) = if flow == Vec3::ZERO || flowing == 0 {
+                (v.side_layers[1], CORNERS.map(|[x, z]| [x as f32, z as f32]))
+            } else {
+                let angle = flow.z.atan2(flow.x) - std::f32::consts::FRAC_PI_2;
+                let (s, c) = angle.sin_cos();
+                (
+                    flowing,
+                    CORNERS.map(|[x, z]| {
+                        let (u, w) = (x as f32 - 0.5, z as f32 - 0.5);
+                        [0.5 + u * c - w * s, 0.5 + u * s + w * c]
+                    }),
+                )
+            };
+            let points = std::array::from_fn(|i| {
+                let [x, z] = CORNERS[i];
+                Vec3::new(x as f32 * 16., h[i] * 16. - 0.016, z as f32 * 16.)
+            });
+            self.custom(points, uv, layer, lights, [255; 4], self.tint);
+        }
+        if !self.hidden(0) {
+            let points = CORNERS.map(|[x, z]| Vec3::new(x as f32 * 16., 0., (1 - z) as f32 * 16.));
+            let uv = CORNERS.map(|[x, z]| [x as f32, z as f32]);
+            self.custom(points, uv, v.side_layers[0], lights, [128; 4], self.tint);
+        }
+        // Sides: (dir, corner a, corner b, x/z of the edge).
+        for (dir, a, b, shade) in [(2usize, 1usize, 0usize, 200u8), (3, 3, 2, 200), (4, 0, 3, 148), (5, 2, 1, 148)] {
+            if self.hidden(dir) {
+                continue;
+            }
+            let [ax, az] = CORNERS[a];
+            let [bx, bz] = CORNERS[b];
+            let pa = Vec3::new(ax as f32 * 16., 0., az as f32 * 16.);
+            let pb = Vec3::new(bx as f32 * 16., 0., bz as f32 * 16.);
+            let (ha, hb) = (h[a] * 16., h[b] * 16.);
+            let layer = if flowing != 0 { flowing } else { v.side_layers[dir] };
+            self.custom(
+                [pa, pb, pb + Vec3::Y * hb, pa + Vec3::Y * ha],
+                [[0., 1.], [1., 1.], [1., 1. - hb / 16.], [0., 1. - ha / 16.]],
+                layer,
+                lights,
+                [shade; 4],
+                self.tint,
+            );
+        }
+    }
+    /// `BlockModelWireRedstone`: straight or trimmed cross dust, 1/64 above the
+    /// floor, tinted from `misc/colors_redstone.png` by power level.
+    fn wire(&mut self) {
+        let connects = |id: u16| matches!(id, 450 | 460 | 461 | 470..=472 | 480 | 510..=512);
+        let up_open = !self.neighbor(1).opaque;
+        let conn: [bool; 4] = std::array::from_fn(|i| {
+            let (dir, dx, dz) = [(2usize, 0isize, -1isize), (3, 0, 1), (4, -1, 0), (5, 1, 0)][i];
+            let n = self.neighbor(dir);
+            connects(n.id)
+                || (!n.opaque && self.cell_at(dx, -1, dz).id == 450)
+                || (up_open && n.opaque && self.cell_at(dx, 1, dz).id == 450)
+        });
+        let [north, south, west, east] = conn;
+        let x_axis = west || east;
+        let z_axis = north || south;
+        let tint = redstone_color(self.assets, self.meta & 15);
+        let lights = [self.scratch.cells[self.index].light; 4];
+        let y = 0.25;
+        let atlas = &self.assets.atlas;
+        if x_axis != z_axis {
+            let layer = atlas.layer("minecraft:block/wire_redstone_straight");
+            // The straight dust texture runs along u.
+            let uv = CORNERS.map(|[x, z]| {
+                if x_axis {
+                    [x as f32, z as f32]
+                } else {
+                    [z as f32, x as f32]
+                }
+            });
+            let points = CORNERS.map(|[x, z]| Vec3::new(x as f32 * 16., y, z as f32 * 16.));
+            self.custom(points, uv, layer, lights, [255; 4], tint);
+            return;
+        }
+        let layer = atlas.layer("minecraft:block/wire_redstone_cross");
+        // Trim unconnected arms to the 5/16..11/16 centre (no connections: full cross).
+        let any = x_axis || z_axis;
+        let lo_x = if any && !west { 5. } else { 0. };
+        let hi_x = if any && !east { 11. } else { 16. };
+        let lo_z = if any && !north { 5. } else { 0. };
+        let hi_z = if any && !south { 11. } else { 16. };
+        let xs = [lo_x, hi_x];
+        let zs = [lo_z, hi_z];
+        let points = CORNERS.map(|[x, z]| Vec3::new(xs[x], y, zs[z]));
+        let uv = CORNERS.map(|[x, z]| [xs[x] / 16., zs[z] / 16.]);
+        self.custom(points, uv, layer, lights, [255; 4], tint);
+    }
+    /// `BlockModelFenceThin` (chainlink, paper wall): a 2px post with full-height
+    /// panels toward solid blocks and other thin fences.
+    fn thin_fence(&mut self) {
+        let mut any = false;
+        for (dir, &[axis, _, _]) in AXES.iter().enumerate().skip(2) {
+            let cell = self.neighbor(dir);
+            if cell.opaque || matches!(cell.id, 890..=892) {
+                any = true;
+                let mut lo = [7., 0., 7.];
+                let mut hi = [9., 16., 9.];
+                lo[axis] = if dir % 2 == 0 { 0. } else { 9. };
+                hi[axis] = if dir % 2 == 0 { 7. } else { 16. };
+                self.cuboid(lo, hi, None);
+            }
+        }
+        if !any {
+            self.cuboid([0., 0., 7.], [16., 16., 9.], None);
+        } else {
+            self.cuboid([7., 0., 7.], [9., 16., 9.], None);
+        }
+    }
     fn emit(&mut self) {
         use Archetype::*;
         let v = self.visual;
@@ -513,8 +703,7 @@ impl BlockMesh<'_> {
                 return;
             }
             Fluid => {
-                let h = if self.neighbor(1).id == AIR { 14. } else { 16. };
-                self.cuboid(zero, [16., h, 16.], None);
+                self.fluid();
                 return;
             }
             Stairs => {
@@ -541,13 +730,11 @@ impl BlockMesh<'_> {
                 self.cuboid(high_min, high_max, None);
                 return;
             }
-            Fence => {
+            Fence if is_post_fence(self.id) => {
                 self.cuboid([6., 0., 6.], [10., 16., 10.], None);
                 for (dir, &[axis, _, _]) in AXES.iter().enumerate().skip(2) {
                     let cell = self.neighbor(dir);
-                    if cell.opaque
-                        || self.assets.visuals.get(cell.id as usize, 0).archetype == Fence
-                    {
+                    if cell.opaque || is_post_fence(cell.id) || matches!(cell.id, 90 | 91) {
                         for y in [6., 12.] {
                             let mut lo = [7., y, 7.];
                             let mut hi = [9., y + 3., 9.];
@@ -559,7 +746,15 @@ impl BlockMesh<'_> {
                 }
                 return;
             }
-            Rail | Wire => {
+            Wire => {
+                self.wire();
+                return;
+            }
+            Fence if matches!(self.id, 890 | 891) => {
+                self.thin_fence();
+                return;
+            }
+            Rail => {
                 let shape = if self.id == 540 { meta & 15 } else { meta & 7 };
                 let layer = if v.archetype == Rail && shape >= 6 {
                     self.assets.atlas.layer("minecraft:block/rail/turn")
@@ -803,6 +998,7 @@ pub(crate) fn item_vertices(
             18 * 18 * 18,
             Cell {
                 id: AIR,
+                meta: 0,
                 opaque: false,
                 light: 0xff,
                 ao: 0,
@@ -900,6 +1096,7 @@ mod tests {
         let mut cells = vec![
             Cell {
                 id: AIR,
+                meta: 0,
                 opaque: false,
                 light: 0xfa,
                 ao: 0,
@@ -909,6 +1106,7 @@ mod tests {
         let base = cell_index([8, 8, 8]);
         let solid = Cell {
             id: STONE,
+            meta: 0,
             opaque: true,
             light: 0,
             ao: 10,
@@ -998,4 +1196,42 @@ mod tests {
         assert_eq!(out[0].unpack().size, [64, 48]);
         assert_eq!(out[1].unpack().size, [16, 48]);
     }
+}
+
+/// 1 for water, 2 for lava, 0 otherwise.
+fn fluid_kind(id: u16) -> u8 {
+    match id {
+        270..=271 => 1,
+        272..=273 => 2,
+        _ => 0,
+    }
+}
+
+/// Post-and-rail fences (`BlockModelFence`); gates and thin fences differ.
+fn is_post_fence(id: u16) -> bool {
+    matches!(id, 80 | 81 | 892)
+}
+
+/// `Colors.allRedstoneColors[power]` from `misc/colors_redstone.png` (16x1).
+fn redstone_color(assets: &PreparedAssets, power: u8) -> u32 {
+    static PALETTE: std::sync::OnceLock<[u32; 16]> = std::sync::OnceLock::new();
+    let palette = PALETTE.get_or_init(|| {
+        let fallback = std::array::from_fn(|i| {
+            let f = i as f32 / 15.;
+            let r = if i == 0 { 0.3 } else { f * 0.6 + 0.4 };
+            let g = (f * f * 0.7 - 0.5).max(0.);
+            ((r * 255.) as u32) << 16 | ((g * 255.) as u32) << 8
+        });
+        assets
+            .load_texture("misc/colors_redstone.png")
+            .ok()
+            .filter(|im| im.width >= 16 && im.rgba.len() >= 64)
+            .map_or(fallback, |im| {
+                std::array::from_fn(|i| {
+                    let p = &im.rgba[i * 4..i * 4 + 3];
+                    u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2])
+                })
+            })
+    });
+    palette[usize::from(power.min(15))]
 }

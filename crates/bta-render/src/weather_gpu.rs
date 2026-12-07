@@ -1,0 +1,215 @@
+//! Rain and snow curtains (`environment/rain.png`, `environment/snow.png`) and
+//! `EntityRendererLightningBolt` ribbons, emitted as blended overlay quads.
+use crate::{
+    atlas_gpu::misc,
+    extra::{LightningBolt, WeatherState},
+    overlay::{OverlayVertex, flags, push_quad},
+};
+use bta_core::rng::JavaRandom;
+use glam::{DVec3, Vec3};
+
+/// Fancy-graphics precipitation radius in blocks.
+pub(crate) const RADIUS: i32 = 10;
+
+/// Column hash from `EntityRenderer.renderRainSnow`.
+fn column_seed(x: i32, z: i32) -> i64 {
+    let (x, z) = (i64::from(x), i64::from(z));
+    x * x * 3121 + x * 45_238_971 + z * z * 418_711 + z * 13761
+}
+
+/// Vertical curtains for every column around the camera whose precipitation
+/// height lies below the camera's vertical window. `height(x, z)` is the first
+/// Y above the highest rain-blocking block, so rain never falls under roofs.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn precipitation(
+    out: &mut Vec<OverlayVertex>,
+    weather: &WeatherState,
+    camera: DVec3,
+    ticks: i64,
+    partial: f32,
+    height: &impl Fn(i32, i32) -> Option<i32>,
+    light: &impl Fn(Vec3) -> u8,
+    snow_at: &impl Fn(i32, i32) -> bool,
+) {
+    let strength = weather.precipitation.clamp(0., 1.);
+    if strength <= 0. {
+        return;
+    }
+    let (cx, cy, cz) = (
+        camera.x.floor() as i32,
+        camera.y.floor() as i32,
+        camera.z.floor() as i32,
+    );
+    let mut rng = JavaRandom::new(0);
+    for z in cz - RADIUS..=cz + RADIUS {
+        for x in cx - RADIUS..=cx + RADIUS {
+            let Some(top) = height(x, z) else {
+                continue;
+            };
+            let y0 = (cy - RADIUS).max(top);
+            let y1 = (cy + RADIUS).max(top);
+            if y0 == y1 {
+                continue;
+            }
+            let seed = column_seed(x, z);
+            rng.set_seed(seed);
+            let snow = weather.snow || snow_at(x, z);
+            let (u_off, v_off, layer) = if snow {
+                let t = ((ticks & 511) as f32 + partial) / 512.;
+                let u = rng.next_double() as f32 + ticks as f32 * 0.01 * rng.next_gaussian() as f32;
+                let v = rng.next_double() as f32 + ticks as f32 * 0.001 * rng.next_gaussian() as f32;
+                (u, t + v, misc::SNOW)
+            } else {
+                let t = ((ticks + seed & 31) as f32 + partial) / 32. * (3. + rng.next_float());
+                (0., t, misc::RAIN)
+            };
+            let dx = f64::from(x) + 0.5 - camera.x;
+            let dz = f64::from(z) + 0.5 - camera.z;
+            let dist = ((dx * dx + dz * dz).sqrt() as f32) / RADIUS as f32;
+            let alpha = ((1. - dist * dist) * 0.5 + 0.5) * strength;
+            if alpha <= 0. {
+                continue;
+            }
+            let lit = light(Vec3::new(x as f32 + 0.5, y0.max(top) as f32, z as f32 + 0.5));
+            let color = [255, 255, 255, (alpha.clamp(0., 1.) * 255.) as u8];
+            let (fy0, fy1) = (y0 as f32, y1 as f32);
+            let (v0, v1) = (fy0 * 0.25 + v_off, fy1 * 0.25 + v_off);
+            let (bx, bz) = (x as f32, z as f32);
+            let f = flags::MISC | flags::lit(lit);
+            // Two crossed quads per column, like the fixed-function curtains.
+            for (a, b) in [
+                (Vec3::new(bx, 0., bz + 0.5), Vec3::new(bx + 1., 0., bz + 0.5)),
+                (Vec3::new(bx + 0.5, 0., bz), Vec3::new(bx + 0.5, 0., bz + 1.)),
+            ] {
+                push_quad(
+                    out,
+                    [
+                        a + Vec3::Y * fy0,
+                        b + Vec3::Y * fy0,
+                        b + Vec3::Y * fy1,
+                        a + Vec3::Y * fy1,
+                    ],
+                    [
+                        [u_off, v1],
+                        [u_off + 1., v1],
+                        [u_off + 1., v0],
+                        [u_off, v0],
+                    ],
+                    color,
+                    layer,
+                    f,
+                );
+            }
+        }
+    }
+}
+
+/// `EntityRendererLightningBolt.doRender`: four nested jagged ribbons, additive.
+pub(crate) fn lightning(out: &mut Vec<OverlayVertex>, bolt: &LightningBolt) {
+    let mut xs = [0f64; 8];
+    let mut zs = [0f64; 8];
+    let (mut dx, mut dz) = (0f64, 0f64);
+    let mut rng = JavaRandom::new(bolt.seed);
+    for i in (0..8).rev() {
+        xs[i] = dx;
+        zs[i] = dz;
+        dx += f64::from(rng.next_int_bounded(11) - 5);
+        dz += f64::from(rng.next_int_bounded(11) - 5);
+    }
+    let base = bolt.pos;
+    let color = [(0.45 * 255.) as u8, (0.45 * 255.) as u8, (0.5 * 255.) as u8, 77];
+    let f = flags::MISC | flags::FULLBRIGHT | flags::lit(0xff);
+    for k in 0..4 {
+        let mut branch = JavaRandom::new(bolt.seed);
+        for j in 0..3 {
+            let top = if j > 0 { 7 - j } else { 7 };
+            let bottom = if j > 0 { top - 2 } else { 0 };
+            let mut ox = xs[top as usize] - dx;
+            let mut oz = zs[top as usize] - dz;
+            for y in (bottom..=top).rev() {
+                let (px, pz) = (ox, oz);
+                if j == 0 {
+                    ox += f64::from(branch.next_int_bounded(11) - 5);
+                    oz += f64::from(branch.next_int_bounded(11) - 5);
+                } else {
+                    ox += f64::from(branch.next_int_bounded(31) - 15);
+                    oz += f64::from(branch.next_int_bounded(31) - 15);
+                }
+                let mut w0 = 0.1 + f64::from(k) * 0.2;
+                let mut w1 = w0;
+                if j == 0 {
+                    w0 *= f64::from(y) * 0.1 + 1.;
+                    w1 *= f64::from(y - 1) * 0.1 + 1.;
+                }
+                let corner = |i: usize, w: f64, offx: f64, offz: f64, yy: f64| {
+                    let mut x = base.x + 0.5 - w;
+                    let mut z = base.z + 0.5 - w;
+                    if i == 1 || i == 2 {
+                        x += w * 2.;
+                    }
+                    if i == 2 || i == 3 {
+                        z += w * 2.;
+                    }
+                    Vec3::new((x + offx) as f32, (base.y + yy) as f32, (z + offz) as f32)
+                };
+                let (ylo, yhi) = (f64::from(y) * 16., f64::from(y + 1) * 16.);
+                for i in 0..4 {
+                    let a = corner(i, w1, ox, oz, ylo);
+                    let b = corner(i, w0, px, pz, yhi);
+                    let c = corner(i + 1, w0, px, pz, yhi);
+                    let d = corner(i + 1, w1, ox, oz, ylo);
+                    push_quad(out, [a, d, c, b], [[0.5; 2]; 4], color, misc::WHITE, f);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rain_stops_at_the_column_height() {
+        let mut out = vec![];
+        let weather = WeatherState {
+            precipitation: 1.,
+            ..Default::default()
+        };
+        // A roof at y = 100 over the camera column, open sky elsewhere.
+        let height = |x: i32, z: i32| Some(if (x, z) == (0, 0) { 100 } else { 60 });
+        precipitation(
+            &mut out,
+            &weather,
+            DVec3::new(0.5, 64., 0.5),
+            0,
+            0.,
+            &height,
+            &|_| 0xf0,
+            &|_, _| false,
+        );
+        assert!(!out.is_empty());
+        for quad in out.chunks_exact(6) {
+            let c = quad
+                .iter()
+                .fold(Vec3::ZERO, |a, v| a + Vec3::from(v.p) / 6.);
+            if (0. ..1.).contains(&c.x) && (0. ..1.).contains(&c.z) {
+                let low = quad.iter().map(|v| v.p[1]).fold(f32::MAX, f32::min);
+                assert!(low >= 100., "rain inside the roofed column at {c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn lightning_is_deterministic() {
+        let bolt = LightningBolt {
+            pos: DVec3::new(10., 64., 10.),
+            seed: 42,
+        };
+        let (mut a, mut b) = (vec![], vec![]);
+        lightning(&mut a, &bolt);
+        lightning(&mut b, &bolt);
+        assert!(!a.is_empty());
+        assert_eq!(bytemuck::cast_slice::<_, u8>(&a), bytemuck::cast_slice::<_, u8>(&b));
+    }
+}

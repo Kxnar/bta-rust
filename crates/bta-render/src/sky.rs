@@ -1,8 +1,18 @@
-use crate::RenderFrameInput;
-use bta_world::{AtmosphereState, atmosphere};
-pub(crate) fn atmosphere(f: &RenderFrameInput, distance: f32) -> AtmosphereState {
+use crate::{
+    RenderFrameInput,
+    extra::{Dimension, RenderExtraState},
+};
+use bta_world::{AtmosphereState, atmosphere, worldgen::WorldType};
+
+/// Fallback atmosphere when the caller has no simulation. `temperature` is the
+/// camera block's biome temperature (`WorldClient.getSkyColor`), 0.5 if unknown.
+pub(crate) fn atmosphere(
+    f: &RenderFrameInput,
+    distance: f32,
+    temperature: Option<f32>,
+) -> AtmosphereState {
     let angle = f.season.celestial_angle(f.partial_tick);
-    let sky = atmosphere::sky_color(angle, 0.5, f.season.season());
+    let sky = atmosphere::sky_color(angle, temperature.unwrap_or(0.5), f.season.season());
     let (s, c) = (angle * std::f32::consts::TAU).sin_cos();
     AtmosphereState {
         celestial_angle: angle,
@@ -18,6 +28,97 @@ pub(crate) fn atmosphere(f: &RenderFrameInput, distance: f32) -> AtmosphereState
             0.,
         ],
     }
+}
+
+/// `LightmapHelper` brightness ramp without gamma (`World.getLightBrightness`).
+pub(crate) fn brightness_ramp(level: u8) -> f32 {
+    let darkness = 1. - f32::from(level.min(15)) / 15.;
+    (1. - darkness) / (darkness * 3. + 1.) * 0.95 + 0.05
+}
+
+/// What the sky pass draws this frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SkyPlan {
+    pub sky: bool,
+    pub clouds: bool,
+    /// Sun/moon alpha (`1 - weather * 1.5`).
+    pub celestial_alpha: f32,
+    /// `WorldTypeFXNether`: fog starts at the camera.
+    pub fog_from_camera: bool,
+    pub fog_distance_scale: f32,
+}
+
+/// Apply BTA's per-world-type FX, weather and `FogManager` brightness to the
+/// simulation's clear-weather Overworld atmosphere.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finalize(
+    mut a: AtmosphereState,
+    world_type: Option<WorldType>,
+    extra: &RenderExtraState,
+    camera_light: u8,
+    sky_darkness: u8,
+    render_distance_chunks: u32,
+    underwater: bool,
+    caller_supplied: bool,
+) -> (AtmosphereState, SkyPlan) {
+    let rd = render_distance_chunks.min(32);
+    let weight = 1. - f64::from(1. / (40 - rd) as f32).powf(0.25) as f32;
+    let w = &extra.weather;
+    let precipitation = w.precipitation.clamp(0., 1.);
+    let mut plan = SkyPlan {
+        sky: true,
+        clouds: true,
+        celestial_alpha: (1. - precipitation * 1.5).max(0.),
+        fog_from_camera: false,
+        fog_distance_scale: 1.,
+    };
+    if extra.dimension == Dimension::Nether {
+        // WorldTypeFXNether: no sky or clouds, constant red-brown fog.
+        a.fog_color = [0.235_294_12, 0., 0.];
+        a.sky_color = a.fog_color;
+        a.star_brightness = 0.;
+        a.sunrise_sunset_color = None;
+        plan = SkyPlan {
+            sky: false,
+            clouds: false,
+            celestial_alpha: 0.,
+            fog_from_camera: true,
+            fog_distance_scale: 1.,
+        };
+    } else {
+        if precipitation > 0. {
+            // WorldClient.getSkyColor: IPrecipitation weather desaturates and darkens.
+            let [r, g, b] = a.sky_color;
+            let gray = (r * 0.3 + g * 0.59 + b * 0.11) * 0.6;
+            let k = 1. - precipitation * 0.75;
+            a.sky_color = [r, g, b].map(|c| c * k + gray * (1. - k));
+        }
+        if world_type == Some(WorldType::Flat) && !underwater {
+            // WorldTypes.FLAT dispatches to the base WorldTypeFX: white fog, no sunrise glow.
+            a.fog_color = std::array::from_fn(|i| 1. + (a.sky_color[i] - 1.) * weight);
+            a.sunrise_sunset_color = None;
+        } else if precipitation > 0. && !underwater && caller_supplied {
+            let base = a.fog_color;
+            a.fog_color = std::array::from_fn(|i| {
+                let gray = (base[0] * 0.3 + base[1] * 0.59 + base[2] * 0.11) * 0.6;
+                base[i] * (1. - precipitation * 0.5) + gray * precipitation * 0.5
+            });
+        }
+        a.star_brightness *= plan.celestial_alpha.powi(3);
+        plan.fog_distance_scale = 1. - (1. - w.fog_distance_multiplier) * precipitation;
+    }
+    {
+        // FogManager.updateBrightness, converged: far render distances keep the fog bright.
+        let sky = (camera_light >> 4).saturating_sub(sky_darkness);
+        let level = sky.max(camera_light & 15);
+        let d = (32 - rd) as f32 * plan.fog_distance_scale.clamp(0., 1.) / 32.;
+        let brightness = brightness_ramp(level) * (1. - d) + d;
+        a.fog_color = a.fog_color.map(|c| c * brightness);
+    }
+    if extra.screen.in_lava {
+        a.fog_color = [0.6, 0.1, 0.];
+    }
+    (a, plan)
 }
 
 use crate::arena::Stream;

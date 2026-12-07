@@ -50,7 +50,9 @@ fn orbit(p: vec3f) -> vec4f {
     if i.kind == 2u {
         return display_color(vec4f(i.color * g.clouds.w, g.clouds.w));
     }
-    return display_color(textureSampleLevel(celestial, sky_sampler, i.uv, i32(i.kind), 0.));
+    let tex = textureSampleLevel(celestial, sky_sampler, i.uv, i32(i.kind), 0.);
+    // RenderGlobal.renderSky: 1 - rain strength fades the sun and moon.
+    return display_color(vec4f(tex.rgb, tex.a * g.effects.x));
 }
 
 struct Horizon {

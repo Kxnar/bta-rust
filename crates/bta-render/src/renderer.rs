@@ -2,6 +2,9 @@ use crate::{
     arena::Stream,
     atlas_gpu::AtlasGpu,
     cull::{self, Culler},
+    dynamic_tex::DynamicTextures,
+    entities_gpu::{Group, PreviewSpec, SkinSet},
+    extra::{Dimension, RenderExtraState},
     gpu::{self, GpuContext, RenderTarget},
     mesher::MeshOptions,
     overlay,
@@ -180,6 +183,8 @@ struct Globals {
     sunrise: [f32; 4],
     clouds: [f32; 4],
     projection: Mat4,
+    /// x: sun/moon alpha (rain), y: fog mode (0 linear, 1 water, 2 lava, 3 Nether linear).
+    effects: [f32; 4],
 }
 #[derive(Clone, Copy)]
 struct Visible {
@@ -214,6 +219,9 @@ pub struct BtaRenderer {
     drawn_sections: usize,
     drawn_quads: u32,
     season: SeasonState,
+    extra: RenderExtraState,
+    dynamic: DynamicTextures,
+    explicit_tick: Option<u64>,
 }
 impl BtaRenderer {
     pub fn new_headless(
@@ -244,7 +252,9 @@ impl BtaRenderer {
         gpu.set_vsync(config.vsync);
         let d = &gpu.device;
         let scene = Scene::new(&gpu, &config)?;
-        let atlas = AtlasGpu::new(d, &gpu.queue, &assets)?;
+        let skins = SkinSet::load(&assets);
+        let atlas = AtlasGpu::new(d, &gpu.queue, &assets, &skins)?;
+        let dynamic = DynamicTextures::new(&assets.atlas);
         let pipes = Pipelines::new(d, gpu.format());
         let culler = (gpu.supports_mdi && config.gpu_culling).then(|| Culler::new(d));
         let globals = gpu::buffer(
@@ -254,7 +264,7 @@ impl BtaRenderer {
             BufferUsages::UNIFORM | BufferUsages::COPY_DST,
         );
         let records = Stream::new(d, "section records", BufferUsages::STORAGE);
-        let models = crate::entities_gpu::Models::new(d, &gpu.queue, &assets.entity_geo);
+        let models = crate::entities_gpu::Models::new(d, &gpu.queue, &assets.entity_geo, &skins);
         let bind = pipes.bind(
             d,
             &globals,
@@ -295,7 +305,22 @@ impl BtaRenderer {
             drawn_sections: 0,
             drawn_quads: 0,
             season: SeasonState::new(6000),
+            extra: RenderExtraState::default(),
+            dynamic,
+            explicit_tick: None,
         })
+    }
+    /// Optional effects, entities and environment beyond [`FrameDetails`].
+    pub fn set_extra_state(&mut self, extra: RenderExtraState) {
+        self.extra = extra;
+    }
+    pub fn extra_state(&self) -> &RenderExtraState {
+        &self.extra
+    }
+    /// Advance water, lava, fire, portal and `.mcmeta` animations to an absolute
+    /// game tick. Without a call the renderer follows `season.time`.
+    pub fn tick_animations(&mut self, ticks: u64) {
+        self.explicit_tick = Some(ticks);
     }
     fn depth_buffer(g: &GpuContext) -> TextureView {
         let (w, h) = g.dimensions();
@@ -416,10 +441,7 @@ impl BtaRenderer {
         let start = Instant::now();
         self.season = f.season;
         let (view, surface) = self.gpu.acquire()?;
-        let g = &self.gpu;
-        let d = &g.device;
-        let q = &g.queue;
-        let (width, height) = g.dimensions();
+        let (width, height) = self.gpu.dimensions();
         let eye = f.camera_pos.as_vec3();
         let forward = f
             .forward
@@ -443,7 +465,32 @@ impl BtaRenderer {
         };
         let projection =
             Mat4::perspective_infinite_reverse_rh(fov, width as f32 / height as f32, f.near);
-        let vp = projection * Mat4::look_to_rh(eye, forward, up);
+        let mut view_m = Mat4::look_to_rh(eye, forward, up);
+        let hurt = self.extra.screen.hurt.clamp(0., 1.);
+        if hurt > 0. {
+            // EntityRenderer.hurtCameraEffect: roll toward the attacker.
+            let tilt = (hurt.powi(4) * std::f32::consts::PI).sin() * 14.;
+            let yaw = self.extra.screen.hurt_yaw.to_radians();
+            view_m = Mat4::from_rotation_y(-yaw)
+                * Mat4::from_rotation_z(-tilt.to_radians())
+                * Mat4::from_rotation_y(yaw)
+                * view_m;
+        }
+        let vp = projection * view_m;
+        self.dynamic
+            .set_nether(self.extra.dimension == Dimension::Nether);
+        let tick = self
+            .explicit_tick
+            .or(self.extra.animation_tick)
+            .unwrap_or(f.season.time.max(0) as u64);
+        self.dynamic.advance_to(tick);
+        for (layer, rgba) in self.dynamic.take_dirty() {
+            self.atlas.upload_layer(&self.gpu.queue, layer, &rgba);
+        }
+        let g = &self.gpu;
+        let d = &g.device;
+        let q = &g.queue;
+        let previews: Vec<PreviewSpec> = ui.previews().collect();
         let scene_changed = self.scene.rebuild(eye);
         let changed = scene_changed && self.records.write(d, q, &self.scene.records);
         let covered = ui.opaque_background(width, height, self.atlas.background_opaque);
@@ -455,10 +502,19 @@ impl BtaRenderer {
                 |world| world.packed_light(pos),
             )
         };
-        let poses_changed = !covered
+        let poses_changed = (!covered || !previews.is_empty())
             && self
                 .models
-                .prepare(d, q, &self.assets.entity_geo, f, details, &sample_light);
+                .prepare(
+                    d,
+                    q,
+                    &self.assets.entity_geo,
+                    f,
+                    details,
+                    &self.extra,
+                    &previews,
+                    &sample_light,
+                );
         if poses_changed || changed || self.arena_generation != self.scene.quads.generation {
             self.bind = self.pipes.bind(
                 d,
@@ -485,10 +541,36 @@ impl BtaRenderer {
         );
 
         let dist = self.config.view_distance;
-        let atmosphere = details
+        let camera_light = |p: Vec3| {
+            let [x, y, z] = p.floor().as_ivec3().to_array();
+            let pos = bta_world::BlockPos { x, y, z };
+            match details.world {
+                Some(w) if w.height(x, z).is_some() => w.packed_light(pos),
+                Some(_) => 0xf0,
+                None => self.scene.camera_light(pos),
+            }
+        };
+        let world_at = |x: i32, z: i32| details.world.and_then(|w| w.temperature_at(x, z));
+        let (ex, ez) = (eye.x.floor() as i32, eye.z.floor() as i32);
+        let temperature = world_at(ex, ez);
+        let caller_supplied = details.atmosphere.is_some();
+        let base = details
             .atmosphere
-            .unwrap_or_else(|| sky::atmosphere(f, dist));
-        if !covered && !f.underwater {
+            .unwrap_or_else(|| sky::atmosphere(f, dist, temperature.map(|t| t as f32)));
+        let rd = ((dist / 16.).round() as u32).clamp(2, 32);
+        let in_lava = self.extra.screen.in_lava;
+        let (atmosphere, plan) = sky::finalize(
+            base,
+            details.world.map(|w| w.generator.world_type),
+            &self.extra,
+            camera_light(eye),
+            f.season.sky_darkness(f.partial_tick),
+            rd,
+            f.underwater || in_lava,
+            caller_supplied,
+        );
+        let fog_hidden = f.underwater || in_lava;
+        if !covered && !fog_hidden && plan.clouds {
             self.sky.prepare(
                 d,
                 q,
@@ -498,10 +580,31 @@ impl BtaRenderer {
                 dist,
             );
         }
-        let fog = if f.underwater {
-            [0.02, 0.02, 0.2]
+        let fog = if in_lava {
+            [0.6, 0.1, 0.]
+        } else if f.underwater {
+            // FogManager with biome water: the water colour at half brightness.
+            let water = self.assets.colormaps.water().map_or(0x3f76e4, |m| {
+                m.sample(temperature.unwrap_or(0.5), 0.5)
+            });
+            let light = sky::brightness_ramp({
+                let l = camera_light(eye);
+                (l >> 4)
+                    .saturating_sub(f.season.sky_darkness(f.partial_tick))
+                    .max(l & 15)
+            });
+            [16, 8, 0].map(|s| f32::from((water >> s) as u8) / 255. * 0.5 * light.max(0.2))
         } else {
             atmosphere.fog_color
+        };
+        let fog_mode = if in_lava {
+            2.
+        } else if f.underwater {
+            1.
+        } else if plan.fog_from_camera {
+            3.
+        } else {
+            0.
         };
         let sky = atmosphere.sky_color;
         let globals = Globals {
@@ -520,14 +623,14 @@ impl BtaRenderer {
                 fog[0],
                 fog[1],
                 fog[2],
-                if f.underwater { 16. } else { dist },
+                dist * plan.fog_distance_scale.clamp(0.05, 1.),
             ],
             sky_angle: [sky[0], sky[1], sky[2], atmosphere.celestial_angle],
             screen: [
                 width as f32,
                 height as f32,
                 (f.season.time.rem_euclid(240000) as f32 + f.partial_tick) * 0.025,
-                u8::from(f.underwater) as f32,
+                u8::from(fog_hidden || !plan.sky) as f32,
             ],
             flags: [
                 n,
@@ -535,22 +638,49 @@ impl BtaRenderer {
                 u32::from(g.format().is_srgb()),
                 0,
             ],
+            effects: [plan.celestial_alpha, fog_mode, 0., 0.],
         };
         q.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
-        ui.resolve(
-            &self.assets.font,
-            &self.assets.gui_sprites,
-            &mut self.sprites,
-        );
-        for s in &mut self.sprites {
+        self.sprites.clear();
+        if !covered {
+            Self::screen_overlays(
+                &mut self.sprites,
+                &self.extra,
+                &self.assets,
+                f,
+                width as f32,
+                height as f32,
+                &sample_light,
+            );
+        }
+        let prefix = self.sprites.len();
+        let mut resolved = std::mem::take(&mut self.sprites);
+        let mut tail = Vec::new();
+        ui.resolve(&self.assets.font, &self.assets.gui_sprites, &mut tail);
+        for s in &mut tail {
             s.fit_texture(&self.atlas.sprite_sizes);
         }
+        resolved.truncate(prefix);
+        resolved.append(&mut tail);
+        self.sprites = resolved;
         self.ui.write(d, q, &self.sprites);
-        let (line_count, held_start) = overlay::build(
+        let scene_ref = &self.scene;
+        let height_fn = |x: i32, z: i32| {
+            details
+                .world
+                .and_then(|w| w.height(x, z))
+                .or_else(|| scene_ref.height_at(x, z))
+        };
+        let ranges = overlay::build(
             &mut self.items,
             &sample_light,
             f,
             details,
+            &self.extra,
+            &overlay::EffectWorld {
+                world: details.world,
+                height: &height_fn,
+            },
             &self.assets,
             &self.atlas,
             &mut self.overlay_vertices,
@@ -716,10 +846,11 @@ impl BtaRenderer {
                         pass.draw(range.clone(), v.slot..v.slot + 1);
                     }
                 }
-                self.models.draw(&mut pass, &self.pipes.entity, false);
+                self.models
+                    .draw(&mut pass, &self.pipes.entity, Group::Opaque);
                 pass.set_pipeline(&self.pipes.sky);
                 pass.draw(0..3, 0..1);
-                if !f.underwater {
+                if !fog_hidden && plan.sky {
                     if atmosphere.sunrise_sunset_color.is_some() {
                         pass.set_pipeline(&self.pipes.sunrise);
                         pass.draw(0..48, 0..1);
@@ -732,25 +863,25 @@ impl BtaRenderer {
                         pass.draw(0..self.sky.star_vertices, 0..1);
                     }
                 }
-                if !f.underwater && self.sky.cloud_faces > 0 {
+                if !fog_hidden && plan.clouds && self.sky.cloud_faces > 0 {
                     pass.set_vertex_buffer(0, self.sky.clouds.buf.slice(..));
                     for pipeline in [&self.pipes.cloud_depth, &self.pipes.cloud] {
                         pass.set_pipeline(pipeline);
                         pass.draw(0..6, 0..self.sky.cloud_faces);
                     }
                 }
-                let overlay_end = self.overlay_vertices.len() as u32;
-
-                if held_start > 0 {
-                    pass.set_vertex_buffer(0, self.overlay.buf.slice(..));
-                    if line_count > 0 {
-                        pass.set_pipeline(&self.pipes.lines);
-                        pass.draw(0..line_count, 0..1);
-                    }
-                    if held_start > line_count {
-                        pass.set_pipeline(&self.pipes.boxes);
-                        pass.draw(line_count..held_start, 0..1);
-                    }
+                pass.set_vertex_buffer(0, self.overlay.buf.slice(..));
+                if !ranges.lines.is_empty() {
+                    pass.set_pipeline(&self.pipes.lines);
+                    pass.draw(ranges.lines.clone(), 0..1);
+                }
+                if !ranges.opaque.is_empty() {
+                    pass.set_pipeline(&self.pipes.boxes);
+                    pass.draw(ranges.opaque.clone(), 0..1);
+                }
+                if !ranges.mul.is_empty() {
+                    pass.set_pipeline(&self.pipes.overlay_mul);
+                    pass.draw(ranges.mul.clone(), 0..1);
                 }
                 pass.set_vertex_buffer(0, self.scene.custom.buffer.slice(..));
                 for v in &self.visible_extra {
@@ -767,11 +898,22 @@ impl BtaRenderer {
                         pass.draw(extra.custom_water.clone(), v.slot..v.slot + 1);
                     }
                 }
-                self.models.draw(&mut pass, &self.pipes.entity, true);
-                if held_start < overlay_end {
+                self.models
+                    .draw(&mut pass, &self.pipes.entity_blend, Group::Translucent);
+                pass.set_vertex_buffer(0, self.overlay.buf.slice(..));
+                if !ranges.blend.is_empty() {
+                    pass.set_pipeline(&self.pipes.overlay_blend);
+                    pass.draw(ranges.blend.clone(), 0..1);
+                }
+                if !ranges.add.is_empty() {
+                    pass.set_pipeline(&self.pipes.overlay_add);
+                    pass.draw(ranges.add.clone(), 0..1);
+                }
+                self.models.draw(&mut pass, &self.pipes.entity, Group::Hand);
+                if !ranges.hand.is_empty() {
                     pass.set_pipeline(&self.pipes.boxes);
                     pass.set_vertex_buffer(0, self.overlay.buf.slice(..));
-                    pass.draw(held_start..overlay_end, 0..1);
+                    pass.draw(ranges.hand.clone(), 0..1);
                 }
             }
             if !self.sprites.is_empty() {
@@ -790,6 +932,33 @@ impl BtaRenderer {
                 }
             }
         }
+        if self.models.has(Group::Preview) {
+            // GuiInventory's player model: its own depth range over the GUI.
+            let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+                label: Some("BTA GUI player preview"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: Operations {
+                        load: LoadOp::Load,
+                        store: StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                    view: &self.depth,
+                    depth_ops: Some(Operations {
+                        load: LoadOp::Clear(0.),
+                        store: StoreOp::Discard,
+                    }),
+                    stencil_ops: None,
+                }),
+                ..Default::default()
+            });
+            pass.set_bind_group(0, &self.bind, &[]);
+            self.models
+                .draw(&mut pass, &self.pipes.entity, Group::Preview);
+        }
         q.submit([enc.finish()]);
         let submit = start.elapsed().as_secs_f64() * 1e3;
         if let Some(s) = surface {
@@ -807,5 +976,87 @@ impl BtaRenderer {
             gpu_name: g.adapter_info().name.clone(),
             using_gpu_culling: culler.is_some(),
         })
+    }
+    /// `ItemRenderer.renderOverlays` and `GuiIngame` vignette, under the HUD.
+    #[allow(clippy::too_many_arguments)]
+    fn screen_overlays(
+        sprites: &mut Vec<crate::ui::Sprite>,
+        extra: &RenderExtraState,
+        assets: &PreparedAssets,
+        f: &RenderFrameInput,
+        w: f32,
+        h: f32,
+        light: &impl Fn(Vec3) -> u8,
+    ) {
+        use crate::{atlas_gpu::misc, ui::Sprite};
+        let fx = extra.screen;
+        let full = [0., 0., w, h];
+        if fx.pumpkin {
+            sprites.push(Sprite::new(
+                full,
+                [0., 0., 1., 1.],
+                [255; 4],
+                12,
+                misc::PUMPKIN,
+            ));
+        }
+        if fx.vignette > 0. {
+            let a = (fx.vignette.clamp(0., 1.) * 255.) as u8;
+            sprites.push(Sprite::new(
+                full,
+                [0., 0., 1., 1.],
+                [255, 255, 255, a],
+                13,
+                misc::VIGNETTE,
+            ));
+        }
+        if f.underwater {
+            // Scrolls with the view: yaw / 64 and pitch / 64 texture offsets, 4x tiling.
+            let yaw = f.forward.x.atan2(-f.forward.z).to_degrees();
+            let pitch = (-f.forward.y).asin().to_degrees();
+            let (u, v) = (-yaw / 64., pitch / 64.);
+            let l = light(f.camera_pos.as_vec3());
+            let b = sky::brightness_ramp((l >> 4).max(l & 15));
+            let c = (b * 255.) as u8;
+            sprites.push(Sprite::new(
+                full,
+                [u, v, u + 4., v + 4.],
+                [c, c, c, 128],
+                12,
+                misc::WATER,
+            ));
+        }
+        if fx.burning {
+            let layer = u32::from(assets.atlas.layer("minecraft:block/fire"));
+            if layer != 0 {
+                // Two tilted fire sheets rising from the bottom corners.
+                for (x0, flip) in [(-0.1 * w, false), (0.5 * w, true)] {
+                    let uv = if flip { [1., 0., 0., 1.] } else { [0., 0., 1., 1.] };
+                    sprites.push(Sprite::new(
+                        [x0, 0.45 * h, 0.6 * w, 0.6 * h],
+                        uv,
+                        [255, 255, 255, 230],
+                        3,
+                        layer,
+                    ));
+                }
+            }
+        }
+        if fx.portal > 0. {
+            let layer = u32::from(assets.atlas.layer("minecraft:block/portal_nether"));
+            if layer != 0 {
+                let mut p = fx.portal.clamp(0., 1.);
+                if p < 1. {
+                    p = p * p * p * 0.8 + 0.2;
+                }
+                sprites.push(Sprite::new(
+                    full,
+                    [0., 0., 1., 1.],
+                    [255, 255, 255, (p * 255.) as u8],
+                    3,
+                    layer,
+                ));
+            }
+        }
     }
 }

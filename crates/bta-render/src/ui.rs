@@ -36,7 +36,7 @@ pub(crate) struct Sprite {
     repeat: [f32; 2],
 }
 impl Sprite {
-    fn new(rect: [f32; 4], uv: [f32; 4], color: [u8; 4], kind: u32, layer: u32) -> Self {
+    pub(crate) fn new(rect: [f32; 4], uv: [f32; 4], color: [u8; 4], kind: u32, layer: u32) -> Self {
         Self {
             rect,
             uv,
@@ -71,6 +71,7 @@ enum Draw {
         centered: bool,
         shadow: bool,
     },
+    Preview(crate::entities_gpu::PreviewSpec),
     Nine {
         sprite: UiSprite,
         rect: [f32; 4],
@@ -178,6 +179,23 @@ impl UiDrawList {
             color: tint,
         });
     }
+    /// 3D player model like `GuiInventory.drawPlayerModel`: feet at `(x, y)` in
+    /// pixels, `scale` pixels per block (BTA uses 30 GUI px), and the mouse
+    /// offset from the model's eyes, which turns the body and head.
+    pub fn player_preview(&mut self, x: f32, y: f32, scale: f32, mouse_dx: f32, mouse_dy: f32) {
+        self.draws
+            .push(Draw::Preview(crate::entities_gpu::PreviewSpec {
+                feet: [x, y],
+                scale,
+                mouse: [mouse_dx, mouse_dy],
+            }));
+    }
+    pub(crate) fn previews(&self) -> impl Iterator<Item = crate::entities_gpu::PreviewSpec> + '_ {
+        self.draws.iter().filter_map(|d| match d {
+            Draw::Preview(p) => Some(*p),
+            _ => None,
+        })
+    }
     pub fn crosshair_inverted(&mut self, x: f32, y: f32, size: f32) {
         self.quad(
             [x, y, size, size],
@@ -241,6 +259,7 @@ impl UiDrawList {
         for draw in &self.draws {
             match draw {
                 Draw::Quad(s) => out.push(*s),
+                Draw::Preview(_) => {}
                 Draw::Text {
                     pos,
                     value,
@@ -381,7 +400,7 @@ fn text_run(
     }
 }
 
-fn glyph(font: &FontMetrics, ch: char) -> Option<bta_assets::GlyphInfo> {
+pub(crate) fn glyph(font: &FontMetrics, ch: char) -> Option<bta_assets::GlyphInfo> {
     if font.page_count > 0 {
         return font.glyph(ch);
     }

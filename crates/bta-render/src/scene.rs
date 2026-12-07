@@ -80,6 +80,22 @@ impl Scene {
             extra_slots: vec![],
         })
     }
+    /// Column heightmap of any resident section in the column (rain fallback).
+    pub fn height_at(&self, x: i32, z: i32) -> Option<i32> {
+        (0..16).find_map(|y| {
+            let pos = bta_world::BlockPos { x, y: y * 16, z };
+            let h = self.light.get(&pos.section())?.height.as_ref()?;
+            Some(i32::from(h[(x & 15) as usize + 16 * (z & 15) as usize]))
+        })
+    }
+    /// Light at the eye; unloaded space counts as open sky (as an unloaded chunk does in BTA).
+    pub fn camera_light(&self, pos: bta_world::BlockPos) -> u8 {
+        if self.light.contains_key(&pos.section()) {
+            self.packed_light(pos)
+        } else {
+            0xf0
+        }
+    }
     pub fn packed_light(&self, pos: bta_world::BlockPos) -> u8 {
         if pos.y >= 256 {
             return 0xf0;
