@@ -522,7 +522,6 @@ impl UiDrawList {
         });
     }
     pub(crate) fn resolve(&self, font: &FontMetrics, gui: &GuiSprites, out: &mut Vec<Sprite>) {
-        out.clear();
         for draw in &self.draws {
             match draw {
                 Draw::Quad(s) => out.push(*s),
