@@ -18,6 +18,19 @@ pub fn block_item(reg: &RegistryBundle, block: u16) -> u16 {
         .map_or(block, |i| i.id)
 }
 pub fn placed_block(reg: &RegistryBundle, id: u16) -> Option<u16> {
+    if let Some(bottom) = match id {
+        crate::ids::DOOR_OAK => Some(590),
+        16458 => Some(592),
+        16532 => Some(594),
+        16533 => Some(596),
+        16537 => Some(598),
+        _ => None,
+    } {
+        return Some(bottom);
+    }
+    if id == crate::ids::FOOD_CAKE {
+        return Some(crate::ids::CAKE);
+    }
     reg.items
         .iter()
         .find(|i| i.id == id)
@@ -416,4 +429,208 @@ pub(crate) fn transfer(
     }
     *source = (item.count > 0).then_some(item);
     true
+}
+
+pub fn food_healing(id: u16) -> i32 {
+    use crate::ids::*;
+    match id {
+        FOOD_APPLE => 4,
+        FOOD_BREAD | FOOD_FISH_COOKED => 5,
+        FOOD_PORKCHOP_RAW => 3,
+        FOOD_PORKCHOP_COOKED => 8,
+        FOOD_FISH_RAW => 2,
+        FOOD_COOKIE => 1,
+        FOOD_STEW_MUSHROOM => 10,
+        _ => 0,
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ToolKind {
+    Pickaxe,
+    Shovel,
+    Axe,
+}
+#[derive(Clone, Copy)]
+struct Tool {
+    kind: ToolKind,
+    level: i32,
+    efficiency: f32,
+    silk: bool,
+    durability: i16,
+}
+fn mining_tool(id: u16) -> Option<Tool> {
+    use crate::ids::*;
+    // Each tool material registers its shovel, pickaxe and axe consecutively.
+    let (first, level, efficiency, durability) = match id {
+        TOOL_SHOVEL_WOOD..=TOOL_AXE_WOOD => (TOOL_SHOVEL_WOOD, 0, 2., 64),
+        TOOL_SHOVEL_STONE..=TOOL_AXE_STONE => (TOOL_SHOVEL_STONE, 1, 4., 128),
+        TOOL_SHOVEL_IRON..=TOOL_AXE_IRON => (TOOL_SHOVEL_IRON, 2, 6., 384),
+        TOOL_SHOVEL_GOLD..=TOOL_AXE_GOLD => (TOOL_SHOVEL_GOLD, 2, 7., 384),
+        TOOL_SHOVEL_DIAMOND..=TOOL_AXE_DIAMOND => (TOOL_SHOVEL_DIAMOND, 3, 14., 1536),
+        TOOL_SHOVEL_STEEL..=TOOL_AXE_STEEL => (TOOL_SHOVEL_STEEL, 3, 7., 4608),
+        _ => return None,
+    };
+    Some(Tool {
+        kind: [ToolKind::Shovel, ToolKind::Pickaxe, ToolKind::Axe][(id - first) as usize],
+        level,
+        efficiency,
+        silk: first == TOOL_SHOVEL_GOLD,
+        durability,
+    })
+}
+impl Inventory {
+    pub(crate) fn wear_tool(&mut self, hardness: f32) {
+        let Some(Some(s)) = self.slots.get_mut(self.selected as usize) else {
+            return;
+        };
+        if let Some(tool) = mining_tool(s.id)
+            && (hardness > 0. || tool.silk)
+        {
+            s.meta = s.meta.saturating_add(1);
+            if s.meta > tool.durability {
+                self.take_one();
+            }
+        }
+    }
+}
+fn harvestable(block: u16, tool: Option<Tool>) -> bool {
+    use crate::block_props::effective_tool;
+    if effective_tool(block) != Some(ToolKind::Pickaxe) {
+        return true;
+    }
+    let level = match block {
+        360..=363 | 380..=383 => 1,
+        370..=373 | 390..=393 | 400..=403 | 410..=413 => 2,
+        _ => 0,
+    };
+    tool.is_some_and(|t| t.kind == ToolKind::Pickaxe && t.level >= level)
+}
+pub fn mining_progress(block: u16, hardness: f32, held: Option<ItemStack>) -> f32 {
+    mining_progress_with_penalty(block, hardness, held, 1.)
+}
+pub(crate) fn mining_progress_with_penalty(
+    block: u16,
+    hardness: f32,
+    held: Option<ItemStack>,
+    penalty: f32,
+) -> f32 {
+    if hardness < 0. {
+        return 0.;
+    }
+    if hardness == 0. {
+        return 1.;
+    }
+    let tool = held.and_then(|s| mining_tool(s.id));
+    if !harvestable(block, tool) {
+        return 1. / hardness / 100.;
+    }
+    let speed = tool
+        .filter(|t| Some(t.kind) == crate::block_props::effective_tool(block))
+        .map_or(1., |t| t.efficiency);
+    speed / penalty / hardness / 30.
+}
+pub(crate) fn harvest_drop(
+    reg: &RegistryBundle,
+    block: u16,
+    data: u8,
+    held: Option<ItemStack>,
+    rng: &mut bta_core::rng::JavaRandom,
+) -> Option<ItemStack> {
+    use crate::ids::*;
+    let tool = held.and_then(|s| mining_tool(s.id));
+    if !harvestable(block, tool) {
+        return None;
+    }
+    let mut count = 1;
+    let mut meta = 0;
+    let id = match block {
+        _ if crate::block_props::is_slab(block) => {
+            count = if data & 3 == 1 { 2 } else { 1 };
+            meta = i16::from(data & 0xf0);
+            block
+        }
+        _ if tool.is_some_and(|t| {
+            t.silk && Some(t.kind) == crate::block_props::effective_tool(block)
+        }) =>
+        {
+            block
+        }
+        STONE => COBBLE_STONE,
+        BASALT => 12,
+        LIMESTONE => 13,
+        GRANITE => 14,
+        GRASS => DIRT,
+        GRASS_SCORCHED => DIRT_SCORCHED,
+        350..=354 => COAL,
+        360..=364 => ORE_RAW_IRON,
+        370..=374 => ORE_RAW_GOLD,
+        380..=384 => {
+            count = 4 + rng.next_int_bounded(5) as u16;
+            meta = 4;
+            DYE
+        }
+        390..=394 | 400..=404 => {
+            count = 4 + rng.next_int_bounded(2) as u16;
+            DUST_REDSTONE
+        }
+        410..=414 => DIAMOND,
+        297 if data >> 4 > 0 => {
+            count = 1 + rng.next_int_bounded(2) as u16;
+            16515
+        }
+        297 => return None,
+        298 if data >> 4 > 0 => {
+            meta = 3;
+            count = u16::from((data >> 4).div_ceil(2));
+            DYE
+        }
+        290..=300 if rng.next_int_bounded(20) == 0 => {
+            [310, 311, 312, 313, 314, 315, 316, 314, 317, 318, 319][usize::from(block - 290)]
+        }
+        CAKE if data == 0 => FOOD_CAKE,
+        CAKE | GLASS | 290..=300 => return None,
+        590..=599 => [DOOR_OAK, 16458, 16532, 16533, 16537][usize::from((block - 590) / 2)],
+        _ => block,
+    };
+    Some(ItemStack {
+        id: if id < 16384 { block_item(reg, id) } else { id },
+        count,
+        meta,
+    })
+}
+
+pub(crate) fn ticks_per_heal(id: u16) -> u8 {
+    use crate::ids::*;
+    match id {
+        FOOD_APPLE => 8,
+        FOOD_BREAD | FOOD_FISH_RAW | FOOD_FISH_COOKED => 12,
+        FOOD_PORKCHOP_RAW | FOOD_PORKCHOP_COOKED | FOOD_STEW_MUSHROOM => 16,
+        _ => 0,
+    }
+}
+
+pub(crate) struct ArmorPiece {
+    pub slot: usize,
+    pub weight: f32,
+    pub durability: i16,
+    /// Damage multipliers prevented by a full suit, for combat, falls and fire.
+    pub resist: [f32; 3],
+}
+pub(crate) fn armor_properties(id: u16) -> Option<ArmorPiece> {
+    let (first, base, resist) = match id {
+        16426..=16429 => (16426, 180., [0.20, 1.20, 0.20]),
+        16430..=16433 => (16430, 240., [1.20, 0.35, 0.35]),
+        16434..=16437 => (16434, 200., [0.45; 3]),
+        16438..=16441 => (16438, 800., [0.66, 0.66, 1.24]),
+        16442..=16445 => (16442, 120., [0.70; 3]),
+        16489..=16492 => (16489, 1200., [0.55; 3]),
+        _ => return None,
+    };
+    let slot = usize::from(id - first);
+    Some(ArmorPiece {
+        slot,
+        resist,
+        weight: [3., 8., 6., 3.][slot] / 20.,
+        durability: (base * [0.91f32, 1., 0.97, 0.94][slot]) as i16,
+    })
 }

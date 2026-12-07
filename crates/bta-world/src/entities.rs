@@ -20,17 +20,31 @@ pub enum EntityKind {
     Dropped(ItemStack),
     Passive(MobKind),
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostileKind {
+    Zombie,
+    Skeleton,
+    Creeper,
+}
+
 #[derive(Clone, Debug)]
-pub struct EntityRenderState {
+pub struct EntityRenderState<K = EntityKind> {
     pub id: u64,
-    pub kind: EntityKind,
+    pub kind: K,
     pub position: DVec3,
     pub yaw: f32,
+    pub limb_swing: f32,
+    pub limb_swing_amount: f32,
+    /// Absolute rotations in degrees.
+    pub body_yaw: f32,
+    pub head_yaw: f32,
+    pub head_pitch: f32,
+    pub hurt_ticks: u8,
 }
-struct Entity {
+struct Entity<K = EntityKind> {
     original: Compound,
     lifetime: u32,
-    state: EntityRenderState,
+    state: EntityRenderState<K>,
     velocity: DVec3,
     age: u32,
     grounded: bool,
@@ -41,30 +55,26 @@ struct Entity {
 pub struct Entities {
     next: u64,
     list: Vec<Entity>,
+    hostiles: Vec<Entity<HostileKind>>,
 }
 impl Entities {
     pub fn spawn(&mut self, kind: EntityKind, position: DVec3, velocity: DVec3) -> u64 {
         self.next += 1;
         let id = self.next;
-        self.list.push(Entity {
-            original: Compound::new(),
-            lifetime: 12000,
-            state: EntityRenderState {
-                id,
-                kind,
-                position,
-                yaw: 0.,
-            },
-            velocity,
-            age: 0,
-            grounded: false,
-            wander: 0,
-            rng: JavaRandom::new(id as i64),
-        });
+        self.list.push(Entity::new(id, kind, position, velocity));
         id
     }
     pub fn render_states(&self) -> impl Iterator<Item = &EntityRenderState> {
         self.list.iter().map(|e| &e.state)
+    }
+    /// Loaded native hostile records, with the same pose fields as passive mobs.
+    pub fn hostile_render_states(&self) -> impl Iterator<Item = &EntityRenderState<HostileKind>> {
+        self.hostiles.iter().map(|e| &e.state)
+    }
+    pub(crate) fn positions(&self) -> impl Iterator<Item = DVec3> + '_ {
+        self.render_states()
+            .map(|e| e.position)
+            .chain(self.hostile_render_states().map(|e| e.position))
     }
     pub fn tick(
         &mut self,
@@ -98,30 +108,7 @@ impl Entities {
                     e.velocity.z = c * 0.075;
                 }
             }
-            e.velocity.y -= if mob { 0.08 } else { 0.04 };
-            let m = move_body(
-                world,
-                body,
-                e.velocity,
-                e.grounded,
-                if mob { 0.5 } else { 0. },
-            );
-            e.grounded = m.grounded;
-            e.state.position += m.delta;
-            if m.delta.x != e.velocity.x {
-                e.velocity.x = 0.;
-            }
-            if m.delta.z != e.velocity.z {
-                e.velocity.z = 0.;
-            }
-            if m.delta.y != e.velocity.y {
-                e.velocity.y = if mob { 0. } else { -e.velocity.y * 0.5 };
-            }
-            e.velocity *= 0.98;
-            if e.grounded {
-                e.velocity.x *= 0.6;
-                e.velocity.z *= 0.6;
-            }
+            e.advance(world, player, body, mob);
             if let EntityKind::Dropped(item) = &mut e.state.kind {
                 let d = e.state.position - player;
                 if e.age >= 10 && d.x * d.x + d.z * d.z < 1.5 * 1.5 && (-0.5..2.).contains(&d.y) {
@@ -140,10 +127,156 @@ impl Entities {
             }
             e.state.position.y >= -64.
         });
+        self.hostiles.retain_mut(|e| {
+            let p = e.state.position;
+            let grid = p.floor().as_ivec3();
+            if !world.contains(crate::BlockPos {
+                x: grid.x,
+                y: grid.y.clamp(0, 255),
+                z: grid.z,
+            }) {
+                return true;
+            }
+            let body = e.bounds();
+            e.advance(world, player, body, true);
+            e.state.position.y >= -64.
+        });
         pickups
     }
 }
 
+impl<K> Entity<K> {
+    fn new(id: u64, kind: K, position: DVec3, velocity: DVec3) -> Self {
+        Self {
+            original: Compound::new(),
+            lifetime: 12000,
+            state: EntityRenderState {
+                id,
+                kind,
+                position,
+                yaw: 0.,
+                limb_swing: 0.,
+                limb_swing_amount: 0.,
+                body_yaw: 0.,
+                head_yaw: 0.,
+                head_pitch: 0.,
+                hurt_ticks: 0,
+            },
+            velocity,
+            age: 0,
+            grounded: false,
+            wander: 0,
+            rng: JavaRandom::new(id as i64),
+        }
+    }
+    fn advance(&mut self, world: &World, player: DVec3, body: Aabb, mob: bool) {
+        let p = self.state.position;
+        let foot = p.floor().as_ivec3();
+        self.velocity += world.water_current(crate::BlockPos {
+            x: foot.x,
+            y: foot.y,
+            z: foot.z,
+        });
+        self.velocity.y -= if mob { 0.08 } else { 0.04 };
+        let m = move_body(
+            world,
+            body,
+            self.velocity,
+            self.grounded,
+            if mob { 0.5 } else { 0. },
+        );
+        self.grounded = m.grounded;
+        self.state.position += m.delta;
+        if mob {
+            let state = &mut self.state;
+            let speed = (m.delta.x.hypot(m.delta.z) as f32 * 4.).min(1.);
+            state.limb_swing_amount += (speed - state.limb_swing_amount) * 0.4;
+            state.limb_swing += state.limb_swing_amount;
+            let wrap = |angle: f32| (angle + 180.).rem_euclid(360.) - 180.;
+
+            let to_player = player - p;
+            let (head, pitch) = if to_player.length_squared() < 36. {
+                (
+                    (-to_player.x).atan2(to_player.z).to_degrees() as f32,
+                    (-to_player.y)
+                        .atan2(to_player.x.hypot(to_player.z))
+                        .to_degrees() as f32,
+                )
+            } else {
+                (state.yaw, 0.)
+            };
+            state.head_yaw += wrap(head - state.head_yaw).clamp(-10., 10.);
+            state.head_pitch += (pitch - state.head_pitch).clamp(-10., 10.);
+            if m.delta.x.hypot(m.delta.z) > 0.05 {
+                let direction = m.delta.z.atan2(m.delta.x).to_degrees() as f32 - 90.;
+                state.body_yaw += wrap(direction - state.body_yaw) * 0.3;
+            }
+            let twist = wrap(state.head_yaw - state.body_yaw).clamp(-75., 75.);
+            state.body_yaw = state.head_yaw - twist;
+            if twist * twist > 2500. {
+                state.body_yaw += twist * 0.2;
+            }
+            state.hurt_ticks = state.hurt_ticks.saturating_sub(1);
+        }
+        if m.delta.x != self.velocity.x {
+            self.velocity.x = 0.;
+        }
+        if m.delta.z != self.velocity.z {
+            self.velocity.z = 0.;
+        }
+        if m.delta.y != self.velocity.y {
+            self.velocity.y = if mob { 0. } else { -self.velocity.y * 0.5 };
+        }
+        self.velocity *= 0.98;
+        if self.grounded {
+            self.velocity.x *= 0.6;
+            self.velocity.z *= 0.6;
+        }
+    }
+    fn restore(&mut self, t: &Tag) {
+        self.grounded = t.get_byte("OnGround") == Some(1);
+        [self.state.yaw, self.state.head_pitch] = save_state::rotation(t);
+        self.state.body_yaw = self.state.yaw;
+        self.state.head_yaw = self.state.yaw;
+        self.state.hurt_ticks = t.get_short("HurtTime").unwrap_or_default().clamp(0, 255) as u8;
+        self.original = t.as_compound().unwrap().clone();
+    }
+}
+impl Entity<HostileKind> {
+    fn bounds(&self) -> Aabb {
+        let h = if self.state.kind == HostileKind::Creeper {
+            1.7
+        } else {
+            1.8
+        };
+        Aabb {
+            min_x: -0.3,
+            min_y: 0.,
+            min_z: -0.3,
+            max_x: 0.3,
+            max_y: h,
+            max_z: 0.3,
+        }
+        .offset(
+            self.state.position.x,
+            self.state.position.y,
+            self.state.position.z,
+        )
+    }
+    fn save(&self) -> Tag {
+        let mut fields = self.original.clone();
+        save_state::write_motion(
+            &mut fields,
+            self.state.position,
+            self.velocity,
+            [self.state.yaw, self.state.head_pitch],
+            self.grounded,
+            self.bounds(),
+        );
+        fields.insert("HurtTime".into(), Tag::Short(self.state.hurt_ticks.into()));
+        Tag::Compound(fields)
+    }
+}
 impl Entity {
     fn bounds(&self) -> Aabb {
         let p = self.state.position;
@@ -182,12 +315,13 @@ impl Entity {
         };
         t.insert("id".into(), Tag::String(format!("minecraft:{key}")));
         t.entry("Health".into()).or_insert(Tag::Short(10));
+        t.insert("HurtTime".into(), Tag::Short(i16::from(state.hurt_ticks)));
         t.entry("Air".into()).or_insert(Tag::Short(300));
         save_state::write_motion(
             &mut t,
             state.position,
             self.velocity,
-            [state.yaw, 0.],
+            [state.yaw, state.head_pitch],
             self.grounded,
             self.bounds(),
         );
@@ -199,6 +333,28 @@ impl Entities {
         let Some(name) = t.get_string("id") else {
             return false;
         };
+        let Some(pos) = save_state::vector(t, "Pos") else {
+            return false;
+        };
+        if pos.abs().max_element() >= 30_000_000. {
+            return false;
+        }
+        let velocity = save_state::vector(t, "Motion")
+            .unwrap_or_default()
+            .clamp(DVec3::splat(-10.), DVec3::splat(10.));
+        let hostile = match name {
+            "minecraft:zombie" | "Zombie" => Some(HostileKind::Zombie),
+            "minecraft:skeleton" | "Skeleton" => Some(HostileKind::Skeleton),
+            "minecraft:creeper" | "Creeper" => Some(HostileKind::Creeper),
+            _ => None,
+        };
+        if let Some(kind) = hostile {
+            self.next += 1;
+            let mut e = Entity::new(self.next, kind, pos, velocity);
+            e.restore(t);
+            self.hostiles.push(e);
+            return true;
+        }
         let kind = match name {
             "minecraft:pig" | "Pig" => EntityKind::Passive(MobKind::Pig),
             "minecraft:cow" | "Cow" => EntityKind::Passive(MobKind::Cow),
@@ -212,25 +368,11 @@ impl Entities {
             }
             _ => return false,
         };
-        let Some(pos) = save_state::vector(t, "Pos") else {
-            return false;
-        };
-        if pos.abs().max_element() >= 30_000_000. {
-            return false;
-        }
-        self.spawn(
-            kind,
-            pos,
-            save_state::vector(t, "Motion")
-                .unwrap_or_default()
-                .clamp(DVec3::splat(-10.), DVec3::splat(10.)),
-        );
+        self.spawn(kind, pos, velocity);
         let e = self.list.last_mut().unwrap();
         e.age = t.get_short("Age").unwrap_or_default().max(0) as u32;
         e.lifetime = t.get_int("Lifetime").unwrap_or(12000).max(0) as u32;
-        e.grounded = t.get_byte("OnGround") == Some(1);
-        e.state.yaw = save_state::rotation(t)[0];
-        e.original = t.as_compound().unwrap().clone();
+        e.restore(t);
         true
     }
     pub(crate) fn records(&self) -> BTreeMap<ChunkPos, Vec<Tag>> {
@@ -239,10 +381,59 @@ impl Entities {
             let chunk = crate::sim::column(e.state.position);
             map.entry(chunk).or_default().push(e.save());
         }
+        for e in &self.hostiles {
+            map.entry(crate::sim::column(e.state.position))
+                .or_default()
+                .push(e.save());
+        }
         map
     }
     pub(crate) fn retain_chunks(&mut self, mut keep: impl FnMut(ChunkPos) -> bool) {
+        self.hostiles
+            .retain(|e| keep(crate::sim::column(e.state.position)));
         self.list
             .retain(|e| keep(crate::sim::column(e.state.position)));
     }
+}
+
+/// Record passive residents as part of the population transaction. Preparing a
+/// chunk off-thread and reloading it later both take the same entity NBT path.
+pub(crate) fn populate_animals(c: &mut crate::ChunkData, seed: i64) {
+    use crate::ids::*;
+    let mut rng = JavaRandom::new(seed);
+    if rng.next_int_bounded(10) != 0 {
+        return;
+    }
+    let kind = [MobKind::Pig, MobKind::Sheep, MobKind::Cow, MobKind::Chicken]
+        [rng.next_int_bounded(4) as usize];
+    let mut herd = Entities::default();
+    let x0 = rng.next_int_bounded(16);
+    let z0 = rng.next_int_bounded(16);
+    for _ in 0..4 {
+        let x = (x0 + rng.next_int_bounded(5) - rng.next_int_bounded(5)).clamp(0, 15) as usize;
+        let z = (z0 + rng.next_int_bounded(5) - rng.next_int_bounded(5)).clamp(0, 15) as usize;
+        let y = c.height_at(x, z).max(0) as usize;
+        if !(1..255).contains(&y)
+            || !matches!(c.get_block(x, y - 1, z), GRASS | 201 | GRASS_SCORCHED)
+            || c.sections[y / 16]
+                .as_ref()
+                .is_some_and(|s| s.get_sky_light(x, y % 16, z) < 9)
+            || !matches!(
+                c.get_block(x, y, z),
+                AIR | TALLGRASS | TALLGRASS_FERN | 330..=335
+            )
+            || c.get_block(x, y + 1, z) != AIR
+        {
+            continue;
+        }
+        let p = DVec3::new(
+            f64::from(c.x_pos) * 16. + x as f64 + 0.5,
+            y as f64,
+            f64::from(c.z_pos) * 16. + z as f64 + 0.5,
+        );
+        if herd.render_states().all(|e| e.position != p) {
+            herd.spawn(EntityKind::Passive(kind), p, DVec3::ZERO);
+        }
+    }
+    c.entities.extend(herd.list.iter().map(|e| e.save()));
 }

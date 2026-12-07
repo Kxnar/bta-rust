@@ -582,3 +582,373 @@ fn registry_lighting_is_shared_by_loaded_and_prepared_chunks() {
         sim.world.chunk_data(next).unwrap().sections
     );
 }
+
+#[test]
+fn fall_damage_air_and_respawn() {
+    let mut sim = Sim::new(flat()).unwrap();
+    let spawn = sim.player.position;
+    // The landing tick uses distance accumulated on previous airborne ticks.
+    sim.player.position = DVec3::new(4.5, 7.1, 4.5);
+    sim.player.velocity.y = -0.2;
+    sim.player.fall_distance = 6.25;
+    sim.step(Default::default()).unwrap();
+    assert_eq!((sim.player.health, sim.player.fall_distance), (16, 0.));
+    sim.player.creative = true;
+    sim.player.fall_distance = 100.;
+    sim.step(Default::default()).unwrap();
+    assert_eq!((sim.player.health, sim.player.fall_distance), (16, 0.));
+
+    let mut player = Player::new(DVec3::new(4.5, 7., 4.5));
+    for y in 7..=9 {
+        sim.world.set_block(p(4, y, 4), FLUID_WATER_STILL, 0);
+    }
+    for _ in 0..300 {
+        player.tick(&sim.world, &Default::default());
+    }
+    assert_eq!((player.air_supply, player.health), (0, 20));
+    for _ in 0..20 {
+        player.tick(&sim.world, &Default::default());
+    }
+    assert_eq!((player.air_supply, player.health), (0, 18));
+    player.position.x += 2.;
+    player.tick(&sim.world, &Default::default());
+    assert_eq!(player.air_supply, 300);
+    sim.player = player;
+    sim.player.invulnerable_ticks = 0;
+    sim.player.damage(40);
+    assert!(sim.player.dead);
+    sim.step(InputFrame {
+        commands: vec![InputCommand::Respawn],
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(!sim.player.dead);
+    assert_eq!(sim.player.health, 20);
+    assert_eq!(sim.player.position, spawn);
+}
+
+#[test]
+fn food_heals_on_the_item_clock_and_cake_is_sliced() {
+    let mut s = Sim::new(flat()).unwrap();
+    s.player.position = DVec3::new(4.5, 7., 4.5);
+    s.player.health = 10;
+    s.inventory.slots[0] = Some(ItemStack::new(FOOD_APPLE, 2));
+    let use_item = InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    };
+    s.step(use_item.clone()).unwrap();
+    assert_eq!(s.player.remaining_healing(), 4);
+    assert_eq!(s.inventory.held().unwrap().count, 1);
+    for _ in 0..7 {
+        s.step(Default::default()).unwrap();
+    }
+    assert_eq!(s.player.health, 10);
+    s.step(Default::default()).unwrap();
+    assert_eq!(s.player.health, 11);
+    for _ in 0..24 {
+        s.step(Default::default()).unwrap();
+    }
+    assert_eq!((s.player.health, s.player.remaining_healing()), (14, 0));
+    s.inventory.slots[0] = Some(ItemStack::new(FOOD_COOKIE, 2));
+    s.step(use_item.clone()).unwrap();
+    assert_eq!(s.player.health, 15);
+    s.player.health = 20;
+    s.step(use_item.clone()).unwrap();
+    assert_eq!(s.inventory.held().unwrap().count, 1);
+    s.inventory.slots[0] = Some(ItemStack::new(FOOD_CAKE, 1));
+    let cake = p(4, 7, 6);
+    s.player.pitch = 35.;
+    s.step(use_item.clone()).unwrap();
+    assert_eq!(s.world.block(cake), CAKE);
+    assert!(s.inventory.held().is_none());
+    // As slices disappear the remaining cake occupies the east side.
+    s.player.position.x = 4.84;
+    for i in 1..=6 {
+        s.player.health = 10;
+        s.step(use_item.clone()).unwrap();
+        assert_eq!(s.player.health, 13);
+        if i < 6 {
+            assert_eq!(s.world.meta(cake), i);
+        } else {
+            assert_eq!(s.world.block(cake), AIR);
+        }
+    }
+}
+
+#[test]
+fn tools_mining_levels_and_drops() {
+    use crate::inventory::{harvest_drop, mining_progress};
+    let reg = inventory::fallback_registry();
+    let mut rng = bta_core::rng::JavaRandom::new(17);
+    let hand = None;
+    let wood = Some(ItemStack::new(TOOL_PICKAXE_WOOD, 1));
+    let iron = Some(ItemStack::new(TOOL_PICKAXE_IRON, 1));
+    let drop = |id, tool, r: &mut bta_core::rng::JavaRandom| harvest_drop(&reg, id, 0, tool, r);
+    assert!(mining_progress(STONE, 1.5, wood) > mining_progress(STONE, 1.5, hand) * 6.);
+    assert_eq!(drop(STONE, hand, &mut rng), None);
+    assert_eq!(
+        drop(STONE, wood, &mut rng),
+        Some(ItemStack::new(COBBLE_STONE, 1))
+    );
+    assert_eq!(drop(ORE_DIAMOND_STONE, wood, &mut rng), None);
+    assert_eq!(
+        drop(ORE_DIAMOND_STONE, iron, &mut rng),
+        Some(ItemStack::new(DIAMOND, 1))
+    );
+    assert_eq!(
+        drop(ORE_COAL_STONE, wood, &mut rng),
+        Some(ItemStack::new(COAL, 1))
+    );
+    assert_eq!(
+        drop(ORE_IRON_STONE, iron, &mut rng),
+        Some(ItemStack::new(ORE_RAW_IRON, 1))
+    );
+    assert_eq!(drop(GRASS, hand, &mut rng), Some(ItemStack::new(DIRT, 1)));
+    assert_eq!(drop(GLASS, iron, &mut rng), None);
+}
+
+#[test]
+fn aimed_placement_torches_slabs_and_doors() {
+    let mut s = Sim::new(flat()).unwrap();
+    s.player.position = DVec3::new(4.5, 7., 4.5);
+    s.player.creative = true;
+    let click = InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    };
+    s.world.set_block(p(4, 8, 7), STONE, 0);
+    s.select_creative(TORCH_COAL);
+    s.step(click.clone()).unwrap();
+    assert_eq!(
+        (s.world.block(p(4, 8, 6)), s.world.meta(p(4, 8, 6))),
+        (TORCH_COAL, 4)
+    );
+    s.player.pitch = 35.;
+    s.step(click.clone()).unwrap();
+    assert_eq!(
+        (s.world.block(p(4, 7, 6)), s.world.meta(p(4, 7, 6))),
+        (TORCH_COAL, 5)
+    );
+    s.world.set_block(p(4, 7, 6), AIR, 0);
+    s.select_creative(SLAB_COBBLE_STONE);
+    s.step(click.clone()).unwrap();
+    let slab = p(4, 7, 6);
+    assert_eq!(
+        (s.world.block(slab), s.world.meta(slab)),
+        (SLAB_COBBLE_STONE, 0)
+    );
+    s.player.pitch = 28.;
+    s.step(click.clone()).unwrap();
+    assert_eq!(s.world.meta(slab), 1);
+    let full = physics::bounds_at(&s.world, slab, SLAB_COBBLE_STONE, 1);
+    let upper = physics::bounds_at(&s.world, slab, SLAB_COBBLE_STONE, 2);
+    assert_eq!(
+        (full.min_y, full.max_y, upper.min_y, upper.max_y),
+        (7., 8., 7.5, 8.)
+    );
+    s.world.set_block(slab, AIR, 0);
+    s.world.set_block(slab.offset(Direction::Up), AIR, 0);
+    s.player.pitch = 35.;
+    s.inventory.slots[0] = Some(ItemStack::new(DOOR_OAK, 1));
+    s.step(click.clone()).unwrap();
+    assert_eq!(
+        (
+            s.world.block(slab),
+            s.world.block(slab.offset(Direction::Up))
+        ),
+        (DOOR_PLANKS_OAK_BOTTOM, DOOR_PLANKS_OAK_TOP)
+    );
+    s.player.position.x = 4.05;
+    s.step(click.clone()).unwrap();
+    assert_ne!(s.world.meta(slab) & 4, 0);
+    assert_eq!(s.interaction_sounds().len(), 1);
+    // The open door occupies the east side of the block.
+    s.player.position.x = 4.95;
+    s.step(click).unwrap();
+    assert_eq!(s.world.meta(slab) & 4, 0);
+}
+
+#[test]
+fn water_replenishes_a_supported_gap_and_pushes_downstream() {
+    let mut s = Sim::new(flat()).unwrap();
+    let gap = p(6, 7, 6);
+    for dir in [Direction::East, Direction::West] {
+        s.world.set_block(gap.offset(dir), FLUID_WATER_STILL, 0);
+    }
+    s.world.set_block(gap, FLUID_WATER_FLOWING, 1);
+    for _ in 0..8 {
+        s.step(Default::default()).unwrap();
+    }
+    assert_eq!(
+        (s.world.block(gap), s.world.meta(gap)),
+        (FLUID_WATER_STILL, 0)
+    );
+    assert!(s.world.water_current(gap.offset(Direction::South)).z > 0.);
+}
+
+#[test]
+fn clear_sky_fog_stars_glow_and_cloud_motion() {
+    let mut s = Sim::new(flat()).unwrap();
+    s.seasons.time = 6000;
+    let day = s.atmosphere(12);
+    assert_eq!(day.celestial_angle, 0.);
+    assert_eq!(day.sky_color, [123., 175., 255.].map(|v| v / 255.));
+    assert_eq!(day.fog_color, [0.59998333, 0.7561708, 1.]);
+    assert_eq!(day.star_brightness, 0.);
+    assert!(day.sunrise_sunset_color.is_none());
+    assert_eq!(day.cloud_height, 236.33);
+    s.step(Default::default()).unwrap();
+    assert_ne!(s.atmosphere(12).cloud_offset, day.cloud_offset);
+    s.seasons.time = 18000;
+    assert_eq!(s.atmosphere(12).star_brightness, 1.);
+    for a in [0.25, 0.75] {
+        let [r, g, b, alpha] = atmosphere::sunrise_sunset_color(a).unwrap();
+        assert!(r > g && g > b && alpha > 0.99);
+    }
+    assert_eq!(
+        atmosphere::fog_color(0., day.sky_color, 12, true),
+        [0.02, 0.02, 0.2]
+    );
+}
+
+#[test]
+fn equipment_and_eight_tick_swing() {
+    let mut s = Sim::new(flat()).unwrap();
+    s.step(InputFrame {
+        attack_held: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        (s.player.swing_progress, s.player.equip_progress),
+        (0., 0.4)
+    );
+    for i in 1..=8 {
+        s.step(Default::default()).unwrap();
+        assert_eq!(s.player.swing_progress, (i % 8) as f32 / 8.);
+        assert_eq!(s.player.prev_swing_progress, (i - 1) as f32 / 8.);
+    }
+    s.inventory.slots[0] = Some(ItemStack::new(FOOD_APPLE, 1));
+    s.step(Default::default()).unwrap();
+    assert_eq!(s.player.prev_equip_progress, 1.);
+    assert_eq!(s.player.equip_progress, 0.6);
+}
+
+#[test]
+fn native_armor_swap_absorption_and_save() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.inventory.slots[0] = Some(ItemStack::new(16435, 1)); // Iron chestplate.
+    sim.step(InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(sim.inventory.held().is_none());
+    assert_eq!(sim.player.armor_points, 4);
+    sim.player.damage(20);
+    assert!((3..=4).contains(&sim.player.health));
+    let before = sim.player.armor;
+    let blank = bta_core::nbt::NbtTag::Compound(Default::default());
+    let saved = save_state::write_player(&blank, &sim.player, &sim.inventory);
+    let mut restored = Player::new(DVec3::ZERO);
+    save_state::read_player(&saved, &mut restored, &mut Inventory::default());
+    assert_eq!(restored.armor, before);
+    assert_eq!(restored.armor_points, 4);
+    assert_eq!(restored.health, sim.player.health);
+}
+
+#[test]
+fn passive_population_and_hostile_pose_roundtrip() {
+    use bta_core::nbt::NbtTag as Tag;
+    let mut chunk = WorldGenerator::new(17, WorldType::Flat).generate(0, 0);
+    for seed in 0..128 {
+        entities::populate_animals(&mut chunk, seed);
+        if !chunk.entities.is_empty() {
+            break;
+        }
+    }
+    assert!((1..=4).contains(&chunk.entities.len()));
+    let mut world = flat();
+    let mut mobs = entities::Entities::default();
+    for tag in &chunk.entities {
+        assert!(mobs.load(tag));
+    }
+    let mut saved = chunk.entities[0].as_compound().unwrap().clone();
+    saved.insert("id".into(), Tag::String("minecraft:skeleton".into()));
+    saved.insert("HurtTime".into(), Tag::Short(5));
+    saved.insert(
+        "Motion".into(),
+        Tag::List {
+            elem_tag: 6,
+            items: [0.1, 0., 0.].map(Tag::Double).to_vec(),
+        },
+    );
+    assert!(mobs.load(&Tag::Compound(saved)));
+    world.ensure_chunk(ChunkPos { x: 1, z: 0 }).unwrap();
+    mobs.tick(
+        &world,
+        DVec3::new(8., 7., 8.),
+        &mut Inventory::default(),
+        &inventory::fallback_registry(),
+    );
+    let state = mobs.hostile_render_states().next().unwrap();
+    assert_eq!(state.kind, entities::HostileKind::Skeleton);
+    assert_eq!(state.hurt_ticks, 4);
+    assert!(state.limb_swing_amount > 0.);
+    assert_eq!(state.limb_swing, state.limb_swing_amount);
+    assert!(
+        mobs.records()
+            .values()
+            .flatten()
+            .any(|t| t.get_string("id") == Some("minecraft:skeleton")
+                && t.get_short("HurtTime") == Some(4))
+    );
+}
+
+#[test]
+fn lava_clock_and_water_prefers_the_nearest_drop() {
+    let mut sim = Sim::new(flat()).unwrap();
+    let spring = p(8, 7, 8);
+    sim.world.set_block(spring, FLUID_WATER_STILL, 0);
+    sim.world.set_block(p(8, 6, 9), AIR, 0);
+    for _ in 0..5 {
+        sim.step(Default::default()).unwrap();
+    }
+    assert_eq!(sim.world.block(p(8, 7, 9)), FLUID_WATER_FLOWING);
+    assert_eq!(sim.world.block(p(8, 7, 7)), AIR);
+    let lava = p(3, 7, 3);
+    sim.world.set_block(lava, FLUID_LAVA_STILL, 0);
+    for _ in 0..29 {
+        sim.step(Default::default()).unwrap();
+    }
+    assert_eq!(sim.world.block(lava.offset(Direction::North)), AIR);
+    sim.step(Default::default()).unwrap();
+    assert_eq!(sim.world.meta(lava.offset(Direction::North)), 2);
+    assert_eq!(
+        sim.world.block(lava.offset(Direction::North)),
+        FLUID_LAVA_FLOWING
+    );
+}
+
+#[test]
+fn population_is_independent_of_chunk_request_order() {
+    let g = WorldGenerator::new(12345, WorldType::OverworldDefault);
+    let mut left = g.generate(-1, 0);
+    let base = left.clone();
+    let mut right = g.generate(0, 0);
+    g.decorate(&mut left);
+    g.decorate(&mut right);
+    let another = WorldGenerator::new(12345, WorldType::OverworldDefault);
+    let mut again = another.generate(0, 0);
+    another.decorate(&mut again);
+    assert_eq!(again.sections, right.sections);
+    again = another.generate(-1, 0);
+    another.decorate(&mut again);
+    assert_eq!(again.sections, left.sections);
+    assert_eq!(again.entities, left.entities);
+    another.decorate(&mut again);
+    assert_eq!(again.sections, left.sections);
+    assert_ne!(base.sections, left.sections);
+    assert_eq!(another.generate(-1, 0).sections, base.sections);
+}

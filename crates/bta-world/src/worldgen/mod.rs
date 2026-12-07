@@ -49,6 +49,8 @@ pub struct WorldGenerator {
     pub seed: i64,
     pub world_type: WorldType,
     terrain: Option<Arc<overworld::Overworld>>,
+    base_cache: Arc<decorator::TerrainCache>,
+    tree_density: Arc<std::sync::OnceLock<decorator::Density>>,
     table: BlockTable,
 }
 impl WorldGenerator {
@@ -59,6 +61,8 @@ impl WorldGenerator {
         Self {
             seed,
             world_type,
+            base_cache: Default::default(),
+            tree_density: Default::default(),
             terrain: (world_type != WorldType::Flat)
                 .then(|| Arc::new(overworld::Overworld::new(seed))),
             table,
@@ -93,8 +97,9 @@ impl WorldGenerator {
             return;
         }
         if self.terrain.is_some() {
-            decorator::populate(c, self.seed, self.world_type.height());
+            decorator::populate_region(self, c, self.world_type.height());
             recalc_chunk_lighting(c, table);
+            crate::entities::populate_animals(c, feature_seed(self.seed, c.x_pos, c.z_pos));
         }
         c.terrain_populated = true;
     }

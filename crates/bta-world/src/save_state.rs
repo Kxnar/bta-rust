@@ -100,6 +100,14 @@ pub(crate) fn read_player(t: &Tag, player: &mut Player, inv: &mut Inventory) {
         .unwrap_or_default()
         .clamp(DVec3::splat(-10.), DVec3::splat(10.));
     [player.yaw, player.pitch] = rotation(t);
+    player.health = i32::from(t.get_short("Health").unwrap_or(20)).clamp(0, 20);
+    player.dead = player.health == 0;
+    player.air_supply = i32::from(t.get_short("Air").unwrap_or(300)).clamp(-19, 300);
+    if let Some(Tag::Float(v)) = t.get("FallDistance")
+        && v.is_finite()
+    {
+        player.fall_distance = f64::from(v.max(0.));
+    }
     player.grounded = t.get_byte("OnGround") == Some(1);
     player.crouched = t.get_byte("Sneaking") == Some(1);
     player.creative = t.get_string("Gamemode") == Some("minecraft:gamemode/creative");
@@ -111,8 +119,11 @@ pub(crate) fn read_player(t: &Tag, player: &mut Player, inv: &mut Inventory) {
             && (0..36).contains(&i)
         {
             inv.slots[(i as i32 - offset).rem_euclid(36) as usize] = stack(item);
+        } else if let Some(slot @ 100..=103) = item.get_byte("Slot") {
+            player.armor[(slot - 100) as usize] = stack(item);
         }
     }
+    player.refresh_armor();
 }
 fn hotbar_offset(t: &Tag) -> i32 {
     t.get_int("HotbarOffset").unwrap_or(0).clamp(0, 27) / 9 * 9
@@ -131,7 +142,7 @@ pub(crate) fn write_player(old: &Tag, p: &Player, inv: &Inventory) -> Tag {
     let previous = old.get_list("Inventory").unwrap_or_default();
     let mut items: Vec<_> = previous
         .iter()
-        .filter(|t| !matches!(t.get_byte("Slot"), Some(0..36)))
+        .filter(|t| !matches!(t.get_byte("Slot"), Some(0..36 | 100..=103)))
         .cloned()
         .collect();
     for (i, s) in inv.slots.iter().enumerate() {
@@ -143,6 +154,18 @@ pub(crate) fn write_player(old: &Tag, p: &Player, inv: &Inventory) -> Tag {
         );
         v.insert("Slot".into(), Tag::Byte(slot));
         items.push(Tag::Compound(v));
+    }
+    for (i, stack) in p.armor.iter().enumerate() {
+        if let Some(stack) = stack {
+            let slot = 100 + i as i8;
+            let old = previous.iter().find(|t| {
+                t.get_byte("Slot") == Some(slot) && t.get_short("id") == Some(stack.id as i16)
+            });
+            let mut fields = old.and_then(Tag::as_compound).cloned().unwrap_or_default();
+            fields.extend(write_stack(*stack, None));
+            fields.insert("Slot".into(), Tag::Byte(slot));
+            items.push(Tag::Compound(fields));
+        }
     }
     for (k, t) in [
         (
@@ -166,8 +189,9 @@ pub(crate) fn write_player(old: &Tag, p: &Player, inv: &Inventory) -> Tag {
     ] {
         fields.insert(k.into(), t);
     }
-    fields.entry("Health".into()).or_insert(Tag::Short(20));
-    fields.entry("Air".into()).or_insert(Tag::Short(300));
+    fields.insert("Health".into(), Tag::Short(p.health as i16));
+    fields.insert("FallDistance".into(), Tag::Float(p.fall_distance as f32));
+    fields.insert("Air".into(), Tag::Short(p.air_supply as i16));
     fields.entry("Format".into()).or_insert(Tag::Int(1));
     Tag::Compound(fields)
 }

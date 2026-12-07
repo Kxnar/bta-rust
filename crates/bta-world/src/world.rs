@@ -411,6 +411,25 @@ impl World {
             direct: vec![[0; 256]; 256],
             revision: [0; 16],
         };
+        for (section_y, section) in loaded.sections.iter().enumerate() {
+            let Some(section) = section else {
+                continue;
+            };
+            for (i, &block) in section.blocks.iter().enumerate() {
+                let id = block & 0x3fff;
+                if matches!(
+                    id,
+                    crate::ids::FLUID_WATER_FLOWING | crate::ids::FLUID_LAVA_FLOWING
+                ) || (crate::block_props::is_button(id) && section.data[i] & 8 != 0)
+                {
+                    self.changed.insert(BlockPos {
+                        x: p.x * 16 + (i & 15) as i32,
+                        y: (section_y * 16 + i / 256) as i32,
+                        z: p.z * 16 + ((i / 16) & 15) as i32,
+                    });
+                }
+            }
+        }
         loaded.rebuild_direct(&self.blocks);
         self.chunks.insert(p, loaded);
         for dz in -1..=1 {
@@ -504,6 +523,42 @@ impl World {
         let (x, y, z) = coords(p);
         self.section(p.section()).map_or(0, |s| s.get_meta(x, y, z))
     }
+    pub(crate) fn water_current(&self, p: BlockPos) -> glam::DVec3 {
+        use crate::ids::*;
+        let depth = |q| match self.block(q) {
+            FLUID_WATER_STILL | FLUID_WATER_FLOWING => Some(match self.meta(q) & 15 {
+                n @ 0..=7 => i32::from(n),
+                _ => 0,
+            }),
+            _ => None,
+        };
+        let Some(center) = depth(p) else {
+            return glam::DVec3::ZERO;
+        };
+        let mut flow = glam::DVec3::ZERO;
+        for dir in crate::Direction::HORIZONTAL {
+            let q = p.offset(dir);
+            let neighbor = depth(q).or_else(|| {
+                if self.blocks.is_solid(self.block(q)) {
+                    None
+                } else {
+                    depth(q.offset(crate::Direction::Down)).map(|v| v + 8)
+                }
+            });
+            if let Some(n) = neighbor {
+                flow += glam::DVec3::new((q.x - p.x).into(), 0., (q.z - p.z).into())
+                    * f64::from(n - center);
+            }
+        }
+        if self.meta(p) & 8 != 0
+            && crate::Direction::HORIZONTAL
+                .iter()
+                .any(|&d| self.blocks.is_solid(self.block(p.offset(d))))
+        {
+            flow = flow.normalize_or_zero() - glam::DVec3::Y * 6.;
+        }
+        flow.normalize_or_zero() * 0.014
+    }
     pub fn packed_light(&self, p: BlockPos) -> u8 {
         if p.y >= 256 {
             return 0xf0;
@@ -515,6 +570,13 @@ impl World {
             let (x, _, z) = coords(p);
             c.packed_light(x, p.y as usize, z)
         })
+    }
+    pub fn temperature_at(&self, x: i32, z: i32) -> Option<f64> {
+        let c = self.chunks.get(&ChunkPos {
+            x: x >> 4,
+            z: z >> 4,
+        })?;
+        Some(c.temperature[((x & 15) * 16 + (z & 15)) as usize])
     }
     pub fn height(&self, x: i32, z: i32) -> Option<i32> {
         let p = BlockPos { x, y: 0, z };
