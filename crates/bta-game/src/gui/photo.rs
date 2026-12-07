@@ -30,6 +30,8 @@ pub struct PhotoState {
     pub zoom: f32,
     /// Pan offset in blocks (screen right, screen up).
     pub pan: [f32; 2],
+    /// The first free click hides the "Click and drag" hint.
+    pub hint_hidden: bool,
     drag: Option<([f32; 2], bool)>,
 }
 
@@ -46,13 +48,26 @@ impl Default for PhotoState {
             show_player: true,
             zoom: 1.0,
             pan: [0.0, 0.0],
+            hint_hidden: false,
             drag: None,
         }
     }
 }
 
-/// Blocks of half screen height at `iZoom = 0` (tuned on `photo_mode_flat`).
-pub const BASE_HALF_HEIGHT: f32 = 380.0;
+/// `PhotoModeRenderer` shader order (`/shaders/photo/<id>/`, index 0 = none).
+pub const SHADERS: [&str; 11] = [
+    "NONE",
+    "BLUR",
+    "SILHOUETTE",
+    "VIGNETTE",
+    "TILTSHIFT",
+    "OUTLINE",
+    "OUTLINE2",
+    "EERIE",
+    "SEPIA",
+    "INVERTED",
+    "DISTANTBLUR",
+];
 
 impl PhotoState {
     /// World yaw in degrees (`45 + 45 * iRotation`).
@@ -70,11 +85,43 @@ impl PhotoState {
         2f32.powf(16.0 * self.fog.clamp(0.0, 1.0) - 8.0)
     }
 
-    /// The orthographic projection for the renderer.
-    pub fn ortho(&self) -> OrthoCamera {
+    /// The orthographic projection for a framebuffer `viewport_h` physical pixels
+    /// tall: `ortho(0, W / d, 0, H / d)` with `d = 2^zoom`, i.e. a half height of
+    /// `H / (2 d)` blocks (180 at 720 px and the default zoom 1).
+    pub fn ortho(&self, viewport_h: f32) -> OrthoCamera {
         OrthoCamera {
-            half_height: BASE_HALF_HEIGHT / 2f32.powf(self.zoom),
+            half_height: viewport_h / (2.0 * 2f32.powf(self.zoom)),
             fog_multiplier: self.fog_multiplier(),
+        }
+    }
+
+    /// `Center Camera` is disabled while the pan is already zero.
+    pub fn center_enabled(&self) -> bool {
+        self.pan != [0.0, 0.0]
+    }
+
+    /// `Intensity` is disabled for shader 0 (`NONE`).
+    pub fn intensity_enabled(&self) -> bool {
+        self.shader != 0
+    }
+
+    /// The `Shader` button: advance modulo 11, Ctrl+click resets to `NONE`.
+    pub fn cycle_shader(&mut self, ctrl: bool) {
+        self.shader = if ctrl {
+            0
+        } else {
+            (self.shader + 1) % SHADERS.len() as u8
+        };
+    }
+
+    pub fn shader_name(&self) -> &'static str {
+        SHADERS[usize::from(self.shader) % SHADERS.len()]
+    }
+
+    /// A wheel read: `±0.25` to the zoom exponent by sign.
+    pub fn wheel(&mut self, scroll: f32) {
+        if scroll != 0.0 {
+            self.zoom = (self.zoom + 0.25 * scroll.signum()).clamp(-4.0, 6.0);
         }
     }
 
@@ -85,7 +132,6 @@ impl PhotoState {
 }
 
 const SEASONS: [&str; 5] = ["DEFAULT", "SPRING", "SUMMER", "FALL", "WINTER"];
-const SHADERS: [&str; 3] = ["NONE", "SEPIA", "GRAYSCALE"];
 
 impl GuiState {
     pub fn open_photo_mode(&mut self) {
@@ -113,8 +159,7 @@ impl GuiState {
         }
         let x = lw - COL_W;
         let row = |i: usize| [x, COL_PITCH * i as f32, COL_W, 20.0];
-        let centered = p.pan == [0.0, 0.0];
-        if ui.button(row(0), "Center Camera", !centered) {
+        if ui.button(row(0), "Center Camera", p.center_enabled()) {
             p.pan = [0.0, 0.0];
         }
         let show = if p.show_player { "ON" } else { "OFF" };
@@ -151,15 +196,11 @@ impl GuiState {
         ) {
             p.season = (p.season + 1) % 5;
         }
-        if ui.button(
-            row(6),
-            &format!("Shader: {}", SHADERS[usize::from(p.shader) % 3]),
-            true,
-        ) {
-            p.shader = (p.shader + 1) % 3;
+        if ui.button(row(6), &format!("Shader: {}", p.shader_name()), true) {
+            p.cycle_shader(ui.input.ctrl);
         }
         let intensity = format!("Intensity: {}%", (p.intensity * 100.0).round() as i32);
-        if p.shader == 0 {
+        if !p.intensity_enabled() {
             // Disabled slider: the dark body with the handle at the value.
             let r = row(7);
             ui.nine(
@@ -185,7 +226,9 @@ impl GuiState {
             p.intensity = v;
         }
 
-        ui.centered(cx, lh - 36.0, "Click and drag to move and rotate.", WHITE);
+        if !p.hint_hidden {
+            ui.centered(cx, lh - 36.0, "Click and drag to move and rotate.", WHITE);
+        }
         let by = lh - 20.0;
         if ui.button([cx - 81.0, by, 20.0, 20.0], "<", true) {
             p.rotation = (p.rotation - 1.0).trunc();
@@ -207,6 +250,7 @@ impl GuiState {
         let controls = ui.consumed || ui.dragging();
         if !controls && (ui.input.pressed || ui.input.right_pressed) {
             p.drag = Some((ui.mouse, ui.input.right_pressed));
+            p.hint_hidden = true;
         }
         if !(ui.input.down || ui.input.right_down) {
             p.drag = None;
@@ -222,8 +266,8 @@ impl GuiState {
             }
             p.drag = Some((ui.mouse, right));
         }
-        if ui.input.scroll != 0.0 && !controls {
-            p.zoom = (p.zoom + 0.25 * ui.input.scroll.signum()).clamp(-4.0, 6.0);
+        if !controls {
+            p.wheel(ui.input.scroll);
         }
     }
 }
@@ -239,8 +283,9 @@ mod tests {
         assert_eq!(p.pitch(), 30.0);
         assert!((p.fog_multiplier() - 1.0).abs() < 1e-6);
         assert_eq!(p.time_override(), None);
-        let o = p.ortho();
-        assert!((o.half_height - BASE_HALF_HEIGHT / 2.0).abs() < 1e-3);
+        let o = p.ortho(720.0);
+        assert!((o.half_height - 180.0).abs() < 1e-4);
+        assert!((p.ortho(1080.0).half_height - 270.0).abs() < 1e-4);
         let p = PhotoState {
             rotation: 2.0,
             time: 0.5,
@@ -248,5 +293,39 @@ mod tests {
         };
         assert_eq!(p.yaw(), 135.0);
         assert_eq!(p.time_override(), Some(12000));
+    }
+
+    #[test]
+    fn eleven_shaders_wheel_zoom_and_disabled_controls() {
+        let mut p = PhotoState::default();
+        assert_eq!(SHADERS.len(), 11);
+        assert!(!p.center_enabled(), "Center Camera is disabled at zero pan");
+        assert!(!p.intensity_enabled(), "Intensity is disabled for NONE");
+        let mut seen = vec![p.shader_name()];
+        for _ in 0..10 {
+            p.cycle_shader(false);
+            seen.push(p.shader_name());
+        }
+        assert_eq!(seen, SHADERS);
+        assert!(p.intensity_enabled());
+        p.cycle_shader(false);
+        assert_eq!(p.shader_name(), "NONE");
+        p.cycle_shader(false);
+        p.cycle_shader(false);
+        p.cycle_shader(true);
+        assert_eq!(p.shader, 0, "Ctrl+click resets");
+        // Wheel: ±0.25 per read; zoom 2 halves the ortho span.
+        p.wheel(1.0);
+        p.wheel(3.0);
+        p.wheel(0.0);
+        assert_eq!(p.zoom, 1.5);
+        p.wheel(-1.0);
+        p.wheel(1.0);
+        p.wheel(1.0);
+        p.wheel(1.0);
+        assert_eq!(p.zoom, 2.0);
+        assert!((p.ortho(720.0).half_height - 90.0).abs() < 1e-4);
+        p.pan = [3.0, 0.0];
+        assert!(p.center_enabled());
     }
 }

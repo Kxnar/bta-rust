@@ -49,8 +49,6 @@ const MAX_TICKS_PER_FRAME: u32 = 5;
 /// holds (with the wheel) adjust the flight speed instead.
 const FLY_TAP: Duration = Duration::from_millis(400);
 const USE_REPEAT_TICKS: u32 = 4;
-/// `KEY_ZOOM` FOV factor (BTA zooms the world and hand projections to a quarter).
-const ZOOM_FOV_SCALE: f32 = 0.25;
 
 /// What the window shows first.
 pub enum StartMode {
@@ -139,6 +137,8 @@ struct LiveApp {
     lmb: bool,
     rmb: bool,
     grabbed: bool,
+    /// `KEY_ZOOM` state (hold C).
+    zoom: crate::zoom::Zoom,
     focused: bool,
     fullscreen: bool,
     screenshot: bool,
@@ -202,6 +202,7 @@ impl LiveApp {
             lmb: false,
             rmb: false,
             grabbed: false,
+            zoom: Default::default(),
             focused: true,
             fullscreen: false,
             screenshot: false,
@@ -586,7 +587,7 @@ impl LiveApp {
             // `KEY_IMMERSIVE_MODE`: off, hide the HUD, hide the HUD and the hand.
             "hide_hud" if self.session.is_some() => {
                 let c = &mut self.launcher.config;
-                c.immersive_mode = (c.immersive_mode + 1) % 3;
+                c.immersive_mode = next_immersive_mode(c.immersive_mode);
                 self.gui.hud_hidden = false;
             }
             "photo_mode" if in_game => self.gui.open_photo_mode(),
@@ -863,8 +864,15 @@ impl LiveApp {
         }
         // Using a workbench/chest/furnace/machine opens its container screen.
         let opened = s.sim.screen.map(|sc| menu_for(&s.sim, sc));
+        let picker = self
+            .session
+            .as_mut()
+            .is_some_and(|s| s.sim.take_painting_picker_request());
         if self.gui.in_game() {
-            if let Some(kind) = opened {
+            if picker && let Some(s) = &self.session {
+                let art = usize::from(s.sim.selected_painting_art);
+                self.gui.open_painting_picker(art);
+            } else if let Some(kind) = opened {
                 self.open_menu(kind);
             } else if let Some(pos) = edit_sign {
                 let lines = self
@@ -1051,6 +1059,11 @@ impl LiveApp {
                     }
                 }
                 Action::PhotoScreenshot => self.screenshot = true,
+                Action::SetPaintingArt(i) => {
+                    if let Some(s) = &mut self.session {
+                        s.sim.set_painting_art(i);
+                    }
+                }
             }
         }
         Ok(())
@@ -1207,7 +1220,9 @@ impl LiveApp {
             alpha = (s.acc / TICK).clamp(0.0, 1.0);
         }
 
-        let zoom = self.gui.in_game() && self.held("zoom");
+        let zoom_held = self.gui.in_game() && self.session.is_some() && self.held("zoom");
+        self.zoom.set_active(zoom_held);
+        let zoom = self.zoom;
         let Some(renderer) = &mut self.renderer else {
             return Ok(());
         };
@@ -1227,10 +1242,13 @@ impl LiveApp {
                 self.gui.top(),
                 Some(Screen::Title | Screen::Loading(_) | Screen::Worlds | Screen::Create)
             );
-        let mut show_hand =
-            self.gui.shows_hand() && !self.gui.hud_hidden && immersive < 2 && !photo;
-        // `KEY_ZOOM`: the world FOV and the hand projection shrink together.
-        let fov = if zoom { fov * ZOOM_FOV_SCALE } else { fov };
+        // `KEY_ZOOM`: `getZoomedFOV` for the world; the held item is not drawn.
+        let mut show_hand = self.gui.shows_hand()
+            && !self.gui.hud_hidden
+            && immersive < 2
+            && !photo
+            && zoom.shows_hand();
+        let fov = zoom.fov(fov, 1.0);
         let open_chest = match (self.gui.top(), self.gui.menu.kind) {
             (Some(Screen::Inventory), MenuKind::Chest(p, _)) => Some(p),
             _ => None,
@@ -1256,11 +1274,7 @@ impl LiveApp {
                 s.commands
                     .push(InputCommand::SetFlightSmoothness(cfg.flight_smoothness));
             }
-            if s.sim.player.sleeping && self.gui.in_game() {
-                self.gui.push(Screen::Sleep);
-            } else if !s.sim.player.sleeping && self.gui.top() == Some(&Screen::Sleep) {
-                self.gui.pop();
-            }
+            self.gui.sync_sleep(s.sim.player.sleeping);
             renderer.set_season(s.sim.seasons);
             let view = app::View {
                 eye,
@@ -1299,15 +1313,12 @@ impl LiveApp {
             e.tile_entities = tiles::render(&s.sim, alpha as f32, open_chest);
             let cfg = &self.launcher.config;
             app::apply_display_settings(&mut e, cfg.brightness, cfg.gamma, cfg.colorblind);
-            if zoom {
-                e.hand_fov_scale = ZOOM_FOV_SCALE;
-            }
             e.easy_bridge_outline = cfg
                 .easy_bridge_outline
                 .then(|| s.sim.easy_bridge_target().map(|(p, _)| p))
                 .flatten();
             if photo {
-                e.photo_ortho = Some(self.gui.photo.ortho());
+                e.photo_ortho = Some(self.gui.photo.ortho(h as f32));
                 if self.gui.photo.show_player {
                     e.third_person_player = e.preview_player.clone();
                 }
@@ -1489,7 +1500,10 @@ fn menu_for(sim: &bta_world::Sim, sc: bta_world::sim::Screen) -> MenuKind {
         }
         S::Chest(p) => MenuKind::Chest(p, double_chest(sim, p)),
         S::Furnace(p) => MenuKind::Furnace(p),
-        S::Inventory => MenuKind::Player,
+        S::Inventory => match sim.open_cart() {
+            Some(id) => MenuKind::Cart(id),
+            None => MenuKind::Player,
+        },
     }
 }
 
@@ -1670,13 +1684,15 @@ impl ApplicationHandler for LiveApp {
                 };
                 self.input.scroll += y;
                 let ctrl = self.held("fly");
-                if self.gui.in_game()
+                if self.gui.in_game() && y != 0.0 && self.zoom.wheel(y) {
+                    // Hold-C zoom consumes the wheel.
+                } else if self.gui.in_game()
                     && y != 0.0
                     && let Some(s) = &mut self.session
                 {
                     if ctrl && s.sim.player.creative {
                         // Ctrl + wheel: flight speed in 0.05 steps (0..5).
-                        let v = (s.sim.player.flight_speed + 0.05 * y.signum()).clamp(0.0, 5.0);
+                        let v = wheel_flight_speed(s.sim.player.flight_speed, y);
                         s.commands.push(InputCommand::SetFlightSpeed(v));
                         if let Some((_, wheeled)) = &mut s.fly_press {
                             *wheeled = true;
@@ -1705,7 +1721,7 @@ impl ApplicationHandler for LiveApp {
             && self.grabbed
             && let Some(s) = &mut self.session
         {
-            let sens = self.launcher.config.mouse_sensitivity;
+            let sens = self.launcher.config.mouse_sensitivity * self.zoom.sensitivity();
             s.yaw = (s.yaw + delta.0 as f32 * sens).rem_euclid(360.0);
             s.pitch = (s.pitch + delta.1 as f32 * sens).clamp(-90.0, 90.0);
         }
@@ -1747,6 +1763,19 @@ fn open_external(target: &std::ffi::OsStr) {
     }
 }
 
+/// `KEY_IMMERSIVE_MODE` (`F1`): off -> hide the HUD -> hide the HUD and hand -> off.
+pub fn next_immersive_mode(mode: u8) -> u8 {
+    (mode + 1) % 3
+}
+
+/// Ctrl + wheel while creative-flying: the flight speed in `0.05` steps, `0..=5`.
+pub fn wheel_flight_speed(speed: f32, scroll: f32) -> f32 {
+    if scroll == 0.0 {
+        return speed;
+    }
+    (speed + 0.05 * scroll.signum()).clamp(0.0, 5.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1754,6 +1783,36 @@ mod tests {
     #[test]
     fn screenshots_go_to_data_dir() {
         assert!(screenshot_dir().ends_with("bta-rust/screenshots"));
+    }
+
+    #[test]
+    fn f1_cycles_immersive_mode_and_hides_the_hud() {
+        assert_eq!(next_immersive_mode(0), 1);
+        assert_eq!(next_immersive_mode(1), 2);
+        assert_eq!(next_immersive_mode(2), 0);
+        // Default bind and the HUD rule (`immersive == 0` draws the HUD).
+        let c = crate::config::GameConfig::default();
+        assert_eq!(c.key_for("hide_hud"), "F1");
+        assert_eq!(c.immersive_mode, 0);
+    }
+
+    #[test]
+    fn ctrl_wheel_steps_flight_speed_by_0_05_within_0_to_5() {
+        assert!((wheel_flight_speed(1.0, 1.0) - 1.05).abs() < 1e-6);
+        assert!(
+            (wheel_flight_speed(1.0, -3.0) - 0.95).abs() < 1e-6,
+            "one step per read"
+        );
+        assert_eq!(wheel_flight_speed(1.0, 0.0), 1.0);
+        assert_eq!(wheel_flight_speed(0.02, -1.0), 0.0);
+        assert_eq!(wheel_flight_speed(4.99, 1.0), 5.0);
+        let mut v = 0.0;
+        for _ in 0..200 {
+            v = wheel_flight_speed(v, 1.0);
+        }
+        assert_eq!(v, 5.0);
+        // A Ctrl press that wheeled never toggles flight on release.
+        assert!(!is_fly_tap(Duration::from_millis(50), true));
     }
 
     #[test]

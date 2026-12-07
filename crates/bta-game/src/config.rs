@@ -253,7 +253,8 @@ impl GameConfig {
         if !self.fov.is_finite() {
             self.fov = 70.0;
         }
-        self.fov = self.fov.clamp(30.0, 110.0);
+        // BTA's FOV slider spans `int(cameraFov * 100 + 30)` = 30..=130 degrees.
+        self.fov = self.fov.clamp(30.0, 130.0);
         for v in [&mut self.master_volume, &mut self.mouse_sensitivity] {
             if !v.is_finite() {
                 *v = 0.0;
@@ -765,6 +766,16 @@ pub(crate) mod tests {
         assert_eq!(defaults, GameConfig::default());
         assert_eq!(defaults.render_distance, 12);
         assert_eq!(defaults.fov, 70.0);
+        let wide = GameConfig {
+            fov: 125.0,
+            ..GameConfig::default()
+        };
+        assert_eq!(wide.sanitized().fov, 125.0);
+        let wider = GameConfig {
+            fov: 170.0,
+            ..GameConfig::default()
+        };
+        assert_eq!(wider.sanitized().fov, 130.0);
         assert!(!defaults.vsync && defaults.smooth_lighting && defaults.greedy_meshing);
         assert!(defaults.gpu_culling && !defaults.colorized_lightmap);
         assert_eq!(defaults.master_volume, 0.8);

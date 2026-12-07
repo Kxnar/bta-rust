@@ -90,6 +90,10 @@ impl Sim {
                     }
                     t.burn_ticks > 0
                 }
+                Container::Basket { .. } => {
+                    self.basket_tick(p);
+                    continue;
+                }
                 Container::MobSpawner { entity_id, delay } => {
                     self.spawner_tick(p, entity_id, delay);
                     if old != machine {
@@ -174,11 +178,71 @@ impl Sim {
         self.cart_screen
             .filter(|_| self.screen == Some(Screen::Inventory))
     }
+    /// Spawn an empty storage minecart (`EntityMinecart` type 1) at `pos`.
+    pub fn spawn_storage_minecart(&mut self, pos: DVec3) -> u64 {
+        let id = self.entities.spawn_extended(
+            crate::entities::WorldEntityKind::Minecart,
+            pos,
+            DVec3::ZERO,
+        );
+        if let Some(d) = self.entities.data_mut(id) {
+            d.insert("Type".into(), bta_core::nbt::NbtTag::Int(1));
+        }
+        id
+    }
     pub fn cart_slots(&self, id: u64) -> Option<[Option<ItemStack>; 27]> {
         let data = self.entities.cart_data(id)?;
         Some(containers::decode_slots(&bta_core::nbt::NbtTag::Compound(
             data.clone(),
         )))
+    }
+    /// Overwrite all 27 slots of a storage minecart (`ScreenContainer` clicks).
+    pub fn set_cart_slots(&mut self, id: u64, slots: [Option<ItemStack>; 27]) -> bool {
+        let Some(data) = self.entities.cart_data(id) else {
+            return false;
+        };
+        let old = bta_core::nbt::NbtTag::Compound(data.clone());
+        let encoded = Container::Chest(slots).encode(BlockPos { x: 0, y: 0, z: 0 }, Some(&old));
+        match encoded.get("Items") {
+            Some(items) => self.entities.set_cart_items(id, items.clone()),
+            None => false,
+        }
+    }
+    /// Sneaking with an empty hand on a storage minecart takes its chest: the cart
+    /// becomes a plain minecart, the chest goes to the inventory and the contents
+    /// follow it (whatever does not fit is dropped at the cart).
+    pub(super) fn pickup_cart_chest(&mut self, id: u64) -> bool {
+        let Some(slots) = self.cart_slots(id) else {
+            return false;
+        };
+        let at = self
+            .entities
+            .entity_position(id)
+            .unwrap_or(self.player.position)
+            + DVec3::Y * 0.5;
+        if let Some(data) = self.entities.data_mut(id) {
+            data.insert("Type".into(), bta_core::nbt::NbtTag::Int(0));
+            data.remove("Items");
+        }
+        if self.cart_screen == Some(id) {
+            self.cart_screen = None;
+            self.screen = None;
+        }
+        let chest = ItemStack::new(CART_CHEST, 1);
+        for stack in std::iter::once(chest).chain(slots.into_iter().flatten()) {
+            let left = self.inventory.insert(stack, &self.registry);
+            if left > 0 {
+                self.drop_stack(
+                    ItemStack {
+                        count: left,
+                        ..stack
+                    },
+                    at,
+                    DVec3::Y * 0.1,
+                );
+            }
+        }
+        true
     }
     pub fn click_cart_slot(&mut self, id: u64, slot: u8, player_slot: Option<u8>) -> bool {
         let Some(mut slots) = self.cart_slots(id) else {
@@ -198,11 +262,13 @@ impl Sim {
     }
 }
 
+/// `minecraft:block/chest_planks_oak`, the chest a storage minecart carries.
+const CART_CHEST: u16 = 682;
 pub type FlagCanvas = ([u8; 384], [Option<ItemStack>; 3]);
 pub type BasketItems = std::collections::BTreeMap<(u16, i16), u32>;
 impl Sim {
     pub fn flag(&self, p: BlockPos) -> Option<FlagCanvas> {
-        if let Container::Flag { pixels, colors } = self.world.container(p)? {
+        if let Container::Flag { pixels, colors, .. } = self.world.container(p)? {
             Some((pixels, colors))
         } else {
             None
@@ -214,10 +280,41 @@ impl Sim {
         pixels: [u8; 384],
         colors: [Option<ItemStack>; 3],
     ) -> bool {
+        let flipped = self.flag_flipped(p).unwrap_or(true);
         pixels.iter().all(|&v| v < 4)
-            && self
-                .world
-                .set_container(p, Container::Flag { pixels, colors })
+            && self.world.set_container(
+                p,
+                Container::Flag {
+                    pixels,
+                    colors,
+                    flipped,
+                },
+            )
+    }
+    /// `TileEntityFlag.flipped`.
+    pub fn flag_flipped(&self, p: BlockPos) -> Option<bool> {
+        match self.world.container(p)? {
+            Container::Flag { flipped, .. } => Some(flipped),
+            _ => None,
+        }
+    }
+    /// Toggle `TileEntityFlag.flipped` (`ScreenFlagEditor` flip button).
+    pub fn toggle_flag_flip(&mut self, p: BlockPos) -> bool {
+        match self.world.container(p) {
+            Some(Container::Flag {
+                pixels,
+                colors,
+                flipped,
+            }) => self.world.set_container(
+                p,
+                Container::Flag {
+                    pixels,
+                    colors,
+                    flipped: !flipped,
+                },
+            ),
+            _ => false,
+        }
     }
     pub fn basket(&self, p: BlockPos) -> Option<BasketItems> {
         if let Container::Basket { items } = self.world.container(p)? {
@@ -233,6 +330,107 @@ impl Sim {
                 u64::from(n) * u64::from(64 / inventory::maximum(&self.registry, id).clamp(1, 64))
             })
             .sum()
+    }
+    /// Units a basket's contents occupy (`64 / maxStack` per item, out of 1728).
+    pub fn basket_used_units(&self, items: &BasketItems) -> u64 {
+        self.basket_units(items)
+    }
+    /// `BlockLogicBasket.onInteracted`: move everything into the player inventory,
+    /// keeping leftovers. True if the basket had contents (even if none fit).
+    pub fn withdraw_basket(&mut self, p: BlockPos) -> bool {
+        let Some(items) = self.basket(p) else {
+            return false;
+        };
+        if items.is_empty() {
+            return false;
+        }
+        let mut left = BasketItems::new();
+        for (&(id, meta), &count) in &items {
+            let limit = u32::from(inventory::maximum(&self.registry, id).max(1));
+            let mut remaining = count;
+            while remaining > 0 {
+                let n = remaining.min(limit) as u16;
+                let rest = self
+                    .inventory
+                    .insert(ItemStack { id, meta, count: n }, &self.registry);
+                remaining -= u32::from(n - rest);
+                if rest > 0 {
+                    break;
+                }
+            }
+            if remaining > 0 {
+                left.insert((id, meta), remaining);
+            }
+        }
+        self.set_basket(p, left);
+        true
+    }
+    /// `TileEntityBasket.dropContents`: split by max stack size, spawn at random
+    /// offsets inside the tile and clear the basket.
+    pub fn basket_drop_contents(&mut self, p: BlockPos) -> bool {
+        let Some(items) = self.basket(p) else {
+            return false;
+        };
+        for (&(id, meta), &count) in &items {
+            let limit = u32::from(inventory::maximum(&self.registry, id).max(1));
+            let mut remaining = count;
+            while remaining > 0 {
+                let n = remaining.min(limit);
+                remaining -= n;
+                let r = &mut self.drop_rng;
+                let pos = DVec3::new(
+                    f64::from(p.x) + 0.1 + 0.8 * f64::from(r.next_float()),
+                    f64::from(p.y) + 0.1 + 0.8 * f64::from(r.next_float()),
+                    f64::from(p.z) + 0.1 + 0.8 * f64::from(r.next_float()),
+                );
+                let vel = DVec3::new(
+                    r.next_gaussian() * 0.05,
+                    r.next_gaussian() * 0.05 + 0.25,
+                    r.next_gaussian() * 0.05,
+                );
+                self.drop_stack(
+                    ItemStack {
+                        id,
+                        meta,
+                        count: n as u16,
+                    },
+                    pos,
+                    vel,
+                );
+            }
+        }
+        self.set_basket(p, BasketItems::new())
+    }
+    /// `TileEntityBasket.tick`: absorb dropped items in `[p, p + (1, 2, 1)]` up to
+    /// 1728 units.
+    pub(super) fn basket_tick(&mut self, p: BlockPos) {
+        let Some(mut items) = self.basket(p) else {
+            return;
+        };
+        let mut used = self.basket_units(&items);
+        let area = Aabb {
+            min_x: f64::from(p.x),
+            min_y: f64::from(p.y),
+            min_z: f64::from(p.z),
+            max_x: f64::from(p.x) + 1.0,
+            max_y: f64::from(p.y) + 2.0,
+            max_z: f64::from(p.z) + 1.0,
+        };
+        let reg = self.registry.clone();
+        let mut changed = false;
+        self.entities.absorb_dropped(area, |s| {
+            let units = u64::from(64 / inventory::maximum(&reg, s.id).clamp(1, 64));
+            let n = (1728u64.saturating_sub(used) / units).min(u64::from(s.count)) as u16;
+            if n > 0 {
+                *items.entry((s.id, s.meta)).or_default() += u32::from(n);
+                used += u64::from(n) * units;
+                changed = true;
+            }
+            n
+        });
+        if changed {
+            self.set_basket(p, items);
+        }
     }
     pub fn set_basket(&mut self, p: BlockPos, items: BasketItems) -> bool {
         self.basket_units(&items) <= 1728
@@ -296,34 +494,10 @@ impl Sim {
                 true
             }
             611 => self.set_seat(p, self.seated != Some(p)),
-            900 => {
-                let Some(mut items) = self.basket(p) else {
-                    return false;
-                };
-                let held = self.inventory.held();
-                if let Some(stack) = held {
-                    let available = 1728u64.saturating_sub(self.basket_units(&items));
-                    let units = 64 / inventory::maximum(&self.registry, stack.id).clamp(1, 64);
-                    let n = (available / u64::from(units)).min(u64::from(stack.count)) as u16;
-                    if n > 0 {
-                        *items.entry((stack.id, stack.meta)).or_default() += u32::from(n);
-                        let i = self.inventory.active_slot_index();
-                        inventory::consume(&mut self.inventory.slots[i], n);
-                    }
-                } else if let Some((&(id, meta), &count)) = items.first_key_value() {
-                    let n = count.min(u32::from(inventory::maximum(&self.registry, id))) as u16;
-                    let left = self
-                        .inventory
-                        .insert(ItemStack { id, meta, count: n }, &self.registry);
-                    let remaining = count - u32::from(n - left);
-                    if remaining == 0 {
-                        items.remove(&(id, meta));
-                    } else {
-                        items.insert((id, meta), remaining);
-                    }
-                }
-                self.set_basket(p, items)
-            }
+            // `BlockLogicBasket.onInteracted`: no GUI, the held stack is never
+            // inserted. Sneaking with a stack bypasses the basket entirely.
+            900 if self.player.crouched && self.inventory.held().is_some() => false,
+            900 => self.withdraw_basket(p),
             _ => false,
         }
     }

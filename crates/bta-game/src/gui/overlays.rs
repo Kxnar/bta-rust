@@ -171,8 +171,10 @@ impl GuiState {
             self.stats.scroll = (self.stats.scroll - ui.input.scroll * rows_h).clamp(0.0, max);
         }
         self.stats.scroll = self.stats.scroll.clamp(0.0, max);
-        let x0 = cx - 104.0;
-        let right = cx + 106.0;
+        // Measured on the Java `stats_screen` capture: labels at `cx - 106`, values
+        // right-aligned to `cx + 107`, 10 px General rows from `top + 5`.
+        let x0 = cx - 106.0;
+        let right = cx + 107.0;
         let y0 = top + 5.0 - self.stats.scroll;
         match self.stats.tab {
             StatsTab::General => {
@@ -302,14 +304,10 @@ impl GuiState {
         let Some((title, artist, at)) = &self.music_toast else {
             return;
         };
-        let age = at.elapsed().as_secs_f32();
-        if age > MUSIC_TOAST_SECONDS + 1.0 {
+        let Some(slide) = music_toast_slide(at.elapsed().as_secs_f32()) else {
             self.music_toast = None;
             return;
-        }
-        let slide = super::achievements::toast_slide(
-            age / (MUSIC_TOAST_SECONDS + 1.0) * super::achievements::TOAST_SECONDS,
-        );
+        };
         let x = ui.lw - 160.0;
         let y = -32.0 * slide;
         if !ui.sheet("toast_music", [0.0, 0.0, 160.0, 32.0], x, y) {
@@ -332,9 +330,35 @@ impl GuiState {
     }
 }
 
+/// How far the `MusicToast` is slid out above the screen (`1` hidden .. `0` fully
+/// shown) `age` seconds after the track started; `None` once it should be dropped.
+pub fn music_toast_slide(age: f32) -> Option<f32> {
+    let total = MUSIC_TOAST_SECONDS + 1.0;
+    (age <= total)
+        .then(|| super::achievements::toast_slide(age / total * super::achievements::TOAST_SECONDS))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn music_toast_triggers_slides_in_and_decays() {
+        let mut g = GuiState::default();
+        assert!(g.music_toast.is_none());
+        g.show_music_toast("Sweden", "C418");
+        let (title, artist, _) = g.music_toast.as_ref().unwrap();
+        assert_eq!((title.as_str(), artist.as_str()), ("Sweden", "C418"));
+        // Hidden at the start, fully shown mid-way, sliding out, gone after 6 s.
+        assert_eq!(music_toast_slide(0.0), Some(1.0));
+        assert_eq!(music_toast_slide(3.0), Some(0.0));
+        let early = music_toast_slide(0.4).unwrap();
+        let later = music_toast_slide(0.6).unwrap();
+        assert!(1.0 > early && early > later && later >= 0.0);
+        let leaving = music_toast_slide(5.8).unwrap();
+        assert!(0.0 < leaving && leaving < 1.0);
+        assert_eq!(music_toast_slide(MUSIC_TOAST_SECONDS + 1.01), None);
+    }
 
     #[test]
     fn stat_formats_follow_java_types() {

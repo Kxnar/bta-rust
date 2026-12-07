@@ -27,6 +27,8 @@ pub enum MenuKind {
     /// BTA 8 tile containers with their own screens (`Container::Activator`,
     /// `Container::Flag` colour slots).
     Tile(BlockPos, TileUi),
+    /// A storage minecart (`ScreenContainer` with 27 slots, `SlotRef::Chest`).
+    Cart(u64),
 }
 
 /// Which BTA tile-container screen a [`MenuKind::Tile`] shows.
@@ -123,6 +125,8 @@ pub enum MenuOp {
     /// Paint flag canvas pixels (`index` into the 24x16 grid) with colour slot
     /// `color` (0 = blank, 1..=3 = the dye slots).
     PaintFlag { pixels: Vec<usize>, color: u8 },
+    /// `ScreenFlagEditor` button 50: toggle the flag's `Flip`.
+    FlipFlag,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -212,6 +216,12 @@ impl Menu<'_> {
             SlotRef::Armor(i) => self.sim.player.armor.get(i).copied().flatten(),
             SlotRef::Craft(i) => self.st.craft.get(i).copied().flatten(),
             SlotRef::CraftOut => self.st.output(),
+            SlotRef::Chest(i) if matches!(self.st.kind, MenuKind::Cart(_)) => {
+                let MenuKind::Cart(id) = self.st.kind else {
+                    return None;
+                };
+                self.sim.cart_slots(id)?.get(i).copied().flatten()
+            }
             SlotRef::Chest(i) => {
                 let (p, j) = self.chest_pos(i)?;
                 match self.sim.world.container(p)? {
@@ -263,6 +273,15 @@ impl Menu<'_> {
             SlotRef::Craft(i) => {
                 if let Some(s) = self.st.craft.get_mut(i) {
                     *s = v;
+                }
+            }
+            SlotRef::Chest(i) if matches!(self.st.kind, MenuKind::Cart(_)) => {
+                if let MenuKind::Cart(id) = self.st.kind
+                    && let Some(mut slots) = self.sim.cart_slots(id)
+                    && i < slots.len()
+                {
+                    slots[i] = v;
+                    self.sim.set_cart_slots(id, slots);
                 }
             }
             SlotRef::Chest(i) => {
@@ -541,6 +560,7 @@ impl Menu<'_> {
                 let n = if second.is_some() { 54 } else { 27 };
                 (0..n).map(SlotRef::Chest).collect()
             }
+            MenuKind::Cart(_) => (0..27).map(SlotRef::Chest).collect(),
             MenuKind::Furnace(_) => {
                 if self.book.smelt(Category::Furnace, item).is_some() {
                     vec![SlotRef::Furnace(0)]
@@ -629,7 +649,10 @@ impl Menu<'_> {
                 t.extend((0..9).map(SlotRef::Inv));
                 if matches!(
                     self.st.kind,
-                    MenuKind::Chest(..) | MenuKind::Machine(..) | MenuKind::Tile(..)
+                    MenuKind::Chest(..)
+                        | MenuKind::Cart(_)
+                        | MenuKind::Machine(..)
+                        | MenuKind::Tile(..)
                 ) {
                     t = Self::player_slots_reversed();
                 }
@@ -677,6 +700,7 @@ impl Menu<'_> {
             MenuKind::Chest(_, second) => (0..if second.is_some() { 54 } else { 27 })
                 .map(SlotRef::Chest)
                 .collect(),
+            MenuKind::Cart(_) => (0..27).map(SlotRef::Chest).collect(),
             MenuKind::Furnace(_) => vec![SlotRef::Furnace(0), SlotRef::Furnace(1)],
             MenuKind::Machine(_, k) => (0..k.slots())
                 .filter(|&i| !k.is_output(i))
@@ -827,6 +851,7 @@ pub fn apply(st: &mut MenuState, op: MenuOp, sim: &mut Sim, book: &RecipeBook) -
                 && let Some(Container::Flag {
                     pixels: mut grid,
                     colors,
+                    flipped,
                 }) = m.sim.world.container(p)
             {
                 for i in pixels {
@@ -839,8 +864,14 @@ pub fn apply(st: &mut MenuState, op: MenuOp, sim: &mut Sim, book: &RecipeBook) -
                     Container::Flag {
                         pixels: grid,
                         colors,
+                        flipped,
                     },
                 );
+            }
+        }
+        MenuOp::FlipFlag => {
+            if let MenuKind::Tile(p, TileUi::Flag) = m.st.kind {
+                m.sim.toggle_flag_flip(p);
             }
         }
         MenuOp::DropCursor { all } => {
@@ -928,6 +959,46 @@ mod tests {
         click(&mut st, &mut s, SlotRef::Inv(11), Button::Left, true);
         assert_eq!(s.inventory.slots[11], None);
         assert_eq!(s.inventory.slots[0], Some(ItemStack::new(5, 9)));
+    }
+
+    #[test]
+    fn storage_minecart_27_slot_clicks_and_shift_click() {
+        let mut s = sim();
+        let id = s.spawn_storage_minecart(glam::DVec3::new(0.5, 1.0, 0.5));
+        let mut st = MenuState {
+            kind: MenuKind::Cart(id),
+            ..Default::default()
+        };
+        // Put a stack into the last cart slot from the cursor.
+        st.cursor = Some(ItemStack::new(4, 20));
+        click(&mut st, &mut s, SlotRef::Chest(26), Button::Left, false);
+        assert_eq!(st.cursor, None);
+        assert_eq!(s.cart_slots(id).unwrap()[26], Some(ItemStack::new(4, 20)));
+        // Right-click picks up half.
+        click(&mut st, &mut s, SlotRef::Chest(26), Button::Right, false);
+        assert_eq!(st.cursor, Some(ItemStack::new(4, 10)));
+        click(&mut st, &mut s, SlotRef::Chest(0), Button::Left, false);
+        let slots = s.cart_slots(id).unwrap();
+        assert_eq!(
+            (slots[0], slots[26]),
+            (Some(ItemStack::new(4, 10)), Some(ItemStack::new(4, 10)))
+        );
+        // Shift-click cart -> player (hotbar last, reversed), and back.
+        click(&mut st, &mut s, SlotRef::Chest(0), Button::Left, true);
+        assert_eq!(s.cart_slots(id).unwrap()[0], None);
+        let held: u16 = s.inventory.slots.iter().flatten().map(|i| i.count).sum();
+        assert_eq!(held, 10);
+        let at = s.inventory.slots.iter().position(Option::is_some).unwrap();
+        click(&mut st, &mut s, SlotRef::Inv(at), Button::Left, true);
+        assert!(s.inventory.slots.iter().all(Option::is_none));
+        let total: u16 = s
+            .cart_slots(id)
+            .unwrap()
+            .iter()
+            .flatten()
+            .map(|i| i.count)
+            .sum();
+        assert_eq!(total, 20, "the stack merged back into the cart");
     }
 
     #[test]

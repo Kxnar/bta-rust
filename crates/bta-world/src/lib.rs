@@ -8,6 +8,7 @@
 //! Consumers can move a [SectionNeighborhood] to a worker thread and compare its
 //! revision to a fresh snapshot before publishing a mesh.
 
+pub mod art;
 pub mod atmosphere;
 pub mod block_props;
 pub mod bucket;

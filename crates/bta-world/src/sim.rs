@@ -4,6 +4,8 @@ mod commands;
 mod effects;
 mod farming;
 mod mechanics;
+mod paintings;
+pub use paintings::{painting_box, painting_direction, painting_position};
 mod progression;
 pub use effects::{ParticleEvent, ParticleKind};
 mod spawning;
@@ -80,6 +82,10 @@ pub struct Sim {
     bed_spawn: Option<BlockPos>,
     seated: Option<BlockPos>,
     cart_screen: Option<u64>,
+    /// Index into [`crate::art::ART`] used by the next placed painting (synched
+    /// player data in BTA, not saved).
+    pub selected_painting_art: u8,
+    painting_picker: bool,
     mounted: Option<u64>,
     spawn_rng: bta_core::rng::JavaRandom,
     random_lcg: i32,
@@ -154,6 +160,8 @@ impl Sim {
                 .map(|((x, y), z)| BlockPos { x, y, z })
                 .filter(|&p| world.block(p) == 611),
             cart_screen: None,
+            selected_painting_art: 0,
+            painting_picker: false,
             mounted: None,
             spawn_rng: bta_core::rng::JavaRandom::new(world.generator.seed),
             random_lcg: bta_core::rng::JavaRandom::new(world.generator.seed).next_int(),
@@ -787,6 +795,9 @@ impl Sim {
         }
     }
     fn use_held_item(&mut self) -> bool {
+        if self.painting_picker_use() {
+            return true;
+        }
         if let Some(held) = self
             .inventory
             .held()
@@ -988,7 +999,7 @@ impl Sim {
                 _ => {}
             }
         }
-        if self.use_held_item() {
+        if self.place_painting(hit) || self.use_held_item() {
             return;
         }
         let Some(stack) = self.inventory.held() else {

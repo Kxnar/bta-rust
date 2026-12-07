@@ -494,7 +494,8 @@ pub fn frame_input(
     RenderFrameInput {
         camera_pos: eye,
         forward: look_vector(view.yaw, view.pitch),
-        vertical_fov_radians: fov_degrees.clamp(30.0, 110.0).to_radians(),
+        // 30..=130 from the options; the `KEY_ZOOM` curve spans 5..=160.
+        vertical_fov_radians: fov_degrees.clamp(1.0, 170.0).to_radians(),
         near: 0.05,
         season: sim.seasons,
         partial_tick,

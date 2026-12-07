@@ -154,10 +154,10 @@ fn dimension(s: &str) -> Result<i32, String> {
 
 fn fov_arg(s: &str) -> Result<f32, String> {
     let v: f32 = s.trim().parse().map_err(|e| format!("{e}"))?;
-    if v.is_finite() && (30.0..=110.0).contains(&v) {
+    if v.is_finite() && (30.0..=130.0).contains(&v) {
         Ok(v)
     } else {
-        Err("must be in 30..=110 degrees".into())
+        Err("must be in 30..=130 degrees".into())
     }
 }
 
@@ -206,7 +206,7 @@ pub struct PlayArgs {
     /// photo_mode, create_world, stats).
     #[arg(long, value_enum)]
     pub screen: Option<app::StartScreen>,
-    /// Vertical world field of view in degrees (30..=110; the hand stays at 70).
+    /// Vertical world field of view in degrees (30..=130; the hand stays at 70).
     #[arg(long, value_parser = fov_arg)]
     pub fov: Option<f32>,
     /// Java `GameSettings.BRIGHTNESS` 0.0 (Moody) .. 0.5 (Default) .. 1.0 (Bright).
@@ -835,6 +835,9 @@ mod tests {
             );
         }
         assert!(parse(&["--fov", "200"]).is_err());
+        assert_eq!(parse(&["--fov", "130"]).unwrap().fov, Some(130.0));
+        assert!(parse(&["--fov", "131"]).is_err());
+        assert!(parse(&["--fov", "29"]).is_err());
         assert!(parse(&["--brightness", "1.5"]).is_err());
         assert!(parse(&["--screen", "nope"]).is_err());
     }
