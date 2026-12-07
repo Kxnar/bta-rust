@@ -743,13 +743,32 @@ impl World {
             .map(|i| tiles.swap_remove(i));
         self.set_block(from, crate::ids::AIR, 0);
         self.set_block(to, id, meta);
-        if let Some(Tag::Compound(mut fields)) = tile {
+        if let Some(tile) = tile {
+            self.restore_tile(to, tile);
+        }
+    }
+    pub(crate) fn tile_tag(&self, p: BlockPos) -> Option<&Tag> {
+        self.chunks
+            .get(&p.chunk())?
+            .meta
+            .tile_entities
+            .iter()
+            .find(|t| containers::position(t) == Some(p))
+    }
+    pub(crate) fn restore_tile(&mut self, to: BlockPos, tile: Tag) {
+        if let Tag::Compound(mut fields) = tile {
             for (key, coord) in [("x", to.x), ("y", to.y), ("z", to.z)] {
                 fields.insert(key.into(), Tag::Int(coord));
             }
-            let tiles = &mut self.chunks.get_mut(&to.chunk()).unwrap().meta.tile_entities;
+            let chunk = self.chunks.get_mut(&to.chunk()).unwrap();
+            chunk.dirty = true;
+            let tiles = &mut chunk.meta.tile_entities;
             tiles.retain(|t| containers::position(t) != Some(to));
             tiles.push(Tag::Compound(fields));
+            if self.block(to) == crate::ids::BASKET {
+                self.changed.insert(to);
+                self.invalidate_block_neighbors(to);
+            }
         }
     }
     pub fn set_block(&mut self, p: BlockPos, id: u16, meta: u8) -> bool {
@@ -982,6 +1001,10 @@ impl World {
             c.meta.tile_entities.push(value.encode(p, None));
         }
         c.dirty = true;
+        if matches!(value, Container::Basket { .. }) {
+            self.changed.insert(p);
+            self.invalidate_block_neighbors(p);
+        }
         true
     }
     pub(crate) fn furnaces(&self) -> Vec<BlockPos> {

@@ -316,6 +316,7 @@ const CUBE: Properties = Properties {
 #[derive(Clone, Debug)]
 pub struct BlockTable {
     entries: Arc<[Properties]>,
+    item_limits: Arc<rustc_hash::FxHashMap<u16, u16>>,
     pub palette: Vec<u16>,
 }
 impl Default for BlockTable {
@@ -483,8 +484,17 @@ impl BlockTable {
         palette.dedup();
         Self {
             entries: entries.into(),
+            item_limits: Arc::new(reg.items.iter().map(|i| (i.id, i.max_stack_size)).collect()),
             palette,
         }
+    }
+    pub(crate) fn basket_unit_cost(&self, id: u16) -> u16 {
+        let limit = self
+            .item_limits
+            .get(&id)
+            .copied()
+            .unwrap_or_else(|| crate::inventory::default_maximum(id));
+        64 / limit.clamp(1, 64)
     }
     fn props(&self, id: u16) -> &Properties {
         self.entries.get(id as usize).unwrap_or(&CUBE)

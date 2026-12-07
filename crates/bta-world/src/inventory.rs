@@ -30,6 +30,7 @@ pub fn block_item(reg: &RegistryBundle, block: u16) -> u16 {
 }
 pub fn placed_block(reg: &RegistryBundle, id: u16) -> Option<u16> {
     if let Some(bottom) = match id {
+        crate::ids::BASKET_ITEM => Some(crate::ids::BASKET),
         crate::ids::DUST_REDSTONE => Some(crate::ids::REDSTONE_WIRE),
         16451 => Some(710),
         16483 => Some(610),
@@ -94,19 +95,22 @@ pub(crate) fn required(
         .find_map(amount)
 }
 pub(crate) fn maximum(reg: &RegistryBundle, id: u16) -> u16 {
-    reg.items.iter().find(|i| i.id == id).map_or_else(
-        || match id {
-            crate::ids::FOOD_CAKE
-            | crate::ids::FOOD_PUMPKIN_PIE
-            | crate::ids::PAINTBRUSH
-            | crate::ids::QUIVER
-            | crate::ids::QUIVER_GOLD
-            | crate::ids::HANDCANNON_LOADED
-            | crate::ids::HANDCANNON_UNLOADED => 1,
-            _ => food_properties(id).map_or(64, |v| v.2),
-        },
-        |i| i.max_stack_size.max(1),
-    )
+    reg.items
+        .iter()
+        .find(|i| i.id == id)
+        .map_or_else(|| default_maximum(id), |i| i.max_stack_size.max(1))
+}
+pub(crate) fn default_maximum(id: u16) -> u16 {
+    match id {
+        crate::ids::FOOD_CAKE
+        | crate::ids::FOOD_PUMPKIN_PIE
+        | crate::ids::PAINTBRUSH
+        | crate::ids::QUIVER
+        | crate::ids::QUIVER_GOLD
+        | crate::ids::HANDCANNON_LOADED
+        | crate::ids::HANDCANNON_UNLOADED => 1,
+        _ => food_properties(id).map_or(64, |v| v.2),
+    }
 }
 pub(crate) fn put(slot: &mut Option<ItemStack>, item: &mut ItemStack, limit: u16) {
     if item.count == 0 {
@@ -700,6 +704,7 @@ pub(crate) fn harvest_drop(
     let mut count = 1;
     let mut meta = 0;
     let id = match block {
+        BASKET => BASKET_ITEM,
         _ if crate::block_props::is_slab(block) => {
             count = if data & 3 == 1 { 2 } else { 1 };
             meta = i16::from(data & 0xf0);

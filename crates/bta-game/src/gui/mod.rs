@@ -1210,14 +1210,22 @@ fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, held_alpha: f32, show_f3: boo
         ui.pixel_sprite(&strip, cx, hy, 1.0);
     }
     let sel = f32::from(sim.inventory.selected.min(8));
-    ui.sprite(
-        UiSprite::HotbarSelection,
-        cx + 4.0 + sel * 20.0,
-        hy - 1.0,
-        24.0,
-        24.0,
-        WHITE,
-    );
+    let carrying = sim.player.held_object.is_some();
+    if carrying
+        && let Some(locked) =
+            sheets::pixel_sprite(ctx.assets, "gui/sprites/hud/hotbar_selection_locked.png")
+    {
+        ui.pixel_sprite(&locked, cx + 4.0 + sel * 20.0, hy - 1.0, 1.0);
+    } else {
+        ui.sprite(
+            UiSprite::HotbarSelection,
+            cx + 4.0 + sel * 20.0,
+            hy - 1.0,
+            24.0,
+            24.0,
+            if carrying { [230, 178, 98, 255] } else { WHITE },
+        );
+    }
     for (i, slot) in sim.inventory.hotbar().iter().enumerate() {
         if let Some(it) = *slot {
             draw_stack(ui, ctx, it, cx + 8.0 + i as f32 * 20.0, hy + 3.0);
@@ -1286,12 +1294,13 @@ fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, held_alpha: f32, show_f3: boo
             }
         }
     }
-    if held_alpha > 0.0
-        && let Some(it) = sim.inventory.held()
+    let alpha = if carrying { 1.0 } else { held_alpha };
+    if alpha > 0.0
+        && let Some(it) = sim.displayed_item()
     {
         let name = stack_name(ctx.assets, it.id, it.meta);
         let y = held_tooltip_y(lh);
-        let a = (held_alpha.clamp(0.0, 1.0) * 255.0) as u8;
+        let a = (alpha.clamp(0.0, 1.0) * 255.0) as u8;
         ui.centered(lw / 2.0, y, &name, [255, 255, 255, a]);
     }
     if show_f3 {

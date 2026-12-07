@@ -1524,6 +1524,9 @@ fn double_chest(sim: &bta_world::Sim, p: BlockPos) -> Option<BlockPos> {
 /// Place a held sign on the clicked face (posts on top faces, rotated to face the
 /// player; wall signs on sides). Returns the new sign position.
 fn place_sign(sim: &mut bta_world::Sim, hit: BlockPos, face: Direction) -> Option<BlockPos> {
+    if sim.player.held_object.is_some() {
+        return None;
+    }
     let held = sim.inventory.held()?;
     let ns = sim
         .registry

@@ -128,6 +128,22 @@ class WorldOracle {
             tiles(output);
             return;
         }
+        if (args[0].equals("carry")) {
+            net.minecraft.core.block.entity.TileEntityDispatcher.init();
+            var chest = new net.minecraft.core.block.entity.TileEntityChest();
+            chest.tilePos.set(4, 7, 6);
+            for (int i = 0; i < chest.getContainerSize(); i++) {
+                var stack = new net.minecraft.core.item.ItemStack(10, i + 1, i);
+                stack.setCustomName("Slot " + i);
+                chest.setItem(i, stack);
+            }
+            var holder = new net.minecraft.core.entity.EntityItem(world);
+            var carried = chest.getCarriedEntry(world, holder, Blocks.CHEST_PLANKS_OAK_PAINTED, 0xb3);
+            var tag = new com.mojang.nbt.tags.CompoundTag();
+            carried.writeToNBT(tag);
+            com.mojang.nbt.NbtIo.write(tag, new java.io.DataOutputStream(output));
+            return;
+        }
         if (args[0].equals("world_lightmap")) {
             lightmap(world, output);
             return;
@@ -458,6 +474,7 @@ class WorldOracle {
             java.util.Arrays.fill(colors, (byte)0xe4);
             input.putByteArray("Colors", colors);
             input.putByte("Selector", (byte)3);
+            input.putShort("LockedSlots", (short)0x101);
             input.putInt("PlantedId", 310);
             input.putByte("PlantedData", (byte)2);
             input.putByte("color", (byte)2);

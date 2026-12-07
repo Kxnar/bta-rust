@@ -149,6 +149,7 @@ pub(crate) fn write_stack(s: ItemStack, original: Option<&Tag>) -> Compound {
     fields
 }
 pub(crate) fn read_player(t: &Tag, player: &mut Player, inv: &mut Inventory) {
+    player.held_object = t.get("HeldObject").and_then(crate::HeldObject::decode);
     if t.get_byte("Sleeping") == Some(1) {
         player.sleep_pos = t
             .get_int("SleepX")
@@ -200,6 +201,15 @@ fn hotbar_offset(t: &Tag) -> i32 {
 }
 pub(crate) fn write_player(old: &Tag, p: &Player, inv: &Inventory) -> Tag {
     let mut fields = old.as_compound().cloned().unwrap_or_default();
+    if let Some(held) = &p.held_object {
+        fields.insert("HeldObject".into(), held.encode());
+    } else if old
+        .get("HeldObject")
+        .and_then(crate::HeldObject::decode)
+        .is_some()
+    {
+        fields.remove("HeldObject");
+    }
     let offset = i32::from(inv.hotbar_offset);
     write_motion(
         &mut fields,

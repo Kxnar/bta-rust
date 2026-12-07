@@ -50,6 +50,7 @@ pub struct EntityRenderState<K = EntityKind> {
 struct Entity<K = EntityKind> {
     original: Compound,
     lifetime: u32,
+    basket_pickup_delay: u16,
     state: EntityRenderState<K>,
     velocity: DVec3,
     age: u32,
@@ -179,6 +180,7 @@ impl Entities {
     ) -> Vec<ItemStack> {
         let mut pickups = Vec::new();
         self.list.retain_mut(|e| {
+            e.basket_pickup_delay = e.basket_pickup_delay.saturating_sub(1);
             e.age = e.age.saturating_add(1);
             let p = e.state.position;
             if !world.contains(crate::BlockPos {
@@ -244,6 +246,7 @@ impl<K> Entity<K> {
         Self {
             original: Compound::new(),
             lifetime: 12000,
+            basket_pickup_delay: 0,
             state: EntityRenderState {
                 id,
                 kind,

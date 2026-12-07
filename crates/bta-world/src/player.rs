@@ -1,7 +1,44 @@
 use crate::{Aabb, BlockPos, World, input::InputFrame, physics};
+use bta_core::nbt::{Compound, NbtTag as Tag};
 use glam::DVec3;
+
+/// A native CarriedBlock. Keep the complete tile record so mod and item data
+/// survive transfers between the player, a chunk and a storage minecart.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HeldObject {
+    pub block: u16,
+    pub meta: u8,
+    pub entity: Option<Tag>,
+}
+
+impl HeldObject {
+    pub(crate) fn decode(tag: &Tag) -> Option<Self> {
+        if !tag.get_string("type")?.eq_ignore_ascii_case("block") {
+            return None;
+        }
+        let block = u16::try_from(tag.get_int("block")?).ok()?;
+        (1..=0x3fff).contains(&block).then(|| Self {
+            block,
+            meta: tag.get_short("meta").unwrap_or(0) as u8,
+            entity: tag.get("entity").cloned(),
+        })
+    }
+
+    pub(crate) fn encode(&self) -> Tag {
+        let mut fields = Compound::from([
+            ("type".into(), Tag::String("block".into())),
+            ("block".into(), Tag::Int(self.block.into())),
+            ("meta".into(), Tag::Short(self.meta.into())),
+        ]);
+        if let Some(tile) = &self.entity {
+            fields.insert("entity".into(), tile.clone());
+        }
+        Tag::Compound(fields)
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Player {
+    pub held_object: Option<HeldObject>,
     pub position: DVec3,
     pub velocity: DVec3,
     pub yaw: f32,
@@ -45,6 +82,7 @@ pub struct Player {
 impl Player {
     pub fn new(position: DVec3) -> Self {
         Self {
+            held_object: None,
             position,
             velocity: DVec3::ZERO,
             yaw: 0.,

@@ -2,7 +2,8 @@ use super::*;
 use crate::redstone::{powered, propagate, repeater_input, signal, support};
 
 impl Sim {
-    pub(super) fn update_circuits(&mut self, changed: &mut BTreeSet<BlockPos>) {
+    pub(super) fn update_circuits(&mut self, changed: &mut BTreeSet<BlockPos>) -> Vec<BlockPos> {
+        let mut activators = Vec::new();
         let due: Vec<_> = self
             .circuit_ticks
             .extract_if(.., |_, deadline| *deadline <= self.ticks)
@@ -41,6 +42,10 @@ impl Sim {
                     }
                     continue;
                 }
+                ACTIVATOR => {
+                    activators.push(p);
+                    continue;
+                }
                 DISPENSER => {
                     self.dispense(p, m);
                     continue;
@@ -56,7 +61,7 @@ impl Sim {
         for &p in changed.iter() {
             for q in std::iter::once(p).chain(Direction::ALL.map(|d| p.offset(d))) {
                 for n in std::iter::once(q).chain(Direction::ALL.map(|d| q.offset(d))) {
-                    if matches!(self.world.block(n),90|91|460|461|510|511|530|541|560|570..=574|590..=599|520|521|580)
+                    if matches!(self.world.block(n),90|91|460|461|510|511|530|541|560|561|570..=574|590..=599|520|521|580)
                     {
                         devices.insert(n);
                     }
@@ -97,12 +102,22 @@ impl Sim {
                     }
                 }
                 580 if powered(&self.world, p) => self.ignite_tnt(p, false),
-                DISPENSER => {
-                    let on = powered(&self.world, p);
+                ACTIVATOR | DISPENSER => {
+                    let on = if id == ACTIVATOR {
+                        Direction::ALL
+                            .into_iter()
+                            .any(|d| d as u8 != m & 7 && signal(&self.world, p.offset(d), d, true))
+                            || signal(&self.world, p, Direction::Down, true)
+                    } else {
+                        powered(&self.world, p)
+                    };
                     if (m & 8 != 0) != on {
                         self.world.set_block(p, id, m ^ 8);
                         if on {
-                            self.circuit_ticks.entry((p, id)).or_insert(self.ticks + 4);
+                            let delay = if id == ACTIVATOR { 2 } else { 4 };
+                            self.circuit_ticks
+                                .entry((p, id))
+                                .or_insert(self.ticks + delay);
                         }
                     }
                 }
@@ -139,6 +154,7 @@ impl Sim {
                 _ => {}
             }
         }
+        activators
     }
     fn door_sound(&mut self, p: BlockPos, open: bool) {
         self.sounds.push((

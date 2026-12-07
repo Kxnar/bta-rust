@@ -374,7 +374,10 @@ pub fn frame_details(
     partial_tick: f32,
     show_hand: bool,
 ) -> FrameDetails<'_> {
+    let held = sim.displayed_item();
     FrameDetails {
+        held_item_id: held.map(|s| s.id),
+        held_item_meta: held.map_or(0, |s| s.meta as u8),
         show_hand: show_hand && !sim.player.dead,
         ..FrameDetails::from_sim(sim, render_distance, partial_tick)
     }
@@ -504,7 +507,7 @@ pub fn frame_input(
         selection: sim.target(),
         entities: sim.entities.render_states().cloned().collect(),
         held_layer: show_hand
-            .then(|| sim.inventory.held().map(|s| icon(s.id)))
+            .then(|| sim.displayed_item().map(|s| icon(s.id)))
             .flatten(),
     }
 }
@@ -614,6 +617,23 @@ impl FrameWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn carried_block_replaces_selected_hotbar_item_in_hand() {
+        let mut sim = Sim::new(World::new(0, WorldType::Empty)).unwrap();
+        sim.inventory.slots[0] = Some(bta_world::ItemStack::new(ids::STONE, 16));
+        sim.player.held_object = Some(bta_world::HeldObject {
+            block: ids::BASKET,
+            meta: 0,
+            entity: None,
+        });
+        let frame =
+            |show_hand| frame_input(&sim, View::of_player(&sim), 70., 0., |id| id, show_hand);
+        assert_eq!(frame(true).held_layer, Some(ids::BASKET));
+        assert_eq!(frame(false).held_layer, None);
+        let details = frame_details(&sim, 4, 0., true);
+        assert_eq!(details.held_item_id, Some(ids::BASKET));
+    }
 
     #[test]
     fn saved_player_info_reads_player_file_then_level_dat() {

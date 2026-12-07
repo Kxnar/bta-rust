@@ -577,17 +577,29 @@ impl GuiState {
                 ui.text_flat(gx + 88.0 - w / 2.0, gy + 6.0, title, CONTAINER_TEXT);
                 ui.text_flat(gx + 8.0, gy + 72.0, "Inventory", CONTAINER_TEXT);
                 // `stackSelector`: the arrow over the slot used next.
-                let sel = match sim.world.container(p) {
-                    Some(Container::Activator { stack_selector, .. }) => stack_selector.min(8),
-                    _ => 0,
+                let (sel, locks) = match sim.world.container(p) {
+                    Some(Container::Activator {
+                        stack_selector,
+                        locked_slots,
+                        ..
+                    }) => (stack_selector, locked_slots),
+                    _ => (0, 0),
                 };
-                ui.sheet(
-                    "activator",
-                    [180.0, 0.0, 10.0, 6.0],
-                    gx + 11.0 + 18.0 * f32::from(sel),
-                    gy + 27.0,
-                );
+                if locks & (1 << sel) == 0 {
+                    ui.sheet(
+                        "activator",
+                        [176.0, 0.0, 18.0, 34.0],
+                        gx + 7.0 + 18.0 * f32::from(sel),
+                        gy + 26.0,
+                    );
+                }
                 for i in 0..9 {
+                    if locks & (1 << i) != 0 {
+                        ui.fill(
+                            [gx + 8.0 + 18.0 * i as f32, gy + 35.0, 16.0, 16.0],
+                            [28, 28, 28, 150],
+                        );
+                    }
                     slots.push(view(
                         self,
                         ctx,

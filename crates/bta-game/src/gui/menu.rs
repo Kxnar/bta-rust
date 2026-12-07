@@ -388,6 +388,13 @@ impl Menu<'_> {
     }
 
     fn click(&mut self, slot: SlotRef, button: Button, shift: bool) {
+        if button == Button::Right
+            && self.st.cursor.is_none()
+            && let (MenuKind::Tile(p, TileUi::Activator), SlotRef::Tile(i)) = (self.st.kind, slot)
+            && self.sim.toggle_activator_lock(p, i)
+        {
+            return;
+        }
         match slot {
             SlotRef::Trash => {
                 if self.st.cursor.take().is_none() && shift {
@@ -959,6 +966,38 @@ mod tests {
         click(&mut st, &mut s, SlotRef::Inv(11), Button::Left, true);
         assert_eq!(s.inventory.slots[11], None);
         assert_eq!(s.inventory.slots[0], Some(ItemStack::new(5, 9)));
+    }
+
+    #[test]
+    fn activator_right_click_toggles_empty_slot_lock_and_updates_selector() {
+        let mut s = sim();
+        let p = BlockPos { x: 1, y: 8, z: 1 };
+        s.world.set_block(p, bta_world::ids::ACTIVATOR, 0);
+        let mut st = MenuState {
+            kind: MenuKind::Tile(p, TileUi::Activator),
+            ..Default::default()
+        };
+        click(&mut st, &mut s, SlotRef::Tile(0), Button::Right, false);
+        assert!(matches!(
+            s.world.container(p),
+            Some(Container::Activator {
+                locked_slots: 1,
+                stack_selector: 1,
+                ..
+            })
+        ));
+        click(&mut st, &mut s, SlotRef::Tile(0), Button::Right, false);
+        assert!(matches!(
+            s.world.container(p),
+            Some(Container::Activator {
+                locked_slots: 0,
+                ..
+            })
+        ));
+        st.cursor = Some(ItemStack::new(5, 2));
+        click(&mut st, &mut s, SlotRef::Tile(1), Button::Right, false);
+        assert_eq!(s.activator(p).unwrap().0[1], Some(ItemStack::new(5, 1)));
+        assert_eq!(st.cursor, Some(ItemStack::new(5, 1)));
     }
 
     #[test]

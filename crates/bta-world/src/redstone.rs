@@ -33,7 +33,8 @@ fn connects(id: u16, d: Direction, m: u8) -> bool {
         | 500
         | 501
         | 512
-        | 542 => true,
+        | 542
+        | BASKET => true,
         _ => plate(id) || block_props::is_button(id),
     }
 }
@@ -62,6 +63,13 @@ fn emits(w: &World, p: BlockPos, side: Direction, strong: bool, wires: bool) -> 
     let id = w.block(p);
     let m = w.meta(p);
     match id {
+        BASKET => w
+            .tile_tag(p)
+            .and_then(|tile| tile.get_list("Items"))
+            .is_some_and(|items| {
+                crate::containers::basket_units(items, &w.blocks)
+                    >= crate::containers::BASKET_CAPACITY
+            }),
         434 => !strong,
         501 => true,
         512 => {

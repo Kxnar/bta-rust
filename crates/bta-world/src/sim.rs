@@ -1,5 +1,6 @@
 //! One call to step advances one authoritative 50 ms tick.
 mod actors;
+mod carry;
 mod commands;
 mod effects;
 mod farming;
@@ -408,7 +409,8 @@ impl Sim {
         if !self.inventory.held().is_some_and(|s| {
             placed_block(&self.registry, s.id)
                 .is_some_and(|id| self.world.blocks.palette.contains(&id))
-        }) || !self.easy_bridge
+        }) || self.player.held_object.is_some()
+            || !self.easy_bridge
             || !self.player.grounded
             || self.player.pitch <= 45.
             || self.target().is_some()
@@ -448,6 +450,19 @@ impl Sim {
             self.player.reach(),
         )
     }
+    /// Item shown in first person and above the hotbar.
+    pub fn displayed_item(&self) -> Option<ItemStack> {
+        self.player
+            .held_object
+            .as_ref()
+            .map(|held| ItemStack {
+                id: block_item(&self.registry, held.block),
+                meta: i16::from(held.meta),
+                count: 1,
+            })
+            .or_else(|| self.inventory.held())
+    }
+
     pub fn select_creative(&mut self, id: u16) -> bool {
         if !self.player.creative
             || !self.world.blocks.palette.contains(&id)
@@ -593,7 +608,9 @@ impl Sim {
                 }
             }
             InputCommand::DropItem => {
-                if let Some(s) = self.inventory.take_one() {
+                if self.player.held_object.is_some() {
+                    self.drop_held_object();
+                } else if let Some(s) = self.inventory.take_one() {
                     self.drop_stack(s, self.player.eye(), self.player.look() * 0.3);
                 }
             }
@@ -663,21 +680,6 @@ impl Sim {
         let center = DVec3::new(p.x as f64 + 0.5, p.y as f64 + 0.25, p.z as f64 + 0.5);
         if let Some(container) = self.world.container(p) {
             let mut items = container.slots();
-            if let Container::Basket { items: contents } = &container {
-                for (&(id, meta), &count) in contents {
-                    let mut left = count;
-                    let limit = u32::from(inventory::maximum(&self.registry, id));
-                    while left > 0 {
-                        let n = left.min(limit);
-                        items.push(Some(ItemStack {
-                            id,
-                            meta,
-                            count: n as u16,
-                        }));
-                        left -= n;
-                    }
-                }
-            }
             if let Container::MeshGold { filter } = &container {
                 items.push(*filter);
             }
@@ -774,6 +776,7 @@ impl Sim {
         }
         self.wake_up();
         self.dismount();
+        self.drop_held_object();
         self.death_processed = true;
         self.screen = None;
         self.mining = None;
@@ -851,17 +854,23 @@ impl Sim {
         let p = hit.pos;
         let id = self.world.block(p);
         let meta = self.world.meta(p);
-        if self.paint_block(p) || self.use_special_tile(p) {
+        let carrying = self.player.held_object.is_some();
+        if self.player.crouched && self.inventory.held().is_none() && self.pickup_tile(p) {
+            return;
+        }
+        if !carrying && self.paint_block(p)
+            || (!carrying || !self.player.crouched) && self.use_special_tile(p)
+        {
             return;
         }
         if id == 610 && !self.player.crouched {
             self.sleep_at(p);
             return;
         }
-        if self.vehicle_item(p, hit.face) || self.farm_use(p, hit.face) {
+        if !carrying && (self.vehicle_item(p, hit.face) || self.farm_use(p, hit.face)) {
             return;
         }
-        if id == NOTE_BLOCK {
+        if id == NOTE_BLOCK && !(carrying && self.player.crouched) {
             let note = match self.world.container(p) {
                 Some(Container::NoteBlock { note }) => note,
                 _ => meta & 63,
@@ -873,7 +882,8 @@ impl Sim {
             self.play_note(p, n);
             return;
         }
-        if id == 580
+        if !carrying
+            && id == 580
             && self
                 .inventory
                 .held()
@@ -884,6 +894,7 @@ impl Sim {
             return;
         }
         if id == JUKEBOX
+            && !(carrying && self.player.crouched)
             && let Some(Container::Jukebox(record)) = self.world.container(p)
         {
             if let Some(record) = record {
@@ -895,10 +906,11 @@ impl Sim {
                 self.world.set_container(p, Container::Jukebox(None));
                 self.sounds.push((p, "records.stop"));
                 return;
-            } else if let Some(stack) = self
-                .inventory
-                .held()
-                .filter(|s| (18384..=18395).contains(&s.id))
+            } else if !carrying
+                && let Some(stack) = self
+                    .inventory
+                    .held()
+                    .filter(|s| (18384..=18395).contains(&s.id))
             {
                 self.world
                     .set_container(p, Container::Jukebox(Some(stack.id)));
@@ -999,6 +1011,13 @@ impl Sim {
                 _ => {}
             }
         }
+        if carrying {
+            let dest = p.offset(hit.face);
+            if let Some(id) = self.place_held_object(dest, hit.face) {
+                events.push(SimEvent::BlockPlaced { pos: dest, id });
+            }
+            return;
+        }
         if self.place_painting(hit) || self.use_held_item() {
             return;
         }
@@ -1032,6 +1051,31 @@ impl Sim {
             return;
         }
         self.place_held_block(hit, stack, events);
+    }
+    fn placement_face(&self, face: Direction, rotation: u8) -> Direction {
+        match self.placement_mode {
+            PlacementMode::Default => face,
+            PlacementMode::Auto if self.player.pitch.abs() > 45. => {
+                if self.player.pitch > 0. {
+                    Direction::Up
+                } else {
+                    Direction::Down
+                }
+            }
+            PlacementMode::Horizontal | PlacementMode::Auto => [
+                Direction::North,
+                Direction::East,
+                Direction::South,
+                Direction::West,
+            ][rotation as usize],
+            PlacementMode::Vertical => {
+                if self.player.pitch >= 0. {
+                    Direction::Up
+                } else {
+                    Direction::Down
+                }
+            }
+        }
     }
     fn place_held_block(&mut self, hit: RaycastHit, stack: ItemStack, events: &mut Vec<SimEvent>) {
         let p = hit.pos;
@@ -1082,29 +1126,7 @@ impl Sim {
         let rotation = ((self.player.yaw / 90.).round() as i32).rem_euclid(4) as u8;
         let upper = hit.face == Direction::Down
             || (Direction::HORIZONTAL.contains(&hit.face) && hit_y > 0.5);
-        let place_face = match self.placement_mode {
-            PlacementMode::Default => hit.face,
-            PlacementMode::Auto if self.player.pitch.abs() > 45. => {
-                if self.player.pitch > 0. {
-                    Direction::Up
-                } else {
-                    Direction::Down
-                }
-            }
-            PlacementMode::Horizontal | PlacementMode::Auto => [
-                Direction::North,
-                Direction::East,
-                Direction::South,
-                Direction::West,
-            ][rotation as usize],
-            PlacementMode::Vertical => {
-                if self.player.pitch >= 0. {
-                    Direction::Up
-                } else {
-                    Direction::Down
-                }
-            }
-        };
+        let place_face = self.placement_face(hit.face, rotation);
         let meta = match id {
             280..=287 => {
                 data & !12
@@ -1268,9 +1290,9 @@ impl Sim {
             events.push(SimEvent::BlockPlaced { pos: q, id });
         }
     }
-    fn scheduled_blocks(&mut self) {
+    fn scheduled_blocks(&mut self) -> Vec<BlockPos> {
         let mut changed = self.world.take_changes();
-        self.update_circuits(&mut changed);
+        let activators = self.update_circuits(&mut changed);
         for p in changed {
             let id = self.world.block(p);
             if block_props::is_button(id) && self.world.meta(p) & 8 != 0 {
@@ -1331,7 +1353,7 @@ impl Sim {
             }
         }
         if !self.ticks.is_multiple_of(4) {
-            return;
+            return activators;
         }
         for p in std::mem::take(&mut self.pending) {
             let id = self.world.block(p);
@@ -1376,6 +1398,7 @@ impl Sim {
                 _ => {}
             }
         }
+        activators
     }
     fn flow(&mut self, p: BlockPos, flowing: u16) {
         let still = flowing + 1;
@@ -1508,7 +1531,9 @@ impl Sim {
             if let Some((id, kind)) = actor {
                 self.mining = None;
                 self.attack_actor(id, kind);
-            } else if let Some(hit) = hit {
+            } else if self.player.held_object.is_none()
+                && let Some(hit) = hit
+            {
                 self.mine(hit, &mut events);
             } else {
                 self.mining = None;
@@ -1518,13 +1543,14 @@ impl Sim {
         }
         if !self.player.dead && !self.player.sleeping && self.screen.is_none() && input.use_pressed
         {
+            let carrying = self.player.held_object.is_some();
             let used = actor.is_some_and(|(id, kind)| self.use_actor(id, kind))
-                || self.use_bucket()
-                || self.launch_held();
+                || !carrying && (self.use_bucket() || self.launch_held());
             if !used {
                 if let Some(hit) = hit {
                     self.use_block(hit, &mut events);
-                } else if let Some((pos, face)) = self.easy_bridge_target()
+                } else if !carrying
+                    && let Some((pos, face)) = self.easy_bridge_target()
                     && let Some(stack) = self.inventory.held()
                 {
                     let hit = RaycastHit {
@@ -1533,12 +1559,12 @@ impl Sim {
                         distance: self.player.eye().distance(effects::center(pos)),
                     };
                     self.place_held_block(hit, stack, &mut events);
-                } else {
+                } else if !carrying {
                     self.use_held_item();
                 }
             }
         }
-        self.player.update_equip(self.inventory.held());
+        self.player.update_equip(self.displayed_item());
         if self.player.grounded {
             let d = self.player.position - old;
             self.count_stat(
@@ -1617,10 +1643,15 @@ impl Sim {
             self.portal_cooldown = self.portal_cooldown.saturating_sub(1);
         }
         self.clouds.tick(self.seasons.time);
+        self.tick_held_object();
         self.update_sensors();
-        self.scheduled_blocks();
+        let activators = self.scheduled_blocks();
         self.grow_random_blocks();
         self.tick_machines();
+        // Items emitted by a pulse enter the next basket collection pass.
+        for p in activators {
+            self.fire_activator(p);
+        }
         if input.sneak || self.player.dead {
             self.dismount();
         }

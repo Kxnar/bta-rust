@@ -1049,8 +1049,10 @@ fn live_typed_tiles() {
             Container::Activator {
                 slots,
                 stack_selector,
+                locked_slots,
             } => {
                 assert_eq!(*stack_selector, 3);
+                assert_eq!(*locked_slots, 0x101);
                 assert_eq!(slots[1], apple);
             }
             Container::Sensor { active, .. } => assert!(!active),
@@ -1175,4 +1177,45 @@ fn live_kill_scores_and_drop_clumping() {
         .collect();
     assert_eq!(sizes, expected);
     assert!(rows.next().is_none());
+}
+
+#[test]
+fn native_carried_chest_payload_matches_sim_pickup() {
+    use bta_core::nbt::read_named_root;
+    use bta_world::{BlockPos, ChunkPos, InputFrame, Sim, World};
+    if !jar_present() {
+        return;
+    }
+    let bytes = live_oracle(&[vec!["carry".into(), "FLAT".into(), "0".into()]]);
+    let (_, native) = read_named_root(&mut &bytes[..]).unwrap();
+    let chest = native.get("entity").unwrap();
+    let source = BlockPos { x: 4, y: 7, z: 6 };
+    let cp = ChunkPos { x: 0, z: 0 };
+    let mut chunk = WorldGenerator::new(0, WorldType::Flat).generate(cp.x, cp.z);
+    let section = chunk.sections[0].as_mut().unwrap();
+    section.set_block(source.x as usize, source.y as usize, source.z as usize, 683);
+    section.set_meta(
+        source.x as usize,
+        source.y as usize,
+        source.z as usize,
+        0xb3,
+    );
+    chunk.tile_entities.push(chest.clone());
+    let mut world = World::new(0, WorldType::Flat);
+    world.insert_chunk(chunk, false);
+    let mut sim = Sim::new(world).unwrap();
+    sim.player.position = glam::DVec3::new(4.5, 7., 4.5);
+    sim.player.pitch = 40.;
+    sim.inventory.slots = [None; 36];
+    sim.step(InputFrame {
+        use_pressed: true,
+        sneak: true,
+        ..Default::default()
+    })
+    .unwrap();
+    let held = sim.player.held_object.unwrap();
+    assert_eq!(native.get_string("type"), Some("block"));
+    assert_eq!(i32::from(held.block), native.get_int("block").unwrap());
+    assert_eq!(i16::from(held.meta), native.get_short("meta").unwrap());
+    assert_eq!(held.entity.as_ref(), Some(chest));
 }

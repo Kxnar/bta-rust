@@ -20,6 +20,7 @@ pub enum Container {
     Activator {
         slots: [Option<ItemStack>; 9],
         stack_selector: u8,
+        locked_slots: u16,
     },
     Sensor {
         range: i32,
@@ -71,6 +72,7 @@ impl Container {
             561 => Some(Self::Activator {
                 slots: [None; 9],
                 stack_selector: 0,
+                locked_slots: 0,
             }),
             500 | 501 => Some(Self::Sensor {
                 range: 4,
@@ -162,6 +164,7 @@ impl Container {
             }
             "minecraft:activator" => Some(Self::Activator {
                 slots: decode_slots(t),
+                locked_slots: t.get_short("LockedSlots").unwrap_or(0) as u16,
                 stack_selector: t.get_byte("Selector").unwrap_or(0) as u8 % 9,
             }),
             "minecraft:sensor" => Some(Self::Sensor {
@@ -260,7 +263,12 @@ impl Container {
                 fields.insert("Colors".into(), Tag::ByteArray(packed));
                 "minecraft:flag"
             }
-            Self::Activator { stack_selector, .. } => {
+            Self::Activator {
+                stack_selector,
+                locked_slots,
+                ..
+            } => {
+                fields.insert("LockedSlots".into(), Tag::Short(*locked_slots as i16));
                 fields.insert("Selector".into(), Tag::Byte(*stack_selector as i8));
                 "minecraft:activator"
             }
@@ -414,6 +422,50 @@ fn basket_entry(t: &Tag) -> Option<((u16, i16), u32)> {
         ),
         u32::try_from(t.get_short("Count")?).ok()?,
     ))
+}
+
+pub(crate) const BASKET_CAPACITY: u64 = 1728;
+
+pub(crate) fn basket_units(entries: &[Tag], blocks: &crate::BlockTable) -> u64 {
+    entries
+        .iter()
+        .filter_map(basket_entry)
+        .map(|((id, _), count)| u64::from(count) * u64::from(blocks.basket_unit_cost(id)))
+        .sum()
+}
+
+fn basket_data_matters(entry: &Tag) -> bool {
+    entry
+        .get("Data")
+        .and_then(Tag::as_compound)
+        .is_some_and(|data| {
+            data.len() > 2 || data.contains_key("State") || data.contains_key("Charges")
+        })
+}
+
+pub(crate) fn add_basket_stack(entries: &mut Vec<Tag>, stack: ItemStack, original: Option<&Tag>) {
+    let mut fields = crate::save_state::write_stack(stack, original);
+    fields.remove("Expanded");
+    fields.remove("Slot");
+    fields
+        .entry("Data".into())
+        .or_insert_with(|| Tag::Compound(Compound::new()));
+    fields.insert("Count".into(), Tag::Short(stack.count as i16));
+    let incoming = Tag::Compound(fields);
+    for entry in entries.iter_mut() {
+        if entry.get_short("id") == incoming.get_short("id")
+            && entry.get_short("Damage").unwrap_or(0) == incoming.get_short("Damage").unwrap_or(0)
+            && (!(basket_data_matters(entry) || basket_data_matters(&incoming))
+                || entry.get("Data") == incoming.get("Data"))
+        {
+            let count = entry.get_short("Count").unwrap_or(0) + stack.count as i16;
+            if let Tag::Compound(fields) = entry {
+                fields.insert("Count".into(), Tag::Short(count));
+            }
+            return;
+        }
+    }
+    entries.push(incoming);
 }
 
 // Java can store several distinct item tags with the same id and damage.

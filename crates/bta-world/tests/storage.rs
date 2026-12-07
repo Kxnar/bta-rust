@@ -607,3 +607,66 @@ fn native_hotbar_sleep_score_and_tile_checkpoint() -> io::Result<()> {
     assert_eq!(fields.get("HotbarOffset"), Some(&Tag::Int(27)));
     Ok(())
 }
+
+#[test]
+fn held_object_native_checkpoint_and_reopen() -> io::Result<()> {
+    use bta_core::nbt::NbtTag as Tag;
+    let tmp = Temp::new()?;
+    let mut sim = Sim::new(World::create_new(&tmp.0, "Carry", 66, WorldType::Flat)?)?;
+    sim.player.position = glam::DVec3::new(4.5, 7., 4.5);
+    sim.player.pitch = 40.;
+    sim.inventory.slots = [None; 36];
+    let source = BlockPos { x: 4, y: 7, z: 6 };
+    sim.world.set_block(source, BASKET, 0);
+    let items = [((STONE, 3), 126), ((QUIVER, 0), 1)].into();
+    assert!(sim.set_basket(source, items));
+    sim.step(InputFrame {
+        sneak: true,
+        use_pressed: true,
+        ..Default::default()
+    })?;
+    let expected = sim.player.held_object.clone().unwrap();
+    sim.save_dirty_chunks()?;
+    drop(sim);
+
+    let mut sim = Sim::new(World::open_save_dir(&tmp.0)?)?;
+    assert_eq!(sim.world.block(source), AIR);
+    assert_eq!(sim.player.held_object, Some(expected.clone()));
+    let player = sim
+        .world
+        .storage
+        .as_ref()
+        .unwrap()
+        .level
+        .player
+        .as_ref()
+        .unwrap();
+    let held = player.get("HeldObject").unwrap();
+    assert_eq!(held.get_string("type"), Some("block"));
+    assert_eq!(held.get("block"), Some(&Tag::Int(i32::from(BASKET))));
+    assert_eq!(held.get("meta"), Some(&Tag::Short(0)));
+    assert_eq!(held.get("entity"), expected.entity.as_ref());
+
+    sim.step(InputFrame {
+        commands: vec![InputCommand::DropItem],
+        ..Default::default()
+    })?;
+    sim.save_dirty_chunks()?;
+    drop(sim);
+    let sim = Sim::new(World::open_save_dir(&tmp.0)?)?;
+    assert!(sim.player.held_object.is_none());
+    let player = sim
+        .world
+        .storage
+        .as_ref()
+        .unwrap()
+        .level
+        .player
+        .as_ref()
+        .unwrap();
+    assert!(player.get("HeldObject").is_none());
+    assert!(sim.tile_entities().any(
+        |(_, c)| matches!(c, Container::Basket { items } if items.get(&(STONE, 3)) == Some(&126))
+    ));
+    Ok(())
+}

@@ -1294,6 +1294,7 @@ mod gallery {
             bta_world::containers::Container::Activator {
                 slots: act,
                 stack_selector: 2,
+                locked_slots: 0,
             },
         );
         sim.world.set_block(machine_pos(4), tiles::FLAG, 0);
