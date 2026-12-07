@@ -20,7 +20,9 @@ PRISM = Path.home() / ".local/share/PrismLauncher"
 DEFAULT_JAR = PRISM / "libraries/net/betterthanadventure/bta-client/v8.0.1/bta-client-v8.0.1-client.jar"
 DEFAULT_REGION = PRISM / "instances/bta.v8.0.1.mmc/minecraft/saves/New World/dimensions/0/region/r.0.2.mcr"
 DEFAULT_PROBE = ROOT / "target/debug/bta-rust"
-SUITES = ("rng", "noise", "chunk-gen", "lightmap", "save")
+CORE_SUITES = ("rng", "noise", "chunk-gen", "lightmap", "save")
+EXTENDED_SUITES = ("decorated", "world-types", "atmosphere", "registry")
+SUITES = (*CORE_SUITES, *EXTENDED_SUITES)
 
 
 class ParityError(Exception):
@@ -67,8 +69,50 @@ def fixtures(suite, region, coords):
             for colorized in ("false", "true")
         ],
         "save": [("chunk-read", str(region), *map(str, coords))],
+        "decorated": [
+            ("chunk-decorated", "overworld.default", "12345", "6", "-38"),
+            ("chunk-decorated", "overworld.default", "12345", "6", "-37"),
+            ("chunk-decorated", "overworld.default", "12345", "7", "-38"),
+            ("chunk-decorated", "nether.default", "12345", "0", "0"),
+            ("chunk-decorated", "nether.beta_173", "12345", "0", "0"),
+        ],
+        "world-types": [
+            ("chunk-gen-real", world, "12345", "0", "0")
+            for world in (
+                "nether.default",
+                "nether.beta_173",
+                "overworld.floating",
+                "overworld.hell",
+                "overworld.winter",
+                "overworld.woods",
+                "overworld.paradise",
+                "overworld.inland",
+                "overworld.amplified",
+                "overworld.retro",
+                "empty",
+            )
+        ],
+        "atmosphere": [
+            ("atmosphere", "overworld.default", "12345", "6000", "100.5", "72.0", "-600.5"),
+            ("atmosphere", "overworld.default", "12345", "12100", "100.5", "72.0", "-600.5"),
+            ("atmosphere", "flat", "0", "6000", "0.5", "11.0", "0.5"),
+            ("atmosphere", "overworld.extended", "12345", "6000", "0.5", "80.0", "0.5"),
+            ("atmosphere", "overworld.floating", "12345", "6000", "0.5", "80.0", "0.5"),
+            ("atmosphere", "overworld.hell", "12345", "6000", "0.5", "80.0", "0.5"),
+            ("atmosphere", "overworld.winter", "12345", "6000", "0.5", "80.0", "0.5"),
+            ("atmosphere", "nether.default", "12345", "6000", "0.5", "100.0", "0.5"),
+        ],
+        "registry": [("registry-summary",)],
     }
-    for group in SUITES if suite == "all" else (suite,):
+    if suite == "all":
+        groups = CORE_SUITES
+    elif suite == "full":
+        groups = SUITES
+    elif suite == "extended":
+        groups = EXTENDED_SUITES
+    else:
+        groups = (suite,)
+    for group in groups:
         yield from cases[group]
 
 
@@ -229,7 +273,7 @@ def run_suite(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--jar", type=Path, default=Path(os.environ.get("BTA_JAR") or DEFAULT_JAR))
-    parser.add_argument("--suite", choices=(*SUITES, "all"), default="all")
+    parser.add_argument("--suite", choices=(*SUITES, "all", "extended", "full"), default="all")
     parser.add_argument("--oracle-only", action="store_true", help="write Java results to target/oracle/smoke.json")
     parser.add_argument("--probe-bin", type=Path, default=DEFAULT_PROBE, help="Rust probe executable (target/debug/bta-rust)")
     parser.add_argument("--region", type=Path, default=DEFAULT_REGION, help="McRegion fixture")
