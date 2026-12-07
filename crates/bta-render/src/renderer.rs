@@ -621,6 +621,12 @@ impl BtaRenderer {
             0.
         };
         let sky = atmosphere.sky_color;
+        // FogManager.setupFog: maxDistance = RENDER_DISTANCE.highest (32) * 16 = 512.
+        // fogEnd clamps against 512 * weatherScale (not farPlane * weatherScale), while
+        // fogStart = fogEnd * 0.25 * weatherScale.
+        let weather_fog_scale = plan.fog_distance_scale.clamp(0.05, 1.);
+        let fog_end = dist.min(512. * weather_fog_scale);
+        let fog_start_frac = 0.25 * weather_fog_scale;
         let globals = Globals {
             sunrise: atmosphere.sunrise_sunset_color.unwrap_or([0.; 4]),
             clouds: [
@@ -633,12 +639,7 @@ impl BtaRenderer {
             vp,
             inv_vp: vp.inverse(),
             camera_distance: eye.extend(dist).to_array(),
-            fog: [
-                fog[0],
-                fog[1],
-                fog[2],
-                dist * plan.fog_distance_scale.clamp(0.05, 1.),
-            ],
+            fog: [fog[0], fog[1], fog[2], fog_end],
             sky_angle: [sky[0], sky[1], sky[2], atmosphere.celestial_angle],
             screen: [
                 width as f32,
@@ -650,7 +651,7 @@ impl BtaRenderer {
                 n,
                 u32::from(g.supports_mdi_count),
                 u32::from(g.format().is_srgb()),
-                0,
+                fog_start_frac.to_bits(),
             ],
             effects: [
                 plan.celestial_alpha,

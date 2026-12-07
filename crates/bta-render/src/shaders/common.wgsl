@@ -33,10 +33,12 @@ fn display_color(color: vec4f) -> vec4f {
 }
 
 fn radial_fog(d: f32) -> f32 {
-    // FogManager: water EXP 0.1, lava EXP 2.0, Nether linear from the eye.
+    // FogManager: water EXP 0.1, lava EXP 2.0, Nether linear from the eye,
+    // Overworld linear from fogEnd * 0.25 * weatherScale to fogEnd.
     let mode = u32(g.effects.y + 0.5);
     if mode == 1u { return 1. - exp(-0.1 * d); }
     if mode == 2u { return 1. - exp(-2. * d); }
     if mode == 3u { return clamp(d / g.fog.w, 0., 1.); }
-    return clamp((d / g.fog.w - 0.25) / 0.75, 0., 1.);
+    let start_frac = bitcast<f32>(g.flags.w);
+    return clamp((d / g.fog.w - start_frac) / max(1. - start_frac, 0.0001), 0., 1.);
 }
