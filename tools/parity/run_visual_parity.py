@@ -270,6 +270,28 @@ def extended_shots(saves_dir: Path) -> list[dict]:
     return shots
 
 
+def full_ui_shots(saves_dir: Path) -> list[dict]:
+    """Capture the stock client menus and first-person video settings."""
+    save = saves_dir / "flat test"
+    # Keep required shots in the manifest even if the save is missing. The runner
+    # then reports which fixture is needed instead of passing an incomplete group.
+    flat = {"kind": "world", "save": save.name, "camera": [0.5, 11.0, 0.5, 45.0, 18.0],
+            "time": 6000, "hud": True}
+    shots = [dict(flat, name="fov_103_hand", fov=103.0)]
+    for name, value in [("moody", 0.0), ("bright", 1.0)]:
+        shots.append(dict(flat, name=f"brightness_{name}", brightness=value, gamma=0.5,
+                          time=14000, hud=False))
+    for name, screen in [
+        ("flat_creative", "creative"), ("options_general", "options_general"),
+        ("options_video", "options_video"), ("options_controls", "options_controls"),
+        ("guidebook_cover", "guidebook"), ("photo_mode_flat", "photo_mode"),
+    ]:
+        shots.append(dict(flat, name=name, screen=screen))
+    shots.append({"name": "create_world", "kind": "screen", "screen": "create_world"})
+    shots.append(dict(flat, name="stats_screen", screen="stats"))
+    return shots
+
+
 def compute_metrics(java_img: Image.Image, rust_img: Image.Image) -> tuple[dict, Image.Image]:
     """Compute MAE, RMSE, PSNR, SSIM, and mean RGB bias; return (metrics, diff_heatmap)."""
     a = java_img.convert("RGB")
@@ -475,8 +497,9 @@ def run_rust_shot(rust_bin: Path, shot: dict, saves_dir: Path, width: int, heigh
         cmd += ["--dimension", str(shot["dimension"])]
     if shot.get("weather"):
         cmd += ["--weather", str(shot["weather"])]
-    if shot.get("screen"):
-        cmd += ["--screen", str(shot["screen"])]
+    for option in ("fov", "brightness", "gamma", "gui_scale", "screen"):
+        if shot.get(option) is not None:
+            cmd += ["--" + option.replace("_", "-"), str(shot[option])]
 
     proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=180)
     if proc.returncode != 0:
@@ -494,6 +517,7 @@ def main() -> int:
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("--render-distance", type=int, default=8)
     parser.add_argument("--shots-file", type=Path, help="Optional JSON file overriding the default shot list")
+    parser.add_argument("--full-ui", action="store_true", help="Include creative and settings screens, FOV and lighting shots")
     parser.add_argument("--extended", action="store_true", help="Include extended Nether, weather, and GUI shots")
     parser.add_argument("--only", nargs="+", help="Run only named shots")
     parser.add_argument("--java-only", action="store_true", help="Only capture Java BTA reference PNGs")
@@ -513,6 +537,8 @@ def main() -> int:
         shots = default_shots(saves_dir)
         if args.extended:
             shots += extended_shots(saves_dir)
+        if args.full_ui:
+            shots += full_ui_shots(saves_dir)
     if args.only:
         wanted = set(args.only)
         shots = [s for s in shots if s["name"] in wanted]
@@ -574,7 +600,7 @@ def main() -> int:
                 "--report", str(java_report_path),
             ]
             print(f"Running Java BTA 8.0.1 hidden-GLFW oracle ({len(java_shots)} shots)...", flush=True)
-            proc = subprocess.run(cmd, cwd=game_dir, capture_output=True, text=True, timeout=300)
+            proc = subprocess.run(cmd, cwd=game_dir, capture_output=True, text=True, timeout=max(300, 75 * len(java_shots)))
             if proc.returncode != 0:
                 print(f"FAIL Java visual oracle exited {proc.returncode}", file=sys.stderr)
                 print(proc.stdout[-2000:], file=sys.stderr)
@@ -585,6 +611,7 @@ def main() -> int:
                 print(proc.stdout[-2000:], file=sys.stderr)
                 return 1
             java_meta = json.loads(java_report_path.read_text(encoding="utf-8"))
+            shutil.copyfile(java_report_path, OUT_ROOT / "java_report.json")
             print(f"Java GL: {java_meta.get('gl_renderer')} ({java_meta.get('gl_version')})", flush=True)
 
     report = {
@@ -598,6 +625,10 @@ def main() -> int:
     if args.java_only:
         for s in shots:
             p = java_dir / f"{s['name']}.png"
+            with Image.open(p) as image:
+                image.load()
+                if image.size != (args.width, args.height):
+                    raise ValueError(f"{p}: unexpected framebuffer size {image.size}")
             print(f"JAVA  {s['name']:<24} -> {p}")
         return 0
 

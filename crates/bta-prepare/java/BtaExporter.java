@@ -18,6 +18,10 @@ import com.google.gson.JsonNull;
 import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
+import com.mojang.nbt.NbtIo;
+import com.mojang.nbt.tags.CompoundTag;
+import java.io.ByteArrayOutputStream;
+import java.io.DataOutputStream;
 import java.io.File;
 import java.io.InputStream;
 import java.io.InputStreamReader;
@@ -95,6 +99,9 @@ import net.minecraft.core.item.ItemArmor;
 import net.minecraft.core.item.ItemFood;
 import net.minecraft.core.item.ItemStack;
 import net.minecraft.core.item.Items;
+import net.minecraft.core.lang.I18n;
+import net.minecraft.core.player.inventory.menu.MenuInventoryCreative;
+import org.useless.dragonfly.DisplayPos;
 import net.minecraft.core.item.block.ItemBlock;
 import net.minecraft.core.item.material.ToolMaterial;
 import net.minecraft.core.item.tool.ItemTool;
@@ -226,6 +233,8 @@ public final class BtaExporter {
         bundle.add("block_properties", blockProperties);
         phase("blocks", t0);
 
+        I18n.initialize("en_US");
+        JsonObject subtypeKeys = new JsonObject();
         JsonArray items = new JsonArray();
         JsonArray itemBindings = new JsonArray();
         JsonObject renderHints = new JsonObject();
@@ -233,11 +242,15 @@ public final class BtaExporter {
         for (int id = 0; id <= Item.highestItemId && id < Item.itemsList.length; id++) {
             Item it = Item.itemsList[id];
             if (it == null) continue;
-            exportItem(it, itemModels, items, itemBindings);
+            JsonObject hint = exportItemRenderHint(it, itemModels);
+            exportItem(it, itemModels, items, itemBindings, hint);
+            subtypeKeys.add(Integer.toString(id), exportSubtypeNames(it));
             itemProperties.add(Integer.toString(id), exportItemProperties(it, registeredBlocks, toolMaterials));
-            renderHints.add(Integer.toString(it.id), exportItemRenderHint(it, itemModels));
+            renderHints.add(Integer.toString(it.id), hint);
         }
         bundle.add("items", items);
+        bundle.add("creative_catalog", exportCreativeCatalog(itemModels));
+        bundle.add("subtype_keys", subtypeKeys);
         bundle.add("item_properties", itemProperties);
         bundle.add("biomes", exportBiomes());
         exportRecipes(bundle);
@@ -395,17 +408,35 @@ public final class BtaExporter {
         addNullable(o, "json_model", json0);
 
         JsonObject variants = new JsonObject();
-        for (int meta = 1; meta < 16; meta++) {
-            String[] tex = sideTextures(model, meta);
-            String json = jsonModel(model, meta);
-            boolean texDiffers = false;
-            for (int i = 0; i < 6; i++) {
-                if (!Objects.equals(tex[i], base[i])) texDiffers = true;
+        int metaCount = model != null && model.getClass().getSimpleName().contains("Painted") ? 256 : 16;
+        String[][] textures = new String[metaCount][];
+        String[] models = new String[metaCount];
+        textures[0] = base;
+        models[0] = json0;
+        for (int meta = 1; meta < metaCount; meta++) {
+            textures[meta] = sideTextures(model, meta);
+            models[meta] = jsonModel(model, meta);
+        }
+        // Keep just the bits that change the dispatcher result. For example, a
+        // painted stair uses the high nibble, and a slab also uses two shape bits.
+        int mask = 0;
+        for (int bit = 1; bit < metaCount; bit <<= 1) {
+            for (int meta = 0; meta < metaCount; meta++) {
+                int other = meta ^ bit;
+                if (!Objects.equals(models[meta], models[other]) ||
+                    !java.util.Arrays.equals(textures[meta], textures[other])) {
+                    mask |= bit;
+                    break;
+                }
             }
-            if (!texDiffers && Objects.equals(json, json0)) continue;
+        }
+        o.addProperty("meta_mask", mask);
+        for (int meta = 1; meta < metaCount; meta++) {
+            if ((meta & mask) != meta) continue;
+            if (Objects.equals(models[meta], json0) && java.util.Arrays.equals(textures[meta], base)) continue;
             JsonObject v = new JsonObject();
-            addNullable(v, "json_model", json);
-            v.add("side_textures", toArray(tex));
+            addNullable(v, "json_model", models[meta]);
+            v.add("side_textures", toArray(textures[meta]));
             v.addProperty("rot_x", 0);
             v.addProperty("rot_y", 0);
             variants.add(Integer.toString(meta), v);
@@ -520,7 +551,7 @@ public final class BtaExporter {
 
     // ------------------------------------------------------------------- items
 
-    private static void exportItem(Item it, ItemModelDispatcher models, JsonArray items, JsonArray bindings) {
+    private static void exportItem(Item it, ItemModelDispatcher models, JsonArray items, JsonArray bindings, JsonObject hint) {
         JsonObject o = new JsonObject();
         o.addProperty("id", it.id);
         o.addProperty("namespace_id", str(it.namespaceID));
@@ -556,7 +587,97 @@ public final class BtaExporter {
         b.addProperty("item_id", it.id);
         addNullable(b, "icon_texture", icon);
         b.addProperty("is_block_model", blockModel);
+        b.add("should_render_3d", hint.get("render_3d"));
+        b.add("model_class", hint.get("model"));
+        ItemModel model = stack == null ? null : models.getDispatch(stack);
+        DisplayPos pos = model instanceof ItemModelStandard ? ((ItemModelStandard) model).getDisplayPos(DisplayPos.GUI) : null;
+        if (pos != null) {
+            JsonObject transform = new JsonObject();
+            transform.add("translation", vector(pos.tx, pos.ty, pos.tz));
+            transform.add("rotation", vector(pos.rx, pos.ry, pos.rz));
+            transform.add("scale", vector(pos.sx, pos.sy, pos.sz));
+            b.add("gui_transform", transform);
+        }
         bindings.add(b);
+    }
+
+    private static JsonArray vector(float x, float y, float z) {
+        JsonArray a = new JsonArray();
+        a.add(x);
+        a.add(y);
+        a.add(z);
+        return a;
+    }
+
+    private static JsonObject stackName(String key) {
+        JsonObject o = new JsonObject();
+        o.addProperty("item_key", key);
+        o.addProperty("display_name", I18n.getInstance().translateKey(key + ".name"));
+        return o;
+    }
+
+    private static JsonArray exportCreativeCatalog(ItemModelDispatcher models) throws Exception {
+        JsonArray slots = new JsonArray();
+        for (ItemStack stack : MenuInventoryCreative.creativeContents) {
+            if (stack == null) {
+                slots.add(JsonNull.INSTANCE);
+                continue;
+            }
+            JsonObject o = stackName(stack.getItemKey());
+            o.addProperty("id", stack.itemID);
+            o.addProperty("count", stack.stackSize);
+            o.addProperty("meta", stack.getMetadata());
+            ItemModel model = models.getDispatch(stack);
+            addNullable(o, "icon_texture", iconName(safe(() -> model.getIcon(null, stack))));
+            JsonArray nbt = new JsonArray();
+            CompoundTag data = stack.getData();
+            if (data != null && !data.getValues().isEmpty()) {
+                ByteArrayOutputStream bytes = new ByteArrayOutputStream();
+                NbtIo.write(data, new DataOutputStream(bytes));
+                for (byte b : bytes.toByteArray()) nbt.add(Byte.toUnsignedInt(b));
+            }
+            o.add("nbt", nbt);
+            slots.add(o);
+        }
+        return slots;
+    }
+
+    private static JsonObject exportSubtypeNames(Item item) {
+        // Probe both nibbles, including orientation bits on painted stairs and slabs.
+        ItemStack probe = new ItemStack(item);
+        String[] keys = new String[256];
+        for (int meta = 0; meta < keys.length; meta++) {
+            probe.setMetadata(meta);
+            keys[meta] = probe.getItemKey();
+        }
+        int mask = -1;
+        // Unlike the dye families, coal checks for exact equality with metadata 1.
+        if (!(item instanceof net.minecraft.core.item.ItemCoal)) {
+            for (int candidate : new int[]{0, 15, 240, 255}) {
+                boolean matches = true;
+                for (int i = 0; i < keys.length; i++) {
+                    if (!keys[i].equals(keys[i & candidate])) {
+                        matches = false;
+                        break;
+                    }
+                }
+                if (matches) {
+                    mask = candidate;
+                    break;
+                }
+            }
+        }
+        JsonObject names = new JsonObject();
+        names.addProperty("meta_mask", mask);
+        names.add("default", stackName(keys[0]));
+        JsonObject variants = new JsonObject();
+        for (int meta = 1; meta < keys.length; meta++) {
+            if ((meta & mask) == meta && !keys[meta].equals(keys[0])) {
+                variants.add(Integer.toString(meta), stackName(keys[meta]));
+            }
+        }
+        names.add("variants", variants);
+        return names;
     }
 
     private static JsonObject exportItemProperties(Item item, List<Block<?>> blocks,

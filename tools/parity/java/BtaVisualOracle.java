@@ -1,7 +1,13 @@
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.ScreenCreateWorld;
 import net.minecraft.client.gui.ScreenPause;
+import net.minecraft.client.gui.ScreenPhotoMode;
+import net.minecraft.client.gui.ScreenStats;
+import net.minecraft.client.gui.guidebook.ScreenGuidebook;
+import net.minecraft.client.gui.options.ScreenOptions;
+import net.minecraft.client.gui.options.data.OptionsPages;
 import net.minecraft.client.gui.container.ScreenInventory;
 import net.minecraft.client.gui.container.ScreenInventoryCreative;
 import net.minecraft.client.option.GameSettings;
@@ -54,18 +60,21 @@ public final class BtaVisualOracle {
 
     static final class Shot {
         String name;
-        String kind = "world"; // "title" | "world"
+        String kind = "world"; // "title" | "screen" | "world"
         String save;           // save folder name inside <game-dir>/saves/
         Long create_seed;      // optional: create a fresh world with this seed
         String world_type;     // optional: "overworld" | "flat" | "extended" | "retro" | "winter" | "hell" | "woods" | "floating" | "paradise" | "inland" | "amplified" | "islands" | "beta_173" | "empty"
         Integer dimension;     // optional: 0 (overworld), 1 (nether)
         String weather;        // optional: "clear" | "rain" | "snow" | "storm" | "fog"
-        String screen;         // optional: "pause" | "inventory" | "creative"
+        String screen;
         double[] camera;       // [eyeX, eyeY, eyeZ, yaw, pitch]
         Long time;             // optional world time override
         boolean hud = false;   // true = normal HUD+hand (immersiveMode=0), false = world only (immersiveMode=2)
         boolean smooth_lighting = true;
-        Float fov;             // optional vertical FOV in degrees (BTA GameSettings.FOV is normalized 0..1 -> 30..110 deg)
+        Float fov;             // vertical world FOV in degrees
+        Float brightness;
+        Float gamma;
+        Integer gui_scale;
         int max_settle_frames = 80;
         String out;            // absolute output PNG path
     }
@@ -230,13 +239,17 @@ public final class BtaVisualOracle {
         mc.thePlayer.onGround = false;
     }
 
-    private static void applySettings(Manifest manifest, Shot shot) {
+    private static void applySettings(Minecraft mc, Manifest manifest, Shot shot) {
         GameSettings.RENDER_DISTANCE.set(manifest.render_distance);
         GameSettings.VIEW_BOBBING.set(false);
         GameSettings.AMBIENT_OCCLUSION.set(shot.smooth_lighting);
         GameSettings.THIRD_PERSON_VIEW.set(0);
         GameSettings.IMMERSIVE_MODE.set(shot.hud ? 0 : 2);
         GameSettings.CHUNK_REBUILDS_PER_FRAME.set(GameSettings.CHUNK_REBUILDS_PER_FRAME.highest);
+        GameSettings.BRIGHTNESS.set(shot.brightness == null ? GameSettings.BRIGHTNESS.getDefaultValue() : shot.brightness);
+        GameSettings.GAMMA.set(shot.gamma == null ? GameSettings.GAMMA.getDefaultValue() : shot.gamma);
+        GameSettings.GUI_SCALE.set(shot.gui_scale == null ? GameSettings.GUI_SCALE.getDefaultValue() : shot.gui_scale);
+        mc.resolution.setScale(GameSettings.GUI_SCALE.value);
         if (shot.fov != null) {
             // WorldRenderer.getFOVModifier: fov = (int)(camera.getFov() * 100.0 + 30.0).
             float norm = Math.max(0.0f, Math.min(1.0f, (shot.fov - 30.0f) / 100.0f));
@@ -245,6 +258,22 @@ public final class BtaVisualOracle {
             // Exact BTA 8.0.1 default GameSettings.FOV (0.40140846f -> 70 degrees).
             GameSettings.FOV.set(0.40140846f);
         }
+    }
+
+    private static void openScreen(Minecraft mc, String screen) {
+        mc.displayScreen(switch (screen) {
+            case "pause" -> new ScreenPause();
+            case "inventory" -> new ScreenInventory(mc.thePlayer);
+            case "creative" -> new ScreenInventoryCreative(mc.thePlayer);
+            case "options_general" -> new ScreenOptions(null, OptionsPages.GENERAL);
+            case "options_video" -> new ScreenOptions(null, OptionsPages.VIDEO);
+            case "options_controls" -> new ScreenOptions(null, OptionsPages.CONTROLS);
+            case "guidebook" -> new ScreenGuidebook(null);
+            case "photo_mode" -> new ScreenPhotoMode();
+            case "create_world" -> new ScreenCreateWorld(null);
+            case "stats" -> new ScreenStats(null, mc.statsCounter);
+            default -> throw new IllegalArgumentException("Unknown screen " + screen);
+        });
     }
 
     private static void openWorld(Minecraft mc, Shot shot, String loadedWorldKey) {
@@ -343,17 +372,18 @@ public final class BtaVisualOracle {
         try {
             for (Shot shot : manifest.shots) {
                 long t0 = System.nanoTime();
-                applySettings(manifest, shot);
+                applySettings(mc, manifest, shot);
                 Map<String, Object> entry = new LinkedHashMap<>();
                 entry.put("name", shot.name);
                 entry.put("kind", shot.kind);
                 entry.put("out", shot.out);
 
-                if ("title".equalsIgnoreCase(shot.kind)) {
+                if ("title".equalsIgnoreCase(shot.kind) || "screen".equalsIgnoreCase(shot.kind)) {
                     if (mc.currentWorld != null) {
                         mc.changeWorld(null);
                         currentWorldKey = null;
                     }
+                    if ("screen".equalsIgnoreCase(shot.kind)) openScreen(mc, shot.screen);
                     for (int i = 0; i < 4; i++) {
                         renderFrame(mc);
                         window.update();
@@ -460,12 +490,7 @@ public final class BtaVisualOracle {
                         net.minecraft.client.render.colorizer.Colorizers.update(true);
                     }
                     if (shot.screen != null && !shot.screen.isEmpty()) {
-                        switch (shot.screen.toLowerCase()) {
-                            case "pause" -> mc.displayScreen(new ScreenPause());
-                            case "inventory" -> mc.displayScreen(new ScreenInventory(mc.thePlayer));
-                            case "creative" -> mc.displayScreen(new ScreenInventoryCreative(mc.thePlayer));
-                            default -> {}
-                        }
+                        openScreen(mc, shot.screen);
                     }
                     renderFrame(mc);
                     saveFramebufferPng(manifest.width, manifest.height, Path.of(shot.out));
@@ -482,11 +507,15 @@ public final class BtaVisualOracle {
                                 mc.activeCamera.getXRot(1.0f)
                         ));
                         entry.put("actual_fov", mc.activeCamera.getFov());
+                        entry.put("world_fov_degrees", (int) (mc.activeCamera.getFov() * 100.0 + 30.0));
                     }
                     if (mc.currentWorld != null) {
                         entry.put("world_time", mc.currentWorld.getWorldTime());
                     }
                 }
+                entry.put("brightness", GameSettings.BRIGHTNESS.get());
+                entry.put("gamma", GameSettings.GAMMA.get());
+                entry.put("gui_scale", mc.resolution.getScale());
                 entry.put("elapsed_ms", (System.nanoTime() - t0) / 1e6);
                 results.add(entry);
             }

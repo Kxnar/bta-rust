@@ -4,13 +4,17 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SoundEntry {
     /// File path relative to `sounds/` (e.g. `mob/sheep1.ogg`) or, if `is_event`, another event name.
     pub name: String,
     pub is_event: bool,
+    pub title: Option<String>,
+    /// MusicToast artist (the `author` field in BTA sounds.json).
+    pub artist: Option<String>,
     pub volume: f32,
     pub pitch: f32,
     pub weight: u32,
@@ -18,18 +22,19 @@ pub struct SoundEntry {
     pub attenuation_distance: Option<f32>,
 }
 
-#[derive(Debug, Clone, Default, PartialEq)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SoundEvent {
     pub subtitle: Option<String>,
     pub sounds: Vec<SoundEntry>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SoundIndex {
     pub events: BTreeMap<String, SoundEvent>,
     /// Paths from `mojangSounds.json` (relative to the legacy resources root).
     pub legacy_files: Vec<String>,
     /// Directories searched (in order) when resolving files.
+    #[serde(skip)]
     pub roots: Vec<PathBuf>,
 }
 
@@ -56,6 +61,8 @@ fn parse_entry(v: &Value) -> Option<SoundEntry> {
     let base = SoundEntry {
         name: String::new(),
         is_event: false,
+        title: None,
+        artist: None,
         volume: 1.0,
         pitch: 1.0,
         weight: 1,
@@ -72,6 +79,8 @@ fn parse_entry(v: &Value) -> Option<SoundEntry> {
             Some(SoundEntry {
                 name: o.get("name")?.as_str()?.to_string(),
                 is_event: o.get("type").and_then(Value::as_str) == Some("event"),
+                title: o.get("title").and_then(Value::as_str).map(str::to_owned),
+                artist: o.get("author").and_then(Value::as_str).map(str::to_owned),
                 volume: f("volume").unwrap_or(1.0) as f32,
                 pitch: f("pitch").unwrap_or(1.0) as f32,
                 weight: f("weight").unwrap_or(1.0).max(0.0) as u32,
@@ -164,6 +173,8 @@ mod tests {
         assert!(ev["mob.player.death"].sounds[0].is_event);
         let calm = &ev["music.calm"].sounds;
         assert!(calm[0].stream);
+        assert_eq!(calm[0].title.as_deref(), Some("x"));
+        assert_eq!(calm[0].artist.as_deref(), Some("y"));
         assert_eq!(calm[1].volume, 0.5);
         assert_eq!(calm[1].pitch, 1.2);
         assert_eq!(calm[1].attenuation_distance, Some(32.0));

@@ -5,7 +5,7 @@ use std::path::Path;
 use anyhow::Result;
 use rustc_hash::FxHashMap;
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Lang {
     pub entries: FxHashMap<String, String>,
 }
@@ -66,6 +66,19 @@ impl Lang {
             .get(&format!("{translation_key}.name"))
             .map(String::as_str)
             .unwrap_or_else(|| self.translate(translation_key))
+    }
+
+    pub fn item_stack_name<'a>(
+        &'a self,
+        registry: &'a bta_core::registry::RegistryBundle,
+        id: u16,
+        meta: i16,
+    ) -> Option<&'a str> {
+        let name = registry.subtype_name(id, meta)?;
+        Some(
+            self.get(&format!("{}.name", name.item_key))
+                .unwrap_or(&name.display_name),
+        )
     }
 
     pub fn len(&self) -> usize {

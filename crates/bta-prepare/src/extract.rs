@@ -47,8 +47,7 @@ pub fn gameplay_sprite(path: &str) -> Option<&str> {
         "block/breaking/",
         "environment/",
         "gui/container/",
-        "gui/sprites/screen/achievement/",
-        "gui/sprites/screen/guidebook/",
+        "gui/sprites/",
         "particle/",
     ];
     let exact = [

@@ -72,9 +72,23 @@ pub struct Colormaps {
 impl Colormaps {
     /// Load every PNG under `<colormap_dir>/<name>/<variant>.png`.
     pub fn load_dir(colormap_dir: &Path) -> Result<Self> {
+        Ok(Self::from_images(Self::decode_dir(colormap_dir)?))
+    }
+
+    pub fn from_images(images: BTreeMap<String, RgbaImage>) -> Self {
+        Self {
+            maps: images
+                .into_iter()
+                .map(|(k, v)| (k, Colormap::from_image(&v)))
+                .collect(),
+        }
+    }
+
+    /// Decode seasonal maps once when preparing the local binary cache.
+    pub fn decode_dir(colormap_dir: &Path) -> Result<BTreeMap<String, RgbaImage>> {
         let mut maps = BTreeMap::new();
         if !colormap_dir.is_dir() {
-            return Ok(Self { maps });
+            return Ok(maps);
         }
         for entry in std::fs::read_dir(colormap_dir)? {
             let entry = entry?;
@@ -92,13 +106,13 @@ impl Colormaps {
                 };
                 match RgbaImage::load(&p) {
                     Ok(img) => {
-                        maps.insert(format!("{name}/{variant}"), Colormap::from_image(&img));
+                        maps.insert(format!("{name}/{variant}"), img);
                     }
                     Err(e) => tracing::warn!("colormap {}: {e:#}", p.display()),
                 }
             }
         }
-        Ok(Self { maps })
+        Ok(maps)
     }
 
     /// `name/variant`, falling back to `name/default`.

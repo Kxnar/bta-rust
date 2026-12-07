@@ -180,7 +180,15 @@ fn build(
             let stats = extract::extract_jar(jar, staging)?;
             let splash_text = std::fs::read_to_string(staging.join(paths::SPLASHES_TXT))
                 .context("reading title splashes from the BTA JAR")?;
+            let assets = staging.join(paths::ASSETS_DIR);
             let gameplay = bta_assets::GameplayAssetsIndex {
+                lang: bta_assets::Lang::load_dir(&assets.join("lang/en_US"))?,
+                sounds: bta_assets::SoundIndex::load(
+                    &assets.join("sounds/sounds.json"),
+                    Some(&assets.join("sounds/mojangSounds.json")),
+                    Vec::new(),
+                )?,
+                colormaps: bta_assets::Colormaps::decode_dir(&assets.join("textures/colormap"))?,
                 splashes: splash_text
                     .lines()
                     // Match Java String.trim() in the BTA title-screen loader.
@@ -191,8 +199,16 @@ fn build(
                 sprites: stats.gameplay_sprites,
             };
             bta_assets::write_bin(&staging.join(paths::GAMEPLAY_ASSETS_BIN), &gameplay)?;
+            let textures = assets.join("textures");
+            let ui = (
+                bta_assets::GuiSprites::load(&textures, &staging.join(paths::BACKGROUNDS_DIR)),
+                bta_assets::EntityGeoLibrary::load(
+                    &assets.join("models/entity"),
+                    &textures.join("entity"),
+                ),
+            );
+            bta_assets::write_bin(&staging.join(paths::UI_ASSETS_BIN), &ui)?;
             let t_extract = t.elapsed();
-            let assets = staging.join(paths::ASSETS_DIR);
             let t = Instant::now();
             let lib = bta_assets::ModelLibrary::load_dir(&assets.join("models"))?;
             for (id, err) in &lib.errors {

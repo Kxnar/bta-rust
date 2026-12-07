@@ -51,11 +51,9 @@ pub const EAGER_GUI_TEXTURES: &[&str] = &[
 ];
 
 type SideAssets = (
-    Lang,
-    SoundIndex,
+    GameplayAssetsIndex,
     Colormaps,
     BTreeMap<String, RgbaImage>,
-    GameplayAssetsIndex,
     Duration,
 );
 
@@ -74,6 +72,9 @@ pub struct GameplayAssetsIndex {
     pub splashes: Vec<String>,
     #[serde(default)]
     pub sprites: BTreeSet<String>,
+    pub lang: Lang,
+    pub sounds: SoundIndex,
+    pub colormaps: BTreeMap<String, RgbaImage>,
 }
 
 /// Everything the game needs from a prepared cache.
@@ -174,28 +175,15 @@ impl PreparedAssets {
             });
             let side = s.spawn(|| -> Result<SideAssets> {
                 let t = Instant::now();
-                let gameplay = read_bin(&cache_dir.join(paths::GAMEPLAY_ASSETS_BIN))?;
-                let lang_dir = assets.join("lang/en_US");
-                let lang = if lang_dir.is_dir() {
-                    Lang::load_dir(&lang_dir)?
-                } else {
-                    Lang::default()
-                };
-                let sounds_json = assets.join("sounds/sounds.json");
-                let sounds = if sounds_json.is_file() {
-                    SoundIndex::load(
-                        &sounds_json,
-                        Some(&assets.join("sounds/mojangSounds.json")),
-                        vec![cache_dir.join(paths::SOUNDS_DIR), assets.join("sounds")],
-                    )?
-                } else {
-                    SoundIndex::default()
-                };
-                let colormaps = Colormaps::load_dir(&assets.join("textures/colormap"))?;
+                let mut gameplay: GameplayAssetsIndex =
+                    read_bin(&cache_dir.join(paths::GAMEPLAY_ASSETS_BIN))?;
+                gameplay.sounds.roots =
+                    vec![cache_dir.join(paths::SOUNDS_DIR), assets.join("sounds")];
+                let colormaps = Colormaps::from_images(std::mem::take(&mut gameplay.colormaps));
                 let gui = load_gui(&assets.join("textures/gui"));
-                Ok((lang, sounds, colormaps, gui, gameplay, t.elapsed()))
+                Ok((gameplay, colormaps, gui, t.elapsed()))
             });
-            let ui = s.spawn(|| -> UiAssets {
+            let ui = s.spawn(|| -> Result<UiAssets> {
                 let t = Instant::now();
                 let textures = assets.join("textures");
                 let font = FontMetrics::load(
@@ -206,15 +194,15 @@ impl PreparedAssets {
                     tracing::warn!("font metrics: {e:#}");
                     FontMetrics::default()
                 });
-                let sprites = GuiSprites::load(&textures, &cache_dir.join(paths::BACKGROUNDS_DIR));
-                let geo =
-                    EntityGeoLibrary::load(&assets.join("models/entity"), &textures.join("entity"));
+                let (mut sprites, geo): (GuiSprites, EntityGeoLibrary) =
+                    read_bin(&cache_dir.join(paths::UI_ASSETS_BIN))?;
+                sprites.bind_cache(&textures, &cache_dir.join(paths::BACKGROUNDS_DIR));
                 let hints = ItemRenderHints::load(&cache_dir.join(paths::ITEM_HINTS_JSON))
                     .unwrap_or_else(|e| {
                         tracing::warn!("item render hints: {e:#}");
                         ItemRenderHints::default()
                     });
-                (font, sprites, geo, hints, t.elapsed())
+                Ok((font, sprites, geo, hints, t.elapsed()))
             });
             let bins = (|| -> Result<_> {
                 let r = reg
@@ -238,8 +226,8 @@ impl PreparedAssets {
             (bins, side, ui)
         });
         let (registry, models, (atlas, baked)) = bins?;
-        let (lang, sounds, colormaps, gui, gameplay, side_time) = side?;
-        let (font, gui_sprites, entity_geo, item_hints, ui_time) = ui?;
+        let (gameplay, colormaps, gui, side_time) = side?;
+        let (font, gui_sprites, entity_geo, item_hints, ui_time) = ui??;
         timings.ui_assets = ui_time;
         timings.binaries = t0.elapsed();
         timings.side_assets = side_time;
@@ -263,8 +251,8 @@ impl PreparedAssets {
             models,
             atlas,
             visuals,
-            lang,
-            sounds,
+            lang: gameplay.lang,
+            sounds: gameplay.sounds,
             colormaps,
             gui,
             font,
@@ -280,6 +268,21 @@ impl PreparedAssets {
     /// Item renders as a 3D block model (`ItemModelBlock` + `shouldItemRender3d`).
     pub fn item_is_render_3d(&self, item_id: u16) -> bool {
         self.item_hints.is_render_3d(item_id)
+    }
+
+    /// Geometry and atlas faces for a GUI stack that BTA renders as a block.
+    /// The baked Dragonfly cuboids can be retrieved with `visuals.model(visual)`.
+    pub fn item_block_visual(&self, item_id: u16, meta: i16) -> Option<&BlockVisual> {
+        if !self.item_is_render_3d(item_id) {
+            return None;
+        }
+        let i = self
+            .registry
+            .items
+            .binary_search_by_key(&item_id, |item| item.id)
+            .ok()?;
+        let block = self.registry.items[i].block_id?;
+        Some(self.visuals.get(block.into(), meta as u8))
     }
 
     /// Item renders full-bright (`ItemModelStandard.itemfullBright`).

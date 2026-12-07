@@ -30,6 +30,19 @@ pub const CMASK_SUFFIX: &str = ".cmask.png";
 /// Suffix of emissive-mask sibling textures.
 pub const EMISS_SUFFIX: &str = ".emiss.png";
 
+/// Bincode encodes a byte slice and a Vec<u8> identically. Borrow the whole
+/// pixel buffer for one copy instead of asking the decoder for each channel.
+fn pixel_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+    if d.is_human_readable() {
+        Vec::deserialize(d)
+    } else {
+        #[derive(Deserialize)]
+        #[serde(transparent)]
+        struct Bytes<'a>(#[serde(borrow)] std::borrow::Cow<'a, [u8]>);
+        Ok(Bytes::deserialize(d)?.0.into_owned())
+    }
+}
+
 /// Pre-baked block texture array, uploaded directly as a GPU `Texture2DArray`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BlockTextureArray {
@@ -37,6 +50,7 @@ pub struct BlockTextureArray {
     pub height: u32,
     pub layers: u32,
     /// `layers * 16 * 16 * 4` bytes, layer-major, rows top-to-bottom.
+    #[serde(deserialize_with = "pixel_bytes")]
     pub rgba_bytes: Vec<u8>,
     pub name_to_layer: FxHashMap<String, u16>,
     pub layer_names: Vec<String>,
@@ -48,9 +62,11 @@ pub struct BlockTextureArray {
     pub animations: Vec<TextureAnimation>,
     /// `layers * 16 * 16` bytes: per-texel tint weight from the sibling `.cmask.png`
     /// (red channel scaled by alpha), or [`CMASK_DEFAULT`] (255) if there is none.
+    #[serde(deserialize_with = "pixel_bytes")]
     pub cmask_bytes: Vec<u8>,
     /// `layers * 16 * 16` bytes: per-texel emissive weight from the sibling `.emiss.png`
     /// (red channel scaled by alpha), or [`EMISS_DEFAULT`] (0) if there is none.
+    #[serde(deserialize_with = "pixel_bytes")]
     pub emiss_bytes: Vec<u8>,
     /// Layer has a `.cmask.png` sibling.
     pub layer_has_cmask: Vec<bool>,
@@ -68,6 +84,7 @@ pub struct TextureAnimation {
     /// Explicit frame order from `.mcmeta`, or `0..frame_count`.
     pub frame_order: Vec<u16>,
     /// `frame_count * 16 * 16 * 4` bytes of normalized frames.
+    #[serde(deserialize_with = "pixel_bytes")]
     pub frames_rgba: Vec<u8>,
 }
 
@@ -115,6 +132,7 @@ impl BlockTextureArray {
 pub struct RgbaImage {
     pub width: u32,
     pub height: u32,
+    #[serde(deserialize_with = "pixel_bytes")]
     pub rgba: Vec<u8>,
 }
 
