@@ -49,6 +49,7 @@ impl Pipelines {
             tex(TextureViewDimension::D2Array), // entity skins
             tex(TextureViewDimension::D2Array), // sun, moon
             storage,                            // entity bone transforms
+            storage,                            // per-layer cmask/emiss fast-path flags
         ]
         .into_iter()
         .enumerate()
@@ -183,7 +184,7 @@ impl Pipelines {
                 "sky_vs",
                 "sky_fs",
                 false,
-                false,
+                true,
                 false,
                 tri,
                 None,
@@ -193,7 +194,7 @@ impl Pipelines {
                 "sunrise_vs",
                 "sunrise_fs",
                 true,
-                false,
+                true,
                 false,
                 tri,
                 None,
@@ -203,7 +204,7 @@ impl Pipelines {
                 "celestial_vs",
                 "celestial_fs",
                 true,
-                false,
+                true,
                 false,
                 tri,
                 None,
@@ -213,7 +214,7 @@ impl Pipelines {
                 "star_vs",
                 "celestial_fs",
                 true,
-                false,
+                true,
                 false,
                 tri,
                 vertices(
@@ -364,6 +365,7 @@ impl Pipelines {
             T(&a.skins),
             T(&a.celestial),
             poses.as_entire_binding(),
+            a.layer_flags.as_entire_binding(),
         ];
         let entries = resources
             .into_iter()

@@ -5,13 +5,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-bytemuck.workspace = true
 flate2.workspace = true
-glam.workspace = true
-rustc-hash.workspace = true
 serde.workspace = true
-serde_json.workspace = true
-thiserror.workspace = true
 
 [dev-dependencies]
 anyhow.workspace = true

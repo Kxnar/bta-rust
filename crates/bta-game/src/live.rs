@@ -237,11 +237,12 @@ impl LiveApp {
         self.gui.refresh_worlds(native, prism);
     }
 
-    fn start_session(&mut self, opts: PlayOptions, world: OpenedWorld) -> Result<()> {
+    fn start_session(&mut self, opts: PlayOptions, mut world: OpenedWorld) -> Result<()> {
         if let Some(c) = &opts.camera {
-            let mut sim = world.sim;
-            app::apply_camera(&mut sim, *c);
-            return self.start_session_inner(opts.render_distance, OpenedWorld { sim, ..world });
+            app::apply_camera(&mut world.sim, *c);
+        }
+        if let Some(time) = opts.time {
+            world.sim.seasons.time = time;
         }
         self.start_session_inner(opts.render_distance, world)
     }
@@ -770,6 +771,7 @@ impl LiveApp {
 
         // Fixed 20 Hz simulation.
         let mut alpha = 1.0;
+        let mut evicted_sections = Vec::new();
         if self.session.is_some() {
             if !self.gui.sim_paused() {
                 let mut n = 0;
@@ -790,12 +792,16 @@ impl LiveApp {
                 .streamer
                 .update(&mut s.sim, rd, streaming::LIVE_INSERT_BUDGET)?;
             s.in_flight = st.in_flight + st.ready;
+            evicted_sections = st.unloaded_sections;
             alpha = (s.acc / TICK).clamp(0.0, 1.0);
         }
 
         let Some(renderer) = &mut self.renderer else {
             return Ok(());
         };
+        if !evicted_sections.is_empty() {
+            renderer.evict_sections(&evicted_sections);
+        }
         let (w, h) = renderer.gpu.dimensions();
         let fov = self.launcher.config.fov;
         let mut input = bta_render::RenderFrameInput::default();

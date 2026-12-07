@@ -90,6 +90,7 @@ impl Sim {
         world.ensure_chunk(column(player.position))?;
         let mut entities = Entities::default();
         world.load_entities(&mut entities);
+        let is_flat = world.generator.world_type == WorldType::Flat;
         Ok(Self {
             clouds: atmosphere::Clouds::new(world.generator.seed),
             spawn_position: p,
@@ -101,7 +102,11 @@ impl Sim {
             player,
             inventory,
             original_player,
-            seasons: SeasonState { time },
+            seasons: if is_flat {
+                SeasonState::fixed(time, crate::seasons::Season::Summer)
+            } else {
+                SeasonState::new(time)
+            },
             entities,
             registry,
             mining: None,

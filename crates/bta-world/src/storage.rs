@@ -7,20 +7,167 @@ use bta_core::{
     pos::ChunkPos,
     region::RegionFile,
 };
-use parking_lot::{Mutex, RwLock};
+use parking_lot::{Condvar, Mutex, RwLock};
+use rustc_hash::FxHashMap;
 use std::{
     borrow::Borrow,
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{Arc, LazyLock, Weak},
+    thread::JoinHandle,
 };
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
+
+struct SaveJob {
+    root: PathBuf,
+    dim: i32,
+    region: (i32, i32),
+    chunks: Vec<Arc<ChunkData>>,
+}
+
 #[derive(Default)]
-struct SaveGate {
+struct AsyncQueue {
+    pending: FxHashMap<(i32, ChunkPos), Arc<ChunkData>>,
+    queue: VecDeque<SaveJob>,
+    in_flight: usize,
+    last_err: Option<io::Error>,
+    closed: bool,
+}
+
+#[derive(Default)]
+struct SaveGateInner {
     io: RwLock<()>,
     regions: Mutex<HashMap<(i32, i32, i32), RegionFile>>,
+    async_q: Mutex<AsyncQueue>,
+    cv: Condvar,
+}
+
+impl SaveGateInner {
+    fn write_region_sync<T: Borrow<ChunkData>>(
+        &self,
+        root: &Path,
+        dim: i32,
+        (x, z): (i32, i32),
+        chunks: impl IntoIterator<Item = T>,
+    ) -> io::Result<()> {
+        let _guard = self.io.write();
+        let mut cache = self.regions.lock();
+        let key = (dim, x, z);
+        // Bound the number of open files as the player visits new regions.
+        if cache.len() >= 64 && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        let region = match cache.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let path = root
+                    .join("dimensions")
+                    .join(dim.to_string())
+                    .join("region")
+                    .join(format!("r.{x}.{z}.mcr"));
+                fs::create_dir_all(path.parent().unwrap())?;
+                entry.insert(RegionFile::open_or_create(path)?)
+            }
+        };
+        let result = region.write_chunks_batch(chunks.into_iter().map(|c| {
+            let c = c.borrow();
+            (c.x_pos, c.z_pos, "", c.to_nbt())
+        }));
+        if result.is_err() {
+            cache.remove(&key);
+        }
+        result
+    }
+}
+
+#[derive(Default)]
+struct SaveGate {
+    inner: Arc<SaveGateInner>,
+    worker: Mutex<Option<JoinHandle<()>>>,
+}
+
+impl SaveGate {
+    fn ensure_worker(&self) {
+        let mut slot = self.worker.lock();
+        if slot.is_some() {
+            return;
+        }
+        let inner = Arc::clone(&self.inner);
+        let handle = std::thread::Builder::new()
+            .name("bta-save".into())
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let mut q = inner.async_q.lock();
+                        while q.queue.is_empty() && !q.closed {
+                            inner.cv.wait(&mut q);
+                        }
+                        if let Some(job) = q.queue.pop_front() {
+                            q.in_flight += 1;
+                            job
+                        } else {
+                            break;
+                        }
+                    };
+                    let res = inner.write_region_sync(
+                        &job.root,
+                        job.dim,
+                        job.region,
+                        job.chunks.iter().map(Arc::as_ref),
+                    );
+                    let mut q = inner.async_q.lock();
+                    for c in &job.chunks {
+                        let key = (
+                            job.dim,
+                            ChunkPos {
+                                x: c.x_pos,
+                                z: c.z_pos,
+                            },
+                        );
+                        if q.pending.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, c)) {
+                            q.pending.remove(&key);
+                        }
+                    }
+                    if let Err(e) = res
+                        && q.last_err.is_none()
+                    {
+                        q.last_err = Some(e);
+                    }
+                    q.in_flight -= 1;
+                    if q.queue.is_empty() && q.in_flight == 0 {
+                        inner.cv.notify_all();
+                    }
+                }
+            })
+            .expect("spawning bta-save thread");
+        *slot = Some(handle);
+    }
+
+    fn flush(&self) -> io::Result<()> {
+        let mut q = self.inner.async_q.lock();
+        while !q.queue.is_empty() || q.in_flight > 0 {
+            self.inner.cv.wait(&mut q);
+        }
+        if let Some(err) = q.last_err.take() {
+            return Err(err);
+        }
+        Ok(())
+    }
+}
+
+impl Drop for SaveGate {
+    fn drop(&mut self) {
+        {
+            let mut q = self.inner.async_q.lock();
+            q.closed = true;
+            self.inner.cv.notify_all();
+        }
+        if let Some(handle) = self.worker.lock().take() {
+            let _ = handle.join();
+        }
+    }
 }
 /// Independent storage handles to the same save must also serialize region allocation.
 fn save_gate(path: &Path) -> io::Result<Arc<SaveGate>> {
@@ -122,7 +269,7 @@ impl WorldStorage {
         Ok(self.level.player.clone().map(NbtTag::Compound))
     }
     pub(crate) fn save_player(&mut self, tag: NbtTag) -> io::Result<()> {
-        let _guard = self.io_gate.io.write();
+        let _guard = self.io_gate.inner.io.write();
         if let Some(name) = self.player_name()? {
             let dir = self.root.join("players");
             fs::create_dir_all(&dir)?;
@@ -139,7 +286,18 @@ impl WorldStorage {
         self.dim_dir().join("region").join(format!("r.{x}.{z}.mcr"))
     }
     pub fn load_chunk(&self, p: ChunkPos) -> io::Result<Option<ChunkData>> {
-        let _guard = self.io_gate.io.read();
+        if let Some(cached) = self
+            .io_gate
+            .inner
+            .async_q
+            .lock()
+            .pending
+            .get(&(self.dim, p))
+            .cloned()
+        {
+            return Ok(Some((*cached).clone()));
+        }
+        let _guard = self.io_gate.inner.io.read();
         let read = || -> io::Result<ChunkData> {
             let (_, t) = RegionFile::open_readonly(self.region((p.x >> 5, p.z >> 5)))?
                 .read_chunk_nbt(p.x, p.z)?;
@@ -162,37 +320,57 @@ impl WorldStorage {
     pub fn save_chunk(&self, c: &ChunkData) -> io::Result<()> {
         self.save_region_chunks((c.x_pos >> 5, c.z_pos >> 5), [c])
     }
+    pub(crate) fn enqueue_region_chunks(
+        &self,
+        region: (i32, i32),
+        chunks: Vec<ChunkData>,
+    ) -> io::Result<()> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let wrapped: Vec<Arc<ChunkData>> = chunks.into_iter().map(Arc::new).collect();
+        self.io_gate.ensure_worker();
+        let mut q = self.io_gate.inner.async_q.lock();
+        if let Some(err) = q.last_err.take() {
+            return Err(err);
+        }
+        for c in &wrapped {
+            q.pending.insert(
+                (
+                    self.dim,
+                    ChunkPos {
+                        x: c.x_pos,
+                        z: c.z_pos,
+                    },
+                ),
+                Arc::clone(c),
+            );
+        }
+        q.queue.push_back(SaveJob {
+            root: self.root.clone(),
+            dim: self.dim,
+            region,
+            chunks: wrapped,
+        });
+        self.io_gate.inner.cv.notify_one();
+        Ok(())
+    }
+    pub fn flush_async(&self) -> io::Result<()> {
+        self.io_gate.flush()
+    }
     pub(crate) fn save_region_chunks(
         &self,
-        (x, z): (i32, i32),
+        region: (i32, i32),
         chunks: impl IntoIterator<Item = impl Borrow<ChunkData>>,
     ) -> io::Result<()> {
-        let _guard = self.io_gate.io.write();
-        let mut cache = self.io_gate.regions.lock();
-        let key = (self.dim, x, z);
-        // Bound the number of open files as the player visits new regions.
-        if cache.len() >= 64 && !cache.contains_key(&key) {
-            cache.clear();
-        }
-        let region = match cache.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let path = self.region((x, z));
-                fs::create_dir_all(path.parent().unwrap())?;
-                entry.insert(RegionFile::open_or_create(path)?)
-            }
-        };
-        let result = region.write_chunks_batch(chunks.into_iter().map(|c| {
-            let c = c.borrow();
-            (c.x_pos, c.z_pos, "", c.to_nbt())
-        }));
-        if result.is_err() {
-            cache.remove(&key);
-        }
-        result
+        self.io_gate.flush()?;
+        self.io_gate
+            .inner
+            .write_region_sync(&self.root, self.dim, region, chunks)
     }
     pub fn save_metadata(&self) -> io::Result<()> {
-        let _guard = self.io_gate.io.write();
+        self.io_gate.flush()?;
+        let _guard = self.io_gate.inner.io.write();
         write_metadata(&self.dim_dir(), "dimension.dat", &self.dimension.to_nbt())?;
         write_metadata(&self.root, "level.dat", &self.level.to_nbt())
     }

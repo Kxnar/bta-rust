@@ -32,9 +32,24 @@ fn is_water(id: u16) -> bool {
     matches!(id, FLUID_WATER_STILL | FLUID_WATER_FLOWING)
 }
 fn surface_y(c: &Area, x: i32, z: i32, height: i32) -> i32 {
-    (0..height)
+    let top = c.top_hint(x, z, height);
+    (0..top)
         .rev()
         .find(|&y| get(c, IVec3::new(x, y, z)) != AIR)
+        .map_or(0, |y| y + 1)
+}
+/// Matches BTA `World.getHeightValue` (`Chunk.recalcHeightmapOnly`): top block with `lightBlock != 0`,
+/// skipping transparent non-occluding plants (flowers, tall grass, sugarcane, snow layer, pebbles).
+fn height_value(c: &Area, x: i32, z: i32, height: i32) -> i32 {
+    let top = c.top_hint(x, z, height);
+    (0..top)
+        .rev()
+        .find(|&y| {
+            !matches!(
+                get(c, IVec3::new(x, y, z)),
+                AIR | LAYER_SNOW | OVERLAY_PEBBLES | SUGARCANE | 310..=345
+            )
+        })
         .map_or(0, |y| y + 1)
 }
 use bta_core::{chunk::ChunkData, rng::JavaRandom};

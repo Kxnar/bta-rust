@@ -9,9 +9,9 @@ use crate::{
 use anyhow::Result;
 use bta_assets::PreparedAssets;
 use bta_world::{BlockTable, SeasonState, SectionPos, World};
-use glam::DVec3;
+use glam::{DVec3, Vec3};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
-    collections::{BTreeMap, BTreeSet},
     ops::Range,
     sync::{
         Arc,
@@ -37,20 +37,25 @@ struct SectionLight {
     height: Option<Arc<[i16; 256]>>,
 }
 pub(crate) struct Scene {
-    light: BTreeMap<SectionPos, SectionLight>,
+    light: FxHashMap<SectionPos, SectionLight>,
     pub quads: QuadArena,
     pub custom: QuadArena,
     mesh_pool: MeshWorkerPool,
     table: Option<Arc<BlockTable>>,
-    resident: BTreeMap<SectionPos, Resident>,
-    ready: BTreeSet<SectionPos>,
-    jobs: BTreeMap<SectionPos, Arc<AtomicBool>>,
+    resident: FxHashMap<SectionPos, Resident>,
+    ready: FxHashSet<SectionPos>,
+    jobs: FxHashMap<SectionPos, Arc<AtomicBool>>,
     deferred: Option<MeshResult>,
-    dirty: BTreeSet<SectionPos>,
-    region: Option<(i32, i32, i32, i64)>,
+    dirty: FxHashSet<SectionPos>,
+    dirty_queue: Vec<SectionPos>,
+    dirty_sorted: bool,
+    region: Option<(i32, i32, i32, i64, Option<bta_world::seasons::Season>)>,
+    last_sort_eye: Option<Vec3>,
     pub changed: bool,
     pub records: Vec<SectionGpuRecord>,
     pub ranges: Vec<Ranges>,
+    /// Indices into `records`/`ranges` that have custom or translucent geometry.
+    pub extra_slots: Vec<u32>,
 }
 impl Scene {
     pub fn new(g: &GpuContext, c: &RendererConfig) -> Result<Self> {
@@ -65,10 +70,14 @@ impl Scene {
             jobs: Default::default(),
             deferred: None,
             dirty: Default::default(),
+            dirty_queue: vec![],
+            dirty_sorted: true,
             region: None,
+            last_sort_eye: None,
             changed: true,
             records: vec![],
             ranges: vec![],
+            extra_slots: vec![],
         })
     }
     pub fn packed_light(&self, pos: bta_world::BlockPos) -> u8 {
@@ -128,6 +137,7 @@ impl Scene {
         }
         self.deferred = None;
         self.dirty.extend(self.ready.iter().copied());
+        self.dirty_sorted = false;
     }
     pub fn reset(&mut self) -> Result<()> {
         if let Some(r) = self.deferred.take() {
@@ -145,11 +155,17 @@ impl Scene {
         self.ready.clear();
         self.light.clear();
         self.dirty.clear();
+        self.dirty_queue.clear();
+        self.dirty_sorted = true;
         self.table = None;
         self.region = None;
+        self.last_sort_eye = None;
         Ok(())
     }
-    fn in_range(region: (i32, i32, i32, i64), p: SectionPos) -> bool {
+    fn in_range(
+        region: (i32, i32, i32, i64, Option<bta_world::seasons::Season>),
+        p: SectionPos,
+    ) -> bool {
         (p.x - region.0).abs().max((p.z - region.1).abs()) <= region.2
     }
     fn discover(&mut self, world: &mut World, camera: DVec3, distance: f32, season: SeasonState) {
@@ -158,9 +174,10 @@ impl Scene {
             camera.z.floor() as i32 >> 4,
             (distance / 16.).ceil() as i32,
             season.time.div_euclid(24000),
+            season.fixed,
         );
         if self.region != Some(reg) {
-            let day_changed = self.region.is_some_and(|r| r.3 != reg.3);
+            let season_changed = self.region.is_some_and(|r| r.3 != reg.3 || r.4 != reg.4);
             self.region = Some(reg);
             self.light.retain(|p, _| Self::in_range(reg, *p));
             let expired = self
@@ -177,18 +194,23 @@ impl Scene {
             for c in world.loaded_chunks() {
                 for y in 0..16 {
                     let p = SectionPos { x: c.x, y, z: c.z };
-                    if Self::in_range(reg, p) && (day_changed || !self.ready.contains(&p)) {
+                    if Self::in_range(reg, p) && (season_changed || !self.ready.contains(&p)) {
                         self.dirty.insert(p);
                     }
                 }
             }
+            self.dirty_sorted = false;
         }
+        let prev_len = self.dirty.len();
         self.dirty.extend(
             world
                 .take_dirty_sections()
                 .into_iter()
                 .filter(|p| Self::in_range(reg, *p)),
         );
+        if self.dirty.len() != prev_len {
+            self.dirty_sorted = false;
+        }
         if self.table.is_none() {
             self.table = Some(Arc::new(world.blocks.clone()));
         }
@@ -201,10 +223,28 @@ impl Scene {
         c: &RendererConfig,
     ) {
         let limit = (self.mesh_pool.threads() * 3).max(1);
+        if self.jobs.len() >= limit || self.dirty.is_empty() {
+            return;
+        }
+        if !self.dirty_sorted {
+            let (cx, cz) = self.region.map_or((0, 0), |r| (r.0, r.1));
+            self.dirty_queue.clear();
+            self.dirty_queue.extend(self.dirty.iter().copied());
+            // Farthest first so `pop()` dispatches nearest sections in O(1).
+            self.dirty_queue.sort_unstable_by_key(|p| {
+                let dx = p.x - cx;
+                let dz = p.z - cz;
+                std::cmp::Reverse((dx * dx + dz * dz, p.y))
+            });
+            self.dirty_sorted = true;
+        }
         while self.jobs.len() < limit {
-            let Some(p) = self.dirty.pop_first() else {
+            let Some(p) = self.dirty_queue.pop() else {
                 break;
             };
+            if !self.dirty.remove(&p) {
+                continue;
+            }
             if self.jobs.contains_key(&p) {
                 continue;
             } // Completion checks the current world revision.
@@ -289,12 +329,14 @@ impl Scene {
         }
         if world.section_revision(r.pos) != Some(r.revision) || r.day != reg.3 {
             self.dirty.insert(r.pos);
+            self.dirty_sorted = false;
             return Ok(0);
         }
         let size = r.mesh.bytes();
         self.dirty.remove(&r.pos);
         if let Err(e) = self.upload(g, r.pos, r.mesh) {
             self.dirty.insert(r.pos);
+            self.dirty_sorted = false;
             return Err(e);
         }
         self.ready.insert(r.pos);
@@ -344,13 +386,34 @@ impl Scene {
         }
         Ok(())
     }
-    pub fn rebuild(&mut self) -> bool {
-        if !std::mem::take(&mut self.changed) {
+    pub fn rebuild(&mut self, eye: Vec3) -> bool {
+        let moved_far = self
+            .last_sort_eye
+            .is_none_or(|prev| prev.distance_squared(eye) > 32.0 * 32.0);
+        if !std::mem::take(&mut self.changed) && !(moved_far && !self.resident.is_empty()) {
             return false;
         }
+        self.last_sort_eye = Some(eye);
+        let mut ordered: Vec<(f32, &Resident)> = self
+            .resident
+            .values()
+            .map(|r| {
+                let c = Vec3::from_slice(&r.record.origin_blocks) + 8.0;
+                (c.distance_squared(eye), r)
+            })
+            .collect();
+        // Front-to-back section ordering improves GPU Early-Z rejection under MDI.
+        ordered.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
         self.records.clear();
         self.ranges.clear();
-        for r in self.resident.values() {
+        self.extra_slots.clear();
+        for (slot, (_, r)) in ordered.into_iter().enumerate() {
+            if !r.ranges.custom.is_empty()
+                || !r.ranges.water.is_empty()
+                || !r.ranges.custom_water.is_empty()
+            {
+                self.extra_slots.push(slot as u32);
+            }
             self.records.push(r.record);
             self.ranges.push(r.ranges.clone());
         }
@@ -388,14 +451,14 @@ mod tests {
         scene.dirty.insert(p);
         let cancelled = Arc::new(AtomicBool::new(false));
         scene.jobs.insert(p, cancelled.clone());
-        assert!(scene.rebuild());
+        assert!(scene.rebuild(Vec3::ZERO));
         assert_eq!(scene.records.len(), 1);
 
         scene.evict_sections(&[p, p]);
         assert_eq!(scene.active(), 0);
         assert!(cancelled.load(Ordering::Relaxed));
         assert!(!scene.ready.contains(&p));
-        assert!(scene.rebuild());
+        assert!(scene.rebuild(Vec3::ZERO));
         assert!(scene.records.is_empty());
         assert!(scene.ranges.is_empty());
 

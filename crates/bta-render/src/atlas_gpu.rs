@@ -11,6 +11,7 @@ pub(crate) struct AtlasGpu {
     pub item_layers: BTreeMap<u16, u16>,
     pub cmask: TextureView,
     pub emiss: TextureView,
+    pub layer_flags: Buffer,
     pub icon_pixels: Vec<[u16; 16]>,
     pub light: TextureView,
     pub font: TextureView,
@@ -148,6 +149,22 @@ impl AtlasGpu {
             })
             .collect::<Vec<_>>();
         let mut base = a.rgba_bytes.clone();
+        // BTA's DynamicTextureWaterStill/Flow desaturate water to grayscale when
+        // biome water tinting is enabled so colormap/water/default.png tints it cleanly.
+        for (layer, name) in a.layer_names.iter().enumerate() {
+            if name.ends_with("fluid/water/still") || name.ends_with("fluid/water/flowing") {
+                let start = layer * 1024;
+                if let Some(slice) = base.get_mut(start..start + 1024) {
+                    for px in slice.as_chunks_mut::<4>().0 {
+                        let g =
+                            ((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8;
+                        px[0] = g;
+                        px[1] = g;
+                        px[2] = g;
+                    }
+                }
+            }
+        }
         let mut icon_layers = BTreeMap::new();
         for (name, pixels) in names.into_iter().zip(icons) {
             if let Some(pixels) = pixels {
@@ -217,6 +234,33 @@ impl AtlasGpu {
         };
         let cmask = mask_view("block color masks", &a.cmask_bytes)?;
         let emiss = mask_view("block emission masks", &a.emiss_bytes)?;
+        let mut flags = vec![0u32; layers as usize];
+        for (layer, flag) in flags.iter_mut().take(a.layers as usize).enumerate() {
+            let cs = &a.cmask_bytes[layer * 256..(layer + 1) * 256];
+            let cmode = if cs.iter().all(|&b| b == 0) {
+                0u32
+            } else if cs.iter().all(|&b| b == 255) {
+                1u32
+            } else {
+                2u32
+            };
+            let es = &a.emiss_bytes[layer * 256..(layer + 1) * 256];
+            let emode = if es.iter().all(|&b| b == 0) {
+                0u32
+            } else if es.iter().all(|&b| b == 255) {
+                1u32
+            } else {
+                2u32
+            };
+            *flag = cmode | (emode << 2);
+        }
+        let layer_flags = crate::gpu::buffer(
+            d,
+            "layer flags",
+            (flags.len().max(1) * 4) as u64,
+            BufferUsages::STORAGE | BufferUsages::COPY_DST,
+        );
+        q.write_buffer(&layer_flags, 0, bytemuck::cast_slice(&flags));
         let mut pixels = base;
         for mip in 1..5 {
             let w = 16usize >> mip;
@@ -336,6 +380,7 @@ impl AtlasGpu {
             atlas,
             cmask,
             emiss,
+            layer_flags,
             icon_pixels,
             item_layers,
             light,

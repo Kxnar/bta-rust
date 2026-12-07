@@ -109,6 +109,7 @@ pub struct PlayOptions {
     pub resolution: Resolution,
     pub headless: bool,
     pub camera: Option<Camera>,
+    pub time: Option<i64>,
     pub screenshot: Option<PathBuf>,
     pub frames: Option<u32>,
     pub fov: f32,

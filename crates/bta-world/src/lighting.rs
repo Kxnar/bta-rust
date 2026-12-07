@@ -1,6 +1,26 @@
 use crate::BlockTable;
 use bta_core::chunk::{ChunkData, ChunkSection};
-use std::collections::VecDeque;
+use std::{cell::RefCell, collections::VecDeque};
+
+struct LightScratch {
+    light: Box<[u8; 65536]>,
+    opacity: Box<[u8; 65536]>,
+    queue: VecDeque<usize>,
+}
+
+impl Default for LightScratch {
+    fn default() -> Self {
+        Self {
+            light: vec![0u8; 65536].into_boxed_slice().try_into().unwrap(),
+            opacity: vec![1u8; 65536].into_boxed_slice().try_into().unwrap(),
+            queue: VecDeque::with_capacity(4096),
+        }
+    }
+}
+
+thread_local! {
+    static LIGHT_SCRATCH: RefCell<LightScratch> = RefCell::new(LightScratch::default());
+}
 
 /// Packed RGBA8 in texture upload order (block light varies fastest).
 pub type Lightmap = [[u8; 4]; 256];
@@ -58,70 +78,206 @@ pub(crate) fn direct_column(
     }
     (column, height)
 }
-/// Full isolated-chunk solve. World insertion also reconciles shared faces.
-pub fn recalc_chunk_lighting(c: &mut ChunkData, table: &BlockTable) {
-    let mut light = vec![0u8; 65536];
-    let mut opacity = vec![0; 65536];
-    let mut queue = VecDeque::new();
-    for x in 0..16 {
-        for z in 0..16 {
-            let (column, height) = direct_column(|y| c.get_block(x, y, z) & 0x3fff, table);
-            c.height_map[x + 16 * z] = height;
-            for (y, sky) in column.into_iter().enumerate() {
-                let i = x + 16 * z + 256 * y;
-                let id = c.get_block(x, y, z) & 0x3fff;
-                light[i] = sky << 4 | table.light_emission(id);
-                opacity[i] = table.light_block(id).max(1);
-                if light[i] > 0 {
-                    queue.push_back(i);
-                }
+pub(crate) fn direct_sky_at(
+    mut block: impl FnMut(usize) -> u16,
+    target_y: usize,
+    start_y: usize,
+    table: &BlockTable,
+) -> u8 {
+    let mut level: u8 = 15;
+    let top = start_y.min(256);
+    if target_y >= top {
+        return level;
+    }
+    for y in (target_y..top).rev() {
+        let opacity = table.light_block(block(y));
+        if opacity > 0 {
+            level = level.saturating_sub(opacity);
+            if level == 0 {
+                return 0;
             }
         }
     }
-    let mut spread = [false; 16];
-    while let Some(i) = queue.pop_front() {
-        let sky = light[i] >> 4;
-        let block = light[i] & 15;
-        let neighbors = [
-            (i % 16 > 0, i.wrapping_sub(1)),
-            (i % 16 < 15, i + 1),
-            (i / 16 % 16 > 0, i.wrapping_sub(16)),
-            (i / 16 % 16 < 15, i + 16),
-            (i >= 256, i.wrapping_sub(256)),
-            (i < 65280, i + 256),
-        ];
-        for (exists, j) in neighbors {
-            if !exists {
-                continue;
+    level
+}
+/// Full isolated-chunk solve. World insertion also reconciles shared faces.
+pub fn recalc_chunk_lighting(c: &mut ChunkData, table: &BlockTable) {
+    LIGHT_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let LightScratch {
+            light,
+            opacity,
+            queue,
+        } = &mut *scratch;
+        queue.clear();
+        let air_emit = table.light_emission(0);
+        let air_op = table.light_block(0).max(1);
+        let top_section = (0..16)
+            .rev()
+            .find(|&s| c.sections[s].is_some())
+            .map_or(0, |s| s + 1);
+        let max_y = (top_section * 16).min(256);
+        let upper_start = max_y * 256;
+        if upper_start < 65536 {
+            light[upper_start..].fill(0xf0 | air_emit);
+            opacity[upper_start..].fill(air_op);
+        }
+        let mut max_h: usize = 0;
+        let mut any_emissive = air_emit > 0;
+        for z in 0..16 {
+            for x in 0..16 {
+                let mut sky: u8 = 15;
+                let mut height: i16 = 0;
+                let xz = x + 16 * z;
+                for sy in (0..top_section).rev() {
+                    let base_y = sy * 16;
+                    if let Some(sec) = c.sections[sy].as_deref() {
+                        for ly in (0..16).rev() {
+                            let y = base_y + ly;
+                            let id = sec.blocks[x + 16 * z + 256 * ly] & 0x3fff;
+                            let op = table.light_block(id);
+                            if y < 255 && height == 0 && op > 0 {
+                                height = y as i16 + 1;
+                            }
+                            sky = sky.saturating_sub(op);
+                            let emit = table.light_emission(id);
+                            if emit > 0 {
+                                any_emissive = true;
+                            }
+                            let i = xz + 256 * y;
+                            light[i] = (sky << 4) | emit;
+                            opacity[i] = op.max(1);
+                        }
+                    } else {
+                        for ly in (0..16).rev() {
+                            let y = base_y + ly;
+                            let i = xz + 256 * y;
+                            light[i] = (sky << 4) | air_emit;
+                            opacity[i] = air_op;
+                        }
+                    }
+                }
+                c.height_map[xz] = height;
+                if height as usize > max_h {
+                    max_h = height as usize;
+                }
             }
+        }
+        let mut spread = [false; 16];
+        // Frontier-only seeding: cells at y >= max_h already hold maximum sky (15)
+        // and cannot improve their downward neighbor beyond its direct sky value.
+        let seed_limit = if air_emit > 0 {
+            65536
+        } else {
+            (max_h.min(256)) * 256
+        };
+        #[inline(always)]
+        fn relax_neighbor(
+            light: &mut [u8; 65536],
+            opacity: &[u8; 65536],
+            spread: &mut [bool; 16],
+            queue: &mut VecDeque<usize>,
+            sky: u8,
+            block: u8,
+            j: usize,
+        ) {
             let old = light[j];
-            let s = (old >> 4).max(sky.saturating_sub(opacity[j]));
-            let b = (old & 15).max(block.saturating_sub(opacity[j]));
-            let v = s << 4 | b;
+            let op = opacity[j];
+            let s = (old >> 4).max(sky.saturating_sub(op));
+            let b = (old & 15).max(block.saturating_sub(op));
+            let v = (s << 4) | b;
             if old != v {
-                spread[j / 4096] = true;
+                spread[j >> 12] = true;
                 light[j] = v;
                 queue.push_back(j);
             }
         }
-    }
-    for (i, section) in c.sections.iter_mut().enumerate() {
-        if section.is_none() && !spread[i] && table.light_emission(0) == 0 {
-            // With no spread this section still contains only implicit direct sky.
-            continue;
+        for i in 0..seed_limit {
+            let lv = light[i];
+            let sky = lv >> 4;
+            let block = lv & 15;
+            if sky <= 1 && block <= 1 {
+                continue;
+            }
+            let x = i & 15;
+            let z = (i >> 4) & 15;
+            if x > 0 {
+                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i - 1);
+            }
+            if x < 15 {
+                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i + 1);
+            }
+            if z > 0 {
+                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i - 16);
+            }
+            if z < 15 {
+                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i + 16);
+            }
+            if i >= 256 {
+                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i - 256);
+            }
+            if (i < 65280 && (any_emissive || block > 1)) || i + 256 < seed_limit {
+                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i + 256);
+            }
         }
-        let s = section.get_or_insert_with(|| Box::new(ChunkSection::new(i as u8)));
-        for (j, pair) in light[i * 4096..(i + 1) * 4096]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .enumerate()
-        {
-            s.sky_light[j] = pair[0] >> 4 | (pair[1] & 0xf0);
-            s.block_light[j] = (pair[0] & 15) | (pair[1] << 4);
+        while let Some(i) = queue.pop_front() {
+            let lv = light[i];
+            let sky = lv >> 4;
+            let block = lv & 15;
+            if sky <= 1 && block <= 1 {
+                continue;
+            }
+            let x = i & 15;
+            let z = (i >> 4) & 15;
+            if x > 0 {
+                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i - 1);
+            }
+            if x < 15 {
+                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i + 1);
+            }
+            if z > 0 {
+                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i - 16);
+            }
+            if z < 15 {
+                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i + 16);
+            }
+            if i >= 256 {
+                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i - 256);
+            }
+            if i < 65280 {
+                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i + 256);
+            }
         }
-    }
-    c.average_block_height = c.height_map.iter().map(|&v| i32::from(v)).sum::<i32>() / 256;
+        for (i, section) in c.sections.iter_mut().enumerate() {
+            if section.is_none() && !spread[i] && air_emit == 0 {
+                // With no spread this section still contains only implicit direct sky.
+                continue;
+            }
+            // Prune completely empty upper air sections that only carry implicit sky=15.
+            if i > 0
+                && !spread[i]
+                && air_emit == 0
+                && max_h <= i * 16
+                && section
+                    .as_deref()
+                    .is_some_and(|s| s.blocks.iter().all(|&b| b == 0))
+            {
+                *section = None;
+                continue;
+            }
+            let s = section.get_or_insert_with(|| Box::new(ChunkSection::new(i as u8)));
+            for (j, pair) in light[i * 4096..(i + 1) * 4096]
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .enumerate()
+            {
+                s.sky_light[j] = pair[0] >> 4 | (pair[1] & 0xf0);
+                s.block_light[j] = (pair[0] & 15) | (pair[1] << 4);
+            }
+        }
+        c.average_block_height = c.height_map.iter().map(|&v| i32::from(v)).sum::<i32>() / 256;
+    });
 }
 use crate::world::World;
 use bta_core::pos::{BlockPos, Direction};
@@ -129,7 +285,14 @@ pub fn update_light_at(world: &mut World, pos: BlockPos) {
     if !world.contains(pos) {
         return;
     }
-    let seeds = world.refresh_column(pos);
+    let seeds = world.refresh_column(pos, None);
+    relax(world, seeds);
+}
+pub(crate) fn update_light_at_with_old(world: &mut World, pos: BlockPos, old_col: [u8; 256]) {
+    if !world.contains(pos) {
+        return;
+    }
+    let seeds = world.refresh_column(pos, Some(old_col));
     relax(world, seeds);
 }
 pub(crate) fn neighbors(pos: BlockPos) -> impl Iterator<Item = BlockPos> {

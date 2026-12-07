@@ -39,3 +39,22 @@ probe.
 The gate runs the public tree check, Rust formatting, Clippy, and workspace
 tests. Use `--fix` to apply formatting before checking it, and `--parity` to
 require a differential pass using the default Rust probe path.
+
+## Visual Parity (Java OpenGL vs. Rust Vulkan)
+
+`tools/parity/run_visual_parity.py` runs real BTA 8.0.1 OpenGL in a hidden GLFW
+window (`BtaVisualOracle.java`, `GLFW_VISIBLE=false`, no focus stealing) side by
+side with `bta-rust play --headless` on the exact same saves, seeds, resolution,
+render distance, and camera poses:
+
+```sh
+python3 tools/parity/run_visual_parity.py                     # full Java + Rust + diff
+python3 tools/parity/run_visual_parity.py --rust-only         # fast iteration reusing cached Java PNGs
+python3 tools/parity/run_visual_parity.py --only flat_daylight overworld_12345_day
+python3 tools/parity/run_visual_parity.py --min-ssim 0.85     # optional CI/regression gate
+```
+
+Outputs are written under `target/visual-parity/` (gitignored):
+- `java/<shot>.png`, `rust/<shot>.png`, `diff/<shot>_diff.png` (4× amplified error heatmap)
+- `compare/<shot>_side_by_side.png` (3-panel Java | Rust | 4× Diff strip)
+- `report.json` (SSIM, PSNR, MAE, `>16px` %, and Rust−Java RGB bias) and `report.html`

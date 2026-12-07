@@ -63,7 +63,7 @@ impl Default for GameConfig {
             smooth_lighting: true,
             greedy_meshing: true,
             gpu_culling: true,
-            colorized_lightmap: true,
+            colorized_lightmap: false,
             master_volume: 0.8,
             mouse_sensitivity: 0.15,
             force_software_gpu: false,
@@ -473,7 +473,7 @@ pub(crate) mod tests {
         assert_eq!(defaults.render_distance, 12);
         assert_eq!(defaults.fov, 70.0);
         assert!(!defaults.vsync && defaults.smooth_lighting && defaults.greedy_meshing);
-        assert!(defaults.gpu_culling && defaults.colorized_lightmap);
+        assert!(defaults.gpu_culling && !defaults.colorized_lightmap);
         assert_eq!(defaults.master_volume, 0.8);
         assert_eq!(defaults.mouse_sensitivity, 0.15);
         assert!(!defaults.force_software_gpu && defaults.selected_bta_source.is_none());

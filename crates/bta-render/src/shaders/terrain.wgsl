@@ -6,6 +6,7 @@
 
 @group(0) @binding(9) var cmasks: texture_2d_array<f32>;
 @group(0) @binding(10) var emiss_masks: texture_2d_array<f32>;
+@group(0) @binding(16) var<storage, read> layer_flags: array<u32>;
 struct Vertex {
     @builtin(position) clip: vec4f,
     @location(0) uv: vec2f,
@@ -64,15 +65,30 @@ fn custom(@location(0) pos: vec3f, @location(1) uv: vec2f, @location(2) layer: u
 
 fn terrain(i: Vertex, blend: bool) -> vec4f {
     // Take derivatives before wrapping or every tile boundary would select a coarse mip.
-    let tex = textureSampleGrad(atlas, pixel_sampler, fract(i.uv), i32(i.layer),
+    let fuv = fract(i.uv);
+    let tex = textureSampleGrad(atlas, pixel_sampler, fuv, i32(i.layer),
                                 dpdx(i.uv), dpdy(i.uv));
-    let light = textureSample(lightmap, light_sampler, i.light).rgb;
     if !blend && i.cutout != 0u && tex.a < 0.5 { discard; }
-    let mask = textureSampleLevel(cmasks, pixel_sampler, fract(i.uv), i32(i.layer), 0.).r;
-    let emiss = textureSampleLevel(emiss_masks, pixel_sampler, fract(i.uv), i32(i.layer), 0.).r;
-    let tinted = tex.rgb * mix(vec3f(1.), i.color, mask);
+    let light = textureSample(lightmap, light_sampler, i.light).rgb;
+    let lf = layer_flags[i.layer];
+    let cmode = lf & 3u;
+    var tinted = tex.rgb;
+    if cmode == 1u {
+        tinted *= i.color;
+    } else if cmode == 2u {
+        let mask = textureSampleLevel(cmasks, pixel_sampler, fuv, i32(i.layer), 0.).r;
+        tinted *= mix(vec3f(1.), i.color, mask);
+    }
+    let emode = (lf >> 2u) & 3u;
+    var lit = light * i.shade;
+    if emode == 1u {
+        lit = vec3f(1.);
+    } else if emode == 2u {
+        let emiss = textureSampleLevel(emiss_masks, pixel_sampler, fuv, i32(i.layer), 0.).r;
+        lit = mix(lit, vec3f(1.), emiss);
+    }
     let fog = radial_fog(length(i.rel));
-    let rgb = mix(tinted * mix(light * i.shade, vec3f(1.), emiss), g.fog.rgb, fog);
+    let rgb = mix(tinted * lit, g.fog.rgb, fog);
     return display_color(vec4f(rgb, select(1., tex.a, blend)));
 }
 

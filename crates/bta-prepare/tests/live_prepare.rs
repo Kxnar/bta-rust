@@ -225,7 +225,10 @@ fn check_parity_assets(assets: &PreparedAssets) {
     assert_eq!(gi.height_px, 8.0);
     assert_eq!(gi.advance_px, gi.width_px + 1.0);
     assert!(f.measure_width("Hello World", 1.0) > f.measure_width("Hi", 1.0));
-    assert_eq!(f.measure_width("§cHi", 2.0), f.measure_width("Hi", 1.0) * 2.0);
+    assert_eq!(
+        f.measure_width("§cHi", 2.0),
+        f.measure_width("Hi", 1.0) * 2.0
+    );
 
     // GUI sprites.
     let g = &assets.gui_sprites;
@@ -261,7 +264,10 @@ fn check_parity_assets(assets: &PreparedAssets) {
     assert_eq!(atlas.cmask_bytes.len(), atlas.layers as usize * 256);
     assert_eq!(atlas.emiss_bytes.len(), atlas.layers as usize * 256);
     assert!(
-        atlas.layer_names.iter().all(|n| !n.ends_with(".cmask") && !n.ends_with(".emiss")),
+        atlas
+            .layer_names
+            .iter()
+            .all(|n| !n.ends_with(".cmask") && !n.ends_with(".emiss")),
         "mask PNGs must not be atlas layers"
     );
     let side = atlas.layer("minecraft:block/grass/side");
@@ -275,7 +281,12 @@ fn check_parity_assets(assets: &PreparedAssets) {
         atlas.layer_is_emissive.iter().filter(|&&b| b).count()
     );
     assert!(top > 0 && bottom == 0);
-    assert!(atlas.layer_cmask(atlas.layer("minecraft:block/stone")).iter().all(|&v| v == 255));
+    assert!(
+        atlas
+            .layer_cmask(atlas.layer("minecraft:block/stone"))
+            .iter()
+            .all(|&v| v == 255)
+    );
     assert!(atlas.layer_is_emissive.iter().any(|&b| b));
 
     // Item render hints.
@@ -296,25 +307,46 @@ fn check_parity_assets(assets: &PreparedAssets) {
         "block/stairs_planks_oak",
         "block/slab_planks_oak",
     ] {
-        assert!(assets.item_is_render_3d(item(name)), "{name} must render 3D");
+        assert!(
+            assets.item_is_render_3d(item(name)),
+            "{name} must render 3D"
+        );
     }
-    assert!(!assets.item_is_render_3d(item("block/torch_coal")), "coal torch must be 2D");
+    assert!(
+        !assets.item_is_render_3d(item("block/torch_coal")),
+        "coal torch must be 2D"
+    );
     eprintln!(
         "item hints: {} items, {} 3D, {} full-bright",
         assets.item_hints.len(),
-        assets.item_hints.hints.values().filter(|h| h.render_3d).count(),
-        assets.item_hints.hints.values().filter(|h| h.full_bright).count()
+        assets
+            .item_hints
+            .hints
+            .values()
+            .filter(|h| h.render_3d)
+            .count(),
+        assets
+            .item_hints
+            .hints
+            .values()
+            .filter(|h| h.full_bright)
+            .count()
     );
 
     // Entity models.
     let geo = &assets.entity_geo;
     assert!(geo.errors.is_empty(), "entity geo errors: {:?}", geo.errors);
     for name in bta_assets::entity_geo::CORE_ENTITIES {
-        let m = geo.model(name).unwrap_or_else(|| panic!("entity model {name} missing"));
+        let m = geo
+            .model(name)
+            .unwrap_or_else(|| panic!("entity model {name} missing"));
         assert!(m.cube_count() > 0, "{name} has no cubes");
     }
     for (key, _) in bta_assets::entity_geo::ENTITY_TEXTURES {
-        assert!(geo.texture(key).is_some_and(|t| t.width > 0), "texture {key}");
+        assert!(
+            geo.texture(key).is_some_and(|t| t.width > 0),
+            "texture {key}"
+        );
     }
     eprintln!(
         "entity geo: {} models; pig bones={} player cubes={} textures={}",

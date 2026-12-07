@@ -25,7 +25,11 @@ fn scatter_patch(
     };
     let z = r.next_int_bounded(16) + 8;
     if surface {
-        y = surface_y(c, x, z, height);
+        y = if id == SUGARCANE {
+            height_value(c, x, z, height)
+        } else {
+            surface_y(c, x, z, height)
+        };
     }
     if matches!(id, TALLGRASS | TALLGRASS_FERN | DEADBUSH | SPINIFEX) || (ids.len() > 1) {
         while y > 0 && matches!(get(c, IVec3::new(x, y, z)), AIR | 290..=300) {
@@ -55,7 +59,46 @@ fn scatter_patch(
         }
         let ground = p - IVec3::Y;
         let soil = get(c, ground);
-        let flowers = matches!(soil,GRASS|201|GRASS_SCORCHED|DIRT|DIRT_SCORCHED|DIRT_SCORCHED_RICH|MUD|MUD_BAKED|240..=243|LOG_OAK_MOSSY|11|16..=18|122);
+        let is_flower_soil = |s: u16| {
+            matches!(
+                s,
+                GRASS
+                    | 201
+                    | GRASS_SCORCHED
+                    | DIRT
+                    | DIRT_SCORCHED
+                    | DIRT_SCORCHED_RICH
+                    | MUD
+                    | MUD_BAKED
+                    | 240..=243
+                    | LOG_OAK_MOSSY
+                    | 11
+                    | 16..=18
+                    | 122
+            )
+        };
+        if id == SUGARCANE {
+            // WorldFeatureSugarCane checks air + adjacent water, then draws height
+            // BEFORE checking whether the soil can sustain sugarcane.
+            if !neighbors(ground).any(|q| is_water(get(c, q))) {
+                continue;
+            }
+            let bound = r.next_int_bounded(if tall_cane { 10 } else { 3 }) + 1;
+            let min = if tall_cane { 5 } else { 2 };
+            let layers = min + r.next_int_bounded(bound);
+            for dy in 0..layers {
+                let q = p + IVec3::Y * dy;
+                if q.y >= height || get(c, q) != AIR {
+                    continue;
+                }
+                let below = get(c, q - IVec3::Y);
+                if below == SUGARCANE || below == SAND || is_flower_soil(below) {
+                    set(c, q, SUGARCANE);
+                }
+            }
+            continue;
+        }
+        let flowers = is_flower_soil(soil);
         let valid = match id {
             DEADBUSH => soil == SAND || flowers,
             CACTUS => matches!(
@@ -76,29 +119,18 @@ fn scatter_patch(
             MUSHROOM_BROWN | MUSHROOM_RED => {
                 soil != AIR && !is_water(soil) && p.y < c.base_height(p.x, p.z) - 1
             }
-            SUGARCANE => {
-                (flowers || soil == SAND) && neighbors(ground).any(|q| is_water(get(c, q)))
-            }
             PUMPKIN => soil == GRASS,
             _ => flowers,
         };
         if !valid {
             continue;
         }
-        if matches!(id, CACTUS | SUGARCANE) {
-            let bound = r.next_int_bounded(if tall_cane { 10 } else { 3 }) + 1;
-            let min = if tall_cane {
-                5
-            } else {
-                1 + i32::from(id == SUGARCANE)
-            };
-            let layers = min + r.next_int_bounded(bound);
+        if id == CACTUS {
+            let bound = r.next_int_bounded(3) + 1;
+            let layers = 1 + r.next_int_bounded(bound);
             for dy in 0..layers {
                 let q = p + IVec3::Y * dy;
-                if q.y >= height
-                    || get(c, q) != AIR
-                    || id == CACTUS && neighbors(q).any(|n| get(c, n) != AIR)
-                {
+                if q.y >= height || get(c, q) != AIR || neighbors(q).any(|n| get(c, n) != AIR) {
                     break;
                 }
                 set(c, q, id);

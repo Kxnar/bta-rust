@@ -301,8 +301,7 @@ fn check_material_masks(
             .iter()
             .position(|v| *v == 0)
             .context("fixture mask covers whole face")?;
-        let lightmap =
-            LightmapHelper::generate_colorized_lightmap(frame.season.ambient_brightness(0.), 0.);
+        let lightmap = LightmapHelper::generate_gray_lightmap(frame.season.sky_darkness(0.), 0.);
         let light = lightmap[face.light[0] as usize];
         let tint = [
             (face.tint >> 16) as u8,

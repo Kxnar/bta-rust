@@ -193,10 +193,7 @@ fn item(
         }));
     } else if let Some(bits) = atlas.icon_pixels.get(layer as usize) {
         let basis = if hand {
-            base * t(0.070625, 0.2, 0.070625)
-                * ry(-90.)
-                * rz(25.)
-                * Mat4::from_scale(Vec3::splat(0.68))
+            base * t(0.08, 0.16, 0.08) * ry(-90.) * rz(25.) * Mat4::from_scale(Vec3::splat(0.56))
         } else {
             base
         };

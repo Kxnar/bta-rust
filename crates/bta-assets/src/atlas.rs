@@ -646,7 +646,11 @@ mod tests {
 
     #[test]
     fn masks_are_baked_into_planes() {
-        let base = png(image::RgbaImage::from_pixel(16, 16, image::Rgba([9, 9, 9, 255])));
+        let base = png(image::RgbaImage::from_pixel(
+            16,
+            16,
+            image::Rgba([9, 9, 9, 255]),
+        ));
         // Top half white, bottom half transparent white (alpha 0 => no tint).
         let cmask = png(image::RgbaImage::from_fn(16, 16, |_, y| {
             image::Rgba([255, 255, 255, if y < 8 { 255 } else { 0 }])
@@ -655,7 +659,10 @@ mod tests {
             image::Rgba([if x == 0 { 200 } else { 0 }, 0, 0, 255])
         }));
         let sources = vec![
-            ("minecraft:block/a".to_string(), (base.clone(), Some(cmask), Some(emiss))),
+            (
+                "minecraft:block/a".to_string(),
+                (base.clone(), Some(cmask), Some(emiss)),
+            ),
             ("minecraft:block/b".to_string(), (base, None, None)),
         ];
         let atlas = bake_from_sources_with_masks(&sources, |(p, c, e)| {

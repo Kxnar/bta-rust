@@ -31,6 +31,18 @@ struct Cell {
     id: u16,
     opaque: bool,
     light: u8,
+    /// Ambient occlusion strength in tenths (10 = solid opaque, 8 = leaves TREE_SHADOWS, 0 = none).
+    ao: u8,
+}
+#[inline(always)]
+fn cell_ao(id: u16, opaque: bool) -> u8 {
+    if opaque {
+        10
+    } else if (290..=300).contains(&id) {
+        8
+    } else {
+        0
+    }
 }
 const STRIDE: [isize; 3] = [1, 324, 18];
 fn cell_index(p: [usize; 3]) -> usize {
@@ -43,30 +55,84 @@ fn normal(dir: usize) -> isize {
 struct Scratch {
     cells: Vec<Cell>,
     mask: Vec<PackedQuad>,
+    plane_dirty: [u16; 6],
     buckets: [Vec<PackedQuad>; 7],
 }
 thread_local! { static SCRATCH:RefCell<Scratch>=RefCell::default(); }
 impl Scratch {
-    fn fill(&mut self, n: &SectionNeighborhood, table: &BlockTable) {
-        self.cells.clear();
-        self.cells.reserve(18 * 18 * 18);
-        for y in -1i32..17 {
-            for z in -1i32..17 {
-                for x in -1i32..17 {
-                    let id = n.get(x >> 4, y >> 4, z >> 4).map_or(0, |s| {
-                        let [x, y, z] = [x, y, z].map(|v| (v & 15) as usize);
-                        s.get_block(x, y, z) & 0x3fff
-                    });
-                    self.cells.push(Cell {
+    fn fill(
+        &mut self,
+        n: &SectionNeighborhood,
+        center: &bta_world::ChunkSection,
+        table: &BlockTable,
+    ) {
+        if self.cells.len() != 18 * 18 * 18 {
+            self.cells.resize(
+                18 * 18 * 18,
+                Cell {
+                    id: 0,
+                    opaque: false,
+                    light: 0,
+                    ao: 0,
+                },
+            );
+        }
+        // Fast path for the 4096 interior cells: direct slice reads from `center`.
+        for y in 0..16usize {
+            let cy_base = (y + 1) * 324;
+            let sy_base = y * 256;
+            for z in 0..16usize {
+                let row = cy_base + (z + 1) * 18 + 1;
+                let srow = sy_base + z * 16;
+                for x in 0..16usize {
+                    let i = srow + x;
+                    let id = center.blocks[i] & 0x3fff;
+                    let shift = (i & 1) << 2;
+                    let sky = (center.sky_light[i >> 1] >> shift) & 15;
+                    let blk = (center.block_light[i >> 1] >> shift) & 15;
+                    let opaque = table.is_opaque(id);
+                    self.cells[row + x] = Cell {
                         id,
-                        opaque: table.is_opaque(id),
-                        light: n.packed_light(x, y, z),
-                    });
+                        opaque,
+                        light: (sky << 4) | blk,
+                        ao: cell_ao(id, opaque),
+                    };
                 }
             }
         }
-        self.mask.clear();
-        self.mask.resize(6 * 4096, PackedQuad::default());
+        // Border shell (1736 cells where at least one coordinate is -1 or 16).
+        let sample = |x: i32, y: i32, z: i32| -> Cell {
+            let id = n.get(x >> 4, y >> 4, z >> 4).map_or(0, |s| {
+                s.get_block((x & 15) as usize, (y & 15) as usize, (z & 15) as usize) & 0x3fff
+            });
+            let opaque = table.is_opaque(id);
+            Cell {
+                id,
+                opaque,
+                light: n.packed_light(x, y, z),
+                ao: cell_ao(id, opaque),
+            }
+        };
+        for y in -1i32..17 {
+            let y_edge = !(0..16).contains(&y);
+            let cy_base = (y + 1) as usize * 324;
+            for z in -1i32..17 {
+                let z_edge = !(0..16).contains(&z);
+                let row = cy_base + (z + 1) as usize * 18;
+                if y_edge || z_edge {
+                    for x in -1i32..17 {
+                        self.cells[row + (x + 1) as usize] = sample(x, y, z);
+                    }
+                } else {
+                    self.cells[row] = sample(-1, y, z);
+                    self.cells[row + 17] = sample(16, y, z);
+                }
+            }
+        }
+        if self.mask.len() != 6 * 4096 {
+            self.mask.resize(6 * 4096, PackedQuad::default());
+        }
+        self.plane_dirty = [0; 6];
         for bucket in &mut self.buckets {
             bucket.clear();
         }
@@ -88,12 +154,13 @@ fn smooth(cells: &[Cell], base: usize, dir: usize) -> ([u8; 4], [u8; 4]) {
         let s = cells[base.wrapping_add_signed(a)];
         let t = cells[base.wrapping_add_signed(b)];
         let corner = cells[base.wrapping_add_signed(a + b)];
-        ao[i] = u8::from(front.opaque)
+        let occ = f32::from(front.ao) * 0.1
             + if s.opaque && t.opaque {
-                3
+                3.0
             } else {
-                u8::from(s.opaque) + u8::from(t.opaque) + u8::from(corner.opaque)
+                f32::from(s.ao + t.ao + corner.ao) * 0.1
             };
+        ao[i] = occ.clamp(0.0, 3.0).round() as u8;
         let diagonal = if s.opaque && t.opaque { s } else { corner };
         // A solid sample contributes occlusion, but its internal (usually zero)
         // light index is replaced by the center index in StaticBlockModelMojang.
@@ -114,16 +181,34 @@ fn tint_palette(
     let Some(name) = source.colormap_name() else {
         return [0xffffff; 256];
     };
-    let day = season.time.div_euclid(24000).rem_euclid(56);
-    let prev = (day + 49) / 14 % 4;
-    let t = ((day + 7) % 14) as f32 / 14.;
+    // BTA BlockColorWater samples colormap/water/default.png per block with no 3x3 filter.
+    if source == TintSource::Water {
+        let Some(map) = colormaps.water() else {
+            return [0xffffff; 256];
+        };
+        return std::array::from_fn(|i| {
+            let (x, z) = ((i / 16) as i32, (i % 16) as i32);
+            map.sample(n.temperature_at(x, z), n.humidity_at(x, z))
+        });
+    }
     let variants = [
         "overworld_spring",
         "overworld_summer",
         "overworld_fall",
         "overworld_winter",
     ];
-    let maps = [prev as usize, (prev as usize + 1) % 4].map(|k| colormaps.get(name, variants[k]));
+    let (maps, t) = if let Some(fixed) = season.fixed {
+        let m = colormaps.get(name, variants[fixed as usize]);
+        ([m, m], 0.0f32)
+    } else {
+        let day = season.time.div_euclid(24000).rem_euclid(56);
+        let prev = (day + 49) / 14 % 4;
+        let t = ((day + 7) % 14) as f32 / 14.;
+        (
+            [prev as usize, (prev as usize + 1) % 4].map(|k| colormaps.get(name, variants[k])),
+            t,
+        )
+    };
     if maps.iter().all(Option::is_none) {
         return [0xffffff; 256];
     }
@@ -330,6 +415,7 @@ impl BlockMesh<'_> {
             } else if self.greedy && merge {
                 let i = dir * 4096 + self.p[axis] * 256 + self.p[v] * 16 + self.p[u];
                 self.scratch.mask[i] = packed;
+                self.scratch.plane_dirty[dir] |= 1u16 << self.p[axis];
             } else {
                 let bucket = if face.cull_face.is_none() { 6 } else { dir };
                 self.scratch.buckets[bucket].push(packed);
@@ -392,7 +478,7 @@ impl BlockMesh<'_> {
                 },
                 rot,
                 true,
-                true,
+                self.visual.archetype != Archetype::Fluid,
                 lo == [0.; 3] && hi == [16.; 3] && self.table.is_opaque(self.id),
             );
         }
@@ -646,7 +732,7 @@ fn mesh_section_lit(
         return mesh;
     };
     SCRATCH.with_borrow_mut(|scratch| {
-        scratch.fill(n, table);
+        scratch.fill(n, center, table);
         let mut palettes: [Option<[u32; 256]>; 16] = [None; 16];
         for (i, &raw) in center.blocks.iter().enumerate() {
             let id = raw & 0x3fff;
@@ -686,11 +772,12 @@ fn mesh_section_lit(
         }
         for (dir, bucket) in scratch.buckets.iter_mut().enumerate() {
             if options.greedy_meshing && dir < 6 {
-                for plane in scratch.mask[dir * 4096..(dir + 1) * 4096]
-                    .as_chunks_mut::<256>()
-                    .0
-                {
-                    greedy_plane(plane, bucket)
+                let mut dirty = scratch.plane_dirty[dir];
+                while dirty != 0 {
+                    let slice = dirty.trailing_zeros() as usize;
+                    dirty &= dirty - 1;
+                    let base = dir * 4096 + slice * 256;
+                    greedy_plane(&mut scratch.mask[base..base + 256], bucket);
                 }
             }
             let start = mesh.quads.len() as u32;
@@ -718,6 +805,7 @@ pub(crate) fn item_vertices(
                 id: AIR,
                 opaque: false,
                 light: 0xff,
+                ao: 0,
             },
         );
         scratch.cells[index].id = id;
@@ -813,7 +901,8 @@ mod tests {
             Cell {
                 id: AIR,
                 opaque: false,
-                light: 0xfa
+                light: 0xfa,
+                ao: 0,
             };
             18 * 18 * 18
         ];
@@ -822,6 +911,7 @@ mod tests {
             id: STONE,
             opaque: true,
             light: 0,
+            ao: 10,
         };
         cells[base - 1] = solid;
         let (light, ao) = smooth(&cells, base, 1);
@@ -875,8 +965,8 @@ mod tests {
             .snapshot_section_3x3(SectionPos { x: 1, y: 0, z: 0 })
             .unwrap();
         for source in [TintSource::Grass, TintSource::Foliage] {
-            let west = tint_palette(&maps, source, &west, SeasonState { time: 0 });
-            let east = tint_palette(&maps, source, &east, SeasonState { time: 0 });
+            let west = tint_palette(&maps, source, &west, SeasonState::new(0));
+            let east = tint_palette(&maps, source, &east, SeasonState::new(0));
             assert_eq!(west[7 + 16 * 14], 0);
             assert_eq!(west[7 + 16 * 15], 0x080000);
             assert_eq!(east[7], 0x080000);

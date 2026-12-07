@@ -48,7 +48,7 @@ impl Default for RendererConfig {
             upload_budget_bytes: 4 << 20,
             gpu_culling: true,
             smooth_lighting: true,
-            colorized_lightmap: true,
+            colorized_lightmap: false,
             vsync: false,
             vertical_fov_radians: None,
         }
@@ -75,7 +75,7 @@ impl Default for RenderFrameInput {
             forward: Vec3::NEG_Z,
             vertical_fov_radians: 70f32.to_radians(),
             near: 0.05,
-            season: SeasonState { time: 6000 },
+            season: SeasonState::new(6000),
             partial_tick: 0.,
             gamma: 0.,
             underwater: false,
@@ -181,6 +181,7 @@ struct Globals {
     clouds: [f32; 4],
     projection: Mat4,
 }
+#[derive(Clone, Copy)]
 struct Visible {
     slot: u32,
     distance: f32,
@@ -207,7 +208,10 @@ pub struct BtaRenderer {
     items: overlay::ItemMeshes,
     overlay_vertices: Vec<overlay::OverlayVertex>,
     visible: Vec<Visible>,
+    visible_extra: Vec<Visible>,
     visibility_camera: Option<Mat4>,
+    visibility_gpu_cull: bool,
+    drawn_sections: usize,
     drawn_quads: u32,
     season: SeasonState,
 }
@@ -285,9 +289,12 @@ impl BtaRenderer {
             overlay,
             overlay_vertices: vec![],
             visible: vec![],
+            visible_extra: vec![],
             visibility_camera: None,
+            visibility_gpu_cull: false,
+            drawn_sections: 0,
             drawn_quads: 0,
-            season: SeasonState { time: 6000 },
+            season: SeasonState::new(6000),
         })
     }
     fn depth_buffer(g: &GpuContext) -> TextureView {
@@ -437,7 +444,7 @@ impl BtaRenderer {
         let projection =
             Mat4::perspective_infinite_reverse_rh(fov, width as f32 / height as f32, f.near);
         let vp = projection * Mat4::look_to_rh(eye, forward, up);
-        let scene_changed = self.scene.rebuild();
+        let scene_changed = self.scene.rebuild(eye);
         let changed = scene_changed && self.records.write(d, q, &self.scene.records);
         let covered = ui.opaque_background(width, height, self.atlas.background_opaque);
         let sample_light = |p: Vec3| {
@@ -550,44 +557,98 @@ impl BtaRenderer {
         );
         self.overlay.write(d, q, &self.overlay_vertices);
 
-        if scene_changed || self.visibility_camera != Some(vp) {
+        if scene_changed
+            || self.visibility_camera != Some(vp)
+            || self.visibility_gpu_cull != culler.is_some()
+        {
             let planes = cull::frustum_planes(vp);
             let mut quads = 0;
+            let mut sections_drawn = 0;
             self.visible.clear();
-            for (i, (r, extra)) in self
-                .scene
-                .records
-                .iter()
-                .zip(&self.scene.ranges)
-                .enumerate()
-            {
-                let o = Vec3::from_slice(&r.origin_blocks);
-                if !cull::visible(&planes, o, eye, dist) {
-                    continue;
-                }
-                let mut mask = 0;
-                let mut count = 0;
-                for (dir, &len) in r.bucket_counts.iter().enumerate() {
-                    if len > 0 && cull::bucket_visible(dir, o, eye) {
-                        mask |= 1 << dir;
-                        count += len;
+            self.visible_extra.clear();
+            if culler.is_some() {
+                for (i, (r, extra)) in self
+                    .scene
+                    .records
+                    .iter()
+                    .zip(&self.scene.ranges)
+                    .enumerate()
+                {
+                    let o = Vec3::from_slice(&r.origin_blocks);
+                    if !cull::visible(&planes, o, eye, dist) {
+                        continue;
+                    }
+                    let mut count = 0;
+                    for (dir, &len) in r.bucket_counts.iter().enumerate() {
+                        if len > 0 && cull::bucket_visible(dir, o, eye) {
+                            count += len;
+                        }
+                    }
+                    let extra_quads = extra.water.len() as u32
+                        + (extra.custom.len() + extra.custom_water.len()) as u32 / 6;
+                    count += extra_quads;
+                    if count > 0 {
+                        quads += count;
+                        sections_drawn += 1;
+                    }
+                    if extra_quads > 0 {
+                        self.visible_extra.push(Visible {
+                            slot: i as u32,
+                            distance: (o + 8.).distance_squared(eye),
+                            faces: 0,
+                        });
                     }
                 }
-                count += extra.water.len() as u32
-                    + (extra.custom.len() + extra.custom_water.len()) as u32 / 6;
-                if count > 0 {
-                    quads += count;
-                    self.visible.push(Visible {
-                        slot: i as u32,
-                        distance: (o + 8.).distance_squared(eye),
-                        faces: mask,
-                    });
+                self.visible_extra.sort_unstable_by(|a, b| {
+                    b.distance.total_cmp(&a.distance).then(a.slot.cmp(&b.slot))
+                });
+            } else {
+                for (i, (r, extra)) in self
+                    .scene
+                    .records
+                    .iter()
+                    .zip(&self.scene.ranges)
+                    .enumerate()
+                {
+                    let o = Vec3::from_slice(&r.origin_blocks);
+                    if !cull::visible(&planes, o, eye, dist) {
+                        continue;
+                    }
+                    let mut mask = 0;
+                    let mut count = 0;
+                    for (dir, &len) in r.bucket_counts.iter().enumerate() {
+                        if len > 0 && cull::bucket_visible(dir, o, eye) {
+                            mask |= 1 << dir;
+                            count += len;
+                        }
+                    }
+                    let extra_quads = extra.water.len() as u32
+                        + (extra.custom.len() + extra.custom_water.len()) as u32 / 6;
+                    count += extra_quads;
+                    if count > 0 {
+                        quads += count;
+                        sections_drawn += 1;
+                        let v = Visible {
+                            slot: i as u32,
+                            distance: (o + 8.).distance_squared(eye),
+                            faces: mask,
+                        };
+                        self.visible.push(v);
+                        if extra_quads > 0 {
+                            self.visible_extra.push(v);
+                        }
+                    }
                 }
+                self.visible.sort_unstable_by(|a, b| {
+                    a.distance.total_cmp(&b.distance).then(a.slot.cmp(&b.slot))
+                });
+                self.visible_extra.sort_unstable_by(|a, b| {
+                    b.distance.total_cmp(&a.distance).then(a.slot.cmp(&b.slot))
+                });
             }
-            self.visible.sort_unstable_by(|a, b| {
-                b.distance.total_cmp(&a.distance).then(a.slot.cmp(&b.slot))
-            });
             self.visibility_camera = Some(vp);
+            self.visibility_gpu_cull = culler.is_some();
+            self.drawn_sections = sections_drawn;
             self.drawn_quads = quads;
         }
         let mut enc = d.create_command_encoder(&Default::default());
@@ -618,21 +679,8 @@ impl BtaRenderer {
             });
             pass.set_bind_group(0, &self.bind, &[]);
             if !covered {
-                pass.set_pipeline(&self.pipes.sky);
-                pass.draw(0..3, 0..1);
-                if !f.underwater {
-                    if atmosphere.sunrise_sunset_color.is_some() {
-                        pass.set_pipeline(&self.pipes.sunrise);
-                        pass.draw(0..48, 0..1);
-                    }
-                    pass.set_pipeline(&self.pipes.celestial);
-                    pass.draw(0..6, 0..2);
-                    if atmosphere.star_brightness > 0. {
-                        pass.set_pipeline(&self.pipes.stars);
-                        pass.set_vertex_buffer(0, self.sky.stars.buf.slice(..));
-                        pass.draw(0..self.sky.star_vertices, 0..1);
-                    }
-                }
+                // Draw opaque terrain and opaque entities BEFORE sky so RADV Early-Z
+                // rejects all sky/celestial fragments occluded by solid geometry.
                 pass.set_pipeline(&self.pipes.solid);
                 if let Some(culler) = culler.filter(|_| n > 0) {
                     if g.supports_mdi_count {
@@ -662,13 +710,28 @@ impl BtaRenderer {
                 }
                 pass.set_pipeline(&self.pipes.custom);
                 pass.set_vertex_buffer(0, self.scene.custom.buffer.slice(..));
-                for v in &self.visible {
+                for v in self.visible_extra.iter().rev() {
                     let range = &self.scene.ranges[v.slot as usize].custom;
                     if !range.is_empty() {
                         pass.draw(range.clone(), v.slot..v.slot + 1);
                     }
                 }
                 self.models.draw(&mut pass, &self.pipes.entity, false);
+                pass.set_pipeline(&self.pipes.sky);
+                pass.draw(0..3, 0..1);
+                if !f.underwater {
+                    if atmosphere.sunrise_sunset_color.is_some() {
+                        pass.set_pipeline(&self.pipes.sunrise);
+                        pass.draw(0..48, 0..1);
+                    }
+                    pass.set_pipeline(&self.pipes.celestial);
+                    pass.draw(0..6, 0..2);
+                    if atmosphere.star_brightness > 0. {
+                        pass.set_pipeline(&self.pipes.stars);
+                        pass.set_vertex_buffer(0, self.sky.stars.buf.slice(..));
+                        pass.draw(0..self.sky.star_vertices, 0..1);
+                    }
+                }
                 if !f.underwater && self.sky.cloud_faces > 0 {
                     pass.set_vertex_buffer(0, self.sky.clouds.buf.slice(..));
                     for pipeline in [&self.pipes.cloud_depth, &self.pipes.cloud] {
@@ -690,7 +753,7 @@ impl BtaRenderer {
                     }
                 }
                 pass.set_vertex_buffer(0, self.scene.custom.buffer.slice(..));
-                for v in &self.visible {
+                for v in &self.visible_extra {
                     let extra = &self.scene.ranges[v.slot as usize];
                     if !extra.water.is_empty() {
                         pass.set_pipeline(&self.pipes.water);
@@ -738,7 +801,7 @@ impl BtaRenderer {
             frame_time_ms: start.elapsed().as_secs_f64() * 1e3,
             cpu_submit_ms: submit,
             resident_sections: n as usize,
-            drawn_sections: if covered { 0 } else { self.visible.len() },
+            drawn_sections: if covered { 0 } else { self.drawn_sections },
             drawn_quads: if covered { 0 } else { self.drawn_quads },
             active_mesh_jobs: self.scene.active(),
             gpu_name: g.adapter_info().name.clone(),

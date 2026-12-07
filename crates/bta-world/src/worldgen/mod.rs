@@ -74,18 +74,43 @@ impl WorldGenerator {
     pub fn generate(&self, cx: i32, cz: i32) -> ChunkData {
         self.generate_with_table(cx, cz, &self.table)
     }
-    pub(crate) fn generate_with_table(&self, cx: i32, cz: i32, table: &BlockTable) -> ChunkData {
+    /// Base terrain without lighting; used by the decorator neighbor cache and
+    /// `prepare` before `decorate_with_table` performs the single final light solve.
+    pub(crate) fn generate_unlit(&self, cx: i32, cz: i32) -> ChunkData {
+        let max_sections = (self.world_type.height() / 16).clamp(1, 16);
         let mut c = ChunkData {
             x_pos: cx,
             z_pos: cz,
-            sections: std::array::from_fn(|i| Some(Box::new(ChunkSection::new(i as u8)))),
+            sections: std::array::from_fn(|i| {
+                (i < max_sections).then(|| Box::new(ChunkSection::new(i as u8)))
+            }),
             ..Default::default()
         };
         if let Some(g) = &self.terrain {
-            g.fill(&mut c, self.world_type.height(), self.seed)
+            g.fill(&mut c, self.world_type.height(), self.seed);
+            // Populate height_map using light opacity so decorator `base_height` matches `direct_column`.
+            let top = self.world_type.height().min(255);
+            for z in 0..16 {
+                for x in 0..16 {
+                    let mut h = 0i16;
+                    for y in (0..top).rev() {
+                        let id = c.get_block(x, y, z) & 0x3fff;
+                        if self.table.light_block(id) > 0 {
+                            h = (y as i16) + 1;
+                            break;
+                        }
+                    }
+                    c.height_map[x + 16 * z] = h;
+                }
+            }
         } else {
-            flat::fill(&mut c)
+            flat::fill(&mut c);
+            c.height_map.fill(7);
         }
+        c
+    }
+    pub(crate) fn generate_with_table(&self, cx: i32, cz: i32, table: &BlockTable) -> ChunkData {
+        let mut c = self.generate_unlit(cx, cz);
         recalc_chunk_lighting(&mut c, table);
         c
     }
@@ -100,6 +125,8 @@ impl WorldGenerator {
             decorator::populate_region(self, c, self.world_type.height());
             recalc_chunk_lighting(c, table);
             crate::entities::populate_animals(c, feature_seed(self.seed, c.x_pos, c.z_pos));
+        } else {
+            recalc_chunk_lighting(c, table);
         }
         c.terrain_populated = true;
     }

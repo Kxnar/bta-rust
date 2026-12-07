@@ -118,6 +118,9 @@ pub struct PlayArgs {
     /// Camera override `x,y,z,yaw,pitch`.
     #[arg(long, allow_hyphen_values = true)]
     pub camera: Option<Camera>,
+    /// Override world time in ticks (e.g. 6000 = noon, 12800 = sunset/dusk).
+    #[arg(long, allow_hyphen_values = true)]
+    pub time: Option<i64>,
     /// Write a PNG of the final frame (requires the renderer).
     #[arg(long)]
     pub screenshot: Option<PathBuf>,
@@ -275,6 +278,7 @@ fn play(a: PlayArgs) -> Result<ExitCode> {
     opts.resolution = a.resolution;
     opts.headless = a.headless;
     opts.camera = a.camera;
+    opts.time = a.time;
     opts.screenshot = a.screenshot.clone();
     opts.frames = a.frames;
     opts.hud = a.hud || a.f3;

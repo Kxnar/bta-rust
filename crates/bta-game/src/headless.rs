@@ -227,6 +227,11 @@ pub fn run_headless(
     if let Some(cam) = opts.camera {
         app::apply_camera(&mut sim, cam);
     }
+    if let Some(time) = opts.time {
+        sim.seasons.time = time;
+    }
+    sim.player.equip_progress = 1.0;
+    sim.player.prev_equip_progress = 1.0;
     let t = Instant::now();
     let mut streamer = ChunkStreamer::new(
         &sim.world,
@@ -259,7 +264,7 @@ pub fn run_headless(
             &sim,
             opts.fov,
             opts.render_distance,
-            true,
+            opts.hud,
             hud,
         )?;
         if i >= warmup {
@@ -592,11 +597,14 @@ pub fn render_bench(opts: &RenderBenchOptions) -> Result<RenderBenchReport> {
                 pitch: Some(20.0),
                 ..Default::default()
             })?;
-            streamer.update(
+            let st = streamer.update(
                 &mut sim,
                 opts.render_distance,
                 streaming::LIVE_INSERT_BUDGET,
             )?;
+            if !st.unloaded_sections.is_empty() {
+                renderer.evict_sections(&st.unloaded_sections);
+            }
             renderer.set_season(sim.seasons);
             renderer.sync_world(&mut sim.world, sim.player.eye())?;
         }

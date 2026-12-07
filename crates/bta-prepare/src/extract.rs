@@ -208,7 +208,9 @@ mod tests {
             assert!(wanted(p), "{p}");
         }
         assert!(!wanted("bg/"));
-        assert!(!wanted("holidays/xmas/assets/minecraft/textures/gui/title/mclogo.png"));
+        assert!(!wanted(
+            "holidays/xmas/assets/minecraft/textures/gui/title/mclogo.png"
+        ));
         assert!(!wanted("net/minecraft/client/Minecraft.class"));
         assert!(!wanted("assets/minecraft/textures/"));
         assert!(!wanted(

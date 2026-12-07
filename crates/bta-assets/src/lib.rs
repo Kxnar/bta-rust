@@ -58,7 +58,13 @@ type SideAssets = (
     Duration,
 );
 
-type UiAssets = (FontMetrics, GuiSprites, EntityGeoLibrary, ItemRenderHints, Duration);
+type UiAssets = (
+    FontMetrics,
+    GuiSprites,
+    EntityGeoLibrary,
+    ItemRenderHints,
+    Duration,
+);
 
 /// Everything the game needs from a prepared cache.
 #[derive(Debug)]
@@ -185,8 +191,7 @@ impl PreparedAssets {
                     tracing::warn!("font metrics: {e:#}");
                     FontMetrics::default()
                 });
-                let sprites =
-                    GuiSprites::load(&textures, &cache_dir.join(paths::BACKGROUNDS_DIR));
+                let sprites = GuiSprites::load(&textures, &cache_dir.join(paths::BACKGROUNDS_DIR));
                 let geo =
                     EntityGeoLibrary::load(&assets.join("models/entity"), &textures.join("entity"));
                 let hints = ItemRenderHints::load(&cache_dir.join(paths::ITEM_HINTS_JSON))

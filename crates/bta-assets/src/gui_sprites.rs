@@ -206,7 +206,10 @@ impl GuiSprites {
 
     /// GUI scaling of a sprite (button/tooltip), from its `.png.mcmeta`.
     pub fn scaling_of(&self, key: &str) -> Option<SpriteScaling> {
-        self.scaling.iter().find(|(k, _)| *k == key).map(|(_, s)| *s)
+        self.scaling
+            .iter()
+            .find(|(k, _)| *k == key)
+            .map(|(_, s)| *s)
     }
 
     /// Decode title background `index` (into [`GuiSprites::title_backgrounds`]).
@@ -293,7 +296,11 @@ mod tests {
         let u = br#"{"gui":{"scaling":{"type":"nine_slice","width":25,"height":25,"border":3}}}"#;
         assert!(matches!(
             parse_scaling(u).unwrap(),
-            Some(SpriteScaling::NineSlice { top: 3, bottom: 3, .. })
+            Some(SpriteScaling::NineSlice {
+                top: 3,
+                bottom: 3,
+                ..
+            })
         ));
         let t = br#"{"gui":{"scaling":{"type":"tile","width":8,"height":8}}}"#;
         assert_eq!(

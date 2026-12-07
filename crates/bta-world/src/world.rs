@@ -3,6 +3,7 @@ use bta_core::{
     chunk::{ChunkData, ChunkSection},
     pos::{BlockPos, ChunkPos, SectionPos},
 };
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     collections::{BTreeMap, BTreeSet},
     io,
@@ -82,7 +83,6 @@ struct Loaded {
     meta: ChunkData,
     sections: [Option<Arc<ChunkSection>>; 16],
     revision: [u64; 16],
-    direct: Vec<[u8; 256]>,
     height: Arc<[i16; 256]>,
     temperature: Arc<[f64; 256]>,
     humidity: Arc<[f64; 256]>,
@@ -90,17 +90,21 @@ struct Loaded {
     dirty: bool,
 }
 impl Loaded {
-    fn rebuild_direct(&mut self, blocks: &BlockTable) {
-        for z in 0..16 {
-            for x in 0..16 {
-                let (column, _) = lighting::direct_column(|y| self.block(x, y, z), blocks);
-                self.direct[x + 16 * z] = column;
-            }
+    fn direct_sky(&self, x: usize, y: usize, z: usize, blocks: &BlockTable) -> u8 {
+        let h = self.height[x + 16 * z].max(0) as usize;
+        if self.sections[15].is_none() && y >= h {
+            return 15;
         }
+        let start = if self.sections[15].is_some() {
+            256
+        } else {
+            h.min(256)
+        };
+        lighting::direct_sky_at(|yy| self.block(x, yy, z), y, start, blocks)
     }
-    fn packed_light(&self, x: usize, y: usize, z: usize) -> u8 {
+    fn packed_light(&self, x: usize, y: usize, z: usize, blocks: &BlockTable) -> u8 {
         self.sections[y >> 4].as_ref().map_or_else(
-            || self.direct[x + 16 * z][y] << 4,
+            || self.direct_sky(x, y, z, blocks) << 4,
             |s| s.get_packed_light(x, y & 15, z),
         )
     }
@@ -137,9 +141,10 @@ use crate::containers::{self, Container};
 pub struct World {
     changed: BTreeSet<BlockPos>,
     furnaces: BTreeSet<BlockPos>,
-    chunks: BTreeMap<ChunkPos, Loaded>,
-    dirty: BTreeSet<SectionPos>,
+    chunks: FxHashMap<ChunkPos, Loaded>,
+    dirty: FxHashSet<SectionPos>,
     clock: u64,
+    async_eviction: bool,
     pub blocks: BlockTable,
     pub generator: WorldGenerator,
     pub storage: Option<WorldStorage>,
@@ -163,6 +168,7 @@ impl World {
             chunks: Default::default(),
             dirty: Default::default(),
             clock: 0,
+            async_eviction: false,
             generator: WorldGenerator::with_table(seed, world_type, blocks.clone()),
             blocks,
             storage: None,
@@ -186,7 +192,6 @@ impl World {
             c.sections = data.sections.map(|s| s.map(Arc::from));
             c.height = Arc::new(data.height_map);
             c.meta.average_block_height = data.average_block_height;
-            c.rebuild_direct(&self.blocks);
             c.dirty = true;
         }
         for p in changed {
@@ -278,7 +283,7 @@ impl World {
             generator.decorate_with_table(&mut c, block_table);
             return Ok((c, dirty));
         }
-        let mut c = generator.generate_with_table(pos.x, pos.z, block_table);
+        let mut c = generator.generate_unlit(pos.x, pos.z);
         generator.decorate_with_table(&mut c, block_table);
         Ok((c, true))
     }
@@ -301,6 +306,12 @@ impl World {
         for (&p, c) in &mut self.chunks {
             c.store_entities(records.remove(&p).unwrap_or_default());
         }
+    }
+    /// When enabled, `unload_chunks` hands dirty evicted chunks to the storage
+    /// background writer instead of blocking the render thread on fsync.
+    /// `load_chunk`, `save_dirty_chunks` and `Drop` keep reads and saves consistent.
+    pub fn set_async_eviction(&mut self, enabled: bool) {
+        self.async_eviction = enabled;
     }
     /// Save and remove every chunk rejected by `keep`. Returns all section
     /// coordinates of evicted chunks so consumers can release their meshes.
@@ -325,9 +336,12 @@ impl World {
             .chunks
             .iter()
             .filter(|(p, _)| entities.is_some() || removed.contains(p));
-        if let Err(e) = self.save_chunk_set(chunks.map(|(_, c)| c), entities.as_ref(), |p| {
-            removed.contains(&p)
-        }) {
+        if let Err(e) = self.save_chunk_set(
+            chunks.map(|(_, c)| c),
+            entities.as_ref(),
+            |p| removed.contains(&p),
+            self.async_eviction,
+        ) {
             // A preceding region may have committed before another failed.
             if self.storage.is_some() {
                 for (p, c) in &mut self.chunks {
@@ -383,6 +397,12 @@ impl World {
     pub fn loaded_chunks(&self) -> impl Iterator<Item = ChunkPos> + '_ {
         self.chunks.keys().copied()
     }
+    pub fn has_chunk(&self, p: ChunkPos) -> bool {
+        self.chunks.contains_key(&p)
+    }
+    pub fn loaded_chunk_count(&self) -> usize {
+        self.chunks.len()
+    }
     pub fn contains(&self, p: BlockPos) -> bool {
         (0..256).contains(&p.y) && self.chunks.contains_key(&p.chunk())
     }
@@ -398,7 +418,7 @@ impl World {
             return;
         }
         let sections = std::mem::take(&mut c.sections).map(|s| s.map(Arc::from));
-        let mut loaded = Loaded {
+        let loaded = Loaded {
             resident_entities: vec![],
             entities_loaded: false,
             height: Arc::new(c.height_map),
@@ -408,7 +428,6 @@ impl World {
             meta: c,
             sections,
             dirty,
-            direct: vec![[0; 256]; 256],
             revision: [0; 16],
         };
         for (section_y, section) in loaded.sections.iter().enumerate() {
@@ -430,16 +449,28 @@ impl World {
                 }
             }
         }
-        loaded.rebuild_direct(&self.blocks);
         self.chunks.insert(p, loaded);
         for dz in -1..=1 {
             for dx in -1..=1 {
-                for y in 0..16 {
-                    self.invalidate(SectionPos {
-                        x: p.x + dx,
-                        y,
-                        z: p.z + dz,
-                    });
+                let q = ChunkPos {
+                    x: p.x + dx,
+                    z: p.z + dz,
+                };
+                let Some(present) = self
+                    .chunks
+                    .get(&q)
+                    .map(|c| c.sections.each_ref().map(Option::is_some))
+                else {
+                    continue;
+                };
+                for (y, has_sec) in present.into_iter().enumerate() {
+                    if has_sec {
+                        self.invalidate(SectionPos {
+                            x: q.x,
+                            y: y as i32,
+                            z: q.z,
+                        });
+                    }
                 }
             }
         }
@@ -479,12 +510,16 @@ impl World {
                 1 => 15,
                 _ => i,
             };
+            let max_y = (0..16)
+                .rev()
+                .find(|&sy| local.sections[sy].is_some() || other.sections[sy].is_some())
+                .map_or(0, |sy| (sy + 1) * 16);
             for i in 0..16 {
                 let (x, z) = (edge(dx, i), edge(dz, i));
                 let (nx, nz) = (edge(-dx, i), edge(-dz, i));
-                for y in 0..256 {
-                    let a = local.packed_light(x, y, z);
-                    let b = other.packed_light(nx, y, nz);
+                for y in 0..max_y {
+                    let a = local.packed_light(x, y, z, &self.blocks);
+                    let b = other.packed_light(nx, y, nz, &self.blocks);
                     if a == b {
                         continue;
                     }
@@ -568,7 +603,7 @@ impl World {
         }
         self.chunks.get(&p.chunk()).map_or(0, |c| {
             let (x, _, z) = coords(p);
-            c.packed_light(x, p.y as usize, z)
+            c.packed_light(x, p.y as usize, z, &self.blocks)
         })
     }
     pub fn temperature_at(&self, x: i32, z: i32) -> Option<f64> {
@@ -583,9 +618,14 @@ impl World {
         Some(self.chunks.get(&p.chunk())?.height[((x & 15) + 16 * (z & 15)) as usize].into())
     }
     pub(crate) fn direct_sky(&self, p: BlockPos) -> u8 {
-        self.chunks[&p.chunk()].direct[((p.x & 15) + 16 * (p.z & 15)) as usize][p.y as usize]
+        let (x, _, z) = coords(p);
+        self.chunks[&p.chunk()].direct_sky(x, p.y as usize, z, &self.blocks)
     }
-    pub(crate) fn refresh_column(&mut self, p: BlockPos) -> Vec<BlockPos> {
+    pub(crate) fn refresh_column(
+        &mut self,
+        p: BlockPos,
+        old_col: Option<[u8; 256]>,
+    ) -> Vec<BlockPos> {
         let (x, _, z) = coords(p);
         let c = self.chunks.get_mut(&p.chunk()).unwrap();
         let (col, h) = lighting::direct_column(
@@ -596,7 +636,6 @@ impl World {
             },
             &self.blocks,
         );
-        let old = std::mem::replace(&mut c.direct[x + 16 * z], col);
         let old_height = std::mem::replace(&mut Arc::make_mut(&mut c.height)[x + 16 * z], h);
         c.meta.average_block_height = c.height.iter().map(|&h| i32::from(h)).sum::<i32>() / 256;
         let mut seeds: Vec<_> = (0..256).map(|y| BlockPos { y, ..p }).collect();
@@ -606,10 +645,14 @@ impl World {
         for y in 0..256 {
             if omitted[y / 16] {
                 let pos = BlockPos { y: y as i32, ..p };
-                if old[y] != col[y] {
+                let changed = old_col.map_or_else(
+                    || pos.y < i32::from(old_height.max(h)),
+                    |old| old[y] != col[y],
+                );
+                if changed {
                     seeds.extend(lighting::neighbors(pos));
                 }
-                if old[y] != col[y] || (pos.y >= i32::from(h)) != (pos.y >= i32::from(old_height)) {
+                if changed || (pos.y >= i32::from(h)) != (pos.y >= i32::from(old_height)) {
                     self.invalidate_block_neighbors(pos);
                 }
             }
@@ -625,6 +668,12 @@ impl World {
             return false;
         }
         let (x, y, z) = coords(p);
+        let old_col = if old != id {
+            let c = &self.chunks[&p.chunk()];
+            Some(lighting::direct_column(|yy| c.block(x, yy, z), &self.blocks).0)
+        } else {
+            None
+        };
         let s = self.edit_section(p);
         s.set_block(x, y, z, id);
         s.set_meta(x, y, z, meta);
@@ -649,7 +698,7 @@ impl World {
                     c.meta.tile_entities.push(v.encode(p, None));
                 }
             }
-            lighting::update_light_at(self, p);
+            lighting::update_light_at_with_old(self, p, old_col.unwrap());
         } else {
             self.changed.insert(p);
         }
@@ -678,21 +727,30 @@ impl World {
     fn edit_section(&mut self, p: BlockPos) -> &mut ChunkSection {
         self.invalidate_block_neighbors(p);
         let center = p.section();
+        let blocks = &self.blocks;
         let c = self.chunks.get_mut(&p.chunk()).unwrap();
         c.dirty = true;
-        let section = c.sections[center.y as usize].get_or_insert_with(|| {
+        if c.sections[center.y as usize].is_none() {
             let mut s = ChunkSection::new(center.y as u8);
+            let base_y = center.y as usize * 16;
             for z in 0..16 {
                 for x in 0..16 {
-                    for y in 0..16 {
-                        let sky = c.direct[x + 16 * z][center.y as usize * 16 + y];
-                        s.set_sky_light(x, y, z, sky);
+                    let h = c.height[x + 16 * z].max(0) as usize;
+                    if c.sections[15].is_none() && base_y >= h {
+                        for y in 0..16 {
+                            s.set_sky_light(x, y, z, 15);
+                        }
+                    } else {
+                        let (col, _) = lighting::direct_column(|yy| c.block(x, yy, z), blocks);
+                        for y in 0..16 {
+                            s.set_sky_light(x, y, z, col[base_y + y]);
+                        }
                     }
                 }
             }
-            Arc::new(s)
-        });
-        Arc::make_mut(section)
+            c.sections[center.y as usize] = Some(Arc::new(s));
+        }
+        Arc::make_mut(c.sections[center.y as usize].as_mut().unwrap())
     }
     pub(crate) fn write_light(&mut self, p: BlockPos, sky: u8, block: u8) -> bool {
         if self.packed_light(p) == sky << 4 | block {
@@ -796,6 +854,7 @@ impl World {
         chunks: impl IntoIterator<Item = &'a Loaded>,
         entities: Option<&'a BTreeMap<ChunkPos, Vec<Tag>>>,
         save_terrain: impl Fn(ChunkPos) -> bool,
+        async_write: bool,
     ) -> io::Result<()> {
         let mut regions = BTreeMap::<_, Vec<_>>::new();
         for c in chunks {
@@ -813,11 +872,17 @@ impl World {
                     .push((c, residents));
             }
         }
+        if regions.is_empty() {
+            return Ok(());
+        }
+        let storage = self.storage()?;
         for (region, chunks) in regions {
-            self.storage()?.save_region_chunks(
-                region,
-                chunks.into_iter().map(|(c, residents)| c.encode(residents)),
-            )?;
+            let encoded = chunks.into_iter().map(|(c, residents)| c.encode(residents));
+            if async_write {
+                storage.enqueue_region_chunks(region, encoded.collect())?;
+            } else {
+                storage.save_region_chunks(region, encoded)?;
+            }
         }
         Ok(())
     }
@@ -828,7 +893,7 @@ impl World {
     }
     pub fn save_dirty_chunks(&mut self) -> io::Result<()> {
         let storage = self.storage()?;
-        self.save_chunk_set(self.chunks.values(), None, |_| true)?;
+        self.save_chunk_set(self.chunks.values(), None, |_| true, false)?;
         storage.save_metadata()?;
         for c in self.chunks.values_mut() {
             c.dirty = false;

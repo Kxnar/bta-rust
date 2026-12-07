@@ -76,10 +76,7 @@ impl FontMetrics {
 
     /// Build from `font.txt` contents, `glyph_sizes.bin` bytes, and the page count.
     pub fn from_parts(font_txt: &str, glyph_sizes: Vec<u8>, page_count: usize) -> Self {
-        let chars: String = font_txt
-            .lines()
-            .filter(|l| !l.starts_with('#'))
-            .collect();
+        let chars: String = font_txt.lines().filter(|l| !l.starts_with('#')).collect();
         let mut indices = vec![NO_INDEX; 1 << 16];
         for (i, unit) in chars.encode_utf16().enumerate() {
             let slot = &mut indices[unit as usize];

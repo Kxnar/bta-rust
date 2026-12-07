@@ -370,9 +370,7 @@ fn creative_placement_overlap_and_interactions() {
 #[test]
 fn seasonal_cycle_and_tints() {
     use crate::seasons::{SEASON_TICKS, Season};
-    let mut s = SeasonState {
-        time: SEASON_TICKS / 2,
-    };
+    let mut s = SeasonState::new(SEASON_TICKS / 2);
     assert_eq!(s.season(), Season::Spring);
     assert_eq!(s.day_length(), 0.5);
     s.time += SEASON_TICKS;

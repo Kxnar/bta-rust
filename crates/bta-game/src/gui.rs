@@ -734,23 +734,128 @@ fn facing(yaw: f32) -> &'static str {
     }
 }
 
-fn biome_at(sim: &Sim, p: BlockPos) -> Option<String> {
+fn biome_key_at(sim: &Sim, p: BlockPos) -> Option<String> {
     let sp = bta_world::SectionPos {
         x: p.x >> 4,
         y: p.y.clamp(0, 255) >> 4,
         z: p.z >> 4,
     };
     let n = sim.world.snapshot_section_3x3(sp)?;
-    let s = n.sections[13].as_ref()?;
-    let id = s.get_biome(
-        (p.x & 15) as usize,
-        (p.y.clamp(0, 255) & 15) as usize,
-        (p.z & 15) as usize,
-    );
+    let (s, ly) = match n.sections[13].as_ref() {
+        Some(s) => (s.clone(), (p.y.clamp(0, 255) & 15) as usize),
+        None => {
+            // Upper empty air sections are pruned; Overworld biomes match column section 0.
+            let base = sim.world.snapshot_section_3x3(bta_world::SectionPos {
+                x: sp.x,
+                y: 0,
+                z: sp.z,
+            })?;
+            (base.sections[13].as_ref()?.clone(), 0)
+        }
+    };
+    let id = s.get_biome((p.x & 15) as usize, ly, (p.z & 15) as usize);
     n.biome_registry
         .iter()
         .find(|(_, v)| **v == i32::from(id))
-        .map(|(k, _)| short_world_type(k).to_string())
+        .map(|(k, _)| k.clone())
+}
+
+fn biome_at(sim: &Sim, p: BlockPos) -> Option<String> {
+    biome_key_at(sim, p).map(|k| short_world_type(&k).to_string())
+}
+
+fn biome_display_name(sim: &Sim, assets: &PreparedAssets, p: BlockPos) -> Option<String> {
+    let key = biome_key_at(sim, p)?;
+    if let Some(def) = assets
+        .registry
+        .biomes
+        .iter()
+        .find(|b| b.registry_key == key)
+        && let Some(label) = assets.lang.get(&def.translation_key)
+    {
+        return Some(label.to_string());
+    }
+    let short = short_world_type(&key);
+    let tail = short.rsplit('.').next().unwrap_or(short);
+    Some(
+        tail.split('_')
+            .filter(|w| !w.is_empty())
+            .map(|w| {
+                let mut c = w.chars();
+                match c.next() {
+                    Some(first) => first.to_uppercase().collect::<String>() + c.as_str(),
+                    None => String::new(),
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
+}
+
+fn has_item_containing(sim: &Sim, assets: &PreparedAssets, needle: &str) -> bool {
+    sim.inventory.slots.iter().flatten().any(|st| {
+        assets
+            .registry
+            .items
+            .iter()
+            .find(|i| i.id == st.id)
+            .is_some_and(|i| i.namespace_id.contains(needle))
+    })
+}
+
+fn format_floor10(v: f64) -> String {
+    let scaled = (v * 10.0).trunc() / 10.0;
+    format!("{scaled:.1}")
+}
+
+/// BTA `HudComponentInfoOverlay`: top-left coords, direction, time, season, biome.
+/// In Creative all lines show; in Survival Compass/Clock/Calendar gate their sections.
+fn draw_info_overlay(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
+    let creative = sim.player.creative;
+    let show_compass = creative || has_item_containing(sim, ctx.assets, "tool_compass");
+    let show_clock = creative || has_item_containing(sim, ctx.assets, "tool_clock");
+    let show_calendar = creative || has_item_containing(sim, ctx.assets, "tool_calendar");
+    let mut lines: Vec<String> = Vec::with_capacity(5);
+    let p = sim.player.position;
+    if show_compass {
+        lines.push(format!(
+            "x: {} y: {} z: {}",
+            format_floor10(p.x),
+            format_floor10(p.y),
+            format_floor10(p.z),
+        ));
+        let dir = ["North", "East", "South", "West"]
+            [((sim.player.yaw * 4.0 / 360.0 + 0.5).floor() as i32 + 2).rem_euclid(4) as usize];
+        lines.push(dir.into());
+    }
+    if show_clock {
+        let t = sim.seasons.time;
+        let ticks = t.rem_euclid(24000);
+        let hours = (ticks / 1000 + 6) % 24;
+        let mins = ((ticks % 1000) * 60) / 1000;
+        let day = t.div_euclid(24000);
+        lines.push(format!("{hours}:{mins:02} Day {day}"));
+    }
+    if show_calendar {
+        let season = match sim.seasons.season() {
+            bta_world::seasons::Season::Spring => "Spring",
+            bta_world::seasons::Season::Summer => "Summer",
+            bta_world::seasons::Season::Fall => "Fall",
+            bta_world::seasons::Season::Winter => "Winter",
+        };
+        lines.push(season.into());
+        let bp = BlockPos {
+            x: p.x.floor() as i32,
+            y: p.y.floor() as i32,
+            z: p.z.floor() as i32,
+        };
+        if let Some(biome) = biome_display_name(sim, ctx.assets, bp) {
+            lines.push(biome);
+        }
+    }
+    for (i, line) in lines.iter().enumerate() {
+        ui.text(2.0, 2.0 + i as f32 * 10.0, line, WHITE);
+    }
 }
 
 /// Hotbar origin (top-left of `hotbar.png`) in logical pixels.
@@ -850,6 +955,8 @@ fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, held_alpha: f32, show_f3: boo
     }
     if show_f3 {
         draw_f3(ui, ctx, sim);
+    } else {
+        draw_info_overlay(ui, ctx, sim);
     }
 }
 

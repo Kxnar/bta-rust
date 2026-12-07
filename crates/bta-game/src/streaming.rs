@@ -7,18 +7,23 @@
 //! number of chunks per frame; headless runs call [`ChunkStreamer::flush`] instead.
 
 use anyhow::{Context, Result};
-use bta_world::{BlockTable, ChunkData, ChunkPos, Sim, World, WorldGenerator, WorldStorage};
+use bta_world::{
+    BlockTable, ChunkData, ChunkPos, SectionPos, Sim, World, WorldGenerator, WorldStorage,
+};
 use crossbeam_channel::{Receiver, Sender};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
+    time::{Duration, Instant},
 };
 
 /// Chunks kept loaded beyond the render distance before eviction.
 pub const UNLOAD_MARGIN: u32 = 2;
 /// Default per-frame insertion budget during live play.
 pub const LIVE_INSERT_BUDGET: usize = 6;
+/// Wall-clock cap for main-thread chunk insertions per live frame (always inserts >= 1).
+const LIVE_INSERT_TIME_CAP: Duration = Duration::from_micros(1500);
 
 type JobResult = (ChunkPos, u64, std::io::Result<ChunkData>);
 
@@ -32,12 +37,13 @@ pub fn spiral(radius: u32) -> Vec<(i32, i32)> {
     v
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct StreamStats {
     pub inserted: usize,
     pub in_flight: usize,
     pub ready: usize,
     pub unloaded_chunks: usize,
+    pub unloaded_sections: Vec<SectionPos>,
     pub missing: usize,
 }
 
@@ -157,18 +163,17 @@ impl ChunkStreamer {
         world: &'a World,
         center: ChunkPos,
     ) -> impl Iterator<Item = ChunkPos> + 'a {
-        let loaded: std::collections::HashSet<ChunkPos> = world.loaded_chunks().collect();
         self.offsets
             .iter()
             .map(move |&(dx, dz)| ChunkPos {
                 x: center.x + dx,
                 z: center.z + dz,
             })
-            .filter(move |p| !loaded.contains(p))
+            .filter(move |&p| !world.has_chunk(p))
     }
 
     fn insert_ready(&mut self, sim: &mut Sim, center: ChunkPos, budget: usize) -> usize {
-        if self.ready.is_empty() {
+        if self.ready.is_empty() || budget == 0 {
             return 0;
         }
         let r = self.radius as i32 + UNLOAD_MARGIN as i32;
@@ -178,8 +183,13 @@ impl ChunkStreamer {
         self.ready.sort_by_key(|(p, _)| {
             std::cmp::Reverse((p.x - center.x).pow(2) + (p.z - center.z).pow(2))
         });
+        let start = Instant::now();
+        let capped = budget < usize::MAX;
         let mut n = 0;
         while n < budget {
+            if capped && n > 0 && start.elapsed() >= LIVE_INSERT_TIME_CAP {
+                break;
+            }
             let Some((_, data)) = self.ready.pop() else {
                 break;
             };
@@ -191,9 +201,9 @@ impl ChunkStreamer {
         n
     }
 
-    fn unload(&mut self, sim: &mut Sim, center: ChunkPos) -> Result<usize> {
+    fn unload(&mut self, sim: &mut Sim, center: ChunkPos) -> Result<Vec<SectionPos>> {
         if self.last_center == Some(center) {
-            return Ok(0);
+            return Ok(Vec::new());
         }
         self.last_center = Some(center);
         let sections = sim
@@ -202,27 +212,33 @@ impl ChunkStreamer {
         let r = (self.radius + UNLOAD_MARGIN) as i32;
         self.pending
             .retain(|p, _| (p.x - center.x).abs().max((p.z - center.z).abs()) <= r);
-        Ok(sections.len() / 16)
+        Ok(sections)
     }
 
     /// Per-frame update: evict, collect finished chunks, insert up to `budget`, and
     /// queue the nearest missing chunks.
     pub fn update(&mut self, sim: &mut Sim, radius: u32, budget: usize) -> Result<StreamStats> {
+        sim.world.set_async_eviction(true);
         self.set_radius(radius);
         let center = player_chunk(sim);
-        let unloaded_chunks = self.unload(sim, center)?;
+        let unloaded_sections = self.unload(sim, center)?;
+        let unloaded_chunks = unloaded_sections.len() / 16;
         while let Ok(r) = self.rx.try_recv() {
             self.accept(r, &sim.world)?;
         }
         let inserted = self.insert_ready(sim, center, budget);
-        let ready: std::collections::HashSet<ChunkPos> =
-            self.ready.iter().map(|(p, _)| *p).collect();
         let free = self.max_in_flight.saturating_sub(self.pending.len());
-        let wanted: Vec<ChunkPos> = self
-            .missing(&sim.world, center)
-            .filter(|p| !self.pending.contains_key(p) && !ready.contains(p))
-            .take(free)
-            .collect();
+        let mut wanted = Vec::with_capacity(free);
+        let mut missing = 0usize;
+        for p in self.missing(&sim.world, center) {
+            missing += 1;
+            if wanted.len() < free
+                && !self.pending.contains_key(&p)
+                && !self.ready.iter().any(|(q, _)| *q == p)
+            {
+                wanted.push(p);
+            }
+        }
         for p in wanted {
             self.request(p);
         }
@@ -231,7 +247,8 @@ impl ChunkStreamer {
             in_flight: self.pending.len(),
             ready: self.ready.len(),
             unloaded_chunks,
-            missing: self.missing(&sim.world, center).count(),
+            unloaded_sections,
+            missing,
         })
     }
 
@@ -256,11 +273,7 @@ impl ChunkStreamer {
 }
 
 fn chunk_loaded(world: &World, p: ChunkPos) -> bool {
-    world.contains(bta_world::BlockPos {
-        x: p.x * 16,
-        y: 0,
-        z: p.z * 16,
-    })
+    world.has_chunk(p)
 }
 
 pub fn player_chunk(sim: &Sim) -> ChunkPos {

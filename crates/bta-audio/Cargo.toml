@@ -8,6 +8,6 @@ license.workspace = true
 anyhow.workspace = true
 bta-assets.workspace = true
 bta-core.workspace = true
-parking_lot.workspace = true
 rodio.workspace = true
 tracing.workspace = true
+

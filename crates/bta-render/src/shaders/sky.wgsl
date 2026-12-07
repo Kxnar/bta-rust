@@ -29,7 +29,9 @@ struct Celestial {
 fn orbit(p: vec3f) -> vec4f {
     let a = g.sky_angle.w * 6.2831853;
     let rotated = vec3f(cos(a)*p.x - sin(a)*p.y, sin(a)*p.x + cos(a)*p.y, p.z);
-    return g.vp * vec4f(g.camera_distance.xyz + rotated, 1.);
+    var clip = g.vp * vec4f(g.camera_distance.xyz + rotated, 1.);
+    clip.z = 0.;
+    return clip;
 }
 
 @vertex fn celestial_vs(@builtin(vertex_index) i: u32, @builtin(instance_index) kind: u32) -> Celestial {
@@ -66,7 +68,9 @@ struct Horizon {
         p = vec3f(side * 120. * cos(angle), 40. * cos(angle) * alpha, 120. * sin(angle));
         alpha = 0.;
     }
-    return Horizon(g.vp * vec4f(g.camera_distance.xyz + p, 1.), vec4f(g.sunrise.rgb, alpha));
+    var clip = g.vp * vec4f(g.camera_distance.xyz + p, 1.);
+    clip.z = 0.;
+    return Horizon(clip, vec4f(g.sunrise.rgb, alpha));
 }
 
 @fragment fn sunrise_fs(i: Horizon) -> @location(0) vec4f {

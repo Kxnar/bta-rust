@@ -10,22 +10,40 @@ pub enum Season {
 const SEASONS: [Season; 4] = [Season::Spring, Season::Summer, Season::Fall, Season::Winter];
 const DAYS: [f32; 4] = [0.5, 0.6, 0.5, 0.3];
 pub const SEASON_TICKS: i64 = 14 * 24000;
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SeasonState {
     pub time: i64,
+    /// Single-season override (e.g. `WorldType::Flat` uses `Some(Season::Summer)`).
+    pub fixed: Option<Season>,
 }
 fn cos_bta(x: f32) -> f32 {
     crate::math::trig(x, true)
 }
 impl SeasonState {
+    pub const fn new(time: i64) -> Self {
+        Self { time, fixed: None }
+    }
+    pub const fn fixed(time: i64, season: Season) -> Self {
+        Self {
+            time,
+            fixed: Some(season),
+        }
+    }
     pub fn season(&self) -> Season {
-        SEASONS[self.time.div_euclid(SEASON_TICKS).rem_euclid(4) as usize]
+        self.fixed
+            .unwrap_or_else(|| SEASONS[self.time.div_euclid(SEASON_TICKS).rem_euclid(4) as usize])
     }
     pub fn progress(&self) -> f32 {
+        if self.fixed.is_some() {
+            return 0.5;
+        }
         self.time.rem_euclid(SEASON_TICKS) as f32 / SEASON_TICKS as f32
     }
     /// Daylight interpolates between adjacent seasonal lengths using a cosine curve.
     pub fn blend(&self) -> (Season, Season, f32) {
+        if let Some(s) = self.fixed {
+            return (s, s, 0.5);
+        }
         let i = self.season() as usize;
         let p = self.progress();
         let weight = (cos_bta((p * 2. - 1.) * std::f32::consts::PI) + 1.) / 4. + 0.5;
@@ -68,13 +86,17 @@ impl SeasonState {
         let x = ((1. - temp) * 255.) as usize;
         let y = ((1. - humidity.clamp(0., 1.) * temp) * 255.) as usize;
         // Colorizers advance their blend at day boundaries, with a linear fade.
-        let i = self.season() as usize;
-        let day = (self.progress() * SEASON_TICKS as f32) as i32 / 24000;
-        let progress = day as f32 / 14.;
-        let (a, b, t) = if progress < 0.5 {
-            (SEASONS[(i + 3) % 4], SEASONS[i], 0.5 + progress)
+        let (a, b, t) = if let Some(s) = self.fixed {
+            (s, s, 0.0)
         } else {
-            (SEASONS[i], SEASONS[(i + 1) % 4], progress - 0.5)
+            let i = self.season() as usize;
+            let day = (self.progress() * SEASON_TICKS as f32) as i32 / 24000;
+            let progress = day as f32 / 14.;
+            if progress < 0.5 {
+                (SEASONS[(i + 3) % 4], SEASONS[i], 0.5 + progress)
+            } else {
+                (SEASONS[i], SEASONS[(i + 1) % 4], progress - 0.5)
+            }
         };
         let a = *maps[a as usize].get(x + y * 256)?;
         let b = *maps[b as usize].get(x + y * 256)?;

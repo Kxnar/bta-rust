@@ -204,6 +204,7 @@ pub fn play_options(
         resolution: Resolution::default(),
         headless: false,
         camera: None,
+        time: None,
         screenshot: None,
         frames: None,
         fov: config.fov,
