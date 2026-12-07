@@ -203,7 +203,8 @@ fn item(
             .and_then(|i| i.block_id)
             .unwrap_or(id);
         let basis = if hand {
-            base * ry(135.) * Mat4::from_scale(Vec3::splat(0.4))
+            // BlockModelStandard.DEFAULT_BLOCK_FIRST_PERSON_RIGHT_HAND: Ry(45°), scale 0.4.
+            base * ry(45.) * Mat4::from_scale(Vec3::splat(0.4))
         } else {
             base
         };
@@ -224,7 +225,24 @@ fn item(
         }));
     } else if let Some(bits) = atlas.icon_pixels.get(layer as usize) {
         let basis = if hand {
-            base * t(0.08, 0.16, 0.08) * ry(-90.) * rz(25.) * Mat4::from_scale(Vec3::splat(0.56))
+            // ItemModelStandard.DEFAULT_ITEM_FIRST_PERSON_RIGHT_HAND &
+            // ItemModelDispatcher.HANDHELD_FIRST_PERSON_RIGHT_HAND (rods use Ry(+90°)).
+            let is_rod = id.is_some_and(|id| {
+                assets
+                    .registry
+                    .items
+                    .iter()
+                    .find(|i| i.id == id)
+                    .is_some_and(|i| i.namespace_id.contains("fishingrod"))
+            });
+            if is_rod {
+                base * t(0.0, 0.1, 0.05) * ry(90.) * rz(25.) * Mat4::from_scale(Vec3::splat(0.68))
+            } else {
+                base * t(0.070625, 0.2, 0.070625)
+                    * ry(-90.)
+                    * rz(25.)
+                    * Mat4::from_scale(Vec3::splat(0.68))
+            }
         } else {
             base
         };
@@ -975,23 +993,24 @@ fn extra_special_entities(
                 push_solid_box(out, p, Vec3::splat(0.18), col, lit);
             }
             ExtraEntity::Butterfly { color, wing_phase } => {
+                // MobRendererButterfly: T(0, +0.25, 0) * S(0.5 * scale) * Ry(yaw) * Rx(-22.5°),
+                // wings flap by a = (sin(phase) + 1) * 22.5° + 5° about Z.
                 let c = color.map(|v| (v.clamp(0., 1.) * 255.) as u8);
                 let col = [c[0], c[1], c[2], 255];
-                let flap = wing_phase.sin() * 0.9;
-                let yaw = ry(e.yaw);
+                let flap = ((wing_phase.sin() + 1.) * 22.5 + 5.).to_radians();
+                let body = ry(e.yaw) * rx(-22.5);
+                let center = p + Vec3::Y * 0.25;
                 let mut wing = |side: f32| {
-                    let a = side * flap;
-                    let w = 0.22;
-                    let l = 0.18;
-                    let dx = side * w * a.cos();
-                    let dy = w * a.sin().abs();
+                    let rot = body * rz(side * flap);
+                    let w = 0.28;
+                    let l = 0.28;
                     let pts = [
                         Vec3::new(0., 0., -l),
-                        Vec3::new(dx, dy, -l),
-                        Vec3::new(dx, dy, l),
+                        Vec3::new(side * w, 0., -l),
+                        Vec3::new(side * w, 0., l),
                         Vec3::new(0., 0., l),
                     ]
-                    .map(|v| p + yaw.transform_vector3(v));
+                    .map(|v| center + rot.transform_vector3(v));
                     push_quad(out, pts, [[0.; 2]; 4], col, u32::MAX, flags::lit(lit));
                 };
                 wing(-1.);

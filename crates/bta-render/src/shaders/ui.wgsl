@@ -23,9 +23,11 @@ fn ui_vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4f, @location(1) 
     let corner = array(vec2f(0,0), vec2f(1,0), vec2f(1,1), vec2f(1,1), vec2f(0,1), vec2f(0,0))[vi];
     var p = corner;
     switch kind {
-        case 7u: {p=vec2f(0.5+0.5*(corner.x-corner.y),0.25*(corner.x+corner.y));}
-        case 8u: {p=vec2f(0.5*corner.x,0.25+0.25*corner.x+0.5*corner.y);}
-        case 9u: {p=vec2f(0.5+0.5*corner.x,0.5-0.25*corner.x+0.5*corner.y);}
+        // Exact BTA ItemModelBlock.renderGui: Rx(30°) * Ry(225°) * S(0.625).
+        // A = 0.625 * sqrt(2)/2 = 0.44194174, B = A/2 = 0.22097087, H = 0.625 * cos(30°) = 0.54126588.
+        case 7u: {p=vec2f(0.5+0.44194174*(1.-corner.x-corner.y),0.22936706+0.22097087*(corner.x-corner.y));}
+        case 8u: {p=vec2f(0.05805826+0.44194174*corner.x,0.22936706+0.22097087*corner.x+0.54126588*corner.y);}
+        case 9u: {p=vec2f(0.5+0.44194174*corner.x,0.45033793-0.22097087*corner.x+0.54126588*corner.y);}
         default: {}
     }
     var tex_uv=mix(uv.xy,uv.zw,corner);
@@ -37,18 +39,18 @@ fn ui_vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4f, @location(1) 
     var pixel = (rect.xy + rect.zw * p) / g.screen.xy;
     switch kind {
         case 14u: {
-            let off = vec2f(0.5 * (corner.x * rect.z - corner.y * rect.w),
-                            0.25 * (corner.x * rect.z + corner.y * rect.w));
+            let off = vec2f(-0.44194174 * (corner.x * rect.z + corner.y * rect.w),
+                            0.22097087 * (corner.x * rect.z - corner.y * rect.w));
             pixel = (rect.xy + off) / g.screen.xy;
         }
         case 15u: {
-            let off = vec2f(0.5 * corner.x * rect.z,
-                            0.25 * corner.x * rect.z + 0.5 * corner.y * rect.w);
+            let off = vec2f(0.44194174 * corner.x * rect.z,
+                            0.22097087 * corner.x * rect.z + 0.54126588 * corner.y * rect.w);
             pixel = (rect.xy + off) / g.screen.xy;
         }
         case 16u: {
-            let off = vec2f(0.5 * corner.x * rect.z,
-                            -0.25 * corner.x * rect.z + 0.5 * corner.y * rect.w);
+            let off = vec2f(0.44194174 * corner.x * rect.z,
+                            -0.22097087 * corner.x * rect.z + 0.54126588 * corner.y * rect.w);
             pixel = (rect.xy + off) / g.screen.xy;
         }
         default: {}
@@ -69,13 +71,14 @@ fn ui_vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4f, @location(1) 
         case 7u,8u,9u: {
             let tex=textureSampleLevel(atlas,samp,i.uv,i32(i.layer),0.);
             let mask=textureSampleLevel(cmasks,samp,i.uv,i32(i.layer),0.).r;
-            let shade=array(1.,0.8,0.6)[i.kind-7u];
+            // Exact Lighting.enableInventoryLight shading for +Y top, +X left, -Z right.
+            let shade=array(1.,0.6657,0.4625)[i.kind-7u];
             color=vec4f(tex.rgb*mix(vec3f(1.),color.rgb,mask)*shade,color.a*tex.a);
         }
         case 14u,15u,16u: {
             let tex=textureSampleLevel(atlas,samp,i.uv,i32(i.layer),0.);
             let mask=textureSampleLevel(cmasks,samp,i.uv,i32(i.layer),0.).r;
-            let shade=array(1.,0.8,0.6)[i.kind-14u];
+            let shade=array(1.,0.6657,0.4625)[i.kind-14u];
             color=vec4f(tex.rgb*mix(vec3f(1.),color.rgb,mask)*shade,color.a*tex.a);
         }
         case 3u: { color *= textureSampleLevel(atlas, samp, i.uv, i32(i.layer), 0.); }

@@ -142,7 +142,8 @@ impl Pipelines {
                 }),
                 primitive: PrimitiveState {
                     topology,
-                    cull_mode: (vs == "packed" && fs == "solid").then_some(Face::Back),
+                    cull_mode: ((vs == "packed" && fs == "solid") || vs == "celestial_vs")
+                        .then_some(Face::Back),
                     ..Default::default()
                 },
                 depth_stencil: Some(DepthStencilState {

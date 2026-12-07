@@ -492,6 +492,18 @@ public final class BtaVisualOracle {
                     if (shot.screen != null && !shot.screen.isEmpty()) {
                         openScreen(mc, shot.screen);
                     }
+                    // Settle HudIngame.prevVignetteBrightness to steady state so every shot
+                    // renders real lighting regardless of shot order in the manifest.
+                    if (mc.hudIngame != null && mc.thePlayer != null) {
+                        try {
+                            var vf = net.minecraft.client.gui.hud.HudIngame.class
+                                    .getDeclaredField("prevVignetteBrightness");
+                            vf.setAccessible(true);
+                            float b = mc.thePlayer.getBrightness(1.0f);
+                            vf.setFloat(mc.hudIngame, Math.max(0.0f, Math.min(1.0f, 1.0f - b)));
+                        } catch (Throwable ignored) {
+                        }
+                    }
                     renderFrame(mc);
                     saveFramebufferPng(manifest.width, manifest.height, Path.of(shot.out));
                     if (shot.screen != null && !shot.screen.isEmpty()) {

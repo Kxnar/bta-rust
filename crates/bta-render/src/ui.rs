@@ -243,10 +243,12 @@ impl UiDrawList {
         let dx = (x1 - x0).max(0.0);
         let dy = (y1 - y0).max(0.0);
         let dz = (z1 - z0).max(0.0);
+        // Exact BTA ItemModelBlock.renderGui: Rx(30°) * Ry(225°) * S(0.625).
+        // Visible faces: +Y (top), +X East (left on screen), -Z North (right on screen).
         let pt = |bx: f32, by: f32, bz: f32| {
             [
-                x + size * (0.5 + 0.5 * (bx - bz)),
-                y + size * (0.5 - 0.5 * by + 0.25 * (bx + bz)),
+                x + size * (0.5 - 0.441_941_74 * (bx + bz - 1.0)),
+                y + size * (0.5 - 0.541_265_9 * (by - 0.5) + 0.220_970_87 * (bx - bz)),
             ]
         };
         if let Some((layer, uv, tint)) = top
@@ -263,12 +265,12 @@ impl UiDrawList {
             );
         }
         if let Some((layer, uv, tint)) = left
-            && dx > 0.0
+            && dz > 0.0
             && dy > 0.0
         {
-            let o = pt(x0, y1, z1);
+            let o = pt(x1, y1, z1);
             self.quad(
-                [o[0], o[1], size * dx, size * dy],
+                [o[0], o[1], size * dz, size * dy],
                 uv,
                 tint,
                 15,
@@ -276,12 +278,12 @@ impl UiDrawList {
             );
         }
         if let Some((layer, uv, tint)) = right
-            && dz > 0.0
+            && dx > 0.0
             && dy > 0.0
         {
-            let o = pt(x1, y1, z1);
+            let o = pt(x1, y1, z0);
             self.quad(
-                [o[0], o[1], size * dz, size * dy],
+                [o[0], o[1], size * dx, size * dy],
                 uv,
                 tint,
                 16,
@@ -316,27 +318,64 @@ impl UiDrawList {
             | Archetype::Wire => return false,
             _ => {}
         }
+        // Extra Y quarter-turns relative to DEFAULT_BLOCK_GUI (Ry=225°).
+        // E.g. stairs.json uses Ry=135° -> -90° -> 3 clockwise steps around +Y: (x,z) -> (1-z,x).
+        let gui_ry = assets
+            .registry
+            .item_models
+            .iter()
+            .find(|m| m.item_id == block_id)
+            .and_then(|m| m.gui_transform.as_ref())
+            .map_or(225.0, |g| g.rotation[1]);
+        let turns = (((gui_ry - 225.0) / 90.0).round() as i32).rem_euclid(4);
+        let rot_box = |from: [f32; 3], to: [f32; 3]| -> ([f32; 3], [f32; 3]) {
+            let [x0, y0, z0] = from;
+            let [x1, y1, z1] = to;
+            match turns {
+                // +90° (Ry=315°): (x, z) -> (z, 1 - x)
+                1 => ([z0, y0, 1.0 - x1], [z1, y1, 1.0 - x0]),
+                // +180° (Ry=45°): (x, z) -> (1 - x, 1 - z)
+                2 => ([1.0 - x1, y0, 1.0 - z1], [1.0 - x0, y1, 1.0 - z0]),
+                // -90° (Ry=135°, e.g. stairs): (x, z) -> (1 - z, x)
+                3 => ([1.0 - z1, y0, x0], [1.0 - z0, y1, x1]),
+                _ => (from, to),
+            }
+        };
+        // Face index mapping for (East=+X screen-left, North=-Z screen-right) after `turns`:
+        // 2=North(-Z), 3=South(+Z), 4=West(-X), 5=East(+X).
+        let (left_face_idx, right_face_idx) = match turns {
+            1 => (3, 5), // +90°: +Z -> +X, +X -> -Z
+            2 => (4, 3), // +180°: -X -> +X, +Z -> -Z
+            3 => (2, 4), // -90° (Ry=135°): -Z -> +X, -X -> -Z
+            _ => (5, 2), // 0° (Ry=225°): +X -> +X, -Z -> -Z
+        };
         if vis.model != NO_MODEL
             && let Some(model) = assets.visuals.models.get(vis.model as usize)
             && !model.elements.is_empty()
         {
-            let mut order: Vec<usize> = (0..model.elements.len()).collect();
-            order.sort_by(|&a, &b| {
-                let ea = &model.elements[a];
-                let eb = &model.elements[b];
-                let da =
-                    (ea.from[0] + ea.to[0]) + (ea.from[1] + ea.to[1]) + (ea.from[2] + ea.to[2]);
-                let db =
-                    (eb.from[0] + eb.to[0]) + (eb.from[1] + eb.to[1]) + (eb.from[2] + eb.to[2]);
-                da.total_cmp(&db)
-            });
+            let boxes: Vec<_> = model
+                .elements
+                .iter()
+                .map(|e| {
+                    let raw_from = e.from.map(|v| (v / 16.0).clamp(0.0, 1.0));
+                    let raw_to = e.to.map(|v| (v / 16.0).clamp(0.0, 1.0));
+                    let (from, to) = rot_box(raw_from, raw_to);
+                    // View depth z2 = 0.3125 * y_mid + 0.38273 * (x_mid - z_mid) (larger = closer).
+                    let depth = 0.3125 * (from[1] + to[1])
+                        + 0.382_732_8 * ((from[0] + to[0]) - (from[2] + to[2]));
+                    (e, from, to, depth)
+                })
+                .collect();
+            let mut order: Vec<usize> = (0..boxes.len()).collect();
+            order.sort_by(|&a, &b| boxes[a].3.total_cmp(&boxes[b].3));
             for idx in order {
-                let e = &model.elements[idx];
-                let from = e.from.map(|v| (v / 16.0).clamp(0.0, 1.0));
-                let to = e.to.map(|v| (v / 16.0).clamp(0.0, 1.0));
+                let (e, from, to, _) = boxes[idx];
                 let face = |fi: usize, tint: [u8; 4]| {
                     e.faces[fi].map(|f| {
-                        let uv = f.uv.map(|v| v / 16.0);
+                        let mut uv = f.uv.map(|v| v / 16.0);
+                        if fi == 1 && (turns == 1 || turns == 3) {
+                            uv = [uv[1], uv[0], uv[3], uv[2]];
+                        }
                         let t = if f.tint_index >= 0 { tint } else { [255; 4] };
                         (f.layer, uv, t)
                     })
@@ -345,8 +384,8 @@ impl UiDrawList {
                     from,
                     to,
                     face(1, top_tint),
-                    face(3, side_tint),
-                    face(5, side_tint),
+                    face(left_face_idx, side_tint),
+                    face(right_face_idx, side_tint),
                     x,
                     y,
                     size,
@@ -356,8 +395,8 @@ impl UiDrawList {
         }
         let s = vis.side_layers;
         let top_l = s[1];
-        let left_l = s[3];
-        let right_l = s[5];
+        let left_l = s[left_face_idx];
+        let right_l = s[right_face_idx];
         match vis.archetype {
             Archetype::Slab => {
                 self.iso_cuboid(
@@ -372,7 +411,8 @@ impl UiDrawList {
                 );
             }
             Archetype::Stairs => {
-                // Back-to-front: bottom slab first, then back-top step.
+                // Back-to-front under Ry=135°: lower slab first (depth 0.156),
+                // then upper step on top of its back-left half (depth 0.277).
                 self.iso_cuboid(
                     [0.0, 0.0, 0.0],
                     [1.0, 0.5, 1.0],
@@ -384,11 +424,11 @@ impl UiDrawList {
                     size,
                 );
                 self.iso_cuboid(
-                    [0.0, 0.5, 0.0],
-                    [1.0, 1.0, 0.5],
-                    Some((top_l, [0.0, 0.0, 1.0, 0.5], top_tint)),
-                    Some((left_l, [0.0, 0.0, 1.0, 0.5], side_tint)),
-                    Some((right_l, [0.5, 0.0, 1.0, 0.5], side_tint)),
+                    [0.0, 0.5, 0.5],
+                    [1.0, 1.0, 1.0],
+                    Some((top_l, [0.0, 0.5, 1.0, 1.0], top_tint)),
+                    Some((left_l, [0.0, 0.0, 0.5, 0.5], side_tint)),
+                    Some((right_l, [0.0, 0.0, 1.0, 0.5], side_tint)),
                     x,
                     y,
                     size,

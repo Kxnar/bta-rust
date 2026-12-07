@@ -482,8 +482,9 @@ impl BtaRenderer {
             Some(o) => {
                 let hh = o.half_height.max(1.0);
                 let hw = hh * aspect;
-                // Reversed-Z orthographic projection for BTA ScreenPhotoMode.
-                Mat4::orthographic_rh(-hw, hw, -hh, hh, 512.0, -512.0)
+                let depth = (self.config.view_distance * 2.0).max(512.0);
+                // Reversed-Z orthographic projection for BTA ScreenPhotoMode (near=-2F, far=+2F).
+                Mat4::orthographic_rh(-hw, hw, -hh, hh, depth, -depth)
             }
             None => Mat4::perspective_infinite_reverse_rh(fov, aspect, f.near),
         };
@@ -622,7 +623,7 @@ impl BtaRenderer {
             caller_supplied,
         );
         let fog_hidden = f.underwater || in_lava;
-        if !covered && !fog_hidden && plan.clouds {
+        if !covered && !fog_hidden && plan.clouds && ortho.is_none() {
             self.sky.prepare(
                 d,
                 q,
@@ -930,7 +931,7 @@ impl BtaRenderer {
                         pass.draw(0..self.sky.star_vertices, 0..1);
                     }
                 }
-                if !fog_hidden && plan.clouds && self.sky.cloud_faces > 0 {
+                if !fog_hidden && plan.clouds && ortho.is_none() && self.sky.cloud_faces > 0 {
                     pass.set_vertex_buffer(0, self.sky.clouds.buf.slice(..));
                     for pipeline in [&self.pipes.cloud_depth, &self.pipes.cloud] {
                         pass.set_pipeline(pipeline);
@@ -1056,6 +1057,10 @@ impl BtaRenderer {
         light: &impl Fn(Vec3) -> u8,
     ) {
         use crate::{atlas_gpu::misc, ui::Sprite};
+        if extra.photo_ortho.is_some() {
+            // WorldRenderer skips HudIngame overlays (vignette/pumpkin/etc.) in Photo Mode.
+            return;
+        }
         let fx = extra.screen;
         let full = [0., 0., w, h];
         if fx.pumpkin {

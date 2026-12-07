@@ -12,7 +12,8 @@ struct SkyVertex {
 }
 
 @fragment fn sky_fs(i: SkyVertex) -> @location(0) vec4f {
-    if g.screen.w > 0.5 { return display_color(vec4f(g.fog.rgb, 1.)); }
+    // Photo Mode orthographic projection fills sky with uniform fog color.
+    if g.screen.w > 0.5 || g.post.z > 0.5 { return display_color(vec4f(g.fog.rgb, 1.)); }
     // Intersect the view ray with RenderGlobal's camera-relative Y=16 sky plane.
     let distance = 16. / max(normalize(i.ray).y, 0.00001);
     let fog = clamp(distance / (0.8 * g.fog.w), 0., 1.);
@@ -35,8 +36,10 @@ fn orbit(p: vec3f) -> vec4f {
 }
 
 @vertex fn celestial_vs(@builtin(vertex_index) i: u32, @builtin(instance_index) kind: u32) -> Celestial {
-    let uv = array(vec2f(0,0), vec2f(1,0), vec2f(1,1), vec2f(1,1), vec2f(0,1), vec2f(0,0))[i];
     let moon = kind == 1u;
+    // Reverse triangle winding for the moon so both sun (+100) and moon (-100) face inward.
+    let vi = select(i, 5u - i, moon);
+    let uv = array(vec2f(0,0), vec2f(1,0), vec2f(1,1), vec2f(1,1), vec2f(0,1), vec2f(0,0))[vi];
     let offset = (uv - 0.5) * select(60., 40., moon);
     let clip = orbit(vec3f(offset.x, select(100., -100., moon), offset.y));
     return Celestial(clip, vec2f(select(uv.x, 1.-uv.x, moon), uv.y), kind, vec3f(1.));
