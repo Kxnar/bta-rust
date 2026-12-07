@@ -57,15 +57,61 @@ pub struct GameConfig {
     pub music_volume: f32,
     /// Sound-effect category volume (multiplied by `master_volume`).
     pub sfx_volume: f32,
-    /// BTA `gamma` option: 0 Moody .. 1 Bright.
+    /// Java `GameSettings.BRIGHTNESS` (`0.0` Moody, `0.5` Default, `1.0` Bright): the
+    /// lightmap curve uses `k = brightness - 0.5`.
     pub brightness: f32,
+    /// Java `GameSettings.GAMMA` (`0.0..=1.0`, default `0.5`, shown as `int(200 * g)%`):
+    /// the post pass applies `pow(rgb, 1.5 - gamma)`.
+    pub gamma: f32,
+    /// Java `GameSettings.COLORBLINDNESS_FIX`: 0 None, 1 Protanopia, 2 Deuteranopia,
+    /// 3 Tritanopia, 4 Grayscale.
+    pub colorblind: u8,
+    /// Java `GameSettings.GUI_SCALE`: `0` = Auto (the largest that fits), else `n`x
+    /// capped by the maximum (see [`crate::gui::scaled_resolution`]).
+    pub gui_scale: u32,
     /// Draw the BTA HUD vignette.
     pub vignette: bool,
     /// Action name -> winit `KeyCode` debug name (see [`KEYBINDS`]).
     pub keybinds: BTreeMap<String, String>,
+    /// `GameSettings.FLIGHT_SMOOTHNESS` (`0..=1`, default `0.5`).
+    pub flight_smoothness: f32,
+    /// `GameSettings.PLACEMENT_MODE`: 0 Default, 1 Auto, 2 Horizontal, 3 Vertical.
+    pub placement_mode: u8,
+    /// `GameSettings.AUTO_HIT`: holding attack keeps swinging at entities.
+    pub auto_hit: bool,
+    /// `GameSettings.EASY_BRIDGE`.
+    pub easy_bridge: bool,
+    /// `GameSettings.EASY_BRIDGE_OUTLINE`.
+    pub easy_bridge_outline: bool,
+    /// `GameSettings.VIEW_BOBBING`.
+    pub view_bobbing: bool,
+    /// `GameSettings.ITEM_CLUMPING`.
+    pub item_clumping: bool,
+    /// `GameSettings.TOGGLE_SNEAKING`.
+    pub toggle_sneaking: bool,
+    /// `GameSettings.IMMERSIVE_MODE`: 0 full HUD, 1 hide HUD (keep outline), 2 hide all.
+    pub immersive_mode: u8,
+    /// `GameSettings.DIFFICULTY`: 0 Peaceful, 1 Easy, 2 Normal, 3 Hard.
+    pub difficulty: u8,
+    /// `GameSettings.INVERT_MOUSE`.
+    pub invert_mouse: bool,
+    /// HUD info overlays toggled from the inventory icons: compass/coords, facing,
+    /// clock, calendar/season, biome, weather.
+    pub overlays: [bool; 6],
+    /// Further BTA options that are stored and shown on the Options screen but have
+    /// no renderer hook yet (key -> value; see `gui::options`).
+    pub extra: BTreeMap<String, f32>,
+    /// Config schema version (older files stored brightness as the raw curve `k`).
+    #[serde(default)]
+    pub config_version: u32,
 }
 
-/// Remappable controls: `(action, label, default winit KeyCode name)`.
+/// Current [`GameConfig::config_version`].
+pub const CONFIG_VERSION: u32 = 2;
+
+/// Remappable controls: `(action, label, default winit KeyCode name)`, with the
+/// BTA 8.0.1 `GameSettings` defaults (`R` guidebook/recipe, `U` usage, `Tab` hotbar
+/// row, `Left Ctrl` fly, `P` photo mode, `C` zoom). An empty key is unbound.
 pub const KEYBINDS: &[(&str, &str, &str)] = &[
     ("forward", "Forward", "KeyW"),
     ("left", "Left", "KeyA"),
@@ -73,16 +119,24 @@ pub const KEYBINDS: &[(&str, &str, &str)] = &[
     ("right", "Right", "KeyD"),
     ("jump", "Jump", "Space"),
     ("sneak", "Sneak", "ShiftLeft"),
-    ("sprint", "Sprint", "ControlLeft"),
+    ("fly", "Fly/Noclip", "ControlLeft"),
+    ("sprint", "Sprint", ""),
     ("inventory", "Inventory", "KeyE"),
     ("drop", "Drop Item", "KeyQ"),
     ("chat", "Chat", "KeyT"),
     ("command", "Command", "Slash"),
-    ("guidebook", "Guidebook", "KeyG"),
-    ("achievements", "Achievements", "KeyL"),
+    ("guidebook", "Guidebook / Show Recipe", "KeyR"),
+    ("show_usage", "Show Usage", "KeyU"),
+    ("hotbar_switch", "Hotbar Switch", "Tab"),
+    ("hotbar_left", "Hotbar Left", "Comma"),
+    ("hotbar_right", "Hotbar Right", "Period"),
+    ("achievements", "Achievements", ""),
+    ("player_list", "Player List", "KeyL"),
     ("gamemode", "Game Mode", "KeyM"),
+    ("zoom", "Zoom", "KeyC"),
+    ("photo_mode", "Photo Mode", "KeyP"),
     ("perspective", "Perspective", "F5"),
-    ("hide_hud", "Hide HUD", "F1"),
+    ("hide_hud", "Immersive Mode", "F1"),
     ("screenshot", "Screenshot", "F2"),
     ("debug", "Debug Info", "F3"),
     ("fullscreen", "Fullscreen", "F11"),
@@ -107,6 +161,10 @@ pub fn key_display(code: &str) -> String {
         "Space" => "SPACE".into(),
         "Enter" => "RETURN".into(),
         "Backquote" => "GRAVE".into(),
+        "Comma" => ",".into(),
+        "Period" => ".".into(),
+        "Tab" => "TAB".into(),
+        "" => "NONE".into(),
         other => other.to_ascii_uppercase(),
     }
 }
@@ -129,9 +187,26 @@ impl Default for GameConfig {
             last_world: None,
             music_volume: 1.0,
             sfx_volume: 1.0,
-            brightness: 0.0,
+            brightness: 0.5,
+            gamma: 0.5,
+            colorblind: 0,
+            gui_scale: 0,
             vignette: true,
             keybinds: default_keybinds(),
+            flight_smoothness: 0.5,
+            placement_mode: 0,
+            auto_hit: true,
+            easy_bridge: true,
+            easy_bridge_outline: true,
+            view_bobbing: true,
+            item_clumping: true,
+            toggle_sneaking: false,
+            immersive_mode: 0,
+            difficulty: 2,
+            invert_mouse: false,
+            overlays: [true; 6],
+            extra: BTreeMap::new(),
+            config_version: CONFIG_VERSION,
         }
     }
 }
@@ -154,6 +229,24 @@ impl GameConfig {
 
     /// Clamp out-of-range values (hand-edited files) to something the game can run.
     pub fn sanitized(mut self) -> Self {
+        if self.config_version < 2 {
+            // Version 1 stored brightness as the raw lightmap coefficient `k`
+            // (0 = Java Default); Java's option is `k + 0.5`.
+            if self.brightness.is_finite() {
+                self.brightness = (self.brightness + 0.5).min(1.0);
+            }
+            // BTA 8.0.1 moved the guidebook to R and Left Ctrl to fly/noclip.
+            if self.keybinds.get("guidebook").map(String::as_str) == Some("KeyG") {
+                self.keybinds.insert("guidebook".into(), "KeyR".into());
+            }
+            if self.keybinds.get("sprint").map(String::as_str) == Some("ControlLeft") {
+                self.keybinds.insert("sprint".into(), String::new());
+            }
+            if self.keybinds.get("achievements").map(String::as_str) == Some("KeyL") {
+                self.keybinds.insert("achievements".into(), String::new());
+            }
+            self.config_version = CONFIG_VERSION;
+        }
         self.render_distance = self
             .render_distance
             .clamp(*RENDER_DISTANCE_RANGE.start(), *RENDER_DISTANCE_RANGE.end());
@@ -168,17 +261,29 @@ impl GameConfig {
         }
         self.master_volume = self.master_volume.clamp(0.0, 1.0);
         self.mouse_sensitivity = self.mouse_sensitivity.clamp(0.0, 10.0);
-        for v in [
-            &mut self.music_volume,
-            &mut self.sfx_volume,
-            &mut self.brightness,
-        ] {
+        for v in [&mut self.music_volume, &mut self.sfx_volume] {
             *v = if v.is_finite() {
                 v.clamp(0.0, 1.0)
             } else {
                 1.0
             };
         }
+        for v in [
+            &mut self.brightness,
+            &mut self.gamma,
+            &mut self.flight_smoothness,
+        ] {
+            *v = if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                0.5
+            };
+        }
+        self.colorblind = self.colorblind.min(4);
+        self.placement_mode = self.placement_mode.min(3);
+        self.immersive_mode = self.immersive_mode.min(2);
+        self.difficulty = self.difficulty.min(3);
+        self.gui_scale = self.gui_scale.min(16);
         self.keybinds
             .retain(|a, _| KEYBINDS.iter().any(|(k, _, _)| k == a));
         for (a, _, k) in KEYBINDS {
@@ -323,6 +428,57 @@ pub fn validate_world_dir_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// Java `WorldConfiguration.getFolderName`: trim, fall back to `New World` when
+/// empty, replace ``[\/\n\r\t\0\f`?*\\<>|":]`` with `_`, then probe `name`,
+/// `name (1)`, `name (2)`, ... until `taken` reports a free directory.
+pub fn unique_folder_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
+    let trimmed = name.trim();
+    let base: String = if trimmed.is_empty() {
+        "New World"
+    } else {
+        trimmed
+    }
+    .chars()
+    .map(|c| {
+        if matches!(
+            c,
+            '/' | '\n'
+                | '\r'
+                | '\t'
+                | '\0'
+                | '\x0c'
+                | '`'
+                | '?'
+                | '*'
+                | '\\'
+                | '<'
+                | '>'
+                | '|'
+                | '"'
+                | ':'
+        ) || c.is_control()
+        {
+            '_'
+        } else {
+            c
+        }
+    })
+    .collect();
+    // A leading dot would hide the directory (and `..` escape the root).
+    let base = match base.strip_prefix('.') {
+        Some(rest) => format!("_{rest}"),
+        None => base,
+    };
+    let base: String = base.chars().take(120).collect();
+    if !taken(&base) {
+        return base;
+    }
+    (1u32..)
+        .map(|i| format!("{base} ({i})"))
+        .find(|n| !taken(n))
+        .expect("unbounded suffix search")
+}
+
 /// Native world library rooted at `$XDG_DATA_HOME/bta-rust/saves`.
 #[derive(Clone, Debug)]
 pub struct WorldManager {
@@ -416,6 +572,33 @@ impl WorldManager {
         );
         fs::create_dir_all(&self.root)?;
         World::create_new(&path, dir_name, seed, kind)
+            .with_context(|| format!("creating world in {}", path.display()))?;
+        WorldSummary::read(&path)
+    }
+
+    /// [`unique_folder_name`] against this saves root: Create World never refuses an
+    /// existing name, it picks `New World (1)`, `New World (2)`, ...
+    pub fn unique_dir_name(&self, name: &str) -> String {
+        unique_folder_name(name, |n| self.root.join(n).exists())
+    }
+
+    /// Create a world under a deduplicated folder name; `level_name` is stored as
+    /// the display name (`LevelName`).
+    pub fn create_world_unique(
+        &self,
+        level_name: &str,
+        seed: i64,
+        kind: WorldType,
+    ) -> Result<WorldSummary> {
+        let dir = self.unique_dir_name(level_name);
+        let path = self.world_path(&dir)?;
+        fs::create_dir_all(&self.root)?;
+        let display = if level_name.trim().is_empty() {
+            "New World"
+        } else {
+            level_name.trim()
+        };
+        World::create_new(&path, display, seed, kind)
             .with_context(|| format!("creating world in {}", path.display()))?;
         WorldSummary::read(&path)
     }
@@ -610,6 +793,55 @@ pub(crate) mod tests {
         assert_eq!(partial.render_distance, 32);
         assert_eq!(partial.fov, 75.5);
         assert_eq!(partial.master_volume, 0.8);
+    }
+
+    #[test]
+    fn brightness_migrates_from_v1_and_new_defaults_match_java() {
+        let d = GameConfig::default();
+        assert_eq!((d.brightness, d.gamma, d.gui_scale), (0.5, 0.5, 0));
+        assert_eq!(d.key_for("guidebook"), "KeyR");
+        assert_eq!(d.key_for("show_usage"), "KeyU");
+        assert_eq!(d.key_for("hotbar_switch"), "Tab");
+        assert_eq!(d.key_for("fly"), "ControlLeft");
+        assert_eq!(d.key_for("photo_mode"), "KeyP");
+        assert_eq!(d.key_for("zoom"), "KeyC");
+        let old: GameConfig =
+            serde_json::from_str(r#"{"brightness": 0.0, "render_distance": 8}"#).unwrap();
+        let old = old.sanitized();
+        assert_eq!(old.brightness, 0.5, "v1 k=0 is Java Default");
+        assert_eq!(old.config_version, CONFIG_VERSION);
+        let new: GameConfig =
+            serde_json::from_str(r#"{"brightness": 0.0, "config_version": 2}"#).unwrap();
+        assert_eq!(new.sanitized().brightness, 0.0, "v2 0.0 stays Moody");
+    }
+
+    #[test]
+    fn unique_world_folders_follow_java_get_folder_name() {
+        let taken = |set: &'static [&'static str]| move |n: &str| set.contains(&n);
+        assert_eq!(unique_folder_name("New World", taken(&[])), "New World");
+        assert_eq!(
+            unique_folder_name("New World", taken(&["New World"])),
+            "New World (1)"
+        );
+        assert_eq!(
+            unique_folder_name("New World", taken(&["New World", "New World (1)"])),
+            "New World (2)"
+        );
+        assert_eq!(unique_folder_name("   ", taken(&[])), "New World");
+        assert_eq!(unique_folder_name("a/b:c?*", taken(&[])), "a_b_c__");
+        assert_eq!(unique_folder_name("..", taken(&[])), "_.");
+
+        let dir = TempDir::new("unique").unwrap();
+        let manager = WorldManager::new(dir.path().join("saves"));
+        let a = manager
+            .create_world_unique("New World", 1, WorldType::Flat)
+            .unwrap();
+        let b = manager
+            .create_world_unique("New World", 2, WorldType::Flat)
+            .unwrap();
+        assert_eq!(a.dir_name, "New World");
+        assert_eq!(b.dir_name, "New World (1)");
+        assert_eq!(b.name, "New World");
     }
 
     #[test]

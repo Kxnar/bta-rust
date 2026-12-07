@@ -131,6 +131,14 @@ pub struct PlayOptions {
     pub weather: Option<bta_world::Weather>,
     /// Screen opened over the world in headless captures.
     pub screen: Option<StartScreen>,
+    /// Java `GameSettings.BRIGHTNESS` (`0` Moody, `0.5` Default, `1` Bright).
+    pub brightness: f32,
+    /// Java `GameSettings.GAMMA` (display exponent `1.5 - gamma`).
+    pub gamma: f32,
+    /// Java `GameSettings.GUI_SCALE` (`0` = Auto).
+    pub gui_scale: u32,
+    /// Colorblind assist mode (0..=4).
+    pub colorblind: u8,
 }
 
 /// A GUI screen a headless capture opens over the world (`BtaVisualOracle` `screen`).
@@ -142,6 +150,32 @@ pub enum StartScreen {
     Inventory,
     /// `ScreenInventoryCreative`.
     Creative,
+    /// `ScreenOptions(null, OptionsPages.GENERAL)`.
+    #[value(name = "options_general")]
+    OptionsGeneral,
+    /// `ScreenOptions(null, OptionsPages.VIDEO)`.
+    #[value(name = "options_video")]
+    OptionsVideo,
+    /// `ScreenOptions(null, OptionsPages.CONTROLS)`.
+    #[value(name = "options_controls")]
+    OptionsControls,
+    /// `ScreenGuidebook(null)` (front cover).
+    Guidebook,
+    /// `ScreenPhotoMode()` (isometric orthographic camera).
+    #[value(name = "photo_mode")]
+    PhotoMode,
+    /// `ScreenCreateWorld(null)` without a world loaded.
+    #[value(name = "create_world")]
+    CreateWorld,
+    /// `ScreenStats(null, statsCounter)` (General tab).
+    Stats,
+}
+
+impl StartScreen {
+    /// Screens that fully cover the world (no world needs to be rendered).
+    pub fn covers_world(self) -> bool {
+        matches!(self, Self::CreateWorld)
+    }
 }
 
 impl PlayOptions {
@@ -413,6 +447,38 @@ impl View {
             pitch: sim.player.pitch,
         }
     }
+}
+
+/// `EntityCameraIsometric` for `ScreenPhotoMode`: looks at the player from
+/// `yaw = 45 + 45 * rotation`, `pitch = tilt`, offset by the screen-space pan.
+pub fn photo_view(sim: &Sim, p: &crate::gui::photo::PhotoState) -> View {
+    let (yaw, pitch) = (p.yaw(), p.pitch());
+    let look = look_vector(yaw, pitch).as_dvec3();
+    let right = look.cross(DVec3::Y).normalize_or_zero();
+    let up = right.cross(look).normalize_or_zero();
+    let eye = sim.player.eye() + right * f64::from(p.pan[0]) + up * f64::from(p.pan[1]);
+    View { eye, yaw, pitch }
+}
+
+/// Copy the display settings into the renderer's extra state: Java `BRIGHTNESS`
+/// (lightmap `k = b - 0.5`), `GAMMA` (post `pow(rgb, 1.5 - g)`) and the
+/// colorblind assist mode.
+pub fn apply_display_settings(
+    extra: &mut bta_render::RenderExtraState,
+    brightness: f32,
+    gamma: f32,
+    colorblind: u8,
+) {
+    use bta_render::ColorblindMode as C;
+    extra.brightness_setting = Some(brightness.clamp(0.0, 1.0));
+    extra.display_gamma = gamma.clamp(0.0, 1.0);
+    extra.colorblind = match colorblind {
+        1 => C::Protanopia,
+        2 => C::Deuteranopia,
+        3 => C::Tritanopia,
+        4 => C::Grayscale,
+        _ => C::None,
+    };
 }
 
 /// Build the renderer input for `view`.

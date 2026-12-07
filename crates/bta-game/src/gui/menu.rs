@@ -24,6 +24,44 @@ pub enum MenuKind {
     Chest(BlockPos, Option<BlockPos>),
     Furnace(BlockPos),
     Machine(BlockPos, MachineKind),
+    /// BTA 8 tile containers with their own screens (`Container::Activator`,
+    /// `Container::Flag` colour slots).
+    Tile(BlockPos, TileUi),
+}
+
+/// Which BTA tile-container screen a [`MenuKind::Tile`] shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TileUi {
+    /// `ScreenActivator`: 9 slots.
+    Activator,
+    /// `ScreenFlag`: the 24x16 canvas and 3 dye slots.
+    Flag,
+}
+
+impl TileUi {
+    pub fn of_container(c: &Container) -> Option<Self> {
+        match c {
+            Container::Activator { .. } => Some(Self::Activator),
+            Container::Flag { .. } => Some(Self::Flag),
+            _ => None,
+        }
+    }
+
+    pub fn slots(self) -> usize {
+        match self {
+            Self::Activator => 9,
+            Self::Flag => 3,
+        }
+    }
+}
+
+/// Read a tile-container slot (`TileUi` screens).
+pub fn tile_slot(sim: &Sim, p: BlockPos, i: usize) -> Option<ItemStack> {
+    match sim.world.container(p)? {
+        Container::Activator { slots, .. } => slots.get(i).copied().flatten(),
+        Container::Flag { colors, .. } => colors.get(i).copied().flatten(),
+        _ => None,
+    }
 }
 
 impl MenuKind {
@@ -51,6 +89,8 @@ pub enum SlotRef {
     /// Furnace 0 input, 1 fuel, 2 output.
     Furnace(u8),
     Machine(usize),
+    /// A [`MenuKind::Tile`] container slot.
+    Tile(usize),
     /// A creative palette entry.
     Palette(ItemStack),
     Trash,
@@ -80,6 +120,9 @@ pub enum MenuOp {
     Drop { slot: SlotRef, all: bool },
     /// Click outside the window.
     DropCursor { all: bool },
+    /// Paint flag canvas pixels (`index` into the 24x16 grid) with colour slot
+    /// `color` (0 = blank, 1..=3 = the dye slots).
+    PaintFlag { pixels: Vec<usize>, color: u8 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -193,6 +236,12 @@ impl Menu<'_> {
                 };
                 tiles::machine(self.sim, p)?.slots.get(i).copied().flatten()
             }
+            SlotRef::Tile(i) => {
+                let MenuKind::Tile(p, _) = self.st.kind else {
+                    return None;
+                };
+                tile_slot(self.sim, p, i)
+            }
             SlotRef::Palette(s) => Some(s),
             SlotRef::Trash => None,
         }
@@ -240,6 +289,21 @@ impl Menu<'_> {
             SlotRef::Machine(i) => {
                 if let MenuKind::Machine(p, _) = self.st.kind {
                     tiles::set_machine_slot(self.sim, p, i, v);
+                }
+            }
+            SlotRef::Tile(i) => {
+                if let MenuKind::Tile(p, _) = self.st.kind
+                    && let Some(mut c) = self.sim.world.container(p)
+                {
+                    let slot = match &mut c {
+                        Container::Activator { slots, .. } => slots.get_mut(i),
+                        Container::Flag { colors, .. } => colors.get_mut(i),
+                        _ => None,
+                    };
+                    if let Some(slot) = slot {
+                        *slot = v;
+                        self.sim.world.set_container(p, c);
+                    }
                 }
             }
             SlotRef::CraftOut | SlotRef::Palette(_) | SlotRef::Trash => {}
@@ -505,6 +569,19 @@ impl Menu<'_> {
                 }
             }
             MenuKind::Machine(_, MachineKind::Dispenser) => (0..9).map(SlotRef::Machine).collect(),
+            MenuKind::Tile(_, TileUi::Activator) => (0..9).map(SlotRef::Tile).collect(),
+            // `SlotFlagColor` only accepts dyes.
+            MenuKind::Tile(_, TileUi::Flag)
+                if self
+                    .sim
+                    .registry
+                    .items
+                    .iter()
+                    .any(|i| i.id == item.id && i.namespace_id == "minecraft:item/dye") =>
+            {
+                (0..3).map(SlotRef::Tile).collect()
+            }
+            MenuKind::Tile(_, TileUi::Flag) => vec![],
             MenuKind::Player | MenuKind::Creative | MenuKind::Workbench(_) => vec![],
         }
     }
@@ -550,7 +627,10 @@ impl Menu<'_> {
             _ => {
                 let mut t: Vec<SlotRef> = (9..36).map(SlotRef::Inv).collect();
                 t.extend((0..9).map(SlotRef::Inv));
-                if matches!(self.st.kind, MenuKind::Chest(..) | MenuKind::Machine(..)) {
+                if matches!(
+                    self.st.kind,
+                    MenuKind::Chest(..) | MenuKind::Machine(..) | MenuKind::Tile(..)
+                ) {
                     t = Self::player_slots_reversed();
                 }
                 t
@@ -602,6 +682,7 @@ impl Menu<'_> {
                 .filter(|&i| !k.is_output(i))
                 .map(SlotRef::Machine)
                 .collect(),
+            MenuKind::Tile(_, t) => (0..t.slots()).map(SlotRef::Tile).collect(),
             _ => vec![],
         }
     }
@@ -741,6 +822,27 @@ pub fn apply(st: &mut MenuState, op: MenuOp, sim: &mut Sim, book: &RecipeBook) -
         MenuOp::Distribute { slots, right } => m.distribute(&slots, right),
         MenuOp::Hotbar { slot, key } => m.hotbar(slot, key),
         MenuOp::Drop { slot, all } => m.drop_slot(slot, all),
+        MenuOp::PaintFlag { pixels, color } => {
+            if let MenuKind::Tile(p, TileUi::Flag) = m.st.kind
+                && let Some(Container::Flag {
+                    pixels: mut grid,
+                    colors,
+                }) = m.sim.world.container(p)
+            {
+                for i in pixels {
+                    if let Some(px) = grid.get_mut(i) {
+                        *px = color.min(3);
+                    }
+                }
+                m.sim.world.set_container(
+                    p,
+                    Container::Flag {
+                        pixels: grid,
+                        colors,
+                    },
+                );
+            }
+        }
         MenuOp::DropCursor { all } => {
             if let Some(c) = m.st.cursor {
                 let n = if all { c.count } else { 1 };

@@ -1,9 +1,9 @@
 //! Native Linux audio for BTA 8.0.1 via Rodio and the system's default output
 //! device (including PipeWire through its ALSA plugin).
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
 use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::{Arc, Mutex};
 
 use bta_assets::PreparedAssets;
 
@@ -42,6 +42,8 @@ struct Controls {
     available: AtomicBool,
     active_voices: AtomicUsize,
     music_playing: AtomicBool,
+    /// `(title, artist)` of a track that just started, for the MusicToast.
+    now_playing: Mutex<Option<(String, String)>>,
 }
 
 impl Controls {
@@ -81,6 +83,7 @@ impl AudioEngine {
             available: AtomicBool::new(false),
             active_voices: AtomicUsize::new(0),
             music_playing: AtomicBool::new(false),
+            now_playing: Mutex::new(None),
         });
         let requests = if headless {
             None
@@ -140,6 +143,12 @@ impl AudioEngine {
         if let Some(requests) = &self.requests {
             let _ = requests.try_send(Request::Music(None));
         }
+    }
+
+    /// The `(title, artist)` credit of a music track that started since the last
+    /// call (BTA `MusicToast`), taken once.
+    pub fn take_now_playing(&self) -> Option<(String, String)> {
+        self.controls.now_playing.lock().ok()?.take()
     }
 
     /// Whether a music track is playing (or was just requested).

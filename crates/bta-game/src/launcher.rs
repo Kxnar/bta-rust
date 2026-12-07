@@ -220,6 +220,10 @@ pub fn play_options(
         dimension: None,
         weather: None,
         screen: None,
+        brightness: config.brightness,
+        gamma: config.gamma,
+        gui_scale: config.gui_scale,
+        colorblind: config.colorblind,
     }
 }
 

@@ -152,6 +152,24 @@ fn dimension(s: &str) -> Result<i32, String> {
     }
 }
 
+fn fov_arg(s: &str) -> Result<f32, String> {
+    let v: f32 = s.trim().parse().map_err(|e| format!("{e}"))?;
+    if v.is_finite() && (30.0..=110.0).contains(&v) {
+        Ok(v)
+    } else {
+        Err("must be in 30..=110 degrees".into())
+    }
+}
+
+fn unit_arg(s: &str) -> Result<f32, String> {
+    let v: f32 = s.trim().parse().map_err(|e| format!("{e}"))?;
+    if v.is_finite() && (0.0..=1.0).contains(&v) {
+        Ok(v)
+    } else {
+        Err("must be in 0.0..=1.0".into())
+    }
+}
+
 fn render_distance(s: &str) -> Result<u32, String> {
     let v: u32 = s.parse().map_err(|e| format!("{e}"))?;
     if RENDER_DISTANCE_RANGE.contains(&v) {
@@ -183,9 +201,23 @@ pub struct PlayArgs {
     /// Override the weather (`WeatherManager.overrideWeather`, full strength).
     #[arg(long, value_enum)]
     pub weather: Option<WeatherArg>,
-    /// Open this screen over the world in headless captures (pause, inventory, creative).
+    /// Open this screen over the world in headless captures (pause, inventory,
+    /// creative, options_general, options_video, options_controls, guidebook,
+    /// photo_mode, create_world, stats).
     #[arg(long, value_enum)]
     pub screen: Option<app::StartScreen>,
+    /// Vertical world field of view in degrees (30..=110; the hand stays at 70).
+    #[arg(long, value_parser = fov_arg)]
+    pub fov: Option<f32>,
+    /// Java `GameSettings.BRIGHTNESS` 0.0 (Moody) .. 0.5 (Default) .. 1.0 (Bright).
+    #[arg(long, value_parser = unit_arg)]
+    pub brightness: Option<f32>,
+    /// Java `GameSettings.GAMMA` 0.0..=1.0 (0.5 = 100%).
+    #[arg(long, value_parser = unit_arg)]
+    pub gamma: Option<f32>,
+    /// Java `GameSettings.GUI_SCALE` (0 = Auto, else capped by the window).
+    #[arg(long)]
+    pub gui_scale: Option<u32>,
     /// Chunk render distance (4..=32); defaults to the config value.
     #[arg(long, value_parser = render_distance)]
     pub render_distance: Option<u32>,
@@ -371,6 +403,28 @@ fn play(a: PlayArgs) -> Result<ExitCode> {
     opts.dimension = a.dimension;
     opts.weather = a.weather.map(Into::into);
     opts.screen = a.screen;
+    if let Some(v) = a.fov {
+        opts.fov = v;
+    }
+    if let Some(v) = a.brightness {
+        opts.brightness = v;
+    }
+    if let Some(v) = a.gamma {
+        opts.gamma = v;
+    }
+    if let Some(v) = a.gui_scale {
+        opts.gui_scale = v;
+    }
+    if a.headless
+        && a.screen.is_some_and(app::StartScreen::covers_world)
+        && world_path.is_none()
+        && a.seed.is_none()
+    {
+        // `ScreenCreateWorld` without a loaded world: a tiny flat world backs the
+        // frame, fully covered by the dirt background.
+        opts.generated = (WorldType::Flat, 0);
+        opts.render_distance = *RENDER_DISTANCE_RANGE.start();
+    }
 
     let load_assets = || -> Result<Option<bta_assets::PreparedAssets>> {
         if a.fallback_registry {
@@ -732,6 +786,57 @@ mod tests {
         Cli::try_parse_from(["bta-rust", "launcher", "--import-prism", "a/b", "--as", "c"])
             .unwrap();
         Cli::try_parse_from(["bta-rust", "bench", "--sim-only", "--frames", "10"]).unwrap();
+    }
+
+    #[test]
+    fn full_ui_parity_flags_parse() {
+        // What `run_visual_parity.py --full-ui` passes.
+        let parse = |extra: &[&str]| {
+            let args = ["bta-rust", "play", "--headless"]
+                .iter()
+                .chain(extra.iter())
+                .copied();
+            match Cli::try_parse_from(args).map(|c| c.command) {
+                Ok(Command::Play(p)) => Ok(p),
+                Ok(_) => panic!("not play"),
+                Err(e) => Err(e),
+            }
+        };
+        let p = parse(&[
+            "--fov",
+            "103",
+            "--brightness",
+            "0",
+            "--gamma",
+            "0.5",
+            "--gui-scale",
+            "2",
+        ])
+        .unwrap();
+        assert_eq!(
+            (p.fov, p.brightness, p.gamma, p.gui_scale),
+            (Some(103.0), Some(0.0), Some(0.5), Some(2))
+        );
+        for screen in [
+            "pause",
+            "inventory",
+            "creative",
+            "options_general",
+            "options_video",
+            "options_controls",
+            "guidebook",
+            "photo_mode",
+            "create_world",
+            "stats",
+        ] {
+            assert!(
+                parse(&["--screen", screen]).unwrap().screen.is_some(),
+                "{screen}"
+            );
+        }
+        assert!(parse(&["--fov", "200"]).is_err());
+        assert!(parse(&["--brightness", "1.5"]).is_err());
+        assert!(parse(&["--screen", "nope"]).is_err());
     }
 
     #[test]

@@ -22,7 +22,9 @@ use anyhow::{Context, Result};
 use bta_assets::PreparedAssets;
 use bta_audio::{AudioEngine, BlockSoundKind, Category, MusicAction, MusicContext, MusicDirector};
 use bta_render::{BtaRenderer, FrameStats, RenderExtraState, RendererConfig, UiDrawList};
-use bta_world::{BlockPos, Direction, InputCommand, InputFrame, SimEvent, WorldType};
+use bta_world::{
+    BlockPos, Direction, InputCommand, InputFrame, PlacementMode, SimEvent, WorldType,
+};
 use glam::DVec3;
 use std::{
     collections::{HashMap, HashSet},
@@ -43,8 +45,12 @@ const TICK: f64 = 0.05;
 /// Frame spikes longer than this are not caught up (prevents a tick spiral).
 const MAX_FRAME_DT: f64 = 0.25;
 const MAX_TICKS_PER_FRAME: u32 = 5;
-const DOUBLE_TAP: Duration = Duration::from_millis(300);
+/// `KEY_FLY`: a Left-Ctrl tap shorter than this toggles creative flight; longer
+/// holds (with the wheel) adjust the flight speed instead.
+const FLY_TAP: Duration = Duration::from_millis(400);
 const USE_REPEAT_TICKS: u32 = 4;
+/// `KEY_ZOOM` FOV factor (BTA zooms the world and hand projections to a quarter).
+const ZOOM_FOV_SCALE: f32 = 0.25;
 
 /// What the window shows first.
 pub enum StartMode {
@@ -86,7 +92,11 @@ struct Session {
     use_edge: bool,
     use_timer: u32,
     hotbar: Option<u8>,
-    last_space: Option<Instant>,
+    /// When the fly key went down, and whether the wheel changed the flight speed
+    /// during the hold (which cancels the toggle).
+    fly_press: Option<(Instant, bool)>,
+    /// `toggle_sneaking`: the latched sneak state.
+    sneak_latched: bool,
     in_flight: usize,
     /// Particles, camera mode, vignette, hurt/fire/portal state, sound cues.
     fx: ClientEffects,
@@ -331,7 +341,8 @@ impl LiveApp {
             use_edge: false,
             use_timer: 0,
             hotbar: None,
-            last_space: None,
+            fly_press: None,
+            sneak_latched: false,
             in_flight: 0,
         });
         self.gui.stack.clear();
@@ -455,7 +466,9 @@ impl LiveApp {
     fn typing(&self) -> bool {
         match self.gui.top() {
             Some(Screen::Chat | Screen::SignEdit | Screen::Create) => true,
-            Some(Screen::Controls) => self.gui.rebinding.is_some(),
+            Some(Screen::Controls | Screen::Options) => {
+                self.gui.options.rebinding.is_some() || self.gui.options.search_focus
+            }
             Some(Screen::Inventory) => {
                 self.gui.menu.kind == MenuKind::Creative && self.gui.creative.focus
             }
@@ -475,6 +488,15 @@ impl LiveApp {
             self.keys.remove(&code);
         }
         if !pressed {
+            if format!("{code:?}") == self.launcher.config.key_for("fly")
+                && let Some(s) = &mut self.session
+                && let Some((t, wheeled)) = s.fly_press.take()
+                && is_fly_tap(t.elapsed(), wheeled)
+                && s.sim.player.creative
+                && self.gui.in_game()
+            {
+                s.commands.push(InputCommand::ToggleNoclip);
+            }
             return;
         }
         match code {
@@ -494,7 +516,13 @@ impl LiveApp {
         if code == KeyCode::Escape {
             match self.gui.top().cloned() {
                 Some(Screen::Title) | Some(Screen::Loading(_)) | Some(Screen::Death) => {}
-                Some(Screen::Controls) if self.gui.rebinding.is_some() => {}
+                Some(Screen::Controls | Screen::Options)
+                    if self.gui.options.rebinding.is_some() => {}
+                Some(Screen::PhotoMode) => self.gui.stack.clear(),
+                Some(Screen::Sleep) => {
+                    self.queue(InputCommand::WakeUp);
+                    self.gui.pop();
+                }
                 Some(Screen::Inventory) => {
                     self.gui.pop();
                     self.close_inventory();
@@ -555,7 +583,46 @@ impl LiveApp {
                 }
             }
             "screenshot" => self.screenshot = true,
-            "hide_hud" if self.session.is_some() => self.gui.hud_hidden = !self.gui.hud_hidden,
+            // `KEY_IMMERSIVE_MODE`: off, hide the HUD, hide the HUD and the hand.
+            "hide_hud" if self.session.is_some() => {
+                let c = &mut self.launcher.config;
+                c.immersive_mode = (c.immersive_mode + 1) % 3;
+                self.gui.hud_hidden = false;
+            }
+            "photo_mode" if in_game => self.gui.open_photo_mode(),
+            "fly" if in_game => {
+                if let Some(s) = &mut self.session {
+                    s.fly_press = Some((Instant::now(), false));
+                }
+            }
+            "hotbar_switch" if in_game => {
+                let shift = self.keys.contains(&KeyCode::ShiftLeft)
+                    || self.keys.contains(&KeyCode::ShiftRight);
+                self.queue(hotbar_switch(shift));
+            }
+            "hotbar_left" | "hotbar_right" if in_game => {
+                if let Some(s) = &self.session {
+                    let cur = i32::from(s.hotbar.unwrap_or(s.sim.inventory.selected));
+                    let d = if action == "hotbar_left" { -1 } else { 1 };
+                    self.select_hotbar((cur + d).rem_euclid(9) as u8);
+                }
+            }
+            "sneak" if in_game && self.launcher.config.toggle_sneaking => {
+                if let Some(s) = &mut self.session {
+                    s.sneak_latched = !s.sneak_latched;
+                }
+            }
+            // `KEY_SHOW_RECIPE` / `KEY_SHOW_USAGE` over a container slot.
+            "guidebook" | "show_usage"
+                if self.gui.top() == Some(&Screen::Inventory) && self.gui.hover_item.is_some() =>
+            {
+                if let (Some(it), Some(s)) = (self.gui.hover_item, &self.session) {
+                    let name = crate::gui::stack_name(&self.assets, it.id, it.meta);
+                    let reg = s.sim.registry.clone();
+                    self.gui
+                        .guide_lookup(&reg, name, it.id, action == "show_usage");
+                }
+            }
             "perspective" if in_game => {
                 if let Some(s) = &mut self.session {
                     s.fx.camera = s.fx.camera.next();
@@ -590,14 +657,16 @@ impl LiveApp {
                     } else if action == "chat" {
                         self.gui.chat.input.clear();
                     }
-                    if screen == Screen::Guidebook
-                        && let Some(s) = &self.session
-                    {
-                        self.gui
-                            .achievements
-                            .trigger(&s.sim.registry, Trigger::OpenGuidebook);
+                    if screen == Screen::Guidebook {
+                        if let Some(s) = &self.session {
+                            self.gui
+                                .achievements
+                                .trigger(&s.sim.registry, Trigger::OpenGuidebook);
+                        }
+                        self.gui.open_guidebook_cover();
+                    } else {
+                        self.gui.push(screen);
                     }
-                    self.gui.push(screen);
                 }
             }
             "guidebook" | "achievements"
@@ -610,21 +679,8 @@ impl LiveApp {
                     self.gui.pop();
                 }
             }
-            "gamemode" if in_game => {
-                if self.session.as_ref().is_some_and(|s| s.cheats) {
-                    self.queue(InputCommand::ToggleGamemode);
-                }
-            }
-            "jump" if in_game => {
-                if let Some(s) = &mut self.session {
-                    let now = Instant::now();
-                    if s.sim.player.creative && s.last_space.is_some_and(|t| now - t < DOUBLE_TAP) {
-                        s.commands.push(InputCommand::ToggleFly);
-                        s.last_space = None;
-                    } else {
-                        s.last_space = Some(now);
-                    }
-                }
+            "gamemode" if in_game && self.session.as_ref().is_some_and(|s| s.cheats) => {
+                self.queue(InputCommand::ToggleGamemode);
             }
             _ => {}
         }
@@ -661,7 +717,12 @@ impl LiveApp {
             axis(self.held("forward"), self.held("back")),
             axis(self.held("left"), self.held("right")),
         );
-        let (jump, sneak, sprint) = (self.held("jump"), self.held("sneak"), self.held("sprint"));
+        let (jump, sprint) = (self.held("jump"), self.held("sprint"));
+        let sneak = if self.launcher.config.toggle_sneaking {
+            self.session.as_ref().is_some_and(|s| s.sneak_latched)
+        } else {
+            self.held("sneak")
+        };
         let (lmb, rmb) = (self.lmb, self.rmb);
         let Some(s) = &mut self.session else {
             return Ok(());
@@ -978,6 +1039,18 @@ impl LiveApp {
                         self.close_inventory();
                     }
                 }
+                Action::OpenFolder(dir) => {
+                    let _ = std::fs::create_dir_all(&dir);
+                    open_external(dir.as_os_str());
+                }
+                Action::OpenUrl(url) => open_external(std::ffi::OsStr::new(&url)),
+                Action::WakeUp => {
+                    self.queue(InputCommand::WakeUp);
+                    if self.gui.top() == Some(&Screen::Sleep) {
+                        self.gui.pop();
+                    }
+                }
+                Action::PhotoScreenshot => self.screenshot = true,
             }
         }
         Ok(())
@@ -1007,6 +1080,9 @@ impl LiveApp {
 
     /// 20 Hz music scheduling for the menus and the current dimension/depth.
     fn update_music(&mut self, dt: f64) {
+        if let Some((title, artist)) = self.audio.take_now_playing() {
+            self.gui.show_music_toast(title, artist);
+        }
         self.music_acc += dt;
         while self.music_acc >= TICK {
             self.music_acc -= TICK;
@@ -1131,6 +1207,7 @@ impl LiveApp {
             alpha = (s.acc / TICK).clamp(0.0, 1.0);
         }
 
+        let zoom = self.gui.in_game() && self.held("zoom");
         let Some(renderer) = &mut self.renderer else {
             return Ok(());
         };
@@ -1141,12 +1218,19 @@ impl LiveApp {
         let fov = self.launcher.config.fov;
         let mut input = bta_render::RenderFrameInput::default();
         let mut extra = None;
+        let immersive = self.launcher.config.immersive_mode;
+        let photo = self.gui.photo_active();
         let hud_visible = !self.gui.hud_hidden
+            && immersive == 0
+            && !photo
             && !matches!(
                 self.gui.top(),
                 Some(Screen::Title | Screen::Loading(_) | Screen::Worlds | Screen::Create)
             );
-        let mut show_hand = self.gui.shows_hand() && !self.gui.hud_hidden;
+        let mut show_hand =
+            self.gui.shows_hand() && !self.gui.hud_hidden && immersive < 2 && !photo;
+        // `KEY_ZOOM`: the world FOV and the hand projection shrink together.
+        let fov = if zoom { fov * ZOOM_FOV_SCALE } else { fov };
         let open_chest = match (self.gui.top(), self.gui.menu.kind) {
             (Some(Screen::Inventory), MenuKind::Chest(p, _)) => Some(p),
             _ => None,
@@ -1159,14 +1243,38 @@ impl LiveApp {
                 s.prev_pos.lerp(p, alpha)
             };
             let eye = interp + (s.sim.player.eye() - p) + crate::actors::mounted_eye_offset(&s.sim);
+            let cfg = &self.launcher.config;
+            s.sim.placement_mode = match cfg.placement_mode {
+                1 => PlacementMode::Auto,
+                2 => PlacementMode::Horizontal,
+                3 => PlacementMode::Vertical,
+                _ => PlacementMode::Default,
+            };
+            s.sim.easy_bridge = cfg.easy_bridge;
+            s.sim.item_clumping = cfg.item_clumping;
+            if (s.sim.player.flight_smoothness - cfg.flight_smoothness).abs() > 1e-4 {
+                s.commands
+                    .push(InputCommand::SetFlightSmoothness(cfg.flight_smoothness));
+            }
+            if s.sim.player.sleeping && self.gui.in_game() {
+                self.gui.push(Screen::Sleep);
+            } else if !s.sim.player.sleeping && self.gui.top() == Some(&Screen::Sleep) {
+                self.gui.pop();
+            }
             renderer.set_season(s.sim.seasons);
-            renderer.sync_world(&mut s.sim.world, eye)?;
             let view = app::View {
                 eye,
                 yaw: s.yaw,
                 pitch: s.pitch,
             };
-            let view = crate::camera::camera_view(&s.sim.world, view, s.fx.camera);
+            let view = if photo {
+                let mut p = app::photo_view(&s.sim, &self.gui.photo);
+                p.eye = eye + (p.eye - s.sim.player.eye());
+                p
+            } else {
+                crate::camera::camera_view(&s.sim.world, view, s.fx.camera)
+            };
+            renderer.sync_world(&mut s.sim.world, view.eye)?;
             show_hand &= !s.fx.camera.is_third_person();
             input = app::frame_input(
                 &s.sim,
@@ -1176,7 +1284,6 @@ impl LiveApp {
                 |id| renderer.item_icon_layer(id),
                 show_hand,
             );
-            input.gamma = self.launcher.config.brightness;
             if hud_visible {
                 s.fx.step_vignette(effects::player_brightness(&s.sim, alpha as f32));
             }
@@ -1190,6 +1297,21 @@ impl LiveApp {
                 },
             );
             e.tile_entities = tiles::render(&s.sim, alpha as f32, open_chest);
+            let cfg = &self.launcher.config;
+            app::apply_display_settings(&mut e, cfg.brightness, cfg.gamma, cfg.colorblind);
+            if zoom {
+                e.hand_fov_scale = ZOOM_FOV_SCALE;
+            }
+            e.easy_bridge_outline = cfg
+                .easy_bridge_outline
+                .then(|| s.sim.easy_bridge_target().map(|(p, _)| p))
+                .flatten();
+            if photo {
+                e.photo_ortho = Some(self.gui.photo.ortho());
+                if self.gui.photo.show_player {
+                    e.third_person_player = e.preview_player.clone();
+                }
+            }
             extra = Some(e);
         }
         let debug = {
@@ -1219,7 +1341,7 @@ impl LiveApp {
             }
         };
         let renderer = self.renderer.as_ref().unwrap();
-        let icon = |id| renderer.item_icon_layer(id);
+        let icon = |id, meta| renderer.item_stack_icon_layer(id, meta);
         let measure = |t: &str| renderer.measure_text(t, 1.0);
         let mut config = self.launcher.config.clone();
         let shift =
@@ -1355,6 +1477,15 @@ fn menu_for(sim: &bta_world::Sim, sc: bta_world::sim::Screen) -> MenuKind {
         S::Workbench(p) => MenuKind::Workbench(p),
         S::Chest(p) | S::Furnace(p) if tiles::open_machine(sim, p).is_some() => {
             MenuKind::Machine(p, tiles::open_machine(sim, p).unwrap())
+        }
+        S::Chest(p)
+            if let Some(t) = sim
+                .world
+                .container(p)
+                .as_ref()
+                .and_then(crate::gui::menu::TileUi::of_container) =>
+        {
+            MenuKind::Tile(p, t)
         }
         S::Chest(p) => MenuKind::Chest(p, double_chest(sim, p)),
         S::Furnace(p) => MenuKind::Furnace(p),
@@ -1538,13 +1669,23 @@ impl ApplicationHandler for LiveApp {
                     MouseScrollDelta::PixelDelta(p) => (p.y / 40.0) as f32,
                 };
                 self.input.scroll += y;
+                let ctrl = self.held("fly");
                 if self.gui.in_game()
                     && y != 0.0
-                    && let Some(s) = &self.session
+                    && let Some(s) = &mut self.session
                 {
-                    let cur = s.hotbar.unwrap_or(s.sim.inventory.selected) as i32;
-                    let next = (cur - y.signum() as i32).rem_euclid(9) as u8;
-                    self.select_hotbar(next);
+                    if ctrl && s.sim.player.creative {
+                        // Ctrl + wheel: flight speed in 0.05 steps (0..5).
+                        let v = (s.sim.player.flight_speed + 0.05 * y.signum()).clamp(0.0, 5.0);
+                        s.commands.push(InputCommand::SetFlightSpeed(v));
+                        if let Some((_, wheeled)) = &mut s.fly_press {
+                            *wheeled = true;
+                        }
+                    } else {
+                        let cur = s.hotbar.unwrap_or(s.sim.inventory.selected) as i32;
+                        let next = (cur - y.signum() as i32).rem_euclid(9) as u8;
+                        self.select_hotbar(next);
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -1582,6 +1723,30 @@ impl ApplicationHandler for LiveApp {
     }
 }
 
+/// `KEY_FLY` released: a short tap toggles flight unless the wheel was used to
+/// change the flight speed during the hold.
+fn is_fly_tap(held: Duration, wheeled: bool) -> bool {
+    !wheeled && held < FLY_TAP
+}
+
+/// `KEY_HOTBAR_SWITCH` (Tab): the next hotbar row, Shift+Tab the previous one.
+fn hotbar_switch(shift: bool) -> InputCommand {
+    InputCommand::CycleHotbarRow { reverse: shift }
+}
+
+/// Hand a folder or URL to the desktop (`xdg-open`), detached.
+fn open_external(target: &std::ffi::OsStr) {
+    if let Err(e) = std::process::Command::new("xdg-open")
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        tracing::warn!("xdg-open {}: {e}", target.to_string_lossy());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1589,6 +1754,42 @@ mod tests {
     #[test]
     fn screenshots_go_to_data_dir() {
         assert!(screenshot_dir().ends_with("bta-rust/screenshots"));
+    }
+
+    #[test]
+    fn ctrl_tap_under_400ms_toggles_flight() {
+        assert!(is_fly_tap(Duration::from_millis(120), false));
+        assert!(is_fly_tap(Duration::from_millis(399), false));
+        assert!(!is_fly_tap(Duration::from_millis(400), false));
+        assert!(!is_fly_tap(Duration::from_millis(900), false));
+        // Ctrl + wheel adjusted the flight speed: no toggle on release.
+        assert!(!is_fly_tap(Duration::from_millis(100), true));
+    }
+
+    #[test]
+    fn tab_cycles_hotbar_rows_like_java() {
+        let mut sim = bta_world::Sim::new(bta_world::World::new(1, WorldType::Empty)).unwrap();
+        sim.inventory.slots = [None; 36];
+        sim.inventory.slots[9] = Some(bta_world::ItemStack::new(1, 1));
+        let run = |sim: &mut bta_world::Sim, cmd| {
+            sim.step(InputFrame {
+                commands: vec![cmd],
+                ..Default::default()
+            })
+            .unwrap();
+        };
+        let row =
+            |sim: &bta_world::Sim| crate::gui::hotbar_selector_index(sim.inventory.hotbar_offset);
+        assert_eq!(row(&sim), 3);
+        for (shift, offset) in [(false, 9), (false, 18), (true, 9), (true, 0), (true, 27)] {
+            run(&mut sim, hotbar_switch(shift));
+            assert_eq!(sim.inventory.hotbar_offset, offset);
+        }
+        run(&mut sim, hotbar_switch(true));
+        run(&mut sim, hotbar_switch(true));
+        assert_eq!(sim.inventory.hotbar_offset, 9);
+        assert_eq!(sim.inventory.hotbar()[0].map(|s| s.id), Some(1));
+        assert_eq!(row(&sim), 0);
     }
 
     #[test]
