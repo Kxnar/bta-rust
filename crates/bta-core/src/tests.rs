@@ -226,3 +226,25 @@ fn region_allocation_and_compression() {
     }
     fs::remove_dir_all(tmp).unwrap();
 }
+
+#[test]
+fn chunk_bounds_and_pending_ticks() {
+    let mut c = ChunkData::default();
+    assert_eq!(c.get_block(0, 300, 0), 0);
+    let ticks = T::List {
+        elem_tag: 10,
+        items: vec![T::compound([
+            ("x", T::Int(1)),
+            ("y", T::Int(7)),
+            ("z", T::Int(2)),
+            ("t", T::Int(5)),
+        ])],
+    };
+    c.raw_extra_level_tags
+        .insert("TicksList".into(), ticks.clone());
+    let nbt = c.to_nbt();
+    assert_eq!(nbt.get("Level").unwrap().get("TicksList"), Some(&ticks));
+    let decoded = ChunkData::from_nbt(&nbt).unwrap();
+    assert_eq!(decoded.raw_extra_level_tags.get("TicksList"), Some(&ticks));
+    assert_eq!(decoded.to_nbt(), nbt);
+}

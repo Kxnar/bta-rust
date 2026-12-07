@@ -70,10 +70,13 @@ pub fn populate(c: &mut ChunkData, seed: i64, height: usize) {
         let x = 2 + r.next_int_bounded(12) as usize;
         let z = 2 + r.next_int_bounded(12) as usize;
         let y = c.height_at(x, z) as usize;
-        if y == 0 || y + 10 >= 256 || c.get_block(x, y - 1, z) != GRASS {
+        if y == 0 || y >= 246 || c.get_block(x, y - 1, z) != GRASS {
             continue;
         }
-        let biome = c.sections[0].as_ref().unwrap().get_biome(x, 0, z);
+        let Some(biomes) = &c.sections[0] else {
+            continue;
+        };
+        let biome = biomes.get_biome(x, 0, z);
         let forest = matches!(
             biome,
             FOREST
@@ -132,7 +135,10 @@ pub fn populate(c: &mut ChunkData, seed: i64, height: usize) {
     }
     for x in 0..16 {
         for z in 0..16 {
-            let biome = c.sections[0].as_ref().unwrap().get_biome(x, 0, z);
+            let Some(biomes) = &c.sections[0] else {
+                continue;
+            };
+            let biome = biomes.get_biome(x, 0, z);
             if !matches!(biome, TAIGA | TUNDRA | GLACIER) {
                 continue;
             }

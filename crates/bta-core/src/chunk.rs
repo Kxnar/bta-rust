@@ -201,8 +201,9 @@ impl ChunkData {
             .find_map(|(k, &v)| (id == v).then_some(k.as_str()))
     }
     pub fn get_block(&self, x: usize, y: usize, z: usize) -> u16 {
-        self.sections[y >> 4]
-            .as_ref()
+        self.sections
+            .get(y >> 4)
+            .and_then(Option::as_ref)
             .map_or(0, |s| s.get_block(x, y & 15, z))
     }
     pub fn from_nbt(root: &Tag) -> io::Result<Self> {
@@ -261,6 +262,10 @@ impl ChunkData {
             _ => return Err(invalid("unsupported chunk version")),
         }
         for (k, v) in t.as_compound().unwrap() {
+            if k == "TicksList" && matches!(v, Tag::List { elem_tag: 1, items } if items.is_empty())
+            {
+                continue;
+            }
             if !matches!(
                 k.as_str(),
                 "Version"
@@ -281,7 +286,6 @@ impl ChunkData {
                     | "SkyLight"
                     | "BlockLight"
                     | "BiomeMap"
-                    | "TicksList"
             ) {
                 chunk.raw_extra_level_tags.insert(k.clone(), v.clone());
             }
@@ -343,6 +347,7 @@ impl ChunkData {
     }
     pub fn to_nbt(&self) -> Tag {
         let mut c = self.raw_extra_level_tags.clone();
+        c.entry("TicksList".into()).or_insert_with(|| list(vec![]));
         let biomes = self
             .biome_registry
             .iter()
@@ -363,7 +368,6 @@ impl ChunkData {
             ("HumidityMap", Tag::DoubleArray(self.humidity_map.to_vec())),
             ("Entities", list(self.entities.clone())),
             ("TileEntities", list(self.tile_entities.clone())),
-            ("TicksList", list(vec![])),
             (
                 "Sections",
                 list(self.sections.iter().flatten().map(|s| s.encode()).collect()),

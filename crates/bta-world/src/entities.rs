@@ -221,7 +221,9 @@ impl Entities {
         self.spawn(
             kind,
             pos,
-            save_state::vector(t, "Motion").unwrap_or_default(),
+            save_state::vector(t, "Motion")
+                .unwrap_or_default()
+                .clamp(DVec3::splat(-10.), DVec3::splat(10.)),
         );
         let e = self.list.last_mut().unwrap();
         e.age = t.get_short("Age").unwrap_or_default().max(0) as u32;
@@ -234,13 +236,13 @@ impl Entities {
     pub(crate) fn records(&self) -> BTreeMap<ChunkPos, Vec<Tag>> {
         let mut map = BTreeMap::<_, Vec<_>>::new();
         for e in &self.list {
-            let p = e.state.position;
-            let chunk = ChunkPos {
-                x: p.x.floor() as i32 >> 4,
-                z: p.z.floor() as i32 >> 4,
-            };
+            let chunk = crate::sim::column(e.state.position);
             map.entry(chunk).or_default().push(e.save());
         }
         map
+    }
+    pub(crate) fn retain_chunks(&mut self, mut keep: impl FnMut(ChunkPos) -> bool) {
+        self.list
+            .retain(|e| keep(crate::sim::column(e.state.position)));
     }
 }

@@ -1,5 +1,6 @@
 use crate::ids::*;
 use bta_core::registry::RegistryBundle;
+use std::sync::Arc;
 const CORE: &[(u16, f32)] = &[
     (STONE, 1.5),
     (BASALT, 1.5),
@@ -99,7 +100,7 @@ const CUBE: Properties = Properties {
 };
 #[derive(Clone, Debug)]
 pub struct BlockTable {
-    entries: Vec<Properties>,
+    entries: Arc<[Properties]>,
     pub palette: Vec<u16>,
 }
 impl Default for BlockTable {
@@ -219,10 +220,21 @@ impl BlockTable {
             .collect();
         palette.sort_unstable();
         palette.dedup();
-        Self { entries, palette }
+        Self {
+            entries: entries.into(),
+            palette,
+        }
     }
     fn props(&self, id: u16) -> &Properties {
         self.entries.get(id as usize).unwrap_or(&CUBE)
+    }
+    pub(crate) fn lighting_matches(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.entries, &other.entries)
+            || (0..self.entries.len().max(other.entries.len())).all(|id| {
+                let a = self.props(id as u16);
+                let b = other.props(id as u16);
+                (a.absorption, a.emission) == (b.absorption, b.emission)
+            })
     }
     pub fn is_solid(&self, id: u16) -> bool {
         self.props(id).solid

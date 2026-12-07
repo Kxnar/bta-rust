@@ -45,10 +45,33 @@ pub fn bounds_at(world: &World, p: BlockPos, id: u16, meta: u8) -> Aabb {
     .offset(p.x as f64, p.y as f64, p.z as f64)
 }
 pub fn obstacles(world: &World, b: Aabb) -> Vec<Aabb> {
+    bounded_obstacles(world, b).unwrap_or_default()
+}
+
+fn bounded_obstacles(world: &World, b: Aabb) -> Option<Vec<Aabb>> {
+    const MAX_SWEEP_CELLS: u64 = 32_768;
+    let min = [b.min_x, b.min_y, b.min_z];
+    let max = [b.max_x, b.max_y, b.max_z];
+    if !min.into_iter().chain(max).all(f64::is_finite) {
+        return None;
+    }
+    let [x0, y0, z0] = min.map(|v| v.floor() as i32);
+    let [x1, y1, z1] = max.map(|v| v.floor() as i32);
+    let (y0, y1) = (y0.max(0), y1.min(255));
+    let span = |lo, hi| (i64::from(hi) - i64::from(lo) + 1).max(0) as u64;
+    let volume = span(x0, x1)
+        .saturating_mul(span(y0, y1))
+        .saturating_mul(span(z0, z1));
+    if volume == 0 {
+        return Some(Vec::new());
+    }
+    if volume > MAX_SWEEP_CELLS {
+        return None;
+    }
     let mut out = Vec::new();
-    for y in (b.min_y.floor() as i32).max(0)..=(b.max_y.floor() as i32).min(255) {
-        for x in b.min_x.floor() as i32..=b.max_x.floor() as i32 {
-            for z in b.min_z.floor() as i32..=b.max_z.floor() as i32 {
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            for z in z0..=z1 {
                 let p = BlockPos { x, y, z };
                 let id = world.block(p);
                 if world.blocks.is_collidable(id) {
@@ -60,7 +83,7 @@ pub fn obstacles(world: &World, b: Aabb) -> Vec<Aabb> {
             }
         }
     }
-    out
+    Some(out)
 }
 pub struct Motion {
     pub delta: DVec3,
@@ -68,7 +91,12 @@ pub struct Motion {
 }
 pub fn move_body(world: &World, body: Aabb, velocity: DVec3, grounded: bool, step: f64) -> Motion {
     let sweep = body.expand(velocity.x, velocity.y, velocity.z);
-    let hits = obstacles(world, sweep);
+    let Some(hits) = bounded_obstacles(world, sweep).filter(|_| velocity.is_finite()) else {
+        return Motion {
+            delta: DVec3::ZERO,
+            grounded,
+        };
+    };
     let clip = |b: Aabb, v: DVec3, obs: &[Aabb]| {
         let (x, y, z) = b.clip_movement(obs, v.x, v.y, v.z);
         DVec3::new(x, y, z)
@@ -77,16 +105,18 @@ pub fn move_body(world: &World, body: Aabb, velocity: DVec3, grounded: bool, ste
     let mut floor = velocity.y < 0. && delta.y != velocity.y;
     if step > 0. && (grounded || floor) && (delta.x != velocity.x || delta.z != velocity.z) {
         let lifted = velocity.with_y(step);
-        let above = obstacles(world, body.expand(lifted.x, step, lifted.z));
-        let mut next = clip(body, lifted, &above);
-        let moved = body.offset(next.x, next.y, next.z);
-        let down = velocity.y - next.y;
-        let support = obstacles(world, moved.expand(0., down, 0.));
-        let descend = clip(moved, DVec3::Y * down, &support).y;
-        next.y += descend;
-        if next.x * next.x + next.z * next.z > delta.x * delta.x + delta.z * delta.z {
-            delta = next;
-            floor = descend != down;
+        if let Some(above) = bounded_obstacles(world, body.expand(lifted.x, step, lifted.z)) {
+            let mut next = clip(body, lifted, &above);
+            let moved = body.offset(next.x, next.y, next.z);
+            let down = velocity.y - next.y;
+            if let Some(support) = bounded_obstacles(world, moved.expand(0., down, 0.)) {
+                let descend = clip(moved, DVec3::Y * down, &support).y;
+                next.y += descend;
+                if next.x * next.x + next.z * next.z > delta.x * delta.x + delta.z * delta.z {
+                    delta = next;
+                    floor = descend != down;
+                }
+            }
         }
     }
     Motion {

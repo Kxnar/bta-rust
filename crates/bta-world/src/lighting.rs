@@ -78,6 +78,7 @@ pub fn recalc_chunk_lighting(c: &mut ChunkData, table: &BlockTable) {
             }
         }
     }
+    let mut spread = [false; 16];
     while let Some(i) = queue.pop_front() {
         let sky = light[i] >> 4;
         let block = light[i] & 15;
@@ -98,12 +99,17 @@ pub fn recalc_chunk_lighting(c: &mut ChunkData, table: &BlockTable) {
             let b = (old & 15).max(block.saturating_sub(opacity[j]));
             let v = s << 4 | b;
             if old != v {
+                spread[j / 4096] = true;
                 light[j] = v;
                 queue.push_back(j);
             }
         }
     }
     for (i, section) in c.sections.iter_mut().enumerate() {
+        if section.is_none() && !spread[i] && table.light_emission(0) == 0 {
+            // With no spread this section still contains only implicit direct sky.
+            continue;
+        }
         let s = section.get_or_insert_with(|| Box::new(ChunkSection::new(i as u8)));
         for (j, pair) in light[i * 4096..(i + 1) * 4096]
             .as_chunks::<2>()
@@ -123,8 +129,18 @@ pub fn update_light_at(world: &mut World, pos: BlockPos) {
     if !world.contains(pos) {
         return;
     }
-    world.refresh_column(pos);
-    relax(world, (0..256).map(|y| BlockPos { y, ..pos }));
+    let seeds = world.refresh_column(pos);
+    relax(world, seeds);
+}
+pub(crate) fn neighbors(pos: BlockPos) -> impl Iterator<Item = BlockPos> {
+    Direction::ALL.into_iter().filter_map(move |dir| {
+        let (dx, dy, dz) = dir.normal();
+        Some(BlockPos {
+            x: pos.x.checked_add(dx)?,
+            y: pos.y + dy,
+            z: pos.z.checked_add(dz)?,
+        })
+    })
 }
 pub(crate) fn relax(world: &mut World, seeds: impl IntoIterator<Item = BlockPos>) {
     let mut queued = rustc_hash::FxHashSet::default();
@@ -139,20 +155,14 @@ pub(crate) fn relax(world: &mut World, seeds: impl IntoIterator<Item = BlockPos>
         let mut sky = world.direct_sky(pos);
         let mut block = world.blocks.light_emission(id);
         if cost < 15 {
-            for dir in Direction::ALL {
-                let n = pos.offset(dir);
+            for n in neighbors(pos) {
                 let light = world.packed_light(n);
                 sky = sky.max((light >> 4).saturating_sub(cost));
                 block = block.max((light & 15).saturating_sub(cost));
             }
         }
         if world.write_light(pos, sky, block) {
-            queue.extend(
-                Direction::ALL
-                    .map(|dir| pos.offset(dir))
-                    .into_iter()
-                    .filter(|p| queued.insert(*p)),
-            );
+            queue.extend(neighbors(pos).filter(|p| queued.insert(*p)));
         }
     }
 }

@@ -127,3 +127,47 @@ fn prism_saves() -> Result<()> {
     assert_eq!(LevelData::from_world_dir(&tmp.0)?, level);
     Ok(())
 }
+
+#[test]
+fn corrupt_region_slot_recovery() -> Result<()> {
+    let tmp = common::TempDir::new();
+    let path = tmp.0.join("r.0.0.mcr");
+    let good = ChunkData {
+        x_pos: 1,
+        ..Default::default()
+    }
+    .to_nbt();
+    let bad = ChunkData::default().to_nbt();
+    for corrupt in ["alias", "past EOF", "overstated count"] {
+        fs::File::create(&path)?;
+        let mut region = RegionFile::open_or_create(&path)?;
+        region.write_chunks_batch([(0, 0, "", &bad), (1, 0, "", &good)])?;
+        drop(region);
+
+        let mut bytes = fs::read(&path)?;
+        let location = match corrupt {
+            "alias" => u32::from_be_bytes(bytes[4..8].try_into().unwrap()),
+            "past EOF" => ((bytes.len() / 4096) as u32) << 8 | 1,
+            _ => u32::from_be_bytes(bytes[..4].try_into().unwrap()) + 1,
+        };
+        bytes[..4].copy_from_slice(&location.to_be_bytes());
+        fs::write(&path, bytes)?;
+
+        let mut region = RegionFile::open_readonly(&path)?;
+        assert_eq!(region.read_chunk_nbt(1, 0)?.1, good, "{corrupt}");
+        assert_eq!(
+            region.read_chunk_nbt(0, 0).unwrap_err().kind(),
+            io::ErrorKind::NotFound,
+            "{corrupt}"
+        );
+        drop(region);
+
+        let mut region = RegionFile::open_or_create(&path)?;
+        region.write_chunk_nbt(0, 0, "", &bad)?;
+        drop(region);
+        let mut region = RegionFile::open_readonly(&path)?;
+        assert_eq!(region.read_chunk_nbt(0, 0)?.1, bad);
+        assert_eq!(region.read_chunk_nbt(1, 0)?.1, good);
+    }
+    Ok(())
+}
