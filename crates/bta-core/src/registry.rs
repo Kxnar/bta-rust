@@ -1,0 +1,217 @@
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+pub const PREPARED_SCHEMA_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreparedManifest {
+    pub schema_version: u32,
+    pub bta_version: String,
+    pub jar_sha256: String,
+    pub jar_path: String,
+    pub resources_dir: Option<String>,
+    pub block_count: usize,
+    pub item_count: usize,
+    pub biome_count: usize,
+    pub recipe_count: usize,
+    pub texture_count: usize,
+    pub model_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct RegistryBundle {
+    pub blocks: Vec<BlockDef>,
+    pub items: Vec<ItemDef>,
+    pub biomes: Vec<BiomeDef>,
+    pub recipes: Vec<RecipeDef>,
+    pub item_groups: BTreeMap<String, Vec<ItemStackSpec>>,
+    pub block_models: Vec<BlockModelBinding>,
+    pub item_models: Vec<ItemModelBinding>,
+    pub world_types: Vec<WorldTypeDef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockDef {
+    pub id: u16,
+    pub namespace_id: String,
+    pub translation_key: String,
+    pub hardness: f32,
+    pub blast_resistance: f32,
+    pub light_block: u8,
+    pub light_emission: u8,
+    pub material: String,
+    pub material_color: u32,
+    pub is_solid_render: bool,
+    pub is_cube_shaped: bool,
+    pub is_collidable: bool,
+    pub is_translucent: bool,
+    pub is_liquid: bool,
+    pub is_replaceable: bool,
+    pub friction: f32,
+    pub render_layer: u8,
+    /// Default AABB `[min_x, min_y, min_z, max_x, max_y, max_z]`.
+    pub bounds: [f32; 6],
+    /// Primary particle/fallback texture namespace ID, e.g. `"minecraft:block/stone"`.
+    pub particle_texture: Option<String>,
+    /// Optional colorizer hint: `"none"`, `"grass"`, `"foliage"`, `"pine"`, `"birch"`, `"water"`, `"redstone"`.
+    pub tint_source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemDef {
+    pub id: u16,
+    pub namespace_id: String,
+    pub translation_key: String,
+    pub max_stack_size: u16,
+    pub max_damage: u16,
+    pub has_subtypes: bool,
+    pub is_block_item: bool,
+    pub block_id: Option<u16>,
+    pub icon_texture: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BiomeDef {
+    pub numeric_id: i32,
+    pub registry_key: String,
+    pub translation_key: String,
+    pub color: u32,
+    pub sky_color: u32,
+    pub default_temperature: f64,
+    pub default_humidity: f64,
+    pub default_variety: f64,
+    pub top_block: u16,
+    pub filler_block: u16,
+    pub has_rain: bool,
+    pub has_snow: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemStackSpec {
+    pub id: String,
+    #[serde(default = "default_one")]
+    pub amount: u16,
+    #[serde(default)]
+    pub meta: i16,
+}
+
+fn default_one() -> u16 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecipeDef {
+    pub name: String,
+    pub recipe_type: String,
+    /// Shaped pattern rows (if shaped crafting).
+    #[serde(default)]
+    pub pattern: Vec<String>,
+    /// Symbol -> stack or item group name (prefixed with `"#"` for group).
+    #[serde(default)]
+    pub symbols: BTreeMap<String, RecipeIngredient>,
+    /// Shapeless or single-input ingredients (furnace, blast furnace, trommel, shapeless).
+    #[serde(default)]
+    pub inputs: Vec<RecipeIngredient>,
+    /// Primary output stack (if single output).
+    pub output: Option<ItemStackSpec>,
+    /// Weighted/ranged outputs (for trommel etc.).
+    #[serde(default)]
+    pub weighted_outputs: Vec<WeightedOutputSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecipeIngredient {
+    pub stack: Option<ItemStackSpec>,
+    pub group: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WeightedOutputSpec {
+    pub stack: ItemStackSpec,
+    pub weight: f64,
+    pub min_yield: u16,
+    pub max_yield: u16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockModelBinding {
+    pub block_id: u16,
+    pub model_class: String,
+    pub render_layer: u8,
+    /// Per-face fallback textures `[bottom(-Y), top(+Y), north(-Z), south(+Z), west(-X), east(+X)]`.
+    pub side_textures: [Option<String>; 6],
+    /// Dragonfly JSON model path if backed by a Mojang/Dragonfly JSON model (e.g. `"minecraft:block/stone"`).
+    pub json_model: Option<String>,
+    /// Optional metadata-specific JSON models or texture overrides.
+    #[serde(default)]
+    pub meta_variants: BTreeMap<u8, BlockVariantVisual>,
+    /// Geometry archetype hint for procedural BTA models when JSON is absent:
+    /// `"cube"`, `"cross"`, `"fluid"`, `"stairs"`, `"slab"`, `"torch"`, `"fence"`, `"door"`, `"trapdoor"`, `"rail"`, `"fire"`, `"wire"`, `"layer"`, `"custom"`.
+    pub archetype: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BlockVariantVisual {
+    pub json_model: Option<String>,
+    pub side_textures: [Option<String>; 6],
+    pub rot_x: i16,
+    pub rot_y: i16,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemModelBinding {
+    pub item_id: u16,
+    pub icon_texture: Option<String>,
+    pub is_block_model: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorldTypeDef {
+    pub key: String,
+    pub translation_key: String,
+    pub min_y: i32,
+    pub max_y: i32,
+    pub ocean_y: i32,
+    pub default_season: Option<String>,
+}
+
+/// Resolved Dragonfly / Mojang-style JSON block model.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ResolvedBlockModel {
+    pub ambient_occlusion: bool,
+    pub render_layer: u8,
+    pub particle: Option<String>,
+    pub elements: Vec<ResolvedModelElement>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedModelElement {
+    /// `[x, y, z]` in 0..=16 block-space units.
+    pub from: [f32; 3],
+    pub to: [f32; 3],
+    pub shade: bool,
+    pub rotation: Option<ModelElementRotation>,
+    /// Faces indexed by `[down(-Y), up(+Y), north(-Z), south(+Z), west(-X), east(+X)]`.
+    pub faces: [Option<ResolvedModelFace>; 6],
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ModelElementRotation {
+    pub origin: [f32; 3],
+    /// 0 = X, 1 = Y, 2 = Z.
+    pub axis: u8,
+    pub angle: f32,
+    pub rescale: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolvedModelFace {
+    pub texture: String,
+    /// `[u1, v1, u2, v2]` in 0..=16 texture-space units.
+    pub uv: [f32; 4],
+    /// Optional cull face index `0..6` (`down, up, north, south, west, east`).
+    pub cull_face: Option<u8>,
+    /// UV rotation in degrees (0, 90, 180, 270).
+    pub rotation: u16,
+    pub tint_index: i32,
+}

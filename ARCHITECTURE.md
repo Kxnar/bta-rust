@@ -28,6 +28,9 @@ No Mojang or BTA proprietary assets, JARs, textures, sounds, decompiled code, or
 6. **GPU chunk arena + bounded ring staging + Vulkan Multi-Draw Indexed Indirect (`multi_draw_indexed_indirect_count`) + compute frustum culling**.
 7. **Dynamic 16x16 BTA lightmap** matching `LightmapHelper` colorized/gray formulas and BTA seasonal tinting (`SeasonManagerCycle`).
 
-## Differential Parity Verification
+## Differential Parity & Headless Visual/Replay Verification
 
-`tools/parity/` runs Java `BtaOracle` classes compiled directly against the user's pinned `bta-client-v8.0.1-client.jar` alongside `bta-rust probe` to verify NBT/McRegion saves, Java RNG/noise, chunk generation, lighting, and registries differentially.
+- `tools/parity/` runs Java `BtaOracle` classes compiled directly against the user's pinned `bta-client-v8.0.1-client.jar` alongside `bta-rust probe` to verify NBT/McRegion saves, Java RNG/noise, chunk generation, lighting, and registries differentially.
+- **Headless Vulkan screenshot pipeline (`bta-render`)**: Render pipeline is completely decoupled from `winit` swapchains (`RenderTarget::Surface` vs `RenderTarget::OffscreenTexture`) so it renders identically on the real Vulkan GPU (AMD RADV) to an offscreen texture, reads back PNG screenshots (`--headless --screenshot`), and reports frame-time percentiles without Wayland window focus-stealing.
+- **Deterministic scripted input/replay harness (`bta-game` / `bta-world`)**: All input flows through an abstract `InputEvent`/`InputCommand` queue decoupled from `winit`, drivable via JSON scenarios (`--scenario`) with tick stepping, movement, look, break/place, inventory/crafting, state assertions, checkpoint screenshots, and frame-time stats.
+
