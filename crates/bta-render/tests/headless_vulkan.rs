@@ -563,7 +563,8 @@ fn capture_parity(
             let y = surface(x, z)?;
             ([-2, 2]
                 .iter()
-                .all(|v| surface(x + v, z).is_some_and(|h| (h - y).abs() <= 1)))
+                .all(|v| surface(x + v, z).is_some_and(|h| (h - y).abs() <= 1))
+                && (1..=6).all(|dz| world.height(x, z + dz).is_some_and(|h| h <= y + 1)))
             .then_some((dx * dx + dz * dz, x, y, z))
         })
         .min()
