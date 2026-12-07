@@ -213,6 +213,8 @@ pub fn play_options(
         colorized_lightmap: config.colorized_lightmap,
         master_volume: config.master_volume,
         mouse_sensitivity: config.mouse_sensitivity,
+        hud: false,
+        screenshot_dir: None,
     }
 }
 

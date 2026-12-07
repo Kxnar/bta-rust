@@ -5,7 +5,9 @@ use crate::{
     bench::{self, SimBenchOptions},
     config::{GameConfig, RENDER_DISTANCE_RANGE, WorldManager},
     desktop::DesktopInstall,
+    headless,
     launcher::{self, Launcher, LauncherPaths},
+    live,
     probe::{self, ProbeCommand},
     scenario::{self, Scenario, ScenarioWorld},
 };
@@ -13,7 +15,7 @@ use anyhow::{Context, Result, bail, ensure};
 use bta_prepare::PrepareOptions;
 use bta_world::WorldType;
 use clap::{Args, Parser, Subcommand, ValueEnum};
-use std::{path::PathBuf, process::ExitCode};
+use std::{path::PathBuf, process::ExitCode, sync::Arc};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -119,10 +121,17 @@ pub struct PlayArgs {
     /// Write a PNG of the final frame (requires the renderer).
     #[arg(long)]
     pub screenshot: Option<PathBuf>,
+    /// Render scenario screenshot checkpoints into this directory (implies rendering).
+    #[arg(long)]
+    pub screenshot_dir: Option<PathBuf>,
+    /// Draw the HUD and F3 overlay into headless screenshots.
+    #[arg(long)]
+    pub hud: bool,
     /// Frames (render) or ticks (simulation-only) to run before exiting.
     #[arg(long)]
     pub frames: Option<u32>,
-    /// JSON scenario to replay. Without --screenshot it runs as a pure simulation.
+    /// JSON scenario to replay. With --headless/--screenshot-dir its screenshot steps
+    /// render on the GPU; otherwise it runs as a pure simulation.
     #[arg(long)]
     pub scenario: Option<PathBuf>,
     /// Write the scenario report as JSON.
@@ -169,6 +178,9 @@ pub struct LauncherArgs {
     /// Print status as JSON.
     #[arg(long)]
     pub json: bool,
+    /// Print the status as text instead of opening the graphical launcher.
+    #[arg(long)]
+    pub status: bool,
 }
 
 #[derive(Debug, Args)]
@@ -262,6 +274,8 @@ fn play(a: PlayArgs) -> Result<ExitCode> {
     opts.camera = a.camera;
     opts.screenshot = a.screenshot.clone();
     opts.frames = a.frames;
+    opts.hud = a.hud;
+    opts.screenshot_dir = a.screenshot_dir.clone();
 
     let load_assets = || -> Result<Option<bta_assets::PreparedAssets>> {
         if a.fallback_registry {
@@ -274,16 +288,20 @@ fn play(a: PlayArgs) -> Result<ExitCode> {
         let mut s = Scenario::load(path)?;
         apply_world_overrides(&mut s, &a, world_path)?;
         scenario::validate(&s)?;
-        if a.screenshot.is_some() {
-            // Screenshot steps need GPU frames, so this goes through the renderer entry
-            // point, which will drive `run_scenario` with a rendering screenshot hook.
+        let rendered = a.headless || a.screenshot_dir.is_some() || a.screenshot.is_some();
+        let report = if rendered {
+            // Screenshot steps render the player's view (with HUD) on the GPU.
             let assets = load_assets()?.context("rendered scenarios need prepared assets")?;
-            let world = app::open_world(&opts, Some(&assets))?;
-            app::run(&opts, &assets, world)?;
-            return Ok(ExitCode::SUCCESS);
-        }
-        let assets = load_assets()?;
-        let report = scenario::run_scenario(&s, assets.as_ref(), &mut scenario::no_renderer)?;
+            let dir = a
+                .screenshot_dir
+                .clone()
+                .unwrap_or_else(|| headless::default_screenshot_dir(&s.name));
+            opts.hud = true;
+            headless::run_rendered_scenario(&s, Arc::new(assets), &opts, &dir)?
+        } else {
+            let assets = load_assets()?;
+            scenario::run_scenario(&s, assets.as_ref(), &mut scenario::no_renderer)?
+        };
         println!("{}", scenario::format_report(&report));
         if let Some(out) = &a.report {
             write_json(out, &report)?;
@@ -295,7 +313,18 @@ fn play(a: PlayArgs) -> Result<ExitCode> {
         });
     }
 
-    if opts.headless && opts.screenshot.is_none() {
+    if opts.headless {
+        let assets = load_assets()?;
+        if let Some(assets) = assets {
+            // Real offscreen Vulkan frames; an existing save is copied, never modified.
+            let world = app::open_world_isolated(&opts, Some(&assets))?;
+            app::run(&opts, Arc::new(assets), world)?;
+            return Ok(ExitCode::SUCCESS);
+        }
+        ensure!(
+            opts.screenshot.is_none(),
+            "--screenshot needs prepared assets; run `bta-rust prepare` first"
+        );
         // Simulation-only headless session: tick the world and report its state.
         let ticks = opts.frames.unwrap_or(200);
         let mut s = Scenario {
@@ -317,18 +346,36 @@ fn play(a: PlayArgs) -> Result<ExitCode> {
             name: "final".into(),
             path: String::new(),
         });
-        let assets = load_assets()?;
-        let report = scenario::run_scenario(&s, assets.as_ref(), &mut scenario::no_renderer)?;
+        let report = scenario::run_scenario(&s, None, &mut scenario::no_renderer)?;
         println!("{}", scenario::format_report(&report));
         return Ok(ExitCode::SUCCESS);
     }
 
-    let assets = load_assets()?.context(
-        "no prepared BTA 8.0.1 assets; run `bta-rust prepare` (or `bta-rust launcher --prepare`)",
-    )?;
+    let assets = gui_assets()?;
+    if a.world.is_none() && a.seed.is_none() && a.world_type.is_none() && a.camera.is_none() {
+        // No world requested: open the standalone launcher / title screen.
+        live::run_live(live::StartMode::Title, Arc::new(assets))?;
+        return Ok(ExitCode::SUCCESS);
+    }
     let world = app::open_world(&opts, Some(&assets))?;
-    app::run(&opts, &assets, world)?;
+    app::run(&opts, Arc::new(assets), world)?;
     Ok(ExitCode::SUCCESS)
+}
+
+/// Prepared assets for the graphical client, preparing them first if needed (the
+/// GUI itself is drawn with BTA's textures and font).
+fn gui_assets() -> Result<bta_assets::PreparedAssets> {
+    let root = bta_assets::paths::version_root();
+    if let Some(a) = launcher::load_assets_if_prepared(&root)? {
+        return Ok(a);
+    }
+    eprintln!("No prepared BTA 8.0.1 assets yet; preparing them now...");
+    let l = Launcher::open_default()?;
+    let outcome = l.prepare(false).context(
+        "preparing BTA 8.0.1 assets (set a source with `bta-rust launcher --set-source <jar>`)",
+    )?;
+    eprintln!("{}", launcher::format_prepare(&outcome));
+    launcher::load_assets_if_prepared(&root)?.context("assets still missing after prepare")
 }
 
 /// `--world`, `--seed` and `--world-type` override the scenario's world source.
@@ -411,16 +458,21 @@ fn launcher(a: LauncherArgs) -> Result<ExitCode> {
         println!("deleted {name:?}");
         acted = true;
     }
+    if !acted && !a.list_worlds && !a.json && !a.status && live::display_available() {
+        drop(l);
+        live::run_live(live::StartMode::Title, Arc::new(gui_assets()?))?;
+        return Ok(ExitCode::SUCCESS);
+    }
     if a.list_worlds || !acted {
         let status = l.status()?;
         if a.json {
             println!("{}", serde_json::to_string_pretty(&status)?);
         } else {
             print!("{}", launcher::format_status(&status, a.list_worlds));
-            if !a.list_worlds && !app::RENDERER_AVAILABLE {
+            if !a.list_worlds {
                 println!(
-                    "\nThe graphical launcher arrives with bta-render. Replay a scenario with \
-                     `bta-rust play --scenario scenarios/flat_build_and_reopen.json`."
+                    "\nRun `bta-rust launcher` in a graphical session for the launcher window, \
+                     or `bta-rust play --world <name>` to play directly."
                 );
             }
         }
@@ -428,7 +480,7 @@ fn launcher(a: LauncherArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn random_seed() -> i64 {
+pub fn random_seed() -> i64 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()

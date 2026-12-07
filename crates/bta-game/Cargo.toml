@@ -21,6 +21,7 @@ bta-prepare.workspace = true
 bta-render.workspace = true
 bta-world.workspace = true
 clap.workspace = true
+crossbeam-channel.workspace = true
 dirs.workspace = true
 glam.workspace = true
 parking_lot.workspace = true
