@@ -188,11 +188,65 @@ fn branching(c: &mut Area, p: IVec3, t: &Tree, r: &mut JavaRandom) {
 }
 fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32) {
     use Crown::*;
+    if matches!(t.crown, Shrub | Swamp) {
+        for dy in 0..=t.height + 1 {
+            let radius = if matches!(t.crown, Shrub) || dy >= t.height - 1 {
+                2
+            } else {
+                i32::from(dy > 0)
+            };
+            if (-radius..=radius).any(|dx| {
+                (-radius..=radius).any(|dz| {
+                    let block = get(c, p + IVec3::new(dx, dy, dz));
+                    block != AIR && block != t.leaf
+                })
+            }) {
+                return;
+            }
+        }
+    }
+    // BTA constructs an unseeded Random for hanging leaves and algae.
+    // Use an independent position seed so these details replay in native saves.
+    let mut swamp_random = if matches!(t.crown, Swamp) {
+        let world = c.world_pos(p);
+        Some(JavaRandom::new(
+            super::super::chunk_seed(world.x, world.z) ^ i64::from(world.y),
+        ))
+    } else {
+        None
+    };
     let mut sink = 0;
     while matches!(t.crown, Swamp) && get(c, p - IVec3::Y) == FLUID_WATER_STILL && sink < 4 {
         p.y -= 1;
         sink += 1;
     }
+    let pine_shape = if matches!(t.crown, Pine | TallPine) {
+        let tall = matches!(t.crown, TallPine);
+        let bare = if tall {
+            t.height - r.next_int_bounded(2) - 3
+        } else {
+            1 + r.next_int_bounded(2)
+        };
+        let max = if tall {
+            1 + r.next_int_bounded(t.height - bare + 1)
+        } else {
+            2 + r.next_int_bounded(2)
+        };
+        for dy in 0..=t.height + 1 {
+            let radius = if dy < bare { 0 } else { max };
+            if (-radius..=radius).any(|dx| {
+                (-radius..=radius).any(|dz| {
+                    let b = get(c, p + IVec3::new(dx, dy, dz));
+                    b != AIR && b != t.leaf
+                })
+            }) {
+                return;
+            }
+        }
+        Some((bare, max))
+    } else {
+        None
+    };
     let ground = get(c, p - IVec3::Y);
     if !(matches!(
         ground,
@@ -243,6 +297,9 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
             },
         );
     }
+    if matches!(t.crown, Swamp) {
+        set(c, p - IVec3::Y, DIRT);
+    }
     let top = p + IVec3::Y * h;
     let mut trunk = h;
     match t.crown {
@@ -253,16 +310,7 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
         }
         Pine | TallPine => {
             let tall = matches!(t.crown, TallPine);
-            let bare = if tall {
-                h - r.next_int_bounded(2) - 3
-            } else {
-                1 + r.next_int_bounded(2)
-            };
-            let max = if tall {
-                1 + r.next_int_bounded(h - bare + 1)
-            } else {
-                2 + r.next_int_bounded(2)
-            };
+            let (bare, max) = pine_shape.unwrap();
             let mut radius = if tall { 0 } else { r.next_int_bounded(2) };
             let (mut cap, mut reset) = (1, 0);
             for dy in (bare..=h).rev() {
@@ -352,10 +400,18 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
         Round | TallBirch | Shrub | Swamp => {
             let shrub = matches!(t.crown, Shrub);
             let swamp = matches!(t.crown, Swamp);
-            for dy in (if shrub { -1 } else { -3 })..=0 {
-                let radius = 1 + i32::from(swamp) - dy / 2 + i32::from(shrub && dy < 0);
+            for dy in (if shrub { -2 } else { -3 })..=0 {
+                let radius = if shrub {
+                    1 - (dy - 1) / 2
+                } else {
+                    1 + i32::from(swamp) - dy / 2
+                };
                 for dx in -radius..=radius {
                     for dz in -radius..=radius {
+                        if shrub && (c.world_pos(top).x + dx).abs() == radius && dz.abs() == radius
+                        {
+                            r.next_int_bounded(2);
+                        }
                         if dx.abs() == radius
                             && dz.abs() == radius
                             && (shrub || r.next_int_bounded(2) == 0 || dy == 0)
@@ -372,8 +428,11 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
                                 t.leaf
                             },
                         );
-                        if swamp && r.next_int_bounded(5) == 0 {
-                            for i in 1..r.next_int_bounded(5) {
+                        if let Some(local) = swamp_random.as_mut()
+                            && get(c, at) == t.leaf
+                            && local.next_int_bounded(5) == 0
+                        {
+                            for i in 1..local.next_int_bounded(5) {
                                 leaves(c, at - IVec3::Y * i, t.leaf);
                             }
                         }
@@ -384,6 +443,15 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
     }
     for dy in 0..trunk {
         set(c, p + IVec3::Y * dy, t.log);
+    }
+    if let Some(mut local) = swamp_random {
+        for _ in 0..128 {
+            let mut offset = || local.next_int_bounded(8) - local.next_int_bounded(8);
+            let q = p + IVec3::new(offset(), sink - 1, offset());
+            if get(c, q) == FLUID_WATER_STILL && get(c, q + IVec3::Y) == AIR {
+                set(c, q + IVec3::Y, 324);
+            }
+        }
     }
     if matches!(t.crown, TallBirch) {
         for i in 0..1 + r.next_int_bounded(2) {

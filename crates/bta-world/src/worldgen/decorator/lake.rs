@@ -71,7 +71,7 @@ pub(super) fn place(c: &mut Area, r: &mut JavaRandom, fluid: u16, start: IVec3, 
             && (p.y < 4 || r.next_boolean())
             && !matches!(get(c, q), AIR | 270..=273)
         {
-            set(c, q, STONE);
+            set(c, q, if c.world_type.is_nether() { 800 } else { STONE });
         }
     }
 }

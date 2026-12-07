@@ -227,7 +227,29 @@ pub(super) fn populate(c: &mut Area, seed: i64, biome: i8) {
         spire(c, &mut r, p, block, false);
     }
 }
+fn solid_surface(id: u16) -> bool {
+    !matches!(id,AIR|270..=273|630..=634|723|823|825|1030..=1031|1060..=1063)
+}
 pub(super) fn scatter(c: &mut Area, seed: i64, biome: i8) {
+    let mut r = stream(seed, "scatter_ember_ash");
+    for _ in 0..20 {
+        let p = position(&mut r, 100, 248);
+        if r.next_int_bounded(4) == 0 {
+            continue;
+        }
+        for d in 0..96 {
+            let q = p - IVec3::Y * d;
+            if get(c, q) == 741
+                && get(c, q + IVec3::Y) == AIR
+                && matches!(c.biome_at(q), OLD_WORLD | OLD_DESERT)
+                && neighbors(q).all(|n| get(c, n) == 741)
+            {
+                set(c, q, 1065);
+                set(c, q + IVec3::Y, 723);
+                break;
+            }
+        }
+    }
     for (key, enabled, count, block) in [
         ("scatter_bone_pile", true, 8, 1030),
         (
@@ -253,7 +275,7 @@ pub(super) fn scatter(c: &mut Area, seed: i64, biome: i8) {
             let soil = get(c, p);
             if p.y <= 0
                 || !inside(p)
-                || matches!(soil, AIR | 821 | 825 | 826 | 270..=273)
+                || (!solid_surface(soil) || matches!(soil, 821 | 826))
                 || get(c, p + IVec3::Y) != AIR
             {
                 continue;
@@ -282,8 +304,23 @@ pub(super) fn scatter(c: &mut Area, seed: i64, biome: i8) {
             if soil == OBSIDIAN || (soil != 810 && r.next_int_bounded(5) != 0) {
                 continue;
             }
-            if nether_surface(soil) || soil == 810 {
+            if solid_surface(soil) {
                 set(c, q, 1031);
+            }
+        }
+    }
+    for x in 0..16 {
+        for z in 0..16 {
+            for y in (97..256).rev() {
+                let p = IVec3::new(x, y, z);
+                if !matches!(c.biome_at(p), OLD_WORLD | OLD_DESERT) || get(c, p) != AIR {
+                    continue;
+                }
+                let below = get(c, p - IVec3::Y);
+                if !matches!(below,AIR|270..=273|1062..=1063|OBSIDIAN|810|821|825|826|723|FIRE|630..=634|1030..=1031|1060..=1061)
+                {
+                    set(c, p, 723);
+                }
             }
         }
     }

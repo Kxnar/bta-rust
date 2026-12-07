@@ -1,3 +1,4 @@
+mod crystal;
 mod structures;
 use super::super::nether::{
     CRAG, CRYSTAL_FOREST, CRYSTAL_PLAINS, OLD_DESERT, OLD_WORLD, SHELF, SULFUR_POOLS, VOLCANIC,
@@ -108,13 +109,14 @@ fn beta(c: &mut Area, seed: i64) {
         plants::scatter(c, &mut r, 128, &[block], 64);
     }
 }
-pub(super) fn populate(c: &mut Area, seed: i64) {
-    let seed = feature_seed(seed, c.x_pos, c.z_pos);
+pub(super) fn populate(c: &mut Area, world_seed: i64, noise: &Density) {
+    let seed = feature_seed(world_seed, c.x_pos, c.z_pos);
     if c.world_type == crate::WorldType::NetherBeta173 {
         beta(c, seed);
         return;
     }
     let biome = c.biome_at(IVec3::new(0, 127, 0));
+    crystal::populate(c, world_seed, seed, biome, noise);
     let warm = matches!(biome, CRAG | SHELF | VOLCANIC);
     let crystal = matches!(biome, CRYSTAL_FOREST | CRYSTAL_PLAINS);
     for (key, enabled, count, size, block) in [
@@ -224,7 +226,7 @@ pub(super) fn populate(c: &mut Area, seed: i64) {
                 if biome == VOLCANIC && nether_surface(ground) {
                     set(c, q, FIRE);
                     set(c, below, 803);
-                } else if matches!(ground, 1086 | 1098) {
+                } else if matches!(ground, 1085 | 1086 | 1098) {
                     set(c, q, 634);
                 } else if ground == 803 {
                     set(c, q, FIRE);

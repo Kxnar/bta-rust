@@ -231,6 +231,10 @@ impl Overworld {
             for x in 0..16 {
                 let i = x * 16 + z;
                 let biome = biomes[i];
+                let muddy = matches!(
+                    biome,
+                    biomes::SWAMPLAND | biomes::CAATINGA | biomes::CAATINGA_PLAINS
+                );
                 let sandy = sand[i] + r.next_double() * 0.2 > 0.;
                 let stony = gravel[i] + r.next_double() * 0.2 > 3.;
                 let thickness = (soil[i] / 3. + 3. + r.next_double() * 0.25) as i32;
@@ -264,7 +268,7 @@ impl Overworld {
                             top = AIR;
                             fill = STONE;
                         } else if (sea - 4..=sea + 1).contains(&y) {
-                            (top, fill) = if biome == biomes::SWAMPLAND {
+                            (top, fill) = if muddy {
                                 (MUD, MUD)
                             } else if stony {
                                 (AIR, GRAVEL)
@@ -273,7 +277,7 @@ impl Overworld {
                             } else {
                                 defaults
                             };
-                        } else if y <= sea && biome == biomes::SWAMPLAND {
+                        } else if y <= sea && muddy {
                             top = MUD;
                             fill = MUD;
                         }

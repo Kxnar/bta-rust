@@ -83,7 +83,7 @@ impl Area {
     }
     #[inline]
     fn locate(&self, p: IVec3) -> Option<(usize, usize, usize, usize)> {
-        if !inside(p) {
+        if !self.world_type.is_nether() && !inside(p) {
             return None;
         }
         let v = self.origin + p;
@@ -195,7 +195,7 @@ impl Area {
                 self.x_pos = c.x_pos.wrapping_add(dx - 1);
                 self.z_pos = c.z_pos.wrapping_add(dz - 1);
                 if self.world_type.is_nether() {
-                    nether::populate(&mut self, seed);
+                    nether::populate(&mut self, seed, noise);
                 } else {
                     populate_owner(&mut self, seed, height, noise);
                 }

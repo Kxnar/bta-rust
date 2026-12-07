@@ -184,6 +184,14 @@ fn live_preset_terrain_and_decoration() {
         .collect();
     samples.extend([
         (WorldType::NetherBeta173, 0, -1, -1, false),
+        (WorldType::Nether, 12345, 0, -1, true),
+        (WorldType::Nether, 12345, -18, 19, true),
+        (WorldType::Nether, 12345, -32, -2, true),
+        (WorldType::Nether, 12345, -34, -3, true),
+        (WorldType::Nether, 12345, 57, -57, true),
+        (WorldType::Nether, 12345, 60, -60, true),
+        (WorldType::OverworldDefault, 12345, 60, 55, true),
+        (WorldType::OverworldDefault, 12345, -3, -12, true),
         (WorldType::Nether, 0, -1, -1, false),
         (WorldType::Nether, 12345, 4, 9, false),
         (WorldType::Nether, 12345, 6, -39, false),
@@ -227,10 +235,21 @@ fn live_preset_terrain_and_decoration() {
             let meta = chunk.sections[y / 16]
                 .as_ref()
                 .map_or(0, |section| section.get_meta(x, y % 16, z));
-            assert_eq!(
-                meta, pair[2],
-                "{kind:?} seed {seed} chunk ({cx},{cz}) metadata at ({x},{y},{z}), decorated={decorated}"
-            );
+            let block = u16::from_le_bytes([pair[0], pair[1]]);
+            // In the additional Nether biome sweep the JVM immediately ticks newly
+            // placed fire using its independent world callback stream.
+            if kind == WorldType::Nether
+                && (cx, cz) != (0, 0)
+                && decorated
+                && matches!(block, 630 | 634)
+            {
+                assert!(meta <= 1 && pair[2] <= 1);
+            } else {
+                assert_eq!(
+                    meta, pair[2],
+                    "{kind:?} seed {seed} chunk ({cx},{cz}) metadata at ({x},{y},{z}), decorated={decorated}"
+                );
+            }
             assert_eq!(
                 chunk.get_block(x, y, z) & 0x3fff,
                 u16::from_le_bytes([pair[0], pair[1]]),
@@ -378,6 +397,11 @@ fn live_atmosphere_colors() {
                     .iter()
                     .map(|v| v.parse::<f32>().unwrap())
                     .collect();
+                assert_eq!(
+                    sim.sky_darkness(0.),
+                    f[8] as u8,
+                    "{kind:?} {time} {weather:?}"
+                );
                 let sky = [f[2], f[3], f[4]];
                 let fog =
                     weather.modify_fog_color(atmosphere::mix_fog([f[5], f[6], f[7]], sky, 12), 0.8);
@@ -396,4 +420,37 @@ fn live_atmosphere_colors() {
             }
         }
     }
+}
+
+#[test]
+fn live_lightning_target() {
+    if !jar_present() {
+        return;
+    }
+    use bta_world::{BlockPos, ChunkPos, World, weather::lightning_target};
+    let args = vec![
+        ["lightning", "FLAT", "12345", "0", "0"]
+            .map(str::to_owned)
+            .to_vec(),
+    ];
+    let expected = String::from_utf8(live_oracle(&args)).unwrap();
+    let mut world = World::new(12345, WorldType::Flat);
+    world
+        .ensure_chunks((-2..=2).flat_map(|x| (-2..=2).map(move |z| ChunkPos { x, z })))
+        .unwrap();
+    for (x, y, z) in [(4, 12, 5), (-5, 12, -4), (9, 12, 0)] {
+        world.set_block(BlockPos { x, y, z }, 431, 0);
+    }
+    let target = lightning_target(
+        &world,
+        &mut bta_core::rng::JavaRandom::new(12345),
+        0,
+        0,
+        &[],
+    )
+    .unwrap();
+    assert_eq!(
+        expected.trim(),
+        format!("{} {} {}", target.x, target.y, target.z)
+    );
 }

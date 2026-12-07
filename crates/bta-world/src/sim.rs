@@ -133,8 +133,14 @@ impl Sim {
         self.world.ensure_chunks(destinations)?;
         self.world.load_entities(&mut self.entities);
         self.world.store_entities(self.entities.records());
-        let tag =
+        let mut tag =
             crate::save_state::write_player(&self.original_player, &self.player, &self.inventory);
+        if let bta_core::nbt::NbtTag::Compound(fields) = &mut tag {
+            fields.insert(
+                "Dimension".into(),
+                bta_core::nbt::NbtTag::Int(self.dimension),
+            );
+        }
         let storage = self.world.storage.as_mut().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotConnected, "world has no save directory")
         })?;
@@ -164,6 +170,55 @@ impl Sim {
     pub fn take_portal_destination(&mut self) -> Option<portal::PortalDestination> {
         self.portal_request.take()
     }
+    /// Switch a saved simulation to the requested portal exit after checkpointing
+    /// its current dimension. The caller may adjust the scaled position to the
+    /// exit portal before passing it here.
+    pub fn travel_to(&mut self, destination: portal::PortalDestination) -> io::Result<()> {
+        let dimension = if destination.dimension == -1 {
+            1
+        } else {
+            destination.dimension
+        };
+        if !matches!((self.dimension, dimension), (0, 1) | (1, 0))
+            || !destination.position.is_finite()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid portal destination",
+            ));
+        }
+        self.save_dirty_chunks()?;
+        let storage = self
+            .world
+            .storage
+            .as_ref()
+            .unwrap()
+            .linked_dimension(dimension)?;
+        let mut world = World::from_storage(storage)?;
+        world.set_block_table(self.world.blocks.clone());
+        world.ensure_chunk(column(destination.position))?;
+        let kind = world.generator.world_type;
+        let mut weather = WeatherManager::new(world.generator.seed, kind);
+        weather.restore(&world.storage.as_ref().unwrap().dimension.weather);
+        self.entities = Default::default();
+        world.load_entities(&mut self.entities);
+        self.world = world;
+        self.player.position = destination.position;
+        self.player.fall_distance = 0.;
+        self.seasons = kind.season_config().state(self.seasons.time);
+        self.weather_manager = weather;
+        self.dimension = dimension;
+        self.portal_cooldown = 10;
+        self.portal_request = None;
+        self.fog_brightness = Default::default();
+        self.clouds = atmosphere::Clouds::new(self.world.generator.seed);
+        self.button_releases.clear();
+        self.pending.clear();
+        self.fluid_ticks.clear();
+        self.mining = None;
+        self.screen = None;
+        self.save_dirty_chunks()
+    }
     pub fn precipitation_at(&self, position: BlockPos) -> Option<crate::Weather> {
         if position.y < self.world.height(position.x, position.z)? {
             return None;
@@ -172,11 +227,25 @@ impl Sim {
             .current
             .precipitation(self.world.biome_at(position)?)
     }
+    /// Calendar day modulo eight. The pinned renderer uses one moon texture.
     pub fn moon_phase(&self) -> u8 {
         self.seasons.time.div_euclid(24000).rem_euclid(8) as u8
     }
     pub fn weather(&self) -> WeatherSnapshot {
         self.weather_manager.snapshot()
+    }
+    pub fn sky_darkness(&self, partial: f32) -> u8 {
+        let kind = self.world.generator.world_type;
+        if kind.is_nether() {
+            return 0;
+        }
+        let angle = kind.celestial_angle(&self.seasons, partial);
+        let night =
+            (0.5 - 2. * crate::math::trig(angle * std::f32::consts::TAU, true)).clamp(0., 1.);
+        let weather = self.weather();
+        let reduction =
+            f32::from(weather.current.light_subtracted()) * weather.intensity * weather.power;
+        (night * (11. - reduction) + reduction) as u8
     }
     pub fn atmosphere(&self, render_distance_chunks: u32) -> AtmosphereState {
         let eye = self.player.eye().floor().as_ivec3();
@@ -1005,8 +1074,13 @@ impl Sim {
             self.seasons.season(),
             cycling,
         );
-        self.weather_manager
-            .environmental_tick(&self.world, &self.entities, self.player.bounds());
+        self.weather_manager.environmental_tick(
+            &mut self.world,
+            self.seasons.season(),
+            &self.entities,
+            self.player.bounds(),
+        );
+        self.weather_manager.update_day(self.seasons.time);
         let eye = self.player.eye().floor().as_ivec3();
         let light = self.world.packed_light(BlockPos {
             x: eye.x,
@@ -1014,7 +1088,7 @@ impl Sim {
             z: eye.z,
         });
         let raw = (light >> 4)
-            .saturating_sub(self.seasons.sky_darkness(0.))
+            .saturating_sub(self.sky_darkness(0.))
             .max(light & 15);
         self.fog_brightness
             .tick(lighting::ramp(raw), self.weather().fog_distance());
@@ -1069,7 +1143,7 @@ impl Sim {
                     GRASS | 201 | GRASS_SCORCHED
                 )
                 && (self.world.packed_light(BlockPos { x, y, z }) >> 4)
-                    .saturating_sub(self.seasons.sky_darkness(0.))
+                    .saturating_sub(self.sky_darkness(0.))
                     > 8
             {
                 let kind = [MobKind::Pig, MobKind::Sheep, MobKind::Cow, MobKind::Chicken]

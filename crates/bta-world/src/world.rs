@@ -203,7 +203,16 @@ impl World {
         }
     }
     pub fn open_save_dir(path: impl AsRef<Path>) -> io::Result<Self> {
-        Self::from_storage(WorldStorage::open(path)?)
+        let home = WorldStorage::open(path)?;
+        let dim = home
+            .read_player()?
+            .and_then(|p| p.get_int("Dimension"))
+            .unwrap_or(0);
+        if matches!(dim, 1 | -1) {
+            Self::from_storage(home.linked_dimension(dim)?)
+        } else {
+            Self::from_storage(home)
+        }
     }
     pub fn open_dimension(path: impl AsRef<Path>, dimension: i32) -> io::Result<Self> {
         Self::from_storage(WorldStorage::open_dimension(path, dimension)?)
@@ -221,7 +230,7 @@ impl World {
         world.save_dirty_chunks()?;
         Ok(world)
     }
-    fn from_storage(s: WorldStorage) -> io::Result<Self> {
+    pub(crate) fn from_storage(s: WorldStorage) -> io::Result<Self> {
         let mut w = Self::new(s.level.random_seed, s.dimension.world_type.parse()?);
         w.storage = Some(s);
         Ok(w)

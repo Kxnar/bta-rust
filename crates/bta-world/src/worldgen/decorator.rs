@@ -112,8 +112,9 @@ fn vein(c: &mut Area, r: &mut JavaRandom, start: glam::DVec3, size: i32, ore: u1
                     }
                     let pos = IVec3::new(x, y, z);
                     let host = get(c, pos);
-                    if matches!(ore, 420 | 810 | 1098) {
+                    if matches!(ore, 420 | 810 | 826 | 1098) {
                         let replace = match (ore, host) {
+                            (826, 821) => 826,
                             (420, 800) => 420,
                             (420, 12) => 421,
                             (420, 1033) => 422,

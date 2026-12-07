@@ -395,3 +395,35 @@ fn separate_storage_handles_share_region_allocation() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn portal_trip_preserves_both_dimensions_and_the_player() -> io::Result<()> {
+    use bta_world::{Sim, portal};
+    let tmp = Temp::new()?;
+    let mut sim = Sim::new(World::create_new(
+        &tmp.0,
+        "Portal trip",
+        12345,
+        WorldType::Flat,
+    )?)?;
+    let home = glam::DVec3::new(-12., 75., 4.);
+    let exit = portal::destination(0, home).unwrap();
+    assert_eq!(exit.position, glam::DVec3::new(-1.5, 75., 0.5));
+    let marker = BlockPos { x: 0, y: 50, z: 0 };
+    sim.world.set_block(marker, STONE, 0);
+    sim.travel_to(exit)?;
+    assert_eq!(sim.dimension, 1);
+    sim.world.ensure_chunk(marker.chunk())?;
+    sim.world.set_block(marker, GLASS, 0);
+    sim.save_dirty_chunks()?;
+    drop(sim);
+    let mut sim = Sim::new(World::open_save_dir(&tmp.0)?)?;
+    assert_eq!((sim.dimension, sim.player.position), (1, exit.position));
+    sim.world.ensure_chunk(marker.chunk())?;
+    assert_eq!(sim.world.block(marker), GLASS);
+    sim.travel_to(portal::destination(-1, exit.position).unwrap())?;
+    assert_eq!((sim.dimension, sim.player.position), (0, home));
+    sim.world.ensure_chunk(marker.chunk())?;
+    assert_eq!(sim.world.block(marker), STONE);
+    Ok(())
+}

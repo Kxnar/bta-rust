@@ -71,7 +71,15 @@ class WorldOracle {
         config.setNumericSeed(Long.parseLong(args[2]));
         config.setWorldTypeGroup(new WorldTypeGroups.Group(type).with(dimension, type));
         Map<Pos, Chunk> loaded = new HashMap<>();
+        var strike = new int[3];
         var world = new WorldClient(null, new LevelStorageDummy(), config, dimension) {
+            @Override
+            public boolean addWeatherEffect(net.minecraft.core.entity.Entity bolt) {
+                strike[0] = (int) bolt.x;
+                strike[1] = (int) bolt.y;
+                strike[2] = (int) bolt.z;
+                return true;
+            }
             @Override
             protected void getInitialSpawnLocation(Biome biome) {}
             @Override
@@ -117,9 +125,10 @@ class WorldOracle {
                     world.getWeatherManager().overrideWeather(weather, 1000, 0.8f);
                     var sky = world.getSkyColor(camera, 0f);
                     var fog = world.getFogColor(camera, 0f);
-                    output.printf("%d %b %b %.9f %.9f %.9f %.9f %.9f %.9f %.9f %.9f%n", world.dimension.id,
-                        fx.hasSky(), fx.hasClouds(), world.getCelestialAngle(0f),
-                        world.getStarBrightness(0f), sky.x(), sky.y(), sky.z(), fog.x(), fog.y(), fog.z());
+                    output.printf("%d %b %b %.9f %.9f %.9f %.9f %.9f %.9f %.9f %.9f %d%n",
+                        world.dimension.id, fx.hasSky(), fx.hasClouds(), world.getCelestialAngle(0f),
+                        world.getStarBrightness(0f), sky.x(), sky.y(), sky.z(), fog.x(), fog.y(), fog.z(),
+                        type.getSkyDarken(world, time, 0f));
                 }
             }
             return;
@@ -141,12 +150,29 @@ class WorldOracle {
         var gen = type.createChunkGenerator(world);
         int cx = Integer.parseInt(args[3]), cz = Integer.parseInt(args[4]);
         boolean decorated = args[0].equals("decorated");
-        int radius = decorated ? 2 : 0;
+        int radius = decorated || args[0].equals("lightning") ? 2 : 0;
         for (int dz = -radius; dz <= radius; dz++) {
             for (int dx = -radius; dx <= radius; dx++) {
                 var pos = new Pos(cx + dx, cz + dz);
                 loaded.put(pos, gen.generate(pos.x(), pos.z()));
             }
+        }
+        if (args[0].equals("lightning")) {
+            world.getWeatherManager().overrideWeather(Weathers.OVERWORLD_STORM, 1000, 1f);
+            for (int[] point : new int[][] {{4, 12, 5}, {-5, 12, -4}, {9, 12, 0}}) {
+                world.setBlock(point[0], point[1], point[2], Blocks.BLOCK_IRON.id());
+            }
+            var random = new java.util.Random(12345L) {
+                @Override
+                public int nextInt(int bound) {
+                    // Force the storm strike and suppress the preceding snow-cleanup roll.
+                    if (bound == 4) return 1;
+                    return bound == 100000 ? 0 : super.nextInt(bound);
+                }
+            };
+            Weathers.OVERWORLD_STORM.doEnvironmentUpdate(world, random, 0, 0);
+            output.printf("%d %d %d%n", strike[0], strike[1], strike[2]);
+            return;
         }
         if (args[0].equals("portal")) {
             for (int axis = 0; axis < 2; axis++) {
