@@ -165,8 +165,16 @@ def default_shots(saves_dir: Path) -> list[dict]:
             "time": 12800,
             "hud": False,
         })
+        shots.append({
+            "name": "prism_newworld_land",
+            "kind": "world",
+            "save": "New World",
+            "camera": [2344.0, 153.0, 2123.0, 35.0, 18.0],
+            "time": 6000,
+            "hud": False,
+        })
 
-    # Deterministic Overworld seed 12345 (matches headless_vulkan.rs shoreline region around chunk (6, -39))
+    # Deterministic Overworld seed 12345: birch forest shoreline, outback, sunset glow, autumn foliage
     shots.append({
         "name": "overworld_12345_day",
         "kind": "world",
@@ -174,6 +182,33 @@ def default_shots(saves_dir: Path) -> list[dict]:
         "world_type": "overworld",
         "camera": [104.0, 82.0, -597.0, 170.0, 15.0],
         "time": 6000,
+        "hud": False,
+    })
+    shots.append({
+        "name": "overworld_12345_outback",
+        "kind": "world",
+        "create_seed": 12345,
+        "world_type": "overworld",
+        "camera": [0.5, 100.0, 0.5, 45.0, 20.0],
+        "time": 6000,
+        "hud": False,
+    })
+    shots.append({
+        "name": "overworld_12345_sunset",
+        "kind": "world",
+        "create_seed": 12345,
+        "world_type": "overworld",
+        "camera": [104.0, 86.0, -597.0, 90.0, 5.0],
+        "time": 12100,
+        "hud": False,
+    })
+    shots.append({
+        "name": "overworld_12345_autumn",
+        "kind": "world",
+        "create_seed": 12345,
+        "world_type": "overworld",
+        "camera": [104.0, 82.0, -597.0, 170.0, 15.0],
+        "time": 678000,
         "hud": False,
     })
 

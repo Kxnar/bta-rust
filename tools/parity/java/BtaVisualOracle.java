@@ -1,6 +1,9 @@
 import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import net.minecraft.client.Minecraft;
+import net.minecraft.client.gui.ScreenPause;
+import net.minecraft.client.gui.container.ScreenInventory;
+import net.minecraft.client.gui.container.ScreenInventoryCreative;
 import net.minecraft.client.option.GameSettings;
 import net.minecraft.client.player.controller.PlayerControllerSP;
 import net.minecraft.client.render.OpenGLHelper;
@@ -12,6 +15,8 @@ import net.minecraft.core.util.debug.Debug;
 import net.minecraft.core.world.settings.WorldConfiguration;
 import net.minecraft.core.world.type.WorldTypeGroups;
 import net.minecraft.core.world.type.WorldTypes;
+import net.minecraft.core.world.weather.Weather;
+import net.minecraft.core.world.weather.Weathers;
 import org.lwjgl.BufferUtils;
 import org.lwjgl.glfw.GLFW;
 import org.lwjgl.opengl.GL;
@@ -52,7 +57,10 @@ public final class BtaVisualOracle {
         String kind = "world"; // "title" | "world"
         String save;           // save folder name inside <game-dir>/saves/
         Long create_seed;      // optional: create a fresh world with this seed
-        String world_type;     // optional: "overworld" | "flat"
+        String world_type;     // optional: "overworld" | "flat" | "extended" | "retro" | "winter" | "hell" | "woods" | "floating" | "paradise" | "inland" | "amplified" | "islands" | "beta_173" | "empty"
+        Integer dimension;     // optional: 0 (overworld), 1 (nether)
+        String weather;        // optional: "clear" | "rain" | "snow" | "storm" | "fog"
+        String screen;         // optional: "pause" | "inventory" | "creative"
         double[] camera;       // [eyeX, eyeY, eyeZ, yaw, pitch]
         Long time;             // optional world time override
         boolean hud = false;   // true = normal HUD+hand (immersiveMode=0), false = world only (immersiveMode=2)
@@ -256,13 +264,27 @@ public final class BtaVisualOracle {
                 cfg.setNumericSeed(shot.create_seed);
                 cfg.setGamemode(Gamemodes.CREATIVE);
                 cfg.setCheatsEnabled(true);
-                if ("flat".equalsIgnoreCase(shot.world_type)) {
-                    cfg.setWorldTypeGroup(new WorldTypeGroups.Group(WorldTypes.FLAT));
-                } else if ("extended".equalsIgnoreCase(shot.world_type)) {
-                    cfg.setWorldTypeGroup(new WorldTypeGroups.Group(WorldTypes.OVERWORLD_EXTENDED));
-                } else {
-                    cfg.setWorldTypeGroup(new WorldTypeGroups.Group(WorldTypes.OVERWORLD_DEFAULT));
+                String wt = shot.world_type != null ? shot.world_type.toLowerCase() : "overworld";
+                if (wt.startsWith("overworld.")) {
+                    wt = wt.substring("overworld.".length());
                 }
+                var worldType = switch (wt) {
+                    case "flat" -> WorldTypes.FLAT;
+                    case "extended" -> WorldTypes.OVERWORLD_EXTENDED;
+                    case "retro" -> WorldTypes.OVERWORLD_RETRO;
+                    case "winter" -> WorldTypes.OVERWORLD_WINTER;
+                    case "hell" -> WorldTypes.OVERWORLD_HELL;
+                    case "woods" -> WorldTypes.OVERWORLD_WOODS;
+                    case "floating" -> WorldTypes.OVERWORLD_FLOATING;
+                    case "paradise" -> WorldTypes.OVERWORLD_PARADISE;
+                    case "inland" -> WorldTypes.OVERWORLD_INLAND;
+                    case "amplified" -> WorldTypes.OVERWORLD_AMPLIFIED;
+                    case "islands" -> WorldTypes.OVERWORLD_ISLANDS;
+                    case "beta_173", "b173" -> WorldTypes.OVERWORLD_BETA_173;
+                    case "empty" -> WorldTypes.EMPTY;
+                    default -> WorldTypes.OVERWORLD_DEFAULT;
+                };
+                cfg.setWorldTypeGroup(new WorldTypeGroups.Group(worldType));
                 mc.createAndStartWorld(cfg);
             }
         }
@@ -341,12 +363,25 @@ public final class BtaVisualOracle {
                     String targetKey = shot.save != null ? shot.save : ("gen_" + shot.create_seed + "_" + (shot.world_type != null ? shot.world_type : "overworld"));
                     openWorld(mc, shot, currentWorldKey);
                     currentWorldKey = targetKey;
+                    if (shot.dimension != null && mc.currentWorld != null && mc.currentWorld.dimension.id != shot.dimension) {
+                        mc.usePortal(shot.dimension, null);
+                    }
                     mc.displayScreen(null);
                     mc.isGamePaused = false;
 
                     pinCamera(mc, shot.camera);
                     if (shot.time != null && mc.currentWorld != null) {
                         mc.currentWorld.setWorldTime(shot.time);
+                    }
+                    if (shot.weather != null && mc.currentWorld != null && mc.currentWorld.getWeatherManager() != null) {
+                        Weather w = switch (shot.weather.toLowerCase()) {
+                            case "rain" -> Weathers.OVERWORLD_RAIN;
+                            case "snow" -> Weathers.OVERWORLD_SNOW;
+                            case "storm" -> Weathers.OVERWORLD_STORM;
+                            case "fog" -> Weathers.OVERWORLD_FOG;
+                            default -> Weathers.OVERWORLD_CLEAR;
+                        };
+                        mc.currentWorld.getWeatherManager().overrideWeather(w, 24000L, 1.0f);
                     }
 
                     // Preload every chunk in render distance around the pinned camera.
@@ -416,8 +451,19 @@ public final class BtaVisualOracle {
                     if (shot.time != null && mc.currentWorld != null) {
                         mc.currentWorld.setWorldTime(shot.time);
                     }
+                    if (shot.screen != null && !shot.screen.isEmpty()) {
+                        switch (shot.screen.toLowerCase()) {
+                            case "pause" -> mc.displayScreen(new ScreenPause());
+                            case "inventory" -> mc.displayScreen(new ScreenInventory(mc.thePlayer));
+                            case "creative" -> mc.displayScreen(new ScreenInventoryCreative(mc.thePlayer));
+                            default -> {}
+                        }
+                    }
                     renderFrame(mc);
                     saveFramebufferPng(manifest.width, manifest.height, Path.of(shot.out));
+                    if (shot.screen != null && !shot.screen.isEmpty()) {
+                        mc.displayScreen(null);
+                    }
 
                     if (mc.activeCamera != null) {
                         entry.put("actual_camera", List.of(
