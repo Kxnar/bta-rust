@@ -7,6 +7,17 @@ pub struct ItemStack {
     pub meta: i16,
 }
 impl ItemStack {
+    /// Keep the Java dye tag alongside durability in the compact runtime stack.
+    pub fn set_brush_color(&mut self, item_color: Option<u8>) {
+        if self.id == crate::ids::PAINTBRUSH {
+            self.meta = (self.meta & 127) | item_color.map_or(0, |v| (i16::from(v & 15) + 1) << 7);
+        }
+    }
+    pub fn brush_color(self) -> Option<u8> {
+        let encoded = self.meta >> 7;
+        (self.id == crate::ids::PAINTBRUSH && (1..=16).contains(&encoded))
+            .then(|| (encoded - 1) as u8)
+    }
     pub fn new(id: u16, count: u16) -> Self {
         Self { id, count, meta: 0 }
     }
@@ -34,6 +45,9 @@ pub fn placed_block(reg: &RegistryBundle, id: u16) -> Option<u16> {
     }
     if id == crate::ids::FOOD_CAKE {
         return Some(crate::ids::CAKE);
+    }
+    if id == crate::ids::FOOD_PUMPKIN_PIE {
+        return Some(crate::ids::PUMPKIN_PIE);
     }
     reg.items
         .iter()
@@ -80,10 +94,19 @@ pub(crate) fn required(
         .find_map(amount)
 }
 pub(crate) fn maximum(reg: &RegistryBundle, id: u16) -> u16 {
-    reg.items
-        .iter()
-        .find(|i| i.id == id)
-        .map_or(64, |i| i.max_stack_size.max(1))
+    reg.items.iter().find(|i| i.id == id).map_or_else(
+        || match id {
+            crate::ids::FOOD_CAKE
+            | crate::ids::FOOD_PUMPKIN_PIE
+            | crate::ids::PAINTBRUSH
+            | crate::ids::QUIVER
+            | crate::ids::QUIVER_GOLD
+            | crate::ids::HANDCANNON_LOADED
+            | crate::ids::HANDCANNON_UNLOADED => 1,
+            _ => food_properties(id).map_or(64, |v| v.2),
+        },
+        |i| i.max_stack_size.max(1),
+    )
 }
 pub(crate) fn put(slot: &mut Option<ItemStack>, item: &mut ItemStack, limit: u16) {
     if item.count == 0 {
@@ -108,18 +131,27 @@ pub(crate) fn consume(slot: &mut Option<ItemStack>, n: u16) {
 pub struct Inventory {
     pub slots: [Option<ItemStack>; 36],
     pub selected: u8,
+    pub hotbar_offset: u8,
 }
 impl Default for Inventory {
     fn default() -> Self {
         Self {
             slots: [None; 36],
             selected: 0,
+            hotbar_offset: 0,
         }
     }
 }
 impl Inventory {
     pub fn hotbar(&self) -> &[Option<ItemStack>] {
-        &self.slots[..9]
+        let start = self.hotbar_offset as usize / 9 % 4 * 9;
+        &self.slots[start..start + 9]
+    }
+    pub fn active_slot_index(&self) -> usize {
+        (usize::from(self.hotbar_offset) + usize::from(self.selected)) % 36
+    }
+    pub fn cycle_hotbar_row(&mut self, reverse: bool) {
+        self.hotbar_offset = (self.hotbar_offset % 36 + if reverse { 27 } else { 9 }) % 36;
     }
     pub fn select(&mut self, index: u8) {
         if index < 9 {
@@ -127,11 +159,12 @@ impl Inventory {
         }
     }
     pub fn held(&self) -> Option<ItemStack> {
-        self.slots.get(self.selected as usize).copied().flatten()
+        self.slots.get(self.active_slot_index()).copied().flatten()
     }
     pub fn take_one(&mut self) -> Option<ItemStack> {
         let mut item = self.held()?;
-        consume(&mut self.slots[self.selected as usize], 1);
+        let i = self.active_slot_index();
+        consume(&mut self.slots[i], 1);
         item.count = 1;
         Some(item)
     }
@@ -467,18 +500,25 @@ pub(crate) fn transfer(
     true
 }
 
-pub fn food_healing(id: u16) -> i32 {
+/// Whole, hand-eaten foods: hit points, ticks per hit point, maximum stack.
+pub fn food_properties(id: u16) -> Option<(i32, u8, u16)> {
     use crate::ids::*;
-    match id {
-        FOOD_APPLE => 4,
-        FOOD_BREAD | FOOD_FISH_COOKED => 5,
-        FOOD_PORKCHOP_RAW => 3,
-        FOOD_PORKCHOP_COOKED => 8,
-        FOOD_FISH_RAW => 2,
-        FOOD_COOKIE => 1,
-        FOOD_STEW_MUSHROOM => 10,
-        _ => 0,
-    }
+    Some(match id {
+        FOOD_APPLE => (4, 8, 8),
+        FOOD_BREAD | FOOD_FISH_COOKED => (5, 12, 8),
+        FOOD_PORKCHOP_RAW | FOOD_VENISON_RAW => (3, 16, 4),
+        FOOD_PORKCHOP_COOKED => (8, 16, 4),
+        FOOD_FISH_RAW => (2, 12, 8),
+        FOOD_COOKIE => (1, 0, 16),
+        FOOD_STEW_MUSHROOM => (10, 16, 1),
+        FOOD_APPLE_GOLD => (42, 0, 1),
+        FOOD_CHERRY => (2, 2, 2),
+        FOOD_VENISON_COOKED => (12, 8, 4),
+        _ => return None,
+    })
+}
+pub fn food_healing(id: u16) -> i32 {
+    food_properties(id).map_or(0, |v| v.0)
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolKind {
@@ -516,7 +556,8 @@ fn mining_tool(id: u16) -> Option<Tool> {
 }
 impl Inventory {
     pub(crate) fn wear_tool(&mut self, hardness: f32, reg: &RegistryBundle) {
-        let Some(Some(s)) = self.slots.get_mut(self.selected as usize) else {
+        let i = self.active_slot_index();
+        let Some(Some(s)) = self.slots.get_mut(i) else {
             return;
         };
         if let Some(tool) = mining_tool(s.id)
@@ -712,7 +753,8 @@ pub(crate) fn harvest_drop(
             [310, 311, 312, 313, 314, 315, 316, 314, 317, 318, 319][usize::from(block - 290)]
         }
         CAKE if data == 0 => FOOD_CAKE,
-        CAKE | GLASS | 290..=300 => return None,
+        PUMPKIN_PIE if data == 0 => FOOD_PUMPKIN_PIE,
+        CAKE | PUMPKIN_PIE | GLASS | 290..=300 => return None,
         590..=599 => [DOOR_OAK, 16458, 16532, 16533, 16537][usize::from((block - 590) / 2)],
         _ => block,
     };
@@ -724,13 +766,7 @@ pub(crate) fn harvest_drop(
 }
 
 pub(crate) fn ticks_per_heal(id: u16) -> u8 {
-    use crate::ids::*;
-    match id {
-        FOOD_APPLE => 8,
-        FOOD_BREAD | FOOD_FISH_RAW | FOOD_FISH_COOKED => 12,
-        FOOD_PORKCHOP_RAW | FOOD_PORKCHOP_COOKED | FOOD_STEW_MUSHROOM => 16,
-        _ => 0,
-    }
+    food_properties(id).map_or(0, |v| v.1)
 }
 
 pub struct ArmorPiece {

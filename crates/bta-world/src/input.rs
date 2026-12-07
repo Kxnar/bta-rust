@@ -19,6 +19,12 @@ pub struct InputFrame {
 #[serde(rename_all = "snake_case")]
 pub enum InputCommand {
     SelectHotbar(u8),
+    CycleHotbarRow { reverse: bool },
+    SetFlightSpeed(f32),
+    SetFlightSmoothness(f32),
+    ToggleNoclip,
+    WakeUp,
+    FireBouncyCannonball,
     PickCreative(u16),
     StoreItem { player_slot: u8, container_slot: u8 },
     TakeItem { container_slot: u8 },

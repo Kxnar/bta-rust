@@ -7,7 +7,7 @@ impl Sim {
     pub fn open_tile_entity(&mut self, p: BlockPos) -> bool {
         self.screen = Some(match self.world.block(p) {
             WORKBENCH => Screen::Workbench(p),
-            680..=683 | DISPENSER | 670..=671 => Screen::Chest(p),
+            561 | 712 | 680..=683 | DISPENSER | 670..=671 => Screen::Chest(p),
             660..=663 => Screen::Furnace(p),
             _ => return false,
         });
@@ -194,6 +194,182 @@ impl Sim {
         let old = bta_core::nbt::NbtTag::Compound(data.clone());
         let encoded = Container::Chest(slots).encode(BlockPos { x: 0, y: 0, z: 0 }, Some(&old));
         data.insert("Items".into(), encoded.get("Items").unwrap().clone());
+        true
+    }
+}
+
+pub type FlagCanvas = ([u8; 384], [Option<ItemStack>; 3]);
+pub type BasketItems = std::collections::BTreeMap<(u16, i16), u32>;
+impl Sim {
+    pub fn flag(&self, p: BlockPos) -> Option<FlagCanvas> {
+        if let Container::Flag { pixels, colors } = self.world.container(p)? {
+            Some((pixels, colors))
+        } else {
+            None
+        }
+    }
+    pub fn set_flag(
+        &mut self,
+        p: BlockPos,
+        pixels: [u8; 384],
+        colors: [Option<ItemStack>; 3],
+    ) -> bool {
+        pixels.iter().all(|&v| v < 4)
+            && self
+                .world
+                .set_container(p, Container::Flag { pixels, colors })
+    }
+    pub fn basket(&self, p: BlockPos) -> Option<BasketItems> {
+        if let Container::Basket { items } = self.world.container(p)? {
+            Some(items)
+        } else {
+            None
+        }
+    }
+    fn basket_units(&self, items: &BasketItems) -> u64 {
+        items
+            .iter()
+            .map(|(&(id, _), &n)| {
+                u64::from(n) * u64::from(64 / inventory::maximum(&self.registry, id).clamp(1, 64))
+            })
+            .sum()
+    }
+    pub fn set_basket(&mut self, p: BlockPos, items: BasketItems) -> bool {
+        self.basket_units(&items) <= 1728
+            && self.world.set_container(p, Container::Basket { items })
+    }
+    pub fn activator(&self, p: BlockPos) -> Option<([Option<ItemStack>; 9], u8)> {
+        if let Container::Activator {
+            slots,
+            stack_selector,
+        } = self.world.container(p)?
+        {
+            Some((slots, stack_selector))
+        } else {
+            None
+        }
+    }
+    pub fn set_activator(
+        &mut self,
+        p: BlockPos,
+        slots: [Option<ItemStack>; 9],
+        stack_selector: u8,
+    ) -> bool {
+        stack_selector < 9
+            && self.world.set_container(
+                p,
+                Container::Activator {
+                    slots,
+                    stack_selector,
+                },
+            )
+    }
+    pub fn seat(&self, p: BlockPos) -> Option<bool> {
+        if let Container::Seat { occupied } = self.world.container(p)? {
+            Some(occupied)
+        } else {
+            None
+        }
+    }
+    pub fn set_seat(&mut self, p: BlockPos, occupied: bool) -> bool {
+        if self.seat(p).is_none() {
+            return false;
+        }
+        if occupied {
+            if self.seated != Some(p) {
+                self.dismount();
+            }
+            self.seated = Some(p);
+            self.player.position = effects::center(p);
+            self.player.velocity = DVec3::ZERO;
+        } else if self.seated == Some(p) {
+            self.dismount();
+        }
+        self.world.set_container(p, Container::Seat { occupied })
+    }
+    pub(super) fn use_special_tile(&mut self, p: BlockPos) -> bool {
+        match self.world.block(p) {
+            512 => {
+                let m = self.world.meta(p);
+                self.world
+                    .set_block(p, 512, (m & 3) | (m.wrapping_add(4) & 12));
+                true
+            }
+            611 => self.set_seat(p, self.seated != Some(p)),
+            900 => {
+                let Some(mut items) = self.basket(p) else {
+                    return false;
+                };
+                let held = self.inventory.held();
+                if let Some(stack) = held {
+                    let available = 1728u64.saturating_sub(self.basket_units(&items));
+                    let units = 64 / inventory::maximum(&self.registry, stack.id).clamp(1, 64);
+                    let n = (available / u64::from(units)).min(u64::from(stack.count)) as u16;
+                    if n > 0 {
+                        *items.entry((stack.id, stack.meta)).or_default() += u32::from(n);
+                        let i = self.inventory.active_slot_index();
+                        inventory::consume(&mut self.inventory.slots[i], n);
+                    }
+                } else if let Some((&(id, meta), &count)) = items.first_key_value() {
+                    let n = count.min(u32::from(inventory::maximum(&self.registry, id))) as u16;
+                    let left = self
+                        .inventory
+                        .insert(ItemStack { id, meta, count: n }, &self.registry);
+                    let remaining = count - u32::from(n - left);
+                    if remaining == 0 {
+                        items.remove(&(id, meta));
+                    } else {
+                        items.insert((id, meta), remaining);
+                    }
+                }
+                self.set_basket(p, items)
+            }
+            _ => false,
+        }
+    }
+
+    pub fn paint_block(&mut self, p: BlockPos) -> bool {
+        let Some(mut brush) = self.inventory.held() else {
+            return false;
+        };
+        let Some(dye) = brush.brush_color() else {
+            return false;
+        };
+        let color = 15 - dye;
+        let id = self.world.block(p);
+        let (painted, upper) = match id {
+            50 | 51 => (51, false),
+            80 | 81 => (81, false),
+            90 | 91 => (91, true),
+            110 => (110, false),
+            140 | 154 => (154, true),
+            160 | 171 => (171, true),
+            471 | 472 => (472, true),
+            491 | 493 => (493, true),
+            570 | 573 => (573, true),
+            682 | 683 => (683, true),
+            710 | 713 => (713, true),
+            711 | 714 => (714, true),
+            850..=853 => (id, false),
+            _ => return false,
+        };
+        let data = self.world.meta(p);
+        let meta = if upper {
+            (data & 15) | (color << 4)
+        } else {
+            (data & 0xf0) | color
+        };
+        if !self.world.set_block(p, painted, meta) {
+            return true;
+        }
+        if !self.player.creative {
+            if brush.meta & 127 >= 64 {
+                brush.set_brush_color(None);
+            } else {
+                brush.meta += 1;
+            }
+            self.inventory.slots[self.inventory.active_slot_index()] = Some(brush);
+        }
         true
     }
 }

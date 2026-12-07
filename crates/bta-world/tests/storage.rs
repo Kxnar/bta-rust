@@ -73,6 +73,51 @@ fn copied_prism_flat_world() -> anyhow::Result<()> {
     let after = w.chunk_data(c).unwrap();
     assert_eq!(after.entities, original.entities);
     assert_eq!(after.biome_registry, original.biome_registry);
+    let mut sim = Sim::new(w)?;
+    let player_file = copy.join("players").join(format!(
+        "{}.dat",
+        sim.world
+            .storage
+            .as_ref()
+            .unwrap()
+            .level
+            .last_player_uuid
+            .as_ref()
+            .context("missing player UUID")?
+    ));
+    let (_, java) = bta_core::nbt::read_gzip_file(&player_file)?;
+    let offset = java.get_int("HotbarOffset").unwrap_or(0);
+    assert_eq!(i32::from(sim.inventory.hotbar_offset), offset);
+    let contents = |tag: &bta_core::nbt::NbtTag| {
+        tag.get_list("Inventory")
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|s| {
+                let i = s.get_byte("Slot")?;
+                (0..36).contains(&i).then_some((
+                    i,
+                    (
+                        s.get_short("id")?,
+                        s.get_byte("Count")?,
+                        s.get_short("Damage").unwrap_or(0),
+                    ),
+                ))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>()
+    };
+    for (&i, &(id, n, _)) in &contents(&java) {
+        let stack = sim.inventory.slots[i as usize].context("missing Java slot")?;
+        assert_eq!((stack.id, stack.count), (id as u16, n as u16));
+    }
+    sim.inventory.cycle_hotbar_row(false);
+    sim.save_dirty_chunks()?;
+    let (_, updated) = bta_core::nbt::read_gzip_file(player_file)?;
+    assert_eq!(contents(&updated), contents(&java));
+    assert_eq!(updated.get_int("HotbarOffset"), Some((offset + 9) % 36));
+    assert_eq!(
+        updated.get_int("CurrentItem"),
+        Some(sim.inventory.active_slot_index() as i32)
+    );
     println!(
         "Prism flat test copy reopened with torch ID {}, metadata 5, light levels 14 and 13",
         TORCH_COAL
@@ -488,5 +533,77 @@ fn machines_signs_double_chest_and_entities_roundtrip() -> io::Result<()> {
             |e| e.pose.kind == WorldEntityKind::Mob(MobSpecies::Deer) && e.pose.position == pos
         )
     );
+    Ok(())
+}
+
+#[test]
+fn native_hotbar_sleep_score_and_tile_checkpoint() -> io::Result<()> {
+    use bta_core::nbt::NbtTag as Tag;
+    use glam::DVec3;
+    let tmp = Temp::new()?;
+    let mut sim = Sim::new(World::create_new(&tmp.0, "Controls", 12, WorldType::Flat)?)?;
+    sim.execute_command("/gamerule doMobSpawning false");
+    sim.player.position = DVec3::new(4.5, 7., 4.5);
+    for (i, slot) in sim.inventory.slots.iter_mut().enumerate() {
+        *slot = Some(ItemStack {
+            id: STONE,
+            count: (i + 1) as u16,
+            meta: 0,
+        });
+    }
+    sim.inventory.select(2);
+    sim.inventory.cycle_hotbar_row(true);
+    let foot = BlockPos { x: 4, y: 7, z: 5 };
+    let head = foot.offset(Direction::South);
+    sim.world.set_block(foot, 610, 0);
+    sim.world.set_block(head, 610, 8);
+    sim.seasons.time = 6000;
+    sim.sleep_at(foot);
+    assert!(!sim.player.sleeping);
+    assert!(!sim.drain_feedback().is_empty());
+    sim.seasons.time = 18000;
+    sim.sleep_at(foot);
+    assert!(sim.player.sleeping);
+    sim.execute_command("/score set 73");
+    let flag = BlockPos { x: 3, y: 7, z: 5 };
+    sim.world.set_block(flag, 712, 0);
+    let pixels = std::array::from_fn(|i| (i % 4) as u8);
+    assert!(sim.set_flag(flag, pixels, [None; 3]));
+    for _ in 0..15 {
+        sim.step(InputFrame::default())?;
+    }
+    sim.save_dirty_chunks()?;
+    let slots = sim.inventory.slots;
+    drop(sim);
+    let mut sim = Sim::new(World::open_save_dir(&tmp.0)?)?;
+    assert_eq!(sim.flag(flag), Some((pixels, [None; 3])));
+    assert_eq!(sim.inventory.slots, slots);
+    assert_eq!(
+        (
+            sim.inventory.hotbar_offset,
+            sim.inventory.active_slot_index()
+        ),
+        (27, 29)
+    );
+    assert_eq!(sim.player.score, 73);
+    assert_eq!(
+        (sim.player.sleep_pos, sim.player.sleep_ticks),
+        (Some(head), 15)
+    );
+    for _ in 15..99 {
+        sim.step(InputFrame::default())?;
+    }
+    assert!(sim.player.sleeping);
+    sim.step(InputFrame::default())?;
+    assert!(!sim.player.sleeping);
+    assert_eq!(sim.world.meta(head) & 4, 0);
+    assert!(sim.seasons.time > 18100 && sim.sky_darkness(0.) < 4);
+    sim.save_dirty_chunks()?;
+    let saved = sim.world.storage.as_ref().unwrap().level.player.clone();
+    let fields = saved.unwrap();
+    assert_eq!(fields.get("Score"), Some(&Tag::Int(73)));
+    assert_eq!(fields.get("SpawnZ"), Some(&Tag::Int(head.z)));
+    assert_eq!(fields.get("CurrentItem"), Some(&Tag::Int(29)));
+    assert_eq!(fields.get("HotbarOffset"), Some(&Tag::Int(27)));
     Ok(())
 }

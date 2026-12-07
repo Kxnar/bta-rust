@@ -80,6 +80,18 @@ impl MobSpecies {
             Self::Deer => "minecraft:deer",
         }
     }
+    pub fn kill_score(self) -> i32 {
+        match self {
+            Self::ArmoredZombie | Self::Ghast => 1000,
+            Self::Creeper => 800,
+            Self::Skeleton | Self::ZombiePigman | Self::Wolf => 500,
+            Self::Zombie | Self::Giant | Self::Snowman => 300,
+            Self::Spider | Self::Scorpion => 200,
+            Self::Slime => 100,
+            Self::FireflyCluster | Self::Butterfly => 0,
+            Self::Pig | Self::Sheep | Self::Cow | Self::Chicken | Self::Squid | Self::Deer => 10,
+        }
+    }
     pub fn properties(self) -> MobProperties {
         let (max_health, width, height, attack_strength) = match self {
             Self::Zombie => (20, 0.6, 1.825, 5),
@@ -297,6 +309,13 @@ impl Entities {
             )
             .chain(self.extra.iter().map(|e| e.inspect(e.state.kind)))
     }
+    pub fn spawn_bouncy_cannonball(&mut self, pos: DVec3, velocity: DVec3) -> u64 {
+        let id = self.spawn_extended(WorldEntityKind::Cannonball, pos, velocity);
+        self.data_mut(id)
+            .unwrap()
+            .insert("BtaRustBounceFuse".into(), Tag::Byte(50));
+        id
+    }
     pub fn spawn_extended(&mut self, kind: WorldEntityKind, pos: DVec3, velocity: DVec3) -> u64 {
         if let WorldEntityKind::Dropped(stack) = kind {
             return self.spawn(EntityKind::Dropped(stack), pos, velocity);
@@ -430,7 +449,7 @@ impl Entities {
         &mut self,
         world: &mut World,
         player: &mut crate::Player,
-    ) -> Vec<(DVec3, f32)> {
+    ) -> Vec<(DVec3, f32, bool)> {
         let mut blasts = Vec::new();
         let mut hits = Vec::new();
         let mut attackers = Vec::new();
@@ -473,7 +492,7 @@ impl Entities {
                     let fuse = e.original.entry("Fuse".into()).or_insert(Tag::Byte(80));
                     if let Tag::Byte(n) = fuse {
                         if *n <= 0 {
-                            blasts.push((e.state.position + DVec3::Y * 0.5, 4.));
+                            blasts.push((e.state.position + DVec3::Y * 0.5, 4., false));
                             return false;
                         }
                         *n -= 1;
@@ -484,6 +503,15 @@ impl Entities {
                     let arrow = matches!(kind, Arrow | FlamingArrow | GoldenArrow | PurpleArrow);
                     if arrow && e.original.get("inGround") == Some(&Tag::Byte(1)) {
                         return true;
+                    }
+                    let bouncy = kind == Cannonball && e.original.contains_key("BtaRustBounceFuse");
+                    if bouncy && let Some(Tag::Byte(fuse)) = e.original.get_mut("BtaRustBounceFuse")
+                    {
+                        if *fuse <= 0 {
+                            blasts.push((p + DVec3::Y * 0.25, 1.5, false));
+                            return false;
+                        }
+                        *fuse -= 1;
                     }
                     let speed = e.velocity.length();
                     let block = physics::raycast_block(world, p, e.velocity, speed);
@@ -525,11 +553,26 @@ impl Entities {
                         }
                         true
                     } else if let Some((_, id, k)) = actor {
-                        hits.push((id, k, damage, dir * 0.4));
+                        hits.push((id, k, damage, dir * 0.4, owner == Some(0)));
                         true
                     } else {
                         false
                     };
+                    if bouncy
+                        && !struck
+                        && let Some(hit) = block
+                    {
+                        let (x, y, z) = hit.face.normal();
+                        let normal = DVec3::new(x.into(), y.into(), z.into());
+                        let incident = e.velocity.dot(normal);
+                        e.state.position += dir * hit.distance + normal * 0.001;
+                        e.velocity =
+                            (e.velocity - normal * incident) * 0.6 - normal * incident * 0.4;
+                        if hit.face == crate::Direction::Up && incident.abs() < 0.25 {
+                            e.velocity = DVec3::ZERO;
+                        }
+                        return true;
+                    }
                     if struck || block.is_some() {
                         e.state.position += dir
                             * actor
@@ -544,8 +587,12 @@ impl Entities {
                             };
                             hatch.extend(std::iter::repeat_n(e.state.position, count));
                         }
-                        if kind == Fireball {
-                            blasts.push((e.state.position + DVec3::Y * 0.5, 1.5));
+                        if kind == Fireball || kind == Cannonball && (block.is_some() || bouncy) {
+                            blasts.push((
+                                e.state.position + DVec3::Y * 0.5,
+                                1.5,
+                                kind == Fireball && owner != Some(0),
+                            ));
                         }
                         if !arrow || struck {
                             return false;
@@ -573,6 +620,7 @@ impl Entities {
                         e.velocity *= f64::from(drag);
                         e.velocity.y -= f64::from(match kind {
                             GoldenArrow => 0.02f32,
+                            Cannonball if bouncy => 0.06,
                             Cannonball => 0.09,
                             Fireball => 0.,
                             _ => 0.03,
@@ -763,7 +811,7 @@ impl Entities {
                     e.wander = e.wander.saturating_sub(1);
                     if delta.length_squared() < 1.5 * 1.5 && e.wander == 0 {
                         if let Some(&(id, species, _)) = target {
-                            hits.push((id, species, 4, delta.normalize_or_zero() * 0.2));
+                            hits.push((id, species, 4, delta.normalize_or_zero() * 0.2, false));
                             e.wander = 20;
                         } else if angry {
                             let before = player.health;
@@ -787,8 +835,10 @@ impl Entities {
         for (id, species) in attackers {
             self.alert_wolves(world, player.position, id, species, false);
         }
-        for (id, k, damage, push) in hits {
-            self.hurt_actor(id, k, damage, push);
+        for (id, k, damage, push, from_player) in hits {
+            if self.hurt_actor(id, k, damage, push) && from_player {
+                player.score = player.score.saturating_add(k.kill_score());
+            }
         }
         for p in hatch {
             self.spawn(EntityKind::Passive(MobKind::Chicken), p, DVec3::ZERO);

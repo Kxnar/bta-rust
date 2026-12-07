@@ -323,7 +323,8 @@ impl Sim {
                         },
                         |v| v.max_damage,
                     );
-                    let slot = &mut self.inventory.slots[usize::from(self.inventory.selected)];
+                    let i = self.inventory.active_slot_index();
+                    let slot = &mut self.inventory.slots[i];
                     if let Some(tool) = slot {
                         tool.meta = tool.meta.saturating_add(1);
                         if i32::from(tool.meta) > max {
@@ -379,7 +380,7 @@ impl Sim {
         }
         s.bucket_fill(kind, charges + 1);
         if s.count == 1 {
-            self.inventory.slots[usize::from(self.inventory.selected)] = Some(s);
+            self.inventory.slots[self.inventory.active_slot_index()] = Some(s);
         } else {
             self.inventory.take_one();
             s.count = 1;
@@ -398,7 +399,7 @@ impl Sim {
         if let Some((Milk, n)) = contents {
             if !self.player.creative {
                 s.bucket_fill(Milk, n - 1);
-                self.inventory.slots[usize::from(self.inventory.selected)] = Some(s);
+                self.inventory.slots[self.inventory.active_slot_index()] = Some(s);
             }
             return true;
         }
@@ -444,7 +445,7 @@ impl Sim {
             {
                 if !self.player.creative {
                     s.bucket_fill(state, n - 1);
-                    self.inventory.slots[usize::from(self.inventory.selected)] = Some(s);
+                    self.inventory.slots[self.inventory.active_slot_index()] = Some(s);
                 }
                 self.sounds.push((
                     p,
@@ -562,7 +563,14 @@ impl Sim {
             }
         }
     }
-    pub(super) fn sleep_at(&mut self, p: BlockPos) {
+    pub fn sleep_at(&mut self, p: BlockPos) {
+        if self.player.dead
+            || self.player.sleeping
+            || self.player.position.distance_squared(effects::center(p))
+                > self.player.reach().powi(2)
+        {
+            return;
+        }
         let m = self.world.meta(p);
         let dir = crate::redstone::repeater_input(m);
         let (head, foot) = if m & 8 == 0 {
@@ -577,25 +585,101 @@ impl Sim {
             self.world.set_block(head, AIR, 0);
             self.world.set_block(foot, AIR, 0);
             self.award("sleep_nether");
+            self.feedback.push("The bed exploded.".into());
             self.explode(effects::center(p), 5.);
             return;
         }
         let center = effects::center(head);
-        if self.sky_darkness(0.) < 4
-            || self.entities.extended_entities().any(|e| {
-                matches!(e.pose.kind,entities::WorldEntityKind::Mob(k) if (k as u8)<30)
-                    && (e.pose.position - center)
-                        .abs()
-                        .cmple(DVec3::new(8., 5., 8.))
-                        .all()
-            })
-        {
+        if self.world.meta(head) & 4 != 0 {
+            self.feedback.push("This bed is occupied.".into());
+            return;
+        }
+        self.bed_spawn = Some(head);
+        if !self.rule_or("allowSleeping", true) {
+            self.feedback
+                .push("Sleeping is disabled in this world.".into());
+            return;
+        }
+        if self.sky_darkness(0.) < 4 && self.weather().current != Weather::Storm {
+            self.feedback.push("You can only sleep at night.".into());
+            return;
+        }
+        if self.entities.extended_entities().any(|e| {
+            matches!(e.pose.kind,entities::WorldEntityKind::Mob(k) if (k as u8)<30)
+                && (e.pose.position - center)
+                    .abs()
+                    .cmple(DVec3::new(8., 5., 8.))
+                    .all()
+        }) {
+            self.feedback
+                .push("You cannot sleep while monsters are nearby.".into());
+            return;
+        }
+        self.player.sleeping = true;
+        self.player.sleep_ticks = 0;
+        self.player.sleep_pos = Some(head);
+        self.player.position = center;
+        self.player.velocity = DVec3::ZERO;
+        self.world.set_block(head, 610, self.world.meta(head) | 4);
+    }
+    pub fn drain_feedback(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.feedback)
+    }
+    fn safe_exit(&self, p: BlockPos) -> Option<DVec3> {
+        for dy in [0, 1, -1] {
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    let q = offset(p, dx, dy, dz);
+                    let pos = effects::center(q) - DVec3::Y * 0.5;
+                    let body = Player::new(pos).bounds();
+                    if self.world.contains(q)
+                        && self
+                            .world
+                            .blocks
+                            .is_solid(self.world.block(q.offset(Direction::Down)))
+                        && physics::obstacles(&self.world, body).is_empty()
+                        && !self.world.blocks.is_liquid(self.world.block(q))
+                    {
+                        return Some(pos);
+                    }
+                }
+            }
+        }
+        None
+    }
+    pub(super) fn respawn_position(&self) -> DVec3 {
+        self.bed_spawn
+            .and_then(|p| self.safe_exit(p))
+            .unwrap_or(self.spawn_position)
+    }
+    pub fn wake_up(&mut self) {
+        if let Some(head) = self.player.sleep_pos.take() {
+            if self.world.block(head) == 610 {
+                self.world.set_block(head, 610, self.world.meta(head) & !4);
+            }
+            self.player.position = self
+                .safe_exit(head)
+                .unwrap_or(effects::center(head) + DVec3::Y * 0.5);
+        }
+        self.player.sleeping = false;
+        self.player.sleep_ticks = 0;
+    }
+    pub(super) fn tick_sleep(&mut self) {
+        let Some(head) = self.player.sleep_pos else {
+            return;
+        };
+        if self.world.block(head) != 610 || self.player.dead {
+            self.wake_up();
+            return;
+        }
+        self.player.sleep_ticks = self.player.sleep_ticks.saturating_add(1);
+        if self.player.sleep_ticks < 100 {
             return;
         }
         let tomorrow = self.seasons.time.saturating_add(24000);
         let sunrise = 6000 - (24000. * self.seasons.day_length()) as i64 / 2;
         self.seasons.time = tomorrow - tomorrow % 24000 + sunrise + 1000;
-        self.spawn_position = center + DVec3::Y * 0.5;
         self.bed_spawn = Some(head);
+        self.wake_up();
     }
 }

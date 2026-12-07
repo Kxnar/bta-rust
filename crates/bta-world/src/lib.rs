@@ -40,9 +40,10 @@ pub use bta_core::{
 };
 pub use input::{InputCommand, InputFrame};
 pub use inventory::{Inventory, ItemStack};
+pub use lighting::lightmap_for_world;
 pub use player::Player;
 pub use seasons::SeasonState;
-pub use sim::{Sim, SimEvent};
+pub use sim::{PlacementMode, Sim, SimEvent};
 pub use storage::WorldStorage;
 pub use world::{SectionNeighborhood, World};
 pub use worldgen::{WorldGenerator, WorldType};

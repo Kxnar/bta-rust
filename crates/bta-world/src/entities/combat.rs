@@ -188,7 +188,7 @@ impl Entities {
         player: &mut Player,
         ticks: u64,
     ) -> Vec<(DVec3, f32)> {
-        let peaceful = w.storage.as_ref().is_some_and(|s| s.level.difficulty == 0);
+        let peaceful = w.difficulty == 0;
         let mut blasts = Vec::new();
         let mut shots = Vec::new();
         let mut attackers = Vec::new();
@@ -381,7 +381,7 @@ impl Entities {
 }
 
 impl Entities {
-    pub(crate) fn animals(&mut self, w: &mut World) {
+    pub(crate) fn animals(&mut self, w: &mut World, mob_griefing: bool) {
         let mut drops = Vec::new();
         for e in &mut self.list {
             let pos = e.state.position;
@@ -424,7 +424,9 @@ impl Entities {
                         } else if *n >= 437 {
                             *n = 0;
                             e.original.insert("Sheared".into(), Tag::Byte(0));
-                            w.set_block(tile, crate::ids::DIRT, 0);
+                            if mob_griefing {
+                                w.set_block(tile, crate::ids::DIRT, 0);
+                            }
                         } else if *n > 400 {
                             e.velocity.x = 0.;
                             e.velocity.z = 0.;

@@ -4,9 +4,45 @@ use crate::{
     inventory::{Furnace, ItemStack},
     machines::{BlastFurnace, Trommel},
 };
-use bta_core::nbt::NbtTag as Tag;
+use bta_core::nbt::{Compound, NbtTag as Tag};
+use std::collections::BTreeMap;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Container {
+    Basket {
+        items: BTreeMap<(u16, i16), u32>,
+    },
+    Flag {
+        pixels: [u8; 384],
+        colors: [Option<ItemStack>; 3],
+    },
+    Activator {
+        slots: [Option<ItemStack>; 9],
+        stack_selector: u8,
+    },
+    Sensor {
+        range: i32,
+        active: bool,
+    },
+    Seat {
+        occupied: bool,
+    },
+    Timer {
+        delay: u16,
+        remaining: u16,
+    },
+    FlowerJar {
+        flower_id: u16,
+        flower_meta: u8,
+    },
+    JarButterfly {
+        color: u8,
+    },
+    MeshGold {
+        filter: Option<ItemStack>,
+    },
+    NoteBlock {
+        note: u8,
+    },
     Chest([Option<ItemStack>; 27]),
     Furnace(Furnace),
     BlastFurnace(BlastFurnace),
@@ -14,11 +50,43 @@ pub enum Container {
     Dispenser([Option<ItemStack>; 9]),
     Sign([String; 4]),
     Jukebox(Option<u16>),
-    MobSpawner { entity_id: String, delay: i16 },
+    MobSpawner {
+        entity_id: String,
+        delay: i16,
+    },
 }
 impl Container {
     pub(crate) fn empty(id: u16) -> Option<Self> {
         match id {
+            900 => Some(Self::Basket {
+                items: Default::default(),
+            }),
+            712 => Some(Self::Flag {
+                pixels: [0; 384],
+                colors: [None; 3],
+            }),
+            561 => Some(Self::Activator {
+                slots: [None; 9],
+                stack_selector: 0,
+            }),
+            500 | 501 => Some(Self::Sensor {
+                range: 4,
+                active: id == 501,
+            }),
+            611 => Some(Self::Seat { occupied: false }),
+            512 => Some(Self::Timer {
+                delay: 2,
+                remaining: 2,
+            }),
+            874 => Some(Self::FlowerJar {
+                flower_id: 0,
+                flower_meta: 0,
+            }),
+            920..=923 => Some(Self::JarButterfly {
+                color: (id - 920) as u8,
+            }),
+            601 => Some(Self::MeshGold { filter: None }),
+            NOTE_BLOCK => Some(Self::NoteBlock { note: 0 }),
             680..=683 => Some(Self::Chest([None; 27])),
             FURNACE_STONE_IDLE | FURNACE_STONE_ACTIVE => Some(Self::Furnace(Furnace::default())),
             FURNACE_BLAST_IDLE | FURNACE_BLAST_ACTIVE => {
@@ -41,8 +109,9 @@ impl Container {
             Self::Furnace(f) => vec![f.input, f.fuel, f.output],
             Self::BlastFurnace(f) => f.slots.to_vec(),
             Self::Trommel(t) => t.slots.to_vec(),
-            Self::Dispenser(s) => s.to_vec(),
-            Self::Sign(_) | Self::Jukebox(_) | Self::MobSpawner { .. } => Vec::new(),
+            Self::Dispenser(s) | Self::Activator { slots: s, .. } => s.to_vec(),
+            Self::Flag { colors, .. } => colors.to_vec(),
+            _ => Vec::new(),
         }
     }
     pub(crate) fn slot_mut(
@@ -52,7 +121,8 @@ impl Container {
     ) -> Option<&mut Option<ItemStack>> {
         match self {
             Self::Chest(s) => s.get_mut(slot),
-            Self::Dispenser(s) => s.get_mut(slot),
+            Self::Dispenser(s) | Self::Activator { slots: s, .. } => s.get_mut(slot),
+            Self::Flag { colors, .. } => colors.get_mut(slot),
             Self::Trommel(t) => t.slots.get_mut(slot),
             Self::BlastFurnace(f) if !deposit || slot != 3 => f.slots.get_mut(slot),
             Self::Furnace(f) => match slot {
@@ -67,6 +137,56 @@ impl Container {
     pub(crate) fn decode(t: &Tag) -> Option<Self> {
         let ticks = |k| t.get_short(k).unwrap_or(0).max(0) as u16;
         match t.get_string("id")? {
+            "minecraft:basket" => {
+                let mut items = BTreeMap::<_, u32>::new();
+                for tag in t.get_list("Items").unwrap_or_default() {
+                    if let Some((key, n)) = basket_entry(tag) {
+                        *items.entry(key).or_default() += n;
+                    }
+                }
+                Some(Self::Basket { items })
+            }
+            "minecraft:flag" => {
+                let packed = t.get_byte_array("Colors").unwrap_or_default();
+                let pixels = std::array::from_fn(|i| {
+                    packed.get(i / 4).copied().unwrap_or(0) >> (i % 4 * 2) & 3
+                });
+                Some(Self::Flag {
+                    pixels,
+                    colors: decode_slots(t),
+                })
+            }
+            "minecraft:activator" => Some(Self::Activator {
+                slots: decode_slots(t),
+                stack_selector: t.get_byte("Selector").unwrap_or(0) as u8 % 9,
+            }),
+            "minecraft:sensor" => Some(Self::Sensor {
+                range: t.get_int("BtaRustRange").unwrap_or(4),
+                active: t.get_byte("BtaRustActive") == Some(1),
+            }),
+            "minecraft:seat" => Some(Self::Seat {
+                occupied: t.get_byte("BtaRustOccupied") == Some(1),
+            }),
+            "minecraft:timer" => Some(Self::Timer {
+                delay: t.get_short("BtaRustDelay").unwrap_or(2) as u16,
+                remaining: t.get_short("BtaRustRemaining").unwrap_or(2) as u16,
+            }),
+            "minecraft:jar_flower" => Some(Self::FlowerJar {
+                flower_id: t.get_int("PlantedId").unwrap_or(0) as u16,
+                flower_meta: t.get_byte("PlantedData").unwrap_or(0) as u8,
+            }),
+            "minecraft:jar_butterfly" => Some(Self::JarButterfly {
+                color: t.get_byte("color").unwrap_or(0) as u8,
+            }),
+            "minecraft:mesh_gold" => Some(Self::MeshGold {
+                filter: t
+                    .get("item")
+                    .filter(|_| t.get_byte("hasItem") == Some(1))
+                    .and_then(crate::save_state::stack),
+            }),
+            "minecraft:noteblock" | "Music" => Some(Self::NoteBlock {
+                note: t.get_byte("note").unwrap_or(0).clamp(0, 24) as u8,
+            }),
             "minecraft:chest" | "Chest" => Some(Self::Chest(decode_slots(t))),
             "minecraft:furnace" | "Furnace" => {
                 let [input, fuel, output] = decode_slots(t);
@@ -115,6 +235,74 @@ impl Container {
     pub(crate) fn encode(&self, p: BlockPos, old: Option<&Tag>) -> Tag {
         let mut fields = old.and_then(Tag::as_compound).cloned().unwrap_or_default();
         let id = match self {
+            Self::Basket { items } => {
+                fields.insert("Items".into(), basket_tags(items, old));
+                "minecraft:basket"
+            }
+            Self::Flag { pixels, .. } => {
+                let packed = pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|p| {
+                        p.iter()
+                            .enumerate()
+                            .fold(0, |b, (i, v)| b | (v & 3) << (2 * i))
+                    })
+                    .collect();
+                fields.entry("Flip".into()).or_insert(Tag::Byte(1));
+                fields.insert("Colors".into(), Tag::ByteArray(packed));
+                "minecraft:flag"
+            }
+            Self::Activator { stack_selector, .. } => {
+                fields.insert("Selector".into(), Tag::Byte(*stack_selector as i8));
+                "minecraft:activator"
+            }
+            Self::Sensor { range, active } => {
+                fields.insert("BtaRustRange".into(), Tag::Int(*range));
+                fields.insert("BtaRustActive".into(), Tag::Byte((*active).into()));
+                "minecraft:sensor"
+            }
+            Self::Seat { occupied } => {
+                fields.insert("BtaRustOccupied".into(), Tag::Byte((*occupied).into()));
+                "minecraft:seat"
+            }
+            Self::Timer { delay, remaining } => {
+                fields.insert("BtaRustDelay".into(), Tag::Short(*delay as i16));
+                fields.insert("BtaRustRemaining".into(), Tag::Short(*remaining as i16));
+                "minecraft:timer"
+            }
+            Self::FlowerJar {
+                flower_id,
+                flower_meta,
+            } => {
+                fields.insert("PlantedId".into(), Tag::Int(i32::from(*flower_id)));
+                fields.insert("PlantedData".into(), Tag::Byte(*flower_meta as i8));
+                "minecraft:jar_flower"
+            }
+            Self::JarButterfly { color } => {
+                fields.insert("color".into(), Tag::Byte(*color as i8));
+                "minecraft:jar_butterfly"
+            }
+            Self::MeshGold { filter } => {
+                fields.insert("hasItem".into(), Tag::Byte(filter.is_some().into()));
+                if let Some(s) = filter {
+                    fields.insert(
+                        "item".into(),
+                        Tag::Compound(crate::save_state::write_stack(
+                            *s,
+                            old.and_then(|t| t.get("item")),
+                        )),
+                    );
+                } else {
+                    fields.remove("item");
+                }
+                "minecraft:mesh_gold"
+            }
+            Self::NoteBlock { note } => {
+                fields.insert("note".into(), Tag::Byte((*note).min(24) as i8));
+                "minecraft:noteblock"
+            }
             Self::Chest(_) => "minecraft:chest",
             Self::Dispenser(_) => "minecraft:dispenser",
             Self::Furnace(_) => "minecraft:furnace",
@@ -157,32 +345,34 @@ impl Container {
                 fields.insert(k.into(), Tag::Short(n as i16));
             }
         }
-        let items = self
-            .slots()
-            .into_iter()
-            .enumerate()
-            .filter_map(|(slot, s)| {
-                let s = s?;
-                let prev = old
-                    .and_then(|t| t.get_list("Items"))
-                    .and_then(|v| v.iter().find(|t| t.get_byte("Slot") == Some(slot as i8)));
-                let mut v = crate::save_state::write_stack(s, prev);
-                v.insert("Slot".into(), Tag::Byte(slot as i8));
-                Some(Tag::Compound(v))
-            })
-            .collect();
+        if !self.slots().is_empty() {
+            let items = self
+                .slots()
+                .into_iter()
+                .enumerate()
+                .filter_map(|(slot, s)| {
+                    let s = s?;
+                    let prev = old
+                        .and_then(|t| t.get_list("Items"))
+                        .and_then(|v| v.iter().find(|t| t.get_byte("Slot") == Some(slot as i8)));
+                    let mut v = crate::save_state::write_stack(s, prev);
+                    v.insert("Slot".into(), Tag::Byte(slot as i8));
+                    Some(Tag::Compound(v))
+                })
+                .collect();
+            fields.insert(
+                "Items".into(),
+                Tag::List {
+                    elem_tag: 10,
+                    items,
+                },
+            );
+        }
         for (k, t) in [
             ("x", Tag::Int(p.x)),
             ("y", Tag::Int(p.y)),
             ("z", Tag::Int(p.z)),
             ("id", Tag::String(id.into())),
-            (
-                "Items",
-                Tag::List {
-                    elem_tag: 10,
-                    items,
-                },
-            ),
         ] {
             fields.insert(k.into(), t);
         }
@@ -208,4 +398,54 @@ pub(crate) fn decode_slots<const N: usize>(t: &Tag) -> [Option<ItemStack>; N] {
         }
     }
     out
+}
+
+fn basket_entry(t: &Tag) -> Option<((u16, i16), u32)> {
+    Some((
+        (
+            t.get_short("id")? as u16,
+            t.get_short("Damage").unwrap_or(0),
+        ),
+        u32::try_from(t.get_short("Count")?).ok()?,
+    ))
+}
+
+// Java can store several distinct item tags with the same id and damage.
+// Keep each original compound while distributing the new aggregate count.
+fn basket_tags(items: &BTreeMap<(u16, i16), u32>, old: Option<&Tag>) -> Tag {
+    let mut remaining = items.clone();
+    let mut tags = Vec::new();
+    for original in old.and_then(|t| t.get_list("Items")).unwrap_or_default() {
+        let Some((key, count)) = basket_entry(original) else {
+            tags.push(original.clone());
+            continue;
+        };
+        let Some(total) = remaining.get_mut(&key) else {
+            continue;
+        };
+        let kept = count.min(*total);
+        if kept > 0 {
+            let mut t = original.as_compound().unwrap().clone();
+            t.insert("Count".into(), Tag::Short(kept as i16));
+            tags.push(Tag::Compound(t));
+            *total -= kept;
+        }
+    }
+    for ((id, meta), n) in remaining {
+        if n == 0 {
+            continue;
+        }
+        let fields = Compound::from([
+            ("Version".into(), Tag::Int(19135)),
+            ("Data".into(), Tag::Compound(Compound::new())),
+            ("id".into(), Tag::Short(id as i16)),
+            ("Damage".into(), Tag::Short(meta)),
+            ("Count".into(), Tag::Short(n.min(i16::MAX as u32) as i16)),
+        ]);
+        tags.push(Tag::Compound(fields));
+    }
+    Tag::List {
+        elem_tag: 10,
+        items: tags,
+    }
 }

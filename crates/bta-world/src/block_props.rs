@@ -3,6 +3,10 @@ use bta_core::registry::RegistryBundle;
 use std::sync::Arc;
 const CORE: &[(u16, f32)] = &[
     (STONE, 1.5),
+    (70, 0.4),
+    (111, 0.8),
+    (550, 1.5),
+    (620, 4.),
     (90, 2.00),
     (91, 2.00),
     (230, 0.60),
@@ -355,7 +359,10 @@ impl BlockTable {
                         p.absorption = 255;
                     }
                 }
-                FIRE
+                70
+                | 111
+                | 620
+                | FIRE
                 | PORTAL_NETHER
                 | MUSHROOM_RED
                 | MUSHROOM_BROWN

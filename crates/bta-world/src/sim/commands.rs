@@ -2,7 +2,7 @@ use super::*;
 use crate::entities::WorldEntityKind;
 use bta_core::nbt::NbtTag as Tag;
 
-const COMMANDS: &str = "/gamemode /time /weather /tp /give /setblock /seed /summon /kill /clear /gamerule /spawn /help";
+const COMMANDS: &str = "/gamemode /time /weather /tp /give /setblock /seed /summon /kill /clear /gamerule /spawn /spawnpoint /heal /difficulty /score /fill /help";
 fn position(args: &[&str], base: DVec3) -> Option<DVec3> {
     let [x, y, z] = args else { return None };
     let coordinate = |text: &str, start: f64| match text.strip_prefix('~') {
@@ -51,7 +51,112 @@ impl Sim {
                 let p = position(xyz, self.player.position).ok_or("Usage: /tp x y z")?;
                 self.teleport(p)
             }
-            ["spawn"] => self.teleport(self.spawn_position),
+            ["spawn"] => self.teleport(self.respawn_position()),
+            ["spawnpoint", xyz @ ..] => {
+                let v = if xyz.is_empty() {
+                    self.player.position
+                } else {
+                    position(xyz, self.player.position).ok_or("Invalid position")?
+                }
+                .floor()
+                .as_ivec3();
+                if !(0..self.world.generator.world_type.height() as i32).contains(&v.y) {
+                    return Err("Y outside world");
+                }
+                self.bed_spawn = Some(BlockPos {
+                    x: v.x,
+                    y: v.y,
+                    z: v.z,
+                });
+                Ok(format!("Spawn point {} {} {}", v.x, v.y, v.z))
+            }
+            ["heal", rest @ ..] if rest.len() <= 1 => {
+                let hp = rest
+                    .first()
+                    .map_or(Ok(20), |s| s.parse::<i32>())
+                    .map_err(|_| "Invalid health")?;
+                if hp <= 0 {
+                    return Err("Expected a positive health amount");
+                }
+                self.player.heal(hp);
+                Ok(format!("Health {}", self.player.health))
+            }
+            ["score"] => Ok(self.player.score.to_string()),
+            ["score", action, n] => {
+                let n = n.parse::<i32>().map_err(|_| "Invalid score")?;
+                self.player.score = match *action {
+                    "set" => n,
+                    "add" => self
+                        .player
+                        .score
+                        .checked_add(n)
+                        .ok_or("Score exceeds range")?,
+                    _ => return Err("Expected set or add"),
+                };
+                Ok(self.player.score.to_string())
+            }
+            ["difficulty", rest @ ..] if rest.len() <= 1 => {
+                if let Some(v) = rest.first() {
+                    if self
+                        .world
+                        .storage
+                        .as_ref()
+                        .is_some_and(|s| s.level.difficulty_lock)
+                    {
+                        return Err("Difficulty is locked");
+                    }
+                    self.world.difficulty = match *v {
+                        "0" | "peaceful" => 0,
+                        "1" | "easy" => 1,
+                        "2" | "normal" => 2,
+                        "3" | "hard" => 3,
+                        _ => return Err("Unknown difficulty"),
+                    };
+                    if let Some(store) = &mut self.world.storage {
+                        store.level.difficulty = self.world.difficulty;
+                    }
+                }
+                Ok(self.world.difficulty.to_string())
+            }
+            ["fill", x, y, z, x2, y2, z2, block, rest @ ..] if rest.len() <= 1 => {
+                let pos = |xyz: &[&str]| {
+                    position(xyz, self.player.position)
+                        .map(|v| v.floor().as_ivec3())
+                        .ok_or("Invalid position")
+                };
+                let a = pos(&[x, y, z])?;
+                let b = pos(&[x2, y2, z2])?;
+                let lo = a.min(b);
+                let hi = a.max(b);
+                if lo.y < 0 || hi.y >= self.world.generator.world_type.height() as i32 {
+                    return Err("Y outside world");
+                }
+                let d = (hi - lo + 1).as_i64vec3();
+                if d.x.saturating_mul(d.y).saturating_mul(d.z) > 32768 {
+                    return Err("Fill exceeds 32768 blocks");
+                }
+                let id = self.lookup_id(block, true).ok_or("Unknown block")?;
+                let meta = rest
+                    .first()
+                    .map_or(Ok(0), |v| v.parse::<u8>())
+                    .map_err(|_| "Invalid metadata")?;
+                self.world
+                    .ensure_chunks(
+                        (lo.x >> 4..=hi.x >> 4)
+                            .flat_map(|x| (lo.z >> 4..=hi.z >> 4).map(move |z| ChunkPos { x, z })),
+                    )
+                    .map_err(|_| "Could not load chunks")?;
+                let mut changed = 0;
+                for y in lo.y..=hi.y {
+                    for z in lo.z..=hi.z {
+                        for x in lo.x..=hi.x {
+                            changed +=
+                                usize::from(self.world.set_block(BlockPos { x, y, z }, id, meta));
+                        }
+                    }
+                }
+                Ok(format!("Filled {changed} blocks"))
+            }
             ["gamemode", mode] => {
                 let creative = match *mode {
                     "0" | "survival" | "s" => false,
@@ -156,8 +261,9 @@ impl Sim {
             }
             ["gamerule", name, rest @ ..] if rest.len() <= 1 => {
                 let default = match *name {
-                    "keepInventory" => false,
-                    "doWeatherCycle" | "doDaylightCycle" | "doMobSpawning" => true,
+                    "keepInventory" | "doInstantHealing" | "treecapitator" => false,
+                    "allowSleeping" | "mobGriefing" | "doWeatherCycle" | "doDaylightCycle"
+                    | "doMobSpawning" => true,
                     _ => return Err("Unknown game rule"),
                 };
                 if let Some(value) = rest.first() {

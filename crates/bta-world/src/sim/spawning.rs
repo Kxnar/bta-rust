@@ -113,13 +113,14 @@ impl Sim {
             Category::Ambient,
         ] {
             let hostile = cat == Category::Monster;
-            if self.world.storage.as_ref().is_some_and(|s| {
-                hostile && s.level.difficulty == 0
-                    || s.level
+            if (hostile && self.world.difficulty == 0)
+                || self.world.storage.as_ref().is_some_and(|s| {
+                    s.level
                         .spawn_config
                         .get(if hostile { "hostile" } else { "passive" })
                         == Some(&bta_core::nbt::NbtTag::Byte(0))
-            }) {
+                })
+            {
                 continue;
             }
             if mobs.iter().filter(|&&k| Category::of(k) == cat).count()

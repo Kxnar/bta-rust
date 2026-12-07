@@ -717,3 +717,462 @@ fn live_season_calendar() {
 }
 
 mod gameplay;
+
+#[test]
+fn live_world_lightmap_settings() {
+    if !jar_present() {
+        return;
+    }
+    let worlds = [
+        (WorldType::OverworldDefault, 0.05),
+        (WorldType::Nether, 0.15),
+    ];
+    let cases = worlds.map(|(kind, _)| vec!["world_lightmap".into(), oracle_key(kind), "0".into()]);
+    let bytes = live_oracle(&cases);
+    assert_eq!(bytes.len(), 24 * 768);
+    let mut records = bytes.as_chunks::<768>().0.iter();
+    for (kind, min_light) in worlds {
+        for setting in [0., 0.5, 1.] {
+            for color in [false, true] {
+                for lightning in [false, true] {
+                    let map = bta_world::lighting::lightmap_for_world(
+                        4.375, 0.65, setting, color, min_light, lightning,
+                    );
+                    let expected = records.next().unwrap();
+                    for (i, (a, b)) in map
+                        .as_flattened()
+                        .as_flattened()
+                        .iter()
+                        .zip(expected)
+                        .enumerate()
+                    {
+                        assert_eq!(
+                            a, b,
+                            "{kind:?} setting {setting} color {color} flash {lightning} channel {i}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn live_survival_controls_and_items() {
+    use bta_world::{
+        BlockPos, InputCommand, InputFrame, Inventory, ItemStack, Player, Sim, World, ids::*,
+    };
+    use glam::DVec3;
+    if !jar_present() {
+        return;
+    }
+    let raw = live_oracle(&[vec!["survival".into(), "FLAT".into(), "0".into()]]);
+    let rows = String::from_utf8(raw).unwrap();
+    let mut sim = Sim::new(World::new(0, WorldType::Flat)).unwrap();
+    sim.execute_command("/gamerule doMobSpawning false");
+    let start = DVec3::new(8.5, 80.5, 8.5);
+    let mut inv = Inventory::default();
+    for (i, slot) in inv.slots.iter_mut().enumerate() {
+        *slot = Some(ItemStack {
+            id: FOOD_APPLE,
+            count: 1,
+            meta: i as i16,
+        });
+    }
+    inv.select(3);
+    let mut cycles = 0;
+    let use_item = |sim: &mut Sim| {
+        sim.step(InputFrame {
+            use_pressed: true,
+            ..Default::default()
+        })
+        .unwrap()
+    };
+    let mut count = 0;
+    for line in rows.lines() {
+        let row: Vec<_> = line.split_whitespace().collect();
+        let int = |i: usize| row[i].parse::<i32>().unwrap();
+        let num = |i: usize| row[i].parse::<f64>().unwrap();
+        match row[0] {
+            "paint" => {
+                let p = BlockPos { x: 8, y: 80, z: 10 };
+                sim.world.set_block(p, int(1) as u16, 1);
+                let mut brush = ItemStack::new(PAINTBRUSH, 1);
+                brush.set_brush_color(Some(2));
+                sim.inventory.slots[0] = Some(brush);
+                assert!(sim.paint_block(p));
+                assert_eq!(
+                    (i32::from(sim.world.block(p)), i32::from(sim.world.meta(p))),
+                    (int(2), int(3)),
+                    "{line}"
+                );
+                assert_eq!(
+                    i32::from(sim.inventory.held().unwrap().meta & 127),
+                    int(4),
+                    "{line}"
+                );
+                sim.world.set_block(p, AIR, 0);
+            }
+            "food" => {
+                let id = int(1) as u16;
+                assert_eq!(
+                    bta_world::inventory::food_properties(id),
+                    Some((int(2), int(3) as u8, int(4) as u16))
+                );
+                sim.player = Player::new(start);
+                sim.player.health = 1;
+                sim.inventory.slots[0] = Some(ItemStack::new(id, 1));
+                use_item(&mut sim);
+                let ticks = int(3);
+                assert_eq!(
+                    sim.player.health,
+                    if ticks == 0 { (1 + int(2)).min(20) } else { 1 }
+                );
+                assert_eq!(
+                    sim.player.queued_healing(),
+                    if ticks == 0 { 0 } else { int(2) }
+                );
+                assert_eq!(
+                    sim.inventory.held().map(|s| s.id),
+                    (id == FOOD_STEW_MUSHROOM).then_some(BOWL)
+                );
+                if ticks > 0 {
+                    for _ in 0..ticks {
+                        sim.player.tick(&sim.world, &Default::default());
+                    }
+                    assert_eq!(sim.player.health, 2);
+                }
+            }
+            "bites" => {
+                let p = BlockPos { x: 8, y: 80, z: 10 };
+                sim.world.set_block(p, int(1) as u16, 0);
+                for n in 1..=int(2) {
+                    sim.player = Player::new(DVec3::new(8.85, 82., 10.85));
+                    sim.player.pitch = 90.;
+                    sim.player.health = 1;
+                    use_item(&mut sim);
+                    assert_eq!(sim.player.health, 1 + int(3), "{line} bite {n}");
+                    assert_eq!(sim.world.block(p) == AIR, n == int(2));
+                }
+            }
+            "row" => {
+                inv.cycle_hotbar_row(cycles >= 4);
+                cycles += 1;
+                assert_eq!(
+                    (
+                        i32::from(inv.hotbar_offset),
+                        inv.active_slot_index() as i32,
+                        i32::from(inv.held().unwrap().meta)
+                    ),
+                    (int(1), int(2), int(3))
+                );
+            }
+            "fly" => {
+                sim.player = Player::new(start);
+                sim.player.creative = true;
+                sim.step(InputFrame {
+                    forward: 1.,
+                    jump: true,
+                    commands: vec![
+                        InputCommand::ToggleNoclip,
+                        InputCommand::SetFlightSpeed(num(1) as f32),
+                        InputCommand::SetFlightSmoothness(num(2) as f32),
+                    ],
+                    ..Default::default()
+                })
+                .unwrap();
+                assert!(
+                    (sim.player.velocity.y - num(3)).abs() < 1e-6,
+                    "{line}: {:?}",
+                    sim.player.velocity
+                );
+                assert!(
+                    (sim.player.velocity.z - num(4)).abs() < 1e-6,
+                    "{line}: {:?}",
+                    sim.player.velocity
+                );
+            }
+            "climb" => {
+                let id = int(1) as u16;
+                for y in 78..=82 {
+                    sim.world.set_block(BlockPos { x: 8, y, z: 8 }, id, 2);
+                }
+                sim.player = Player::new(start);
+                sim.player.velocity.y = -1.;
+                sim.player.tick(&sim.world, &Default::default());
+                assert!((sim.player.velocity.y - num(2)).abs() < 1e-8);
+                sim.player.tick(
+                    &sim.world,
+                    &InputFrame {
+                        jump: true,
+                        ..Default::default()
+                    },
+                );
+                assert!((sim.player.velocity.y - num(3)).abs() < 1e-8);
+                for y in 78..=82 {
+                    sim.world.set_block(BlockPos { x: 8, y, z: 8 }, AIR, 0);
+                }
+            }
+            "web" => {
+                sim.world.set_block(BlockPos { x: 8, y: 80, z: 8 }, 620, 0);
+                sim.player = Player::new(start);
+                sim.player.fall_distance = 10.;
+                sim.player.tick(&sim.world, &Default::default());
+                assert!(sim.player.stuck_in_cobweb);
+                assert_eq!(sim.player.fall_distance, 0.);
+                sim.player.velocity = DVec3::new(0.4, -0.5, 0.4);
+                sim.player.tick(&sim.world, &Default::default());
+                assert!(
+                    (sim.player.position - start - DVec3::new(num(1), num(2), num(1))).length()
+                        < 1e-7
+                );
+            }
+            "spike" => {
+                sim.world.set_block(BlockPos { x: 8, y: 80, z: 8 }, 550, 2);
+                sim.player = Player::new(start);
+                let sneak = row[1] == "true";
+                for _ in 0..if sneak { 20 } else { 10 } {
+                    sim.player.position = start;
+                    sim.player.tick(
+                        &sim.world,
+                        &InputFrame {
+                            sneak,
+                            ..Default::default()
+                        },
+                    );
+                }
+                assert_eq!(sim.player.health, int(2));
+                assert_eq!(sim.player.stuck_in_spikes, row[3] == "true");
+            }
+            "quiver" => {
+                sim.player = Player::new(start + DVec3::Y * 10.);
+                sim.player.armor[1] = Some(ItemStack::new(int(1) as u16, 1));
+                sim.inventory.slots[0] = Some(ItemStack::new(16389, 1));
+                sim.inventory.slots[1] = Some(ItemStack::new(16390, 5));
+                use_item(&mut sim);
+                assert_eq!(i32::from(sim.player.armor[1].unwrap().meta), int(2));
+                assert_eq!(sim.inventory.slots[1].unwrap().count, 5);
+                let expected = if row[3] == "ProjectileArrowPurple" {
+                    "minecraft:arrow_purple"
+                } else {
+                    "minecraft:arrow"
+                };
+                assert!(
+                    sim.extended_entities()
+                        .any(|e| e.pose.kind.key() == expected),
+                    "{line}"
+                );
+            }
+            "load" | "fire" => {
+                if row[0] == "load" {
+                    sim.inventory.slots[0] = Some(ItemStack {
+                        id: HANDCANNON_UNLOADED,
+                        count: 1,
+                        meta: 6,
+                    });
+                    sim.inventory.slots[2] = Some(ItemStack::new(CHARGE_EXPLOSIVE, 1));
+                }
+                use_item(&mut sim);
+                let stack = sim.inventory.held().unwrap();
+                assert_eq!(
+                    (i32::from(stack.id), i32::from(stack.meta)),
+                    (int(1), int(2))
+                );
+                assert!(sim.inventory.slots[2].is_none());
+                if row[0] == "fire" {
+                    assert!(
+                        sim.extended_entities()
+                            .any(|e| e.pose.kind.key() == "minecraft:cannonball")
+                    );
+                }
+            }
+            _ => panic!("unexpected oracle record {line}"),
+        }
+        count += 1;
+    }
+    assert_eq!(count, 68);
+}
+
+#[test]
+fn live_typed_tiles() {
+    use bta_core::nbt::{NbtTag as Tag, read_named_root};
+    use bta_world::{BlockPos, ChunkPos, ItemStack, World, containers::Container};
+    if !jar_present() {
+        return;
+    }
+    let bytes = live_oracle(&[vec!["tiles".into(), "FLAT".into(), "0".into()]]);
+    let mut records = std::io::Cursor::new(&bytes);
+    let pos = |x| BlockPos { x, y: 80, z: 0 };
+    let mut w = World::new(0, WorldType::Flat);
+    let cp = ChunkPos { x: 0, z: 0 };
+    w.ensure_chunk(cp).unwrap();
+    let ids = [900, 712, 561, 500, 611, 512, 874, 922, 601, 530];
+    for (i, id) in ids.into_iter().enumerate() {
+        w.set_block(pos(i as i32), id, 0);
+    }
+    let mut chunk = w.chunk_data(cp).unwrap();
+    chunk.tile_entities.clear();
+    for i in 0..ids.len() {
+        let (_, mut t) = read_named_root(&mut records).unwrap();
+        if let Tag::Compound(fields) = &mut t {
+            if i == 9 {
+                assert_eq!(t_field_note(fields), Some(19));
+                fields.insert("id".into(), Tag::String("minecraft:noteblock".into()));
+                fields.extend([
+                    ("x".into(), Tag::Int(9)),
+                    ("y".into(), Tag::Int(80)),
+                    ("z".into(), Tag::Int(0)),
+                ]);
+            }
+            fields.insert("ExtraField".into(), Tag::Int(1234));
+        }
+        chunk.tile_entities.push(t);
+    }
+    fn t_field_note(fields: &bta_core::nbt::Compound) -> Option<i8> {
+        match fields.get("note") {
+            Some(Tag::Byte(v)) => Some(*v),
+            _ => None,
+        }
+    }
+    assert_eq!(records.position(), bytes.len() as u64);
+    let mut w = World::new(0, WorldType::Flat);
+    w.insert_chunk(chunk, false);
+    let apple = Some(ItemStack::new(16388, 3));
+    for i in 0..10 {
+        let value = w.container(pos(i)).unwrap();
+        match &value {
+            Container::Basket { items } => assert_eq!(items.get(&(16388, 0)), Some(&123)),
+            Container::Flag { pixels, colors } => {
+                assert!(pixels.iter().enumerate().all(|(i, &v)| v as usize == i % 4));
+                assert_eq!(colors[1], apple);
+            }
+            Container::Activator {
+                slots,
+                stack_selector,
+            } => {
+                assert_eq!(*stack_selector, 3);
+                assert_eq!(slots[1], apple);
+            }
+            Container::Sensor { active, .. } => assert!(!active),
+            Container::Seat { occupied } => assert!(!occupied),
+            Container::Timer { .. } => {}
+            Container::FlowerJar {
+                flower_id,
+                flower_meta,
+            } => assert_eq!((*flower_id, *flower_meta), (310, 2)),
+            Container::JarButterfly { color } => assert_eq!(*color, 2),
+            Container::MeshGold { filter } => assert_eq!(*filter, apple),
+            Container::NoteBlock { note } => assert_eq!(*note, 19),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(w.set_container(pos(i), value.clone()));
+        assert_eq!(w.container(pos(i)), Some(value));
+    }
+    assert!(
+        w.chunk_data(cp)
+            .unwrap()
+            .tile_entities
+            .iter()
+            .all(|t| t.get_int("ExtraField") == Some(1234))
+    );
+}
+
+#[test]
+fn live_bed_and_bouncy_cannonball() {
+    use bta_world::{BlockPos, InputFrame, Sim, World};
+    use glam::DVec3;
+    if !jar_present() {
+        return;
+    }
+    let output = live_oracle(&[vec!["lifecycle".into(), "FLAT".into(), "0".into()]]);
+    let mut sim = Sim::new(World::new(0, WorldType::Flat)).unwrap();
+    sim.execute_command("/gamerule doMobSpawning false");
+    let head = BlockPos { x: 8, y: 80, z: 8 };
+    sim.world.set_block(head, 610, 8);
+    sim.world.set_block(BlockPos { z: 7, ..head }, 610, 0);
+    sim.player.position = DVec3::new(8.5, 81., 7.5);
+    let mut elapsed = 0;
+    let text = String::from_utf8(output).unwrap();
+    assert_eq!(text.lines().count(), 7);
+    for line in text.lines() {
+        let fields: Vec<_> = line.split_whitespace().collect();
+        match fields.as_slice() {
+            ["bed", time, _, sleeping] => {
+                sim.seasons.time = time.parse().unwrap();
+                sim.sleep_at(head);
+                assert_eq!(sim.player.sleeping, *sleeping == "true");
+            }
+            ["sleep", tick, _, fully] => {
+                let tick = tick.parse::<u16>().unwrap();
+                for _ in elapsed..tick {
+                    sim.step(InputFrame::default()).unwrap();
+                }
+                elapsed = tick;
+                if *fully == "true" {
+                    assert!(!sim.player.sleeping);
+                } else {
+                    assert_eq!(sim.player.sleep_ticks, tick);
+                }
+            }
+            ["morning", time] => assert_eq!(sim.seasons.time, time.parse::<i64>().unwrap()),
+            ["bounce", dy, dz] => {
+                let id = sim
+                    .entities
+                    .spawn_bouncy_cannonball(DVec3::new(8.5, 120., 8.5), DVec3::Z * 0.75);
+                sim.step(InputFrame::default()).unwrap();
+                let e = sim.extended_entities().find(|e| e.pose.id == id).unwrap();
+                assert!((e.velocity.y - dy.parse::<f64>().unwrap()).abs() < 1e-8);
+                assert!((e.velocity.z - dz.parse::<f64>().unwrap()).abs() < 1e-8);
+            }
+            _ => panic!("{line}"),
+        }
+    }
+}
+
+#[test]
+fn live_kill_scores_and_drop_clumping() {
+    use bta_world::{
+        ItemStack, Sim, World,
+        entities::{EntityKind, MobSpecies},
+    };
+    use glam::DVec3;
+    if !jar_present() {
+        return;
+    }
+    let data = live_oracle(&[vec!["score_clump".into(), "FLAT".into(), "0".into()]]);
+    let text = String::from_utf8(data).unwrap();
+    let mut rows = text.lines();
+    for species in MobSpecies::ALL {
+        assert_eq!(
+            species.kill_score(),
+            rows.next().unwrap().parse::<i32>().unwrap(),
+            "{species:?}"
+        );
+    }
+    let mut sim = Sim::new(World::new(0, WorldType::Flat)).unwrap();
+    for (x, n) in [(8., 3), (8.2, 2)] {
+        sim.entities.spawn(
+            EntityKind::Dropped(ItemStack::new(16388, n)),
+            DVec3::new(x, 80., 8.),
+            DVec3::ZERO,
+        );
+    }
+    sim.step(Default::default()).unwrap();
+    let sizes: Vec<_> = sim
+        .entities
+        .render_states()
+        .filter_map(|e| match e.kind {
+            EntityKind::Dropped(stack) => Some(stack.count),
+            _ => None,
+        })
+        .collect();
+    let expected: Vec<_> = rows
+        .next()
+        .unwrap()
+        .split_whitespace()
+        .map(|n| n.parse::<u16>().unwrap())
+        .filter(|&n| n > 0)
+        .collect();
+    assert_eq!(sizes, expected);
+    assert!(rows.next().is_none());
+}
