@@ -49,6 +49,9 @@ fn packed(@builtin(vertex_index) vi: u32, @builtin(instance_index) section: u32)
         p += vec3f(0, offset.y, offset.x);
         uv = vec2f(select(p.z, -p.z, dir == 5u), -p.y);
     }
+    if dir == 1u && (layer_flags[q.y >> 18u] & 16u) != 0u {
+        uv = vec2f(p.z, -p.x);
+    }
     let directional = array(0.5, 1., 0.782958, 0.782958, 0.580845, 0.580845)[dir];
     let ao = array(1., 0.75, 0.5, 0.25)[(q.w >> (2u * corner)) & 3u];
     return vertex(p, section, uv, q.y >> 18u, q.z >> (8u * corner),
@@ -64,10 +67,10 @@ fn custom(@location(0) pos: vec3f, @location(1) uv: vec2f, @location(2) layer: u
 }
 
 fn terrain(i: Vertex, blend: bool) -> vec4f {
-    // Take derivatives before wrapping or every tile boundary would select a coarse mip.
+    // Stock BTA uses nearest sampling with mipmapLevels = 0.
     let fuv = fract(i.uv);
-    let tex = textureSampleGrad(atlas, pixel_sampler, fuv, i32(i.layer),
-                                dpdx(i.uv), dpdy(i.uv));
+    let tex = textureSampleLevel(atlas, pixel_sampler, fuv, i32(i.layer), 0.);
+    if blend && tex.a <= 0.004 { discard; }
     if !blend && i.cutout != 0u && tex.a < 0.5 { discard; }
     let light = textureSample(lightmap, light_sampler, i.light).rgb;
     let lf = layer_flags[i.layer];
@@ -89,8 +92,15 @@ fn terrain(i: Vertex, blend: bool) -> vec4f {
     }
     let fog = radial_fog(length(i.rel));
     let rgb = mix(tinted * lit, g.fog.rgb, fog);
-    return display_color(vec4f(rgb, select(1., tex.a, blend)));
+    return vec4f(rgb, select(1., tex.a, blend));
 }
 
 @fragment fn solid(i: Vertex) -> @location(0) vec4f { return terrain(i, false); }
 @fragment fn transparent(i: Vertex) -> @location(0) vec4f { return terrain(i, true); }
+
+// BTA transparencyDepthCheck establishes the nearest visible translucent surface.
+@fragment fn transparent_depth(i: Vertex) -> @location(0) vec4f {
+    let alpha = textureSampleLevel(atlas, pixel_sampler, fract(i.uv), i32(i.layer), 0.).a;
+    if alpha <= 0.004 { discard; }
+    return vec4f(0.);
+}

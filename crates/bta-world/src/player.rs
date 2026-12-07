@@ -80,6 +80,9 @@ pub struct Player {
     last_damage: i32,
 }
 impl Player {
+    pub(crate) fn swing_arm(&mut self) {
+        self.swing_tick = 8;
+    }
     pub fn new(position: DVec3) -> Self {
         Self {
             held_object: None,
@@ -512,17 +515,17 @@ impl Player {
             delta *= DVec3::new(0.25, 1., 0.25);
             self.velocity = DVec3::ZERO;
         }
+        let old_y = self.position.y;
         let movement = physics::move_body(w, self.bounds(), delta, self.grounded, 0.5);
         self.position += movement.delta;
         self.grounded = movement.grounded;
+        let horiz_collided = movement.delta.x != delta.x || movement.delta.z != delta.z;
         for i in 0..3 {
             if movement.delta[i] != self.velocity[i] {
                 self.velocity[i] = 0.;
             }
         }
-        if (input.jump || movement.delta.x != delta.x || movement.delta.z != delta.z)
-            && physics::is_on_ladder(w, self.position)
-        {
+        if (input.jump || horiz_collided) && physics::is_on_ladder(w, self.position) {
             self.velocity.y = 0.25;
         }
         if wet {
@@ -535,6 +538,19 @@ impl Player {
                 0.8
             };
             self.velocity.y -= 0.02;
+            // Java `Mob.moveEntityWithHeading`: pop out of water/lava onto a 1-block shore.
+            if horiz_collided
+                && physics::is_free(
+                    w,
+                    self.bounds().offset(
+                        self.velocity.x,
+                        self.velocity.y + 0.6 - self.position.y + old_y,
+                        self.velocity.z,
+                    ),
+                )
+            {
+                self.velocity.y = 0.3;
+            }
         } else {
             self.velocity.x *= f64::from(friction);
             self.velocity.z *= f64::from(friction);

@@ -129,6 +129,33 @@ pub fn obstacles(world: &World, b: Aabb) -> Vec<Aabb> {
     bounded_obstacles(world, b).unwrap_or_default()
 }
 
+pub fn is_any_liquid(world: &World, b: Aabb) -> bool {
+    let min = [b.min_x, b.min_y, b.min_z];
+    let max = [b.max_x, b.max_y, b.max_z];
+    if !min.into_iter().chain(max).all(f64::is_finite) {
+        return false;
+    }
+    let [x0, y0, z0] = min.map(|v| v.floor() as i32);
+    let [x1, y1, z1] = max.map(|v| v.floor() as i32);
+    let (y0, y1) = (y0.max(0), y1.min(255));
+    for y in y0..=y1 {
+        for x in x0..=x1 {
+            for z in z0..=z1 {
+                if world.blocks.is_liquid(world.block(BlockPos { x, y, z })) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Java `Entity.isFree` (`isOffsetPositionInLiquid`): true when `b` intersects
+/// neither collidable blocks nor liquids.
+pub fn is_free(world: &World, b: Aabb) -> bool {
+    bounded_obstacles(world, b).is_some_and(|obs| obs.is_empty()) && !is_any_liquid(world, b)
+}
+
 fn bounded_obstacles(world: &World, b: Aabb) -> Option<Vec<Aabb>> {
     const MAX_SWEEP_CELLS: u64 = 32_768;
     let min = [b.min_x, b.min_y, b.min_z];

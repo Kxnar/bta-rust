@@ -207,7 +207,7 @@ fn check_mesher(assets: &PreparedAssets, table: &BlockTable) {
     n.sections[13] = Some(Arc::new(s));
     let m = mesh(&n, true);
     // BlockModelFluid: lone sources slope toward their open corners
-    // (getFluidHeight 1 - (11/9 + 3) / 14 = 0.70 at an outer corner), so they
+    // (getFluidHeight 1 - (11/8 + 3) / 14 at an outer corner), so they
     // leave the packed path. Two water blocks: 2 tops, 2 bottoms, 6 sides.
     assert!(m.translucent_quads.is_empty());
     assert_eq!(m.custom_translucent.len(), 10 * 6);
@@ -219,8 +219,15 @@ fn check_mesher(assets: &PreparedAssets, table: &BlockTable) {
         .collect();
     assert!(!tops.is_empty());
     assert!(tops.iter().all(|&y| (7.5..8.).contains(&y)), "{tops:?}");
-    // A lone lava source has four equal corners (0.70), so it stays packed.
+    // The BTA height formula puts this isolated lava source exactly 11/16 high.
     assert_eq!(m.quads.len(), 6);
+    let top = m
+        .quads
+        .iter()
+        .map(|q| q.unpack())
+        .find(|f| f.direction == 1)
+        .unwrap();
+    assert_eq!(top.origin[1], 7 * 16 + 11);
     assert!(m.custom_opaque.len() > 12);
 
     // Every registry/meta pair goes through the same mesher used by the workers.
@@ -349,7 +356,7 @@ fn check_water(renderer: &mut BtaRenderer, blocks: &BlockTable) -> Result<()> {
         ChunkData, ChunkSection,
         ids::{FLUID_WATER_STILL, SAND, STONE},
     };
-    let mut sample = |bed, wet| -> Result<[u8; 3]> {
+    let mut sample = |bed, wet, gamma| -> Result<[u8; 3]> {
         let mut chunk = ChunkData::default();
         let mut section = ChunkSection::new(0);
         section.sky_light.fill(255);
@@ -358,6 +365,9 @@ fn check_water(renderer: &mut BtaRenderer, blocks: &BlockTable) -> Result<()> {
                 section.set_block(x, 7, z, bed);
                 if wet {
                     section.set_block(x, 8, z, FLUID_WATER_STILL);
+                    // Water absorbs three skylight levels. Its interior-surface
+                    // light sample must still pick up the open sky above it.
+                    section.set_sky_light(x, 8, z, 12);
                 }
             }
         }
@@ -372,15 +382,28 @@ fn check_water(renderer: &mut BtaRenderer, blocks: &BlockTable) -> Result<()> {
         };
         renderer.clear_world()?;
         renderer.flush_all_meshes(&mut world, f.camera_pos)?;
+        renderer.set_extra_state(bta_render::RenderExtraState {
+            display_gamma: gamma,
+            ..Default::default()
+        });
         renderer.render_frame(&f, &UiDrawList::new())?;
         let (w, h, image) = renderer.capture_offscreen_rgba()?;
         let i = 4 * ((h / 2 * w + w / 2) as usize);
         Ok(image[i..i + 3].try_into()?)
     };
-    let dry_sand = sample(SAND, false)?;
-    let dry_stone = sample(STONE, false)?;
-    let wet_sand = sample(SAND, true)?;
-    let wet_stone = sample(STONE, true)?;
+    let dry_sand = sample(SAND, false, 0.5)?;
+    let dry_stone = sample(STONE, false, 0.5)?;
+    let wet_sand = sample(SAND, true, 0.5)?;
+    let wet_stone = sample(STONE, true, 0.5)?;
+    // Java applies base.fsh after blending water over the lakebed.
+    for gamma in [0., 1.] {
+        let adjusted = sample(SAND, true, gamma)?;
+        for (raw, actual) in wet_sand.into_iter().zip(adjusted) {
+            let expected = 255. * (f32::from(raw) / 255.).powf(1.5 - gamma);
+            assert!((f32::from(actual) - expected).abs() <= 1.);
+        }
+    }
+    renderer.set_extra_state(Default::default());
     let mut measured = false;
     for channel in 0..3 {
         let dry = f32::from(dry_sand[channel]) - f32::from(dry_stone[channel]);

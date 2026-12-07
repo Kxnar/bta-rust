@@ -119,38 +119,6 @@ fn image_array(
         sizes,
     )
 }
-/// Alpha-weighted 2x2 box filter over `layers` square tiles of edge `prev`.
-fn downsample(src: &[u8], prev: usize, layers: usize) -> Vec<u8> {
-    let w = prev / 2;
-    let mut next = vec![0; w * w * 4 * layers];
-    for (src, dst) in src
-        .chunks_exact(prev * prev * 4)
-        .zip(next.chunks_exact_mut(w * w * 4))
-    {
-        for y in 0..w {
-            for x in 0..w {
-                let mut sum = [0u32; 4];
-                for dy in 0..2 {
-                    for dx in 0..2 {
-                        let i = 4 * ((2 * y + dy) * prev + 2 * x + dx);
-                        let alpha = u32::from(src[i + 3]);
-                        sum[3] += alpha;
-                        for k in 0..3 {
-                            sum[k] += u32::from(src[i + k]) * alpha;
-                        }
-                    }
-                }
-                let i = 4 * (y * w + x);
-                for k in 0..3 {
-                    dst[i + k] = (sum[k] / sum[3].max(1)) as u8;
-                }
-                dst[i + 3] = (sum[3] / 4) as u8;
-            }
-        }
-    }
-    next
-}
-
 /// Fixed layers of the misc texture array; paintings follow [`misc::FIXED`].
 pub(crate) mod misc {
     use super::*;
@@ -291,33 +259,25 @@ pub(crate) mod misc {
     }
 }
 impl AtlasGpu {
-    /// Replace one 16x16 block layer and its four mip levels.
+    /// Replace one animated tile at native resolution.
     pub fn upload_layer(&self, q: &Queue, layer: u16, rgba: &[u8; 1024]) {
-        let mut pixels = rgba.to_vec();
-        for mip in 0..5u32 {
-            let w = 16u32 >> mip;
-            if mip > 0 {
-                pixels = downsample(&pixels, (w * 2) as usize, 1);
-            }
-            q.write_texture(
-                TexelCopyTextureInfo {
-                    mip_level: mip,
-                    origin: Origin3d {
-                        x: 0,
-                        y: 0,
-                        z: u32::from(layer),
-                    },
-                    ..self.atlas_texture.as_image_copy()
+        q.write_texture(
+            TexelCopyTextureInfo {
+                origin: Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: u32::from(layer),
                 },
-                &pixels,
-                TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(w * 4),
-                    rows_per_image: Some(w),
-                },
-                extent(w, w, 1),
-            );
-        }
+                ..self.atlas_texture.as_image_copy()
+            },
+            rgba,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(64),
+                rows_per_image: Some(16),
+            },
+            extent(16, 16, 1),
+        );
     }
     pub fn new(
         d: &Device,
@@ -431,7 +391,7 @@ impl AtlasGpu {
             extent(16, 16, layers),
             TextureFormat::Rgba8Unorm,
             usage,
-            5,
+            1,
         );
         write(q, &tex, 0, tex.size(), &base);
         let icon_pixels = base
@@ -485,7 +445,9 @@ impl AtlasGpu {
             } else {
                 2u32
             };
-            *flag = cmode | (emode << 2);
+            let fluid_top = a.layer_names[layer].ends_with("fluid/water/still")
+                || a.layer_names[layer].ends_with("fluid/lava/still");
+            *flag = cmode | (emode << 2) | (u32::from(fluid_top) << 4);
         }
         // BlockModelWireRedstone colours the whole dust texture (setColorOpaque3f).
         for name in [
@@ -504,13 +466,6 @@ impl AtlasGpu {
             BufferUsages::STORAGE | BufferUsages::COPY_DST,
         );
         q.write_buffer(&layer_flags, 0, bytemuck::cast_slice(&flags));
-        let mut pixels = base;
-        for mip in 1..5 {
-            let w = 16usize >> mip;
-            let next = downsample(&pixels, w * 2, layers as usize);
-            write(q, &tex, mip, extent(w as u32, w as u32, layers), &next);
-            pixels = next;
-        }
         let atlas = tex.create_view(&TextureViewDescriptor {
             dimension: Some(TextureViewDimension::D2Array),
             ..Default::default()
@@ -525,10 +480,9 @@ impl AtlasGpu {
         );
         let light = light_texture.create_view(&Default::default());
         let nearest = d.create_sampler(&SamplerDescriptor {
-            label: Some("pixel nearest, mip linear"),
+            label: Some("nearest texel"),
             address_mode_u: AddressMode::Repeat,
             address_mode_v: AddressMode::Repeat,
-            mipmap_filter: MipmapFilterMode::Linear,
             ..Default::default()
         });
         let linear = d.create_sampler(&SamplerDescriptor {

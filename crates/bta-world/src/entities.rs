@@ -52,6 +52,7 @@ struct Entity<K = EntityKind> {
     lifetime: u32,
     basket_pickup_delay: u16,
     state: EntityRenderState<K>,
+    previous: Option<EntityRenderState<K>>,
     velocity: DVec3,
     age: u32,
     grounded: bool,
@@ -151,6 +152,29 @@ impl Entities {
         });
     }
 
+    pub(crate) fn begin_tick(&mut self) {
+        for e in &mut self.list {
+            e.previous = Some(e.state.clone());
+        }
+        for e in &mut self.hostiles {
+            e.previous = Some(e.state.clone());
+        }
+        for e in &mut self.extra {
+            e.previous = Some(e.state.clone());
+        }
+    }
+    pub fn interpolated_states(
+        &self,
+        partial: f32,
+    ) -> impl Iterator<Item = EntityRenderState> + '_ {
+        self.list.iter().map(move |e| e.interpolated(partial))
+    }
+    pub fn interpolated_hostiles(
+        &self,
+        partial: f32,
+    ) -> impl Iterator<Item = EntityRenderState<HostileKind>> + '_ {
+        self.hostiles.iter().map(move |e| e.interpolated(partial))
+    }
     pub fn render_states(&self) -> impl Iterator<Item = &EntityRenderState> {
         self.list.iter().map(|e| &e.state)
     }
@@ -193,16 +217,7 @@ impl Entities {
             let body = e.bounds();
             let mob = matches!(e.state.kind, EntityKind::Passive(_));
             if mob {
-                if e.wander == 0 {
-                    e.wander = 40 + e.rng.next_int_bounded(120) as u32;
-                    e.state.yaw = e.rng.next_float() * 360.;
-                }
-                e.wander -= 1;
-                if e.grounded && e.wander % 80 < 45 {
-                    let (s, c) = f64::from(e.state.yaw).to_radians().sin_cos();
-                    e.velocity.x = -s * 0.075;
-                    e.velocity.z = c * 0.075;
-                }
+                e.wander_step();
             }
             e.advance(world, player, body, mob);
             if let EntityKind::Dropped(item) = &mut e.state.kind {
@@ -241,6 +256,24 @@ impl Entities {
     }
 }
 
+impl<K: Clone> Entity<K> {
+    fn interpolated(&self, partial: f32) -> EntityRenderState<K> {
+        let mut p = self.state.clone();
+        if let Some(prev) = &self.previous {
+            let t = partial.clamp(0., 1.);
+            let angle = |a: f32, b: f32| a + ((b - a + 180.).rem_euclid(360.) - 180.) * t;
+            p.position = prev.position.lerp(p.position, f64::from(t));
+            p.body_yaw = angle(prev.body_yaw, p.body_yaw);
+            p.head_yaw = angle(prev.head_yaw, p.head_yaw);
+            p.yaw = angle(prev.yaw, p.yaw);
+            p.head_pitch = prev.head_pitch + (p.head_pitch - prev.head_pitch) * t;
+            p.limb_swing = prev.limb_swing + (p.limb_swing - prev.limb_swing) * t;
+            p.limb_swing_amount =
+                prev.limb_swing_amount + (p.limb_swing_amount - prev.limb_swing_amount) * t;
+        }
+        p
+    }
+}
 impl<K> Entity<K> {
     fn new(id: u64, kind: K, position: DVec3, velocity: DVec3) -> Self {
         Self {
@@ -259,6 +292,7 @@ impl<K> Entity<K> {
                 head_pitch: 0.,
                 hurt_ticks: 0,
             },
+            previous: None,
             velocity,
             age: 0,
             grounded: false,
@@ -267,22 +301,59 @@ impl<K> Entity<K> {
             rng: JavaRandom::new(id as i64),
         }
     }
+    pub(crate) fn wander_step(&mut self) {
+        if self.wander == 0 {
+            let moving = self.rng.next_float() < 0.6;
+            self.wander = 25 + self.rng.next_int_bounded(75) as u32;
+            if moving {
+                let delta = (self.rng.next_float() - 0.5) * 180.;
+                self.state.yaw = (self.state.yaw + delta).rem_euclid(360.);
+            }
+            self.original
+                .insert("BtaRustMoving".into(), Tag::Byte(i8::from(moving)));
+        }
+        self.wander = self.wander.saturating_sub(1);
+        if self.original.get("BtaRustMoving") == Some(&Tag::Byte(1)) {
+            let (s, c) = f64::from(self.state.yaw).to_radians().sin_cos();
+            let accel = if self.grounded { 0.065 } else { 0.02 };
+            self.velocity.x += -s * accel;
+            self.velocity.z += c * accel;
+        }
+    }
     fn advance(&mut self, world: &World, player: DVec3, body: Aabb, mob: bool) {
         let p = self.state.position;
         let foot = p.floor().as_ivec3();
+        let fluid_pos = crate::BlockPos {
+            x: foot.x,
+            y: (p.y + 0.1).floor() as i32,
+            z: foot.z,
+        };
+        let fluid = world.block(fluid_pos);
+        let wet = mob && world.blocks.is_liquid(fluid);
         self.velocity += world.water_current(crate::BlockPos {
             x: foot.x,
             y: foot.y,
             z: foot.z,
         });
-        self.velocity.y -= if mob { 0.08 } else { 0.04 };
+        if wet {
+            // Java `Mob.onLivingUpdate`: land mobs swim upward in water instead of sinking.
+            if self.rng.next_float() < 0.8 {
+                self.velocity.y += 0.04;
+            }
+        } else if !mob {
+            self.velocity.y -= 0.04;
+        }
+        let pre_vel = self.velocity;
+        let old_y = self.state.position.y;
         let m = move_body(
             world,
             body,
             self.velocity,
-            self.grounded,
+            self.grounded && !wet,
             if mob { 0.5 } else { 0. },
         );
+        let horiz_collided = m.delta.x != pre_vel.x || m.delta.z != pre_vel.z;
+        let was_grounded = self.grounded;
         self.grounded = m.grounded;
         self.state.position += m.delta;
         if mob {
@@ -305,7 +376,7 @@ impl<K> Entity<K> {
             };
             state.head_yaw += wrap(head - state.head_yaw).clamp(-10., 10.);
             state.head_pitch += (pitch - state.head_pitch).clamp(-10., 10.);
-            if m.delta.x.hypot(m.delta.z) > 0.05 {
+            if m.delta.x.hypot(m.delta.z) > 0.02 {
                 let direction = m.delta.z.atan2(m.delta.x).to_degrees() as f32 - 90.;
                 state.body_yaw += wrap(direction - state.body_yaw) * 0.3;
             }
@@ -316,19 +387,68 @@ impl<K> Entity<K> {
             }
             state.hurt_ticks = state.hurt_ticks.saturating_sub(1);
         }
-        if m.delta.x != self.velocity.x {
+        if m.delta.x != pre_vel.x {
             self.velocity.x = 0.;
         }
-        if m.delta.z != self.velocity.z {
+        if m.delta.z != pre_vel.z {
             self.velocity.z = 0.;
         }
-        if m.delta.y != self.velocity.y {
-            self.velocity.y = if mob { 0. } else { -self.velocity.y * 0.5 };
+        if m.delta.y != pre_vel.y {
+            self.velocity.y = if mob { 0. } else { -pre_vel.y * 0.5 };
         }
-        self.velocity *= 0.98;
-        if self.grounded {
-            self.velocity.x *= 0.6;
-            self.velocity.z *= 0.6;
+        if mob {
+            if wet {
+                let drag = if matches!(
+                    fluid,
+                    crate::ids::FLUID_LAVA_STILL | crate::ids::FLUID_LAVA_FLOWING
+                ) {
+                    0.5
+                } else {
+                    0.8
+                };
+                self.velocity *= drag;
+                self.velocity.y -= 0.02;
+                let moved_body = body.offset(m.delta.x, m.delta.y, m.delta.z);
+                if horiz_collided
+                    && crate::physics::is_free(
+                        world,
+                        moved_body.offset(
+                            self.velocity.x,
+                            self.velocity.y + 0.6 - self.state.position.y + old_y,
+                            self.velocity.z,
+                        ),
+                    )
+                {
+                    self.velocity.y = 0.3;
+                }
+            } else {
+                self.velocity.y = (self.velocity.y - 0.08) * 0.98;
+                // Jump over 1-block obstacles when actively moving horizontally.
+                if (was_grounded || self.grounded)
+                    && horiz_collided
+                    && pre_vel.x.hypot(pre_vel.z) > 0.02
+                    && self.velocity.y <= 0.
+                {
+                    self.velocity.y = 0.42;
+                }
+                let h_drag = if self.grounded {
+                    0.91 * f64::from(world.blocks.friction(world.block(crate::BlockPos {
+                        x: foot.x,
+                        y: (self.state.position.y - 0.01).floor() as i32,
+                        z: foot.z,
+                    })))
+                } else {
+                    0.91
+                };
+                self.velocity.x *= h_drag;
+                self.velocity.z *= h_drag;
+            }
+        } else {
+            self.velocity *= 0.98;
+            if self.grounded {
+                self.velocity.x *= 0.6;
+                self.velocity.z *= 0.6;
+            }
         }
     }
     fn restore(&mut self, t: &Tag) {
@@ -550,4 +670,46 @@ pub(crate) fn populate_animals(c: &mut crate::ChunkData, seed: i64) {
         }
     }
     c.entities.extend(herd.list.iter().map(|e| e.save()));
+}
+
+#[cfg(test)]
+mod motion_tests {
+    use super::*;
+    #[test]
+    fn walking_mobs_clear_a_block_and_render_between_ticks() {
+        let mut world = World::new(12345, crate::WorldType::Flat);
+        world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+        for z in 5..15 {
+            world.set_block(crate::BlockPos { x: 5, y: 7, z }, crate::ids::STONE, 0);
+        }
+        for species in [MobKind::Pig, MobKind::Sheep, MobKind::Cow, MobKind::Chicken] {
+            let mut entities = Entities::default();
+            entities.spawn(
+                EntityKind::Passive(species),
+                DVec3::new(5.5, 7., 4.),
+                DVec3::ZERO,
+            );
+            let mut inv = Inventory::default();
+            let reg = RegistryBundle::default();
+            entities.list[0].wander = 100;
+            entities.list[0]
+                .original
+                .insert("BtaRustMoving".into(), Tag::Byte(1));
+            for _ in 0..45 {
+                let old = entities.list[0].state.position;
+                entities.begin_tick();
+                entities.tick(&world, DVec3::ZERO, &mut inv, &reg);
+                let new = entities.list[0].state.position;
+                assert_eq!(
+                    entities.interpolated_states(0.5).next().unwrap().position,
+                    old.lerp(new, 0.5)
+                );
+                if new.y == 8. && new.z > 5.5 {
+                    break;
+                }
+            }
+            let pos = entities.list[0].state.position;
+            assert!(pos.y == 8. && pos.z > 5.5, "{species:?} at {pos}");
+        }
+    }
 }

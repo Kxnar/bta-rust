@@ -309,6 +309,13 @@ impl Entities {
             )
             .chain(self.extra.iter().map(|e| e.inspect(e.state.kind)))
     }
+    pub fn interpolated_extras(&self, partial: f32) -> impl Iterator<Item = WorldEntity> + '_ {
+        self.extra.iter().map(move |e| {
+            let mut actor = e.inspect(e.state.kind);
+            actor.pose = e.interpolated(partial);
+            actor
+        })
+    }
     pub fn spawn_bouncy_cannonball(&mut self, pos: DVec3, velocity: DVec3) -> u64 {
         let id = self.spawn_extended(WorldEntityKind::Cannonball, pos, velocity);
         self.data_mut(id)
@@ -352,6 +359,13 @@ impl Entities {
         }
         self.next += 1;
         let mut e = Entity::new(self.next, kind, pos, velocity);
+        if kind == WorldEntityKind::Mob(MobSpecies::Butterfly) {
+            // MobButterfly.spawnInit gives each of the four colors equal weight.
+            let variant = e.rng.next_int_bounded(2) as i8;
+            let color = (e.rng.next_double() * 4.) as i8;
+            e.original.insert("SkinVariant".into(), Tag::Byte(variant));
+            e.original.insert("Color".into(), Tag::Byte(color));
+        }
         e.original
             .insert("id".into(), Tag::String(kind.key().into()));
         if let WorldEntityKind::Mob(k) = kind {
@@ -708,47 +722,135 @@ impl Entities {
                         0.92
                     };
                 }
-                Mob(
-                    MobSpecies::Ghast
-                    | MobSpecies::FireflyCluster
-                    | MobSpecies::Butterfly
-                    | MobSpecies::Squid,
-                ) => {
-                    let squid = kind == Mob(MobSpecies::Squid);
-                    let in_water = matches!(
-                        world.block(super::vehicles::tile(p)),
-                        crate::ids::FLUID_WATER_FLOWING | crate::ids::FLUID_WATER_STILL
-                    );
-                    if squid && !in_water {
-                        let b = e.ext_bounds();
-                        e.advance(world, player.position, b, true);
-                    } else {
-                        if e.wander == 0 {
-                            if squid {
-                                let a = e.rng.next_float() * std::f32::consts::TAU;
-                                e.velocity = DVec3::new(
-                                    f64::from(a.cos() * 0.2),
-                                    f64::from(e.rng.next_float() * 0.2 - 0.1),
-                                    f64::from(a.sin() * 0.2),
-                                );
-                                e.wander = 50;
-                            } else {
-                                let v = DVec3::new(
-                                    f64::from(e.rng.next_float() * 2. - 1.),
-                                    f64::from(e.rng.next_float() * 2. - 1.),
-                                    f64::from(e.rng.next_float() * 2. - 1.),
-                                );
-                                e.velocity += v.normalize_or_zero() * 0.1;
-                                e.wander = e.rng.next_int_bounded(5) as u32 + 2;
-                            }
-                        }
-                        e.wander -= 1;
-                        e.state.position +=
-                            move_body(world, e.ext_bounds(), e.velocity, false, 0.).delta;
-                        if !squid {
-                            e.velocity *= 0.91;
+                Mob(MobSpecies::Squid) => {
+                    let is_water = |pos| {
+                        matches!(
+                            world.block(pos),
+                            crate::ids::FLUID_WATER_FLOWING | crate::ids::FLUID_WATER_STILL
+                        )
+                    };
+                    let tile = super::vehicles::tile(p + DVec3::Y * 0.25);
+                    let in_water = is_water(tile);
+                    let mut rot_vel = match e.original.get("BtaRustSquidRotVel") {
+                        Some(Tag::Float(v)) => *v,
+                        _ => 1.0 / (e.rng.next_float() + 1.0) * 0.2,
+                    };
+                    let mut phase = match e.original.get("BtaRustSquidPhase") {
+                        Some(Tag::Float(v)) => *v,
+                        _ => e.rng.next_float() * std::f32::consts::TAU,
+                    };
+                    let mut speed = match e.original.get("BtaRustSquidSpeed") {
+                        Some(Tag::Float(v)) => *v,
+                        _ => 0.0,
+                    };
+                    phase += rot_vel;
+                    if phase > std::f32::consts::TAU {
+                        phase -= std::f32::consts::TAU;
+                        if e.rng.next_int_bounded(10) == 0 {
+                            rot_vel = 1.0 / (e.rng.next_float() + 1.0) * 0.2;
                         }
                     }
+                    let mut dir = match (
+                        e.original.get("BtaRustSquidDx"),
+                        e.original.get("BtaRustSquidDy"),
+                        e.original.get("BtaRustSquidDz"),
+                    ) {
+                        (Some(Tag::Float(x)), Some(Tag::Float(y)), Some(Tag::Float(z))) => {
+                            DVec3::new(f64::from(*x), f64::from(*y), f64::from(*z))
+                        }
+                        _ => DVec3::ZERO,
+                    };
+                    if in_water {
+                        let tentacle = if phase < std::f32::consts::PI {
+                            let f = phase / std::f32::consts::PI;
+                            if f > 0.75 {
+                                speed = 1.0;
+                            }
+                            (f * f * std::f32::consts::PI).sin() * std::f32::consts::PI * 0.25
+                        } else {
+                            speed *= 0.9;
+                            0.0
+                        };
+                        e.state.limb_swing_amount = tentacle;
+                        if e.wander == 0 || dir.length_squared() < 1e-6 {
+                            let a = e.rng.next_float() * std::f32::consts::TAU;
+                            let mut dy = -0.1 + e.rng.next_float() * 0.2;
+                            if !is_water(tile.offset(crate::Direction::Up)) && dy > 0.0 {
+                                dy = -0.08;
+                            }
+                            dir = DVec3::new(
+                                f64::from(a.cos() * 0.2),
+                                f64::from(dy),
+                                f64::from(a.sin() * 0.2),
+                            );
+                            e.wander = 40 + e.rng.next_int_bounded(40) as u32;
+                        }
+                        e.wander = e.wander.saturating_sub(1);
+                        if !is_water(tile.offset(crate::Direction::Up)) && dir.y > 0.0 {
+                            dir.y = -0.05;
+                        }
+                        e.velocity = dir * f64::from(speed);
+                        let m = move_body(world, e.ext_bounds(), e.velocity, false, 0.);
+                        e.state.position += m.delta;
+                        e.grounded = m.grounded;
+                        if (m.delta.x - e.velocity.x).abs() > 1e-5
+                            || (m.delta.y - e.velocity.y).abs() > 1e-5
+                            || (m.delta.z - e.velocity.z).abs() > 1e-5
+                        {
+                            e.wander = 0;
+                        }
+                        let horiz = e.velocity.x.hypot(e.velocity.z);
+                        if horiz > 1e-4 || e.velocity.y.abs() > 1e-4 {
+                            let wrap = |angle: f32| (angle + 180.).rem_euclid(360.) - 180.;
+                            let target_yaw =
+                                (-e.velocity.x).atan2(e.velocity.z).to_degrees() as f32;
+                            e.state.body_yaw += wrap(target_yaw - e.state.body_yaw) * 0.1;
+                            e.state.yaw = e.state.body_yaw;
+                            e.state.head_yaw = e.state.body_yaw;
+                            let target_pitch = -horiz.atan2(e.velocity.y).to_degrees() as f32;
+                            e.state.head_pitch += (target_pitch - e.state.head_pitch) * 0.1;
+                        }
+                    } else {
+                        e.state.limb_swing_amount = phase.sin().abs() * std::f32::consts::PI * 0.25;
+                        e.velocity.x = 0.0;
+                        e.velocity.z = 0.0;
+                        e.velocity.y = (e.velocity.y - 0.08) * 0.98;
+                        let m = move_body(world, e.ext_bounds(), e.velocity, e.grounded, 0.);
+                        e.state.position += m.delta;
+                        e.grounded = m.grounded;
+                        if m.delta.y != e.velocity.y {
+                            e.velocity.y = 0.0;
+                        }
+                        e.state.head_pitch += (-90.0 - e.state.head_pitch) * 0.02;
+                    }
+                    e.state.hurt_ticks = e.state.hurt_ticks.saturating_sub(1);
+                    e.original
+                        .insert("BtaRustSquidRotVel".into(), Tag::Float(rot_vel));
+                    e.original
+                        .insert("BtaRustSquidPhase".into(), Tag::Float(phase));
+                    e.original
+                        .insert("BtaRustSquidSpeed".into(), Tag::Float(speed));
+                    e.original
+                        .insert("BtaRustSquidDx".into(), Tag::Float(dir.x as f32));
+                    e.original
+                        .insert("BtaRustSquidDy".into(), Tag::Float(dir.y as f32));
+                    e.original
+                        .insert("BtaRustSquidDz".into(), Tag::Float(dir.z as f32));
+                }
+                Mob(MobSpecies::Ghast | MobSpecies::FireflyCluster | MobSpecies::Butterfly) => {
+                    if e.wander == 0 {
+                        let v = DVec3::new(
+                            f64::from(e.rng.next_float() * 2. - 1.),
+                            f64::from(e.rng.next_float() * 2. - 1.),
+                            f64::from(e.rng.next_float() * 2. - 1.),
+                        );
+                        e.velocity += v.normalize_or_zero() * 0.1;
+                        e.wander = e.rng.next_int_bounded(5) as u32 + 2;
+                    }
+                    e.wander -= 1;
+                    e.state.position +=
+                        move_body(world, e.ext_bounds(), e.velocity, false, 0.).delta;
+                    e.velocity *= 0.91;
                 }
                 Mob(MobSpecies::Slime) => {
                     let delta = player.position - p;
@@ -824,7 +926,14 @@ impl Entities {
                     }
                     e.advance(world, player.position, e.ext_bounds(), true);
                 }
-                Mob(_) => {
+                Mob(species) => {
+                    if matches!(species, MobSpecies::Deer)
+                        || player.position.distance_squared(p) > 16. * 16.
+                        || player.creative
+                        || player.dead
+                    {
+                        e.wander_step();
+                    }
                     let bounds = e.ext_bounds();
                     e.advance(world, player.position, bounds, true);
                 }

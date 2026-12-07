@@ -194,6 +194,115 @@ fn crafting_groups_mirror_and_atomic_consumption() {
     assert_eq!(inv.slots[0], Some(ItemStack::new(PLANKS_OAK, 4)));
 }
 #[test]
+fn creative_attack_repeats_every_four_ticks_and_resets_on_release() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(3.5, 7., 3.5);
+    sim.player.creative = true;
+    for z in 5..8 {
+        sim.world.set_block(p(3, 8, z), STONE, 0);
+    }
+    let attack = InputFrame {
+        attack_held: true,
+        ..Default::default()
+    };
+    for tick in 0..5 {
+        let events = sim.step(attack.clone()).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .any(|e| matches!(e, SimEvent::BlockBroken { .. })),
+            tick % 4 == 0
+        );
+    }
+    sim.step(Default::default()).unwrap();
+    let events = sim.step(attack).unwrap();
+    assert!(events.contains(&SimEvent::BlockBroken {
+        pos: p(3, 8, 7),
+        id: STONE
+    }));
+}
+
+#[test]
+fn seat_item_places_and_swings() {
+    let mut sim = Sim::with_registry(flat(), Arc::new(registry())).unwrap();
+    sim.world.blocks.palette.push(611);
+    sim.player.position = DVec3::new(3.5, 7., 3.5);
+    sim.world.set_block(p(3, 8, 6), STONE, 0);
+    sim.inventory.slots[0] = Some(ItemStack::new(16531, 2));
+    let events = sim
+        .step(InputFrame {
+            use_pressed: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let seat = p(3, 8, 5);
+    assert!(events.contains(&SimEvent::BlockPlaced { pos: seat, id: 611 }));
+    assert_eq!(sim.seat(seat), Some(false));
+    assert_eq!(sim.inventory.held(), Some(ItemStack::new(16531, 1)));
+    for _ in 0..2 {
+        sim.step(Default::default()).unwrap();
+    }
+    assert!(sim.player.swing_progress > 0.);
+}
+
+#[test]
+fn swimming_squid_pulses_and_pitches_into_motion() {
+    use crate::entities::{MobSpecies, WorldEntityKind};
+    let mut world = flat();
+    for x in 1..15 {
+        for z in 1..15 {
+            for y in 7..15 {
+                world.set_block(p(x, y, z), FLUID_WATER_STILL, 0);
+            }
+        }
+    }
+    let mut sim = Sim::new(world).unwrap();
+    let start = DVec3::new(8., 11., 8.);
+    let id =
+        sim.entities
+            .spawn_extended(WorldEntityKind::Mob(MobSpecies::Squid), start, DVec3::ZERO);
+    let mut saw_pulse = false;
+    let mut saw_rest = false;
+    let mut swam = false;
+    for _ in 0..64 {
+        sim.entities.tick_extra(&mut sim.world, &mut sim.player);
+        let squid = sim
+            .entities
+            .extended_entities()
+            .find(|e| e.pose.id == id)
+            .unwrap();
+        saw_pulse |= squid.pose.limb_swing_amount > 0.2;
+        saw_rest |= squid.pose.limb_swing_amount == 0.;
+        swam |= squid.pose.position.distance(start) > 0.5 && squid.pose.head_pitch < 0.;
+    }
+    assert!(saw_pulse && saw_rest && swam);
+}
+
+#[test]
+fn swimming_player_can_exit_onto_sand() {
+    let mut world = flat();
+    for z in 2..5 {
+        world.set_block(p(3, 7, z), FLUID_WATER_STILL, 0);
+    }
+    for z in 5..9 {
+        world.set_block(p(3, 7, z), SAND, 0);
+    }
+    let mut player = Player::new(DVec3::new(3.5, 7., 3.5));
+    let input = InputFrame {
+        forward: 1.,
+        jump: true,
+        ..Default::default()
+    };
+    for _ in 0..80 {
+        player.tick(&world, &input);
+        if player.position.z > 5.3 && player.position.y >= 8. {
+            return;
+        }
+    }
+    panic!("player stalled at {:?}", player.position);
+}
+
+#[test]
 fn mining_placement_pickup_and_furnace() {
     let mut sim = Sim::with_registry(flat(), Arc::new(registry())).unwrap();
     sim.player.position = DVec3::new(3.5, 7., 3.5);
@@ -516,7 +625,7 @@ fn huge_entity_motion_is_clamped_and_large_sweeps_stop() {
     );
     sim.step(InputFrame::default()).unwrap();
     let state = sim.entities.render_states().next().unwrap();
-    assert_eq!(state.position, DVec3::new(14.5, 14.92, -5.5));
+    assert_eq!(state.position, DVec3::new(14.5, 15., -5.5));
     let huge = DVec3::new(1e9, 0., -1e9);
     assert_eq!(
         physics::move_body(&sim.world, sim.player.bounds(), huge, false, 0.).delta,

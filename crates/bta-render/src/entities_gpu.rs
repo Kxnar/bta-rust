@@ -63,6 +63,14 @@ pub(crate) const SKINS: &[(&str, &str)] = &[
     ("armor_diamond_2", "armor/diamond_2.png"),
     ("armor_steel_1", "armor/steel_1.png"),
     ("armor_steel_2", "armor/steel_2.png"),
+    ("butterfly_blue_0", "entity/butterfly/blue/0_0.png"),
+    ("butterfly_blue_1", "entity/butterfly/blue/0_1.png"),
+    ("butterfly_orange_0", "entity/butterfly/orange/0_0.png"),
+    ("butterfly_orange_1", "entity/butterfly/orange/0_1.png"),
+    ("butterfly_pink_0", "entity/butterfly/pink/0_0.png"),
+    ("butterfly_pink_1", "entity/butterfly/pink/0_1.png"),
+    ("butterfly_silver_0", "entity/butterfly/silver/0_0.png"),
+    ("butterfly_silver_1", "entity/butterfly/silver/0_1.png"),
 ];
 
 /// Entity skins, loaded once and shared by the texture array and the UV scale.
@@ -456,6 +464,7 @@ pub(crate) struct Models {
     transforms: Vec<BonePose>,
     draws: Vec<(Range<u32>, u32, Group)>,
     arrow: Range<u32>,
+    butterfly_wings: [[Range<u32>; 2]; 8],
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -602,6 +611,39 @@ impl Models {
         let arrow_start = data.len() as u32;
         arrow_mesh(&mut data, skins);
         let arrow = arrow_start..data.len() as u32;
+        let butterfly_wings = std::array::from_fn(|skin| {
+            let key = [
+                "butterfly_blue_0",
+                "butterfly_blue_1",
+                "butterfly_orange_0",
+                "butterfly_orange_1",
+                "butterfly_pink_0",
+                "butterfly_pink_1",
+                "butterfly_silver_0",
+                "butterfly_silver_1",
+            ][skin];
+            let layer = SkinSet::layer(key).unwrap();
+            let image = &skins.images[layer as usize];
+            std::array::from_fn(|wing| {
+                let start = data.len() as u32;
+                let x0 = (wing as f32 - 1.) * 0.5;
+                for i in crate::mesh::TRI {
+                    let [u, v] = crate::mesh::CORNERS[i];
+                    let x = x0 + u as f32 * 0.5;
+                    data.push(ModelVertex {
+                        pos: [x, 0., v as f32 - 0.5],
+                        normal: Vec3::Y.to_array(),
+                        uv: [
+                            (x + 0.5) * image.width as f32 / w,
+                            (1. - v as f32) * image.height as f32 / h,
+                        ],
+                        layer,
+                        bone: 0,
+                    });
+                }
+                start..data.len() as u32
+            })
+        });
         let mut vertices =
             crate::arena::Stream::new(d, "entity model vertices", wgpu::BufferUsages::VERTEX);
         vertices.write(d, q, &data);
@@ -612,6 +654,7 @@ impl Models {
             transforms: Vec::new(),
             draws: Vec::new(),
             arrow,
+            butterfly_wings,
         }
     }
     #[allow(clippy::too_many_arguments)]
@@ -939,6 +982,32 @@ impl Models {
                     Group::Opaque,
                 );
             }
+            ExtraEntity::Butterfly {
+                color,
+                variant,
+                scale,
+                wing_phase,
+            } => {
+                let skin = usize::from((*color).min(3)) * 2 + usize::from(*variant & 1);
+                let root = Mat4::from_translation(p + Vec3::Y * 0.25)
+                    * Mat4::from_scale(Vec3::splat(*scale))
+                    * Mat4::from_rotation_y(e.yaw.to_radians())
+                    * Mat4::from_rotation_x(-22.5_f32.to_radians());
+                let flap = ((wing_phase.sin() + 1.) * 22.5 + 5.).to_radians();
+                for (range, angle) in self.butterfly_wings[skin]
+                    .clone()
+                    .into_iter()
+                    .zip([-flap, flap])
+                {
+                    self.single(
+                        range,
+                        root * Mat4::from_rotation_z(angle),
+                        light,
+                        0,
+                        Group::Opaque,
+                    );
+                }
+            }
             ExtraEntity::Arrow { pitch, shake } => {
                 let wobble = -(shake * 3.).sin() * shake;
                 let root = Mat4::from_translation(p)
@@ -961,7 +1030,6 @@ impl Models {
             | ExtraEntity::Projectile { .. }
             | ExtraEntity::Painting { .. }
             | ExtraEntity::FishingBobber { .. }
-            | ExtraEntity::Butterfly { .. }
             | ExtraEntity::Cannonball { .. } => {}
         }
     }

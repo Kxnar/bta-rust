@@ -192,8 +192,10 @@ impl Entities {
         let mut blasts = Vec::new();
         let mut shots = Vec::new();
         let mut attackers = Vec::new();
-        let mut ai = |id: u64,
+        let mut ai = |player: &mut Player,
+                      id: u64,
                       motion: &mut DVec3,
+                      yaw: &mut f32,
                       pose_pos: DVec3,
                       data: &mut Compound,
                       species: MobSpecies,
@@ -229,19 +231,33 @@ impl Entities {
                 y: v.y.floor() as i32,
                 z: v.z.floor() as i32,
             };
-            if grounded
-                && ticks.is_multiple_of(5)
-                && range > 1.
-                && let Some(q) =
-                    pathfinding::ground_path(w, bp(pose_pos), bp(player.position), 18).first()
-            {
-                let dir = (DVec3::new(q.x as f64 + 0.5, 0., q.z as f64 + 0.5)
-                    - pose_pos * DVec3::new(1., 0., 1.))
-                .normalize_or_zero();
-                motion.x = dir.x * 0.2;
-                motion.z = dir.z * 0.2;
-                if q.y > bp(pose_pos).y {
-                    motion.y = 0.42;
+            if species != MobSpecies::Ghast && range > 1. {
+                if ticks.is_multiple_of(5)
+                    && let Some(q) =
+                        pathfinding::ground_path(w, bp(pose_pos), bp(player.position), 18).first()
+                {
+                    data.insert("BtaRustGoalX".into(), Tag::Double(q.x as f64 + 0.5));
+                    data.insert("BtaRustGoalY".into(), Tag::Int(q.y));
+                    data.insert("BtaRustGoalZ".into(), Tag::Double(q.z as f64 + 0.5));
+                }
+                let (gx, gy, gz) = match (
+                    data.get("BtaRustGoalX"),
+                    data.get("BtaRustGoalY"),
+                    data.get("BtaRustGoalZ"),
+                ) {
+                    (Some(Tag::Double(x)), Some(Tag::Int(y)), Some(Tag::Double(z))) => (*x, *y, *z),
+                    _ => (player.position.x, bp(player.position).y, player.position.z),
+                };
+                let dir = (DVec3::new(gx, 0., gz) - pose_pos * DVec3::new(1., 0., 1.))
+                    .normalize_or_zero();
+                if dir.length_squared() > 0.01 {
+                    let accel = if grounded { 0.08 } else { 0.02 };
+                    motion.x += dir.x * accel;
+                    motion.z += dir.z * accel;
+                    *yaw = (-dir.x).atan2(dir.z).to_degrees() as f32;
+                    if grounded && gy > bp(pose_pos).y && motion.y <= 0. {
+                        motion.y = 0.42;
+                    }
                 }
             }
             if species == MobSpecies::Creeper {
@@ -294,14 +310,24 @@ impl Entities {
             true
         };
         self.hostiles.retain_mut(|e| {
-            ai(
+            let retained = ai(
+                player,
                 e.state.id,
                 &mut e.velocity,
+                &mut e.state.yaw,
                 e.state.position,
                 &mut e.original,
                 e.state.kind.into(),
                 e.grounded,
-            )
+            );
+            if retained
+                && (player.position.distance_squared(e.state.position) > 16. * 16.
+                    || player.creative
+                    || player.dead)
+            {
+                e.wander_step();
+            }
+            retained
         });
         self.extra.retain_mut(|e| {
             if let WorldEntityKind::Mob(k) = e.state.kind {
@@ -332,8 +358,10 @@ impl Entities {
                         | MobSpecies::Giant
                 ) {
                     return ai(
+                        player,
                         e.state.id,
                         &mut e.velocity,
+                        &mut e.state.yaw,
                         e.state.position,
                         &mut e.original,
                         k,

@@ -13,11 +13,11 @@ struct SkyVertex {
 
 @fragment fn sky_fs(i: SkyVertex) -> @location(0) vec4f {
     // Photo Mode orthographic projection fills sky with uniform fog color.
-    if g.screen.w > 0.5 || g.post.z > 0.5 { return display_color(vec4f(g.fog.rgb, 1.)); }
+    if g.screen.w > 0.5 || g.post.z > 0.5 { return vec4f(g.fog.rgb, 1.); }
     // Intersect the view ray with RenderGlobal's camera-relative Y=16 sky plane.
     let distance = 16. / max(normalize(i.ray).y, 0.00001);
     let fog = clamp(distance / (0.8 * g.fog.w), 0., 1.);
-    return display_color(vec4f(mix(g.sky_angle.rgb, g.fog.rgb, fog), 1.));
+    return vec4f(mix(g.sky_angle.rgb, g.fog.rgb, fog), 1.);
 }
 
 struct Celestial {
@@ -51,11 +51,11 @@ fn orbit(p: vec3f) -> vec4f {
 
 @fragment fn celestial_fs(i: Celestial) -> @location(0) vec4f {
     if i.kind == 2u {
-        return display_color(vec4f(i.color * g.clouds.w, g.clouds.w));
+        return vec4f(i.color * g.clouds.w, g.clouds.w);
     }
     let tex = textureSampleLevel(celestial, sky_sampler, i.uv, i32(i.kind), 0.);
     // RenderGlobal.renderSky: 1 - rain strength fades the sun and moon.
-    return display_color(vec4f(tex.rgb, tex.a * g.effects.x));
+    return vec4f(tex.rgb, tex.a * g.effects.x);
 }
 
 struct Horizon {
@@ -79,5 +79,5 @@ struct Horizon {
 }
 
 @fragment fn sunrise_fs(i: Horizon) -> @location(0) vec4f {
-    return display_color(i.color);
+    return i.color;
 }

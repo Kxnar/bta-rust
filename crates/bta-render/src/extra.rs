@@ -249,7 +249,9 @@ pub enum ExtraEntity {
     },
     /// Ambient butterfly with flapping colored wings.
     Butterfly {
-        color: [f32; 3],
+        color: u8,
+        variant: u8,
+        scale: f32,
         wing_phase: f32,
     },
     /// 3D hand-cannon cannonball (normal dark iron or bouncy purple).

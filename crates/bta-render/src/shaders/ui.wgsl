@@ -87,11 +87,11 @@ fn ui_vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4f, @location(1) 
         case 13u: { color = vec4f(0., 0., 0., textureSampleLevel(misc, linear_sampler, i.uv, i32(i.layer), 0.).r * color.a); }
         default: {}
     }
-    return display_color(color);
+    return target_color(color);
 }
 
 @fragment fn invert_fs(i:UiVertex)->@location(0) vec4f {
     let tex=textureSampleLevel(sprites,samp,i.uv,i32(i.layer),0.);
     if tex.a<0.5 {discard;}
-    return display_color(tex);
+    return target_color(tex);
 }

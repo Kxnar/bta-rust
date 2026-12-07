@@ -505,7 +505,7 @@ pub fn frame_input(
         gamma: 0.0,
         underwater: eye_underwater(sim, eye),
         selection: sim.target(),
-        entities: sim.entities.render_states().cloned().collect(),
+        entities: sim.entities.interpolated_states(partial_tick).collect(),
         held_layer: show_hand
             .then(|| sim.displayed_item().map(|s| icon(s.id)))
             .flatten(),

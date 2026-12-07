@@ -70,7 +70,7 @@ struct BonePose {
 
 fn shade_overlay(i: Overlay, blend: bool) -> vec4f {
     if i.layer == 0xffffffffu {
-        return display_color(i.color);
+        return i.color;
     }
     var tex: vec4f;
     var overlay = vec4f(0.);
@@ -108,7 +108,8 @@ fn shade_overlay(i: Overlay, blend: bool) -> vec4f {
     if (i.flags & (HAND | SCREEN | NO_FOG)) == 0u {
         rgb = mix(rgb, g.fog.rgb, radial_fog(length(i.rel)));
     }
-    return display_color(vec4f(rgb, tex.a));
+    if (i.flags & SCREEN) != 0u { return target_color(vec4f(rgb, tex.a)); }
+    return vec4f(rgb, tex.a);
 }
 
 @fragment fn overlay_fs(i: Overlay) -> @location(0) vec4f {
@@ -124,7 +125,7 @@ fn shade_overlay(i: Overlay, blend: bool) -> vec4f {
     let tex = textureSampleLevel(misc, samp, fract(i.uv), i32(i.layer), 0.);
     if tex.a < 0.1 { discard; }
     let fog = radial_fog(length(i.rel));
-    return display_color(vec4f(mix(tex.rgb, vec3f(0.5), fog), 1.));
+    return vec4f(mix(tex.rgb, vec3f(0.5), fog), 1.);
 }
 
 // Additive glow (lightning, fireflies): glBlendFunc(GL_SRC_ALPHA, GL_ONE).

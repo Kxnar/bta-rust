@@ -503,20 +503,20 @@ fn play(a: PlayArgs) -> Result<ExitCode> {
     let assets = gui_assets()?;
     if a.world.is_none() && a.seed.is_none() && a.world_type.is_none() && a.camera.is_none() {
         // No world requested: open the standalone launcher / title screen.
-        live::run_live(live::StartMode::Title, crate::gui::sheets::shared(assets))?;
+        live::run_live(live::StartMode::Title, assets)?;
         return Ok(ExitCode::SUCCESS);
     }
     let world = app::open_world(&opts, Some(&assets))?;
-    app::run(&opts, crate::gui::sheets::shared(assets), world)?;
+    app::run(&opts, assets, world)?;
     Ok(ExitCode::SUCCESS)
 }
 
 /// Prepared assets for the graphical client, preparing them first if needed (the
 /// GUI itself is drawn with BTA's textures and font).
-fn gui_assets() -> Result<bta_assets::PreparedAssets> {
+fn gui_assets() -> Result<Arc<bta_assets::PreparedAssets>> {
     let root = bta_assets::paths::version_root();
     if let Some(a) = launcher::load_assets_if_prepared(&root)? {
-        return Ok(a);
+        return Ok(crate::gui::sheets::shared(a));
     }
     eprintln!("No prepared BTA 8.0.1 assets yet; preparing them now...");
     let l = Launcher::open_default()?;
@@ -524,7 +524,9 @@ fn gui_assets() -> Result<bta_assets::PreparedAssets> {
         "preparing BTA 8.0.1 assets (set a source with `bta-rust launcher --set-source <jar>`)",
     )?;
     eprintln!("{}", launcher::format_prepare(&outcome));
-    launcher::load_assets_if_prepared(&root)?.context("assets still missing after prepare")
+    launcher::load_assets_if_prepared(&root)?
+        .context("assets still missing after prepare")
+        .map(crate::gui::sheets::shared)
 }
 
 /// `--world`, `--seed` and `--world-type` override the scenario's world source.
@@ -610,7 +612,7 @@ fn launcher(a: LauncherArgs) -> Result<ExitCode> {
     }
     if !acted && !a.list_worlds && !a.json && !a.status && live::display_available() {
         drop(l);
-        live::run_live(live::StartMode::Title, Arc::new(gui_assets()?))?;
+        live::run_live(live::StartMode::Title, gui_assets()?)?;
         return Ok(ExitCode::SUCCESS);
     }
     if a.list_worlds || !acted {

@@ -151,7 +151,7 @@ impl<'a> FrameDetails<'a> {
             held_item_id: held.map(|s| s.id),
             held_item_meta: held.map_or(0, |s| s.meta as u8),
             selected_bounds,
-            hostiles: sim.entities.hostile_render_states().cloned().collect(),
+            hostiles: sim.entities.interpolated_hostiles(t).collect(),
             spiders: Vec::new(),
             world: Some(&sim.world),
             show_hand: true,
@@ -207,6 +207,7 @@ pub struct BtaRenderer {
     models: crate::entities_gpu::Models,
     culler: Option<Culler>,
     depth: TextureView,
+    display_target: Option<(TextureView, BindGroup)>,
     globals: Buffer,
     records: Stream,
     bind: BindGroup,
@@ -294,6 +295,7 @@ impl BtaRenderer {
             pipes,
             culler,
             depth,
+            display_target: None,
             globals,
             records,
             bind,
@@ -393,6 +395,7 @@ impl BtaRenderer {
         if width > 0 && height > 0 && (width, height) != self.gpu.dimensions() {
             self.gpu.resize(width, height);
             self.depth = Self::depth_buffer(&self.gpu);
+            self.display_target = None;
         }
     }
     /// Set before sync for same-tick seasonal meshing. render_frame also updates the season.
@@ -673,12 +676,42 @@ impl BtaRenderer {
         let display_flags = u32::from(g.format().is_srgb())
             | (u32::from((display_gamma_exp - 1.0).abs() > 0.0005) << 1)
             | ((self.extra.colorblind as u32 & 7) << 2);
+        let post = if display_flags != 0 && !covered {
+            Some(self.display_target.get_or_insert_with(|| {
+                let view = gpu::texture(
+                    d,
+                    "unadjusted world color",
+                    gpu::extent(width, height, 1),
+                    g.format(),
+                    TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT,
+                    1,
+                )
+                .create_view(&Default::default());
+                let bind = d.create_bind_group(&BindGroupDescriptor {
+                    label: Some("world display correction"),
+                    layout: &self.pipes.display.get_bind_group_layout(0),
+                    entries: &[
+                        BindGroupEntry {
+                            binding: 0,
+                            resource: self.globals.as_entire_binding(),
+                        },
+                        BindGroupEntry {
+                            binding: 2,
+                            resource: BindingResource::TextureView(&view),
+                        },
+                    ],
+                });
+                (view, bind)
+            }))
+        } else {
+            None
+        };
         let globals = Globals {
             sunrise: atmosphere.sunrise_sunset_color.unwrap_or([0.; 4]),
             clouds: [
                 atmosphere.cloud_offset[0],
                 atmosphere.cloud_offset[1],
-                atmosphere.cloud_height,
+                atmosphere.cloud_height + 0.33,
                 atmosphere.star_brightness,
             ],
             projection: hand_projection,
@@ -859,17 +892,20 @@ impl BtaRenderer {
             culler.encode(&mut enc, n);
         }
         {
-            let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
-                label: Some("BTA scene and UI"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &view,
+            fn scene_color(target: &TextureView) -> RenderPassColorAttachment<'_> {
+                RenderPassColorAttachment {
+                    view: target,
                     resolve_target: None,
                     depth_slice: None,
                     ops: Operations {
                         load: LoadOp::Clear(Color::BLACK),
                         store: StoreOp::Store,
                     },
-                })],
+                }
+            }
+            let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
+                label: Some("BTA scene and UI"),
+                color_attachments: &[Some(scene_color(post.as_ref().map_or(&view, |p| &p.0)))],
                 depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
                     view: &self.depth,
                     depth_ops: Some(Operations {
@@ -957,25 +993,30 @@ impl BtaRenderer {
                     pass.draw(ranges.mul.clone(), 0..1);
                 }
                 pass.set_vertex_buffer(0, self.scene.custom.buffer.slice(..));
-                let mut water_pipe = 0u8;
-                for v in &self.visible_extra {
-                    let extra = &self.scene.ranges[v.slot as usize];
-                    if !extra.water.is_empty() {
-                        if water_pipe != 1 {
-                            pass.set_pipeline(&self.pipes.water);
-                            water_pipe = 1;
+                for (packed, custom) in [
+                    (&self.pipes.water_depth, &self.pipes.custom_water_depth),
+                    (&self.pipes.water, &self.pipes.custom_water),
+                ] {
+                    let mut water_pipe = 0u8;
+                    for v in &self.visible_extra {
+                        let extra = &self.scene.ranges[v.slot as usize];
+                        if !extra.water.is_empty() {
+                            if water_pipe != 1 {
+                                pass.set_pipeline(packed);
+                                water_pipe = 1;
+                            }
+                            pass.draw(
+                                extra.water.start * 6..extra.water.end * 6,
+                                v.slot..v.slot + 1,
+                            );
                         }
-                        pass.draw(
-                            extra.water.start * 6..extra.water.end * 6,
-                            v.slot..v.slot + 1,
-                        );
-                    }
-                    if !extra.custom_water.is_empty() {
-                        if water_pipe != 2 {
-                            pass.set_pipeline(&self.pipes.custom_water);
-                            water_pipe = 2;
+                        if !extra.custom_water.is_empty() {
+                            if water_pipe != 2 {
+                                pass.set_pipeline(custom);
+                                water_pipe = 2;
+                            }
+                            pass.draw(extra.custom_water.clone(), v.slot..v.slot + 1);
                         }
-                        pass.draw(extra.custom_water.clone(), v.slot..v.slot + 1);
                     }
                 }
                 self.models
@@ -995,6 +1036,26 @@ impl BtaRenderer {
                     pass.set_vertex_buffer(0, self.overlay.buf.slice(..));
                     pass.draw(ranges.hand.clone(), 0..1);
                 }
+            }
+            if let Some((_, bind)) = post {
+                drop(pass);
+                pass = enc.begin_render_pass(&RenderPassDescriptor {
+                    label: Some("BTA world gamma and HUD"),
+                    color_attachments: &[Some(scene_color(&view))],
+                    depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+                        view: &self.depth,
+                        depth_ops: Some(Operations {
+                            load: LoadOp::Clear(0.),
+                            store: StoreOp::Discard,
+                        }),
+                        stencil_ops: None,
+                    }),
+                    ..Default::default()
+                });
+                pass.set_pipeline(&self.pipes.display);
+                pass.set_bind_group(0, &*bind, &[]);
+                pass.draw(0..3, 0..1);
+                pass.set_bind_group(0, &self.bind, &[]);
             }
             if !self.sprites.is_empty() {
                 pass.set_vertex_buffer(0, self.ui.buf.slice(..));

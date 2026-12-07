@@ -67,25 +67,6 @@ pub fn painting_size(key: &str) -> (u8, u8) {
     bta_world::art::by_key(key).blocks()
 }
 
-/// `MobButterfly` variants (`id, name`): blue, orange, pink, silver.
-pub const BUTTERFLY_VARIANTS: [&str; 4] = ["blue", "orange", "pink", "silver"];
-
-/// Representative wing colour of a butterfly `Color` byte (unsigned; unknown = blue),
-/// taken from the bundled `entity/butterfly/<name>/0_0.png` skins.
-pub fn butterfly_color(color: i32) -> [f32; 3] {
-    let rgb: u32 = match color & 0xFF {
-        1 => 0xFF6500,
-        2 => 0xFF439A,
-        3 => 0xCBCBCB,
-        _ => 0x007AFB,
-    };
-    [
-        f32::from((rgb >> 16) as u8) / 255.0,
-        f32::from((rgb >> 8) as u8) / 255.0,
-        f32::from(rgb as u8) / 255.0,
-    ]
-}
-
 /// `MobWolf.getTailRotation`.
 fn wolf_tail(d: &Compound, health: i32) -> f32 {
     use std::f32::consts::PI;
@@ -123,14 +104,10 @@ pub fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option<ExtraE
                 ExtraEntity::Slime { size, squish }
             }
             MobSpecies::Spider => ExtraEntity::Spider,
-            MobSpecies::Squid => {
-                // MobSquid: tentacles sweep with a per-entity phase.
-                let phase = (time * 0.1 + id).sin();
-                ExtraEntity::Squid {
-                    tentacle_angle: phase.abs() * std::f32::consts::PI * 0.25,
-                    body_pitch: 0.0,
-                }
-            }
+            MobSpecies::Squid => ExtraEntity::Squid {
+                tentacle_angle: e.pose.limb_swing_amount,
+                body_pitch: e.pose.head_pitch,
+            },
             MobSpecies::Ghast => ExtraEntity::Ghast {
                 attacking: int(d, "AttackCounter").is_some_and(|c| c > 10),
                 age_ticks: time + id * 7.0,
@@ -155,12 +132,19 @@ pub fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option<ExtraE
                     _ => [0.6, 1.0, 0.3],
                 },
             },
-            // MobButterfly: wings flap ~1.3 times a second with a per-entity phase.
-            // `Color` 0..3 = blue, orange, pink, silver (dominant texel of each skin).
-            MobSpecies::Butterfly => ExtraEntity::Butterfly {
-                color: butterfly_color(int(d, "Color").unwrap_or(0)),
-                wing_phase: time * 0.4 + id,
-            },
+            MobSpecies::Butterfly => {
+                let variant = int(d, "SkinVariant").unwrap_or(0);
+                let mut rng = bta_core::rng::JavaRandom::new(i64::from(variant) << 16);
+                ExtraEntity::Butterfly {
+                    color: u8::try_from(int(d, "Color").unwrap_or(0))
+                        .ok()
+                        .filter(|&v| v < 4)
+                        .unwrap_or(0),
+                    variant: (variant & 1) as u8,
+                    scale: 0.5 * (0.45 + rng.next_float() * 0.35),
+                    wing_phase: time + id,
+                }
+            }
         },
         WorldEntityKind::Dropped(_) => return None,
         WorldEntityKind::FishingBobber => ExtraEntity::FishingBobber { owner_eye },
@@ -224,21 +208,16 @@ pub fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option<ExtraE
 
 /// Every simulated entity `FrameDetails` does not draw, interpolated to `partial`.
 pub fn render_states(sim: &Sim, partial: f32) -> Vec<EntityRenderState<ExtraEntity>> {
-    let t = f64::from(partial.clamp(0.0, 1.0));
     let time = sim.ticks as f32 + partial;
-    sim.extended_entities()
+    sim.entities
+        .interpolated_extras(partial)
         .filter_map(|e| {
             let kind = appearance(&e, time, sim.player.eye())?;
             let p = &e.pose;
-            // `lastTickPos + (pos - lastTickPos) * partial` with lastTickPos ≈ pos - motion.
-            let position = match kind {
-                ExtraEntity::Painting { .. } => p.position,
-                _ => p.position - e.velocity * (1.0 - t),
-            };
             Some(EntityRenderState {
                 id: p.id,
                 kind,
-                position,
+                position: p.position,
                 yaw: p.yaw,
                 limb_swing: p.limb_swing,
                 limb_swing_amount: p.limb_swing_amount,

@@ -34,6 +34,7 @@ pub fn placed_block(reg: &RegistryBundle, id: u16) -> Option<u16> {
         crate::ids::DUST_REDSTONE => Some(crate::ids::REDSTONE_WIRE),
         16451 => Some(710),
         16483 => Some(610),
+        16531 => Some(611),
         16484 => Some(crate::ids::REPEATER_IDLE),
         crate::ids::DOOR_OAK => Some(590),
         16458 => Some(592),
@@ -757,6 +758,7 @@ pub(crate) fn harvest_drop(
         290..=300 if rng.next_int_bounded(20) == 0 => {
             [310, 311, 312, 313, 314, 315, 316, 314, 317, 318, 319][usize::from(block - 290)]
         }
+        611 => 16531,
         CAKE if data == 0 => FOOD_CAKE,
         PUMPKIN_PIE if data == 0 => FOOD_PUMPKIN_PIE,
         CAKE | PUMPKIN_PIE | GLASS | 290..=300 => return None,

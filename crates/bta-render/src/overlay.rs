@@ -1023,30 +1023,6 @@ fn extra_special_entities(
                 };
                 push_solid_box(out, p, Vec3::splat(0.18), col, lit);
             }
-            ExtraEntity::Butterfly { color, wing_phase } => {
-                // MobRendererButterfly: T(0, +0.25, 0) * S(0.5 * scale) * Ry(yaw) * Rx(-22.5°),
-                // wings flap by a = (sin(phase) + 1) * 22.5° + 5° about Z.
-                let c = color.map(|v| (v.clamp(0., 1.) * 255.) as u8);
-                let col = [c[0], c[1], c[2], 255];
-                let flap = ((wing_phase.sin() + 1.) * 22.5 + 5.).to_radians();
-                let body = ry(e.yaw) * rx(-22.5);
-                let center = p + Vec3::Y * 0.25;
-                let mut wing = |side: f32| {
-                    let rot = body * rz(side * flap);
-                    let w = 0.28;
-                    let l = 0.28;
-                    let pts = [
-                        Vec3::new(0., 0., -l),
-                        Vec3::new(side * w, 0., -l),
-                        Vec3::new(side * w, 0., l),
-                        Vec3::new(0., 0., l),
-                    ]
-                    .map(|v| center + rot.transform_vector3(v));
-                    push_quad(out, pts, [[0.; 2]; 4], col, u32::MAX, flags::lit(lit));
-                };
-                wing(-1.);
-                wing(1.);
-            }
             _ => {}
         }
     }

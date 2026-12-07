@@ -22,7 +22,7 @@ pub(crate) fn atmosphere(
         fog_color: atmosphere::fog_color(angle, sky, (distance / 16.) as u32, f.underwater),
         star_brightness: atmosphere::star_brightness(angle),
         sunrise_sunset_color: atmosphere::sunrise_sunset_color(angle),
-        cloud_height: 108.33,
+        cloud_height: 108.,
         cloud_offset: [
             (f.season.time.rem_euclid(102400) as f32 + f.partial_tick) * 0.03,
             0.,
@@ -62,6 +62,8 @@ pub(crate) fn finalize(
     underwater: bool,
     caller_supplied: bool,
 ) -> (AtmosphereState, SkyPlan) {
+    // RenderGlobal.renderCloudsFancy offsets the texture grid by 0.33 cells in Z.
+    a.cloud_offset[1] += 0.33 * 12.;
     let rd = render_distance_chunks.min(32);
     let weight = 1. - f64::from(1. / (40 - rd) as f32).powf(0.25) as f32;
     let w = &extra.weather;
@@ -105,7 +107,7 @@ pub(crate) fn finalize(
             // WorldTypes.FLAT dispatches to the base WorldTypeFX: white fog, no sunrise glow, clouds at Y=236.
             a.fog_color = std::array::from_fn(|i| 1. + (a.sky_color[i] - 1.) * weight);
             a.sunrise_sunset_color = None;
-            a.cloud_height = 236.33;
+            a.cloud_height = 236.;
         } else if precipitation > 0. && !underwater && !caller_supplied {
             let base = a.fog_color;
             a.fog_color = std::array::from_fn(|i| {

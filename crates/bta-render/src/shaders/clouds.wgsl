@@ -29,7 +29,7 @@ struct Cloud {
     cloud = mix(vec3f(gray), cloud, 1. - rain * 0.95);
     // Clouds fade over the full render distance; weather only thins the terrain fog.
     let fade = clamp((length(i.rel.xz) / g.effects.w - 0.25) / 1.25, 0., 1.);
-    return display_color(vec4f(cloud, 0.8 * (1. - fade)));
+    return vec4f(cloud, 0.8 * (1. - fade));
 }
 
 @fragment fn cloud_depth() -> @location(0) vec4f {

@@ -260,13 +260,28 @@ impl Area {
             return;
         }
         self.put(p, block, 0);
-        let above = p + IVec3::Y;
         self.tick_falling(p);
-        for q in neighbors(p).chain([above, p - IVec3::Y]) {
+        self.notify_neighbors(p);
+    }
+    fn notify_neighbors(&mut self, p: IVec3) {
+        // NeighborUpdates.diamondD1 order is observable during immediate population ticks.
+        for offset in [
+            IVec3::NEG_X,
+            IVec3::X,
+            IVec3::NEG_Y,
+            IVec3::Y,
+            IVec3::NEG_Z,
+            IVec3::Z,
+        ] {
+            let q = p + offset;
             if matches!(self.block(q), 320..=335) && !plants::enough_light(self, q) {
                 self.set_notify(q, AIR);
             }
             self.tick_falling(q);
+            if is_water(self.block(q)) && !self.world_type.is_nether() {
+                self.update_water(q);
+                continue;
+            }
             let flowing = match self.block(q) {
                 FLUID_LAVA_STILL => FLUID_LAVA_FLOWING,
                 FLUID_WATER_STILL => FLUID_WATER_FLOWING,
@@ -275,6 +290,94 @@ impl Area {
             };
             if !self.immediate_ticks.insert((self.world_pos(q), flowing)) {
                 self.put(q, flowing, 0);
+            }
+        }
+    }
+    fn flow_into(&mut self, p: IVec3, level: u8) {
+        if self.locate(p).is_none()
+            || is_water(self.block(p))
+            || !Self::place_overwrites(self.block(p))
+        {
+            return;
+        }
+        self.put(p, FLUID_WATER_FLOWING, level);
+        // Chunk.setBlockIdData runs onPlacedByWorld before World notifies neighbors.
+        self.update_water(p);
+        self.notify_neighbors(p);
+    }
+    fn update_water(&mut self, p: IVec3) {
+        let original = self.meta(p);
+        if self.block(p) == FLUID_WATER_STILL {
+            self.put(p, FLUID_WATER_FLOWING, original);
+        }
+        if !self.immediate_updates
+            || !self
+                .immediate_ticks
+                .insert((self.world_pos(p), FLUID_WATER_FLOWING))
+        {
+            return;
+        }
+        let down = p - IVec3::Y;
+        let mut level = original;
+        if level > 0 {
+            let mut sources = 0;
+            let mut lowest = 8;
+            for q in neighbors(p).filter(|&q| is_water(self.block(q))) {
+                let depth = self.meta(q);
+                sources += usize::from(depth == 0);
+                lowest = lowest.min(if depth >= 8 { 0 } else { depth });
+            }
+            let above = p + IVec3::Y;
+            level = if sources >= 2
+                && (!Self::place_overwrites(self.block(down))
+                    || (is_water(self.block(down)) && self.meta(down) == 0))
+            {
+                0
+            } else if is_water(self.block(above)) {
+                self.meta(above).max(8)
+            } else if lowest < 7 {
+                lowest + 1
+            } else {
+                self.set_notify(p, AIR);
+                return;
+            };
+        }
+        if level == original {
+            self.put(p, FLUID_WATER_STILL, level);
+        } else {
+            self.put(p, FLUID_WATER_FLOWING, level);
+            self.notify_neighbors(p);
+        }
+        if !is_water(self.block(down)) && Self::place_overwrites(self.block(down)) {
+            self.flow_into(down, 8);
+        } else if level == 0 || !Self::place_overwrites(self.block(down)) {
+            let next = if level >= 8 { 1 } else { level + 1 };
+            let origin = crate::BlockPos {
+                x: p.x,
+                y: p.y,
+                z: p.z,
+            };
+            let local = |q: crate::BlockPos| IVec3::new(q.x, q.y, q.z);
+            let dirs = crate::sim::spread_paths(
+                origin,
+                8 - next,
+                |q| {
+                    let q = local(q);
+                    self.locate(q).is_some()
+                        && Self::place_overwrites(self.block(q))
+                        && !(is_water(self.block(q)) && self.meta(q) == 0)
+                },
+                |q| Self::place_overwrites(self.block(local(q))),
+            );
+            for (dir, mask) in [
+                (IVec3::NEG_X, 8),
+                (IVec3::X, 2),
+                (IVec3::NEG_Z, 1),
+                (IVec3::Z, 4),
+            ] {
+                if dirs & mask != 0 {
+                    self.flow_into(p + dir, next);
+                }
             }
         }
     }

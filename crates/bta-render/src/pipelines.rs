@@ -3,6 +3,7 @@ use wgpu::*;
 pub(crate) struct Pipelines {
     pub layout: BindGroupLayout,
     pub sky: RenderPipeline,
+    pub display: RenderPipeline,
     pub sunrise: RenderPipeline,
     pub celestial: RenderPipeline,
     pub stars: RenderPipeline,
@@ -10,6 +11,8 @@ pub(crate) struct Pipelines {
     pub cloud_depth: RenderPipeline,
     pub solid: RenderPipeline,
     pub water: RenderPipeline,
+    pub water_depth: RenderPipeline,
+    pub custom_water_depth: RenderPipeline,
     pub custom: RenderPipeline,
     pub custom_water: RenderPipeline,
     pub ui: RenderPipeline,
@@ -65,7 +68,7 @@ impl Pipelines {
         .map(|(i, ty)| BindGroupLayoutEntry {
             binding: i as u32,
             visibility: match i {
-                0 | 12 => ShaderStages::VERTEX_FRAGMENT,
+                0 | 12 | 16 => ShaderStages::VERTEX_FRAGMENT,
                 1 | 2 | 15 => ShaderStages::VERTEX,
                 _ => ShaderStages::FRAGMENT,
             },
@@ -93,7 +96,7 @@ impl Pipelines {
             let buffers = buf.map(Some).into_iter().collect::<Vec<_>>();
             d.create_render_pipeline(&RenderPipelineDescriptor {
                 label: Some(vs),
-                layout: Some(&pl),
+                layout: if vs == "display_vs" { None } else { Some(&pl) },
                 vertex: VertexState {
                     module,
                     entry_point: Some(vs),
@@ -132,7 +135,7 @@ impl Pipelines {
                             }),
                             _ => blend.then_some(BlendState::ALPHA_BLENDING),
                         },
-                        write_mask: if fs == "cloud_depth" {
+                        write_mask: if fs.ends_with("_depth") {
                             ColorWrites::empty()
                         } else {
                             ColorWrites::ALL
@@ -204,6 +207,16 @@ impl Pipelines {
         );
         Self {
             layout,
+            display: make(
+                &crate::shader!(d, "display"),
+                "display_vs",
+                "display_fs",
+                false,
+                false,
+                false,
+                tri,
+                None,
+            ),
             sky: make(
                 &sky_module,
                 "sky_vs",
@@ -277,6 +290,26 @@ impl Pipelines {
                 ),
             ),
             solid: make(&terrain, "packed", "solid", false, true, true, tri, None),
+            water_depth: make(
+                &terrain,
+                "packed",
+                "transparent_depth",
+                false,
+                true,
+                true,
+                tri,
+                None,
+            ),
+            custom_water_depth: make(
+                &terrain,
+                "custom",
+                "transparent_depth",
+                false,
+                true,
+                true,
+                tri,
+                custom_layout.clone(),
+            ),
             water: make(
                 &terrain,
                 "packed",

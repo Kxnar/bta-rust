@@ -301,6 +301,9 @@ impl GuiState {
     /// BTA `MusicToast`: `toast_music.png` sliding in at the top right with a disc
     /// icon, the track title and its artist.
     pub(super) fn draw_music_toast(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>) {
+        if ctx.config.extra.get("music_toast").copied().unwrap_or(1.0) < 0.5 {
+            return;
+        }
         let Some((title, artist, at)) = &self.music_toast else {
             return;
         };
@@ -310,8 +313,17 @@ impl GuiState {
         };
         let x = ui.lw - 160.0;
         let y = -32.0 * slide;
-        if !ui.sheet("toast_music", [0.0, 0.0, 160.0, 32.0], x, y) {
-            ui.panel([x, y, 160.0, 32.0]);
+        // On the title screen `UiSprite::TitleBackdrop` is bound to the panorama
+        // photo rather than the packed GUI sheet atlas, so draw `toast_music.png`
+        // directly via `PixelSprite` whenever the sheet atlas isn't the active backdrop.
+        let atlas_active = sheets::atlas().is_some_and(|a| self.backdrop == Some(a.backdrop_index));
+        let drew = atlas_active && ui.sheet("toast_music", [0.0, 0.0, 160.0, 32.0], x, y);
+        if !drew {
+            if let Some(sp) = sheets::pixel_sprite(ctx.assets, "gui/sprites/toast_music.png") {
+                ui.pixel_sprite(&sp, x, y, 1.0);
+            } else {
+                ui.panel([x, y, 160.0, 32.0]);
+            }
         }
         if let Some(id) = ctx
             .assets
@@ -325,8 +337,12 @@ impl GuiState {
         }
         let t = ui.ellipsize(title, 124.0);
         let a = ui.ellipsize(artist, 124.0);
-        ui.text(x + 30.0, y + 7.0, &t, [255, 255, 0, 255]);
-        ui.text(x + 30.0, y + 18.0, &a, WHITE);
+        if artist.is_empty() {
+            ui.text(x + 30.0, y + 12.0, &t, WHITE);
+        } else {
+            ui.text(x + 30.0, y + 7.0, &t, WHITE);
+            ui.text(x + 30.0, y + 18.0, &a, [175, 175, 175, 255]);
+        }
     }
 }
 

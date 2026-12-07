@@ -64,6 +64,7 @@ pub struct Sim {
     pub entities: Entities,
     pub registry: Arc<RegistryBundle>,
     pub mining: Option<Mining>,
+    creative_attack_repeat: u8,
     pub item_clumping: bool,
     pub placement_mode: PlacementMode,
     pub easy_bridge: bool,
@@ -183,6 +184,7 @@ impl Sim {
             entities,
             registry,
             mining: None,
+            creative_attack_repeat: 0,
             item_clumping: true,
             placement_mode: PlacementMode::Default,
             easy_bridge: true,
@@ -1490,6 +1492,7 @@ impl Sim {
             })
         }))?;
         self.world.load_entities(&mut self.entities);
+        self.entities.begin_tick();
         self.on_death();
         self.sounds.clear();
         for cmd in input.commands.iter().cloned() {
@@ -1520,6 +1523,18 @@ impl Sim {
         if old_feet != new_feet && !water(old_feet) && water(new_feet) {
             self.particle(ParticleKind::Splash, self.player.position);
         }
+        // BTA repeats a held creative click at ticksPerSecond / 5.
+        let creative_click = self.creative_attack_repeat == 0;
+        self.creative_attack_repeat =
+            if self.player.creative && input.attack_held && self.screen.is_none() {
+                if creative_click {
+                    3
+                } else {
+                    self.creative_attack_repeat - 1
+                }
+            } else {
+                0
+            };
         let hit = self.target();
         let actor = if input.attack_held || input.use_pressed {
             self.actor_target(hit)
@@ -1534,7 +1549,9 @@ impl Sim {
             } else if self.player.held_object.is_none()
                 && let Some(hit) = hit
             {
-                self.mine(hit, &mut events);
+                if !self.player.creative || creative_click {
+                    self.mine(hit, &mut events);
+                }
             } else {
                 self.mining = None;
             }
@@ -1563,6 +1580,12 @@ impl Sim {
                     self.use_held_item();
                 }
             }
+        }
+        if events
+            .iter()
+            .any(|event| matches!(event, SimEvent::BlockPlaced { .. }))
+        {
+            self.player.swing_arm();
         }
         self.player.update_equip(self.displayed_item());
         if self.player.grounded {
@@ -1705,6 +1728,25 @@ impl Sim {
 /// Propagate the direction of each shortest path to an outlet. Where there
 /// is no reachable outlet all unblocked horizontal neighbors receive fluid.
 fn spread_directions(world: &World, p: BlockPos, flowing: u16, radius: u8) -> u8 {
+    spread_paths(
+        p,
+        radius,
+        |q| {
+            let id = world.block(q);
+            world.contains(q)
+                && (world.blocks.is_replaceable(id) || world.blocks.is_liquid(id))
+                && !((id == flowing || id == flowing + 1) && world.meta(q) == 0)
+        },
+        |q| world.contains(q) && world.blocks.is_replaceable(world.block(q)),
+    )
+}
+
+pub(crate) fn spread_paths(
+    p: BlockPos,
+    radius: u8,
+    open: impl Fn(BlockPos) -> bool,
+    drain: impl Fn(BlockPos) -> bool,
+) -> u8 {
     if radius == 0 {
         return 0;
     }
@@ -1716,13 +1758,7 @@ fn spread_directions(world: &World, p: BlockPos, flowing: u16, radius: u8) -> u8
         for (from, path) in frontier {
             for (i, dir) in Direction::HORIZONTAL.into_iter().enumerate() {
                 let q = from.offset(dir);
-                if visited.contains(&q) || !world.contains(q) {
-                    continue;
-                }
-                let id = world.block(q);
-                if (!world.blocks.is_replaceable(id) && !world.blocks.is_liquid(id))
-                    || ((id == flowing || id == flowing + 1) && world.meta(q) == 0)
-                {
+                if visited.contains(&q) || !open(q) {
                     continue;
                 }
                 let mask = if distance == 1 { 1 << i } else { path };
@@ -1735,7 +1771,7 @@ fn spread_directions(world: &World, p: BlockPos, flowing: u16, radius: u8) -> u8
         let mut drains = 0;
         for (&q, &path) in &next {
             let down = q.offset(Direction::Down);
-            if world.contains(down) && world.blocks.is_replaceable(world.block(down)) {
+            if drain(down) {
                 drains |= path;
             }
         }

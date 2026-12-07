@@ -46,6 +46,31 @@ fn cell_ao(id: u16, opaque: bool) -> u8 {
         0
     }
 }
+#[inline]
+fn max_light(a: u8, b: u8) -> u8 {
+    (a & 0xf0).max(b & 0xf0) | (a & 15).max(b & 15)
+}
+
+// ChunkCache.getLightIndex: water has Block.isLitInteriorSurface set.
+// Faces facing water sample the brightest saved sky and block light independently.
+#[inline]
+fn render_light(n: &SectionNeighborhood, id: u16, x: i32, y: i32, z: i32, saved: u8) -> u8 {
+    if !matches!(id, FLUID_WATER_STILL | FLUID_WATER_FLOWING) {
+        return saved;
+    }
+    [
+        (0, 1, 0),
+        (0, -1, 0),
+        (1, 0, 0),
+        (-1, 0, 0),
+        (0, 0, 1),
+        (0, 0, -1),
+    ]
+    .into_iter()
+    .fold(saved, |light, (dx, dy, dz)| {
+        max_light(light, n.packed_light(x + dx, y + dy, z + dz))
+    })
+}
 const STRIDE: [isize; 3] = [1, 324, 18];
 fn cell_index(p: [usize; 3]) -> usize {
     p[0] + 1 + (p[1] + 1) * 324 + (p[2] + 1) * 18
@@ -98,7 +123,7 @@ impl Scratch {
                         id,
                         meta: center.data[i],
                         opaque,
-                        light: (sky << 4) | blk,
+                        light: render_light(n, id, x as i32, y as i32, z as i32, (sky << 4) | blk),
                         ao: cell_ao(id, opaque),
                     };
                 }
@@ -115,7 +140,7 @@ impl Scratch {
                 id,
                 meta,
                 opaque,
-                light: n.packed_light(x, y, z),
+                light: render_light(n, id, x, y, z, n.packed_light(x, y, z)),
                 ao: cell_ao(id, opaque),
             }
         };
@@ -497,7 +522,7 @@ impl BlockMesh<'_> {
     /// texture rotated along the flow vector, sides down to each edge's corners.
     fn fluid(&mut self) {
         let same = |id: u16| fluid_kind(id) == fluid_kind(self.id);
-        let percent = |meta: u8| f32::from(if meta >= 8 { 0 } else { meta } + 1) / 9.;
+        let percent = |meta: u8| f32::from(if meta >= 8 { 0 } else { meta } + 1) / 8.;
         let above_same = same(self.neighbor(1).id);
         // RenderBlocks.getFluidHeight for the corner at (+cx, +cz) of this block.
         let corner = |cx: isize, cz: isize| -> f32 {
@@ -520,7 +545,11 @@ impl BlockMesh<'_> {
                     count += 1.;
                 }
             }
-            if count == 0. { 1. } else { 1. - sum / count }
+            if count == 0. {
+                1.
+            } else {
+                (1. - sum / count).max(0.015)
+            }
         };
         // Corner heights in CORNERS order over (x, z): (0,0), (1,0), (1,1), (0,1).
         let h = if above_same {
@@ -551,14 +580,25 @@ impl BlockMesh<'_> {
                 flow += Vec3::new(dx as f32, 0., dz as f32) * d as f32;
             }
         }
-        let lights = [self.scratch.cells[self.index].light; 4];
+        // BlockModelFluid.getFluidVertexLight takes each channel's maximum
+        // from the four cells above this corner, including across section seams.
+        let lights = CORNERS.map(|[x, z]| {
+            let (dx, dz) = (2 * x as isize - 1, 2 * z as isize - 1);
+            [(0, 0), (dx, 0), (0, dz), (dx, dz)]
+                .into_iter()
+                .map(|(x, z)| self.cell_at(x, 1, z).light)
+                .fold(0u8, max_light)
+        });
         let v = self.visual;
         let flowing = self.assets.atlas.layer(if fluid_kind(self.id) == 2 {
             "minecraft:block/fluid/lava/flowing"
         } else {
             "minecraft:block/fluid/water/flowing"
         });
-        let flat = h.iter().all(|&y| (y - h[0]).abs() < 1. / 32.) && flow == Vec3::ZERO;
+        let flat = flow == Vec3::ZERO
+            && (h[0] * 16.).fract() == 0.
+            && h.iter().all(|&y| y == h[0])
+            && lights == [self.neighbor(1).light; 4];
         if flat || above_same {
             // Level surfaces keep the packed fast path.
             let top = (h[0] * 16.).round().clamp(1., 16.);
@@ -567,28 +607,43 @@ impl BlockMesh<'_> {
         }
         if !self.hidden(1) {
             let (layer, uv) = if flow == Vec3::ZERO || flowing == 0 {
-                (v.side_layers[1], CORNERS.map(|[x, z]| [x as f32, z as f32]))
+                (
+                    v.side_layers[1],
+                    CORNERS.map(|[x, z]| [z as f32, 1. - x as f32]),
+                )
             } else {
-                let angle = flow.z.atan2(flow.x) - std::f32::consts::FRAC_PI_2;
+                let angle = std::f32::consts::PI - flow.z.atan2(flow.x);
                 let (s, c) = angle.sin_cos();
                 (
                     flowing,
                     CORNERS.map(|[x, z]| {
-                        let (u, w) = (x as f32 - 0.5, z as f32 - 0.5);
-                        [0.5 + u * c - w * s, 0.5 + u * s + w * c]
+                        let (u, w) = ((x as f32 - 0.5) * 0.5, (z as f32 - 0.5) * 0.5);
+                        // The 32px flowing water sprite repeats its 16px simulation twice.
+                        let repeat = if fluid_kind(self.id) == 1 { 2. } else { 1. };
+                        [
+                            (0.5 + u * c - w * s) * repeat,
+                            (0.5 + u * s + w * c) * repeat,
+                        ]
                     }),
                 )
             };
             let points = std::array::from_fn(|i| {
                 let [x, z] = CORNERS[i];
-                Vec3::new(x as f32 * 16., h[i] * 16. - 0.016, z as f32 * 16.)
+                Vec3::new(x as f32 * 16., h[i] * 16., z as f32 * 16.)
             });
             self.custom(points, uv, layer, lights, [255; 4], self.tint);
         }
         if !self.hidden(0) {
             let points = CORNERS.map(|[x, z]| Vec3::new(x as f32 * 16., 0., (1 - z) as f32 * 16.));
             let uv = CORNERS.map(|[x, z]| [x as f32, z as f32]);
-            self.custom(points, uv, v.side_layers[0], lights, [128; 4], self.tint);
+            self.custom(
+                points,
+                uv,
+                v.side_layers[0],
+                [self.neighbor(0).light; 4],
+                [128; 4],
+                self.tint,
+            );
         }
         // Sides: (dir, corner a, corner b, x/z of the edge).
         for (dir, a, b, shade) in [
@@ -614,7 +669,7 @@ impl BlockMesh<'_> {
                 [pa, pb, pb + Vec3::Y * hb, pa + Vec3::Y * ha],
                 [[0., 1.], [1., 1.], [1., 1. - hb / 16.], [0., 1. - ha / 16.]],
                 layer,
-                lights,
+                [self.neighbor(dir).light; 4],
                 [shade; 4],
                 self.tint,
             );
