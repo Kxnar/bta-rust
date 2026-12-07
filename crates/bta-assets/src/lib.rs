@@ -17,7 +17,7 @@ pub mod models;
 pub mod paths;
 pub mod sounds;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -25,8 +25,8 @@ use anyhow::{Context, Result, bail};
 use bta_core::registry::{
     PREPARED_SCHEMA_VERSION, PreparedManifest, RegistryBundle, ResolvedBlockModel,
 };
-use serde::Serialize;
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
 
 pub use atlas::{BlockTextureArray, RgbaImage};
 pub use colormap::{Colormap, Colormaps};
@@ -55,6 +55,7 @@ type SideAssets = (
     SoundIndex,
     Colormaps,
     BTreeMap<String, RgbaImage>,
+    GameplayAssetsIndex,
     Duration,
 );
 
@@ -65,6 +66,15 @@ type UiAssets = (
     ItemRenderHints,
     Duration,
 );
+
+/// Local binary index for gameplay sprites and title splash text.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct GameplayAssetsIndex {
+    #[serde(default)]
+    pub splashes: Vec<String>,
+    #[serde(default)]
+    pub sprites: BTreeSet<String>,
+}
 
 /// Everything the game needs from a prepared cache.
 #[derive(Debug)]
@@ -88,6 +98,10 @@ pub struct PreparedAssets {
     pub entity_geo: EntityGeoLibrary,
     /// `ItemModelDispatcher` render hints.
     pub item_hints: ItemRenderHints,
+    /// Title splash lines in JAR order.
+    pub splashes: Vec<String>,
+    /// Paths relative to `textures/`. Decode one with [`Self::load_texture`].
+    pub gameplay_sprites: BTreeSet<String>,
     pub timings: LoadTimings,
 }
 
@@ -160,6 +174,7 @@ impl PreparedAssets {
             });
             let side = s.spawn(|| -> Result<SideAssets> {
                 let t = Instant::now();
+                let gameplay = read_bin(&cache_dir.join(paths::GAMEPLAY_ASSETS_BIN))?;
                 let lang_dir = assets.join("lang/en_US");
                 let lang = if lang_dir.is_dir() {
                     Lang::load_dir(&lang_dir)?
@@ -178,7 +193,7 @@ impl PreparedAssets {
                 };
                 let colormaps = Colormaps::load_dir(&assets.join("textures/colormap"))?;
                 let gui = load_gui(&assets.join("textures/gui"));
-                Ok((lang, sounds, colormaps, gui, t.elapsed()))
+                Ok((lang, sounds, colormaps, gui, gameplay, t.elapsed()))
             });
             let ui = s.spawn(|| -> UiAssets {
                 let t = Instant::now();
@@ -223,7 +238,7 @@ impl PreparedAssets {
             (bins, side, ui)
         });
         let (registry, models, (atlas, baked)) = bins?;
-        let (lang, sounds, colormaps, gui, side_time) = side?;
+        let (lang, sounds, colormaps, gui, gameplay, side_time) = side?;
         let (font, gui_sprites, entity_geo, item_hints, ui_time) = ui?;
         timings.ui_assets = ui_time;
         timings.binaries = t0.elapsed();
@@ -256,6 +271,8 @@ impl PreparedAssets {
             gui_sprites,
             entity_geo,
             item_hints,
+            splashes: gameplay.splashes,
+            gameplay_sprites: gameplay.sprites,
             timings,
         })
     }

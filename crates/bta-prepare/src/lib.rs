@@ -178,6 +178,19 @@ fn build(
         let local = (|| -> Result<_> {
             let t = Instant::now();
             let stats = extract::extract_jar(jar, staging)?;
+            let splash_text = std::fs::read_to_string(staging.join(paths::SPLASHES_TXT))
+                .context("reading title splashes from the BTA JAR")?;
+            let gameplay = bta_assets::GameplayAssetsIndex {
+                splashes: splash_text
+                    .lines()
+                    // Match Java String.trim() in the BTA title-screen loader.
+                    .map(|line| line.trim_matches(|c| c <= ' '))
+                    .filter(|line| !line.is_empty())
+                    .map(str::to_owned)
+                    .collect(),
+                sprites: stats.gameplay_sprites,
+            };
+            bta_assets::write_bin(&staging.join(paths::GAMEPLAY_ASSETS_BIN), &gameplay)?;
             let t_extract = t.elapsed();
             let assets = staging.join(paths::ASSETS_DIR);
             let t = Instant::now();
@@ -202,7 +215,6 @@ fn build(
             };
             let t_sounds = t.elapsed();
             Ok((
-                stats,
                 models.len(),
                 atlas.texture_count(),
                 res,
@@ -213,7 +225,7 @@ fn build(
         (export.join(), local)
     });
     let export_time = export.map_err(|_| anyhow::anyhow!("exporter thread panicked"))??;
-    let (_stats, model_count, texture_count, res, linked, times) = local?;
+    let (model_count, texture_count, res, linked, times) = local?;
     phases.push(("extract", times[0]));
     phases.push(("models", times[1]));
     phases.push(("atlas", times[2]));

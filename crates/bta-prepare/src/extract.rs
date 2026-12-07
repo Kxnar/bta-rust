@@ -1,5 +1,6 @@
 //! Safe JAR asset extraction (CRC + size verified, no path traversal) and sound linking.
 
+use std::collections::BTreeSet;
 use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
@@ -9,7 +10,8 @@ use anyhow::{Context, Result, bail};
 ///
 /// `textures/` covers block textures with their `.cmask.png`/`.emiss.png` siblings,
 /// `gui/**` (sprites, containers, `font/default/{font_XX.png,glyph_sizes.bin}`),
-/// `terrain/{sun,moon}.png`, `environment/clouds.png`, and `entity/**`; `models/`
+/// title splash text, `terrain/{sun,moon}.png`, and the individual weather,
+/// particle, armor, painting, overlay and breaking textures; `models/`
 /// covers `models/entity/**.geo.json`.
 pub const EXTRACT_PREFIXES: &[&str] = &[
     "assets/minecraft/textures/",
@@ -33,6 +35,32 @@ pub struct ExtractStats {
     pub masks: usize,
     /// Title-screen background PNGs under `bg/`.
     pub backgrounds: usize,
+    /// Gameplay sprite paths relative to `assets/minecraft/textures/`.
+    pub gameplay_sprites: BTreeSet<String>,
+}
+
+pub fn gameplay_sprite(path: &str) -> Option<&str> {
+    let rel = path.strip_prefix("assets/minecraft/textures/")?;
+    let family = [
+        "art/",
+        "armor/",
+        "block/breaking/",
+        "environment/",
+        "gui/container/",
+        "gui/sprites/screen/achievement/",
+        "gui/sprites/screen/guidebook/",
+        "particle/",
+    ];
+    let exact = [
+        "misc/pumpkinblur.png",
+        "misc/shadow.png",
+        "misc/vignette.png",
+        "misc/water.png",
+        "terrain/moon.png",
+        "terrain/sun.png",
+    ];
+    (rel.ends_with(".png") && (family.iter().any(|p| rel.starts_with(p)) || exact.contains(&rel)))
+        .then_some(rel)
 }
 
 pub fn wanted(name: &str) -> bool {
@@ -109,6 +137,9 @@ pub fn extract_jar(jar: &Path, dest: &Path) -> Result<ExtractStats> {
         stats.bytes += buf.len() as u64;
         if name.starts_with("assets/minecraft/textures/") && name.ends_with(".png") {
             stats.textures += 1;
+        }
+        if let Some(sprite) = gameplay_sprite(&name) {
+            stats.gameplay_sprites.insert(sprite.to_owned());
         }
         if name.starts_with("assets/minecraft/models/") && name.ends_with(".json") {
             stats.models += 1;

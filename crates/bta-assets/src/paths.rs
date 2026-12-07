@@ -6,6 +6,7 @@
 //!   <sha256_prefix16>/
 //!     manifest.json  ready.stamp
 //!     registry.json  registry.bin  models.bin  atlas_blocks.bin
+//!     gameplay_assets.bin        -> splash text and gameplay sprite paths
 //!     item_render_hints.json     -> ItemModelDispatcher 3D/full-bright hints (exporter sidecar)
 //!     assets/minecraft/{textures,models,lang,sounds}/...  recipes/  terrain.tiles  items.tiles
 //!     font.txt                   -> FontDefault character table
@@ -23,8 +24,11 @@ pub const REGISTRY_JSON: &str = "registry.json";
 pub const REGISTRY_BIN: &str = "registry.bin";
 pub const MODELS_BIN: &str = "models.bin";
 pub const ATLAS_BIN: &str = "atlas_blocks.bin";
+pub const GAMEPLAY_ASSETS_BIN: &str = "gameplay_assets.bin";
 pub const CURRENT_POINTER: &str = "current";
 pub const ASSETS_DIR: &str = "assets/minecraft";
+/// Title-screen splash text, relative to the cache directory.
+pub const SPLASHES_TXT: &str = "assets/minecraft/textures/gui/title/splashes.txt";
 pub const SOUNDS_DIR: &str = "sounds";
 /// Exporter sidecar: item id -> `{render_3d, full_bright, is_block}`.
 pub const ITEM_HINTS_JSON: &str = "item_render_hints.json";
@@ -39,9 +43,11 @@ pub const REQUIRED_FILES: &[&str] = &[
     REGISTRY_BIN,
     MODELS_BIN,
     ATLAS_BIN,
+    GAMEPLAY_ASSETS_BIN,
     ITEM_HINTS_JSON,
     FONT_TXT,
     BACKGROUNDS_JSON,
+    SPLASHES_TXT,
 ];
 
 /// Version of the binary cache encodings in this crate (bumped whenever a `.bin`
@@ -49,7 +55,8 @@ pub const REQUIRED_FILES: &[&str] = &[
 ///
 /// * 2: `BlockTextureArray` gained `cmask_bytes`/`emiss_bytes` (mask PNGs are no longer
 ///   layers); caches gained `font.txt`, `bg/`, and `item_render_hints.json`.
-pub const CACHE_FORMAT_VERSION: u32 = 2;
+/// * 3: Expanded registry layout and a binary index for splash text and gameplay sprites.
+pub const CACHE_FORMAT_VERSION: u32 = 3;
 
 /// Exact contents of a valid `ready.stamp`.
 pub fn ready_stamp_contents() -> String {
@@ -87,7 +94,8 @@ pub fn current_cache_dir(root: &Path) -> Option<PathBuf> {
         return None;
     }
     let dir = root.join(name);
-    dir.join(READY_STAMP).is_file().then_some(dir)
+    let stamp = std::fs::read_to_string(dir.join(READY_STAMP)).ok()?;
+    (stamp == ready_stamp_contents()).then_some(dir)
 }
 
 /// Normalize a texture/model reference to a namespaced id (`block/x` -> `minecraft:block/x`).
