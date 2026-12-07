@@ -1,3 +1,6 @@
+@group(0) @binding(14) var celestial: texture_2d_array<f32>;
+@group(0) @binding(4) var sky_sampler: sampler;
+
 struct SkyVertex {
     @builtin(position) pos: vec4f,
     @location(0) ray: vec3f,
@@ -5,34 +8,67 @@ struct SkyVertex {
 
 @vertex fn sky_vs(@builtin(vertex_index) i: u32) -> SkyVertex {
     let ndc = array(vec2f(-1,-1), vec2f(3,-1), vec2f(-1,3))[i];
-    // At depth zero the inverse infinite projection produces a direction (w=0).
     return SkyVertex(vec4f(ndc, 0., 1.), (g.inv_vp * vec4f(ndc, 0., 1.)).xyz);
 }
 
 @fragment fn sky_fs(i: SkyVertex) -> @location(0) vec4f {
     if g.screen.w > 0.5 { return display_color(vec4f(g.fog.rgb, 1.)); }
-    let ray = normalize(i.ray);
-    let angle = g.sky_angle.w * 6.2831853;
-    let sun = vec3f(sin(angle), cos(angle), 0.);
-    var color = mix(g.fog.rgb, g.sky_angle.rgb, smoothstep(-0.03, 0.7, ray.y));
+    // Intersect the view ray with RenderGlobal's camera-relative Y=16 sky plane.
+    let distance = 16. / max(normalize(i.ray).y, 0.00001);
+    let fog = clamp(distance / (0.8 * g.fog.w), 0., 1.);
+    return display_color(vec4f(mix(g.sky_angle.rgb, g.fog.rgb, fog), 1.));
+}
 
-    let dusk = (1. - smoothstep(0., 0.45, abs(sun.y))) * pow(abs(dot(ray, sun)), 5.)
-               * (1. - smoothstep(0., 0.4, abs(ray.y)));
-    color = mix(color, vec3f(1., 0.45, 0.20), dusk * 0.86);
+struct Celestial {
+    @builtin(position) pos: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) @interpolate(flat) kind: u32,
+    @location(2) color: vec3f,
+}
 
-    if ray.y > 0.03 {
-        let plane = (128. - g.camera_distance.y) / ray.y;
-        let cell = floor((g.camera_distance.xz + ray.xz * plane + vec2f(g.screen.z, 0.)) / 12.);
-        let noise = fract(sin(dot(cell, vec2f(12.9898, 78.233))) * 43758.5453);
-        if plane > 0. && noise > 0.73 {
-            let cloud = vec3f(0.85, 0.88, 0.92) * max(0.12, g.sky_angle.b);
-            color = mix(color, cloud, 0.55 * smoothstep(0.03, 0.16, ray.y));
-        }
+fn orbit(p: vec3f) -> vec4f {
+    let a = g.sky_angle.w * 6.2831853;
+    let rotated = vec3f(cos(a)*p.x - sin(a)*p.y, sin(a)*p.x + cos(a)*p.y, p.z);
+    return g.vp * vec4f(g.camera_distance.xyz + rotated, 1.);
+}
+
+@vertex fn celestial_vs(@builtin(vertex_index) i: u32, @builtin(instance_index) kind: u32) -> Celestial {
+    let uv = array(vec2f(0,0), vec2f(1,0), vec2f(1,1), vec2f(1,1), vec2f(0,1), vec2f(0,0))[i];
+    let moon = kind == 1u;
+    let offset = (uv - 0.5) * select(60., 40., moon);
+    let clip = orbit(vec3f(offset.x, select(100., -100., moon), offset.y));
+    return Celestial(clip, vec2f(select(uv.x, 1.-uv.x, moon), uv.y), kind, vec3f(1.));
+}
+
+@vertex fn star_vs(@location(0) p: vec3f, @location(1) color: vec3f) -> Celestial {
+    return Celestial(orbit(p), vec2f(0.), 2u, color);
+}
+
+@fragment fn celestial_fs(i: Celestial) -> @location(0) vec4f {
+    if i.kind == 2u {
+        return display_color(vec4f(i.color * g.clouds.w, g.clouds.w));
     }
+    return display_color(textureSampleLevel(celestial, sky_sampler, i.uv, i32(i.kind), 0.));
+}
 
-    let tangent = vec3f(sun.y, -sun.x, 0.);
-    if max(abs(dot(ray, tangent)), abs(ray.z)) < 0.045 {
-        color = select(vec3f(0.77, 0.82, 0.93), vec3f(1., 0.96, 0.75), dot(ray, sun) > 0.);
+struct Horizon {
+    @builtin(position) pos: vec4f,
+    @location(0) color: vec4f,
+}
+
+@vertex fn sunrise_vs(@builtin(vertex_index) i: u32) -> Horizon {
+    let corner = i % 3u;
+    let angle = f32(i / 3u + select(0u, 1u, corner == 2u)) * 6.2831853 / 16.;
+    let side = select(-1., 1., g.sky_angle.w > 0.5);
+    var p = vec3f(100. * side, 0., 0.);
+    var alpha = g.sunrise.a;
+    if corner != 0u {
+        p = vec3f(side * 120. * cos(angle), 40. * cos(angle) * alpha, 120. * sin(angle));
+        alpha = 0.;
     }
-    return display_color(vec4f(color, 1.));
+    return Horizon(g.vp * vec4f(g.camera_distance.xyz + p, 1.), vec4f(g.sunrise.rgb, alpha));
+}
+
+@fragment fn sunrise_fs(i: Horizon) -> @location(0) vec4f {
+    return display_color(i.color);
 }

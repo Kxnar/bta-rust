@@ -3,13 +3,20 @@ use wgpu::*;
 pub(crate) struct Pipelines {
     pub layout: BindGroupLayout,
     pub sky: RenderPipeline,
+    pub sunrise: RenderPipeline,
+    pub celestial: RenderPipeline,
+    pub stars: RenderPipeline,
+    pub cloud: RenderPipeline,
+    pub cloud_depth: RenderPipeline,
     pub solid: RenderPipeline,
     pub water: RenderPipeline,
     pub custom: RenderPipeline,
     pub custom_water: RenderPipeline,
     pub ui: RenderPipeline,
+    pub invert: RenderPipeline,
     pub lines: RenderPipeline,
     pub boxes: RenderPipeline,
+    pub entity: RenderPipeline,
 }
 impl Pipelines {
     pub fn new(d: &Device, format: TextureFormat) -> Self {
@@ -34,15 +41,22 @@ impl Pipelines {
             tex(TextureViewDimension::D2),
             Sampler(SamplerBindingType::Filtering),
             tex(TextureViewDimension::D2),
-            tex(TextureViewDimension::D2),
+            tex(TextureViewDimension::D2Array),
+            tex(TextureViewDimension::D2Array),
+            tex(TextureViewDimension::D2Array),
+            tex(TextureViewDimension::D2Array), // GUI sprites
+            tex(TextureViewDimension::D2),      // title
+            tex(TextureViewDimension::D2Array), // entity skins
+            tex(TextureViewDimension::D2Array), // sun, moon
+            storage,                            // entity bone transforms
         ]
         .into_iter()
         .enumerate()
         .map(|(i, ty)| BindGroupLayoutEntry {
             binding: i as u32,
             visibility: match i {
-                0 => ShaderStages::VERTEX_FRAGMENT,
-                1 | 2 => ShaderStages::VERTEX,
+                0 | 12 => ShaderStages::VERTEX_FRAGMENT,
+                1 | 2 | 15 => ShaderStages::VERTEX,
                 _ => ShaderStages::FRAGMENT,
             },
             ty,
@@ -81,13 +95,36 @@ impl Pipelines {
                     entry_point: Some(fs),
                     targets: &[Some(ColorTargetState {
                         format,
-                        blend: blend.then_some(BlendState::ALPHA_BLENDING),
-                        write_mask: ColorWrites::ALL,
+                        blend: match fs {
+                            "invert_fs" => Some(BlendState {
+                                color: BlendComponent {
+                                    src_factor: BlendFactor::OneMinusDst,
+                                    dst_factor: BlendFactor::OneMinusSrc,
+                                    operation: BlendOperation::Add,
+                                },
+                                alpha: BlendComponent::OVER,
+                            }),
+                            "celestial_fs" => Some(BlendState {
+                                color: BlendComponent {
+                                    src_factor: BlendFactor::SrcAlpha,
+                                    dst_factor: BlendFactor::One,
+                                    operation: BlendOperation::Add,
+                                },
+                                alpha: BlendComponent::OVER,
+                            }),
+                            _ => blend.then_some(BlendState::ALPHA_BLENDING),
+                        },
+                        write_mask: if fs == "cloud_depth" {
+                            ColorWrites::empty()
+                        } else {
+                            ColorWrites::ALL
+                        },
                     })],
                     compilation_options: Default::default(),
                 }),
                 primitive: PrimitiveState {
                     topology,
+                    cull_mode: (vs == "packed" && fs == "solid").then_some(Face::Back),
                     ..Default::default()
                 },
                 depth_stencil: Some(DepthStencilState {
@@ -108,6 +145,7 @@ impl Pipelines {
         };
         let terrain = crate::shader!(d, "terrain");
         let sky_module = crate::shader!(d, "sky");
+        let clouds = crate::shader!(d, "clouds");
         let ui_module = crate::shader!(d, "ui");
         let overlay = crate::shader!(d, "overlay");
         let tri = PrimitiveTopology::TriangleList;
@@ -132,8 +170,7 @@ impl Pipelines {
             VertexStepMode::Vertex,
             &OVERLAY_ATTR,
         );
-        const UI_ATTR: [VertexAttribute; 5] =
-            vertex_attr_array![0=>Float32x4,1=>Float32x4,2=>Unorm8x4,3=>Uint32,4=>Uint32];
+        const UI_ATTR: [VertexAttribute; 6] = vertex_attr_array![0=>Float32x4,1=>Float32x4,2=>Unorm8x4,3=>Uint32,4=>Uint32,5=>Float32x2];
         let ui_layout = vertices(
             size_of::<Sprite>() as u64,
             VertexStepMode::Instance,
@@ -150,6 +187,68 @@ impl Pipelines {
                 false,
                 tri,
                 None,
+            ),
+            sunrise: make(
+                &sky_module,
+                "sunrise_vs",
+                "sunrise_fs",
+                true,
+                false,
+                false,
+                tri,
+                None,
+            ),
+            celestial: make(
+                &sky_module,
+                "celestial_vs",
+                "celestial_fs",
+                true,
+                false,
+                false,
+                tri,
+                None,
+            ),
+            stars: make(
+                &sky_module,
+                "star_vs",
+                "celestial_fs",
+                true,
+                false,
+                false,
+                tri,
+                vertices(
+                    24,
+                    VertexStepMode::Vertex,
+                    &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3],
+                ),
+            ),
+            cloud_depth: make(
+                &clouds,
+                "cloud_vs",
+                "cloud_depth",
+                false,
+                true,
+                true,
+                tri,
+                vertices(
+                    12,
+                    VertexStepMode::Instance,
+                    &wgpu::vertex_attr_array![0=>Sint32x3],
+                ),
+            ),
+            cloud: make(
+                &clouds,
+                "cloud_vs",
+                "cloud_fs",
+                true,
+                true,
+                false,
+                tri,
+                vertices(
+                    12,
+                    VertexStepMode::Instance,
+                    &wgpu::vertex_attr_array![0=>Sint32x3],
+                ),
             ),
             solid: make(&terrain, "packed", "solid", false, true, true, tri, None),
             water: make(
@@ -183,17 +282,48 @@ impl Pipelines {
                 custom_layout,
             ),
             ui: make(
-                &ui_module, "ui_vs", "ui_fs", true, false, false, tri, ui_layout,
+                &ui_module,
+                "ui_vs",
+                "ui_fs",
+                true,
+                false,
+                false,
+                tri,
+                ui_layout.clone(),
+            ),
+            invert: make(
+                &ui_module,
+                "ui_vs",
+                "invert_fs",
+                true,
+                false,
+                false,
+                tri,
+                ui_layout,
             ),
             lines: make(
                 &overlay,
                 "overlay_vs",
                 "overlay_fs",
-                false,
+                true,
                 true,
                 false,
                 PrimitiveTopology::LineList,
                 overlay_layout.clone(),
+            ),
+            entity: make(
+                &overlay,
+                "entity_vs",
+                "overlay_fs",
+                false,
+                true,
+                true,
+                tri,
+                vertices(
+                    size_of::<crate::entities_gpu::ModelVertex>() as u64,
+                    VertexStepMode::Vertex,
+                    &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Uint32,4=>Uint32],
+                ),
             ),
             boxes: make(
                 &overlay,
@@ -214,6 +344,7 @@ impl Pipelines {
         records: &wgpu::Buffer,
         quads: &wgpu::Buffer,
         a: &AtlasGpu,
+        poses: &wgpu::Buffer,
     ) -> BindGroup {
         use BindingResource::{Sampler as S, TextureView as T};
         let resources = [
@@ -226,6 +357,13 @@ impl Pipelines {
             S(&a.linear),
             T(&a.background),
             T(&a.font),
+            T(&a.cmask),
+            T(&a.emiss),
+            T(&a.sprites),
+            T(&a.backdrop),
+            T(&a.skins),
+            T(&a.celestial),
+            poses.as_entire_binding(),
         ];
         let entries = resources
             .into_iter()

@@ -32,7 +32,12 @@ struct Resident {
     record: SectionGpuRecord,
     ranges: Ranges,
 }
+struct SectionLight {
+    section: Option<Arc<bta_world::ChunkSection>>,
+    height: Option<Arc<[i16; 256]>>,
+}
 pub(crate) struct Scene {
+    light: BTreeMap<SectionPos, SectionLight>,
     pub quads: QuadArena,
     pub custom: QuadArena,
     mesh_pool: MeshWorkerPool,
@@ -55,6 +60,7 @@ impl Scene {
             mesh_pool: MeshWorkerPool::new(c.mesh_threads)?,
             table: None,
             resident: Default::default(),
+            light: Default::default(),
             ready: Default::default(),
             jobs: Default::default(),
             deferred: None,
@@ -64,6 +70,31 @@ impl Scene {
             records: vec![],
             ranges: vec![],
         })
+    }
+    pub fn packed_light(&self, pos: bta_world::BlockPos) -> u8 {
+        if pos.y >= 256 {
+            return 0xf0;
+        }
+        let Some(light) = self.light.get(&pos.section()) else {
+            return 0;
+        };
+        let (x, y, z) = (
+            (pos.x & 15) as usize,
+            (pos.y & 15) as usize,
+            (pos.z & 15) as usize,
+        );
+        if let Some(s) = &light.section {
+            return s.get_packed_light(x, y, z);
+        }
+        if light
+            .height
+            .as_ref()
+            .is_some_and(|h| pos.y >= i32::from(h[x + 16 * z]))
+        {
+            0xf0
+        } else {
+            0
+        }
     }
     pub fn active(&self) -> usize {
         self.jobs.len() + self.dirty.len()
@@ -77,6 +108,7 @@ impl Scene {
     }
     pub fn evict_sections(&mut self, sections: &[SectionPos]) {
         for &p in sections {
+            self.light.remove(&p);
             if let Some(cancelled) = self.jobs.remove(&p) {
                 cancelled.store(true, Ordering::Relaxed);
             }
@@ -87,6 +119,15 @@ impl Scene {
         if self.deferred.as_ref().is_some_and(MeshResult::is_cancelled) {
             self.deferred = None;
         }
+    }
+    pub fn invalidate_meshes(&mut self) {
+        // Keep resident geometry drawable until its replacement has uploaded.
+        for (pos, cancel) in std::mem::take(&mut self.jobs) {
+            cancel.store(true, Ordering::Relaxed);
+            self.dirty.insert(pos);
+        }
+        self.deferred = None;
+        self.dirty.extend(self.ready.iter().copied());
     }
     pub fn reset(&mut self) -> Result<()> {
         if let Some(r) = self.deferred.take() {
@@ -102,6 +143,7 @@ impl Scene {
             self.remove(p);
         }
         self.ready.clear();
+        self.light.clear();
         self.dirty.clear();
         self.table = None;
         self.region = None;
@@ -120,6 +162,7 @@ impl Scene {
         if self.region != Some(reg) {
             let day_changed = self.region.is_some_and(|r| r.3 != reg.3);
             self.region = Some(reg);
+            self.light.retain(|p, _| Self::in_range(reg, *p));
             let expired = self
                 .ready
                 .iter()
@@ -166,10 +209,18 @@ impl Scene {
                 continue;
             } // Completion checks the current world revision.
             let Some(n) = world.snapshot_section_3x3(p) else {
+                self.light.remove(&p);
                 self.remove(p);
                 self.ready.remove(&p);
                 continue;
             };
+            self.light.insert(
+                p,
+                SectionLight {
+                    section: n.sections[13].clone(),
+                    height: n.height_maps[4].clone(),
+                },
+            );
             if n.sections[13].is_none() {
                 self.remove(p);
                 self.ready.insert(p);
@@ -183,6 +234,7 @@ impl Scene {
                 self.table.as_ref().unwrap().clone(),
                 season,
                 c.mesh_options,
+                c.smooth_lighting,
                 cancelled,
             );
         }

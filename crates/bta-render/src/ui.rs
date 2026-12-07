@@ -1,11 +1,30 @@
-use bta_assets::RgbaImage;
+use bta_assets::{FontMetrics, GuiSprites};
 use bytemuck::{Pod, Zeroable};
+
 #[derive(Clone, Copy, Debug)]
 pub enum UiTexture {
     Background,
     Font,
     Atlas(u16),
 }
+
+macro_rules! sprite_registry {
+    ($($variant:ident => $key:literal),+) => {
+        #[repr(u32)]
+        #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+        pub enum UiSprite { $($variant,)+ TitleBackdrop }
+        impl UiSprite { pub(crate) const KEYS: &'static [&'static str] = &[$($key,)+]; }
+    }
+}
+sprite_registry!(McLogo=>"mclogo", DirtBackground=>"background_dirt", Button=>"button",
+    ButtonHighlighted=>"button_highlighted", ButtonDisabled=>"button_disabled", Hotbar=>"hotbar",
+    HotbarSelection=>"hotbar_selection", HotbarSelector=>"hotbar_selector", Crosshair=>"crosshair",
+    HeartContainer=>"heart_container", HeartFull=>"heart_full", HeartHalf=>"heart_half",
+    ArmorEmpty=>"armor_empty", ArmorHalf=>"armor_half", ArmorFull=>"armor_full",
+    AirFull=>"air_full", AirPop=>"air_pop", ContainerInventory=>"container_inventory",
+    ContainerCrafting=>"container_crafting", ContainerFurnace=>"container_furnace",
+    TooltipInner=>"tooltip_inner", TooltipBorder=>"tooltip_border");
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug)]
 pub(crate) struct Sprite {
@@ -14,33 +33,83 @@ pub(crate) struct Sprite {
     color: u32,
     kind: u32,
     layer: u32,
-    pad: u32,
+    repeat: [f32; 2],
 }
-/// Pixel-space rectangles use [left, top, width, height]. UVs use [u0,v0,u1,v1].
+impl Sprite {
+    fn new(rect: [f32; 4], uv: [f32; 4], color: [u8; 4], kind: u32, layer: u32) -> Self {
+        Self {
+            rect,
+            uv,
+            color: u32::from_le_bytes(color),
+            kind,
+            layer,
+            repeat: [1.; 2],
+        }
+    }
+    pub(crate) fn fit_texture(&mut self, sizes: &[[f32; 2]]) {
+        if matches!(self.kind, 4 | 6 | 11) {
+            let [u, v] = sizes[self.layer as usize];
+            self.uv[0] *= u;
+            self.uv[2] *= u;
+            self.uv[1] *= v;
+            self.uv[3] *= v;
+        }
+    }
+    pub(crate) fn inverted(&self) -> bool {
+        self.kind == 6
+    }
+}
+const FULL: [f32; 4] = [0., 0., 1., 1.];
+#[derive(Debug, Clone)]
+enum Draw {
+    Quad(Sprite),
+    Text {
+        pos: [f32; 2],
+        value: String,
+        scale: f32,
+        color: [u8; 4],
+        centered: bool,
+        shadow: bool,
+    },
+    Nine {
+        sprite: UiSprite,
+        rect: [f32; 4],
+        cuts: [f32; 4],
+        scale: f32,
+        color: [u8; 4],
+    },
+}
+/// Ordered pixel-space draw commands. UV rectangles use [u0, v0, u1, v1].
 #[derive(Default, Debug, Clone)]
 pub struct UiDrawList {
-    pub(crate) sprites: Vec<Sprite>,
+    draws: Vec<Draw>,
 }
+#[allow(clippy::too_many_arguments)]
 impl UiDrawList {
     pub fn new() -> Self {
         Self::default()
     }
-    pub(crate) fn opaque_background(&self, width: u32, height: u32, texture_opaque: bool) -> bool {
-        self.sprites.first().is_some_and(|s| {
-            let [x, y, w, h] = s.rect;
-            (s.kind == 0 || s.kind == 1 && texture_opaque)
-                && s.color >> 24 == 255
-                && x <= 0.
-                && y <= 0.
-                && x + w >= width as f32
-                && y + h >= height as f32
-        })
-    }
     pub fn clear(&mut self) {
-        self.sprites.clear()
+        self.draws.clear()
+    }
+    pub(crate) fn opaque_background(&self, width: u32, height: u32, texture_opaque: bool) -> bool {
+        let Some(Draw::Quad(s)) = self.draws.first() else {
+            return false;
+        };
+        let [x, y, w, h] = s.rect;
+        (s.kind == 0 || s.kind == 1 && texture_opaque)
+            && s.color >> 24 == 255
+            && x <= 0.
+            && y <= 0.
+            && x + w >= width as f32
+            && y + h >= height as f32
+    }
+    fn quad(&mut self, rect: [f32; 4], uv: [f32; 4], color: [u8; 4], kind: u32, layer: u32) {
+        self.draws
+            .push(Draw::Quad(Sprite::new(rect, uv, color, kind, layer)));
     }
     pub fn rect(&mut self, rect: [f32; 4], rgba: [u8; 4]) {
-        self.sprite(rect, [0., 0., 1., 1.], rgba, 0, 0)
+        self.quad(rect, FULL, rgba, 0, 0);
     }
     pub fn textured_rect(
         &mut self,
@@ -49,162 +118,302 @@ impl UiDrawList {
         uv: [f32; 4],
         rgba: [u8; 4],
     ) {
-        let (kind, layer) = match texture {
+        let (k, l) = match texture {
             UiTexture::Background => (1, 0),
             UiTexture::Font => (2, 0),
-            UiTexture::Atlas(l) => (3, u32::from(l)),
+            UiTexture::Atlas(l) => (3, l.into()),
         };
-        self.sprite(rect, uv, rgba, kind, layer)
+        self.quad(rect, uv, rgba, k, l);
     }
     pub fn atlas_icon(&mut self, rect: [f32; 4], layer: u16) {
-        self.textured_rect(rect, UiTexture::Atlas(layer), [0., 0., 1., 1.], [255; 4])
+        self.textured_rect(rect, UiTexture::Atlas(layer), FULL, [255; 4]);
     }
-    fn sprite(&mut self, rect: [f32; 4], uv: [f32; 4], color: [u8; 4], kind: u32, layer: u32) {
-        self.sprites.push(Sprite {
-            rect,
+    pub fn sprite(&mut self, sprite: UiSprite, x: f32, y: f32, w: f32, h: f32, tint: [u8; 4]) {
+        let k = if sprite == UiSprite::TitleBackdrop {
+            5
+        } else {
+            4
+        };
+        self.quad([x, y, w, h], FULL, tint, k, sprite as u32)
+    }
+    pub fn sprite_uv(
+        &mut self,
+        sprite: UiSprite,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        uv: [f32; 4],
+        tint: [u8; 4],
+    ) {
+        self.quad(
+            [x, y, w, h],
             uv,
-            color: u32::from_le_bytes(color),
-            kind,
-            layer,
-            pad: 0,
+            tint,
+            if sprite == UiSprite::TitleBackdrop {
+                10
+            } else {
+                4
+            },
+            sprite as u32,
+        )
+    }
+    /// Source border widths [left, top, right, bottom], in logical pixels.
+    pub fn nine_slice(
+        &mut self,
+        sprite: UiSprite,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        cuts: [f32; 4],
+        scale: f32,
+        tint: [u8; 4],
+    ) {
+        self.draws.push(Draw::Nine {
+            sprite,
+            rect: [x, y, w, h],
+            cuts,
+            scale,
+            color: tint,
         });
     }
-    pub fn text(&mut self, pos: [f32; 2], text: &str, scale: f32, color: [u8; 4]) {
-        let [mut x, mut y] = pos;
-        let size = 8. * scale;
-        for c in text.chars() {
-            if c == '\n' {
-                x = pos[0];
-                y += size;
-                continue;
-            }
-            let id = u8::try_from(c as u32).unwrap_or(b'?');
-            let u = f32::from(id % 16) / 16.;
-            let v = f32::from(id / 16) / 16.;
-            if c != ' ' {
-                self.textured_rect(
-                    [x.round(), y.round(), size, size],
-                    UiTexture::Font,
-                    [u, v, u + 1. / 16., v + 1. / 16.],
-                    color,
-                );
-            }
-            x += size;
+    pub fn crosshair_inverted(&mut self, x: f32, y: f32, size: f32) {
+        self.quad(
+            [x, y, size, size],
+            FULL,
+            [255; 4],
+            6,
+            UiSprite::Crosshair as u32,
+        );
+    }
+    pub fn iso_block_icon(
+        &mut self,
+        top_layer: u16,
+        left_layer: u16,
+        right_layer: u16,
+        top_tint: [u8; 4],
+        side_tint: [u8; 4],
+        x: f32,
+        y: f32,
+        size: f32,
+    ) {
+        for (kind, layer, tint) in [
+            (7, top_layer, top_tint),
+            (8, left_layer, side_tint),
+            (9, right_layer, side_tint),
+        ] {
+            self.quad([x, y, size, size], FULL, tint, kind, u32::from(layer));
         }
+    }
+    pub fn text(&mut self, pos: [f32; 2], text: &str, scale: f32, color: [u8; 4]) {
+        self.draws.push(Draw::Text {
+            pos,
+            value: text.into(),
+            scale,
+            color,
+            centered: false,
+            shadow: false,
+        });
     }
     pub fn text_shadow(&mut self, pos: [f32; 2], text: &str, scale: f32, color: [u8; 4]) {
-        self.text(
-            [pos[0] + scale, pos[1] + scale],
-            text,
+        self.draws.push(Draw::Text {
+            pos,
+            value: text.into(),
             scale,
-            [color[0] / 4, color[1] / 4, color[2] / 4, color[3]],
-        );
-        self.text(pos, text, scale, color)
+            color,
+            centered: false,
+            shadow: true,
+        });
     }
     pub fn text_centered(&mut self, pos: [f32; 2], text: &str, scale: f32, color: [u8; 4]) {
-        for (row, line) in text.lines().enumerate() {
-            self.text(
-                [
-                    pos[0] - line.chars().count() as f32 * 4. * scale,
-                    pos[1] + row as f32 * 8. * scale,
-                ],
-                line,
-                scale,
-                color,
-            );
-        }
+        self.draws.push(Draw::Text {
+            pos,
+            value: text.into(),
+            scale,
+            color,
+            centered: true,
+            shadow: false,
+        });
     }
-}
-// Five columns of seven bits in an eight-pixel cell. Lowercase shares capitals.
-pub(crate) fn fallback_font() -> RgbaImage {
-    let patterns = [
-        [0, 0, 0, 0, 0],
-        [0, 0, 95, 0, 0],
-        [0, 7, 0, 7, 0],
-        [20, 127, 20, 127, 20],
-        [36, 42, 127, 42, 18],
-        [35, 19, 8, 100, 98],
-        [54, 73, 85, 34, 80],
-        [0, 5, 3, 0, 0],
-        [0, 28, 34, 65, 0],
-        [0, 65, 34, 28, 0],
-        [20, 8, 62, 8, 20],
-        [8, 8, 62, 8, 8],
-        [0, 80, 48, 0, 0],
-        [8, 8, 8, 8, 8],
-        [0, 96, 96, 0, 0],
-        [32, 16, 8, 4, 2],
-        [62, 81, 73, 69, 62],
-        [0, 66, 127, 64, 0],
-        [66, 97, 81, 73, 70],
-        [33, 65, 69, 75, 49],
-        [24, 20, 18, 127, 16],
-        [39, 69, 69, 69, 57],
-        [60, 74, 73, 73, 48],
-        [1, 113, 9, 5, 3],
-        [54, 73, 73, 73, 54],
-        [6, 73, 73, 41, 30],
-        [0, 54, 54, 0, 0],
-        [0, 86, 54, 0, 0],
-        [8, 20, 34, 65, 0],
-        [20, 20, 20, 20, 20],
-        [0, 65, 34, 20, 8],
-        [2, 1, 81, 9, 6],
-        [50, 73, 121, 65, 62],
-        [126, 17, 17, 17, 126],
-        [127, 73, 73, 73, 54],
-        [62, 65, 65, 65, 34],
-        [127, 65, 65, 34, 28],
-        [127, 73, 73, 73, 65],
-        [127, 9, 9, 9, 1],
-        [62, 65, 73, 73, 122],
-        [127, 8, 8, 8, 127],
-        [0, 65, 127, 65, 0],
-        [32, 64, 65, 63, 1],
-        [127, 8, 20, 34, 65],
-        [127, 64, 64, 64, 64],
-        [127, 2, 12, 2, 127],
-        [127, 4, 8, 16, 127],
-        [62, 65, 65, 65, 62],
-        [127, 9, 9, 9, 6],
-        [62, 65, 81, 33, 94],
-        [127, 9, 25, 41, 70],
-        [70, 73, 73, 73, 49],
-        [1, 1, 127, 1, 1],
-        [63, 64, 64, 64, 63],
-        [31, 32, 64, 32, 31],
-        [63, 64, 56, 64, 63],
-        [99, 20, 8, 20, 99],
-        [7, 8, 112, 8, 7],
-        [97, 81, 73, 69, 67],
-        [0, 127, 65, 65, 0],
-        [2, 4, 8, 16, 32],
-        [0, 65, 65, 127, 0],
-        [4, 2, 1, 2, 4],
-        [64, 64, 64, 64, 64],
-        [0, 1, 2, 4, 0],
-    ];
-    let mut rgba = vec![0; 128 * 128 * 4];
-    for c in 32u8..127 {
-        let glyph = match c {
-            b'{' => [0, 8, 54, 65, 0],
-            b'|' => [0, 0, 127, 0, 0],
-            b'}' => [0, 65, 54, 8, 0],
-            b'~' => [8, 4, 8, 16, 8],
-            _ => patterns[(c.to_ascii_uppercase() - 32) as usize],
-        };
-        for (x, col) in glyph.iter().enumerate() {
-            for y in 0..7 {
-                if col & (1 << y) != 0 {
-                    let i = 4 * ((c as usize / 16 * 8 + y) * 128 + c as usize % 16 * 8 + x + 1);
-                    rgba[i..i + 4].fill(255);
+    pub(crate) fn resolve(&self, font: &FontMetrics, gui: &GuiSprites, out: &mut Vec<Sprite>) {
+        out.clear();
+        for draw in &self.draws {
+            match draw {
+                Draw::Quad(s) => out.push(*s),
+                Draw::Text {
+                    pos,
+                    value,
+                    scale,
+                    color,
+                    centered,
+                    shadow,
+                } => {
+                    for (row, line) in value.split('\n').enumerate() {
+                        let x = if *centered {
+                            pos[0] - 0.5 * measure_text(font, line, *scale)
+                        } else {
+                            pos[0]
+                        };
+                        let y = pos[1] + row as f32 * 8. * scale;
+                        if *shadow {
+                            text_run(
+                                out,
+                                font,
+                                line,
+                                [x + scale, y + scale],
+                                *scale,
+                                *color,
+                                true,
+                            );
+                        }
+                        text_run(out, font, line, [x, y], *scale, *color, false);
+                    }
+                }
+                Draw::Nine {
+                    sprite,
+                    rect: [x, y, w, h],
+                    cuts: [l, t, r, b],
+                    scale,
+                    color,
+                } => {
+                    let Some(img) = UiSprite::KEYS
+                        .get(*sprite as usize)
+                        .and_then(|key| gui.get(key))
+                    else {
+                        continue;
+                    };
+                    if !scale.is_finite() || *scale <= 0. {
+                        continue;
+                    }
+                    let axis = |start: f32, len: f32, source: u32, a: f32, b: f32| {
+                        let src = source.max(1) as f32;
+                        let s = scale.min(len / (a + b).max(1.)).max(0.);
+                        (
+                            [start, start + a * s, start + len - b * s, start + len],
+                            [0., a / src, 1. - b / src, 1.],
+                        )
+                    };
+                    let (xs, us) = axis(*x, *w, img.width, *l, *r);
+                    let (ys, vs) = axis(*y, *h, img.height, *t, *b);
+                    for j in 0..3 {
+                        for i in 0..3 {
+                            let rect = [xs[i], ys[j], xs[i + 1] - xs[i], ys[j + 1] - ys[j]];
+                            if rect[2] > 0. && rect[3] > 0. {
+                                let mut tile = Sprite::new(
+                                    rect,
+                                    [us[i], vs[j], us[i + 1], vs[j + 1]],
+                                    *color,
+                                    11,
+                                    *sprite as u32,
+                                );
+                                if i == 1 {
+                                    tile.repeat[0] =
+                                        rect[2] / ((img.width as f32 - l - r).max(1.) * scale);
+                                }
+                                if j == 1 {
+                                    tile.repeat[1] =
+                                        rect[3] / ((img.height as f32 - t - b).max(1.) * scale);
+                                }
+                                out.push(tile);
+                            }
+                        }
+                    }
                 }
             }
         }
     }
-    RgbaImage {
-        width: 128,
-        height: 128,
-        rgba,
+}
+fn text_run(
+    out: &mut Vec<Sprite>,
+    font: &FontMetrics,
+    text: &str,
+    [mut x, y]: [f32; 2],
+    scale: f32,
+    base: [u8; 4],
+    shadow: bool,
+) {
+    let mut chars = text.chars().peekable();
+    let mut color = base;
+    while let Some(ch) = chars.next() {
+        if ch == '§'
+            && let Some(&code) = chars.peek()
+        {
+            if let Some(n) = code.to_digit(16) {
+                let extra = (n >> 3) * 85;
+                for (i, c) in color[..3].iter_mut().enumerate() {
+                    *c = (extra + ((n >> (2 - i)) & 1) * 170 + u32::from(n == 6 && i == 0) * 85)
+                        as u8;
+                }
+                chars.next();
+                continue;
+            }
+            if "klmnopr+-".contains(code) {
+                if code == 'r' {
+                    color = base;
+                }
+                chars.next();
+                continue;
+            }
+            if code == '<' && chars.clone().any(|c| c == '>') {
+                chars.by_ref().find(|&c| c == '>');
+                continue;
+            }
+        }
+        if let Some(g) = glyph(font, ch) {
+            let mut tint = color;
+            if shadow {
+                for c in &mut tint[..3] {
+                    *c /= 4;
+                }
+            }
+            if g.width_px > 0. {
+                out.push(Sprite::new(
+                    [x, y, g.width_px * scale, g.height_px * scale],
+                    [g.u0, g.v0, g.u1, g.v1],
+                    tint,
+                    2,
+                    u32::from(g.page),
+                ));
+            }
+            x += g.advance_px * scale;
+        }
     }
+}
+
+fn glyph(font: &FontMetrics, ch: char) -> Option<bta_assets::GlyphInfo> {
+    if font.page_count > 0 {
+        return font.glyph(ch);
+    }
+    let id = u8::try_from(ch as u32).unwrap_or(b'?');
+    let u = f32::from(id % 16) / 16.;
+    let v = f32::from(id / 16) / 16.;
+    Some(bta_assets::GlyphInfo {
+        page: 0,
+        u0: u,
+        v0: v,
+        u1: u + 1. / 16.,
+        v1: v + 1. / 16.,
+        height_px: 8.,
+        width_px: if ch == ' ' { 0. } else { 8. },
+        advance_px: 8.,
+    })
+}
+pub(crate) fn measure_text(font: &FontMetrics, text: &str, scale: f32) -> f32 {
+    if font.page_count > 0 {
+        return font.measure_width(text, scale);
+    }
+    let mut chars = text.chars().peekable();
+    let mut width = 0.;
+    while let Some(ch) = chars.next() {
+        if ch == '§'
+            && chars
+                .next_if(|c| "0123456789abcdefklmnopr+-".contains(*c))
+                .is_some()
+        {
+            continue;
+        }
+        width += 8. * scale;
+    }
+    width
 }
