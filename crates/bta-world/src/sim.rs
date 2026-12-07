@@ -36,6 +36,10 @@ pub struct Sim {
     pub player: Player,
     pub inventory: Inventory,
     pub seasons: SeasonState,
+    pub dimension: i32,
+    pub portal_cooldown: u16,
+    portal_request: Option<portal::PortalDestination>,
+    pub weather_manager: WeatherManager,
     pub entities: Entities,
     pub registry: Arc<RegistryBundle>,
     pub mining: Option<Mining>,
@@ -45,6 +49,7 @@ pub struct Sim {
     fluid_ticks: std::collections::BTreeMap<(BlockPos, u16), u64>,
     walked: f64,
     clouds: atmosphere::Clouds,
+    fog_brightness: atmosphere::FogBrightness,
     spawn_position: DVec3,
     death_processed: bool,
     drop_rng: bta_core::rng::JavaRandom,
@@ -90,8 +95,13 @@ impl Sim {
         world.ensure_chunk(column(player.position))?;
         let mut entities = Entities::default();
         world.load_entities(&mut entities);
-        let is_flat = world.generator.world_type == WorldType::Flat;
+        let kind = world.generator.world_type;
+        let mut weather_manager = WeatherManager::new(world.generator.seed, kind);
+        if let Some(storage) = &world.storage {
+            weather_manager.restore(&storage.dimension.weather);
+        }
         Ok(Self {
+            fog_brightness: Default::default(),
             clouds: atmosphere::Clouds::new(world.generator.seed),
             spawn_position: p,
             death_processed: false,
@@ -102,11 +112,11 @@ impl Sim {
             player,
             inventory,
             original_player,
-            seasons: if is_flat {
-                SeasonState::fixed(time, crate::seasons::Season::Summer)
-            } else {
-                SeasonState::new(time)
-            },
+            seasons: kind.season_config().state(time),
+            dimension: kind.dimension(),
+            portal_cooldown: 0,
+            portal_request: None,
+            weather_manager,
             entities,
             registry,
             mining: None,
@@ -123,11 +133,18 @@ impl Sim {
         self.world.ensure_chunks(destinations)?;
         self.world.load_entities(&mut self.entities);
         self.world.store_entities(self.entities.records());
-        let tag =
+        let mut tag =
             crate::save_state::write_player(&self.original_player, &self.player, &self.inventory);
+        if let bta_core::nbt::NbtTag::Compound(fields) = &mut tag {
+            fields.insert(
+                "Dimension".into(),
+                bta_core::nbt::NbtTag::Int(self.dimension),
+            );
+        }
         let storage = self.world.storage.as_mut().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotConnected, "world has no save directory")
         })?;
+        storage.dimension.weather = self.weather_manager.saved();
         storage.level.time = self.seasons.time;
         storage.save_player(tag.clone())?;
         self.original_player = tag;
@@ -150,31 +167,158 @@ impl Sim {
         self.entities.retain_chunks(keep);
         Ok(unloaded)
     }
+    pub fn take_portal_destination(&mut self) -> Option<portal::PortalDestination> {
+        self.portal_request.take()
+    }
+    /// Switch a saved simulation to the requested portal exit after checkpointing
+    /// its current dimension. The caller may adjust the scaled position to the
+    /// exit portal before passing it here.
+    pub fn travel_to(&mut self, destination: portal::PortalDestination) -> io::Result<()> {
+        let dimension = if destination.dimension == -1 {
+            1
+        } else {
+            destination.dimension
+        };
+        if !matches!((self.dimension, dimension), (0, 1) | (1, 0))
+            || !destination.position.is_finite()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid portal destination",
+            ));
+        }
+        self.save_dirty_chunks()?;
+        let storage = self
+            .world
+            .storage
+            .as_ref()
+            .unwrap()
+            .linked_dimension(dimension)?;
+        let mut world = World::from_storage(storage)?;
+        world.set_block_table(self.world.blocks.clone());
+        world.ensure_chunk(column(destination.position))?;
+        let kind = world.generator.world_type;
+        let mut weather = WeatherManager::new(world.generator.seed, kind);
+        weather.restore(&world.storage.as_ref().unwrap().dimension.weather);
+        self.entities = Default::default();
+        world.load_entities(&mut self.entities);
+        self.world = world;
+        self.player.position = destination.position;
+        self.player.fall_distance = 0.;
+        self.seasons = kind.season_config().state(self.seasons.time);
+        self.weather_manager = weather;
+        self.dimension = dimension;
+        self.portal_cooldown = 10;
+        self.portal_request = None;
+        self.fog_brightness = Default::default();
+        self.clouds = atmosphere::Clouds::new(self.world.generator.seed);
+        self.button_releases.clear();
+        self.pending.clear();
+        self.fluid_ticks.clear();
+        self.mining = None;
+        self.screen = None;
+        self.save_dirty_chunks()
+    }
+    pub fn precipitation_at(&self, position: BlockPos) -> Option<crate::Weather> {
+        if position.y < self.world.height(position.x, position.z)? {
+            return None;
+        }
+        self.weather()
+            .current
+            .precipitation(self.world.biome_at(position)?)
+    }
+    /// Calendar day modulo eight. The pinned renderer uses one moon texture.
+    pub fn moon_phase(&self) -> u8 {
+        self.seasons.time.div_euclid(24000).rem_euclid(8) as u8
+    }
+    pub fn weather(&self) -> WeatherSnapshot {
+        self.weather_manager.snapshot()
+    }
+    pub fn sky_darkness(&self, partial: f32) -> u8 {
+        let kind = self.world.generator.world_type;
+        if kind.is_nether() {
+            return 0;
+        }
+        let angle = kind.celestial_angle(&self.seasons, partial);
+        let night =
+            (0.5 - 2. * crate::math::trig(angle * std::f32::consts::TAU, true)).clamp(0., 1.);
+        let weather = self.weather();
+        let reduction =
+            f32::from(weather.current.light_subtracted()) * weather.intensity * weather.power;
+        (night * (11. - reduction) + reduction) as u8
+    }
+    /// Advance the fog adaptation when the camera time or position changes.
+    pub fn update_camera_fog(&mut self) {
+        let eye = self.player.eye().floor().as_ivec3();
+        let light = self.world.packed_light(BlockPos {
+            x: eye.x,
+            y: eye.y,
+            z: eye.z,
+        });
+        let kind = self.world.generator.world_type;
+        let sky = if kind.has_sky() { light >> 4 } else { 0 };
+        let raw = sky.saturating_sub(self.sky_darkness(0.)).max(light & 15);
+        self.fog_brightness.tick(
+            lighting::ramp_with_min(raw, if kind.is_nether() { 0.15 } else { 0.05 }),
+            self.weather().fog_distance(),
+        );
+    }
     pub fn atmosphere(&self, render_distance_chunks: u32) -> AtmosphereState {
         let eye = self.player.eye().floor().as_ivec3();
-        let angle = self.seasons.celestial_angle(0.);
+        let kind = self.world.generator.world_type;
+        let angle = kind.celestial_angle(&self.seasons, 0.);
         let temperature = self.world.temperature_at(eye.x, eye.z).unwrap_or(0.5) as f32;
-        let sky = atmosphere::sky_color(angle, temperature, self.seasons.season());
+        let weather = self.weather();
+        let mut sky = atmosphere::sky_color(angle, temperature, self.seasons.season());
+        sky = weather.current.modify_sky_color(sky, weather.strength());
+        if weather.lightning_flash > 0 {
+            sky = std::array::from_fn(|i| sky[i] * 0.55 + [0.8, 0.8, 1.][i] * 0.45);
+        }
+        let fog = if self.player.underwater(&self.world) {
+            [0.02, 0.02, 0.2]
+        } else {
+            let mixed = match kind {
+                WorldType::Nether | WorldType::NetherBeta173 | WorldType::NetherSkyblock => {
+                    atmosphere::mix_fog(
+                        [
+                            0.23529412 * ((temperature - 0.25) * 4.).clamp(0., 1.),
+                            0.,
+                            0.,
+                        ],
+                        sky,
+                        render_distance_chunks,
+                    )
+                }
+                WorldType::OverworldHell | WorldType::Flat => {
+                    atmosphere::mix_fog([1.; 3], sky, render_distance_chunks)
+                }
+                _ => atmosphere::fog_color(angle, sky, render_distance_chunks, false),
+            };
+            weather.current.modify_fog_color(mixed, weather.strength())
+        }
+        .map(|v| v * self.fog_brightness.at(render_distance_chunks));
         let (sin, cos) = (angle * std::f32::consts::TAU).sin_cos();
         AtmosphereState {
             celestial_angle: angle,
             sun_direction: [-sin, cos, 0.],
             moon_direction: [sin, -cos, 0.],
             sky_color: sky,
-            fog_color: atmosphere::fog_color(
-                angle,
-                sky,
-                render_distance_chunks,
-                self.player.underwater(&self.world),
-            ),
+            fog_color: fog,
             star_brightness: atmosphere::star_brightness(angle),
-            sunrise_sunset_color: atmosphere::sunrise_sunset_color(angle),
-            cloud_offset: self.clouds.offset(),
-            cloud_height: if self.world.generator.world_type == WorldType::OverworldDefault {
-                108.33
+            sunrise_sunset_color: if matches!(
+                kind,
+                WorldType::Nether
+                    | WorldType::NetherBeta173
+                    | WorldType::NetherSkyblock
+                    | WorldType::OverworldHell
+                    | WorldType::Flat
+            ) {
+                Some([0.; 4])
             } else {
-                236.33
+                atmosphere::sunrise_sunset_color(angle)
             },
+            cloud_offset: self.clouds.offset(),
+            cloud_height: kind.cloud_height(),
         }
     }
     /// Interaction sound keys for this simulation tick.
@@ -543,6 +687,31 @@ impl Sim {
         let Some(stack) = self.inventory.held() else {
             return;
         };
+        if matches!(stack.id, 16387 | 16529) {
+            let pos = p.offset(hit.face);
+            if self.world.block(pos) == AIR && self.world.set_block(pos, FIRE, 0) {
+                if !self.player.creative {
+                    let limit = self
+                        .registry
+                        .items
+                        .iter()
+                        .find(|i| i.id == stack.id)
+                        .map_or(64, |i| i.max_damage);
+                    let slot = &mut self.inventory.slots[self.inventory.selected as usize];
+                    if let Some(s) = slot {
+                        s.meta += 1;
+                        if s.meta as u16 > limit {
+                            *slot = None;
+                        }
+                    }
+                }
+                events.push(SimEvent::BlockPlaced {
+                    pos,
+                    id: self.world.block(pos),
+                });
+            }
+            return;
+        }
         let Some(mut id) = placed_block(&self.registry, stack.id) else {
             return;
         };
@@ -913,6 +1082,41 @@ impl Sim {
             s.level.time = self.seasons.time;
             s.level.total_time = s.level.total_time.wrapping_add(1);
         }
+        let cycling = self
+            .world
+            .storage
+            .as_ref()
+            .and_then(|s| s.level.game_rules.get("doWeatherCycle"))
+            != Some(&bta_core::nbt::NbtTag::Byte(0));
+        self.weather_manager.tick(
+            self.world.generator.world_type,
+            self.seasons.season(),
+            cycling,
+        );
+        self.weather_manager.environmental_tick(
+            &mut self.world,
+            self.seasons.season(),
+            &self.entities,
+            self.player.bounds(),
+        );
+        self.weather_manager.update_day(self.seasons.time);
+        self.update_camera_fog();
+        let feet = self.player.position.floor().as_ivec3();
+        let feet = BlockPos {
+            x: feet.x,
+            y: feet.y,
+            z: feet.z,
+        };
+        if self.world.block(feet) == PORTAL_NETHER
+            || self.world.block(feet.offset(Direction::Up)) == PORTAL_NETHER
+        {
+            if self.portal_cooldown == 0 {
+                self.portal_request = portal::destination(self.dimension, self.player.position);
+            }
+            self.portal_cooldown = 10;
+        } else {
+            self.portal_cooldown = self.portal_cooldown.saturating_sub(1);
+        }
         self.clouds.tick(self.seasons.time);
         self.scheduled_blocks();
         for p in self.world.furnaces() {
@@ -948,7 +1152,7 @@ impl Sim {
                     GRASS | 201 | GRASS_SCORCHED
                 )
                 && (self.world.packed_light(BlockPos { x, y, z }) >> 4)
-                    .saturating_sub(self.seasons.sky_darkness(0.))
+                    .saturating_sub(self.sky_darkness(0.))
                     > 8
             {
                 let kind = [MobKind::Pig, MobKind::Sheep, MobKind::Cow, MobKind::Chicken]

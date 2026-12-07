@@ -203,7 +203,19 @@ impl World {
         }
     }
     pub fn open_save_dir(path: impl AsRef<Path>) -> io::Result<Self> {
-        Self::from_storage(WorldStorage::open(path)?)
+        let home = WorldStorage::open(path)?;
+        let dim = home
+            .read_player()?
+            .and_then(|p| p.get_int("Dimension"))
+            .unwrap_or(0);
+        if matches!(dim, 1 | -1) {
+            Self::from_storage(home.linked_dimension(dim)?)
+        } else {
+            Self::from_storage(home)
+        }
+    }
+    pub fn open_dimension(path: impl AsRef<Path>, dimension: i32) -> io::Result<Self> {
+        Self::from_storage(WorldStorage::open_dimension(path, dimension)?)
     }
     pub fn create_new(
         path: impl AsRef<Path>,
@@ -218,7 +230,7 @@ impl World {
         world.save_dirty_chunks()?;
         Ok(world)
     }
-    fn from_storage(s: WorldStorage) -> io::Result<Self> {
+    pub(crate) fn from_storage(s: WorldStorage) -> io::Result<Self> {
         let mut w = Self::new(s.level.random_seed, s.dimension.world_type.parse()?);
         w.storage = Some(s);
         Ok(w)
@@ -606,6 +618,20 @@ impl World {
             c.packed_light(x, p.y as usize, z, &self.blocks)
         })
     }
+    /// Registry key stored in the chunk, including imported saves with remapped biome IDs.
+    pub fn biome_at(&self, p: BlockPos) -> Option<&str> {
+        let chunk = self.chunks.get(&p.chunk())?;
+        let y = p.y.clamp(0, 255) as usize;
+        let slot = chunk.sections[y / 16]
+            .as_ref()
+            .or_else(|| chunk.sections.iter().rev().flatten().next())?;
+        let id = i32::from(slot.get_biome((p.x & 15) as usize, y % 16, (p.z & 15) as usize));
+        chunk
+            .biomes
+            .iter()
+            .find(|(_, value)| **value == id)
+            .map(|(key, _)| key.as_str())
+    }
     pub fn temperature_at(&self, x: i32, z: i32) -> Option<f64> {
         let c = self.chunks.get(&ChunkPos {
             x: x >> 4,
@@ -662,6 +688,9 @@ impl World {
     pub fn set_block(&mut self, p: BlockPos, id: u16, meta: u8) -> bool {
         if !self.contains(p) || id > 0x3fff {
             return false;
+        }
+        if id == crate::ids::FIRE && self.ignite_nether_portal(p) {
+            return true;
         }
         let old = self.block(p);
         if old == id && self.meta(p) == meta {

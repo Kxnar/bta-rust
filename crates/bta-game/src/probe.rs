@@ -235,13 +235,8 @@ fn column(c: &ChunkData, x: usize, z: usize, height: usize) -> Vec<u16> {
 }
 
 pub fn chunk_gen(world_type: &str, seed: i64, cx: i32, cz: i32) -> Result<Value> {
-    let kind = match world_type {
-        "overworld.default" => WorldType::OverworldDefault,
-        "overworld.extended" => WorldType::OverworldExtended,
-        "flat" => WorldType::Flat,
-        other => bail!("Unsupported world type: {other}"),
-    };
-    let chunk = WorldGenerator::new(seed, kind).generate(cx, cz);
+    let kind = world_type.parse::<WorldType>()?;
+    let chunk = WorldGenerator::new(seed, kind).generate_seed_viewer(cx, cz);
 
     // Section order, local x fastest, then z, then y; absent sections are air.
     let mut bytes = Vec::with_capacity(2 * SIDE * SIDE * HEIGHT);

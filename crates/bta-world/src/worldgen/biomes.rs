@@ -22,8 +22,28 @@ pub const SWAMPLAND_MUDDY: i8 = 38;
 pub const OUTBACK_GRASSY: i8 = 31;
 pub const CAATINGA: i8 = 12;
 pub const CAATINGA_PLAINS: i8 = 13;
+pub const LEGACY_DESERT: i8 = 19;
+pub const LEGACY_FOREST: i8 = 20;
+pub const LEGACY_PLAINS: i8 = 21;
+pub const LEGACY_RAINFOREST: i8 = 22;
+pub const LEGACY_SAVANNA: i8 = 23;
+pub const LEGACY_SEASONAL_FOREST: i8 = 24;
+pub const LEGACY_SHRUBLAND: i8 = 25;
+pub const LEGACY_SWAMPLAND: i8 = 26;
+pub const LEGACY_TAIGA: i8 = 27;
+pub const LEGACY_TUNDRA: i8 = 28;
 fn key(id: i8) -> &'static str {
     match id {
+        LEGACY_DESERT => "minecraft:overworld.legacy.desert",
+        LEGACY_FOREST => "minecraft:overworld.legacy.forest",
+        LEGACY_PLAINS => "minecraft:overworld.legacy.plains",
+        LEGACY_RAINFOREST => "minecraft:overworld.legacy.rainforest",
+        LEGACY_SAVANNA => "minecraft:overworld.legacy.savanna",
+        LEGACY_SEASONAL_FOREST => "minecraft:overworld.legacy.seasonal_forest",
+        LEGACY_SHRUBLAND => "minecraft:overworld.legacy.shrubland",
+        LEGACY_SWAMPLAND => "minecraft:overworld.legacy.swampland",
+        LEGACY_TAIGA => "minecraft:overworld.legacy.taiga",
+        LEGACY_TUNDRA => "minecraft:overworld.legacy.tundra",
         RAINFOREST => "minecraft:overworld.rainforest",
         SWAMPLAND => "minecraft:overworld.swampland",
         SEASONAL_FOREST => "minecraft:overworld.seasonal_forest",
@@ -70,16 +90,29 @@ const RANGES: &[(i8, [f64; 6])] = &[
     (RAINFOREST, [0.95, 1.0, 0.85, 1.0, 0.0, 1.0]),
 ];
 pub(super) struct Climate {
+    kind: super::WorldType,
     fields: [FractalNoise2D<SimplexNoise>; 4],
 }
 impl Climate {
-    pub fn new(seed: i64) -> Self {
+    pub fn new(seed: i64, kind: super::WorldType) -> Self {
+        let beta = kind == super::WorldType::OverworldBeta173;
         Self {
+            kind,
             fields: [
                 (9871, 4, 0.25),
-                (39811, 4, 0.3),
+                (39811, 4, if beta { 1. / 3. } else { 0.3 }),
                 (1, 4, 0.3),
-                (543321, 2, 1.),
+                (
+                    543321,
+                    if beta { 4 } else { 2 },
+                    if beta {
+                        1. / 1.7
+                    } else if kind == super::WorldType::OverworldFloating {
+                        0.025
+                    } else {
+                        1.
+                    },
+                ),
             ]
             .map(|(mult, n, l)| {
                 let mut f =
@@ -96,10 +129,69 @@ impl Climate {
             self.fields[index].add_region_2d(&mut out, origin, [16; 2], [scale; 2], 1.);
             out
         };
-        let t = sample(0, 0.0125);
-        let h = sample(1, 0.025);
+        use super::WorldType::*;
+        if matches!(
+            self.kind,
+            OverworldHell | OverworldRetro | OverworldIndev | OverworldClassic
+        ) {
+            c.temperature_map.fill(1.);
+            c.humidity_map.fill(1.);
+            let ids = [if self.kind == OverworldHell {
+                HELL
+            } else {
+                RETRO
+            }; 256];
+            store(c, &ids);
+            return ids;
+        }
+        if self.kind == OverworldBeta173 {
+            let t = sample(0, 0.025);
+            let h = sample(1, 0.05);
+            let f = sample(3, 0.25);
+            let ids = std::array::from_fn(|i| {
+                let fuzz = f[i] * 1.1 + 0.5;
+                let t =
+                    (1. - (1. - ((t[i] * 0.15 + 0.7) * 0.99 + fuzz * 0.01)).powi(2)).clamp(0., 1.);
+                let h = ((h[i] * 0.15 + 0.5) * 0.998 + fuzz * 0.002).clamp(0., 1.);
+                c.temperature_map[i] = t;
+                c.humidity_map[i] = h;
+                let wet = h * t;
+                if t < 0.1 {
+                    LEGACY_TUNDRA
+                } else if wet < 0.2 {
+                    if t < 0.5 {
+                        LEGACY_TUNDRA
+                    } else if t < 0.95 {
+                        LEGACY_SAVANNA
+                    } else {
+                        LEGACY_DESERT
+                    }
+                } else if wet > 0.5 && t < 0.7 {
+                    LEGACY_SWAMPLAND
+                } else if t < 0.5 {
+                    LEGACY_TAIGA
+                } else if t < 0.97 {
+                    if wet < 0.35 {
+                        LEGACY_SHRUBLAND
+                    } else {
+                        LEGACY_FOREST
+                    }
+                } else if wet < 0.45 {
+                    LEGACY_PLAINS
+                } else if wet < 0.9 {
+                    LEGACY_SEASONAL_FOREST
+                } else {
+                    LEGACY_RAINFOREST
+                }
+            });
+            store(c, &ids);
+            return ids;
+        }
+        let floating = self.kind == OverworldFloating;
+        let t = sample(0, if floating { 0.00625 } else { 0.0125 });
+        let h = sample(1, if floating { 0.0125 } else { 0.025 });
         let v = sample(2, 0.25);
-        let fuzz = sample(3, 0.25);
+        let fuzz = sample(3, if floating { 8. } else { 0.25 });
         let ids = std::array::from_fn(|i| {
             let f = (fuzz[i] * 1.1 + 0.5) * 0.01;
             let temp = ((t[i] * 0.15 + 0.7) * 0.99 + f).clamp(0., 1.);
@@ -140,7 +232,9 @@ pub(super) fn store(c: &mut ChunkData, ids: &[i8; 256]) {
 }
 pub(super) fn surface(id: i8) -> (u16, u16) {
     match id {
-        DESERT => (SAND, SAND),
+        RETRO => (201, DIRT),
+        HELL => (DIRT_SCORCHED, DIRT_SCORCHED),
+        DESERT | LEGACY_DESERT => (SAND, SAND),
         GLACIER => (BLOCK_SNOW, BLOCK_SNOW),
         OUTBACK => (DIRT_SCORCHED, DIRT_SCORCHED),
         OUTBACK_GRASSY => (GRASS_SCORCHED, DIRT_SCORCHED),

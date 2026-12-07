@@ -51,14 +51,22 @@ fn overlay_key(tile: usize, x: usize, y: usize, z: usize) -> u32 {
 }
 
 pub(super) struct Area {
-    tiles: [Arc<ChunkData>; 9],
+    pub(super) swamp_seeds: VecDeque<i64>,
+    pub(super) world_type: crate::WorldType,
+    tiles: Vec<Arc<ChunkData>>,
+    side: i32,
+    pub(super) generator: Option<WorldGenerator>,
     /// Sparse per-owner overlay edits so decoration never deep-clones 264 KiB `ChunkData`s.
-    overlay: FxHashMap<u32, u16>,
+    overlay: FxHashMap<u32, (u16, u8)>,
+    pub(super) immediate_updates: bool,
+    pub(super) callback_rng: JavaRandom,
+    immediate_ticks: rustc_hash::FxHashSet<(crate::BlockPos, u16)>,
     /// Offset of the current decoration owner within the three-by-three view.
     origin: IVec3,
     pub x_pos: i32,
     pub z_pos: i32,
     // Only changes to the center (requested) chunk are committed to it.
+    tile_entities: Vec<(IVec3, u16, bta_core::nbt::NbtTag)>,
     writes: Vec<(usize, usize, usize, u16, u16, u8)>,
     /// Highest Y modified in the current owner overlay for fast `surface_y` lookup.
     max_overlay_y: i32,
@@ -66,26 +74,77 @@ pub(super) struct Area {
 impl Area {
     pub(super) fn new(tiles: [Arc<ChunkData>; 9]) -> Self {
         Self {
-            tiles,
+            swamp_seeds: VecDeque::new(),
+            world_type: crate::WorldType::OverworldDefault,
+            tiles: Vec::from(tiles),
+            side: 3,
+            generator: None,
+            immediate_updates: true,
+            callback_rng: JavaRandom::new(0),
+            immediate_ticks: Default::default(),
             overlay: FxHashMap::with_capacity_and_hasher(512, Default::default()),
             origin: IVec3::ZERO,
             x_pos: 0,
             z_pos: 0,
+            tile_entities: Vec::new(),
             writes: Vec::with_capacity(512),
             max_overlay_y: 0,
         }
     }
+    /// Labyrinth corridors and Nether pillars may extend past the usual four population tiles.
+    pub(super) fn expand(&mut self) {
+        if self.side != 3 {
+            return;
+        }
+        let Some(generator) = &self.generator else {
+            return;
+        };
+        let center = (self.tiles[4].x_pos, self.tiles[4].z_pos);
+        let tiles = (0..25)
+            .map(|i| {
+                let x = i % 5;
+                let z = i / 5;
+                if (1..=3).contains(&x) && (1..=3).contains(&z) {
+                    return self.tiles[(x - 1 + 3 * (z - 1)) as usize].clone();
+                }
+                generator.base_cache.sample(
+                    generator,
+                    ChunkPos {
+                        x: center.0.wrapping_add(x - 2),
+                        z: center.1.wrapping_add(z - 2),
+                    },
+                )
+            })
+            .collect();
+        self.overlay = self
+            .overlay
+            .drain()
+            .map(|(key, id)| {
+                let old = key >> 16;
+                let new = 1 + old % 3 + 5 * (1 + old / 3);
+                ((new << 16) | (key & 0xffff), id)
+            })
+            .collect();
+        self.tiles = tiles;
+        self.side = 5;
+        self.origin += IVec3::new(16, 0, 16);
+    }
     #[inline]
     fn locate(&self, p: IVec3) -> Option<(usize, usize, usize, usize)> {
-        if !inside(p) {
+        if self.side == 3
+            && !self.world_type.is_nether()
+            && !self.world_type.is_skyblock()
+            && !inside(p)
+        {
             return None;
         }
         let v = self.origin + p;
-        if !(0..48).contains(&v.x) || !(0..48).contains(&v.z) || !(0..256).contains(&v.y) {
+        let limit = 16 * self.side;
+        if !(0..limit).contains(&v.x) || !(0..limit).contains(&v.z) || !(0..256).contains(&v.y) {
             return None;
         }
         Some((
-            (v.x / 16 + 3 * (v.z / 16)) as usize,
+            (v.x / 16 + self.side * (v.z / 16)) as usize,
             (v.x & 15) as usize,
             v.y as usize,
             (v.z & 15) as usize,
@@ -96,35 +155,168 @@ impl Area {
         let Some((i, x, y, z)) = self.locate(p) else {
             return AIR;
         };
-        if let Some(&id) = self.overlay.get(&overlay_key(i, x, y, z)) {
+        if let Some(&(id, _)) = self.overlay.get(&overlay_key(i, x, y, z)) {
             return id;
         }
         self.tiles[i].get_block(x, y, z)
     }
+    pub(super) fn meta(&self, p: IVec3) -> u8 {
+        self.locate(p).map_or(0, |(i, x, y, z)| {
+            self.overlay.get(&overlay_key(i, x, y, z)).map_or_else(
+                || {
+                    self.tiles[i].sections[y / 16]
+                        .as_ref()
+                        .map_or(0, |s| s.get_meta(x, y % 16, z))
+                },
+                |&(_, meta)| meta,
+            )
+        })
+    }
     #[inline]
     pub fn put(&mut self, p: IVec3, id: u16, meta: u8) {
+        let decay = self.world_type.uses_retro_surface()
+            || matches!(
+                self.world_type,
+                crate::WorldType::OverworldBeta173 | crate::WorldType::OverworldSkyblock
+            );
+        let removed = decay
+            && matches!(self.block(p), 290..=300)
+            && (self.block(p) != id || self.meta(p) != meta);
+        let meta = if self.world_type.is_nether()
+            && matches!(id, 801 | 1092 | 1025 | 630 | 634)
+            && self.locate(p).is_some()
+            && self.block(p) != id
+        {
+            match id {
+                801 | 1092 => {
+                    self.callback_rng.next_int_bounded(5);
+                    self.callback_rng.next_int_bounded(5);
+                    meta
+                }
+                1025 if self.block(p - IVec3::Y) == 1025 => {
+                    self.callback_rng.next_int_bounded(4) as u8
+                }
+                630 | 634
+                    if self.immediate_updates
+                        && self.immediate_ticks.insert((self.world_pos(p), id)) =>
+                {
+                    let age = self.callback_rng.next_int_bounded(3) / 2;
+                    let soil = self.block(p - IVec3::Y);
+                    if nether::infinite_burn(soil, id) {
+                        for bound in [300, 300, 250, 250, 300, 300] {
+                            self.callback_rng.next_int_bounded(bound);
+                        }
+                    }
+                    age as u8
+                }
+                _ => meta,
+            }
+        } else {
+            meta
+        };
+        self.write(p, id, meta);
+        if removed {
+            for x in -1..=1 {
+                for y in -1..=1 {
+                    for z in -1..=1 {
+                        let q = p + IVec3::new(x, y, z);
+                        let leaf = self.block(q);
+                        if matches!(leaf, 290..=300) && self.meta(q) & 8 == 0 {
+                            self.write(q, leaf, self.meta(q) | 8);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn write(&mut self, p: IVec3, id: u16, meta: u8) {
         if let Some((i, x, y, z)) = self.locate(p) {
             let key = overlay_key(i, x, y, z);
-            if i == 4 {
+            if i == self.tiles.len() / 2 {
                 let before = self
                     .overlay
                     .get(&key)
-                    .copied()
+                    .map(|&(id, _)| id)
                     .unwrap_or_else(|| self.tiles[i].get_block(x, y, z));
                 self.writes.push((x, y, z, before, id, meta));
             }
-            self.overlay.insert(key, id);
+            self.overlay.insert(key, (id, meta));
             if y as i32 > self.max_overlay_y {
                 self.max_overlay_y = y as i32;
             }
         }
     }
+    /// World.scheduleBlockUpdate runs a fluid position immediately only once
+    /// during population. An enclosed source settles on its first update.
+    pub fn set_notify(&mut self, p: IVec3, block: u16) {
+        if self.block(p) == block && self.meta(p) == 0 {
+            return;
+        }
+        self.put(p, block, 0);
+        let above = p + IVec3::Y;
+        self.tick_falling(p);
+        for q in neighbors(p).chain([above, p - IVec3::Y]) {
+            if matches!(self.block(q), 320..=335) && !plants::enough_light(self, q) {
+                self.set_notify(q, AIR);
+            }
+            self.tick_falling(q);
+            let flowing = match self.block(q) {
+                FLUID_LAVA_STILL => FLUID_LAVA_FLOWING,
+                FLUID_WATER_STILL => FLUID_WATER_FLOWING,
+                1063 => 1062,
+                _ => continue,
+            };
+            if !self.immediate_ticks.insert((self.world_pos(q), flowing)) {
+                self.put(q, flowing, 0);
+            }
+        }
+    }
+    pub(super) fn tick_falling(&mut self, p: IVec3) {
+        let falling = self.block(p);
+        if !matches!(falling, SAND | GRAVEL)
+            || !self.immediate_ticks.insert((self.world_pos(p), falling))
+        {
+            return;
+        }
+        let mut landing = p - IVec3::Y;
+        if Self::place_overwrites(self.block(landing)) {
+            self.set_notify(p, AIR);
+            while landing.y > 0 && Self::place_overwrites(self.block(landing)) {
+                landing.y -= 1;
+            }
+            if landing.y > 0 {
+                self.set_notify(landing, falling);
+            }
+        }
+    }
+    pub(super) fn place_overwrites(block: u16) -> bool {
+        matches!(block, 0 | 270..=273 | 320..=324 | 630 | 633..=634 | 720..=721 | 723 | 1030..=1031 | 1062..=1063)
+    }
+    pub fn world_pos(&self, p: IVec3) -> crate::BlockPos {
+        crate::BlockPos {
+            x: self.x_pos.wrapping_mul(16).wrapping_add(p.x),
+            y: p.y,
+            z: self.z_pos.wrapping_mul(16).wrapping_add(p.z),
+        }
+    }
+    pub fn tile_entity(&mut self, p: IVec3, id: u16, data: bta_core::nbt::NbtTag) {
+        if let Some((tile, x, y, z)) = self.locate(p)
+            && tile == self.tiles.len() / 2
+        {
+            let local = IVec3::new(x as i32, y as i32, z as i32);
+            self.tile_entities.retain(|(p, _, _)| *p != local);
+            self.tile_entities.push((local, id, data));
+        }
+    }
     pub fn biome(&self, x: i32, z: i32) -> i8 {
-        self.locate(IVec3::new(x, 0, z))
-            .and_then(|(i, x, _, z)| {
-                self.tiles[i].sections[0]
+        self.biome_at(IVec3::new(x, 0, z))
+    }
+    pub fn biome_at(&self, p: IVec3) -> i8 {
+        self.locate(p)
+            .and_then(|(i, x, y, z)| {
+                self.tiles[i].sections[y / 16]
                     .as_ref()
-                    .map(|s| s.get_biome(x, 0, z))
+                    .map(|s| s.get_biome(x, y % 16, z))
             })
             .unwrap_or(PLAINS)
     }
@@ -144,17 +336,21 @@ impl Area {
         height: usize,
         noise: &Density,
     ) {
-        let mut max_written_y: i32 = 0;
         for dz in 0..=1 {
             for dx in 0..=1 {
-                self.overlay.clear();
-                self.max_overlay_y = 0;
-                self.origin = IVec3::new(dx * 16, 0, dz * 16);
+                let pad = self.side / 2 - 1;
+                self.origin = IVec3::new((dx + pad) * 16, 0, (dz + pad) * 16);
                 self.x_pos = c.x_pos.wrapping_add(dx - 1);
                 self.z_pos = c.z_pos.wrapping_add(dz - 1);
-                populate_owner(&mut self, seed, height, noise);
-                // Each origin sees the same pristine terrain when rendered from
-                // either side of a seam. Earlier features keep occupied cells.
+                if self.world_type.is_skyblock() {
+                    skyblock::populate(&mut self);
+                } else if self.world_type.is_nether() {
+                    nether::populate(&mut self, seed, noise);
+                } else {
+                    populate_owner(&mut self, seed, height, noise);
+                    snow(&mut self, height as i32);
+                }
+                // Later origins see edits from all earlier population passes.
                 for (x, y, z, before, after, meta) in self.writes.drain(..) {
                     if c.get_block(x, y, z) == before {
                         put(c, x, y, z, after);
@@ -162,30 +358,17 @@ impl Area {
                             .as_mut()
                             .unwrap()
                             .set_meta(x, y % 16, z, meta);
-                        if y as i32 > max_written_y {
-                            max_written_y = y as i32;
-                        }
                     }
                 }
             }
         }
-        self.origin = IVec3::new(16, 0, 16);
-        self.overlay.clear();
-        self.max_overlay_y = max_written_y;
-        self.tiles[4] = Arc::new(std::mem::take(c));
-        snow(&mut self, height as i32);
-        let mut owned = Arc::try_unwrap(std::mem::replace(
-            &mut self.tiles[4],
-            Arc::new(ChunkData::default()),
-        ))
-        .unwrap_or_else(|a| (*a).clone());
-        for (x, y, z, _, after, meta) in self.writes.drain(..) {
-            put(&mut owned, x, y, z, after);
-            owned.sections[y / 16]
-                .as_mut()
-                .unwrap()
-                .set_meta(x, y % 16, z, meta);
-        }
-        *c = owned;
+        c.tile_entities.extend(
+            self.tile_entities
+                .into_iter()
+                .filter_map(|(p, id, tag)| {
+                    (c.get_block(p.x as usize, p.y as usize, p.z as usize) == id).then_some(tag)
+                })
+                .collect::<Vec<_>>(),
+        );
     }
 }

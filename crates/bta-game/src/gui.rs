@@ -631,6 +631,7 @@ pub fn world_type_label(t: WorldType) -> &'static str {
         WorldType::OverworldDefault => "Overworld Default",
         WorldType::OverworldExtended => "Overworld Extended",
         WorldType::Flat => "Flat",
+        preset => short_world_type(preset.key()),
     }
 }
 
@@ -1586,7 +1587,7 @@ impl GuiState {
             self.form.world_type = match self.form.world_type {
                 WorldType::OverworldDefault => WorldType::OverworldExtended,
                 WorldType::OverworldExtended => WorldType::Flat,
-                WorldType::Flat => WorldType::OverworldDefault,
+                _ => WorldType::OverworldDefault,
             };
         }
         let mode = if self.form.creative {

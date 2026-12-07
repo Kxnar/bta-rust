@@ -1,4 +1,4 @@
-//! Clear-weather Overworld colors and cloud motion in world space.
+//! World-space sky color, distance fog, and cloud motion.
 use crate::{math::trig, seasons::Season};
 use bta_core::{noise::ImprovedPerlinNoise, rng::JavaRandom};
 
@@ -61,9 +61,27 @@ pub fn fog_color(
         216. / 255. * (0.94 * d + 0.06),
         0.91 * d + 0.09,
     ];
+    mix_fog(base, sky, render_distance_chunks)
+}
+pub fn mix_fog(base: [f32; 3], sky: [f32; 3], render_distance_chunks: u32) -> [f32; 3] {
     let weight =
         1. - f64::from(1. / (40 - render_distance_chunks.min(32)) as f32).powf(0.25) as f32;
     std::array::from_fn(|i| base[i] + (sky[i] - base[i]) * weight)
+}
+/// FogManager approaches the local light level by one tenth per simulation tick.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct FogBrightness {
+    light: f32,
+    distance: f32,
+}
+impl FogBrightness {
+    pub fn tick(&mut self, light: f32, weather_distance: f32) {
+        self.light += (light - self.light) * 0.1;
+        self.distance += ((1. - light) * weather_distance - self.distance) * 0.1;
+    }
+    pub fn at(self, distance: u32) -> f32 {
+        self.light + self.distance * (32 - distance.min(32)) as f32 / 32.
+    }
 }
 pub fn star_brightness(angle: f32) -> f32 {
     (0.25 - 2. * solar_cos(angle)).clamp(0., 1.).powi(2)

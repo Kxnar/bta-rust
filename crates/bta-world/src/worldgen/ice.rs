@@ -9,7 +9,7 @@ use glam::DVec2;
 pub(super) struct Floes {
     p: [usize; 256],
     jitter: [DVec2; 256],
-    gaps: FractalNoise2D<ImprovedPerlinNoise>,
+    pub(super) gaps: FractalNoise2D<ImprovedPerlinNoise>,
 }
 impl Floes {
     pub fn new(seed: i64) -> Self {
@@ -32,7 +32,7 @@ impl Floes {
             gaps: FractalNoise2D::new(ImprovedPerlinNoise::gen_octaves(seed, 4, 0)),
         }
     }
-    fn cell(&self, point: DVec2) -> (i32, f64) {
+    pub(super) fn cell(&self, point: DVec2) -> (i32, f64) {
         let base = point.floor();
         let delta = point - base;
         let mut near = DVec2::ZERO;

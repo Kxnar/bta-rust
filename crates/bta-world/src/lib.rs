@@ -19,6 +19,7 @@ pub mod lighting;
 mod math;
 pub mod physics;
 pub mod player;
+pub mod portal;
 mod save_state;
 pub mod seasons;
 pub mod sim;
@@ -43,3 +44,6 @@ pub use worldgen::{WorldGenerator, WorldType};
 
 #[cfg(test)]
 mod tests;
+
+pub mod weather;
+pub use weather::{Weather, WeatherManager, WeatherSnapshot};

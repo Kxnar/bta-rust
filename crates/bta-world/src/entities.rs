@@ -71,6 +71,13 @@ impl Entities {
     pub fn hostile_render_states(&self) -> impl Iterator<Item = &EntityRenderState<HostileKind>> {
         self.hostiles.iter().map(|e| &e.state)
     }
+    pub(crate) fn mob_bounds(&self) -> impl Iterator<Item = Aabb> + '_ {
+        self.list
+            .iter()
+            .filter(|e| matches!(e.state.kind, EntityKind::Passive(_)))
+            .map(|e| e.bounds())
+            .chain(self.hostiles.iter().map(|e| e.bounds()))
+    }
     pub(crate) fn positions(&self) -> impl Iterator<Item = DVec3> + '_ {
         self.render_states()
             .map(|e| e.position)

@@ -196,6 +196,7 @@ impl WorldStorage {
     }
     pub fn open_dimension(path: impl AsRef<Path>, dim: i32) -> io::Result<Self> {
         let root = path.as_ref().to_owned();
+        let dim = Self::stored_dimension(&root, dim)?;
         Ok(Self {
             io_gate: save_gate(&root)?,
             level: LevelData::from_world_dir(&root)?,
@@ -203,6 +204,50 @@ impl WorldStorage {
             root,
             dim,
         })
+    }
+    fn stored_dimension(root: &Path, dim: i32) -> io::Result<i32> {
+        if !matches!(dim, 1 | -1) {
+            return Ok(dim);
+        }
+        // BTA migrates the old player Dimension value -1 to 1. Keep reading
+        // an existing legacy directory if the save has never been migrated.
+        for id in [1, -1] {
+            let dir = root.join("dimensions").join(id.to_string());
+            if dir.join("dimension.dat").try_exists()?
+                || dir.join("dimension.dat_old").try_exists()?
+            {
+                return Ok(id);
+            }
+        }
+        Ok(1)
+    }
+    pub(crate) fn linked_dimension(&self, dim: i32) -> io::Result<Self> {
+        let dim = Self::stored_dimension(&self.root, dim)?;
+        let dir = self.root.join("dimensions").join(dim.to_string());
+        {
+            let _guard = self.io_gate.inner.io.write();
+            if dim == 1
+                && !dir.join("dimension.dat").try_exists()?
+                && !dir.join("dimension.dat_old").try_exists()?
+            {
+                fs::create_dir_all(dir.join("region"))?;
+                let kind = match self.dimension.world_type.parse::<WorldType>()? {
+                    WorldType::OverworldSkyblock => WorldType::NetherSkyblock,
+                    WorldType::OverworldBeta173 => WorldType::NetherBeta173,
+                    _ => WorldType::Nether,
+                };
+                let record = Self::new_dimension(self.level.random_seed, kind)?;
+                write_metadata(&dir, "dimension.dat", &record.to_nbt())?;
+            }
+        }
+        Self::open_dimension(&self.root, dim)
+    }
+    fn new_dimension(seed: i64, kind: WorldType) -> io::Result<DimensionData> {
+        let blank = NbtTag::compound([("Data", NbtTag::Compound(Default::default()))]);
+        let mut data = DimensionData::from_nbt(&blank)?;
+        data.world_type = kind.key().into();
+        data.weather = crate::WeatherManager::new(seed, kind).saved();
+        Ok(data)
     }
     pub fn create(
         path: impl AsRef<Path>,
@@ -224,12 +269,22 @@ impl WorldStorage {
         level.level_name = name.into();
         level.random_seed = seed;
         level.time = 75000;
-        let mut dimension = DimensionData::from_nbt(&blank)?;
-        dimension.world_type = kind.key().into();
+        let dimension = Self::new_dimension(seed, kind)?;
+        let dim = kind.dimension();
+        if dim != 0 {
+            let home = root.join("dimensions/0");
+            fs::create_dir_all(home.join("region"))?;
+            write_metadata(
+                &home,
+                "dimension.dat",
+                &Self::new_dimension(seed, WorldType::OverworldDefault)?.to_nbt(),
+            )?;
+            level.player = Some([("Dimension".into(), NbtTag::Int(dim))].into());
+        }
         let s = Self {
             io_gate: save_gate(&root)?,
             root,
-            dim: 0,
+            dim,
             level,
             dimension,
         };

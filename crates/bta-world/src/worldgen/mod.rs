@@ -1,53 +1,23 @@
 pub mod biomes;
 mod caves;
+mod classic;
 pub mod decorator;
 mod flat;
 mod ice;
+mod nether;
 mod overworld;
+mod skyblock;
 use crate::{BlockTable, lighting::recalc_chunk_lighting};
 use bta_core::chunk::{ChunkData, ChunkSection};
 use std::sync::Arc;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum WorldType {
-    Flat,
-    OverworldDefault,
-    OverworldExtended,
-}
-impl WorldType {
-    pub fn key(self) -> &'static str {
-        match self {
-            Self::Flat => "minecraft:flat",
-            Self::OverworldDefault => "minecraft:overworld.default",
-            Self::OverworldExtended => "minecraft:overworld.extended",
-        }
-    }
-    pub fn height(self) -> usize {
-        match self {
-            Self::Flat => 32,
-            Self::OverworldDefault => 128,
-            Self::OverworldExtended => 256,
-        }
-    }
-}
-impl std::str::FromStr for WorldType {
-    type Err = std::io::Error;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s.strip_prefix("minecraft:").unwrap_or(s) {
-            "flat" => Ok(Self::Flat),
-            "overworld.default" => Ok(Self::OverworldDefault),
-            "overworld.extended" => Ok(Self::OverworldExtended),
-            _ => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                format!("unsupported world type {s}"),
-            )),
-        }
-    }
-}
+mod world_type;
+pub use world_type::WorldType;
 #[derive(Clone)]
 pub struct WorldGenerator {
     pub seed: i64,
     pub world_type: WorldType,
+    nether: Option<Arc<nether::Nether>>,
     terrain: Option<Arc<overworld::Overworld>>,
     base_cache: Arc<decorator::TerrainCache>,
     tree_density: Arc<std::sync::OnceLock<decorator::Density>>,
@@ -63,8 +33,18 @@ impl WorldGenerator {
             world_type,
             base_cache: Default::default(),
             tree_density: Default::default(),
-            terrain: (world_type != WorldType::Flat)
-                .then(|| Arc::new(overworld::Overworld::new(seed))),
+            nether: world_type
+                .is_nether()
+                .then(|| Arc::new(nether::Nether::new(seed, world_type))),
+            terrain: (!matches!(
+                world_type,
+                WorldType::Flat
+                    | WorldType::Empty
+                    | WorldType::Nether
+                    | WorldType::NetherBeta173
+                    | WorldType::NetherSkyblock
+            ))
+            .then(|| Arc::new(overworld::Overworld::new(seed, world_type))),
             table,
         }
     }
@@ -72,11 +52,23 @@ impl WorldGenerator {
         self.table = table;
     }
     pub fn generate(&self, cx: i32, cz: i32) -> ChunkData {
-        self.generate_with_table(cx, cz, &self.table)
+        let mut c = self.generate_unlit(cx, cz);
+        recalc_chunk_lighting(&mut c, &self.table);
+        c
+    }
+    /// Base terrain as observed by BTA's seed viewer, whose chunk provider
+    /// returns blank chunks for world-level biome lookups during generation.
+    pub fn generate_seed_viewer(&self, cx: i32, cz: i32) -> ChunkData {
+        let mut c = self.base(cx, cz, true);
+        recalc_chunk_lighting(&mut c, &self.table);
+        c
     }
     /// Base terrain without lighting; used by the decorator neighbor cache and
     /// `prepare` before `decorate_with_table` performs the single final light solve.
     pub(crate) fn generate_unlit(&self, cx: i32, cz: i32) -> ChunkData {
+        self.base(cx, cz, false)
+    }
+    fn base(&self, cx: i32, cz: i32, seed_viewer: bool) -> ChunkData {
         let max_sections = (self.world_type.height() / 16).clamp(1, 16);
         let mut c = ChunkData {
             x_pos: cx,
@@ -86,8 +78,28 @@ impl WorldGenerator {
             }),
             ..Default::default()
         };
-        if let Some(g) = &self.terrain {
-            g.fill(&mut c, self.world_type.height(), self.seed);
+        if self.world_type.is_skyblock() {
+            if let Some(nether) = &self.nether {
+                nether.biomes(&mut c);
+            } else {
+                c.temperature_map.fill(1.);
+                c.humidity_map.fill(1.);
+                biomes::store(&mut c, &[biomes::PLAINS; 256]);
+            }
+            skyblock::fill(&mut c, self.world_type.is_nether());
+        } else if let Some(nether) = &self.nether {
+            nether.fill(&mut c, self.seed, seed_viewer);
+        } else if let Some(g) = &self.terrain {
+            g.fill(&mut c, self.world_type.height(), self.seed, seed_viewer);
+        } else if self.world_type == WorldType::Empty {
+            c.temperature_map.fill(1.);
+            c.humidity_map.fill(1.);
+            biomes::store(&mut c, &[biomes::PLAINS; 256]);
+        } else {
+            flat::fill(&mut c);
+            c.height_map.fill(7);
+        }
+        if self.nether.is_some() || self.terrain.is_some() {
             // Populate height_map using light opacity so decorator `base_height` matches `direct_column`.
             let top = self.world_type.height().min(255);
             for z in 0..16 {
@@ -103,29 +115,35 @@ impl WorldGenerator {
                     c.height_map[x + 16 * z] = h;
                 }
             }
-        } else {
-            flat::fill(&mut c);
-            c.height_map.fill(7);
         }
-        c
-    }
-    pub(crate) fn generate_with_table(&self, cx: i32, cz: i32, table: &BlockTable) -> ChunkData {
-        let mut c = self.generate_unlit(cx, cz);
-        recalc_chunk_lighting(&mut c, table);
         c
     }
     pub fn decorate(&self, c: &mut ChunkData) {
         self.decorate_with_table(c, &self.table);
     }
     pub(crate) fn decorate_with_table(&self, c: &mut ChunkData, table: &BlockTable) {
+        self.decorate_using_seeds(c, table, &[]);
+    }
+    /// Replay the independent java.util.Random constructors used by swamp trees.
+    /// Seeds follow population order across the four origins contributing to this
+    /// chunk. Missing entries use the ordinary native position seed.
+    pub fn decorate_with_swamp_seeds(&self, c: &mut ChunkData, seeds: &[i64]) {
+        self.decorate_using_seeds(c, &self.table, seeds);
+    }
+    fn decorate_using_seeds(&self, c: &mut ChunkData, table: &BlockTable, seeds: &[i64]) {
         if c.terrain_populated {
             return;
         }
-        if self.terrain.is_some() {
-            decorator::populate_region(self, c, self.world_type.height());
+        if self.terrain.is_some() || self.nether.is_some() {
+            decorator::populate_region(self, c, self.world_type.height(), seeds);
             recalc_chunk_lighting(c, table);
-            crate::entities::populate_animals(c, feature_seed(self.seed, c.x_pos, c.z_pos));
+            if self.nether.is_none() && !self.world_type.is_skyblock() {
+                crate::entities::populate_animals(c, feature_seed(self.seed, c.x_pos, c.z_pos));
+            }
         } else {
+            if self.world_type == WorldType::Empty && (c.x_pos, c.z_pos) == (0, 0) {
+                put(c, 0, 0, 0, crate::ids::BEDROCK);
+            }
             recalc_chunk_lighting(c, table);
         }
         c.terrain_populated = true;
