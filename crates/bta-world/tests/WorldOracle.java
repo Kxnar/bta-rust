@@ -72,7 +72,16 @@ class WorldOracle {
         config.setWorldTypeGroup(new WorldTypeGroups.Group(type).with(dimension, type));
         Map<Pos, Chunk> loaded = new HashMap<>();
         var strike = new int[3];
+        var spawned = new java.util.ArrayList<net.minecraft.core.entity.Entity>();
         var world = new WorldClient(null, new LevelStorageDummy(), config, dimension) {
+            @Override
+            public boolean entityJoinedWorld(net.minecraft.core.entity.Entity entity) {
+                if (args[0].equals("edges")) {
+                    spawned.add(entity);
+                    return true;
+                }
+                return super.entityJoinedWorld(entity);
+            }
             @Override
             public boolean addWeatherEffect(net.minecraft.core.entity.Entity bolt) {
                 strike[0] = (int) bolt.x;
@@ -81,9 +90,12 @@ class WorldOracle {
                 return true;
             }
             @Override
-            public void scheduleBlockUpdate(net.minecraft.core.world.pos.TilePosc pos,net.minecraft.core.block.Block<?> b,long delay){
-                if(args[0].equals("gameplay")) scheduledDelay=delay;
-                else super.scheduleBlockUpdate(pos,b,delay);
+            public void scheduleBlockUpdate(
+                net.minecraft.core.world.pos.TilePosc pos, net.minecraft.core.block.Block<?> b, long delay) {
+                if (args[0].equals("gameplay") || args[0].equals("edges"))
+                    scheduledDelay = delay;
+                else
+                    super.scheduleBlockUpdate(pos, b, delay);
             }
             @Override
             protected void getInitialSpawnLocation(Biome biome) {}
@@ -179,6 +191,12 @@ class WorldOracle {
             }
             return;
         }
+        if (args[0].equals("edges")) {
+            for (int x = -1; x <= 1; x++)
+                for (int z = -1; z <= 1; z++) loaded.put(new Pos(x, z), new Chunk(world, x, z));
+            edges(world, output, spawned);
+            return;
+        }
         if (args[0].equals("gameplay")) {
             for (int x=-1;x<=1;x++) for (int z=-1;z<=1;z++)
                 loaded.put(new Pos(x,z), new Chunk(world,x,z));
@@ -188,12 +206,59 @@ class WorldOracle {
         var gen = type.createChunkGenerator(world);
         int cx = Integer.parseInt(args[3]), cz = Integer.parseInt(args[4]);
         boolean decorated = args[0].equals("decorated") || args[0].equals("dungeon");
-        int radius = decorated || args[0].equals("lightning") ? 2 : 0;
+        int radius = decorated || args[0].equals("lightning") || args[0].equals("light") ? 2 : 0;
         for (int dz = -radius; dz <= radius; dz++) {
             for (int dx = -radius; dx <= radius; dx++) {
                 var pos = new Pos(cx + dx, cz + dz);
                 loaded.put(pos, gen.generate(pos.x(), pos.z()));
             }
+        }
+        if (args[0].equals("light")) {
+            var block = net.minecraft.core.enums.LightLayer.Block;
+            var sky = net.minecraft.core.enums.LightLayer.Sky;
+            int sea = type.getOceanY();
+            int ox = cx * 16, oz = cz * 16;
+            for (int x = cx - 1; x <= cx + 1; x++)
+                for (int z = cz - 1; z <= cz + 1; z++)
+                    world.scheduleLightingUpdate(
+                        block, 16 * x, sea - 12, 16 * z, 16 * x + 15, sea + 12, 16 * z + 15);
+            while (world.updatingLighting()) {
+            }
+            // Sample the first exposed lava source on the west seam and the air above it.
+            int lz = 0;
+            while (lz < 16
+                && (world.getBlockId(ox, sea - 1, oz + lz) != Blocks.FLUID_LAVA_STILL.id()
+                    || world.getBlockId(ox, sea, oz + lz) != 0))
+                lz++;
+            if (lz == 16)
+                throw new AssertionError("fixture lacks a surface lava source");
+            for (int x = ox - 1; x <= ox + 1; x++)
+                for (int y = sea - 1; y <= sea + 5; y++) {
+                    var p = new TilePos(x, y, oz + lz);
+                    output.printf("NAT %d %d %d %d %d %d%n", x, y, p.z, world.getBlockId(x, y, p.z),
+                        world.getSavedLightValue(sky, p), world.getSavedLightValue(block, p));
+                }
+            // A sealed tunnel straddling the east seam isolates each individual source.
+            for (int x = 8; x <= 23; x++)
+                for (int y = 49; y <= 51; y++)
+                    for (int z = 7; z <= 9; z++)
+                        world.setBlock(
+                            ox + x, y, oz + z, (x > 8 && x < 23 && y == 50 && z == 8) ? 0 : Blocks.STONE.id());
+            for (var source : new net.minecraft.core.block.Block<?>[] {
+                     Blocks.FLUID_LAVA_STILL, Blocks.FIRE, Blocks.GLOWSTONE}) {
+                world.setBlock(ox + 15, 50, oz + 8, source.id());
+                world.scheduleLightingUpdate(block, ox + 8, 49, oz + 7, ox + 23, 51, oz + 9);
+                while (world.updatingLighting()) {
+                }
+                output.print("LIGHT " + source.id());
+                for (int x = 9; x < 23; x++) {
+                    var p = new TilePos(ox + x, 50, oz + 8);
+                    output.print(
+                        " " + (16 * world.getSavedLightValue(sky, p) + world.getSavedLightValue(block, p)));
+                }
+                output.println();
+            }
+            return;
         }
         if (args[0].equals("lightning")) {
             world.getWeatherManager().overrideWeather(Weathers.OVERWORLD_STORM, 1000, 1f);
@@ -436,6 +501,178 @@ class WorldOracle {
             out.println();
         }
     }
+    static void edges(WorldClient world, java.io.PrintStream out,
+        java.util.List<net.minecraft.core.entity.Entity> spawned) throws Exception {
+        world.isClientSide = false;
+        var earned = new java.util.TreeSet<String>();
+        var player = new net.minecraft.core.entity.player.Player(world) {
+            public void animate4() {}
+            public void sendMessage(
+                boolean b, net.minecraft.core.net.command.TextFormatting.Base f, String msg) {}
+            public void sendMessageTranslated(
+                boolean b, net.minecraft.core.net.command.TextFormatting.Base f, String msg, String... args) {}
+            public void addStat(net.minecraft.core.achievement.stat.Stat stat, int n) {
+                if (stat instanceof net.minecraft.core.achievement.Achievement a)
+                    earned.add(a.statId.toString());
+            }
+            void alert(net.minecraft.core.entity.Mob mob, boolean attacking) {
+                alertWolves(mob, attacking);
+            }
+        };
+        player.uuid = new java.util.UUID(0, 1);
+        player.setGamemodeOnLogin(net.minecraft.core.player.gamemode.Gamemodes.SURVIVAL);
+        player.setPos(4, 20, 4);
+        if (world.dimension == Dimension.NETHER) {
+            earned.clear();
+            player.tick();
+            out.println("ENTER " + String.join(" ", earned));
+            return;
+        }
+        for (var achievement : net.minecraft.core.achievement.Achievements.achievementList)
+            out.println("ACH " + achievement.statId);
+        var pos = new TilePos(4, 20, 4);
+        var east = net.minecraft.core.util.helper.Direction.EAST;
+        for (int block : new int[] {1, 180, 260, 682, 660, 640}) {
+            world.setBlockAndMetadataRaw(6, 20, 4, block, 0);
+            out.printf(
+                "PULL %d %d%n", block, Blocks.PISTON_BASE_STICKY.getLogic().testPullLine(world, pos, east));
+            world.setBlockAndMetadataRaw(5, 20, 4, block, 0);
+            world.setBlockAndMetadataRaw(6, 20, 4, 0, 0);
+            out.printf(
+                "PUSH %d %d%n", block, Blocks.PISTON_BASE_STICKY.getLogic().testPushLine(world, pos, east));
+            world.setBlockAndMetadataRaw(5, 20, 4, 0, 0);
+        }
+        var note = (net.minecraft.core.block.BlockLogicNote) Blocks.NOTEBLOCK.getLogic();
+        world.setBlockAndMetadataRaw(4, 20, 4, Blocks.NOTEBLOCK.id(), 128);
+        out.print("NOTES");
+        for (int i = 0; i < 26; i++) {
+            note.changePitch(world, pos, 1);
+            out.print(" " + world.getBlockData(pos));
+        }
+        out.println();
+        for (int id : new int[] {0, 1, 250, 190, 280, 810, 434, 682, 730, 439, 436}) {
+            out.printf("INST %d %d%n", id,
+                net.minecraft.core.block.BlockLogicNote.Instrument.getInstrumentFromBlock(Blocks.blocksList[id])
+                    .index());
+        }
+        world.setBlockAndMetadataRaw(4, 19, 4, Blocks.STONE.id(), 0);
+        world.setBlockAndMetadataRaw(4, 20, 4, Blocks.TORCH_REDSTONE_ACTIVE.id(), 5);
+        out.print("TOGGLES");
+        for (int i = 0; i < 20; i++) {
+            world.setWorldTime(i * 2);
+            world.setBlockAndMetadataRaw(3, 19, 4, Blocks.LEVER_COBBLE_STONE.id(), (i % 2 == 0) ? 18 : 2);
+            world.getBlockType(pos).updateTick(world, pos, new java.util.Random(1), false);
+            out.print(" " + world.getBlockId(4, 20, 4));
+        }
+        out.println();
+        world.setBlockAndMetadataRaw(4, 20, 4, Blocks.DISPENSER_COBBLE_STONE.id(), 5);
+        var dispenser = new net.minecraft.core.block.entity.TileEntityDispenser();
+        world.setTileEntity(4, 20, 4, dispenser);
+        boolean bucketWater = true;
+        for (int id : new int[] {16390, 16460, 16472, 16562, 16562, 1}) {
+            var item = new net.minecraft.core.item.ItemStack(id, 1, 0);
+            if (id == 16562) {
+                var state = bucketWater ? net.minecraft.core.item.ItemBucket.STATE_WATER
+                                        : net.minecraft.core.item.ItemBucket.STATE_LAVA;
+                net.minecraft.core.item.ItemBucket.setState(item, state);
+                net.minecraft.core.item.ItemBucket.setCharges(item, 1);
+                bucketWater = !bucketWater;
+            }
+            dispenser.setItem(0, item);
+            spawned.clear();
+            Blocks.DISPENSER_COBBLE_STONE.updateTick(world, pos, new java.util.Random(0), false);
+            var e = spawned.get(0);
+            String state = e instanceof net.minecraft.core.entity.EntityItem drop && id == 16562
+                ? net.minecraft.core.item.ItemBucket.getState(drop.item).toString()
+                : "-";
+            out.printf("DISP %d %s %s%n", id, e.getClass().getSimpleName(), state);
+        }
+        var wolf = new net.minecraft.core.entity.animal.MobWolf(world) {
+            void decide() {
+                updateAI();
+            }
+        };
+        wolf.setPos(5, 20, 4);
+        world.getChunkFromChunkCoords(0, 0).addEntity(wolf);
+        player.setGamemodeOnLogin(net.minecraft.core.player.gamemode.Gamemodes.CREATIVE);
+        player.inventory.setItem(
+            0, new net.minecraft.core.item.ItemStack(net.minecraft.core.item.Items.BONE, 1));
+        earned.clear();
+        wolf.interact(player);
+        out.printf("TAME %b %b %d %b %s%n", wolf.isWolfTamed(), wolf.isWolfSitting(), wolf.getHealth(),
+            player.uuid.equals(wolf.getWolfOwner()), String.join(" ", earned));
+        player.setGamemodeOnLogin(net.minecraft.core.player.gamemode.Gamemodes.SURVIVAL);
+        for (var food : net.minecraft.core.item.Item.itemsList) {
+            if (food instanceof net.minecraft.core.item.ItemFood f && f.getIsWolfsFavoriteMeat()) {
+                wolf.setHealthRaw(1);
+                player.inventory.setItem(0, new net.minecraft.core.item.ItemStack(food, 2));
+                wolf.interact(player);
+                out.printf("MEAT %d %d %d%n", food.id, wolf.getHealth(), player.inventory.getItem(0).stackSize);
+            }
+        }
+        player.inventory.setItem(0, null);
+        wolf.setWolfSitting(false);
+        wolf.interact(player);
+        out.printf("SIT %b ", wolf.isWolfSitting());
+        wolf.interact(player);
+        out.println(wolf.isWolfSitting());
+        var enemy = new net.minecraft.core.entity.monster.MobZombie(world);
+        for (boolean sitting : new boolean[] {false, true})
+            for (boolean attacking : new boolean[] {false, true}) {
+                wolf.setTarget(null);
+                wolf.setWolfSitting(sitting);
+                player.alert(enemy, attacking);
+                boolean alerted = wolf.getTarget() == enemy;
+                wolf.decide();
+                out.printf("ASSIST %b %b %b %b%n", sitting, attacking, alerted, wolf.getTarget() == enemy);
+            }
+        world.players.add(player);
+        for (int x = 0; x <= 15; x++)
+            for (int z = 0; z <= 8; z++) world.setBlockAndMetadataRaw(x, 19, z, Blocks.STONE.id(), 0);
+        for (boolean sitting : new boolean[] {false, true}) {
+            var follower = new net.minecraft.core.entity.animal.MobWolf(world);
+            follower.setWolfTamed(true);
+            follower.setWolfOwner(player.uuid);
+            follower.setWolfSitting(sitting);
+            follower.setPos(12, 20, 4);
+            follower.onGround = true;
+            for (int i = 0; i < 20; i++) follower.tick();
+            out.printf("FOLLOW %b %b%n", sitting, follower.x < 11.9);
+        }
+        var wild = new net.minecraft.core.entity.animal.MobWolf(world);
+        wild.hurt(player, 1, net.minecraft.core.util.helper.DamageType.COMBAT);
+        out.printf("ANGRY %b%n", wild.isWolfAngry());
+        for (var mob :
+            new net.minecraft.core.entity.Mob[] {enemy, new net.minecraft.core.entity.animal.MobCow(world),
+                new net.minecraft.core.entity.monster.MobSlime(world)}) {
+            earned.clear();
+            player.killed(mob);
+            out.println("KILL " + mob.getClass().getSimpleName() + " " + String.join(" ", earned));
+        }
+        for (int id : new int[] {280, 16462, 16392, 16393, 16498}) {
+            earned.clear();
+            var drop = new net.minecraft.core.entity.EntityItem(
+                world, 4, 20, 4, new net.minecraft.core.item.ItemStack(id, 1, 0));
+            drop.playerTouch(player);
+            out.println("PICKUP " + id + " " + String.join(" ", earned));
+        }
+        var grid = new net.minecraft.core.player.inventory.container.ContainerCrafting(null, 3, 3);
+        var furnace =
+            new net.minecraft.core.player.inventory.slot.SlotFurnace(player, player.inventory, 0, 0, 0);
+        for (int id : new int[] {16393, 16425, 16478}) {
+            earned.clear();
+            furnace.onTake(new net.minecraft.core.item.ItemStack(id, 1, 0));
+            out.println("SMELT " + id + " " + String.join(" ", earned));
+        }
+        var result = new net.minecraft.core.player.inventory.slot.SlotResult(player, grid, grid, 0, 0, 0);
+        for (int id : new int[] {
+                 650, 16398, 16402, 16385, 16406, 16413, 16495, 660, 16418, 16396, 16425, 16482, 662, 16498}) {
+            earned.clear();
+            result.onTake(new net.minecraft.core.item.ItemStack(id, 1, 0));
+            out.println("CRAFT " + id + " " + String.join(" ", earned));
+        }
+    }
+
     static String stack(net.minecraft.core.item.ItemStack s) {
         return s == null ? "-" : s.itemID + "," + s.stackSize + "," + s.getMetadata();
     }

@@ -63,15 +63,6 @@ fn roll(r: &mut JavaRandom, dispenser: bool) -> Option<ItemStack> {
     }
     None
 }
-fn entity(key: &str, p: BlockPos) -> bta_core::nbt::Compound {
-    [
-        ("id".into(), Tag::String(key.into())),
-        ("x".into(), Tag::Int(p.x)),
-        ("y".into(), Tag::Int(p.y)),
-        ("z".into(), Tag::Int(p.z)),
-    ]
-    .into()
-}
 impl Labyrinth<'_> {
     pub(super) fn dispenser(&mut self, p: IVec3, face: u8) {
         self.c.put(p, 560, face);

@@ -1,5 +1,6 @@
 mod combat;
 mod extended;
+pub(crate) use extended::{local_owner, owned_wolf, tamed_wolf};
 mod vehicles;
 use crate::{
     Aabb, World,
@@ -53,6 +54,8 @@ struct Entity<K = EntityKind> {
     age: u32,
     grounded: bool,
     wander: u32,
+    /// A live entity handle, valid only until the target unloads or dies.
+    target: Option<u64>,
     rng: JavaRandom,
 }
 #[derive(Default)]
@@ -197,6 +200,7 @@ impl<K> Entity<K> {
             age: 0,
             grounded: false,
             wander: 0,
+            target: None,
             rng: JavaRandom::new(id as i64),
         }
     }

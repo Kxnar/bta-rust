@@ -380,6 +380,17 @@ pub(crate) fn grow_sapling(
     true
 }
 
+fn entity(key: &str, p: crate::BlockPos) -> bta_core::nbt::Compound {
+    use bta_core::nbt::NbtTag as Tag;
+    [
+        ("id".into(), Tag::String(key.into())),
+        ("x".into(), Tag::Int(p.x)),
+        ("y".into(), Tag::Int(p.y)),
+        ("z".into(), Tag::Int(p.z)),
+    ]
+    .into()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -124,7 +124,7 @@ impl Sim {
             .zip(original_player.get_int("SpawnY"))
             .zip(original_player.get_int("SpawnZ"))
             .map(|((x, y), z)| BlockPos { x, y, z });
-        Ok(Self {
+        let mut sim = Self {
             bed_spawn,
             fog_brightness: Default::default(),
             clouds: atmosphere::Clouds::new(world.generator.seed),
@@ -159,7 +159,11 @@ impl Sim {
             pending: Default::default(),
             fluid_ticks: Default::default(),
             walked: 0.,
-        })
+        };
+        if sim.dimension == 1 {
+            sim.award("enter_nether");
+        }
+        Ok(sim)
     }
     /// Checkpoint terrain, moving entities and the active player to their native NBT records.
     pub fn save_dirty_chunks(&mut self) -> io::Result<()> {
@@ -283,16 +287,11 @@ impl Sim {
     }
     pub fn sky_darkness(&self, partial: f32) -> u8 {
         let kind = self.world.generator.world_type;
-        if kind.is_nether() {
-            return 0;
-        }
         let angle = kind.celestial_angle(&self.seasons, partial);
-        let night =
-            (0.5 - 2. * crate::math::trig(angle * std::f32::consts::TAU, true)).clamp(0., 1.);
         let weather = self.weather();
         let reduction =
             f32::from(weather.current.light_subtracted()) * weather.intensity * weather.power;
-        (night * (11. - reduction) + reduction) as u8
+        atmosphere::sky_darkness(kind, angle, reduction)
     }
     /// Advance the fog adaptation when the camera time or position changes.
     pub fn update_camera_fog(&mut self) {
@@ -331,23 +330,11 @@ impl Sim {
         let fog = if self.player.underwater(&self.world) {
             [0.02, 0.02, 0.2]
         } else {
-            let mixed = match kind {
-                WorldType::Nether | WorldType::NetherBeta173 | WorldType::NetherSkyblock => {
-                    atmosphere::mix_fog(
-                        [
-                            0.23529412 * ((temperature - 0.25) * 4.).clamp(0., 1.),
-                            0.,
-                            0.,
-                        ],
-                        sky,
-                        render_distance_chunks,
-                    )
-                }
-                WorldType::OverworldHell | WorldType::Flat => {
-                    atmosphere::mix_fog([1.; 3], sky, render_distance_chunks)
-                }
-                _ => atmosphere::fog_color(angle, sky, render_distance_chunks, false),
-            };
+            let mixed = atmosphere::mix_fog(
+                atmosphere::world_fog_color(kind, angle, temperature),
+                sky,
+                render_distance_chunks,
+            );
             weather.current.modify_fog_color(mixed, weather.strength())
         }
         .map(|v| v * self.fog_brightness.at(render_distance_chunks));
@@ -359,18 +346,7 @@ impl Sim {
             sky_color: sky,
             fog_color: fog,
             star_brightness: atmosphere::star_brightness(angle),
-            sunrise_sunset_color: if matches!(
-                kind,
-                WorldType::Nether
-                    | WorldType::NetherBeta173
-                    | WorldType::NetherSkyblock
-                    | WorldType::OverworldHell
-                    | WorldType::Flat
-            ) {
-                Some([0.; 4])
-            } else {
-                atmosphere::sunrise_sunset_color(angle)
-            },
+            sunrise_sunset_color: atmosphere::world_sunrise_color(kind, angle),
             cloud_offset: self.clouds.offset(),
             cloud_height: kind.cloud_height(),
         }
@@ -425,17 +401,22 @@ impl Sim {
         let Some(mut container) = self.world.container(pos) else {
             return false;
         };
+        let output_slot = matches!(
+            (&container, slot),
+            (Container::Furnace(_), 2) | (Container::BlastFurnace(_), 3)
+        );
         let Some(target) = container.slot_mut(usize::from(slot), player_slot.is_some()) else {
             return false;
         };
         let before = *target;
         let changed = self.transfer_slot(target, player_slot);
         if changed
+            && output_slot
             && player_slot.is_none()
             && let Some(mut moved) = before
         {
             moved.count -= target.map_or(0, |s| s.count);
-            self.receive_item(moved, false);
+            self.smelted_item(moved);
         }
         if changed {
             self.world.set_container(pos, container);

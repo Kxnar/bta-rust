@@ -490,6 +490,7 @@ public final class BtaOracle {
         }
         // Populate the 4 owner chunks whose +8..+23 offsets overlap (cx, cz).
         int[][] owners = new int[][] {{cx - 1, cz - 1}, {cx, cz - 1}, {cx - 1, cz}, {cx, cz}};
+        world.rand.setSeed(seed); // Seed the independent fluid and fire callback RNG.
         for (int[] owner : owners) {
             provider.populate(new ChunkPos(owner[0], owner[1]));
         }

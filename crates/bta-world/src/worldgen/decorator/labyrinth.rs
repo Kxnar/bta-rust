@@ -2,7 +2,7 @@
 use super::*;
 use bta_core::nbt::NbtTag as Tag;
 mod rooms;
-use crate::{BlockPos, ItemStack, containers::Container};
+use crate::{ItemStack, containers::Container};
 const STEPS: [IVec3; 4] = [IVec3::Z, IVec3::NEG_X, IVec3::NEG_Z, IVec3::X];
 
 struct Palette {

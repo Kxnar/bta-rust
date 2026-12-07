@@ -69,6 +69,14 @@ impl Nether {
             }),
         }
     }
+    pub(super) fn point_humidity(&self, x: i32, z: i32) -> f64 {
+        let mut noise = self.climate[1].clone();
+        noise.lacunarity = 0.5;
+        let mut sample = [0.];
+        noise.add_region_2d(&mut sample, [x.into(), z.into()], [1; 2], [1. / 30.; 2], 1.);
+        sample[0]
+    }
+
     pub(super) fn biomes(&self, c: &mut ChunkData) -> [i8; 256] {
         let pos = [c.x_pos, c.z_pos].map(|v| f64::from(v.wrapping_mul(16)));
         let [t, h, fuzz] = std::array::from_fn(|i| {
