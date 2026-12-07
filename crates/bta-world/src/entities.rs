@@ -179,7 +179,9 @@ impl Entities {
         self.list.iter().map(|e| &e.state)
     }
     /// Loaded native hostile records, with the same pose fields as passive mobs.
-    pub fn hostile_render_states(&self) -> impl Iterator<Item = &EntityRenderState<HostileKind>> {
+    pub(crate) fn hostile_render_states(
+        &self,
+    ) -> impl Iterator<Item = &EntityRenderState<HostileKind>> {
         self.hostiles.iter().map(|e| &e.state)
     }
     pub(crate) fn mob_bounds(&self) -> impl Iterator<Item = Aabb> + '_ {
@@ -195,7 +197,7 @@ impl Entities {
             .chain(self.hostile_render_states().map(|e| e.position))
             .chain(self.extra.iter().map(|e| e.state.position))
     }
-    pub fn tick(
+    pub(crate) fn tick(
         &mut self,
         world: &World,
         player: DVec3,

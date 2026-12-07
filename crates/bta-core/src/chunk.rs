@@ -2,7 +2,7 @@ use crate::nbt::{Compound, NbtTag as Tag, invalid};
 use std::{collections::BTreeMap, io};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChunkSection {
-    pub y_pos: u8,
+    pub(crate) y_pos: u8,
     pub blocks: [u16; 4096],
     pub data: [u8; 4096],
     pub sky_light: [u8; 2048],
@@ -60,7 +60,7 @@ impl ChunkSection {
         set_nibble(&mut self.sky_light, index(x, y, z), v)
     }
     #[inline]
-    pub fn get_block_light(&self, x: usize, y: usize, z: usize) -> u8 {
+    pub(crate) fn get_block_light(&self, x: usize, y: usize, z: usize) -> u8 {
         nibble(&self.block_light, index(x, y, z))
     }
     #[inline]
@@ -185,14 +185,6 @@ impl ChunkData {
     #[inline]
     pub fn height_at(&self, x: usize, z: usize) -> i16 {
         self.height_map[x + 16 * z]
-    }
-    #[inline]
-    pub fn temperature_at(&self, x: usize, z: usize) -> f64 {
-        self.temperature_map[z + 16 * x]
-    }
-    #[inline]
-    pub fn humidity_at(&self, x: usize, z: usize) -> f64 {
-        self.humidity_map[z + 16 * x]
     }
 
     pub fn biome_key(&self, id: i32) -> Option<&str> {

@@ -16,7 +16,7 @@ pub enum MusicContext {
 
 impl MusicContext {
     /// Music events (`sounds.json`) for this context.
-    pub fn playlist(self) -> &'static [&'static str] {
+    pub(crate) fn playlist(self) -> &'static [&'static str] {
         match self {
             Self::Menu => &["music.original.overworld", "music.bta.overworld"],
             Self::Overworld => &["music.bta.overworld", "music.original.overworld"],
@@ -33,10 +33,10 @@ pub enum MusicAction {
 }
 
 /// Ticks between tracks: `rand.nextInt(12000) + 12000` (10-20 minutes at 20 Hz).
-pub const QUIET_MIN: i32 = 12000;
-pub const QUIET_SPREAD: i32 = 12000;
+pub(crate) const QUIET_MIN: i32 = 12000;
+pub(crate) const QUIET_SPREAD: i32 = 12000;
 /// Menus start their first track quickly.
-pub const MENU_DELAY: i32 = 40;
+pub(crate) const MENU_DELAY: i32 = 40;
 
 pub struct MusicDirector {
     rng: JavaRandom,
@@ -51,10 +51,6 @@ impl MusicDirector {
             countdown: MENU_DELAY,
             context: None,
         }
-    }
-
-    pub fn countdown(&self) -> i32 {
-        self.countdown
     }
 
     /// One 20 Hz tick. `playing` is whether a track is currently audible.
@@ -108,13 +104,13 @@ mod tests {
         assert!(MusicContext::Menu.playlist().contains(&track));
         // While playing, nothing happens; afterwards the quiet interval applies.
         assert_eq!(d.tick(MusicContext::Menu, true), None);
-        assert!((QUIET_MIN..QUIET_MIN + QUIET_SPREAD).contains(&d.countdown()));
+        assert!((QUIET_MIN..QUIET_MIN + QUIET_SPREAD).contains(&d.countdown));
         // Entering a world stops menu music.
         assert_eq!(
             d.tick(MusicContext::Overworld, true),
             Some(MusicAction::Stop)
         );
-        assert!(d.countdown() < QUIET_MIN);
+        assert!(d.countdown < QUIET_MIN);
         let mut n = 0;
         while d.tick(MusicContext::Nether, false).is_none() {
             n += 1;

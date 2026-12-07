@@ -10,14 +10,14 @@ pub struct QuadFace {
     pub light: [u8; 4],
     pub ao: [u8; 4],
     pub tint: u32,
-    pub flip: bool,
-    pub cutout: bool,
+    pub(crate) flip: bool,
+    pub(crate) cutout: bool,
 }
 #[repr(C)]
 #[derive(Pod, Zeroable, Clone, Copy, Debug, PartialEq, Eq, Default)]
 pub struct PackedQuad(pub [u32; 4]);
 impl PackedQuad {
-    pub fn pack(q: QuadFace) -> Self {
+    pub(crate) fn pack(q: QuadFace) -> Self {
         debug_assert!(
             q.origin.into_iter().all(|v| v <= 256)
                 && q.size.into_iter().all(|v| (1..=256).contains(&v))
@@ -63,8 +63,8 @@ pub struct CustomVertex {
     pub uv: [f32; 2],
     pub tex_layer: u32,
     /// Packed light byte, followed by an eight-bit face brightness.
-    pub light_and_shade: u32,
-    pub tint_rgba: u32,
+    pub(crate) light_and_shade: u32,
+    pub(crate) tint_rgba: u32,
 }
 #[derive(Debug, Default)]
 pub struct SectionMesh {
@@ -75,7 +75,7 @@ pub struct SectionMesh {
     pub custom_translucent: Vec<CustomVertex>,
 }
 impl SectionMesh {
-    pub fn bytes(&self) -> usize {
+    pub(crate) fn bytes(&self) -> usize {
         (self.quads.len() + self.translucent_quads.len()) * 16
             + (self.custom_opaque.len() + self.custom_translucent.len()) * 32
     }

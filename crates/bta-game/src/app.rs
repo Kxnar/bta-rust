@@ -18,7 +18,7 @@ use serde::Serialize;
 use std::{path::PathBuf, sync::Arc};
 
 /// Start audio for a play session (`headless` gives a silent engine).
-pub fn audio_engine(
+pub(crate) fn audio_engine(
     assets: &PreparedAssets,
     headless: bool,
     volume: f32,
@@ -30,10 +30,10 @@ pub fn audio_engine(
 
 /// Camera override: position plus yaw/pitch in degrees.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Camera {
-    pub pos: [f64; 3],
-    pub yaw: f32,
-    pub pitch: f32,
+pub(crate) struct Camera {
+    pub(crate) pos: [f64; 3],
+    pub(crate) yaw: f32,
+    pub(crate) pitch: f32,
 }
 
 impl std::str::FromStr for Camera {
@@ -59,9 +59,9 @@ impl std::str::FromStr for Camera {
 
 /// Window or offscreen target size.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Resolution {
-    pub width: u32,
-    pub height: u32,
+pub(crate) struct Resolution {
+    pub(crate) width: u32,
+    pub(crate) height: u32,
 }
 
 impl Default for Resolution {
@@ -99,51 +99,49 @@ impl std::fmt::Display for Resolution {
 
 /// Fully resolved `play` request (CLI flags merged over [`crate::config::GameConfig`]).
 #[derive(Clone, Debug)]
-pub struct PlayOptions {
+pub(crate) struct PlayOptions {
     /// Existing save directory, or `None` to use `generated`.
-    pub world: Option<PathBuf>,
-    pub generated: (WorldType, i64),
-    pub render_distance: u32,
-    pub vsync: bool,
-    pub force_software: bool,
-    pub resolution: Resolution,
-    pub headless: bool,
-    pub camera: Option<Camera>,
-    pub time: Option<i64>,
-    pub screenshot: Option<PathBuf>,
-    pub frames: Option<u32>,
-    pub fov: f32,
-    pub smooth_lighting: bool,
-    pub greedy_meshing: bool,
-    pub gpu_culling: bool,
-    pub colorized_lightmap: bool,
-    pub master_volume: f32,
-    pub mouse_sensitivity: f32,
+    pub(crate) world: Option<PathBuf>,
+    pub(crate) generated: (WorldType, i64),
+    pub(crate) render_distance: u32,
+    pub(crate) vsync: bool,
+    pub(crate) force_software: bool,
+    pub(crate) resolution: Resolution,
+    pub(crate) headless: bool,
+    pub(crate) camera: Option<Camera>,
+    pub(crate) time: Option<i64>,
+    pub(crate) screenshot: Option<PathBuf>,
+    pub(crate) frames: Option<u32>,
+    pub(crate) fov: f32,
+    pub(crate) smooth_lighting: bool,
+    pub(crate) greedy_meshing: bool,
+    pub(crate) gpu_culling: bool,
+    pub(crate) colorized_lightmap: bool,
     /// Draw the HUD into headless screenshots.
-    pub hud: bool,
+    pub(crate) hud: bool,
     /// Also draw the F3 debug overlay into headless screenshots (implies `hud`).
-    pub f3: bool,
+    pub(crate) f3: bool,
     /// Directory for scenario checkpoint screenshots.
-    pub screenshot_dir: Option<PathBuf>,
+    pub(crate) screenshot_dir: Option<PathBuf>,
     /// Play in this dimension (0 overworld, 1 Nether), travelling there on open.
-    pub dimension: Option<i32>,
+    pub(crate) dimension: Option<i32>,
     /// `WeatherManager.overrideWeather(weather, 24000, 1.0)` on open.
-    pub weather: Option<bta_world::Weather>,
+    pub(crate) weather: Option<bta_world::Weather>,
     /// Screen opened over the world in headless captures.
-    pub screen: Option<StartScreen>,
+    pub(crate) screen: Option<StartScreen>,
     /// Java `GameSettings.BRIGHTNESS` (`0` Moody, `0.5` Default, `1` Bright).
-    pub brightness: f32,
+    pub(crate) brightness: f32,
     /// Java `GameSettings.GAMMA` (display exponent `1.5 - gamma`).
-    pub gamma: f32,
+    pub(crate) gamma: f32,
     /// Java `GameSettings.GUI_SCALE` (`0` = Auto).
-    pub gui_scale: u32,
+    pub(crate) gui_scale: u32,
     /// Colorblind assist mode (0..=4).
-    pub colorblind: u8,
+    pub(crate) colorblind: u8,
 }
 
 /// A GUI screen a headless capture opens over the world (`BtaVisualOracle` `screen`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum StartScreen {
+pub(crate) enum StartScreen {
     /// `ScreenPause` (Game Menu).
     Pause,
     /// `ScreenInventory` with the 3D player preview and 2x2 crafting.
@@ -173,13 +171,13 @@ pub enum StartScreen {
 
 impl StartScreen {
     /// Screens that fully cover the world (no world needs to be rendered).
-    pub fn covers_world(self) -> bool {
+    pub(crate) fn covers_world(self) -> bool {
         matches!(self, Self::CreateWorld)
     }
 }
 
 impl PlayOptions {
-    pub fn scenario_world(&self) -> ScenarioWorld {
+    pub(crate) fn scenario_world(&self) -> ScenarioWorld {
         match &self.world {
             Some(path) => ScenarioWorld::CopySave { path: path.clone() },
             None => ScenarioWorld::generated(self.generated.0, self.generated.1),
@@ -188,22 +186,25 @@ impl PlayOptions {
 }
 
 /// An opened world plus the temp directory backing it (for generated worlds).
-pub struct OpenedWorld {
-    pub sim: Sim,
-    pub temp: Option<TempDir>,
+pub(crate) struct OpenedWorld {
+    pub(crate) sim: Sim,
+    pub(crate) temp: Option<TempDir>,
     /// Save directory backing `sim` (the real save, or the temp copy).
-    pub save_root: PathBuf,
+    pub(crate) save_root: PathBuf,
 }
 
 /// Open the requested world for play. Existing saves are opened in place (this is a
 /// real play session, unlike scenarios); generated worlds use a throwaway save.
-pub fn open_world(opts: &PlayOptions, assets: Option<&PreparedAssets>) -> Result<OpenedWorld> {
+pub(crate) fn open_world(
+    opts: &PlayOptions,
+    assets: Option<&PreparedAssets>,
+) -> Result<OpenedWorld> {
     open_world_impl(opts, assets, false)
 }
 
 /// Like [`open_world`], but an existing save is copied to a temporary directory
 /// first so headless runs never modify it.
-pub fn open_world_isolated(
+pub(crate) fn open_world_isolated(
     opts: &PlayOptions,
     assets: Option<&PreparedAssets>,
 ) -> Result<OpenedWorld> {
@@ -258,16 +259,16 @@ fn open_world_impl(
 /// dimension the player ends up in.
 /// Saved player fields the client shows but the Sim does not model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct SavedPlayerInfo {
+pub(crate) struct SavedPlayerInfo {
     /// `Score`, shown on `ScreenPause` (`PlayerLocal.getScore`).
-    pub score: i32,
+    pub(crate) score: i32,
     /// `HotbarOffset` rounded to a page (0, 9, 18 or 27), as the Sim applies it.
-    pub hotbar_offset: usize,
+    pub(crate) hotbar_offset: usize,
 }
 
 /// Read [`SavedPlayerInfo`] from a save (`players/<LastPlayerUUID>.dat`, else the
 /// `level.dat` `Player` compound). Defaults when unreadable.
-pub fn saved_player_info(root: &std::path::Path) -> SavedPlayerInfo {
+pub(crate) fn saved_player_info(root: &std::path::Path) -> SavedPlayerInfo {
     let Ok(level) = bta_core::level::LevelData::from_world_dir(root) else {
         return SavedPlayerInfo::default();
     };
@@ -288,7 +289,7 @@ pub fn saved_player_info(root: &std::path::Path) -> SavedPlayerInfo {
     }
 }
 
-pub fn apply_world_overrides(sim: &mut Sim, opts: &PlayOptions) -> Result<()> {
+pub(crate) fn apply_world_overrides(sim: &mut Sim, opts: &PlayOptions) -> Result<()> {
     if let Some(dim) = opts.dimension
         && dim != sim.dimension
     {
@@ -312,11 +313,12 @@ pub fn apply_world_overrides(sim: &mut Sim, opts: &PlayOptions) -> Result<()> {
     Ok(())
 }
 
-/// True once `bta-render` is wired in.
-pub const RENDERER_AVAILABLE: bool = true;
-
 /// Run the live window or the headless offscreen renderer.
-pub fn run(opts: &PlayOptions, assets: Arc<PreparedAssets>, world: OpenedWorld) -> Result<()> {
+pub(crate) fn run(
+    opts: &PlayOptions,
+    assets: Arc<PreparedAssets>,
+    world: OpenedWorld,
+) -> Result<()> {
     if opts.headless {
         let m = crate::headless::run_headless(opts, assets, world)?;
         println!("{}", m.format());
@@ -331,24 +333,24 @@ pub fn run(opts: &PlayOptions, assets: Arc<PreparedAssets>, world: OpenedWorld) 
 
 /// Parameters for the GPU benchmark.
 #[derive(Clone, Debug)]
-pub struct RenderBenchOptions {
-    pub seed: i64,
-    pub world_type: WorldType,
-    pub render_distance: u32,
-    pub frames: u32,
-    pub resolution: Resolution,
-    pub flythrough: bool,
+pub(crate) struct RenderBenchOptions {
+    pub(crate) seed: i64,
+    pub(crate) world_type: WorldType,
+    pub(crate) render_distance: u32,
+    pub(crate) frames: u32,
+    pub(crate) resolution: Resolution,
+    pub(crate) flythrough: bool,
 }
 
 /// Headless Vulkan GPU benchmark (see [`crate::headless::render_bench`]).
-pub fn render_bench(opts: &RenderBenchOptions) -> Result<serde_json::Value> {
+pub(crate) fn render_bench(opts: &RenderBenchOptions) -> Result<serde_json::Value> {
     let report = crate::headless::render_bench(opts)?;
     eprintln!("{}", report.format_table());
     Ok(serde_json::to_value(report)?)
 }
 
 /// Renderer settings for a play session.
-pub fn renderer_config(opts: &PlayOptions) -> RendererConfig {
+pub(crate) fn renderer_config(opts: &PlayOptions) -> RendererConfig {
     RendererConfig {
         width: opts.resolution.width,
         height: opts.resolution.height,
@@ -368,7 +370,12 @@ pub fn renderer_config(opts: &PlayOptions) -> RendererConfig {
 /// Simulation-driven per-frame render state: BTA atmosphere (sky, fog, sunrise,
 /// celestial bodies, stars, clouds), the first-person hand with its swing/equip/bob
 /// animation and held item, the block-bounds selection outline and animated mobs.
-pub fn frame_details(
+///
+/// `Sim::atmosphere` already applies BTA's single `Weather.modifySkyColor`
+/// desaturation, and `bta-render` skips its own precipitation desaturation whenever
+/// the caller supplies the atmosphere (`caller_supplied` in `sky::finalize`), so the
+/// sky colour is passed through unchanged: rain/snow skies are desaturated exactly once.
+pub(crate) fn frame_details(
     sim: &Sim,
     render_distance: u32,
     partial_tick: f32,
@@ -383,31 +390,15 @@ pub fn frame_details(
     }
 }
 
-/// [`frame_details`] for a frame that also hands the renderer `extra`.
-///
-/// `Sim::atmosphere` already applies BTA's single `Weather.modifySkyColor`
-/// desaturation, and `bta-render` skips its own precipitation desaturation whenever
-/// the caller supplies the atmosphere (`caller_supplied` in `sky::finalize`), so the
-/// sky colour is passed through unchanged: rain/snow skies are desaturated exactly once.
-pub fn frame_details_for<'a>(
-    sim: &'a Sim,
-    render_distance: u32,
-    partial_tick: f32,
-    show_hand: bool,
-    _extra: &bta_render::RenderExtraState,
-) -> FrameDetails<'a> {
-    frame_details(sim, render_distance, partial_tick, show_hand)
-}
-
 /// Unit look vector for yaw/pitch in degrees (BTA convention: yaw 0 faces +Z).
-pub fn look_vector(yaw: f32, pitch: f32) -> Vec3 {
+pub(crate) fn look_vector(yaw: f32, pitch: f32) -> Vec3 {
     let (sy, cy) = yaw.to_radians().sin_cos();
     let (sp, cp) = pitch.to_radians().sin_cos();
     Vec3::new(-sy * cp, -sp, cy * cp)
 }
 
 /// Place the player so its eye sits at the camera position, looking along it.
-pub fn apply_camera(sim: &mut Sim, cam: Camera) {
+pub(crate) fn apply_camera(sim: &mut Sim, cam: Camera) {
     let eye = DVec3::from(cam.pos);
     sim.player.creative = true;
     sim.player.flying = true;
@@ -427,7 +418,7 @@ fn block_at(p: DVec3) -> BlockPos {
 }
 
 /// Whether the eye is inside water.
-pub fn eye_underwater(sim: &Sim, eye: DVec3) -> bool {
+pub(crate) fn eye_underwater(sim: &Sim, eye: DVec3) -> bool {
     matches!(
         sim.world.block(block_at(eye)),
         ids::FLUID_WATER_STILL | ids::FLUID_WATER_FLOWING
@@ -436,14 +427,14 @@ pub fn eye_underwater(sim: &Sim, eye: DVec3) -> bool {
 
 /// Eye position and look direction (degrees) of the rendered camera.
 #[derive(Clone, Copy, Debug)]
-pub struct View {
-    pub eye: DVec3,
-    pub yaw: f32,
-    pub pitch: f32,
+pub(crate) struct View {
+    pub(crate) eye: DVec3,
+    pub(crate) yaw: f32,
+    pub(crate) pitch: f32,
 }
 
 impl View {
-    pub fn of_player(sim: &Sim) -> Self {
+    pub(crate) fn of_player(sim: &Sim) -> Self {
         Self {
             eye: sim.player.eye(),
             yaw: sim.player.yaw,
@@ -454,7 +445,7 @@ impl View {
 
 /// `EntityCameraIsometric` for `ScreenPhotoMode`: looks at the player from
 /// `yaw = 45 + 45 * rotation`, `pitch = tilt`, offset by the screen-space pan.
-pub fn photo_view(sim: &Sim, p: &crate::gui::photo::PhotoState) -> View {
+pub(crate) fn photo_view(sim: &Sim, p: &crate::gui::photo::PhotoState) -> View {
     let (yaw, pitch) = (p.yaw(), p.pitch());
     let look = look_vector(yaw, pitch).as_dvec3();
     let right = look.cross(DVec3::Y).normalize_or_zero();
@@ -466,7 +457,7 @@ pub fn photo_view(sim: &Sim, p: &crate::gui::photo::PhotoState) -> View {
 /// Copy the display settings into the renderer's extra state: Java `BRIGHTNESS`
 /// (lightmap `k = b - 0.5`), `GAMMA` (post `pow(rgb, 1.5 - g)`) and the
 /// colorblind assist mode.
-pub fn apply_display_settings(
+pub(crate) fn apply_display_settings(
     extra: &mut bta_render::RenderExtraState,
     brightness: f32,
     gamma: f32,
@@ -485,7 +476,7 @@ pub fn apply_display_settings(
 }
 
 /// Build the renderer input for `view`.
-pub fn frame_input(
+pub(crate) fn frame_input(
     sim: &Sim,
     view: View,
     fov_degrees: f32,
@@ -513,7 +504,7 @@ pub fn frame_input(
 }
 
 /// Adapter and feature information for the title screen and F3 overlay.
-pub fn system_info(r: &BtaRenderer, gpu_culling: bool) -> SystemInfo {
+pub(crate) fn system_info(r: &BtaRenderer, gpu_culling: bool) -> SystemInfo {
     let info = r.adapter_info();
     SystemInfo {
         gpu_name: info.name.clone(),
@@ -527,7 +518,7 @@ pub fn system_info(r: &BtaRenderer, gpu_culling: bool) -> SystemInfo {
 }
 
 /// A `/proc/self/status` memory field (e.g. `VmRSS`, `VmHWM`) in MiB.
-pub fn proc_status_mib(key: &str) -> Option<f64> {
+pub(crate) fn proc_status_mib(key: &str) -> Option<f64> {
     let status = std::fs::read_to_string("/proc/self/status").ok()?;
     status.lines().find_map(|l| {
         let rest = l.strip_prefix(key)?.strip_prefix(':')?;
@@ -536,31 +527,31 @@ pub fn proc_status_mib(key: &str) -> Option<f64> {
     })
 }
 
-pub fn rss_mib() -> f64 {
+pub(crate) fn rss_mib() -> f64 {
     proc_status_mib("VmRSS").unwrap_or(0.0)
 }
 
-pub fn peak_rss_mib() -> f64 {
+pub(crate) fn peak_rss_mib() -> f64 {
     proc_status_mib("VmHWM").unwrap_or(0.0)
 }
 
 /// Frame-time distribution in milliseconds.
 #[derive(Clone, Debug, Default, Serialize)]
-pub struct FrameSummary {
-    pub frames: usize,
-    pub min_ms: f64,
-    pub mean_ms: f64,
-    pub median_ms: f64,
-    pub p95_ms: f64,
-    pub p99_ms: f64,
-    pub max_ms: f64,
-    pub mean_fps: f64,
+pub(crate) struct FrameSummary {
+    pub(crate) frames: usize,
+    pub(crate) min_ms: f64,
+    pub(crate) mean_ms: f64,
+    pub(crate) median_ms: f64,
+    pub(crate) p95_ms: f64,
+    pub(crate) p99_ms: f64,
+    pub(crate) max_ms: f64,
+    pub(crate) mean_fps: f64,
     /// Average FPS over the slowest 1% of frames.
-    pub low_1pct_fps: f64,
+    pub(crate) low_1pct_fps: f64,
 }
 
 impl FrameSummary {
-    pub fn from_ms(samples: &[f64]) -> Self {
+    pub(crate) fn from_ms(samples: &[f64]) -> Self {
         if samples.is_empty() {
             return Self::default();
         }
@@ -590,25 +581,25 @@ impl FrameSummary {
 
 /// Rolling window of recent frame times for the live F3 overlay.
 #[derive(Clone, Debug)]
-pub struct FrameWindow {
+pub(crate) struct FrameWindow {
     samples: std::collections::VecDeque<f64>,
     cap: usize,
 }
 
 impl FrameWindow {
-    pub fn new(cap: usize) -> Self {
+    pub(crate) fn new(cap: usize) -> Self {
         Self {
             samples: Default::default(),
             cap: cap.max(1),
         }
     }
-    pub fn push(&mut self, ms: f64) {
+    pub(crate) fn push(&mut self, ms: f64) {
         if self.samples.len() == self.cap {
             self.samples.pop_front();
         }
         self.samples.push_back(ms);
     }
-    pub fn summary(&self) -> FrameSummary {
+    pub(crate) fn summary(&self) -> FrameSummary {
         let v: Vec<f64> = self.samples.iter().copied().collect();
         FrameSummary::from_ms(&v)
     }

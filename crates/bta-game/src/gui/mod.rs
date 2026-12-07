@@ -3,7 +3,7 @@
 //! asset packs, options, pause menu, death screen, inventory/crafting containers, the
 //! in-game HUD and the F3 debug overlay.
 //!
-//! Layout happens in Minecraft's logical "GUI pixels" (`lw x lh`, see [`gui_scale`]);
+//! Layout happens in Minecraft's logical "GUI pixels" (`lw x lh`, see [`scaled_resolution`]);
 //! [`Ui`] multiplies by the integer GUI scale when emitting draw commands, so every
 //! sprite lands on whole device pixels. Widgets use the real BTA sprites (9-slice stone
 //! buttons, hotbar, hearts, container backgrounds, tooltips) and the proportional BTA
@@ -12,17 +12,17 @@
 //! Everything here is immediate mode and pure: screens draw into a draw list from
 //! read-only game state and return [`Action`]s that the app applies afterwards.
 
-pub mod achievements;
-pub mod containers;
-pub mod flag;
-pub mod menu;
-pub mod options;
-pub mod overlays;
-pub mod painting;
-pub mod photo;
-pub mod recipes;
-pub mod screens;
-pub mod sheets;
+pub(crate) mod achievements;
+pub(crate) mod containers;
+pub(crate) mod flag;
+pub(crate) mod menu;
+pub(crate) mod options;
+pub(crate) mod overlays;
+pub(crate) mod painting;
+pub(crate) mod photo;
+pub(crate) mod recipes;
+pub(crate) mod screens;
+pub(crate) mod sheets;
 
 use crate::config::{GameConfig, PrismWorldSummary, WorldSummary};
 use bta_assets::PreparedAssets;
@@ -31,29 +31,29 @@ use bta_world::{BlockPos, ItemStack, Sim, WorldType};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-pub type Rgba = [u8; 4];
-pub const WHITE: Rgba = [255, 255, 255, 255];
+pub(crate) type Rgba = [u8; 4];
+pub(crate) const WHITE: Rgba = [255, 255, 255, 255];
 /// `0xA0A0A0`: labels, hints and disabled button text.
-pub const GRAY: Rgba = [160, 160, 160, 255];
+pub(crate) const GRAY: Rgba = [160, 160, 160, 255];
 /// `0x808080`: secondary world-list lines.
-pub const DARK_GRAY: Rgba = [128, 128, 128, 255];
+pub(crate) const DARK_GRAY: Rgba = [128, 128, 128, 255];
 /// `0x404040`: container titles (drawn without shadow).
-pub const CONTAINER_TEXT: Rgba = [64, 64, 64, 255];
-pub const BUTTON_TEXT: Rgba = [0xE0, 0xE0, 0xE0, 255];
-pub const BUTTON_HOVER: Rgba = [0xFF, 0xFF, 0xA0, 255];
-pub const BUTTON_DISABLED: Rgba = [0xA0, 0xA0, 0xA0, 255];
-pub const YELLOW: Rgba = [0xFF, 0xFF, 0xA0, 255];
-pub const SPLASH: Rgba = [0xFF, 0xFF, 0x00, 255];
-pub const RED: Rgba = [0xFF, 0x55, 0x55, 255];
+pub(crate) const CONTAINER_TEXT: Rgba = [64, 64, 64, 255];
+pub(crate) const BUTTON_TEXT: Rgba = [0xE0, 0xE0, 0xE0, 255];
+pub(crate) const BUTTON_HOVER: Rgba = [0xFF, 0xFF, 0xA0, 255];
+pub(crate) const BUTTON_DISABLED: Rgba = [0xA0, 0xA0, 0xA0, 255];
+pub(crate) const YELLOW: Rgba = [0xFF, 0xFF, 0xA0, 255];
+pub(crate) const SPLASH: Rgba = [0xFF, 0xFF, 0x00, 255];
+pub(crate) const RED: Rgba = [0xFF, 0x55, 0x55, 255];
 
 /// 9-slice borders `[left, top, right, bottom]` of `button.png`/`button_highlighted.png`.
-pub const BUTTON_CUTS: [f32; 4] = [2.0, 2.0, 2.0, 3.0];
+pub(crate) const BUTTON_CUTS: [f32; 4] = [2.0, 2.0, 2.0, 3.0];
 /// 9-slice border of `button_disabled.png`.
-pub const BUTTON_DISABLED_CUTS: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
+pub(crate) const BUTTON_DISABLED_CUTS: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 /// 9-slice border of `tooltip/default/border.png`.
-pub const TOOLTIP_CUTS: [f32; 4] = [3.0, 3.0, 3.0, 3.0];
+pub(crate) const TOOLTIP_CUTS: [f32; 4] = [3.0, 3.0, 3.0, 3.0];
 /// Seconds each title backdrop is shown.
-pub const BACKDROP_SECONDS: f32 = 20.0;
+pub(crate) const BACKDROP_SECONDS: f32 = 20.0;
 const BACKDROP_FADE: f32 = 0.6;
 const DOUBLE_CLICK: Duration = Duration::from_millis(300);
 
@@ -63,49 +63,46 @@ const CONTAINER_UV: [f32; 4] = [0.0, 0.0, 176.0 / 256.0, 166.0 / 256.0];
 const SLOT_UV: [f32; 4] = [7.0 / 256.0, 83.0 / 256.0, 25.0 / 256.0, 101.0 / 256.0];
 
 /// Slot item origins (top-left of the 16x16 icon) inside `inventory.png`.
-pub mod layout {
-    pub const MAIN: [f32; 2] = [8.0, 84.0];
-    pub const HOTBAR: [f32; 2] = [8.0, 142.0];
-    pub const ARMOR: [f32; 2] = [8.0, 8.0];
-    pub const CRAFT_2X2: [f32; 2] = [88.0, 26.0];
-    pub const CRAFT_2X2_OUT: [f32; 2] = [144.0, 36.0];
+pub(crate) mod layout {
+    pub(crate) const ARMOR: [f32; 2] = [8.0, 8.0];
+    pub(crate) const CRAFT_2X2: [f32; 2] = [88.0, 26.0];
+    pub(crate) const CRAFT_2X2_OUT: [f32; 2] = [144.0, 36.0];
     /// `crafting.png`: 3x3 grid and result slot.
-    pub const CRAFT_3X3: [f32; 2] = [30.0, 17.0];
-    pub const CRAFT_3X3_OUT: [f32; 2] = [124.0, 35.0];
-    pub const PITCH: f32 = 18.0;
+    pub(crate) const CRAFT_3X3: [f32; 2] = [30.0, 17.0];
+    pub(crate) const CRAFT_3X3_OUT: [f32; 2] = [124.0, 35.0];
 }
 
 /// Mouse and keyboard state the GUI reads for one frame (device pixels).
 #[derive(Clone, Debug, Default)]
-pub struct UiInput {
-    pub mouse: [f32; 2],
-    pub pressed: bool,
-    pub down: bool,
-    pub released: bool,
-    pub right_pressed: bool,
-    pub scroll: f32,
-    pub text: String,
-    pub backspace: bool,
-    pub enter: bool,
-    pub tab: bool,
-    pub shift: bool,
-    pub ctrl: bool,
-    pub right_down: bool,
-    pub middle_pressed: bool,
+pub(crate) struct UiInput {
+    pub(crate) mouse: [f32; 2],
+    pub(crate) pressed: bool,
+    pub(crate) down: bool,
+    pub(crate) released: bool,
+    pub(crate) right_pressed: bool,
+    pub(crate) scroll: f32,
+    pub(crate) text: String,
+    pub(crate) backspace: bool,
+    pub(crate) enter: bool,
+    pub(crate) tab: bool,
+    pub(crate) shift: bool,
+    pub(crate) ctrl: bool,
+    pub(crate) right_down: bool,
+    pub(crate) middle_pressed: bool,
     /// Number key 1-9 (as 0..9) pressed this frame.
-    pub hotbar_key: Option<u8>,
+    pub(crate) hotbar_key: Option<u8>,
     /// The drop key pressed this frame.
-    pub drop_key: bool,
+    pub(crate) drop_key: bool,
     /// Arrow keys this frame.
-    pub key_up: bool,
-    pub key_down: bool,
+    pub(crate) key_up: bool,
+    pub(crate) key_down: bool,
     /// winit `KeyCode` debug name of a key pressed this frame (key rebinding).
-    pub key: Option<String>,
+    pub(crate) key: Option<String>,
 }
 
 impl UiInput {
     /// Clear per-frame edges, keeping held state and the cursor position.
-    pub fn end_frame(&mut self) {
+    pub(crate) fn end_frame(&mut self) {
         self.pressed = false;
         self.released = false;
         self.right_pressed = false;
@@ -125,21 +122,16 @@ impl UiInput {
 
 /// Java `ScaledResolution.getMaxScale`: `max(1, min(w / 320, h / 240))` (integer
 /// division in window pixels).
-pub fn max_gui_scale(w: f32, h: f32) -> u32 {
+pub(crate) fn max_gui_scale(w: f32, h: f32) -> u32 {
     let (w, h) = (w.max(0.0) as u32, h.max(0.0) as u32);
     (w / 320).min(h / 240).max(1)
 }
 
 /// Java `ScaledResolution.setScale(GameSettings.GUI_SCALE)`: `0` (Auto) uses the
 /// maximum, any explicit `n` is capped by it. 1280x720 -> 3 (a `427x240` canvas).
-pub fn scaled_resolution(w: f32, h: f32, setting: u32) -> u32 {
+pub(crate) fn scaled_resolution(w: f32, h: f32, setting: u32) -> u32 {
     let max = max_gui_scale(w, h);
     if setting == 0 { max } else { setting.min(max) }
-}
-
-/// Automatic GUI scale (`GUI_SCALE = 0`).
-pub fn gui_scale(w: f32, h: f32) -> f32 {
-    scaled_resolution(w, h, 0) as f32
 }
 
 fn inside(r: [f32; 4], p: [f32; 2]) -> bool {
@@ -148,43 +140,32 @@ fn inside(r: [f32; 4], p: [f32; 2]) -> bool {
 
 /// Immediate-mode drawing helper bound to one frame. All coordinates are logical
 /// GUI pixels unless a method says otherwise.
-pub struct Ui<'a> {
-    pub list: &'a mut UiDrawList,
+pub(crate) struct Ui<'a> {
+    pub(crate) list: &'a mut UiDrawList,
     /// Device pixel size of the target.
-    pub w: f32,
-    pub h: f32,
+    pub(crate) w: f32,
+    pub(crate) h: f32,
     /// Integer GUI scale.
-    pub s: f32,
+    pub(crate) s: f32,
     /// Logical (scaled) size: `ceil(w / s) x ceil(h / s)`.
-    pub lw: f32,
-    pub lh: f32,
-    pub input: &'a UiInput,
+    pub(crate) lw: f32,
+    pub(crate) lh: f32,
+    pub(crate) input: &'a UiInput,
     /// Cursor in logical pixels.
-    pub mouse: [f32; 2],
+    pub(crate) mouse: [f32; 2],
     measure: &'a dyn Fn(&str) -> f32,
     drag: &'a mut Option<u32>,
     next_id: u32,
     /// Set when a widget consumed the click this frame.
-    pub consumed: bool,
+    pub(crate) consumed: bool,
     /// Buttons activated this frame (UI click sound).
-    pub clicks: u32,
+    pub(crate) clicks: u32,
 }
 
 impl<'a> Ui<'a> {
-    /// `measure` returns a string's width in logical pixels at scale 1.
-    pub fn new(
-        list: &'a mut UiDrawList,
-        w: f32,
-        h: f32,
-        input: &'a UiInput,
-        drag: &'a mut Option<u32>,
-        measure: &'a dyn Fn(&str) -> f32,
-    ) -> Self {
-        Self::with_scale(list, w, h, 0, input, drag, measure)
-    }
-
-    /// [`Ui::new`] with Java's `GUI_SCALE` setting (`0` = Auto).
-    pub fn with_scale(
+    /// `measure` returns a string's width in logical pixels at scale 1;
+    /// `scale_setting` is Java's `GUI_SCALE` setting (`0` = Auto).
+    pub(crate) fn with_scale(
         list: &'a mut UiDrawList,
         w: f32,
         h: f32,
@@ -215,17 +196,17 @@ impl<'a> Ui<'a> {
     }
 
     /// Logical rectangle to device pixels.
-    pub fn px(&self, r: [f32; 4]) -> [f32; 4] {
+    pub(crate) fn px(&self, r: [f32; 4]) -> [f32; 4] {
         r.map(|v| v * self.s)
     }
 
-    pub fn fill(&mut self, r: [f32; 4], color: Rgba) {
+    pub(crate) fn fill(&mut self, r: [f32; 4], color: Rgba) {
         let r = self.px(r);
         self.list.rect(r, color);
     }
 
     /// Vertical gradient, one band per logical row (Minecraft's `drawGradientRect`).
-    pub fn gradient(&mut self, r: [f32; 4], top: Rgba, bottom: Rgba) {
+    pub(crate) fn gradient(&mut self, r: [f32; 4], top: Rgba, bottom: Rgba) {
         let rows = r[3].ceil().max(1.0) as usize;
         for i in 0..rows {
             let t = if rows > 1 {
@@ -241,24 +222,30 @@ impl<'a> Ui<'a> {
         }
     }
 
-    pub fn sprite(&mut self, sprite: UiSprite, x: f32, y: f32, w: f32, h: f32, tint: Rgba) {
+    pub(crate) fn sprite(&mut self, sprite: UiSprite, x: f32, y: f32, w: f32, h: f32, tint: Rgba) {
         let s = self.s;
         self.list.sprite(sprite, x * s, y * s, w * s, h * s, tint);
     }
 
-    pub fn sprite_uv(&mut self, sprite: UiSprite, r: [f32; 4], uv: [f32; 4], tint: Rgba) {
+    pub(crate) fn sprite_uv(&mut self, sprite: UiSprite, r: [f32; 4], uv: [f32; 4], tint: Rgba) {
         let [x, y, w, h] = self.px(r);
         self.list.sprite_uv(sprite, x, y, w, h, uv, tint);
     }
 
     /// 9-slice sprite with source borders `cuts` (texels; 1 texel = 1 logical pixel).
-    pub fn nine(&mut self, sprite: UiSprite, r: [f32; 4], cuts: [f32; 4], tint: Rgba) {
+    pub(crate) fn nine(&mut self, sprite: UiSprite, r: [f32; 4], cuts: [f32; 4], tint: Rgba) {
         let [x, y, w, h] = self.px(r);
         self.list.nine_slice(sprite, x, y, w, h, cuts, self.s, tint);
     }
 
     /// A [`sheets::PixelSprite`] with its top-left at logical `(x, y)`.
-    pub fn pixel_sprite(&mut self, sprite: &sheets::PixelSprite, x: f32, y: f32, alpha: f32) {
+    pub(crate) fn pixel_sprite(
+        &mut self,
+        sprite: &sheets::PixelSprite,
+        x: f32,
+        y: f32,
+        alpha: f32,
+    ) {
         for &(rx, ry, len, mut c) in &sprite.runs {
             c[3] = (f32::from(c[3]) * alpha.clamp(0.0, 1.0)) as u8;
             self.fill(
@@ -270,12 +257,18 @@ impl<'a> Ui<'a> {
 
     /// Draw texels `src` of atlas sheet `name` at logical `(x, y)` (1 texel = 1 GUI
     /// pixel). Returns false when the sheet atlas is unavailable.
-    pub fn sheet(&mut self, name: &str, src: [f32; 4], x: f32, y: f32) -> bool {
+    pub(crate) fn sheet(&mut self, name: &str, src: [f32; 4], x: f32, y: f32) -> bool {
         self.sheet_tinted(name, src, [x, y, src[2], src[3]], WHITE)
     }
 
     /// [`Ui::sheet`] stretched into `dst` with a tint.
-    pub fn sheet_tinted(&mut self, name: &str, src: [f32; 4], dst: [f32; 4], tint: Rgba) -> bool {
+    pub(crate) fn sheet_tinted(
+        &mut self,
+        name: &str,
+        src: [f32; 4],
+        dst: [f32; 4],
+        tint: Rgba,
+    ) -> bool {
         let Some(uv) = sheets::atlas().and_then(|a| a.uv(name, src)) else {
             return false;
         };
@@ -284,7 +277,7 @@ impl<'a> Ui<'a> {
     }
 
     /// Classic container panel (`#C6C6C6` with bevelled edges) for fallbacks.
-    pub fn panel(&mut self, r: [f32; 4]) {
+    pub(crate) fn panel(&mut self, r: [f32; 4]) {
         let [x, y, w, h] = r;
         self.fill([x + 1.0, y, w - 2.0, h], [0, 0, 0, 255]);
         self.fill([x, y + 1.0, w, h - 2.0], [0, 0, 0, 255]);
@@ -294,19 +287,19 @@ impl<'a> Ui<'a> {
     }
 
     /// Opaque full-screen black first, so the renderer can skip the 3D scene.
-    pub fn opaque_base(&mut self) {
+    pub(crate) fn opaque_base(&mut self) {
         self.list.rect([0.0, 0.0, self.w, self.h], [0, 0, 0, 255]);
     }
 
     /// BTA options-style background: `background.png` tiled every 32 logical pixels,
     /// tinted `#404040`.
-    pub fn dirt_background(&mut self) {
+    pub(crate) fn dirt_background(&mut self) {
         self.opaque_base();
         self.dirt([0.0, 0.0, self.lw, self.lh], [64, 64, 64, 255]);
     }
 
     /// Dirt tiles over a logical rectangle (tile origin follows the rectangle).
-    pub fn dirt(&mut self, r: [f32; 4], tint: Rgba) {
+    pub(crate) fn dirt(&mut self, r: [f32; 4], tint: Rgba) {
         let [x, y, w, h] = self.px(r);
         // background.png is 16x16; one tile spans 32 logical pixels.
         self.list.nine_slice(
@@ -322,25 +315,25 @@ impl<'a> Ui<'a> {
     }
 
     /// `drawDefaultBackground` over a live world: dark translucent gradient.
-    pub fn world_scrim(&mut self) {
+    pub(crate) fn world_scrim(&mut self) {
         let r = [0.0, 0.0, self.lw, self.lh];
         self.gradient(r, [16, 16, 16, 0xC0], [16, 16, 16, 0xD0]);
     }
 
     /// Text width in logical pixels.
-    pub fn width(&self, t: &str) -> f32 {
+    pub(crate) fn width(&self, t: &str) -> f32 {
         (self.measure)(t)
     }
 
     /// Shadowed text at a logical position (snapped to device pixels).
-    pub fn text(&mut self, x: f32, y: f32, t: &str, color: Rgba) {
+    pub(crate) fn text(&mut self, x: f32, y: f32, t: &str, color: Rgba) {
         let s = self.s;
         self.list
             .text_shadow([(x * s).round(), (y * s).round()], t, s, color);
     }
 
     /// Text without shadow (container titles).
-    pub fn text_flat(&mut self, x: f32, y: f32, t: &str, color: Rgba) {
+    pub(crate) fn text_flat(&mut self, x: f32, y: f32, t: &str, color: Rgba) {
         let s = self.s;
         self.list
             .text([(x * s).round(), (y * s).round()], t, s, color);
@@ -348,13 +341,13 @@ impl<'a> Ui<'a> {
 
     /// Shadowed text centered on `cx` like `drawCenteredString`:
     /// `int(cx) - width / 2` with integer division.
-    pub fn centered(&mut self, cx: f32, y: f32, t: &str, color: Rgba) {
+    pub(crate) fn centered(&mut self, cx: f32, y: f32, t: &str, color: Rgba) {
         let x = centered_left(cx, self.width(t));
         self.text(x, y, t, color);
     }
 
     /// Shadowed text drawn at an extra integer `zoom` over the GUI scale.
-    pub fn text_zoom(&mut self, cx: f32, y: f32, t: &str, zoom: f32, color: Rgba) {
+    pub(crate) fn text_zoom(&mut self, cx: f32, y: f32, t: &str, zoom: f32, color: Rgba) {
         let s = self.s * zoom;
         let x = cx * self.s - self.width(t) * s / 2.0;
         self.list
@@ -362,7 +355,7 @@ impl<'a> Ui<'a> {
     }
 
     /// `t` shortened with "..." so it fits `max` logical pixels.
-    pub fn ellipsize(&self, t: &str, max: f32) -> String {
+    pub(crate) fn ellipsize(&self, t: &str, max: f32) -> String {
         if self.width(t) <= max {
             return t.to_string();
         }
@@ -378,7 +371,7 @@ impl<'a> Ui<'a> {
         out + "..."
     }
 
-    pub fn hovered(&self, r: [f32; 4]) -> bool {
+    pub(crate) fn hovered(&self, r: [f32; 4]) -> bool {
         inside(r, self.mouse)
     }
 
@@ -405,7 +398,7 @@ impl<'a> Ui<'a> {
     }
 
     /// BTA 9-slice stone button; returns true when clicked.
-    pub fn button(&mut self, r: [f32; 4], label: &str, enabled: bool) -> bool {
+    pub(crate) fn button(&mut self, r: [f32; 4], label: &str, enabled: bool) -> bool {
         let hover = enabled && self.hovered(r);
         self.button_body(r, enabled, hover);
         let color = match (enabled, hover) {
@@ -421,7 +414,7 @@ impl<'a> Ui<'a> {
 
     /// Horizontal slider over `0..=1`: disabled-button track with an 8 px stone knob.
     /// Returns `Some(v)` while dragging; [`Ui::dragging`] reports when the drag ends.
-    pub fn slider(&mut self, r: [f32; 4], label: &str, value: f32) -> Option<f32> {
+    pub(crate) fn slider(&mut self, r: [f32; 4], label: &str, value: f32) -> Option<f32> {
         let id = self.next_id;
         self.next_id += 1;
         if self.input.pressed && !self.consumed && self.hovered(r) {
@@ -441,27 +434,27 @@ impl<'a> Ui<'a> {
         active.then_some(v)
     }
 
-    pub fn dragging(&self) -> bool {
+    pub(crate) fn dragging(&self) -> bool {
         self.drag.is_some()
     }
 
     /// Allocate the next positional widget id (sliders, drags).
-    pub fn next_widget_id(&mut self) -> u32 {
+    pub(crate) fn next_widget_id(&mut self) -> u32 {
         let id = self.next_id;
         self.next_id += 1;
         id
     }
 
-    pub fn set_drag(&mut self, id: u32) {
+    pub(crate) fn set_drag(&mut self, id: u32) {
         *self.drag = Some(id);
     }
 
-    pub fn is_dragging(&self, id: u32) -> bool {
+    pub(crate) fn is_dragging(&self, id: u32) -> bool {
         *self.drag == Some(id)
     }
 
     /// Minecraft text field (`#A0A0A0` frame, black body); returns true on edits.
-    pub fn text_field(
+    pub(crate) fn text_field(
         &mut self,
         r: [f32; 4],
         text: &mut String,
@@ -498,7 +491,7 @@ impl<'a> Ui<'a> {
     }
 
     /// [`Ui::text_field`] that shows a dimmed `hint` (and no cursor) while empty.
-    pub fn text_field_hint(
+    pub(crate) fn text_field_hint(
         &mut self,
         r: [f32; 4],
         text: &mut String,
@@ -524,7 +517,7 @@ impl<'a> Ui<'a> {
     }
 
     /// One `18x18` slot frame whose 16x16 item area starts at `(x, y)`.
-    pub fn slot_frame(&mut self, x: f32, y: f32) {
+    pub(crate) fn slot_frame(&mut self, x: f32, y: f32) {
         self.sprite_uv(
             UiSprite::ContainerInventory,
             [x - 1.0, y - 1.0, 18.0, 18.0],
@@ -534,7 +527,7 @@ impl<'a> Ui<'a> {
     }
 
     /// BTA tooltip: tiled `inner.png` under a 9-slice `border.png`.
-    pub fn tooltip(&mut self, lines: &[String]) {
+    pub(crate) fn tooltip(&mut self, lines: &[String]) {
         if lines.is_empty() {
             return;
         }
@@ -558,36 +551,35 @@ impl<'a> Ui<'a> {
 
 /// Information shown on the title screen and the F3 overlay.
 #[derive(Clone, Debug, Default)]
-pub struct SystemInfo {
-    pub gpu_name: String,
-    pub backend: String,
-    pub driver: String,
-    pub mdi: bool,
-    pub mdi_count: bool,
-    pub gpu_culling: bool,
-    pub cache: Option<PathBuf>,
+pub(crate) struct SystemInfo {
+    pub(crate) gpu_name: String,
+    pub(crate) backend: String,
+    pub(crate) driver: String,
+    pub(crate) mdi: bool,
+    pub(crate) mdi_count: bool,
+    pub(crate) gpu_culling: bool,
+    pub(crate) cache: Option<PathBuf>,
 }
 
 /// Live performance numbers for the F3 overlay.
 #[derive(Clone, Debug, Default)]
-pub struct DebugInfo {
-    pub fps: f64,
-    pub median_ms: f64,
-    pub p95_ms: f64,
-    pub p99_ms: f64,
-    pub cpu_submit_ms: f64,
-    pub rss_mib: f64,
-    pub resident_sections: usize,
-    pub drawn_sections: usize,
-    pub drawn_quads: u32,
-    pub mesh_jobs: usize,
-    pub chunks_loaded: usize,
-    pub chunks_in_flight: usize,
-    pub render_distance: u32,
+pub(crate) struct DebugInfo {
+    pub(crate) fps: f64,
+    pub(crate) median_ms: f64,
+    pub(crate) p95_ms: f64,
+    pub(crate) p99_ms: f64,
+    pub(crate) rss_mib: f64,
+    pub(crate) resident_sections: usize,
+    pub(crate) drawn_sections: usize,
+    pub(crate) drawn_quads: u32,
+    pub(crate) mesh_jobs: usize,
+    pub(crate) chunks_loaded: usize,
+    pub(crate) chunks_in_flight: usize,
+    pub(crate) render_distance: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Screen {
+pub(crate) enum Screen {
     Title,
     Worlds,
     Create,
@@ -617,27 +609,20 @@ pub enum Screen {
     PaintingPicker,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InvTab {
-    Inventory,
-    Creative,
-    Crafting,
-}
-
 #[derive(Clone, Debug)]
-pub struct CreateForm {
-    pub name: String,
-    pub seed: String,
-    pub world_type: WorldType,
-    pub creative: bool,
-    pub cheats: bool,
-    pub focus: u8,
+pub(crate) struct CreateForm {
+    pub(crate) name: String,
+    pub(crate) seed: String,
+    pub(crate) world_type: WorldType,
+    pub(crate) creative: bool,
+    pub(crate) cheats: bool,
+    pub(crate) focus: u8,
     /// `Survival`, `Creative`, `Hardcore`, `Adventure`.
-    pub mode: u8,
+    pub(crate) mode: u8,
     /// Placeholder seed shown in the empty Seed field (used when it stays empty).
-    pub seed_hint: i64,
+    pub(crate) seed_hint: i64,
     /// Game rules toggled on World Settings (`doDaylightCycle`, ...).
-    pub rules: [bool; 4],
+    pub(crate) rules: [bool; 4],
 }
 
 impl Default for CreateForm {
@@ -658,9 +643,8 @@ impl Default for CreateForm {
 
 /// Things the GUI asks the app to do.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Action {
+pub(crate) enum Action {
     OpenWorld(PathBuf),
-    QuickOverworld,
     Prepare,
     ImportPrism(usize),
     DeleteWorld(String),
@@ -672,7 +656,6 @@ pub enum Action {
         cheats: bool,
     },
     Resume,
-    SaveWorld,
     SaveQuit,
     Respawn,
     Quit,
@@ -699,55 +682,54 @@ pub enum Action {
     SetPaintingArt(usize),
 }
 
-pub struct GuiState {
-    pub stack: Vec<Screen>,
-    pub drag: Option<u32>,
-    pub selected_world: Option<usize>,
-    pub selected_prism: Option<usize>,
+pub(crate) struct GuiState {
+    pub(crate) stack: Vec<Screen>,
+    pub(crate) drag: Option<u32>,
+    pub(crate) selected_world: Option<usize>,
+    pub(crate) selected_prism: Option<usize>,
     /// World list scroll, logical pixels.
-    pub scroll: f32,
-    pub form: CreateForm,
-    pub native: Vec<WorldSummary>,
-    pub prism: Vec<PrismWorldSummary>,
-    pub status: Option<(String, Instant)>,
-    pub show_f3: bool,
+    pub(crate) scroll: f32,
+    pub(crate) form: CreateForm,
+    pub(crate) native: Vec<WorldSummary>,
+    pub(crate) prism: Vec<PrismWorldSummary>,
+    pub(crate) status: Option<(String, Instant)>,
+    pub(crate) show_f3: bool,
     /// F1: hide the HUD (and hand).
-    pub hud_hidden: bool,
-    pub tab: InvTab,
+    pub(crate) hud_hidden: bool,
     /// Title backdrop the screen wants displayed (`BtaRenderer::set_title_backdrop`).
-    pub backdrop: Option<usize>,
+    pub(crate) backdrop: Option<usize>,
     /// Splash shown under the logo (index into `PreparedAssets::splashes`).
-    pub splash: Option<usize>,
+    pub(crate) splash: Option<usize>,
     /// Open container: cursor stack, crafting grid, kind.
-    pub menu: menu::MenuState,
-    pub creative: containers::CreativeState,
-    pub chat: screens::ChatState,
-    pub guide: screens::GuideState,
-    pub options: options::OptionsState,
+    pub(crate) menu: menu::MenuState,
+    pub(crate) creative: containers::CreativeState,
+    pub(crate) chat: screens::ChatState,
+    pub(crate) guide: screens::GuideState,
+    pub(crate) options: options::OptionsState,
     /// Hovered guidebook ribbon label (tooltip drawn last).
     guide_tip: Option<String>,
-    pub stats: overlays::StatsState,
-    pub photo: photo::PhotoState,
+    pub(crate) stats: overlays::StatsState,
+    pub(crate) photo: photo::PhotoState,
     /// `ScreenPaintingPicker` carousel.
-    pub painting: painting::PaintingPicker,
+    pub(crate) painting: painting::PaintingPicker,
     /// `MusicToast`: `(title, artist, shown at)`.
-    pub music_toast: Option<(String, String, Instant)>,
+    pub(crate) music_toast: Option<(String, String, Instant)>,
     /// Stack under the cursor in a container screen this frame (`R`/`U` lookups).
-    pub hover_item: Option<bta_world::ItemStack>,
+    pub(crate) hover_item: Option<bta_world::ItemStack>,
     /// `ScreenFlag` tool and colour.
-    pub flag: flag::FlagEditor,
+    pub(crate) flag: flag::FlagEditor,
     /// Inventory overlay icon clicked this frame (toggles `config.overlays[i]`).
     overlay_click: Option<usize>,
-    pub ach_view: screens::AchievementView,
-    pub achievements: achievements::Achievements,
+    pub(crate) ach_view: screens::AchievementView,
+    pub(crate) achievements: achievements::Achievements,
     /// Player score shown on the pause screen (`PlayerLocal.getScore`).
-    pub score: i32,
+    pub(crate) score: i32,
     /// Save's `HotbarOffset` (0, 9, 18 or 27): the Sim rotates the inventory so the
     /// active hotbar page is slots 0..9; container panels show the unrotated order.
-    pub hotbar_offset: usize,
-    pub sign: Option<screens::SignEdit>,
+    pub(crate) hotbar_offset: usize,
+    pub(crate) sign: Option<screens::SignEdit>,
     /// Keybind waiting for a key on the Controls screen.
-    pub rebinding: Option<&'static str>,
+    pub(crate) rebinding: Option<&'static str>,
     slot_drag: Option<(menu::Button, Vec<menu::SlotRef>)>,
     last_slot_click: Option<(menu::SlotRef, Instant)>,
     title_since: Instant,
@@ -778,7 +760,6 @@ impl Default for GuiState {
             status: None,
             show_f3: false,
             hud_hidden: false,
-            tab: InvTab::Inventory,
             backdrop: None,
             splash: None,
             menu: menu::MenuState::default(),
@@ -813,21 +794,21 @@ impl Default for GuiState {
 }
 
 /// Read-only context screens draw from.
-pub struct GuiContext<'a> {
-    pub config: &'a mut GameConfig,
-    pub sim: Option<&'a Sim>,
-    pub assets: &'a PreparedAssets,
+pub(crate) struct GuiContext<'a> {
+    pub(crate) config: &'a mut GameConfig,
+    pub(crate) sim: Option<&'a Sim>,
+    pub(crate) assets: &'a PreparedAssets,
     /// Atlas layer of a stack's 2D icon (`BtaRenderer::item_stack_icon_layer`).
-    pub icon: &'a dyn Fn(u16, i16) -> u16,
+    pub(crate) icon: &'a dyn Fn(u16, i16) -> u16,
     /// Logical width of a string at scale 1 (`BtaRenderer::measure_text(t, 1.0)`).
-    pub measure: &'a dyn Fn(&str) -> f32,
-    pub info: &'a SystemInfo,
-    pub debug: Option<&'a DebugInfo>,
-    pub preparing: bool,
+    pub(crate) measure: &'a dyn Fn(&str) -> f32,
+    pub(crate) info: &'a SystemInfo,
+    pub(crate) debug: Option<&'a DebugInfo>,
+    pub(crate) preparing: bool,
 }
 
 /// Seed text: integers are used as-is, anything else hashes like Java's `String.hashCode`.
-pub fn parse_seed(text: &str) -> Option<i64> {
+pub(crate) fn parse_seed(text: &str) -> Option<i64> {
     let t = text.trim();
     if t.is_empty() {
         return None;
@@ -842,7 +823,7 @@ pub fn parse_seed(text: &str) -> Option<i64> {
     Some(i64::from(h))
 }
 
-pub fn world_type_label(t: WorldType) -> &'static str {
+pub(crate) fn world_type_label(t: WorldType) -> &'static str {
     match t {
         WorldType::OverworldDefault => "Overworld Default",
         WorldType::OverworldExtended => "Overworld Extended",
@@ -852,7 +833,7 @@ pub fn world_type_label(t: WorldType) -> &'static str {
 }
 
 /// World types offered by Create World (every overworld preset, flat and empty).
-pub fn creatable_world_types() -> Vec<WorldType> {
+pub(crate) fn creatable_world_types() -> Vec<WorldType> {
     let mut v: Vec<WorldType> = WorldType::ALL
         .into_iter()
         .filter(|t| !t.key().starts_with("minecraft:nether"))
@@ -876,14 +857,14 @@ fn world_type_def(assets: &PreparedAssets, t: WorldType) -> Option<&str> {
 }
 
 /// `worldType.*.name` from the language files.
-pub fn world_type_name(assets: &PreparedAssets, t: WorldType) -> String {
+pub(crate) fn world_type_name(assets: &PreparedAssets, t: WorldType) -> String {
     world_type_def(assets, t)
         .and_then(|k| assets.lang.get(&format!("{k}.name")).map(str::to_string))
         .unwrap_or_else(|| world_type_label(t).to_string())
 }
 
 /// `worldType.*.desc` lines for the tooltip.
-pub fn world_type_description(assets: &PreparedAssets, t: WorldType) -> Option<Vec<String>> {
+pub(crate) fn world_type_description(assets: &PreparedAssets, t: WorldType) -> Option<Vec<String>> {
     let k = world_type_def(assets, t)?;
     let desc = assets.lang.get(&format!("{k}.desc"))?;
     Some(
@@ -893,11 +874,11 @@ pub fn world_type_description(assets: &PreparedAssets, t: WorldType) -> Option<V
     )
 }
 
-pub fn short_world_type(key: &str) -> &str {
+pub(crate) fn short_world_type(key: &str) -> &str {
     key.rsplit(':').next().unwrap_or(key)
 }
 
-pub fn block_name(assets: &PreparedAssets, id: u16) -> String {
+pub(crate) fn block_name(assets: &PreparedAssets, id: u16) -> String {
     assets
         .registry
         .blocks
@@ -911,14 +892,14 @@ pub fn block_name(assets: &PreparedAssets, id: u16) -> String {
 
 /// `Lang.item_stack_name`: the subtype-aware display name of a stack (wool
 /// colours, log species...), falling back to the base item's translation.
-pub fn stack_name(assets: &PreparedAssets, id: u16, meta: i16) -> String {
+pub(crate) fn stack_name(assets: &PreparedAssets, id: u16, meta: i16) -> String {
     match assets.lang.item_stack_name(&assets.registry, id, meta) {
         Some(n) => n.to_string(),
         None => item_name(assets, id),
     }
 }
 
-pub fn item_name(assets: &PreparedAssets, id: u16) -> String {
+pub(crate) fn item_name(assets: &PreparedAssets, id: u16) -> String {
     assets
         .registry
         .items
@@ -941,7 +922,7 @@ const SEASON_COLORMAPS: [&str; 4] = [
 /// (`item_render_hints.json`) become isometric cubes from their top/south/east faces
 /// with the inventory grass/foliage tint; everything else (torches, tools, food...)
 /// uses its flat 2D item sprite.
-pub fn draw_item_icon(
+pub(crate) fn draw_item_icon(
     ui: &mut Ui<'_>,
     ctx: &GuiContext<'_>,
     stack: ItemStack,
@@ -1142,13 +1123,13 @@ fn draw_info_overlay(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
 }
 
 /// `GameSettings.SCREEN_PADDING` default used by BTA's HUD layouts.
-pub const HUD_PADDING: f32 = 2.0;
+pub(crate) const HUD_PADDING: f32 = 2.0;
 /// `HudComponentHotbar` size: the 6 px page strip plus the 182 px `hotbar.png`.
-pub const HOTBAR_SIZE: [f32; 2] = [187.0, 22.0];
+pub(crate) const HOTBAR_SIZE: [f32; 2] = [187.0, 22.0];
 
 /// Top-left of the BTA hotbar component: `LayoutAbsolute(0.5, 1.0, BOTTOM_CENTER)`,
 /// i.e. `pad + (int)(0.5 * (w - 2 pad)) - (int)(187 * 0.5)` and `h - pad - 22`.
-pub fn hotbar_origin(lw: f32, lh: f32) -> [f32; 2] {
+pub(crate) fn hotbar_origin(lw: f32, lh: f32) -> [f32; 2] {
     let pad = HUD_PADDING;
     let x = pad + ((0.5 * (lw - 2.0 * pad)) as i32) as f32 - (HOTBAR_SIZE[0] * 0.5).floor();
     let y = pad + ((lh - 2.0 * pad) as i32) as f32 - HOTBAR_SIZE[1];
@@ -1157,30 +1138,30 @@ pub fn hotbar_origin(lw: f32, lh: f32) -> [f32; 2] {
 
 /// `HudComponentCrosshair` (15x15, `LayoutAbsolute(0.5, 0.5, CENTER)`): top-left
 /// `pad + (int)(0.5 * (w - 2 pad)) - (int)(15 * 0.5)` on each axis.
-pub fn crosshair_origin(lw: f32, lh: f32) -> [f32; 2] {
+pub(crate) fn crosshair_origin(lw: f32, lh: f32) -> [f32; 2] {
     let pad = HUD_PADDING;
     let axis = |v: f32| pad + ((0.5 * ((v as i32) as f32 - 2.0 * pad)) as i32) as f32 - 7.0;
     [axis(lw), axis(lh)]
 }
 
 /// `drawStringCentered`: the left edge `int(cx) - int(width / 2)`.
-pub fn centered_left(cx: f32, width: f32) -> f32 {
+pub(crate) fn centered_left(cx: f32, width: f32) -> f32 {
     cx.floor() - (width / 2.0).floor()
 }
 
 /// `HudComponentDynamicTooltip` text top: `LayoutSnap(HOTBAR, ..., 0, -29)`, the
 /// same in survival and creative.
-pub fn held_tooltip_y(lh: f32) -> f32 {
+pub(crate) fn held_tooltip_y(lh: f32) -> f32 {
     lh - 59.0
 }
 
 /// `HudComponentHotbar`: the page strip index `((HotbarOffset + 27) % 36) / 9`.
-pub fn hotbar_selector_index(offset: u8) -> u8 {
+pub(crate) fn hotbar_selector_index(offset: u8) -> u8 {
     ((offset % 36 + 27) % 36) / 9
 }
 
 /// BTA bubble counts `(full, popping)` for an air supply out of 300.
-pub fn air_bubbles(air: i32) -> (i32, i32) {
+pub(crate) fn air_bubbles(air: i32) -> (i32, i32) {
     let ceil_div = |a: i32| (a * 10 + 299).div_euclid(300);
     let full = ceil_div(air - 2).max(0);
     let pop = (ceil_div(air) - full).max(0);
@@ -1457,18 +1438,18 @@ fn yes(b: bool) -> &'static str {
 }
 
 impl GuiState {
-    pub fn top(&self) -> Option<&Screen> {
+    pub(crate) fn top(&self) -> Option<&Screen> {
         self.stack.last()
     }
 
     /// True when the game view is visible without any menu (cursor should be grabbed).
-    pub fn in_game(&self) -> bool {
+    pub(crate) fn in_game(&self) -> bool {
         self.stack.is_empty()
     }
 
     /// `ScreenSleepSP`: open while the player is in bed (from the game view only)
     /// and close again once they wake up.
-    pub fn sync_sleep(&mut self, sleeping: bool) {
+    pub(crate) fn sync_sleep(&mut self, sleeping: bool) {
         if sleeping && self.in_game() {
             self.push(Screen::Sleep);
         } else if !sleeping && self.top() == Some(&Screen::Sleep) {
@@ -1478,7 +1459,7 @@ impl GuiState {
 
     /// Like singleplayer BTA, only menus such as pause/options stop the world; the
     /// inventory, chat, guidebook, sign editor and death screens keep it running.
-    pub fn sim_paused(&self) -> bool {
+    pub(crate) fn sim_paused(&self) -> bool {
         self.stack.iter().any(|s| {
             !matches!(
                 s,
@@ -1493,14 +1474,14 @@ impl GuiState {
     }
 
     /// Whether the first-person hand should be drawn under the current screens.
-    pub fn shows_hand(&self) -> bool {
+    pub(crate) fn shows_hand(&self) -> bool {
         !self
             .stack
             .iter()
             .any(|s| matches!(s, Screen::Death | Screen::Loading(_) | Screen::Title))
     }
 
-    pub fn push(&mut self, s: Screen) {
+    pub(crate) fn push(&mut self, s: Screen) {
         if s == Screen::Controls {
             self.options.page = options::Page::Controls;
             self.options.scroll = 0.0;
@@ -1515,7 +1496,7 @@ impl GuiState {
         self.stack.push(s);
     }
 
-    pub fn pop(&mut self) {
+    pub(crate) fn pop(&mut self) {
         self.stack.pop();
         self.slot_drag = None;
         self.rebinding = None;
@@ -1524,15 +1505,19 @@ impl GuiState {
     }
 
     /// Show a chat line (also on the HUD for a few seconds).
-    pub fn chat_line(&mut self, line: impl Into<String>) {
+    pub(crate) fn chat_line(&mut self, line: impl Into<String>) {
         self.chat.push(line);
     }
 
-    pub fn set_status(&mut self, msg: impl Into<String>) {
+    pub(crate) fn set_status(&mut self, msg: impl Into<String>) {
         self.status = Some((msg.into(), Instant::now()));
     }
 
-    pub fn refresh_worlds(&mut self, native: Vec<WorldSummary>, prism: Vec<PrismWorldSummary>) {
+    pub(crate) fn refresh_worlds(
+        &mut self,
+        native: Vec<WorldSummary>,
+        prism: Vec<PrismWorldSummary>,
+    ) {
         self.native = native;
         self.prism = prism;
         if self.selected_world.is_some_and(|i| i >= self.native.len()) {
@@ -1563,7 +1548,7 @@ impl GuiState {
     }
 
     /// Draw the active screen (or the HUD) and return the actions it requested.
-    pub fn draw(
+    pub(crate) fn draw(
         &mut self,
         list: &mut UiDrawList,
         w: f32,
@@ -1666,7 +1651,7 @@ impl GuiState {
     }
 
     /// True once after a frame in which a button was clicked.
-    pub fn take_button_click(&mut self) -> bool {
+    pub(crate) fn take_button_click(&mut self) -> bool {
         std::mem::take(&mut self.button_clicked)
     }
 
@@ -2293,7 +2278,8 @@ impl GuiState {
 }
 
 /// `ScreenPause` button 10 (`button_support`): the BTA issue tracker.
-pub const BUG_TRACKER: &str = "https://github.com/Better-than-Adventure/bta-issue-tracker/issues";
+pub(crate) const BUG_TRACKER: &str =
+    "https://github.com/Better-than-Adventure/bta-issue-tracker/issues";
 
 #[cfg(test)]
 mod tests {
@@ -2310,13 +2296,13 @@ mod tests {
         assert_eq!(parse_seed("  "), None);
         // Java "hello".hashCode() == 99162322
         assert_eq!(parse_seed("hello"), Some(99_162_322));
-        assert_eq!(gui_scale(1280.0, 720.0), 3.0);
-        assert_eq!(gui_scale(1920.0, 1080.0), 4.0);
-        assert_eq!(gui_scale(854.0, 480.0), 2.0);
-        assert_eq!(gui_scale(640.0, 480.0), 2.0);
+        assert_eq!(scaled_resolution(1280.0, 720.0, 0), 3);
+        assert_eq!(scaled_resolution(1920.0, 1080.0, 0), 4);
+        assert_eq!(scaled_resolution(854.0, 480.0, 0), 2);
+        assert_eq!(scaled_resolution(640.0, 480.0, 0), 2);
         // Java ScaledResolution: max(1, min(w / 320, h / 240)), no upper cap.
-        assert_eq!(gui_scale(320.0, 240.0), 1.0);
-        assert_eq!(gui_scale(3840.0, 2160.0), 9.0);
+        assert_eq!(scaled_resolution(320.0, 240.0, 0), 1);
+        assert_eq!(scaled_resolution(3840.0, 2160.0, 0), 9);
         assert_eq!(scaled_resolution(1280.0, 720.0, 2), 2);
         assert_eq!(scaled_resolution(1280.0, 720.0, 5), 3);
         assert_eq!(scaled_resolution(1280.0, 720.0, 0), 3);
@@ -2326,7 +2312,7 @@ mod tests {
         let mut list = UiDrawList::new();
         let mut drag = None;
         let input = UiInput::default();
-        let ui = Ui::new(&mut list, 1280.0, 720.0, &input, &mut drag, &measure);
+        let ui = Ui::with_scale(&mut list, 1280.0, 720.0, 0, &input, &mut drag, &measure);
         assert_eq!((ui.lw, ui.lh), (427.0, 240.0));
         // Measured from the Java BTA 8.0.1 flat_hud capture: component at (120, 216).
         assert_eq!(hotbar_origin(ui.lw, ui.lh), [120.0, 216.0]);
@@ -2352,14 +2338,14 @@ mod tests {
             down: true,
             ..Default::default()
         };
-        let mut ui = Ui::new(&mut list, 640.0, 480.0, &input, &mut drag, &measure);
+        let mut ui = Ui::with_scale(&mut list, 640.0, 480.0, 0, &input, &mut drag, &measure);
         assert_eq!(ui.mouse, [25.0, 7.5]);
         assert!(ui.button([0.0, 0.0, 50.0, 20.0], "A", true));
         // A click is consumed by the first widget only.
         assert!(!ui.button([0.0, 0.0, 50.0, 20.0], "B", true));
         let mut drag = None;
         let mut list = UiDrawList::new();
-        let mut ui = Ui::new(&mut list, 640.0, 480.0, &input, &mut drag, &measure);
+        let mut ui = Ui::with_scale(&mut list, 640.0, 480.0, 0, &input, &mut drag, &measure);
         // The 8 px knob centres on the cursor: (25 - 4) / (58 - 8).
         let v = ui.slider([0.0, 0.0, 58.0, 20.0], "S", 0.0).unwrap();
         assert!((v - 0.42).abs() < 1e-4, "{v}");
@@ -2406,7 +2392,7 @@ mod tests {
             down: true,
             ..Default::default()
         };
-        let mut ui = Ui::new(&mut list, 640.0, 480.0, &input, &mut drag, &measure);
+        let mut ui = Ui::with_scale(&mut list, 640.0, 480.0, 0, &input, &mut drag, &measure);
         let mut out = vec![];
         g.sleep_screen(&mut ui, &mut out);
         assert!(matches!(out.as_slice(), [Action::WakeUp]));

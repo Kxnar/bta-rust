@@ -14,7 +14,7 @@ use glam::DVec3;
 
 /// Which container screen is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MenuKind {
+pub(crate) enum MenuKind {
     /// Survival inventory with the 2x2 grid.
     Player,
     /// Creative inventory (palette + 2x2 grid + trash).
@@ -33,7 +33,7 @@ pub enum MenuKind {
 
 /// Which BTA tile-container screen a [`MenuKind::Tile`] shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum TileUi {
+pub(crate) enum TileUi {
     /// `ScreenActivator`: 9 slots.
     Activator,
     /// `ScreenFlag`: the 24x16 canvas and 3 dye slots.
@@ -41,7 +41,7 @@ pub enum TileUi {
 }
 
 impl TileUi {
-    pub fn of_container(c: &Container) -> Option<Self> {
+    pub(crate) fn of_container(c: &Container) -> Option<Self> {
         match c {
             Container::Activator { .. } => Some(Self::Activator),
             Container::Flag { .. } => Some(Self::Flag),
@@ -49,7 +49,7 @@ impl TileUi {
         }
     }
 
-    pub fn slots(self) -> usize {
+    pub(crate) fn slots(self) -> usize {
         match self {
             Self::Activator => 9,
             Self::Flag => 3,
@@ -58,7 +58,7 @@ impl TileUi {
 }
 
 /// Read a tile-container slot (`TileUi` screens).
-pub fn tile_slot(sim: &Sim, p: BlockPos, i: usize) -> Option<ItemStack> {
+pub(crate) fn tile_slot(sim: &Sim, p: BlockPos, i: usize) -> Option<ItemStack> {
     match sim.world.container(p)? {
         Container::Activator { slots, .. } => slots.get(i).copied().flatten(),
         Container::Flag { colors, .. } => colors.get(i).copied().flatten(),
@@ -67,7 +67,7 @@ pub fn tile_slot(sim: &Sim, p: BlockPos, i: usize) -> Option<ItemStack> {
 }
 
 impl MenuKind {
-    pub fn grid_cells(self) -> &'static [usize] {
+    pub(crate) fn grid_cells(self) -> &'static [usize] {
         match self {
             Self::Player | Self::Creative => &[0, 1, 3, 4],
             Self::Workbench(_) => &[0, 1, 2, 3, 4, 5, 6, 7, 8],
@@ -78,7 +78,7 @@ impl MenuKind {
 
 /// One slot of the open menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SlotRef {
+pub(crate) enum SlotRef {
     /// Player inventory, 0..9 hotbar then 9..36 main.
     Inv(usize),
     /// `player.armor` index (0 boots .. 3 helmet).
@@ -95,18 +95,17 @@ pub enum SlotRef {
     Tile(usize),
     /// A creative palette entry.
     Palette(ItemStack),
-    Trash,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Button {
+pub(crate) enum Button {
     Left,
     Right,
     Middle,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum MenuOp {
+pub(crate) enum MenuOp {
     Click {
         slot: SlotRef,
         button: Button,
@@ -130,17 +129,17 @@ pub enum MenuOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MenuEvent {
+pub(crate) enum MenuEvent {
     Crafted(ItemStack),
     /// Taken out of a furnace/blast furnace output.
     Smelted(ItemStack),
 }
 
 #[derive(Clone, Debug)]
-pub struct MenuState {
-    pub kind: MenuKind,
-    pub cursor: Option<ItemStack>,
-    pub craft: [Option<ItemStack>; 9],
+pub(crate) struct MenuState {
+    pub(crate) kind: MenuKind,
+    pub(crate) cursor: Option<ItemStack>,
+    pub(crate) craft: [Option<ItemStack>; 9],
     matched: Option<(usize, ItemStack)>,
     matched_key: Option<[Option<ItemStack>; 9]>,
 }
@@ -159,7 +158,7 @@ impl Default for MenuState {
 
 impl MenuState {
     /// Recompute the crafting result if the grid changed.
-    pub fn refresh(&mut self, book: &RecipeBook) {
+    pub(crate) fn refresh(&mut self, book: &RecipeBook) {
         if self.matched_key == Some(self.craft) {
             return;
         }
@@ -167,16 +166,12 @@ impl MenuState {
         self.matched = book.match_grid(&self.craft);
     }
 
-    pub fn output(&self) -> Option<ItemStack> {
+    pub(crate) fn output(&self) -> Option<ItemStack> {
         self.matched.map(|m| m.1)
-    }
-
-    pub fn matched_recipe(&self) -> Option<usize> {
-        self.matched.map(|m| m.0)
     }
 }
 
-pub fn max_stack(sim: &Sim, id: u16) -> u16 {
+pub(crate) fn max_stack(sim: &Sim, id: u16) -> u16 {
     sim.registry
         .items
         .iter()
@@ -189,7 +184,7 @@ fn same(a: ItemStack, b: ItemStack) -> bool {
 }
 
 /// Armor slot index (`player.armor`, 0 boots .. 3 helmet) an item is worn in.
-pub fn armor_index(sim: &Sim, id: u16) -> Option<usize> {
+pub(crate) fn armor_index(sim: &Sim, id: u16) -> Option<usize> {
     let slot = sim.registry.item_props(id)?.armor_slot?;
     (slot < 4).then(|| 3 - usize::from(slot))
 }
@@ -253,7 +248,6 @@ impl Menu<'_> {
                 tile_slot(self.sim, p, i)
             }
             SlotRef::Palette(s) => Some(s),
-            SlotRef::Trash => None,
         }
     }
 
@@ -325,7 +319,7 @@ impl Menu<'_> {
                     }
                 }
             }
-            SlotRef::CraftOut | SlotRef::Palette(_) | SlotRef::Trash => {}
+            SlotRef::CraftOut | SlotRef::Palette(_) => {}
         }
     }
 
@@ -395,33 +389,24 @@ impl Menu<'_> {
         {
             return;
         }
-        match slot {
-            SlotRef::Trash => {
-                if self.st.cursor.take().is_none() && shift {
-                    self.sim.inventory.slots = [None; 36];
-                }
+        if let SlotRef::Palette(s) = slot {
+            if self.st.cursor.is_some() {
+                self.st.cursor = None;
                 return;
             }
-            SlotRef::Palette(s) => {
-                if self.st.cursor.is_some() {
-                    self.st.cursor = None;
-                    return;
-                }
-                let full = ItemStack {
-                    count: max_stack(self.sim, s.id),
-                    ..s
-                };
-                if shift {
-                    self.insert_inventory(full);
-                } else {
-                    self.st.cursor = Some(match button {
-                        Button::Right => ItemStack { count: 1, ..s },
-                        _ => full,
-                    });
-                }
-                return;
+            let full = ItemStack {
+                count: max_stack(self.sim, s.id),
+                ..s
+            };
+            if shift {
+                self.insert_inventory(full);
+            } else {
+                self.st.cursor = Some(match button {
+                    Button::Right => ItemStack { count: 1, ..s },
+                    _ => full,
+                });
             }
-            _ => {}
+            return;
         }
         if button == Button::Middle {
             if self.sim.player.creative
@@ -823,7 +808,7 @@ impl Menu<'_> {
 }
 
 /// Throw `stack` from the player's eyes the way `EntityPlayer.dropPlayerItem` does.
-pub fn drop_stack(sim: &mut Sim, stack: ItemStack) {
+pub(crate) fn drop_stack(sim: &mut Sim, stack: ItemStack) {
     if stack.count == 0 {
         return;
     }
@@ -835,7 +820,12 @@ pub fn drop_stack(sim: &mut Sim, stack: ItemStack) {
 }
 
 /// Apply one GUI gesture.
-pub fn apply(st: &mut MenuState, op: MenuOp, sim: &mut Sim, book: &RecipeBook) -> Vec<MenuEvent> {
+pub(crate) fn apply(
+    st: &mut MenuState,
+    op: MenuOp,
+    sim: &mut Sim,
+    book: &RecipeBook,
+) -> Vec<MenuEvent> {
     st.refresh(book);
     let mut m = Menu {
         st,
@@ -899,7 +889,7 @@ pub fn apply(st: &mut MenuState, op: MenuOp, sim: &mut Sim, book: &RecipeBook) -
 
 /// Closing a menu returns the crafting grid and cursor to the inventory (dropping
 /// whatever does not fit), like `ContainerPlayer.onCraftGuiClosed`.
-pub fn close(st: &mut MenuState, sim: &mut Sim) {
+pub(crate) fn close(st: &mut MenuState, sim: &mut Sim) {
     let items: Vec<ItemStack> = st
         .craft
         .iter_mut()
@@ -1072,7 +1062,7 @@ mod tests {
     }
 
     #[test]
-    fn creative_palette_and_trash() {
+    fn creative_palette() {
         let mut s = sim();
         let mut st = MenuState::default();
         click(
@@ -1083,7 +1073,13 @@ mod tests {
             false,
         );
         assert_eq!(st.cursor.map(|c| c.count), Some(64));
-        click(&mut st, &mut s, SlotRef::Trash, Button::Left, false);
+        click(
+            &mut st,
+            &mut s,
+            SlotRef::Palette(ItemStack::new(4, 1)),
+            Button::Left,
+            false,
+        );
         assert_eq!(st.cursor, None);
         click(
             &mut st,
@@ -1093,7 +1089,5 @@ mod tests {
             true,
         );
         assert_eq!(s.inventory.slots[0].map(|c| c.count), Some(64));
-        click(&mut st, &mut s, SlotRef::Trash, Button::Left, true);
-        assert!(s.inventory.slots.iter().all(Option::is_none));
     }
 }

@@ -8,7 +8,7 @@
 
 pub mod discovery;
 pub mod exporter;
-pub mod extract;
+pub(crate) mod extract;
 
 use std::collections::BTreeMap;
 use std::io::Read;
@@ -134,7 +134,7 @@ pub fn prepare(opts: &PrepareOptions) -> Result<PrepareOutcome> {
 }
 
 /// Returns the manifest if `dir` holds a complete cache for `jar_sha256`.
-pub fn validate_cache(dir: &Path, jar_sha256: &str) -> Option<PreparedManifest> {
+pub(crate) fn validate_cache(dir: &Path, jar_sha256: &str) -> Option<PreparedManifest> {
     let stamp = std::fs::read_to_string(dir.join(paths::READY_STAMP)).ok()?;
     if stamp != paths::ready_stamp_contents() {
         return None;
@@ -322,7 +322,7 @@ struct HashIndex {
 }
 
 /// SHA-256 of `jar`, memoized by (path, size, mtime) in `<root>/source-index.json`.
-pub fn cached_sha256(root: &Path, jar: &Path) -> Result<String> {
+pub(crate) fn cached_sha256(root: &Path, jar: &Path) -> Result<String> {
     let meta = std::fs::metadata(jar).with_context(|| format!("stat {}", jar.display()))?;
     let mtime = meta
         .modified()
@@ -349,7 +349,7 @@ pub fn cached_sha256(root: &Path, jar: &Path) -> Result<String> {
     Ok(sha)
 }
 
-pub fn sha256_file(p: &Path) -> Result<String> {
+pub(crate) fn sha256_file(p: &Path) -> Result<String> {
     let mut f = std::fs::File::open(p).with_context(|| format!("opening {}", p.display()))?;
     let mut h = Sha256::new();
     let mut buf = vec![0u8; 1 << 20];

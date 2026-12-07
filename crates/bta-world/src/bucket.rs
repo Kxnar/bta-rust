@@ -3,14 +3,14 @@
 use crate::ItemStack;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i16)]
-pub enum BucketContent {
+pub(crate) enum BucketContent {
     Water = 1,
     Lava = 2,
     Milk = 3,
     Acid = 4,
 }
 impl BucketContent {
-    pub fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             Self::Water => "minecraft:water",
             Self::Lava => "minecraft:lava",
@@ -25,14 +25,14 @@ impl BucketContent {
     }
 }
 impl ItemStack {
-    pub fn bucket_capacity(self) -> u8 {
+    pub(crate) fn bucket_capacity(self) -> u8 {
         match self.id {
             16562 => 1,
             16563 => 3,
             _ => 0,
         }
     }
-    pub fn bucket_contents(self) -> Option<(BucketContent, u8)> {
+    pub(crate) fn bucket_contents(self) -> Option<(BucketContent, u8)> {
         let capacity = self.bucket_capacity();
         let charges = (self.meta & 255) as u8;
         if charges == 0 || charges > capacity {

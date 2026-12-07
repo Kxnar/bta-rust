@@ -188,7 +188,7 @@ pub struct WorldStorage {
     root: PathBuf,
     dim: i32,
     pub level: LevelData,
-    pub dimension: DimensionData,
+    pub(crate) dimension: DimensionData,
 }
 impl WorldStorage {
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
@@ -409,9 +409,6 @@ impl WorldStorage {
         });
         self.io_gate.inner.cv.notify_one();
         Ok(())
-    }
-    pub fn flush_async(&self) -> io::Result<()> {
-        self.io_gate.flush()
     }
     pub(crate) fn save_region_chunks(
         &self,

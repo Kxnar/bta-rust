@@ -63,8 +63,8 @@ pub(super) struct Area {
     immediate_ticks: rustc_hash::FxHashSet<(crate::BlockPos, u16)>,
     /// Offset of the current decoration owner within the three-by-three view.
     origin: IVec3,
-    pub x_pos: i32,
-    pub z_pos: i32,
+    pub(crate) x_pos: i32,
+    pub(crate) z_pos: i32,
     // Only changes to the center (requested) chunk are committed to it.
     tile_entities: Vec<(IVec3, u16, bta_core::nbt::NbtTag)>,
     writes: Vec<(usize, usize, usize, u16, u16, u8)>,
@@ -151,7 +151,7 @@ impl Area {
         ))
     }
     #[inline]
-    pub fn block(&self, p: IVec3) -> u16 {
+    pub(crate) fn block(&self, p: IVec3) -> u16 {
         let Some((i, x, y, z)) = self.locate(p) else {
             return AIR;
         };
@@ -173,7 +173,7 @@ impl Area {
         })
     }
     #[inline]
-    pub fn put(&mut self, p: IVec3, id: u16, meta: u8) {
+    pub(crate) fn put(&mut self, p: IVec3, id: u16, meta: u8) {
         let decay = self.world_type.uses_retro_surface()
             || matches!(
                 self.world_type,
@@ -255,7 +255,7 @@ impl Area {
     }
     /// World.scheduleBlockUpdate runs a fluid position immediately only once
     /// during population. An enclosed source settles on its first update.
-    pub fn set_notify(&mut self, p: IVec3, block: u16) {
+    pub(crate) fn set_notify(&mut self, p: IVec3, block: u16) {
         if self.block(p) == block && self.meta(p) == 0 {
             return;
         }
@@ -402,14 +402,14 @@ impl Area {
     pub(super) fn place_overwrites(block: u16) -> bool {
         matches!(block, 0 | 270..=273 | 320..=324 | 630 | 633..=634 | 720..=721 | 723 | 1030..=1031 | 1062..=1063)
     }
-    pub fn world_pos(&self, p: IVec3) -> crate::BlockPos {
+    pub(crate) fn world_pos(&self, p: IVec3) -> crate::BlockPos {
         crate::BlockPos {
             x: self.x_pos.wrapping_mul(16).wrapping_add(p.x),
             y: p.y,
             z: self.z_pos.wrapping_mul(16).wrapping_add(p.z),
         }
     }
-    pub fn tile_entity(&mut self, p: IVec3, id: u16, data: bta_core::nbt::NbtTag) {
+    pub(crate) fn tile_entity(&mut self, p: IVec3, id: u16, data: bta_core::nbt::NbtTag) {
         if let Some((tile, x, y, z)) = self.locate(p)
             && tile == self.tiles.len() / 2
         {
@@ -418,10 +418,10 @@ impl Area {
             self.tile_entities.push((local, id, data));
         }
     }
-    pub fn biome(&self, x: i32, z: i32) -> i8 {
+    pub(crate) fn biome(&self, x: i32, z: i32) -> i8 {
         self.biome_at(IVec3::new(x, 0, z))
     }
-    pub fn biome_at(&self, p: IVec3) -> i8 {
+    pub(crate) fn biome_at(&self, p: IVec3) -> i8 {
         self.locate(p)
             .and_then(|(i, x, y, z)| {
                 self.tiles[i].sections[y / 16]
@@ -430,11 +430,11 @@ impl Area {
             })
             .unwrap_or(PLAINS)
     }
-    pub fn base_height(&self, x: i32, z: i32) -> i32 {
+    pub(crate) fn base_height(&self, x: i32, z: i32) -> i32 {
         self.locate(IVec3::new(x, 0, z))
             .map_or(0, |(i, x, _, z)| i32::from(self.tiles[i].height_at(x, z)))
     }
-    pub fn top_hint(&self, x: i32, z: i32, height: i32) -> i32 {
+    pub(crate) fn top_hint(&self, x: i32, z: i32, height: i32) -> i32 {
         self.base_height(x, z)
             .max(self.max_overlay_y + 1)
             .min(height)

@@ -36,7 +36,7 @@ impl Slab {
     }
 }
 /// Offsets are measured in elements. Growth preserves all live offsets.
-pub struct QuadArena {
+pub(crate) struct QuadArena {
     pub(crate) buffer: Buffer,
     slab: Slab,
     capacity: u32,
@@ -127,12 +127,12 @@ impl QuadArena {
 }
 /// Reusable frame data; only capacity changes require re-binding.
 pub(crate) struct Stream {
-    pub buf: Buffer,
+    pub(crate) buf: Buffer,
     usage: BufferUsages,
     label: &'static str,
 }
 impl Stream {
-    pub fn new(d: &Device, label: &'static str, usage: BufferUsages) -> Self {
+    pub(crate) fn new(d: &Device, label: &'static str, usage: BufferUsages) -> Self {
         let usage = usage | BufferUsages::COPY_DST;
         Self {
             buf: buffer(d, label, 256, usage),
@@ -140,14 +140,14 @@ impl Stream {
             label,
         }
     }
-    pub fn reserve(&mut self, d: &Device, size: u64) -> bool {
+    pub(crate) fn reserve(&mut self, d: &Device, size: u64) -> bool {
         if self.buf.size() >= size {
             return false;
         }
         self.buf = buffer(d, self.label, size.next_power_of_two(), self.usage);
         true
     }
-    pub fn write<T: bytemuck::Pod>(&mut self, d: &Device, q: &Queue, data: &[T]) -> bool {
+    pub(crate) fn write<T: bytemuck::Pod>(&mut self, d: &Device, q: &Queue, data: &[T]) -> bool {
         let bytes = bytemuck::cast_slice(data);
         let changed = self.reserve(d, bytes.len() as u64);
         if !bytes.is_empty() {

@@ -6,10 +6,10 @@ use bta_world::{World, physics};
 use glam::DVec3;
 
 /// BTA's `thirdPersonDistance` (4 blocks behind or in front of the eye).
-pub const BOOM_DISTANCE: f64 = 4.0;
+pub(crate) const BOOM_DISTANCE: f64 = 4.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum CameraMode {
+pub(crate) enum CameraMode {
     #[default]
     FirstPerson,
     /// Camera behind the player, looking where the player looks.
@@ -20,7 +20,7 @@ pub enum CameraMode {
 
 impl CameraMode {
     /// F5 order: first person -> behind -> front -> first person.
-    pub fn next(self) -> Self {
+    pub(crate) fn next(self) -> Self {
         match self {
             Self::FirstPerson => Self::ThirdPersonBack,
             Self::ThirdPersonBack => Self::ThirdPersonFront,
@@ -28,22 +28,14 @@ impl CameraMode {
         }
     }
 
-    pub fn is_third_person(self) -> bool {
+    pub(crate) fn is_third_person(self) -> bool {
         self != Self::FirstPerson
-    }
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::FirstPerson => "First Person",
-            Self::ThirdPersonBack => "Third Person (Back)",
-            Self::ThirdPersonFront => "Third Person (Front)",
-        }
     }
 }
 
 /// How far the boom can extend before hitting a block: like `orientCamera`, eight
 /// rays from the eye offset by +-0.1 on each axis, keeping the shortest hit.
-pub fn boom_length(world: &World, eye: DVec3, dir: DVec3, max: f64) -> f64 {
+pub(crate) fn boom_length(world: &World, eye: DVec3, dir: DVec3, max: f64) -> f64 {
     let mut best = max;
     for i in 0..8 {
         let off = DVec3::new(
@@ -59,7 +51,7 @@ pub fn boom_length(world: &World, eye: DVec3, dir: DVec3, max: f64) -> f64 {
 }
 
 /// The rendered camera for `mode`, given the first-person eye view.
-pub fn camera_view(world: &World, first_person: View, mode: CameraMode) -> View {
+pub(crate) fn camera_view(world: &World, first_person: View, mode: CameraMode) -> View {
     let look = look_vector(first_person.yaw, first_person.pitch).as_dvec3();
     match mode {
         CameraMode::FirstPerson => first_person,

@@ -153,7 +153,7 @@ pub struct World {
     pub blocks: BlockTable,
     pub generator: WorldGenerator,
     pub storage: Option<WorldStorage>,
-    pub difficulty: i32,
+    pub(crate) difficulty: i32,
 }
 fn coords(p: BlockPos) -> (usize, usize, usize) {
     (
@@ -221,9 +221,6 @@ impl World {
         } else {
             Self::from_storage(home)
         }
-    }
-    pub fn open_dimension(path: impl AsRef<Path>, dimension: i32) -> io::Result<Self> {
-        Self::from_storage(WorldStorage::open_dimension(path, dimension)?)
     }
     pub fn create_new(
         path: impl AsRef<Path>,
@@ -421,9 +418,6 @@ impl World {
     }
     pub fn has_chunk(&self, p: ChunkPos) -> bool {
         self.chunks.contains_key(&p)
-    }
-    pub fn loaded_chunk_count(&self) -> usize {
-        self.chunks.len()
     }
     pub fn contains(&self, p: BlockPos) -> bool {
         (0..256).contains(&p.y) && self.chunks.contains_key(&p.chunk())
@@ -956,7 +950,7 @@ impl World {
             biome_registry: c.biomes.clone(),
         })
     }
-    pub fn tile_entities(&self) -> impl Iterator<Item = (BlockPos, Container)> + '_ {
+    pub(crate) fn tile_entities(&self) -> impl Iterator<Item = (BlockPos, Container)> + '_ {
         self.chunks
             .values()
             .flat_map(|c| c.meta.tile_entities.iter())

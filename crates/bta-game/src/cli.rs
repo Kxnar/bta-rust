@@ -24,13 +24,13 @@ use std::{path::PathBuf, process::ExitCode, sync::Arc};
     about = "Native Rust client for Better than Adventure! 8.0.1",
     propagate_version = true
 )]
-pub struct Cli {
+pub(crate) struct Cli {
     #[command(subcommand)]
-    pub command: Command,
+    pub(crate) command: Command,
 }
 
 #[derive(Debug, Subcommand)]
-pub enum Command {
+pub(crate) enum Command {
     /// Extract and prepare BTA 8.0.1 assets into the cache.
     Prepare(PrepareArgs),
     /// Play a world (live window or headless), or replay a scripted scenario.
@@ -49,16 +49,16 @@ pub enum Command {
 }
 
 #[derive(Debug, Args)]
-pub struct PrepareArgs {
+pub(crate) struct PrepareArgs {
     /// BTA 8.0.1 client `.jar`, `.mmc.zip`, or Prism instance directory.
     #[arg(long)]
-    pub source: Option<PathBuf>,
+    pub(crate) source: Option<PathBuf>,
     /// Rebuild even if a valid cache exists.
     #[arg(long)]
-    pub force: bool,
+    pub(crate) force: bool,
     /// Cache root (default `$XDG_CACHE_HOME/bta-rust/v8.0.1`).
     #[arg(long)]
-    pub cache: Option<PathBuf>,
+    pub(crate) cache: Option<PathBuf>,
 }
 
 /// A BTA 8.0.1 world type on the command line: a short name (`flat`, `overworld`,
@@ -67,13 +67,7 @@ pub struct PrepareArgs {
 /// an alias (`alpha` = retro, `beta` = beta 1.7.3, `nether-beta`, `nether-skyblock`),
 /// or a full registry key (`overworld.winter`, `minecraft:nether.default`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct WorldTypeArg(pub WorldType);
-
-impl WorldTypeArg {
-    pub const FLAT: Self = Self(WorldType::Flat);
-    pub const OVERWORLD: Self = Self(WorldType::OverworldDefault);
-    pub const EXTENDED: Self = Self(WorldType::OverworldExtended);
-}
+pub(crate) struct WorldTypeArg(pub(crate) WorldType);
 
 impl std::str::FromStr for WorldTypeArg {
     type Err = String;
@@ -122,7 +116,7 @@ impl From<WorldTypeArg> for WorldType {
 
 /// `--weather`: `WeatherManager.overrideWeather` with BTA's overworld weathers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum WeatherArg {
+pub(crate) enum WeatherArg {
     Clear,
     Rain,
     Snow,
@@ -184,170 +178,170 @@ fn render_distance(s: &str) -> Result<u32, String> {
 }
 
 #[derive(Debug, Args)]
-pub struct PlayArgs {
+pub(crate) struct PlayArgs {
     /// Save directory, native world directory name, or level name.
     #[arg(long)]
-    pub world: Option<String>,
+    pub(crate) world: Option<String>,
     /// Seed for a generated world (or overrides a scenario's generated seed).
     #[arg(long, allow_hyphen_values = true)]
-    pub seed: Option<i64>,
+    pub(crate) seed: Option<i64>,
     /// World type for a generated world (see `WorldTypeArg`: flat, overworld, winter,
     /// nether, overworld.paradise, ...).
     #[arg(long)]
-    pub world_type: Option<WorldTypeArg>,
+    pub(crate) world_type: Option<WorldTypeArg>,
     /// Dimension to play in: 0 overworld, 1 Nether (travels through the save's link).
     #[arg(long, value_parser = dimension, allow_hyphen_values = true)]
-    pub dimension: Option<i32>,
+    pub(crate) dimension: Option<i32>,
     /// Override the weather (`WeatherManager.overrideWeather`, full strength).
     #[arg(long, value_enum)]
-    pub weather: Option<WeatherArg>,
+    pub(crate) weather: Option<WeatherArg>,
     /// Open this screen over the world in headless captures (pause, inventory,
     /// creative, options_general, options_video, options_controls, guidebook,
     /// photo_mode, create_world, stats).
     #[arg(long, value_enum)]
-    pub screen: Option<app::StartScreen>,
+    pub(crate) screen: Option<app::StartScreen>,
     /// Vertical world field of view in degrees (30..=130; the hand stays at 70).
     #[arg(long, value_parser = fov_arg)]
-    pub fov: Option<f32>,
+    pub(crate) fov: Option<f32>,
     /// Java `GameSettings.BRIGHTNESS` 0.0 (Moody) .. 0.5 (Default) .. 1.0 (Bright).
     #[arg(long, value_parser = unit_arg)]
-    pub brightness: Option<f32>,
+    pub(crate) brightness: Option<f32>,
     /// Java `GameSettings.GAMMA` 0.0..=1.0 (0.5 = 100%).
     #[arg(long, value_parser = unit_arg)]
-    pub gamma: Option<f32>,
+    pub(crate) gamma: Option<f32>,
     /// Java `GameSettings.GUI_SCALE` (0 = Auto, else capped by the window).
     #[arg(long)]
-    pub gui_scale: Option<u32>,
+    pub(crate) gui_scale: Option<u32>,
     /// Chunk render distance (4..=32); defaults to the config value.
     #[arg(long, value_parser = render_distance)]
-    pub render_distance: Option<u32>,
+    pub(crate) render_distance: Option<u32>,
     #[arg(long)]
-    pub vsync: bool,
+    pub(crate) vsync: bool,
     /// Force a software (CPU) GPU adapter.
     #[arg(long)]
-    pub software: bool,
+    pub(crate) software: bool,
     #[arg(long, default_value = "1280x720")]
-    pub resolution: Resolution,
+    pub(crate) resolution: Resolution,
     /// Render offscreen without a window.
     #[arg(long)]
-    pub headless: bool,
+    pub(crate) headless: bool,
     /// Camera override `x,y,z,yaw,pitch`.
     #[arg(long, allow_hyphen_values = true)]
-    pub camera: Option<Camera>,
+    pub(crate) camera: Option<Camera>,
     /// Override world time in ticks (e.g. 6000 = noon, 12800 = sunset/dusk).
     #[arg(long, allow_hyphen_values = true)]
-    pub time: Option<i64>,
+    pub(crate) time: Option<i64>,
     /// Write a PNG of the final frame (requires the renderer).
     #[arg(long)]
-    pub screenshot: Option<PathBuf>,
+    pub(crate) screenshot: Option<PathBuf>,
     /// Render scenario screenshot checkpoints into this directory (implies rendering).
     #[arg(long)]
-    pub screenshot_dir: Option<PathBuf>,
+    pub(crate) screenshot_dir: Option<PathBuf>,
     /// Draw the in-game HUD into headless screenshots.
     #[arg(long)]
-    pub hud: bool,
+    pub(crate) hud: bool,
     /// Draw the F3 debug overlay into headless screenshots (implies --hud).
     #[arg(long)]
-    pub f3: bool,
+    pub(crate) f3: bool,
     /// Frames (render) or ticks (simulation-only) to run before exiting.
     #[arg(long)]
-    pub frames: Option<u32>,
+    pub(crate) frames: Option<u32>,
     /// JSON scenario to replay. With --headless/--screenshot-dir its screenshot steps
     /// render on the GPU; otherwise it runs as a pure simulation.
     #[arg(long)]
-    pub scenario: Option<PathBuf>,
+    pub(crate) scenario: Option<PathBuf>,
     /// Write the scenario report as JSON.
     #[arg(long, requires = "scenario")]
-    pub report: Option<PathBuf>,
+    pub(crate) report: Option<PathBuf>,
     /// Use the built-in fallback registry even if prepared assets exist.
     #[arg(long)]
-    pub fallback_registry: bool,
+    pub(crate) fallback_registry: bool,
 }
 
 #[derive(Debug, Args)]
-pub struct LauncherArgs {
+pub(crate) struct LauncherArgs {
     /// List native and Prism worlds and exit.
     #[arg(long)]
-    pub list_worlds: bool,
+    pub(crate) list_worlds: bool,
     /// Import a Prism world (`instance/world`) into native saves.
     #[arg(long, value_name = "INSTANCE/WORLD", requires = "as_name")]
-    pub import_prism: Option<String>,
+    pub(crate) import_prism: Option<String>,
     /// Native name for --import-prism.
     #[arg(long = "as", value_name = "NAME", requires = "import_prism")]
-    pub as_name: Option<String>,
+    pub(crate) as_name: Option<String>,
     /// Prepare assets with the configured BTA source.
     #[arg(long)]
-    pub prepare: bool,
+    pub(crate) prepare: bool,
     /// With --prepare: rebuild the cache.
     #[arg(long, requires = "prepare")]
-    pub force: bool,
+    pub(crate) force: bool,
     /// Create a new native world with this directory name.
     #[arg(long, value_name = "NAME")]
-    pub create: Option<String>,
+    pub(crate) create: Option<String>,
     #[arg(long, allow_hyphen_values = true, requires = "create")]
-    pub seed: Option<i64>,
+    pub(crate) seed: Option<i64>,
     #[arg(long, requires = "create")]
-    pub world_type: Option<WorldTypeArg>,
+    pub(crate) world_type: Option<WorldTypeArg>,
     /// Delete a native world (permanent).
     #[arg(long, value_name = "NAME")]
-    pub delete: Option<String>,
+    pub(crate) delete: Option<String>,
     /// Remember a BTA source (`.jar`, `.mmc.zip`, or instance dir) in the config.
     #[arg(long, value_name = "PATH")]
-    pub set_source: Option<PathBuf>,
+    pub(crate) set_source: Option<PathBuf>,
     /// Prism Launcher data directory (default `$XDG_DATA_HOME/PrismLauncher`).
     #[arg(long, value_name = "DIR")]
-    pub prism_root: Option<PathBuf>,
+    pub(crate) prism_root: Option<PathBuf>,
     /// Print status as JSON.
     #[arg(long)]
-    pub json: bool,
+    pub(crate) json: bool,
     /// Print the status as text instead of opening the graphical launcher.
     #[arg(long)]
-    pub status: bool,
+    pub(crate) status: bool,
 }
 
 #[derive(Debug, Args)]
-pub struct BenchArgs {
+pub(crate) struct BenchArgs {
     #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
-    pub seed: i64,
+    pub(crate) seed: i64,
     #[arg(long, default_value = "overworld")]
-    pub world_type: WorldTypeArg,
+    pub(crate) world_type: WorldTypeArg,
     #[arg(long, default_value_t = 8)]
-    pub render_distance: u32,
+    pub(crate) render_distance: u32,
     /// Frames (GPU) or ticks (`--sim-only`).
     #[arg(long, default_value_t = 600)]
-    pub frames: u32,
+    pub(crate) frames: u32,
     #[arg(long, default_value = "1280x720")]
-    pub resolution: Resolution,
+    pub(crate) resolution: Resolution,
     #[arg(long)]
-    pub flythrough: bool,
+    pub(crate) flythrough: bool,
     /// Benchmark chunk generation and simulation ticks only (no GPU).
     #[arg(long)]
-    pub sim_only: bool,
+    pub(crate) sim_only: bool,
     /// Write results as JSON.
     #[arg(long)]
-    pub output: Option<PathBuf>,
+    pub(crate) output: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]
-pub struct InstallDesktopArgs {
+pub(crate) struct InstallDesktopArgs {
     /// Binary to launch (default: this executable).
     #[arg(long)]
-    pub bin: Option<PathBuf>,
+    pub(crate) bin: Option<PathBuf>,
     /// Print what would be written without changing anything.
     #[arg(long)]
-    pub dry_run: bool,
+    pub(crate) dry_run: bool,
     /// Override the applications directory.
     #[arg(long)]
-    pub applications_dir: Option<PathBuf>,
+    pub(crate) applications_dir: Option<PathBuf>,
     /// Override the directory for the `bta-rust` symlink.
     #[arg(long)]
-    pub bin_dir: Option<PathBuf>,
+    pub(crate) bin_dir: Option<PathBuf>,
     /// Skip the symlink and point the entry at the binary directly.
     #[arg(long)]
-    pub no_symlink: bool,
+    pub(crate) no_symlink: bool,
 }
 
-pub fn run(cli: Cli) -> Result<ExitCode> {
+pub(crate) fn run(cli: Cli) -> Result<ExitCode> {
     match cli.command {
         Command::Prepare(a) => prepare(a),
         Command::Play(a) => play(a),
@@ -632,7 +626,7 @@ fn launcher(a: LauncherArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-pub fn random_seed() -> i64 {
+pub(crate) fn random_seed() -> i64 {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -778,7 +772,10 @@ mod tests {
             panic!()
         };
         assert_eq!(p.seed, Some(-5));
-        assert_eq!(p.world_type, Some(WorldTypeArg::EXTENDED));
+        assert_eq!(
+            p.world_type,
+            Some(WorldTypeArg(WorldType::OverworldExtended))
+        );
         assert_eq!(p.camera.unwrap().yaw, -90.0);
         assert!(Cli::try_parse_from(["bta-rust", "play", "--render-distance", "64"]).is_err());
         assert!(

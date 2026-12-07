@@ -3,12 +3,12 @@ use std::{
     path::PathBuf,
     time::{SystemTime, UNIX_EPOCH},
 };
-pub fn prism() -> PathBuf {
+pub(crate) fn prism() -> PathBuf {
     PathBuf::from(env::var_os("HOME").unwrap()).join(".local/share/PrismLauncher")
 }
-pub struct TempDir(pub PathBuf);
+pub(crate) struct TempDir(pub(crate) PathBuf);
 impl TempDir {
-    pub fn new() -> Self {
+    pub(crate) fn new() -> Self {
         let p = env::temp_dir().join(format!(
             "bta-core-{}-{}",
             std::process::id(),

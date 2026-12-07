@@ -26,7 +26,7 @@ const BLOCK_ID_MASK: u16 = 0x3fff;
 
 /// Positional arguments mirror the Java oracle's `main`, one-to-one.
 #[derive(Debug, Clone, Subcommand)]
-pub enum ProbeCommand {
+pub(crate) enum ProbeCommand {
     /// `seed` and `samples` from a single java.util.Random.
     Rng {
         #[arg(allow_hyphen_values = true)]
@@ -82,7 +82,7 @@ pub enum ProbeCommand {
 }
 
 #[derive(Debug, Clone, clap::Args)]
-pub struct ChunkArgs {
+pub(crate) struct ChunkArgs {
     world_type: String,
     #[arg(allow_hyphen_values = true)]
     seed: i64,
@@ -100,7 +100,7 @@ enum ChunkStage {
 }
 
 /// Evaluate a probe command to the JSON value the oracle would print.
-pub fn evaluate(cmd: &ProbeCommand) -> Result<Value> {
+pub(crate) fn evaluate(cmd: &ProbeCommand) -> Result<Value> {
     match cmd {
         ProbeCommand::Rng { seed, count } => rng(*seed, *count),
         ProbeCommand::Noise { seed } => Ok(noise(*seed)),
@@ -186,13 +186,13 @@ fn replay(path: &Path, watch: &Path) -> Result<Value> {
 }
 
 /// Print the probe result as one compact JSON line, as Gson does.
-pub fn run(cmd: &ProbeCommand) -> Result<()> {
+pub(crate) fn run(cmd: &ProbeCommand) -> Result<()> {
     let value = evaluate(cmd)?;
     println!("{}", serde_json::to_string(&value)?);
     Ok(())
 }
 
-pub fn rng(seed: i64, count: i32) -> Result<Value> {
+pub(crate) fn rng(seed: i64, count: i32) -> Result<Value> {
     ensure!(count >= 0, "RNG sample count must be nonnegative");
     let mut r = JavaRandom::new(seed);
     let samples: Vec<Value> = (0..count)
@@ -229,7 +229,7 @@ fn fractal_3d(octaves: &[ImprovedPerlinNoise], x: f64, y: f64, z: f64) -> f64 {
 }
 
 /// `BiomeProviderOverworld` point queries (`getTemperatures(null, x, z, 1, 1)[0]` etc.).
-pub struct OverworldClimate {
+pub(crate) struct OverworldClimate {
     temperature: FractalNoise2D<SimplexNoise>,
     humidity: FractalNoise2D<SimplexNoise>,
     variety: FractalNoise2D<SimplexNoise>,
@@ -237,7 +237,7 @@ pub struct OverworldClimate {
 }
 
 impl OverworldClimate {
-    pub fn new(seed: i64) -> Self {
+    pub(crate) fn new(seed: i64) -> Self {
         let field = |mult: i64, n: usize, lacunarity: f64| {
             let mut f =
                 FractalNoise2D::new(SimplexNoise::gen_octaves(seed.wrapping_mul(mult), n, 0));
@@ -277,18 +277,18 @@ impl OverworldClimate {
         // Java's `if (v < 0) v = 0; if (v > 1) v = 1;` (NaN passes through either way).
         v.clamp(0.0, 1.0)
     }
-    pub fn temperature(&self, x: i32, z: i32) -> f64 {
+    pub(crate) fn temperature(&self, x: i32, z: i32) -> f64 {
         self.mix(&self.temperature, 0.0125, 0.7, 0.01, x, z)
     }
-    pub fn humidity(&self, x: i32, z: i32) -> f64 {
+    pub(crate) fn humidity(&self, x: i32, z: i32) -> f64 {
         self.mix(&self.humidity, 0.025, 0.5, 0.01, x, z)
     }
-    pub fn variety(&self, x: i32, z: i32) -> f64 {
+    pub(crate) fn variety(&self, x: i32, z: i32) -> f64 {
         self.mix(&self.variety, 0.25, 0.5, 0.0, x, z)
     }
 }
 
-pub fn noise(seed: i64) -> Value {
+pub(crate) fn noise(seed: i64) -> Value {
     let climate = OverworldClimate::new(seed);
     let perlin16 = ImprovedPerlinNoise::gen_octaves(seed, 16, 0);
     let perlin8 = ImprovedPerlinNoise::gen_octaves(seed, 8, 32);
@@ -323,7 +323,7 @@ fn column(c: &ChunkData, x: usize, z: usize, height: usize) -> Vec<u16> {
     (0..height).map(|y| masked(c, x, y, z)).collect()
 }
 
-pub fn chunk_gen(world_type: &str, seed: i64, cx: i32, cz: i32) -> Result<Value> {
+pub(crate) fn chunk_gen(world_type: &str, seed: i64, cx: i32, cz: i32) -> Result<Value> {
     chunk_report(world_type, seed, cx, cz, ChunkStage::SeedViewer)
 }
 
@@ -650,7 +650,12 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-pub fn lightmap(sky_darken: i32, ambient: f32, gamma: f32, colorized: bool) -> Result<Value> {
+pub(crate) fn lightmap(
+    sky_darken: i32,
+    ambient: f32,
+    gamma: f32,
+    colorized: bool,
+) -> Result<Value> {
     ensure!(
         (0..=15).contains(&sky_darken)
             && ambient.is_finite()
@@ -683,7 +688,7 @@ pub fn lightmap(sky_darken: i32, ambient: f32, gamma: f32, colorized: bool) -> R
     }))
 }
 
-pub fn chunk_read(path: &Path, cx: i32, cz: i32) -> Result<Value> {
+pub(crate) fn chunk_read(path: &Path, cx: i32, cz: i32) -> Result<Value> {
     // Read-only: never rewrite the caller's region file (BTA's RegionFile opens it rw).
     let mut region = RegionFile::open_readonly(path)
         .with_context(|| format!("opening region {}", path.display()))?;

@@ -5,7 +5,7 @@ impl Sim {
     pub fn tile_entities(&self) -> impl Iterator<Item = (BlockPos, Container)> + '_ {
         self.world.tile_entities()
     }
-    pub fn open_tile_entity(&mut self, p: BlockPos) -> bool {
+    pub(crate) fn open_tile_entity(&mut self, p: BlockPos) -> bool {
         self.screen = Some(match self.world.block(p) {
             WORKBENCH => Screen::Workbench(p),
             561 | 712 | 680..=683 | DISPENSER | 670..=671 => Screen::Chest(p),
@@ -209,7 +209,7 @@ impl Sim {
             None => false,
         }
     }
-    pub fn click_cart_slot(&mut self, id: u64, slot: u8, player_slot: Option<u8>) -> bool {
+    pub(crate) fn click_cart_slot(&mut self, id: u64, slot: u8, player_slot: Option<u8>) -> bool {
         let Some(mut slots) = self.cart_slots(id) else {
             return false;
         };
@@ -227,8 +227,8 @@ impl Sim {
     }
 }
 
-pub type FlagCanvas = ([u8; 384], [Option<ItemStack>; 3]);
-pub type BasketItems = std::collections::BTreeMap<(u16, i16), u32>;
+pub(crate) type FlagCanvas = ([u8; 384], [Option<ItemStack>; 3]);
+pub(crate) type BasketItems = std::collections::BTreeMap<(u16, i16), u32>;
 impl Sim {
     pub fn flag(&self, p: BlockPos) -> Option<FlagCanvas> {
         if let Container::Flag { pixels, colors, .. } = self.world.container(p)? {
@@ -255,7 +255,7 @@ impl Sim {
             )
     }
     /// `TileEntityFlag.flipped`.
-    pub fn flag_flipped(&self, p: BlockPos) -> Option<bool> {
+    pub(crate) fn flag_flipped(&self, p: BlockPos) -> Option<bool> {
         match self.world.container(p)? {
             Container::Flag { flipped, .. } => Some(flipped),
             _ => None,
@@ -279,26 +279,22 @@ impl Sim {
             _ => false,
         }
     }
-    pub fn basket(&self, p: BlockPos) -> Option<BasketItems> {
+    pub(crate) fn basket(&self, p: BlockPos) -> Option<BasketItems> {
         if let Container::Basket { items } = self.world.container(p)? {
             Some(items)
         } else {
             None
         }
     }
-    fn basket_units(&self, items: &BasketItems) -> u64 {
+    pub(crate) fn basket_units(&self, items: &BasketItems) -> u64 {
         items
             .iter()
             .map(|(&(id, _), &n)| u64::from(n) * u64::from(self.world.blocks.basket_unit_cost(id)))
             .sum()
     }
-    /// Units a basket's contents occupy (`64 / maxStack` per item, out of 1728).
-    pub fn basket_used_units(&self, items: &BasketItems) -> u64 {
-        self.basket_units(items)
-    }
     /// `BlockLogicBasket.onInteracted`: move everything into the player inventory,
     /// keeping leftovers. True if the basket had contents (even if none fit).
-    pub fn withdraw_basket(&mut self, p: BlockPos) -> bool {
+    pub(crate) fn withdraw_basket(&mut self, p: BlockPos) -> bool {
         let Some(items) = self.basket(p) else {
             return false;
         };
@@ -328,7 +324,7 @@ impl Sim {
     }
     /// `TileEntityBasket.dropContents`: split by max stack size, spawn at random
     /// offsets inside the tile and clear the basket.
-    pub fn basket_drop_contents(&mut self, p: BlockPos) -> bool {
+    pub(crate) fn basket_drop_contents(&mut self, p: BlockPos) -> bool {
         if self.world.block(p) != BASKET {
             return false;
         }
@@ -430,25 +426,6 @@ impl Sim {
             None
         }
     }
-    pub fn set_activator(
-        &mut self,
-        p: BlockPos,
-        slots: [Option<ItemStack>; 9],
-        stack_selector: u8,
-    ) -> bool {
-        let Some(Container::Activator { locked_slots, .. }) = self.world.container(p) else {
-            return false;
-        };
-        stack_selector < 9
-            && self.world.set_container(
-                p,
-                Container::Activator {
-                    slots,
-                    stack_selector,
-                    locked_slots,
-                },
-            )
-    }
     pub fn toggle_activator_lock(&mut self, p: BlockPos, slot: usize) -> bool {
         let Some(Container::Activator {
             slots,
@@ -512,14 +489,14 @@ impl Sim {
             self.sounds.push((p, "tile.activator.use"));
         }
     }
-    pub fn seat(&self, p: BlockPos) -> Option<bool> {
+    pub(crate) fn seat(&self, p: BlockPos) -> Option<bool> {
         if let Container::Seat { occupied } = self.world.container(p)? {
             Some(occupied)
         } else {
             None
         }
     }
-    pub fn set_seat(&mut self, p: BlockPos, occupied: bool) -> bool {
+    pub(crate) fn set_seat(&mut self, p: BlockPos, occupied: bool) -> bool {
         if self.seat(p).is_none() {
             return false;
         }

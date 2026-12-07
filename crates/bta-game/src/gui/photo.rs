@@ -12,26 +12,26 @@ const COL_W: f32 = 120.0;
 const COL_PITCH: f32 = 21.0;
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct PhotoState {
+pub(crate) struct PhotoState {
     /// `iRotation` goal (world yaw `45 + 45 * rotation`).
-    pub rotation: f32,
+    pub(crate) rotation: f32,
     /// Tilt slider (`int(90 * v)` degrees; `1/3` = 30 = DEFAULT).
-    pub tilt: f32,
+    pub(crate) tilt: f32,
     /// Time of Day slider (`0` = DEFAULT, else `long(24000 * v)`).
-    pub time: f32,
+    pub(crate) time: f32,
     /// Fog slider (`2^(16 v - 8)`, `0.5` = 100%).
-    pub fog: f32,
+    pub(crate) fog: f32,
     /// Season override (`0` = DEFAULT, 1..=4 spring..winter).
-    pub season: u8,
-    pub shader: u8,
-    pub intensity: f32,
-    pub show_player: bool,
+    pub(crate) season: u8,
+    pub(crate) shader: u8,
+    pub(crate) intensity: f32,
+    pub(crate) show_player: bool,
     /// `iZoom` exponent (projection uses `2^iZoom`).
-    pub zoom: f32,
+    pub(crate) zoom: f32,
     /// Pan offset in blocks (screen right, screen up).
-    pub pan: [f32; 2],
+    pub(crate) pan: [f32; 2],
     /// The first free click hides the "Click and drag" hint.
-    pub hint_hidden: bool,
+    pub(crate) hint_hidden: bool,
     drag: Option<([f32; 2], bool)>,
 }
 
@@ -55,7 +55,7 @@ impl Default for PhotoState {
 }
 
 /// `PhotoModeRenderer` shader order (`/shaders/photo/<id>/`, index 0 = none).
-pub const SHADERS: [&str; 11] = [
+pub(crate) const SHADERS: [&str; 11] = [
     "NONE",
     "BLUR",
     "SILHOUETTE",
@@ -71,24 +71,24 @@ pub const SHADERS: [&str; 11] = [
 
 impl PhotoState {
     /// World yaw in degrees (`45 + 45 * iRotation`).
-    pub fn yaw(&self) -> f32 {
+    pub(crate) fn yaw(&self) -> f32 {
         45.0 + 45.0 * self.rotation
     }
 
     /// Camera pitch in degrees (`int(90 * tilt)`).
-    pub fn pitch(&self) -> f32 {
+    pub(crate) fn pitch(&self) -> f32 {
         (90.0 * self.tilt.clamp(0.0, 1.0)).floor()
     }
 
     /// `2^(16 * fog - 8)`.
-    pub fn fog_multiplier(&self) -> f32 {
+    pub(crate) fn fog_multiplier(&self) -> f32 {
         2f32.powf(16.0 * self.fog.clamp(0.0, 1.0) - 8.0)
     }
 
     /// The orthographic projection for a framebuffer `viewport_h` physical pixels
     /// tall: `ortho(0, W / d, 0, H / d)` with `d = 2^zoom`, i.e. a half height of
     /// `H / (2 d)` blocks (180 at 720 px and the default zoom 1).
-    pub fn ortho(&self, viewport_h: f32) -> OrthoCamera {
+    pub(crate) fn ortho(&self, viewport_h: f32) -> OrthoCamera {
         OrthoCamera {
             half_height: viewport_h / (2.0 * 2f32.powf(self.zoom)),
             fog_multiplier: self.fog_multiplier(),
@@ -96,17 +96,17 @@ impl PhotoState {
     }
 
     /// `Center Camera` is disabled while the pan is already zero.
-    pub fn center_enabled(&self) -> bool {
+    pub(crate) fn center_enabled(&self) -> bool {
         self.pan != [0.0, 0.0]
     }
 
     /// `Intensity` is disabled for shader 0 (`NONE`).
-    pub fn intensity_enabled(&self) -> bool {
+    pub(crate) fn intensity_enabled(&self) -> bool {
         self.shader != 0
     }
 
     /// The `Shader` button: advance modulo 11, Ctrl+click resets to `NONE`.
-    pub fn cycle_shader(&mut self, ctrl: bool) {
+    pub(crate) fn cycle_shader(&mut self, ctrl: bool) {
         self.shader = if ctrl {
             0
         } else {
@@ -114,19 +114,19 @@ impl PhotoState {
         };
     }
 
-    pub fn shader_name(&self) -> &'static str {
+    pub(crate) fn shader_name(&self) -> &'static str {
         SHADERS[usize::from(self.shader) % SHADERS.len()]
     }
 
     /// A wheel read: `±0.25` to the zoom exponent by sign.
-    pub fn wheel(&mut self, scroll: f32) {
+    pub(crate) fn wheel(&mut self, scroll: f32) {
         if scroll != 0.0 {
             self.zoom = (self.zoom + 0.25 * scroll.signum()).clamp(-4.0, 6.0);
         }
     }
 
     /// World time override (`None` = DEFAULT).
-    pub fn time_override(&self) -> Option<i64> {
+    pub(crate) fn time_override(&self) -> Option<i64> {
         (self.time > 0.0).then_some((24000.0 * self.time) as i64)
     }
 }
@@ -134,12 +134,12 @@ impl PhotoState {
 const SEASONS: [&str; 5] = ["DEFAULT", "SPRING", "SUMMER", "FALL", "WINTER"];
 
 impl GuiState {
-    pub fn open_photo_mode(&mut self) {
+    pub(crate) fn open_photo_mode(&mut self) {
         self.photo = PhotoState::default();
         self.stack = vec![Screen::PhotoMode];
     }
 
-    pub fn photo_active(&self) -> bool {
+    pub(crate) fn photo_active(&self) -> bool {
         self.top() == Some(&Screen::PhotoMode)
     }
 

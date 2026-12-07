@@ -15,9 +15,9 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 
-pub const SHARED_CLIENT_JAR_REL: &str =
+pub(crate) const SHARED_CLIENT_JAR_REL: &str =
     "libraries/net/betterthanadventure/bta-client/v8.0.1/bta-client-v8.0.1-client.jar";
-pub const MMC_ZIP_NAME: &str = "bta.v8.0.1.mmc.zip";
+pub(crate) const MMC_ZIP_NAME: &str = "bta.v8.0.1.mmc.zip";
 const MMC_NESTED_JAR: &str = "jarmods/bta.jar";
 /// Class that is only present in a fat client JAR (bundled libraries).
 const FAT_JAR_MARKER: &str = "com/google/gson/Gson.class";
@@ -36,32 +36,30 @@ pub struct JarSource {
     /// The JAR, or for [`JarSourceKind::MmcZip`] the `.mmc.zip` until [`JarSource::materialize`].
     pub path: PathBuf,
     /// Instance directory, if the source came from a Prism/MMC instance.
-    pub instance_dir: Option<PathBuf>,
+    pub(crate) instance_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
-pub struct ResourceDir {
-    pub instance: String,
-    pub path: PathBuf,
+pub(crate) struct ResourceDir {
+    pub(crate) path: PathBuf,
     /// `true` for `packResources/`, `false` for `resources/`.
-    pub is_pack_resources: bool,
+    pub(crate) is_pack_resources: bool,
     /// OGG files under `minecraft/sounds/` (0 for packResources).
-    pub sound_files: usize,
+    pub(crate) sound_files: usize,
 }
 
 #[derive(Debug, Clone)]
 pub struct PrismWorld {
-    pub instance: String,
-    pub name: String,
-    pub path: PathBuf,
+    pub(crate) name: String,
+    pub(crate) path: PathBuf,
 }
 
 #[derive(Debug, Clone, Default)]
 pub struct Discovery {
     /// All JAR candidates in priority order; the first is the chosen one.
     pub candidates: Vec<JarSource>,
-    pub resource_dirs: Vec<ResourceDir>,
-    pub worlds: Vec<PrismWorld>,
+    pub(crate) resource_dirs: Vec<ResourceDir>,
+    pub(crate) worlds: Vec<PrismWorld>,
 }
 
 impl Discovery {
@@ -70,7 +68,7 @@ impl Discovery {
     }
 
     /// Resource dir with the most sound files (preferring the chosen JAR's instance on ties).
-    pub fn best_sound_resources(&self) -> Option<&ResourceDir> {
+    pub(crate) fn best_sound_resources(&self) -> Option<&ResourceDir> {
         let preferred = self.jar().and_then(|j| j.instance_dir.as_ref());
         self.resource_dirs
             .iter()
@@ -109,7 +107,7 @@ pub fn default_prism_root() -> Option<PathBuf> {
 }
 
 /// File names that may hold launcher credentials or account tokens. Never read.
-pub fn is_sensitive_path(p: &Path) -> bool {
+pub(crate) fn is_sensitive_path(p: &Path) -> bool {
     let name = p
         .file_name()
         .map(|n| n.to_string_lossy().to_ascii_lowercase())
@@ -124,7 +122,7 @@ pub fn is_sensitive_path(p: &Path) -> bool {
 }
 
 /// Read a small file, refusing anything that looks like a credential store.
-pub fn read_non_sensitive(p: &Path) -> Result<Vec<u8>> {
+pub(crate) fn read_non_sensitive(p: &Path) -> Result<Vec<u8>> {
     if is_sensitive_path(p) {
         bail!(
             "refusing to read potentially sensitive file {}",
@@ -157,10 +155,6 @@ pub fn discover(cfg: &DiscoveryConfig) -> Result<Discovery> {
                     instance_dir: Some(inst.clone()),
                 });
             }
-            let iname = inst
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
             for mc in ["minecraft", ".minecraft"] {
                 let game = inst.join(mc);
                 for (sub, pack) in [("resources", false), ("packResources", true)] {
@@ -172,14 +166,13 @@ pub fn discover(cfg: &DiscoveryConfig) -> Result<Discovery> {
                             count_ogg(&p.join("minecraft/sounds"))
                         };
                         d.resource_dirs.push(ResourceDir {
-                            instance: iname.clone(),
                             path: p,
                             is_pack_resources: pack,
                             sound_files,
                         });
                     }
                 }
-                d.worlds.extend(list_worlds(&iname, &game.join("saves")));
+                d.worlds.extend(list_worlds(&game.join("saves")));
             }
         }
     }
@@ -249,7 +242,7 @@ fn list_instances(root: &Path) -> Vec<PathBuf> {
     v
 }
 
-fn list_worlds(instance: &str, saves: &Path) -> Vec<PrismWorld> {
+fn list_worlds(saves: &Path) -> Vec<PrismWorld> {
     let mut v: Vec<PrismWorld> = std::fs::read_dir(saves)
         .into_iter()
         .flatten()
@@ -257,7 +250,6 @@ fn list_worlds(instance: &str, saves: &Path) -> Vec<PrismWorld> {
         .map(|e| e.path())
         .filter(|p| p.join("level.dat").is_file())
         .map(|p| PrismWorld {
-            instance: instance.to_string(),
             name: p
                 .file_name()
                 .map(|n| n.to_string_lossy().into_owned())
@@ -288,7 +280,7 @@ fn count_ogg(dir: &Path) -> usize {
 impl JarSource {
     /// Ensure a JAR exists on disk. For `.mmc.zip`, extract the nested `jarmods/bta.jar`
     /// into `<cache_root>/sources/` (keyed by CRC32 + size, so it is extracted once).
-    pub fn materialize(&self, cache_root: &Path) -> Result<PathBuf> {
+    pub(crate) fn materialize(&self, cache_root: &Path) -> Result<PathBuf> {
         if self.kind != JarSourceKind::MmcZip {
             return Ok(self.path.clone());
         }
@@ -316,7 +308,7 @@ impl JarSource {
     /// Extra classpath JARs needed by the exporter. A fat client JAR needs none; a bare
     /// jarmod is combined with the libraries listed in the instance/zip `patches/*.json`,
     /// resolved under the Prism `libraries/` directory.
-    pub fn exporter_classpath(
+    pub(crate) fn exporter_classpath(
         &self,
         jar: &Path,
         prism_root: Option<&Path>,
@@ -386,7 +378,7 @@ impl JarSource {
 }
 
 /// `group:artifact:version[:classifier]` -> `<root>/libraries/group/path/artifact/version/artifact-version[-classifier].jar`.
-pub fn maven_path(prism_root: &Path, coord: &str) -> Option<PathBuf> {
+pub(crate) fn maven_path(prism_root: &Path, coord: &str) -> Option<PathBuf> {
     let parts: Vec<&str> = coord.split(':').collect();
     if parts.len() < 3
         || parts
@@ -410,7 +402,7 @@ pub fn maven_path(prism_root: &Path, coord: &str) -> Option<PathBuf> {
     )
 }
 
-pub fn jar_has_entry(jar: &Path, name: &str) -> Result<bool> {
+pub(crate) fn jar_has_entry(jar: &Path, name: &str) -> Result<bool> {
     let f = std::fs::File::open(jar).with_context(|| format!("opening {}", jar.display()))?;
     let zip =
         zip::ZipArchive::new(f).with_context(|| format!("{} is not a valid JAR", jar.display()))?;

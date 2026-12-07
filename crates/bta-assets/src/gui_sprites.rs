@@ -12,7 +12,7 @@ use crate::font::page_file_name;
 use crate::json_util::parse_lenient;
 
 /// Number of `FontDefault` pages (`font_00.png`..`font_0B.png`).
-pub const FONT_PAGE_COUNT: usize = 12;
+pub(crate) const FONT_PAGE_COUNT: usize = 12;
 
 /// `(field, path relative to textures/)` for every eagerly loaded sprite.
 pub const SPRITE_PATHS: &[(&str, &str)] = &[
@@ -72,26 +72,26 @@ pub enum SpriteScaling {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GuiSprites {
     pub mclogo: RgbaImage,
-    pub background_dirt: RgbaImage,
+    pub(crate) background_dirt: RgbaImage,
     pub button: RgbaImage,
-    pub button_highlighted: RgbaImage,
-    pub button_disabled: RgbaImage,
+    pub(crate) button_highlighted: RgbaImage,
+    pub(crate) button_disabled: RgbaImage,
     pub hotbar: RgbaImage,
-    pub hotbar_selection: RgbaImage,
-    pub hotbar_selector: RgbaImage,
+    pub(crate) hotbar_selection: RgbaImage,
+    pub(crate) hotbar_selector: RgbaImage,
     pub crosshair: RgbaImage,
-    pub heart_container: RgbaImage,
+    pub(crate) heart_container: RgbaImage,
     pub heart_full: RgbaImage,
-    pub heart_half: RgbaImage,
-    pub armor_empty: RgbaImage,
-    pub armor_half: RgbaImage,
-    pub armor_full: RgbaImage,
-    pub air_full: RgbaImage,
-    pub air_pop: RgbaImage,
+    pub(crate) heart_half: RgbaImage,
+    pub(crate) armor_empty: RgbaImage,
+    pub(crate) armor_half: RgbaImage,
+    pub(crate) armor_full: RgbaImage,
+    pub(crate) air_full: RgbaImage,
+    pub(crate) air_pop: RgbaImage,
     pub container_inventory: RgbaImage,
-    pub container_crafting: RgbaImage,
-    pub container_furnace: RgbaImage,
-    pub tooltip_inner: RgbaImage,
+    pub(crate) container_crafting: RgbaImage,
+    pub(crate) container_furnace: RgbaImage,
+    pub(crate) tooltip_inner: RgbaImage,
     pub tooltip_border: RgbaImage,
     pub sun: RgbaImage,
     pub moon: RgbaImage,
@@ -100,7 +100,7 @@ pub struct GuiSprites {
     pub font_pages: Vec<RgbaImage>,
     /// `.mcmeta` GUI scaling for the button and tooltip sprites, keyed by field name.
     #[serde(skip)]
-    pub scaling: Vec<(&'static str, SpriteScaling)>,
+    pub(crate) scaling: Vec<(&'static str, SpriteScaling)>,
     /// Title-screen backgrounds listed in `bg/backgrounds.json` that exist on disk,
     /// in index order. Decode one with [`GuiSprites::load_title_background`].
     #[serde(skip)]
@@ -109,7 +109,7 @@ pub struct GuiSprites {
     pub missing: Vec<String>,
     /// Root for on-demand GUI sheets, widgets and HUD sprites.
     #[serde(skip)]
-    pub gui_dir: PathBuf,
+    pub(crate) gui_dir: PathBuf,
 }
 
 /// Field-name dispatch shared by [`GuiSprites::get`] and [`GuiSprites::slot_mut`].
@@ -235,7 +235,7 @@ impl GuiSprites {
     }
 
     /// Mutable access to a sprite by its field name.
-    pub fn slot_mut(&mut self, key: &str) -> Option<&mut RgbaImage> {
+    pub(crate) fn slot_mut(&mut self, key: &str) -> Option<&mut RgbaImage> {
         sprite_fields!(self, key, &mut)
     }
 
@@ -271,7 +271,7 @@ struct BackgroundIndex {
 }
 
 /// Paths of the title backgrounds listed in `<bg_dir>/backgrounds.json` that exist.
-pub fn title_background_paths(bg_dir: &Path) -> Result<Vec<PathBuf>> {
+pub(crate) fn title_background_paths(bg_dir: &Path) -> Result<Vec<PathBuf>> {
     let index = bg_dir.join("backgrounds.json");
     let bytes = std::fs::read(&index).with_context(|| format!("reading {}", index.display()))?;
     let idx: BackgroundIndex =

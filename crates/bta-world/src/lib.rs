@@ -10,26 +10,26 @@
 
 pub mod art;
 pub mod atmosphere;
-pub mod block_props;
-pub mod bucket;
+pub(crate) mod block_props;
+pub(crate) mod bucket;
 pub mod containers;
 pub mod entities;
 pub mod explosion;
 pub mod ids;
-pub mod input;
+pub(crate) mod input;
 pub mod inventory;
 pub mod lighting;
 pub mod machines;
 mod math;
-pub mod pathfinding;
+pub(crate) mod pathfinding;
 pub mod physics;
-pub mod player;
+pub(crate) mod player;
 pub mod portal;
 pub mod redstone;
 mod save_state;
 pub mod seasons;
 pub mod sim;
-pub mod storage;
+pub(crate) mod storage;
 pub mod world;
 pub mod worldgen;
 
@@ -41,7 +41,6 @@ pub use bta_core::{
 };
 pub use input::{InputCommand, InputFrame};
 pub use inventory::{Inventory, ItemStack};
-pub use lighting::lightmap_for_world;
 pub use player::{HeldObject, Player};
 pub use seasons::SeasonState;
 pub use sim::{PlacementMode, Sim, SimEvent};

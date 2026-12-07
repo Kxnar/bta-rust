@@ -18,13 +18,13 @@ pub struct SoundEntry {
     pub volume: f32,
     pub pitch: f32,
     pub weight: u32,
-    pub stream: bool,
-    pub attenuation_distance: Option<f32>,
+    pub(crate) stream: bool,
+    pub(crate) attenuation_distance: Option<f32>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SoundEvent {
-    pub subtitle: Option<String>,
+    pub(crate) subtitle: Option<String>,
     pub sounds: Vec<SoundEntry>,
 }
 

@@ -20,7 +20,7 @@ import subprocess
 import sys
 import tempfile
 
-from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageStat
+from PIL import Image, ImageChops, ImageDraw, ImageStat
 
 ROOT = Path(__file__).resolve().parents[2]
 ORACLE_SRC = ROOT / "tools/parity/java/BtaVisualOracle.java"
@@ -474,7 +474,7 @@ def write_html_report(report: dict, out_path: Path):
     out_path.write_text(doc, encoding="utf-8")
 
 
-def run_rust_shot(rust_bin: Path, shot: dict, saves_dir: Path, width: int, height: int, rd: int, out_png: Path) -> str:
+def run_rust_shot(rust_bin: Path, shot: dict, saves_dir: Path, width: int, height: int, rd: int, out_png: Path) -> None:
     cmd = [
         str(rust_bin), "play",
         "--headless",
@@ -511,7 +511,6 @@ def run_rust_shot(rust_bin: Path, shot: dict, saves_dir: Path, width: int, heigh
         proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=180)
     if proc.returncode != 0:
         raise RuntimeError(f"Rust shot {shot['name']} failed ({proc.returncode}):\n{shlex.join(cmd)}\n{proc.stderr}\n{proc.stdout}")
-    return proc.stdout
 
 
 def main() -> int:

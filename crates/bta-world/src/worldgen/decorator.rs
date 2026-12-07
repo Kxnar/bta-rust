@@ -157,19 +157,6 @@ fn vein(c: &mut Area, r: &mut JavaRandom, start: glam::DVec3, size: i32, ore: u1
         }
     }
 }
-pub fn populate(c: &mut ChunkData, seed: i64, height: usize) {
-    let ty = if height <= 128 {
-        crate::WorldType::OverworldDefault
-    } else {
-        crate::WorldType::OverworldExtended
-    };
-    populate_region(
-        &crate::WorldGenerator::new(seed, ty),
-        c,
-        height.clamp(16, 256),
-        &[],
-    );
-}
 pub(super) fn populate_region(
     g: &crate::WorldGenerator,
     c: &mut ChunkData,

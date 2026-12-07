@@ -7,12 +7,12 @@
 pub const ARTIST: &str = "Kristoffer Zetterstrand";
 
 /// `minecraft:item/painting`.
-pub const PAINTING_ITEM: u16 = 16449;
+pub(crate) const PAINTING_ITEM: u16 = 16449;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ArtType {
     /// `Motive` key (e.g. `SkullAndRoses`).
-    pub key: &'static str,
+    pub(crate) key: &'static str,
     /// English display title.
     pub title: &'static str,
     /// Texture suffix: `minecraft:art/<suffix>` (`textures/art/<suffix>.png`).
@@ -110,7 +110,7 @@ pub fn by_key(key: &str) -> &'static ArtType {
 }
 
 /// Index of a `Motive` key or texture suffix in [`ART`].
-pub fn index_of(key: &str) -> Option<usize> {
+pub(crate) fn index_of(key: &str) -> Option<usize> {
     let k = key.rsplit(':').next().unwrap_or(key);
     ART.iter()
         .position(|a| a.key.eq_ignore_ascii_case(k) || a.suffix == k)

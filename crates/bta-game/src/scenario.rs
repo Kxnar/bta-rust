@@ -36,18 +36,18 @@ use std::{
 };
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Scenario {
-    pub name: String,
-    pub world: ScenarioWorld,
+pub(crate) struct Scenario {
+    pub(crate) name: String,
+    pub(crate) world: ScenarioWorld,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub initial_player: Option<InitialPlayer>,
+    pub(crate) initial_player: Option<InitialPlayer>,
     #[serde(default)]
-    pub steps: Vec<ScenarioStep>,
+    pub(crate) steps: Vec<ScenarioStep>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
-pub enum ScenarioWorld {
+pub(crate) enum ScenarioWorld {
     Flat {
         seed: i64,
     },
@@ -68,7 +68,7 @@ pub enum ScenarioWorld {
 }
 
 impl ScenarioWorld {
-    pub fn generated(kind: WorldType, seed: i64) -> Self {
+    pub(crate) fn generated(kind: WorldType, seed: i64) -> Self {
         match kind {
             WorldType::Flat => Self::Flat { seed },
             WorldType::OverworldDefault => Self::Overworld { seed },
@@ -91,21 +91,21 @@ impl ScenarioWorld {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct InitialPlayer {
-    pub pos: [f64; 3],
+pub(crate) struct InitialPlayer {
+    pub(crate) pos: [f64; 3],
     #[serde(default)]
-    pub yaw: f32,
+    pub(crate) yaw: f32,
     #[serde(default)]
-    pub pitch: f32,
+    pub(crate) pitch: f32,
     #[serde(default)]
-    pub creative: bool,
+    pub(crate) creative: bool,
     #[serde(default)]
-    pub flying: bool,
+    pub(crate) flying: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ScenarioStep {
+pub(crate) enum ScenarioStep {
     /// Run `count` ticks with `input`. Commands inside `input` apply on the first tick only.
     Tick {
         count: u32,
@@ -128,7 +128,7 @@ pub enum ScenarioStep {
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum ScenarioAssertion {
+pub(crate) enum ScenarioAssertion {
     PlayerNear {
         pos: [f64; 3],
         tolerance: f64,
@@ -154,12 +154,12 @@ pub enum ScenarioAssertion {
 }
 
 impl Scenario {
-    pub fn from_json(text: &str) -> Result<Self> {
+    pub(crate) fn from_json(text: &str) -> Result<Self> {
         Ok(serde_json::from_str(text)?)
     }
 
     /// Load a scenario file. A relative `copy_save` path resolves against the file's directory.
-    pub fn load(path: &Path) -> Result<Self> {
+    pub(crate) fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("reading scenario {}", path.display()))?;
         let mut s = Self::from_json(&text)
@@ -176,34 +176,33 @@ impl Scenario {
 
 /// What a screenshot hook receives. A renderer may load chunks around the player
 /// through `sim` and reports back where it wrote the image and how long it took.
-pub struct ScreenshotRequest<'a> {
-    pub name: &'a str,
-    pub path: &'a str,
-    pub step: usize,
-    pub sim: &'a mut Sim,
+pub(crate) struct ScreenshotRequest<'a> {
+    pub(crate) name: &'a str,
+    pub(crate) path: &'a str,
+    pub(crate) sim: &'a mut Sim,
     /// Set by the hook: GPU frame time of the captured frame.
-    pub frame_ms: Option<f64>,
+    pub(crate) frame_ms: Option<f64>,
     /// Set by the hook: the file actually written (defaults to `path`).
-    pub output: Option<String>,
+    pub(crate) output: Option<String>,
 }
 
 /// Screenshot hook. Return `Ok(true)` when an image was written, `Ok(false)` when
 /// no renderer is attached (the runner then records only a checkpoint).
-pub type ScreenshotHook<'a> = dyn FnMut(&mut ScreenshotRequest<'_>) -> Result<bool> + 'a;
+pub(crate) type ScreenshotHook<'a> = dyn FnMut(&mut ScreenshotRequest<'_>) -> Result<bool> + 'a;
 
 /// A hook for sim-only runs.
-pub fn no_renderer(_: &mut ScreenshotRequest<'_>) -> Result<bool> {
+pub(crate) fn no_renderer(_: &mut ScreenshotRequest<'_>) -> Result<bool> {
     Ok(false)
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct Checkpoint {
-    pub tick: u64,
-    pub player_pos: [f64; 3],
-    pub yaw: f32,
-    pub pitch: f32,
-    pub loaded_chunks: usize,
-    pub world_time: i64,
+pub(crate) struct Checkpoint {
+    pub(crate) tick: u64,
+    pub(crate) player_pos: [f64; 3],
+    pub(crate) yaw: f32,
+    pub(crate) pitch: f32,
+    pub(crate) loaded_chunks: usize,
+    pub(crate) world_time: i64,
 }
 
 impl Checkpoint {
@@ -220,65 +219,54 @@ impl Checkpoint {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct AssertionResult {
-    pub passed: bool,
-    pub message: String,
+pub(crate) struct AssertionResult {
+    pub(crate) passed: bool,
+    pub(crate) message: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct StepReport {
-    pub index: usize,
-    pub kind: &'static str,
-    pub ticks: u32,
-    pub elapsed_ms: f64,
+pub(crate) struct StepReport {
+    pub(crate) index: usize,
+    pub(crate) kind: &'static str,
+    pub(crate) ticks: u32,
+    pub(crate) elapsed_ms: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tick_ms_mean: Option<f64>,
+    pub(crate) tick_ms_mean: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub tick_ms_max: Option<f64>,
+    pub(crate) tick_ms_max: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub assertion: Option<AssertionResult>,
+    pub(crate) assertion: Option<AssertionResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub checkpoint: Option<Checkpoint>,
+    pub(crate) checkpoint: Option<Checkpoint>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub screenshot: Option<String>,
+    pub(crate) screenshot: Option<String>,
     /// GPU frame time of a rendered checkpoint.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub frame_ms: Option<f64>,
+    pub(crate) frame_ms: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct ScenarioReport {
-    pub name: String,
-    pub world: String,
-    pub registry: &'static str,
-    pub total_ticks: u64,
-    pub simulated_seconds: f64,
-    pub elapsed_ms: f64,
-    pub assertions_passed: usize,
-    pub assertions_failed: usize,
-    pub reopen_count: usize,
-    pub passed: bool,
-    pub steps: Vec<StepReport>,
-    pub final_state: Checkpoint,
-}
-
-impl ScenarioReport {
-    pub fn failures(&self) -> impl Iterator<Item = (usize, &str)> {
-        self.steps.iter().filter_map(|s| {
-            s.assertion
-                .as_ref()
-                .filter(|a| !a.passed)
-                .map(|a| (s.index, a.message.as_str()))
-        })
-    }
+pub(crate) struct ScenarioReport {
+    pub(crate) name: String,
+    pub(crate) world: String,
+    pub(crate) registry: &'static str,
+    pub(crate) total_ticks: u64,
+    pub(crate) simulated_seconds: f64,
+    pub(crate) elapsed_ms: f64,
+    pub(crate) assertions_passed: usize,
+    pub(crate) assertions_failed: usize,
+    pub(crate) reopen_count: usize,
+    pub(crate) passed: bool,
+    pub(crate) steps: Vec<StepReport>,
+    pub(crate) final_state: Checkpoint,
 }
 
 /// A uniquely named directory under the system temp dir, removed on drop.
 #[derive(Debug)]
-pub struct TempDir(PathBuf);
+pub(crate) struct TempDir(PathBuf);
 
 impl TempDir {
-    pub fn new(label: &str) -> Result<Self> {
+    pub(crate) fn new(label: &str) -> Result<Self> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -292,7 +280,7 @@ impl TempDir {
         std::fs::create_dir_all(&path).with_context(|| format!("creating {}", path.display()))?;
         Ok(Self(path))
     }
-    pub fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -423,7 +411,7 @@ fn step_kind(step: &ScenarioStep) -> &'static str {
 /// Run a scenario to completion. Assertion failures are reported, not raised; I/O and
 /// world errors abort with `Err`. `assets` supplies the BTA registry (blocks, items,
 /// recipes); without it the world crate's built-in fallback registry is used.
-pub fn run_scenario(
+pub(crate) fn run_scenario(
     scenario: &Scenario,
     assets: Option<&PreparedAssets>,
     on_screenshot: &mut ScreenshotHook<'_>,
@@ -533,7 +521,6 @@ pub fn run_scenario(
                 let mut req = ScreenshotRequest {
                     name,
                     path,
-                    step: index,
                     sim: &mut sim,
                     frame_ms: None,
                     output: None,
@@ -601,7 +588,7 @@ pub fn run_scenario(
 }
 
 /// Human-readable one-line-per-step summary.
-pub fn format_report(r: &ScenarioReport) -> String {
+pub(crate) fn format_report(r: &ScenarioReport) -> String {
     use std::fmt::Write;
     let mut s = String::new();
     let _ = writeln!(
@@ -658,7 +645,7 @@ pub fn format_report(r: &ScenarioReport) -> String {
 }
 
 /// Validate that a parsed scenario is runnable before spending time on world creation.
-pub fn validate(s: &Scenario) -> Result<()> {
+pub(crate) fn validate(s: &Scenario) -> Result<()> {
     ensure!(!s.name.trim().is_empty(), "scenario name must not be empty");
     for (i, step) in s.steps.iter().enumerate() {
         if let ScenarioStep::Assert(ScenarioAssertion::PlayerNear { tolerance, .. }) = step
@@ -690,8 +677,10 @@ mod tests {
         })
         .unwrap();
         println!("{}", format_report(&report));
-        for (step, message) in report.failures() {
-            println!("FAILED step {step}: {message}");
+        for s in &report.steps {
+            if let Some(a) = s.assertion.as_ref().filter(|a| !a.passed) {
+                println!("FAILED step {}: {}", s.index, a.message);
+            }
         }
         let expected_shots = scenario
             .steps

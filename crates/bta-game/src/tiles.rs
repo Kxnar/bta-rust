@@ -6,9 +6,6 @@
 //! [`machine`] reads a blast furnace / trommel / dispenser as a GUI-friendly [`Machine`],
 //! [`set_machine_slot`] writes a slot back, [`sign`]/[`set_sign`] go through
 //! `Sim::set_sign_lines`, and [`render`] builds `RenderExtraState::tile_entities`.
-//!
-//! Older builds kept these machines in a client-side `client_tiles.json`;
-//! [`migrate_legacy`] imports such a file into the world once.
 
 use bta_render::{TileEntityKind, TileEntityRender};
 use bta_world::{
@@ -16,31 +13,29 @@ use bta_world::{
     containers::Container,
     machines::{BlastFurnace, Trommel},
 };
-use serde::{Deserialize, Serialize};
-use std::path::Path;
 
-pub const DISPENSER: u16 = 560;
-pub const BLAST_FURNACE_IDLE: u16 = 662;
-pub const BLAST_FURNACE_ACTIVE: u16 = 663;
-pub const TROMMEL_IDLE: u16 = 670;
-pub const TROMMEL_ACTIVE: u16 = 671;
-pub const SIGN_POST: u16 = 710;
-pub const SIGN_WALL: u16 = 711;
-pub const SIGN_POST_PAINTED: u16 = 713;
-pub const SIGN_WALL_PAINTED: u16 = 714;
+pub(crate) const DISPENSER: u16 = 560;
+pub(crate) const BLAST_FURNACE_IDLE: u16 = 662;
+pub(crate) const BLAST_FURNACE_ACTIVE: u16 = 663;
+pub(crate) const TROMMEL_IDLE: u16 = 670;
+pub(crate) const TROMMEL_ACTIVE: u16 = 671;
+pub(crate) const SIGN_POST: u16 = 710;
+pub(crate) const SIGN_WALL: u16 = 711;
+pub(crate) const SIGN_POST_PAINTED: u16 = 713;
+pub(crate) const SIGN_WALL_PAINTED: u16 = 714;
 
-pub const CHEST_IDS: std::ops::RangeInclusive<u16> = 680..=683;
-pub const MOB_SPAWNER: u16 = bta_world::ids::MOB_SPAWNER;
+pub(crate) const CHEST_IDS: std::ops::RangeInclusive<u16> = 680..=683;
+pub(crate) const MOB_SPAWNER: u16 = bta_world::ids::MOB_SPAWNER;
 
 /// `TileEntityBlastFurnace` cooks twice as fast as a furnace (`bta_world::machines`).
-pub const BLAST_COOK_TICKS: u16 = 100;
+pub(crate) const BLAST_COOK_TICKS: u16 = 100;
 /// `TileEntityTrommel` sieve time per item (`bta_world::machines::Trommel`).
-pub const TROMMEL_SIEVE_TICKS: u16 = 50;
+pub(crate) const TROMMEL_SIEVE_TICKS: u16 = 50;
 /// Characters per sign line.
-pub const SIGN_LINE_LIMIT: usize = 15;
+pub(crate) const SIGN_LINE_LIMIT: usize = 15;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum MachineKind {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum MachineKind {
     /// Slots: 0..2 inputs, 2 fuel, 3 output.
     BlastFurnace,
     /// Slots: 0..4 inputs, 4 fuel. Outputs are thrown out as item entities.
@@ -50,7 +45,7 @@ pub enum MachineKind {
 }
 
 impl MachineKind {
-    pub fn of_block(id: u16) -> Option<Self> {
+    pub(crate) fn of_block(id: u16) -> Option<Self> {
         match id {
             BLAST_FURNACE_IDLE | BLAST_FURNACE_ACTIVE => Some(Self::BlastFurnace),
             TROMMEL_IDLE | TROMMEL_ACTIVE => Some(Self::Trommel),
@@ -59,7 +54,7 @@ impl MachineKind {
         }
     }
 
-    pub fn slots(self) -> usize {
+    pub(crate) fn slots(self) -> usize {
         match self {
             Self::BlastFurnace => 4,
             Self::Trommel => 5,
@@ -67,7 +62,7 @@ impl MachineKind {
         }
     }
 
-    pub fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             Self::BlastFurnace => "Blast Furnace",
             Self::Trommel => "Trommel",
@@ -76,80 +71,22 @@ impl MachineKind {
     }
 
     /// Slots the player may put items into (outputs are take-only).
-    pub fn is_output(self, slot: usize) -> bool {
+    pub(crate) fn is_output(self, slot: usize) -> bool {
         matches!((self, slot), (Self::BlastFurnace, 3))
     }
-
-    pub fn fuel_slot(self) -> Option<usize> {
-        match self {
-            Self::BlastFurnace => Some(2),
-            Self::Trommel => Some(4),
-            Self::Dispenser => None,
-        }
-    }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SavedStack {
-    pub id: u16,
-    pub count: u16,
-    pub meta: i16,
-}
-
-impl From<ItemStack> for SavedStack {
-    fn from(s: ItemStack) -> Self {
-        Self {
-            id: s.id,
-            count: s.count,
-            meta: s.meta,
-        }
-    }
-}
-
-impl From<SavedStack> for ItemStack {
-    fn from(s: SavedStack) -> Self {
-        ItemStack {
-            id: s.id,
-            count: s.count,
-            meta: s.meta,
-        }
-    }
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Machine {
-    pub kind: MachineKind,
-    #[serde(with = "stacks")]
-    pub slots: Vec<Option<ItemStack>>,
-    pub burn_ticks: u16,
-    pub max_burn_ticks: u16,
-    pub cook_ticks: u16,
-}
-
-mod stacks {
-    use super::SavedStack;
-    use bta_world::ItemStack;
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub fn serialize<S: Serializer>(v: &[Option<ItemStack>], s: S) -> Result<S::Ok, S::Error> {
-        v.iter()
-            .map(|o| o.map(SavedStack::from))
-            .collect::<Vec<_>>()
-            .serialize(s)
-    }
-
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        d: D,
-    ) -> Result<Vec<Option<ItemStack>>, D::Error> {
-        Ok(Vec::<Option<SavedStack>>::deserialize(d)?
-            .into_iter()
-            .map(|o| o.map(ItemStack::from))
-            .collect())
-    }
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Machine {
+    pub(crate) kind: MachineKind,
+    pub(crate) slots: Vec<Option<ItemStack>>,
+    pub(crate) burn_ticks: u16,
+    pub(crate) max_burn_ticks: u16,
+    pub(crate) cook_ticks: u16,
 }
 
 impl Machine {
-    pub fn new(kind: MachineKind) -> Self {
+    pub(crate) fn new(kind: MachineKind) -> Self {
         Self {
             kind,
             slots: vec![None; kind.slots()],
@@ -160,7 +97,7 @@ impl Machine {
     }
 
     /// The GUI view of a native machine container.
-    pub fn from_container(c: &Container) -> Option<Self> {
+    pub(crate) fn from_container(c: &Container) -> Option<Self> {
         Some(match c {
             Container::BlastFurnace(f) => Self {
                 kind: MachineKind::BlastFurnace,
@@ -186,7 +123,7 @@ impl Machine {
     }
 
     /// The native container for this machine (fresh progress for a new trommel).
-    pub fn to_container(&self) -> Container {
+    pub(crate) fn to_container(&self) -> Container {
         let slots = |n: usize| -> Vec<Option<ItemStack>> {
             let mut v = self.slots.clone();
             v.resize(n, None);
@@ -213,7 +150,7 @@ impl Machine {
     }
 
     /// Flame height 0..=1 (`getBurnTimeRemainingScaled`).
-    pub fn burn_fraction(&self) -> f32 {
+    pub(crate) fn burn_fraction(&self) -> f32 {
         if self.max_burn_ticks == 0 {
             0.0
         } else {
@@ -222,7 +159,7 @@ impl Machine {
     }
 
     /// Arrow progress 0..=1 (`getCookProgressScaled`).
-    pub fn cook_fraction(&self) -> f32 {
+    pub(crate) fn cook_fraction(&self) -> f32 {
         let total = match self.kind {
             MachineKind::BlastFurnace => BLAST_COOK_TICKS,
             MachineKind::Trommel => TROMMEL_SIEVE_TICKS,
@@ -231,19 +168,24 @@ impl Machine {
         (f32::from(self.cook_ticks) / f32::from(total)).min(1.0)
     }
 
-    pub fn active(&self) -> bool {
+    pub(crate) fn active(&self) -> bool {
         self.burn_ticks > 0
     }
 }
 
 /// Blast furnace, trommel or dispenser at `pos`, read from the simulation.
-pub fn machine(sim: &Sim, pos: BlockPos) -> Option<Machine> {
+pub(crate) fn machine(sim: &Sim, pos: BlockPos) -> Option<Machine> {
     MachineKind::of_block(sim.world.block(pos))?;
     Machine::from_container(&sim.world.container(pos)?)
 }
 
 /// Write one machine slot back into the world's tile entity.
-pub fn set_machine_slot(sim: &mut Sim, pos: BlockPos, slot: usize, v: Option<ItemStack>) -> bool {
+pub(crate) fn set_machine_slot(
+    sim: &mut Sim,
+    pos: BlockPos,
+    slot: usize,
+    v: Option<ItemStack>,
+) -> bool {
     let Some(mut m) = machine(sim, pos) else {
         return false;
     };
@@ -261,18 +203,13 @@ pub fn set_machine_slot(sim: &mut Sim, pos: BlockPos, slot: usize, v: Option<Ite
     sim.world.set_container(pos, c)
 }
 
-/// Store a whole machine (GUI gallery, tests, legacy import).
-pub fn put_machine(sim: &mut Sim, pos: BlockPos, m: &Machine) -> bool {
-    sim.world.set_container(pos, m.to_container())
-}
-
 /// Which machine screen a used block opens.
-pub fn open_machine(sim: &Sim, pos: BlockPos) -> Option<MachineKind> {
+pub(crate) fn open_machine(sim: &Sim, pos: BlockPos) -> Option<MachineKind> {
     MachineKind::of_block(sim.world.block(pos))
 }
 
 /// A sign's four lines (`TileEntitySign.signText`).
-pub fn sign(sim: &Sim, pos: BlockPos) -> Option<[String; 4]> {
+pub(crate) fn sign(sim: &Sim, pos: BlockPos) -> Option<[String; 4]> {
     match sim.world.container(pos)? {
         Container::Sign(lines) => Some(lines),
         _ => None,
@@ -280,13 +217,13 @@ pub fn sign(sim: &Sim, pos: BlockPos) -> Option<[String; 4]> {
 }
 
 /// Edit a sign through `Sim::set_sign_lines` (lines are clipped to 15 characters).
-pub fn set_sign(sim: &mut Sim, pos: BlockPos, lines: [String; 4]) -> bool {
+pub(crate) fn set_sign(sim: &mut Sim, pos: BlockPos, lines: [String; 4]) -> bool {
     let lines = lines.map(|l| l.chars().take(SIGN_LINE_LIMIT).collect());
     sim.set_sign_lines(pos, lines)
 }
 
 /// `bta_assets` entity model for a spawner's `EntityId`.
-pub fn spawner_model(entity_id: &str) -> &'static str {
+pub(crate) fn spawner_model(entity_id: &str) -> &'static str {
     match entity_id
         .strip_prefix("minecraft:")
         .unwrap_or(entity_id)
@@ -316,7 +253,11 @@ pub fn spawner_model(entity_id: &str) -> &'static str {
 
 /// `RenderExtraState::tile_entities` from the simulation: signs with their text, mob
 /// spawners spinning their mob, and chests (the open one, `open_chest`, lifts its lid).
-pub fn render(sim: &Sim, partial: f32, open_chest: Option<BlockPos>) -> Vec<TileEntityRender> {
+pub(crate) fn render(
+    sim: &Sim,
+    partial: f32,
+    open_chest: Option<BlockPos>,
+) -> Vec<TileEntityRender> {
     let t = sim.ticks as f32 + partial;
     sim.tile_entities()
         .filter_map(|(pos, c)| {
@@ -354,16 +295,10 @@ pub fn render(sim: &Sim, partial: f32, open_chest: Option<BlockPos>) -> Vec<Tile
 }
 
 /// `minecraft:block/flag` (`TileEntityFlag`).
-pub const FLAG: u16 = 712;
-
-/// `DyeColor` RGB in block-metadata order (white .. black).
-pub const DYE_COLORS: [u32; 16] = [
-    0xF0F0F0, 0xEB8844, 0xC354CD, 0x6689D3, 0xDECF2A, 0x41CD34, 0xD88198, 0x434343, 0x9A9A9A,
-    0x287697, 0x7B2FBE, 0x253192, 0x51301A, 0x3B511A, 0xB3312C, 0x1E1B1B,
-];
+pub(crate) const FLAG: u16 = 712;
 
 /// `textures/misc/colors_flag.png` (`Colors.allFlagColors`) in block-metadata order.
-pub const FLAG_COLORS: [u32; 16] = [
+pub(crate) const FLAG_COLORS: [u32; 16] = [
     0xFFFFFF, 0xF76527, 0xC02DD0, 0x4E7ED8, 0xD6C512, 0x2AB71D, 0xE9648C, 0x484848, 0x949E9E,
     0x1E6C8D, 0x6222BC, 0x192796, 0x492B17, 0x334715, 0x9E1D1A, 0x1B1616,
 ];
@@ -372,67 +307,12 @@ fn rgb(c: u32) -> [u8; 3] {
     [(c >> 16) as u8, (c >> 8) as u8, c as u8]
 }
 
-/// RGB of a dye stack's colour (`ItemDye` metadata 0..15, black..white).
-pub fn dye_rgb(meta: i16) -> [u8; 3] {
-    rgb(DYE_COLORS[15 - (meta & 15) as usize])
-}
-
 /// Flag canvas colour of a dye stack: `allFlagColors[15 - itemMeta]`.
-pub fn flag_rgb(meta: i16) -> [u8; 3] {
+pub(crate) fn flag_rgb(meta: i16) -> [u8; 3] {
     rgb(FLAG_COLORS[15 - (meta & 15) as usize])
 }
 
-/// Import a pre-Wave-2.5 `client_tiles.json` (machines and signs kept outside the world)
-/// into the world's tile entities, then rename it so it is only imported once.
-/// Returns how many tile entities were imported.
-pub fn migrate_legacy(sim: &mut Sim, dir: &Path) -> usize {
-    let path = dir.join(SAVE_FILE);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return 0;
-    };
-    let Ok(saved) = serde_json::from_str::<Saved>(&text) else {
-        return 0;
-    };
-    let mut n = 0;
-    for (p, m) in saved.machines {
-        let pos = BlockPos::from(p);
-        if sim.world.has_chunk(pos.chunk()) && put_machine(sim, pos, &m) {
-            n += 1;
-        }
-    }
-    for (p, lines) in saved.signs {
-        let pos = BlockPos::from(p);
-        if sim.world.has_chunk(pos.chunk()) && set_sign(sim, pos, lines) {
-            n += 1;
-        }
-    }
-    let _ = std::fs::rename(&path, dir.join(format!("{SAVE_FILE}.migrated")));
-    n
-}
-
-#[derive(Default, Serialize, Deserialize)]
-struct Saved {
-    machines: Vec<(BlockPos3, Machine)>,
-    signs: Vec<(BlockPos3, [String; 4])>,
-}
-
-#[derive(Clone, Copy, Serialize, Deserialize)]
-struct BlockPos3(i32, i32, i32);
-
-impl From<BlockPos3> for BlockPos {
-    fn from(p: BlockPos3) -> Self {
-        BlockPos {
-            x: p.0,
-            y: p.1,
-            z: p.2,
-        }
-    }
-}
-
-/// Legacy client tile-entity file name.
-pub const SAVE_FILE: &str = "client_tiles.json";
-
-pub fn is_sign(id: u16) -> bool {
+pub(crate) fn is_sign(id: u16) -> bool {
     matches!(
         id,
         SIGN_POST | SIGN_WALL | SIGN_POST_PAINTED | SIGN_WALL_PAINTED
@@ -502,23 +382,5 @@ mod tests {
         assert!(r.iter().any(|t| t.pos == q
             && matches!(&t.kind, TileEntityKind::MobSpawner { mob, .. } if mob == "pig")));
         assert_eq!(spawner_model("minecraft:zombie_pigman"), "zombie.pig");
-    }
-
-    #[test]
-    fn legacy_client_tiles_are_imported_once() {
-        let (mut s, p) = sim_with(DISPENSER);
-        let dir = std::env::temp_dir().join(format!("bta-tiles-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let mut m = Machine::new(MachineKind::Dispenser);
-        m.slots[4] = Some(ItemStack::new(7, 3));
-        let saved = Saved {
-            machines: vec![(BlockPos3(p.x, p.y, p.z), m)],
-            signs: vec![],
-        };
-        std::fs::write(dir.join(SAVE_FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
-        assert_eq!(migrate_legacy(&mut s, &dir), 1);
-        assert_eq!(machine(&s, p).unwrap().slots[4], Some(ItemStack::new(7, 3)));
-        assert_eq!(migrate_legacy(&mut s, &dir), 0);
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

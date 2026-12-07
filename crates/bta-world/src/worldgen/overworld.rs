@@ -43,7 +43,7 @@ pub(super) struct Overworld {
     floes: ice::Floes,
 }
 impl Overworld {
-    pub fn new(seed: i64, kind: WorldType) -> Self {
+    pub(crate) fn new(seed: i64, kind: WorldType) -> Self {
         let stack = |s, n, skip| {
             let mut octaves = Noise::gen_octaves(s, n, skip);
             if kind.uses_retro_surface() && matches!(skip, 0 | 16 | 40 | 44) {
@@ -82,7 +82,7 @@ impl Overworld {
             floes: ice::Floes::new(seed),
         }
     }
-    pub fn fill(&self, c: &mut ChunkData, height: usize, seed: i64, seed_viewer: bool) {
+    pub(crate) fn fill(&self, c: &mut ChunkData, height: usize, seed: i64, seed_viewer: bool) {
         let biomes = self.climate.fill(c);
         if let Some(terrain) = &self.classic {
             terrain.fill(c);

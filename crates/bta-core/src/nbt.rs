@@ -40,7 +40,7 @@ macro_rules! ref_getters {
     )*}
 }
 impl NbtTag {
-    pub fn id(&self) -> u8 {
+    pub(crate) fn id(&self) -> u8 {
         match self {
             Self::End => 0,
             Self::Byte(_) => 1,
@@ -287,7 +287,7 @@ fn write_payload(w: &mut impl Write, t: &NbtTag, depth: usize) -> io::Result<()>
     }
     Ok(())
 }
-pub fn write_named_root(mut w: impl Write, name: &str, t: &NbtTag) -> io::Result<()> {
+pub(crate) fn write_named_root(mut w: impl Write, name: &str, t: &NbtTag) -> io::Result<()> {
     w.write_all(&[t.id()])?;
     if t.id() != 0 {
         write_string(&mut w, name)?
@@ -311,10 +311,10 @@ pub fn write_gzip_file(path: impl AsRef<Path>, name: &str, t: &NbtTag) -> io::Re
     gz.write_all(&raw)?;
     gz.finish()?.sync_all()
 }
-pub fn read_zlib_bytes(b: &[u8]) -> io::Result<(String, NbtTag)> {
+pub(crate) fn read_zlib_bytes(b: &[u8]) -> io::Result<(String, NbtTag)> {
     read_compressed(ZlibDecoder::new(b))
 }
-pub fn write_zlib_bytes(name: &str, t: &NbtTag) -> io::Result<Vec<u8>> {
+pub(crate) fn write_zlib_bytes(name: &str, t: &NbtTag) -> io::Result<Vec<u8>> {
     let mut raw = Vec::new();
     write_named_root(&mut raw, name, t)?;
     let mut z = ZlibEncoder::new(Vec::new(), Compression::default());

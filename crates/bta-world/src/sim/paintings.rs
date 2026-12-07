@@ -14,7 +14,7 @@ fn span_offset(units: u8) -> f64 {
 }
 
 /// Painting direction for a lateral clicked face (`N=0, W=1, S=2, E=3`).
-pub fn painting_direction(face: Direction) -> Option<u8> {
+pub(crate) fn painting_direction(face: Direction) -> Option<u8> {
     match face {
         Direction::North => Some(0),
         Direction::West => Some(1),
@@ -25,7 +25,7 @@ pub fn painting_direction(face: Direction) -> Option<u8> {
 }
 
 /// `EntityPainting.setDirection`: the centre of a painting hung on `block`'s face.
-pub fn painting_position(block: BlockPos, dir: u8, art: &ArtType) -> DVec3 {
+pub(crate) fn painting_position(block: BlockPos, dir: u8, art: &ArtType) -> DVec3 {
     let (mut x, mut y, mut z) = (0.5, 0.5, 0.5);
     match dir {
         0 => z -= WALL_OFFSET,
@@ -49,7 +49,7 @@ pub fn painting_position(block: BlockPos, dir: u8, art: &ArtType) -> DVec3 {
 }
 
 /// The thin wall box of a painting centred at `p`.
-pub fn painting_box(p: DVec3, dir: u8, art: &ArtType) -> Aabb {
+pub(crate) fn painting_box(p: DVec3, dir: u8, art: &ArtType) -> Aabb {
     let (hw, hh, t) = (
         f64::from(art.width) / 32.0,
         f64::from(art.height) / 32.0,
@@ -72,7 +72,7 @@ pub fn painting_box(p: DVec3, dir: u8, art: &ArtType) -> Aabb {
 
 impl Sim {
     /// The `ArtType` the next placed painting uses.
-    pub fn painting_art(&self) -> &'static ArtType {
+    pub(crate) fn painting_art(&self) -> &'static ArtType {
         art::get(usize::from(self.selected_painting_art))
     }
     /// `PlayerController.setPaintingArt` (`ScreenPaintingPicker` selection).
@@ -92,7 +92,7 @@ impl Sim {
         true
     }
     /// `EntityPainting.canStay` for a painting at `p` facing `dir`.
-    pub fn painting_can_stay(&self, p: DVec3, dir: u8, art: &ArtType) -> bool {
+    pub(crate) fn painting_can_stay(&self, p: DVec3, dir: u8, art: &ArtType) -> bool {
         let bb = painting_box(p, dir, art);
         let (wb, hb) = art.blocks();
         let normal = match dir {

@@ -17,15 +17,15 @@ use std::path::{Path, PathBuf};
 
 /// Where the launcher keeps its state; every path is overridable for tests.
 #[derive(Clone, Debug)]
-pub struct LauncherPaths {
-    pub config_file: PathBuf,
-    pub saves_root: PathBuf,
+pub(crate) struct LauncherPaths {
+    pub(crate) config_file: PathBuf,
+    pub(crate) saves_root: PathBuf,
     /// Prepared-asset cache root (`$XDG_CACHE_HOME/bta-rust/v8.0.1`).
-    pub cache_root: PathBuf,
+    pub(crate) cache_root: PathBuf,
     /// Prism Launcher data directory; `None` disables Prism discovery.
-    pub prism_root: Option<PathBuf>,
+    pub(crate) prism_root: Option<PathBuf>,
     /// Directory searched for `bta.v8.0.1.mmc.zip`.
-    pub downloads_dir: Option<PathBuf>,
+    pub(crate) downloads_dir: Option<PathBuf>,
 }
 
 impl Default for LauncherPaths {
@@ -43,9 +43,9 @@ impl Default for LauncherPaths {
 
 /// A BTA 8.0.1 source the preparer can use.
 #[derive(Clone, Debug, Serialize)]
-pub struct SourceSummary {
-    pub kind: &'static str,
-    pub path: PathBuf,
+pub(crate) struct SourceSummary {
+    pub(crate) kind: &'static str,
+    pub(crate) path: PathBuf,
 }
 
 fn kind_name(k: JarSourceKind) -> &'static str {
@@ -59,25 +59,25 @@ fn kind_name(k: JarSourceKind) -> &'static str {
 
 /// Snapshot of the launcher screen.
 #[derive(Clone, Debug, Serialize)]
-pub struct LauncherStatus {
-    pub config_file: PathBuf,
-    pub saves_root: PathBuf,
+pub(crate) struct LauncherStatus {
+    pub(crate) config_file: PathBuf,
+    pub(crate) saves_root: PathBuf,
     /// Active prepared cache, if any.
-    pub prepared_cache: Option<PathBuf>,
-    pub renderer_available: bool,
-    pub native_worlds: Vec<WorldSummary>,
-    pub prism_worlds: Vec<PrismWorldSummary>,
-    pub sources: Vec<SourceSummary>,
+    pub(crate) prepared_cache: Option<PathBuf>,
+    pub(crate) renderer_available: bool,
+    pub(crate) native_worlds: Vec<WorldSummary>,
+    pub(crate) prism_worlds: Vec<PrismWorldSummary>,
+    pub(crate) sources: Vec<SourceSummary>,
 }
 
-pub struct Launcher {
-    pub paths: LauncherPaths,
-    pub config: GameConfig,
-    pub worlds: WorldManager,
+pub(crate) struct Launcher {
+    pub(crate) paths: LauncherPaths,
+    pub(crate) config: GameConfig,
+    pub(crate) worlds: WorldManager,
 }
 
 impl Launcher {
-    pub fn open(paths: LauncherPaths) -> Result<Self> {
+    pub(crate) fn open(paths: LauncherPaths) -> Result<Self> {
         let config = GameConfig::load_from(&paths.config_file)?;
         let worlds = WorldManager::new(&paths.saves_root);
         Ok(Self {
@@ -87,19 +87,19 @@ impl Launcher {
         })
     }
 
-    pub fn open_default() -> Result<Self> {
+    pub(crate) fn open_default() -> Result<Self> {
         Self::open(LauncherPaths::default())
     }
 
-    pub fn save_config(&self) -> Result<()> {
+    pub(crate) fn save_config(&self) -> Result<()> {
         self.config.save_to(&self.paths.config_file)
     }
 
-    pub fn prepared_cache(&self) -> Option<PathBuf> {
+    pub(crate) fn prepared_cache(&self) -> Option<PathBuf> {
         bta_assets::paths::current_cache_dir(&self.paths.cache_root)
     }
 
-    pub fn prism_worlds(&self) -> Vec<PrismWorldSummary> {
+    pub(crate) fn prism_worlds(&self) -> Vec<PrismWorldSummary> {
         match &self.paths.prism_root {
             Some(root) => config::discover_prism_worlds(Some(root)),
             None => vec![],
@@ -115,7 +115,7 @@ impl Launcher {
     }
 
     /// BTA sources (shared Prism JAR, instance jarmods, `.mmc.zip` downloads, explicit).
-    pub fn sources(&self) -> Result<Vec<SourceSummary>> {
+    pub(crate) fn sources(&self) -> Result<Vec<SourceSummary>> {
         let found = bta_prepare::discover(&self.discovery_config())?;
         Ok(found
             .candidates
@@ -127,12 +127,12 @@ impl Launcher {
             .collect())
     }
 
-    pub fn status(&self) -> Result<LauncherStatus> {
+    pub(crate) fn status(&self) -> Result<LauncherStatus> {
         Ok(LauncherStatus {
             config_file: self.paths.config_file.clone(),
             saves_root: self.paths.saves_root.clone(),
             prepared_cache: self.prepared_cache(),
-            renderer_available: crate::app::RENDERER_AVAILABLE,
+            renderer_available: true,
             native_worlds: self.worlds.list_native()?,
             prism_worlds: self.prism_worlds(),
             // Discovery failures (e.g. an explicit source that vanished) should not
@@ -145,7 +145,7 @@ impl Launcher {
     }
 
     /// Run the asset preparer with the configured source.
-    pub fn prepare(&self, force: bool) -> Result<PrepareOutcome> {
+    pub(crate) fn prepare(&self, force: bool) -> Result<PrepareOutcome> {
         bta_prepare::prepare(&PrepareOptions {
             source: self.config.selected_bta_source.clone(),
             cache_root: Some(self.paths.cache_root.clone()),
@@ -156,17 +156,22 @@ impl Launcher {
     }
 
     /// Copy `instance/world` from Prism into native saves as `as_name`.
-    pub fn import_prism(&self, reference: &str, as_name: &str) -> Result<WorldSummary> {
+    pub(crate) fn import_prism(&self, reference: &str, as_name: &str) -> Result<WorldSummary> {
         let worlds = self.prism_worlds();
         let world = config::find_prism_world(&worlds, reference)?;
         self.worlds.import_prism(world, as_name)
     }
 
-    pub fn create_world(&self, name: &str, seed: i64, kind: WorldType) -> Result<WorldSummary> {
+    pub(crate) fn create_world(
+        &self,
+        name: &str,
+        seed: i64,
+        kind: WorldType,
+    ) -> Result<WorldSummary> {
         self.worlds.create_world(name, seed, kind)
     }
 
-    pub fn delete_world(&mut self, name: &str) -> Result<()> {
+    pub(crate) fn delete_world(&mut self, name: &str) -> Result<()> {
         self.worlds.delete_world(name)?;
         if self.config.last_world.as_deref() == Some(name) {
             self.config.last_world = None;
@@ -176,7 +181,7 @@ impl Launcher {
     }
 
     /// Build play options for a native world and remember it as the last one played.
-    pub fn select_world(&mut self, name: &str) -> Result<PlayOptions> {
+    pub(crate) fn select_world(&mut self, name: &str) -> Result<PlayOptions> {
         let path = self.worlds.resolve(name)?;
         let summary = WorldSummary::read(&path)?;
         self.config.last_world = Some(summary.dir_name.clone());
@@ -190,7 +195,7 @@ impl Launcher {
 }
 
 /// Merge config defaults into a [`PlayOptions`] (CLI flags override afterwards).
-pub fn play_options(
+pub(crate) fn play_options(
     config: &GameConfig,
     world: Option<PathBuf>,
     generated: (WorldType, i64),
@@ -212,8 +217,6 @@ pub fn play_options(
         greedy_meshing: config.greedy_meshing,
         gpu_culling: config.gpu_culling,
         colorized_lightmap: config.colorized_lightmap,
-        master_volume: config.master_volume,
-        mouse_sensitivity: config.mouse_sensitivity,
         hud: false,
         f3: false,
         screenshot_dir: None,
@@ -252,7 +255,7 @@ fn format_millis(ms: i64) -> String {
 }
 
 /// Text rendering of [`LauncherStatus`] for the terminal.
-pub fn format_status(s: &LauncherStatus, worlds_only: bool) -> String {
+pub(crate) fn format_status(s: &LauncherStatus, worlds_only: bool) -> String {
     use std::fmt::Write;
     let mut out = String::new();
     if !worlds_only {
@@ -265,15 +268,7 @@ pub fn format_status(s: &LauncherStatus, worlds_only: bool) -> String {
                 |p| p.display().to_string()
             )
         );
-        let _ = writeln!(
-            out,
-            "renderer      {}",
-            if s.renderer_available {
-                "available"
-            } else {
-                "not wired yet (simulation-only)"
-            }
-        );
+        let _ = writeln!(out, "renderer      available");
         for src in &s.sources {
             let _ = writeln!(out, "source        {:<22} {}", src.kind, src.path.display());
         }
@@ -320,13 +315,8 @@ pub fn format_status(s: &LauncherStatus, worlds_only: bool) -> String {
     out
 }
 
-/// Does `path` look like a prepared cache?
-pub fn is_prepared(path: &Path) -> bool {
-    path.join(bta_assets::paths::READY_STAMP).is_file()
-}
-
 /// Human-readable prepare summary shared by `prepare` and `launcher --prepare`.
-pub fn format_prepare(outcome: &PrepareOutcome) -> String {
+pub(crate) fn format_prepare(outcome: &PrepareOutcome) -> String {
     use std::fmt::Write;
     let m = &outcome.manifest;
     let mut s = String::new();
@@ -361,7 +351,9 @@ pub fn format_prepare(outcome: &PrepareOutcome) -> String {
 }
 
 /// Load prepared assets if a cache exists (used by `play`/scenario for the real registry).
-pub fn load_assets_if_prepared(cache_root: &Path) -> Result<Option<bta_assets::PreparedAssets>> {
+pub(crate) fn load_assets_if_prepared(
+    cache_root: &Path,
+) -> Result<Option<bta_assets::PreparedAssets>> {
     match bta_assets::paths::current_cache_dir(cache_root) {
         Some(dir) => Ok(Some(bta_assets::PreparedAssets::load(&dir).with_context(
             || format!("loading prepared assets from {}", dir.display()),

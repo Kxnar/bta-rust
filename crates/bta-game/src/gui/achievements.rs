@@ -9,11 +9,11 @@ use std::path::PathBuf;
 use std::time::Instant;
 
 /// Seconds a toast stays (including its slide in/out).
-pub const TOAST_SECONDS: f32 = 3.0;
+pub(crate) const TOAST_SECONDS: f32 = 3.0;
 
 /// What the player just did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Trigger {
+pub(crate) enum Trigger {
     OpenInventory,
     OpenGuidebook,
     Pickup(ItemStack),
@@ -21,8 +21,6 @@ pub enum Trigger {
     Smelted(ItemStack),
     /// Entered dimension (0 overworld, 1 nether).
     Dimension(i32),
-    /// Swimming in a liquid while in the Nether.
-    NetherSwim,
 }
 
 /// Item namespace predicate of an unlock rule.
@@ -63,20 +61,20 @@ fn rule(key: &str) -> Option<(&'static str, ItemRule)> {
 }
 
 #[derive(Default)]
-pub struct Achievements {
+pub(crate) struct Achievements {
     unlocked: BTreeSet<String>,
     toasts: VecDeque<(String, Instant)>,
     path: Option<PathBuf>,
     /// The simulation's statistics (`Sim::stats`: blocks mined, items crafted, kills...).
-    pub stats: BTreeMap<String, i64>,
+    pub(crate) stats: BTreeMap<String, i64>,
 }
 
-pub fn default_path() -> PathBuf {
+pub(crate) fn default_path() -> PathBuf {
     crate::config::data_dir().join("achievements.json")
 }
 
 impl Achievements {
-    pub fn load(path: PathBuf) -> Self {
+    pub(crate) fn load(path: PathBuf) -> Self {
         let unlocked = std::fs::read(&path)
             .ok()
             .and_then(|b| serde_json::from_slice::<BTreeSet<String>>(&b).ok())
@@ -93,7 +91,7 @@ impl Achievements {
     /// `Sim::unlocked_achievements` / `Sim::drain_achievement_toasts` report; they map
     /// onto registry keys and unlock regardless of parents (the world already decided).
     /// With `toast`, newly mirrored ones slide in. Returns the newly unlocked keys.
-    pub fn sync_from_sim<'a>(
+    pub(crate) fn sync_from_sim<'a>(
         &mut self,
         reg: &RegistryBundle,
         ids: impl IntoIterator<Item = &'a str>,
@@ -117,11 +115,6 @@ impl Achievements {
         out
     }
 
-    /// A statistic mirrored from the simulation (0 when never counted).
-    pub fn stat(&self, key: &str) -> i64 {
-        self.stats.get(key).copied().unwrap_or(0)
-    }
-
     fn save(&self) {
         if let Some(p) = &self.path
             && let Ok(json) = serde_json::to_vec(&self.unlocked)
@@ -130,21 +123,17 @@ impl Achievements {
         }
     }
 
-    pub fn is_unlocked(&self, key: &str) -> bool {
+    pub(crate) fn is_unlocked(&self, key: &str) -> bool {
         self.unlocked.contains(key)
     }
 
-    pub fn count(&self) -> usize {
-        self.unlocked.len()
-    }
-
     /// Unlockable when its parent is unlocked (or it has none).
-    pub fn can_unlock(&self, a: &AchievementDef) -> bool {
+    pub(crate) fn can_unlock(&self, a: &AchievementDef) -> bool {
         a.parent_key.as_ref().is_none_or(|p| self.is_unlocked(p))
     }
 
     /// Unlock `key` if allowed; returns true when newly unlocked (and queues a toast).
-    pub fn unlock(&mut self, reg: &RegistryBundle, key: &str) -> bool {
+    pub(crate) fn unlock(&mut self, reg: &RegistryBundle, key: &str) -> bool {
         let Some(a) = reg.achievements.iter().find(|a| a.key == key) else {
             return false;
         };
@@ -158,12 +147,11 @@ impl Achievements {
     }
 
     /// Apply a gameplay trigger; returns the newly unlocked keys.
-    pub fn trigger(&mut self, reg: &RegistryBundle, t: Trigger) -> Vec<String> {
+    pub(crate) fn trigger(&mut self, reg: &RegistryBundle, t: Trigger) -> Vec<String> {
         let direct = match t {
             Trigger::OpenInventory => Some("achievement/open_inventory"),
             Trigger::OpenGuidebook => Some("achievement/open_guidebook"),
             Trigger::Dimension(1) => Some("achievement/enter_nether"),
-            Trigger::NetherSwim => Some("achievement/swim_nether"),
             _ => None,
         };
         if let Some(k) = direct {
@@ -211,7 +199,7 @@ impl Achievements {
     }
 
     /// The toast to draw now with its age in seconds (older ones expire).
-    pub fn current_toast(&mut self) -> Option<(String, f32)> {
+    pub(crate) fn current_toast(&mut self) -> Option<(String, f32)> {
         while let Some((_, at)) = self.toasts.front() {
             if at.elapsed().as_secs_f32() > TOAST_SECONDS {
                 self.toasts.pop_front();
@@ -230,7 +218,7 @@ impl Achievements {
 }
 
 /// Toast slide offset (0 = fully shown, 1 = above the screen), `GuiAchievement`.
-pub fn toast_slide(age: f32) -> f32 {
+pub(crate) fn toast_slide(age: f32) -> f32 {
     let t = age / TOAST_SECONDS;
     let edge = if t < 0.5 { t * 2.0 } else { (1.0 - t) * 2.0 };
     let e = (1.0 - edge * 4.0).clamp(0.0, 1.0);
@@ -283,7 +271,7 @@ mod tests {
         );
         assert!(a.current_toast().is_some());
         let back = Achievements::load(path.clone());
-        assert_eq!(back.count(), 2);
+        assert_eq!(back.unlocked.len(), 2);
         let _ = std::fs::remove_file(path);
         assert!(toast_slide(TOAST_SECONDS / 2.0) < 1e-6);
         // Simulation unlocks mirror in by id, ignoring parents.

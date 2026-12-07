@@ -24,7 +24,7 @@ pub fn destination(dimension: i32, position: DVec3) -> Option<PortalDestination>
 impl World {
     /// Validate the entire frame before changing any block. Both vertical
     /// orientations require obsidian corners in BTA.
-    pub fn ignite_nether_portal(&mut self, fire: BlockPos) -> bool {
+    pub(crate) fn ignite_nether_portal(&mut self, fire: BlockPos) -> bool {
         if !matches!(self.block(fire), AIR | FIRE) || !self.contains(fire) {
             return false;
         }

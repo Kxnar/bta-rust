@@ -20,7 +20,7 @@ pub struct ItemRenderHint {
     #[serde(default)]
     pub full_bright: bool,
     #[serde(default)]
-    pub is_block: bool,
+    pub(crate) is_block: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -35,7 +35,7 @@ impl ItemRenderHints {
     }
 
     /// Parse `{"<item id>": {"render_3d": .., "full_bright": .., "is_block": ..}, ...}`.
-    pub fn parse(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn parse(bytes: &[u8]) -> Result<Self> {
         let raw: BTreeMap<String, ItemRenderHint> = serde_json::from_slice(bytes)?;
         let mut hints = FxHashMap::default();
         for (k, v) in raw {
@@ -47,15 +47,15 @@ impl ItemRenderHints {
         Ok(Self { hints })
     }
 
-    pub fn get(&self, item_id: u16) -> Option<ItemRenderHint> {
+    pub(crate) fn get(&self, item_id: u16) -> Option<ItemRenderHint> {
         self.hints.get(&item_id).copied()
     }
 
-    pub fn is_render_3d(&self, item_id: u16) -> bool {
+    pub(crate) fn is_render_3d(&self, item_id: u16) -> bool {
         self.get(item_id).is_some_and(|h| h.render_3d)
     }
 
-    pub fn is_fullbright(&self, item_id: u16) -> bool {
+    pub(crate) fn is_fullbright(&self, item_id: u16) -> bool {
         self.get(item_id).is_some_and(|h| h.full_bright)
     }
 

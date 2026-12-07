@@ -2,33 +2,32 @@
 
 use anyhow::Result;
 use bta_world::{ChunkPos, InputFrame, Sim, World, WorldGenerator, WorldType};
-use rayon::prelude::*;
 use serde::Serialize;
 use std::time::Instant;
 
 #[derive(Clone, Debug)]
-pub struct SimBenchOptions {
-    pub seed: i64,
-    pub world_type: WorldType,
+pub(crate) struct SimBenchOptions {
+    pub(crate) seed: i64,
+    pub(crate) world_type: WorldType,
     /// Chunk radius of the generation square ((2r+1)^2 chunks).
-    pub render_distance: u32,
+    pub(crate) render_distance: u32,
     /// Simulation ticks to time.
-    pub ticks: u32,
+    pub(crate) ticks: u32,
     /// Fly forward while ticking so new chunks stream in.
-    pub flythrough: bool,
+    pub(crate) flythrough: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct Percentiles {
-    pub mean: f64,
-    pub p50: f64,
-    pub p95: f64,
-    pub p99: f64,
-    pub max: f64,
+pub(crate) struct Percentiles {
+    pub(crate) mean: f64,
+    pub(crate) p50: f64,
+    pub(crate) p95: f64,
+    pub(crate) p99: f64,
+    pub(crate) max: f64,
 }
 
 impl Percentiles {
-    pub fn from_ms(mut samples: Vec<f64>) -> Self {
+    pub(crate) fn from_ms(mut samples: Vec<f64>) -> Self {
         if samples.is_empty() {
             return Self {
                 mean: 0.0,
@@ -51,26 +50,26 @@ impl Percentiles {
 }
 
 #[derive(Clone, Debug, Serialize)]
-pub struct SimBenchReport {
-    pub mode: &'static str,
-    pub seed: i64,
-    pub world_type: &'static str,
-    pub render_distance: u32,
-    pub chunks: usize,
-    pub threads: usize,
+pub(crate) struct SimBenchReport {
+    pub(crate) mode: &'static str,
+    pub(crate) seed: i64,
+    pub(crate) world_type: &'static str,
+    pub(crate) render_distance: u32,
+    pub(crate) chunks: usize,
+    pub(crate) threads: usize,
     /// Base terrain only, one thread.
-    pub generate_single_thread_chunks_per_sec: f64,
+    pub(crate) generate_single_thread_chunks_per_sec: f64,
     /// Generate + decorate + light + insert through `World::ensure_chunks` (rayon).
-    pub world_load_chunks_per_sec: f64,
-    pub world_load_ms: f64,
-    pub ticks: u32,
-    pub tick_ms: Percentiles,
+    pub(crate) world_load_chunks_per_sec: f64,
+    pub(crate) world_load_ms: f64,
+    pub(crate) ticks: u32,
+    pub(crate) tick_ms: Percentiles,
     /// Fraction of the 50 ms budget used by the mean tick.
-    pub tick_budget_used: f64,
-    pub loaded_chunks_after_ticks: usize,
+    pub(crate) tick_budget_used: f64,
+    pub(crate) loaded_chunks_after_ticks: usize,
 }
 
-pub fn run_sim_bench(opts: &SimBenchOptions) -> Result<SimBenchReport> {
+pub(crate) fn run_sim_bench(opts: &SimBenchOptions) -> Result<SimBenchReport> {
     let r = opts.render_distance as i32;
     let positions: Vec<ChunkPos> = (-r..=r)
         .flat_map(|z| (-r..=r).map(move |x| ChunkPos { x, z }))
@@ -126,15 +125,6 @@ pub fn run_sim_bench(opts: &SimBenchOptions) -> Result<SimBenchReport> {
     })
 }
 
-/// Parallel generation helper used by tests: identical output regardless of threading.
-pub fn generate_parallel(seed: i64, kind: WorldType, positions: &[ChunkPos]) -> Vec<[i16; 256]> {
-    let g = WorldGenerator::new(seed, kind);
-    positions
-        .par_iter()
-        .map(|p| g.generate(p.x, p.z).height_map)
-        .collect()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,16 +143,6 @@ mod tests {
         assert_eq!(report.ticks, 10);
         assert!(report.world_load_chunks_per_sec > 0.0);
         assert!(report.loaded_chunks_after_ticks >= 9);
-    }
-
-    #[test]
-    fn parallel_generation_is_deterministic() {
-        let ps: Vec<_> = (0..4).map(|i| ChunkPos { x: i, z: -i }).collect();
-        let a = generate_parallel(9, WorldType::OverworldDefault, &ps);
-        let g = WorldGenerator::new(9, WorldType::OverworldDefault);
-        for (h, p) in a.iter().zip(&ps) {
-            assert_eq!(*h, g.generate(p.x, p.z).height_map);
-        }
     }
 
     #[test]

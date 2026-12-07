@@ -6,24 +6,24 @@
 //! quarter speed and the held item is not drawn; releasing the key resets progress.
 
 /// Mouse/controller look multiplier while zoomed.
-pub const ZOOM_SENSITIVITY: f32 = 0.25;
+pub(crate) const ZOOM_SENSITIVITY: f32 = 0.25;
 /// Base zoom factor applied to the FOV.
-pub const ZOOM_BASE: f32 = 0.45;
+pub(crate) const ZOOM_BASE: f32 = 0.45;
 const PROGRESS_LIMIT: f32 = 7.5;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Zoom {
+pub(crate) struct Zoom {
     /// Whether the zoom key is held.
-    pub active: bool,
+    pub(crate) active: bool,
     /// Wheel-driven zoom progress (`0` = the plain `0.45x` zoom).
-    pub progress: f32,
+    pub(crate) progress: f32,
     /// `progress` before the last wheel input (interpolation source).
-    pub prev_progress: f32,
+    pub(crate) prev_progress: f32,
 }
 
 impl Zoom {
     /// Key state for this frame; releasing resets the progress to `0`.
-    pub fn set_active(&mut self, held: bool) {
+    pub(crate) fn set_active(&mut self, held: bool) {
         if self.active && !held {
             self.progress = 0.0;
             self.prev_progress = 0.0;
@@ -32,7 +32,7 @@ impl Zoom {
     }
 
     /// Feed a mouse-wheel delta (in notches) while zoomed. Returns true if consumed.
-    pub fn wheel(&mut self, notches: f32) -> bool {
+    pub(crate) fn wheel(&mut self, notches: f32) -> bool {
         if !self.active {
             return false;
         }
@@ -42,7 +42,7 @@ impl Zoom {
     }
 
     /// The world FOV for a base FOV `fov` (degrees), interpolated by `partial`.
-    pub fn fov(&self, fov: f32, partial: f32) -> f32 {
+    pub(crate) fn fov(&self, fov: f32, partial: f32) -> f32 {
         if !self.active {
             return fov;
         }
@@ -51,19 +51,19 @@ impl Zoom {
     }
 
     /// Look-speed multiplier (`x0.25` while zoomed).
-    pub fn sensitivity(&self) -> f32 {
+    pub(crate) fn sensitivity(&self) -> f32 {
         if self.active { ZOOM_SENSITIVITY } else { 1.0 }
     }
 
     /// Whether the held item may be drawn (it is skipped while zooming).
-    pub fn shows_hand(&self) -> bool {
+    pub(crate) fn shows_hand(&self) -> bool {
         !self.active
     }
 }
 
 /// `getZoomedFOV`: `b = 0.45 f`, `L = 1 / (1 + e^(-1.1 z))`; zooming out (new
 /// progress > 0) spans `b..160`, zooming in `5..b`.
-pub fn zoomed_fov(fov: f32, z: f32, progress: f32) -> f32 {
+pub(crate) fn zoomed_fov(fov: f32, z: f32, progress: f32) -> f32 {
     let b = fov * ZOOM_BASE;
     let l = 1.0 / (1.0 + (-1.1 * z).exp());
     if progress > 0.0 {

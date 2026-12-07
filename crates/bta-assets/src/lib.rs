@@ -6,12 +6,12 @@
 //! small PNG decodes.
 
 pub mod atlas;
-pub mod colormap;
+pub(crate) mod colormap;
 pub mod entity_geo;
-pub mod font;
+pub(crate) mod font;
 pub mod gui_sprites;
-pub mod item_hints;
-pub mod json_util;
+pub(crate) mod item_hints;
+pub(crate) mod json_util;
 pub mod lang;
 pub mod models;
 pub mod paths;
@@ -41,7 +41,7 @@ pub use sounds::SoundIndex;
 /// GUI/font textures eagerly loaded at startup if present (relative to `textures/gui/`).
 /// BTA 8 replaced the Beta `gui.png`/`icons.png` sheets with sprite atlases; the legacy
 /// names are kept so packs that still ship them work.
-pub const EAGER_GUI_TEXTURES: &[&str] = &[
+pub(crate) const EAGER_GUI_TEXTURES: &[&str] = &[
     "background.png",
     "font/default/font_00.png",
     "ascii.png",
@@ -83,7 +83,6 @@ pub struct PreparedAssets {
     pub cache_dir: PathBuf,
     pub manifest: PreparedManifest,
     pub registry: RegistryBundle,
-    pub models: BTreeMap<String, ResolvedBlockModel>,
     pub atlas: BlockTextureArray,
     pub visuals: BlockVisualLookup,
     pub lang: Lang,
@@ -124,7 +123,7 @@ impl PreparedAssets {
         let root = paths::version_root();
         let dir = paths::current_cache_dir(&root).with_context(|| {
             format!(
-                "no prepared BTA 8.0.1 cache under {} (run `bta-prepare` first)",
+                "no prepared BTA 8.0.1 cache under {} (run `bta-rust prepare` first)",
                 root.display()
             )
         })?;
@@ -248,7 +247,6 @@ impl PreparedAssets {
             cache_dir,
             manifest,
             registry,
-            models,
             atlas,
             visuals,
             lang: gameplay.lang,

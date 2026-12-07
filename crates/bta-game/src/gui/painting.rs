@@ -9,33 +9,33 @@ use bta_world::art::{self, ART, ArtType};
 
 /// The carousel position (index of the centred art).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct PaintingPicker {
-    pub center: usize,
+pub(crate) struct PaintingPicker {
+    pub(crate) center: usize,
 }
 
 /// One placed art of the carousel (GUI units).
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct ArtSlot {
-    pub index: usize,
-    pub rect: [i32; 4],
-    pub alpha: f32,
+pub(crate) struct ArtSlot {
+    pub(crate) index: usize,
+    pub(crate) rect: [i32; 4],
+    pub(crate) alpha: f32,
 }
 
 /// The carousel for a `w x h` scaled screen at GUI scale `gui_scale`.
 #[derive(Clone, Debug, PartialEq)]
-pub struct PickerLayout {
+pub(crate) struct PickerLayout {
     /// Art scale `min(int(h * 0.9 / 64), gui_scale)`.
-    pub scale: i32,
+    pub(crate) scale: i32,
     /// The centred art first, then the following arts downwards, then the previous
     /// arts upwards (the click order).
-    pub slots: Vec<ArtSlot>,
+    pub(crate) slots: Vec<ArtSlot>,
     /// Title and artist text positions.
-    pub title: [i32; 2],
-    pub artist: [i32; 2],
+    pub(crate) title: [i32; 2],
+    pub(crate) artist: [i32; 2],
 }
 
 /// `ScreenPaintingPicker.render` geometry.
-pub fn picker_layout(w: i32, h: i32, gui_scale: i32, center: usize) -> PickerLayout {
+pub(crate) fn picker_layout(w: i32, h: i32, gui_scale: i32, center: usize) -> PickerLayout {
     let n = ART.len();
     let s = ((h as f32 * 0.9 / 64.0) as i32).min(gui_scale).max(1);
     let (cx, cy) = (w / 2, h / 2);
@@ -92,7 +92,7 @@ pub fn picker_layout(w: i32, h: i32, gui_scale: i32, center: usize) -> PickerLay
 
 impl PickerLayout {
     /// The art under the cursor with a strict interior test (hover outline).
-    pub fn hovered(&self, mouse: [f32; 2]) -> Option<usize> {
+    pub(crate) fn hovered(&self, mouse: [f32; 2]) -> Option<usize> {
         self.slots
             .iter()
             .find(|a| {
@@ -103,7 +103,7 @@ impl PickerLayout {
     }
 
     /// The art a left click selects (inclusive edges, first hit).
-    pub fn clicked(&self, mouse: [f32; 2]) -> Option<usize> {
+    pub(crate) fn clicked(&self, mouse: [f32; 2]) -> Option<usize> {
         self.slots
             .iter()
             .find(|a| {
@@ -116,7 +116,7 @@ impl PickerLayout {
 
 impl PaintingPicker {
     /// One wheel read: negative = next art, positive = previous.
-    pub fn wheel(&mut self, scroll: f32) {
+    pub(crate) fn wheel(&mut self, scroll: f32) {
         let n = ART.len();
         if scroll < 0.0 {
             self.center = (self.center + 1) % n;
@@ -128,7 +128,7 @@ impl PaintingPicker {
 
 impl GuiState {
     /// `ItemPainting.onUse`: open the picker centred on the player's art.
-    pub fn open_painting_picker(&mut self, selected: usize) {
+    pub(crate) fn open_painting_picker(&mut self, selected: usize) {
         self.painting = PaintingPicker {
             center: selected % ART.len(),
         };

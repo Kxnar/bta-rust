@@ -123,7 +123,7 @@ impl WorldType {
             Self::OverworldRetro | Self::OverworldIndev | Self::OverworldClassic
         )
     }
-    pub const fn is_skyblock(self) -> bool {
+    pub(crate) const fn is_skyblock(self) -> bool {
         matches!(self, Self::OverworldSkyblock | Self::NetherSkyblock)
     }
     pub const fn has_ceiling(self) -> bool {

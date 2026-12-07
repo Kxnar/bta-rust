@@ -11,7 +11,7 @@ use bta_world::{BlockPos, World};
 use glam::DVec3;
 
 /// `EffectRenderer` keeps at most 4000 particles per layer.
-pub const MAX_PARTICLES: usize = 4000;
+pub(crate) const MAX_PARTICLES: usize = 4000;
 
 #[derive(Clone, Copy, Debug)]
 struct Live {
@@ -31,7 +31,7 @@ struct Live {
 }
 
 /// Owns every live particle of a session.
-pub struct ParticleSystem {
+pub(crate) struct ParticleSystem {
     live: Vec<Live>,
     rng: JavaRandom,
 }
@@ -51,26 +51,23 @@ fn block_at(p: DVec3) -> BlockPos {
 }
 
 impl ParticleSystem {
-    pub fn new(seed: i64) -> Self {
+    pub(crate) fn new(seed: i64) -> Self {
         Self {
             live: Vec::with_capacity(512),
             rng: JavaRandom::new(seed),
         }
     }
 
-    pub fn len(&self) -> usize {
+    #[cfg(test)]
+    pub(crate) fn len(&self) -> usize {
         self.live.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.live.is_empty()
-    }
-
-    pub fn clear(&mut self) {
+    pub(crate) fn clear(&mut self) {
         self.live.clear();
     }
 
-    pub fn rng(&mut self) -> &mut JavaRandom {
+    pub(crate) fn rng(&mut self) -> &mut JavaRandom {
         &mut self.rng
     }
 
@@ -127,7 +124,7 @@ impl ParticleSystem {
     }
 
     /// `ParticleDigging` debris for a destroyed block (`addBlockDestroyEffects`, 4x4x4).
-    pub fn block_destroyed(&mut self, pos: BlockPos, block: u16, meta: u8) {
+    pub(crate) fn block_destroyed(&mut self, pos: BlockPos, block: u16, meta: u8) {
         let base = DVec3::new(pos.x as f64, pos.y as f64, pos.z as f64);
         for i in 0..4 {
             for j in 0..4 {
@@ -152,7 +149,7 @@ impl ParticleSystem {
     }
 
     /// `addBlockHitEffects`: one fragment on the struck face while mining.
-    pub fn block_hit(&mut self, pos: BlockPos, block: u16, meta: u8, face_normal: [i32; 3]) {
+    pub(crate) fn block_hit(&mut self, pos: BlockPos, block: u16, meta: u8, face_normal: [i32; 3]) {
         let mut p = DVec3::new(
             pos.x as f64 + self.rand() * 0.8 + 0.1,
             pos.y as f64 + self.rand() * 0.8 + 0.1,
@@ -175,7 +172,7 @@ impl ParticleSystem {
     }
 
     /// `ParticleFlame`: slow drift, shrinks over its life.
-    pub fn flame(&mut self, p: DVec3) {
+    pub(crate) fn flame(&mut self, p: DVec3) {
         // ParticleFlame keeps `motion * 0.01` of its (zero) spawn velocity.
         let mut l = self.base(ParticleKind::Flame, p, DVec3::ZERO);
         l.max_age = (8.0 / (self.rand() * 0.8 + 0.2)) as u32 + 4;
@@ -185,7 +182,7 @@ impl ParticleSystem {
     }
 
     /// `ParticleSmoke` (`scale` 1 = small, 2.5 = large).
-    pub fn smoke(&mut self, p: DVec3, scale: f32) {
+    pub(crate) fn smoke(&mut self, p: DVec3, scale: f32) {
         let kind = if scale > 1.5 {
             ParticleKind::LargeSmoke
         } else {
@@ -202,7 +199,7 @@ impl ParticleSystem {
     }
 
     /// `ParticleRain`: bounces off the ground once.
-    pub fn rain_splash(&mut self, p: DVec3) {
+    pub(crate) fn rain_splash(&mut self, p: DVec3) {
         let mut l = self.base(ParticleKind::RainSplash, p, DVec3::ZERO);
         l.vel = DVec3::new(
             self.spread(0.03),
@@ -216,7 +213,7 @@ impl ParticleSystem {
     }
 
     /// `ParticleSplash` when something enters water.
-    pub fn splash(&mut self, p: DVec3) {
+    pub(crate) fn splash(&mut self, p: DVec3) {
         let mut l = self.base(ParticleKind::Splash, p, DVec3::ZERO);
         l.vel = DVec3::new(
             self.spread(0.15),
@@ -229,7 +226,7 @@ impl ParticleSystem {
     }
 
     /// `ParticleBubble`: rises and pops at the water surface.
-    pub fn bubble(&mut self, p: DVec3) {
+    pub(crate) fn bubble(&mut self, p: DVec3) {
         let mut l = self.base(ParticleKind::Bubble, p, DVec3::ZERO);
         l.vel = DVec3::new(self.spread(0.02), self.rand() * 0.02, self.spread(0.02));
         l.gravity = -0.002;
@@ -240,7 +237,7 @@ impl ParticleSystem {
     }
 
     /// `ParticlePortal`: spirals from a random offset back into the portal block.
-    pub fn portal(&mut self, block_center: DVec3) {
+    pub(crate) fn portal(&mut self, block_center: DVec3) {
         let offset = DVec3::new(self.spread(1.0), self.spread(1.0) * 0.5, self.spread(1.0));
         let mut l = self.base(ParticleKind::Portal, block_center + offset, DVec3::ZERO);
         let tint = (self.rand() * 0.6 + 0.4) as f32;
@@ -251,7 +248,7 @@ impl ParticleSystem {
         self.push(l);
     }
 
-    pub fn lava_spark(&mut self, p: DVec3) {
+    pub(crate) fn lava_spark(&mut self, p: DVec3) {
         let mut l = self.base(ParticleKind::LavaSpark, p, DVec3::ZERO);
         l.vel = DVec3::new(
             self.spread(0.08),
@@ -263,21 +260,8 @@ impl ParticleSystem {
         self.push(l);
     }
 
-    pub fn drip(&mut self, p: DVec3, lava: bool) {
-        let kind = if lava {
-            ParticleKind::LavaDrip
-        } else {
-            ParticleKind::WaterDrip
-        };
-        let mut l = self.base(kind, p, DVec3::ZERO);
-        l.gravity = 0.06;
-        l.size *= 0.5;
-        l.max_age = 40;
-        self.push(l);
-    }
-
     /// `ParticleCrit` (critical hit) burst.
-    pub fn crit(&mut self, p: DVec3) {
+    pub(crate) fn crit(&mut self, p: DVec3) {
         for _ in 0..16 {
             let v = DVec3::new(self.spread(1.0), self.spread(1.0), self.spread(1.0));
             if v.length_squared() > 1.0 {
@@ -292,7 +276,7 @@ impl ParticleSystem {
     }
 
     /// `ParticleHeart`: floats upwards.
-    pub fn heart(&mut self, p: DVec3) {
+    pub(crate) fn heart(&mut self, p: DVec3) {
         let mut l = self.base(ParticleKind::Heart, p, DVec3::ZERO);
         l.vel = DVec3::new(self.spread(0.02), 0.1, self.spread(0.02));
         l.gravity = 0.0;
@@ -302,7 +286,7 @@ impl ParticleSystem {
     }
 
     /// Glowing firefly that wanders around a light source.
-    pub fn firefly(&mut self, p: DVec3, color: [f32; 3]) {
+    pub(crate) fn firefly(&mut self, p: DVec3, color: [f32; 3]) {
         let mut l = self.base(ParticleKind::Firefly, p, DVec3::ZERO);
         l.vel = DVec3::new(self.spread(0.02), self.spread(0.01), self.spread(0.02));
         l.color = [color[0], color[1], color[2], 1.0];
@@ -314,7 +298,7 @@ impl ParticleSystem {
 
     /// `ParticleExplode` cloud of an `Explosion` (`doExplosionB`): bright puffs and
     /// large smoke scattered over the blast radius.
-    pub fn explosion(&mut self, center: DVec3) {
+    pub(crate) fn explosion(&mut self, center: DVec3) {
         for _ in 0..16 {
             let off = DVec3::new(self.spread(2.0), self.spread(2.0), self.spread(2.0));
             let p = center + off;
@@ -332,7 +316,7 @@ impl ParticleSystem {
     }
 
     /// `ParticleNote`: a coloured note rising off a note block (`pitch` 0..24).
-    pub fn note(&mut self, p: DVec3, pitch: u8) {
+    pub(crate) fn note(&mut self, p: DVec3, pitch: u8) {
         let mut l = self.base(ParticleKind::Note, p, DVec3::ZERO);
         let t = f32::from(pitch) / 24.0;
         let c = |o: f32| ((t + o) * std::f32::consts::TAU).sin() * 0.65 + 0.35;
@@ -350,7 +334,7 @@ impl ParticleSystem {
     }
 
     /// A snowflake drifting down from above the camera (snow weather).
-    pub fn snowflake(&mut self, p: DVec3) {
+    pub(crate) fn snowflake(&mut self, p: DVec3) {
         let mut l = self.base(ParticleKind::Snowflake, p, DVec3::ZERO);
         l.vel = DVec3::new(
             self.spread(0.02),
@@ -364,7 +348,7 @@ impl ParticleSystem {
     }
 
     /// Spawn the client particles for one `bta_world` world particle event.
-    pub fn world_event(&mut self, e: &bta_world::sim::ParticleEvent) {
+    pub(crate) fn world_event(&mut self, e: &bta_world::sim::ParticleEvent) {
         use bta_world::sim::ParticleKind as K;
         let p = e.position;
         match e.kind {
@@ -392,7 +376,7 @@ impl ParticleSystem {
     }
 
     /// Advance every particle one game tick.
-    pub fn tick(&mut self, world: &World) {
+    pub(crate) fn tick(&mut self, world: &World) {
         let solid = |p: DVec3| {
             let id = world.block(block_at(p));
             id != 0 && world.blocks.is_collidable(id) && !world.blocks.is_liquid(id)
@@ -448,7 +432,7 @@ impl ParticleSystem {
     }
 
     /// Renderer particles interpolated to `partial` (0..=1).
-    pub fn render(&self, partial: f32) -> Vec<Particle> {
+    pub(crate) fn render(&self, partial: f32) -> Vec<Particle> {
         let t = f64::from(partial.clamp(0.0, 1.0));
         self.live
             .iter()
@@ -493,7 +477,7 @@ mod tests {
         for _ in 0..200 {
             ps.tick(&world);
         }
-        assert!(ps.is_empty(), "{} particles left", ps.len());
+        assert_eq!(ps.len(), 0);
         for _ in 0..(MAX_PARTICLES + 10) {
             ps.flame(DVec3::new(0.5, 100.0, 0.5));
         }

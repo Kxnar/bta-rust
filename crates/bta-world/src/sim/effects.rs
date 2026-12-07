@@ -36,30 +36,6 @@ impl Sim {
         }
         self.particles.push_back(ParticleEvent { kind, position });
     }
-    pub fn vignette_target(&self) -> f32 {
-        let b = self.player.bounds();
-        let v = self.player.position + DVec3::Y * ((b.max_y - b.min_y) * 0.66);
-        let p = BlockPos {
-            x: v.x.floor() as i32,
-            y: v.y.floor() as i32,
-            z: v.z.floor() as i32,
-        };
-        let packed = self.world.packed_light(p);
-        let sky = if self.world.generator.world_type.has_sky() {
-            packed >> 4
-        } else {
-            0
-        };
-        let level = sky.saturating_sub(self.sky_darkness(0.)).max(packed & 15);
-        1. - lighting::ramp_with_min(
-            level,
-            if self.world.generator.world_type.is_nether() {
-                0.15
-            } else {
-                0.05
-            },
-        )
-    }
     pub(super) fn play_note(&mut self, p: BlockPos, meta: u8) {
         if self
             .world

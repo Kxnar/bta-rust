@@ -15,12 +15,10 @@ use serde::Deserialize;
 use crate::atlas::{BlockTextureArray, MISSING_LAYER, MISSING_NAME};
 use crate::paths::namespaced;
 
-/// Face order shared with `bta-core`: down, up, north, south, west, east.
-pub const FACE_NAMES: [&str; 6] = ["down", "up", "north", "south", "west", "east"];
 const MAX_PARENT_DEPTH: usize = 32;
 const MAX_ALIAS_DEPTH: usize = 16;
 
-pub fn face_index(name: &str) -> Option<u8> {
+pub(crate) fn face_index(name: &str) -> Option<u8> {
     Some(match name {
         "down" | "bottom" => 0,
         "up" | "top" => 1,
@@ -35,28 +33,28 @@ pub fn face_index(name: &str) -> Option<u8> {
 // ------------------------------------------------------------------ raw JSON
 
 #[derive(Debug, Clone, Default, Deserialize)]
-pub struct RawModel {
-    pub parent: Option<String>,
+pub(crate) struct RawModel {
+    pub(crate) parent: Option<String>,
     #[serde(default)]
-    pub textures: BTreeMap<String, serde_json::Value>,
-    pub elements: Option<Vec<RawElement>>,
-    pub ambientocclusion: Option<bool>,
-    pub renderlayer: Option<serde_json::Value>,
+    pub(crate) textures: BTreeMap<String, serde_json::Value>,
+    pub(crate) elements: Option<Vec<RawElement>>,
+    pub(crate) ambientocclusion: Option<bool>,
+    pub(crate) renderlayer: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct RawElement {
-    pub from: [f32; 3],
-    pub to: [f32; 3],
+pub(crate) struct RawElement {
+    pub(crate) from: [f32; 3],
+    pub(crate) to: [f32; 3],
     #[serde(default = "yes")]
-    pub shade: bool,
-    pub rotation: Option<RawRotation>,
+    pub(crate) shade: bool,
+    pub(crate) rotation: Option<RawRotation>,
     #[serde(default)]
-    pub faces: BTreeMap<String, RawFace>,
+    pub(crate) faces: BTreeMap<String, RawFace>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct RawRotation {
+pub(crate) struct RawRotation {
     #[serde(default = "center")]
     pub origin: [f32; 3],
     pub axis: String,
@@ -67,13 +65,13 @@ pub struct RawRotation {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-pub struct RawFace {
-    pub uv: Option<[f32; 4]>,
-    pub texture: String,
-    pub cullface: Option<String>,
+pub(crate) struct RawFace {
+    pub(crate) uv: Option<[f32; 4]>,
+    pub(crate) texture: String,
+    pub(crate) cullface: Option<String>,
     #[serde(default)]
-    pub rotation: i32,
-    pub tintindex: Option<i32>,
+    pub(crate) rotation: i32,
+    pub(crate) tintindex: Option<i32>,
 }
 
 fn yes() -> bool {
@@ -86,7 +84,7 @@ fn center() -> [f32; 3] {
 /// All raw models keyed by namespaced id (`minecraft:block/stone`).
 #[derive(Debug, Default, Clone)]
 pub struct ModelLibrary {
-    pub raw: HashMap<String, RawModel>,
+    pub(crate) raw: HashMap<String, RawModel>,
     /// Files that failed to parse: `(id, error)`.
     pub errors: Vec<(String, String)>,
 }
@@ -113,7 +111,7 @@ impl ModelLibrary {
         Ok(lib)
     }
 
-    pub fn insert_json(&mut self, id: String, json: &[u8]) {
+    pub(crate) fn insert_json(&mut self, id: String, json: &[u8]) {
         match serde_json::from_slice::<RawModel>(json) {
             Ok(m) => {
                 self.raw.insert(id, m);
@@ -123,7 +121,7 @@ impl ModelLibrary {
     }
 
     /// Parent chain starting with `id` itself (leaf first).
-    pub fn chain(&self, id: &str) -> Vec<(&str, &RawModel)> {
+    pub(crate) fn chain(&self, id: &str) -> Vec<(&str, &RawModel)> {
         let mut out: Vec<(&str, &RawModel)> = Vec::new();
         let mut cur = namespaced(id);
         while out.len() < MAX_PARENT_DEPTH {
@@ -143,7 +141,7 @@ impl ModelLibrary {
     }
 
     /// Resolve a model: inherited textures, `#alias` references, elements and UVs.
-    pub fn resolve(&self, id: &str) -> Option<ResolvedBlockModel> {
+    pub(crate) fn resolve(&self, id: &str) -> Option<ResolvedBlockModel> {
         let chain = self.chain(id);
         if chain.is_empty() {
             return None;
@@ -218,7 +216,10 @@ fn texture_value(v: &serde_json::Value) -> Option<String> {
 }
 
 /// Follow `#alias` references through the merged texture map.
-pub fn resolve_texture_ref(reference: &str, textures: &BTreeMap<String, String>) -> Option<String> {
+pub(crate) fn resolve_texture_ref(
+    reference: &str,
+    textures: &BTreeMap<String, String>,
+) -> Option<String> {
     let mut cur = reference.to_string();
     for _ in 0..MAX_ALIAS_DEPTH {
         match cur.strip_prefix('#') {
@@ -319,7 +320,7 @@ pub enum Archetype {
 }
 
 impl Archetype {
-    pub fn parse(s: &str) -> Self {
+    pub(crate) fn parse(s: &str) -> Self {
         match s {
             "empty" => Self::Empty,
             "cube" => Self::Cube,
@@ -362,7 +363,7 @@ pub enum TintSource {
 }
 
 impl TintSource {
-    pub fn parse(s: &str) -> Self {
+    pub(crate) fn parse(s: &str) -> Self {
         match s {
             "none" | "" => Self::None,
             "grass" => Self::Grass,
@@ -424,12 +425,12 @@ pub struct BakedModel {
     pub id: String,
     pub ambient_occlusion: bool,
     pub render_layer: u8,
-    pub particle_layer: u16,
+    pub(crate) particle_layer: u16,
     pub elements: Vec<BakedElement>,
 }
 
 impl BakedModel {
-    pub fn bake(id: &str, m: &ResolvedBlockModel, atlas: &BlockTextureArray) -> Self {
+    pub(crate) fn bake(id: &str, m: &ResolvedBlockModel, atlas: &BlockTextureArray) -> Self {
         let elements = m
             .elements
             .iter()
@@ -478,7 +479,7 @@ pub struct BlockVisual {
 }
 
 impl BlockVisual {
-    pub const EMPTY: BlockVisual = BlockVisual {
+    pub(crate) const EMPTY: BlockVisual = BlockVisual {
         side_layers: [0; 6],
         model: NO_MODEL,
         archetype: Archetype::Empty,
@@ -494,11 +495,11 @@ pub struct BlockVisualLookup {
     meta_masks: Vec<u8>,
     extended: FxHashMap<(usize, u8), BlockVisual>,
     pub models: Vec<BakedModel>,
-    pub model_index: FxHashMap<String, u32>,
+    pub(crate) model_index: FxHashMap<String, u32>,
 }
 
 impl BlockVisualLookup {
-    pub fn build(
+    pub(crate) fn build(
         registry: &RegistryBundle,
         models: &BTreeMap<String, ResolvedBlockModel>,
         atlas: &BlockTextureArray,
@@ -598,10 +599,6 @@ impl BlockVisualLookup {
         } else {
             self.models.get(v.model as usize)
         }
-    }
-
-    pub fn block_capacity(&self) -> usize {
-        self.table.len() >> 4
     }
 }
 

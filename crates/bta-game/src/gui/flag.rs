@@ -15,57 +15,58 @@ use crate::tiles;
 use bta_world::{Sim, containers::Container};
 
 /// Flag canvas size in pixels (`TileEntityFlag`).
-pub const FLAG_W: i32 = 24;
-pub const FLAG_H: i32 = 16;
+pub(crate) const FLAG_W: i32 = 24;
+pub(crate) const FLAG_H: i32 = 16;
 /// `ScreenFlagEditor` panel size.
-pub const PANEL: [f32; 2] = [176.0, 195.0];
+pub(crate) const PANEL: [f32; 2] = [176.0, 195.0];
 /// Canvas origin inside the panel and the cell size.
-pub const CANVAS: [f32; 2] = [27.0, 8.0];
-pub const CELL: f32 = 4.0;
+pub(crate) const CANVAS: [f32; 2] = [27.0, 8.0];
+pub(crate) const CELL: f32 = 4.0;
 
 /// Tool indices in `ScreenFlagEditor` order.
-pub mod tool {
-    pub const BRUSH_1: u8 = 0;
-    pub const BRUSH_2: u8 = 1;
-    pub const BRUSH_3: u8 = 2;
-    pub const FILL: u8 = 3;
-    pub const RECTANGLE: u8 = 4;
-    pub const ELLIPSE: u8 = 5;
-    pub const LINE: u8 = 6;
-    pub const COUNT: u8 = 7;
+pub(crate) mod tool {
+    #[cfg(test)]
+    pub(crate) const BRUSH_2: u8 = 1;
+    pub(crate) const BRUSH_3: u8 = 2;
+    pub(crate) const FILL: u8 = 3;
+    pub(crate) const RECTANGLE: u8 = 4;
+    pub(crate) const ELLIPSE: u8 = 5;
+    #[cfg(test)]
+    pub(crate) const LINE: u8 = 6;
+    pub(crate) const COUNT: u8 = 7;
 }
 
 /// Tool button rectangle (panel-relative): `(12 + 22 i, 76, 20, 20)`.
-pub fn tool_rect(i: u8) -> [f32; 4] {
+pub(crate) fn tool_rect(i: u8) -> [f32; 4] {
     [12.0 + 22.0 * f32::from(i), 76.0, 20.0, 20.0]
 }
 
 /// Dye slot `i` item position (panel-relative).
-pub fn dye_slot(i: u8) -> [f32; 2] {
+pub(crate) fn dye_slot(i: u8) -> [f32; 2] {
     [129.0, 10.0 + 22.0 * f32::from(i)]
 }
 
 /// Selection border of dye slot `i` (panel-relative, `UV (176, 0, 20, 20)`).
-pub fn dye_border(i: u8) -> [f32; 2] {
+pub(crate) fn dye_border(i: u8) -> [f32; 2] {
     [127.0, 8.0 + 22.0 * f32::from(i)]
 }
 
 /// Clickable `1`/`2`/`3` label of dye slot `i` (panel-relative): drawn at
 /// `(150, 12 + 22 i)`, hit box `ceil(width) + 4` by 12.
-pub fn label_rect(i: u8, text_w: f32) -> [f32; 4] {
+pub(crate) fn label_rect(i: u8, text_w: f32) -> [f32; 4] {
     [150.0, 12.0 + 22.0 * f32::from(i), text_w.ceil() + 4.0, 12.0]
 }
 
 /// Flip button (button 50) rectangle.
-pub const FLIP_RECT: [f32; 4] = [12.0, 61.0, 12.0, 12.0];
+pub(crate) const FLIP_RECT: [f32; 4] = [12.0, 61.0, 12.0, 12.0];
 
 /// `ScreenFlagEditor` state.
 #[derive(Clone, Debug, Default)]
-pub struct FlagEditor {
+pub(crate) struct FlagEditor {
     /// Selected tool (`tool::*`), starts at the 1 px brush.
-    pub tool: u8,
+    pub(crate) tool: u8,
     /// Selected dye slot (0..3), starts at 0.
-    pub color: u8,
+    pub(crate) color: u8,
     drag: Option<FlagDrag>,
 }
 
@@ -79,14 +80,14 @@ struct FlagDrag {
 
 impl FlagEditor {
     /// Select dye slot `i` (label click or number key `1`/`2`/`3`).
-    pub fn select_color(&mut self, i: u8) {
+    pub(crate) fn select_color(&mut self, i: u8) {
         if i < 3 {
             self.color = i;
         }
     }
 
     /// Select a tool (the selected tool's button is disabled).
-    pub fn select_tool(&mut self, t: u8) {
+    pub(crate) fn select_tool(&mut self, t: u8) {
         if t < tool::COUNT {
             self.tool = t;
             self.drag = None;
@@ -95,7 +96,12 @@ impl FlagEditor {
 
     /// A canvas press at `cell`: brushes and fill paint at once, shapes start.
     /// Returns the cells to write and the value.
-    pub fn press(&mut self, cell: (i32, i32), left: bool, grid: &[u8]) -> Option<(Vec<usize>, u8)> {
+    pub(crate) fn press(
+        &mut self,
+        cell: (i32, i32),
+        left: bool,
+        grid: &[u8],
+    ) -> Option<(Vec<usize>, u8)> {
         let value = if left { self.color + 1 } else { 0 };
         self.drag = Some(FlagDrag {
             start: cell,
@@ -114,7 +120,7 @@ impl FlagEditor {
 
     /// The cursor moved to `cell` with the button held: brushes stamp from the last
     /// cell (joined by a line when it jumped more than one cell).
-    pub fn drag_to(&mut self, cell: (i32, i32)) -> Option<(Vec<usize>, u8)> {
+    pub(crate) fn drag_to(&mut self, cell: (i32, i32)) -> Option<(Vec<usize>, u8)> {
         let d = self.drag.as_mut()?;
         if self.tool > tool::BRUSH_3 || cell == d.last {
             return None;
@@ -131,7 +137,7 @@ impl FlagEditor {
     }
 
     /// The shape preview while dragging to `cell`.
-    pub fn preview(&self, cell: (i32, i32)) -> Vec<usize> {
+    pub(crate) fn preview(&self, cell: (i32, i32)) -> Vec<usize> {
         match self.drag {
             Some(d) if self.tool >= tool::RECTANGLE => shape(self.tool, d.start, cell),
             _ => vec![],
@@ -139,19 +145,19 @@ impl FlagEditor {
     }
 
     /// Button released at `cell`: shapes commit.
-    pub fn release(&mut self, cell: (i32, i32)) -> Option<(Vec<usize>, u8)> {
+    pub(crate) fn release(&mut self, cell: (i32, i32)) -> Option<(Vec<usize>, u8)> {
         let d = self.drag.take()?;
         (self.tool >= tool::RECTANGLE).then(|| (shape(self.tool, d.start, cell), d.value))
     }
 
-    pub fn dragging(&self) -> bool {
+    pub(crate) fn dragging(&self) -> bool {
         self.drag.is_some()
     }
 }
 
 /// Canvas cell under a GUI point, with Java's truncating division (a press 1-3 px
 /// left of / above the canvas maps to cell 0).
-pub fn flag_cell(mouse: [f32; 2], canvas: [f32; 2]) -> (i32, i32) {
+pub(crate) fn flag_cell(mouse: [f32; 2], canvas: [f32; 2]) -> (i32, i32) {
     (
         ((mouse[0] - canvas[0]) as i32) / 4,
         ((mouse[1] - canvas[1]) as i32) / 4,
@@ -168,7 +174,7 @@ fn idx(x: i32, y: i32) -> usize {
 
 /// Dominant-axis Bresenham from `a` to `b` (inclusive): the error starts at
 /// `2 |minor| - major` and the minor axis only advances while it is positive.
-pub fn bresenham(a: (i32, i32), b: (i32, i32)) -> Vec<(i32, i32)> {
+pub(crate) fn bresenham(a: (i32, i32), b: (i32, i32)) -> Vec<(i32, i32)> {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let x_major = dx.abs() >= dy.abs();
     let (major, minor) = if x_major {
@@ -201,7 +207,7 @@ pub fn bresenham(a: (i32, i32), b: (i32, i32)) -> Vec<(i32, i32)> {
 }
 
 /// Brush stamp offsets for thickness 1, 2 or 3: `0`, `[0, 1]`, `[-1, 1]` per axis.
-pub fn brush_offsets(size: u8) -> std::ops::RangeInclusive<i32> {
+pub(crate) fn brush_offsets(size: u8) -> std::ops::RangeInclusive<i32> {
     match size {
         0 | 1 => 0..=0,
         2 => 0..=1,
@@ -210,7 +216,7 @@ pub fn brush_offsets(size: u8) -> std::ops::RangeInclusive<i32> {
 }
 
 /// Stamp a brush of `size` at every Bresenham point from `a` to `b`, clipped.
-pub fn brush_line(size: u8, a: (i32, i32), b: (i32, i32)) -> Vec<usize> {
+pub(crate) fn brush_line(size: u8, a: (i32, i32), b: (i32, i32)) -> Vec<usize> {
     let mut out = vec![];
     for (x, y) in bresenham(a, b) {
         for oy in brush_offsets(size) {
@@ -226,7 +232,7 @@ pub fn brush_line(size: u8, a: (i32, i32), b: (i32, i32)) -> Vec<usize> {
 }
 
 /// 4-connected flood fill of the region matching the pixel at `at`.
-pub fn flood_fill(grid: &[u8], at: (i32, i32), value: u8) -> Vec<usize> {
+pub(crate) fn flood_fill(grid: &[u8], at: (i32, i32), value: u8) -> Vec<usize> {
     if !inside(at.0, at.1) {
         return vec![];
     }
@@ -250,7 +256,7 @@ pub fn flood_fill(grid: &[u8], at: (i32, i32), value: u8) -> Vec<usize> {
 
 /// Cells of a shape tool (rectangle outline, ellipse outline, 1 px line) between
 /// the press cell `a` and `b`, clipped to the canvas.
-pub fn shape(tool_id: u8, a: (i32, i32), b: (i32, i32)) -> Vec<usize> {
+pub(crate) fn shape(tool_id: u8, a: (i32, i32), b: (i32, i32)) -> Vec<usize> {
     let mut out = vec![];
     let mut put = |x: i32, y: i32| {
         if inside(x, y) && !out.contains(&idx(x, y)) {

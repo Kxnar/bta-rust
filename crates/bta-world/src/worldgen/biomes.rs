@@ -1,37 +1,37 @@
 use super::ChunkData;
 use crate::ids::*;
 use bta_core::noise::{FractalNoise2D, SimplexNoise};
-pub const RAINFOREST: i8 = 33;
-pub const SWAMPLAND: i8 = 37;
-pub const SEASONAL_FOREST: i8 = 35;
-pub const FOREST: i8 = 15;
-pub const GRASSLANDS: i8 = 17;
-pub const OUTBACK: i8 = 30;
-pub const SHRUBLAND: i8 = 36;
-pub const TAIGA: i8 = 39;
-pub const BOREAL_FOREST: i8 = 11;
-pub const DESERT: i8 = 14;
-pub const PLAINS: i8 = 32;
-pub const GLACIER: i8 = 16;
-pub const TUNDRA: i8 = 40;
-pub const MEADOW: i8 = 29;
-pub const BIRCH_FOREST: i8 = 10;
-pub const RETRO: i8 = 34;
-pub const HELL: i8 = 18;
-pub const SWAMPLAND_MUDDY: i8 = 38;
-pub const OUTBACK_GRASSY: i8 = 31;
-pub const CAATINGA: i8 = 12;
-pub const CAATINGA_PLAINS: i8 = 13;
-pub const LEGACY_DESERT: i8 = 19;
-pub const LEGACY_FOREST: i8 = 20;
-pub const LEGACY_PLAINS: i8 = 21;
-pub const LEGACY_RAINFOREST: i8 = 22;
-pub const LEGACY_SAVANNA: i8 = 23;
-pub const LEGACY_SEASONAL_FOREST: i8 = 24;
-pub const LEGACY_SHRUBLAND: i8 = 25;
-pub const LEGACY_SWAMPLAND: i8 = 26;
-pub const LEGACY_TAIGA: i8 = 27;
-pub const LEGACY_TUNDRA: i8 = 28;
+pub(crate) const RAINFOREST: i8 = 33;
+pub(crate) const SWAMPLAND: i8 = 37;
+pub(crate) const SEASONAL_FOREST: i8 = 35;
+pub(crate) const FOREST: i8 = 15;
+pub(crate) const GRASSLANDS: i8 = 17;
+pub(crate) const OUTBACK: i8 = 30;
+pub(crate) const SHRUBLAND: i8 = 36;
+pub(crate) const TAIGA: i8 = 39;
+pub(crate) const BOREAL_FOREST: i8 = 11;
+pub(crate) const DESERT: i8 = 14;
+pub(crate) const PLAINS: i8 = 32;
+pub(crate) const GLACIER: i8 = 16;
+pub(crate) const TUNDRA: i8 = 40;
+pub(crate) const MEADOW: i8 = 29;
+pub(crate) const BIRCH_FOREST: i8 = 10;
+pub(crate) const RETRO: i8 = 34;
+pub(crate) const HELL: i8 = 18;
+pub(crate) const SWAMPLAND_MUDDY: i8 = 38;
+pub(crate) const OUTBACK_GRASSY: i8 = 31;
+pub(crate) const CAATINGA: i8 = 12;
+pub(crate) const CAATINGA_PLAINS: i8 = 13;
+pub(crate) const LEGACY_DESERT: i8 = 19;
+pub(crate) const LEGACY_FOREST: i8 = 20;
+pub(crate) const LEGACY_PLAINS: i8 = 21;
+pub(crate) const LEGACY_RAINFOREST: i8 = 22;
+pub(crate) const LEGACY_SAVANNA: i8 = 23;
+pub(crate) const LEGACY_SEASONAL_FOREST: i8 = 24;
+pub(crate) const LEGACY_SHRUBLAND: i8 = 25;
+pub(crate) const LEGACY_SWAMPLAND: i8 = 26;
+pub(crate) const LEGACY_TAIGA: i8 = 27;
+pub(crate) const LEGACY_TUNDRA: i8 = 28;
 fn key(id: i8) -> &'static str {
     match id {
         LEGACY_DESERT => "minecraft:overworld.legacy.desert",
@@ -94,7 +94,7 @@ pub(super) struct Climate {
     fields: [FractalNoise2D<SimplexNoise>; 4],
 }
 impl Climate {
-    pub fn new(seed: i64, kind: super::WorldType) -> Self {
+    pub(crate) fn new(seed: i64, kind: super::WorldType) -> Self {
         let beta = kind == super::WorldType::OverworldBeta173;
         Self {
             kind,
@@ -122,7 +122,7 @@ impl Climate {
             }),
         }
     }
-    pub fn fill(&self, c: &mut ChunkData) -> [i8; 256] {
+    pub(crate) fn fill(&self, c: &mut ChunkData) -> [i8; 256] {
         let origin = [c.x_pos, c.z_pos].map(|v| f64::from(v.wrapping_mul(16)));
         let sample = |index: usize, scale: f64| {
             let mut out = [0.; 256];

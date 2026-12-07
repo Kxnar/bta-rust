@@ -5,7 +5,7 @@ impl Sim {
     pub fn mounted_entity(&self) -> Option<u64> {
         self.mounted
     }
-    pub fn dismount(&mut self) {
+    pub(crate) fn dismount(&mut self) {
         self.mounted = None;
         if let Some(pos) = self.seated.take() {
             self.world
@@ -244,7 +244,7 @@ impl Sim {
 
 impl Sim {
     /// Fire the optional bouncing projectile using the same loaded cannon and wear rules.
-    pub fn fire_bouncy_cannonball(&mut self) -> bool {
+    pub(crate) fn fire_bouncy_cannonball(&mut self) -> bool {
         !self.player.dead
             && self
                 .inventory

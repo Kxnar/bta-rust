@@ -104,11 +104,9 @@ pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<
             Ok(Request::Play(_)) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
-        controls.active_voices.store(voices.len(), Relaxed);
     }
 
     controls.available.store(false, Relaxed);
-    controls.active_voices.store(0, Relaxed);
     controls.music_playing.store(false, Relaxed);
 }
 
@@ -344,14 +342,12 @@ mod tests {
         let assets = PreparedAssets::load_default().expect("load prepared BTA cache");
         let engine = crate::AudioEngine::new(&assets, true);
         assert!(!engine.is_available());
-        assert_eq!(engine.master_volume(), 1.0);
+        assert_eq!(engine.controls.master(), 1.0);
         engine.set_master_volume(2.0);
-        assert_eq!(engine.master_volume(), 1.0);
+        assert_eq!(engine.controls.master(), 1.0);
         engine.set_master_volume(0.4);
         engine.set_master_volume(f32::NAN);
-        engine.set_muted(true);
-        assert_eq!(engine.master_volume(), 0.4);
-        engine.set_muted(false);
+        assert_eq!(engine.controls.master(), 0.4);
 
         let mut rng = JavaRandom::new(42);
         let mut cache = HashMap::new();
@@ -397,11 +393,10 @@ mod tests {
             );
         }
         engine.set_category_volume(crate::Category::Music, 0.25);
-        assert_eq!(engine.category_volume(crate::Category::Music), 0.25);
+        assert!((engine.controls.music_gain() - 0.1).abs() < 1e-6);
+        assert!((engine.controls.gain() - 0.4).abs() < 1e-6);
         engine.play_music("music.bta.overworld");
         assert!(!engine.is_music_playing());
         engine.play_event("missing.event", 1.0, 1.0);
-        engine.play_block_sound("glass", true, Some([0.0; 3]), [0.0; 3]);
-        assert_eq!(engine.active_voice_count(), 0);
     }
 }

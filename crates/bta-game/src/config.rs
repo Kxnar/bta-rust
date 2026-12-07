@@ -14,11 +14,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub const APP_DIR: &str = "bta-rust";
+pub(crate) const APP_DIR: &str = "bta-rust";
 const CONFIG_FILE: &str = "config.json";
 
 /// `$XDG_CONFIG_HOME/bta-rust` (falls back to `~/.config/bta-rust`).
-pub fn config_dir() -> PathBuf {
+pub(crate) fn config_dir() -> PathBuf {
     dirs::config_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
         .unwrap_or_else(|| PathBuf::from("."))
@@ -26,7 +26,7 @@ pub fn config_dir() -> PathBuf {
 }
 
 /// `$XDG_DATA_HOME/bta-rust` (falls back to `~/.local/share/bta-rust`).
-pub fn data_dir() -> PathBuf {
+pub(crate) fn data_dir() -> PathBuf {
     dirs::data_dir()
         .or_else(|| dirs::home_dir().map(|h| h.join(".local/share")))
         .unwrap_or_else(|| PathBuf::from("."))
@@ -37,82 +37,86 @@ pub fn data_dir() -> PathBuf {
 /// newer config files both load.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct GameConfig {
-    pub render_distance: u32,
-    pub fov: f32,
-    pub vsync: bool,
-    pub smooth_lighting: bool,
-    pub greedy_meshing: bool,
-    pub gpu_culling: bool,
-    pub colorized_lightmap: bool,
-    pub master_volume: f32,
-    pub mouse_sensitivity: f32,
-    pub force_software_gpu: bool,
-    pub selected_bta_source: Option<PathBuf>,
+pub(crate) struct GameConfig {
+    pub(crate) render_distance: u32,
+    pub(crate) fov: f32,
+    pub(crate) vsync: bool,
+    pub(crate) smooth_lighting: bool,
+    pub(crate) greedy_meshing: bool,
+    pub(crate) gpu_culling: bool,
+    pub(crate) colorized_lightmap: bool,
+    pub(crate) master_volume: f32,
+    pub(crate) mouse_sensitivity: f32,
+    pub(crate) force_software_gpu: bool,
+    pub(crate) selected_bta_source: Option<PathBuf>,
     /// Offline profile name written to new player records.
-    pub profile_name: String,
+    pub(crate) profile_name: String,
     /// Native world directory name last launched from the launcher.
-    pub last_world: Option<String>,
+    pub(crate) last_world: Option<String>,
     /// Music category volume (multiplied by `master_volume`).
-    pub music_volume: f32,
+    pub(crate) music_volume: f32,
     /// Sound-effect category volume (multiplied by `master_volume`).
-    pub sfx_volume: f32,
+    pub(crate) sfx_volume: f32,
     /// Java `GameSettings.BRIGHTNESS` (`0.0` Moody, `0.5` Default, `1.0` Bright): the
     /// lightmap curve uses `k = brightness - 0.5`.
-    pub brightness: f32,
+    pub(crate) brightness: f32,
     /// Java `GameSettings.GAMMA` (`0.0..=1.0`, default `0.5`, shown as `int(200 * g)%`):
     /// the post pass applies `pow(rgb, 1.5 - gamma)`.
-    pub gamma: f32,
+    pub(crate) gamma: f32,
     /// Java `GameSettings.COLORBLINDNESS_FIX`: 0 None, 1 Protanopia, 2 Deuteranopia,
     /// 3 Tritanopia, 4 Grayscale.
-    pub colorblind: u8,
+    pub(crate) colorblind: u8,
     /// Java `GameSettings.GUI_SCALE`: `0` = Auto (the largest that fits), else `n`x
     /// capped by the maximum (see [`crate::gui::scaled_resolution`]).
-    pub gui_scale: u32,
+    pub(crate) gui_scale: u32,
     /// Draw the BTA HUD vignette.
-    pub vignette: bool,
+    pub(crate) vignette: bool,
     /// Action name -> winit `KeyCode` debug name (see [`KEYBINDS`]).
-    pub keybinds: BTreeMap<String, String>,
+    pub(crate) keybinds: BTreeMap<String, String>,
     /// `GameSettings.FLIGHT_SMOOTHNESS` (`0..=1`, default `0.5`).
-    pub flight_smoothness: f32,
+    pub(crate) flight_smoothness: f32,
     /// `GameSettings.PLACEMENT_MODE`: 0 Default, 1 Auto, 2 Horizontal, 3 Vertical.
-    pub placement_mode: u8,
+    pub(crate) placement_mode: u8,
     /// `GameSettings.AUTO_HIT`: holding attack keeps swinging at entities.
-    pub auto_hit: bool,
+    pub(crate) auto_hit: bool,
     /// `GameSettings.EASY_BRIDGE`.
-    pub easy_bridge: bool,
+    pub(crate) easy_bridge: bool,
     /// `GameSettings.EASY_BRIDGE_OUTLINE`.
-    pub easy_bridge_outline: bool,
+    pub(crate) easy_bridge_outline: bool,
     /// `GameSettings.VIEW_BOBBING`.
-    pub view_bobbing: bool,
+    pub(crate) view_bobbing: bool,
     /// `GameSettings.ITEM_CLUMPING`.
-    pub item_clumping: bool,
+    pub(crate) item_clumping: bool,
     /// `GameSettings.TOGGLE_SNEAKING`.
-    pub toggle_sneaking: bool,
+    pub(crate) toggle_sneaking: bool,
     /// `GameSettings.IMMERSIVE_MODE`: 0 full HUD, 1 hide HUD (keep outline), 2 hide all.
-    pub immersive_mode: u8,
+    pub(crate) immersive_mode: u8,
     /// `GameSettings.DIFFICULTY`: 0 Peaceful, 1 Easy, 2 Normal, 3 Hard.
-    pub difficulty: u8,
+    pub(crate) difficulty: u8,
     /// `GameSettings.INVERT_MOUSE`.
-    pub invert_mouse: bool,
+    pub(crate) invert_mouse: bool,
     /// HUD info overlays toggled from the inventory icons: compass/coords, facing,
     /// clock, calendar/season, biome, weather.
-    pub overlays: [bool; 6],
+    pub(crate) overlays: [bool; 6],
     /// Further BTA options that are stored and shown on the Options screen but have
     /// no renderer hook yet (key -> value; see `gui::options`).
-    pub extra: BTreeMap<String, f32>,
-    /// Config schema version (older files stored brightness as the raw curve `k`).
-    #[serde(default)]
-    pub config_version: u32,
+    pub(crate) extra: BTreeMap<String, f32>,
+    /// Config schema version.
+    #[serde(default = "default_config_version")]
+    pub(crate) config_version: u32,
 }
 
 /// Current [`GameConfig::config_version`].
-pub const CONFIG_VERSION: u32 = 2;
+pub(crate) const CONFIG_VERSION: u32 = 2;
+
+fn default_config_version() -> u32 {
+    CONFIG_VERSION
+}
 
 /// Remappable controls: `(action, label, default winit KeyCode name)`, with the
 /// BTA 8.0.1 `GameSettings` defaults (`R` guidebook/recipe, `U` usage, `Tab` hotbar
 /// row, `Left Ctrl` fly, `P` photo mode, `C` zoom). An empty key is unbound.
-pub const KEYBINDS: &[(&str, &str, &str)] = &[
+pub(crate) const KEYBINDS: &[(&str, &str, &str)] = &[
     ("forward", "Forward", "KeyW"),
     ("left", "Left", "KeyA"),
     ("back", "Back", "KeyS"),
@@ -143,7 +147,7 @@ pub const KEYBINDS: &[(&str, &str, &str)] = &[
 ];
 
 /// Display name of a winit `KeyCode` debug name (`KeyW` -> `W`, `ShiftLeft` -> `LSHIFT`).
-pub fn key_display(code: &str) -> String {
+pub(crate) fn key_display(code: &str) -> String {
     if let Some(k) = code.strip_prefix("Key") {
         return k.to_string();
     }
@@ -211,11 +215,9 @@ impl Default for GameConfig {
     }
 }
 
-pub const RENDER_DISTANCE_RANGE: std::ops::RangeInclusive<u32> = 2..=32;
-/// The Options screen slider (BTA's 2..24 chunks; the CLI accepts up to 32).
-pub const OPTIONS_RENDER_DISTANCE: std::ops::RangeInclusive<u32> = 2..=24;
+pub(crate) const RENDER_DISTANCE_RANGE: std::ops::RangeInclusive<u32> = 2..=32;
 
-pub fn default_keybinds() -> BTreeMap<String, String> {
+pub(crate) fn default_keybinds() -> BTreeMap<String, String> {
     KEYBINDS
         .iter()
         .map(|(a, _, k)| (a.to_string(), k.to_string()))
@@ -223,30 +225,12 @@ pub fn default_keybinds() -> BTreeMap<String, String> {
 }
 
 impl GameConfig {
-    pub fn default_path() -> PathBuf {
+    pub(crate) fn default_path() -> PathBuf {
         config_dir().join(CONFIG_FILE)
     }
 
     /// Clamp out-of-range values (hand-edited files) to something the game can run.
-    pub fn sanitized(mut self) -> Self {
-        if self.config_version < 2 {
-            // Version 1 stored brightness as the raw lightmap coefficient `k`
-            // (0 = Java Default); Java's option is `k + 0.5`.
-            if self.brightness.is_finite() {
-                self.brightness = (self.brightness + 0.5).min(1.0);
-            }
-            // BTA 8.0.1 moved the guidebook to R and Left Ctrl to fly/noclip.
-            if self.keybinds.get("guidebook").map(String::as_str) == Some("KeyG") {
-                self.keybinds.insert("guidebook".into(), "KeyR".into());
-            }
-            if self.keybinds.get("sprint").map(String::as_str) == Some("ControlLeft") {
-                self.keybinds.insert("sprint".into(), String::new());
-            }
-            if self.keybinds.get("achievements").map(String::as_str) == Some("KeyL") {
-                self.keybinds.insert("achievements".into(), String::new());
-            }
-            self.config_version = CONFIG_VERSION;
-        }
+    pub(crate) fn sanitized(mut self) -> Self {
         self.render_distance = self
             .render_distance
             .clamp(*RENDER_DISTANCE_RANGE.start(), *RENDER_DISTANCE_RANGE.end());
@@ -296,7 +280,7 @@ impl GameConfig {
     }
 
     /// Key (winit `KeyCode` debug name) bound to `action`.
-    pub fn key_for(&self, action: &str) -> &str {
+    pub(crate) fn key_for(&self, action: &str) -> &str {
         self.keybinds.get(action).map_or_else(
             || {
                 KEYBINDS
@@ -308,16 +292,8 @@ impl GameConfig {
         )
     }
 
-    /// Actions bound to `key` (several actions may share a key).
-    pub fn actions_for<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {
-        KEYBINDS
-            .iter()
-            .map(|(a, _, _)| *a)
-            .filter(move |a| self.key_for(a) == key)
-    }
-
     /// Load from `path`; a missing file yields defaults.
-    pub fn load_from(path: &Path) -> Result<Self> {
+    pub(crate) fn load_from(path: &Path) -> Result<Self> {
         match fs::read(path) {
             Ok(bytes) => Ok(serde_json::from_slice::<Self>(&bytes)
                 .with_context(|| format!("parsing {}", path.display()))?
@@ -327,19 +303,15 @@ impl GameConfig {
         }
     }
 
-    pub fn load() -> Result<Self> {
+    pub(crate) fn load() -> Result<Self> {
         Self::load_from(&Self::default_path())
     }
 
     /// Atomically write pretty JSON to `path` (temp file + rename).
-    pub fn save_to(&self, path: &Path) -> Result<()> {
+    pub(crate) fn save_to(&self, path: &Path) -> Result<()> {
         let mut json = serde_json::to_vec_pretty(self)?;
         json.push(b'\n');
         write_atomic(path, &json)
-    }
-
-    pub fn save(&self) -> Result<()> {
-        self.save_to(&Self::default_path())
     }
 }
 
@@ -358,21 +330,21 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 
 /// Metadata read from a world's `level.dat` and overworld `dimension.dat`.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub struct WorldSummary {
+pub(crate) struct WorldSummary {
     /// Directory name inside the saves root (the stable identifier).
-    pub dir_name: String,
-    pub path: PathBuf,
+    pub(crate) dir_name: String,
+    pub(crate) path: PathBuf,
     /// `LevelName` from `level.dat`.
-    pub name: String,
-    pub seed: i64,
+    pub(crate) name: String,
+    pub(crate) seed: i64,
     /// Milliseconds since the Unix epoch (`LastPlayed`).
-    pub last_played: i64,
+    pub(crate) last_played: i64,
     /// Overworld world type key such as `minecraft:overworld.default`.
-    pub world_type: String,
+    pub(crate) world_type: String,
 }
 
 impl WorldSummary {
-    pub fn read(path: &Path) -> Result<Self> {
+    pub(crate) fn read(path: &Path) -> Result<Self> {
         let level = LevelData::from_world_dir(path)
             .with_context(|| format!("reading level.dat in {}", path.display()))?;
         let world_type = DimensionData::from_world_dir(path, 0)
@@ -394,23 +366,23 @@ impl WorldSummary {
 
 /// A world discovered in a Prism Launcher instance. Never modified.
 #[derive(Clone, Debug, Serialize)]
-pub struct PrismWorldSummary {
-    pub instance: String,
-    pub dir_name: String,
-    pub path: PathBuf,
+pub(crate) struct PrismWorldSummary {
+    pub(crate) instance: String,
+    pub(crate) dir_name: String,
+    pub(crate) path: PathBuf,
     /// `None` when `level.dat` could not be parsed.
-    pub summary: Option<WorldSummary>,
+    pub(crate) summary: Option<WorldSummary>,
 }
 
 impl PrismWorldSummary {
     /// `instance/world`, the reference accepted by `launcher --import-prism`.
-    pub fn reference(&self) -> String {
+    pub(crate) fn reference(&self) -> String {
         format!("{}/{}", self.instance, self.dir_name)
     }
 }
 
 /// Reject names that could escape the saves directory or confuse other tools.
-pub fn validate_world_dir_name(name: &str) -> Result<()> {
+pub(crate) fn validate_world_dir_name(name: &str) -> Result<()> {
     ensure!(!name.trim().is_empty(), "world name must not be empty");
     ensure!(
         name.len() <= 128,
@@ -429,87 +401,32 @@ pub fn validate_world_dir_name(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// Java `WorldConfiguration.getFolderName`: trim, fall back to `New World` when
-/// empty, replace ``[\/\n\r\t\0\f`?*\\<>|":]`` with `_`, then probe `name`,
-/// `name (1)`, `name (2)`, ... until `taken` reports a free directory.
-pub fn unique_folder_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
-    let trimmed = name.trim();
-    let base: String = if trimmed.is_empty() {
-        "New World"
-    } else {
-        trimmed
-    }
-    .chars()
-    .map(|c| {
-        if matches!(
-            c,
-            '/' | '\n'
-                | '\r'
-                | '\t'
-                | '\0'
-                | '\x0c'
-                | '`'
-                | '?'
-                | '*'
-                | '\\'
-                | '<'
-                | '>'
-                | '|'
-                | '"'
-                | ':'
-        ) || c.is_control()
-        {
-            '_'
-        } else {
-            c
-        }
-    })
-    .collect();
-    // A leading dot would hide the directory (and `..` escape the root).
-    let base = match base.strip_prefix('.') {
-        Some(rest) => format!("_{rest}"),
-        None => base,
-    };
-    let base: String = base.chars().take(120).collect();
-    if !taken(&base) {
-        return base;
-    }
-    (1u32..)
-        .map(|i| format!("{base} ({i})"))
-        .find(|n| !taken(n))
-        .expect("unbounded suffix search")
-}
-
 /// Native world library rooted at `$XDG_DATA_HOME/bta-rust/saves`.
 #[derive(Clone, Debug)]
-pub struct WorldManager {
+pub(crate) struct WorldManager {
     root: PathBuf,
 }
 
 impl WorldManager {
-    pub fn new(root: impl Into<PathBuf>) -> Self {
+    pub(crate) fn new(root: impl Into<PathBuf>) -> Self {
         Self { root: root.into() }
     }
 
-    pub fn default_root() -> PathBuf {
+    pub(crate) fn default_root() -> PathBuf {
         data_dir().join("saves")
     }
 
-    pub fn open_default() -> Self {
+    pub(crate) fn open_default() -> Self {
         Self::new(Self::default_root())
     }
 
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    pub fn world_path(&self, dir_name: &str) -> Result<PathBuf> {
+    pub(crate) fn world_path(&self, dir_name: &str) -> Result<PathBuf> {
         validate_world_dir_name(dir_name)?;
         Ok(self.root.join(dir_name))
     }
 
     /// Native worlds with a readable `level.dat`, most recently played first.
-    pub fn list_native(&self) -> Result<Vec<WorldSummary>> {
+    pub(crate) fn list_native(&self) -> Result<Vec<WorldSummary>> {
         let entries = match fs::read_dir(&self.root) {
             Ok(e) => e,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(vec![]),
@@ -537,7 +454,7 @@ impl WorldManager {
 
     /// Resolve `name_or_path`: an existing directory path wins, then a native directory
     /// name, then a unique `LevelName` match.
-    pub fn resolve(&self, name_or_path: &str) -> Result<PathBuf> {
+    pub(crate) fn resolve(&self, name_or_path: &str) -> Result<PathBuf> {
         let as_path = Path::new(name_or_path);
         if as_path.join("level.dat").is_file() {
             return Ok(as_path.to_owned());
@@ -564,7 +481,12 @@ impl WorldManager {
     }
 
     /// Create and initialize a new native world (spawn chunk generated and saved).
-    pub fn create_world(&self, dir_name: &str, seed: i64, kind: WorldType) -> Result<WorldSummary> {
+    pub(crate) fn create_world(
+        &self,
+        dir_name: &str,
+        seed: i64,
+        kind: WorldType,
+    ) -> Result<WorldSummary> {
         let path = self.world_path(dir_name)?;
         ensure!(
             !path.exists(),
@@ -577,36 +499,9 @@ impl WorldManager {
         WorldSummary::read(&path)
     }
 
-    /// [`unique_folder_name`] against this saves root: Create World never refuses an
-    /// existing name, it picks `New World (1)`, `New World (2)`, ...
-    pub fn unique_dir_name(&self, name: &str) -> String {
-        unique_folder_name(name, |n| self.root.join(n).exists())
-    }
-
-    /// Create a world under a deduplicated folder name; `level_name` is stored as
-    /// the display name (`LevelName`).
-    pub fn create_world_unique(
-        &self,
-        level_name: &str,
-        seed: i64,
-        kind: WorldType,
-    ) -> Result<WorldSummary> {
-        let dir = self.unique_dir_name(level_name);
-        let path = self.world_path(&dir)?;
-        fs::create_dir_all(&self.root)?;
-        let display = if level_name.trim().is_empty() {
-            "New World"
-        } else {
-            level_name.trim()
-        };
-        World::create_new(&path, display, seed, kind)
-            .with_context(|| format!("creating world in {}", path.display()))?;
-        WorldSummary::read(&path)
-    }
-
     /// Permanently delete a native world. Only direct children of the root holding a
     /// `level.dat` can be removed.
-    pub fn delete_world(&self, dir_name: &str) -> Result<()> {
+    pub(crate) fn delete_world(&self, dir_name: &str) -> Result<()> {
         let path = self.world_path(dir_name)?;
         ensure!(
             path.join("level.dat").is_file(),
@@ -625,7 +520,7 @@ impl WorldManager {
 
     /// Copy any world directory into the saves root as `dir_name` (never overwrites;
     /// `session.lock` is skipped). The copy is staged and renamed into place.
-    pub fn import_copy(&self, source: &Path, dir_name: &str) -> Result<WorldSummary> {
+    pub(crate) fn import_copy(&self, source: &Path, dir_name: &str) -> Result<WorldSummary> {
         ensure!(
             source.join("level.dat").is_file(),
             "{} has no level.dat",
@@ -659,13 +554,17 @@ impl WorldManager {
     }
 
     /// Import a Prism world under a new native name.
-    pub fn import_prism(&self, world: &PrismWorldSummary, dir_name: &str) -> Result<WorldSummary> {
+    pub(crate) fn import_prism(
+        &self,
+        world: &PrismWorldSummary,
+        dir_name: &str,
+    ) -> Result<WorldSummary> {
         self.import_copy(&world.path, dir_name)
     }
 }
 
 /// Recursively copy a save, skipping `session.lock` and symlinks.
-pub fn copy_world_tree(src: &Path, dst: &Path) -> Result<()> {
+pub(crate) fn copy_world_tree(src: &Path, dst: &Path) -> Result<()> {
     fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
     for entry in fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
         let entry = entry?;
@@ -682,7 +581,7 @@ pub fn copy_world_tree(src: &Path, dst: &Path) -> Result<()> {
 }
 
 /// Read-only discovery of worlds inside Prism instances (`instances/*/{.minecraft,minecraft}/saves`).
-pub fn discover_prism_worlds(prism_root: Option<&Path>) -> Vec<PrismWorldSummary> {
+pub(crate) fn discover_prism_worlds(prism_root: Option<&Path>) -> Vec<PrismWorldSummary> {
     let Some(root) = prism_root
         .map(Path::to_owned)
         .or_else(bta_prepare::discovery::default_prism_root)
@@ -726,7 +625,7 @@ pub fn discover_prism_worlds(prism_root: Option<&Path>) -> Vec<PrismWorldSummary
 }
 
 /// Find `instance/world` (or a unique bare world name) among discovered Prism worlds.
-pub fn find_prism_world<'a>(
+pub(crate) fn find_prism_world<'a>(
     worlds: &'a [PrismWorldSummary],
     reference: &str,
 ) -> Result<&'a PrismWorldSummary> {
@@ -807,7 +706,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn brightness_migrates_from_v1_and_new_defaults_match_java() {
+    fn new_defaults_match_java() {
         let d = GameConfig::default();
         assert_eq!((d.brightness, d.gamma, d.gui_scale), (0.5, 0.5, 0));
         assert_eq!(d.key_for("guidebook"), "KeyR");
@@ -816,43 +715,12 @@ pub(crate) mod tests {
         assert_eq!(d.key_for("fly"), "ControlLeft");
         assert_eq!(d.key_for("photo_mode"), "KeyP");
         assert_eq!(d.key_for("zoom"), "KeyC");
-        let old: GameConfig =
-            serde_json::from_str(r#"{"brightness": 0.0, "render_distance": 8}"#).unwrap();
-        let old = old.sanitized();
-        assert_eq!(old.brightness, 0.5, "v1 k=0 is Java Default");
-        assert_eq!(old.config_version, CONFIG_VERSION);
         let new: GameConfig =
             serde_json::from_str(r#"{"brightness": 0.0, "config_version": 2}"#).unwrap();
         assert_eq!(new.sanitized().brightness, 0.0, "v2 0.0 stays Moody");
-    }
-
-    #[test]
-    fn unique_world_folders_follow_java_get_folder_name() {
-        let taken = |set: &'static [&'static str]| move |n: &str| set.contains(&n);
-        assert_eq!(unique_folder_name("New World", taken(&[])), "New World");
-        assert_eq!(
-            unique_folder_name("New World", taken(&["New World"])),
-            "New World (1)"
-        );
-        assert_eq!(
-            unique_folder_name("New World", taken(&["New World", "New World (1)"])),
-            "New World (2)"
-        );
-        assert_eq!(unique_folder_name("   ", taken(&[])), "New World");
-        assert_eq!(unique_folder_name("a/b:c?*", taken(&[])), "a_b_c__");
-        assert_eq!(unique_folder_name("..", taken(&[])), "_.");
-
-        let dir = TempDir::new("unique").unwrap();
-        let manager = WorldManager::new(dir.path().join("saves"));
-        let a = manager
-            .create_world_unique("New World", 1, WorldType::Flat)
-            .unwrap();
-        let b = manager
-            .create_world_unique("New World", 2, WorldType::Flat)
-            .unwrap();
-        assert_eq!(a.dir_name, "New World");
-        assert_eq!(b.dir_name, "New World (1)");
-        assert_eq!(b.name, "New World");
+        let unversioned: GameConfig = serde_json::from_str(r#"{"brightness": 0.0}"#).unwrap();
+        assert_eq!(unversioned.config_version, CONFIG_VERSION);
+        assert_eq!(unversioned.sanitized().brightness, 0.0);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 pub mod biomes;
 mod caves;
 mod classic;
-pub mod decorator;
+pub(crate) mod decorator;
 mod flat;
 mod ice;
 mod nether;

@@ -8,14 +8,14 @@ use anyhow::{Context, Result, bail};
 use sha2::{Digest, Sha256};
 
 /// Java 17 source, embedded so the Rust binary is self-contained.
-pub const EXPORTER_SOURCE: &str = include_str!("../java/BtaExporter.java");
+pub(crate) const EXPORTER_SOURCE: &str = include_str!("../java/BtaExporter.java");
 const EXPORTER_CLASS: &str = "BtaExporter";
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Debug, Clone)]
 pub struct JavaTools {
-    pub java: PathBuf,
-    pub javac: PathBuf,
+    pub(crate) java: PathBuf,
+    pub(crate) javac: PathBuf,
 }
 
 /// Locate `java`/`javac`: `$JAVA_HOME/bin` first, then `$PATH`.
@@ -51,7 +51,7 @@ fn classpath(jar: &Path, extra: &[PathBuf], classes: Option<&Path>) -> std::ffi:
 
 /// Compile the exporter into `<build_root>/<key>/classes` (reused when the source and
 /// JAR are unchanged) and return the classes directory.
-pub fn compile(
+pub(crate) fn compile(
     tools: &JavaTools,
     jar: &Path,
     jar_sha256: &str,
@@ -93,7 +93,7 @@ pub fn compile(
 
 /// Run the exporter headlessly; writes `RegistryBundle` JSON to `out_json`.
 /// `work_dir` holds the throwaway game directory and logs.
-pub fn run(
+pub(crate) fn run(
     tools: &JavaTools,
     jar: &Path,
     extra_cp: &[PathBuf],
@@ -157,7 +157,7 @@ pub fn run(
     Ok(t0.elapsed())
 }
 
-pub fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write;
     bytes
         .iter()

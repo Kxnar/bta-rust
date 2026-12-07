@@ -51,17 +51,17 @@ const FLY_TAP: Duration = Duration::from_millis(400);
 const USE_REPEAT_TICKS: u32 = 4;
 
 /// What the window shows first.
-pub enum StartMode {
+pub(crate) enum StartMode {
     Title,
     World(Box<PlayOptions>, Box<OpenedWorld>),
 }
 
 /// True when a graphical session looks available.
-pub fn display_available() -> bool {
+pub(crate) fn display_available() -> bool {
     std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some()
 }
 
-pub fn run_live(start: StartMode, assets: Arc<PreparedAssets>) -> Result<()> {
+pub(crate) fn run_live(start: StartMode, assets: Arc<PreparedAssets>) -> Result<()> {
     let event_loop = EventLoop::new().context("creating the window event loop")?;
     event_loop.set_control_flow(ControlFlow::Poll);
     let mut app = LiveApp::new(start, assets)?;
@@ -73,14 +73,13 @@ pub fn run_live(start: StartMode, assets: Arc<PreparedAssets>) -> Result<()> {
 }
 
 /// `screenshots/` under the data directory.
-pub fn screenshot_dir() -> PathBuf {
+pub(crate) fn screenshot_dir() -> PathBuf {
     crate::config::data_dir().join("screenshots")
 }
 
 struct Session {
     sim: bta_world::Sim,
     _temp: Option<crate::scenario::TempDir>,
-    persistent: bool,
     streamer: ChunkStreamer,
     acc: f64,
     prev_pos: DVec3,
@@ -106,7 +105,6 @@ struct Session {
 
 enum OpenRequest {
     Path(PathBuf, Option<bool>),
-    Quick,
 }
 
 struct LiveApp {
@@ -296,15 +294,10 @@ impl LiveApp {
             r.clear_world()?;
         }
         let OpenedWorld {
-            mut sim,
+            sim,
             temp,
             save_root,
         } = world;
-        // Tile entities live in the world's region NBT; import any legacy client file.
-        let migrated = tiles::migrate_legacy(&mut sim, &save_root);
-        if migrated > 0 {
-            tracing::info!("imported {migrated} legacy client tile entities into the world");
-        }
         // The world's own achievement progress is authoritative.
         let reg = sim.registry.clone();
         self.gui.achievements.sync_from_sim(
@@ -321,7 +314,6 @@ impl LiveApp {
             Some(&save_root),
             ChunkStreamer::default_threads(),
         )?;
-        let persistent = temp.is_none();
         let fx = ClientEffects::new(&sim);
         let cheats = self.pending_cheats.take().unwrap_or(true);
         self.gui.menu = menu::MenuState::default();
@@ -335,7 +327,6 @@ impl LiveApp {
             pitch: sim.player.pitch,
             sim,
             _temp: temp,
-            persistent,
             streamer,
             acc: 0.0,
             commands: vec![],
@@ -367,14 +358,6 @@ impl LiveApp {
                 };
                 (opts, creative)
             }
-            OpenRequest::Quick => (
-                launcher::play_options(
-                    &self.launcher.config,
-                    None,
-                    (WorldType::OverworldDefault, crate::cli::random_seed()),
-                ),
-                Some(true),
-            ),
         };
         let mut world = app::open_world(&opts, Some(&self.assets))?;
         if let Some(c) = creative {
@@ -901,10 +884,6 @@ impl LiveApp {
                     self.gui.stack = vec![Screen::Loading("Loading world...".into())];
                     self.pending_open = Some((OpenRequest::Path(p, None), false));
                 }
-                Action::QuickOverworld => {
-                    self.gui.stack = vec![Screen::Loading("Generating Quick Overworld...".into())];
-                    self.pending_open = Some((OpenRequest::Quick, false));
-                }
                 Action::CreateWorld {
                     name,
                     seed,
@@ -984,13 +963,6 @@ impl LiveApp {
                     }
                     self.refresh_worlds();
                 }
-                Action::SaveWorld => match self.save_session() {
-                    Ok(()) if self.session.as_ref().is_some_and(|s| !s.persistent) => self
-                        .gui
-                        .set_status("Saved (quick worlds are temporary and discarded on quit)"),
-                    Ok(()) => self.gui.set_status("World saved"),
-                    Err(e) => self.gui.set_status(format!("{e:#}")),
-                },
                 Action::SaveQuit => self.quit_to_title(),
                 Action::Quit => {
                     let _ = self.save_session();
@@ -1126,12 +1098,11 @@ impl LiveApp {
         off.set_season(s.sim.seasons);
         off.flush_all_meshes(&mut s.sim.world, input.camera_pos)?;
         let extra = self.last_extra.clone().unwrap_or_default();
-        let details = app::frame_details_for(
+        let details = app::frame_details(
             &s.sim,
             self.render_distance,
             input.partial_tick,
             input.held_layer.is_some() && self.gui.shows_hand(),
-            &extra,
         );
         off.set_extra_state(extra);
         off.render_frame_with_details(input, &details, &self.ui)?;
@@ -1322,7 +1293,6 @@ impl LiveApp {
                 median_ms: f.median_ms,
                 p95_ms: f.p95_ms,
                 p99_ms: f.p99_ms,
-                cpu_submit_ms: st.map_or(0.0, |s| s.cpu_submit_ms),
                 rss_mib: if self.gui.show_f3 {
                     app::rss_mib()
                 } else {
@@ -1372,8 +1342,8 @@ impl LiveApp {
             self.backdrop = Some(i);
         }
         let details = match (&self.session, &extra) {
-            (Some(s), Some(e)) => {
-                app::frame_details_for(&s.sim, self.render_distance, alpha as f32, show_hand, e)
+            (Some(s), Some(_)) => {
+                app::frame_details(&s.sim, self.render_distance, alpha as f32, show_hand)
             }
             _ => bta_render::FrameDetails {
                 show_hand: false,
@@ -1764,12 +1734,12 @@ fn open_external(target: &std::ffi::OsStr) {
 }
 
 /// `KEY_IMMERSIVE_MODE` (`F1`): off -> hide the HUD -> hide the HUD and hand -> off.
-pub fn next_immersive_mode(mode: u8) -> u8 {
+pub(crate) fn next_immersive_mode(mode: u8) -> u8 {
     (mode + 1) % 3
 }
 
 /// Ctrl + wheel while creative-flying: the flight speed in `0.05` steps, `0..=5`.
-pub fn wheel_flight_speed(speed: f32, scroll: f32) -> f32 {
+pub(crate) fn wheel_flight_speed(speed: f32, scroll: f32) -> f32 {
     if scroll == 0.0 {
         return speed;
     }

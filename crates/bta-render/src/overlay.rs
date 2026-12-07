@@ -14,21 +14,21 @@ use std::f32::consts::PI;
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(crate) struct OverlayVertex {
-    pub p: [f32; 3],
+    pub(crate) p: [f32; 3],
     pub color: [u8; 4],
-    pub uv: [f32; 2],
-    pub layer: u32,
-    pub flags: u32,
+    pub(crate) uv: [f32; 2],
+    pub(crate) layer: u32,
+    pub(crate) flags: u32,
 }
 /// Flag bits shared with `overlay.wgsl`.
 pub(crate) mod flags {
-    pub const FULLBRIGHT: u32 = 4;
-    pub const MISC: u32 = 8;
-    pub const FONT: u32 = 16;
-    pub const SOLID: u32 = 64;
-    pub const NO_FOG: u32 = 128;
+    pub(crate) const FULLBRIGHT: u32 = 4;
+    pub(crate) const MISC: u32 = 8;
+    pub(crate) const FONT: u32 = 16;
+    pub(crate) const SOLID: u32 = 64;
+    pub(crate) const NO_FOG: u32 = 128;
     /// Packed light in bits 8..16 and full face brightness in bits 16..24.
-    pub fn lit(light: u8) -> u32 {
+    pub(crate) fn lit(light: u8) -> u32 {
         (u32::from(light) << 8) | (255 << 16)
     }
 }
@@ -63,7 +63,7 @@ impl Material {
             color: [255; 4],
         }
     }
-    pub fn with_shade(mut self, s: f32) -> Self {
+    pub(crate) fn with_shade(mut self, s: f32) -> Self {
         self.flags = (self.flags & 0xffff) | (((s.clamp(0., 1.) * 255.).round() as u32) << 16);
         self
     }
@@ -195,7 +195,7 @@ pub(crate) struct ItemMeshes {
     geometry: std::collections::BTreeMap<(u16, u8), Vec<crate::CustomVertex>>,
 }
 impl ItemMeshes {
-    pub fn new(assets: &PreparedAssets) -> Self {
+    pub(crate) fn new(assets: &PreparedAssets) -> Self {
         Self {
             table: bta_world::BlockTable::from_registry(&assets.registry),
             geometry: Default::default(),
@@ -279,12 +279,12 @@ fn item(
 /// Vertex ranges of the overlay buffer, in draw order.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct OverlayRanges {
-    pub lines: std::ops::Range<u32>,
-    pub opaque: std::ops::Range<u32>,
-    pub hand: std::ops::Range<u32>,
-    pub blend: std::ops::Range<u32>,
-    pub add: std::ops::Range<u32>,
-    pub mul: std::ops::Range<u32>,
+    pub(crate) lines: std::ops::Range<u32>,
+    pub(crate) opaque: std::ops::Range<u32>,
+    pub(crate) hand: std::ops::Range<u32>,
+    pub(crate) blend: std::ops::Range<u32>,
+    pub(crate) add: std::ops::Range<u32>,
+    pub(crate) mul: std::ops::Range<u32>,
 }
 
 /// World state the effect builders query (column heights and solid blocks).

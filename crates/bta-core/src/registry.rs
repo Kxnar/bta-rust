@@ -71,9 +71,9 @@ pub struct SubtypeNameDef {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ItemSubtypeNames {
     /// Bits BTA uses for naming. -1 preserves an exact metadata value.
-    pub meta_mask: i16,
-    pub default: SubtypeNameDef,
-    pub variants: BTreeMap<i16, SubtypeNameDef>,
+    pub(crate) meta_mask: i16,
+    pub(crate) default: SubtypeNameDef,
+    pub(crate) variants: BTreeMap<i16, SubtypeNameDef>,
 }
 
 impl RegistryBundle {
@@ -179,13 +179,13 @@ pub struct ItemProperties {
     #[serde(default)]
     pub attack_damage: i32,
     #[serde(default)]
-    pub armor_material: Option<String>,
+    pub(crate) armor_material: Option<String>,
     #[serde(default)]
     pub armor_slot: Option<u8>,
     #[serde(default)]
     pub heal_amount: i32,
     #[serde(default)]
-    pub ticks_per_heal: i32,
+    pub(crate) ticks_per_heal: i32,
     /// Regular furnace fuel yield for the default stack.
     #[serde(default)]
     pub fuel_ticks: i32,
@@ -193,18 +193,18 @@ pub struct ItemProperties {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BiomeDef {
-    pub numeric_id: i32,
+    pub(crate) numeric_id: i32,
     pub registry_key: String,
     pub translation_key: String,
     pub color: u32,
-    pub sky_color: u32,
-    pub default_temperature: f64,
-    pub default_humidity: f64,
-    pub default_variety: f64,
-    pub top_block: u16,
-    pub filler_block: u16,
-    pub has_rain: bool,
-    pub has_snow: bool,
+    pub(crate) sky_color: u32,
+    pub(crate) default_temperature: f64,
+    pub(crate) default_humidity: f64,
+    pub(crate) default_variety: f64,
+    pub(crate) top_block: u16,
+    pub(crate) filler_block: u16,
+    pub(crate) has_rain: bool,
+    pub(crate) has_snow: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -293,21 +293,21 @@ pub struct BlockVariantVisual {
 pub struct ItemModelBinding {
     pub item_id: u16,
     pub icon_texture: Option<String>,
-    pub is_block_model: bool,
+    pub(crate) is_block_model: bool,
     #[serde(default)]
     pub should_render_3d: bool,
     /// BTA item dispatcher class. Block items link to BlockModelBinding via ItemDef.block_id.
     #[serde(default)]
-    pub model_class: String,
+    pub(crate) model_class: String,
     #[serde(default)]
     pub gui_transform: Option<GuiModelTransform>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuiModelTransform {
-    pub translation: [f32; 3],
+    pub(crate) translation: [f32; 3],
     pub rotation: [f32; 3],
-    pub scale: [f32; 3],
+    pub(crate) scale: [f32; 3],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -317,7 +317,7 @@ pub struct WorldTypeDef {
     pub min_y: i32,
     pub max_y: i32,
     pub ocean_y: i32,
-    pub default_season: Option<String>,
+    pub(crate) default_season: Option<String>,
     #[serde(default)]
     pub season_config: Option<SeasonConfig>,
     /// Runtime weather language key, such as `weather.overworld.clear`.
@@ -341,7 +341,7 @@ pub struct SeasonConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SeasonDef {
     #[serde(default)]
-    pub key: String,
+    pub(crate) key: String,
     #[serde(default)]
     pub name_key: String,
     /// Length in world days. A single season has no finite duration.
@@ -388,7 +388,7 @@ pub struct StatDef {
     #[serde(default)]
     pub name_key: String,
     #[serde(default)]
-    pub kind: String,
+    pub(crate) kind: String,
     #[serde(default)]
     pub clientside: bool,
     #[serde(default)]
@@ -416,7 +416,7 @@ pub struct EntityDef {
     pub classification: String,
     /// BTA's independent spawn category, if the class participates in natural spawning.
     #[serde(default)]
-    pub spawn_category: Option<String>,
+    pub(crate) spawn_category: Option<String>,
 }
 
 /// Resolved Dragonfly / Mojang-style JSON block model.

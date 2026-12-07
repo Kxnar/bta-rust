@@ -19,16 +19,16 @@ use std::{
 };
 
 /// Chunks kept loaded beyond the render distance before eviction.
-pub const UNLOAD_MARGIN: u32 = 2;
+pub(crate) const UNLOAD_MARGIN: u32 = 2;
 /// Default per-frame insertion budget during live play.
-pub const LIVE_INSERT_BUDGET: usize = 6;
+pub(crate) const LIVE_INSERT_BUDGET: usize = 6;
 /// Wall-clock cap for main-thread chunk insertions per live frame (always inserts >= 1).
 const LIVE_INSERT_TIME_CAP: Duration = Duration::from_micros(1500);
 
 type JobResult = (ChunkPos, u64, std::io::Result<ChunkData>);
 
 /// Chunk offsets in a square of `radius`, ordered by distance from the center.
-pub fn spiral(radius: u32) -> Vec<(i32, i32)> {
+pub(crate) fn spiral(radius: u32) -> Vec<(i32, i32)> {
     let r = radius as i32;
     let mut v: Vec<(i32, i32)> = (-r..=r)
         .flat_map(|z| (-r..=r).map(move |x| (x, z)))
@@ -38,16 +38,13 @@ pub fn spiral(radius: u32) -> Vec<(i32, i32)> {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct StreamStats {
-    pub inserted: usize,
-    pub in_flight: usize,
-    pub ready: usize,
-    pub unloaded_chunks: usize,
-    pub unloaded_sections: Vec<SectionPos>,
-    pub missing: usize,
+pub(crate) struct StreamStats {
+    pub(crate) in_flight: usize,
+    pub(crate) ready: usize,
+    pub(crate) unloaded_sections: Vec<SectionPos>,
 }
 
-pub struct ChunkStreamer {
+pub(crate) struct ChunkStreamer {
     pool: rayon::ThreadPool,
     tx: Sender<JobResult>,
     rx: Receiver<JobResult>,
@@ -61,7 +58,7 @@ pub struct ChunkStreamer {
     offsets: Vec<(i32, i32)>,
     last_center: Option<ChunkPos>,
     max_in_flight: usize,
-    pub total_inserted: usize,
+    pub(crate) total_inserted: usize,
 }
 
 /// The region storage of `world`'s own dimension (the Nether lives in `dimensions/1`).
@@ -75,7 +72,7 @@ impl ChunkStreamer {
     /// `save_root` is the world's save directory (if any); workers read existing
     /// chunks from it through their own [`WorldStorage`] handle, which shares the
     /// save gate with the main world.
-    pub fn new(world: &World, save_root: Option<&Path>, threads: usize) -> Result<Self> {
+    pub(crate) fn new(world: &World, save_root: Option<&Path>, threads: usize) -> Result<Self> {
         let threads = threads.max(1);
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(threads)
@@ -104,16 +101,12 @@ impl ChunkStreamer {
     }
 
     /// Default worker count: leave some cores for meshing and the render thread.
-    pub fn default_threads() -> usize {
+    pub(crate) fn default_threads() -> usize {
         std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(1))
     }
 
-    pub fn in_flight(&self) -> usize {
-        self.pending.len()
-    }
-
     /// Forget all queued work (e.g. after the world was replaced).
-    pub fn reset(&mut self, world: &World, save_root: Option<&PathBuf>) -> Result<()> {
+    pub(crate) fn reset(&mut self, world: &World, save_root: Option<&PathBuf>) -> Result<()> {
         self.pending.clear();
         self.ready.clear();
         self.last_center = None;
@@ -220,43 +213,42 @@ impl ChunkStreamer {
 
     /// Per-frame update: evict, collect finished chunks, insert up to `budget`, and
     /// queue the nearest missing chunks.
-    pub fn update(&mut self, sim: &mut Sim, radius: u32, budget: usize) -> Result<StreamStats> {
+    pub(crate) fn update(
+        &mut self,
+        sim: &mut Sim,
+        radius: u32,
+        budget: usize,
+    ) -> Result<StreamStats> {
         sim.world.set_async_eviction(true);
         self.set_radius(radius);
         let center = player_chunk(sim);
         let unloaded_sections = self.unload(sim, center)?;
-        let unloaded_chunks = unloaded_sections.len() / 16;
         while let Ok(r) = self.rx.try_recv() {
             self.accept(r, &sim.world)?;
         }
-        let inserted = self.insert_ready(sim, center, budget);
+        self.insert_ready(sim, center, budget);
         let free = self.max_in_flight.saturating_sub(self.pending.len());
-        let mut wanted = Vec::with_capacity(free);
-        let mut missing = 0usize;
-        for p in self.missing(&sim.world, center) {
-            missing += 1;
-            if wanted.len() < free
-                && !self.pending.contains_key(&p)
-                && !self.ready.iter().any(|(q, _)| *q == p)
-            {
-                wanted.push(p);
+        if free > 0 {
+            let wanted: Vec<ChunkPos> = self
+                .missing(&sim.world, center)
+                .filter(|p| {
+                    !self.pending.contains_key(p) && !self.ready.iter().any(|(q, _)| q == p)
+                })
+                .take(free)
+                .collect();
+            for p in wanted {
+                self.request(p);
             }
         }
-        for p in wanted {
-            self.request(p);
-        }
         Ok(StreamStats {
-            inserted,
             in_flight: self.pending.len(),
             ready: self.ready.len(),
-            unloaded_chunks,
             unloaded_sections,
-            missing,
         })
     }
 
     /// Blocking: load every chunk within `radius` of the player (headless runs).
-    pub fn flush(&mut self, sim: &mut Sim, radius: u32) -> Result<usize> {
+    pub(crate) fn flush(&mut self, sim: &mut Sim, radius: u32) -> Result<usize> {
         self.set_radius(radius);
         let center = player_chunk(sim);
         self.unload(sim, center)?;
@@ -279,7 +271,7 @@ fn chunk_loaded(world: &World, p: ChunkPos) -> bool {
     world.has_chunk(p)
 }
 
-pub fn player_chunk(sim: &Sim) -> ChunkPos {
+pub(crate) fn player_chunk(sim: &Sim) -> ChunkPos {
     let p = sim.player.position;
     ChunkPos {
         x: (p.x.floor() as i32) >> 4,
@@ -315,9 +307,10 @@ mod tests {
         sim.player.position.x += 16.0 * 8.0;
         let start = std::time::Instant::now();
         loop {
+            let before = s.total_inserted;
             let st = s.update(&mut sim, 3, 4).unwrap();
-            assert!(st.inserted <= 4);
-            if st.missing == 0 {
+            assert!(s.total_inserted - before <= 4);
+            if s.missing(&sim.world, player_chunk(&sim)).next().is_none() {
                 break;
             }
             assert!(

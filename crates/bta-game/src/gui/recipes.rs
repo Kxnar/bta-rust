@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum Category {
+pub(crate) enum Category {
     Crafting,
     Furnace,
     Blast,
@@ -20,14 +20,7 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 4] = [
-        Category::Crafting,
-        Category::Furnace,
-        Category::Blast,
-        Category::Trommel,
-    ];
-
-    pub fn of(recipe_type: &str) -> Option<Self> {
+    pub(crate) fn of(recipe_type: &str) -> Option<Self> {
         Some(match recipe_type {
             "minecraft:smelting" => Self::Furnace,
             "minecraft:smelting/blast" => Self::Blast,
@@ -40,7 +33,7 @@ impl Category {
     }
 
     /// Guidebook tab label (`guidebook.section.*`).
-    pub fn label(self) -> &'static str {
+    pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Crafting => "Crafting",
             Self::Furnace => "Furnace",
@@ -52,8 +45,8 @@ impl Category {
 
 /// What a recipe needs in one input position: the accepted stacks (first is shown).
 #[derive(Clone, Debug, Default)]
-pub struct Choice {
-    pub options: Vec<ItemStack>,
+pub(crate) struct Choice {
+    pub(crate) options: Vec<ItemStack>,
 }
 
 impl Choice {
@@ -65,7 +58,7 @@ impl Choice {
     }
 
     /// The option shown in guide slots, cycling through alternatives once a second.
-    pub fn shown(&self, tick: u64) -> Option<ItemStack> {
+    pub(crate) fn shown(&self, tick: u64) -> Option<ItemStack> {
         if self.options.is_empty() {
             return None;
         }
@@ -76,33 +69,32 @@ impl Choice {
 }
 
 #[derive(Clone, Debug)]
-pub struct WeightedOutput {
-    pub stack: ItemStack,
-    pub weight: f64,
-    pub min: u16,
-    pub max: u16,
+pub(crate) struct WeightedOutput {
+    pub(crate) stack: ItemStack,
+    pub(crate) weight: f64,
+    pub(crate) min: u16,
+    pub(crate) max: u16,
 }
 
 #[derive(Clone, Debug)]
-pub struct Entry {
-    pub name: String,
-    pub recipe_type: String,
-    pub category: Category,
+pub(crate) struct Entry {
+    pub(crate) recipe_type: String,
+    pub(crate) category: Category,
     /// Shaped recipes: 3x3 layout (row-major) of the pattern; shapeless: inputs in order.
-    pub grid: [Option<Choice>; 9],
-    pub shaped: bool,
-    pub width: usize,
-    pub height: usize,
-    pub inputs: Vec<Choice>,
-    pub output: Option<ItemStack>,
-    pub weighted: Vec<WeightedOutput>,
+    pub(crate) grid: [Option<Choice>; 9],
+    pub(crate) shaped: bool,
+    pub(crate) width: usize,
+    pub(crate) height: usize,
+    pub(crate) inputs: Vec<Choice>,
+    pub(crate) output: Option<ItemStack>,
+    pub(crate) weighted: Vec<WeightedOutput>,
     /// Every item id any input accepts (fast rejection).
     ids: HashSet<u16>,
 }
 
 impl Entry {
     /// Number of non-empty grid cells a match needs.
-    pub fn cells(&self) -> usize {
+    pub(crate) fn cells(&self) -> usize {
         if self.shaped {
             self.grid.iter().flatten().count()
         } else {
@@ -111,7 +103,7 @@ impl Entry {
     }
 
     /// Item ids this recipe can produce (output or any weighted output).
-    pub fn products(&self) -> impl Iterator<Item = u16> + '_ {
+    pub(crate) fn products(&self) -> impl Iterator<Item = u16> + '_ {
         self.output
             .iter()
             .map(|s| s.id)
@@ -119,8 +111,8 @@ impl Entry {
     }
 }
 
-pub struct RecipeBook {
-    pub entries: Vec<Entry>,
+pub(crate) struct RecipeBook {
+    pub(crate) entries: Vec<Entry>,
     by_category: HashMap<Category, Vec<usize>>,
     producing: HashMap<u16, Vec<usize>>,
     using: HashMap<u16, Vec<usize>>,
@@ -128,7 +120,7 @@ pub struct RecipeBook {
 }
 
 /// Resolve a registry stack spec (items first, then blocks via their item form).
-pub fn resolve(reg: &RegistryBundle, s: &ItemStackSpec) -> Option<ItemStack> {
+pub(crate) fn resolve(reg: &RegistryBundle, s: &ItemStackSpec) -> Option<ItemStack> {
     let id = reg
         .items
         .iter()
@@ -160,7 +152,7 @@ fn choice(reg: &RegistryBundle, ing: &RecipeIngredient) -> Choice {
 }
 
 impl RecipeBook {
-    pub fn build(reg: &RegistryBundle) -> Self {
+    pub(crate) fn build(reg: &RegistryBundle) -> Self {
         let dye = reg
             .items
             .iter()
@@ -242,7 +234,6 @@ impl RecipeBook {
             output = inputs.first().and_then(|c| c.options.first().copied());
         }
         Entry {
-            name: r.name.clone(),
             recipe_type: r.recipe_type.clone(),
             category,
             grid,
@@ -268,7 +259,7 @@ impl RecipeBook {
     }
 
     /// The process-wide book for this registry (rebuilt if a different registry shows up).
-    pub fn shared(reg: &RegistryBundle) -> Arc<RecipeBook> {
+    pub(crate) fn shared(reg: &RegistryBundle) -> Arc<RecipeBook> {
         static BOOK: Mutex<Option<(usize, usize, Arc<RecipeBook>)>> = Mutex::new(None);
         let key = (reg.recipes.as_ptr() as usize, reg.recipes.len());
         let mut g = BOOK.lock().unwrap_or_else(|e| e.into_inner());
@@ -282,21 +273,21 @@ impl RecipeBook {
         b
     }
 
-    pub fn category(&self, c: Category) -> &[usize] {
+    pub(crate) fn category(&self, c: Category) -> &[usize] {
         self.by_category.get(&c).map_or(&[], Vec::as_slice)
     }
 
-    pub fn producing(&self, id: u16) -> &[usize] {
+    pub(crate) fn producing(&self, id: u16) -> &[usize] {
         self.producing.get(&id).map_or(&[], Vec::as_slice)
     }
 
-    pub fn using(&self, id: u16) -> &[usize] {
+    pub(crate) fn using(&self, id: u16) -> &[usize] {
         self.using.get(&id).map_or(&[], Vec::as_slice)
     }
 
     /// The crafting recipe a 3x3 grid (row-major; a 2x2 grid uses cells 0,1,3,4)
     /// currently forms, with its output.
-    pub fn match_grid(&self, grid: &[Option<ItemStack>; 9]) -> Option<(usize, ItemStack)> {
+    pub(crate) fn match_grid(&self, grid: &[Option<ItemStack>; 9]) -> Option<(usize, ItemStack)> {
         let filled = grid.iter().flatten().count();
         if filled == 0 {
             return None;
@@ -314,7 +305,11 @@ impl RecipeBook {
     }
 
     /// Consume one craft of `index` from `grid`, returning the result.
-    pub fn craft(&self, index: usize, grid: &mut [Option<ItemStack>; 9]) -> Option<ItemStack> {
+    pub(crate) fn craft(
+        &self,
+        index: usize,
+        grid: &mut [Option<ItemStack>; 9],
+    ) -> Option<ItemStack> {
         let e = self.entries.get(index)?;
         let (out, next) = self.try_entry(e, grid)?;
         *grid = next;
@@ -374,7 +369,7 @@ impl RecipeBook {
 
     /// Smelting result of `input` in a furnace (`Furnace`) or blast furnace (`Blast`):
     /// (items consumed, output).
-    pub fn smelt(&self, c: Category, input: ItemStack) -> Option<(u16, ItemStack)> {
+    pub(crate) fn smelt(&self, c: Category, input: ItemStack) -> Option<(u16, ItemStack)> {
         self.category(c).iter().find_map(|&i| {
             let e = &self.entries[i];
             let n = e.inputs.first()?.accepts(input)?;
@@ -383,7 +378,7 @@ impl RecipeBook {
     }
 
     /// Trommel loot table for `input`.
-    pub fn trommel(&self, input: ItemStack) -> Option<&Entry> {
+    pub(crate) fn trommel(&self, input: ItemStack) -> Option<&Entry> {
         self.category(Category::Trommel).iter().find_map(|&i| {
             let e = &self.entries[i];
             e.inputs.first()?.accepts(input).map(|_| e)
@@ -458,7 +453,7 @@ fn assign(
 
 /// Burn time of `item` in a regular furnace (`item_properties.fuel_ticks`, plus the
 /// coal/charcoal/lava items BTA's `LookupFuelFurnace` adds).
-pub fn fuel_ticks(reg: &RegistryBundle, item: u16) -> u16 {
+pub(crate) fn fuel_ticks(reg: &RegistryBundle, item: u16) -> u16 {
     let props = reg.item_props(item).map_or(0, |p| p.fuel_ticks);
     if props > 0 {
         return props.min(u16::MAX as i32) as u16;
@@ -478,7 +473,7 @@ pub fn fuel_ticks(reg: &RegistryBundle, item: u16) -> u16 {
 }
 
 /// Blast furnaces only burn nether coal (`LookupFuelFurnaceBlast`).
-pub fn blast_fuel_ticks(reg: &RegistryBundle, item: u16) -> u16 {
+pub(crate) fn blast_fuel_ticks(reg: &RegistryBundle, item: u16) -> u16 {
     match reg
         .items
         .iter()
@@ -621,10 +616,15 @@ mod tests {
         };
         let reg: RegistryBundle = serde_json::from_str(&text).unwrap();
         let book = RecipeBook::build(&reg);
-        let counts: Vec<usize> = Category::ALL
-            .iter()
-            .map(|&c| book.category(c).len())
-            .collect();
+        let counts: Vec<usize> = [
+            Category::Crafting,
+            Category::Furnace,
+            Category::Blast,
+            Category::Trommel,
+        ]
+        .iter()
+        .map(|&c| book.category(c).len())
+        .collect();
         assert_eq!(counts, [594, 27, 60, 9]);
         assert_eq!(book.entries.len(), 690);
         // One oak log anywhere in a 2x2 grid makes planks.

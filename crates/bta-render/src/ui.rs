@@ -227,7 +227,7 @@ impl UiDrawList {
     /// Draw an arbitrary `[x0..x1, y0..y1, z0..z1]` cuboid inside a slot rect `[x, y, size, size]`
     /// using the exact same isometric projection as `iso_block_icon`.
     #[allow(clippy::too_many_arguments)]
-    pub fn iso_cuboid(
+    pub(crate) fn iso_cuboid(
         &mut self,
         from: [f32; 3],
         to: [f32; 3],

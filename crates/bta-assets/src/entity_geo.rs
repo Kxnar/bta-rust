@@ -33,7 +33,7 @@ pub const ENTITY_TEXTURES: &[(&str, &str)] = &[
 ];
 
 /// Short names whose primary geometry is not simply `geometry.<name>`.
-pub const MODEL_ALIASES: &[(&str, &str)] = &[
+pub(crate) const MODEL_ALIASES: &[(&str, &str)] = &[
     ("player", "player.base.steve"),
     ("player_slim", "player.base.alex"),
     ("sheep", "sheep.sheared"),
@@ -84,14 +84,14 @@ pub struct EntityBone {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EntityModel {
     /// Identifier without the `geometry.` prefix (e.g. `"pig"`, `"player.base.steve"`).
-    pub identifier: String,
+    pub(crate) identifier: String,
     /// Legacy `geometry.a:geometry.b` parent, without prefix.
-    pub parent_geometry: Option<String>,
+    pub(crate) parent_geometry: Option<String>,
     pub texture_width: u32,
     pub texture_height: u32,
-    pub visible_bounds_width: f32,
-    pub visible_bounds_height: f32,
-    pub visible_bounds_offset: [f32; 3],
+    pub(crate) visible_bounds_width: f32,
+    pub(crate) visible_bounds_height: f32,
+    pub(crate) visible_bounds_offset: [f32; 3],
     pub bones: Vec<EntityBone>,
 }
 
@@ -195,7 +195,7 @@ fn collect_geo(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Parse all geometries in one `.geo.json` document.
-pub fn parse_geo_file(bytes: &[u8]) -> Result<Vec<EntityModel>> {
+pub(crate) fn parse_geo_file(bytes: &[u8]) -> Result<Vec<EntityModel>> {
     let root: Value = parse_lenient(bytes)?;
     let obj = root.as_object().context("geo file is not a JSON object")?;
     let mut out = Vec::new();

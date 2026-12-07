@@ -17,20 +17,18 @@ use bta_world::{BlockPos, Sim, SimEvent, Weather, ids, inventory::block_item};
 use glam::DVec3;
 
 /// Ticks BTA's `hurtTime` runs after damage (`maxHurtTime`).
-pub const MAX_HURT_TIME: u8 = 10;
+pub(crate) const MAX_HURT_TIME: u8 = 10;
 /// `WorldClient.randomDisplayUpdates`: random blocks sampled per tick in a 16-block box.
 const DISPLAY_SAMPLES: usize = 1000;
 const DISPLAY_RADIUS: i32 = 16;
-/// Frames `BtaVisualOracle` renders before a capture (80 settle frames + the final one).
-pub const ORACLE_CAPTURE_FRAMES: u32 = 81;
 
 /// A sound cue raised by a client effect (played by the app's audio engine).
 #[derive(Clone, Debug, PartialEq)]
-pub struct SoundCue {
-    pub key: &'static str,
-    pub pos: Option<DVec3>,
-    pub volume: f32,
-    pub pitch: f32,
+pub(crate) struct SoundCue {
+    pub(crate) key: &'static str,
+    pub(crate) pos: Option<DVec3>,
+    pub(crate) volume: f32,
+    pub(crate) pitch: f32,
 }
 
 impl SoundCue {
@@ -54,13 +52,13 @@ impl SoundCue {
 
 /// How the current frame is presented.
 #[derive(Clone, Copy, Debug)]
-pub struct FrameOptions {
+pub(crate) struct FrameOptions {
     /// HUD drawn (F1 not toggled, not in a full-screen menu).
-    pub hud_visible: bool,
+    pub(crate) hud_visible: bool,
     /// `GameSettings.VIGNETTE`.
-    pub vignette: bool,
+    pub(crate) vignette: bool,
     /// Drive water/lava/fire/portal animation from `sim.ticks` instead of world time.
-    pub tick_animations: bool,
+    pub(crate) tick_animations: bool,
 }
 
 impl Default for FrameOptions {
@@ -119,7 +117,7 @@ impl FxIds {
 }
 
 /// `World.getLightBrightness` ramp: `(1 - f) / (f * 3 + 1) * (1 - min) + min`.
-pub fn brightness_ramp(level: u8, min: f32) -> f32 {
+pub(crate) fn brightness_ramp(level: u8, min: f32) -> f32 {
     let f = 1.0 - f32::from(level.min(15)) / 15.0;
     (1.0 - f) / (f * 3.0 + 1.0) * (1.0 - min) + min
 }
@@ -133,7 +131,7 @@ fn block_at(p: DVec3) -> BlockPos {
 }
 
 /// `Entity.getBrightness` for the local player: light at 66% of the body height.
-pub fn player_brightness(sim: &Sim, partial: f32) -> f32 {
+pub(crate) fn player_brightness(sim: &Sim, partial: f32) -> f32 {
     let p = sim.player.position;
     let pos = block_at(DVec3::new(p.x, p.y + 1.8 * 0.66, p.z));
     let kind = sim.world.generator.world_type;
@@ -146,7 +144,7 @@ pub fn player_brightness(sim: &Sim, partial: f32) -> f32 {
 }
 
 /// Which dimension tag drives sky and fog.
-pub fn dimension_of(sim: &Sim) -> Dimension {
+pub(crate) fn dimension_of(sim: &Sim) -> Dimension {
     if sim.dimension == 1 || sim.world.generator.world_type.is_nether() {
         Dimension::Nether
     } else {
@@ -155,7 +153,7 @@ pub fn dimension_of(sim: &Sim) -> Dimension {
 }
 
 /// Armor model material from an armor item's namespace id.
-pub fn armor_material(reg: &RegistryBundle, item: u16) -> Option<ArmorMaterial> {
+pub(crate) fn armor_material(reg: &RegistryBundle, item: u16) -> Option<ArmorMaterial> {
     let ns = &reg.items.iter().find(|i| i.id == item)?.namespace_id;
     if !ns.contains("armor_") {
         return None;
@@ -176,7 +174,7 @@ pub fn armor_material(reg: &RegistryBundle, item: u16) -> Option<ArmorMaterial> 
 }
 
 /// Precipitation state at the player for the renderer.
-pub fn weather_state(sim: &Sim) -> WeatherState {
+pub(crate) fn weather_state(sim: &Sim) -> WeatherState {
     let w = sim.weather();
     let eye = block_at(sim.player.eye());
     let local = sim
@@ -191,19 +189,14 @@ pub fn weather_state(sim: &Sim) -> WeatherState {
     WeatherState {
         precipitation: if local.is_some() { strength } else { 0.0 },
         snow: matches!(local, Some(Weather::Snow | Weather::WinterSnow)),
-        thunder: if matches!(w.current, Weather::Storm | Weather::BloodRain) {
-            strength
-        } else {
-            0.0
-        },
         fog_distance_multiplier: w.current.fog_distance_multiplier(),
     }
 }
 
 /// Client-side effect state for one play session.
-pub struct ClientEffects {
-    pub camera: CameraMode,
-    pub particles: ParticleSystem,
+pub(crate) struct ClientEffects {
+    pub(crate) camera: CameraMode,
+    pub(crate) particles: ParticleSystem,
     ids: FxIds,
     /// `HudIngame.prevVignetteBrightness` (starts at 1).
     vignette: f32,
@@ -237,7 +230,7 @@ pub struct ClientEffects {
 }
 
 impl ClientEffects {
-    pub fn new(sim: &Sim) -> Self {
+    pub(crate) fn new(sim: &Sim) -> Self {
         let pos = sim.player.position;
         let seed = sim.world.generator.seed ^ 0x2545_f491;
         Self {
@@ -275,7 +268,7 @@ impl ClientEffects {
     /// block breaks, spawner flames and smoke, explosions, portal swirls, taming
     /// hearts, critical hits, note-block notes) into the client particle system.
     /// Call once per simulation tick, before [`Self::tick`].
-    pub fn absorb_world(&mut self, sim: &mut Sim) {
+    pub(crate) fn absorb_world(&mut self, sim: &mut Sim) {
         for e in sim.drain_particles() {
             match e.kind {
                 // Water entry: `tick` plays the splash sound and spawns the full
@@ -291,45 +284,29 @@ impl ClientEffects {
     }
 
     /// Sound cues raised since the last call.
-    pub fn take_cues(&mut self) -> Vec<SoundCue> {
+    pub(crate) fn take_cues(&mut self) -> Vec<SoundCue> {
         std::mem::take(&mut self.cues)
     }
 
-    pub fn vignette(&self) -> f32 {
-        self.vignette
-    }
-
-    pub fn hurt_time(&self) -> u8 {
-        self.hurt_time
-    }
-
     /// `timeInPortal` 0..=1; BTA teleports once it reaches 1.
-    pub fn portal_time(&self) -> f32 {
+    pub(crate) fn portal_time(&self) -> f32 {
         self.portal
     }
 
     /// `HudIngame.renderVignette`: converge 1% per rendered frame toward `1 - brightness`.
-    pub fn step_vignette(&mut self, brightness: f32) {
+    pub(crate) fn step_vignette(&mut self, brightness: f32) {
         let target = (1.0 - brightness).clamp(0.0, 1.0);
         self.vignette += (target - self.vignette) * 0.01;
     }
 
     /// Jump to the converged vignette `clamp(1 - brightness, 0, 1)` (what a capture
     /// after a long settle shows; the Java oracle renders the steady state too).
-    pub fn settle_vignette_steady(&mut self, sim: &Sim) {
+    pub(crate) fn settle_vignette_steady(&mut self, sim: &Sim) {
         self.vignette = (1.0 - player_brightness(sim, 0.0)).clamp(0.0, 1.0);
     }
 
-    /// Run `frames` vignette updates (what the Java oracle renders before a capture).
-    pub fn settle_vignette(&mut self, sim: &Sim, frames: u32) {
-        let b = player_brightness(sim, 0.0);
-        for _ in 0..frames {
-            self.step_vignette(b);
-        }
-    }
-
     /// Reset per-dimension state after a portal trip or respawn.
-    pub fn reset_world_state(&mut self) {
+    pub(crate) fn reset_world_state(&mut self) {
         self.particles.clear();
         self.bolts.clear();
         self.portal = 0.0;
@@ -337,7 +314,7 @@ impl ClientEffects {
     }
 
     /// Advance one 20 Hz game tick after `sim.step` produced `events`.
-    pub fn tick(&mut self, sim: &Sim, events: &[SimEvent]) {
+    pub(crate) fn tick(&mut self, sim: &Sim, events: &[SimEvent]) {
         let p = &sim.player;
         self.prev_pos = self.pos;
         self.pos = p.position;
@@ -709,7 +686,7 @@ impl ClientEffects {
     }
 
     /// The local player's model at `partial` (third person and the inventory preview).
-    pub fn player_model(&self, sim: &Sim, partial: f32) -> PlayerModel {
+    pub(crate) fn player_model(&self, sim: &Sim, partial: f32) -> PlayerModel {
         let t = partial.clamp(0.0, 1.0);
         let p = &sim.player;
         let armor = p.armor;
@@ -732,12 +709,17 @@ impl ClientEffects {
     }
 
     /// Carved pumpkin (or redstone pumpkin) worn as a helmet.
-    pub fn wearing_pumpkin(&self, sim: &Sim) -> bool {
+    pub(crate) fn wearing_pumpkin(&self, sim: &Sim) -> bool {
         sim.player.armor[3].is_some_and(|s| self.ids.pumpkin_items.contains(&s.id))
     }
 
     /// Everything beyond `FrameDetails` for this frame.
-    pub fn render_state(&self, sim: &Sim, partial: f32, opts: FrameOptions) -> RenderExtraState {
+    pub(crate) fn render_state(
+        &self,
+        sim: &Sim,
+        partial: f32,
+        opts: FrameOptions,
+    ) -> RenderExtraState {
         let t = partial.clamp(0.0, 1.0);
         let eye = sim.player.eye();
         let eye_id = sim.world.block(block_at(eye));
@@ -778,7 +760,7 @@ impl ClientEffects {
     }
 }
 
-pub fn wrap_degrees(a: f32) -> f32 {
+pub(crate) fn wrap_degrees(a: f32) -> f32 {
     let a = a.rem_euclid(360.0);
     if a >= 180.0 { a - 360.0 } else { a }
 }
@@ -800,19 +782,19 @@ mod tests {
     fn vignette_converges_like_hud_ingame() {
         let s = sim();
         let mut fx = ClientEffects::new(&s);
-        assert_eq!(fx.vignette(), 1.0);
+        assert_eq!(fx.vignette, 1.0);
         fx.step_vignette(1.0);
-        assert!((fx.vignette() - 0.99).abs() < 1e-6);
+        assert!((fx.vignette - 0.99).abs() < 1e-6);
         let mut fx = ClientEffects::new(&s);
-        for _ in 0..ORACLE_CAPTURE_FRAMES {
+        for _ in 0..81 {
             fx.step_vignette(1.0);
         }
-        assert!((fx.vignette() - 0.99f32.powi(81)).abs() < 1e-4);
+        assert!((fx.vignette - 0.99f32.powi(81)).abs() < 1e-4);
         // In darkness the vignette converges toward 1 - 0.05.
         for _ in 0..2000 {
             fx.step_vignette(brightness_ramp(0, 0.05));
         }
-        assert!((fx.vignette() - 0.95).abs() < 1e-3);
+        assert!((fx.vignette - 0.95).abs() < 1e-3);
         assert!((brightness_ramp(15, 0.05) - 1.0).abs() < 1e-6);
         assert!((brightness_ramp(0, 0.05) - 0.05).abs() < 1e-6);
     }
@@ -823,11 +805,11 @@ mod tests {
         let mut fx = ClientEffects::new(&s);
         fx.settle_vignette_steady(&s);
         let target = (1.0 - player_brightness(&s, 0.0)).clamp(0.0, 1.0);
-        assert!((fx.vignette() - target).abs() < 1e-6);
+        assert!((fx.vignette - target).abs() < 1e-6);
         // Already converged: another HUD frame does not move it.
         fx.step_vignette(player_brightness(&s, 0.0));
-        assert!((fx.vignette() - target).abs() < 1e-6);
-        assert!(fx.vignette() < 0.5, "daylight captures have no dark ring");
+        assert!((fx.vignette - target).abs() < 1e-6);
+        assert!(fx.vignette < 0.5, "daylight captures have no dark ring");
         // Photo Mode: no HUD, no vignette.
         let st = fx.render_state(
             &s,
@@ -847,7 +829,7 @@ mod tests {
         let mut fx = ClientEffects::new(&s);
         s.player.health -= 4;
         fx.tick(&s, &[]);
-        assert_eq!(fx.hurt_time(), MAX_HURT_TIME);
+        assert_eq!(fx.hurt_time, MAX_HURT_TIME);
         assert!(
             fx.take_cues()
                 .iter()

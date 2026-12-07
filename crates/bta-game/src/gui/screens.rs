@@ -11,21 +11,21 @@ use bta_world::{BlockPos, ItemStack};
 use std::time::Instant;
 
 /// Chat lines kept in the log.
-pub const CHAT_HISTORY: usize = 100;
+pub(crate) const CHAT_HISTORY: usize = 100;
 /// Seconds a chat line stays on the HUD (`GuiIngame`: 200 ticks).
-pub const CHAT_FADE_SECONDS: f32 = 10.0;
+pub(crate) const CHAT_FADE_SECONDS: f32 = 10.0;
 
 #[derive(Clone, Debug, Default)]
-pub struct ChatState {
-    pub log: Vec<(String, Instant)>,
-    pub input: String,
-    pub history: Vec<String>,
+pub(crate) struct ChatState {
+    pub(crate) log: Vec<(String, Instant)>,
+    pub(crate) input: String,
+    pub(crate) history: Vec<String>,
     hist: Option<usize>,
     tab: Option<(String, usize)>,
 }
 
 impl ChatState {
-    pub fn push(&mut self, line: impl Into<String>) {
+    pub(crate) fn push(&mut self, line: impl Into<String>) {
         self.log.push((line.into(), Instant::now()));
         if self.log.len() > CHAT_HISTORY {
             self.log.remove(0);
@@ -34,18 +34,18 @@ impl ChatState {
 }
 
 /// A guidebook lookup: label and recipe indexes.
-pub type GuideFilter = (String, Vec<usize>);
+pub(crate) type GuideFilter = (String, Vec<usize>);
 /// Where the guidebook was (for Back).
 type GuidePlace = (Category, usize, Option<GuideFilter>);
 
 #[derive(Clone, Debug)]
-pub struct GuideState {
+pub(crate) struct GuideState {
     /// Showing the closed front cover (`GuidebookPageCover`).
-    pub cover: bool,
-    pub category: Category,
-    pub spread: usize,
+    pub(crate) cover: bool,
+    pub(crate) category: Category,
+    pub(crate) spread: usize,
     /// "Recipes for X" / "Uses of X" lookups.
-    pub filter: Option<GuideFilter>,
+    pub(crate) filter: Option<GuideFilter>,
     history: Vec<GuidePlace>,
 }
 
@@ -62,17 +62,17 @@ impl Default for GuideState {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct AchievementView {
-    pub page: i32,
-    pub scroll: Option<[f32; 2]>,
+pub(crate) struct AchievementView {
+    pub(crate) page: i32,
+    pub(crate) scroll: Option<[f32; 2]>,
     drag: Option<[f32; 2]>,
 }
 
 #[derive(Clone, Debug)]
-pub struct SignEdit {
-    pub pos: BlockPos,
-    pub lines: [String; 4],
-    pub line: usize,
+pub(crate) struct SignEdit {
+    pub(crate) pos: BlockPos,
+    pub(crate) lines: [String; 4],
+    pub(crate) line: usize,
 }
 
 fn ax(a: &bta_core::registry::AchievementDef) -> i32 {
@@ -86,7 +86,7 @@ fn ay(a: &bta_core::registry::AchievementDef) -> i32 {
 const PAGE_W: f32 = 158.0;
 
 /// `ScreenGuidebook` sections: `(label, icon, ribbon color, outline color)`.
-pub const GUIDE_TABS: [(&str, &str, u32, u32); 8] = [
+pub(crate) const GUIDE_TABS: [(&str, &str, u32, u32); 8] = [
     (
         "Cover",
         "minecraft:block/motion_sensor_active",
@@ -141,7 +141,7 @@ fn ns_item(ctx: &GuiContext<'_>, ns: &str) -> Option<u16> {
 }
 
 /// Wrap `text` to `width` logical pixels.
-pub fn wrap(ui: &Ui<'_>, text: &str, width: f32) -> Vec<String> {
+pub(crate) fn wrap(ui: &Ui<'_>, text: &str, width: f32) -> Vec<String> {
     let mut lines = vec![];
     let mut cur = String::new();
     for word in text.split_whitespace() {
@@ -337,7 +337,7 @@ impl GuiState {
     }
 
     /// Open the guidebook on its front cover (first open, `R` with no slot).
-    pub fn open_guidebook_cover(&mut self) {
+    pub(crate) fn open_guidebook_cover(&mut self) {
         self.guide.cover = true;
         self.push(Screen::Guidebook);
     }
@@ -676,7 +676,7 @@ impl GuiState {
 
     /// `KEY_SHOW_RECIPE` (`R`) / `KEY_SHOW_USAGE` (`U`) on an item: open the
     /// guidebook on its recipes or uses. Returns false when there are none.
-    pub fn guide_lookup(
+    pub(crate) fn guide_lookup(
         &mut self,
         ctx_reg: &bta_core::registry::RegistryBundle,
         name: String,
@@ -1046,7 +1046,7 @@ impl GuiState {
 }
 
 /// Screen that opens for a key action while playing.
-pub fn screen_for_action(action: &str) -> Option<Screen> {
+pub(crate) fn screen_for_action(action: &str) -> Option<Screen> {
     Some(match action {
         "chat" | "command" => Screen::Chat,
         "guidebook" => Screen::Guidebook,

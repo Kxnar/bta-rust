@@ -31,36 +31,36 @@ const BAND: Rgba = [0, 0, 0, 0x60];
 
 /// `ScreenOptions.init` geometry for a `w`-wide scaled screen.
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct OptionsLayout {
+pub(crate) struct OptionsLayout {
     /// Sidebar width `S = int(W * 0.25)`.
-    pub sidebar: f32,
+    pub(crate) sidebar: f32,
     /// Sidebar page rows: `x = 4`, width `S - 8`.
-    pub page_x: f32,
-    pub page_w: f32,
+    pub(crate) page_x: f32,
+    pub(crate) page_w: f32,
     /// Sidebar scrollbar `x = S - 6`.
-    pub page_scrollbar_x: f32,
+    pub(crate) page_scrollbar_x: f32,
     /// Top-level content rows: `x = S + 16`, width `W - S - 32`.
-    pub row_x: f32,
-    pub row_w: f32,
+    pub(crate) row_x: f32,
+    pub(crate) row_w: f32,
     /// Option rows inside a category: indented 16, same right edge.
-    pub child_x: f32,
-    pub child_w: f32,
+    pub(crate) child_x: f32,
+    pub(crate) child_w: f32,
     /// Main control (`100x20`) right-aligned in the child row.
-    pub control_x: f32,
+    pub(crate) control_x: f32,
     /// Reset button (`20x20`) directly left of the control, no gap.
-    pub reset_x: f32,
+    pub(crate) reset_x: f32,
     /// Content scrollbar `x = W - 6`, width 6.
-    pub scrollbar_x: f32,
+    pub(crate) scrollbar_x: f32,
 }
 
 /// Main option control size.
-pub const CONTROL_W: f32 = 100.0;
+pub(crate) const CONTROL_W: f32 = 100.0;
 /// `KeyBindingComponent`: binding button and clear button widths (no gap).
-pub const KEY_W: f32 = 88.0;
-pub const KEY_CLEAR_W: f32 = 12.0;
+pub(crate) const KEY_W: f32 = 88.0;
+pub(crate) const KEY_CLEAR_W: f32 = 12.0;
 
 impl OptionsLayout {
-    pub fn new(w: f32) -> Self {
+    pub(crate) fn new(w: f32) -> Self {
         let sidebar = (w * 0.25).floor();
         let row_x = sidebar + 16.0;
         let row_w = w - sidebar - 32.0;
@@ -83,7 +83,7 @@ impl OptionsLayout {
 
 /// `OptionsPages` in sidebar order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Page {
+pub(crate) enum Page {
     #[default]
     General,
     Player,
@@ -97,7 +97,7 @@ pub enum Page {
 }
 
 impl Page {
-    pub const ALL: [Page; 9] = [
+    pub(crate) const ALL: [Page; 9] = [
         Page::General,
         Page::Player,
         Page::Audio,
@@ -109,7 +109,7 @@ impl Page {
         Page::Search,
     ];
 
-    pub fn title(self) -> &'static str {
+    pub(crate) fn title(self) -> &'static str {
         match self {
             Page::General => "General",
             Page::Player => "Player",
@@ -124,7 +124,7 @@ impl Page {
     }
 
     /// `OptionsPage` icon (`Blocks.GRASS_RETRO`, `Items.STATUE_STONE`, ...).
-    pub fn icon(self) -> &'static [&'static str] {
+    pub(crate) fn icon(self) -> &'static [&'static str] {
         match self {
             Page::General => &["minecraft:block/grass_retro"],
             Page::Player => &[
@@ -147,24 +147,24 @@ impl Page {
 
 /// Persistent Options screen state.
 #[derive(Clone, Debug, Default)]
-pub struct OptionsState {
-    pub page: Page,
+pub(crate) struct OptionsState {
+    pub(crate) page: Page,
     /// Pane scroll in logical pixels.
-    pub scroll: f32,
-    pub page_scroll: f32,
+    pub(crate) scroll: f32,
+    pub(crate) page_scroll: f32,
     /// Collapsed `OptionsCategory` sections (`page/section`).
-    pub collapsed: BTreeSet<String>,
-    pub search: String,
-    pub search_focus: bool,
+    pub(crate) collapsed: BTreeSet<String>,
+    pub(crate) search: String,
+    pub(crate) search_focus: bool,
     /// Keybind waiting for a key.
-    pub rebinding: Option<&'static str>,
+    pub(crate) rebinding: Option<&'static str>,
     /// Slider being dragged (`id` of the option).
     dirty: Option<bool>,
 }
 
 /// What a row shows on the right.
 #[derive(Clone, Debug, PartialEq)]
-pub enum Widget {
+pub(crate) enum Widget {
     Switch(bool),
     /// Normalized position and the centered label.
     Slider(f32, String),
@@ -178,7 +178,7 @@ pub enum Widget {
 
 /// Every option the screen knows; stored values live in [`GameConfig`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Opt {
+pub(crate) enum Opt {
     Fov,
     Difficulty,
     PlacementMode,
@@ -220,7 +220,7 @@ pub enum Opt {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExtraKind {
+pub(crate) enum ExtraKind {
     /// Switch with its default.
     Switch(bool),
     /// Percentage slider with its default (0..=1, shown as `int(100 v)%`).
@@ -245,7 +245,7 @@ const OVERLAY_LABELS: [&str; 6] = [
 ];
 
 /// `(page, [(section, options)])`.
-pub fn page_sections(page: Page) -> Vec<(&'static str, Vec<Opt>)> {
+pub(crate) fn page_sections(page: Page) -> Vec<(&'static str, Vec<Opt>)> {
     use ExtraKind as E;
     use Opt::*;
     match page {
@@ -396,7 +396,7 @@ fn from_step(pos: f32, n: u32) -> u32 {
 }
 
 impl Opt {
-    pub fn label(self) -> String {
+    pub(crate) fn label(self) -> String {
         match self {
             Opt::Fov => "Field of View".into(),
             Opt::Difficulty => "Difficulty".into(),
@@ -443,7 +443,7 @@ impl Opt {
     }
 
     /// The widget for the current config value.
-    pub fn widget(self, c: &GameConfig, gui_max: u32) -> Widget {
+    pub(crate) fn widget(self, c: &GameConfig, gui_max: u32) -> Widget {
         let pct = |v: f32| format!("{}%", (v * 100.0).round() as i32);
         match self {
             Opt::Fov => Widget::Slider((c.fov - 30.0) / 100.0, format!("{:.0}°", c.fov)),
@@ -563,7 +563,7 @@ impl Opt {
     }
 
     /// Apply a slider position.
-    pub fn set_slider(self, c: &mut GameConfig, v: f32, gui_max: u32) {
+    pub(crate) fn set_slider(self, c: &mut GameConfig, v: f32, gui_max: u32) {
         let v = v.clamp(0.0, 1.0);
         match self {
             // BTA `int(cameraFov * 100 + 30)`: 30..=130 degrees.
@@ -594,7 +594,7 @@ impl Opt {
     }
 
     /// Flip a switch.
-    pub fn toggle(self, c: &mut GameConfig) {
+    pub(crate) fn toggle(self, c: &mut GameConfig) {
         match self {
             Opt::AutoHit => c.auto_hit = !c.auto_hit,
             Opt::EasyBridge => c.easy_bridge = !c.easy_bridge,
@@ -622,7 +622,7 @@ impl Opt {
     }
 
     /// Whether a change needs meshes/renderer state rebuilt.
-    pub fn rebuild(self) -> bool {
+    pub(crate) fn rebuild(self) -> bool {
         matches!(
             self,
             Opt::SmoothLighting | Opt::GreedyMeshing | Opt::RenderDistance | Opt::LightmapStyle
@@ -630,7 +630,7 @@ impl Opt {
     }
 
     /// Whether the option differs from its default (shows the reset icon).
-    pub fn changed(self, c: &GameConfig, gui_max: u32) -> bool {
+    pub(crate) fn changed(self, c: &GameConfig, gui_max: u32) -> bool {
         let d = GameConfig::default();
         match self {
             Opt::Key(a) => c.key_for(a) != d.key_for(a),
@@ -641,7 +641,7 @@ impl Opt {
     }
 
     /// Restore the default value.
-    pub fn reset(self, c: &mut GameConfig) {
+    pub(crate) fn reset(self, c: &mut GameConfig) {
         let d = GameConfig::default();
         match self {
             Opt::Fov => c.fov = d.fov,
@@ -687,7 +687,7 @@ impl Opt {
 }
 
 /// `GameSettings.BRIGHTNESS` label: Moody / Default / Bright at 0, 50, 100%.
-pub fn brightness_label(v: f32) -> String {
+pub(crate) fn brightness_label(v: f32) -> String {
     let p = (200.0 * v) as i32;
     match p {
         0 => "Moody".into(),
@@ -791,7 +791,7 @@ fn icon_item(ctx: &GuiContext<'_>, names: &[&str]) -> Option<u16> {
 impl Ui<'_> {
     /// Draw a horizontally split sheet sprite: the left half and the right half of
     /// a `sw`-wide source (vanilla button rendering), clipped to `clip_y`.
-    pub fn sheet_split(&mut self, name: &str, sw: f32, dst: [f32; 4], clip: [f32; 2]) {
+    pub(crate) fn sheet_split(&mut self, name: &str, sw: f32, dst: [f32; 4], clip: [f32; 2]) {
         let [x, y, w, h] = dst;
         let half = (w / 2.0).floor();
         self.sheet_clipped(name, [0.0, 0.0, half, h], [x, y, half, h], clip);
@@ -804,7 +804,13 @@ impl Ui<'_> {
     }
 
     /// [`Ui::sheet_tinted`] cropped to the logical rows `clip = [top, bottom]`.
-    pub fn sheet_clipped(&mut self, name: &str, src: [f32; 4], dst: [f32; 4], clip: [f32; 2]) {
+    pub(crate) fn sheet_clipped(
+        &mut self,
+        name: &str,
+        src: [f32; 4],
+        dst: [f32; 4],
+        clip: [f32; 2],
+    ) {
         let top = dst[1].max(clip[0]);
         let bottom = (dst[1] + dst[3]).min(clip[1]);
         if bottom <= top || dst[3] <= 0.0 {
@@ -821,7 +827,7 @@ impl Ui<'_> {
     }
 
     /// `fill` cropped to `clip` rows.
-    pub fn fill_clipped(&mut self, r: [f32; 4], c: Rgba, clip: [f32; 2]) {
+    pub(crate) fn fill_clipped(&mut self, r: [f32; 4], c: Rgba, clip: [f32; 2]) {
         let top = r[1].max(clip[0]);
         let bottom = (r[1] + r[3]).min(clip[1]);
         if bottom > top {
@@ -831,7 +837,7 @@ impl Ui<'_> {
 
     /// The `ScreenOptions`-style frame over the world (or dirt): title band, bottom
     /// band and the column separator.
-    pub fn options_frame(&mut self, in_world: bool, separator_x: Option<f32>) {
+    pub(crate) fn options_frame(&mut self, in_world: bool, separator_x: Option<f32>) {
         let (lw, lh) = (self.lw, self.lh);
         if in_world {
             self.world_scrim();
@@ -848,7 +854,7 @@ impl Ui<'_> {
 
     /// BTA `SwitchElement`: background plus a `2w/3` handle on the left (OFF) or
     /// right (ON) with the state centered on the handle. Returns true on click.
-    pub fn switch(&mut self, r: [f32; 4], on: bool, clip: [f32; 2]) -> bool {
+    pub(crate) fn switch(&mut self, r: [f32; 4], on: bool, clip: [f32; 2]) -> bool {
         let [x, y, w, h] = r;
         let hover = self.hovered(r) && self.mouse[1] >= clip[0] && self.mouse[1] < clip[1];
         self.sheet_split("switch_bg", 200.0, r, clip);
@@ -874,7 +880,7 @@ impl Ui<'_> {
 
     /// BTA `SliderElement`: background, `8x20` handle over `w - 8`, centered label.
     /// Returns the dragged position.
-    pub fn bta_slider(
+    pub(crate) fn bta_slider(
         &mut self,
         r: [f32; 4],
         label: &str,
@@ -913,7 +919,7 @@ impl Ui<'_> {
 
 impl GuiState {
     /// Open the options screen at `page`.
-    pub fn open_options(&mut self, page: Page) {
+    pub(crate) fn open_options(&mut self, page: Page) {
         self.options.page = page;
         self.options.scroll = 0.0;
         self.push(super::Screen::Options);

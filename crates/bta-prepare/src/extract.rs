@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 /// title splash text, `terrain/{sun,moon}.png`, and the individual weather,
 /// particle, armor, painting, overlay and breaking textures; `models/`
 /// covers `models/entity/**.geo.json`.
-pub const EXTRACT_PREFIXES: &[&str] = &[
+pub(crate) const EXTRACT_PREFIXES: &[&str] = &[
     "assets/minecraft/textures/",
     "assets/minecraft/models/",
     "assets/minecraft/lang/",
@@ -22,24 +22,24 @@ pub const EXTRACT_PREFIXES: &[&str] = &[
     "bg/",
 ];
 /// Exact JAR entries copied into the cache.
-pub const EXTRACT_FILES: &[&str] = &["terrain.tiles", "items.tiles", "font.txt"];
+pub(crate) const EXTRACT_FILES: &[&str] = &["terrain.tiles", "items.tiles", "font.txt"];
 const MAX_ENTRY_BYTES: u64 = 64 << 20;
 
 #[derive(Debug, Clone, Default)]
-pub struct ExtractStats {
-    pub files: usize,
-    pub bytes: u64,
-    pub textures: usize,
-    pub models: usize,
+pub(crate) struct ExtractStats {
+    pub(crate) files: usize,
+    pub(crate) bytes: u64,
+    pub(crate) textures: usize,
+    pub(crate) models: usize,
     /// `.cmask.png` + `.emiss.png` mask siblings.
-    pub masks: usize,
+    pub(crate) masks: usize,
     /// Title-screen background PNGs under `bg/`.
-    pub backgrounds: usize,
+    pub(crate) backgrounds: usize,
     /// Gameplay sprite paths relative to `assets/minecraft/textures/`.
-    pub gameplay_sprites: BTreeSet<String>,
+    pub(crate) gameplay_sprites: BTreeSet<String>,
 }
 
-pub fn gameplay_sprite(path: &str) -> Option<&str> {
+pub(crate) fn gameplay_sprite(path: &str) -> Option<&str> {
     let rel = path.strip_prefix("assets/minecraft/textures/")?;
     let family = [
         "art/",
@@ -62,7 +62,7 @@ pub fn gameplay_sprite(path: &str) -> Option<&str> {
         .then_some(rel)
 }
 
-pub fn wanted(name: &str) -> bool {
+pub(crate) fn wanted(name: &str) -> bool {
     EXTRACT_FILES.contains(&name)
         || EXTRACT_PREFIXES
             .iter()
@@ -70,7 +70,7 @@ pub fn wanted(name: &str) -> bool {
 }
 
 /// Validate a ZIP entry name as a safe relative path.
-pub fn safe_relative(name: &str) -> Option<PathBuf> {
+pub(crate) fn safe_relative(name: &str) -> Option<PathBuf> {
     if name.is_empty() || name.contains('\\') || name.contains('\0') || name.starts_with('/') {
         return None;
     }
@@ -88,7 +88,7 @@ pub fn safe_relative(name: &str) -> Option<PathBuf> {
     }
 }
 
-pub fn extract_jar(jar: &Path, dest: &Path) -> Result<ExtractStats> {
+pub(crate) fn extract_jar(jar: &Path, dest: &Path) -> Result<ExtractStats> {
     let f = std::fs::File::open(jar).with_context(|| format!("opening {}", jar.display()))?;
     let mut zip = zip::ZipArchive::new(std::io::BufReader::new(f))
         .with_context(|| format!("{} is not a valid JAR", jar.display()))?;
@@ -154,7 +154,7 @@ pub fn extract_jar(jar: &Path, dest: &Path) -> Result<ExtractStats> {
 }
 
 /// Legacy top-level sound directories in Prism `resources/` (referenced by `mojangSounds.json`).
-pub const LEGACY_SOUND_DIRS: &[&str] = &[
+pub(crate) const LEGACY_SOUND_DIRS: &[&str] = &[
     "music",
     "newmusic",
     "newsound",
@@ -166,7 +166,7 @@ pub const LEGACY_SOUND_DIRS: &[&str] = &[
 /// Mirror OGGs from a Prism `resources/` dir into `cache_sounds` as symlinks (copies if
 /// symlinks fail): `resources/minecraft/sounds/**` -> `sounds/**` and the legacy
 /// top-level dirs -> `sounds/legacy/<dir>/**`. Returns the number of files linked.
-pub fn link_resource_sounds(resources: &Path, cache_sounds: &Path) -> Result<usize> {
+pub(crate) fn link_resource_sounds(resources: &Path, cache_sounds: &Path) -> Result<usize> {
     let mut n = mirror_ogg(&resources.join("minecraft/sounds"), cache_sounds)?;
     for d in LEGACY_SOUND_DIRS {
         n += mirror_ogg(&resources.join(d), &cache_sounds.join("legacy").join(d))?;

@@ -124,7 +124,7 @@ pub(crate) fn signal(w: &World, p: BlockPos, side: Direction, wires: bool) -> bo
                 .into_iter()
                 .any(|d| emits(w, p.offset(d), d, true, wires)))
 }
-pub fn powered(w: &World, p: BlockPos) -> bool {
+pub(crate) fn powered(w: &World, p: BlockPos) -> bool {
     Direction::ALL
         .into_iter()
         .any(|d| signal(w, p.offset(d), d, true))

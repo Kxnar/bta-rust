@@ -6,9 +6,6 @@ use bta_core::{noise::ImprovedPerlinNoise, rng::JavaRandom};
 pub struct AtmosphereState {
     /// Revolutions from solar noon. The moon is half a revolution from the sun.
     pub celestial_angle: f32,
-    /// Centers of the sun and moon quads, relative to the viewer.
-    pub sun_direction: [f32; 3],
-    pub moon_direction: [f32; 3],
     pub sky_color: [f32; 3],
     pub fog_color: [f32; 3],
     pub star_brightness: f32,
@@ -84,7 +81,7 @@ pub fn world_fog_color(kind: crate::WorldType, angle: f32, temperature: f32) -> 
         0.91 * d + 0.09,
     ]
 }
-pub fn mix_fog(base: [f32; 3], sky: [f32; 3], render_distance_chunks: u32) -> [f32; 3] {
+pub(crate) fn mix_fog(base: [f32; 3], sky: [f32; 3], render_distance_chunks: u32) -> [f32; 3] {
     let weight =
         1. - f64::from(1. / (40 - render_distance_chunks.min(32)) as f32).powf(0.25) as f32;
     std::array::from_fn(|i| base[i] + (sky[i] - base[i]) * weight)
@@ -96,11 +93,11 @@ pub(crate) struct FogBrightness {
     distance: f32,
 }
 impl FogBrightness {
-    pub fn tick(&mut self, light: f32, weather_distance: f32) {
+    pub(crate) fn tick(&mut self, light: f32, weather_distance: f32) {
         self.light += (light - self.light) * 0.1;
         self.distance += ((1. - light) * weather_distance - self.distance) * 0.1;
     }
-    pub fn at(self, distance: u32) -> f32 {
+    pub(crate) fn at(self, distance: u32) -> f32 {
         self.light + self.distance * (32 - distance.min(32)) as f32 / 32.
     }
 }
@@ -143,7 +140,7 @@ pub(crate) struct Clouds {
     offset: [f32; 2],
 }
 impl Clouds {
-    pub fn new(seed: i64) -> Self {
+    pub(crate) fn new(seed: i64) -> Self {
         Self {
             noise: [16237, 3183]
                 .map(|m| ImprovedPerlinNoise::new(&mut JavaRandom::new(seed.wrapping_mul(m)))),
@@ -151,7 +148,7 @@ impl Clouds {
             offset: [0.; 2],
         }
     }
-    pub fn tick(&mut self, time: i64) {
+    pub(crate) fn tick(&mut self, time: i64) {
         // WindProviderGeneric sampled at (0, 500, 0), above all terrain.
         let max = 0.75f64.sqrt();
         let sample =
@@ -164,7 +161,7 @@ impl Clouds {
             self.offset[i] += self.velocity[i];
         }
     }
-    pub fn offset(&self) -> [f32; 2] {
+    pub(crate) fn offset(&self) -> [f32; 2] {
         self.offset.map(|v| v * 0.03)
     }
 }

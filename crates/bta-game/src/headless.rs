@@ -126,7 +126,6 @@ fn debug_info(stats: Option<&FrameStats>, frames: &[f64], sim: &Sim, rd: u32) ->
         median_ms: s.median_ms,
         p95_ms: s.p95_ms,
         p99_ms: s.p99_ms,
-        cpu_submit_ms: stats.map_or(0.0, |s| s.cpu_submit_ms),
         rss_mib: app::rss_mib(),
         resident_sections: stats.map_or(0, |s| s.resident_sections),
         drawn_sections: stats.map_or(0, |s| s.drawn_sections),
@@ -198,7 +197,7 @@ fn render_view(
         |id| renderer.item_icon_layer(id),
         show_hand,
     );
-    let details = app::frame_details_for(sim, render_distance, 0.0, show_hand, &extra);
+    let details = app::frame_details(sim, render_distance, 0.0, show_hand);
     renderer.set_extra_state(extra);
     let ui = match hud {
         Some(hud) => {
@@ -228,37 +227,37 @@ fn write_png(renderer: &BtaRenderer, path: &Path) -> Result<u64> {
 
 /// Metrics printed by `play --headless`.
 #[derive(Clone, Debug, Serialize)]
-pub struct HeadlessMetrics {
-    pub gpu_name: String,
-    pub backend: String,
-    pub driver: String,
-    pub mdi: bool,
-    pub mdi_count: bool,
-    pub gpu_culling: bool,
-    pub resolution: String,
-    pub render_distance: u32,
-    pub asset_load_ms: f64,
-    pub renderer_init_ms: f64,
-    pub warm_startup_ms: f64,
-    pub chunk_load_ms: f64,
-    pub mesh_ms: f64,
-    pub world_ready_ms: f64,
-    pub chunks_loaded: usize,
-    pub warmup_frames: u32,
-    pub frame_ms: FrameSummary,
-    pub cpu_submit_ms_mean: f64,
-    pub drawn_quads: u32,
-    pub drawn_sections: usize,
-    pub resident_sections: usize,
-    pub rss_mib: f64,
-    pub peak_rss_mib: f64,
-    pub camera: [f64; 5],
-    pub screenshot: Option<PathBuf>,
-    pub screenshot_bytes: Option<u64>,
+pub(crate) struct HeadlessMetrics {
+    pub(crate) gpu_name: String,
+    pub(crate) backend: String,
+    pub(crate) driver: String,
+    pub(crate) mdi: bool,
+    pub(crate) mdi_count: bool,
+    pub(crate) gpu_culling: bool,
+    pub(crate) resolution: String,
+    pub(crate) render_distance: u32,
+    pub(crate) asset_load_ms: f64,
+    pub(crate) renderer_init_ms: f64,
+    pub(crate) warm_startup_ms: f64,
+    pub(crate) chunk_load_ms: f64,
+    pub(crate) mesh_ms: f64,
+    pub(crate) world_ready_ms: f64,
+    pub(crate) chunks_loaded: usize,
+    pub(crate) warmup_frames: u32,
+    pub(crate) frame_ms: FrameSummary,
+    pub(crate) cpu_submit_ms_mean: f64,
+    pub(crate) drawn_quads: u32,
+    pub(crate) drawn_sections: usize,
+    pub(crate) resident_sections: usize,
+    pub(crate) rss_mib: f64,
+    pub(crate) peak_rss_mib: f64,
+    pub(crate) camera: [f64; 5],
+    pub(crate) screenshot: Option<PathBuf>,
+    pub(crate) screenshot_bytes: Option<u64>,
 }
 
 impl HeadlessMetrics {
-    pub fn format(&self) -> String {
+    pub(crate) fn format(&self) -> String {
         let f = &self.frame_ms;
         let mut s = format!(
             "GPU            {} ({} / {})\n\
@@ -319,7 +318,7 @@ fn yes(b: bool) -> &'static str {
 
 /// `play --headless`: load the view, render `frames` offscreen frames on the GPU,
 /// optionally save a PNG, and report timings.
-pub fn run_headless(
+pub(crate) fn run_headless(
     opts: &PlayOptions,
     assets: Arc<PreparedAssets>,
     world: OpenedWorld,
@@ -443,7 +442,7 @@ pub fn run_headless(
 
 /// Where a scenario checkpoint image goes: only the file name of the scenario's
 /// `path` is kept, placed under `dir`, so scenarios can never write into the tree.
-pub fn checkpoint_path(dir: &Path, name: &str, path: &str) -> PathBuf {
+pub(crate) fn checkpoint_path(dir: &Path, name: &str, path: &str) -> PathBuf {
     let file = Path::new(path)
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
@@ -470,7 +469,7 @@ pub fn checkpoint_path(dir: &Path, name: &str, path: &str) -> PathBuf {
 }
 
 /// Default checkpoint directory when `--screenshot-dir` is not given.
-pub fn default_screenshot_dir(scenario: &str) -> PathBuf {
+pub(crate) fn default_screenshot_dir(scenario: &str) -> PathBuf {
     let safe: String = scenario
         .chars()
         .map(|c| {
@@ -485,7 +484,7 @@ pub fn default_screenshot_dir(scenario: &str) -> PathBuf {
 }
 
 /// Replay a scenario, rendering the player's view on the GPU at each screenshot step.
-pub fn run_rendered_scenario(
+pub(crate) fn run_rendered_scenario(
     s: &Scenario,
     assets: Arc<PreparedAssets>,
     opts: &PlayOptions,
@@ -564,44 +563,44 @@ pub fn run_rendered_scenario(
 
 /// `bench` report.
 #[derive(Clone, Debug, Serialize)]
-pub struct RenderBenchReport {
-    pub mode: &'static str,
-    pub seed: i64,
-    pub world_type: &'static str,
-    pub render_distance: u32,
-    pub resolution: String,
-    pub gpu_name: String,
-    pub backend: String,
-    pub driver: String,
-    pub device_type: String,
-    pub mdi: bool,
-    pub mdi_count: bool,
-    pub gpu_culling: bool,
-    pub asset_load_ms: f64,
-    pub renderer_init_ms: f64,
-    pub warm_startup_ms: f64,
-    pub chunks_initial: usize,
-    pub chunk_load_ms: f64,
-    pub mesh_ms: f64,
-    pub world_ready_ms: f64,
+pub(crate) struct RenderBenchReport {
+    pub(crate) mode: &'static str,
+    pub(crate) seed: i64,
+    pub(crate) world_type: &'static str,
+    pub(crate) render_distance: u32,
+    pub(crate) resolution: String,
+    pub(crate) gpu_name: String,
+    pub(crate) backend: String,
+    pub(crate) driver: String,
+    pub(crate) device_type: String,
+    pub(crate) mdi: bool,
+    pub(crate) mdi_count: bool,
+    pub(crate) gpu_culling: bool,
+    pub(crate) asset_load_ms: f64,
+    pub(crate) renderer_init_ms: f64,
+    pub(crate) warm_startup_ms: f64,
+    pub(crate) chunks_initial: usize,
+    pub(crate) chunk_load_ms: f64,
+    pub(crate) mesh_ms: f64,
+    pub(crate) world_ready_ms: f64,
     /// GPU-complete render time per frame (`FrameStats::frame_time_ms`).
-    pub frame_ms: FrameSummary,
+    pub(crate) frame_ms: FrameSummary,
     /// Whole loop iteration: sim tick, streaming, mesh upload and render.
-    pub loop_ms: FrameSummary,
-    pub cpu_submit_ms_mean: f64,
-    pub drawn_quads_mean: f64,
-    pub drawn_quads_last: u32,
-    pub drawn_sections_last: usize,
-    pub resident_sections_last: usize,
-    pub chunks_loaded_end: usize,
-    pub chunks_streamed: usize,
-    pub flythrough_blocks: f64,
-    pub rss_steady_mib: f64,
-    pub rss_peak_mib: f64,
+    pub(crate) loop_ms: FrameSummary,
+    pub(crate) cpu_submit_ms_mean: f64,
+    pub(crate) drawn_quads_mean: f64,
+    pub(crate) drawn_quads_last: u32,
+    pub(crate) drawn_sections_last: usize,
+    pub(crate) resident_sections_last: usize,
+    pub(crate) chunks_loaded_end: usize,
+    pub(crate) chunks_streamed: usize,
+    pub(crate) flythrough_blocks: f64,
+    pub(crate) rss_steady_mib: f64,
+    pub(crate) rss_peak_mib: f64,
 }
 
 impl RenderBenchReport {
-    pub fn format_table(&self) -> String {
+    pub(crate) fn format_table(&self) -> String {
         let row = |name: &str, f: &FrameSummary| {
             format!(
                 "  {name:<10} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>8.2} {:>9.1} {:>9.1}\n",
@@ -666,7 +665,7 @@ impl RenderBenchReport {
 }
 
 /// Real headless Vulkan benchmark over a freshly generated world.
-pub fn render_bench(opts: &RenderBenchOptions) -> Result<RenderBenchReport> {
+pub(crate) fn render_bench(opts: &RenderBenchOptions) -> Result<RenderBenchReport> {
     ensure!(opts.frames > 0, "--frames must be positive");
     ensure!(
         crate::config::RENDER_DISTANCE_RANGE.contains(&opts.render_distance),
@@ -920,7 +919,7 @@ mod gallery {
         setup: fn(&mut Sim),
     }
 
-    pub fn render(
+    pub(crate) fn render(
         assets: Arc<PreparedAssets>,
         dir: &Path,
         width: u32,
@@ -1011,8 +1010,10 @@ mod gallery {
             sim.player.dead = true;
         }
         let (lw, lh) = (
-            (width as f32 / crate::gui::gui_scale(width as f32, height as f32)).ceil(),
-            (height as f32 / crate::gui::gui_scale(width as f32, height as f32)).ceil(),
+            (width as f32 / crate::gui::scaled_resolution(width as f32, height as f32, 0) as f32)
+                .ceil(),
+            (height as f32 / crate::gui::scaled_resolution(width as f32, height as f32, 0) as f32)
+                .ceil(),
         );
         let cx = (lw / 2.0).floor();
         let gx = ((lw - 176.0) / 2.0).floor();
@@ -1275,17 +1276,19 @@ mod gallery {
         (blast.burn_ticks, blast.max_burn_ticks, blast.cook_ticks) = (900, 1600, 60);
         sim.world
             .set_block(machine_pos(0), tiles::BLAST_FURNACE_IDLE, 0);
-        tiles::put_machine(&mut sim, machine_pos(0), &blast);
+        sim.world
+            .set_container(machine_pos(0), blast.to_container());
         let mut trommel = Machine::new(MachineKind::Trommel);
         trommel.slots[0] = block("gravel").map(|id| ItemStack::new(id, 32));
         trommel.slots[4] = item("item/coal").map(|id| ItemStack::new(id, 8));
         (trommel.burn_ticks, trommel.max_burn_ticks) = (700, 1600);
         sim.world.set_block(machine_pos(1), tiles::TROMMEL_IDLE, 0);
-        tiles::put_machine(&mut sim, machine_pos(1), &trommel);
+        sim.world
+            .set_container(machine_pos(1), trommel.to_container());
         let mut disp = Machine::new(MachineKind::Dispenser);
         disp.slots[4] = item("ammo_arrow").map(|id| ItemStack::new(id, 64));
         sim.world.set_block(machine_pos(2), tiles::DISPENSER, 0);
-        tiles::put_machine(&mut sim, machine_pos(2), &disp);
+        sim.world.set_container(machine_pos(2), disp.to_container());
         sim.world.set_block(machine_pos(3), 561, 0);
         let mut act = [None; 9];
         act[2] = item("ammo_arrow").map(|id| ItemStack::new(id, 16));
@@ -1329,7 +1332,7 @@ mod gallery {
             sim.player.equip_progress = 1.0;
             sim.player.prev_equip_progress = 1.0;
             (s.setup)(&mut sim);
-            let scale = crate::gui::gui_scale(width as f32, height as f32);
+            let scale = crate::gui::scaled_resolution(width as f32, height as f32, 0) as f32;
             let mut gui = GuiState::default();
             gui.stack = s.stack.clone();
             gui.menu.kind = s.menu;

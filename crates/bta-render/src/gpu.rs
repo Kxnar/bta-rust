@@ -3,7 +3,7 @@ use std::{path::Path, sync::Arc};
 use wgpu::*;
 use winit::window::Window;
 
-pub enum RenderTarget {
+pub(crate) enum RenderTarget {
     Surface(Surface<'static>, SurfaceConfiguration),
     Offscreen {
         texture: Texture,
@@ -15,9 +15,9 @@ pub enum RenderTarget {
 }
 
 pub struct GpuContext {
-    pub device: Device,
-    pub queue: Queue,
-    pub target: RenderTarget,
+    pub(crate) device: Device,
+    pub(crate) queue: Queue,
+    pub(crate) target: RenderTarget,
     pub supports_mdi: bool,
     pub supports_mdi_count: bool,
     info: AdapterInfo,
@@ -25,10 +25,10 @@ pub struct GpuContext {
     window: Option<(Instance, Arc<Window>)>,
 }
 impl GpuContext {
-    pub fn new_headless(force_software: bool) -> Result<Self> {
+    pub(crate) fn new_headless(force_software: bool) -> Result<Self> {
         Self::new(None, force_software)
     }
-    pub fn new_for_window(window: Arc<Window>, force_software: bool) -> Result<Self> {
+    pub(crate) fn new_for_window(window: Arc<Window>, force_software: bool) -> Result<Self> {
         Self::new(Some(window), force_software)
     }
     fn new(window: Option<Arc<Window>>, software: bool) -> Result<Self> {
@@ -127,7 +127,7 @@ impl GpuContext {
             }
         }
     }
-    pub fn adapter_info(&self) -> &AdapterInfo {
+    pub(crate) fn adapter_info(&self) -> &AdapterInfo {
         &self.info
     }
     pub fn dimensions(&self) -> (u32, u32) {
@@ -136,13 +136,13 @@ impl GpuContext {
             RenderTarget::Offscreen { width, height, .. } => (*width, *height),
         }
     }
-    pub fn format(&self) -> TextureFormat {
+    pub(crate) fn format(&self) -> TextureFormat {
         match &self.target {
             RenderTarget::Surface(_, c) => c.format,
             RenderTarget::Offscreen { format, .. } => *format,
         }
     }
-    pub fn resize(&mut self, width: u32, height: u32) {
+    pub(crate) fn resize(&mut self, width: u32, height: u32) {
         if width == 0 || height == 0 {
             return;
         }
@@ -183,7 +183,7 @@ impl GpuContext {
             }
         }
     }
-    pub fn capture_offscreen_rgba(&self) -> Result<(u32, u32, Vec<u8>)> {
+    pub(crate) fn capture_offscreen_rgba(&self) -> Result<(u32, u32, Vec<u8>)> {
         let RenderTarget::Offscreen {
             texture,
             width,
@@ -234,7 +234,7 @@ impl GpuContext {
         );
         Ok((*width, *height, rgba))
     }
-    pub fn save_offscreen_png(&self, path: &Path) -> Result<()> {
+    pub(crate) fn save_offscreen_png(&self, path: &Path) -> Result<()> {
         let (w, h, rgba) = self.capture_offscreen_rgba()?;
         image::save_buffer_with_format(
             path,

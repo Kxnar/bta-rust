@@ -10,9 +10,6 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 const SECTOR: usize = 4096;
-pub fn region_coords(cx: i32, cz: i32) -> (i32, i32) {
-    (cx >> 5, cz >> 5)
-}
 fn slot(x: i32, z: i32) -> usize {
     ((x & 31) + 32 * (z & 31)) as usize
 }

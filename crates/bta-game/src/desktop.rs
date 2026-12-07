@@ -7,12 +7,12 @@
 use anyhow::{Context, Result, ensure};
 use std::path::{Path, PathBuf};
 
-pub const DESKTOP_FILE_NAME: &str = "bta-rust.desktop";
-pub const APP_NAME: &str = "Better than Adventure! (Rust)";
-pub const BIN_NAME: &str = "bta-rust";
+pub(crate) const DESKTOP_FILE_NAME: &str = "bta-rust.desktop";
+pub(crate) const APP_NAME: &str = "Better than Adventure! (Rust)";
+pub(crate) const BIN_NAME: &str = "bta-rust";
 
 /// Quote an argument for a desktop entry `Exec` key (Desktop Entry Spec, "The Exec key").
-pub fn quote_exec_arg(arg: &str) -> String {
+pub(crate) fn quote_exec_arg(arg: &str) -> String {
     let reserved = |c: char| {
         c.is_whitespace()
             || matches!(
@@ -55,7 +55,7 @@ pub fn quote_exec_arg(arg: &str) -> String {
 }
 
 /// Render the `.desktop` entry that launches `exec launcher`.
-pub fn desktop_entry(exec: &Path) -> String {
+pub(crate) fn desktop_entry(exec: &Path) -> String {
     let exec = quote_exec_arg(&exec.to_string_lossy());
     format!(
         "[Desktop Entry]\n\
@@ -74,27 +74,27 @@ pub fn desktop_entry(exec: &Path) -> String {
 }
 
 #[derive(Clone, Debug)]
-pub struct DesktopInstall {
+pub(crate) struct DesktopInstall {
     /// Binary the entry and symlink point at.
-    pub exec: PathBuf,
+    pub(crate) exec: PathBuf,
     /// Directory receiving `bta-rust.desktop` (default `$XDG_DATA_HOME/applications`).
-    pub applications_dir: PathBuf,
+    pub(crate) applications_dir: PathBuf,
     /// Directory receiving the `bta-rust` symlink (default `~/.local/bin`); `None` skips it.
-    pub bin_dir: Option<PathBuf>,
-    pub dry_run: bool,
+    pub(crate) bin_dir: Option<PathBuf>,
+    pub(crate) dry_run: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub struct InstallReport {
-    pub desktop_file: PathBuf,
-    pub contents: String,
-    pub symlink: Option<PathBuf>,
-    pub dry_run: bool,
+pub(crate) struct InstallReport {
+    pub(crate) desktop_file: PathBuf,
+    pub(crate) contents: String,
+    pub(crate) symlink: Option<PathBuf>,
+    pub(crate) dry_run: bool,
 }
 
 impl DesktopInstall {
     /// Standard XDG locations for `exec`.
-    pub fn user_default(exec: PathBuf) -> Result<Self> {
+    pub(crate) fn user_default(exec: PathBuf) -> Result<Self> {
         let data = dirs::data_dir().context("no XDG data directory")?;
         let bin = dirs::executable_dir()
             .or_else(|| dirs::home_dir().map(|h| h.join(".local/bin")))
@@ -107,7 +107,7 @@ impl DesktopInstall {
         })
     }
 
-    pub fn install(&self) -> Result<InstallReport> {
+    pub(crate) fn install(&self) -> Result<InstallReport> {
         ensure!(
             self.exec.is_absolute(),
             "launcher binary path must be absolute: {}",

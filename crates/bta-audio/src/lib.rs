@@ -1,7 +1,7 @@
 //! Native Linux audio for BTA 8.0.1 via Rodio and the system's default output
 //! device (including PipeWire through its ALSA plugin).
 
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::mpsc::{SyncSender, sync_channel};
 use std::sync::{Arc, Mutex};
 
@@ -38,9 +38,7 @@ struct Controls {
     volume: AtomicU32,
     sound: AtomicU32,
     music: AtomicU32,
-    muted: AtomicBool,
     available: AtomicBool,
-    active_voices: AtomicUsize,
     music_playing: AtomicBool,
     /// `(title, artist)` of a track that just started, for the MusicToast.
     now_playing: Mutex<Option<(String, String)>>,
@@ -48,11 +46,7 @@ struct Controls {
 
 impl Controls {
     fn master(&self) -> f32 {
-        if self.muted.load(Relaxed) {
-            0.0
-        } else {
-            f32::from_bits(self.volume.load(Relaxed))
-        }
+        f32::from_bits(self.volume.load(Relaxed))
     }
 
     fn gain(&self) -> f32 {
@@ -79,9 +73,7 @@ impl AudioEngine {
             volume: AtomicU32::new(1.0_f32.to_bits()),
             sound: AtomicU32::new(1.0_f32.to_bits()),
             music: AtomicU32::new(1.0_f32.to_bits()),
-            muted: AtomicBool::new(false),
             available: AtomicBool::new(false),
-            active_voices: AtomicUsize::new(0),
             music_playing: AtomicBool::new(false),
             now_playing: Mutex::new(None),
         });
@@ -106,7 +98,7 @@ impl AudioEngine {
     }
 
     /// Queue a sound event. Requests are dropped when the queue is full, audio
-    /// is unavailable, or the engine is muted or at zero master volume.
+    /// is unavailable, or the engine is at zero master volume.
     pub fn play_event(&self, event_name: &str, volume: f32, pitch: f32) {
         if let Some(requests) = &self.requests
             && self.is_available()
@@ -168,13 +160,6 @@ impl AudioEngine {
         }
     }
 
-    pub fn category_volume(&self, category: Category) -> f32 {
-        f32::from_bits(match category {
-            Category::Sound => self.controls.sound.load(Relaxed),
-            Category::Music => self.controls.music.load(Relaxed),
-        })
-    }
-
     /// Play with linear distance attenuation, reaching silence at 16 blocks.
     pub fn play_positional(
         &self,
@@ -201,54 +186,9 @@ impl AudioEngine {
         }
     }
 
-    /// The configured master volume, independent of mute.
-    pub fn master_volume(&self) -> f32 {
-        f32::from_bits(self.controls.volume.load(Relaxed))
-    }
-
-    pub fn set_muted(&self, muted: bool) {
-        self.controls.muted.store(muted, Relaxed);
-    }
-
     /// Whether the background worker has an open audio output.
-    pub fn is_available(&self) -> bool {
+    pub(crate) fn is_available(&self) -> bool {
         self.controls.available.load(Relaxed)
-    }
-
-    /// The worker's most recent count of playing voices.
-    pub fn active_voice_count(&self) -> usize {
-        self.controls.active_voices.load(Relaxed)
-    }
-
-    pub fn play_block_sound(
-        &self,
-        material: &str,
-        is_break: bool,
-        pos: Option<[f32; 3]>,
-        listener: [f32; 3],
-    ) {
-        let event = match (material, is_break) {
-            ("rock" | "stone" | "metal", true) => "dig.stone",
-            ("rock" | "stone" | "metal" | "glass", false) => "step.stone",
-            ("dirt" | "grass", true) => "dig.grass",
-            ("dirt" | "grass", false) => "step.grass",
-            ("wood", true) => "dig.wood",
-            ("wood", false) => "step.wood",
-            ("sand", true) => "dig.sand",
-            ("sand", false) => "step.sand",
-            ("glass", true) => "dig.glass",
-            ("cloth", true) => "dig.cloth",
-            ("cloth", false) => "step.cloth",
-            ("snow", true) => "dig.snow",
-            ("snow", false) => "step.snow",
-            ("water", _) => "random.splash",
-            _ => return,
-        };
-        if let Some(pos) = pos {
-            self.play_positional(event, pos, listener, 1.0, 1.0);
-        } else {
-            self.play_event(event, 1.0, 1.0);
-        }
     }
 }
 
@@ -265,7 +205,7 @@ pub enum BlockSoundKind {
 /// `(event, volume, pitch)` for a block's `step_sound` key (`step.stone`...), like
 /// `StepSound.getBreakSound` (glass shatters, sand breaks with gravel) and the
 /// volume/pitch factors `World.playSoundEffect` callers use.
-pub fn block_sound(step_sound: &str, kind: BlockSoundKind) -> Option<(&str, f32, f32)> {
+pub(crate) fn block_sound(step_sound: &str, kind: BlockSoundKind) -> Option<(&str, f32, f32)> {
     if step_sound.is_empty() {
         return None;
     }

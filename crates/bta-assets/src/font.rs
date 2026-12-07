@@ -16,15 +16,15 @@ use std::path::Path;
 use anyhow::{Context, Result};
 
 /// Page texture size in texels.
-pub const PAGE_SIZE: f32 = 256.0;
+pub(crate) const PAGE_SIZE: f32 = 256.0;
 /// Source cell size in texels.
-pub const CELL: u32 = 16;
+pub(crate) const CELL: u32 = 16;
 /// Rendered glyph height (cells are drawn at half scale).
-pub const GLYPH_HEIGHT_PX: f32 = 8.0;
+pub(crate) const GLYPH_HEIGHT_PX: f32 = 8.0;
 /// Advance of `' '`.
-pub const SPACE_ADVANCE_PX: f32 = 4.0;
+pub(crate) const SPACE_ADVANCE_PX: f32 = 4.0;
 /// Glyphs per page texture.
-pub const GLYPHS_PER_PAGE: usize = 256;
+pub(crate) const GLYPHS_PER_PAGE: usize = 256;
 
 /// Characters `FontFile` forces to "not in this font" (rendered by the unicode fallback).
 const EXCLUDED: [u16; 13] = [
@@ -56,13 +56,11 @@ pub struct FontMetrics {
     pub glyph_sizes: Vec<u8>,
     /// Number of `font_XX.png` pages present on disk (glyphs on missing pages are absent).
     pub page_count: usize,
-    /// The concatenated `font.txt` character table.
-    pub chars: String,
 }
 
 impl FontMetrics {
     /// Load from `font.txt` and the `textures/gui/font/default/` directory.
-    pub fn load(font_txt: &Path, font_dir: &Path) -> Result<Self> {
+    pub(crate) fn load(font_txt: &Path, font_dir: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(font_txt)
             .with_context(|| format!("reading {}", font_txt.display()))?;
         let sizes_path = font_dir.join("glyph_sizes.bin");
@@ -75,7 +73,7 @@ impl FontMetrics {
     }
 
     /// Build from `font.txt` contents, `glyph_sizes.bin` bytes, and the page count.
-    pub fn from_parts(font_txt: &str, glyph_sizes: Vec<u8>, page_count: usize) -> Self {
+    pub(crate) fn from_parts(font_txt: &str, glyph_sizes: Vec<u8>, page_count: usize) -> Self {
         let chars: String = font_txt.lines().filter(|l| !l.starts_with('#')).collect();
         let mut indices = vec![NO_INDEX; 1 << 16];
         for (i, unit) in chars.encode_utf16().enumerate() {
@@ -92,12 +90,11 @@ impl FontMetrics {
             indices,
             glyph_sizes,
             page_count,
-            chars,
         }
     }
 
     /// Glyph index of `ch` in `font.txt`, if the font contains it.
-    pub fn glyph_index(&self, ch: char) -> Option<usize> {
+    pub(crate) fn glyph_index(&self, ch: char) -> Option<usize> {
         let c = u32::from(ch);
         if c > 0xFFFF {
             return None;
@@ -109,7 +106,7 @@ impl FontMetrics {
     }
 
     /// `FontDefault.canRenderChar`.
-    pub fn can_render(&self, ch: char) -> bool {
+    pub(crate) fn can_render(&self, ch: char) -> bool {
         ch == ' '
             || self.glyph_index(ch).is_some_and(|i| {
                 i / GLYPHS_PER_PAGE < self.page_count && i < self.glyph_sizes.len()
@@ -204,7 +201,7 @@ impl FontMetrics {
 }
 
 /// `font_%02X.png`.
-pub fn page_file_name(page: usize) -> String {
+pub(crate) fn page_file_name(page: usize) -> String {
     format!("font_{page:02X}.png")
 }
 

@@ -17,7 +17,7 @@
 use std::path::{Path, PathBuf};
 
 /// Directory under `$XDG_CACHE_HOME/bta-rust/` for this BTA target.
-pub const VERSION_DIR: &str = "v8.0.1";
+pub(crate) const VERSION_DIR: &str = "v8.0.1";
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const READY_STAMP: &str = "ready.stamp";
 pub const REGISTRY_JSON: &str = "registry.json";
@@ -59,7 +59,7 @@ pub const REQUIRED_FILES: &[&str] = &[
 ///   layers); caches gained `font.txt`, `bg/`, and `item_render_hints.json`.
 /// * 3: Expanded registry layout and a binary index for splash text and gameplay sprites.
 /// * 4: Ordered creative stacks, subtype names, GUI model transforms and full GUI sprite index.
-pub const CACHE_FORMAT_VERSION: u32 = 4;
+pub(crate) const CACHE_FORMAT_VERSION: u32 = 4;
 
 /// Exact contents of a valid `ready.stamp`.
 pub fn ready_stamp_contents() -> String {
@@ -71,7 +71,7 @@ pub fn ready_stamp_contents() -> String {
 }
 
 /// `$XDG_CACHE_HOME/bta-rust`, falling back to `~/.cache/bta-rust`, then the temp dir.
-pub fn cache_base() -> PathBuf {
+pub(crate) fn cache_base() -> PathBuf {
     if let Some(x) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(x);
         if p.is_absolute() {
@@ -102,7 +102,7 @@ pub fn current_cache_dir(root: &Path) -> Option<PathBuf> {
 }
 
 /// Normalize a texture/model reference to a namespaced id (`block/x` -> `minecraft:block/x`).
-pub fn namespaced(id: &str) -> String {
+pub(crate) fn namespaced(id: &str) -> String {
     if id.contains(':') {
         id.to_string()
     } else {

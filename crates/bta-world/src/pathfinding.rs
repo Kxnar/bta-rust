@@ -5,7 +5,7 @@ use std::{
     cmp::Reverse,
     collections::{BTreeMap, BinaryHeap},
 };
-pub fn ground_path(
+pub(crate) fn ground_path(
     world: &World,
     from: BlockPos,
     to: BlockPos,

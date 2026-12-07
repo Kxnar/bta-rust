@@ -5,7 +5,7 @@ use serde::de::DeserializeOwned;
 
 /// Parse JSON strictly, falling back to a pass that drops `//` / `/* */` comments and
 /// trailing commas before `]` / `}` (outside strings).
-pub fn parse_lenient<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
+pub(crate) fn parse_lenient<T: DeserializeOwned>(bytes: &[u8]) -> Result<T> {
     match serde_json::from_slice(bytes) {
         Ok(v) => Ok(v),
         Err(strict) => {

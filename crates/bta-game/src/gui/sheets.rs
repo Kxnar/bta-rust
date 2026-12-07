@@ -19,12 +19,12 @@ use std::{
 };
 
 /// Nearest-neighbour upscale applied to the sheet atlas.
-pub const ATLAS_UPSCALE: u32 = 4;
+pub(crate) const ATLAS_UPSCALE: u32 = 4;
 const ATLAS_WIDTH: u32 = 1024;
 const PAD: u32 = 2;
 
 /// `(name, path relative to textures/, crop [x, y, w, h] or None for the opaque bbox)`.
-pub const SHEETS: &[(&str, &str, Option<[u32; 4]>)] = &[
+pub(crate) const SHEETS: &[(&str, &str, Option<[u32; 4]>)] = &[
     (
         "container",
         "gui/container/container.png",
@@ -163,7 +163,7 @@ macro_rules! art_sheet {
 
 /// `ScreenPaintingPicker` art textures (`minecraft:art/<suffix>`), sheet `art_<suffix>`,
 /// in `ArtType` order.
-pub const ART_SHEETS: &[(&str, &str, Option<[u32; 4]>)] = &[
+pub(crate) const ART_SHEETS: &[(&str, &str, Option<[u32; 4]>)] = &[
     art_sheet!("kebab", 16, 16),
     art_sheet!("aztec", 16, 16),
     art_sheet!("alban", 16, 16),
@@ -203,15 +203,13 @@ pub const ART_SHEETS: &[(&str, &str, Option<[u32; 4]>)] = &[
 ];
 
 #[derive(Clone, Debug, Default)]
-pub struct PixelSprite {
-    pub width: u32,
-    pub height: u32,
+pub(crate) struct PixelSprite {
     /// `(x, y, len, rgba)`
-    pub runs: Vec<(u16, u16, u16, [u8; 4])>,
+    pub(crate) runs: Vec<(u16, u16, u16, [u8; 4])>,
 }
 
 impl PixelSprite {
-    pub fn from_image(img: &RgbaImage) -> Self {
+    pub(crate) fn from_image(img: &RgbaImage) -> Self {
         let mut runs = vec![];
         for y in 0..img.height {
             let mut x = 0;
@@ -235,11 +233,7 @@ impl PixelSprite {
                 }
             }
         }
-        Self {
-            width: img.width,
-            height: img.height,
-            runs,
-        }
+        Self { runs }
     }
 }
 
@@ -251,7 +245,7 @@ fn pixel_cache() -> &'static PixelCache {
 }
 
 /// Decode (once) a sprite under `textures/`; `None` if it is missing.
-pub fn pixel_sprite(assets: &PreparedAssets, rel: &str) -> Option<Arc<PixelSprite>> {
+pub(crate) fn pixel_sprite(assets: &PreparedAssets, rel: &str) -> Option<Arc<PixelSprite>> {
     let mut cache = pixel_cache().lock().ok()?;
     cache
         .entry(rel.to_string())
@@ -266,45 +260,41 @@ pub fn pixel_sprite(assets: &PreparedAssets, rel: &str) -> Option<Arc<PixelSprit
 
 /// The packed sheet atlas registered as an extra title background.
 #[derive(Clone, Debug)]
-pub struct SheetAtlas {
+pub(crate) struct SheetAtlas {
     /// Index for `BtaRenderer::set_title_backdrop`.
-    pub backdrop_index: usize,
+    pub(crate) backdrop_index: usize,
     /// Title backgrounds that exist before the atlas entry.
-    pub title_backgrounds: usize,
+    pub(crate) title_backgrounds: usize,
     /// Atlas size in source texels (before the upscale).
-    pub size: [u32; 2],
+    pub(crate) size: [u32; 2],
     entries: HashMap<&'static str, [u32; 4]>,
 }
 
 impl SheetAtlas {
     /// `[x, y, w, h]` of a sheet inside the atlas (source texels).
-    pub fn entry(&self, name: &str) -> Option<[u32; 4]> {
+    pub(crate) fn entry(&self, name: &str) -> Option<[u32; 4]> {
         self.entries.get(name).copied()
     }
 
     /// UV rectangle `[u0, v0, u1, v1]` of `src` (texels inside sheet `name`).
-    pub fn uv(&self, name: &str, src: [f32; 4]) -> Option<[f32; 4]> {
+    pub(crate) fn uv(&self, name: &str, src: [f32; 4]) -> Option<[f32; 4]> {
         let [ex, ey, _, _] = self.entry(name)?;
         let [w, h] = self.size.map(|v| v as f32);
         let x = ex as f32 + src[0];
         let y = ey as f32 + src[1];
         Some([x / w, y / h, (x + src[2]) / w, (y + src[3]) / h])
     }
-
-    pub fn has(&self, name: &str) -> bool {
-        self.entries.contains_key(name)
-    }
 }
 
 static ATLAS: OnceLock<SheetAtlas> = OnceLock::new();
 
 /// The installed atlas, if [`install`] ran in this process.
-pub fn atlas() -> Option<&'static SheetAtlas> {
+pub(crate) fn atlas() -> Option<&'static SheetAtlas> {
     ATLAS.get()
 }
 
 /// Number of genuine title-screen backgrounds (excluding the sheet atlas).
-pub fn title_background_count(assets: &PreparedAssets) -> usize {
+pub(crate) fn title_background_count(assets: &PreparedAssets) -> usize {
     match atlas() {
         Some(a) => a
             .title_backgrounds
@@ -384,7 +374,7 @@ fn atlas_path(assets: &PreparedAssets) -> PathBuf {
 }
 
 /// Install the sheet atlas (logging failures) and share the assets.
-pub fn shared(mut assets: PreparedAssets) -> std::sync::Arc<PreparedAssets> {
+pub(crate) fn shared(mut assets: PreparedAssets) -> std::sync::Arc<PreparedAssets> {
     if let Err(e) = install(&mut assets) {
         tracing::warn!("GUI sheet atlas unavailable: {e:#}");
     }
@@ -393,7 +383,7 @@ pub fn shared(mut assets: PreparedAssets) -> std::sync::Arc<PreparedAssets> {
 
 /// Build (or reuse) the sheet atlas and append it to the title background list.
 /// Call before the assets are shared with a renderer. Missing sheets are skipped.
-pub fn install(assets: &mut PreparedAssets) -> anyhow::Result<()> {
+pub(crate) fn install(assets: &mut PreparedAssets) -> anyhow::Result<()> {
     if let Some(a) = ATLAS.get() {
         let path = atlas_path(assets);
         let list = &mut assets.gui_sprites.title_backgrounds;

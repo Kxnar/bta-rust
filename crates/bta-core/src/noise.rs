@@ -39,9 +39,9 @@ pub enum LegacyNoiseType {
 #[derive(Clone, Debug)]
 pub struct ImprovedPerlinNoise {
     p: [usize; 512],
-    pub xo: f64,
-    pub yo: f64,
-    pub zo: f64,
+    pub(crate) xo: f64,
+    pub(crate) yo: f64,
+    pub(crate) zo: f64,
     pub legacy_noise_type: LegacyNoiseType,
 }
 fn fade(t: f64) -> f64 {
@@ -174,9 +174,9 @@ impl Noise2D for ImprovedPerlinNoise {
 #[derive(Clone, Debug)]
 pub struct SimplexNoise {
     p: [usize; 512],
-    pub xo: f64,
-    pub yo: f64,
-    pub zo: f64,
+    pub(crate) xo: f64,
+    pub(crate) yo: f64,
+    pub(crate) zo: f64,
 }
 const GRAD: [[f64; 3]; 12] = [
     [1., 1., 0.],
@@ -200,7 +200,7 @@ fn simplex_floor(v: f64) -> i32 {
     }
 }
 impl SimplexNoise {
-    pub fn new(r: &mut JavaRandom) -> Self {
+    pub(crate) fn new(r: &mut JavaRandom) -> Self {
         let (p, [xo, yo, zo]) = permutation(r);
         Self { p, xo, yo, zo }
     }
@@ -317,9 +317,9 @@ impl Noise2D for SimplexNoise {
 }
 #[derive(Clone, Debug)]
 pub struct FractalNoise2D<T> {
-    pub octaves: Vec<T>,
+    pub(crate) octaves: Vec<T>,
     pub lacunarity: f64,
-    pub persistence: f64,
+    pub(crate) persistence: f64,
 }
 impl<T: Noise2D> FractalNoise2D<T> {
     pub fn range_2d(&self) -> [f64; 2] {

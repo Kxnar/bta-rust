@@ -41,7 +41,7 @@ pub(super) struct Nether {
     climate: [FractalNoise2D<SimplexNoise>; 3],
 }
 impl Nether {
-    pub fn new(seed: i64, kind: super::WorldType) -> Self {
+    pub(crate) fn new(seed: i64, kind: super::WorldType) -> Self {
         let beta = kind == super::WorldType::NetherBeta173;
         let stack = |n, skip| {
             let mut octaves = ImprovedPerlinNoise::gen_octaves(seed, n, skip);
@@ -171,7 +171,7 @@ impl Nether {
         }
         out
     }
-    pub fn fill(&self, c: &mut ChunkData, seed: i64, seed_viewer: bool) {
+    pub(crate) fn fill(&self, c: &mut ChunkData, seed: i64, seed_viewer: bool) {
         if self.beta {
             self.fill_beta(c);
             return;

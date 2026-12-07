@@ -7,30 +7,30 @@ use std::collections::BTreeMap;
 use wgpu::*;
 
 pub(crate) struct AtlasGpu {
-    pub atlas: TextureView,
-    pub item_layers: BTreeMap<u16, u16>,
+    pub(crate) atlas: TextureView,
+    pub(crate) item_layers: BTreeMap<u16, u16>,
     /// Creative-catalog stacks whose icon depends on the metadata (dye colours,
     /// coloured items...): `(id, meta) -> layer`.
-    pub stack_layers: BTreeMap<(u16, i16), u16>,
-    pub cmask: TextureView,
-    pub emiss: TextureView,
-    pub layer_flags: Buffer,
-    pub icon_pixels: Vec<[u16; 16]>,
-    pub light: TextureView,
-    pub font: TextureView,
+    pub(crate) stack_layers: BTreeMap<(u16, i16), u16>,
+    pub(crate) cmask: TextureView,
+    pub(crate) emiss: TextureView,
+    pub(crate) layer_flags: Buffer,
+    pub(crate) icon_pixels: Vec<[u16; 16]>,
+    pub(crate) light: TextureView,
+    pub(crate) font: TextureView,
     pub sprites: TextureView,
-    pub backdrop: TextureView,
-    pub skins: TextureView,
-    pub celestial: TextureView,
+    pub(crate) backdrop: TextureView,
+    pub(crate) skins: TextureView,
+    pub(crate) celestial: TextureView,
     /// Rain, snow, shadow, cracks, particles, overlays and paintings at 256x256.
-    pub misc: TextureView,
-    pub painting_layers: rustc_hash::FxHashMap<String, u32>,
+    pub(crate) misc: TextureView,
+    pub(crate) painting_layers: rustc_hash::FxHashMap<String, u32>,
     atlas_texture: Texture,
-    pub sprite_sizes: Vec<[f32; 2]>,
-    pub background: TextureView,
-    pub background_opaque: bool,
-    pub nearest: Sampler,
-    pub linear: Sampler,
+    pub(crate) sprite_sizes: Vec<[f32; 2]>,
+    pub(crate) background: TextureView,
+    pub(crate) background_opaque: bool,
+    pub(crate) nearest: Sampler,
+    pub(crate) linear: Sampler,
     light_texture: Texture,
     last_light: Option<(f32, f32, Option<u8>, f32)>,
 }
@@ -122,32 +122,32 @@ fn image_array(
 /// Fixed layers of the misc texture array; paintings follow [`misc::FIXED`].
 pub(crate) mod misc {
     use super::*;
-    pub const SIZE: u32 = 256;
-    pub const RAIN: u32 = 0;
-    pub const SNOW: u32 = 1;
-    pub const SHADOW: u32 = 2;
-    pub const WATER: u32 = 3;
-    pub const VIGNETTE: u32 = 4;
-    pub const WHITE: u32 = 5;
+    pub(crate) const SIZE: u32 = 256;
+    pub(crate) const RAIN: u32 = 0;
+    pub(crate) const SNOW: u32 = 1;
+    pub(crate) const SHADOW: u32 = 2;
+    pub(crate) const WATER: u32 = 3;
+    pub(crate) const VIGNETTE: u32 = 4;
+    pub(crate) const WHITE: u32 = 5;
     /// `block/breaking/0..9.png`.
-    pub const BREAKING: u32 = 6;
+    pub(crate) const BREAKING: u32 = 6;
     /// `particle/puff_0..7.png`.
-    pub const PUFF: u32 = 16;
+    pub(crate) const PUFF: u32 = 16;
     /// `particle/puff_large_0..3.png`.
-    pub const PUFF_LARGE: u32 = 24;
-    pub const FIRE: u32 = 28;
-    pub const FIRE_SOUL: u32 = 29;
-    pub const FIRE_BLUE: u32 = 30;
-    pub const HEART: u32 = 31;
-    pub const NOTE: u32 = 32;
-    pub const BUBBLE: u32 = 33;
-    pub const FIREFLY: u32 = 34;
+    pub(crate) const PUFF_LARGE: u32 = 24;
+    pub(crate) const FIRE: u32 = 28;
+    pub(crate) const FIRE_SOUL: u32 = 29;
+    pub(crate) const FIRE_BLUE: u32 = 30;
+    pub(crate) const HEART: u32 = 31;
+    pub(crate) const NOTE: u32 = 32;
+    pub(crate) const BUBBLE: u32 = 33;
+    pub(crate) const FIREFLY: u32 = 34;
     /// `particle/splash_rain_0..3.png`.
-    pub const SPLASH: u32 = 35;
-    pub const BUBBLE_LAVA: u32 = 39;
-    pub const PUMPKIN: u32 = 40;
-    pub const ART_BACKING: u32 = 41;
-    pub const FIXED: u32 = 42;
+    pub(crate) const SPLASH: u32 = 35;
+    pub(crate) const BUBBLE_LAVA: u32 = 39;
+    pub(crate) const PUMPKIN: u32 = 40;
+    pub(crate) const ART_BACKING: u32 = 41;
+    pub(crate) const FIXED: u32 = 42;
     fn paths() -> Vec<String> {
         let mut v: Vec<String> = [
             "environment/rain.png",
@@ -206,7 +206,7 @@ pub(crate) mod misc {
         }
         out
     }
-    pub fn build(
+    pub(crate) fn build(
         d: &Device,
         q: &Queue,
         assets: &PreparedAssets,
@@ -260,7 +260,7 @@ pub(crate) mod misc {
 }
 impl AtlasGpu {
     /// Replace one animated tile at native resolution.
-    pub fn upload_layer(&self, q: &Queue, layer: u16, rgba: &[u8; 1024]) {
+    pub(crate) fn upload_layer(&self, q: &Queue, layer: u16, rgba: &[u8; 1024]) {
         q.write_texture(
             TexelCopyTextureInfo {
                 origin: Origin3d {
@@ -279,7 +279,7 @@ impl AtlasGpu {
             extent(16, 16, 1),
         );
     }
-    pub fn new(
+    pub(crate) fn new(
         d: &Device,
         q: &Queue,
         assets: &PreparedAssets,
@@ -578,7 +578,7 @@ impl AtlasGpu {
         })
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn update(
+    pub(crate) fn update(
         &mut self,
         q: &Queue,
         season: SeasonState,

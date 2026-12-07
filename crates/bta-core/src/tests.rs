@@ -2,7 +2,7 @@ use crate::{
     chunk::ChunkData,
     nbt::{self, NbtTag as T},
     pos::Aabb,
-    region::{RegionFile, region_coords},
+    region::RegionFile,
     rng::JavaRandom,
 };
 use std::{fs, io::Write};
@@ -195,7 +195,6 @@ fn region_allocation_and_compression() {
         assert_eq!(r.read_chunk_nbt(x, 1).unwrap(), ("n".into(), t.clone()));
     }
     drop(r);
-    assert_eq!(region_coords(-1, -33), (-1, -2));
     let mut r = RegionFile::open_readonly(&path).unwrap();
     assert_eq!(
         r.list_present_slots().collect::<Vec<_>>(),

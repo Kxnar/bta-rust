@@ -167,7 +167,6 @@ pub struct FrameStats {
     pub drawn_sections: usize,
     pub drawn_quads: u32,
     pub active_mesh_jobs: usize,
-    pub gpu_name: String,
     pub using_gpu_culling: bool,
 }
 #[repr(C)]
@@ -226,7 +225,6 @@ pub struct BtaRenderer {
     season: SeasonState,
     extra: RenderExtraState,
     dynamic: DynamicTextures,
-    explicit_tick: Option<u64>,
 }
 impl BtaRenderer {
     pub fn new_headless(
@@ -313,20 +311,11 @@ impl BtaRenderer {
             season: SeasonState::new(6000),
             extra: RenderExtraState::default(),
             dynamic,
-            explicit_tick: None,
         })
     }
     /// Optional effects, entities and environment beyond [`FrameDetails`].
     pub fn set_extra_state(&mut self, extra: RenderExtraState) {
         self.extra = extra;
-    }
-    pub fn extra_state(&self) -> &RenderExtraState {
-        &self.extra
-    }
-    /// Advance water, lava, fire, portal and `.mcmeta` animations to an absolute
-    /// game tick. Without a call the renderer follows `season.time`.
-    pub fn tick_animations(&mut self, ticks: u64) {
-        self.explicit_tick = Some(ticks);
     }
     fn depth_buffer(g: &GpuContext) -> TextureView {
         let (w, h) = g.dimensions();
@@ -513,8 +502,8 @@ impl BtaRenderer {
         self.dynamic
             .set_nether(self.extra.dimension == Dimension::Nether);
         let tick = self
-            .explicit_tick
-            .or(self.extra.animation_tick)
+            .extra
+            .animation_tick
             .unwrap_or(f.season.time.max(0) as u64);
         self.dynamic.advance_to(tick);
         for (layer, rgba) in self.dynamic.take_dirty() {
@@ -1113,7 +1102,6 @@ impl BtaRenderer {
             drawn_sections: if covered { 0 } else { self.drawn_sections },
             drawn_quads: if covered { 0 } else { self.drawn_quads },
             active_mesh_jobs: self.scene.active(),
-            gpu_name: g.adapter_info().name.clone(),
             using_gpu_culling: culler.is_some(),
         })
     }

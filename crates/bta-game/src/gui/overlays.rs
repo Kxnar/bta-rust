@@ -5,12 +5,12 @@ use bta_world::ItemStack;
 use std::time::Instant;
 
 /// Seconds a music toast stays fully visible (plus slide in/out).
-pub const MUSIC_TOAST_SECONDS: f32 = 5.0;
+pub(crate) const MUSIC_TOAST_SECONDS: f32 = 5.0;
 /// Alternate rows of the General list.
 const ROW_GRAY: Rgba = [0x90, 0x90, 0x90, 255];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum StatsTab {
+pub(crate) enum StatsTab {
     #[default]
     General,
     Blocks,
@@ -18,15 +18,15 @@ pub enum StatsTab {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct StatsState {
-    pub tab: StatsTab,
-    pub scroll: f32,
+pub(crate) struct StatsState {
+    pub(crate) tab: StatsTab,
+    pub(crate) scroll: f32,
     /// Sort column (0..3) and descending flag for the item lists.
-    pub sort: Option<(usize, bool)>,
+    pub(crate) sort: Option<(usize, bool)>,
 }
 
 /// `StatList.generalStats` order: `(lang key, unit)`.
-pub const GENERAL_STATS: [(&str, Unit); 23] = [
+pub(crate) const GENERAL_STATS: [(&str, Unit); 23] = [
     ("stat.startGame", Unit::Count),
     ("stat.createWorld", Unit::Count),
     ("stat.loadWorld", Unit::Count),
@@ -53,7 +53,7 @@ pub const GENERAL_STATS: [(&str, Unit); 23] = [
 ];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Unit {
+pub(crate) enum Unit {
     Count,
     /// Ticks, shown like `StatBase.timeStatType`.
     Time,
@@ -62,7 +62,7 @@ pub enum Unit {
 }
 
 /// Format a stat value like the Java stat types.
-pub fn format_stat(v: i64, unit: Unit) -> String {
+pub(crate) fn format_stat(v: i64, unit: Unit) -> String {
     match unit {
         Unit::Count => v.to_string(),
         Unit::Time => {
@@ -294,7 +294,7 @@ impl GuiState {
     }
 
     /// Show the `MusicToast` for a track that just started.
-    pub fn show_music_toast(&mut self, title: impl Into<String>, artist: impl Into<String>) {
+    pub(crate) fn show_music_toast(&mut self, title: impl Into<String>, artist: impl Into<String>) {
         self.music_toast = Some((title.into(), artist.into(), Instant::now()));
     }
 
@@ -348,7 +348,7 @@ impl GuiState {
 
 /// How far the `MusicToast` is slid out above the screen (`1` hidden .. `0` fully
 /// shown) `age` seconds after the track started; `None` once it should be dropped.
-pub fn music_toast_slide(age: f32) -> Option<f32> {
+pub(crate) fn music_toast_slide(age: f32) -> Option<f32> {
     let total = MUSIC_TOAST_SECONDS + 1.0;
     (age <= total)
         .then(|| super::achievements::toast_slide(age / total * super::achievements::TOAST_SECONDS))

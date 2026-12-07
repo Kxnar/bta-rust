@@ -317,7 +317,7 @@ const CUBE: Properties = Properties {
 pub struct BlockTable {
     entries: Arc<[Properties]>,
     item_limits: Arc<rustc_hash::FxHashMap<u16, u16>>,
-    pub palette: Vec<u16>,
+    pub(crate) palette: Vec<u16>,
 }
 impl Default for BlockTable {
     fn default() -> Self {
@@ -519,10 +519,10 @@ impl BlockTable {
     pub fn is_liquid(&self, id: u16) -> bool {
         self.props(id).liquid
     }
-    pub fn is_replaceable(&self, id: u16) -> bool {
+    pub(crate) fn is_replaceable(&self, id: u16) -> bool {
         self.props(id).replace
     }
-    pub fn light_block(&self, id: u16) -> u8 {
+    pub(crate) fn light_block(&self, id: u16) -> u8 {
         self.props(id).absorption
     }
     pub fn light_emission(&self, id: u16) -> u8 {
@@ -531,7 +531,7 @@ impl BlockTable {
     pub fn hardness(&self, id: u16) -> f32 {
         self.props(id).hardness
     }
-    pub fn friction(&self, id: u16) -> f32 {
+    pub(crate) fn friction(&self, id: u16) -> f32 {
         self.props(id).friction
     }
     pub fn bounds(&self, id: u16) -> [f32; 6] {

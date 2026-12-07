@@ -1,36 +1,36 @@
 use crate::{atlas_gpu::AtlasGpu, mesh::CustomVertex, overlay::OverlayVertex, ui::Sprite};
 use wgpu::*;
 pub(crate) struct Pipelines {
-    pub layout: BindGroupLayout,
-    pub sky: RenderPipeline,
-    pub display: RenderPipeline,
-    pub sunrise: RenderPipeline,
-    pub celestial: RenderPipeline,
-    pub stars: RenderPipeline,
-    pub cloud: RenderPipeline,
-    pub cloud_depth: RenderPipeline,
-    pub solid: RenderPipeline,
-    pub water: RenderPipeline,
-    pub water_depth: RenderPipeline,
-    pub custom_water_depth: RenderPipeline,
-    pub custom: RenderPipeline,
-    pub custom_water: RenderPipeline,
-    pub ui: RenderPipeline,
-    pub invert: RenderPipeline,
-    pub lines: RenderPipeline,
-    pub boxes: RenderPipeline,
-    pub entity: RenderPipeline,
+    pub(crate) layout: BindGroupLayout,
+    pub(crate) sky: RenderPipeline,
+    pub(crate) display: RenderPipeline,
+    pub(crate) sunrise: RenderPipeline,
+    pub(crate) celestial: RenderPipeline,
+    pub(crate) stars: RenderPipeline,
+    pub(crate) cloud: RenderPipeline,
+    pub(crate) cloud_depth: RenderPipeline,
+    pub(crate) solid: RenderPipeline,
+    pub(crate) water: RenderPipeline,
+    pub(crate) water_depth: RenderPipeline,
+    pub(crate) custom_water_depth: RenderPipeline,
+    pub(crate) custom: RenderPipeline,
+    pub(crate) custom_water: RenderPipeline,
+    pub(crate) ui: RenderPipeline,
+    pub(crate) invert: RenderPipeline,
+    pub(crate) lines: RenderPipeline,
+    pub(crate) boxes: RenderPipeline,
+    pub(crate) entity: RenderPipeline,
     /// Alpha-blended overlay quads (rain, shadows, particles, TNT flash).
-    pub overlay_blend: RenderPipeline,
+    pub(crate) overlay_blend: RenderPipeline,
     /// Additive overlay quads (lightning, firefly glow).
-    pub overlay_add: RenderPipeline,
+    pub(crate) overlay_add: RenderPipeline,
     /// Multiplicative block-breaking cracks.
-    pub overlay_mul: RenderPipeline,
+    pub(crate) overlay_mul: RenderPipeline,
     /// Translucent entity parts (slime jelly).
-    pub entity_blend: RenderPipeline,
+    pub(crate) entity_blend: RenderPipeline,
 }
 impl Pipelines {
-    pub fn new(d: &Device, format: TextureFormat) -> Self {
+    pub(crate) fn new(d: &Device, format: TextureFormat) -> Self {
         use BindingType::*;
         let buf = |ty| Buffer {
             ty,
@@ -432,7 +432,7 @@ impl Pipelines {
             ),
         }
     }
-    pub fn bind(
+    pub(crate) fn bind(
         &self,
         d: &Device,
         globals: &wgpu::Buffer,

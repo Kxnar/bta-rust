@@ -486,8 +486,6 @@ fn check_ui_and_sky(renderer: &mut BtaRenderer, assets: &PreparedAssets) -> Resu
         sky_color: [0.; 3],
         fog_color: [0.; 3],
         sunrise_sunset_color: None,
-        sun_direction: [0., -1., 0.],
-        moon_direction: [0., 1., 0.],
         star_brightness: 1.,
         cloud_offset: [0.; 2],
         cloud_height: -500.,

@@ -6,7 +6,9 @@ mod effects;
 mod farming;
 mod mechanics;
 mod paintings;
-pub use paintings::{painting_box, painting_direction, painting_position};
+pub(crate) use paintings::painting_box;
+#[cfg(test)]
+pub(crate) use paintings::{painting_direction, painting_position};
 mod progression;
 pub use effects::{ParticleEvent, ParticleKind};
 mod spawning;
@@ -22,7 +24,6 @@ use crate::{
 use bta_core::registry::RegistryBundle;
 use glam::DVec3;
 use std::{collections::BTreeSet, io, sync::Arc};
-pub use tiles::{BasketItems, FlagCanvas};
 pub const TICKS_PER_SECOND: u32 = 20;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SimEvent {
@@ -58,7 +59,7 @@ pub struct Sim {
     pub inventory: Inventory,
     pub seasons: SeasonState,
     pub dimension: i32,
-    pub portal_cooldown: u16,
+    pub(crate) portal_cooldown: u16,
     portal_request: Option<portal::PortalDestination>,
     pub weather_manager: WeatherManager,
     pub entities: Entities,
@@ -328,10 +329,6 @@ impl Sim {
             .current
             .precipitation(self.world.biome_at(position)?)
     }
-    /// Calendar day modulo eight. The pinned renderer uses one moon texture.
-    pub fn moon_phase(&self) -> u8 {
-        self.seasons.time.div_euclid(24000).rem_euclid(8) as u8
-    }
     pub fn weather(&self) -> WeatherSnapshot {
         self.weather_manager.snapshot()
     }
@@ -388,11 +385,8 @@ impl Sim {
             weather.current.modify_fog_color(mixed, weather.strength())
         }
         .map(|v| v * self.fog_brightness.at(render_distance_chunks));
-        let (sin, cos) = (angle * std::f32::consts::TAU).sin_cos();
         AtmosphereState {
             celestial_angle: angle,
-            sun_direction: [-sin, cos, 0.],
-            moon_direction: [sin, -cos, 0.],
             sky_color: sky,
             fog_color: fog,
             star_brightness: atmosphere::star_brightness(angle),
@@ -465,7 +459,7 @@ impl Sim {
             .or_else(|| self.inventory.held())
     }
 
-    pub fn select_creative(&mut self, id: u16) -> bool {
+    pub(crate) fn select_creative(&mut self, id: u16) -> bool {
         if !self.player.creative
             || !self.world.blocks.palette.contains(&id)
             || self.inventory.selected >= 9

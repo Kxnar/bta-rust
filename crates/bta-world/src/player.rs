@@ -54,10 +54,10 @@ pub struct Player {
     pub sleep_ticks: u16,
     pub sleep_pos: Option<BlockPos>,
     pub health: i32,
-    pub invulnerable_ticks: u32,
+    pub(crate) invulnerable_ticks: u32,
     pub air_supply: i32,
     pub armor_points: i32,
-    pub fire_ticks: u16,
+    pub(crate) fire_ticks: u16,
     /// Native armor slots in head, chest, legs, boots order.
     pub armor: [Option<crate::ItemStack>; 4],
     damage_rng: bta_core::rng::JavaRandom,
@@ -128,7 +128,7 @@ impl Player {
             last_damage: 0,
         }
     }
-    pub fn bounds(&self) -> Aabb {
+    pub(crate) fn bounds(&self) -> Aabb {
         let p = self.position;
         Aabb {
             min_x: p.x - 0.3,
@@ -142,12 +142,12 @@ impl Player {
     pub fn eye(&self) -> DVec3 {
         self.position + DVec3::Y * if self.crouched { 1.32 } else { 1.62 }
     }
-    pub fn look(&self) -> DVec3 {
+    pub(crate) fn look(&self) -> DVec3 {
         let (sy, cy) = f64::from(self.yaw).to_radians().sin_cos();
         let (sp, cp) = f64::from(self.pitch).to_radians().sin_cos();
         DVec3::new(-sy * cp, -sp, cy * cp)
     }
-    pub fn reach(&self) -> f64 {
+    pub(crate) fn reach(&self) -> f64 {
         if self.creative { 6. } else { 4.5 }
     }
     pub fn underwater(&self, w: &World) -> bool {
@@ -165,7 +165,7 @@ impl Player {
         ) && eye.y < f64::from((p.y + 1) as f32 - (f32::from(depth + 1) / 8. - 0.2))
     }
     /// Apply armor-reducible damage (for example a mob attack).
-    pub fn damage(&mut self, amount: i32) {
+    pub(crate) fn damage(&mut self, amount: i32) {
         self.hurt_with_armor(amount, Some(0));
     }
     pub(crate) fn blast_damage(&mut self, damage: i32, knockback: DVec3) {
@@ -228,7 +228,7 @@ impl Player {
             self.dead = self.health == 0;
         }
     }
-    pub fn remaining_healing(&self) -> i32 {
+    pub(crate) fn remaining_healing(&self) -> i32 {
         self.queued_healing()
     }
     pub fn queued_healing(&self) -> i32 {

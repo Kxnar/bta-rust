@@ -17,11 +17,10 @@ use bta_world::{
 use glam::DVec3;
 
 /// Item ids drawn for item-billboard projectiles.
-pub const SNOWBALL: u16 = 16460;
-pub const EGG: u16 = 16472;
-pub const PEBBLE: u16 = 16514;
-pub const FIREBALL: u16 = 16500;
-pub const CANNONBALL: u16 = 16505;
+pub(crate) const SNOWBALL: u16 = 16460;
+pub(crate) const EGG: u16 = 16472;
+pub(crate) const PEBBLE: u16 = 16514;
+pub(crate) const FIREBALL: u16 = 16500;
 
 fn byte(d: &Compound, k: &str) -> Option<i8> {
     match d.get(k)? {
@@ -46,7 +45,7 @@ fn flag(d: &Compound, k: &str) -> bool {
 }
 
 /// `art/<motive>.png` key for a painting's `Motive` (`"SkullAndRoses"` → `skull_and_roses`).
-pub fn motive_key(motive: &str) -> String {
+pub(crate) fn motive_key(motive: &str) -> String {
     let m = motive.strip_prefix("minecraft:").unwrap_or(motive);
     let mut out = String::with_capacity(m.len() + 4);
     for (i, c) in m.chars().enumerate() {
@@ -63,7 +62,7 @@ pub fn motive_key(motive: &str) -> String {
 }
 
 /// Painting size in blocks (`ArtType` sizeX/sizeY / 16) for a texture suffix or key.
-pub fn painting_size(key: &str) -> (u8, u8) {
+pub(crate) fn painting_size(key: &str) -> (u8, u8) {
     bta_world::art::by_key(key).blocks()
 }
 
@@ -81,7 +80,7 @@ fn wolf_tail(d: &Compound, health: i32) -> f32 {
 
 /// The renderer appearance of one simulated entity, or `None` when `FrameDetails`
 /// already draws it (or BTA draws nothing for it).
-pub fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option<ExtraEntity> {
+pub(crate) fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option<ExtraEntity> {
     let d = &e.data;
     let id = e.pose.id as f32;
     Some(match e.pose.kind {
@@ -207,7 +206,7 @@ pub fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option<ExtraE
 }
 
 /// Every simulated entity `FrameDetails` does not draw, interpolated to `partial`.
-pub fn render_states(sim: &Sim, partial: f32) -> Vec<EntityRenderState<ExtraEntity>> {
+pub(crate) fn render_states(sim: &Sim, partial: f32) -> Vec<EntityRenderState<ExtraEntity>> {
     let time = sim.ticks as f32 + partial;
     sim.entities
         .interpolated_extras(partial)
@@ -235,7 +234,7 @@ pub fn render_states(sim: &Sim, partial: f32) -> Vec<EntityRenderState<ExtraEnti
 /// BTA places a rider at `vehicle.y + getMountedYOffset() + (yOffset - 0.5)`: carts
 /// and boats mount at -0.3, so the eye sits 0.82 above the vehicle (0.8 lower than
 /// standing); on a pig the 0.5 riding crouch lowers it by 0.5.
-pub fn mounted_eye_offset(sim: &Sim) -> DVec3 {
+pub(crate) fn mounted_eye_offset(sim: &Sim) -> DVec3 {
     match sim.mounted_entity().and_then(|id| {
         sim.extended_entities()
             .find(|e| e.pose.id == id)

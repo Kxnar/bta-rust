@@ -56,7 +56,7 @@ impl MobSpecies {
         Self::Butterfly,
         Self::Deer,
     ];
-    pub fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             Self::Zombie => "minecraft:zombie",
             Self::ArmoredZombie => "minecraft:zombie_armored",
@@ -165,7 +165,7 @@ impl WorldEntityKind {
             Self::Cannonball => "minecraft:cannonball",
         }
     }
-    pub fn from_key(key: &str) -> Option<Self> {
+    pub(crate) fn from_key(key: &str) -> Option<Self> {
         let key = key.strip_prefix("minecraft:").unwrap_or(key);
         let mob = MobSpecies::ALL
             .into_iter()
@@ -293,7 +293,7 @@ pub(crate) fn owned_wolf(data: &Compound, owner: Option<u128>) -> bool {
     }
 }
 impl Entities {
-    pub fn extended_entities(&self) -> impl Iterator<Item = WorldEntity> + '_ {
+    pub(crate) fn extended_entities(&self) -> impl Iterator<Item = WorldEntity> + '_ {
         self.list
             .iter()
             .map(|e| {

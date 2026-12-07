@@ -17,21 +17,21 @@ pub struct LevelData {
     pub random_seed: i64,
     pub time: i64,
     pub total_time: i64,
-    pub size_on_disk: i64,
+    pub(crate) size_on_disk: i64,
     pub last_played: i64,
     pub spawn_x: i32,
     pub spawn_y: i32,
     pub spawn_z: i32,
     pub version: i32,
     pub difficulty: i32,
-    pub cheats_enabled: bool,
+    pub(crate) cheats_enabled: bool,
     pub difficulty_lock: bool,
     pub level_name: String,
     pub last_player_uuid: Option<String>,
     pub game_rules: Compound,
     pub spawn_config: Compound,
     pub player: Option<Compound>,
-    pub raw_extra_tags: Compound,
+    pub(crate) raw_extra_tags: Compound,
 }
 impl LevelData {
     pub fn from_world_dir(dir: impl AsRef<Path>) -> io::Result<Self> {
@@ -124,9 +124,9 @@ pub struct Weather {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DimensionData {
     pub world_type: String,
-    pub dimension_settings: Compound,
+    pub(crate) dimension_settings: Compound,
     pub weather: Weather,
-    pub raw_extra_tags: Compound,
+    pub(crate) raw_extra_tags: Compound,
 }
 impl DimensionData {
     pub fn from_world_dir(dir: impl AsRef<Path>, id: i32) -> io::Result<Self> {

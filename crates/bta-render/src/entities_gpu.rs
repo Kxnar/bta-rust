@@ -75,12 +75,12 @@ pub(crate) const SKINS: &[(&str, &str)] = &[
 
 /// Entity skins, loaded once and shared by the texture array and the UV scale.
 pub(crate) struct SkinSet {
-    pub images: Vec<RgbaImage>,
+    pub(crate) images: Vec<RgbaImage>,
     pub width: u32,
     pub height: u32,
 }
 impl SkinSet {
-    pub fn load(assets: &PreparedAssets) -> Self {
+    pub(crate) fn load(assets: &PreparedAssets) -> Self {
         fn geo_key(key: &str) -> Option<&str> {
             match key {
                 "sheep_wool" => Some("sheep_wool"),
@@ -110,7 +110,7 @@ impl SkinSet {
             height,
         }
     }
-    pub fn layer(key: &str) -> Option<u32> {
+    pub(crate) fn layer(key: &str) -> Option<u32> {
         SKINS.iter().position(|(k, _)| *k == key).map(|i| i as u32)
     }
 }
@@ -346,9 +346,9 @@ pub(crate) enum Group {
 /// Preview placement in GUI pixels (feet position and pixels per block).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PreviewSpec {
-    pub feet: [f32; 2],
-    pub scale: f32,
-    pub mouse: [f32; 2],
+    pub(crate) feet: [f32; 2],
+    pub(crate) scale: f32,
+    pub(crate) mouse: [f32; 2],
 }
 
 const FLAG_SKIN: u32 = 2;
@@ -460,7 +460,7 @@ fn armor_key(m: ArmorMaterial, piece: &str) -> String {
 pub(crate) struct Models {
     meshes: BTreeMap<String, (Range<u32>, &'static str)>,
     vertices: crate::arena::Stream,
-    pub poses: crate::arena::Stream,
+    pub(crate) poses: crate::arena::Stream,
     transforms: Vec<BonePose>,
     draws: Vec<(Range<u32>, u32, Group)>,
     arrow: Range<u32>,
@@ -560,7 +560,12 @@ fn arrow_mesh(data: &mut Vec<ModelVertex>, skins: &SkinSet) {
 }
 
 impl Models {
-    pub fn new(d: &wgpu::Device, q: &wgpu::Queue, geo: &EntityGeoLibrary, skins: &SkinSet) -> Self {
+    pub(crate) fn new(
+        d: &wgpu::Device,
+        q: &wgpu::Queue,
+        geo: &EntityGeoLibrary,
+        skins: &SkinSet,
+    ) -> Self {
         let (w, h) = (skins.width as f32, skins.height as f32);
         let mut data = Vec::new();
         let mut meshes = BTreeMap::new();
@@ -1096,7 +1101,7 @@ impl Models {
         }
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn prepare(
+    pub(crate) fn prepare(
         &mut self,
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1205,7 +1210,12 @@ impl Models {
         }
         self.poses.write(device, queue, &self.transforms)
     }
-    pub fn draw(&self, pass: &mut wgpu::RenderPass, pipeline: &wgpu::RenderPipeline, group: Group) {
+    pub(crate) fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        pipeline: &wgpu::RenderPipeline,
+        group: Group,
+    ) {
         let mut bound = false;
         for (range, base, g) in &self.draws {
             if *g != group {
@@ -1219,7 +1229,7 @@ impl Models {
             pass.draw(range.clone(), *base..*base + 1);
         }
     }
-    pub fn has(&self, group: Group) -> bool {
+    pub(crate) fn has(&self, group: Group) -> bool {
         self.draws.iter().any(|d| d.2 == group)
     }
 }

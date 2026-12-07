@@ -477,7 +477,7 @@ fn creative_placement_overlap_and_interactions() {
     assert_eq!(s.inventory.slots[1], Some(ItemStack::new(PLANKS_OAK, 4)));
 }
 #[test]
-fn seasonal_cycle_and_tints() {
+fn seasonal_cycle() {
     use crate::seasons::{SEASON_TICKS, Season};
     let mut s = SeasonState::new(SEASON_TICKS / 2);
     assert_eq!(s.season(), Season::Spring);
@@ -488,11 +488,6 @@ fn seasonal_cycle_and_tints() {
     s.time = SEASON_TICKS * 3 + SEASON_TICKS / 2;
     assert_eq!(s.season(), Season::Winter);
     assert_eq!(s.day_length(), 0.3);
-    let colors = [0xff0000, 0x00ff00, 0x0000ff, 0x000000].map(|v| vec![v; 65536]);
-    assert_eq!(
-        s.tint(colors.each_ref().map(Vec::as_slice), 0.5, 0.5),
-        Some([0, 0, 0])
-    );
     s.time = 6000;
     assert_eq!(s.sky_darkness(0.), 0);
     assert_eq!(s.ambient_brightness(0.), 1.);
@@ -785,14 +780,15 @@ fn food_heals_on_the_item_clock_and_cake_is_sliced() {
 
 #[test]
 fn tools_mining_levels_and_drops() {
-    use crate::inventory::{harvest_drop, mining_progress};
+    use crate::inventory::{MiningProperties, harvest_drop};
     let reg = inventory::fallback_registry();
     let mut rng = bta_core::rng::JavaRandom::new(17);
     let hand = None;
     let wood = Some(ItemStack::new(TOOL_PICKAXE_WOOD, 1));
     let iron = Some(ItemStack::new(TOOL_PICKAXE_IRON, 1));
     let drop = |id, tool, r: &mut bta_core::rng::JavaRandom| harvest_drop(&reg, id, 0, tool, r);
-    assert!(mining_progress(STONE, 1.5, wood) > mining_progress(STONE, 1.5, hand) * 6.);
+    let progress = |held| MiningProperties::for_block(&reg, STONE, held).progress(1.5, 1.);
+    assert!(progress(wood) > progress(hand) * 6.);
     assert_eq!(drop(STONE, hand, &mut rng), None);
     assert_eq!(
         drop(STONE, wood, &mut rng),
@@ -1373,11 +1369,11 @@ fn basket_withdraws_without_a_gui_and_absorbs_drops_up_to_1728_units() {
     s.world.set_block(b, 900, 0);
     // Withdrawing an empty basket does nothing (the use falls through).
     assert!(!s.withdraw_basket(b));
-    let mut items = sim::BasketItems::new();
+    let mut items = std::collections::BTreeMap::new();
     items.insert((COBBLE_STONE, 0), 100);
     items.insert((QUIVER, 0), 2);
     assert!(s.set_basket(b, items.clone()));
-    assert_eq!(s.basket_used_units(&items), 100 + 2 * 64);
+    assert_eq!(s.basket_units(&items), 100 + 2 * 64);
     // Only one free slot: 64 cobblestone fit, the rest stays in the basket.
     s.inventory.slots = [Some(ItemStack::new(LOG_OAK, 64)); 36];
     s.inventory.slots[5] = None;
@@ -1506,7 +1502,7 @@ fn sneak_pickup_place_roundtrip_and_carried_basket_capacity() {
         assert_eq!(s.inventory.held(), Some(ItemStack::new(PLANKS_OAK, 12)));
         if block == BASKET {
             assert_eq!(s.basket(dest).unwrap().get(&(COBBLE_STONE, 5)), Some(&64));
-            assert_eq!(s.basket_used_units(&s.basket(dest).unwrap()), 1728);
+            assert_eq!(s.basket_units(&s.basket(dest).unwrap()), 1728);
         } else {
             assert_eq!(s.world.container(dest), Some(container));
         }
@@ -1548,7 +1544,17 @@ fn activator_edges_delay_locks_and_native_basket_drops() {
     s.world.restore_tile(front, tile);
     let mut slots = [None; 9];
     slots[2] = Some(ItemStack::new(STONE, 7));
-    assert!(s.set_activator(a, slots, 8));
+    let Some(Container::Activator { locked_slots, .. }) = s.world.container(a) else {
+        panic!()
+    };
+    assert!(s.world.set_container(
+        a,
+        Container::Activator {
+            slots,
+            stack_selector: 8,
+            locked_slots,
+        }
+    ));
     assert!(s.toggle_activator_lock(a, 0));
     s.world.set_block(power, 434, 0);
     s.step(Default::default()).unwrap();

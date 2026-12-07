@@ -15,7 +15,7 @@ use bta_world::{ItemStack, Sim, containers::Container};
 use std::time::Instant;
 
 /// `ScreenContainer` for a storage minecart: centered 176x167 (`ySize = 113 + 18 * 3`).
-pub fn cart_window(lw: f32, lh: f32) -> [f32; 4] {
+pub(crate) fn cart_window(lw: f32, lh: f32) -> [f32; 4] {
     let h = 113.0 + 18.0 * 3.0;
     [
         ((lw - 176.0) / 2.0).floor(),
@@ -26,17 +26,17 @@ pub fn cart_window(lw: f32, lh: f32) -> [f32; 4] {
 }
 
 /// `MenuContainer` storage slot `i` (panel-relative): `(8 + 18 col, 18 + 18 row)`.
-pub fn cart_slot(i: usize) -> [f32; 2] {
+pub(crate) fn cart_slot(i: usize) -> [f32; 2] {
     [8.0 + 18.0 * (i % 9) as f32, 18.0 + 18.0 * (i / 9) as f32]
 }
 
 /// One drawn slot: where its 16x16 icon goes and what it holds.
 #[derive(Clone, Copy, Debug)]
-pub struct SlotView {
-    pub slot: SlotRef,
-    pub x: f32,
-    pub y: f32,
-    pub item: Option<ItemStack>,
+pub(crate) struct SlotView {
+    pub(crate) slot: SlotRef,
+    pub(crate) x: f32,
+    pub(crate) y: f32,
+    pub(crate) item: Option<ItemStack>,
 }
 
 const PALETTE_COLS: usize = 6;
@@ -44,7 +44,7 @@ const PALETTE_ROWS: usize = 6;
 /// Placeholder colour of BTA text fields (`Search...`).
 const SEARCH_HINT: [u8; 4] = [95, 95, 95, 255];
 /// `TextFieldEditor` limit of the creative search box.
-pub const SEARCH_MAX: usize = 14;
+pub(crate) const SEARCH_MAX: usize = 14;
 
 /// A palette gap (`CreativeMenuContents.addGap`): drawn and clicked as nothing.
 const GAP: ItemStack = ItemStack {
@@ -54,20 +54,20 @@ const GAP: ItemStack = ItemStack {
 };
 
 #[derive(Clone, Debug, Default)]
-pub struct CreativeState {
-    pub search: String,
-    pub page: usize,
-    pub focus: bool,
+pub(crate) struct CreativeState {
+    pub(crate) search: String,
+    pub(crate) page: usize,
+    pub(crate) focus: bool,
     key: Option<String>,
     /// The palette: the ordered 1,008-slot `CreativeMenuContents` catalog (gaps
     /// kept) or, while searching, the matching stacks packed together.
-    pub items: Vec<ItemStack>,
+    pub(crate) items: Vec<ItemStack>,
 }
 
 impl CreativeState {
     /// Rebuild [`Self::items`] from `RegistryBundle::creative_catalog` when the
     /// search text changed.
-    pub fn refresh(&mut self, assets: &bta_assets::PreparedAssets, sim: &Sim) {
+    pub(crate) fn refresh(&mut self, assets: &bta_assets::PreparedAssets, sim: &Sim) {
         let key = self.search.to_lowercase();
         if self.key.as_ref() == Some(&key) && !self.items.is_empty() {
             return;
@@ -77,7 +77,7 @@ impl CreativeState {
         self.page = self.page.min(self.pages() - 1);
     }
 
-    pub fn pages(&self) -> usize {
+    pub(crate) fn pages(&self) -> usize {
         self.items
             .len()
             .div_ceil(PALETTE_COLS * PALETTE_ROWS)
@@ -87,7 +87,7 @@ impl CreativeState {
 
 /// `MenuInventoryCreative.searchPage`: the catalog in Java order with gaps, or
 /// the stacks whose translated name contains `search` (lowercase) without gaps.
-pub fn creative_palette(
+pub(crate) fn creative_palette(
     assets: &bta_assets::PreparedAssets,
     reg: &bta_core::registry::RegistryBundle,
     search: &str,
@@ -119,7 +119,7 @@ pub fn creative_palette(
 }
 
 /// Read-only view of a slot's contents (mirrors `menu::Menu::get`).
-pub fn slot_item(
+pub(crate) fn slot_item(
     st: &GuiState,
     _ctx: &GuiContext<'_>,
     sim: &Sim,
@@ -160,7 +160,6 @@ pub fn slot_item(
             _ => None,
         },
         SlotRef::Palette(s) => Some(s),
-        SlotRef::Trash => None,
     }
 }
 
@@ -803,10 +802,7 @@ impl GuiState {
                     && self
                         .last_slot_click
                         .is_some_and(|(s, t)| s == h.slot && now - t < DOUBLE_CLICK);
-                let takes_drag = !matches!(
-                    h.slot,
-                    SlotRef::Palette(_) | SlotRef::Trash | SlotRef::CraftOut
-                );
+                let takes_drag = !matches!(h.slot, SlotRef::Palette(_) | SlotRef::CraftOut);
                 if ui.input.shift {
                     out.push(menu(MenuOp::Click {
                         slot: h.slot,
@@ -853,10 +849,7 @@ impl GuiState {
             if held {
                 if let Some(h) = hovered
                     && !v.contains(&h.slot)
-                    && !matches!(
-                        h.slot,
-                        SlotRef::Palette(_) | SlotRef::Trash | SlotRef::CraftOut
-                    )
+                    && !matches!(h.slot, SlotRef::Palette(_) | SlotRef::CraftOut)
                     && cursor
                         .is_some_and(|c| v.len() < usize::from(c.count) || button == Button::Left)
                 {

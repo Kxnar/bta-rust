@@ -12,7 +12,7 @@ pub(super) struct Floes {
     pub(super) gaps: FractalNoise2D<ImprovedPerlinNoise>,
 }
 impl Floes {
-    pub fn new(seed: i64) -> Self {
+    pub(crate) fn new(seed: i64) -> Self {
         let mut r = JavaRandom::new(seed);
         for _ in 0..3 {
             r.next_double();
@@ -68,7 +68,7 @@ impl Floes {
         }
         (index, 1. - edge)
     }
-    pub fn apply(&self, c: &mut ChunkData, sea: usize, b: &[i8; 256]) {
+    pub(crate) fn apply(&self, c: &mut ChunkData, sea: usize, b: &[i8; 256]) {
         for x in 0..16 {
             for z in 0..16 {
                 if b[x * 16 + z] != GLACIER {

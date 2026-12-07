@@ -22,8 +22,6 @@ pub struct WeatherState {
     pub precipitation: f32,
     /// Snow instead of rain.
     pub snow: bool,
-    /// Thunderstorm darkening, 0..=1.
-    pub thunder: f32,
     /// `Weather.getFogDistanceMultiplier()`; 1 leaves the fog distance unchanged.
     pub fog_distance_multiplier: f32,
 }
@@ -32,7 +30,6 @@ impl Default for WeatherState {
         Self {
             precipitation: 0.,
             snow: false,
-            thunder: 0.,
             fog_distance_multiplier: 1.,
         }
     }
@@ -84,17 +81,6 @@ pub struct Particle {
     pub size: f32,
     /// Multiplied with the texture; `[1.; 4]` for untinted particles.
     pub color: [f32; 4],
-}
-impl Particle {
-    pub fn new(kind: ParticleKind, pos: DVec3) -> Self {
-        Self {
-            kind,
-            pos,
-            age: 0.,
-            size: 0.1,
-            color: [1.; 4],
-        }
-    }
 }
 
 /// Full-screen and first-person effects.
@@ -361,8 +347,6 @@ pub struct RenderExtraState {
     pub easy_bridge_outline: Option<BlockPos>,
     /// Active orthographic camera for `ScreenPhotoMode`.
     pub photo_ortho: Option<OrthoCamera>,
-    /// Moon phase `0..8` (`Sim::moon_phase`).
-    pub moon_phase: u8,
     /// Rainbow opacity `0..=1` when a rainbow is visible after rain.
     pub rainbow_alpha: f32,
 }
@@ -389,7 +373,6 @@ impl Default for RenderExtraState {
             hand_fov_scale: 1.0,
             easy_bridge_outline: None,
             photo_ortho: None,
-            moon_phase: 0,
             rainbow_alpha: 0.0,
         }
     }

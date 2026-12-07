@@ -15,20 +15,20 @@ use serde::{Deserialize, Serialize};
 
 use crate::paths::namespaced;
 
-pub const TILE: u32 = 16;
-pub const LAYER_BYTES: usize = (TILE * TILE * 4) as usize;
-pub const MISSING_LAYER: u16 = 0;
-pub const MISSING_NAME: &str = "minecraft:missingno";
+pub(crate) const TILE: u32 = 16;
+pub(crate) const LAYER_BYTES: usize = (TILE * TILE * 4) as usize;
+pub(crate) const MISSING_LAYER: u16 = 0;
+pub(crate) const MISSING_NAME: &str = "minecraft:missingno";
 /// Bytes per layer in the 8-bit mask planes (`cmask_bytes`, `emiss_bytes`).
-pub const MASK_LAYER_BYTES: usize = (TILE * TILE) as usize;
+pub(crate) const MASK_LAYER_BYTES: usize = (TILE * TILE) as usize;
 /// Colour-mask value for texels of a texture without a `.cmask.png` (tint everything).
-pub const CMASK_DEFAULT: u8 = 255;
+pub(crate) const CMASK_DEFAULT: u8 = 255;
 /// Emissive-mask value for texels of a texture without an `.emiss.png` (no glow).
-pub const EMISS_DEFAULT: u8 = 0;
+pub(crate) const EMISS_DEFAULT: u8 = 0;
 /// Suffix of colour-mask sibling textures.
-pub const CMASK_SUFFIX: &str = ".cmask.png";
+pub(crate) const CMASK_SUFFIX: &str = ".cmask.png";
 /// Suffix of emissive-mask sibling textures.
-pub const EMISS_SUFFIX: &str = ".emiss.png";
+pub(crate) const EMISS_SUFFIX: &str = ".emiss.png";
 
 /// Bincode encodes a byte slice and a Vec<u8> identically. Borrow the whole
 /// pixel buffer for one copy instead of asking the decoder for each channel.
@@ -52,12 +52,12 @@ pub struct BlockTextureArray {
     /// `layers * 16 * 16 * 4` bytes, layer-major, rows top-to-bottom.
     #[serde(deserialize_with = "pixel_bytes")]
     pub rgba_bytes: Vec<u8>,
-    pub name_to_layer: FxHashMap<String, u16>,
+    pub(crate) name_to_layer: FxHashMap<String, u16>,
     pub layer_names: Vec<String>,
     /// Any pixel with alpha < 255 (cutout or translucent).
     pub layer_has_alpha: Vec<bool>,
     /// Any pixel with 0 < alpha < 255 (needs blending, not just alpha test).
-    pub layer_is_translucent: Vec<bool>,
+    pub(crate) layer_is_translucent: Vec<bool>,
     /// Animated textures (vertical frame strips); frame 0 is the base layer.
     pub animations: Vec<TextureAnimation>,
     /// `layers * 16 * 16` bytes: per-texel tint weight from the sibling `.cmask.png`
@@ -137,7 +137,7 @@ pub struct RgbaImage {
 }
 
 impl RgbaImage {
-    pub fn decode_png(bytes: &[u8]) -> Result<Self> {
+    pub(crate) fn decode_png(bytes: &[u8]) -> Result<Self> {
         let img = image::load_from_memory_with_format(bytes, image::ImageFormat::Png)?.to_rgba8();
         Ok(Self {
             width: img.width(),
@@ -146,7 +146,7 @@ impl RgbaImage {
         })
     }
 
-    pub fn load(path: &Path) -> Result<Self> {
+    pub(crate) fn load(path: &Path) -> Result<Self> {
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         Self::decode_png(&bytes).with_context(|| format!("decoding {}", path.display()))
     }
@@ -236,7 +236,7 @@ fn resample_frame(img: &RgbaImage, y0: u32, w: u32, h: u32) -> Vec<u8> {
 }
 
 /// Procedural 16x16 magenta/black checkerboard (8x8 quadrants).
-pub fn missing_texture() -> Vec<u8> {
+pub(crate) fn missing_texture() -> Vec<u8> {
     let mut out = vec![0u8; LAYER_BYTES];
     for y in 0..TILE {
         for x in 0..TILE {
@@ -287,13 +287,13 @@ pub fn is_mask_png(name: &str) -> bool {
 
 /// Raw inputs for one atlas texture.
 #[derive(Debug, Clone, Default)]
-pub struct TextureSourceData {
-    pub png: Vec<u8>,
-    pub mcmeta: Option<Vec<u8>>,
+pub(crate) struct TextureSourceData {
+    pub(crate) png: Vec<u8>,
+    pub(crate) mcmeta: Option<Vec<u8>>,
     /// Sibling `.cmask.png` bytes.
-    pub cmask: Option<Vec<u8>>,
+    pub(crate) cmask: Option<Vec<u8>>,
     /// Sibling `.emiss.png` bytes.
-    pub emiss: Option<Vec<u8>>,
+    pub(crate) emiss: Option<Vec<u8>>,
 }
 
 /// Bake all PNGs under `<texture_dir>` (normally `.../assets/minecraft/textures/block`)
@@ -336,24 +336,8 @@ fn append_ext(p: &Path, ext: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// Bake from `(name, source)` pairs; `read` yields PNG bytes and optional `.mcmeta` bytes.
-pub fn bake_from_sources<S, F>(sources: &[(String, S)], read: F) -> Result<BlockTextureArray>
-where
-    S: Sync,
-    F: Fn(&S) -> Result<(Vec<u8>, Option<Vec<u8>>)> + Sync,
-{
-    bake_from_sources_with_masks(sources, |s| {
-        let (png, mcmeta) = read(s)?;
-        Ok(TextureSourceData {
-            png,
-            mcmeta,
-            ..Default::default()
-        })
-    })
-}
-
 /// 16x16 single-channel mask from a mask PNG: red channel scaled by alpha, frame 0.
-pub fn mask_plane(png: &[u8]) -> Result<Vec<u8>> {
+pub(crate) fn mask_plane(png: &[u8]) -> Result<Vec<u8>> {
     let img = RgbaImage::decode_png(png)?;
     let frame = normalize_texture(&img).frames.swap_remove(0);
     Ok(frame
@@ -373,7 +357,7 @@ struct DecodedTexture {
 
 /// Bake from `(name, source)` pairs; `read` yields the PNG plus optional `.mcmeta`,
 /// `.cmask.png`, and `.emiss.png` bytes.
-pub fn bake_from_sources_with_masks<S, F>(
+pub(crate) fn bake_from_sources_with_masks<S, F>(
     sources: &[(String, S)],
     read: F,
 ) -> Result<BlockTextureArray>
@@ -635,11 +619,12 @@ mod tests {
             )
             .unwrap();
         let sources = vec![("minecraft:block/anim".to_string(), png16.clone())];
-        let atlas = bake_from_sources(&sources, |b| {
-            Ok((
-                b.clone(),
-                Some(br#"{"animation":{"frametime":3}}"#.to_vec()),
-            ))
+        let atlas = bake_from_sources_with_masks(&sources, |b| {
+            Ok(TextureSourceData {
+                png: b.clone(),
+                mcmeta: Some(br#"{"animation":{"frametime":3}}"#.to_vec()),
+                ..Default::default()
+            })
         })
         .unwrap();
         assert_eq!(atlas.layers, 2);

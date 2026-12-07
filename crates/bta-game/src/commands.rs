@@ -10,11 +10,11 @@ use bta_world::{InputCommand, ItemStack, Sim, Weather};
 
 /// Result of running one chat line.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct CommandOutput {
+pub(crate) struct CommandOutput {
     /// Chat lines to print (`§` colour codes allowed).
-    pub lines: Vec<String>,
+    pub(crate) lines: Vec<String>,
     /// Inputs queued for the next simulation tick.
-    pub commands: Vec<InputCommand>,
+    pub(crate) commands: Vec<InputCommand>,
 }
 
 impl CommandOutput {
@@ -30,7 +30,7 @@ impl CommandOutput {
     }
 }
 
-pub const COMMANDS: &[(&str, &str)] = &[
+pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("clear", "/clear - empties your inventory"),
     ("gamemode", "/gamemode <survival|creative>"),
     ("gamerule", "/gamerule <rule> [value]"),
@@ -76,7 +76,7 @@ fn coord(s: &str, base: f64) -> Option<f64> {
 
 /// Resolve `/give` item names: numeric ids, full namespace ids, or the path tail
 /// (`diamond`, `block/stone`), plus translated names with spaces as `_`.
-pub fn find_item(sim: &Sim, name: &str) -> Option<u16> {
+pub(crate) fn find_item(sim: &Sim, name: &str) -> Option<u16> {
     let reg = &sim.registry;
     if let Ok(id) = name.parse::<u16>() {
         return reg.items.iter().any(|i| i.id == id).then_some(id);
@@ -109,7 +109,7 @@ pub fn find_item(sim: &Sim, name: &str) -> Option<u16> {
 }
 
 /// Run one chat line. Plain text (no `/`) is echoed as a `<player>` message.
-pub fn execute(line: &str, player: &str, sim: &mut Sim) -> CommandOutput {
+pub(crate) fn execute(line: &str, player: &str, sim: &mut Sim) -> CommandOutput {
     let line = line.trim();
     let Some(cmd) = line.strip_prefix('/') else {
         return CommandOutput::say(format!("<{player}> {line}"));
@@ -280,7 +280,7 @@ pub fn execute(line: &str, player: &str, sim: &mut Sim) -> CommandOutput {
 
 /// Tab completion for the current chat text: returns the completed line, cycling
 /// through matches with `index`.
-pub fn complete(line: &str, index: usize, sim: Option<&Sim>) -> Option<String> {
+pub(crate) fn complete(line: &str, index: usize, sim: Option<&Sim>) -> Option<String> {
     let cmd = line.strip_prefix('/')?;
     let parts: Vec<&str> = cmd.split(' ').collect();
     let candidates: Vec<String> = match parts.as_slice() {

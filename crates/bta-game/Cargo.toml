@@ -4,13 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
-[lib]
-name = "bta_game"
-path = "src/lib.rs"
-
 [[bin]]
 name = "bta-rust"
 path = "src/main.rs"
+
+[lints]
+workspace = true
 
 [dependencies]
 anyhow.workspace = true
@@ -25,8 +24,6 @@ crossbeam-channel.workspace = true
 dirs.workspace = true
 glam.workspace = true
 image.workspace = true
-parking_lot.workspace = true
-pollster.workspace = true
 rayon.workspace = true
 serde.workspace = true
 serde_json.workspace = true

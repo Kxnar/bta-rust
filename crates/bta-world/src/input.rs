@@ -37,13 +37,3 @@ pub enum InputCommand {
     SetTime(i64),
     Teleport([f64; 3]),
 }
-
-/// FIFO for live controls or replay producers. Backpressure keeps tick frames intact.
-pub fn frame_queue(
-    capacity: usize,
-) -> (
-    crossbeam_channel::Sender<InputFrame>,
-    crossbeam_channel::Receiver<InputFrame>,
-) {
-    crossbeam_channel::bounded(capacity)
-}

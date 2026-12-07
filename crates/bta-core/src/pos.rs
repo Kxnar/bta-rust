@@ -75,9 +75,6 @@ impl Direction {
             (1, 0, 0),
         ][self as usize]
     }
-    pub const fn offset(self) -> (i32, i32, i32) {
-        self.normal()
-    }
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Aabb {
@@ -117,7 +114,7 @@ impl Aabb {
             max_z: self.max_z + z.max(0.),
         }
     }
-    pub fn clip_x_collide(&self, b: &Self, delta: f64) -> f64 {
+    pub(crate) fn clip_x_collide(&self, b: &Self, delta: f64) -> f64 {
         if b.max_y > self.min_y
             && b.min_y < self.max_y
             && b.max_z > self.min_z
@@ -132,7 +129,7 @@ impl Aabb {
         }
         delta
     }
-    pub fn clip_y_collide(&self, b: &Self, delta: f64) -> f64 {
+    pub(crate) fn clip_y_collide(&self, b: &Self, delta: f64) -> f64 {
         if b.max_x > self.min_x
             && b.min_x < self.max_x
             && b.max_z > self.min_z
@@ -147,7 +144,7 @@ impl Aabb {
         }
         delta
     }
-    pub fn clip_z_collide(&self, b: &Self, delta: f64) -> f64 {
+    pub(crate) fn clip_z_collide(&self, b: &Self, delta: f64) -> f64 {
         if b.max_x > self.min_x
             && b.min_x < self.max_x
             && b.max_y > self.min_y

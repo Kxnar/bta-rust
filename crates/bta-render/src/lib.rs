@@ -1,13 +1,13 @@
 //! Vulkan-first BTA rendering for an offscreen texture or a native window.
-pub mod arena;
+pub(crate) mod arena;
 mod atlas_gpu;
-pub mod cull;
+pub(crate) mod cull;
 mod dynamic_tex;
 mod entities_gpu;
-pub mod extra;
+pub(crate) mod extra;
 mod fallback_font;
-pub mod gpu;
-pub mod mesh;
+pub(crate) mod gpu;
+pub(crate) mod mesh;
 pub mod mesher;
 mod overlay;
 mod particles_gpu;
@@ -15,7 +15,7 @@ mod pipelines;
 mod renderer;
 mod scene;
 mod sky;
-pub mod ui;
+pub(crate) mod ui;
 mod weather_gpu;
 pub use entities_gpu::Spider;
 pub use extra::{
@@ -23,8 +23,7 @@ pub use extra::{
     ParticleKind, PlayerModel, RenderExtraState, ScreenEffects, TileEntityKind, TileEntityRender,
     WeatherState,
 };
-pub use gpu::{GpuContext, RenderTarget};
-pub use mesh::{CustomVertex, PackedQuad};
+pub(crate) use mesh::CustomVertex;
 pub use mesher::MeshOptions;
 pub use renderer::{BtaRenderer, FrameDetails, FrameStats, RenderFrameInput, RendererConfig};
 pub use ui::{UiDrawList, UiSprite, UiTexture};

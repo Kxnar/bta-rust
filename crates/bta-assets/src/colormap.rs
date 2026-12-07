@@ -21,7 +21,7 @@ pub struct Colormap {
 }
 
 impl Colormap {
-    pub fn from_image(img: &RgbaImage) -> Self {
+    pub(crate) fn from_image(img: &RgbaImage) -> Self {
         let pixels = img
             .rgba
             .as_chunks::<4>()
@@ -38,7 +38,7 @@ impl Colormap {
 
     /// Grid coordinates on the canonical 256x256 map.
     #[inline]
-    pub fn grid_coords(temperature: f64, humidity: f64) -> (usize, usize) {
+    pub(crate) fn grid_coords(temperature: f64, humidity: f64) -> (usize, usize) {
         let t = temperature.clamp(0.0, 1.0);
         let h = humidity.clamp(0.0, 1.0);
         let x = (255.0 * (1.0 - t)) as usize;
@@ -70,12 +70,7 @@ pub struct Colormaps {
 }
 
 impl Colormaps {
-    /// Load every PNG under `<colormap_dir>/<name>/<variant>.png`.
-    pub fn load_dir(colormap_dir: &Path) -> Result<Self> {
-        Ok(Self::from_images(Self::decode_dir(colormap_dir)?))
-    }
-
-    pub fn from_images(images: BTreeMap<String, RgbaImage>) -> Self {
+    pub(crate) fn from_images(images: BTreeMap<String, RgbaImage>) -> Self {
         Self {
             maps: images
                 .into_iter()

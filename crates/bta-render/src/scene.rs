@@ -22,9 +22,9 @@ use wgpu::BufferUsages;
 
 #[derive(Clone, Default)]
 pub(crate) struct Ranges {
-    pub custom: Range<u32>,
-    pub water: Range<u32>,
-    pub custom_water: Range<u32>,
+    pub(crate) custom: Range<u32>,
+    pub(crate) water: Range<u32>,
+    pub(crate) custom_water: Range<u32>,
 }
 struct Resident {
     packed: Range<u32>,
@@ -38,8 +38,8 @@ struct SectionLight {
 }
 pub(crate) struct Scene {
     light: FxHashMap<SectionPos, SectionLight>,
-    pub quads: QuadArena,
-    pub custom: QuadArena,
+    pub(crate) quads: QuadArena,
+    pub(crate) custom: QuadArena,
     mesh_pool: MeshWorkerPool,
     table: Option<Arc<BlockTable>>,
     resident: FxHashMap<SectionPos, Resident>,
@@ -51,14 +51,14 @@ pub(crate) struct Scene {
     dirty_sorted: bool,
     region: Option<(i32, i32, i32, i64, Option<bta_world::seasons::Season>)>,
     last_sort_eye: Option<Vec3>,
-    pub changed: bool,
-    pub records: Vec<SectionGpuRecord>,
-    pub ranges: Vec<Ranges>,
+    pub(crate) changed: bool,
+    pub(crate) records: Vec<SectionGpuRecord>,
+    pub(crate) ranges: Vec<Ranges>,
     /// Indices into `records`/`ranges` that have custom or translucent geometry.
-    pub extra_slots: Vec<u32>,
+    pub(crate) extra_slots: Vec<u32>,
 }
 impl Scene {
-    pub fn new(g: &GpuContext, c: &RendererConfig) -> Result<Self> {
+    pub(crate) fn new(g: &GpuContext, c: &RendererConfig) -> Result<Self> {
         Ok(Self {
             quads: QuadArena::new(&g.device, 64 << 20, 16, BufferUsages::STORAGE),
             custom: QuadArena::new(&g.device, 1 << 20, 32, BufferUsages::VERTEX),
@@ -81,7 +81,7 @@ impl Scene {
         })
     }
     /// Column heightmap of any resident section in the column (rain fallback).
-    pub fn height_at(&self, x: i32, z: i32) -> Option<i32> {
+    pub(crate) fn height_at(&self, x: i32, z: i32) -> Option<i32> {
         (0..16).find_map(|y| {
             let pos = bta_world::BlockPos { x, y: y * 16, z };
             let h = self.light.get(&pos.section())?.height.as_ref()?;
@@ -89,14 +89,14 @@ impl Scene {
         })
     }
     /// Light at the eye; unloaded space counts as open sky (as an unloaded chunk does in BTA).
-    pub fn camera_light(&self, pos: bta_world::BlockPos) -> u8 {
+    pub(crate) fn camera_light(&self, pos: bta_world::BlockPos) -> u8 {
         if self.light.contains_key(&pos.section()) {
             self.packed_light(pos)
         } else {
             0xf0
         }
     }
-    pub fn packed_light(&self, pos: bta_world::BlockPos) -> u8 {
+    pub(crate) fn packed_light(&self, pos: bta_world::BlockPos) -> u8 {
         if pos.y >= 256 {
             return 0xf0;
         }
@@ -121,7 +121,7 @@ impl Scene {
             0
         }
     }
-    pub fn active(&self) -> usize {
+    pub(crate) fn active(&self) -> usize {
         self.jobs.len() + self.dirty.len()
     }
     fn remove(&mut self, p: SectionPos) {
@@ -131,7 +131,7 @@ impl Scene {
             self.changed = true;
         }
     }
-    pub fn evict_sections(&mut self, sections: &[SectionPos]) {
+    pub(crate) fn evict_sections(&mut self, sections: &[SectionPos]) {
         for &p in sections {
             self.light.remove(&p);
             if let Some(cancelled) = self.jobs.remove(&p) {
@@ -145,7 +145,7 @@ impl Scene {
             self.deferred = None;
         }
     }
-    pub fn invalidate_meshes(&mut self) {
+    pub(crate) fn invalidate_meshes(&mut self) {
         // Keep resident geometry drawable until its replacement has uploaded.
         for (pos, cancel) in std::mem::take(&mut self.jobs) {
             cancel.store(true, Ordering::Relaxed);
@@ -155,7 +155,7 @@ impl Scene {
         self.dirty.extend(self.ready.iter().copied());
         self.dirty_sorted = false;
     }
-    pub fn reset(&mut self) -> Result<()> {
+    pub(crate) fn reset(&mut self) -> Result<()> {
         if let Some(r) = self.deferred.take() {
             self.jobs.remove(&r.pos);
         }
@@ -359,7 +359,7 @@ impl Scene {
         Ok(size)
     }
     #[allow(clippy::too_many_arguments)]
-    pub fn sync(
+    pub(crate) fn sync(
         &mut self,
         g: &GpuContext,
         assets: &Arc<PreparedAssets>,
@@ -402,7 +402,7 @@ impl Scene {
         }
         Ok(())
     }
-    pub fn rebuild(&mut self, eye: Vec3) -> bool {
+    pub(crate) fn rebuild(&mut self, eye: Vec3) -> bool {
         let moved_far = self
             .last_sort_eye
             .is_none_or(|prev| prev.distance_squared(eye) > 32.0 * 32.0);
@@ -440,7 +440,7 @@ impl Scene {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{CustomVertex, PackedQuad};
+    use crate::{CustomVertex, mesh::PackedQuad};
     use bytemuck::Zeroable;
 
     #[test]

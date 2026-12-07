@@ -1096,17 +1096,17 @@ pub(crate) fn item_vertices(
 }
 pub(crate) struct MeshResult {
     pub pos: SectionPos,
-    pub revision: u64,
-    pub day: i64,
-    pub mesh: SectionMesh,
+    pub(crate) revision: u64,
+    pub(crate) day: i64,
+    pub(crate) mesh: SectionMesh,
     cancelled: Arc<AtomicBool>,
 }
 impl MeshResult {
-    pub fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         self.cancelled.load(Ordering::Relaxed)
     }
 }
-pub struct MeshWorkerPool {
+pub(crate) struct MeshWorkerPool {
     pool: rayon::ThreadPool,
     tx: Sender<MeshResult>,
     pub(crate) rx: Receiver<MeshResult>,
@@ -1115,7 +1115,7 @@ impl MeshWorkerPool {
     pub(crate) fn threads(&self) -> usize {
         self.pool.current_num_threads()
     }
-    pub fn new(threads: usize) -> anyhow::Result<Self> {
+    pub(crate) fn new(threads: usize) -> anyhow::Result<Self> {
         let (tx, rx) = crossbeam_channel::unbounded();
         Ok(Self {
             pool: rayon::ThreadPoolBuilder::new()

@@ -23,7 +23,7 @@ thread_local! {
 }
 
 /// Packed RGBA8 in texture upload order (block light varies fastest).
-pub type Lightmap = [[u8; 4]; 256];
+pub(crate) type Lightmap = [[u8; 4]; 256];
 pub struct LightmapHelper;
 pub(crate) fn ramp(level: u8) -> f32 {
     ramp_with_min(level, 0.05)
@@ -139,10 +139,6 @@ pub(crate) fn direct_sky_at(
         }
     }
     15
-}
-/// Full isolated-chunk solve. World insertion also reconciles shared faces.
-pub fn recalc_chunk_lighting(c: &mut ChunkData, table: &BlockTable) {
-    solve_chunk_lighting(c, table, true);
 }
 
 pub(crate) fn solve_chunk_lighting(c: &mut ChunkData, table: &BlockTable, has_sky: bool) {

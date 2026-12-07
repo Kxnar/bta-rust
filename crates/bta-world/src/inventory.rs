@@ -13,7 +13,7 @@ impl ItemStack {
             self.meta = (self.meta & 127) | item_color.map_or(0, |v| (i16::from(v & 15) + 1) << 7);
         }
     }
-    pub fn brush_color(self) -> Option<u8> {
+    pub(crate) fn brush_color(self) -> Option<u8> {
         let encoded = self.meta >> 7;
         (self.id == crate::ids::PAINTBRUSH && (1..=16).contains(&encoded))
             .then(|| (encoded - 1) as u8)
@@ -28,7 +28,7 @@ pub fn block_item(reg: &RegistryBundle, block: u16) -> u16 {
         .find(|i| i.block_id == Some(block))
         .map_or(block, |i| i.id)
 }
-pub fn placed_block(reg: &RegistryBundle, id: u16) -> Option<u16> {
+pub(crate) fn placed_block(reg: &RegistryBundle, id: u16) -> Option<u16> {
     if let Some(bottom) = match id {
         crate::ids::BASKET_ITEM => Some(crate::ids::BASKET),
         crate::ids::DUST_REDSTONE => Some(crate::ids::REDSTONE_WIRE),
@@ -188,7 +188,7 @@ impl Inventory {
         }
         item.count
     }
-    pub fn craft(&mut self, name: &str, reg: &RegistryBundle) -> bool {
+    pub(crate) fn craft(&mut self, name: &str, reg: &RegistryBundle) -> bool {
         let Some(r) = reg.recipes.iter().find(|r| r.name == name) else {
             return false;
         };
@@ -257,7 +257,7 @@ fn allocate(
     }
     false
 }
-pub fn craft_grid(
+pub(crate) fn craft_grid(
     reg: &RegistryBundle,
     r: &RecipeDef,
     grid: &mut [Option<ItemStack>; 9],
@@ -522,7 +522,7 @@ pub fn food_properties(id: u16) -> Option<(i32, u8, u16)> {
         _ => return None,
     })
 }
-pub fn food_healing(id: u16) -> i32 {
+pub(crate) fn food_healing(id: u16) -> i32 {
     food_properties(id).map_or(0, |v| v.0)
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -687,9 +687,6 @@ impl MiningProperties {
         }
     }
 }
-pub fn mining_progress(block: u16, hardness: f32, held: Option<ItemStack>) -> f32 {
-    MiningProperties::calculate(None, block, held).progress(hardness, 1.)
-}
 pub(crate) fn harvest_drop(
     reg: &RegistryBundle,
     block: u16,
@@ -777,7 +774,7 @@ pub(crate) fn ticks_per_heal(id: u16) -> u8 {
 }
 
 pub struct ArmorPiece {
-    pub slot: usize,
+    pub(crate) slot: usize,
     pub weight: f32,
     pub durability: i16,
     /// Damage fractions prevented by a full suit, for combat, falls, fire and blasts.

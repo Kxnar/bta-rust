@@ -390,7 +390,7 @@ pub(crate) struct DynamicTextures {
 }
 
 impl DynamicTextures {
-    pub fn new(atlas: &BlockTextureArray) -> Self {
+    pub(crate) fn new(atlas: &BlockTextureArray) -> Self {
         let find = |name: &str| Some(atlas.layer(name)).filter(|&l| l != 0);
         let animated: rustc_hash::FxHashSet<u16> =
             atlas.animations.iter().map(|a| a.layer).collect();
@@ -484,17 +484,7 @@ impl DynamicTextures {
         this.warm = (this.procedural.clone(), this.rng.clone());
         this
     }
-    /// Layers with procedural or frame animation.
-    #[cfg(test)]
-    #[allow(dead_code)]
-    pub fn animated_layers(&self) -> Vec<u16> {
-        self.procedural
-            .iter()
-            .map(|p| p.layer)
-            .chain(self.frames.iter().map(|f| f.anim.layer))
-            .collect()
-    }
-    pub fn set_nether(&mut self, nether: bool) {
+    pub(crate) fn set_nether(&mut self, nether: bool) {
         if self.nether != nether {
             self.nether = nether;
             self.tick = None;
@@ -508,7 +498,7 @@ impl DynamicTextures {
     /// Advance to an absolute game tick. The first call, and any jump backwards
     /// or further than [`MAX_STEPS_PER_UPDATE`], restores the warmed-up state, so
     /// the pixels only depend on the ticks stepped since then.
-    pub fn advance_to(&mut self, tick: u64) {
+    pub(crate) fn advance_to(&mut self, tick: u64) {
         let steps = match self.tick {
             Some(prev) if tick >= prev && tick - prev <= MAX_STEPS_PER_UPDATE => tick - prev,
             _ => {
@@ -541,7 +531,7 @@ impl DynamicTextures {
             }
         }
     }
-    pub fn take_dirty(&mut self) -> std::vec::Drain<'_, (u16, [u8; AREA * 4])> {
+    pub(crate) fn take_dirty(&mut self) -> std::vec::Drain<'_, (u16, [u8; AREA * 4])> {
         self.dirty.drain(..)
     }
 }

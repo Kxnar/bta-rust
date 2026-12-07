@@ -4,21 +4,21 @@ use glam::{Mat4, Vec3, Vec4};
 use wgpu::*;
 #[repr(C)]
 #[derive(Pod, Zeroable, Default, Debug, Clone, Copy)]
-pub struct SectionGpuRecord {
-    pub origin_blocks: [f32; 4],
-    pub bucket_offsets: [u32; 7],
-    pub bucket_counts: [u32; 7],
-    pub total_quads: u32,
-    pub pad: u32,
+pub(crate) struct SectionGpuRecord {
+    pub(crate) origin_blocks: [f32; 4],
+    pub(crate) bucket_offsets: [u32; 7],
+    pub(crate) bucket_counts: [u32; 7],
+    pub(crate) total_quads: u32,
+    pub(crate) pad: u32,
 }
-pub fn frustum_planes(view_projection: Mat4) -> [Vec4; 6] {
+pub(crate) fn frustum_planes(view_projection: Mat4) -> [Vec4; 6] {
     let [x, y, z, w] = view_projection
         .transpose()
         .to_cols_array_2d()
         .map(Vec4::from);
     [w + x, w - x, w + y, w - y, z, w - z]
 }
-pub fn visible(planes: &[Vec4; 6], origin: Vec3, camera: Vec3, distance: f32) -> bool {
+pub(crate) fn visible(planes: &[Vec4; 6], origin: Vec3, camera: Vec3, distance: f32) -> bool {
     let center = origin + 8.;
     let delta = ((camera - center).abs() - 8.).max(Vec3::ZERO);
     delta.length_squared() <= distance * distance
@@ -26,7 +26,7 @@ pub fn visible(planes: &[Vec4; 6], origin: Vec3, camera: Vec3, distance: f32) ->
             .iter()
             .all(|p| p.dot(center.extend(1.)) + 8. * p.truncate().abs().element_sum() >= 0.)
 }
-pub fn bucket_visible(dir: usize, origin: Vec3, camera: Vec3) -> bool {
+pub(crate) fn bucket_visible(dir: usize, origin: Vec3, camera: Vec3) -> bool {
     let p = camera - origin;
     match dir {
         0 => p.y <= 16.,
@@ -40,12 +40,12 @@ pub fn bucket_visible(dir: usize, origin: Vec3, camera: Vec3) -> bool {
 }
 pub(crate) struct Culler {
     pipe: ComputePipeline,
-    pub args: Stream,
-    pub count: Buffer,
+    pub(crate) args: Stream,
+    pub(crate) count: Buffer,
     group: Option<BindGroup>,
 }
 impl Culler {
-    pub fn new(d: &Device) -> Self {
+    pub(crate) fn new(d: &Device) -> Self {
         let module = crate::shader!(d, "cull");
         Self {
             pipe: d.create_compute_pipeline(&ComputePipelineDescriptor {
@@ -70,7 +70,7 @@ impl Culler {
             group: None,
         }
     }
-    pub fn prepare(
+    pub(crate) fn prepare(
         &mut self,
         d: &Device,
         camera: &Buffer,
@@ -99,7 +99,7 @@ impl Culler {
         }
         rebuilt
     }
-    pub fn encode(&self, encoder: &mut CommandEncoder, n: u32) {
+    pub(crate) fn encode(&self, encoder: &mut CommandEncoder, n: u32) {
         if n == 0 {
             return;
         }

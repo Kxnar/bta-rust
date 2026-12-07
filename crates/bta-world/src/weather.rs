@@ -59,7 +59,7 @@ impl Weather {
             _ => None,
         }
     }
-    pub fn modify_sky_color(self, sky: [f32; 3], strength: f32) -> [f32; 3] {
+    pub(crate) fn modify_sky_color(self, sky: [f32; 3], strength: f32) -> [f32; 3] {
         let [r, g, b] = sky;
         let gray = match self {
             Self::Fog => (r * 0.5 + g * 0.5 + b * 0.5) * 0.6,
@@ -89,7 +89,7 @@ impl Weather {
             _ => 1.,
         }
     }
-    pub fn modify_fog_color(self, [r, g, b]: [f32; 3], strength: f32) -> [f32; 3] {
+    pub(crate) fn modify_fog_color(self, [r, g, b]: [f32; 3], strength: f32) -> [f32; 3] {
         let rg = 1. - 0.5 * strength;
         match self {
             Self::Rain => [r * rg, g * rg, b * (1. - 0.4 * strength)],
@@ -107,8 +107,8 @@ pub struct WeatherSnapshot {
     pub duration: i64,
     pub intensity: f32,
     pub power: f32,
-    pub lightning_flash: u8,
-    pub rainbow_ticks: u16,
+    pub(crate) lightning_flash: u8,
+    pub(crate) rainbow_ticks: u16,
     /// Strike location for the tick on which a bolt is spawned.
     pub lightning_strike: Option<BlockPos>,
 }
@@ -116,7 +116,7 @@ impl WeatherSnapshot {
     pub fn strength(self) -> f32 {
         self.intensity * self.power
     }
-    pub fn fog_distance(self) -> f32 {
+    pub(crate) fn fog_distance(self) -> f32 {
         1. - (1. - self.current.fog_distance_multiplier()) * self.strength()
     }
 }

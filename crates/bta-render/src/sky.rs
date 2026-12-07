@@ -13,11 +13,8 @@ pub(crate) fn atmosphere(
 ) -> AtmosphereState {
     let angle = f.season.celestial_angle(f.partial_tick);
     let sky = atmosphere::sky_color(angle, temperature.unwrap_or(0.5), f.season.season());
-    let (s, c) = (angle * std::f32::consts::TAU).sin_cos();
     AtmosphereState {
         celestial_angle: angle,
-        sun_direction: [-s, c, 0.],
-        moon_direction: [s, -c, 0.],
         sky_color: sky,
         fog_color: atmosphere::fog_color(angle, sky, (distance / 16.) as u32, f.underwater),
         star_brightness: atmosphere::star_brightness(angle),
@@ -39,13 +36,13 @@ pub(crate) fn brightness_ramp(level: u8) -> f32 {
 /// What the sky pass draws this frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct SkyPlan {
-    pub sky: bool,
-    pub clouds: bool,
+    pub(crate) sky: bool,
+    pub(crate) clouds: bool,
     /// Sun/moon alpha (`1 - weather * 1.5`).
-    pub celestial_alpha: f32,
+    pub(crate) celestial_alpha: f32,
     /// `WorldTypeFXNether`: fog starts at the camera.
-    pub fog_from_camera: bool,
-    pub fog_distance_scale: f32,
+    pub(crate) fog_from_camera: bool,
+    pub(crate) fog_distance_scale: f32,
 }
 
 /// Apply BTA's per-world-type FX, weather and `FogManager` brightness to the
@@ -137,14 +134,14 @@ use bta_core::rng::JavaRandom;
 use glam::{DVec3, Vec3};
 use wgpu::{BufferUsages, Device, Queue};
 pub(crate) struct SkyGeometry {
-    pub stars: Stream,
-    pub star_vertices: u32,
-    pub clouds: Stream,
-    pub cloud_faces: u32,
+    pub(crate) stars: Stream,
+    pub(crate) star_vertices: u32,
+    pub(crate) clouds: Stream,
+    pub(crate) cloud_faces: u32,
     region: Option<(i32, i32, i32)>,
 }
 impl SkyGeometry {
-    pub fn new(d: &Device, q: &Queue, assets: &bta_assets::PreparedAssets) -> Self {
+    pub(crate) fn new(d: &Device, q: &Queue, assets: &bta_assets::PreparedAssets) -> Self {
         let mut rng = JavaRandom::new(10842);
         let mut colors = JavaRandom::new(10842);
         let ramp = assets.load_texture("colormap/stars/default.png").ok();
@@ -187,7 +184,7 @@ impl SkyGeometry {
             region: None,
         }
     }
-    pub fn prepare(
+    pub(crate) fn prepare(
         &mut self,
         d: &Device,
         q: &Queue,

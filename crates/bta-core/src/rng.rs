@@ -19,7 +19,7 @@ impl JavaRandom {
         self.seed = (seed as u64 ^ Self::MULT) & Self::MASK;
         self.gaussian = None
     }
-    pub fn next(&mut self, bits: u32) -> i32 {
+    pub(crate) fn next(&mut self, bits: u32) -> i32 {
         assert!((1..=32).contains(&bits));
         self.seed = self.seed.wrapping_mul(Self::MULT).wrapping_add(11) & Self::MASK;
         (self.seed >> (48 - bits)) as i32

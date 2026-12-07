@@ -1,7 +1,7 @@
 use crate::{Aabb, BlockPos, Direction, World};
 use glam::DVec3;
 
-pub fn is_on_ladder(world: &World, feet: DVec3) -> bool {
+pub(crate) fn is_on_ladder(world: &World, feet: DVec3) -> bool {
     let p = feet.floor().as_ivec3();
     matches!(
         world.block(BlockPos {
@@ -125,11 +125,11 @@ pub fn bounds_at(world: &World, p: BlockPos, id: u16, meta: u8) -> Aabb {
     }
     .offset(p.x as f64, p.y as f64, p.z as f64)
 }
-pub fn obstacles(world: &World, b: Aabb) -> Vec<Aabb> {
+pub(crate) fn obstacles(world: &World, b: Aabb) -> Vec<Aabb> {
     bounded_obstacles(world, b).unwrap_or_default()
 }
 
-pub fn is_any_liquid(world: &World, b: Aabb) -> bool {
+pub(crate) fn is_any_liquid(world: &World, b: Aabb) -> bool {
     let min = [b.min_x, b.min_y, b.min_z];
     let max = [b.max_x, b.max_y, b.max_z];
     if !min.into_iter().chain(max).all(f64::is_finite) {
@@ -152,7 +152,7 @@ pub fn is_any_liquid(world: &World, b: Aabb) -> bool {
 
 /// Java `Entity.isFree` (`isOffsetPositionInLiquid`): true when `b` intersects
 /// neither collidable blocks nor liquids.
-pub fn is_free(world: &World, b: Aabb) -> bool {
+pub(crate) fn is_free(world: &World, b: Aabb) -> bool {
     bounded_obstacles(world, b).is_some_and(|obs| obs.is_empty()) && !is_any_liquid(world, b)
 }
 
@@ -193,11 +193,17 @@ fn bounded_obstacles(world: &World, b: Aabb) -> Option<Vec<Aabb>> {
     }
     Some(out)
 }
-pub struct Motion {
-    pub delta: DVec3,
-    pub grounded: bool,
+pub(crate) struct Motion {
+    pub(crate) delta: DVec3,
+    pub(crate) grounded: bool,
 }
-pub fn move_body(world: &World, body: Aabb, velocity: DVec3, grounded: bool, step: f64) -> Motion {
+pub(crate) fn move_body(
+    world: &World,
+    body: Aabb,
+    velocity: DVec3,
+    grounded: bool,
+    step: f64,
+) -> Motion {
     let sweep = body.expand(velocity.x, velocity.y, velocity.z);
     let Some(hits) = bounded_obstacles(world, sweep).filter(|_| velocity.is_finite()) else {
         return Motion {
