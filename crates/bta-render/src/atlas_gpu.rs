@@ -19,6 +19,10 @@ pub(crate) struct AtlasGpu {
     pub backdrop: TextureView,
     pub skins: TextureView,
     pub celestial: TextureView,
+    /// Rain, snow, shadow, cracks, particles, overlays and paintings at 256x256.
+    pub misc: TextureView,
+    pub painting_layers: rustc_hash::FxHashMap<String, u32>,
+    atlas_texture: Texture,
     pub sprite_sizes: Vec<[f32; 2]>,
     pub background: TextureView,
     pub background_opaque: bool,
@@ -112,8 +116,216 @@ fn image_array(
         sizes,
     )
 }
+/// Alpha-weighted 2x2 box filter over `layers` square tiles of edge `prev`.
+fn downsample(src: &[u8], prev: usize, layers: usize) -> Vec<u8> {
+    let w = prev / 2;
+    let mut next = vec![0; w * w * 4 * layers];
+    for (src, dst) in src
+        .chunks_exact(prev * prev * 4)
+        .zip(next.chunks_exact_mut(w * w * 4))
+    {
+        for y in 0..w {
+            for x in 0..w {
+                let mut sum = [0u32; 4];
+                for dy in 0..2 {
+                    for dx in 0..2 {
+                        let i = 4 * ((2 * y + dy) * prev + 2 * x + dx);
+                        let alpha = u32::from(src[i + 3]);
+                        sum[3] += alpha;
+                        for k in 0..3 {
+                            sum[k] += u32::from(src[i + k]) * alpha;
+                        }
+                    }
+                }
+                let i = 4 * (y * w + x);
+                for k in 0..3 {
+                    dst[i + k] = (sum[k] / sum[3].max(1)) as u8;
+                }
+                dst[i + 3] = (sum[3] / 4) as u8;
+            }
+        }
+    }
+    next
+}
+
+/// Fixed layers of the misc texture array; paintings follow [`misc::FIXED`].
+pub(crate) mod misc {
+    use super::*;
+    pub const SIZE: u32 = 256;
+    pub const RAIN: u32 = 0;
+    pub const SNOW: u32 = 1;
+    pub const SHADOW: u32 = 2;
+    pub const WATER: u32 = 3;
+    pub const VIGNETTE: u32 = 4;
+    pub const WHITE: u32 = 5;
+    /// `block/breaking/0..9.png`.
+    pub const BREAKING: u32 = 6;
+    /// `particle/puff_0..7.png`.
+    pub const PUFF: u32 = 16;
+    /// `particle/puff_large_0..3.png`.
+    pub const PUFF_LARGE: u32 = 24;
+    pub const FIRE: u32 = 28;
+    pub const FIRE_SOUL: u32 = 29;
+    pub const FIRE_BLUE: u32 = 30;
+    pub const HEART: u32 = 31;
+    pub const NOTE: u32 = 32;
+    pub const BUBBLE: u32 = 33;
+    pub const FIREFLY: u32 = 34;
+    /// `particle/splash_rain_0..3.png`.
+    pub const SPLASH: u32 = 35;
+    pub const BUBBLE_LAVA: u32 = 39;
+    pub const PUMPKIN: u32 = 40;
+    pub const ART_BACKING: u32 = 41;
+    pub const FIXED: u32 = 42;
+    fn paths() -> Vec<String> {
+        let mut v: Vec<String> = [
+            "environment/rain.png",
+            "environment/snow.png",
+            "misc/shadow.png",
+            "misc/water.png",
+            "misc/vignette.png",
+            "misc/white.png",
+        ]
+        .map(String::from)
+        .to_vec();
+        v.extend((0..10).map(|i| format!("block/breaking/{i}.png")));
+        v.extend((0..8).map(|i| format!("particle/puff_{i}.png")));
+        v.extend((0..4).map(|i| format!("particle/puff_large_{i}.png")));
+        v.extend(
+            [
+                "particle/fire.png",
+                "particle/fire_soul.png",
+                "particle/fire_blue.png",
+                "particle/heart.png",
+                "particle/note.png",
+                "particle/bubble.png",
+                "particle/firefly.png",
+            ]
+            .map(String::from),
+        );
+        v.extend((0..4).map(|i| format!("particle/splash_rain_{i}.png")));
+        v.extend(
+            [
+                "particle/bubble_lava.png",
+                "misc/pumpkinblur.png",
+                "art/backing.png",
+            ]
+            .map(String::from),
+        );
+        debug_assert_eq!(v.len(), FIXED as usize);
+        v
+    }
+    /// Nearest-neighbour resample so every layer tiles with plain `fract(uv)`.
+    fn resample(im: &RgbaImage) -> Vec<u8> {
+        let n = SIZE as usize;
+        let mut out = vec![0u8; n * n * 4];
+        if im.width == 0 || im.height == 0 {
+            out.fill(255);
+            return out;
+        }
+        // Animated strips (pumpkin blur, vignette) keep their first square frame.
+        let h = im.height.min(im.width.max(1) * 8);
+        for y in 0..n {
+            let sy = y * h as usize / n;
+            for x in 0..n {
+                let sx = x * im.width as usize / n;
+                let i = (sy * im.width as usize + sx) * 4;
+                out[(y * n + x) * 4..][..4].copy_from_slice(&im.rgba[i..i + 4]);
+            }
+        }
+        out
+    }
+    pub fn build(
+        d: &Device,
+        q: &Queue,
+        assets: &PreparedAssets,
+    ) -> (TextureView, rustc_hash::FxHashMap<String, u32>) {
+        let mut names = paths();
+        let mut paintings = rustc_hash::FxHashMap::default();
+        let art_dir = assets
+            .cache_dir
+            .join(bta_assets::paths::ASSETS_DIR)
+            .join("textures/art");
+        let mut motives: Vec<String> = std::fs::read_dir(&art_dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter_map(|n| n.strip_suffix(".png").map(str::to_owned))
+            .filter(|n| n != "backing")
+            .collect();
+        motives.sort();
+        for m in motives {
+            paintings.insert(m.clone(), names.len() as u32);
+            names.push(format!("art/{m}.png"));
+        }
+        let images: Vec<Vec<u8>> = names
+            .par_iter()
+            .map(|path| {
+                let image = assets.load_texture(path).unwrap_or_default();
+                resample(&image)
+            })
+            .collect();
+        let layers = (images.len() as u32).min(d.limits().max_texture_array_layers);
+        let t = texture(
+            d,
+            "misc effects array",
+            extent(SIZE, SIZE, layers),
+            TextureFormat::Rgba8Unorm,
+            TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
+            1,
+        );
+        let bytes: Vec<u8> = images
+            .into_iter()
+            .take(layers as usize)
+            .flatten()
+            .collect();
+        write(q, &t, 0, t.size(), &bytes);
+        paintings.retain(|_, l| *l < layers);
+        (
+            t.create_view(&TextureViewDescriptor {
+                dimension: Some(TextureViewDimension::D2Array),
+                ..Default::default()
+            }),
+            paintings,
+        )
+    }
+}
 impl AtlasGpu {
-    pub fn new(d: &Device, q: &Queue, assets: &PreparedAssets) -> Result<Self> {
+    /// Replace one 16x16 block layer and its four mip levels.
+    pub fn upload_layer(&self, q: &Queue, layer: u16, rgba: &[u8; 1024]) {
+        let mut pixels = rgba.to_vec();
+        for mip in 0..5u32 {
+            let w = 16u32 >> mip;
+            if mip > 0 {
+                pixels = downsample(&pixels, (w * 2) as usize, 1);
+            }
+            q.write_texture(
+                TexelCopyTextureInfo {
+                    mip_level: mip,
+                    origin: Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: u32::from(layer),
+                    },
+                    ..self.atlas_texture.as_image_copy()
+                },
+                &pixels,
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(w * 4),
+                    rows_per_image: Some(w),
+                },
+                extent(w, w, 1),
+            );
+        }
+    }
+    pub fn new(
+        d: &Device,
+        q: &Queue,
+        assets: &PreparedAssets,
+        skin_set: &crate::entities_gpu::SkinSet,
+    ) -> Result<Self> {
         let a = &assets.atlas;
         ensure!(
             a.width == 16
@@ -254,6 +466,16 @@ impl AtlasGpu {
             };
             *flag = cmode | (emode << 2);
         }
+        // BlockModelWireRedstone colours the whole dust texture (setColorOpaque3f).
+        for name in [
+            "minecraft:block/wire_redstone_straight",
+            "minecraft:block/wire_redstone_cross",
+        ] {
+            let layer = usize::from(a.layer(name));
+            if layer != 0 && layer < flags.len() {
+                flags[layer] = (flags[layer] & !3) | 1;
+            }
+        }
         let layer_flags = crate::gpu::buffer(
             d,
             "layer flags",
@@ -264,33 +486,7 @@ impl AtlasGpu {
         let mut pixels = base;
         for mip in 1..5 {
             let w = 16usize >> mip;
-            let prev = w * 2;
-            let mut next = vec![0; w * w * 4 * layers as usize];
-            for (src, dst) in pixels
-                .chunks_exact(prev * prev * 4)
-                .zip(next.chunks_exact_mut(w * w * 4))
-            {
-                for y in 0..w {
-                    for x in 0..w {
-                        let mut sum = [0u32; 4];
-                        for dy in 0..2 {
-                            for dx in 0..2 {
-                                let i = 4 * ((2 * y + dy) * prev + 2 * x + dx);
-                                let alpha = u32::from(src[i + 3]);
-                                sum[3] += alpha;
-                                for k in 0..3 {
-                                    sum[k] += u32::from(src[i + k]) * alpha;
-                                }
-                            }
-                        }
-                        let i = 4 * (y * w + x);
-                        for k in 0..3 {
-                            dst[i + k] = (sum[k] / sum[3].max(1)) as u8;
-                        }
-                        dst[i + 3] = (sum[3] / 4) as u8;
-                    }
-                }
-            }
+            let next = downsample(&pixels, w * 2, layers as usize);
             write(q, &tex, mip, extent(w as u32, w as u32, layers), &next);
             pixels = next;
         }
@@ -343,12 +539,13 @@ impl AtlasGpu {
             .collect::<Vec<_>>();
         let (sprites, sprite_sizes) = image_array(d, q, "native UI sprites", &images);
         let (celestial, _) = image_array(d, q, "sun and moon", &[&gui.sun, &gui.moon]);
-        let empty = RgbaImage::default();
-        let images = bta_assets::entity_geo::ENTITY_TEXTURES
-            .iter()
-            .map(|(key, _)| assets.entity_geo.texture(key).unwrap_or(&empty))
-            .collect::<Vec<_>>();
-        let (skins, _) = image_array(d, q, "entity skins", &images);
+        let (skins, _) = image_array(
+            d,
+            q,
+            "entity skins",
+            &skin_set.images.iter().collect::<Vec<_>>(),
+        );
+        let (misc, painting_layers) = misc::build(d, q, assets);
         let backdrop = gui
             .load_title_background(0)
             .ok()
@@ -389,6 +586,9 @@ impl AtlasGpu {
             backdrop,
             skins,
             celestial,
+            misc,
+            painting_layers,
+            atlas_texture: tex,
             sprite_sizes,
             background,
             background_opaque: assets

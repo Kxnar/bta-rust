@@ -9,6 +9,7 @@ struct Globals {
     sunrise: vec4f,
     clouds: vec4f,
     projection: mat4x4f,
+    effects: vec4f,
 }
 
 struct Section {
@@ -32,6 +33,10 @@ fn display_color(color: vec4f) -> vec4f {
 }
 
 fn radial_fog(d: f32) -> f32 {
-    if g.screen.w > 0.5 { return 1. - exp(-0.1 * d); }
+    // FogManager: water EXP 0.1, lava EXP 2.0, Nether linear from the eye.
+    let mode = u32(g.effects.y + 0.5);
+    if mode == 1u { return 1. - exp(-0.1 * d); }
+    if mode == 2u { return 1. - exp(-2. * d); }
+    if mode == 3u { return clamp(d / g.fog.w, 0., 1.); }
     return clamp((d / g.fog.w - 0.25) / 0.75, 0., 1.);
 }

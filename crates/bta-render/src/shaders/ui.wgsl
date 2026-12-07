@@ -7,6 +7,7 @@
 @group(0) @binding(6) var linear_sampler: sampler;
 
 @group(0) @binding(9) var cmasks:texture_2d_array<f32>;
+@group(0) @binding(17) var misc: texture_2d_array<f32>;
 struct UiVertex {
     @builtin(position) pos: vec4f,
     @location(0) uv: vec2f,
@@ -54,6 +55,9 @@ fn ui_vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4f, @location(1) 
             color=vec4f(tex.rgb*mix(vec3f(1.),color.rgb,mask)*shade,color.a*tex.a);
         }
         case 3u: { color *= textureSampleLevel(atlas, samp, i.uv, i32(i.layer), 0.); }
+        case 12u: { color *= textureSampleLevel(misc, samp, fract(i.uv), i32(i.layer), 0.); }
+        // Vignette: glBlendFunc(GL_ZERO, GL_ONE_MINUS_SRC_COLOR) == black at alpha tex * strength.
+        case 13u: { color = vec4f(0., 0., 0., textureSampleLevel(misc, linear_sampler, i.uv, i32(i.layer), 0.).r * color.a); }
         default: {}
     }
     return display_color(color);

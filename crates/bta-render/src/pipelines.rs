@@ -17,6 +17,14 @@ pub(crate) struct Pipelines {
     pub lines: RenderPipeline,
     pub boxes: RenderPipeline,
     pub entity: RenderPipeline,
+    /// Alpha-blended overlay quads (rain, shadows, particles, TNT flash).
+    pub overlay_blend: RenderPipeline,
+    /// Additive overlay quads (lightning, firefly glow).
+    pub overlay_add: RenderPipeline,
+    /// Multiplicative block-breaking cracks.
+    pub overlay_mul: RenderPipeline,
+    /// Translucent entity parts (slime jelly).
+    pub entity_blend: RenderPipeline,
 }
 impl Pipelines {
     pub fn new(d: &Device, format: TextureFormat) -> Self {
@@ -50,6 +58,7 @@ impl Pipelines {
             tex(TextureViewDimension::D2Array), // sun, moon
             storage,                            // entity bone transforms
             storage,                            // per-layer cmask/emiss fast-path flags
+            tex(TextureViewDimension::D2Array), // misc effects (rain, cracks, particles)
         ]
         .into_iter()
         .enumerate()
@@ -105,7 +114,15 @@ impl Pipelines {
                                 },
                                 alpha: BlendComponent::OVER,
                             }),
-                            "celestial_fs" => Some(BlendState {
+                            "overlay_mul_fs" => Some(BlendState {
+                                color: BlendComponent {
+                                    src_factor: BlendFactor::Dst,
+                                    dst_factor: BlendFactor::Src,
+                                    operation: BlendOperation::Add,
+                                },
+                                alpha: BlendComponent::OVER,
+                            }),
+                            "celestial_fs" | "overlay_add_fs" => Some(BlendState {
                                 color: BlendComponent {
                                     src_factor: BlendFactor::SrcAlpha,
                                     dst_factor: BlendFactor::One,
@@ -170,6 +187,13 @@ impl Pipelines {
             size_of::<OverlayVertex>() as u64,
             VertexStepMode::Vertex,
             &OVERLAY_ATTR,
+        );
+        const MODEL_ATTR: [VertexAttribute; 5] =
+            vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Uint32,4=>Uint32];
+        let model_layout = vertices(
+            size_of::<crate::entities_gpu::ModelVertex>() as u64,
+            VertexStepMode::Vertex,
+            &MODEL_ATTR,
         );
         const UI_ATTR: [VertexAttribute; 6] = vertex_attr_array![0=>Float32x4,1=>Float32x4,2=>Unorm8x4,3=>Uint32,4=>Uint32,5=>Float32x2];
         let ui_layout = vertices(
@@ -320,11 +344,47 @@ impl Pipelines {
                 true,
                 true,
                 tri,
-                vertices(
-                    size_of::<crate::entities_gpu::ModelVertex>() as u64,
-                    VertexStepMode::Vertex,
-                    &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x2,3=>Uint32,4=>Uint32],
-                ),
+                model_layout.clone(),
+            ),
+            entity_blend: make(
+                &overlay,
+                "entity_vs",
+                "overlay_blend_fs",
+                true,
+                true,
+                false,
+                tri,
+                model_layout,
+            ),
+            overlay_blend: make(
+                &overlay,
+                "overlay_vs",
+                "overlay_blend_fs",
+                true,
+                true,
+                false,
+                tri,
+                overlay_layout.clone(),
+            ),
+            overlay_add: make(
+                &overlay,
+                "overlay_vs",
+                "overlay_add_fs",
+                true,
+                true,
+                false,
+                tri,
+                overlay_layout.clone(),
+            ),
+            overlay_mul: make(
+                &overlay,
+                "overlay_vs",
+                "overlay_mul_fs",
+                true,
+                true,
+                false,
+                tri,
+                overlay_layout.clone(),
             ),
             boxes: make(
                 &overlay,
@@ -366,6 +426,7 @@ impl Pipelines {
             T(&a.celestial),
             poses.as_entire_binding(),
             a.layer_flags.as_entire_binding(),
+            T(&a.misc),
         ];
         let entries = resources
             .into_iter()

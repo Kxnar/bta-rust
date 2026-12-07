@@ -206,14 +206,20 @@ fn check_mesher(assets: &PreparedAssets, table: &BlockTable) {
     s.set_meta(7, 7, 0, 1);
     n.sections[13] = Some(Arc::new(s));
     let m = mesh(&n, true);
-    assert_eq!(m.translucent_quads.len(), 10);
-    assert!(
-        m.translucent_quads
-            .iter()
-            .map(|q| q.unpack())
-            .filter(|q| q.direction == 1)
-            .all(|q| q.origin[1] == 7 * 16 + 14)
-    );
+    // BlockModelFluid: lone sources slope toward their open corners
+    // (getFluidHeight 1 - (11/9 + 3) / 14 = 0.70 at an outer corner), so they
+    // leave the packed path. Two water blocks: 2 tops, 2 bottoms, 6 sides.
+    assert!(m.translucent_quads.is_empty());
+    assert_eq!(m.custom_translucent.len(), 10 * 6);
+    let tops: Vec<f32> = m
+        .custom_translucent
+        .iter()
+        .map(|v| v.pos[1])
+        .filter(|&y| y > 7.25)
+        .collect();
+    assert!(!tops.is_empty());
+    assert!(tops.iter().all(|&y| (7.5..8.).contains(&y)), "{tops:?}");
+    // A lone lava source has four equal corners (0.70), so it stays packed.
     assert_eq!(m.quads.len(), 6);
     assert!(m.custom_opaque.len() > 12);
 
@@ -381,8 +387,9 @@ fn check_water(renderer: &mut BtaRenderer, blocks: &BlockTable) -> Result<()> {
         let wet = f32::from(wet_sand[channel]) - f32::from(wet_stone[channel]);
         if dry.abs() > 25. {
             let alpha = 1. - wet / dry;
+            // TextureWaterFX texels carry alpha 146..196 (0.57..0.77), animated per tick.
             assert!(
-                (0.50..0.60).contains(&alpha),
+                (0.50..0.70).contains(&alpha),
                 "effective water alpha {alpha}, dry {dry_sand:?}/{dry_stone:?}, wet {wet_sand:?}/{wet_stone:?}"
             );
             measured = true;
