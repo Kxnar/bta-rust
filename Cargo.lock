@@ -284,6 +284,7 @@ dependencies = [
  "bincode",
  "bta-core",
  "image",
+ "rayon",
  "rustc-hash 2.1.4",
  "serde",
  "serde_json",
@@ -345,6 +346,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bincode",
+ "bta-assets",
  "bta-core",
  "crc32fast",
  "dirs",
