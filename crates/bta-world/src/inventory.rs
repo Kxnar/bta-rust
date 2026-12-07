@@ -1,0 +1,419 @@
+use bta_core::registry::{ItemStackSpec, RecipeDef, RecipeIngredient, RegistryBundle};
+use serde::{Deserialize, Serialize};
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ItemStack {
+    pub id: u16,
+    pub count: u16,
+    pub meta: i16,
+}
+impl ItemStack {
+    pub fn new(id: u16, count: u16) -> Self {
+        Self { id, count, meta: 0 }
+    }
+}
+pub fn block_item(reg: &RegistryBundle, block: u16) -> u16 {
+    reg.items
+        .iter()
+        .find(|i| i.block_id == Some(block))
+        .map_or(block, |i| i.id)
+}
+pub fn placed_block(reg: &RegistryBundle, id: u16) -> Option<u16> {
+    reg.items
+        .iter()
+        .find(|i| i.id == id)
+        .map_or_else(|| Some(id), |i| i.block_id)
+}
+fn resolve(reg: &RegistryBundle, s: &ItemStackSpec) -> Option<ItemStack> {
+    let id = reg
+        .items
+        .iter()
+        .find(|i| i.namespace_id == s.id)
+        .map(|i| i.id)
+        .or_else(|| {
+            reg.blocks
+                .iter()
+                .find(|b| b.namespace_id == s.id)
+                .map(|b| block_item(reg, b.id))
+        })?;
+    Some(ItemStack {
+        id,
+        count: s.amount,
+        meta: s.meta,
+    })
+}
+fn required(reg: &RegistryBundle, ingredient: &RecipeIngredient, item: ItemStack) -> Option<u16> {
+    let amount = |s: &ItemStackSpec| {
+        let stack = resolve(reg, s)?;
+        (stack.id == item.id
+            && (stack.meta < 0 || stack.meta == item.meta)
+            && stack.count > 0
+            && item.count >= stack.count)
+            .then_some(stack.count)
+    };
+    if let Some(s) = &ingredient.stack {
+        return amount(s);
+    }
+    reg.item_groups
+        .get(ingredient.group.as_ref()?.trim_start_matches('#'))?
+        .iter()
+        .find_map(amount)
+}
+fn maximum(reg: &RegistryBundle, id: u16) -> u16 {
+    reg.items
+        .iter()
+        .find(|i| i.id == id)
+        .map_or(64, |i| i.max_stack_size.max(1))
+}
+fn put(slot: &mut Option<ItemStack>, item: &mut ItemStack, limit: u16) {
+    if item.count == 0 {
+        return;
+    }
+    let old = slot.get_or_insert(ItemStack { count: 0, ..*item });
+    if old.id == item.id && old.meta == item.meta {
+        let n = limit.saturating_sub(old.count).min(item.count);
+        old.count += n;
+        item.count -= n;
+    }
+}
+fn consume(slot: &mut Option<ItemStack>, n: u16) {
+    if let Some(s) = slot {
+        s.count -= n;
+        if s.count == 0 {
+            *slot = None;
+        }
+    }
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Inventory {
+    pub slots: [Option<ItemStack>; 36],
+    pub selected: u8,
+}
+impl Default for Inventory {
+    fn default() -> Self {
+        Self {
+            slots: [None; 36],
+            selected: 0,
+        }
+    }
+}
+impl Inventory {
+    pub fn hotbar(&self) -> &[Option<ItemStack>] {
+        &self.slots[..9]
+    }
+    pub fn select(&mut self, index: u8) {
+        if index < 9 {
+            self.selected = index
+        }
+    }
+    pub fn held(&self) -> Option<ItemStack> {
+        self.slots.get(self.selected as usize).copied().flatten()
+    }
+    pub fn take_one(&mut self) -> Option<ItemStack> {
+        let mut item = self.held()?;
+        consume(&mut self.slots[self.selected as usize], 1);
+        item.count = 1;
+        Some(item)
+    }
+    /// Returns the uninserted remainder, allowing partial pickup without losing items.
+    pub fn insert(&mut self, mut item: ItemStack, reg: &RegistryBundle) -> u16 {
+        let limit = maximum(reg, item.id);
+        for slot in self.slots.iter_mut().filter(|s| s.is_some()) {
+            put(slot, &mut item, limit);
+        }
+        for slot in self.slots.iter_mut().filter(|s| s.is_none()) {
+            put(slot, &mut item, limit);
+        }
+        item.count
+    }
+    pub fn craft(&mut self, name: &str, reg: &RegistryBundle) -> bool {
+        let Some(r) = reg.recipes.iter().find(|r| r.name == name) else {
+            return false;
+        };
+        let Some(output) = r.output.as_ref().and_then(|s| resolve(reg, s)) else {
+            return false;
+        };
+        let Some(mut inputs) = ingredients(r) else {
+            return false;
+        };
+        // Try scarce ingredients first, so a failed recipe does not enumerate all
+        // permutations of interchangeable stacks before noticing a missing input.
+        inputs.sort_by_cached_key(|ing| {
+            self.slots
+                .iter()
+                .flatten()
+                .filter(|s| required(reg, ing, **s).is_some())
+                .count()
+        });
+        let mut next = self.clone();
+        if !allocate(reg, &inputs, &mut next.slots, false, 0) || next.insert(output, reg) > 0 {
+            return false;
+        }
+        *self = next;
+        true
+    }
+}
+fn ingredients(r: &RecipeDef) -> Option<Vec<&RecipeIngredient>> {
+    let kind = r.recipe_type.rsplit('/').next()?;
+    let inputs = match kind {
+        "shaped" => r
+            .pattern
+            .iter()
+            .flat_map(|row| row.chars())
+            .filter(|&s| s != ' ')
+            .map(|s| r.symbols.get(&s.to_string()))
+            .collect::<Option<Vec<_>>>()?,
+        "shapeless" => r.inputs.iter().collect(),
+        _ => return None,
+    };
+    (!inputs.is_empty() && inputs.len() <= 9).then_some(inputs)
+}
+/// Backtrack on group ingredients so an exact ingredient can claim its only matching slot.
+fn allocate(
+    reg: &RegistryBundle,
+    inputs: &[&RecipeIngredient],
+    slots: &mut [Option<ItemStack>],
+    distinct: bool,
+    used: u64,
+) -> bool {
+    let Some((first, rest)) = inputs.split_first() else {
+        return true;
+    };
+    for i in 0..slots.len() {
+        if distinct && used & (1 << i) != 0 {
+            continue;
+        }
+        let Some(item) = slots[i] else { continue };
+        let Some(n) = required(reg, first, item) else {
+            continue;
+        };
+        consume(&mut slots[i], n);
+        if allocate(reg, rest, slots, distinct, used | 1 << i) {
+            return true;
+        }
+        slots[i] = Some(item);
+    }
+    false
+}
+pub fn craft_grid(
+    reg: &RegistryBundle,
+    r: &RecipeDef,
+    grid: &mut [Option<ItemStack>; 9],
+) -> Option<ItemStack> {
+    let output = resolve(reg, r.output.as_ref()?)?;
+    let inputs = ingredients(r)?;
+    if grid.iter().flatten().count() != inputs.len() {
+        return None;
+    }
+    if r.recipe_type.ends_with("shapeless") {
+        let mut next = *grid;
+        if !allocate(reg, &inputs, &mut next, true, 0) {
+            return None;
+        }
+        *grid = next;
+        return Some(output);
+    }
+    let rows: Vec<Vec<char>> = r.pattern.iter().map(|s| s.chars().collect()).collect();
+    let width = rows.iter().map(Vec::len).max()?;
+    if width > 3 || rows.len() > 3 {
+        return None;
+    }
+    for dy in 0..=3 - rows.len() {
+        for dx in 0..=3 - width {
+            for mirror in [false, true] {
+                let mut next = *grid;
+                let mut matched = true;
+                for (y, row) in rows.iter().enumerate() {
+                    for (x, &symbol) in row.iter().enumerate() {
+                        if symbol == ' ' {
+                            continue;
+                        }
+                        let ix = dx + if mirror { width - 1 - x } else { x } + 3 * (y + dy);
+                        let ing = r.symbols.get(&symbol.to_string())?;
+                        if let Some(n) = next[ix].and_then(|i| required(reg, ing, i)) {
+                            consume(&mut next[ix], n);
+                        } else {
+                            matched = false;
+                            break;
+                        }
+                    }
+                }
+                if matched {
+                    *grid = next;
+                    return Some(output);
+                }
+            }
+        }
+    }
+    None
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Furnace {
+    pub input: Option<ItemStack>,
+    pub fuel: Option<ItemStack>,
+    pub output: Option<ItemStack>,
+    pub burn_ticks: u16,
+    pub cook_ticks: u16,
+    pub max_burn_ticks: u16,
+}
+impl Furnace {
+    pub fn tick(&mut self, reg: &RegistryBundle) {
+        self.burn_ticks = self.burn_ticks.saturating_sub(1);
+        let recipe = self.input.and_then(|item| {
+            reg.recipes
+                .iter()
+                .filter(|r| {
+                    r.recipe_type == "minecraft:smelting"
+                        || r.recipe_type == "minecraft:furnace"
+                        || r.recipe_type == "furnace"
+                })
+                .find_map(|r| {
+                    let n = required(reg, r.inputs.first()?, item)?;
+                    let out = resolve(reg, r.output.as_ref()?)?;
+                    let limit = maximum(reg, out.id);
+                    (out.count <= limit
+                        && self.output.is_none_or(|s| {
+                            s.id == out.id && s.meta == out.meta && s.count <= limit - out.count
+                        }))
+                    .then_some((n, out))
+                })
+        });
+        let Some((n, out)) = recipe else {
+            self.cook_ticks = 0;
+            return;
+        };
+        if self.burn_ticks == 0
+            && let Some(f) = self.fuel
+        {
+            let fuel = reg
+                .items
+                .iter()
+                .find(|i| i.id == f.id)
+                .map(|i| i.namespace_id.as_str())
+                .unwrap_or("");
+            self.burn_ticks = if matches!(fuel, "minecraft:item/coal" | "minecraft:item/charcoal") {
+                1600
+            } else if fuel.contains("planks") || fuel.contains("/log_") {
+                300
+            } else {
+                0
+            };
+            if self.burn_ticks > 0 {
+                self.max_burn_ticks = self.burn_ticks;
+                consume(&mut self.fuel, 1);
+            }
+        }
+        if self.burn_ticks == 0 {
+            self.cook_ticks = 0;
+            return;
+        }
+        self.cook_ticks += 1;
+        if self.cook_ticks >= 200 {
+            consume(&mut self.input, n);
+            let mut item = out;
+            put(&mut self.output, &mut item, maximum(reg, out.id));
+            self.cook_ticks = 0;
+        }
+    }
+}
+
+/// Core workbench and furnace recipes for use before the prepared registry is available.
+pub(crate) fn fallback_registry() -> RegistryBundle {
+    use crate::ids::*;
+    use bta_core::registry::ItemDef;
+    let mut r = RegistryBundle::default();
+    for (id, key, block) in [
+        (LOG_OAK, "block/log_oak", true),
+        (PLANKS_OAK, "block/planks_oak", true),
+        (WORKBENCH, "block/workbench", true),
+        (COBBLE_STONE, "block/cobble_stone", true),
+        (STONE, "block/stone", true),
+        (16391, "item/coal", false),
+    ] {
+        r.items.push(ItemDef {
+            id,
+            namespace_id: format!("minecraft:{key}"),
+            translation_key: String::new(),
+            max_stack_size: 64,
+            max_damage: 0,
+            has_subtypes: false,
+            is_block_item: block,
+            block_id: block.then_some(id),
+            icon_texture: None,
+        });
+    }
+    let stack = |key: &str, amount| ItemStackSpec {
+        id: format!("minecraft:block/{key}"),
+        amount,
+        meta: 0,
+    };
+    let ingredient = |s| RecipeIngredient {
+        stack: Some(s),
+        group: None,
+    };
+    r.item_groups
+        .insert("minecraft:planks".into(), vec![stack("planks_oak", 1)]);
+    for (name, kind, input, output, count) in [
+        (
+            "workbench/oak_log_to_wooden_planks",
+            "crafting/shapeless",
+            "log_oak",
+            "planks_oak",
+            4,
+        ),
+        (
+            "furnace/cobble_stone_to_stone",
+            "smelting",
+            "cobble_stone",
+            "stone",
+            1,
+        ),
+        (
+            "workbench/workbench",
+            "crafting/shaped",
+            "planks_oak",
+            "workbench",
+            1,
+        ),
+    ] {
+        let mut recipe = RecipeDef {
+            name: format!("minecraft:{name}"),
+            recipe_type: format!("minecraft:{kind}"),
+            inputs: vec![],
+            symbols: Default::default(),
+            pattern: vec![],
+            weighted_outputs: vec![],
+            output: Some(stack(output, count)),
+        };
+        if kind == "crafting/shaped" {
+            recipe.pattern = vec!["##".into(), "##".into()];
+            recipe.symbols.insert(
+                "#".into(),
+                RecipeIngredient {
+                    stack: None,
+                    group: Some("minecraft:planks".into()),
+                },
+            );
+        } else {
+            recipe.inputs.push(ingredient(stack(input, 1)));
+        }
+        r.recipes.push(recipe);
+    }
+    r
+}
+pub(crate) fn transfer(
+    source: &mut Option<ItemStack>,
+    dest: &mut Option<ItemStack>,
+    reg: &RegistryBundle,
+) -> bool {
+    let Some(mut item) = *source else {
+        return false;
+    };
+    let before = item.count;
+    let limit = maximum(reg, item.id);
+    put(dest, &mut item, limit);
+    if item.count == before {
+        return false;
+    }
+    *source = (item.count > 0).then_some(item);
+    true
+}

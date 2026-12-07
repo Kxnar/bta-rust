@@ -1,0 +1,150 @@
+use super::ChunkData;
+use crate::ids::*;
+use bta_core::noise::{FractalNoise2D, SimplexNoise};
+pub const RAINFOREST: i8 = 33;
+pub const SWAMPLAND: i8 = 37;
+pub const SEASONAL_FOREST: i8 = 35;
+pub const FOREST: i8 = 15;
+pub const GRASSLANDS: i8 = 17;
+pub const OUTBACK: i8 = 30;
+pub const SHRUBLAND: i8 = 36;
+pub const TAIGA: i8 = 39;
+pub const BOREAL_FOREST: i8 = 11;
+pub const DESERT: i8 = 14;
+pub const PLAINS: i8 = 32;
+pub const GLACIER: i8 = 16;
+pub const TUNDRA: i8 = 40;
+pub const MEADOW: i8 = 29;
+pub const BIRCH_FOREST: i8 = 10;
+pub const RETRO: i8 = 34;
+pub const HELL: i8 = 18;
+pub const SWAMPLAND_MUDDY: i8 = 38;
+pub const OUTBACK_GRASSY: i8 = 31;
+pub const CAATINGA: i8 = 12;
+pub const CAATINGA_PLAINS: i8 = 13;
+fn key(id: i8) -> &'static str {
+    match id {
+        RAINFOREST => "minecraft:overworld.rainforest",
+        SWAMPLAND => "minecraft:overworld.swampland",
+        SEASONAL_FOREST => "minecraft:overworld.seasonal_forest",
+        FOREST => "minecraft:overworld.forest",
+        GRASSLANDS => "minecraft:overworld.grasslands",
+        OUTBACK => "minecraft:overworld.outback",
+        SHRUBLAND => "minecraft:overworld.shrubland",
+        TAIGA => "minecraft:overworld.taiga",
+        BOREAL_FOREST => "minecraft:overworld.boreal_forest",
+        DESERT => "minecraft:overworld.desert",
+        PLAINS => "minecraft:overworld.plains",
+        GLACIER => "minecraft:overworld.glacier",
+        TUNDRA => "minecraft:overworld.tundra",
+        MEADOW => "minecraft:overworld.meadow",
+        BIRCH_FOREST => "minecraft:overworld.birch_forest",
+        RETRO => "minecraft:overworld.retro",
+        HELL => "minecraft:overworld.hell",
+        SWAMPLAND_MUDDY => "minecraft:overworld.swampland.muddy",
+        OUTBACK_GRASSY => "minecraft:overworld.outback.grassy",
+        CAATINGA => "minecraft:overworld.caatinga",
+        CAATINGA_PLAINS => "minecraft:overworld.caatinga.plains",
+        _ => unreachable!("provider returned an unregistered biome"),
+    }
+}
+const RANGES: &[(i8, [f64; 6])] = &[
+    (GLACIER, [0.0, 0.3, 0.0, 0.01, 0.0, 1.0]),
+    (TUNDRA, [0.0, 0.3, 0.01, 0.1, 0.0, 1.0]),
+    (TAIGA, [0.0, 0.3, 0.1, 1.0, 0.0, 1.0]),
+    (BOREAL_FOREST, [0.3, 0.5, 0.05, 1.0, 0.0, 1.0]),
+    (GRASSLANDS, [0.5, 0.98, 0.0, 0.05, 0.0, 1.0]),
+    (MEADOW, [0.3, 0.5, 0.0, 0.05, 0.0, 1.0]),
+    (BIRCH_FOREST, [0.5, 0.75, 0.3, 0.5, 0.0, 1.0]),
+    (SHRUBLAND, [0.5, 0.75, 0.05, 0.3, 0.0, 1.0]),
+    (SEASONAL_FOREST, [0.5, 0.75, 0.5, 1.0, 0.0, 1.0]),
+    (SWAMPLAND, [0.75, 0.95, 0.85, 1.0, 0.0, 1.0]),
+    (FOREST, [0.75, 0.95, 0.4, 0.85, 0.0, 1.0]),
+    (FOREST, [0.95, 1.0, 0.4, 0.85, 0.0, 1.0]),
+    (PLAINS, [0.75, 1.0, 0.1, 0.4, 0.0, 1.0]),
+    (DESERT, [0.85, 1.0, 0.0, 0.01, 0.0, 1.0]),
+    (OUTBACK, [0.75, 0.9, 0.0, 0.2, 0.0, 0.95]),
+    (OUTBACK_GRASSY, [0.75, 0.9, 0.0, 0.2, 0.95, 1.0]),
+    (CAATINGA, [0.9, 1.0, 0.01, 0.2, 0.1, 1.0]),
+    (CAATINGA_PLAINS, [0.9, 1.0, 0.01, 0.2, 0.0, 0.1]),
+    (RAINFOREST, [0.95, 1.0, 0.85, 1.0, 0.0, 1.0]),
+];
+pub(super) struct Climate {
+    fields: [FractalNoise2D<SimplexNoise>; 4],
+}
+impl Climate {
+    pub fn new(seed: i64) -> Self {
+        Self {
+            fields: [
+                (9871, 4, 0.25),
+                (39811, 4, 0.3),
+                (1, 4, 0.3),
+                (543321, 2, 1.),
+            ]
+            .map(|(mult, n, l)| {
+                let mut f =
+                    FractalNoise2D::new(SimplexNoise::gen_octaves(seed.wrapping_mul(mult), n, 0));
+                f.lacunarity = l;
+                f
+            }),
+        }
+    }
+    pub fn fill(&self, c: &mut ChunkData) -> [i8; 256] {
+        let origin = [c.x_pos, c.z_pos].map(|v| f64::from(v.wrapping_mul(16)));
+        let sample = |index: usize, scale: f64| {
+            let mut out = [0.; 256];
+            self.fields[index].add_region_2d(&mut out, origin, [16; 2], [scale; 2], 1.);
+            out
+        };
+        let t = sample(0, 0.0125);
+        let h = sample(1, 0.025);
+        let v = sample(2, 0.25);
+        let fuzz = sample(3, 0.25);
+        let ids = std::array::from_fn(|i| {
+            let f = (fuzz[i] * 1.1 + 0.5) * 0.01;
+            let temp = ((t[i] * 0.15 + 0.7) * 0.99 + f).clamp(0., 1.);
+            let humid = ((h[i] * 0.15 + 0.5) * 0.99 + f).clamp(0., 1.);
+            c.temperature_map[i] = temp;
+            c.humidity_map[i] = humid;
+            lookup(temp, humid, v[i] * 0.15 + 0.5)
+        });
+        store(c, &ids);
+        ids
+    }
+}
+fn lookup(t: f64, h: f64, v: f64) -> i8 {
+    let quantize = |n: f64| (n * 50.).floor().clamp(0., 49.) / 50.;
+    let [t, h, v] = [t, h * t, v].map(quantize);
+    RANGES
+        .iter()
+        .rev()
+        .find(|(_, [a, b, c, d, e, f])| {
+            (*a..*b).contains(&t) && (*c..*d).contains(&h) && (*e..*f).contains(&v)
+        })
+        .expect("complete biome ranges")
+        .0
+}
+pub(super) fn store(c: &mut ChunkData, ids: &[i8; 256]) {
+    let mut map = [0i8; 512];
+    for x in 0..16 {
+        for z in 0..16 {
+            let id = ids[x * 16 + z];
+            map[x + 16 * z] = id;
+            map[256 + x + 16 * z] = id;
+            c.biome_registry.entry(key(id).into()).or_insert(id.into());
+        }
+    }
+    for s in c.sections.iter_mut().flatten() {
+        s.biome_map = map;
+    }
+}
+pub(super) fn surface(id: i8) -> (u16, u16) {
+    match id {
+        DESERT => (SAND, SAND),
+        GLACIER => (BLOCK_SNOW, BLOCK_SNOW),
+        OUTBACK => (DIRT_SCORCHED, DIRT_SCORCHED),
+        OUTBACK_GRASSY => (GRASS_SCORCHED, DIRT_SCORCHED),
+        CAATINGA | CAATINGA_PLAINS => (MUD_BAKED, MUD_BAKED),
+        _ => (GRASS, DIRT),
+    }
+}
