@@ -556,9 +556,10 @@ impl BtaRenderer {
         }
         let n = self.scene.records.len() as u32;
 
-        if let Some(culler) = &mut self.culler {
-            culler.prepare(d, &self.globals, &self.records.buf, n, changed);
-        }
+        let culler_rebuilt = self
+            .culler
+            .as_mut()
+            .is_some_and(|c| c.prepare(d, &self.globals, &self.records.buf, n, changed));
         let culler = self.culler.as_ref().filter(|_| g.supports_mdi && !covered);
         let lightmap_k = self
             .extra
@@ -669,6 +670,9 @@ impl BtaRenderer {
             (dist * ortho_fog_mult).min(512. * weather_fog_scale * ortho_fog_mult.max(1.0));
         let fog_start_frac = 0.25 * weather_fog_scale;
         let display_gamma_exp = 1.5 - self.extra.display_gamma.clamp(0.0, 1.0);
+        let display_flags = u32::from(g.format().is_srgb())
+            | (u32::from((display_gamma_exp - 1.0).abs() > 0.0005) << 1)
+            | ((self.extra.colorblind as u32 & 7) << 2);
         let globals = Globals {
             sunrise: atmosphere.sunrise_sunset_color.unwrap_or([0.; 4]),
             clouds: [
@@ -692,7 +696,7 @@ impl BtaRenderer {
             flags: [
                 n,
                 u32::from(g.supports_mdi_count),
-                u32::from(g.format().is_srgb()),
+                display_flags,
                 fog_start_frac.to_bits(),
             ],
             effects: [
@@ -755,10 +759,10 @@ impl BtaRenderer {
         );
         self.overlay.write(d, q, &self.overlay_vertices);
 
-        if scene_changed
+        let vis_dirty = scene_changed
             || self.visibility_camera != Some(vp)
-            || self.visibility_gpu_cull != culler.is_some()
-        {
+            || self.visibility_gpu_cull != culler.is_some();
+        if vis_dirty {
             let planes = cull::frustum_planes(vp);
             let mut quads = 0;
             let mut sections_drawn = 0;
@@ -850,7 +854,9 @@ impl BtaRenderer {
             self.drawn_quads = quads;
         }
         let mut enc = d.create_command_encoder(&Default::default());
-        if let Some(culler) = culler {
+        if let Some(culler) = culler
+            && (vis_dirty || culler_rebuilt)
+        {
             culler.encode(&mut enc, n);
         }
         {

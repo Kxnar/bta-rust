@@ -77,9 +77,10 @@ impl Culler {
         records: &Buffer,
         sections: u32,
         changed: bool,
-    ) {
+    ) -> bool {
         let grew = self.args.reserve(d, u64::from(sections) * 7 * 16);
-        if grew || changed || self.group.is_none() {
+        let rebuilt = grew || changed || self.group.is_none();
+        if rebuilt {
             self.group = Some(
                 d.create_bind_group(&BindGroupDescriptor {
                     label: Some("compute bindings"),
@@ -96,6 +97,7 @@ impl Culler {
                 }),
             );
         }
+        rebuilt
     }
     pub fn encode(&self, encoder: &mut CommandEncoder, n: u32) {
         if n == 0 {

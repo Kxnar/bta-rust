@@ -29,19 +29,38 @@ fn cull(@builtin(global_invocation_id) id: vec3u) {
         let radius = dot(abs(p.xyz), vec3f(8.));
         visible = visible && dot(p, vec4f(center, 1.)) + radius >= 0.;
     }
+    if !visible && g.flags.y != 0u { return; }
     let faces = array(ortho || eye.y <= 16., ortho || eye.y >= 0., ortho || eye.z <= 16.,
                       ortho || eye.z >= 0., ortho || eye.x <= 16., ortho || eye.x >= 0., true);
+
+    if g.flags.y != 0u {
+        // One atomicAdd per visible section instead of up to 7, keeping a section's
+        // visible face buckets contiguous in the indirect buffer.
+        var local_count = 0u;
+        var mask = 0u;
+        for (var bucket = 0u; bucket < 7u; bucket++) {
+            if faces[bucket] && sections[section].counts[bucket] > 0u {
+                mask |= 1u << bucket;
+                local_count += 1u;
+            }
+        }
+        if local_count == 0u { return; }
+        var slot = atomicAdd(&count, local_count);
+        for (var bucket = 0u; bucket < 7u; bucket++) {
+            if (mask & (1u << bucket)) != 0u {
+                let quads = sections[section].counts[bucket];
+                args[slot] = DrawIndirectArgs(quads * 6u, 1u,
+                                             sections[section].offsets[bucket] * 6u, section);
+                slot += 1u;
+            }
+        }
+        return;
+    }
 
     for (var bucket = 0u; bucket < 7u; bucket++) {
         let quads = sections[section].counts[bucket];
         let draw = visible && faces[bucket] && quads > 0u;
-        var slot = section * 7u + bucket;
-        if g.flags.y != 0u {
-            if !draw { continue; }
-            slot = atomicAdd(&count, 1u);
-        }
-        // Fixed-count MDI overwrites every slot, including newly invisible draws.
-        // Both paths use the section ID directly; slot ordering is immaterial.
+        let slot = section * 7u + bucket;
         args[slot] = DrawIndirectArgs(select(0u, quads * 6u, draw), 1u,
                                      sections[section].offsets[bucket] * 6u, section);
     }

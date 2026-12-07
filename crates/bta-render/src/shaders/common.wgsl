@@ -54,15 +54,20 @@ fn cb_correction(tex: vec3f, mode: u32) -> vec3f {
 }
 
 fn display_color(color: vec4f) -> vec4f {
+    // Fast scalar skip when stock display settings are active (non-sRGB target,
+    // gamma == 0.5, ColorblindMode::None): avoids colorblind/gamma/sRGB ALU work.
+    if g.flags.z == 0u {
+        return color;
+    }
     var rgb = color.rgb;
-    let cb = u32(g.post.y + 0.5);
+    let cb = (g.flags.z >> 2u) & 7u;
     if cb != 0u {
         rgb = cb_correction(rgb, cb);
     }
-    if abs(g.post.x - 1.0) > 0.0005 {
+    if (g.flags.z & 2u) != 0u {
         rgb = pow(max(rgb, vec3f(0.0)), vec3f(g.post.x));
     }
-    if g.flags.z != 0u {
+    if (g.flags.z & 1u) != 0u {
         let linear = select(rgb / 12.92, pow((rgb + 0.055) / 1.055, vec3f(2.4)),
                             rgb > vec3f(0.04045));
         return vec4f(linear, color.a);
