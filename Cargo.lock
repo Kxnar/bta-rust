@@ -326,6 +326,7 @@ dependencies = [
  "crossbeam-channel",
  "dirs",
  "glam",
+ "image",
  "parking_lot",
  "pollster",
  "rayon",

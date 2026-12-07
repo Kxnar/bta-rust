@@ -6,15 +6,23 @@
 
 use crate::{
     app::{self, FrameWindow, OpenedWorld, PlayOptions},
-    gui::{Action, DebugInfo, GuiContext, GuiState, InvTab, Screen, SystemInfo, UiInput},
+    effects::{self, ClientEffects, FrameOptions},
+    gui::{
+        Action, DebugInfo, GuiContext, GuiState, Screen, SystemInfo, UiInput,
+        achievements::{self, Achievements, Trigger},
+        menu::{self, MenuKind},
+        recipes::RecipeBook,
+        screens::{SignEdit, screen_for_action},
+    },
     launcher::{self, Launcher},
     streaming::{self, ChunkStreamer},
+    tiles::{self, ClientTiles, TileHost},
 };
 use anyhow::{Context, Result};
 use bta_assets::PreparedAssets;
-use bta_audio::AudioEngine;
-use bta_render::{BtaRenderer, FrameStats, RendererConfig, UiDrawList};
-use bta_world::{InputCommand, InputFrame, SimEvent, WorldType};
+use bta_audio::{AudioEngine, BlockSoundKind, Category, MusicAction, MusicContext, MusicDirector};
+use bta_render::{BtaRenderer, FrameStats, RenderExtraState, RendererConfig, UiDrawList};
+use bta_world::{BlockPos, Direction, InputCommand, InputFrame, SimEvent, WorldType};
 use glam::DVec3;
 use std::{
     collections::{HashMap, HashSet},
@@ -80,6 +88,14 @@ struct Session {
     hotbar: Option<u8>,
     last_space: Option<Instant>,
     in_flight: usize,
+    /// Particles, camera mode, vignette, hurt/fire/portal state, sound cues.
+    fx: ClientEffects,
+    /// Blast furnaces, trommels, dispensers and signs.
+    tiles: ClientTiles,
+    save_root: PathBuf,
+    /// Whether `/` commands beyond `/help` and `/seed` are allowed.
+    cheats: bool,
+    dimension: i32,
 }
 
 enum OpenRequest {
@@ -98,7 +114,13 @@ struct LiveApp {
     backdrop: Option<usize>,
     info: SystemInfo,
     audio: AudioEngine,
-    materials: HashMap<u16, String>,
+    /// `block_properties[id].step_sound` (`step.stone`...).
+    step_sounds: HashMap<u16, String>,
+    music: MusicDirector,
+    music_acc: f64,
+    /// Cheats flag chosen on Create World, applied to the next session.
+    pending_cheats: Option<bool>,
+    last_extra: Option<RenderExtraState>,
     start: Option<StartMode>,
     session: Option<Session>,
     pending_open: Option<(OpenRequest, bool)>,
@@ -131,13 +153,19 @@ impl LiveApp {
             .as_ref()
             .map_or(launcher.config.render_distance, |o| o.render_distance);
         let audio = app::audio_engine(&assets, false, launcher.config.master_volume);
-        let materials = assets
+        audio.set_category_volume(Category::Music, launcher.config.music_volume);
+        audio.set_category_volume(Category::Sound, launcher.config.sfx_volume);
+        let step_sounds = assets
             .registry
-            .blocks
+            .block_properties
             .iter()
-            .map(|b| (b.id, b.material.clone()))
+            .filter_map(|(&id, p)| Some((id, p.step_sound.clone().filter(|s| !s.is_empty())?)))
             .collect();
         let mut gui = GuiState::default();
+        gui.achievements = Achievements::load(achievements::default_path());
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as i64);
         if matches!(start, StartMode::Title) {
             gui.push(Screen::Title);
         }
@@ -151,7 +179,11 @@ impl LiveApp {
             backdrop: None,
             info: SystemInfo::default(),
             audio,
-            materials,
+            step_sounds,
+            music: MusicDirector::new(seed),
+            music_acc: 0.0,
+            pending_cheats: None,
+            last_extra: None,
             start: Some(start),
             session: None,
             pending_open: None,
@@ -265,7 +297,16 @@ impl LiveApp {
             ChunkStreamer::default_threads(),
         )?;
         let persistent = temp.is_none();
+        let fx = ClientEffects::new(&sim);
+        let tiles = ClientTiles::load(&save_root);
+        let cheats = self.pending_cheats.take().unwrap_or(true);
+        self.gui.menu = menu::MenuState::default();
         self.session = Some(Session {
+            fx,
+            tiles,
+            save_root: save_root.clone(),
+            cheats,
+            dimension: sim.dimension,
             prev_pos: sim.player.position,
             yaw: sim.player.yaw,
             pitch: sim.player.pitch,
@@ -323,6 +364,9 @@ impl LiveApp {
     fn save_session(&mut self) -> Result<()> {
         if let Some(s) = &mut self.session {
             s.sim.save_dirty_chunks().context("saving world")?;
+            if s.persistent {
+                s.tiles.save(&s.save_root).context("saving tile entities")?;
+            }
         }
         Ok(())
     }
@@ -366,10 +410,52 @@ impl LiveApp {
         self.grabbed = grab;
     }
 
+    /// Close the container screen: crafting grid and cursor go back to the inventory.
     fn close_inventory(&mut self) {
         if let Some(s) = &mut self.session {
             s.sim.screen = None;
+            menu::close(&mut self.gui.menu, &mut s.sim);
         }
+        self.gui.menu.kind = MenuKind::Player;
+    }
+
+    /// Open a container screen of `kind`.
+    fn open_menu(&mut self, kind: MenuKind) {
+        if self.gui.top() == Some(&Screen::Inventory) {
+            return;
+        }
+        self.gui.menu.kind = kind;
+        self.gui.push(Screen::Inventory);
+        if matches!(kind, MenuKind::Player | MenuKind::Creative)
+            && let Some(s) = &self.session
+        {
+            self.gui
+                .achievements
+                .trigger(&s.sim.registry, Trigger::OpenInventory);
+        }
+    }
+
+    fn sign_done(&mut self) {
+        if let (Some(edit), Some(s)) = (self.gui.sign.take(), &mut self.session) {
+            s.tiles.set_sign(edit.pos, edit.lines);
+        }
+    }
+
+    /// Whether a text field has keyboard focus (bindings are suspended).
+    fn typing(&self) -> bool {
+        match self.gui.top() {
+            Some(Screen::Chat | Screen::SignEdit | Screen::Create) => true,
+            Some(Screen::Controls) => self.gui.rebinding.is_some(),
+            Some(Screen::Inventory) => {
+                self.gui.menu.kind == MenuKind::Creative && self.gui.creative.focus
+            }
+            _ => false,
+        }
+    }
+
+    fn held(&self, action: &str) -> bool {
+        let key = self.launcher.config.key_for(action);
+        self.keys.iter().any(|k| format!("{k:?}") == key)
     }
 
     fn key(&mut self, code: KeyCode, pressed: bool, repeat: bool) {
@@ -385,26 +471,27 @@ impl LiveApp {
             KeyCode::Backspace => self.input.backspace = true,
             KeyCode::Enter | KeyCode::NumpadEnter => self.input.enter = true,
             KeyCode::Tab => self.input.tab = true,
+            KeyCode::ArrowUp => self.input.key_up = true,
+            KeyCode::ArrowDown => self.input.key_down = true,
             _ => {}
         }
         if repeat {
             return;
         }
+        let name = format!("{code:?}");
+        self.input.key = Some(name.clone());
         let in_game = self.gui.in_game() && self.session.is_some();
-        match code {
-            KeyCode::F3 => self.gui.show_f3 = !self.gui.show_f3,
-            KeyCode::F11 => {
-                self.fullscreen = !self.fullscreen;
-                if let Some(w) = &self.window {
-                    w.set_fullscreen(self.fullscreen.then_some(Fullscreen::Borderless(None)));
-                }
-            }
-            KeyCode::F2 => self.screenshot = true,
-            KeyCode::Escape => match self.gui.top().cloned() {
+        if code == KeyCode::Escape {
+            match self.gui.top().cloned() {
                 Some(Screen::Title) | Some(Screen::Loading(_)) | Some(Screen::Death) => {}
+                Some(Screen::Controls) if self.gui.rebinding.is_some() => {}
                 Some(Screen::Inventory) => {
                     self.gui.pop();
                     self.close_inventory();
+                }
+                Some(Screen::SignEdit) => {
+                    self.sign_done();
+                    self.gui.pop();
                 }
                 Some(_) => {
                     self.gui.pop();
@@ -414,20 +501,111 @@ impl LiveApp {
                 }
                 None if self.session.is_some() => self.gui.push(Screen::Pause),
                 None => {}
-            },
-            KeyCode::KeyE => {
+            }
+            return;
+        }
+        if self.typing() {
+            return;
+        }
+        if let Some(i) = match code {
+            KeyCode::Digit1 => Some(0),
+            KeyCode::Digit2 => Some(1),
+            KeyCode::Digit3 => Some(2),
+            KeyCode::Digit4 => Some(3),
+            KeyCode::Digit5 => Some(4),
+            KeyCode::Digit6 => Some(5),
+            KeyCode::Digit7 => Some(6),
+            KeyCode::Digit8 => Some(7),
+            KeyCode::Digit9 => Some(8),
+            _ => None,
+        } {
+            if in_game {
+                self.select_hotbar(i);
+            } else if self.gui.top() == Some(&Screen::Inventory) {
+                self.input.hotbar_key = Some(i);
+            }
+        }
+        let actions: Vec<&'static str> = crate::config::KEYBINDS
+            .iter()
+            .map(|(a, _, _)| *a)
+            .filter(|a| self.launcher.config.key_for(a) == name)
+            .collect();
+        for action in actions {
+            self.key_action(action, in_game);
+        }
+    }
+
+    fn key_action(&mut self, action: &str, in_game: bool) {
+        match action {
+            "debug" => self.gui.show_f3 = !self.gui.show_f3,
+            "fullscreen" => {
+                self.fullscreen = !self.fullscreen;
+                if let Some(w) = &self.window {
+                    w.set_fullscreen(self.fullscreen.then_some(Fullscreen::Borderless(None)));
+                }
+            }
+            "screenshot" => self.screenshot = true,
+            "hide_hud" if self.session.is_some() => self.gui.hud_hidden = !self.gui.hud_hidden,
+            "perspective" if in_game => {
+                if let Some(s) = &mut self.session {
+                    s.fx.camera = s.fx.camera.next();
+                }
+            }
+            "inventory" => {
                 if self.gui.top() == Some(&Screen::Inventory) {
                     self.gui.pop();
                     self.close_inventory();
                 } else if in_game {
-                    self.gui.tab = InvTab::Inventory;
-                    self.gui.push(Screen::Inventory);
+                    let creative = self.session.as_ref().is_some_and(|s| s.sim.player.creative);
+                    self.open_menu(if creative {
+                        MenuKind::Creative
+                    } else {
+                        MenuKind::Player
+                    });
                 }
             }
-            _ if !in_game => {}
-            KeyCode::KeyG => self.queue(InputCommand::ToggleGamemode),
-            KeyCode::KeyQ => self.queue(InputCommand::DropItem),
-            KeyCode::Space => {
+            "drop" => {
+                if in_game {
+                    self.queue(InputCommand::DropItem);
+                } else if self.gui.top() == Some(&Screen::Inventory) {
+                    self.input.drop_key = true;
+                }
+            }
+            "chat" | "command" | "guidebook" | "achievements" if in_game => {
+                if let Some(screen) = screen_for_action(action) {
+                    // The key's own character must not land in the chat line.
+                    self.input.text.clear();
+                    if action == "command" {
+                        self.gui.chat.input = "/".into();
+                    } else if action == "chat" {
+                        self.gui.chat.input.clear();
+                    }
+                    if screen == Screen::Guidebook
+                        && let Some(s) = &self.session
+                    {
+                        self.gui
+                            .achievements
+                            .trigger(&s.sim.registry, Trigger::OpenGuidebook);
+                    }
+                    self.gui.push(screen);
+                }
+            }
+            "guidebook" | "achievements"
+                if matches!(
+                    self.gui.top(),
+                    Some(Screen::Guidebook | Screen::Achievements)
+                ) =>
+            {
+                if screen_for_action(action).as_ref() == self.gui.top() {
+                    self.gui.pop();
+                }
+            }
+            "gamemode" if in_game => {
+                if self.session.as_ref().is_some_and(|s| s.cheats) {
+                    self.queue(InputCommand::ToggleGamemode);
+                }
+            }
+            "jump" if in_game => {
                 if let Some(s) = &mut self.session {
                     let now = Instant::now();
                     if s.sim.player.creative && s.last_space.is_some_and(|t| now - t < DOUBLE_TAP) {
@@ -438,19 +616,18 @@ impl LiveApp {
                     }
                 }
             }
-            KeyCode::Digit1
-            | KeyCode::Digit2
-            | KeyCode::Digit3
-            | KeyCode::Digit4
-            | KeyCode::Digit5
-            | KeyCode::Digit6
-            | KeyCode::Digit7
-            | KeyCode::Digit8
-            | KeyCode::Digit9 => {
-                let i = code as u32 - KeyCode::Digit1 as u32;
-                self.select_hotbar(i as u8);
-            }
             _ => {}
+        }
+    }
+
+    /// Creative middle click: pick the targeted block into the hotbar.
+    fn queue_pick_block(&mut self) {
+        if let Some(s) = &mut self.session
+            && s.sim.player.creative
+            && let Some(hit) = s.sim.target()
+        {
+            let id = s.sim.world.block(hit.pos);
+            s.commands.push(InputCommand::PickCreative(id));
         }
     }
 
@@ -469,17 +646,12 @@ impl LiveApp {
 
     fn tick(&mut self) -> Result<()> {
         let in_game = self.gui.in_game();
-        let k = |c| self.keys.contains(&c);
         let axis = |a: bool, b: bool| f32::from(u8::from(a)) - f32::from(u8::from(b));
         let (forward, strafe) = (
-            axis(k(KeyCode::KeyW), k(KeyCode::KeyS)),
-            axis(k(KeyCode::KeyA), k(KeyCode::KeyD)),
+            axis(self.held("forward"), self.held("back")),
+            axis(self.held("left"), self.held("right")),
         );
-        let (jump, sneak, sprint) = (
-            k(KeyCode::Space),
-            k(KeyCode::ShiftLeft),
-            k(KeyCode::ControlLeft),
-        );
+        let (jump, sneak, sprint) = (self.held("jump"), self.held("sneak"), self.held("sprint"));
         let (lmb, rmb) = (self.lmb, self.rmb);
         let Some(s) = &mut self.session else {
             return Ok(());
@@ -506,34 +678,67 @@ impl LiveApp {
                 s.use_timer = USE_REPEAT_TICKS;
             }
         }
+        // Client-side tile entities: machines open their screens, signs get placed.
+        let mut open_machine = None;
+        let mut edit_sign = None;
+        if input.use_pressed
+            && !s.sim.player.crouched
+            && let Some(hit) = s.sim.target()
+        {
+            if let Some(kind) = s.tiles.open_machine(&s.sim, hit.pos) {
+                open_machine = Some(MenuKind::Machine(hit.pos, kind));
+                input.use_pressed = false;
+            } else if let Some(pos) = place_sign(&mut s.sim, hit.pos, hit.face) {
+                edit_sign = Some(pos);
+                input.use_pressed = false;
+            }
+        }
         s.prev_pos = s.sim.player.position;
         let events = s.sim.step(input).context("simulation tick")?;
         s.hotbar = None;
+        s.fx.tick(&s.sim, &events);
+        s.tiles.tick(&mut s.sim);
         let eye = s.sim.player.eye();
         let listener = eye.as_vec3().to_array();
         let center =
             |p: bta_world::BlockPos| [p.x as f32 + 0.5, p.y as f32 + 0.5, p.z as f32 + 0.5];
-        for e in events {
-            match e {
-                SimEvent::BlockBroken { pos, id } => {
-                    if let Some(m) = self.materials.get(&id) {
-                        self.audio
-                            .play_block_sound(m, true, Some(center(pos)), listener);
-                    }
+        let reg = s.sim.registry.clone();
+        for e in &events {
+            let (pos, id, kind) = match *e {
+                SimEvent::BlockBroken { pos, id } => (pos, id, BlockSoundKind::Break),
+                SimEvent::BlockPlaced { pos, id } => (pos, id, BlockSoundKind::Place),
+                SimEvent::Footstep { pos, id } => (pos, id, BlockSoundKind::Step),
+                SimEvent::Pickup(stack) => {
+                    let r = s.fx.particles.rng();
+                    let pitch = ((r.next_float() - r.next_float()) * 0.7 + 1.0) * 2.0;
+                    self.audio.play_event("random.pop", 0.2, pitch);
+                    self.gui.achievements.trigger(&reg, Trigger::Pickup(stack));
+                    continue;
                 }
-                SimEvent::BlockPlaced { pos, id } => {
-                    if let Some(m) = self.materials.get(&id) {
-                        self.audio
-                            .play_block_sound(m, true, Some(center(pos)), listener);
-                    }
-                }
-                SimEvent::Footstep { pos, id } => {
-                    if let Some(m) = self.materials.get(&id) {
-                        self.audio
-                            .play_block_sound(m, false, Some(center(pos)), listener);
-                    }
-                }
-                SimEvent::Pickup(_) => self.audio.play_event("random.pop", 0.2, 1.4),
+            };
+            if let Some(step) = self.step_sounds.get(&id) {
+                self.audio
+                    .play_step_sound(step, kind, center(pos), listener);
+            }
+        }
+        // Mining progress taps (`PlayerController` every 4 ticks).
+        if let Some(m) = s.sim.mining
+            && s.sim.ticks % 4 == 0
+            && let Some(step) = self.step_sounds.get(&m.block)
+        {
+            self.audio
+                .play_step_sound(step, BlockSoundKind::Hit, center(m.pos), listener);
+        }
+        for cue in s.fx.take_cues() {
+            match cue.pos {
+                Some(p) => self.audio.play_positional(
+                    cue.key,
+                    p.as_vec3().to_array(),
+                    listener,
+                    cue.volume,
+                    cue.pitch,
+                ),
+                None => self.audio.play_event(cue.key, cue.volume, cue.pitch),
             }
         }
         // Doors, trapdoors, buttons, levers, chests... queued by this tick.
@@ -541,24 +746,50 @@ impl LiveApp {
             self.audio
                 .play_positional(key, center(pos), listener, 1.0, 1.0);
         }
+        if s.sim.dimension != s.dimension {
+            s.dimension = s.sim.dimension;
+            let dim = if effects::dimension_of(&s.sim) == bta_render::Dimension::Nether {
+                1
+            } else {
+                0
+            };
+            self.gui.achievements.trigger(&reg, Trigger::Dimension(dim));
+        }
         // Death opens the game-over screen; a respawn closes it again.
         let dead = s.sim.player.dead;
         if dead && self.gui.top() != Some(&Screen::Death) {
             if self.gui.top() == Some(&Screen::Inventory) {
                 self.gui.pop();
-                s.sim.screen = None;
+                self.close_inventory();
             }
             self.gui.push(Screen::Death);
+            return Ok(());
         } else if !dead && self.gui.top() == Some(&Screen::Death) {
             self.gui.pop();
         }
-        // Using a workbench/chest/furnace opens the inventory screen.
-        if s.sim.screen.is_some() && self.gui.in_game() {
-            self.gui.tab = match s.sim.screen {
-                Some(bta_world::sim::Screen::Workbench(_)) => InvTab::Crafting,
-                _ => InvTab::Inventory,
-            };
-            self.gui.push(Screen::Inventory);
+        // Using a workbench/chest/furnace opens its container screen.
+        let opened = s.sim.screen.map(|sc| match sc {
+            bta_world::sim::Screen::Workbench(p) => MenuKind::Workbench(p),
+            bta_world::sim::Screen::Chest(p) => MenuKind::Chest(p, double_chest(&s.sim, p)),
+            bta_world::sim::Screen::Furnace(p) => MenuKind::Furnace(p),
+            bta_world::sim::Screen::Inventory => MenuKind::Player,
+        });
+        if self.gui.in_game() {
+            if let Some(kind) = opened.or(open_machine) {
+                self.open_menu(kind);
+            } else if let Some(pos) = edit_sign {
+                let lines = self
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.tiles.sign(pos).cloned())
+                    .unwrap_or_default();
+                self.gui.sign = Some(SignEdit {
+                    pos,
+                    lines,
+                    line: 0,
+                });
+                self.gui.push(Screen::SignEdit);
+            }
         }
         Ok(())
     }
@@ -593,8 +824,10 @@ impl LiveApp {
                     seed,
                     world_type,
                     creative,
+                    cheats,
                 } => match self.launcher.create_world(&name, seed, world_type) {
                     Ok(w) => {
+                        self.pending_cheats = Some(cheats);
                         self.gui.stack = vec![Screen::Loading(format!("Creating {}...", w.name))];
                         self.pending_open =
                             Some((OpenRequest::Path(w.path, Some(creative)), false));
@@ -681,17 +914,35 @@ impl LiveApp {
                     if let Err(e) = self.launcher.save_config() {
                         self.gui.set_status(format!("saving options failed: {e:#}"));
                     }
+                    let c = &self.launcher.config;
+                    self.audio.set_master_volume(c.master_volume);
                     self.audio
-                        .set_master_volume(self.launcher.config.master_volume);
+                        .set_category_volume(Category::Music, c.music_volume);
+                    self.audio
+                        .set_category_volume(Category::Sound, c.sfx_volume);
                     self.render_distance = self.launcher.config.render_distance;
                     // Applied live: no renderer or surface rebuild.
                     self.apply_renderer_config();
                 }
-                Action::Craft(name) => self.queue(InputCommand::Craft(name)),
-                Action::PickCreative(id) => self.queue(InputCommand::PickCreative(id)),
-                Action::SwapSlots(a, b) => {
+                Action::Menu(op) => {
                     if let Some(s) = &mut self.session {
-                        s.sim.inventory.slots.swap(a, b);
+                        let book = RecipeBook::shared(&s.sim.registry);
+                        let events =
+                            menu::apply(&mut self.gui.menu, op, &mut s.sim, &mut s.tiles, &book);
+                        let reg = s.sim.registry.clone();
+                        for e in events {
+                            let t = match e {
+                                menu::MenuEvent::Crafted(st) => Trigger::Crafted(st),
+                                menu::MenuEvent::Smelted(st) => Trigger::Smelted(st),
+                            };
+                            self.gui.achievements.trigger(&reg, t);
+                        }
+                    }
+                }
+                Action::Chat(line) => self.chat(&line),
+                Action::SignDone(pos, lines) => {
+                    if let Some(s) = &mut self.session {
+                        s.tiles.set_sign(pos, lines);
                     }
                 }
                 Action::CloseScreen => {
@@ -705,6 +956,59 @@ impl LiveApp {
         Ok(())
     }
 
+    /// Run a chat line: plain text is echoed, `/` commands go through `commands`.
+    fn chat(&mut self, line: &str) {
+        let Some(s) = &mut self.session else { return };
+        let name = self.launcher.config.profile_name.clone();
+        let cmd = line
+            .strip_prefix('/')
+            .and_then(|c| c.split_whitespace().next())
+            .map(str::to_ascii_lowercase);
+        if let Some(c) = &cmd
+            && !s.cheats
+            && !matches!(c.as_str(), "help" | "?" | "seed")
+        {
+            self.gui.chat_line("§cCheats are not enabled in this world");
+            return;
+        }
+        let out = crate::commands::execute(line, &name, &mut s.sim);
+        s.commands.extend(out.commands);
+        for l in out.lines {
+            self.gui.chat_line(l);
+        }
+    }
+
+    /// 20 Hz music scheduling for the menus and the current dimension/depth.
+    fn update_music(&mut self, dt: f64) {
+        self.music_acc += dt;
+        while self.music_acc >= TICK {
+            self.music_acc -= TICK;
+            let ctx = match &self.session {
+                None => MusicContext::Menu,
+                Some(s) => {
+                    let eye = s.sim.player.eye();
+                    let surface = s
+                        .sim
+                        .world
+                        .height(eye.x.floor() as i32, eye.z.floor() as i32)
+                        .unwrap_or(i32::MIN);
+                    if effects::dimension_of(&s.sim) == bta_render::Dimension::Nether {
+                        MusicContext::Nether
+                    } else if f64::from(surface) > eye.y + 8.0 && eye.y < 60.0 {
+                        MusicContext::Underground
+                    } else {
+                        MusicContext::Overworld
+                    }
+                }
+            };
+            match self.music.tick(ctx, self.audio.is_music_playing()) {
+                Some(MusicAction::Play(track)) => self.audio.play_music(track),
+                Some(MusicAction::Stop) => self.audio.stop_music(),
+                None => {}
+            }
+        }
+    }
+
     fn take_screenshot(&mut self, input: &bta_render::RenderFrameInput) -> Result<PathBuf> {
         let mut config = self.renderer_config();
         let (Some(r), Some(s)) = (&self.renderer, &mut self.session) else {
@@ -716,12 +1020,15 @@ impl LiveApp {
         let mut off = BtaRenderer::new_headless(self.assets.clone(), config)?;
         off.set_season(s.sim.seasons);
         off.flush_all_meshes(&mut s.sim.world, input.camera_pos)?;
-        let details = app::frame_details(
+        let extra = self.last_extra.clone().unwrap_or_default();
+        let details = app::frame_details_for(
             &s.sim,
             self.render_distance,
             input.partial_tick,
-            self.gui.shows_hand(),
+            input.held_layer.is_some() && self.gui.shows_hand(),
+            &extra,
         );
+        off.set_extra_state(extra);
         off.render_frame_with_details(input, &details, &self.ui)?;
         let millis = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -762,6 +1069,7 @@ impl LiveApp {
         if self.session.is_none() && self.gui.stack.is_empty() {
             self.gui.push(Screen::Title);
         }
+        self.update_music(dt);
         let want_grab = self.focused && self.gui.in_game() && self.session.is_some();
         self.set_grab(want_grab);
         if !want_grab {
@@ -805,6 +1113,13 @@ impl LiveApp {
         let (w, h) = renderer.gpu.dimensions();
         let fov = self.launcher.config.fov;
         let mut input = bta_render::RenderFrameInput::default();
+        let mut extra = None;
+        let hud_visible = !self.gui.hud_hidden
+            && !matches!(
+                self.gui.top(),
+                Some(Screen::Title | Screen::Loading(_) | Screen::Worlds | Screen::Create)
+            );
+        let mut show_hand = self.gui.shows_hand() && !self.gui.hud_hidden;
         if let Some(s) = &mut self.session {
             let p = s.sim.player.position;
             let interp = if p.distance(s.prev_pos) > 8.0 {
@@ -820,14 +1135,31 @@ impl LiveApp {
                 yaw: s.yaw,
                 pitch: s.pitch,
             };
+            let view = crate::camera::camera_view(&s.sim.world, view, s.fx.camera);
+            show_hand &= !s.fx.camera.is_third_person();
             input = app::frame_input(
                 &s.sim,
                 view,
                 fov,
                 alpha as f32,
                 |id| renderer.item_icon_layer(id),
-                self.gui.shows_hand(),
+                show_hand,
             );
+            input.gamma = self.launcher.config.brightness;
+            if hud_visible {
+                s.fx.step_vignette(effects::player_brightness(&s.sim, alpha as f32));
+            }
+            let mut e = s.fx.render_state(
+                &s.sim,
+                alpha as f32,
+                FrameOptions {
+                    hud_visible,
+                    vignette: self.launcher.config.vignette,
+                    tick_animations: true,
+                },
+            );
+            e.tile_entities = s.tiles.render(&s.sim);
+            extra = Some(e);
         }
         let debug = {
             let f = self.frames.summary();
@@ -859,6 +1191,12 @@ impl LiveApp {
         let icon = |id| renderer.item_icon_layer(id);
         let measure = |t: &str| renderer.measure_text(t, 1.0);
         let mut config = self.launcher.config.clone();
+        let shift =
+            self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
+        let ctrl =
+            self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight);
+        self.input.shift = shift;
+        self.input.ctrl = ctrl;
         let mut ctx = GuiContext {
             config: &mut config,
             sim: self.session.as_ref().map(|s| &s.sim),
@@ -868,6 +1206,7 @@ impl LiveApp {
             info: &self.info,
             debug: Some(&debug),
             preparing: self.preparing.is_some(),
+            tiles: self.session.as_ref().map(|s| &s.tiles as &dyn TileHost),
         };
         let actions = self
             .gui
@@ -880,18 +1219,19 @@ impl LiveApp {
             }
             self.backdrop = Some(i);
         }
-        let details = match &self.session {
-            Some(s) => app::frame_details(
-                &s.sim,
-                self.render_distance,
-                alpha as f32,
-                self.gui.shows_hand(),
-            ),
-            None => bta_render::FrameDetails {
+        let details = match (&self.session, &extra) {
+            (Some(s), Some(e)) => {
+                app::frame_details_for(&s.sim, self.render_distance, alpha as f32, show_hand, e)
+            }
+            _ => bta_render::FrameDetails {
                 show_hand: false,
                 ..Default::default()
             },
         };
+        if let Some(e) = extra {
+            self.last_extra = Some(e.clone());
+            renderer.set_extra_state(e);
+        }
         match renderer.render_frame_with_details(&input, &details, &self.ui) {
             Ok(stats) => {
                 self.frame_errors = 0;
@@ -908,8 +1248,17 @@ impl LiveApp {
             }
         }
         self.input.end_frame();
+        if self.gui.take_button_click() {
+            self.audio.play_event("random.click", 1.0, 1.0);
+        }
         if std::mem::take(&mut self.screenshot) {
             match self.take_screenshot(&input) {
+                Ok(p) if self.session.is_some() => {
+                    let name = p
+                        .file_name()
+                        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+                    self.gui.chat_line(format!("Saved screenshot as {name}"));
+                }
                 Ok(p) => self
                     .gui
                     .set_status(format!("Saved screenshot {}", p.display())),
@@ -918,6 +1267,84 @@ impl LiveApp {
         }
         self.apply(actions, el)
     }
+}
+
+/// The other half of a double chest next to `p` (west/north halves come first in BTA,
+/// but slot order only needs to be stable).
+fn double_chest(sim: &bta_world::Sim, p: BlockPos) -> Option<BlockPos> {
+    let id = sim.world.block(p);
+    [(-1, 0), (1, 0), (0, -1), (0, 1)]
+        .into_iter()
+        .map(|(dx, dz)| BlockPos {
+            x: p.x + dx,
+            y: p.y,
+            z: p.z + dz,
+        })
+        .find(|q| sim.world.block(*q) == id)
+}
+
+/// Place a held sign on the clicked face (posts on top faces, rotated to face the
+/// player; wall signs on sides). Returns the new sign position.
+fn place_sign(sim: &mut bta_world::Sim, hit: BlockPos, face: Direction) -> Option<BlockPos> {
+    let held = sim.inventory.held()?;
+    let ns = sim
+        .registry
+        .items
+        .iter()
+        .find(|i| i.id == held.id)
+        .map(|i| i.namespace_id.as_str())?;
+    let painted = match ns {
+        "minecraft:item/sign" => false,
+        "minecraft:item/sign_painted" => true,
+        _ => return None,
+    };
+    let (block, meta) = match face {
+        Direction::Down => return None,
+        Direction::Up => {
+            let r = (((sim.player.yaw + 180.0) * 16.0 / 360.0) + 0.5).floor() as i32 & 15;
+            (
+                if painted {
+                    tiles::SIGN_POST_PAINTED
+                } else {
+                    tiles::SIGN_POST
+                },
+                r as u8,
+            )
+        }
+        d => {
+            let m = match d {
+                Direction::North => 2,
+                Direction::South => 3,
+                Direction::West => 4,
+                _ => 5,
+            };
+            (
+                if painted {
+                    tiles::SIGN_WALL_PAINTED
+                } else {
+                    tiles::SIGN_WALL
+                },
+                m,
+            )
+        }
+    };
+    let pos = hit.offset(face);
+    let here = sim.world.block(pos);
+    if here != 0 && !sim.world.blocks.is_liquid(here) {
+        return None;
+    }
+    let paint = if painted {
+        (held.meta.max(0) as u8) << 4
+    } else {
+        0
+    };
+    if !sim.world.set_block(pos, block, meta | paint) {
+        return None;
+    }
+    if !sim.player.creative {
+        sim.inventory.take_one();
+    }
+    Some(pos)
 }
 
 impl ApplicationHandler for LiveApp {
@@ -991,8 +1418,15 @@ impl ApplicationHandler for LiveApp {
                         self.input.released |= !pressed;
                         self.lmb = pressed && in_game;
                     }
+                    MouseButton::Middle => {
+                        self.input.middle_pressed |= pressed;
+                        if pressed && in_game {
+                            self.queue_pick_block();
+                        }
+                    }
                     MouseButton::Right => {
                         self.input.right_pressed |= pressed;
+                        self.input.right_down = pressed;
                         self.rmb = pressed && in_game;
                         if pressed
                             && in_game

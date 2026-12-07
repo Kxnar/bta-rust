@@ -266,6 +266,22 @@ pub fn frame_details(
     }
 }
 
+/// [`frame_details`] for a frame that also hands the renderer `extra`: the sky colour
+/// is pre-compensated so rain desaturates it once (see [`crate::effects::compensate_sky`]).
+pub fn frame_details_for<'a>(
+    sim: &'a Sim,
+    render_distance: u32,
+    partial_tick: f32,
+    show_hand: bool,
+    extra: &bta_render::RenderExtraState,
+) -> FrameDetails<'a> {
+    let mut d = frame_details(sim, render_distance, partial_tick, show_hand);
+    if let Some(a) = &mut d.atmosphere {
+        a.sky_color = crate::effects::compensate_sky(a.sky_color, extra.weather.precipitation);
+    }
+    d
+}
+
 /// Unit look vector for yaw/pitch in degrees (BTA convention: yaw 0 faces +Z).
 pub fn look_vector(yaw: f32, pitch: f32) -> Vec3 {
     let (sy, cy) = yaw.to_radians().sin_cos();

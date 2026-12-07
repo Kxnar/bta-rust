@@ -8,6 +8,7 @@ use anyhow::{Context, Result, bail, ensure};
 use bta_core::level::{DimensionData, LevelData};
 use bta_world::{World, WorldType};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::{
     fs,
     path::{Path, PathBuf},
@@ -52,6 +53,62 @@ pub struct GameConfig {
     pub profile_name: String,
     /// Native world directory name last launched from the launcher.
     pub last_world: Option<String>,
+    /// Music category volume (multiplied by `master_volume`).
+    pub music_volume: f32,
+    /// Sound-effect category volume (multiplied by `master_volume`).
+    pub sfx_volume: f32,
+    /// BTA `gamma` option: 0 Moody .. 1 Bright.
+    pub brightness: f32,
+    /// Draw the BTA HUD vignette.
+    pub vignette: bool,
+    /// Action name -> winit `KeyCode` debug name (see [`KEYBINDS`]).
+    pub keybinds: BTreeMap<String, String>,
+}
+
+/// Remappable controls: `(action, label, default winit KeyCode name)`.
+pub const KEYBINDS: &[(&str, &str, &str)] = &[
+    ("forward", "Forward", "KeyW"),
+    ("left", "Left", "KeyA"),
+    ("back", "Back", "KeyS"),
+    ("right", "Right", "KeyD"),
+    ("jump", "Jump", "Space"),
+    ("sneak", "Sneak", "ShiftLeft"),
+    ("sprint", "Sprint", "ControlLeft"),
+    ("inventory", "Inventory", "KeyE"),
+    ("drop", "Drop Item", "KeyQ"),
+    ("chat", "Chat", "KeyT"),
+    ("command", "Command", "Slash"),
+    ("guidebook", "Guidebook", "KeyG"),
+    ("achievements", "Achievements", "KeyL"),
+    ("gamemode", "Game Mode", "KeyM"),
+    ("perspective", "Perspective", "F5"),
+    ("hide_hud", "Hide HUD", "F1"),
+    ("screenshot", "Screenshot", "F2"),
+    ("debug", "Debug Info", "F3"),
+    ("fullscreen", "Fullscreen", "F11"),
+];
+
+/// Display name of a winit `KeyCode` debug name (`KeyW` -> `W`, `ShiftLeft` -> `LSHIFT`).
+pub fn key_display(code: &str) -> String {
+    if let Some(k) = code.strip_prefix("Key") {
+        return k.to_string();
+    }
+    if let Some(d) = code.strip_prefix("Digit") {
+        return d.to_string();
+    }
+    match code {
+        "ShiftLeft" => "LSHIFT".into(),
+        "ShiftRight" => "RSHIFT".into(),
+        "ControlLeft" => "LCONTROL".into(),
+        "ControlRight" => "RCONTROL".into(),
+        "AltLeft" => "LMENU".into(),
+        "AltRight" => "RMENU".into(),
+        "Slash" => "/".into(),
+        "Space" => "SPACE".into(),
+        "Enter" => "RETURN".into(),
+        "Backquote" => "GRAVE".into(),
+        other => other.to_ascii_uppercase(),
+    }
 }
 
 impl Default for GameConfig {
@@ -70,11 +127,25 @@ impl Default for GameConfig {
             selected_bta_source: None,
             profile_name: "Player".into(),
             last_world: None,
+            music_volume: 1.0,
+            sfx_volume: 1.0,
+            brightness: 0.0,
+            vignette: true,
+            keybinds: default_keybinds(),
         }
     }
 }
 
-pub const RENDER_DISTANCE_RANGE: std::ops::RangeInclusive<u32> = 4..=32;
+pub const RENDER_DISTANCE_RANGE: std::ops::RangeInclusive<u32> = 2..=32;
+/// The Options screen slider (BTA's 2..24 chunks; the CLI accepts up to 32).
+pub const OPTIONS_RENDER_DISTANCE: std::ops::RangeInclusive<u32> = 2..=24;
+
+pub fn default_keybinds() -> BTreeMap<String, String> {
+    KEYBINDS
+        .iter()
+        .map(|(a, _, k)| (a.to_string(), k.to_string()))
+        .collect()
+}
 
 impl GameConfig {
     pub fn default_path() -> PathBuf {
@@ -97,7 +168,46 @@ impl GameConfig {
         }
         self.master_volume = self.master_volume.clamp(0.0, 1.0);
         self.mouse_sensitivity = self.mouse_sensitivity.clamp(0.0, 10.0);
+        for v in [
+            &mut self.music_volume,
+            &mut self.sfx_volume,
+            &mut self.brightness,
+        ] {
+            *v = if v.is_finite() {
+                v.clamp(0.0, 1.0)
+            } else {
+                1.0
+            };
+        }
+        self.keybinds
+            .retain(|a, _| KEYBINDS.iter().any(|(k, _, _)| k == a));
+        for (a, _, k) in KEYBINDS {
+            self.keybinds
+                .entry(a.to_string())
+                .or_insert_with(|| k.to_string());
+        }
         self
+    }
+
+    /// Key (winit `KeyCode` debug name) bound to `action`.
+    pub fn key_for(&self, action: &str) -> &str {
+        self.keybinds.get(action).map_or_else(
+            || {
+                KEYBINDS
+                    .iter()
+                    .find(|(a, _, _)| *a == action)
+                    .map_or("", |(_, _, k)| k)
+            },
+            String::as_str,
+        )
+    }
+
+    /// Actions bound to `key` (several actions may share a key).
+    pub fn actions_for<'a>(&'a self, key: &'a str) -> impl Iterator<Item = &'a str> + 'a {
+        KEYBINDS
+            .iter()
+            .map(|(a, _, _)| *a)
+            .filter(move |a| self.key_for(a) == key)
     }
 
     /// Load from `path`; a missing file yields defaults.

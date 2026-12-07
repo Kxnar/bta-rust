@@ -326,7 +326,7 @@ fn play(a: PlayArgs) -> Result<ExitCode> {
         if let Some(assets) = assets {
             // Real offscreen Vulkan frames; an existing save is copied, never modified.
             let world = app::open_world_isolated(&opts, Some(&assets))?;
-            app::run(&opts, Arc::new(assets), world)?;
+            app::run(&opts, crate::gui::sheets::shared(assets), world)?;
             return Ok(ExitCode::SUCCESS);
         }
         ensure!(
@@ -362,11 +362,11 @@ fn play(a: PlayArgs) -> Result<ExitCode> {
     let assets = gui_assets()?;
     if a.world.is_none() && a.seed.is_none() && a.world_type.is_none() && a.camera.is_none() {
         // No world requested: open the standalone launcher / title screen.
-        live::run_live(live::StartMode::Title, Arc::new(assets))?;
+        live::run_live(live::StartMode::Title, crate::gui::sheets::shared(assets))?;
         return Ok(ExitCode::SUCCESS);
     }
     let world = app::open_world(&opts, Some(&assets))?;
-    app::run(&opts, Arc::new(assets), world)?;
+    app::run(&opts, crate::gui::sheets::shared(assets), world)?;
     Ok(ExitCode::SUCCESS)
 }
 
