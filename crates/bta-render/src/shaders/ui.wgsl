@@ -34,7 +34,25 @@ fn ui_vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4f, @location(1) 
         let ratio=(rect.z/rect.w)/(dims.x/dims.y);
         tex_uv=0.5+(tex_uv-0.5)*min(vec2f(ratio,1./ratio),vec2f(1.));
     }
-    let pixel = (rect.xy + rect.zw * p) / g.screen.xy;
+    var pixel = (rect.xy + rect.zw * p) / g.screen.xy;
+    switch kind {
+        case 14u: {
+            let off = vec2f(0.5 * (corner.x * rect.z - corner.y * rect.w),
+                            0.25 * (corner.x * rect.z + corner.y * rect.w));
+            pixel = (rect.xy + off) / g.screen.xy;
+        }
+        case 15u: {
+            let off = vec2f(0.5 * corner.x * rect.z,
+                            0.25 * corner.x * rect.z + 0.5 * corner.y * rect.w);
+            pixel = (rect.xy + off) / g.screen.xy;
+        }
+        case 16u: {
+            let off = vec2f(0.5 * corner.x * rect.z,
+                            -0.25 * corner.x * rect.z + 0.5 * corner.y * rect.w);
+            pixel = (rect.xy + off) / g.screen.xy;
+        }
+        default: {}
+    }
     let clip = vec4f(pixel * vec2f(2., -2.) + vec2f(-1., 1.), 1., 1.);
     if kind==11u {tex_uv=corner*repeat;}
     return UiVertex(clip, tex_uv, color, uv, kind, layer);
@@ -52,6 +70,12 @@ fn ui_vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4f, @location(1) 
             let tex=textureSampleLevel(atlas,samp,i.uv,i32(i.layer),0.);
             let mask=textureSampleLevel(cmasks,samp,i.uv,i32(i.layer),0.).r;
             let shade=array(1.,0.8,0.6)[i.kind-7u];
+            color=vec4f(tex.rgb*mix(vec3f(1.),color.rgb,mask)*shade,color.a*tex.a);
+        }
+        case 14u,15u,16u: {
+            let tex=textureSampleLevel(atlas,samp,i.uv,i32(i.layer),0.);
+            let mask=textureSampleLevel(cmasks,samp,i.uv,i32(i.layer),0.).r;
+            let shade=array(1.,0.8,0.6)[i.kind-14u];
             color=vec4f(tex.rgb*mix(vec3f(1.),color.rgb,mask)*shade,color.a*tex.a);
         }
         case 3u: { color *= textureSampleLevel(atlas, samp, i.uv, i32(i.layer), 0.); }

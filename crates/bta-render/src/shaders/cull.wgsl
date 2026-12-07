@@ -13,11 +13,12 @@ fn cull(@builtin(global_invocation_id) id: vec3u) {
     let section = id.x;
     if section >= g.flags.x { return; }
 
+    let ortho = g.post.z > 0.5;
     let origin = sections[section].origin.xyz;
     let center = origin + 8.;
     let eye = g.camera_distance.xyz - origin;
     let delta = max(abs(eye - 8.) - 8., vec3f(0.));
-    var visible = dot(delta, delta) <= g.camera_distance.w * g.camera_distance.w;
+    var visible = ortho || dot(delta, delta) <= g.camera_distance.w * g.camera_distance.w;
 
     // WebGPU clips against 0 <= z <= w. Infinite reversed Z makes the
     // far plane degenerate, so use unnormalized planes for the AABB test.
@@ -28,8 +29,8 @@ fn cull(@builtin(global_invocation_id) id: vec3u) {
         let radius = dot(abs(p.xyz), vec3f(8.));
         visible = visible && dot(p, vec4f(center, 1.)) + radius >= 0.;
     }
-    let faces = array(eye.y <= 16., eye.y >= 0., eye.z <= 16., eye.z >= 0.,
-                      eye.x <= 16., eye.x >= 0., true);
+    let faces = array(ortho || eye.y <= 16., ortho || eye.y >= 0., ortho || eye.z <= 16.,
+                      ortho || eye.z >= 0., ortho || eye.x <= 16., ortho || eye.x >= 0., true);
 
     for (var bucket = 0u; bucket < 7u; bucket++) {
         let quads = sections[section].counts[bucket];

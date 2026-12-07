@@ -19,8 +19,9 @@ pub mod ui;
 mod weather_gpu;
 pub use entities_gpu::Spider;
 pub use extra::{
-    ArmorMaterial, Dimension, ExtraEntity, LightningBolt, Particle, ParticleKind, PlayerModel,
-    RenderExtraState, ScreenEffects, TileEntityKind, TileEntityRender, WeatherState,
+    ArmorMaterial, ColorblindMode, Dimension, ExtraEntity, LightningBolt, OrthoCamera, Particle,
+    ParticleKind, PlayerModel, RenderExtraState, ScreenEffects, TileEntityKind, TileEntityRender,
+    WeatherState,
 };
 pub use gpu::{GpuContext, RenderTarget};
 pub use mesh::{CustomVertex, PackedQuad};

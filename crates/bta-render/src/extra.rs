@@ -243,6 +243,19 @@ pub enum ExtraEntity {
         width: u8,
         height: u8,
     },
+    /// Fishing rod bobber + dark line back to `owner_eye`.
+    FishingBobber {
+        owner_eye: DVec3,
+    },
+    /// Ambient butterfly with flapping colored wings.
+    Butterfly {
+        color: [f32; 3],
+        wing_phase: f32,
+    },
+    /// 3D hand-cannon cannonball (normal dark iron or bouncy purple).
+    Cannonball {
+        bouncy: bool,
+    },
     Player(Box<PlayerModel>),
 }
 
@@ -262,6 +275,43 @@ pub enum TileEntityKind {
         facing: u8,
         double: bool,
     },
+    /// BTA 8.0.1 custom 24×16 flag (`TileEntityFlag`).
+    Flag {
+        facing: u8,
+        /// 24×16 palette indices (0 = transparent/white, 1..=3 = color slots).
+        pixels: Vec<u8>,
+        palette: [[u8; 3]; 3],
+    },
+}
+
+/// Java `shaders/post/base.fsh` colorblind assist modes.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ColorblindMode {
+    #[default]
+    None = 0,
+    Protanopia = 1,
+    Deuteranopia = 2,
+    Tritanopia = 3,
+    Grayscale = 4,
+}
+
+/// Orthographic projection parameters for BTA `ScreenPhotoMode`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OrthoCamera {
+    /// Half-height of the orthographic frustum in world blocks (`2^iZoom` scaled).
+    pub half_height: f32,
+    /// `ScreenPhotoMode.getFog`: `2^(16*slider - 8)` multiplier on fog distance.
+    pub fog_multiplier: f32,
+}
+
+impl Default for OrthoCamera {
+    fn default() -> Self {
+        Self {
+            half_height: 16.0,
+            fog_multiplier: 1.0,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -271,7 +321,7 @@ pub struct TileEntityRender {
 }
 
 /// Everything beyond [`crate::FrameDetails`]. Defaults render nothing extra.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct RenderExtraState {
     pub dimension: Dimension,
     /// Block being mined and `curBlockDamageMP` progress 0..=1.
@@ -294,4 +344,51 @@ pub struct RenderExtraState {
     /// `Weather.lightSubtracted` (rain 3, snow 1, storm 5). `None` derives it from
     /// the season clock alone (clear weather).
     pub sky_darkness: Option<u8>,
+    /// Java `GameSettings.BRIGHTNESS` (`0.0` = Moody, `0.5` = Default, `1.0` = Bright).
+    /// When `Some`, `LightmapHelper` uses `k = brightness - 0.5`; when `None`, falls back
+    /// to `RenderFrameInput::gamma` directly.
+    pub brightness_setting: Option<f32>,
+    /// Java `GameSettings.GAMMA` (`0.0..=1.0`, default `0.5` -> exponent `1.0`).
+    /// Post-pass computes `pow(rgb, 1.5 - display_gamma)`.
+    pub display_gamma: f32,
+    /// Java `GameSettings.COLORBLINDNESS_FIX` (`shaders/post/base.fsh`).
+    pub colorblind: ColorblindMode,
+    /// Optional multiplier on the fixed 70° hand FOV (e.g. zoom key).
+    pub hand_fov_scale: f32,
+    /// Easy Bridge target block highlight box (`GameSettings.EASY_BRIDGE_OUTLINE`).
+    pub easy_bridge_outline: Option<BlockPos>,
+    /// Active orthographic camera for `ScreenPhotoMode`.
+    pub photo_ortho: Option<OrthoCamera>,
+    /// Moon phase `0..8` (`Sim::moon_phase`).
+    pub moon_phase: u8,
+    /// Rainbow opacity `0..=1` when a rainbow is visible after rain.
+    pub rainbow_alpha: f32,
+}
+
+impl Default for RenderExtraState {
+    fn default() -> Self {
+        Self {
+            dimension: Dimension::Overworld,
+            breaking: None,
+            weather: WeatherState::default(),
+            lightning: Vec::new(),
+            particles: Vec::new(),
+            screen: ScreenEffects::default(),
+            entities: Vec::new(),
+            tile_entities: Vec::new(),
+            third_person_player: None,
+            preview_player: None,
+            animation_tick: None,
+            entity_shadows: false,
+            sky_darkness: None,
+            brightness_setting: None,
+            display_gamma: 0.5,
+            colorblind: ColorblindMode::None,
+            hand_fov_scale: 1.0,
+            easy_bridge_outline: None,
+            photo_ortho: None,
+            moon_phase: 0,
+            rainbow_alpha: 0.0,
+        }
+    }
 }

@@ -224,6 +224,233 @@ impl UiDrawList {
             self.quad([x, y, size, size], FULL, tint, kind, u32::from(layer));
         }
     }
+    /// Draw an arbitrary `[x0..x1, y0..y1, z0..z1]` cuboid inside a slot rect `[x, y, size, size]`
+    /// using the exact same isometric projection as `iso_block_icon`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn iso_cuboid(
+        &mut self,
+        from: [f32; 3],
+        to: [f32; 3],
+        top: Option<(u16, [f32; 4], [u8; 4])>,
+        left: Option<(u16, [f32; 4], [u8; 4])>,
+        right: Option<(u16, [f32; 4], [u8; 4])>,
+        x: f32,
+        y: f32,
+        size: f32,
+    ) {
+        let [x0, y0, z0] = from;
+        let [x1, y1, z1] = to;
+        let dx = (x1 - x0).max(0.0);
+        let dy = (y1 - y0).max(0.0);
+        let dz = (z1 - z0).max(0.0);
+        let pt = |bx: f32, by: f32, bz: f32| {
+            [
+                x + size * (0.5 + 0.5 * (bx - bz)),
+                y + size * (0.5 - 0.5 * by + 0.25 * (bx + bz)),
+            ]
+        };
+        if let Some((layer, uv, tint)) = top
+            && dx > 0.0
+            && dz > 0.0
+        {
+            let o = pt(x0, y1, z0);
+            self.quad(
+                [o[0], o[1], size * dx, size * dz],
+                uv,
+                tint,
+                14,
+                u32::from(layer),
+            );
+        }
+        if let Some((layer, uv, tint)) = left
+            && dx > 0.0
+            && dy > 0.0
+        {
+            let o = pt(x0, y1, z1);
+            self.quad(
+                [o[0], o[1], size * dx, size * dy],
+                uv,
+                tint,
+                15,
+                u32::from(layer),
+            );
+        }
+        if let Some((layer, uv, tint)) = right
+            && dz > 0.0
+            && dy > 0.0
+        {
+            let o = pt(x1, y1, z1);
+            self.quad(
+                [o[0], o[1], size * dz, size * dy],
+                uv,
+                tint,
+                16,
+                u32::from(layer),
+            );
+        }
+    }
+    /// Draw a 3D isometric inventory icon for `(block_id, meta)` using its real Dragonfly
+    /// `BakedModel` cuboids (slabs, stairs, snow/ash layers, fences, trapdoors, farmland,
+    /// chests, beds, etc.). Returns `false` if the block renders as a flat 2D sprite instead.
+    #[allow(clippy::too_many_arguments)]
+    pub fn iso_block_model(
+        &mut self,
+        assets: &bta_assets::PreparedAssets,
+        block_id: u16,
+        meta: u8,
+        top_tint: [u8; 4],
+        side_tint: [u8; 4],
+        x: f32,
+        y: f32,
+        size: f32,
+    ) -> bool {
+        use bta_assets::models::{Archetype, NO_MODEL};
+        let vis = assets.visuals.get(usize::from(block_id), meta);
+        match vis.archetype {
+            Archetype::Empty
+            | Archetype::Cross
+            | Archetype::Torch
+            | Archetype::Door
+            | Archetype::Rail
+            | Archetype::Fire
+            | Archetype::Wire => return false,
+            _ => {}
+        }
+        if vis.model != NO_MODEL
+            && let Some(model) = assets.visuals.models.get(vis.model as usize)
+            && !model.elements.is_empty()
+        {
+            let mut order: Vec<usize> = (0..model.elements.len()).collect();
+            order.sort_by(|&a, &b| {
+                let ea = &model.elements[a];
+                let eb = &model.elements[b];
+                let da =
+                    (ea.from[0] + ea.to[0]) + (ea.from[1] + ea.to[1]) + (ea.from[2] + ea.to[2]);
+                let db =
+                    (eb.from[0] + eb.to[0]) + (eb.from[1] + eb.to[1]) + (eb.from[2] + eb.to[2]);
+                da.total_cmp(&db)
+            });
+            for idx in order {
+                let e = &model.elements[idx];
+                let from = e.from.map(|v| (v / 16.0).clamp(0.0, 1.0));
+                let to = e.to.map(|v| (v / 16.0).clamp(0.0, 1.0));
+                let face = |fi: usize, tint: [u8; 4]| {
+                    e.faces[fi].map(|f| {
+                        let uv = f.uv.map(|v| v / 16.0);
+                        let t = if f.tint_index >= 0 { tint } else { [255; 4] };
+                        (f.layer, uv, t)
+                    })
+                };
+                self.iso_cuboid(
+                    from,
+                    to,
+                    face(1, top_tint),
+                    face(3, side_tint),
+                    face(5, side_tint),
+                    x,
+                    y,
+                    size,
+                );
+            }
+            return true;
+        }
+        let s = vis.side_layers;
+        let top_l = s[1];
+        let left_l = s[3];
+        let right_l = s[5];
+        match vis.archetype {
+            Archetype::Slab => {
+                self.iso_cuboid(
+                    [0.0, 0.0, 0.0],
+                    [1.0, 0.5, 1.0],
+                    Some((top_l, FULL, top_tint)),
+                    Some((left_l, [0.0, 0.5, 1.0, 1.0], side_tint)),
+                    Some((right_l, [0.0, 0.5, 1.0, 1.0], side_tint)),
+                    x,
+                    y,
+                    size,
+                );
+            }
+            Archetype::Stairs => {
+                // Back-to-front: bottom slab first, then back-top step.
+                self.iso_cuboid(
+                    [0.0, 0.0, 0.0],
+                    [1.0, 0.5, 1.0],
+                    Some((top_l, FULL, top_tint)),
+                    Some((left_l, [0.0, 0.5, 1.0, 1.0], side_tint)),
+                    Some((right_l, [0.0, 0.5, 1.0, 1.0], side_tint)),
+                    x,
+                    y,
+                    size,
+                );
+                self.iso_cuboid(
+                    [0.0, 0.5, 0.0],
+                    [1.0, 1.0, 0.5],
+                    Some((top_l, [0.0, 0.0, 1.0, 0.5], top_tint)),
+                    Some((left_l, [0.0, 0.0, 1.0, 0.5], side_tint)),
+                    Some((right_l, [0.5, 0.0, 1.0, 0.5], side_tint)),
+                    x,
+                    y,
+                    size,
+                );
+            }
+            Archetype::Layer => {
+                let h = (f32::from((meta & 7) + 1) / 8.0).clamp(0.125, 1.0);
+                self.iso_cuboid(
+                    [0.0, 0.0, 0.0],
+                    [1.0, h, 1.0],
+                    Some((top_l, FULL, top_tint)),
+                    Some((left_l, [0.0, 1.0 - h, 1.0, 1.0], side_tint)),
+                    Some((right_l, [0.0, 1.0 - h, 1.0, 1.0], side_tint)),
+                    x,
+                    y,
+                    size,
+                );
+            }
+            Archetype::Trapdoor => {
+                self.iso_cuboid(
+                    [0.0, 0.0, 0.0],
+                    [1.0, 0.1875, 1.0],
+                    Some((top_l, FULL, top_tint)),
+                    Some((left_l, [0.0, 0.8125, 1.0, 1.0], side_tint)),
+                    Some((right_l, [0.0, 0.8125, 1.0, 1.0], side_tint)),
+                    x,
+                    y,
+                    size,
+                );
+            }
+            Archetype::Fence => {
+                for [z0, z1] in [[0.0625, 0.3125], [0.6875, 0.9375]] {
+                    self.iso_cuboid(
+                        [0.375, 0.0, z0],
+                        [0.625, 1.0, z1],
+                        Some((top_l, [0.375, z0, 0.625, z1], top_tint)),
+                        Some((left_l, [0.375, 0.0, 0.625, 1.0], side_tint)),
+                        Some((right_l, [z0, 0.0, z1, 1.0], side_tint)),
+                        x,
+                        y,
+                        size,
+                    );
+                }
+                for [y0, y1] in [[0.375, 0.5625], [0.75, 0.9375]] {
+                    self.iso_cuboid(
+                        [0.4375, y0, 0.0],
+                        [0.5625, y1, 1.0],
+                        Some((top_l, [0.4375, 0.0, 0.5625, 1.0], top_tint)),
+                        Some((left_l, [0.4375, 1.0 - y1, 0.5625, 1.0 - y0], side_tint)),
+                        Some((right_l, [0.0, 1.0 - y1, 1.0, 1.0 - y0], side_tint)),
+                        x,
+                        y,
+                        size,
+                    );
+                }
+            }
+            _ => {
+                self.iso_block_icon(top_l, left_l, right_l, top_tint, side_tint, x, y, size);
+            }
+        }
+        true
+    }
     pub fn text(&mut self, pos: [f32; 2], text: &str, scale: f32, color: [u8; 4]) {
         self.draws.push(Draw::Text {
             pos,

@@ -959,7 +959,10 @@ impl Models {
             | ExtraEntity::FallingBlock { .. }
             | ExtraEntity::PrimedTnt { .. }
             | ExtraEntity::Projectile { .. }
-            | ExtraEntity::Painting { .. } => {}
+            | ExtraEntity::Painting { .. }
+            | ExtraEntity::FishingBobber { .. }
+            | ExtraEntity::Butterfly { .. }
+            | ExtraEntity::Cannonball { .. } => {}
         }
     }
     fn tile_entities(
@@ -1020,7 +1023,7 @@ impl Models {
                         Group::Opaque,
                     );
                 }
-                TileEntityKind::Chest { .. } => {}
+                TileEntityKind::Chest { .. } | TileEntityKind::Flag { .. } => {}
             }
         }
     }
@@ -1087,7 +1090,11 @@ impl Models {
         }
         let spin = (frame.season.time.rem_euclid(360 * 20) as f32 + frame.partial_tick) % 3600.;
         self.tile_entities(geo, extra, sample_light, spin);
-        if d.show_hand && d.held_item_id.is_none() && frame.held_layer.is_none() {
+        if d.show_hand
+            && extra.photo_ortho.is_none()
+            && d.held_item_id.is_none()
+            && frame.held_layer.is_none()
+        {
             let light = sample_light(frame.camera_pos.as_vec3());
             self.pose(
                 geo,

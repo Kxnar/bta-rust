@@ -265,22 +265,35 @@ pub(crate) fn build(
     out: &mut Vec<OverlayVertex>,
 ) -> OverlayRanges {
     out.clear();
-    if let Some(hit) = frame.selection {
+    let show_outlines = d.show_hand && extra.photo_ortho.is_none();
+    if show_outlines && let Some(hit) = frame.selection {
         let p = hit.pos;
         let origin = Vec3::new(p.x as f32, p.y as f32, p.z as f32);
         let bounds = d.selected_bounds.unwrap_or([0., 0., 0., 1., 1., 1.]);
-        let lo = Vec3::from_slice(&bounds[..3]) - 0.002;
-        let hi = Vec3::from_slice(&bounds[3..]) + 0.002;
-        for axis in 0..3 {
-            for [a, b] in CORNERS {
-                for end in [0, 1] {
-                    let mut v = Vec3::ZERO;
-                    v[axis] = end as f32;
-                    v[(axis + 1) % 3] = a as f32;
-                    v[(axis + 2) % 3] = b as f32;
+        push_wire_box(out, origin, bounds, [0, 0, 0, 108]);
+    }
+    if show_outlines && let Some(p) = extra.easy_bridge_outline {
+        let origin = Vec3::new(p.x as f32, p.y as f32, p.z as f32);
+        push_wire_box(out, origin, [0., 0., 0., 1., 1., 1.], [220, 240, 255, 180]);
+    }
+    // Fishing rod lines from owner's eye/hand to bobber.
+    for e in &extra.entities {
+        if let ExtraEntity::FishingBobber { owner_eye } = e.kind {
+            let start = owner_eye.as_vec3();
+            let end = e.position.as_vec3();
+            let steps = 16;
+            for i in 0..steps {
+                let t0 = i as f32 / steps as f32;
+                let t1 = (i + 1) as f32 / steps as f32;
+                let pt = |t: f32| {
+                    let mut p = start.lerp(end, t);
+                    p.y -= (t * std::f32::consts::PI).sin() * 0.25;
+                    p
+                };
+                for p in [pt(t0), pt(t1)] {
                     out.push(OverlayVertex {
-                        p: (origin + lo + (hi - lo) * v).to_array(),
-                        color: [0, 0, 0, 108],
+                        p: p.to_array(),
+                        color: [16, 16, 16, 255],
                         uv: [0.; 2],
                         layer: u32::MAX,
                         flags: 0,
@@ -339,10 +352,14 @@ pub(crate) fn build(
     }
     let mut flashes = Vec::new();
     block_entities(cache, out, &mut flashes, extra, frame, assets, sample_light);
+    extra_special_entities(out, extra, sample_light);
     paintings(out, extra, atlas, sample_light);
+    flags_tile_entities(out, extra, sample_light);
     sign_text(out, extra, assets, sample_light);
     let hand_start = out.len() as u32;
-    held_item(cache, sample_light, frame, d, assets, atlas, out);
+    if extra.photo_ortho.is_none() {
+        held_item(cache, sample_light, frame, d, assets, atlas, out);
+    }
     let hand_end = out.len() as u32;
     if extra.entity_shadows {
         shadows(out, frame, d, extra, env, sample_light);
@@ -830,3 +847,234 @@ fn fireflies(out: &mut Vec<OverlayVertex>, extra: &RenderExtraState, frame: &Ren
 
 /// `Blocks.TNT` numeric id in BTA 8.0.1.
 const TNT_BLOCK: u16 = 580;
+
+fn push_wire_box(out: &mut Vec<OverlayVertex>, origin: Vec3, bounds: [f32; 6], color: [u8; 4]) {
+    let lo = Vec3::from_slice(&bounds[..3]) - 0.002;
+    let hi = Vec3::from_slice(&bounds[3..]) + 0.002;
+    for axis in 0..3 {
+        for [a, b] in CORNERS {
+            for end in [0, 1] {
+                let mut v = Vec3::ZERO;
+                v[axis] = end as f32;
+                v[(axis + 1) % 3] = a as f32;
+                v[(axis + 2) % 3] = b as f32;
+                out.push(OverlayVertex {
+                    p: (origin + lo + (hi - lo) * v).to_array(),
+                    color,
+                    uv: [0.; 2],
+                    layer: u32::MAX,
+                    flags: 0,
+                });
+            }
+        }
+    }
+}
+
+fn push_solid_box(out: &mut Vec<OverlayVertex>, center: Vec3, half: Vec3, color: [u8; 4], lit: u8) {
+    let [x0, y0, z0] = (center - half).to_array();
+    let [x1, y1, z1] = (center + half).to_array();
+    let faces = [
+        (
+            [
+                Vec3::new(x0, y1, z0),
+                Vec3::new(x1, y1, z0),
+                Vec3::new(x1, y1, z1),
+                Vec3::new(x0, y1, z1),
+            ],
+            1.0_f32,
+        ),
+        (
+            [
+                Vec3::new(x0, y0, z1),
+                Vec3::new(x1, y0, z1),
+                Vec3::new(x1, y0, z0),
+                Vec3::new(x0, y0, z0),
+            ],
+            0.5,
+        ),
+        (
+            [
+                Vec3::new(x0, y0, z1),
+                Vec3::new(x1, y0, z1),
+                Vec3::new(x1, y1, z1),
+                Vec3::new(x0, y1, z1),
+            ],
+            0.8,
+        ),
+        (
+            [
+                Vec3::new(x1, y0, z0),
+                Vec3::new(x0, y0, z0),
+                Vec3::new(x0, y1, z0),
+                Vec3::new(x1, y1, z0),
+            ],
+            0.8,
+        ),
+        (
+            [
+                Vec3::new(x1, y0, z1),
+                Vec3::new(x1, y0, z0),
+                Vec3::new(x1, y1, z0),
+                Vec3::new(x1, y1, z1),
+            ],
+            0.6,
+        ),
+        (
+            [
+                Vec3::new(x0, y0, z0),
+                Vec3::new(x0, y0, z1),
+                Vec3::new(x0, y1, z1),
+                Vec3::new(x0, y1, z0),
+            ],
+            0.6,
+        ),
+    ];
+    for (pts, shade) in faces {
+        let c = [
+            (f32::from(color[0]) * shade) as u8,
+            (f32::from(color[1]) * shade) as u8,
+            (f32::from(color[2]) * shade) as u8,
+            color[3],
+        ];
+        push_quad(out, pts, [[0.; 2]; 4], c, u32::MAX, flags::lit(lit));
+    }
+}
+
+fn extra_special_entities(
+    out: &mut Vec<OverlayVertex>,
+    extra: &RenderExtraState,
+    sample_light: &impl Fn(Vec3) -> u8,
+) {
+    for e in &extra.entities {
+        let p = e.position.as_vec3();
+        let lit = sample_light(p);
+        match e.kind {
+            ExtraEntity::FishingBobber { .. } => {
+                // Classic red-top / white-bottom fishing bobber.
+                push_solid_box(
+                    out,
+                    p + Vec3::Y * 0.06,
+                    Vec3::splat(0.06),
+                    [210, 40, 40, 255],
+                    lit,
+                );
+                push_solid_box(
+                    out,
+                    p - Vec3::Y * 0.06,
+                    Vec3::splat(0.06),
+                    [235, 235, 235, 255],
+                    lit,
+                );
+            }
+            ExtraEntity::Cannonball { bouncy } => {
+                let col = if bouncy {
+                    [130, 55, 165, 255]
+                } else {
+                    [48, 48, 52, 255]
+                };
+                push_solid_box(out, p, Vec3::splat(0.18), col, lit);
+            }
+            ExtraEntity::Butterfly { color, wing_phase } => {
+                let c = color.map(|v| (v.clamp(0., 1.) * 255.) as u8);
+                let col = [c[0], c[1], c[2], 255];
+                let flap = wing_phase.sin() * 0.9;
+                let yaw = ry(e.yaw);
+                let mut wing = |side: f32| {
+                    let a = side * flap;
+                    let w = 0.22;
+                    let l = 0.18;
+                    let dx = side * w * a.cos();
+                    let dy = w * a.sin().abs();
+                    let pts = [
+                        Vec3::new(0., 0., -l),
+                        Vec3::new(dx, dy, -l),
+                        Vec3::new(dx, dy, l),
+                        Vec3::new(0., 0., l),
+                    ]
+                    .map(|v| p + yaw.transform_vector3(v));
+                    push_quad(out, pts, [[0.; 2]; 4], col, u32::MAX, flags::lit(lit));
+                };
+                wing(-1.);
+                wing(1.);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn flags_tile_entities(
+    out: &mut Vec<OverlayVertex>,
+    extra: &RenderExtraState,
+    sample_light: &impl Fn(Vec3) -> u8,
+) {
+    for te in &extra.tile_entities {
+        let TileEntityKind::Flag {
+            facing,
+            pixels,
+            palette,
+        } = &te.kind
+        else {
+            continue;
+        };
+        let base = Vec3::new(
+            te.pos.x as f32 + 0.5,
+            te.pos.y as f32,
+            te.pos.z as f32 + 0.5,
+        );
+        let lit = sample_light(base + Vec3::Y * 0.5);
+        // Wooden flagpole.
+        push_solid_box(
+            out,
+            base + Vec3::Y * 0.75,
+            Vec3::new(0.06, 0.75, 0.06),
+            [134, 101, 61, 255],
+            lit,
+        );
+        // 24x16 flag banner (rendered as a compact 6x4 macro-grid to stay ultra-fast).
+        let rot = ry(f32::from(*facing & 15) * 22.5);
+        let cell_w = 1.5 / 6.0;
+        let cell_h = 1.0 / 4.0;
+        for gy in 0..4usize {
+            for gx in 0..6usize {
+                let idx = (gy * 4) * 24 + gx * 4;
+                let slot = pixels.get(idx).copied().unwrap_or(0);
+                let rgb = match slot {
+                    1..=3 => palette[usize::from(slot - 1)],
+                    _ => [238, 238, 238],
+                };
+                let x0 = 0.08 + gx as f32 * cell_w;
+                let x1 = x0 + cell_w;
+                let y1 = 1.5 - gy as f32 * cell_h;
+                let y0 = y1 - cell_h;
+                let pt = |x: f32, y: f32, z: f32| base + rot.transform_vector3(Vec3::new(x, y, z));
+                let col = [rgb[0], rgb[1], rgb[2], 255];
+                push_quad(
+                    out,
+                    [
+                        pt(x0, y0, 0.02),
+                        pt(x1, y0, 0.02),
+                        pt(x1, y1, 0.02),
+                        pt(x0, y1, 0.02),
+                    ],
+                    [[0.; 2]; 4],
+                    col,
+                    u32::MAX,
+                    flags::lit(lit),
+                );
+                push_quad(
+                    out,
+                    [
+                        pt(x1, y0, -0.02),
+                        pt(x0, y0, -0.02),
+                        pt(x0, y1, -0.02),
+                        pt(x1, y1, -0.02),
+                    ],
+                    [[0.; 2]; 4],
+                    col,
+                    u32::MAX,
+                    flags::lit(lit),
+                );
+            }
+        }
+    }
+}

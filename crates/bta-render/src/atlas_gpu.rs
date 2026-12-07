@@ -29,7 +29,7 @@ pub(crate) struct AtlasGpu {
     pub nearest: Sampler,
     pub linear: Sampler,
     light_texture: Texture,
-    last_light: Option<(f32, f32, Option<u8>)>,
+    last_light: Option<(f32, f32, Option<u8>, f32)>,
 }
 fn write(q: &Queue, t: &Texture, mip: u32, size: Extent3d, bytes: &[u8]) {
     q.write_texture(
@@ -597,6 +597,7 @@ impl AtlasGpu {
             last_light: None,
         })
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn update(
         &mut self,
         q: &Queue,
@@ -605,18 +606,27 @@ impl AtlasGpu {
         gamma: f32,
         colorized: bool,
         sky_darkness: Option<u8>,
+        min_light: f32,
     ) {
+        let k = gamma.clamp(-0.5, 1.0);
         let key = (
             season.ambient_brightness(partial),
-            gamma.clamp(0., 1.),
+            k,
             (!colorized).then(|| sky_darkness.unwrap_or_else(|| season.sky_darkness(partial))),
+            min_light,
         );
         if self.last_light == Some(key) {
             return;
         }
-        let rgba = match key.2 {
-            Some(dark) => LightmapHelper::generate_gray_lightmap(dark, key.1),
-            None => LightmapHelper::generate_colorized_lightmap(key.0, key.1),
+        // Use exact Java LightmapHelper formula supporting negative k (Moody = -0.5)
+        // and per-dimension minimum ramp floor (0.15 Nether, 0.05 Overworld).
+        let rgba = if k >= 0.0 && (min_light - 0.05).abs() < 1e-4 {
+            match key.2 {
+                Some(dark) => LightmapHelper::generate_gray_lightmap(dark, k),
+                None => LightmapHelper::generate_colorized_lightmap(key.0, k),
+            }
+        } else {
+            generate_bta_lightmap(key.2, key.0, k, min_light)
         };
         write(
             q,
@@ -626,5 +636,81 @@ impl AtlasGpu {
             bytemuck::cast_slice(&rgba),
         );
         self.last_light = Some(key);
+    }
+}
+
+/// Exact BTA 8.0.1 `LightmapHelper` generator supporting `k = BRIGHTNESS - 0.5`
+/// (`-0.5` Moody .. `0.0` Default .. `+0.5` Bright) and per-dimension `min_light`
+/// (`0.05` Overworld, `0.15` Nether).
+fn generate_bta_lightmap(
+    gray_sky_darken: Option<u8>,
+    ambient: f32,
+    k: f32,
+    min_light: f32,
+) -> [[u8; 4]; 256] {
+    let ramp = |level: u8| {
+        let f = 1.0 - f32::from(level.min(15)) / 15.0;
+        (1.0 - f) / (f * 3.0 + 1.0) * (1.0 - min_light) + min_light
+    };
+    let apply_gamma = |x: f32| {
+        let inv = 1.0 - x;
+        let curved = 1.0 - inv * inv * inv * inv;
+        (x * (1.0 - k) + curved * k).clamp(0.0, 1.0)
+    };
+    let mut out = [[0u8; 4]; 256];
+    for sky in 0..16u8 {
+        for block in 0..16u8 {
+            let idx = (usize::from(sky) << 4) | usize::from(block);
+            if let Some(dark) = gray_sky_darken {
+                let level = block.max(sky.saturating_sub(dark));
+                let v = (apply_gamma(ramp(level)) * 255.0).clamp(0.0, 255.0) as u8;
+                out[idx] = [v, v, v, 255];
+            } else {
+                let norm = |l: u8| ((ramp(l) - min_light) / (1.0 - min_light)).clamp(0.0, 1.0);
+                let s = norm(sky) * (0.95 * ambient + 0.05);
+                let b = 1.5 * norm(block);
+                let w = s * (0.65 * ambient + 0.35);
+                let raw = [
+                    w + b,
+                    w + b * ((0.6 * b + 0.4) * 0.6 + 0.4),
+                    s + b * (0.6 * b * b + 0.4),
+                ];
+                let rgb = raw.map(|c| {
+                    let c1 = (c * 0.96 + 0.03).clamp(0.0, 1.0);
+                    let c2 = (apply_gamma(c1) * 0.96 + 0.03).clamp(0.0, 1.0);
+                    (c2 * 255.0).clamp(0.0, 255.0) as u8
+                });
+                out[idx] = [rgb[0], rgb[1], rgb[2], 255];
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::generate_bta_lightmap;
+
+    #[test]
+    fn moody_is_darker_than_default_and_bright_is_brighter() {
+        let moody = generate_bta_lightmap(Some(0), 1.0, -0.5, 0.05);
+        let default = generate_bta_lightmap(Some(0), 1.0, 0.0, 0.05);
+        let bright = generate_bta_lightmap(Some(0), 1.0, 0.5, 0.05);
+        // Mid-level block light (sky=0, block=8) shows clear Moody < Default < Bright ordering.
+        assert!(
+            moody[8][0] < default[8][0],
+            "{:?} vs {:?}",
+            moody[8],
+            default[8]
+        );
+        assert!(
+            default[8][0] < bright[8][0],
+            "{:?} vs {:?}",
+            default[8],
+            bright[8]
+        );
+        // Nether min_light=0.15 lifts dark cells above Overworld min_light=0.05.
+        let nether = generate_bta_lightmap(Some(0), 1.0, 0.0, 0.15);
+        assert!(nether[0][0] > default[0][0]);
     }
 }

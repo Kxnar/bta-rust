@@ -186,6 +186,9 @@ struct Globals {
     /// x: sun/moon alpha (rain), y: fog mode (0 linear, 1 water, 2 lava, 3 Nether linear),
     /// z: precipitation strength (cloud greying), w: unscaled view distance (cloud fade).
     effects: [f32; 4],
+    /// x: display gamma exponent (1.5 - GAMMA), y: colorblind mode (0..4),
+    /// z: ortho camera flag (1.0 in Photo Mode), w: rainbow alpha (0..1).
+    post: [f32; 4],
 }
 #[derive(Clone, Copy)]
 struct Visible {
@@ -464,8 +467,24 @@ impl BtaRenderer {
         } else {
             Vec3::Y
         };
-        let projection =
-            Mat4::perspective_infinite_reverse_rh(fov, width as f32 / height as f32, f.near);
+        let aspect = width as f32 / height as f32;
+        let ortho = self.extra.photo_ortho;
+        let projection = match ortho {
+            Some(o) => {
+                let hh = o.half_height.max(1.0);
+                let hw = hh * aspect;
+                // Reversed-Z orthographic projection for BTA ScreenPhotoMode.
+                Mat4::orthographic_rh(-hw, hw, -hh, hh, 512.0, -512.0)
+            }
+            None => Mat4::perspective_infinite_reverse_rh(fov, aspect, f.near),
+        };
+        // Java WorldRenderer.renderHand(float): hand always renders with fixed 70° FOV
+        // (60° underwater, scaled only by zoom), independent of the world FOV setting.
+        let hand_fov_deg = ((70.0_f32 - if f.underwater { 10.0 } else { 0.0 })
+            * self.extra.hand_fov_scale.clamp(0.1, 2.0))
+        .clamp(10.0, 110.0);
+        let hand_projection =
+            Mat4::perspective_infinite_reverse_rh(hand_fov_deg.to_radians(), aspect, 0.05);
         let mut view_m = Mat4::look_to_rh(eye, forward, up);
         let hurt = self.extra.screen.hurt.clamp(0., 1.);
         if hurt > 0. {
@@ -531,13 +550,23 @@ impl BtaRenderer {
             culler.prepare(d, &self.globals, &self.records.buf, n, changed);
         }
         let culler = self.culler.as_ref().filter(|_| g.supports_mdi && !covered);
+        let lightmap_k = self
+            .extra
+            .brightness_setting
+            .map_or(f.gamma, |b| b.clamp(0.0, 1.0) - 0.5);
+        let min_light = if self.extra.dimension == Dimension::Nether {
+            0.15
+        } else {
+            0.05
+        };
         self.atlas.update(
             q,
             f.season,
             f.partial_tick,
-            f.gamma,
+            lightmap_k,
             self.config.colorized_lightmap,
             self.extra.sky_darkness,
+            min_light,
         );
         let sky_darkness = self
             .extra
@@ -625,8 +654,11 @@ impl BtaRenderer {
         // fogEnd clamps against 512 * weatherScale (not farPlane * weatherScale), while
         // fogStart = fogEnd * 0.25 * weatherScale.
         let weather_fog_scale = plan.fog_distance_scale.clamp(0.05, 1.);
-        let fog_end = dist.min(512. * weather_fog_scale);
+        let ortho_fog_mult = ortho.map_or(1.0, |o| o.fog_multiplier.max(0.001));
+        let fog_end =
+            (dist * ortho_fog_mult).min(512. * weather_fog_scale * ortho_fog_mult.max(1.0));
         let fog_start_frac = 0.25 * weather_fog_scale;
+        let display_gamma_exp = 1.5 - self.extra.display_gamma.clamp(0.0, 1.0);
         let globals = Globals {
             sunrise: atmosphere.sunrise_sunset_color.unwrap_or([0.; 4]),
             clouds: [
@@ -635,7 +667,7 @@ impl BtaRenderer {
                 atmosphere.cloud_height,
                 atmosphere.star_brightness,
             ],
-            projection,
+            projection: hand_projection,
             vp,
             inv_vp: vp.inverse(),
             camera_distance: eye.extend(dist).to_array(),
@@ -658,6 +690,12 @@ impl BtaRenderer {
                 fog_mode,
                 self.extra.weather.precipitation.clamp(0., 1.),
                 dist,
+            ],
+            post: [
+                display_gamma_exp,
+                (self.extra.colorblind as u32) as f32,
+                u8::from(ortho.is_some()) as f32,
+                self.extra.rainbow_alpha.clamp(0.0, 1.0),
             ],
         };
         q.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
@@ -725,12 +763,12 @@ impl BtaRenderer {
                     .enumerate()
                 {
                     let o = Vec3::from_slice(&r.origin_blocks);
-                    if !cull::visible(&planes, o, eye, dist) {
+                    if ortho.is_none() && !cull::visible(&planes, o, eye, dist) {
                         continue;
                     }
                     let mut count = 0;
                     for (dir, &len) in r.bucket_counts.iter().enumerate() {
-                        if len > 0 && cull::bucket_visible(dir, o, eye) {
+                        if len > 0 && (ortho.is_some() || cull::bucket_visible(dir, o, eye)) {
                             count += len;
                         }
                     }
@@ -761,13 +799,13 @@ impl BtaRenderer {
                     .enumerate()
                 {
                     let o = Vec3::from_slice(&r.origin_blocks);
-                    if !cull::visible(&planes, o, eye, dist) {
+                    if ortho.is_none() && !cull::visible(&planes, o, eye, dist) {
                         continue;
                     }
                     let mut mask = 0;
                     let mut count = 0;
                     for (dir, &len) in r.bucket_counts.iter().enumerate() {
-                        if len > 0 && cull::bucket_visible(dir, o, eye) {
+                        if len > 0 && (ortho.is_some() || cull::bucket_visible(dir, o, eye)) {
                             mask |= 1 << dir;
                             count += len;
                         }
