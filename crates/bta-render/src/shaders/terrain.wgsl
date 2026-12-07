@@ -1,0 +1,73 @@
+@group(0) @binding(2) var<storage, read> quads: array<vec4u>;
+@group(0) @binding(3) var atlas: texture_2d_array<f32>;
+@group(0) @binding(4) var pixel_sampler: sampler;
+@group(0) @binding(5) var lightmap: texture_2d<f32>;
+@group(0) @binding(6) var light_sampler: sampler;
+
+struct Vertex {
+    @builtin(position) clip: vec4f,
+    @location(0) uv: vec2f,
+    @location(1) light: vec2f,
+    @location(2) color: vec3f,
+    @location(3) rel: vec3f,
+    @location(4) @interpolate(flat) layer: u32,
+    @location(5) @interpolate(flat) cutout: u32,
+}
+
+fn vertex(local: vec3f, section: u32, uv: vec2f, layer: u32, light: u32,
+          tint: u32, shade: f32, cutout: u32) -> Vertex {
+    let world = sections[section].origin.xyz + local;
+    let light_uv = (vec2f(f32(light & 15u), f32((light >> 4u) & 15u)) + 0.5) / 16.;
+    let rgb = vec3f(vec3u(tint >> 16u, tint >> 8u, tint) & vec3u(255u)) / 255.;
+    return Vertex(g.vp * vec4f(world, 1.), uv, light_uv, rgb * shade,
+                  world - g.camera_distance.xyz, layer, cutout);
+}
+
+@vertex
+fn packed(@builtin(vertex_index) vi: u32, @builtin(instance_index) section: u32) -> Vertex {
+    let q = quads[vi / 6u];
+    let dir = (q.x >> 27u) & 7u;
+    let pattern = array(0u, 1u, 2u, 2u, 3u, 0u);
+    let corner = (pattern[vi % 6u] + ((q.x >> 30u) & 1u)) % 4u;
+    let corners = array(vec2f(0,0), vec2f(1,0), vec2f(1,1), vec2f(0,1));
+    let size = vec2f(vec2u(q.y, q.y >> 9u) & vec2u(511u)) / 16.;
+    let offset = corners[corner] * size;
+    var p = vec3f(vec3u(q.x, q.x >> 9u, q.x >> 18u) & vec3u(511u)) / 16.;
+    var uv: vec2f;
+    if dir < 2u {
+        p += vec3f(offset.x, 0, offset.y);
+        uv = vec2f(p.x, select(-p.z, p.z, dir == 1u));
+    } else if dir < 4u {
+        p += vec3f(offset.x, offset.y, 0);
+        uv = vec2f(select(p.x, -p.x, dir == 2u), -p.y);
+    } else {
+        p += vec3f(0, offset.y, offset.x);
+        uv = vec2f(select(p.z, -p.z, dir == 5u), -p.y);
+    }
+    let directional = array(0.5, 1., 0.8, 0.8, 0.6, 0.6)[dir];
+    let ao = array(1., 0.80, 0.60, 0.42)[(q.w >> (2u * corner)) & 3u];
+    return vertex(p, section, uv, q.y >> 18u, q.z >> (8u * corner),
+                  q.w >> 8u, directional * ao, q.x >> 31u);
+}
+
+@vertex
+fn custom(@location(0) pos: vec3f, @location(1) uv: vec2f, @location(2) layer: u32,
+          @location(3) light_shade: u32, @location(4) tint: u32,
+          @builtin(instance_index) section: u32) -> Vertex {
+    let shade = f32((light_shade >> 8u) & 255u) / 255.;
+    return vertex(pos, section, uv, layer, light_shade, tint, shade, 1u);
+}
+
+fn terrain(i: Vertex, blend: bool) -> vec4f {
+    // Take derivatives before wrapping or every tile boundary would select a coarse mip.
+    let tex = textureSampleGrad(atlas, pixel_sampler, fract(i.uv), i32(i.layer),
+                                dpdx(i.uv), dpdy(i.uv));
+    let light = textureSample(lightmap, light_sampler, i.light).rgb;
+    if !blend && i.cutout != 0u && tex.a < 0.5 { discard; }
+    let fog = smoothstep(g.fog.w * 0.55, g.fog.w, length(i.rel));
+    let rgb = mix(tex.rgb * i.color * light, g.fog.rgb, fog);
+    return display_color(vec4f(rgb, select(1., tex.a, blend)));
+}
+
+@fragment fn solid(i: Vertex) -> @location(0) vec4f { return terrain(i, false); }
+@fragment fn transparent(i: Vertex) -> @location(0) vec4f { return terrain(i, true); }
