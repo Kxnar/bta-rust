@@ -69,15 +69,22 @@ pub(crate) fn direct_column(
     table: &BlockTable,
 ) -> ([u8; 256], i16) {
     let mut column = [0; 256];
-    let mut level: u8 = 15;
     let mut height = 0;
     for y in (0..256).rev() {
         let opacity = table.light_block(block(y));
-        if y < 255 && height == 0 && opacity > 0 {
-            height = y as i16 + 1;
+        if height == 0 && opacity > 0 {
+            if y < 255 {
+                height = y as i16 + 1;
+            } else {
+                height = 256;
+            }
         }
-        level = level.saturating_sub(opacity);
-        column[y] = level;
+        // LightingEngineLegacy: direct skylight is 15 only above the topmost light-blocking block
+        // (`canExistingBlockSeeTheSky`), and 0 below so leaves + air attenuate step-by-step.
+        column[y] = if height == 0 { 15 } else { 0 };
+    }
+    if height == 256 {
+        height = 0;
     }
     (column, height)
 }
@@ -87,21 +94,16 @@ pub(crate) fn direct_sky_at(
     start_y: usize,
     table: &BlockTable,
 ) -> u8 {
-    let mut level: u8 = 15;
     let top = start_y.min(256);
     if target_y >= top {
-        return level;
+        return 15;
     }
     for y in (target_y..top).rev() {
-        let opacity = table.light_block(block(y));
-        if opacity > 0 {
-            level = level.saturating_sub(opacity);
-            if level == 0 {
-                return 0;
-            }
+        if table.light_block(block(y)) > 0 {
+            return 0;
         }
     }
-    level
+    15
 }
 /// Full isolated-chunk solve. World insertion also reconciles shared faces.
 pub fn recalc_chunk_lighting(c: &mut ChunkData, table: &BlockTable) {
@@ -139,10 +141,12 @@ pub fn recalc_chunk_lighting(c: &mut ChunkData, table: &BlockTable) {
                             let y = base_y + ly;
                             let id = sec.blocks[x + 16 * z + 256 * ly] & 0x3fff;
                             let op = table.light_block(id);
-                            if y < 255 && height == 0 && op > 0 {
-                                height = y as i16 + 1;
+                            if op > 0 {
+                                if y < 255 && height == 0 {
+                                    height = y as i16 + 1;
+                                }
+                                sky = 0;
                             }
-                            sky = sky.saturating_sub(op);
                             let emit = table.light_emission(id);
                             if emit > 0 {
                                 any_emissive = true;
@@ -167,12 +171,12 @@ pub fn recalc_chunk_lighting(c: &mut ChunkData, table: &BlockTable) {
             }
         }
         let mut spread = [false; 16];
-        // Frontier-only seeding: cells at y >= max_h already hold maximum sky (15)
-        // and cannot improve their downward neighbor beyond its direct sky value.
+        // Include the sunlit air layer immediately above `max_h` so direct skylight (15)
+        // seeds downward into translucent canopy blocks (e.g. leaves with opacity 1).
         let seed_limit = if air_emit > 0 {
             65536
         } else {
-            (max_h.min(256)) * 256
+            (max_h + 1).min(256) * 256
         };
         #[inline(always)]
         fn relax_neighbor(
