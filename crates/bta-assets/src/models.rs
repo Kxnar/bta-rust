@@ -491,6 +491,8 @@ impl BlockVisual {
 #[derive(Debug, Clone, Default)]
 pub struct BlockVisualLookup {
     table: Vec<BlockVisual>,
+    meta_masks: Vec<u8>,
+    extended: FxHashMap<(usize, u8), BlockVisual>,
     pub models: Vec<BakedModel>,
     pub model_index: FxHashMap<String, u32>,
 }
@@ -509,6 +511,7 @@ impl BlockVisualLookup {
             .max()
             .unwrap_or(0);
         let mut lookup = BlockVisualLookup {
+            meta_masks: vec![u8::MAX; max_id + 1],
             table: vec![BlockVisual::EMPTY; (max_id + 1) << 4],
             ..Default::default()
         };
@@ -542,6 +545,10 @@ impl BlockVisualLookup {
                 lookup.table[row | meta as usize] = base;
             }
             apply_variants(&mut lookup, binding, base, row, models, atlas, fallback);
+            lookup.meta_masks[binding.block_id as usize] = binding.meta_mask;
+            for meta in 0..16 {
+                lookup.table[row | meta] = lookup.table[row | (meta & binding.meta_mask as usize)];
+            }
         }
         lookup
     }
@@ -567,6 +574,18 @@ impl BlockVisualLookup {
 
     #[inline(always)]
     pub fn get(&self, block_id: usize, meta: u8) -> &BlockVisual {
+        if meta >= 16 {
+            let Some(&mask) = self.meta_masks.get(block_id) else {
+                return &BlockVisual::EMPTY;
+            };
+            let key = meta & mask;
+            if key >= 16 {
+                return self
+                    .extended
+                    .get(&(block_id, key))
+                    .unwrap_or(&self.table[block_id << 4]);
+            }
+        }
         self.table
             .get((block_id << 4) | (meta & 15) as usize)
             .unwrap_or(&BlockVisual::EMPTY)
@@ -596,19 +615,23 @@ fn apply_variants(
     fallback: Option<&str>,
 ) {
     for (&meta, v) in &binding.meta_variants {
-        if meta >= 16 {
-            continue;
-        }
         let model = match v.json_model.as_deref() {
             Some(id) => lookup.intern_model(Some(id), models, atlas),
             None => base.model,
         };
         let layers = side_layers(&v.side_textures, fallback, model, &lookup.models, atlas);
-        lookup.table[row | meta as usize] = BlockVisual {
+        let visual = BlockVisual {
             side_layers: layers,
             model,
             ..base
         };
+        if meta < 16 {
+            lookup.table[row | meta as usize] = visual;
+        } else {
+            lookup
+                .extended
+                .insert((binding.block_id as usize, meta), visual);
+        }
     }
 }
 
@@ -825,6 +848,7 @@ mod tests {
                 render_layer: 0,
                 side_textures: none,
                 json_model: Some("minecraft:block/wool/white".into()),
+                meta_mask: 15,
                 meta_variants: variants,
                 archetype: "cube".into(),
             }],
@@ -833,6 +857,7 @@ mod tests {
         let lk = BlockVisualLookup::build(&reg, &models, &atlas);
         assert_eq!(lk.get(110, 0).side_layers, [1; 6]);
         assert_eq!(lk.get(110, 14).side_layers, [2; 6]);
+        assert_eq!(lk.get(110, 30).side_layers, [2; 6]);
         assert_eq!(lk.get(110, 0).archetype, Archetype::Cube);
         assert_eq!(
             lk.model(lk.get(110, 14)).unwrap().id,

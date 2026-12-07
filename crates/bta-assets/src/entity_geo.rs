@@ -106,7 +106,7 @@ impl EntityModel {
 }
 
 /// All entity geometries plus the primary textures of the core mobs.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EntityGeoLibrary {
     /// Keyed by identifier without the `geometry.` prefix.
     pub models: BTreeMap<String, EntityModel>,

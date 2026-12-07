@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use rayon::prelude::*;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::RgbaImage;
 use crate::font::page_file_name;
@@ -69,7 +69,7 @@ pub enum SpriteScaling {
 
 /// Eagerly decoded GUI sprites. A sprite missing from the cache is a 0x0 image and its
 /// field name is listed in [`GuiSprites::missing`].
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GuiSprites {
     pub mclogo: RgbaImage,
     pub background_dirt: RgbaImage,
@@ -99,12 +99,17 @@ pub struct GuiSprites {
     /// `font_00.png`..`font_0B.png` (index = [`crate::GlyphInfo::page`]).
     pub font_pages: Vec<RgbaImage>,
     /// `.mcmeta` GUI scaling for the button and tooltip sprites, keyed by field name.
+    #[serde(skip)]
     pub scaling: Vec<(&'static str, SpriteScaling)>,
     /// Title-screen backgrounds listed in `bg/backgrounds.json` that exist on disk,
     /// in index order. Decode one with [`GuiSprites::load_title_background`].
+    #[serde(skip)]
     pub title_backgrounds: Vec<PathBuf>,
     /// Field names of sprites that were absent or failed to decode.
     pub missing: Vec<String>,
+    /// Root for on-demand GUI sheets, widgets and HUD sprites.
+    #[serde(skip)]
+    pub gui_dir: PathBuf,
 }
 
 /// Field-name dispatch shared by [`GuiSprites::get`] and [`GuiSprites::slot_mut`].
@@ -172,6 +177,14 @@ impl GuiSprites {
                 *slot = img;
             }
         }
+        out.bind_cache(textures, bg_dir);
+        out
+    }
+
+    /// Rebind paths after publishing a staged cache. Only decoded pixels are serialized.
+    pub(crate) fn bind_cache(&mut self, textures: &Path, bg_dir: &Path) {
+        self.gui_dir = textures.join("gui");
+        self.scaling.clear();
         for (key, rel) in SPRITE_PATHS {
             if !(key.starts_with("button") || key.starts_with("tooltip")) {
                 continue;
@@ -181,17 +194,44 @@ impl GuiSprites {
                 .ok()
                 .and_then(|b| parse_scaling(&b).ok().flatten())
             {
-                out.scaling.push((key, s));
+                self.scaling.push((key, s));
             }
         }
-        out.title_backgrounds = match title_background_paths(bg_dir) {
+        self.title_backgrounds = match title_background_paths(bg_dir) {
             Ok(v) => v,
             Err(e) => {
                 tracing::warn!("title backgrounds: {e:#}");
                 Vec::new()
             }
         };
-        out
+    }
+
+    /// Decode any prepared GUI texture by its jar-relative path below `textures/gui`,
+    /// e.g. `container/creative.png` or `sprites/widgets/switch/switch.png`.
+    pub fn load_sprite(&self, rel: &str) -> Result<RgbaImage> {
+        RgbaImage::load(&self.sprite_path(rel)?)
+    }
+
+    /// Read the jar's nine-slice or tiling metadata for an on-demand widget.
+    pub fn load_sprite_scaling(&self, rel: &str) -> Result<Option<SpriteScaling>> {
+        let path = self.sprite_path(rel)?.with_added_extension("mcmeta");
+        match std::fs::read(path) {
+            Ok(bytes) => parse_scaling(&bytes),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    fn sprite_path(&self, rel: &str) -> Result<PathBuf> {
+        let path = Path::new(rel);
+        if self.gui_dir.as_os_str().is_empty()
+            || !path
+                .components()
+                .all(|c| matches!(c, std::path::Component::Normal(_)))
+        {
+            bail!("invalid GUI sprite path {rel}");
+        }
+        Ok(self.gui_dir.join(path))
     }
 
     /// Mutable access to a sprite by its field name.

@@ -42,9 +42,56 @@ pub struct RegistryBundle {
     pub block_properties: BTreeMap<u16, BlockProperties>,
     #[serde(default)]
     pub item_properties: BTreeMap<u16, ItemProperties>,
+    /// Native page order, including empty slots (36 positions per page).
+    #[serde(default)]
+    pub creative_catalog: Vec<Option<CreativeItemDef>>,
+    #[serde(default)]
+    pub subtype_keys: BTreeMap<u16, ItemSubtypeNames>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreativeItemDef {
+    pub id: u16,
+    pub count: u8,
+    pub meta: i16,
+    pub item_key: String,
+    pub display_name: String,
+    /// Uncompressed, named root CompoundTag (empty for untagged stacks).
+    pub nbt: Vec<u8>,
+    /// Sprite selected by the item model with this exact stack, including NBT.
+    pub icon_texture: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubtypeNameDef {
+    pub item_key: String,
+    pub display_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ItemSubtypeNames {
+    /// Bits BTA uses for naming. -1 preserves an exact metadata value.
+    pub meta_mask: i16,
+    pub default: SubtypeNameDef,
+    pub variants: BTreeMap<i16, SubtypeNameDef>,
 }
 
 impl RegistryBundle {
+    /// Name of an untagged stack. Tagged creative variants carry their own name.
+    pub fn subtype_name(&self, id: u16, meta: i16) -> Option<&SubtypeNameDef> {
+        let names = self.subtype_keys.get(&id)?;
+        Some(
+            names
+                .variants
+                .get(&(meta & names.meta_mask))
+                .unwrap_or(&names.default),
+        )
+    }
+
+    pub fn display_name(&self, id: u16, meta: i16) -> Option<&str> {
+        Some(&self.subtype_name(id, meta)?.display_name)
+    }
+
     pub fn block_props(&self, id: u16) -> Option<&BlockProperties> {
         self.block_properties.get(&id)
     }
@@ -219,12 +266,19 @@ pub struct BlockModelBinding {
     pub side_textures: [Option<String>; 6],
     /// Dragonfly JSON model path if backed by a Mojang/Dragonfly JSON model (e.g. `"minecraft:block/stone"`).
     pub json_model: Option<String>,
+    /// Bits that change standalone geometry or face textures in the local dispatcher.
+    #[serde(default = "legacy_metadata_mask")]
+    pub meta_mask: u8,
     /// Optional metadata-specific JSON models or texture overrides.
     #[serde(default)]
     pub meta_variants: BTreeMap<u8, BlockVariantVisual>,
     /// Geometry archetype hint for procedural BTA models when JSON is absent:
     /// `"cube"`, `"cross"`, `"fluid"`, `"stairs"`, `"slab"`, `"torch"`, `"fence"`, `"door"`, `"trapdoor"`, `"rail"`, `"fire"`, `"wire"`, `"layer"`, `"custom"`.
     pub archetype: String,
+}
+
+fn legacy_metadata_mask() -> u8 {
+    15
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -240,6 +294,20 @@ pub struct ItemModelBinding {
     pub item_id: u16,
     pub icon_texture: Option<String>,
     pub is_block_model: bool,
+    #[serde(default)]
+    pub should_render_3d: bool,
+    /// BTA item dispatcher class. Block items link to BlockModelBinding via ItemDef.block_id.
+    #[serde(default)]
+    pub model_class: String,
+    #[serde(default)]
+    pub gui_transform: Option<GuiModelTransform>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuiModelTransform {
+    pub translation: [f32; 3],
+    pub rotation: [f32; 3],
+    pub scale: [f32; 3],
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -24,6 +24,7 @@ pub const REGISTRY_JSON: &str = "registry.json";
 pub const REGISTRY_BIN: &str = "registry.bin";
 pub const MODELS_BIN: &str = "models.bin";
 pub const ATLAS_BIN: &str = "atlas_blocks.bin";
+pub const UI_ASSETS_BIN: &str = "ui_assets.bin";
 pub const GAMEPLAY_ASSETS_BIN: &str = "gameplay_assets.bin";
 pub const CURRENT_POINTER: &str = "current";
 pub const ASSETS_DIR: &str = "assets/minecraft";
@@ -44,6 +45,7 @@ pub const REQUIRED_FILES: &[&str] = &[
     MODELS_BIN,
     ATLAS_BIN,
     GAMEPLAY_ASSETS_BIN,
+    UI_ASSETS_BIN,
     ITEM_HINTS_JSON,
     FONT_TXT,
     BACKGROUNDS_JSON,
@@ -56,7 +58,8 @@ pub const REQUIRED_FILES: &[&str] = &[
 /// * 2: `BlockTextureArray` gained `cmask_bytes`/`emiss_bytes` (mask PNGs are no longer
 ///   layers); caches gained `font.txt`, `bg/`, and `item_render_hints.json`.
 /// * 3: Expanded registry layout and a binary index for splash text and gameplay sprites.
-pub const CACHE_FORMAT_VERSION: u32 = 3;
+/// * 4: Ordered creative stacks, subtype names, GUI model transforms and full GUI sprite index.
+pub const CACHE_FORMAT_VERSION: u32 = 4;
 
 /// Exact contents of a valid `ready.stamp`.
 pub fn ready_stamp_contents() -> String {

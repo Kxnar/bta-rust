@@ -78,7 +78,7 @@ fn live_prepare_and_warm_load() {
     .unwrap();
     std::fs::write(
         stale_dir.join(paths::READY_STAMP),
-        "bta-rust prepared cache\nschema=1\nformat=2\n",
+        "bta-rust prepared cache\nschema=1\nformat=3\n",
     )
     .unwrap();
     std::fs::write(stale_dir.join(paths::REGISTRY_BIN), b"stale registry").unwrap();
@@ -128,6 +128,7 @@ fn live_prepare_and_warm_load() {
     let assets = assets.unwrap();
     check_parity_assets(&assets);
     check_runtime_metadata(&assets);
+    check_creative_catalog(&assets);
     eprintln!(
         "WARM PreparedAssets::load best={best:.1}ms (binaries {:.1}ms, side {:.1}ms, visuals {:.1}ms, on-demand atlas={})",
         assets.timings.binaries.as_secs_f64() * 1e3,
@@ -215,6 +216,86 @@ fn live_prepare_and_warm_load() {
     }
 
     let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+fn check_creative_catalog(assets: &PreparedAssets) {
+    let registry = &assets.registry;
+    let catalog = &registry.creative_catalog;
+    assert_eq!(catalog.len(), 1008);
+    let counts: Vec<_> = catalog
+        .as_chunks::<36>()
+        .0
+        .iter()
+        .map(|page| page.iter().flatten().count())
+        .collect();
+    assert_eq!(
+        counts,
+        [
+            34, 29, 30, 28, 27, 27, 33, 36, 31, 26, 26, 26, 26, 26, 26, 26, 26, 30, 20, 30, 33, 31,
+            21, 16, 32, 34, 25, 12
+        ]
+    );
+    let mut tagged = 0;
+    assert_eq!(registry.subtype_keys.len(), registry.items.len());
+    for item in catalog.iter().flatten() {
+        assert!(item.count > 0);
+        assert!(!item.display_name.contains("Mystery Wood"));
+        assert_eq!(assets.lang.name_of(&item.item_key), item.display_name);
+        if item.nbt.is_empty() {
+            assert_eq!(
+                registry.display_name(item.id, item.meta),
+                Some(item.display_name.as_str())
+            );
+            assert_eq!(
+                assets.lang.item_stack_name(registry, item.id, item.meta),
+                Some(item.display_name.as_str())
+            );
+        } else {
+            let (_, root) = bta_core::nbt::read_named_root(item.nbt.as_slice()).unwrap();
+            assert!(root.as_compound().is_some_and(|tag| !tag.is_empty()));
+            tagged += 1;
+        }
+    }
+    assert_eq!(tagged, 10);
+    let find = |name| {
+        catalog
+            .iter()
+            .flatten()
+            .find(|s| s.display_name == name)
+            .unwrap()
+    };
+    assert_eq!(find("Pine Log").item_key, "tile.log.pine");
+    let planks = find("Red Wooden Planks");
+    assert_eq!(
+        registry.display_name(planks.id, planks.meta | 0x20),
+        Some("Red Wooden Planks")
+    );
+    let slab = find("Red Wooden Slab");
+    assert_eq!(
+        registry.display_name(slab.id, slab.meta | 2),
+        Some("Red Wooden Slab")
+    );
+    let visual = assets.item_block_visual(slab.id, slab.meta).unwrap();
+    let model = assets.visuals.model(visual).unwrap();
+    assert_eq!(model.id, "minecraft:block/slab/planks/red/lower");
+    assert!(model.elements.iter().all(|e| e.to[1] <= 8.0));
+    let binding = registry
+        .item_models
+        .iter()
+        .find(|m| m.item_id == slab.id)
+        .unwrap();
+    assert!(binding.should_render_3d && binding.gui_transform.is_some());
+    let water = find("Steel Water Bucket");
+    let lava = find("Steel Lava Bucket");
+    assert_eq!((water.id, water.meta), (lava.id, lava.meta));
+    assert_ne!(water.nbt, lava.nbt);
+    assert_ne!(water.icon_texture, lava.icon_texture);
+    eprintln!(
+        "creative: {} slots, {} stacks, {} gaps, {tagged} tagged",
+        catalog.len(),
+        counts.iter().sum::<usize>(),
+        catalog.iter().filter(|s| s.is_none()).count()
+    );
 }
 
 fn check_runtime_metadata(assets: &PreparedAssets) {
@@ -358,6 +439,7 @@ fn check_runtime_metadata(assets: &PreparedAssets) {
         "art/",
         "armor/",
         "gui/container/",
+        "gui/sprites/",
     ];
     for family in families {
         let prefix = format!("assets/minecraft/textures/{family}");
@@ -455,6 +537,55 @@ fn check_parity_assets(assets: &PreparedAssets) {
     assert!(g.title_backgrounds.len() >= 30);
     let bg = g.load_title_background(0).expect("title background 0");
     assert!(bg.width > 0 && bg.height > 0);
+
+    let creative = g.load_sprite("container/creative.png").unwrap();
+    assert_eq!(dims(&creative), (512, 512));
+    assert!(
+        g.load_sprite_scaling("sprites/widgets/slider/slider_background.png")
+            .unwrap()
+            .is_some()
+    );
+    let track = assets
+        .sounds
+        .resolve_event("music.original.overworld")
+        .into_iter()
+        .find(|s| s.title.as_deref() == Some("Living Mice"))
+        .unwrap();
+    assert_eq!(track.artist.as_deref(), Some("C418"));
+
+    // Every installed PNG in the sprites and containers families is checked against
+    // the jar index above. Decode representatives through the public lazy GUI API.
+    for path in [
+        "container/guidebook/cover.png",
+        "container/guidebook/guidebook.png",
+        "container/guidebook/mob.png",
+        "sprites/screen/guidebook/slot.png",
+        "sprites/widgets/switch/switch_disabled.png",
+        "sprites/widgets/slider/slider_highlighted.png",
+        "sprites/screen/creative/clear.png",
+        "sprites/screen/options/clear_highlighted.png",
+        "sprites/screen/stats/mined.png",
+        "sprites/misc/icon_reset.png",
+        "sprites/misc/button_reset.png",
+        "sprites/misc/button_support.png",
+        "sprites/misc/button_folder.png",
+        "sprites/misc/button_random.png",
+        "sprites/toast_music.png",
+        "sprites/hud/fire.png",
+        "sprites/hud/acid.png",
+        "sprites/hud/heart/vehicle/pig/full.png",
+    ] {
+        assert!(g.load_sprite(path).unwrap().width > 0, "{path}");
+    }
+    for row in 0..4 {
+        assert_eq!(
+            dims(
+                &g.load_sprite(&format!("sprites/hud/hotbar_selector{row}.png"))
+                    .unwrap()
+            ),
+            (6, 22)
+        );
+    }
 
     // Block masks.
     let atlas = &assets.atlas;
