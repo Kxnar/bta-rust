@@ -4,6 +4,7 @@
 use crate::{
     app::{self, Camera, FrameSummary, OpenedWorld, PlayOptions, RenderBenchOptions},
     config::GameConfig,
+    effects::{self, ClientEffects, FrameOptions},
     gui::{DebugInfo, GuiContext, GuiState, SystemInfo, UiInput},
     scenario::{self, Scenario, ScenarioReport, ScreenshotRequest, TempDir},
     streaming::{self, ChunkStreamer},
@@ -54,6 +55,7 @@ fn hud_list(
         info: hud.info,
         debug: Some(hud.debug),
         preparing: false,
+        tiles: None,
     };
     gui.draw(&mut list, w as f32, h as f32, &UiInput::default(), &mut ctx);
     list
@@ -79,25 +81,46 @@ fn debug_info(stats: Option<&FrameStats>, frames: &[f64], sim: &Sim, rd: u32) ->
 }
 
 /// Render one frame of the player's view (optionally with HUD) with the full
-/// simulation-driven details: BTA atmosphere, first-person hand, selection, mobs.
+/// simulation-driven details: BTA atmosphere, first-person hand, selection, mobs,
+/// plus the client effects (`RenderExtraState`: dimension, weather, particles,
+/// breaking cracks, vignette and screen overlays).
+#[allow(clippy::too_many_arguments)]
 fn render_view(
     renderer: &mut BtaRenderer,
     assets: &PreparedAssets,
     sim: &Sim,
+    fx: &mut ClientEffects,
     fov: f32,
     render_distance: u32,
     show_hand: bool,
     hud: Option<Hud<'_>>,
 ) -> Result<FrameStats> {
+    if hud.is_some() {
+        // HudIngame.renderVignette runs once per rendered HUD frame.
+        fx.step_vignette(effects::player_brightness(sim, 0.0));
+    }
+    let extra = fx.render_state(
+        sim,
+        0.0,
+        FrameOptions {
+            hud_visible: hud.is_some(),
+            vignette: true,
+            // Headless captures animate from the pinned world time (deterministic).
+            tick_animations: false,
+        },
+    );
+    let view = crate::camera::camera_view(&sim.world, app::View::of_player(sim), fx.camera);
+    let show_hand = show_hand && !fx.camera.is_third_person();
     let input = app::frame_input(
         sim,
-        app::View::of_player(sim),
+        view,
         fov,
         0.0,
         |id| renderer.item_icon_layer(id),
         show_hand,
     );
-    let details = app::frame_details(sim, render_distance, 0.0, show_hand);
+    let details = app::frame_details_for(sim, render_distance, 0.0, show_hand, &extra);
+    renderer.set_extra_state(extra);
     let ui = match hud {
         Some(hud) => hud_list(renderer, assets, sim, hud),
         None => UiDrawList::new(),
@@ -249,6 +272,12 @@ pub fn run_headless(
 
     let frames = opts.frames.unwrap_or(10).max(1);
     let warmup = 2.min(frames - 1);
+    let mut fx = ClientEffects::new(&sim);
+    if opts.hud {
+        // BtaVisualOracle renders its settle frames (HudIngame converging the
+        // vignette) before the capture; match the same total frame count.
+        fx.settle_vignette(&sim, effects::ORACLE_CAPTURE_FRAMES.saturating_sub(frames));
+    }
     let mut times = Vec::with_capacity(frames as usize);
     let mut submit = Vec::with_capacity(frames as usize);
     let mut last: Option<FrameStats> = None;
@@ -263,6 +292,7 @@ pub fn run_headless(
             &mut renderer,
             &assets,
             &sim,
+            &mut fx,
             opts.fov,
             opts.render_distance,
             opts.hud,
@@ -394,6 +424,8 @@ pub fn run_rendered_scenario(
         renderer.flush_all_meshes(&mut sim.world, sim.player.eye())?;
         let ready_ms = ms_since(t);
         let mut stats = None;
+        let mut fx = ClientEffects::new(sim);
+        fx.settle_vignette(sim, effects::ORACLE_CAPTURE_FRAMES - 3);
         for _ in 0..3 {
             let debug = debug_info(stats.as_ref(), &frame_times, sim, radius);
             let hud = opts.hud.then_some(Hud {
@@ -405,6 +437,7 @@ pub fn run_rendered_scenario(
                 &mut renderer,
                 &assets,
                 sim,
+                &mut fx,
                 opts.fov,
                 radius,
                 true,
@@ -588,6 +621,7 @@ pub fn render_bench(opts: &RenderBenchOptions) -> Result<RenderBenchReport> {
     let mut submit = 0.0;
     let mut quads = 0.0;
     let mut last = None;
+    let mut fx = ClientEffects::new(&sim);
     for _ in 0..opts.frames {
         let t = Instant::now();
         if opts.flythrough {
@@ -609,10 +643,14 @@ pub fn render_bench(opts: &RenderBenchOptions) -> Result<RenderBenchReport> {
             renderer.set_season(sim.seasons);
             renderer.sync_world(&mut sim.world, sim.player.eye())?;
         }
+        if opts.flythrough {
+            fx.tick(&sim, &[]);
+        }
         let stats = render_view(
             &mut renderer,
             &assets,
             &sim,
+            &mut fx,
             70.0,
             opts.render_distance,
             false,
@@ -741,7 +779,7 @@ mod tests {
         };
         let dir = std::env::var_os("BTA_PARITY_GUI_DIR")
             .map_or_else(|| PathBuf::from("/tmp/bta-parity-gui"), PathBuf::from);
-        match gallery::render(Arc::new(assets), &dir, 1280, 720) {
+        match gallery::render(crate::gui::sheets::shared(assets), &dir, 1280, 720) {
             Ok(shots) => {
                 for (name, path, colors) in shots {
                     println!("{name}: {} ({colors} colors)", path.display());
@@ -758,8 +796,9 @@ mod tests {
 #[cfg(test)]
 mod gallery {
     use super::*;
-    use crate::gui::{InvTab, Screen};
-    use bta_world::{ItemStack, inventory::block_item};
+    use crate::gui::{Screen, menu::MenuKind, screens::SignEdit};
+    use crate::tiles::{ClientTiles, Machine, MachineKind};
+    use bta_world::{BlockPos, ItemStack, inventory::block_item};
 
     fn find_item(reg: &bta_core::registry::RegistryBundle, needle: &str) -> Option<u16> {
         reg.items
@@ -771,7 +810,8 @@ mod gallery {
     struct Shot {
         name: &'static str,
         stack: Vec<Screen>,
-        tab: InvTab,
+        menu: MenuKind,
+        prep: fn(&mut GuiState),
         with_sim: bool,
         f3: bool,
         /// Cursor in logical GUI pixels.
@@ -877,10 +917,29 @@ mod gallery {
         let gx = ((lw - 176.0) / 2.0).floor();
         let gy = ((lh - 166.0) / 2.0).floor();
         let q = (lh / 4.0).floor();
+        fn no_prep(_: &mut GuiState) {}
+        fn chat_prep(g: &mut GuiState) {
+            g.chat_line("<Player> hello from BTA-Rust");
+            g.chat_line("§eAvailable commands:");
+            g.chat.input = "/time set no".into();
+        }
+        fn sign_prep(g: &mut GuiState) {
+            g.sign = Some(SignEdit {
+                pos: BlockPos { x: 0, y: 64, z: 0 },
+                lines: [
+                    "Welcome to".into(),
+                    "Better than".into(),
+                    "Adventure!".into(),
+                    String::new(),
+                ],
+                line: 2,
+            });
+        }
         let shot = |name, stack, mouse, with_sim, setup| Shot {
             name,
             stack,
-            tab: InvTab::Inventory,
+            menu: MenuKind::Player,
+            prep: no_prep,
             with_sim,
             f3: false,
             mouse,
@@ -931,7 +990,7 @@ mod gallery {
                 survival,
             ),
             Shot {
-                tab: InvTab::Crafting,
+                menu: MenuKind::Workbench(ORIGIN),
                 ..shot(
                     "crafting",
                     vec![Screen::Inventory],
@@ -941,7 +1000,7 @@ mod gallery {
                 )
             },
             Shot {
-                tab: InvTab::Creative,
+                menu: MenuKind::Creative,
                 ..shot(
                     "creative",
                     vec![Screen::Inventory],
@@ -950,6 +1009,79 @@ mod gallery {
                     creative_arm,
                 )
             },
+            Shot {
+                menu: MenuKind::Chest(ORIGIN, Some(ORIGIN)),
+                ..shot(
+                    "chest",
+                    vec![Screen::Inventory],
+                    [gx + 20.0, gy + 20.0],
+                    true,
+                    survival,
+                )
+            },
+            Shot {
+                menu: MenuKind::Furnace(ORIGIN),
+                ..shot(
+                    "furnace",
+                    vec![Screen::Inventory],
+                    [gx + 60.0, gy + 20.0],
+                    true,
+                    survival,
+                )
+            },
+            Shot {
+                menu: MenuKind::Machine(machine_pos(0), MachineKind::BlastFurnace),
+                ..shot(
+                    "blast_furnace",
+                    vec![Screen::Inventory],
+                    [gx, gy],
+                    true,
+                    survival,
+                )
+            },
+            Shot {
+                menu: MenuKind::Machine(machine_pos(1), MachineKind::Trommel),
+                ..shot("trommel", vec![Screen::Inventory], [gx, gy], true, survival)
+            },
+            Shot {
+                menu: MenuKind::Machine(machine_pos(2), MachineKind::Dispenser),
+                ..shot(
+                    "dispenser",
+                    vec![Screen::Inventory],
+                    [gx, gy],
+                    true,
+                    survival,
+                )
+            },
+            shot(
+                "guidebook",
+                vec![Screen::Guidebook],
+                [cx - 120.0, 50.0],
+                true,
+                survival,
+            ),
+            shot(
+                "achievements",
+                vec![Screen::Achievements],
+                [cx, q],
+                true,
+                survival,
+            ),
+            Shot {
+                prep: chat_prep,
+                ..shot("chat", vec![Screen::Chat], [0.0, 0.0], true, survival)
+            },
+            Shot {
+                prep: sign_prep,
+                ..shot("sign", vec![Screen::SignEdit], [0.0, 0.0], true, survival)
+            },
+            shot(
+                "controls",
+                vec![Screen::Pause, Screen::Options, Screen::Controls],
+                [cx - 120.0, 40.0],
+                true,
+                creative_arm,
+            ),
             shot("death", vec![Screen::Death], [cx, q + 82.0], true, dead),
             shot("hud_survival", vec![], [0.0, 0.0], true, survival),
             shot("hud_creative_arm", vec![], [0.0, 0.0], true, creative_arm),
@@ -961,6 +1093,24 @@ mod gallery {
         ];
         r.set_season(sim.seasons);
         r.flush_all_meshes(&mut sim.world, sim.player.eye())?;
+        let mut tiles = ClientTiles::default();
+        let reg = sim.registry.clone();
+        let item = |ns: &str| find_item(&reg, ns);
+        let mut blast = Machine::new(MachineKind::BlastFurnace);
+        blast.slots[0] = item("item/ingot_iron").map(|id| ItemStack::new(id, 12));
+        blast.slots[2] = item("item/nethercoal").map(|id| ItemStack::new(id, 5));
+        blast.slots[3] = item("item/ingot_steel").map(|id| ItemStack::new(id, 3));
+        (blast.burn_ticks, blast.max_burn_ticks, blast.cook_ticks) = (900, 1600, 60);
+        tiles.insert_machine(machine_pos(0), blast);
+        let mut trommel = Machine::new(MachineKind::Trommel);
+        trommel.slots[0] = block("gravel").map(|id| ItemStack::new(id, 32));
+        trommel.slots[4] = item("item/coal").map(|id| ItemStack::new(id, 8));
+        (trommel.burn_ticks, trommel.max_burn_ticks) = (700, 1600);
+        tiles.insert_machine(machine_pos(1), trommel);
+        let mut disp = Machine::new(MachineKind::Dispenser);
+        disp.slots[4] = item("ammo_arrow").map(|id| ItemStack::new(id, 64));
+        tiles.insert_machine(machine_pos(2), disp);
+        let fx = crate::effects::ClientEffects::new(&sim);
         let mut out = vec![];
         for s in shots {
             sim.player.creative = true;
@@ -977,7 +1127,9 @@ mod gallery {
             let scale = crate::gui::gui_scale(width as f32, height as f32);
             let mut gui = GuiState::default();
             gui.stack = s.stack.clone();
-            gui.tab = s.tab;
+            gui.menu.kind = s.menu;
+            gui.menu.craft[4] = block("log_oak").map(|id| ItemStack::new(id, 1));
+            (s.prep)(&mut gui);
             gui.show_f3 = s.f3;
             gui.refresh_worlds(sample_worlds(), vec![]);
             gui.selected_world = Some(0);
@@ -999,8 +1151,10 @@ mod gallery {
                 info: &info,
                 debug: Some(&debug),
                 preparing: false,
+                tiles: Some(&tiles),
             };
             gui.draw(&mut list, width as f32, height as f32, &input, &mut ctx);
+            r.set_extra_state(fx.render_state(&sim, 0.0, Default::default()));
             if let Some(i) = gui.backdrop {
                 r.set_title_backdrop(i)?;
             }
@@ -1022,6 +1176,16 @@ mod gallery {
             out.push((s.name, path, distinct.len()));
         }
         Ok(out)
+    }
+
+    const ORIGIN: BlockPos = BlockPos { x: 0, y: 0, z: 0 };
+
+    fn machine_pos(i: i32) -> BlockPos {
+        BlockPos {
+            x: 1000 + i,
+            y: 0,
+            z: 0,
+        }
     }
 
     fn sample_worlds() -> Vec<crate::config::WorldSummary> {

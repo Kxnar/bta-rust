@@ -7,10 +7,20 @@ use std::sync::mpsc::{SyncSender, sync_channel};
 
 use bta_assets::PreparedAssets;
 
+mod music;
 mod playback;
+
+pub use music::{MusicAction, MusicContext, MusicDirector};
 
 const MAX_VOICES: usize = 32;
 const ROLLOFF_DISTANCE: f32 = 16.0;
+
+/// Volume category (BTA's Music and Sound sliders under the master volume).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Category {
+    Sound,
+    Music,
+}
 
 struct PlayRequest {
     event: String,
@@ -18,27 +28,44 @@ struct PlayRequest {
     pitch: f32,
 }
 
+enum Request {
+    Play(PlayRequest),
+    /// Start a music track (replacing any playing one), or stop with `None`.
+    Music(Option<String>),
+}
+
 struct Controls {
     volume: AtomicU32,
+    sound: AtomicU32,
+    music: AtomicU32,
     muted: AtomicBool,
     available: AtomicBool,
     active_voices: AtomicUsize,
+    music_playing: AtomicBool,
 }
 
 impl Controls {
-    fn gain(&self) -> f32 {
+    fn master(&self) -> f32 {
         if self.muted.load(Relaxed) {
             0.0
         } else {
             f32::from_bits(self.volume.load(Relaxed))
         }
     }
+
+    fn gain(&self) -> f32 {
+        self.master() * f32::from_bits(self.sound.load(Relaxed))
+    }
+
+    fn music_gain(&self) -> f32 {
+        self.master() * f32::from_bits(self.music.load(Relaxed))
+    }
 }
 
 /// Non-blocking handle to a background audio worker. Dropping it closes the
 /// request queue and lets the worker release the output device.
 pub struct AudioEngine {
-    requests: Option<SyncSender<PlayRequest>>,
+    requests: Option<SyncSender<Request>>,
     controls: Arc<Controls>,
 }
 
@@ -48,9 +75,12 @@ impl AudioEngine {
     pub fn new(assets: &PreparedAssets, headless: bool) -> Self {
         let controls = Arc::new(Controls {
             volume: AtomicU32::new(1.0_f32.to_bits()),
+            sound: AtomicU32::new(1.0_f32.to_bits()),
+            music: AtomicU32::new(1.0_f32.to_bits()),
             muted: AtomicBool::new(false),
             available: AtomicBool::new(false),
             active_voices: AtomicUsize::new(0),
+            music_playing: AtomicBool::new(false),
         });
         let requests = if headless {
             None
@@ -83,12 +113,57 @@ impl AudioEngine {
             && pitch.is_finite()
             && pitch > 0.0
         {
-            let _ = requests.try_send(PlayRequest {
+            let _ = requests.try_send(Request::Play(PlayRequest {
                 event: event_name.to_owned(),
                 volume,
                 pitch,
-            });
+            }));
         }
+    }
+
+    /// Start a music event (`music.bta.overworld`...), replacing the current track.
+    pub fn play_music(&self, event_name: &str) {
+        if let Some(requests) = &self.requests
+            && self.is_available()
+        {
+            self.controls.music_playing.store(true, Relaxed);
+            if requests
+                .try_send(Request::Music(Some(event_name.to_owned())))
+                .is_err()
+            {
+                self.controls.music_playing.store(false, Relaxed);
+            }
+        }
+    }
+
+    pub fn stop_music(&self) {
+        if let Some(requests) = &self.requests {
+            let _ = requests.try_send(Request::Music(None));
+        }
+    }
+
+    /// Whether a music track is playing (or was just requested).
+    pub fn is_music_playing(&self) -> bool {
+        self.controls.music_playing.load(Relaxed)
+    }
+
+    /// Set a category volume (0..1) under the master volume, live.
+    pub fn set_category_volume(&self, category: Category, volume: f32) {
+        if !volume.is_finite() {
+            return;
+        }
+        let v = volume.clamp(0.0, 1.0).to_bits();
+        match category {
+            Category::Sound => self.controls.sound.store(v, Relaxed),
+            Category::Music => self.controls.music.store(v, Relaxed),
+        }
+    }
+
+    pub fn category_volume(&self, category: Category) -> f32 {
+        f32::from_bits(match category {
+            Category::Sound => self.controls.sound.load(Relaxed),
+            Category::Music => self.controls.music.load(Relaxed),
+        })
     }
 
     /// Play with linear distance attenuation, reaching silence at 16 blocks.
@@ -168,6 +243,50 @@ impl AudioEngine {
     }
 }
 
+/// What happened to a block, for its `StepSound`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockSoundKind {
+    Step,
+    Break,
+    Place,
+    /// Mining progress tick (every 4 ticks while digging).
+    Hit,
+}
+
+/// `(event, volume, pitch)` for a block's `step_sound` key (`step.stone`...), like
+/// `StepSound.getBreakSound` (glass shatters, sand breaks with gravel) and the
+/// volume/pitch factors `World.playSoundEffect` callers use.
+pub fn block_sound(step_sound: &str, kind: BlockSoundKind) -> Option<(&str, f32, f32)> {
+    if step_sound.is_empty() {
+        return None;
+    }
+    Some(match kind {
+        BlockSoundKind::Step => (step_sound, 0.15, 1.0),
+        BlockSoundKind::Hit => (step_sound, 0.25, 0.5),
+        BlockSoundKind::Break => match step_sound {
+            "step.crystal" => ("random.glass", 1.0, 0.8),
+            "step.sand" => ("step.gravel", 1.0, 0.8),
+            s => (s, 1.0, 0.8),
+        },
+        BlockSoundKind::Place => (step_sound, 1.0, 0.8),
+    })
+}
+
+impl AudioEngine {
+    /// Play a block's step/break/place/hit sound from its `step_sound` key.
+    pub fn play_step_sound(
+        &self,
+        step_sound: &str,
+        kind: BlockSoundKind,
+        pos: [f32; 3],
+        listener: [f32; 3],
+    ) {
+        if let Some((event, volume, pitch)) = block_sound(step_sound, kind) {
+            self.play_positional(event, pos, listener, volume, pitch);
+        }
+    }
+}
+
 fn distance_gain(sound_pos: [f32; 3], listener_pos: [f32; 3]) -> f32 {
     let [x, y, z] = std::array::from_fn(|i| sound_pos[i] - listener_pos[i]);
     let distance = x.hypot(y).hypot(z);
@@ -181,6 +300,23 @@ fn distance_gain(sound_pos: [f32; 3], listener_pos: [f32; 3]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn block_sounds_follow_step_sound_rules() {
+        assert_eq!(
+            block_sound("step.crystal", BlockSoundKind::Break),
+            Some(("random.glass", 1.0, 0.8))
+        );
+        assert_eq!(
+            block_sound("step.sand", BlockSoundKind::Break).map(|s| s.0),
+            Some("step.gravel")
+        );
+        assert_eq!(
+            block_sound("step.grass", BlockSoundKind::Step),
+            Some(("step.grass", 0.15, 1.0))
+        );
+        assert_eq!(block_sound("", BlockSoundKind::Place), None);
+    }
 
     #[test]
     fn positional_gain_rolls_off_in_three_dimensions() {

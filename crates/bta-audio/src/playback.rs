@@ -11,12 +11,12 @@ use bta_core::rng::JavaRandom;
 use rodio::mixer::Mixer;
 use rodio::{Decoder, OutputStreamBuilder, Sink, Source};
 
-use crate::{Controls, MAX_VOICES, PlayRequest};
+use crate::{Controls, MAX_VOICES, PlayRequest, Request};
 
 const UPDATE_INTERVAL: Duration = Duration::from_millis(10);
 type SoundBytes = Arc<[u8]>;
 
-pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<PlayRequest>) {
+pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<Request>) {
     let failed = Arc::new(AtomicBool::new(false));
     let stream_failed = Arc::clone(&failed);
     let stream = OutputStreamBuilder::from_default_device().and_then(|builder| {
@@ -43,11 +43,17 @@ pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<
         .map_or(0, |elapsed| elapsed.as_nanos() as i64);
     let mut rng = JavaRandom::new(seed);
     let mut gain = controls.gain();
+    let mut music_gain = controls.music_gain();
+    let mut music: Option<Voice> = None;
     controls.available.store(!failed.load(Relaxed), Relaxed);
 
     while !failed.load(Relaxed) {
         let request = requests.recv_timeout(UPDATE_INTERVAL);
         voices.retain(|voice: &Voice| !voice.sink.empty());
+        if music.as_ref().is_some_and(|m| m.sink.empty()) {
+            music = None;
+            controls.music_playing.store(false, Relaxed);
+        }
         let new_gain = controls.gain();
         if new_gain != gain {
             gain = new_gain;
@@ -55,15 +61,42 @@ pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<
                 voice.sink.set_volume((voice.volume * gain).min(1.0));
             }
         }
+        let new_music_gain = controls.music_gain();
+        if new_music_gain != music_gain {
+            music_gain = new_music_gain;
+            if let Some(m) = &music {
+                m.sink.set_volume((m.volume * music_gain).min(1.0));
+            }
+        }
         match request {
-            Ok(request) if gain > 0.0 => {
+            Ok(Request::Play(request)) if gain > 0.0 => {
                 start_voice(&mut voices, || {
                     let sound = resolve(sounds, &request, &mut rng)?;
                     let decoder = load_sound(sounds, &mut cache, sound.file)?;
                     Some(Voice::new(stream.mixer(), decoder, sound, gain))
                 });
             }
-            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
+            Ok(Request::Music(event)) => {
+                if let Some(m) = music.take() {
+                    m.sink.stop();
+                }
+                let track = event.and_then(|event| {
+                    let request = PlayRequest {
+                        event,
+                        volume: 1.0,
+                        pitch: 1.0,
+                    };
+                    let sound = resolve(sounds, &request, &mut rng)?;
+                    // Music streams from disk: tracks are minutes long.
+                    let path = sounds.find_file(sound.file)?;
+                    let file = std::fs::File::open(path).ok()?;
+                    let decoder = Decoder::new_vorbis(std::io::BufReader::new(file)).ok()?;
+                    Some(Voice::new(stream.mixer(), decoder, sound, music_gain))
+                });
+                controls.music_playing.store(track.is_some(), Relaxed);
+                music = track;
+            }
+            Ok(Request::Play(_)) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
         controls.active_voices.store(voices.len(), Relaxed);
@@ -71,6 +104,7 @@ pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<
 
     controls.available.store(false, Relaxed);
     controls.active_voices.store(0, Relaxed);
+    controls.music_playing.store(false, Relaxed);
 }
 
 fn start_voice(voices: &mut Vec<Voice>, create: impl FnOnce() -> Option<Voice>) {
@@ -335,6 +369,25 @@ mod tests {
             assert!(samples > 0, "{} decoded no samples", sound.file);
             println!("BTA {event} -> {} ({samples} decoded samples)", sound.file);
         }
+        // Music streams from disk.
+        for event in [
+            "music.bta.overworld",
+            "music.bta.nether",
+            "music.bta.underground",
+            "music.original.overworld",
+        ] {
+            let sound = resolve(&assets.sounds, &request(event), &mut rng)
+                .unwrap_or_else(|| panic!("{event} did not resolve"));
+            assert!(
+                assets.sounds.find_file(sound.file).is_some(),
+                "{} missing",
+                sound.file
+            );
+        }
+        engine.set_category_volume(crate::Category::Music, 0.25);
+        assert_eq!(engine.category_volume(crate::Category::Music), 0.25);
+        engine.play_music("music.bta.overworld");
+        assert!(!engine.is_music_playing());
         engine.play_event("missing.event", 1.0, 1.0);
         engine.play_block_sound("glass", true, Some([0.0; 3]), [0.0; 3]);
         assert_eq!(engine.active_voice_count(), 0);

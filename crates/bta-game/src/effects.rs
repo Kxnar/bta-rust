@@ -1,0 +1,805 @@
+//! Per-session client effects that feed [`bta_render::RenderExtraState`].
+//!
+//! [`ClientEffects`] mirrors the client-only state BTA keeps outside the simulation:
+//! `HudIngame.prevVignetteBrightness`, the F5 perspective, `EffectRenderer` particles
+//! and `WorldClient.randomDisplayUpdates`, lightning bolts, the hurt flash
+//! (`hurtTime`/`attackedAtYaw`), `timeInPortal`, fire ticks and the limb-swing /
+//! body-yaw animation of the local player model. It is ticked with the 20 Hz
+//! simulation and sampled every frame with the partial tick.
+
+use crate::{camera::CameraMode, particles::ParticleSystem};
+use bta_core::registry::RegistryBundle;
+use bta_render::{
+    ArmorMaterial, Dimension, LightningBolt, PlayerModel, RenderExtraState, ScreenEffects,
+    WeatherState,
+};
+use bta_world::{BlockPos, Sim, SimEvent, Weather, ids, inventory::block_item};
+use glam::DVec3;
+
+/// Ticks BTA's `hurtTime` runs after damage (`maxHurtTime`).
+pub const MAX_HURT_TIME: u8 = 10;
+/// `WorldClient.randomDisplayUpdates`: random blocks sampled per tick in a 16-block box.
+const DISPLAY_SAMPLES: usize = 1000;
+const DISPLAY_RADIUS: i32 = 16;
+/// Frames `BtaVisualOracle` renders before a capture (80 settle frames + the final one).
+pub const ORACLE_CAPTURE_FRAMES: u32 = 81;
+
+/// A sound cue raised by a client effect (played by the app's audio engine).
+#[derive(Clone, Debug, PartialEq)]
+pub struct SoundCue {
+    pub key: &'static str,
+    pub pos: Option<DVec3>,
+    pub volume: f32,
+    pub pitch: f32,
+}
+
+impl SoundCue {
+    fn at(key: &'static str, pos: DVec3, volume: f32, pitch: f32) -> Self {
+        Self {
+            key,
+            pos: Some(pos),
+            volume,
+            pitch,
+        }
+    }
+    fn ui(key: &'static str, volume: f32, pitch: f32) -> Self {
+        Self {
+            key,
+            pos: None,
+            volume,
+            pitch,
+        }
+    }
+}
+
+/// How the current frame is presented.
+#[derive(Clone, Copy, Debug)]
+pub struct FrameOptions {
+    /// HUD drawn (F1 not toggled, not in a full-screen menu).
+    pub hud_visible: bool,
+    /// `GameSettings.VIGNETTE`.
+    pub vignette: bool,
+    /// Drive water/lava/fire/portal animation from `sim.ticks` instead of world time.
+    pub tick_animations: bool,
+}
+
+impl Default for FrameOptions {
+    fn default() -> Self {
+        Self {
+            hud_visible: true,
+            vignette: true,
+            tick_animations: true,
+        }
+    }
+}
+
+/// Block ids resolved from the registry (with the BTA 8.0.1 numeric fallbacks).
+#[derive(Clone, Debug)]
+struct FxIds {
+    torch: u16,
+    redstone_torch: u16,
+    furnaces_active: [u16; 3],
+    fire: [u16; 3],
+    portal: [u16; 2],
+    fireflies: [(u16, [f32; 3]); 4],
+    pumpkin_items: [u16; 2],
+}
+
+impl FxIds {
+    fn new(reg: &RegistryBundle) -> Self {
+        let id = |ns: &str, fallback: u16| {
+            reg.blocks
+                .iter()
+                .find(|b| b.namespace_id == ns)
+                .map_or(fallback, |b| b.id)
+        };
+        let b = |n: &str, f: u16| id(&format!("minecraft:block/{n}"), f);
+        Self {
+            torch: b("torch_coal", ids::TORCH_COAL),
+            redstone_torch: b("torch_redstone_active", 461),
+            furnaces_active: [
+                b("furnace_stone_active", 661),
+                b("furnace_blast_active", 663),
+                b("trommel_active", 671),
+            ],
+            fire: [b("fire", 630), b("fire_cold", 633), b("fire_sulfuric", 634)],
+            portal: [b("portal_nether", 830), b("portal_drift", 831)],
+            fireflies: [
+                (b("lantern_firefly_green", 870), [0.6, 1.0, 0.3]),
+                (b("lantern_firefly_blue", 871), [0.3, 0.7, 1.0]),
+                (b("lantern_firefly_orange", 872), [1.0, 0.6, 0.2]),
+                (b("lantern_firefly_red", 873), [1.0, 0.25, 0.2]),
+            ],
+            pumpkin_items: [
+                block_item(reg, b("pumpkin_carved_idle", 791)),
+                block_item(reg, b("pumpkin_redstone", 793)),
+            ],
+        }
+    }
+}
+
+/// `World.getLightBrightness` ramp: `(1 - f) / (f * 3 + 1) * (1 - min) + min`.
+pub fn brightness_ramp(level: u8, min: f32) -> f32 {
+    let f = 1.0 - f32::from(level.min(15)) / 15.0;
+    (1.0 - f) / (f * 3.0 + 1.0) * (1.0 - min) + min
+}
+
+fn block_at(p: DVec3) -> BlockPos {
+    BlockPos {
+        x: p.x.floor() as i32,
+        y: p.y.floor() as i32,
+        z: p.z.floor() as i32,
+    }
+}
+
+/// `Entity.getBrightness` for the local player: light at 66% of the body height.
+pub fn player_brightness(sim: &Sim, partial: f32) -> f32 {
+    let p = sim.player.position;
+    let pos = block_at(DVec3::new(p.x, p.y + 1.8 * 0.66, p.z));
+    let kind = sim.world.generator.world_type;
+    let light = sim.world.packed_light(pos);
+    let sky = if kind.has_sky() { light >> 4 } else { 0 };
+    let level = sky
+        .saturating_sub(sim.sky_darkness(partial))
+        .max(light & 15);
+    brightness_ramp(level, if kind.is_nether() { 0.15 } else { 0.05 })
+}
+
+/// Which dimension tag drives sky and fog.
+pub fn dimension_of(sim: &Sim) -> Dimension {
+    if sim.dimension == 1 || sim.world.generator.world_type.is_nether() {
+        Dimension::Nether
+    } else {
+        Dimension::Overworld
+    }
+}
+
+/// Armor model material from an armor item's namespace id.
+pub fn armor_material(reg: &RegistryBundle, item: u16) -> Option<ArmorMaterial> {
+    let ns = &reg.items.iter().find(|i| i.id == item)?.namespace_id;
+    if !ns.contains("armor_") {
+        return None;
+    }
+    Some(if ns.contains("leather") {
+        ArmorMaterial::Leather
+    } else if ns.contains("chain") {
+        ArmorMaterial::Chain
+    } else if ns.contains("gold") {
+        ArmorMaterial::Gold
+    } else if ns.contains("diamond") {
+        ArmorMaterial::Diamond
+    } else if ns.contains("steel") {
+        ArmorMaterial::Steel
+    } else {
+        ArmorMaterial::Iron
+    })
+}
+
+/// Precipitation state at the player for the renderer.
+pub fn weather_state(sim: &Sim) -> WeatherState {
+    let w = sim.weather();
+    let eye = block_at(sim.player.eye());
+    let local = sim
+        .world
+        .biome_at(eye)
+        .and_then(|biome| w.current.precipitation(biome))
+        .or_else(|| {
+            // Unloaded biome: fall back to the weather's own precipitation kind.
+            w.current.precipitation("minecraft:overworld.plains")
+        });
+    let strength = w.strength().clamp(0.0, 1.0);
+    WeatherState {
+        precipitation: if local.is_some() { strength } else { 0.0 },
+        snow: matches!(local, Some(Weather::Snow | Weather::WinterSnow)),
+        thunder: if matches!(w.current, Weather::Storm | Weather::BloodRain) {
+            strength
+        } else {
+            0.0
+        },
+        fog_distance_multiplier: w.current.fog_distance_multiplier(),
+    }
+}
+
+/// `Sim::atmosphere` already applies `Weather.modifySkyColor`; the renderer desaturates
+/// again from `WeatherState::precipitation`. Pre-apply the inverse of the renderer's
+/// linear map (Sherman-Morrison) so the sky gets BTA's single desaturation.
+pub fn compensate_sky(sky: [f32; 3], precipitation: f32) -> [f32; 3] {
+    let p = precipitation.clamp(0.0, 1.0);
+    if p <= 0.0 {
+        return sky;
+    }
+    let k = 1.0 - p * 0.75;
+    let c = 0.6 * (1.0 - k);
+    let dot = sky[0] * 0.3 + sky[1] * 0.59 + sky[2] * 0.11;
+    let s = c * dot / (k + c);
+    sky.map(|y| ((y - s) / k).max(0.0))
+}
+
+/// Client-side effect state for one play session.
+pub struct ClientEffects {
+    pub camera: CameraMode,
+    pub particles: ParticleSystem,
+    ids: FxIds,
+    /// `HudIngame.prevVignetteBrightness` (starts at 1).
+    vignette: f32,
+    bolts: Vec<(LightningBolt, u8)>,
+    hurt_time: u8,
+    hurt_yaw: f32,
+    last_health: i32,
+    was_dead: bool,
+    portal: f32,
+    prev_portal: f32,
+    fire_ticks: u32,
+    limb_swing: f32,
+    prev_limb_swing: f32,
+    limb_amount: f32,
+    prev_limb_amount: f32,
+    body_yaw: f32,
+    prev_body_yaw: f32,
+    pos: DVec3,
+    prev_pos: DVec3,
+    in_water: bool,
+    last_fall: f64,
+    cues: Vec<SoundCue>,
+    /// Separate stream for ambient sound rolls so audio never perturbs particles.
+    sound_rng: bta_core::rng::JavaRandom,
+    /// `EntityRenderer.rainSoundCounter`.
+    rain_sound_counter: i32,
+}
+
+impl ClientEffects {
+    pub fn new(sim: &Sim) -> Self {
+        let pos = sim.player.position;
+        let seed = sim.world.generator.seed ^ 0x2545_f491;
+        Self {
+            camera: CameraMode::FirstPerson,
+            particles: ParticleSystem::new(seed),
+            ids: FxIds::new(&sim.registry),
+            vignette: 1.0,
+            bolts: vec![],
+            hurt_time: 0,
+            hurt_yaw: 0.0,
+            last_health: sim.player.health,
+            was_dead: sim.player.dead,
+            portal: 0.0,
+            prev_portal: 0.0,
+            fire_ticks: 0,
+            limb_swing: 0.0,
+            prev_limb_swing: 0.0,
+            limb_amount: 0.0,
+            prev_limb_amount: 0.0,
+            body_yaw: sim.player.yaw,
+            prev_body_yaw: sim.player.yaw,
+            pos,
+            prev_pos: pos,
+            in_water: false,
+            last_fall: 0.0,
+            cues: vec![],
+            sound_rng: bta_core::rng::JavaRandom::new(seed ^ 0x5eed),
+            rain_sound_counter: 0,
+        }
+    }
+
+    /// Sound cues raised since the last call.
+    pub fn take_cues(&mut self) -> Vec<SoundCue> {
+        std::mem::take(&mut self.cues)
+    }
+
+    pub fn vignette(&self) -> f32 {
+        self.vignette
+    }
+
+    pub fn hurt_time(&self) -> u8 {
+        self.hurt_time
+    }
+
+    /// `HudIngame.renderVignette`: converge 1% per rendered frame toward `1 - brightness`.
+    pub fn step_vignette(&mut self, brightness: f32) {
+        let target = (1.0 - brightness).clamp(0.0, 1.0);
+        self.vignette += (target - self.vignette) * 0.01;
+    }
+
+    /// Run `frames` vignette updates (what the Java oracle renders before a capture).
+    pub fn settle_vignette(&mut self, sim: &Sim, frames: u32) {
+        let b = player_brightness(sim, 0.0);
+        for _ in 0..frames {
+            self.step_vignette(b);
+        }
+    }
+
+    /// Reset per-dimension state after a portal trip or respawn.
+    pub fn reset_world_state(&mut self) {
+        self.particles.clear();
+        self.bolts.clear();
+        self.portal = 0.0;
+        self.prev_portal = 0.0;
+    }
+
+    /// Advance one 20 Hz game tick after `sim.step` produced `events`.
+    pub fn tick(&mut self, sim: &Sim, events: &[SimEvent]) {
+        let p = &sim.player;
+        self.prev_pos = self.pos;
+        self.pos = p.position;
+        self.prev_portal = self.portal;
+        self.prev_limb_swing = self.limb_swing;
+        self.prev_limb_amount = self.limb_amount;
+        self.prev_body_yaw = self.body_yaw;
+        self.hurt_time = self.hurt_time.saturating_sub(1);
+        self.bolts.retain_mut(|(_, life)| {
+            *life = life.saturating_sub(1);
+            *life > 0
+        });
+
+        // Limb swing (EntityLiving.onUpdate) and body yaw (renderYawOffset).
+        let d = self.pos - self.prev_pos;
+        let dist = (d.x * d.x + d.z * d.z).sqrt() as f32;
+        let target = (dist * 4.0).min(1.0);
+        self.limb_amount += (target - self.limb_amount) * 0.4;
+        self.limb_swing += self.limb_amount;
+        let head = p.yaw;
+        let mut body = self.body_yaw;
+        if dist > 0.05 {
+            let walk = (d.z.atan2(d.x) as f32).to_degrees() - 90.0;
+            body += wrap_degrees(walk - body) * 0.3;
+        }
+        let diff = wrap_degrees(head - body).clamp(-75.0, 75.0);
+        self.body_yaw = head - diff;
+
+        // Damage flash, hurt/fall/death sounds.
+        let eye = p.eye();
+        if p.health < self.last_health && !p.dead {
+            self.hurt_time = MAX_HURT_TIME;
+            self.hurt_yaw = 0.0;
+            let key = if self.last_fall > 3.0 {
+                if self.last_fall > 6.0 {
+                    "damage.fallbig"
+                } else {
+                    "damage.fallsmall"
+                }
+            } else {
+                "mob.player.neutral.hurt"
+            };
+            self.cues.push(SoundCue::ui(key, 1.0, 1.0));
+        } else if p.health > self.last_health && self.camera.is_third_person() {
+            self.particles.heart(eye + DVec3::new(0.0, 0.6, 0.0));
+        }
+        if p.dead && !self.was_dead {
+            self.cues
+                .push(SoundCue::ui("mob.player.neutral.death", 1.0, 1.0));
+        }
+        self.was_dead = p.dead;
+        self.last_health = p.health;
+        self.last_fall = p.fall_distance;
+
+        // Block debris and mining fragments.
+        for e in events {
+            if let SimEvent::BlockBroken { pos, id } = *e {
+                self.particles.block_destroyed(pos, id, 0);
+            }
+        }
+        if let Some(m) = sim.mining
+            && sim.ticks.is_multiple_of(4)
+        {
+            let normal = sim.target().map_or([0, 1, 0], |h| {
+                use bta_core::pos::Direction::*;
+                match h.face {
+                    Down => [0, -1, 0],
+                    Up => [0, 1, 0],
+                    North => [0, 0, -1],
+                    South => [0, 0, 1],
+                    West => [-1, 0, 0],
+                    East => [1, 0, 0],
+                }
+            });
+            self.particles
+                .block_hit(m.pos, m.block, sim.world.meta(m.pos), normal);
+        }
+
+        // Fire on the player, lava, portals and water entry.
+        let feet = block_at(p.position);
+        let feet_id = sim.world.block(feet);
+        let eye_id = sim.world.block(block_at(eye));
+        let lava = |id| matches!(id, ids::FLUID_LAVA_FLOWING | ids::FLUID_LAVA_STILL);
+        let water = |id| matches!(id, ids::FLUID_WATER_FLOWING | ids::FLUID_WATER_STILL);
+        if lava(feet_id) || lava(eye_id) {
+            self.fire_ticks = 600;
+        } else if self.ids.fire.contains(&feet_id) {
+            self.fire_ticks = self.fire_ticks.max(160);
+        }
+        if water(feet_id) || water(eye_id) || p.creative || p.dead {
+            self.fire_ticks = 0;
+        }
+        self.fire_ticks = self.fire_ticks.saturating_sub(1);
+        if self.ids.portal.contains(&feet_id) || self.ids.portal.contains(&eye_id) {
+            if self.portal == 0.0 {
+                self.cues.push(SoundCue::ui(
+                    "portal.trigger",
+                    1.0,
+                    self.particles.rng().next_float() * 0.4 + 0.8,
+                ));
+            }
+            self.portal = (self.portal + 0.0125).min(1.0);
+        } else {
+            self.portal = (self.portal - 0.05).max(0.0);
+        }
+        let now_in_water = water(feet_id);
+        if now_in_water && !self.in_water && !p.dead {
+            // Entity.handleWaterMovement: splash sound plus bubbles and splashes.
+            let speed = (p.velocity.length() as f32 * 0.2).clamp(0.05, 1.0);
+            self.cues
+                .push(SoundCue::at("random.splash", p.position, speed, 1.0));
+            let surface = feet.y as f64 + 1.0;
+            for _ in 0..13 {
+                let rng = self.particles.rng();
+                let (ox, oz) = (rng.next_double() * 1.2 - 0.6, rng.next_double() * 1.2 - 0.6);
+                let base = DVec3::new(p.position.x + ox, surface, p.position.z + oz);
+                self.particles.bubble(base - DVec3::Y * 0.2);
+                self.particles.splash(base);
+            }
+        }
+        self.in_water = now_in_water;
+        if water(eye_id) && sim.ticks.is_multiple_of(20) {
+            self.particles.bubble(eye + DVec3::new(0.0, -0.2, 0.0));
+        }
+
+        // Lightning bolts and thunder.
+        let w = sim.weather();
+        if let Some(strike) = w.lightning_strike {
+            let pos = DVec3::new(
+                strike.x as f64 + 0.5,
+                strike.y as f64,
+                strike.z as f64 + 0.5,
+            );
+            let seed = self.particles.rng().next_long();
+            self.bolts.push((LightningBolt { pos, seed }, 8));
+            let dist = pos.distance(eye) as f32;
+            let pitch = 0.8 + self.particles.rng().next_float() * 0.2;
+            self.cues.push(SoundCue::ui(
+                "ambient.weather.thunder",
+                (10000.0 / (dist * dist).max(1.0)).clamp(0.2, 1.0),
+                pitch,
+            ));
+            self.cues
+                .push(SoundCue::at("random.explode", pos, 2.0, 0.6));
+        }
+        self.rain_splashes(sim);
+        self.random_display_ticks(sim);
+        self.particles.tick(&sim.world);
+    }
+
+    /// `WorldRenderer.addRainParticles`: `100 * rain^2` splashes within 10 blocks.
+    fn rain_splashes(&mut self, sim: &Sim) {
+        let ws = weather_state(sim);
+        if ws.precipitation <= 0.0 || ws.snow {
+            return;
+        }
+        let count = (100.0 * ws.precipitation * ws.precipitation) as usize;
+        let eye = sim.player.eye();
+        let mut sound_at: Option<DVec3> = None;
+        let mut hits = 0u32;
+        let (cx, cy, cz) = (
+            eye.x.floor() as i32,
+            eye.y.floor() as i32,
+            eye.z.floor() as i32,
+        );
+        for _ in 0..count {
+            let rng = self.particles.rng();
+            let x = cx + rng.next_int_bounded(21) - 10;
+            let z = cz + rng.next_int_bounded(21) - 10;
+            let (fx, fz) = (rng.next_double(), rng.next_double());
+            let Some(top) = sim.world.height(x, z) else {
+                continue;
+            };
+            if (top - cy).abs() > 10 {
+                continue;
+            }
+            let pos = BlockPos { x, y: top, z };
+            if !matches!(
+                sim.precipitation_at(pos),
+                Some(Weather::Rain | Weather::BloodRain)
+            ) {
+                continue;
+            }
+            let below = sim.world.block(BlockPos { y: top - 1, ..pos });
+            let p = DVec3::new(x as f64 + fx, top as f64 + 0.1, z as f64 + fz);
+            if matches!(below, ids::FLUID_LAVA_FLOWING | ids::FLUID_LAVA_STILL) {
+                self.particles.smoke(p, 1.0);
+            } else {
+                self.particles.rain_splash(p);
+            }
+            // Reservoir-pick one splash position for the rain sound.
+            hits += 1;
+            if self.sound_rng.next_int_bounded(hits as i32) == 0 {
+                sound_at = Some(p);
+            }
+        }
+        // `rand.nextInt(3) < rainSoundCounter++`: the rain "loop" is a stream of short
+        // `ambient.weather.rain` sounds, quieter and lower when the rain is above you.
+        if let Some(p) = sound_at
+            && self.sound_rng.next_int_bounded(3) < self.rain_sound_counter
+        {
+            self.rain_sound_counter = 0;
+            let above = p.y > eye.y + 1.0
+                && sim
+                    .world
+                    .height(p.x.floor() as i32, p.z.floor() as i32)
+                    .is_some_and(|h| f64::from(h) > eye.y.floor());
+            let (volume, pitch) = if above { (0.1, 0.5) } else { (0.2, 1.0) };
+            self.cues.push(SoundCue::at(
+                "ambient.weather.rain",
+                p,
+                volume * ws.precipitation.max(0.3),
+                pitch,
+            ));
+        } else {
+            self.rain_sound_counter += 1;
+        }
+    }
+
+    /// `Block.randomDisplayTick` for torches, burning furnaces, fire, lava, portals and
+    /// firefly lanterns around the player.
+    fn random_display_ticks(&mut self, sim: &Sim) {
+        let eye = block_at(sim.player.eye());
+        let ids = self.ids.clone();
+        for _ in 0..DISPLAY_SAMPLES {
+            let rng = self.particles.rng();
+            let pos = BlockPos {
+                x: eye.x + rng.next_int_bounded(DISPLAY_RADIUS)
+                    - rng.next_int_bounded(DISPLAY_RADIUS),
+                y: eye.y + rng.next_int_bounded(DISPLAY_RADIUS)
+                    - rng.next_int_bounded(DISPLAY_RADIUS),
+                z: eye.z + rng.next_int_bounded(DISPLAY_RADIUS)
+                    - rng.next_int_bounded(DISPLAY_RADIUS),
+            };
+            let id = sim.world.block(pos);
+            if id == 0 {
+                continue;
+            }
+            let c = DVec3::new(pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5);
+            if id == ids.torch || id == ids.redstone_torch {
+                // BlockTorch: wall torches lean 0.27 away from the wall, 0.22 higher.
+                let meta = sim.world.meta(pos) & 7;
+                let (dx, dz, dy) = match meta {
+                    1 => (-0.27, 0.0, 0.22),
+                    2 => (0.27, 0.0, 0.22),
+                    3 => (0.0, -0.27, 0.22),
+                    4 => (0.0, 0.27, 0.22),
+                    _ => (0.0, 0.0, 0.0),
+                };
+                let p = c + DVec3::new(dx, 0.7 + dy, dz);
+                if id == ids.torch {
+                    self.particles.smoke(p, 1.0);
+                    self.particles.flame(p);
+                }
+            } else if ids.furnaces_active.contains(&id) {
+                // BlockFurnace: flames and smoke on the front face.
+                let meta = sim.world.meta(pos) & 7;
+                let rng = self.particles.rng();
+                let along = rng.next_double() * 0.6 - 0.3;
+                let y = pos.y as f64 + rng.next_double() * 6.0 / 16.0;
+                let (x, z) = match meta {
+                    4 => (c.x - 0.52, c.z + along),
+                    5 => (c.x + 0.52, c.z + along),
+                    2 => (c.x + along, c.z - 0.52),
+                    _ => (c.x + along, c.z + 0.52),
+                };
+                let p = DVec3::new(x, y, z);
+                self.particles.smoke(p, 1.0);
+                self.particles.flame(p);
+            } else if ids.fire.contains(&id) {
+                if self.particles.rng().next_int_bounded(24) == 0 {
+                    self.cues.push(SoundCue::at("fire.fire", c, 1.0, 1.0));
+                }
+                let rng = self.particles.rng();
+                let p = DVec3::new(
+                    pos.x as f64 + rng.next_double(),
+                    pos.y as f64 + rng.next_double() * 0.5 + 0.5,
+                    pos.z as f64 + rng.next_double(),
+                );
+                self.particles.smoke(p, 2.5);
+            } else if matches!(id, ids::FLUID_LAVA_STILL | ids::FLUID_LAVA_FLOWING) {
+                let above = sim.world.block(BlockPos {
+                    y: pos.y + 1,
+                    ..pos
+                });
+                if above == 0 && self.particles.rng().next_int_bounded(100) == 0 {
+                    let rng = self.particles.rng();
+                    let p = DVec3::new(
+                        pos.x as f64 + rng.next_double(),
+                        pos.y as f64 + 1.0,
+                        pos.z as f64 + rng.next_double(),
+                    );
+                    self.particles.lava_spark(p);
+                    self.cues.push(SoundCue::at("liquid.lavapop", p, 0.2, 0.9));
+                }
+            } else if ids.portal.contains(&id) {
+                if self.particles.rng().next_int_bounded(100) == 0 {
+                    let pitch = self.particles.rng().next_float() * 0.4 + 0.8;
+                    self.cues.push(SoundCue::at(
+                        "portal.portal",
+                        c + DVec3::Y * 0.5,
+                        0.5,
+                        pitch,
+                    ));
+                }
+                for _ in 0..4 {
+                    self.particles.portal(c + DVec3::Y * 0.5);
+                }
+            } else if let Some(&(_, color)) = ids.fireflies.iter().find(|(f, _)| *f == id)
+                && self.particles.rng().next_int_bounded(3) == 0
+            {
+                let rng = self.particles.rng();
+                let p = c + DVec3::new(
+                    rng.next_double() * 2.0 - 1.0,
+                    rng.next_double() * 1.5,
+                    rng.next_double() * 2.0 - 1.0,
+                );
+                self.particles.firefly(p, color);
+            }
+        }
+    }
+
+    /// The local player's model at `partial` (third person and the inventory preview).
+    pub fn player_model(&self, sim: &Sim, partial: f32) -> PlayerModel {
+        let t = partial.clamp(0.0, 1.0);
+        let p = &sim.player;
+        let armor = p.armor;
+        let mat = |i: usize| armor[i].and_then(|s| armor_material(&sim.registry, s.id));
+        let swing = (p.swing_progress - p.prev_swing_progress).rem_euclid(1.0);
+        PlayerModel {
+            position: self.prev_pos.lerp(self.pos, f64::from(t)),
+            body_yaw: self.prev_body_yaw + wrap_degrees(self.body_yaw - self.prev_body_yaw) * t,
+            head_yaw: p.yaw,
+            head_pitch: p.pitch,
+            limb_swing: self.prev_limb_swing + (self.limb_swing - self.prev_limb_swing) * t,
+            limb_swing_amount: (self.prev_limb_amount
+                + (self.limb_amount - self.prev_limb_amount) * t)
+                .min(1.0),
+            swing_progress: (p.prev_swing_progress + t * swing).fract(),
+            sneaking: p.crouched,
+            hurt_ticks: self.hurt_time,
+            armor: [mat(3), mat(2), mat(1), mat(0)],
+        }
+    }
+
+    /// Carved pumpkin (or redstone pumpkin) worn as a helmet.
+    pub fn wearing_pumpkin(&self, sim: &Sim) -> bool {
+        sim.player.armor[3].is_some_and(|s| self.ids.pumpkin_items.contains(&s.id))
+    }
+
+    /// Everything beyond `FrameDetails` for this frame.
+    pub fn render_state(&self, sim: &Sim, partial: f32, opts: FrameOptions) -> RenderExtraState {
+        let t = partial.clamp(0.0, 1.0);
+        let eye = sim.player.eye();
+        let eye_id = sim.world.block(block_at(eye));
+        let third = self.camera.is_third_person();
+        let screen = ScreenEffects {
+            hurt: if self.hurt_time > 0 {
+                ((self.hurt_time as f32 - t) / MAX_HURT_TIME as f32).clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            hurt_yaw: self.hurt_yaw,
+            burning: self.fire_ticks > 0 && !third,
+            portal: self.prev_portal + (self.portal - self.prev_portal) * t,
+            vignette: if opts.hud_visible && opts.vignette {
+                self.vignette.clamp(0.0, 1.0)
+            } else {
+                0.0
+            },
+            in_lava: matches!(eye_id, ids::FLUID_LAVA_FLOWING | ids::FLUID_LAVA_STILL),
+            pumpkin: !third && opts.hud_visible && self.wearing_pumpkin(sim),
+        };
+        let model = self.player_model(sim, partial);
+        RenderExtraState {
+            dimension: dimension_of(sim),
+            breaking: sim.mining.map(|m| (m.pos, m.progress.clamp(0.0, 1.0))),
+            weather: weather_state(sim),
+            lightning: self.bolts.iter().map(|(b, _)| *b).collect(),
+            particles: self.particles.render(partial),
+            screen,
+            third_person_player: third.then(|| model.clone()).filter(|_| !sim.player.dead),
+            preview_player: Some(model),
+            animation_tick: opts.tick_animations.then_some(sim.ticks),
+            entity_shadows: true,
+            ..Default::default()
+        }
+    }
+}
+
+pub fn wrap_degrees(a: f32) -> f32 {
+    let a = a.rem_euclid(360.0);
+    if a >= 180.0 { a - 360.0 } else { a }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bta_world::{World, WorldType};
+
+    fn sim() -> Sim {
+        let mut s = Sim::new(World::new(5, WorldType::Flat)).unwrap();
+        s.world
+            .ensure_chunk(bta_world::ChunkPos { x: 0, z: 0 })
+            .unwrap();
+        s
+    }
+
+    #[test]
+    fn vignette_converges_like_hud_ingame() {
+        let s = sim();
+        let mut fx = ClientEffects::new(&s);
+        assert_eq!(fx.vignette(), 1.0);
+        fx.step_vignette(1.0);
+        assert!((fx.vignette() - 0.99).abs() < 1e-6);
+        let mut fx = ClientEffects::new(&s);
+        for _ in 0..ORACLE_CAPTURE_FRAMES {
+            fx.step_vignette(1.0);
+        }
+        assert!((fx.vignette() - 0.99f32.powi(81)).abs() < 1e-4);
+        // In darkness the vignette converges toward 1 - 0.05.
+        for _ in 0..2000 {
+            fx.step_vignette(brightness_ramp(0, 0.05));
+        }
+        assert!((fx.vignette() - 0.95).abs() < 1e-3);
+        assert!((brightness_ramp(15, 0.05) - 1.0).abs() < 1e-6);
+        assert!((brightness_ramp(0, 0.05) - 0.05).abs() < 1e-6);
+    }
+
+    #[test]
+    fn sky_compensation_inverts_the_renderer_desaturation() {
+        let sky = [0.4, 0.6, 1.0];
+        for p in [0.0, 0.3, 1.0] {
+            let x = compensate_sky(sky, p);
+            let k = 1.0 - p * 0.75;
+            let gray = (x[0] * 0.3 + x[1] * 0.59 + x[2] * 0.11) * 0.6;
+            let back = x.map(|c| c * k + gray * (1.0 - k));
+            for i in 0..3 {
+                assert!((back[i] - sky[i]).abs() < 1e-5, "{p}: {back:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn hurt_flash_portal_and_render_state() {
+        let mut s = sim();
+        let mut fx = ClientEffects::new(&s);
+        s.player.health -= 4;
+        fx.tick(&s, &[]);
+        assert_eq!(fx.hurt_time(), MAX_HURT_TIME);
+        assert!(
+            fx.take_cues()
+                .iter()
+                .any(|c| c.key == "mob.player.neutral.hurt")
+        );
+        let st = fx.render_state(&s, 0.0, FrameOptions::default());
+        assert!(st.screen.hurt > 0.9);
+        assert_eq!(st.dimension, Dimension::Overworld);
+        assert!(st.third_person_player.is_none());
+        assert!(st.preview_player.is_some());
+        assert!(st.entity_shadows);
+        assert_eq!(st.animation_tick, Some(s.ticks));
+        fx.camera = CameraMode::ThirdPersonBack;
+        let st = fx.render_state(
+            &s,
+            0.5,
+            FrameOptions {
+                hud_visible: false,
+                ..Default::default()
+            },
+        );
+        assert!(st.third_person_player.is_some());
+        assert_eq!(st.screen.vignette, 0.0);
+        // Breaking a block spawns 64 debris particles.
+        fx.tick(
+            &s,
+            &[SimEvent::BlockBroken {
+                pos: BlockPos { x: 0, y: 3, z: 0 },
+                id: ids::DIRT,
+            }],
+        );
+        assert!(fx.particles.len() >= 64);
+        assert_eq!(wrap_degrees(350.0), -10.0);
+        assert_eq!(wrap_degrees(-190.0), 170.0);
+    }
+}

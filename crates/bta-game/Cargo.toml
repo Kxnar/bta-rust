@@ -24,6 +24,7 @@ clap.workspace = true
 crossbeam-channel.workspace = true
 dirs.workspace = true
 glam.workspace = true
+image.workspace = true
 parking_lot.workspace = true
 pollster.workspace = true
 rayon.workspace = true

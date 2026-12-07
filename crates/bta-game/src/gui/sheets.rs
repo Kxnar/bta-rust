@@ -1,0 +1,372 @@
+//! Extra BTA GUI textures beyond the renderer's fixed [`bta_render::UiSprite`] set.
+//!
+//! * [`PixelSprite`]: small sprites (`hotbar_selector3.png`, achievement frames,
+//!   heart variants...) decoded once and emitted as run-length rectangles, which keeps
+//!   them pixel exact at any GUI scale.
+//! * [`SheetAtlas`]: the large container sheets (`container.png`, `dispenser.png`,
+//!   `trommel.png`, `blastfurnace.png`, `creative.png`, the guidebook, sign plaque and
+//!   achievement frames) packed into one image, upscaled 4x with nearest filtering and
+//!   cached under the data directory. [`install`] appends it to the prepared title
+//!   background list, so the renderer's backdrop texture can show it in game; the 4x
+//!   upscale keeps the backdrop's linear sampler from blurring texel edges at GUI
+//!   scales 2-4.
+
+use bta_assets::{PreparedAssets, RgbaImage};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex, OnceLock},
+};
+
+/// Nearest-neighbour upscale applied to the sheet atlas.
+pub const ATLAS_UPSCALE: u32 = 4;
+const ATLAS_WIDTH: u32 = 1024;
+const PAD: u32 = 2;
+
+/// `(name, path relative to textures/, crop [x, y, w, h] or None for the opaque bbox)`.
+pub const SHEETS: &[(&str, &str, Option<[u32; 4]>)] = &[
+    (
+        "container",
+        "gui/container/container.png",
+        Some([0, 0, 176, 222]),
+    ),
+    (
+        "dispenser",
+        "gui/container/dispenser.png",
+        Some([0, 0, 176, 166]),
+    ),
+    (
+        "trommel",
+        "gui/container/trommel.png",
+        Some([0, 0, 256, 192]),
+    ),
+    (
+        "blastfurnace",
+        "gui/container/blastfurnace.png",
+        Some([0, 0, 256, 166]),
+    ),
+    (
+        "furnace",
+        "gui/container/furnace.png",
+        Some([0, 0, 256, 166]),
+    ),
+    (
+        "creative",
+        "gui/container/creative.png",
+        Some([0, 0, 300, 168]),
+    ),
+    (
+        "guidebook",
+        "gui/container/guidebook/guidebook.png",
+        Some([0, 0, 256, 256]),
+    ),
+    ("sign", "entity/sign.png", Some([0, 0, 64, 32])),
+    (
+        "ach_normal",
+        "gui/sprites/screen/achievement/achievement.png",
+        None,
+    ),
+    (
+        "ach_special",
+        "gui/sprites/screen/achievement/achievement_special.png",
+        None,
+    ),
+    (
+        "ach_secret",
+        "gui/sprites/screen/achievement/achievement_secret.png",
+        None,
+    ),
+    ("toast", "gui/sprites/toast.png", None),
+    ("guide_slot", "gui/sprites/screen/guidebook/slot.png", None),
+];
+
+/// A small sprite as horizontal runs of identical pixels.
+#[derive(Clone, Debug, Default)]
+pub struct PixelSprite {
+    pub width: u32,
+    pub height: u32,
+    /// `(x, y, len, rgba)`
+    pub runs: Vec<(u16, u16, u16, [u8; 4])>,
+}
+
+impl PixelSprite {
+    pub fn from_image(img: &RgbaImage) -> Self {
+        let mut runs = vec![];
+        for y in 0..img.height {
+            let mut x = 0;
+            while x < img.width {
+                let at = |x: u32| {
+                    let i = ((y * img.width + x) * 4) as usize;
+                    [
+                        img.rgba[i],
+                        img.rgba[i + 1],
+                        img.rgba[i + 2],
+                        img.rgba[i + 3],
+                    ]
+                };
+                let c = at(x);
+                let start = x;
+                while x < img.width && at(x) == c {
+                    x += 1;
+                }
+                if c[3] > 0 {
+                    runs.push((start as u16, y as u16, (x - start) as u16, c));
+                }
+            }
+        }
+        Self {
+            width: img.width,
+            height: img.height,
+            runs,
+        }
+    }
+}
+
+type PixelCache = Mutex<HashMap<String, Option<Arc<PixelSprite>>>>;
+
+fn pixel_cache() -> &'static PixelCache {
+    static CACHE: OnceLock<PixelCache> = OnceLock::new();
+    CACHE.get_or_init(Default::default)
+}
+
+/// Decode (once) a sprite under `textures/`; `None` if it is missing.
+pub fn pixel_sprite(assets: &PreparedAssets, rel: &str) -> Option<Arc<PixelSprite>> {
+    let mut cache = pixel_cache().lock().ok()?;
+    cache
+        .entry(rel.to_string())
+        .or_insert_with(|| {
+            assets
+                .load_texture(rel)
+                .ok()
+                .map(|img| Arc::new(PixelSprite::from_image(&img)))
+        })
+        .clone()
+}
+
+/// The packed sheet atlas registered as an extra title background.
+#[derive(Clone, Debug)]
+pub struct SheetAtlas {
+    /// Index for `BtaRenderer::set_title_backdrop`.
+    pub backdrop_index: usize,
+    /// Title backgrounds that exist before the atlas entry.
+    pub title_backgrounds: usize,
+    /// Atlas size in source texels (before the upscale).
+    pub size: [u32; 2],
+    entries: HashMap<&'static str, [u32; 4]>,
+}
+
+impl SheetAtlas {
+    /// `[x, y, w, h]` of a sheet inside the atlas (source texels).
+    pub fn entry(&self, name: &str) -> Option<[u32; 4]> {
+        self.entries.get(name).copied()
+    }
+
+    /// UV rectangle `[u0, v0, u1, v1]` of `src` (texels inside sheet `name`).
+    pub fn uv(&self, name: &str, src: [f32; 4]) -> Option<[f32; 4]> {
+        let [ex, ey, _, _] = self.entry(name)?;
+        let [w, h] = self.size.map(|v| v as f32);
+        let x = ex as f32 + src[0];
+        let y = ey as f32 + src[1];
+        Some([x / w, y / h, (x + src[2]) / w, (y + src[3]) / h])
+    }
+
+    pub fn has(&self, name: &str) -> bool {
+        self.entries.contains_key(name)
+    }
+}
+
+static ATLAS: OnceLock<SheetAtlas> = OnceLock::new();
+
+/// The installed atlas, if [`install`] ran in this process.
+pub fn atlas() -> Option<&'static SheetAtlas> {
+    ATLAS.get()
+}
+
+/// Number of genuine title-screen backgrounds (excluding the sheet atlas).
+pub fn title_background_count(assets: &PreparedAssets) -> usize {
+    match atlas() {
+        Some(a) => a
+            .title_backgrounds
+            .min(assets.gui_sprites.title_backgrounds.len()),
+        None => assets.gui_sprites.title_backgrounds.len(),
+    }
+}
+
+fn crop(img: &RgbaImage, r: Option<[u32; 4]>) -> RgbaImage {
+    let [x0, y0, w, h] = r.unwrap_or_else(|| {
+        // Opaque bounding box.
+        let (mut minx, mut miny, mut maxx, mut maxy) = (img.width, img.height, 0, 0);
+        for y in 0..img.height {
+            for x in 0..img.width {
+                if img.rgba[((y * img.width + x) * 4 + 3) as usize] > 0 {
+                    minx = minx.min(x);
+                    miny = miny.min(y);
+                    maxx = maxx.max(x + 1);
+                    maxy = maxy.max(y + 1);
+                }
+            }
+        }
+        if maxx <= minx {
+            [0, 0, img.width, img.height]
+        } else {
+            [0, 0, maxx, maxy]
+        }
+    });
+    let w = w.min(img.width.saturating_sub(x0));
+    let h = h.min(img.height.saturating_sub(y0));
+    let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+    for y in y0..y0 + h {
+        let i = ((y * img.width + x0) * 4) as usize;
+        rgba.extend_from_slice(&img.rgba[i..i + (w * 4) as usize]);
+    }
+    RgbaImage {
+        width: w,
+        height: h,
+        rgba,
+    }
+}
+
+/// Shelf-pack `sizes` into rows of `ATLAS_WIDTH`; returns positions and total height.
+fn pack(sizes: &[[u32; 2]]) -> (Vec<[u32; 2]>, u32) {
+    let mut out = vec![[0, 0]; sizes.len()];
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(sizes[i][1]));
+    let (mut x, mut y, mut row) = (0, 0, 0);
+    for i in order {
+        let [w, h] = sizes[i];
+        if x + w + PAD > ATLAS_WIDTH {
+            x = 0;
+            y += row + PAD;
+            row = 0;
+        }
+        out[i] = [x, y];
+        x += w + PAD;
+        row = row.max(h);
+    }
+    (out, y + row)
+}
+
+fn atlas_path(assets: &PreparedAssets) -> PathBuf {
+    let tag: String = assets
+        .cache_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "cache".into())
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .collect();
+    crate::config::data_dir()
+        .join("gui-cache")
+        .join(format!("sheets-{tag}-x{ATLAS_UPSCALE}-v1.png"))
+}
+
+/// Install the sheet atlas (logging failures) and share the assets.
+pub fn shared(mut assets: PreparedAssets) -> std::sync::Arc<PreparedAssets> {
+    if let Err(e) = install(&mut assets) {
+        tracing::warn!("GUI sheet atlas unavailable: {e:#}");
+    }
+    std::sync::Arc::new(assets)
+}
+
+/// Build (or reuse) the sheet atlas and append it to the title background list.
+/// Call before the assets are shared with a renderer. Missing sheets are skipped.
+pub fn install(assets: &mut PreparedAssets) -> anyhow::Result<()> {
+    if let Some(a) = ATLAS.get() {
+        let path = atlas_path(assets);
+        let list = &mut assets.gui_sprites.title_backgrounds;
+        if list.len() == a.title_backgrounds {
+            list.push(path);
+        }
+        return Ok(());
+    }
+    let mut images = vec![];
+    for (name, rel, region) in SHEETS {
+        if let Ok(img) = assets.load_texture(rel) {
+            images.push((*name, crop(&img, *region)));
+        }
+    }
+    anyhow::ensure!(!images.is_empty(), "no GUI sheets in the prepared cache");
+    let sizes: Vec<[u32; 2]> = images.iter().map(|(_, i)| [i.width, i.height]).collect();
+    let (pos, height) = pack(&sizes);
+    let size = [ATLAS_WIDTH, height.next_power_of_two().max(64)];
+    let path = atlas_path(assets);
+    if !path.is_file() {
+        let u = ATLAS_UPSCALE;
+        let (w, h) = (size[0] * u, size[1] * u);
+        let mut out = image::RgbaImage::new(w, h);
+        for ((_, img), [px, py]) in images.iter().zip(&pos) {
+            for y in 0..img.height {
+                for x in 0..img.width {
+                    let i = ((y * img.width + x) * 4) as usize;
+                    let c = image::Rgba([
+                        img.rgba[i],
+                        img.rgba[i + 1],
+                        img.rgba[i + 2],
+                        img.rgba[i + 3],
+                    ]);
+                    for dy in 0..u {
+                        for dx in 0..u {
+                            out.put_pixel((px + x) * u + dx, (py + y) * u + dy, c);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+        out.save_with_format(&tmp, image::ImageFormat::Png)?;
+        std::fs::rename(&tmp, &path)?;
+    }
+    let entries = images
+        .iter()
+        .zip(&pos)
+        .map(|((name, img), [x, y])| (*name, [*x, *y, img.width, img.height]))
+        .collect();
+    let list = &mut assets.gui_sprites.title_backgrounds;
+    let atlas = SheetAtlas {
+        backdrop_index: list.len(),
+        title_backgrounds: list.len(),
+        size,
+        entries,
+    };
+    list.push(path);
+    let _ = ATLAS.set(atlas);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn runs_and_packing() {
+        let img = RgbaImage {
+            width: 3,
+            height: 2,
+            rgba: vec![
+                1, 1, 1, 255, 1, 1, 1, 255, 0, 0, 0, 0, //
+                2, 2, 2, 255, 3, 3, 3, 128, 3, 3, 3, 128,
+            ],
+        };
+        let s = PixelSprite::from_image(&img);
+        assert_eq!(
+            s.runs,
+            vec![
+                (0, 0, 2, [1, 1, 1, 255]),
+                (0, 1, 1, [2, 2, 2, 255]),
+                (1, 1, 2, [3, 3, 3, 128])
+            ]
+        );
+        let (pos, h) = pack(&[[600, 100], [600, 50], [300, 40]]);
+        assert_eq!(pos[0], [0, 0]);
+        assert_eq!(pos[1], [0, 102]);
+        assert_eq!(pos[2], [602, 102]);
+        assert_eq!(h, 152);
+        let c = crop(&img, None);
+        assert_eq!((c.width, c.height), (3, 2));
+        let c = crop(&img, Some([1, 1, 5, 5]));
+        assert_eq!((c.width, c.height), (2, 1));
+    }
+}
