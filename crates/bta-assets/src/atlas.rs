@@ -1,5 +1,10 @@
 //! Block `Texture2DArray` baker: every block/fluid/particle texture normalized to a
 //! 16x16 RGBA8 layer. Layer 0 is a procedural magenta/black "missing" texture.
+//!
+//! BTA ships per-texel mask siblings next to some textures: `<tex>.cmask.png` (which
+//! texels receive the biome/colour tint) and `<tex>.emiss.png` (which texels glow at
+//! full brightness). These are not layers of their own; they are baked into the
+//! 8-bit [`BlockTextureArray::cmask_bytes`] / [`BlockTextureArray::emiss_bytes`] planes.
 
 use std::path::{Path, PathBuf};
 
@@ -14,6 +19,16 @@ pub const TILE: u32 = 16;
 pub const LAYER_BYTES: usize = (TILE * TILE * 4) as usize;
 pub const MISSING_LAYER: u16 = 0;
 pub const MISSING_NAME: &str = "minecraft:missingno";
+/// Bytes per layer in the 8-bit mask planes (`cmask_bytes`, `emiss_bytes`).
+pub const MASK_LAYER_BYTES: usize = (TILE * TILE) as usize;
+/// Colour-mask value for texels of a texture without a `.cmask.png` (tint everything).
+pub const CMASK_DEFAULT: u8 = 255;
+/// Emissive-mask value for texels of a texture without an `.emiss.png` (no glow).
+pub const EMISS_DEFAULT: u8 = 0;
+/// Suffix of colour-mask sibling textures.
+pub const CMASK_SUFFIX: &str = ".cmask.png";
+/// Suffix of emissive-mask sibling textures.
+pub const EMISS_SUFFIX: &str = ".emiss.png";
 
 /// Pre-baked block texture array, uploaded directly as a GPU `Texture2DArray`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -31,6 +46,16 @@ pub struct BlockTextureArray {
     pub layer_is_translucent: Vec<bool>,
     /// Animated textures (vertical frame strips); frame 0 is the base layer.
     pub animations: Vec<TextureAnimation>,
+    /// `layers * 16 * 16` bytes: per-texel tint weight from the sibling `.cmask.png`
+    /// (red channel scaled by alpha), or [`CMASK_DEFAULT`] (255) if there is none.
+    pub cmask_bytes: Vec<u8>,
+    /// `layers * 16 * 16` bytes: per-texel emissive weight from the sibling `.emiss.png`
+    /// (red channel scaled by alpha), or [`EMISS_DEFAULT`] (0) if there is none.
+    pub emiss_bytes: Vec<u8>,
+    /// Layer has a `.cmask.png` sibling.
+    pub layer_has_cmask: Vec<bool>,
+    /// Layer has an `.emiss.png` sibling with at least one non-zero texel.
+    pub layer_is_emissive: Vec<bool>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -66,6 +91,18 @@ impl BlockTextureArray {
     pub fn layer_rgba(&self, layer: u16) -> &[u8] {
         let start = layer as usize * LAYER_BYTES;
         &self.rgba_bytes[start..start + LAYER_BYTES]
+    }
+
+    /// 256-byte colour mask of `layer` (row-major, top-to-bottom).
+    pub fn layer_cmask(&self, layer: u16) -> &[u8] {
+        let start = layer as usize * MASK_LAYER_BYTES;
+        &self.cmask_bytes[start..start + MASK_LAYER_BYTES]
+    }
+
+    /// 256-byte emissive mask of `layer` (row-major, top-to-bottom).
+    pub fn layer_emiss(&self, layer: u16) -> &[u8] {
+        let start = layer as usize * MASK_LAYER_BYTES;
+        &self.emiss_bytes[start..start + MASK_LAYER_BYTES]
     }
 
     pub fn texture_count(&self) -> usize {
@@ -225,14 +262,32 @@ struct McMetaAnimation {
     frames: Option<Vec<serde_json::Value>>,
 }
 
+/// True for `.cmask.png` / `.emiss.png` mask siblings (never layers of their own).
+pub fn is_mask_png(name: &str) -> bool {
+    name.ends_with(CMASK_SUFFIX) || name.ends_with(EMISS_SUFFIX)
+}
+
+/// Raw inputs for one atlas texture.
+#[derive(Debug, Clone, Default)]
+pub struct TextureSourceData {
+    pub png: Vec<u8>,
+    pub mcmeta: Option<Vec<u8>>,
+    /// Sibling `.cmask.png` bytes.
+    pub cmask: Option<Vec<u8>>,
+    /// Sibling `.emiss.png` bytes.
+    pub emiss: Option<Vec<u8>>,
+}
+
 /// Bake all PNGs under `<texture_dir>` (normally `.../assets/minecraft/textures/block`)
 /// into a texture array. Texture names are `minecraft:block/<relative path w/o .png>`.
+/// `.cmask.png`/`.emiss.png` siblings are baked into the mask planes, not as layers.
 pub fn bake_block_atlas(texture_dir: &Path) -> Result<BlockTextureArray> {
     let mut files = Vec::new();
     collect_pngs(texture_dir, &mut files)?;
     files.sort();
     let sources: Vec<(String, PathBuf)> = files
         .into_iter()
+        .filter(|p| !p.to_str().is_some_and(is_mask_png))
         .filter_map(|p| {
             let rel = p
                 .strip_prefix(texture_dir)
@@ -243,10 +298,17 @@ pub fn bake_block_atlas(texture_dir: &Path) -> Result<BlockTextureArray> {
             Some((format!("minecraft:block/{stem}"), p))
         })
         .collect();
-    bake_from_sources(&sources, |p| {
-        let bytes = std::fs::read(p)?;
-        let meta = std::fs::read(append_ext(p, ".mcmeta")).ok();
-        Ok((bytes, meta))
+    bake_from_sources_with_masks(&sources, |p| {
+        let sibling = |suffix: &str| {
+            let s = p.to_str()?.strip_suffix(".png")?;
+            std::fs::read(format!("{s}{suffix}")).ok()
+        };
+        Ok(TextureSourceData {
+            png: std::fs::read(p)?,
+            mcmeta: std::fs::read(append_ext(p, ".mcmeta")).ok(),
+            cmask: sibling(CMASK_SUFFIX),
+            emiss: sibling(EMISS_SUFFIX),
+        })
     })
 }
 
@@ -262,16 +324,71 @@ where
     S: Sync,
     F: Fn(&S) -> Result<(Vec<u8>, Option<Vec<u8>>)> + Sync,
 {
-    let decoded: Vec<Option<(NormalizedTexture, Option<McMetaAnimation>)>> = sources
+    bake_from_sources_with_masks(sources, |s| {
+        let (png, mcmeta) = read(s)?;
+        Ok(TextureSourceData {
+            png,
+            mcmeta,
+            ..Default::default()
+        })
+    })
+}
+
+/// 16x16 single-channel mask from a mask PNG: red channel scaled by alpha, frame 0.
+pub fn mask_plane(png: &[u8]) -> Result<Vec<u8>> {
+    let img = RgbaImage::decode_png(png)?;
+    let frame = normalize_texture(&img).frames.swap_remove(0);
+    Ok(frame
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| ((p[0] as u32 * p[3] as u32 + 127) / 255) as u8)
+        .collect())
+}
+
+struct DecodedTexture {
+    tex: NormalizedTexture,
+    anim: Option<McMetaAnimation>,
+    cmask: Option<Vec<u8>>,
+    emiss: Option<Vec<u8>>,
+}
+
+/// Bake from `(name, source)` pairs; `read` yields the PNG plus optional `.mcmeta`,
+/// `.cmask.png`, and `.emiss.png` bytes.
+pub fn bake_from_sources_with_masks<S, F>(
+    sources: &[(String, S)],
+    read: F,
+) -> Result<BlockTextureArray>
+where
+    S: Sync,
+    F: Fn(&S) -> Result<TextureSourceData> + Sync,
+{
+    let decoded: Vec<Option<DecodedTexture>> = sources
         .par_iter()
         .map(|(name, src)| {
-            let (png, meta) = match read(src) {
+            let TextureSourceData {
+                png,
+                mcmeta: meta,
+                cmask,
+                emiss,
+            } = match read(src) {
                 Ok(v) => v,
                 Err(e) => {
                     tracing::warn!("atlas: cannot read {name}: {e:#}");
                     return None;
                 }
             };
+            let plane = |bytes: Option<Vec<u8>>, kind: &str| {
+                bytes.and_then(|b| match mask_plane(&b) {
+                    Ok(p) => Some(p),
+                    Err(e) => {
+                        tracing::warn!("atlas: cannot decode {kind} mask of {name}: {e:#}");
+                        None
+                    }
+                })
+            };
+            let cmask = plane(cmask, "cmask");
+            let emiss = plane(emiss, "emiss");
             let img = match RgbaImage::decode_png(&png) {
                 Ok(i) => i,
                 Err(e) => {
@@ -282,7 +399,12 @@ where
             let anim = meta
                 .and_then(|m| serde_json::from_slice::<McMeta>(&m).ok())
                 .and_then(|m| m.animation);
-            Some((normalize_texture(&img), anim))
+            Some(DecodedTexture {
+                tex: normalize_texture(&img),
+                anim,
+                cmask,
+                emiss,
+            })
         })
         .collect();
 
@@ -292,13 +414,27 @@ where
         ..Default::default()
     };
     let missing = missing_texture();
-    push_layer(&mut atlas, MISSING_NAME.to_string(), &missing);
+    push_layer(&mut atlas, MISSING_NAME.to_string(), &missing, None, None);
     for ((name, _), dec) in sources.iter().zip(decoded) {
-        let Some((tex, anim)) = dec else { continue };
+        let Some(DecodedTexture {
+            tex,
+            anim,
+            cmask,
+            emiss,
+        }) = dec
+        else {
+            continue;
+        };
         if atlas.layers as usize >= u16::MAX as usize {
             anyhow::bail!("too many block textures for u16 layer indices");
         }
-        let layer = push_layer(&mut atlas, name.clone(), &tex.frames[0]);
+        let layer = push_layer(
+            &mut atlas,
+            name.clone(),
+            &tex.frames[0],
+            cmask.as_deref(),
+            emiss.as_deref(),
+        );
         if tex.frames.len() > 1 {
             let frame_count = tex.frames.len().min(u16::MAX as usize) as u16;
             let mut frame_time = 1u16;
@@ -335,10 +471,32 @@ where
     Ok(atlas)
 }
 
-fn push_layer(atlas: &mut BlockTextureArray, name: String, rgba: &[u8]) -> u16 {
+fn push_layer(
+    atlas: &mut BlockTextureArray,
+    name: String,
+    rgba: &[u8],
+    cmask: Option<&[u8]>,
+    emiss: Option<&[u8]>,
+) -> u16 {
     let layer = atlas.layers as u16;
     let (has_alpha, translucent) = alpha_flags(rgba);
     atlas.rgba_bytes.extend_from_slice(rgba);
+    match cmask {
+        Some(m) => atlas.cmask_bytes.extend_from_slice(m),
+        None => atlas
+            .cmask_bytes
+            .extend(std::iter::repeat_n(CMASK_DEFAULT, MASK_LAYER_BYTES)),
+    }
+    match emiss {
+        Some(m) => atlas.emiss_bytes.extend_from_slice(m),
+        None => atlas
+            .emiss_bytes
+            .extend(std::iter::repeat_n(EMISS_DEFAULT, MASK_LAYER_BYTES)),
+    }
+    atlas.layer_has_cmask.push(cmask.is_some());
+    atlas
+        .layer_is_emissive
+        .push(emiss.is_some_and(|m| m.iter().any(|&v| v != 0)));
     atlas.name_to_layer.insert(name.clone(), layer);
     atlas.layer_names.push(name);
     atlas.layer_has_alpha.push(has_alpha);
@@ -474,5 +632,53 @@ mod tests {
         assert_eq!(atlas.animations[0].frame_count, 2);
         assert_eq!(atlas.animations[0].frame_time, 3);
         assert_eq!(atlas.layer_rgba(1)[0], 1);
+        assert_eq!(atlas.cmask_bytes.len(), 2 * MASK_LAYER_BYTES);
+        assert!(atlas.layer_cmask(1).iter().all(|&v| v == CMASK_DEFAULT));
+        assert!(atlas.layer_emiss(1).iter().all(|&v| v == EMISS_DEFAULT));
+    }
+
+    fn png(img: image::RgbaImage) -> Vec<u8> {
+        let mut out = Vec::new();
+        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn masks_are_baked_into_planes() {
+        let base = png(image::RgbaImage::from_pixel(16, 16, image::Rgba([9, 9, 9, 255])));
+        // Top half white, bottom half transparent white (alpha 0 => no tint).
+        let cmask = png(image::RgbaImage::from_fn(16, 16, |_, y| {
+            image::Rgba([255, 255, 255, if y < 8 { 255 } else { 0 }])
+        }));
+        let emiss = png(image::RgbaImage::from_fn(16, 16, |x, _| {
+            image::Rgba([if x == 0 { 200 } else { 0 }, 0, 0, 255])
+        }));
+        let sources = vec![
+            ("minecraft:block/a".to_string(), (base.clone(), Some(cmask), Some(emiss))),
+            ("minecraft:block/b".to_string(), (base, None, None)),
+        ];
+        let atlas = bake_from_sources_with_masks(&sources, |(p, c, e)| {
+            Ok(TextureSourceData {
+                png: p.clone(),
+                mcmeta: None,
+                cmask: c.clone(),
+                emiss: e.clone(),
+            })
+        })
+        .unwrap();
+        assert_eq!(atlas.layers, 3);
+        assert_eq!(atlas.emiss_bytes.len(), 3 * MASK_LAYER_BYTES);
+        let c = atlas.layer_cmask(1);
+        assert_eq!(c[0], 255);
+        assert_eq!(c[15 * 16], 0);
+        let e = atlas.layer_emiss(1);
+        assert_eq!((e[0], e[1]), (200, 0));
+        assert_eq!(atlas.layer_has_cmask, vec![false, true, false]);
+        assert_eq!(atlas.layer_is_emissive, vec![false, true, false]);
+        assert!(atlas.layer_cmask(2).iter().all(|&v| v == 255));
+        assert!(atlas.layer_cmask(0).iter().all(|&v| v == 255));
+        assert!(is_mask_png("x/grass/side.cmask.png") && is_mask_png("a.emiss.png"));
+        assert!(!is_mask_png("a.png"));
     }
 }

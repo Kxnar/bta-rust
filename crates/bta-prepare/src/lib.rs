@@ -141,9 +141,7 @@ pub fn validate_cache(dir: &Path, jar_sha256: &str) -> Option<PreparedManifest> 
     }
     let m: PreparedManifest =
         serde_json::from_slice(&std::fs::read(dir.join(paths::MANIFEST_FILE)).ok()?).ok()?;
-    let complete = [paths::REGISTRY_BIN, paths::MODELS_BIN, paths::ATLAS_BIN]
-        .iter()
-        .all(|f| dir.join(f).is_file());
+    let complete = paths::REQUIRED_FILES.iter().all(|f| dir.join(f).is_file());
     (m.schema_version == PREPARED_SCHEMA_VERSION && m.jar_sha256 == jar_sha256 && complete)
         .then_some(m)
 }
@@ -222,11 +220,28 @@ fn build(
     phases.push(("sounds", times[3]));
     phases.push(("java-export", export_time));
 
+    // Exporter sidecar: validated here so a broken export never publishes a cache.
+    let hints_path = staging.join(paths::ITEM_HINTS_JSON);
+    let hints = bta_assets::ItemRenderHints::load(&hints_path)
+        .context("BtaExporter did not produce a valid item_render_hints.json")?;
+    for f in [paths::FONT_TXT, paths::BACKGROUNDS_JSON] {
+        if !staging.join(f).is_file() {
+            bail!("{f} missing from the BTA JAR");
+        }
+    }
+
     let t = Instant::now();
     let registry: RegistryBundle = serde_json::from_slice(&std::fs::read(&registry_json)?)
         .context("exporter JSON does not match bta_core::registry::RegistryBundle")?;
     if registry.blocks.is_empty() || registry.items.is_empty() {
         bail!("exporter produced an empty registry");
+    }
+    if hints.len() < registry.items.len() / 2 {
+        bail!(
+            "item_render_hints.json covers only {} of {} items",
+            hints.len(),
+            registry.items.len()
+        );
     }
     bta_assets::write_bin(&staging.join(paths::REGISTRY_BIN), &registry)?;
     phases.push(("registry.bin", t.elapsed()));

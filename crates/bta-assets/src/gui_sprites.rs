@@ -1,0 +1,340 @@
+//! Core GUI, HUD, and sky sprites eagerly decoded at startup, plus the lazily loaded
+//! title-screen background list (`bg/backgrounds.json`).
+
+use std::path::{Path, PathBuf};
+
+use anyhow::{Context, Result, bail};
+use rayon::prelude::*;
+use serde::Deserialize;
+
+use crate::RgbaImage;
+use crate::font::page_file_name;
+use crate::json_util::parse_lenient;
+
+/// Number of `FontDefault` pages (`font_00.png`..`font_0B.png`).
+pub const FONT_PAGE_COUNT: usize = 12;
+
+/// `(field, path relative to textures/)` for every eagerly loaded sprite.
+pub const SPRITE_PATHS: &[(&str, &str)] = &[
+    ("mclogo", "gui/title/mclogo.png"),
+    ("background_dirt", "gui/background.png"),
+    ("button", "gui/sprites/widgets/button/button.png"),
+    (
+        "button_highlighted",
+        "gui/sprites/widgets/button/button_highlighted.png",
+    ),
+    (
+        "button_disabled",
+        "gui/sprites/widgets/button/button_disabled.png",
+    ),
+    ("hotbar", "gui/sprites/hud/hotbar.png"),
+    ("hotbar_selection", "gui/sprites/hud/hotbar_selection.png"),
+    ("hotbar_selector", "gui/sprites/hud/hotbar_selector.png"),
+    ("crosshair", "gui/sprites/hud/crosshair.png"),
+    ("heart_container", "gui/sprites/hud/heart/container.png"),
+    ("heart_full", "gui/sprites/hud/heart/survival/full.png"),
+    ("heart_half", "gui/sprites/hud/heart/survival/half.png"),
+    ("armor_empty", "gui/sprites/hud/armor_empty.png"),
+    ("armor_half", "gui/sprites/hud/armor_half.png"),
+    ("armor_full", "gui/sprites/hud/armor_full.png"),
+    ("air_full", "gui/sprites/hud/air.png"),
+    ("air_pop", "gui/sprites/hud/air_pop.png"),
+    ("container_inventory", "gui/container/inventory.png"),
+    ("container_crafting", "gui/container/crafting.png"),
+    ("container_furnace", "gui/container/furnace.png"),
+    ("tooltip_inner", "gui/sprites/tooltip/default/inner.png"),
+    ("tooltip_border", "gui/sprites/tooltip/default/border.png"),
+    ("sun", "terrain/sun.png"),
+    ("moon", "terrain/moon.png"),
+    ("clouds", "environment/clouds.png"),
+];
+
+/// `gui.scaling` from a sprite's `.png.mcmeta`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpriteScaling {
+    Stretch,
+    Tile {
+        width: u32,
+        height: u32,
+    },
+    NineSlice {
+        width: u32,
+        height: u32,
+        top: u32,
+        left: u32,
+        right: u32,
+        bottom: u32,
+    },
+}
+
+/// Eagerly decoded GUI sprites. A sprite missing from the cache is a 0x0 image and its
+/// field name is listed in [`GuiSprites::missing`].
+#[derive(Debug, Clone, Default)]
+pub struct GuiSprites {
+    pub mclogo: RgbaImage,
+    pub background_dirt: RgbaImage,
+    pub button: RgbaImage,
+    pub button_highlighted: RgbaImage,
+    pub button_disabled: RgbaImage,
+    pub hotbar: RgbaImage,
+    pub hotbar_selection: RgbaImage,
+    pub hotbar_selector: RgbaImage,
+    pub crosshair: RgbaImage,
+    pub heart_container: RgbaImage,
+    pub heart_full: RgbaImage,
+    pub heart_half: RgbaImage,
+    pub armor_empty: RgbaImage,
+    pub armor_half: RgbaImage,
+    pub armor_full: RgbaImage,
+    pub air_full: RgbaImage,
+    pub air_pop: RgbaImage,
+    pub container_inventory: RgbaImage,
+    pub container_crafting: RgbaImage,
+    pub container_furnace: RgbaImage,
+    pub tooltip_inner: RgbaImage,
+    pub tooltip_border: RgbaImage,
+    pub sun: RgbaImage,
+    pub moon: RgbaImage,
+    pub clouds: RgbaImage,
+    /// `font_00.png`..`font_0B.png` (index = [`crate::GlyphInfo::page`]).
+    pub font_pages: Vec<RgbaImage>,
+    /// `.mcmeta` GUI scaling for the button and tooltip sprites, keyed by field name.
+    pub scaling: Vec<(&'static str, SpriteScaling)>,
+    /// Title-screen backgrounds listed in `bg/backgrounds.json` that exist on disk,
+    /// in index order. Decode one with [`GuiSprites::load_title_background`].
+    pub title_backgrounds: Vec<PathBuf>,
+    /// Field names of sprites that were absent or failed to decode.
+    pub missing: Vec<String>,
+}
+
+/// Field-name dispatch shared by [`GuiSprites::get`] and [`GuiSprites::slot_mut`].
+macro_rules! sprite_fields {
+    ($s:ident, $key:ident, $($r:tt)+) => {
+        Some(match $key {
+            "mclogo" => $($r)+ $s.mclogo,
+            "background_dirt" => $($r)+ $s.background_dirt,
+            "button" => $($r)+ $s.button,
+            "button_highlighted" => $($r)+ $s.button_highlighted,
+            "button_disabled" => $($r)+ $s.button_disabled,
+            "hotbar" => $($r)+ $s.hotbar,
+            "hotbar_selection" => $($r)+ $s.hotbar_selection,
+            "hotbar_selector" => $($r)+ $s.hotbar_selector,
+            "crosshair" => $($r)+ $s.crosshair,
+            "heart_container" => $($r)+ $s.heart_container,
+            "heart_full" => $($r)+ $s.heart_full,
+            "heart_half" => $($r)+ $s.heart_half,
+            "armor_empty" => $($r)+ $s.armor_empty,
+            "armor_half" => $($r)+ $s.armor_half,
+            "armor_full" => $($r)+ $s.armor_full,
+            "air_full" => $($r)+ $s.air_full,
+            "air_pop" => $($r)+ $s.air_pop,
+            "container_inventory" => $($r)+ $s.container_inventory,
+            "container_crafting" => $($r)+ $s.container_crafting,
+            "container_furnace" => $($r)+ $s.container_furnace,
+            "tooltip_inner" => $($r)+ $s.tooltip_inner,
+            "tooltip_border" => $($r)+ $s.tooltip_border,
+            "sun" => $($r)+ $s.sun,
+            "moon" => $($r)+ $s.moon,
+            "clouds" => $($r)+ $s.clouds,
+            _ => return None,
+        })
+    };
+}
+
+impl GuiSprites {
+    /// Load from `<assets>/textures/` and the cache's `bg/` directory.
+    pub fn load(textures: &Path, bg_dir: &Path) -> Self {
+        let font_dir = textures.join("gui/font/default");
+        let font_paths: Vec<(String, PathBuf)> = (0..FONT_PAGE_COUNT)
+            .map(|p| {
+                let name = page_file_name(p);
+                (format!("font/{name}"), font_dir.join(name))
+            })
+            .collect();
+        let jobs: Vec<(String, PathBuf)> = SPRITE_PATHS
+            .iter()
+            .map(|(k, rel)| (k.to_string(), textures.join(rel)))
+            .chain(font_paths)
+            .collect();
+        let decoded: Vec<Result<RgbaImage>> =
+            jobs.par_iter().map(|(_, p)| RgbaImage::load(p)).collect();
+
+        let mut out = Self::default();
+        for ((key, path), img) in jobs.into_iter().zip(decoded) {
+            let img = img.unwrap_or_else(|e| {
+                tracing::warn!("gui sprite {key} ({}): {e:#}", path.display());
+                out.missing.push(key.clone());
+                RgbaImage::default()
+            });
+            if key.starts_with("font/") {
+                out.font_pages.push(img);
+            } else if let Some(slot) = out.slot_mut(&key) {
+                *slot = img;
+            }
+        }
+        for (key, rel) in SPRITE_PATHS {
+            if !(key.starts_with("button") || key.starts_with("tooltip")) {
+                continue;
+            }
+            let meta = textures.join(format!("{rel}.mcmeta"));
+            if let Some(s) = std::fs::read(&meta)
+                .ok()
+                .and_then(|b| parse_scaling(&b).ok().flatten())
+            {
+                out.scaling.push((key, s));
+            }
+        }
+        out.title_backgrounds = match title_background_paths(bg_dir) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!("title backgrounds: {e:#}");
+                Vec::new()
+            }
+        };
+        out
+    }
+
+    /// Mutable access to a sprite by its field name.
+    pub fn slot_mut(&mut self, key: &str) -> Option<&mut RgbaImage> {
+        sprite_fields!(self, key, &mut)
+    }
+
+    /// Sprite by field name (e.g. `"hotbar"`).
+    pub fn get(&self, key: &str) -> Option<&RgbaImage> {
+        sprite_fields!(self, key, &)
+    }
+
+    /// GUI scaling of a sprite (button/tooltip), from its `.png.mcmeta`.
+    pub fn scaling_of(&self, key: &str) -> Option<SpriteScaling> {
+        self.scaling.iter().find(|(k, _)| *k == key).map(|(_, s)| *s)
+    }
+
+    /// Decode title background `index` (into [`GuiSprites::title_backgrounds`]).
+    pub fn load_title_background(&self, index: usize) -> Result<RgbaImage> {
+        let Some(p) = self.title_backgrounds.get(index) else {
+            bail!(
+                "title background {index} out of range ({} available)",
+                self.title_backgrounds.len()
+            );
+        };
+        RgbaImage::load(p)
+    }
+}
+
+#[derive(Deserialize)]
+struct BackgroundIndex {
+    #[serde(default)]
+    backgrounds: Vec<String>,
+}
+
+/// Paths of the title backgrounds listed in `<bg_dir>/backgrounds.json` that exist.
+pub fn title_background_paths(bg_dir: &Path) -> Result<Vec<PathBuf>> {
+    let index = bg_dir.join("backgrounds.json");
+    let bytes = std::fs::read(&index).with_context(|| format!("reading {}", index.display()))?;
+    let idx: BackgroundIndex =
+        parse_lenient(&bytes).with_context(|| format!("parsing {}", index.display()))?;
+    Ok(idx
+        .backgrounds
+        .iter()
+        .filter(|n| !n.is_empty() && !n.contains("..") && !n.contains('/') && !n.contains('\\'))
+        .map(|n| bg_dir.join(format!("{n}.png")))
+        .filter(|p| p.is_file())
+        .collect())
+}
+
+fn parse_scaling(bytes: &[u8]) -> Result<Option<SpriteScaling>> {
+    let v: serde_json::Value = parse_lenient(bytes)?;
+    let Some(s) = v.pointer("/gui/scaling") else {
+        return Ok(None);
+    };
+    let u = |k: &str| s.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+    let (width, height) = (u("width"), u("height"));
+    Ok(Some(match s.get("type").and_then(|t| t.as_str()) {
+        Some("tile") => SpriteScaling::Tile { width, height },
+        Some("nine_slice") => {
+            let b = s.get("border");
+            let side = |k: &str| match b {
+                Some(serde_json::Value::Number(n)) => n.as_u64().unwrap_or(0) as u32,
+                Some(o) => o.get(k).and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+                None => 0,
+            };
+            SpriteScaling::NineSlice {
+                width,
+                height,
+                top: side("top"),
+                left: side("left"),
+                right: side("right"),
+                bottom: side("bottom"),
+            }
+        }
+        _ => SpriteScaling::Stretch,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scaling_forms() {
+        let n = br#"{"gui":{"scaling":{"type":"nine_slice","width":200,"height":20,
+            "border":{"top":2,"left":2,"right":2,"bottom":3}}}}"#;
+        assert_eq!(
+            parse_scaling(n).unwrap(),
+            Some(SpriteScaling::NineSlice {
+                width: 200,
+                height: 20,
+                top: 2,
+                left: 2,
+                right: 2,
+                bottom: 3
+            })
+        );
+        let u = br#"{"gui":{"scaling":{"type":"nine_slice","width":25,"height":25,"border":3}}}"#;
+        assert!(matches!(
+            parse_scaling(u).unwrap(),
+            Some(SpriteScaling::NineSlice { top: 3, bottom: 3, .. })
+        ));
+        let t = br#"{"gui":{"scaling":{"type":"tile","width":8,"height":8}}}"#;
+        assert_eq!(
+            parse_scaling(t).unwrap(),
+            Some(SpriteScaling::Tile {
+                width: 8,
+                height: 8
+            })
+        );
+        assert_eq!(parse_scaling(b"{}").unwrap(), None);
+    }
+
+    #[test]
+    fn background_index_is_lenient_and_filtered() {
+        let dir = std::env::temp_dir().join(format!("bta-assets-bg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("backgrounds.json"),
+            r#"{"replace": false, "backgrounds": ["a_0", "missing", "../evil", "b_1",]}"#,
+        )
+        .unwrap();
+        std::fs::write(dir.join("a_0.png"), b"x").unwrap();
+        std::fs::write(dir.join("b_1.png"), b"x").unwrap();
+        let p = title_background_paths(&dir).unwrap();
+        assert_eq!(p, vec![dir.join("a_0.png"), dir.join("b_1.png")]);
+        let sprites = GuiSprites {
+            title_backgrounds: p,
+            ..Default::default()
+        };
+        assert!(sprites.load_title_background(5).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_sprite_path_has_a_field() {
+        let mut s = GuiSprites::default();
+        for (k, _) in SPRITE_PATHS {
+            assert!(s.slot_mut(k).is_some(), "{k}");
+            assert!(s.get(k).is_some(), "{k}");
+        }
+        assert!(s.get("nope").is_none());
+    }
+}

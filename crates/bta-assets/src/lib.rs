@@ -7,6 +7,11 @@
 
 pub mod atlas;
 pub mod colormap;
+pub mod entity_geo;
+pub mod font;
+pub mod gui_sprites;
+pub mod item_hints;
+pub mod json_util;
 pub mod lang;
 pub mod models;
 pub mod paths;
@@ -25,6 +30,10 @@ use serde::de::DeserializeOwned;
 
 pub use atlas::{BlockTextureArray, RgbaImage};
 pub use colormap::{Colormap, Colormaps};
+pub use entity_geo::{CubeUv, EntityBone, EntityCube, EntityGeoLibrary, EntityModel};
+pub use font::{FontMetrics, GlyphInfo};
+pub use gui_sprites::{GuiSprites, SpriteScaling};
+pub use item_hints::{ItemRenderHint, ItemRenderHints};
 pub use lang::Lang;
 pub use models::{Archetype, BakedModel, BlockVisual, BlockVisualLookup, ModelLibrary, TintSource};
 pub use sounds::SoundIndex;
@@ -49,6 +58,8 @@ type SideAssets = (
     Duration,
 );
 
+type UiAssets = (FontMetrics, GuiSprites, EntityGeoLibrary, ItemRenderHints, Duration);
+
 /// Everything the game needs from a prepared cache.
 #[derive(Debug)]
 pub struct PreparedAssets {
@@ -63,6 +74,14 @@ pub struct PreparedAssets {
     pub colormaps: Colormaps,
     /// Keyed by path relative to `textures/gui/` (e.g. `"background.png"`).
     pub gui: BTreeMap<String, RgbaImage>,
+    /// `FontDefault` glyph metrics (`font.txt` + `glyph_sizes.bin`).
+    pub font: FontMetrics,
+    /// Core GUI/HUD/sky sprites, font pages, and the title background list.
+    pub gui_sprites: GuiSprites,
+    /// Entity `.geo.json` models and primary mob textures.
+    pub entity_geo: EntityGeoLibrary,
+    /// `ItemModelDispatcher` render hints.
+    pub item_hints: ItemRenderHints,
     pub timings: LoadTimings,
 }
 
@@ -71,6 +90,8 @@ pub struct LoadTimings {
     pub binaries: Duration,
     pub side_assets: Duration,
     pub visuals: Duration,
+    /// Font, GUI sprites, entity models, and item hints (runs concurrently).
+    pub ui_assets: Duration,
     pub total: Duration,
     /// True if `atlas_blocks.bin` was missing and the atlas was baked on demand.
     pub atlas_baked_on_demand: bool,
@@ -115,7 +136,7 @@ impl PreparedAssets {
 
         let mut timings = LoadTimings::default();
         // Large binaries and small side assets load concurrently.
-        let (bins, side) = std::thread::scope(|s| {
+        let (bins, side, ui) = std::thread::scope(|s| {
             let reg = s.spawn(|| read_bin::<RegistryBundle>(&cache_dir.join(paths::REGISTRY_BIN)));
             let mdl = s.spawn(|| {
                 read_bin::<BTreeMap<String, ResolvedBlockModel>>(&cache_dir.join(paths::MODELS_BIN))
@@ -153,6 +174,28 @@ impl PreparedAssets {
                 let gui = load_gui(&assets.join("textures/gui"));
                 Ok((lang, sounds, colormaps, gui, t.elapsed()))
             });
+            let ui = s.spawn(|| -> UiAssets {
+                let t = Instant::now();
+                let textures = assets.join("textures");
+                let font = FontMetrics::load(
+                    &cache_dir.join(paths::FONT_TXT),
+                    &textures.join("gui/font/default"),
+                )
+                .unwrap_or_else(|e| {
+                    tracing::warn!("font metrics: {e:#}");
+                    FontMetrics::default()
+                });
+                let sprites =
+                    GuiSprites::load(&textures, &cache_dir.join(paths::BACKGROUNDS_DIR));
+                let geo =
+                    EntityGeoLibrary::load(&assets.join("models/entity"), &textures.join("entity"));
+                let hints = ItemRenderHints::load(&cache_dir.join(paths::ITEM_HINTS_JSON))
+                    .unwrap_or_else(|e| {
+                        tracing::warn!("item render hints: {e:#}");
+                        ItemRenderHints::default()
+                    });
+                (font, sprites, geo, hints, t.elapsed())
+            });
             let bins = (|| -> Result<_> {
                 let r = reg
                     .join()
@@ -169,10 +212,15 @@ impl PreparedAssets {
                 .join()
                 .map_err(|_| anyhow::anyhow!("side asset loader panicked"))
                 .and_then(|r| r);
-            (bins, side)
+            let ui = ui
+                .join()
+                .map_err(|_| anyhow::anyhow!("ui asset loader panicked"));
+            (bins, side, ui)
         });
         let (registry, models, (atlas, baked)) = bins?;
         let (lang, sounds, colormaps, gui, side_time) = side?;
+        let (font, gui_sprites, entity_geo, item_hints, ui_time) = ui?;
+        timings.ui_assets = ui_time;
         timings.binaries = t0.elapsed();
         timings.side_assets = side_time;
         timings.atlas_baked_on_demand = baked;
@@ -199,8 +247,22 @@ impl PreparedAssets {
             sounds,
             colormaps,
             gui,
+            font,
+            gui_sprites,
+            entity_geo,
+            item_hints,
             timings,
         })
+    }
+
+    /// Item renders as a 3D block model (`ItemModelBlock` + `shouldItemRender3d`).
+    pub fn item_is_render_3d(&self, item_id: u16) -> bool {
+        self.item_hints.is_render_3d(item_id)
+    }
+
+    /// Item renders full-bright (`ItemModelStandard.itemfullBright`).
+    pub fn item_is_fullbright(&self, item_id: u16) -> bool {
+        self.item_hints.is_fullbright(item_id)
     }
 
     /// Load any texture under `textures/` on demand (e.g. `"gui/container/crafting.png"`).
