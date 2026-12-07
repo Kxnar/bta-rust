@@ -4,6 +4,22 @@ fn offset(r: &mut JavaRandom, bound: i32) -> i32 {
     r.next_int_bounded(bound) - r.next_int_bounded(bound)
 }
 
+pub(super) fn enough_light(c: &Area, p: IVec3) -> bool {
+    let mut light = 15u8;
+    for y in (p.y..height_value(c, p.x, p.z, 256)).rev() {
+        let opacity = match get(c, IVec3::new(p.x, y, p.z)) {
+            AIR | 290..=300 | 310..=345 | OVERLAY_PEBBLES | LAYER_SNOW => 1,
+            270 | 271 | ICE => 3,
+            _ => 15,
+        };
+        light = light.saturating_sub(opacity);
+        if light < 8 {
+            return false;
+        }
+    }
+    true
+}
+
 pub(super) fn scatter(c: &mut Area, r: &mut JavaRandom, height: i32, ids: &[u16], count: i32) {
     scatter_patch(c, r, height, ids, count, false);
 }
@@ -22,11 +38,15 @@ fn scatter_patch(
     let mut y = if surface {
         0
     } else {
-        r.next_int_bounded(if ids.len() > 1 || ids == [FLOWER_PURPLE] {
-            256
+        if id == OVERLAY_PEBBLES && c.world_type.is_nether() {
+            64 + r.next_int_bounded(128)
         } else {
-            height
-        })
+            r.next_int_bounded(if ids.len() > 1 || ids == [FLOWER_PURPLE] {
+                256
+            } else {
+                height
+            })
+        }
     };
     let z = r.next_int_bounded(16) + 8;
     if surface {
@@ -131,24 +151,8 @@ fn scatter_patch(
             continue;
         }
         let flowers = is_flower_soil(soil);
-        if matches!(id, 320..=335) && flowers {
-            let mut light = 15_u8;
-            for sy in (p.y..height_value(c, p.x, p.z, 256)).rev() {
-                let block = get(c, IVec3::new(p.x, sy, p.z));
-                let opacity = match block {
-                    AIR | 310..=345 | OVERLAY_PEBBLES => 1,
-                    290..=300 => 1,
-                    270 | 271 | ICE => 3,
-                    _ => 15,
-                };
-                light = light.saturating_sub(opacity);
-                if light < 8 {
-                    break;
-                }
-            }
-            if light < 8 {
-                continue;
-            }
+        if matches!(id, 320..=335) && flowers && !enough_light(c, p) {
+            continue;
         }
         let valid = match id {
             DEADBUSH => soil == SAND || flowers,

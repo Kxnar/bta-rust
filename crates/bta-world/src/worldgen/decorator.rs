@@ -179,9 +179,15 @@ pub fn populate(c: &mut ChunkData, seed: i64, height: usize) {
         &crate::WorldGenerator::new(seed, ty),
         c,
         height.clamp(16, 256),
+        &[],
     );
 }
-pub(super) fn populate_region(g: &crate::WorldGenerator, c: &mut ChunkData, height: usize) {
+pub(super) fn populate_region(
+    g: &crate::WorldGenerator,
+    c: &mut ChunkData,
+    height: usize,
+    seeds: &[i64],
+) {
     let tiles = std::array::from_fn(|i| {
         if i == 4 {
             std::sync::Arc::new(c.clone())
@@ -197,6 +203,7 @@ pub(super) fn populate_region(g: &crate::WorldGenerator, c: &mut ChunkData, heig
     });
     let noise = g.tree_density.get_or_init(|| density(g.seed));
     let mut area = Area::new(tiles);
+    area.swamp_seeds.extend(seeds.iter().copied());
     area.world_type = g.world_type;
     area.generator = Some(g.clone());
     area.populate_target(c, g.seed, height, noise);
@@ -298,8 +305,8 @@ fn populate_owner(c: &mut Area, seed: i64, height: usize, density: &Density) {
     plants::populate(c, &mut r, height, b);
 }
 fn snow(c: &mut Area, height: i32) {
-    for x in 0..16 {
-        for z in 0..16 {
+    for x in 8..24 {
+        for z in 8..24 {
             let endless = c.world_type == crate::WorldType::OverworldWinter;
             if !endless && !matches!(c.biome(x, z), TAIGA | TUNDRA | GLACIER) {
                 continue;
@@ -307,11 +314,11 @@ fn snow(c: &mut Area, height: i32) {
             let y = height_value(c, x, z, height);
             let p = IVec3::new(x, y, z);
             let supports_snow = |id| !matches!(id,AIR|270..=273|310..=335|340..=341|ICE|PERMAICE|LAYER_SNOW|OVERLAY_PEBBLES);
-            if y > 0 && y < height && get(c, p) == AIR && supports_snow(get(c, p - IVec3::Y)) {
-                set(c, p, LAYER_SNOW);
+            if y > 0 && y < 256 && get(c, p) == AIR && supports_snow(get(c, p - IVec3::Y)) {
+                c.set_notify(p, LAYER_SNOW);
             }
             let mut canopy = false;
-            for sy in ((y - 32).max(1)..y).rev() {
+            for sy in ((y - 32).max(1) + 1..y).rev() {
                 let q = IVec3::new(p.x, sy, p.z);
                 match get(c, q) {
                     280..=300 => canopy = true,
@@ -324,10 +331,10 @@ fn snow(c: &mut Area, height: i32) {
                     && supports_snow(get(c, q - IVec3::Y))
                     && !matches!(get(c, q - IVec3::Y), 280..=287)
                 {
-                    set(c, q, LAYER_SNOW);
+                    c.set_notify(q, LAYER_SNOW);
                 }
             }
-            let water = IVec3::new(p.x, height / 2 - 1, p.z);
+            let water = IVec3::new(p.x, c.world_type.ocean_y() as i32 - 1, p.z);
             if (endless || c.biome(x, z) != GLACIER) && is_water(get(c, water)) {
                 c.set_notify(water, ICE);
             }

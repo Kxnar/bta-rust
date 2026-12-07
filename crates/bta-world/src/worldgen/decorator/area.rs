@@ -51,6 +51,7 @@ fn overlay_key(tile: usize, x: usize, y: usize, z: usize) -> u32 {
 }
 
 pub(super) struct Area {
+    pub(super) swamp_seeds: VecDeque<i64>,
     pub(super) world_type: crate::WorldType,
     tiles: Vec<Arc<ChunkData>>,
     side: i32,
@@ -71,6 +72,7 @@ pub(super) struct Area {
 impl Area {
     pub(super) fn new(tiles: [Arc<ChunkData>; 9]) -> Self {
         Self {
+            swamp_seeds: VecDeque::new(),
             world_type: crate::WorldType::OverworldDefault,
             tiles: Vec::from(tiles),
             side: 3,
@@ -85,7 +87,7 @@ impl Area {
             max_overlay_y: 0,
         }
     }
-    /// Labyrinth corridors may extend past the usual four population tiles.
+    /// Labyrinth corridors and Nether pillars may extend past the usual four population tiles.
     pub(super) fn expand(&mut self) {
         if self.side != 3 {
             return;
@@ -190,6 +192,9 @@ impl Area {
         let above = p + IVec3::Y;
         self.tick_falling(p);
         for q in neighbors(p).chain([above, p - IVec3::Y]) {
+            if matches!(self.block(q), 320..=335) && !plants::enough_light(self, q) {
+                self.set_notify(q, AIR);
+            }
             self.tick_falling(q);
             let flowing = match self.block(q) {
                 FLUID_LAVA_STILL => FLUID_LAVA_FLOWING,
@@ -210,9 +215,9 @@ impl Area {
             return;
         }
         let mut landing = p - IVec3::Y;
-        if Self::can_fall_through(self.block(landing)) {
+        if Self::place_overwrites(self.block(landing)) {
             self.set_notify(p, AIR);
-            while landing.y > 0 && Self::can_fall_through(self.block(landing)) {
+            while landing.y > 0 && Self::place_overwrites(self.block(landing)) {
                 landing.y -= 1;
             }
             if landing.y > 0 {
@@ -220,7 +225,7 @@ impl Area {
             }
         }
     }
-    fn can_fall_through(block: u16) -> bool {
+    pub(super) fn place_overwrites(block: u16) -> bool {
         matches!(block, 0 | 270..=273 | 320..=324 | 630 | 633..=634 | 720..=721 | 723 | 1030..=1031 | 1062..=1063)
     }
     pub fn world_pos(&self, p: IVec3) -> crate::BlockPos {
@@ -267,7 +272,6 @@ impl Area {
         height: usize,
         noise: &Density,
     ) {
-        let mut max_written_y: i32 = 0;
         for dz in 0..=1 {
             for dx in 0..=1 {
                 let pad = self.side / 2 - 1;
@@ -278,6 +282,7 @@ impl Area {
                     nether::populate(&mut self, seed, noise);
                 } else {
                     populate_owner(&mut self, seed, height, noise);
+                    snow(&mut self, height as i32);
                 }
                 // Later origins see edits from all earlier population passes.
                 for (x, y, z, before, after, meta) in self.writes.drain(..) {
@@ -287,41 +292,17 @@ impl Area {
                             .as_mut()
                             .unwrap()
                             .set_meta(x, y % 16, z, meta);
-                        if y as i32 > max_written_y {
-                            max_written_y = y as i32;
-                        }
                     }
                 }
             }
         }
-        self.origin = IVec3::new(self.side / 2 * 16, 0, self.side / 2 * 16);
-        self.overlay.clear();
-        self.max_overlay_y = max_written_y;
-        let center = self.tiles.len() / 2;
-        self.tiles[center] = Arc::new(std::mem::take(c));
-        if !self.world_type.is_nether() {
-            snow(&mut self, height as i32);
-        }
-        let mut owned = Arc::try_unwrap(std::mem::replace(
-            &mut self.tiles[center],
-            Arc::new(ChunkData::default()),
-        ))
-        .unwrap_or_else(|a| (*a).clone());
-        for (x, y, z, _, after, meta) in self.writes.drain(..) {
-            put(&mut owned, x, y, z, after);
-            owned.sections[y / 16]
-                .as_mut()
-                .unwrap()
-                .set_meta(x, y % 16, z, meta);
-        }
-        owned.tile_entities.extend(
+        c.tile_entities.extend(
             self.tile_entities
                 .into_iter()
                 .filter_map(|(p, id, tag)| {
-                    (owned.get_block(p.x as usize, p.y as usize, p.z as usize) == id).then_some(tag)
+                    (c.get_block(p.x as usize, p.y as usize, p.z as usize) == id).then_some(tag)
                 })
                 .collect::<Vec<_>>(),
         );
-        *c = owned;
     }
 }

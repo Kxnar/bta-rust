@@ -154,20 +154,27 @@ fn live_oracle(cases: &[Vec<String>]) -> Vec<u8> {
     ));
     std::fs::create_dir(&dir).unwrap();
     let mut cmd = Command::new("java");
+    let world_oracle = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/WorldOracle.java");
     cmd.current_dir(&dir)
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .arg("-cp")
-        .arg(oracle_jar().canonicalize().unwrap())
-        .arg(concat!(
+        .arg(oracle_jar().canonicalize().unwrap());
+    if cases[0][0] == "swamp" {
+        cmd.arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
-            "/tests/WorldOracle.java"
-        ));
-    for (i, case) in cases.iter().enumerate() {
-        if i > 0 {
-            cmd.arg("--");
+            "/tests/SwampOracle.java"
+        ))
+        .arg(world_oracle)
+        .args(&cases[0][1..]);
+    } else {
+        cmd.arg(world_oracle);
+        for (i, case) in cases.iter().enumerate() {
+            if i > 0 {
+                cmd.arg("--");
+            }
+            cmd.args(case);
         }
-        cmd.args(case);
     }
     let output = cmd.output().unwrap();
     std::fs::remove_dir_all(dir).unwrap();
@@ -201,6 +208,7 @@ fn live_preset_terrain_and_decoration() {
         (WorldType::Nether, 12345, -34, -3, true),
         (WorldType::Nether, 12345, 57, -57, true),
         (WorldType::Nether, 12345, 60, -60, true),
+        (WorldType::Nether, 12345, 60, -61, true),
         (WorldType::OverworldDefault, 0, 2, 1, true),
         (WorldType::OverworldDefault, 12345, 60, 55, true),
         (WorldType::OverworldDefault, 12345, -3, -12, true),
@@ -211,6 +219,25 @@ fn live_preset_terrain_and_decoration() {
         (WorldType::OverworldDefault, 12345, 6, -38, true),
         (WorldType::OverworldDefault, 12345, 6, -37, true),
     ]);
+    samples.extend(
+        [
+            (-1, -1),
+            (1, 1),
+            (85, 49),
+            (-5, 5),
+            (-4, -8),
+            (-9, -9),
+            (2, -18),
+            (-17, 19),
+            (-23, 30),
+            (-25, 32),
+            (33, 38),
+            (75, -75),
+            (80, -80),
+            (80, -76),
+        ]
+        .map(|(x, z)| (WorldType::OverworldDefault, 12345, x, z, true)),
+    );
     let args: Vec<_> = samples
         .iter()
         .map(|&(k, s, x, z, deco)| {
@@ -573,4 +600,35 @@ fn live_dungeon_loot_and_spawners() {
     }
     assert!(oracle.contains("spawner ") && oracle.contains("item "));
     assert_eq!(result, oracle);
+}
+
+#[test]
+fn live_swamp_tree_entropy_replay() {
+    if !jar_present() {
+        return;
+    }
+    let java = live_oracle(&[["swamp", "12345", "-34", "34"].map(str::to_owned).to_vec()]);
+    let (blocks, entropy) = java.split_at(196608);
+    let (words, tail) = entropy.as_chunks::<8>();
+    assert!(tail.is_empty() && !words.is_empty());
+    let seeds = words
+        .iter()
+        .map(|&b| i64::from_be_bytes(b))
+        .collect::<Vec<_>>();
+    let g = WorldGenerator::new(12345, WorldType::OverworldDefault);
+    let mut c = g.generate(-34, 34);
+    g.decorate_with_swamp_seeds(&mut c, &seeds);
+    for (i, &[lo, hi, meta]) in blocks.as_chunks::<3>().0.iter().enumerate() {
+        let (x, y, z) = (i & 15, i >> 8, i >> 4 & 15);
+        assert_eq!(
+            (
+                c.get_block(x, y, z),
+                c.sections[y / 16]
+                    .as_ref()
+                    .map_or(0, |s| s.get_meta(x, y % 16, z))
+            ),
+            (u16::from_le_bytes([lo, hi]), meta),
+            "swamp at ({x},{y},{z})"
+        );
+    }
 }

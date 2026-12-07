@@ -1,11 +1,16 @@
 use super::*;
 use glam::IVec3;
 
+mod spooner;
+
 enum Crown {
+    Thorn,
+    SpoonerRound,
     Round,
     TallBirch,
     Branches,
     Eucalyptus,
+    Rainforest,
     Pine,
     TallPine,
     Swamp,
@@ -57,10 +62,13 @@ fn species(b: i8, r: &mut JavaRandom) -> Tree {
         CAATINGA | CAATINGA_PLAINS if r.next_int_bounded(3) != 0 => {
             (LOG_OAK, LEAVES_THORN, 1, Shrub)
         }
-        CAATINGA | CAATINGA_PLAINS => (LOG_THORN, LEAVES_THORN, 4, Branches),
-        RAINFOREST if r.next_int_bounded(1000) == 0 => {
-            (LOG_OAK, LEAVES_OAK, 30 + r.next_int_bounded(30), Branches)
-        }
+        CAATINGA | CAATINGA_PLAINS => (LOG_THORN, LEAVES_THORN, 4, Thorn),
+        RAINFOREST if r.next_int_bounded(1000) == 0 => (
+            LOG_OAK,
+            LEAVES_OAK,
+            30 + r.next_int_bounded(30),
+            SpoonerRound,
+        ),
         RAINFOREST if r.next_int_bounded(10) == 0 => (LOG_PALM, LEAVES_PALM, 11, Palm),
         RAINFOREST if r.next_int_bounded(3) == 0 => (
             if r.next_int_bounded(10) == 0 {
@@ -69,8 +77,8 @@ fn species(b: i8, r: &mut JavaRandom) -> Tree {
                 LOG_OAK
             },
             LEAVES_OAK,
-            10,
-            Branches,
+            5,
+            Rainforest,
         ),
         RAINFOREST if r.next_int_bounded(5) == 0 => (LOG_OAK, LEAVES_SHRUB, 1, Shrub),
         RAINFOREST if r.next_int_bounded(10) == 0 => (LOG_OAK_MOSSY, LEAVES_CACAO, 4, Round),
@@ -80,14 +88,14 @@ fn species(b: i8, r: &mut JavaRandom) -> Tree {
         _ => (LOG_OAK, LEAVES_OAK, 4, Round),
     };
     let mut branch_rng =
-        matches!(crown, Branches | Eucalyptus).then(|| JavaRandom::new(r.next_long()));
+        matches!(crown, Branches | Eucalyptus | Rainforest).then(|| JavaRandom::new(r.next_long()));
     let height = h + match crown {
         TallPine | TallBirch => r.next_int_bounded(5),
-        Palm if h >= 11 => r.next_int_bounded(7),
+        Palm | Thorn | SpoonerRound => 0,
         Pine => r.next_int_bounded(2) + r.next_int_bounded(4),
         Eucalyptus => branch_rng.as_mut().unwrap().next_int_bounded(4),
         Swamp => r.next_int_bounded(4),
-        Branches => 5 - h + branch_rng.as_mut().unwrap().next_int_bounded(12),
+        Branches | Rainforest => 5 - h + branch_rng.as_mut().unwrap().next_int_bounded(12),
         Shrub => 0,
         _ => r.next_int_bounded(3),
     };
@@ -101,8 +109,12 @@ fn species(b: i8, r: &mut JavaRandom) -> Tree {
 }
 
 fn leaves(c: &mut Area, p: IVec3, id: u16) {
-    if get(c, p) == AIR {
-        set(c, p, id);
+    if Area::place_overwrites(get(c, p)) {
+        if c.world_type == crate::WorldType::OverworldRetro {
+            set(c, p, id);
+        } else {
+            c.set_notify(p, id);
+        }
     }
 }
 fn line(a: IVec3, b: IVec3, round: bool) -> impl Iterator<Item = IVec3> {
@@ -121,6 +133,8 @@ fn branching(c: &mut Area, p: IVec3, t: &Tree, r: &mut JavaRandom) {
     let h = t.height;
     let (trunk_fraction, branch_slope, density, base) = if eucalyptus {
         (0.381, 0.381, 7., 1.381)
+    } else if matches!(t.crown, Crown::Rainforest) {
+        (0.6, 0.4, 13., 1.4)
     } else {
         (0.618, 0.381, 13., 1.4)
     };
@@ -136,7 +150,7 @@ fn branching(c: &mut Area, p: IVec3, t: &Tree, r: &mut JavaRandom) {
         for _ in 0..count {
             let distance = spread * (f64::from(r.next_float()) + 0.328);
             // Eucalyptus uses the literal 3.14159 in the Java generator.
-            let pi = if eucalyptus {
+            let pi = if eucalyptus || matches!(t.crown, Crown::Rainforest) {
                 314159. / 100000.
             } else {
                 std::f64::consts::PI
@@ -169,7 +183,15 @@ fn branching(c: &mut Area, p: IVec3, t: &Tree, r: &mut JavaRandom) {
                         x * x + z * z
                     };
                     if metric <= radius * radius {
-                        leaves(c, node + IVec3::new(dx, dy, dz), t.leaf);
+                        let q = node + IVec3::new(dx, dy, dz);
+                        if get(c, q) == AIR || get(c, q) == t.leaf {
+                            leaves(c, q, t.leaf);
+                            if matches!(t.crown, Crown::Rainforest) && r.next_int_bounded(10) == 0 {
+                                for i in 0..r.next_int_bounded(5) {
+                                    leaves(c, q - IVec3::Y * i, t.leaf);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -188,6 +210,16 @@ fn branching(c: &mut Area, p: IVec3, t: &Tree, r: &mut JavaRandom) {
 }
 fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32) {
     use Crown::*;
+    // BTA constructs an unseeded Random for hanging leaves and algae.
+    // Use an independent position seed so these details replay in native saves.
+    let mut swamp_random = if matches!(t.crown, Swamp) {
+        let world = c.world_pos(p);
+        Some(JavaRandom::new(c.swamp_seeds.pop_front().unwrap_or_else(
+            || super::super::chunk_seed(world.x, world.z) ^ i64::from(world.y),
+        )))
+    } else {
+        None
+    };
     if matches!(t.crown, Shrub | Swamp) {
         for dy in 0..=t.height + 1 {
             let radius = if matches!(t.crown, Shrub) || dy >= t.height - 1 {
@@ -205,16 +237,6 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
             }
         }
     }
-    // BTA constructs an unseeded Random for hanging leaves and algae.
-    // Use an independent position seed so these details replay in native saves.
-    let mut swamp_random = if matches!(t.crown, Swamp) {
-        let world = c.world_pos(p);
-        Some(JavaRandom::new(
-            super::super::chunk_seed(world.x, world.z) ^ i64::from(world.y),
-        ))
-    } else {
-        None
-    };
     let mut sink = 0;
     while matches!(t.crown, Swamp) && get(c, p - IVec3::Y) == FLUID_WATER_STILL && sink < 4 {
         p.y -= 1;
@@ -253,11 +275,28 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
         GRASS | 201 | DIRT | GRASS_SCORCHED | DIRT_SCORCHED | DIRT_SCORCHED_RICH | MUD | MUD_BAKED
     ) || matches!(t.crown, Palm)
         && ground == SAND
-        && neighbors(p - IVec3::Y).any(|q| is_water(get(c, q))))
+        && (-1..=1).any(|x| (-1..=1).any(|z| is_water(get(c, p + IVec3::new(x, -1, z))))))
     {
         return;
     }
-    if matches!(t.crown, Branches | Eucalyptus)
+    if matches!(t.crown, Thorn | SpoonerRound) {
+        spooner::grow(c, r, p, &t);
+        return;
+    }
+    if matches!(t.crown, Branches | Rainforest | Eucalyptus)
+        && matches!(ground, GRASS | 201 | GRASS_SCORCHED)
+    {
+        set(
+            c,
+            p - IVec3::Y,
+            if ground == GRASS_SCORCHED {
+                DIRT_SCORCHED
+            } else {
+                DIRT
+            },
+        );
+    }
+    if matches!(t.crown, Branches | Eucalyptus | Rainforest)
         && let Some(y) = (0..t.height).find(|&dy| {
             let b = get(c, p + IVec3::Y * dy);
             b != AIR && b != t.leaf
@@ -267,6 +306,9 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
             return;
         }
         t.height = y;
+    }
+    if matches!(t.crown, Palm) {
+        t.height += r.next_int_bounded(if t.height == 11 { 7 } else { 3 });
     }
     let h = t.height + sink;
     if p.y < 1
@@ -281,12 +323,12 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
                     })
                 })
             }))
-        || (!matches!(t.crown, Branches | Eucalyptus)
+        || (!matches!(t.crown, Branches | Eucalyptus | Rainforest | Palm)
             && !(sink..=h).all(|i| matches!(get(c, p + IVec3::Y * i), AIR | 290..=300)))
     {
         return;
     }
-    if matches!(ground, GRASS | 201 | GRASS_SCORCHED) {
+    if !matches!(t.crown, Palm) && matches!(ground, GRASS | 201 | GRASS_SCORCHED) {
         set(
             c,
             p - IVec3::Y,
@@ -303,7 +345,8 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
     let top = p + IVec3::Y * h;
     let mut trunk = h;
     match t.crown {
-        Branches | Eucalyptus => {
+        Thorn | SpoonerRound => unreachable!(),
+        Branches | Eucalyptus | Rainforest => {
             let mut local = t.branch_rng.take().unwrap();
             branching(c, p, &t, &mut local);
             return;
@@ -367,6 +410,17 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
             for q in logs {
                 set(c, q, t.log);
             }
+            if matches!(ground, GRASS | 201 | GRASS_SCORCHED) {
+                set(
+                    c,
+                    p - IVec3::Y,
+                    if ground == GRASS_SCORCHED {
+                        DIRT_SCORCHED
+                    } else {
+                        DIRT
+                    },
+                );
+            }
             let phase = r.next_float() * 60.;
             for upper in [false, true] {
                 for i in 0..6 {
@@ -419,6 +473,9 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
                             continue;
                         }
                         let at = top + IVec3::new(dx, dy, dz);
+                        if !Area::place_overwrites(get(c, at)) {
+                            continue;
+                        }
                         leaves(
                             c,
                             at,
@@ -433,7 +490,10 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
                             && local.next_int_bounded(5) == 0
                         {
                             for i in 1..local.next_int_bounded(5) {
-                                leaves(c, at - IVec3::Y * i, t.leaf);
+                                let q = at - IVec3::Y * i;
+                                if get(c, q) == AIR {
+                                    set(c, q, t.leaf);
+                                }
                             }
                         }
                     }
@@ -442,7 +502,11 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
         }
     }
     for dy in 0..trunk {
-        set(c, p + IVec3::Y * dy, t.log);
+        if matches!(t.crown, Pine | TallPine) {
+            c.set_notify(p + IVec3::Y * dy, t.log);
+        } else {
+            set(c, p + IVec3::Y * dy, t.log);
+        }
     }
     if let Some(mut local) = swamp_random {
         for _ in 0..128 {

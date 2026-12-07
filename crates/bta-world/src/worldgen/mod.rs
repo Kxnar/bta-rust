@@ -107,11 +107,20 @@ impl WorldGenerator {
         self.decorate_with_table(c, &self.table);
     }
     pub(crate) fn decorate_with_table(&self, c: &mut ChunkData, table: &BlockTable) {
+        self.decorate_using_seeds(c, table, &[]);
+    }
+    /// Replay the independent java.util.Random constructors used by swamp trees.
+    /// Seeds follow population order across the four origins contributing to this
+    /// chunk. Missing entries use the ordinary native position seed.
+    pub fn decorate_with_swamp_seeds(&self, c: &mut ChunkData, seeds: &[i64]) {
+        self.decorate_using_seeds(c, &self.table, seeds);
+    }
+    fn decorate_using_seeds(&self, c: &mut ChunkData, table: &BlockTable, seeds: &[i64]) {
         if c.terrain_populated {
             return;
         }
         if self.terrain.is_some() || self.nether.is_some() {
-            decorator::populate_region(self, c, self.world_type.height());
+            decorator::populate_region(self, c, self.world_type.height(), seeds);
             recalc_chunk_lighting(c, table);
             if self.nether.is_none() {
                 crate::entities::populate_animals(c, feature_seed(self.seed, c.x_pos, c.z_pos));

@@ -69,6 +69,34 @@ fn magma_boulder(c: &mut Area, r: &mut JavaRandom, p: IVec3) {
     }
     set(c, p + IVec3::Y, 436);
 }
+fn glowstone_boulder(c: &mut Area, r: &mut JavaRandom, mut p: IVec3) {
+    let water_or_air = |id| matches!(id, AIR | 1062 | 1063);
+    for _ in 0..64 {
+        if p.y <= 1 || !water_or_air(get(c, p)) {
+            break;
+        }
+        p.y -= 1;
+    }
+    if !nether_surface(get(c, p))
+        || !matches!(get(c, p + IVec3::Y), 1062 | 1063)
+        || !(1..4).all(|i| water_or_air(get(c, p + IVec3::Y * i)))
+    {
+        return;
+    }
+    for x in -1i32..=1 {
+        for z in -1i32..=1 {
+            let n = r.next_int_bounded(2) + (3 - x.abs() - z.abs()).max(1);
+            let start = p + IVec3::new(x, 1, z);
+            for y in 0..n {
+                set(c, start + IVec3::Y * y, 820);
+            }
+            let top = start + IVec3::Y * n;
+            if water_or_air(get(c, top)) && r.next_int_bounded(2) == 0 {
+                set(c, top, 634);
+            }
+        }
+    }
+}
 fn floor_vent(c: &mut Area, r: &mut JavaRandom, p: IVec3) {
     let p = descend(
         c,
@@ -207,6 +235,13 @@ pub(super) fn populate(c: &mut Area, seed: i64, biome: i8) {
             floor_vent(c, &mut r, p);
         }
     }
+    if biome == SULFUR_POOLS {
+        let mut r = stream(seed, "sulfur_pool_boulder");
+        for _ in 0..12 {
+            let p = position(&mut r, 100, 248);
+            glowstone_boulder(c, &mut r, p);
+        }
+    }
     if biome == VOLCANIC {
         let mut r = stream(seed, "volcanic_islands_spire");
         for _ in 0..8 {
@@ -227,7 +262,7 @@ pub(super) fn populate(c: &mut Area, seed: i64, biome: i8) {
         spire(c, &mut r, p, block, false);
     }
 }
-fn solid_surface(id: u16) -> bool {
+pub(super) fn solid_surface(id: u16) -> bool {
     !matches!(id,AIR|270..=273|630..=634|723|823|825|1030..=1031|1060..=1063)
 }
 pub(super) fn scatter(c: &mut Area, seed: i64, biome: i8) {

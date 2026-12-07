@@ -1,4 +1,5 @@
 mod crystal;
+mod pillars;
 mod structures;
 use super::super::nether::{
     CRAG, CRYSTAL_FOREST, CRYSTAL_PLAINS, OLD_DESERT, OLD_WORLD, SHELF, SULFUR_POOLS, VOLCANIC,
@@ -138,6 +139,7 @@ pub(super) fn populate(c: &mut Area, world_seed: i64, noise: &Density) {
         }
     }
     for (key, enabled, fluid) in [
+        ("acid_spring", biome == SULFUR_POOLS, 1062),
         ("water_spring", crystal, FLUID_WATER_FLOWING),
         ("lava_spring", warm, FLUID_LAVA_FLOWING),
         ("lava_spring_2", biome == VOLCANIC, FLUID_LAVA_FLOWING),
@@ -165,6 +167,7 @@ pub(super) fn populate(c: &mut Area, world_seed: i64, noise: &Density) {
             lake::place(c, &mut r, FLUID_LAVA_STILL, p, 256);
         }
     }
+    pillars::populate(c, world_seed, seed, biome);
     structures::populate(c, seed, biome);
     for (key, enabled, count, size) in [
         ("nether_coal_ore", true, 10, 12),
@@ -235,4 +238,8 @@ pub(super) fn populate(c: &mut Area, world_seed: i64, noise: &Density) {
         }
     }
     structures::scatter(c, seed, biome);
+    let mut r = stream(seed, "pebbles");
+    for _ in 0..16 {
+        plants::scatter(c, &mut r, 256, &[OVERLAY_PEBBLES], 16);
+    }
 }
