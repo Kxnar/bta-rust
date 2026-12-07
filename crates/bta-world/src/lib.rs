@@ -10,16 +10,21 @@
 
 pub mod atmosphere;
 pub mod block_props;
+pub mod bucket;
 pub mod containers;
 pub mod entities;
+pub mod explosion;
 pub mod ids;
 pub mod input;
 pub mod inventory;
 pub mod lighting;
+pub mod machines;
 mod math;
+pub mod pathfinding;
 pub mod physics;
 pub mod player;
 pub mod portal;
+pub mod redstone;
 mod save_state;
 pub mod seasons;
 pub mod sim;

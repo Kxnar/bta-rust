@@ -1,0 +1,135 @@
+//! Machine inventories use the native slot ordering used by BTA tile NBT.
+use crate::inventory::{ItemStack, consume, ignite_fuel, maximum, put, required, resolve};
+use bta_core::{
+    registry::{RecipeDef, RegistryBundle},
+    rng::JavaRandom,
+};
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BlastFurnace {
+    /// Left ingredient, right ingredient, fuel, result.
+    pub slots: [Option<ItemStack>; 4],
+    pub burn_ticks: u16,
+    pub max_burn_ticks: u16,
+    pub cook_ticks: u16,
+}
+
+impl BlastFurnace {
+    pub fn fuel_ticks(id: u16) -> u16 {
+        match id {
+            436 => 12800,        // block of nethercoal
+            439 | 16488 => 1600, // block of olivine, nethercoal
+            16513 => 200,        // olivine
+            _ => 0,
+        }
+    }
+    fn recipe(&self, reg: &RegistryBundle) -> Option<ItemStack> {
+        let [a, b, _, stored] = self.slots;
+        let r = reg.blast_furnace_recipes.iter().find(|r| {
+            [[a, b], [b, a]].into_iter().any(|pair| {
+                pair.iter().flatten().count() == r.inputs.len()
+                    && r.inputs
+                        .iter()
+                        .zip(pair)
+                        .all(|(ing, s)| s.and_then(|s| required(reg, ing, s)).is_some())
+            })
+        })?;
+        let out = resolve(reg, r.output.as_ref()?)?;
+        let limit = maximum(reg, out.id);
+        (out.count <= limit
+            && stored.is_none_or(|s| {
+                s.id == out.id && s.meta == out.meta && s.count <= limit - out.count
+            }))
+        .then_some(out)
+    }
+    pub fn tick(&mut self, reg: &RegistryBundle) {
+        self.burn_ticks = self.burn_ticks.saturating_sub(1);
+        let Some(mut item) = self.recipe(reg) else {
+            self.cook_ticks = 0;
+            return;
+        };
+        if self.burn_ticks == 0
+            && let Some(fuel) = self.slots[2]
+        {
+            self.burn_ticks = Self::fuel_ticks(fuel.id);
+            self.max_burn_ticks = self.burn_ticks;
+            if self.burn_ticks > 0 {
+                consume(&mut self.slots[2], 1);
+            }
+        }
+        if self.burn_ticks == 0 {
+            self.cook_ticks = 0;
+            return;
+        }
+        self.cook_ticks = self.cook_ticks.saturating_add(1);
+        if self.cook_ticks >= 100 {
+            self.cook_ticks = 0;
+            consume(&mut self.slots[0], 1);
+            consume(&mut self.slots[1], 1);
+            let limit = maximum(reg, item.id);
+            put(&mut self.slots[3], &mut item, limit);
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Trommel {
+    /// Four sieve inputs followed by the fuel slot.
+    pub slots: [Option<ItemStack>; 5],
+    pub burn_ticks: u16,
+    pub max_burn_ticks: u16,
+    pub cook_ticks: u16,
+    pub next_input: u8,
+}
+impl Trommel {
+    fn recipe<'a>(&self, reg: &'a RegistryBundle) -> Option<&'a RecipeDef> {
+        let s = self.slots[usize::from(self.next_input)]?;
+        reg.trommel_recipes
+            .iter()
+            .find(|r| r.inputs.first().and_then(|i| required(reg, i, s)).is_some())
+    }
+    pub fn tick(&mut self, reg: &RegistryBundle, rng: &mut JavaRandom) -> Option<ItemStack> {
+        self.burn_ticks = self.burn_ticks.saturating_sub(1);
+        self.next_input %= 4;
+        if self.recipe(reg).is_none() {
+            self.next_input = (self.next_input + 1) % 4;
+        }
+        let Some(r) = self.recipe(reg) else {
+            self.cook_ticks = 0;
+            return None;
+        };
+        if self.burn_ticks == 0 && self.slots[4].is_some() {
+            self.burn_ticks = ignite_fuel(reg, &mut self.slots[4]);
+            self.max_burn_ticks = self.burn_ticks;
+        }
+        if self.burn_ticks == 0 {
+            self.cook_ticks = 0;
+            return None;
+        }
+        self.cook_ticks = self.cook_ticks.saturating_add(1);
+        if self.cook_ticks < 50 {
+            return None;
+        }
+        self.cook_ticks = 0;
+        consume(&mut self.slots[usize::from(self.next_input)], 1);
+        self.next_input = (self.next_input + 1) % 4;
+        let total: f64 = r.weighted_outputs.iter().map(|e| e.weight).sum();
+        let threshold = rng.next_double() * total;
+        let mut cumulative = 0.;
+        let loot = r.weighted_outputs.iter().find(|e| {
+            cumulative += e.weight;
+            cumulative >= threshold
+        })?;
+        let mut out = resolve(reg, &loot.stack)?;
+        out.count = loot.min_yield;
+        if loot.max_yield > loot.min_yield {
+            out.count +=
+                rng.next_int_bounded(i32::from(loot.max_yield - loot.min_yield) + 1) as u16;
+        }
+        if let Some([min, max]) = loot.meta_range.filter(|[min, max]| max >= min) {
+            out.meta =
+                (i32::from(min) + rng.next_int_bounded(i32::from(max) - i32::from(min) + 1)) as i16;
+        }
+        (out.count > 0).then_some(out)
+    }
+}

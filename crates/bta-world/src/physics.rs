@@ -168,7 +168,7 @@ pub struct RaycastHit {
     pub face: Direction,
     pub distance: f64,
 }
-fn ray_box(o: DVec3, d: DVec3, b: Aabb, reach: f64) -> Option<(f64, Direction)> {
+pub(crate) fn ray_box(o: DVec3, d: DVec3, b: Aabb, reach: f64) -> Option<(f64, Direction)> {
     let mut near = 0.;
     let mut far = reach;
     let mut face = Direction::Up;
@@ -205,6 +205,15 @@ pub fn raycast_block(
     direction: DVec3,
     reach: f64,
 ) -> Option<RaycastHit> {
+    raycast(world, origin, direction, reach, false)
+}
+pub(crate) fn raycast(
+    world: &World,
+    origin: DVec3,
+    direction: DVec3,
+    reach: f64,
+    fluids: bool,
+) -> Option<RaycastHit> {
     let d = direction.try_normalize()?;
     if !origin.is_finite() || !reach.is_finite() || reach < 0. {
         return None;
@@ -224,7 +233,7 @@ pub fn raycast_block(
         };
         let id = world.block(p);
         if id != 0
-            && !world.blocks.is_liquid(id)
+            && (fluids || !world.blocks.is_liquid(id))
             && let Some((distance, face)) =
                 ray_box(origin, d, bounds_at(world, p, id, world.meta(p)), reach)
         {

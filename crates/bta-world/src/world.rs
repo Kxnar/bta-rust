@@ -141,6 +141,7 @@ use crate::containers::{self, Container};
 pub struct World {
     changed: BTreeSet<BlockPos>,
     furnaces: BTreeSet<BlockPos>,
+    pub(crate) triggers: BTreeSet<BlockPos>,
     chunks: FxHashMap<ChunkPos, Loaded>,
     dirty: FxHashSet<SectionPos>,
     clock: u64,
@@ -164,6 +165,7 @@ impl World {
         let blocks = BlockTable::default();
         Self {
             furnaces: Default::default(),
+            triggers: Default::default(),
             changed: Default::default(),
             chunks: Default::default(),
             dirty: Default::default(),
@@ -394,6 +396,7 @@ impl World {
                 }
             }
         }
+        self.triggers.retain(|p| !removed.contains(&p.chunk()));
         self.furnaces.retain(|p| !removed.contains(&p.chunk()));
         self.changed.retain(|p| !removed.contains(&p.chunk()));
         for p in bordering {
@@ -428,6 +431,25 @@ impl World {
             || p.z.checked_mul(16).is_none()
         {
             return;
+        }
+        for (y, sec) in c.sections.iter().enumerate() {
+            let Some(sec) = sec else { continue };
+            for (i, &id) in sec.blocks.iter().enumerate() {
+                if crate::redstone::plate(id) || matches!(id, 500 | 501 | 542) {
+                    self.triggers.insert(BlockPos {
+                        x: p.x * 16 + (i as i32 & 15),
+                        y: y as i32 * 16 + (i as i32 >> 8),
+                        z: p.z * 16 + (i as i32 >> 4 & 15),
+                    });
+                }
+                if matches!(id, 460 | 461 | 510 | 511 | 630 | 700) {
+                    self.changed.insert(BlockPos {
+                        x: p.x * 16 + (i as i32 & 15),
+                        y: y as i32 * 16 + (i as i32 >> 8),
+                        z: p.z * 16 + (i as i32 >> 4 & 15),
+                    });
+                }
+            }
         }
         let sections = std::mem::take(&mut c.sections).map(|s| s.map(Arc::from));
         let loaded = Loaded {
@@ -492,14 +514,26 @@ impl World {
                 .meta
                 .tile_entities
                 .iter()
-                .filter(|t| matches!(t.get_string("id"), Some("minecraft:furnace" | "Furnace")))
+                .filter(|t| {
+                    matches!(
+                        t.get_string("id"),
+                        Some(
+                            "minecraft:furnace"
+                                | "Furnace"
+                                | "minecraft:furnace_blast"
+                                | "minecraft:trommel"
+                                | "minecraft:mob_spawner"
+                                | "MobSpawner"
+                        )
+                    )
+                })
                 .filter_map(containers::position)
                 .filter(|b| {
                     b.chunk() == p
                         && (0..256).contains(&b.y)
                         && matches!(
                             local.block((b.x & 15) as usize, b.y as usize, (b.z & 15) as usize),
-                            crate::ids::FURNACE_STONE_IDLE | crate::ids::FURNACE_STONE_ACTIVE
+                            660..=663 | 670..=671 | 640
                         )
                 }),
         );
@@ -708,16 +742,18 @@ impl World {
         s.set_meta(x, y, z, meta);
         if old != id {
             self.changed.insert(p);
+            if crate::redstone::plate(id) || matches!(id, 500 | 501 | 542) {
+                self.triggers.insert(p);
+            } else {
+                self.triggers.remove(&p);
+            }
             let new = Container::empty(id);
-            if matches!(new, Some(Container::Furnace(_))) {
+            if matches!(id, 660..=663 | 670..=671 | 640) {
                 self.furnaces.insert(p);
             } else {
                 self.furnaces.remove(&p);
             }
-            let preserve = matches!(
-                old,
-                crate::ids::FURNACE_STONE_IDLE | crate::ids::FURNACE_STONE_ACTIVE
-            ) && matches!(new, Some(Container::Furnace(_)));
+            let preserve = old & !1 == id & !1 && matches!(id,660..=663 | 670..=671);
             if !preserve {
                 let c = self.chunks.get_mut(&p.chunk()).unwrap();
                 c.meta
@@ -730,6 +766,25 @@ impl World {
             lighting::update_light_at_with_old(self, p, old_col.unwrap());
         } else {
             self.changed.insert(p);
+        }
+        if old != id && matches!(old,280..=287|290..=300) {
+            let radius = if old < 290 { 4 } else { 1 };
+            for x in -radius..=radius {
+                for y in -radius..=radius {
+                    for z in -radius..=radius {
+                        let q = BlockPos {
+                            x: p.x.wrapping_add(x),
+                            y: p.y + y,
+                            z: p.z.wrapping_add(z),
+                        };
+                        let leaf = self.block(q);
+                        let m = self.meta(q);
+                        if (290..=300).contains(&leaf) && m & 9 == 0 {
+                            self.set_block(q, leaf, m | 8);
+                        }
+                    }
+                }
+            }
         }
         true
     }
@@ -838,6 +893,12 @@ impl World {
             biome_registry: c.biomes.clone(),
         })
     }
+    pub fn tile_entities(&self) -> impl Iterator<Item = (BlockPos, Container)> + '_ {
+        self.chunks
+            .values()
+            .flat_map(|c| c.meta.tile_entities.iter())
+            .filter_map(|t| Some((containers::position(t)?, Container::decode(t)?)))
+    }
     pub fn container(&self, p: BlockPos) -> Option<Container> {
         let c = self.chunks.get(&p.chunk())?;
         let t = c
@@ -848,15 +909,10 @@ impl World {
         Container::decode(t)
     }
     pub fn set_container(&mut self, p: BlockPos, value: Container) -> bool {
-        if !matches!(
-            (Container::empty(self.block(p)), &value),
-            (Some(Container::Chest(_)), Container::Chest(_))
-                | (Some(Container::Furnace(_)), Container::Furnace(_))
-        ) {
+        if Container::empty(self.block(p)).is_none_or(|expected| {
+            std::mem::discriminant(&expected) != std::mem::discriminant(&value)
+        }) {
             return false;
-        }
-        if matches!(value, Container::Furnace(_)) {
-            self.furnaces.insert(p);
         }
         let c = self.chunks.get_mut(&p.chunk()).unwrap();
         if let Some(old) = c

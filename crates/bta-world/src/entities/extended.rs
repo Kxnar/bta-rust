@@ -1,0 +1,783 @@
+use super::*;
+use crate::{BlockPos, physics};
+
+/// Spawn-time measurements for mobs constructed by the native entity dispatcher.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct MobProperties {
+    pub max_health: i32,
+    pub width: f32,
+    pub height: f32,
+    pub attack_strength: i32,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum MobSpecies {
+    Zombie = 19,
+    ArmoredZombie = 20,
+    ZombiePigman = 21,
+    Creeper = 22,
+    Skeleton = 23,
+    Spider = 24,
+    Giant = 25,
+    Slime = 26,
+    Ghast = 27,
+    Snowman = 28,
+    Scorpion = 29,
+    Pig = 30,
+    Sheep = 31,
+    Cow = 32,
+    Chicken = 33,
+    Squid = 34,
+    Wolf = 35,
+    FireflyCluster = 36,
+    Butterfly = 37,
+    Deer = 38,
+}
+impl MobSpecies {
+    pub const ALL: [Self; 20] = [
+        Self::Zombie,
+        Self::ArmoredZombie,
+        Self::ZombiePigman,
+        Self::Creeper,
+        Self::Skeleton,
+        Self::Spider,
+        Self::Giant,
+        Self::Slime,
+        Self::Ghast,
+        Self::Snowman,
+        Self::Scorpion,
+        Self::Pig,
+        Self::Sheep,
+        Self::Cow,
+        Self::Chicken,
+        Self::Squid,
+        Self::Wolf,
+        Self::FireflyCluster,
+        Self::Butterfly,
+        Self::Deer,
+    ];
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Zombie => "minecraft:zombie",
+            Self::ArmoredZombie => "minecraft:zombie_armored",
+            Self::ZombiePigman => "minecraft:zombie_pigman",
+            Self::Creeper => "minecraft:creeper",
+            Self::Skeleton => "minecraft:skeleton",
+            Self::Spider => "minecraft:spider",
+            Self::Giant => "minecraft:giant",
+            Self::Slime => "minecraft:slime",
+            Self::Ghast => "minecraft:ghast",
+            Self::Snowman => "minecraft:snowman",
+            Self::Scorpion => "minecraft:scorpion",
+            Self::Pig => "minecraft:pig",
+            Self::Sheep => "minecraft:sheep",
+            Self::Cow => "minecraft:cow",
+            Self::Chicken => "minecraft:chicken",
+            Self::Squid => "minecraft:squid",
+            Self::Wolf => "minecraft:wolf",
+            Self::FireflyCluster => "minecraft:firefly_cluster",
+            Self::Butterfly => "minecraft:butterfly",
+            Self::Deer => "minecraft:deer",
+        }
+    }
+    pub fn properties(self) -> MobProperties {
+        let (max_health, width, height, attack_strength) = match self {
+            Self::Zombie => (20, 0.6, 1.825, 5),
+            Self::ArmoredZombie => (40, 0.6, 1.825, 5),
+            Self::ZombiePigman => (20, 0.6, 1.825, 5),
+            Self::Creeper => (20, 0.6, 1.6, 2),
+            Self::Skeleton => (20, 0.6, 1.825, 2),
+            Self::Spider => (20, 1.4, 0.9, 2),
+            Self::Giant => (200, 3.6000001, 10.950001, 50),
+            Self::Slime => (1, 0.6, 1.825, 0),
+            Self::Ghast => (10, 4.0, 4.5, 0),
+            Self::Snowman => (20, 0.6, 1.825, 5),
+            Self::Scorpion => (20, 1.0, 0.2, 2),
+            Self::Pig => (10, 0.9, 0.9, 0),
+            Self::Sheep => (10, 0.9, 1.3, 0),
+            Self::Cow => (10, 0.9, 1.3, 0),
+            Self::Chicken => (4, 0.4, 0.8, 0),
+            Self::Squid => (10, 0.95, 0.95, 0),
+            Self::Wolf => (8, 0.8, 0.8, 0),
+            Self::FireflyCluster => (10, 2.1, 1.3000001, 0),
+            Self::Butterfly => (10, 0.5, 0.5, 0),
+            Self::Deer => (10, 0.9, 1.3, 0),
+        };
+        MobProperties {
+            max_health,
+            width,
+            height,
+            attack_strength,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WorldEntityKind {
+    Mob(MobSpecies),
+    Dropped(ItemStack),
+    PrimedTnt,
+    Boat,
+    Minecart,
+    Painting,
+    FallingBlock,
+    Arrow,
+    FlamingArrow,
+    GoldenArrow,
+    PurpleArrow,
+    Fireball,
+    Snowball,
+    Egg,
+    Pebble,
+    FishingBobber,
+    Cannonball,
+}
+impl WorldEntityKind {
+    pub fn key(self) -> &'static str {
+        match self {
+            Self::Mob(k) => k.key(),
+            Self::Dropped(_) => "minecraft:item",
+            Self::PrimedTnt => "minecraft:primed_tnt",
+            Self::Boat => "minecraft:boat",
+            Self::Minecart => "minecraft:minecart",
+            Self::Painting => "minecraft:painting",
+            Self::FallingBlock => "minecraft:falling_block",
+            Self::Arrow => "minecraft:arrow",
+            Self::FlamingArrow => "minecraft:arrow_flaming",
+            Self::GoldenArrow => "minecraft:arrow_golden",
+            Self::PurpleArrow => "minecraft:arrow_purple",
+            Self::Fireball => "minecraft:fireball",
+            Self::Snowball => "minecraft:snowball",
+            Self::Egg => "minecraft:egg",
+            Self::Pebble => "minecraft:pebble",
+            Self::FishingBobber => "minecraft:fishing_bobber",
+            Self::Cannonball => "minecraft:cannonball",
+        }
+    }
+    pub fn from_key(key: &str) -> Option<Self> {
+        let key = key.strip_prefix("minecraft:").unwrap_or(key);
+        let mob = MobSpecies::ALL
+            .into_iter()
+            .find(|m| m.key().strip_prefix("minecraft:") == Some(key));
+        if let Some(mob) = mob {
+            return Some(Self::Mob(mob));
+        }
+        match key {
+            "primed_tnt" => Some(Self::PrimedTnt),
+            "boat" => Some(Self::Boat),
+            "minecart" => Some(Self::Minecart),
+            "painting" => Some(Self::Painting),
+            "falling_block" => Some(Self::FallingBlock),
+            "arrow" => Some(Self::Arrow),
+            "arrow_flaming" => Some(Self::FlamingArrow),
+            "arrow_golden" => Some(Self::GoldenArrow),
+            "arrow_purple" => Some(Self::PurpleArrow),
+            "fireball" => Some(Self::Fireball),
+            "snowball" => Some(Self::Snowball),
+            "egg" => Some(Self::Egg),
+            "pebble" => Some(Self::Pebble),
+            "fishing_bobber" => Some(Self::FishingBobber),
+            "cannonball" => Some(Self::Cannonball),
+            _ => None,
+        }
+    }
+}
+impl From<MobKind> for MobSpecies {
+    fn from(k: MobKind) -> Self {
+        match k {
+            MobKind::Pig => Self::Pig,
+            MobKind::Cow => Self::Cow,
+            MobKind::Chicken => Self::Chicken,
+            MobKind::Sheep => Self::Sheep,
+        }
+    }
+}
+impl From<HostileKind> for MobSpecies {
+    fn from(k: HostileKind) -> Self {
+        match k {
+            HostileKind::Zombie => Self::Zombie,
+            HostileKind::Skeleton => Self::Skeleton,
+            HostileKind::Creeper => Self::Creeper,
+        }
+    }
+}
+#[derive(Clone, Debug)]
+pub struct WorldEntity {
+    pub pose: EntityRenderState<WorldEntityKind>,
+    pub velocity: DVec3,
+    pub health: Option<i32>,
+    pub fuse: Option<i16>,
+    /// Native mob, vehicle, or projectile-specific fields (wool color, cart type, etc.).
+    pub data: Compound,
+}
+fn pose<K>(s: &EntityRenderState<K>, kind: WorldEntityKind) -> EntityRenderState<WorldEntityKind> {
+    EntityRenderState {
+        id: s.id,
+        kind,
+        position: s.position,
+        yaw: s.yaw,
+        limb_swing: s.limb_swing,
+        limb_swing_amount: s.limb_swing_amount,
+        body_yaw: s.body_yaw,
+        head_yaw: s.head_yaw,
+        head_pitch: s.head_pitch,
+        hurt_ticks: s.hurt_ticks,
+    }
+}
+impl<K> Entity<K> {
+    fn inspect(&self, kind: WorldEntityKind) -> WorldEntity {
+        WorldEntity {
+            pose: pose(&self.state, kind),
+            velocity: self.velocity,
+            health: match kind {
+                WorldEntityKind::Mob(k) => Some(i32::from(
+                    if let Some(Tag::Short(h)) = self.original.get("Health") {
+                        *h
+                    } else {
+                        k.properties().max_health as i16
+                    },
+                )),
+                _ => None,
+            },
+            fuse: match self
+                .original
+                .get("Fuse")
+                .or_else(|| self.original.get("Swell"))
+            {
+                Some(Tag::Byte(n)) => Some(i16::from(*n)),
+                _ => None,
+            },
+            data: self.original.clone(),
+        }
+    }
+}
+impl Entities {
+    pub fn extended_entities(&self) -> impl Iterator<Item = WorldEntity> + '_ {
+        self.list
+            .iter()
+            .map(|e| {
+                e.inspect(match e.state.kind {
+                    EntityKind::Passive(k) => WorldEntityKind::Mob(k.into()),
+                    EntityKind::Dropped(s) => WorldEntityKind::Dropped(s),
+                })
+            })
+            .chain(
+                self.hostiles
+                    .iter()
+                    .map(|e| e.inspect(WorldEntityKind::Mob(e.state.kind.into()))),
+            )
+            .chain(self.extra.iter().map(|e| e.inspect(e.state.kind)))
+    }
+    pub fn spawn_extended(&mut self, kind: WorldEntityKind, pos: DVec3, velocity: DVec3) -> u64 {
+        if let WorldEntityKind::Dropped(stack) = kind {
+            return self.spawn(EntityKind::Dropped(stack), pos, velocity);
+        }
+        if let WorldEntityKind::Mob(mob) = kind {
+            let passive = match mob {
+                MobSpecies::Pig => Some(MobKind::Pig),
+                MobSpecies::Cow => Some(MobKind::Cow),
+                MobSpecies::Chicken => Some(MobKind::Chicken),
+                MobSpecies::Sheep => Some(MobKind::Sheep),
+                _ => None,
+            };
+            if let Some(k) = passive {
+                return self.spawn(EntityKind::Passive(k), pos, velocity);
+            }
+            let hostile = match mob {
+                MobSpecies::Zombie => Some(HostileKind::Zombie),
+                MobSpecies::Skeleton => Some(HostileKind::Skeleton),
+                MobSpecies::Creeper => Some(HostileKind::Creeper),
+                _ => None,
+            };
+            if let Some(k) = hostile {
+                self.next += 1;
+                let mut e = Entity::new(self.next, k, pos, velocity);
+                e.original
+                    .insert("id".into(), Tag::String(kind.key().into()));
+                e.original.insert(
+                    "Health".into(),
+                    Tag::Short(mob.properties().max_health as i16),
+                );
+                self.hostiles.push(e);
+                return self.next;
+            }
+        }
+        self.next += 1;
+        let mut e = Entity::new(self.next, kind, pos, velocity);
+        e.original
+            .insert("id".into(), Tag::String(kind.key().into()));
+        if let WorldEntityKind::Mob(k) = kind {
+            e.original.insert(
+                "Health".into(),
+                Tag::Short(k.properties().max_health as i16),
+            );
+        }
+        match kind {
+            WorldEntityKind::Mob(MobSpecies::Slime) => {
+                let size = [1, 2, 4][e.rng.next_int_bounded(3) as usize];
+                e.original.insert("Size".into(), Tag::Int(size - 1));
+                e.original
+                    .insert("Health".into(), Tag::Short((size * size) as i16));
+            }
+            WorldEntityKind::Mob(MobSpecies::FireflyCluster) => {
+                let cluster = e.rng.next_int_bounded(6);
+                let count = e.rng.next_int_bounded(5) + 3;
+                e.original.insert("ClusterSize".into(), Tag::Int(cluster));
+                e.original.insert("FireflyCount".into(), Tag::Int(count));
+            }
+            _ => {}
+        }
+        if kind == WorldEntityKind::PrimedTnt {
+            e.original.insert("Fuse".into(), Tag::Byte(80));
+        }
+        self.extra.push(e);
+        self.next
+    }
+    pub(crate) fn spawn_tnt(&mut self, pos: DVec3, fuse: i8, rng: &mut JavaRandom) {
+        let a = (rng.next_double() * std::f64::consts::TAU) as f32 * std::f32::consts::PI / 180.;
+        self.spawn_extended(
+            WorldEntityKind::PrimedTnt,
+            pos,
+            DVec3::new(f64::from(-a.sin() * 0.02), 0.2, f64::from(-a.cos() * 0.02)),
+        );
+        self.extra
+            .last_mut()
+            .unwrap()
+            .original
+            .insert("Fuse".into(), Tag::Byte(fuse));
+    }
+    pub(crate) fn tick_extra(
+        &mut self,
+        world: &mut World,
+        player: &mut crate::Player,
+    ) -> Vec<(DVec3, f32)> {
+        let mut blasts = Vec::new();
+        let mut hits = Vec::new();
+        let mut hatch = Vec::new();
+        let targets: Vec<_> = self
+            .list
+            .iter()
+            .filter_map(|e| match e.state.kind {
+                EntityKind::Passive(k) => Some((e.state.id, MobSpecies::from(k), e.bounds())),
+                _ => None,
+            })
+            .chain(
+                self.hostiles
+                    .iter()
+                    .map(|e| (e.state.id, MobSpecies::from(e.state.kind), e.bounds())),
+            )
+            .chain(self.extra.iter().filter_map(|e| match e.state.kind {
+                WorldEntityKind::Mob(k) => Some((e.state.id, k, e.ext_bounds())),
+                _ => None,
+            }))
+            .collect();
+        self.extra.retain_mut(|e| {
+            use WorldEntityKind::*;
+            let p = e.state.position;
+            if !world.has_chunk(crate::sim::column(p)) {
+                return true;
+            }
+            let kind = e.state.kind;
+            match kind {
+                PrimedTnt => {
+                    e.velocity.y -= 0.04;
+                    let m = move_body(world, e.ext_bounds(), e.velocity, e.grounded, 0.);
+                    e.state.position += m.delta;
+                    e.grounded = m.grounded;
+                    e.velocity *= 0.98;
+                    if e.grounded {
+                        e.velocity *= DVec3::new(0.7, -0.5, 0.7);
+                    }
+                    let fuse = e.original.entry("Fuse".into()).or_insert(Tag::Byte(80));
+                    if let Tag::Byte(n) = fuse {
+                        if *n <= 0 {
+                            blasts.push((e.state.position + DVec3::Y * 0.5, 4.));
+                            return false;
+                        }
+                        *n -= 1;
+                    }
+                }
+                Arrow | FlamingArrow | GoldenArrow | PurpleArrow | Snowball | Egg | Pebble
+                | Cannonball | Fireball => {
+                    let arrow = matches!(kind, Arrow | FlamingArrow | GoldenArrow | PurpleArrow);
+                    if arrow && e.original.get("inGround") == Some(&Tag::Byte(1)) {
+                        return true;
+                    }
+                    let speed = e.velocity.length();
+                    let block = physics::raycast_block(world, p, e.velocity, speed);
+                    let reach = block.as_ref().map_or(speed, |h| h.distance);
+                    let dir = e.velocity.normalize_or_zero();
+                    let owner = match e.original.get("BtaRustOwner") {
+                        Some(Tag::Long(id)) => Some(*id as u64),
+                        _ => None,
+                    };
+                    let actor = targets
+                        .iter()
+                        .filter(|(id, _, _)| Some(*id) != owner || e.age >= 5)
+                        .filter_map(|(id, k, b)| {
+                            Some((physics::ray_box(p, dir, *b, reach)?.0, *id, *k))
+                        })
+                        .min_by(|a, b| a.0.total_cmp(&b.0));
+                    let player_hit =
+                        (!player.creative && !player.dead && (owner != Some(0) || e.age >= 5))
+                            .then(|| physics::ray_box(p, dir, player.bounds(), reach))
+                            .flatten();
+                    e.age = e.age.saturating_add(1);
+                    let damage = match kind {
+                        Arrow => 5,
+                        FlamingArrow => 6,
+                        GoldenArrow | PurpleArrow => 2,
+                        Pebble => 1,
+                        _ => 0,
+                    };
+                    let struck =
+                        if player_hit.is_some_and(|(d, _)| actor.is_none_or(|(a, _, _)| d <= a)) {
+                            player.damage(damage);
+                            true
+                        } else if let Some((_, id, k)) = actor {
+                            hits.push((id, k, damage, dir * 0.4));
+                            true
+                        } else {
+                            false
+                        };
+                    if struck || block.is_some() {
+                        e.state.position += dir
+                            * actor
+                                .map(|a| a.0)
+                                .or_else(|| player_hit.map(|a| a.0))
+                                .unwrap_or(reach);
+                        if kind == Egg && e.rng.next_int_bounded(8) == 0 {
+                            let count = if e.rng.next_int_bounded(32) == 0 {
+                                4
+                            } else {
+                                1
+                            };
+                            hatch.extend(std::iter::repeat_n(e.state.position, count));
+                        }
+                        if kind == Fireball {
+                            blasts.push((e.state.position + DVec3::Y * 0.5, 1.5));
+                        }
+                        if !arrow || struck {
+                            return false;
+                        }
+                        e.original.insert("inGround".into(), Tag::Byte(1));
+                        e.velocity = DVec3::ZERO;
+                    } else {
+                        e.state.position += e.velocity;
+                        let v = e.state.position.floor().as_ivec3();
+                        let id = world.block(BlockPos {
+                            x: v.x,
+                            y: v.y,
+                            z: v.z,
+                        });
+                        let drag = if matches!(
+                            id,
+                            crate::ids::FLUID_WATER_FLOWING | crate::ids::FLUID_WATER_STILL
+                        ) {
+                            0.8f32
+                        } else if matches!(kind, GoldenArrow | Fireball) {
+                            1.
+                        } else {
+                            0.99
+                        };
+                        e.velocity *= f64::from(drag);
+                        e.velocity.y -= f64::from(match kind {
+                            GoldenArrow => 0.02f32,
+                            Cannonball => 0.09,
+                            Fireball => 0.,
+                            _ => 0.03,
+                        });
+                    }
+                }
+                FallingBlock => {
+                    let id = match e.original.get("Tile") {
+                        Some(Tag::Short(id)) => *id as u16 & 0x3fff,
+                        _ => return false,
+                    };
+                    let meta = match e.original.get("TileData") {
+                        Some(Tag::Short(m)) => *m as u8,
+                        _ => 0,
+                    };
+                    if e.original.get("hasRemovedBlock") != Some(&Tag::Byte(1)) {
+                        let q = super::vehicles::tile(p);
+                        if world.block(q) == id {
+                            world.set_block(q, crate::ids::AIR, 0);
+                        }
+                        e.original.insert("hasRemovedBlock".into(), Tag::Byte(1));
+                    }
+                    e.velocity.y -= 0.04;
+                    let m = move_body(world, e.ext_bounds(), e.velocity, e.grounded, 0.);
+                    e.state.position += m.delta;
+                    e.velocity *= 0.98;
+                    e.grounded = m.grounded;
+                    if m.grounded {
+                        let q = super::vehicles::tile(e.state.position);
+                        if world.blocks.is_replaceable(world.block(q)) {
+                            world.set_block(q, id, meta);
+                        }
+                        return false;
+                    }
+                }
+                FishingBobber => {
+                    let q = super::vehicles::tile(p);
+                    if e.original.get("BtaRustOwner") == Some(&Tag::Long(0))
+                        && (player.dead || player.position.distance_squared(p) > 1024.)
+                    {
+                        return false;
+                    }
+                    let wet = matches!(
+                        world.block(q),
+                        crate::ids::FLUID_WATER_STILL | crate::ids::FLUID_WATER_FLOWING
+                    );
+                    let m = move_body(world, e.ext_bounds(), e.velocity, e.grounded, 0.);
+                    e.state.position += m.delta;
+                    e.grounded = m.grounded;
+                    let catch = e
+                        .original
+                        .entry("Catchable".into())
+                        .or_insert(Tag::Short(0));
+                    if let Tag::Short(n) = catch
+                        && wet
+                    {
+                        if *n > 0 {
+                            *n -= 1;
+                        } else if e.rng.next_int_bounded(
+                            if world.block(q.offset(crate::Direction::Up)) == 324 {
+                                400
+                            } else {
+                                500
+                            },
+                        ) == 0
+                        {
+                            *n = 10 + e.rng.next_int_bounded(30) as i16;
+                            e.velocity.y -= 0.2;
+                        }
+                        if *n > 0 {
+                            e.velocity.y -= f64::from(
+                                e.rng.next_float() * e.rng.next_float() * e.rng.next_float(),
+                            ) * 0.2;
+                        }
+                    }
+                    e.velocity.y += if wet { 0.04 } else { -0.04 };
+                    if wet {
+                        e.velocity.y *= 0.8;
+                    }
+                    e.velocity *= if wet {
+                        0.92 * 0.9
+                    } else if e.grounded {
+                        0.5
+                    } else {
+                        0.92
+                    };
+                }
+                Mob(
+                    MobSpecies::Ghast
+                    | MobSpecies::FireflyCluster
+                    | MobSpecies::Butterfly
+                    | MobSpecies::Squid,
+                ) => {
+                    let squid = kind == Mob(MobSpecies::Squid);
+                    let in_water = matches!(
+                        world.block(super::vehicles::tile(p)),
+                        crate::ids::FLUID_WATER_FLOWING | crate::ids::FLUID_WATER_STILL
+                    );
+                    if squid && !in_water {
+                        let b = e.ext_bounds();
+                        e.advance(world, player.position, b, true);
+                    } else {
+                        if e.wander == 0 {
+                            if squid {
+                                let a = e.rng.next_float() * std::f32::consts::TAU;
+                                e.velocity = DVec3::new(
+                                    f64::from(a.cos() * 0.2),
+                                    f64::from(e.rng.next_float() * 0.2 - 0.1),
+                                    f64::from(a.sin() * 0.2),
+                                );
+                                e.wander = 50;
+                            } else {
+                                let v = DVec3::new(
+                                    f64::from(e.rng.next_float() * 2. - 1.),
+                                    f64::from(e.rng.next_float() * 2. - 1.),
+                                    f64::from(e.rng.next_float() * 2. - 1.),
+                                );
+                                e.velocity += v.normalize_or_zero() * 0.1;
+                                e.wander = e.rng.next_int_bounded(5) as u32 + 2;
+                            }
+                        }
+                        e.wander -= 1;
+                        e.state.position +=
+                            move_body(world, e.ext_bounds(), e.velocity, false, 0.).delta;
+                        if !squid {
+                            e.velocity *= 0.91;
+                        }
+                    }
+                }
+                Mob(MobSpecies::Slime) => {
+                    let delta = player.position - p;
+                    let size = match e.original.get("Size") {
+                        Some(Tag::Int(n)) => n.saturating_add(1).clamp(1, 4),
+                        _ => 1,
+                    };
+                    if e.grounded {
+                        if e.wander == 0 {
+                            e.wander = (e.rng.next_int_bounded(20) + 10) as u32;
+                            if delta.length() < 16. {
+                                e.wander /= 3;
+                            }
+                            let dir = (delta * DVec3::new(1., 0., 1.)).normalize_or_zero();
+                            e.velocity = dir * 0.1 * f64::from(size) + DVec3::Y * 0.42;
+                        } else {
+                            e.wander -= 1;
+                        }
+                    }
+                    if size > 1 && delta.length() < 0.6 * f64::from(size) {
+                        player.damage(size);
+                    }
+                    e.advance(world, player.position, e.ext_bounds(), true);
+                }
+                Mob(MobSpecies::Wolf) => {
+                    let delta = player.position - p;
+                    let d = delta.length();
+                    if e.original.get("Sitting") != Some(&Tag::Byte(1))
+                        && (e.original.get("BtaRustTamed") == Some(&Tag::Byte(1))
+                            || e.original.get("Angry") == Some(&Tag::Byte(1)))
+                    {
+                        if e.grounded && d > 2. {
+                            let dir = (delta * DVec3::new(1., 0., 1.)).normalize_or_zero();
+                            e.velocity.x = dir.x * 0.1;
+                            e.velocity.z = dir.z * 0.1;
+                        }
+                        if e.original.get("Angry") == Some(&Tag::Byte(1)) && d < 1.5 {
+                            player.damage(2);
+                        }
+                    }
+                    e.advance(world, player.position, e.ext_bounds(), true);
+                }
+                Mob(_) => {
+                    let bounds = e.ext_bounds();
+                    e.advance(world, player.position, bounds, true);
+                }
+                _ => {}
+            }
+            e.state.position.y >= -64.
+        });
+        for (id, k, damage, push) in hits {
+            self.hurt_actor(id, k, damage, push);
+        }
+        for p in hatch {
+            self.spawn(EntityKind::Passive(MobKind::Chicken), p, DVec3::ZERO);
+        }
+        blasts
+    }
+}
+impl Entity<WorldEntityKind> {
+    pub(super) fn ext_bounds(&self) -> Aabb {
+        let (w, h) = match self.state.kind {
+            WorldEntityKind::Mob(MobSpecies::Slime) if self.original.contains_key("Size") => {
+                let size = match self.original.get("Size") {
+                    Some(Tag::Int(n)) => n.saturating_add(1).clamp(1, 4),
+                    _ => 1,
+                } as f32
+                    * 0.5;
+                (size, size)
+            }
+            WorldEntityKind::Mob(MobSpecies::FireflyCluster) => {
+                let n = match self.original.get("ClusterSize") {
+                    Some(Tag::Int(n)) => (*n).clamp(0, 6),
+                    _ => 2,
+                } as f32;
+                (0.1 + n, 0.1 + n * 0.6)
+            }
+            WorldEntityKind::Mob(k) => {
+                let a = k.properties();
+                (a.width, a.height)
+            }
+            WorldEntityKind::PrimedTnt | WorldEntityKind::FallingBlock => (0.98, 0.98),
+            WorldEntityKind::Boat => (1.5, 0.6),
+            WorldEntityKind::Minecart => (0.98, 0.7),
+            _ => (0.25, 0.25),
+        };
+        let p = self.state.position;
+        let r = f64::from(w) / 2.;
+        let y = if matches!(
+            self.state.kind,
+            WorldEntityKind::PrimedTnt
+                | WorldEntityKind::FallingBlock
+                | WorldEntityKind::Boat
+                | WorldEntityKind::Minecart
+        ) {
+            p.y - f64::from(h) / 2.
+        } else {
+            p.y
+        };
+        Aabb {
+            min_x: p.x - r,
+            max_x: p.x + r,
+            min_y: y,
+            max_y: y + f64::from(h),
+            min_z: p.z - r,
+            max_z: p.z + r,
+        }
+    }
+    pub(super) fn save_extra(&self) -> Tag {
+        let mut data = self.original.clone();
+        save_state::write_motion(
+            &mut data,
+            self.state.position,
+            self.velocity,
+            [self.state.yaw, self.state.head_pitch],
+            self.grounded,
+            self.ext_bounds(),
+        );
+        Tag::Compound(data)
+    }
+}
+
+impl Entities {
+    pub(crate) fn reel_bobber(&mut self, player: DVec3) -> bool {
+        let Some(i) = self.extra.iter().position(|e| {
+            e.state.kind == WorldEntityKind::FishingBobber
+                && e.original.get("BtaRustOwner") == Some(&Tag::Long(0))
+        }) else {
+            return false;
+        };
+        let e = self.extra.remove(i);
+        if matches!(e.original.get("Catchable"),Some(Tag::Short(n)) if *n>0) {
+            let d = player - e.state.position;
+            self.spawn(
+                EntityKind::Dropped(ItemStack::new(crate::ids::FOOD_FISH_RAW, 1)),
+                e.state.position,
+                d * 0.1 + DVec3::Y * d.length().sqrt() * 0.08,
+            );
+        }
+        true
+    }
+    pub(crate) fn ambient_particles(&mut self) -> Vec<(crate::sim::ParticleKind, DVec3)> {
+        use crate::sim::ParticleKind;
+        let mut out = Vec::new();
+        for e in &mut self.extra {
+            match e.state.kind {
+                WorldEntityKind::Mob(MobSpecies::FireflyCluster) => {
+                    let n = match e.original.get("FireflyCount") {
+                        Some(Tag::Int(n)) => (*n).clamp(0, 10),
+                        _ => 3,
+                    };
+                    let b = e.ext_bounds();
+                    let delta = DVec3::new(
+                        (e.rng.next_double() * 2. - 1.) * (b.max_x - b.min_x),
+                        (e.rng.next_double() * 2. - 1.) * (b.max_y - b.min_y),
+                        (e.rng.next_double() * 2. - 1.) * (b.max_z - b.min_z),
+                    );
+                    if e.rng.next_int_bounded((10 - n).max(1)) == 0 {
+                        out.push((ParticleKind::Firefly, e.state.position + delta));
+                    }
+                }
+                WorldEntityKind::PrimedTnt => {
+                    out.push((ParticleKind::Smoke, e.state.position + DVec3::Y * 0.5))
+                }
+                WorldEntityKind::Fireball => out.push((ParticleKind::Flame, e.state.position)),
+                _ => {}
+            }
+        }
+        out
+    }
+}

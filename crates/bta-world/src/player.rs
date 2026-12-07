@@ -14,6 +14,7 @@ pub struct Player {
     pub invulnerable_ticks: u32,
     pub air_supply: i32,
     pub armor_points: i32,
+    pub fire_ticks: u16,
     /// Native armor slots in head, chest, legs, boots order.
     pub armor: [Option<crate::ItemStack>; 4],
     damage_rng: bta_core::rng::JavaRandom,
@@ -47,6 +48,7 @@ impl Player {
             invulnerable_ticks: 0,
             air_supply: 300,
             armor_points: 0,
+            fire_ticks: 0,
             armor: [None; 4],
             damage_rng: bta_core::rng::JavaRandom::new(
                 position.x.to_bits() as i64 ^ position.z.to_bits() as i64,
@@ -106,6 +108,13 @@ impl Player {
     /// Apply armor-reducible damage (for example a mob attack).
     pub fn damage(&mut self, amount: i32) {
         self.hurt_with_armor(amount, Some(0));
+    }
+    pub(crate) fn blast_damage(&mut self, damage: i32, knockback: DVec3) {
+        let protection = self.protection(3);
+        self.hurt_with_armor(damage, Some(3));
+        if !self.creative {
+            self.velocity += knockback * (1. - f64::from(protection) * 0.5);
+        }
     }
     pub(crate) fn refresh_armor(&mut self) {
         self.armor_points = (self.protection(0) * 20.).round() as i32;
@@ -245,6 +254,38 @@ impl Player {
             crate::ids::FLUID_LAVA_FLOWING | crate::ids::FLUID_LAVA_STILL
         ) {
             self.hurt_with_armor(4, Some(2));
+            self.fire_ticks = 600;
+        } else if fluid == crate::ids::FIRE {
+            self.hurt_with_armor(1, Some(2));
+            self.fire_ticks = 300;
+        } else if matches!(
+            fluid,
+            crate::ids::FLUID_WATER_FLOWING | crate::ids::FLUID_WATER_STILL
+        ) {
+            self.fire_ticks = 0;
+        } else if self.fire_ticks > 0 {
+            if self.fire_ticks.is_multiple_of(20) {
+                self.hurt_with_armor(1, Some(2));
+            }
+            self.fire_ticks -= 1;
+        }
+        let eye = self.eye().floor().as_ivec3();
+        if w.blocks.is_opaque(w.block(BlockPos {
+            x: eye.x,
+            y: eye.y,
+            z: eye.z,
+        })) {
+            self.hurt(1);
+        }
+        let b = self.bounds();
+        for x in b.min_x.floor() as i32..=b.max_x.floor() as i32 {
+            for z in b.min_z.floor() as i32..=b.max_z.floor() as i32 {
+                if (b.min_y.floor() as i32..=b.max_y.floor() as i32)
+                    .any(|y| w.block(BlockPos { x, y, z }) == crate::ids::CACTUS)
+                {
+                    self.damage(1);
+                }
+            }
         }
         if !self.creative && self.underwater(w) {
             self.air_supply -= 1;

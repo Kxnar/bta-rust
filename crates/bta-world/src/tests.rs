@@ -950,3 +950,61 @@ fn population_is_independent_of_chunk_request_order() {
     assert_ne!(base.sections, left.sections);
     assert_eq!(another.generate(-1, 0).sections, base.sections);
 }
+
+#[test]
+fn command_validation_and_tick_rules() {
+    let mut sim = Sim::new(flat()).unwrap();
+    let old = sim.player.position;
+    sim.execute_command("/tp NaN 4 0");
+    assert_eq!(sim.player.position, old);
+    sim.execute_command("/tp ~1 ~ ~-3");
+    assert_eq!(sim.player.position, old + DVec3::new(1., 0., -3.));
+    sim.execute_command("/time set 42");
+    sim.execute_command("/gamerule doDaylightCycle false");
+    sim.step(Default::default()).unwrap();
+    assert_eq!(sim.seasons.time, 42);
+    sim.execute_command("/give minecraft:block/planks_oak 5");
+    assert_eq!(sim.inventory.held(), Some(ItemStack::new(PLANKS_OAK, 5)));
+    sim.execute_command("/clear");
+    assert!(sim.inventory.held().is_none());
+    sim.execute_command("/setblock 2 12 2 stone 3");
+    assert_eq!(
+        (sim.world.block(p(2, 12, 2)), sim.world.meta(p(2, 12, 2))),
+        (STONE, 3)
+    );
+}
+
+#[test]
+fn bucket_charges_follow_the_stack_through_native_nbt() {
+    use crate::bucket::BucketContent;
+    use bta_core::nbt::NbtTag as Tag;
+    let mut bucket = ItemStack::new(16563, 1);
+    bucket.bucket_fill(BucketContent::Lava, 3);
+    let tag = Tag::Compound(crate::save_state::write_stack(bucket, None));
+    assert_eq!(tag.get_short("Damage"), Some(0));
+    assert_eq!(tag.get("Data").unwrap().get_int("Charges"), Some(3));
+    assert_eq!(crate::save_state::stack(&tag), Some(bucket));
+    bucket.bucket_fill(BucketContent::Lava, 0);
+    let empty = Tag::Compound(crate::save_state::write_stack(bucket, Some(&tag)));
+    assert!(empty.get("Data").is_none());
+}
+
+#[test]
+fn piston_sticky_and_pressure_plate_drive_world_changes() {
+    let mut sim = Sim::new(flat()).unwrap();
+    let pos = p(3, 12, 3);
+    sim.world.set_block(pos, 521, 133);
+    sim.world.set_block(p(4, 12, 3), PLANKS_OAK, 3);
+    sim.world.set_block(p(2, 12, 3), LEVER_COBBLE_STONE, 21);
+    sim.step(Default::default()).unwrap();
+    assert_eq!(sim.world.block(p(4, 12, 3)), 522);
+    assert_eq!(sim.world.meta(p(5, 12, 3)), 3);
+    sim.world.set_block(p(2, 12, 3), LEVER_COBBLE_STONE, 5);
+    sim.step(Default::default()).unwrap();
+    assert_eq!(sim.world.block(p(4, 12, 3)), PLANKS_OAK);
+    assert_eq!(sim.world.block(p(5, 12, 3)), AIR);
+    sim.world.set_block(p(2, 7, 2), 490, 0);
+    sim.player.position = DVec3::new(2.5, 7., 2.5);
+    sim.step(Default::default()).unwrap();
+    assert_eq!(sim.world.meta(p(2, 7, 2)) & 1, 1);
+}

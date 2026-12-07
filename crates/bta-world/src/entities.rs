@@ -1,3 +1,6 @@
+mod combat;
+mod extended;
+mod vehicles;
 use crate::{
     Aabb, World,
     inventory::{Inventory, ItemStack},
@@ -6,6 +9,7 @@ use crate::{
 use crate::{ChunkPos, save_state};
 use bta_core::nbt::{Compound, NbtTag as Tag};
 use bta_core::{registry::RegistryBundle, rng::JavaRandom};
+pub use extended::{MobProperties, MobSpecies, WorldEntity, WorldEntityKind};
 use glam::DVec3;
 use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,12 +60,31 @@ pub struct Entities {
     next: u64,
     list: Vec<Entity>,
     hostiles: Vec<Entity<HostileKind>>,
+    extra: Vec<Entity<WorldEntityKind>>,
 }
 impl Entities {
     pub fn spawn(&mut self, kind: EntityKind, position: DVec3, velocity: DVec3) -> u64 {
         self.next += 1;
         let id = self.next;
-        self.list.push(Entity::new(id, kind, position, velocity));
+        let mut e = Entity::new(id, kind, position, velocity);
+        if let EntityKind::Passive(k) = kind {
+            e.original.insert(
+                "Health".into(),
+                Tag::Short(MobSpecies::from(k).properties().max_health as i16),
+            );
+            if k == MobKind::Sheep {
+                let color = match e.rng.next_int_bounded(100) {
+                    0..5 => 15,
+                    5..10 => 7,
+                    10..15 => 8,
+                    15..18 => 12,
+                    _ if e.rng.next_int_bounded(500) == 0 => 6,
+                    _ => 0,
+                };
+                e.original.insert("Color".into(), Tag::Byte(color));
+            }
+        }
+        self.list.push(e);
         id
     }
     pub fn render_states(&self) -> impl Iterator<Item = &EntityRenderState> {
@@ -82,6 +105,7 @@ impl Entities {
         self.render_states()
             .map(|e| e.position)
             .chain(self.hostile_render_states().map(|e| e.position))
+            .chain(self.extra.iter().map(|e| e.state.position))
     }
     pub fn tick(
         &mut self,
@@ -251,11 +275,7 @@ impl<K> Entity<K> {
 }
 impl Entity<HostileKind> {
     fn bounds(&self) -> Aabb {
-        let h = if self.state.kind == HostileKind::Creeper {
-            1.7
-        } else {
-            1.8
-        };
+        let h = f64::from(MobSpecies::from(self.state.kind).properties().height);
         Aabb {
             min_x: -0.3,
             min_y: 0.,
@@ -289,7 +309,7 @@ impl Entity {
         let p = self.state.position;
         let (radius, height) = match self.state.kind {
             EntityKind::Dropped(_) => (0.125, 0.25),
-            EntityKind::Passive(MobKind::Chicken) => (0.15, 0.7),
+            EntityKind::Passive(MobKind::Chicken) => (0.2, 0.8),
             EntityKind::Passive(MobKind::Pig) => (0.45, 0.9),
             _ => (0.45, 1.3),
         };
@@ -373,7 +393,20 @@ impl Entities {
                 };
                 EntityKind::Dropped(item)
             }
-            _ => return false,
+            _ => {
+                let Some(kind) = WorldEntityKind::from_key(name) else {
+                    return false;
+                };
+                let id = self.spawn_extended(kind, pos, velocity);
+                if let Some(e) = self.extra.last_mut().filter(|e| e.state.id == id) {
+                    e.restore(t);
+                } else if let Some(e) = self.hostiles.last_mut().filter(|e| e.state.id == id) {
+                    e.restore(t);
+                } else if let Some(e) = self.list.last_mut().filter(|e| e.state.id == id) {
+                    e.restore(t);
+                }
+                return true;
+            }
         };
         self.spawn(kind, pos, velocity);
         let e = self.list.last_mut().unwrap();
@@ -393,9 +426,16 @@ impl Entities {
                 .or_default()
                 .push(e.save());
         }
+        for e in &self.extra {
+            map.entry(crate::sim::column(e.state.position))
+                .or_default()
+                .push(e.save_extra());
+        }
         map
     }
     pub(crate) fn retain_chunks(&mut self, mut keep: impl FnMut(ChunkPos) -> bool) {
+        self.extra
+            .retain(|e| keep(crate::sim::column(e.state.position)));
         self.hostiles
             .retain(|e| keep(crate::sim::column(e.state.position)));
         self.list
