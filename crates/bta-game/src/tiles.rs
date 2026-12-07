@@ -5,7 +5,7 @@
 //! regions) and tick inside `Sim::step`. This module is the client's view of them:
 //! [`machine`] reads a blast furnace / trommel / dispenser as a GUI-friendly [`Machine`],
 //! [`set_machine_slot`] writes a slot back, [`sign`]/[`set_sign`] go through
-//! `Sim::set_sign_lines`, and [`render`] builds `RenderExtraState::tile_entities`.
+//! `Sim::set_sign_lines`, and [`render`] builds `FrameEffects::tile_entities`.
 
 use bta_render::{TileEntityKind, TileEntityRender};
 use bta_world::{
@@ -251,7 +251,7 @@ pub(crate) fn spawner_model(entity_id: &str) -> &'static str {
     }
 }
 
-/// `RenderExtraState::tile_entities` from the simulation: signs with their text, mob
+/// `FrameEffects::tile_entities` from the simulation: signs with their text, mob
 /// spawners spinning their mob, and chests (the open one, `open_chest`, lifts its lid).
 pub(crate) fn render(
     sim: &Sim,

@@ -13,7 +13,6 @@ use bta_core::{registry::RegistryBundle, rng::JavaRandom};
 pub use extended::{MobProperties, MobSpecies, WorldEntity, WorldEntityKind};
 use glam::DVec3;
 use std::collections::BTreeMap;
-pub(crate) use vehicles::tile;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MobKind {
     Pig,
@@ -46,6 +45,23 @@ pub struct EntityRenderState<K = EntityKind> {
     pub head_yaw: f32,
     pub head_pitch: f32,
     pub hurt_ticks: u8,
+}
+impl<K> EntityRenderState<K> {
+    /// Attach a render appearance while preserving every component of the sampled pose.
+    pub fn map_kind<T>(self, map: impl FnOnce(K) -> T) -> EntityRenderState<T> {
+        EntityRenderState {
+            id: self.id,
+            kind: map(self.kind),
+            position: self.position,
+            yaw: self.yaw,
+            limb_swing: self.limb_swing,
+            limb_swing_amount: self.limb_swing_amount,
+            body_yaw: self.body_yaw,
+            head_yaw: self.head_yaw,
+            head_pitch: self.head_pitch,
+            hurt_ticks: self.hurt_ticks,
+        }
+    }
 }
 struct Entity<K = EntityKind> {
     original: Compound,

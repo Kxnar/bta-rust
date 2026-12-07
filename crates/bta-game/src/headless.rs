@@ -137,29 +137,37 @@ fn debug_info(stats: Option<&FrameStats>, frames: &[f64], sim: &Sim, rd: u32) ->
     }
 }
 
+struct ViewSettings {
+    fov: f32,
+    render_distance: u32,
+    show_hand: bool,
+}
 /// Render one frame of the player's view (optionally with HUD) with the full
 /// simulation-driven details: BTA atmosphere, first-person hand, selection, mobs,
-/// plus the client effects (`RenderExtraState`: dimension, weather, particles,
+/// plus the client effects (`FrameEffects`: dimension, weather, particles,
 /// breaking cracks, vignette and screen overlays).
-#[allow(clippy::too_many_arguments)]
 fn render_view(
     renderer: &mut BtaRenderer,
     assets: &PreparedAssets,
     sim: &Sim,
     fx: &mut ClientEffects,
-    fov: f32,
-    render_distance: u32,
-    show_hand: bool,
+    settings: ViewSettings,
     hud: Option<Hud<'_>>,
     display: (f32, f32),
 ) -> Result<FrameStats> {
+    let ViewSettings {
+        fov,
+        render_distance,
+        show_hand,
+    } = settings;
     let photo = hud.and_then(|h| h.screen) == Some(app::StartScreen::PhotoMode);
     if hud.is_some() {
         // HudIngame.renderVignette runs once per rendered HUD frame.
         fx.step_vignette(effects::player_brightness(sim, 0.0));
     }
     // Photo Mode returns before the in-game HUD: no HUD overlays and no vignette.
-    let extra = fx.render_state(
+    let mut sample = app::SampledEffects::sample(
+        fx,
         sim,
         0.0,
         FrameOptions {
@@ -169,16 +177,16 @@ fn render_view(
             tick_animations: false,
         },
     );
-    let mut extra = extra;
+    let extra = &mut sample.effects;
     if let Some(h) = hud {
         app::apply_display_settings(
-            &mut extra,
+            extra,
             h.config.brightness,
             h.config.gamma,
             h.config.colorblind,
         );
     } else {
-        app::apply_display_settings(&mut extra, display.0, display.1, 0);
+        app::apply_display_settings(extra, display.0, display.1, 0);
     }
     let mut view = crate::camera::camera_view(&sim.world, app::View::of_player(sim), fx.camera);
     let mut show_hand = show_hand && !fx.camera.is_third_person();
@@ -189,7 +197,7 @@ fn render_view(
         extra.third_person_player = extra.preview_player.clone();
         show_hand = false;
     }
-    let input = app::frame_input(
+    let input = app::sample_view(
         sim,
         view,
         fov,
@@ -197,8 +205,7 @@ fn render_view(
         |id| renderer.item_icon_layer(id),
         show_hand,
     );
-    let details = app::frame_details(sim, render_distance, 0.0, show_hand);
-    renderer.set_extra_state(extra);
+    let frame = sample.world_frame(input, sim, render_distance, show_hand);
     let ui = match hud {
         Some(hud) => {
             let (list, backdrop) = hud_list(renderer, assets, sim, hud);
@@ -212,7 +219,7 @@ fn render_view(
         }
         None => UiDrawList::new(),
     };
-    renderer.render_frame_with_details(&input, &details, &ui)
+    renderer.render_frame(&frame, &ui)
 }
 
 fn write_png(renderer: &BtaRenderer, path: &Path) -> Result<u64> {
@@ -386,9 +393,11 @@ pub(crate) fn run_headless(
             &assets,
             &sim,
             &mut fx,
-            opts.fov,
-            opts.render_distance,
-            draw_hud,
+            ViewSettings {
+                fov: opts.fov,
+                render_distance: opts.render_distance,
+                show_hand: draw_hud,
+            },
             hud,
             (opts.brightness, opts.gamma),
         )?;
@@ -536,9 +545,11 @@ pub(crate) fn run_rendered_scenario(
                 &assets,
                 sim,
                 &mut fx,
-                opts.fov,
-                radius,
-                true,
+                ViewSettings {
+                    fov: opts.fov,
+                    render_distance: radius,
+                    show_hand: true,
+                },
                 hud,
                 (opts.brightness, opts.gamma),
             )?);
@@ -750,9 +761,11 @@ pub(crate) fn render_bench(opts: &RenderBenchOptions) -> Result<RenderBenchRepor
             &assets,
             &sim,
             &mut fx,
-            70.0,
-            opts.render_distance,
-            false,
+            ViewSettings {
+                fov: 70.0,
+                render_distance: opts.render_distance,
+                show_hand: false,
+            },
             None,
             (0.5, 0.5),
         )?;
@@ -1361,11 +1374,11 @@ mod gallery {
                 preparing: false,
             };
             gui.draw(&mut list, width as f32, height as f32, &input, &mut ctx);
-            r.set_extra_state(fx.render_state(&sim, 0.0, Default::default()));
+            let sample = app::SampledEffects::sample(&fx, &sim, 0.0, Default::default());
             if let Some(i) = gui.backdrop {
                 r.set_title_backdrop(i)?;
             }
-            let frame = app::frame_input(
+            let view = app::sample_view(
                 &sim,
                 app::View::of_player(&sim),
                 70.0,
@@ -1373,8 +1386,8 @@ mod gallery {
                 |id| r.item_icon_layer(id),
                 gui.shows_hand(),
             );
-            let details = app::frame_details(&sim, rd, 0.0, gui.shows_hand());
-            r.render_frame_with_details(&frame, &details, &list)?;
+            let frame = sample.world_frame(view, &sim, rd, gui.shows_hand());
+            r.render_frame(&frame, &list)?;
             let path = dir.join(format!("{}.png", s.name));
             r.capture_screenshot_png(&path)?;
             let (_, _, px) = r.capture_offscreen_rgba()?;

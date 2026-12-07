@@ -3,8 +3,8 @@ use crate::{
     atlas_gpu::AtlasGpu,
     cull::{self, Culler},
     dynamic_tex::DynamicTextures,
+    effects::{Dimension, FrameEffects},
     entities_gpu::{Group, PreviewSpec, SkinSet},
-    extra::{Dimension, RenderExtraState},
     gpu::{self, GpuContext, RenderTarget},
     mesher::MeshOptions,
     overlay,
@@ -57,41 +57,51 @@ impl Default for RendererConfig {
         }
     }
 }
-#[derive(Clone, Debug)]
-pub struct RenderFrameInput {
+/// All input for a single render, including the world sampled at the camera's partial tick.
+#[derive(Clone, Default)]
+pub struct Frame<'a> {
+    pub camera: FrameCamera,
+    pub world: FrameWorld<'a>,
+    pub effects: FrameEffects,
+}
+
+pub(crate) struct FrameCtx<'a> {
+    pub(crate) frame: &'a Frame<'a>,
+    pub(crate) dimensions: [u32; 2],
+    pub(crate) view_distance: f32,
+    pub(crate) assets: &'a PreparedAssets,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct FrameCamera {
     pub camera_pos: DVec3,
     pub forward: Vec3,
     pub vertical_fov_radians: f32,
     pub near: f32,
-    pub season: SeasonState,
-    pub partial_tick: f32,
-    pub gamma: f32,
     pub underwater: bool,
-    pub selection: Option<RaycastHit>,
-    pub entities: Vec<EntityRenderState>,
-    pub held_layer: Option<u16>,
 }
-impl Default for RenderFrameInput {
+impl Default for FrameCamera {
     fn default() -> Self {
         Self {
             camera_pos: DVec3::ZERO,
             forward: Vec3::NEG_Z,
             vertical_fov_radians: 70f32.to_radians(),
             near: 0.05,
-            season: SeasonState::new(6000),
-            partial_tick: 0.,
-            gamma: 0.,
             underwater: false,
-            selection: None,
-            entities: vec![],
-            held_layer: None,
         }
     }
 }
-/// Optional per-frame data for callers which have a simulation. Coordinates in
-/// selected_bounds are block-local [min_x, min_y, min_z, max_x, max_y, max_z].
+/// Per-frame world state accompanying the camera (season, partial tick, target
+/// selection, held item, entities, and optional borrowed `World`). Coordinates in
+/// `selected_bounds` are block-local `[min_x, min_y, min_z, max_x, max_y, max_z]`.
+/// `show_hand` defaults to `false`; callers that want the first-person hand or
+/// held item must set it explicitly alongside `held_layer` / `held_item_id`.
 #[derive(Clone)]
-pub struct FrameDetails<'a> {
+pub struct FrameWorld<'a> {
+    pub held_layer: Option<u16>,
+    pub selection: Option<RaycastHit>,
+    pub partial_tick: f32,
+    pub season: SeasonState,
     pub atmosphere: Option<bta_world::AtmosphereState>,
     pub swing_progress: f32,
     pub equip_progress: f32,
@@ -100,14 +110,17 @@ pub struct FrameDetails<'a> {
     pub held_item_id: Option<u16>,
     pub held_item_meta: u8,
     pub selected_bounds: Option<[f32; 6]>,
-    pub hostiles: Vec<bta_world::entities::EntityRenderState<bta_world::entities::HostileKind>>,
-    pub spiders: Vec<EntityRenderState<crate::Spider>>,
-    pub world: Option<&'a World>,
+    pub entities: Vec<EntityRenderState<crate::EntityAppearance>>,
+    pub source: Option<&'a World>,
     pub show_hand: bool,
 }
-impl Default for FrameDetails<'_> {
+impl Default for FrameWorld<'_> {
     fn default() -> Self {
         Self {
+            season: SeasonState::new(6000),
+            partial_tick: 0.,
+            selection: None,
+            held_layer: None,
             atmosphere: None,
             swing_progress: 0.,
             equip_progress: 1.,
@@ -116,14 +129,13 @@ impl Default for FrameDetails<'_> {
             held_item_id: None,
             held_item_meta: 0,
             selected_bounds: None,
-            hostiles: Vec::new(),
-            spiders: Vec::new(),
-            world: None,
-            show_hand: true,
+            entities: Vec::new(),
+            source: None,
+            show_hand: false,
         }
     }
 }
-impl<'a> FrameDetails<'a> {
+impl<'a> FrameWorld<'a> {
     /// Sample the state that accompanies a game camera for a partial simulation tick.
     pub fn from_sim(
         sim: &'a bta_world::Sim,
@@ -135,7 +147,8 @@ impl<'a> FrameDetails<'a> {
         let lerp = |a: f32, b: f32| a + (b - a) * t;
         let swing = (p.swing_progress - p.prev_swing_progress).rem_euclid(1.);
         let held = sim.inventory.held();
-        let selected_bounds = sim.target().map(|hit| {
+        let selection = sim.target();
+        let selected_bounds = selection.map(|hit| {
             let p = hit.pos;
             let b =
                 bta_world::physics::bounds_at(&sim.world, p, sim.world.block(p), sim.world.meta(p))
@@ -143,6 +156,10 @@ impl<'a> FrameDetails<'a> {
             [b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z].map(|v| v as f32)
         });
         Self {
+            season: sim.seasons,
+            partial_tick,
+            selection,
+            held_layer: None,
             atmosphere: Some(sim.atmosphere(render_distance_chunks)),
             walk_dist: lerp(p.prev_walk_dist, p.walk_dist),
             bob_velocity: lerp(p.prev_bob_velocity, p.bob_velocity),
@@ -151,9 +168,17 @@ impl<'a> FrameDetails<'a> {
             held_item_id: held.map(|s| s.id),
             held_item_meta: held.map_or(0, |s| s.meta as u8),
             selected_bounds,
-            hostiles: sim.entities.interpolated_hostiles(t).collect(),
-            spiders: Vec::new(),
-            world: Some(&sim.world),
+            entities: sim
+                .entities
+                .interpolated_states(partial_tick)
+                .map(|e| e.map_kind(crate::EntityAppearance::from))
+                .chain(
+                    sim.entities
+                        .interpolated_hostiles(t)
+                        .map(|e| e.map_kind(crate::EntityAppearance::Hostile)),
+                )
+                .collect(),
+            source: Some(&sim.world),
             show_hand: true,
         }
     }
@@ -223,7 +248,6 @@ pub struct BtaRenderer {
     drawn_sections: usize,
     drawn_quads: u32,
     season: SeasonState,
-    extra: RenderExtraState,
     dynamic: DynamicTextures,
 }
 impl BtaRenderer {
@@ -309,13 +333,8 @@ impl BtaRenderer {
             drawn_sections: 0,
             drawn_quads: 0,
             season: SeasonState::new(6000),
-            extra: RenderExtraState::default(),
             dynamic,
         })
-    }
-    /// Optional effects, entities and environment beyond [`FrameDetails`].
-    pub fn set_extra_state(&mut self, extra: RenderExtraState) {
-        self.extra = extra;
     }
     fn depth_buffer(g: &GpuContext) -> TextureView {
         let (w, h) = g.dimensions();
@@ -405,8 +424,10 @@ impl BtaRenderer {
             &self.assets,
             &self.config,
             world,
-            camera_pos,
-            self.season,
+            crate::scene::SceneView {
+                camera: camera_pos,
+                season: self.season,
+            },
             false,
         )
     }
@@ -416,8 +437,10 @@ impl BtaRenderer {
             &self.assets,
             &self.config,
             world,
-            camera_pos,
-            self.season,
+            crate::scene::SceneView {
+                camera: camera_pos,
+                season: self.season,
+            },
             true,
         )
     }
@@ -427,26 +450,20 @@ impl BtaRenderer {
     pub fn capture_screenshot_png(&self, path: &Path) -> Result<()> {
         self.gpu.save_offscreen_png(path)
     }
-    pub fn render_frame(&mut self, f: &RenderFrameInput, ui: &UiDrawList) -> Result<FrameStats> {
-        self.render_frame_with_details(
-            f,
-            &FrameDetails {
-                show_hand: f.held_layer.is_some(),
-                ..Default::default()
-            },
-            ui,
-        )
-    }
-    pub fn render_frame_with_details(
-        &mut self,
-        f: &RenderFrameInput,
-        details: &FrameDetails<'_>,
-        ui: &UiDrawList,
-    ) -> Result<FrameStats> {
+    pub fn render_frame(&mut self, frame: &Frame<'_>, ui: &UiDrawList) -> Result<FrameStats> {
+        let f = &frame.camera;
+        let details = &frame.world;
+        let extra = &frame.effects;
         let start = Instant::now();
-        self.season = f.season;
+        self.season = details.season;
         let (view, surface) = self.gpu.acquire()?;
         let (width, height) = self.gpu.dimensions();
+        let ctx = FrameCtx {
+            frame,
+            dimensions: [width, height],
+            view_distance: self.config.view_distance,
+            assets: &self.assets,
+        };
         let eye = f.camera_pos.as_vec3();
         let forward = f
             .forward
@@ -469,7 +486,7 @@ impl BtaRenderer {
             Vec3::Y
         };
         let aspect = width as f32 / height as f32;
-        let ortho = self.extra.photo_ortho;
+        let ortho = extra.photo_ortho;
         let projection = match ortho {
             Some(o) => {
                 let hh = o.half_height.max(1.0);
@@ -483,16 +500,16 @@ impl BtaRenderer {
         // Java WorldRenderer.renderHand(float): hand always renders with fixed 70° FOV
         // (60° underwater, scaled only by zoom), independent of the world FOV setting.
         let hand_fov_deg = ((70.0_f32 - if f.underwater { 10.0 } else { 0.0 })
-            * self.extra.hand_fov_scale.clamp(0.1, 2.0))
+            * extra.hand_fov_scale.clamp(0.1, 2.0))
         .clamp(10.0, 110.0);
         let hand_projection =
             Mat4::perspective_infinite_reverse_rh(hand_fov_deg.to_radians(), aspect, 0.05);
         let mut view_m = Mat4::look_to_rh(eye, forward, up);
-        let hurt = self.extra.screen.hurt.clamp(0., 1.);
+        let hurt = extra.screen.hurt.clamp(0., 1.);
         if hurt > 0. {
             // EntityRenderer.hurtCameraEffect: roll toward the attacker.
             let tilt = (hurt.powi(4) * std::f32::consts::PI).sin() * 14.;
-            let yaw = self.extra.screen.hurt_yaw.to_radians();
+            let yaw = extra.screen.hurt_yaw.to_radians();
             view_m = Mat4::from_rotation_y(-yaw)
                 * Mat4::from_rotation_z(-tilt.to_radians())
                 * Mat4::from_rotation_y(yaw)
@@ -500,11 +517,10 @@ impl BtaRenderer {
         }
         let vp = projection * view_m;
         self.dynamic
-            .set_nether(self.extra.dimension == Dimension::Nether);
-        let tick = self
-            .extra
+            .set_nether(extra.dimension == Dimension::Nether);
+        let tick = extra
             .animation_tick
-            .unwrap_or(f.season.time.max(0) as u64);
+            .unwrap_or(details.season.time.max(0) as u64);
         self.dynamic.advance_to(tick);
         for (layer, rgba) in self.dynamic.take_dirty() {
             self.atlas.upload_layer(&self.gpu.queue, layer, &rgba);
@@ -519,22 +535,13 @@ impl BtaRenderer {
         let sample_light = |p: Vec3| {
             let [x, y, z] = p.floor().as_ivec3().to_array();
             let pos = bta_world::BlockPos { x, y, z };
-            details.world.map_or_else(
+            details.source.map_or_else(
                 || self.scene.packed_light(pos),
                 |world| world.packed_light(pos),
             )
         };
         let poses_changed = (!covered || !previews.is_empty())
-            && self.models.prepare(
-                d,
-                q,
-                &self.assets.entity_geo,
-                f,
-                details,
-                &self.extra,
-                &previews,
-                &sample_light,
-            );
+            && self.models.prepare(d, q, &ctx, &previews, &sample_light);
         if poses_changed || changed || self.arena_generation != self.scene.quads.generation {
             self.bind = self.pipes.bind(
                 d,
@@ -553,40 +560,37 @@ impl BtaRenderer {
             .as_mut()
             .is_some_and(|c| c.prepare(d, &self.globals, &self.records.buf, n, changed));
         let culler = self.culler.as_ref().filter(|_| g.supports_mdi && !covered);
-        let lightmap_k = self
-            .extra
+        let lightmap_k = extra
             .brightness_setting
-            .map_or(f.gamma, |b| b.clamp(0.0, 1.0) - 0.5);
-        let min_light = if self.extra.dimension == Dimension::Nether {
+            .map_or(extra.lightmap_gamma, |b| b.clamp(0.0, 1.0) - 0.5);
+        let min_light = if extra.dimension == Dimension::Nether {
             0.15
         } else {
             0.05
         };
         self.atlas.update(
             q,
-            f.season,
-            f.partial_tick,
+            details,
             lightmap_k,
             self.config.colorized_lightmap,
-            self.extra.sky_darkness,
+            extra.sky_darkness,
             min_light,
         );
-        let sky_darkness = self
-            .extra
+        let sky_darkness = extra
             .sky_darkness
-            .unwrap_or_else(|| f.season.sky_darkness(f.partial_tick));
+            .unwrap_or_else(|| details.season.sky_darkness(details.partial_tick));
 
         let dist = self.config.view_distance;
         let camera_light = |p: Vec3| {
             let [x, y, z] = p.floor().as_ivec3().to_array();
             let pos = bta_world::BlockPos { x, y, z };
-            match details.world {
+            match details.source {
                 Some(w) if w.height(x, z).is_some() => w.packed_light(pos),
                 Some(_) => 0xf0,
                 None => self.scene.camera_light(pos),
             }
         };
-        let world_at = |x: i32, z: i32| details.world.and_then(|w| w.temperature_at(x, z));
+        let world_at = |x: i32, z: i32| details.source.and_then(|w| w.temperature_at(x, z));
         let (ex, ez) = (eye.x.floor() as i32, eye.z.floor() as i32);
         let temperature = world_at(ex, ez);
         let nether_fog_rgb = self.assets.colormaps.get("fog", "nether").map(|cm| {
@@ -598,23 +602,12 @@ impl BtaRenderer {
                 (c & 255) as f32 / 255.,
             ]
         });
-        let caller_supplied = details.atmosphere.is_some();
         let base = details
             .atmosphere
-            .unwrap_or_else(|| sky::atmosphere(f, dist, temperature.map(|t| t as f32)));
-        let rd = ((dist / 16.).round() as u32).clamp(2, 32);
-        let in_lava = self.extra.screen.in_lava;
-        let (atmosphere, plan) = sky::finalize(
-            base,
-            details.world.map(|w| w.generator.world_type),
-            &self.extra,
-            nether_fog_rgb,
-            camera_light(eye),
-            sky_darkness,
-            rd,
-            f.underwater || in_lava,
-            caller_supplied,
-        );
+            .unwrap_or_else(|| sky::atmosphere(frame, dist, temperature.map(|t| t as f32)));
+        let in_lava = extra.screen.in_lava;
+        let (atmosphere, plan) =
+            sky::finalize(base, &ctx, nether_fog_rgb, camera_light(eye), sky_darkness);
         let fog_hidden = f.underwater || in_lava;
         if !covered && !fog_hidden && plan.clouds && ortho.is_none() {
             self.sky.prepare(
@@ -661,10 +654,10 @@ impl BtaRenderer {
         let fog_end =
             (dist * ortho_fog_mult).min(512. * weather_fog_scale * ortho_fog_mult.max(1.0));
         let fog_start_frac = 0.25 * weather_fog_scale;
-        let display_gamma_exp = 1.5 - self.extra.display_gamma.clamp(0.0, 1.0);
+        let display_gamma_exp = 1.5 - extra.display_gamma.clamp(0.0, 1.0);
         let display_flags = u32::from(g.format().is_srgb())
             | (u32::from((display_gamma_exp - 1.0).abs() > 0.0005) << 1)
-            | ((self.extra.colorblind as u32 & 7) << 2);
+            | ((extra.colorblind as u32 & 7) << 2);
         let post = if display_flags != 0 && !covered {
             Some(self.display_target.get_or_insert_with(|| {
                 let view = gpu::texture(
@@ -712,7 +705,7 @@ impl BtaRenderer {
             screen: [
                 width as f32,
                 height as f32,
-                (f.season.time.rem_euclid(240000) as f32 + f.partial_tick) * 0.025,
+                (details.season.time.rem_euclid(240000) as f32 + details.partial_tick) * 0.025,
                 u8::from(fog_hidden || !plan.sky) as f32,
             ],
             flags: [
@@ -724,28 +717,20 @@ impl BtaRenderer {
             effects: [
                 plan.celestial_alpha,
                 fog_mode,
-                self.extra.weather.precipitation.clamp(0., 1.),
+                extra.weather.precipitation.clamp(0., 1.),
                 dist,
             ],
             post: [
                 display_gamma_exp,
-                (self.extra.colorblind as u32) as f32,
+                (extra.colorblind as u32) as f32,
                 u8::from(ortho.is_some()) as f32,
-                self.extra.rainbow_alpha.clamp(0.0, 1.0),
+                extra.rainbow_alpha.clamp(0.0, 1.0),
             ],
         };
         q.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
         self.sprites.clear();
         if !covered {
-            Self::screen_overlays(
-                &mut self.sprites,
-                &self.extra,
-                &self.assets,
-                f,
-                width as f32,
-                height as f32,
-                &sample_light,
-            );
+            Self::screen_overlays(&mut self.sprites, &ctx, &sample_light);
         }
         let prefix = self.sprites.len();
         ui.resolve(
@@ -760,21 +745,15 @@ impl BtaRenderer {
         let scene_ref = &self.scene;
         let height_fn = |x: i32, z: i32| {
             details
-                .world
+                .source
                 .and_then(|w| w.height(x, z))
                 .or_else(|| scene_ref.height_at(x, z))
         };
         let ranges = overlay::build(
             &mut self.items,
             &sample_light,
-            f,
-            details,
-            &self.extra,
-            &overlay::EffectWorld {
-                world: details.world,
-                height: &height_fn,
-            },
-            &self.assets,
+            &ctx,
+            &height_fn,
             &self.atlas,
             &mut self.overlay_vertices,
         );
@@ -1106,16 +1085,15 @@ impl BtaRenderer {
         })
     }
     /// `ItemRenderer.renderOverlays` and `GuiIngame` vignette, under the HUD.
-    #[allow(clippy::too_many_arguments)]
     fn screen_overlays(
         sprites: &mut Vec<crate::ui::Sprite>,
-        extra: &RenderExtraState,
-        assets: &PreparedAssets,
-        f: &RenderFrameInput,
-        w: f32,
-        h: f32,
+        ctx: &FrameCtx<'_>,
         light: &impl Fn(Vec3) -> u8,
     ) {
+        let extra = &ctx.frame.effects;
+        let assets = ctx.assets;
+        let f = &ctx.frame.camera;
+        let [w, h] = ctx.dimensions.map(|v| v as f32);
         use crate::{atlas_gpu::misc, ui::Sprite};
         if extra.photo_ortho.is_some() {
             // WorldRenderer skips HudIngame overlays (vignette/pumpkin/etc.) in Photo Mode.

@@ -8,7 +8,6 @@ target/visual-parity/.
 """
 
 import argparse
-import hashlib
 import html
 import json
 import math
@@ -19,6 +18,11 @@ import shutil
 import subprocess
 import sys
 import tempfile
+
+if __package__:
+    from .oracle_compile import compile_classes
+else:
+    from oracle_compile import compile_classes
 
 from PIL import Image, ImageChops, ImageDraw, ImageStat
 
@@ -102,30 +106,10 @@ def collect_prism_classpath(jar: Path, prism_root: Path, instance_dir: Path) -> 
 
 
 def compile_visual_oracle(jar: Path, classpath: list[Path], extra_sources=()) -> Path:
-    sources = (ORACLE_SRC, *extra_sources)
-    fp = hashlib.sha256()
-    for source in sources:
-        fp.update(hashlib.sha256(source.read_bytes()).digest())
-    with jar.open("rb") as f:
-        fp.update(hashlib.file_digest(f, "sha256").digest())
-    classes_dir = OUT_ROOT / "classes" / fp.hexdigest()[:16]
-    if not classes_dir.is_dir():
-        classes_dir.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.TemporaryDirectory(dir=classes_dir.parent, prefix="compile-") as tmp:
-            staged = Path(tmp) / "classes"
-            staged.mkdir()
-            cp = os.pathsep.join(str(p) for p in classpath)
-            subprocess.run(
-                ["javac", "--release", "17", "-cp", cp, "-d", str(staged), *map(str, sources)],
-                cwd=ROOT,
-                check=True,
-            )
-            try:
-                staged.rename(classes_dir)
-            except OSError:
-                if not classes_dir.is_dir():
-                    raise
-    return classes_dir
+    return compile_classes(
+        root=ROOT, output=OUT_ROOT / "classes", jar=jar, sources=(ORACLE_SRC, *extra_sources),
+        classpath=classpath, visual=True,
+    )
 
 
 def default_shots(saves_dir: Path) -> list[dict]:

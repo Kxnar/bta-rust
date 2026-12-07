@@ -85,7 +85,17 @@ enum Draw {
 pub struct UiDrawList {
     draws: Vec<Draw>,
 }
-#[allow(clippy::too_many_arguments)]
+#[derive(Clone, Copy)]
+pub struct SlotRect {
+    pub x: f32,
+    pub y: f32,
+    pub size: f32,
+}
+struct IsoBounds {
+    from: [f32; 3],
+    to: [f32; 3],
+}
+
 impl UiDrawList {
     pub fn new() -> Self {
         Self::default()
@@ -137,18 +147,9 @@ impl UiDrawList {
         };
         self.quad([x, y, w, h], FULL, tint, k, sprite as u32)
     }
-    pub fn sprite_uv(
-        &mut self,
-        sprite: UiSprite,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
-        uv: [f32; 4],
-        tint: [u8; 4],
-    ) {
+    pub fn sprite_uv(&mut self, sprite: UiSprite, rect: [f32; 4], uv: [f32; 4], tint: [u8; 4]) {
         self.quad(
-            [x, y, w, h],
+            rect,
             uv,
             tint,
             if sprite == UiSprite::TitleBackdrop {
@@ -163,17 +164,14 @@ impl UiDrawList {
     pub fn nine_slice(
         &mut self,
         sprite: UiSprite,
-        x: f32,
-        y: f32,
-        w: f32,
-        h: f32,
+        rect: [f32; 4],
         cuts: [f32; 4],
         scale: f32,
         tint: [u8; 4],
     ) {
         self.draws.push(Draw::Nine {
             sprite,
-            rect: [x, y, w, h],
+            rect,
             cuts,
             scale,
             color: tint,
@@ -212,10 +210,9 @@ impl UiDrawList {
         right_layer: u16,
         top_tint: [u8; 4],
         side_tint: [u8; 4],
-        x: f32,
-        y: f32,
-        size: f32,
+        slot: SlotRect,
     ) {
+        let SlotRect { x, y, size } = slot;
         for (kind, layer, tint) in [
             (7, top_layer, top_tint),
             (8, left_layer, side_tint),
@@ -226,18 +223,16 @@ impl UiDrawList {
     }
     /// Draw an arbitrary `[x0..x1, y0..y1, z0..z1]` cuboid inside a slot rect `[x, y, size, size]`
     /// using the exact same isometric projection as `iso_block_icon`.
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn iso_cuboid(
+    fn iso_cuboid(
         &mut self,
-        from: [f32; 3],
-        to: [f32; 3],
+        bounds: IsoBounds,
         top: Option<(u16, [f32; 4], [u8; 4])>,
         left: Option<(u16, [f32; 4], [u8; 4])>,
         right: Option<(u16, [f32; 4], [u8; 4])>,
-        x: f32,
-        y: f32,
-        size: f32,
+        slot: SlotRect,
     ) {
+        let SlotRect { x, y, size } = slot;
+        let IsoBounds { from, to } = bounds;
         let [x0, y0, z0] = from;
         let [x1, y1, z1] = to;
         let dx = (x1 - x0).max(0.0);
@@ -294,7 +289,6 @@ impl UiDrawList {
     /// Draw a 3D isometric inventory icon for `(block_id, meta)` using its real Dragonfly
     /// `BakedModel` cuboids (slabs, stairs, snow/ash layers, fences, trapdoors, farmland,
     /// chests, beds, etc.). Returns `false` if the block renders as a flat 2D sprite instead.
-    #[allow(clippy::too_many_arguments)]
     pub fn iso_block_model(
         &mut self,
         assets: &bta_assets::PreparedAssets,
@@ -302,9 +296,7 @@ impl UiDrawList {
         meta: u8,
         top_tint: [u8; 4],
         side_tint: [u8; 4],
-        x: f32,
-        y: f32,
-        size: f32,
+        slot: SlotRect,
     ) -> bool {
         use bta_assets::models::{Archetype, NO_MODEL};
         let vis = assets.visuals.get(usize::from(block_id), meta);
@@ -381,14 +373,11 @@ impl UiDrawList {
                     })
                 };
                 self.iso_cuboid(
-                    from,
-                    to,
+                    IsoBounds { from, to },
                     face(1, top_tint),
                     face(left_face_idx, side_tint),
                     face(right_face_idx, side_tint),
-                    x,
-                    y,
-                    size,
+                    slot,
                 );
             }
             return true;
@@ -400,93 +389,93 @@ impl UiDrawList {
         match vis.archetype {
             Archetype::Slab => {
                 self.iso_cuboid(
-                    [0.0, 0.0, 0.0],
-                    [1.0, 0.5, 1.0],
+                    IsoBounds {
+                        from: [0.0, 0.0, 0.0],
+                        to: [1.0, 0.5, 1.0],
+                    },
                     Some((top_l, FULL, top_tint)),
                     Some((left_l, [0.0, 0.5, 1.0, 1.0], side_tint)),
                     Some((right_l, [0.0, 0.5, 1.0, 1.0], side_tint)),
-                    x,
-                    y,
-                    size,
+                    slot,
                 );
             }
             Archetype::Stairs => {
                 // Back-to-front under Ry=135°: lower slab first (depth 0.156),
                 // then upper step on top of its back-left half (depth 0.277).
                 self.iso_cuboid(
-                    [0.0, 0.0, 0.0],
-                    [1.0, 0.5, 1.0],
+                    IsoBounds {
+                        from: [0.0, 0.0, 0.0],
+                        to: [1.0, 0.5, 1.0],
+                    },
                     Some((top_l, FULL, top_tint)),
                     Some((left_l, [0.0, 0.5, 1.0, 1.0], side_tint)),
                     Some((right_l, [0.0, 0.5, 1.0, 1.0], side_tint)),
-                    x,
-                    y,
-                    size,
+                    slot,
                 );
                 self.iso_cuboid(
-                    [0.0, 0.5, 0.5],
-                    [1.0, 1.0, 1.0],
+                    IsoBounds {
+                        from: [0.0, 0.5, 0.5],
+                        to: [1.0, 1.0, 1.0],
+                    },
                     Some((top_l, [0.0, 0.5, 1.0, 1.0], top_tint)),
                     Some((left_l, [0.0, 0.0, 0.5, 0.5], side_tint)),
                     Some((right_l, [0.0, 0.0, 1.0, 0.5], side_tint)),
-                    x,
-                    y,
-                    size,
+                    slot,
                 );
             }
             Archetype::Layer => {
                 let h = (f32::from((meta & 7) + 1) / 8.0).clamp(0.125, 1.0);
                 self.iso_cuboid(
-                    [0.0, 0.0, 0.0],
-                    [1.0, h, 1.0],
+                    IsoBounds {
+                        from: [0.0, 0.0, 0.0],
+                        to: [1.0, h, 1.0],
+                    },
                     Some((top_l, FULL, top_tint)),
                     Some((left_l, [0.0, 1.0 - h, 1.0, 1.0], side_tint)),
                     Some((right_l, [0.0, 1.0 - h, 1.0, 1.0], side_tint)),
-                    x,
-                    y,
-                    size,
+                    slot,
                 );
             }
             Archetype::Trapdoor => {
                 self.iso_cuboid(
-                    [0.0, 0.0, 0.0],
-                    [1.0, 0.1875, 1.0],
+                    IsoBounds {
+                        from: [0.0, 0.0, 0.0],
+                        to: [1.0, 0.1875, 1.0],
+                    },
                     Some((top_l, FULL, top_tint)),
                     Some((left_l, [0.0, 0.8125, 1.0, 1.0], side_tint)),
                     Some((right_l, [0.0, 0.8125, 1.0, 1.0], side_tint)),
-                    x,
-                    y,
-                    size,
+                    slot,
                 );
             }
             Archetype::Fence => {
                 for [z0, z1] in [[0.0625, 0.3125], [0.6875, 0.9375]] {
                     self.iso_cuboid(
-                        [0.375, 0.0, z0],
-                        [0.625, 1.0, z1],
+                        IsoBounds {
+                            from: [0.375, 0.0, z0],
+                            to: [0.625, 1.0, z1],
+                        },
                         Some((top_l, [0.375, z0, 0.625, z1], top_tint)),
                         Some((left_l, [0.375, 0.0, 0.625, 1.0], side_tint)),
                         Some((right_l, [z0, 0.0, z1, 1.0], side_tint)),
-                        x,
-                        y,
-                        size,
+                        slot,
                     );
                 }
                 for [y0, y1] in [[0.375, 0.5625], [0.75, 0.9375]] {
                     self.iso_cuboid(
-                        [0.4375, y0, 0.0],
-                        [0.5625, y1, 1.0],
+                        IsoBounds {
+                            from: [0.4375, y0, 0.0],
+                            to: [0.5625, y1, 1.0],
+                        },
                         Some((top_l, [0.4375, 0.0, 0.5625, 1.0], top_tint)),
                         Some((left_l, [0.4375, 1.0 - y1, 0.5625, 1.0 - y0], side_tint)),
                         Some((right_l, [0.0, 1.0 - y1, 1.0, 1.0 - y0], side_tint)),
-                        x,
-                        y,
-                        size,
+                        slot,
                     );
                 }
             }
             _ => {
-                self.iso_block_icon(top_l, left_l, right_l, top_tint, side_tint, x, y, size);
+                self.iso_block_icon(top_l, left_l, right_l, top_tint, side_tint, slot);
             }
         }
         true

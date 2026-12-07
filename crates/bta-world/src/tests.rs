@@ -1626,7 +1626,7 @@ fn carried_basket_drops_once_on_death_even_with_keep_inventory() {
     assert!(s.player.held_object.is_some());
     s.inventory.slots[0] = Some(ItemStack::new(STONE, 5));
     s.execute_command("/gamerule keepInventory true");
-    let center = crate::entities::tile(s.player.eye());
+    let center = BlockPos::from_coords(s.player.eye().to_array());
     for y in center.y - 1..=center.y + 1 {
         for x in center.x - 1..=center.x + 1 {
             for z in center.z - 1..=center.z + 1 {

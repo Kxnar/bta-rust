@@ -7,11 +7,11 @@
 //! ticks therefore shows a grey snow sky without flakes, exactly like the Java client.
 use crate::{
     atlas_gpu::misc,
-    extra::{LightningBolt, WeatherState},
+    effects::LightningBolt,
     overlay::{OverlayVertex, flags, push_quad},
 };
 use bta_core::rng::JavaRandom;
-use glam::{DVec3, Vec3};
+use glam::Vec3;
 
 /// Fancy-graphics precipitation radius in blocks.
 pub(crate) const RADIUS: i32 = 10;
@@ -25,17 +25,31 @@ fn column_seed(x: i32, z: i32) -> i64 {
 /// Vertical curtains for every column around the camera whose precipitation
 /// height lies below the camera's vertical window. `height(x, z)` is the first
 /// Y above the highest rain-blocking block, so rain never falls under roofs.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn precipitation(
     out: &mut Vec<OverlayVertex>,
-    weather: &WeatherState,
-    camera: DVec3,
-    ticks: i64,
-    partial: f32,
+    ctx: &crate::FrameCtx<'_>,
+    height: &impl Fn(i32, i32) -> Option<i32>,
+    light: &impl Fn(Vec3) -> u8,
+) {
+    rain_columns(out, ctx.frame, height, light, &|x, z| {
+        ctx.frame
+            .world
+            .source
+            .and_then(|world| world.temperature_at(x, z))
+            .is_some_and(|t| t < 0.15)
+    });
+}
+fn rain_columns(
+    out: &mut Vec<OverlayVertex>,
+    frame: &crate::Frame<'_>,
     height: &impl Fn(i32, i32) -> Option<i32>,
     light: &impl Fn(Vec3) -> u8,
     snow_at: &impl Fn(i32, i32) -> bool,
 ) {
+    let camera = frame.camera.camera_pos;
+    let ticks = frame.world.season.time;
+    let partial = frame.world.partial_tick;
+    let weather = &frame.effects.weather;
     let strength = weather.precipitation.clamp(0., 1.);
     if strength <= 0. {
         return;
@@ -185,18 +199,28 @@ mod tests {
     #[test]
     fn rain_stops_at_the_column_height() {
         let mut out = vec![];
-        let weather = WeatherState {
+        let weather = crate::WeatherState {
             precipitation: 1.,
             ..Default::default()
         };
         // A roof at y = 100 over the camera column, open sky elsewhere.
         let height = |x: i32, z: i32| Some(if (x, z) == (0, 0) { 100 } else { 60 });
-        precipitation(
+        rain_columns(
             &mut out,
-            &weather,
-            DVec3::new(0.5, 64., 0.5),
-            0,
-            0.,
+            &crate::Frame {
+                camera: crate::FrameCamera {
+                    camera_pos: glam::DVec3::new(0.5, 64., 0.5),
+                    ..Default::default()
+                },
+                world: crate::FrameWorld {
+                    season: bta_world::SeasonState::new(0),
+                    ..Default::default()
+                },
+                effects: crate::FrameEffects {
+                    weather,
+                    ..Default::default()
+                },
+            },
             &height,
             &|_| 0xf0,
             &|_, _| false,
@@ -216,7 +240,7 @@ mod tests {
     #[test]
     fn lightning_is_deterministic() {
         let bolt = LightningBolt {
-            pos: DVec3::new(10., 64., 10.),
+            pos: glam::DVec3::new(10., 64., 10.),
             seed: 42,
         };
         let (mut a, mut b) = (vec![], vec![]);

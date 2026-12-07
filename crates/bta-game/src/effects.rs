@@ -1,4 +1,4 @@
-//! Per-session client effects that feed [`bta_render::RenderExtraState`].
+//! Per-session client effects that feed [`bta_render::FrameEffects`].
 //!
 //! [`ClientEffects`] mirrors the client-only state BTA keeps outside the simulation:
 //! `HudIngame.prevVignetteBrightness`, the F5 perspective, `EffectRenderer` particles
@@ -10,8 +10,7 @@
 use crate::{camera::CameraMode, particles::ParticleSystem};
 use bta_core::registry::RegistryBundle;
 use bta_render::{
-    ArmorMaterial, Dimension, LightningBolt, PlayerModel, RenderExtraState, ScreenEffects,
-    WeatherState,
+    ArmorMaterial, Dimension, FrameEffects, LightningBolt, PlayerModel, ScreenEffects, WeatherState,
 };
 use bta_world::{BlockPos, Sim, SimEvent, Weather, ids, inventory::block_item};
 use glam::DVec3;
@@ -122,18 +121,10 @@ pub(crate) fn brightness_ramp(level: u8, min: f32) -> f32 {
     (1.0 - f) / (f * 3.0 + 1.0) * (1.0 - min) + min
 }
 
-fn block_at(p: DVec3) -> BlockPos {
-    BlockPos {
-        x: p.x.floor() as i32,
-        y: p.y.floor() as i32,
-        z: p.z.floor() as i32,
-    }
-}
-
 /// `Entity.getBrightness` for the local player: light at 66% of the body height.
 pub(crate) fn player_brightness(sim: &Sim, partial: f32) -> f32 {
     let p = sim.player.position;
-    let pos = block_at(DVec3::new(p.x, p.y + 1.8 * 0.66, p.z));
+    let pos = BlockPos::from_coords([p.x, p.y + 1.8 * 0.66, p.z]);
     let kind = sim.world.generator.world_type;
     let light = sim.world.packed_light(pos);
     let sky = if kind.has_sky() { light >> 4 } else { 0 };
@@ -176,7 +167,7 @@ pub(crate) fn armor_material(reg: &RegistryBundle, item: u16) -> Option<ArmorMat
 /// Precipitation state at the player for the renderer.
 pub(crate) fn weather_state(sim: &Sim) -> WeatherState {
     let w = sim.weather();
-    let eye = block_at(sim.player.eye());
+    let eye = BlockPos::from_coords(sim.player.eye().to_array());
     let local = sim
         .world
         .biome_at(eye)
@@ -275,7 +266,8 @@ impl ClientEffects {
                 // `handleWaterMovement` bubble/splash burst itself.
                 bta_world::sim::ParticleKind::Splash => continue,
                 bta_world::sim::ParticleKind::BlockBreak { .. } => {
-                    self.sim_breaks.push(block_at(e.position));
+                    self.sim_breaks
+                        .push(BlockPos::from_coords(e.position.to_array()));
                 }
                 _ => {}
             }
@@ -397,9 +389,9 @@ impl ClientEffects {
         }
 
         // Fire on the player, lava, portals and water entry.
-        let feet = block_at(p.position);
+        let feet = BlockPos::from_coords(p.position.to_array());
         let feet_id = sim.world.block(feet);
-        let eye_id = sim.world.block(block_at(eye));
+        let eye_id = sim.world.block(BlockPos::from_coords(eye.to_array()));
         let lava = |id| matches!(id, ids::FLUID_LAVA_FLOWING | ids::FLUID_LAVA_STILL);
         let water = |id| matches!(id, ids::FLUID_WATER_FLOWING | ids::FLUID_WATER_STILL);
         if lava(feet_id) || lava(eye_id) {
@@ -585,7 +577,7 @@ impl ClientEffects {
     /// `Block.randomDisplayTick` for torches, burning furnaces, fire, lava, portals and
     /// firefly lanterns around the player.
     fn random_display_ticks(&mut self, sim: &Sim) {
-        let eye = block_at(sim.player.eye());
+        let eye = BlockPos::from_coords(sim.player.eye().to_array());
         let ids = self.ids.clone();
         for _ in 0..DISPLAY_SAMPLES {
             let rng = self.particles.rng();
@@ -713,16 +705,11 @@ impl ClientEffects {
         sim.player.armor[3].is_some_and(|s| self.ids.pumpkin_items.contains(&s.id))
     }
 
-    /// Everything beyond `FrameDetails` for this frame.
-    pub(crate) fn render_state(
-        &self,
-        sim: &Sim,
-        partial: f32,
-        opts: FrameOptions,
-    ) -> RenderExtraState {
+    /// Sample lighting, weather, particles and player overlays for this frame.
+    pub(crate) fn render_state(&self, sim: &Sim, partial: f32, opts: FrameOptions) -> FrameEffects {
         let t = partial.clamp(0.0, 1.0);
         let eye = sim.player.eye();
-        let eye_id = sim.world.block(block_at(eye));
+        let eye_id = sim.world.block(BlockPos::from_coords(eye.to_array()));
         let third = self.camera.is_third_person();
         let screen = ScreenEffects {
             hurt: if self.hurt_time > 0 {
@@ -742,14 +729,13 @@ impl ClientEffects {
             pumpkin: !third && opts.hud_visible && self.wearing_pumpkin(sim),
         };
         let model = self.player_model(sim, partial);
-        RenderExtraState {
+        FrameEffects {
             dimension: dimension_of(sim),
             breaking: sim.mining.map(|m| (m.pos, m.progress.clamp(0.0, 1.0))),
             weather: weather_state(sim),
             lightning: self.bolts.iter().map(|(b, _)| *b).collect(),
             particles: self.particles.render(partial),
             screen,
-            entities: crate::actors::render_states(sim, partial),
             third_person_player: third.then(|| model.clone()).filter(|_| !sim.player.dead),
             preview_player: Some(model),
             animation_tick: opts.tick_animations.then_some(sim.ticks),

@@ -127,8 +127,3 @@ fn shade_overlay(i: Overlay, blend: bool) -> vec4f {
     let fog = radial_fog(length(i.rel));
     return vec4f(mix(tex.rgb, vec3f(0.5), fog), 1.);
 }
-
-// Additive glow (lightning, fireflies): glBlendFunc(GL_SRC_ALPHA, GL_ONE).
-@fragment fn overlay_add_fs(i: Overlay) -> @location(0) vec4f {
-    return shade_overlay(i, true);
-}

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result, ensure};
 use bta_assets::{PreparedAssets, paths};
-use bta_render::{BtaRenderer, RenderFrameInput, RendererConfig, UiDrawList};
+use bta_render::{BtaRenderer, Frame, FrameCamera, RendererConfig, UiDrawList};
 use bta_world::{BlockTable, ChunkPos, World, WorldType};
 use glam::{DVec3, Vec3};
 use std::{
@@ -67,16 +67,19 @@ fn saved_region(root: &Path) -> Result<(ChunkPos, BTreeSet<ChunkPos>)> {
         .context("empty saved region")?;
     Ok((p, chunks))
 }
-fn view(world: &World, c: ChunkPos) -> RenderFrameInput {
+fn view(world: &World, c: ChunkPos) -> Frame<'static> {
     let x = c.x * 16 + 8;
     let z = c.z * 16 + 27;
-    RenderFrameInput {
-        camera_pos: DVec3::new(
-            x as f64,
-            world.height(x, z).unwrap_or(70).max(65) as f64 + 9.,
-            z as f64,
-        ),
-        forward: Vec3::new(-0.18, -0.25, -1.).normalize(),
+    Frame {
+        camera: FrameCamera {
+            camera_pos: DVec3::new(
+                x as f64,
+                world.height(x, z).unwrap_or(70).max(65) as f64 + 9.,
+                z as f64,
+            ),
+            forward: Vec3::new(-0.18, -0.25, -1.).normalize(),
+            ..Default::default()
+        },
         ..Default::default()
     }
 }
@@ -290,12 +293,12 @@ fn check_material_masks(
         chunk.sections[0] = Some(Box::new(section));
         world.insert_chunk(chunk, false);
         let snap = world.snapshot_section_3x3(SectionPos::default()).unwrap();
-        let mut frame = RenderFrameInput::default();
+        let mut frame = Frame::default();
         let mesh = bta_render::mesher::mesh_section(
             &snap,
             assets,
             blocks,
-            frame.season,
+            frame.world.season,
             Default::default(),
         );
         let face = mesh
@@ -314,7 +317,8 @@ fn check_material_masks(
             .iter()
             .position(|v| *v == 0)
             .context("fixture mask covers whole face")?;
-        let lightmap = LightmapHelper::generate_gray_lightmap(frame.season.sky_darkness(0.), 0.);
+        let lightmap =
+            LightmapHelper::generate_gray_lightmap(frame.world.season.sky_darkness(0.), 0.);
         let light = lightmap[face.light[0] as usize];
         let tint = [
             (face.tint >> 16) as u8,
@@ -324,7 +328,7 @@ fn check_material_masks(
         renderer.clear_world()?;
         renderer.flush_all_meshes(&mut world, DVec3::new(8., 8., 12.))?;
         for i in [weakest, strongest] {
-            frame.camera_pos = DVec3::new(
+            frame.camera.camera_pos = DVec3::new(
                 8. + (i % 16) as f64 / 16. + 1. / 32.,
                 9. - (i / 16) as f64 / 16. - 1. / 32.,
                 11.,
@@ -375,17 +379,20 @@ fn check_water(renderer: &mut BtaRenderer, blocks: &BlockTable) -> Result<()> {
         let mut world = World::new(0, WorldType::Flat);
         world.blocks = blocks.clone();
         world.insert_chunk(chunk, false);
-        let f = RenderFrameInput {
-            camera_pos: DVec3::new(8.4, 12., 8.4),
-            forward: Vec3::NEG_Y,
+        let f = Frame {
+            camera: FrameCamera {
+                camera_pos: DVec3::new(8.4, 12., 8.4),
+                forward: Vec3::NEG_Y,
+                ..Default::default()
+            },
+            effects: bta_render::FrameEffects {
+                display_gamma: gamma,
+                ..Default::default()
+            },
             ..Default::default()
         };
         renderer.clear_world()?;
-        renderer.flush_all_meshes(&mut world, f.camera_pos)?;
-        renderer.set_extra_state(bta_render::RenderExtraState {
-            display_gamma: gamma,
-            ..Default::default()
-        });
+        renderer.flush_all_meshes(&mut world, f.camera.camera_pos)?;
         renderer.render_frame(&f, &UiDrawList::new())?;
         let (w, h, image) = renderer.capture_offscreen_rgba()?;
         let i = 4 * ((h / 2 * w + w / 2) as usize);
@@ -403,7 +410,6 @@ fn check_water(renderer: &mut BtaRenderer, blocks: &BlockTable) -> Result<()> {
             assert!((f32::from(actual) - expected).abs() <= 1.);
         }
     }
-    renderer.set_extra_state(Default::default());
     let mut measured = false;
     for channel in 0..3 {
         let dry = f32::from(dry_sand[channel]) - f32::from(dry_stone[channel]);
@@ -423,8 +429,8 @@ fn check_water(renderer: &mut BtaRenderer, blocks: &BlockTable) -> Result<()> {
     Ok(())
 }
 fn check_ui_and_sky(renderer: &mut BtaRenderer, assets: &PreparedAssets) -> Result<()> {
-    use bta_render::{FrameDetails, UiSprite};
-    let frame = RenderFrameInput::default();
+    use bta_render::{FrameWorld, UiSprite};
+    let frame = Frame::default();
     assert_eq!(
         renderer.measure_text("i §aW", 2.),
         2. * (assets.font.advance('i') + 4. + assets.font.advance('W'))
@@ -449,10 +455,7 @@ fn check_ui_and_sky(renderer: &mut BtaRenderer, assets: &PreparedAssets) -> Resu
     ui.rect([0., 0., 1280., 720.], gray);
     ui.nine_slice(
         UiSprite::Button,
-        20.,
-        20.,
-        430.,
-        50.,
+        [20., 20., 430., 50.],
         [2., 2., 2., 3.],
         1.,
         [255; 4],
@@ -477,10 +480,8 @@ fn check_ui_and_sky(renderer: &mut BtaRenderer, assets: &PreparedAssets) -> Resu
             assert_eq!(result, &[219, 201, 177, 255]);
         }
     }
-    let frame = RenderFrameInput {
-        forward: Vec3::Y,
-        ..frame
-    };
+    let mut frame = frame;
+    frame.camera.forward = Vec3::Y;
     let night = bta_world::AtmosphereState {
         celestial_angle: 0.5,
         sky_color: [0.; 3],
@@ -490,16 +491,16 @@ fn check_ui_and_sky(renderer: &mut BtaRenderer, assets: &PreparedAssets) -> Resu
         cloud_offset: [0.; 2],
         cloud_height: -500.,
     };
-    let mut details = FrameDetails {
+    frame.world = FrameWorld {
         atmosphere: Some(night),
         show_hand: false,
         ..Default::default()
     };
     ui.clear();
-    renderer.render_frame_with_details(&frame, &details, &ui)?;
+    renderer.render_frame(&frame, &ui)?;
     let stars = renderer.capture_offscreen_rgba()?.2;
-    details.atmosphere.as_mut().unwrap().star_brightness = 0.;
-    renderer.render_frame_with_details(&frame, &details, &ui)?;
+    frame.world.atmosphere.as_mut().unwrap().star_brightness = 0.;
+    renderer.render_frame(&frame, &ui)?;
     assert!(differing_pixels(&stars, &renderer.capture_offscreen_rgba()?.2) > 100);
     Ok(())
 }
@@ -508,17 +509,17 @@ fn capture_parity(
     renderer: &mut BtaRenderer,
     world: &World,
     assets: &PreparedAssets,
-    view: &RenderFrameInput,
+    view: &Frame,
 ) -> Result<()> {
-    use bta_render::{FrameDetails, UiSprite};
+    use bta_render::{FrameWorld, UiSprite};
     use bta_world::{
         BlockPos,
         entities::{Entities, EntityKind, MobKind},
         ids::{GRASS, TORCH_COAL},
     };
     let mut frame = view.clone();
-    frame.season.time = 9800;
-    frame.forward = Vec3::new(-0.95, 0.03, -0.31).normalize();
+    frame.world.season.time = 9800;
+    frame.camera.forward = Vec3::new(-0.95, 0.03, -0.31).normalize();
     let mut hud = UiDrawList::new();
     hud.text_shadow([8., 8.], "Better than Adventure! §e8.0.1", 2., [255; 4]);
     hud.sprite(UiSprite::Hotbar, 458., 676., 364., 44., [255; 4]);
@@ -530,29 +531,28 @@ fn capture_parity(
         grass.side_layers[5],
         [129, 175, 89, 255],
         [255; 4],
-        505.,
-        682.,
-        31.,
+        bta_render::SlotRect {
+            x: 505.,
+            y: 682.,
+            size: 31.,
+        },
     );
     let torch = renderer.item_icon_layer(TORCH_COAL);
     assert!(torch > 0 && !assets.item_is_render_3d(TORCH_COAL));
     hud.atlas_icon([464., 680., 32., 32.], torch);
     hud.crosshair_inverted(628., 348., 24.);
-    let hand = FrameDetails {
+    frame.world = FrameWorld {
+        show_hand: true,
         held_item_id: Some(TORCH_COAL),
-        world: Some(world),
-        ..Default::default()
+        source: Some(world),
+        ..frame.world
     };
-    renderer.render_frame_with_details(&frame, &hand, &hud)?;
+    renderer.render_frame(&frame, &hud)?;
     let torch_image = renderer.capture_offscreen_rgba()?.2;
     renderer.capture_screenshot_png(Path::new("/tmp/bta_parity_overworld.png"))?;
     let mut times = Vec::new();
     for _ in 0..30 {
-        times.push(
-            renderer
-                .render_frame_with_details(&frame, &hand, &hud)?
-                .frame_time_ms,
-        );
+        times.push(renderer.render_frame(&frame, &hud)?.frame_time_ms);
     }
     times.sort_by(f64::total_cmp);
     println!(
@@ -560,19 +560,13 @@ fn capture_parity(
         0.5 * (times[14] + times[15]),
         times[28]
     );
-    renderer.render_frame_with_details(
-        &frame,
-        &FrameDetails {
-            show_hand: false,
-            ..hand.clone()
-        },
-        &hud,
-    )?;
+    frame.world.show_hand = false;
+    renderer.render_frame(&frame, &hud)?;
     let no_hand = renderer.capture_offscreen_rgba()?.2;
     assert!(differing_pixels(&torch_image, &no_hand) > 100);
 
     // Choose three nearby grass columns along the actual generated birch shoreline.
-    let aim = view.camera_pos + view.forward.as_dvec3() * 23.;
+    let aim = view.camera.camera_pos + view.camera.forward.as_dvec3() * 23.;
     let surface = |x, z| {
         let y = world.height(x, z)?;
         (world.block(BlockPos { x, y: y - 1, z }) == GRASS).then_some(y)
@@ -600,43 +594,35 @@ fn capture_parity(
         );
         entities.spawn(EntityKind::Passive(kind), pos, DVec3::ZERO);
     }
-    frame.season.time = 6000;
-    frame.camera_pos = DVec3::new(f64::from(x) + 0.3, f64::from(y) + 2.1, f64::from(z) + 6.5);
-    frame.forward = Vec3::new(0., -0.20, -1.).normalize();
-    frame.entities = entities.render_states().cloned().collect();
-    for (i, e) in frame.entities.iter_mut().enumerate() {
+    frame.world.season.time = 6000;
+    frame.camera.camera_pos =
+        DVec3::new(f64::from(x) + 0.3, f64::from(y) + 2.1, f64::from(z) + 6.5);
+    frame.camera.forward = Vec3::new(0., -0.20, -1.).normalize();
+    frame.world.entities = entities
+        .render_states()
+        .cloned()
+        .map(|e| e.map_kind(bta_render::EntityAppearance::from))
+        .collect();
+    for (i, e) in frame.world.entities.iter_mut().enumerate() {
         e.body_yaw = [30., -12., -36.][i];
         e.head_yaw = e.body_yaw + 12.;
     }
-    let arm = FrameDetails {
-        world: Some(world),
-        ..Default::default()
-    };
+    frame.world.show_hand = true;
+    frame.world.held_item_id = None;
     let empty = UiDrawList::new();
-    renderer.render_frame_with_details(&frame, &arm, &empty)?;
+    renderer.render_frame(&frame, &empty)?;
     renderer.capture_screenshot_png(Path::new("/tmp/bta_parity_mobs_hand.png"))?;
     let with_arm = renderer.capture_offscreen_rgba()?.2;
-    renderer.render_frame_with_details(
-        &frame,
-        &FrameDetails {
-            show_hand: false,
-            ..arm
-        },
-        &empty,
-    )?;
+    frame.world.show_hand = false;
+    renderer.render_frame(&frame, &empty)?;
     let without_arm = renderer.capture_offscreen_rgba()?.2;
     assert!(differing_pixels(&with_arm, &without_arm) > 100);
     // Exercise each hostile's GPU model, lightmap lookup and walking pose
     // at the same position so terrain and camera cannot account for differences.
     use bta_world::entities::{EntityRenderState, HostileKind};
-    let position = frame.entities[1].position;
-    frame.entities.clear();
-    let mut details = FrameDetails {
-        show_hand: false,
-        world: Some(world),
-        ..Default::default()
-    };
-    renderer.render_frame_with_details(&frame, &details, &empty)?;
+    let position = frame.world.entities[1].position;
+    frame.world.entities.clear();
+    renderer.render_frame(&frame, &empty)?;
     let terrain = renderer.capture_offscreen_rgba()?.2;
     let state = |kind| EntityRenderState {
         id: 1,
@@ -655,18 +641,18 @@ fn capture_parity(
         HostileKind::Skeleton,
         HostileKind::Creeper,
     ] {
-        details.hostiles = vec![state(kind)];
-        renderer.render_frame_with_details(&frame, &details, &empty)?;
+        frame.world.entities = vec![state(bta_render::EntityAppearance::Hostile(kind))];
+        renderer.render_frame(&frame, &empty)?;
         let standing = renderer.capture_offscreen_rgba()?.2;
         assert!(differing_pixels(&terrain, &standing) > 300);
-        details.hostiles[0].limb_swing = 4.;
-        renderer.render_frame_with_details(&frame, &details, &empty)?;
+        frame.world.entities[0].limb_swing = 4.;
+        renderer.render_frame(&frame, &empty)?;
         assert!(differing_pixels(&standing, &renderer.capture_offscreen_rgba()?.2) > 50);
     }
-    details.hostiles.clear();
-    details.spiders.push(EntityRenderState {
+    frame.world.entities.clear();
+    frame.world.entities.push(EntityRenderState {
         id: 1,
-        kind: bta_render::Spider,
+        kind: bta_render::EntityAppearance::Spider,
         position,
         yaw: 0.,
         body_yaw: 0.,
@@ -676,12 +662,12 @@ fn capture_parity(
         limb_swing_amount: 0.,
         hurt_ticks: 0,
     });
-    renderer.render_frame_with_details(&frame, &details, &empty)?;
+    renderer.render_frame(&frame, &empty)?;
     assert!(differing_pixels(&terrain, &renderer.capture_offscreen_rgba()?.2) > 300);
-    details.spiders.clear();
-    details.show_hand = true;
-    details.held_item_id = Some(GRASS);
-    renderer.render_frame_with_details(&frame, &details, &empty)?;
+    frame.world.entities.clear();
+    frame.world.show_hand = true;
+    frame.world.held_item_id = Some(GRASS);
+    renderer.render_frame(&frame, &empty)?;
     assert!(differing_pixels(&terrain, &renderer.capture_offscreen_rgba()?.2) > 300);
     Ok(())
 }
@@ -752,7 +738,7 @@ fn headless_vulkan() -> Result<()> {
     let ui = UiDrawList::new();
     renderer.render_frame(&frame, &ui)?;
     let sky = renderer.capture_offscreen_rgba()?.2;
-    renderer.flush_all_meshes(&mut world, frame.camera_pos)?;
+    renderer.flush_all_meshes(&mut world, frame.camera.camera_pos)?;
     let stats = renderer.render_frame(&frame, &ui)?;
     assert_eq!(stats.active_mesh_jobs, 0);
     assert_eq!(stats.using_gpu_culling, renderer.gpu.supports_mdi);
@@ -805,29 +791,29 @@ fn headless_vulkan() -> Result<()> {
         ..Default::default()
     };
     renderer.update_config(cfg);
-    renderer.flush_all_meshes(&mut world, frame.camera_pos)?;
+    renderer.flush_all_meshes(&mut world, frame.camera.camera_pos)?;
     assert!(!renderer.render_frame(&frame, &ui)?.using_gpu_culling);
     assert!(differing_pixels(&rgba, &renderer.capture_offscreen_rgba()?.2) > 10000);
     renderer.update_config(RendererConfig::default());
-    renderer.flush_all_meshes(&mut world, frame.camera_pos)?;
+    renderer.flush_all_meshes(&mut world, frame.camera.camera_pos)?;
     renderer.render_frame(&frame, &ui)?;
     assert!(differing_pixels(&rgba, &renderer.capture_offscreen_rgba()?.2) < 100);
     // A queued snapshot may complete after a second edit. The final render must
     // agree with a fresh mesh of the same world. Also exercise eviction/re-entry.
     let edit = bta_world::BlockPos {
-        x: frame.camera_pos.x as i32,
-        y: frame.camera_pos.y as i32,
-        z: frame.camera_pos.z as i32 - 4,
+        x: frame.camera.camera_pos.x as i32,
+        y: frame.camera.camera_pos.y as i32,
+        z: frame.camera.camera_pos.z as i32 - 4,
     };
     assert!(world.set_block(edit, bta_world::ids::STONE, 0));
-    renderer.sync_world(&mut world, frame.camera_pos)?;
+    renderer.sync_world(&mut world, frame.camera.camera_pos)?;
     assert!(world.set_block(edit, bta_world::ids::GLASS, 0));
-    renderer.flush_all_meshes(&mut world, frame.camera_pos)?;
+    renderer.flush_all_meshes(&mut world, frame.camera.camera_pos)?;
     renderer.render_frame(&frame, &ui)?;
     let latest = renderer.capture_offscreen_rgba()?.2;
-    renderer.flush_all_meshes(&mut world, frame.camera_pos + DVec3::X * 2048.)?;
+    renderer.flush_all_meshes(&mut world, frame.camera.camera_pos + DVec3::X * 2048.)?;
     assert_eq!(renderer.render_frame(&frame, &ui)?.resident_sections, 0);
-    renderer.flush_all_meshes(&mut world, frame.camera_pos)?;
+    renderer.flush_all_meshes(&mut world, frame.camera.camera_pos)?;
     renderer.render_frame(&frame, &ui)?;
     let rebuilt = renderer.capture_offscreen_rgba()?.2;
     let differences = latest
@@ -874,26 +860,26 @@ fn headless_vulkan() -> Result<()> {
     renderer.clear_world()?;
     renderer.render_frame(&frame, &ui)?;
     let sky = renderer.capture_offscreen_rgba()?.2;
-    renderer.flush_all_meshes(&mut prism, frame.camera_pos)?;
+    renderer.flush_all_meshes(&mut prism, frame.camera.camera_pos)?;
     let stats = renderer.render_frame(&frame, &ui)?;
     println!(
         "Prism {}: {} drawn quads at {:?}",
         src.display(),
         stats.drawn_quads,
-        frame.camera_pos
+        frame.camera.camera_pos
     );
     check_pixels(&renderer, &sky, "bta_test_prism.png", false)?;
     // Use the save's dimension cloud height and biome sky at this camera.
     let mut sim = bta_world::Sim::with_registry(prism, Arc::new(assets.registry.clone()))?;
-    sim.player.position = frame.camera_pos - DVec3::Y * 1.62;
-    sim.seasons = frame.season;
+    sim.player.position = frame.camera.camera_pos - DVec3::Y * 1.62;
+    sim.seasons = frame.world.season;
     let mut prism_view = frame.clone();
-    prism_view.forward = Vec3::new(-0.2, 0.14, -1.).normalize();
-    let details = bta_render::FrameDetails {
+    prism_view.camera.forward = Vec3::new(-0.2, 0.14, -1.).normalize();
+    prism_view.world = bta_render::FrameWorld {
         show_hand: false,
-        ..bta_render::FrameDetails::from_sim(&sim, 12, 0.)
+        ..bta_render::FrameWorld::from_sim(&sim, 12, 0.)
     };
-    renderer.render_frame_with_details(&prism_view, &details, &ui)?;
+    renderer.render_frame(&prism_view, &ui)?;
     renderer.capture_screenshot_png(Path::new("/tmp/bta_parity_prism.png"))?;
     // Width requiring padded readback, and an instanced UI draw over terrain.
     renderer.resize(317, 191);
@@ -907,7 +893,7 @@ fn headless_vulkan() -> Result<()> {
         &p[(4 * 317 + 3) * 4..(4 * 317 + 3) * 4 + 4],
         &[230, 40, 75, 255]
     );
-    sim.player.position = frame.camera_pos + DVec3::X * 2048.;
+    sim.player.position = frame.camera.camera_pos + DVec3::X * 2048.;
     let unloaded = sim.unload_chunks_outside_radius(0)?;
     assert!(!unloaded.is_empty());
     renderer.evict_sections(&unloaded);

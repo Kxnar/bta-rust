@@ -6,8 +6,11 @@
 //! Matching is pre-filtered by each recipe's possible ingredient ids so a grid change
 //! costs a handful of exact checks instead of 594.
 
-use bta_core::registry::{ItemStackSpec, RecipeDef, RecipeIngredient, RegistryBundle};
-use bta_world::{ItemStack, inventory::block_item};
+use bta_core::registry::{RecipeDef, RecipeIngredient, RegistryBundle};
+use bta_world::{
+    ItemStack,
+    inventory::{block_item, resolve},
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
@@ -117,26 +120,6 @@ pub(crate) struct RecipeBook {
     producing: HashMap<u16, Vec<usize>>,
     using: HashMap<u16, Vec<usize>>,
     dye: Option<u16>,
-}
-
-/// Resolve a registry stack spec (items first, then blocks via their item form).
-pub(crate) fn resolve(reg: &RegistryBundle, s: &ItemStackSpec) -> Option<ItemStack> {
-    let id = reg
-        .items
-        .iter()
-        .find(|i| i.namespace_id == s.id)
-        .map(|i| i.id)
-        .or_else(|| {
-            reg.blocks
-                .iter()
-                .find(|b| b.namespace_id == s.id)
-                .map(|b| block_item(reg, b.id))
-        })?;
-    Some(ItemStack {
-        id,
-        count: s.amount,
-        meta: s.meta,
-    })
 }
 
 fn choice(reg: &RegistryBundle, ing: &RecipeIngredient) -> Choice {
@@ -494,7 +477,7 @@ pub(crate) fn blast_fuel_ticks(reg: &RegistryBundle, item: u16) -> u16 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bta_core::registry::ItemDef;
+    use bta_core::registry::{ItemDef, ItemStackSpec};
     use std::collections::BTreeMap;
 
     fn item(id: u16, ns: &str) -> ItemDef {

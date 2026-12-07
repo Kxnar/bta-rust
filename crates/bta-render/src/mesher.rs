@@ -269,6 +269,16 @@ fn tint_palette(
         (channels[0] / 9) | ((channels[1] / 9) << 8) | ((channels[2] / 9) << 16)
     })
 }
+struct FaceDesc {
+    lo: Vec3,
+    hi: Vec3,
+    dir: usize,
+    face: BakedFace,
+    rotation: Option<(Vec3, Quat, Vec3)>,
+    shaded: bool,
+    ambient: bool,
+    merge: bool,
+}
 struct BlockMesh<'a> {
     scratch: &'a mut Scratch,
     mesh: &'a mut SectionMesh,
@@ -332,18 +342,17 @@ impl BlockMesh<'_> {
             tint_rgba: tint | 0xff000000,
         }));
     }
-    #[allow(clippy::too_many_arguments)]
-    fn face(
-        &mut self,
-        lo: Vec3,
-        hi: Vec3,
-        dir: usize,
-        face: BakedFace,
-        rotation: Option<(Vec3, Quat, Vec3)>,
-        shaded: bool,
-        ambient: bool,
-        merge: bool,
-    ) {
+    fn face(&mut self, desc: FaceDesc) {
+        let FaceDesc {
+            lo,
+            hi,
+            dir,
+            face,
+            rotation,
+            shaded,
+            ambient,
+            merge,
+        } = desc;
         if face.cull_face.is_some_and(|d| self.hidden(d as usize)) {
             return;
         }
@@ -496,22 +505,22 @@ impl BlockMesh<'_> {
                 hi[axis] == 16.
             };
             let cull = edge || self.visual.archetype == Archetype::Fluid;
-            self.face(
-                lo.into(),
-                hi.into(),
+            self.face(FaceDesc {
+                lo: lo.into(),
+                hi: hi.into(),
                 dir,
-                BakedFace {
+                face: BakedFace {
                     layer: self.visual.side_layers[dir],
                     uv: default_uv(dir as u8, lo, hi),
                     cull_face: cull.then_some(dir as u8),
                     rotation: 0,
                     tint_index: 0,
                 },
-                rot,
-                true,
-                self.visual.archetype != Archetype::Fluid,
-                lo == [0.; 3] && hi == [16.; 3] && self.table.is_opaque(self.id),
-            );
+                rotation: rot,
+                shaded: true,
+                ambient: self.visual.archetype != Archetype::Fluid,
+                merge: lo == [0.; 3] && hi == [16.; 3] && self.table.is_opaque(self.id),
+            });
         }
     }
     fn cell_at(&self, dx: isize, dy: isize, dz: isize) -> Cell {
@@ -914,19 +923,19 @@ impl BlockMesh<'_> {
                     .or(torch_rot);
                 for (dir, face) in e.faces.iter().enumerate() {
                     if let Some(face) = face {
-                        self.face(
+                        self.face(FaceDesc {
                             lo,
                             hi,
                             dir,
-                            *face,
+                            face: *face,
                             rotation,
-                            e.shade,
-                            model.ambient_occlusion,
-                            model.elements.len() == 1
+                            shaded: e.shade,
+                            ambient: model.ambient_occlusion,
+                            merge: model.elements.len() == 1
                                 && lo == Vec3::ZERO
                                 && hi == Vec3::splat(16.)
                                 && self.table.is_opaque(self.id),
-                        );
+                        });
                     }
                 }
             }
@@ -1106,6 +1115,15 @@ impl MeshResult {
         self.cancelled.load(Ordering::Relaxed)
     }
 }
+pub(crate) struct MeshJob {
+    pub(crate) n: SectionNeighborhood,
+    pub(crate) assets: Arc<PreparedAssets>,
+    pub(crate) table: Arc<BlockTable>,
+    pub(crate) season: SeasonState,
+    pub(crate) options: MeshOptions,
+    pub(crate) smooth_lighting: bool,
+    pub(crate) cancelled: Arc<AtomicBool>,
+}
 pub(crate) struct MeshWorkerPool {
     pool: rayon::ThreadPool,
     tx: Sender<MeshResult>,
@@ -1126,17 +1144,16 @@ impl MeshWorkerPool {
             rx,
         })
     }
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn submit(
-        &self,
-        n: SectionNeighborhood,
-        assets: Arc<PreparedAssets>,
-        table: Arc<BlockTable>,
-        season: SeasonState,
-        options: MeshOptions,
-        smooth_lighting: bool,
-        cancelled: Arc<AtomicBool>,
-    ) {
+    pub(crate) fn submit(&self, job: MeshJob) {
+        let MeshJob {
+            n,
+            assets,
+            table,
+            season,
+            options,
+            smooth_lighting,
+            cancelled,
+        } = job;
         let tx = self.tx.clone();
         self.pool.spawn(move || {
             if cancelled.load(Ordering::Relaxed) {

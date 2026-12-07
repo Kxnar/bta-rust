@@ -1,27 +1,24 @@
-use crate::{
-    RenderFrameInput,
-    extra::{Dimension, RenderExtraState},
-};
+use crate::{Frame, effects::Dimension};
 use bta_world::{AtmosphereState, atmosphere, worldgen::WorldType};
 
 /// Fallback atmosphere when the caller has no simulation. `temperature` is the
 /// camera block's biome temperature (`WorldClient.getSkyColor`), 0.5 if unknown.
 pub(crate) fn atmosphere(
-    f: &RenderFrameInput,
+    f: &Frame<'_>,
     distance: f32,
     temperature: Option<f32>,
 ) -> AtmosphereState {
-    let angle = f.season.celestial_angle(f.partial_tick);
-    let sky = atmosphere::sky_color(angle, temperature.unwrap_or(0.5), f.season.season());
+    let angle = f.world.season.celestial_angle(f.world.partial_tick);
+    let sky = atmosphere::sky_color(angle, temperature.unwrap_or(0.5), f.world.season.season());
     AtmosphereState {
         celestial_angle: angle,
         sky_color: sky,
-        fog_color: atmosphere::fog_color(angle, sky, (distance / 16.) as u32, f.underwater),
+        fog_color: atmosphere::fog_color(angle, sky, (distance / 16.) as u32, f.camera.underwater),
         star_brightness: atmosphere::star_brightness(angle),
         sunrise_sunset_color: atmosphere::sunrise_sunset_color(angle),
         cloud_height: 108.,
         cloud_offset: [
-            (f.season.time.rem_euclid(102400) as f32 + f.partial_tick) * 0.03,
+            (f.world.season.time.rem_euclid(102400) as f32 + f.world.partial_tick) * 0.03,
             0.,
         ],
     }
@@ -47,21 +44,20 @@ pub(crate) struct SkyPlan {
 
 /// Apply BTA's per-world-type FX, weather and `FogManager` brightness to the
 /// simulation's clear-weather Overworld atmosphere.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn finalize(
     mut a: AtmosphereState,
-    world_type: Option<WorldType>,
-    extra: &RenderExtraState,
+    ctx: &crate::FrameCtx<'_>,
     nether_fog_rgb: Option<[f32; 3]>,
     camera_light: u8,
     sky_darkness: u8,
-    render_distance_chunks: u32,
-    underwater: bool,
-    caller_supplied: bool,
 ) -> (AtmosphereState, SkyPlan) {
     // RenderGlobal.renderCloudsFancy offsets the texture grid by 0.33 cells in Z.
     a.cloud_offset[1] += 0.33 * 12.;
-    let rd = render_distance_chunks.min(32);
+    let rd = ((ctx.view_distance / 16.).round() as u32).clamp(2, 32);
+    let extra = &ctx.frame.effects;
+    let world_type = ctx.frame.world.source.map(|w| w.generator.world_type);
+    let caller_supplied = ctx.frame.world.atmosphere.is_some();
+    let underwater = ctx.frame.camera.underwater || extra.screen.in_lava;
     let weight = 1. - f64::from(1. / (40 - rd) as f32).powf(0.25) as f32;
     let w = &extra.weather;
     let precipitation = w.precipitation.clamp(0., 1.);

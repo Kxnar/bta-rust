@@ -1,12 +1,11 @@
 use crate::{
-    FrameDetails, RenderFrameInput,
+    FrameCtx, FrameWorld,
     atlas_gpu::{AtlasGpu, misc},
-    extra::{ExtraEntity, RenderExtraState, TileEntityKind},
+    effects::{EntityAppearance, FrameEffects, TileEntityKind},
     mesh::{AXES, CORNERS, TRI},
 };
 use bta_assets::PreparedAssets;
 use bta_world::BlockPos;
-use bta_world::entities::EntityKind;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
 use std::f32::consts::PI;
@@ -153,7 +152,7 @@ fn ry(d: f32) -> Mat4 {
 fn rz(d: f32) -> Mat4 {
     Mat4::from_rotation_z(d.to_radians())
 }
-pub(crate) fn hand_pose(d: &FrameDetails<'_>, arm: bool) -> Mat4 {
+pub(crate) fn hand_pose(d: &FrameWorld<'_>, arm: bool) -> Mat4 {
     let s = d.swing_progress.clamp(0., 1.);
     let a = (s.sqrt() * PI).sin();
     let b = (s * PI).sin();
@@ -202,12 +201,7 @@ impl ItemMeshes {
         }
     }
 }
-#[allow(clippy::too_many_arguments)]
-fn item(
-    cache: &mut ItemMeshes,
-    out: &mut Vec<OverlayVertex>,
-    assets: &PreparedAssets,
-    atlas: &AtlasGpu,
+struct ItemDraw {
     id: Option<u16>,
     layer: u16,
     meta: u8,
@@ -216,7 +210,26 @@ fn item(
     hand: bool,
     tint: [u8; 4],
     normal_xform: Option<Mat4>,
+}
+
+fn item(
+    cache: &mut ItemMeshes,
+    out: &mut Vec<OverlayVertex>,
+    ctx: &FrameCtx<'_>,
+    atlas: &AtlasGpu,
+    draw: ItemDraw,
 ) {
+    let assets = ctx.assets;
+    let ItemDraw {
+        id,
+        layer,
+        meta,
+        base,
+        light,
+        hand,
+        tint,
+        normal_xform,
+    } = draw;
     if let Some(id) = id.filter(|id| assets.item_is_render_3d(*id)) {
         let block = assets
             .registry
@@ -287,27 +300,21 @@ pub(crate) struct OverlayRanges {
     pub(crate) mul: std::ops::Range<u32>,
 }
 
-/// World state the effect builders query (column heights and solid blocks).
-pub(crate) struct EffectWorld<'a> {
-    pub world: Option<&'a bta_world::World>,
-    pub height: &'a dyn Fn(i32, i32) -> Option<i32>,
-}
-
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn build(
     cache: &mut ItemMeshes,
     sample_light: &impl Fn(Vec3) -> u8,
-    frame: &RenderFrameInput,
-    d: &FrameDetails<'_>,
-    extra: &RenderExtraState,
-    env: &EffectWorld<'_>,
-    assets: &PreparedAssets,
+    ctx: &FrameCtx<'_>,
+    height: &impl Fn(i32, i32) -> Option<i32>,
     atlas: &AtlasGpu,
     out: &mut Vec<OverlayVertex>,
 ) -> OverlayRanges {
+    let frame = &ctx.frame.camera;
+    let d = &ctx.frame.world;
+    let extra = &ctx.frame.effects;
+    let assets = ctx.assets;
     out.clear();
     let show_outlines = d.show_hand && extra.photo_ortho.is_none();
-    if show_outlines && let Some(hit) = frame.selection {
+    if show_outlines && let Some(hit) = d.selection {
         let p = hit.pos;
         let origin = Vec3::new(p.x as f32, p.y as f32, p.z as f32);
         let bounds = d.selected_bounds.unwrap_or([0., 0., 0., 1., 1., 1.]);
@@ -318,8 +325,8 @@ pub(crate) fn build(
         push_wire_box(out, origin, [0., 0., 0., 1., 1., 1.], [220, 240, 255, 180]);
     }
     // Fishing rod lines from owner's eye/hand to bobber.
-    for e in &extra.entities {
-        if let ExtraEntity::FishingBobber { owner_eye } = e.kind {
+    for e in &d.entities {
+        if let EntityAppearance::FishingBobber { owner_eye } = e.kind {
             let start = owner_eye.as_vec3();
             let end = e.position.as_vec3();
             let steps = 16;
@@ -344,33 +351,35 @@ pub(crate) fn build(
         }
     }
     let lines = out.len() as u32;
-    for e in &frame.entities {
-        let p = e.position.as_vec3();
-        let lit = sample_light(p + Vec3::Y * 0.5);
-        if let EntityKind::Dropped(stack) = e.kind {
+    for e in &d.entities {
+        if let EntityAppearance::Dropped(stack) = e.kind {
+            let p = e.position.as_vec3();
+            let lit = sample_light(p + Vec3::Y * 0.5);
             let basis = Mat4::from_translation(p + Vec3::Y * 0.15)
                 * ry(e.yaw)
                 * Mat4::from_scale(Vec3::splat(0.3));
             item(
                 cache,
                 out,
-                assets,
+                ctx,
                 atlas,
-                Some(stack.id),
-                atlas.item_layers.get(&stack.id).copied().unwrap_or(0),
-                stack.meta as u8,
-                basis,
-                lit,
-                false,
-                [255; 4],
-                None,
+                ItemDraw {
+                    id: Some(stack.id),
+                    layer: atlas.item_layers.get(&stack.id).copied().unwrap_or(0),
+                    meta: stack.meta as u8,
+                    base: basis,
+                    light: lit,
+                    hand: false,
+                    tint: [255; 4],
+                    normal_xform: None,
+                },
             );
         }
     }
     // EntityRendererSnowball: the projectile's item icon, turned to face the camera.
     let eye = frame.camera_pos.as_vec3();
-    for e in &extra.entities {
-        let ExtraEntity::Projectile { item: id, scale } = e.kind else {
+    for e in &d.entities {
+        let EntityAppearance::Projectile { item: id, scale } = e.kind else {
             continue;
         };
         let p = e.position.as_vec3();
@@ -381,46 +390,35 @@ pub(crate) fn build(
         item(
             cache,
             out,
-            assets,
+            ctx,
             atlas,
-            Some(id),
-            atlas.item_layers.get(&id).copied().unwrap_or(0),
-            0,
-            basis,
-            sample_light(p),
-            false,
-            [255; 4],
-            None,
+            ItemDraw {
+                id: Some(id),
+                layer: atlas.item_layers.get(&id).copied().unwrap_or(0),
+                meta: 0,
+                base: basis,
+                light: sample_light(p),
+                hand: false,
+                tint: [255; 4],
+                normal_xform: None,
+            },
         );
     }
     let mut flashes = Vec::new();
-    block_entities(cache, out, &mut flashes, extra, frame, assets, sample_light);
-    extra_special_entities(out, extra, sample_light);
-    paintings(out, extra, atlas, sample_light);
+    block_entities(cache, out, &mut flashes, ctx, sample_light);
+    bobbers_and_cannonballs(out, ctx, sample_light);
+    paintings(out, ctx, atlas, sample_light);
     flags_tile_entities(out, extra, sample_light);
     sign_text(out, extra, assets, sample_light);
     let hand_start = out.len() as u32;
     if extra.photo_ortho.is_none() {
-        held_item(cache, sample_light, frame, d, assets, atlas, out);
+        held_item(cache, sample_light, ctx, atlas, out);
     }
     let hand_end = out.len() as u32;
     if extra.entity_shadows {
-        shadows(out, frame, d, extra, env, sample_light);
+        shadows(out, ctx, sample_light);
     }
-    crate::weather_gpu::precipitation(
-        out,
-        &extra.weather,
-        frame.camera_pos,
-        frame.season.time,
-        frame.partial_tick,
-        &|x, z| (env.height)(x, z),
-        sample_light,
-        &|x, z| {
-            env.world
-                .and_then(|w| w.temperature_at(x, z))
-                .is_some_and(|t| t < 0.15)
-        },
-    );
+    crate::weather_gpu::precipitation(out, ctx, height, sample_light);
     crate::particles_gpu::particles(
         out,
         &extra.particles,
@@ -434,10 +432,10 @@ pub(crate) fn build(
     for bolt in &extra.lightning {
         crate::weather_gpu::lightning(out, bolt);
     }
-    fireflies(out, extra, frame);
+    fireflies(out, ctx);
     let add_end = out.len() as u32;
     if let Some((pos, progress)) = extra.breaking.filter(|(_, p)| *p > 0.) {
-        let bounds = frame
+        let bounds = d
             .selection
             .filter(|hit| hit.pos == pos)
             .and(d.selected_bounds)
@@ -458,12 +456,13 @@ pub(crate) fn build(
 fn held_item(
     cache: &mut ItemMeshes,
     sample_light: &impl Fn(Vec3) -> u8,
-    frame: &RenderFrameInput,
-    d: &FrameDetails<'_>,
-    assets: &PreparedAssets,
+    ctx: &FrameCtx<'_>,
     atlas: &AtlasGpu,
     out: &mut Vec<OverlayVertex>,
 ) {
+    let d = &ctx.frame.world;
+    let frame = &ctx.frame.camera;
+    let assets = ctx.assets;
     if !d.show_hand {
         return;
     }
@@ -472,7 +471,7 @@ fn held_item(
     let layer = d
         .held_item_id
         .and_then(|id| atlas.item_layers.get(&id).copied())
-        .or(frame.held_layer);
+        .or(d.held_layer);
     let Some(layer) = layer else {
         return;
     };
@@ -497,12 +496,12 @@ fn held_item(
                     "overworld_summer",
                     "overworld_fall",
                     "overworld_winter",
-                ][frame.season.season() as usize],
+                ][d.season.season() as usize],
             )
         })
         .map_or([255; 4], |map| {
             let temp = d
-                .world
+                .source
                 .and_then(|w| w.temperature_at(eye.x.floor() as i32, eye.z.floor() as i32))
                 .unwrap_or(0.65);
             let color = map.sample(temp, 0.8);
@@ -516,16 +515,18 @@ fn held_item(
     item(
         cache,
         out,
-        assets,
+        ctx,
         atlas,
-        id,
-        layer,
-        d.held_item_meta,
-        hand_pose(d, false),
-        lit,
-        true,
-        tint,
-        normal_xform,
+        ItemDraw {
+            id,
+            layer,
+            meta: d.held_item_meta,
+            base: hand_pose(d, false),
+            light: lit,
+            hand: true,
+            tint,
+            normal_xform,
+        },
     );
 }
 
@@ -563,47 +564,33 @@ pub(crate) fn cracks(out: &mut Vec<OverlayVertex>, pos: BlockPos, progress: f32,
 }
 
 /// `EntityRenderer.renderShadow`: a `misc/shadow.png` blob on the ground below.
-fn shadows(
-    out: &mut Vec<OverlayVertex>,
-    frame: &RenderFrameInput,
-    d: &FrameDetails<'_>,
-    extra: &RenderExtraState,
-    env: &EffectWorld<'_>,
-    sample_light: &impl Fn(Vec3) -> u8,
-) {
-    let Some(world) = env.world else {
+fn shadows(out: &mut Vec<OverlayVertex>, ctx: &FrameCtx<'_>, sample_light: &impl Fn(Vec3) -> u8) {
+    let frame = ctx.frame;
+    let Some(world) = frame.world.source else {
         return;
     };
     let mut casters: Vec<(Vec3, f32)> = Vec::new();
-    for e in &frame.entities {
-        let r = match e.kind {
-            EntityKind::Dropped(_) => 0.15,
-            EntityKind::Passive(_) => 0.5,
-        };
-        casters.push((e.position.as_vec3(), r));
-    }
-    casters.extend(d.hostiles.iter().map(|e| (e.position.as_vec3(), 0.5)));
-    casters.extend(d.spiders.iter().map(|e| (e.position.as_vec3(), 1.)));
-    for e in &extra.entities {
+    for e in &frame.world.entities {
         let r = match &e.kind {
-            ExtraEntity::Slime { size, .. } => 0.25 * f32::from(*size),
-            ExtraEntity::Spider => 1.,
-            ExtraEntity::Squid { .. } | ExtraEntity::Ghast { .. } => 0.,
-            ExtraEntity::Boat | ExtraEntity::Minecart => 0.5,
-            ExtraEntity::Arrow { .. }
-            | ExtraEntity::Painting { .. }
-            | ExtraEntity::Projectile { .. } => 0.,
-            ExtraEntity::FireflyCluster { .. } => 0.,
+            EntityAppearance::Dropped(_) => 0.15,
+            EntityAppearance::Slime { size, .. } => 0.25 * f32::from(*size),
+            EntityAppearance::Spider => 1.,
+            EntityAppearance::Squid { .. } | EntityAppearance::Ghast { .. } => 0.,
+            EntityAppearance::Boat | EntityAppearance::Minecart => 0.5,
+            EntityAppearance::Arrow { .. }
+            | EntityAppearance::Painting { .. }
+            | EntityAppearance::Projectile { .. } => 0.,
+            EntityAppearance::FireflyCluster { .. } => 0.,
             _ => 0.5,
         };
         if r > 0. {
             casters.push((e.position.as_vec3(), r));
         }
     }
-    if let Some(p) = &extra.third_person_player {
+    if let Some(p) = &frame.effects.third_person_player {
         casters.push((p.position.as_vec3(), 0.5));
     }
-    let eye = frame.camera_pos.as_vec3();
+    let eye = frame.camera.camera_pos.as_vec3();
     for (pos, radius) in casters {
         // RenderManager skips shadows beyond 16 blocks of fancy graphics.
         if pos.distance_squared(eye) > 32. * 32. {
@@ -657,24 +644,20 @@ fn shadows(
 }
 
 /// Falling sand and primed TNT reuse the block item geometry.
-#[allow(clippy::too_many_arguments)]
 fn block_entities(
     cache: &mut ItemMeshes,
     out: &mut Vec<OverlayVertex>,
     flashes: &mut Vec<OverlayVertex>,
-    extra: &RenderExtraState,
-    frame: &RenderFrameInput,
-    assets: &PreparedAssets,
+    ctx: &FrameCtx<'_>,
     sample_light: &impl Fn(Vec3) -> u8,
 ) {
-    for e in &extra.entities {
-        let p = e.position.as_vec3();
-        let lit = sample_light(p + Vec3::Y * 0.5);
+    let assets = ctx.assets;
+    for e in &ctx.frame.world.entities {
         let (block, meta, scale, flash) = match &e.kind {
-            ExtraEntity::FallingBlock { block, meta } => (*block, *meta, 1., None),
-            ExtraEntity::PrimedTnt { fuse } => {
+            EntityAppearance::FallingBlock { block, meta } => (*block, *meta, 1., None),
+            EntityAppearance::PrimedTnt { fuse } => {
                 // EntityRendererTNT: swell during the last 10 ticks, flash every 5.
-                let t = fuse - frame.partial_tick + 1.;
+                let t = fuse - ctx.frame.world.partial_tick + 1.;
                 let mut s = 1.;
                 if t < 10. {
                     let f = (1. - t / 10.).clamp(0., 1.).powi(4);
@@ -686,6 +669,8 @@ fn block_entities(
             }
             _ => continue,
         };
+        let p = e.position.as_vec3();
+        let lit = sample_light(p + Vec3::Y * 0.5);
         let start = out.len();
         let basis =
             Mat4::from_translation(p + Vec3::Y * 0.5) * Mat4::from_scale(Vec3::splat(scale));
@@ -715,12 +700,12 @@ fn block_entities(
 /// `EntityRendererPainting`: art on the front, `art/backing.png` elsewhere.
 fn paintings(
     out: &mut Vec<OverlayVertex>,
-    extra: &RenderExtraState,
+    ctx: &FrameCtx<'_>,
     atlas: &AtlasGpu,
     sample_light: &impl Fn(Vec3) -> u8,
 ) {
-    for e in &extra.entities {
-        let ExtraEntity::Painting {
+    for e in &ctx.frame.world.entities {
+        let EntityAppearance::Painting {
             motive,
             width,
             height,
@@ -797,7 +782,7 @@ fn paintings(
 /// `TileEntityRendererSign`: black text centred on the board, 10 px line pitch.
 fn sign_text(
     out: &mut Vec<OverlayVertex>,
-    extra: &RenderExtraState,
+    extra: &FrameEffects,
     assets: &PreparedAssets,
     sample_light: &impl Fn(Vec3) -> u8,
 ) {
@@ -846,7 +831,8 @@ fn sign_text(
 }
 
 /// `MobRendererFireflyCluster`: additive glowing points around the cluster.
-fn fireflies(out: &mut Vec<OverlayVertex>, extra: &RenderExtraState, frame: &RenderFrameInput) {
+fn fireflies(out: &mut Vec<OverlayVertex>, ctx: &FrameCtx) {
+    let frame = &ctx.frame.camera;
     let forward = frame.forward.normalize_or_zero();
     let up_world = if forward.y.abs() > 0.999 {
         Vec3::Z
@@ -855,9 +841,9 @@ fn fireflies(out: &mut Vec<OverlayVertex>, extra: &RenderExtraState, frame: &Ren
     };
     let right = forward.cross(up_world).normalize_or_zero() * 0.06;
     let up = right.cross(forward).normalize_or_zero() * 0.06;
-    let t = frame.season.time as f32 + frame.partial_tick;
-    for e in &extra.entities {
-        let ExtraEntity::FireflyCluster { count, color } = &e.kind else {
+    let t = ctx.frame.world.season.time as f32 + ctx.frame.world.partial_tick;
+    for e in &ctx.frame.world.entities {
+        let EntityAppearance::FireflyCluster { count, color } = &e.kind else {
             continue;
         };
         let mut rng = bta_core::rng::JavaRandom::new(e.id as i64);
@@ -989,16 +975,16 @@ fn push_solid_box(out: &mut Vec<OverlayVertex>, center: Vec3, half: Vec3, color:
     }
 }
 
-fn extra_special_entities(
+fn bobbers_and_cannonballs(
     out: &mut Vec<OverlayVertex>,
-    extra: &RenderExtraState,
+    ctx: &FrameCtx<'_>,
     sample_light: &impl Fn(Vec3) -> u8,
 ) {
-    for e in &extra.entities {
+    for e in &ctx.frame.world.entities {
         let p = e.position.as_vec3();
-        let lit = sample_light(p);
         match e.kind {
-            ExtraEntity::FishingBobber { .. } => {
+            EntityAppearance::FishingBobber { .. } => {
+                let lit = sample_light(p);
                 // Classic red-top / white-bottom fishing bobber.
                 push_solid_box(
                     out,
@@ -1015,13 +1001,13 @@ fn extra_special_entities(
                     lit,
                 );
             }
-            ExtraEntity::Cannonball { bouncy } => {
+            EntityAppearance::Cannonball { bouncy } => {
                 let col = if bouncy {
                     [130, 55, 165, 255]
                 } else {
                     [48, 48, 52, 255]
                 };
-                push_solid_box(out, p, Vec3::splat(0.18), col, lit);
+                push_solid_box(out, p, Vec3::splat(0.18), col, sample_light(p));
             }
             _ => {}
         }
@@ -1030,7 +1016,7 @@ fn extra_special_entities(
 
 fn flags_tile_entities(
     out: &mut Vec<OverlayVertex>,
-    extra: &RenderExtraState,
+    extra: &FrameEffects,
     sample_light: &impl Fn(Vec3) -> u8,
 ) {
     for te in &extra.tile_entities {

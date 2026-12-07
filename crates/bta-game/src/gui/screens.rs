@@ -535,10 +535,10 @@ impl GuiState {
                             let (sx, sy) =
                                 (x0 + (cell % 3) as f32 * 18.0, y + (cell / 3) as f32 * 18.0);
                             let shown = choice.as_ref().and_then(|c| c.shown(tick));
-                            self.guide_slot(ui, ctx, sx, sy, shown, &mut hover, choice.as_ref());
+                            self.guide_slot(ui, ctx, [sx, sy], shown, &mut hover, choice.as_ref());
                         }
                         ui.sheet("guidebook", [234.0, 0.0, 22.0, 15.0], x0 + 60.0, y + 19.0);
-                        self.guide_slot(ui, ctx, x0 + 92.0, y + 18.0, e.output, &mut hover, None);
+                        self.guide_slot(ui, ctx, [x0 + 92.0, y + 18.0], e.output, &mut hover, None);
                         if !e.shaped {
                             ui.text_flat(x0 + 58.0, y + 40.0, "Shapeless", GRAY);
                         }
@@ -549,14 +549,13 @@ impl GuiState {
                         self.guide_slot(
                             ui,
                             ctx,
-                            x0,
-                            y,
+                            [x0, y],
                             input.and_then(|c| c.shown(tick)),
                             &mut hover,
                             input,
                         );
                         ui.sheet("guidebook", [234.0, 0.0, 22.0, 15.0], x0 + 22.0, y + 1.0);
-                        self.guide_slot(ui, ctx, x0 + 48.0, y, e.output, &mut hover, None);
+                        self.guide_slot(ui, ctx, [x0 + 48.0, y], e.output, &mut hover, None);
                         if let Some(o) = e.output {
                             let name =
                                 ui.ellipsize(&stack_name(ctx.assets, o.id, o.meta), PAGE_W - 92.0);
@@ -568,8 +567,7 @@ impl GuiState {
                         self.guide_slot(
                             ui,
                             ctx,
-                            x0,
-                            y0,
+                            [x0, y0],
                             input.and_then(|c| c.shown(tick)),
                             &mut hover,
                             input,
@@ -582,7 +580,7 @@ impl GuiState {
                         let total: f64 = e.weighted.iter().map(|w| w.weight).sum();
                         for (j, w) in e.weighted.iter().enumerate().take(9) {
                             let y = y0 + 24.0 + j as f32 * 19.0;
-                            self.guide_slot(ui, ctx, x0, y, Some(w.stack), &mut hover, None);
+                            self.guide_slot(ui, ctx, [x0, y], Some(w.stack), &mut hover, None);
                             let pct = if total > 0.0 {
                                 w.weight / total * 100.0
                             } else {
@@ -707,13 +705,11 @@ impl GuiState {
         true
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn guide_slot(
         &self,
         ui: &mut Ui<'_>,
         ctx: &GuiContext<'_>,
-        x: f32,
-        y: f32,
+        [x, y]: [f32; 2],
         item: Option<ItemStack>,
         hover: &mut Option<(ItemStack, Option<String>)>,
         choice: Option<&Choice>,

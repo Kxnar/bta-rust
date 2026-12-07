@@ -3,7 +3,7 @@
 //! individual `particle/*.png` sprites from the misc array.
 use crate::{
     atlas_gpu::misc,
-    extra::{Particle, ParticleKind},
+    effects::{Particle, ParticleKind},
     overlay::{OverlayVertex, flags, push_quad},
 };
 use bta_assets::PreparedAssets;

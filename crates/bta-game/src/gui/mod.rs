@@ -228,14 +228,12 @@ impl<'a> Ui<'a> {
     }
 
     pub(crate) fn sprite_uv(&mut self, sprite: UiSprite, r: [f32; 4], uv: [f32; 4], tint: Rgba) {
-        let [x, y, w, h] = self.px(r);
-        self.list.sprite_uv(sprite, x, y, w, h, uv, tint);
+        self.list.sprite_uv(sprite, self.px(r), uv, tint);
     }
 
     /// 9-slice sprite with source borders `cuts` (texels; 1 texel = 1 logical pixel).
     pub(crate) fn nine(&mut self, sprite: UiSprite, r: [f32; 4], cuts: [f32; 4], tint: Rgba) {
-        let [x, y, w, h] = self.px(r);
-        self.list.nine_slice(sprite, x, y, w, h, cuts, self.s, tint);
+        self.list.nine_slice(sprite, self.px(r), cuts, self.s, tint);
     }
 
     /// A [`sheets::PixelSprite`] with its top-left at logical `(x, y)`.
@@ -304,10 +302,7 @@ impl<'a> Ui<'a> {
         // background.png is 16x16; one tile spans 32 logical pixels.
         self.list.nine_slice(
             UiSprite::DirtBackground,
-            x,
-            y,
-            w,
-            h,
+            [x, y, w, h],
             [0.0; 4],
             2.0 * self.s,
             tint,
@@ -958,12 +953,16 @@ pub(crate) fn draw_item_icon(
             // Real model cuboids (slabs, stairs, fences, chests...); plain cubes
             // fall back to the three-face icon.
             let meta = stack.meta.clamp(0, 15) as u8;
+            let slot = bta_render::SlotRect {
+                x: x * s,
+                y: y * s,
+                size: size * s,
+            };
             if !ui
                 .list
-                .iso_block_model(assets, block, meta, tint, tint, x * s, y * s, size * s)
+                .iso_block_model(assets, block, meta, tint, tint, slot)
             {
-                ui.list
-                    .iso_block_icon(top, south, east, tint, tint, x * s, y * s, size * s);
+                ui.list.iso_block_icon(top, south, east, tint, tint, slot);
             }
             return;
         }

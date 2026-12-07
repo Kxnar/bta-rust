@@ -100,13 +100,15 @@ pub fn prepare(opts: &PrepareOptions) -> Result<PrepareOutcome> {
     let _ = std::fs::remove_dir_all(&staging);
     std::fs::create_dir_all(&staging)?;
     let result = build(
-        &root,
-        &staging,
-        &source,
-        &jar,
-        &jar_sha256,
-        &disc,
-        cfg.prism_root.as_deref(),
+        ColdBuildInput {
+            root: &root,
+            staging: &staging,
+            source: &source,
+            jar: &jar,
+            jar_sha256: &jar_sha256,
+            disc: &disc,
+            prism_root: cfg.prism_root.as_deref(),
+        },
         &mut phases,
     );
     let (manifest, sounds_linked) = match result {
@@ -146,17 +148,28 @@ pub(crate) fn validate_cache(dir: &Path, jar_sha256: &str) -> Option<PreparedMan
         .then_some(m)
 }
 
-#[allow(clippy::too_many_arguments)]
+struct ColdBuildInput<'a> {
+    root: &'a Path,
+    staging: &'a Path,
+    source: &'a JarSource,
+    jar: &'a Path,
+    jar_sha256: &'a str,
+    disc: &'a Discovery,
+    prism_root: Option<&'a Path>,
+}
 fn build(
-    root: &Path,
-    staging: &Path,
-    source: &JarSource,
-    jar: &Path,
-    jar_sha256: &str,
-    disc: &Discovery,
-    prism_root: Option<&Path>,
+    input: ColdBuildInput<'_>,
     phases: &mut Vec<(&'static str, Duration)>,
 ) -> Result<(PreparedManifest, usize)> {
+    let ColdBuildInput {
+        root,
+        staging,
+        source,
+        jar,
+        jar_sha256,
+        disc,
+        prism_root,
+    } = input;
     let tools = exporter::find_java()?;
     let extra_cp = source.exporter_classpath(jar, prism_root)?;
     let tc = Instant::now();

@@ -42,14 +42,6 @@ impl Default for ParticleSystem {
     }
 }
 
-fn block_at(p: DVec3) -> BlockPos {
-    BlockPos {
-        x: p.x.floor() as i32,
-        y: p.y.floor() as i32,
-        z: p.z.floor() as i32,
-    }
-}
-
 impl ParticleSystem {
     pub(crate) fn new(seed: i64) -> Self {
         Self {
@@ -352,7 +344,9 @@ impl ParticleSystem {
         use bta_world::sim::ParticleKind as K;
         let p = e.position;
         match e.kind {
-            K::BlockBreak { block, meta } => self.block_destroyed(block_at(p), block, meta),
+            K::BlockBreak { block, meta } => {
+                self.block_destroyed(BlockPos::from_coords(p.to_array()), block, meta)
+            }
             K::Flame => self.flame(p),
             K::Smoke => self.smoke(p, 1.0),
             K::Explosion => self.explosion(p),
@@ -378,10 +372,14 @@ impl ParticleSystem {
     /// Advance every particle one game tick.
     pub(crate) fn tick(&mut self, world: &World) {
         let solid = |p: DVec3| {
-            let id = world.block(block_at(p));
+            let id = world.block(BlockPos::from_coords(p.to_array()));
             id != 0 && world.blocks.is_collidable(id) && !world.blocks.is_liquid(id)
         };
-        let water = |p: DVec3| world.blocks.is_liquid(world.block(block_at(p)));
+        let water = |p: DVec3| {
+            world
+                .blocks
+                .is_liquid(world.block(BlockPos::from_coords(p.to_array())))
+        };
         self.live.retain_mut(|l| {
             l.prev = l.pos;
             l.age += 1;

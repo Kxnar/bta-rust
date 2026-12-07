@@ -11,7 +11,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use bta_assets::PreparedAssets;
-use bta_render::{BtaRenderer, FrameDetails, MeshOptions, RenderFrameInput, RendererConfig};
+use bta_render::{BtaRenderer, FrameCamera, FrameWorld, MeshOptions, RendererConfig};
 use bta_world::{BlockPos, Sim, World, WorldType, ids};
 use glam::{DVec3, Vec3};
 use serde::Serialize;
@@ -375,18 +375,18 @@ pub(crate) fn renderer_config(opts: &PlayOptions) -> RendererConfig {
 /// desaturation, and `bta-render` skips its own precipitation desaturation whenever
 /// the caller supplies the atmosphere (`caller_supplied` in `sky::finalize`), so the
 /// sky colour is passed through unchanged: rain/snow skies are desaturated exactly once.
-pub(crate) fn frame_details(
+fn frame_world(
     sim: &Sim,
     render_distance: u32,
     partial_tick: f32,
     show_hand: bool,
-) -> FrameDetails<'_> {
+) -> FrameWorld<'_> {
     let held = sim.displayed_item();
-    FrameDetails {
+    FrameWorld {
         held_item_id: held.map(|s| s.id),
         held_item_meta: held.map_or(0, |s| s.meta as u8),
         show_hand: show_hand && !sim.player.dead,
-        ..FrameDetails::from_sim(sim, render_distance, partial_tick)
+        ..FrameWorld::from_sim(sim, render_distance, partial_tick)
     }
 }
 
@@ -409,18 +409,10 @@ pub(crate) fn apply_camera(sim: &mut Sim, cam: Camera) {
     sim.player.pitch = cam.pitch.clamp(-90.0, 90.0);
 }
 
-fn block_at(p: DVec3) -> BlockPos {
-    BlockPos {
-        x: p.x.floor() as i32,
-        y: p.y.floor() as i32,
-        z: p.z.floor() as i32,
-    }
-}
-
 /// Whether the eye is inside water.
 pub(crate) fn eye_underwater(sim: &Sim, eye: DVec3) -> bool {
     matches!(
-        sim.world.block(block_at(eye)),
+        sim.world.block(BlockPos::from_coords(eye.to_array())),
         ids::FLUID_WATER_STILL | ids::FLUID_WATER_FLOWING
     )
 }
@@ -458,7 +450,7 @@ pub(crate) fn photo_view(sim: &Sim, p: &crate::gui::photo::PhotoState) -> View {
 /// (lightmap `k = b - 0.5`), `GAMMA` (post `pow(rgb, 1.5 - g)`) and the
 /// colorblind assist mode.
 pub(crate) fn apply_display_settings(
-    extra: &mut bta_render::RenderExtraState,
+    extra: &mut bta_render::FrameEffects,
     brightness: f32,
     gamma: f32,
     colorblind: u8,
@@ -475,28 +467,84 @@ pub(crate) fn apply_display_settings(
     };
 }
 
-/// Build the renderer input for `view`.
-pub(crate) fn frame_input(
+/// Effects and extended actor poses sampled together, also reused for live screenshots.
+#[derive(Clone, Default)]
+pub(crate) struct SampledEffects {
+    pub(crate) effects: bta_render::FrameEffects,
+    actors: Vec<bta_world::entities::EntityRenderState<bta_render::EntityAppearance>>,
+}
+
+impl SampledEffects {
+    pub(crate) fn sample(
+        fx: &crate::effects::ClientEffects,
+        sim: &Sim,
+        partial: f32,
+        options: crate::effects::FrameOptions,
+    ) -> Self {
+        Self {
+            effects: fx.render_state(sim, partial, options),
+            actors: crate::actors::render_states(sim, partial),
+        }
+    }
+
+    pub(crate) fn world_frame(
+        self,
+        view: SampledView,
+        sim: &Sim,
+        distance: u32,
+        show_hand: bool,
+    ) -> bta_render::Frame<'_> {
+        let mut world = frame_world(sim, distance, view.partial_tick, show_hand);
+        world.held_layer = view.held_layer;
+        world.selection = view.selection;
+        self.assemble(view.camera, world)
+    }
+
+    pub(crate) fn menu_frame(self) -> bta_render::Frame<'static> {
+        self.assemble(FrameCamera::default(), FrameWorld::default())
+    }
+
+    fn assemble(self, camera: FrameCamera, mut world: FrameWorld<'_>) -> bta_render::Frame<'_> {
+        // Draw core entities (including hostiles) before the extended actor models.
+        world.entities.extend(self.actors);
+        bta_render::Frame {
+            camera,
+            world,
+            effects: self.effects,
+        }
+    }
+}
+
+/// View values retained across a live screenshot's offscreen mesh flush.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct SampledView {
+    pub(crate) camera: FrameCamera,
+    pub(crate) partial_tick: f32,
+    pub(crate) held_layer: Option<u16>,
+    selection: Option<bta_world::physics::RaycastHit>,
+}
+
+/// Sample the camera and first-person item layer for this view.
+pub(crate) fn sample_view(
     sim: &Sim,
     view: View,
     fov_degrees: f32,
     partial_tick: f32,
     icon: impl Fn(u16) -> u16,
     show_hand: bool,
-) -> RenderFrameInput {
+) -> SampledView {
     let eye = view.eye;
-    RenderFrameInput {
-        camera_pos: eye,
-        forward: look_vector(view.yaw, view.pitch),
-        // 30..=130 from the options; the `KEY_ZOOM` curve spans 5..=160.
-        vertical_fov_radians: fov_degrees.clamp(1.0, 170.0).to_radians(),
-        near: 0.05,
-        season: sim.seasons,
+    SampledView {
+        camera: FrameCamera {
+            camera_pos: eye,
+            forward: look_vector(view.yaw, view.pitch),
+            // 30..=130 from the options; the `KEY_ZOOM` curve spans 5..=160.
+            vertical_fov_radians: fov_degrees.clamp(1.0, 170.0).to_radians(),
+            near: 0.05,
+            underwater: eye_underwater(sim, eye),
+        },
         partial_tick,
-        gamma: 0.0,
-        underwater: eye_underwater(sim, eye),
         selection: sim.target(),
-        entities: sim.entities.interpolated_states(partial_tick).collect(),
         held_layer: show_hand
             .then(|| sim.displayed_item().map(|s| icon(s.id)))
             .flatten(),
@@ -619,10 +667,10 @@ mod tests {
             entity: None,
         });
         let frame =
-            |show_hand| frame_input(&sim, View::of_player(&sim), 70., 0., |id| id, show_hand);
+            |show_hand| sample_view(&sim, View::of_player(&sim), 70., 0., |id| id, show_hand);
         assert_eq!(frame(true).held_layer, Some(ids::BASKET));
         assert_eq!(frame(false).held_layer, None);
-        let details = frame_details(&sim, 4, 0., true);
+        let details = frame_world(&sim, 4, 0., true);
         assert_eq!(details.held_item_id, Some(ids::BASKET));
     }
 

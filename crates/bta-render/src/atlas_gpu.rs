@@ -1,7 +1,7 @@
 use crate::gpu::{extent, texture};
 use anyhow::{Result, ensure};
 use bta_assets::{PreparedAssets, RgbaImage};
-use bta_world::{SeasonState, lighting::LightmapHelper};
+use bta_world::lighting::LightmapHelper;
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use wgpu::*;
@@ -577,17 +577,17 @@ impl AtlasGpu {
             last_light: None,
         })
     }
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn update(
         &mut self,
         q: &Queue,
-        season: SeasonState,
-        partial: f32,
+        frame: &crate::FrameWorld<'_>,
         gamma: f32,
         colorized: bool,
         sky_darkness: Option<u8>,
         min_light: f32,
     ) {
+        let season = frame.season;
+        let partial = frame.partial_tick;
         let k = gamma.clamp(-0.5, 1.0);
         let key = (
             season.ambient_brightness(partial),

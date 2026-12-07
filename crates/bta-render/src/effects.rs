@@ -1,9 +1,8 @@
-//! Optional per-frame inputs that extend [`crate::FrameDetails`] without changing it.
-//!
-//! Callers construct a [`RenderExtraState`] with `..Default::default()` and hand
-//! it to [`crate::BtaRenderer::set_extra_state`]. Everything defaults to "off",
-//! so a caller that never sets it renders exactly as before.
-use bta_world::{BlockPos, entities::EntityRenderState};
+//! Entity appearances, weather, screen and lighting effects for one rendered frame.
+use bta_world::{
+    BlockPos, ItemStack,
+    entities::{EntityKind, HostileKind, MobKind},
+};
 use glam::DVec3;
 
 /// World type tag that drives sky, fog and fluid tinting.
@@ -165,10 +164,12 @@ impl Default for PlayerModel {
     }
 }
 
-/// Mobs, vehicles and objects beyond the passive/hostile mobs `FrameDetails` carries
-/// (filled from `bta_world::Sim::extended_entities`).
+/// Appearance submitted with an interpolated entity pose.
 #[derive(Clone, Debug, PartialEq)]
-pub enum ExtraEntity {
+pub enum EntityAppearance {
+    Dropped(ItemStack),
+    Passive(MobKind),
+    Hostile(HostileKind),
     /// `size` is 1, 2 or 4; `squish` is `MobSlime.squishAmount`.
     Slime {
         size: u8,
@@ -247,6 +248,15 @@ pub enum ExtraEntity {
     Player(Box<PlayerModel>),
 }
 
+impl From<EntityKind> for EntityAppearance {
+    fn from(kind: EntityKind) -> Self {
+        match kind {
+            EntityKind::Dropped(stack) => Self::Dropped(stack),
+            EntityKind::Passive(mob) => Self::Passive(mob),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum TileEntityKind {
     /// `rotation` is the standing sign's 0..15 metadata or the wall facing 2..5.
@@ -308,9 +318,9 @@ pub struct TileEntityRender {
     pub kind: TileEntityKind,
 }
 
-/// Everything beyond [`crate::FrameDetails`]. Defaults render nothing extra.
+/// Environment, player and display effects sampled for a frame.
 #[derive(Clone, Debug)]
-pub struct RenderExtraState {
+pub struct FrameEffects {
     pub dimension: Dimension,
     /// Block being mined and `curBlockDamageMP` progress 0..=1.
     pub breaking: Option<(BlockPos, f32)>,
@@ -318,7 +328,6 @@ pub struct RenderExtraState {
     pub lightning: Vec<LightningBolt>,
     pub particles: Vec<Particle>,
     pub screen: ScreenEffects,
-    pub entities: Vec<EntityRenderState<ExtraEntity>>,
     pub tile_entities: Vec<TileEntityRender>,
     /// Draw the local player's body (F5 third-person view).
     pub third_person_player: Option<PlayerModel>,
@@ -334,8 +343,10 @@ pub struct RenderExtraState {
     pub sky_darkness: Option<u8>,
     /// Java `GameSettings.BRIGHTNESS` (`0.0` = Moody, `0.5` = Default, `1.0` = Bright).
     /// When `Some`, `LightmapHelper` uses `k = brightness - 0.5`; when `None`, falls back
-    /// to `RenderFrameInput::gamma` directly.
+    /// to `lightmap_gamma` directly.
     pub brightness_setting: Option<f32>,
+    /// Direct lightmap adjustment used when no brightness setting is supplied.
+    pub lightmap_gamma: f32,
     /// Java `GameSettings.GAMMA` (`0.0..=1.0`, default `0.5` -> exponent `1.0`).
     /// Post-pass computes `pow(rgb, 1.5 - display_gamma)`.
     pub display_gamma: f32,
@@ -351,7 +362,7 @@ pub struct RenderExtraState {
     pub rainbow_alpha: f32,
 }
 
-impl Default for RenderExtraState {
+impl Default for FrameEffects {
     fn default() -> Self {
         Self {
             dimension: Dimension::Overworld,
@@ -360,7 +371,6 @@ impl Default for RenderExtraState {
             lightning: Vec::new(),
             particles: Vec::new(),
             screen: ScreenEffects::default(),
-            entities: Vec::new(),
             tile_entities: Vec::new(),
             third_person_player: None,
             preview_player: None,
@@ -368,6 +378,7 @@ impl Default for RenderExtraState {
             entity_shadows: false,
             sky_darkness: None,
             brightness_setting: None,
+            lightmap_gamma: 0.,
             display_gamma: 0.5,
             colorblind: ColorblindMode::None,
             hand_fov_scale: 1.0,

@@ -21,7 +21,7 @@ use crate::{
 use anyhow::{Context, Result};
 use bta_assets::PreparedAssets;
 use bta_audio::{AudioEngine, BlockSoundKind, Category, MusicAction, MusicContext, MusicDirector};
-use bta_render::{BtaRenderer, FrameStats, RenderExtraState, RendererConfig, UiDrawList};
+use bta_render::{BtaRenderer, FrameStats, RendererConfig, UiDrawList};
 use bta_world::{
     BlockPos, Direction, InputCommand, InputFrame, PlacementMode, SimEvent, WorldType,
 };
@@ -124,7 +124,7 @@ struct LiveApp {
     music_acc: f64,
     /// Cheats flag chosen on Create World, applied to the next session.
     pending_cheats: Option<bool>,
-    last_extra: Option<RenderExtraState>,
+    last_extra: Option<app::SampledEffects>,
     start: Option<StartMode>,
     session: Option<Session>,
     pending_open: Option<(OpenRequest, bool)>,
@@ -266,6 +266,7 @@ impl LiveApp {
             self.info.gpu_culling
         );
         self.renderer = Some(r);
+        self.last_extra = None;
         self.backdrop = None;
         Ok(())
     }
@@ -1086,7 +1087,7 @@ impl LiveApp {
         }
     }
 
-    fn take_screenshot(&mut self, input: &bta_render::RenderFrameInput) -> Result<PathBuf> {
+    fn take_screenshot(&mut self, view: app::SampledView) -> Result<PathBuf> {
         let mut config = self.renderer_config();
         let (Some(r), Some(s)) = (&self.renderer, &mut self.session) else {
             anyhow::bail!("no world to capture");
@@ -1096,16 +1097,15 @@ impl LiveApp {
         config.height = h;
         let mut off = BtaRenderer::new_headless(self.assets.clone(), config)?;
         off.set_season(s.sim.seasons);
-        off.flush_all_meshes(&mut s.sim.world, input.camera_pos)?;
+        off.flush_all_meshes(&mut s.sim.world, view.camera.camera_pos)?;
         let extra = self.last_extra.clone().unwrap_or_default();
-        let details = app::frame_details(
+        let frame = extra.world_frame(
+            view,
             &s.sim,
             self.render_distance,
-            input.partial_tick,
-            input.held_layer.is_some() && self.gui.shows_hand(),
+            view.held_layer.is_some() && self.gui.shows_hand(),
         );
-        off.set_extra_state(extra);
-        off.render_frame_with_details(input, &details, &self.ui)?;
+        off.render_frame(&frame, &self.ui)?;
         let millis = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1191,7 +1191,7 @@ impl LiveApp {
         }
         let (w, h) = renderer.gpu.dimensions();
         let fov = self.launcher.config.fov;
-        let mut input = bta_render::RenderFrameInput::default();
+        let mut input = app::SampledView::default();
         let mut extra = None;
         let immersive = self.launcher.config.immersive_mode;
         let photo = self.gui.photo_active();
@@ -1250,7 +1250,7 @@ impl LiveApp {
             };
             renderer.sync_world(&mut s.sim.world, view.eye)?;
             show_hand &= !s.fx.camera.is_third_person();
-            input = app::frame_input(
+            input = app::sample_view(
                 &s.sim,
                 view,
                 fov,
@@ -1261,7 +1261,8 @@ impl LiveApp {
             if hud_visible {
                 s.fx.step_vignette(effects::player_brightness(&s.sim, alpha as f32));
             }
-            let mut e = s.fx.render_state(
+            let mut sample = app::SampledEffects::sample(
+                &s.fx,
                 &s.sim,
                 alpha as f32,
                 FrameOptions {
@@ -1270,9 +1271,10 @@ impl LiveApp {
                     tick_animations: true,
                 },
             );
+            let e = &mut sample.effects;
             e.tile_entities = tiles::render(&s.sim, alpha as f32, open_chest);
             let cfg = &self.launcher.config;
-            app::apply_display_settings(&mut e, cfg.brightness, cfg.gamma, cfg.colorblind);
+            app::apply_display_settings(e, cfg.brightness, cfg.gamma, cfg.colorblind);
             e.easy_bridge_outline = cfg
                 .easy_bridge_outline
                 .then(|| s.sim.easy_bridge_target().map(|(p, _)| p))
@@ -1283,7 +1285,7 @@ impl LiveApp {
                     e.third_person_player = e.preview_player.clone();
                 }
             }
-            extra = Some(e);
+            extra = Some(sample);
         }
         let debug = {
             let f = self.frames.summary();
@@ -1341,20 +1343,18 @@ impl LiveApp {
             }
             self.backdrop = Some(i);
         }
-        let details = match (&self.session, &extra) {
-            (Some(s), Some(_)) => {
-                app::frame_details(&s.sim, self.render_distance, alpha as f32, show_hand)
+        let sample = match extra {
+            Some(sample) => {
+                self.last_extra = Some(sample.clone());
+                sample
             }
-            _ => bta_render::FrameDetails {
-                show_hand: false,
-                ..Default::default()
-            },
+            None => self.last_extra.clone().unwrap_or_default(),
         };
-        if let Some(e) = extra {
-            self.last_extra = Some(e.clone());
-            renderer.set_extra_state(e);
-        }
-        match renderer.render_frame_with_details(&input, &details, &self.ui) {
+        let frame = match &self.session {
+            Some(s) => sample.world_frame(input, &s.sim, self.render_distance, show_hand),
+            None => sample.menu_frame(),
+        };
+        match renderer.render_frame(&frame, &self.ui) {
             Ok(stats) => {
                 self.frame_errors = 0;
                 // Frame-to-frame interval: what the player actually sees.
@@ -1374,7 +1374,7 @@ impl LiveApp {
             self.audio.play_event("random.click", 1.0, 1.0);
         }
         if std::mem::take(&mut self.screenshot) {
-            match self.take_screenshot(&input) {
+            match self.take_screenshot(input) {
                 Ok(p) if self.session.is_some() => {
                     let name = p
                         .file_name()

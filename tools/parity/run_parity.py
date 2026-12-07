@@ -13,6 +13,11 @@ import subprocess
 import sys
 import tempfile
 
+if __package__:
+    from .oracle_compile import compile_classes
+else:
+    from oracle_compile import compile_classes
+
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "tools/parity/java/BtaOracle.java"
 OUTPUT = ROOT / "target/oracle"
@@ -40,25 +45,9 @@ def verify_jar(jar):
 
 
 def compile_oracle(jar):
-    fingerprint = hashlib.sha256(SOURCE.read_bytes())
-    with jar.open("rb") as contents:
-        fingerprint.update(hashlib.file_digest(contents, "sha256").digest())
-    classes = OUTPUT / fingerprint.hexdigest()
-    if not classes.is_dir():
-        with tempfile.TemporaryDirectory(dir=OUTPUT, prefix="compile-") as temporary:
-            staged = Path(temporary) / "classes"
-            staged.mkdir()
-            subprocess.run(
-                ["javac", "--release", "17", "-cp", str(jar), "-d", str(staged), str(SOURCE)],
-                cwd=ROOT, check=True,
-            )
-            try:
-                staged.rename(classes)
-            except OSError:
-                # Another invocation can publish the same completed compilation.
-                if not classes.is_dir():
-                    raise
-    return classes
+    return compile_classes(
+        root=ROOT, output=OUTPUT, jar=jar, sources=[SOURCE], classpath=[jar],
+    )
 
 
 def fixtures(suite, region, coords):

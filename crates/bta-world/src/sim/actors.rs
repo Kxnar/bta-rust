@@ -276,8 +276,10 @@ impl Sim {
                         id: HANDCANNON_LOADED,
                         ..item
                     });
-                    self.sounds
-                        .push((entities::tile(self.player.position), "random.click"));
+                    self.sounds.push((
+                        BlockPos::from_coords(self.player.position.to_array()),
+                        "random.click",
+                    ));
                 }
                 return true;
             }

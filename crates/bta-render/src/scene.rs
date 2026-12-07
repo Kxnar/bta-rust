@@ -36,6 +36,10 @@ struct SectionLight {
     section: Option<Arc<bta_world::ChunkSection>>,
     height: Option<Arc<[i16; 256]>>,
 }
+pub(crate) struct SceneView {
+    pub(crate) camera: DVec3,
+    pub(crate) season: SeasonState,
+}
 pub(crate) struct Scene {
     light: FxHashMap<SectionPos, SectionLight>,
     pub(crate) quads: QuadArena,
@@ -284,15 +288,15 @@ impl Scene {
             }
             let cancelled = Arc::new(AtomicBool::new(false));
             self.jobs.insert(p, cancelled.clone());
-            self.mesh_pool.submit(
+            self.mesh_pool.submit(crate::mesher::MeshJob {
                 n,
-                assets.clone(),
-                self.table.as_ref().unwrap().clone(),
+                assets: assets.clone(),
+                table: self.table.as_ref().unwrap().clone(),
                 season,
-                c.mesh_options,
-                c.smooth_lighting,
+                options: c.mesh_options,
+                smooth_lighting: c.smooth_lighting,
                 cancelled,
-            );
+            });
         }
     }
     fn upload(&mut self, g: &GpuContext, p: SectionPos, mut mesh: SectionMesh) -> Result<()> {
@@ -358,17 +362,16 @@ impl Scene {
         self.ready.insert(r.pos);
         Ok(size)
     }
-    #[allow(clippy::too_many_arguments)]
     pub(crate) fn sync(
         &mut self,
         g: &GpuContext,
         assets: &Arc<PreparedAssets>,
         config: &RendererConfig,
         world: &mut World,
-        camera: DVec3,
-        season: SeasonState,
+        view: SceneView,
         flush: bool,
     ) -> Result<()> {
+        let SceneView { camera, season } = view;
         self.discover(world, camera, config.view_distance, season);
         let limit = config.upload_budget_bytes.max(1);
         let mut budget = limit;

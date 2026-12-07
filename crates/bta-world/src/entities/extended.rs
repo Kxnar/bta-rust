@@ -651,7 +651,7 @@ impl Entities {
                         _ => 0,
                     };
                     if e.original.get("hasRemovedBlock") != Some(&Tag::Byte(1)) {
-                        let q = super::vehicles::tile(p);
+                        let q = BlockPos::from_coords(p.to_array());
                         if world.block(q) == id {
                             world.set_block(q, crate::ids::AIR, 0);
                         }
@@ -663,7 +663,7 @@ impl Entities {
                     e.velocity *= 0.98;
                     e.grounded = m.grounded;
                     if m.grounded {
-                        let q = super::vehicles::tile(e.state.position);
+                        let q = BlockPos::from_coords(e.state.position.to_array());
                         if world.blocks.is_replaceable(world.block(q)) {
                             world.set_block(q, id, meta);
                         }
@@ -671,7 +671,7 @@ impl Entities {
                     }
                 }
                 FishingBobber => {
-                    let q = super::vehicles::tile(p);
+                    let q = BlockPos::from_coords(p.to_array());
                     if e.original.get("BtaRustOwner") == Some(&Tag::Long(0))
                         && (player.dead || player.position.distance_squared(p) > 1024.)
                     {
@@ -729,7 +729,7 @@ impl Entities {
                             crate::ids::FLUID_WATER_FLOWING | crate::ids::FLUID_WATER_STILL
                         )
                     };
-                    let tile = super::vehicles::tile(p + DVec3::Y * 0.25);
+                    let tile = BlockPos::from_coords((p + DVec3::Y * 0.25).to_array());
                     let in_water = is_water(tile);
                     let mut rot_vel = match e.original.get("BtaRustSquidRotVel") {
                         Some(Tag::Float(v)) => *v,
@@ -957,8 +957,8 @@ impl Entities {
 }
 impl Entity<WorldEntityKind> {
     fn approach(&mut self, world: &World, dest: DVec3, following: bool) {
-        let from = super::vehicles::tile(self.state.position);
-        let to = super::vehicles::tile(dest);
+        let from = BlockPos::from_coords(self.state.position.to_array());
+        let to = BlockPos::from_coords(dest.to_array());
         let distance = self.state.position.distance_squared(dest);
         if distance <= 16. * 16.
             && let Some(next) = crate::pathfinding::ground_path(world, from, to, 16).first()

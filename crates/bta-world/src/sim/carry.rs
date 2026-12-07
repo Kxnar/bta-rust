@@ -60,7 +60,7 @@ impl Sim {
         if self.player.held_object.is_none() {
             return;
         }
-        let center = entities::tile(self.player.eye());
+        let center = BlockPos::from_coords(self.player.eye().to_array());
         let mut last = center;
         for y in center.y - 1..=center.y + 1 {
             for x in center.x - 1..=center.x + 1 {

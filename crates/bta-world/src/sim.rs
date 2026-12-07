@@ -426,7 +426,7 @@ impl Sim {
             Direction::North
         };
         let feet = self.player.position;
-        let below = entities::tile(feet - DVec3::Y * 0.25);
+        let below = BlockPos::from_coords((feet - DVec3::Y * 0.25).to_array());
         let target = if self.world.block(below) == AIR {
             below
         } else {

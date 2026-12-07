@@ -453,8 +453,7 @@ impl GuiState {
                     draw_progress(
                         ui,
                         "furnace",
-                        gx,
-                        gy,
+                        [gx, gy],
                         burn,
                         f32::from(f.cook_ticks) / 200.0,
                         [56.0, 36.0],
@@ -532,8 +531,7 @@ impl GuiState {
                         MachineKind::BlastFurnace => draw_progress(
                             ui,
                             sheet,
-                            gx,
-                            gy,
+                            [gx, gy],
                             m.burn_fraction(),
                             m.cook_fraction(),
                             [56.0, 36.0],
@@ -913,12 +911,10 @@ impl GuiState {
 
 /// Furnace-style flame (`burn` 0..1) and arrow (`cook` 0..1) from the sheet's icons at
 /// x=176: flame 14x14 at y=0, arrow 24x17 at y=14.
-#[allow(clippy::too_many_arguments)]
 fn draw_progress(
     ui: &mut Ui<'_>,
     sheet: &str,
-    gx: f32,
-    gy: f32,
+    [gx, gy]: [f32; 2],
     burn: f32,
     cook: f32,
     flame: [f32; 2],

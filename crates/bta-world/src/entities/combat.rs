@@ -440,7 +440,7 @@ impl Entities {
                 EntityKind::Passive(MobKind::Sheep)
                     if e.original.get("Sheared") == Some(&Tag::Byte(1)) =>
                 {
-                    let tile = vehicles::tile(pos).offset(crate::Direction::Down);
+                    let tile = BlockPos::from_coords(pos.to_array()).offset(crate::Direction::Down);
                     let grazing = e
                         .original
                         .entry("GrowthTimer".into())

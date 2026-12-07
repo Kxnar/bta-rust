@@ -29,6 +29,15 @@ pub(crate) struct Pipelines {
     /// Translucent entity parts (slime jelly).
     pub(crate) entity_blend: RenderPipeline,
 }
+#[derive(Clone, Copy)]
+struct PipelineSpec<'a> {
+    blend: Option<BlendState>,
+    cull: Option<Face>,
+    depth: CompareFunction,
+    depth_write: bool,
+    writes: ColorWrites,
+    layout: Option<&'a PipelineLayout>,
+}
 impl Pipelines {
     pub(crate) fn new(d: &Device, format: TextureFormat) -> Self {
         use BindingType::*;
@@ -85,18 +94,54 @@ impl Pipelines {
             bind_group_layouts: &[Some(&layout)],
             immediate_size: 0,
         });
+        let scene = PipelineSpec {
+            layout: Some(&pl),
+            blend: None,
+            cull: None,
+            depth: CompareFunction::GreaterEqual,
+            depth_write: false,
+            writes: ColorWrites::ALL,
+        };
+        let opaque = PipelineSpec {
+            depth_write: true,
+            ..scene
+        };
+        let depth_only = PipelineSpec {
+            writes: ColorWrites::empty(),
+            ..opaque
+        };
+        let alpha = PipelineSpec {
+            blend: Some(BlendState::ALPHA_BLENDING),
+            ..scene
+        };
+        let screen = PipelineSpec {
+            depth: CompareFunction::Always,
+            ..scene
+        };
+        let blend = |src_factor, dst_factor| {
+            Some(BlendState {
+                color: BlendComponent {
+                    src_factor,
+                    dst_factor,
+                    operation: BlendOperation::Add,
+                },
+                alpha: BlendComponent::OVER,
+            })
+        };
+        let additive = PipelineSpec {
+            blend: blend(BlendFactor::SrcAlpha, BlendFactor::One),
+            ..scene
+        };
         let make = |module: &ShaderModule,
                     vs: &str,
                     fs: &str,
-                    blend: bool,
-                    test: bool,
-                    write: bool,
+                    spec: PipelineSpec,
                     topology: PrimitiveTopology,
                     buf: Option<VertexBufferLayout<'_>>| {
             let buffers = buf.map(Some).into_iter().collect::<Vec<_>>();
             d.create_render_pipeline(&RenderPipelineDescriptor {
                 label: Some(vs),
-                layout: if vs == "display_vs" { None } else { Some(&pl) },
+                layout: spec.layout,
                 vertex: VertexState {
                     module,
                     entry_point: Some(vs),
@@ -108,55 +153,20 @@ impl Pipelines {
                     entry_point: Some(fs),
                     targets: &[Some(ColorTargetState {
                         format,
-                        blend: match fs {
-                            "invert_fs" => Some(BlendState {
-                                color: BlendComponent {
-                                    src_factor: BlendFactor::OneMinusDst,
-                                    dst_factor: BlendFactor::OneMinusSrc,
-                                    operation: BlendOperation::Add,
-                                },
-                                alpha: BlendComponent::OVER,
-                            }),
-                            "overlay_mul_fs" => Some(BlendState {
-                                color: BlendComponent {
-                                    src_factor: BlendFactor::Dst,
-                                    dst_factor: BlendFactor::Src,
-                                    operation: BlendOperation::Add,
-                                },
-                                alpha: BlendComponent::OVER,
-                            }),
-                            "celestial_fs" | "overlay_add_fs" => Some(BlendState {
-                                color: BlendComponent {
-                                    src_factor: BlendFactor::SrcAlpha,
-                                    dst_factor: BlendFactor::One,
-                                    operation: BlendOperation::Add,
-                                },
-                                alpha: BlendComponent::OVER,
-                            }),
-                            _ => blend.then_some(BlendState::ALPHA_BLENDING),
-                        },
-                        write_mask: if fs.ends_with("_depth") {
-                            ColorWrites::empty()
-                        } else {
-                            ColorWrites::ALL
-                        },
+                        blend: spec.blend,
+                        write_mask: spec.writes,
                     })],
                     compilation_options: Default::default(),
                 }),
                 primitive: PrimitiveState {
                     topology,
-                    cull_mode: ((vs == "packed" && fs == "solid") || vs == "celestial_vs")
-                        .then_some(Face::Back),
+                    cull_mode: spec.cull,
                     ..Default::default()
                 },
                 depth_stencil: Some(DepthStencilState {
                     format: TextureFormat::Depth32Float,
-                    depth_write_enabled: Some(write),
-                    depth_compare: Some(if test {
-                        CompareFunction::GreaterEqual
-                    } else {
-                        CompareFunction::Always
-                    }),
+                    depth_write_enabled: Some(spec.depth_write),
+                    depth_compare: Some(spec.depth),
                     stencil: Default::default(),
                     bias: Default::default(),
                 }),
@@ -211,39 +221,23 @@ impl Pipelines {
                 &crate::shader!(d, "display"),
                 "display_vs",
                 "display_fs",
-                false,
-                false,
-                false,
+                PipelineSpec {
+                    layout: None,
+                    ..screen
+                },
                 tri,
                 None,
             ),
-            sky: make(
-                &sky_module,
-                "sky_vs",
-                "sky_fs",
-                false,
-                true,
-                false,
-                tri,
-                None,
-            ),
-            sunrise: make(
-                &sky_module,
-                "sunrise_vs",
-                "sunrise_fs",
-                true,
-                true,
-                false,
-                tri,
-                None,
-            ),
+            sky: make(&sky_module, "sky_vs", "sky_fs", scene, tri, None),
+            sunrise: make(&sky_module, "sunrise_vs", "sunrise_fs", alpha, tri, None),
             celestial: make(
                 &sky_module,
                 "celestial_vs",
                 "celestial_fs",
-                true,
-                true,
-                false,
+                PipelineSpec {
+                    cull: Some(Face::Back),
+                    ..additive
+                },
                 tri,
                 None,
             ),
@@ -251,9 +245,7 @@ impl Pipelines {
                 &sky_module,
                 "star_vs",
                 "celestial_fs",
-                true,
-                true,
-                false,
+                additive,
                 tri,
                 vertices(
                     24,
@@ -265,9 +257,7 @@ impl Pipelines {
                 &clouds,
                 "cloud_vs",
                 "cloud_depth",
-                false,
-                true,
-                true,
+                depth_only,
                 tri,
                 vertices(
                     12,
@@ -279,9 +269,7 @@ impl Pipelines {
                 &clouds,
                 "cloud_vs",
                 "cloud_fs",
-                true,
-                true,
-                false,
+                alpha,
                 tri,
                 vertices(
                     12,
@@ -289,14 +277,22 @@ impl Pipelines {
                     &wgpu::vertex_attr_array![0=>Sint32x3],
                 ),
             ),
-            solid: make(&terrain, "packed", "solid", false, true, true, tri, None),
+            solid: make(
+                &terrain,
+                "packed",
+                "solid",
+                PipelineSpec {
+                    cull: Some(Face::Back),
+                    ..opaque
+                },
+                tri,
+                None,
+            ),
             water_depth: make(
                 &terrain,
                 "packed",
                 "transparent_depth",
-                false,
-                true,
-                true,
+                depth_only,
                 tri,
                 None,
             ),
@@ -304,49 +300,28 @@ impl Pipelines {
                 &terrain,
                 "custom",
                 "transparent_depth",
-                false,
-                true,
-                true,
+                depth_only,
                 tri,
                 custom_layout.clone(),
             ),
-            water: make(
-                &terrain,
-                "packed",
-                "transparent",
-                true,
-                true,
-                false,
-                tri,
-                None,
-            ),
+            water: make(&terrain, "packed", "transparent", alpha, tri, None),
             custom: make(
                 &terrain,
                 "custom",
                 "solid",
-                false,
-                true,
-                true,
+                opaque,
                 tri,
                 custom_layout.clone(),
             ),
-            custom_water: make(
-                &terrain,
-                "custom",
-                "transparent",
-                true,
-                true,
-                false,
-                tri,
-                custom_layout,
-            ),
+            custom_water: make(&terrain, "custom", "transparent", alpha, tri, custom_layout),
             ui: make(
                 &ui_module,
                 "ui_vs",
                 "ui_fs",
-                true,
-                false,
-                false,
+                PipelineSpec {
+                    depth: CompareFunction::Always,
+                    ..alpha
+                },
                 tri,
                 ui_layout.clone(),
             ),
@@ -354,9 +329,10 @@ impl Pipelines {
                 &ui_module,
                 "ui_vs",
                 "invert_fs",
-                true,
-                false,
-                false,
+                PipelineSpec {
+                    blend: blend(BlendFactor::OneMinusDst, BlendFactor::OneMinusSrc),
+                    ..screen
+                },
                 tri,
                 ui_layout,
             ),
@@ -364,9 +340,7 @@ impl Pipelines {
                 &overlay,
                 "overlay_vs",
                 "overlay_fs",
-                true,
-                true,
-                false,
+                alpha,
                 PrimitiveTopology::LineList,
                 overlay_layout.clone(),
             ),
@@ -374,9 +348,7 @@ impl Pipelines {
                 &overlay,
                 "entity_vs",
                 "overlay_fs",
-                false,
-                true,
-                true,
+                opaque,
                 tri,
                 model_layout.clone(),
             ),
@@ -384,9 +356,7 @@ impl Pipelines {
                 &overlay,
                 "entity_vs",
                 "overlay_blend_fs",
-                true,
-                true,
-                false,
+                alpha,
                 tri,
                 model_layout,
             ),
@@ -394,19 +364,15 @@ impl Pipelines {
                 &overlay,
                 "overlay_vs",
                 "overlay_blend_fs",
-                true,
-                true,
-                false,
+                alpha,
                 tri,
                 overlay_layout.clone(),
             ),
             overlay_add: make(
                 &overlay,
                 "overlay_vs",
-                "overlay_add_fs",
-                true,
-                true,
-                false,
+                "overlay_blend_fs",
+                additive,
                 tri,
                 overlay_layout.clone(),
             ),
@@ -414,9 +380,10 @@ impl Pipelines {
                 &overlay,
                 "overlay_vs",
                 "overlay_mul_fs",
-                true,
-                true,
-                false,
+                PipelineSpec {
+                    blend: blend(BlendFactor::Dst, BlendFactor::Src),
+                    ..scene
+                },
                 tri,
                 overlay_layout.clone(),
             ),
@@ -424,9 +391,7 @@ impl Pipelines {
                 &overlay,
                 "overlay_vs",
                 "overlay_fs",
-                false,
-                true,
-                true,
+                opaque,
                 tri,
                 overlay_layout,
             ),

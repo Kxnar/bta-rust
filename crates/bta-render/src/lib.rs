@@ -3,8 +3,8 @@ pub(crate) mod arena;
 mod atlas_gpu;
 pub(crate) mod cull;
 mod dynamic_tex;
+pub(crate) mod effects;
 mod entities_gpu;
-pub(crate) mod extra;
 mod fallback_font;
 pub(crate) mod gpu;
 pub(crate) mod mesh;
@@ -17,16 +17,16 @@ mod scene;
 mod sky;
 pub(crate) mod ui;
 mod weather_gpu;
-pub use entities_gpu::Spider;
-pub use extra::{
-    ArmorMaterial, ColorblindMode, Dimension, ExtraEntity, LightningBolt, OrthoCamera, Particle,
-    ParticleKind, PlayerModel, RenderExtraState, ScreenEffects, TileEntityKind, TileEntityRender,
-    WeatherState,
+pub use effects::{
+    ArmorMaterial, ColorblindMode, Dimension, EntityAppearance, FrameEffects, LightningBolt,
+    OrthoCamera, Particle, ParticleKind, PlayerModel, ScreenEffects, TileEntityKind,
+    TileEntityRender, WeatherState,
 };
 pub(crate) use mesh::CustomVertex;
 pub use mesher::MeshOptions;
-pub use renderer::{BtaRenderer, FrameDetails, FrameStats, RenderFrameInput, RendererConfig};
-pub use ui::{UiDrawList, UiSprite, UiTexture};
+pub(crate) use renderer::FrameCtx;
+pub use renderer::{BtaRenderer, Frame, FrameCamera, FrameStats, FrameWorld, RendererConfig};
+pub use ui::{SlotRect, UiDrawList, UiSprite, UiTexture};
 
 macro_rules! shader {
     ($device:expr,$name:literal) => {

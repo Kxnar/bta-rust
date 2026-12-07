@@ -13,13 +13,6 @@ const TRACKS: [[(i8, i8, i8); 2]; 10] = [
     [(0, 0, -1), (-1, 0, 0)],
     [(0, 0, -1), (1, 0, 0)],
 ];
-pub(crate) fn tile(p: DVec3) -> BlockPos {
-    BlockPos {
-        x: p.x.floor() as i32,
-        y: p.y.floor() as i32,
-        z: p.z.floor() as i32,
-    }
-}
 impl Entity<WorldEntityKind> {
     fn boat(&mut self, w: &World, input: Option<&InputFrame>) {
         let bounds = self.ext_bounds();
@@ -71,7 +64,7 @@ impl Entity<WorldEntityKind> {
         self.velocity = moved.delta * DVec3::new(0.99, 0.95, 0.99);
     }
     fn cart(&mut self, w: &World, rider: Option<DVec3>) {
-        let mut p = tile(self.state.position);
+        let mut p = BlockPos::from_coords(self.state.position.to_array());
         let below = p.offset(Direction::Down);
         if matches!(w.block(below), 540..=542) {
             p = below

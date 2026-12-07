@@ -17,6 +17,12 @@ pub struct SectionPos {
 }
 
 impl BlockPos {
+    /// Block containing a position in continuous world coordinates.
+    pub fn from_coords(pos: [f64; 3]) -> Self {
+        let [x, y, z] = pos.map(|v| v.floor() as i32);
+        Self { x, y, z }
+    }
+
     pub fn chunk(self) -> ChunkPos {
         ChunkPos {
             x: self.x >> 4,
@@ -166,5 +172,30 @@ impl Aabb {
         let moved = moved.offset(x, 0., 0.);
         let z = obstacles.iter().fold(z, |d, o| o.clip_z_collide(&moved, d));
         (x, y, z)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::BlockPos;
+
+    #[test]
+    fn continuous_coordinates_floor_and_saturate() {
+        assert_eq!(
+            BlockPos::from_coords([-0.01, -16.0, 15.99]),
+            BlockPos {
+                x: -1,
+                y: -16,
+                z: 15
+            }
+        );
+        assert_eq!(
+            BlockPos::from_coords([f64::NEG_INFINITY, f64::INFINITY, f64::NAN]),
+            BlockPos {
+                x: i32::MIN,
+                y: i32::MAX,
+                z: 0
+            }
+        );
     }
 }

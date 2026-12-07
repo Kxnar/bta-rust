@@ -1,15 +1,7 @@
-//! `bta_world::Sim::extended_entities` → `RenderExtraState::entities`.
-//!
-//! `FrameDetails` already carries the passive mobs (pig, sheep, cow, chicken), the
-//! classic hostiles (zombie, skeleton, creeper) and dropped items. Everything else the
-//! authoritative simulation spawns -- the BTA mob roster (slimes, spiders, squid,
-//! ghasts, zombie pigmen, armored zombies, scorpions, snowmen, deer, wolves, firefly
-//! clusters), vehicles (boats, minecarts), projectiles (arrows, fireballs, snowballs,
-//! eggs, pebbles, cannonballs), primed TNT, falling blocks and paintings -- is mapped
-//! here to a `bta_render::ExtraEntity` with its native NBT-driven appearance.
+//! NBT-driven appearances for extended world entities and the mounted camera offset.
 
 use bta_core::nbt::{Compound, NbtTag as Tag};
-use bta_render::ExtraEntity;
+use bta_render::EntityAppearance;
 use bta_world::{
     Sim,
     entities::{EntityRenderState, MobSpecies, WorldEntity, WorldEntityKind},
@@ -78,9 +70,9 @@ fn wolf_tail(d: &Compound, health: i32) -> f32 {
     }
 }
 
-/// The renderer appearance of one simulated entity, or `None` when `FrameDetails`
+/// The renderer appearance of one simulated entity, or `None` when `FrameWorld`
 /// already draws it (or BTA draws nothing for it).
-pub(crate) fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option<ExtraEntity> {
+pub(crate) fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option<EntityAppearance> {
     let d = &e.data;
     let id = e.pose.id as f32;
     Some(match e.pose.kind {
@@ -100,29 +92,29 @@ pub(crate) fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option
                 } else {
                     0.0
                 };
-                ExtraEntity::Slime { size, squish }
+                EntityAppearance::Slime { size, squish }
             }
-            MobSpecies::Spider => ExtraEntity::Spider,
-            MobSpecies::Squid => ExtraEntity::Squid {
+            MobSpecies::Spider => EntityAppearance::Spider,
+            MobSpecies::Squid => EntityAppearance::Squid {
                 tentacle_angle: e.pose.limb_swing_amount,
                 body_pitch: e.pose.head_pitch,
             },
-            MobSpecies::Ghast => ExtraEntity::Ghast {
+            MobSpecies::Ghast => EntityAppearance::Ghast {
                 attacking: int(d, "AttackCounter").is_some_and(|c| c > 10),
                 age_ticks: time + id * 7.0,
             },
-            MobSpecies::ZombiePigman => ExtraEntity::ZombiePigman,
-            MobSpecies::ArmoredZombie | MobSpecies::Giant => ExtraEntity::ArmoredZombie,
-            MobSpecies::Scorpion => ExtraEntity::Scorpion,
-            MobSpecies::Snowman => ExtraEntity::Snowman,
-            MobSpecies::Deer => ExtraEntity::Deer,
-            MobSpecies::Wolf => ExtraEntity::Wolf {
+            MobSpecies::ZombiePigman => EntityAppearance::ZombiePigman,
+            MobSpecies::ArmoredZombie | MobSpecies::Giant => EntityAppearance::ArmoredZombie,
+            MobSpecies::Scorpion => EntityAppearance::Scorpion,
+            MobSpecies::Snowman => EntityAppearance::Snowman,
+            MobSpecies::Deer => EntityAppearance::Deer,
+            MobSpecies::Wolf => EntityAppearance::Wolf {
                 tamed: flag(d, "BtaRustTamed") || d.get("Owner").is_some(),
                 angry: flag(d, "Angry"),
                 sitting: flag(d, "Sitting"),
                 tail_angle: wolf_tail(d, e.health.unwrap_or(8)),
             },
-            MobSpecies::FireflyCluster => ExtraEntity::FireflyCluster {
+            MobSpecies::FireflyCluster => EntityAppearance::FireflyCluster {
                 count: int(d, "ClusterSize").map_or(5, |n| n.clamp(1, 16)) as u8,
                 color: match int(d, "Color").unwrap_or(0) {
                     1 => [0.3, 0.7, 1.0],
@@ -134,7 +126,7 @@ pub(crate) fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option
             MobSpecies::Butterfly => {
                 let variant = int(d, "SkinVariant").unwrap_or(0);
                 let mut rng = bta_core::rng::JavaRandom::new(i64::from(variant) << 16);
-                ExtraEntity::Butterfly {
+                EntityAppearance::Butterfly {
                     color: u8::try_from(int(d, "Color").unwrap_or(0))
                         .ok()
                         .filter(|&v| v < 4)
@@ -146,25 +138,25 @@ pub(crate) fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option
             }
         },
         WorldEntityKind::Dropped(_) => return None,
-        WorldEntityKind::FishingBobber => ExtraEntity::FishingBobber { owner_eye },
-        WorldEntityKind::PrimedTnt => ExtraEntity::PrimedTnt {
+        WorldEntityKind::FishingBobber => EntityAppearance::FishingBobber { owner_eye },
+        WorldEntityKind::PrimedTnt => EntityAppearance::PrimedTnt {
             fuse: f32::from(e.fuse.unwrap_or(80).max(0)),
         },
-        WorldEntityKind::Boat => ExtraEntity::Boat,
-        WorldEntityKind::Minecart => ExtraEntity::Minecart,
+        WorldEntityKind::Boat => EntityAppearance::Boat,
+        WorldEntityKind::Minecart => EntityAppearance::Minecart,
         WorldEntityKind::Painting => {
             let key = motive_key(match d.get("Motive") {
                 Some(Tag::String(m)) => m,
                 _ => "Kebab",
             });
             let (width, height) = painting_size(&key);
-            ExtraEntity::Painting {
+            EntityAppearance::Painting {
                 motive: key,
                 width,
                 height,
             }
         }
-        WorldEntityKind::FallingBlock => ExtraEntity::FallingBlock {
+        WorldEntityKind::FallingBlock => EntityAppearance::FallingBlock {
             block: int(d, "Tile").map_or(12, |t| (t as u16) & 0x3fff),
             meta: int(d, "TileData").map_or(0, |m| m as u8),
         },
@@ -174,7 +166,7 @@ pub(crate) fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option
         | WorldEntityKind::PurpleArrow => {
             let v = e.velocity;
             let horiz = (v.x * v.x + v.z * v.z).sqrt();
-            ExtraEntity::Arrow {
+            EntityAppearance::Arrow {
                 pitch: if v.length_squared() > 1e-6 {
                     v.y.atan2(horiz).to_degrees() as f32
                 } else {
@@ -183,48 +175,36 @@ pub(crate) fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option
                 shake: int(d, "shake").unwrap_or(0) as f32,
             }
         }
-        WorldEntityKind::Fireball => ExtraEntity::Projectile {
+        WorldEntityKind::Fireball => EntityAppearance::Projectile {
             item: FIREBALL,
             scale: 2.0,
         },
-        WorldEntityKind::Snowball => ExtraEntity::Projectile {
+        WorldEntityKind::Snowball => EntityAppearance::Projectile {
             item: SNOWBALL,
             scale: 1.0,
         },
-        WorldEntityKind::Egg => ExtraEntity::Projectile {
+        WorldEntityKind::Egg => EntityAppearance::Projectile {
             item: EGG,
             scale: 1.0,
         },
-        WorldEntityKind::Pebble => ExtraEntity::Projectile {
+        WorldEntityKind::Pebble => EntityAppearance::Projectile {
             item: PEBBLE,
             scale: 1.0,
         },
-        WorldEntityKind::Cannonball => ExtraEntity::Cannonball {
+        WorldEntityKind::Cannonball => EntityAppearance::Cannonball {
             bouncy: d.get("BtaRustBounceFuse").is_some(),
         },
     })
 }
 
-/// Every simulated entity `FrameDetails` does not draw, interpolated to `partial`.
-pub(crate) fn render_states(sim: &Sim, partial: f32) -> Vec<EntityRenderState<ExtraEntity>> {
+/// Every simulated entity `FrameWorld` does not draw, interpolated to `partial`.
+pub(crate) fn render_states(sim: &Sim, partial: f32) -> Vec<EntityRenderState<EntityAppearance>> {
     let time = sim.ticks as f32 + partial;
     sim.entities
         .interpolated_extras(partial)
         .filter_map(|e| {
             let kind = appearance(&e, time, sim.player.eye())?;
-            let p = &e.pose;
-            Some(EntityRenderState {
-                id: p.id,
-                kind,
-                position: p.position,
-                yaw: p.yaw,
-                limb_swing: p.limb_swing,
-                limb_swing_amount: p.limb_swing_amount,
-                body_yaw: p.body_yaw,
-                head_yaw: p.head_yaw,
-                head_pitch: p.head_pitch,
-                hurt_ticks: p.hurt_ticks,
-            })
+            Some(e.pose.map_kind(|_| kind))
         })
         .collect()
 }
@@ -288,21 +268,21 @@ mod tests {
         for k in spawn {
             s.entities.spawn_extended(k, at, DVec3::ZERO);
         }
-        // Passive mobs are drawn through FrameDetails, never twice.
+        // Passive mobs are drawn through FrameWorld, never twice.
         s.entities
             .spawn_extended(WorldEntityKind::Mob(MobSpecies::Pig), at, DVec3::ZERO);
         let states = render_states(&s, 0.5);
         assert_eq!(states.len(), spawn.len(), "{states:#?}");
-        let has = |f: fn(&ExtraEntity) -> bool| states.iter().any(|e| f(&e.kind));
-        assert!(has(|k| matches!(k, ExtraEntity::Slime { .. })));
-        assert!(has(|k| matches!(k, ExtraEntity::Wolf { .. })));
-        assert!(has(|k| matches!(k, ExtraEntity::PrimedTnt { .. })));
-        assert!(has(|k| matches!(k, ExtraEntity::Painting { .. })));
+        let has = |f: fn(&EntityAppearance) -> bool| states.iter().any(|e| f(&e.kind));
+        assert!(has(|k| matches!(k, EntityAppearance::Slime { .. })));
+        assert!(has(|k| matches!(k, EntityAppearance::Wolf { .. })));
+        assert!(has(|k| matches!(k, EntityAppearance::PrimedTnt { .. })));
+        assert!(has(|k| matches!(k, EntityAppearance::Painting { .. })));
         assert!(has(|k| matches!(
             k,
-            ExtraEntity::Projectile { item: FIREBALL, .. }
+            EntityAppearance::Projectile { item: FIREBALL, .. }
         )));
-        assert!(has(|k| matches!(k, ExtraEntity::Boat)));
+        assert!(has(|k| matches!(k, EntityAppearance::Boat)));
     }
 
     #[test]
