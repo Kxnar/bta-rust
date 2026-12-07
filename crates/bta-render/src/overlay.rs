@@ -77,12 +77,34 @@ fn quad(out: &mut Vec<OverlayVertex>, points: [Vec3; 4], uv: [[f32; 2]; 4], mat:
         flags: mat.flags,
     }));
 }
-fn extrude(out: &mut Vec<OverlayVertex>, basis: Mat4, bits: &[u16; 16], m: Material) {
+fn extrude(
+    out: &mut Vec<OverlayVertex>,
+    basis: Mat4,
+    bits: &[u16; 16],
+    m: Material,
+    normal_xform: Option<Mat4>,
+) {
     const HALF: f32 = 1. / 32.;
+    let l0 = Vec3::new(0.2, 1.0, -0.7).normalize();
+    let l1 = Vec3::new(-0.2, 1.0, 0.7).normalize();
+    let fullbright = m.flags & flags::FULLBRIGHT != 0;
+    let shade_for = |n: Vec3, fallback: f32| {
+        if fullbright {
+            return 1.0;
+        }
+        let Some(nt) = normal_xform else {
+            return fallback;
+        };
+        let nw = nt
+            .transform_vector3(basis.transform_vector3(n))
+            .normalize_or_zero();
+        (0.5 + 0.5 * (nw.dot(l0).max(0.0) + nw.dot(l1).max(0.0))).clamp(0.0, 1.0)
+    };
     let point = |u: f32, v: f32, z| basis.transform_point3(Vec3::new(u - 0.5, 0.5 - v, z));
     let uv = CORNERS.map(|[x, y]| [x as f32, y as f32]);
     for z in [-HALF, HALF] {
-        quad(out, uv.map(|[u, v]| point(u, v, z)), uv, m);
+        let face_m = m.with_shade(shade_for(Vec3::new(0., 0., z.signum()), 1.0));
+        quad(out, uv.map(|[u, v]| point(u, v, z)), uv, face_m);
     }
     let opaque = |x: i32, y: i32| {
         (0..16).contains(&x) && (0..16).contains(&y) && (bits[y as usize] & (1 << x) != 0)
@@ -94,11 +116,11 @@ fn extrude(out: &mut Vec<OverlayVertex>, basis: Mat4, bits: &[u16; 16], m: Mater
             }
             let (u, v) = (x as f32 / 16., y as f32 / 16.);
             let (r, b) = (u + 1. / 16., v + 1. / 16.);
-            for (dx, dy, start, end, shade) in [
-                (-1, 0, [u, v], [u, b], 0.8),
-                (1, 0, [r, v], [r, b], 0.8),
-                (0, -1, [u, v], [r, v], 1.),
-                (0, 1, [u, b], [r, b], 0.6),
+            for (dx, dy, start, end, fallback, n) in [
+                (-1, 0, [u, v], [u, b], 0.8, Vec3::NEG_X),
+                (1, 0, [r, v], [r, b], 0.8, Vec3::X),
+                (0, -1, [u, v], [r, v], 1., Vec3::Y),
+                (0, 1, [u, b], [r, b], 0.6, Vec3::NEG_Y),
             ] {
                 if opaque(x + dx, y + dy) {
                     continue;
@@ -113,7 +135,7 @@ fn extrude(out: &mut Vec<OverlayVertex>, basis: Mat4, bits: &[u16; 16], m: Mater
                         point(a, b, HALF),
                     ],
                     [[u + 1. / 32., v + 1. / 32.]; 4],
-                    m.with_shade(shade),
+                    m.with_shade(shade_for(n, fallback)),
                 );
             }
         }
@@ -193,6 +215,7 @@ fn item(
     light: u8,
     hand: bool,
     tint: [u8; 4],
+    normal_xform: Option<Mat4>,
 ) {
     if let Some(id) = id.filter(|id| assets.item_is_render_3d(*id)) {
         let block = assets
@@ -250,7 +273,7 @@ fn item(
         if id.is_some_and(|id| assets.item_is_fullbright(id)) {
             m.flags |= 4;
         }
-        extrude(out, basis, bits, m);
+        extrude(out, basis, bits, m, normal_xform);
     }
 }
 /// Vertex ranges of the overlay buffer, in draw order.
@@ -340,6 +363,7 @@ pub(crate) fn build(
                 lit,
                 false,
                 [255; 4],
+                None,
             );
         }
     }
@@ -366,6 +390,7 @@ pub(crate) fn build(
             sample_light(p),
             false,
             [255; 4],
+            None,
         );
     }
     let mut flashes = Vec::new();
@@ -483,6 +508,11 @@ fn held_item(
             let color = map.sample(temp, 0.8);
             [(color >> 16) as u8, (color >> 8) as u8, color as u8, 255]
         });
+    // ItemRenderer.renderItemInFirstPerson: normalTransform = inverse(Rx(pitch) * Ry(yaw)).
+    let fwd = frame.forward.normalize_or_zero();
+    let yaw_deg = (-fwd.x).atan2(fwd.z).to_degrees();
+    let pitch_deg = (-fwd.y).clamp(-1.0, 1.0).asin().to_degrees();
+    let normal_xform = Some((rx(pitch_deg) * ry(yaw_deg)).inverse());
     item(
         cache,
         out,
@@ -495,6 +525,7 @@ fn held_item(
         lit,
         true,
         tint,
+        normal_xform,
     );
 }
 

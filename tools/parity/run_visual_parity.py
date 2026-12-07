@@ -501,7 +501,11 @@ def run_rust_shot(rust_bin: Path, shot: dict, saves_dir: Path, width: int, heigh
         if shot.get(option) is not None:
             cmd += ["--" + option.replace("_", "-"), str(shot[option])]
 
-    proc = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True, timeout=180)
+    # Isolate from the user's live ~/.config/bta-rust/config.json (matching BtaVisualOracle's
+    # clean temp game directory) while preserving XDG_CACHE_HOME for the warm prepared cache.
+    with tempfile.TemporaryDirectory(dir=OUT_ROOT, prefix="rust-config-") as cfg_dir:
+        env = dict(os.environ, XDG_CONFIG_HOME=cfg_dir)
+        proc = subprocess.run(cmd, cwd=ROOT, env=env, capture_output=True, text=True, timeout=180)
     if proc.returncode != 0:
         raise RuntimeError(f"Rust shot {shot['name']} failed ({proc.returncode}):\n{shlex.join(cmd)}\n{proc.stderr}\n{proc.stdout}")
     return proc.stdout
