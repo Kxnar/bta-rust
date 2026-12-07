@@ -48,7 +48,11 @@ pub struct LightningBolt {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ParticleKind {
     /// Block break / hit fragment. `piece` picks one of the 4x4 sub-tiles.
-    BlockBreak { block: u16, meta: u8, piece: u8 },
+    BlockBreak {
+        block: u16,
+        meta: u8,
+        piece: u8,
+    },
     Smoke,
     LargeSmoke,
     Explosion,
@@ -177,11 +181,20 @@ impl Default for PlayerModel {
 #[derive(Clone, Debug, PartialEq)]
 pub enum ExtraEntity {
     /// `size` is 1, 2 or 4; `squish` is `MobSlime.squishAmount`.
-    Slime { size: u8, squish: f32 },
+    Slime {
+        size: u8,
+        squish: f32,
+    },
     Spider,
     /// `tentacle_angle` in radians, `body_pitch` in degrees.
-    Squid { tentacle_angle: f32, body_pitch: f32 },
-    Ghast { attacking: bool, age_ticks: f32 },
+    Squid {
+        tentacle_angle: f32,
+        body_pitch: f32,
+    },
+    Ghast {
+        attacking: bool,
+        age_ticks: f32,
+    },
     ZombiePigman,
     ArmoredZombie,
     Pigman,
@@ -189,29 +202,57 @@ pub enum ExtraEntity {
     Snowman,
     Deer,
     /// `tail_angle` in radians (`MobWolf.getTailRotation`).
-    Wolf { tamed: bool, angry: bool, sitting: bool, tail_angle: f32 },
+    Wolf {
+        tamed: bool,
+        angry: bool,
+        sitting: bool,
+        tail_angle: f32,
+    },
     /// A firefly cluster; `count` glowing points around the position.
-    FireflyCluster { count: u8, color: [f32; 3] },
+    FireflyCluster {
+        count: u8,
+        color: [f32; 3],
+    },
     Boat,
     Minecart,
     /// Pitch in degrees; `shake` is the arrow wobble after impact.
-    Arrow { pitch: f32, shake: f32 },
-    FallingBlock { block: u16, meta: u8 },
+    Arrow {
+        pitch: f32,
+        shake: f32,
+    },
+    FallingBlock {
+        block: u16,
+        meta: u8,
+    },
     /// Remaining fuse ticks (BTA flashes white every 5 ticks).
-    PrimedTnt { fuse: f32 },
+    PrimedTnt {
+        fuse: f32,
+    },
     /// `art/<motive>.png`; size in blocks; yaw picks the wall facing.
-    Painting { motive: String, width: u8, height: u8 },
+    Painting {
+        motive: String,
+        width: u8,
+        height: u8,
+    },
     Player(Box<PlayerModel>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TileEntityKind {
     /// `rotation` is the standing sign's 0..15 metadata or the wall facing 2..5.
-    Sign { lines: [String; 4], wall: bool, rotation: u8 },
+    Sign {
+        lines: [String; 4],
+        wall: bool,
+        rotation: u8,
+    },
     /// Spins a miniature of `mob` (a `bta_assets` model id such as `"pig"`).
     MobSpawner { mob: String, rotation: f32 },
     /// BTA 8.0.1 chests are plain blocks; `lid_angle` > 0 draws an opened lid.
-    Chest { lid_angle: f32, facing: u8, double: bool },
+    Chest {
+        lid_angle: f32,
+        facing: u8,
+        double: bool,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]

@@ -238,11 +238,12 @@ public final class BtaVisualOracle {
         GameSettings.IMMERSIVE_MODE.set(shot.hud ? 0 : 2);
         GameSettings.CHUNK_REBUILDS_PER_FRAME.set(GameSettings.CHUNK_REBUILDS_PER_FRAME.highest);
         if (shot.fov != null) {
-            // BTA FOV option is normalized 0..1 where 0.5 -> 70 deg (30 + 80 * value).
-            float norm = Math.max(0.0f, Math.min(1.0f, (shot.fov - 30.0f) / 80.0f));
+            // WorldRenderer.getFOVModifier: fov = (int)(camera.getFov() * 100.0 + 30.0).
+            float norm = Math.max(0.0f, Math.min(1.0f, (shot.fov - 30.0f) / 100.0f));
             GameSettings.FOV.set(norm);
         } else {
-            GameSettings.FOV.set(0.5f); // 70 degrees default
+            // Exact BTA 8.0.1 default GameSettings.FOV (0.40140846f -> 70 degrees).
+            GameSettings.FOV.set(0.40140846f);
         }
     }
 
@@ -372,6 +373,9 @@ public final class BtaVisualOracle {
                     pinCamera(mc, shot.camera);
                     if (shot.time != null && mc.currentWorld != null) {
                         mc.currentWorld.setWorldTime(shot.time);
+                        mc.currentWorld.updateSkyBrightness();
+                        mc.currentWorld.updateSeasonAndLight();
+                        net.minecraft.client.render.colorizer.Colorizers.update(true);
                     }
                     if (shot.weather != null && mc.currentWorld != null && mc.currentWorld.getWeatherManager() != null) {
                         Weather w = switch (shot.weather.toLowerCase()) {
@@ -410,6 +414,7 @@ public final class BtaVisualOracle {
                         pinCamera(mc, shot.camera);
                         if (shot.time != null && mc.currentWorld != null) {
                             mc.currentWorld.setWorldTime(shot.time);
+                            mc.currentWorld.updateSkyBrightness();
                         }
                         mc.worldRenderer.updateRenderer();
                         if (mc.textureManager != null) {
@@ -450,6 +455,9 @@ public final class BtaVisualOracle {
                     pinCamera(mc, shot.camera);
                     if (shot.time != null && mc.currentWorld != null) {
                         mc.currentWorld.setWorldTime(shot.time);
+                        mc.currentWorld.updateSkyBrightness();
+                        mc.currentWorld.updateSeasonAndLight();
+                        net.minecraft.client.render.colorizer.Colorizers.update(true);
                     }
                     if (shot.screen != null && !shot.screen.isEmpty()) {
                         switch (shot.screen.toLowerCase()) {

@@ -532,7 +532,12 @@ impl BlockMesh<'_> {
         let level = |c: Cell| if c.meta >= 8 { 0 } else { i32::from(c.meta) };
         let me = level(self.scratch.cells[self.index]);
         let mut flow = Vec3::ZERO;
-        for (dir, (dx, dz)) in [(2usize, (0isize, -1isize)), (3, (0, 1)), (4, (-1, 0)), (5, (1, 0))] {
+        for (dir, (dx, dz)) in [
+            (2usize, (0isize, -1isize)),
+            (3, (0, 1)),
+            (4, (-1, 0)),
+            (5, (1, 0)),
+        ] {
             let n = self.neighbor(dir);
             let d = if same(n.id) {
                 Some(level(n) - me)
@@ -586,7 +591,12 @@ impl BlockMesh<'_> {
             self.custom(points, uv, v.side_layers[0], lights, [128; 4], self.tint);
         }
         // Sides: (dir, corner a, corner b, x/z of the edge).
-        for (dir, a, b, shade) in [(2usize, 1usize, 0usize, 200u8), (3, 3, 2, 200), (4, 0, 3, 148), (5, 2, 1, 148)] {
+        for (dir, a, b, shade) in [
+            (2usize, 1usize, 0usize, 200u8),
+            (3, 3, 2, 200),
+            (4, 0, 3, 148),
+            (5, 2, 1, 148),
+        ] {
             if self.hidden(dir) {
                 continue;
             }
@@ -595,7 +605,11 @@ impl BlockMesh<'_> {
             let pa = Vec3::new(ax as f32 * 16., 0., az as f32 * 16.);
             let pb = Vec3::new(bx as f32 * 16., 0., bz as f32 * 16.);
             let (ha, hb) = (h[a] * 16., h[b] * 16.);
-            let layer = if flowing != 0 { flowing } else { v.side_layers[dir] };
+            let layer = if flowing != 0 {
+                flowing
+            } else {
+                v.side_layers[dir]
+            };
             self.custom(
                 [pa, pb, pb + Vec3::Y * hb, pa + Vec3::Y * ha],
                 [[0., 1.], [1., 1.], [1., 1. - hb / 16.], [0., 1. - ha / 16.]],
@@ -1087,6 +1101,45 @@ impl MeshWorkerPool {
         });
     }
 }
+
+/// 1 for water, 2 for lava, 0 otherwise.
+fn fluid_kind(id: u16) -> u8 {
+    match id {
+        270..=271 => 1,
+        272..=273 => 2,
+        _ => 0,
+    }
+}
+
+/// Post-and-rail fences (`BlockModelFence`); gates and thin fences differ.
+fn is_post_fence(id: u16) -> bool {
+    matches!(id, 80 | 81 | 892)
+}
+
+/// `Colors.allRedstoneColors[power]` from `misc/colors_redstone.png` (16x1).
+fn redstone_color(assets: &PreparedAssets, power: u8) -> u32 {
+    static PALETTE: std::sync::OnceLock<[u32; 16]> = std::sync::OnceLock::new();
+    let palette = PALETTE.get_or_init(|| {
+        let fallback = std::array::from_fn(|i| {
+            let f = i as f32 / 15.;
+            let r = if i == 0 { 0.3 } else { f * 0.6 + 0.4 };
+            let g = (f * f * 0.7 - 0.5).max(0.);
+            ((r * 255.) as u32) << 16 | ((g * 255.) as u32) << 8
+        });
+        assets
+            .load_texture("misc/colors_redstone.png")
+            .ok()
+            .filter(|im| im.width >= 16 && im.rgba.len() >= 64)
+            .map_or(fallback, |im| {
+                std::array::from_fn(|i| {
+                    let p = &im.rgba[i * 4..i * 4 + 3];
+                    u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2])
+                })
+            })
+    });
+    palette[usize::from(power.min(15))]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1196,42 +1249,4 @@ mod tests {
         assert_eq!(out[0].unpack().size, [64, 48]);
         assert_eq!(out[1].unpack().size, [16, 48]);
     }
-}
-
-/// 1 for water, 2 for lava, 0 otherwise.
-fn fluid_kind(id: u16) -> u8 {
-    match id {
-        270..=271 => 1,
-        272..=273 => 2,
-        _ => 0,
-    }
-}
-
-/// Post-and-rail fences (`BlockModelFence`); gates and thin fences differ.
-fn is_post_fence(id: u16) -> bool {
-    matches!(id, 80 | 81 | 892)
-}
-
-/// `Colors.allRedstoneColors[power]` from `misc/colors_redstone.png` (16x1).
-fn redstone_color(assets: &PreparedAssets, power: u8) -> u32 {
-    static PALETTE: std::sync::OnceLock<[u32; 16]> = std::sync::OnceLock::new();
-    let palette = PALETTE.get_or_init(|| {
-        let fallback = std::array::from_fn(|i| {
-            let f = i as f32 / 15.;
-            let r = if i == 0 { 0.3 } else { f * 0.6 + 0.4 };
-            let g = (f * f * 0.7 - 0.5).max(0.);
-            ((r * 255.) as u32) << 16 | ((g * 255.) as u32) << 8
-        });
-        assets
-            .load_texture("misc/colors_redstone.png")
-            .ok()
-            .filter(|im| im.width >= 16 && im.rgba.len() >= 64)
-            .map_or(fallback, |im| {
-                std::array::from_fn(|i| {
-                    let p = &im.rgba[i * 4..i * 4 + 3];
-                    u32::from(p[0]) << 16 | u32::from(p[1]) << 8 | u32::from(p[2])
-                })
-            })
-    });
-    palette[usize::from(power.min(15))]
 }

@@ -503,18 +503,16 @@ impl BtaRenderer {
             )
         };
         let poses_changed = (!covered || !previews.is_empty())
-            && self
-                .models
-                .prepare(
-                    d,
-                    q,
-                    &self.assets.entity_geo,
-                    f,
-                    details,
-                    &self.extra,
-                    &previews,
-                    &sample_light,
-                );
+            && self.models.prepare(
+                d,
+                q,
+                &self.assets.entity_geo,
+                f,
+                details,
+                &self.extra,
+                &previews,
+                &sample_light,
+            );
         if poses_changed || changed || self.arena_generation != self.scene.quads.generation {
             self.bind = self.pipes.bind(
                 d,
@@ -584,9 +582,11 @@ impl BtaRenderer {
             [0.6, 0.1, 0.]
         } else if f.underwater {
             // FogManager with biome water: the water colour at half brightness.
-            let water = self.assets.colormaps.water().map_or(0x3f76e4, |m| {
-                m.sample(temperature.unwrap_or(0.5), 0.5)
-            });
+            let water = self
+                .assets
+                .colormaps
+                .water()
+                .map_or(0x3f76e4, |m| m.sample(temperature.unwrap_or(0.5), 0.5));
             let light = sky::brightness_ramp({
                 let l = camera_light(eye);
                 (l >> 4)
@@ -1031,7 +1031,11 @@ impl BtaRenderer {
             if layer != 0 {
                 // Two tilted fire sheets rising from the bottom corners.
                 for (x0, flip) in [(-0.1 * w, false), (0.5 * w, true)] {
-                    let uv = if flip { [1., 0., 0., 1.] } else { [0., 0., 1., 1.] };
+                    let uv = if flip {
+                        [1., 0., 0., 1.]
+                    } else {
+                        [0., 0., 1., 1.]
+                    };
                     sprites.push(Sprite::new(
                         [x0, 0.45 * h, 0.6 * w, 0.6 * h],
                         uv,

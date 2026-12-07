@@ -94,9 +94,10 @@ pub(crate) fn finalize(
             a.sky_color = [r, g, b].map(|c| c * k + gray * (1. - k));
         }
         if world_type == Some(WorldType::Flat) && !underwater {
-            // WorldTypes.FLAT dispatches to the base WorldTypeFX: white fog, no sunrise glow.
+            // WorldTypes.FLAT dispatches to the base WorldTypeFX: white fog, no sunrise glow, clouds at Y=236.
             a.fog_color = std::array::from_fn(|i| 1. + (a.sky_color[i] - 1.) * weight);
             a.sunrise_sunset_color = None;
+            a.cloud_height = 236.33;
         } else if precipitation > 0. && !underwater && caller_supplied {
             let base = a.fog_color;
             a.fog_color = std::array::from_fn(|i| {

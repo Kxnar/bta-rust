@@ -260,9 +260,10 @@ public final class BtaOracle {
 
     private static WorldConfiguration configuration(String type, long seed) throws ClassNotFoundException {
         WorldType worldType = resolveWorldType(type);
+        Dimension dim = resolveDimension(type);
         WorldConfiguration config = new WorldConfiguration();
         config.setNumericSeed(seed);
-        config.setWorldTypeGroup(new WorldTypeGroups.Group(worldType));
+        config.setWorldTypeGroup(new WorldTypeGroups.Group(worldType).with(dim, worldType));
         return config;
     }
 
@@ -415,7 +416,12 @@ public final class BtaOracle {
     }
 
     private static Object chunkGen(String type, long seed, int cx, int cz, boolean realProvider) throws Exception {
+        WorldType expectedType = resolveWorldType(type);
         WorldClient world = realProvider ? new RealHeadlessWorld(type, seed) : new HeadlessWorld(type, seed);
+        if (world.getWorldType() != expectedType) {
+            throw new IllegalStateException(
+                "World type mismatch for " + type + ": got " + world.getWorldType().getLanguageKey());
+        }
         Chunk chunk = world.getWorldType().createChunkGenerator(world).generate(cx, cz);
 
         // BTA already stores local x fastest, then z, then y in each section.
@@ -467,7 +473,12 @@ public final class BtaOracle {
     }
 
     private static Object chunkDecorated(String type, long seed, int cx, int cz) throws Exception {
+        WorldType expectedType = resolveWorldType(type);
         var world = new RealHeadlessWorld(type, seed);
+        if (world.getWorldType() != expectedType) {
+            throw new IllegalStateException(
+                "World type mismatch for " + type + ": got " + world.getWorldType().getLanguageKey());
+        }
         var provider = world.memoryProvider();
 
         // Pre-generate the 4x4 neighborhood so every owner decorating into (cx, cz) has
@@ -673,7 +684,12 @@ public final class BtaOracle {
         if (Colorizers.sky == null) {
             Colorizers.registerColorizers();
         }
+        WorldType expectedType = resolveWorldType(type);
         var world = new RealHeadlessWorld(type, seed);
+        if (world.getWorldType() != expectedType) {
+            throw new IllegalStateException(
+                "World type mismatch for " + type + ": got " + world.getWorldType().getLanguageKey());
+        }
         world.setWorldTime(worldTime);
         world.updateSkyBrightness();
         WorldType wt = world.getWorldType();

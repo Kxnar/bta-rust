@@ -66,7 +66,10 @@ enum Sim {
         kind: FireKind,
     },
     /// `DynamicTexturePortal`: 32 precomputed swirl frames.
-    Portal { frames: Vec<[u8; AREA * 4]>, tick: u32 },
+    Portal {
+        frames: Vec<[u8; AREA * 4]>,
+        tick: u32,
+    },
 }
 
 fn zeroed() -> Box<[f32; AREA]> {
@@ -122,7 +125,7 @@ impl Sim {
                     }
                 }
                 std::mem::swap(cur, next);
-                for (i, px) in out.chunks_exact_mut(4).enumerate() {
+                for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     water_rgba(cur[i], nether, px);
                 }
             }
@@ -155,7 +158,7 @@ impl Sim {
                 }
                 std::mem::swap(cur, next);
                 let shift = (*ticks as usize % W) * W;
-                for (i, px) in out.chunks_exact_mut(4).enumerate() {
+                for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let src = (i + AREA - shift) % AREA;
                     water_rgba(cur[src], nether, px);
                 }
@@ -181,7 +184,8 @@ impl Sim {
                                     [((x + k).rem_euclid(w) + (y + l).rem_euclid(w) * w) as usize];
                             }
                         }
-                        let at = |x: i32, y: i32| arr3[(x.rem_euclid(w) + y.rem_euclid(w) * w) as usize];
+                        let at =
+                            |x: i32, y: i32| arr3[(x.rem_euclid(w) + y.rem_euclid(w) * w) as usize];
                         let idx = (i + j * w) as usize;
                         arr2[idx] = f / 10.
                             + (at(i, j) + at(i + 1, j) + at(i + 1, j + 1) + at(i, j + 1)) / 4.
@@ -202,7 +206,7 @@ impl Sim {
                 } else {
                     0
                 };
-                for (i, px) in out.chunks_exact_mut(4).enumerate() {
+                for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let f = (arr1[(i + AREA - shift) % AREA] * 2.).clamp(0., 1.);
                     px[0] = (f * 100. + 155.) as u8;
                     px[1] = (f * f * 255.) as u8;
@@ -233,7 +237,7 @@ impl Sim {
                     }
                 }
                 std::mem::swap(arr1, arr2);
-                for (i, px) in out.chunks_exact_mut(4).enumerate() {
+                for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let f = (arr1[i] * 1.8).clamp(0., 1.);
                     let f10 = f.powi(10);
                     let (r, g, b) = match kind {
@@ -482,6 +486,7 @@ impl DynamicTextures {
     }
     /// Layers with procedural or frame animation.
     #[cfg(test)]
+    #[allow(dead_code)]
     pub fn animated_layers(&self) -> Vec<u16> {
         self.procedural
             .iter()

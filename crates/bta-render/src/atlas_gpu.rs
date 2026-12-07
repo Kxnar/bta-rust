@@ -275,11 +275,7 @@ pub(crate) mod misc {
             TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST,
             1,
         );
-        let bytes: Vec<u8> = images
-            .into_iter()
-            .take(layers as usize)
-            .flatten()
-            .collect();
+        let bytes: Vec<u8> = images.into_iter().take(layers as usize).flatten().collect();
         write(q, &t, 0, t.size(), &bytes);
         paintings.retain(|_, l| *l < layers);
         (

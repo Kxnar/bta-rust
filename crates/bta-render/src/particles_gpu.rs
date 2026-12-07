@@ -44,7 +44,12 @@ fn appearance(p: &Particle, assets: &PreparedAssets) -> (u32, [[f32; 2]; 4], u32
             misc_flags,
             [c[0] * 0.2, c[1] * 0.3, c[2], c[3]],
         ),
-        ParticleKind::LavaDrip => (misc::SPLASH, full, glow, [c[0], c[1] * 0.3, c[2] * 0.1, c[3]]),
+        ParticleKind::LavaDrip => (
+            misc::SPLASH,
+            full,
+            glow,
+            [c[0], c[1] * 0.3, c[2] * 0.1, c[3]],
+        ),
         ParticleKind::Bubble => (misc::BUBBLE, full, misc_flags, c),
         ParticleKind::Portal => (
             misc::PUFF + 7 - frames(0, 8),
@@ -53,7 +58,12 @@ fn appearance(p: &Particle, assets: &PreparedAssets) -> (u32, [[f32; 2]; 4], u32
             [c[0] * 0.8, c[1] * 0.4, c[2], c[3]],
         ),
         ParticleKind::Heart => (misc::HEART, full, misc_flags, c),
-        ParticleKind::Crit => (misc::PUFF, full, misc_flags, [c[0], c[1] * 0.9, c[2] * 0.6, c[3]]),
+        ParticleKind::Crit => (
+            misc::PUFF,
+            full,
+            misc_flags,
+            [c[0], c[1] * 0.9, c[2] * 0.6, c[3]],
+        ),
         ParticleKind::Note => (misc::NOTE, full, misc_flags, c),
         ParticleKind::Firefly => (misc::FIREFLY, full, glow, c),
     }
@@ -71,7 +81,11 @@ pub(crate) fn particles(
     if list.is_empty() {
         return;
     }
-    let up_world = if forward.y.abs() > 0.999 { Vec3::Z } else { Vec3::Y };
+    let up_world = if forward.y.abs() > 0.999 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
     let right = forward.cross(up_world).normalize_or_zero();
     let up = right.cross(forward).normalize_or_zero();
     let mut order: Vec<(f32, usize)> = list

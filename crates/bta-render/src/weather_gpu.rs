@@ -57,10 +57,11 @@ pub(crate) fn precipitation(
             let (u_off, v_off, layer) = if snow {
                 let t = ((ticks & 511) as f32 + partial) / 512.;
                 let u = rng.next_double() as f32 + ticks as f32 * 0.01 * rng.next_gaussian() as f32;
-                let v = rng.next_double() as f32 + ticks as f32 * 0.001 * rng.next_gaussian() as f32;
+                let v =
+                    rng.next_double() as f32 + ticks as f32 * 0.001 * rng.next_gaussian() as f32;
                 (u, t + v, misc::SNOW)
             } else {
-                let t = ((ticks + seed & 31) as f32 + partial) / 32. * (3. + rng.next_float());
+                let t = (((ticks + seed) & 31) as f32 + partial) / 32. * (3. + rng.next_float());
                 (0., t, misc::RAIN)
             };
             let dx = f64::from(x) + 0.5 - camera.x;
@@ -70,7 +71,11 @@ pub(crate) fn precipitation(
             if alpha <= 0. {
                 continue;
             }
-            let lit = light(Vec3::new(x as f32 + 0.5, y0.max(top) as f32, z as f32 + 0.5));
+            let lit = light(Vec3::new(
+                x as f32 + 0.5,
+                y0.max(top) as f32,
+                z as f32 + 0.5,
+            ));
             let color = [255, 255, 255, (alpha.clamp(0., 1.) * 255.) as u8];
             let (fy0, fy1) = (y0 as f32, y1 as f32);
             let (v0, v1) = (fy0 * 0.25 + v_off, fy1 * 0.25 + v_off);
@@ -78,8 +83,14 @@ pub(crate) fn precipitation(
             let f = flags::MISC | flags::lit(lit);
             // Two crossed quads per column, like the fixed-function curtains.
             for (a, b) in [
-                (Vec3::new(bx, 0., bz + 0.5), Vec3::new(bx + 1., 0., bz + 0.5)),
-                (Vec3::new(bx + 0.5, 0., bz), Vec3::new(bx + 0.5, 0., bz + 1.)),
+                (
+                    Vec3::new(bx, 0., bz + 0.5),
+                    Vec3::new(bx + 1., 0., bz + 0.5),
+                ),
+                (
+                    Vec3::new(bx + 0.5, 0., bz),
+                    Vec3::new(bx + 0.5, 0., bz + 1.),
+                ),
             ] {
                 push_quad(
                     out,
@@ -89,12 +100,7 @@ pub(crate) fn precipitation(
                         b + Vec3::Y * fy1,
                         a + Vec3::Y * fy1,
                     ],
-                    [
-                        [u_off, v1],
-                        [u_off + 1., v1],
-                        [u_off + 1., v0],
-                        [u_off, v0],
-                    ],
+                    [[u_off, v1], [u_off + 1., v1], [u_off + 1., v0], [u_off, v0]],
                     color,
                     layer,
                     f,
@@ -117,7 +123,12 @@ pub(crate) fn lightning(out: &mut Vec<OverlayVertex>, bolt: &LightningBolt) {
         dz += f64::from(rng.next_int_bounded(11) - 5);
     }
     let base = bolt.pos;
-    let color = [(0.45 * 255.) as u8, (0.45 * 255.) as u8, (0.5 * 255.) as u8, 77];
+    let color = [
+        (0.45 * 255.) as u8,
+        (0.45 * 255.) as u8,
+        (0.5 * 255.) as u8,
+        77,
+    ];
     let f = flags::MISC | flags::FULLBRIGHT | flags::lit(0xff);
     for k in 0..4 {
         let mut branch = JavaRandom::new(bolt.seed);
@@ -189,7 +200,7 @@ mod tests {
             &|_, _| false,
         );
         assert!(!out.is_empty());
-        for quad in out.chunks_exact(6) {
+        for quad in out.as_chunks::<6>().0 {
             let c = quad
                 .iter()
                 .fold(Vec3::ZERO, |a, v| a + Vec3::from(v.p) / 6.);
@@ -210,6 +221,9 @@ mod tests {
         lightning(&mut a, &bolt);
         lightning(&mut b, &bolt);
         assert!(!a.is_empty());
-        assert_eq!(bytemuck::cast_slice::<_, u8>(&a), bytemuck::cast_slice::<_, u8>(&b));
+        assert_eq!(
+            bytemuck::cast_slice::<_, u8>(&a),
+            bytemuck::cast_slice::<_, u8>(&b)
+        );
     }
 }

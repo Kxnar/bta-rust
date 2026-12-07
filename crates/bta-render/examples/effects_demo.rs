@@ -129,16 +129,61 @@ fn main() -> anyhow::Result<()> {
         },
         particles,
         entities: vec![
-            ent(1, ExtraEntity::PrimedTnt { fuse: 10. }, DVec3::new(4.5, 4., 9.5), 0.),
-            ent(2, ExtraEntity::FallingBlock { block: SAND, meta: 0 }, DVec3::new(6.5, 5., 9.5), 0.),
-            ent(3, ExtraEntity::Slime { size: 2, squish: 0. }, DVec3::new(2.5, 4., 9.5), 30.),
-            ent(4, ExtraEntity::Wolf { tamed: true, angry: false, sitting: false, tail_angle: 0.6 }, DVec3::new(13.5, 4., 11.), 160.),
-            ent(5, ExtraEntity::Painting { motive: "alban".into(), width: 1, height: 1 }, DVec3::new(9.5, 4.5, 8.96), 0.),
+            ent(
+                1,
+                ExtraEntity::PrimedTnt { fuse: 10. },
+                DVec3::new(4.5, 4., 9.5),
+                0.,
+            ),
+            ent(
+                2,
+                ExtraEntity::FallingBlock {
+                    block: SAND,
+                    meta: 0,
+                },
+                DVec3::new(6.5, 5., 9.5),
+                0.,
+            ),
+            ent(
+                3,
+                ExtraEntity::Slime {
+                    size: 2,
+                    squish: 0.,
+                },
+                DVec3::new(2.5, 4., 9.5),
+                30.,
+            ),
+            ent(
+                4,
+                ExtraEntity::Wolf {
+                    tamed: true,
+                    angry: false,
+                    sitting: false,
+                    tail_angle: 0.6,
+                },
+                DVec3::new(13.5, 4., 11.),
+                160.,
+            ),
+            ent(
+                5,
+                ExtraEntity::Painting {
+                    motive: "alban".into(),
+                    width: 1,
+                    height: 1,
+                },
+                DVec3::new(9.5, 4.5, 8.96),
+                0.,
+            ),
         ],
         tile_entities: vec![TileEntityRender {
             pos: BlockPos { x: 7, y: 4, z: 10 },
             kind: TileEntityKind::Sign {
-                lines: ["Hello".into(), "BTA 8.0.1".into(), "".into(), "parity".into()],
+                lines: [
+                    "Hello".into(),
+                    "BTA 8.0.1".into(),
+                    "".into(),
+                    "parity".into(),
+                ],
                 wall: false,
                 rotation: 8,
             },
@@ -156,6 +201,10 @@ fn main() -> anyhow::Result<()> {
         ..Default::default()
     };
     r.render_frame_with_details(&f, &details, &ui)?;
-    r.capture_screenshot_png(std::path::Path::new(&std::env::args().nth(1).unwrap_or("/tmp/effects_demo.png".into())))?;
+    r.capture_screenshot_png(std::path::Path::new(
+        &std::env::args()
+            .nth(1)
+            .unwrap_or("/tmp/effects_demo.png".into()),
+    ))?;
     Ok(())
 }

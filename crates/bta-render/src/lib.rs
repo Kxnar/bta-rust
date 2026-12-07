@@ -1,8 +1,8 @@
 //! Vulkan-first BTA rendering for an offscreen texture or a native window.
 pub mod arena;
 mod atlas_gpu;
-mod dynamic_tex;
 pub mod cull;
+mod dynamic_tex;
 mod entities_gpu;
 pub mod extra;
 mod fallback_font;

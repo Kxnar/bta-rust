@@ -75,14 +75,14 @@ impl SkinSet {
     pub fn load(assets: &PreparedAssets) -> Self {
         fn geo_key(key: &str) -> Option<&str> {
             match key {
-            "sheep_wool" => Some("sheep_wool"),
-            k if bta_assets::entity_geo::ENTITY_TEXTURES
-                .iter()
-                .any(|(name, _)| *name == k) =>
-            {
-                Some(k)
-            }
-            _ => None,
+                "sheep_wool" => Some("sheep_wool"),
+                k if bta_assets::entity_geo::ENTITY_TEXTURES
+                    .iter()
+                    .any(|(name, _)| *name == k) =>
+                {
+                    Some(k)
+                }
+                _ => None,
             }
         }
         let images: Vec<RgbaImage> = SKINS
@@ -160,9 +160,7 @@ fn bone_angles(name: &str, base: Vec3, a: &Anim) -> (Vec3, Vec3) {
                 "rightLeg" | "rightPant" | "rightLegging" | "rightBoot" | "rightSock" => {
                     angles.x += leg
                 }
-                "leftLeg" | "leftPant" | "leftLegging" | "leftBoot" | "leftSock" => {
-                    angles.x -= leg
-                }
+                "leftLeg" | "leftPant" | "leftLegging" | "leftBoot" | "leftSock" => angles.x -= leg,
                 "rightArm" | "rightSleeve" | "rightArmArmor" => {
                     if zombie {
                         angles.x += PI / 2. - a.swing * 1.2;
@@ -189,7 +187,9 @@ fn bone_angles(name: &str, base: Vec3, a: &Anim) -> (Vec3, Vec3) {
         }
         AnimKind::Spider => {
             // ModelSpider swing deltas; the rest pose lives in the geometry.
-            let idx = name.strip_prefix("leg").and_then(|n| n.parse::<usize>().ok());
+            let idx = name
+                .strip_prefix("leg")
+                .and_then(|n| n.parse::<usize>().ok());
             if let Some(i) = idx {
                 let pair = i / 2;
                 let phase = [0., PI, PI / 2., 3. * PI / 2.][pair.min(3)];
@@ -256,7 +256,10 @@ fn bone_angles(name: &str, base: Vec3, a: &Anim) -> (Vec3, Vec3) {
                 "leg1" | "leg2" | "leg5" | "leg6" | "leftLeg" | "rightArm" | "legLeft" => -phase,
                 _ => 0.,
             };
-            if let Some(i) = name.strip_prefix("tail").and_then(|n| n.parse::<f32>().ok()) {
+            if let Some(i) = name
+                .strip_prefix("tail")
+                .and_then(|n| n.parse::<f32>().ok())
+            {
                 // Scorpion tail sways gently.
                 angles.x -= (a.age * 0.1 + i).sin() * 0.05;
             }
@@ -455,6 +458,7 @@ pub(crate) struct Models {
     arrow: Range<u32>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn push_box(
     data: &mut Vec<ModelVertex>,
     lo: Vec3,
@@ -682,7 +686,11 @@ impl Models {
     }
     fn hurt_overlay(hurt_ticks: u8) -> [u8; 4] {
         // RenderLiving: red at 0.4 alpha while hurtTime > 0.
-        if hurt_ticks > 0 { [255, 0, 0, 102] } else { [0; 4] }
+        if hurt_ticks > 0 {
+            [255, 0, 0, 102]
+        } else {
+            [0; 4]
+        }
     }
     fn mob<K>(
         &mut self,
@@ -697,7 +705,16 @@ impl Models {
         let root = Self::root(p, e.body_yaw, 1.);
         let anim = Self::anim_of(e, kind, e.limb_swing);
         let overlay = Self::hurt_overlay(e.hurt_ticks);
-        self.pose(geo, name, root, Some(&anim), light, 0, overlay, Group::Opaque);
+        self.pose(
+            geo,
+            name,
+            root,
+            Some(&anim),
+            light,
+            0,
+            overlay,
+            Group::Opaque,
+        );
         if name == "sheep" {
             self.pose(
                 geo,
@@ -734,7 +751,16 @@ impl Models {
             },
         };
         let overlay = Self::hurt_overlay(p.hurt_ticks);
-        self.pose(geo, "player", root, Some(&anim), light, flags, overlay, group);
+        self.pose(
+            geo,
+            "player",
+            root,
+            Some(&anim),
+            light,
+            flags,
+            overlay,
+            group,
+        );
         for (slot, piece) in ["helmet", "chestplate", "leggings", "boots"]
             .into_iter()
             .enumerate()
@@ -781,7 +807,16 @@ impl Models {
                     kind: AnimKind::Static,
                     ..Default::default()
                 };
-                self.pose(geo, "slime.inner", root, Some(&anim), light, 0, overlay, Group::Opaque);
+                self.pose(
+                    geo,
+                    "slime.inner",
+                    root,
+                    Some(&anim),
+                    light,
+                    0,
+                    overlay,
+                    Group::Opaque,
+                );
                 self.pose(
                     geo,
                     "slime.outer",
@@ -811,7 +846,16 @@ impl Models {
                     },
                     ..Self::anim_of(e, AnimKind::Static, age)
                 };
-                self.pose(geo, "squid", root, Some(&anim), light, 0, overlay, Group::Opaque);
+                self.pose(
+                    geo,
+                    "squid",
+                    root,
+                    Some(&anim),
+                    light,
+                    0,
+                    overlay,
+                    Group::Opaque,
+                );
             }
             ExtraEntity::Ghast {
                 attacking,
@@ -825,7 +869,16 @@ impl Models {
                     ..Default::default()
                 };
                 let name = if *attacking { "ghast.fire" } else { "ghast" };
-                self.pose(geo, name, root, Some(&anim), light, 0, overlay, Group::Opaque);
+                self.pose(
+                    geo,
+                    name,
+                    root,
+                    Some(&anim),
+                    light,
+                    0,
+                    overlay,
+                    Group::Opaque,
+                );
             }
             ExtraEntity::ZombiePigman => simple(
                 self,
@@ -875,7 +928,16 @@ impl Models {
             }
             ExtraEntity::Minecart => {
                 let root = Self::root(p + Vec3::Y * 0.375, e.yaw + 90., 1.);
-                self.pose(geo, "minecart", root, None, light, 0, overlay, Group::Opaque);
+                self.pose(
+                    geo,
+                    "minecart",
+                    root,
+                    None,
+                    light,
+                    0,
+                    overlay,
+                    Group::Opaque,
+                );
             }
             ExtraEntity::Arrow { pitch, shake } => {
                 let wobble = -(shake * 3.).sin() * shake;
@@ -917,7 +979,16 @@ impl Models {
                         kind: AnimKind::Static,
                         ..Default::default()
                     };
-                    self.pose(geo, name, root, Some(&anim), light, 0, [0; 4], Group::Opaque);
+                    self.pose(
+                        geo,
+                        name,
+                        root,
+                        Some(&anim),
+                        light,
+                        0,
+                        [0; 4],
+                        Group::Opaque,
+                    );
                 }
                 TileEntityKind::MobSpawner { mob, rotation } => {
                     // TileEntityRendererMobSpawner: 0.4375 scale, -30 deg tilt, spinning.
@@ -931,13 +1002,22 @@ impl Models {
                         kind: AnimKind::Static,
                         ..Default::default()
                     };
-                    let name = self
-                        .meshes
-                        .contains_key(mob.as_str())
-                        .then_some(mob.as_str())
-                        .unwrap_or("pig")
-                        .to_owned();
-                    self.pose(geo, &name, root, Some(&anim), 0xff, 0, [0; 4], Group::Opaque);
+                    let name = if self.meshes.contains_key(mob.as_str()) {
+                        mob.as_str()
+                    } else {
+                        "pig"
+                    }
+                    .to_owned();
+                    self.pose(
+                        geo,
+                        &name,
+                        root,
+                        Some(&anim),
+                        0xff,
+                        0,
+                        [0; 4],
+                        Group::Opaque,
+                    );
                 }
                 TileEntityKind::Chest { .. } => {}
             }
