@@ -16,7 +16,7 @@ use crate::{
     },
     launcher::{self, Launcher},
     streaming::{self, ChunkStreamer},
-    tiles::{self, ClientTiles, TileHost},
+    tiles,
 };
 use anyhow::{Context, Result};
 use bta_assets::PreparedAssets;
@@ -90,8 +90,6 @@ struct Session {
     in_flight: usize,
     /// Particles, camera mode, vignette, hurt/fire/portal state, sound cues.
     fx: ClientEffects,
-    /// Blast furnaces, trommels, dispensers and signs.
-    tiles: ClientTiles,
     save_root: PathBuf,
     /// Whether `/` commands beyond `/help` and `/seed` are allowed.
     cheats: bool,
@@ -287,10 +285,26 @@ impl LiveApp {
             r.clear_world()?;
         }
         let OpenedWorld {
-            sim,
+            mut sim,
             temp,
             save_root,
         } = world;
+        // Tile entities live in the world's region NBT; import any legacy client file.
+        let migrated = tiles::migrate_legacy(&mut sim, &save_root);
+        if migrated > 0 {
+            tracing::info!("imported {migrated} legacy client tile entities into the world");
+        }
+        // The world's own achievement progress is authoritative.
+        let reg = sim.registry.clone();
+        self.gui.achievements.sync_from_sim(
+            &reg,
+            sim.unlocked_achievements().iter().map(String::as_str),
+            false,
+        );
+        self.gui.achievements.stats = sim.stats().clone();
+        let saved = app::saved_player_info(&save_root);
+        self.gui.score = saved.score;
+        self.gui.hotbar_offset = saved.hotbar_offset;
         let streamer = ChunkStreamer::new(
             &sim.world,
             Some(&save_root),
@@ -298,12 +312,10 @@ impl LiveApp {
         )?;
         let persistent = temp.is_none();
         let fx = ClientEffects::new(&sim);
-        let tiles = ClientTiles::load(&save_root);
         let cheats = self.pending_cheats.take().unwrap_or(true);
         self.gui.menu = menu::MenuState::default();
         self.session = Some(Session {
             fx,
-            tiles,
             save_root: save_root.clone(),
             cheats,
             dimension: sim.dimension,
@@ -363,10 +375,8 @@ impl LiveApp {
 
     fn save_session(&mut self) -> Result<()> {
         if let Some(s) = &mut self.session {
+            // Tile entities (machines, signs, chests) are saved with the chunks.
             s.sim.save_dirty_chunks().context("saving world")?;
-            if s.persistent {
-                s.tiles.save(&s.save_root).context("saving tile entities")?;
-            }
         }
         Ok(())
     }
@@ -437,7 +447,7 @@ impl LiveApp {
 
     fn sign_done(&mut self) {
         if let (Some(edit), Some(s)) = (self.gui.sign.take(), &mut self.session) {
-            s.tiles.set_sign(edit.pos, edit.lines);
+            tiles::set_sign(&mut s.sim, edit.pos, edit.lines);
         }
     }
 
@@ -678,26 +688,49 @@ impl LiveApp {
                 s.use_timer = USE_REPEAT_TICKS;
             }
         }
-        // Client-side tile entities: machines open their screens, signs get placed.
-        let mut open_machine = None;
+        // Signs are placed client-side so the editor opens on the new tile entity;
+        // every container (furnaces, blast furnaces, trommels, chests, dispensers) is
+        // opened and ticked by the simulation itself.
         let mut edit_sign = None;
         if input.use_pressed
             && !s.sim.player.crouched
             && let Some(hit) = s.sim.target()
+            && let Some(pos) = place_sign(&mut s.sim, hit.pos, hit.face)
         {
-            if let Some(kind) = s.tiles.open_machine(&s.sim, hit.pos) {
-                open_machine = Some(MenuKind::Machine(hit.pos, kind));
-                input.use_pressed = false;
-            } else if let Some(pos) = place_sign(&mut s.sim, hit.pos, hit.face) {
-                edit_sign = Some(pos);
-                input.use_pressed = false;
-            }
+            edit_sign = Some(pos);
+            input.use_pressed = false;
         }
         s.prev_pos = s.sim.player.position;
         let events = s.sim.step(input).context("simulation tick")?;
         s.hotbar = None;
+        s.fx.absorb_world(&mut s.sim);
         s.fx.tick(&s.sim, &events);
-        s.tiles.tick(&mut s.sim);
+        // Nether portals: the simulation requests a destination while the player
+        // stands in a portal; BTA teleports once `timeInPortal` reaches 1.
+        if let Some(dest) = s.sim.take_portal_destination()
+            && s.fx.portal_time() >= 1.0
+        {
+            match travel(s, dest) {
+                Ok(()) => {
+                    if let Some(r) = &mut self.renderer {
+                        r.clear_world()?;
+                    }
+                    self.audio.play_event("portal.travel", 0.25, 1.0);
+                }
+                Err(e) => self.gui.chat_line(format!("§cPortal travel failed: {e:#}")),
+            }
+        }
+        // Achievements and statistics the simulation recorded this tick.
+        let toasts = s.sim.drain_achievement_toasts();
+        if !toasts.is_empty() {
+            let reg = s.sim.registry.clone();
+            self.gui
+                .achievements
+                .sync_from_sim(&reg, toasts.iter().map(String::as_str), true);
+        }
+        if s.sim.ticks.is_multiple_of(20) {
+            self.gui.achievements.stats = s.sim.stats().clone();
+        }
         let eye = s.sim.player.eye();
         let listener = eye.as_vec3().to_array();
         let center =
@@ -767,21 +800,16 @@ impl LiveApp {
         } else if !dead && self.gui.top() == Some(&Screen::Death) {
             self.gui.pop();
         }
-        // Using a workbench/chest/furnace opens its container screen.
-        let opened = s.sim.screen.map(|sc| match sc {
-            bta_world::sim::Screen::Workbench(p) => MenuKind::Workbench(p),
-            bta_world::sim::Screen::Chest(p) => MenuKind::Chest(p, double_chest(&s.sim, p)),
-            bta_world::sim::Screen::Furnace(p) => MenuKind::Furnace(p),
-            bta_world::sim::Screen::Inventory => MenuKind::Player,
-        });
+        // Using a workbench/chest/furnace/machine opens its container screen.
+        let opened = s.sim.screen.map(|sc| menu_for(&s.sim, sc));
         if self.gui.in_game() {
-            if let Some(kind) = opened.or(open_machine) {
+            if let Some(kind) = opened {
                 self.open_menu(kind);
             } else if let Some(pos) = edit_sign {
                 let lines = self
                     .session
                     .as_ref()
-                    .and_then(|s| s.tiles.sign(pos).cloned())
+                    .and_then(|s| tiles::sign(&s.sim, pos))
                     .unwrap_or_default();
                 self.gui.sign = Some(SignEdit {
                     pos,
@@ -927,8 +955,7 @@ impl LiveApp {
                 Action::Menu(op) => {
                     if let Some(s) = &mut self.session {
                         let book = RecipeBook::shared(&s.sim.registry);
-                        let events =
-                            menu::apply(&mut self.gui.menu, op, &mut s.sim, &mut s.tiles, &book);
+                        let events = menu::apply(&mut self.gui.menu, op, &mut s.sim, &book);
                         let reg = s.sim.registry.clone();
                         for e in events {
                             let t = match e {
@@ -942,7 +969,7 @@ impl LiveApp {
                 Action::Chat(line) => self.chat(&line),
                 Action::SignDone(pos, lines) => {
                     if let Some(s) = &mut self.session {
-                        s.tiles.set_sign(pos, lines);
+                        tiles::set_sign(&mut s.sim, pos, lines);
                     }
                 }
                 Action::CloseScreen => {
@@ -1120,6 +1147,10 @@ impl LiveApp {
                 Some(Screen::Title | Screen::Loading(_) | Screen::Worlds | Screen::Create)
             );
         let mut show_hand = self.gui.shows_hand() && !self.gui.hud_hidden;
+        let open_chest = match (self.gui.top(), self.gui.menu.kind) {
+            (Some(Screen::Inventory), MenuKind::Chest(p, _)) => Some(p),
+            _ => None,
+        };
         if let Some(s) = &mut self.session {
             let p = s.sim.player.position;
             let interp = if p.distance(s.prev_pos) > 8.0 {
@@ -1127,7 +1158,7 @@ impl LiveApp {
             } else {
                 s.prev_pos.lerp(p, alpha)
             };
-            let eye = interp + (s.sim.player.eye() - p);
+            let eye = interp + (s.sim.player.eye() - p) + crate::actors::mounted_eye_offset(&s.sim);
             renderer.set_season(s.sim.seasons);
             renderer.sync_world(&mut s.sim.world, eye)?;
             let view = app::View {
@@ -1158,7 +1189,7 @@ impl LiveApp {
                     tick_animations: true,
                 },
             );
-            e.tile_entities = s.tiles.render(&s.sim);
+            e.tile_entities = tiles::render(&s.sim, alpha as f32, open_chest);
             extra = Some(e);
         }
         let debug = {
@@ -1206,7 +1237,6 @@ impl LiveApp {
             info: &self.info,
             debug: Some(&debug),
             preparing: self.preparing.is_some(),
-            tiles: self.session.as_ref().map(|s| &s.tiles as &dyn TileHost),
         };
         let actions = self
             .gui
@@ -1266,6 +1296,69 @@ impl LiveApp {
             }
         }
         self.apply(actions, el)
+    }
+}
+
+/// Move the session to the other dimension and land the player on solid ground.
+fn travel(s: &mut Session, dest: bta_world::portal::PortalDestination) -> Result<()> {
+    s.sim.travel_to(dest)?;
+    let p = s.sim.player.position;
+    let c = bta_world::ChunkPos {
+        x: (p.x.floor() as i32) >> 4,
+        z: (p.z.floor() as i32) >> 4,
+    };
+    s.sim.world.ensure_chunk(c)?;
+    let (x, z) = (p.x.floor() as i32, p.z.floor() as i32);
+    let at = |y| BlockPos { x, y, z };
+    let w = &s.sim.world;
+    let free = |y| {
+        let id = w.block(at(y));
+        !w.blocks.is_collidable(id) && !w.blocks.is_liquid(id)
+    };
+    let top = (w.generator.world_type.height() as i32 - 2).max(2);
+    let start = (p.y.floor() as i32).clamp(1, top);
+    // Nearest standable spot: solid floor with two free blocks above.
+    let landing = (0..top).find_map(|d| {
+        [start - d, start + d].into_iter().find(|&y| {
+            (1..top).contains(&y)
+                && free(y)
+                && free(y + 1)
+                && w.blocks.is_collidable(w.block(at(y - 1)))
+        })
+    });
+    let y = match landing {
+        Some(y) => y,
+        None => {
+            // Carve a pocket on an obsidian floor (`Teleporter.makePortal`'s platform).
+            for dy in 0..2 {
+                s.sim.world.set_block(at(start + dy), 0, 0);
+            }
+            s.sim
+                .world
+                .set_block(at(start - 1), bta_world::ids::OBSIDIAN, 0);
+            start
+        }
+    };
+    s.sim.player.position = glam::DVec3::new(x as f64 + 0.5, f64::from(y), z as f64 + 0.5);
+    s.sim.player.velocity = glam::DVec3::ZERO;
+    s.prev_pos = s.sim.player.position;
+    s.streamer.reset(&s.sim.world, Some(&s.save_root))?;
+    s.fx.reset_world_state();
+    Ok(())
+}
+
+/// The container screen for a `bta_world` screen request. Blast furnaces, trommels
+/// and dispensers come through as `Furnace`/`Chest` requests and get their own menus.
+fn menu_for(sim: &bta_world::Sim, sc: bta_world::sim::Screen) -> MenuKind {
+    use bta_world::sim::Screen as S;
+    match sc {
+        S::Workbench(p) => MenuKind::Workbench(p),
+        S::Chest(p) | S::Furnace(p) if tiles::open_machine(sim, p).is_some() => {
+            MenuKind::Machine(p, tiles::open_machine(sim, p).unwrap())
+        }
+        S::Chest(p) => MenuKind::Chest(p, double_chest(sim, p)),
+        S::Furnace(p) => MenuKind::Furnace(p),
+        S::Inventory => MenuKind::Player,
     }
 }
 

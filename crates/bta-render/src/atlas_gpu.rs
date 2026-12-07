@@ -604,11 +604,12 @@ impl AtlasGpu {
         partial: f32,
         gamma: f32,
         colorized: bool,
+        sky_darkness: Option<u8>,
     ) {
         let key = (
             season.ambient_brightness(partial),
             gamma.clamp(0., 1.),
-            (!colorized).then(|| season.sky_darkness(partial)),
+            (!colorized).then(|| sky_darkness.unwrap_or_else(|| season.sky_darkness(partial))),
         );
         if self.last_light == Some(key) {
             return;

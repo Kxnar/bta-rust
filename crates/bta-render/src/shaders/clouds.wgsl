@@ -22,8 +22,13 @@ struct Cloud {
 @fragment fn cloud_fs(i: Cloud) -> @location(0) vec4f {
     let day = clamp(cos(g.sky_angle.w * 6.2831853) * 2. + 0.5, 0., 1.);
     let daylight = mix(vec3f(0.1, 0.1, 0.15), vec3f(1.), day);
-    let cloud = mix(daylight, g.sunrise.rgb, 0.5 * g.sunrise.a) * i.shade;
-    let fade = clamp((length(i.rel.xz) / g.fog.w - 0.25) / 1.25, 0., 1.);
+    var cloud = mix(daylight, g.sunrise.rgb, 0.5 * g.sunrise.a) * i.shade;
+    // World.getCloudColor: precipitation greys the clouds (k = 1 - rain * 0.95).
+    let rain = g.effects.z;
+    let gray = dot(cloud, vec3f(0.3, 0.59, 0.11)) * 0.6;
+    cloud = mix(vec3f(gray), cloud, 1. - rain * 0.95);
+    // Clouds fade over the full render distance; weather only thins the terrain fog.
+    let fade = clamp((length(i.rel.xz) / g.effects.w - 0.25) / 1.25, 0., 1.);
     return display_color(vec4f(cloud, 0.8 * (1. - fade)));
 }
 

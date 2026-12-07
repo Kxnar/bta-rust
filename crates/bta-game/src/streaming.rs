@@ -64,6 +64,13 @@ pub struct ChunkStreamer {
     pub total_inserted: usize,
 }
 
+/// The region storage of `world`'s own dimension (the Nether lives in `dimensions/1`).
+fn open_storage(world: &World, save_root: Option<&Path>) -> std::io::Result<Option<WorldStorage>> {
+    save_root
+        .map(|root| WorldStorage::open_dimension(root, world.generator.world_type.dimension()))
+        .transpose()
+}
+
 impl ChunkStreamer {
     /// `save_root` is the world's save directory (if any); workers read existing
     /// chunks from it through their own [`WorldStorage`] handle, which shares the
@@ -75,10 +82,8 @@ impl ChunkStreamer {
             .thread_name(|i| format!("bta-chunks-{i}"))
             .build()
             .context("building chunk worker pool")?;
-        let storage = save_root
-            .map(WorldStorage::open)
-            .transpose()
-            .context("opening world storage for chunk workers")?;
+        let storage =
+            open_storage(world, save_root).context("opening world storage for chunk workers")?;
         let (tx, rx) = crossbeam_channel::unbounded();
         Ok(Self {
             pool,
@@ -115,9 +120,7 @@ impl ChunkStreamer {
         self.generator = Arc::new(world.generator.clone());
         self.table = Arc::new(world.blocks.clone());
         self.storage = Arc::new(
-            save_root
-                .map(WorldStorage::open)
-                .transpose()
+            open_storage(world, save_root.map(PathBuf::as_path))
                 .context("reopening world storage for chunk workers")?,
         );
         Ok(())

@@ -312,6 +312,85 @@ impl ParticleSystem {
         self.push(l);
     }
 
+    /// `ParticleExplode` cloud of an `Explosion` (`doExplosionB`): bright puffs and
+    /// large smoke scattered over the blast radius.
+    pub fn explosion(&mut self, center: DVec3) {
+        for _ in 0..16 {
+            let off = DVec3::new(self.spread(2.0), self.spread(2.0), self.spread(2.0));
+            let p = center + off;
+            let mut l = self.base(ParticleKind::Explosion, p, DVec3::ZERO);
+            l.vel = off.normalize_or_zero() * (0.5 / (off.length() + 0.1)) * self.rand() * 0.2;
+            let gray = (self.rand() * 0.3 + 0.7) as f32;
+            l.color = [gray, gray, gray, 1.0];
+            l.size = ((self.rand() * 0.5 + 0.5) * 0.4) as f32;
+            l.max_age = (16.0 / (self.rand() * 0.8 + 0.2)) as u32 + 2;
+            l.gravity = -0.004;
+            l.collide = false;
+            self.push(l);
+            self.smoke(p, 2.5);
+        }
+    }
+
+    /// `ParticleNote`: a coloured note rising off a note block (`pitch` 0..24).
+    pub fn note(&mut self, p: DVec3, pitch: u8) {
+        let mut l = self.base(ParticleKind::Note, p, DVec3::ZERO);
+        let t = f32::from(pitch) / 24.0;
+        let c = |o: f32| ((t + o) * std::f32::consts::TAU).sin() * 0.65 + 0.35;
+        l.color = [
+            c(0.0).max(0.0),
+            c(1.0 / 3.0).max(0.0),
+            c(2.0 / 3.0).max(0.0),
+            1.0,
+        ];
+        l.vel = DVec3::new(0.0, 0.2, 0.0) * 0.01;
+        l.size *= 0.75 * 2.0;
+        l.max_age = 6;
+        l.collide = false;
+        self.push(l);
+    }
+
+    /// A snowflake drifting down from above the camera (snow weather).
+    pub fn snowflake(&mut self, p: DVec3) {
+        let mut l = self.base(ParticleKind::Snowflake, p, DVec3::ZERO);
+        l.vel = DVec3::new(
+            self.spread(0.02),
+            -0.12 - self.rand() * 0.06,
+            self.spread(0.02),
+        );
+        l.gravity = 0.0;
+        l.size = ((self.rand() * 0.5 + 0.5) * 0.12) as f32;
+        l.max_age = 60 + self.rng.next_int_bounded(40) as u32;
+        self.push(l);
+    }
+
+    /// Spawn the client particles for one `bta_world` world particle event.
+    pub fn world_event(&mut self, e: &bta_world::sim::ParticleEvent) {
+        use bta_world::sim::ParticleKind as K;
+        let p = e.position;
+        match e.kind {
+            K::BlockBreak { block, meta } => self.block_destroyed(block_at(p), block, meta),
+            K::Flame => self.flame(p),
+            K::Smoke => self.smoke(p, 1.0),
+            K::Explosion => self.explosion(p),
+            K::Splash => {
+                for _ in 0..8 {
+                    let q = p + DVec3::new(self.spread(0.5), 0.0, self.spread(0.5));
+                    self.splash(q);
+                }
+            }
+            K::Portal => self.portal(p),
+            K::Heart => {
+                for _ in 0..7 {
+                    let q = p + DVec3::new(self.spread(0.5), self.rand() * 0.5, self.spread(0.5));
+                    self.heart(q);
+                }
+            }
+            K::Crit => self.crit(p),
+            K::Note { pitch, .. } => self.note(p, pitch),
+            K::Firefly => self.firefly(p, [0.6, 1.0, 0.3]),
+        }
+    }
+
     /// Advance every particle one game tick.
     pub fn tick(&mut self, world: &World) {
         let solid = |p: DVec3| {
@@ -422,6 +501,33 @@ mod tests {
         let r = ps.render(0.5);
         assert_eq!(r.len(), MAX_PARTICLES);
         assert!(r.iter().all(|p| (0.0..=1.0).contains(&p.age)));
+    }
+
+    #[test]
+    fn world_particle_events_spawn_client_particles() {
+        use bta_world::sim::{ParticleEvent, ParticleKind as K};
+        let mut ps = ParticleSystem::new(3);
+        let at = |kind| ParticleEvent {
+            position: DVec3::new(0.5, 100.5, 0.5),
+            kind,
+        };
+        ps.world_event(&at(K::BlockBreak { block: 1, meta: 0 }));
+        assert_eq!(ps.len(), 64);
+        ps.world_event(&at(K::Explosion));
+        ps.world_event(&at(K::Note {
+            pitch: 12,
+            instrument: 0,
+        }));
+        ps.world_event(&at(K::Flame));
+        let kinds: Vec<_> = ps.render(0.0).iter().map(|p| p.kind).collect();
+        for k in [
+            ParticleKind::Explosion,
+            ParticleKind::LargeSmoke,
+            ParticleKind::Note,
+            ParticleKind::Flame,
+        ] {
+            assert!(kinds.contains(&k), "{k:?}");
+        }
     }
 
     #[test]

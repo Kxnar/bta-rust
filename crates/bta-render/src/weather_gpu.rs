@@ -1,5 +1,10 @@
-//! Rain and snow curtains (`environment/rain.png`, `environment/snow.png`) and
-//! `EntityRendererLightningBolt` ribbons, emitted as blended overlay quads.
+//! Rain curtains (`environment/rain.png`) and `EntityRendererLightningBolt` ribbons,
+//! emitted as blended overlay quads.
+//!
+//! BTA 8.0.1 draws no snow curtains: a snow weather desaturates the sky, thins the
+//! fog and dims sky light, while the falling flakes are client particles spawned per
+//! tick (`ParticleKind::Snowflake`, see `bta-game`'s effects). A capture that never
+//! ticks therefore shows a grey snow sky without flakes, exactly like the Java client.
 use crate::{
     atlas_gpu::misc,
     extra::{LightningBolt, WeatherState},
@@ -51,16 +56,13 @@ pub(crate) fn precipitation(
             if y0 == y1 {
                 continue;
             }
+            // Snow columns (snow weather, or rain over cold biomes) fall as particles.
+            if weather.snow || snow_at(x, z) {
+                continue;
+            }
             let seed = column_seed(x, z);
             rng.set_seed(seed);
-            let snow = weather.snow || snow_at(x, z);
-            let (u_off, v_off, layer) = if snow {
-                let t = ((ticks & 511) as f32 + partial) / 512.;
-                let u = rng.next_double() as f32 + ticks as f32 * 0.01 * rng.next_gaussian() as f32;
-                let v =
-                    rng.next_double() as f32 + ticks as f32 * 0.001 * rng.next_gaussian() as f32;
-                (u, t + v, misc::SNOW)
-            } else {
+            let (u_off, v_off, layer) = {
                 let t = (((ticks + seed) & 31) as f32 + partial) / 32. * (3. + rng.next_float());
                 (0., t, misc::RAIN)
             };

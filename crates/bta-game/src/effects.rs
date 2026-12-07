@@ -200,21 +200,6 @@ pub fn weather_state(sim: &Sim) -> WeatherState {
     }
 }
 
-/// `Sim::atmosphere` already applies `Weather.modifySkyColor`; the renderer desaturates
-/// again from `WeatherState::precipitation`. Pre-apply the inverse of the renderer's
-/// linear map (Sherman-Morrison) so the sky gets BTA's single desaturation.
-pub fn compensate_sky(sky: [f32; 3], precipitation: f32) -> [f32; 3] {
-    let p = precipitation.clamp(0.0, 1.0);
-    if p <= 0.0 {
-        return sky;
-    }
-    let k = 1.0 - p * 0.75;
-    let c = 0.6 * (1.0 - k);
-    let dot = sky[0] * 0.3 + sky[1] * 0.59 + sky[2] * 0.11;
-    let s = c * dot / (k + c);
-    sky.map(|y| ((y - s) / k).max(0.0))
-}
-
 /// Client-side effect state for one play session.
 pub struct ClientEffects {
     pub camera: CameraMode,
@@ -245,6 +230,10 @@ pub struct ClientEffects {
     sound_rng: bta_core::rng::JavaRandom,
     /// `EntityRenderer.rainSoundCounter`.
     rain_sound_counter: i32,
+    /// Blocks whose break debris already came from `Sim::drain_particles` this tick.
+    sim_breaks: Vec<BlockPos>,
+    /// Ticks spent standing in a portal block (drives the `portal.portal` hum).
+    portal_ticks: u32,
 }
 
 impl ClientEffects {
@@ -277,6 +266,27 @@ impl ClientEffects {
             cues: vec![],
             sound_rng: bta_core::rng::JavaRandom::new(seed ^ 0x5eed),
             rain_sound_counter: 0,
+            sim_breaks: vec![],
+            portal_ticks: 0,
+        }
+    }
+
+    /// Take this tick's authoritative world particle events (`Sim::drain_particles`:
+    /// block breaks, spawner flames and smoke, explosions, portal swirls, taming
+    /// hearts, critical hits, note-block notes) into the client particle system.
+    /// Call once per simulation tick, before [`Self::tick`].
+    pub fn absorb_world(&mut self, sim: &mut Sim) {
+        for e in sim.drain_particles() {
+            match e.kind {
+                // Water entry: `tick` plays the splash sound and spawns the full
+                // `handleWaterMovement` bubble/splash burst itself.
+                bta_world::sim::ParticleKind::Splash => continue,
+                bta_world::sim::ParticleKind::BlockBreak { .. } => {
+                    self.sim_breaks.push(block_at(e.position));
+                }
+                _ => {}
+            }
+            self.particles.world_event(&e);
         }
     }
 
@@ -291,6 +301,11 @@ impl ClientEffects {
 
     pub fn hurt_time(&self) -> u8 {
         self.hurt_time
+    }
+
+    /// `timeInPortal` 0..=1; BTA teleports once it reaches 1.
+    pub fn portal_time(&self) -> f32 {
+        self.portal
     }
 
     /// `HudIngame.renderVignette`: converge 1% per rendered frame toward `1 - brightness`.
@@ -373,10 +388,13 @@ impl ClientEffects {
 
         // Block debris and mining fragments.
         for e in events {
-            if let SimEvent::BlockBroken { pos, id } = *e {
+            if let SimEvent::BlockBroken { pos, id } = *e
+                && !self.sim_breaks.contains(&pos)
+            {
                 self.particles.block_destroyed(pos, id, 0);
             }
         }
+        self.sim_breaks.clear();
         if let Some(m) = sim.mining
             && sim.ticks.is_multiple_of(4)
         {
@@ -419,8 +437,16 @@ impl ClientEffects {
                 ));
             }
             self.portal = (self.portal + 0.0125).min(1.0);
+            // BlockPortal's ambient hum while standing in the portal.
+            if self.portal_ticks.is_multiple_of(80) {
+                let pitch = self.sound_rng.next_float() * 0.4 + 0.8;
+                self.cues
+                    .push(SoundCue::at("portal.portal", p.position, 0.5, pitch));
+            }
+            self.portal_ticks += 1;
         } else {
             self.portal = (self.portal - 0.05).max(0.0);
+            self.portal_ticks = 0;
         }
         let now_in_water = water(feet_id);
         if now_in_water && !self.in_water && !p.dead {
@@ -463,8 +489,45 @@ impl ClientEffects {
                 .push(SoundCue::at("random.explode", pos, 2.0, 0.6));
         }
         self.rain_splashes(sim);
+        self.snowfall(sim);
         self.random_display_ticks(sim);
         self.particles.tick(&sim.world);
+    }
+
+    /// Snowfall: BTA draws snow as falling flake particles around the camera rather
+    /// than curtains, `40 * snow^2` per tick in a 10-block box above the ground.
+    fn snowfall(&mut self, sim: &Sim) {
+        let ws = weather_state(sim);
+        if ws.precipitation <= 0.0 {
+            return;
+        }
+        let eye = sim.player.eye();
+        let count = (40.0 * ws.precipitation * ws.precipitation) as usize;
+        for _ in 0..count {
+            let rng = self.particles.rng();
+            let x = eye.x + rng.next_double() * 20.0 - 10.0;
+            let z = eye.z + rng.next_double() * 20.0 - 10.0;
+            let y = eye.y + rng.next_double() * 12.0 - 2.0;
+            let column = BlockPos {
+                x: x.floor() as i32,
+                y: 0,
+                z: z.floor() as i32,
+            };
+            let Some(top) = sim.world.height(column.x, column.z) else {
+                continue;
+            };
+            if y < f64::from(top) {
+                continue;
+            }
+            let snowy = ws.snow
+                || matches!(
+                    sim.precipitation_at(BlockPos { y: top, ..column }),
+                    Some(Weather::Snow | Weather::WinterSnow)
+                );
+            if snowy {
+                self.particles.snowflake(DVec3::new(x, y, z));
+            }
+        }
     }
 
     /// `WorldRenderer.addRainParticles`: `100 * rain^2` splashes within 10 blocks.
@@ -698,10 +761,12 @@ impl ClientEffects {
             lightning: self.bolts.iter().map(|(b, _)| *b).collect(),
             particles: self.particles.render(partial),
             screen,
+            entities: crate::actors::render_states(sim, partial),
             third_person_player: third.then(|| model.clone()).filter(|_| !sim.player.dead),
             preview_player: Some(model),
             animation_tick: opts.tick_animations.then_some(sim.ticks),
             entity_shadows: true,
+            sky_darkness: Some(sim.sky_darkness(partial)),
             ..Default::default()
         }
     }
@@ -744,20 +809,6 @@ mod tests {
         assert!((fx.vignette() - 0.95).abs() < 1e-3);
         assert!((brightness_ramp(15, 0.05) - 1.0).abs() < 1e-6);
         assert!((brightness_ramp(0, 0.05) - 0.05).abs() < 1e-6);
-    }
-
-    #[test]
-    fn sky_compensation_inverts_the_renderer_desaturation() {
-        let sky = [0.4, 0.6, 1.0];
-        for p in [0.0, 0.3, 1.0] {
-            let x = compensate_sky(sky, p);
-            let k = 1.0 - p * 0.75;
-            let gray = (x[0] * 0.3 + x[1] * 0.59 + x[2] * 0.11) * 0.6;
-            let back = x.map(|c| c * k + gray * (1.0 - k));
-            for i in 0..3 {
-                assert!((back[i] - sky[i]).abs() < 1e-5, "{p}: {back:?}");
-            }
-        }
     }
 
     #[test]

@@ -7,9 +7,9 @@ use super::menu::{Button, MenuKind, MenuOp, SlotRef, max_stack};
 use super::recipes::RecipeBook;
 use super::{
     Action, CONTAINER_TEXT, CONTAINER_UV, DOUBLE_CLICK, GRAY, GuiContext, GuiState, Ui, WHITE,
-    draw_stack, item_name, layout,
+    draw_stack, item_name, layout, sheets,
 };
-use crate::tiles::MachineKind;
+use crate::tiles::{self, MachineKind};
 use bta_render::UiSprite;
 use bta_world::{ItemStack, Sim, containers::Container};
 use std::time::Instant;
@@ -108,6 +108,54 @@ pub fn creative_tab(namespace: &str, is_block: bool) -> usize {
 const PALETTE_COLS: usize = 6;
 const PALETTE_ROWS: usize = 6;
 
+/// `CreativeMenuContents.addNaturalTypes`: the first creative page, six to a row
+/// (`None` is a `newLine` gap). The remaining items follow in registry order.
+const NATURAL_PAGE: [Option<&str>; 36] = [
+    Some("grass"),
+    Some("grass_retro"),
+    Some("dirt"),
+    Some("path_dirt"),
+    Some("farmland_dirt"),
+    Some("gravel"),
+    Some("grass_scorched"),
+    Some("dirt_scorched"),
+    Some("dirt_scorched_rich"),
+    Some("mud"),
+    Some("mud_baked"),
+    Some("block_clay"),
+    Some("sand"),
+    Some("brimsand"),
+    Some("brimthaw"),
+    Some("glowstone"),
+    Some("sulfur"),
+    None,
+    Some("ice"),
+    Some("permaice"),
+    Some("block_snow"),
+    Some("layer_snow"),
+    Some("block_ash"),
+    Some("layer_ash"),
+    Some("brick_clay"),
+    Some("stairs_brick_clay"),
+    Some("slab_brick_clay"),
+    Some("boneshale"),
+    Some("bedrock"),
+    Some("obsidian"),
+    Some("magma"),
+    Some("soulsand"),
+    Some("soulschist"),
+    Some("thermal_vent"),
+    Some("ember"),
+    None,
+];
+
+/// A palette gap (`CreativeMenuContents.addGap`): drawn and clicked as nothing.
+const GAP: ItemStack = ItemStack {
+    id: 0,
+    count: 0,
+    meta: 0,
+};
+
 #[derive(Clone, Debug, Default)]
 pub struct CreativeState {
     pub search: String,
@@ -149,6 +197,21 @@ impl CreativeState {
                 items.push(ItemStack::new(i.id, 1));
             }
         }
+        if self.tab == 0 && key.0.is_empty() {
+            let id_of = |name: &str| {
+                let ns = format!("minecraft:block/{name}");
+                reg.items
+                    .iter()
+                    .find(|i| i.namespace_id == ns)
+                    .map(|i| i.id)
+            };
+            let page: Vec<ItemStack> = NATURAL_PAGE
+                .iter()
+                .map(|n| n.and_then(id_of).map_or(GAP, |id| ItemStack::new(id, 1)))
+                .collect();
+            items.retain(|it| !page.iter().any(|p| p.id == it.id));
+            items.splice(0..0, page);
+        }
         self.items = items;
         self.key = Some(key);
         self.page = self.page.min(self.pages() - 1);
@@ -165,7 +228,7 @@ impl CreativeState {
 /// Read-only view of a slot's contents (mirrors `menu::Menu::get`).
 pub fn slot_item(
     st: &GuiState,
-    ctx: &GuiContext<'_>,
+    _ctx: &GuiContext<'_>,
     sim: &Sim,
     slot: SlotRef,
 ) -> Option<ItemStack> {
@@ -193,7 +256,7 @@ pub fn slot_item(
             _ => None,
         },
         SlotRef::Machine(i) => match st.menu.kind {
-            MenuKind::Machine(p, _) => ctx.tiles?.machine(p)?.slots.get(i).copied().flatten(),
+            MenuKind::Machine(p, _) => tiles::machine(sim, p)?.slots.get(i).copied().flatten(),
             _ => None,
         },
         SlotRef::Palette(s) => Some(s),
@@ -221,7 +284,9 @@ fn player_slots(
                     gy + main_y + (j / 9) as f32 * 18.0,
                 )
             };
-            let slot = SlotRef::Inv(i);
+            // The Sim keeps the active hotbar page in 0..9; the panel shows Java's
+            // fixed slot order, so undo the save's `HotbarOffset` rotation.
+            let slot = SlotRef::Inv((i + 36 - st.hotbar_offset % 36) % 36);
             SlotView {
                 slot,
                 x,
@@ -276,6 +341,55 @@ fn armor_and_grid(
     v.push(view(st, ctx, sim, SlotRef::CraftOut, gx + ox, gy + oy));
 }
 
+/// `SlotArmor.getItemIcon`: outline icons in empty armor slots (helmet at the top).
+fn armor_outlines(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim, gx: f32, gy: f32) {
+    const OUTLINES: [&str; 4] = [
+        "item/armor_helmet_outline.png",
+        "item/armor_chestplate_outline.png",
+        "item/armor_leggings_outline.png",
+        "item/armor_boots_outline.png",
+    ];
+    let [ax, ay] = layout::ARMOR;
+    for (k, rel) in OUTLINES.iter().enumerate() {
+        if sim.player.armor[3 - k].is_some() {
+            continue;
+        }
+        if let Some(sprite) = sheets::pixel_sprite(ctx.assets, rel) {
+            ui.pixel_sprite(&sprite, gx + ax, gy + ay + k as f32 * 18.0, 1.0);
+        }
+    }
+}
+
+/// `ScreenInventory.updateOverlayButtons`: the info-overlay toggles above the panel
+/// (11x11 cells, 1 px margin, from `(width / 2 - 88, height / 2 - 93)`), each a 9x9
+/// icon from `inventory.png` at `u = 176, v = 9 + 9 * index`.
+fn overlay_toggles(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
+    let creative = sim.player.creative;
+    let has = |needle| creative || super::has_item_containing(sim, ctx.assets, needle);
+    let mut icons = vec![];
+    if has("tool_compass") {
+        icons.extend([0, 1]);
+    }
+    if has("tool_clock") {
+        icons.push(2);
+    }
+    if has("tool_calendar") {
+        icons.extend([3, 4, 5]);
+    }
+    let x0 = (ui.lw.floor() / 2.0).floor() - 88.0;
+    let y0 = (ui.lh.floor() / 2.0).floor() - 93.0;
+    for (i, &k) in icons.iter().enumerate() {
+        let x = x0 + i as f32 * 12.0 + 1.0;
+        let v = 9.0 + 9.0 * k as f32;
+        ui.sprite_uv(
+            UiSprite::ContainerInventory,
+            [x, y0 + 1.0, 9.0, 9.0],
+            [176.0 / 256.0, v / 256.0, 185.0 / 256.0, (v + 9.0) / 256.0],
+            WHITE,
+        );
+    }
+}
+
 fn preview(ui: &mut Ui<'_>, gx: f32, gy: f32) {
     let s = ui.s;
     let (fx, fy) = (gx + 51.0, gy + 75.0);
@@ -305,9 +419,9 @@ impl GuiState {
         };
         let book = RecipeBook::shared(&sim.registry);
         self.menu.refresh(&book);
-        if self.menu.kind == MenuKind::Player && sim.player.creative {
-            self.menu.kind = MenuKind::Creative;
-        } else if self.menu.kind == MenuKind::Creative && !sim.player.creative {
+        // The inventory key opens `ScreenInventoryCreative` for creative players (see
+        // `live.rs`); a plain `ScreenInventory` stays the survival layout, as in BTA.
+        if self.menu.kind == MenuKind::Creative && !sim.player.creative {
             self.menu.kind = MenuKind::Player;
         }
         ui.world_scrim();
@@ -325,7 +439,28 @@ impl GuiState {
                 ui.text_flat(gx + 86.0, gy + 16.0, "Crafting", CONTAINER_TEXT);
                 preview(ui, gx, gy);
                 armor_and_grid(self, ctx, sim, gx, gy, &mut slots);
+                armor_outlines(ui, ctx, sim, gx, gy);
+                overlay_toggles(ui, ctx, sim);
                 slots.extend(player_slots(self, ctx, sim, gx, gy, 84.0, 142.0));
+                if sim.player.creative {
+                    // A creative player's `inventoryMenu` is `MenuInventoryCreative`:
+                    // `ScreenInventory` draws its palette slots (no slot art) at the
+                    // creative positions beside the survival panel.
+                    self.creative.refresh(ctx, sim);
+                    let per = PALETTE_COLS * PALETTE_ROWS;
+                    let first = self.creative.page * per;
+                    for (i, &it) in self.creative.items.iter().skip(first).take(per).enumerate() {
+                        if it.id == 0 {
+                            continue;
+                        }
+                        slots.push(SlotView {
+                            slot: SlotRef::Palette(it),
+                            x: gx + 184.0 + (i % PALETTE_COLS) as f32 * 18.0,
+                            y: gy + 30.0 + (i / PALETTE_COLS) as f32 * 18.0,
+                            item: Some(it),
+                        });
+                    }
+                }
                 [gx, gy, 176.0, 166.0]
             }
             MenuKind::Creative => self.creative_screen(ui, ctx, sim, &mut slots, out),
@@ -438,7 +573,7 @@ impl GuiState {
                 [gx, gy, 176.0, 166.0]
             }
             MenuKind::Machine(p, kind) => {
-                let machine = ctx.tiles.and_then(|t| t.machine(p)).cloned();
+                let machine = tiles::machine(sim, p);
                 let (h, sheet) = match kind {
                     MachineKind::Trommel => (192.0, "trommel"),
                     MachineKind::BlastFurnace => (166.0, "blastfurnace"),
@@ -614,6 +749,9 @@ impl GuiState {
             let Some(&it) = self.creative.items.get(first + i) else {
                 break;
             };
+            if it.id == 0 {
+                continue;
+            }
             slots.push(SlotView {
                 slot: SlotRef::Palette(it),
                 x: gx + 184.0 + (i % PALETTE_COLS) as f32 * 18.0,

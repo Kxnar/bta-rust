@@ -61,21 +61,94 @@ pub struct PrepareArgs {
     pub cache: Option<PathBuf>,
 }
 
-/// World types accepted on the command line.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
-pub enum WorldTypeArg {
-    Flat,
-    Overworld,
-    Extended,
+/// A BTA 8.0.1 world type on the command line: a short name (`flat`, `overworld`,
+/// `extended`, `winter`, `woods`, `paradise`, `hell`, `floating`, `amplified`,
+/// `inland`, `islands`, `retro`, `classic`, `indev`, `skyblock`, `empty`, `nether`),
+/// an alias (`alpha` = retro, `beta` = beta 1.7.3, `nether-beta`, `nether-skyblock`),
+/// or a full registry key (`overworld.winter`, `minecraft:nether.default`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct WorldTypeArg(pub WorldType);
+
+impl WorldTypeArg {
+    pub const FLAT: Self = Self(WorldType::Flat);
+    pub const OVERWORLD: Self = Self(WorldType::OverworldDefault);
+    pub const EXTENDED: Self = Self(WorldType::OverworldExtended);
+}
+
+impl std::str::FromStr for WorldTypeArg {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, String> {
+        let lower = s.trim().to_ascii_lowercase().replace('-', "_");
+        let k = lower.strip_prefix("minecraft:").unwrap_or(&lower);
+        let t = match k {
+            "flat" | "superflat" => WorldType::Flat,
+            "overworld" | "default" | "normal" => WorldType::OverworldDefault,
+            "extended" => WorldType::OverworldExtended,
+            "winter" => WorldType::OverworldWinter,
+            "woods" => WorldType::OverworldWoods,
+            "paradise" => WorldType::OverworldParadise,
+            "hell" => WorldType::OverworldHell,
+            "floating" => WorldType::OverworldFloating,
+            "amplified" => WorldType::OverworldAmplified,
+            "inland" => WorldType::OverworldInland,
+            "islands" => WorldType::OverworldIslands,
+            "retro" | "alpha" => WorldType::OverworldRetro,
+            "classic" => WorldType::OverworldClassic,
+            "indev" => WorldType::OverworldIndev,
+            "beta" | "beta_173" | "beta173" => WorldType::OverworldBeta173,
+            "skyblock" => WorldType::OverworldSkyblock,
+            "empty" | "void" => WorldType::Empty,
+            "nether" => WorldType::Nether,
+            "nether_beta" | "nether_beta_173" | "nether_beta173" => WorldType::NetherBeta173,
+            "nether_skyblock" => WorldType::NetherSkyblock,
+            other => other.parse::<WorldType>().map_err(|_| {
+                format!(
+                    "unknown world type {s:?} (try flat, overworld, extended, winter, woods, \
+                     paradise, hell, floating, amplified, inland, islands, retro, alpha, beta, \
+                     classic, indev, skyblock, empty, nether, nether-beta or a full key such \
+                     as overworld.winter)"
+                )
+            })?,
+        };
+        Ok(Self(t))
+    }
 }
 
 impl From<WorldTypeArg> for WorldType {
     fn from(v: WorldTypeArg) -> Self {
+        v.0
+    }
+}
+
+/// `--weather`: `WeatherManager.overrideWeather` with BTA's overworld weathers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
+pub enum WeatherArg {
+    Clear,
+    Rain,
+    Snow,
+    Storm,
+    Fog,
+}
+
+impl From<WeatherArg> for bta_world::Weather {
+    fn from(v: WeatherArg) -> Self {
         match v {
-            WorldTypeArg::Flat => WorldType::Flat,
-            WorldTypeArg::Overworld => WorldType::OverworldDefault,
-            WorldTypeArg::Extended => WorldType::OverworldExtended,
+            WeatherArg::Clear => Self::Clear,
+            WeatherArg::Rain => Self::Rain,
+            WeatherArg::Snow => Self::Snow,
+            WeatherArg::Storm => Self::Storm,
+            WeatherArg::Fog => Self::Fog,
         }
+    }
+}
+
+fn dimension(s: &str) -> Result<i32, String> {
+    match s.trim().to_ascii_lowercase().as_str() {
+        "0" | "overworld" => Ok(0),
+        "1" | "-1" | "nether" => Ok(1),
+        other => Err(format!(
+            "unknown dimension {other:?} (0 = overworld, 1 = nether)"
+        )),
     }
 }
 
@@ -100,8 +173,19 @@ pub struct PlayArgs {
     /// Seed for a generated world (or overrides a scenario's generated seed).
     #[arg(long, allow_hyphen_values = true)]
     pub seed: Option<i64>,
-    #[arg(long, value_enum)]
+    /// World type for a generated world (see `WorldTypeArg`: flat, overworld, winter,
+    /// nether, overworld.paradise, ...).
+    #[arg(long)]
     pub world_type: Option<WorldTypeArg>,
+    /// Dimension to play in: 0 overworld, 1 Nether (travels through the save's link).
+    #[arg(long, value_parser = dimension, allow_hyphen_values = true)]
+    pub dimension: Option<i32>,
+    /// Override the weather (`WeatherManager.overrideWeather`, full strength).
+    #[arg(long, value_enum)]
+    pub weather: Option<WeatherArg>,
+    /// Open this screen over the world in headless captures (pause, inventory, creative).
+    #[arg(long, value_enum)]
+    pub screen: Option<app::StartScreen>,
     /// Chunk render distance (4..=32); defaults to the config value.
     #[arg(long, value_parser = render_distance)]
     pub render_distance: Option<u32>,
@@ -170,7 +254,7 @@ pub struct LauncherArgs {
     pub create: Option<String>,
     #[arg(long, allow_hyphen_values = true, requires = "create")]
     pub seed: Option<i64>,
-    #[arg(long, value_enum, requires = "create")]
+    #[arg(long, requires = "create")]
     pub world_type: Option<WorldTypeArg>,
     /// Delete a native world (permanent).
     #[arg(long, value_name = "NAME")]
@@ -193,7 +277,7 @@ pub struct LauncherArgs {
 pub struct BenchArgs {
     #[arg(long, default_value_t = 0, allow_hyphen_values = true)]
     pub seed: i64,
-    #[arg(long, value_enum, default_value = "overworld")]
+    #[arg(long, default_value = "overworld")]
     pub world_type: WorldTypeArg,
     #[arg(long, default_value_t = 8)]
     pub render_distance: u32,
@@ -284,6 +368,9 @@ fn play(a: PlayArgs) -> Result<ExitCode> {
     opts.hud = a.hud || a.f3;
     opts.f3 = a.f3;
     opts.screenshot_dir = a.screenshot_dir.clone();
+    opts.dimension = a.dimension;
+    opts.weather = a.weather.map(Into::into);
+    opts.screen = a.screen;
 
     let load_assets = || -> Result<Option<bta_assets::PreparedAssets>> {
         if a.fallback_registry {
@@ -635,7 +722,7 @@ mod tests {
             panic!()
         };
         assert_eq!(p.seed, Some(-5));
-        assert_eq!(p.world_type, Some(WorldTypeArg::Extended));
+        assert_eq!(p.world_type, Some(WorldTypeArg::EXTENDED));
         assert_eq!(p.camera.unwrap().yaw, -90.0);
         assert!(Cli::try_parse_from(["bta-rust", "play", "--render-distance", "64"]).is_err());
         assert!(
@@ -645,6 +732,67 @@ mod tests {
         Cli::try_parse_from(["bta-rust", "launcher", "--import-prism", "a/b", "--as", "c"])
             .unwrap();
         Cli::try_parse_from(["bta-rust", "bench", "--sim-only", "--frames", "10"]).unwrap();
+    }
+
+    #[test]
+    fn every_world_type_and_visual_parity_flag_parses() {
+        // Exactly what tools/parity/run_visual_parity.py passes for the extended shots.
+        let cli = Cli::try_parse_from([
+            "bta-rust",
+            "play",
+            "--headless",
+            "--seed",
+            "12345",
+            "--world-type",
+            "overworld",
+            "--dimension",
+            "1",
+            "--weather",
+            "rain",
+            "--screen",
+            "inventory",
+        ])
+        .unwrap();
+        let Command::Play(p) = cli.command else {
+            panic!()
+        };
+        assert_eq!(p.dimension, Some(1));
+        assert_eq!(p.weather, Some(WeatherArg::Rain));
+        assert_eq!(p.screen, Some(app::StartScreen::Inventory));
+        for (name, want) in [
+            ("flat", WorldType::Flat),
+            ("overworld", WorldType::OverworldDefault),
+            ("extended", WorldType::OverworldExtended),
+            ("winter", WorldType::OverworldWinter),
+            ("woods", WorldType::OverworldWoods),
+            ("paradise", WorldType::OverworldParadise),
+            ("hell", WorldType::OverworldHell),
+            ("floating", WorldType::OverworldFloating),
+            ("amplified", WorldType::OverworldAmplified),
+            ("inland", WorldType::OverworldInland),
+            ("retro", WorldType::OverworldRetro),
+            ("alpha", WorldType::OverworldRetro),
+            ("beta", WorldType::OverworldBeta173),
+            ("skyblock", WorldType::OverworldSkyblock),
+            ("empty", WorldType::Empty),
+            ("nether", WorldType::Nether),
+            ("nether-beta", WorldType::NetherBeta173),
+            ("overworld.winter", WorldType::OverworldWinter),
+            ("minecraft:nether.default", WorldType::Nether),
+            ("Overworld.Islands", WorldType::OverworldIslands),
+        ] {
+            assert_eq!(
+                name.parse::<WorldTypeArg>(),
+                Ok(WorldTypeArg(want)),
+                "{name}"
+            );
+        }
+        for t in WorldType::ALL {
+            assert_eq!(t.key().parse::<WorldTypeArg>(), Ok(WorldTypeArg(t)));
+        }
+        assert!("moon".parse::<WorldTypeArg>().is_err());
+        assert!(Cli::try_parse_from(["bta-rust", "play", "--dimension", "7"]).is_err());
+        assert!(Cli::try_parse_from(["bta-rust", "play", "--weather", "hail"]).is_err());
     }
 
     #[test]

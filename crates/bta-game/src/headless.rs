@@ -30,6 +30,26 @@ struct Hud<'a> {
     info: &'a SystemInfo,
     debug: &'a DebugInfo,
     f3: bool,
+    /// Screen drawn over the HUD (`BtaVisualOracle` `screen`).
+    screen: Option<app::StartScreen>,
+    /// Saved player fields (pause-screen score, inventory hotbar page).
+    saved: app::SavedPlayerInfo,
+}
+
+/// The GUI stack and container menu for a headless `--screen`.
+fn open_screen(gui: &mut GuiState, screen: app::StartScreen) {
+    use crate::gui::{Screen, menu::MenuKind};
+    match screen {
+        app::StartScreen::Pause => gui.stack = vec![Screen::Pause],
+        app::StartScreen::Inventory => {
+            gui.menu.kind = MenuKind::Player;
+            gui.stack = vec![Screen::Inventory];
+        }
+        app::StartScreen::Creative => {
+            gui.menu.kind = MenuKind::Creative;
+            gui.stack = vec![Screen::Inventory];
+        }
+    }
 }
 
 /// Draw the HUD (optionally with F3) for a headless frame.
@@ -43,6 +63,11 @@ fn hud_list(
     let mut list = UiDrawList::new();
     let mut gui = GuiState::default();
     gui.show_f3 = hud.f3;
+    gui.score = hud.saved.score;
+    gui.hotbar_offset = hud.saved.hotbar_offset;
+    if let Some(screen) = hud.screen {
+        open_screen(&mut gui, screen);
+    }
     let mut config = GameConfig::default();
     let icon = |id| renderer.item_icon_layer(id);
     let measure = |t: &str| renderer.measure_text(t, 1.0);
@@ -55,9 +80,14 @@ fn hud_list(
         info: hud.info,
         debug: Some(hud.debug),
         preparing: false,
-        tiles: None,
     };
-    gui.draw(&mut list, w as f32, h as f32, &UiInput::default(), &mut ctx);
+    // The oracle never moves the cursor: LWJGL's (0, 0) is the bottom-left corner,
+    // which is where `ScreenInventory` aims the player preview.
+    let input = UiInput {
+        mouse: [0.0, h as f32],
+        ..UiInput::default()
+    };
+    gui.draw(&mut list, w as f32, h as f32, &input, &mut ctx);
     list
 }
 
@@ -273,7 +303,9 @@ pub fn run_headless(
     let frames = opts.frames.unwrap_or(10).max(1);
     let warmup = 2.min(frames - 1);
     let mut fx = ClientEffects::new(&sim);
-    if opts.hud {
+    let draw_hud = opts.hud || opts.screen.is_some();
+    let saved = app::saved_player_info(&save_root);
+    if draw_hud {
         // BtaVisualOracle renders its settle frames (HudIngame converging the
         // vignette) before the capture; match the same total frame count.
         fx.settle_vignette(&sim, effects::ORACLE_CAPTURE_FRAMES.saturating_sub(frames));
@@ -283,10 +315,12 @@ pub fn run_headless(
     let mut last: Option<FrameStats> = None;
     for i in 0..frames {
         let debug = debug_info(last.as_ref(), &times, &sim, opts.render_distance);
-        let hud = opts.hud.then_some(Hud {
+        let hud = draw_hud.then_some(Hud {
             info: &info,
             debug: &debug,
             f3: opts.f3,
+            screen: opts.screen,
+            saved,
         });
         let stats = render_view(
             &mut renderer,
@@ -295,7 +329,7 @@ pub fn run_headless(
             &mut fx,
             opts.fov,
             opts.render_distance,
-            opts.hud,
+            draw_hud,
             hud,
         )?;
         if i >= warmup {
@@ -432,6 +466,8 @@ pub fn run_rendered_scenario(
                 info: &info,
                 debug: &debug,
                 f3: opts.f3,
+                screen: None,
+                saved: app::SavedPlayerInfo::default(),
             });
             stats = Some(render_view(
                 &mut renderer,
@@ -797,7 +833,7 @@ mod tests {
 mod gallery {
     use super::*;
     use crate::gui::{Screen, menu::MenuKind, screens::SignEdit};
-    use crate::tiles::{ClientTiles, Machine, MachineKind};
+    use crate::tiles::{self, Machine, MachineKind};
     use bta_world::{BlockPos, ItemStack, inventory::block_item};
 
     fn find_item(reg: &bta_core::registry::RegistryBundle, needle: &str) -> Option<u16> {
@@ -1093,7 +1129,6 @@ mod gallery {
         ];
         r.set_season(sim.seasons);
         r.flush_all_meshes(&mut sim.world, sim.player.eye())?;
-        let mut tiles = ClientTiles::default();
         let reg = sim.registry.clone();
         let item = |ns: &str| find_item(&reg, ns);
         let mut blast = Machine::new(MachineKind::BlastFurnace);
@@ -1101,15 +1136,19 @@ mod gallery {
         blast.slots[2] = item("item/nethercoal").map(|id| ItemStack::new(id, 5));
         blast.slots[3] = item("item/ingot_steel").map(|id| ItemStack::new(id, 3));
         (blast.burn_ticks, blast.max_burn_ticks, blast.cook_ticks) = (900, 1600, 60);
-        tiles.insert_machine(machine_pos(0), blast);
+        sim.world
+            .set_block(machine_pos(0), tiles::BLAST_FURNACE_IDLE, 0);
+        tiles::put_machine(&mut sim, machine_pos(0), &blast);
         let mut trommel = Machine::new(MachineKind::Trommel);
         trommel.slots[0] = block("gravel").map(|id| ItemStack::new(id, 32));
         trommel.slots[4] = item("item/coal").map(|id| ItemStack::new(id, 8));
         (trommel.burn_ticks, trommel.max_burn_ticks) = (700, 1600);
-        tiles.insert_machine(machine_pos(1), trommel);
+        sim.world.set_block(machine_pos(1), tiles::TROMMEL_IDLE, 0);
+        tiles::put_machine(&mut sim, machine_pos(1), &trommel);
         let mut disp = Machine::new(MachineKind::Dispenser);
         disp.slots[4] = item("ammo_arrow").map(|id| ItemStack::new(id, 64));
-        tiles.insert_machine(machine_pos(2), disp);
+        sim.world.set_block(machine_pos(2), tiles::DISPENSER, 0);
+        tiles::put_machine(&mut sim, machine_pos(2), &disp);
         let fx = crate::effects::ClientEffects::new(&sim);
         let mut out = vec![];
         for s in shots {
@@ -1151,7 +1190,6 @@ mod gallery {
                 info: &info,
                 debug: Some(&debug),
                 preparing: false,
-                tiles: Some(&tiles),
             };
             gui.draw(&mut list, width as f32, height as f32, &input, &mut ctx);
             r.set_extra_state(fx.render_state(&sim, 0.0, Default::default()));
@@ -1180,11 +1218,12 @@ mod gallery {
 
     const ORIGIN: BlockPos = BlockPos { x: 0, y: 0, z: 0 };
 
+    /// Machine tile entities live in the (loaded) spawn chunk, under the floor.
     fn machine_pos(i: i32) -> BlockPos {
         BlockPos {
-            x: 1000 + i,
-            y: 0,
-            z: 0,
+            x: 2 + i,
+            y: 1,
+            z: 2,
         }
     }
 
