@@ -32,6 +32,7 @@ fn connects(id: u16, d: Direction, m: u8) -> bool {
         | 434
         | 500
         | 501
+        | 512
         | 542 => true,
         _ => plate(id) || block_props::is_button(id),
     }
@@ -63,6 +64,14 @@ fn emits(w: &World, p: BlockPos, side: Direction, strong: bool, wires: bool) -> 
     match id {
         434 => !strong,
         501 => true,
+        512 => {
+            side == [
+                Direction::South,
+                Direction::West,
+                Direction::North,
+                Direction::East,
+            ][usize::from(m & 3)]
+        }
         542 => m & 8 != 0 && (!strong || side == Direction::Up),
         LEVER_COBBLE_STONE => m & 16 != 0 && (!strong || side == support(m & 15).opposite()),
         id if block_props::is_button(id) => {

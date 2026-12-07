@@ -19,6 +19,7 @@ use crate::{
 use bta_core::registry::RegistryBundle;
 use glam::DVec3;
 use std::{collections::BTreeSet, io, sync::Arc};
+pub use tiles::{BasketItems, FlagCanvas};
 pub const TICKS_PER_SECOND: u32 = 20;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SimEvent {
@@ -40,6 +41,14 @@ pub struct Mining {
     pub block: u16,
     pub progress: f32,
 }
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub enum PlacementMode {
+    #[default]
+    Default,
+    Auto,
+    Horizontal,
+    Vertical,
+}
 pub struct Sim {
     pub world: World,
     pub player: Player,
@@ -52,6 +61,10 @@ pub struct Sim {
     pub entities: Entities,
     pub registry: Arc<RegistryBundle>,
     pub mining: Option<Mining>,
+    pub item_clumping: bool,
+    pub placement_mode: PlacementMode,
+    pub easy_bridge: bool,
+    feedback: Vec<String>,
     pub screen: Option<Screen>,
     pub ticks: u64,
     pending: BTreeSet<BlockPos>,
@@ -65,6 +78,7 @@ pub struct Sim {
     sounds: Vec<(BlockPos, &'static str)>,
     progress: progression::Progress,
     bed_spawn: Option<BlockPos>,
+    seated: Option<BlockPos>,
     cart_screen: Option<u64>,
     mounted: Option<u64>,
     spawn_rng: bta_core::rng::JavaRandom,
@@ -128,11 +142,17 @@ impl Sim {
             bed_spawn,
             fog_brightness: Default::default(),
             clouds: atmosphere::Clouds::new(world.generator.seed),
-            spawn_position: bed_spawn.map_or(p, |b| effects::center(b) + DVec3::Y * 0.5),
+            spawn_position: p,
             death_processed: false,
             drop_rng: bta_core::rng::JavaRandom::new(world.generator.seed),
             sounds: Vec::new(),
             progress: progression::Progress::read(&original_player),
+            seated: original_player
+                .get_int("BtaRustSeatX")
+                .zip(original_player.get_int("BtaRustSeatY"))
+                .zip(original_player.get_int("BtaRustSeatZ"))
+                .map(|((x, y), z)| BlockPos { x, y, z })
+                .filter(|&p| world.block(p) == 611),
             cart_screen: None,
             mounted: None,
             spawn_rng: bta_core::rng::JavaRandom::new(world.generator.seed),
@@ -154,6 +174,10 @@ impl Sim {
             entities,
             registry,
             mining: None,
+            item_clumping: true,
+            placement_mode: PlacementMode::Default,
+            easy_bridge: true,
+            feedback: Vec::new(),
             screen: None,
             ticks: 0,
             pending: Default::default(),
@@ -175,6 +199,19 @@ impl Sim {
             crate::save_state::write_player(&self.original_player, &self.player, &self.inventory);
         if let bta_core::nbt::NbtTag::Compound(fields) = &mut tag {
             self.progress.save(fields);
+            for (i, key) in ["BtaRustSeatX", "BtaRustSeatY", "BtaRustSeatZ"]
+                .into_iter()
+                .enumerate()
+            {
+                if let Some(pos) = self.seated {
+                    fields.insert(
+                        key.into(),
+                        bta_core::nbt::NbtTag::Int([pos.x, pos.y, pos.z][i]),
+                    );
+                } else {
+                    fields.remove(key);
+                }
+            }
             if let Some(p) = self.bed_spawn {
                 for (k, n) in [("SpawnX", p.x), ("SpawnY", p.y), ("SpawnZ", p.z)] {
                     fields.insert(k.into(), bta_core::nbt::NbtTag::Int(n));
@@ -231,6 +268,8 @@ impl Sim {
                 "invalid portal destination",
             ));
         }
+        self.dismount();
+        self.wake_up();
         self.save_dirty_chunks()?;
         let storage = self
             .world
@@ -356,6 +395,43 @@ impl Sim {
         &self.sounds
     }
 
+    /// Supporting block and outward face for the bridge placement preview.
+    pub fn easy_bridge_target(&self) -> Option<(BlockPos, Direction)> {
+        if !self.inventory.held().is_some_and(|s| {
+            placed_block(&self.registry, s.id)
+                .is_some_and(|id| self.world.blocks.palette.contains(&id))
+        }) || !self.easy_bridge
+            || !self.player.grounded
+            || self.player.pitch <= 45.
+            || self.target().is_some()
+        {
+            return None;
+        }
+        let look = self.player.look();
+        let face = if look.x.abs() > look.z.abs() {
+            if look.x > 0. {
+                Direction::East
+            } else {
+                Direction::West
+            }
+        } else if look.z > 0. {
+            Direction::South
+        } else {
+            Direction::North
+        };
+        let feet = self.player.position;
+        let below = entities::tile(feet - DVec3::Y * 0.25);
+        let target = if self.world.block(below) == AIR {
+            below
+        } else {
+            below.offset(face)
+        };
+        let support = target.offset(face.opposite());
+        (self.world.contains(target)
+            && self.world.blocks.is_solid(self.world.block(support))
+            && self.world.blocks.is_replaceable(self.world.block(target)))
+        .then_some((support, face))
+    }
     pub fn target(&self) -> Option<RaycastHit> {
         physics::raycast_block(
             &self.world,
@@ -371,7 +447,7 @@ impl Sim {
         {
             return false;
         }
-        self.inventory.slots[self.inventory.selected as usize] =
+        self.inventory.slots[self.inventory.active_slot_index()] =
             Some(ItemStack::new(block_item(&self.registry, id), 64));
         true
     }
@@ -447,7 +523,7 @@ impl Sim {
             InputCommand::Respawn => {
                 if self.player.dead {
                     let armor = self.player.armor;
-                    self.player = Player::new(self.spawn_position);
+                    self.player = Player::new(self.respawn_position());
                     if self.rule("keepInventory") {
                         self.player.armor = armor;
                         self.player.refresh_armor();
@@ -475,7 +551,22 @@ impl Sim {
                     self.player.flying = false;
                 }
             }
-            InputCommand::ToggleFly => {
+            InputCommand::CycleHotbarRow { reverse } => self.inventory.cycle_hotbar_row(reverse),
+            InputCommand::SetFlightSpeed(v) => {
+                if v.is_finite() {
+                    self.player.flight_speed = v.clamp(0., 5.);
+                }
+            }
+            InputCommand::SetFlightSmoothness(s) => {
+                if s.is_finite() {
+                    self.player.flight_smoothness = s.clamp(0., 1.);
+                }
+            }
+            InputCommand::FireBouncyCannonball => {
+                self.fire_bouncy_cannonball();
+            }
+            InputCommand::WakeUp => self.wake_up(),
+            InputCommand::ToggleFly | InputCommand::ToggleNoclip => {
                 if self.player.creative {
                     self.player.flying = !self.player.flying;
                     self.player.velocity.y = 0.;
@@ -513,6 +604,8 @@ impl Sim {
             InputCommand::Teleport(p) => {
                 let pos = DVec3::from(p);
                 if pos.is_finite() && pos.abs().max_element() < 30_000_000. {
+                    self.wake_up();
+                    self.dismount();
                     self.player.fall_distance = 0.;
                     self.player.position = pos;
                     self.player.velocity = DVec3::ZERO;
@@ -562,6 +655,24 @@ impl Sim {
         let center = DVec3::new(p.x as f64 + 0.5, p.y as f64 + 0.25, p.z as f64 + 0.5);
         if let Some(container) = self.world.container(p) {
             let mut items = container.slots();
+            if let Container::Basket { items: contents } = &container {
+                for (&(id, meta), &count) in contents {
+                    let mut left = count;
+                    let limit = u32::from(inventory::maximum(&self.registry, id));
+                    while left > 0 {
+                        let n = left.min(limit);
+                        items.push(Some(ItemStack {
+                            id,
+                            meta,
+                            count: n as u16,
+                        }));
+                        left -= n;
+                    }
+                }
+            }
+            if let Container::MeshGold { filter } = &container {
+                items.push(*filter);
+            }
             if let Container::Jukebox(Some(record)) = container {
                 items.push(Some(ItemStack::new(record, 1)));
             }
@@ -592,6 +703,34 @@ impl Sim {
             }
         }
         if self.world.set_block(p, AIR, 0) {
+            if (280..=287).contains(&id)
+                && !self.player.creative
+                && self.rule("treecapitator")
+                && self.inventory.held().is_some_and(|s| {
+                    matches!(
+                        s.id,
+                        TOOL_AXE_WOOD
+                            | TOOL_AXE_STONE
+                            | TOOL_AXE_GOLD
+                            | TOOL_AXE_IRON
+                            | TOOL_AXE_DIAMOND
+                            | TOOL_AXE_STEEL
+                    )
+                })
+            {
+                let mut q = p.offset(Direction::Up);
+                while self.world.block(q) == id {
+                    let stack = ItemStack {
+                        id: block_item(&self.registry, id),
+                        meta: self.world.meta(q) as i16,
+                        count: 1,
+                    };
+                    self.world.set_block(q, AIR, 0);
+                    self.drop_stack(stack, effects::center(q), DVec3::Y * 0.12);
+                    events.push(SimEvent::BlockBroken { pos: q, id });
+                    q = q.offset(Direction::Up);
+                }
+            }
             self.item_stat(id, "mined", 1);
             self.particle(
                 ParticleKind::BlockBreak {
@@ -625,6 +764,8 @@ impl Sim {
         if !self.player.dead || self.death_processed {
             return;
         }
+        self.wake_up();
+        self.dismount();
         self.death_processed = true;
         self.screen = None;
         self.mining = None;
@@ -646,10 +787,20 @@ impl Sim {
         }
     }
     fn use_held_item(&mut self) -> bool {
+        if let Some(held) = self
+            .inventory
+            .held()
+            .filter(|s| matches!(s.id, QUIVER | QUIVER_GOLD))
+        {
+            self.inventory.slots[self.inventory.active_slot_index()] =
+                self.player.armor[1].replace(held);
+            self.player.refresh_armor();
+            return true;
+        }
         if let Some(held) = self.inventory.held()
             && let Some(piece) = crate::inventory::armor_properties(held.id)
         {
-            self.inventory.slots[self.inventory.selected as usize] =
+            self.inventory.slots[self.inventory.active_slot_index()] =
                 self.player.armor[piece.slot].replace(held);
             self.player.refresh_armor();
             return true;
@@ -676,7 +827,7 @@ impl Sim {
         if stack.id == crate::ids::FOOD_STEW_MUSHROOM {
             let bowl = ItemStack::new(crate::ids::BOWL, 1);
             if self.inventory.held().is_none() {
-                self.inventory.slots[self.inventory.selected as usize] = Some(bowl);
+                self.inventory.slots[self.inventory.active_slot_index()] = Some(bowl);
                 return true;
             }
             if self.inventory.insert(bowl, &self.registry) > 0 {
@@ -689,6 +840,9 @@ impl Sim {
         let p = hit.pos;
         let id = self.world.block(p);
         let meta = self.world.meta(p);
+        if self.paint_block(p) || self.use_special_tile(p) {
+            return;
+        }
         if id == 610 && !self.player.crouched {
             self.sleep_at(p);
             return;
@@ -697,8 +851,14 @@ impl Sim {
             return;
         }
         if id == NOTE_BLOCK {
-            let n = meta & !63 | (((meta & 63) + if self.player.crouched { 24 } else { 1 }) % 25);
+            let note = match self.world.container(p) {
+                Some(Container::NoteBlock { note }) => note,
+                _ => meta & 63,
+            };
+            let n = meta & !63 | ((note + if self.player.crouched { 24 } else { 1 }) % 25);
             self.world.set_block(p, id, n);
+            self.world
+                .set_container(p, Container::NoteBlock { note: n & 63 });
             self.play_note(p, n);
             return;
         }
@@ -756,12 +916,13 @@ impl Sim {
         }
         if !self.player.crouched {
             match id {
-                CAKE if self.player.health < 20 => {
-                    self.player.heal(3);
-                    if meta >= 5 {
+                CAKE | PUMPKIN_PIE if self.player.health < 20 => {
+                    let (slices, hp) = if id == CAKE { (6, 3) } else { (4, 5) };
+                    self.player.heal(hp);
+                    if meta >= slices - 1 {
                         self.world.set_block(p, AIR, 0);
                     } else {
-                        self.world.set_block(p, CAKE, meta + 1);
+                        self.world.set_block(p, id, meta + 1);
                     }
                     return;
                 }
@@ -843,7 +1004,8 @@ impl Sim {
                         .iter()
                         .find(|i| i.id == stack.id)
                         .map_or(64, |i| i.max_damage);
-                    let slot = &mut self.inventory.slots[self.inventory.selected as usize];
+                    let i = self.inventory.active_slot_index();
+                    let slot = &mut self.inventory.slots[i];
                     if let Some(s) = slot {
                         s.meta += 1;
                         if s.meta as u16 > limit {
@@ -858,6 +1020,11 @@ impl Sim {
             }
             return;
         }
+        self.place_held_block(hit, stack, events);
+    }
+    fn place_held_block(&mut self, hit: RaycastHit, stack: ItemStack, events: &mut Vec<SimEvent>) {
+        let p = hit.pos;
+        let meta = self.world.meta(p);
         let Some(mut id) = placed_block(&self.registry, stack.id) else {
             return;
         };
@@ -904,7 +1071,38 @@ impl Sim {
         let rotation = ((self.player.yaw / 90.).round() as i32).rem_euclid(4) as u8;
         let upper = hit.face == Direction::Down
             || (Direction::HORIZONTAL.contains(&hit.face) && hit_y > 0.5);
+        let place_face = match self.placement_mode {
+            PlacementMode::Default => hit.face,
+            PlacementMode::Auto if self.player.pitch.abs() > 45. => {
+                if self.player.pitch > 0. {
+                    Direction::Up
+                } else {
+                    Direction::Down
+                }
+            }
+            PlacementMode::Horizontal | PlacementMode::Auto => [
+                Direction::North,
+                Direction::East,
+                Direction::South,
+                Direction::West,
+            ][rotation as usize],
+            PlacementMode::Vertical => {
+                if self.player.pitch >= 0. {
+                    Direction::Up
+                } else {
+                    Direction::Down
+                }
+            }
+        };
         let meta = match id {
+            280..=287 => {
+                data & !12
+                    | match place_face {
+                        Direction::East | Direction::West => 4,
+                        Direction::North | Direction::South => 8,
+                        _ => 0,
+                    }
+            }
             id if block_props::is_slab(id) => data & !3 | if upper { 2 } else { 0 },
             id if block_props::is_stairs(id) => {
                 [2, 1, 3, 0][rotation as usize] | if upper { 8 } else { 0 }
@@ -977,11 +1175,17 @@ impl Sim {
                     }
             }
             610 => rotation,
+            70 if hit.face.is_horizontal() && self.world.blocks.is_solid(self.world.block(p)) => {
+                hit.face as u8
+            }
+            70 => return,
+            512 => rotation & 1,
+            550 => (hit.face as u8) << 1,
             REPEATER_IDLE | REPEATER_ACTIVE => (rotation + 2) & 3,
             290..=300 => data | 1,
             id if redstone::plate(id) => (hit.face.opposite() as u8) << 1 | data & 0xf0,
-            500 | 520 | 521 | DISPENSER => {
-                hit.face as u8
+            500 | 520 | 521 | 561 | DISPENSER => {
+                place_face as u8
                     | if id == 521 {
                         136
                     } else if id == 520 {
@@ -1000,7 +1204,7 @@ impl Sim {
             self.world.blocks.is_collidable(id)
                 && physics::bounds_at(&self.world, p, id, meta).intersects(&self.player.bounds())
         };
-        if id == CAKE
+        if matches!(id, CAKE | PUMPKIN_PIE)
             && !self
                 .world
                 .blocks
@@ -1235,7 +1439,7 @@ impl Sim {
         let mut dest = self.player.position;
         for cmd in &input.commands {
             if matches!(cmd, InputCommand::Respawn) && self.player.dead {
-                dest = self.spawn_position;
+                dest = self.bed_spawn.map_or(self.spawn_position, effects::center);
             }
             if let InputCommand::Teleport(p) = cmd {
                 let v = DVec3::from(*p);
@@ -1257,8 +1461,14 @@ impl Sim {
         for cmd in input.commands.iter().cloned() {
             self.command(cmd)
         }
+        let was_sleeping = self.player.sleeping;
         let old = self.player.position;
-        self.player.tick(&self.world, &input);
+        if self.seated.is_some_and(|p| self.world.block(p) != 611) {
+            self.seated = None;
+        }
+        if !self.player.sleeping && self.seated.is_none() {
+            self.player.tick(&self.world, &input);
+        }
         self.on_death();
         let mut events = Vec::new();
         let old_feet = old.floor().as_ivec3();
@@ -1282,7 +1492,8 @@ impl Sim {
         } else {
             None
         };
-        if !self.player.dead && self.screen.is_none() && input.attack_held {
+        if !self.player.dead && !self.player.sleeping && self.screen.is_none() && input.attack_held
+        {
             if let Some((id, kind)) = actor {
                 self.mining = None;
                 self.attack_actor(id, kind);
@@ -1294,13 +1505,23 @@ impl Sim {
         } else {
             self.mining = None;
         }
-        if !self.player.dead && self.screen.is_none() && input.use_pressed {
+        if !self.player.dead && !self.player.sleeping && self.screen.is_none() && input.use_pressed
+        {
             let used = actor.is_some_and(|(id, kind)| self.use_actor(id, kind))
                 || self.use_bucket()
                 || self.launch_held();
             if !used {
                 if let Some(hit) = hit {
                     self.use_block(hit, &mut events);
+                } else if let Some((pos, face)) = self.easy_bridge_target()
+                    && let Some(stack) = self.inventory.held()
+                {
+                    let hit = RaycastHit {
+                        pos,
+                        face,
+                        distance: self.player.eye().distance(effects::center(pos)),
+                    };
+                    self.place_held_block(hit, stack, &mut events);
                 } else {
                     self.use_held_item();
                 }
@@ -1349,6 +1570,9 @@ impl Sim {
         if let Some(s) = &mut self.world.storage {
             s.level.time = self.seasons.time;
             s.level.total_time = s.level.total_time.wrapping_add(1);
+        }
+        if was_sleeping {
+            self.tick_sleep();
         }
         let cycling = self.rule_or("doWeatherCycle", true);
         self.weather_manager.tick(
@@ -1403,22 +1627,26 @@ impl Sim {
             .entities
             .update_hostiles(&self.world, &mut self.player, self.ticks)
         {
-            self.explode(pos, power);
+            self.explode_with_terrain(pos, power, self.rule_or("mobGriefing", true));
         }
 
-        for (pos, size) in self.entities.tick_extra(&mut self.world, &mut self.player) {
-            self.explode(pos, size);
+        let mob_griefing = self.rule_or("mobGriefing", true);
+        for (pos, size, from_mob) in self.entities.tick_extra(&mut self.world, &mut self.player) {
+            self.explode_with_terrain(pos, size, !from_mob || mob_griefing);
         }
         for (kind, pos) in self.entities.ambient_particles() {
             self.particle(kind, pos);
         }
-        self.entities.animals(&mut self.world);
+        self.entities.animals(&mut self.world, mob_griefing);
         self.natural_spawning();
         let pickup_position = if self.player.dead {
             DVec3::splat(f64::INFINITY)
         } else {
             self.player.position
         };
+        if self.item_clumping {
+            self.entities.clump_drops(&self.registry);
+        }
         for stack in self.entities.tick(
             &self.world,
             pickup_position,

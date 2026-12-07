@@ -7,6 +7,11 @@ impl Sim {
     }
     pub fn dismount(&mut self) {
         self.mounted = None;
+        if let Some(pos) = self.seated.take() {
+            self.world
+                .set_container(pos, Container::Seat { occupied: false });
+            self.player.position = effects::center(pos) + DVec3::Y * 0.5;
+        }
     }
     pub(super) fn actor_target(&self, hit: Option<RaycastHit>) -> Option<(u64, WorldEntityKind)> {
         self.entities.target_entity(
@@ -55,6 +60,7 @@ impl Sim {
             }
         }
         if self.entities.hurt_actor(id, species, damage, push) {
+            self.player.score = self.player.score.saturating_add(species.kill_score());
             self.count_stat("minecraft:kills_mob", 1);
             if matches!(
                 species,
@@ -234,7 +240,19 @@ impl Sim {
 }
 
 impl Sim {
+    /// Fire the optional bouncing projectile using the same loaded cannon and wear rules.
+    pub fn fire_bouncy_cannonball(&mut self) -> bool {
+        !self.player.dead
+            && self
+                .inventory
+                .held()
+                .is_some_and(|s| s.id == HANDCANNON_LOADED)
+            && self.launch_projectile(true)
+    }
     pub(super) fn launch_held(&mut self) -> bool {
+        self.launch_projectile(false)
+    }
+    fn launch_projectile(&mut self, bouncy: bool) -> bool {
         use WorldEntityKind::*;
         let Some(item) = self.inventory.held() else {
             return false;
@@ -243,25 +261,70 @@ impl Sim {
             16460 => Snowball,
             16472 => Egg,
             16514 => Pebble,
-            16389 => {
-                let Some((index, kind)) =
-                    [(16568, FlamingArrow), (16507, GoldenArrow), (16390, Arrow)]
-                        .into_iter()
-                        .find_map(|(id, k)| {
-                            self.inventory
-                                .slots
-                                .iter()
-                                .position(|s| s.is_some_and(|s| s.id == id))
-                                .map(|i| (i, k))
-                        })
-                else {
-                    return true;
-                };
-                if !self.player.creative {
-                    inventory::consume(&mut self.inventory.slots[index], 1);
-                    self.damage_held(1);
+            HANDCANNON_UNLOADED => {
+                if let Some(i) = self
+                    .inventory
+                    .slots
+                    .iter()
+                    .position(|s| s.is_some_and(|s| s.id == CHARGE_EXPLOSIVE))
+                {
+                    inventory::consume(&mut self.inventory.slots[i], 1);
+                    self.inventory.slots[self.inventory.active_slot_index()] = Some(ItemStack {
+                        id: HANDCANNON_LOADED,
+                        ..item
+                    });
+                    self.sounds
+                        .push((entities::tile(self.player.position), "random.click"));
                 }
-                kind
+                return true;
+            }
+            HANDCANNON_LOADED => {
+                let wear = item.meta.saturating_add(i16::from(!self.player.creative));
+                self.inventory.slots[self.inventory.active_slot_index()] =
+                    (wear <= 100).then_some(ItemStack {
+                        id: HANDCANNON_UNLOADED,
+                        meta: wear,
+                        ..item
+                    });
+                self.player.velocity -= self.player.look() * 0.25;
+                Cannonball
+            }
+            16389 => {
+                let quiver = self.player.armor[1]
+                    .iter_mut()
+                    .chain(self.inventory.slots.iter_mut().flatten())
+                    .find(|s| s.id == QUIVER_GOLD || (s.id == QUIVER && s.meta < 192));
+                if let Some(q) = quiver {
+                    let arrow = if q.id == QUIVER_GOLD {
+                        PurpleArrow
+                    } else {
+                        if !self.player.creative {
+                            q.meta += 1;
+                        }
+                        Arrow
+                    };
+                    self.damage_held(1);
+                    arrow
+                } else {
+                    let Some((index, kind)) =
+                        [(16568, FlamingArrow), (16507, GoldenArrow), (16390, Arrow)]
+                            .into_iter()
+                            .find_map(|(id, k)| {
+                                self.inventory
+                                    .slots
+                                    .iter()
+                                    .position(|s| s.is_some_and(|s| s.id == id))
+                                    .map(|i| (i, k))
+                            })
+                    else {
+                        return true;
+                    };
+                    if !self.player.creative {
+                        inventory::consume(&mut self.inventory.slots[index], 1);
+                        self.damage_held(1);
+                    }
+                    kind
+                }
             }
             16474 => {
                 if self.entities.reel_bobber(self.player.position) {
@@ -278,9 +341,23 @@ impl Sim {
             self.drop_rng.next_gaussian(),
             self.drop_rng.next_gaussian(),
         ) * 0.0075;
-        let id = self
-            .entities
-            .spawn_extended(kind, from, (self.player.look() + scatter) * 1.5);
+        let direction = self.player.look() + scatter;
+        let (from, velocity) = if bouncy {
+            (
+                from + direction * 0.88,
+                direction.normalize_or_zero() * 0.75,
+            )
+        } else {
+            (
+                from,
+                direction * if kind == Cannonball { 0.88 } else { 1.5 },
+            )
+        };
+        let id = if bouncy {
+            self.entities.spawn_bouncy_cannonball(from, velocity)
+        } else {
+            self.entities.spawn_extended(kind, from, velocity)
+        };
         self.entities
             .data_mut(id)
             .unwrap()
@@ -302,11 +379,8 @@ impl Sim {
         if self.player.creative {
             return;
         }
-        let Some(Some(s)) = self
-            .inventory
-            .slots
-            .get_mut(usize::from(self.inventory.selected))
-        else {
+        let i = self.inventory.active_slot_index();
+        let Some(Some(s)) = self.inventory.slots.get_mut(i) else {
             return;
         };
         let max = self

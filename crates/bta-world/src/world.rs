@@ -153,6 +153,7 @@ pub struct World {
     pub blocks: BlockTable,
     pub generator: WorldGenerator,
     pub storage: Option<WorldStorage>,
+    pub difficulty: i32,
 }
 fn coords(p: BlockPos) -> (usize, usize, usize) {
     (
@@ -178,6 +179,7 @@ impl World {
             generator: WorldGenerator::with_table(seed, world_type, blocks.clone()),
             blocks,
             storage: None,
+            difficulty: 2,
         }
     }
     pub(crate) fn set_block_table(&mut self, blocks: BlockTable) {
@@ -238,6 +240,7 @@ impl World {
     }
     pub(crate) fn from_storage(s: WorldStorage) -> io::Result<Self> {
         let mut w = Self::new(s.level.random_seed, s.dimension.world_type.parse()?);
+        w.difficulty = s.level.difficulty;
         w.storage = Some(s);
         Ok(w)
     }
@@ -439,7 +442,7 @@ impl World {
         for (y, sec) in c.sections.iter().enumerate() {
             let Some(sec) = sec else { continue };
             for (i, &id) in sec.blocks.iter().enumerate() {
-                if crate::redstone::plate(id) || matches!(id, 500 | 501 | 542) {
+                if crate::redstone::plate(id) || matches!(id, 500 | 501 | 512 | 542) {
                     self.triggers.insert(BlockPos {
                         x: p.x * 16 + (i as i32 & 15),
                         y: y as i32 * 16 + (i as i32 >> 8),
@@ -771,7 +774,7 @@ impl World {
         s.set_meta(x, y, z, meta);
         if old != id {
             self.changed.insert(p);
-            if crate::redstone::plate(id) || matches!(id, 500 | 501 | 542) {
+            if crate::redstone::plate(id) || matches!(id, 500 | 501 | 512 | 542) {
                 self.triggers.insert(p);
             } else {
                 self.triggers.remove(&p);
@@ -782,7 +785,9 @@ impl World {
             } else {
                 self.furnaces.remove(&p);
             }
-            let preserve = old & !1 == id & !1 && matches!(id,660..=663 | 670..=671);
+            let preserve = (old & !1 == id & !1
+                && matches!(id,500..=501 | 660..=663 | 670..=671 | 680..=683))
+                || matches!((old, id), (710, 713) | (711, 714));
             if !preserve {
                 let c = self.chunks.get_mut(&p.chunk()).unwrap();
                 c.meta
@@ -939,12 +944,21 @@ impl World {
     }
     pub fn container(&self, p: BlockPos) -> Option<Container> {
         let c = self.chunks.get(&p.chunk())?;
-        let t = c
+        if let Some(t) = c
             .meta
             .tile_entities
             .iter()
-            .find(|t| containers::position(t) == Some(p))?;
-        Container::decode(t)
+            .find(|t| containers::position(t) == Some(p))
+        {
+            Container::decode(t)
+        } else {
+            Container::empty(self.block(p)).map(|v| match v {
+                Container::NoteBlock { .. } => Container::NoteBlock {
+                    note: (self.meta(p) & 63).min(24),
+                },
+                other => other,
+            })
+        }
     }
     pub fn set_container(&mut self, p: BlockPos, value: Container) -> bool {
         if Container::empty(self.block(p)).is_none_or(|expected| {
@@ -959,6 +973,9 @@ impl World {
             .iter_mut()
             .find(|t| containers::position(t) == Some(p))
         {
+            if Container::decode(old).is_none() {
+                return false;
+            }
             *old = value.encode(p, Some(old));
         } else {
             c.meta.tile_entities.push(value.encode(p, None));

@@ -39,6 +39,43 @@ fn gamma(value: f32, g: f32) -> f32 {
 fn byte(x: f32) -> u8 {
     (x.clamp(0., 1.) * 255.) as u8
 }
+/// World lightmap in Java texture order, indexed by sky light then block light.
+pub fn lightmap_for_world(
+    sky_darken: f32,
+    ambient: f32,
+    brightness_setting: f32,
+    colorized: bool,
+    min_light: f32,
+    lightning: bool,
+) -> [[[u8; 3]; 16]; 16] {
+    let k = brightness_setting.clamp(0., 1.) - 0.5;
+    let ramp: [f32; 16] = std::array::from_fn(|i| ramp_with_min(i as u8, min_light));
+    std::array::from_fn(|sky| {
+        std::array::from_fn(|block| {
+            if colorized {
+                color_pixel(ramp[sky], ramp[block], ambient, k, lightning)
+            } else {
+                let level = (sky as f32 - sky_darken).clamp(block as f32, 15.);
+                let lo = level as usize;
+                let value = ramp[lo] + (ramp[(lo + 1).min(15)] - ramp[lo]) * level.fract();
+                [byte(gamma(value, k)); 3]
+            }
+        })
+    })
+}
+
+fn color_pixel(sky: f32, block: f32, ambient: f32, k: f32, lightning: bool) -> [u8; 3] {
+    // The normalizing constants are fixed even on worlds with a different ramp floor.
+    let sky = (sky - 0.05) / 0.95 * if lightning { 1. } else { ambient * 0.95 + 0.05 };
+    let warm = sky * (ambient * 0.65 + 0.35);
+    let b = (block - 0.05) / 0.95 * 1.5;
+    [
+        warm + b,
+        warm + b * ((b * 0.6 + 0.4) * 0.6 + 0.4),
+        sky + b * (b * b * 0.6 + 0.4),
+    ]
+    .map(|v| byte(gamma((v * 0.96 + 0.03).clamp(0., 1.), k) * 0.96 + 0.03))
+}
 impl LightmapHelper {
     pub fn generate_gray_lightmap(sky_darken: u8, g: f32) -> Lightmap {
         std::array::from_fn(|i| {
@@ -51,15 +88,13 @@ impl LightmapHelper {
     }
     pub fn generate_colorized_lightmap(ambient: f32, g: f32) -> Lightmap {
         std::array::from_fn(|i| {
-            let sky = (ramp((i / 16) as u8) - 0.05) / 0.95 * (ambient * 0.95 + 0.05);
-            let warm = sky * (ambient * 0.65 + 0.35);
-            let b = (ramp((i % 16) as u8) - 0.05) / 0.95 * 1.5;
-            let [r, g, b] = [
-                warm + b,
-                warm + b * ((b * 0.6 + 0.4) * 0.6 + 0.4),
-                sky + b * (b * b * 0.6 + 0.4),
-            ]
-            .map(|v| byte(gamma((v * 0.96 + 0.03).clamp(0., 1.), g) * 0.96 + 0.03));
+            let [r, g, b] = color_pixel(
+                ramp((i / 16) as u8),
+                ramp((i % 16) as u8),
+                ambient,
+                g,
+                false,
+            );
             [r, g, b, 255]
         })
     }

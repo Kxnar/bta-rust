@@ -135,6 +135,9 @@ impl Sim {
         }
     }
     pub(super) fn explode(&mut self, pos: DVec3, size: f32) {
+        self.explode_with_terrain(pos, size, true);
+    }
+    pub(super) fn explode_with_terrain(&mut self, pos: DVec3, size: f32, terrain: bool) {
         let points = crate::explosion::affected_blocks(
             &self.world,
             &self.registry,
@@ -158,6 +161,9 @@ impl Sim {
             },
             "random.explode",
         ));
+        if !terrain {
+            return;
+        }
         for p in points {
             match self.world.block(p) {
                 AIR => {}

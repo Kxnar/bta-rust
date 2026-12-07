@@ -272,7 +272,21 @@ impl Sim {
                 max_y: p.y as f64 + 1.,
                 max_z: p.z as f64 + 1.,
             };
-            if matches!(id, 500 | 501) {
+            if id == 512 {
+                let delay = 2 * (1 + u16::from((m >> 2) & 3));
+                let time = self
+                    .world
+                    .storage
+                    .as_ref()
+                    .map_or(self.ticks, |s| s.level.total_time as u64);
+                let remaining = delay - (time % u64::from(delay)) as u16;
+                if remaining == delay {
+                    let phase = (time / u64::from(delay)) as u8 & 1;
+                    self.world.set_block(p, id, m & !2 | (phase << 1));
+                }
+                self.world
+                    .set_container(p, Container::Timer { delay, remaining });
+            } else if matches!(id, 500 | 501) {
                 let Some(&d) = Direction::ALL.get(usize::from(m & 7)) else {
                     continue;
                 };
@@ -315,11 +329,16 @@ impl Sim {
                             .trigger_bounds(true)
                             .any(|b| b.intersects(&area))
                 };
+                let range = (last.x - p.x).abs() + (last.y - p.y).abs() + (last.z - p.z).abs();
+                let sensor = Container::Sensor { range, active: on };
                 if on != (id == 501) {
                     self.world.set_block(p, if on { 501 } else { 500 }, m);
                     if on {
                         self.sounds.push((p, "tile.sensor_block.sense"));
                     }
+                }
+                if self.world.container(p).as_ref() != Some(&sensor) {
+                    self.world.set_container(p, sensor);
                 }
             } else if pressed {
                 let was = m & 1 != 0;

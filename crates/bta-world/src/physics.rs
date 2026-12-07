@@ -1,6 +1,18 @@
 use crate::{Aabb, BlockPos, Direction, World};
 use glam::DVec3;
 
+pub fn is_on_ladder(world: &World, feet: DVec3) -> bool {
+    let p = feet.floor().as_ivec3();
+    matches!(
+        world.block(BlockPos {
+            x: p.x,
+            y: p.y,
+            z: p.z
+        }),
+        70 | 111
+    )
+}
+
 pub fn bounds_at(world: &World, p: BlockPos, id: u16, meta: u8) -> Aabb {
     let mut b = world.blocks.bounds(id);
     use crate::ids::*;
@@ -13,6 +25,38 @@ pub fn bounds_at(world: &World, p: BlockPos, id: u16, meta: u8) -> Aabb {
                 2 => b[2] = 0.8125,
                 _ => b[3] = 0.1875,
             }
+        }
+        70 => {
+            b = [0., 0., 0., 1., 1., 1.];
+            match meta {
+                3 => b[5] = 0.1875,
+                4 => b[0] = 0.8125,
+                5 => b[3] = 0.1875,
+                _ => b[2] = 0.8125,
+            }
+        }
+        810 => b[4] = 0.875,
+        550 => {
+            let face = (meta >> 1) & 7;
+            b = [0., 0., 0., 1., 1., 1.];
+            match face {
+                0 => b[1] = 0.8125,
+                2 => b[2] = 0.8125,
+                3 => b[5] = 0.1875,
+                4 => b[0] = 0.8125,
+                5 => b[3] = 0.1875,
+                _ => b[4] = 0.1875,
+            }
+        }
+        PUMPKIN_PIE => {
+            b = [
+                if meta >= 2 { 0.5 } else { 0.0625 },
+                0.,
+                if meta >= 3 { 0.5 } else { 0.0625 },
+                0.9375,
+                0.375,
+                0.9375,
+            ]
         }
         CAKE => {
             b = [
@@ -111,7 +155,7 @@ fn bounded_obstacles(world: &World, b: Aabb) -> Option<Vec<Aabb>> {
             for z in z0..=z1 {
                 let p = BlockPos { x, y, z };
                 let id = world.block(p);
-                if world.blocks.is_collidable(id) {
+                if id == 70 || !matches!(id, 111 | 620) && world.blocks.is_collidable(id) {
                     let a = bounds_at(world, p, id, world.meta(p));
                     if a.intersects(&b) {
                         out.push(a);

@@ -1008,3 +1008,87 @@ fn piston_sticky_and_pressure_plate_drive_world_changes() {
     sim.step(Default::default()).unwrap();
     assert_eq!(sim.world.meta(p(2, 7, 2)) & 1, 1);
 }
+
+#[test]
+fn bridge_preview_places_the_highlighted_face_without_opening_support() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(8.5, 21., 8.95);
+    sim.player.pitch = 60.;
+    sim.player.grounded = true;
+    sim.player.velocity.y = -0.08;
+    let support = p(8, 20, 8);
+    sim.world.set_block(support, CHEST_PLANKS_OAK, 0);
+    sim.inventory.slots[0] = Some(ItemStack::new(PLANKS_OAK, 2));
+    assert_eq!(sim.easy_bridge_target(), Some((support, Direction::South)));
+    sim.step(InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert!(sim.screen.is_none());
+    assert_eq!(
+        sim.world.block(support.offset(Direction::South)),
+        PLANKS_OAK
+    );
+    assert_eq!(sim.inventory.held().unwrap().count, 1);
+}
+
+#[test]
+fn clumping_obeys_range_count_metadata_and_toggle() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(1., 12., 1.);
+    for (x, n, meta) in [(8., 6, 0), (9., 5, 0), (8., 2, 1), (12., 2, 0)] {
+        sim.entities.spawn(
+            EntityKind::Dropped(ItemStack {
+                id: FOOD_APPLE,
+                count: n,
+                meta,
+            }),
+            DVec3::new(x, 12., 5.),
+            DVec3::ZERO,
+        );
+    }
+    sim.item_clumping = false;
+    sim.step(Default::default()).unwrap();
+    sim.item_clumping = true;
+    sim.step(Default::default()).unwrap();
+    let stacks: Vec<_> = sim
+        .entities
+        .render_states()
+        .filter_map(|e| match e.kind {
+            EntityKind::Dropped(s) => Some((s.count, s.meta)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stacks, [(8, 0), (3, 0), (2, 1), (2, 0)]);
+}
+
+#[test]
+fn fill_score_and_difficulty_commands_affect_simulation_state() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.execute_command("/fill 4 30 3 3 30 1 stone 5");
+    for x in 3..=4 {
+        for z in 1..=3 {
+            let pos = p(x, 30, z);
+            assert_eq!((sim.world.block(pos), sim.world.meta(pos)), (STONE, 5));
+        }
+    }
+    sim.execute_command("/difficulty peaceful");
+    assert_eq!(sim.world.difficulty, 0);
+    sim.execute_command("/score set 12");
+    sim.execute_command("/score add -2");
+    assert_eq!(sim.player.score, 10);
+    sim.player.health = 3;
+    sim.execute_command("/heal");
+    assert_eq!(sim.player.health, 20);
+    sim.execute_command("/gamerule doInstantHealing true");
+    sim.player.health = 3;
+    sim.player.position = DVec3::new(1., 80., 1.);
+    sim.inventory.slots[0] = Some(ItemStack::new(FOOD_VENISON_COOKED, 1));
+    sim.step(InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!((sim.player.health, sim.player.queued_healing()), (15, 0));
+}

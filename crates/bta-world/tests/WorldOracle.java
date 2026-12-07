@@ -59,6 +59,7 @@ class WorldOracle {
         for (int i = 0, start = 0; i <= args.length; i++) {
             if (i == args.length || args[i].equals("--")) {
                 run(java.util.Arrays.copyOfRange(args, start, i), output);
+                output.flush();
                 start = i + 1;
             }
         }
@@ -75,8 +76,12 @@ class WorldOracle {
         var spawned = new java.util.ArrayList<net.minecraft.core.entity.Entity>();
         var world = new WorldClient(null, new LevelStorageDummy(), config, dimension) {
             @Override
+            public float getAmbientBrightness(float dt) {
+                return args[0].equals("world_lightmap") ? 0.65f : super.getAmbientBrightness(dt);
+            }
+            @Override
             public boolean entityJoinedWorld(net.minecraft.core.entity.Entity entity) {
-                if (args[0].equals("edges")) {
+                if (args[0].equals("edges") || args[0].equals("survival")) {
                     spawned.add(entity);
                     return true;
                 }
@@ -119,6 +124,47 @@ class WorldOracle {
         };
         if (world.getWorldType() != type)
             throw new AssertionError("wrong world type");
+        if (args[0].equals("tiles")) {
+            tiles(output);
+            return;
+        }
+        if (args[0].equals("world_lightmap")) {
+            lightmap(world, output);
+            return;
+        }
+        if (args[0].equals("survival") || args[0].equals("lifecycle")) {
+            loaded.put(new Pos(0, 0), new Chunk(world, 0, 0));
+            survival(world, output, spawned, args[0].equals("lifecycle"));
+            return;
+        }
+        if (args[0].equals("score_clump")) {
+            var chunk = new Chunk(world, 0, 0);
+            loaded.put(new Pos(0, 0), chunk);
+            var score = net.minecraft.core.entity.Mob.class.getDeclaredField("scoreValue");
+            score.setAccessible(true);
+            for (String name :
+                 ("monster.MobZombie monster.MobZombieArmored monster.MobZombiePig monster.MobCreeper "
+                  +
+                  "monster.MobSkeleton monster.MobSpider monster.MobGiant monster.MobSlime monster.MobGhast "
+                  + "monster.MobSnowman monster.MobScorpion animal.MobPig animal.MobSheep animal.MobCow "
+                  + "animal.MobChicken animal.MobSquid animal.MobWolf animal.MobFireflyCluster " +
+                    "animal.MobButterfly animal.MobDeer")
+                     .split(" ")) {
+                var actor = Class.forName("net.minecraft.core.entity." + name)
+                                .getConstructor(net.minecraft.core.world.World.class)
+                                .newInstance(world);
+                output.println(score.getInt(actor));
+            }
+            var a = new net.minecraft.core.entity.EntityItem(
+                world, 8, 80, 8, new net.minecraft.core.item.ItemStack(16388, 3, 0));
+            var b = new net.minecraft.core.entity.EntityItem(
+                world, 8.2, 80, 8, new net.minecraft.core.item.ItemStack(16388, 2, 0));
+            chunk.addEntity(a);
+            chunk.addEntity(b);
+            a.clumpToNearbyStack();
+            output.printf("%d %d%n", a.item.stackSize, b.item.stackSize);
+            return;
+        }
         if (args[0].equals("properties")) {
             world.setWorldTime(23500L);
             var fx = WorldTypeFXDispatcher.getInstance().getDispatch(type);
@@ -357,6 +403,222 @@ class WorldOracle {
     }
 
     // Query the installed client. Only the scenario and output format live in this project.
+    static void lightmap(WorldClient w, java.io.PrintStream out) throws Exception {
+        var mc = net.minecraft.client.Minecraft.getMinecraft();
+        if (mc == null)
+            mc = new net.minecraft.client.Minecraft(new java.io.File("."), null);
+        mc.currentWorld = w;
+        var helper = new net.minecraft.client.render.LightmapHelper(mc, null) {
+            public void setLightmapTextureData(int[] pixels) {}
+            public void enableLightmapRendering() {}
+        };
+        var data = helper.getClass().getSuperclass().getDeclaredField("lightmapData");
+        data.setAccessible(true);
+        net.minecraft.client.option.GameSettings.AMBIENT_OCCLUSION.value = true;
+        helper.skyDarkenSmooth = 4.375f;
+        for (float setting : new float[] {0, 0.5f, 1}) {
+            net.minecraft.client.option.GameSettings.BRIGHTNESS.value = setting;
+            for (boolean color : new boolean[] {false, true}) {
+                for (int flash : new int[] {0, 1}) {
+                    w.lightningFlicker = flash;
+                    if (color)
+                        helper.generateColorizedLightmap(w, 1);
+                    else
+                        helper.generateGrayLightmap(w, 1);
+                    for (int pixel : (int[])data.get(helper)) {
+                        out.write(pixel >> 16);
+                        out.write(pixel >> 8);
+                        out.write(pixel);
+                    }
+                }
+            }
+        }
+    }
+
+    static void tiles(java.io.PrintStream out) throws Exception {
+        net.minecraft.core.block.entity.TileEntityDispatcher.init();
+        int x = 0;
+        for (String kind :
+             "Basket Flag Activator Sensor Seat Timer FlowerJar JarButterfly MeshGold Noteblock".split(
+                 " ")) {
+            var entity = (net.minecraft.core.block.entity.TileEntity)Class
+                             .forName("net.minecraft.core.block.entity.TileEntity" + kind)
+                             .getConstructor()
+                             .newInstance();
+            var input = new com.mojang.nbt.tags.CompoundTag();
+            var items = new com.mojang.nbt.tags.ListTag();
+            var stack = new net.minecraft.core.item.ItemStack(16388, 3, 0)
+                            .writeToNBT(new com.mojang.nbt.tags.CompoundTag());
+            stack.putByte("Slot", (byte)1);
+            if (kind.equals("Basket"))
+                stack.putShort("Count", (short)123);
+            items.addTag(stack);
+            input.putList("Items", items);
+            byte[] colors = new byte[96];
+            java.util.Arrays.fill(colors, (byte)0xe4);
+            input.putByteArray("Colors", colors);
+            input.putByte("Selector", (byte)3);
+            input.putInt("PlantedId", 310);
+            input.putByte("PlantedData", (byte)2);
+            input.putByte("color", (byte)2);
+            input.putBoolean("hasItem", true);
+            input.putCompound("item", stack);
+            input.putByte("note", (byte)19);
+            entity.readAdditionalData(input);
+            entity.tilePos.set(x++, 80, 0);
+            var result = new com.mojang.nbt.tags.CompoundTag();
+            if (kind.equals("Noteblock")) {
+                // This legacy class has no registered dispatcher ID in 8.0.1.
+                entity.writeAdditionalData(result);
+            } else
+                entity.writeToNBT(result);
+            com.mojang.nbt.NbtIo.write(result, new java.io.DataOutputStream(out));
+        }
+    }
+
+    static void survival(WorldClient w, java.io.PrintStream out,
+                         java.util.List<net.minecraft.core.entity.Entity> spawned, boolean lifecycle)
+        throws Exception {
+        var p = new net.minecraft.core.entity.player.Player(w) {
+            public void animate4() {}
+            public void sendMessage(boolean b, net.minecraft.core.net.command.TextFormatting.Base f,
+                                    String s) {}
+            public void sendMessageTranslated(boolean b, net.minecraft.core.net.command.TextFormatting.Base f,
+                                              String s, String... args) {}
+            void jumping(boolean b) { isJumping = b; }
+            void crouching(boolean b) { sneaking = b; }
+        };
+        p.uuid = new java.util.UUID(0, 1);
+        p.setGamemodeOnLogin(net.minecraft.core.player.gamemode.Gamemodes.SURVIVAL);
+        w.isClientSide = false;
+        if (lifecycle) {
+            w.setDifficulty(0, false);
+            w.players.add(p);
+            w.setBlockAndMetadata(8, 80, 8, 610, 8);
+            w.setBlockAndMetadata(8, 80, 7, 610, 0);
+            p.setPos(8.5, 81, 7.5);
+            for (long time : new long[] {6000, 18000}) {
+                w.setWorldTime(time);
+                w.updateSkyBrightness();
+                var status = p.sleepInBedAt(8, 80, 8);
+                out.printf("bed %d %s %b%n", time, status, p.isPlayerSleeping());
+            }
+            for (int i = 1; i <= 100; i++) {
+                w.setWorldTime(18000 + i);
+                p.tick();
+                if (i == 1 || i == 99 || i == 100)
+                    out.printf("sleep %d %d %b%n", i, p.getSleepTimer(), p.isPlayerFullyAsleep());
+            }
+            var morning = net.minecraft.core.world.World.class.getDeclaredMethod("updateSleepingPlayers");
+            morning.setAccessible(true);
+            morning.invoke(w);
+            out.printf("morning %d%n", w.getWorldTime());
+            var ball = new net.minecraft.core.entity.projectile.ProjectileCannonballBouncy(w, 8.5, 120., 8.5);
+            ball.zd = 0.75;
+            ball.xd = ball.yd = 0;
+            ball.tick();
+            out.printf("bounce %.9f %.9f%n", ball.yd, ball.zd);
+            return;
+        }
+        for (int id : new int[] {50,  51,  80,  81,  90,  91,  110, 140, 154, 160, 171, 471, 472,
+                                 491, 493, 570, 573, 682, 683, 710, 711, 713, 714, 850, 852}) {
+            var brush = new net.minecraft.core.item.ItemStack(16538, 1, 0);
+            net.minecraft.core.item.ItemPaintBrush.setColor(
+                brush, net.minecraft.core.util.helper.DyeColor.colorFromItemMeta(2));
+            var q = new TilePos(8, 80, 8);
+            w.setBlockAndMetadata(8, 80, 8, id, 1);
+            brush.getItem().onUseOnBlock(brush, w, p, q, net.minecraft.core.util.helper.Side.TOP, 0.5, 0.5);
+            out.printf("paint %d %d %d %d%n", id, w.getBlockId(8, 80, 8), w.getBlockData(q),
+                       brush.getMetadata());
+        }
+        w.setBlockAndMetadata(8, 80, 8, 0, 0);
+        for (int id :
+             new int[] {16388, 16410, 16425, 16447, 16448, 16450, 16477, 16478, 16485, 16515, 16550, 16551}) {
+            var s = new net.minecraft.core.item.ItemStack(id, 1, 0);
+            var f = (net.minecraft.core.item.ItemFood)s.getItem();
+            out.printf("food %d %d %d %d%n", id, f.getHealAmount(s), f.getTicksPerHeal(s),
+                       f.getItemStackLimit(s));
+        }
+        for (int id : new int[] {840, 841}) {
+            var f = (net.minecraft.core.block.BlockLogicEdible)Blocks.getBlock(id).getLogic();
+            out.printf("bites %d %d %d%n", id, f.maxBites, f.getHealAmount(w, 8, 80, 8));
+        }
+        for (int i = 0; i < 36; i++)
+            p.inventory.setItem(i, new net.minecraft.core.item.ItemStack(16388, 1, i));
+        p.setCurrentItem(3);
+        for (int offset : new int[] {9, 18, 27, 0, 27, 18, 9, 0}) {
+            p.setHotbarOffset(offset);
+            p.inventory.changeCurrentSlot(0);
+            out.printf("row %d %d %d%n", p.inventory.getHotbarOffset(), p.inventory.getCurrentSlot(),
+                       p.inventory.getCurrentItem().getMetadata());
+        }
+        p.setNoclip(true);
+        for (float v : new float[] {0, 0.5f, 2, 5})
+            for (float s : new float[] {0, 0.5f, 1}) {
+                p.setPos(8.5, 80, 8.5);
+                p.xd = p.yd = p.zd = 0;
+                p.yRot = 0;
+                p.setFlySpeed(v);
+                p.setFlightSmoothness(s);
+                p.jumping(true);
+                p.moveEntityWithHeading(0, 0.98f);
+                out.printf("fly %f %f %.10f %.10f%n", v, s, p.yd, p.zd);
+            }
+        p.setNoclip(false);
+        for (int id : new int[] {70, 111}) {
+            for (int y = 78; y <= 82; y++)
+                w.setBlockAndMetadata(8, y, 8, id, 2);
+            p.setPos(8.5, 80.5, 8.5);
+            p.xd = 0;
+            p.zd = 0;
+            p.yd = -1;
+            p.onGround = false;
+            p.jumping(false);
+            p.moveEntityWithHeading(0, 0);
+            out.printf("climb %d %.10f ", id, p.yd);
+            p.jumping(true);
+            p.moveEntityWithHeading(0, 0);
+            out.printf("%.10f%n", p.yd);
+        }
+        for (int y = 78; y <= 82; y++)
+            w.setBlockAndMetadata(8, y, 8, 0, 0);
+        var pos = new TilePos(8, 80, 8);
+        p.setPos(8.5, 80.5, 8.5);
+        p.fallDistance = 10;
+        Blocks.COBWEB.getLogic().onEntityCollision(w, pos, p);
+        double oldX = p.x, oldY = p.y;
+        p.move(0.4, -0.5, 0.4);
+        out.printf("web %.8f %.8f %.3f%n", p.x - oldX, p.y - oldY, p.fallDistance);
+        for (boolean sneak : new boolean[] {false, true}) {
+            p.crouching(sneak);
+            w.setBlockAndMetadata(8, 80, 8, 550, 2);
+            p.tickCount = 20;
+            p.setHealthRaw(20);
+            p.heartsFlashTime = 0;
+            p.stuckInSpikes = false;
+            p.yd = -0.5;
+            Blocks.SPIKES.getLogic().onEntityCollision(w, pos, p);
+            out.printf("spike %b %d %b %.3f%n", sneak, p.getHealth(), p.stuckInSpikes, p.yd);
+        }
+        for (int id : new int[] {16508, 16501}) {
+            var quiver = new net.minecraft.core.item.ItemStack(id, 1, 0);
+            var bow = new net.minecraft.core.item.ItemStack(16389, 1, 0);
+            p.setItemInArmorSlot(net.minecraft.core.enums.HumanArmorShape.CHEST, quiver);
+            spawned.clear();
+            bow.getItem().onUse(bow, w, p);
+            out.printf("quiver %d %d %s%n", id, quiver.getMetadata(),
+                       spawned.get(0).getClass().getSimpleName());
+        }
+        var gun = new net.minecraft.core.item.ItemStack(16502, 1, 6);
+        p.inventory.setItem(2, new net.minecraft.core.item.ItemStack(16505, 1, 0));
+        gun = gun.getItem().onUse(gun, w, p);
+        out.printf("load %d %d%n", gun.itemID, gun.getMetadata());
+        spawned.clear();
+        gun = gun.getItem().onUse(gun, w, p);
+        out.printf("fire %d %d %s%n", gun.itemID, gun.getMetadata(),
+                   spawned.get(0).getClass().getSimpleName());
+    }
+
     static void gameplay(WorldClient world, java.io.PrintStream out) throws Exception {
         var p = new net.minecraft.core.entity.player.Player(world) {
             public void animate4() {}

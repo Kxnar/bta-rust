@@ -10,6 +10,12 @@ pub struct Player {
     pub crouched: bool,
     pub creative: bool,
     pub flying: bool,
+    pub flight_speed: f32,
+    pub flight_smoothness: f32,
+    pub score: i32,
+    pub sleeping: bool,
+    pub sleep_ticks: u16,
+    pub sleep_pos: Option<BlockPos>,
     pub health: i32,
     pub invulnerable_ticks: u32,
     pub air_supply: i32,
@@ -19,6 +25,9 @@ pub struct Player {
     pub armor: [Option<crate::ItemStack>; 4],
     damage_rng: bta_core::rng::JavaRandom,
     pub fall_distance: f64,
+    pub stuck_in_cobweb: bool,
+    pub stuck_in_spikes: bool,
+    age: u64,
     pub dead: bool,
     pub walk_dist: f32,
     pub prev_walk_dist: f32,
@@ -44,6 +53,12 @@ impl Player {
             crouched: false,
             creative: false,
             flying: false,
+            flight_speed: 0.5,
+            flight_smoothness: 0.5,
+            score: 0,
+            sleeping: false,
+            sleep_ticks: 0,
+            sleep_pos: None,
             health: 20,
             invulnerable_ticks: 0,
             air_supply: 300,
@@ -54,6 +69,9 @@ impl Player {
                 position.x.to_bits() as i64 ^ position.z.to_bits() as i64,
             ),
             fall_distance: 0.,
+            stuck_in_cobweb: false,
+            stuck_in_spikes: false,
+            age: 0,
             dead: false,
             walk_dist: 0.,
             prev_walk_dist: 0.,
@@ -170,6 +188,9 @@ impl Player {
         }
     }
     pub fn remaining_healing(&self) -> i32 {
+        self.queued_healing()
+    }
+    pub fn queued_healing(&self) -> i32 {
         self.healing.values().map(|&(hp, _)| hp).sum()
     }
     pub(crate) fn eat_food(&mut self, id: u16, instant: bool) {
@@ -182,7 +203,7 @@ impl Player {
     }
     pub(crate) fn heal(&mut self, hp: i32) {
         if !self.dead && hp > 0 {
-            self.health = (self.health + hp).min(20);
+            self.health = self.health.saturating_add(hp).min(20);
             self.invulnerable_ticks = 10;
         }
     }
@@ -223,6 +244,7 @@ impl Player {
             *hp > 0
         });
         self.heal(recovered);
+        self.age = self.age.wrapping_add(1);
         let old = self.position;
         self.move_player(w, input);
         let moved = self.position - old;
@@ -239,7 +261,7 @@ impl Player {
             y: feet.y,
             z: feet.z,
         });
-        if self.creative || w.blocks.is_liquid(fluid) {
+        if self.creative || physics::is_on_ladder(w, self.position) || w.blocks.is_liquid(fluid) {
             self.fall_distance = 0.;
         } else {
             if self.grounded {
@@ -287,6 +309,40 @@ impl Player {
                 }
             }
         }
+        if !self.flying {
+            let min = DVec3::new(b.min_x, b.min_y, b.min_z) + 0.001;
+            let max = DVec3::new(b.max_x, b.max_y, b.max_z) - 0.001;
+            for y in min.y.floor() as i32..=max.y.floor() as i32 {
+                for z in min.z.floor() as i32..=max.z.floor() as i32 {
+                    for x in min.x.floor() as i32..=max.x.floor() as i32 {
+                        let p = BlockPos { x, y, z };
+                        match w.block(p) {
+                            810 => {
+                                self.velocity.x *= 0.4;
+                                self.velocity.z *= 0.4;
+                            }
+                            620 => {
+                                self.stuck_in_cobweb = true;
+                                self.fall_distance = 0.;
+                            }
+                            550 if w.meta(p) & 1 == 0 => {
+                                let (period, damage) = if self.crouched {
+                                    self.velocity.y = 0.;
+                                    (20, 1)
+                                } else {
+                                    self.stuck_in_spikes = true;
+                                    (10, 2)
+                                };
+                                if self.age.is_multiple_of(period) {
+                                    self.damage(damage);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        }
         if !self.creative && self.underwater(w) {
             self.air_supply -= 1;
             if self.air_supply <= -20 {
@@ -323,8 +379,11 @@ impl Player {
         } else {
             0.91
         };
+        let v = self.flight_speed.clamp(0., 5.);
+        let s = self.flight_smoothness.clamp(0., 1.);
+        let lerp = |a: f32, b: f32| a + (b - a) * s;
         let speed = if self.flying {
-            0.3
+            2. * v * lerp(0.5, 0.1)
         } else if wet {
             0.02
         } else if self.grounded {
@@ -355,10 +414,16 @@ impl Player {
             self.velocity.z += f64::from(f * cos + s * sin);
         }
         if self.flying {
-            self.velocity.y +=
-                f64::from((i32::from(input.jump) - i32::from(input.sneak)) as f32 * 0.3375);
+            let vertical = if v == 0. { 0. } else { 0.25 + 0.5 * (v - 0.25) };
+            self.velocity.y += f64::from(
+                (i32::from(input.jump) - i32::from(input.sneak)) as f32
+                    * 4.
+                    * lerp(0.3, 0.15)
+                    * vertical,
+            );
             self.position += self.velocity;
-            self.velocity *= DVec3::new(0.705, 0.5, 0.705);
+            let drag = f64::from(lerp(0.5, 0.91));
+            self.velocity *= DVec3::new(drag, f64::from(lerp(0.4, 0.6)), drag);
             self.grounded = false;
             return;
         }
@@ -393,13 +458,34 @@ impl Player {
                 }
             }
         }
-        let movement = physics::move_body(w, self.bounds(), self.velocity, self.grounded, 0.5);
+        if physics::is_on_ladder(w, self.position) {
+            let max = f64::from(0.15f32);
+            self.velocity.x = self.velocity.x.clamp(-max, max);
+            self.velocity.z = self.velocity.z.clamp(-max, max);
+            self.velocity.y = self.velocity.y.max(if self.crouched { 0. } else { -0.25 });
+            self.fall_distance = 0.;
+        }
+        let mut delta = self.velocity;
+        if std::mem::take(&mut self.stuck_in_cobweb) {
+            delta *= DVec3::new(0.25, 0.05, 0.25);
+            self.velocity = DVec3::ZERO;
+        }
+        if std::mem::take(&mut self.stuck_in_spikes) {
+            delta *= DVec3::new(0.25, 1., 0.25);
+            self.velocity = DVec3::ZERO;
+        }
+        let movement = physics::move_body(w, self.bounds(), delta, self.grounded, 0.5);
         self.position += movement.delta;
         self.grounded = movement.grounded;
         for i in 0..3 {
             if movement.delta[i] != self.velocity[i] {
                 self.velocity[i] = 0.;
             }
+        }
+        if (input.jump || movement.delta.x != delta.x || movement.delta.z != delta.z)
+            && physics::is_on_ladder(w, self.position)
+        {
+            self.velocity.y = 0.25;
         }
         if wet {
             self.velocity *= if matches!(

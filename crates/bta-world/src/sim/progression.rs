@@ -68,6 +68,7 @@ impl Sim {
             return;
         };
         if self.progress.unlocked.insert(def.id.clone()) {
+            self.player.score = self.player.score.saturating_add(1);
             self.progress.toasts.push(def.id.clone());
         }
     }

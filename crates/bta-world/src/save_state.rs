@@ -70,6 +70,14 @@ pub(crate) fn stack(t: &Tag) -> Option<ItemStack> {
         count: count as u16,
         meta: t.get_short("Damage").unwrap_or(0),
     };
+    if id == crate::ids::PAINTBRUSH {
+        let color = t
+            .get("Data")
+            .and_then(|v| v.get_int("Color"))
+            .filter(|v| *v >= 0)
+            .map(|v| v as u8);
+        stack.set_brush_color(color);
+    }
     if stack.bucket_capacity() > 0
         && let Some(data) = t.get("Data")
         && let Some(state) = data
@@ -87,12 +95,29 @@ pub(crate) fn write_stack(s: ItemStack, original: Option<&Tag>) -> Compound {
     let mut fields = original
         .filter(|t| {
             t.get_short("id") == Some(s.id as i16)
-                && (s.bucket_capacity() > 0 || t.get_short("Damage").unwrap_or(0) == s.meta)
+                && (s.id == crate::ids::PAINTBRUSH
+                    || s.bucket_capacity() > 0
+                    || t.get_short("Damage").unwrap_or(0) == s.meta)
         })
         .and_then(Tag::as_compound)
         .cloned()
         .unwrap_or_default();
     let mut damage = s.meta;
+    if s.id == crate::ids::PAINTBRUSH {
+        damage = s.meta & 127;
+        let mut data = fields
+            .remove("Data")
+            .and_then(|v| v.as_compound().cloned())
+            .unwrap_or_default();
+        if let Some(color) = s.brush_color() {
+            data.insert("Color".into(), Tag::Int(color.into()));
+        } else {
+            data.remove("Color");
+        }
+        if !data.is_empty() {
+            fields.insert("Data".into(), Tag::Compound(data));
+        }
+    }
     if s.bucket_capacity() > 0 {
         let mut data = fields
             .remove("Data")
@@ -124,6 +149,16 @@ pub(crate) fn write_stack(s: ItemStack, original: Option<&Tag>) -> Compound {
     fields
 }
 pub(crate) fn read_player(t: &Tag, player: &mut Player, inv: &mut Inventory) {
+    if t.get_byte("Sleeping") == Some(1) {
+        player.sleep_pos = t
+            .get_int("SleepX")
+            .zip(t.get_int("SleepY"))
+            .zip(t.get_int("SleepZ"))
+            .map(|((x, y), z)| crate::BlockPos { x, y, z });
+        player.sleeping = player.sleep_pos.is_some();
+        player.sleep_ticks = t.get_short("SleepTimer").unwrap_or(0).clamp(0, 99) as u16;
+    }
+    player.score = t.get_int("Score").unwrap_or(0);
     player.fire_ticks = t.get_short("Fire").unwrap_or(0).max(0) as u16;
     if let Some(p) = vector(t, "Pos")
         && p.abs().max_element() < 30_000_000.
@@ -147,12 +182,13 @@ pub(crate) fn read_player(t: &Tag, player: &mut Player, inv: &mut Inventory) {
     player.creative = t.get_string("Gamemode") == Some("minecraft:gamemode/creative");
     player.flying = player.creative && t.get_byte("Noclip") == Some(1);
     let offset = hotbar_offset(t);
+    inv.hotbar_offset = offset as u8;
     inv.select((t.get_int("CurrentItem").unwrap_or(0).rem_euclid(36) - offset).rem_euclid(9) as u8);
     for item in t.get_list("Inventory").unwrap_or_default() {
         if let Some(i) = item.get_byte("Slot")
             && (0..36).contains(&i)
         {
-            inv.slots[(i as i32 - offset).rem_euclid(36) as usize] = stack(item);
+            inv.slots[i as usize] = stack(item);
         } else if let Some(slot @ 100..=103) = item.get_byte("Slot") {
             player.armor[(slot - 100) as usize] = stack(item);
         }
@@ -164,7 +200,7 @@ fn hotbar_offset(t: &Tag) -> i32 {
 }
 pub(crate) fn write_player(old: &Tag, p: &Player, inv: &Inventory) -> Tag {
     let mut fields = old.as_compound().cloned().unwrap_or_default();
-    let offset = hotbar_offset(old);
+    let offset = i32::from(inv.hotbar_offset);
     write_motion(
         &mut fields,
         p.position,
@@ -181,7 +217,7 @@ pub(crate) fn write_player(old: &Tag, p: &Player, inv: &Inventory) -> Tag {
         .collect();
     for (i, s) in inv.slots.iter().enumerate() {
         let Some(s) = s else { continue };
-        let slot = ((i + offset as usize) % 36) as i8;
+        let slot = i as i8;
         let mut v = write_stack(
             *s,
             previous.iter().find(|t| t.get_byte("Slot") == Some(slot)),
@@ -223,6 +259,16 @@ pub(crate) fn write_player(old: &Tag, p: &Player, inv: &Inventory) -> Tag {
     ] {
         fields.insert(k.into(), t);
     }
+    fields.insert("Sleeping".into(), Tag::Byte(p.sleeping.into()));
+    fields.insert("SleepTimer".into(), Tag::Short(p.sleep_ticks as i16));
+    for (i, key) in ["SleepX", "SleepY", "SleepZ"].into_iter().enumerate() {
+        if let Some(pos) = p.sleep_pos {
+            fields.insert(key.into(), Tag::Int([pos.x, pos.y, pos.z][i]));
+        } else {
+            fields.remove(key);
+        }
+    }
+    fields.insert("Score".into(), Tag::Int(p.score));
     fields.insert("Health".into(), Tag::Short(p.health as i16));
     fields.insert(
         "Fire".into(),

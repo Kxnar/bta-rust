@@ -13,6 +13,7 @@ use bta_core::{registry::RegistryBundle, rng::JavaRandom};
 pub use extended::{MobProperties, MobSpecies, WorldEntity, WorldEntityKind};
 use glam::DVec3;
 use std::collections::BTreeMap;
+pub(crate) use vehicles::tile;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MobKind {
     Pig,
@@ -90,6 +91,65 @@ impl Entities {
         self.list.push(e);
         id
     }
+    pub(crate) fn clump_drops(&mut self, reg: &RegistryBundle) {
+        let mut nearby = rustc_hash::FxHashMap::<(i32, i32, i32), Vec<usize>>::default();
+        for i in 0..self.list.len() {
+            let (previous, tail) = self.list.split_at_mut(i);
+            let e = &mut tail[0];
+            let EntityKind::Dropped(stack) = &mut e.state.kind else {
+                continue;
+            };
+            let limit = if stack.bucket_contents().is_some() {
+                1
+            } else {
+                crate::inventory::maximum(reg, stack.id)
+            };
+            if limit <= 1 {
+                continue;
+            }
+            let cell = (e.state.position / 1.5).floor().as_ivec3();
+            for x in cell.x - 1..=cell.x + 1 {
+                for y in cell.y - 1..=cell.y + 1 {
+                    for z in cell.z - 1..=cell.z + 1 {
+                        if let Some(group) = nearby.get(&(x, y, z)) {
+                            for &j in group {
+                                let other = &mut previous[j];
+                                let EntityKind::Dropped(target) = &mut other.state.kind else {
+                                    continue;
+                                };
+                                if target.id == stack.id
+                                    && target.meta == stack.meta
+                                    && target.count < limit
+                                    && e.state.position.distance_squared(other.state.position)
+                                        <= 2.25
+                                    && e.original.get("Item").and_then(|t| t.get("Data"))
+                                        == other.original.get("Item").and_then(|t| t.get("Data"))
+                                {
+                                    let n = stack.count.min(limit - target.count);
+                                    target.count += n;
+                                    stack.count -= n;
+                                    other.age = other.age.min(e.age);
+                                    if stack.count == 0 {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if stack.count > 0 && stack.count < limit {
+                nearby.entry((cell.x, cell.y, cell.z)).or_default().push(i);
+            }
+        }
+        self.list.retain(|e| {
+            !matches!(
+                e.state.kind,
+                EntityKind::Dropped(ItemStack { count: 0, .. })
+            )
+        });
+    }
+
     pub fn render_states(&self) -> impl Iterator<Item = &EntityRenderState> {
         self.list.iter().map(|e| &e.state)
     }
