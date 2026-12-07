@@ -12,7 +12,7 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 use bta_assets::PreparedAssets;
-use bta_world::{SeasonState, World, entities::EntityRenderState, physics::RaycastHit};
+use bta_world::{SeasonState, SectionPos, World, entities::EntityRenderState, physics::RaycastHit};
 use bytemuck::{Pod, Zeroable};
 use glam::{DVec3, Mat4, Vec3};
 use std::{path::Path, sync::Arc, time::Instant};
@@ -217,6 +217,10 @@ impl BtaRenderer {
     /// Release geometry and pending jobs before switching to a different World.
     pub fn clear_world(&mut self) -> Result<()> {
         self.scene.reset()
+    }
+    /// Release geometry and cancel mesh jobs for sections returned by world unloading.
+    pub fn evict_sections(&mut self, sections: &[SectionPos]) {
+        self.scene.evict_sections(sections);
     }
     pub fn sync_world(&mut self, world: &mut World, camera_pos: DVec3) -> Result<()> {
         self.scene.sync(

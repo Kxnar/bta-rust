@@ -1,12 +1,18 @@
 use crate::mesh::*;
 use bta_assets::{
-    Archetype, BlockVisual, PreparedAssets, TintSource,
+    Archetype, BlockVisual, Colormaps, PreparedAssets, TintSource,
     models::{BakedFace, default_uv},
 };
 use bta_world::{BlockTable, SeasonState, SectionNeighborhood, SectionPos, ids::*};
 use crossbeam_channel::{Receiver, Sender};
 use glam::{Quat, Vec3};
-use std::{cell::RefCell, sync::Arc};
+use std::{
+    cell::RefCell,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 #[derive(Debug, Clone, Copy)]
 pub struct MeshOptions {
@@ -20,7 +26,7 @@ impl Default for MeshOptions {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy)]
 struct Cell {
     id: u16,
     opaque: bool,
@@ -47,21 +53,15 @@ impl Scratch {
         for y in -1i32..17 {
             for z in -1i32..17 {
                 for x in -1i32..17 {
-                    let cell = if let Some(s) = n.get(x >> 4, y >> 4, z >> 4) {
+                    let id = n.get(x >> 4, y >> 4, z >> 4).map_or(0, |s| {
                         let [x, y, z] = [x, y, z].map(|v| (v & 15) as usize);
-                        let id = s.get_block(x, y, z) & 0x3fff;
-                        Cell {
-                            id,
-                            opaque: table.is_opaque(id),
-                            light: s.get_packed_light(x, y, z),
-                        }
-                    } else {
-                        Cell {
-                            light: if n.pos.y == 0 && y < 0 { 0 } else { 0xf0 },
-                            ..Default::default()
-                        }
-                    };
-                    self.cells.push(cell);
+                        s.get_block(x, y, z) & 0x3fff
+                    });
+                    self.cells.push(Cell {
+                        id,
+                        opaque: table.is_opaque(id),
+                        light: n.packed_light(x, y, z),
+                    });
                 }
             }
         }
@@ -102,7 +102,7 @@ fn smooth(cells: &[Cell], base: usize, dir: usize) -> ([u8; 4], [u8; 4]) {
     (light, ao)
 }
 fn tint_palette(
-    assets: &PreparedAssets,
+    colormaps: &Colormaps,
     source: TintSource,
     n: &SectionNeighborhood,
     season: SeasonState,
@@ -119,20 +119,34 @@ fn tint_palette(
         "overworld_fall",
         "overworld_winter",
     ];
-    let maps =
-        [prev as usize, (prev as usize + 1) % 4].map(|k| assets.colormaps.get(name, variants[k]));
-    std::array::from_fn(|i| {
-        let [a, b] = maps.map(|m| {
-            m.map_or(0xffffff, |m| {
-                m.sample(n.temperature_map[i], n.humidity_map[i])
-            })
-        });
+    let maps = [prev as usize, (prev as usize + 1) % 4].map(|k| colormaps.get(name, variants[k]));
+    if maps.iter().all(Option::is_none) {
+        return [0xffffff; 256];
+    }
+    // Include a one-column halo so the tint filter spans chunk edges and corners.
+    let samples: [u32; 18 * 18] = std::array::from_fn(|i| {
+        let (x, z) = ((i / 18) as i32 - 1, (i % 18) as i32 - 1);
+        let temperature = n.temperature_at(x, z);
+        let humidity = n.humidity_at(x, z);
+        let [a, b] = maps.map(|m| m.map_or(0xffffff, |m| m.sample(temperature, humidity)));
         [0, 8, 16].into_iter().fold(0, |color, k| {
             color
                 | (((((a >> k) & 255u32) as f32 * (1. - t) + ((b >> k) & 255u32) as f32 * t)
                     as u32)
                     << k)
         })
+    });
+    std::array::from_fn(|i| {
+        let start = 18 * (i / 16) + i % 16;
+        let mut channels = [0; 3];
+        for dx in 0..3 {
+            for &color in &samples[start + dx * 18..][..3] {
+                for (sum, shift) in channels.iter_mut().zip([0, 8, 16]) {
+                    *sum += (color >> shift) & 255;
+                }
+            }
+        }
+        (channels[0] / 9) | ((channels[1] / 9) << 8) | ((channels[2] / 9) << 16)
     })
 }
 struct BlockMesh<'a> {
@@ -589,7 +603,7 @@ pub fn mesh_section(
                 continue;
             }
             let tint = palettes[visual.tint as usize]
-                .get_or_insert_with(|| tint_palette(assets, visual.tint, n, season))
+                .get_or_insert_with(|| tint_palette(&assets.colormaps, visual.tint, n, season))
                 [p[2] + 16 * p[0]];
             BlockMesh {
                 scratch,
@@ -627,6 +641,12 @@ pub(crate) struct MeshResult {
     pub revision: u64,
     pub day: i64,
     pub mesh: SectionMesh,
+    cancelled: Arc<AtomicBool>,
+}
+impl MeshResult {
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Relaxed)
+    }
 }
 pub struct MeshWorkerPool {
     pool: rayon::ThreadPool,
@@ -655,22 +675,82 @@ impl MeshWorkerPool {
         table: Arc<BlockTable>,
         season: SeasonState,
         options: MeshOptions,
+        cancelled: Arc<AtomicBool>,
     ) {
         let tx = self.tx.clone();
         self.pool.spawn(move || {
+            if cancelled.load(Ordering::Relaxed) {
+                return;
+            }
             let mesh = mesh_section(&n, &assets, &table, season, options);
-            let _ = tx.send(MeshResult {
+            let result = MeshResult {
                 pos: n.pos,
                 revision: n.revision,
                 day: season.time.div_euclid(24000),
                 mesh,
-            });
+                cancelled,
+            };
+            if !result.is_cancelled() {
+                let _ = tx.send(result);
+            }
         });
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn seasonal_tint_samples_across_chunk_edges_and_corners() {
+        use bta_assets::Colormap;
+        use bta_core::chunk::ChunkData;
+        use bta_world::{World, WorldType};
+
+        let mut world = World::new(0, WorldType::Flat);
+        for (x, z) in [(0, 0), (1, 0), (1, 1)] {
+            let mut chunk = ChunkData {
+                x_pos: x,
+                z_pos: z,
+                temperature_map: [1.; 256],
+                humidity_map: [1.; 256],
+                ..Default::default()
+            };
+            if (x, z) == (1, 0) {
+                chunk.humidity_map[7] = 0.; // Local (0, 7), z-major.
+            }
+            if (x, z) == (1, 1) {
+                chunk.temperature_map[0] = 0.;
+            }
+            world.insert_chunk(chunk, false);
+        }
+        let mut maps = Colormaps::default();
+        for name in ["grass", "oak"] {
+            // At day 0 the colormap is halfway between winter and spring.
+            for (season, scale) in [("winter", 1), ("spring", 3)] {
+                maps.maps.insert(
+                    format!("{name}/overworld_{season}"),
+                    Colormap {
+                        width: 2,
+                        height: 2,
+                        pixels: vec![0, 0, 0x240000 * scale, 0x002400 * scale],
+                    },
+                );
+            }
+        }
+        let west = world.snapshot_section_3x3(SectionPos::default()).unwrap();
+        let east = world
+            .snapshot_section_3x3(SectionPos { x: 1, y: 0, z: 0 })
+            .unwrap();
+        for source in [TintSource::Grass, TintSource::Foliage] {
+            let west = tint_palette(&maps, source, &west, SeasonState { time: 0 });
+            let east = tint_palette(&maps, source, &east, SeasonState { time: 0 });
+            assert_eq!(west[7 + 16 * 14], 0);
+            assert_eq!(west[7 + 16 * 15], 0x080000);
+            assert_eq!(east[7], 0x080000);
+            assert_eq!(west[15 + 16 * 15], 0x000800);
+        }
+    }
+
     #[test]
     fn greedy_rectangles_preserve_signature() {
         let mut mask = [PackedQuad::default(); 256];

@@ -13,7 +13,10 @@ use glam::DVec3;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ops::Range,
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 use wgpu::BufferUsages;
 
@@ -36,7 +39,7 @@ pub(crate) struct Scene {
     table: Option<Arc<BlockTable>>,
     resident: BTreeMap<SectionPos, Resident>,
     ready: BTreeSet<SectionPos>,
-    jobs: BTreeSet<SectionPos>,
+    jobs: BTreeMap<SectionPos, Arc<AtomicBool>>,
     deferred: Option<MeshResult>,
     dirty: BTreeSet<SectionPos>,
     region: Option<(i32, i32, i32, i64)>,
@@ -72,13 +75,28 @@ impl Scene {
             self.changed = true;
         }
     }
+    pub fn evict_sections(&mut self, sections: &[SectionPos]) {
+        for &p in sections {
+            if let Some(cancelled) = self.jobs.remove(&p) {
+                cancelled.store(true, Ordering::Relaxed);
+            }
+            self.dirty.remove(&p);
+            self.ready.remove(&p);
+            self.remove(p);
+        }
+        if self.deferred.as_ref().is_some_and(MeshResult::is_cancelled) {
+            self.deferred = None;
+        }
+    }
     pub fn reset(&mut self) -> Result<()> {
         if let Some(r) = self.deferred.take() {
             self.jobs.remove(&r.pos);
         }
         while !self.jobs.is_empty() {
             let r = self.mesh_pool.rx.recv()?;
-            self.jobs.remove(&r.pos);
+            if !r.is_cancelled() {
+                self.jobs.remove(&r.pos);
+            }
         }
         for p in self.ready.clone() {
             self.remove(p);
@@ -144,7 +162,7 @@ impl Scene {
             let Some(p) = self.dirty.pop_first() else {
                 break;
             };
-            if self.jobs.contains(&p) {
+            if self.jobs.contains_key(&p) {
                 continue;
             } // Completion checks the current world revision.
             let Some(n) = world.snapshot_section_3x3(p) else {
@@ -157,13 +175,15 @@ impl Scene {
                 self.ready.insert(p);
                 continue;
             }
-            self.jobs.insert(p);
+            let cancelled = Arc::new(AtomicBool::new(false));
+            self.jobs.insert(p, cancelled.clone());
             self.mesh_pool.submit(
                 n,
                 assets.clone(),
                 self.table.as_ref().unwrap().clone(),
                 season,
                 c.mesh_options,
+                cancelled,
             );
         }
     }
@@ -244,18 +264,19 @@ impl Scene {
         let mut budget = limit;
         loop {
             self.dispatch(world, assets, season, config);
-            if self.jobs.is_empty() {
-                break;
-            }
             let r = if let Some(r) = self.deferred.take() {
                 r
-            } else if flush {
+            } else if flush && !self.jobs.is_empty() {
                 self.mesh_pool.rx.recv()?
             } else if let Ok(r) = self.mesh_pool.rx.try_recv() {
                 r
             } else {
                 break;
             };
+            // A cancelled result can arrive after a new job for the same position.
+            if r.is_cancelled() {
+                continue;
+            }
             // A single oversized mesh may use a whole frame to guarantee progress.
             if !flush && budget != limit && r.mesh.bytes() > budget {
                 self.deferred = Some(r);
@@ -282,5 +303,54 @@ impl Scene {
             self.ranges.push(r.ranges.clone());
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{CustomVertex, PackedQuad};
+    use bytemuck::Zeroable;
+
+    #[test]
+    fn eviction_recycles_both_geometry_ranges() -> Result<()> {
+        let gpu = GpuContext::new_headless(false)?;
+        let mut scene = Scene::new(
+            &gpu,
+            &RendererConfig {
+                mesh_threads: 1,
+                ..Default::default()
+            },
+        )?;
+        let p = SectionPos::default();
+        let replacement = SectionPos { x: 1, ..p };
+        let mesh = || SectionMesh {
+            quads: vec![PackedQuad::default(); 4],
+            custom_opaque: vec![CustomVertex::zeroed(); 6],
+            ..Default::default()
+        };
+        scene.upload(&gpu, p, mesh())?;
+        let old = &scene.resident[&p];
+        let (packed, vertices) = (old.packed.clone(), old.vertices.clone());
+        scene.ready.insert(p);
+        scene.dirty.insert(p);
+        let cancelled = Arc::new(AtomicBool::new(false));
+        scene.jobs.insert(p, cancelled.clone());
+        assert!(scene.rebuild());
+        assert_eq!(scene.records.len(), 1);
+
+        scene.evict_sections(&[p, p]);
+        assert_eq!(scene.active(), 0);
+        assert!(cancelled.load(Ordering::Relaxed));
+        assert!(!scene.ready.contains(&p));
+        assert!(scene.rebuild());
+        assert!(scene.records.is_empty());
+        assert!(scene.ranges.is_empty());
+
+        scene.upload(&gpu, replacement, mesh())?;
+        let new = &scene.resident[&replacement];
+        assert_eq!(new.packed, packed);
+        assert_eq!(new.vertices, vertices);
+        Ok(())
     }
 }
