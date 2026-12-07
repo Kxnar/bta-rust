@@ -1,0 +1,28 @@
+[package]
+name = "bta-game"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "bta-rust"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+bta-assets.workspace = true
+bta-audio.workspace = true
+bta-core.workspace = true
+bta-prepare.workspace = true
+bta-render.workspace = true
+bta-world.workspace = true
+clap.workspace = true
+dirs.workspace = true
+glam.workspace = true
+parking_lot.workspace = true
+pollster.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+winit.workspace = true

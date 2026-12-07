@@ -1,0 +1,34 @@
+# Rust build outputs
+/target/
+**/*.rs.bk
+
+# Never commit proprietary Mojang/BTA artifacts, extracted assets, or saves
+*.jar
+*.mcr
+*.mca
+*.dat
+*.dat_old
+*.ogg
+*.wav
+*.mus
+*.zip
+/.local/
+/.cache/
+/.bta-cache/
+/prepared/
+/fixtures/local/
+/saves/
+/runs/
+/screenshots/
+
+# Java oracle compiled classes (built on-demand in target/oracle)
+*.class
+
+# Editor / OS
+.DS_Store
+*.swp
+*.swo
+.vscode/
+.idea/
+__pycache__/
+*.pyc
