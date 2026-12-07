@@ -6,6 +6,8 @@ pub enum WorldType {
     OverworldExtended,
     Nether,
     NetherBeta173,
+    NetherSkyblock,
+    OverworldSkyblock,
     OverworldRetro,
     OverworldWinter,
     OverworldHell,
@@ -13,17 +15,23 @@ pub enum WorldType {
     OverworldFloating,
     OverworldParadise,
     OverworldInland,
+    OverworldIslands,
+    OverworldClassic,
+    OverworldBeta173,
+    OverworldIndev,
     OverworldAmplified,
     Empty,
 }
 
 impl WorldType {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 20] = [
         Self::Flat,
         Self::OverworldDefault,
         Self::OverworldExtended,
         Self::Nether,
         Self::NetherBeta173,
+        Self::NetherSkyblock,
+        Self::OverworldSkyblock,
         Self::OverworldRetro,
         Self::OverworldWinter,
         Self::OverworldHell,
@@ -31,6 +39,10 @@ impl WorldType {
         Self::OverworldFloating,
         Self::OverworldParadise,
         Self::OverworldInland,
+        Self::OverworldIslands,
+        Self::OverworldClassic,
+        Self::OverworldBeta173,
+        Self::OverworldIndev,
         Self::OverworldAmplified,
         Self::Empty,
     ];
@@ -41,6 +53,8 @@ impl WorldType {
             Self::OverworldExtended => "minecraft:overworld.extended",
             Self::Nether => "minecraft:nether.default",
             Self::NetherBeta173 => "minecraft:nether.beta_173",
+            Self::NetherSkyblock => "minecraft:nether.skyblock",
+            Self::OverworldSkyblock => "minecraft:overworld.skyblock",
             Self::OverworldRetro => "minecraft:overworld.retro",
             Self::OverworldWinter => "minecraft:overworld.winter",
             Self::OverworldHell => "minecraft:overworld.hell",
@@ -48,6 +62,10 @@ impl WorldType {
             Self::OverworldFloating => "minecraft:overworld.floating",
             Self::OverworldParadise => "minecraft:overworld.paradise",
             Self::OverworldInland => "minecraft:overworld.inland",
+            Self::OverworldIslands => "minecraft:overworld.islands",
+            Self::OverworldBeta173 => "minecraft:overworld.beta_173",
+            Self::OverworldClassic => "minecraft:overworld.classic",
+            Self::OverworldIndev => "minecraft:overworld.indev",
             Self::OverworldAmplified => "minecraft:overworld.amplified",
             Self::Empty => "minecraft:empty",
         }
@@ -56,6 +74,11 @@ impl WorldType {
         match self {
             Self::Flat => 32,
             Self::NetherBeta173
+            | Self::NetherSkyblock
+            | Self::OverworldSkyblock
+            | Self::OverworldBeta173
+            | Self::OverworldClassic
+            | Self::OverworldIndev
             | Self::OverworldDefault
             | Self::OverworldRetro
             | Self::OverworldWinter
@@ -66,7 +89,13 @@ impl WorldType {
     }
     pub const fn ocean_y(self) -> usize {
         match self {
-            Self::Flat | Self::OverworldFloating | Self::OverworldInland | Self::Empty => 0,
+            Self::Flat
+            | Self::OverworldSkyblock
+            | Self::NetherSkyblock
+            | Self::OverworldFloating
+            | Self::OverworldInland
+            | Self::Empty => 0,
+            Self::OverworldIslands => 160,
             Self::Nether => 96,
             Self::NetherBeta173 => 32,
             Self::OverworldExtended | Self::OverworldWoods => 128,
@@ -75,7 +104,7 @@ impl WorldType {
     }
     pub fn celestial_angle(self, seasons: &crate::SeasonState, partial: f32) -> f32 {
         match self {
-            Self::Nether | Self::NetherBeta173 | Self::OverworldHell => 0.5,
+            Self::Nether | Self::NetherBeta173 | Self::NetherSkyblock | Self::OverworldHell => 0.5,
             Self::OverworldParadise => 0.,
             _ => seasons.celestial_angle(partial),
         }
@@ -88,6 +117,24 @@ impl WorldType {
             _ => self.height() as f32 - 20.,
         }
     }
+    pub(super) const fn uses_retro_surface(self) -> bool {
+        matches!(
+            self,
+            Self::OverworldRetro | Self::OverworldIndev | Self::OverworldClassic
+        )
+    }
+    pub const fn is_skyblock(self) -> bool {
+        matches!(self, Self::OverworldSkyblock | Self::NetherSkyblock)
+    }
+    pub const fn has_ceiling(self) -> bool {
+        self.is_nether()
+    }
+    pub const fn has_floor(self) -> bool {
+        !matches!(
+            self,
+            Self::OverworldFloating | Self::OverworldSkyblock | Self::NetherSkyblock | Self::Empty
+        )
+    }
     pub const fn has_sky(self) -> bool {
         !self.is_nether()
     }
@@ -95,7 +142,10 @@ impl WorldType {
         self.has_sky()
     }
     pub const fn is_nether(self) -> bool {
-        matches!(self, Self::Nether | Self::NetherBeta173)
+        matches!(
+            self,
+            Self::Nether | Self::NetherBeta173 | Self::NetherSkyblock
+        )
     }
     pub const fn dimension(self) -> i32 {
         if self.is_nether() { 1 } else { 0 }
@@ -106,9 +156,13 @@ impl WorldType {
             Self::OverworldWinter => SeasonConfig::Fixed(Season::Winter),
             Self::OverworldParadise => SeasonConfig::Fixed(Season::Spring),
             Self::OverworldHell => SeasonConfig::Hell,
-            Self::Nether | Self::NetherBeta173 | Self::Empty | Self::OverworldRetro => {
-                SeasonConfig::None
-            }
+            Self::Nether
+            | Self::NetherBeta173
+            | Self::NetherSkyblock
+            | Self::Empty
+            | Self::OverworldRetro
+            | Self::OverworldClassic
+            | Self::OverworldIndev => SeasonConfig::None,
             _ => SeasonConfig::Cycle,
         }
     }

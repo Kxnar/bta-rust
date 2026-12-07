@@ -12,6 +12,7 @@ mod lake;
 mod nether;
 mod plants;
 mod presets;
+mod skyblock;
 mod trees;
 
 pub(super) type Density = FractalNoise2D<ImprovedPerlinNoise>;
@@ -25,19 +26,6 @@ fn get(c: &Area, p: IVec3) -> u16 {
     c.block(p)
 }
 fn set(c: &mut Area, p: IVec3, id: u16) {
-    if c.world_type == crate::WorldType::OverworldRetro && id != 291 && get(c, p) == 291 {
-        // The retro decorator leaves decay enabled while trunks replace foliage.
-        for x in -1..=1 {
-            for y in -1..=1 {
-                for z in -1..=1 {
-                    let q = p + IVec3::new(x, y, z);
-                    if get(c, q) == 291 {
-                        c.put(q, 291, 8);
-                    }
-                }
-            }
-        }
-    }
     c.put(p, id, 0)
 }
 fn neighbors(p: IVec3) -> impl Iterator<Item = IVec3> {
@@ -201,9 +189,16 @@ pub(super) fn populate_region(
             )
         }
     });
-    let noise = g.tree_density.get_or_init(|| density(g.seed));
+    let noise = g.tree_density.get_or_init(|| {
+        if g.world_type == crate::WorldType::OverworldBeta173 {
+            Density::new(ImprovedPerlinNoise::gen_octaves(g.seed, 8, 82))
+        } else {
+            density(g.seed)
+        }
+    });
     let mut area = Area::new(tiles);
     area.swamp_seeds.extend(seeds.iter().copied());
+    area.callback_rng = JavaRandom::new(g.seed);
     area.world_type = g.world_type;
     area.generator = Some(g.clone());
     area.populate_target(c, g.seed, height, noise);
@@ -232,7 +227,7 @@ fn place_ore(
         let x = r.next_int_bounded(16);
         let mut y = r.next_int_bounded(height / divisor);
         if ore == ORE_LAPIS_STONE {
-            y += r.next_int_bounded(height / 8);
+            y += r.next_int_bounded(height / divisor);
         }
         let p = IVec3::new(x, y, r.next_int_bounded(16));
         if ore != BLOCK_CLAY || is_water(get(c, p)) {
@@ -252,10 +247,18 @@ fn populate_owner(c: &mut Area, seed: i64, height: usize, density: &Density) {
     let mut r = JavaRandom::new(feature_seed(seed, c.x_pos, c.z_pos));
     if matches!(
         c.world_type,
-        crate::WorldType::OverworldRetro | crate::WorldType::OverworldHell
+        crate::WorldType::OverworldRetro
+            | crate::WorldType::OverworldHell
+            | crate::WorldType::OverworldClassic
+            | crate::WorldType::OverworldIndev
     ) {
         let tree_noise = density.get_value_2d(f64::from(c.x_pos) * 8., f64::from(c.z_pos) * 8.);
         presets::populate(c, seed, tree_noise);
+        return;
+    }
+    if c.world_type == crate::WorldType::OverworldBeta173 {
+        let noise = density.get_value_2d(f64::from(c.x_pos) * 8., f64::from(c.z_pos) * 8.);
+        presets::beta(c, &mut r, noise);
         return;
     }
     let b = c.biome(16, 16);
@@ -308,7 +311,12 @@ fn snow(c: &mut Area, height: i32) {
     for x in 8..24 {
         for z in 8..24 {
             let endless = c.world_type == crate::WorldType::OverworldWinter;
-            if !endless && !matches!(c.biome(x, z), TAIGA | TUNDRA | GLACIER) {
+            if !endless
+                && !matches!(
+                    c.biome(x, z),
+                    TAIGA | TUNDRA | GLACIER | LEGACY_TUNDRA | LEGACY_TAIGA
+                )
+            {
                 continue;
             }
             let y = height_value(c, x, z, height);
@@ -318,7 +326,13 @@ fn snow(c: &mut Area, height: i32) {
                 c.set_notify(p, LAYER_SNOW);
             }
             let mut canopy = false;
-            for sy in ((y - 32).max(1) + 1..y).rev() {
+            for sy in ((y - 32).max(1) + 1..y).rev().take(
+                if c.world_type == crate::WorldType::OverworldBeta173 {
+                    0
+                } else {
+                    32
+                },
+            ) {
                 let q = IVec3::new(p.x, sy, p.z);
                 match get(c, q) {
                     280..=300 => canopy = true,

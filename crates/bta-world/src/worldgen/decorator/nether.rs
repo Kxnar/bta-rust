@@ -20,6 +20,13 @@ fn nether_surface(id: u16) -> bool {
         12 | 800 | 803 | 823 | 1032 | 1065 | 1085 | 1086 | 1089 | 1098
     )
 }
+pub(super) fn infinite_burn(ground: u16, fire: u16) -> bool {
+    match fire {
+        FIRE => matches!(ground, 800 | 802 | 803 | 806),
+        634 => matches!(ground, 820 | 1085..=1092 | 1098),
+        _ => false,
+    }
+}
 fn glowstone(c: &mut Area, r: &mut JavaRandom, p: IVec3) {
     if !inside(p) || get(c, p) != AIR || matches!(get(c, p + IVec3::Y), AIR | 270..=273 | FIRE) {
         return;
@@ -42,7 +49,7 @@ fn glowstone(c: &mut Area, r: &mut JavaRandom, p: IVec3) {
         }
     }
 }
-fn spring(c: &mut Area, p: IVec3, fluid: u16) {
+fn spring(c: &mut Area, r: &mut JavaRandom, p: IVec3, fluid: u16) {
     if nether_surface(get(c, p + IVec3::Y)) || nether_surface(get(c, p)) {
         return;
     }
@@ -54,7 +61,15 @@ fn spring(c: &mut Area, p: IVec3, fluid: u16) {
         air += i32::from(block == AIR);
     }
     if solid == 4 && air == 1 {
-        set(c, p, fluid);
+        if fluid == 1062 {
+            if r.next_int_bounded(50) == 0 && get(c, p + IVec3::Y) == AIR {
+                c.set_notify(p, 820);
+                c.set_notify(p + IVec3::Y, 634);
+            }
+        } else {
+            c.set_notify(p, fluid);
+            c.immediate_updates = false;
+        }
     }
 }
 fn beta_position(r: &mut JavaRandom, floor: i32, range: i32) -> IVec3 {
@@ -111,6 +126,7 @@ fn beta(c: &mut Area, seed: i64) {
     }
 }
 pub(super) fn populate(c: &mut Area, world_seed: i64, noise: &Density) {
+    c.immediate_updates = true;
     let seed = feature_seed(world_seed, c.x_pos, c.z_pos);
     if c.world_type == crate::WorldType::NetherBeta173 {
         beta(c, seed);
@@ -157,7 +173,7 @@ pub(super) fn populate(c: &mut Area, world_seed: i64, noise: &Density) {
                 256
             };
             let p = IVec3::new(x, r.next_int_bounded(bound), z);
-            spring(c, p, fluid);
+            spring(c, &mut r, p, fluid);
         }
     }
     if crystal || warm || biome == SULFUR_POOLS {
@@ -226,12 +242,14 @@ pub(super) fn populate(c: &mut Area, world_seed: i64, noise: &Density) {
                 if get(c, q) != AIR {
                     continue;
                 }
-                if biome == VOLCANIC && nether_surface(ground) {
-                    set(c, q, FIRE);
-                    set(c, below, 803);
-                } else if matches!(ground, 1085 | 1086 | 1098) {
+                if biome == VOLCANIC {
+                    if nether_surface(ground) {
+                        set(c, q, FIRE);
+                        set(c, below, 803);
+                    }
+                } else if infinite_burn(ground, 634) {
                     set(c, q, 634);
-                } else if ground == 803 {
+                } else if infinite_burn(ground, FIRE) {
                     set(c, q, FIRE);
                 }
             }

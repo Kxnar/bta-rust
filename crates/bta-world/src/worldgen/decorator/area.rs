@@ -58,6 +58,8 @@ pub(super) struct Area {
     pub(super) generator: Option<WorldGenerator>,
     /// Sparse per-owner overlay edits so decoration never deep-clones 264 KiB `ChunkData`s.
     overlay: FxHashMap<u32, (u16, u8)>,
+    pub(super) immediate_updates: bool,
+    pub(super) callback_rng: JavaRandom,
     immediate_ticks: rustc_hash::FxHashSet<(crate::BlockPos, u16)>,
     /// Offset of the current decoration owner within the three-by-three view.
     origin: IVec3,
@@ -77,6 +79,8 @@ impl Area {
             tiles: Vec::from(tiles),
             side: 3,
             generator: None,
+            immediate_updates: true,
+            callback_rng: JavaRandom::new(0),
             immediate_ticks: Default::default(),
             overlay: FxHashMap::with_capacity_and_hasher(512, Default::default()),
             origin: IVec3::ZERO,
@@ -127,7 +131,11 @@ impl Area {
     }
     #[inline]
     fn locate(&self, p: IVec3) -> Option<(usize, usize, usize, usize)> {
-        if self.side == 3 && !self.world_type.is_nether() && !inside(p) {
+        if self.side == 3
+            && !self.world_type.is_nether()
+            && !self.world_type.is_skyblock()
+            && !inside(p)
+        {
             return None;
         }
         let v = self.origin + p;
@@ -166,6 +174,62 @@ impl Area {
     }
     #[inline]
     pub fn put(&mut self, p: IVec3, id: u16, meta: u8) {
+        let decay = self.world_type.uses_retro_surface()
+            || matches!(
+                self.world_type,
+                crate::WorldType::OverworldBeta173 | crate::WorldType::OverworldSkyblock
+            );
+        let removed = decay
+            && matches!(self.block(p), 290..=300)
+            && (self.block(p) != id || self.meta(p) != meta);
+        let meta = if self.world_type.is_nether()
+            && matches!(id, 801 | 1092 | 1025 | 630 | 634)
+            && self.locate(p).is_some()
+            && self.block(p) != id
+        {
+            match id {
+                801 | 1092 => {
+                    self.callback_rng.next_int_bounded(5);
+                    self.callback_rng.next_int_bounded(5);
+                    meta
+                }
+                1025 if self.block(p - IVec3::Y) == 1025 => {
+                    self.callback_rng.next_int_bounded(4) as u8
+                }
+                630 | 634
+                    if self.immediate_updates
+                        && self.immediate_ticks.insert((self.world_pos(p), id)) =>
+                {
+                    let age = self.callback_rng.next_int_bounded(3) / 2;
+                    let soil = self.block(p - IVec3::Y);
+                    if nether::infinite_burn(soil, id) {
+                        for bound in [300, 300, 250, 250, 300, 300] {
+                            self.callback_rng.next_int_bounded(bound);
+                        }
+                    }
+                    age as u8
+                }
+                _ => meta,
+            }
+        } else {
+            meta
+        };
+        self.write(p, id, meta);
+        if removed {
+            for x in -1..=1 {
+                for y in -1..=1 {
+                    for z in -1..=1 {
+                        let q = p + IVec3::new(x, y, z);
+                        let leaf = self.block(q);
+                        if matches!(leaf, 290..=300) && self.meta(q) & 8 == 0 {
+                            self.write(q, leaf, self.meta(q) | 8);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    fn write(&mut self, p: IVec3, id: u16, meta: u8) {
         if let Some((i, x, y, z)) = self.locate(p) {
             let key = overlay_key(i, x, y, z);
             if i == self.tiles.len() / 2 {
@@ -185,7 +249,7 @@ impl Area {
     /// World.scheduleBlockUpdate runs a fluid position immediately only once
     /// during population. An enclosed source settles on its first update.
     pub fn set_notify(&mut self, p: IVec3, block: u16) {
-        if self.block(p) == block {
+        if self.block(p) == block && self.meta(p) == 0 {
             return;
         }
         self.put(p, block, 0);
@@ -278,7 +342,9 @@ impl Area {
                 self.origin = IVec3::new((dx + pad) * 16, 0, (dz + pad) * 16);
                 self.x_pos = c.x_pos.wrapping_add(dx - 1);
                 self.z_pos = c.z_pos.wrapping_add(dz - 1);
-                if self.world_type.is_nether() {
+                if self.world_type.is_skyblock() {
+                    skyblock::populate(&mut self);
+                } else if self.world_type.is_nether() {
                     nether::populate(&mut self, seed, noise);
                 } else {
                     populate_owner(&mut self, seed, height, noise);

@@ -38,6 +38,7 @@ pub(super) struct Overworld {
     depth: Stack,
     rivers: [Stack; 2],
     climate: Climate,
+    classic: Option<super::classic::Classic>,
     cave_surface_biomes: [i8; 256],
     floes: ice::Floes,
 }
@@ -45,9 +46,14 @@ impl Overworld {
     pub fn new(seed: i64, kind: WorldType) -> Self {
         let stack = |s, n, skip| {
             let mut octaves = Noise::gen_octaves(s, n, skip);
-            if kind == WorldType::OverworldRetro && matches!(skip, 0 | 16 | 40 | 44) {
+            if kind.uses_retro_surface() && matches!(skip, 0 | 16 | 40 | 44) {
                 for octave in &mut octaves {
                     octave.legacy_noise_type = bta_core::noise::LegacyNoiseType::Alpha;
+                }
+            }
+            if kind == WorldType::OverworldBeta173 && matches!(skip, 0 | 16 | 40 | 44) {
+                for octave in &mut octaves {
+                    octave.legacy_noise_type = bta_core::noise::LegacyNoiseType::Beta;
                 }
             }
             Stack(octaves)
@@ -58,6 +64,11 @@ impl Overworld {
         let cave_surface_biomes = climate.fill(&mut ChunkData::default());
         Self {
             kind,
+            classic: matches!(
+                kind,
+                WorldType::OverworldClassic | WorldType::OverworldIndev
+            )
+            .then(|| super::classic::Classic::new(seed, kind)),
             lower: stack(seed, 16, 0),
             upper: stack(seed, 16, 16),
             main: stack(seed, 8, 32),
@@ -73,6 +84,21 @@ impl Overworld {
     }
     pub fn fill(&self, c: &mut ChunkData, height: usize, seed: i64, seed_viewer: bool) {
         let biomes = self.climate.fill(c);
+        if let Some(terrain) = &self.classic {
+            terrain.fill(c);
+            self.surface(c, height, &biomes);
+            caves::carve(
+                c,
+                seed,
+                if seed_viewer {
+                    &[biomes::PLAINS; 256]
+                } else {
+                    &self.cave_surface_biomes
+                },
+                self.kind,
+            );
+            return;
+        }
         let density = if self.kind == WorldType::OverworldFloating {
             self.floating_density(c, height)
         } else {
@@ -109,6 +135,7 @@ impl Overworld {
                     WorldType::OverworldHell
                         | WorldType::OverworldWoods
                         | WorldType::OverworldRetro
+                        | WorldType::OverworldBeta173
                 )
             {
                 self.floes.apply(c, sea, &biomes);
@@ -208,7 +235,10 @@ impl Overworld {
                 } else {
                     1.
                 };
-                out[i] = if self.kind == WorldType::OverworldRetro {
+                out[i] = if matches!(
+                    self.kind,
+                    WorldType::OverworldRetro | WorldType::OverworldBeta173
+                ) {
                     d
                 } else {
                     d - smooth * factor - carve * (1. - y.abs_diff(n / 2) as f64 / 2.).max(0.)
@@ -238,19 +268,22 @@ impl Overworld {
                 let sandy = sand[i] + r.next_double() * 0.2 > 0.;
                 let stony = gravel[i] + r.next_double() * 0.2 > 3.;
                 let thickness = (soil[i] / 3. + 3. + r.next_double() * 0.25) as i32;
-                let [basalt, granite, limestone] = if self.kind == WorldType::OverworldRetro {
+                let [basalt, granite, limestone] = if self.kind.uses_retro_surface()
+                    || self.kind == WorldType::OverworldBeta173
+                {
                     [false; 3]
                 } else {
                     std::array::from_fn(|j| layers[j][i] + r.next_double() * 0.2 > [0., 2., 3.][j])
                 };
                 // BTA samples the layer thickness along a diagonal, independently of the layer mask.
-                let [b, g, l] = if self.kind == WorldType::OverworldRetro {
-                    [0; 3]
-                } else {
-                    layers
-                        .each_ref()
-                        .map(|v| (v[x + z] + r.next_double() * 0.5) as i32)
-                };
+                let [b, g, l] =
+                    if self.kind.uses_retro_surface() || self.kind == WorldType::OverworldBeta173 {
+                        [0; 3]
+                    } else {
+                        layers
+                            .each_ref()
+                            .map(|v| (v[x + z] + r.next_double() * 0.5) as i32)
+                    };
                 let defaults = biomes::surface(biome);
                 let (mut top, mut fill) = defaults;
                 let mut left = -1;
@@ -294,7 +327,10 @@ impl Overworld {
                         left -= 1;
                         let current = fill;
                         if left == 0 {
-                            if biome == biomes::DESERT && fill == SAND {
+                            if self.kind == WorldType::OverworldBeta173 && fill == SAND {
+                                left = r.next_int_bounded(4);
+                                fill = SANDSTONE;
+                            } else if biome == biomes::DESERT && fill == SAND {
                                 left = r.next_int_bounded(8) + 2;
                                 fill = SANDSTONE;
                             } else if biome == biomes::GLACIER && fill == BLOCK_SNOW {
@@ -303,7 +339,9 @@ impl Overworld {
                             }
                         }
                         current
-                    } else if self.kind == WorldType::OverworldRetro {
+                    } else if self.kind.uses_retro_surface()
+                        || self.kind == WorldType::OverworldBeta173
+                    {
                         STONE
                     } else {
                         // The comparisons consume random numbers even when the corresponding layer is disabled.

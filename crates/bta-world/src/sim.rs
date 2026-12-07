@@ -278,15 +278,17 @@ impl Sim {
             [0.02, 0.02, 0.2]
         } else {
             let mixed = match kind {
-                WorldType::Nether | WorldType::NetherBeta173 => atmosphere::mix_fog(
-                    [
-                        0.23529412 * ((temperature - 0.25) * 4.).clamp(0., 1.),
-                        0.,
-                        0.,
-                    ],
-                    sky,
-                    render_distance_chunks,
-                ),
+                WorldType::Nether | WorldType::NetherBeta173 | WorldType::NetherSkyblock => {
+                    atmosphere::mix_fog(
+                        [
+                            0.23529412 * ((temperature - 0.25) * 4.).clamp(0., 1.),
+                            0.,
+                            0.,
+                        ],
+                        sky,
+                        render_distance_chunks,
+                    )
+                }
                 WorldType::OverworldHell | WorldType::Flat => {
                     atmosphere::mix_fog([1.; 3], sky, render_distance_chunks)
                 }
@@ -307,6 +309,7 @@ impl Sim {
                 kind,
                 WorldType::Nether
                     | WorldType::NetherBeta173
+                    | WorldType::NetherSkyblock
                     | WorldType::OverworldHell
                     | WorldType::Flat
             ) {

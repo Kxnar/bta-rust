@@ -231,7 +231,12 @@ impl WorldStorage {
                 && !dir.join("dimension.dat_old").try_exists()?
             {
                 fs::create_dir_all(dir.join("region"))?;
-                let record = Self::new_dimension(self.level.random_seed, WorldType::Nether)?;
+                let kind = match self.dimension.world_type.parse::<WorldType>()? {
+                    WorldType::OverworldSkyblock => WorldType::NetherSkyblock,
+                    WorldType::OverworldBeta173 => WorldType::NetherBeta173,
+                    _ => WorldType::Nether,
+                };
+                let record = Self::new_dimension(self.level.random_seed, kind)?;
                 write_metadata(&dir, "dimension.dat", &record.to_nbt())?;
             }
         }

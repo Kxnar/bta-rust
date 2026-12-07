@@ -143,6 +143,7 @@ fn place(c: &mut Area, r: &mut JavaRandom, p: IVec3, block: u16, lava: bool) {
             let q = IVec3::new(x, low.y + r.next_int_bounded(d.y), z);
             if get(c, q) == 800 {
                 c.set_notify(q, FLUID_LAVA_FLOWING);
+                c.immediate_updates = false;
             }
         }
     }

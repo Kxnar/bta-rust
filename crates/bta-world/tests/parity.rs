@@ -201,6 +201,15 @@ fn live_preset_terrain_and_decoration() {
         .flat_map(|kind| [false, true].map(|deco| (kind, 12345, 0, 0, deco)))
         .collect();
     samples.extend([
+        (WorldType::OverworldBeta173, 0, 0, 0, true),
+        (WorldType::OverworldBeta173, 12345, 30, 35, true),
+        (WorldType::OverworldClassic, 0, -3, 4, true),
+        (WorldType::OverworldIndev, 12345, 8, 8, true),
+        (WorldType::OverworldIslands, 12345, -2, -3, true),
+        (WorldType::OverworldSkyblock, 12345, -1, 0, true),
+        (WorldType::OverworldSkyblock, 12345, 0, -1, true),
+        (WorldType::OverworldSkyblock, 12345, -5, 0, true),
+        (WorldType::NetherSkyblock, 12345, 0, -1, true),
         (WorldType::NetherBeta173, 0, -1, -1, false),
         (WorldType::Nether, 12345, 0, -1, true),
         (WorldType::Nether, 12345, -18, 19, true),
@@ -274,21 +283,10 @@ fn live_preset_terrain_and_decoration() {
             let meta = chunk.sections[y / 16]
                 .as_ref()
                 .map_or(0, |section| section.get_meta(x, y % 16, z));
-            let block = u16::from_le_bytes([pair[0], pair[1]]);
-            // In the additional Nether biome sweep the JVM immediately ticks newly
-            // placed fire using its independent world callback stream.
-            if kind == WorldType::Nether
-                && (cx, cz) != (0, 0)
-                && decorated
-                && matches!(block, 630 | 634)
-            {
-                assert!(meta <= 1 && pair[2] <= 1);
-            } else {
-                assert_eq!(
-                    meta, pair[2],
-                    "{kind:?} seed {seed} chunk ({cx},{cz}) metadata at ({x},{y},{z}), decorated={decorated}"
-                );
-            }
+            assert_eq!(
+                meta, pair[2],
+                "{kind:?} seed {seed} chunk ({cx},{cz}) metadata at ({x},{y},{z}), decorated={decorated}"
+            );
             assert_eq!(
                 chunk.get_block(x, y, z) & 0x3fff,
                 u16::from_le_bytes([pair[0], pair[1]]),
@@ -317,6 +315,16 @@ fn live_dimension_properties() {
         assert_eq!(
             kind.ocean_y(),
             data[1].parse::<usize>().unwrap(),
+            "{kind:?}"
+        );
+        assert_eq!(
+            kind.has_ceiling(),
+            data[5].parse::<bool>().unwrap(),
+            "{kind:?}"
+        );
+        assert_eq!(
+            kind.has_floor(),
+            data[6].parse::<bool>().unwrap(),
             "{kind:?}"
         );
         let config = kind.season_config();
@@ -409,15 +417,8 @@ fn live_atmosphere_colors() {
     if !jar_present() {
         return;
     }
-    use bta_world::{Sim, Weather, World, atmosphere};
-    let kinds = [
-        WorldType::Flat,
-        WorldType::OverworldDefault,
-        WorldType::OverworldWinter,
-        WorldType::OverworldHell,
-        WorldType::Nether,
-        WorldType::Empty,
-    ];
+    use bta_world::{Sim, Weather, World};
+    let kinds = WorldType::ALL;
     let samples: Vec<_> = kinds
         .into_iter()
         .flat_map(|kind| [4, 12, 32].map(|distance| (kind, distance)))
@@ -438,11 +439,26 @@ fn live_atmosphere_colors() {
     for (kind, distance) in samples {
         let mut sim = Sim::new(World::new(12345, kind)).unwrap();
         sim.world.ensure_chunk(Default::default()).unwrap();
+        sim.world.set_block(
+            bta_world::BlockPos { x: 0, y: 3, z: 0 },
+            bta_world::ids::STONE,
+            0,
+        );
         for time in [6000, 16000, 23500] {
             sim.seasons.time = time;
             sim.player.position =
                 glam::DVec3::new(0.5, if time == 16000 { 3.5 } else { 220.5 } - 1.62, 0.5);
-            for weather in [Weather::Clear, Weather::Storm, Weather::Fog] {
+            for weather in [
+                Weather::Clear,
+                Weather::Rain,
+                Weather::Snow,
+                Weather::Storm,
+                Weather::Fog,
+                Weather::HellClear,
+                Weather::WoodsClear,
+                Weather::WinterSnow,
+                Weather::BloodRain,
+            ] {
                 sim.weather_manager.override_weather(weather, 1000, 0.8);
                 let fields: Vec<_> = rows.next().unwrap().split_whitespace().collect();
                 assert_eq!(kind.dimension(), fields[0].parse::<i32>().unwrap());
@@ -458,20 +474,20 @@ fn live_atmosphere_colors() {
                     "{kind:?} {time} {weather:?}"
                 );
                 let sky = [f[2], f[3], f[4]];
-                let fog = weather
-                    .modify_fog_color(atmosphere::mix_fog([f[5], f[6], f[7]], sky, distance), 0.8);
-                let fog = fog.map(|v| v * f[9]);
+                let fog = [f[5], f[6], f[7]].map(|v| v * f[9]);
                 sim.update_camera_fog();
                 let state = sim.atmosphere(distance);
-                for (actual, expected) in [state.celestial_angle, state.star_brightness]
+                for (channel, (actual, expected)) in [state.celestial_angle, state.star_brightness]
                     .into_iter()
                     .chain(state.sky_color)
                     .chain(state.fog_color)
                     .zip([f[0], f[1]].into_iter().chain(sky).chain(fog))
+                    .enumerate()
                 {
                     assert!(
                         (actual - expected).abs() < 2e-6,
-                        "{kind:?} {time} {weather:?}: native {actual}, Java {expected}"
+                        "{kind:?} {distance} {time} {weather:?} channel {channel}: native {actual}, Java {expected} (fog brightness {})",
+                        f[9]
                     );
                 }
             }
@@ -648,5 +664,41 @@ fn live_swamp_tree_entropy_replay() {
             (u16::from_le_bytes([lo, hi]), meta),
             "swamp at ({x},{y},{z})"
         );
+    }
+}
+
+#[test]
+fn live_season_calendar() {
+    if !jar_present() {
+        return;
+    }
+    use bta_world::seasons::{Season, SeasonConfig};
+    let samples = WorldType::ALL;
+    let args = samples.map(|kind| vec!["seasons".to_string(), oracle_key(kind), "12345".into()]);
+    let output = String::from_utf8(live_oracle(&args)).unwrap();
+    let mut rows = output.lines();
+    for kind in samples {
+        let cfg = kind.season_config();
+        for time in [0, 335999, 336000, 672000, 1008000, 1344000] {
+            let season = cfg.state(time);
+            let (name, angle) = rows.next().unwrap().split_once(' ').unwrap();
+            let id = match cfg {
+                SeasonConfig::None => "null",
+                SeasonConfig::Hell => "overworld.hell",
+                SeasonConfig::Fixed(Season::Winter) => "overworld.winter.endless",
+                _ => match season.season() {
+                    Season::Spring => "overworld.spring",
+                    Season::Summer => "overworld.summer",
+                    Season::Fall => "overworld.fall",
+                    Season::Winter => "overworld.winter",
+                },
+            };
+            assert_eq!(name, id, "{kind:?} {time}");
+            assert!(
+                (kind.celestial_angle(&season, 0.25) - angle.parse::<f32>().unwrap()).abs() < 2e-6,
+                "{kind:?} {time} native {} Java {angle}",
+                kind.celestial_angle(&season, 0.25)
+            );
+        }
     }
 }

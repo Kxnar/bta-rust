@@ -34,7 +34,9 @@ impl Weather {
     }
     fn default_for(kind: WorldType) -> Self {
         match kind {
-            WorldType::Nether | WorldType::NetherBeta173 => Self::Nether,
+            WorldType::Nether | WorldType::NetherBeta173 | WorldType::NetherSkyblock => {
+                Self::Nether
+            }
             WorldType::OverworldHell => Self::HellClear,
             WorldType::OverworldWoods => Self::WoodsClear,
             _ => Self::Clear,
@@ -219,7 +221,11 @@ impl WeatherManager {
                 let choices: &[(Weather, f32)] = match (kind, season) {
                     (WorldType::OverworldWinter, _) => &[(WinterSnow, 1.)],
                     (
-                        WorldType::OverworldHell | WorldType::Empty | WorldType::OverworldRetro,
+                        WorldType::OverworldHell
+                        | WorldType::Empty
+                        | WorldType::OverworldRetro
+                        | WorldType::OverworldClassic
+                        | WorldType::OverworldIndev,
                         _,
                     ) => &[],
                     (_, Season::Spring) => &[(Rain, 0.3), (Fog, 0.3)],

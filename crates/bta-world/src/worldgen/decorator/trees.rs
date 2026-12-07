@@ -24,9 +24,14 @@ struct Tree {
     crown: Crown,
     branch_rng: Option<JavaRandom>,
 }
-fn species(b: i8, r: &mut JavaRandom) -> Tree {
+fn select(b: i8, r: &mut JavaRandom) -> (u16, u16, i32, Crown) {
     use Crown::*;
-    let (log, leaf, h, crown) = match b {
+    match b {
+        LEGACY_FOREST if r.next_int_bounded(5) == 0 => (LOG_BIRCH, LEAVES_BIRCH, 5, Round),
+        LEGACY_FOREST | LEGACY_RAINFOREST if r.next_int_bounded(3) == 0 => {
+            (LOG_OAK, LEAVES_OAK, 5, Branches)
+        }
+        LEGACY_FOREST | LEGACY_RAINFOREST => (LOG_OAK, LEAVES_OAK, 4, Round),
         BIRCH_FOREST if r.next_int_bounded(10) == 0 => (LOG_BIRCH, LEAVES_BIRCH, 10, TallBirch),
         BIRCH_FOREST => (LOG_BIRCH, LEAVES_BIRCH, 8, Round),
         FOREST if r.next_int_bounded(5) == 0 => (LOG_BIRCH, LEAVES_BIRCH, 5, Round),
@@ -48,8 +53,8 @@ fn species(b: i8, r: &mut JavaRandom) -> Tree {
                 Round
             },
         ),
-        TAIGA if r.next_int_bounded(3) == 0 => (LOG_PINE, LEAVES_PINE, 7, TallPine),
-        TAIGA | BOREAL_FOREST => (LOG_PINE, LEAVES_PINE, 10, Pine),
+        TAIGA | LEGACY_TAIGA if r.next_int_bounded(3) == 0 => (LOG_PINE, LEAVES_PINE, 7, TallPine),
+        TAIGA | LEGACY_TAIGA | BOREAL_FOREST => (LOG_PINE, LEAVES_PINE, 10, Pine),
         OUTBACK | OUTBACK_GRASSY | PLAINS => (LOG_EUCALYPTUS, LEAVES_EUCALYPTUS, 12, Eucalyptus),
         SWAMPLAND | SWAMPLAND_MUDDY => (LOG_OAK_MOSSY, LEAVES_OAK, 6, Swamp),
         SHRUBLAND => (LOG_OAK, LEAVES_SHRUB, 1, Shrub),
@@ -86,7 +91,11 @@ fn species(b: i8, r: &mut JavaRandom) -> Tree {
         FOREST => (LOG_OAK, LEAVES_OAK, 4, Round),
         _ if r.next_int_bounded(10) == 0 => (LOG_OAK, LEAVES_OAK, 5, Branches),
         _ => (LOG_OAK, LEAVES_OAK, 4, Round),
-    };
+    }
+}
+fn species(b: i8, r: &mut JavaRandom) -> Tree {
+    use Crown::*;
+    let (log, leaf, h, crown) = select(b, r);
     let mut branch_rng =
         matches!(crown, Branches | Eucalyptus | Rainforest).then(|| JavaRandom::new(r.next_long()));
     let height = h + match crown {
@@ -110,7 +119,7 @@ fn species(b: i8, r: &mut JavaRandom) -> Tree {
 
 fn leaves(c: &mut Area, p: IVec3, id: u16) {
     if Area::place_overwrites(get(c, p)) {
-        if c.world_type == crate::WorldType::OverworldRetro {
+        if c.world_type.uses_retro_surface() {
             set(c, p, id);
         } else {
             c.set_notify(p, id);
@@ -133,16 +142,19 @@ fn branching(c: &mut Area, p: IVec3, t: &Tree, r: &mut JavaRandom) {
     let h = t.height;
     let (trunk_fraction, branch_slope, density, base) = if eucalyptus {
         (0.381, 0.381, 7., 1.381)
-    } else if matches!(t.crown, Crown::Rainforest) {
-        (0.6, 0.4, 13., 1.4)
     } else {
-        (0.618, 0.381, 13., 1.4)
+        (0.6, 0.4, 13., 1.4)
     };
     let trunk = (f64::from(h) * trunk_fraction) as i32;
     let count = (base + (f64::from(h) / density).powi(2)) as usize;
-    let mut nodes = vec![(p + IVec3::Y * (h - 5), trunk)];
+    let layers = if c.world_type == crate::WorldType::OverworldBeta173 {
+        4
+    } else {
+        5
+    };
+    let mut nodes = vec![(p + IVec3::Y * (h - layers), trunk)];
     let clear = |q| get(c, q) == AIR || get(c, q) == t.leaf;
-    for layer in (0..=h - 5).rev() {
+    for layer in (0..=h - layers).rev() {
         if f64::from(layer) < f64::from(h) * 0.3 {
             break;
         }
@@ -159,7 +171,7 @@ fn branching(c: &mut Area, p: IVec3, t: &Tree, r: &mut JavaRandom) {
             let dx = (angle.sin() * distance + 0.5).floor() as i32;
             let dz = (angle.cos() * distance + 0.5).floor() as i32;
             let node = p + IVec3::new(dx, layer - 1, dz);
-            if !(0..=5).all(|dy| clear(node + IVec3::Y * dy)) {
+            if !(0..=layers).all(|dy| clear(node + IVec3::Y * dy)) {
                 continue;
             }
             let branch_y =
@@ -171,8 +183,8 @@ fn branching(c: &mut Area, p: IVec3, t: &Tree, r: &mut JavaRandom) {
         }
     }
     for &(node, _) in &nodes {
-        for dy in 0..5 {
-            let radius = if dy == 0 || dy == 4 { 2. } else { 3. };
+        for dy in 0..layers {
+            let radius = if dy == 0 || dy == layers - 1 { 2. } else { 3. };
             for dx in -3i32..=3 {
                 for dz in -3i32..=3 {
                     let x = f64::from(dx.abs()) + 0.5;
@@ -185,7 +197,7 @@ fn branching(c: &mut Area, p: IVec3, t: &Tree, r: &mut JavaRandom) {
                     if metric <= radius * radius {
                         let q = node + IVec3::new(dx, dy, dz);
                         if get(c, q) == AIR || get(c, q) == t.leaf {
-                            leaves(c, q, t.leaf);
+                            c.set_notify(q, t.leaf);
                             if matches!(t.crown, Crown::Rainforest) && r.next_int_bounded(10) == 0 {
                                 for i in 0..r.next_int_bounded(5) {
                                     leaves(c, q - IVec3::Y * i, t.leaf);
@@ -542,15 +554,15 @@ pub(super) fn place(c: &mut Area, r: &mut JavaRandom, height: i32, noise: f64, b
     let bonus = i32::from(r.next_int_bounded(10) == 0);
     let count = bonus
         + match b {
-            FOREST | TAIGA => density + 5,
+            LEGACY_FOREST | LEGACY_RAINFOREST | LEGACY_TAIGA | FOREST | TAIGA => density + 5,
             SHRUBLAND => density - 2,
             BIRCH_FOREST | CAATINGA | SWAMPLAND => density + 4,
             RAINFOREST => density + 10,
-            SEASONAL_FOREST => density + 2,
+            LEGACY_SEASONAL_FOREST | SEASONAL_FOREST => density + 2,
             BOREAL_FOREST => density + 3,
             DESERT => density - bonus,
             OUTBACK_GRASSY => density,
-            TUNDRA => -20,
+            LEGACY_DESERT | LEGACY_TUNDRA | LEGACY_PLAINS | TUNDRA => -20,
             _ => 0,
         };
     let count = if c.world_type == crate::WorldType::OverworldWoods {
@@ -562,6 +574,10 @@ pub(super) fn place(c: &mut Area, r: &mut JavaRandom, height: i32, noise: f64, b
         let x = r.next_int_bounded(16) + 8;
         let z = r.next_int_bounded(16) + 8;
         let p = IVec3::new(x, height_value(c, x, z, height), z);
+        if c.world_type == crate::WorldType::OverworldBeta173 {
+            // B173 initializes one feature, then draws a fresh feature to place.
+            select(b, r);
+        }
         let t = species(b, r);
         grow(c, p, t, r, height);
     }
@@ -625,4 +641,16 @@ pub(super) fn preset_trees(c: &mut Area, r: &mut JavaRandom, noise: f64, hell: b
             );
         }
     }
+}
+
+pub(super) fn starter_oak(c: &mut Area, p: IVec3) {
+    let mut r = JavaRandom::new(0);
+    let t = Tree {
+        log: LOG_OAK,
+        leaf: LEAVES_OAK,
+        height: 6 + r.next_int_bounded(3),
+        crown: Crown::Round,
+        branch_rng: None,
+    };
+    grow(c, p, t, &mut r, 256);
 }

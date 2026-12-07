@@ -69,7 +69,7 @@ impl Nether {
             }),
         }
     }
-    fn biomes(&self, c: &mut ChunkData) -> [i8; 256] {
+    pub(super) fn biomes(&self, c: &mut ChunkData) -> [i8; 256] {
         let pos = [c.x_pos, c.z_pos].map(|v| f64::from(v.wrapping_mul(16)));
         let [t, h, fuzz] = std::array::from_fn(|i| {
             let mut out = [0.; 256];

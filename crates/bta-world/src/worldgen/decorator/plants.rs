@@ -33,8 +33,9 @@ fn scatter_patch(
 ) {
     let id = ids[0];
     let x = r.next_int_bounded(16) + 8;
-    let surface =
-        matches!(id, SUGARCANE | PUMPKIN) && c.world_type != crate::WorldType::OverworldRetro;
+    let surface = matches!(id, SUGARCANE | PUMPKIN)
+        && !c.world_type.uses_retro_surface()
+        && c.world_type != crate::WorldType::OverworldBeta173;
     let mut y = if surface {
         0
     } else {
@@ -167,9 +168,10 @@ fn scatter_patch(
                     | DIRT_SCORCHED_RICH
                     | GRASS_SCORCHED
             ),
-            MUSHROOM_BROWN | MUSHROOM_RED => {
-                soil != AIR && !is_water(soil) && p.y < c.base_height(p.x, p.z) - 1
-            }
+            MUSHROOM_BROWN | MUSHROOM_RED => c.generator.as_ref().map_or_else(
+                || !matches!(soil,AIR|270..=273|310..=345|LAYER_SNOW),
+                |g| g.table.is_solid(soil),
+            ),
             PUMPKIN => soil == GRASS,
             _ => flowers,
         };
@@ -177,7 +179,7 @@ fn scatter_patch(
             continue;
         }
         let (block, meta) = match id {
-            330..=335 => (
+            330..=335 if c.world_type != crate::WorldType::OverworldBeta173 => (
                 id,
                 32 * match r.next_int_bounded(15) {
                     0..8 => 0,

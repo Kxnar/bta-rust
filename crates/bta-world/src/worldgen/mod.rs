@@ -1,10 +1,12 @@
 pub mod biomes;
 mod caves;
+mod classic;
 pub mod decorator;
 mod flat;
 mod ice;
 mod nether;
 mod overworld;
+mod skyblock;
 use crate::{BlockTable, lighting::recalc_chunk_lighting};
 use bta_core::chunk::{ChunkData, ChunkSection};
 use std::sync::Arc;
@@ -36,7 +38,11 @@ impl WorldGenerator {
                 .then(|| Arc::new(nether::Nether::new(seed, world_type))),
             terrain: (!matches!(
                 world_type,
-                WorldType::Flat | WorldType::Empty | WorldType::Nether | WorldType::NetherBeta173
+                WorldType::Flat
+                    | WorldType::Empty
+                    | WorldType::Nether
+                    | WorldType::NetherBeta173
+                    | WorldType::NetherSkyblock
             ))
             .then(|| Arc::new(overworld::Overworld::new(seed, world_type))),
             table,
@@ -72,7 +78,16 @@ impl WorldGenerator {
             }),
             ..Default::default()
         };
-        if let Some(nether) = &self.nether {
+        if self.world_type.is_skyblock() {
+            if let Some(nether) = &self.nether {
+                nether.biomes(&mut c);
+            } else {
+                c.temperature_map.fill(1.);
+                c.humidity_map.fill(1.);
+                biomes::store(&mut c, &[biomes::PLAINS; 256]);
+            }
+            skyblock::fill(&mut c, self.world_type.is_nether());
+        } else if let Some(nether) = &self.nether {
             nether.fill(&mut c, self.seed, seed_viewer);
         } else if let Some(g) = &self.terrain {
             g.fill(&mut c, self.world_type.height(), self.seed, seed_viewer);
@@ -122,7 +137,7 @@ impl WorldGenerator {
         if self.terrain.is_some() || self.nether.is_some() {
             decorator::populate_region(self, c, self.world_type.height(), seeds);
             recalc_chunk_lighting(c, table);
-            if self.nether.is_none() {
+            if self.nether.is_none() && !self.world_type.is_skyblock() {
                 crate::entities::populate_animals(c, feature_seed(self.seed, c.x_pos, c.z_pos));
             }
         } else {

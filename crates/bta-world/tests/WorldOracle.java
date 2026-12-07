@@ -65,9 +65,7 @@ class WorldOracle {
     static void run(String[] args, java.io.PrintStream output) throws Exception {
         Class.forName("org.useless.seedviewer.bta.BTAChunkProvider");
         var type = (net.minecraft.core.world.type.WorldType) WorldTypes.class.getField(args[1]).get(null);
-        var dimension = (type == WorldTypes.NETHER_DEFAULT || type == WorldTypes.NETHER_BETA_173)
-            ? Dimension.NETHER
-            : Dimension.OVERWORLD;
+        var dimension = (args[1].startsWith("NETHER_")) ? Dimension.NETHER : Dimension.OVERWORLD;
         var config = new WorldConfiguration();
         config.setNumericSeed(Long.parseLong(args[2]));
         config.setWorldTypeGroup(new WorldTypeGroups.Group(type).with(dimension, type));
@@ -107,9 +105,17 @@ class WorldOracle {
             world.setWorldTime(23500L);
             var fx = WorldTypeFXDispatcher.getInstance().getDispatch(type);
             var season = world.getSeasonManager().getCurrentSeason();
-            output.printf("%d %d %s %.9f %.1f\n", type.getMaxY(world) + 1, type.getOceanY(),
+            output.printf("%d %d %s %.9f %.1f %b %b\n", type.getMaxY(world) + 1, type.getOceanY(),
                 season == null ? "-" : season.getId(), type.getCelestialAngle(world, 23500L, 0f),
-                fx.getCloudHeight(world));
+                fx.getCloudHeight(world), type.hasCeiling(), type.hasFloor());
+            return;
+        }
+        if (args[0].equals("seasons")) {
+            for (long t : new long[] {0, 335999, 336000, 672000, 1008000, 1344000}) {
+                world.setWorldTime(t);
+                output.printf("%s %.9f%n", world.getSeasonManager().getCurrentSeason().getId(),
+                    type.getCelestialAngle(world, t, 0.25f));
+            }
             return;
         }
         if (args[0].equals("atmosphere")) {
@@ -124,22 +130,31 @@ class WorldOracle {
             net.minecraft.client.option.GameSettings.RENDER_DISTANCE.value = Integer.parseInt(args[3]);
             var chunk = type.createChunkGenerator(world).generate(0, 0);
             loaded.put(new Pos(0, 0), chunk);
+            // Match the underground probe geometry even in void and Skyblock presets.
+            world.setBlockWithNotify(0, 3, 0, Blocks.STONE.id());
             var fx = WorldTypeFXDispatcher.getInstance().getDispatch(type);
             for (long time : new long[] {6000, 16000, 23500}) {
                 world.setWorldTime(time);
                 world.updateSkyBrightness();
-                for (var weather : new net.minecraft.core.world.weather.Weather[] {
-                         Weathers.OVERWORLD_CLEAR, Weathers.OVERWORLD_STORM, Weathers.OVERWORLD_FOG}) {
+                for (var weather : new net.minecraft.core.world.weather.Weather[] {Weathers.OVERWORLD_CLEAR,
+                         Weathers.OVERWORLD_RAIN, Weathers.OVERWORLD_SNOW, Weathers.OVERWORLD_STORM,
+                         Weathers.OVERWORLD_FOG, Weathers.OVERWORLD_HELL_CLEAR,
+                         Weathers.OVERWORLD_WOODS_CLEAR, Weathers.OVERWORLD_WINTER_SNOW,
+                         Weathers.OVERWORLD_RAIN_BLOOD}) {
                     world.getWeatherManager().overrideWeather(weather, 1000, 0.8f);
                     world.updateSkyBrightness();
                     camera.y = time == 16000 ? 3.5 : 220.5;
                     manager.updateBrightness();
                     var sky = world.getSkyColor(camera, 0f);
                     var fog = world.getFogColor(camera, 0f);
+                    var distance = net.minecraft.client.option.GameSettings.RENDER_DISTANCE;
+                    float blend = 1f - (float) Math.pow(1f / (distance.highest + 8 - distance.value), 0.25);
+                    float[] fogColor = weather.modifyFogColor(fog.x() + (sky.x() - fog.x()) * blend,
+                        fog.y() + (sky.y() - fog.y()) * blend, fog.z() + (sky.z() - fog.z()) * blend, 0.8f);
                     output.printf("%d %b %b %.9f %.9f %.9f %.9f %.9f %.9f %.9f %.9f %d %.9f%n",
                         world.dimension.id, fx.hasSky(), fx.hasClouds(), world.getCelestialAngle(0f),
-                        world.getStarBrightness(0f), sky.x(), sky.y(), sky.z(), fog.x(), fog.y(), fog.z(),
-                        type.getSkyDarken(world, time, 0f), manager.fogBrightness);
+                        world.getStarBrightness(0f), sky.x(), sky.y(), sky.z(), fogColor[0], fogColor[1],
+                        fogColor[2], type.getSkyDarken(world, time, 0f), manager.fogBrightness);
                 }
             }
             return;

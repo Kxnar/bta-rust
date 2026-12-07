@@ -92,3 +92,83 @@ fn retro(c: &mut Area, seed: i64, noise: f64) {
     }
     plants::scatter(c, &mut r, 128, &[CACTUS], 10);
 }
+
+pub(super) fn beta(c: &mut Area, r: &mut JavaRandom, noise: f64) {
+    let b = c.biome(0, 0);
+    for (fluid, chance) in [(FLUID_WATER_STILL, 4), (FLUID_LAVA_STILL, 8)] {
+        if r.next_int_bounded(chance) == 0 {
+            let p = IVec3::new(
+                r.next_int_bounded(16),
+                r.next_int_bounded(128),
+                r.next_int_bounded(16),
+            );
+            if fluid == FLUID_WATER_STILL || p.y < 64 || r.next_int_bounded(10) == 0 {
+                lake::place(c, r, fluid, p, 128);
+            }
+        }
+    }
+    rooms(c, r, false);
+    place_ore(c, r, 128, BLOCK_CLAY, 10, 32, 1);
+    for (ore, count, size, divisor) in VEINS {
+        if ore != MOSS_STONE {
+            place_ore(
+                c,
+                r,
+                128,
+                ore,
+                count,
+                size,
+                if ore == ORE_DIAMOND_STONE || ore == ORE_LAPIS_STONE {
+                    16
+                } else {
+                    divisor
+                },
+            );
+        }
+    }
+    trees::place(c, r, 128, noise, b);
+    let flowers = match b {
+        LEGACY_FOREST | LEGACY_TAIGA => 2,
+        LEGACY_SEASONAL_FOREST => 4,
+        LEGACY_PLAINS => 3,
+        _ => 0,
+    };
+    for _ in 0..flowers {
+        plants::scatter(c, r, 128, &[FLOWER_YELLOW], 64);
+    }
+    let grass = match b {
+        LEGACY_FOREST | LEGACY_SEASONAL_FOREST => 2,
+        LEGACY_RAINFOREST | LEGACY_PLAINS => 10,
+        LEGACY_TAIGA => 1,
+        _ => 0,
+    };
+    for _ in 0..grass {
+        let id = if b == LEGACY_RAINFOREST && r.next_int_bounded(3) != 0 {
+            TALLGRASS_FERN
+        } else {
+            TALLGRASS
+        };
+        plants::scatter(c, r, 128, &[id], 128);
+    }
+    if b == LEGACY_DESERT {
+        for _ in 0..2 {
+            plants::scatter(c, r, 128, &[DEADBUSH], 4);
+        }
+    }
+    for (id, chance) in [(FLOWER_RED, 2), (MUSHROOM_BROWN, 4), (MUSHROOM_RED, 8)] {
+        if r.next_int_bounded(chance) == 0 {
+            plants::scatter(c, r, 128, &[id], 64);
+        }
+    }
+    for _ in 0..10 {
+        plants::scatter(c, r, 128, &[SUGARCANE], 20);
+    }
+    if r.next_int_bounded(32) == 0 {
+        plants::scatter(c, r, 128, &[PUMPKIN], 64);
+    }
+    if b == LEGACY_DESERT {
+        for _ in 0..10 {
+            plants::scatter(c, r, 128, &[CACTUS], 10);
+        }
+    }
+}

@@ -60,7 +60,10 @@ impl Target<'_> {
             turn = turn * 0.75 + (r.next_float() - r.next_float()) * r.next_float() * 4.;
             if !room && step == split && radius > 1. {
                 for direction in [-1., 1.] {
-                    let (seed, radius) = if self.kind == super::WorldType::OverworldRetro {
+                    let (seed, radius) = if matches!(
+                        self.kind,
+                        super::WorldType::OverworldRetro | super::WorldType::OverworldBeta173
+                    ) {
                         (owner.next_long(), r.next_float() * 0.5 + 0.5)
                     } else {
                         (r.next_long(), r.next_float() * 0.5 + 0.5)
@@ -108,7 +111,10 @@ impl Target<'_> {
             p.y,
             h,
             self.min_y + 1,
-            if self.kind == super::WorldType::OverworldRetro {
+            if matches!(
+                self.kind,
+                super::WorldType::OverworldRetro | super::WorldType::OverworldBeta173
+            ) {
                 120
             } else {
                 248
@@ -160,8 +166,10 @@ impl Target<'_> {
                     let by = y as usize + 1;
                     let id = self.c.get_block(x, by, z);
                     surface |= matches!(id, GRASS | 201 | GRASS_SCORCHED);
-                    if self.kind == super::WorldType::OverworldRetro
-                        && !matches!(id, STONE | DIRT | GRASS)
+                    if matches!(
+                        self.kind,
+                        super::WorldType::OverworldRetro | super::WorldType::OverworldBeta173
+                    ) && !matches!(id, STONE | DIRT | GRASS)
                     {
                         continue;
                     }
@@ -248,7 +256,10 @@ pub(super) fn carve(c: &mut ChunkData, seed: i64, biomes: &[i8; 256], kind: supe
             }
             for _ in 0..count {
                 let px = x.wrapping_mul(16).wrapping_add(r.next_int_bounded(16));
-                let max_y = if kind == super::WorldType::OverworldRetro {
+                let max_y = if matches!(
+                    kind,
+                    super::WorldType::OverworldRetro | super::WorldType::OverworldBeta173
+                ) {
                     128
                 } else {
                     256
@@ -259,7 +270,10 @@ pub(super) fn carve(c: &mut ChunkData, seed: i64, biomes: &[i8; 256], kind: supe
                 let p = DVec3::new(px.into(), py.into(), pz.into());
                 let mut branches = 1;
                 if r.next_int_bounded(4) == 0 {
-                    let (s, radius) = if kind == super::WorldType::OverworldRetro {
+                    let (s, radius) = if matches!(
+                        kind,
+                        super::WorldType::OverworldRetro | super::WorldType::OverworldBeta173
+                    ) {
                         let radius = 1. + r.next_float() * 6.;
                         (r.next_long(), radius)
                     } else {
