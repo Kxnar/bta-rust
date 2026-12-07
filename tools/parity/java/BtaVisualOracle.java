@@ -176,7 +176,7 @@ public final class BtaVisualOracle {
         }
     }
 
-    private static void renderFrame(Minecraft mc) {
+    static void renderFrame(Minecraft mc) {
         Debug.push("root");
         try {
             mc.renderer.beginRenderGame(1.0f);
@@ -187,7 +187,7 @@ public final class BtaVisualOracle {
         }
     }
 
-    private static void saveFramebufferPng(int width, int height, Path outPath) throws Exception {
+    static void saveFramebufferPng(int width, int height, Path outPath) throws Exception {
         GL11.glFinish();
         GL30.glBindFramebuffer(GL30.GL_READ_FRAMEBUFFER, 0);
         GL11.glReadBuffer(GL11.GL_BACK);
@@ -239,7 +239,7 @@ public final class BtaVisualOracle {
         mc.thePlayer.onGround = false;
     }
 
-    private static void applySettings(Minecraft mc, Manifest manifest, Shot shot) {
+    static void applySettings(Minecraft mc, Manifest manifest, Shot shot) {
         GameSettings.RENDER_DISTANCE.set(manifest.render_distance);
         GameSettings.VIEW_BOBBING.set(false);
         GameSettings.AMBIENT_OCCLUSION.set(shot.smooth_lighting);
@@ -276,7 +276,7 @@ public final class BtaVisualOracle {
         });
     }
 
-    private static void openWorld(Minecraft mc, Shot shot, String loadedWorldKey) {
+    static void openWorld(Minecraft mc, Shot shot, String loadedWorldKey) {
         if (mc.playerController == null) {
             mc.playerController = new PlayerControllerSP(mc);
         }

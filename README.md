@@ -61,13 +61,13 @@ Captured side-by-side via `python3 tools/parity/run_visual_parity.py --extended 
 
 ### 2. Behavioral, Worldgen, Registry & Gameplay Parity — Live BTA 8.0.1 JVM
 
-- **`python3 tools/parity/run_parity.py --suite full`: 39/39 PASS (0 FAIL)** against the live BTA 8.0.1 JAR:
+- **`python3 tools/parity/run_parity.py --suite full`: 41/41 PASS (0 FAIL)** against the live BTA 8.0.1 JAR:
   - 14 core cases: `JavaRandom`, Perlin/Simplex/Fractal noise, base `overworld.default`/`overworld.extended`/`flat` chunk SHA-256, colorized & uncolorized lightmaps, real Prism `.mcr` save chunk `(11, 68)`.
-  - 5 decorated chunks: Overworld birch/sugarcane + `nether.default` + `nether.beta_173` full block & metadata SHA-256.
+  - 7 decorated chunks: Overworld shore gravel/sand and birch/sugarcane + `nether.default` + `nether.beta_173` full block & metadata SHA-256.
   - 11 world types: `nether.default`, `nether.beta_173`, `overworld.floating`, `overworld.hell`, `overworld.winter`, `overworld.woods`, `overworld.paradise`, `overworld.inland`, `overworld.amplified`, `overworld.retro`, `empty`.
   - 8 atmosphere probes: Overworld day/sunset, Flat, Extended, Floating, Hell, Winter, Nether.
   - 1 full registry summary: exact match on all 455 blocks, 647 items, 41 biomes, 22 world types, 9 weathers, 690 recipes (594 workbench, 27 furnace, 60 blast furnace, 9 trommel), 57 achievements, 39 entities, and all 1,008 ordered creative catalog positions (767 stacks, 241 gaps, 10 NBT-bearing bucket variants across 28 pages).
-- **`cargo test --workspace`: 245/245 PASS (0 failed, 0 ignored)**, including **19 live-JVM integration tests** in `crates/bta-world/tests/parity.rs` verifying:
+- **`cargo test --workspace`** includes **19 live-JVM integration tests** in `crates/bta-world/tests/parity.rs` covering:
   - 24 complete byte-exact live-JVM lightmaps (`k = BRIGHTNESS - 0.5`, Gray & Colorized, Overworld & Nether), 55 mining block/tool combinations (obsidian hardness = 10, golden-tool Silk Touch), and all 96 machine recipes (27 furnace, 60 blast furnace, 576 seeded trommel rolls, fuel values for all 647 items).
   - All 14 BTA foods (including Golden Apple, Cherry, Raw/Cooked Venison, Pumpkin Pie) + queued healing preview, native `HotbarOffset` row swapping + NBT roundtrip, configurable Ctrl flight/noclip, ladder/rope climbing, cobwebs, retractable spikes, quivers, hand cannons, 25 paintbrush dye cases, 10 BTA tile entities (`Basket`, `Flag`, `Activator`, `Sensor`, `Seat`, `Timer`, `FlowerJar`, `JarButterfly`, `MeshGold`, `NoteBlock`), bed sleep timing, all 20 mob kill scores, and item clumping.
   - Redstone circuits (wire 15→0, torch switching, all 4 repeater delays, 10-tick wooden buttons, sticky pistons including BTA chest/furnace pushing and fixed spawners, dispensers, note blocks), explosions, 24 armor pieces, wolf taming, steel vs iron buckets, Nether cross-chunk blocklight, and full `.mcr` + multi-dimension portal persistence.
@@ -148,11 +148,15 @@ The Vulkan renderer is decoupled from `winit` swapchains (`RenderTarget::Surface
 ## Parity & Quality Gates
 
 ```sh
-# Full repository gate: public-tree leak check, rustfmt, clippy, workspace tests (245), core Java parity (14/14)
+# Strict gate: workspace checks, a freshly built probe, all Java comparisons, gameplay replay and HUD/lighting crops
 python3 tools/gate.py --parity
 
-# Full 39-case live Java BTA 8.0.1 JVM parity suite (core + decorated + 11 world types + 8 atmosphere + registry)
+# Full live Java BTA 8.0.1 JVM parity suite (core + decorated + 11 world types + 8 atmosphere + registry)
 python3 tools/parity/run_parity.py --suite full --probe-bin target/release/bta-rust
+
+# Focused Java vs Rust gameplay replay (uses the current debug binary)
+cargo build --locked -p bta-game --bin bta-rust
+python3 tools/parity/run_replay.py
 
 # Side-by-side Java BTA 8.0.1 OpenGL (hidden GLFW) vs Rust Vulkan visual parity (9 core + 5 extended + 11 full-UI = 25 shots)
 python3 tools/parity/run_visual_parity.py --extended --full-ui --rust-bin target/release/bta-rust

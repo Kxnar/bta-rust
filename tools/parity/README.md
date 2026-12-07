@@ -24,7 +24,7 @@ The Java oracle also makes its own copy for direct calls because BTA's
 Differential runs invoke `bta-rust probe` with the command and positional
 arguments below. The default binary is `target/debug/bta-rust`. A probe must
 return one JSON object on stdout. The comparator matches fields and array
-positions exactly, ignores object key order, and exits on the first mismatch.
+positions exactly and reports the first mismatched field in each case.
 A current Java-only result can serve as a reference for implementing a Rust
 probe.
 
@@ -42,7 +42,35 @@ probe.
 
 The gate runs the public tree check, Rust formatting, Clippy, and workspace
 tests. Use `--fix` to apply formatting before checking it, and `--parity` to
-require a differential pass using the default Rust probe path.
+build the checkout's probe with Cargo, run the full live suite, then run the
+gameplay and visual replay. The strict gate requires the pinned JAR, Prism
+fixtures, prepared assets, a JDK, Python with Pillow, and working GLFW/OpenGL
+and Vulkan. Each stage has its own exit status.
+
+### Gameplay and HUD replay
+
+```sh
+cargo build --locked -p bta-game --bin bta-rust
+python3 tools/parity/run_replay.py
+```
+
+The runner expands `scenarios/flat_build_and_reopen.json` to single ticks. Java
+creates a flat world in a temporary directory and closes it. Each engine starts
+from the same saved bytes. The Java driver seeds its random-tick coordinates and
+callback RNG explicitly on open and reopen. Java receives the slot key through its keyboard
+input, movement through PlayerInput, and clicks through the client. Rust uses
+the live digit mapping and the normal simulation and save/reopen paths.
+
+Each tick and the reopen checkpoint record feet position, velocity, grounded
+state, target block/face, selected slot/stack and the watched blocks' IDs,
+metadata, settled sky light and settled block light. Discrete fields require equality. Motion
+allows an absolute error of 0.000001 blocks (or blocks/tick). Java must exercise
+the slot change, place/break/replace sequence, persistence and torch lighting.
+The runner renders the same screenshot steps with the HUD enabled on both
+engines and scores local crops at fixed resolution. Each invocation prints its
+seed, reproduction command, and a unique directory under `target/replay-parity`
+containing both transcripts, screenshots, crops, heatmaps, logs and verdict.
+A missing oracle, invalid fixture, mismatched state or failed crop exits nonzero.
 
 ## Visual Parity (Java OpenGL vs. Rust Vulkan)
 

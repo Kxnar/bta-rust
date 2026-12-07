@@ -17,7 +17,7 @@
     { "tick": { "count": 2 } },
     { "assert": { "player_near": { "pos": [0.5, 7.0, 0.5], "tolerance": 0.01 } } },
 
-    { "command": { "select_hotbar": 0 } },
+    { "key_press": "Digit3" },
     { "command": { "pick_creative": 10 } },
     { "assert": { "inventory_contains": { "item_id": 10, "min_count": 1 } } },
     { "tick": { "count": 1, "input": { "yaw": 0.0, "pitch": 40.0, "use_pressed": true } } },
@@ -39,6 +39,16 @@
     { "assert": { "player_near": { "pos": [3.5, 7.0, -2.5], "tolerance": 0.05 } } },
     { "tick": { "count": 10 } },
     { "assert": { "block_at": { "pos": [0, 7, 2], "block_id": 50 } } },
-    { "screenshot": { "name": "after_reopen", "path": "target/scenarios/flat_reopened.png" } }
+    { "screenshot": { "name": "after_reopen", "path": "target/scenarios/flat_reopened.png" } },
+
+    { "command": { "set_time": 18000 } },
+    { "command": { "teleport": [4.5, 7.0, 0.5] } },
+    { "command": { "pick_creative": 60 } },
+    { "tick": { "count": 1, "input": { "yaw": 0.0, "pitch": 40.0, "use_pressed": true } } },
+    { "tick": { "count": 5 } },
+    { "assert": { "block_at": { "pos": [4, 7, 2], "block_id": 60 } } },
+    { "assert": { "light_at": { "pos": [4, 7, 2], "min_block": 13 } } },
+    { "assert": { "light_at": { "pos": [5, 7, 2], "min_block": 12 } } },
+    { "screenshot": { "name": "torch_at_night", "path": "target/scenarios/flat_torch.png" } }
   ]
 }

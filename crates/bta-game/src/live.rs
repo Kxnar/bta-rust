@@ -546,18 +546,7 @@ impl LiveApp {
         if self.typing() {
             return;
         }
-        if let Some(i) = match code {
-            KeyCode::Digit1 => Some(0),
-            KeyCode::Digit2 => Some(1),
-            KeyCode::Digit3 => Some(2),
-            KeyCode::Digit4 => Some(3),
-            KeyCode::Digit5 => Some(4),
-            KeyCode::Digit6 => Some(5),
-            KeyCode::Digit7 => Some(6),
-            KeyCode::Digit8 => Some(7),
-            KeyCode::Digit9 => Some(8),
-            _ => None,
-        } {
+        if let Some(i) = hotbar_digit(&name) {
             if in_game {
                 self.select_hotbar(i);
             } else if self.gui.top() == Some(&Screen::Inventory) {
@@ -1746,6 +1735,14 @@ impl ApplicationHandler for LiveApp {
 /// change the flight speed during the hold.
 fn is_fly_tap(held: Duration, wheeled: bool) -> bool {
     !wheeled && held < FLY_TAP
+}
+
+/// Physical key names are shared by live keyboard bindings and scenario input.
+pub(crate) fn hotbar_digit(key: &str) -> Option<u8> {
+    match key.strip_prefix("Digit")?.as_bytes() {
+        [digit @ b'1'..=b'9'] => Some(digit - b'1'),
+        _ => None,
+    }
 }
 
 /// `KEY_HOTBAR_SWITCH` (Tab): the next hotbar row, Shift+Tab the previous one.

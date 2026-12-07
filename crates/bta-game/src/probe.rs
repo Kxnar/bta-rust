@@ -58,6 +58,8 @@ pub enum ProbeCommand {
         #[arg(allow_hyphen_values = true)]
         z: f64,
     },
+    /// Sample a scripted scenario at its screenshot checkpoints without a GPU.
+    Replay { scenario: PathBuf, watch: PathBuf },
     /// Counts and keys in the installed prepared registry.
     RegistrySummary,
     /// Gray or colorized 16x16 lightmap.
@@ -117,6 +119,7 @@ pub fn evaluate(cmd: &ProbeCommand) -> Result<Value> {
             args.cz,
             ChunkStage::Decorated,
         ),
+        ProbeCommand::Replay { scenario, watch } => replay(scenario, watch),
         ProbeCommand::RegistrySummary => registry_summary(),
         ProbeCommand::Atmosphere {
             world_type,
@@ -141,6 +144,45 @@ pub fn evaluate(cmd: &ProbeCommand) -> Result<Value> {
         }
         ProbeCommand::ChunkRead { mcr_path, cx, cz } => chunk_read(mcr_path, *cx, *cz),
     }
+}
+
+fn replay(path: &Path, watch: &Path) -> Result<Value> {
+    use crate::scenario::{Scenario, run_scenario};
+    use bta_world::BlockPos;
+    let scenario = Scenario::load(path)?;
+    let watch: Vec<[i32; 3]> = serde_json::from_slice(&std::fs::read(watch)?)?;
+    let assets = crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root())?
+        .context("replay requires prepared BTA assets")?;
+    let mut frames = Vec::new();
+    run_scenario(&scenario, Some(&assets), &mut |request| {
+        let sim = &request.sim;
+        let blocks: Vec<_> = watch
+            .iter()
+            .map(|&[x, y, z]| {
+                let pos = BlockPos { x, y, z };
+                ensure!(sim.world.contains(pos), "unloaded replay watch at {pos:?}");
+                let light = sim.world.packed_light(pos);
+                Ok(json!([
+                    sim.world.block(pos),
+                    sim.world.meta(pos),
+                    light >> 4,
+                    light & 15
+                ]))
+            })
+            .collect::<Result<_>>()?;
+        let target = sim
+            .target()
+            .map(|hit| json!([hit.pos.x, hit.pos.y, hit.pos.z, hit.face as u8]));
+        frames.push(json!({
+            "tick": sim.ticks, "phase": request.name,
+            "position": sim.player.position.to_array(), "velocity": sim.player.velocity.to_array(),
+            "grounded": sim.player.grounded, "target": target, "slot": sim.inventory.selected,
+            "stack": sim.inventory.held().map(|s| [i32::from(s.id), i32::from(s.count), i32::from(s.meta)]),
+            "blocks": blocks
+        }));
+        Ok(false)
+    })?;
+    Ok(json!({"frames": frames, "jar_sha256": assets.manifest.jar_sha256}))
 }
 
 /// Print the probe result as one compact JSON line, as Gson does.

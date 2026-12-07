@@ -25,8 +25,18 @@ EXTENDED_SUITES = ("decorated", "world-types", "atmosphere", "registry")
 SUITES = (*CORE_SUITES, *EXTENDED_SUITES)
 
 
-class ParityError(Exception):
+class ParityError(RuntimeError):
     pass
+
+
+PINNED_JAR_SHA256 = "389f042bfd5c02f2bb282303a679a2371e6d6d8c80c6d7afec0a9f48c749b982"
+
+
+def verify_jar(jar):
+    with jar.open("rb") as f:
+        actual = hashlib.file_digest(f, "sha256").hexdigest()
+    if actual != PINNED_JAR_SHA256:
+        raise ParityError(f"{jar}: expected BTA 8.0.1 SHA-256 {PINNED_JAR_SHA256}, got {actual}")
 
 
 def compile_oracle(jar):
@@ -70,6 +80,9 @@ def fixtures(suite, region, coords):
         ],
         "save": [("chunk-read", str(region), *map(str, coords))],
         "decorated": [
+            # Gravel collapses open a shore cave, sand falls under a shallow lake.
+            ("chunk-decorated", "overworld.default", "-3466288933364392451", "-5", "2"),
+            ("chunk-decorated", "overworld.default", "-3466288933364392451", "0", "2"),
             ("chunk-decorated", "overworld.default", "12345", "6", "-38"),
             ("chunk-decorated", "overworld.default", "12345", "6", "-37"),
             ("chunk-decorated", "overworld.default", "12345", "7", "-38"),
@@ -228,6 +241,7 @@ def run_suite(args):
     jar = args.jar.expanduser().resolve()
     if not jar.is_file():
         raise ParityError(f"BTA JAR not found: {jar}. Set --jar or BTA_JAR.")
+    verify_jar(jar)
     probe = args.probe_bin.expanduser().resolve()
     if not args.oracle_only and not (probe.is_file() and os.access(probe, os.X_OK)):
         raise ParityError(f"Rust probe executable unavailable: {probe}. Set --probe-bin.")
@@ -244,24 +258,35 @@ def run_suite(args):
     # BTA can emit logs in its working directory. Keep those artifacts and the save copy isolated.
     with tempfile.TemporaryDirectory(dir=OUTPUT, prefix="run-") as temporary:
         cwd = Path(temporary)
-        for case in fixtures(args.suite, region, args.save_chunk):
+        cases = list(fixtures(args.suite, region, args.save_chunk))
+        passed = compared = 0
+        for case in cases:
             label = shlex.join(case)
-            if case[0] == "chunk-read":
-                snapshot = cwd / region.name
-                shutil.copyfile(region, snapshot)
-                case = (case[0], str(snapshot), *case[2:])
-            expected = read_json([*java, *case], cwd, env)
-            if args.oracle_only:
-                smoke.append({"command": label, "result": expected})
-                print(f"PASS Java  {label}", flush=True)
-                continue
-            actual = read_json([str(probe), "probe", *case], ROOT)
+            try:
+                if case[0] == "chunk-read":
+                    snapshot = cwd / region.name
+                    shutil.copyfile(region, snapshot)
+                    case = (case[0], str(snapshot), *case[2:])
+                expected = read_json([*java, *case], cwd, env)
+                if args.oracle_only:
+                    smoke.append({"command": label, "result": expected})
+                    print(f"PASS Java  {label}", flush=True)
+                    continue
+                actual = read_json([str(probe), "probe", *case], ROOT)
+            except (ParityError, OSError) as exc:
+                raise ParityError(f"{label}: {compared}/{len(cases)} comparisons executed before error: {exc}") from exc
+            compared += 1
             difference = first_difference(expected, actual)
             if difference is not None:
                 path, values = difference
-                raise ParityError(f"{label}: {location(path, expected)}: {values}")
+                print(f"FAIL {label}: {location(path, expected)}: {values}", file=sys.stderr)
+                continue
+            passed += 1
             print(f"PASS Match {label}", flush=True)
 
+        if not args.oracle_only:
+            print(f"{compared}/{len(cases)} live Java/Rust comparisons executed ({args.suite}): {passed} passed, {compared - passed} failed")
+            return int(passed != len(cases))
         if args.oracle_only:
             staged = cwd / "smoke.json"
             staged.write_text(json.dumps(smoke, indent=2, sort_keys=True) + "\n", encoding="utf-8")

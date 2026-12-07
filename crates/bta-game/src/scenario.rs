@@ -114,6 +114,8 @@ pub enum ScenarioStep {
     },
     /// One tick carrying a single command and otherwise idle input.
     Command(InputCommand),
+    /// Press a physical hotbar digit using the live keyboard mapping.
+    KeyPress(String),
     /// Renderer hook; in sim-only mode a state checkpoint is recorded instead.
     Screenshot {
         name: String,
@@ -411,6 +413,7 @@ fn step_kind(step: &ScenarioStep) -> &'static str {
     match step {
         ScenarioStep::Tick { .. } => "tick",
         ScenarioStep::Command(_) => "command",
+        ScenarioStep::KeyPress(_) => "key_press",
         ScenarioStep::Screenshot { .. } => "screenshot",
         ScenarioStep::Assert(_) => "assert",
         ScenarioStep::SaveAndReopen => "save_and_reopen",
@@ -505,6 +508,17 @@ pub fn run_scenario(
                     };
                     tick(&mut sim, frame)?;
                 }
+            }
+            ScenarioStep::KeyPress(key) => {
+                let slot = crate::live::hotbar_digit(key)
+                    .with_context(|| format!("unsupported scenario key {key:?}"))?;
+                tick(
+                    &mut sim,
+                    InputFrame {
+                        commands: vec![InputCommand::SelectHotbar(slot)],
+                        ..Default::default()
+                    },
+                )?;
             }
             ScenarioStep::Command(cmd) => {
                 let held = InputFrame {

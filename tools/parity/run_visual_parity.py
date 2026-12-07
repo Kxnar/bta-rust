@@ -101,8 +101,11 @@ def collect_prism_classpath(jar: Path, prism_root: Path, instance_dir: Path) -> 
     return jars, (natives_dir if natives_dir.is_dir() else None)
 
 
-def compile_visual_oracle(jar: Path, classpath: list[Path]) -> Path:
-    fp = hashlib.sha256(ORACLE_SRC.read_bytes())
+def compile_visual_oracle(jar: Path, classpath: list[Path], extra_sources=()) -> Path:
+    sources = (ORACLE_SRC, *extra_sources)
+    fp = hashlib.sha256()
+    for source in sources:
+        fp.update(hashlib.sha256(source.read_bytes()).digest())
     with jar.open("rb") as f:
         fp.update(hashlib.file_digest(f, "sha256").digest())
     classes_dir = OUT_ROOT / "classes" / fp.hexdigest()[:16]
@@ -113,7 +116,7 @@ def compile_visual_oracle(jar: Path, classpath: list[Path]) -> Path:
             staged.mkdir()
             cp = os.pathsep.join(str(p) for p in classpath)
             subprocess.run(
-                ["javac", "--release", "17", "-cp", cp, "-d", str(staged), str(ORACLE_SRC)],
+                ["javac", "--release", "17", "-cp", cp, "-d", str(staged), *map(str, sources)],
                 cwd=ROOT,
                 check=True,
             )
