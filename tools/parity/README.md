@@ -1,0 +1,41 @@
+# BTA 8.0.1 differential parity
+
+Run with Python 3.11+ and a Java 17 JDK. The default JAR is the Prism Launcher
+BTA 8.0.1 client under `~/.local/share/PrismLauncher/libraries`. Use `--jar`
+or set `BTA_JAR` to point at another copy. The runner fingerprints the JAR and
+Java source and caches the compiled classes under `target/oracle/`. It removes
+both display environment variables before starting Java.
+
+```sh
+python3 tools/parity/run_parity.py --oracle-only
+python3 tools/parity/run_parity.py --suite rng --probe-bin /path/to/bta-rust
+python3 tools/parity/run_parity.py --suite save --region /path/to/r.0.2.mcr --save-chunk 11 68
+python3 tools/gate.py --parity
+```
+
+The default suite is `all`. Individual suites are `rng`, `noise`,
+`chunk-gen`, `lightmap`, and `save`. Java-only runs write complete results
+to `target/oracle/smoke.json`, replacing it after a successful run. The default
+save case reads chunk `(11, 68)` from the local Prism **New World** fixture.
+The runner gives both executables a temporary snapshot of the input region.
+The Java oracle also makes its own copy for direct calls because BTA's
+`RegionFile` constructor opens the file in read/write mode.
+
+Differential runs invoke `bta-rust probe` with the command and positional
+arguments below. The default binary is `target/debug/bta-rust`. A probe must
+return one JSON object on stdout. The comparator matches fields and array
+positions exactly, ignores object key order, and exits on the first mismatch.
+A current Java-only result can serve as a reference for implementing a Rust
+probe.
+
+| Command after `probe` | Response |
+| --- | --- |
+| `rng <seed> <count>` | `seed` and `samples`. Each row consumes one call each to `nextInt()`, `nextInt(256)`, `nextLong()`, `nextDouble()`, and `nextFloat()`, in that order, from a single Java RNG. |
+| `noise <seed>` | `seed` and coordinate-tagged `samples` with three Perlin octave stacks, a raw Simplex sample, and temperature, humidity and variety from the Overworld provider's Simplex fractals. |
+| `chunk-gen <world_type> <seed> <cx> <cz>` | Base generation including BTA's heightmap calculation. Uses `overworld.default`, `overworld.extended`, or `flat`. Reports heightmap in `x + 16*z` order, block counts, and a SHA-256 over little-endian u16 IDs in section order with index `x + 16*z + 256*local_y`. Absent sections are air. Columns use keys `"x,z"` and contain 256 IDs in ascending Y order. Biome keys are sampled at the surface. Climate arrays contain the first 16 values in BTA's `16*x + z` order. |
+| `lightmap <sky_darken> <ambient> <gamma> <colorized>` | Parameters and `rgb[sky][block][channel]` with channels in RGB order. `gamma` is BTA's gamma adjustment after subtracting 0.5 from the brightness setting. Gray uses integer sky darkening, while colorized receives the supplied ambient brightness. |
+| `chunk-read <mcr_path> <cx> <cz>` | Global chunk coordinates, NBT version (`-1` when absent), the first 16 heights, 16 block IDs in `blocks_0_0`, the saved biome ID-to-key registry, and the full non-air count. |
+
+The gate runs the public tree check, Rust formatting, Clippy, and workspace
+tests. Use `--fix` to apply formatting before checking it, and `--parity` to
+require a differential pass using the default Rust probe path.
