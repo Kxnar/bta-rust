@@ -28,6 +28,30 @@ pub struct RegistryBundle {
     pub block_models: Vec<BlockModelBinding>,
     pub item_models: Vec<ItemModelBinding>,
     pub world_types: Vec<WorldTypeDef>,
+    #[serde(default)]
+    pub blast_furnace_recipes: Vec<RecipeDef>,
+    #[serde(default)]
+    pub trommel_recipes: Vec<RecipeDef>,
+    #[serde(default)]
+    pub achievements: Vec<AchievementDef>,
+    #[serde(default)]
+    pub stats: Vec<StatDef>,
+    #[serde(default)]
+    pub entities: Vec<EntityDef>,
+    #[serde(default)]
+    pub block_properties: BTreeMap<u16, BlockProperties>,
+    #[serde(default)]
+    pub item_properties: BTreeMap<u16, ItemProperties>,
+}
+
+impl RegistryBundle {
+    pub fn block_props(&self, id: u16) -> Option<&BlockProperties> {
+        self.block_properties.get(&id)
+    }
+
+    pub fn item_props(&self, id: u16) -> Option<&ItemProperties> {
+        self.item_properties.get(&id)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -68,6 +92,56 @@ pub struct ItemDef {
     pub is_block_item: bool,
     pub block_id: Option<u16>,
     pub icon_texture: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct BlockProperties {
+    /// The block's configured blast resistance, also available on `BlockDef`.
+    #[serde(default)]
+    pub blast_resistance: f32,
+    #[serde(default)]
+    pub flammability: u16,
+    #[serde(default)]
+    pub burn_chance: u16,
+    #[serde(default)]
+    pub slipperiness: f32,
+    #[serde(default)]
+    pub is_solid: bool,
+    #[serde(default)]
+    pub blocks_motion: bool,
+    #[serde(default)]
+    pub tool_tier: Option<String>,
+    #[serde(default)]
+    pub mining_level: Option<i32>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub step_sound: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ItemProperties {
+    /// Original signed value returned by the Java item accessor.
+    #[serde(default)]
+    pub max_damage: i32,
+    #[serde(default)]
+    pub tool_material: Option<String>,
+    /// Base mining speed on an effective block at default metadata.
+    #[serde(default)]
+    pub mining_speed: f32,
+    #[serde(default)]
+    pub attack_damage: i32,
+    #[serde(default)]
+    pub armor_material: Option<String>,
+    #[serde(default)]
+    pub armor_slot: Option<u8>,
+    #[serde(default)]
+    pub heal_amount: i32,
+    #[serde(default)]
+    pub ticks_per_heal: i32,
+    /// Regular furnace fuel yield for the default stack.
+    #[serde(default)]
+    pub fuel_ticks: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -131,6 +205,9 @@ pub struct WeightedOutputSpec {
     pub weight: f64,
     pub min_yield: u16,
     pub max_yield: u16,
+    /// Inclusive metadata range, when the loot randomizes metadata.
+    #[serde(default)]
+    pub meta_range: Option<[i16; 2]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -173,6 +250,105 @@ pub struct WorldTypeDef {
     pub max_y: i32,
     pub ocean_y: i32,
     pub default_season: Option<String>,
+    #[serde(default)]
+    pub season_config: Option<SeasonConfig>,
+    /// Runtime weather language key, such as `weather.overworld.clear`.
+    #[serde(default)]
+    pub default_weather: Option<String>,
+    #[serde(default)]
+    pub sea_level: i32,
+    /// Default dimension for this world type. Untagged types use the world-type groups.
+    #[serde(default)]
+    pub dimension_id: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeasonConfig {
+    #[serde(default)]
+    pub is_cycle: bool,
+    #[serde(default)]
+    pub seasons: Vec<SeasonDef>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SeasonDef {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub name_key: String,
+    /// Length in world days. A single season has no finite duration.
+    #[serde(default)]
+    pub length_days: Option<i32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AchievementDef {
+    /// The runtime stat uses a namespaced string ID.
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub name_key: String,
+    #[serde(default)]
+    pub desc_key: String,
+    #[serde(default)]
+    pub parent_key: Option<String>,
+    #[serde(default)]
+    pub icon_item_id: u16,
+    #[serde(default)]
+    pub icon_meta: i16,
+    /// Index into the ordered achievement pages. Hidden or unplaced achievements can omit it.
+    #[serde(default)]
+    pub page: Option<usize>,
+    #[serde(default)]
+    pub x: Option<i32>,
+    #[serde(default)]
+    pub y: Option<i32>,
+    #[serde(default)]
+    pub is_special: bool,
+    #[serde(default)]
+    pub is_secret: bool,
+    #[serde(default)]
+    pub clientside: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StatDef {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub name_key: String,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub clientside: bool,
+    #[serde(default)]
+    pub item_id: Option<u16>,
+    #[serde(default)]
+    pub entity_key: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EntityDef {
+    #[serde(default)]
+    pub key: String,
+    #[serde(default)]
+    pub numeric_id: i32,
+    #[serde(default)]
+    pub name_key: Option<String>,
+    #[serde(default)]
+    pub max_health: Option<i32>,
+    #[serde(default)]
+    pub width: Option<f32>,
+    #[serde(default)]
+    pub height: Option<f32>,
+    /// `hostile`, `passive`, `neutral`, or `non_mob`.
+    #[serde(default)]
+    pub classification: String,
+    /// BTA's independent spawn category, if the class participates in natural spawning.
+    #[serde(default)]
+    pub spawn_category: Option<String>,
 }
 
 /// Resolved Dragonfly / Mojang-style JSON block model.

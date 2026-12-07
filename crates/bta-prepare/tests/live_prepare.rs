@@ -3,7 +3,7 @@
 
 use std::time::Instant;
 
-use bta_assets::{Archetype, PreparedAssets, models::NO_MODEL};
+use bta_assets::{Archetype, PreparedAssets, models::NO_MODEL, paths};
 use bta_prepare::{DiscoveryConfig, PrepareOptions, discover, exporter, prepare};
 
 fn live_available() -> bool {
@@ -61,19 +61,37 @@ fn live_prepare_and_warm_load() {
     }
     eprintln!("WARM PreparedAssets::load_default best={best_default:.1}ms");
     assert!(
-        best_default < 60.0,
-        "warm load_default {best_default:.1}ms exceeds the 60ms budget"
+        best_default < 25.0,
+        "warm load_default {best_default:.1}ms exceeds the 25ms budget"
     );
 
-    // 1b. Fresh temp cache: full cold prepare.
+    // 1b. Stage a stale version marker and binary, then prepare without --force.
     let tmp_root = std::env::temp_dir().join(format!("bta-rust-live-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&tmp_root);
+    let name = first.cache_dir.file_name().unwrap();
+    let stale_dir = tmp_root.join(name);
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    std::fs::write(
+        tmp_root.join(paths::CURRENT_POINTER),
+        name.as_encoded_bytes(),
+    )
+    .unwrap();
+    std::fs::write(
+        stale_dir.join(paths::READY_STAMP),
+        "bta-rust prepared cache\nschema=1\nformat=2\n",
+    )
+    .unwrap();
+    std::fs::write(stale_dir.join(paths::REGISTRY_BIN), b"stale registry").unwrap();
+    assert!(paths::current_cache_dir(&tmp_root).is_none());
+    let error = PreparedAssets::load(&stale_dir).unwrap_err();
+    assert!(error.to_string().contains("incompatible format"));
     let opts = PrepareOptions {
         cache_root: Some(tmp_root.clone()),
         ..Default::default()
     };
     let cold = prepare(&opts).expect("cold prepare into temp cache");
     assert!(!cold.warm);
+    assert_eq!(cold.cache_dir, stale_dir);
     eprintln!(
         "COLD prepare: {:.2}s  sounds_linked={}",
         cold.elapsed.as_secs_f64(),
@@ -109,6 +127,7 @@ fn live_prepare_and_warm_load() {
     }
     let assets = assets.unwrap();
     check_parity_assets(&assets);
+    check_runtime_metadata(&assets);
     eprintln!(
         "WARM PreparedAssets::load best={best:.1}ms (binaries {:.1}ms, side {:.1}ms, visuals {:.1}ms, on-demand atlas={})",
         assets.timings.binaries.as_secs_f64() * 1e3,
@@ -116,9 +135,7 @@ fn live_prepare_and_warm_load() {
         assets.timings.visuals.as_secs_f64() * 1e3,
         assets.timings.atlas_baked_on_demand
     );
-    if best > 200.0 {
-        eprintln!("WARNING: warm load {best:.1}ms exceeds the 200ms target");
-    }
+    assert!(best < 25.0, "warm load {best:.1}ms exceeds the 25ms budget");
     assert!(!assets.timings.atlas_baked_on_demand);
     assert!(
         assets.lang.len() > 1000,
@@ -198,6 +215,186 @@ fn live_prepare_and_warm_load() {
     }
 
     let _ = std::fs::remove_dir_all(&tmp_root);
+}
+
+fn check_runtime_metadata(assets: &PreparedAssets) {
+    let reg = &assets.registry;
+    eprintln!(
+        "runtime: recipes={} blast={} trommel={} achievements={} stats={} entities={} world_types={} splashes={} sprites={}",
+        reg.recipes.len(),
+        reg.blast_furnace_recipes.len(),
+        reg.trommel_recipes.len(),
+        reg.achievements.len(),
+        reg.stats.len(),
+        reg.entities.len(),
+        reg.world_types.len(),
+        assets.splashes.len(),
+        assets.gameplay_sprites.len()
+    );
+    assert_eq!(reg.recipes.len(), 690);
+    for (table, kind, count) in [
+        (&reg.blast_furnace_recipes, "minecraft:smelting/blast", 60),
+        (&reg.trommel_recipes, "minecraft:trommeling", 9),
+    ] {
+        assert_eq!(table.len(), count);
+        let combined: Vec<_> = reg
+            .recipes
+            .iter()
+            .filter(|r| r.recipe_type == kind)
+            .collect();
+        assert_eq!(
+            serde_json::to_value(&combined).unwrap(),
+            serde_json::to_value(table).unwrap()
+        );
+        assert!(table.iter().all(|r| !r.inputs.is_empty()));
+    }
+    assert!(
+        reg.blast_furnace_recipes
+            .iter()
+            .any(|r| r.inputs.len() == 2)
+    );
+    assert!(reg.blast_furnace_recipes.iter().all(|r| r.output.is_some()));
+    assert!(reg.trommel_recipes.iter().all(|r| {
+        !r.weighted_outputs.is_empty()
+            && r.weighted_outputs
+                .iter()
+                .all(|o| o.min_yield <= o.max_yield && o.weight > 0.0)
+    }));
+
+    assert_eq!(reg.block_properties.len(), reg.blocks.len());
+    assert_eq!(reg.item_properties.len(), reg.items.len());
+    for block in &reg.blocks {
+        let p = reg.block_props(block.id).unwrap();
+        assert_eq!(p.blast_resistance, block.blast_resistance);
+        assert_eq!(p.slipperiness, block.friction);
+    }
+    let block = |name| {
+        let def = assets.block_by_name(name).unwrap();
+        reg.block_props(def.id).unwrap()
+    };
+    let stone = block("block/stone");
+    assert!(stone.is_solid && stone.blocks_motion && stone.step_sound.is_some());
+    assert!(stone.tags.iter().any(|tag| tag == "MINEABLE_BY_PICKAXE"));
+    assert!(block("block/planks_oak").flammability > 0);
+    let water = block("block/fluid_water_still");
+    assert!(!water.blocks_motion && water.tags.iter().any(|tag| tag == "IS_WATER"));
+    for item in &reg.items {
+        let props = reg.item_props(item.id).unwrap();
+        assert_eq!(props.max_damage.clamp(0, 65535) as u16, item.max_damage);
+    }
+    assert!(reg.item_properties.values().any(|p| p.armor_slot.is_some()));
+    assert!(reg.item_properties.values().any(|p| p.heal_amount > 0));
+    assert!(reg.item_properties.values().any(|p| p.fuel_ticks > 0));
+    assert!(
+        reg.item_properties
+            .values()
+            .any(|p| p.tool_material.is_some())
+    );
+
+    let first = reg
+        .achievements
+        .iter()
+        .find(|a| a.id == "minecraft:achievement/open_inventory")
+        .unwrap();
+    assert_eq!((first.x, first.y), (Some(0), Some(0)));
+    assert!(first.parent_key.is_none() && first.icon_item_id > 0);
+    assert_eq!(reg.achievements.len(), 57);
+    assert!(reg.achievements.iter().any(|a| a.is_special));
+    assert_eq!(reg.stats.len(), 2085);
+    assert!(reg.stats.iter().any(|s| s.item_id.is_some()));
+    assert!(reg.stats.iter().any(|s| s.entity_key.is_some()));
+
+    let ids: std::collections::BTreeSet<_> = reg.entities.iter().map(|e| e.numeric_id).collect();
+    assert_eq!(reg.entities.len(), 39);
+    assert_eq!(ids.len(), reg.entities.len());
+    for class in ["hostile", "passive", "neutral"] {
+        assert!(reg.entities.iter().any(|e| {
+            e.classification == class
+                && e.max_health.is_some_and(|h| h > 0)
+                && e.width.is_some_and(|w| w > 0.0)
+                && e.height.is_some_and(|h| h > 0.0)
+        }));
+    }
+    assert_eq!(reg.world_types.len(), 22);
+    assert!(
+        reg.world_types
+            .iter()
+            .all(|w| { w.sea_level == w.ocean_y && w.min_y < w.max_y && w.dimension_id.is_some() })
+    );
+    let overworld = reg
+        .world_types
+        .iter()
+        .find(|w| w.key == "minecraft:overworld.default")
+        .unwrap();
+    let seasons = overworld.season_config.as_ref().unwrap();
+    assert!(seasons.is_cycle && seasons.seasons.len() > 1);
+    assert!(
+        seasons
+            .seasons
+            .iter()
+            .all(|s| s.length_days.is_some_and(|d| d > 0))
+    );
+    assert!(reg.world_types.iter().any(|w| {
+        w.season_config.as_ref().is_some_and(|config| {
+            !config.is_cycle && config.seasons.len() == 1 && config.seasons[0].length_days.is_none()
+        })
+    }));
+
+    // The binary index points back to the exact assets copied from the local JAR.
+    let splash_text = std::fs::read_to_string(assets.cache_dir.join(paths::SPLASHES_TXT)).unwrap();
+    let text: Vec<_> = splash_text
+        .lines()
+        .map(|s| s.trim_matches(|c| c <= ' '))
+        .filter(|s| !s.is_empty())
+        .collect();
+    assert_eq!(assets.splashes, text);
+    assert!(!assets.splashes.is_empty());
+
+    let file = std::fs::File::open(&assets.manifest.jar_path).unwrap();
+    let jar = zip::ZipArchive::new(std::io::BufReader::new(file)).unwrap();
+    let families = [
+        "particle/",
+        "environment/",
+        "art/",
+        "armor/",
+        "gui/container/",
+    ];
+    for family in families {
+        let prefix = format!("assets/minecraft/textures/{family}");
+        let members: Vec<_> = jar
+            .file_names()
+            .filter_map(|name| name.strip_prefix(&prefix))
+            .filter(|name| name.ends_with(".png"))
+            .collect();
+        assert!(!members.is_empty(), "{family}");
+        for name in members {
+            let rel = format!("{family}{name}");
+            assert!(assets.gameplay_sprites.contains(&rel), "{rel}");
+            assert!(
+                assets
+                    .cache_dir
+                    .join(paths::ASSETS_DIR)
+                    .join("textures")
+                    .join(&rel)
+                    .is_file()
+            );
+        }
+    }
+    for rel in (0..10).map(|i| format!("block/breaking/{i}.png")).chain(
+        [
+            "terrain/moon.png",
+            "misc/shadow.png",
+            "misc/water.png",
+            "misc/vignette.png",
+            "misc/pumpkinblur.png",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    ) {
+        assert!(assets.gameplay_sprites.contains(&rel), "{rel}");
+        let image = assets.load_texture(&rel).unwrap();
+        assert!(image.width > 0 && image.height > 0, "{rel}");
+    }
 }
 
 /// Font, GUI sprites, block masks, item hints, and entity models from the parity pass.
