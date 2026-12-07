@@ -52,6 +52,19 @@ fn chest(r: &mut JavaRandom, pos: BlockPos) -> Tag {
 fn solid(id: u16) -> bool {
     !matches!(id,AIR | 270..=273 | 310..=345 | SUGARCANE | OVERLAY_PEBBLES)
 }
+pub(super) fn chest_direction(c: &Area, p: IVec3) -> u8 {
+    let west = solid(get(c, p - IVec3::X));
+    let east = solid(get(c, p + IVec3::X));
+    if west && !east {
+        1
+    } else if east && !west {
+        3
+    } else if solid(get(c, p - IVec3::Z)) && !solid(get(c, p + IVec3::Z)) {
+        2
+    } else {
+        0
+    }
+}
 pub(super) fn place(c: &mut Area, r: &mut JavaRandom, p: IVec3, walls: u16, floor: u16) {
     let rx = 2 + r.next_int_bounded(2);
     let rz = 2 + r.next_int_bounded(2);
@@ -106,7 +119,7 @@ pub(super) fn place(c: &mut Area, r: &mut JavaRandom, p: IVec3, walls: u16, floo
             if get(c, q) != AIR || neighbors(q).filter(|&v| solid(get(c, v))).count() != 1 {
                 continue;
             }
-            set(c, q, CHEST_PLANKS_OAK);
+            c.put(q, CHEST_PLANKS_OAK, chest_direction(c, q));
             let pos = c.world_pos(q);
             c.tile_entity(q, CHEST_PLANKS_OAK, chest(r, pos));
             break;
@@ -154,12 +167,5 @@ pub(super) fn populate(c: &mut Area, r: &mut JavaRandom, height: i32) {
         };
         place(c, r, p, walls, floor);
     }
-    // Labyrinth placement uses its own chunk RNG, including all room construction.
-    let _x = r.next_int_bounded(16);
-    let _z = r.next_int_bounded(16);
-    let _depth = r.next_int_bounded(2);
-    if r.next_int_bounded(5) == 0 {
-        r.next_int_bounded(10);
-    }
-    r.next_int_bounded(700);
+    labyrinth::attempt(c, r, false);
 }

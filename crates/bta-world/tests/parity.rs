@@ -57,8 +57,19 @@ fn chunk_generation() {
                 .into_iter()
                 .map(|(cx, cz)| (cx, cz, false))
                 .chain(
-                    (kind == WorldType::OverworldDefault && seed == 12345)
-                        .then_some((-2211, -4273, true)),
+                    [
+                        (-2211, -4273),
+                        (5, -39),
+                        (6, -39),
+                        (7, -39),
+                        (5, -38),
+                        (6, -38),
+                        (7, -38),
+                        (6, -40),
+                    ]
+                    .into_iter()
+                    .filter(|_| kind == WorldType::OverworldDefault && seed == 12345)
+                    .map(|(x, z)| (x, z, true)),
                 );
             for (cx, cz, natural) in cases {
                 let c = if natural {
@@ -190,6 +201,7 @@ fn live_preset_terrain_and_decoration() {
         (WorldType::Nether, 12345, -34, -3, true),
         (WorldType::Nether, 12345, 57, -57, true),
         (WorldType::Nether, 12345, 60, -60, true),
+        (WorldType::OverworldDefault, 0, 2, 1, true),
         (WorldType::OverworldDefault, 12345, 60, 55, true),
         (WorldType::OverworldDefault, 12345, -3, -12, true),
         (WorldType::Nether, 0, -1, -1, false),
@@ -453,4 +465,112 @@ fn live_lightning_target() {
         expected.trim(),
         format!("{} {} {}", target.x, target.y, target.z)
     );
+}
+
+#[test]
+fn live_dungeon_loot_and_spawners() {
+    if !jar_present() {
+        return;
+    }
+    use bta_world::{BlockPos, ChunkPos, World, containers::Container, ids::CHEST_PLANKS_OAK};
+    use std::fmt::Write;
+    let samples = [(12345, 7, -39), (12345, 7, -38), (0, 2, 1)];
+    let cases = samples.map(|(seed, x, z)| {
+        vec![
+            "dungeon".into(),
+            "OVERWORLD_DEFAULT".into(),
+            seed.to_string(),
+            x.to_string(),
+            z.to_string(),
+        ]
+    });
+    let oracle = String::from_utf8(live_oracle(&cases)).unwrap();
+    let mut result = String::new();
+    for (seed, cx, cz) in samples {
+        let mut w = World::new(seed, WorldType::OverworldDefault);
+        w.ensure_chunk(ChunkPos { x: cx, z: cz }).unwrap();
+        let chunk = w.chunk_data(ChunkPos { x: cx, z: cz }).unwrap();
+        for y in 0..256 {
+            for z in 0..16 {
+                for x in 0..16 {
+                    let p = BlockPos {
+                        x: cx * 16 + x,
+                        y,
+                        z: cz * 16 + z,
+                    };
+                    match w.block(p) {
+                        CHEST_PLANKS_OAK => {
+                            writeln!(result, "chest {} {} {}", p.x, p.y, p.z).unwrap();
+                            let Some(Container::Chest(slots)) = w.container(p) else {
+                                panic!("missing dungeon chest")
+                            };
+                            for (slot, stack) in slots.iter().enumerate() {
+                                if let Some(item) = stack {
+                                    writeln!(
+                                        result,
+                                        "item {slot} {} {} {}",
+                                        item.id, item.count, item.meta
+                                    )
+                                    .unwrap();
+                                }
+                            }
+                        }
+                        block @ (640 | 560 | 1020) => {
+                            let tag = chunk
+                                .tile_entities
+                                .iter()
+                                .find(|t| {
+                                    t.get_int("x") == Some(p.x)
+                                        && t.get_int("y") == Some(y)
+                                        && t.get_int("z") == Some(p.z)
+                                })
+                                .unwrap();
+                            if block != 640 {
+                                let key = if block == 560 {
+                                    writeln!(result, "dispenser {} {} {}", p.x, y, p.z).unwrap();
+                                    "Items"
+                                } else {
+                                    writeln!(
+                                        result,
+                                        "statue {} {} {} {}",
+                                        p.x,
+                                        y,
+                                        p.z,
+                                        tag.get_byte("Pose").unwrap()
+                                    )
+                                    .unwrap();
+                                    "Armor"
+                                };
+                                for item in tag.get_list(key).unwrap() {
+                                    writeln!(
+                                        result,
+                                        "item {} {} {} {}",
+                                        item.get_byte("Slot").unwrap(),
+                                        item.get_short("id").unwrap(),
+                                        item.get_byte("Count").unwrap(),
+                                        item.get_short("Damage").unwrap()
+                                    )
+                                    .unwrap();
+                                }
+                                continue;
+                            }
+                            writeln!(
+                                result,
+                                "spawner {} {} {} {} {}",
+                                p.x,
+                                y,
+                                p.z,
+                                tag.get_string("EntityId").unwrap(),
+                                tag.get_short("Delay").unwrap()
+                            )
+                            .unwrap();
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+    assert!(oracle.contains("spawner ") && oracle.contains("item "));
+    assert_eq!(result, oracle);
 }

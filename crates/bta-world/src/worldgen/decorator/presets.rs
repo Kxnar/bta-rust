@@ -48,6 +48,7 @@ fn hell(c: &mut Area, seed: i64, noise: f64) {
         lake::place(c, &mut r, fluid, IVec3::new(x, y, z), 128);
     }
     rooms(c, &mut stream("dungeon"), true);
+    labyrinth::attempt(c, &mut stream("labyrinth"), true);
     place_ore(c, &mut stream("clay"), 128, BLOCK_CLAY, 20, 32, 1);
     for ((ore, count, size, divisor), key) in VEINS.into_iter().zip([
         "dirt_ore",

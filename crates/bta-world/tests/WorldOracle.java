@@ -149,7 +149,7 @@ class WorldOracle {
         }
         var gen = type.createChunkGenerator(world);
         int cx = Integer.parseInt(args[3]), cz = Integer.parseInt(args[4]);
-        boolean decorated = args[0].equals("decorated");
+        boolean decorated = args[0].equals("decorated") || args[0].equals("dungeon");
         int radius = decorated || args[0].equals("lightning") ? 2 : 0;
         for (int dz = -radius; dz <= radius; dz++) {
             for (int dx = -radius; dx <= radius; dx++) {
@@ -166,7 +166,8 @@ class WorldOracle {
                 @Override
                 public int nextInt(int bound) {
                     // Force the storm strike and suppress the preceding snow-cleanup roll.
-                    if (bound == 4) return 1;
+                    if (bound == 4)
+                        return 1;
                     return bound == 100000 ? 0 : super.nextInt(bound);
                 }
             };
@@ -204,6 +205,44 @@ class WorldOracle {
                 for (int dx = -1; dx <= 0; dx++) gen.decorate(loaded.get(new Pos(cx + dx, cz + dz)));
         }
         var chunk = loaded.get(new Pos(cx, cz));
+        if (args[0].equals("dungeon")) {
+            for (int y = 0; y < 256; y++)
+                for (int z = 0; z < 16; z++)
+                    for (int x = 0; x < 16; x++) {
+                        int id = chunk.getBlockID(x, y, z);
+                        if (id != Blocks.MOBSPAWNER.id() && id != Blocks.CHEST_PLANKS_OAK.id()
+                            && id != Blocks.STATUE_PIGMAN_LOWER.id()
+                            && id != Blocks.DISPENSER_COBBLE_STONE.id())
+                            continue;
+                        int wx = cx * 16 + x, wz = cz * 16 + z;
+                        var tile = world.getTileEntity(wx, y, wz);
+                        if (tile instanceof net.minecraft.core.block.entity.TileEntityMobSpawner spawner) {
+                            output.printf(
+                                "spawner %d %d %d %s %d%n", wx, y, wz, spawner.getMobId(), spawner.delay);
+                        } else if (tile
+                            instanceof net.minecraft.core.block.entity.TileEntityStatue statue) {
+                            output.printf("statue %d %d %d %d%n", wx, y, wz, statue.getPose().ordinal());
+                            for (int slot = 0; slot < statue.getNumArmorSlots(); slot++) {
+                                var item = statue.getItemInArmorSlot(statue.getArmorSlotByIndex(slot));
+                                if (item != null)
+                                    output.printf("item %d %d %d %d%n", slot, item.itemID, item.stackSize,
+                                        item.getMetadata());
+                            }
+                        } else if (tile
+                            instanceof net.minecraft.core.player.inventory.container.Container chest) {
+                            output.printf("%s %d %d %d%n",
+                                id == Blocks.CHEST_PLANKS_OAK.id() ? "chest" : "dispenser", wx, y, wz);
+                            for (int slot = 0; slot < chest.getContainerSize(); slot++) {
+                                var item = chest.getItem(slot);
+                                if (item != null)
+                                    output.printf("item %d %d %d %d%n", slot, item.itemID, item.stackSize,
+                                        item.getMetadata());
+                            }
+                        } else
+                            throw new AssertionError("missing tile entity at " + wx + "," + y + "," + wz);
+                    }
+            return;
+        }
         var data = ByteBuffer.allocate(196608).order(ByteOrder.LITTLE_ENDIAN);
         for (int y = 0; y < 256; y++)
             for (int z = 0; z < 16; z++)

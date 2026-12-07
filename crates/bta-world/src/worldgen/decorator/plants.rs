@@ -59,6 +59,33 @@ fn scatter_patch(
         } else {
             id
         };
+        if id == CACTUS {
+            if get(c, p) != AIR {
+                continue;
+            }
+            let bound = r.next_int_bounded(3) + 1;
+            let layers = 1 + r.next_int_bounded(bound);
+            for dy in 0..layers {
+                let q = p + IVec3::Y * dy;
+                let ground = get(c, q - IVec3::Y);
+                if inside(q)
+                    && matches!(
+                        ground,
+                        SAND | GRASS_SCORCHED
+                            | DIRT_SCORCHED
+                            | DIRT_SCORCHED_RICH
+                            | MUD_BAKED
+                            | MUD
+                            | CACTUS
+                    )
+                    && neighbors(q)
+                        .all(|n| matches!(get(c,n),AIR|270..=273|310..=345|FIRE|OVERLAY_PEBBLES))
+                {
+                    set(c, q, CACTUS);
+                }
+            }
+            continue;
+        }
         if !inside(p) || p.y <= 0 || p.y >= height || get(c, p) != AIR {
             continue;
         }
@@ -125,10 +152,6 @@ fn scatter_patch(
         }
         let valid = match id {
             DEADBUSH => soil == SAND || flowers,
-            CACTUS => matches!(
-                soil,
-                SAND | GRASS_SCORCHED | DIRT_SCORCHED | DIRT_SCORCHED_RICH | MUD_BAKED | MUD
-            ),
             SPINIFEX => flowers,
             OVERLAY_PEBBLES => matches!(
                 soil,
@@ -149,40 +172,28 @@ fn scatter_patch(
         if !valid {
             continue;
         }
-        if id == CACTUS {
-            let bound = r.next_int_bounded(3) + 1;
-            let layers = 1 + r.next_int_bounded(bound);
-            for dy in 0..layers {
-                let q = p + IVec3::Y * dy;
-                if q.y >= height || get(c, q) != AIR || neighbors(q).any(|n| get(c, n) != AIR) {
-                    break;
-                }
-                set(c, q, id);
-            }
-        } else {
-            let (block, meta) = match id {
-                330..=335 => (
-                    id,
-                    32 * match r.next_int_bounded(15) {
-                        0..8 => 0,
-                        8..12 => 1,
-                        12..14 => 2,
-                        _ => 3,
-                    },
-                ),
-                OVERLAY_PEBBLES => (
-                    id,
-                    match r.next_int_bounded(18) {
-                        0..8 => 0,
-                        8..14 => 1,
-                        _ => 2,
-                    },
-                ),
-                PUMPKIN if r.next_int_bounded(50) == 0 => (791, r.next_int_bounded(4) as u8),
-                _ => (id, 0),
-            };
-            c.put(p, block, meta);
-        }
+        let (block, meta) = match id {
+            330..=335 => (
+                id,
+                32 * match r.next_int_bounded(15) {
+                    0..8 => 0,
+                    8..12 => 1,
+                    12..14 => 2,
+                    _ => 3,
+                },
+            ),
+            OVERLAY_PEBBLES => (
+                id,
+                match r.next_int_bounded(18) {
+                    0..8 => 0,
+                    8..14 => 1,
+                    _ => 2,
+                },
+            ),
+            PUMPKIN if r.next_int_bounded(50) == 0 => (791, r.next_int_bounded(4) as u8),
+            _ => (id, 0),
+        };
+        c.put(p, block, meta);
     }
 }
 
@@ -256,7 +267,7 @@ pub(super) fn populate(c: &mut Area, r: &mut JavaRandom, h: i32, b: i8) {
         if r.next_int_bounded(6) == 0 {
             flower = FLOWER_YELLOW;
         }
-        scatter(c, r, h, &[flower], 128);
+        scatter(c, r, 256, &[flower], 128);
     }
     for (id, patches) in [
         (FLOWER_LIGHT_BLUE, blue),

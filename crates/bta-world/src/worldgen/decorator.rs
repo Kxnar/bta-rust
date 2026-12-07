@@ -7,6 +7,7 @@ mod area;
 use area::Area;
 pub(super) use area::TerrainCache;
 mod dungeon;
+mod labyrinth;
 mod lake;
 mod nether;
 mod plants;
@@ -145,19 +146,9 @@ fn vein(c: &mut Area, r: &mut JavaRandom, start: glam::DVec3, size: i32, ore: u1
                         continue;
                     }
                     if ore == GRAVEL && matches!(host, STONE | BASALT | LIMESTONE | GRANITE) {
-                        let replaceable = |b| matches!(b,AIR|FIRE|270..=273|310..=345|LAYER_SNOW);
-                        let mut landing = pos - IVec3::Y;
-                        if replaceable(get(c, landing)) {
-                            c.set_notify(pos, AIR);
-                            while landing.y > 0 && replaceable(get(c, landing)) {
-                                landing.y -= 1;
-                            }
-                            // The instant-fall path replaces the cell where its search stopped.
-                            if landing.y > 0 {
-                                c.set_notify(landing, GRAVEL);
-                            }
-                            continue;
-                        }
+                        c.put(pos, GRAVEL, 0);
+                        c.tick_falling(pos);
+                        continue;
                     }
                     if let Some(i) = [STONE, BASALT, LIMESTONE, GRANITE, PERMAFROST]
                         .iter()
@@ -207,6 +198,7 @@ pub(super) fn populate_region(g: &crate::WorldGenerator, c: &mut ChunkData, heig
     let noise = g.tree_density.get_or_init(|| density(g.seed));
     let mut area = Area::new(tiles);
     area.world_type = g.world_type;
+    area.generator = Some(g.clone());
     area.populate_target(c, g.seed, height, noise);
 }
 const VEINS: [(u16, i32, i32, i32); 9] = [
@@ -337,7 +329,7 @@ fn snow(c: &mut Area, height: i32) {
             }
             let water = IVec3::new(p.x, height / 2 - 1, p.z);
             if (endless || c.biome(x, z) != GLACIER) && is_water(get(c, water)) {
-                set(c, water, ICE);
+                c.set_notify(water, ICE);
             }
         }
     }
