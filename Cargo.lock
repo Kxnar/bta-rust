@@ -329,6 +329,7 @@ dependencies = [
  "bta-render",
  "bta-world",
  "clap",
+ "crossbeam-channel",
  "dirs",
  "glam",
  "parking_lot",

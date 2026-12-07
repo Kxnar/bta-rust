@@ -4,7 +4,8 @@
 //! of steps that drive [`Sim::step`] one 50 ms tick at a time. Worlds always live in a
 //! private temporary save (generated fresh, or copied from `copy_save`), so a scenario
 //! never mutates an original world. Screenshot steps call a hook so a renderer can be
-//! attached later; without one they record a state checkpoint.
+//! attached (see `crate::headless::run_rendered_scenario`); without one they record a
+//! state checkpoint.
 //!
 //! ```json
 //! {
@@ -162,20 +163,25 @@ impl Scenario {
     }
 }
 
-/// What a screenshot hook receives.
+/// What a screenshot hook receives. A renderer may load chunks around the player
+/// through `sim` and reports back where it wrote the image and how long it took.
 pub struct ScreenshotRequest<'a> {
     pub name: &'a str,
     pub path: &'a str,
     pub step: usize,
-    pub sim: &'a Sim,
+    pub sim: &'a mut Sim,
+    /// Set by the hook: GPU frame time of the captured frame.
+    pub frame_ms: Option<f64>,
+    /// Set by the hook: the file actually written (defaults to `path`).
+    pub output: Option<String>,
 }
 
 /// Screenshot hook. Return `Ok(true)` when an image was written, `Ok(false)` when
 /// no renderer is attached (the runner then records only a checkpoint).
-pub type ScreenshotHook<'a> = dyn FnMut(&ScreenshotRequest<'_>) -> Result<bool> + 'a;
+pub type ScreenshotHook<'a> = dyn FnMut(&mut ScreenshotRequest<'_>) -> Result<bool> + 'a;
 
 /// A hook for sim-only runs.
-pub fn no_renderer(_: &ScreenshotRequest<'_>) -> Result<bool> {
+pub fn no_renderer(_: &mut ScreenshotRequest<'_>) -> Result<bool> {
     Ok(false)
 }
 
@@ -224,6 +230,9 @@ pub struct StepReport {
     pub checkpoint: Option<Checkpoint>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub screenshot: Option<String>,
+    /// GPU frame time of a rendered checkpoint.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub frame_ms: Option<f64>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -460,6 +469,7 @@ pub fn run_scenario(
             assertion: None,
             checkpoint: None,
             screenshot: None,
+            frame_ms: None,
         };
         let mut tick_times = Vec::new();
         let mut tick = |sim: &mut Sim, input: InputFrame| -> Result<()> {
@@ -494,14 +504,19 @@ pub fn run_scenario(
                 tick(&mut sim, held)?;
             }
             ScenarioStep::Screenshot { name, path } => {
-                let wrote = on_screenshot(&ScreenshotRequest {
+                let mut req = ScreenshotRequest {
                     name,
                     path,
                     step: index,
-                    sim: &sim,
-                })
-                .with_context(|| format!("step {index}: screenshot {name:?}"))?;
-                report.screenshot = wrote.then(|| path.clone());
+                    sim: &mut sim,
+                    frame_ms: None,
+                    output: None,
+                };
+                let wrote = on_screenshot(&mut req)
+                    .with_context(|| format!("step {index}: screenshot {name:?}"))?;
+                let (frame_ms, output) = (req.frame_ms, req.output);
+                report.screenshot = wrote.then(|| output.unwrap_or_else(|| path.clone()));
+                report.frame_ms = frame_ms;
                 report.checkpoint = Some(Checkpoint::capture(&sim));
             }
             ScenarioStep::Assert(a) => {
@@ -597,6 +612,9 @@ pub fn format_report(r: &ScenarioReport) -> String {
         if let Some(p) = &step.screenshot {
             let _ = write!(s, " wrote {p}");
         }
+        if let Some(f) = step.frame_ms {
+            let _ = write!(s, " frame {f:.2} ms");
+        }
         let _ = writeln!(s, "  ({:.1} ms)", step.elapsed_ms);
     }
     let _ = write!(
@@ -640,7 +658,7 @@ mod tests {
         let scenario = Scenario::load(&scenario_path(name)).unwrap();
         validate(&scenario).unwrap();
         let mut shots = Vec::new();
-        let report = run_scenario(&scenario, None, &mut |req: &ScreenshotRequest<'_>| {
+        let report = run_scenario(&scenario, None, &mut |req: &mut ScreenshotRequest<'_>| {
             shots.push((req.name.to_owned(), req.sim.ticks));
             Ok(false)
         })
@@ -672,6 +690,26 @@ mod tests {
         assert!(report.passed, "assertions failed");
         assert!(report.total_ticks >= 200);
         assert!(report.steps.iter().any(|s| s.checkpoint.is_some()));
+    }
+
+    #[test]
+    fn visual_overworld_play_sim_only() {
+        // The prepared registry is needed for real block ids/items; skip without it.
+        let Some(assets) =
+            crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root())
+                .ok()
+                .flatten()
+        else {
+            eprintln!("skipping: no prepared BTA assets");
+            return;
+        };
+        let scenario = Scenario::load(&scenario_path("visual_overworld_play.json")).unwrap();
+        validate(&scenario).unwrap();
+        let report = run_scenario(&scenario, Some(&assets), &mut no_renderer).unwrap();
+        println!("{}", format_report(&report));
+        assert!(report.passed, "assertions failed");
+        assert_eq!(report.reopen_count, 1);
+        assert!(report.assertions_passed >= 15);
     }
 
     #[test]

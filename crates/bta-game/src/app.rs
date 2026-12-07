@@ -1,26 +1,21 @@
-//! Live and headless render runner: the single integration point for `bta-render`.
+//! Live and headless render runner: the integration point for `bta-render`.
 //!
-//! Everything the renderer needs is resolved before [`run`] is called: a validated
-//! [`PlayOptions`], the loaded [`PreparedAssets`], and an opened [`Sim`] (see
-//! [`open_world`]). Wiring `bta-render` + `winit` means replacing the body of [`run`]
-//! (and [`render_bench`]) without touching the CLI, config, scenario or world code:
-//!
-//! * live: build a `winit` event loop, create the renderer with
-//!   `opts.resolution`/`opts.vsync`/`opts.force_software`, feed keyboard and mouse
-//!   state into an [`bta_world::InputFrame`] queue (`bta_world::input::frame_queue`),
-//!   and call `Sim::step` at 20 Hz while rendering interpolated frames;
-//! * headless: render `opts.frames` offscreen frames from `opts.camera` and write
-//!   `opts.screenshot` as PNG;
-//! * scenario with screenshots: pass a hook to [`crate::scenario::run_scenario`]
-//!   that renders `ScreenshotRequest::sim` and returns `Ok(true)`.
+//! [`run`] dispatches a resolved [`PlayOptions`] either to the native windowed client
+//! ([`crate::live`]) or to the headless Vulkan offscreen runner ([`crate::headless`]).
+//! This module also holds the pieces both share: renderer configuration, camera and
+//! frame input construction, frame-time statistics and process memory readings.
 
-use crate::scenario::{ScenarioWorld, TempDir};
-use anyhow::{Context, Result, bail};
+use crate::{
+    gui::SystemInfo,
+    scenario::{ScenarioWorld, TempDir},
+};
+use anyhow::{Context, Result};
 use bta_assets::PreparedAssets;
-use bta_world::{Sim, World, WorldType};
+use bta_render::{BtaRenderer, MeshOptions, RenderFrameInput, RendererConfig};
+use bta_world::{BlockPos, Sim, World, WorldType, ids};
+use glam::{DVec3, Vec3};
+use serde::Serialize;
 use std::{path::PathBuf, sync::Arc};
-// Linked now so the dependency graph is already in place when the renderer lands.
-use bta_render as _;
 
 /// Start audio for a play session (`headless` gives a silent engine).
 pub fn audio_engine(
@@ -123,6 +118,10 @@ pub struct PlayOptions {
     pub colorized_lightmap: bool,
     pub master_volume: f32,
     pub mouse_sensitivity: f32,
+    /// Draw the HUD (and F3 overlay) into headless screenshots.
+    pub hud: bool,
+    /// Directory for scenario checkpoint screenshots.
+    pub screenshot_dir: Option<PathBuf>,
 }
 
 impl PlayOptions {
@@ -138,48 +137,79 @@ impl PlayOptions {
 pub struct OpenedWorld {
     pub sim: Sim,
     pub temp: Option<TempDir>,
+    /// Save directory backing `sim` (the real save, or the temp copy).
+    pub save_root: PathBuf,
 }
 
 /// Open the requested world for play. Existing saves are opened in place (this is a
 /// real play session, unlike scenarios); generated worlds use a throwaway save.
 pub fn open_world(opts: &PlayOptions, assets: Option<&PreparedAssets>) -> Result<OpenedWorld> {
-    let (world, temp) = match &opts.world {
+    open_world_impl(opts, assets, false)
+}
+
+/// Like [`open_world`], but an existing save is copied to a temporary directory
+/// first so headless runs never modify it.
+pub fn open_world_isolated(
+    opts: &PlayOptions,
+    assets: Option<&PreparedAssets>,
+) -> Result<OpenedWorld> {
+    open_world_impl(opts, assets, true)
+}
+
+fn open_world_impl(
+    opts: &PlayOptions,
+    assets: Option<&PreparedAssets>,
+    isolate: bool,
+) -> Result<OpenedWorld> {
+    let (world, temp, save_root) = match &opts.world {
+        Some(path) if isolate => {
+            let temp = TempDir::new("headless")?;
+            let copy = temp.path().join("world");
+            crate::config::copy_world_tree(path, &copy)
+                .with_context(|| format!("copying {}", path.display()))?;
+            let w = World::open_save_dir(&copy)
+                .with_context(|| format!("opening copy of {}", path.display()))?;
+            (w, Some(temp), copy)
+        }
         Some(path) => (
             World::open_save_dir(path).with_context(|| format!("opening {}", path.display()))?,
             None,
+            path.clone(),
         ),
         None => {
             let temp = TempDir::new("play")?;
             let (kind, seed) = opts.generated;
-            let w = World::create_new(temp.path().join("world"), "Generated", seed, kind)?;
-            (w, Some(temp))
+            let root = temp.path().join("world");
+            let w = World::create_new(&root, "Generated", seed, kind)?;
+            (w, Some(temp), root)
         }
     };
     let sim = match assets {
         Some(a) => Sim::with_registry(world, Arc::new(a.registry.clone()))?,
         None => Sim::new(world)?,
     };
-    Ok(OpenedWorld { sim, temp })
+    Ok(OpenedWorld {
+        sim,
+        temp,
+        save_root,
+    })
 }
 
 /// True once `bta-render` is wired in.
-pub const RENDERER_AVAILABLE: bool = false;
+pub const RENDERER_AVAILABLE: bool = true;
 
-/// Run the live window or headless renderer.
-pub fn run(opts: &PlayOptions, _assets: &PreparedAssets, _world: OpenedWorld) -> Result<()> {
-    bail!(
-        "the {} renderer is not wired yet (waiting on feat/bta-render); \
-         requested {} at {}, render distance {}. Use `play --scenario <file>` without \
-         `--screenshot` or `play --headless --frames N` for simulation-only runs",
-        if opts.headless { "headless" } else { "live" },
-        if opts.headless {
-            "offscreen frames"
-        } else {
-            "a window"
-        },
-        opts.resolution,
-        opts.render_distance
-    )
+/// Run the live window or the headless offscreen renderer.
+pub fn run(opts: &PlayOptions, assets: Arc<PreparedAssets>, world: OpenedWorld) -> Result<()> {
+    if opts.headless {
+        let m = crate::headless::run_headless(opts, assets, world)?;
+        println!("{}", m.format());
+        Ok(())
+    } else {
+        crate::live::run_live(
+            crate::live::StartMode::World(Box::new(opts.clone()), Box::new(world)),
+            assets,
+        )
+    }
 }
 
 /// Parameters for the GPU benchmark.
@@ -193,16 +223,208 @@ pub struct RenderBenchOptions {
     pub flythrough: bool,
 }
 
-/// Headless GPU benchmark (frame times, mesh throughput). Requires `bta-render`.
+/// Headless Vulkan GPU benchmark (see [`crate::headless::render_bench`]).
 pub fn render_bench(opts: &RenderBenchOptions) -> Result<serde_json::Value> {
-    bail!(
-        "GPU bench needs bta-render (not wired yet); requested {} frames at {}, \
-         render distance {}{}. Run `bench --sim-only` for generation and tick throughput",
-        opts.frames,
-        opts.resolution,
-        opts.render_distance,
-        if opts.flythrough { ", flythrough" } else { "" }
+    let report = crate::headless::render_bench(opts)?;
+    eprintln!("{}", report.format_table());
+    Ok(serde_json::to_value(report)?)
+}
+
+/// Renderer settings for a play session.
+pub fn renderer_config(opts: &PlayOptions) -> RendererConfig {
+    RendererConfig {
+        width: opts.resolution.width,
+        height: opts.resolution.height,
+        force_software: opts.force_software,
+        view_distance: opts.render_distance as f32 * 16.0,
+        mesh_options: MeshOptions {
+            greedy_meshing: opts.greedy_meshing,
+        },
+        gpu_culling: opts.gpu_culling,
+        ..Default::default()
+    }
+}
+
+/// Unit look vector for yaw/pitch in degrees (BTA convention: yaw 0 faces +Z).
+pub fn look_vector(yaw: f32, pitch: f32) -> Vec3 {
+    let (sy, cy) = yaw.to_radians().sin_cos();
+    let (sp, cp) = pitch.to_radians().sin_cos();
+    Vec3::new(-sy * cp, -sp, cy * cp)
+}
+
+/// Place the player so its eye sits at the camera position, looking along it.
+pub fn apply_camera(sim: &mut Sim, cam: Camera) {
+    let eye = DVec3::from(cam.pos);
+    sim.player.creative = true;
+    sim.player.flying = true;
+    sim.player.crouched = false;
+    sim.player.velocity = DVec3::ZERO;
+    sim.player.position = eye - (sim.player.eye() - sim.player.position);
+    sim.player.yaw = cam.yaw.rem_euclid(360.0);
+    sim.player.pitch = cam.pitch.clamp(-90.0, 90.0);
+}
+
+fn block_at(p: DVec3) -> BlockPos {
+    BlockPos {
+        x: p.x.floor() as i32,
+        y: p.y.floor() as i32,
+        z: p.z.floor() as i32,
+    }
+}
+
+/// Whether the eye is inside water.
+pub fn eye_underwater(sim: &Sim, eye: DVec3) -> bool {
+    matches!(
+        sim.world.block(block_at(eye)),
+        ids::FLUID_WATER_STILL | ids::FLUID_WATER_FLOWING
     )
+}
+
+/// Eye position and look direction (degrees) of the rendered camera.
+#[derive(Clone, Copy, Debug)]
+pub struct View {
+    pub eye: DVec3,
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+impl View {
+    pub fn of_player(sim: &Sim) -> Self {
+        Self {
+            eye: sim.player.eye(),
+            yaw: sim.player.yaw,
+            pitch: sim.player.pitch,
+        }
+    }
+}
+
+/// Build the renderer input for `view`.
+pub fn frame_input(
+    sim: &Sim,
+    view: View,
+    fov_degrees: f32,
+    partial_tick: f32,
+    icon: impl Fn(u16) -> u16,
+    show_hand: bool,
+) -> RenderFrameInput {
+    let eye = view.eye;
+    RenderFrameInput {
+        camera_pos: eye,
+        forward: look_vector(view.yaw, view.pitch),
+        vertical_fov_radians: fov_degrees.clamp(30.0, 110.0).to_radians(),
+        near: 0.05,
+        season: sim.seasons,
+        partial_tick,
+        gamma: 0.0,
+        underwater: eye_underwater(sim, eye),
+        selection: sim.target(),
+        entities: sim.entities.render_states().cloned().collect(),
+        held_layer: show_hand
+            .then(|| sim.inventory.held().map(|s| icon(s.id)))
+            .flatten(),
+    }
+}
+
+/// Adapter and feature information for the title screen and F3 overlay.
+pub fn system_info(r: &BtaRenderer, gpu_culling: bool) -> SystemInfo {
+    let info = r.adapter_info();
+    SystemInfo {
+        gpu_name: info.name.clone(),
+        backend: format!("{:?}", info.backend),
+        driver: info.driver.clone(),
+        mdi: r.gpu.supports_mdi,
+        mdi_count: r.gpu.supports_mdi_count,
+        gpu_culling: gpu_culling && r.gpu.supports_mdi,
+        cache: bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root()),
+    }
+}
+
+/// A `/proc/self/status` memory field (e.g. `VmRSS`, `VmHWM`) in MiB.
+pub fn proc_status_mib(key: &str) -> Option<f64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find_map(|l| {
+        let rest = l.strip_prefix(key)?.strip_prefix(':')?;
+        let kib: f64 = rest.trim().trim_end_matches("kB").trim().parse().ok()?;
+        Some(kib / 1024.0)
+    })
+}
+
+pub fn rss_mib() -> f64 {
+    proc_status_mib("VmRSS").unwrap_or(0.0)
+}
+
+pub fn peak_rss_mib() -> f64 {
+    proc_status_mib("VmHWM").unwrap_or(0.0)
+}
+
+/// Frame-time distribution in milliseconds.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct FrameSummary {
+    pub frames: usize,
+    pub min_ms: f64,
+    pub mean_ms: f64,
+    pub median_ms: f64,
+    pub p95_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+    pub mean_fps: f64,
+    /// Average FPS over the slowest 1% of frames.
+    pub low_1pct_fps: f64,
+}
+
+impl FrameSummary {
+    pub fn from_ms(samples: &[f64]) -> Self {
+        if samples.is_empty() {
+            return Self::default();
+        }
+        let mut v = samples.to_vec();
+        v.sort_by(f64::total_cmp);
+        let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+        let mean = v.iter().sum::<f64>() / v.len() as f64;
+        let worst = v.len().div_ceil(100);
+        let worst_mean = v[v.len() - worst..].iter().sum::<f64>() / worst as f64;
+        Self {
+            frames: v.len(),
+            min_ms: v[0],
+            mean_ms: mean,
+            median_ms: at(0.5),
+            p95_ms: at(0.95),
+            p99_ms: at(0.99),
+            max_ms: v[v.len() - 1],
+            mean_fps: if mean > 0.0 { 1000.0 / mean } else { 0.0 },
+            low_1pct_fps: if worst_mean > 0.0 {
+                1000.0 / worst_mean
+            } else {
+                0.0
+            },
+        }
+    }
+}
+
+/// Rolling window of recent frame times for the live F3 overlay.
+#[derive(Clone, Debug)]
+pub struct FrameWindow {
+    samples: std::collections::VecDeque<f64>,
+    cap: usize,
+}
+
+impl FrameWindow {
+    pub fn new(cap: usize) -> Self {
+        Self {
+            samples: Default::default(),
+            cap: cap.max(1),
+        }
+    }
+    pub fn push(&mut self, ms: f64) {
+        if self.samples.len() == self.cap {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(ms);
+    }
+    pub fn summary(&self) -> FrameSummary {
+        let v: Vec<f64> = self.samples.iter().copied().collect();
+        FrameSummary::from_ms(&v)
+    }
 }
 
 #[cfg(test)]
@@ -221,5 +443,23 @@ mod tests {
         assert_eq!(r.to_string(), "1920x1080");
         assert!("1920".parse::<Resolution>().is_err());
         assert!("0x0".parse::<Resolution>().is_err());
+    }
+
+    #[test]
+    fn frame_summary_and_look() {
+        let samples: Vec<f64> = (1..=200).map(f64::from).collect();
+        let s = FrameSummary::from_ms(&samples);
+        assert_eq!(s.frames, 200);
+        assert_eq!(s.min_ms, 1.0);
+        assert_eq!(s.max_ms, 200.0);
+        assert!((s.median_ms - 100.0).abs() <= 1.0);
+        // Slowest 1% = the two 199/200 ms frames.
+        assert!((s.low_1pct_fps - 1000.0 / 199.5).abs() < 1e-9);
+        let f = look_vector(0.0, 0.0);
+        assert!((f - Vec3::Z).length() < 1e-6);
+        let f = look_vector(90.0, 0.0);
+        assert!((f - Vec3::NEG_X).length() < 1e-6);
+        assert!(look_vector(0.0, 90.0).y < -0.99);
+        assert!(rss_mib() > 0.0 && peak_rss_mib() >= rss_mib() * 0.5);
     }
 }

@@ -1,0 +1,333 @@
+//! Off-thread chunk streaming around the player.
+//!
+//! Chunk load/generate/decorate work runs on a dedicated rayon pool through
+//! [`World::prepare_chunk_data`] and comes back over a crossbeam channel, so the
+//! render thread only pays for [`World::insert_chunk`]. Requests go out nearest-first
+//! (a precomputed spiral around the player chunk) and live play inserts a bounded
+//! number of chunks per frame; headless runs call [`ChunkStreamer::flush`] instead.
+
+use anyhow::{Context, Result};
+use bta_world::{BlockTable, ChunkData, ChunkPos, Sim, World, WorldGenerator, WorldStorage};
+use crossbeam_channel::{Receiver, Sender};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+/// Chunks kept loaded beyond the render distance before eviction.
+pub const UNLOAD_MARGIN: u32 = 2;
+/// Default per-frame insertion budget during live play.
+pub const LIVE_INSERT_BUDGET: usize = 6;
+
+type JobResult = (ChunkPos, u64, std::io::Result<ChunkData>);
+
+/// Chunk offsets in a square of `radius`, ordered by distance from the center.
+pub fn spiral(radius: u32) -> Vec<(i32, i32)> {
+    let r = radius as i32;
+    let mut v: Vec<(i32, i32)> = (-r..=r)
+        .flat_map(|z| (-r..=r).map(move |x| (x, z)))
+        .collect();
+    v.sort_by_key(|&(x, z)| (x * x + z * z, x.abs().max(z.abs()), z, x));
+    v
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StreamStats {
+    pub inserted: usize,
+    pub in_flight: usize,
+    pub ready: usize,
+    pub unloaded_chunks: usize,
+    pub missing: usize,
+}
+
+pub struct ChunkStreamer {
+    pool: rayon::ThreadPool,
+    tx: Sender<JobResult>,
+    rx: Receiver<JobResult>,
+    generator: Arc<WorldGenerator>,
+    table: Arc<BlockTable>,
+    storage: Arc<Option<WorldStorage>>,
+    pending: HashMap<ChunkPos, u64>,
+    ready: Vec<(ChunkPos, ChunkData)>,
+    next_ticket: u64,
+    radius: u32,
+    offsets: Vec<(i32, i32)>,
+    last_center: Option<ChunkPos>,
+    max_in_flight: usize,
+    pub total_inserted: usize,
+}
+
+impl ChunkStreamer {
+    /// `save_root` is the world's save directory (if any); workers read existing
+    /// chunks from it through their own [`WorldStorage`] handle, which shares the
+    /// save gate with the main world.
+    pub fn new(world: &World, save_root: Option<&Path>, threads: usize) -> Result<Self> {
+        let threads = threads.max(1);
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .thread_name(|i| format!("bta-chunks-{i}"))
+            .build()
+            .context("building chunk worker pool")?;
+        let storage = save_root
+            .map(WorldStorage::open)
+            .transpose()
+            .context("opening world storage for chunk workers")?;
+        let (tx, rx) = crossbeam_channel::unbounded();
+        Ok(Self {
+            pool,
+            tx,
+            rx,
+            generator: Arc::new(world.generator.clone()),
+            table: Arc::new(world.blocks.clone()),
+            storage: Arc::new(storage),
+            pending: HashMap::new(),
+            ready: Vec::new(),
+            next_ticket: 0,
+            radius: 0,
+            offsets: Vec::new(),
+            last_center: None,
+            max_in_flight: threads * 4,
+            total_inserted: 0,
+        })
+    }
+
+    /// Default worker count: leave some cores for meshing and the render thread.
+    pub fn default_threads() -> usize {
+        std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(1))
+    }
+
+    pub fn in_flight(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// Forget all queued work (e.g. after the world was replaced).
+    pub fn reset(&mut self, world: &World, save_root: Option<&PathBuf>) -> Result<()> {
+        self.pending.clear();
+        self.ready.clear();
+        self.last_center = None;
+        self.generator = Arc::new(world.generator.clone());
+        self.table = Arc::new(world.blocks.clone());
+        self.storage = Arc::new(
+            save_root
+                .map(WorldStorage::open)
+                .transpose()
+                .context("reopening world storage for chunk workers")?,
+        );
+        Ok(())
+    }
+
+    fn set_radius(&mut self, radius: u32) {
+        if radius != self.radius || self.offsets.is_empty() {
+            self.radius = radius;
+            self.offsets = spiral(radius);
+        }
+    }
+
+    fn request(&mut self, p: ChunkPos) {
+        let ticket = self.next_ticket;
+        self.next_ticket += 1;
+        self.pending.insert(p, ticket);
+        let (tx, generator, table, storage) = (
+            self.tx.clone(),
+            self.generator.clone(),
+            self.table.clone(),
+            self.storage.clone(),
+        );
+        self.pool.spawn(move || {
+            let r = World::prepare_chunk_data(storage.as_ref().as_ref(), &generator, &table, p);
+            let _ = tx.send((p, ticket, r));
+        });
+    }
+
+    fn accept(&mut self, (p, ticket, r): JobResult, world: &World) -> Result<()> {
+        if self.pending.get(&p) != Some(&ticket) {
+            return Ok(()); // cancelled by an unload or reset
+        }
+        self.pending.remove(&p);
+        let data = r.with_context(|| format!("preparing chunk {}, {}", p.x, p.z))?;
+        if !chunk_loaded(world, p) {
+            self.ready.push((p, data));
+        }
+        Ok(())
+    }
+
+    fn missing<'a>(
+        &'a self,
+        world: &'a World,
+        center: ChunkPos,
+    ) -> impl Iterator<Item = ChunkPos> + 'a {
+        let loaded: std::collections::HashSet<ChunkPos> = world.loaded_chunks().collect();
+        self.offsets
+            .iter()
+            .map(move |&(dx, dz)| ChunkPos {
+                x: center.x + dx,
+                z: center.z + dz,
+            })
+            .filter(move |p| !loaded.contains(p))
+    }
+
+    fn insert_ready(&mut self, sim: &mut Sim, center: ChunkPos, budget: usize) -> usize {
+        if self.ready.is_empty() {
+            return 0;
+        }
+        let r = self.radius as i32 + UNLOAD_MARGIN as i32;
+        self.ready
+            .retain(|(p, _)| (p.x - center.x).abs().max((p.z - center.z).abs()) <= r);
+        // Nearest last so `pop` yields nearest first.
+        self.ready.sort_by_key(|(p, _)| {
+            std::cmp::Reverse((p.x - center.x).pow(2) + (p.z - center.z).pow(2))
+        });
+        let mut n = 0;
+        while n < budget {
+            let Some((_, data)) = self.ready.pop() else {
+                break;
+            };
+            // Storage-less worlds never save, so their chunks must not be dirty.
+            sim.world.insert_chunk(data, self.storage.is_some());
+            n += 1;
+        }
+        self.total_inserted += n;
+        n
+    }
+
+    fn unload(&mut self, sim: &mut Sim, center: ChunkPos) -> Result<usize> {
+        if self.last_center == Some(center) {
+            return Ok(0);
+        }
+        self.last_center = Some(center);
+        let sections = sim
+            .unload_chunks_outside_radius((self.radius + UNLOAD_MARGIN) as i32)
+            .context("unloading distant chunks")?;
+        let r = (self.radius + UNLOAD_MARGIN) as i32;
+        self.pending
+            .retain(|p, _| (p.x - center.x).abs().max((p.z - center.z).abs()) <= r);
+        Ok(sections.len() / 16)
+    }
+
+    /// Per-frame update: evict, collect finished chunks, insert up to `budget`, and
+    /// queue the nearest missing chunks.
+    pub fn update(&mut self, sim: &mut Sim, radius: u32, budget: usize) -> Result<StreamStats> {
+        self.set_radius(radius);
+        let center = player_chunk(sim);
+        let unloaded_chunks = self.unload(sim, center)?;
+        while let Ok(r) = self.rx.try_recv() {
+            self.accept(r, &sim.world)?;
+        }
+        let inserted = self.insert_ready(sim, center, budget);
+        let ready: std::collections::HashSet<ChunkPos> =
+            self.ready.iter().map(|(p, _)| *p).collect();
+        let free = self.max_in_flight.saturating_sub(self.pending.len());
+        let wanted: Vec<ChunkPos> = self
+            .missing(&sim.world, center)
+            .filter(|p| !self.pending.contains_key(p) && !ready.contains(p))
+            .take(free)
+            .collect();
+        for p in wanted {
+            self.request(p);
+        }
+        Ok(StreamStats {
+            inserted,
+            in_flight: self.pending.len(),
+            ready: self.ready.len(),
+            unloaded_chunks,
+            missing: self.missing(&sim.world, center).count(),
+        })
+    }
+
+    /// Blocking: load every chunk within `radius` of the player (headless runs).
+    pub fn flush(&mut self, sim: &mut Sim, radius: u32) -> Result<usize> {
+        self.set_radius(radius);
+        let center = player_chunk(sim);
+        self.unload(sim, center)?;
+        let wanted: Vec<ChunkPos> = self
+            .missing(&sim.world, center)
+            .filter(|p| !self.pending.contains_key(p))
+            .collect();
+        for p in wanted {
+            self.request(p);
+        }
+        while !self.pending.is_empty() {
+            let r = self.rx.recv().context("chunk worker channel closed")?;
+            self.accept(r, &sim.world)?;
+        }
+        Ok(self.insert_ready(sim, center, usize::MAX))
+    }
+}
+
+fn chunk_loaded(world: &World, p: ChunkPos) -> bool {
+    world.contains(bta_world::BlockPos {
+        x: p.x * 16,
+        y: 0,
+        z: p.z * 16,
+    })
+}
+
+pub fn player_chunk(sim: &Sim) -> ChunkPos {
+    let p = sim.player.position;
+    ChunkPos {
+        x: (p.x.floor() as i32) >> 4,
+        z: (p.z.floor() as i32) >> 4,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bta_world::WorldType;
+
+    #[test]
+    fn spiral_is_nearest_first_and_complete() {
+        let s = spiral(3);
+        assert_eq!(s.len(), 49);
+        assert_eq!(s[0], (0, 0));
+        assert!(s[1..5].iter().all(|&(x, z)| x.abs() + z.abs() == 1));
+        let d: Vec<i32> = s.iter().map(|&(x, z)| x * x + z * z).collect();
+        assert!(d.windows(2).all(|w| w[0] <= w[1]));
+    }
+
+    #[test]
+    fn streams_and_unloads_matching_sync_generation() {
+        let dir = crate::scenario::TempDir::new("stream-test").unwrap();
+        let save = dir.path().join("world");
+        let world = World::create_new(&save, "s", 7, WorldType::Flat).unwrap();
+        let mut sim = Sim::new(world).unwrap();
+        let mut s = ChunkStreamer::new(&sim.world, Some(&save), 2).unwrap();
+        s.flush(&mut sim, 3).unwrap();
+        assert!(sim.world.loaded_chunks().count() >= 49);
+        // Live updates converge without exceeding the per-frame budget.
+        sim.player.position.x += 16.0 * 8.0;
+        let start = std::time::Instant::now();
+        loop {
+            let st = s.update(&mut sim, 3, 4).unwrap();
+            assert!(st.inserted <= 4);
+            if st.missing == 0 {
+                break;
+            }
+            assert!(
+                start.elapsed().as_secs() < 60,
+                "streaming did not converge: {st:?}"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        // Chunks far behind the player were evicted (radius 3 + margin 2).
+        let c = player_chunk(&sim);
+        assert!(
+            sim.world
+                .loaded_chunks()
+                .all(|p| (p.x - c.x).abs().max((p.z - c.z).abs()) <= 5)
+        );
+        // Same terrain as direct generation.
+        let p = ChunkPos { x: c.x + 2, z: c.z };
+        let mut direct = Sim::new(World::new(7, WorldType::Flat)).unwrap().world;
+        direct.ensure_chunk(p).unwrap();
+        for y in 0..8 {
+            let b = bta_world::BlockPos {
+                x: p.x * 16 + 3,
+                y,
+                z: p.z * 16 + 5,
+            };
+            assert_eq!(sim.world.block(b), direct.block(b));
+        }
+    }
+}
