@@ -69,18 +69,10 @@ pub fn mix_fog(base: [f32; 3], sky: [f32; 3], render_distance_chunks: u32) -> [f
     std::array::from_fn(|i| base[i] + (sky[i] - base[i]) * weight)
 }
 /// FogManager approaches the local light level by one tenth per simulation tick.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 pub(crate) struct FogBrightness {
     light: f32,
     distance: f32,
-}
-impl Default for FogBrightness {
-    fn default() -> Self {
-        Self {
-            light: 1.,
-            distance: 0.,
-        }
-    }
 }
 impl FogBrightness {
     pub fn tick(&mut self, light: f32, weather_distance: f32) {

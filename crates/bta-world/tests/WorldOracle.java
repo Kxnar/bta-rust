@@ -31,8 +31,9 @@ class WorldOracle {
         public double getX(float dt) {
             return 0.5;
         }
+        double y = 220.5;
         public double getY(float dt) {
-            return 220.5;
+            return y;
         }
         public double getZ(float dt) {
             return 0.5;
@@ -114,6 +115,13 @@ class WorldOracle {
         if (args[0].equals("atmosphere")) {
             net.minecraft.client.render.colorizer.Colorizers.registerColorizers();
             var camera = new Camera();
+            var mc = net.minecraft.client.Minecraft.getMinecraft();
+            if (mc == null)
+                mc = new net.minecraft.client.Minecraft(new java.io.File("."), null);
+            mc.currentWorld = world;
+            mc.activeCamera = camera;
+            var manager = new net.minecraft.client.render.FogManager(mc);
+            net.minecraft.client.option.GameSettings.RENDER_DISTANCE.value = Integer.parseInt(args[3]);
             var chunk = type.createChunkGenerator(world).generate(0, 0);
             loaded.put(new Pos(0, 0), chunk);
             var fx = WorldTypeFXDispatcher.getInstance().getDispatch(type);
@@ -123,12 +131,15 @@ class WorldOracle {
                 for (var weather : new net.minecraft.core.world.weather.Weather[] {
                          Weathers.OVERWORLD_CLEAR, Weathers.OVERWORLD_STORM, Weathers.OVERWORLD_FOG}) {
                     world.getWeatherManager().overrideWeather(weather, 1000, 0.8f);
+                    world.updateSkyBrightness();
+                    camera.y = time == 16000 ? 3.5 : 220.5;
+                    manager.updateBrightness();
                     var sky = world.getSkyColor(camera, 0f);
                     var fog = world.getFogColor(camera, 0f);
-                    output.printf("%d %b %b %.9f %.9f %.9f %.9f %.9f %.9f %.9f %.9f %d%n",
+                    output.printf("%d %b %b %.9f %.9f %.9f %.9f %.9f %.9f %.9f %.9f %d %.9f%n",
                         world.dimension.id, fx.hasSky(), fx.hasClouds(), world.getCelestialAngle(0f),
                         world.getStarBrightness(0f), sky.x(), sky.y(), sky.z(), fog.x(), fog.y(), fog.z(),
-                        type.getSkyDarken(world, time, 0f));
+                        type.getSkyDarken(world, time, 0f), manager.fogBrightness);
                 }
             }
             return;

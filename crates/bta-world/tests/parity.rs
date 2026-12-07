@@ -418,14 +418,30 @@ fn live_atmosphere_colors() {
         WorldType::Nether,
         WorldType::Empty,
     ];
-    let cases = kinds.map(|k| vec!["atmosphere".into(), oracle_key(k), "12345".into()]);
+    let samples: Vec<_> = kinds
+        .into_iter()
+        .flat_map(|kind| [4, 12, 32].map(|distance| (kind, distance)))
+        .collect();
+    let cases: Vec<_> = samples
+        .iter()
+        .map(|&(k, d)| {
+            vec![
+                "atmosphere".into(),
+                oracle_key(k),
+                "12345".into(),
+                d.to_string(),
+            ]
+        })
+        .collect();
     let data = String::from_utf8(live_oracle(&cases)).unwrap();
     let mut rows = data.lines();
-    for kind in kinds {
+    for (kind, distance) in samples {
         let mut sim = Sim::new(World::new(12345, kind)).unwrap();
-        sim.player.position = glam::DVec3::new(0.5, 219., 0.5);
+        sim.world.ensure_chunk(Default::default()).unwrap();
         for time in [6000, 16000, 23500] {
             sim.seasons.time = time;
+            sim.player.position =
+                glam::DVec3::new(0.5, if time == 16000 { 3.5 } else { 220.5 } - 1.62, 0.5);
             for weather in [Weather::Clear, Weather::Storm, Weather::Fog] {
                 sim.weather_manager.override_weather(weather, 1000, 0.8);
                 let fields: Vec<_> = rows.next().unwrap().split_whitespace().collect();
@@ -442,9 +458,11 @@ fn live_atmosphere_colors() {
                     "{kind:?} {time} {weather:?}"
                 );
                 let sky = [f[2], f[3], f[4]];
-                let fog =
-                    weather.modify_fog_color(atmosphere::mix_fog([f[5], f[6], f[7]], sky, 12), 0.8);
-                let state = sim.atmosphere(12);
+                let fog = weather
+                    .modify_fog_color(atmosphere::mix_fog([f[5], f[6], f[7]], sky, distance), 0.8);
+                let fog = fog.map(|v| v * f[9]);
+                sim.update_camera_fog();
+                let state = sim.atmosphere(distance);
                 for (actual, expected) in [state.celestial_angle, state.star_brightness]
                     .into_iter()
                     .chain(state.sky_color)

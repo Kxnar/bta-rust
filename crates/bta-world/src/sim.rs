@@ -247,6 +247,22 @@ impl Sim {
             f32::from(weather.current.light_subtracted()) * weather.intensity * weather.power;
         (night * (11. - reduction) + reduction) as u8
     }
+    /// Advance the fog adaptation when the camera time or position changes.
+    pub fn update_camera_fog(&mut self) {
+        let eye = self.player.eye().floor().as_ivec3();
+        let light = self.world.packed_light(BlockPos {
+            x: eye.x,
+            y: eye.y,
+            z: eye.z,
+        });
+        let kind = self.world.generator.world_type;
+        let sky = if kind.has_sky() { light >> 4 } else { 0 };
+        let raw = sky.saturating_sub(self.sky_darkness(0.)).max(light & 15);
+        self.fog_brightness.tick(
+            lighting::ramp_with_min(raw, if kind.is_nether() { 0.15 } else { 0.05 }),
+            self.weather().fog_distance(),
+        );
+    }
     pub fn atmosphere(&self, render_distance_chunks: u32) -> AtmosphereState {
         let eye = self.player.eye().floor().as_ivec3();
         let kind = self.world.generator.world_type;
@@ -1081,17 +1097,7 @@ impl Sim {
             self.player.bounds(),
         );
         self.weather_manager.update_day(self.seasons.time);
-        let eye = self.player.eye().floor().as_ivec3();
-        let light = self.world.packed_light(BlockPos {
-            x: eye.x,
-            y: eye.y,
-            z: eye.z,
-        });
-        let raw = (light >> 4)
-            .saturating_sub(self.sky_darkness(0.))
-            .max(light & 15);
-        self.fog_brightness
-            .tick(lighting::ramp(raw), self.weather().fog_distance());
+        self.update_camera_fog();
         let feet = self.player.position.floor().as_ivec3();
         let feet = BlockPos {
             x: feet.x,

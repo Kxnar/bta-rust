@@ -26,8 +26,11 @@ thread_local! {
 pub type Lightmap = [[u8; 4]; 256];
 pub struct LightmapHelper;
 pub(crate) fn ramp(level: u8) -> f32 {
+    ramp_with_min(level, 0.05)
+}
+pub(crate) fn ramp_with_min(level: u8, min: f32) -> f32 {
     let darkness = 1. - f32::from(level) / 15.;
-    (1. - darkness) / (darkness * 3. + 1.) * 0.95 + 0.05
+    (1. - darkness) / (darkness * 3. + 1.) * (1. - min) + min
 }
 fn gamma(value: f32, g: f32) -> f32 {
     let d = 1. - value;
