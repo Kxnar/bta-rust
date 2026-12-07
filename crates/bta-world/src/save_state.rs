@@ -82,7 +82,7 @@ pub(crate) fn write_stack(s: ItemStack, original: Option<&Tag>) -> Compound {
     for (key, v) in [
         ("id", Tag::Short(s.id as i16)),
         ("Damage", Tag::Short(s.meta)),
-        ("Count", Tag::Byte(s.count as i8)),
+        ("Count", Tag::Byte(s.count.clamp(1, 127) as i8)),
         ("Expanded", Tag::Byte(1)),
         ("Version", Tag::Int(19135)),
     ] {

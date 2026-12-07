@@ -9,14 +9,19 @@ use bta_core::{
 };
 use parking_lot::{Mutex, RwLock};
 use std::{
-    collections::BTreeMap,
+    borrow::Borrow,
+    collections::{BTreeMap, HashMap},
     sync::{Arc, LazyLock, Weak},
 };
 use std::{
     fs, io,
     path::{Path, PathBuf},
 };
-type SaveGate = RwLock<()>;
+#[derive(Default)]
+struct SaveGate {
+    io: RwLock<()>,
+    regions: Mutex<HashMap<(i32, i32, i32), RegionFile>>,
+}
 /// Independent storage handles to the same save must also serialize region allocation.
 fn save_gate(path: &Path) -> io::Result<Arc<SaveGate>> {
     static GATES: LazyLock<Mutex<BTreeMap<PathBuf, Weak<SaveGate>>>> =
@@ -27,7 +32,7 @@ fn save_gate(path: &Path) -> io::Result<Arc<SaveGate>> {
         return Ok(gate);
     }
     gates.retain(|_, g| g.strong_count() > 0);
-    let gate = Arc::new(SaveGate::new(()));
+    let gate = Arc::new(SaveGate::default());
     gates.insert(key, Arc::downgrade(&gate));
     Ok(gate)
 }
@@ -117,7 +122,7 @@ impl WorldStorage {
         Ok(self.level.player.clone().map(NbtTag::Compound))
     }
     pub(crate) fn save_player(&mut self, tag: NbtTag) -> io::Result<()> {
-        let _guard = self.io_gate.write();
+        let _guard = self.io_gate.io.write();
         if let Some(name) = self.player_name()? {
             let dir = self.root.join("players");
             fs::create_dir_all(&dir)?;
@@ -130,15 +135,14 @@ impl WorldStorage {
     fn dim_dir(&self) -> PathBuf {
         self.root.join("dimensions").join(self.dim.to_string())
     }
-    fn region(&self, p: ChunkPos) -> PathBuf {
-        self.dim_dir()
-            .join("region")
-            .join(format!("r.{}.{}.mcr", p.x >> 5, p.z >> 5))
+    fn region(&self, (x, z): (i32, i32)) -> PathBuf {
+        self.dim_dir().join("region").join(format!("r.{x}.{z}.mcr"))
     }
     pub fn load_chunk(&self, p: ChunkPos) -> io::Result<Option<ChunkData>> {
-        let _guard = self.io_gate.read();
+        let _guard = self.io_gate.io.read();
         let read = || -> io::Result<ChunkData> {
-            let (_, t) = RegionFile::open_readonly(self.region(p))?.read_chunk_nbt(p.x, p.z)?;
+            let (_, t) = RegionFile::open_readonly(self.region((p.x >> 5, p.z >> 5)))?
+                .read_chunk_nbt(p.x, p.z)?;
             let c = ChunkData::from_nbt(&t)?;
             tracing::trace!(x = p.x, z = p.z, "read region chunk");
             if (c.x_pos, c.z_pos) != (p.x, p.z) {
@@ -156,17 +160,39 @@ impl WorldStorage {
         }
     }
     pub fn save_chunk(&self, c: &ChunkData) -> io::Result<()> {
-        let p = ChunkPos {
-            x: c.x_pos,
-            z: c.z_pos,
+        self.save_region_chunks((c.x_pos >> 5, c.z_pos >> 5), [c])
+    }
+    pub(crate) fn save_region_chunks(
+        &self,
+        (x, z): (i32, i32),
+        chunks: impl IntoIterator<Item = impl Borrow<ChunkData>>,
+    ) -> io::Result<()> {
+        let _guard = self.io_gate.io.write();
+        let mut cache = self.io_gate.regions.lock();
+        let key = (self.dim, x, z);
+        // Bound the number of open files as the player visits new regions.
+        if cache.len() >= 64 && !cache.contains_key(&key) {
+            cache.clear();
+        }
+        let region = match cache.entry(key) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let path = self.region((x, z));
+                fs::create_dir_all(path.parent().unwrap())?;
+                entry.insert(RegionFile::open_or_create(path)?)
+            }
         };
-        let path = self.region(p);
-        fs::create_dir_all(path.parent().unwrap())?;
-        let _guard = self.io_gate.write();
-        RegionFile::open_or_create(path)?.write_chunk_nbt(p.x, p.z, "", &c.to_nbt())
+        let result = region.write_chunks_batch(chunks.into_iter().map(|c| {
+            let c = c.borrow();
+            (c.x_pos, c.z_pos, "", c.to_nbt())
+        }));
+        if result.is_err() {
+            cache.remove(&key);
+        }
+        result
     }
     pub fn save_metadata(&self) -> io::Result<()> {
-        let _guard = self.io_gate.write();
+        let _guard = self.io_gate.io.write();
         write_metadata(&self.dim_dir(), "dimension.dat", &self.dimension.to_nbt())?;
         write_metadata(&self.root, "level.dat", &self.level.to_nbt())
     }
@@ -176,7 +202,15 @@ fn write_metadata(dir: &Path, name: &str, tag: &NbtTag) -> io::Result<()> {
     let staging = dir.join(format!("{name}_new"));
     write_gzip_file(&staging, "", tag)?;
     if path.exists() && bta_core::nbt::read_gzip_file(&path).is_ok() {
-        fs::copy(&path, dir.join(format!("{name}_old")))?;
+        let backup = dir.join(format!("{name}_old_new"));
+        let mut copy = fs::File::create(&backup)?;
+        io::copy(&mut fs::File::open(&path)?, &mut copy)?;
+        copy.sync_all()?;
+        drop(copy);
+        fs::rename(backup, dir.join(format!("{name}_old")))?;
     }
-    fs::rename(staging, path)
+    fs::rename(staging, path)?;
+    #[cfg(unix)]
+    fs::File::open(dir)?.sync_all()?;
+    Ok(())
 }

@@ -16,6 +16,11 @@ pub struct SectionNeighborhood {
     pub revision: u64,
     /// Index is (dx+1) + 3*(dz+1) + 9*(dy+1), center at 13.
     pub sections: [Option<Arc<ChunkSection>>; 27],
+    pub loaded: [bool; 27],
+    /// Horizontal maps use index (dx+1) + 3*(dz+1).
+    pub height_maps: [Option<Arc<[i16; 256]>>; 9],
+    pub temperature_maps: [Option<Arc<[f64; 256]>>; 9],
+    pub humidity_maps: [Option<Arc<[f64; 256]>>; 9],
     pub temperature_map: Arc<[f64; 256]>,
     pub humidity_map: Arc<[f64; 256]>,
     pub biome_registry: Arc<BTreeMap<String, i32>>,
@@ -27,6 +32,48 @@ impl SectionNeighborhood {
         }
         self.sections[((dx + 1) + 3 * (dz + 1) + 9 * (dy + 1)) as usize].as_ref()
     }
+    pub fn packed_light(&self, lx: i32, ly: i32, lz: i32) -> u8 {
+        let Some(i) = Self::horizontal_index(lx, lz) else {
+            return 0;
+        };
+        if !(-16..32).contains(&ly) {
+            return 0;
+        }
+        let y = self.pos.y * 16 + ly;
+        if y >= 256 {
+            return 0xf0;
+        }
+        let slot = i + 9 * ((ly >> 4) + 1) as usize;
+        let (x, z) = ((lx & 15) as usize, (lz & 15) as usize);
+        match &self.sections[slot] {
+            Some(s) => s.get_packed_light(x, (ly & 15) as usize, z),
+            None if y >= 0
+                && self.loaded[slot]
+                && self.height_maps[i]
+                    .as_ref()
+                    .is_some_and(|h| y >= i32::from(h[x + 16 * z])) =>
+            {
+                0xf0
+            }
+            None => 0,
+        }
+    }
+    pub fn temperature_at(&self, lx: i32, lz: i32) -> f64 {
+        Self::climate_at(&self.temperature_maps, &self.temperature_map, lx, lz)
+    }
+    pub fn humidity_at(&self, lx: i32, lz: i32) -> f64 {
+        Self::climate_at(&self.humidity_maps, &self.humidity_map, lx, lz)
+    }
+    fn horizontal_index(x: i32, z: i32) -> Option<usize> {
+        ((-16..32).contains(&x) && (-16..32).contains(&z))
+            .then(|| ((x >> 4) + 1 + 3 * ((z >> 4) + 1)) as usize)
+    }
+    fn climate_at(maps: &[Option<Arc<[f64; 256]>>; 9], center: &[f64; 256], x: i32, z: i32) -> f64 {
+        if let Some(map) = Self::horizontal_index(x, z).and_then(|i| maps[i].as_ref()) {
+            return map[((z & 15) + 16 * (x & 15)) as usize];
+        }
+        center[(z.clamp(0, 15) + 16 * x.clamp(0, 15)) as usize]
+    }
 }
 use bta_core::nbt::NbtTag as Tag;
 struct Loaded {
@@ -36,19 +83,46 @@ struct Loaded {
     sections: [Option<Arc<ChunkSection>>; 16],
     revision: [u64; 16],
     direct: Vec<[u8; 256]>,
+    height: Arc<[i16; 256]>,
     temperature: Arc<[f64; 256]>,
     humidity: Arc<[f64; 256]>,
     biomes: Arc<BTreeMap<String, i32>>,
     dirty: bool,
 }
 impl Loaded {
-    fn encode(&self) -> ChunkData {
+    fn rebuild_direct(&mut self, blocks: &BlockTable) {
+        for z in 0..16 {
+            for x in 0..16 {
+                let (column, _) = lighting::direct_column(|y| self.block(x, y, z), blocks);
+                self.direct[x + 16 * z] = column;
+            }
+        }
+    }
+    fn packed_light(&self, x: usize, y: usize, z: usize) -> u8 {
+        self.sections[y >> 4].as_ref().map_or_else(
+            || self.direct[x + 16 * z][y] << 4,
+            |s| s.get_packed_light(x, y & 15, z),
+        )
+    }
+    fn block(&self, x: usize, y: usize, z: usize) -> u16 {
+        self.sections[y >> 4]
+            .as_ref()
+            .map_or(0, |s| s.get_block(x, y & 15, z) & 0x3fff)
+    }
+    fn store_entities(&mut self, next: Vec<Tag>) {
+        if next != self.resident_entities {
+            self.resident_entities = next;
+            self.dirty = true;
+        }
+    }
+    fn encode(&self, residents: &[Tag]) -> ChunkData {
         ChunkData {
+            height_map: *self.height,
             entities: self
                 .meta
                 .entities
                 .iter()
-                .chain(&self.resident_entities)
+                .chain(residents)
                 .cloned()
                 .collect(),
             sections: self
@@ -62,6 +136,7 @@ impl Loaded {
 use crate::containers::{self, Container};
 pub struct World {
     changed: BTreeSet<BlockPos>,
+    furnaces: BTreeSet<BlockPos>,
     chunks: BTreeMap<ChunkPos, Loaded>,
     dirty: BTreeSet<SectionPos>,
     clock: u64,
@@ -81,14 +156,45 @@ fn chunk(p: SectionPos) -> ChunkPos {
 }
 impl World {
     pub fn new(seed: i64, world_type: WorldType) -> Self {
+        let blocks = BlockTable::default();
         Self {
+            furnaces: Default::default(),
             changed: Default::default(),
             chunks: Default::default(),
             dirty: Default::default(),
             clock: 0,
-            blocks: Default::default(),
-            generator: WorldGenerator::new(seed, world_type),
+            generator: WorldGenerator::with_table(seed, world_type, blocks.clone()),
+            blocks,
             storage: None,
+        }
+    }
+    pub(crate) fn set_block_table(&mut self, blocks: BlockTable) {
+        let relight = !self.blocks.lighting_matches(&blocks);
+        self.generator.set_table(blocks.clone());
+        self.blocks = blocks;
+        if !relight {
+            return;
+        }
+        let changed: Vec<_> = self.chunks.keys().copied().collect();
+        for c in self.chunks.values_mut() {
+            let mut data = ChunkData {
+                sections: std::mem::take(&mut c.sections)
+                    .map(|s| s.map(|s| Box::new(Arc::unwrap_or_clone(s)))),
+                ..Default::default()
+            };
+            lighting::recalc_chunk_lighting(&mut data, &self.blocks);
+            c.sections = data.sections.map(|s| s.map(Arc::from));
+            c.height = Arc::new(data.height_map);
+            c.meta.average_block_height = data.average_block_height;
+            c.rebuild_direct(&self.blocks);
+            c.dirty = true;
+        }
+        for p in changed {
+            for y in 0..16 {
+                self.invalidate(SectionPos { x: p.x, y, z: p.z });
+            }
+            let seeds = self.seam_seeds(p);
+            lighting::relax(self, seeds);
         }
     }
     pub fn open_save_dir(path: impl AsRef<Path>) -> io::Result<Self> {
@@ -128,25 +234,7 @@ impl World {
         if missing.is_empty() {
             return Ok(());
         }
-        let load = |p: ChunkPos| -> io::Result<_> {
-            if [p.x, p.z]
-                .into_iter()
-                .any(|v| !(i32::MIN >> 4..=i32::MAX >> 4).contains(&v))
-            {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "chunk exceeds block coordinate range",
-                ));
-            }
-            if let Some(storage) = &self.storage
-                && let Some(c) = storage.load_chunk(p)?
-            {
-                return Ok((c, false));
-            }
-            let mut c = self.generator.generate(p.x, p.z);
-            self.generator.decorate(&mut c);
-            Ok((c, true))
-        };
+        let load = |p| Self::prepare(self.storage.as_ref(), &self.generator, &self.blocks, p);
         let mut chunks: Vec<_> = if missing.len() == 1 {
             vec![load(*missing.first().unwrap())?]
         } else {
@@ -161,6 +249,39 @@ impl World {
         }
         Ok(())
     }
+    /// Load or generate and populate a chunk. This can run on a worker thread.
+    /// Insert the result with `dirty = true` to persist it on the next save.
+    pub fn prepare_chunk_data(
+        storage: Option<&WorldStorage>,
+        generator: &WorldGenerator,
+        block_table: &BlockTable,
+        pos: ChunkPos,
+    ) -> io::Result<ChunkData> {
+        Self::prepare(storage, generator, block_table, pos).map(|(data, _)| data)
+    }
+    fn prepare(
+        storage: Option<&WorldStorage>,
+        generator: &WorldGenerator,
+        block_table: &BlockTable,
+        pos: ChunkPos,
+    ) -> io::Result<(ChunkData, bool)> {
+        if pos.x.checked_mul(16).is_none() || pos.z.checked_mul(16).is_none() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "chunk exceeds block coordinate range",
+            ));
+        }
+        if let Some(storage) = storage
+            && let Some(mut c) = storage.load_chunk(pos)?
+        {
+            let dirty = !c.terrain_populated;
+            generator.decorate_with_table(&mut c, block_table);
+            return Ok((c, dirty));
+        }
+        let mut c = generator.generate_with_table(pos.x, pos.z, block_table);
+        generator.decorate_with_table(&mut c, block_table);
+        Ok((c, true))
+    }
     pub(crate) fn load_entities(&mut self, entities: &mut crate::entities::Entities) {
         for c in self.chunks.values_mut().filter(|c| !c.entities_loaded) {
             let mut resident = Vec::new();
@@ -172,21 +293,92 @@ impl World {
                     true
                 }
             });
-            c.resident_entities = resident;
+            c.resident_entities.extend(resident);
             c.entities_loaded = true;
         }
     }
     pub(crate) fn store_entities(&mut self, mut records: BTreeMap<ChunkPos, Vec<Tag>>) {
-        for (p, c) in &mut self.chunks {
-            let next = records.remove(p).unwrap_or_default();
-            if next != c.resident_entities {
-                c.resident_entities = next;
-                c.dirty = true;
-            }
+        for (&p, c) in &mut self.chunks {
+            c.store_entities(records.remove(&p).unwrap_or_default());
         }
     }
+    /// Save and remove every chunk rejected by `keep`. Returns all section
+    /// coordinates of evicted chunks so consumers can release their meshes.
+    pub fn unload_chunks<F: FnMut(ChunkPos) -> bool>(
+        &mut self,
+        keep: F,
+    ) -> io::Result<Vec<SectionPos>> {
+        self.unload(keep, None)
+    }
+    pub(crate) fn unload(
+        &mut self,
+        mut keep: impl FnMut(ChunkPos) -> bool,
+        mut entities: Option<BTreeMap<ChunkPos, Vec<Tag>>>,
+    ) -> io::Result<Vec<SectionPos>> {
+        let removed: BTreeSet<_> = self.loaded_chunks().filter(|&p| !keep(p)).collect();
+        if removed.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Persist changes to resident entities in kept chunks as well, since an
+        // active entity may have moved from a kept chunk into an evicted one.
+        let chunks = self
+            .chunks
+            .iter()
+            .filter(|(p, _)| entities.is_some() || removed.contains(p));
+        if let Err(e) = self.save_chunk_set(chunks.map(|(_, c)| c), entities.as_ref(), |p| {
+            removed.contains(&p)
+        }) {
+            // A preceding region may have committed before another failed.
+            if self.storage.is_some() {
+                for (p, c) in &mut self.chunks {
+                    if entities.is_some() || removed.contains(p) {
+                        c.dirty = true;
+                    }
+                }
+            }
+            return Err(e);
+        }
+        let mut bordering = BTreeSet::new();
+        let mut unloaded = Vec::with_capacity(removed.len() * 16);
+        for p in &removed {
+            self.chunks.remove(p);
+            for y in 0..16 {
+                let section = SectionPos { x: p.x, y, z: p.z };
+                self.dirty.remove(&section);
+                unloaded.push(section);
+            }
+            for dz in -1..=1 {
+                for dx in -1..=1 {
+                    let neighbor = ChunkPos {
+                        x: p.x + dx,
+                        z: p.z + dz,
+                    };
+                    if !removed.contains(&neighbor) && self.chunks.contains_key(&neighbor) {
+                        bordering.insert(neighbor);
+                    }
+                }
+            }
+        }
+        if let Some(records) = &mut entities {
+            for (p, c) in &mut self.chunks {
+                if c.resident_entities != records.get(p).map(Vec::as_slice).unwrap_or_default() {
+                    c.resident_entities = records.remove(p).unwrap_or_default();
+                    // This chunk's terrain was included with the changed records.
+                    c.dirty = false;
+                }
+            }
+        }
+        self.furnaces.retain(|p| !removed.contains(&p.chunk()));
+        self.changed.retain(|p| !removed.contains(&p.chunk()));
+        for p in bordering {
+            for y in 0..16 {
+                self.invalidate(SectionPos { x: p.x, y, z: p.z });
+            }
+        }
+        Ok(unloaded)
+    }
     pub fn chunk_data(&self, p: ChunkPos) -> Option<ChunkData> {
-        self.chunks.get(&p).map(Loaded::encode)
+        self.chunks.get(&p).map(|c| c.encode(&c.resident_entities))
     }
     pub fn loaded_chunks(&self) -> impl Iterator<Item = ChunkPos> + '_ {
         self.chunks.keys().copied()
@@ -199,31 +391,28 @@ impl World {
             x: c.x_pos,
             z: c.z_pos,
         };
-        let mut direct = Vec::with_capacity(256);
-        for z in 0..16 {
-            for x in 0..16 {
-                direct.push(
-                    lighting::direct_column(|y| c.get_block(x, y, z) & 0x3fff, &self.blocks).0,
-                );
-            }
+        if self.chunks.contains_key(&p)
+            || p.x.checked_mul(16).is_none()
+            || p.z.checked_mul(16).is_none()
+        {
+            return;
         }
         let sections = std::mem::take(&mut c.sections).map(|s| s.map(Arc::from));
-        let biomes = Arc::new(c.biome_registry.clone());
-        self.chunks.insert(
-            p,
-            Loaded {
-                resident_entities: vec![],
-                entities_loaded: false,
-                temperature: Arc::new(c.temperature_map),
-                humidity: Arc::new(c.humidity_map),
-                meta: c,
-                sections,
-                dirty,
-                direct,
-                biomes,
-                revision: [0; 16],
-            },
-        );
+        let mut loaded = Loaded {
+            resident_entities: vec![],
+            entities_loaded: false,
+            height: Arc::new(c.height_map),
+            temperature: Arc::new(c.temperature_map),
+            humidity: Arc::new(c.humidity_map),
+            biomes: Arc::new(c.biome_registry.clone()),
+            meta: c,
+            sections,
+            dirty,
+            direct: vec![[0; 256]; 256],
+            revision: [0; 16],
+        };
+        loaded.rebuild_direct(&self.blocks);
+        self.chunks.insert(p, loaded);
         for dz in -1..=1 {
             for dx in -1..=1 {
                 for y in 0..16 {
@@ -235,41 +424,69 @@ impl World {
                 }
             }
         }
-        // Reconcile both sides of a newly loaded seam, including persisted light.
+        let local = &self.chunks[&p];
+        self.furnaces.extend(
+            local
+                .meta
+                .tile_entities
+                .iter()
+                .filter(|t| matches!(t.get_string("id"), Some("minecraft:furnace" | "Furnace")))
+                .filter_map(containers::position)
+                .filter(|b| {
+                    b.chunk() == p
+                        && (0..256).contains(&b.y)
+                        && matches!(
+                            local.block((b.x & 15) as usize, b.y as usize, (b.z & 15) as usize),
+                            crate::ids::FURNACE_STONE_IDLE | crate::ids::FURNACE_STONE_ACTIVE
+                        )
+                }),
+        );
+        let seeds = self.seam_seeds(p);
+        lighting::relax(self, seeds);
+    }
+    fn seam_seeds(&self, p: ChunkPos) -> Vec<BlockPos> {
+        let local = &self.chunks[&p];
         let mut seeds = Vec::new();
         for (dx, dz) in [(-1, 0), (1, 0), (0, -1), (0, 1)] {
-            if !self.chunks.contains_key(&ChunkPos {
+            let q = ChunkPos {
                 x: p.x + dx,
                 z: p.z + dz,
-            }) {
+            };
+            let Some(other) = self.chunks.get(&q) else {
                 continue;
-            }
-            for y in 0..256 {
-                for i in 0..16 {
-                    let x = p.x * 16
-                        + match dx {
-                            -1 => 0,
-                            1 => 15,
-                            _ => i,
-                        };
-                    let z = p.z * 16
-                        + match dz {
-                            -1 => 0,
-                            1 => 15,
-                            _ => i,
-                        };
-                    seeds.extend([
-                        BlockPos { x, y, z },
-                        BlockPos {
-                            x: x.wrapping_add(dx),
-                            y,
-                            z: z.wrapping_add(dz),
-                        },
-                    ]);
+            };
+            let edge = |delta, i| match delta {
+                -1 => 0,
+                1 => 15,
+                _ => i,
+            };
+            for i in 0..16 {
+                let (x, z) = (edge(dx, i), edge(dz, i));
+                let (nx, nz) = (edge(-dx, i), edge(-dz, i));
+                for y in 0..256 {
+                    let a = local.packed_light(x, y, z);
+                    let b = other.packed_light(nx, y, nz);
+                    if a == b {
+                        continue;
+                    }
+                    for (c, at, x, z, level, incoming) in
+                        [(local, p, x, z, a, b), (other, q, nx, nz, b, a)]
+                    {
+                        let cost = self.blocks.light_block(c.block(x, y, z)).max(1);
+                        if (incoming >> 4).saturating_sub(cost) > level >> 4
+                            || (incoming & 15).saturating_sub(cost) > level & 15
+                        {
+                            seeds.push(BlockPos {
+                                x: at.x * 16 + x as i32,
+                                y: y as i32,
+                                z: at.z * 16 + z as i32,
+                            });
+                        }
+                    }
                 }
             }
         }
-        lighting::relax(self, seeds);
+        seeds
     }
     fn section(&self, p: SectionPos) -> Option<&Arc<ChunkSection>> {
         self.chunks
@@ -291,25 +508,24 @@ impl World {
         if p.y >= 256 {
             return 0xf0;
         }
-        let (x, y, z) = coords(p);
-        self.section(p.section())
-            .map_or(0, |s| s.get_packed_light(x, y, z))
+        if p.y < 0 {
+            return 0;
+        }
+        self.chunks.get(&p.chunk()).map_or(0, |c| {
+            let (x, _, z) = coords(p);
+            c.packed_light(x, p.y as usize, z)
+        })
     }
     pub fn height(&self, x: i32, z: i32) -> Option<i32> {
         let p = BlockPos { x, y: 0, z };
-        Some(
-            self.chunks.get(&p.chunk())?.meta.height_map[((x & 15) + 16 * (z & 15)) as usize]
-                .into(),
-        )
+        Some(self.chunks.get(&p.chunk())?.height[((x & 15) + 16 * (z & 15)) as usize].into())
     }
     pub(crate) fn direct_sky(&self, p: BlockPos) -> u8 {
         self.chunks[&p.chunk()].direct[((p.x & 15) + 16 * (p.z & 15)) as usize][p.y as usize]
     }
-    pub(crate) fn refresh_column(&mut self, p: BlockPos) {
+    pub(crate) fn refresh_column(&mut self, p: BlockPos) -> Vec<BlockPos> {
         let (x, _, z) = coords(p);
-        let Some(c) = self.chunks.get_mut(&p.chunk()) else {
-            return;
-        };
+        let c = self.chunks.get_mut(&p.chunk()).unwrap();
         let (col, h) = lighting::direct_column(
             |y| {
                 c.sections[y / 16]
@@ -318,10 +534,25 @@ impl World {
             },
             &self.blocks,
         );
-        c.direct[x + 16 * z] = col;
-        c.meta.height_map[x + 16 * z] = h;
-        c.meta.average_block_height =
-            c.meta.height_map.iter().map(|&h| i32::from(h)).sum::<i32>() / 256;
+        let old = std::mem::replace(&mut c.direct[x + 16 * z], col);
+        let old_height = std::mem::replace(&mut Arc::make_mut(&mut c.height)[x + 16 * z], h);
+        c.meta.average_block_height = c.height.iter().map(|&h| i32::from(h)).sum::<i32>() / 256;
+        let mut seeds: Vec<_> = (0..256).map(|y| BlockPos { y, ..p }).collect();
+        // An absent section reflects the new direct sky immediately. Its
+        // neighbors still need to be queued even if relaxation leaves it alone.
+        let omitted = c.sections.each_ref().map(Option::is_none);
+        for y in 0..256 {
+            if omitted[y / 16] {
+                let pos = BlockPos { y: y as i32, ..p };
+                if old[y] != col[y] {
+                    seeds.extend(lighting::neighbors(pos));
+                }
+                if old[y] != col[y] || (pos.y >= i32::from(h)) != (pos.y >= i32::from(old_height)) {
+                    self.invalidate_block_neighbors(pos);
+                }
+            }
+        }
+        seeds
     }
     pub fn set_block(&mut self, p: BlockPos, id: u16, meta: u8) -> bool {
         if !self.contains(p) || id > 0x3fff {
@@ -338,6 +569,11 @@ impl World {
         if old != id {
             self.changed.insert(p);
             let new = Container::empty(id);
+            if matches!(new, Some(Container::Furnace(_))) {
+                self.furnaces.insert(p);
+            } else {
+                self.furnaces.remove(&p);
+            }
             let preserve = matches!(
                 old,
                 crate::ids::FURNACE_STONE_IDLE | crate::ids::FURNACE_STONE_ACTIVE
@@ -357,7 +593,7 @@ impl World {
         }
         true
     }
-    fn edit_section(&mut self, p: BlockPos) -> &mut ChunkSection {
+    fn invalidate_block_neighbors(&mut self, p: BlockPos) {
         let center = p.section();
         let edge = |v: i32| match v & 15 {
             0 => -1,
@@ -376,12 +612,25 @@ impl World {
                 }
             }
         }
+    }
+    fn edit_section(&mut self, p: BlockPos) -> &mut ChunkSection {
+        self.invalidate_block_neighbors(p);
+        let center = p.section();
         let c = self.chunks.get_mut(&p.chunk()).unwrap();
         c.dirty = true;
-        Arc::make_mut(
-            c.sections[center.y as usize]
-                .get_or_insert_with(|| Arc::new(ChunkSection::new(center.y as u8))),
-        )
+        let section = c.sections[center.y as usize].get_or_insert_with(|| {
+            let mut s = ChunkSection::new(center.y as u8);
+            for z in 0..16 {
+                for x in 0..16 {
+                    for y in 0..16 {
+                        let sky = c.direct[x + 16 * z][center.y as usize * 16 + y];
+                        s.set_sky_light(x, y, z, sky);
+                    }
+                }
+            }
+            Arc::new(s)
+        });
+        Arc::make_mut(section)
     }
     pub(crate) fn write_light(&mut self, p: BlockPos, sky: u8, block: u8) -> bool {
         if self.packed_light(p) == sky << 4 | block {
@@ -416,17 +665,25 @@ impl World {
     pub fn snapshot_section_3x3(&self, p: SectionPos) -> Option<SectionNeighborhood> {
         let c = self.chunks.get(&chunk(p))?;
         let revision = *c.revision.get(p.y as usize)?;
+        let neighbors: [Option<&Loaded>; 9] = std::array::from_fn(|i| {
+            self.chunks.get(&ChunkPos {
+                x: p.x + i as i32 % 3 - 1,
+                z: p.z + i as i32 / 3 - 1,
+            })
+        });
         Some(SectionNeighborhood {
             pos: p,
             revision,
             sections: std::array::from_fn(|i| {
-                self.section(SectionPos {
-                    x: p.x + i as i32 % 3 - 1,
-                    y: p.y + i as i32 / 9 - 1,
-                    z: p.z + i as i32 / 3 % 3 - 1,
-                })
-                .cloned()
+                neighbors[i % 9]?
+                    .sections
+                    .get((p.y + i as i32 / 9 - 1) as usize)?
+                    .clone()
             }),
+            loaded: std::array::from_fn(|i| neighbors[i % 9].is_some()),
+            height_maps: neighbors.map(|c| c.map(|c| c.height.clone())),
+            temperature_maps: neighbors.map(|c| c.map(|c| c.temperature.clone())),
+            humidity_maps: neighbors.map(|c| c.map(|c| c.humidity.clone())),
             temperature_map: c.temperature.clone(),
             humidity_map: c.humidity.clone(),
             biome_registry: c.biomes.clone(),
@@ -449,6 +706,9 @@ impl World {
         ) {
             return false;
         }
+        if matches!(value, Container::Furnace(_)) {
+            self.furnaces.insert(p);
+        }
         let c = self.chunks.get_mut(&p.chunk()).unwrap();
         if let Some(old) = c
             .meta
@@ -464,24 +724,53 @@ impl World {
         true
     }
     pub(crate) fn furnaces(&self) -> Vec<BlockPos> {
-        self.chunks
-            .values()
-            .flat_map(|c| &c.meta.tile_entities)
-            .filter(|t| matches!(t.get_string("id"), Some("minecraft:furnace" | "Furnace")))
-            .filter_map(containers::position)
-            .collect()
+        self.furnaces.iter().copied().collect()
     }
     pub(crate) fn take_changes(&mut self) -> BTreeSet<BlockPos> {
         std::mem::take(&mut self.changed)
     }
-    pub fn save_dirty_chunks(&mut self) -> io::Result<()> {
-        let s = self.storage.as_ref().ok_or_else(|| {
+    fn save_chunk_set<'a>(
+        &self,
+        chunks: impl IntoIterator<Item = &'a Loaded>,
+        entities: Option<&'a BTreeMap<ChunkPos, Vec<Tag>>>,
+        save_terrain: impl Fn(ChunkPos) -> bool,
+    ) -> io::Result<()> {
+        let mut regions = BTreeMap::<_, Vec<_>>::new();
+        for c in chunks {
+            let pos = ChunkPos {
+                x: c.meta.x_pos,
+                z: c.meta.z_pos,
+            };
+            let residents = entities.map_or(c.resident_entities.as_slice(), |records| {
+                records.get(&pos).map_or(&[], Vec::as_slice)
+            });
+            if (c.dirty && save_terrain(pos)) || residents != c.resident_entities {
+                regions
+                    .entry((pos.x >> 5, pos.z >> 5))
+                    .or_default()
+                    .push((c, residents));
+            }
+        }
+        for (region, chunks) in regions {
+            self.storage()?.save_region_chunks(
+                region,
+                chunks.into_iter().map(|(c, residents)| c.encode(residents)),
+            )?;
+        }
+        Ok(())
+    }
+    fn storage(&self) -> io::Result<&WorldStorage> {
+        self.storage.as_ref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotConnected, "world has no save directory")
-        })?;
-        for c in self.chunks.values_mut().filter(|c| c.dirty) {
-            s.save_chunk(&c.encode())?;
+        })
+    }
+    pub fn save_dirty_chunks(&mut self) -> io::Result<()> {
+        let storage = self.storage()?;
+        self.save_chunk_set(self.chunks.values(), None, |_| true)?;
+        storage.save_metadata()?;
+        for c in self.chunks.values_mut() {
             c.dirty = false;
         }
-        s.save_metadata()
+        Ok(())
     }
 }

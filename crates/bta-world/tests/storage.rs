@@ -186,3 +186,212 @@ fn concurrent_region_writes() -> io::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn world_unload_saves_dirty_chunks_and_invalidates_borders() -> io::Result<()> {
+    let tmp = Temp::new()?;
+    let mut world = World::create_new(&tmp.0, "Eviction", 0, WorldType::Flat)?;
+    let furnace = BlockPos { x: 16, y: 7, z: 5 };
+    let border = BlockPos { x: 15, ..furnace }.section();
+    world.ensure_chunk(furnace.chunk())?;
+    world.set_block(furnace, FURNACE_STONE_IDLE, 3);
+    let revision = world.section_revision(border).unwrap();
+    world.take_dirty_sections();
+
+    let unloaded = world.unload_chunks(|p| p != furnace.chunk())?;
+    assert_eq!(unloaded.len(), 16);
+    assert!(unloaded.contains(&furnace.section()));
+    assert_eq!(
+        world.loaded_chunks().collect::<Vec<_>>(),
+        [ChunkPos::default()]
+    );
+    assert!(world.container(furnace).is_none());
+    assert!(world.section_revision(border).unwrap() > revision);
+    let dirty = world.take_dirty_sections();
+    assert!(dirty.contains(&border));
+    assert!(dirty.iter().all(|p| p.x == 0 && p.z == 0));
+
+    let mut reopened = World::open_save_dir(&tmp.0)?;
+    reopened.ensure_chunk(furnace.chunk())?;
+    assert_eq!(reopened.block(furnace), FURNACE_STONE_IDLE);
+    assert_eq!(reopened.meta(furnace), 3);
+    assert!(matches!(
+        reopened.container(furnace),
+        Some(Container::Furnace(_))
+    ));
+    Ok(())
+}
+
+#[test]
+fn sim_unload_persists_migrating_entities_without_duplicates() -> io::Result<()> {
+    use bta_world::entities::{EntityKind, MobKind};
+    use glam::DVec3;
+    let tmp = Temp::new()?;
+    let mut sim = Sim::new(World::create_new(
+        &tmp.0,
+        "Entity eviction",
+        0,
+        WorldType::Flat,
+    )?)?;
+    let mob = EntityKind::Passive(MobKind::Sheep);
+    sim.entities
+        .spawn(mob, DVec3::new(15.5, 9., 5.5), DVec3::new(2., 0., 0.));
+    sim.entities.spawn(
+        EntityKind::Passive(MobKind::Cow),
+        DVec3::new(5.5, 9., 5.5),
+        DVec3::ZERO,
+    );
+    sim.save_dirty_chunks()?;
+    sim.step(InputFrame::default())?;
+
+    let unloaded = sim.unload_chunks_outside_radius(0)?;
+    assert!(unloaded.contains(&SectionPos { x: 1, y: 0, z: 0 }));
+    assert_eq!(sim.entities.render_states().count(), 1);
+    assert_eq!(
+        sim.world.loaded_chunks().collect::<Vec<_>>(),
+        [ChunkPos::default()]
+    );
+
+    // Reopen before another checkpoint. The old chunk must not retain a copy
+    // of the sheep after its new chunk has been committed.
+    let mut reopened = Sim::new(World::open_save_dir(&tmp.0)?)?;
+    assert_eq!(reopened.entities.render_states().count(), 1);
+    for sim in [&mut sim, &mut reopened] {
+        sim.step(InputFrame::default())?;
+        assert_eq!(sim.entities.render_states().count(), 2);
+        let sheep = sim
+            .entities
+            .render_states()
+            .find(|e| e.kind == mob)
+            .unwrap();
+        assert!(sheep.position.x >= 16.);
+    }
+    Ok(())
+}
+
+#[test]
+fn failed_unload_retains_live_state() -> io::Result<()> {
+    use bta_world::entities::{EntityKind, MobKind};
+    use glam::DVec3;
+    let tmp = Temp::new()?;
+    let mut sim = Sim::new(World::new(0, WorldType::Flat))?;
+    let pos = BlockPos { x: 16, y: 7, z: 5 };
+    sim.world.ensure_chunk(pos.chunk())?;
+    sim.world.set_block(pos, FURNACE_STONE_IDLE, 0);
+    sim.entities.spawn(
+        EntityKind::Passive(MobKind::Pig),
+        DVec3::new(17., 8., 5.),
+        DVec3::ZERO,
+    );
+
+    assert_eq!(
+        sim.unload_chunks_outside_radius(0).unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+    assert_eq!(sim.entities.render_states().count(), 1);
+    assert_eq!(sim.world.block(pos), FURNACE_STONE_IDLE);
+
+    sim.world.storage = Some(WorldStorage::create(&tmp.0, "Retry", 0, WorldType::Flat)?);
+    assert_eq!(sim.unload_chunks_outside_radius(0)?.len(), 16);
+    assert_eq!(sim.entities.render_states().count(), 0);
+    sim.step(InputFrame::default())?;
+    assert_eq!(sim.entities.render_states().count(), 1);
+    assert_eq!(sim.world.block(pos), FURNACE_STONE_IDLE);
+    Ok(())
+}
+
+#[test]
+fn prism_omitted_sections_have_skylight() -> io::Result<()> {
+    let src = PathBuf::from(std::env::var_os("HOME").unwrap())
+        .join(".local/share/PrismLauncher/instances/bta.v8.0.1.mmc/minecraft/saves/New World");
+    if !src.exists() {
+        eprintln!("Skipping local Prism New World fixture: absent");
+        return Ok(());
+    }
+    let chunk = ChunkPos { x: 11, z: 68 };
+    let mut data = WorldStorage::open(&src)?.load_chunk(chunk)?.unwrap();
+    // Exercise the sparse encoding with the real column heights and terrain,
+    // regardless of whether this local copy serializes its empty air sections.
+    for section in &mut data.sections[8..] {
+        if let Some(s) = section {
+            assert!(s.blocks.iter().all(|&id| id == AIR));
+            assert!(s.block_light.iter().all(|&light| light == 0));
+        }
+        *section = None;
+    }
+    let tmp = Temp::new()?;
+    let copy = tmp.0.join("save");
+    let dim = copy.join("dimensions/0");
+    fs::create_dir_all(&dim)?;
+    fs::copy(src.join("level.dat"), copy.join("level.dat"))?;
+    fs::copy(
+        src.join("dimensions/0/dimension.dat"),
+        dim.join("dimension.dat"),
+    )?;
+    WorldStorage::open(&copy)?.save_chunk(&data)?;
+    let mut world = World::open_save_dir(copy)?;
+    world.ensure_chunk(chunk)?;
+    let loaded = world.chunk_data(chunk).unwrap();
+    let section_y = (8..16)
+        .find(|&y| loaded.sections[y].is_none())
+        .expect("omitted upper sections must stay sparse when loaded");
+    let pos = BlockPos {
+        x: chunk.x * 16,
+        y: section_y as i32 * 16,
+        z: chunk.z * 16,
+    };
+    assert_eq!(world.packed_light(pos), 0xf0);
+    let snapshot = world.snapshot_section_3x3(pos.section()).unwrap();
+    assert_eq!(snapshot.packed_light(0, 0, 0), 0xf0);
+    Ok(())
+}
+
+#[test]
+fn prepare_populates_saved_chunk_and_metadata_preserves_backup() -> io::Result<()> {
+    let tmp = Temp::new()?;
+    let mut storage = WorldStorage::create(&tmp.0, "Original", 0, WorldType::OverworldDefault)?;
+    let pos = ChunkPos::default();
+    storage.save_chunk(&ChunkData::default())?;
+    storage.level.level_name = "Updated".into();
+    storage.save_metadata()?;
+    let backup = bta_core::nbt::read_gzip_file(tmp.0.join("level.dat_old"))?.1;
+    assert_eq!(
+        bta_core::level::LevelData::from_nbt(&backup)?.level_name,
+        "Original"
+    );
+    drop(storage);
+
+    let mut world = World::open_save_dir(&tmp.0)?;
+    let generator = world.generator.clone();
+    let blocks = world.blocks.clone();
+    let prepared = std::thread::scope(|s| {
+        s.spawn(|| World::prepare_chunk_data(world.storage.as_ref(), &generator, &blocks, pos))
+            .join()
+            .unwrap()
+    })?;
+    assert!(prepared.terrain_populated);
+
+    world.ensure_chunk(pos)?;
+    world.save_dirty_chunks()?;
+    let storage = WorldStorage::open(&tmp.0)?;
+    assert_eq!(storage.level.level_name, "Updated");
+    assert!(storage.load_chunk(pos)?.unwrap().terrain_populated);
+    Ok(())
+}
+
+#[test]
+fn separate_storage_handles_share_region_allocation() -> io::Result<()> {
+    let tmp = Temp::new()?;
+    let a = WorldStorage::create(&tmp.0, "Shared allocations", 0, WorldType::Flat)?;
+    let b = WorldStorage::open(&tmp.0)?;
+    for (storage, x) in [(&a, 0), (&b, 1), (&a, 2), (&b, 3)] {
+        storage.save_chunk(&ChunkData {
+            x_pos: x,
+            ..Default::default()
+        })?;
+    }
+    for x in 0..4 {
+        assert_eq!(a.load_chunk(ChunkPos { x, z: 0 })?.unwrap().x_pos, x);
+    }
+    Ok(())
+}

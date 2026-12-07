@@ -45,7 +45,7 @@ pub struct Sim {
     walked: f64,
     original_player: bta_core::nbt::NbtTag,
 }
-fn column(p: DVec3) -> ChunkPos {
+pub(crate) fn column(p: DVec3) -> ChunkPos {
     ChunkPos {
         x: (p.x.floor() as i32) >> 4,
         z: (p.z.floor() as i32) >> 4,
@@ -56,7 +56,7 @@ impl Sim {
         Self::with_registry(world, Arc::new(crate::inventory::fallback_registry()))
     }
     pub fn with_registry(mut world: World, registry: Arc<RegistryBundle>) -> io::Result<Self> {
-        world.blocks = BlockTable::from_registry(&registry);
+        world.set_block_table(BlockTable::from_registry(&registry));
         let (x, y, z, time) = world.storage.as_ref().map_or((0, 0, 0, 75000), |s| {
             (
                 s.level.spawn_x,
@@ -113,6 +113,26 @@ impl Sim {
         storage.save_player(tag.clone())?;
         self.original_player = tag;
         self.world.save_dirty_chunks()
+    }
+    /// Evict chunks outside the player-centered square of the given radius.
+    /// Entities are removed from the simulation only after their records are saved.
+    pub fn unload_chunks_outside_radius(&mut self, radius: i32) -> io::Result<Vec<SectionPos>> {
+        let center = column(self.player.position);
+        let radius = radius.max(0) as u32;
+        let keep = |p: ChunkPos| p.x.abs_diff(center.x).max(p.z.abs_diff(center.z)) <= radius;
+        if self.world.loaded_chunks().all(keep)
+            && self
+                .entities
+                .render_states()
+                .all(|e| keep(column(e.position)))
+        {
+            return Ok(Vec::new());
+        }
+        let entities = self.entities.records();
+        self.world.ensure_chunks(entities.keys().copied())?;
+        let unloaded = self.world.unload(keep, Some(entities))?;
+        self.entities.retain_chunks(keep);
+        Ok(unloaded)
     }
     pub fn target(&self) -> Option<RaycastHit> {
         physics::raycast_block(

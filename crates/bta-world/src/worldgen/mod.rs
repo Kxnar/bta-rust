@@ -6,6 +6,7 @@ mod ice;
 mod overworld;
 use crate::{BlockTable, lighting::recalc_chunk_lighting};
 use bta_core::chunk::{ChunkData, ChunkSection};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorldType {
@@ -43,23 +44,33 @@ impl std::str::FromStr for WorldType {
         }
     }
 }
+#[derive(Clone)]
 pub struct WorldGenerator {
     pub seed: i64,
     pub world_type: WorldType,
-    terrain: Option<Box<overworld::Overworld>>,
+    terrain: Option<Arc<overworld::Overworld>>,
     table: BlockTable,
 }
 impl WorldGenerator {
     pub fn new(seed: i64, world_type: WorldType) -> Self {
+        Self::with_table(seed, world_type, BlockTable::default())
+    }
+    pub(crate) fn with_table(seed: i64, world_type: WorldType, table: BlockTable) -> Self {
         Self {
             seed,
             world_type,
             terrain: (world_type != WorldType::Flat)
-                .then(|| Box::new(overworld::Overworld::new(seed))),
-            table: BlockTable::default(),
+                .then(|| Arc::new(overworld::Overworld::new(seed))),
+            table,
         }
     }
+    pub(crate) fn set_table(&mut self, table: BlockTable) {
+        self.table = table;
+    }
     pub fn generate(&self, cx: i32, cz: i32) -> ChunkData {
+        self.generate_with_table(cx, cz, &self.table)
+    }
+    pub(crate) fn generate_with_table(&self, cx: i32, cz: i32, table: &BlockTable) -> ChunkData {
         let mut c = ChunkData {
             x_pos: cx,
             z_pos: cz,
@@ -71,16 +82,19 @@ impl WorldGenerator {
         } else {
             flat::fill(&mut c)
         }
-        recalc_chunk_lighting(&mut c, &self.table);
+        recalc_chunk_lighting(&mut c, table);
         c
     }
     pub fn decorate(&self, c: &mut ChunkData) {
+        self.decorate_with_table(c, &self.table);
+    }
+    pub(crate) fn decorate_with_table(&self, c: &mut ChunkData, table: &BlockTable) {
         if c.terrain_populated {
             return;
         }
         if self.terrain.is_some() {
             decorator::populate(c, self.seed, self.world_type.height());
-            recalc_chunk_lighting(c, &self.table);
+            recalc_chunk_lighting(c, table);
         }
         c.terrain_populated = true;
     }

@@ -392,3 +392,193 @@ fn seasonal_cycle_and_tints() {
     s.time = 18000;
     assert_eq!(s.sky_darkness(0.), 11);
 }
+
+#[test]
+fn furnace_index_tracks_load_toggle_break_and_unload() {
+    let mut w = World::new(0, WorldType::Flat);
+    let pos = p(20, 7, 0);
+    w.ensure_chunk(pos.chunk()).unwrap();
+    assert!(w.furnaces().is_empty());
+    w.set_block(pos, FURNACE_STONE_IDLE, 0);
+    assert_eq!(w.furnaces(), [pos]);
+    w.set_block(pos, FURNACE_STONE_ACTIVE, 0);
+    assert_eq!(w.furnaces(), [pos]);
+    let saved = w.chunk_data(pos.chunk()).unwrap();
+    w.set_block(pos, AIR, 0);
+    assert!(w.furnaces().is_empty());
+
+    let mut w = World::new(0, WorldType::Flat);
+    w.insert_chunk(saved, false);
+    w.insert_chunk(
+        ChunkData {
+            x_pos: 1,
+            ..Default::default()
+        },
+        false,
+    );
+    assert_eq!(w.furnaces(), [pos]);
+    assert_eq!(w.block(pos), FURNACE_STONE_ACTIVE);
+    assert_eq!(w.unload_chunks(|_| false).unwrap().len(), 16);
+    assert!(w.furnaces().is_empty());
+
+    w.insert_chunk(
+        ChunkData {
+            x_pos: i32::MAX,
+            ..Default::default()
+        },
+        false,
+    );
+    assert_eq!(w.loaded_chunks().count(), 0);
+}
+
+#[test]
+fn sparse_sections_keep_implicit_sky_and_sample_neighbor_climate() {
+    let mut w = World::new(0, WorldType::Flat);
+    let make_chunk = |x_pos, z_pos, climate| {
+        let mut section = ChunkSection::new(7);
+        for x in 0..16 {
+            for z in 0..16 {
+                section.set_block(x, 15, z, STONE);
+            }
+        }
+        let mut c = ChunkData {
+            x_pos,
+            z_pos,
+            height_map: [128; 256],
+            temperature_map: std::array::from_fn(|i| climate + i as f64),
+            humidity_map: std::array::from_fn(|i| climate - i as f64),
+            ..Default::default()
+        };
+        c.sections[7] = Some(Box::new(section));
+        c
+    };
+    w.insert_chunk(make_chunk(0, 0, 0.), false);
+    w.insert_chunk(make_chunk(-1, 0, 1000.), false);
+    w.insert_chunk(make_chunk(1, 1, 2000.), false);
+    let above = p(5, 128, 3);
+    assert_eq!(w.packed_light(above), 0xf0);
+    assert_eq!(w.packed_light(p(5, 100, 3)), 0);
+    let s = w.snapshot_section_3x3(above.section()).unwrap();
+    assert!(s.loaded[13]);
+    assert!(s.get(0, 0, 0).is_none());
+    assert_eq!(s.packed_light(5, 0, 3), 0xf0);
+    assert_eq!(s.packed_light(5, -1, 3), 0);
+    assert_eq!(s.packed_light(-1, 0, 5), 0xf0);
+    assert_eq!(s.packed_light(16, 0, 5), 0);
+    assert_eq!(s.temperature_at(-1, 5), 1245.);
+    assert_eq!(s.humidity_at(-1, 5), 755.);
+    assert_eq!(s.temperature_at(16, 16), 2000.);
+    assert_eq!(s.humidity_at(3, 6), -54.);
+
+    assert!(w.set_block(above, STONE, 0));
+    assert_eq!(w.packed_light(above), 0);
+    assert_eq!(w.packed_light(p(4, 128, 3)), 0xf0);
+    assert_eq!(s.packed_light(5, 0, 3), 0xf0);
+}
+
+#[test]
+fn insertion_reconciles_torch_light_across_sparse_seam() {
+    let mut w = World::new(0, WorldType::Flat);
+    w.insert_chunk(ChunkData::default(), false);
+    let torch = p(15, 128, 7);
+    w.set_block(torch, TORCH_COAL, 5);
+    w.insert_chunk(
+        ChunkData {
+            x_pos: 1,
+            ..Default::default()
+        },
+        false,
+    );
+    let seam = p(16, 128, 7);
+    assert_eq!(w.packed_light(seam), 0xfd);
+    assert_eq!(w.packed_light(p(16, 129, 7)), 0xfc);
+    w.set_block(torch, AIR, 0);
+    assert_eq!(w.packed_light(seam), 0xf0);
+}
+
+#[test]
+fn huge_entity_motion_is_clamped_and_large_sweeps_stop() {
+    use bta_core::nbt::NbtTag as Tag;
+    let mut sim = Sim::new(flat()).unwrap();
+    let doubles = |values: [f64; 3]| Tag::List {
+        elem_tag: 6,
+        items: values.into_iter().map(Tag::Double).collect(),
+    };
+    let entity = Tag::compound([
+        ("id", Tag::String("minecraft:pig".into())),
+        ("Pos", doubles([4.5, 25., 4.5])),
+        ("Motion", doubles([1e9, -1e9, -1e9])),
+    ]);
+    assert!(sim.entities.load(&entity));
+    let records = sim.entities.records();
+    let saved = &records[&ChunkPos::default()][0];
+    assert_eq!(
+        crate::save_state::vector(saved, "Motion"),
+        Some(DVec3::new(10., -10., -10.))
+    );
+    sim.step(InputFrame::default()).unwrap();
+    let state = sim.entities.render_states().next().unwrap();
+    assert_eq!(state.position, DVec3::new(14.5, 14.92, -5.5));
+    let huge = DVec3::new(1e9, 0., -1e9);
+    assert_eq!(
+        physics::move_body(&sim.world, sim.player.bounds(), huge, false, 0.).delta,
+        DVec3::ZERO
+    );
+    assert!(physics::obstacles(&sim.world, sim.player.bounds().expand(1e9, 0., 1e9)).is_empty());
+}
+
+#[test]
+fn saved_stack_counts_stay_positive() {
+    for (count, expected) in [(0, 1), (1, 1), (127, 127), (128, 127), (u16::MAX, 127)] {
+        let stack = ItemStack::new(STONE, count);
+        let tag = bta_core::nbt::NbtTag::Compound(crate::save_state::write_stack(stack, None));
+        assert_eq!(tag.get_byte("Count"), Some(expected));
+    }
+}
+
+#[test]
+fn registry_lighting_is_shared_by_loaded_and_prepared_chunks() {
+    let mut world = flat();
+    world.ensure_chunk(ChunkPos { x: 1, z: 0 }).unwrap();
+    let stone = BlockDef {
+        id: STONE,
+        namespace_id: "minecraft:block/stone".into(),
+        translation_key: String::new(),
+        hardness: 1.5,
+        blast_resistance: 10.,
+        light_block: 255,
+        light_emission: 11,
+        material: "stone".into(),
+        material_color: 0,
+        is_solid_render: true,
+        is_cube_shaped: true,
+        is_collidable: true,
+        is_translucent: false,
+        is_liquid: false,
+        is_replaceable: false,
+        friction: 0.6,
+        render_layer: 0,
+        bounds: [0., 0., 0., 1., 1., 1.],
+        particle_texture: None,
+        tint_source: "none".into(),
+    };
+    let pos = p(15, 10, 5);
+    world.set_block(pos, STONE, 0);
+    let mut sim = Sim::with_registry(
+        world,
+        Arc::new(RegistryBundle {
+            blocks: vec![stone],
+            ..Default::default()
+        }),
+    )
+    .unwrap();
+    assert_eq!(sim.world.packed_light(pos) & 15, 11);
+    assert_eq!(sim.world.packed_light(pos.offset(Direction::East)) & 15, 10);
+    let next = ChunkPos { x: 2, z: 0 };
+    let generated = sim.world.generator.generate(next.x, next.z);
+    sim.world.ensure_chunk(next).unwrap();
+    assert_eq!(
+        generated.sections,
+        sim.world.chunk_data(next).unwrap().sections
+    );
+}
