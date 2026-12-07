@@ -957,17 +957,24 @@ impl BtaRenderer {
                     pass.draw(ranges.mul.clone(), 0..1);
                 }
                 pass.set_vertex_buffer(0, self.scene.custom.buffer.slice(..));
+                let mut water_pipe = 0u8;
                 for v in &self.visible_extra {
                     let extra = &self.scene.ranges[v.slot as usize];
                     if !extra.water.is_empty() {
-                        pass.set_pipeline(&self.pipes.water);
+                        if water_pipe != 1 {
+                            pass.set_pipeline(&self.pipes.water);
+                            water_pipe = 1;
+                        }
                         pass.draw(
                             extra.water.start * 6..extra.water.end * 6,
                             v.slot..v.slot + 1,
                         );
                     }
                     if !extra.custom_water.is_empty() {
-                        pass.set_pipeline(&self.pipes.custom_water);
+                        if water_pipe != 2 {
+                            pass.set_pipeline(&self.pipes.custom_water);
+                            water_pipe = 2;
+                        }
                         pass.draw(extra.custom_water.clone(), v.slot..v.slot + 1);
                     }
                 }
@@ -990,7 +997,6 @@ impl BtaRenderer {
                 }
             }
             if !self.sprites.is_empty() {
-                pass.set_pipeline(&self.pipes.ui);
                 pass.set_vertex_buffer(0, self.ui.buf.slice(..));
                 let mut first = 0;
                 for batch in self.sprites.chunk_by(|a, b| a.inverted() == b.inverted()) {
