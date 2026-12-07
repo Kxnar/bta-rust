@@ -94,8 +94,8 @@ pub(crate) fn finalize(
             fog_distance_scale: 1.,
         };
     } else {
-        if precipitation > 0. {
-            // WorldClient.getSkyColor: IPrecipitation weather desaturates and darkens.
+        if precipitation > 0. && !caller_supplied {
+            // WorldClient.getSkyColor fallback when Sim::atmosphere() wasn't supplied.
             let [r, g, b] = a.sky_color;
             let gray = (r * 0.3 + g * 0.59 + b * 0.11) * 0.6;
             let k = 1. - precipitation * 0.75;
