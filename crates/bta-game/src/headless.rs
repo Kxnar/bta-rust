@@ -239,6 +239,7 @@ pub fn run_headless(
         ChunkStreamer::default_threads(),
     )?;
     streamer.flush(&mut sim, opts.render_distance)?;
+    sim.settle_fog_brightness();
     let chunk_load_ms = ms_since(t);
     let tm = Instant::now();
     renderer.set_season(sim.seasons);

@@ -93,12 +93,12 @@ pub(crate) fn finalize(
             let k = 1. - precipitation * 0.75;
             a.sky_color = [r, g, b].map(|c| c * k + gray * (1. - k));
         }
-        if world_type == Some(WorldType::Flat) && !underwater {
+        if world_type == Some(WorldType::Flat) && !underwater && !caller_supplied {
             // WorldTypes.FLAT dispatches to the base WorldTypeFX: white fog, no sunrise glow, clouds at Y=236.
             a.fog_color = std::array::from_fn(|i| 1. + (a.sky_color[i] - 1.) * weight);
             a.sunrise_sunset_color = None;
             a.cloud_height = 236.33;
-        } else if precipitation > 0. && !underwater && caller_supplied {
+        } else if precipitation > 0. && !underwater && !caller_supplied {
             let base = a.fog_color;
             a.fog_color = std::array::from_fn(|i| {
                 let gray = (base[0] * 0.3 + base[1] * 0.59 + base[2] * 0.11) * 0.6;
@@ -108,8 +108,8 @@ pub(crate) fn finalize(
         a.star_brightness *= plan.celestial_alpha.powi(3);
         plan.fog_distance_scale = 1. - (1. - w.fog_distance_multiplier) * precipitation;
     }
-    {
-        // FogManager.updateBrightness, converged: far render distances keep the fog bright.
+    if !caller_supplied {
+        // FogManager.updateBrightness fallback when Sim::atmosphere() wasn't supplied.
         let sky = (camera_light >> 4).saturating_sub(sky_darkness);
         let level = sky.max(camera_light & 15);
         let d = (32 - rd) as f32 * plan.fog_distance_scale.clamp(0., 1.) / 32.;

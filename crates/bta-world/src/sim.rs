@@ -263,6 +263,13 @@ impl Sim {
             self.weather().fog_distance(),
         );
     }
+    /// Converge `FogManager` brightness to the current eye-position lighting immediately
+    /// (for headless/instant camera captures without stepping 60 simulation ticks).
+    pub fn settle_fog_brightness(&mut self) {
+        for _ in 0..100 {
+            self.update_camera_fog();
+        }
+    }
     pub fn atmosphere(&self, render_distance_chunks: u32) -> AtmosphereState {
         let eye = self.player.eye().floor().as_ivec3();
         let kind = self.world.generator.world_type;
