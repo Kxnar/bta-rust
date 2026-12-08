@@ -523,6 +523,7 @@ fn sample_worlds() -> Vec<crate::config::WorldSummary> {
             seed: [12345, -42, 8008135][i],
             last_played: 0,
             world_type: "minecraft:overworld.default".into(),
+            corrupted: false,
         })
         .collect()
 }

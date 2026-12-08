@@ -349,7 +349,13 @@ impl GuiState {
                         );
                     }
                     let name = ui.ellipsize(&wsum.name, 216.0);
-                    ui.text(x + 2.0, y + 1.0, &name, WHITE);
+                    // `ScreenSelectWorld` draws corrupted saves in red.
+                    ui.text(
+                        x + 2.0,
+                        y + 1.0,
+                        &name,
+                        if wsum.corrupted { RED } else { WHITE },
+                    );
                     let sub =
                         ui.ellipsize(&format!("{} (seed {})", wsum.dir_name, wsum.seed), 216.0);
                     ui.text(x + 2.0, y + 12.0, &sub, DARK_GRAY);
@@ -365,7 +371,7 @@ impl GuiState {
                                 .worlds
                                 .last_click
                                 .is_some_and(|(j, t)| j == i && t.elapsed() < DOUBLE_CLICK);
-                        if double {
+                        if double && !wsum.corrupted {
                             open = Some(wsum.path.clone());
                         }
                         self.worlds.selected = Some(i);
@@ -430,7 +436,7 @@ impl GuiState {
             .worlds
             .selected
             .and_then(|i| self.worlds.native.get(i))
-            .map(|w| (w.path.clone(), w.dir_name.clone()));
+            .map(|w| (w.path.clone(), w.dir_name.clone(), w.corrupted));
         let prism_ok = self
             .worlds
             .selected_prism
@@ -447,8 +453,8 @@ impl GuiState {
         if ui.button(
             [cx - 154.0, r1, 150.0, 20.0],
             "Play Selected World",
-            sel.is_some(),
-        ) && let Some((path, _)) = &sel
+            sel.as_ref().is_some_and(|s| !s.2),
+        ) && let Some((path, _, false)) = &sel
         {
             open = Some(path.clone());
         }
@@ -465,7 +471,7 @@ impl GuiState {
             out.push(Action::ImportPrism(i));
         }
         if ui.button([cx + 4.0, r2, 72.0, 20.0], "Delete", sel.is_some())
-            && let Some((_, dir)) = sel
+            && let Some((_, dir, _)) = sel
         {
             self.push(Screen::ConfirmDelete(dir));
         }
