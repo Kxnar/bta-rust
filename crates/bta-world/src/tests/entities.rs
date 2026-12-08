@@ -21,7 +21,7 @@ fn swimming_squid_pulses_and_pitches_into_motion() {
     let mut saw_rest = false;
     let mut swam = false;
     for _ in 0..64 {
-        sim.entities.tick_extra(&mut sim.world, &mut sim.player);
+        sim.entities.tick_extra(&mut sim.world, &mut sim.player, 0);
         let squid = sim
             .entities
             .extended_entities()

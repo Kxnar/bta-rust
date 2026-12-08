@@ -823,7 +823,11 @@ impl Sim {
         }
 
         let mob_griefing = self.rule_or("mobGriefing", true);
-        for (pos, size, from_mob) in self.entities.tick_extra(&mut self.world, &mut self.player) {
+        let sky_darkness = self.sky_darkness(0.);
+        for (pos, size, from_mob) in
+            self.entities
+                .tick_extra(&mut self.world, &mut self.player, sky_darkness)
+        {
             self.explode_with_terrain(pos, size, !from_mob || mob_griefing);
         }
         for (kind, pos) in self.entities.ambient_particles() {

@@ -83,49 +83,93 @@ impl Entities {
     }
 }
 impl Entity<WorldEntityKind> {
-    fn approach(&mut self, world: &World, dest: DVec3, following: bool) {
+    fn set_wolf_path(&mut self, world: &World, to: BlockPos, range: u16) {
         let from = BlockPos::from_coords(self.state.position.to_array());
-        let to = BlockPos::from_coords(dest.to_array());
-        let distance = self.state.position.distance_squared(dest);
-        if distance <= 16. * 16.
-            && let Some(next) = crate::pathfinding::ground_path(world, from, to, 16).first()
-        {
-            let delta = DVec3::new(f64::from(next.x) + 0.5, 0., f64::from(next.z) + 0.5)
-                - self.state.position * DVec3::new(1., 0., 1.);
-            let dir = delta.normalize_or_zero() * 0.1;
-            self.velocity.x = dir.x;
-            self.velocity.z = dir.z;
-            if next.y > from.y {
+        self.wolf_path = crate::pathfinding::ground_path(world, from, to, range).into();
+    }
+
+    fn roam(&mut self, world: &World, sky_darkness: u8) {
+        let origin = BlockPos::from_coords(self.state.position.to_array());
+        let mut best = origin;
+        let mut best_weight = f32::NEG_INFINITY;
+        for _ in 0..10 {
+            let candidate = BlockPos {
+                x: origin.x + self.rng.next_int_bounded(13) - 6,
+                y: origin.y + self.rng.next_int_bounded(7) - 3,
+                z: origin.z + self.rng.next_int_bounded(13) - 6,
+            };
+            let weight = if !world.contains(candidate) {
+                0.
+            } else if world.block(candidate.offset(crate::Direction::Down)) == crate::ids::GRASS {
+                10.
+            } else {
+                let light = world.packed_light(candidate);
+                let level = (light >> 4).saturating_sub(sky_darkness).max(light & 15);
+                crate::lighting::ramp(level) - 0.5
+            };
+            if weight > best_weight {
+                best = candidate;
+                best_weight = weight;
+            }
+        }
+        self.set_wolf_path(world, best, 10);
+    }
+
+    fn step_wolf_path(&mut self) {
+        let width = f64::from(MobSpecies::Wolf.properties().width);
+        while let Some(next) = self.wolf_path.front() {
+            let delta = DVec3::new(
+                f64::from(next.x) + 0.5 - self.state.position.x,
+                0.,
+                f64::from(next.z) + 0.5 - self.state.position.z,
+            );
+            if delta.length_squared() < (width * 2.).powi(2) {
+                self.wolf_path.pop_front();
+                continue;
+            }
+            let direction = delta.normalize_or_zero() * 0.1;
+            self.velocity.x = direction.x;
+            self.velocity.z = direction.z;
+            if self.grounded && f64::from(next.y) > (self.state.position.y + 0.5).floor() {
                 self.velocity.y = 0.42;
             }
-        } else if following && distance > 12. * 12. {
-            // BTA checks the outside ring of a 5x5 square around the owner's feet.
-            for dx in -2i32..=2 {
-                for dz in -2i32..=2 {
-                    let p = BlockPos {
-                        x: to.x + dx,
-                        y: to.y,
-                        z: to.z + dz,
-                    };
-                    if (dx.abs() == 2 || dz.abs() == 2)
-                        && world.contains(p)
-                        && world
-                            .blocks
-                            .is_opaque(world.block(p.offset(crate::Direction::Down)))
-                        && !world.blocks.is_collidable(world.block(p))
-                        && !world
-                            .blocks
-                            .is_collidable(world.block(p.offset(crate::Direction::Up)))
-                    {
-                        self.state.position =
-                            DVec3::new(p.x as f64 + 0.5, p.y as f64, p.z as f64 + 0.5);
-                        return;
-                    }
+            break;
+        }
+    }
+
+    fn follow_owner(&mut self, world: &World, position: DVec3, distance: f32) {
+        let to = BlockPos::from_coords(position.to_array());
+        if distance < 17. {
+            self.set_wolf_path(world, to, 16);
+        }
+        if !self.wolf_path.is_empty() || distance <= 12. {
+            return;
+        }
+        let normal_cube =
+            |p| world.blocks.is_opaque(world.block(p)) && world.blocks.is_solid(world.block(p));
+        // BTA checks the outside ring of a 5x5 square around the owner's feet.
+        for dx in -2i32..=2 {
+            for dz in -2i32..=2 {
+                let p = BlockPos {
+                    x: to.x + dx,
+                    y: to.y,
+                    z: to.z + dz,
+                };
+                if (dx.abs() == 2 || dz.abs() == 2)
+                    && world.contains(p)
+                    && normal_cube(p.offset(crate::Direction::Down))
+                    && !normal_cube(p)
+                    && !normal_cube(p.offset(crate::Direction::Up))
+                {
+                    self.state.position =
+                        DVec3::new(f64::from(p.x) + 0.5, f64::from(p.y), f64::from(p.z) + 0.5);
+                    return;
                 }
             }
         }
     }
 }
+
 pub(super) fn tick_wolf(
     e: &mut Entity<WorldEntityKind>,
     world: &World,
@@ -133,6 +177,7 @@ pub(super) fn tick_wolf(
     targets: &[(u64, MobSpecies, Aabb)],
     effects: &mut TickEffects,
     owner_uuid: Option<u128>,
+    sky_darkness: u8,
 ) {
     let p = e.state.position;
     let sitting = e.original.get("Sitting") == Some(&Tag::Byte(1));
@@ -156,22 +201,34 @@ pub(super) fn tick_wolf(
         })
         .unwrap_or(player.position);
     let delta = dest - p;
-    let following = target.is_none() && !angry && owned_wolf(&e.original, owner_uuid);
-    if !sitting
-        && e.grounded
-        && (target.is_some() || angry || following)
-        && delta.length_squared() > if following { 25. } else { 1. }
-    {
-        e.approach(world, dest, following);
+    let pursuing = target.is_some() || (angry && !player.dead && delta.length_squared() < 256.);
+    let is_owner = owned_wolf(&e.original, owner_uuid);
+    if !sitting {
+        if pursuing && (e.wolf_path.is_empty() || e.rng.next_int_bounded(20) == 0) {
+            e.set_wolf_path(world, BlockPos::from_coords(dest.to_array()), 16);
+        } else if (e.wolf_path.is_empty() && e.rng.next_int_bounded(80) == 0)
+            || e.rng.next_int_bounded(80) == 0
+        {
+            // MobPathfinder gets a second roll if the first fails with no active path.
+            e.roam(world, sky_darkness);
+        }
+        if !e.wolf_path.is_empty() && e.rng.next_int_bounded(100) == 0 {
+            e.wolf_path.clear();
+        }
+        e.step_wolf_path();
+        let distance = p.distance(player.position) as f32;
+        if e.wolf_path.is_empty() && is_owner && distance > 5. {
+            e.follow_owner(world, player.position, distance);
+        }
     }
     e.wander = e.wander.saturating_sub(1);
-    if delta.length_squared() < 1.5 * 1.5 && e.wander == 0 {
+    if !sitting && delta.length_squared() < 1.5 * 1.5 && e.wander == 0 {
         if let Some(&(id, species, _)) = target {
             effects
                 .hits
                 .push((id, species, 4, delta.normalize_or_zero() * 0.2, false));
             e.wander = 20;
-        } else if angry {
+        } else if pursuing && !is_owner {
             let before = player.health;
             player.damage(2);
             if player.health < before {
@@ -179,6 +236,13 @@ pub(super) fn tick_wolf(
             }
             e.wander = 20;
         }
+    }
+    let feet = BlockPos::from_coords(e.state.position.to_array());
+    if matches!(
+        world.block(feet),
+        crate::ids::FLUID_WATER_STILL | crate::ids::FLUID_WATER_FLOWING
+    ) {
+        e.original.insert("Sitting".into(), Tag::Byte(0));
     }
     e.advance(world, player.position, e.ext_bounds(), true);
 }

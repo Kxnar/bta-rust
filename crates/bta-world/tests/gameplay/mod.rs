@@ -406,10 +406,26 @@ fn use_item(sim: &mut Sim) {
     .unwrap();
 }
 
-fn with_mob(key: &str, pos: [f64; 3], hp: i16, tamed: bool, sitting: bool) -> World {
+fn with_mob(key: &str, pos: [f64; 3], hp: i16, tamed: bool, sitting: bool, id: u64) -> World {
     use bta_core::nbt::NbtTag as Tag;
     let mut world = World::new(0, WorldType::Flat);
     let mut chunk = world.generator.generate(0, 0);
+    // Inert paintings advance the live entity IDs used to seed the wolf's RNG.
+    chunk.entities.extend((1..id).map(|_| {
+        Tag::Compound(
+            [
+                ("id".into(), Tag::String("minecraft:painting".into())),
+                (
+                    "Pos".into(),
+                    Tag::List {
+                        elem_tag: 6,
+                        items: [0.5, 7., 0.5].map(Tag::Double).into(),
+                    },
+                ),
+            ]
+            .into(),
+        )
+    }));
     chunk.entities.push(Tag::Compound(
         [
             ("id".into(), Tag::String(format!("minecraft:{key}"))),
@@ -435,9 +451,16 @@ fn test_wolf(row: &[&str], reg: &RegistryBundle) {
     use glam::DVec3;
     let assist = row[0] == "ASSIST";
     let attacking = assist && row[2] == "true";
-    let sitting = (assist || row[0] == "FOLLOW") && row[1] == "true";
+    let roam = row[0] == "ROAM";
+    let sitting = if roam {
+        row[2] == "true"
+    } else {
+        (assist || row[0] == "FOLLOW") && row[1] == "true"
+    };
     let wolf_pos = if row[0] == "FOLLOW" {
         [12.5, 7., 4.5]
+    } else if roam {
+        [8.5, 7., 4.5]
     } else if assist {
         [5.3, 7., 5.6]
     } else {
@@ -449,6 +472,7 @@ fn test_wolf(row: &[&str], reg: &RegistryBundle) {
         if row[0] == "ANGRY" { 8 } else { 1 },
         !matches!(row[0], "ANGRY" | "TAME"),
         sitting,
+        if roam { row[1].parse().unwrap() } else { 1 },
     );
     let mut sim = Sim::with_registry(world, std::sync::Arc::new(reg.clone())).unwrap();
     sim.player.position = DVec3::new(4.5, 7., 4.5);
@@ -459,6 +483,22 @@ fn test_wolf(row: &[&str], reg: &RegistryBundle) {
             .unwrap()
     };
     match row[0] {
+        "ROAM" => {
+            for x in 0..16 {
+                for z in 0..16 {
+                    sim.world
+                        .set_block(BlockPos { x, y: 6, z }, bta_world::ids::GRASS, 0);
+                }
+            }
+            let before = wolf(&sim).pose.position;
+            step(&mut sim, 1);
+            let after = wolf(&sim).pose.position;
+            assert_eq!(
+                (after.x - before.x).hypot(after.z - before.z) > 0.01,
+                row[3] == "true",
+                "{row:?}"
+            );
+        }
         "FOLLOW" => {
             step(&mut sim, 20);
             assert_eq!(
@@ -689,7 +729,7 @@ fn progression_edge(row: &[&str], reg: &RegistryBundle) {
     let id: u16 = row[1].parse().unwrap_or(0);
     let world = mob.map_or_else(
         || World::new(0, WorldType::Flat),
-        |m| with_mob(m, [4.5, 7., 5.7], 1, false, false),
+        |m| with_mob(m, [4.5, 7., 5.7], 1, false, false, 1),
     );
     if row[0] == "CRAFT" {
         let item_spec = |id: u16| ItemStackSpec {
@@ -809,7 +849,7 @@ fn live_gameplay_edges() {
                 clientside: false,
             }),
             "PUSH" | "PULL" | "NOTES" | "INST" | "TOGGLES" | "DISP" => machines_edge(&s, &reg),
-            "FOLLOW" | "TAME" | "MEAT" | "SIT" | "ANGRY" | "ASSIST" => test_wolf(&s, &reg),
+            "FOLLOW" | "ROAM" | "TAME" | "MEAT" | "SIT" | "ANGRY" | "ASSIST" => test_wolf(&s, &reg),
             "CRAFT" | "SMELT" | "PICKUP" | "KILL" => progression_edge(&s, &reg),
             _ => panic!("{row}"),
         }

@@ -75,6 +75,7 @@ struct Entity<K = EntityKind> {
     wander: u32,
     /// A live entity handle, valid only until the target unloads or dies.
     target: Option<u64>,
+    wolf_path: std::collections::VecDeque<crate::BlockPos>,
     rng: JavaRandom,
 }
 #[derive(Default)]
@@ -315,6 +316,7 @@ impl<K> Entity<K> {
             grounded: false,
             wander: 0,
             target: None,
+            wolf_path: Default::default(),
             rng: JavaRandom::new(id as i64),
         }
     }

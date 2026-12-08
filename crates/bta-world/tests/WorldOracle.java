@@ -911,12 +911,8 @@ class WorldOracle {
         for (boolean sitting : new boolean[] {false, true}) {
             var follower = new net.minecraft.core.entity.animal.MobWolf(world) {
                 {
-                    // Seed look/jump draws and disable idle 1/80 roaming so owner-follow is deterministic.
                     random.setSeed(0x5EEDL);
                 }
-
-                @Override
-                protected void roamRandomPath() {}
             };
             follower.setWolfTamed(true);
             follower.setWolfOwner(player.uuid);
@@ -926,6 +922,25 @@ class WorldOracle {
             for (int i = 0; i < 20; i++) follower.tick();
             out.printf("FOLLOW %b %b%n", sitting, follower.x < 11.9);
         }
+        for (int x = 0; x < 16; x++)
+            for (int z = 0; z < 16; z++) world.setBlockAndMetadataRaw(x, 19, z, Blocks.GRASS.id(), 0);
+        // Seeds 83 and 288 exercise the first and second idle draws respectively.
+        for (int seed : new int[] {1, 83, 288})
+            for (boolean sitting : new boolean[] {false, true}) {
+                var roamer = new net.minecraft.core.entity.animal.MobWolf(world) {
+                    boolean decide() {
+                        random.setSeed(seed);
+                        updateAI();
+                        return hasPath();
+                    }
+                };
+                roamer.setPos(8.5, 20, 4.5);
+                roamer.onGround = true;
+                roamer.setWolfTamed(true);
+                roamer.setWolfOwner(player.uuid);
+                roamer.setWolfSitting(sitting);
+                out.printf("ROAM %d %b %b%n", seed, sitting, roamer.decide());
+            }
         var wild = new net.minecraft.core.entity.animal.MobWolf(world);
         wild.hurt(player, 1, net.minecraft.core.util.helper.DamageType.COMBAT);
         out.printf("ANGRY %b%n", wild.isWolfAngry());

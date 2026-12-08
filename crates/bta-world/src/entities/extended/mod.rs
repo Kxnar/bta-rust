@@ -108,6 +108,7 @@ impl Entities {
         &mut self,
         world: &mut World,
         player: &mut crate::Player,
+        sky_darkness: u8,
     ) -> Vec<(DVec3, f32, bool)> {
         let mut effects = TickEffects::default();
         let owner_uuid = local_owner(world);
@@ -246,9 +247,15 @@ impl Entities {
                     mobs::tick_flying_mob(e, world)
                 }
                 Mob(MobSpecies::Slime) => mobs::tick_slime(e, world, player, &mut effects),
-                Mob(MobSpecies::Wolf) => {
-                    wolves::tick_wolf(e, world, player, &targets, &mut effects, owner_uuid)
-                }
+                Mob(MobSpecies::Wolf) => wolves::tick_wolf(
+                    e,
+                    world,
+                    player,
+                    &targets,
+                    &mut effects,
+                    owner_uuid,
+                    sky_darkness,
+                ),
                 Mob(species) => {
                     if matches!(species, MobSpecies::Deer)
                         || player.position.distance_squared(p) > 16. * 16.
