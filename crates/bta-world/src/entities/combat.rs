@@ -1,3 +1,4 @@
+use super::living::DeathDrops;
 use super::*;
 use crate::{BlockPos, Player, pathfinding, physics};
 
@@ -48,6 +49,7 @@ impl Entities {
                 .map(|e| &mut e.original)
         }
     }
+    /// A player's melee strike (`DamageType.COMBAT`, attacker = player).
     pub(crate) fn hurt_actor(
         &mut self,
         id: u64,
@@ -55,33 +57,11 @@ impl Entities {
         damage: i32,
         push: DVec3,
     ) -> bool {
-        fn hit<K>(
-            e: &mut Entity<K>,
-            mob: MobSpecies,
-            damage: i32,
-            push: DVec3,
-            sounds: &mut Vec<EntitySound>,
-        ) -> bool {
-            if e.state.hurt_ticks > 0 || e.dying() {
-                return false;
-            }
-            let hp = e
-                .original
-                .entry("Health".into())
-                .or_insert(Tag::Short(mob.properties().max_health as i16));
-            let Tag::Short(h) = hp else { return false };
-            *h = h.saturating_sub(damage.min(i32::from(i16::MAX)) as i16);
-            let dead = *h <= 0;
-            e.state.hurt_ticks = 10;
-            e.velocity += push;
-            // Mob.hurt: playDeathSound, or playHurtSound when damage > 0.
-            if (dead || damage > 0)
-                && let Some(sound) = EntitySound::hurt(mob, dead, e.state.position, &mut e.rng)
-            {
-                sounds.push(sound);
-            }
-            dead
-        }
+        self.hurt_actor_with(id, mob, Hurt::player(damage, push))
+    }
+    /// `Mob.hurt` with the species overrides. Returns whether this hit killed the
+    /// actor; death drops are spawned here.
+    pub(crate) fn hurt_actor_with(&mut self, id: u64, mob: MobSpecies, h: Hurt) -> bool {
         if mob == MobSpecies::FireflyCluster {
             return false;
         }
@@ -89,9 +69,9 @@ impl Entities {
         macro_rules! hit_group {
             ($group:expr) => {
                 if let Some(e) = $group.iter_mut().find(|e| e.state.id == id)
-                    && hit(e, mob, damage, push, &mut self.sounds)
+                    && e.hit(mob, h, &mut self.sounds)
                 {
-                    death = Some((e.state.position, e.original.clone(), e.rng.next_long()));
+                    death = Some(e.death_drops(mob));
                 }
             };
         }
@@ -99,56 +79,68 @@ impl Entities {
         hit_group!(self.hostiles);
         hit_group!(self.extra);
         let dead = death.is_some();
-        if let Some((position, data, seed)) = death {
-            let mut r = JavaRandom::new(seed);
-            let size = match data.get("Size") {
-                Some(Tag::Int(n)) => n.saturating_add(1).clamp(1, 4),
-                _ => 1,
-            };
-            if mob != MobSpecies::Slime || size == 1 {
-                use MobSpecies::*;
-                let drops: &[(u16, i32, i32)] = match mob {
-                    Zombie | ArmoredZombie | Giant | ZombiePigman => &[(16504, 0, 2)],
-                    Creeper => &[(16417, 0, 2)],
-                    Skeleton => &[(16390, 0, 2), (16480, 0, 2)],
-                    Spider | Scorpion => &[(16415, 0, 2)],
-                    Slime => &[(16469, 0, 2)],
-                    Ghast => &[(16417, 3, 8)],
-                    Snowman => &[(16460, 0, 2)],
-                    Pig => &[(16447, 1, 2)],
-                    Cow => &[(16462, 1, 5)],
-                    Chicken => &[(16416, 0, 2)],
-                    Squid => &[(16479, 1, 3)],
-                    Deer => &[(16550, 1, 2)],
-                    Sheep if data.get("Sheared") != Some(&Tag::Byte(1)) => &[(110, 1, 1)],
-                    _ => &[],
-                };
-                for &(id, min, max) in drops {
-                    for _ in 0..min + r.next_int_bounded(max - min + 1) {
-                        let meta = if id == 110
-                            && let Some(Tag::Byte(color)) = data.get("Color")
-                        {
-                            i16::from(*color & 15)
-                        } else {
-                            0
-                        };
-                        self.spawn(
-                            EntityKind::Dropped(ItemStack { id, meta, count: 1 }),
-                            position,
-                            DVec3::Y * 0.2,
-                        );
-                    }
-                }
-                if mob == Pig && data.get("Saddle") == Some(&Tag::Byte(1)) {
-                    self.spawn(
-                        EntityKind::Dropped(ItemStack::new(16457, 1)),
-                        position,
-                        DVec3::Y * 0.2,
-                    );
-                }
-            }
+        if let Some(d) = death {
+            self.drop_loot(mob, d, h.attacker);
         }
         dead
+    }
+    pub(super) fn drop_loot(&mut self, mob: MobSpecies, d: DeathDrops, killer: Attacker) {
+        let DeathDrops {
+            position,
+            data,
+            seed,
+            burning,
+        } = d;
+        let mut r = JavaRandom::new(seed);
+        let size = match data.get("Size") {
+            Some(Tag::Int(n)) => n.saturating_add(1).clamp(1, 4),
+            _ => 1,
+        };
+        if mob == MobSpecies::Slime && size != 1 {
+            return;
+        }
+        let _ = killer;
+        use MobSpecies::*;
+        let drops: &[(u16, i32, i32)] = match mob {
+            Zombie | ArmoredZombie | Giant | ZombiePigman => &[(16504, 0, 2)],
+            Creeper => &[(16417, 0, 2)],
+            Skeleton => &[(16390, 0, 2), (16480, 0, 2)],
+            Spider | Scorpion => &[(16415, 0, 2)],
+            Slime => &[(16469, 0, 2)],
+            Ghast => &[(16417, 3, 8)],
+            Snowman => &[(16460, 0, 2)],
+            Pig => &[(16447, 1, 2)],
+            Cow => &[(16462, 1, 5)],
+            Chicken => &[(16416, 0, 2)],
+            Squid => &[(16479, 1, 3)],
+            Deer => &[(16550, 1, 2)],
+            Sheep if data.get("Sheared") != Some(&Tag::Byte(1)) => &[(110, 1, 1)],
+            _ => &[],
+        };
+        let _ = burning;
+        for &(id, min, max) in drops {
+            for _ in 0..min + r.next_int_bounded(max - min + 1) {
+                let meta = if id == 110
+                    && let Some(Tag::Byte(color)) = data.get("Color")
+                {
+                    i16::from(color & 15)
+                } else {
+                    0
+                };
+                self.spawn(
+                    EntityKind::Dropped(ItemStack { id, meta, count: 1 }),
+                    position,
+                    DVec3::Y * 0.2,
+                );
+            }
+        }
+        if mob == Pig && data.get("Saddle") == Some(&Tag::Byte(1)) {
+            self.spawn(
+                EntityKind::Dropped(ItemStack::new(16457, 1)),
+                position,
+                DVec3::Y * 0.2,
+            );
+        }
     }
     pub(super) fn split_slime(&mut self, position: DVec3, size: i32, r: &mut JavaRandom) {
         for j in 0..1 + r.next_int_bounded(4) {
@@ -591,7 +583,16 @@ impl Entities {
             }
         }
         for (id, k, d, v) in hits {
-            self.hurt_actor(id, k, d, v);
+            self.hurt_actor_with(
+                id,
+                k,
+                Hurt {
+                    damage: d,
+                    kind: Some(DamageType::Blast),
+                    attacker: Attacker::Other,
+                    push: v,
+                },
+            );
         }
     }
 }

@@ -126,9 +126,28 @@ pub(super) fn tick_projectile(
             }
             Some(distance)
         } else if let Some((distance, id, k)) = actor {
-            effects
-                .hits
-                .push((id, k, damage, dir * 0.4, owner == Some(0)));
+            // Projectiles hurt with their owner as the attacker.
+            let attacker = match owner {
+                Some(0) => crate::entities::Attacker::Player,
+                Some(owner) => targets
+                    .iter()
+                    .find(|(i, _, _)| *i == owner)
+                    .map_or(crate::entities::Attacker::None, |(_, s, _)| {
+                        crate::entities::Attacker::Mob(*s)
+                    }),
+                None if arrow => crate::entities::Attacker::Arrow,
+                None => crate::entities::Attacker::None,
+            };
+            effects.hits.push((
+                id,
+                k,
+                crate::entities::Hurt {
+                    damage,
+                    kind: Some(crate::entities::DamageType::Combat),
+                    attacker,
+                    push: dir * 0.4,
+                },
+            ));
             Some(distance)
         } else {
             None

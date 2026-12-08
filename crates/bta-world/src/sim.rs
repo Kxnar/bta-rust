@@ -274,6 +274,18 @@ impl Sim {
     pub fn weather(&self) -> WeatherSnapshot {
         self.weather_manager.snapshot()
     }
+    /// World state for living-mob updates this tick.
+    pub(crate) fn mob_env(&self) -> crate::entities::MobEnv {
+        let kind = self.world.generator.world_type;
+        let weather = self.weather();
+        crate::entities::MobEnv {
+            sky_darkness: self.sky_darkness(0.),
+            weather: weather.current,
+            weather_power: weather.power,
+            has_sky: kind.has_sky(),
+            nether: kind.is_nether(),
+        }
+    }
     pub fn sky_darkness(&self, partial: f32) -> u8 {
         let kind = self.world.generator.world_type;
         let angle = kind.celestial_angle(&self.seasons, partial);
@@ -904,6 +916,8 @@ impl Sim {
             self.rider_yaw_delta = 0.0;
             self.mounted = None;
         }
+        let env = self.mob_env();
+        self.entities.living_tick(&self.world, &env);
         for (pos, power) in self
             .entities
             .update_hostiles(&self.world, &mut self.player, self.ticks)

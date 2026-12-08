@@ -13,6 +13,9 @@ impl Entity<WorldEntityKind> {
             self.grounded,
             self.ext_bounds(),
         );
+        if matches!(self.state.kind, WorldEntityKind::Mob(_)) {
+            self.write_living(&mut data);
+        }
         Tag::Compound(data)
     }
 }

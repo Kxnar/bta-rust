@@ -13,6 +13,71 @@ fn wolf_alert_range(pos: DVec3) -> Aabb {
     }
 }
 
+/// `MobWolf.ARMOR_MATERIALS`: wolf body armor IDs and their player armor material.
+pub(crate) fn wolf_armor_material(id: u16) -> Option<crate::inventory::ArmorPiece> {
+    // Leather, chainmail, iron, diamond, gold, steel: the chestplate of each material.
+    let chest = match id {
+        16556 => 16427,
+        16557 => 16431,
+        16558 => 16435,
+        16559 => 16439,
+        16560 => 16443,
+        16561 => 16490,
+        _ => return None,
+    };
+    let mut piece = crate::inventory::armor_properties(chest)?;
+    // WolfArmorShape.BODY: protection value 10 and durability modifier 1.
+    piece.weight = 10. / 20.;
+    let material_durability = match id {
+        16556 => 180,
+        16557 => 240,
+        16558 => 200,
+        16559 => 800,
+        16560 => 120,
+        _ => 1200,
+    };
+    piece.durability = material_durability;
+    Some(piece)
+}
+
+/// `MobWolf.damageEntity`: body armor reduction, the rounding roll and armor wear.
+pub(in crate::entities) fn wolf_armor_damage<K>(
+    e: &mut Entity<K>,
+    damage: i32,
+    kind: Option<crate::entities::DamageType>,
+) -> i32 {
+    let armor = e.original.get("Armor").and_then(save_state::stack);
+    let piece = armor.and_then(|s| wolf_armor_material(s.id));
+    let mut protection = 1.0f32;
+    if let Some(kind) = kind {
+        if let (Some(i), Some(piece)) = (kind.resist_index(), piece.as_ref()) {
+            protection -= piece.resist[i] * piece.weight;
+        }
+    }
+    let protection = protection.max(0.01);
+    let d = f64::from(damage as f32 * protection);
+    let reduced = if f64::from(e.rng.next_float()) > 0.5 {
+        d.floor()
+    } else {
+        d.ceil()
+    } as i32;
+    let prevented = damage - reduced;
+    if kind.is_some_and(|k| k.damages_armor())
+        && let (Some(mut stack), Some(piece)) = (armor, piece.as_ref())
+    {
+        stack.meta = stack
+            .meta
+            .saturating_add(((f64::from(prevented) / 4.).ceil()) as i16);
+        if stack.meta > piece.durability {
+            e.original.remove("Armor");
+        } else {
+            let tag = save_state::write_stack(stack, e.original.get("Armor"));
+            e.original.insert("Armor".into(), Tag::Compound(tag));
+        }
+    }
+    reduced
+}
+
 pub(crate) fn local_owner(world: &World) -> Option<u128> {
     let id = world.storage.as_ref()?.level.last_player_uuid.as_ref()?;
     u128::from_str_radix(&id.replace('-', ""), 16).ok()
@@ -224,9 +289,16 @@ pub(super) fn tick_wolf(
     e.wander = e.wander.saturating_sub(1);
     if !sitting && delta.length_squared() < 1.5 * 1.5 && e.wander == 0 {
         if let Some(&(id, species, _)) = target {
-            effects
-                .hits
-                .push((id, species, 4, delta.normalize_or_zero() * 0.2, false));
+            effects.hits.push((
+                id,
+                species,
+                crate::entities::Hurt {
+                    damage: 4,
+                    kind: Some(crate::entities::DamageType::Combat),
+                    attacker: crate::entities::Attacker::Mob(MobSpecies::Wolf),
+                    push: delta.normalize_or_zero() * 0.2,
+                },
+            ));
             e.wander = 20;
         } else if pursuing && !is_owner {
             let before = player.health;

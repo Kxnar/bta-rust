@@ -6,11 +6,12 @@ mod projectiles;
 mod species;
 mod wolves;
 pub use species::{MobProperties, MobSpecies, WorldEntityKind};
-pub(crate) use wolves::{local_owner, owned_wolf, tamed_wolf};
+pub(in crate::entities) use wolves::wolf_armor_damage;
+pub(crate) use wolves::{local_owner, owned_wolf, tamed_wolf, wolf_armor_material};
 #[derive(Default)]
 struct TickEffects {
     blasts: Vec<(DVec3, f32, bool)>,
-    hits: Vec<(u64, MobSpecies, i32, DVec3, bool)>,
+    hits: Vec<(u64, MobSpecies, crate::entities::Hurt)>,
     attackers: Vec<(u64, MobSpecies)>,
     hatch: Vec<DVec3>,
 }
@@ -335,8 +336,10 @@ impl Entities {
         for (id, species) in effects.attackers {
             self.alert_wolves(world, player.position, id, species, false);
         }
-        for (id, k, damage, push, from_player) in effects.hits {
-            if self.hurt_actor(id, k, damage, push) && from_player {
+        for (id, k, hurt) in effects.hits {
+            if self.hurt_actor_with(id, k, hurt)
+                && hurt.attacker == crate::entities::Attacker::Player
+            {
                 player.score = player.score.saturating_add(k.kill_score());
             }
         }
