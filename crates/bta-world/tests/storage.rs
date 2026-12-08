@@ -915,3 +915,28 @@ fn missing_height_map_is_recalculated() -> io::Result<()> {
     );
     Ok(())
 }
+
+/// SAVE-41: an unreadable UUID player file falls back to the player embedded
+/// in level.dat instead of blocking the open.
+#[test]
+fn corrupt_player_file_uses_the_embedded_player() -> anyhow::Result<()> {
+    use bta_core::nbt::NbtTag as Tag;
+    let tmp = Temp::new()?;
+    World::create_new(&tmp.0, "Players", FLAT_ORIGIN_SEED, WorldType::Flat)?;
+    let uuid = "01234567-89ab-cdef-0123-456789abcdef";
+    let (name, mut level) = bta_core::nbt::read_gzip_file(tmp.0.join("level.dat"))?;
+    let Tag::Compound(root) = &mut level else {
+        anyhow::bail!("bad level.dat");
+    };
+    let Some(Tag::Compound(data)) = root.get_mut("Data") else {
+        anyhow::bail!("missing Data");
+    };
+    data.insert("LastPlayerUUID".into(), Tag::String(uuid.into()));
+    data.insert("Player".into(), Tag::compound([("Health", Tag::Short(17))]));
+    bta_core::nbt::write_gzip_file(tmp.0.join("level.dat"), &name, &level)?;
+    fs::create_dir_all(tmp.0.join("players"))?;
+    fs::write(tmp.0.join(format!("players/{uuid}.dat")), b"not gzip")?;
+    let sim = Sim::new(World::open_save_dir(&tmp.0)?)?;
+    assert_eq!(sim.player.health, 17);
+    Ok(())
+}

@@ -315,10 +315,10 @@ impl WorldStorage {
     pub(crate) fn read_player(&self) -> io::Result<Option<NbtTag>> {
         if let Some(name) = self.player_name()? {
             let path = self.root.join("players").join(name);
-            match bta_core::nbt::read_gzip_file(path) {
-                Ok((_, t)) => return Ok(Some(t)),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+            // Java `LevelStorageBase.getPlayerData` logs any read failure and
+            // falls back to the `level.dat` player (SAVE-41).
+            if let Ok((_, t)) = bta_core::nbt::read_gzip_file(path) {
+                return Ok(Some(t));
             }
         }
         Ok(self.level.player.clone().map(NbtTag::Compound))
