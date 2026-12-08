@@ -76,6 +76,8 @@ pub(crate) struct DeathDrops {
     pub position: DVec3,
     pub data: Compound,
     pub seed: i64,
+    /// The actor's own random as it was at death, for drops Java rolls from it.
+    pub rng: JavaRandom,
     /// `Entity.isOnFire()` when the actor died.
     pub burning: bool,
 }
@@ -140,6 +142,7 @@ impl<K> Entity<K> {
         DeathDrops {
             position: self.state.position,
             data: self.original.clone(),
+            rng: self.rng.clone(),
             seed: self.rng.next_long(),
             burning: self.burning(mob),
         }
@@ -738,5 +741,151 @@ mod tests {
         assert_eq!(health(&mobs, wolf), 16);
         let armor = mobs.data_mut(wolf).unwrap().get("Armor").cloned().unwrap();
         assert_eq!(armor.get_short("Damage"), Some(1));
+    }
+
+    fn drops(mobs: &Entities) -> Vec<ItemStack> {
+        mobs.list
+            .iter()
+            .filter_map(|e| match e.state.kind {
+                EntityKind::Dropped(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+    fn kill(mobs: &mut Entities, id: u64, mob: MobSpecies, attacker: Attacker) {
+        let hit = Hurt {
+            attacker,
+            ..Hurt::environment(1000, Some(DamageType::Combat))
+        };
+        assert!(mobs.hurt_actor_with(id, mob, hit));
+    }
+
+    /// SIM-04: pigmen drop pork, raw gold or a gold sword, never cloth.
+    #[test]
+    fn pigmen_drop_their_own_loot() {
+        let mut mobs = Entities::default();
+        for i in 0..200 {
+            let id = spawn(
+                &mut mobs,
+                MobSpecies::ZombiePigman,
+                DVec3::new(f64::from(i), 7., 0.),
+            );
+            kill(&mut mobs, id, MobSpecies::ZombiePigman, Attacker::None);
+        }
+        let loot = drops(&mobs);
+        assert!(
+            loot.iter()
+                .all(|s| matches!(s.id, 16447 | 16510 | 16411) && s.count == 1)
+        );
+        assert!(loot.iter().any(|s| s.id == 16447));
+        assert!(loot.iter().any(|s| s.id == 16510));
+    }
+
+    /// ANIMAL-04: burning pigs, deer and pigmen drop cooked meat.
+    #[test]
+    fn burning_animals_drop_cooked_meat() {
+        let mut mobs = Entities::default();
+        for (mob, cooked) in [
+            (MobSpecies::Pig, 16448),
+            (MobSpecies::Deer, 16551),
+            (MobSpecies::ZombiePigman, 16448),
+        ] {
+            for _ in 0..20 {
+                let id = spawn(&mut mobs, mob, DVec3::new(0.5, 7., 0.5));
+                if let Some(e) = mobs.list.iter_mut().find(|e| e.state.id == id) {
+                    e.fire = 100;
+                }
+                if let Some(e) = mobs.extra.iter_mut().find(|e| e.state.id == id) {
+                    e.fire = 100;
+                }
+                kill(&mut mobs, id, mob, Attacker::Player);
+            }
+            let loot = drops(&mobs);
+            assert!(loot.iter().any(|s| s.id == cooked), "{mob:?}");
+            assert!(
+                !loot.iter().any(|s| matches!(s.id, 16447 | 16550)),
+                "{mob:?}"
+            );
+            mobs.list.clear();
+        }
+    }
+
+    /// SIM-38: a skeleton's kill releases one of the eleven creeper discs.
+    #[test]
+    fn creepers_killed_by_skeletons_drop_a_disc() {
+        let mut mobs = Entities::default();
+        let creeper = spawn(&mut mobs, MobSpecies::Creeper, DVec3::new(0.5, 7., 0.5));
+        kill(&mut mobs, creeper, MobSpecies::Creeper, Attacker::Player);
+        assert!(drops(&mobs).iter().all(|s| s.id == 16417));
+        let creeper = spawn(&mut mobs, MobSpecies::Creeper, DVec3::new(0.5, 7., 0.5));
+        kill(
+            &mut mobs,
+            creeper,
+            MobSpecies::Creeper,
+            Attacker::Mob(MobSpecies::Skeleton),
+        );
+        // The disc rolls from the creeper's random after its death sound.
+        let discs: Vec<_> = drops(&mobs).into_iter().filter(|s| s.id != 16417).collect();
+        assert_eq!(discs.len(), 1);
+        assert!((18384..=18394).contains(&discs[0].id) && discs[0].count == 1);
+    }
+
+    /// SIM-39: a player's ghast kill sends single gunpowder homing to the player.
+    #[test]
+    fn player_ghast_kills_send_gunpowder_home() {
+        let world = flat();
+        let mut mobs = Entities::default();
+        let ghast = spawn(&mut mobs, MobSpecies::Ghast, DVec3::new(8.5, 20., 2.5));
+        kill(&mut mobs, ghast, MobSpecies::Ghast, Attacker::Player);
+        assert!((3..=8).contains(&mobs.list.len()));
+        assert!(
+            mobs.list
+                .iter()
+                .all(|e| e.homing == Some(0) && e.pickup_delay == 20)
+        );
+        assert!(drops(&mobs).iter().all(|s| *s == ItemStack::new(16417, 1)));
+
+        let player = DVec3::new(8.5, 4., 13.5);
+        let start = mobs.list[0].state.position.distance(player);
+        let mut inv = crate::inventory::Inventory::default();
+        let reg = bta_core::registry::RegistryBundle::default();
+        let mut closest = start;
+        for _ in 0..40 {
+            mobs.tick(&world, player, &mut inv, &reg);
+            if let Some(e) = mobs.list.first() {
+                closest = closest.min(e.state.position.distance(player));
+            }
+        }
+        assert!(closest < 3., "{start} -> {closest}");
+
+        // Another killer gets the whole stack at the ghast.
+        let mut mobs = Entities::default();
+        let ghast = spawn(&mut mobs, MobSpecies::Ghast, DVec3::new(8.5, 20., 8.5));
+        kill(&mut mobs, ghast, MobSpecies::Ghast, Attacker::None);
+        let stack = drops(&mobs);
+        assert_eq!(stack.len(), 1);
+        assert!(stack[0].id == 16417 && (3..=8).contains(&stack[0].count));
+        assert_eq!(mobs.list[0].homing, None);
+    }
+
+    /// ANIMAL-13: a dead wolf drops its carried item and armor.
+    #[test]
+    fn dead_wolves_drop_carried_items_and_armor() {
+        let mut mobs = Entities::default();
+        let wolf = spawn(&mut mobs, MobSpecies::Wolf, DVec3::new(0.5, 7., 0.5));
+        let data = &mut mobs.extra[0].original;
+        data.insert(
+            "HeldItem".into(),
+            Tag::Compound(save_state::write_stack(ItemStack::new(18395, 1), None)),
+        );
+        data.insert(
+            "Armor".into(),
+            Tag::Compound(save_state::write_stack(ItemStack::new(16556, 1), None)),
+        );
+        kill(&mut mobs, wolf, MobSpecies::Wolf, Attacker::Player);
+        // The killing blow wears the armor before it drops.
+        let loot = drops(&mobs);
+        assert_eq!(loot[0], ItemStack::new(18395, 1));
+        assert_eq!((loot[1].id, loot.len()), (16556, 2));
     }
 }

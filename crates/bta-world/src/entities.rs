@@ -145,6 +145,8 @@ struct Entity<K = EntityKind> {
     pending_cactus: bool,
     /// `random.fizz` from a burning mob that `Entity.move` put out this tick.
     pending_fizz: Option<f32>,
+    /// `EntityItemHoming.homingTicks` for a drop flying to the player.
+    homing: Option<u16>,
 }
 struct MobFeedback<'a> {
     world: &'a World,
@@ -475,6 +477,9 @@ impl Entities {
                 }
             }
             e.advance(world, player, body, mob, chicken);
+            if e.homing.is_some() {
+                e.home_toward(player);
+            }
             if let EntityKind::Dropped(item) = &mut e.state.kind {
                 let d = e.state.position - player;
                 if e.pickup_delay == 0
@@ -599,6 +604,7 @@ impl<K> Entity<K> {
             pending_fall: 0,
             pending_cactus: false,
             pending_fizz: None,
+            homing: None,
         }
     }
     /// `Mob(World)`: every new mob rolls `random.nextInt(255)` as its skin variant.
@@ -725,6 +731,11 @@ impl<K> Entity<K> {
         }
         let pre_vel = self.velocity;
         let old_y = self.state.position.y;
+        if self.homing.is_some_and(|t| t > 10) {
+            // Entity.move with noPhysics.
+            self.state.position += self.velocity;
+            return;
+        }
         let m = move_body(
             world,
             body,

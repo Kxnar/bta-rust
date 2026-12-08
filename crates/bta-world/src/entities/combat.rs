@@ -130,39 +130,93 @@ impl Entities {
         }
     }
     pub(super) fn drop_loot(&mut self, mob: MobSpecies, d: DeathDrops, killer: Attacker) {
+        use MobSpecies::*;
         let DeathDrops {
             position,
             data,
             seed,
+            mut rng,
             burning,
         } = d;
+        let drop = |entities: &mut Self, stack: ItemStack| {
+            entities.spawn(EntityKind::Dropped(stack), position, DVec3::Y * 0.2);
+        };
+        // MobPig and MobWolf drop their saddle, carried item and armor first.
+        if mob == Pig && data.get("Saddle") == Some(&Tag::Byte(1)) {
+            drop(self, ItemStack::new(16457, 1));
+        }
+        if mob == Wolf {
+            for key in ["HeldItem", "Armor"] {
+                if let Some(stack) = data
+                    .get(key)
+                    .and_then(save_state::stack)
+                    .filter(|s| s.count > 0)
+                {
+                    drop(self, stack);
+                }
+            }
+        }
+        if mob == Ghast {
+            // MobGhast.onDeath rolls the yield from its own random; a player's kill
+            // sends each gunpowder homing toward them.
+            let count = rng.next_int_bounded(6) + 3;
+            if killer == Attacker::Player {
+                for _ in 0..count {
+                    let velocity = DVec3::new(
+                        f64::from((rng.next_float() - 0.5) * 0.8),
+                        f64::from(rng.next_float() * 0.8),
+                        f64::from((rng.next_float() - 0.5) * 0.8),
+                    );
+                    self.spawn_homing(ItemStack::new(16417, 1), position, velocity);
+                }
+            } else {
+                drop(self, ItemStack::new(16417, count as u16));
+            }
+            return;
+        }
+        // Java rolls yields from each loot object's unseeded random; this seed keeps
+        // replays deterministic.
         let mut r = JavaRandom::new(seed);
         let size = match data.get("Size") {
             Some(Tag::Int(n)) => n.saturating_add(1).clamp(1, 4),
             _ => 1,
         };
-        if mob == MobSpecies::Slime && size != 1 {
+        if mob == Slime && size != 1 {
             return;
         }
-        let _ = killer;
-        use MobSpecies::*;
+        let pigman: Option<[(u16, i32, i32); 1]>;
         let drops: &[(u16, i32, i32)] = match mob {
-            Zombie | ArmoredZombie | Giant | ZombiePigman => &[(16504, 0, 2)],
+            ZombiePigman => {
+                // MobZombiePig.getMobDrops: Java rolls `world.rand`.
+                let roll = r.next_float();
+                pigman = (roll >= 0.5).then(|| {
+                    let id = match roll {
+                        _ if roll < 0.95 && burning => 16448,
+                        _ if roll < 0.95 => 16447,
+                        _ if roll < 0.99 => 16510,
+                        _ => 16411,
+                    };
+                    [(id, 0, 1)]
+                });
+                pigman.as_ref().map_or(&[], |d| d.as_slice())
+            }
+            Zombie | ArmoredZombie | Giant => &[(16504, 0, 2)],
             Creeper => &[(16417, 0, 2)],
             Skeleton => &[(16390, 0, 2), (16480, 0, 2)],
             Spider | Scorpion => &[(16415, 0, 2)],
             Slime => &[(16469, 0, 2)],
-            Ghast => &[(16417, 3, 8)],
             Snowman => &[(16460, 0, 2)],
+            // MobPig and MobDeer switch to cooked meat while burning.
+            Pig if burning => &[(16448, 1, 2)],
             Pig => &[(16447, 1, 2)],
             Cow => &[(16462, 1, 5)],
             Chicken => &[(16416, 0, 2)],
             Squid => &[(16479, 1, 3)],
+            Deer if burning => &[(16551, 1, 2)],
             Deer => &[(16550, 1, 2)],
             Sheep if data.get("Sheared") != Some(&Tag::Byte(1)) => &[(110, 1, 1)],
             _ => &[],
         };
-        let _ = burning;
         for &(id, min, max) in drops {
             for _ in 0..min + r.next_int_bounded(max - min + 1) {
                 let meta = if id == 110
@@ -172,19 +226,13 @@ impl Entities {
                 } else {
                     0
                 };
-                self.spawn(
-                    EntityKind::Dropped(ItemStack { id, meta, count: 1 }),
-                    position,
-                    DVec3::Y * 0.2,
-                );
+                drop(self, ItemStack { id, meta, count: 1 });
             }
         }
-        if mob == Pig && data.get("Saddle") == Some(&Tag::Byte(1)) {
-            self.spawn(
-                EntityKind::Dropped(ItemStack::new(16457, 1)),
-                position,
-                DVec3::Y * 0.2,
-            );
+        // MobCreeper.onDeath: a skeleton's kill adds one of the eleven discs.
+        if mob == Creeper && killer == Attacker::Mob(Skeleton) {
+            let disc = 18384 + rng.next_int_bounded(11) as u16;
+            drop(self, ItemStack::new(disc, 1));
         }
     }
     pub(super) fn split_slime(&mut self, position: DVec3, size: i32, r: &mut JavaRandom) {
@@ -685,5 +733,44 @@ impl EntitySound {
             volume,
             pitch,
         })
+    }
+}
+
+impl Entities {
+    /// `new EntityItemHoming(world, x, y, z, stack, killer)`: pickup delay 20.
+    pub(super) fn spawn_homing(&mut self, stack: ItemStack, position: DVec3, velocity: DVec3) {
+        self.spawn(EntityKind::Dropped(stack), position, velocity);
+        let e = self.list.last_mut().expect("spawned item");
+        e.pickup_delay = 20;
+        e.homing = Some(0);
+    }
+}
+impl Entity {
+    /// The end of `EntityItemHoming.tick`: steer toward the player's body centre.
+    /// `player` is at the feet; Java's `Player.y` is 1.62 higher, plus half its height.
+    pub(super) fn home_toward(&mut self, player: DVec3) {
+        let Some(ticks) = self.homing.as_mut() else {
+            return;
+        };
+        *ticks = ticks.saturating_add(1);
+        let t = f64::from(*ticks);
+        let d = player + DVec3::Y * (1.62 + 0.9) - self.state.position;
+        let distance = f64::from((d.length_squared() as f32).sqrt());
+        if !(distance < 64. && distance > 0.1) {
+            return;
+        }
+        let acceleration = (0.02 + t * 0.01).min(0.5);
+        let noise = DVec3::new(
+            (f64::from(self.rng.next_float()) - 0.5) * 0.2,
+            (f64::from(self.rng.next_float()) - 0.5) * 0.2,
+            (f64::from(self.rng.next_float()) - 0.5) * 0.2,
+        );
+        self.velocity += (d / distance + noise) * acceleration;
+        self.velocity.y += (t * 0.002).min(0.02);
+        let speed = f64::from((self.velocity.length_squared() as f32).sqrt());
+        let max = (0.2 + t * 0.05).min(1.2);
+        if speed > max {
+            self.velocity = self.velocity / speed * max;
+        }
     }
 }
