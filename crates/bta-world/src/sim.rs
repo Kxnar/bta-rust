@@ -9,6 +9,7 @@ mod mechanics;
 mod paintings;
 mod persistence;
 mod progression;
+mod scheduler;
 mod signs;
 mod spawning;
 mod tiles;
@@ -93,8 +94,11 @@ pub struct Sim {
     feedback: Vec<String>,
     pub screen: Option<Screen>,
     pub ticks: u64,
-    pending: BTreeSet<BlockPos>,
-    fluid_ticks: std::collections::BTreeMap<(BlockPos, u16), u64>,
+    /// `World.tickNextTickList`.
+    block_ticks: scheduler::TickQueue,
+    /// Falling blocks created by scheduled updates join the entity list after
+    /// this step's entity pass, as `World.entityJoinedWorld` does.
+    falling_spawns: Vec<(BlockPos, u16)>,
     /// `PlayerController.destroyDelay`: ticks before the next block can be mined.
     destroy_delay: u8,
     clouds: atmosphere::Clouds,
@@ -121,7 +125,6 @@ pub struct Sim {
     cave_sound: Option<(BlockPos, f32)>,
     particles: effects::ParticleQueue,
     game_rules: bta_core::nbt::Compound,
-    circuit_ticks: std::collections::BTreeMap<(BlockPos, u16), u64>,
     powered_doors: BTreeSet<BlockPos>,
     button_releases: BTreeMap<BlockPos, u64>,
     original_player: bta_core::nbt::NbtTag,
@@ -132,22 +135,6 @@ pub(crate) fn column(p: DVec3) -> ChunkPos {
         z: (p.z.floor() as i32) >> 4,
     }
 }
-fn take_due_ticks(
-    scheduled: &mut BTreeMap<(BlockPos, u16), u64>,
-    now: u64,
-) -> Vec<(BlockPos, u16)> {
-    let mut due = Vec::new();
-    scheduled.retain(|&key, deadline| {
-        if *deadline <= now {
-            due.push(key);
-            false
-        } else {
-            true
-        }
-    });
-    due
-}
-
 impl Sim {
     /// Make entities from newly loaded chunks available before the next simulation step.
     pub fn sync_chunk_entities(&mut self) {
@@ -231,7 +218,6 @@ impl Sim {
             cave_sound: None,
             particles: Default::default(),
             game_rules: Default::default(),
-            circuit_ticks: Default::default(),
             powered_doors: Default::default(),
             button_releases: Default::default(),
             world,
@@ -254,8 +240,8 @@ impl Sim {
             feedback: Vec::new(),
             screen: None,
             ticks: 0,
-            pending: Default::default(),
-            fluid_ticks: Default::default(),
+            block_ticks: Default::default(),
+            falling_spawns: Vec::new(),
             destroy_delay: 0,
         };
         if sim.dimension == 1 {
@@ -473,47 +459,16 @@ impl Sim {
             }
         }
     }
+    /// Block reactions and `World.tickPendingTicks` for one tick.
+    ///
+    /// Changes made before the world tick (player actions, entities, random
+    /// ticks and machines of the previous step) happened at Java runtime
+    /// `ticks - 1`, when the synchronous neighbor callbacks would have
+    /// scheduled their updates. Changes made by scheduled updates happen at
+    /// `ticks`.
     fn scheduled_blocks(&mut self) -> Vec<BlockPos> {
-        let mut changed = self.world.take_changes();
-        let activators = self.update_circuits(&mut changed);
-        for p in changed {
-            let id = self.world.block(p);
-            if block_props::is_button(id) && self.world.meta(p) & 8 != 0 {
-                self.button_releases
-                    .entry(p)
-                    .or_insert(self.ticks + if matches!(id, 471 | 472) { 10 } else { 20 });
-            } else {
-                self.button_releases.remove(&p);
-            }
-            for q in std::iter::once(p).chain(Direction::ALL.map(|d| p.offset(d))) {
-                self.check_cane_support(q);
-                self.neighborhood_fluids(q);
-                if self.world.block(q) == FIRE {
-                    self.circuit_ticks
-                        .entry((q, FIRE))
-                        .or_insert(self.ticks + 40);
-                }
-                if self.world.block(q) == 700 {
-                    let delay = 60 - self.drop_rng.next_int_bounded(10)
-                        + self.drop_rng.next_int_bounded(10);
-                    self.circuit_ticks
-                        .entry((q, 700))
-                        .or_insert(self.ticks + delay as u64);
-                }
-                let id = self.world.block(q);
-                let (flow, delay) = match id {
-                    FLUID_WATER_FLOWING | FLUID_WATER_STILL => (FLUID_WATER_FLOWING, 5),
-                    FLUID_LAVA_FLOWING | FLUID_LAVA_STILL => (FLUID_LAVA_FLOWING, 30),
-                    _ => {
-                        self.pending.insert(q);
-                        continue;
-                    }
-                };
-                self.fluid_ticks
-                    .entry((q, flow))
-                    .or_insert(self.ticks + delay - 1);
-            }
-        }
+        let mut activators = Vec::new();
+        self.react_to_changes(self.ticks.saturating_sub(1), &mut activators);
         self.button_releases.retain(|&p, deadline| {
             if *deadline > self.ticks {
                 return true;
@@ -525,69 +480,188 @@ impl Sim {
             }
             false
         });
-        let due = take_due_ticks(&mut self.fluid_ticks, self.ticks);
-        for (p, flow) in due {
-            let id = self.world.block(p);
-            if id == flow || id == flow + 1 {
-                self.flow(p, flow);
-            }
-        }
-        if !self.ticks.is_multiple_of(4) {
-            return activators;
-        }
-        for p in std::mem::take(&mut self.pending) {
-            let id = self.world.block(p);
-            let down = p.offset(Direction::Down);
-            match id {
-                SAND | GRAVEL
-                    if self.world.contains(down)
-                        && self.world.blocks.is_replaceable(self.world.block(down)) =>
-                {
-                    let m = self.world.meta(p);
-                    self.world.set_block(p, AIR, 0);
-                    let handle = self.entities.spawn_extended(
-                        entities::WorldEntityKind::FallingBlock,
-                        effects::center(p),
-                        DVec3::ZERO,
-                    );
-                    let data = self.entities.data_mut(handle).unwrap();
-                    data.insert("Tile".into(), bta_core::nbt::NbtTag::Short(id as i16));
-                    data.insert(
-                        "TileData".into(),
-                        bta_core::nbt::NbtTag::Short(i16::from(m)),
-                    );
-                    data.insert("hasRemovedBlock".into(), bta_core::nbt::NbtTag::Byte(1));
-                }
-                OVERLAY_PEBBLES if !self.has_pebble_support(p) => {
-                    let count = u16::from(self.world.meta(p)) + 1;
-                    self.world.set_block(p, AIR, 0);
-                    self.drop_stack(
-                        ItemStack::new(AMMO_PEBBLE, count),
-                        effects::center(p),
-                        DVec3::ZERO,
-                    );
-                }
-                TORCH_COAL => {
-                    let dir = match self.world.meta(p) & 7 {
-                        1 => Direction::West,
-                        2 => Direction::East,
-                        3 => Direction::North,
-                        4 => Direction::South,
-                        _ => Direction::Down,
-                    };
-                    if !self.world.blocks.is_solid(self.world.block(p.offset(dir))) {
-                        self.world.set_block(p, AIR, 0);
-                        self.drop_stack(
-                            ItemStack::new(block_item(&self.registry, TORCH_COAL), 1),
-                            DVec3::new(p.x as f64 + 0.5, p.y as f64, p.z as f64 + 0.5),
-                            DVec3::ZERO,
-                        );
-                    }
-                }
-                _ => {}
-            }
-        }
+        self.tick_pending(&mut activators);
+        self.react_to_changes(self.ticks, &mut activators);
         activators
+    }
+    /// Queue a scheduled update the way `World.scheduleBlockUpdate` does:
+    /// only when every chunk within eight blocks is loaded, and never twice
+    /// for the same position and block.
+    pub(super) fn schedule_tick(&mut self, p: BlockPos, id: u16, deadline: u64) {
+        if self.area_loaded(p, 8) {
+            self.block_ticks.schedule(p, id, deadline);
+        }
+    }
+    #[cfg(test)]
+    pub(crate) fn scheduled_deadline(&self, p: BlockPos, id: u16) -> Option<u64> {
+        self.block_ticks.deadline(p, id)
+    }
+    /// `World.areBlocksLoaded` over the columns within `radius` of `p`.
+    pub(super) fn area_loaded(&self, p: BlockPos, radius: i32) -> bool {
+        let (x0, x1) = ((p.x - radius) >> 4, (p.x + radius) >> 4);
+        let (z0, z1) = ((p.z - radius) >> 4, (p.z + radius) >> 4);
+        (x0..=x1).all(|x| (z0..=z1).all(|z| self.world.has_chunk(ChunkPos { x, z })))
+    }
+    /// `World.tickPendingTicks(false)`: at most 1,000 due entries in deadline
+    /// and creation order, each skipped unless its neighborhood is loaded and
+    /// the block is unchanged.
+    fn tick_pending(&mut self, activators: &mut Vec<BlockPos>) {
+        let count = self.block_ticks.len().min(scheduler::MAX_TICKS_PER_STEP);
+        for _ in 0..count {
+            let Some((p, id)) = self.block_ticks.pop_due(self.ticks) else {
+                break;
+            };
+            let here = self.world.block(p);
+            // Rust keeps still fluid in place until its scheduled flow, where
+            // BlockLogicFluidStill would already have become the flowing block.
+            let fluid = matches!(id, FLUID_WATER_FLOWING | FLUID_LAVA_FLOWING) && here == id + 1;
+            if !self.area_loaded(p, 8) || here != id && !fluid {
+                continue;
+            }
+            self.scheduled_update(p, id, activators);
+        }
+    }
+    /// Apply neighbor callbacks for every changed block until the world
+    /// settles. Java runs these synchronously inside `setBlock`.
+    fn react_to_changes(&mut self, base: u64, activators: &mut Vec<BlockPos>) {
+        for _ in 0..16 {
+            let mut changed = self.world.take_changes();
+            if changed.is_empty() {
+                return;
+            }
+            self.circuit_reactions(&mut changed, base, activators);
+            for p in changed {
+                let id = self.world.block(p);
+                if block_props::is_button(id) && self.world.meta(p) & 8 != 0 {
+                    self.button_releases
+                        .entry(p)
+                        .or_insert(base + if matches!(id, 471 | 472) { 10 } else { 20 });
+                } else {
+                    self.button_releases.remove(&p);
+                }
+                for q in std::iter::once(p).chain(Direction::ALL.map(|d| p.offset(d))) {
+                    self.neighbor_changed(q, base);
+                }
+            }
+        }
+    }
+    /// `onNeighborChanged` (and `onPlacedByWorld` for the changed block itself).
+    fn neighbor_changed(&mut self, q: BlockPos, base: u64) {
+        self.check_cane_support(q);
+        self.neighborhood_fluids(q);
+        let id = self.world.block(q);
+        match id {
+            FIRE => self.schedule_tick(q, FIRE, base + 40),
+            700 => {
+                if !self.block_ticks.contains(q, 700) {
+                    let delay = 60 - self.drop_rng.next_int_bounded(10)
+                        + self.drop_rng.next_int_bounded(10);
+                    self.schedule_tick(q, 700, base + delay as u64);
+                }
+            }
+            FLUID_WATER_FLOWING | FLUID_WATER_STILL => {
+                self.schedule_tick(q, FLUID_WATER_FLOWING, base + 5)
+            }
+            FLUID_LAVA_FLOWING | FLUID_LAVA_STILL => {
+                self.schedule_tick(q, FLUID_LAVA_FLOWING, base + 30)
+            }
+            // BlockLogicFallingBlock.tickDelay
+            SAND | GRAVEL => self.schedule_tick(q, id, base + 3),
+            OVERLAY_PEBBLES if !self.has_pebble_support(q) => {
+                let count = u16::from(self.world.meta(q)) + 1;
+                self.world.set_block(q, AIR, 0);
+                self.drop_stack(
+                    ItemStack::new(AMMO_PEBBLE, count),
+                    effects::center(q),
+                    DVec3::ZERO,
+                );
+            }
+            TORCH_COAL | REDSTONE_TORCH_IDLE | REDSTONE_TORCH_ACTIVE => self.torch_support(q, id),
+            REPEATER_IDLE | REPEATER_ACTIVE | 512 => {
+                // BlockLogicRepeater/BlockLogicTimer.onNeighborChanged: drop
+                // the device when the block below no longer supports it.
+                if !self
+                    .world
+                    .blocks
+                    .is_solid(self.world.block(q.offset(Direction::Down)))
+                {
+                    self.world.set_block(q, AIR, 0);
+                    let item = if id == 512 { 16524 } else { 16484 };
+                    self.drop_mined_item(q, ItemStack::new(item, 1));
+                }
+            }
+            _ => {}
+        }
+    }
+    /// `BlockLogicTorch.onNeighborChanged`: a torch whose supporting face is
+    /// gone (or whose metadata names no face) drops at once.
+    fn torch_support(&mut self, q: BlockPos, id: u16) {
+        let dir = match self.world.meta(q) & 7 {
+            1 => Direction::West,
+            2 => Direction::East,
+            3 => Direction::North,
+            4 => Direction::South,
+            5 => Direction::Down,
+            // Older Rust saves wrote floor torches with metadata 0.
+            0 if id == TORCH_COAL => Direction::Down,
+            _ => {
+                self.drop_torch(q, id);
+                return;
+            }
+        };
+        if !self.world.blocks.is_solid(self.world.block(q.offset(dir))) {
+            self.drop_torch(q, id);
+        }
+    }
+    fn drop_torch(&mut self, q: BlockPos, id: u16) {
+        self.world.set_block(q, AIR, 0);
+        let item = if id == TORCH_COAL {
+            TORCH_COAL
+        } else {
+            REDSTONE_TORCH_ACTIVE
+        };
+        self.drop_mined_item(q, ItemStack::new(block_item(&self.registry, item), 1));
+    }
+    /// `BlockLogicFallingBlock.tryToFall`.
+    fn try_to_fall(&mut self, p: BlockPos, id: u16) {
+        let can_fall = |w: &World, q: BlockPos| {
+            let below = w.block(q);
+            below == AIR || w.blocks.is_replaceable(below)
+        };
+        if !can_fall(&self.world, p.offset(Direction::Down)) {
+            return;
+        }
+        if self.area_loaded(p, 32) {
+            self.falling_spawns.push((p, id));
+            return;
+        }
+        // Without the 32-block neighborhood Java drops the block at once and,
+        // as in BTA 8.0.1, writes it into the first cell that stops the fall.
+        self.world.set_block(p, AIR, 0);
+        let mut check = p.offset(Direction::Down);
+        while can_fall(&self.world, check) && check.y > 0 {
+            check = check.offset(Direction::Down);
+        }
+        if check.y > 0 {
+            self.world.set_block(check, id, 0);
+        }
+    }
+    fn spawn_falling_blocks(&mut self) {
+        for (p, id) in std::mem::take(&mut self.falling_spawns) {
+            if self.world.block(p) != id {
+                continue;
+            }
+            let handle = self.entities.spawn_extended(
+                entities::WorldEntityKind::FallingBlock,
+                effects::center(p),
+                DVec3::ZERO,
+            );
+            let data = self.entities.data_mut(handle).unwrap();
+            data.insert("Tile".into(), bta_core::nbt::NbtTag::Short(id as i16));
+            // The scheduled fall creates its entity with metadata 0.
+            data.insert("TileData".into(), bta_core::nbt::NbtTag::Short(0));
+            data.insert("hasRemovedBlock".into(), bta_core::nbt::NbtTag::Byte(0));
+        }
     }
     fn flow(&mut self, p: BlockPos, flowing: u16) {
         let still = flowing + 1;
@@ -919,6 +993,7 @@ impl Sim {
         {
             self.explode_with_terrain(pos, size, !from_mob || mob_griefing);
         }
+        self.spawn_falling_blocks();
         for (kind, pos) in self.entities.ambient_particles() {
             self.particle(kind, pos);
         }

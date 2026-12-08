@@ -4,6 +4,10 @@ use super::*;
 fn falling_blocks_water_and_replay() {
     fn play() -> (DVec3, u16, u16, i64) {
         let mut sim = Sim::new(flat()).unwrap();
+        // A falling entity needs every chunk within 32 blocks.
+        sim.world
+            .ensure_chunks((-2..=2).flat_map(|x| (-2..=2).map(move |z| ChunkPos { x, z })))
+            .unwrap();
         sim.world.set_block(p(3, 12, 3), SAND, 0);
         sim.world.set_block(p(8, 7, 8), FLUID_WATER_STILL, 0);
         for tick in 0..28 {

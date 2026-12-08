@@ -200,10 +200,10 @@ fn activator_edges_delay_locks_and_native_basket_drops() {
     assert_ne!(s.world.meta(a) & 8, 0);
     assert_eq!(s.activator(a), Some((slots, 8)));
     s.world.set_block(power, AIR, 0);
+    // The update scheduled two ticks after the edge fires on this step even
+    // though the power is gone (BlockLogicActivator.updateTick).
     s.step(Default::default()).unwrap();
     assert_eq!(s.world.meta(a) & 8, 0);
-    assert_eq!(s.activator(a), Some((slots, 8)));
-    s.step(Default::default()).unwrap();
     assert!(s.basket(front).unwrap().is_empty());
     assert_eq!(s.activator(a), Some((slots, 1)));
     let drops: Vec<_> = s
@@ -353,7 +353,9 @@ fn all_locked_activator_skips_reaction_and_resumes_at_unlocked_slot() {
     s.world.set_block(power, AIR, 0);
     s.step(Default::default()).unwrap();
     s.world.set_block(power, 434, 0);
-    for _ in 0..3 {
+    // The power edge happened before the world tick, so the activator's
+    // two-tick update runs on the second step (Java runtime + 2).
+    for _ in 0..2 {
         s.step(Default::default()).unwrap();
     }
     assert!(s.basket(b).unwrap().is_empty());

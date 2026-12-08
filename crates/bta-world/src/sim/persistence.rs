@@ -177,9 +177,8 @@ impl Sim {
         self.clouds = atmosphere::Clouds::new(self.world.generator.seed);
         self.button_releases.clear();
         self.powered_doors.clear();
-        self.circuit_ticks.clear();
-        self.pending.clear();
-        self.fluid_ticks.clear();
+        self.block_ticks.clear();
+        self.falling_spawns.clear();
         self.mining = None;
         self.screen = None;
         self.save_dirty_chunks()

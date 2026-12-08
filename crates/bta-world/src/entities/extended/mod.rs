@@ -13,6 +13,7 @@ struct TickEffects {
     hits: Vec<(u64, MobSpecies, i32, DVec3, bool)>,
     attackers: Vec<(u64, MobSpecies)>,
     hatch: Vec<DVec3>,
+    drops: Vec<(crate::ItemStack, DVec3)>,
 }
 #[derive(Clone, Debug)]
 pub struct WorldEntity {
@@ -223,31 +224,7 @@ impl Entities {
                     return projectiles::tick_projectile(e, world, player, &targets, &mut effects);
                 }
                 FallingBlock => {
-                    let id = match e.original.get("Tile") {
-                        Some(Tag::Short(id)) => *id as u16 & 0x3fff,
-                        _ => return false,
-                    };
-                    let meta = match e.original.get("TileData") {
-                        Some(Tag::Short(m)) => *m as u8,
-                        _ => 0,
-                    };
-                    if e.original.get("hasRemovedBlock") != Some(&Tag::Byte(1)) {
-                        let q = BlockPos::from_coords(p.to_array());
-                        if world.block(q) == id {
-                            world.set_block(q, crate::ids::AIR, 0);
-                        }
-                        e.original.insert("hasRemovedBlock".into(), Tag::Byte(1));
-                    }
-                    e.velocity.y -= 0.04;
-                    let m = move_body(world, e.ext_bounds(), e.velocity, e.grounded, 0.);
-                    e.state.position += m.delta;
-                    e.velocity *= 0.98;
-                    e.grounded = m.grounded;
-                    if m.grounded {
-                        let q = BlockPos::from_coords(e.state.position.to_array());
-                        if world.blocks.is_replaceable(world.block(q)) {
-                            world.set_block(q, id, meta);
-                        }
+                    if !tick_falling_block(e, world, &mut effects) {
                         return false;
                     }
                 }
@@ -343,6 +320,9 @@ impl Entities {
         for p in effects.hatch {
             self.spawn(EntityKind::Passive(MobKind::Chicken), p, DVec3::ZERO);
         }
+        for (stack, p) in effects.drops {
+            self.spawn(EntityKind::Dropped(stack), p, DVec3::ZERO);
+        }
         effects.blasts
     }
 }
@@ -395,4 +375,116 @@ impl Entity<WorldEntityKind> {
             max_z: p.z + r,
         }
     }
+}
+
+/// `EntityFallingBlock.tick`. Returns false once the entity is removed.
+fn tick_falling_block(
+    e: &mut Entity<WorldEntityKind>,
+    world: &mut World,
+    effects: &mut TickEffects,
+) -> bool {
+    use crate::ids::AIR;
+    let id = match e.original.get("Tile") {
+        Some(Tag::Short(id)) => *id as u16 & 0x3fff,
+        _ => 0,
+    };
+    if id == 0 {
+        return false;
+    }
+    let meta = match e.original.get("TileData") {
+        Some(Tag::Short(m)) => *m as u8,
+        _ => 0,
+    };
+    let mut fall_time = match e.original.get("BtaRustFallTime") {
+        Some(Tag::Int(n)) => *n,
+        _ => 0,
+    };
+    if e.velocity.y <= 0. {
+        fall_time += 1;
+    }
+    e.velocity.y -= 0.04;
+    let m = move_body(world, e.ext_bounds(), e.velocity, e.grounded, 0.);
+    e.state.position += m.delta;
+    e.grounded = m.grounded;
+    if m.delta.x != e.velocity.x {
+        e.velocity.x = 0.;
+    }
+    if m.delta.y != e.velocity.y {
+        e.velocity.y = 0.;
+    }
+    if m.delta.z != e.velocity.z {
+        e.velocity.z = 0.;
+    }
+    e.velocity *= 0.98;
+    let p = e.state.position;
+    // tilePosApprox: MathHelper.round(x - 0.5), floor(y), round(z - 0.5).
+    let round = |v: f64| {
+        let t = v as i32;
+        if v <= f64::from(t) + 0.5 { t } else { t + 1 }
+    };
+    let pos = BlockPos {
+        x: round(p.x - 0.5),
+        y: p.y.floor() as i32,
+        z: round(p.z - 0.5),
+    };
+    let mut removed = e.original.get("hasRemovedBlock") != Some(&Tag::Byte(0));
+    if world.block(pos) == id && !removed {
+        world.set_block(pos, AIR, 0);
+        removed = true;
+        e.original.insert("hasRemovedBlock".into(), Tag::Byte(1));
+    }
+    if e.grounded {
+        let below = world.block(pos.offset(crate::Direction::Down));
+        let own = f64::from(world.blocks.friction(id));
+        let friction = if below != AIR {
+            own * f64::from(world.blocks.friction(below)) * 0.91
+        } else {
+            own * 0.98
+        };
+        e.velocity.x *= friction;
+        e.velocity.z *= friction;
+        e.velocity.y *= -0.5;
+    }
+    e.original
+        .insert("BtaRustFallTime".into(), Tag::Int(fall_time));
+    let in_wall = (0..8).any(|i| {
+        let w = 0.98 * 0.45;
+        let dx = if i & 1 == 0 { -w } else { w };
+        let dy = if i & 2 == 0 { -0.05 } else { 0.05 };
+        let dz = if i & 4 == 0 { -w } else { w };
+        let q = BlockPos::from_coords([p.x + dx, p.y + dy, p.z + dz]);
+        world.blocks.is_opaque(world.block(q))
+    });
+    if !in_wall {
+        if e.velocity.x.hypot(e.velocity.z) >= 0.0625 {
+            return true;
+        }
+        if !e.grounded {
+            if fall_time > 600 {
+                if removed {
+                    effects.drops.push((falling_drop(id), p));
+                }
+                return false;
+            }
+            return true;
+        }
+    }
+    if removed {
+        let below = world.block(pos.offset(crate::Direction::Down));
+        let place = (0..256).contains(&pos.y)
+            && world.blocks.is_replaceable(world.block(pos))
+            && !world.blocks.is_replaceable(below)
+            && world.set_block(pos, id, meta);
+        if !place {
+            effects.drops.push((falling_drop(id), p));
+        } else if let Some(tile) = e.original.get("TileEntity") {
+            world.restore_tile(pos, tile.clone());
+        }
+    }
+    false
+}
+
+/// `getBreakResult(SILK_TOUCH)` for the carried falling blocks.
+fn falling_drop(id: u16) -> crate::ItemStack {
+    crate::ItemStack::new(id, 1)
 }

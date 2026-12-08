@@ -12,6 +12,15 @@ pub(crate) fn repeater_input(meta: u8) -> Direction {
         Direction::East,
     ][usize::from(meta & 3)]
 }
+/// `TileEntityTimer.tick`: the metadata after a clock tick, if the timer
+/// switches. Java uses the signed remainder of the total world time.
+pub(crate) fn timer_meta(m: u8, time: i64) -> Option<u8> {
+    let interval = 2 * i64::from(1 + ((m >> 2) & 3));
+    (time % interval == 0).then(|| {
+        let output = if time % (interval * 2) == 0 { 0 } else { 2 };
+        m & 0xc | output | m & 1
+    })
+}
 pub(crate) fn support(meta: u8) -> Direction {
     match meta & 15 {
         1 => Direction::West,

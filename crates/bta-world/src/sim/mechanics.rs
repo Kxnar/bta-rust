@@ -2,56 +2,87 @@ use super::*;
 use crate::redstone::{powered, propagate, repeater_input, signal, support};
 
 impl Sim {
-    pub(super) fn update_circuits(&mut self, changed: &mut BTreeSet<BlockPos>) -> Vec<BlockPos> {
-        let mut activators = Vec::new();
-        let due = take_due_ticks(&mut self.circuit_ticks, self.ticks);
-        for (p, id) in due {
-            if self.world.block(p) != id {
-                continue;
+    /// `Block.updateTick` for an entry popped from the scheduled-tick queue.
+    pub(super) fn scheduled_update(
+        &mut self,
+        p: BlockPos,
+        id: u16,
+        activators: &mut Vec<BlockPos>,
+    ) {
+        let m = self.world.meta(p);
+        let now = self.ticks;
+        let result = match id {
+            REDSTONE_TORCH_ACTIVE | REDSTONE_TORCH_IDLE => {
+                let d = support(m & 7);
+                if signal(&self.world, p.offset(d), d, true) {
+                    REDSTONE_TORCH_IDLE
+                } else {
+                    REDSTONE_TORCH_ACTIVE
+                }
             }
-            let m = self.world.meta(p);
-            let result = match id {
-                REDSTONE_TORCH_ACTIVE | REDSTONE_TORCH_IDLE => {
-                    let d = support(m & 7);
-                    if signal(&self.world, p.offset(d), d, true) {
-                        REDSTONE_TORCH_IDLE
-                    } else {
-                        REDSTONE_TORCH_ACTIVE
-                    }
+            REPEATER_IDLE => {
+                // BlockLogicRepeater.updateTick: an idle repeater always
+                // lights, and schedules its own release when unpowered.
+                if !self.repeater_power(p, m) {
+                    let delay = 2 * u64::from(1 + ((m >> 2) & 3));
+                    self.schedule_tick(p, REPEATER_ACTIVE, now + delay);
                 }
-                REPEATER_IDLE => REPEATER_ACTIVE,
-                REPEATER_ACTIVE if !self.repeater_power(p, m) => REPEATER_IDLE,
-                FIRE => {
-                    self.fire_tick(p);
-                    if self.world.block(p) == FIRE {
-                        self.circuit_ticks.insert((p, FIRE), self.ticks + 40);
-                    }
-                    continue;
-                }
-                700 => {
-                    self.hydrate(p);
-                    if self.world.block(p) == 700 {
-                        let delay = 60 - self.drop_rng.next_int_bounded(10)
-                            + self.drop_rng.next_int_bounded(10);
-                        self.circuit_ticks
-                            .insert((p, 700), self.ticks + delay as u64);
-                    }
-                    continue;
-                }
-                ACTIVATOR => {
-                    activators.push(p);
-                    continue;
-                }
-                DISPENSER => {
-                    self.dispense(p, m);
-                    continue;
-                }
-                _ => continue,
-            };
-            if self.world.set_block(p, result, m) {
-                changed.insert(p);
+                REPEATER_ACTIVE
             }
-        }
+            REPEATER_ACTIVE if !self.repeater_power(p, m) => REPEATER_IDLE,
+            FIRE => {
+                self.fire_tick(p);
+                if self.world.block(p) == FIRE {
+                    self.schedule_tick(p, FIRE, now + 40);
+                }
+                return;
+            }
+            700 => {
+                self.hydrate(p);
+                if self.world.block(p) == 700 {
+                    let delay = 60 - self.drop_rng.next_int_bounded(10)
+                        + self.drop_rng.next_int_bounded(10);
+                    self.schedule_tick(p, 700, now + delay as u64);
+                }
+                return;
+            }
+            FLUID_WATER_FLOWING | FLUID_LAVA_FLOWING => {
+                let here = self.world.block(p);
+                if here == id || here == id + 1 {
+                    self.flow(p, id);
+                }
+                return;
+            }
+            SAND | GRAVEL => {
+                self.try_to_fall(p, id);
+                return;
+            }
+            ACTIVATOR => {
+                activators.push(p);
+                return;
+            }
+            DISPENSER => {
+                self.dispense(p, m);
+                return;
+            }
+            id if crate::redstone::plate(id) => {
+                if m & 1 != 0 {
+                    self.update_plate(p, id, m, now);
+                }
+                return;
+            }
+            _ => return,
+        };
+        self.world.set_block(p, result, m);
+    }
+    /// Neighbor callbacks of redstone devices around changed blocks.
+    pub(super) fn circuit_reactions(
+        &mut self,
+        changed: &mut BTreeSet<BlockPos>,
+        base: u64,
+        activators: &mut Vec<BlockPos>,
+    ) {
+        let _ = activators;
         propagate(&mut self.world, changed);
         let mut devices = BTreeSet::new();
         for &p in changed.iter() {
@@ -71,14 +102,12 @@ impl Sim {
                 REDSTONE_TORCH_IDLE | REDSTONE_TORCH_ACTIVE => {
                     let d = support(m & 7);
                     if (id == REDSTONE_TORCH_ACTIVE) == signal(&self.world, p.offset(d), d, true) {
-                        self.circuit_ticks.entry((p, id)).or_insert(self.ticks + 2);
+                        self.schedule_tick(p, id, base + 2);
                     }
                 }
                 REPEATER_ACTIVE | REPEATER_IDLE => {
                     if (id == REPEATER_ACTIVE) != self.repeater_power(p, m) {
-                        self.circuit_ticks
-                            .entry((p, id))
-                            .or_insert(self.ticks + 2 * u64::from(1 + ((m >> 2) & 3)));
+                        self.schedule_tick(p, id, base + 2 * u64::from(1 + ((m >> 2) & 3)));
                     }
                 }
                 541 => {
@@ -111,9 +140,7 @@ impl Sim {
                         self.world.set_block(p, id, m ^ 8);
                         if on {
                             let delay = if id == ACTIVATOR { 2 } else { 4 };
-                            self.circuit_ticks
-                                .entry((p, id))
-                                .or_insert(self.ticks + delay);
+                            self.schedule_tick(p, id, base + delay);
                         }
                     }
                 }
@@ -150,7 +177,6 @@ impl Sim {
                 _ => {}
             }
         }
-        activators
     }
     fn door_sound(&mut self, p: BlockPos, open: bool) {
         self.sounds.push((
@@ -271,6 +297,67 @@ impl Sim {
 }
 
 impl Sim {
+    /// `BlockLogicPressurePlate.updateState`.
+    pub(super) fn update_plate(&mut self, p: BlockPos, id: u16, m: u8, base: u64) {
+        let was = m & 1 != 0;
+        let half = if was { 0.0625 } else { 0.125 };
+        let mut area = Aabb {
+            min_x: p.x as f64 + 0.125,
+            min_y: p.y as f64 + 0.125,
+            min_z: p.z as f64 + 0.125,
+            max_x: p.x as f64 + 0.875,
+            max_y: p.y as f64 + 0.875,
+            max_z: p.z as f64 + 0.875,
+        };
+        match Direction::ALL.get(usize::from((m >> 1) & 7)) {
+            Some(Direction::Down) => {
+                area.min_y = p.y as f64;
+                area.max_y = area.min_y + half;
+            }
+            Some(Direction::Up) => {
+                area.max_y = p.y as f64 + 1.;
+                area.min_y = area.max_y - half;
+            }
+            Some(Direction::North) => {
+                area.min_z = p.z as f64;
+                area.max_z = area.min_z + half;
+            }
+            Some(Direction::South) => {
+                area.max_z = p.z as f64 + 1.;
+                area.min_z = area.max_z - half;
+            }
+            Some(Direction::West) => {
+                area.min_x = p.x as f64;
+                area.max_x = area.min_x + half;
+            }
+            _ => {
+                area.max_x = p.x as f64 + 1.;
+                area.min_x = area.max_x - half;
+            }
+        }
+        // Entity.canInteract rejects a dead player; a vehicle counts for its
+        // rider when the rider matches the plate's entity class.
+        let alive = !self.player.dead;
+        let player_only = matches!(id, 492 | 1100..=1105);
+        let on = alive && self.player.bounds().intersects(&area)
+            || (!player_only
+                && self
+                    .entities
+                    .trigger_bounds(matches!(id, 491 | 493))
+                    .any(|b| b.intersects(&area)))
+            || alive
+                && self
+                    .mounted
+                    .and_then(|v| self.entities.actor_bounds(v))
+                    .is_some_and(|b| b.intersects(&area));
+        if on != was {
+            self.world.set_block(p, id, m ^ 1);
+            self.sounds.push((p, "random.click"));
+        }
+        if on {
+            self.schedule_tick(p, id, base + 20);
+        }
+    }
     pub(super) fn update_sensors(&mut self) {
         for p in self.world.triggers.iter().copied().collect::<Vec<_>>() {
             let id = self.world.block(p);
@@ -285,16 +372,18 @@ impl Sim {
                 max_z: p.z as f64 + 1.,
             };
             if id == 512 {
+                // TileEntityTimer.tick uses Java's signed remainder of the
+                // total world time.
                 let delay = 2 * (1 + u16::from((m >> 2) & 3));
+                let interval = i64::from(delay);
                 let time = self
                     .world
                     .storage
                     .as_ref()
-                    .map_or(self.ticks, |s| s.level.total_time as u64);
-                let remaining = delay - (time % u64::from(delay)) as u16;
-                if remaining == delay {
-                    let phase = (time / u64::from(delay)) as u8 & 1;
-                    self.world.set_block(p, id, m & !2 | (phase << 1));
+                    .map_or(self.ticks as i64, |s| s.level.total_time);
+                let remaining = delay - time.rem_euclid(interval) as u16;
+                if let Some(n) = crate::redstone::timer_meta(m, time) {
+                    self.world.set_block(p, id, n);
                 }
                 self.world
                     .set_container(p, Container::Timer { delay, remaining });
@@ -331,7 +420,8 @@ impl Sim {
                         max_y: first.y.max(last.y) as f64 + 1.,
                         max_z: first.z.max(last.z) as f64 + 1.,
                     };
-                    let player = self.player.bounds().intersects(&area);
+                    // TileEntitySensor skips entities that cannot interact.
+                    let player = !self.player.dead && self.player.bounds().intersects(&area);
                     if player {
                         self.award("get_sensed");
                     }
@@ -353,53 +443,11 @@ impl Sim {
                     self.world.set_container(p, sensor);
                 }
             } else if pressed {
-                let was = m & 1 != 0;
-                if was && !self.ticks.is_multiple_of(20) {
-                    continue;
-                }
-                let half = if was { 0.0625 } else { 0.125 };
-                area.min_x += 0.125;
-                area.min_y += 0.125;
-                area.min_z += 0.125;
-                area.max_x -= 0.125;
-                area.max_y -= 0.125;
-                area.max_z -= 0.125;
-                match Direction::ALL.get(usize::from((m >> 1) & 7)) {
-                    Some(Direction::Down) => {
-                        area.min_y = p.y as f64;
-                        area.max_y = area.min_y + half;
-                    }
-                    Some(Direction::Up) => {
-                        area.max_y = p.y as f64 + 1.;
-                        area.min_y = area.max_y - half;
-                    }
-                    Some(Direction::North) => {
-                        area.min_z = p.z as f64;
-                        area.max_z = area.min_z + half;
-                    }
-                    Some(Direction::South) => {
-                        area.max_z = p.z as f64 + 1.;
-                        area.min_z = area.max_z - half;
-                    }
-                    Some(Direction::West) => {
-                        area.min_x = p.x as f64;
-                        area.max_x = area.min_x + half;
-                    }
-                    Some(Direction::East) => {
-                        area.max_x = p.x as f64 + 1.;
-                        area.min_x = area.max_x - half;
-                    }
-                    None => continue,
-                }
-                let on = self.player.bounds().intersects(&area)
-                    || (!matches!(id, 492 | 1100..=1105)
-                        && self
-                            .entities
-                            .trigger_bounds(matches!(id, 491 | 493))
-                            .any(|b| b.intersects(&area)));
-                if on != was {
-                    self.world.set_block(p, id, m ^ 1);
-                    self.sounds.push((p, "random.click"));
+                // BlockLogicPressurePlate.onEntityCollision only updates an
+                // unpressed plate. A pressed plate rechecks on its own
+                // scheduled update, 20 ticks after the last press.
+                if m & 1 == 0 {
+                    self.update_plate(p, id, m, self.ticks.saturating_sub(1));
                 }
             } else if id == 542 {
                 let on = self.entities.cart_in(area);

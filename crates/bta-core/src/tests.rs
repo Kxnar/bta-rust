@@ -241,9 +241,22 @@ fn chunk_bounds_and_pending_ticks() {
     };
     c.raw_extra_level_tags
         .insert("TicksList".into(), ticks.clone());
-    let nbt = c.to_nbt();
-    assert_eq!(nbt.get("Level").unwrap().get("TicksList"), Some(&ticks));
+    // SCHED-01: BTA 8.0.1 neither reads nor writes scheduled ticks; the
+    // writer always emits an empty TicksList.
+    let empty = T::List {
+        elem_tag: 1,
+        items: vec![],
+    };
+    let mut nbt = c.to_nbt();
+    assert_eq!(nbt.get("Level").unwrap().get("TicksList"), Some(&empty));
+    if let Some(T::Compound(level)) = match &mut nbt {
+        T::Compound(root) => root.get_mut("Level"),
+        _ => None,
+    } {
+        level.insert("TicksList".into(), ticks);
+    }
     let decoded = ChunkData::from_nbt(&nbt).unwrap();
-    assert_eq!(decoded.raw_extra_level_tags.get("TicksList"), Some(&ticks));
-    assert_eq!(decoded.to_nbt(), nbt);
+    assert_eq!(decoded.raw_extra_level_tags.get("TicksList"), None);
+    let nbt = decoded.to_nbt();
+    assert_eq!(nbt.get("Level").unwrap().get("TicksList"), Some(&empty));
 }

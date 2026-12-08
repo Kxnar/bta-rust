@@ -4,6 +4,7 @@ mod interaction;
 mod inventory;
 mod machines;
 mod player;
+mod redstone;
 mod simulation;
 mod terrain;
 

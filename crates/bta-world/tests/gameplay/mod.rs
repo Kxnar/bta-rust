@@ -355,7 +355,9 @@ fn circuit(s: &[&str]) {
             sim.world.set_block(p(-1, 15, 0), STONE, 0);
             sim.world.set_block(p(-2, 15, 0), LEVER_COBBLE_STONE, 18);
             sim.world.set_block(p(-1, 16, 0), REDSTONE_TORCH_ACTIVE, 5);
-            for _ in 0..s[2].parse::<usize>().unwrap() {
+            // Edits before a step happen at Java runtime R, so an update
+            // scheduled with delay d runs during the d-th step.
+            for _ in 1..s[2].parse::<usize>().unwrap() {
                 sim.step(Default::default()).unwrap();
                 assert_eq!(sim.world.block(p(-1, 16, 0)), REDSTONE_TORCH_ACTIVE);
             }
@@ -364,10 +366,12 @@ fn circuit(s: &[&str]) {
         }
         "DELAY" => {
             let dest = p(6, 20, 0);
+            // A repeater needs a supporting block (BlockLogicRepeater.canStay).
+            sim.world.set_block(p(6, 19, 0), STONE, 0);
             sim.world
                 .set_block(dest, REPEATER_IDLE, s[1].parse::<u8>().unwrap() << 2);
             sim.world.set_block(p(6, 20, 1), LEVER_COBBLE_STONE, 21);
-            for _ in 0..s[2].parse::<usize>().unwrap() {
+            for _ in 1..s[2].parse::<usize>().unwrap() {
                 sim.step(Default::default()).unwrap();
                 assert_eq!(sim.world.block(dest), REPEATER_IDLE);
             }

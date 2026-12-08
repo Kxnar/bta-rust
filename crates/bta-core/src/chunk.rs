@@ -254,8 +254,9 @@ impl ChunkData {
             _ => return Err(invalid("unsupported chunk version")),
         }
         for (k, v) in t.as_compound().unwrap() {
-            if k == "TicksList" && matches!(v, Tag::List { elem_tag: 1, items } if items.is_empty())
-            {
+            // SCHED-01: ChunkReaderVersion3.getTickList returns an empty map
+            // and ChunkWriter.putTickList always writes an empty list.
+            if k == "TicksList" {
                 continue;
             }
             if !matches!(
@@ -339,7 +340,7 @@ impl ChunkData {
     }
     pub fn to_nbt(&self) -> Tag {
         let mut c = self.raw_extra_level_tags.clone();
-        c.entry("TicksList".into()).or_insert_with(|| list(vec![]));
+        c.insert("TicksList".into(), list(vec![]));
         let biomes = self
             .biome_registry
             .iter()
