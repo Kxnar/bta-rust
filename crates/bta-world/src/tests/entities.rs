@@ -261,3 +261,35 @@ fn mounted_boat_turns_the_view_only_when_enabled() {
         }
     }
 }
+
+/// SAVE-17: a negative `Lifetime` never despawns the item.
+#[test]
+fn imported_item_with_negative_lifetime_stays() {
+    use bta_core::nbt::NbtTag as Tag;
+    let mut sim = Sim::new(flat()).unwrap();
+    let doubles = |values: [f64; 3]| Tag::List {
+        elem_tag: 6,
+        items: values.into_iter().map(Tag::Double).collect(),
+    };
+    let item = |lifetime: i32| {
+        Tag::compound([
+            ("id", Tag::String("minecraft:item".into())),
+            ("Pos", doubles([12.5, 7., 12.5])),
+            ("Lifetime", Tag::Int(lifetime)),
+            (
+                "Item",
+                Tag::Compound(save_state::write_stack(ItemStack::new(STONE, 1))),
+            ),
+        ])
+    };
+    assert!(sim.entities.load(&item(-1)));
+    assert!(sim.entities.load(&item(0)));
+    for _ in 0..3 {
+        sim.step(InputFrame::default()).unwrap();
+    }
+    let lifetimes: Vec<_> = sim.entities.records()[&ChunkPos::default()]
+        .iter()
+        .map(|t| t.get_int("Lifetime"))
+        .collect();
+    assert_eq!(lifetimes, [Some(-1)]);
+}

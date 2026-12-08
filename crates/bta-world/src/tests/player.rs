@@ -91,31 +91,32 @@ fn swimming_player_can_exit_onto_sand() {
 }
 
 #[test]
-fn huge_entity_motion_is_clamped_and_large_sweeps_stop() {
+fn huge_entity_motion_is_zeroed_and_large_sweeps_stop() {
     use bta_core::nbt::NbtTag as Tag;
     let mut sim = Sim::new(flat()).unwrap();
     let doubles = |values: [f64; 3]| Tag::List {
         elem_tag: 6,
         items: values.into_iter().map(Tag::Double).collect(),
     };
+    // SAVE-08: Entity.load zeroes each component above ten instead of clamping.
     let entity = Tag::compound([
         ("id", Tag::String("minecraft:pig".into())),
         ("Pos", doubles([4.5, 25., 4.5])),
-        ("Motion", doubles([1e9, -1e9, -1e9])),
+        ("Motion", doubles([1e9, -3., -10.000_001])),
     ]);
     assert!(sim.entities.load(&entity));
     let records = sim.entities.records();
     let saved = &records[&ChunkPos::default()][0];
     assert_eq!(
         crate::save_state::vector(saved, "Motion"),
-        Some(DVec3::new(10., -10., -10.))
+        Some(DVec3::new(0., -3., 0.))
     );
-    sim.step(InputFrame::default()).unwrap();
-    let state = sim.entities.render_states().next().unwrap();
-    // The clamped motion is applied after the pig's airborne steering input.
-    let steering = state.position - DVec3::new(14.5, 15., -5.5);
-    assert_eq!(steering.y, 0.);
-    assert!(steering.length() <= 0.020_000_001);
+    // Exactly ten (and a value that rounds to ten as a float) is kept.
+    let edge = Tag::compound([("Motion", doubles([10., -10.000_000_1, 9.5]))]);
+    assert_eq!(
+        crate::save_state::motion(&edge),
+        DVec3::new(10., -10.000_000_1, 9.5)
+    );
     let huge = DVec3::new(1e9, 0., -1e9);
     assert_eq!(
         physics::move_body(&sim.world, sim.player.bounds(), huge, false, 0.).delta,

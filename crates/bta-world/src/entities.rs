@@ -110,7 +110,8 @@ impl<K> EntityRenderState<K> {
 }
 struct Entity<K = EntityKind> {
     original: Compound,
-    lifetime: u32,
+    /// `EntityItem.lifetime`; negative never despawns (SAVE-17).
+    lifetime: i32,
     basket_pickup_delay: u16,
     pickup_delay: u16,
     state: EntityRenderState<K>,
@@ -458,7 +459,8 @@ impl Entities {
                         });
                     }
                 }
-                if item.count == 0 || e.age >= e.lifetime {
+                if item.count == 0 || (e.lifetime >= 0 && i64::from(e.age) >= i64::from(e.lifetime))
+                {
                     return false;
                 }
             }
@@ -859,7 +861,7 @@ impl Entity {
                 let item = save_state::write_stack(s);
                 t.insert("Item".into(), Tag::Compound(item));
                 t.insert("Age".into(), Tag::Short(self.age.min(32767) as i16));
-                t.insert("Lifetime".into(), Tag::Int(self.lifetime as i32));
+                t.insert("Lifetime".into(), Tag::Int(self.lifetime));
                 "item"
             }
         };
@@ -889,9 +891,7 @@ impl Entities {
         if pos.abs().max_element() >= 30_000_000. {
             return false;
         }
-        let velocity = save_state::vector(t, "Motion")
-            .unwrap_or_default()
-            .clamp(DVec3::splat(-10.), DVec3::splat(10.));
+        let velocity = save_state::motion(t);
         let hostile = match name {
             "minecraft:zombie" | "Zombie" => Some(HostileKind::Zombie),
             "minecraft:skeleton" | "Skeleton" => Some(HostileKind::Skeleton),
@@ -923,7 +923,7 @@ impl Entities {
         e.age = t.get_short("Age").unwrap_or_default().max(0) as u32;
         // EntityItem.readAdditionalSaveData restores age and lifetime only.
         e.pickup_delay = 0;
-        e.lifetime = t.get_int("Lifetime").unwrap_or(12000).max(0) as u32;
+        e.lifetime = t.get_int("Lifetime").unwrap_or(12000);
         e.restore(t);
         true
     }

@@ -16,6 +16,21 @@ pub(crate) fn vector(t: &Tag, key: &str) -> Option<DVec3> {
     let v = DVec3::from(xyz);
     v.is_finite().then_some(v)
 }
+/// `Entity.load`: each saved `Motion` component whose float magnitude exceeds
+/// ten is zeroed, not clamped (SAVE-08).
+pub(crate) fn motion(t: &Tag) -> DVec3 {
+    vector(t, "Motion")
+        .unwrap_or_default()
+        .to_array()
+        .map(|v| {
+            if f64::from((v as f32).abs()) > 10. {
+                0.
+            } else {
+                v
+            }
+        })
+        .into()
+}
 pub(crate) fn rotation(t: &Tag) -> [f32; 2] {
     if let Some([Tag::Float(y), Tag::Float(p)]) = t.get_list("Rotation")
         && y.is_finite()
@@ -109,9 +124,7 @@ pub(crate) fn read_player(t: &Tag, player: &mut Player, inv: &mut Inventory) {
     {
         player.position = p;
     }
-    player.velocity = vector(t, "Motion")
-        .unwrap_or_default()
-        .clamp(DVec3::splat(-10.), DVec3::splat(10.));
+    player.velocity = motion(t);
     [player.yaw, player.pitch] = rotation(t);
     player.health = i32::from(t.get_short("Health").unwrap_or(20)).clamp(0, 20);
     player.dead = player.health == 0;
