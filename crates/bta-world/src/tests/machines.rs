@@ -454,3 +454,81 @@ fn empty_native_carried_basket_collects_distinct_item_data() {
         .collect();
     assert_eq!(counts, [("first", 6), ("second", 3)]);
 }
+
+/// SAVE-15, SAVE-23, SAVE-26, SAVE-27, SAVE-28: Java's tile readers.
+#[test]
+fn legacy_and_out_of_range_tiles_decode_like_java() {
+    use bta_core::nbt::NbtTag as Tag;
+    let tile = |id: &str, fields: Vec<(&str, Tag)>| {
+        let mut c = bta_core::nbt::Compound::from([("id".into(), Tag::String(id.into()))]);
+        for (k, v) in fields {
+            c.insert(k.into(), v);
+        }
+        Container::decode(&Tag::Compound(c))
+    };
+    let sign = tile(
+        "minecraft:sign",
+        vec![("Text1", Tag::String("ABCDEFGHIJKLMNOP".into()))],
+    );
+    let Some(Container::Sign(lines)) = sign else {
+        panic!()
+    };
+    assert_eq!(lines[0], "ABCDEFGHIJKLMNO");
+    for (saved, color) in [(3, 3), (4, 0), (-1, 0)] {
+        assert_eq!(
+            tile("minecraft:jar_butterfly", vec![("color", Tag::Byte(saved))]),
+            Some(Container::JarButterfly { color })
+        );
+    }
+    let spawner = |fields| match tile("minecraft:mob_spawner", fields) {
+        Some(Container::MobSpawner { entity_id, delay }) => (entity_id, delay),
+        other => panic!("{other:?}"),
+    };
+    assert_eq!(spawner(vec![]), (String::new(), 0));
+    assert_eq!(
+        spawner(vec![("EntityId", Tag::String("Pig".into()))]),
+        ("minecraft:pig".into(), 0)
+    );
+    assert_eq!(
+        spawner(vec![("EntityId", Tag::String("NONE".into()))]),
+        ("none".into(), 0)
+    );
+    assert!(matches!(
+        tile("BlastFurnace", vec![]),
+        Some(Container::BlastFurnace(_))
+    ));
+    for legacy in [
+        "Trommel",
+        "Basket",
+        "Activator",
+        "Flag",
+        "Seat",
+        "FlowerJar",
+        "MeshGold",
+    ] {
+        assert!(tile(legacy, vec![]).is_some(), "{legacy}");
+    }
+}
+
+/// SAVE-14: a legacy note-block tile moves its note into the block data.
+#[test]
+fn legacy_note_tile_populates_block_data() {
+    use bta_core::nbt::NbtTag as Tag;
+    let mut w = World::new(12345, WorldType::Flat);
+    let mut c = w.generator.generate(1, 0);
+    let pos = p(20, 10, 3);
+    let i = ((10 & 15) << 8 | 3 << 4 | (20 & 15)) as usize;
+    let section = c.sections[0].as_mut().unwrap();
+    section.blocks[i] = NOTE_BLOCK;
+    section.data[i] = 0;
+    c.tile_entities.push(Tag::compound([
+        ("id", Tag::String("Music".into())),
+        ("x", Tag::Int(pos.x)),
+        ("y", Tag::Int(pos.y)),
+        ("z", Tag::Int(pos.z)),
+        ("note", Tag::Byte(30)),
+    ]));
+    w.insert_chunk(c, false);
+    assert_eq!(w.meta(pos) & 63, 24);
+    assert!(w.tile_tag(pos).is_none());
+}

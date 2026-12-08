@@ -416,14 +416,10 @@ impl Sim {
             return;
         }
         if id == NOTE_BLOCK && !(carrying && self.player.crouched) {
-            let note = match self.world.container(p) {
-                Some(Container::NoteBlock { note }) => note,
-                _ => meta & 63,
-            };
+            // BlockLogicNote keeps the note in the block data; it has no tile.
+            let note = meta & 63;
             let n = meta & !63 | ((note + if self.player.crouched { 24 } else { 1 }) % 25);
             self.world.set_block(p, id, n);
-            self.world
-                .set_container(p, Container::NoteBlock { note: n & 63 });
             self.play_note(p, n);
             return;
         }

@@ -360,7 +360,7 @@ impl World {
         loaded.dirty = true;
     }
 
-    fn publish_chunk(&mut self, mut c: ChunkData, dirty: bool) {
+    fn publish_chunk(&mut self, mut c: ChunkData, mut dirty: bool) {
         let p = ChunkPos {
             x: c.x_pos,
             z: c.z_pos,
@@ -371,6 +371,7 @@ impl World {
         {
             return;
         }
+        dirty |= migrate_legacy_note_tiles(&mut c);
         for (y, sec) in c.sections.iter().enumerate() {
             let Some(sec) = sec else { continue };
             for (i, &id) in sec.blocks.iter().enumerate() {
@@ -604,4 +605,32 @@ impl World {
         }
         Ok(())
     }
+}
+
+/// `TileEntityNoteblock.tick`: a legacy note-block tile writes its clamped
+/// `note` into the note block's data and invalidates itself on the first tick
+/// after loading (SAVE-14). True when the chunk changed.
+fn migrate_legacy_note_tiles(c: &mut ChunkData) -> bool {
+    let before = c.tile_entities.len();
+    let (cx, cz) = (c.x_pos, c.z_pos);
+    let sections = &mut c.sections;
+    c.tile_entities.retain(|t| {
+        if !matches!(t.get_string("id"), Some("minecraft:noteblock" | "Music")) {
+            return true;
+        }
+        if let Some(pos) = crate::containers::position(t)
+            && pos.x >> 4 == cx
+            && pos.z >> 4 == cz
+            && (0..256).contains(&pos.y)
+            && let Some(section) = sections[(pos.y >> 4) as usize].as_mut()
+        {
+            let i = ((pos.y & 15) << 8 | (pos.z & 15) << 4 | (pos.x & 15)) as usize;
+            if section.blocks[i] & 0x3fff == crate::ids::NOTE_BLOCK {
+                let note = t.get_byte("note").unwrap_or(0).clamp(0, 24) as u8;
+                section.data[i] = section.data[i] & !63 | note;
+            }
+        }
+        false
+    });
+    c.tile_entities.len() != before
 }
