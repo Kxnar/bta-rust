@@ -37,9 +37,9 @@ pub(crate) const DOUBLE_CLICK: Duration = Duration::from_millis(300);
 /// One `18x18` slot frame cut from `inventory.png` (the first main-inventory slot).
 const SLOT_UV: [f32; 4] = [7.0 / 256.0, 83.0 / 256.0, 25.0 / 256.0, 101.0 / 256.0];
 
-/// Ordered keyboard actions for the chat editor.
+/// Ordered keyboard actions for text editors.
 #[derive(Clone, Debug)]
-pub(crate) enum ChatEdit {
+pub(crate) enum TextEdit {
     Text(String),
     Backspace { word: bool },
     Delete { word: bool },
@@ -83,7 +83,7 @@ pub(crate) struct UiInput {
     pub(crate) shift_drag_path: Vec<[f32; 2]>,
     pub(crate) scroll: f32,
     pub(crate) text: String,
-    pub(crate) chat_edits: Vec<ChatEdit>,
+    pub(crate) text_edits: Vec<TextEdit>,
     pub(crate) backspace: bool,
     pub(crate) enter: bool,
     pub(crate) tab: bool,
@@ -123,7 +123,7 @@ impl UiInput {
         self.shift_drag_path.clear();
         self.scroll = 0.0;
         self.text.clear();
-        self.chat_edits.clear();
+        self.text_edits.clear();
         self.backspace = false;
         self.enter = false;
         self.tab = false;

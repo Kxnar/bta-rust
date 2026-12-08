@@ -523,7 +523,8 @@ fn machines_signs_double_chest_and_entities_roundtrip() -> io::Result<()> {
     let sign = p(3);
     assert!(sim.world.set_block(sign.offset(Direction::Down), STONE, 0));
     sim.player.position = glam::DVec3::new(3.5, 17., 4.5);
-    sim.inventory.slots[0] = Some(ItemStack::new(16538, 1));
+    let sign_item = 16451;
+    sim.inventory.slots[0] = Some(ItemStack::new(sign_item, 1));
     sim.step(InputFrame {
         pitch: Some(90.),
         use_pressed: true,

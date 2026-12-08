@@ -2,8 +2,8 @@
 //! World Settings and Asset Packs.
 
 use super::{
-    Action, DARK_GRAY, GRAY, GuiContext, GuiState, RED, Rgba, Screen, Ui, WHITE, YELLOW,
-    icon_button, sheets,
+    Action, DARK_GRAY, GRAY, GuiContext, GuiState, RED, Rgba, Screen, TextEdit, Ui, WHITE, YELLOW,
+    icon_button, sheets, world_text::WorldText,
 };
 use crate::config::{PrismWorldSummary, WorldSummary};
 use bta_assets::PreparedAssets;
@@ -81,12 +81,11 @@ impl WorldListState {
 
 #[derive(Clone, Debug)]
 pub(crate) struct CreateForm {
-    pub(crate) name: String,
-    pub(crate) seed: String,
+    fields: [WorldText; 2],
     pub(crate) world_type: WorldType,
     pub(crate) creative: bool,
     pub(crate) cheats: bool,
-    pub(crate) focus: u8,
+    focus: Option<usize>,
     /// `Survival`, `Creative`, `Hardcore`, `Adventure`.
     pub(crate) mode: u8,
     /// Placeholder seed shown in the empty Seed field (used when it stays empty).
@@ -98,12 +97,11 @@ pub(crate) struct CreateForm {
 impl Default for CreateForm {
     fn default() -> Self {
         Self {
-            name: String::new(),
-            seed: String::new(),
+            fields: Default::default(),
             world_type: WorldType::OverworldDefault,
             creative: false,
             cheats: false,
-            focus: 0,
+            focus: None,
             mode: 0,
             seed_hint: None,
             rules: [true, true, true, true],
@@ -113,10 +111,25 @@ impl Default for CreateForm {
 
 impl CreateForm {
     fn reroll_seed(&mut self, seed: i64) {
-        self.seed.clear();
+        self.fields[1].set(String::new());
         self.seed_hint = Some(seed);
     }
+
+    fn set_focus(&mut self, field: Option<usize>, tick: u64) {
+        if self.focus != field
+            && let Some(index) = field
+        {
+            self.fields[index].focus(tick);
+        }
+        self.focus = field;
+    }
+
+    fn advance_focus(&mut self, tick: u64) {
+        self.set_focus(Some(usize::from(self.focus == Some(0))), tick);
+    }
 }
+
+const WORLD_FIELD_LIMITS: [usize; 2] = [32, 1000];
 
 /// Seed text uses the generated seed when empty or numerically zero.
 fn parse_seed(text: &str) -> Option<i64> {
@@ -591,38 +604,56 @@ impl GuiState {
         ui.dirt_background();
         ui.centered(cx, 20.0, "Create New World", WHITE);
         let x = cx - 100.0;
+        let tick = self.gui_tick();
+        let fields = [[x, 60.0, 176.0, 20.0], [x, 100.0, 176.0, 20.0]];
+        if ui.input.pressed || ui.input.right_pressed || ui.input.middle_pressed {
+            let field = fields.iter().position(|&rect| ui.hovered(rect));
+            self.form.set_focus(field, tick);
+            if let Some(index) = field {
+                ui.consumed = true;
+                if ui.input.right_pressed {
+                    self.form.fields[index].set(String::new());
+                }
+            }
+        }
+        let mut submit = ui.input.enter;
+        for edit in &ui.input.text_edits {
+            match edit {
+                TextEdit::Complete { .. } => self.form.advance_focus(tick),
+                TextEdit::Submit => {
+                    submit = true;
+                    break;
+                }
+                _ => {
+                    if let Some(index) = self.form.focus {
+                        self.form.fields[index].edit(
+                            edit,
+                            WORLD_FIELD_LIMITS[index],
+                            &mut self.chat,
+                        );
+                    }
+                }
+            }
+        }
         if ui.input.tab {
-            self.form.focus = (self.form.focus + 1) % 2;
+            self.form.advance_focus(tick);
+        }
+        if let Some(index) = self.form.focus {
+            let field = &mut self.form.fields[index];
+            field.insert(&ui.input.text, WORLD_FIELD_LIMITS[index]);
+            if ui.input.backspace {
+                field.erase(false, false);
+            }
         }
         let mut seed_hint = *self
             .form
             .seed_hint
             .get_or_insert_with(crate::cli::random_seed);
-        const HINT: Rgba = [0x60, 0x60, 0x60, 255];
-        for (i, (label, y)) in [("World Name", 60.0), ("Seed", 100.0)]
-            .into_iter()
-            .enumerate()
-        {
+        let hints = ["New World".to_string(), seed_hint.to_string()];
+        for (i, (label, rect)) in ["World Name", "Seed"].into_iter().zip(fields).enumerate() {
+            let y = rect[1];
             ui.text(x, y - 13.0, label, GRAY);
-            let r = [x, y, 176.0, 20.0];
-            if ui.input.pressed && ui.hovered(r) {
-                self.form.focus = i as u8;
-                ui.consumed = true;
-            }
-            let focus = self.form.focus == i as u8;
-            let (value, max) = if i == 0 {
-                (&mut self.form.name, 32)
-            } else {
-                (&mut self.form.seed, 32)
-            };
-            // An empty field shows its dimmed placeholder (`New World` / the
-            // random seed) instead of a bare cursor, as in the Java capture.
-            let hint = if i == 0 {
-                "New World".to_string()
-            } else {
-                seed_hint.to_string()
-            };
-            ui.text_field_hint(r, value, focus, max, &hint, HINT);
+            self.form.fields[i].draw(ui, rect, &hints[i], self.form.focus == Some(i), tick);
             // `button_random`: a fresh name or seed.
             let rb = [x + 180.0, y, 20.0, 20.0];
             if icon_button(ui, ctx, rb, "gui/sprites/misc/button_random") {
@@ -639,7 +670,7 @@ impl GuiState {
                     ];
                     let k =
                         (crate::cli::random_seed().unsigned_abs() % NAMES.len() as u64) as usize;
-                    self.form.name = NAMES[k].to_string();
+                    self.form.fields[i].set(NAMES[k].to_string());
                 } else {
                     seed_hint = crate::cli::random_seed();
                     self.form.reroll_seed(seed_hint);
@@ -666,12 +697,13 @@ impl GuiState {
         if ui.button([x, 148.0, 200.0, 20.0], "World Settings", true) {
             self.push(Screen::WorldSettings);
         }
-        if ui.button([x, 176.0, 200.0, 20.0], "Create New World", true) || ui.input.enter {
-            let seed = parse_seed(&self.form.seed).unwrap_or(seed_hint);
-            let name = if self.form.name.trim().is_empty() {
+        if ui.button([x, 176.0, 200.0, 20.0], "Create New World", true) || submit {
+            let seed = parse_seed(&self.form.fields[1].value).unwrap_or(seed_hint);
+            let name = self.form.fields[0].value.trim();
+            let name = if name.is_empty() {
                 "New World".to_string()
             } else {
-                self.form.name.trim().to_string()
+                name.to_string()
             };
             out.push(Action::CreateWorld {
                 name,
@@ -869,12 +901,12 @@ mod tests {
     #[test]
     fn reroll_seed_clears_the_manual_seed() {
         let mut form = CreateForm {
-            seed: "manual seed".to_owned(),
             seed_hint: Some(77),
             ..CreateForm::default()
         };
+        form.fields[1].set("manual seed".to_owned());
         form.reroll_seed(0);
-        assert!(form.seed.is_empty());
+        assert!(form.fields[1].value.is_empty());
         assert_eq!(form.seed_hint, Some(0));
     }
 

@@ -140,7 +140,7 @@ impl LiveApp {
             }
             return;
         }
-        if self.gui.top() != Some(&Screen::Chat) {
+        if !matches!(self.gui.top(), Some(Screen::Chat | Screen::Create)) {
             match code {
                 KeyCode::Backspace => self.input.backspace = true,
                 KeyCode::Enter | KeyCode::NumpadEnter => self.input.enter = true,
@@ -583,7 +583,7 @@ impl LiveApp {
                     // The key's own character must not land in the chat line.
                     self.input.text.clear();
                     if screen == Screen::Chat {
-                        self.input.chat_edits.clear();
+                        self.input.text_edits.clear();
                         self.input.backspace = false;
                         self.input.enter = false;
                         self.input.tab = false;

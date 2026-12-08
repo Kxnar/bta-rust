@@ -1,4 +1,4 @@
-// BTA shaders/post/base.fsh processes the composited world before the HUD.
+// BTA shaders/post/post.fsh processes the world before the interface.
 @group(0) @binding(2) var world_color: texture_2d<f32>;
 @group(0) @binding(3) var world_depth: texture_depth_2d;
 @group(0) @binding(4) var world_sampler: sampler;
@@ -6,7 +6,19 @@
 const EDGE_LUMA = vec3f(0.299, 0.587, 0.114);
 
 fn color_at(pixel: vec2f, size: vec2i) -> vec3f {
-    return textureSampleLevel(world_color, world_sampler, pixel / vec2f(size), 0.0).rgb;
+    return display_rgb(textureSampleLevel(world_color, world_sampler, pixel / vec2f(size), 0.0).rgb);
+}
+
+fn display_rgb(rgb: vec3f) -> vec3f {
+    if (g.flags.z & 1u) != 0u {
+        return select(rgb * 12.92, 1.055 * pow(rgb, vec3f(1. / 2.4)) - 0.055,
+                      rgb > vec3f(0.0031308));
+    }
+    return rgb;
+}
+
+fn load_color(pixel: vec2i) -> vec3f {
+    return display_rgb(textureLoad(world_color, pixel, 0).rgb);
 }
 
 fn edge_filter(pixel: vec2f, size: vec2i) -> vec3f {
@@ -73,7 +85,7 @@ fn haze_offset(pixel: vec2f, size: vec2i, strength: f32, time: f32) -> vec2f {
     } else if g.grade_channels.w > 0.0 || any(vec2f(size) > g.screen.xy) {
         color = color_at(source, size);
     } else {
-        color = textureLoad(world_color, clamp(vec2i(source), vec2i(0), size - 1), 0).rgb;
+        color = load_color(clamp(vec2i(source), vec2i(0), size - 1));
     }
     if g.screen_filters.y > 0.0 {
         color += bloom_at(source, size, i32(g.screen_filters.y));
@@ -86,6 +98,11 @@ fn haze_offset(pixel: vec2f, size: vec2i, strength: f32, time: f32) -> vec2f {
         color = mix(gray, color, 1.0 + g.color_grade.w);
         color *= vec3f(1.0) + g.grade_channels.xyz;
     }
-    let rgb = cb_correction(color, (g.flags.z >> 2u) & 7u);
+    return target_color(vec4f(color, 1.));
+}
+
+// BTA shaders/post/base.fsh runs after the world and interface are composited.
+@fragment fn final_color_fs(@builtin(position) position: vec4f) -> @location(0) vec4f {
+    let rgb = cb_correction(load_color(vec2i(position.xy)), (g.flags.z >> 2u) & 7u);
     return target_color(vec4f(pow(max(rgb, vec3f(0.)), vec3f(g.post.x)), 1.));
 }

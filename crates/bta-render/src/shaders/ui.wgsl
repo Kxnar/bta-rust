@@ -123,7 +123,13 @@ fn styled_glyph(i: UiVertex) -> vec4f {
         case 2u: { color *= textureSampleLevel(font, samp, i.uv, i32(i.layer), 0.); }
         case 19u: { color = styled_glyph(i); }
         case 4u: {color *= textureSampleLevel(sprites,samp,i.uv,i32(i.layer),0.);}
-        case 5u, 10u: {color *= textureSampleLevel(backdrop,linear_sampler,i.uv,0.);}
+        case 5u: {
+            // MainMenuBackground.drawImage multiplies the renderer's 0.6 tint
+            // by the tessellator's 0.75 tint, packed as a byte (191).
+            color *= textureSampleLevel(backdrop, linear_sampler, i.uv, 0.)
+                * vec4f(vec3f(0.6 * (191. / 255.)), 1.);
+        }
+        case 10u: {color *= textureSampleLevel(backdrop,linear_sampler,i.uv,0.);}
         case 11u: {color *= textureSampleLevel(sprites,samp,mix(i.region.xy,i.region.zw,fract(i.uv)),i32(i.layer),0.);}
         case 7u,8u,9u: {
             let tex=textureSampleLevel(atlas,samp,i.uv,i32(i.layer),0.);

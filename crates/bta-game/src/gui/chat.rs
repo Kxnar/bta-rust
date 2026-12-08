@@ -4,7 +4,7 @@
 use super::hud_layout::Part;
 use crate::config::GameConfig;
 
-use super::{Action, BUTTON_TEXT, ChatEdit, GuiContext, GuiState, Ui};
+use super::{Action, BUTTON_TEXT, GuiContext, GuiState, TextEdit, Ui};
 use bta_world::Sim;
 use std::time::Instant;
 
@@ -227,32 +227,32 @@ impl ChatState {
         }
     }
 
-    fn apply_edits(&mut self, edits: &[ChatEdit], sim: Option<&Sim>) -> bool {
+    fn apply_edits(&mut self, edits: &[TextEdit], sim: Option<&Sim>) -> bool {
         for edit in edits {
             match edit {
-                ChatEdit::Text(text) => self.append_input(text),
-                ChatEdit::Backspace { word } => self.delete(false, *word),
-                ChatEdit::Delete { word } => self.delete(true, *word),
-                ChatEdit::Move { forward, word } => {
+                TextEdit::Text(text) => self.append_input(text),
+                TextEdit::Backspace { word } => self.delete(false, *word),
+                TextEdit::Delete { word } => self.delete(true, *word),
+                TextEdit::Move { forward, word } => {
                     self.cursor = self.move_target(*forward, *word);
                     self.reset_completion();
                 }
-                ChatEdit::Home | ChatEdit::End => {
-                    self.cursor = if matches!(edit, ChatEdit::Home) {
+                TextEdit::Home | TextEdit::End => {
+                    self.cursor = if matches!(edit, TextEdit::Home) {
                         0
                     } else {
                         self.input.len()
                     };
                     self.reset_completion();
                 }
-                ChatEdit::Copy => self.copy(),
-                ChatEdit::Paste => self.paste(),
-                ChatEdit::Older if self.tab.is_some() => self.complete(sim, true),
-                ChatEdit::Newer if self.tab.is_some() => self.complete(sim, false),
-                ChatEdit::Older => self.older(),
-                ChatEdit::Newer => self.newer(),
-                ChatEdit::Complete { reverse } => self.complete(sim, *reverse),
-                ChatEdit::Submit => return true,
+                TextEdit::Copy => self.copy(),
+                TextEdit::Paste => self.paste(),
+                TextEdit::Older if self.tab.is_some() => self.complete(sim, true),
+                TextEdit::Newer if self.tab.is_some() => self.complete(sim, false),
+                TextEdit::Older => self.older(),
+                TextEdit::Newer => self.newer(),
+                TextEdit::Complete { reverse } => self.complete(sim, *reverse),
+                TextEdit::Submit => return true,
             }
         }
         false
@@ -339,7 +339,7 @@ impl GuiState {
     /// `GuiChat`: the input bar; Enter sends, Up/Down browse history, Tab completes.
     pub(super) fn chat(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>, out: &mut Vec<Action>) {
         let c = &mut self.chat;
-        let submit = c.apply_edits(&ui.input.chat_edits, ctx.sim);
+        let submit = c.apply_edits(&ui.input.text_edits, ctx.sim);
         if !submit {
             // On-screen keyboard input and synthetic GUI frames use the shared fields.
             c.append_input(&ui.input.text);
@@ -543,13 +543,13 @@ mod tests {
         };
         assert!(chat.apply_edits(
             &[
-                ChatEdit::Older,
-                ChatEdit::Older,
-                ChatEdit::Backspace { word: false },
-                ChatEdit::Backspace { word: false },
-                ChatEdit::Text("EF".into()),
-                ChatEdit::Submit,
-                ChatEdit::Backspace { word: false },
+                TextEdit::Older,
+                TextEdit::Older,
+                TextEdit::Backspace { word: false },
+                TextEdit::Backspace { word: false },
+                TextEdit::Text("EF".into()),
+                TextEdit::Submit,
+                TextEdit::Backspace { word: false },
             ],
             None,
         ));
@@ -562,13 +562,13 @@ mod tests {
         chat.append_input("one café three");
         chat.apply_edits(
             &[
-                ChatEdit::Move {
+                TextEdit::Move {
                     forward: false,
                     word: true,
                 },
-                ChatEdit::Backspace { word: true },
-                ChatEdit::Text("deux ".into()),
-                ChatEdit::Delete { word: false },
+                TextEdit::Backspace { word: true },
+                TextEdit::Text("deux ".into()),
+                TextEdit::Delete { word: false },
             ],
             None,
         );

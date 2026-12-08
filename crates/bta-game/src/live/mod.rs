@@ -23,7 +23,7 @@ pub(crate) use input::hotbar_digit;
 use crate::{
     app::{self, FrameWindow, OpenedWorld, PlayOptions},
     gui::{
-        ChatEdit, GuiState, Screen, SystemInfo, UiInput,
+        GuiState, Screen, SystemInfo, TextEdit, UiInput,
         achievements::{self, Achievements},
     },
     launcher::Launcher,
@@ -390,40 +390,42 @@ impl ApplicationHandler for LiveApp {
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
                 if pressed {
-                    if self.gui.top() == Some(&Screen::Chat) {
+                    if matches!(self.gui.top(), Some(Screen::Chat | Screen::Create)) {
                         let word = self.keys.contains(&KeyCode::ControlLeft)
                             || self.keys.contains(&KeyCode::ControlRight);
+                        let create = self.gui.top() == Some(&Screen::Create);
                         let reverse = self.keys.contains(&KeyCode::ShiftLeft)
                             || self.keys.contains(&KeyCode::ShiftRight);
                         let edit = match event.physical_key {
                             PhysicalKey::Code(KeyCode::Backspace) => {
-                                Some(ChatEdit::Backspace { word })
+                                Some(TextEdit::Backspace { word })
                             }
-                            PhysicalKey::Code(KeyCode::Delete) => Some(ChatEdit::Delete { word }),
-                            PhysicalKey::Code(KeyCode::ArrowLeft) => Some(ChatEdit::Move {
+                            PhysicalKey::Code(KeyCode::Delete) => Some(TextEdit::Delete { word }),
+                            PhysicalKey::Code(KeyCode::ArrowLeft) => Some(TextEdit::Move {
                                 forward: false,
                                 word,
                             }),
-                            PhysicalKey::Code(KeyCode::ArrowRight) => Some(ChatEdit::Move {
+                            PhysicalKey::Code(KeyCode::ArrowRight) => Some(TextEdit::Move {
                                 forward: true,
                                 word,
                             }),
-                            PhysicalKey::Code(KeyCode::Home) => Some(ChatEdit::Home),
-                            PhysicalKey::Code(KeyCode::End) => Some(ChatEdit::End),
-                            PhysicalKey::Code(KeyCode::KeyC) if word => Some(ChatEdit::Copy),
-                            PhysicalKey::Code(KeyCode::KeyV) if word => Some(ChatEdit::Paste),
-                            PhysicalKey::Code(KeyCode::ArrowUp) => Some(ChatEdit::Older),
-                            PhysicalKey::Code(KeyCode::ArrowDown) => Some(ChatEdit::Newer),
-                            PhysicalKey::Code(KeyCode::Tab) => Some(ChatEdit::Complete { reverse }),
+                            PhysicalKey::Code(KeyCode::Home) => Some(TextEdit::Home),
+                            PhysicalKey::Code(KeyCode::End) => Some(TextEdit::End),
+                            PhysicalKey::Code(KeyCode::KeyC) if word => Some(TextEdit::Copy),
+                            PhysicalKey::Code(KeyCode::KeyV) if word => Some(TextEdit::Paste),
+                            PhysicalKey::Code(KeyCode::ArrowUp) => Some(TextEdit::Older),
+                            PhysicalKey::Code(KeyCode::ArrowDown) => Some(TextEdit::Newer),
+                            PhysicalKey::Code(KeyCode::Tab) => Some(TextEdit::Complete { reverse }),
                             PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => {
-                                Some(ChatEdit::Submit)
+                                Some(TextEdit::Submit)
                             }
+                            _ if create && word => None,
                             _ => event
                                 .text
                                 .as_ref()
-                                .map(|text| ChatEdit::Text(text.to_string())),
+                                .map(|text| TextEdit::Text(text.to_string())),
                         };
-                        self.input.chat_edits.extend(edit);
+                        self.input.text_edits.extend(edit);
                     } else if let Some(t) = &event.text {
                         self.input.text.push_str(t);
                     }

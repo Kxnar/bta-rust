@@ -92,7 +92,17 @@ impl GpuContext {
                     .into_iter()
                     .find(|m| capabilities.present_modes.contains(m))
                     .unwrap_or(PresentMode::Fifo);
-                if let Some(f) = capabilities.formats.into_iter().find(|f| !f.is_srgb()) {
+                // Prefer an SDR 8-bit surface. A float surface can be interpreted as
+                // linear by the compositor and encode our display-space colors again.
+                if let Some(f) = [
+                    TextureFormat::Bgra8Unorm,
+                    TextureFormat::Rgba8Unorm,
+                    TextureFormat::Bgra8UnormSrgb,
+                    TextureFormat::Rgba8UnormSrgb,
+                ]
+                .into_iter()
+                .find(|f| capabilities.formats.contains(f))
+                {
                     config.format = f;
                 }
                 surface.configure(&device, &config);
