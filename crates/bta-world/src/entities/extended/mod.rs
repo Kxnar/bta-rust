@@ -231,7 +231,9 @@ impl Entities {
                         Some(Tag::Short(m)) => *m as u8,
                         _ => 0,
                     };
-                    if e.original.get("hasRemovedBlock") != Some(&Tag::Byte(1)) {
+                    // Java `getBooleanOrDefault("hasRemovedBlock", true)`: only a
+                    // stored zero byte still owns its source cell (SAVE-36).
+                    if e.original.get("hasRemovedBlock") == Some(&Tag::Byte(0)) {
                         let q = BlockPos::from_coords(p.to_array());
                         if world.block(q) == id {
                             world.set_block(q, crate::ids::AIR, 0);

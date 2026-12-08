@@ -293,3 +293,32 @@ fn imported_item_with_negative_lifetime_stays() {
         .collect();
     assert_eq!(lifetimes, [Some(-1)]);
 }
+
+#[test]
+fn falling_block_without_removal_flag_keeps_its_source() {
+    // SAVE-36: Java reads a missing `hasRemovedBlock` as true.
+    use bta_core::nbt::NbtTag as Tag;
+    let mut sim = Sim::new(flat()).unwrap();
+    let doubles = |values: [f64; 3]| Tag::List {
+        elem_tag: 6,
+        items: values.into_iter().map(Tag::Double).collect(),
+    };
+    let falling = |x: f64, flag: Option<u8>| {
+        let mut t = Tag::compound([
+            ("id", Tag::String("minecraft:falling_block".into())),
+            ("Pos", doubles([x, 12.5, 4.5])),
+            ("Tile", Tag::Short(SAND as i16)),
+        ]);
+        if let (Tag::Compound(c), Some(v)) = (&mut t, flag) {
+            c.insert("hasRemovedBlock".into(), Tag::Byte(v as i8));
+        }
+        t
+    };
+    sim.world.set_block(p(4, 12, 4), SAND, 0);
+    sim.world.set_block(p(8, 12, 4), SAND, 0);
+    assert!(sim.entities.load(&falling(4.5, None)));
+    assert!(sim.entities.load(&falling(8.5, Some(0))));
+    sim.step(InputFrame::default()).unwrap();
+    assert_eq!(sim.world.block(p(4, 12, 4)), SAND);
+    assert_ne!(sim.world.block(p(8, 12, 4)), SAND);
+}
