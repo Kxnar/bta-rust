@@ -341,6 +341,11 @@ impl WorldStorage {
         self.dim_dir().join("region").join(format!("r.{x}.{z}.mcr"))
     }
     pub fn load_chunk(&self, p: ChunkPos) -> io::Result<Option<ChunkData>> {
+        Ok(self.load_chunk_checked(p)?.map(|(c, _)| c))
+    }
+    /// [`Self::load_chunk`], also reporting whether the saved chunk had no
+    /// `HeightMap` (Java then recalculates height and sky light, SAVE-07).
+    pub(crate) fn load_chunk_checked(&self, p: ChunkPos) -> io::Result<Option<(ChunkData, bool)>> {
         if let Some(cached) = self
             .io_gate
             .inner
@@ -350,21 +355,28 @@ impl WorldStorage {
             .get(&(self.dim, p))
             .cloned()
         {
-            return Ok(Some((*cached).clone()));
+            return Ok(Some(((*cached).clone(), false)));
         }
         let _guard = self.io_gate.inner.io.read();
-        let read = || -> io::Result<ChunkData> {
+        let read = || -> io::Result<(ChunkData, bool)> {
             let (_, t) = RegionFile::open_readonly(self.region((p.x >> 5, p.z >> 5)))?
                 .read_chunk_nbt(p.x, p.z)?;
-            let c = ChunkData::from_nbt(&t)?;
+            let mut c = ChunkData::from_nbt(&t)?;
+            let no_height_map = t.get("Level").and_then(|l| l.get("HeightMap")).is_none();
             tracing::trace!(x = p.x, z = p.z, "read region chunk");
+            // ChunkLoaderRegion.loadChunk relocates a chunk whose embedded
+            // coordinates disagree with its region slot (SAVE-31).
             if (c.x_pos, c.z_pos) != (p.x, p.z) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "chunk coordinates disagree with region slot",
-                ));
+                tracing::warn!(
+                    x = p.x,
+                    z = p.z,
+                    got_x = c.x_pos,
+                    got_z = c.z_pos,
+                    "relocating chunk"
+                );
+                (c.x_pos, c.z_pos) = (p.x, p.z);
             }
-            Ok(c)
+            Ok((c, no_height_map))
         };
         match read() {
             Ok(c) => Ok(Some(c)),

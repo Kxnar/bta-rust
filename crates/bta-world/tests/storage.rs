@@ -834,3 +834,84 @@ fn saving_advances_last_played() -> io::Result<()> {
     assert!(played >= before, "{played} < {before}");
     Ok(())
 }
+
+/// SAVE-31, SAVE-32, SAVE-33: a chunk in the right region slot with a wrong
+/// embedded X is relocated, block IDs lose their high bits and the first of
+/// two sections with the same Y wins.
+#[test]
+fn region_chunk_repairs_match_java() -> io::Result<()> {
+    use bta_core::nbt::NbtTag as Tag;
+    let tmp = Temp::new()?;
+    World::create_new(&tmp.0, "Repair", FLAT_ORIGIN_SEED, WorldType::Flat)?;
+    let section = |fill: i16| {
+        Tag::compound([
+            ("yPos", Tag::Int(4)),
+            ("Blocks", Tag::ShortArray(vec![fill; 4096])),
+        ])
+    };
+    let level = Tag::compound([(
+        "Level",
+        Tag::compound([
+            ("Version", Tag::Int(3)),
+            ("xPos", Tag::Int(6)),
+            ("zPos", Tag::Int(0)),
+            ("TerrainPopulated", Tag::Byte(1)),
+            (
+                "Sections",
+                Tag::List {
+                    elem_tag: 10,
+                    // 16385 = stone (1) with the 0x4000 bit set.
+                    items: vec![section(16385), section(STONE as i16 + 2)],
+                },
+            ),
+        ]),
+    )]);
+    bta_core::region::RegionFile::open_or_create(tmp.0.join("dimensions/0/region/r.0.0.mcr"))?
+        .write_chunk_nbt(5, 0, "", &level)?;
+    let mut w = World::open_save_dir(&tmp.0)?;
+    let pos = BlockPos { x: 85, y: 70, z: 3 };
+    w.ensure_chunk(pos.chunk())?;
+    assert_eq!(w.block(pos), STONE);
+    Ok(())
+}
+
+/// SAVE-07: a chunk saved without a height map gets Java's recalculated
+/// heights and straight-down sky light instead of zeros.
+#[test]
+fn missing_height_map_is_recalculated() -> io::Result<()> {
+    use bta_core::nbt::NbtTag as Tag;
+    let tmp = Temp::new()?;
+    World::create_new(&tmp.0, "Heights", FLAT_ORIGIN_SEED, WorldType::Flat)?;
+    let level = Tag::compound([(
+        "Level",
+        Tag::compound([
+            ("Version", Tag::Int(3)),
+            ("xPos", Tag::Int(4)),
+            ("zPos", Tag::Int(0)),
+            ("TerrainPopulated", Tag::Byte(1)),
+            (
+                "Sections",
+                Tag::List {
+                    elem_tag: 10,
+                    items: vec![Tag::compound([
+                        ("yPos", Tag::Int(3)),
+                        ("Blocks", Tag::ShortArray(vec![STONE as i16; 4096])),
+                    ])],
+                },
+            ),
+        ]),
+    )]);
+    bta_core::region::RegionFile::open_or_create(tmp.0.join("dimensions/0/region/r.0.0.mcr"))?
+        .write_chunk_nbt(4, 0, "", &level)?;
+    let mut w = World::open_save_dir(&tmp.0)?;
+    w.ensure_chunk(ChunkPos { x: 4, z: 0 })?;
+    assert_eq!(w.height(70, 5), Some(64));
+    let data = w.chunk_data(ChunkPos { x: 4, z: 0 }).unwrap();
+    assert_eq!(data.height_at(6, 5), 64);
+    assert_eq!(data.average_block_height, 64);
+    assert_eq!(
+        data.sections[4].as_ref().unwrap().get_sky_light(6, 0, 5),
+        15
+    );
+    Ok(())
+}

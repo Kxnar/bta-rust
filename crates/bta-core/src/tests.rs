@@ -132,7 +132,7 @@ fn sectioned_and_dense_layouts() {
         let s = c.sections[15].as_ref().unwrap();
         assert_eq!(
             s.get_block(x, y & 15, z),
-            if version == 1 { 65535 } else { 212 }
+            if version == 1 { 0x3fff } else { 212 } // SAVE-32: Java masks ids to 14 bits
         );
         assert_eq!(s.get_meta(x, 9, z), 232);
         assert_eq!(s.get_sky_light(x, 9, z), 11);
