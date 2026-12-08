@@ -355,3 +355,57 @@ fn painting_places_selected_art_or_opens_the_picker() {
     assert_eq!(sim::painting_direction(Direction::Up), None);
     assert_eq!(sim::painting_direction(Direction::East), Some(3));
 }
+
+#[test]
+fn pebble_use_accumulates_then_throws_and_breaks_back_into_items() {
+    use crate::entities::WorldEntityKind;
+
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(3.5, 7., 3.5);
+    sim.player.pitch = 55.;
+    sim.inventory.slots[0] = Some(ItemStack::new(AMMO_PEBBLE, 4));
+    let aim = sim.target().unwrap();
+    assert_eq!(aim.face, Direction::Up);
+    let overlay = aim.pos.offset(Direction::Up);
+    let use_pebble = InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    };
+    for meta in 0..=2 {
+        let events = sim.step(use_pebble.clone()).unwrap();
+        assert!(events.contains(&SimEvent::BlockPlaced {
+            pos: overlay,
+            id: OVERLAY_PEBBLES,
+        }));
+        assert_eq!(sim.world.block(overlay), OVERLAY_PEBBLES);
+        assert_eq!(sim.world.meta(overlay), meta);
+        assert_eq!(sim.inventory.held().unwrap().count, 3 - u16::from(meta));
+        assert!(
+            !sim.extended_entities()
+                .any(|e| e.pose.kind == WorldEntityKind::Pebble)
+        );
+    }
+    sim.step(use_pebble).unwrap();
+    assert_eq!(sim.world.meta(overlay), 2);
+    assert!(sim.inventory.held().is_none());
+    assert!(
+        sim.extended_entities()
+            .any(|e| e.pose.kind == WorldEntityKind::Pebble)
+    );
+
+    let events = sim
+        .step(InputFrame {
+            attack_held: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(events.contains(&SimEvent::BlockBroken {
+        pos: overlay,
+        id: OVERLAY_PEBBLES
+    }));
+    assert!(
+        sim.entities
+            .render_states()
+            .any(|e| e.kind == EntityKind::Dropped(ItemStack::new(AMMO_PEBBLE, 3)))
+    );
+}

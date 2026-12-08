@@ -377,11 +377,11 @@ impl BlockTable {
                 | 1120..=1129 => {
                     *p = Properties {
                         hardness,
-                        replace: matches!(id, 320..=323 | 330..=335|MUSHROOM_RED|MUSHROOM_BROWN|OVERLAY_PEBBLES),
+                        replace: matches!(id, 320..=323 | 330..=335|MUSHROOM_RED|MUSHROOM_BROWN),
                         ..air
                     };
                     if id == OVERLAY_PEBBLES {
-                        p.bounds[4] = 0.125;
+                        p.bounds[4] = 0.0625;
                     }
                     if id == FIRE {
                         p.emission = 15;

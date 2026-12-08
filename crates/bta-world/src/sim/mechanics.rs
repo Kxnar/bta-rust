@@ -205,7 +205,7 @@ impl Sim {
             16568 => Some(FlamingArrow),
             16472 => Some(Egg),
             16460 => Some(Snowball),
-            16514 => Some(Pebble),
+            AMMO_PEBBLE => Some(Pebble),
             _ => None,
         };
         if let Some(kind) = projectile {

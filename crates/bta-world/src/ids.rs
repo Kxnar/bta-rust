@@ -145,6 +145,7 @@ pub(crate) const TOOL_SHOVEL_STEEL: u16 = 16494;
 pub(crate) const TOOL_PICKAXE_STEEL: u16 = 16495;
 pub(crate) const TOOL_AXE_STEEL: u16 = 16496;
 pub(crate) const OVERLAY_PEBBLES: u16 = 880;
+pub(crate) const AMMO_PEBBLE: u16 = 16514;
 pub(crate) const MUSHROOM_BROWN: u16 = 340;
 pub(crate) const MUSHROOM_RED: u16 = 341;
 pub(crate) const MOSS_STONE: u16 = 240;

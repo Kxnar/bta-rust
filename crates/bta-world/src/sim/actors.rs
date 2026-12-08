@@ -263,7 +263,7 @@ impl Sim {
         let kind = match item.id {
             16460 => Snowball,
             16472 => Egg,
-            16514 => Pebble,
+            AMMO_PEBBLE => Pebble,
             HANDCANNON_UNLOADED => {
                 if let Some(i) = self
                     .inventory

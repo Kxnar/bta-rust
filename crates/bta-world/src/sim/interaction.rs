@@ -501,6 +501,12 @@ impl Sim {
         let Some(stack) = self.inventory.held() else {
             return;
         };
+        if stack.id == AMMO_PEBBLE {
+            if !self.place_pebbles(hit, events) {
+                self.launch_held();
+            }
+            return;
+        }
         if matches!(stack.id, 16387 | 16529) {
             let pos = p.offset(hit.face);
             if self.world.block(pos) == AIR && self.world.set_block(pos, FIRE, 0) {
@@ -529,6 +535,48 @@ impl Sim {
         }
         self.place_held_block(hit, stack, events);
     }
+    fn place_pebbles(&mut self, hit: RaycastHit, events: &mut Vec<SimEvent>) -> bool {
+        let accumulates = |p| self.world.block(p) == OVERLAY_PEBBLES && self.world.meta(p) < 2;
+        let pos = if accumulates(hit.pos)
+            || self.world.blocks.is_replaceable(self.world.block(hit.pos))
+        {
+            hit.pos
+        } else {
+            hit.pos.offset(hit.face)
+        };
+        let meta = if self.world.block(pos) == OVERLAY_PEBBLES {
+            let count = self.world.meta(pos);
+            if count >= 2 {
+                return false;
+            }
+            count + 1
+        } else if self.world.blocks.is_replaceable(self.world.block(pos))
+            && self.has_pebble_support(pos)
+        {
+            0
+        } else {
+            return false;
+        };
+        if !self.world.set_block(pos, OVERLAY_PEBBLES, meta) {
+            return false;
+        }
+        if !self.player.creative {
+            self.inventory.take_one();
+        }
+        events.push(SimEvent::BlockPlaced {
+            pos,
+            id: OVERLAY_PEBBLES,
+        });
+        true
+    }
+
+    pub(super) fn has_pebble_support(&self, pos: BlockPos) -> bool {
+        let below = pos.offset(Direction::Down);
+        let id = self.world.block(below);
+        self.world.blocks.is_solid(id)
+            && (!block_props::is_slab(id) || self.world.meta(below) & 3 != 0)
+    }
+
     pub(super) fn placement_face(&self, face: Direction, rotation: u8) -> Direction {
         match self.placement_mode {
             PlacementMode::Default => face,
