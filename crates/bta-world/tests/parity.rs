@@ -214,6 +214,10 @@ fn live_preset_terrain_and_decoration() {
         (WorldType::OverworldSkyblock, 12345, -5, 0, true),
         (WorldType::NetherSkyblock, 12345, 0, -1, true),
         (WorldType::NetherBeta173, 0, -1, -1, false),
+        // GEN-02: raw Beta fire, ceiling mushrooms, and Nether lava spring flow.
+        (WorldType::NetherBeta173, 12345, 33, 38, true),
+        (WorldType::NetherBeta173, 12345, 32, 37, true),
+        (WorldType::NetherBeta173, 12345, -5, 7, true),
         (WorldType::Nether, 12345, 0, -1, true),
         (WorldType::Nether, 12345, -18, 19, true),
         (WorldType::Nether, 12345, -32, -2, true),

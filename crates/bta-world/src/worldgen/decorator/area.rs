@@ -396,8 +396,13 @@ impl<'w> Area<'w> {
                     continue;
                 }
             }
+            // GEN-02: Nether lava runs the same flowing update as the Overworld,
+            // with FluidLava's Nether decay step of 1.
+            if matches!(self.block(q), FLUID_LAVA_STILL | FLUID_LAVA_FLOWING) {
+                self.update_fluid(q, FLUID_LAVA_FLOWING);
+                continue;
+            }
             let flowing = match self.block(q) {
-                FLUID_LAVA_STILL => FLUID_LAVA_FLOWING,
                 FLUID_WATER_STILL => FLUID_WATER_FLOWING,
                 1063 => 1062,
                 _ => continue,
@@ -407,12 +412,30 @@ impl<'w> Area<'w> {
             }
         }
     }
+    /// World.setBlockTypeNotify for a flowing fluid: onPlacedByWorld runs the
+    /// immediate update before the neighbors are notified.
+    pub(super) fn place_flowing(&mut self, p: IVec3, flowing: u16) {
+        if self.block(p) == flowing && self.meta(p) == 0 {
+            return;
+        }
+        self.put(p, flowing, 0);
+        if !self.harden_overworld_fluid(p) {
+            self.update_fluid(p, flowing);
+        }
+        self.notify_neighbors(p);
+    }
     fn flow_into(&mut self, p: IVec3, flowing: u16, level: u8) {
         if self.locate(p).is_none()
             || matches!(self.block(p), FLUID_WATER_FLOWING..=FLUID_LAVA_STILL)
             || !Self::place_overwrites(self.block(p))
         {
             return;
+        }
+        if flowing == FLUID_LAVA_FLOWING && level != 8 {
+            // BlockLogicFluidFlowing.flowIntoBlock: FluidLava.onFlowIntoBlock fizzes,
+            // drawing the sound pitch from world.rand. Falling flow skips it.
+            self.callback_rng.next_float();
+            self.callback_rng.next_float();
         }
         self.put(p, flowing, level);
         // Chunk.setBlockIdData runs onPlacedByWorld before World notifies neighbors.
@@ -449,7 +472,11 @@ impl<'w> Area<'w> {
     fn update_fluid(&mut self, p: IVec3, flowing: u16) {
         let still = flowing + 1;
         let water = flowing == FLUID_WATER_FLOWING;
-        let step = if water { 1 } else { 2 };
+        let step = if water || self.world_type.is_nether() {
+            1
+        } else {
+            2
+        };
         let same_fluid = |id| id == flowing || id == still;
         let original = self.meta(p);
         if self.block(p) == still {
