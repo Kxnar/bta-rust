@@ -56,6 +56,13 @@ fn seasonal_cycle() {
     assert_eq!(s.ambient_brightness(0.), 1.);
     s.time = 18000;
     assert_eq!(s.sky_darkness(0.), 11);
+    // TIME-02: Java's signed remainder keeps Spring with negative progress.
+    s.time = -24000;
+    assert_eq!(s.season(), Season::Spring);
+    assert_eq!(s.progress(), -24000. / SEASON_TICKS as f32);
+    s.time = -SEASON_TICKS * 4 - 1;
+    assert_eq!(s.season(), Season::Spring);
+    assert_eq!(s.progress(), -1. / SEASON_TICKS as f32);
 }
 
 #[test]

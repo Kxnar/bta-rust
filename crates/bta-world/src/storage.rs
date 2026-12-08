@@ -268,7 +268,7 @@ impl WorldStorage {
         let mut level = LevelData::from_nbt(&blank)?;
         level.level_name = name.into();
         level.random_seed = seed;
-        level.time = 75000;
+        level.time = creation_time(kind);
         let dimension = Self::new_dimension(seed, kind)?;
         let dim = kind.dimension();
         if dim != 0 {
@@ -443,4 +443,16 @@ fn write_metadata(dir: &Path, name: &str, tag: &NbtTag) -> io::Result<()> {
     #[cfg(unix)]
     fs::File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+/// `WorldType.onWorldCreation` for the created dimension's type: the base type
+/// leaves the clock at zero, `WorldTypeOverworld` sets 75000, `WorldTypeNether`
+/// 72000 and `WorldTypeOverworldHell` 576000 (WORLD-10, WORLD-16).
+pub(crate) const fn creation_time(kind: WorldType) -> i64 {
+    match kind {
+        WorldType::Nether | WorldType::NetherBeta173 | WorldType::NetherSkyblock => 72_000,
+        WorldType::OverworldHell => 576_000,
+        WorldType::Empty | WorldType::Debug => 0,
+        _ => 75_000,
+    }
 }

@@ -771,3 +771,32 @@ fn tundra_tree_crossing_chunk_edge_survives_reopen() -> io::Result<()> {
     assert_eq!(sample(&reopened), before);
     Ok(())
 }
+
+/// WORLD-10, WORLD-13, WORLD-14, WORLD-16: `onWorldCreation` clocks and the
+/// spawn tags written by `getInitialSpawnLocation` for each type.
+#[test]
+fn new_world_clock_and_spawn_follow_the_world_type() -> io::Result<()> {
+    for (kind, time, spawn) in [
+        (WorldType::Flat, 75_000, Some((-9, 6, 1))),
+        (WorldType::OverworldSkyblock, 75_000, Some((0, 66, 0))),
+        (WorldType::OverworldHell, 576_000, None),
+        (WorldType::Nether, 72_000, None),
+        (WorldType::Empty, 0, Some((0, 1, 0))),
+        (WorldType::Debug, 0, Some((0, 1, 0))),
+    ] {
+        let tmp = Temp::new()?;
+        World::create_new(&tmp.0, "Clock", 12345, kind)?;
+        let (_, level) = bta_core::nbt::read_gzip_file(tmp.0.join("level.dat"))?;
+        let data = level.get("Data").unwrap();
+        assert_eq!(data.get_long("Time"), Some(time), "{kind:?}");
+        if let Some(spawn) = spawn {
+            let saved = (
+                data.get_int("SpawnX").unwrap(),
+                data.get_int("SpawnY").unwrap(),
+                data.get_int("SpawnZ").unwrap(),
+            );
+            assert_eq!(saved, spawn, "{kind:?}");
+        }
+    }
+    Ok(())
+}

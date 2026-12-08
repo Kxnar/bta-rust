@@ -55,15 +55,25 @@ impl SeasonState {
             default_colormap: false,
         }
     }
+    /// `SeasonManagerCycle`'s `(int)(worldTime % yearLengthTicks)`: Java's
+    /// signed remainder, so a negative clock stays negative (TIME-02).
+    fn year_time(&self) -> i64 {
+        self.time % (SEASON_TICKS * 4)
+    }
+    /// `SeasonManagerCycle.getCurrentSeason`: the first season whose end lies
+    /// past the year time, which is Spring for any negative time.
     pub fn season(&self) -> Season {
         self.fixed
-            .unwrap_or_else(|| SEASONS[self.time.div_euclid(SEASON_TICKS).rem_euclid(4) as usize])
+            .unwrap_or_else(|| SEASONS[(self.year_time().max(0) / SEASON_TICKS) as usize])
     }
+    /// `SeasonManagerCycle.getSeasonProgress`, negative before year zero.
     pub fn progress(&self) -> f32 {
         if self.fixed.is_some() {
             return 0.5;
         }
-        self.time.rem_euclid(SEASON_TICKS) as f32 / SEASON_TICKS as f32
+        let year = self.year_time();
+        let season_time = if year < 0 { year } else { year % SEASON_TICKS };
+        season_time as f32 / SEASON_TICKS as f32
     }
     pub fn modifier(&self) -> f32 {
         (cos_bta((self.progress() * 2. - 1.) * std::f32::consts::PI) + 1.) / 2.
