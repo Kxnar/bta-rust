@@ -1,8 +1,9 @@
 mod combat;
 pub use combat::{DebugOutline, EntitySound};
 mod extended;
+mod interact;
 mod living;
-pub(crate) use extended::{local_owner, owned_wolf, tamed_wolf};
+pub(crate) use extended::{local_owner, owned_wolf, tamed_wolf, wolf_armor_material};
 pub(crate) use living::{Attacker, DamageType, Hurt, MobEnv};
 mod swimming;
 mod vehicles;

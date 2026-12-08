@@ -178,7 +178,12 @@ impl<K> Entity<K> {
                 damage = (damage + 1) / 2;
             }
         }
-        if mob == MobSpecies::Butterfly && h.kind == Some(DamageType::Combat) {
+        // MobButterfly.hurt only accepts environmental damage; MobZombiePig.hurt
+        // refuses fire.
+        if mob == MobSpecies::Butterfly
+            && matches!(h.kind, Some(DamageType::Combat | DamageType::Fall))
+            || mob == MobSpecies::ZombiePigman && h.kind == Some(DamageType::Fire)
+        {
             return false;
         }
         if self.dying() {
@@ -292,6 +297,9 @@ impl<K> Entity<K> {
         height: f64,
         sounds: &mut Vec<EntitySound>,
     ) -> bool {
+        if mob == MobSpecies::ZombiePigman {
+            self.pigman_grunt(sounds);
+        }
         let mut died = false;
         // The end of the previous Entity.move: rain puts a burning mob out.
         if self.fire > 0
@@ -359,10 +367,45 @@ impl<K> Entity<K> {
         died
     }
     /// `MobZombie`, `MobSkeleton` and `MobSnowman.onLivingUpdate`'s sunlight fire.
+    /// `MobZombiePig.becomeAngryAt`.
+    pub(super) fn become_angry(&mut self) {
+        let anger = 400 + self.rng.next_int_bounded(400);
+        let delay = self.rng.next_int_bounded(40);
+        self.original
+            .insert("Anger".into(), Tag::Short(anger as i16));
+        self.original
+            .insert("BtaRustSoundDelay".into(), Tag::Int(delay));
+    }
+    /// The start of `MobZombiePig.tick`: the delayed angry grunt.
+    fn pigman_grunt(&mut self, sounds: &mut Vec<EntitySound>) {
+        let Some(Tag::Int(delay)) = self.original.get_mut("BtaRustSoundDelay") else {
+            return;
+        };
+        if *delay <= 0 {
+            return;
+        }
+        *delay -= 1;
+        if *delay == 0 {
+            self.original.remove("BtaRustSoundDelay");
+            let pitch = ((self.rng.next_float() - self.rng.next_float()) * 0.2 + 1.) * 1.8;
+            sounds.push(EntitySound {
+                key: "mob.zombiepig.zpigangry",
+                position: self.state.position,
+                volume: 2.,
+                pitch,
+            });
+        }
+    }
     fn daylight_ignition(&mut self, world: &World, env: &MobEnv, mob: MobSpecies, height: f64) {
         if !matches!(
             mob,
-            MobSpecies::Zombie | MobSpecies::Skeleton | MobSpecies::Snowman
+            // MobZombie.onLivingUpdate, inherited by armored zombies, giants and pigmen.
+            MobSpecies::Zombie
+                | MobSpecies::ArmoredZombie
+                | MobSpecies::Giant
+                | MobSpecies::ZombiePigman
+                | MobSpecies::Skeleton
+                | MobSpecies::Snowman
         ) {
             return;
         }
@@ -460,7 +503,8 @@ impl<K> Entity<K> {
             });
         }
         let fall = std::mem::take(&mut self.pending_fall);
-        if fall > 0 {
+        // MobChicken.causeFallDamage does nothing.
+        if fall > 0 && mob != MobSpecies::Chicken {
             died |= self.hit(mob, Hurt::environment(fall, Some(DamageType::Fall)), sounds);
         }
         if std::mem::take(&mut self.pending_cactus) {

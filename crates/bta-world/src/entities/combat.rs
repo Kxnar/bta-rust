@@ -8,6 +8,7 @@ impl Entities {
         eye: DVec3,
         look: DVec3,
         reach: f64,
+        jar: bool,
     ) -> Option<(u64, WorldEntityKind)> {
         self.list
             .iter()
@@ -30,7 +31,18 @@ impl Entities {
             .chain(
                 self.extra
                     .iter()
-                    .filter(|e| !e.dying())
+                    // `isSelectable`: butterflies and fireflies only for a held jar
+                    // (`ItemJar.interactsWithEntity`).
+                    .filter(|e| {
+                        !e.dying()
+                            && (jar
+                                || !matches!(
+                                    e.state.kind,
+                                    WorldEntityKind::Mob(
+                                        MobSpecies::Butterfly | MobSpecies::FireflyCluster
+                                    )
+                                ))
+                    })
                     .map(|e| (e.state.id, e.state.kind, e.ext_bounds())),
             )
             .filter_map(|(id, k, b)| Some((physics::ray_box(eye, look, b, reach)?.0, id, k)))
@@ -65,6 +77,12 @@ impl Entities {
         if mob == MobSpecies::FireflyCluster {
             return false;
         }
+        if mob == MobSpecies::ZombiePigman
+            && h.attacker == Attacker::Player
+            && h.kind != Some(super::DamageType::Fire)
+        {
+            self.anger_pigmen(id);
+        }
         let mut death = None;
         macro_rules! hit_group {
             ($group:expr) => {
@@ -83,6 +101,33 @@ impl Entities {
             self.drop_loot(mob, d, h.attacker);
         }
         dead
+    }
+    /// `MobZombiePig.hurt` by a player: every pigman in the victim's box grown by
+    /// 32, in entity order, then the victim, rolls `becomeAngryAt` from its own random.
+    fn anger_pigmen(&mut self, victim: u64) {
+        let Some(bounds) = self.extra.iter().find(|e| e.state.id == victim).map(|e| {
+            let b = e.ext_bounds();
+            Aabb {
+                min_x: b.min_x - 32.,
+                min_y: b.min_y - 32.,
+                min_z: b.min_z - 32.,
+                max_x: b.max_x + 32.,
+                max_y: b.max_y + 32.,
+                max_z: b.max_z + 32.,
+            }
+        }) else {
+            return;
+        };
+        let pigman = WorldEntityKind::Mob(MobSpecies::ZombiePigman);
+        for e in &mut self.extra {
+            if e.state.kind == pigman && e.state.id != victim && e.ext_bounds().intersects(&bounds)
+            {
+                e.become_angry();
+            }
+        }
+        if let Some(e) = self.extra.iter_mut().find(|e| e.state.id == victim) {
+            e.become_angry();
+        }
     }
     pub(super) fn drop_loot(&mut self, mob: MobSpecies, d: DeathDrops, killer: Attacker) {
         let DeathDrops {

@@ -22,9 +22,10 @@ impl Sim {
             self.player.eye(),
             self.player.look(),
             hit.map_or(self.player.reach(), |h| h.distance),
+            self.inventory.held().is_some_and(|s| s.id == 16519),
         )
     }
-    pub(super) fn attack_actor(&mut self, id: u64, k: WorldEntityKind) {
+    pub(crate) fn attack_actor(&mut self, id: u64, k: WorldEntityKind) {
         if k == WorldEntityKind::Fireball {
             self.entities.deflect(id, self.player.look());
             self.award("hit_fireball");
@@ -46,23 +47,6 @@ impl Sim {
         let push = self.player.look() * DVec3::new(0.4, 0., 0.4) + DVec3::Y * 0.4;
         if species == MobSpecies::Wolf {
             self.entities.anger_wolves(id);
-        } else if species == MobSpecies::ZombiePigman {
-            let nearby: Vec<_> = self
-                .extended_entities()
-                .filter(|e| {
-                    e.pose.kind == k
-                        && e.pose.position.distance_squared(self.player.position) < 32. * 32.
-                })
-                .map(|e| e.pose.id)
-                .collect();
-            for i in nearby {
-                if let Some(data) = self.entities.data_mut(i) {
-                    data.insert(
-                        "Anger".into(),
-                        Tag::Short(400 + self.drop_rng.next_int_bounded(400) as i16),
-                    );
-                }
-            }
         }
         if self.entities.hurt_actor(id, species, damage, push) {
             self.player.score = self.player.score.saturating_add(species.kill_score());
@@ -85,52 +69,49 @@ impl Sim {
                 .alert_wolves(&self.world, self.player.position, id, species, true);
         }
     }
-    pub(super) fn use_actor(&mut self, id: u64, k: WorldEntityKind) -> bool {
+    /// `Player.useCurrentItemOnEntity`: `Entity.interact`, then the held item's
+    /// `useOnEntity`.
+    pub(crate) fn use_actor(&mut self, id: u64, k: WorldEntityKind) -> bool {
         let held = self.inventory.held();
         if k == WorldEntityKind::Minecart && self.player.crouched && self.transfer_cart_chest(id) {
             return true;
         }
         let owner = local_owner(&self.world);
-        let Some(data) = self.entities.data_mut(id) else {
-            return false;
-        };
+        let shears = held.is_some_and(|s| matches!(s.id, 16487 | 16528));
         match k {
             WorldEntityKind::Mob(MobSpecies::Cow) => {
                 return self.fill_bucket(crate::bucket::BucketContent::Milk);
             }
-            WorldEntityKind::Mob(MobSpecies::Pig) => {
-                if data.get("Saddle") == Some(&Tag::Byte(1)) {
-                    self.mounted = Some(id);
-                } else if held.is_some_and(|s| s.id == 16457) {
-                    data.insert("Saddle".into(), Tag::Byte(1));
-                    if !self.player.creative {
-                        self.inventory.take_one();
-                    }
-                } else {
-                    return false;
-                }
-            }
+            WorldEntityKind::Mob(MobSpecies::Pig) => return self.use_pig(id, held),
             WorldEntityKind::Mob(MobSpecies::Sheep) => {
-                if held.is_some_and(|s| matches!(s.id, 16487 | 16528))
-                    && data.get("Sheared") != Some(&Tag::Byte(1))
-                {
-                    data.insert("Sheared".into(), Tag::Byte(1));
-                    let meta = match data.get("Color") {
-                        Some(Tag::Byte(n)) => i16::from(*n & 15),
+                let Some(actor) = self.entities.actor(id) else {
+                    return false;
+                };
+                if shears && actor.data.get("Sheared") != Some(&Tag::Byte(1)) {
+                    // MobSheep.interact.
+                    actor.data.insert("Sheared".into(), Tag::Byte(1));
+                    let meta = match actor.data.get("Color") {
+                        Some(&Tag::Byte(n)) => i16::from(n & 15),
                         _ => 0,
                     };
-                    let count = (2 + self.drop_rng.next_int_bounded(3)) as u16;
-                    self.drop_stack(
+                    let count = 2 + actor.rng.next_int_bounded(3);
+                    self.entities.shear_drops(
+                        id,
                         ItemStack {
                             id: 110,
                             meta,
-                            count,
+                            count: 1,
                         },
-                        self.player.eye() + self.player.look(),
-                        DVec3::Y * 0.1,
+                        count,
                     );
+                    self.damage_held(1);
                 } else if let Some(s) = held.filter(|s| s.id == DYE) {
-                    data.insert("Color".into(), Tag::Byte(15 - (s.meta as i8 & 15)));
+                    // ItemDye.useOnEntity: only a colour change uses the dye.
+                    let color = 15 - (s.meta as i8 & 15);
+                    if actor.data.get("Color") == Some(&Tag::Byte(color)) {
+                        return false;
+                    }
+                    actor.data.insert("Color".into(), Tag::Byte(color));
                     if !self.player.creative {
                         self.inventory.take_one();
                     }
@@ -138,75 +119,261 @@ impl Sim {
                     return false;
                 }
             }
-            WorldEntityKind::Mob(MobSpecies::Wolf) => {
-                if !tamed_wolf(data)
-                    && held.is_some_and(|s| s.id == 16480)
-                    && data.get("Angry") != Some(&Tag::Byte(1))
-                {
-                    if self.player.creative || self.drop_rng.next_int_bounded(3) == 0 {
-                        if let Some(uuid) = owner {
-                            data.insert("OwnerUUID_msb".into(), Tag::Long((uuid >> 64) as i64));
-                            data.insert("OwnerUUID_lsb".into(), Tag::Long(uuid as i64));
-                        } else {
-                            data.insert("BtaRustTamed".into(), Tag::Byte(1));
+            WorldEntityKind::Mob(MobSpecies::Chicken) => {
+                // MobChicken.interact: shears take one or two feathers and hurt the chicken.
+                let Some(actor) = self.entities.actor(id) else {
+                    return false;
+                };
+                if !shears || actor.health().is_none_or(|h| h <= 0) || actor.hurt_ticks > 0 {
+                    return false;
+                }
+                let count = 1 + actor.rng.next_int_bounded(2);
+                self.entities
+                    .shear_drops(id, ItemStack::new(16416, 1), count);
+                self.damage_held(1);
+                let push = self.player.look() * DVec3::new(0.4, 0., 0.4) + DVec3::Y * 0.4;
+                self.entities.hurt_actor(id, MobSpecies::Chicken, 1, push);
+            }
+            WorldEntityKind::Mob(MobSpecies::Wolf) => return self.use_wolf(id, held, owner),
+            WorldEntityKind::Mob(MobSpecies::Butterfly | MobSpecies::FireflyCluster)
+                if held.is_some_and(|s| s.id == 16519) =>
+            {
+                // ItemJar.useOnEntity.
+                let Some(item) = self.entities.capture_in_jar(id) else {
+                    return false;
+                };
+                if !self.player.creative {
+                    self.inventory.take_one();
+                }
+                let left = self
+                    .inventory
+                    .insert(ItemStack::new(item, 1), &self.registry);
+                if left > 0 {
+                    let at = self.player.position + DVec3::Y * 1.8;
+                    self.drop_stack(ItemStack::new(item, left), at, DVec3::ZERO);
+                }
+            }
+            WorldEntityKind::Minecart => {
+                let cart = self.entities.actor(id).map(|a| a.position);
+                let Some(data) = self.entities.data_mut(id) else {
+                    return false;
+                };
+                match data.get("Type") {
+                    Some(Tag::Int(2)) => {
+                        // EntityMinecart.interact: fuel, then push away from the player.
+                        let fuel = held.map_or(0, |s| inventory::fuel_ticks(&self.registry, s.id));
+                        if fuel > 0 {
+                            let n = match data.get("Fuel") {
+                                Some(Tag::Int(n)) => *n,
+                                _ => 0,
+                            };
+                            data.insert(
+                                "Fuel".into(),
+                                Tag::Int(n.saturating_add((f32::from(fuel) * 0.75).round() as i32)),
+                            );
+                            if !self.player.creative {
+                                self.inventory.take_one();
+                            }
                         }
-                        data.insert("Sitting".into(), Tag::Byte(1));
-                        data.insert("Health".into(), Tag::Short(20));
-                        self.particle(ParticleKind::Heart, self.player.eye() + self.player.look());
+                        if let Some(cart) = cart {
+                            data.insert(
+                                "PushX".into(),
+                                Tag::Double(cart.x - self.player.position.x),
+                            );
+                            data.insert(
+                                "PushZ".into(),
+                                Tag::Double(cart.z - self.player.position.z),
+                            );
+                        }
                     }
-                    if !self.player.creative {
-                        self.inventory.take_one();
+                    Some(Tag::Int(1)) => {
+                        self.cart_screen = Some(id);
+                        self.screen = Some(Screen::Inventory);
                     }
-                } else if tamed_wolf(data)
-                    && let Some(item) = held.filter(|s| {
-                        matches!(
-                            s.id,
-                            FOOD_PORKCHOP_RAW | FOOD_PORKCHOP_COOKED | 16550 | 16551
-                        )
-                    })
-                    && let Some(Tag::Short(hp)) = data.get_mut("Health")
-                    && *hp < 20
-                {
-                    let heal = match item.id {
-                        16550 => 3,
-                        16551 => 12,
-                        _ => inventory::food_healing(item.id) as i16,
-                    };
-                    *hp = hp.saturating_add(heal).min(20);
-                    if !self.player.creative {
-                        self.inventory.take_one();
-                    }
-                } else if owned_wolf(data, owner) {
-                    let sit = data.get("Sitting") != Some(&Tag::Byte(1));
-                    data.insert("Sitting".into(), Tag::Byte(i8::from(sit)));
-                } else {
-                    return false;
+                    _ => self.mounted = Some(id),
                 }
             }
-            WorldEntityKind::Minecart if data.get("Type") == Some(&Tag::Int(2)) => {
-                let fuel = held.map_or(0, |s| inventory::fuel_ticks(&self.registry, s.id));
-                if fuel > 0 {
-                    let n = match data.get("Fuel") {
-                        Some(Tag::Int(n)) => *n,
-                        _ => 0,
-                    };
-                    data.insert(
-                        "Fuel".into(),
-                        Tag::Int(n.saturating_add((f32::from(fuel) * 0.75).round() as i32)),
-                    );
-                    data.insert("PushX".into(), Tag::Double(self.player.look().x));
-                    data.insert("PushZ".into(), Tag::Double(self.player.look().z));
-                    if !self.player.creative {
-                        self.inventory.take_one();
-                    }
-                }
-            }
-            WorldEntityKind::Minecart if data.get("Type") == Some(&Tag::Int(1)) => {
-                self.cart_screen = Some(id);
-                self.screen = Some(Screen::Inventory);
-            }
-            WorldEntityKind::Minecart | WorldEntityKind::Boat => self.mounted = Some(id),
+            WorldEntityKind::Boat => self.mounted = Some(id),
             _ => return false,
+        }
+        true
+    }
+    /// `MobPig.interact`, then the saddle's `useOnEntity`.
+    fn use_pig(&mut self, id: u64, held: Option<ItemStack>) -> bool {
+        let Some(mut actor) = self.entities.actor(id) else {
+            return false;
+        };
+        if held.is_some_and(|s| matches!(s.id, 340 | 341)) && actor.health().is_some_and(|h| h < 10)
+        {
+            if !self.player.creative {
+                self.inventory.take_one();
+            }
+            actor.heal(4, 10);
+            let volume = 0.2 + (actor.rng.next_float() - actor.rng.next_float()) * 0.1;
+            let pitch = 0.8 + (actor.rng.next_float() - actor.rng.next_float()) * 0.1;
+            let position = actor.position;
+            self.entities.sounds.push(crate::entities::EntitySound {
+                key: "random.bite",
+                position,
+                volume,
+                pitch,
+            });
+            return true;
+        }
+        if self.mounted == Some(id) {
+            return false;
+        }
+        if actor.data.get("Saddle") != Some(&Tag::Byte(1)) {
+            if held.is_some_and(|s| s.id == 16457) {
+                actor.data.insert("Saddle".into(), Tag::Byte(1));
+                if !self.player.creative {
+                    self.inventory.take_one();
+                }
+                return true;
+            }
+            return false;
+        }
+        if self.player.crouched {
+            actor.data.insert("Saddle".into(), Tag::Byte(0));
+            let position = actor.position;
+            let left = self
+                .inventory
+                .insert(ItemStack::new(16457, 1), &self.registry);
+            if left > 0 {
+                self.drop_stack(ItemStack::new(16457, left), position, DVec3::Y * 0.2);
+            }
+        } else {
+            self.mounted = Some(id);
+        }
+        true
+    }
+    /// `MobWolf.interact`.
+    fn use_wolf(&mut self, id: u64, held: Option<ItemStack>, owner: Option<u128>) -> bool {
+        let creative = self.player.creative;
+        let crouched = self.player.crouched;
+        let Some(mut actor) = self.entities.actor(id) else {
+            return false;
+        };
+        let position = actor.position;
+        if !tamed_wolf(actor.data) {
+            if !held.is_some_and(|s| s.id == 16480)
+                || actor.data.get("Angry") == Some(&Tag::Byte(1))
+            {
+                return false;
+            }
+            if !creative {
+                self.inventory.take_one();
+            }
+            let tamed = actor.rng.next_int_bounded(3) == 0 || creative;
+            if tamed {
+                if let Some(uuid) = owner {
+                    actor
+                        .data
+                        .insert("OwnerUUID_msb".into(), Tag::Long((uuid >> 64) as i64));
+                    actor
+                        .data
+                        .insert("OwnerUUID_lsb".into(), Tag::Long(uuid as i64));
+                } else {
+                    actor.data.insert("BtaRustTamed".into(), Tag::Byte(1));
+                }
+                actor.data.insert("Sitting".into(), Tag::Byte(1));
+                actor.data.insert("Health".into(), Tag::Short(20));
+            }
+            // MobWolf.showHeartsOrSmokeFX: seven particles around the wolf.
+            let kind = if tamed {
+                ParticleKind::Heart
+            } else {
+                ParticleKind::Smoke
+            };
+            let (width, height) = (0.8f32, 0.8f32);
+            let mut points = [DVec3::ZERO; 7];
+            for p in &mut points {
+                for _ in 0..3 {
+                    actor.rng.next_gaussian();
+                }
+                *p = position
+                    + DVec3::new(
+                        f64::from(actor.rng.next_float() * width * 2. - width),
+                        0.5 + f64::from(actor.rng.next_float() * height),
+                        f64::from(actor.rng.next_float() * width * 2. - width),
+                    );
+            }
+            for p in points {
+                self.particle(kind, p);
+            }
+            return true;
+        }
+        let is_owner = owned_wolf(actor.data, owner);
+        if let Some(item) = held.filter(|s| {
+            matches!(
+                s.id,
+                FOOD_PORKCHOP_RAW | FOOD_PORKCHOP_COOKED | 16550 | 16551
+            )
+        }) && actor.health().is_some_and(|h| h < 20)
+        {
+            let heal = match item.id {
+                16550 => 3,
+                16551 => 12,
+                _ => inventory::food_healing(item.id) as i16,
+            };
+            if !creative {
+                self.inventory.take_one();
+            }
+            actor.heal(heal, 20);
+            return true;
+        }
+        if let Some(item) = held.filter(|s| crate::entities::wolf_armor_material(s.id).is_some())
+            && is_owner
+        {
+            // Equip body armor, dropping the old piece.
+            let old = actor.data.remove("Armor");
+            let tag = save_state::write_stack(ItemStack { count: 1, ..item }, None);
+            actor.data.insert("Armor".into(), Tag::Compound(tag));
+            if !creative {
+                self.inventory.take_one();
+            }
+            if let Some(stack) = old.as_ref().and_then(save_state::stack) {
+                self.drop_stack(stack, position, DVec3::Y * 0.2);
+            }
+            return true;
+        }
+        if held.is_none() && crouched && is_owner && actor.data.contains_key("Armor") {
+            let old = actor.data.remove("Armor");
+            if let Some(stack) = old.as_ref().and_then(save_state::stack) {
+                self.drop_stack(stack, position, DVec3::Y * 0.2);
+            }
+            return true;
+        }
+        if !is_owner {
+            return false;
+        }
+        let sitting = actor.data.get("Sitting") == Some(&Tag::Byte(1));
+        let carried = actor.data.get("HeldItem").and_then(save_state::stack);
+        if sitting
+            && !crouched
+            && let Some(stack) = carried
+        {
+            // The owner takes the carried item; the wolf keeps sitting.
+            let left = self.inventory.insert(stack, &self.registry);
+            let Some(actor) = self.entities.actor(id) else {
+                return true;
+            };
+            if left == 0 {
+                actor.data.remove("HeldItem");
+            } else {
+                let tag = save_state::write_stack(
+                    ItemStack {
+                        count: left,
+                        ..stack
+                    },
+                    actor.data.get("HeldItem"),
+                );
+                actor.data.insert("HeldItem".into(), Tag::Compound(tag));
+            }
+        } else {
+            actor
+                .data
+                .insert("Sitting".into(), Tag::Byte(i8::from(!sitting)));
         }
         true
     }
