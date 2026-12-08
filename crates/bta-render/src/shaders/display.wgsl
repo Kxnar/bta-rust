@@ -1,12 +1,12 @@
 // BTA shaders/post/base.fsh processes the composited world before the HUD.
 @group(0) @binding(2) var world_color: texture_2d<f32>;
 @group(0) @binding(3) var world_depth: texture_depth_2d;
-@group(0) @binding(4) var world_linear: sampler;
+@group(0) @binding(4) var world_sampler: sampler;
 
 const EDGE_LUMA = vec3f(0.299, 0.587, 0.114);
 
 fn color_at(pixel: vec2f, size: vec2i) -> vec3f {
-    return textureSampleLevel(world_color, world_linear, pixel / vec2f(size), 0.0).rgb;
+    return textureSampleLevel(world_color, world_sampler, pixel / vec2f(size), 0.0).rgb;
 }
 
 fn edge_filter(pixel: vec2f, size: vec2i) -> vec3f {

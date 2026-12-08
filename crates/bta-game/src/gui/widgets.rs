@@ -37,6 +37,36 @@ pub(crate) const DOUBLE_CLICK: Duration = Duration::from_millis(300);
 /// One `18x18` slot frame cut from `inventory.png` (the first main-inventory slot).
 const SLOT_UV: [f32; 4] = [7.0 / 256.0, 83.0 / 256.0, 25.0 / 256.0, 101.0 / 256.0];
 
+/// Ordered keyboard actions for the chat editor.
+#[derive(Clone, Debug)]
+pub(crate) enum ChatEdit {
+    Text(String),
+    Backspace { word: bool },
+    Delete { word: bool },
+    Move { forward: bool, word: bool },
+    Home,
+    End,
+    Copy,
+    Paste,
+    Older,
+    Newer,
+    Complete { reverse: bool },
+    Submit,
+}
+
+pub(super) fn net_text_character(ch: char) -> bool {
+    use unicode_general_category::{GeneralCategory, get_general_category};
+    ch.len_utf16() == 1
+        && !matches!(
+            get_general_category(ch),
+            GeneralCategory::Control
+                | GeneralCategory::Format
+                | GeneralCategory::PrivateUse
+                | GeneralCategory::Unassigned
+                | GeneralCategory::Surrogate
+        )
+}
+
 /// Mouse and keyboard state the GUI reads for one frame (device pixels).
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UiInput {
@@ -45,11 +75,15 @@ pub(crate) struct UiInput {
     pub(crate) down: bool,
     pub(crate) released: bool,
     pub(crate) right_pressed: bool,
+    /// Device-pixel positions from an activator right-button gesture.
+    pub(crate) right_drag_start: Option<[f32; 2]>,
+    pub(crate) right_drag_path: Vec<[f32; 2]>,
     /// Device-pixel positions sampled by the window during a Shift-drag.
     pub(crate) shift_drag_start: Option<[f32; 2]>,
     pub(crate) shift_drag_path: Vec<[f32; 2]>,
     pub(crate) scroll: f32,
     pub(crate) text: String,
+    pub(crate) chat_edits: Vec<ChatEdit>,
     pub(crate) backspace: bool,
     pub(crate) enter: bool,
     pub(crate) tab: bool,
@@ -67,6 +101,7 @@ pub(crate) struct UiInput {
     pub(crate) drop_key: bool,
     pub(crate) sort_key: bool,
     pub(crate) controller_quick_move: bool,
+    pub(crate) controller_craft_repeats: u32,
     pub(crate) hud_select_down: bool,
     pub(crate) hud_fast_down: bool,
     /// Arrow keys this frame.
@@ -82,10 +117,13 @@ impl UiInput {
         self.pressed = false;
         self.released = false;
         self.right_pressed = false;
+        self.right_drag_start = None;
+        self.right_drag_path.clear();
         self.shift_drag_start = None;
         self.shift_drag_path.clear();
         self.scroll = 0.0;
         self.text.clear();
+        self.chat_edits.clear();
         self.backspace = false;
         self.enter = false;
         self.tab = false;
@@ -94,6 +132,7 @@ impl UiInput {
         self.drop_key = false;
         self.sort_key = false;
         self.controller_quick_move = false;
+        self.controller_craft_repeats = 0;
         self.key_up = false;
         self.key_down = false;
         self.key = None;
@@ -707,6 +746,26 @@ pub(super) fn draw_item_icon_tinted(
 ) {
     let assets = ctx.assets;
     let id = stack.id;
+    if let Some(path) = paintbrush_icon_path(stack)
+        && let Some(sprite) = sheets::pixel_sprite(assets, &path)
+    {
+        let scale = size / sprite.size[0] as f32;
+        let tint = color.unwrap_or(WHITE);
+        for &(rx, ry, len, rgba) in &sprite.runs {
+            let rgba =
+                std::array::from_fn(|i| (u16::from(rgba[i]) * u16::from(tint[i]) / 255) as u8);
+            ui.fill(
+                [
+                    x + f32::from(rx) * scale,
+                    y + f32::from(ry) * scale,
+                    f32::from(len) * scale,
+                    scale,
+                ],
+                rgba,
+            );
+        }
+        return;
+    }
     if assets.item_is_render_3d(id) {
         let block = assets
             .registry
@@ -763,13 +822,57 @@ pub(super) fn draw_item_icon_tinted(
     );
 }
 
-/// Icon plus the shadowed stack count (bottom-right, like `renderItemOverlayIntoGUI`).
+fn paintbrush_icon_path(stack: ItemStack) -> Option<String> {
+    let color = stack.meta >> 7;
+    if stack.id != bta_world::ids::PAINTBRUSH || !(1..=16).contains(&color) {
+        return None;
+    }
+    Some(format!(
+        "item/paintbrush_{}.png",
+        bta_assets::SIGN_BOARD_COLORS[(16 - color) as usize]
+    ))
+}
+
+fn durability_bar(stack: ItemStack, max_damage: i32) -> Option<(f32, Rgba, Rgba)> {
+    let damage = if stack.id == bta_world::ids::PAINTBRUSH {
+        i32::from(stack.meta & 127)
+    } else {
+        i32::from(stack.meta)
+    };
+    if max_damage <= 0 || (damage <= 0 && stack.id != bta_world::ids::QUIVER) {
+        return None;
+    }
+    let remaining = 1.0 - f64::from(damage.clamp(0, max_damage)) / f64::from(max_damage);
+    let width = (remaining * 13.0).round() as f32;
+    let progress = (remaining * 255.0).round() as u8;
+    let hue_sector = f32::from(progress) / 255.0 / 3.0 * 6.0;
+    let color = if hue_sector < 1.0 {
+        [255, (hue_sector * 255.0).round() as u8, 0, 255]
+    } else {
+        [((2.0 - hue_sector) * 255.0).round() as u8, 255, 0, 255]
+    };
+    Some((width, color, [(255 - progress) / 4, 63, 0, 255]))
+}
+
+/// Icon plus the shadowed stack count or a durability overlay.
 pub(crate) fn draw_stack(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, stack: ItemStack, x: f32, y: f32) {
     draw_item_icon(ui, ctx, stack, x, y, 16.0);
     if stack.count > 1 {
         let t = stack.count.to_string();
         let tx = x + 17.0 - ui.width(&t);
         ui.text(tx, y + 9.0, &t, WHITE);
+    }
+    let damage_limit = ctx
+        .assets
+        .registry
+        .item_props(stack.id)
+        .map_or(0, |p| p.max_damage);
+    if let Some((fill, foreground, background)) = durability_bar(stack, damage_limit) {
+        ui.fill([x + 2.0, y + 13.0, 13.0, 2.0], [0, 0, 0, 255]);
+        ui.fill([x + 2.0, y + 13.0, 12.0, 1.0], background);
+        if fill > 0.0 {
+            ui.fill([x + 2.0, y + 13.0, fill, 1.0], foreground);
+        }
     }
 }
 
@@ -824,6 +927,40 @@ mod tests {
 
     fn measure(t: &str) -> f32 {
         t.chars().count() as f32 * 6.0
+    }
+
+    #[test]
+    fn durability_overlay_handles_damaged_tools_and_full_quivers() {
+        let mut tool = ItemStack::new(16_386, 1);
+        assert_eq!(durability_bar(tool, 384), None);
+        tool.meta = 192;
+        assert_eq!(
+            durability_bar(tool, 384),
+            Some((7.0, [254, 255, 0, 255], [31, 63, 0, 255]))
+        );
+        let quiver = ItemStack::new(bta_world::ids::QUIVER, 1);
+        assert_eq!(
+            durability_bar(quiver, 192),
+            Some((13.0, [0, 255, 0, 255], [0, 63, 0, 255]))
+        );
+    }
+
+    #[test]
+    fn brush_icon_uses_the_dye_independently_from_wear() {
+        let mut brush = ItemStack::new(bta_world::ids::PAINTBRUSH, 1);
+        brush.meta = 17;
+        assert_eq!(paintbrush_icon_path(brush), None);
+        brush.set_brush_color(Some(0));
+        assert_eq!(
+            paintbrush_icon_path(brush).as_deref(),
+            Some("item/paintbrush_black.png")
+        );
+        brush.set_brush_color(Some(15));
+        assert_eq!(
+            paintbrush_icon_path(brush).as_deref(),
+            Some("item/paintbrush_white.png")
+        );
+        assert_eq!(brush.meta & 127, 17);
     }
 
     #[test]

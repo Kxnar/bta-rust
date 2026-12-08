@@ -26,8 +26,12 @@ pub(crate) fn atmosphere(
 
 /// `LightmapHelper` brightness ramp without gamma (`World.getLightBrightness`).
 pub(crate) fn brightness_ramp(level: u8) -> f32 {
+    brightness_ramp_with_min(level, 0.05)
+}
+
+pub(crate) fn brightness_ramp_with_min(level: u8, min: f32) -> f32 {
     let darkness = 1. - f32::from(level.min(15)) / 15.;
-    (1. - darkness) / (darkness * 3. + 1.) * 0.95 + 0.05
+    (1. - darkness) / (darkness * 3. + 1.) * (1. - min) + min
 }
 
 /// What the sky pass draws this frame.
@@ -61,10 +65,14 @@ pub(crate) fn finalize(
     let weight = 1. - f64::from(1. / (40 - rd) as f32).powf(0.25) as f32;
     let w = &extra.weather;
     let precipitation = w.precipitation.clamp(0., 1.);
+    let obscuration = w
+        .celestial_obscuration
+        .unwrap_or(precipitation)
+        .clamp(0., 1.);
     let mut plan = SkyPlan {
         sky: true,
         clouds: true,
-        celestial_alpha: (1. - precipitation * 1.5).max(0.),
+        celestial_alpha: (1. - obscuration * 1.5).max(0.),
         fog_from_camera: false,
         fog_distance_scale: 1.,
     };

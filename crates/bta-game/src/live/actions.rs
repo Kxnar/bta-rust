@@ -6,7 +6,6 @@ use crate::{
     app,
     gui::{
         Action, Screen,
-        achievements::Trigger,
         menu::{self, MenuKind},
         recipes::RecipeBook,
     },
@@ -104,7 +103,14 @@ impl LiveApp {
                         }));
                     }
                 }
-                Action::Resume => self.gui.stack.clear(),
+                Action::Resume => {
+                    if self.gui.top() == Some(&Screen::Pause)
+                        && let Some(session) = &mut self.session
+                    {
+                        session.cancel_attack_until_release = true;
+                    }
+                    self.gui.stack.clear();
+                }
                 Action::Respawn => self.queue(InputCommand::Respawn),
                 Action::DeleteWorld(dir) => {
                     match self.launcher.worlds.delete_world(&dir) {
@@ -133,15 +139,9 @@ impl LiveApp {
                 Action::Menu(op) => {
                     if let Some(s) = &mut self.session {
                         let book = RecipeBook::shared(&s.sim.registry);
-                        let events = menu::apply(&mut self.gui.menu, op, &mut s.sim, &book);
-                        let reg = s.sim.registry.clone();
-                        for e in events {
-                            let t = match e {
-                                menu::MenuEvent::Crafted(st) => Trigger::Crafted(st),
-                                menu::MenuEvent::Smelted(st) => Trigger::Smelted(st),
-                            };
-                            self.gui.achievements.trigger(&reg, t);
-                        }
+                        menu::apply(&mut self.gui.menu, op, &mut s.sim, &book);
+                        self.gui.achievements.collect_sim_progress(&mut s.sim);
+                        self.gui.achievements.stats.clone_from(s.sim.stats());
                     }
                 }
                 Action::Chat(line) => self.chat(&line),
@@ -162,6 +162,7 @@ impl LiveApp {
                 }
                 Action::OpenUrl(url) => open_external(std::ffi::OsStr::new(&url)),
                 Action::ApplyAssetPacks => self.apply_asset_packs(true),
+                Action::ApplyPendingAssetPacks => self.apply_pending_asset_packs(),
                 Action::RefreshPackTextures => self.apply_asset_packs(false),
                 Action::ReloadLanguage => self.reload_language(),
                 Action::ReloadSound => {
@@ -220,7 +221,7 @@ impl LiveApp {
                         self.gui.pop();
                     }
                 }
-                Action::PhotoScreenshot => self.screenshot = true,
+                Action::PhotoScreenshot => self.gui.photo.screenshot_pending = true,
                 Action::SetPaintingArt(i) => {
                     if let Some(s) = &mut self.session {
                         s.sim.set_painting_art(i);
@@ -235,18 +236,9 @@ impl LiveApp {
     fn chat(&mut self, line: &str) {
         let Some(s) = &mut self.session else { return };
         let name = self.launcher.config.profile_name.clone();
-        let cmd = line
-            .strip_prefix('/')
-            .and_then(|c| c.split_whitespace().next())
-            .map(str::to_ascii_lowercase);
-        if let Some(c) = &cmd
-            && !s.cheats
-            && !matches!(c.as_str(), "help" | "?" | "seed")
-        {
-            self.gui.chat_line("§cCheats are not enabled in this world");
-            return;
-        }
-        let out = crate::chat::execute(line, &name, &mut s.sim);
+        let out = crate::chat::execute_in_world(line, &name, &mut s.sim, s.cheats, |key| {
+            self.assets.lang.translate(key).to_owned()
+        });
         s.commands.extend(out.commands);
         for l in out.lines {
             self.gui.chat_line(l);
@@ -303,11 +295,12 @@ impl LiveApp {
         self.gui.menu.kind = kind;
         self.gui.push(Screen::Inventory);
         if matches!(kind, MenuKind::Player | MenuKind::Creative)
-            && let Some(s) = &self.session
+            && let Some(s) = &mut self.session
         {
-            self.gui
-                .achievements
-                .trigger(&s.sim.registry, Trigger::OpenInventory);
+            if s.sim.screen != Some(bta_world::sim::Screen::Inventory) {
+                s.sim.award("open_inventory");
+            }
+            self.gui.achievements.collect_sim_progress(&mut s.sim);
         }
     }
 

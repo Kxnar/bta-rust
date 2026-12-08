@@ -361,7 +361,7 @@ fn all_locked_activator_skips_reaction_and_resumes_at_unlocked_slot() {
 }
 
 #[test]
-fn supported_machine_tiles_move_with_payload_and_jars_stay_in_world() {
+fn supported_machine_tiles_move_with_payload_and_butterfly_jars_are_collected() {
     for block in [
         FURNACE_STONE_IDLE,
         FURNACE_BLAST_IDLE,
@@ -376,6 +376,10 @@ fn supported_machine_tiles_move_with_payload_and_jars_stay_in_world() {
         s.player.pitch = 40.;
         s.inventory.slots = [None; 36];
         let pos = p(4, 7, 6);
+        if block == 920 {
+            s.player.pitch = 25.;
+            s.world.set_block(pos.offset(Direction::Up), STONE, 0);
+        }
         s.world.set_block(pos, block, 5);
         let carriable = !matches!(block, 874 | 920);
         let mut tile = s.world.container(pos).unwrap();
@@ -392,7 +396,14 @@ fn supported_machine_tiles_move_with_payload_and_jars_stay_in_world() {
         .unwrap();
         if !carriable {
             assert!(s.player.held_object.is_none());
-            assert_eq!(s.world.block(pos), block);
+            if block == 920 {
+                assert_eq!(s.world.block(pos), AIR);
+                assert!(s.entities.render_states().any(
+                    |entity| matches!(entity.kind, EntityKind::Dropped(item) if item.id == 16539)
+                ));
+            } else {
+                assert_eq!(s.world.block(pos), block);
+            }
             continue;
         }
         let held = s.player.held_object.as_ref().unwrap();

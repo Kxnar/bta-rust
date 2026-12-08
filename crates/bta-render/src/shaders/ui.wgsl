@@ -15,11 +15,13 @@ struct UiVertex {
     @location(4) @interpolate(flat) region:vec4f,
     @location(2) @interpolate(flat) kind: u32,
     @location(3) @interpolate(flat) layer: u32,
+    @location(5) @interpolate(flat) shade: f32,
 }
 
 @vertex
 fn ui_vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4f, @location(1) uv: vec4f,
-         @location(2) color: vec4f, @location(3) kind: u32, @location(4) layer: u32, @location(5) repeat:vec2f) -> UiVertex {
+         @location(2) color: vec4f, @location(3) kind: u32, @location(4) layer: u32,
+         @location(5) repeat: vec2f, @location(6) model: vec4f) -> UiVertex {
     let corner = array(vec2f(0,0), vec2f(1,0), vec2f(1,1), vec2f(1,1), vec2f(0,1), vec2f(0,0))[vi];
     var p = corner;
     switch kind {
@@ -37,6 +39,7 @@ fn ui_vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4f, @location(1) 
         tex_uv=0.5+(tex_uv-0.5)*min(vec2f(ratio,1./ratio),vec2f(1.));
     }
     var pixel = (rect.xy + rect.zw * p) / g.screen.xy;
+    var depth = 1.;
     switch kind {
         case 14u: {
             let off = vec2f(-0.44194174 * (corner.x * rect.z + corner.y * rect.w),
@@ -53,11 +56,64 @@ fn ui_vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4f, @location(1) 
                             -0.22097087 * corner.x * rect.z + 0.54126588 * corner.y * rect.w);
             pixel = (rect.xy + off) / g.screen.xy;
         }
+        case 17u, 18u: {
+            pixel = (rect.xy + rect.zw * corner.x + repeat * corner.y) / g.screen.xy;
+            depth = model.y + dot(model.zw, corner);
+            tex_uv = mix(uv.xy, uv.zw, select(corner, corner.yx, kind == 18u));
+        }
+        case 19u: {
+            let margin = corner * 3. - 1.;
+            let italic = (u32(model.x) & 1u) != 0u;
+            let slope = select(0., 1. - 2. * corner.y, italic);
+            let offset = (margin + vec2f(slope, 0.)) * repeat.x;
+            pixel = (rect.xy + rect.zw * corner + offset) / g.screen.xy;
+            tex_uv += margin / 128.;
+        }
         default: {}
     }
-    let clip = vec4f(pixel * vec2f(2., -2.) + vec2f(-1., 1.), 1., 1.);
+    let clip = vec4f(pixel * vec2f(2., -2.) + vec2f(-1., 1.), depth, 1.);
     if kind==11u {tex_uv=corner*repeat;}
-    return UiVertex(clip, tex_uv, color, uv, kind, layer);
+    return UiVertex(clip, tex_uv, color, uv, kind, layer, model.x);
+}
+
+fn glyph_sample(i: UiVertex, uv: vec2f, style: u32) -> vec4f {
+    let region = i.region;
+    let within = all(uv > region.xy) && all(uv < region.zw);
+    var ink = vec4f(0.);
+    if within {
+        ink = i.color * textureSampleLevel(font, samp, uv, i32(i.layer), 0.);
+    }
+    if (style & 8u) != 0u {
+        for (var t = 1; t <= 2; t++) {
+            let sample_uv = uv - vec2f(f32(t) / 256., 0.);
+            if ink.a < 0.9999 && all(sample_uv > region.xy) && all(sample_uv < region.zw) {
+                ink = i.color * textureSampleLevel(font, samp, sample_uv, i32(i.layer), 0.);
+            }
+        }
+    }
+    let center = (region.y + region.w) * 0.5;
+    let underline = (style & 2u) != 0u && uv.y > region.w && uv.y < region.w + 1. / 128.;
+    let strike = (style & 4u) != 0u && uv.y > center - 1. / 128. && uv.y < center;
+    if underline || strike { ink = i.color; }
+    return ink;
+}
+
+fn styled_glyph(i: UiVertex) -> vec4f {
+    let style = u32(i.shade);
+    let ink = glyph_sample(i, i.uv, style);
+    if ink.a >= 0.1 { return ink; }
+    let shade = vec4f(i.color.rgb * 0.25, i.color.a);
+    if (style & 32u) != 0u {
+        for (var y = -2; y <= 2; y++) {
+            for (var x = -2; x <= 2; x++) {
+                let point = i.uv + vec2f(f32(x), f32(y)) / 256.;
+                if glyph_sample(i, point, style).a > 0.1 { return shade; }
+            }
+        }
+    } else if (style & 128u) != 0u {
+        if glyph_sample(i, i.uv - vec2f(1. / 128.), style).a > 0.1 { return shade; }
+    }
+    return vec4f(0.);
 }
 
 @fragment fn ui_fs(i: UiVertex) -> @location(0) vec4f {
@@ -65,6 +121,7 @@ fn ui_vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4f, @location(1) 
     switch i.kind {
         case 1u: { color *= textureSampleLevel(bg, samp, i.uv, 0.); }
         case 2u: { color *= textureSampleLevel(font, samp, i.uv, i32(i.layer), 0.); }
+        case 19u: { color = styled_glyph(i); }
         case 4u: {color *= textureSampleLevel(sprites,samp,i.uv,i32(i.layer),0.);}
         case 5u, 10u: {color *= textureSampleLevel(backdrop,linear_sampler,i.uv,0.);}
         case 11u: {color *= textureSampleLevel(sprites,samp,mix(i.region.xy,i.region.zw,fract(i.uv)),i32(i.layer),0.);}
@@ -80,6 +137,13 @@ fn ui_vs(@builtin(vertex_index) vi: u32, @location(0) rect: vec4f, @location(1) 
             let mask=textureSampleLevel(cmasks,samp,i.uv,i32(i.layer),0.).r;
             let shade=array(1.,0.6657,0.4625)[i.kind-14u];
             color=vec4f(tex.rgb*mix(vec3f(1.),color.rgb,mask)*shade,color.a*tex.a);
+        }
+        case 17u,18u: {
+            let tex = textureSampleLevel(atlas, samp, i.uv, i32(i.layer), 0.);
+            let mask = textureSampleLevel(cmasks, samp, i.uv, i32(i.layer), 0.).r;
+            let alpha = tex.a * color.a;
+            if alpha < 0.1 { discard; }
+            color = vec4f(tex.rgb * mix(vec3f(1.), color.rgb, mask) * i.shade, alpha);
         }
         case 3u: { color *= textureSampleLevel(atlas, samp, i.uv, i32(i.layer), 0.); }
         case 12u: { color *= textureSampleLevel(misc, samp, fract(i.uv), i32(i.layer), 0.); }

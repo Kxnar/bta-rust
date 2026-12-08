@@ -2,6 +2,59 @@ use super::*;
 use crate::{entities, inventory};
 
 #[test]
+fn mob_light_uses_live_bounds_and_separate_neighbor_light_maxima() {
+    use entities::{MobSpecies, WorldEntityKind};
+
+    let mut world = flat();
+    let mut mobs = entities::Entities::default();
+    let feet = DVec3::new(3.5, 60., 4.5);
+    for (mob, y, direct) in [
+        (MobSpecies::Chicken, 60, 0x01),
+        (MobSpecies::Zombie, 61, 0x11),
+        (MobSpecies::Giant, 67, 0x71),
+    ] {
+        let id = mobs.spawn_extended(WorldEntityKind::Mob(mob), feet, DVec3::ZERO);
+        let light_sample = match mob {
+            MobSpecies::Chicken => {
+                mobs.interpolated_states(0.25)
+                    .find(|e| e.id == id)
+                    .unwrap()
+                    .light_sample
+            }
+            MobSpecies::Zombie => {
+                mobs.interpolated_hostiles(0.25)
+                    .find(|e| e.id == id)
+                    .unwrap()
+                    .light_sample
+            }
+            _ => {
+                mobs.interpolated_extras(0.25)
+                    .find(|e| e.pose.id == id)
+                    .unwrap()
+                    .pose
+                    .light_sample
+            }
+        };
+        let sample = BlockPos::from_coords(light_sample.to_array());
+        assert_eq!(sample, p(3, y, 4));
+        world.set_block(sample, AIR, 0);
+        world.write_light(sample, direct >> 4, direct & 15);
+        assert_eq!(world.entity_light(sample), direct);
+        world.set_block(sample, 140, 0); // Java's lit-interior oak slab.
+        for side in crate::Direction::ALL {
+            let (sky, block) = match side {
+                crate::Direction::Up => (14, 2),
+                crate::Direction::West => (4, 14),
+                crate::Direction::Down => (15, 15),
+                _ => (0, 0),
+            };
+            world.write_light(sample.offset(side), sky, block);
+        }
+        assert_eq!(world.entity_light(sample), 0xee);
+    }
+}
+
+#[test]
 fn skeleton_launches_from_its_hand_toward_the_player_once_per_cooldown() {
     use bta_core::nbt::NbtTag as Tag;
     use entities::{MobSpecies, WorldEntityKind};
@@ -228,6 +281,81 @@ fn player_bow_and_flying_butterflies_face_their_direction_of_travel() {
 }
 
 #[test]
+fn bow_uses_equipped_quiver_and_spent_weapons_reset_the_surviving_stack() {
+    use entities::WorldEntityKind;
+
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(8., 14., 8.);
+    let use_item = InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    };
+    let quiver = ItemStack::new(QUIVER, 1);
+    let bow = ItemStack {
+        id: TOOL_BOW,
+        meta: 384,
+        count: 2,
+    };
+    sim.inventory.slots[0] = Some(bow);
+    sim.inventory.slots[1] = Some(quiver);
+    sim.step(use_item.clone()).unwrap();
+    assert!(
+        !sim.extended_entities()
+            .any(|e| e.pose.kind == WorldEntityKind::Arrow)
+    );
+    assert_eq!(sim.inventory.held(), Some(bow));
+
+    sim.player.armor[1] = Some(quiver);
+    sim.step(use_item.clone()).unwrap();
+    assert!(
+        sim.extended_entities()
+            .any(|e| e.pose.kind == WorldEntityKind::Arrow)
+    );
+    assert_eq!(sim.inventory.held(), Some(ItemStack::new(TOOL_BOW, 1)));
+    assert_eq!(sim.inventory.slots[1], Some(quiver));
+
+    for (wear, next_wear) in [(99, 100), (100, 0)] {
+        sim.inventory.slots[0] = Some(ItemStack {
+            id: HANDCANNON_LOADED,
+            meta: wear,
+            count: 2,
+        });
+        sim.step(use_item.clone()).unwrap();
+        assert_eq!(
+            sim.inventory.held(),
+            Some(ItemStack {
+                id: HANDCANNON_UNLOADED,
+                meta: next_wear,
+                count: 1,
+            })
+        );
+    }
+}
+
+#[test]
+fn primary_melee_tool_wears_on_landed_hits_only() {
+    use entities::{MobSpecies, WorldEntityKind};
+
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(8.5, 7., 8.5);
+    sim.entities.spawn_extended(
+        WorldEntityKind::Mob(MobSpecies::Cow),
+        DVec3::new(8.5, 7., 10.5),
+        DVec3::ZERO,
+    );
+    sim.inventory.slots[0] = Some(ItemStack::new(TOOL_PICKAXE_IRON, 1));
+    let attack = InputFrame {
+        attack_held: true,
+        pitch: Some(12.0),
+        ..Default::default()
+    };
+    sim.step(attack.clone()).unwrap();
+    assert_eq!(sim.inventory.held().unwrap().meta, 2);
+    sim.step(attack).unwrap();
+    assert_eq!(sim.inventory.held().unwrap().meta, 2);
+}
+
+#[test]
 fn mounted_boat_turns_the_view_only_when_enabled() {
     use crate::entities::WorldEntityKind;
     for enabled in [false, true] {
@@ -252,16 +380,140 @@ fn mounted_boat_turns_the_view_only_when_enabled() {
             ..Default::default()
         })
         .unwrap();
-        let turned = sim.player.yaw;
-        assert_eq!(turned > 0.0, enabled);
+        let signed_yaw = |yaw: f32| (yaw + 180.0).rem_euclid(360.0) - 180.0;
+        let turned = signed_yaw(sim.player.yaw);
+        assert_eq!(turned < 0.0, enabled);
         sim.step(InputFrame::default()).unwrap();
         if enabled {
             assert!(
-                sim.player.yaw > turned,
+                signed_yaw(sim.player.yaw) < turned,
                 "remaining turn is smoothed over later ticks"
             );
         } else {
             assert_eq!(sim.player.yaw, 0.0);
         }
+    }
+}
+
+#[test]
+fn vehicle_seats_match_java_player_feet_positions() {
+    use crate::entities::{MobKind, MobSpecies, WorldEntityKind};
+    let mut sim = Sim::new(flat()).unwrap();
+    let start = DVec3::new(7.5, 11.5, 8.5);
+    for (kind, offset) in [
+        (WorldEntityKind::Boat, DVec3::new(0.0, -0.8, 0.4)),
+        (WorldEntityKind::Minecart, DVec3::new(0.0, -0.8, 0.0)),
+        (
+            WorldEntityKind::Mob(MobSpecies::Pig),
+            DVec3::new(0.0, 0.174999982, 0.0),
+        ),
+    ] {
+        let id = sim.entities.spawn_extended(kind, start, DVec3::ZERO);
+        sim.entities.set_extra_yaw(id, 90.0);
+        let (seat, _) = sim
+            .entities
+            .tick_vehicles(
+                &mut sim.world,
+                Some(id),
+                &InputFrame::default(),
+                DVec3::ZERO,
+                &mut Vec::new(),
+            )
+            .unwrap();
+        let pose = sim.extended_entities().find(|e| e.pose.id == id).unwrap();
+        assert!(seat.distance(pose.pose.position + offset) < 1e-7);
+    }
+    let pig = sim
+        .entities
+        .spawn(EntityKind::Passive(MobKind::Pig), start, DVec3::ZERO);
+    let (seat, _) = sim
+        .entities
+        .tick_vehicles(
+            &mut sim.world,
+            Some(pig),
+            &InputFrame::default(),
+            DVec3::ZERO,
+            &mut Vec::new(),
+        )
+        .unwrap();
+    assert!(seat.distance(DVec3::new(7.5, 11.674999982, 8.5)) < 1e-7);
+}
+
+#[test]
+fn boat_motion_matches_java_in_air_at_the_waterline_and_in_a_current() {
+    use crate::entities::WorldEntityKind;
+    for (scene, velocity, input, expected) in [
+        (
+            "air",
+            DVec3::ZERO,
+            Some(InputFrame {
+                forward: 1.0,
+                strafe: 1.0,
+                ..InputFrame::default()
+            }),
+            (DVec3::new(-0.00975, -0.04, 0.0), -5.0),
+        ),
+        (
+            "air",
+            DVec3::X * 0.2,
+            None,
+            (DVec3::new(0.2, -0.04, 0.0), -20.0),
+        ),
+        ("wet", DVec3::ZERO, None, (DVec3::Y * 0.007, 0.0)),
+        ("mixed", DVec3::ZERO, None, (DVec3::Y * 0.007, 0.0)),
+        (
+            "flow",
+            DVec3::ZERO,
+            None,
+            (DVec3::new(0.014, 0.007, 0.0), -20.0),
+        ),
+        (
+            "flow",
+            DVec3::ZERO,
+            Some(InputFrame {
+                strafe: 1.0,
+                ..InputFrame::default()
+            }),
+            (DVec3::new(0.014, 0.007, 0.0), -4.9475),
+        ),
+    ] {
+        let mut world = flat();
+        for x in 3..14 {
+            for z in 3..14 {
+                world.set_block(p(x, 10, z), STONE, 0);
+                match scene {
+                    "flow" => world.set_block(p(x, 11, z), FLUID_WATER_FLOWING, (x - 3) as u8),
+                    "mixed" if x == 9 => world.set_block(p(x, 11, z), FLUID_WATER_FLOWING, 1),
+                    "wet" | "mixed" => world.set_block(p(x, 11, z), FLUID_WATER_STILL, 0),
+                    _ => continue,
+                };
+            }
+        }
+        let mut sim = Sim::new(world).unwrap();
+        let y = match scene {
+            "wet" => 11.9,
+            "flow" | "mixed" => 11.5,
+            _ => 15.5,
+        };
+        let start = DVec3::new(7.5, y, 8.5);
+        let id = sim
+            .entities
+            .spawn_extended(WorldEntityKind::Boat, start, velocity);
+        let rider = input.as_ref().map(|_| id);
+        sim.entities.tick_vehicles(
+            &mut sim.world,
+            rider,
+            &input.unwrap_or_default(),
+            DVec3::ZERO,
+            &mut Vec::new(),
+        );
+        let boat = sim.extended_entities().find(|e| e.pose.id == id).unwrap();
+        let (delta, yaw) = expected;
+        assert!(boat.pose.position.distance(start + delta) < 1e-7, "{scene}");
+        assert!(
+            boat.velocity.distance(delta * DVec3::new(0.99, 0.95, 0.99)) < 1e-7,
+            "{scene}"
+        );
+        assert_eq!(boat.pose.yaw, yaw, "{scene}");
     }
 }

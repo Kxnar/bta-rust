@@ -1,5 +1,5 @@
 use super::*;
-use bta_world::{World, WorldType};
+use bta_world::{World, WorldType, entities::EntityKind};
 
 fn sim() -> Sim {
     let mut s = Sim::new(World::new(1, WorldType::Empty)).unwrap();
@@ -45,6 +45,57 @@ fn left_right_clicks_split_merge_and_swap() {
     click(&mut st, &mut s, SlotRef::Inv(11), Button::Left, true);
     assert_eq!(s.inventory.slots[11], None);
     assert_eq!(s.inventory.slots[0], Some(ItemStack::new(5, 9)));
+}
+
+#[test]
+fn quiver_clicks_transfer_arrows_in_both_directions_and_leave_unrelated_items_alone() {
+    let mut s = sim();
+    let mut st = MenuState::default();
+    let quiver = |meta| ItemStack {
+        meta,
+        ..ItemStack::new(bta_world::ids::QUIVER, 1)
+    };
+    let arrows = |count| ItemStack::new(16390, count);
+    let slot = SlotRef::Inv(9);
+
+    s.inventory.slots[9] = Some(quiver(170));
+    click(&mut st, &mut s, slot, Button::Right, false);
+    assert_eq!(s.inventory.slots[9], Some(quiver(192)));
+    assert_eq!(st.cursor, Some(arrows(22)));
+    click(&mut st, &mut s, slot, Button::Right, true);
+    assert_eq!(s.inventory.slots[9], Some(quiver(170)));
+    assert_eq!(st.cursor, None);
+
+    st.cursor = Some(quiver(10));
+    s.inventory.slots[9] = Some(arrows(22));
+    click(&mut st, &mut s, slot, Button::Right, false);
+    assert_eq!(st.cursor, Some(quiver(0)));
+    assert_eq!(s.inventory.slots[9], Some(arrows(12)));
+    s.inventory.slots[9] = Some(ItemStack::new(16507, 5));
+    click(&mut st, &mut s, slot, Button::Right, false);
+    assert_eq!(st.cursor, Some(quiver(0)));
+    assert_eq!(s.inventory.slots[9], Some(ItemStack::new(16507, 5)));
+    s.inventory.slots[9] = None;
+    click(&mut st, &mut s, slot, Button::Right, false);
+    assert_eq!(st.cursor, Some(quiver(64)));
+    assert_eq!(s.inventory.slots[9], Some(arrows(64)));
+    click(&mut st, &mut s, SlotRef::Armor(1), Button::Right, false);
+    assert_eq!(st.cursor, Some(quiver(64)));
+    assert_eq!(s.player.armor[1], None);
+}
+
+#[test]
+fn sort_skips_retained_sources_after_partially_filling_a_stack() {
+    let mut s = sim();
+    let mut st = MenuState::default();
+    let stones = |count| Some(ItemStack::new(1, count));
+    s.inventory.slots[9..12].fill(stones(40));
+    let book = RecipeBook::build(&s.registry);
+    apply(&mut st, MenuOp::Sort(SlotRef::Inv(9)), &mut s, &book);
+    assert_eq!(
+        s.inventory.slots[9..12],
+        [stones(64), stones(40), stones(16)]
+    );
 }
 
 #[test]
@@ -151,6 +202,273 @@ fn distribute_gather_and_close() {
 }
 
 #[test]
+fn quick_moved_furnace_outputs_keep_overflow_and_fill_hotbar_from_right() {
+    let mut s = sim();
+    let p = BlockPos { x: 1, y: 8, z: 1 };
+    let result = ItemStack::new(16393, 10);
+    for (id, kind, slot) in [
+        (
+            bta_world::ids::FURNACE_STONE_IDLE,
+            MenuKind::Furnace(p),
+            SlotRef::Furnace(2),
+        ),
+        (
+            bta_world::ids::FURNACE_BLAST_IDLE,
+            MenuKind::Machine(p, MachineKind::BlastFurnace),
+            SlotRef::Machine(3),
+        ),
+    ] {
+        s.world.set_block(p, id, 0);
+        let book = RecipeBook::build(&s.registry);
+        let mut st = MenuState {
+            kind,
+            ..Default::default()
+        };
+        let mut m = Menu {
+            st: &mut st,
+            sim: &mut s,
+            book: &book,
+            events: vec![],
+        };
+        m.set(slot, Some(result));
+        let full = Some(ItemStack::new(1, 64));
+        m.sim.inventory.slots = [full; 36];
+        m.quick_move(slot);
+        assert_eq!(m.get(slot), Some(result));
+        assert_eq!(m.sim.inventory.slots, [full; 36]);
+        assert_eq!(m.events, [MenuEvent::Smelted(result)]);
+        m.sim.inventory.slots[24] = Some(ItemStack::new(result.id, 60));
+        m.quick_move(slot);
+        assert_eq!(m.get(slot), Some(ItemStack::new(result.id, 6)));
+        assert_eq!(
+            m.sim.inventory.slots[24],
+            Some(ItemStack::new(result.id, 64))
+        );
+        m.sim.inventory.slots = [None; 36];
+        m.quick_move(slot);
+        assert_eq!(m.get(slot), None);
+        assert_eq!(m.sim.inventory.slots[8], Some(ItemStack::new(result.id, 6)));
+        assert!(m.sim.entities.render_states().next().is_none());
+    }
+}
+
+#[test]
+fn furnace_output_right_click_and_drop_take_partial_stacks() {
+    let mut s = sim();
+    let p = BlockPos { x: 1, y: 8, z: 1 };
+    s.world.set_block(p, bta_world::ids::FURNACE_STONE_IDLE, 0);
+    let book = RecipeBook::build(&s.registry);
+    let mut st = MenuState {
+        kind: MenuKind::Furnace(p),
+        ..Default::default()
+    };
+    let mut m = Menu {
+        st: &mut st,
+        sim: &mut s,
+        book: &book,
+        events: vec![],
+    };
+    let slot = SlotRef::Furnace(2);
+    let ingots = |count| ItemStack::new(16393, count);
+    m.set(slot, Some(ingots(11)));
+    m.click(slot, Button::Right, false);
+    assert_eq!(m.st.cursor, Some(ingots(6)));
+    assert_eq!(m.get(slot), Some(ingots(5)));
+    m.drop_slot(slot, false);
+    assert_eq!(m.get(slot), Some(ingots(4)));
+    assert_eq!(
+        m.events,
+        [MenuEvent::Smelted(ingots(6)), MenuEvent::Smelted(ingots(1))]
+    );
+    assert_eq!(
+        m.sim
+            .entities
+            .render_states()
+            .map(|entity| entity.kind)
+            .collect::<Vec<_>>(),
+        [EntityKind::Dropped(ingots(1))]
+    );
+}
+
+#[test]
+fn crafting_a_fluid_recipe_returns_the_bucket_and_records_the_result_once() {
+    use bta_core::registry::{ItemDef, ItemStackSpec, RecipeDef, RecipeIngredient};
+
+    let mut s = sim();
+    let registry = std::sync::Arc::make_mut(&mut s.registry);
+    let crafted_stat = "minecraft:block/pumice_wet_stat_crafted";
+    registry.stats.push(
+        serde_json::from_value(serde_json::json!({ "key": crafted_stat, "item_id": 233 })).unwrap(),
+    );
+    for (id, key) in [
+        (232, "minecraft:block/pumice_dry"),
+        (233, "minecraft:block/pumice_wet"),
+        (16563, "minecraft:item/bucket_steel"),
+    ] {
+        registry.items.push(ItemDef {
+            id,
+            namespace_id: key.into(),
+            translation_key: key.into(),
+            max_stack_size: 64,
+            max_damage: 0,
+            has_subtypes: false,
+            is_block_item: false,
+            block_id: None,
+            icon_texture: None,
+        });
+    }
+    let spec = |id: &str| ItemStackSpec {
+        id: id.into(),
+        amount: 1,
+        meta: 0,
+    };
+    registry.item_groups.insert(
+        "minecraft:lava_buckets".into(),
+        vec![spec("minecraft:item/bucket_steel")],
+    );
+    registry.recipes.push(RecipeDef {
+        name: "minecraft:workbench/pumice_to_wet_pumice".into(),
+        recipe_type: "minecraft:crafting/shapeless".into(),
+        pattern: vec![],
+        symbols: Default::default(),
+        inputs: vec![
+            RecipeIngredient {
+                stack: Some(spec("minecraft:block/pumice_dry")),
+                group: None,
+            },
+            RecipeIngredient {
+                stack: None,
+                group: Some("minecraft:lava_buckets".into()),
+            },
+        ],
+        output: Some(spec("minecraft:block/pumice_wet")),
+        weighted_outputs: vec![],
+    });
+    let mut st = MenuState::default();
+    let bucket = ItemStack::new(16563, 1);
+    let lava = |charges| bucket.filled_bucket("minecraft:lava", charges);
+    st.craft[0] = Some(ItemStack::new(232, 3));
+    st.craft[1] = lava(2);
+    for remainder in [lava(1), Some(bucket)] {
+        click(&mut st, &mut s, SlotRef::CraftOut, Button::Left, false);
+        assert_eq!(st.craft[1], remainder);
+    }
+    assert_eq!(st.cursor, Some(ItemStack::new(233, 2)));
+    assert_eq!(st.craft[0], Some(ItemStack::new(232, 1)));
+    assert_eq!(st.output(), None);
+    assert_eq!(s.stats().get(crafted_stat), Some(&2));
+}
+
+#[test]
+fn hotbar_swap_takes_crafting_and_furnace_results_with_occupied_hotbar() {
+    let mut s = sim();
+    let book = RecipeBook::build(&s.registry);
+    let mut st = MenuState::default();
+    let stone = ItemStack::new(bta_world::ids::STONE, 64);
+    s.inventory.slots[0] = Some(stone);
+    st.craft[0] = Some(ItemStack::new(bta_world::ids::LOG_OAK, 2));
+    let events = apply(
+        &mut st,
+        MenuOp::Hotbar {
+            slot: SlotRef::CraftOut,
+            key: 0,
+        },
+        &mut s,
+        &book,
+    );
+    let planks = ItemStack::new(50, 4);
+    assert_eq!(s.inventory.slots[0], Some(planks));
+    assert_eq!(s.inventory.slots[1], Some(stone));
+    assert_eq!(
+        st.craft[0],
+        Some(ItemStack::new(bta_world::ids::LOG_OAK, 1))
+    );
+    assert_eq!(events, [MenuEvent::Crafted(planks)]);
+
+    let p = BlockPos { x: 1, y: 8, z: 1 };
+    s.world.set_block(p, bta_world::ids::FURNACE_STONE_IDLE, 0);
+    let ingots = ItemStack::new(16393, 10);
+    assert!(s.world.set_container(
+        p,
+        Container::Furnace(bta_world::inventory::Furnace {
+            output: Some(ingots),
+            ..Default::default()
+        })
+    ));
+    st.kind = MenuKind::Furnace(p);
+    s.inventory.slots = [Some(stone); 36];
+    let events = apply(
+        &mut st,
+        MenuOp::Hotbar {
+            slot: SlotRef::Furnace(2),
+            key: 0,
+        },
+        &mut s,
+        &book,
+    );
+    assert_eq!(s.inventory.slots[0], Some(ingots));
+    assert_eq!(events, [MenuEvent::Smelted(ingots)]);
+    assert_eq!(
+        s.entities
+            .render_states()
+            .map(|entity| entity.kind)
+            .collect::<Vec<_>>(),
+        [EntityKind::Dropped(stone)]
+    );
+}
+
+#[test]
+fn head_slot_accepts_one_ordinary_item_and_gather_skips_full_stacks() {
+    let mut s = sim();
+    let book = RecipeBook::build(&s.registry);
+    let mut st = MenuState {
+        cursor: Some(ItemStack::new(1, 9)),
+        ..Default::default()
+    };
+    s.inventory.slots[9] = Some(ItemStack::new(1, 64));
+    let head = SlotRef::Armor(3);
+    click(&mut st, &mut s, head, Button::Left, false);
+    assert_eq!(s.player.armor[3], Some(ItemStack::new(1, 1)));
+    assert_eq!(st.cursor, Some(ItemStack::new(1, 8)));
+    apply(&mut st, MenuOp::Gather(head), &mut s, &book);
+    assert_eq!(s.player.armor[3], None);
+    assert_eq!(st.cursor, Some(ItemStack::new(1, 9)));
+    assert_eq!(s.inventory.slots[9], Some(ItemStack::new(1, 64)));
+    s.inventory.slots[1] = Some(ItemStack::new(1, 5));
+    apply(
+        &mut st,
+        MenuOp::Hotbar { slot: head, key: 1 },
+        &mut s,
+        &book,
+    );
+    assert_eq!(s.player.armor[3], Some(ItemStack::new(1, 1)));
+    assert_eq!(s.inventory.slots[0], Some(ItemStack::new(1, 4)));
+    assert_eq!(s.inventory.slots[1], None);
+}
+
+#[test]
+fn quick_move_armor_does_not_fall_back_when_equipment_slot_is_occupied() {
+    let mut s = sim();
+    let item = 16438;
+    std::sync::Arc::make_mut(&mut s.registry)
+        .item_properties
+        .entry(item)
+        .or_default()
+        .armor_slot = Some(0);
+    let mut st = MenuState::default();
+    let worn = Some(ItemStack::new(item, 1));
+    let spare = Some(ItemStack {
+        meta: 3,
+        ..ItemStack::new(item, 1)
+    });
+    s.player.armor[3] = worn;
+    s.inventory.slots[18] = spare;
+    click(&mut st, &mut s, SlotRef::Inv(18), Button::Left, true);
+    assert_eq!(s.player.armor[3], worn);
+    assert_eq!(s.inventory.slots[18], spare);
+}
+
+#[test]
 fn creative_palette() {
     let mut s = sim();
     let mut st = MenuState::default();
@@ -161,7 +479,7 @@ fn creative_palette() {
         Button::Left,
         false,
     );
-    assert_eq!(st.cursor.map(|c| c.count), Some(64));
+    assert_eq!(st.cursor.map(|c| c.count), Some(1));
     click(
         &mut st,
         &mut s,
@@ -169,7 +487,8 @@ fn creative_palette() {
         Button::Left,
         false,
     );
-    assert_eq!(st.cursor, None);
+    assert_eq!(st.cursor.map(|c| c.count), Some(2));
+    st.cursor = None;
     click(
         &mut st,
         &mut s,
@@ -194,6 +513,88 @@ fn creative_palette() {
         false,
     );
     assert_eq!(st.cursor, Some(filled));
+}
+
+#[test]
+fn creative_palette_quick_move_discards_overflow() {
+    let mut s = sim();
+    let mut st = MenuState::default();
+    s.inventory.slots = [Some(ItemStack::new(1, 64)); 36];
+    s.inventory.slots[12] = Some(ItemStack::new(4, 60));
+    click(
+        &mut st,
+        &mut s,
+        SlotRef::Palette(ItemStack::new(4, 1)),
+        Button::Left,
+        true,
+    );
+    assert_eq!(s.inventory.slots[12], Some(ItemStack::new(4, 64)));
+    assert!(s.entities.render_states().next().is_none());
+}
+
+#[test]
+fn closing_player_menu_returns_cursor_before_craft_inputs() {
+    let mut s = sim();
+    let cursor = ItemStack::new(4, 1);
+    let ingredient = ItemStack::new(5, 1);
+    let mut st = MenuState {
+        kind: MenuKind::Player,
+        cursor: Some(cursor),
+        ..Default::default()
+    };
+    s.inventory.slots = [Some(ItemStack::new(1, 64)); 36];
+    s.inventory.slots[12] = None;
+    st.craft[0] = Some(ingredient);
+    close(&mut st, &mut s);
+    assert_eq!(s.inventory.slots[12], Some(cursor));
+    assert_eq!(
+        s.entities.render_states().next().unwrap().kind,
+        EntityKind::Dropped(ingredient)
+    );
+}
+
+#[test]
+fn container_quick_move_routes_charged_buckets_and_specialized_fuel() {
+    let mut s = sim();
+    let p = BlockPos { x: 1, y: 8, z: 1 };
+    let lava = ItemStack::new(16563, 1)
+        .filled_bucket("minecraft:lava", 2)
+        .unwrap();
+    for (id, kind, stack, fuel_slot) in [
+        (
+            bta_world::ids::FURNACE_STONE_IDLE,
+            MenuKind::Furnace(p),
+            lava,
+            1,
+        ),
+        (
+            bta_world::ids::FURNACE_BLAST_IDLE,
+            MenuKind::Machine(p, MachineKind::BlastFurnace),
+            ItemStack::new(16513, 2),
+            2,
+        ),
+        (670, MenuKind::Machine(p, MachineKind::Trommel), lava, 4),
+        (
+            670,
+            MenuKind::Machine(p, MachineKind::Trommel),
+            ItemStack::new(4, 1),
+            0,
+        ),
+    ] {
+        s.world.set_block(p, 0, 0);
+        s.world.set_block(p, id, 0);
+        let mut st = MenuState {
+            kind,
+            ..Default::default()
+        };
+        s.inventory.slots[12] = Some(stack);
+        click(&mut st, &mut s, SlotRef::Inv(12), Button::Left, true);
+        assert_eq!(
+            s.world.container(p).unwrap().slots()[fuel_slot],
+            Some(stack)
+        );
+        assert_eq!(s.inventory.slots[12], None);
+    }
 }
 
 #[test]

@@ -1,3 +1,4 @@
+use crate::ids::{BONESHALE, COBWEB};
 use bta_core::registry::{ItemStackSpec, RecipeDef, RecipeIngredient, RegistryBundle};
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -375,15 +376,27 @@ impl Furnace {
 
 pub(crate) fn ignite_fuel(reg: &RegistryBundle, slot: &mut Option<ItemStack>) -> u16 {
     let Some(stack) = slot else { return 0 };
+    let ticks = Furnace::fuel_ticks(reg, *stack);
     if let Some((crate::bucket::BucketContent::Lava, n)) = stack.bucket_contents() {
         stack.bucket_fill(crate::bucket::BucketContent::Lava, n - 1);
-        return 12800;
-    }
-    let ticks = fuel_ticks(reg, stack.id);
-    if ticks > 0 {
+    } else if ticks > 0 {
         consume(slot, 1);
     }
     ticks
+}
+
+impl Furnace {
+    /// Burn time of a stack, including the native charge on a filled bucket.
+    pub fn fuel_ticks(reg: &RegistryBundle, stack: ItemStack) -> u16 {
+        if matches!(
+            stack.bucket_contents(),
+            Some((crate::bucket::BucketContent::Lava, _))
+        ) {
+            12800
+        } else {
+            fuel_ticks(reg, stack.id)
+        }
+    }
 }
 pub(crate) fn fuel_ticks(reg: &RegistryBundle, id: u16) -> u16 {
     if let Some(props) = reg.item_props(id) {
@@ -433,7 +446,14 @@ pub(crate) fn fallback_registry() -> RegistryBundle {
         (LOG_OAK, 300),
         (WORKBENCH, 300),
     ] {
-        r.item_properties.entry(id).or_default().fuel_ticks = ticks;
+        let props = r.item_properties.entry(id).or_default();
+        props.fuel_ticks = ticks;
+        props.attack_damage = 1;
+    }
+    for (id, damage) in [(TOOL_BOW, 384), (HANDCANNON_LOADED, 100)] {
+        let props = r.item_properties.entry(id).or_default();
+        props.max_damage = damage;
+        props.attack_damage = 1;
     }
     let stack = |key: &str, amount| ItemStackSpec {
         id: format!("minecraft:block/{key}"),
@@ -537,6 +557,9 @@ pub(crate) enum ToolKind {
     Pickaxe,
     Shovel,
     Axe,
+    Hoe,
+    Sword,
+    Shears,
 }
 #[derive(Clone, Copy)]
 struct Tool {
@@ -548,46 +571,113 @@ struct Tool {
 }
 fn mining_tool(id: u16) -> Option<Tool> {
     use crate::ids::*;
-    // Each tool material registers its shovel, pickaxe and axe consecutively.
+    // The three primary tools are registered consecutively for each material.
     let (first, level, efficiency, durability) = match id {
-        TOOL_SHOVEL_WOOD..=TOOL_AXE_WOOD => (TOOL_SHOVEL_WOOD, 0, 2., 64),
-        TOOL_SHOVEL_STONE..=TOOL_AXE_STONE => (TOOL_SHOVEL_STONE, 1, 4., 128),
-        TOOL_SHOVEL_IRON..=TOOL_AXE_IRON => (TOOL_SHOVEL_IRON, 2, 6., 384),
-        TOOL_SHOVEL_GOLD..=TOOL_AXE_GOLD => (TOOL_SHOVEL_GOLD, 2, 7., 384),
-        TOOL_SHOVEL_DIAMOND..=TOOL_AXE_DIAMOND => (TOOL_SHOVEL_DIAMOND, 3, 14., 1536),
-        TOOL_SHOVEL_STEEL..=TOOL_AXE_STEEL => (TOOL_SHOVEL_STEEL, 3, 7., 4608),
+        16396..=TOOL_AXE_WOOD | 16418 => (TOOL_SHOVEL_WOOD, 0, 2., 64),
+        16400..=TOOL_AXE_STONE | 16419 => (TOOL_SHOVEL_STONE, 1, 4., 128),
+        16395 | TOOL_SHOVEL_IRON..=TOOL_AXE_IRON | 16420 | 16487 => (TOOL_SHOVEL_IRON, 2, 6., 384),
+        16411..=TOOL_AXE_GOLD | 16422 => (TOOL_SHOVEL_GOLD, 2, 7., 384),
+        16404..=TOOL_AXE_DIAMOND | 16421 => (TOOL_SHOVEL_DIAMOND, 3, 14., 1536),
+        16493..=TOOL_AXE_STEEL | 16497 | 16528 => (TOOL_SHOVEL_STEEL, 3, 7., 4608),
         _ => return None,
     };
+    let kind = match id {
+        16395 | 16396 | 16400 | 16404 | 16411 | 16493 => ToolKind::Sword,
+        16418..=16422 | 16497 => ToolKind::Hoe,
+        16487 | 16528 => ToolKind::Shears,
+        _ => [ToolKind::Shovel, ToolKind::Pickaxe, ToolKind::Axe][(id - first) as usize],
+    };
     Some(Tool {
-        kind: [ToolKind::Shovel, ToolKind::Pickaxe, ToolKind::Axe][(id - first) as usize],
+        kind,
         level,
         efficiency,
         silk: first == TOOL_SHOVEL_GOLD,
         durability,
     })
 }
+
+pub(crate) fn prevents_attack_interaction(id: u16) -> bool {
+    mining_tool(id).is_some_and(|tool| {
+        matches!(
+            tool.kind,
+            ToolKind::Pickaxe | ToolKind::Shovel | ToolKind::Axe | ToolKind::Hoe
+        )
+    })
+}
+
+pub(crate) fn tool_has_silk_touch(id: u16) -> bool {
+    mining_tool(id).is_some_and(|tool| tool.silk)
+}
+
+pub(crate) fn attack_tool_wear(id: u16) -> Option<(i16, i32)> {
+    let tool = mining_tool(id)?;
+    let wear = match tool.kind {
+        ToolKind::Sword => 1,
+        ToolKind::Pickaxe | ToolKind::Shovel | ToolKind::Axe | ToolKind::Hoe => 2,
+        ToolKind::Shears => return None,
+    };
+    Some((wear, i32::from(tool.durability)))
+}
+
+fn can_shear(reg: &RegistryBundle, block: u16) -> bool {
+    reg.block_props(block).map_or(
+        matches!(block, 110 | 230..=231 | 290..=300 | 320..=324 | 330..=335 | COBWEB | 721 | 750 | 825 | 891 | 910 | 1030..=1031),
+        |p| p.tags.iter().any(|tag| matches!(tag.as_str(), "SHEARS_DO_SILK_TOUCH" | "MINEABLE_BY_SHEARS")),
+    )
+}
 impl Inventory {
-    pub(crate) fn wear_tool(&mut self, hardness: f32, reg: &RegistryBundle) {
+    pub(crate) fn hoe_seed_drop(&self, block: u16, rng: &mut bta_core::rng::JavaRandom) -> bool {
+        matches!(block, crate::ids::TALLGRASS | crate::ids::TALLGRASS_FERN)
+            && self
+                .held()
+                .and_then(|s| mining_tool(s.id))
+                .is_some_and(|t| t.kind == ToolKind::Hoe)
+            && rng.next_int_bounded(4) == 0
+    }
+
+    pub(crate) fn wear_tool(
+        &mut self,
+        hardness: f32,
+        block: u16,
+        hoe_seed: bool,
+        reg: &RegistryBundle,
+    ) {
         let i = self.active_slot_index();
         let Some(Some(s)) = self.slots.get_mut(i) else {
             return;
         };
-        if let Some(tool) = mining_tool(s.id)
-            && (hardness > 0. || tool.silk)
+        let Some(tool) = mining_tool(s.id) else {
+            return;
+        };
+        let ordinary_wear = hardness > 0. || tool.silk;
+        let wear = match tool.kind {
+            ToolKind::Sword => 2 * i16::from(ordinary_wear),
+            ToolKind::Shears => i16::from(can_shear(reg, block)),
+            ToolKind::Hoe => i16::from(ordinary_wear) + i16::from(hoe_seed),
+            _ => i16::from(ordinary_wear),
+        };
+        if wear == 0 {
+            return;
+        }
+        s.meta = s.meta.saturating_add(wear);
+        if i32::from(s.meta)
+            > reg
+                .item_props(s.id)
+                .map_or(i32::from(tool.durability), |p| p.max_damage)
         {
-            s.meta = s.meta.saturating_add(1);
-            if i32::from(s.meta)
-                > reg
-                    .item_props(s.id)
-                    .map_or(i32::from(tool.durability), |p| p.max_damage)
-            {
-                self.take_one();
-            }
+            s.meta = 0;
+            self.take_one();
         }
     }
 }
 fn fallback_harvestable(block: u16, tool: Option<Tool>) -> bool {
     use crate::block_props::effective_tool;
+    if matches!(block, 190..=192 | 500..=501 | 870..=873 | 920..=923) {
+        return true;
+    }
+    if matches!(block, 720 | 723 | 740..=741) {
+        return tool.is_some_and(|t| t.kind == ToolKind::Shovel);
+    }
     if effective_tool(block) != Some(ToolKind::Pickaxe) {
         return true;
     }
@@ -609,27 +699,36 @@ pub struct MiningProperties {
 }
 impl MiningProperties {
     pub fn for_block(reg: &RegistryBundle, block: u16, held: Option<ItemStack>) -> Self {
-        Self::calculate(Some(reg), block, held)
-    }
-    fn calculate(reg: Option<&RegistryBundle>, block: u16, held: Option<ItemStack>) -> Self {
         let tool = held.and_then(|s| mining_tool(s.id));
-        let props = reg.and_then(|r| r.block_props(block));
+        let props = reg.block_props(block);
         let effective = tool.is_some_and(|t| {
             props.map_or_else(
-                || Some(t.kind) == crate::block_props::effective_tool(block),
+                || match t.kind {
+                    ToolKind::Hoe => matches!(block, 290..=300 | 721 | 750),
+                    ToolKind::Sword => matches!(block, 290..=300 | COBWEB | 721),
+                    ToolKind::Shears => {
+                        matches!(block, 110 | 230..=231 | 290..=300 | COBWEB | 721 | 750 | 891 | 910)
+                    }
+                    _ => Some(t.kind) == crate::block_props::effective_tool(block),
+                },
                 |p| {
                     p.tags.iter().any(|tag| {
                         tag == match t.kind {
                             ToolKind::Pickaxe => "MINEABLE_BY_PICKAXE",
                             ToolKind::Axe => "MINEABLE_BY_AXE",
                             ToolKind::Shovel => "MINEABLE_BY_SHOVEL",
+                            ToolKind::Hoe => "MINEABLE_BY_HOE",
+                            ToolKind::Sword => "MINEABLE_BY_SWORD",
+                            ToolKind::Shears => "MINEABLE_BY_SHEARS",
                         }
                     })
                 },
             )
         });
         let material = reg
-            .and_then(|r| r.blocks.iter().find(|b| b.id == block))
+            .blocks
+            .iter()
+            .find(|b| b.id == block)
             .map(|b| b.material.as_str());
         let harvestable = match (material, props) {
             (Some(mat), Some(p)) => {
@@ -666,20 +765,58 @@ impl MiningProperties {
                     }
                 })
             }
+            _ if block == COBWEB => effective,
             _ => fallback_harvestable(block, tool),
         };
-        let item = held.and_then(|s| reg?.item_props(s.id));
-        let speed = if effective {
-            item.map(|p| p.mining_speed)
-                .or(tool.map(|t| t.efficiency))
-                .unwrap_or(1.)
-        } else {
-            1.
+        let speed = match tool {
+            Some(t) if t.kind == ToolKind::Sword => {
+                if block == COBWEB {
+                    15.
+                } else {
+                    1.5
+                }
+            }
+            Some(t) if t.kind == ToolKind::Shears => match block {
+                290..=300 | COBWEB => 15.,
+                _ if effective => 10.,
+                _ => 1.,
+            },
+            Some(t) if effective => held
+                .and_then(|s| reg.item_props(s.id))
+                .map_or(t.efficiency, |p| p.mining_speed),
+            _ => 1.,
         };
         Self {
             harvestable,
             speed,
-            silk_touch: tool.is_some_and(|t| t.silk) && effective,
+            silk_touch: tool.is_some_and(|t| {
+                t.silk && harvestable || t.kind == ToolKind::Shears && can_shear(reg, block)
+            }),
+        }
+    }
+    pub(crate) fn block_progress(
+        self,
+        block: u16,
+        data: u8,
+        face: bta_core::pos::Direction,
+        hardness: f32,
+        penalty: f32,
+    ) -> f32 {
+        if block != BONESHALE {
+            return self.progress(hardness, penalty);
+        }
+        // Java maps invalid rotation values 6 and 7 to the bottom side.
+        let rotation = data & 7;
+        let direction = if rotation < 6 { rotation } else { 0 };
+        let hardness = if direction == face as u8 {
+            hardness
+        } else {
+            hardness * 66.6
+        };
+        if self.harvestable {
+            self.speed / penalty / hardness / 30.
+        } else {
+            1. / hardness / 30.
         }
     }
     pub fn progress(self, hardness: f32, penalty: f32) -> f32 {
@@ -703,22 +840,181 @@ pub(crate) fn harvest_drop(
 ) -> Option<ItemStack> {
     use crate::ids::*;
     let props = MiningProperties::for_block(reg, block, held);
-    if !props.harvestable {
+    if !props.harvestable
+        && !props.silk_touch
+        && !matches!(block, 631..=632 | BLOCK_SNOW | 820 | 850..=853)
+    {
         return None;
     }
+    block_drop(reg, block, data, props.silk_touch, rng)
+}
+
+pub(crate) fn world_break_drops(
+    reg: &RegistryBundle,
+    block: u16,
+    data: u8,
+    rng: &mut bta_core::rng::JavaRandom,
+) -> [Option<ItemStack>; 2] {
+    use crate::ids::*;
+    if matches!(block, 1060 | 1061) {
+        return boulder_drops(block, rng);
+    }
+    let drop = match block {
+        AIR | 322..=324 | FIRE | 633..=634 | LAYER_SNOW | 830..=831 => None,
+        472 => Some(ItemStack {
+            id: block_item(reg, block),
+            count: 1,
+            meta: i16::from(data & 0xf0),
+        }),
+        870..=873 => Some(ItemStack::new(16520 + block - 870, 1)),
+        874 => Some(ItemStack::new(16519, 1)),
+        920..=923 => Some(ItemStack::new(16539 + block - 920, 1)),
+        _ => block_drop(reg, block, data, false, rng),
+    };
+    [
+        drop,
+        (block == 690 && data == 7).then(|| ItemStack::new(16424, 1)),
+    ]
+}
+
+pub(crate) fn mined_drops(
+    reg: &RegistryBundle,
+    block: u16,
+    data: u8,
+    held: Option<ItemStack>,
+    rng: &mut bta_core::rng::JavaRandom,
+) -> [Option<ItemStack>; 2] {
+    if matches!(block, 1060 | 1061) {
+        let props = MiningProperties::for_block(reg, block, held);
+        if props.silk_touch {
+            return [Some(ItemStack::new(block, 1)), None];
+        }
+        if props.harvestable {
+            return boulder_drops(block, rng);
+        }
+        return [None, None];
+    }
+    [harvest_drop(reg, block, data, held, rng), None]
+}
+
+fn boulder_drops(block: u16, rng: &mut bta_core::rng::JavaRandom) -> [Option<ItemStack>; 2] {
+    let pebbles = 1 + rng.next_int_bounded(2) as u16;
+    let bonus = if block == 1060 { 16488 } else { 16567 };
+    [
+        Some(ItemStack::new(crate::ids::AMMO_PEBBLE, pebbles)),
+        (rng.next_int_bounded(4) == 0).then_some(ItemStack::new(bonus, 1)),
+    ]
+}
+
+fn block_drop(
+    reg: &RegistryBundle,
+    block: u16,
+    data: u8,
+    silk_touch: bool,
+    rng: &mut bta_core::rng::JavaRandom,
+) -> Option<ItemStack> {
+    use crate::ids::*;
     let mut count = 1;
     let mut meta = 0;
     let id = match block {
         SUGARCANE => SUGARCANE_ITEM,
         TALLGRASS | TALLGRASS_FERN => {
-            let silk = held.is_some_and(|s| {
-                matches!(s.id, 16487 | 16528) || mining_tool(s.id).is_some_and(|tool| tool.silk)
-            });
-            if !silk {
+            if !silk_touch {
                 return None;
             }
             block
         }
+        51 | 81 | 110 | MUD | MUD_BAKED => {
+            meta = i16::from(data);
+            block
+        }
+        111 => 16534,
+        REDSTONE_WIRE => DUST_REDSTONE,
+        REDSTONE_TORCH_IDLE => REDSTONE_TORCH_ACTIVE,
+        501 => 500,
+        512 => 16524,
+        REPEATER_ACTIVE | REPEATER_IDLE => 16484,
+        594..=595 => {
+            meta = 15 - i16::from(data >> 4);
+            16532
+        }
+        590..=593 | 596..=599 => {
+            [DOOR_OAK, 16458, 16532, 16533, 16537][usize::from((block - 590) / 2)]
+        }
+        610 => 16483,
+        611 => 16531,
+        631..=632 => 631,
+        MOB_SPAWNER | 641 => {
+            if !silk_touch {
+                return None;
+            }
+            641
+        }
+        FURNACE_STONE_ACTIVE => FURNACE_STONE_IDLE,
+        FURNACE_BLAST_ACTIVE => FURNACE_BLAST_IDLE,
+        TROMMEL_ACTIVE => TROMMEL_IDLE,
+        680..=681 => CHEST_PLANKS_OAK,
+        690 => {
+            count = if data == 7 && !silk_touch {
+                1 + rng.next_int_bounded(3) as u16
+            } else {
+                1
+            };
+            SEEDS_WHEAT
+        }
+        691 => 16530,
+        710..=711 => 16451,
+        713..=714 => {
+            meta = 15 - i16::from(data >> 4);
+            16549
+        }
+        330..=335 => {
+            if silk_touch {
+                meta = i16::from(data & 0x60);
+            } else {
+                count = u16::from((data & 0x60) >> 5) + 1;
+            }
+            block
+        }
+        LAYER_SNOW => {
+            count = u16::from(data & 7) + 1;
+            if silk_touch { block } else { AMMO_SNOWBALL }
+        }
+        721 if silk_touch => {
+            count = u16::from(data & 127) + 1;
+            block
+        }
+        721 => return None,
+        825 if data & 0x18 == 8 => {
+            count = 2;
+            block
+        }
+        722 => {
+            count = u16::from(data) + 1;
+            block
+        }
+        723 if silk_touch => {
+            count = u16::from(data) + 1;
+            block
+        }
+        723 => return None,
+        870..=873 if silk_touch => 16520 + (block - 870),
+        920..=923 if silk_touch => 16539 + (block - 920),
+        870..=873 | 920..=923 => return None,
+        CAKE if data == 0 => FOOD_CAKE,
+        PUMPKIN_PIE if data == 0 => FOOD_PUMPKIN_PIE,
+        CAKE | PUMPKIN_PIE => return None,
+        850..=853 => {
+            meta = i16::from(data);
+            850
+        }
+        1041 => 1040,
+        1030 if !silk_touch => {
+            return (rng.next_int_bounded(4) == 0).then_some(ItemStack::new(16480, 1));
+        }
+        ICE | 1031 if !silk_touch => return None,
+        1010..=1021 => 16543 + (block - 1010) / 2,
+        1075..=1082 => 16571 + (block - 1075) / 2,
         OVERLAY_PEBBLES => {
             count = u16::from(data) + 1;
             AMMO_PEBBLE
@@ -729,27 +1025,34 @@ pub(crate) fn harvest_drop(
             meta = i16::from(data & 0xf0);
             block
         }
-        _ if props.silk_touch => block,
-        690 => {
-            count = if data == 7 {
-                1 + rng.next_int_bounded(3) as u16
-            } else {
-                1
-            };
-            16423
-        }
-        691 => 16530,
+        _ if silk_touch => block,
+        700 if data & 15 != 0 => MUD,
         700 => DIRT,
-        REDSTONE_WIRE => DUST_REDSTONE,
-        610 => 16483,
-        REPEATER_ACTIVE | REPEATER_IDLE => 16484,
-        REDSTONE_TORCH_IDLE => REDSTONE_TORCH_ACTIVE,
         STONE => COBBLE_STONE,
         BASALT => 12,
         LIMESTONE => 13,
         GRANITE => 14,
-        GRASS => DIRT,
+        PERMAFROST => 15,
+        803 => 800,
+        1032 => 1033,
+        GRASS | 201 | 210 => DIRT,
         GRASS_SCORCHED => DIRT_SCORCHED,
+        GRAVEL if rng.next_int_bounded(10) == 0 => 16446,
+        COBWEB => 16415,
+        420..=422 => 16488,
+        826 => 16555,
+        BLOCK_CLAY | 820 | 1098 => {
+            count = 4;
+            match block {
+                BLOCK_CLAY => 16465,
+                820 => 16476,
+                _ => 16567,
+            }
+        }
+        BLOCK_SNOW => {
+            count = 4;
+            AMMO_SNOWBALL
+        }
         350..=354 => COAL,
         360..=364 => ORE_RAW_IRON,
         370..=374 => ORE_RAW_GOLD,
@@ -768,7 +1071,7 @@ pub(crate) fn harvest_drop(
             16515
         }
         297 => return None,
-        298 if data >> 4 > 0 => {
+        298 if data >> 4 > 1 => {
             meta = 3;
             count = u16::from((data >> 4).div_ceil(2));
             DYE
@@ -776,11 +1079,7 @@ pub(crate) fn harvest_drop(
         290..=300 if rng.next_int_bounded(20) == 0 => {
             [310, 311, 312, 313, 314, 315, 316, 314, 317, 318, 319][usize::from(block - 290)]
         }
-        611 => 16531,
-        CAKE if data == 0 => FOOD_CAKE,
-        PUMPKIN_PIE if data == 0 => FOOD_PUMPKIN_PIE,
-        CAKE | PUMPKIN_PIE | GLASS | 290..=300 => return None,
-        590..=599 => [DOOR_OAK, 16458, 16532, 16533, 16537][usize::from((block - 590) / 2)],
+        GLASS | 191 | 290..=300 => return None,
         _ => block,
     };
     Some(ItemStack {
@@ -788,6 +1087,25 @@ pub(crate) fn harvest_drop(
         count,
         meta,
     })
+}
+
+pub(crate) fn pick_block_stack(registry: &RegistryBundle, id: u16, meta: u8) -> Option<ItemStack> {
+    use crate::ids::*;
+    if id == AIR {
+        return None;
+    }
+    let item = match id {
+        CAKE => ItemStack::new(FOOD_CAKE, 1),
+        PUMPKIN_PIE => ItemStack::new(FOOD_PUMPKIN_PIE, 1),
+        _ => block_drop(
+            registry,
+            id,
+            meta,
+            true,
+            &mut bta_core::rng::JavaRandom::new(0),
+        )?,
+    };
+    Some(ItemStack { count: 1, ..item })
 }
 
 pub(crate) fn ticks_per_heal(id: u16) -> u8 {

@@ -34,7 +34,7 @@ mod layout {
 /// Per-frame and gesture state of slot interaction in container screens.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SlotInput {
-    pub(crate) controller_slots: Vec<[f32; 2]>,
+    pub(crate) controller_slots: Vec<([f32; 2], SlotRef)>,
     /// Stack under the cursor this frame (`R`/`U` guidebook lookups).
     pub(crate) hover_item: Option<ItemStack>,
     /// Inventory overlay icon clicked this frame (toggles `config.overlays[i]`).
@@ -42,6 +42,7 @@ pub(crate) struct SlotInput {
     /// Button held and the slots painted by a drag across several slots.
     drag: Option<(Button, Vec<SlotRef>)>,
     shift_drag: Option<ShiftDrag>,
+    activator_drag: Option<ActivatorDrag>,
     last_click: Option<(SlotRef, Instant)>,
 }
 
@@ -49,6 +50,7 @@ impl SlotInput {
     pub(crate) fn cancel_drag(&mut self) {
         self.drag = None;
         self.shift_drag = None;
+        self.activator_drag = None;
     }
 }
 
@@ -57,6 +59,55 @@ struct ShiftDrag {
     button: Button,
     previous: [f32; 2],
     visited: Vec<SlotRef>,
+}
+
+#[derive(Clone, Debug)]
+struct ActivatorDrag {
+    previous: [f32; 2],
+    lock: Option<bool>,
+}
+
+impl ActivatorDrag {
+    fn sweep(
+        &mut self,
+        mouse: [f32; 2],
+        slots: &[SlotView],
+        locks: &mut u16,
+        toggled: &mut Vec<usize>,
+    ) {
+        let mut crossed = false;
+        for slot in slots.iter().filter(|slot| {
+            if self.previous == mouse {
+                return slot.contains(mouse);
+            }
+            let [x, y] = mouse;
+            let [px, py] = self.previous;
+            let (left, right) = (x.min(px), x.max(px));
+            let (top, bottom) = (y.min(py), y.max(py));
+            let (sx, sy) = (slot.x - 1., slot.y - 1.);
+            if left >= sx && right < sx + 18. {
+                top < sy + 18. && bottom > sy
+            } else {
+                top >= sy && bottom < sy + 18. && left < sx + 18. && right > sx
+            }
+        }) {
+            crossed = true;
+            if let SlotRef::Tile(index) = slot.slot
+                && slot.item.is_none()
+            {
+                let mask = 1 << index;
+                let lock = *locks & mask == 0;
+                if *self.lock.get_or_insert(lock) == lock {
+                    *locks ^= mask;
+                    toggled.push(index);
+                }
+            }
+        }
+        if !crossed {
+            self.lock = None;
+        }
+        self.previous = mouse;
+    }
 }
 
 impl ShiftDrag {
@@ -865,16 +916,24 @@ impl GuiState {
         self.slots.controller_slots.extend(
             slots
                 .iter()
-                .map(|sv| [(sv.x + 8.0) * ui.s, (sv.y + 8.0) * ui.s]),
+                .map(|sv| ([(sv.x + 8.0) * ui.s, (sv.y + 8.0) * ui.s], sv.slot)),
         );
         let slot_at = |point| slots.iter().copied().find(|sv| sv.contains(point));
         let hovered = slot_at(ui.mouse);
         let logical = |[x, y]: [f32; 2]| [x / ui.s, y / ui.s];
-        let press_point = ui.input.shift_drag_start.map_or(ui.mouse, logical);
-        let pressed_slot = slot_at(press_point);
         let press_shift = ui.input.shift || ui.input.shift_drag_start.is_some();
         let drag_enabled = ctx.config.option_switch("item_dragging", true);
         let menu = |op| Action::Menu(op);
+        if ui.input.controller_craft_repeats > 0
+            && let Some(h) = hovered.filter(|slot| {
+                slot.item.is_some() && self.menu.kind.is_controller_craft_input(slot.slot)
+            })
+        {
+            out.push(menu(MenuOp::RepeatCraftInput {
+                slot: h.slot,
+                count: ui.input.controller_craft_repeats,
+            }));
+        }
         let press = if ui.input.pressed {
             Some(Button::Left)
         } else if ui.input.right_pressed {
@@ -884,6 +943,14 @@ impl GuiState {
         } else {
             None
         };
+        let right_start = ui.input.right_drag_start.map_or(ui.mouse, logical);
+        let start = if press == Some(Button::Right) {
+            right_start
+        } else {
+            ui.mouse
+        };
+        let press_point = ui.input.shift_drag_start.map_or(start, logical);
+        let pressed_slot = slot_at(press_point);
         if let Some(h) = hovered
             && ui.input.sort_key
             && !matches!(h.slot, SlotRef::Palette(_))
@@ -903,6 +970,45 @@ impl GuiState {
                 visited: pressed_slot.iter().map(|h| h.slot).collect(),
             });
         }
+        if let MenuKind::Tile(pos, TileUi::Activator) = self.menu.kind
+            && let Some(Container::Activator { locked_slots, .. }) = sim.world.container(pos)
+            && cursor.is_none()
+            && drag_enabled
+        {
+            let mut locks = locked_slots;
+            let mut toggled = Vec::new();
+            if press == Some(Button::Right)
+                && !ui.consumed
+                && !press_shift
+                && !ui.input.ctrl
+                && self.slots.drag.is_none()
+                && slot_at(right_start).is_none_or(|slot| slot.item.is_none())
+            {
+                self.slots.activator_drag = Some(ActivatorDrag {
+                    previous: right_start,
+                    lock: None,
+                });
+                ui.consumed = true;
+                if let Some(drag) = &mut self.slots.activator_drag {
+                    drag.sweep(right_start, slots, &mut locks, &mut toggled);
+                }
+            }
+            if let Some(drag) = &mut self.slots.activator_drag {
+                for &point in &ui.input.right_drag_path {
+                    drag.sweep(logical(point), slots, &mut locks, &mut toggled);
+                }
+                if ui.input.right_down {
+                    drag.sweep(ui.mouse, slots, &mut locks, &mut toggled);
+                }
+            }
+            if !toggled.is_empty() {
+                ui.clicks += toggled.len() as u32;
+                out.push(menu(MenuOp::ActivatorLocks(toggled)));
+            }
+        }
+        if !ui.input.right_down {
+            self.slots.activator_drag = None;
+        }
         let craft_amount = |shift| {
             CraftAmount::modifiers(
                 shift,
@@ -910,44 +1016,51 @@ impl GuiState {
                 ctx.config.option_switch("swap_crafting_buttons", false),
             )
         };
-        if let Some(h) = pressed_slot {
-            if let Some(button) = press
-                && !ui.consumed
+        if let Some(h) = pressed_slot
+            && let Some(button) = press
+            && !ui.consumed
+        {
+            ui.consumed = true;
+            let now = Instant::now();
+            let double = button == Button::Left
+                && self
+                    .slots
+                    .last_click
+                    .is_some_and(|(s, t)| s == h.slot && now - t < DOUBLE_CLICK);
+            let takes_drag = !matches!(h.slot, SlotRef::Palette(_) | SlotRef::CraftOut);
+            let quick_move = press_shift || ui.input.controller_quick_move;
+            if h.slot == SlotRef::CraftOut
+                && let Some(amount) = craft_amount(quick_move)
             {
-                ui.consumed = true;
-                let now = Instant::now();
-                let double = button == Button::Left
-                    && self
-                        .slots
-                        .last_click
-                        .is_some_and(|(s, t)| s == h.slot && now - t < DOUBLE_CLICK);
-                let takes_drag = !matches!(h.slot, SlotRef::Palette(_) | SlotRef::CraftOut);
-                if h.slot == SlotRef::CraftOut
-                    && let Some(amount) = craft_amount(press_shift)
-                {
-                    out.push(menu(MenuOp::Craft(amount)));
-                } else if press_shift || ui.input.controller_quick_move {
-                    out.push(menu(MenuOp::Click {
-                        slot: h.slot,
-                        button,
-                        shift: true,
-                    }));
-                } else if cursor.is_some() && double {
-                    out.push(menu(MenuOp::Gather(h.slot)));
-                    self.slots.last_click = None;
-                } else if drag_enabled
-                    && takes_drag
-                    && cursor.is_some_and(|c| drag_accepts(self.menu.kind, sim, h.slot, c, h.item))
-                {
-                    self.slots.drag = Some((button, vec![h.slot]));
-                } else {
-                    out.push(menu(MenuOp::Click {
-                        slot: h.slot,
-                        button,
-                        shift: false,
-                    }));
-                    self.slots.last_click = Some((h.slot, now));
-                }
+                out.push(menu(MenuOp::Craft(amount)));
+            } else if let SlotRef::Palette(stack) = h.slot {
+                out.push(menu(MenuOp::PaletteClick {
+                    stack,
+                    button,
+                    shift: quick_move,
+                    ctrl: ui.input.ctrl,
+                }));
+            } else if quick_move {
+                out.push(menu(MenuOp::Click {
+                    slot: h.slot,
+                    button,
+                    shift: true,
+                }));
+            } else if cursor.is_some() && double {
+                out.push(menu(MenuOp::Gather(h.slot)));
+                self.slots.last_click = None;
+            } else if drag_enabled
+                && takes_drag
+                && cursor.is_some_and(|c| drag_accepts(self.menu.kind, sim, h.slot, c, h.item))
+            {
+                self.slots.drag = Some((button, vec![h.slot]));
+            } else {
+                out.push(menu(MenuOp::Click {
+                    slot: h.slot,
+                    button,
+                    shift: false,
+                }));
+                self.slots.last_click = Some((h.slot, now));
             }
         }
         if let Some(h) = hovered {
@@ -1335,6 +1448,73 @@ mod tests {
     use super::*;
 
     #[test]
+    fn activator_right_drag_matches_pinned_lock_masks_and_selector() {
+        use bta_world::{BlockPos, World, WorldType};
+        let mut sim = Sim::new(World::new(1, WorldType::Empty)).unwrap();
+        let pos = BlockPos { x: 1, y: 8, z: 1 };
+        sim.world.set_block(pos, bta_world::ids::ACTIVATOR, 0);
+        let mut slots = [None; 9];
+        slots[2] = Some(ItemStack::new(1, 1));
+        sim.world.set_container(
+            pos,
+            Container::Activator {
+                slots,
+                stack_selector: 0,
+                locked_slots: 2,
+            },
+        );
+        let mut menu_state = super::super::menu::MenuState::default();
+        menu_state.kind = MenuKind::Tile(pos, TileUi::Activator);
+        let book = RecipeBook::build(&sim.registry);
+        let mut drag = ActivatorDrag {
+            previous: [16., 43.],
+            lock: None,
+        };
+        let geometry = slots
+            .into_iter()
+            .enumerate()
+            .map(|(i, item)| SlotView {
+                slot: SlotRef::Tile(i),
+                x: 8. + 18. * i as f32,
+                y: 35.,
+                item,
+            })
+            .collect::<Vec<_>>();
+        for (pointer, expected) in [
+            ([16., 43.], 3),
+            ([88., 43.], 27),
+            ([52., 43.], 27),
+            ([90., 72.], 27),
+            ([91., 72.], 27),
+            ([88., 43.], 11),
+            ([88., 43.], 11),
+            ([16., 43.], 0),
+        ] {
+            let Some(Container::Activator { locked_slots, .. }) = sim.world.container(pos) else {
+                panic!("missing activator");
+            };
+            let mut mask = locked_slots;
+            let mut toggled = Vec::new();
+            drag.sweep(pointer, &geometry, &mut mask, &mut toggled);
+            super::super::menu::apply(
+                &mut menu_state,
+                MenuOp::ActivatorLocks(toggled),
+                &mut sim,
+                &book,
+            );
+            assert_eq!(
+                sim.world.container(pos),
+                Some(Container::Activator {
+                    slots,
+                    stack_selector: 2,
+                    locked_slots: expected,
+                }),
+                "pointer at {pointer:?}"
+            );
+        }
+    }
+
+    #[test]
     fn held_shift_click_moves_stacks_between_cart_and_inventory() {
         let Some(assets) =
             crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root()).unwrap()
@@ -1361,6 +1541,7 @@ mod tests {
             let mut ctx = GuiContext {
                 config: &mut config,
                 sim: Some(sim),
+                third_person: false,
                 assets: &assets,
                 subtitles: &[],
                 controllers: &[],

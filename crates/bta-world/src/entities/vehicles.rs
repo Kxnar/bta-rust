@@ -1,5 +1,8 @@
 use super::*;
-use crate::{BlockPos, Direction, InputFrame, ids::*};
+use crate::{BlockPos, Direction, InputFrame, SimEvent, ids::*};
+
+const ITEM_MINECART: u16 = 16456;
+const ITEM_BOAT: u16 = 16461;
 
 const TRACKS: [[(i8, i8, i8); 2]; 10] = [
     [(0, 0, -1), (0, 0, 1)],
@@ -13,22 +16,145 @@ const TRACKS: [[(i8, i8, i8); 2]; 10] = [
     [(0, 0, -1), (-1, 0, 0)],
     [(0, 0, -1), (1, 0, 0)],
 ];
+
+fn water_data(world: &World, p: BlockPos) -> Option<u8> {
+    matches!(world.block(p), FLUID_WATER_FLOWING | FLUID_WATER_STILL).then(|| world.meta(p) & 15)
+}
+
+fn water_cells(bounds: Aabb) -> impl Iterator<Item = BlockPos> {
+    let min = BlockPos::from_coords([bounds.min_x, bounds.min_y, bounds.min_z]);
+    let max = BlockPos::from_coords([bounds.max_x, bounds.max_y, bounds.max_z]);
+    (min.x..=max.x).flat_map(move |x| {
+        (min.y..=max.y).flat_map(move |y| (min.z..=max.z).map(move |z| BlockPos { x, y, z }))
+    })
+}
+
+fn water_depth(data: u8) -> u8 {
+    if data < 8 { data } else { 0 }
+}
+
+fn water_corner_height(world: &World, corner: BlockPos) -> f32 {
+    let mut depth = 0.0;
+    let mut samples = 0;
+    for (x, z) in [(0, 0), (-1, 0), (0, -1), (-1, -1)] {
+        let p = BlockPos {
+            x: corner.x + x,
+            z: corner.z + z,
+            ..corner
+        };
+        if water_data(world, p.offset(Direction::Up)).is_some() {
+            return 1.0;
+        }
+        if let Some(data) = water_data(world, p) {
+            let height = f32::from(water_depth(data) + 1) / 8.0;
+            let weight = if data == 0 || data >= 8 { 11 } else { 1 };
+            depth += height * weight as f32;
+            samples += weight;
+        } else if !world.blocks.material_is_solid(world.block(p)) {
+            depth += 1.0;
+            samples += 1;
+        }
+    }
+    (1.0 - depth / samples as f32).max(0.015)
+}
+
+fn boat_current(world: &World, bounds: Aabb) -> DVec3 {
+    let body = Aabb {
+        min_x: bounds.min_x + 0.001,
+        min_y: bounds.min_y + 0.001,
+        min_z: bounds.min_z + 0.001,
+        max_x: bounds.max_x - 0.001,
+        max_y: bounds.max_y - 0.001,
+        max_z: bounds.max_z - 0.001,
+    };
+    let min_chunk = BlockPos::from_coords([body.min_x, body.min_y, body.min_z]).chunk();
+    let max_chunk = BlockPos::from_coords([body.max_x + 1.0, body.max_y, body.max_z + 1.0]).chunk();
+    if (min_chunk.x..=max_chunk.x)
+        .any(|x| (min_chunk.z..=max_chunk.z).any(|z| !world.has_chunk(ChunkPos { x, z })))
+    {
+        return DVec3::ZERO;
+    }
+    let mut current = DVec3::ZERO;
+    for p in water_cells(body) {
+        let Some(data) = water_data(world, p) else {
+            continue;
+        };
+        let corners = [
+            p,
+            p.offset(Direction::South),
+            p.offset(Direction::South).offset(Direction::East),
+            p.offset(Direction::East),
+        ];
+        let height = corners
+            .into_iter()
+            .map(|corner| water_corner_height(world, corner))
+            .sum::<f32>()
+            / 4.0;
+        let [x, y, z] = [p.x, p.y, p.z].map(f64::from);
+        let water = Aabb {
+            min_x: x,
+            min_y: y,
+            min_z: z,
+            max_x: x + 1.0,
+            max_y: y + f64::from(height).max(0.2),
+            max_z: z + 1.0,
+        };
+        if !body.intersects(&water) {
+            continue;
+        }
+        let depth = i32::from(water_depth(data));
+        let mut flow = DVec3::ZERO;
+        for dir in Direction::HORIZONTAL {
+            let q = p.offset(dir);
+            let neighbor = water_data(world, q).map(|data| i32::from(water_depth(data)));
+            let neighbor = neighbor.or_else(|| {
+                if world.blocks.material_blocks_motion(world.block(q)) {
+                    return None;
+                }
+                water_data(world, q.offset(Direction::Down))
+                    .map(|data| i32::from(water_depth(data)) + 8)
+            });
+            if let Some(neighbor) = neighbor {
+                let direction = DVec3::new(f64::from(q.x - p.x), 0.0, f64::from(q.z - p.z));
+                flow += direction * f64::from(neighbor - depth);
+            }
+        }
+        // Java's normalization of a zero cell flow makes the accumulated
+        // vector non-finite, so the base tick applies no current.
+        if flow == DVec3::ZERO {
+            return DVec3::ZERO;
+        }
+        current += flow.normalize();
+    }
+    current.normalize_or_zero() * 0.014
+}
+
+fn wrap_yaw(yaw: f32) -> f32 {
+    let wrapped = yaw.rem_euclid(360.0);
+    if wrapped < 180.0 {
+        wrapped
+    } else {
+        wrapped - 360.0
+    }
+}
+
 impl Entity<WorldEntityKind> {
     fn boat(&mut self, w: &World, input: Option<&InputFrame>) {
         let bounds = self.ext_bounds();
+        self.state.yaw %= 360.0;
+        self.velocity += boat_current(w, bounds);
         let mut water = 0.;
         for i in 0..5 {
-            let y = bounds.min_y + (bounds.max_y - bounds.min_y) * (i as f64 + 0.5) / 5. - 0.125;
-            if (bounds.min_x.floor() as i32..=bounds.max_x.floor() as i32).any(|x| {
-                (bounds.min_z.floor() as i32..=bounds.max_z.floor() as i32).any(|z| {
-                    matches!(
-                        w.block(BlockPos {
-                            x,
-                            y: y.floor() as i32,
-                            z
-                        }),
-                        FLUID_WATER_FLOWING | FLUID_WATER_STILL
-                    )
+            let section_y =
+                |i| bounds.min_y + (bounds.max_y - bounds.min_y) * f64::from(i) / 5.0 - 0.125;
+            let section = Aabb {
+                min_y: section_y(i),
+                max_y: section_y(i + 1),
+                ..bounds
+            };
+            if water_cells(section).any(|p| {
+                water_data(w, p).is_some_and(|depth| {
+                    f64::from(p.y) + 1.0 - f64::from(water_depth(depth)) / 8.0 >= section.min_y
                 })
             }) {
                 water += 0.2;
@@ -39,29 +165,42 @@ impl Entity<WorldEntityKind> {
         } else {
             self.velocity.y = self.velocity.y.max(0.) + self.velocity.y.min(0.) * 0.5 + 0.007;
         }
+        let mut horizontal = self.velocity.with_y(0.0);
         if let Some(input) = input {
-            let speed = self.velocity.x.hypot(self.velocity.z);
             let yaw = f64::from(self.state.yaw).to_radians();
             let dir = DVec3::new(yaw.cos(), 0., yaw.sin());
-            let old = self.velocity * DVec3::new(1., 0., 1.);
-            let accel = dir * f64::from(input.forward.clamp(-1., 1.) * 0.0065);
-            let angle = (old.dot(accel) / ((speed + 1e-11) * (accel.length() + 1e-11)))
-                .clamp(-1., 1.)
-                .acos();
-            let v = (dir * speed * old.dot(dir).signum()
-                + accel * (1. + angle / std::f64::consts::PI))
-                .clamp_length_max(0.8);
-            self.velocity.x = v.x;
-            self.velocity.z = v.z;
-            self.state.yaw += input.strafe * (3. + 2. * ((0.8 - speed * 1.5) / 0.8).max(0.) as f32);
+            let speed = horizontal.x.hypot(horizontal.z);
+            // Preserve the speed while aligning motion to the closer heading.
+            let motion_angle = horizontal.x.atan2(horizontal.z);
+            let boat_angle = f64::from(self.state.yaw + 90.0).to_radians();
+            let backwards = (motion_angle + boat_angle).cos() < 0.0;
+            horizontal = dir * if backwards { speed } else { -speed };
+            let thrust = (-f64::from(input.forward) * 0.0065) as f32;
+            let accel = dir * f64::from(thrust);
+            let angle =
+                (horizontal.dot(accel) / ((speed + 1e-11) * (accel.length() + 1e-11))).acos();
+            horizontal += accel * (1. + angle / std::f64::consts::PI);
+            self.state.yaw -=
+                (f64::from(input.strafe) * (3. + 2. * ((0.8 - speed * 1.5) / 0.8).max(0.))) as f32;
         }
+        self.velocity = horizontal.clamp_length_max(0.8).with_y(self.velocity.y);
         if self.grounded {
             self.velocity *= 0.5;
+        }
+        if input.is_none() && self.velocity.x.hypot(self.velocity.z) > 0.001 {
+            let heading = self.velocity.z.atan2(self.velocity.x).to_degrees() as f32 + 180.0;
+            let turn = wrap_yaw(heading - self.state.yaw).clamp(-20.0, 20.0);
+            self.state.yaw = wrap_yaw(self.state.yaw + turn);
         }
         let moved = move_body(w, bounds, self.velocity, self.grounded, 0.);
         self.state.position += moved.delta;
         self.grounded = moved.grounded;
-        self.velocity = moved.delta * DVec3::new(0.99, 0.95, 0.99);
+        for axis in 0..3 {
+            if moved.delta[axis] != self.velocity[axis] {
+                self.velocity[axis] = 0.0;
+            }
+        }
+        self.velocity *= DVec3::new(0.99, 0.95, 0.99);
     }
     fn cart(&mut self, w: &World, rider: Option<DVec3>) {
         let mut p = BlockPos::from_coords(self.state.position.to_array());
@@ -170,11 +309,22 @@ impl Entity<WorldEntityKind> {
 impl Entities {
     pub(crate) fn tick_vehicles(
         &mut self,
-        w: &World,
+        w: &mut World,
         rider: Option<u64>,
         input: &InputFrame,
         velocity: DVec3,
+        events: &mut Vec<SimEvent>,
     ) -> Option<(DVec3, f32)> {
+        // Player uses feet coordinates and has a zero heightOffset in Java.
+        const PLAYER_RIDING_HEIGHT: f64 = -0.5;
+        const VEHICLE_RIDE_HEIGHT: f64 = -0.3;
+        const PIG_RIDE_HEIGHT: f64 = 0.9_f32 as f64 * 0.75;
+        let pig_seat = |position| {
+            (
+                position + DVec3::Y * (PIG_RIDE_HEIGHT + PLAYER_RIDING_HEIGHT),
+                0.0,
+            )
+        };
         let mut seat = None;
         for e in &mut self.extra {
             if !w.has_chunk(crate::sim::column(e.state.position)) {
@@ -182,23 +332,195 @@ impl Entities {
             }
             let mounted = rider == Some(e.state.id);
             let previous_yaw = e.state.yaw;
+            if matches!(
+                e.state.kind,
+                WorldEntityKind::Boat | WorldEntityKind::Minecart
+            ) {
+                e.vehicle_damage = (e.vehicle_damage - 1).max(0);
+            }
             match e.state.kind {
-                WorldEntityKind::Boat => e.boat(w, mounted.then_some(input)),
+                WorldEntityKind::Boat => {
+                    e.boat(w, mounted.then_some(input));
+                    let hull = e.ext_bounds();
+                    let collision = Aabb {
+                        min_x: hull.min_x + 0.001,
+                        min_y: hull.min_y + 0.001,
+                        min_z: hull.min_z + 0.001,
+                        max_x: hull.max_x - 0.001,
+                        max_y: hull.max_y - 0.001,
+                        max_z: hull.max_z - 0.001,
+                    };
+                    if water_cells(collision).all(|pos| w.has_chunk(pos.chunk())) {
+                        for pos in water_cells(collision) {
+                            if w.block(pos) == ALGAE && w.set_block(pos, AIR, 0) {
+                                events.push(SimEvent::BlockBroken { pos, id: ALGAE });
+                            }
+                        }
+                    }
+                }
                 WorldEntityKind::Minecart => e.cart(w, mounted.then_some(velocity)),
+                WorldEntityKind::Mob(MobSpecies::Pig) if mounted => {
+                    seat = Some(pig_seat(e.state.position));
+                    continue;
+                }
                 _ => continue,
             }
             if mounted {
-                seat = Some((e.state.position, e.state.yaw - previous_yaw));
+                let mut position =
+                    e.state.position + DVec3::Y * (VEHICLE_RIDE_HEIGHT + PLAYER_RIDING_HEIGHT);
+                if e.state.kind == WorldEntityKind::Boat {
+                    let (sin, cos) = f64::from(e.state.yaw).to_radians().sin_cos();
+                    position += DVec3::new(cos, 0.0, sin) * 0.4;
+                }
+                seat = Some((position, e.state.yaw - previous_yaw));
             }
         }
         if let Some(e) = self.list.iter().find(|e| rider == Some(e.state.id)) {
-            seat = Some((e.state.position + DVec3::Y * 0.675, 0.0));
+            seat = Some(pig_seat(e.state.position));
         }
         seat
     }
 }
 
 impl Entities {
+    pub(crate) fn hurt_vehicle(
+        &mut self,
+        world: &World,
+        id: u64,
+        damage: i32,
+        creative: bool,
+        lifetime: i32,
+        rng: &mut JavaRandom,
+    ) -> Option<DVec3> {
+        use WorldEntityKind::{Boat, Minecart};
+        let index = self
+            .extra
+            .iter()
+            .position(|e| e.state.id == id && matches!(e.state.kind, Boat | Minecart))?;
+        let vehicle = &mut self.extra[index];
+        if !creative {
+            vehicle.vehicle_damage = vehicle
+                .vehicle_damage
+                .saturating_add(damage.saturating_mul(10));
+            if vehicle.vehicle_damage <= 40 {
+                return None;
+            }
+        }
+
+        let mut vehicle = self.extra.remove(index);
+        let pos = vehicle.state.position;
+        let throw = |rng: &mut JavaRandom| {
+            let sideways = |rng: &mut JavaRandom| f64::from((rng.next_double() * 0.2 - 0.1) as f32);
+            DVec3::new(sideways(rng), 0.2, sideways(rng))
+        };
+        let mut drop_part = |stack| self.spawn_item(stack, pos, throw(rng), lifetime, false);
+        if vehicle.state.kind == Boat {
+            if !creative {
+                drop_part(ItemStack::new(ITEM_BOAT, 1));
+            }
+            if let Some(flag) = vehicle.original.remove("Flag")
+                && let Some(stack) = crate::save_state::stack(&flag)
+            {
+                drop_part(stack);
+                self.list
+                    .last_mut()
+                    .unwrap()
+                    .original
+                    .insert("Item".into(), flag);
+            }
+            return Some(DVec3::new(pos.x, vehicle.ext_bounds().max_y + 0.1, pos.z));
+        }
+
+        let mode = vehicle.original.get("Type");
+        if !creative {
+            drop_part(ItemStack::new(ITEM_MINECART, 1));
+            match mode {
+                Some(Tag::Int(1)) => {
+                    let meta = match vehicle.original.get("TypeMeta") {
+                        Some(Tag::Int(value)) => *value,
+                        _ => 0,
+                    };
+                    if meta & 1 != 0 {
+                        drop_part(ItemStack {
+                            id: 683,
+                            count: 1,
+                            meta: (meta & 0xf0) as i16,
+                        });
+                    } else {
+                        drop_part(ItemStack::new(CHEST_PLANKS_OAK, 1));
+                    }
+                }
+                Some(Tag::Int(2)) => drop_part(ItemStack::new(FURNACE_STONE_IDLE, 1)),
+                _ => {}
+            }
+        }
+        if mode == Some(&Tag::Int(1))
+            && let Some(Tag::List { items, .. }) = vehicle.original.remove("Items")
+        {
+            let mut slots = [const { None }; 27];
+            for tag in items {
+                let slot = tag.get_byte("Slot").unwrap_or(0) as u8 as usize;
+                if let Some(entry) = slots.get_mut(slot) {
+                    *entry = Some(tag);
+                }
+            }
+            for tag in slots.into_iter().flatten() {
+                if let Some(stack) = crate::save_state::stack(&tag) {
+                    let mut data = crate::save_state::write_stack(stack, Some(&tag));
+                    data.remove("Slot");
+                    let mut scatter =
+                        || f64::from(vehicle.rng.next_float() * 0.7f32) + f64::from(0.15f32);
+                    let origin = pos + DVec3::new(scatter(), scatter(), scatter());
+                    self.spawn_item(stack, origin, throw(rng) * 0.5, lifetime, false);
+                    let drop = self.list.last_mut().unwrap();
+                    drop.original.insert("Item".into(), Tag::Compound(data));
+                    drop.pickup_delay = 0;
+                }
+            }
+        }
+        let tile = BlockPos::from_coords(pos.to_array());
+        let free = |pos| {
+            !world.blocks.is_opaque(world.block(pos))
+                && !world
+                    .blocks
+                    .is_opaque(world.block(pos.offset(Direction::Up)))
+        };
+        let exit = [
+            Direction::West,
+            Direction::East,
+            Direction::North,
+            Direction::South,
+        ]
+        .into_iter()
+        .map(|side| tile.offset(side))
+        .find(|&pos| free(pos))
+        .unwrap_or_else(|| tile.offset(Direction::Up));
+        Some(DVec3::new(
+            f64::from(exit.x) + 0.5,
+            f64::from(exit.y),
+            f64::from(exit.z) + 0.5,
+        ))
+    }
+
+    pub(crate) fn rider_stats(&self, id: u64) -> Option<(WorldEntityKind, bool, bool)> {
+        self.extra
+            .iter()
+            .find(|e| e.state.id == id)
+            .map(|e| (e.state.kind, e.grounded, e.was_in_water == Some(true)))
+            .or_else(|| {
+                self.list
+                    .iter()
+                    .find(|e| e.state.id == id && e.state.kind == EntityKind::Passive(MobKind::Pig))
+                    .map(|e| {
+                        (
+                            WorldEntityKind::Mob(MobSpecies::Pig),
+                            e.grounded,
+                            e.was_in_water == Some(true),
+                        )
+                    })
+            })
+    }
+
     pub(crate) fn cart_data(&self, id: u64) -> Option<&Compound> {
         self.extra
             .iter()
@@ -221,18 +543,11 @@ impl Entities {
         }
     }
     /// Wall boxes of every loaded painting (`EntityPainting.bb`).
-    pub(crate) fn painting_boxes(&self) -> Vec<Aabb> {
+    pub(crate) fn painting_boxes(&self) -> Vec<(u64, Aabb)> {
         self.extra
             .iter()
             .filter(|e| e.state.kind == WorldEntityKind::Painting)
-            .map(|e| {
-                let art = crate::art::by_key(match e.original.get("Motive") {
-                    Some(Tag::String(m)) => m,
-                    _ => "Kebab",
-                });
-                let dir = (e.state.yaw / 90.0).round().rem_euclid(4.0) as u8;
-                crate::sim::painting_box(e.state.position, dir, art)
-            })
+            .map(|e| (e.state.id, e.ext_bounds()))
             .collect()
     }
     /// Offer every dropped item stack inside `area` to `take`, which returns how
@@ -290,5 +605,132 @@ impl Entities {
                     .find(|e| e.state.id == id)
                     .map(|e| e.state.position)
             })
+    }
+}
+
+#[cfg(test)]
+mod damage_tests {
+    use super::*;
+    use crate::{ChunkPos, WorldType};
+
+    #[test]
+    fn vehicle_hits_accumulate_damage_and_recover_the_java_items() {
+        let mut world = World::new(887, WorldType::Empty);
+        world.ensure_chunk(ChunkPos::default()).unwrap();
+        let input = InputFrame::default();
+        let position = DVec3::new(8.5, 10., 8.5);
+        for mode in -2..=3 {
+            for creative in [false, true] {
+                for damage in [1, 4, 5] {
+                    for gap in [0, 4, 12] {
+                        let mut entities = Entities::default();
+                        let kind = if mode < 0 {
+                            WorldEntityKind::Boat
+                        } else {
+                            WorldEntityKind::Minecart
+                        };
+                        let id = entities.spawn_extended(kind, position, DVec3::ZERO);
+                        let e = entities.data_mut(id).unwrap();
+                        if mode == -2 {
+                            let flag = Compound::from([
+                                ("id".into(), Tag::Short(16526)),
+                                ("Count".into(), Tag::Byte(1)),
+                                ("Damage".into(), Tag::Short(0)),
+                                (
+                                    "Data".into(),
+                                    Tag::Compound(Compound::from([("Audit".into(), Tag::Int(37))])),
+                                ),
+                            ]);
+                            e.insert("Flag".into(), Tag::Compound(flag));
+                        }
+                        if mode >= 0 {
+                            e.insert("Type".into(), Tag::Int(if mode == 3 { 1 } else { mode }));
+                            if mode == 3 {
+                                e.insert("TypeMeta".into(), Tag::Int(0xa1));
+                            }
+                            if matches!(mode, 1 | 3) {
+                                let cargo = Compound::from([
+                                    ("Slot".into(), Tag::Byte(2)),
+                                    ("id".into(), Tag::Short(1)),
+                                    ("Count".into(), Tag::Byte(7)),
+                                    ("Damage".into(), Tag::Short(0)),
+                                    (
+                                        "Data".into(),
+                                        Tag::Compound(Compound::from([(
+                                            "Audit".into(),
+                                            Tag::Int(73),
+                                        )])),
+                                    ),
+                                ]);
+                                e.insert(
+                                    "Items".into(),
+                                    Tag::List {
+                                        elem_tag: 10,
+                                        items: vec![Tag::Compound(cargo)],
+                                    },
+                                );
+                            }
+                        }
+                        let mut rng = JavaRandom::new(887);
+                        let mut hits = 0;
+                        while entities.entity_position(id).is_some() && hits < 12 {
+                            entities.hurt_vehicle(&world, id, damage, creative, 600, &mut rng);
+                            hits += 1;
+                            if entities.entity_position(id).is_some() {
+                                for _ in 0..gap {
+                                    entities.tick_vehicles(
+                                        &mut world,
+                                        None,
+                                        &input,
+                                        DVec3::ZERO,
+                                        &mut Vec::new(),
+                                    );
+                                    let e = &mut entities.extra[0];
+                                    e.state.position = position;
+                                    e.velocity = DVec3::ZERO;
+                                }
+                            }
+                        }
+                        let mut drops = entities
+                            .list
+                            .iter()
+                            .filter_map(|item| {
+                                let EntityKind::Dropped(stack) = item.state.kind else {
+                                    return None;
+                                };
+                                let audit = item
+                                    .original
+                                    .get("Item")
+                                    .and_then(|x| x.get("Data"))
+                                    .and_then(|x| x.get_int("Audit"))
+                                    .unwrap_or(0);
+                                Some(format!(
+                                    "{}:{}:{}:{audit}",
+                                    stack.id, stack.meta, stack.count
+                                ))
+                            })
+                            .collect::<Vec<_>>();
+                        drops.sort();
+                        let alive = entities.entity_position(id).is_some();
+                        println!(
+                            "vehicle-case {mode} {creative} {damage} {gap} {hits} {alive} {}",
+                            drops.join(",")
+                        );
+                        let expected_break = if creative {
+                            1
+                        } else {
+                            (1..=12)
+                                .find(|&n| 10 * damage * n - gap * (n - 1) > 40)
+                                .unwrap_or(13)
+                        };
+                        assert_eq!(hits, expected_break.min(12));
+                        assert_eq!(alive, expected_break > 12);
+                        if !alive && matches!(mode, 1 | 3) {
+                            assert!(drops.iter().any(|item| item == "1:0:7:73"));
+                        }
+                    }
+                }
+            }
+        }
     }
 }

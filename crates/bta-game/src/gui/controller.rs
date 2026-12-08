@@ -2,20 +2,35 @@ use super::{Action, GuiContext, GuiState, Ui, WHITE};
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PadSnapshot {
+    pub(crate) instance: i32,
     pub(crate) guid: String,
     pub(crate) name: String,
     pub(crate) axes: [f32; 6],
     pub(crate) buttons: [bool; 15],
 }
 
-fn next_controller<'a>(controllers: &'a [PadSnapshot], selected: &str) -> Option<&'a PadSnapshot> {
-    match controllers.iter().position(|pad| pad.guid == selected) {
+fn next_controller(controllers: &[PadSnapshot], selected: Option<i32>) -> Option<&PadSnapshot> {
+    match controllers
+        .iter()
+        .position(|pad| Some(pad.instance) == selected)
+    {
         Some(i) => controllers.get(i + 1),
         None => controllers.first(),
     }
 }
 
 impl GuiState {
+    pub(crate) fn selected_controller<'a>(
+        &self,
+        controllers: &'a [PadSnapshot],
+        saved_guid: &str,
+    ) -> Option<&'a PadSnapshot> {
+        if let Some(instance) = self.selected_controller_instance {
+            return controllers.iter().find(|pad| pad.instance == instance);
+        }
+        controllers.iter().find(|pad| pad.guid == saved_guid)
+    }
+
     pub(super) fn controller_setup(
         &mut self,
         ui: &mut Ui<'_>,
@@ -28,11 +43,7 @@ impl GuiState {
             ui.dirt_background();
         }
         let x = (ui.lw / 2.0).floor();
-        let selected = &ctx.config.selected_controller;
-        let pad = ctx
-            .controllers
-            .iter()
-            .find(|device| &device.guid == selected);
+        let pad = self.selected_controller(ctx.controllers, &ctx.config.selected_controller);
         let label = pad.map_or_else(
             || {
                 ctx.assets
@@ -43,8 +54,9 @@ impl GuiState {
             |dev| dev.name.trim_start_matches("SDL GameController "),
         );
         if ui.button([x - 100.0, 16.0, 200.0, 20.0], label, true) {
-            ctx.config.selected_controller = next_controller(ctx.controllers, selected)
-                .map_or_else(String::new, |dev| dev.guid.clone());
+            let next = next_controller(ctx.controllers, pad.map(|pad| pad.instance));
+            self.selected_controller_instance = next.map(|pad| pad.instance);
+            ctx.config.selected_controller = next.map_or_else(String::new, |dev| dev.guid.clone());
             out.push(Action::ConfigChanged { rebuild: false });
         }
         if let Some(pad) = pad {
@@ -91,13 +103,31 @@ mod tests {
 
     #[test]
     fn controller_setup_cycles_and_clears_selection() {
-        let devices = ["left", "right"].map(|guid| PadSnapshot {
-            guid: guid.into(),
+        let devices = [4, 9].map(|instance| PadSnapshot {
+            instance,
+            guid: "same-model".into(),
             ..Default::default()
         });
-        assert_eq!(next_controller(&devices, "").unwrap().guid, "left");
-        assert_eq!(next_controller(&devices, "left").unwrap().guid, "right");
-        assert!(next_controller(&devices, "right").is_none());
-        assert!(next_controller(&[], "removed").is_none());
+        assert_eq!(next_controller(&devices, None).unwrap().instance, 4);
+        assert_eq!(next_controller(&devices, Some(4)).unwrap().instance, 9);
+        assert!(next_controller(&devices, Some(9)).is_none());
+        let mut gui = GuiState::default();
+        assert_eq!(
+            gui.selected_controller(&devices, "same-model")
+                .unwrap()
+                .instance,
+            4
+        );
+        gui.selected_controller_instance = Some(9);
+        assert_eq!(
+            gui.selected_controller(&devices, "same-model")
+                .unwrap()
+                .instance,
+            9
+        );
+        assert!(
+            gui.selected_controller(&devices[..1], "same-model")
+                .is_none()
+        );
     }
 }

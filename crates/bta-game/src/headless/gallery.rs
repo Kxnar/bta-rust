@@ -473,6 +473,7 @@ pub(crate) fn render(
         let mut ctx = GuiContext {
             config: &mut cfg,
             sim: s.with_sim.then_some(&sim),
+            third_person: fx.camera.is_third_person(),
             assets: &assets,
             subtitles: &[],
             controllers: &[],

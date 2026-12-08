@@ -67,7 +67,7 @@ public final class BtaVisualOracle {
         Long create_seed;      // optional: create a fresh world with this seed
         String world_type;     // optional: "overworld" | "flat" | "extended" | "retro" | "winter" | "hell" | "woods" | "floating" | "paradise" | "inland" | "amplified" | "islands" | "beta_173" | "empty"
         Integer dimension;     // optional: 0 (overworld), 1 (nether)
-        String weather;        // optional: "clear" | "rain" | "snow" | "storm" | "fog"
+        String weather;        // optional: "clear" | "rain" | "snow" | "storm" | "blood-rain" | "fog"
         String screen;
         double[] camera;       // [eyeX, eyeY, eyeZ, yaw, pitch]
         Long time;             // optional world time override
@@ -421,6 +421,7 @@ public final class BtaVisualOracle {
                             case "rain" -> Weathers.OVERWORLD_RAIN;
                             case "snow" -> Weathers.OVERWORLD_SNOW;
                             case "storm" -> Weathers.OVERWORLD_STORM;
+                            case "blood-rain" -> Weathers.OVERWORLD_RAIN_BLOOD;
                             case "fog" -> Weathers.OVERWORLD_FOG;
                             default -> Weathers.OVERWORLD_CLEAR;
                         };

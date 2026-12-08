@@ -13,6 +13,37 @@ fn lava(id: u16) -> bool {
     matches!(id, FLUID_LAVA_STILL | FLUID_LAVA_FLOWING)
 }
 impl Sim {
+    pub(super) fn infinite_fire_fuel(&self, fuel: u16, fire: u16) -> bool {
+        let (tag, default) = match fire {
+            FIRE_COLD => ("INFINITE_BURN_COLD", fuel == 810),
+            FIRE_SULFURIC => (
+                "INFINITE_BURN_SULFURIC",
+                matches!(fuel, 820 | 1085..=1092 | 1098),
+            ),
+            _ => ("INFINITE_BURN", matches!(fuel, 800 | 802 | 803 | 806)),
+        };
+        self.registry
+            .block_props(fuel)
+            .map_or(default, |props| props.tags.iter().any(|t| t == tag))
+    }
+
+    fn has_normal_fire_floor(&self, fire_pos: BlockPos) -> bool {
+        let below = fire_pos.offset(Direction::Down);
+        let floor = self.world.block(below);
+        self.world.blocks.is_opaque(floor)
+            || (block_props::is_slab(floor) && self.world.meta(below) & 3 == 1)
+    }
+
+    fn has_flammable_neighbor(&self, pos: BlockPos) -> bool {
+        Direction::ALL
+            .into_iter()
+            .any(|d| self.flammability(self.world.block(pos.offset(d))) > 0)
+    }
+
+    pub(super) fn can_fire_stay(&self, pos: BlockPos) -> bool {
+        self.has_normal_fire_floor(pos) || self.has_flammable_neighbor(pos)
+    }
+
     pub(super) fn cane_can_stay(&self, p: BlockPos) -> bool {
         let soil = p.offset(Direction::Down);
         let id = self.world.block(soil);
@@ -37,45 +68,98 @@ impl Sim {
         }
     }
 
-    pub(super) fn neighborhood_fluids(&mut self, p: BlockPos) {
+    pub(super) fn cactus_can_stay(&self, p: BlockPos) -> bool {
+        let floor = self.world.block(p.offset(Direction::Down));
+        self.registry.block_props(floor).map_or_else(
+            || matches!(floor, 202 | 221 | 222 | 225 | 226 | SAND | CACTUS),
+            |props| props.tags.iter().any(|tag| tag == "GROWS_CACTI"),
+        ) && Direction::HORIZONTAL.into_iter().all(|side| {
+            !self
+                .world
+                .blocks
+                .material_is_solid(self.world.block(p.offset(side)))
+        })
+    }
+
+    pub(super) fn check_plant_support(&mut self, p: BlockPos) {
+        let id = self.world.block(p);
+        let can_stay = match id {
+            CACTUS => self.cactus_can_stay(p),
+            ALGAE => {
+                let below = p.offset(Direction::Down);
+                let soil = self.world.block(below);
+                let water = self.registry.block_props(soil).map_or_else(
+                    || water(soil),
+                    |props| props.tags.iter().any(|tag| tag == "IS_WATER"),
+                );
+                water && self.world.meta(below) == 0
+            }
+            TALLGRASS | TALLGRASS_FERN | 330..=335 | 690..=691 => {
+                let floor = self.world.block(p.offset(Direction::Down));
+                let suitable = if matches!(id, 690..=691) {
+                    floor == 700
+                } else {
+                    self.registry.block_props(floor).map_or_else(
+                        || {
+                            matches!(floor, 11 | 16..=18 | 122 | 200..=202 | 220..=222
+                            | 225..=226 | 240..=243 | 285)
+                        },
+                        |props| props.tags.iter().any(|tag| tag == "GROWS_FLOWERS"),
+                    )
+                };
+                let sees_sky = self
+                    .world
+                    .height(p.x, p.z)
+                    .is_some_and(|height| p.y >= height);
+                suitable && (sees_sky || self.light(p) >= 8)
+            }
+            _ => true,
+        };
+        if !can_stay {
+            if id != ALGAE {
+                self.drop_world_block_items(p);
+            }
+            self.world.set_block(p, AIR, 0);
+        }
+    }
+
+    pub(super) fn check_farmland_cover(&mut self, p: BlockPos) {
+        let cover = self.world.block(p.offset(Direction::Up));
+        if !self.world.blocks.material_is_solid(cover) {
+            return;
+        }
+        let soil = match self.world.block(p) {
+            210 if !matches!(cover, 90 | 91 | 711) => DIRT,
+            // Pumpkins use the solid vegetable material, which does not spoil farmland.
+            700 if !matches!(cover, 790..=793) => {
+                if self.world.meta(p) & 15 == 0 {
+                    DIRT
+                } else {
+                    MUD
+                }
+            }
+            _ => return,
+        };
+        self.world.set_block(p, soil, 0);
+    }
+
+    pub(super) fn harvested_wheat(&mut self, p: BlockPos) {
+        let soil = p.offset(Direction::Down);
+        let meta = self.world.meta(soil);
+        if meta & 16 != 0 && self.drop_rng.next_int_bounded(3) == 2 {
+            self.world
+                .set_metadata_without_neighbor_updates(soil, meta & !16);
+        }
+    }
+
+    pub(super) fn check_sponge(&mut self, p: BlockPos) {
         let id = self.world.block(p);
         let nether = self.world.generator.world_type.is_nether();
-        let dose = self.world.meta(p) & 15;
         let near = |test: fn(u16) -> bool| {
             Direction::ALL
                 .into_iter()
                 .any(|d| test(self.world.block(p.offset(d))))
         };
-        let solid = if lava(id)
-            && Direction::ALL
-                .into_iter()
-                .filter(|d| *d != Direction::Down)
-                .any(|d| water(self.world.block(p.offset(d))))
-        {
-            Some(if nether {
-                if dose == 0 { 801 } else { 800 }
-            } else {
-                match dose {
-                    0 => OBSIDIAN,
-                    1..=2 => 14,
-                    3..=4 => COBBLE_STONE,
-                    _ => 12,
-                }
-            })
-        } else if water(id) && lava(self.world.block(p.offset(Direction::Up))) {
-            Some(if nether {
-                if dose == 0 { OBSIDIAN } else { 1033 }
-            } else {
-                13
-            })
-        } else {
-            None
-        };
-        if let Some(solid) = solid {
-            self.world.set_block(p, solid, 0);
-            self.sounds.push((p, "random.fizz"));
-            return;
-        }
         if id == 230 && near(water) {
             self.world.set_block(p, SPONGE_WET, 0);
             for x in -2..=2 {
@@ -115,10 +199,11 @@ impl Sim {
         self.cave_sound_counter = self.cave_sound_counter.saturating_sub(1);
         self.cave_sound = None;
         let active = column(self.player.position);
+        let random_ticks = self.rule_integer("randomTickSpeed", 4);
         let mut chunks: Vec<_> = self
             .world
             .loaded_chunks()
-            .filter(|c| c.x.abs_diff(active.x) <= 8 && c.z.abs_diff(active.z) <= 8)
+            .filter(|c| c.x.abs_diff(active.x) <= 9 && c.z.abs_diff(active.z) <= 9)
             .collect();
         chunks.sort_unstable();
         for c in chunks {
@@ -146,7 +231,7 @@ impl Sim {
                 }
             }
             for section in 0..16 {
-                for _ in 0..3 {
+                for _ in 0..random_ticks {
                     self.random_lcg = self.random_lcg.wrapping_mul(3).wrapping_add(1013904223);
                     let v = self.random_lcg >> 2;
                     // The Java expression masks with (15 + section * 16).
@@ -207,24 +292,39 @@ impl Sim {
             {
                 self.world.set_block(p, FLUID_WATER_FLOWING, 0);
             }
+            BLOCK_SNOW if self.world.packed_light(p) & 15 > 11 => {
+                self.drop_mined_item(p, ItemStack::new(AMMO_SNOWBALL, 4));
+                self.world.set_block(p, AIR, 0);
+            }
+            721 if self.seasons.season() != crate::seasons::Season::Fall => {
+                self.thin_leaf_layer(p);
+            }
             690 | 691 if self.light(up) >= 9 => self.crop(p, id),
             700 => self.hydrate(p),
-            FIRE => self.fire_tick(p),
-            310..=319 if self.light(up) >= 9 => {
-                if self
-                    .drop_rng
-                    .next_int_bounded((30. / self.seasonal_growth()) as i32)
-                    == 0
+            FIRE | FIRE_COLD | FIRE_SULFURIC => self.fire_tick(p),
+            FLUID_LAVA_STILL => self.still_lava_tick(p),
+            825 => self.grow_rubyglass(p),
+            240..=243 => self.spread_moss(p),
+            310..=319 => {
+                if id != 319 && self.world.block(p.offset(Direction::Down)) == SAND {
+                    self.world.set_block(p, DEADBUSH, 0);
+                }
+                if self.light(up) >= 9
+                    && self
+                        .drop_rng
+                        .next_int_bounded((30. / self.seasonal_growth()) as i32)
+                        == 0
                 {
-                    let m = self.world.meta(p);
-                    if m & 8 == 0 {
-                        self.world.set_block(p, id, m | 8);
+                    let meta = self.world.meta(p);
+                    if meta & 8 == 0 {
+                        self.world
+                            .set_metadata_without_neighbor_updates(p, meta | 8);
                     } else {
                         worldgen::decorator::grow_sapling(&mut self.world, p, &mut self.drop_rng);
                     }
                 }
             }
-            290..=300 if self.world.meta(p) & 9 == 8 => self.decay(p, id),
+            290..=300 => self.tick_leaves(p, id),
             MUSHROOM_RED | MUSHROOM_BROWN if self.drop_rng.next_int_bounded(25) == 0 => {
                 let mut q = offset(
                     p,
@@ -233,10 +333,13 @@ impl Sim {
                     self.drop_rng.next_int_bounded(3) - 1,
                 );
                 let suitable = |w: &World, q| {
-                    w.block(q) == AIR && w.blocks.is_solid(w.block(q.offset(Direction::Down))) && {
-                        let l = w.packed_light(q);
-                        (l >> 4).max(l & 15) < 13
-                    }
+                    w.contains(q)
+                        && w.block(q) == AIR
+                        && w.blocks.is_opaque(w.block(q.offset(Direction::Down)))
+                        && {
+                            let l = w.packed_light(q);
+                            (l >> 4).max(l & 15) < 13
+                        }
                 };
                 if suitable(&self.world, q) {
                     q.x = p.x + self.drop_rng.next_int_bounded(3) - 1;
@@ -323,6 +426,74 @@ impl Sim {
             self.world.set_block(p, 700, meta - 1);
         }
     }
+    pub(super) fn tick_leaves(&mut self, p: BlockPos, id: u16) {
+        use crate::seasons::Season;
+        if self.world.meta(p) & 9 == 8 {
+            self.decay(p, id);
+        }
+        if self.world.block(p) != id {
+            return;
+        }
+        let meta = self.world.meta(p);
+        let growth = meta >> 4;
+        let season = self.seasons.season();
+        let next = match id {
+            LEAVES_CHERRY_FLOWERING if season == Season::Spring => {
+                (self.drop_rng.next_int_bounded(20) == 0 && growth == 0).then_some(1)
+            }
+            LEAVES_CHERRY_FLOWERING if growth > 0 => Some(0),
+            LEAVES_CACAO if self.drop_rng.next_int_bounded(50) == 0 => {
+                // The Java 8.0.1 summer path checks for null block types.
+                // The normal world reports AIR for empty cells.
+                (season != Season::Summer && growth > 0).then_some(0)
+            }
+            _ => None,
+        };
+        if let Some(growth) = next {
+            self.world.set_block(p, id, meta & 15 | growth << 4);
+            self.circuit_ticks.entry((p, id)).or_insert(self.ticks + 10);
+        }
+    }
+
+    pub(super) fn harvest_foliage(&mut self, pos: BlockPos) -> bool {
+        let id = self.world.block(pos);
+        let meta = self.world.meta(pos);
+        if !matches!(id, LEAVES_CHERRY_FLOWERING | LEAVES_CACAO) || meta >> 4 == 0 {
+            return false;
+        }
+        self.sounds.push((pos, "item.pickup"));
+        if let Some(drop) =
+            inventory::harvest_drop(&self.registry, id, meta, None, &mut self.drop_rng)
+        {
+            self.drop_mined_item(pos, drop);
+        }
+        self.world.set_block(pos, id, meta & 15);
+        self.circuit_ticks
+            .entry((pos, id))
+            .or_insert(self.ticks + 10);
+        true
+    }
+
+    pub(super) fn stack_flower(&mut self, pos: BlockPos, events: &mut Vec<SimEvent>) -> bool {
+        let id = self.world.block(pos);
+        let meta = self.world.meta(pos);
+        if !matches!(id, 330..=335)
+            || meta & 0x60 == 0x60
+            || !self
+                .inventory
+                .held()
+                .is_some_and(|item| item.id == id && item.count > 0)
+        {
+            return false;
+        }
+        self.world.set_block(pos, id, (meta + 0x20) | 0x80);
+        if !self.player.creative {
+            self.inventory.take_one();
+        }
+        events.push(SimEvent::BlockPlacementSound { pos, id });
+        true
+    }
+
     fn decay(&mut self, p: BlockPos, id: u16) {
         let mut frontier = vec![p];
         let mut visited = BTreeSet::from([p]);
@@ -335,7 +506,7 @@ impl Sim {
                         continue;
                     }
                     match self.world.block(n) {
-                        280..=289 => {
+                        280..=287 | LOG_SCORCHED => {
                             self.world.set_block(p, id, self.world.meta(p) & !8);
                             return;
                         }
@@ -353,13 +524,29 @@ impl Sim {
             self.drop_stack(s, effects::center(p), DVec3::ZERO);
         }
     }
-    pub(super) fn farm_use(&mut self, p: BlockPos, face: Direction) -> bool {
+    pub(super) fn farm_use(
+        &mut self,
+        p: BlockPos,
+        face: Direction,
+        events: &mut Vec<SimEvent>,
+    ) -> bool {
         let Some(s) = self.inventory.held() else {
             return false;
         };
         let id = self.world.block(p);
         let up = p.offset(Direction::Up);
         let planted = match s.id {
+            TOOL_SHOVEL_WOOD | TOOL_SHOVEL_STONE | TOOL_SHOVEL_IRON | TOOL_SHOVEL_DIAMOND
+            | TOOL_SHOVEL_GOLD | TOOL_SHOVEL_STEEL
+                if face != Direction::Down
+                    && self.world.block(up) == AIR
+                    && matches!(id, GRASS | 201 | DIRT | 700) =>
+            {
+                self.world.set_block(p, 210, 0);
+                self.damage_held(1);
+                events.push(SimEvent::BlockPlacementSound { pos: p, id });
+                return true;
+            }
             16418..=16422 | 16497
                 if face != Direction::Down
                     && self.world.block(up) == AIR
@@ -391,11 +578,38 @@ impl Sim {
                 }
                 return true;
             }
-            16423 | 16530 if id == 700 && face == Direction::Up && self.world.block(up) == AIR => {
-                self.world
-                    .set_block(up, if s.id == 16423 { 690 } else { 691 }, 0)
+            SEEDS_WHEAT | 16530 => {
+                let target = if self.world.blocks.is_replaceable(id) {
+                    p
+                } else {
+                    p.offset(face)
+                };
+                self.world.block(target.offset(Direction::Down)) == 700
+                    && self.world.blocks.is_replaceable(self.world.block(target))
+                    && self
+                        .world
+                        .set_block(target, if s.id == SEEDS_WHEAT { 690 } else { 691 }, 0)
             }
             DYE if s.meta == 15 => match id {
+                LEAVES_CHERRY_FLOWERING | LEAVES_CACAO => {
+                    use crate::seasons::Season;
+                    let (ripe, season) = if id == LEAVES_CHERRY_FLOWERING {
+                        (1, Season::Spring)
+                    } else {
+                        (4, Season::Summer)
+                    };
+                    let meta = self.world.meta(p);
+                    if meta >> 4 >= ripe {
+                        return false;
+                    }
+                    if self.seasons.season() == season {
+                        self.world.set_block(p, id, meta & 15 | ripe << 4);
+                        if !self.player.creative {
+                            self.inventory.take_one();
+                        }
+                    }
+                    return true;
+                }
                 690 if self.world.meta(p) < 7 => self.world.set_block(p, id, 7),
                 691 if self.world.meta(p) < 5 => self.world.set_block(p, PUMPKIN, 0),
                 700 if self.world.meta(p) & 16 == 0 => {
@@ -406,10 +620,12 @@ impl Sim {
                     while self.world.block(q) == id {
                         q = q.offset(Direction::Up);
                     }
-                    self.world.block(q) == AIR && self.world.set_block(q, id, 0)
+                    let grew = self.world.block(q) == AIR && self.world.set_block(q, id, 0);
+                    id == SUGARCANE || grew
                 }
                 310..=319 => {
-                    worldgen::decorator::grow_sapling(&mut self.world, p, &mut self.drop_rng)
+                    worldgen::decorator::grow_sapling(&mut self.world, p, &mut self.drop_rng);
+                    true
                 }
                 _ => false,
             },
@@ -444,16 +660,28 @@ impl Sim {
         }
         true
     }
-    pub(super) fn use_bucket(&mut self) -> bool {
+    pub(super) fn use_bucket(&mut self, events: &mut Vec<SimEvent>) -> bool {
         use crate::bucket::BucketContent::*;
         let Some(mut s) = self.inventory.held().filter(|s| s.bucket_capacity() > 0) else {
             return false;
         };
         let contents = s.bucket_contents();
-        if let Some((Milk, n)) = contents {
-            if !self.player.creative {
-                s.bucket_fill(Milk, n - 1);
-                self.inventory.slots[self.inventory.active_slot_index()] = Some(s);
+        if let Some((kind @ (Milk | IceCream), n)) = contents {
+            if kind == Milk || self.player.health < 20 {
+                self.player
+                    .eat_bucket_food(s.id, kind == Milk, self.rule("doInstantHealing"));
+                let single = s.count == 1;
+                let mut remainder = ItemStack { count: 1, ..s };
+                remainder.bucket_fill(kind, n - 1);
+                if single {
+                    self.inventory.slots[self.inventory.active_slot_index()] = Some(remainder);
+                } else {
+                    self.inventory.take_one();
+                    if self.inventory.insert(remainder, &self.registry) > 0 {
+                        self.drop_stack(remainder, self.player.position, DVec3::ZERO);
+                    }
+                }
+                self.bite_sound(if kind == Milk { 0 } else { 4 });
             }
             return true;
         }
@@ -467,6 +695,7 @@ impl Sim {
             let state = match self.world.block(h.pos) {
                 FLUID_WATER_FLOWING | FLUID_WATER_STILL => Some(Water),
                 FLUID_LAVA_FLOWING | FLUID_LAVA_STILL => Some(Lava),
+                FLUID_ACID_FLOWING | FLUID_ACID_STILL => Some(Acid),
                 _ => None,
             };
             if let Some(state) = state
@@ -474,11 +703,28 @@ impl Sim {
                 && self.fill_bucket(state)
             {
                 self.world.set_block(h.pos, AIR, 0);
-                self.sounds.push((h.pos, "item.pickup"));
+                if state == Acid && contents.is_none() {
+                    self.award("collect_acid");
+                }
+                let center = |coordinate: i32| f64::from(coordinate as f32 + 0.5);
+                events.push(SimEvent::WorldSound {
+                    key: "item.pickup",
+                    at: DVec3::new(center(h.pos.x), center(h.pos.y), center(h.pos.z)),
+                    volume: 2.2,
+                    pitch: 0.5,
+                });
+                self.player.swing_arm();
+                return true;
+            }
+            // A partially filled bucket only takes another charge from a source.
+            if let (Some(target), Some((held, amount))) = (state, contents)
+                && target == held
+                && amount < s.bucket_capacity()
+            {
                 return true;
             }
         }
-        if let Some((state @ (Water | Lava), n)) = contents
+        if let Some((state @ (Water | Lava | Acid), n)) = contents
             && let Some(h) = self.target()
         {
             let p = if self.world.blocks.is_replaceable(self.world.block(h.pos)) {
@@ -486,29 +732,23 @@ impl Sim {
             } else {
                 h.pos.offset(h.face)
             };
-            if self.world.blocks.is_replaceable(self.world.block(p))
-                && self.world.set_block(
-                    p,
-                    if state == Water {
-                        FLUID_WATER_FLOWING
-                    } else {
-                        FLUID_LAVA_FLOWING
-                    },
-                    0,
-                )
-            {
+            let (fluid, sound) = match state {
+                Water => (FLUID_WATER_FLOWING, "liquid.splash"),
+                Lava => (FLUID_LAVA_FLOWING, "liquid.lavapop"),
+                Acid => (FLUID_ACID_FLOWING, "tile.acidbubble"),
+                _ => unreachable!(),
+            };
+            let previous = self.world.block(p);
+            let previous_meta = self.world.meta(p);
+            if self.world.blocks.is_replaceable(previous) && self.world.set_block(p, fluid, 0) {
+                self.note_fluid_placement(state, p);
+                self.drop_replaced_block_items(p, previous, previous_meta);
                 if !self.player.creative {
                     s.bucket_fill(state, n - 1);
                     self.inventory.slots[self.inventory.active_slot_index()] = Some(s);
                 }
-                self.sounds.push((
-                    p,
-                    if state == Water {
-                        "liquid.splash"
-                    } else {
-                        "liquid.lavapop"
-                    },
-                ));
+                self.sounds.push((p, sound));
+                self.player.swing_arm();
                 return true;
             }
         }
@@ -516,104 +756,254 @@ impl Sim {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FireSpread {
+    None,
+    Foliage,
+    All,
+}
+
+fn fire_foliage(id: u16) -> bool {
+    // These are the registered log, leaf and moss logic classes.
+    matches!(id, 240..=243 | 280..=287 | 290..=300 | 1072)
+}
+
 impl Sim {
+    fn fire_rules(&self) -> (FireSpread, bool) {
+        use bta_core::nbt::NbtTag;
+        let saved_rule = |name| {
+            self.game_rules
+                .get(name)
+                .or_else(|| self.world.storage.as_ref()?.level.game_rules.get(name))
+        };
+        let spread = saved_rule("fireSpread");
+        if spread.is_none()
+            && let Some(legacy) = saved_rule("doFireSpread")
+        {
+            let enabled = *legacy == NbtTag::Byte(1);
+            return (
+                if enabled {
+                    FireSpread::All
+                } else {
+                    FireSpread::None
+                },
+                enabled,
+            );
+        }
+        let spread = match spread {
+            Some(NbtTag::String(value)) if value.eq_ignore_ascii_case("none") => FireSpread::None,
+            Some(NbtTag::String(value)) if value.eq_ignore_ascii_case("foliage") => {
+                FireSpread::Foliage
+            }
+            _ => FireSpread::All,
+        };
+        (spread, self.rule_or("doFireBurn", true))
+    }
+
+    fn flammability(&self, id: u16) -> u16 {
+        self.registry.block_props(id).map_or(0, |b| b.flammability)
+    }
+
+    fn still_lava_tick(&mut self, mut p: BlockPos) {
+        if self.fire_rules().0 == FireSpread::None {
+            return;
+        }
+        for _ in 0..self.drop_rng.next_int_bounded(3) {
+            p.x += self.drop_rng.next_int_bounded(3) - 1;
+            p.y += 1;
+            p.z += self.drop_rng.next_int_bounded(3) - 1;
+            if !self.world.contains(offset(p, -2, 0, -2))
+                || !self.world.contains(offset(p, -2, 0, 2))
+                || !self.world.contains(offset(p, 2, 0, -2))
+                || !self.world.contains(offset(p, 2, 0, 2))
+            {
+                continue;
+            }
+            let id = self.world.block(p);
+            if id == AIR {
+                if Direction::ALL
+                    .into_iter()
+                    .any(|dir| self.flammability(self.world.block(p.offset(dir))) > 0)
+                {
+                    self.world.set_block(p, FIRE, 0);
+                    return;
+                }
+            } else if self.world.blocks.material_blocks_motion(id) {
+                return;
+            }
+        }
+    }
+
     pub(super) fn fire_tick(&mut self, p: BlockPos) {
         let below = p.offset(Direction::Down);
         let floor = self.world.block(below);
-        let infinite = self
-            .registry
-            .block_props(floor)
-            .map_or(matches!(floor, 800 | 802 | 803 | 806), |b| {
-                b.tags.iter().any(|t| t == "INFINITE_BURN")
-            });
-        let burns = |w: &World, reg: &RegistryBundle, q| {
-            reg.block_props(w.block(q)).map_or(0, |b| b.flammability)
-        };
-        let neighbor = Direction::ALL
-            .into_iter()
-            .any(|d| burns(&self.world, &self.registry, p.offset(d)) > 0);
+        let fire = self.world.block(p);
+        let spread_fire = if fire == FIRE_SULFURIC { fire } else { FIRE };
+        let infinite = self.infinite_fire_fuel(floor, fire);
+        let normal_floor = self.has_normal_fire_floor(p);
+        let (spread, do_burn) = self.fire_rules();
+        let neighbor = self.has_flammable_neighbor(p);
         let rain = |s: &Sim, q| {
             s.precipitation_at(q).is_some()
                 && s.world.height(q.x, q.z).is_some_and(|h| q.y >= h - 1)
         };
-        if (!neighbor && !self.world.blocks.is_opaque(floor))
-            || (!infinite
-                && std::iter::once(p)
-                    .chain(Direction::HORIZONTAL.map(|d| p.offset(d)))
-                    .any(|q| rain(self, q)))
+        if !neighbor && !normal_floor {
+            self.world.set_block(p, AIR, 0);
+        }
+        if !infinite
+            && std::iter::once(p)
+                .chain(Direction::HORIZONTAL.map(|d| p.offset(d)))
+                .any(|q| rain(self, q))
         {
             self.world.set_block(p, AIR, 0);
             return;
         }
-        let age = self.world.meta(p) & 15;
+        let age = self.world.meta(p);
         if age < 15 {
             let new = age + (self.drop_rng.next_int_bounded(3) / 2) as u8;
-            self.world.set_block(p, FIRE, new);
+            let current = self.world.block(p);
+            self.world.set_block(p, current, new);
         }
-        if !infinite && !neighbor {
-            if age > 3 {
+        if !infinite && !(do_burn && neighbor) {
+            if !normal_floor || age > 3 {
                 self.world.set_block(p, AIR, 0);
             }
             return;
         }
         if !infinite
             && age == 15
-            && burns(&self.world, &self.registry, below) == 0
+            && self.flammability(floor) == 0
             && self.drop_rng.next_int_bounded(4) == 0
         {
             self.world.set_block(p, AIR, 0);
             return;
         }
-        for d in [
-            Direction::East,
-            Direction::West,
-            Direction::Down,
-            Direction::Up,
-            Direction::North,
-            Direction::South,
-        ] {
-            let q = p.offset(d);
-            let id = self.world.block(q);
-            let chance = if d.is_horizontal() { 300 } else { 250 };
-            let catch = self.registry.block_props(id).map_or(0, |b| b.burn_chance);
-            if self.drop_rng.next_int_bounded(chance) >= i32::from(catch) {
-                continue;
+        if do_burn {
+            for d in [
+                Direction::East,
+                Direction::West,
+                Direction::Down,
+                Direction::Up,
+                Direction::North,
+                Direction::South,
+            ] {
+                let q = p.offset(d);
+                let id = self.world.block(q);
+                let chance = if d.is_horizontal() { 300 } else { 250 };
+                let catch = self.registry.block_props(id).map_or(0, |b| b.burn_chance);
+                if self.drop_rng.next_int_bounded(chance) >= i32::from(catch)
+                    || (spread == FireSpread::Foliage && !fire_foliage(id))
+                {
+                    continue;
+                }
+                let result = fire_burn_result(id);
+                if matches!(id, 280..=287 | 1072) {
+                    self.world.set_block(q, result, self.world.meta(q));
+                } else if spread != FireSpread::None
+                    && self.drop_rng.next_int_bounded(i32::from(age) + 10) < 5
+                    && !rain(self, q)
+                {
+                    if result != AIR {
+                        continue;
+                    }
+                    let new = (age + (self.drop_rng.next_int_bounded(5) / 4) as u8).min(15);
+                    self.world.set_block(q, spread_fire, new);
+                } else {
+                    self.world.set_block(
+                        q,
+                        result,
+                        if result == AIR { 0 } else { self.world.meta(q) },
+                    );
+                }
+                self.fire_ash(q);
+                if id == 580 {
+                    self.ignite_tnt(q, false);
+                }
             }
-            if id == 580 {
-                self.ignite_tnt(q, false);
-            } else if (280..=287).contains(&id) {
-                self.world.set_block(q, 1072, self.world.meta(q));
-            } else if self.drop_rng.next_int_bounded(i32::from(age) + 10) < 5 && !rain(self, q) {
-                let new = (age + (self.drop_rng.next_int_bounded(5) / 4) as u8).min(15);
-                self.world.set_block(q, FIRE, new);
-            } else {
-                self.world.set_block(q, AIR, 0);
-            }
+        }
+        if spread == FireSpread::None {
+            return;
         }
         for x in -1..=1 {
             for z in -1..=1 {
                 for y in -1..=4 {
                     let q = offset(p, x, y, z);
-                    if self.world.block(q) != AIR || rain(self, q) {
+                    if q == p || self.world.block(q) != AIR {
                         continue;
                     }
                     let chance = Direction::ALL
                         .into_iter()
-                        .map(|d| burns(&self.world, &self.registry, q.offset(d)))
+                        .map(|d| self.world.block(q.offset(d)))
+                        .filter(|&id| spread != FireSpread::Foliage || fire_foliage(id))
+                        .map(|id| self.flammability(id))
                         .max()
                         .unwrap_or(0);
                     let threshold = (i32::from(chance) + 40) / (i32::from(age) + 30);
                     if chance > 0
                         && threshold > 0
                         && self.drop_rng.next_int_bounded(100 * (1 + (y - 1).max(0))) <= threshold
+                        && !std::iter::once(q)
+                            .chain(Direction::HORIZONTAL.map(|d| q.offset(d)))
+                            .any(|p| rain(self, p))
                     {
                         self.world.set_block(
                             q,
-                            FIRE,
+                            spread_fire,
                             (age + (self.drop_rng.next_int_bounded(5) / 4) as u8).min(15),
                         );
                     }
                 }
+            }
+        }
+    }
+
+    fn fire_ash(&mut self, burnt: BlockPos) {
+        const ASH_LAYER: u16 = 723;
+        const ASH_BLOCK: u16 = 741;
+        for _ in 0..6 {
+            let position = DVec3::new(
+                f64::from(burnt.x as f32 + self.drop_rng.next_float()),
+                f64::from(burnt.y as f32 + self.drop_rng.next_float()),
+                f64::from(burnt.z as f32 + self.drop_rng.next_float()),
+            );
+            self.particle(ParticleKind::AshMote, position);
+        }
+        if self.drop_rng.next_float() >= 0.5 {
+            return;
+        }
+        let ash_ground = |sim: &Sim, pos| {
+            let id = sim.world.block(pos);
+            sim.world.blocks.is_opaque(id)
+                || matches!(id, 190..=192 | 600..=601 | 640..=641 | 730 | 823 | 830..=831)
+        };
+        for depth in 0..16 {
+            let pos = offset(burnt, 0, -depth, 0);
+            if pos.y <= 0 {
+                break;
+            }
+            let id = self.world.block(pos);
+            if id == ASH_LAYER {
+                let height = self.world.meta(pos) & 7;
+                let (next, meta) = if height < 6 {
+                    (ASH_LAYER, height + 1)
+                } else {
+                    (ASH_BLOCK, 0)
+                };
+                self.world.set_block(pos, next, meta);
+                break;
+            }
+            if matches!(id, FIRE | FIRE_COLD | FIRE_SULFURIC) {
+                continue;
+            }
+            if ash_ground(self, pos.offset(Direction::Down))
+                && self.can_place_inside(pos)
+                && super::layers::has_layer_support(&self.world, pos, ASH_LAYER)
+            {
+                self.world.set_block(pos, ASH_LAYER, 0);
+                break;
+            }
+            if ash_ground(self, pos) || self.world.blocks.is_liquid(id) {
+                break;
             }
         }
     }
@@ -735,5 +1125,330 @@ impl Sim {
         self.seasons.time = tomorrow - tomorrow % 24000 + sunrise + 1000;
         self.bed_spawn = Some(head);
         self.wake_up();
+    }
+}
+
+fn fire_burn_result(id: u16) -> u16 {
+    match id {
+        280..=287 | 1072 => 1072,
+        240..=243 => id - 239,
+        11 => 10,
+        16..=18 => id - 4,
+        122 => 121,
+        _ => AIR,
+    }
+}
+
+#[cfg(test)]
+mod plant_tests {
+    use super::*;
+    use bta_core::rng::JavaRandom;
+
+    const PLANT: BlockPos = BlockPos { x: 8, y: 40, z: 8 };
+    const SOIL: BlockPos = BlockPos { x: 8, y: 39, z: 8 };
+
+    fn scene() -> Sim {
+        let mut sim = Sim::new(World::new(12345, WorldType::Empty)).unwrap();
+        sim.world.ensure_chunk(PLANT.chunk()).unwrap();
+        sim
+    }
+
+    #[test]
+    fn leaf_layer_ticks_thin_only_natural_layers_outside_fall() {
+        let mut sim = scene();
+        sim.world.set_block(SOIL, STONE, 0);
+        sim.world.set_block(PLANT, 721, 2);
+        sim.seasons = crate::seasons::SeasonState::fixed(0, crate::seasons::Season::Fall);
+        sim.drop_rng = JavaRandom::new(4096);
+        sim.random_block(PLANT);
+        assert_eq!(sim.world.meta(PLANT), 2);
+        sim.seasons = crate::seasons::SeasonState::fixed(0, crate::seasons::Season::Winter);
+        sim.random_block(PLANT);
+        assert_eq!(sim.world.meta(PLANT), 1);
+        sim.world.set_block(PLANT, 721, 130);
+        sim.drop_rng = JavaRandom::new(4096);
+        sim.random_block(PLANT);
+        assert_eq!(sim.world.meta(PLANT), 130);
+        sim.world.set_block(PLANT, 721, 0);
+        sim.random_block(PLANT);
+        assert_eq!(sim.world.block(PLANT), AIR);
+    }
+
+    #[test]
+    fn full_snow_melts_and_drops_four_snowballs_only_above_block_light_eleven() {
+        let mut sim = scene();
+        sim.world.set_block(PLANT, BLOCK_SNOW, 0);
+        sim.world.write_light(PLANT, 15, 11);
+        sim.random_block(PLANT);
+        assert_eq!(sim.world.block(PLANT), BLOCK_SNOW);
+        sim.world.write_light(PLANT, 0, 12);
+        sim.random_block(PLANT);
+        assert_eq!(sim.world.block(PLANT), AIR);
+        assert!(sim.entities.render_states().any(
+            |entity| matches!(entity.kind, EntityKind::Dropped(item) if item == ItemStack::new(AMMO_SNOWBALL, 4))
+        ));
+    }
+
+    #[test]
+    fn random_tick_speed_follows_the_pinned_sugarcane_samples() {
+        for (speed, age_sum, lcg) in [(0, 0, -1_683_642_235), (40, 8, -1_817_664_891)] {
+            let mut sim = Sim::new(World::new(112, WorldType::Empty)).unwrap();
+            sim.player.position = DVec3::new(8.5, 90.0, 8.5);
+            sim.world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+            for x in 2..=13 {
+                for z in 2..=13 {
+                    let p = BlockPos { x, y: 21, z };
+                    sim.world.set_block(
+                        p.offset(Direction::Down),
+                        if x % 2 == 0 { GRASS } else { FLUID_WATER_STILL },
+                        0,
+                    );
+                    if x % 2 == 0 {
+                        sim.world.set_block(p, SUGARCANE, 0);
+                    }
+                }
+            }
+            sim.random_lcg = -2_332_111;
+            sim.execute_command(&format!("/gamerule randomTickSpeed {speed}"));
+            for _ in 0..10 {
+                sim.grow_random_blocks();
+            }
+            let age: i32 = (2..=12)
+                .step_by(2)
+                .flat_map(|x| (2..=13).map(move |z| BlockPos { x, y: 21, z }))
+                .map(|p| i32::from(sim.world.meta(p)))
+                .sum();
+            assert_eq!(sim.random_lcg, lcg);
+            assert_eq!(age, age_sum);
+        }
+    }
+
+    #[test]
+    fn shovel_paths_check_face_and_air_and_wear_the_tool() {
+        let mut sim = scene();
+        let shovel = ItemStack::new(TOOL_SHOVEL_WOOD, 1);
+        sim.inventory.slots[0] = Some(shovel);
+        let mut events = Vec::new();
+        for block in [GRASS, 201, DIRT, 700] {
+            sim.world.set_block(SOIL, block, 0);
+            assert!(!sim.farm_use(SOIL, Direction::Down, &mut events));
+            sim.world.set_block(PLANT, STONE, 0);
+            assert!(!sim.farm_use(SOIL, Direction::East, &mut events));
+            sim.world.set_block(PLANT, AIR, 0);
+            assert!(sim.farm_use(SOIL, Direction::East, &mut events));
+            assert_eq!(sim.world.block(SOIL), 210);
+            assert_eq!(
+                events.pop(),
+                Some(SimEvent::BlockPlacementSound {
+                    pos: SOIL,
+                    id: block
+                })
+            );
+        }
+        assert_eq!(sim.inventory.held().unwrap().meta, 4);
+        assert!(events.is_empty());
+    }
+
+    #[test]
+    fn farmland_cover_uses_material_and_preserves_the_vegetable_exception() {
+        let mut sim = scene();
+        for (cover, data, expected) in [(STONE, 0, DIRT), (STONE, 1, MUD), (PUMPKIN, 1, 700)] {
+            sim.world.set_block(PLANT, AIR, 0);
+            sim.world.set_block(SOIL, 700, data);
+            sim.world.set_block(PLANT, cover, 0);
+            sim.scheduled_blocks();
+            assert_eq!(sim.world.block(SOIL), expected);
+        }
+    }
+
+    #[test]
+    fn wheat_fertilizer_is_cleared_only_on_the_third_roll() {
+        let mut sim = scene();
+        let mut observed = [false; 2];
+        for seed in 0..32 {
+            sim.world.set_block(SOIL, 700, 0xb9);
+            sim.world.take_changes();
+            sim.drop_rng = JavaRandom::new(seed);
+            let clear = sim.drop_rng.clone().next_int_bounded(3) == 2;
+            sim.harvested_wheat(PLANT);
+            assert_eq!(sim.world.meta(SOIL), if clear { 0xa9 } else { 0xb9 });
+            assert!(sim.world.take_changes().is_empty());
+            observed[usize::from(clear)] = true;
+        }
+        assert_eq!(observed, [true, true]);
+    }
+
+    #[test]
+    fn sand_saplings_turn_into_deadbush_except_palms() {
+        let mut sim = scene();
+        sim.world.set_block(SOIL, SAND, 0);
+        for sapling in 310..=319 {
+            sim.world.set_block(PLANT, sapling, 0);
+            sim.drop_rng = JavaRandom::new(0);
+            sim.random_block(PLANT);
+            assert_eq!(
+                sim.world.block(PLANT),
+                if sapling == 319 { sapling } else { DEADBUSH }
+            );
+            // The inherited tick still stages the metadata after the conversion.
+            assert_eq!(sim.world.meta(PLANT), 8);
+        }
+    }
+
+    #[test]
+    fn obstructed_cane_and_saplings_consume_bonemeal() {
+        let mut sim = scene();
+        let meal = ItemStack {
+            id: DYE,
+            count: 2,
+            meta: 15,
+        };
+        sim.world.set_block(SOIL, GRASS, 0);
+        sim.world.set_block(PLANT.offset(Direction::Up), STONE, 0);
+        for plant in [SUGARCANE, 310] {
+            sim.inventory.slots[0] = Some(meal);
+            sim.world.set_block(PLANT, plant, 0);
+            assert!(sim.farm_use(PLANT, Direction::West, &mut Vec::new()));
+            assert_eq!(sim.world.block(PLANT), plant);
+            assert_eq!(sim.inventory.held().unwrap().count, 1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod mushroom_tests {
+    use super::*;
+    use bta_core::rng::JavaRandom;
+
+    #[test]
+    fn mushrooms_spread_on_render_solid_floors() {
+        for (floor, spreads) in [
+            (STONE, true),
+            (GLASS, false),
+            (GLASS_STEEL, false),
+            (ICE, false),
+            (700, false),
+        ] {
+            let mut sim = Sim::new(World::new(126, WorldType::Empty)).unwrap();
+            let origin = BlockPos { x: 8, y: 40, z: 8 };
+            for dx in -1..=1 {
+                for dz in -1..=1 {
+                    sim.world.set_block(offset(origin, dx, -1, dz), floor, 0);
+                }
+            }
+            sim.world
+                .set_block(origin.offset(Direction::Down), STONE, 0);
+            sim.world.set_block(origin, MUSHROOM_BROWN, 0);
+            let mut grew = false;
+            for seed in 0..512 {
+                for dx in -1..=1 {
+                    for dz in -1..=1 {
+                        sim.world.write_light(offset(origin, dx, 0, dz), 0, 0);
+                        sim.world.write_light(offset(origin, dx, 1, dz), 0, 0);
+                    }
+                }
+                sim.drop_rng = JavaRandom::new(seed);
+                sim.random_block(origin);
+                grew = (-1..=1).any(|dx| {
+                    (-1..=1).any(|dz| {
+                        (dx != 0 || dz != 0)
+                            && sim.world.block(offset(origin, dx, 0, dz)) == MUSHROOM_BROWN
+                    })
+                });
+                if grew {
+                    break;
+                }
+            }
+            assert_eq!(grew, spreads, "substrate ID {floor}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod fire_tests {
+    use super::*;
+    use bta_core::{nbt::NbtTag, rng::JavaRandom};
+
+    const POSE: BlockPos = BlockPos { x: 8, y: 11, z: 8 };
+    const WOOD: u16 = 50;
+
+    fn fire_scene() -> Sim {
+        let mut registry = crate::inventory::fallback_registry();
+        for (id, flammability, burn_chance) in [(WOOD, 5, 20), (280, 5, 5), (290, 30, 60)] {
+            let props = registry.block_properties.entry(id).or_default();
+            props.flammability = flammability;
+            props.burn_chance = burn_chance;
+        }
+        let mut sim =
+            Sim::with_registry(World::new(845231, WorldType::Empty), Arc::new(registry)).unwrap();
+        for x in 6..=10 {
+            for z in 6..=10 {
+                sim.world.set_block(BlockPos { x, y: 10, z }, STONE, 0);
+            }
+        }
+        sim
+    }
+
+    #[test]
+    fn disabling_fire_burn_and_spread_preserves_adjacent_fuel() {
+        let mut sim = fire_scene();
+        let east = POSE.offset(Direction::East);
+        let west = POSE.offset(Direction::West);
+        let north = POSE.offset(Direction::North);
+        let down = POSE.offset(Direction::Down);
+        sim.world.set_block(down, 803, 0);
+        sim.world.set_block(POSE, FIRE, 4);
+        sim.world.set_block(east, WOOD, 0);
+        sim.world.set_block(west, LOG_OAK, 0);
+        sim.world.set_block(north, 290, 0);
+        sim.game_rules.insert("doFireBurn".into(), NbtTag::Byte(0));
+        sim.game_rules
+            .insert("fireSpread".into(), NbtTag::String("none".into()));
+        for seed in 0..256 {
+            sim.drop_rng = JavaRandom::new(seed);
+            sim.fire_tick(POSE);
+            assert_eq!(sim.world.block(east), WOOD);
+            assert_eq!(sim.world.block(west), LOG_OAK);
+            assert_eq!(sim.world.block(north), 290);
+            for y in 11..=15 {
+                for x in 6..=10 {
+                    for z in 6..=10 {
+                        let p = BlockPos { x, y, z };
+                        assert!(p == POSE || sim.world.block(p) != FIRE);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn still_lava_ignition_respects_the_spread_rule() {
+        let mut sim = fire_scene();
+        for x in 6..=10 {
+            for z in 6..=10 {
+                sim.world.set_block(BlockPos { x, y: 11, z }, WOOD, 0);
+            }
+        }
+        sim.world.set_block(POSE, FLUID_LAVA_STILL, 0);
+        sim.game_rules
+            .insert("fireSpread".into(), NbtTag::String("none".into()));
+        let count_fires = |s: &Sim| {
+            (6..=10)
+                .flat_map(|x| (6..=10).map(move |z| BlockPos { x, y: 12, z }))
+                .filter(|&p| s.world.block(p) == FIRE)
+                .count()
+        };
+        for seed in 0..32 {
+            sim.drop_rng = JavaRandom::new(seed);
+            sim.random_block(POSE);
+        }
+        assert_eq!(count_fires(&sim), 0);
+        sim.game_rules
+            .insert("fireSpread".into(), NbtTag::String("all".into()));
+        for seed in 0..32 {
+            sim.drop_rng = JavaRandom::new(seed);
+            sim.random_block(POSE);
+        }
+        assert!(count_fires(&sim) > 0);
     }
 }

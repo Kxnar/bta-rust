@@ -256,7 +256,10 @@ impl PacksState {
                 hover,
                 hover.then_some("+"),
             );
-            if hover && ui.input.pressed && !ui.consumed {
+            if hover
+                && (ui.input.pressed || ui.input.right_pressed || ui.input.middle_pressed)
+                && !ui.consumed
+            {
                 ui.consumed = true;
                 ui.clicks += 1;
                 // `setTexturePack`: appended as the highest priority.

@@ -224,9 +224,14 @@ pub(super) fn tick_wolf(
     e.wander = e.wander.saturating_sub(1);
     if !sitting && delta.length_squared() < 1.5 * 1.5 && e.wander == 0 {
         if let Some(&(id, species, _)) = target {
-            effects
-                .hits
-                .push((id, species, 4, delta.normalize_or_zero() * 0.2, false));
+            effects.hits.push(HitEffect {
+                id,
+                species,
+                damage: 4,
+                push: delta.normalize_or_zero() * 0.2,
+                from_player: false,
+                sound: None,
+            });
             e.wander = 20;
         } else if pursuing && !is_owner {
             let before = player.health;

@@ -156,6 +156,9 @@ pub struct BlockProperties {
     pub is_solid: bool,
     #[serde(default)]
     pub blocks_motion: bool,
+    /// Whether the native light lookup samples surrounding blocks at this surface.
+    #[serde(default)]
+    pub lit_interior_surface: Option<bool>,
     #[serde(default)]
     pub tool_tier: Option<String>,
     #[serde(default)]
@@ -187,6 +190,7 @@ impl Default for BlockProperties {
             slipperiness: 0.0,
             is_solid: false,
             blocks_motion: false,
+            lit_interior_surface: None,
             tool_tier: None,
             mining_level: None,
             tags: Vec::new(),
@@ -337,7 +341,7 @@ pub struct ItemModelBinding {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuiModelTransform {
-    pub(crate) translation: [f32; 3],
+    pub translation: [f32; 3],
     pub rotation: [f32; 3],
     pub(crate) scale: [f32; 3],
 }
@@ -466,6 +470,8 @@ pub struct ResolvedModelElement {
     pub from: [f32; 3],
     pub to: [f32; 3],
     pub shade: bool,
+    #[serde(default)]
+    pub light_emission: u8,
     pub rotation: Option<ModelElementRotation>,
     /// Faces indexed by `[down(-Y), up(+Y), north(-Z), south(+Z), west(-X), east(+X)]`.
     pub faces: [Option<ResolvedModelFace>; 6],

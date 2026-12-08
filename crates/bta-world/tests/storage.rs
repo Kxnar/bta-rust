@@ -520,6 +520,16 @@ fn machines_signs_double_chest_and_entities_roundtrip() -> io::Result<()> {
     let tmp = Temp::new()?;
     let mut sim = Sim::new(World::create_new(&tmp.0, "Machines", 3, WorldType::Flat)?)?;
     let p = |x| BlockPos { x, y: 15, z: 4 };
+    let sign = p(3);
+    assert!(sim.world.set_block(sign.offset(Direction::Down), STONE, 0));
+    sim.player.position = glam::DVec3::new(3.5, 17., 4.5);
+    sim.inventory.slots[0] = Some(ItemStack::new(16538, 1));
+    sim.step(InputFrame {
+        pitch: Some(90.),
+        use_pressed: true,
+        ..Default::default()
+    })?;
+    assert_eq!(sim.take_sign_editor_request(), Some(sign));
     let machine = Container::BlastFurnace(BlastFurnace {
         slots: [
             Some(ItemStack::new(16393, 1)),
@@ -541,8 +551,7 @@ fn machines_signs_double_chest_and_entities_roundtrip() -> io::Result<()> {
         "← north".into(),
         "line four".into(),
     ];
-    sim.world.set_block(p(3), 710, 0);
-    assert!(sim.finish_sign_edit(p(3), lines.clone(), 4));
+    assert!(sim.finish_sign_edit(sign, lines.clone(), 4));
     sim.world.set_block(p(4), CHEST_PLANKS_OAK, 8);
     sim.world.set_block(p(5), CHEST_PLANKS_OAK, 4);
     sim.inventory.slots[1] = Some(ItemStack::new(DIAMOND, 2));

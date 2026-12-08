@@ -8,9 +8,10 @@
 //! (chests, furnaces, blast furnaces, trommels, dispensers) are authoritative.
 
 use super::machines::{self, MachineKind};
-use crate::gui::recipes::{Category, RecipeBook, fuel_ticks};
-use bta_world::{BlockPos, ItemStack, Sim, containers::Container, entities::EntityKind};
-use glam::DVec3;
+use crate::gui::recipes::{Category, RecipeBook};
+use bta_world::{
+    BlockPos, ItemStack, Sim, containers::Container, inventory::Furnace, machines::BlastFurnace,
+};
 
 /// Which container screen is open.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,6 +75,18 @@ impl MenuKind {
             _ => &[],
         }
     }
+
+    pub(crate) fn is_controller_craft_input(self, slot: SlotRef) -> bool {
+        matches!(
+            (self, slot),
+            (Self::Player | Self::Workbench(_), SlotRef::Craft(_))
+                | (Self::Furnace(_), SlotRef::Furnace(0..=1))
+                | (
+                    Self::Machine(_, MachineKind::BlastFurnace),
+                    SlotRef::Machine(0..=2)
+                )
+        )
+    }
 }
 
 /// One slot of the open menu.
@@ -130,12 +143,23 @@ pub(crate) enum MenuOp {
         button: Button,
         shift: bool,
     },
+    RepeatCraftInput {
+        slot: SlotRef,
+        count: u32,
+    },
+    PaletteClick {
+        stack: ItemStack,
+        button: Button,
+        shift: bool,
+        ctrl: bool,
+    },
     /// Quick-move each occupied slot crossed during a held Shift-click.
     ShiftDrag {
         slots: Vec<SlotRef>,
         button: Button,
         craft_amount: CraftAmount,
     },
+    ActivatorLocks(Vec<usize>),
     /// Double-click with a stack on the cursor: gather matching items.
     Gather(SlotRef),
     /// Mouse-drag across slots with a stack (`MenuAbstract.dragItemsAcrossSlots`).
@@ -205,7 +229,10 @@ fn is_output(kind: MenuKind, slot: SlotRef) -> bool {
 /// `Slot.mayPlace` (and `enableDragAndPickup`).
 fn accepts(kind: MenuKind, sim: &Sim, slot: SlotRef, item: ItemStack) -> bool {
     match slot {
-        SlotRef::Armor(i) => armor_index(sim, item.id) == Some(i),
+        SlotRef::Armor(i) => match sim.registry.item_props(item.id).and_then(|p| p.armor_slot) {
+            Some(shape) => usize::from(shape) + i == 3,
+            None => i == 3,
+        },
         s if is_output(kind, s) => false,
         _ => true,
     }
@@ -433,6 +460,7 @@ impl Menu<'_> {
             SlotRef::Armor(i) => {
                 if let Some(s) = self.sim.player.armor.get_mut(i) {
                     *s = v;
+                    self.sim.armor_slot_changed();
                 }
             }
             SlotRef::Craft(i) => {
@@ -498,6 +526,13 @@ impl Menu<'_> {
         is_output(self.st.kind, slot)
     }
 
+    fn insert_into_slot(&mut self, slot: SlotRef, stack: ItemStack) {
+        self.set(slot, Some(stack));
+        if stack.count > 0 && matches!(slot, SlotRef::Inv(_) | SlotRef::Armor(_)) {
+            self.sim.count_inventory_pickup(stack.id);
+        }
+    }
+
     fn accepts(&self, slot: SlotRef, item: ItemStack) -> bool {
         accepts(self.st.kind, self.sim, slot, item)
     }
@@ -506,33 +541,41 @@ impl Menu<'_> {
         limit(self.sim, slot, item)
     }
 
-    fn take_output(&mut self, slot: SlotRef) -> Option<ItemStack> {
+    fn take(&mut self, slot: SlotRef, count: u16) -> Option<ItemStack> {
         match slot {
             SlotRef::CraftOut => {
-                let (idx, expected) = self.st.matched?;
-                // Authoritative crafting: `Sim::craft_3x3` consumes the grid and records
-                // the crafted-item stats and achievements in the world save. The client
-                // recipe book is the fallback for recipes the simulation does not match.
-                let mut grid = self.st.craft;
-                let out = match self.sim.craft_3x3(&mut grid) {
-                    Some(out) if same(out, expected) && out.count == expected.count => {
-                        self.st.craft = grid;
-                        out
-                    }
-                    _ => self.book.craft(idx, &mut self.st.craft)?,
-                };
+                let (idx, _) = self.st.matched?;
+                let out = self.book.craft(idx, &mut self.st.craft)?;
+                self.sim
+                    .crafted_recipe(out, self.book.entries[idx].acid_conversion);
                 self.st.refresh(self.book);
                 self.events.push(MenuEvent::Crafted(out));
                 Some(out)
             }
             SlotRef::Palette(s) => Some(s),
             _ => {
-                let s = self.get(slot)?;
-                self.set(slot, None);
-                if matches!(slot, SlotRef::Furnace(2) | SlotRef::Machine(_)) {
-                    self.events.push(MenuEvent::Smelted(s));
+                let item = self.get(slot)?;
+                let taken = ItemStack {
+                    count: count.min(item.count),
+                    ..item
+                };
+                self.set(
+                    slot,
+                    Some(ItemStack {
+                        count: item.count - taken.count,
+                        ..item
+                    }),
+                );
+                if self.is_output(slot) {
+                    if matches!(
+                        self.st.kind,
+                        MenuKind::Furnace(_) | MenuKind::Machine(_, MachineKind::BlastFurnace)
+                    ) {
+                        self.sim.smelted_item(taken);
+                    }
+                    self.events.push(MenuEvent::Smelted(taken));
                 }
-                Some(s)
+                Some(taken)
             }
         }
     }
@@ -546,22 +589,10 @@ impl Menu<'_> {
             return;
         }
         if let SlotRef::Palette(s) = slot {
-            if self.st.cursor.is_some() {
-                self.st.cursor = None;
-                return;
-            }
-            let full = ItemStack {
-                count: max_stack(self.sim, s),
-                ..s
-            };
-            if shift {
-                self.insert_inventory(full);
-            } else {
-                self.st.cursor = Some(match button {
-                    Button::Right => ItemStack { count: 1, ..s },
-                    _ => full,
-                });
-            }
+            self.click_palette(s, button, shift, false);
+            return;
+        }
+        if button == Button::Right && self.interact_quiver(slot) {
             return;
         }
         if button == Button::Middle {
@@ -584,9 +615,19 @@ impl Menu<'_> {
         if self.is_output(slot) {
             let Some(out) = self.get(slot) else { return };
             match self.st.cursor {
-                None => self.st.cursor = self.take_output(slot),
-                Some(c) if same(c, out) && c.count + out.count <= max_stack(self.sim, c) => {
-                    if let Some(t) = self.take_output(slot) {
+                None => {
+                    let count = if right {
+                        out.count.div_ceil(2)
+                    } else {
+                        out.count
+                    };
+                    self.st.cursor = self.take(slot, count);
+                }
+                Some(c)
+                    if same(c, out)
+                        && out.count <= max_stack(self.sim, c).saturating_sub(c.count) =>
+                {
+                    if let Some(t) = self.take(slot, out.count) {
                         self.st.cursor = Some(ItemStack {
                             count: c.count + t.count,
                             ..c
@@ -616,7 +657,7 @@ impl Menu<'_> {
                     return;
                 }
                 let n = if right { 1 } else { c.count }.min(self.limit(slot, c));
-                self.set(slot, Some(ItemStack { count: n, ..c }));
+                self.insert_into_slot(slot, ItemStack { count: n, ..c });
                 self.st.cursor = Some(ItemStack {
                     count: c.count - n,
                     ..c
@@ -644,10 +685,32 @@ impl Menu<'_> {
             }
             (Some(c), Some(s)) => {
                 if self.accepts(slot, c) && c.count <= self.limit(slot, c) {
-                    self.set(slot, Some(c));
+                    self.insert_into_slot(slot, c);
                     self.st.cursor = Some(s);
                 }
             }
+        }
+    }
+
+    fn click_palette(&mut self, stack: ItemStack, button: Button, shift: bool, ctrl: bool) {
+        let max = max_stack(self.sim, stack);
+        let copy = |count| ItemStack { count, ..stack };
+        if button == Button::Middle {
+            self.st.cursor = Some(copy(max));
+        } else if let Some(held) = self.st.cursor {
+            self.st.cursor = same(held, stack).then(|| {
+                copy(if shift || ctrl {
+                    max
+                } else {
+                    held.count.saturating_add(1).min(max)
+                })
+            });
+        } else if shift || ctrl {
+            self.sim
+                .inventory
+                .insert(copy(if shift { max } else { 1 }), &self.sim.registry);
+        } else {
+            self.st.cursor = Some(copy(1));
         }
     }
 
@@ -677,7 +740,7 @@ impl Menu<'_> {
                     }
                     None if pass == 1 => {
                         let n = limit.min(item.count);
-                        self.set(t, Some(ItemStack { count: n, ..item }));
+                        self.insert_into_slot(t, ItemStack { count: n, ..item });
                         item.count -= n;
                     }
                     _ => {}
@@ -696,9 +759,15 @@ impl Menu<'_> {
     }
 
     fn insert_inventory(&mut self, item: ItemStack) {
-        let order: Vec<SlotRef> = (0..36).map(SlotRef::Inv).collect();
-        if let Some(rest) = self.merge(item, &order) {
-            drop_stack(self.sim, rest);
+        let remaining = self.sim.inventory.insert(item, &self.sim.registry);
+        if remaining > 0 {
+            drop_stack(
+                self.sim,
+                ItemStack {
+                    count: remaining,
+                    ..item
+                },
+            );
         }
     }
 
@@ -712,7 +781,7 @@ impl Menu<'_> {
             MenuKind::Furnace(_) => {
                 if self.book.smelt(Category::Furnace, item).is_some() {
                     vec![SlotRef::Furnace(0)]
-                } else if fuel_ticks(&self.sim.registry, item.id) > 0 {
+                } else if Furnace::fuel_ticks(&self.sim.registry, item) > 0 {
                     vec![SlotRef::Furnace(1)]
                 } else {
                     vec![]
@@ -721,19 +790,17 @@ impl Menu<'_> {
             MenuKind::Machine(_, MachineKind::BlastFurnace) => {
                 if self.book.smelt(Category::Blast, item).is_some() {
                     vec![SlotRef::Machine(0), SlotRef::Machine(1)]
-                } else if crate::gui::recipes::blast_fuel_ticks(&self.sim.registry, item.id) > 0 {
+                } else if BlastFurnace::fuel_ticks(item.id) > 0 {
                     vec![SlotRef::Machine(2)]
                 } else {
                     vec![]
                 }
             }
             MenuKind::Machine(_, MachineKind::Trommel) => {
-                if self.book.trommel(item).is_some() {
-                    (0..4).map(SlotRef::Machine).collect()
-                } else if fuel_ticks(&self.sim.registry, item.id) > 0 {
+                if Furnace::fuel_ticks(&self.sim.registry, item) > 0 {
                     vec![SlotRef::Machine(4)]
                 } else {
-                    vec![]
+                    (0..4).map(SlotRef::Machine).collect()
                 }
             }
             MenuKind::Machine(_, MachineKind::Dispenser) => (0..9).map(SlotRef::Machine).collect(),
@@ -782,7 +849,7 @@ impl Menu<'_> {
             if space < u32::from(item.count) {
                 break;
             }
-            let Some(crafted) = self.take_output(SlotRef::CraftOut) else {
+            let Some(crafted) = self.take(SlotRef::CraftOut, item.count) else {
                 break;
             };
             let rest = self.merge(crafted, &targets);
@@ -800,8 +867,8 @@ impl Menu<'_> {
             SlotRef::Inv(i) => {
                 let mut t = self.container_targets(item);
                 if t.is_empty() {
-                    if let Some(a) = armor_index(self.sim, item.id)
-                        && self.sim.player.armor[a].is_none()
+                    if matches!(self.st.kind, MenuKind::Player | MenuKind::Creative)
+                        && let Some(a) = armor_index(self.sim, item.id)
                     {
                         t.push(SlotRef::Armor(a));
                     } else if i < 9 {
@@ -815,13 +882,15 @@ impl Menu<'_> {
             _ => {
                 let mut t: Vec<SlotRef> = (9..36).map(SlotRef::Inv).collect();
                 t.extend((0..9).map(SlotRef::Inv));
-                if matches!(
-                    self.st.kind,
-                    MenuKind::Chest(..)
-                        | MenuKind::Cart(_)
-                        | MenuKind::Machine(..)
-                        | MenuKind::Tile(..)
-                ) {
+                if slot == SlotRef::Furnace(2)
+                    || matches!(
+                        self.st.kind,
+                        MenuKind::Chest(..)
+                            | MenuKind::Cart(_)
+                            | MenuKind::Machine(..)
+                            | MenuKind::Tile(..)
+                    )
+                {
                     t = Self::player_slots_reversed();
                 }
                 t
@@ -830,23 +899,12 @@ impl Menu<'_> {
         if targets.is_empty() {
             return;
         }
-        let taken = if self.is_output(slot) {
-            match self.take_output(slot) {
-                Some(s) => s,
-                None => return,
-            }
-        } else {
-            self.set(slot, None);
-            item
+        let Some(taken) = self.take(slot, item.count) else {
+            return;
         };
+        // A shift move runs the take callback even when the destination is full.
         let rest = self.merge(taken, &targets);
-        if let Some(rest) = rest {
-            if self.is_output(slot) {
-                drop_stack(self.sim, rest);
-            } else {
-                self.set(slot, Some(rest));
-            }
-        }
+        self.set(slot, rest);
     }
 
     fn all_slots(&self) -> Vec<SlotRef> {
@@ -858,6 +916,9 @@ impl Menu<'_> {
             .map(|&i| SlotRef::Craft(i))
             .collect();
         v.extend(self.container_slots());
+        if matches!(self.st.kind, MenuKind::Player | MenuKind::Creative) {
+            v.extend((0..4).rev().map(SlotRef::Armor));
+        }
         v.extend((9..36).map(SlotRef::Inv));
         v.extend((0..9).map(SlotRef::Inv));
         v
@@ -879,6 +940,53 @@ impl Menu<'_> {
         }
     }
 
+    fn interact_quiver(&mut self, slot: SlotRef) -> bool {
+        use bta_world::ids::QUIVER;
+        const ARROW: u16 = 16390;
+        const CAPACITY: i16 = 192;
+        if self.is_output(slot)
+            || matches!(slot, SlotRef::Tile(_) if matches!(self.st.kind, MenuKind::Tile(_, TileUi::Flag)))
+        {
+            return false;
+        }
+        let mut cursor = self.st.cursor;
+        let original = self.get(slot);
+        let mut contents = original;
+        let cursor_quiver = cursor.is_some_and(|stack| stack.id == QUIVER);
+        let (quiver, other) = if cursor_quiver {
+            (&mut cursor, &mut contents)
+        } else {
+            (&mut contents, &mut cursor)
+        };
+        let Some(quiver) = quiver.as_mut().filter(|stack| stack.id == QUIVER) else {
+            return false;
+        };
+        match other {
+            Some(arrows) if arrows.id == ARROW => {
+                let loaded = (quiver.meta.max(0) as u16).min(arrows.count);
+                quiver.meta -= loaded as i16;
+                arrows.count -= loaded;
+            }
+            None => {
+                let count = (CAPACITY - quiver.meta.clamp(0, CAPACITY)).min(64) as u16;
+                let arrows = ItemStack::new(ARROW, count);
+                if count > 0 && (!cursor_quiver || self.accepts(slot, arrows)) {
+                    quiver.meta += count as i16;
+                    *other = Some(arrows);
+                }
+            }
+            _ => {}
+        }
+        cursor = cursor.filter(|stack| stack.count > 0);
+        if cursor != self.st.cursor {
+            self.st.cursor = cursor;
+        }
+        if contents != original {
+            self.set(slot, contents);
+        }
+        true
+    }
+
     fn sort(&mut self, selected: SlotRef) {
         let locked = self
             .sim
@@ -887,7 +995,7 @@ impl Menu<'_> {
             .is_some()
             .then(|| self.sim.inventory.active_slot_index());
         let slots: Vec<_> = match selected {
-            SlotRef::Inv(_) => (9..36)
+            SlotRef::Inv(_) | SlotRef::Armor(_) => (9..36)
                 .filter(|&i| Some(i) != locked)
                 .map(SlotRef::Inv)
                 .collect(),
@@ -896,19 +1004,33 @@ impl Menu<'_> {
         };
         let mut items: Vec<_> = slots.iter().filter_map(|&slot| self.get(slot)).collect();
         items.sort_by_key(|item| item.id);
-        for i in 0..items.len() {
-            let limit = max_stack(self.sim, items[i]);
-            for j in i + 1..items.len() {
-                if !same(items[i], items[j]) {
-                    continue;
+        let mut index = 0;
+        while let Some(&stack) = items.get(index) {
+            let target = index;
+            let mut room = max_stack(self.sim, stack).saturating_sub(stack.count);
+            index += 1;
+            if room == 0 {
+                continue;
+            }
+            let mut source = index;
+            while let Some(&next) = items.get(source) {
+                if !same(stack, next) {
+                    source += 1;
+                } else if room > 0 && next.count <= room {
+                    items[target].count += next.count;
+                    room -= next.count;
+                    items.remove(source);
+                } else {
+                    items[target].count += room;
+                    items[source].count -= room;
+                    room = 0;
+                    // A matching source left in the list advances the next target.
+                    index += 1;
+                    source += 1;
                 }
-                let count = limit.saturating_sub(items[i].count).min(items[j].count);
-                items[i].count += count;
-                items[j].count -= count;
             }
         }
-        items.retain(|item| item.count > 0);
-        items.sort_by_key(|item| (item.id, item.meta, std::cmp::Reverse(item.count)));
+        items.sort_by_key(|item| (item.id, item.native_damage(), std::cmp::Reverse(item.count)));
         for (i, slot) in slots.into_iter().enumerate() {
             self.set(slot, items.get(i).copied());
         }
@@ -923,6 +1045,7 @@ impl Menu<'_> {
             }
             if let Some(v) = self.get(s)
                 && same(v, c)
+                && v.count < max_stack(self.sim, v)
             {
                 let n = (limit - c.count).min(v.count);
                 c.count += n;
@@ -944,7 +1067,11 @@ impl Menu<'_> {
             slots.iter().map(|&s| (s, self.get(s))).collect();
         let (placed, left) = drag_plan(self.st.kind, self.sim, c, &current, mode);
         for (s, v) in placed {
-            self.set(s, Some(v));
+            if self.get(s).is_none() {
+                self.insert_into_slot(s, v);
+            } else {
+                self.set(s, Some(v));
+            }
         }
         self.st.cursor = left;
     }
@@ -954,54 +1081,30 @@ impl Menu<'_> {
         if slot == hb {
             return;
         }
-        let held = self.get(hb);
-        if self.is_output(slot) {
-            if held.is_none()
-                && self.get(slot).is_some()
-                && let Some(s) = self.take_output(slot)
-            {
-                self.set(hb, Some(s));
-            }
-            return;
+        let from_slot = self.take(slot, u16::MAX);
+        let from_hotbar = self.take(hb, u16::MAX);
+        if let Some(item) = from_slot
+            && let Some(rest) = self.merge(item, &[hb])
+        {
+            self.insert_inventory(rest);
         }
-        let cur = self.get(slot);
-        if held.is_some_and(|h| !self.accepts(slot, h)) {
-            return;
+        if let Some(item) = from_hotbar
+            && let Some(rest) = self.merge(item, &[slot])
+        {
+            self.insert_inventory(rest);
         }
-        self.set(slot, held);
-        self.set(hb, cur);
     }
 
     fn drop_slot(&mut self, slot: SlotRef, all: bool) {
-        if self.is_output(slot) {
-            if let Some(s) = self.get(slot).and(self.take_output(slot)) {
-                drop_stack(self.sim, s);
-            }
-            return;
+        if let Some(stack) = self.take(slot, if all { 64 } else { 1 }) {
+            drop_stack(self.sim, stack);
         }
-        let Some(s) = self.get(slot) else { return };
-        let n = if all { s.count } else { 1 };
-        self.set(
-            slot,
-            Some(ItemStack {
-                count: s.count - n,
-                ..s
-            }),
-        );
-        drop_stack(self.sim, ItemStack { count: n, ..s });
     }
 }
 
 /// Throw `stack` from the player's eyes the way `EntityPlayer.dropPlayerItem` does.
 pub(crate) fn drop_stack(sim: &mut Sim, stack: ItemStack) {
-    if stack.count == 0 {
-        return;
-    }
-    let p = &sim.player;
-    let look = crate::app::look_vector(p.yaw, p.pitch).as_dvec3();
-    let pos = p.eye() - DVec3::new(0.0, 0.3, 0.0);
-    let vel = look * 0.3 + DVec3::new(0.0, 0.1, 0.0);
-    sim.entities.spawn(EntityKind::Dropped(stack), pos, vel);
+    sim.throw_player_stack(stack);
 }
 
 /// Apply one GUI gesture.
@@ -1024,6 +1127,21 @@ pub(crate) fn apply(
             button,
             shift,
         } => m.click(slot, button, shift),
+        MenuOp::RepeatCraftInput { slot, count } if m.st.kind.is_controller_craft_input(slot) => {
+            for _ in 0..count {
+                if m.get(slot).is_none() {
+                    break;
+                }
+                m.click(slot, Button::Left, false);
+            }
+        }
+        MenuOp::RepeatCraftInput { .. } => {}
+        MenuOp::PaletteClick {
+            stack,
+            button,
+            shift,
+            ctrl,
+        } => m.click_palette(stack, button, shift, ctrl),
         MenuOp::ShiftDrag {
             slots,
             button,
@@ -1035,6 +1153,13 @@ pub(crate) fn apply(
                     m.craft_to_inventory(craft_amount);
                 } else if m.get(slot).is_some() {
                     m.click(slot, button, true);
+                }
+            }
+        }
+        MenuOp::ActivatorLocks(slots) => {
+            if let MenuKind::Tile(pos, TileUi::Activator) = m.st.kind {
+                for slot in slots {
+                    m.sim.toggle_activator_lock(pos, slot);
                 }
             }
         }
@@ -1091,12 +1216,15 @@ pub(crate) fn apply(
 /// Closing a menu returns the crafting grid and cursor to the inventory (dropping
 /// whatever does not fit), like `ContainerPlayer.onCraftGuiClosed`.
 pub(crate) fn close(st: &mut MenuState, sim: &mut Sim) {
-    let items: Vec<ItemStack> = st
-        .craft
-        .iter_mut()
-        .filter_map(Option::take)
-        .chain(st.cursor.take())
-        .collect();
+    let cursor = st.cursor.take();
+    let mut items: Vec<ItemStack> = st.craft.iter_mut().filter_map(Option::take).collect();
+    if let Some(cursor) = cursor {
+        if st.kind == MenuKind::Player {
+            items.insert(0, cursor);
+        } else {
+            items.push(cursor);
+        }
+    }
     let reg = sim.registry.clone();
     for it in items {
         let left = sim.inventory.insert(it, &reg);

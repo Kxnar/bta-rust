@@ -64,7 +64,7 @@ fn settings(part: Part) -> &'static [Opt] {
     }
 }
 
-fn preview_part(ui: &mut Ui<'_>, part: Part, [x, y, w, h]: [f32; 4]) {
+fn preview_part(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, part: Part, [x, y, w, h]: [f32; 4]) {
     let sprite = match part {
         Part::Crosshair => Some(UiSprite::Crosshair),
         Part::Hotbar => Some(UiSprite::Hotbar),
@@ -98,6 +98,7 @@ fn preview_part(ui: &mut Ui<'_>, part: Part, [x, y, w, h]: [f32; 4]) {
         Part::Info => ui.text(x + 2.0, y + 2.0, "Better than Adventure!", WHITE),
         Part::Log => ui.text(x + 2.0, y + 2.0, "[INFO] Loaded world", WHITE),
         Part::HeldName => ui.centered(x + w / 2.0, y, "Pickaxe", WHITE),
+        Part::RotationLock => hud::draw_rotation_icons(ui, ctx, [x, y], ["front", "downer"]),
         _ => {}
     }
 }
@@ -231,7 +232,7 @@ impl HudEditor {
 
         for part in parts() {
             let [x, y, w, h] = part.bounds(ctx.config, ui.lw, ui.lh);
-            preview_part(ui, part, [x, y, w, h]);
+            preview_part(ui, ctx, part, [x, y, w, h]);
             let color = if self.selected == Some(part) {
                 [255, 0, 0, 255]
             } else if hovered == Some(part) {

@@ -23,6 +23,7 @@ pub const READY_STAMP: &str = "ready.stamp";
 pub const REGISTRY_JSON: &str = "registry.json";
 pub const REGISTRY_BIN: &str = "registry.bin";
 pub const MODELS_BIN: &str = "models.bin";
+pub(crate) const MODEL_DISPLAY_OVERRIDES: &str = "model_display_overrides.json";
 pub const ATLAS_BIN: &str = "atlas_blocks.bin";
 pub const UI_ASSETS_BIN: &str = "ui_assets.bin";
 pub const GAMEPLAY_ASSETS_BIN: &str = "gameplay_assets.bin";
@@ -60,7 +61,8 @@ pub const REQUIRED_FILES: &[&str] = &[
 /// * 3: Expanded registry layout and a binary index for splash text and gameplay sprites.
 /// * 4: Ordered creative stacks, subtype names, GUI model transforms and full GUI sprite index.
 /// * 5: Block break sound names and sound volume/pitch in the registry.
-pub(crate) const CACHE_FORMAT_VERSION: u32 = 5;
+/// * 6: Block animation frame durations and pack-specific texture metadata.
+pub(crate) const CACHE_FORMAT_VERSION: u32 = 7;
 
 /// Exact contents of a valid `ready.stamp`.
 pub fn ready_stamp_contents() -> String {

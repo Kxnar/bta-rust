@@ -308,3 +308,189 @@ fn walking_mob_footsteps_use_ice_at_native_distance_marks() {
     }
     assert!(heard >= 1);
 }
+
+fn audio_fixture() -> Sim {
+    let mut sim = Sim::new(World::new(887, WorldType::Empty)).unwrap();
+    sim.execute_command("/gamerule doMobSpawning false");
+    sim.player.position = DVec3::new(8.5, 10., 8.5);
+    sim.world.set_block(p(8, 9, 8), STONE, 0);
+    sim
+}
+
+fn print_entity_cue(label: &str, cue: Option<&EntitySound>) {
+    if let Some(cue) = cue {
+        println!(
+            "cue {label} entity {} {} {} {:.6} {:.6} {:.6}",
+            cue.key,
+            cue.volume.to_bits(),
+            cue.pitch.to_bits(),
+            cue.position.x,
+            cue.position.y,
+            cue.position.z
+        );
+    } else {
+        println!("cue {label} silent");
+    }
+}
+
+#[test]
+fn player_food_bucket_and_equip_audio() {
+    let use_item = InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    };
+    for id in [
+        FOOD_APPLE,
+        FOOD_BREAD,
+        FOOD_STEW_MUSHROOM,
+        FOOD_COOKIE,
+        FOOD_FISH_RAW,
+        FOOD_APPLE_GOLD,
+    ] {
+        for health in [10, 20] {
+            let mut sim = audio_fixture();
+            sim.player.health = health;
+            sim.inventory.slots[0] = Some(ItemStack::new(id, 1));
+            sim.step(use_item.clone()).unwrap();
+            let cue = sim
+                .entity_sounds()
+                .iter()
+                .find(|x| x.key.starts_with("random.bite"));
+            let name = if crate::inventory::ticks_per_heal(id) >= 10 {
+                "random.bite_extended"
+            } else {
+                "random.bite"
+            };
+            assert_eq!(cue.map(|x| x.key), (health < 20).then_some(name));
+            print_entity_cue(&format!("food.{id}.{health}"), cue);
+        }
+    }
+    for (label, contents) in [
+        ("milk", crate::bucket::BucketContent::Milk),
+        ("icecream", crate::bucket::BucketContent::IceCream),
+    ] {
+        for health in [10, 20] {
+            let mut sim = audio_fixture();
+            sim.player.health = health;
+            let mut stack = ItemStack::new(BUCKET_IRON, 1);
+            stack.bucket_fill(contents, 1);
+            sim.inventory.slots[0] = Some(stack);
+            sim.step(use_item.clone()).unwrap();
+            let cue = sim
+                .entity_sounds()
+                .iter()
+                .find(|x| x.key.starts_with("random.bite"));
+            assert_eq!(
+                cue.map(|x| x.key),
+                (health < 20 || label == "milk").then_some("random.bite")
+            );
+            print_entity_cue(&format!("{label}.{health}"), cue);
+        }
+    }
+    for (fluid, label) in [
+        (FLUID_WATER_STILL, "water"),
+        (FLUID_LAVA_STILL, "lava"),
+        (FLUID_ACID_STILL, "acid"),
+    ] {
+        let mut sim = audio_fixture();
+        sim.inventory.slots[0] = Some(ItemStack::new(BUCKET_IRON, 1));
+        sim.world.set_block(p(8, 11, 10), fluid, 0);
+        let events = sim.step(use_item.clone()).unwrap();
+        let cue = SimEvent::WorldSound {
+            key: "item.pickup",
+            at: DVec3::new(8.5, 11.5, 10.5),
+            volume: 2.2,
+            pitch: 0.5,
+        };
+        assert!(events.contains(&cue), "{label}: {events:?}");
+        println!(
+            "cue bucket.{label} world item.pickup {} {} 8.500000 11.500000 10.500000",
+            2.2f32.to_bits(),
+            0.5f32.to_bits()
+        );
+    }
+    let mut sim = audio_fixture();
+    for (label, helmet, boots) in [
+        ("empty", None, None),
+        ("first", Some((16426, 0)), Some((16429, 0))),
+        ("wear", Some((16426, 3)), Some((16429, 0))),
+        ("swap", Some((16430, 0)), Some((16429, 0))),
+        ("remove", None, None),
+        ("quiet", None, None),
+    ] {
+        let stack = |(id, meta)| ItemStack { id, count: 1, meta };
+        sim.player.armor[0] = helmet.map(stack);
+        sim.player.armor[3] = boots.map(stack);
+        sim.step(InputFrame::default()).unwrap();
+        let cue = sim.entity_sounds().iter().find(|x| x.key == "random.equip");
+        assert_eq!(cue.is_some(), matches!(label, "first" | "swap" | "remove"));
+        print_entity_cue(&format!("equip.{label}"), cue);
+    }
+    let mut sim = audio_fixture();
+    sim.inventory.slots[0] = Some(ItemStack::new(16426, 1));
+    sim.step(use_item).unwrap();
+    let cue = sim.entity_sounds().iter().find(|x| x.key == "random.equip");
+    assert!(cue.is_some());
+    print_entity_cue("equip.use", cue);
+    sim.step(InputFrame::default()).unwrap();
+    assert!(
+        sim.entity_sounds()
+            .iter()
+            .all(|cue| cue.key != "random.equip")
+    );
+}
+
+#[test]
+fn item_pickup_sounds_only_when_the_entity_is_collected() {
+    for space in [0, 2, 7] {
+        let mut sim = audio_fixture();
+        sim.inventory.slots = [Some(ItemStack::new(STONE, 64)); 36];
+        sim.inventory.slots[0] = Some(ItemStack::new(COBBLE_STONE, 64 - space));
+        sim.entities.spawn(
+            EntityKind::Dropped(ItemStack::new(COBBLE_STONE, 7)),
+            DVec3::new(8.5, 10.125, 8.5),
+            DVec3::ZERO,
+        );
+        for _ in 0..10 {
+            sim.step(InputFrame::default()).unwrap();
+        }
+        let cue = sim.entity_sounds().iter().find(|x| x.key == "item.pickup");
+        assert_eq!(cue.is_some(), space == 7);
+        print_entity_cue(&format!("pickup.{space}"), cue);
+    }
+}
+
+#[test]
+fn player_landing_and_hurt_report_positional_audio() {
+    for dwarf in [false, true] {
+        let mut sim = audio_fixture();
+        if dwarf {
+            sim.execute_command("/gamerule dwarfMode true");
+        }
+        sim.player.position.y += 0.05;
+        sim.player.velocity.y = -0.2;
+        sim.player.fall_distance = 7.;
+        let events = sim.step(InputFrame::default()).unwrap();
+        let at = sim.player.position;
+        assert!(events.contains(&SimEvent::LandingSound { id: STONE, at }));
+        let impact = events
+            .iter()
+            .find_map(|event| match *event {
+                SimEvent::PlayerHurtSound { at, pitch, fatal } => Some((at, pitch, fatal)),
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(impact.0, at);
+        assert!(!impact.2);
+        let base = if dwarf { 2. } else { 1. };
+        assert!((impact.1 - base).abs() < 0.2);
+        println!("impact {dwarf} {} {}", impact.1.to_bits(), STONE);
+        sim.player.damage(5);
+        assert!(
+            !sim.step(InputFrame::default())
+                .unwrap()
+                .iter()
+                .any(|e| matches!(e, SimEvent::PlayerHurtSound { .. }))
+        );
+    }
+}

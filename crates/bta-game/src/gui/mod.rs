@@ -166,6 +166,7 @@ pub(crate) enum Action {
     SetPaintingArt(usize),
     /// "Apply Asset Packs": reload when `config.asset_packs` changed.
     ApplyAssetPacks,
+    ApplyPendingAssetPacks,
     RefreshPackTextures,
     /// A language pack was picked (`config.language` is already updated).
     ReloadLanguage,
@@ -187,6 +188,7 @@ pub(crate) struct GuiState {
     sound_test: sound_test::SoundTest,
     pub(crate) debug_viewers: debug_viewers::DebugViewers,
     keyboard_shift: bool,
+    pub(crate) selected_controller_instance: Option<i32>,
     /// Open container: cursor stack, crafting grid, kind.
     pub(crate) menu: menu::MenuState,
     pub(crate) slots: containers::SlotInput,
@@ -226,6 +228,7 @@ impl Default for GuiState {
             sound_test: sound_test::SoundTest::default(),
             debug_viewers: debug_viewers::DebugViewers::default(),
             keyboard_shift: false,
+            selected_controller_instance: None,
             menu: menu::MenuState::default(),
             slots: containers::SlotInput::default(),
             creative: containers::CreativeState::default(),
@@ -252,6 +255,7 @@ impl Default for GuiState {
 pub(crate) struct GuiContext<'a> {
     pub(crate) config: &'a mut GameConfig,
     pub(crate) sim: Option<&'a Sim>,
+    pub(crate) third_person: bool,
     pub(crate) assets: &'a PreparedAssets,
     pub(crate) subtitles: &'a [bta_audio::Subtitle],
     pub(crate) controllers: &'a [PadSnapshot],
@@ -294,18 +298,12 @@ impl GuiState {
         }
     }
 
-    /// Like singleplayer BTA, only menus such as pause/options stop the world; the
-    /// inventory, chat, guidebook, sign editor and death screens keep it running.
+    /// Screens that pause the local simulation while they are open.
     pub(crate) fn sim_paused(&self) -> bool {
         self.stack.iter().any(|s| {
             !matches!(
                 s,
-                Screen::Inventory
-                    | Screen::Death
-                    | Screen::Chat
-                    | Screen::Guidebook
-                    | Screen::SignEdit
-                    | Screen::Sleep
+                Screen::Inventory | Screen::Death | Screen::Guidebook | Screen::Sleep
             )
         })
     }
@@ -334,6 +332,10 @@ impl GuiState {
         self.slots.cancel_drag();
         if s == Screen::Title {
             self.title.reopen();
+        }
+        if s == Screen::Chat {
+            self.chat.reset_navigation();
+            self.chat.reset_scroll();
         }
         self.stack.push(s);
     }
@@ -393,10 +395,9 @@ impl GuiState {
             _ => false,
         };
         let requested = ctx.config.option_switch("force_onscreen_keyboard", false)
-            || ctx
-                .controllers
-                .iter()
-                .any(|pad| pad.guid == ctx.config.selected_controller);
+            || self
+                .selected_controller(ctx.controllers, &ctx.config.selected_controller)
+                .is_some();
         let scale = scaled_resolution(w, h, ctx.config.gui_scale) as f32;
         let keyboard = (typing && requested)
             .then(|| keyboard::Keyboard::new((w / scale).ceil(), (h / scale).ceil()));
@@ -430,6 +431,9 @@ impl GuiState {
                     | Some(Screen::PhotoMode | Screen::HudEditor | Screen::ControllerSetup)
                     | Some(Screen::TextureViewer | Screen::FontViewer | Screen::ModelViewer)
             );
+            if !covered {
+                hud::draw_crosshair(&mut ui, ctx);
+            }
             let hud = ctx.sim.is_some() && !covered && ctx.config.immersive_mode == 0;
             if hud {
                 // The HUD (with the held-item tooltip) keeps rendering behind
@@ -438,6 +442,7 @@ impl GuiState {
                     &mut ui,
                     ctx,
                     held_alpha,
+                    self.hud.option_feedback(),
                     (self.hud.show_f3 || ctx.config.option_switch("show_debug_screen", false))
                         && screen.is_none(),
                 );
@@ -564,5 +569,17 @@ mod tests {
         assert!(!g.sim_paused() && !g.shows_hand());
         g.stack = vec![Screen::Pause];
         assert!(g.sim_paused() && g.shows_hand());
+    }
+
+    #[test]
+    fn chat_and_sign_editing_pause_the_local_simulation() {
+        let mut gui = GuiState::default();
+        for screen in [Screen::Chat, Screen::SignEdit] {
+            gui.push(screen);
+            assert!(gui.sim_paused());
+            assert!(gui.shows_hand());
+            gui.pop();
+            assert!(!gui.sim_paused());
+        }
     }
 }

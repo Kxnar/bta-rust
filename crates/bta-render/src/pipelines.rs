@@ -15,8 +15,10 @@ pub(crate) struct Pipelines {
     pub(crate) water_depth: RenderPipeline,
     pub(crate) custom_water_depth: RenderPipeline,
     pub(crate) custom: RenderPipeline,
+    pub(crate) leaves: RenderPipeline,
     pub(crate) custom_water: RenderPipeline,
     pub(crate) ui: RenderPipeline,
+    pub(crate) ui_model: RenderPipeline,
     pub(crate) invert: RenderPipeline,
     pub(crate) lines: RenderPipeline,
     pub(crate) boxes: RenderPipeline,
@@ -211,7 +213,7 @@ impl Pipelines {
             VertexStepMode::Vertex,
             &MODEL_ATTR,
         );
-        const UI_ATTR: [VertexAttribute; 6] = vertex_attr_array![0=>Float32x4,1=>Float32x4,2=>Unorm8x4,3=>Uint32,4=>Uint32,5=>Float32x2];
+        const UI_ATTR: [VertexAttribute; 7] = vertex_attr_array![0=>Float32x4,1=>Float32x4,2=>Unorm8x4,3=>Uint32,4=>Uint32,5=>Float32x2,6=>Float32x4];
         let ui_layout = vertices(
             size_of::<Sprite>() as u64,
             VertexStepMode::Instance,
@@ -327,6 +329,17 @@ impl Pipelines {
                 tri,
                 custom_layout.clone(),
             ),
+            leaves: make(
+                &terrain,
+                "custom",
+                "solid",
+                PipelineSpec {
+                    cull: Some(Face::Back),
+                    ..opaque
+                },
+                tri,
+                custom_layout.clone(),
+            ),
             custom_water: make(&terrain, "custom", "transparent", alpha, tri, custom_layout),
             ui: make(
                 &ui_module,
@@ -334,6 +347,17 @@ impl Pipelines {
                 "ui_fs",
                 PipelineSpec {
                     depth: CompareFunction::Always,
+                    ..alpha
+                },
+                tri,
+                ui_layout.clone(),
+            ),
+            ui_model: make(
+                &ui_module,
+                "ui_vs",
+                "ui_fs",
+                PipelineSpec {
+                    depth_write: true,
                     ..alpha
                 },
                 tri,

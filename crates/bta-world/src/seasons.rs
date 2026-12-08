@@ -28,7 +28,7 @@ impl SeasonConfig {
 }
 const SEASONS: [Season; 4] = [Season::Spring, Season::Summer, Season::Fall, Season::Winter];
 const DAYS: [f32; 4] = [0.5, 0.6, 0.5, 0.3];
-pub(crate) const SEASON_TICKS: i64 = 14 * 24000;
+pub const SEASON_TICKS: i64 = 14 * 24000;
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SeasonState {
     pub time: i64,

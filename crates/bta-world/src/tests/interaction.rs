@@ -2,6 +2,310 @@ use super::*;
 use crate::inventory;
 
 #[test]
+fn fresh_click_uses_the_slot_before_the_same_tick_slot_keybind() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(3.5, 7., 3.5);
+    sim.world.set_block(p(3, 8, 5), STONE, 0);
+    sim.inventory.slots[0] = Some(ItemStack::new(COBBLE_STONE, 1));
+    sim.inventory.slots[1] = Some(ItemStack::new(DIRT, 1));
+    sim.step(InputFrame {
+        commands: vec![InputCommand::SelectHotbar(1)],
+        use_pressed: true,
+        defer_hotbar_controls: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(sim.world.block(p(3, 8, 4)), COBBLE_STONE);
+    assert_eq!(sim.inventory.selected, 1);
+    assert_eq!(sim.inventory.held(), Some(ItemStack::new(DIRT, 1)));
+}
+
+#[test]
+fn acid_bucket_collects_a_source_and_pours_next_to_the_solid_hit() {
+    use crate::bucket::BucketContent;
+
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(3.5, 7., 3.5);
+    let source = p(3, 8, 5);
+    sim.world.set_block(p(3, 8, 6), STONE, 0);
+    sim.world.set_block(source, FLUID_ACID_STILL, 0);
+    sim.inventory.slots[0] = Some(ItemStack::new(BUCKET_STEEL, 1));
+    let right_click = InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    };
+    sim.step(right_click.clone()).unwrap();
+    assert_eq!(sim.world.block(source), AIR);
+    assert_eq!(
+        sim.inventory.held().unwrap().bucket_contents(),
+        Some((BucketContent::Acid, 1))
+    );
+    sim.step(right_click).unwrap();
+    assert_eq!(sim.world.block(source), FLUID_ACID_FLOWING);
+    assert_eq!(sim.inventory.held().unwrap().bucket_contents(), None);
+}
+
+#[test]
+fn standing_chest_use_takes_priority_over_a_filled_bucket() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(3.5, 7., 3.5);
+    let chest = p(3, 8, 5);
+    sim.world.set_block(chest, CHEST_PLANKS_OAK, 2);
+    let lava = ItemStack::new(BUCKET_STEEL, 1).filled_bucket("minecraft:lava", 2);
+    sim.inventory.slots[0] = lava;
+    sim.step(InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(sim.screen, Some(crate::sim::Screen::Chest(chest)));
+    assert_eq!(sim.inventory.held(), lava);
+    assert_eq!(sim.world.block(p(3, 8, 4)), AIR);
+}
+
+#[test]
+fn crouched_empty_hand_cake_use_heals_and_swings() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(3.5, 7., 3.5);
+    sim.player.health = 15;
+    let cake = p(3, 8, 5);
+    sim.world.set_block(cake.offset(Direction::Down), STONE, 0);
+    sim.world.set_block(cake, CAKE, 0);
+    sim.step(InputFrame {
+        sneak: true,
+        use_pressed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(sim.player.health, 18);
+    assert_eq!(sim.world.meta(cake), 1);
+    for _ in 0..2 {
+        sim.step(InputFrame {
+            sneak: true,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    assert!(sim.player.swing_progress > 0.0);
+}
+
+#[test]
+fn edible_buckets_consume_one_charge_and_use_independent_healing_clocks() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(8., 14., 8.);
+    sim.player.creative = true;
+    let right_click = InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    };
+    let milk = ItemStack::new(BUCKET_STEEL, 1)
+        .filled_bucket("minecraft:milk", 2)
+        .unwrap();
+    sim.inventory.slots[0] = Some(milk);
+    sim.step(right_click.clone()).unwrap();
+    assert_eq!(
+        sim.inventory.held(),
+        milk.filled_bucket("minecraft:milk", 1)
+    );
+
+    sim.player.health = 10;
+    for bucket in [BUCKET_IRON, BUCKET_STEEL] {
+        sim.inventory.slots[0] = ItemStack::new(bucket, 1).filled_bucket("minecraft:icecream", 1);
+        sim.step(right_click.clone()).unwrap();
+        assert_eq!(sim.inventory.held(), Some(ItemStack::new(bucket, 1)));
+    }
+    assert_eq!(sim.player.queued_healing(), 30);
+    for _ in 0..3 {
+        sim.step(InputFrame::default()).unwrap();
+    }
+    assert_eq!(sim.player.health, 11);
+    sim.step(InputFrame::default()).unwrap();
+    assert_eq!(sim.player.health, 12);
+}
+
+#[test]
+fn pick_uses_long_reach_and_moves_the_smallest_exact_stack() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(3.5, 7., 3.5);
+    let target = p(3, 8, 12);
+    sim.world.set_block(target, 110, 3);
+    assert!(sim.target().is_none());
+    assert_eq!(sim.pick_target().unwrap().pos, target);
+    sim.inventory.slots[0] = Some(ItemStack::new(STONE, 4));
+    sim.inventory.slots[12] = Some(ItemStack {
+        id: 110,
+        meta: 3,
+        count: 8,
+    });
+    sim.inventory.slots[13] = Some(ItemStack {
+        id: 110,
+        meta: 3,
+        count: 2,
+    });
+    sim.step(InputFrame {
+        commands: vec![InputCommand::PickBlock { pos: [3, 8, 12] }],
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(sim.inventory.selected, 1);
+    assert_eq!(
+        sim.inventory.held(),
+        Some(ItemStack {
+            id: 110,
+            meta: 3,
+            count: 2
+        })
+    );
+    assert!(sim.inventory.slots[13].is_none());
+}
+
+#[test]
+fn opening_mining_hit_uses_a_door_only_without_a_mining_tool() {
+    for (tool, opened) in [(None, true), (Some(TOOL_PICKAXE_IRON), false)] {
+        let mut sim = Sim::new(flat()).unwrap();
+        sim.player.position = DVec3::new(3.5, 7., 3.5);
+        let door = p(3, 8, 5);
+        sim.world.blocks.palette.extend([590, 591]);
+        sim.world.set_block(door.offset(Direction::Down), STONE, 0);
+        sim.world.set_block(door, 590, 1);
+        sim.world.set_block(door.offset(Direction::Up), 591, 1);
+        sim.inventory.slots[0] = tool.map(|id| ItemStack::new(id, 1));
+        sim.step(InputFrame {
+            attack_held: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(sim.world.meta(door) & 4 != 0, opened);
+        assert!(sim.mining.is_some());
+    }
+}
+
+#[test]
+fn mining_progress_is_preserved_when_attack_input_is_suppressed_or_player_carries() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(3.5, 7., 3.5);
+    let target = p(3, 8, 5);
+    sim.world.set_block(target, STONE, 0);
+    let attack = InputFrame {
+        attack_held: true,
+        ..Default::default()
+    };
+    sim.step(attack.clone()).unwrap();
+    let before = sim.mining.unwrap().progress;
+    for _ in 0..12 {
+        sim.step(InputFrame {
+            attack_suppressed: true,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    assert_eq!(sim.mining.unwrap().progress, before);
+    sim.player.held_object = Some(crate::HeldObject {
+        block: DIRT,
+        meta: 0,
+        entity: None,
+    });
+    sim.step(attack.clone()).unwrap();
+    assert_eq!(sim.mining.unwrap().progress, before);
+    assert_eq!(sim.player.swing_progress, 0.0);
+    sim.player.held_object = None;
+    sim.step(attack).unwrap();
+    assert!(sim.mining.unwrap().progress > before);
+}
+
+#[test]
+fn creative_food_heals_without_consuming_and_ice_skates_swap_with_boots() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(8., 14., 8.);
+    sim.player.creative = true;
+    sim.player.health = 12;
+    let use_item = InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    };
+    let apple = ItemStack::new(FOOD_APPLE, 2);
+    sim.inventory.slots[0] = Some(apple);
+    sim.step(use_item.clone()).unwrap();
+    assert!(sim.player.health + sim.player.remaining_healing() > 12);
+    assert_eq!(sim.inventory.held(), Some(apple));
+
+    let leather_boots = ItemStack::new(16429, 1);
+    let skates = ItemStack::new(ICE_SKATES, 1);
+    sim.player.armor[3] = Some(leather_boots);
+    sim.inventory.slots[0] = Some(skates);
+    sim.step(use_item).unwrap();
+    assert_eq!(sim.player.armor[3], Some(skates));
+    assert_eq!(sim.inventory.held(), Some(leather_boots));
+}
+
+#[test]
+fn seed_target_can_be_the_side_adjacent_to_the_hit_block() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(3.5, 7., 3.5);
+    sim.world.blocks.palette.extend([690, 700]);
+    sim.world.set_block(p(3, 8, 6), STONE, 0);
+    sim.world.set_block(p(3, 7, 5), 700, 0);
+    sim.inventory.slots[0] = Some(ItemStack::new(SEEDS_WHEAT, 2));
+    sim.step(InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(sim.world.block(p(3, 8, 5)), 690);
+    assert_eq!(sim.inventory.held(), Some(ItemStack::new(SEEDS_WHEAT, 1)));
+}
+
+#[test]
+fn right_click_swings_when_java_accepts_a_block_action() {
+    let cases = [
+        (90, 0, None, true),
+        (DOOR_PLANKS_OAK_BOTTOM, 1, None, true),
+        (TRAPDOOR_PLANKS_OAK, 4, None, true),
+        (592, 1, None, false),
+        (LEVER_COBBLE_STONE, 1, None, true),
+        (WORKBENCH, 0, None, true),
+        (CHEST_PLANKS_OAK, 0, None, true),
+        (WORKBENCH, 0, Some(16460), true),
+        (STONE, 0, None, false),
+        (STONE, 0, Some(16460), false),
+        (STONE, 0, Some(16474), true),
+        (AIR, 0, None, false),
+    ];
+    for (block, meta, held, swings) in cases {
+        let mut sim = Sim::with_registry(flat(), Arc::new(registry())).unwrap();
+        sim.player.position = DVec3::new(3.5, 7., 3.5);
+        let target = p(3, 8, 5);
+        sim.world.blocks.palette.extend([block, block + 1]);
+        sim.world
+            .set_block(target.offset(Direction::Down), STONE, 0);
+        sim.world
+            .set_block(target.offset(Direction::West), STONE, 0);
+        sim.world.set_block(target, block, meta);
+        if matches!(block, DOOR_PLANKS_OAK_BOTTOM | 592) {
+            sim.world
+                .set_block(target.offset(Direction::Up), block + 1, meta);
+        }
+        if block == LEVER_COBBLE_STONE {
+            sim.player.position.x = 3.2;
+        }
+        sim.inventory.slots[0] = held.map(|id| ItemStack::new(id, 1));
+        sim.step(InputFrame {
+            use_pressed: true,
+            ..Default::default()
+        })
+        .unwrap();
+        for _ in 0..2 {
+            sim.step(Default::default()).unwrap();
+        }
+        assert_eq!(sim.player.swing_progress > 0., swings, "{block}, {held:?}");
+        if block == WORKBENCH {
+            assert_eq!(sim.screen, Some(crate::sim::Screen::Workbench(target)));
+            assert_eq!(sim.inventory.held().map(|stack| stack.id), held);
+        }
+    }
+}
+
+#[test]
 fn seat_item_places_and_swings() {
     let mut sim = Sim::with_registry(flat(), Arc::new(registry())).unwrap();
     sim.world.blocks.palette.push(611);
@@ -127,8 +431,11 @@ fn creative_placement_overlap_and_interactions() {
         ..Default::default()
     };
     s.world.set_block(p(4, 8, 6), LEVER_COBBLE_STONE, 5);
+    assert!(s.target().is_none());
+    s.player.pitch = 3.;
     s.step(use_key.clone()).unwrap();
     assert_eq!(s.world.meta(p(4, 8, 6)), 21);
+    s.player.pitch = 0.;
     s.world.set_block(p(4, 8, 6), DOOR_PLANKS_OAK_TOP, 1);
     s.world.set_block(p(4, 7, 6), DOOR_PLANKS_OAK_BOTTOM, 1);
     s.step(use_key.clone()).unwrap();
@@ -192,6 +499,75 @@ fn tools_mining_levels_and_drops() {
     );
     assert_eq!(drop(GRASS, hand, &mut rng), Some(ItemStack::new(DIRT, 1)));
     assert_eq!(drop(GLASS, iron, &mut rng), None);
+}
+
+#[test]
+fn boneshale_strength_depends_on_the_mined_face() {
+    use crate::inventory::MiningProperties;
+    let reg = inventory::fallback_registry();
+    let hardness = BlockTable::default().hardness(BONESHALE);
+    let iron = Some(ItemStack::new(TOOL_PICKAXE_IRON, 1));
+    let proper = MiningProperties::for_block(&reg, BONESHALE, iron);
+    let improper = MiningProperties::for_block(&reg, BONESHALE, None);
+    for face in Direction::ALL {
+        let data = face as u8;
+        assert_eq!(
+            proper.block_progress(BONESHALE, data, face, hardness, 1.),
+            0.0125
+        );
+        assert_eq!(
+            proper.block_progress(BONESHALE, data, face.opposite(), hardness, 1.),
+            6. / (16. * 66.6) / 30.
+        );
+        assert_eq!(
+            improper.block_progress(BONESHALE, data, face, hardness, 25.),
+            1. / 16. / 30.
+        );
+    }
+}
+
+#[test]
+fn hoes_swords_and_shears_apply_their_break_callbacks() {
+    use crate::inventory::{MiningProperties, harvest_drop};
+    let reg = inventory::fallback_registry();
+    let mut inventory = Inventory::default();
+    let mut rng = bta_core::rng::JavaRandom::new(4096);
+
+    inventory.slots[0] = Some(ItemStack::new(16420, 1));
+    assert_eq!(
+        MiningProperties::for_block(&reg, LEAVES_OAK, inventory.held()).speed,
+        6.
+    );
+    assert!(inventory.hoe_seed_drop(TALLGRASS_FERN, &mut rng));
+    inventory.wear_tool(0., TALLGRASS_FERN, true, &reg);
+    assert_eq!(inventory.held().unwrap().meta, 1);
+
+    inventory.slots[0] = Some(ItemStack::new(16395, 1));
+    assert_eq!(
+        MiningProperties::for_block(&reg, DIRT, inventory.held()).speed,
+        1.5
+    );
+    assert_eq!(
+        harvest_drop(&reg, COBWEB, 0, inventory.held(), &mut rng),
+        Some(ItemStack::new(16415, 1))
+    );
+    inventory.wear_tool(4., COBWEB, false, &reg);
+    assert_eq!(inventory.held().unwrap().meta, 2);
+
+    inventory.slots[0] = Some(ItemStack::new(16528, 1));
+    assert_eq!(
+        MiningProperties::for_block(&reg, 110, inventory.held()).speed,
+        10.
+    );
+    assert_eq!(
+        harvest_drop(&reg, LEAVES_OAK, 0, inventory.held(), &mut rng),
+        Some(ItemStack::new(LEAVES_OAK, 1))
+    );
+    // Tall grass triggers the shears callback at zero hardness.
+    inventory.wear_tool(0., TALLGRASS, false, &reg);
+    assert_eq!(inventory.held().unwrap().meta, 1);
+    inventory.wear_tool(0.5, DIRT, false, &reg);
+    assert_eq!(inventory.held().unwrap().meta, 1);
 }
 
 #[test]
@@ -309,8 +685,9 @@ fn painting_places_selected_art_or_opens_the_picker() {
         Some(&bta_core::nbt::NbtTag::String("Kebab".into()))
     );
     assert_eq!(e.pose.yaw, 0.0);
+    let java_wall_inset = 4.9700000286102295;
     assert!(
-        (e.pose.position - DVec3::new(4.5, 8.5, 4.97)).length() < 1e-9,
+        (e.pose.position - DVec3::new(4.5, 8.5, java_wall_inset)).length() < 1e-9,
         "{:?}",
         e.pose.position
     );
@@ -327,7 +704,7 @@ fn painting_places_selected_art_or_opens_the_picker() {
     let art = s.painting_art();
     s.world.set_block(p(8, 8, 5), STONE, 0);
     let at = sim::painting_position(p(8, 8, 5), 0, art);
-    assert!((at - DVec3::new(8.0, 9.0, 4.97)).length() < 1e-9);
+    assert!((at - DVec3::new(8.0, 9.0, java_wall_inset)).length() < 1e-9);
     assert!(!s.painting_can_stay(at, 0, art));
     for (x, y) in [(7, 8), (7, 9), (8, 9)] {
         s.world.set_block(p(x, y, 5), STONE, 0);
@@ -469,4 +846,136 @@ fn pebble_use_accumulates_then_throws_and_breaks_back_into_items() {
             .render_states()
             .any(|e| e.kind == EntityKind::Dropped(ItemStack::new(AMMO_PEBBLE, 3)))
     );
+}
+
+#[test]
+fn jukebox_insertion_and_ejection_emit_record_events() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(4.5, 7., 4.5);
+    let pos = p(4, 8, 7);
+    sim.world.set_block(pos, JUKEBOX, 0);
+    let click = InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    };
+
+    for (id, event) in [
+        (18384, "record.13"),
+        (18385, "record.cat"),
+        (18386, "record.blocks"),
+        (18387, "record.chirp"),
+        (18388, "record.far"),
+        (18389, "record.mall"),
+        (18390, "record.mellohi"),
+        (18391, "record.stal"),
+        (18392, "record.strad"),
+        (18393, "record.ward"),
+        (18394, "record.wait"),
+        (18395, "record.dog"),
+    ] {
+        sim.inventory.slots[0] = Some(ItemStack::new(id, 1));
+        let insert = sim.step(click.clone()).unwrap();
+        assert!(insert.contains(&SimEvent::Record {
+            pos,
+            event: Some(event)
+        }));
+        assert!(sim.inventory.held().is_none());
+        assert_eq!(sim.world.meta(pos), 1);
+        assert_eq!(sim.world.container(pos), Some(Container::Jukebox(Some(id))));
+
+        let eject = sim.step(click.clone()).unwrap();
+        assert!(eject.contains(&SimEvent::Record { pos, event: None }));
+        assert_eq!(sim.world.meta(pos), 0);
+        assert_eq!(sim.world.container(pos), Some(Container::Jukebox(None)));
+    }
+
+    sim.inventory.slots[0] = Some(ItemStack::new(18385, 1));
+    sim.step(click).unwrap();
+    sim.player.creative = true;
+    let broken = sim
+        .step(InputFrame {
+            attack_held: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(broken.contains(&SimEvent::Record { pos, event: None }));
+    assert!(broken.contains(&SimEvent::BlockBroken { pos, id: JUKEBOX }));
+}
+
+#[test]
+fn snowballs_emit_the_throwers_entity_sound() {
+    let mut sim = Sim::new(World::new(42 ^ 0x5eed, WorldType::Flat)).unwrap();
+    sim.player.position = DVec3::new(4.5, 7., 4.5);
+    sim.inventory.slots[0] = Some(ItemStack::new(16460, 1));
+    sim.step(InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    })
+    .unwrap();
+
+    let cue = sim
+        .entity_sounds()
+        .iter()
+        .find(|cue| cue.key == "random.bow")
+        .unwrap();
+    assert_eq!(cue.position, sim.player.position);
+    assert_eq!(cue.volume, 0.5);
+    assert_eq!(cue.pitch, 0.36662757);
+    assert!(
+        sim.interaction_sounds()
+            .iter()
+            .all(|(_, key)| *key != "random.bow")
+    );
+}
+
+#[test]
+fn lever_toggle_and_button_release_report_switch_states() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(4.5, 7., 4.5);
+    let pos = p(4, 8, 7);
+    sim.world.set_block(p(4, 8, 8), STONE, 0);
+    sim.world.set_block(pos, LEVER_COBBLE_STONE, 4);
+    let click = InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    };
+    sim.step(click.clone()).unwrap();
+    assert_eq!(sim.switch_sounds(), [(pos, true)]);
+    sim.step(click.clone()).unwrap();
+    assert_eq!(sim.switch_sounds(), [(pos, false)]);
+
+    sim.world.set_block(pos, BUTTON_STONE, 4);
+    sim.step(click).unwrap();
+    assert_eq!(sim.switch_sounds(), [(pos, true)]);
+    let mut release = false;
+    for _ in 0..=20 {
+        sim.step(Default::default()).unwrap();
+        release |= sim.switch_sounds().contains(&(pos, false));
+    }
+    assert!(release);
+}
+
+#[test]
+fn flower_placement_sets_permanent_and_keeps_stem_count() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(4.5, 7., 4.5);
+    sim.player.pitch = 35.;
+    let plant = p(4, 7, 6);
+    sim.world.set_block(plant.offset(Direction::Down), GRASS, 0);
+    sim.inventory.slots[0] = Some(ItemStack {
+        id: FLOWER_YELLOW,
+        count: 1,
+        meta: 32,
+    });
+    let events = sim
+        .step(InputFrame {
+            use_pressed: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(events.contains(&SimEvent::BlockPlaced {
+        pos: plant,
+        id: FLOWER_YELLOW
+    }));
+    assert_eq!(sim.world.meta(plant), 160);
 }

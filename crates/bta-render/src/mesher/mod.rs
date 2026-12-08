@@ -1,5 +1,6 @@
 mod fluids;
 mod geometry;
+pub(crate) use geometry::face_uvs;
 mod lighting;
 mod tint;
 use crate::mesh::*;
@@ -10,7 +11,7 @@ use bta_assets::{
 use bta_world::{BlockTable, SeasonState, SectionNeighborhood, SectionPos, ids::*};
 use crossbeam_channel::{Receiver, Sender};
 use glam::{Quat, Vec3};
-use lighting::{cell_ao, max_light, render_light, smooth};
+use lighting::{cell_ao, max_light, raise_block_light, render_light, smooth};
 use std::{
     cell::RefCell,
     sync::{
@@ -208,7 +209,7 @@ impl BlockMesh<'_> {
                         (270..=271, 270..=271) | (272..=273, 272..=273)
                     )))
             || (self.visual.archetype == Archetype::Cube
-                && self.visual.render_layer == 1
+                && (self.visual.render_layer == 1 || matches!(self.id, 190..=192))
                 && self.id == n.id)
     }
     fn transparent(&self) -> bool {
@@ -459,6 +460,266 @@ impl MeshWorkerPool {
 mod tests {
     use super::*;
 
+    fn model_fixture_mesh(
+        assets: &PreparedAssets,
+        table: &BlockTable,
+        id: u16,
+        meta: u8,
+    ) -> SectionMesh {
+        use bta_core::chunk::{ChunkData, ChunkSection};
+        use bta_world::{World, WorldType};
+
+        let mut section = ChunkSection::new(0);
+        section.set_block(8, 8, 8, id);
+        section.set_meta(8, 8, 8, meta);
+        let mut chunk = ChunkData::default();
+        chunk.sections[0] = Some(Box::new(section));
+        let mut world = World::new(0, WorldType::Empty);
+        world.insert_chunk(chunk, false);
+        let neighborhood = world.snapshot_section_3x3(SectionPos::default()).unwrap();
+        mesh_section_lit(
+            &neighborhood,
+            assets,
+            table,
+            SeasonState::new(0),
+            MeshOptions::default(),
+            true,
+        )
+    }
+
+    #[test]
+    fn shaded_leaf_faces_keep_the_model_winding() {
+        use bta_assets::models::LeavesQuality::{Fancy, Smart};
+        use bta_core::chunk::{ChunkData, ChunkSection};
+        use bta_world::{World, WorldType};
+
+        let Some(cache) = bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
+        else {
+            return;
+        };
+        let assets = PreparedAssets::load(&cache).unwrap();
+        let table = BlockTable::from_registry(&assets.registry);
+        let mut section = ChunkSection::new(0);
+        section.set_block(8, 8, 8, 290);
+        section.set_block(9, 9, 8, 290);
+        let mut chunk = ChunkData::default();
+        chunk.sections[0] = Some(Box::new(section));
+        let mut world = World::new(0, WorldType::Empty);
+        world.insert_chunk(chunk, false);
+        let neighborhood = world.snapshot_section_3x3(SectionPos::default()).unwrap();
+
+        for quality in [Fancy, Smart] {
+            let mesh = mesh_section_lit(
+                &neighborhood,
+                &assets,
+                &table,
+                SeasonState::new(0),
+                MeshOptions {
+                    leaves_quality: quality,
+                    ..Default::default()
+                },
+                true,
+            );
+            let mut normals = Vec::new();
+            for tri in mesh.leaf_faces.as_chunks::<3>().0 {
+                let [a, b, c] = std::array::from_fn(|i| Vec3::from(tri[i].pos));
+                if a.y == 9. && b.y == 9. && c.y == 9. && (a.x + b.x + c.x) < 27. {
+                    normals.push((b - a).cross(c - a).y);
+                }
+            }
+            assert!(normals.contains(&1.));
+            assert_eq!(normals.contains(&-1.), quality == Smart);
+        }
+    }
+
+    #[test]
+    fn glass_seams_cull_without_changing_emissive_corner_occlusion() {
+        use bta_core::chunk::{ChunkData, ChunkSection};
+        use bta_world::{World, WorldType};
+
+        let Some(cache) = bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
+        else {
+            return;
+        };
+        let assets = PreparedAssets::load(&cache).unwrap();
+        let table = BlockTable::from_registry(&assets.registry);
+        for glass in [190, 192] {
+            let mut section = ChunkSection::new(0);
+            section.set_block(8, 8, 8, glass);
+            section.set_block(9, 8, 8, glass);
+            let mut chunk = ChunkData::default();
+            chunk.sections[0] = Some(Box::new(section));
+            let mut world = World::new(0, WorldType::Empty);
+            world.insert_chunk(chunk, false);
+            let neighborhood = world.snapshot_section_3x3(SectionPos::default()).unwrap();
+            let mesh = mesh_section_lit(
+                &neighborhood,
+                &assets,
+                &table,
+                SeasonState::new(0),
+                MeshOptions {
+                    greedy_meshing: false,
+                    ..Default::default()
+                },
+                true,
+            );
+            assert_eq!(
+                mesh.quads.len() * 6 + mesh.custom_opaque.len(),
+                60,
+                "glass {glass}"
+            );
+        }
+        for block in [820, 821, 827] {
+            assert!(table.is_opaque(block));
+            assert_eq!(cell_ao(block, true, true), 0);
+        }
+        assert_eq!(cell_ao(822, true, true), 10); // Solid rubyglass block has ordinary AO.
+    }
+
+    #[test]
+    fn attached_log_uses_the_rotated_end_faces_and_plates_use_pressed_world_models() {
+        let Some(cache) = bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
+        else {
+            return;
+        };
+        let assets = PreparedAssets::load(&cache).unwrap();
+        let table = BlockTable::from_registry(&assets.registry);
+        let mesh = |id, meta| model_fixture_mesh(&assets, &table, id, meta);
+        let end = assets.atlas.layer("minecraft:block/log/oak_top");
+        assert_ne!(end, 0);
+        for (meta, axis) in [(1, 2), (2, 0)] {
+            let log = mesh(280, meta);
+            let ends = log
+                .custom_opaque
+                .iter()
+                .filter(|v| v.tex_layer == u32::from(end))
+                .collect::<Vec<_>>();
+            assert_eq!(ends.len(), 12);
+            for pos in [8., 9.] {
+                assert_eq!(ends.iter().filter(|v| v.pos[axis] == pos).count(), 6);
+            }
+        }
+        let v = assets.visuals.get(1104, 0);
+        let inventory = assets.visuals.model(v).unwrap();
+        let idle = assets.visuals.attached_model(v, 0).unwrap();
+        let active = assets.visuals.attached_model(v, 1).unwrap();
+        assert_eq!(
+            [inventory, idle, active].map(|m| m.elements[0].to[1]),
+            [4., 1., 0.5]
+        );
+        // East-mounted pressed plate occupies the final thirty-second at X=9.
+        let plate = mesh(1104, 11);
+        let coords: Vec<f32> = plate.custom_opaque.iter().map(|v| v.pos[0]).collect();
+        assert!(coords.contains(&8.96875) && coords.contains(&9.));
+        assert!(coords.iter().all(|&x| (8.96875..=9.).contains(&x)));
+    }
+
+    #[test]
+    fn attached_mesh_bounds_match_the_pinned_client_when_supplied() {
+        let Some(cases) = std::env::var_os("BTA_ATTACHED_MODEL_ORACLE") else {
+            return;
+        };
+        let cache =
+            bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root()).unwrap();
+        let assets = PreparedAssets::load(&cache).unwrap();
+        let table = BlockTable::from_registry(&assets.registry);
+        let text = std::fs::read_to_string(cases).unwrap();
+        let mut checked = 0;
+        for row in text.lines().filter(|line| line.starts_with("bounds ")) {
+            let mut fields = row.split_whitespace().skip(1);
+            let id = fields.next().unwrap().parse().unwrap();
+            let meta = fields.next().unwrap().parse().unwrap();
+            let vertices: usize = fields.next().unwrap().parse().unwrap();
+            let mesh = model_fixture_mesh(&assets, &table, id, meta);
+            let quads = mesh.quads.iter().chain(&mesh.translucent_quads);
+            let custom = mesh.custom_opaque.iter().chain(&mesh.custom_translucent);
+            assert_eq!(
+                quads.clone().count() * 4 + custom.clone().count() / 6 * 4,
+                vertices,
+                "{row}"
+            );
+            checked += 1;
+            if vertices == 0 {
+                continue;
+            }
+            let mut lo = Vec3::splat(f32::INFINITY);
+            let mut hi = Vec3::splat(f32::NEG_INFINITY);
+            for q in quads {
+                let q = q.unpack();
+                let min = Vec3::from_array(q.origin.map(|n| f32::from(n) / 16.));
+                let [_, u, v] = AXES[usize::from(q.direction)];
+                let mut max = min;
+                max[u] += f32::from(q.size[0]) / 16.;
+                max[v] += f32::from(q.size[1]) / 16.;
+                lo = lo.min(min);
+                hi = hi.max(max);
+            }
+            for v in custom {
+                let pos = Vec3::from_array(v.pos);
+                lo = lo.min(pos);
+                hi = hi.max(pos);
+            }
+            for (actual, expected) in lo.to_array().into_iter().chain(hi.to_array()).zip(fields) {
+                let expected: f32 = expected.parse().unwrap();
+                assert!(
+                    (actual - expected).abs() < 2e-6,
+                    "{row}: {actual} != {expected}"
+                );
+            }
+        }
+        assert!(checked > 0);
+        eprintln!("{checked} attached model bounds cases compared to BTA 8.0.1");
+    }
+
+    #[test]
+    fn wet_pumice_uses_full_ao_on_the_overlay_and_full_emission_on_the_lava() {
+        use bta_core::chunk::{ChunkData, ChunkSection};
+        use bta_world::{World, WorldType};
+
+        let Some(cache) = bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
+        else {
+            return;
+        };
+        let assets = PreparedAssets::load(&cache).unwrap();
+        let table = BlockTable::from_registry(&assets.registry);
+        assert_eq!(table.light_emission(233), 9);
+        let mut section = ChunkSection::new(0);
+        section.set_block(8, 8, 8, 233);
+        section.set_block(7, 9, 8, STONE);
+        let mut chunk = ChunkData::default();
+        chunk.sections[0] = Some(Box::new(section));
+        let mut world = World::new(0, WorldType::Empty);
+        world.insert_chunk(chunk, false);
+        let neighborhood = world.snapshot_section_3x3(SectionPos::default()).unwrap();
+        let mesh = mesh_section_lit(
+            &neighborhood,
+            &assets,
+            &table,
+            SeasonState::new(0),
+            MeshOptions::default(),
+            true,
+        );
+        let faces: Vec<_> = mesh
+            .quads
+            .iter()
+            .chain(&mesh.translucent_quads)
+            .map(|q| q.unpack())
+            .filter(|q| q.direction == 1 && q.origin == [128, 144, 128])
+            .collect();
+        let top = |texture| {
+            faces
+                .iter()
+                .find(|q| q.layer == assets.atlas.layer(texture))
+                .unwrap()
+        };
+        let lava = top("minecraft:block/fluid/lava/still");
+        assert_eq!(lava.ao, [0; 4]);
+        assert!(lava.light.iter().all(|n| n & 15 == 15));
+        let overlay = top("minecraft:block/pumice_overlay");
+        assert_eq!(overlay.ao, [1, 0, 0, 1]);
+        assert!(overlay.light.iter().all(|n| n & 15 == 9));
+    }
+
     #[test]
     fn a_solid_edge_occludes_without_averaging_in_its_dark_interior() {
         let mut cells = vec![
@@ -480,11 +741,11 @@ mod tests {
             ao: 10,
         };
         cells[base - 1] = solid;
-        let (light, ao) = smooth(&cells, base, 1);
+        let (light, ao) = smooth(&cells, base, 1, 0, 10.);
         assert_eq!(light, [0xfa; 4]);
         assert_eq!(ao, [1.0, 0.0, 0.0, 1.0]);
         cells[base - 18] = solid;
-        let (light, ao) = smooth(&cells, base, 1);
+        let (light, ao) = smooth(&cells, base, 1, 0, 10.);
         assert_eq!(light, [0xfa; 4]);
         assert_eq!(ao, [3.0, 1.0, 0.0, 1.0]);
     }

@@ -1,6 +1,26 @@
 use super::*;
 
 #[test]
+fn low_ceiling_forces_crouch_and_embedded_glass_pushes_toward_air() {
+    let mut world = flat();
+    let pos = DVec3::new(8.5, 7., 8.5);
+    let input = InputFrame::default();
+    world.set_block(p(8, 8, 8), SLAB_COBBLE_STONE, 2);
+    let mut player = Player::new(pos);
+    player.tick(&world, &input);
+    assert!(player.crouched);
+
+    world.set_block(p(8, 8, 8), AIR, 0);
+    player.tick(&world, &input);
+    assert!(!player.crouched);
+
+    world.set_block(p(8, 7, 8), GLASS, 0);
+    player.tick(&world, &input);
+    assert_eq!(player.position.x, pos.x + f64::from(0.1f32));
+    assert_eq!(player.position.z, pos.z);
+}
+
+#[test]
 fn gravity_step_and_raycast() {
     let mut w = flat();
     let mut player = Player::new(DVec3::new(3.5, 12., 3.5));
@@ -88,6 +108,150 @@ fn swimming_player_can_exit_onto_sand() {
         }
     }
     panic!("player stalled at {:?}", player.position);
+}
+
+#[test]
+fn acid_movement_and_breathing_use_the_pinned_contact_rules() {
+    let mut world = flat();
+    for x in 2..=7 {
+        for z in 2..=7 {
+            for y in 7..=9 {
+                world.set_block(p(x, y, z), FLUID_ACID_STILL, 0);
+            }
+        }
+    }
+    let mut player = Player::new(DVec3::new(4.5, 7., 4.5));
+    player.tick(
+        &world,
+        &InputFrame {
+            forward: 1.,
+            jump: true,
+            ..Default::default()
+        },
+    );
+    assert!((player.position.y - 7.02).abs() < 1e-9);
+    assert!((player.velocity.z - 0.004900000058114529).abs() < 1e-9);
+    assert_eq!(
+        (player.health, player.air_supply, player.velocity.y),
+        (20, 299, 0.)
+    );
+    for _ in 1..80 {
+        player.tick(&world, &InputFrame::default());
+    }
+    assert_eq!((player.health, player.air_supply), (8, 220));
+}
+
+#[test]
+fn water_can_push_a_player_through_head_contact() {
+    let mut world = flat();
+    world.set_block(p(4, 8, 4), FLUID_WATER_FLOWING, 1);
+    world.set_block(p(5, 8, 4), FLUID_WATER_FLOWING, 4);
+    let mut player = Player::new(DVec3::new(4.5, 7., 4.5));
+    player.tick(&world, &InputFrame::default());
+    assert!((player.position.x - 4.514).abs() < 1e-9);
+    assert_eq!(player.velocity, DVec3::new(0.014 * 0.8, -0.02, 0.));
+}
+
+#[test]
+fn shore_step_uses_the_fluid_surface_and_acid_uses_a_smaller_impulse() {
+    let mut world = flat();
+    world.set_block(p(5, 7, 4), STONE, 0);
+    for (fluid, expected) in [(FLUID_WATER_FLOWING, 0.3), (FLUID_ACID_FLOWING, 0.2)] {
+        world.set_block(p(4, 7, 4), fluid, 4);
+        for (height, expected_y) in [(7.1, expected), (7.4, -0.0784)] {
+            let mut player = Player::new(DVec3::new(4.68, height, 4.5));
+            player.velocity.x = 0.1;
+            player.tick(
+                &world,
+                &InputFrame {
+                    strafe: 1.,
+                    ..Default::default()
+                },
+            );
+            assert!((player.velocity.y - expected_y).abs() < 1e-9);
+        }
+    }
+}
+
+#[test]
+fn skates_gain_speed_on_strafe_reversal_and_brake_when_sneaking() {
+    let mut world = flat();
+    for x in 3..=5 {
+        for z in 3..=7 {
+            world.set_block(p(x, 7, z), ICE, 0);
+        }
+    }
+    let mut player = Player::new(DVec3::new(4.5, 8., 4.5));
+    player.velocity.z = 0.25;
+    player.grounded = true;
+    player.armor[3] = Some(ItemStack::new(16527, 1));
+    for strafe in [1., -1.] {
+        player.tick(
+            &world,
+            &InputFrame {
+                strafe,
+                ..Default::default()
+            },
+        );
+    }
+    assert!((player.velocity.z - 0.270025000372529).abs() < 1e-9);
+    let before = player.velocity.z;
+    player.tick(
+        &world,
+        &InputFrame {
+            sneak: true,
+            ..Default::default()
+        },
+    );
+    assert!((player.velocity.z - before * 0.99 * 0.8).abs() < 1e-9);
+}
+
+#[test]
+fn chainlink_and_aligned_open_trapdoors_can_be_climbed() {
+    let mut world = flat();
+    let feet = p(4, 8, 4);
+    world.set_block(feet.offset(Direction::Down), 70, 2);
+    for (id, meta, climbs) in [
+        (890, 0, true),
+        (892, 0, false),
+        (570, 4, true),
+        (570, 5, false),
+        (573, 148, true),
+        (570, 0, false),
+    ] {
+        world.set_block(feet, id, meta);
+        let mut player = Player::new(DVec3::new(4.5, 8., 4.5));
+        player.velocity.y = 0.1;
+        player.tick(
+            &world,
+            &InputFrame {
+                jump: true,
+                ..Default::default()
+            },
+        );
+        let expected = if climbs { 0.1666 } else { 0.0196 };
+        assert!((player.velocity.y - expected).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn head_and_side_fire_touch_the_player_but_unreached_panels_do_not() {
+    let mut world = flat();
+    for (block, start) in [
+        (p(5, 7, 4), DVec3::new(4.8, 7., 4.5)),
+        (p(4, 8, 4), DVec3::new(4.5, 7., 4.5)),
+    ] {
+        world.set_block(block, FIRE, 0);
+        let mut player = Player::new(start);
+        player.tick(&world, &InputFrame::default());
+        assert_eq!((player.health, player.fire_ticks), (19, 1));
+        world.set_block(block, AIR, 0);
+    }
+    world.set_block(p(5, 8, 4), FIRE, 0);
+    world.set_block(p(6, 8, 4), PLANKS_OAK, 0);
+    let mut player = Player::new(DVec3::new(4.8, 7., 4.5));
+    player.tick(&world, &InputFrame::default());
+    assert_eq!((player.health, player.fire_ticks), (20, 0));
 }
 
 #[test]

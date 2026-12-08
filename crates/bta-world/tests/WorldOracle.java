@@ -158,6 +158,36 @@ class WorldOracle {
             lightmap(world, output);
             return;
         }
+        if (args[0].equals("cactus_mob_contact")) {
+            loaded.put(new Pos(0, 0), new Chunk(world, 0, 0));
+            world.isClientSide = false;
+            world.setBlockAndMetadata(8, 79, 8, Blocks.SAND.id(), 0);
+            world.setBlockAndMetadata(8, 80, 8, Blocks.CACTUS.id(), 0);
+            for (var mob : new net.minecraft.core.entity.Mob[] {
+                    new net.minecraft.core.entity.animal.MobCow(world),
+                    new net.minecraft.core.entity.monster.MobZombie(world),
+                    new net.minecraft.core.entity.animal.MobSquid(world),
+                    new net.minecraft.core.entity.animal.MobButterfly(world)}) {
+                int start = mob.getHealth();
+                mob.setPos(7, 80, 8.5);
+                double halfWidth = (mob.bb.maxX() - mob.bb.minX()) / 2;
+                mob.setPos(8 - halfWidth + 0.0005, 80, 8.5);
+                mob.move(0, 0, 0);
+                output.printf("%d", start - mob.getHealth());
+                mob.move(0.2, 0, 0);
+                output.printf(" %d", start - mob.getHealth());
+                if (mob instanceof net.minecraft.core.entity.animal.MobSquid) {
+                    for (int tick = 1; tick <= 10; tick++) {
+                        mob.baseTick();
+                        mob.move(0, 0, 0);
+                        if (tick >= 9)
+                            output.printf(" %d", start - mob.getHealth());
+                    }
+                }
+                output.println();
+            }
+            return;
+        }
         if (args[0].equals("survival") || args[0].equals("lifecycle")) {
             loaded.put(new Pos(0, 0), new Chunk(world, 0, 0));
             survival(world, output, spawned, args[0].equals("lifecycle"));
@@ -674,8 +704,7 @@ class WorldOracle {
             for (int id : new int[] {0, 16398, 16402, 16385, 16406, 16413, 16495, 16399, 16414, 16384, 16412}) {
                 var item = id == 0 ? null : new net.minecraft.core.item.ItemStack(id, 1, 0);
                 p.inventory.setItem(0, item);
-                boolean silk = item != null && item.getItem() instanceof net.minecraft.core.item.tool.ItemTool t
-                    && t.isSilkTouch() && item.getStrVsBlock(b) > 1;
+                boolean silk = item != null && item.getItem().isSilkTouch() && p.canHarvestBlock(b);
                 out.printf("M %d %d %s %s %s %s %s%n", b.id(), id, b.getHardness(), p.getCurrentPlayerStrVsBlock(b),
                     p.canHarvestBlock(b), silk,
                     b.getStrength(world, where, net.minecraft.core.util.helper.Side.TOP, p));

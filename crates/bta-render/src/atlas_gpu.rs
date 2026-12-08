@@ -1,7 +1,7 @@
 use crate::gpu::{extent, texture};
 use anyhow::{Result, ensure};
-use bta_assets::{PreparedAssets, RgbaImage};
-use bta_world::lighting::LightmapHelper;
+use bta_assets::{PreparedAssets, RgbaImage, atlas::TextureAnimation};
+use bta_world::{WorldType, lighting::lightmap_for_world};
 use rayon::prelude::*;
 use std::collections::BTreeMap;
 use wgpu::*;
@@ -16,6 +16,7 @@ pub(crate) struct AtlasGpu {
     pub(crate) emiss: TextureView,
     pub(crate) layer_flags: Buffer,
     pub(crate) icon_pixels: Vec<[u16; 16]>,
+    pub(crate) item_animations: Vec<TextureAnimation>,
     pub(crate) light: TextureView,
     pub(crate) font: TextureView,
     pub sprites: TextureView,
@@ -38,7 +39,67 @@ pub(crate) struct AtlasGpu {
     pub(crate) linear: Sampler,
     light_texture: Texture,
     custom_lightmaps: [Option<RgbaImage>; 2],
-    last_light: Option<(f32, f32, Option<u8>, f32, bool)>,
+    last_light: Option<(LightmapMode, f32)>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LightmapMode {
+    Fullbright,
+    Custom { ambient: f32, dimension: usize },
+    Color { ambient: f32, min_light: f32 },
+    Gray { darkness: f32, min_light: f32 },
+}
+
+fn lightmap_mode(
+    frame: &crate::FrameWorld<'_>,
+    effects: &crate::FrameEffects,
+    config: &crate::RendererConfig,
+    custom_available: bool,
+) -> LightmapMode {
+    if effects.fullbright {
+        return LightmapMode::Fullbright;
+    }
+    let dimension = usize::from(effects.dimension == crate::Dimension::Nether);
+    let world_type = frame.source.map(|world| world.generator.world_type);
+    let min_light = if world_type == Some(WorldType::Debug) {
+        1.
+    } else if world_type.map_or(dimension == 1, WorldType::is_nether) {
+        0.15
+    } else {
+        0.05
+    };
+    let ambient = |sample| {
+        frame.ambient_light.map_or_else(
+            || frame.season.ambient_brightness(sample),
+            |[current, end]| if sample == 1. { end } else { current },
+        )
+    };
+    if config.custom_lightmap && custom_available {
+        LightmapMode::Custom {
+            ambient: ambient(1.),
+            dimension,
+        }
+    } else if config.colorized_lightmap {
+        LightmapMode::Color {
+            ambient: ambient(frame.partial_tick),
+            min_light,
+        }
+    } else {
+        let darkness = frame
+            .lightmap_sky_darkness
+            .or(effects.sky_darkness)
+            .unwrap_or_else(|| frame.season.sky_darkness(frame.partial_tick));
+        let smooth = config.smooth_lighting && effects.photo_ortho.is_none();
+        let darkness = if smooth {
+            frame.smoothed_sky_darkness.unwrap_or(f32::from(darkness))
+        } else {
+            f32::from(darkness)
+        };
+        LightmapMode::Gray {
+            darkness,
+            min_light,
+        }
+    }
 }
 fn write(q: &Queue, t: &Texture, mip: u32, size: Extent3d, bytes: &[u8]) {
     q.write_texture(
@@ -153,7 +214,8 @@ pub(crate) mod misc {
     pub(crate) const BUBBLE_LAVA: u32 = 39;
     pub(crate) const PUMPKIN: u32 = 40;
     pub(crate) const ART_BACKING: u32 = 41;
-    pub(crate) const SIGN_PICTURES: u32 = 42;
+    pub(crate) const BLOOD_RAIN: u32 = 42;
+    pub(crate) const SIGN_PICTURES: u32 = 43;
     fn paths() -> Vec<String> {
         let mut v: Vec<String> = [
             "environment/rain.png",
@@ -186,6 +248,7 @@ pub(crate) mod misc {
                 "particle/bubble_lava.png",
                 "misc/pumpkinblur.png",
                 "art/backing.png",
+                "environment/rain_blood.png",
             ]
             .map(String::from),
         );
@@ -346,6 +409,14 @@ fn downsample<const N: usize>(
     out
 }
 
+fn icon_alpha_map(tile: &[u8; 1024]) -> [u16; 16] {
+    std::array::from_fn(|y| {
+        (0..16).fold(0, |bits, x| {
+            bits | (u16::from(tile[(y * 16 + x) * 4 + 3] > 0) << x)
+        })
+    })
+}
+
 impl AtlasGpu {
     pub(crate) fn set_mipmaps(
         &mut self,
@@ -382,6 +453,9 @@ impl AtlasGpu {
                 write(q, texture, mip, extent(side, side, layers), mask);
             }
             for &layer in &self.animated_layers {
+                if u32::from(layer) >= atlas.layers {
+                    continue;
+                }
                 let start = usize::from(layer) * 1024;
                 let rgba = self.terrain_pixels[start..start + 1024].try_into().unwrap();
                 self.upload_animated_mip(q, layer, rgba, mip);
@@ -395,6 +469,18 @@ impl AtlasGpu {
         atlas: &bta_assets::BlockTextureArray,
     ) {
         for layer in std::mem::take(&mut self.animated_layers) {
+            if u32::from(layer) >= atlas.layers {
+                if let Some(animation) = self
+                    .item_animations
+                    .iter()
+                    .find(|animation| animation.layer == layer)
+                {
+                    let rgba = animation.frames_rgba[..1024].try_into().unwrap();
+                    self.icon_pixels[usize::from(layer)] = icon_alpha_map(rgba);
+                    self.upload_animated_mip(q, layer, rgba, 0);
+                }
+                continue;
+            }
             let rgba: &[u8; 1024] = atlas.layer_rgba(layer).try_into().expect("16x16 RGBA tile");
             let start = usize::from(layer) * 1024;
             self.terrain_pixels[start..start + 1024].copy_from_slice(rgba);
@@ -408,6 +494,11 @@ impl AtlasGpu {
     pub(crate) fn upload_layer(&mut self, q: &Queue, layer: u16, rgba: &[u8; 1024]) {
         self.animated_layers.insert(layer);
         let start = usize::from(layer) * 1024;
+        if start >= self.terrain_pixels.len() {
+            self.icon_pixels[usize::from(layer)] = icon_alpha_map(rgba);
+            self.upload_animated_mip(q, layer, rgba, 0);
+            return;
+        }
         self.terrain_pixels[start..start + 1024].copy_from_slice(rgba);
         for mip in 0..=self.mipmaps.0 {
             self.upload_animated_mip(q, layer, rgba, mip);
@@ -493,10 +584,30 @@ impl AtlasGpu {
             .map(|name| {
                 let path = format!("item/{name}.png");
                 match assets.load_texture(&path) {
-                    Ok(image) => bta_assets::atlas::normalize_texture(&image)
-                        .frames
-                        .into_iter()
-                        .next(),
+                    Ok(image) => {
+                        let animation = if image.height > image.width {
+                            let metadata = assets
+                                .cache_dir
+                                .join(bta_assets::paths::ASSETS_DIR)
+                                .join("textures")
+                                .join(format!("{path}.mcmeta"));
+                            std::fs::read(metadata).ok().and_then(|metadata| {
+                                bta_assets::atlas::decode_item_animation(&image, &metadata)
+                            })
+                        } else {
+                            None
+                        };
+                        let first = animation
+                            .as_ref()
+                            .map(|animation| animation.frames_rgba[..1024].to_vec())
+                            .or_else(|| {
+                                bta_assets::atlas::normalize_texture(&image)
+                                    .frames
+                                    .into_iter()
+                                    .next()
+                            })?;
+                        Some((first, animation))
+                    }
                     Err(_) => None,
                 }
             })
@@ -519,11 +630,16 @@ impl AtlasGpu {
             }
         }
         let mut icon_layers = BTreeMap::new();
-        for (name, pixels) in names.into_iter().zip(icons) {
-            if let Some(pixels) = pixels {
+        let mut item_animations = Vec::new();
+        for (name, icon) in names.into_iter().zip(icons) {
+            if let Some((pixels, animation)) = icon {
                 let layer = u16::try_from(base.len() / 1024)?;
                 icon_layers.insert(name, layer);
                 base.extend_from_slice(&pixels);
+                if let Some(mut animation) = animation {
+                    animation.layer = layer;
+                    item_animations.push(animation);
+                }
             }
         }
         let layers = (base.len() / 1024) as u32;
@@ -581,13 +697,7 @@ impl AtlasGpu {
             .as_chunks::<1024>()
             .0
             .iter()
-            .map(|tile| {
-                std::array::from_fn(|y| {
-                    (0..16).fold(0, |bits, x| {
-                        bits | (u16::from(tile[(y * 16 + x) * 4 + 3] > 0) << x)
-                    })
-                })
-            })
+            .map(icon_alpha_map)
             .collect();
         let mask_texture = |label, bytes: &[u8]| -> Result<Texture> {
             ensure!(
@@ -743,6 +853,7 @@ impl AtlasGpu {
             emiss,
             layer_flags,
             icon_pixels,
+            item_animations,
             item_layers,
             stack_layers,
             light,
@@ -779,12 +890,14 @@ impl AtlasGpu {
             nearest,
             linear,
             light_texture,
-            custom_lightmaps: [0, -1].map(|id| {
-                assets
-                    .load_texture(&format!("environment/lightmap{id}.png"))
-                    .ok()
-                    .filter(|img| img.width >= 2 && img.height >= 32)
-            }),
+            custom_lightmaps: ["environment/lightmap0.png", "environment/lightmap1.png"].map(
+                |path| {
+                    assets
+                        .load_texture(path)
+                        .ok()
+                        .filter(|img| img.width >= 2 && img.height >= 32)
+                },
+            ),
             last_light: None,
         })
     }
@@ -792,39 +905,38 @@ impl AtlasGpu {
         &mut self,
         q: &Queue,
         frame: &crate::FrameWorld<'_>,
-        gamma: f32,
-        colorized: bool,
-        sky_darkness: Option<u8>,
-        (nether, custom): (bool, bool),
+        effects: &crate::FrameEffects,
+        config: &crate::RendererConfig,
     ) {
-        let min_light = if nether { 0.15 } else { 0.05 };
-        let custom = self.custom_lightmaps[usize::from(nether)]
-            .as_ref()
-            .filter(|_| custom);
-        let season = frame.season;
-        let partial = frame.partial_tick;
-        let k = gamma.clamp(-0.5, 1.0);
-        let key = (
-            season.ambient_brightness(partial),
-            k,
-            (!colorized).then(|| sky_darkness.unwrap_or_else(|| season.sky_darkness(partial))),
-            min_light,
-            custom.is_some(),
+        let dimension = usize::from(effects.dimension == crate::Dimension::Nether);
+        let mode = lightmap_mode(
+            frame,
+            effects,
+            config,
+            self.custom_lightmaps[dimension].is_some(),
         );
+        let brightness = effects
+            .brightness_setting
+            .unwrap_or(effects.lightmap_gamma + 0.5)
+            .clamp(0., 1.);
+        let key = (mode, brightness);
         if self.last_light == Some(key) {
             return;
         }
-        // Use exact Java LightmapHelper formula supporting negative k (Moody = -0.5)
-        // and per-dimension minimum ramp floor (0.15 Nether, 0.05 Overworld).
-        let rgba = if let Some(image) = custom {
-            custom_lightmap(image, key.0, (k + 0.5).clamp(0., 1.))
-        } else if k >= 0.0 && (min_light - 0.05).abs() < 1e-4 {
-            match key.2 {
-                Some(dark) => LightmapHelper::generate_gray_lightmap(dark, k),
-                None => LightmapHelper::generate_colorized_lightmap(key.0, k),
+        let rgba = match mode {
+            LightmapMode::Fullbright => [[255; 4]; 256],
+            LightmapMode::Custom { ambient, dimension } => custom_lightmap(
+                self.custom_lightmaps[dimension].as_ref().unwrap(),
+                ambient,
+                brightness,
+            ),
+            LightmapMode::Color { ambient, min_light } => {
+                world_lightmap(None, ambient, brightness, min_light)
             }
-        } else {
-            generate_bta_lightmap(key.2, key.0, k, min_light)
+            LightmapMode::Gray {
+                darkness,
+                min_light,
+            } => world_lightmap(Some(darkness), 0., brightness, min_light),
         };
         write(
             q,
@@ -847,67 +959,218 @@ fn custom_lightmap(image: &RgbaImage, ambient: f32, brightness: f32) -> [[u8; 4]
         let block = 4 * ((16 + i % 16) * width);
         let mut color = [255; 4];
         for (channel, out) in color[..3].iter_mut().enumerate() {
-            let value =
-                f32::from(image.rgba[sky + channel].saturating_add(image.rgba[block + channel]))
-                    / 255.;
-            let curve = 1. - (1. - value).powi(4);
+            let value = (f32::from(image.rgba[sky + channel]) / 255.
+                + f32::from(image.rgba[block + channel]) / 255.)
+                .min(1.);
+            let inv = 1. - value;
+            let curve = 1. - inv * inv * inv * inv;
             *out = ((value * (1. - brightness) + curve * brightness) * 255.) as u8;
         }
         color
     })
 }
 
-/// Exact BTA 8.0.1 `LightmapHelper` generator supporting `k = BRIGHTNESS - 0.5`
-/// (`-0.5` Moody .. `0.0` Default .. `+0.5` Bright) and per-dimension `min_light`
-/// (`0.05` Overworld, `0.15` Nether).
-fn generate_bta_lightmap(
-    gray_sky_darken: Option<u8>,
+fn world_lightmap(
+    gray_sky_darken: Option<f32>,
     ambient: f32,
-    k: f32,
+    brightness: f32,
     min_light: f32,
 ) -> [[u8; 4]; 256] {
-    let ramp = |level: u8| {
-        let f = 1.0 - f32::from(level.min(15)) / 15.0;
-        (1.0 - f) / (f * 3.0 + 1.0) * (1.0 - min_light) + min_light
-    };
-    let apply_gamma = |x: f32| {
-        let inv = 1.0 - x;
-        let curved = 1.0 - inv * inv * inv * inv;
-        (x * (1.0 - k) + curved * k).clamp(0.0, 1.0)
-    };
-    let mut out = [[0u8; 4]; 256];
-    for sky in 0..16u8 {
-        for block in 0..16u8 {
-            let idx = (usize::from(sky) << 4) | usize::from(block);
-            if let Some(dark) = gray_sky_darken {
-                let level = block.max(sky.saturating_sub(dark));
-                let v = (apply_gamma(ramp(level)) * 255.0).clamp(0.0, 255.0) as u8;
-                out[idx] = [v, v, v, 255];
-            } else {
-                let norm = |l: u8| ((ramp(l) - min_light) / (1.0 - min_light)).clamp(0.0, 1.0);
-                let s = norm(sky) * (0.95 * ambient + 0.05);
-                let b = 1.5 * norm(block);
-                let w = s * (0.65 * ambient + 0.35);
-                let raw = [
-                    w + b,
-                    w + b * ((0.6 * b + 0.4) * 0.6 + 0.4),
-                    s + b * (0.6 * b * b + 0.4),
-                ];
-                let rgb = raw.map(|c| {
-                    let c1 = (c * 0.96 + 0.03).clamp(0.0, 1.0);
-                    let c2 = (apply_gamma(c1) * 0.96 + 0.03).clamp(0.0, 1.0);
-                    (c2 * 255.0).clamp(0.0, 255.0) as u8
-                });
-                out[idx] = [rgb[0], rgb[1], rgb[2], 255];
-            }
-        }
-    }
-    out
+    let pixels = lightmap_for_world(
+        gray_sky_darken.unwrap_or_default(),
+        ambient,
+        brightness,
+        gray_sky_darken.is_none(),
+        min_light,
+        false,
+    );
+    std::array::from_fn(|i| {
+        let [r, g, b] = pixels[i / 16][i % 16];
+        [r, g, b, 255]
+    })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{blend_texels, downsample, fill_transparent_rgb, generate_bta_lightmap};
+    use super::{blend_texels, downsample, fill_transparent_rgb, world_lightmap};
+
+    fn rgb_digest(pixels: &[[u8; 4]; 256]) -> u64 {
+        pixels
+            .iter()
+            .flat_map(|rgba| &rgba[..3])
+            .fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+                (hash ^ u64::from(*byte)).wrapping_mul(0x100_0000_01b3)
+            })
+    }
+
+    #[test]
+    fn lightmap_weather_and_world_ramps_match_the_pinned_client() {
+        use super::{LightmapMode, WorldType, lightmap_mode};
+        use bta_world::{Sim, Weather, World};
+
+        let config = crate::RendererConfig {
+            colorized_lightmap: true,
+            custom_lightmap: true,
+            ..Default::default()
+        };
+        for (kind, weather, ambient, min_light, expected) in [
+            (
+                WorldType::OverworldDefault,
+                Weather::Clear,
+                1.,
+                0.05,
+                0x97d3_38d7_4c22_3730,
+            ),
+            (
+                WorldType::OverworldDefault,
+                Weather::Rain,
+                0.75,
+                0.05,
+                0xfca3_a0e1_dc9e_00f8,
+            ),
+            (
+                WorldType::OverworldDefault,
+                Weather::Storm,
+                0.578125,
+                0.05,
+                0xca61_03dc_266e_b581,
+            ),
+            (
+                WorldType::OverworldHell,
+                Weather::Clear,
+                0.2,
+                0.05,
+                0xcec8_5045_166e_5bf2,
+            ),
+            (
+                WorldType::Nether,
+                Weather::Clear,
+                0.2,
+                0.15,
+                0x0d07_86f3_c62f_5fd1,
+            ),
+        ] {
+            let mut sim = Sim::new(World::new(77, kind)).unwrap();
+            sim.seasons.time = 6000;
+            sim.weather_manager.override_weather(weather, 1000, 1.);
+            let world = crate::FrameWorld::from_sim(&sim, 6, 0.5);
+            let effects = crate::FrameEffects::default();
+            assert_eq!(
+                lightmap_mode(&world, &effects, &config, false),
+                LightmapMode::Color { ambient, min_light }
+            );
+            assert_eq!(
+                rgb_digest(&world_lightmap(None, ambient, 0.5, min_light)),
+                expected,
+                "{kind:?} {weather:?}",
+            );
+            if weather == Weather::Storm {
+                let img = bta_assets::RgbaImage {
+                    width: 34,
+                    height: 32,
+                    rgba: (0..32)
+                        .flat_map(|y| {
+                            (0..34).flat_map(move |x| {
+                                [
+                                    (x * 3 + y * 2) as u8,
+                                    (x + y * 5) as u8,
+                                    (x * 4 + y) as u8,
+                                    255,
+                                ]
+                            })
+                        })
+                        .collect(),
+                };
+                assert_eq!(
+                    lightmap_mode(&world, &effects, &config, true),
+                    LightmapMode::Custom {
+                        ambient,
+                        dimension: 0
+                    }
+                );
+                assert_eq!(
+                    rgb_digest(&super::custom_lightmap(&img, ambient, 0.5)),
+                    0x3366_dc66_8277_1aa5
+                );
+            }
+        }
+        for (brightness, expected) in [(0., 0xe691_4ed0_a600_733e), (1., 0xecd7_d2fa_b2e3_f252)] {
+            assert_eq!(
+                rgb_digest(&world_lightmap(None, 0.2, brightness, 0.15)),
+                expected
+            );
+        }
+        let source = World::new(77, WorldType::Debug);
+        let world = crate::FrameWorld {
+            source: Some(&source),
+            ..Default::default()
+        };
+        assert_eq!(
+            lightmap_mode(
+                &world,
+                &crate::FrameEffects::default(),
+                &crate::RendererConfig::default(),
+                false
+            ),
+            LightmapMode::Gray {
+                darkness: 0.,
+                min_light: 1.
+            }
+        );
+        assert_eq!(world_lightmap(Some(0.), 1., 0., 1.), [[255; 4]; 256]);
+    }
+
+    #[test]
+    fn lightmap_interpolates_the_previous_tick_and_photo_uses_the_discrete_value() {
+        use super::{LightmapMode, WorldType, lightmap_mode};
+        use bta_world::{InputFrame, Sim, Weather, World};
+
+        let mut sim = Sim::new(World::new(77, WorldType::OverworldDefault)).unwrap();
+        sim.weather_manager
+            .override_weather(Weather::Clear, 1000, 1.);
+        let darkness_at = |time| sim.sky_darkness_at(bta_world::SeasonState::new(time), 1.);
+        sim.seasons.time = (10000..10700)
+            .find(|&time| darkness_at(time) == 3 && darkness_at(time + 1) == 4)
+            .unwrap();
+        sim.step(InputFrame::default()).unwrap();
+        assert_eq!(sim.smoothed_sky_darkness(0.), 3.);
+        assert_eq!(sim.smoothed_sky_darkness(1.), 3.);
+        assert_eq!(sim.sky_darkness(1.), 4);
+        sim.step(InputFrame::default()).unwrap();
+        let world = crate::FrameWorld::from_sim(&sim, 6, 0.5);
+        let mut effects = crate::FrameEffects::default();
+        let config = crate::RendererConfig::default();
+        let mode = lightmap_mode(&world, &effects, &config, false);
+        let LightmapMode::Gray {
+            darkness,
+            min_light,
+        } = mode
+        else {
+            panic!("expected gray lightmap")
+        };
+        assert_eq!(darkness, 3.005);
+        assert_eq!(
+            rgb_digest(&world_lightmap(Some(darkness), 0., 0.5, min_light)),
+            0x4e9b_d893_9cd8_bb15
+        );
+        effects.photo_ortho = Some(crate::OrthoCamera::default());
+        assert_eq!(
+            lightmap_mode(&world, &effects, &config, false),
+            LightmapMode::Gray {
+                darkness: 4.,
+                min_light: 0.05
+            }
+        );
+        assert_eq!(
+            rgb_digest(&world_lightmap(Some(4.), 0., 0.5, 0.05)),
+            0xe807_8c2d_7b25_3afa
+        );
+        effects.fullbright = true;
+        assert_eq!(
+            lightmap_mode(&world, &effects, &config, true),
+            LightmapMode::Fullbright
+        );
+    }
 
     #[test]
     fn pack_lightmap_uses_separate_block_and_sky_rows() {
@@ -926,9 +1189,9 @@ mod tests {
 
     #[test]
     fn moody_is_darker_than_default_and_bright_is_brighter() {
-        let moody = generate_bta_lightmap(Some(0), 1.0, -0.5, 0.05);
-        let default = generate_bta_lightmap(Some(0), 1.0, 0.0, 0.05);
-        let bright = generate_bta_lightmap(Some(0), 1.0, 0.5, 0.05);
+        let moody = world_lightmap(Some(0.), 1., 0., 0.05);
+        let default = world_lightmap(Some(0.), 1., 0.5, 0.05);
+        let bright = world_lightmap(Some(0.), 1., 1., 0.05);
         // Mid-level block light (sky=0, block=8) shows clear Moody < Default < Bright ordering.
         assert!(
             moody[8][0] < default[8][0],
@@ -943,7 +1206,7 @@ mod tests {
             bright[8]
         );
         // Nether min_light=0.15 lifts dark cells above Overworld min_light=0.05.
-        let nether = generate_bta_lightmap(Some(0), 1.0, 0.0, 0.15);
+        let nether = world_lightmap(Some(0.), 1., 0.5, 0.15);
         assert!(nether[0][0] > default[0][0]);
     }
 

@@ -59,11 +59,19 @@ impl Sim {
         match (tag.get_long("OwnerUUID_msb"), tag.get_long("OwnerUUID_lsb")) {
             (Some(hi), Some(lo)) => {
                 let owner = (u128::from(hi as u64) << 64) | u128::from(lo as u64);
-                crate::entities::local_owner(&self.world) == Some(owner)
+                self.sign_player_uuid() == owner
             }
-            // Older Rust single-player saves have no owner field.
-            _ => tag.get_string("Owner").is_none_or(str::is_empty),
+            _ => false,
         }
+    }
+
+    fn sign_player_uuid(&self) -> u128 {
+        crate::entities::local_owner(&self.world).unwrap_or_default()
+    }
+
+    pub(super) fn set_sign_ink(&mut self, pos: BlockPos, color: u8) -> bool {
+        color != self.sign_style(pos).0
+            && self.set_sign_field(pos, "Color", Tag::Int(i32::from(color)))
     }
 
     fn set_sign_field(&mut self, p: BlockPos, key: &str, value: Tag) -> bool {
@@ -128,28 +136,26 @@ impl Sim {
         stack: ItemStack,
         events: &mut Vec<SimEvent>,
     ) {
-        if hit.face == Direction::Down {
+        if hit.face == Direction::Down
+            || !self
+                .world
+                .blocks
+                .material_is_solid(self.world.block(hit.pos))
+        {
             return;
         }
-        let support = self.world.block(hit.pos);
-        let pos = if self.world.blocks.is_replaceable(support) {
+        let pos = if self.can_place_inside(hit.pos) {
             hit.pos
         } else {
             hit.pos.offset(hit.face)
         };
-        if !self.world.contains(pos)
-            || !self.world.blocks.is_replaceable(self.world.block(pos))
-            || !self
-                .world
-                .blocks
-                .is_solid(self.world.block(pos.offset(hit.face.opposite())))
-        {
+        if !self.can_place_inside(pos) {
             return;
         }
         let painted = stack.id == 16549;
         let (id, rotation) = if hit.face == Direction::Up {
-            let rotation =
-                (((self.player.yaw + 180.0) * 16.0 / 360.0 + 0.5).floor() as i32 & 15) as u8;
+            let yaw = f64::from((self.player.yaw + 180.0) * 16.0 / 360.0);
+            let rotation = ((yaw + 0.5).floor() as i32 & 15) as u8;
             (if painted { 713 } else { 710 }, rotation)
         } else {
             (if painted { 714 } else { 711 }, hit.face as u8)
@@ -160,9 +166,8 @@ impl Sim {
             0
         };
         if self.world.set_block(pos, id, rotation | paint) {
-            if let Some(owner) = crate::entities::local_owner(&self.world)
-                && let Some(Tag::Compound(mut fields)) = self.world.tile_tag(pos).cloned()
-            {
+            if let Some(Tag::Compound(mut fields)) = self.world.tile_tag(pos).cloned() {
+                let owner = self.sign_player_uuid();
                 fields.insert("OwnerUUID_msb".into(), Tag::Long((owner >> 64) as i64));
                 fields.insert("OwnerUUID_lsb".into(), Tag::Long(owner as i64));
                 self.world.restore_tile(pos, Tag::Compound(fields));
@@ -173,6 +178,42 @@ impl Sim {
             self.sign_editor = Some(pos);
             events.push(SimEvent::BlockPlaced { pos, id });
         }
+    }
+
+    pub(super) fn check_sign_support(&mut self, pos: BlockPos, block: u16, meta: u8) {
+        let mount = if matches!(block, 710 | 713) {
+            Some(Direction::Down)
+        } else {
+            match meta & 15 {
+                2 => Some(Direction::South),
+                3 => Some(Direction::North),
+                4 => Some(Direction::East),
+                5 => Some(Direction::West),
+                _ => None,
+            }
+        };
+        if let Some(side) = mount {
+            let anchor = pos.offset(side);
+            if self.world.ensure_chunk(anchor.chunk()).is_err()
+                || self
+                    .world
+                    .blocks
+                    .material_is_solid(self.world.block(anchor))
+            {
+                return;
+            }
+        }
+        let item = if matches!(block, 713 | 714) {
+            ItemStack {
+                id: 16549,
+                count: 1,
+                meta: 15 - i16::from(meta >> 4),
+            }
+        } else {
+            ItemStack::new(16451, 1)
+        };
+        self.drop_mined_item(pos, item);
+        self.world.set_block(pos, AIR, 0);
     }
 }
 

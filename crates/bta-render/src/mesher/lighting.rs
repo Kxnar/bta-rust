@@ -4,7 +4,11 @@ use super::*;
 
 #[inline(always)]
 pub(super) fn cell_ao(id: u16, opaque: bool, leaf_shadow: bool) -> u8 {
-    if opaque {
+    if matches!(id, 820 | 821 | 827) {
+        // Glowstone and the rubyglass column and brick are opaque for culling,
+        // but their block logic returns zero ambient occlusion strength.
+        0
+    } else if opaque {
         10
     } else if leaf_shadow && (290..=300).contains(&id) {
         8
@@ -49,7 +53,17 @@ pub(super) fn render_light(
 fn average_light(a: u8, b: u8) -> u8 {
     ((((a >> 4) + (b >> 4)) / 2) << 4) | (((a & 15) + (b & 15)) / 2)
 }
-pub(super) fn smooth(cells: &[Cell], base: usize, dir: usize) -> ([u8; 4], [f32; 4]) {
+pub(super) fn raise_block_light(light: u8, emission: u8) -> u8 {
+    (light & 0xf0) | (light & 15).max(emission)
+}
+
+pub(super) fn smooth(
+    cells: &[Cell],
+    base: usize,
+    dir: usize,
+    emission: u8,
+    max_occlusion: f32,
+) -> ([u8; 4], [f32; 4]) {
     let [_, u, v] = AXES[dir];
     let front = cells[base];
     let mut light = [0; 4];
@@ -63,12 +77,17 @@ pub(super) fn smooth(cells: &[Cell], base: usize, dir: usize) -> ([u8; 4], [f32;
         // Dragonfly averages four sample brightnesses. Express the loss in
         // quarter-brightness units so exact packed-quad levels need no conversion.
         let diagonal = if s.opaque && t.opaque { t } else { corner };
-        ao[i] = f32::from(front.ao + s.ao + t.ao + diagonal.ao) / 10.0;
+        ao[i] = [front, s, t, diagonal]
+            .into_iter()
+            .map(|cell| f32::from(cell.ao).min(max_occlusion))
+            .sum::<f32>()
+            / 10.0;
         // A solid sample contributes occlusion, but its internal (usually zero)
         // light index is replaced by the center index in StaticBlockModelMojang.
-        let index = |c: Cell| if c.opaque { front.light } else { c.light };
+        let index =
+            |c: Cell| raise_block_light(if c.opaque { front.light } else { c.light }, emission);
         light[i] = average_light(
-            average_light(front.light, index(s)),
+            average_light(raise_block_light(front.light, emission), index(s)),
             average_light(index(t), index(diagonal)),
         );
     }
@@ -94,11 +113,11 @@ mod tests {
         let du = STRIDE[u] as usize;
         let dv = STRIDE[v] as usize;
         cells[base - du].ao = 8;
-        assert_eq!(smooth(&cells, base, 1).1, [0.8, 0.0, 0.0, 0.8]);
+        assert_eq!(smooth(&cells, base, 1, 0, 10.).1, [0.8, 0.0, 0.0, 0.8]);
         for i in [base, base - du, base - dv] {
             cells[i].opaque = true;
             cells[i].ao = 10;
         }
-        assert_eq!(smooth(&cells, base, 1).1[0], 4.0);
+        assert_eq!(smooth(&cells, base, 1, 0, 10.).1[0], 4.0);
     }
 }

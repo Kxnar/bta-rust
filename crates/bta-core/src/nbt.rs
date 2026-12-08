@@ -12,6 +12,8 @@ use std::{
 };
 
 pub type Compound = BTreeMap<String, NbtTag>;
+mod snbt;
+pub use snbt::parse_snbt_compound;
 #[derive(Clone, Debug, PartialEq)]
 pub enum NbtTag {
     End,
@@ -63,6 +65,20 @@ impl NbtTag {
             Some(c)
         } else {
             None
+        }
+    }
+    /// Keep compound fields whose list types can be written as binary NBT.
+    pub fn retain_serializable_lists(&mut self) -> bool {
+        match self {
+            Self::List { elem_tag, items } => {
+                items.iter().all(|item| item.id() == *elem_tag)
+                    && items.iter_mut().all(Self::retain_serializable_lists)
+            }
+            Self::Compound(fields) => {
+                fields.retain(|_, field| field.retain_serializable_lists());
+                true
+            }
+            _ => true,
         }
     }
     pub fn get(&self, key: &str) -> Option<&Self> {

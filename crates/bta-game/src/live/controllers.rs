@@ -13,7 +13,11 @@ use winit::{event::MouseButton, keyboard::KeyCode};
 use super::LiveApp;
 use crate::{
     config::GameConfig,
-    gui::{PadSnapshot, Screen},
+    gui::{
+        ChatEdit, PadSnapshot, Screen,
+        machines::MachineKind,
+        menu::{MenuKind, SlotRef},
+    },
 };
 
 type Handle = *mut c_void;
@@ -88,6 +92,9 @@ pub(super) struct Controllers {
     pub(super) snapshots: Vec<PadSnapshot>,
     pub(super) state: ControllerState,
     pub(super) sneak_latched: bool,
+    was_in_game: bool,
+    last_inventory_slot: Option<SlotRef>,
+    craft_hold_ticks: f32,
 }
 
 impl Controllers {
@@ -101,6 +108,9 @@ impl Controllers {
             snapshots: Vec::new(),
             state: ControllerState::default(),
             sneak_latched: false,
+            was_in_game: false,
+            last_inventory_slot: None,
+            craft_hold_ticks: 0.0,
         }
     }
 
@@ -146,6 +156,7 @@ impl Controllers {
                         handle,
                         instance,
                         snapshot: PadSnapshot {
+                            instance,
                             guid,
                             name,
                             ..Default::default()
@@ -231,25 +242,93 @@ impl ControllerState {
     }
 }
 
-fn move_slot(slots: &[[f32; 2]], cursor: [f32; 2], direction: usize) -> Option<[f32; 2]> {
+fn slot_at(
+    slots: &[([f32; 2], SlotRef)],
+    cursor: [f32; 2],
+    scale: f32,
+) -> Option<([f32; 2], SlotRef)> {
+    slots.iter().copied().find(|(pos, _)| {
+        (pos[0] - cursor[0]).abs() < 10.0 * scale && (pos[1] - cursor[1]).abs() < 10.0 * scale
+    })
+}
+
+fn move_slot(
+    slots: &[([f32; 2], SlotRef)],
+    current: [f32; 2],
+    direction: usize,
+    scale: f32,
+) -> Option<[f32; 2]> {
     let axis = usize::from(direction < 2);
     let sign = if direction.is_multiple_of(2) {
         -1.0
     } else {
         1.0
     };
-    let current = slots.iter().copied().min_by(|a, b| {
-        let distance = |p: [f32; 2]| (p[0] - cursor[0]).hypot(p[1] - cursor[1]);
-        distance(*a).total_cmp(&distance(*b))
-    })?;
-    let forward = |p: [f32; 2]| (p[axis] - current[axis]) * sign;
-    let score = |p: [f32; 2]| forward(p) + (p[1 - axis] - current[1 - axis]).abs() * 4.0;
-    slots
+    let in_line = slots
         .iter()
-        .copied()
-        .filter(|&p| forward(p) > 1.0)
-        .min_by(|a, b| score(*a).total_cmp(&score(*b)))
-        .or(Some(current))
+        .map(|&(point, _)| point)
+        .filter(|p| (p[1 - axis] - current[1 - axis]).abs() < 12.0 * scale);
+    let first = |a: &[f32; 2], b: &[f32; 2]| (a[axis] * sign).total_cmp(&(b[axis] * sign));
+    in_line
+        .clone()
+        .filter(|p| (p[axis] - current[axis]) * sign > 0.0)
+        .min_by(first)
+        .or_else(|| in_line.min_by(first))
+}
+
+fn crafting_group_slot(
+    menu: MenuKind,
+    current: Option<SlotRef>,
+    result_trigger: bool,
+    remembered: &mut Option<SlotRef>,
+) -> Option<SlotRef> {
+    let (input, output, fallback, remember_from) = match menu {
+        MenuKind::Player => (SlotRef::Craft(0), SlotRef::CraftOut, 22, 10),
+        MenuKind::Workbench(_) => (SlotRef::Craft(4), SlotRef::CraftOut, 23, 0),
+        MenuKind::Furnace(_) => (SlotRef::Furnace(0), SlotRef::Furnace(2), 22, 16),
+        MenuKind::Machine(_, MachineKind::BlastFurnace) => {
+            (SlotRef::Machine(0), SlotRef::Machine(3), 21, 15)
+        }
+        _ => return None,
+    };
+    let is_input = current.is_some_and(|slot| menu.is_controller_craft_input(slot));
+    if result_trigger {
+        if current == Some(output) {
+            return remembered.or(Some(SlotRef::Inv(fallback)));
+        }
+        if let Some(slot @ SlotRef::Inv(_)) = current {
+            *remembered = Some(slot);
+        }
+        return Some(output);
+    }
+    if current.is_none() || is_input {
+        return if is_input {
+            remembered.or(Some(SlotRef::Inv(fallback)))
+        } else {
+            Some(SlotRef::Inv(fallback))
+        };
+    }
+    if let Some(slot @ SlotRef::Inv(i)) = current
+        && i >= remember_from
+    {
+        *remembered = Some(slot);
+    }
+    Some(input)
+}
+
+fn held_craft_repeats(ticks: &mut f32, pressed: bool, held: bool, elapsed: f32) -> u32 {
+    if !held {
+        *ticks = 0.0;
+        return 0;
+    }
+    if pressed || *ticks == 0.0 {
+        *ticks = 1.0;
+        return 0;
+    }
+    let repeats = |ticks: f32| (ticks as u32).saturating_sub(9) / 2;
+    let before = repeats(*ticks);
+    *ticks += elapsed * 20.0;
+    repeats(*ticks) - before
 }
 
 impl LiveApp {
@@ -257,14 +336,21 @@ impl LiveApp {
         self.controllers.poll(now);
         let cfg = &self.launcher.config;
         let selected = self
-            .controllers
-            .snapshots
-            .iter()
-            .find(|device| device.guid == cfg.selected_controller);
+            .gui
+            .selected_controller(&self.controllers.snapshots, &cfg.selected_controller);
         let state = ControllerState::from_pad(selected.filter(|_| self.focused), cfg);
         let old = std::mem::replace(&mut self.controllers.state, state);
         let pressed = |i: usize| state.buttons[i] && !old.buttons[i];
         let in_game = self.gui.in_game() && self.session.is_some();
+        let opened_screen =
+            std::mem::replace(&mut self.controllers.was_in_game, in_game) && !in_game;
+        let craft_screen = self.gui.top() == Some(&Screen::Inventory);
+        self.input.controller_craft_repeats = held_craft_repeats(
+            &mut self.controllers.craft_hold_ticks,
+            pressed(0),
+            craft_screen && state.buttons[0],
+            dt,
+        );
         if !state.connected {
             self.controllers.sneak_latched = false;
         } else if in_game
@@ -289,7 +375,6 @@ impl LiveApp {
                 }
                 if state.interact && !old.interact {
                     session.use_edge = true;
-                    session.use_timer = super::input::USE_REPEAT_TICKS;
                 }
             }
             for (button, action) in [
@@ -313,7 +398,15 @@ impl LiveApp {
             } else if pressed(6) {
                 self.gui.push(Screen::Pause);
             }
+            if pressed(14) {
+                self.key_action("guidebook", true);
+            }
         } else if self.focused {
+            if self.gui.photo_active() {
+                self.gui
+                    .photo
+                    .controller(state.look, state.buttons[9], state.interact);
+            }
             let scale = crate::gui::scaled_resolution(
                 self.window.as_ref().map_or(1280, |w| w.inner_size().width) as f32,
                 self.window.as_ref().map_or(720, |w| w.inner_size().height) as f32,
@@ -329,21 +422,43 @@ impl LiveApp {
                     size.width.saturating_sub(1) as f32,
                     size.height.saturating_sub(1) as f32,
                 ];
+                let old_cursor = self.input.mouse;
+                if opened_screen && state.connected {
+                    self.input.mouse = [size.width as f32 / 2.0, size.height as f32 / 2.0];
+                }
                 for ((pos, axis), limit) in
                     self.input.mouse.iter_mut().zip(state.movement).zip(limits)
                 {
                     *pos = (*pos + (axis * axis * axis + axis) / 2.0 * speed).clamp(0.0, limit);
                 }
-                let old_cursor = self.input.mouse;
-                if self.gui.top() == Some(&Screen::Inventory)
-                    && let Some(direction) = (11..15).position(pressed)
-                    && let Some(slot) = move_slot(
-                        &self.gui.slots.controller_slots,
-                        self.input.mouse,
-                        direction,
-                    )
-                {
-                    self.input.mouse = slot;
+                if self.gui.top() == Some(&Screen::Inventory) {
+                    let slots = &self.gui.slots.controller_slots;
+                    let current = slot_at(slots, self.input.mouse, scale);
+                    if let Some((pos, _)) = current {
+                        for direction in [3, 2, 0, 1].into_iter().filter(|d| pressed(11 + d)) {
+                            if let Some(next) = move_slot(slots, pos, direction, scale) {
+                                self.input.mouse = next;
+                            }
+                        }
+                    }
+                    for result in [false, true] {
+                        let trigger = if result {
+                            state.attack && !old.attack
+                        } else {
+                            state.interact && !old.interact
+                        };
+                        if trigger
+                            && let Some(target) = crafting_group_slot(
+                                self.gui.menu.kind,
+                                current.map(|(_, slot)| slot),
+                                result,
+                                &mut self.controllers.last_inventory_slot,
+                            )
+                            && let Some((point, _)) = slots.iter().find(|(_, slot)| *slot == target)
+                        {
+                            self.input.mouse = *point;
+                        }
+                    }
                 }
                 if state.movement != [0.0; 2] || old_cursor != self.input.mouse {
                     let _ = window.set_cursor_position(winit::dpi::PhysicalPosition::new(
@@ -364,7 +479,17 @@ impl LiveApp {
             }
             if self.gui.top() == Some(&Screen::ControllerSetup) && pressed(1) {
                 self.gui.pop();
-            } else if pressed(1) || pressed(6) {
+            } else if pressed(1) {
+                if self.gui.top() == Some(&Screen::Chat) {
+                    self.input
+                        .chat_edits
+                        .push(ChatEdit::Backspace { word: false });
+                } else {
+                    self.key(KeyCode::Backspace, true, false);
+                    self.key(KeyCode::Backspace, false, false);
+                }
+            }
+            if pressed(6) {
                 self.key(KeyCode::Escape, true, false);
                 self.key(KeyCode::Escape, false, false);
             }
@@ -378,10 +503,49 @@ mod tests {
 
     #[test]
     fn dpad_moves_to_adjacent_inventory_slots() {
-        let slots = [[10.0, 10.0], [30.0, 10.0], [10.0, 30.0], [30.0, 30.0]];
-        assert_eq!(move_slot(&slots, slots[0], 3), Some(slots[1]));
-        assert_eq!(move_slot(&slots, slots[1], 1), Some(slots[3]));
-        assert_eq!(move_slot(&slots, slots[0], 0), Some(slots[0]));
+        let slots = [[10.0, 10.0], [30.0, 10.0], [10.0, 30.0], [30.0, 30.0]]
+            .map(|pos| (pos, SlotRef::CraftOut));
+        assert_eq!(move_slot(&slots, slots[0].0, 3, 1.0), Some(slots[1].0));
+        assert_eq!(move_slot(&slots, slots[1].0, 1, 1.0), Some(slots[3].0));
+        assert_eq!(move_slot(&slots, slots[0].0, 0, 1.0), Some(slots[2].0));
+        assert_eq!(slot_at(&slots, [50.0, 10.0], 1.0), None);
+    }
+
+    #[test]
+    fn triggers_return_from_craft_and_result_to_last_inventory_slot() {
+        let mut last = None;
+        let select = |current, result, last: &mut Option<SlotRef>| {
+            crafting_group_slot(MenuKind::Player, current, result, last)
+        };
+        assert_eq!(select(None, false, &mut last), Some(SlotRef::Inv(22)));
+        assert_eq!(select(None, true, &mut last), Some(SlotRef::CraftOut));
+        assert_eq!(
+            select(Some(SlotRef::Inv(20)), false, &mut last),
+            Some(SlotRef::Craft(0))
+        );
+        assert_eq!(
+            select(Some(SlotRef::Craft(4)), false, &mut last),
+            Some(SlotRef::Inv(20))
+        );
+        assert_eq!(
+            select(Some(SlotRef::Inv(6)), true, &mut last),
+            Some(SlotRef::CraftOut)
+        );
+        assert_eq!(
+            select(Some(SlotRef::CraftOut), true, &mut last),
+            Some(SlotRef::Inv(6))
+        );
+    }
+
+    #[test]
+    fn craft_button_repeats_on_odd_ticks_after_ten() {
+        let mut ticks = 0.0;
+        assert_eq!(held_craft_repeats(&mut ticks, true, true, 0.05), 0);
+        assert_eq!(held_craft_repeats(&mut ticks, false, true, 0.45), 0);
+        assert_eq!(held_craft_repeats(&mut ticks, false, true, 0.05), 1);
+        assert_eq!(held_craft_repeats(&mut ticks, false, true, 0.20), 2);
+        assert_eq!(held_craft_repeats(&mut ticks, false, false, 1.00), 0);
+        assert_eq!(ticks, 0.0);
     }
 
     #[test]

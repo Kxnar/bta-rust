@@ -6,7 +6,7 @@
 //! client's menus drive it.
 
 use crate::{
-    app::{PlayOptions, Resolution},
+    app::PlayOptions,
     config::{self, GameConfig, PrismWorldSummary, WorldManager, WorldSummary},
 };
 use anyhow::{Context, Result};
@@ -230,7 +230,7 @@ pub(crate) fn play_options(
         render_distance: config.render_distance,
         vsync: config.vsync,
         force_software: config.force_software_gpu,
-        resolution: Resolution::default(),
+        resolution: config.window_resolution(),
         headless: false,
         camera: None,
         time: None,

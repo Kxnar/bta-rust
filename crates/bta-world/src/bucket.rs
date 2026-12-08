@@ -1,6 +1,7 @@
 //! BTA stores bucket contents in the stack's Data compound. Inside the compact
 //! ItemStack the high byte carries the state and the low byte the charge count.
 use crate::ItemStack;
+use crate::ids::{BUCKET_IRON, BUCKET_STEEL};
 use bta_core::nbt::{Compound, NbtTag as Tag};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(i16)]
@@ -40,8 +41,8 @@ impl BucketContent {
 impl ItemStack {
     pub(crate) fn bucket_capacity(self) -> u8 {
         match self.id {
-            16562 => 1,
-            16563 => 3,
+            BUCKET_IRON => 1,
+            BUCKET_STEEL => 3,
             _ => 0,
         }
     }
@@ -157,6 +158,23 @@ impl ItemStack {
         let prefix = bucket_icon_prefix(self.id)?;
         let (state, charges) = self.bucket_contents()?;
         Some(format!("{prefix}/{}_{charges}", state.name()))
+    }
+
+    /// Build a filled variant of a bucket ingredient using its recipe state key.
+    pub fn filled_bucket(mut self, state: &str, charges: u8) -> Option<Self> {
+        if charges == 0 || charges > self.bucket_capacity() {
+            return None;
+        }
+        self.bucket_fill(BucketContent::from_key(state)?, charges);
+        Some(self)
+    }
+
+    /// A crafting ingredient consumes one charge and leaves the bucket in its slot.
+    pub fn bucket_crafting_remainder(mut self) -> Option<Self> {
+        let (state, charges) = self.bucket_contents()?;
+        self.bucket_fill(state, charges - 1);
+        self.count = 1;
+        Some(self)
     }
 
     /// Every filled bucket stack with its [`Self::icon_variant`], for atlas setup.

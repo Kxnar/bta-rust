@@ -170,6 +170,7 @@ pub struct PreparedAssets {
     pub entity_geo: EntityGeoLibrary,
     /// `ItemModelDispatcher` render hints.
     pub item_hints: ItemRenderHints,
+    model_display_overrides: models::ModelDisplayOverrides,
     /// Title splash lines in JAR order.
     pub splashes: Vec<String>,
     /// Paths relative to `textures/`. Decode one with [`Self::load_texture`].
@@ -250,6 +251,12 @@ impl PreparedAssets {
                     read_bin(&cache_dir.join(paths::GAMEPLAY_ASSETS_BIN))?;
                 gameplay.sounds.roots =
                     vec![cache_dir.join(paths::SOUNDS_DIR), assets.join("sounds")];
+                if let Some(resources) = &manifest.resources_dir {
+                    gameplay
+                        .sounds
+                        .roots
+                        .push(Path::new(resources).join("minecraft/sounds"));
+                }
                 let colormaps = Colormaps::from_images(std::mem::take(&mut gameplay.colormaps));
                 let gui = load_gui(&assets.join("textures/gui"));
                 Ok((gameplay, colormaps, gui, t.elapsed()))
@@ -316,6 +323,14 @@ impl PreparedAssets {
 
         let tv = Instant::now();
         let visuals = BlockVisualLookup::build(&registry, &models, &atlas);
+        let model_display_overrides =
+            match std::fs::read(cache_dir.join(paths::MODEL_DISPLAY_OVERRIDES)) {
+                Ok(bytes) => {
+                    serde_json::from_slice(&bytes).context("reading pack model display poses")?
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+                Err(error) => return Err(error).context("reading pack model display poses"),
+            };
         timings.visuals = tv.elapsed();
         timings.total = t0.elapsed();
         tracing::info!(
@@ -342,6 +357,7 @@ impl PreparedAssets {
             gui_sprites,
             entity_geo,
             item_hints,
+            model_display_overrides,
             splashes: gameplay.splashes,
             gameplay_sprites: gameplay.sprites,
             timings,
@@ -386,6 +402,17 @@ impl PreparedAssets {
             .ok()?;
         let block = self.registry.items[i].block_id?;
         Some(self.visuals.get(block.into(), meta as u8))
+    }
+
+    /// A pack model uses its resolved display pose or the identity pose.
+    pub fn pack_block_display(
+        &self,
+        visual: &BlockVisual,
+        context: &str,
+    ) -> Option<models::ModelDisplayPos> {
+        let model = self.visuals.model(visual)?;
+        let display = self.model_display_overrides.get(&model.id)?;
+        Some(display.get(context).copied().unwrap_or_default())
     }
 
     /// Item renders full-bright (`ItemModelStandard.itemfullBright`).

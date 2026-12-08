@@ -71,7 +71,7 @@ fn open_screen(gui: &mut GuiState, screen: app::StartScreen) {
         app::StartScreen::Guidebook => gui.open_guidebook_cover(),
         app::StartScreen::PhotoMode => gui.open_photo_mode(),
         app::StartScreen::CreateWorld => {
-            gui.form.seed_hint = 1_694_224_006_195_277_731;
+            gui.form.seed_hint = Some(1_694_224_006_195_277_731);
             gui.stack = vec![Screen::Create];
         }
         app::StartScreen::Stats => gui.stack = vec![Screen::Stats],
@@ -84,6 +84,7 @@ fn hud_list(
     assets: &PreparedAssets,
     sim: &Sim,
     hud: Hud<'_>,
+    third_person: bool,
 ) -> (UiDrawList, Option<usize>) {
     let (w, h) = renderer.gpu.dimensions();
     let mut list = UiDrawList::new();
@@ -100,6 +101,7 @@ fn hud_list(
     let mut ctx = GuiContext {
         config: &mut config,
         sim: (!covered).then_some(sim),
+        third_person,
         assets,
         subtitles: &[],
         controllers: &[],
@@ -163,7 +165,9 @@ pub(crate) fn render_view(
         show_hand,
     } = settings;
     let photo = hud.and_then(|h| h.screen) == Some(app::StartScreen::PhotoMode);
-    if hud.is_some() {
+    let vignette =
+        !photo && hud.is_some_and(|state| state.config.immersive_mode < 2 && state.config.vignette);
+    if vignette {
         // HudIngame.renderVignette runs once per rendered HUD frame.
         fx.step_vignette(effects::player_brightness(sim, 0.0));
     }
@@ -173,8 +177,8 @@ pub(crate) fn render_view(
         sim,
         0.0,
         FrameOptions {
-            hud_visible: hud.is_some() && !photo,
-            vignette: !photo,
+            world_overlays: hud.is_some() && !photo,
+            vignette,
             // Headless captures animate from the pinned world time (deterministic).
             tick_animations: false,
         },
@@ -197,8 +201,8 @@ pub(crate) fn render_view(
     let mut view = camera::camera_view(&sim.world, app::View::of_player(sim), fx.camera);
     let mut show_hand = show_hand && !fx.camera.is_third_person();
     if photo {
-        let p = crate::gui::photo::PhotoState::default();
-        view = app::photo_view(sim, &p);
+        let p = crate::gui::photo::PhotoState::default().camera(0.0);
+        view = app::photo_view(sim, p);
         extra.photo_ortho = Some(p.ortho(renderer.gpu.dimensions().1 as f32));
         extra.third_person_player = extra.preview_player.clone();
         show_hand = false;
@@ -218,7 +222,8 @@ pub(crate) fn render_view(
     app::apply_post_settings(&mut frame, config, sim);
     let ui = match hud {
         Some(hud) => {
-            let (list, backdrop) = hud_list(renderer, assets, sim, hud);
+            let (list, backdrop) =
+                hud_list(renderer, assets, sim, hud, fx.camera.is_third_person());
             // Container sheets live in the backdrop slot (see `gui::sheets`).
             if let Some(i) = backdrop
                 && let Err(e) = renderer.set_title_backdrop(i)

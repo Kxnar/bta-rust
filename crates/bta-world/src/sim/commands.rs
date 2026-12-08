@@ -1,8 +1,17 @@
 use super::*;
 use crate::entities::WorldEntityKind;
+use crate::world::CommandBlock;
 use bta_core::nbt::NbtTag as Tag;
 
 const COMMANDS: &str = "/gamemode /time /weather /tp /give /setblock /seed /summon /kill /clear /gamerule /spawn /spawnpoint /heal /difficulty /score /fill /help";
+
+pub enum FillMode {
+    Replace,
+    Filter(CommandBlock),
+    Hollow,
+    Outline,
+    Destroy,
+}
 fn position(args: &[&str], base: DVec3) -> Option<DVec3> {
     let [x, y, z] = args else { return None };
     let coordinate = |text: &str, start: f64| match text.strip_prefix('~') {
@@ -17,6 +26,7 @@ fn position(args: &[&str], base: DVec3) -> Option<DVec3> {
     );
     (p.is_finite() && p.abs().max_element() < 30_000_000.).then_some(p)
 }
+
 impl Sim {
     pub fn execute_command(&mut self, line: &str) -> Vec<String> {
         let words: Vec<_> = line
@@ -52,6 +62,12 @@ impl Sim {
                 self.teleport(p)
             }
             ["spawn"] => self.teleport(self.respawn_position()),
+            ["spawn", "get"] => {
+                let BlockPos { x, y, z } = self.world_spawn_position();
+                Ok(format!(
+                    "The world's spawn point is located at {x}, {y}, {z}"
+                ))
+            }
             ["spawnpoint", xyz @ ..] => {
                 let v = if xyz.is_empty() {
                     self.player.position
@@ -248,49 +264,322 @@ impl Sim {
                 Ok(format!("Summoned {} ({id})", k.key()))
             }
             ["kill"] => {
-                self.player.health = 0;
-                self.player.dead = true;
-                self.on_death();
+                if !self.player.dead {
+                    self.player.health = 0;
+                    self.player.dead = true;
+                    self.on_death();
+                    self.player.death_message = Some("messages.death.player.generic");
+                }
                 Ok("Player killed".into())
             }
             ["clear"] => {
-                self.inventory.slots.fill(None);
-                self.player.armor.fill(None);
-                self.player.refresh_armor();
+                self.clear_inventory(None);
                 Ok("Inventory cleared".into())
             }
-            ["gamerule", name, rest @ ..] if rest.len() <= 1 => {
-                let default = match *name {
-                    "keepInventory" | "doInstantHealing" | "treecapitator" => false,
-                    "allowSleeping" | "mobGriefing" | "doWeatherCycle" | "doDaylightCycle"
-                    | "doMobSpawning" => true,
-                    _ => return Err("Unknown game rule"),
+            ["gamerule" | "gr", name, rest @ ..] if rest.len() <= 1 => {
+                let name = if *name == "mobGriefing" {
+                    "doMobGriefing"
+                } else {
+                    name
                 };
-                if let Some(value) = rest.first() {
-                    let enabled = match *value {
-                        "true" => true,
-                        "false" => false,
-                        _ => return Err("Expected true or false"),
-                    };
-                    self.game_rules
-                        .insert((*name).into(), Tag::Byte(i8::from(enabled)));
-                    if let Some(store) = &mut self.world.storage {
-                        store
-                            .level
-                            .game_rules
-                            .insert((*name).into(), Tag::Byte(i8::from(enabled)));
-                    }
-                }
-                Ok(format!("{name} {}", self.rule_or(name, default)))
+                self.command_game_rule(name, rest.first().copied())
             }
             _ => Err("Unknown command or invalid arguments. Use /help."),
         }
     }
-    pub(super) fn rule_or(&self, name: &str, default: bool) -> bool {
+    /// Clear inventory and armor slots, counting the slots that were occupied.
+    pub fn clear_inventory(&mut self, filter: Option<ItemStack>) -> usize {
+        let mut count = 0;
+        for slot in self
+            .inventory
+            .slots
+            .iter_mut()
+            .chain(&mut self.player.armor)
+        {
+            if slot.is_some_and(|item| {
+                filter.is_none_or(|filter| filter.id == item.id && filter.meta == item.meta)
+            }) {
+                *slot = None;
+                count += 1;
+            }
+        }
+        self.player.refresh_armor();
+        count
+    }
+    pub fn world_spawn_position(&self) -> BlockPos {
+        self.world.storage.as_ref().map_or_else(
+            || BlockPos::from_coords(self.spawn_position.to_array()),
+            |storage| BlockPos {
+                x: storage.level.spawn_x,
+                y: storage.level.spawn_y,
+                z: storage.level.spawn_z,
+            },
+        )
+    }
+
+    pub fn set_world_spawn_position(&mut self, pos: BlockPos) {
+        if let Some(storage) = &mut self.world.storage {
+            storage.level.spawn_x = pos.x;
+            storage.level.spawn_y = pos.y;
+            storage.level.spawn_z = pos.z;
+        }
+        self.spawn_position = DVec3::new(
+            f64::from(pos.x) + 0.5,
+            f64::from(pos.y),
+            f64::from(pos.z) + 0.5,
+        );
+    }
+
+    pub fn fill_blocks(
+        &mut self,
+        from: BlockPos,
+        to: BlockPos,
+        block: CommandBlock,
+        mode: FillMode,
+    ) -> Result<usize, &'static str> {
+        let [lx, ly, lz] = [from.x.min(to.x), from.y.min(to.y), from.z.min(to.z)];
+        let [hx, hy, hz] = [from.x.max(to.x), from.y.max(to.y), from.z.max(to.z)];
+        let [dx, dy, dz] = [lx.abs_diff(hx), ly.abs_diff(hy), lz.abs_diff(hz)];
+        if (dx as f32 * dy as f32 * dz as f32) as i32 > 32768 {
+            return Err("The volume is too large");
+        }
+        if !(-32_000_000..=32_000_000).contains(&lx)
+            || !(-32_000_000..=32_000_000).contains(&hx)
+            || !(-32_000_000..=32_000_000).contains(&lz)
+            || !(-32_000_000..=32_000_000).contains(&hz)
+        {
+            return Err("Position outside the world");
+        }
+        let bottom = ly.max(0);
+        let top = hy.min(255);
+        // BTA compares out-of-world cells as air and counts changes even though
+        // writes fail. Only visit cells where the writes can have an effect.
+        let rows = |low, high| (i64::from(high) - i64::from(low) + 1).max(0) as usize;
+        let outside_rows = rows(ly, hy) - rows(bottom, top);
+        let empty = Default::default();
+        let mut changed = 0;
+        if outside_rows > 0
+            && (!block.matches_state(AIR, 0) || !World::command_tiles_equal(&block.data, &empty))
+        {
+            let width = dx as usize + 1;
+            let depth = dz as usize + 1;
+            changed = match &mode {
+                FillMode::Filter(filter)
+                    if !filter.matches_state(AIR, 0)
+                        || !World::command_tiles_equal(&filter.data, &empty) =>
+                {
+                    0
+                }
+                FillMode::Hollow | FillMode::Outline => {
+                    let end_rows = if ly == hy {
+                        1
+                    } else {
+                        usize::from(!(0..=255).contains(&ly))
+                            + usize::from(!(0..=255).contains(&hy))
+                    };
+                    let perimeter =
+                        width * depth - width.saturating_sub(2) * depth.saturating_sub(2);
+                    end_rows * width * depth + (outside_rows - end_rows) * perimeter
+                }
+                _ => outside_rows * width * depth,
+            };
+        }
+        if bottom > top {
+            return Ok(changed);
+        }
+        self.world
+            .ensure_chunks(
+                (lx >> 4..=hx >> 4)
+                    .flat_map(|x| (lz >> 4..=hz >> 4).map(move |z| ChunkPos { x, z })),
+            )
+            .map_err(|_| "Could not load chunks")?;
+        let air = CommandBlock {
+            id: AIR,
+            metadata: 0,
+            data: Default::default(),
+        };
+        for x in lx..=hx {
+            for y in bottom..=top {
+                for z in lz..=hz {
+                    let pos = BlockPos { x, y, z };
+                    let id = self.world.block(pos);
+                    let metadata = self.world.meta(pos);
+                    let border = x == lx || x == hx || y == ly || y == hy || z == lz || z == hz;
+                    if matches!(mode, FillMode::Outline) && !border {
+                        continue;
+                    }
+                    let hollow = matches!(mode, FillMode::Hollow) && !border;
+                    let current_data = self.world.command_tile_data(pos);
+                    let (count_matches, write_matches) = match &mode {
+                        FillMode::Filter(filter) => {
+                            if !filter.matches_state(id, metadata) {
+                                continue;
+                            }
+                            let equal = World::command_tiles_equal(&current_data, &filter.data);
+                            // BTA uses different tile predicates for its count and write.
+                            (
+                                filter.data.is_empty() || equal,
+                                !filter.data.is_empty() || equal,
+                            )
+                        }
+                        _ => (true, true),
+                    };
+                    let next = if hollow { &air } else { &block };
+                    let differs = if hollow {
+                        id != AIR
+                    } else {
+                        !next.matches_state(id, metadata)
+                            || !World::command_tiles_equal(&current_data, &next.data)
+                    };
+                    if differs && count_matches {
+                        changed += 1;
+                        if id != AIR && (hollow || matches!(mode, FillMode::Destroy)) {
+                            inventory::world_break_drops(
+                                &self.registry,
+                                id,
+                                metadata,
+                                &mut self.drop_rng,
+                            );
+                        }
+                    }
+                    if write_matches {
+                        self.world.set_command_block(
+                            pos,
+                            next.id,
+                            next.metadata as u8,
+                            next.data.clone(),
+                        );
+                    }
+                }
+            }
+        }
+        Ok(changed)
+    }
+
+    /// `/heal` sets health directly and does not start the ordinary healing flash.
+    pub fn command_heal_local(&mut self, amount: i32) -> bool {
+        let before = self.player.health;
+        self.player.health = before.wrapping_add(amount).clamp(0, 20);
+        if self.player.health > 0 && self.player.dead {
+            self.player.dead = false;
+            self.death_processed = false;
+        }
+        self.player.health != before
+    }
+    pub fn world_spawn_teleport_position(&mut self) -> Option<[f64; 3]> {
+        let p = self.world_spawn_position();
+        self.world.ensure_chunk(p.chunk()).ok()?;
+        let y = (1..256)
+            .rev()
+            .find(|&y| {
+                let block = self.world.block(BlockPos { y, ..p });
+                self.world.blocks.material_blocks_motion(block)
+                    || self.world.blocks.is_liquid(block)
+            })
+            .map_or(-1, |y| y + 1);
+        Some([f64::from(p.x) + 0.5, f64::from(y), f64::from(p.z) + 0.5])
+    }
+    fn command_game_rule(
+        &mut self,
+        name: &str,
+        value: Option<&str>,
+    ) -> Result<String, &'static str> {
+        let default = match name {
+            "keepInventory" | "allowSprinting" | "treecapitator" | "dwarfMode"
+            | "doInstantHealing" => Tag::Byte(0),
+            "allowSleeping"
+            | "doNightmares"
+            | "doSeasonalGrowth"
+            | "doMobGriefing"
+            | "doExplosionGriefing"
+            | "doWeatherCycle"
+            | "doDaylightCycle"
+            | "doFireBurn"
+            | "doLightningBurn"
+            | "doMobSpawning" => Tag::Byte(1),
+            "randomTickSpeed" => Tag::Int(4),
+            "itemDespawnDelay" => Tag::Int(600),
+            "playerItemDespawnDelay" => Tag::Int(720),
+            "fireSpread" => Tag::String("all".into()),
+            _ => return Err("Unknown game rule"),
+        };
+        let tag = if let Some(value) = value {
+            let parsed = match default {
+                Tag::Byte(_) => match value {
+                    "true" => Tag::Byte(1),
+                    "false" => Tag::Byte(0),
+                    _ => return Err("Expected true or false"),
+                },
+                Tag::Int(default) => {
+                    Tag::Int(value.trim_matches(['"', '\'']).parse().unwrap_or(default))
+                }
+                Tag::String(_) => {
+                    let lower = value.trim_matches(['"', '\'']).to_ascii_lowercase();
+                    if !matches!(lower.as_str(), "all" | "foliage" | "none") {
+                        return Err("Expected all, foliage, or none");
+                    }
+                    Tag::String(lower)
+                }
+                _ => unreachable!(),
+            };
+            self.game_rules.insert(name.into(), parsed.clone());
+            if let Some(storage) = &mut self.world.storage {
+                storage.level.game_rules.insert(name.into(), parsed.clone());
+            }
+            parsed
+        } else if matches!(default, Tag::String(_))
+            && self.rule_tag(name).is_none()
+            && let Some(Tag::Byte(enabled)) = self.rule_tag("doFireSpread")
+        {
+            Tag::String(if *enabled == 0 { "none" } else { "all" }.into())
+        } else {
+            self.rule_tag(name)
+                .filter(|tag| std::mem::discriminant(*tag) == std::mem::discriminant(&default))
+                .cloned()
+                .unwrap_or(default)
+        };
+        let shown = match tag {
+            Tag::Byte(v) => (v != 0).to_string(),
+            Tag::Int(v) => v.to_string(),
+            Tag::String(v) => v.to_ascii_uppercase(),
+            _ => unreachable!(),
+        };
+        Ok(if value.is_some() {
+            format!("Set game rule {name} to {shown}")
+        } else {
+            format!("Game rule {name} is set to {shown}")
+        })
+    }
+
+    pub(super) fn rule_tag(&self, name: &str) -> Option<&Tag> {
         self.game_rules
             .get(name)
             .or_else(|| self.world.storage.as_ref()?.level.game_rules.get(name))
-            .map_or(default, |t| t == &Tag::Byte(1))
+            .or_else(|| {
+                (name == "doMobGriefing")
+                    .then(|| self.rule_tag("mobGriefing"))
+                    .flatten()
+            })
+    }
+    pub(super) fn rule_or(&self, name: &str, default: bool) -> bool {
+        let name = if name == "mobGriefing" {
+            "doMobGriefing"
+        } else {
+            name
+        };
+        match self.rule_tag(name) {
+            Some(Tag::Byte(value)) => *value != 0,
+            _ => default,
+        }
+    }
+    pub(super) fn rule_integer(&self, name: &str, default: i32) -> i32 {
+        match self.rule_tag(name) {
+            Some(Tag::Int(value)) => *value,
+            _ => default,
+        }
+    }
+    pub fn allows_sprinting(&self) -> bool {
+        self.rule_or("allowSprinting", false) && !self.player.flying
     }
     fn teleport(&mut self, p: DVec3) -> Result<String, &'static str> {
         self.world
@@ -332,5 +621,25 @@ impl Sim {
                 .find(|i| matches(i.id, &i.namespace_id))
                 .map(|i| i.id)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drop_stack_removes_the_complete_active_hotbar_stack() {
+        let mut sim = Sim::new(World::new(17, WorldType::Empty)).unwrap();
+        let index = sim.inventory.active_slot_index();
+        let item = ItemStack::new(1, 9);
+        sim.inventory.slots[index] = Some(item);
+        sim.command(InputCommand::DropStack);
+        assert!(sim.inventory.slots[index].is_none());
+        assert!(
+            sim.entities
+                .render_states()
+                .any(|entity| entity.kind == crate::entities::EntityKind::Dropped(item))
+        );
     }
 }

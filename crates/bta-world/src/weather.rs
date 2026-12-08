@@ -1,5 +1,5 @@
 //! Dimension-local weather state and BTA's two-stage transition clock.
-use crate::{BlockPos, WorldType, seasons::Season};
+use crate::{BlockPos, World, WorldType, seasons::Season};
 use bta_core::{level::Weather as SavedWeather, rng::JavaRandom};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -58,6 +58,33 @@ impl Weather {
             (Self::BloodRain, _) => Some(Self::BloodRain),
             _ => None,
         }
+    }
+    pub(crate) fn precipitation_at(self, world: &World, position: BlockPos) -> Option<Self> {
+        if !matches!(
+            self,
+            Self::Rain | Self::Snow | Self::Storm | Self::WinterSnow | Self::BloodRain
+        ) {
+            return None;
+        }
+        if position.y < world.height(position.x, position.z)? {
+            return None;
+        }
+        let biome = world.biome_at(position)?;
+        let blocks_ordinary = biome.starts_with("minecraft:nether.")
+            || matches!(
+                biome,
+                "minecraft:drift.drift" | "minecraft:overworld.legacy.desert"
+            );
+        let blocks_snow = matches!(
+            biome,
+            "minecraft:overworld.legacy.rainforest" | "minecraft:overworld.legacy.savanna"
+        );
+        if (matches!(self, Self::Rain | Self::Snow | Self::Storm) && blocks_ordinary)
+            || (self == Self::Snow && blocks_snow)
+        {
+            return None;
+        }
+        self.precipitation(biome)
     }
     pub(crate) fn modify_sky_color(self, sky: [f32; 3], strength: f32) -> [f32; 3] {
         let [r, g, b] = sky;
@@ -158,6 +185,16 @@ impl WeatherManager {
         self.state.next = None;
         self.state.power = power.clamp(0., 1.);
         self.initial = false;
+    }
+    pub fn override_from_command(
+        &mut self,
+        weather: Weather,
+        duration: Option<i64>,
+        power: Option<f32>,
+    ) {
+        let duration = duration.unwrap_or_else(|| self.duration());
+        let power = power.unwrap_or_else(|| self.rng.next_float() * 0.5 + 0.5);
+        self.override_weather(weather, duration, power);
     }
     pub(crate) fn restore(&mut self, saved: &SavedWeather) {
         if let Some(current) = Weather::from_id(saved.current_id) {

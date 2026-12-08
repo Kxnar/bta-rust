@@ -23,6 +23,79 @@ fn copy_tree(src: &Path, dst: &Path) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(unix)]
+#[test]
+fn pack_block_poses_draw_in_the_gui_and_third_person() -> Result<()> {
+    let Some(cache) = paths::current_cache_dir(&paths::version_root()) else {
+        return Ok(());
+    };
+    let temp =
+        TempSave(std::env::temp_dir().join(format!("bta-pack-poses-{}", std::process::id())));
+    let pack = temp.0.join("pack");
+    let models = pack.join("assets/minecraft/models/block");
+    fs::create_dir_all(&models)?;
+    fs::write(pack.join("pack.txt"), "Synthetic pose fixture\n")?;
+    fs::write(
+        models.join("stone.json"),
+        r#"{
+            "parent":"minecraft:block/cube_all",
+            "textures":{"all":"minecraft:block/stone"},
+            "display":{
+                "gui":{"translation":[12,0,0],"rotation":[21,144,-18],"scale":[0.8,1,0.6]},
+                "thirdperson_righthand":{"translation":[-3,7,5],"rotation":[31,-46,67],"scale":[1.1,0.7,0.3]},
+                "thirdperson_lefthand":{"translation":[5,2,-4],"rotation":[-19,55,24],"scale":[0.8,1.35,0.6]}
+            }
+        }"#,
+    )?;
+    let base = temp.0.join("base");
+    std::os::unix::fs::symlink(cache, &base)?;
+    let pack = bta_assets::packs::AssetPack::open(&pack).context("open synthetic pose pack")?;
+    let overlay = bta_assets::packs::overlay_cache(&base, &[&pack])?;
+    let assets = Arc::new(PreparedAssets::load(&overlay)?);
+    let cfg = RendererConfig {
+        width: 160,
+        height: 128,
+        ..Default::default()
+    };
+    let mut renderer = BtaRenderer::new_headless(assets.clone(), cfg)?;
+    let mut ui = UiDrawList::new();
+    ui.rect([0., 0., 160., 128.], [0, 0, 0, 255]);
+    let slot = bta_render::SlotRect {
+        x: 28.,
+        y: 34.,
+        size: 32.,
+    };
+    assert!(ui.iso_block_model(&assets, 1, 0, [255; 4], [255; 4], slot));
+    renderer.render_frame(&Frame::default(), &ui)?;
+    let (_, _, gui) = renderer.capture_offscreen_rgba()?;
+    let lit: Vec<_> = gui
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .enumerate()
+        .filter_map(|(i, rgba)| (rgba[0] > 20).then_some(i % 160))
+        .collect();
+    assert!(lit.len() > 100);
+    assert!(lit.iter().copied().min().unwrap() > 40);
+
+    let mut frame = Frame::default();
+    frame.camera.camera_pos = DVec3::new(3., 2.1, -3.);
+    frame.camera.forward = Vec3::new(-3., -1.1, 3.).normalize();
+    frame.effects.third_person_player = Some(bta_render::PlayerModel::default());
+    for left in [false, true] {
+        frame.effects.player_skin.left_handed = left;
+        frame.world.held_item_id = None;
+        renderer.render_frame(&frame, &UiDrawList::new())?;
+        let (_, _, empty_hands) = renderer.capture_offscreen_rgba()?;
+        frame.world.held_item_id = Some(1);
+        renderer.render_frame(&frame, &UiDrawList::new())?;
+        let (_, _, posed) = renderer.capture_offscreen_rgba()?;
+        assert!(differing_pixels(&empty_hands, &posed) > 20, "hand {left}");
+    }
+    Ok(())
+}
+
 struct TempSave(PathBuf);
 impl Drop for TempSave {
     fn drop(&mut self) {
@@ -139,6 +212,80 @@ fn fixture_section() -> bta_world::SectionNeighborhood {
         humidity_map: Arc::new([0.8; 256]),
         biome_registry: Default::default(),
     }
+}
+
+#[test]
+fn door_mesh_matches_selection_and_fence_gates_follow_facing() -> Result<()> {
+    use bta_render::{MeshOptions, mesher::mesh_section};
+    use bta_world::{BlockPos, ChunkSection, physics::selection_bounds_at};
+    if paths::current_cache_dir(&paths::version_root()).is_none() {
+        return Ok(());
+    }
+    let assets = PreparedAssets::load_default()?;
+    let mut world = World::new(0, WorldType::Flat);
+    world.blocks = BlockTable::from_registry(&assets.registry);
+    let block = BlockPos { x: 4, y: 4, z: 4 };
+    let axes = [[0, 2], [0, 2], [0, 1], [0, 1], [2, 1], [2, 1]];
+    for (id, meta) in (590..=599)
+        .flat_map(|id| (0..16).map(move |meta| (id, meta)))
+        .chain(
+            [90, 91]
+                .into_iter()
+                .flat_map(|id| (0..8).map(move |meta| (id, meta))),
+        )
+    {
+        let mut section = ChunkSection::new(0);
+        section.set_block(4, 4, 4, id);
+        section.set_meta(4, 4, 4, meta);
+        let mut snapshot = fixture_section();
+        snapshot.sections[13] = Some(Arc::new(section));
+        let mesh = mesh_section(
+            &snapshot,
+            &assets,
+            &world.blocks,
+            Default::default(),
+            MeshOptions::default(),
+        );
+        let mut lo = Vec3::splat(f32::INFINITY);
+        let mut hi = Vec3::splat(f32::NEG_INFINITY);
+        for vertex in mesh.custom_opaque.iter().chain(&mesh.custom_translucent) {
+            let pos = Vec3::from_array(vertex.pos);
+            lo = lo.min(pos);
+            hi = hi.max(pos);
+        }
+        for packed in mesh.quads.iter().chain(&mesh.translucent_quads) {
+            let quad = packed.unpack();
+            let from = Vec3::from_array(quad.origin.map(f32::from)) / 16.;
+            let mut to = from;
+            for (axis, size) in axes[usize::from(quad.direction)].into_iter().zip(quad.size) {
+                to[axis] += f32::from(size) / 16.;
+            }
+            lo = lo.min(from);
+            hi = hi.max(to);
+        }
+        let bounds = selection_bounds_at(&world, block, id, meta);
+        let expected = if id >= 590 {
+            (
+                Vec3::new(bounds.min_x as f32, 4., bounds.min_z as f32),
+                Vec3::new(bounds.max_x as f32, 5., bounds.max_z as f32),
+            )
+        } else {
+            // Pinned fence-gate templates, rotated about the tile center.
+            let (near, far) = match meta {
+                4 | 7 => (7., 15.),
+                5 | 6 => (1., 9.),
+                _ => (7., 9.),
+            };
+            let (mut min, mut max) = (Vec3::new(0., 5., near), Vec3::new(16., 16., far));
+            if meta & 1 != 0 {
+                min = Vec3::new(min.z, min.y, min.x);
+                max = Vec3::new(max.z, max.y, max.x);
+            }
+            (Vec3::splat(4.) + min / 16., Vec3::splat(4.) + max / 16.)
+        };
+        assert_eq!((lo, hi), expected, "block {id}, metadata {meta}");
+    }
+    Ok(())
 }
 
 fn check_mesher(assets: &PreparedAssets, table: &BlockTable) {
@@ -629,6 +776,7 @@ fn capture_parity(
         id: 1,
         kind,
         position,
+        light_sample: position + glam::DVec3::Y * 1.188,
         yaw: 0.,
         body_yaw: 0.,
         head_yaw: 12.,
@@ -673,6 +821,7 @@ fn capture_parity(
         id: 1,
         kind: bta_render::EntityAppearance::Spider,
         position,
+        light_sample: position + glam::DVec3::Y * 0.594,
         yaw: 0.,
         body_yaw: 0.,
         head_yaw: 0.,
@@ -1031,6 +1180,60 @@ fn pinned_font_choices_change_rendered_glyphs() -> Result<()> {
             "{font:?} drew identical glyphs"
         );
         captures.push(pixels);
+    }
+    Ok(())
+}
+
+#[test]
+fn reduced_world_render_scales_preserve_nearest_texels_with_heat_haze() -> Result<()> {
+    if paths::current_cache_dir(&paths::version_root()).is_none() {
+        return Ok(());
+    }
+    let assets = Arc::new(PreparedAssets::load_default()?);
+    let (width, height) = (192, 128);
+    let base = RendererConfig {
+        width,
+        height,
+        ..Default::default()
+    };
+    let mut renderer = BtaRenderer::new_headless(assets, base.clone())?;
+    let mut world = World::new(1, WorldType::Flat);
+    world.ensure_chunk(ChunkPos::default())?;
+    let frame = Frame {
+        camera: FrameCamera {
+            camera_pos: DVec3::new(8., 14., 13.),
+            forward: Vec3::new(0., -0.4, -1.).normalize(),
+            ..Default::default()
+        },
+        effects: bta_render::FrameEffects {
+            post_processing: bta_render::PostProcessing {
+                // Exercise the sampling branch without shifting across a source texel.
+                heat_haze: 0.0001,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    renderer.flush_all_meshes(&mut world, frame.camera.camera_pos)?;
+    for step in [16, 8, 4, 2] {
+        renderer.update_config(RendererConfig {
+            render_scale: 1. / step as f32,
+            ..base.clone()
+        });
+        renderer.render_frame(&frame, &UiDrawList::new())?;
+        let (_, _, rgba) = renderer.capture_offscreen_rgba()?;
+        let pixel = |x, y| &rgba[4 * (y * width as usize + x)..][..4];
+        assert!(rgba.as_chunks::<4>().0.iter().any(|p| p != pixel(0, 0)));
+        for y in 0..height as usize {
+            for x in 0..width as usize {
+                assert_eq!(
+                    pixel(x, y),
+                    pixel(x / step * step, y / step * step),
+                    "{step} at ({x}, {y})"
+                );
+            }
+        }
     }
     Ok(())
 }

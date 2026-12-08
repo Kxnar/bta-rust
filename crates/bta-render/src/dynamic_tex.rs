@@ -1,10 +1,10 @@
 //! BTA 8.0.1 procedural `DynamicTexture*` simulations and `.mcmeta` frame
 //! animations, stepped once per 20 Hz game tick like `TextureManager`.
 //!
-//! Every simulation is a direct port of the client classes in
-//! `net.minecraft.client.render.dynamictexture`. `Math.random()` is replaced by a
-//! seeded generator so headless screenshots are deterministic.
+//! The pinned client defines frame timing and pixel behavior. Fluid and fire
+//! use seeded noise so headless screenshots are deterministic.
 use bta_assets::atlas::{BlockTextureArray, TextureAnimation};
+use std::sync::Arc;
 
 const W: usize = 16;
 const AREA: usize = W * W;
@@ -12,6 +12,88 @@ const AREA: usize = W * W;
 const WARMUP_TICKS: u32 = 80;
 /// Upper bound on catch-up work after a long pause or a large time jump.
 const MAX_STEPS_PER_UPDATE: u64 = 40;
+type Tile = [u8; AREA * 4];
+
+enum StockTexture {
+    Firefly(Box<Tile>),
+    Trommel {
+        images: Arc<(Tile, Tile)>,
+        angle: f64,
+        clockwise: bool,
+    },
+}
+
+impl StockTexture {
+    fn update(&mut self, tick: u64, steps: u64, reset: bool) -> Tile {
+        match self {
+            Self::Firefly(source) => firefly_frame(source, tick),
+            Self::Trommel {
+                images,
+                angle,
+                clockwise,
+            } => {
+                if reset {
+                    *angle = 0.;
+                }
+                let increment = if *clockwise { 0.12 } else { -0.12 };
+                for _ in 0..steps {
+                    *angle += increment;
+                    if *angle < 0. {
+                        *angle += std::f64::consts::TAU;
+                    } else if *angle > std::f64::consts::TAU {
+                        *angle -= std::f64::consts::TAU;
+                    }
+                }
+                trommel_frame(&images.0, &images.1, *angle)
+            }
+        }
+    }
+}
+
+fn firefly_frame(source: &Tile, tick: u64) -> Tile {
+    let mut out = *source;
+    let light = ((f64::from(tick as f32 / 10.).sin() as f32 + 1.) * 0.5).clamp(0., 1.);
+    for y in 6..W {
+        for x in 6..10 {
+            let i = (y * W + x) * 4;
+            for (c, floor) in [96., 54., 0.].into_iter().enumerate() {
+                let value = f32::from(source[i + c]) / 255.;
+                let low = floor / 255.;
+                let dimmed = low + (value - low) * 0.85;
+                let bright = (value + 0.1).min(1.);
+                let result = if light < 0.5 {
+                    dimmed + (value - dimmed) * (light * 2.)
+                } else {
+                    value + (bright - value) * ((light - 0.5) * 2.)
+                };
+                out[i + c] = (result * 255.) as u8;
+            }
+        }
+    }
+    out
+}
+
+fn trommel_frame(background: &Tile, dial: &Tile, angle: f64) -> Tile {
+    let mut out = *background;
+    let (sin, cos) = angle.sin_cos();
+    for (i, pixel) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let [red, green, blue, _] = *pixel;
+        if red == 0 || red != blue || green != 0 {
+            continue;
+        }
+        let x = 0.5 - (i % W) as f64 / (W - 1) as f64;
+        let y = (i / W) as f64 / (W - 1) as f64 - 0.5;
+        let sample = |axis| ((axis + 0.5) * W as f64) as usize;
+        let col = sample(x * cos + y * sin).min(W - 1);
+        let row = sample(y * cos - x * sin).min(W - 1);
+        let texel = &dial[(row * W + col) * 4..][..4];
+        for c in 0..3 {
+            pixel[c] = ((u16::from(texel[c]) * u16::from(red)) >> 8) as u8;
+        }
+        pixel[3] = texel[3];
+    }
+    out
+}
 
 /// Deterministic stand-in for `java.lang.Math.random()`.
 #[derive(Clone)]
@@ -344,53 +426,104 @@ struct Procedural {
 
 struct FrameAnimation {
     anim: TextureAnimation,
-    last: Option<(u16, u16, u16)>,
+    /// Exclusive end tick of each slot when the delays vary.
+    frame_ends: Vec<u64>,
+    last: Option<FrameSample>,
 }
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameSample {
+    Frame(u16),
+    Blend {
+        from: u16,
+        to: u16,
+        remaining: u32,
+        duration: u32,
+    },
+}
+
 impl FrameAnimation {
-    /// Frame pair and interpolation step for the given tick.
-    fn frame_at(&self, tick: u64) -> (u16, u16, u16) {
-        let a = &self.anim;
-        let time = u64::from(a.frame_time.max(1));
-        let order_len = if a.frame_order.is_empty() {
-            u64::from(a.frame_count.max(1))
-        } else {
-            a.frame_order.len() as u64
-        };
-        let slot = (tick / time) % order_len;
-        let pick = |s: u64| {
-            if a.frame_order.is_empty() {
-                s as u16
-            } else {
-                a.frame_order[s as usize]
-            }
-        };
-        let step = if a.interpolate {
-            (tick % time) as u16
-        } else {
-            0
-        };
-        (pick(slot), pick((slot + 1) % order_len), step)
+    fn new(anim: &TextureAnimation) -> Self {
+        let mut end = 0;
+        let frame_ends = anim
+            .frame_times
+            .iter()
+            .map(|&duration| {
+                end += u64::from(duration.max(1));
+                end
+            })
+            .collect();
+        Self {
+            anim: anim.clone(),
+            frame_ends,
+            last: None,
+        }
     }
-    fn render(&self, frame: (u16, u16, u16), out: &mut [u8; AREA * 4]) -> bool {
+
+    fn frame_at(&self, tick: u64) -> FrameSample {
         let a = &self.anim;
+        let order_len = if a.frame_order.is_empty() {
+            usize::from(a.frame_count)
+        } else {
+            a.frame_order.len()
+        };
+        let time = u64::from(a.frame_time.max(1));
+        let (slot, remaining, duration) = if let Some(&period) = self.frame_ends.last() {
+            let phase = tick % period;
+            let slot = self.frame_ends.partition_point(|&end| end <= phase);
+            (
+                slot,
+                (self.frame_ends[slot] - phase) as u32,
+                a.frame_times[slot].max(1),
+            )
+        } else {
+            (
+                ((tick / time) % order_len as u64) as usize,
+                (time - tick % time) as u32,
+                time as u32,
+            )
+        };
+        let pick = |index: usize| a.frame_order.get(index).copied().unwrap_or(index as u16);
+        // Java reads the delay for the current slot, then advances the index.
+        let to = pick((slot + 1) % order_len);
+        if !a.interpolate || (slot == 0 && tick < u64::from(duration)) {
+            return FrameSample::Frame(to);
+        }
+        let from = pick(slot);
+        if remaining == duration || from == to {
+            return FrameSample::Frame(from);
+        }
+        FrameSample::Blend {
+            from,
+            to,
+            remaining,
+            duration,
+        }
+    }
+    fn render(&self, sample: FrameSample, out: &mut [u8; AREA * 4]) -> bool {
         let get = |f: u16| {
             let start = usize::from(f) * AREA * 4;
-            a.frames_rgba.get(start..start + AREA * 4)
+            self.anim.frames_rgba.get(start..start + AREA * 4)
         };
-        let Some(cur) = get(frame.0) else {
+        let (from, to, remaining, duration) = match sample {
+            FrameSample::Frame(index) => (index, index, 1, 1),
+            FrameSample::Blend {
+                from,
+                to,
+                remaining,
+                duration,
+            } => (from, to, remaining, duration),
+        };
+        let Some(from_pixels) = get(from) else {
             return false;
         };
-        if frame.2 == 0 {
-            out.copy_from_slice(cur);
-            return true;
-        }
-        let Some(next) = get(frame.1) else {
-            out.copy_from_slice(cur);
-            return true;
-        };
-        let t = f32::from(frame.2) / f32::from(a.frame_time.max(1));
-        for ((o, &x), &y) in out.iter_mut().zip(cur).zip(next) {
-            *o = (f32::from(x) * (1. - t) + f32::from(y) * t).round() as u8;
+        if let Some(to_pixels) = get(to).filter(|_| from != to) {
+            let blend = 1. - remaining as f32 / duration as f32;
+            for ((o, &x), &y) in out.iter_mut().zip(from_pixels).zip(to_pixels) {
+                *o = (f32::from(x) * (1. - blend) + f32::from(y) * blend) as u8;
+            }
+        } else {
+            out.copy_from_slice(from_pixels);
         }
         true
     }
@@ -403,6 +536,8 @@ pub(crate) struct DynamicTextures {
     /// how far a previous session ran.
     warm: (Vec<Procedural>, Random),
     frames: Vec<FrameAnimation>,
+    stock: Vec<(u16, StockTexture)>,
+    stock_tick: u64,
     rng: Random,
     tick: Option<u64>,
     water: WaterStyle,
@@ -411,12 +546,33 @@ pub(crate) struct DynamicTextures {
 }
 
 impl DynamicTextures {
-    pub(crate) fn new(atlas: &BlockTextureArray, enabled: bool, custom: bool) -> Self {
+    pub(crate) fn new(
+        atlas: &BlockTextureArray,
+        items: &[TextureAnimation],
+        enabled: bool,
+        custom: bool,
+    ) -> Self {
         let find = |name: &str| Some(atlas.layer(name)).filter(|&l| l != 0);
+        let portal = |layer: u16| {
+            atlas
+                .layer_names
+                .get(usize::from(layer))
+                .is_some_and(|name| {
+                    [
+                        "minecraft:block/portal_nether/",
+                        "minecraft:block/portal_drift/",
+                    ]
+                    .iter()
+                    .any(|prefix| name.starts_with(prefix))
+                })
+        };
+        let animate =
+            |a: &&TextureAnimation| enabled && a.frame_count > 1 && (custom || portal(a.layer));
         let animated: rustc_hash::FxHashSet<u16> = atlas
             .animations
             .iter()
-            .filter(|a| enabled && custom && a.frame_count > 1 && u32::from(a.layer) < atlas.layers)
+            .filter(|a| u32::from(a.layer) < atlas.layers)
+            .filter(animate)
             .map(|a| a.layer)
             .collect();
         let mut procedural = Vec::new();
@@ -485,24 +641,57 @@ impl DynamicTextures {
                 tick: 0,
             },
         );
+        let mut stock = Vec::new();
+        if enabled {
+            let tile = |name: &str| {
+                let layer = find(name)?;
+                let source: Tile = atlas.layer_rgba(layer).try_into().ok()?;
+                Some(source)
+            };
+            for color in ["blue", "orange", "green", "red"] {
+                let name = format!("minecraft:block/lantern_firefly/{color}");
+                if let Some(layer) = find(&name).filter(|l| !animated.contains(l))
+                    && let Some(source) = tile(&name)
+                {
+                    stock.push((layer, StockTexture::Firefly(Box::new(source))));
+                }
+            }
+            if let (Some(background), Some(dial)) = (
+                tile("minecraft:block/trommel/active_front_background"),
+                tile("minecraft:block/trommel/active_front_foreground"),
+            ) {
+                let images = Arc::new((background, dial));
+                for (name, clockwise) in [
+                    ("minecraft:block/trommel/active_front", false),
+                    ("minecraft:block/trommel/active_back", true),
+                ] {
+                    if let Some(layer) = find(name).filter(|l| !animated.contains(l)) {
+                        stock.push((
+                            layer,
+                            StockTexture::Trommel {
+                                images: images.clone(),
+                                angle: 0.,
+                                clockwise,
+                            },
+                        ));
+                    }
+                }
+            }
+        }
         let frames = atlas
             .animations
             .iter()
-            .filter(|a| {
-                enabled
-                    && custom
-                    && a.frame_count > 1
-                    && usize::from(a.layer) < atlas.layers as usize
-            })
-            .map(|a| FrameAnimation {
-                anim: a.clone(),
-                last: None,
-            })
+            .filter(|a| u32::from(a.layer) < atlas.layers)
+            .chain(items)
+            .filter(animate)
+            .map(FrameAnimation::new)
             .collect();
         let mut this = Self {
             procedural,
             warm: (Vec::new(), Random(0)),
             frames,
+            stock,
+            stock_tick: 0,
             rng: Random(0x9e37_79b9_7f4a_7c15),
             tick: None,
             water: DEFAULT_WATER,
@@ -533,6 +722,9 @@ impl DynamicTextures {
     /// or further than [`MAX_STEPS_PER_UPDATE`], restores the warmed-up state, so
     /// the pixels only depend on the ticks stepped since then.
     pub(crate) fn advance_to(&mut self, tick: u64) {
+        if self.tick == Some(tick) {
+            return;
+        }
         let steps = match self.tick {
             Some(prev) if tick >= prev && tick - prev <= MAX_STEPS_PER_UPDATE => tick - prev,
             _ => {
@@ -553,6 +745,16 @@ impl DynamicTextures {
                     self.dirty.push((p.layer, p.pixels));
                 }
             }
+        }
+        let reset = steps == 0;
+        if reset {
+            self.stock_tick = 0;
+        }
+        let steps = steps.max(1);
+        self.stock_tick += steps;
+        for (layer, animation) in &mut self.stock {
+            self.dirty
+                .push((*layer, animation.update(self.stock_tick, steps, reset)));
         }
         for f in &mut self.frames {
             let frame = f.frame_at(tick);
@@ -620,8 +822,8 @@ mod tests {
             ..Default::default()
         });
         for (enabled, custom) in [(false, true), (true, false), (true, true)] {
-            let mut textures = DynamicTextures::new(&atlas, enabled, custom);
-            for (tick, value) in [(0, 17), (1, 29)] {
+            let mut textures = DynamicTextures::new(&atlas, &[], enabled, custom);
+            for (tick, value) in [(0, 29), (1, 17)] {
                 textures.advance_to(tick);
                 let updates: Vec<_> = textures.take_dirty().collect();
                 if enabled && custom {
@@ -629,6 +831,121 @@ mod tests {
                 } else {
                     assert!(updates.is_empty());
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn stock_animation_pixels_match_pinned_java_traces() {
+        let Some(cache) = bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
+        else {
+            return;
+        };
+        let assets = bta_assets::PreparedAssets::load(&cache).unwrap();
+        let atlas = &assets.atlas;
+        let ruby_image = assets.load_texture("item/rubyglass_crystal.png").unwrap();
+        let ruby_metadata = std::fs::read(
+            cache
+                .join(bta_assets::paths::ASSETS_DIR)
+                .join("textures/item/rubyglass_crystal.png.mcmeta"),
+        )
+        .unwrap();
+        let mut ruby =
+            bta_assets::atlas::decode_item_animation(&ruby_image, &ruby_metadata).unwrap();
+        ruby.layer = u16::try_from(atlas.layers).unwrap();
+        assert_eq!(
+            (ruby.frame_count, ruby.frame_time, ruby.interpolate),
+            (8, 4, true)
+        );
+        let items = [ruby];
+
+        // FNV-1a accumulates all RGBA bytes over 128 consecutive pinned-client updates.
+        let mut expected = [
+            ("block/lantern_firefly/blue", 0x18defb99df199e59),
+            ("block/lantern_firefly/orange", 0x0c4f0844744ee87b),
+            ("block/lantern_firefly/green", 0x36390537aa3b2655),
+            ("block/lantern_firefly/red", 0x08c00bbfcfc4d0ad),
+            ("block/trommel/active_front", 0x23c717c382232165),
+            ("block/trommel/active_back", 0xf811e4d263cf332a),
+            ("block/portal_nether/purple", 0x181b91be4bc35ee5),
+            ("block/portal_drift/blue", 0xdb3864352291c91d),
+            ("item/rubyglass_crystal", 0xd4c8efa4aeb67cce),
+        ]
+        .map(|(name, hash)| {
+            let layer = if name.starts_with("item/") {
+                items[0].layer
+            } else {
+                atlas.layer(&format!("minecraft:{name}"))
+            };
+            assert_ne!(layer, 0, "{name}");
+            (name, layer, hash)
+        });
+        expected.sort_by_key(|(_, layer, _)| *layer);
+        for (enabled, custom) in [(false, true), (true, false), (true, true)] {
+            let mut textures = DynamicTextures::new(atlas, &items, enabled, custom);
+            let mut hashes = [0xcbf29ce484222325u64; 9];
+            let mut latest = [None; 9];
+            for tick in 0..128 {
+                textures.advance_to(tick);
+                for (layer, pixels) in textures.take_dirty() {
+                    if let Ok(index) = expected.binary_search_by_key(&layer, |entry| entry.1) {
+                        latest[index] = Some(pixels);
+                    }
+                }
+                for (hash, pixels) in hashes.iter_mut().zip(&latest) {
+                    if let Some(pixels) = pixels {
+                        for &byte in pixels {
+                            *hash = (*hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+                        }
+                    }
+                }
+            }
+            for ((name, layer, expected), actual) in expected.into_iter().zip(hashes) {
+                let animated = enabled && (custom || layer != items[0].layer);
+                assert_eq!(
+                    actual,
+                    if animated {
+                        expected
+                    } else {
+                        0xcbf29ce484222325
+                    },
+                    "{name}, enabled={enabled}, custom={custom}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn custom_animation_uses_each_timed_slot_and_interpolates_like_java() {
+        let mut atlas = BlockTextureArray::default();
+        atlas.layers = 2;
+        atlas.animations.push(TextureAnimation {
+            layer: 1,
+            frame_count: 3,
+            frame_time: 3,
+            frame_order: vec![2, 0, 1],
+            frame_times: vec![2, 20, 3],
+            frames_rgba: [vec![20; AREA * 4], vec![61; AREA * 4], vec![88; AREA * 4]].concat(),
+            ..Default::default()
+        });
+        for (interpolate, expected) in [
+            (false, [20, 20, 61, 61, 88, 88, 20, 61]),
+            (true, [20, 20, 20, 22, 61, 70, 88, 20]),
+        ] {
+            atlas.animations[0].interpolate = interpolate;
+            let mut textures = DynamicTextures::new(&atlas, &[], true, true);
+            let mut pixels = [0; AREA * 4];
+            for (tick, value) in [0, 1, 2, 3, 22, 23, 25, 2].into_iter().zip(expected) {
+                textures.advance_to(tick);
+                for (layer, rgba) in textures.take_dirty() {
+                    assert_eq!(layer, 1);
+                    pixels = rgba;
+                }
+                assert_eq!(
+                    pixels,
+                    [value; AREA * 4],
+                    "tick {tick}, interpolate {interpolate}"
+                );
             }
         }
     }

@@ -39,6 +39,8 @@ pub struct EntityRenderState<K = EntityKind> {
     pub id: u64,
     pub kind: K,
     pub position: DVec3,
+    /// Non-interpolated sample at 66% of the entity's current bounds height.
+    pub light_sample: DVec3,
     pub yaw: f32,
     pub age_ticks: f32,
     pub limb_swing: f32,
@@ -93,6 +95,7 @@ impl<K> EntityRenderState<K> {
             id: self.id,
             kind: map(self.kind),
             position: self.position,
+            light_sample: self.light_sample,
             yaw: self.yaw,
             age_ticks: self.age_ticks,
             limb_swing: self.limb_swing,
@@ -118,6 +121,7 @@ struct Entity<K = EntityKind> {
     velocity: DVec3,
     age: u32,
     grounded: bool,
+    vehicle_damage: i32,
     walk_dist: f32,
     next_step: i32,
     was_in_water: Option<bool>,
@@ -224,9 +228,20 @@ pub struct Entities {
     pub(crate) sounds: Vec<EntitySound>,
 }
 impl Entities {
-    pub(crate) fn throw_player_item(&mut self, stack: ItemStack, position: DVec3, velocity: DVec3) {
+    pub(crate) fn spawn_item(
+        &mut self,
+        stack: ItemStack,
+        position: DVec3,
+        velocity: DVec3,
+        lifetime_seconds: i32,
+        player_drop: bool,
+    ) {
         self.spawn(EntityKind::Dropped(stack), position, velocity);
-        self.list.last_mut().expect("spawned item").pickup_delay = 40;
+        let entity = self.list.last_mut().expect("spawned item");
+        entity.lifetime = lifetime_seconds.wrapping_mul(20).max(0) as u32;
+        if player_drop {
+            entity.pickup_delay = 40;
+        }
     }
     pub fn spawn(&mut self, kind: EntityKind, position: DVec3, velocity: DVec3) -> u64 {
         self.next += 1;
@@ -395,6 +410,30 @@ impl Entities {
             .map(|e| e.bounds())
             .chain(self.hostiles.iter().map(|e| e.bounds()))
     }
+    pub(crate) fn block_contact_bounds(&self) -> impl Iterator<Item = Aabb> + '_ {
+        self.list
+            .iter()
+            .map(Entity::<EntityKind>::bounds)
+            .chain(self.hostiles.iter().map(Entity::<HostileKind>::bounds))
+            .chain(self.extra.iter().map(Entity::ext_bounds))
+    }
+    pub(crate) fn supports_rubyglass(&self, bounds: &Aabb) -> bool {
+        self.mob_bounds().any(|other| bounds.intersects(&other))
+            || self.extra.iter().any(|entity| {
+                matches!(entity.state.kind, WorldEntityKind::Mob(_))
+                    && bounds.intersects(&entity.ext_bounds())
+            })
+    }
+    pub(crate) fn blocks_placement(&self, bounds: &Aabb) -> bool {
+        self.mob_bounds().any(|other| bounds.intersects(&other))
+            || self.extra.iter().any(|entity| {
+                matches!(
+                    entity.state.kind,
+                    WorldEntityKind::Mob(_) | WorldEntityKind::Boat | WorldEntityKind::FallingBlock
+                ) && entity.state.kind != WorldEntityKind::Mob(MobSpecies::FireflyCluster)
+                    && bounds.intersects(&entity.ext_bounds())
+            })
+    }
     pub(crate) fn positions(&self) -> impl Iterator<Item = DVec3> + '_ {
         self.render_states()
             .map(|e| e.position)
@@ -407,8 +446,10 @@ impl Entities {
         player: DVec3,
         inv: &mut Inventory,
         reg: &RegistryBundle,
-    ) -> Vec<ItemStack> {
+    ) -> Vec<(ItemStack, bool)> {
         let mut pickups = Vec::new();
+        let mut cactus_hits = Vec::new();
+        let sounds = &mut self.sounds;
         self.list.retain_mut(|e| {
             e.basket_pickup_delay = e.basket_pickup_delay.saturating_sub(1);
             e.pickup_delay = e.pickup_delay.saturating_sub(1);
@@ -428,11 +469,13 @@ impl Entities {
             // Resolve the half-height overlap before sweeping against the floor.
             if !mob {
                 let floor = crate::BlockPos::from_coords([p.x, body.min_y, p.z]);
-                if let Some(a) = crate::physics::collision_box(world, floor)
-                    && a.intersects(&body)
-                    && a.max_y <= p.y + 1e-8
-                {
-                    let dy = a.max_y - body.min_y;
+                if world.block(floor) != 550 {
+                    let mut dy: f64 = 0.;
+                    crate::physics::visit_collision_boxes(world, floor, |a| {
+                        if a.intersects(&body) && a.max_y <= p.y + 1e-8 {
+                            dy = dy.max(a.max_y - body.min_y);
+                        }
+                    });
                     e.state.position.y += dy;
                     body = body.offset(0., dy, 0.);
                 }
@@ -446,6 +489,11 @@ impl Entities {
                 }
             }
             e.advance(world, player, body, mob, chicken);
+            if let EntityKind::Passive(kind) = e.state.kind
+                && crate::physics::touches_cactus(world, e.bounds())
+            {
+                cactus_hits.push((e.state.id, kind.into()));
+            }
             if let EntityKind::Dropped(item) = &mut e.state.kind {
                 let d = e.state.position - player;
                 if e.pickup_delay == 0
@@ -455,10 +503,23 @@ impl Entities {
                     let old = item.count;
                     item.count = inv.insert(*item, reg);
                     if old != item.count {
-                        pickups.push(ItemStack {
-                            count: old - item.count,
-                            ..*item
-                        });
+                        if item.count == 0 {
+                            let pitch =
+                                ((e.rng.next_float() - e.rng.next_float()) * 0.7 + 1.0) * 4.0;
+                            sounds.push(EntitySound {
+                                key: "item.pickup",
+                                position: e.state.position - DVec3::Y * 0.125,
+                                volume: 1.0,
+                                pitch,
+                            });
+                        }
+                        pickups.push((
+                            ItemStack {
+                                count: old - item.count,
+                                ..*item
+                            },
+                            item.count == 0,
+                        ));
                     }
                 }
                 if item.count == 0 || e.age >= e.lifetime {
@@ -482,8 +543,14 @@ impl Entities {
             }
             let body = e.bounds();
             e.advance(world, player, body, true, false);
+            if crate::physics::touches_cactus(world, e.bounds()) {
+                cactus_hits.push((e.state.id, e.state.kind.into()));
+            }
             e.state.position.y >= -64.
         });
+        for (id, species) in cactus_hits {
+            self.hurt_actor(id, species, 1, DVec3::ZERO);
+        }
         pickups
     }
 }
@@ -499,6 +566,8 @@ impl<K: Clone> Entity<K> {
         let span =
             bounds.max_x - bounds.min_x + bounds.max_y - bounds.min_y + bounds.max_z - bounds.min_z;
         pose.render_radius = (span / 3.) as f32 * 64. * view_scale;
+        pose.light_sample = self.state.position;
+        pose.light_sample.y = bounds.min_y + (bounds.max_y - bounds.min_y) * 0.66;
         pose
     }
     fn interpolated(&self, partial: f32) -> EntityRenderState<K> {
@@ -536,6 +605,7 @@ impl<K> Entity<K> {
                 id,
                 kind,
                 position,
+                light_sample: position,
                 yaw: 0.,
                 age_ticks: 0.,
                 limb_swing: 0.,
@@ -553,6 +623,7 @@ impl<K> Entity<K> {
             velocity,
             age: 0,
             grounded: false,
+            vehicle_damage: 0,
             walk_dist: 0.,
             next_step: 1,
             was_in_water: None,
@@ -680,13 +751,11 @@ impl<K> Entity<K> {
         };
         let pre_vel = self.velocity;
         let old_y = self.state.position.y;
-        let m = move_body(
-            world,
-            body,
-            self.velocity,
-            self.grounded && !wet,
-            if mob { 0.5 } else { 0. },
-        );
+        let m = if mob {
+            move_body(world, body, self.velocity, self.grounded && !wet, 0.5)
+        } else {
+            crate::physics::move_dropped_item(world, body, self.velocity, self.grounded && !wet)
+        };
         let horiz_collided = m.delta.x != pre_vel.x || m.delta.z != pre_vel.z;
         let was_grounded = self.grounded;
         self.grounded = m.grounded;

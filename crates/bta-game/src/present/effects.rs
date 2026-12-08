@@ -8,6 +8,7 @@
 //! simulation and sampled every frame with the partial tick.
 
 use super::{camera::CameraMode, particles::ParticleSystem};
+use bta_audio::SoundCategory;
 use bta_core::registry::RegistryBundle;
 use bta_render::{
     ArmorMaterial, Dimension, FrameEffects, LightningBolt, PlayerModel, ScreenEffects, WeatherState,
@@ -28,6 +29,7 @@ pub(crate) struct SoundCue {
     pub(crate) pos: Option<DVec3>,
     pub(crate) volume: f32,
     pub(crate) pitch: f32,
+    pub(crate) category: Option<SoundCategory>,
 }
 
 impl SoundCue {
@@ -37,6 +39,7 @@ impl SoundCue {
             pos: Some(pos),
             volume,
             pitch,
+            category: None,
         }
     }
     fn ui(key: &'static str, volume: f32, pitch: f32) -> Self {
@@ -45,15 +48,44 @@ impl SoundCue {
             pos: None,
             volume,
             pitch,
+            category: None,
         }
     }
+}
+
+fn water_entry_volume(velocity: DVec3) -> f32 {
+    let [x, y, z] = velocity.to_array();
+    (((x * x * 0.2 + y * y + z * z * 0.2).sqrt() as f32) * 0.2).min(1.0)
+}
+
+fn lightning_sounds(strike: BlockPos, rng: &mut bta_core::rng::JavaRandom) -> [SoundCue; 2] {
+    let pos = DVec3::new(
+        f64::from(strike.x),
+        f64::from(strike.y),
+        f64::from(strike.z),
+    );
+    [
+        SoundCue {
+            category: Some(SoundCategory::Weather),
+            ..SoundCue::at(
+                "ambient.weather.thunder",
+                pos,
+                10000.0,
+                0.8 + rng.next_float() * 0.2,
+            )
+        },
+        SoundCue {
+            category: Some(SoundCategory::Weather),
+            ..SoundCue::at("random.explode", pos, 2.0, 0.5 + rng.next_float() * 0.2)
+        },
+    ]
 }
 
 /// How the current frame is presented.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FrameOptions {
-    /// HUD drawn (F1 not toggled, not in a full-screen menu).
-    pub(crate) hud_visible: bool,
+    /// Player overlays drawn with the current world view.
+    pub(crate) world_overlays: bool,
     /// `GameSettings.VIGNETTE`.
     pub(crate) vignette: bool,
     /// Drive water/lava/fire/portal animation from `sim.ticks` instead of world time.
@@ -63,7 +95,7 @@ pub(crate) struct FrameOptions {
 impl Default for FrameOptions {
     fn default() -> Self {
         Self {
-            hud_visible: true,
+            world_overlays: true,
             vignette: true,
             tick_animations: true,
         }
@@ -80,6 +112,13 @@ struct FxIds {
     portal: [u16; 2],
     fireflies: [(u16, [f32; 3]); 4],
     pumpkin_items: [u16; 2],
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum MachineParticles {
+    Furnace,
+    BlastFurnace,
+    Trommel,
 }
 
 impl FxIds {
@@ -168,18 +207,26 @@ pub(crate) fn armor_material(reg: &RegistryBundle, item: u16) -> Option<ArmorMat
 pub(crate) fn weather_state(sim: &Sim) -> WeatherState {
     let w = sim.weather();
     let eye = BlockPos::from_coords(sim.player.eye().to_array());
-    let local = sim
+    let biome = sim
         .world
         .biome_at(eye)
-        .and_then(|biome| w.current.precipitation(biome))
-        .or_else(|| {
-            // Unloaded biome: fall back to the weather's own precipitation kind.
-            w.current.precipitation("minecraft:overworld.plains")
-        });
+        .unwrap_or("minecraft:overworld.plains");
+    let local = w.current.precipitation(biome);
     let strength = w.strength().clamp(0.0, 1.0);
     WeatherState {
         precipitation: if local.is_some() { strength } else { 0.0 },
+        rain_curtain_strength: Some(if local.is_some() {
+            (w.intensity - 0.1).max(0.0) * w.power
+        } else {
+            0.0
+        }),
+        celestial_obscuration: Some(if w.current == Weather::Clear {
+            0.0
+        } else {
+            strength
+        }),
         snow: matches!(local, Some(Weather::Snow | Weather::WinterSnow)),
+        blood_rain: w.current == Weather::BloodRain,
         fog_distance_multiplier: w.current.fog_distance_multiplier(),
     }
 }
@@ -207,7 +254,6 @@ pub(crate) struct ClientEffects {
     hurt_time: u8,
     hurt_yaw: f32,
     last_health: i32,
-    was_dead: bool,
     portal: f32,
     prev_portal: f32,
     fire_ticks: u32,
@@ -219,8 +265,7 @@ pub(crate) struct ClientEffects {
     prev_body_yaw: f32,
     pos: DVec3,
     prev_pos: DVec3,
-    in_water: bool,
-    last_fall: f64,
+    in_water: Option<bool>,
     cues: Vec<SoundCue>,
     /// Separate stream for ambient sound rolls so audio never perturbs particles.
     sound_rng: bta_core::rng::JavaRandom,
@@ -260,7 +305,6 @@ impl ClientEffects {
             hurt_time: 0,
             hurt_yaw: 0.0,
             last_health: sim.player.health,
-            was_dead: sim.player.dead,
             portal: 0.0,
             prev_portal: 0.0,
             fire_ticks: 0,
@@ -272,8 +316,7 @@ impl ClientEffects {
             prev_body_yaw: sim.player.yaw,
             pos,
             prev_pos: pos,
-            in_water: false,
-            last_fall: 0.0,
+            in_water: None,
             cues: vec![],
             sound_rng: bta_core::rng::JavaRandom::new(seed ^ 0x5eed),
             rain_sound_counter: 0,
@@ -454,30 +497,15 @@ impl ClientEffects {
         let diff = wrap_degrees(head - body).clamp(-75.0, 75.0);
         self.body_yaw = head - diff;
 
-        // Damage flash, hurt/fall/death sounds.
+        // Damage flash and third-person healing particles.
         let eye = p.eye();
         if p.health < self.last_health && !p.dead {
             self.hurt_time = MAX_HURT_TIME;
             self.hurt_yaw = 0.0;
-            let key = if self.last_fall > 3.0 {
-                if self.last_fall > 6.0 {
-                    "damage.fallbig"
-                } else {
-                    "damage.fallsmall"
-                }
-            } else {
-                self.player_sounds.0
-            };
-            self.cues.push(SoundCue::ui(key, 1.0, 1.0));
         } else if p.health > self.last_health && self.camera.is_third_person() {
             self.particles.heart(eye + DVec3::new(0.0, 0.6, 0.0));
         }
-        if p.dead && !self.was_dead {
-            self.cues.push(SoundCue::ui(self.player_sounds.1, 1.0, 1.0));
-        }
-        self.was_dead = p.dead;
         self.last_health = p.health;
-        self.last_fall = p.fall_distance;
 
         // Block debris and mining fragments.
         for e in events {
@@ -526,12 +554,12 @@ impl ClientEffects {
             self.portal = (self.portal - 0.05).max(0.0);
             self.portal_ticks = 0;
         }
-        let now_in_water = water(feet_id);
-        if now_in_water && !self.in_water && !p.dead {
-            // Entity.handleWaterMovement: splash sound plus bubbles and splashes.
-            let speed = (p.velocity.length() as f32 * 0.2).clamp(0.05, 1.0);
+        let now_in_water = p.touches_water(&sim.world);
+        if self.in_water.replace(now_in_water) == Some(false) && now_in_water && !p.dead {
+            let volume = water_entry_volume(p.velocity);
+            let pitch = 1.0 + (self.sound_rng.next_float() - self.sound_rng.next_float()) * 0.4;
             self.cues
-                .push(SoundCue::at("random.splash", p.position, speed, 1.0));
+                .push(SoundCue::at("random.splash", p.position, volume, pitch));
             let surface = feet.y as f64 + 1.0;
             for _ in 0..13 {
                 let rng = self.particles.rng();
@@ -541,7 +569,6 @@ impl ClientEffects {
                 self.particles.splash(base);
             }
         }
-        self.in_water = now_in_water;
         if water(eye_id) && sim.ticks.is_multiple_of(20) {
             self.particles.bubble(eye + DVec3::new(0.0, -0.2, 0.0));
         }
@@ -556,15 +583,8 @@ impl ClientEffects {
             );
             let seed = self.particles.rng().next_long();
             self.bolts.push((LightningBolt { pos, seed }, 8));
-            let dist = pos.distance(eye) as f32;
-            let pitch = 0.8 + self.particles.rng().next_float() * 0.2;
-            self.cues.push(SoundCue::ui(
-                "ambient.weather.thunder",
-                (10000.0 / (dist * dist).max(1.0)).clamp(0.2, 1.0),
-                pitch,
-            ));
             self.cues
-                .push(SoundCue::at("random.explode", pos, 2.0, 0.6));
+                .extend(lightning_sounds(strike, &mut self.sound_rng));
         }
         self.rain_splashes(sim);
         self.snowfall(sim);
@@ -611,10 +631,11 @@ impl ClientEffects {
     /// `WorldRenderer.addRainParticles`: `100 * rain^2` splashes within 10 blocks.
     fn rain_splashes(&mut self, sim: &Sim) {
         let ws = weather_state(sim);
-        if ws.precipitation <= 0.0 || ws.snow {
+        let level = self.particles.rain_splash_level(ws.precipitation);
+        if level <= 0.0 || ws.snow {
             return;
         }
-        let count = (100.0 * ws.precipitation * ws.precipitation) as usize;
+        let count = (100.0 * level * level) as usize;
         let eye = sim.player.eye();
         let mut sound_at: Option<DVec3> = None;
         let mut hits = 0u32;
@@ -726,21 +747,13 @@ impl ClientEffects {
                     self.particles.smoke(p, 1.0);
                     self.particles.flame(p);
                 }
-            } else if ids.furnaces_active.contains(&id) {
-                // BlockFurnace: flames and smoke on the front face.
-                let meta = sim.world.meta(pos) & 7;
-                let rng = self.particles.rng();
-                let along = rng.next_double() * 0.6 - 0.3;
-                let y = pos.y as f64 + rng.next_double() * 6.0 / 16.0;
-                let (x, z) = match meta {
-                    4 => (c.x - 0.52, c.z + along),
-                    5 => (c.x + 0.52, c.z + along),
-                    2 => (c.x + along, c.z - 0.52),
-                    _ => (c.x + along, c.z + 0.52),
-                };
-                let p = DVec3::new(x, y, z);
-                self.particles.smoke(p, 1.0);
-                self.particles.flame(p);
+            } else if let Some(i) = ids.furnaces_active.iter().position(|&active| active == id) {
+                use MachineParticles::*;
+                self.machine_particles(
+                    pos,
+                    sim.world.meta(pos),
+                    [Furnace, BlastFurnace, Trommel][i],
+                );
             } else if ids.fire.contains(&id) {
                 if self.particles.rng().next_int_bounded(24) == 0 {
                     self.cues.push(SoundCue::at("fire.fire", c, 1.0, 1.0));
@@ -791,6 +804,38 @@ impl ClientEffects {
                 );
                 self.particles.firefly(p, color);
             }
+        }
+    }
+
+    fn machine_particles(&mut self, pos: BlockPos, meta: u8, kind: MachineParticles) {
+        let rng = self.particles.rng();
+        let base = DVec3::new(f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
+        if kind == MachineParticles::Trommel {
+            let offset = DVec3::new(
+                f64::from(rng.next_float()),
+                1.0 + f64::from(rng.next_float()) * 0.5,
+                f64::from(rng.next_float()),
+            );
+            self.particles.smoke(base + offset, 1.0);
+            return;
+        }
+        let y = f64::from(rng.next_float() * 6.0 / 16.0);
+        let along = f64::from(rng.next_float() * 0.6 - 0.3);
+        let blast = kind == MachineParticles::BlastFurnace;
+        let outward = if blast { 0.52 } else { f64::from(0.52_f32) };
+        let offset = match meta & 7 {
+            2 => DVec3::new(along, y, -outward),
+            3 => DVec3::new(along, y, outward),
+            4 => DVec3::new(-outward, y, along),
+            5 => DVec3::new(outward, y, along),
+            _ => return,
+        };
+        let p = base + DVec3::new(0.5, 0., 0.5) + offset;
+        self.particles.smoke(p, 1.0);
+        if blast {
+            self.particles.smoke(p, 2.5);
+        } else {
+            self.particles.flame(p);
         }
     }
 
@@ -849,13 +894,13 @@ impl ClientEffects {
             hurt_yaw: self.hurt_yaw,
             burning: self.fire_ticks > 0 && !third,
             portal: self.prev_portal + (self.portal - self.prev_portal) * t,
-            vignette: if opts.hud_visible && opts.vignette {
+            vignette: if opts.world_overlays && opts.vignette {
                 self.vignette.clamp(0.0, 1.0)
             } else {
                 0.0
             },
             in_lava: matches!(eye_id, ids::FLUID_LAVA_FLOWING | ids::FLUID_LAVA_STILL),
-            pumpkin: !third && opts.hud_visible && self.wearing_pumpkin(sim),
+            pumpkin: !third && opts.world_overlays && self.wearing_pumpkin(sim),
             portal_warp: if self.screen_motion {
                 self.prev_portal + (self.portal - self.prev_portal) * t
             } else {
@@ -899,6 +944,74 @@ pub(crate) fn wrap_degrees(a: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn active_machine_particles_match_java_directions_and_particle_kinds() {
+        use MachineParticles::*;
+        use bta_render::ParticleKind::{Flame, LargeSmoke, Smoke};
+
+        let sim = sim();
+        let mut effects = ClientEffects::new(&sim);
+        let pos = BlockPos { x: 3, y: 64, z: 5 };
+        // Calls to the three pinned block animation ticks with Random(42).
+        let along = -0.267_200_887_203_216_55;
+        let y = 64.272_836_387_157_44;
+        for (machine, second, distance) in [
+            (Furnace, Flame, f64::from(0.52_f32)),
+            (BlastFurnace, LargeSmoke, 0.52),
+        ] {
+            for meta in 0..16 {
+                effects.particles = ParticleSystem::new(42);
+                effects.machine_particles(pos, meta, machine);
+                let particles = effects.particles.render(0.);
+                let (x, z) = match meta & 7 {
+                    2 => (3.5 + along, 5.5 - distance),
+                    3 => (3.5 + along, 5.5 + distance),
+                    4 => (3.5 - distance, 5.5 + along),
+                    5 => (3.5 + distance, 5.5 + along),
+                    _ => {
+                        assert!(particles.is_empty());
+                        continue;
+                    }
+                };
+                assert_eq!(
+                    particles.iter().map(|p| p.kind).collect::<Vec<_>>(),
+                    [Smoke, second]
+                );
+                assert!(
+                    particles
+                        .iter()
+                        .all(|p| p.pos.distance(DVec3::new(x, y, z)) < 1e-12)
+                );
+            }
+        }
+        let top = DVec3::new(
+            3.727_563_679_218_292,
+            65.027_332_603_931_43,
+            5.683_223_426_342_011,
+        );
+        for meta in 0..16 {
+            effects.particles = ParticleSystem::new(42);
+            effects.machine_particles(pos, meta, Trommel);
+            let particles = effects.particles.render(0.);
+            assert_eq!(particles.len(), 1);
+            assert_eq!(particles[0].kind, Smoke);
+            assert!(particles[0].pos.distance(top) < 1e-12);
+        }
+    }
+
+    #[test]
+    fn fog_obscures_celestial_objects_without_local_precipitation() {
+        let mut sim = Sim::new(bta_world::World::new(42, bta_world::WorldType::Flat)).unwrap();
+        sim.weather_manager
+            .override_weather(Weather::Fog, 6000, 0.4);
+        let fog = weather_state(&sim);
+        assert_eq!(fog.precipitation, 0.0);
+        assert_eq!(fog.celestial_obscuration, Some(0.4));
+        sim.weather_manager
+            .override_weather(Weather::Clear, 6000, 0.4);
+        assert_eq!(weather_state(&sim).celestial_obscuration, Some(0.0));
+    }
     use bta_world::{World, WorldType};
 
     fn sim() -> Sim {
@@ -907,6 +1020,55 @@ mod tests {
             .ensure_chunk(bta_world::ChunkPos { x: 0, z: 0 })
             .unwrap();
         s
+    }
+
+    #[test]
+    fn lightning_uses_weather_category_and_java_source_coordinates() {
+        let strike = BlockPos { x: 8, y: 78, z: 8 };
+        let [thunder, explosion] =
+            lightning_sounds(strike, &mut bta_core::rng::JavaRandom::new(42));
+        for cue in [&thunder, &explosion] {
+            assert_eq!(cue.pos, Some(DVec3::new(8., 78., 8.)));
+            assert_eq!(cue.category, Some(SoundCategory::Weather));
+        }
+        assert_eq!(
+            (thunder.key, thunder.volume, thunder.pitch),
+            ("ambient.weather.thunder", 10000., 0.9455128)
+        );
+        assert_eq!(
+            (explosion.key, explosion.volume, explosion.pitch),
+            ("random.explode", 2., 0.51093304)
+        );
+    }
+
+    #[test]
+    fn player_entry_splash_skips_initial_water_and_weights_horizontal_motion() {
+        let mut sim = sim();
+        let p = BlockPos { x: 8, y: 7, z: 8 };
+        sim.player.position = DVec3::new(8.5, 7., 8.5);
+        sim.world.set_block(p, ids::FLUID_WATER_STILL, 0);
+        let mut effects = ClientEffects::new(&sim);
+        effects.tick(&sim, &[]);
+        assert!(
+            effects
+                .take_cues()
+                .iter()
+                .all(|cue| cue.key != "random.splash")
+        );
+        sim.world.set_block(p, ids::AIR, 0);
+        effects.tick(&sim, &[]);
+        sim.world.set_block(p, ids::FLUID_WATER_STILL, 0);
+        sim.player.velocity = DVec3::new(4., 0., 0.);
+        effects.sound_rng = bta_core::rng::JavaRandom::new(42);
+        effects.tick(&sim, &[]);
+        let splash = effects
+            .take_cues()
+            .into_iter()
+            .find(|cue| cue.key == "random.splash")
+            .unwrap();
+        assert_eq!(splash.volume, 0.3577709);
+        assert_eq!(splash.pos, Some(sim.player.position));
+        assert_eq!(splash.pitch, 1.2691594);
     }
 
     #[test]
@@ -1033,7 +1195,7 @@ mod tests {
             &s,
             0.0,
             FrameOptions {
-                hud_visible: false,
+                world_overlays: false,
                 vignette: false,
                 ..Default::default()
             },
@@ -1042,8 +1204,8 @@ mod tests {
     }
 
     #[test]
-    fn speed_fov_hurt_voice_and_portal_warp_follow_settings() {
-        let mut s = sim();
+    fn speed_fov_and_portal_warp_follow_settings() {
+        let s = sim();
         let mut fx = ClientEffects::new(&s);
         assert_eq!(fx.modified_fov(70.0, false, 1.0), 70.0);
         fx.sprinting = true;
@@ -1057,15 +1219,6 @@ mod tests {
             fx.tick(&s, &[]);
         }
         assert!((fx.modified_fov(70.0, true, 1.0) - 70.0).abs() < 1e-3);
-
-        fx.player_sounds = ("mob.player.feminine.hurt", "mob.player.feminine.death");
-        s.player.health -= 4;
-        fx.tick(&s, &[]);
-        assert!(
-            fx.take_cues()
-                .iter()
-                .any(|c| c.key == "mob.player.feminine.hurt")
-        );
 
         fx.portal = 0.5;
         fx.prev_portal = 0.5;
@@ -1085,11 +1238,6 @@ mod tests {
         s.player.health -= 4;
         fx.tick(&s, &[]);
         assert_eq!(fx.hurt_time, MAX_HURT_TIME);
-        assert!(
-            fx.take_cues()
-                .iter()
-                .any(|c| c.key == "mob.player.masculine.hurt")
-        );
         let st = fx.render_state(&s, 0.0, FrameOptions::default());
         assert!(st.screen.hurt > 0.9);
         assert_eq!(st.dimension, Dimension::Overworld);
@@ -1102,7 +1250,7 @@ mod tests {
             &s,
             0.5,
             FrameOptions {
-                hud_visible: false,
+                world_overlays: false,
                 ..Default::default()
             },
         );

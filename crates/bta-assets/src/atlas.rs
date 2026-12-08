@@ -79,10 +79,12 @@ pub struct TextureAnimation {
     pub layer: u16,
     pub frame_count: u16,
     /// Ticks per frame (`.mcmeta` `frametime`, default 1).
-    pub frame_time: u16,
+    pub frame_time: u32,
     pub interpolate: bool,
-    /// Explicit frame order from `.mcmeta`, or `0..frame_count`.
+    /// Explicit frame order from `.mcmeta`. Empty means `0..frame_count`.
     pub frame_order: Vec<u16>,
+    /// Effective ticks for each entry of `frame_order`. Empty for uniform timing.
+    pub frame_times: Vec<u32>,
     /// `frame_count * 16 * 16 * 4` bytes of normalized frames.
     #[serde(deserialize_with = "pixel_bytes")]
     pub frames_rgba: Vec<u8>,
@@ -274,10 +276,53 @@ struct McMeta {
 
 #[derive(Debug, Default, Deserialize)]
 struct McMetaAnimation {
-    frametime: Option<u32>,
+    frametime: Option<i32>,
     #[serde(default)]
     interpolate: bool,
     frames: Option<Vec<serde_json::Value>>,
+}
+
+impl McMetaAnimation {
+    fn into_texture(self, layer: u16, tex: NormalizedTexture) -> Option<TextureAnimation> {
+        if tex.frames.len() < 2 {
+            return None;
+        }
+        let frame_count = tex.frames.len().min(u16::MAX as usize) as u16;
+        let frame_time = self.frametime.unwrap_or(1).max(1) as u32;
+        let (frame_order, mut frame_times): (Vec<_>, Vec<_>) = self
+            .frames
+            .into_iter()
+            .flatten()
+            .filter_map(|frame| {
+                let index = frame.as_u64().or_else(|| frame["index"].as_u64())?;
+                let time = frame["time"]
+                    .as_i64()
+                    .and_then(|time| i32::try_from(time).ok())
+                    .map_or(frame_time, |time| time.max(1) as u32);
+                (index < u64::from(frame_count)).then_some((index as u16, time))
+            })
+            .unzip();
+        if frame_times.iter().all(|&time| time == frame_time) {
+            frame_times.clear();
+        }
+        Some(TextureAnimation {
+            layer,
+            frame_count,
+            frame_time,
+            interpolate: self.interpolate,
+            frame_order,
+            frame_times,
+            frames_rgba: tex.frames.concat(),
+        })
+    }
+}
+
+/// Decode a runtime item icon's frame strip using the same metadata as blocks.
+pub fn decode_item_animation(img: &RgbaImage, metadata: &[u8]) -> Option<TextureAnimation> {
+    serde_json::from_slice::<McMeta>(metadata)
+        .ok()?
+        .animation?
+        .into_texture(0, normalize_texture(img))
 }
 
 /// True for `.cmask.png` / `.emiss.png` mask siblings (never layers of their own).
@@ -300,10 +345,30 @@ pub(crate) struct TextureSourceData {
 /// into a texture array. Texture names are `minecraft:block/<relative path w/o .png>`.
 /// `.cmask.png`/`.emiss.png` siblings are baked into the mask planes, not as layers.
 pub fn bake_block_atlas(texture_dir: &Path) -> Result<BlockTextureArray> {
+    bake_block_sources(&block_sources(texture_dir, "minecraft")?)
+}
+
+pub(crate) fn bake_namespaced_block_atlas(assets: &Path) -> Result<BlockTextureArray> {
+    let mut namespaces = std::fs::read_dir(assets)?.collect::<std::io::Result<Vec<_>>>()?;
+    namespaces.sort_by_key(|entry| entry.file_name());
+    let mut sources = Vec::new();
+    for namespace in namespaces {
+        let blocks = namespace.path().join("textures/block");
+        if blocks.is_dir() {
+            sources.extend(block_sources(
+                &blocks,
+                &namespace.file_name().to_string_lossy(),
+            )?);
+        }
+    }
+    bake_block_sources(&sources)
+}
+
+fn block_sources(texture_dir: &Path, namespace: &str) -> Result<Vec<(String, PathBuf)>> {
     let mut files = Vec::new();
     collect_pngs(texture_dir, &mut files)?;
     files.sort();
-    let sources: Vec<(String, PathBuf)> = files
+    Ok(files
         .into_iter()
         .filter(|p| !p.to_str().is_some_and(is_mask_png))
         .filter_map(|p| {
@@ -313,10 +378,13 @@ pub fn bake_block_atlas(texture_dir: &Path) -> Result<BlockTextureArray> {
                 .to_string_lossy()
                 .replace('\\', "/");
             let stem = rel.strip_suffix(".png")?;
-            Some((format!("minecraft:block/{stem}"), p))
+            Some((format!("{namespace}:block/{stem}"), p))
         })
-        .collect();
-    bake_from_sources_with_masks(&sources, |p| {
+        .collect())
+}
+
+fn bake_block_sources(sources: &[(String, PathBuf)]) -> Result<BlockTextureArray> {
+    bake_from_sources_with_masks(sources, |p| {
         let sibling = |suffix: &str| {
             let s = p.to_str()?.strip_suffix(".png")?;
             std::fs::read(format!("{s}{suffix}")).ok()
@@ -401,8 +469,15 @@ where
             let anim = meta
                 .and_then(|m| serde_json::from_slice::<McMeta>(&m).ok())
                 .and_then(|m| m.animation);
+            let tex = if anim.is_some() {
+                normalize_texture(&img)
+            } else {
+                NormalizedTexture {
+                    frames: vec![resample_frame(&img, 0, img.width, img.height)],
+                }
+            };
             Some(DecodedTexture {
-                tex: normalize_texture(&img),
+                tex,
                 anim,
                 cmask,
                 emiss,
@@ -437,37 +512,8 @@ where
             cmask.as_deref(),
             emiss.as_deref(),
         );
-        if tex.frames.len() > 1 {
-            let frame_count = tex.frames.len().min(u16::MAX as usize) as u16;
-            let mut frame_time = 1u16;
-            let mut interpolate = false;
-            let mut order: Vec<u16> = (0..frame_count).collect();
-            if let Some(a) = anim {
-                frame_time = a.frametime.unwrap_or(1).clamp(1, u16::MAX as u32) as u16;
-                interpolate = a.interpolate;
-                if let Some(frames) = a.frames {
-                    let parsed: Vec<u16> = frames
-                        .iter()
-                        .filter_map(|f| {
-                            f.as_u64()
-                                .or_else(|| f.get("index").and_then(|i| i.as_u64()))
-                        })
-                        .filter(|&i| i < frame_count as u64)
-                        .map(|i| i as u16)
-                        .collect();
-                    if !parsed.is_empty() {
-                        order = parsed;
-                    }
-                }
-            }
-            atlas.animations.push(TextureAnimation {
-                layer,
-                frame_count,
-                frame_time,
-                interpolate,
-                frame_order: order,
-                frames_rgba: tex.frames.concat(),
-            });
+        if let Some(anim) = anim.and_then(|meta| meta.into_texture(layer, tex)) {
+            atlas.animations.push(anim);
         }
     }
     Ok(atlas)
@@ -622,7 +668,10 @@ mod tests {
         let atlas = bake_from_sources_with_masks(&sources, |b| {
             Ok(TextureSourceData {
                 png: b.clone(),
-                mcmeta: Some(br#"{"animation":{"frametime":3}}"#.to_vec()),
+                mcmeta: Some(
+                    br#"{"animation":{"frametime":3,"frames":[{"index":1,"time":2},0,{"index":1,"time":200000}]}}"#
+                        .to_vec(),
+                ),
                 ..Default::default()
             })
         })
@@ -632,6 +681,8 @@ mod tests {
         assert_eq!(atlas.layer("block/anim"), 1);
         assert_eq!(atlas.layer("minecraft:block/nope"), 0);
         assert_eq!(atlas.animations.len(), 1);
+        assert_eq!(atlas.animations[0].frame_order, [1, 0, 1]);
+        assert_eq!(atlas.animations[0].frame_times, [2, 3, 200000]);
         assert_eq!(atlas.animations[0].frame_count, 2);
         assert_eq!(atlas.animations[0].frame_time, 3);
         assert_eq!(atlas.layer_rgba(1)[0], 1);

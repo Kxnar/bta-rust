@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
-use std::sync::mpsc::{SyncSender, sync_channel};
+use std::sync::mpsc::{Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -11,6 +11,7 @@ use bta_assets::PreparedAssets;
 
 mod music;
 mod playback;
+mod record_codec;
 mod subtitles;
 
 pub use music::{
@@ -18,7 +19,7 @@ pub use music::{
 };
 pub use subtitles::{SUBTITLE_LIFETIME, Subtitle};
 
-const MAX_VOICES: usize = 32;
+const MAX_VOICES: usize = 28;
 /// `SoundEntry.attenuationDistance` default.
 const ROLLOFF_DISTANCE: f32 = 16.0;
 
@@ -54,9 +55,24 @@ impl SoundCategory {
 
 struct PlayRequest {
     event: String,
-    category: SoundCategory,
+    slider_gain: f32,
     volume: f32,
     pitch: f32,
+    placement: Placement,
+}
+
+#[derive(Clone, Copy)]
+enum Placement {
+    Positional { position: [f32; 3], distance: f32 },
+    Global,
+    Unattenuated,
+    Streaming,
+}
+
+struct RecordRequest {
+    event: String,
+    position: [f32; 3],
+    master_gain: f32,
 }
 
 enum Request {
@@ -64,16 +80,35 @@ enum Request {
     Preview(Option<PlayRequest>),
     /// Start a music track (replacing any playing one), or stop with `None`.
     Music(Option<String>),
+    Record(Option<RecordRequest>),
 }
 
 struct Controls {
     volume: AtomicU32,
+    muted: AtomicBool,
     /// Per-[`SoundCategory`] slider values (`f32` bits), indexed by discriminant.
     categories: [AtomicU32; SoundCategory::COUNT],
     available: AtomicBool,
     music_playing: AtomicBool,
+    record_playing: AtomicBool,
+    listener_position: Mutex<[f32; 3]>,
     /// `(title, artist)` of a track that just started, for the MusicToast.
     now_playing: Mutex<Option<(String, String)>>,
+}
+
+impl Default for Controls {
+    fn default() -> Self {
+        Self {
+            volume: AtomicU32::new(1.0_f32.to_bits()),
+            muted: AtomicBool::new(false),
+            categories: std::array::from_fn(|_| AtomicU32::new(1.0_f32.to_bits())),
+            available: AtomicBool::new(false),
+            music_playing: AtomicBool::new(false),
+            record_playing: AtomicBool::new(false),
+            listener_position: Mutex::new([0.0; 3]),
+            now_playing: Mutex::new(None),
+        }
+    }
 }
 
 impl Controls {
@@ -86,15 +121,24 @@ impl Controls {
         self.master() * f32::from_bits(self.categories[category as usize].load(Relaxed))
     }
 
-    fn gains(&self) -> [f32; SoundCategory::COUNT] {
-        SoundCategory::ALL.map(|c| self.gain(c))
+    fn can_play_sounds(&self) -> bool {
+        self.available.load(Relaxed)
+            && !self.muted.load(Relaxed)
+            && SoundCategory::ALL
+                .iter()
+                .any(|&category| self.gain(category) > 0.0)
+    }
+
+    /// Background music follows focus mute even while it is already playing.
+    fn music_controls(&self) -> (f32, bool) {
+        (self.gain(SoundCategory::Music), self.muted.load(Relaxed))
     }
 }
 
 /// Non-blocking handle to a background audio worker. Dropping it closes the
 /// request queue and lets the worker release the output device.
 pub struct AudioEngine {
-    requests: Option<SyncSender<Request>>,
+    requests: Option<Sender<Request>>,
     controls: Arc<Controls>,
     /// Event name -> `SoundEvent.subtitleKey` for the loaded sounds.
     subtitle_keys: HashMap<String, String>,
@@ -106,13 +150,7 @@ impl AudioEngine {
     /// Start opening the default audio device in the background. Events sent
     /// before the device is ready are ignored. Headless mode skips device setup.
     pub fn new(assets: &PreparedAssets, headless: bool) -> Self {
-        let controls = Arc::new(Controls {
-            volume: AtomicU32::new(1.0_f32.to_bits()),
-            categories: std::array::from_fn(|_| AtomicU32::new(1.0_f32.to_bits())),
-            available: AtomicBool::new(false),
-            music_playing: AtomicBool::new(false),
-            now_playing: Mutex::new(None),
-        });
+        let controls = Arc::new(Controls::default());
         let subtitle_keys = assets
             .sounds
             .events
@@ -122,7 +160,7 @@ impl AudioEngine {
         let requests = if headless {
             None
         } else {
-            let (sender, receiver) = sync_channel(MAX_VOICES);
+            let (sender, receiver) = channel();
             let sounds = assets.sounds.clone();
             let controls = Arc::clone(&controls);
             match std::thread::Builder::new()
@@ -144,11 +182,10 @@ impl AudioEngine {
         }
     }
 
-    /// `SoundEngine.playSound`: a non-positional sound at `min(volume, 1) * 0.25`
-    /// of its category's effective volume (GUI clicks, portal travel).
+    /// `SoundEngine.playSound`: a non-positional sound (GUI clicks, portal travel).
     pub fn play_sound(&self, event: &str, category: SoundCategory, volume: f32, pitch: f32) {
         self.heard(event, [0.0; 3]);
-        self.queue(event, category, volume.min(1.0) * 0.25, pitch);
+        self.queue(event, category, volume, pitch, Placement::Global);
     }
 
     /// `SoundEngine.playSoundAt`: silent (and without a subtitle) beyond the
@@ -164,11 +201,22 @@ impl AudioEngine {
         pitch: f32,
     ) {
         let range = ROLLOFF_DISTANCE * volume.max(1.0);
-        let Some(gain) = distance_gain(pos, listener, range) else {
+        let [x, y, z] = std::array::from_fn(|i| pos[i] - listener[i]);
+        let distance = x.hypot(y).hypot(z);
+        if !distance.is_finite() || distance > range {
             return;
-        };
+        }
         self.heard(event, pos.map(f64::from));
-        self.queue(event, category, volume.min(1.0) * gain, pitch);
+        self.queue(
+            event,
+            category,
+            volume,
+            pitch,
+            Placement::Positional {
+                position: pos,
+                distance,
+            },
+        );
     }
 
     /// `SubtitleTracker.heardSound` for an event that has a subtitle key.
@@ -182,22 +230,30 @@ impl AudioEngine {
         }
     }
 
-    /// Queue a sound for the worker. Dropped when the queue is full, audio is
-    /// unavailable, or the category's effective volume is zero.
-    fn queue(&self, event: &str, category: SoundCategory, volume: f32, pitch: f32) {
+    /// Capture the slider gain when the sound is requested.
+    fn queue(
+        &self,
+        event: &str,
+        category: SoundCategory,
+        volume: f32,
+        pitch: f32,
+        placement: Placement,
+    ) {
+        let slider_gain = self.controls.gain(category);
         if let Some(requests) = &self.requests
             && self.is_available()
-            && self.controls.gain(category) > 0.0
+            && !self.controls.muted.load(Relaxed)
+            && slider_gain > 0.0
             && volume.is_finite()
             && volume > 0.0
             && pitch.is_finite()
-            && pitch > 0.0
         {
-            let _ = requests.try_send(Request::Play(PlayRequest {
+            let _ = requests.send(Request::Play(PlayRequest {
                 event: event.to_owned(),
-                category,
+                slider_gain,
                 volume,
                 pitch,
+                placement,
             }));
         }
     }
@@ -215,11 +271,44 @@ impl AudioEngine {
         if let Some(tx) = &self.requests {
             let request = event.map(|event| PlayRequest {
                 event,
-                category: SoundCategory::Entity,
+                slider_gain: self.controls.gain(SoundCategory::Entity),
                 volume: 1.0,
                 pitch: 1.0,
+                placement: Placement::Unattenuated,
             });
-            let _ = tx.try_send(Request::Preview(request));
+            if request.is_none() || !self.controls.muted.load(Relaxed) {
+                let _ = tx.send(Request::Preview(request));
+            }
+        }
+    }
+
+    /// The interpolated player's head is the streaming source's listener.
+    pub fn set_listener_position(&self, position: [f32; 3]) {
+        if self.controls.can_play_sounds()
+            && position.into_iter().all(f32::is_finite)
+            && let Ok(mut listener) = self.controls.listener_position.lock()
+        {
+            *listener = position;
+        }
+    }
+
+    /// Replace the single positional record source. A missing event stops the
+    /// current record, independent of which jukebox emitted the ejection.
+    pub fn play_record(&self, event: Option<&str>, position: [i32; 3]) {
+        if let Some(requests) = &self.requests
+            && self.controls.can_play_sounds()
+        {
+            let record = event.map(|event| RecordRequest {
+                event: event.to_owned(),
+                position: position.map(|coordinate| coordinate as f32),
+                master_gain: self.controls.master(),
+            });
+            if record.is_some() {
+                self.controls.record_playing.store(true, Relaxed);
+            }
+            if requests.send(Request::Record(record)).is_err() {
+                self.controls.record_playing.store(false, Relaxed);
+            }
         }
     }
 
@@ -230,7 +319,7 @@ impl AudioEngine {
         {
             self.controls.music_playing.store(true, Relaxed);
             if requests
-                .try_send(Request::Music(Some(event_name.to_owned())))
+                .send(Request::Music(Some(event_name.to_owned())))
                 .is_err()
             {
                 self.controls.music_playing.store(false, Relaxed);
@@ -240,7 +329,7 @@ impl AudioEngine {
 
     pub fn stop_music(&self) {
         if let Some(requests) = &self.requests {
-            let _ = requests.try_send(Request::Music(None));
+            let _ = requests.send(Request::Music(None));
         }
     }
 
@@ -252,11 +341,11 @@ impl AudioEngine {
 
     /// Whether a music track is playing (or was just requested).
     pub fn is_music_playing(&self) -> bool {
-        self.controls.music_playing.load(Relaxed)
+        self.controls.music_playing.load(Relaxed) || self.controls.record_playing.load(Relaxed)
     }
 
-    /// Set a category volume (0..1) under the master volume, live, including for
-    /// playing voices. Non-finite values are ignored.
+    /// Set a category volume (0..1) under the master volume. Non-finite values
+    /// are ignored.
     pub fn set_category_volume(&self, category: SoundCategory, volume: f32) {
         if volume.is_finite() {
             self.controls.categories[category as usize]
@@ -269,14 +358,18 @@ impl AudioEngine {
         self.controls.gain(category)
     }
 
-    /// Set the master volume in the range 0 to 1, including for active voices.
-    /// Non-finite values are ignored.
+    /// Set the master volume in the range 0 to 1. Non-finite values are ignored.
     pub fn set_master_volume(&self, volume: f32) {
         if volume.is_finite() {
             self.controls
                 .volume
                 .store(volume.clamp(0.0, 1.0).to_bits(), Relaxed);
         }
+    }
+
+    /// Mute new effects and background music while existing effects finish.
+    pub fn set_muted(&self, muted: bool) {
+        self.controls.muted.store(muted, Relaxed);
     }
 
     /// Whether the background worker has an open audio output.
@@ -296,6 +389,8 @@ pub enum BlockSoundKind {
     Place,
     /// `DIG`: a mining tap (every fourth mining tick).
     Hit,
+    /// `ENTITY_LAND`: a fall landing on the block.
+    Land,
 }
 
 /// A block's `BlockSound`: step and break sound names, volume and pitch.
@@ -317,6 +412,7 @@ pub(crate) fn block_sound(sound: &BlockSound, kind: BlockSoundKind) -> Option<(&
         BlockSoundKind::Break => (&sound.broken, (v + 1.0) / 2.0, p * 0.8),
         BlockSoundKind::Place => (&sound.step, (v + 1.0) / 2.0, p * 0.8),
         BlockSoundKind::Hit => (&sound.step, (v + 1.0) / 8.0, p * 0.5),
+        BlockSoundKind::Land => (&sound.step, v * 0.5, p * 0.75),
     };
     (!name.is_empty()).then_some((name.as_str(), volume, pitch))
 }
@@ -337,17 +433,99 @@ impl AudioEngine {
     }
 }
 
-/// Linear roll-off gain, or `None` beyond `range` (where `playSoundWithIdAtPos`
-/// returns before playing or recording a subtitle).
-fn distance_gain(sound_pos: [f32; 3], listener_pos: [f32; 3], range: f32) -> Option<f32> {
-    let [x, y, z] = std::array::from_fn(|i| sound_pos[i] - listener_pos[i]);
-    let distance = x.hypot(y).hypot(z);
-    (distance <= range).then(|| 1.0 - distance / range)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn landing_uses_the_step_sample_at_the_java_gain_and_pitch() {
+        let stone = BlockSound {
+            step: "step.stone".into(),
+            broken: "break.stone".into(),
+            volume: 1.0,
+            pitch: 1.0,
+        };
+        assert_eq!(
+            block_sound(&stone, BlockSoundKind::Land),
+            Some(("step.stone", 0.5, 0.75))
+        );
+    }
+
+    #[test]
+    fn queued_effects_keep_initial_slider_gain_across_a_burst_and_focus_changes() {
+        let (sender, receiver) = channel();
+        let engine = AudioEngine {
+            requests: Some(sender),
+            controls: Arc::new(Controls::default()),
+            subtitle_keys: HashMap::new(),
+            subtitles: Mutex::default(),
+        };
+        engine.controls.available.store(true, Relaxed);
+        engine.set_master_volume(0.5);
+        engine.set_category_volume(SoundCategory::World, 0.5);
+        let listener = [1.0, 2.0, 3.0];
+        for id in 0..96 {
+            engine.play_sound_at(
+                &id.to_string(),
+                SoundCategory::World,
+                [4.0, 6.0, 15.0],
+                listener,
+                1.0,
+                1.0,
+            );
+        }
+        engine.set_master_volume(0.75);
+        engine.set_muted(true);
+        engine.play_sound("muted", SoundCategory::World, 1.0, 1.0);
+        engine.set_muted(false);
+        engine.play_sound("unmuted", SoundCategory::World, 1.0, 1.0);
+        for id in 0..96 {
+            let Request::Play(request) = receiver.try_recv().unwrap() else {
+                panic!("expected an effect");
+            };
+            assert_eq!(request.event, id.to_string());
+            assert_eq!(request.slider_gain, 0.25);
+            assert!(matches!(
+                request.placement,
+                Placement::Positional {
+                    position: [4.0, 6.0, 15.0],
+                    distance: 13.0
+                }
+            ));
+        }
+        let Request::Play(request) = receiver.try_recv().unwrap() else {
+            panic!("expected the unmuted effect");
+        };
+        assert_eq!(request.event, "unmuted");
+        assert_eq!(request.slider_gain, 0.375);
+        assert!(receiver.try_recv().is_err());
+    }
+
+    #[test]
+    fn queued_records_capture_master_independent_of_music_and_world_sliders() {
+        let (sender, receiver) = channel();
+        let engine = AudioEngine {
+            requests: Some(sender),
+            controls: Arc::new(Controls::default()),
+            subtitle_keys: HashMap::new(),
+            subtitles: Mutex::default(),
+        };
+        engine.controls.available.store(true, Relaxed);
+        engine.set_master_volume(0.75);
+        engine.set_category_volume(SoundCategory::Music, 0.0);
+        engine.set_category_volume(SoundCategory::World, 0.0);
+        engine.play_record(Some("record.cat"), [21, 12, -37]);
+        assert!(engine.is_music_playing());
+        engine.set_master_volume(0.25);
+        let Ok(Request::Record(Some(request))) = receiver.try_recv() else {
+            panic!("expected the record start");
+        };
+        assert_eq!(request.event, "record.cat");
+        assert_eq!(request.position, [21.0, 12.0, -37.0]);
+        assert_eq!(request.master_gain, 0.75);
+        engine.play_record(None, [0; 3]);
+        assert!(matches!(receiver.try_recv(), Ok(Request::Record(None))));
+    }
 
     #[test]
     fn block_sounds_follow_block_sound_effect_types() {
@@ -381,25 +559,5 @@ mod tests {
             block_sound(&fire, BlockSoundKind::Break),
             Some(("random.fizz", 0.75, 2.6 * 0.8))
         );
-    }
-
-    #[test]
-    fn positional_gain_rolls_off_in_three_dimensions() {
-        let g = |p, range| distance_gain(p, [0.0; 3], range);
-        assert_eq!(
-            distance_gain([1.0; 3], [1.0; 3], ROLLOFF_DISTANCE),
-            Some(1.0)
-        );
-        assert_eq!(
-            distance_gain([4.0, 4.0, 7.0], [0.0, 0.0, 7.0], ROLLOFF_DISTANCE),
-            Some(1.0 - 2.0_f32.sqrt() / 4.0)
-        );
-        assert_eq!(g([0.0, 0.0, 8.0], ROLLOFF_DISTANCE), Some(0.5));
-        // At the attenuation distance the sound is in range but silent.
-        assert_eq!(g([16.0, 0.0, 0.0], ROLLOFF_DISTANCE), Some(0.0));
-        assert_eq!(g([0.0, 17.0, 0.0], ROLLOFF_DISTANCE), None);
-        assert_eq!(g([f32::NAN, 0.0, 0.0], ROLLOFF_DISTANCE), None);
-        // A ghast (volume 10) still carries 80 blocks away.
-        assert_eq!(g([80.0, 0.0, 0.0], 160.0), Some(0.5));
     }
 }

@@ -7,7 +7,8 @@ pub use bake::{
     Archetype, BakedElement, BakedFace, BakedModel, BlockVisual, BlockVisualLookup, LeavesQuality,
     NO_MODEL, TintSource,
 };
-pub use raw::{ModelLibrary, default_uv};
+pub(crate) use raw::ModelDisplayOverrides;
+pub use raw::{ModelDisplayPos, ModelLibrary, default_uv};
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -42,6 +43,93 @@ mod tests {
     const CUBE_BT: &str = r##"{ "parent": "minecraft:block/cube", "textures": {
         "down": "#bottom", "up": "#top", "north": "#side", "east": "#side", "south": "#side", "west": "#side" } }"##;
 
+    #[test]
+    fn empty_model_resources_resolve_to_the_missing_cube() {
+        let models = lib(&[
+            ("minecraft:block/absent_slab", "null"),
+            ("minecraft:block/blank_slab", " \r\n"),
+            ("minecraft:block/intentional_empty", r#"{"elements":[]}"#),
+        ])
+        .resolve_all();
+        for name in ["absent_slab", "blank_slab"] {
+            let model = &models[&format!("minecraft:block/{name}")];
+            assert!(model.ambient_occlusion);
+            assert_eq!(model.elements.len(), 1);
+            let cube = &model.elements[0];
+            assert_eq!(cube.from, [0.; 3]);
+            assert_eq!(cube.to, [16.; 3]);
+            for face in &cube.faces {
+                let face = face.as_ref().unwrap();
+                assert_eq!(face.texture, "minecraft:block/missing");
+                assert_eq!(face.cull_face, None);
+                assert_eq!(face.uv, [0., 0., 16., 16.]);
+            }
+        }
+        assert!(
+            models["minecraft:block/intentional_empty"]
+                .elements
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn pack_display_inheritance_prefers_the_replaced_hand_pose() {
+        let models = lib(&[
+            (
+                "minecraft:block/parent",
+                r#"{"display":{"gui":{"translation":[2,-3,1]},"firstperson_lefthand":{"rotation":[0,15,0]}}}"#,
+            ),
+            (
+                "minecraft:block/child",
+                r#"{"parent":"block/parent","display":{"firstperson_righthand":{"translation":[4,2,-6],"rotation":[18,59,-33],"scale":[0.55,1.25,0.75]}}}"#,
+            ),
+        ]);
+        let overrides = models.display_overrides(&["minecraft:block/parent".into()].into());
+        let display = &overrides["minecraft:block/child"];
+        assert_eq!(display["gui"].translation, [2., -3., 1.]);
+        assert_eq!(display["gui"].scale, [1.; 3]);
+        for hand in ["firstperson_righthand", "firstperson_lefthand"] {
+            assert_eq!(display[hand].translation, [4., 2., -6.]);
+            assert_eq!(display[hand].rotation, [18., 59., -33.]);
+            assert_eq!(display[hand].scale, [0.55, 1.25, 0.75]);
+        }
+    }
+
+    #[test]
+    fn malformed_pack_models_fail_only_when_the_dispatcher_reaches_them() {
+        let mut parsed = ModelLibrary::default();
+        parsed.insert_json("minecraft:block/unreadable".into(), b"{\"oops\":");
+        parsed.insert_json("minecraft:block/unused".into(), b"{]");
+
+        let mut registry = RegistryBundle::default();
+        let binding = bta_core::registry::BlockModelBinding {
+            block_id: 1,
+            model_class: "BlockModelGeneric".into(),
+            render_layer: 0,
+            side_textures: Default::default(),
+            json_model: Some("minecraft:block/stone".into()),
+            meta_mask: 15,
+            meta_variants: BTreeMap::new(),
+            archetype: "cube".into(),
+        };
+        registry.block_models.push(binding);
+        parsed.insert_json("minecraft:block/stone".into(), b"null");
+        assert!(parsed.validate_dispatcher_models(&registry).is_ok());
+
+        let mut parsed = ModelLibrary::default();
+        parsed.insert_json("minecraft:block/unreadable".into(), b"{\"oops\":");
+        parsed.insert_json(
+            "minecraft:block/stone".into(),
+            br#"{"parent":"block/unreadable","textures":{}}"#,
+        );
+        let failure = parsed
+            .validate_dispatcher_models(&registry)
+            .unwrap_err()
+            .to_string();
+        assert!(failure.contains("block/unreadable") && failure.contains("minecraft:block/stone"));
+        registry.block_models[0].json_model = Some("minecraft:block/unreadable".into());
+        assert!(parsed.validate_dispatcher_models(&registry).is_err());
+    }
     #[test]
     fn parent_chain_and_alias_resolution() {
         let l = lib(&[

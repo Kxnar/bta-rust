@@ -34,14 +34,21 @@ struct Live {
     origin: Option<(DVec3, DVec3)>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ParticleQuality {
+    None,
+    Reduced,
+    #[default]
+    All,
+}
+
 /// Owns every live particle of a session.
 pub(crate) struct ParticleSystem {
     live: Vec<Live>,
     rng: JavaRandom,
     /// `GameSettings.PARTICLES_CAP`.
     cap: usize,
-    /// `GameSettings.PARTICLES_QUALITY != NONE`.
-    enabled: bool,
+    quality: ParticleQuality,
 }
 
 impl Default for ParticleSystem {
@@ -56,20 +63,26 @@ impl ParticleSystem {
             live: Vec::with_capacity(512),
             rng: JavaRandom::new(seed),
             cap: MAX_PARTICLES,
-            enabled: true,
+            quality: ParticleQuality::All,
         }
     }
 
-    /// Apply the particle cap and whether particles spawn at all
-    /// (`ParticlesQuality.NONE` spawns none).
-    pub(crate) fn set_options(&mut self, cap: usize, enabled: bool) {
+    pub(crate) fn set_options(&mut self, cap: usize, quality: ParticleQuality) {
         self.cap = cap.max(1);
-        self.enabled = enabled;
-        if !enabled {
+        self.quality = quality;
+        if quality == ParticleQuality::None {
             self.live.clear();
         }
         let excess = self.live.len().saturating_sub(self.cap);
         self.live.drain(..excess);
+    }
+
+    pub(crate) fn rain_splash_level(&self, level: f32) -> f32 {
+        match self.quality {
+            ParticleQuality::None => 0.0,
+            ParticleQuality::Reduced => level * 0.5,
+            ParticleQuality::All => level,
+        }
     }
 
     #[cfg(test)]
@@ -98,8 +111,23 @@ impl ParticleSystem {
         (8.0 / (self.rand() * 0.8 + 0.2)) as u32
     }
 
+    fn ash_mote(&mut self, pos: DVec3, initial: DVec3) {
+        let velocity = initial
+            + DVec3::new(
+                self.spread(f64::from(0.05_f32)),
+                -(0.02 + self.rand() * 0.05),
+                self.spread(f64::from(0.05_f32)),
+            );
+        let mut ash = self.base(ParticleKind::AshMote, pos, velocity);
+        let gray = 0.2 + self.rng.next_float() * 0.3;
+        ash.color = [gray, gray, gray, 1.0];
+        ash.size = (self.rng.next_float() * self.rng.next_float() * 6.0 + 1.0) * 0.1;
+        ash.max_age = (64.0 / (f64::from(self.rng.next_float()) * 0.8 + 0.2)) as u32 + 2;
+        self.push(ash);
+    }
+
     fn push(&mut self, p: Live) {
-        if !self.enabled {
+        if self.quality == ParticleQuality::None {
             return;
         }
         if self.live.len() >= self.cap {
@@ -172,17 +200,19 @@ impl ParticleSystem {
         l
     }
 
-    /// `ParticleDigging` debris for a destroyed block (`addBlockDestroyEffects`, 4x4x4).
+    /// `ParticleEngine.destroy` emits a 2³ or 4³ debris grid.
     pub(crate) fn block_destroyed(&mut self, pos: BlockPos, block: u16, meta: u8, tints: [u32; 6]) {
+        let count = match self.quality {
+            ParticleQuality::None => return,
+            ParticleQuality::Reduced => 2,
+            ParticleQuality::All => 4,
+        };
         let base = DVec3::new(pos.x as f64, pos.y as f64, pos.z as f64);
-        for i in 0..4 {
-            for j in 0..4 {
-                for k in 0..4 {
-                    let off = DVec3::new(
-                        (i as f64 + 0.5) / 4.0,
-                        (j as f64 + 0.5) / 4.0,
-                        (k as f64 + 0.5) / 4.0,
-                    );
+        for i in 0..count {
+            for j in 0..count {
+                for k in 0..count {
+                    let off = (DVec3::new(f64::from(i), f64::from(j), f64::from(k)) + 0.5)
+                        / f64::from(count);
                     let p = base + off;
                     let vel = self.jittered(off - DVec3::splat(0.5));
                     let face = Direction::ALL[self.rng.next_int_bounded(6) as usize];
@@ -421,6 +451,8 @@ impl ParticleSystem {
             K::BlockBreak { .. } => {}
             K::Flame => self.flame(p),
             K::Smoke => self.smoke(p, 1.0),
+            K::LargeSmoke => self.smoke(p, 2.5),
+            K::AshMote => self.ash_mote(p, DVec3::ZERO),
             K::Explosion => self.explosion(p),
             K::DeathPuff { velocity } => {
                 let mut puff = self.base(ParticleKind::DeathPuff, p, velocity);
@@ -474,6 +506,13 @@ impl ParticleSystem {
         self.live.retain_mut(|l| {
             l.prev = l.pos;
             l.age += 1;
+            if l.kind == ParticleKind::AshMote {
+                if l.age > l.max_age {
+                    return false;
+                }
+                tick_ash_mote(l, world);
+                return true;
+            }
             if l.age >= l.max_age {
                 return false;
             }
@@ -556,9 +595,103 @@ impl ParticleSystem {
     }
 }
 
+fn tick_ash_mote(particle: &mut Live, world: &World) {
+    let delta = particle.vel;
+    for axis in [1, 0, 2] {
+        let motion = delta[axis];
+        if motion == 0.0 {
+            continue;
+        }
+        let mut target = particle.pos;
+        target[axis] += motion;
+        let block = BlockPos::from_coords(target.to_array());
+        let hit = bta_world::physics::collision_boxes(world, block)
+            .into_iter()
+            .find_map(|b| {
+                let min = [b.min_x, b.min_y, b.min_z];
+                let max = [b.max_x, b.max_y, b.max_z];
+                let from = particle.pos[axis];
+                let to = target[axis];
+                let crosses_face = (0..3)
+                    .filter(|&i| i != axis)
+                    .all(|i| min[i] <= target[i] && target[i] <= max[i]);
+                if !crosses_face {
+                    return None;
+                }
+                if motion < 0.0 && from >= max[axis] && to <= max[axis] {
+                    Some(max[axis] + 0.001)
+                } else if motion > 0.0 && from <= min[axis] && to >= min[axis] {
+                    Some(min[axis] - 0.001)
+                } else {
+                    None
+                }
+            });
+        if let Some(face) = hit {
+            target[axis] = face;
+            if axis == 1 {
+                if motion < 0.0 {
+                    particle.vel = DVec3::ZERO;
+                } else {
+                    particle.vel.y = 0.0;
+                }
+            } else {
+                particle.vel[axis] *= -0.3;
+            }
+        }
+        particle.pos = target;
+    }
+    particle.vel.x *= 0.9;
+    particle.vel.z *= 0.9;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ash_motes_match_java_drag_landing_and_wall_rebound() {
+        let mut world = World::new(71_921, bta_world::WorldType::Empty);
+        world
+            .ensure_chunk(bta_world::ChunkPos { x: 0, z: 0 })
+            .unwrap();
+        world.set_block(BlockPos { x: 8, y: 10, z: 8 }, bta_world::ids::STONE, 0);
+        world.set_block(BlockPos { x: 9, y: 13, z: 8 }, bta_world::ids::STONE, 0);
+        for (from, velocity, position, after) in [
+            (
+                [8.5, 17.0, 8.5],
+                [0.05, -0.06, 0.01],
+                [8.82566077995, 16.4, 8.56513215599],
+                [0.017433922005, -0.06, 0.003486784401],
+            ),
+            (
+                [8.5, 11.1, 8.5],
+                [0.05, -0.06, 0.01],
+                [8.595, 11.001, 8.519],
+                [0.0, 0.0, 0.0],
+            ),
+            (
+                [8.96, 13.7, 8.5],
+                [0.05, -0.02, 0.01],
+                [8.916301766015, 13.5, 8.56513215599],
+                [-0.0052301766015, -0.02, 0.003486784401],
+            ),
+        ] {
+            let mut system = ParticleSystem::new(1);
+            let mut mote = system.base(
+                ParticleKind::AshMote,
+                DVec3::from(from),
+                DVec3::from(velocity),
+            );
+            mote.max_age = 66;
+            system.live.push(mote);
+            for _ in 0..10 {
+                system.tick(&world);
+            }
+            let result = system.live[0];
+            assert!(result.pos.distance(DVec3::from(position)) < 1e-12);
+            assert!(result.vel.distance(DVec3::from(after)) < 1e-12);
+        }
+    }
     use bta_world::WorldType;
 
     #[test]
@@ -621,17 +754,26 @@ mod tests {
     #[test]
     fn particle_cap_and_quality_none_limit_spawns() {
         let mut ps = ParticleSystem::new(1);
-        ps.set_options(500, true);
+        ps.set_options(500, ParticleQuality::All);
         for _ in 0..600 {
             ps.flame(DVec3::new(0.5, 100.0, 0.5));
         }
         assert_eq!(ps.len(), 500);
-        ps.set_options(100, true);
+        ps.set_options(100, ParticleQuality::All);
         assert_eq!(ps.len(), 100);
-        ps.set_options(500, false);
+        ps.set_options(500, ParticleQuality::None);
         assert_eq!(ps.len(), 0);
         ps.flame(DVec3::new(0.5, 100.0, 0.5));
         assert_eq!(ps.len(), 0);
+    }
+
+    #[test]
+    fn reduced_quality_uses_eight_fragments_and_half_the_rain_level() {
+        let mut ps = ParticleSystem::new(1);
+        ps.set_options(500, ParticleQuality::Reduced);
+        ps.block_destroyed(BlockPos { x: 0, y: 0, z: 0 }, 1, 0, [0xffffff; 6]);
+        assert_eq!(ps.len(), 8);
+        assert_eq!(ps.rain_splash_level(0.8), 0.4);
     }
 
     #[test]

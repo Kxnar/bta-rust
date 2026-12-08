@@ -10,8 +10,97 @@ struct FaceDesc {
     rotation: Option<(Vec3, Quat, Vec3)>,
     shaded: bool,
     ambient: bool,
+    light_emission: u8,
+    attached: ([i8; 3], bool),
     merge: bool,
 }
+
+fn rotate_attached(mut point: Vec3, turns: [i8; 3]) -> Vec3 {
+    for (axis, turns) in turns.into_iter().enumerate() {
+        for _ in 0..turns.rem_euclid(4) {
+            let [x, y, z] = point.to_array();
+            point = match axis {
+                0 => Vec3::new(x, -z, y),
+                1 => Vec3::new(z, y, -x),
+                _ => Vec3::new(-y, x, z),
+            };
+        }
+    }
+    point
+}
+
+const FACE_NORMALS: [Vec3; 6] = [
+    Vec3::NEG_Y,
+    Vec3::Y,
+    Vec3::NEG_Z,
+    Vec3::Z,
+    Vec3::NEG_X,
+    Vec3::X,
+];
+const UV_AXES: [[Vec3; 2]; 6] = [
+    [Vec3::X, Vec3::NEG_Z],
+    [Vec3::X, Vec3::Z],
+    [Vec3::NEG_X, Vec3::NEG_Y],
+    [Vec3::X, Vec3::NEG_Y],
+    [Vec3::Z, Vec3::NEG_Y],
+    [Vec3::NEG_Z, Vec3::NEG_Y],
+];
+
+fn rotate_direction(dir: usize, turns: [i8; 3]) -> usize {
+    let normal = rotate_attached(FACE_NORMALS[dir], turns);
+    FACE_NORMALS.iter().position(|&v| v == normal).unwrap()
+}
+
+pub(crate) fn face_uvs(face: BakedFace, dir: usize) -> [[f32; 2]; 4] {
+    CORNERS.map(|[mut x, mut y]| {
+        if matches!(dir, 2 | 5) {
+            x = 1 - x;
+        }
+        if dir != 1 {
+            y = 1 - y;
+        }
+        for _ in 0..face.rotation / 90 {
+            (x, y) = (y, 1 - x);
+        }
+        [face.uv[2 * x] / 16., face.uv[1 + 2 * y] / 16.]
+    })
+}
+
+fn attached_uvs(
+    face: BakedFace,
+    from: usize,
+    to: usize,
+    turns: [i8; 3],
+    lock: bool,
+) -> [[f32; 2]; 4] {
+    let [_, u, v] = AXES[from];
+    let [_, target_u, target_v] = AXES[to];
+    let mut result = [[0.; 2]; 4];
+    for ([x, y], [mut tex_u, mut tex_v]) in CORNERS.into_iter().zip(face_uvs(face, from)) {
+        let mut corner = Vec3::ZERO;
+        corner[u] = x as f32 - 0.5;
+        corner[v] = y as f32 - 0.5;
+        let corner = rotate_attached(corner, turns);
+        let target = CORNERS
+            .iter()
+            .position(|&[x, y]| {
+                [x, y]
+                    == [
+                        usize::from(corner[target_u] > 0.),
+                        usize::from(corner[target_v] > 0.),
+                    ]
+            })
+            .unwrap();
+        if lock {
+            let [u_axis, v_axis] = UV_AXES[from];
+            let vector = rotate_attached(u_axis * (tex_u - 0.5) + v_axis * (tex_v - 0.5), turns);
+            [tex_u, tex_v] = UV_AXES[to].map(|axis| 0.5 + vector.dot(axis));
+        }
+        result[target] = [tex_u, tex_v];
+    }
+    result
+}
+
 impl BlockMesh<'_> {
     pub(super) fn custom(
         &mut self,
@@ -22,17 +111,29 @@ impl BlockMesh<'_> {
         shade: [u8; 4],
         tint: u32,
     ) {
+        let vertices = self.custom_vertices(points, uv, layer, lights, shade, tint);
+        if self.transparent() {
+            self.mesh.custom_translucent.extend(vertices);
+        } else {
+            self.mesh.custom_opaque.extend(vertices);
+        }
+    }
+
+    fn custom_vertices(
+        &self,
+        points: [Vec3; 4],
+        uv: [[f32; 2]; 4],
+        layer: u16,
+        lights: [u8; 4],
+        shade: [u8; 4],
+        tint: u32,
+    ) -> [CustomVertex; 6] {
         let mut base = Vec3::from_array(self.p.map(|x| x as f32)) + self.model_offset;
         if self.visual.archetype == Archetype::Torch && (1..=4).contains(&self.meta) {
             let wall = [Vec3::NEG_X, Vec3::X, Vec3::NEG_Z, Vec3::Z][(self.meta - 1) as usize];
             base += wall * 0.5 + Vec3::Y * (3.5 / 16.);
         }
-        let vertices = if self.transparent() {
-            &mut self.mesh.custom_translucent
-        } else {
-            &mut self.mesh.custom_opaque
-        };
-        vertices.extend(TRI.map(|i| CustomVertex {
+        TRI.map(|i| CustomVertex {
             pos: (base + points[i] / 16.).to_array(),
             uv: uv[i],
             tex_layer: layer.into(),
@@ -40,19 +141,50 @@ impl BlockMesh<'_> {
                 | u32::from(shade[i]) << 8
                 | (u32::from(self.visual.archetype == Archetype::Cross) << 16),
             tint_rgba: tint | 0xff000000,
-        }));
+        })
     }
     fn face(&mut self, desc: FaceDesc) {
         let FaceDesc {
-            lo,
-            hi,
-            dir,
+            mut lo,
+            mut hi,
+            mut dir,
             mut face,
-            rotation,
+            mut rotation,
             shaded,
             ambient,
+            light_emission,
+            attached: (turns, uvlock),
             merge,
         } = desc;
+        let uv_override = if turns == [0; 3] {
+            None
+        } else {
+            let source_dir = dir;
+            dir = rotate_direction(dir, turns);
+            face.cull_face = face
+                .cull_face
+                .map(|d| rotate_direction(d as usize, turns) as u8);
+            let center = Vec3::splat(8.);
+            let transform = |p| center + rotate_attached(p - center, turns);
+            let a = transform(lo);
+            let b = transform(hi);
+            lo = a.min(b);
+            hi = a.max(b);
+            if let Some((pivot, q, scale)) = rotation {
+                let basis = glam::Mat3::from_cols(
+                    rotate_attached(Vec3::X, turns),
+                    rotate_attached(Vec3::Y, turns),
+                    rotate_attached(Vec3::Z, turns),
+                );
+                let attached = Quat::from_mat3(&basis);
+                rotation = Some((
+                    transform(pivot),
+                    attached * q * attached.conjugate(),
+                    rotate_attached(scale, turns).abs(),
+                ));
+            }
+            Some(attached_uvs(face, source_dir, dir, turns, uvlock))
+        };
         if face.cull_face.is_some_and(|d| self.hidden(d as usize)) {
             return;
         }
@@ -77,13 +209,20 @@ impl BlockMesh<'_> {
         let outer =
             depth <= 1. / 16. && rotation.is_none() || self.visual.archetype == Archetype::Fluid;
         let idx = if outer { front } else { self.index };
-        let emission = self.table.light_emission(self.id);
-        let (mut lights, mut occlusion) = if ambient && shaded && self.smooth_lighting {
-            let (outer_light, outer_ao) = smooth(&self.scratch.cells, front, dir);
+        let block_emission = self.table.light_emission(self.id);
+        let emission = block_emission.max(light_emission);
+        let max_occlusion = if block_emission == 15 {
+            0.
+        } else {
+            10. * (1. - f32::from(light_emission) / 15.)
+        };
+        let (lights, occlusion) = if ambient && shaded && self.smooth_lighting {
+            let sample = |index| smooth(&self.scratch.cells, index, dir, emission, max_occlusion);
+            let (outer_light, outer_ao) = sample(front);
             let (light, ao) = if outer {
                 (outer_light, outer_ao)
             } else {
-                let (inner_light, inner_ao) = smooth(&self.scratch.cells, idx, dir);
+                let (inner_light, inner_ao) = sample(idx);
                 (
                     inner_light,
                     std::array::from_fn(|i| {
@@ -105,16 +244,11 @@ impl BlockMesh<'_> {
                 )
             }
         } else {
-            ([self.scratch.cells[idx].light; 4], [0.; 4])
+            (
+                [raise_block_light(self.scratch.cells[idx].light, emission); 4],
+                [0.; 4],
+            )
         };
-        if emission > 0 {
-            for l in &mut lights {
-                *l = (*l & 0xf0) | (*l & 15).max(emission);
-            }
-            for a in &mut occlusion {
-                *a *= 1. - f32::from(emission) / 15.;
-            }
-        }
         let ao = occlusion.map(|a| a.round() as u8);
         let tint = if face.tint_index >= 0 {
             self.tint
@@ -128,6 +262,7 @@ impl BlockMesh<'_> {
                 .iter()
                 .all(|&a| (0.0..=3.0).contains(&a) && a.fract() == 0.)
             && rotation.is_none()
+            && uv_override.is_none()
             && face.rotation == 0
             && face.uv == def
             && shaded
@@ -171,31 +306,27 @@ impl BlockMesh<'_> {
                 }
                 point
             });
-            let uv = CORNERS.map(|[mut x, mut y]| {
-                if matches!(dir, 2 | 5) {
-                    x = 1 - x;
-                }
-                if dir != 1 {
-                    y = 1 - y;
-                }
-                for _ in 0..face.rotation / 90 {
-                    (x, y) = (y, 1 - x);
-                }
-                [face.uv[2 * x] / 16., face.uv[1 + 2 * y] / 16.]
-            });
+            let uv = uv_override.unwrap_or_else(|| face_uvs(face, dir));
             let shade = if shaded {
                 [0.5, 1., 0.782958, 0.782958, 0.580845, 0.580845][dir]
             } else {
                 1.
             };
-            self.custom(
-                points,
-                uv,
-                face.layer,
-                lights,
-                occlusion.map(|a| (255. * shade * (1. - a * 0.25).clamp(0., 1.)).round() as u8),
-                tint,
-            );
+            let shades =
+                occlusion.map(|a| (255. * shade * (1. - a * 0.25).clamp(0., 1.)).round() as u8);
+            if !self.item && !self.transparent() && (290..=300).contains(&self.id) {
+                // Java culls back faces in its solid terrain pass. Keep the model's
+                // winding even when Smart leaves mirror an element to face inwards.
+                let mut vertices =
+                    self.custom_vertices(points, uv, face.layer, lights, shades, tint);
+                if matches!(dir, 1 | 2 | 5) {
+                    vertices.swap(1, 2);
+                    vertices.swap(4, 5);
+                }
+                self.mesh.leaf_faces.extend(vertices);
+            } else {
+                self.custom(points, uv, face.layer, lights, shades, tint);
+            }
         }
     }
     /// `BlockModelGlass.getBlockTexture` with `CONNECTED_GLASS`: a 4-bit mask of
@@ -257,6 +388,8 @@ impl BlockMesh<'_> {
                 rotation: rot,
                 shaded: true,
                 ambient: self.visual.archetype != Archetype::Fluid,
+                light_emission: 0,
+                attached: ([0; 3], false),
                 merge: lo == [0.; 3] && hi == [16.; 3] && self.table.is_opaque(self.id),
             });
         }
@@ -471,12 +604,19 @@ impl BlockMesh<'_> {
         } else {
             None
         };
-        if let Some(model) = self
-            .assets
-            .visuals
-            .model(&v)
-            .filter(|m| !m.elements.is_empty())
-        {
+        let attached = if self.item {
+            ([0; 3], false)
+        } else if let Some(attached) = v.attached_rotation(meta) {
+            attached
+        } else {
+            return;
+        };
+        let model = if self.item {
+            self.assets.visuals.model(&v)
+        } else {
+            self.assets.visuals.attached_model(&v, meta)
+        };
+        if let Some(model) = model.filter(|m| !m.elements.is_empty()) {
             for e in &model.elements {
                 let a = Vec3::from(e.from);
                 let b = Vec3::from(e.to);
@@ -516,6 +656,8 @@ impl BlockMesh<'_> {
                             rotation,
                             shaded: e.shade,
                             ambient: model.ambient_occlusion,
+                            light_emission: e.light_emission,
+                            attached,
                             merge: model.elements.len() == 1
                                 && lo == Vec3::ZERO
                                 && hi == Vec3::splat(16.)

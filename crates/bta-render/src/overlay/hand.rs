@@ -22,13 +22,7 @@ fn right_hand_pose(world: &FrameWorld<'_>, arm: bool) -> Mat4 {
     let b = (s * PI).sin();
     let c = (s * s * PI).sin();
     let wave = (s.sqrt() * PI * 2.).sin();
-    let step = -world.walk_dist * PI;
-    let bob = t(
-        step.sin() * world.bob_velocity * 0.5,
-        -(step.cos() * world.bob_velocity).abs(),
-        0.,
-    ) * rz(step.sin() * world.bob_velocity * 3.)
-        * rx(((step - 0.2).cos() * world.bob_velocity).abs() * 5.);
+    let bob = world.view_bob(true);
     let lower = (1. - world.equip_progress.clamp(0., 1.)) * 0.6;
     if arm {
         bob * t(-0.3 * a, 0.4 * wave, -0.4 * b)

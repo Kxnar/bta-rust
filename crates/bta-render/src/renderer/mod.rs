@@ -105,6 +105,20 @@ pub(crate) struct FrameCtx<'a> {
     pub(crate) font: bta_assets::FontChoice,
 }
 
+/// BTA's 6.25%, 12.5%, 25% and 50% render targets preserve nearest-neighbor texels.
+fn linear_display_filter(render_scale: f32) -> bool {
+    render_scale >= 1.0
+}
+
+#[cfg(test)]
+#[test]
+fn display_filter_matches_the_seven_java_render_scale_options() {
+    assert_eq!(
+        [0.0625, 0.125, 0.25, 0.5, 1., 2., 4.].map(linear_display_filter),
+        [false, false, false, false, true, true, true]
+    );
+}
+
 #[derive(Default)]
 struct DisplayTransition {
     tick: Option<u64>,
@@ -192,16 +206,26 @@ pub struct FrameWorld<'a> {
     pub partial_tick: f32,
     pub season: SeasonState,
     pub atmosphere: Option<bta_world::AtmosphereState>,
+    /// Ambient light at the frame fraction and the end of the tick, respectively.
+    pub ambient_light: Option<[f32; 2]>,
+    pub lightmap_sky_darkness: Option<u8>,
+    pub smoothed_sky_darkness: Option<f32>,
     pub swing_progress: f32,
     pub equip_progress: f32,
     pub walk_dist: f32,
     pub bob_velocity: f32,
+    pub bob_pitch: f32,
+    pub bob_skating: bool,
+    pub bob_riding_pig: bool,
     pub held_item_id: Option<u16>,
     pub held_item_meta: u8,
     pub selected_bounds: Option<[f32; 6]>,
+    pub selected_entity_bounds: Option<bta_world::Aabb>,
     pub entities: Vec<EntityRenderState<crate::EntityAppearance>>,
     pub mob_labels: Vec<(&'a str, u8, DVec3, f32)>,
     pub source: Option<&'a World>,
+    /// Local player's current yaw/pitch and the block containing its brightness sample.
+    pub first_person_overlay: Option<([f32; 2], bta_world::BlockPos)>,
     pub show_hand: bool,
 }
 impl Default for FrameWorld<'_> {
@@ -212,21 +236,49 @@ impl Default for FrameWorld<'_> {
             selection: None,
             held_layer: None,
             atmosphere: None,
+            ambient_light: None,
+            lightmap_sky_darkness: None,
+            smoothed_sky_darkness: None,
             swing_progress: 0.,
             equip_progress: 1.,
             walk_dist: 0.,
             bob_velocity: 0.,
+            bob_pitch: 0.,
+            bob_skating: false,
+            bob_riding_pig: false,
             held_item_id: None,
             held_item_meta: 0,
             selected_bounds: None,
+            selected_entity_bounds: None,
             entities: Vec::new(),
             mob_labels: Vec::new(),
             source: None,
+            first_person_overlay: None,
             show_hand: false,
         }
     }
 }
 impl<'a> FrameWorld<'a> {
+    pub(crate) fn view_bob(&self, hand: bool) -> Mat4 {
+        let mut distance = -self.walk_dist;
+        let mut speed = self.bob_velocity;
+        let mut pitch = self.bob_pitch;
+        if hand && self.bob_riding_pig {
+            speed /= 4.0;
+            distance /= 2.0;
+        }
+        if self.bob_skating {
+            distance *= 0.25;
+            pitch *= 0.25;
+        }
+        let step = distance * std::f32::consts::PI;
+        let (sin, cos) = step.sin_cos();
+        Mat4::from_translation(Vec3::new(sin * speed * 0.5, -(cos * speed).abs(), 0.0))
+            * Mat4::from_rotation_z((sin * speed * 3.0).to_radians())
+            * Mat4::from_rotation_x((((step - 0.2).cos() * speed).abs() * 5.0).to_radians())
+            * Mat4::from_rotation_x(pitch.to_radians())
+    }
+
     /// Sample the state that accompanies a game camera for a partial simulation tick.
     pub fn from_sim(
         sim: &'a bta_world::Sim,
@@ -238,12 +290,22 @@ impl<'a> FrameWorld<'a> {
         let lerp = |a: f32, b: f32| a + (b - a) * t;
         let swing = (p.swing_progress - p.prev_swing_progress).rem_euclid(1.);
         let held = sim.inventory.held();
-        let selection = sim.target();
+        let block = sim.target();
+        let entity = sim.hovered_entity(block, t);
+        let selection = block.filter(|_| entity.is_none());
+        let selected_entity_bounds = entity.and_then(|(_, kind, bounds)| {
+            use bta_world::entities::WorldEntityKind::{FallingBlock, Painting};
+            matches!(kind, FallingBlock | Painting).then_some(bounds)
+        });
         let selected_bounds = selection.map(|hit| {
             let p = hit.pos;
-            let b =
-                bta_world::physics::bounds_at(&sim.world, p, sim.world.block(p), sim.world.meta(p))
-                    .offset(-f64::from(p.x), -f64::from(p.y), -f64::from(p.z));
+            let b = bta_world::physics::selection_bounds_at(
+                &sim.world,
+                p,
+                sim.world.block(p),
+                sim.world.meta(p),
+            )
+            .offset(-f64::from(p.x), -f64::from(p.y), -f64::from(p.z));
             [b.min_x, b.min_y, b.min_z, b.max_x, b.max_y, b.max_z].map(|v| v as f32)
         });
         Self {
@@ -252,13 +314,31 @@ impl<'a> FrameWorld<'a> {
             selection,
             held_layer: None,
             atmosphere: Some(sim.atmosphere(render_distance_chunks)),
+            ambient_light: Some([
+                sim.ambient_brightness(partial_tick),
+                sim.ambient_brightness(1.),
+            ]),
+            lightmap_sky_darkness: Some(sim.sky_darkness(1.)),
+            smoothed_sky_darkness: Some(sim.smoothed_sky_darkness(partial_tick)),
             walk_dist: lerp(p.prev_walk_dist, p.walk_dist),
             bob_velocity: lerp(p.prev_bob_velocity, p.bob_velocity),
+            bob_pitch: lerp(p.prev_bob_pitch, p.bob_pitch),
+            bob_skating: p.is_skating(),
+            bob_riding_pig: sim.mounted_entity().is_some_and(|id| {
+                sim.extended_entities().any(|e| {
+                    e.pose.id == id
+                        && e.pose.kind
+                            == bta_world::entities::WorldEntityKind::Mob(
+                                bta_world::entities::MobSpecies::Pig,
+                            )
+                })
+            }),
             swing_progress: (p.prev_swing_progress + t * swing).fract(),
             equip_progress: lerp(p.prev_equip_progress, p.equip_progress),
             held_item_id: held.map(|s| s.id),
             held_item_meta: held.map_or(0, |s| s.meta as u8),
             selected_bounds,
+            selected_entity_bounds,
             entities: sim
                 .entities
                 .interpolated_states_with_data(partial_tick)
@@ -271,10 +351,51 @@ impl<'a> FrameWorld<'a> {
                 .collect(),
             mob_labels: sim.entities.named_mobs(t).collect(),
             source: Some(&sim.world),
+            first_person_overlay: Some((
+                [p.yaw, p.pitch],
+                bta_world::BlockPos::from_coords(
+                    (p.position
+                        + DVec3::Y * f64::from(if p.crouched { 1.5_f32 } else { 1.8 }) * 0.66)
+                        .to_array(),
+                ),
+            )),
             show_hand: true,
         }
     }
 }
+
+#[cfg(test)]
+mod selection_tests {
+    use super::*;
+    use bta_world::{ChunkPos, Sim, WorldType, entities::WorldEntityKind};
+
+    #[test]
+    fn painting_and_falling_block_replace_the_block_outline_in_front_of_it() {
+        for (kind, thickness) in [
+            (
+                WorldEntityKind::Painting,
+                2. * (0.5 / 32. + f64::from(0.01f32)),
+            ),
+            (WorldEntityKind::FallingBlock, 1.),
+        ] {
+            let mut world = World::new(0, WorldType::Empty);
+            world.ensure_chunk(ChunkPos::default()).unwrap();
+            let mut sim = Sim::new(world).unwrap();
+            sim.world
+                .set_block(bta_world::BlockPos { x: 8, y: 11, z: 11 }, 1, 0);
+            sim.player.position = DVec3::new(8.5, 10., 8.5);
+            assert!(sim.target().is_some());
+            sim.entities
+                .spawn_extended(kind, DVec3::new(8.5, 11.5, 10.), DVec3::ZERO);
+            let frame = FrameWorld::from_sim(&sim, 4, 1.);
+            assert!(frame.selection.is_none());
+            let bounds = frame.selected_entity_bounds.unwrap();
+            assert_eq!(bounds.max_x - bounds.min_x, 1.);
+            assert!((bounds.max_z - bounds.min_z - thickness).abs() < 1e-12);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct FrameStats {
     /// Headless mode waits for GPU completion. Window mode measures through presentation submission.
@@ -357,6 +478,7 @@ impl BtaRenderer {
         let atlas = AtlasGpu::new(d, &gpu.queue, &assets, &skins)?;
         let dynamic = DynamicTextures::new(
             &assets.atlas,
+            &atlas.item_animations,
             config.animate_textures,
             config.use_custom_animations,
         );
@@ -454,6 +576,7 @@ impl BtaRenderer {
                 .restore_animated_layers(&self.gpu.queue, &self.assets.atlas);
             self.dynamic = DynamicTextures::new(
                 &self.assets.atlas,
+                &self.atlas.item_animations,
                 cfg.animate_textures,
                 cfg.use_custom_animations,
             );
@@ -535,8 +658,24 @@ impl BtaRenderer {
                 camera: camera_pos,
                 season: self.season,
             },
-            false,
+            crate::scene::SceneSync::Interactive,
         )
+    }
+    pub fn sync_world_quickly(&mut self, world: &mut World, camera_pos: DVec3) -> Result<()> {
+        for _ in 0..40 {
+            self.scene.sync(
+                &self.gpu,
+                &self.assets,
+                &self.config,
+                world,
+                crate::scene::SceneView {
+                    camera: camera_pos,
+                    season: self.season,
+                },
+                crate::scene::SceneSync::Quick,
+            )?;
+        }
+        Ok(())
     }
     pub fn flush_all_meshes(&mut self, world: &mut World, camera_pos: DVec3) -> Result<()> {
         self.scene.sync(
@@ -548,7 +687,7 @@ impl BtaRenderer {
                 camera: camera_pos,
                 season: self.season,
             },
-            true,
+            crate::scene::SceneSync::Flush,
         )
     }
     pub fn capture_offscreen_rgba(&self) -> Result<(u32, u32, Vec<u8>)> {
@@ -627,20 +766,7 @@ impl BtaRenderer {
             .as_mut()
             .is_some_and(|c| c.prepare(d, &self.globals, &self.records.buf, n, changed));
         let culler = self.culler.as_ref().filter(|_| g.supports_mdi && !covered);
-        let lightmap_k = effects
-            .brightness_setting
-            .map_or(effects.lightmap_gamma, |b| b.clamp(0.0, 1.0) - 0.5);
-        self.atlas.update(
-            q,
-            world,
-            lightmap_k,
-            self.config.colorized_lightmap,
-            effects.sky_darkness,
-            (
-                effects.dimension == Dimension::Nether,
-                self.config.custom_lightmap,
-            ),
-        );
+        self.atlas.update(q, world, effects, &self.config);
         let filters = self.display_transition.sample(
             effects.post_processing,
             effects.animation_tick,
@@ -704,7 +830,13 @@ impl BtaRenderer {
                         },
                         BindGroupEntry {
                             binding: 4,
-                            resource: BindingResource::Sampler(&self.atlas.linear),
+                            resource: BindingResource::Sampler(
+                                if linear_display_filter(self.config.render_scale) {
+                                    &self.atlas.linear
+                                } else {
+                                    &self.atlas.nearest
+                                },
+                            ),
                         },
                     ],
                 });
@@ -774,8 +906,7 @@ impl BtaRenderer {
                             count += len;
                         }
                     }
-                    let extra_quads = ranges.water.len() as u32
-                        + (ranges.custom.len() + ranges.custom_water.len()) as u32 / 6;
+                    let extra_quads = ranges.extra_quads();
                     count += extra_quads;
                     if count > 0 {
                         quads += count;
@@ -812,8 +943,7 @@ impl BtaRenderer {
                             count += len;
                         }
                     }
-                    let extra_quads = ranges.water.len() as u32
-                        + (ranges.custom.len() + ranges.custom_water.len()) as u32 / 6;
+                    let extra_quads = ranges.extra_quads();
                     count += extra_quads;
                     if count > 0 {
                         quads += count;
@@ -875,6 +1005,11 @@ impl BtaRenderer {
                 pass.set_pipeline(&self.pipes.display);
                 pass.set_bind_group(0, bind, &[]);
                 pass.draw(0..3, 0..1);
+                pass.set_bind_group(0, &self.bind, &[]);
+            }
+            if self.sprites.iter().any(|sprite| sprite.posed_block()) {
+                drop(pass);
+                pass = passes::model_ui_pass(&mut enc, &view, &self.depth);
                 pass.set_bind_group(0, &self.bind, &[]);
             }
             self.draw_ui(&mut pass);

@@ -6,7 +6,7 @@
 //! frame input construction, frame-time statistics and process memory readings.
 
 use crate::{
-    gui::{SystemInfo, photo::PhotoState},
+    gui::{SystemInfo, photo::PhotoCamera},
     present::{
         effects::{ClientEffects, FrameOptions},
         entities,
@@ -438,12 +438,12 @@ impl View {
 
 /// `EntityCameraIsometric` for `ScreenPhotoMode`: looks at the player from
 /// `yaw = 45 + 45 * rotation`, `pitch = tilt`, offset by the screen-space pan.
-pub(crate) fn photo_view(sim: &Sim, p: &PhotoState) -> View {
-    let (yaw, pitch) = (p.yaw(), p.pitch());
+pub(crate) fn photo_view(sim: &Sim, p: PhotoCamera) -> View {
+    let (yaw, pitch) = (p.yaw(), p.tilt);
     let look = look_vector(yaw, pitch).as_dvec3();
     let right = look.cross(DVec3::Y).normalize_or_zero();
     let up = right.cross(look).normalize_or_zero();
-    let eye = sim.player.eye() + right * f64::from(p.pan[0]) + up * f64::from(p.pan[1]);
+    let eye = sim.player.eye() - right * f64::from(p.pan[0]) + up * f64::from(p.pan[1]);
     View { eye, yaw, pitch }
 }
 
@@ -491,8 +491,8 @@ pub(crate) fn apply_post_settings(
     let humidity = sim.world.humidity_at(x, z).unwrap_or(0.5) as f32;
     let height = kind.height() as f32;
     let altitude = (position.y as f32 / (height * 0.25) - 1.0).clamp(0.0, 1.0);
-    let season = sim.seasons.season();
-    let seasonal = (1.0 - (sim.seasons.progress() * 2.0 - 1.0).abs()) * altitude;
+    let season = frame.world.season.season();
+    let seasonal = (1.0 - (frame.world.season.progress() * 2.0 - 1.0).abs()) * altitude;
     let mut post = bta_render::PostProcessing {
         fxaa: config.option_switch("fxaa", false),
         bloom: (config.option_value("bloom", 0.0) * 2.0).round() as u8,
@@ -657,10 +657,15 @@ pub(crate) fn apply_visibility_settings(
     }
     let particle_distance =
         16. * (1. + (config.option_value("particle_render_distance", 7. / 23.) * 23.).round());
-    frame
-        .effects
-        .particles
-        .retain(|p| p.pos.distance_squared(eye) <= f64::from(particle_distance).powi(2));
+    frame.effects.particles.retain(|p| {
+        let range = f64::from(particle_distance)
+            * if p.kind == bta_render::ParticleKind::AshMote {
+                2.0
+            } else {
+                1.0
+            };
+        p.pos.distance_squared(eye) <= range.powi(2)
+    });
     frame.effects.tile_entities.retain(|te| {
         let pos = glam::DVec3::new(
             f64::from(te.pos.x) + 0.5,
@@ -671,6 +676,10 @@ pub(crate) fn apply_visibility_settings(
     });
     frame.effects.fancy_sign_outlines = config.option_switch("text_outline_quality", true);
     frame.effects.outline_visibility = config.option_value("block_outline_width", 0.25);
+    if !config.view_bobbing {
+        frame.world.bob_velocity = 0.0;
+        frame.world.bob_pitch = 0.0;
+    }
 }
 
 /// View values retained across a live screenshot's offscreen mesh flush.

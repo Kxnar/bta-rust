@@ -19,6 +19,7 @@
 /fixtures/local/
 /saves/
 /runs/
+/logs/
 /screenshots/
 
 # Java oracle compiled classes (built on-demand in target/oracle)

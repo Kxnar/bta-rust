@@ -1,6 +1,4 @@
-//! Achievement progress (`StatFileWriter`): the 57 BTA 8.0.1 achievements from the
-//! registry, unlock rules for the ones the client can observe, persistence in the data
-//! directory, the "Achievement get!" toast, and the `ScreenAchievements` tree.
+//! The achievement tree, client profile unlocks, and achievement toasts.
 
 use super::{CONTAINER_TEXT, GuiContext, GuiState, Ui, WHITE, draw_item_icon, wrap};
 use crate::config::key_display;
@@ -12,55 +10,6 @@ use std::time::Instant;
 
 /// Seconds a toast stays (including its slide in/out).
 pub(crate) const TOAST_SECONDS: f32 = 3.0;
-
-/// What the player just did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Trigger {
-    OpenInventory,
-    OpenGuidebook,
-    Pickup(ItemStack),
-    Crafted(ItemStack),
-    Smelted(ItemStack),
-    /// Entered dimension (0 overworld, 1 nether).
-    Dimension(i32),
-}
-
-/// Item namespace predicate of an unlock rule.
-type ItemRule = fn(&str) -> bool;
-
-/// Unlock rules: `(achievement key, trigger kind, item namespace predicate)`.
-fn rule(key: &str) -> Option<(&'static str, ItemRule)> {
-    Some(match key.trim_start_matches("achievement/") {
-        "mine_wood" => ("pickup", |n| n.starts_with("minecraft:block/log_")),
-        "build_workbench" => ("craft", |n| n == "minecraft:block/workbench"),
-        "build_pickaxe" => ("craft", |n| n.starts_with("minecraft:item/tool_pickaxe_")),
-        "build_better_pickaxe" => ("craft", |n| {
-            n.starts_with("minecraft:item/tool_pickaxe_") && !n.ends_with("_wood")
-        }),
-        "build_furnace" => ("craft", |n| n.starts_with("minecraft:block/furnace_stone")),
-        "build_hoe" => ("craft", |n| n.starts_with("minecraft:item/tool_hoe_")),
-        "build_sword" => ("craft", |n| n.starts_with("minecraft:item/tool_sword_")),
-        "make_bread" => ("craft", |n| n == "minecraft:item/food_bread"),
-        "bake_cake" => ("craft", |n| n == "minecraft:item/food_cake"),
-        "craft_pumpkin_pie" => ("craft", |n| n == "minecraft:item/food_pumpkin_pie"),
-        "craft_icecream" => ("craft", |n| n.contains("icecream")),
-        "on_a_rail" => ("craft", |n| n == "minecraft:block/rail"),
-        "craft_hand_cannon" => ("craft", |n| n.starts_with("minecraft:item/handcannon")),
-        "craft_conduit" => ("craft", |n| n == "minecraft:block/conduit"),
-        "craft_steel_bucket" => ("craft", |n| n == "minecraft:item/bucket_steel"),
-        "blast_furnace" => ("craft", |n| n.starts_with("minecraft:block/furnace_blast")),
-        "acquire_iron" => ("smelt", |n| n == "minecraft:item/ingot_iron"),
-        "cook_fish" => ("smelt", |n| n == "minecraft:item/food_fish_cooked"),
-        "obtain_steel" => ("smelt", |n| n == "minecraft:item/ingot_steel"),
-        "get_diamonds" => ("pickup", |n| n == "minecraft:item/diamond"),
-        "get_nethercoal" => ("pickup", |n| n == "minecraft:item/nethercoal"),
-        "collect_rubyglass" => ("pickup", |n| n == "minecraft:item/rubyglass_crystal"),
-        "collect_pumice" => ("pickup", |n| n.starts_with("minecraft:block/pumice")),
-        "collect_stone" => ("pickup", |n| n.starts_with("minecraft:block/cobble_")),
-        "get_chainmail" => ("craft", |n| n.contains("chainmail")),
-        _ => return None,
-    })
-}
 
 #[derive(Default)]
 pub(crate) struct Achievements {
@@ -141,70 +90,13 @@ impl Achievements {
         a.parent_key.as_ref().is_none_or(|p| self.is_unlocked(p))
     }
 
-    /// Unlock `key` if allowed; returns true when newly unlocked (and queues a toast).
-    pub(crate) fn unlock(&mut self, reg: &RegistryBundle, key: &str) -> bool {
-        let Some(a) = reg.achievements.iter().find(|a| a.key == key) else {
-            return false;
-        };
-        if self.is_unlocked(key) || !self.can_unlock(a) {
-            return false;
-        }
-        self.unlocked.insert(key.to_string());
-        self.toasts.push_back((key.to_string(), Instant::now()));
-        self.save();
-        true
+    pub(crate) fn restore_into_sim(&self, sim: &mut bta_world::Sim) {
+        sim.restore_achievement_unlocks(self.unlocked.iter().map(String::as_str));
     }
 
-    /// Apply a gameplay trigger; returns the newly unlocked keys.
-    pub(crate) fn trigger(&mut self, reg: &RegistryBundle, t: Trigger) -> Vec<String> {
-        let direct = match t {
-            Trigger::OpenInventory => Some("achievement/open_inventory"),
-            Trigger::OpenGuidebook => Some("achievement/open_guidebook"),
-            Trigger::Dimension(1) => Some("achievement/enter_nether"),
-            _ => None,
-        };
-        if let Some(k) = direct {
-            return if self.unlock(reg, k) {
-                vec![k.to_string()]
-            } else {
-                vec![]
-            };
-        }
-        let (kind, stack) = match t {
-            Trigger::Pickup(s) => ("pickup", s),
-            Trigger::Crafted(s) => ("craft", s),
-            Trigger::Smelted(s) => ("smelt", s),
-            _ => return vec![],
-        };
-        let Some(ns) = reg
-            .items
-            .iter()
-            .find(|i| i.id == stack.id)
-            .map(|i| i.namespace_id.clone())
-        else {
-            return vec![];
-        };
-        // A block item's namespace may be the block's.
-        let block_ns = reg
-            .items
-            .iter()
-            .find(|i| i.id == stack.id)
-            .and_then(|i| i.block_id)
-            .and_then(|b| reg.blocks.iter().find(|d| d.id == b))
-            .map(|b| b.namespace_id.clone());
-        let mut out = vec![];
-        // Unlock in registry order so a parent unlocked by the same event counts.
-        let keys: Vec<String> = reg.achievements.iter().map(|a| a.key.clone()).collect();
-        for key in keys {
-            if let Some((k, pred)) = rule(&key)
-                && k == kind
-                && (pred(&ns) || block_ns.as_deref().is_some_and(pred))
-                && self.unlock(reg, &key)
-            {
-                out.push(key);
-            }
-        }
-        out
+    pub(crate) fn collect_sim_progress(&mut self, sim: &mut bta_world::Sim) {
+        let toasts = sim.drain_achievement_toasts();
+        self.sync_from_sim(&sim.registry, toasts.iter().map(String::as_str), true);
     }
 
     /// The toast to draw now with its age in seconds (older ones expire).
@@ -514,7 +406,6 @@ impl GuiState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bta_core::registry::ItemDef;
 
     fn ach(key: &str, parent: Option<&str>) -> AchievementDef {
         serde_json::from_value(serde_json::json!({
@@ -525,35 +416,24 @@ mod tests {
     }
 
     #[test]
-    fn unlocks_respect_parents_and_persist() {
-        let mut reg = RegistryBundle {
+    fn sim_unlocks_mirror_and_persist() {
+        let reg = RegistryBundle {
             achievements: vec![
                 ach("achievement/open_inventory", None),
                 ach("achievement/mine_wood", Some("achievement/open_inventory")),
             ],
             ..Default::default()
         };
-        reg.items.push(ItemDef {
-            id: 9,
-            namespace_id: "minecraft:block/log_oak".into(),
-            translation_key: String::new(),
-            max_stack_size: 64,
-            max_damage: 0,
-            has_subtypes: false,
-            is_block_item: true,
-            block_id: None,
-            icon_texture: None,
-        });
         let path = std::env::temp_dir().join(format!("bta-ach-{}.json", std::process::id()));
         let mut a = Achievements::load(path.clone());
-        assert!(
-            a.trigger(&reg, Trigger::Pickup(ItemStack::new(9, 1)))
-                .is_empty()
-        );
-        assert_eq!(a.trigger(&reg, Trigger::OpenInventory).len(), 1);
         assert_eq!(
-            a.trigger(&reg, Trigger::Pickup(ItemStack::new(9, 1))),
-            vec!["achievement/mine_wood".to_string()]
+            a.sync_from_sim(
+                &reg,
+                ["achievement/open_inventory", "achievement/mine_wood"],
+                true
+            )
+            .len(),
+            2
         );
         assert!(a.current_toast().is_some());
         let back = Achievements::load(path.clone());
