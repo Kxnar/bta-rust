@@ -295,6 +295,9 @@ struct Properties {
     collidable: bool,
     liquid: bool,
     replace: bool,
+    /// `World.isBlockNormalCube` for metadata 0: a solid-blocking material
+    /// and a full rendered cube. Slabs depend on metadata (`is_normal_cube`).
+    normal_cube: bool,
     absorption: u8,
     emission: u8,
     hardness: f32,
@@ -307,6 +310,7 @@ const CUBE: Properties = Properties {
     collidable: true,
     liquid: false,
     replace: false,
+    normal_cube: true,
     absorption: 255,
     emission: 0,
     hardness: 1.0,
@@ -339,6 +343,7 @@ impl BlockTable {
             opaque: false,
             collidable: false,
             replace: true,
+            normal_cube: false,
             absorption: 0,
             hardness: 0.,
             ..CUBE
@@ -443,6 +448,10 @@ impl BlockTable {
         for id in [510, 511, 540, 541, 542] {
             entries[id].bounds[4] = 0.125;
         }
+        // Without registry data, approximate normal cubes by opaque solids.
+        for p in entries.iter_mut() {
+            p.normal_cube = p.opaque && p.solid;
+        }
         entries[820].emission = 15;
         entries[461].emission = 7;
         entries[610].bounds[4] = 0.5625;
@@ -461,8 +470,18 @@ impl BlockTable {
                     b.material.to_ascii_lowercase().as_str(),
                     "plant" | "plants" | "fire" | "decoration"
                 );
+            // Material.isSolidBlocking is false for these materials and for
+            // any material that does not block motion.
+            let solid_blocking = !matches!(
+                b.material.as_str(),
+                "leaves" | "glass" | "explosive" | "ice" | "top_snow" | "top_ash" | "cactus"
+            ) && reg
+                .block_properties
+                .get(&b.id)
+                .is_none_or(|p| p.blocks_motion);
             entries[b.id as usize] = Properties {
                 solid: collidable && !b.is_replaceable,
+                normal_cube: solid_blocking && b.is_cube_shaped && b.is_solid_render,
                 opaque: b.is_solid_render,
                 collidable,
                 liquid: b.is_liquid,
@@ -509,6 +528,14 @@ impl BlockTable {
     }
     pub fn is_solid(&self, id: u16) -> bool {
         self.props(id).solid
+    }
+    /// `World.isBlockNormalCube`, which decides whether a block relays
+    /// strong power. Slabs count only as double slabs (`meta & 3 == 1`).
+    pub fn is_normal_cube(&self, id: u16, meta: u8) -> bool {
+        if is_slab(id) {
+            return meta & 3 == 1;
+        }
+        self.props(id).normal_cube
     }
     pub fn is_opaque(&self, id: u16) -> bool {
         self.props(id).opaque

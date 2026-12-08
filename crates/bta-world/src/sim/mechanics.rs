@@ -65,6 +65,12 @@ impl Sim {
                 self.dispense(p, m);
                 return;
             }
+            crate::redstone::MATCHER | crate::redstone::MATCHER_ACTIVE => {
+                self.update_matcher(p, id);
+                return;
+            }
+            // BlockLogicOreRedstone.updateTick: lit ore goes dark.
+            400..=404 => id - 10,
             id if crate::redstone::plate(id) => {
                 if m & 1 != 0 {
                     self.update_plate(p, id, m, now);
@@ -164,9 +170,21 @@ impl Sim {
                     } else {
                         self.powered_doors.remove(&p)
                     };
-                    if edge {
-                        let open = on ^ (door && m & 8 != 0);
-                        let n = if open { m | 4 } else { m & !4 };
+                    // RED-26: Java rechecks when a neighboring signal source
+                    // changes and compares the power with the open bit, so a
+                    // manually closed powered door reopens on a new source.
+                    let parts = if door { [p, up] } else { [p, p] };
+                    let source_changed = parts.iter().any(|&q| {
+                        Direction::ALL.into_iter().any(|d| {
+                            let c = q.offset(d);
+                            !parts.contains(&c)
+                                && changed.contains(&c)
+                                && crate::redstone::signal_source(self.world.block(c))
+                        })
+                    });
+                    let open = on ^ (door && m & 8 != 0);
+                    if (edge || source_changed) && (m & 4 != 0) != open {
+                        let n = m ^ 4;
                         self.world.set_block(p, id, n);
                         if door && self.world.block(up) == id + 1 {
                             self.world.set_block(up, id + 1, n);
@@ -249,10 +267,16 @@ impl Sim {
         let Some(&dir) = Direction::ALL.get(usize::from(meta & 7)) else {
             return;
         };
-        let power = Direction::ALL
-            .into_iter()
-            .filter(|&d| d != dir)
-            .any(|d| signal(&self.world, p.offset(d), d, true));
+        // RED-06: BlockLogicPistonBase.hasNeighborSignal also reads the
+        // cell above each neighbor (except below, and above for an upward
+        // piston), with the same side as the neighbor itself.
+        let power = Direction::ALL.into_iter().any(|d| {
+            let q = p.offset(d);
+            (d != dir && signal(&self.world, q, d, true))
+                || (d != Direction::Down
+                    && !(dir == Direction::Up && d == Direction::Up)
+                    && signal(&self.world, q.offset(Direction::Up), d, true))
+        });
         let extended = if meta & 128 != 0 {
             meta & 64 != 0
         } else {
@@ -356,6 +380,23 @@ impl Sim {
         }
         if on {
             self.schedule_tick(p, id, base + 20);
+        }
+    }
+    /// `BlockLogicOreRedstone.lightRedstone` at Java runtime `base`. The
+    /// redstone-dust particles draw three floats per direction from the
+    /// world random; dark ore then schedules its lit form's return.
+    pub(super) fn light_redstone(&mut self, p: BlockPos, base: u64) {
+        let id = self.world.block(p);
+        if !matches!(id, 390..=394 | 400..=404) {
+            return;
+        }
+        for _ in 0..18 {
+            self.drop_rng.next_float();
+        }
+        if id <= 394 {
+            let delay = 30 + self.drop_rng.next_int_bounded(180) as u64;
+            self.schedule_tick(p, id + 10, base + delay);
+            self.world.set_block(p, id + 10, self.world.meta(p));
         }
     }
     pub(super) fn update_sensors(&mut self) {

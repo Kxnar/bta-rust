@@ -156,7 +156,9 @@ fn activator_edges_delay_locks_and_native_basket_drops() {
     let front = a.offset(Direction::East);
     let power = a.offset(Direction::West);
     s.world.set_block(a, ACTIVATOR, Direction::East as u8);
-    s.world.set_block(front, 434, 0);
+    // Lit redstone ore gives weak power only. A redstone block would also
+    // directly power the activator, which hasSignal(self) then reads.
+    s.world.set_block(front, 400, 0);
     s.step(Default::default()).unwrap();
     assert_eq!(
         s.world.meta(a) & 8,

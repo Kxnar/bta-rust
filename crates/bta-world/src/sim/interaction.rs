@@ -167,7 +167,7 @@ impl Sim {
     }
     pub(super) fn mine(&mut self, hit: RaycastHit, events: &mut Vec<SimEvent>) {
         let p = hit.pos;
-        let id = self.world.block(p);
+        let mut id = self.world.block(p);
         let h = self.world.blocks.hardness(id);
         if h < 0. && !self.player.creative {
             self.mining = None;
@@ -190,6 +190,16 @@ impl Sim {
                 )
         };
         let instant = strength >= 1.;
+        // RED-25: PlayerController.hitBlock calls onAttacked when a
+        // non-instant dig starts on a new position; redstone ore lights.
+        if !instant
+            && self.player.held_object.is_none()
+            && self.mining.is_none_or(|s| s.pos != p)
+            && matches!(id, 390..=394)
+        {
+            self.light_redstone(p, self.ticks);
+            id = self.world.block(p);
+        }
         let progress = self
             .mining
             .filter(|s| s.pos == p && s.block == id)
@@ -378,6 +388,26 @@ impl Sim {
             || (!carrying || !self.player.crouched) && self.use_special_tile(p)
         {
             return;
+        }
+        // RED-22: BlockLogicOreRedstone.onInteracted lights the ore and
+        // returns false, so the held item's use continues.
+        if matches!(id, 390..=394 | 400..=404)
+            && !(self.player.crouched && self.inventory.held().is_some())
+        {
+            // Without a held block: swing, step sound (one world-random
+            // pitch draw) and two fizzes.
+            if !self.inventory.held().is_some_and(|s| s.id < 16384) {
+                self.player.swing_arm();
+                self.drop_rng.next_float();
+                let step = if matches!(id, 394 | 404) {
+                    "step.permafrost"
+                } else {
+                    "step.stone"
+                };
+                self.sounds
+                    .extend([(p, step), (p, "random.fizz"), (p, "random.fizz")]);
+            }
+            self.light_redstone(p, self.ticks);
         }
         if id == 610 && !self.player.crouched {
             self.sleep_at(p);

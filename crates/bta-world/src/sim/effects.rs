@@ -38,22 +38,15 @@ impl Sim {
         }
         self.particles.push_back(ParticleEvent { kind, position });
     }
-    pub(super) fn play_note(&mut self, p: BlockPos, meta: u8) {
-        if self
-            .world
-            .blocks
-            .is_opaque(self.world.block(p.offset(Direction::Up)))
-        {
-            return;
-        }
-        let below = self.world.block(p.offset(Direction::Down));
+    /// `Instrument.getInstrumentFromBlock` for the block below a note block.
+    pub(super) fn instrument(&self, below: u16) -> u8 {
         let material = self
             .registry
             .blocks
             .iter()
             .find(|b| b.id == below)
             .map(|b| b.material.as_str());
-        let instrument = match (below, material) {
+        match (below, material) {
             (439, _) => 7,
             (434 | 793 | 390..=394 | 400..=404, _) => 8,
             (682 | 683, _) => 10,
@@ -72,7 +65,17 @@ impl Sim {
             (810, _) | (_, Some("soul_sand")) => 5,
             (_, Some("steel")) => 6,
             _ => 0,
-        };
+        }
+    }
+    pub(super) fn play_note(&mut self, p: BlockPos, meta: u8) {
+        if self
+            .world
+            .blocks
+            .is_opaque(self.world.block(p.offset(Direction::Up)))
+        {
+            return;
+        }
+        let instrument = self.instrument(self.world.block(p.offset(Direction::Down)));
         self.particle(
             ParticleKind::Note {
                 pitch: meta & 63,

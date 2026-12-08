@@ -91,6 +91,9 @@ fn registry() -> RegistryBundle {
                         blast_resistance: s[5].parse().unwrap(),
                         mining_level: s[6].parse::<i32>().ok().filter(|&n| n > 0),
                         tags: s[7..].iter().map(|s| s.to_string()).collect(),
+                        // Like the full-cube fields above, so normal cubes
+                        // relay direct power.
+                        blocks_motion: true,
                         ..Default::default()
                     },
                 );

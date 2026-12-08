@@ -264,3 +264,271 @@ fn timer_phase_uses_signed_world_time() {
     assert_eq!(timer_meta(8 | 0xf0, 7), None);
     assert_eq!(timer_meta(9 | 0xf0, 18), Some(11));
 }
+
+/// The signal-matrix fixture: weak and strong outputs of the block at
+/// (8,10,8) and the aggregate `World.hasSignal` mask, one bit per side.
+/// Mode 1 adds an active torch below; mode 2 adds full-power dust to the
+/// west and north.
+fn signal_masks(w: &mut World, mode: u8, id: u16, meta: u8) -> (u8, u8, u8) {
+    use crate::redstone::{emits, signal};
+    let at = p(8, 10, 8);
+    let torch = if mode == 1 {
+        REDSTONE_TORCH_ACTIVE
+    } else {
+        STONE
+    };
+    w.set_block(at.offset(Direction::Down), torch, 5);
+    for d in [Direction::West, Direction::North] {
+        let wire = if mode == 2 { REDSTONE_WIRE } else { AIR };
+        w.set_block(at.offset(d), wire, 15);
+    }
+    w.set_block(at, id, meta);
+    let mut masks = (0, 0, 0);
+    for (i, side) in Direction::ALL.into_iter().enumerate() {
+        masks.0 |= u8::from(emits(w, at, side, false, true)) << i;
+        masks.1 |= u8::from(emits(w, at, side, true, true)) << i;
+        masks.2 |= u8::from(signal(w, at, side, true)) << i;
+    }
+    masks
+}
+
+// RED-13 / RED-12 / RED-11 / RED-16 / RED-17 / RED-14: rows from the paired
+// Java signal matrix, which Rust now reproduces.
+#[test]
+fn signal_sources_match_the_java_matrix() {
+    let mut w = flat();
+    // RED-13: redstone blocks emit weak and direct power on every side.
+    assert_eq!(signal_masks(&mut w, 0, 434, 0), (63, 63, 63));
+    // RED-12: lit redstone ore emits weak power on every side.
+    for id in 400..=404 {
+        assert_eq!(signal_masks(&mut w, 0, id, 0), (63, 0, 63), "{id}");
+    }
+    assert_eq!(signal_masks(&mut w, 0, 390, 0), (0, 0, 0));
+    // RED-11: an active matcher emits perpendicular to its axis.
+    assert_eq!(signal_masks(&mut w, 0, 1041, 0), (60, 0, 60));
+    assert_eq!(signal_masks(&mut w, 0, 1041, 1), (51, 0, 51));
+    assert_eq!(signal_masks(&mut w, 0, 1041, 2), (15, 0, 15));
+    assert_eq!(signal_masks(&mut w, 0, 1040, 0), (0, 0, 0));
+    // RED-16: a powered vertical conduit emits from both open faces.
+    assert_eq!(signal_masks(&mut w, 0, 824, 17), (3, 3, 3));
+    assert_eq!(signal_masks(&mut w, 0, 824, 19), (48, 48, 48));
+    // RED-17: dust recomputes its connections instead of using a stale mask.
+    assert_eq!(signal_masks(&mut w, 0, REDSTONE_WIRE, 17), (62, 62, 62));
+    assert_eq!(signal_masks(&mut w, 2, REDSTONE_WIRE, 17), (42, 42, 42));
+    // RED-14: pumpkins emit away from their facing and relay direct power
+    // from any other side.
+    for (meta, out) in [(0, 2), (1, 1), (2, 8), (3, 4), (4, 32), (5, 16)] {
+        assert_eq!(signal_masks(&mut w, 0, 793, meta), (out, out, out));
+    }
+    assert_eq!(signal_masks(&mut w, 1, 793, 0), (2, 2, 2));
+    assert_eq!(signal_masks(&mut w, 1, 793, 1), (1, 1, 63));
+    assert_eq!(signal_masks(&mut w, 1, 793, 6), (0, 0, 63));
+}
+
+// RED-15: World.isBlockNormalCube decides which blocks relay direct power.
+#[test]
+fn normal_cubes_relay_direct_power() {
+    use bta_core::registry::{BlockDef, BlockProperties};
+    let def = |id: u16, material: &str| BlockDef {
+        id,
+        namespace_id: format!("test:{id}"),
+        translation_key: String::new(),
+        hardness: 1.,
+        blast_resistance: 1.,
+        light_block: 255,
+        light_emission: 0,
+        material: material.into(),
+        material_color: 0,
+        is_solid_render: true,
+        is_cube_shaped: true,
+        is_collidable: true,
+        is_translucent: false,
+        is_liquid: false,
+        is_replaceable: false,
+        friction: 0.6,
+        render_layer: 0,
+        bounds: [0., 0., 0., 1., 1., 1.],
+        particle_texture: None,
+        tint_source: "none".into(),
+    };
+    let mut reg = bta_core::registry::RegistryBundle::default();
+    for (id, material) in [
+        (STONE, "stone"),
+        (580, "explosive"),
+        (731, "ice"),
+        (500, "glass"),
+        (824, "stone"),
+    ] {
+        let mut block = def(id, material);
+        // Conduits are not cube shaped.
+        block.is_cube_shaped = id != 824;
+        reg.blocks.push(block);
+        reg.block_properties.insert(
+            id,
+            BlockProperties {
+                blocks_motion: true,
+                ..Default::default()
+            },
+        );
+    }
+    let table = BlockTable::from_registry(&reg);
+    assert!(table.is_normal_cube(STONE, 0));
+    for id in [580, 731, 500, 824] {
+        assert!(!table.is_normal_cube(id, 0), "{id}");
+    }
+    // Only double slabs are normal cubes.
+    assert!(table.is_normal_cube(140, 1));
+    assert!(!table.is_normal_cube(140, 0) && !table.is_normal_cube(140, 2));
+    let mut w = flat();
+    w.blocks = table;
+    assert_eq!(signal_masks(&mut w, 1, 140, 1), (0, 0, 63));
+    assert_eq!(signal_masks(&mut w, 1, 140, 0), (0, 0, 0));
+    for id in [580, 731, 500, 824] {
+        assert_eq!(signal_masks(&mut w, 1, id, 0), (0, 0, 0), "{id}");
+    }
+    assert_eq!(signal_masks(&mut w, 1, STONE, 0), (0, 0, 63));
+}
+
+// RED-13: a redstone block directly powers the stone a torch hangs on.
+#[test]
+fn redstone_block_turns_off_a_torch_through_stone() {
+    let mut sim = loaded(1);
+    let stone = p(4, 12, 4);
+    let torch = stone.offset(Direction::Up);
+    sim.world.set_block(stone, STONE, 0);
+    sim.world.set_block(torch, REDSTONE_TORCH_ACTIVE, 5);
+    step(&mut sim, 4);
+    assert_eq!(sim.world.block(torch), REDSTONE_TORCH_ACTIVE);
+    sim.world.set_block(stone.offset(Direction::West), 434, 0);
+    step(&mut sim, 4);
+    assert_eq!(sim.world.block(torch), REDSTONE_TORCH_IDLE);
+}
+
+/// A simulation whose player at (3.5, 7, 3.5) faces the block at (3, 8, 5).
+fn facing_ore(id: u16) -> (Sim, BlockPos) {
+    let mut sim = loaded(1);
+    sim.player.position = DVec3::new(3.5, 7., 3.5);
+    let ore = p(3, 8, 5);
+    sim.world.set_block(ore, id, 0);
+    step(&mut sim, 1);
+    (sim, ore)
+}
+
+// RED-22: using redstone ore lights it and schedules its return.
+#[test]
+fn using_redstone_ore_lights_it() {
+    let (mut sim, ore) = facing_ore(390);
+    sim.step(InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(sim.world.block(ore), 400);
+    let back = sim.scheduled_deadline(ore, 400).unwrap();
+    assert!((sim.ticks - 1 + 30..sim.ticks - 1 + 210).contains(&back));
+    assert!(sim.interaction_sounds().contains(&(ore, "random.fizz")));
+    while sim.ticks < back {
+        assert_eq!(sim.world.block(ore), 400);
+        step(&mut sim, 1);
+    }
+    assert_eq!(sim.world.block(ore), 390);
+}
+
+// RED-25: the first hit of a non-instant dig lights redstone ore.
+#[test]
+fn hitting_redstone_ore_lights_it() {
+    let (mut sim, ore) = facing_ore(390);
+    sim.step(InputFrame {
+        attack_held: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(sim.world.block(ore), 400);
+    assert!(sim.scheduled_deadline(ore, 400).is_some());
+}
+
+// RED-12: walking over redstone ore lights it.
+#[test]
+fn walking_on_redstone_ore_lights_it() {
+    let mut sim = loaded(1);
+    sim.player.position = DVec3::new(3.5, 7., 3.5);
+    for z in 3..12 {
+        sim.world.set_block(p(3, 6, z), 390, 0);
+    }
+    for _ in 0..20 {
+        sim.step(InputFrame {
+            yaw: Some(0.),
+            forward: 1.,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    assert!((3..12).any(|z| sim.world.block(p(3, 6, z)) == 400));
+}
+
+// RED-11: a matcher compares the blocks at either end of its axis two ticks
+// after a neighbor changes.
+#[test]
+fn matcher_compares_the_blocks_on_its_axis() {
+    let mut sim = loaded(1);
+    let matcher = p(4, 12, 4);
+    // Metadata 2 puts the axis on X.
+    sim.world.set_block(matcher, 1040, 2);
+    sim.world
+        .set_block(matcher.offset(Direction::West), STONE, 0);
+    sim.world
+        .set_block(matcher.offset(Direction::East), STONE, 0);
+    step(&mut sim, 1);
+    assert_eq!(sim.world.block(matcher), 1040);
+    step(&mut sim, 1);
+    assert_eq!(sim.world.block(matcher), 1041);
+    // Different blocks no longer match.
+    sim.world
+        .set_block(matcher.offset(Direction::East), DIRT, 0);
+    step(&mut sim, 2);
+    assert_eq!(sim.world.block(matcher), 1040);
+    // Pressure plates compare only their pressed bit.
+    sim.world.set_block(matcher.offset(Direction::West), 490, 2);
+    sim.world.set_block(matcher.offset(Direction::East), 490, 4);
+    step(&mut sim, 3);
+    assert_eq!(sim.world.block(matcher), 1041);
+}
+
+// RED-06: a piston also reads the cell above each neighbor.
+#[test]
+fn piston_reads_power_above_its_neighbors() {
+    let mut sim = loaded(1);
+    let piston = p(4, 12, 4);
+    // An east-facing piston (metadata 5) with a plank ahead.
+    sim.world.set_block(piston, 520, 5);
+    sim.world
+        .set_block(piston.offset(Direction::East), PLANKS_OAK, 0);
+    step(&mut sim, 2);
+    assert_eq!(sim.world.block(piston.offset(Direction::East)), PLANKS_OAK);
+    sim.world
+        .set_block(piston.offset(Direction::West).offset(Direction::Up), 434, 0);
+    step(&mut sim, 4);
+    assert_eq!(
+        sim.world
+            .block(piston.offset(Direction::East).offset(Direction::East)),
+        PLANKS_OAK
+    );
+}
+
+// RED-26: a trapdoor closed by hand while powered reopens when another
+// source appears, because Java compares the power with the open bit.
+#[test]
+fn closed_powered_trapdoor_reopens_on_a_new_source() {
+    let mut sim = loaded(1);
+    let door = p(4, 12, 4);
+    sim.world.set_block(door, 570, 0);
+    sim.world.set_block(door.offset(Direction::West), 434, 0);
+    step(&mut sim, 2);
+    assert_eq!(sim.world.meta(door) & 4, 4);
+    sim.world.set_block(door, 570, 0);
+    step(&mut sim, 2);
+    assert_eq!(sim.world.meta(door) & 4, 0);
+    sim.world.set_block(door.offset(Direction::East), 434, 0);
+    step(&mut sim, 2);
+    assert_eq!(sim.world.meta(door) & 4, 4);
+}

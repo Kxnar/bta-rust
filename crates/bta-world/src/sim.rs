@@ -5,6 +5,7 @@ mod commands;
 mod effects;
 mod farming;
 mod interaction;
+mod matcher;
 mod mechanics;
 mod paintings;
 mod persistence;
@@ -577,6 +578,10 @@ impl Sim {
                 );
             }
             TORCH_COAL | REDSTONE_TORCH_IDLE | REDSTONE_TORCH_ACTIVE => self.torch_support(q, id),
+            // BlockLogicMatcher.onNeighborChanged and onPlaced*.
+            crate::redstone::MATCHER | crate::redstone::MATCHER_ACTIVE => {
+                self.schedule_tick(q, id, base + 2)
+            }
             REPEATER_IDLE | REPEATER_ACTIVE | 512 => {
                 // BlockLogicRepeater/BlockLogicTimer.onNeighborChanged: drop
                 // the device when the block below no longer supports it.
@@ -881,6 +886,8 @@ impl Sim {
             };
             let moved = self.player.position - old;
             if let Some((p, id)) = self.player.advance_steps(&self.world, overrides, moved) {
+                // RED-12: onEntityWalking lights redstone ore.
+                self.light_redstone(p, self.ticks);
                 // `onEntityWalking`: farmland may revert to dirt (or mud when wet).
                 if id == 700
                     && self.drop_rng.next_int_bounded(4) == 0
@@ -1016,7 +1023,21 @@ impl Sim {
             self.receive_item(stack, false);
             events.push(SimEvent::Pickup(stack));
         }
+        let seen = events.len();
         self.mob_feedback(&mut events);
+        // Walking mobs light redstone ore through onEntityWalking too.
+        let steps: Vec<_> = events[seen..]
+            .iter()
+            .filter_map(|e| match *e {
+                SimEvent::Footstep {
+                    pos, id: 390..=394, ..
+                } => Some(pos),
+                _ => None,
+            })
+            .collect();
+        for p in steps {
+            self.light_redstone(p, self.ticks.saturating_sub(1));
+        }
         let water_entries: Vec<_> = self.entities.water_entries().collect();
         for entry in water_entries {
             self.particle(entry.kind, entry.position);
