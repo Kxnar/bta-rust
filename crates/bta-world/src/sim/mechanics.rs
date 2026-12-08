@@ -4,11 +4,7 @@ use crate::redstone::{powered, propagate, repeater_input, signal, support};
 impl Sim {
     pub(super) fn update_circuits(&mut self, changed: &mut BTreeSet<BlockPos>) -> Vec<BlockPos> {
         let mut activators = Vec::new();
-        let due: Vec<_> = self
-            .circuit_ticks
-            .extract_if(.., |_, deadline| *deadline <= self.ticks)
-            .map(|(k, _)| k)
-            .collect();
+        let due = take_due_ticks(&mut self.circuit_ticks, self.ticks);
         for (p, id) in due {
             if self.world.block(p) != id {
                 continue;

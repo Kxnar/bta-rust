@@ -152,11 +152,7 @@ impl Player {
     }
     pub fn underwater(&self, w: &World) -> bool {
         let eye = self.eye();
-        let p = BlockPos {
-            x: eye.x.floor() as i32,
-            y: eye.y.floor() as i32,
-            z: eye.z.floor() as i32,
-        };
+        let p = BlockPos::from_coords(eye.to_array());
         let level = w.meta(p) & 15;
         let depth = if level >= 8 { 0 } else { level };
         matches!(
@@ -296,12 +292,8 @@ impl Player {
             0.
         };
         self.bob_velocity += (speed - self.bob_velocity) * 0.4;
-        let feet = self.position.floor().as_ivec3();
-        let fluid = w.block(BlockPos {
-            x: feet.x,
-            y: feet.y,
-            z: feet.z,
-        });
+        let feet = BlockPos::from_coords(self.position.to_array());
+        let fluid = w.block(feet);
         if self.creative || physics::is_on_ladder(w, self.position) || w.blocks.is_liquid(fluid) {
             self.fall_distance = 0.;
         } else {
@@ -332,12 +324,8 @@ impl Player {
             }
             self.fire_ticks -= 1;
         }
-        let eye = self.eye().floor().as_ivec3();
-        if w.blocks.is_opaque(w.block(BlockPos {
-            x: eye.x,
-            y: eye.y,
-            z: eye.z,
-        })) {
+        let eye = BlockPos::from_coords(self.eye().to_array());
+        if w.blocks.is_opaque(w.block(eye)) {
             self.hurt(1);
         }
         let b = self.bounds();
@@ -405,11 +393,7 @@ impl Player {
         self.crouched = input.sneak && !self.flying
             || self.crouched && !physics::obstacles(w, standing).is_empty();
         let p = self.position;
-        let block_at = |dy: f64| BlockPos {
-            x: p.x.floor() as i32,
-            y: (p.y + dy).floor() as i32,
-            z: p.z.floor() as i32,
-        };
+        let block_at = |dy: f64| BlockPos::from_coords([p.x, p.y + dy, p.z]);
         let fluid = w.block(block_at(0.1));
         let wet = w.blocks.is_liquid(fluid);
         if !self.flying {

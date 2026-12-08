@@ -214,7 +214,12 @@ impl GuiSprites {
 
     /// Read the jar's nine-slice or tiling metadata for an on-demand widget.
     pub fn load_sprite_scaling(&self, rel: &str) -> Result<Option<SpriteScaling>> {
-        let path = self.sprite_path(rel)?.with_added_extension("mcmeta");
+        let mut path = self.sprite_path(rel)?;
+        if let Some(name) = path.file_name() {
+            let mut metadata_name = name.to_owned();
+            metadata_name.push(".mcmeta");
+            path.set_file_name(metadata_name);
+        }
         match std::fs::read(path) {
             Ok(bytes) => parse_scaling(&bytes),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),

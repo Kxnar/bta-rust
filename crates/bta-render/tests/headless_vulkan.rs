@@ -827,9 +827,9 @@ fn headless_vulkan() -> Result<()> {
         differences < 100,
         "stale mesh differs at {differences} pixels"
     );
-    let saves = Path::new(
-        "/home/kenar/.local/share/PrismLauncher/instances/bta.v8.0.1.mmc/minecraft/saves",
-    );
+    let saves =
+        PathBuf::from(std::env::var_os("HOME").context("HOME is required to locate Prism saves")?)
+            .join(".local/share/PrismLauncher/instances/bta.v8.0.1.mmc/minecraft/saves");
     let src = ["New World", "flat test"]
         .map(|s| saves.join(s))
         .into_iter()

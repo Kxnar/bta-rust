@@ -8,7 +8,7 @@
 //!
 //! This module only ever lists directories and reads instance `patches/*.json`
 //! (library coordinates). It never opens launcher account/credential files; every
-//! file read goes through [`read_non_sensitive`], which refuses them.
+//! file read goes through `read_non_sensitive`, which refuses them.
 
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -33,7 +33,7 @@ pub enum JarSourceKind {
 #[derive(Debug, Clone)]
 pub struct JarSource {
     pub kind: JarSourceKind,
-    /// The JAR, or for [`JarSourceKind::MmcZip`] the `.mmc.zip` until [`JarSource::materialize`].
+    /// The JAR, or for [`JarSourceKind::MmcZip`] the `.mmc.zip` until materialized.
     pub path: PathBuf,
     /// Instance directory, if the source came from a Prism/MMC instance.
     pub(crate) instance_dir: Option<PathBuf>,

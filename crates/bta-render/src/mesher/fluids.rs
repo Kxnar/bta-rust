@@ -1,0 +1,171 @@
+//! Sloped water and lava surface height and flow-angle meshing.
+
+use super::*;
+
+impl BlockMesh<'_> {
+    /// `BlockModelFluid`: per-corner heights from `getFluidHeight`, flowing
+    /// texture rotated along the flow vector, sides down to each edge's corners.
+    pub(super) fn fluid(&mut self) {
+        let same = |id: u16| fluid_kind(id) == fluid_kind(self.id);
+        let percent = |meta: u8| f32::from(if meta >= 8 { 0 } else { meta } + 1) / 8.;
+        let above_same = same(self.neighbor(1).id);
+        // RenderBlocks.getFluidHeight for the corner at (+cx, +cz) of this block.
+        let corner = |cx: isize, cz: isize| -> f32 {
+            let (mut sum, mut count) = (0f32, 0f32);
+            for (dx, dz) in [(cx - 1, cz - 1), (cx, cz - 1), (cx - 1, cz), (cx, cz)] {
+                if same(self.cell_at(dx, 1, dz).id) {
+                    return 1.;
+                }
+                let c = self.cell_at(dx, 0, dz);
+                if same(c.id) {
+                    let m = c.meta;
+                    if m >= 8 || m == 0 {
+                        sum += percent(m) * 10.;
+                        count += 10.;
+                    }
+                    sum += percent(m);
+                    count += 1.;
+                } else if !self.table.is_solid(c.id) {
+                    sum += 1.;
+                    count += 1.;
+                }
+            }
+            if count == 0. {
+                1.
+            } else {
+                (1. - sum / count).max(0.015)
+            }
+        };
+        // Corner heights in CORNERS order over (x, z): (0,0), (1,0), (1,1), (0,1).
+        let h = if above_same {
+            [1.; 4]
+        } else {
+            [corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)]
+        };
+        // BlockFluid.getFlowVector: toward lower levels and open drops.
+        let level = |c: Cell| if c.meta >= 8 { 0 } else { i32::from(c.meta) };
+        let me = level(self.scratch.cells[self.index]);
+        let mut flow = Vec3::ZERO;
+        for (dir, (dx, dz)) in [
+            (2usize, (0isize, -1isize)),
+            (3, (0, 1)),
+            (4, (-1, 0)),
+            (5, (1, 0)),
+        ] {
+            let n = self.neighbor(dir);
+            let d = if same(n.id) {
+                Some(level(n) - me)
+            } else if !self.table.is_solid(n.id) {
+                let below = self.cell_at(dx, -1, dz);
+                same(below.id).then(|| level(below) - (me - 8))
+            } else {
+                None
+            };
+            if let Some(d) = d {
+                flow += Vec3::new(dx as f32, 0., dz as f32) * d as f32;
+            }
+        }
+        // BlockModelFluid.getFluidVertexLight takes each channel's maximum
+        // from the four cells above this corner, including across section seams.
+        let lights = CORNERS.map(|[x, z]| {
+            let (dx, dz) = (2 * x as isize - 1, 2 * z as isize - 1);
+            [(0, 0), (dx, 0), (0, dz), (dx, dz)]
+                .into_iter()
+                .map(|(x, z)| self.cell_at(x, 1, z).light)
+                .fold(0u8, max_light)
+        });
+        let v = self.visual;
+        let flowing = self.assets.atlas.layer(if fluid_kind(self.id) == 2 {
+            "minecraft:block/fluid/lava/flowing"
+        } else {
+            "minecraft:block/fluid/water/flowing"
+        });
+        let flat = flow == Vec3::ZERO
+            && (h[0] * 16.).fract() == 0.
+            && h.iter().all(|&y| y == h[0])
+            && lights == [self.neighbor(1).light; 4];
+        if flat || above_same {
+            // Level surfaces keep the packed fast path.
+            let top = (h[0] * 16.).round().clamp(1., 16.);
+            self.cuboid([0.; 3], [16., top, 16.], None);
+            return;
+        }
+        if !self.hidden(1) {
+            let (layer, uv) = if flow == Vec3::ZERO || flowing == 0 {
+                (
+                    v.side_layers[1],
+                    CORNERS.map(|[x, z]| [z as f32, 1. - x as f32]),
+                )
+            } else {
+                let angle = std::f32::consts::PI - flow.z.atan2(flow.x);
+                let (s, c) = angle.sin_cos();
+                (
+                    flowing,
+                    CORNERS.map(|[x, z]| {
+                        let (u, w) = ((x as f32 - 0.5) * 0.5, (z as f32 - 0.5) * 0.5);
+                        // The 32px flowing water sprite repeats its 16px simulation twice.
+                        let repeat = if fluid_kind(self.id) == 1 { 2. } else { 1. };
+                        [
+                            (0.5 + u * c - w * s) * repeat,
+                            (0.5 + u * s + w * c) * repeat,
+                        ]
+                    }),
+                )
+            };
+            let points = std::array::from_fn(|i| {
+                let [x, z] = CORNERS[i];
+                Vec3::new(x as f32 * 16., h[i] * 16., z as f32 * 16.)
+            });
+            self.custom(points, uv, layer, lights, [255; 4], self.tint);
+        }
+        if !self.hidden(0) {
+            let points = CORNERS.map(|[x, z]| Vec3::new(x as f32 * 16., 0., (1 - z) as f32 * 16.));
+            let uv = CORNERS.map(|[x, z]| [x as f32, z as f32]);
+            self.custom(
+                points,
+                uv,
+                v.side_layers[0],
+                [self.neighbor(0).light; 4],
+                [128; 4],
+                self.tint,
+            );
+        }
+        // Sides: (dir, corner a, corner b, x/z of the edge).
+        for (dir, a, b, shade) in [
+            (2usize, 1usize, 0usize, 200u8),
+            (3, 3, 2, 200),
+            (4, 0, 3, 148),
+            (5, 2, 1, 148),
+        ] {
+            if self.hidden(dir) {
+                continue;
+            }
+            let [ax, az] = CORNERS[a];
+            let [bx, bz] = CORNERS[b];
+            let pa = Vec3::new(ax as f32 * 16., 0., az as f32 * 16.);
+            let pb = Vec3::new(bx as f32 * 16., 0., bz as f32 * 16.);
+            let (ha, hb) = (h[a] * 16., h[b] * 16.);
+            let layer = if flowing != 0 {
+                flowing
+            } else {
+                v.side_layers[dir]
+            };
+            self.custom(
+                [pa, pb, pb + Vec3::Y * hb, pa + Vec3::Y * ha],
+                [[0., 1.], [1., 1.], [1., 1. - hb / 16.], [0., 1. - ha / 16.]],
+                layer,
+                [self.neighbor(dir).light; 4],
+                [shade; 4],
+                self.tint,
+            );
+        }
+    }
+}
+/// 1 for water, 2 for lava, 0 otherwise.
+fn fluid_kind(id: u16) -> u8 {
+    match id {
+        270..=271 => 1,
+        272..=273 => 2,
+        _ => 0,
+    }
+}

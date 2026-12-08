@@ -106,11 +106,7 @@ impl Sim {
         } else {
             DVec3::Z
         };
-        let floor = |v: DVec3| BlockPos {
-            x: v.x.floor() as i32,
-            y: v.y.floor() as i32,
-            z: v.z.floor() as i32,
-        };
+        let floor = |v: DVec3| BlockPos::from_coords(v.to_array());
         for i in 0..wb {
             for j in 0..hb {
                 let cell = p

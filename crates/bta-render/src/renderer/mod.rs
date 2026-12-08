@@ -21,6 +21,9 @@ use glam::{DVec3, Mat4, Vec3};
 use std::{path::Path, sync::Arc, time::Instant};
 use wgpu::*;
 use winit::window::Window;
+mod passes;
+mod uniforms;
+use uniforms::{CameraMatrices, Environment, Globals};
 
 #[derive(Clone, Debug)]
 pub struct RendererConfig {
@@ -193,26 +196,6 @@ pub struct FrameStats {
     pub drawn_quads: u32,
     pub active_mesh_jobs: usize,
     pub using_gpu_culling: bool,
-}
-#[repr(C)]
-#[derive(Clone, Copy, Pod, Zeroable)]
-struct Globals {
-    vp: Mat4,
-    inv_vp: Mat4,
-    camera_distance: [f32; 4],
-    fog: [f32; 4],
-    sky_angle: [f32; 4],
-    screen: [f32; 4],
-    flags: [u32; 4],
-    sunrise: [f32; 4],
-    clouds: [f32; 4],
-    projection: Mat4,
-    /// x: sun/moon alpha (rain), y: fog mode (0 linear, 1 water, 2 lava, 3 Nether linear),
-    /// z: precipitation strength (cloud greying), w: unscaled view distance (cloud fade).
-    effects: [f32; 4],
-    /// x: display gamma exponent (1.5 - GAMMA), y: colorblind mode (0..4),
-    /// z: ortho camera flag (1.0 in Photo Mode), w: rainbow alpha (0..1).
-    post: [f32; 4],
 }
 #[derive(Clone, Copy)]
 struct Visible {
@@ -451,11 +434,10 @@ impl BtaRenderer {
         self.gpu.save_offscreen_png(path)
     }
     pub fn render_frame(&mut self, frame: &Frame<'_>, ui: &UiDrawList) -> Result<FrameStats> {
-        let f = &frame.camera;
-        let details = &frame.world;
-        let extra = &frame.effects;
+        let world = &frame.world;
+        let effects = &frame.effects;
         let start = Instant::now();
-        self.season = details.season;
+        self.season = world.season;
         let (view, surface) = self.gpu.acquire()?;
         let (width, height) = self.gpu.dimensions();
         let ctx = FrameCtx {
@@ -464,63 +446,15 @@ impl BtaRenderer {
             view_distance: self.config.view_distance,
             assets: &self.assets,
         };
-        let eye = f.camera_pos.as_vec3();
-        let forward = f
-            .forward
-            .try_normalize()
-            .ok_or_else(|| anyhow::anyhow!("invalid camera direction"))?;
-        let fov = self
-            .config
-            .vertical_fov_radians
-            .unwrap_or(f.vertical_fov_radians);
-        ensure!(
-            eye.is_finite()
-                && f.near > 0.
-                && f.near.is_finite()
-                && (0.001..std::f32::consts::PI).contains(&fov),
-            "invalid camera projection"
-        );
-        let up = if forward.y.abs() > 0.9999 {
-            Vec3::Z
-        } else {
-            Vec3::Y
-        };
-        let aspect = width as f32 / height as f32;
-        let ortho = extra.photo_ortho;
-        let projection = match ortho {
-            Some(o) => {
-                let hh = o.half_height.max(1.0);
-                let hw = hh * aspect;
-                let depth = (self.config.view_distance * 2.0).max(512.0);
-                // Reversed-Z orthographic projection for BTA ScreenPhotoMode (near=-2F, far=+2F).
-                Mat4::orthographic_rh(-hw, hw, -hh, hh, depth, -depth)
-            }
-            None => Mat4::perspective_infinite_reverse_rh(fov, aspect, f.near),
-        };
-        // Java WorldRenderer.renderHand(float): hand always renders with fixed 70° FOV
-        // (60° underwater, scaled only by zoom), independent of the world FOV setting.
-        let hand_fov_deg = ((70.0_f32 - if f.underwater { 10.0 } else { 0.0 })
-            * extra.hand_fov_scale.clamp(0.1, 2.0))
-        .clamp(10.0, 110.0);
-        let hand_projection =
-            Mat4::perspective_infinite_reverse_rh(hand_fov_deg.to_radians(), aspect, 0.05);
-        let mut view_m = Mat4::look_to_rh(eye, forward, up);
-        let hurt = extra.screen.hurt.clamp(0., 1.);
-        if hurt > 0. {
-            // EntityRenderer.hurtCameraEffect: roll toward the attacker.
-            let tilt = (hurt.powi(4) * std::f32::consts::PI).sin() * 14.;
-            let yaw = extra.screen.hurt_yaw.to_radians();
-            view_m = Mat4::from_rotation_y(-yaw)
-                * Mat4::from_rotation_z(-tilt.to_radians())
-                * Mat4::from_rotation_y(yaw)
-                * view_m;
-        }
-        let vp = projection * view_m;
+        let matrices = CameraMatrices::new(&ctx, &self.config)?;
+        let eye = matrices.eye;
+        let vp = matrices.vp;
+        let ortho = effects.photo_ortho;
         self.dynamic
-            .set_nether(extra.dimension == Dimension::Nether);
-        let tick = extra
+            .set_nether(effects.dimension == Dimension::Nether);
+        let tick = effects
             .animation_tick
-            .unwrap_or(details.season.time.max(0) as u64);
+            .unwrap_or(world.season.time.max(0) as u64);
         self.dynamic.advance_to(tick);
         for (layer, rgba) in self.dynamic.take_dirty() {
             self.atlas.upload_layer(&self.gpu.queue, layer, &rgba);
@@ -535,7 +469,7 @@ impl BtaRenderer {
         let sample_light = |p: Vec3| {
             let [x, y, z] = p.floor().as_ivec3().to_array();
             let pos = bta_world::BlockPos { x, y, z };
-            details.source.map_or_else(
+            world.source.map_or_else(
                 || self.scene.packed_light(pos),
                 |world| world.packed_light(pos),
             )
@@ -560,106 +494,36 @@ impl BtaRenderer {
             .as_mut()
             .is_some_and(|c| c.prepare(d, &self.globals, &self.records.buf, n, changed));
         let culler = self.culler.as_ref().filter(|_| g.supports_mdi && !covered);
-        let lightmap_k = extra
+        let lightmap_k = effects
             .brightness_setting
-            .map_or(extra.lightmap_gamma, |b| b.clamp(0.0, 1.0) - 0.5);
-        let min_light = if extra.dimension == Dimension::Nether {
+            .map_or(effects.lightmap_gamma, |b| b.clamp(0.0, 1.0) - 0.5);
+        let min_light = if effects.dimension == Dimension::Nether {
             0.15
         } else {
             0.05
         };
         self.atlas.update(
             q,
-            details,
+            world,
             lightmap_k,
             self.config.colorized_lightmap,
-            extra.sky_darkness,
+            effects.sky_darkness,
             min_light,
         );
-        let sky_darkness = extra
-            .sky_darkness
-            .unwrap_or_else(|| details.season.sky_darkness(details.partial_tick));
-
-        let dist = self.config.view_distance;
-        let camera_light = |p: Vec3| {
-            let [x, y, z] = p.floor().as_ivec3().to_array();
-            let pos = bta_world::BlockPos { x, y, z };
-            match details.source {
-                Some(w) if w.height(x, z).is_some() => w.packed_light(pos),
-                Some(_) => 0xf0,
-                None => self.scene.camera_light(pos),
-            }
-        };
-        let world_at = |x: i32, z: i32| details.source.and_then(|w| w.temperature_at(x, z));
-        let (ex, ez) = (eye.x.floor() as i32, eye.z.floor() as i32);
-        let temperature = world_at(ex, ez);
-        let nether_fog_rgb = self.assets.colormaps.get("fog", "nether").map(|cm| {
-            let t = temperature.unwrap_or(1.0);
-            let c = cm.sample(t, 0.0);
-            [
-                ((c >> 16) & 255) as f32 / 255.,
-                ((c >> 8) & 255) as f32 / 255.,
-                (c & 255) as f32 / 255.,
-            ]
-        });
-        let base = details
-            .atmosphere
-            .unwrap_or_else(|| sky::atmosphere(frame, dist, temperature.map(|t| t as f32)));
-        let in_lava = extra.screen.in_lava;
-        let (atmosphere, plan) =
-            sky::finalize(base, &ctx, nether_fog_rgb, camera_light(eye), sky_darkness);
-        let fog_hidden = f.underwater || in_lava;
-        if !covered && !fog_hidden && plan.clouds && ortho.is_none() {
+        let env = Environment::sample(&ctx, &matrices, &self.scene, g, n);
+        let dist = ctx.view_distance;
+        if !covered && !env.fog_hidden && env.plan.clouds && ortho.is_none() {
             self.sky.prepare(
                 d,
                 q,
                 &self.assets.gui_sprites.clouds,
                 eye,
-                &atmosphere,
+                &env.atmosphere,
                 dist,
             );
         }
-        let fog = if in_lava {
-            [0.6, 0.1, 0.]
-        } else if f.underwater {
-            // FogManager with biome water: the water colour at half brightness.
-            let water = self
-                .assets
-                .colormaps
-                .water()
-                .map_or(0x3f76e4, |m| m.sample(temperature.unwrap_or(0.5), 0.5));
-            let light = sky::brightness_ramp({
-                let l = camera_light(eye);
-                (l >> 4).saturating_sub(sky_darkness).max(l & 15)
-            });
-            [16, 8, 0].map(|s| f32::from((water >> s) as u8) / 255. * 0.5 * light.max(0.2))
-        } else {
-            atmosphere.fog_color
-        };
-        let fog_mode = if in_lava {
-            2.
-        } else if f.underwater {
-            1.
-        } else if plan.fog_from_camera {
-            3.
-        } else {
-            0.
-        };
-        let sky = atmosphere.sky_color;
-        // FogManager.setupFog: maxDistance = RENDER_DISTANCE.highest (32) * 16 = 512.
-        // fogEnd clamps against 512 * weatherScale (not farPlane * weatherScale), while
-        // fogStart = fogEnd * 0.25 * weatherScale.
-        let weather_fog_scale = plan.fog_distance_scale.clamp(0.05, 1.);
-        let ortho_fog_mult = ortho.map_or(1.0, |o| o.fog_multiplier.max(0.001));
-        let fog_end =
-            (dist * ortho_fog_mult).min(512. * weather_fog_scale * ortho_fog_mult.max(1.0));
-        let fog_start_frac = 0.25 * weather_fog_scale;
-        let display_gamma_exp = 1.5 - extra.display_gamma.clamp(0.0, 1.0);
-        let display_flags = u32::from(g.format().is_srgb())
-            | (u32::from((display_gamma_exp - 1.0).abs() > 0.0005) << 1)
-            | ((extra.colorblind as u32 & 7) << 2);
-        let post = if display_flags != 0 && !covered {
-            Some(self.display_target.get_or_insert_with(|| {
+        let post = if env.needs_display_pass() && !covered {
+            self.display_target.get_or_insert_with(|| {
                 let view = gpu::texture(
                     d,
                     "unadjusted world color",
@@ -684,50 +548,12 @@ impl BtaRenderer {
                     ],
                 });
                 (view, bind)
-            }))
+            });
+            self.display_target.as_ref()
         } else {
             None
         };
-        let globals = Globals {
-            sunrise: atmosphere.sunrise_sunset_color.unwrap_or([0.; 4]),
-            clouds: [
-                atmosphere.cloud_offset[0],
-                atmosphere.cloud_offset[1],
-                atmosphere.cloud_height + 0.33,
-                atmosphere.star_brightness,
-            ],
-            projection: hand_projection,
-            vp,
-            inv_vp: vp.inverse(),
-            camera_distance: eye.extend(dist).to_array(),
-            fog: [fog[0], fog[1], fog[2], fog_end],
-            sky_angle: [sky[0], sky[1], sky[2], atmosphere.celestial_angle],
-            screen: [
-                width as f32,
-                height as f32,
-                (details.season.time.rem_euclid(240000) as f32 + details.partial_tick) * 0.025,
-                u8::from(fog_hidden || !plan.sky) as f32,
-            ],
-            flags: [
-                n,
-                u32::from(g.supports_mdi_count),
-                display_flags,
-                fog_start_frac.to_bits(),
-            ],
-            effects: [
-                plan.celestial_alpha,
-                fog_mode,
-                extra.weather.precipitation.clamp(0., 1.),
-                dist,
-            ],
-            post: [
-                display_gamma_exp,
-                (extra.colorblind as u32) as f32,
-                u8::from(ortho.is_some()) as f32,
-                extra.rainbow_alpha.clamp(0.0, 1.0),
-            ],
-        };
-        q.write_buffer(&self.globals, 0, bytemuck::bytes_of(&globals));
+        q.write_buffer(&self.globals, 0, bytemuck::bytes_of(&env.globals));
         self.sprites.clear();
         if !covered {
             Self::screen_overlays(&mut self.sprites, &ctx, &sample_light);
@@ -744,7 +570,7 @@ impl BtaRenderer {
         self.ui.write(d, q, &self.sprites);
         let scene_ref = &self.scene;
         let height_fn = |x: i32, z: i32| {
-            details
+            world
                 .source
                 .and_then(|w| w.height(x, z))
                 .or_else(|| scene_ref.height_at(x, z))
@@ -769,7 +595,7 @@ impl BtaRenderer {
             self.visible.clear();
             self.visible_extra.clear();
             if culler.is_some() {
-                for (i, (r, extra)) in self
+                for (i, (r, ranges)) in self
                     .scene
                     .records
                     .iter()
@@ -786,8 +612,8 @@ impl BtaRenderer {
                             count += len;
                         }
                     }
-                    let extra_quads = extra.water.len() as u32
-                        + (extra.custom.len() + extra.custom_water.len()) as u32 / 6;
+                    let extra_quads = ranges.water.len() as u32
+                        + (ranges.custom.len() + ranges.custom_water.len()) as u32 / 6;
                     count += extra_quads;
                     if count > 0 {
                         quads += count;
@@ -805,7 +631,7 @@ impl BtaRenderer {
                     b.distance.total_cmp(&a.distance).then(a.slot.cmp(&b.slot))
                 });
             } else {
-                for (i, (r, extra)) in self
+                for (i, (r, ranges)) in self
                     .scene
                     .records
                     .iter()
@@ -824,8 +650,8 @@ impl BtaRenderer {
                             count += len;
                         }
                     }
-                    let extra_quads = extra.water.len() as u32
-                        + (extra.custom.len() + extra.custom_water.len()) as u32 / 6;
+                    let extra_quads = ranges.water.len() as u32
+                        + (ranges.custom.len() + ranges.custom_water.len()) as u32 / 6;
                     count += extra_quads;
                     if count > 0 {
                         quads += count;
@@ -860,212 +686,32 @@ impl BtaRenderer {
             culler.encode(&mut enc, n);
         }
         {
-            fn scene_color(target: &TextureView) -> RenderPassColorAttachment<'_> {
-                RenderPassColorAttachment {
-                    view: target,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: Operations {
-                        load: LoadOp::Clear(Color::BLACK),
-                        store: StoreOp::Store,
-                    },
-                }
-            }
-            let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
-                label: Some("BTA scene and UI"),
-                color_attachments: &[Some(scene_color(post.as_ref().map_or(&view, |p| &p.0)))],
-                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
-                    view: &self.depth,
-                    depth_ops: Some(Operations {
-                        load: LoadOp::Clear(0.),
-                        store: StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
+            let mut pass = passes::scene_pass(
+                &mut enc,
+                post.map_or(&view, |p| &p.0),
+                &self.depth,
+                "BTA scene and UI",
+            );
             pass.set_bind_group(0, &self.bind, &[]);
             if !covered {
-                // Draw opaque terrain and opaque entities BEFORE sky so RADV Early-Z
-                // rejects all sky/celestial fragments occluded by solid geometry.
-                pass.set_pipeline(&self.pipes.solid);
-                if let Some(culler) = culler.filter(|_| n > 0) {
-                    if g.supports_mdi_count {
-                        pass.multi_draw_indirect_count(
-                            &culler.args.buf,
-                            0,
-                            &culler.count,
-                            0,
-                            n * 7,
-                        );
-                    } else {
-                        pass.multi_draw_indirect(&culler.args.buf, 0, n * 7);
-                    }
-                } else {
-                    for v in &self.visible {
-                        let r = &self.scene.records[v.slot as usize];
-                        for dir in 0..7 {
-                            if v.faces & (1 << dir) != 0 {
-                                let first = r.bucket_offsets[dir] * 6;
-                                pass.draw(
-                                    first..first + r.bucket_counts[dir] * 6,
-                                    v.slot..v.slot + 1,
-                                );
-                            }
-                        }
-                    }
-                }
-                pass.set_pipeline(&self.pipes.custom);
-                pass.set_vertex_buffer(0, self.scene.custom.buffer.slice(..));
-                for v in self.visible_extra.iter().rev() {
-                    let range = &self.scene.ranges[v.slot as usize].custom;
-                    if !range.is_empty() {
-                        pass.draw(range.clone(), v.slot..v.slot + 1);
-                    }
-                }
-                self.models
-                    .draw(&mut pass, &self.pipes.entity, Group::Opaque);
-                pass.set_pipeline(&self.pipes.sky);
-                pass.draw(0..3, 0..1);
-                if !fog_hidden && plan.sky {
-                    if atmosphere.sunrise_sunset_color.is_some() {
-                        pass.set_pipeline(&self.pipes.sunrise);
-                        pass.draw(0..48, 0..1);
-                    }
-                    pass.set_pipeline(&self.pipes.celestial);
-                    pass.draw(0..6, 0..2);
-                    if atmosphere.star_brightness > 0. {
-                        pass.set_pipeline(&self.pipes.stars);
-                        pass.set_vertex_buffer(0, self.sky.stars.buf.slice(..));
-                        pass.draw(0..self.sky.star_vertices, 0..1);
-                    }
-                }
-                if !fog_hidden && plan.clouds && ortho.is_none() && self.sky.cloud_faces > 0 {
-                    pass.set_vertex_buffer(0, self.sky.clouds.buf.slice(..));
-                    for pipeline in [&self.pipes.cloud_depth, &self.pipes.cloud] {
-                        pass.set_pipeline(pipeline);
-                        pass.draw(0..6, 0..self.sky.cloud_faces);
-                    }
-                }
-                pass.set_vertex_buffer(0, self.overlay.buf.slice(..));
-                if !ranges.lines.is_empty() {
-                    pass.set_pipeline(&self.pipes.lines);
-                    pass.draw(ranges.lines.clone(), 0..1);
-                }
-                if !ranges.opaque.is_empty() {
-                    pass.set_pipeline(&self.pipes.boxes);
-                    pass.draw(ranges.opaque.clone(), 0..1);
-                }
-                if !ranges.mul.is_empty() {
-                    pass.set_pipeline(&self.pipes.overlay_mul);
-                    pass.draw(ranges.mul.clone(), 0..1);
-                }
-                pass.set_vertex_buffer(0, self.scene.custom.buffer.slice(..));
-                for (packed, custom) in [
-                    (&self.pipes.water_depth, &self.pipes.custom_water_depth),
-                    (&self.pipes.water, &self.pipes.custom_water),
-                ] {
-                    let mut water_pipe = 0u8;
-                    for v in &self.visible_extra {
-                        let extra = &self.scene.ranges[v.slot as usize];
-                        if !extra.water.is_empty() {
-                            if water_pipe != 1 {
-                                pass.set_pipeline(packed);
-                                water_pipe = 1;
-                            }
-                            pass.draw(
-                                extra.water.start * 6..extra.water.end * 6,
-                                v.slot..v.slot + 1,
-                            );
-                        }
-                        if !extra.custom_water.is_empty() {
-                            if water_pipe != 2 {
-                                pass.set_pipeline(custom);
-                                water_pipe = 2;
-                            }
-                            pass.draw(extra.custom_water.clone(), v.slot..v.slot + 1);
-                        }
-                    }
-                }
-                self.models
-                    .draw(&mut pass, &self.pipes.entity_blend, Group::Translucent);
-                pass.set_vertex_buffer(0, self.overlay.buf.slice(..));
-                if !ranges.blend.is_empty() {
-                    pass.set_pipeline(&self.pipes.overlay_blend);
-                    pass.draw(ranges.blend.clone(), 0..1);
-                }
-                if !ranges.add.is_empty() {
-                    pass.set_pipeline(&self.pipes.overlay_add);
-                    pass.draw(ranges.add.clone(), 0..1);
-                }
-                self.models.draw(&mut pass, &self.pipes.entity, Group::Hand);
-                if !ranges.hand.is_empty() {
-                    pass.set_pipeline(&self.pipes.boxes);
-                    pass.set_vertex_buffer(0, self.overlay.buf.slice(..));
-                    pass.draw(ranges.hand.clone(), 0..1);
-                }
+                self.draw_opaque(&mut pass, culler, n);
+                self.draw_sky(&mut pass, &env, ortho.is_some());
+                self.draw_block_overlays(&mut pass, &ranges);
+                self.draw_water(&mut pass);
+                self.draw_translucent_and_hand(&mut pass, &ranges);
             }
             if let Some((_, bind)) = post {
                 drop(pass);
-                pass = enc.begin_render_pass(&RenderPassDescriptor {
-                    label: Some("BTA world gamma and HUD"),
-                    color_attachments: &[Some(scene_color(&view))],
-                    depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
-                        view: &self.depth,
-                        depth_ops: Some(Operations {
-                            load: LoadOp::Clear(0.),
-                            store: StoreOp::Discard,
-                        }),
-                        stencil_ops: None,
-                    }),
-                    ..Default::default()
-                });
+                pass = passes::scene_pass(&mut enc, &view, &self.depth, "BTA world gamma and HUD");
                 pass.set_pipeline(&self.pipes.display);
-                pass.set_bind_group(0, &*bind, &[]);
+                pass.set_bind_group(0, bind, &[]);
                 pass.draw(0..3, 0..1);
                 pass.set_bind_group(0, &self.bind, &[]);
             }
-            if !self.sprites.is_empty() {
-                pass.set_vertex_buffer(0, self.ui.buf.slice(..));
-                let mut first = 0;
-                for batch in self.sprites.chunk_by(|a, b| a.inverted() == b.inverted()) {
-                    pass.set_pipeline(if batch[0].inverted() {
-                        &self.pipes.invert
-                    } else {
-                        &self.pipes.ui
-                    });
-                    let end = first + batch.len() as u32;
-                    pass.draw(0..6, first..end);
-                    first = end;
-                }
-            }
+            self.draw_ui(&mut pass);
         }
         if self.models.has(Group::Preview) {
-            // GuiInventory's player model: its own depth range over the GUI.
-            let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
-                label: Some("BTA GUI player preview"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &view,
-                    resolve_target: None,
-                    depth_slice: None,
-                    ops: Operations {
-                        load: LoadOp::Load,
-                        store: StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
-                    view: &self.depth,
-                    depth_ops: Some(Operations {
-                        load: LoadOp::Clear(0.),
-                        store: StoreOp::Discard,
-                    }),
-                    stencil_ops: None,
-                }),
-                ..Default::default()
-            });
-            pass.set_bind_group(0, &self.bind, &[]);
-            self.models
-                .draw(&mut pass, &self.pipes.entity, Group::Preview);
+            self.draw_preview(&mut enc, &view);
         }
         q.submit([enc.finish()]);
         let submit = start.elapsed().as_secs_f64() * 1e3;
@@ -1083,94 +729,5 @@ impl BtaRenderer {
             active_mesh_jobs: self.scene.active(),
             using_gpu_culling: culler.is_some(),
         })
-    }
-    /// `ItemRenderer.renderOverlays` and `GuiIngame` vignette, under the HUD.
-    fn screen_overlays(
-        sprites: &mut Vec<crate::ui::Sprite>,
-        ctx: &FrameCtx<'_>,
-        light: &impl Fn(Vec3) -> u8,
-    ) {
-        let extra = &ctx.frame.effects;
-        let assets = ctx.assets;
-        let f = &ctx.frame.camera;
-        let [w, h] = ctx.dimensions.map(|v| v as f32);
-        use crate::{atlas_gpu::misc, ui::Sprite};
-        if extra.photo_ortho.is_some() {
-            // WorldRenderer skips HudIngame overlays (vignette/pumpkin/etc.) in Photo Mode.
-            return;
-        }
-        let fx = extra.screen;
-        let full = [0., 0., w, h];
-        if fx.pumpkin {
-            sprites.push(Sprite::new(
-                full,
-                [0., 0., 1., 1.],
-                [255; 4],
-                12,
-                misc::PUMPKIN,
-            ));
-        }
-        if fx.vignette > 0. {
-            let a = (fx.vignette.clamp(0., 1.) * 255.) as u8;
-            sprites.push(Sprite::new(
-                full,
-                [0., 0., 1., 1.],
-                [255, 255, 255, a],
-                13,
-                misc::VIGNETTE,
-            ));
-        }
-        if f.underwater {
-            // Scrolls with the view: yaw / 64 and pitch / 64 texture offsets, 4x tiling.
-            let yaw = f.forward.x.atan2(-f.forward.z).to_degrees();
-            let pitch = (-f.forward.y).asin().to_degrees();
-            let (u, v) = (-yaw / 64., pitch / 64.);
-            let l = light(f.camera_pos.as_vec3());
-            let b = sky::brightness_ramp((l >> 4).max(l & 15));
-            let c = (b * 255.) as u8;
-            sprites.push(Sprite::new(
-                full,
-                [u, v, u + 4., v + 4.],
-                [c, c, c, 128],
-                12,
-                misc::WATER,
-            ));
-        }
-        if fx.burning {
-            let layer = u32::from(assets.atlas.layer("minecraft:block/fire"));
-            if layer != 0 {
-                // Two tilted fire sheets rising from the bottom corners.
-                for (x0, flip) in [(-0.1 * w, false), (0.5 * w, true)] {
-                    let uv = if flip {
-                        [1., 0., 0., 1.]
-                    } else {
-                        [0., 0., 1., 1.]
-                    };
-                    sprites.push(Sprite::new(
-                        [x0, 0.45 * h, 0.6 * w, 0.6 * h],
-                        uv,
-                        [255, 255, 255, 230],
-                        3,
-                        layer,
-                    ));
-                }
-            }
-        }
-        if fx.portal > 0. {
-            let layer = u32::from(assets.atlas.layer("minecraft:block/portal_nether"));
-            if layer != 0 {
-                let mut p = fx.portal.clamp(0., 1.);
-                if p < 1. {
-                    p = p * p * p * 0.8 + 0.2;
-                }
-                sprites.push(Sprite::new(
-                    full,
-                    [0., 0., 1., 1.],
-                    [255, 255, 255, (p * 255.) as u8],
-                    3,
-                    layer,
-                ));
-            }
-        }
     }
 }

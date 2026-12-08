@@ -1,0 +1,346 @@
+//! Entity geometry baking, skin atlas mapping, and mesh range builders.
+
+use super::*;
+
+/// Box UVs are unfolded in source texels. The top and bottom lie above the four sides.
+fn face_uv(uv: &CubeUv, size: [f32; 3], dir: usize, mirror: bool) -> Option<[[f32; 2]; 4]> {
+    let [w, h, d] = size;
+    let face = if mirror && dir >= 4 { 9 - dir } else { dir };
+    let (u, v, du, dv) = match uv {
+        CubeUv::Box([u, v]) => {
+            let [x, y, s, t] = [
+                [d + w, 0., w, d],
+                [d, 0., w, d],
+                [d, d, w, h],
+                [2. * d + w, d, w, h],
+                [0., d, d, h],
+                [d + w, d, d, h],
+            ][face];
+            (u + x, v + y, s, t)
+        }
+        CubeUv::PerFace(faces) => {
+            let f = faces.get(["down", "up", "north", "south", "west", "east"][face])?;
+            (f.uv[0], f.uv[1], f.uv_size[0], f.uv_size[1])
+        }
+    };
+    Some(CORNERS.map(|[x, y]| {
+        let flip = matches!(dir, 3 | 4) ^ mirror;
+        [
+            u + du * (if flip { 1 - x } else { x }) as f32,
+            v + dv * (if dir == 1 { y } else { 1 - y }) as f32,
+        ]
+    }))
+}
+struct MeshDef {
+    key: String,
+    model: &'static str,
+    skin: &'static str,
+    bones: Option<&'static [&'static str]>,
+    /// Keep cubes with this edge length only (`Some(true)`) or drop them (`Some(false)`).
+    outer_cube: Option<bool>,
+    inflate: f32,
+}
+
+fn mesh_defs() -> Vec<MeshDef> {
+    let def = |key: &str, model: &'static str, skin: &'static str| MeshDef {
+        key: key.into(),
+        model,
+        skin,
+        bones: None,
+        outer_cube: None,
+        inflate: 0.,
+    };
+    let mut v = vec![
+        def("pig", "pig", "pig"),
+        def("sheep", "sheep.sheared", "sheep"),
+        def("sheep.wool", "sheep.wool", "sheep_wool"),
+        def("cow", "cow", "cow"),
+        def("chicken", "chicken", "chicken"),
+        def("zombie", "zombie", "zombie"),
+        def("skeleton", "skeleton", "skeleton"),
+        def("creeper", "creeper", "creeper"),
+        def("spider", "spider", "spider"),
+        MeshDef {
+            bones: Some(&["rightArm", "rightSleeve"]),
+            ..def("player.base.steve.arms", "player.base.steve.arms", "player")
+        },
+        MeshDef {
+            bones: Some(&[
+                "waist",
+                "body",
+                "torso",
+                "jacket",
+                "rightArm",
+                "rightSleeve",
+                "leftArm",
+                "leftSleeve",
+                "head",
+                "hat",
+                "rightLeg",
+                "leftLeg",
+                "rightPant",
+                "leftPant",
+            ]),
+            ..def("player", "player.base.steve", "player")
+        },
+        MeshDef {
+            outer_cube: Some(false),
+            ..def("slime.inner", "slime", "slime")
+        },
+        MeshDef {
+            outer_cube: Some(true),
+            ..def("slime.outer", "slime", "slime")
+        },
+        def("squid", "squid", "squid"),
+        def("ghast", "ghast", "ghast"),
+        def("ghast.fire", "ghast", "ghast_fire"),
+        def("wolf", "wolf", "wolf"),
+        def("wolf.tame", "wolf", "wolf_tame"),
+        def("wolf.angry", "wolf", "wolf_angry"),
+        def("zombie.pig", "zombie.pig", "pigzombie"),
+        def("zombie.armored", "zombie", "zombie_armored"),
+        def("pigman", "pigman", "pigman"),
+        def("scorpion", "scorpion", "scorpion"),
+        def("snowman", "humanoid", "snowman"),
+        def("deer", "deer", "deer"),
+        def("boat", "boat", "boat"),
+        def("minecart", "minecart", "minecart"),
+        def("sign.post", "sign.post", "sign"),
+        def("sign.wall", "sign.wall", "sign"),
+    ];
+    for m in ArmorMaterial::ALL {
+        let stem = m.texture_stem();
+        for (piece, model, layer, inflate) in [
+            ("helmet", "humanoid.armor.helmet", 1, 1.),
+            ("chestplate", "humanoid.armor.chestplate", 1, 1.),
+            ("leggings", "humanoid.armor.leggings", 2, 0.5),
+            ("boots", "humanoid.armor.boots", 1, 1.),
+        ] {
+            let skin = SKINS
+                .iter()
+                .find(|(k, _)| *k == format!("armor_{stem}_{layer}"))
+                .map_or("player", |(k, _)| k);
+            v.push(MeshDef {
+                inflate,
+                ..def(&armor_key(m, piece), model, skin)
+            });
+        }
+    }
+    v
+}
+struct BoxPrimitive<'a> {
+    lo: Vec3,
+    size: Vec3,
+    world: Mat4,
+    uv: &'a CubeUv,
+    tex_size: [f32; 3],
+    mirror: bool,
+    scale: [f32; 2],
+}
+fn push_box(data: &mut Vec<ModelVertex>, cuboid: BoxPrimitive<'_>, layer: u32, bone: u32) {
+    let BoxPrimitive {
+        lo,
+        size,
+        world,
+        uv,
+        tex_size,
+        mirror,
+        scale,
+    } = cuboid;
+    for (dir, [axis, u, v]) in AXES.into_iter().enumerate() {
+        let Some(uvs) = face_uv(uv, tex_size, dir, mirror) else {
+            continue;
+        };
+        let points = CORNERS.map(|[a, b]| {
+            let mut p = lo;
+            p[axis] += size[axis] * (dir % 2) as f32;
+            p[u] += size[u] * a as f32;
+            p[v] += size[v] * b as f32;
+            world.transform_point3(p)
+        });
+        let normal = world
+            .transform_vector3(Vec3::AXES[axis] * (if dir % 2 == 1 { 1. } else { -1. }))
+            .normalize_or_zero();
+        for i in crate::mesh::TRI {
+            data.push(ModelVertex {
+                pos: points[i].to_array(),
+                normal: normal.to_array(),
+                uv: [uvs[i][0] * scale[0], uvs[i][1] * scale[1]],
+                layer,
+                bone,
+            });
+        }
+    }
+}
+
+/// `EntityRendererArrow`: two crossed shaft quads plus the fletching square.
+fn arrow_mesh(data: &mut Vec<ModelVertex>, skins: &SkinSet) {
+    let Some(layer) = SkinSet::layer("arrows") else {
+        return;
+    };
+    let img = &skins.images[layer as usize];
+    let (su, sv) = (
+        img.width as f32 / skins.width as f32,
+        img.height as f32 / skins.height as f32,
+    );
+    let rows = (img.height / img.width.max(1)).max(1) as f32;
+    let uv = |u: f32, v: f32| [u * su, v / rows * sv];
+    let mut quad = |p: [Vec3; 4], t: [[f32; 2]; 4], n: Vec3| {
+        for i in crate::mesh::TRI {
+            data.push(ModelVertex {
+                pos: p[i].to_array(),
+                normal: n.to_array(),
+                uv: t[i],
+                layer,
+                bone: 0,
+            });
+        }
+    };
+    let (b0, b1) = (5. / 16., 10. / 16.);
+    for x in [-7f32, 7.] {
+        quad(
+            [
+                Vec3::new(x, -2., -2.),
+                Vec3::new(x, -2., 2.),
+                Vec3::new(x, 2., 2.),
+                Vec3::new(x, 2., -2.),
+            ],
+            [uv(0., b0), uv(5. / 16., b0), uv(5. / 16., b1), uv(0., b1)],
+            Vec3::X,
+        );
+    }
+    for j in 0..4 {
+        let r = Mat4::from_rotation_x(j as f32 * PI / 2. + PI / 4.);
+        let p = [
+            Vec3::new(-8., -2., 0.),
+            Vec3::new(8., -2., 0.),
+            Vec3::new(8., 2., 0.),
+            Vec3::new(-8., 2., 0.),
+        ]
+        .map(|p| r.transform_point3(p));
+        quad(
+            p,
+            [uv(0., 0.), uv(1., 0.), uv(1., 5. / 16.), uv(0., 5. / 16.)],
+            r.transform_vector3(Vec3::Z),
+        );
+    }
+}
+
+impl Models {
+    pub(crate) fn new(
+        d: &wgpu::Device,
+        q: &wgpu::Queue,
+        geo: &EntityGeoLibrary,
+        skins: &SkinSet,
+    ) -> Self {
+        let (w, h) = (skins.width as f32, skins.height as f32);
+        let mut data = Vec::new();
+        let mut meshes = BTreeMap::new();
+        for def in mesh_defs() {
+            let (Some(model), Some(layer)) = (geo.model(def.model), SkinSet::layer(def.skin))
+            else {
+                continue;
+            };
+            let texture = &skins.images[layer as usize];
+            if texture.width == 0 {
+                continue;
+            }
+            let sx = texture.width as f32 / (model.texture_width.max(1) as f32 * w);
+            let sy = texture.height as f32 / (model.texture_height.max(1) as f32 * h);
+            let start = data.len() as u32;
+            for (id, bone) in model.bones.iter().enumerate() {
+                if def.bones.is_some_and(|b| !b.contains(&bone.name.as_str())) {
+                    continue;
+                }
+                for cube in &bone.cubes {
+                    if let Some(outer) = def.outer_cube
+                        && (cube.size[0] >= 8.) != outer
+                    {
+                        continue;
+                    }
+                    let inflate = cube.inflate + bone.inflate + def.inflate;
+                    let lo = Vec3::from(cube.origin) - inflate;
+                    let size = Vec3::from(cube.size) + 2. * inflate;
+                    let rot = cube.rotation.map_or(Mat4::IDENTITY, |r| {
+                        pivot_rotation(cube.pivot.unwrap_or(bone.pivot).into(), bedrock_angles(r))
+                    });
+                    push_box(
+                        &mut data,
+                        BoxPrimitive {
+                            lo,
+                            size,
+                            world: rot,
+                            uv: &cube.uv,
+                            tex_size: cube.size,
+                            mirror: cube.mirror.unwrap_or(bone.mirror),
+                            scale: [sx, sy],
+                        },
+                        layer,
+                        id as u32,
+                    );
+                }
+            }
+            meshes.insert(def.key, (start..data.len() as u32, def.model));
+        }
+        let arrow_start = data.len() as u32;
+        arrow_mesh(&mut data, skins);
+        let arrow = arrow_start..data.len() as u32;
+        let butterfly_wings = std::array::from_fn(|skin| {
+            let key = [
+                "butterfly_blue_0",
+                "butterfly_blue_1",
+                "butterfly_orange_0",
+                "butterfly_orange_1",
+                "butterfly_pink_0",
+                "butterfly_pink_1",
+                "butterfly_silver_0",
+                "butterfly_silver_1",
+            ][skin];
+            let layer = SkinSet::layer(key).unwrap();
+            let image = &skins.images[layer as usize];
+            std::array::from_fn(|wing| {
+                let start = data.len() as u32;
+                let x0 = (wing as f32 - 1.) * 0.5;
+                for i in crate::mesh::TRI {
+                    let [u, v] = crate::mesh::CORNERS[i];
+                    let x = x0 + u as f32 * 0.5;
+                    data.push(ModelVertex {
+                        pos: [x, 0., v as f32 - 0.5],
+                        normal: Vec3::Y.to_array(),
+                        uv: [
+                            (x + 0.5) * image.width as f32 / w,
+                            (1. - v as f32) * image.height as f32 / h,
+                        ],
+                        layer,
+                        bone: 0,
+                    });
+                }
+                start..data.len() as u32
+            })
+        });
+        let mut vertices =
+            crate::arena::Stream::new(d, "entity model vertices", wgpu::BufferUsages::VERTEX);
+        vertices.write(d, q, &data);
+        Self {
+            meshes,
+            vertices,
+            poses: crate::arena::Stream::new(d, "entity bone poses", wgpu::BufferUsages::STORAGE),
+            transforms: Vec::new(),
+            draws: Vec::new(),
+            arrow,
+            butterfly_wings,
+        }
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_mesh_def_has_a_skin() {
+        for def in mesh_defs() {
+            assert!(SkinSet::layer(def.skin).is_some(), "{} skin", def.key);
+        }
+        assert_eq!(SkinSet::layer("player"), Some(0));
+    }
+}

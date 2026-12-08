@@ -23,7 +23,7 @@ has to pass, and where to start when adding common kinds of content.
 You need:
 
 - Linux. Other platforms may build but are not tested.
-- Rust 1.88 or newer (the workspace `rust-version`).
+- Rust 1.90 or newer (the workspace `rust-version`).
 - A Vulkan driver (Mesa RADV, ANV or NVIDIA). `--software` falls back to a CPU
   adapter for headless runs.
 - `pkg-config` and the ALSA headers (`libasound2-dev` on Debian/Ubuntu,
@@ -115,13 +115,13 @@ registry that `bta-prepare` exports from the JAR (`java/BtaExporter.java`,
 - `ids.rs` holds the numeric IDs used by code.
 - `block_props.rs` builds the `BlockTable` from the registry and adds the
   properties the simulation needs.
-- Placement and right-click handling are in `sim.rs` (`use_block`,
+- Placement and right-click handling are in `sim/interaction.rs` (`use_block`,
   `use_held_item`); random ticks, farming and other mechanics are under `sim/`.
-- Meshing for non-cube shapes is in `bta-render/src/mesher.rs`.
+- Meshing for non-cube shapes is in `bta-render/src/mesher/`.
 
 ### Items
 
-Items are also registry-driven. Use behavior goes in `bta-world/src/sim.rs`
+Items are also registry-driven. Use behavior goes in `bta-world/src/sim/interaction.rs`
 (`use_held_item`) or a focused module next to it (`bucket.rs`, `inventory.rs`).
 Inventory icons are drawn by `bta-game/src/gui/widgets.rs` (`draw_item_icon`).
 
@@ -137,8 +137,8 @@ Inventory icons are drawn by `bta-game/src/gui/widgets.rs` (`draw_item_icon`).
 
 ### Mobs
 
-Species and AI are in `bta-world/src/entities/` (`extended.rs` holds
-`MobSpecies`, `combat.rs` targeting and combat). Spawning rules are in
+Species and AI are in `bta-world/src/entities/` (`extended/` holds
+`MobSpecies` and behavior modules, `combat.rs` targeting and combat). Spawning rules are in
 `bta-world/src/sim/spawning.rs`. `bta-game/src/present/entities.rs`
 (`appearance`) maps an entity to the `.geo.json` model and texture that the
 renderer draws.
@@ -170,7 +170,7 @@ carries over unchanged.
 
 Pipelines are declared in `bta-render/src/pipelines.rs` from a small
 `PipelineSpec` (blend, cull, depth test, depth write, color writes). Passes are
-recorded in `BtaRenderer::render_frame` (`renderer.rs`), and shaders are in
+recorded in `BtaRenderer::render_frame` (`renderer/mod.rs`), and shaders are in
 `bta-render/src/shaders/`. Keep the existing order in mind: opaque geometry is
 drawn before the sky so the sky can use early depth rejection, translucent
 geometry follows, then the hand, the display correction pass and the UI.

@@ -28,11 +28,7 @@ pub fn affected_blocks(
                 let mut pos = center;
                 let mut energy = size * (0.7 + rng.next_float() * 0.6);
                 while energy > 0. {
-                    let p = BlockPos {
-                        x: pos.x.floor() as i32,
-                        y: pos.y.floor() as i32,
-                        z: pos.z.floor() as i32,
-                    };
+                    let p = BlockPos::from_coords(pos.to_array());
                     let id = world.block(p);
                     if id != 0 {
                         let raw = registry

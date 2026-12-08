@@ -1,0 +1,611 @@
+//! Pose the prepared Bedrock geometry in its authored pixel coordinates.
+//!
+//! Every BTA 8.0.1 `.geo.json` model shares one vertex buffer and one skin
+//! texture array. A frame writes one [`BonePose`] per bone per instance, so an
+//! entity costs a single draw call regardless of its bone count.
+mod models;
+mod pose;
+use crate::{
+    effects::{ArmorMaterial, EntityAppearance, FrameEffects, PlayerModel, TileEntityKind},
+    mesh::{AXES, CORNERS},
+};
+use bta_assets::{CubeUv, EntityGeoLibrary, PreparedAssets, RgbaImage};
+use bta_world::entities::EntityRenderState;
+use glam::{Mat4, Vec3};
+use std::{collections::BTreeMap, f32::consts::PI, ops::Range};
+
+pub(crate) fn pivot_rotation(p: Vec3, angles: Vec3) -> Mat4 {
+    Mat4::from_translation(p)
+        * Mat4::from_euler(glam::EulerRot::ZYX, angles.z, angles.y, angles.x)
+        * Mat4::from_translation(-p)
+}
+// Bedrock authors rotations in a left-handed coordinate system.
+fn bedrock_angles(r: [f32; 3]) -> Vec3 {
+    Vec3::new(-r[0].to_radians(), -r[1].to_radians(), r[2].to_radians())
+}
+
+/// Skin key and texture path below `textures/`. The order is the skin layer index.
+pub(crate) const SKINS: &[(&str, &str)] = &[
+    ("player", "entity/char/0.png"),
+    ("pig", "entity/pig/0.png"),
+    ("sheep", "entity/sheep/0.png"),
+    ("sheep_wool", "entity/sheep/wool_overlay.png"),
+    ("cow", "entity/cow/0.png"),
+    ("chicken", "entity/chicken/0.png"),
+    ("zombie", "entity/zombie/0.png"),
+    ("skeleton", "entity/skeleton/0.png"),
+    ("creeper", "entity/creeper/0.png"),
+    ("spider", "entity/spider/0.png"),
+    ("slime", "entity/slime/0.png"),
+    ("squid", "entity/squid/0.png"),
+    ("ghast", "entity/ghast/0.png"),
+    ("ghast_fire", "entity/ghast_fire/0.png"),
+    ("wolf", "entity/wolf/0.png"),
+    ("wolf_tame", "entity/wolf_tame/0.png"),
+    ("wolf_angry", "entity/wolf_angry/0.png"),
+    ("pigzombie", "entity/pigzombie/0.png"),
+    ("zombie_armored", "entity/zombie_armored/0.png"),
+    ("pigman", "entity/pigman/0.png"),
+    ("scorpion", "entity/scorpion/0.png"),
+    ("snowman", "entity/snowman/0.png"),
+    ("deer", "entity/deer/0.png"),
+    ("boat", "entity/boat.png"),
+    ("minecart", "entity/cart.png"),
+    ("sign", "entity/sign.png"),
+    ("arrows", "entity/arrows.png"),
+    ("armor_cloth_1", "armor/cloth_1.png"),
+    ("armor_cloth_2", "armor/cloth_2.png"),
+    ("armor_chain_1", "armor/chain_1.png"),
+    ("armor_chain_2", "armor/chain_2.png"),
+    ("armor_iron_1", "armor/iron_1.png"),
+    ("armor_iron_2", "armor/iron_2.png"),
+    ("armor_gold_1", "armor/gold_1.png"),
+    ("armor_gold_2", "armor/gold_2.png"),
+    ("armor_diamond_1", "armor/diamond_1.png"),
+    ("armor_diamond_2", "armor/diamond_2.png"),
+    ("armor_steel_1", "armor/steel_1.png"),
+    ("armor_steel_2", "armor/steel_2.png"),
+    ("butterfly_blue_0", "entity/butterfly/blue/0_0.png"),
+    ("butterfly_blue_1", "entity/butterfly/blue/0_1.png"),
+    ("butterfly_orange_0", "entity/butterfly/orange/0_0.png"),
+    ("butterfly_orange_1", "entity/butterfly/orange/0_1.png"),
+    ("butterfly_pink_0", "entity/butterfly/pink/0_0.png"),
+    ("butterfly_pink_1", "entity/butterfly/pink/0_1.png"),
+    ("butterfly_silver_0", "entity/butterfly/silver/0_0.png"),
+    ("butterfly_silver_1", "entity/butterfly/silver/0_1.png"),
+];
+
+/// Entity skins, loaded once and shared by the texture array and the UV scale.
+pub(crate) struct SkinSet {
+    pub(crate) images: Vec<RgbaImage>,
+    pub width: u32,
+    pub height: u32,
+}
+impl SkinSet {
+    pub(crate) fn load(assets: &PreparedAssets) -> Self {
+        fn geo_key(key: &str) -> Option<&str> {
+            match key {
+                "sheep_wool" => Some("sheep_wool"),
+                k if bta_assets::entity_geo::ENTITY_TEXTURES
+                    .iter()
+                    .any(|(name, _)| *name == k) =>
+                {
+                    Some(k)
+                }
+                _ => None,
+            }
+        }
+        let images: Vec<RgbaImage> = SKINS
+            .iter()
+            .map(|(key, path)| {
+                geo_key(key)
+                    .and_then(|k| assets.entity_geo.texture(k).cloned())
+                    .or_else(|| assets.load_texture(path).ok())
+                    .unwrap_or_default()
+            })
+            .collect();
+        let width = images.iter().map(|i| i.width).max().unwrap_or(1).max(1);
+        let height = images.iter().map(|i| i.height).max().unwrap_or(1).max(1);
+        Self {
+            images,
+            width,
+            height,
+        }
+    }
+    pub(crate) fn layer(key: &str) -> Option<u32> {
+        SKINS.iter().position(|(k, _)| *k == key).map(|i| i as u32)
+    }
+}
+
+/// Animation inputs shared by every bone of one instance.
+#[derive(Clone, Copy, Default)]
+struct Anim {
+    head_yaw: f32,
+    head_pitch: f32,
+    limb_swing: f32,
+    limb_amount: f32,
+    age: f32,
+    swing: f32,
+    kind: AnimKind,
+}
+#[derive(Clone, Copy, Default, PartialEq)]
+enum AnimKind {
+    #[default]
+    Generic,
+    /// Biped arms swing with amplitude 1, `zombie` holds them forward.
+    Biped {
+        zombie: bool,
+        sneaking: bool,
+    },
+    Spider,
+    Squid {
+        tentacle: f32,
+    },
+    Ghast,
+    Wolf {
+        sitting: bool,
+        tail: f32,
+    },
+    Chicken,
+    Static,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+pub(crate) struct ModelVertex {
+    pos: [f32; 3],
+    normal: [f32; 3],
+    uv: [f32; 2],
+    layer: u32,
+    bone: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, bytemuck::Pod, bytemuck::Zeroable)]
+struct BonePose {
+    transform: Mat4,
+    /// x: pose flags | light << 8; y: RGBA8 overlay colour (alpha = weight).
+    flags: [u32; 4],
+}
+
+#[derive(Clone, Copy)]
+struct PoseMaterial {
+    light: u8,
+    flags: u32,
+    overlay: [u8; 4],
+    group: Group,
+}
+
+/// Which pass draws an instance.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Group {
+    Opaque,
+    Translucent,
+    Hand,
+    Preview,
+}
+
+/// Preview placement in GUI pixels (feet position and pixels per block).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct PreviewSpec {
+    pub(crate) feet: [f32; 2],
+    pub(crate) scale: f32,
+    pub(crate) mouse: [f32; 2],
+}
+
+const FLAG_SKIN: u32 = 2;
+const FLAG_HAND: u32 = 1;
+/// Pose transforms map straight to GUI pixels (inventory preview).
+const FLAG_SCREEN: u32 = 32;
+
+fn armor_key(m: ArmorMaterial, piece: &str) -> String {
+    format!("armor.{}.{piece}", m.texture_stem())
+}
+
+pub(crate) struct Models {
+    meshes: BTreeMap<String, (Range<u32>, &'static str)>,
+    vertices: crate::arena::Stream,
+    pub(crate) poses: crate::arena::Stream,
+    transforms: Vec<BonePose>,
+    draws: Vec<(Range<u32>, u32, Group)>,
+    arrow: Range<u32>,
+    butterfly_wings: [[Range<u32>; 2]; 8],
+}
+
+impl Models {
+    fn entity(
+        &mut self,
+        ctx: &crate::FrameCtx<'_>,
+        e: &EntityRenderState<EntityAppearance>,
+        sample_light: &impl Fn(Vec3) -> u8,
+    ) {
+        let p = e.position.as_vec3();
+        let light = sample_light(p + Vec3::Y * 0.5);
+        let material = PoseMaterial {
+            light,
+            flags: 0,
+            overlay: Self::hurt_overlay(e.hurt_ticks),
+            group: Group::Opaque,
+        };
+        let age = e.limb_swing;
+        let biped = AnimKind::Biped {
+            zombie: false,
+            sneaking: false,
+        };
+        let simple = |s: &mut Self, name: &str, kind| s.mob(ctx, name, e, kind, material);
+        use bta_world::entities::{HostileKind, MobKind};
+        match &e.kind {
+            EntityAppearance::Dropped(_) => {}
+            EntityAppearance::Passive(kind) => {
+                let (name, anim) = match kind {
+                    MobKind::Pig => ("pig", AnimKind::Generic),
+                    MobKind::Sheep => ("sheep", AnimKind::Generic),
+                    MobKind::Cow => ("cow", AnimKind::Generic),
+                    MobKind::Chicken => ("chicken", AnimKind::Chicken),
+                };
+                simple(self, name, anim);
+            }
+            EntityAppearance::Hostile(kind) => {
+                let (name, anim) = match kind {
+                    HostileKind::Zombie => (
+                        "zombie",
+                        AnimKind::Biped {
+                            zombie: true,
+                            sneaking: false,
+                        },
+                    ),
+                    HostileKind::Skeleton => (
+                        "skeleton",
+                        AnimKind::Biped {
+                            zombie: false,
+                            sneaking: false,
+                        },
+                    ),
+                    HostileKind::Creeper => ("creeper", AnimKind::Generic),
+                };
+                simple(self, name, anim);
+            }
+
+            EntityAppearance::Slime { size, squish } => {
+                // MobRendererSlime.preRenderCallback.
+                let s = f32::from((*size).max(1));
+                let f2 = squish / (s * 0.5 + 1.);
+                let f3 = 1. / (f2 + 1.);
+                let root = Mat4::from_translation(p)
+                    * Mat4::from_rotation_y(PI - e.body_yaw.to_radians())
+                    * Mat4::from_scale(Vec3::new(f3 * s, s / f3, f3 * s) / 16.);
+                let anim = Anim {
+                    kind: AnimKind::Static,
+                    ..Default::default()
+                };
+                self.pose(ctx, "slime.inner", root, Some(&anim), material);
+                self.pose(
+                    ctx,
+                    "slime.outer",
+                    root,
+                    Some(&anim),
+                    PoseMaterial {
+                        group: Group::Translucent,
+                        ..material
+                    },
+                );
+            }
+            EntityAppearance::Spider => simple(self, "spider", AnimKind::Spider),
+            EntityAppearance::Squid {
+                tentacle_angle,
+                body_pitch,
+            } => {
+                // MobRendererSquid: rotate about the body centre by the swim pitch.
+                let root = Mat4::from_translation(p + Vec3::Y * 0.5)
+                    * Mat4::from_rotation_y(PI - e.body_yaw.to_radians())
+                    * Mat4::from_rotation_x(body_pitch.to_radians())
+                    * Mat4::from_translation(Vec3::Y * -1.2)
+                    * Mat4::from_scale(Vec3::splat(1. / 16.))
+                    * Mat4::from_translation(Vec3::Y * 24.);
+                let anim = Anim {
+                    kind: AnimKind::Squid {
+                        tentacle: *tentacle_angle,
+                    },
+                    ..Self::anim_of(e, AnimKind::Static, age)
+                };
+                self.pose(ctx, "squid", root, Some(&anim), material);
+            }
+            EntityAppearance::Ghast {
+                attacking,
+                age_ticks,
+            } => {
+                // MobRendererGhast scales the 16px body by 4.5.
+                let root = Self::root(p + Vec3::Y * 0.5, e.body_yaw, 4.5);
+                let anim = Anim {
+                    age: *age_ticks,
+                    kind: AnimKind::Ghast,
+                    ..Default::default()
+                };
+                let name = if *attacking { "ghast.fire" } else { "ghast" };
+                self.pose(ctx, name, root, Some(&anim), material);
+            }
+            EntityAppearance::ZombiePigman => simple(
+                self,
+                "zombie.pig",
+                AnimKind::Biped {
+                    zombie: true,
+                    sneaking: false,
+                },
+            ),
+            EntityAppearance::ArmoredZombie => simple(
+                self,
+                "zombie.armored",
+                AnimKind::Biped {
+                    zombie: true,
+                    sneaking: false,
+                },
+            ),
+            EntityAppearance::Pigman => simple(self, "pigman", biped),
+            EntityAppearance::Scorpion => simple(self, "scorpion", AnimKind::Generic),
+            EntityAppearance::Snowman => simple(self, "snowman", biped),
+            EntityAppearance::Deer => simple(self, "deer", AnimKind::Generic),
+            EntityAppearance::Wolf {
+                tamed,
+                angry,
+                sitting,
+                tail_angle,
+            } => {
+                let name = if *angry {
+                    "wolf.angry"
+                } else if *tamed {
+                    "wolf.tame"
+                } else {
+                    "wolf"
+                };
+                simple(
+                    self,
+                    name,
+                    AnimKind::Wolf {
+                        sitting: *sitting,
+                        tail: *tail_angle,
+                    },
+                );
+            }
+            EntityAppearance::Boat => {
+                let root = Self::root(p, e.yaw + 90., 1.);
+                self.pose(ctx, "boat", root, None, material);
+            }
+            EntityAppearance::Minecart => {
+                let root = Self::root(p + Vec3::Y * 0.375, e.yaw + 90., 1.);
+                self.pose(ctx, "minecart", root, None, material);
+            }
+            EntityAppearance::Butterfly {
+                color,
+                variant,
+                scale,
+                wing_phase,
+            } => {
+                let skin = usize::from((*color).min(3)) * 2 + usize::from(*variant & 1);
+                let root = Mat4::from_translation(p + Vec3::Y * 0.25)
+                    * Mat4::from_scale(Vec3::splat(*scale))
+                    * Mat4::from_rotation_y(e.yaw.to_radians())
+                    * Mat4::from_rotation_x(-22.5_f32.to_radians());
+                let flap = ((wing_phase.sin() + 1.) * 22.5 + 5.).to_radians();
+                for (range, angle) in self.butterfly_wings[skin]
+                    .clone()
+                    .into_iter()
+                    .zip([-flap, flap])
+                {
+                    self.single(
+                        range,
+                        root * Mat4::from_rotation_z(angle),
+                        light,
+                        0,
+                        Group::Opaque,
+                    );
+                }
+            }
+            EntityAppearance::Arrow { pitch, shake } => {
+                let wobble = -(shake * 3.).sin() * shake;
+                let root = Mat4::from_translation(p)
+                    * Mat4::from_rotation_y((e.yaw - 90.).to_radians())
+                    * Mat4::from_rotation_z(pitch.to_radians())
+                    * Mat4::from_rotation_x(wobble.to_radians())
+                    * Mat4::from_scale(Vec3::splat(0.05625))
+                    * Mat4::from_translation(Vec3::new(-4., 0., 0.));
+                self.single(self.arrow.clone(), root, light, 0, Group::Opaque);
+            }
+            EntityAppearance::Player(model) => {
+                // EntityRendererPlayer scales the model by 15/16.
+                let root = Self::root(p, model.body_yaw, 0.9375);
+                self.player(ctx, model, root, light, 0, Group::Opaque);
+            }
+            // Block-based and billboard entities are emitted by the overlay builder.
+            EntityAppearance::FireflyCluster { .. }
+            | EntityAppearance::FallingBlock { .. }
+            | EntityAppearance::PrimedTnt { .. }
+            | EntityAppearance::Projectile { .. }
+            | EntityAppearance::Painting { .. }
+            | EntityAppearance::FishingBobber { .. }
+            | EntityAppearance::Cannonball { .. } => {}
+        }
+    }
+    fn tile_entities(
+        &mut self,
+        ctx: &crate::FrameCtx<'_>,
+        effects: &FrameEffects,
+        sample_light: &impl Fn(Vec3) -> u8,
+        spin: f32,
+    ) {
+        for te in &effects.tile_entities {
+            let base = Vec3::new(te.pos.x as f32, te.pos.y as f32, te.pos.z as f32);
+            let light = sample_light(base + 0.5);
+            match &te.kind {
+                TileEntityKind::Sign { wall, rotation, .. } => {
+                    let root = sign_root(base, *wall, *rotation);
+                    let name = if *wall { "sign.wall" } else { "sign.post" };
+                    let anim = Anim {
+                        kind: AnimKind::Static,
+                        ..Default::default()
+                    };
+                    self.pose(
+                        ctx,
+                        name,
+                        root,
+                        Some(&anim),
+                        PoseMaterial {
+                            light,
+                            flags: 0,
+                            overlay: [0; 4],
+                            group: Group::Opaque,
+                        },
+                    );
+                }
+                TileEntityKind::MobSpawner { mob, rotation } => {
+                    // TileEntityRendererMobSpawner: 0.4375 scale, -30 deg tilt, spinning.
+                    let angle = rotation + spin * 10.;
+                    let root = Mat4::from_translation(base + Vec3::new(0.5, 0.4, 0.5))
+                        * Mat4::from_rotation_y(angle.to_radians())
+                        * Mat4::from_rotation_x((-30f32).to_radians())
+                        * Mat4::from_translation(Vec3::Y * -0.4)
+                        * Mat4::from_scale(Vec3::splat(0.4375 / 16.));
+                    let anim = Anim {
+                        kind: AnimKind::Static,
+                        ..Default::default()
+                    };
+                    let name = if self.meshes.contains_key(mob.as_str()) {
+                        mob.as_str()
+                    } else {
+                        "pig"
+                    }
+                    .to_owned();
+                    self.pose(
+                        ctx,
+                        &name,
+                        root,
+                        Some(&anim),
+                        PoseMaterial {
+                            light: 0xff,
+                            flags: 0,
+                            overlay: [0; 4],
+                            group: Group::Opaque,
+                        },
+                    );
+                }
+                TileEntityKind::Chest { .. } | TileEntityKind::Flag { .. } => {}
+            }
+        }
+    }
+    pub(crate) fn prepare(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        ctx: &crate::FrameCtx<'_>,
+        previews: &[PreviewSpec],
+        sample_light: &impl Fn(Vec3) -> u8,
+    ) -> bool {
+        self.draws.clear();
+        self.transforms.clear();
+        let camera = &ctx.frame.camera;
+        let world = &ctx.frame.world;
+        let effects = &ctx.frame.effects;
+        for e in &world.entities {
+            self.entity(ctx, e, sample_light);
+        }
+        if let Some(p) = &effects.third_person_player {
+            let pos = p.position.as_vec3();
+            let light = sample_light(pos + Vec3::Y * 0.5);
+            let mut root = Self::root(pos, p.body_yaw, 0.9375);
+            if p.sneaking {
+                root *= Mat4::from_translation(Vec3::Y * -2.);
+            }
+            self.player(ctx, p, root, light, 0, Group::Opaque);
+        }
+        let spin = (world.season.time.rem_euclid(360 * 20) as f32 + world.partial_tick) % 3600.;
+        self.tile_entities(ctx, effects, sample_light, spin);
+        if world.show_hand
+            && effects.photo_ortho.is_none()
+            && world.held_item_id.is_none()
+            && world.held_layer.is_none()
+        {
+            let light = sample_light(camera.camera_pos.as_vec3());
+            self.pose(
+                ctx,
+                "player.base.steve.arms",
+                crate::overlay::hand_pose(world, true),
+                None,
+                PoseMaterial {
+                    light,
+                    flags: FLAG_HAND,
+                    overlay: [0; 4],
+                    group: Group::Hand,
+                },
+            );
+        }
+        let default_player = PlayerModel::default();
+        for spec in previews {
+            let p = effects.preview_player.as_ref().unwrap_or(&default_player);
+            // ScreenInventory.drawPlayerModel: the whole model tilts by
+            // `-atan(f6 / 40) * 20` about X, the body yaws by `atan(f5 / 40) * 20` and
+            // the head by twice that (Java's radians-times-20 read as degrees). This
+            // frame's yaw and head-pitch axes run opposite to GL's, so those signs are
+            // flipped (checked against the BtaVisualOracle `flat_inventory` capture).
+            let yaw = -(spec.mouse[0] / 40.).atan() * 20.;
+            let pitch = (spec.mouse[1] / 40.).atan() * 20.;
+            let body_yaw = yaw;
+            let tilt = -pitch;
+            let model = PlayerModel {
+                body_yaw,
+                head_yaw: 2. * yaw,
+                head_pitch: pitch,
+                limb_swing: 0.,
+                limb_swing_amount: 0.,
+                swing_progress: 0.,
+                ..p.clone()
+            };
+            let root = Mat4::from_translation(Vec3::new(spec.feet[0], spec.feet[1], 0.))
+                * Mat4::from_scale(Vec3::new(spec.scale, -spec.scale, spec.scale))
+                * Mat4::from_rotation_x(tilt.to_radians())
+                * Mat4::from_rotation_y(-body_yaw.to_radians())
+                * Mat4::from_scale(Vec3::splat(1. / 16.));
+            self.player(ctx, &model, root, 0xf0, FLAG_SCREEN | 4, Group::Preview);
+        }
+        self.poses.write(device, queue, &self.transforms)
+    }
+    pub(crate) fn draw(
+        &self,
+        pass: &mut wgpu::RenderPass,
+        pipeline: &wgpu::RenderPipeline,
+        group: Group,
+    ) {
+        let mut bound = false;
+        for (range, base, g) in &self.draws {
+            if *g != group {
+                continue;
+            }
+            if !bound {
+                pass.set_pipeline(pipeline);
+                pass.set_vertex_buffer(0, self.vertices.buf.slice(..));
+                bound = true;
+            }
+            pass.draw(range.clone(), *base..*base + 1);
+        }
+    }
+    pub(crate) fn has(&self, group: Group) -> bool {
+        self.draws.iter().any(|d| d.2 == group)
+    }
+}
+/// Model transform of a sign board (`TileEntityRendererSign`), in 1/16 block units.
+pub(crate) fn sign_root(base: Vec3, wall: bool, rotation: u8) -> Mat4 {
+    let yaw = if wall {
+        match rotation {
+            2 => 180.,
+            4 => 90.,
+            5 => -90.,
+            _ => 0.,
+        }
+    } else {
+        f32::from(rotation & 15) * 360. / 16.
+    };
+    let mut m = Mat4::from_translation(base + Vec3::new(0.5, 0., 0.5))
+        * Mat4::from_rotation_y(-yaw.to_radians());
+    if wall {
+        m *= Mat4::from_translation(Vec3::new(0., -1. / 48., -7. / 16.));
+    }
+    m * Mat4::from_scale(Vec3::splat(2. / 3. / 16.))
+}

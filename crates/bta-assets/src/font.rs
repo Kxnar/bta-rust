@@ -115,7 +115,7 @@ impl FontMetrics {
 
     /// Placement of `ch`, or `None` if this font cannot render it.
     ///
-    /// Space returns a zero-width glyph advancing [`SPACE_ADVANCE_PX`].
+    /// Space returns a zero-width glyph advancing `SPACE_ADVANCE_PX`.
     pub fn glyph(&self, ch: char) -> Option<GlyphInfo> {
         if !self.can_render(ch) {
             return None;

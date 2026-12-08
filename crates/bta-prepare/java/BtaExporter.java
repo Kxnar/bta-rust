@@ -160,7 +160,6 @@ public final class BtaExporter {
         gameDir.mkdirs();
         long t0 = System.nanoTime();
 
-        // 1. Core registries.
         Blocks.init();
         Items.init();
         Dimension.init();
@@ -176,7 +175,6 @@ public final class BtaExporter {
         int[] burnChance = staticIntArray(BlockLogicFire.class, "burnChance");
         phase("registries", t0);
 
-        // 2. Headless client for texture + model dispatchers.
         GameWindow window = (GameWindow) Proxy.newProxyInstance(
             GameWindow.class.getClassLoader(), new Class<?>[]{GameWindow.class}, (proxy, method, a) -> {
                 Class<?> r = method.getReturnType();
@@ -205,7 +203,6 @@ public final class BtaExporter {
             warn("BlockColorDispatcher unavailable: " + t);
         }
 
-        // 3. Export.
         JsonObject bundle = new JsonObject();
         JsonArray blocks = new JsonArray();
         JsonArray bindings = new JsonArray();
@@ -272,8 +269,6 @@ public final class BtaExporter {
         System.err.println("BtaExporter: blocks=" + blocks.size() + " items=" + items.size()
             + " warnings=" + warnings.size() + " in " + ms + "ms");
     }
-
-    // ------------------------------------------------------------------ blocks
 
     private static JsonObject exportBlock(Block<?> b, BlockModel<?> model, BlockColorDispatcher colors) {
         JsonObject o = new JsonObject();
@@ -392,8 +387,6 @@ public final class BtaExporter {
         if (model == null) return 0;
         return clampU8(safe(model::renderLayer, 0));
     }
-
-    // ------------------------------------------------------------ block models
 
     private static JsonObject exportBlockModel(Block<?> b, BlockModel<?> model) {
         JsonObject o = new JsonObject();
@@ -546,8 +539,6 @@ public final class BtaExporter {
         if (id == null) return null;
         return id.contains(":") ? id : "minecraft:" + id;
     }
-
-    // ------------------------------------------------------------------- items
 
     private static void exportItem(Item it, ItemModelDispatcher models, JsonArray items, JsonArray bindings, JsonObject hint) {
         JsonObject o = new JsonObject();
@@ -748,8 +739,6 @@ public final class BtaExporter {
         }
     }
 
-    // ------------------------------------------------------------------ biomes
-
     private static JsonArray exportBiomes() {
         JsonArray arr = new JsonArray();
         Registry<Biome> reg = Registries.BIOMES;
@@ -782,8 +771,6 @@ public final class BtaExporter {
         }
         return arr;
     }
-
-    // ----------------------------------------------------------------- recipes
 
     private static void exportRecipes(JsonObject bundle) {
         Map<RecipeEntryBase<?, ?, ?>, JsonObject> machines = new IdentityHashMap<>();
@@ -1022,8 +1009,6 @@ public final class BtaExporter {
         return spec;
     }
 
-    // ------------------------------------------------ achievements and stats
-
     private static JsonArray exportAchievements() throws ReflectiveOperationException {
         AchievementPages.init();
         List<AchievementPage> pages = AchievementPageRegistry.getInstance().getPages();
@@ -1070,8 +1055,6 @@ public final class BtaExporter {
             });
         return arr;
     }
-
-    // ---------------------------------------------------------------- entities
 
     private static JsonArray exportEntities() {
         JsonArray arr = new JsonArray();
@@ -1141,8 +1124,6 @@ public final class BtaExporter {
         }
         throw new IllegalStateException("no metadata factory for " + entry.stringID);
     }
-
-    // ------------------------------------------------------------- world types
 
     private static JsonArray exportWorldTypes() {
         JsonArray arr = new JsonArray();
@@ -1246,8 +1227,6 @@ public final class BtaExporter {
         }
         return materials;
     }
-
-    // ----------------------------------------------------------------- helpers
 
     private static void indexMaterialNames() {
         for (Field f : Materials.class.getFields()) {

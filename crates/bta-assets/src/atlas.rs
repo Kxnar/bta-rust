@@ -61,11 +61,11 @@ pub struct BlockTextureArray {
     /// Animated textures (vertical frame strips); frame 0 is the base layer.
     pub animations: Vec<TextureAnimation>,
     /// `layers * 16 * 16` bytes: per-texel tint weight from the sibling `.cmask.png`
-    /// (red channel scaled by alpha), or [`CMASK_DEFAULT`] (255) if there is none.
+    /// (red channel scaled by alpha), or `CMASK_DEFAULT` (255) if there is none.
     #[serde(deserialize_with = "pixel_bytes")]
     pub cmask_bytes: Vec<u8>,
     /// `layers * 16 * 16` bytes: per-texel emissive weight from the sibling `.emiss.png`
-    /// (red channel scaled by alpha), or [`EMISS_DEFAULT`] (0) if there is none.
+    /// (red channel scaled by alpha), or `EMISS_DEFAULT` (0) if there is none.
     #[serde(deserialize_with = "pixel_bytes")]
     pub emiss_bytes: Vec<u8>,
     /// Layer has a `.cmask.png` sibling.

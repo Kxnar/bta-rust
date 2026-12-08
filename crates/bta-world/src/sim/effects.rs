@@ -129,14 +129,8 @@ impl Sim {
             self.player.blast_damage(damage, push);
         }
         self.particle(ParticleKind::Explosion, pos);
-        self.sounds.push((
-            BlockPos {
-                x: pos.x.floor() as i32,
-                y: pos.y.floor() as i32,
-                z: pos.z.floor() as i32,
-            },
-            "random.explode",
-        ));
+        self.sounds
+            .push((BlockPos::from_coords(pos.to_array()), "random.explode"));
         if !terrain {
             return;
         }
@@ -189,11 +183,7 @@ impl Sim {
                 (p.y + r.next_int_bounded(3) - 1) as f64,
                 p.z as f64 + (r.next_double() - r.next_double()) * 4.,
             );
-            let tile = BlockPos {
-                x: pos.x.floor() as i32,
-                y: pos.y.floor() as i32,
-                z: pos.z.floor() as i32,
-            };
+            let tile = BlockPos::from_coords(pos.to_array());
             if !self.world.contains(tile) || self.world.blocks.is_collidable(self.world.block(tile))
             {
                 continue;

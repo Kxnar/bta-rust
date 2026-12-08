@@ -226,11 +226,7 @@ impl Entities {
             let head = pose_pos + DVec3::Y * f64::from(a.height * 0.85);
             let to = player.eye() - head;
             let visible = physics::raycast_block(w, head, to, to.length()).is_none();
-            let bp = |v: DVec3| BlockPos {
-                x: v.x.floor() as i32,
-                y: v.y.floor() as i32,
-                z: v.z.floor() as i32,
-            };
+            let bp = |v: DVec3| BlockPos::from_coords(v.to_array());
             if species != MobSpecies::Ghast && range > 1. {
                 if ticks.is_multiple_of(5)
                     && let Some(q) =

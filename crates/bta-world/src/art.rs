@@ -1,7 +1,7 @@
 //! BTA 8.0.1 `ArtType` (painting motives) in `ArtType.<clinit>` order.
 //!
 //! The index is the byte the player's selected art is synched as (`PacketSetPaintingArt`);
-//! [`ArtType::key`] is the `Motive` string saved on `EntityPainting`.
+//! `ArtType::key` is the `Motive` string saved on `EntityPainting`.
 
 /// Every BTA painting shares this artist.
 pub const ARTIST: &str = "Kristoffer Zetterstrand";

@@ -225,11 +225,11 @@ impl Entities {
             e.basket_pickup_delay = e.basket_pickup_delay.saturating_sub(1);
             e.age = e.age.saturating_add(1);
             let p = e.state.position;
-            if !world.contains(crate::BlockPos {
-                x: p.x.floor() as i32,
-                y: p.y.floor().clamp(0., 255.) as i32,
-                z: p.z.floor() as i32,
-            }) {
+            if !world.contains(crate::BlockPos::from_coords([
+                p.x,
+                p.y.clamp(0., 255.),
+                p.z,
+            ])) {
                 return true;
             }
             let body = e.bounds();
@@ -258,12 +258,11 @@ impl Entities {
         });
         self.hostiles.retain_mut(|e| {
             let p = e.state.position;
-            let grid = p.floor().as_ivec3();
-            if !world.contains(crate::BlockPos {
-                x: grid.x,
-                y: grid.y.clamp(0, 255),
-                z: grid.z,
-            }) {
+            if !world.contains(crate::BlockPos::from_coords([
+                p.x,
+                p.y.clamp(0., 255.),
+                p.z,
+            ])) {
                 return true;
             }
             let body = e.bounds();
@@ -340,19 +339,11 @@ impl<K> Entity<K> {
     }
     fn advance(&mut self, world: &World, player: DVec3, body: Aabb, mob: bool) {
         let p = self.state.position;
-        let foot = p.floor().as_ivec3();
-        let fluid_pos = crate::BlockPos {
-            x: foot.x,
-            y: (p.y + 0.1).floor() as i32,
-            z: foot.z,
-        };
+        let foot = crate::BlockPos::from_coords(p.to_array());
+        let fluid_pos = crate::BlockPos::from_coords([p.x, p.y + 0.1, p.z]);
         let fluid = world.block(fluid_pos);
         let wet = mob && world.blocks.is_liquid(fluid);
-        self.velocity += world.water_current(crate::BlockPos {
-            x: foot.x,
-            y: foot.y,
-            z: foot.z,
-        });
+        self.velocity += world.water_current(foot);
         if wet {
             // Java `Mob.onLivingUpdate`: land mobs swim upward in water instead of sinking.
             if self.rng.next_float() < 0.8 {
@@ -450,11 +441,9 @@ impl<K> Entity<K> {
                     self.velocity.y = 0.42;
                 }
                 let h_drag = if self.grounded {
-                    0.91 * f64::from(world.blocks.friction(world.block(crate::BlockPos {
-                        x: foot.x,
-                        y: (self.state.position.y - 0.01).floor() as i32,
-                        z: foot.z,
-                    })))
+                    0.91 * f64::from(world.blocks.friction(world.block(
+                        crate::BlockPos::from_coords([p.x, self.state.position.y - 0.01, p.z]),
+                    )))
                 } else {
                     0.91
                 };
@@ -598,20 +587,7 @@ impl Entities {
                 };
                 EntityKind::Dropped(item)
             }
-            _ => {
-                let Some(kind) = WorldEntityKind::from_key(name) else {
-                    return false;
-                };
-                let id = self.spawn_extended(kind, pos, velocity);
-                if let Some(e) = self.extra.last_mut().filter(|e| e.state.id == id) {
-                    e.restore(t);
-                } else if let Some(e) = self.hostiles.last_mut().filter(|e| e.state.id == id) {
-                    e.restore(t);
-                } else if let Some(e) = self.list.last_mut().filter(|e| e.state.id == id) {
-                    e.restore(t);
-                }
-                return true;
-            }
+            _ => return self.load_extra(name, pos, velocity, t),
         };
         self.spawn(kind, pos, velocity);
         let e = self.list.last_mut().unwrap();

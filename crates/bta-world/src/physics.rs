@@ -2,13 +2,8 @@ use crate::{Aabb, BlockPos, Direction, World};
 use glam::DVec3;
 
 pub(crate) fn is_on_ladder(world: &World, feet: DVec3) -> bool {
-    let p = feet.floor().as_ivec3();
     matches!(
-        world.block(BlockPos {
-            x: p.x,
-            y: p.y,
-            z: p.z
-        }),
+        world.block(BlockPos::from_coords(feet.to_array())),
         70 | 111
     )
 }

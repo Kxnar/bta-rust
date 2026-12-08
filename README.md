@@ -38,7 +38,7 @@ block, item, biome and recipe registries, and writes the result to
 
 Requirements:
 
-- Rust 1.88 or newer
+- Rust 1.90 or newer
 - A Vulkan driver
 - `pkg-config` and the ALSA development headers
 - A JDK 17 or newer (used once by `prepare`)

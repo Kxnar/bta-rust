@@ -7,7 +7,7 @@
 @group(0) @binding(13) var skins: texture_2d_array<f32>;
 @group(0) @binding(17) var misc: texture_2d_array<f32>;
 
-// Flag bits shared with overlay.rs and entities_gpu.rs.
+// Flag bits shared with the overlay and entities_gpu modules.
 const HAND: u32 = 1u;
 const SKIN: u32 = 2u;
 const FULLBRIGHT: u32 = 4u;

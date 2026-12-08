@@ -370,14 +370,8 @@ impl Sim {
         if !self.player.creative && matches!(kind, Snowball | Egg | Pebble) {
             self.inventory.take_one();
         }
-        self.sounds.push((
-            BlockPos {
-                x: from.x.floor() as i32,
-                y: from.y.floor() as i32,
-                z: from.z.floor() as i32,
-            },
-            "random.bow",
-        ));
+        self.sounds
+            .push((BlockPos::from_coords(from.to_array()), "random.bow"));
         true
     }
     pub(super) fn damage_held(&mut self, damage: i16) {

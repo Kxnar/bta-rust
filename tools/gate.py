@@ -53,7 +53,7 @@ def main():
     checks = [
         ("Public tree", [sys.executable, "tools/check_public_tree.py"]),
         ("Rust format", ["cargo", "fmt", "--all", "--", "--check"]),
-        ("Clippy", ["cargo", "clippy", "--workspace", "--all-targets"]),
+        ("Clippy", ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]),
         ("Rust tests", ["cargo", "test", "--workspace"]),
     ]
     if args.fix:
