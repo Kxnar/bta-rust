@@ -207,7 +207,7 @@ impl Environment {
         let fog_start_frac = 0.25 * weather_fog_scale;
         let display_gamma_exp = 1.5 - effects.display_gamma.clamp(0.0, 1.0);
         let display_flags = u32::from(g.format().is_srgb())
-            | (u32::from((display_gamma_exp - 1.0).abs() > 0.0005) << 1)
+            | (u32::from(display_gamma_exp != 1.0) << 1)
             | ((effects.colorblind as u32 & 7) << 2)
             | (u32::from(post.active()) << 5);
         let globals = Globals {
@@ -281,7 +281,11 @@ impl Environment {
             globals,
         }
     }
-    pub(super) fn needs_display_pass(&self) -> bool {
-        self.globals.flags[2] != 0
+    pub(super) fn needs_world_post(&self) -> bool {
+        self.globals.flags[2] & (1 << 5) != 0
+    }
+
+    pub(super) fn needs_final_color(&self) -> bool {
+        self.globals.flags[2] & 0b11110 != 0
     }
 }

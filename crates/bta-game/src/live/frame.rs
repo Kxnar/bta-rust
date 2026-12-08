@@ -229,7 +229,6 @@ impl LiveApp {
                 && !s.fx.camera.is_third_person()
                 && !s.sim.player.dead
                 && !zoom.shows_hand();
-            app::apply_display_settings(e, cfg.brightness, cfg.gamma, cfg.colorblind);
             e.easy_bridge_outline = cfg
                 .easy_bridge_outline
                 .then(|| s.sim.easy_bridge_target().map(|(p, _)| p))
@@ -637,6 +636,7 @@ fn apply_frame_settings(
         crate::app::apply_post_settings(frame, config, sim);
     }
     let effects = &mut frame.effects;
+    app::apply_display_settings(effects, config.brightness, config.gamma, config.colorblind);
     if let Some(sim) = sim {
         if config.option_switch("show_chunk_borders", false) {
             crate::present::debug::chunk_borders(&mut effects.debug_lines, sim);

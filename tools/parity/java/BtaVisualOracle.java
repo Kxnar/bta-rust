@@ -4,6 +4,7 @@ import com.google.gson.Gson;
 import com.google.gson.GsonBuilder;
 import net.minecraft.client.Minecraft;
 import net.minecraft.client.gui.ScreenCreateWorld;
+import net.minecraft.client.gui.ScreenMainMenu;
 import net.minecraft.client.gui.ScreenPause;
 import net.minecraft.client.gui.ScreenPhotoMode;
 import net.minecraft.client.gui.ScreenStats;
@@ -364,7 +365,6 @@ public final class BtaVisualOracle {
         Minecraft mc = new Minecraft(gameDir.toFile(), window);
         mc.session = new Session("Player", "00000000-0000-0000-0000-000000000000", "-");
         mc.startGame();
-        mc.inGameHasFocus = true;
 
         String glRenderer = GL11.glGetString(GL11.GL_RENDERER);
         String glVersion = GL11.glGetString(GL11.GL_VERSION);
@@ -392,7 +392,12 @@ public final class BtaVisualOracle {
                         mc.changeWorld(null);
                         currentWorldKey = null;
                     }
-                    if ("screen".equalsIgnoreCase(shot.kind)) openScreen(mc, shot.screen);
+                    mc.inGameHasFocus = false;
+                    if ("title".equalsIgnoreCase(shot.kind)) {
+                        mc.displayScreen(new ScreenMainMenu());
+                    } else {
+                        openScreen(mc, shot.screen);
+                    }
                     for (int i = 0; i < 4; i++) {
                         renderFrame(mc);
                         window.update();
@@ -407,6 +412,7 @@ public final class BtaVisualOracle {
                         mc.usePortal(shot.dimension, null);
                     }
                     mc.displayScreen(null);
+                    mc.inGameHasFocus = true;
                     mc.isGamePaused = false;
 
                     pinCamera(mc, shot.camera);

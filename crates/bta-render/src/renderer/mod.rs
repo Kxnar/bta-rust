@@ -426,6 +426,7 @@ pub struct BtaRenderer {
     culler: Option<Culler>,
     depth: TextureView,
     display_target: Option<(TextureView, BindGroup, TextureView)>,
+    final_color_target: Option<(TextureView, BindGroup)>,
     display_transition: DisplayTransition,
     globals: Buffer,
     records: Stream,
@@ -520,6 +521,7 @@ impl BtaRenderer {
             culler,
             depth,
             display_target: None,
+            final_color_target: None,
             display_transition: DisplayTransition::default(),
             globals,
             records,
@@ -632,6 +634,7 @@ impl BtaRenderer {
             self.gpu.resize(width, height);
             self.depth = Self::depth_buffer(&self.gpu);
             self.display_target = None;
+            self.final_color_target = None;
         }
     }
     /// Set before sync for same-tick seasonal meshing. render_frame also updates the season.
@@ -800,7 +803,7 @@ impl BtaRenderer {
         let scaled_width = ((width as f32 * scale) as u32).max(1);
         let scaled_height = ((height as f32 * scale) as u32).max(1);
         let scaled = (width, height) != (scaled_width, scaled_height);
-        let post = if (env.needs_display_pass() || scaled) && !covered {
+        let post = if (env.needs_world_post() || scaled) && !covered {
             self.display_target.get_or_insert_with(|| {
                 let view = gpu::texture(
                     d,
@@ -846,6 +849,40 @@ impl BtaRenderer {
         } else {
             None
         };
+        let needs_final_color = env.needs_final_color();
+        if needs_final_color {
+            self.final_color_target.get_or_insert_with(|| {
+                let color = gpu::texture(
+                    d,
+                    "composited game color",
+                    gpu::extent(width, height, 1),
+                    g.format(),
+                    TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT,
+                    1,
+                )
+                .create_view(&Default::default());
+                let bind = d.create_bind_group(&BindGroupDescriptor {
+                    label: Some("final gamma and color correction"),
+                    layout: &self.pipes.final_color.get_bind_group_layout(0),
+                    entries: &[
+                        BindGroupEntry {
+                            binding: 0,
+                            resource: self.globals.as_entire_binding(),
+                        },
+                        BindGroupEntry {
+                            binding: 2,
+                            resource: BindingResource::TextureView(&color),
+                        },
+                    ],
+                });
+                (color, bind)
+            });
+        }
+        let final_color = self
+            .final_color_target
+            .as_ref()
+            .filter(|_| needs_final_color);
+        let game_view = final_color.map_or(&view, |(color, _)| color);
         q.write_buffer(&self.globals, 0, bytemuck::bytes_of(&env.globals));
         self.sprites.clear();
         if !covered {
@@ -980,7 +1017,7 @@ impl BtaRenderer {
         {
             let mut pass = passes::scene_pass(
                 &mut enc,
-                post.map_or(&view, |p| &p.0),
+                post.map_or(game_view, |p| &p.0),
                 post.map_or(&self.depth, |p| &p.2),
                 post.is_some(),
                 "BTA scene and UI",
@@ -997,10 +1034,10 @@ impl BtaRenderer {
                 drop(pass);
                 pass = passes::scene_pass(
                     &mut enc,
-                    &view,
+                    game_view,
                     &self.depth,
                     false,
-                    "BTA world gamma and HUD",
+                    "BTA world post-processing and HUD",
                 );
                 pass.set_pipeline(&self.pipes.display);
                 pass.set_bind_group(0, bind, &[]);
@@ -1009,13 +1046,20 @@ impl BtaRenderer {
             }
             if self.sprites.iter().any(|sprite| sprite.posed_block()) {
                 drop(pass);
-                pass = passes::model_ui_pass(&mut enc, &view, &self.depth);
+                pass = passes::model_ui_pass(&mut enc, game_view, &self.depth);
                 pass.set_bind_group(0, &self.bind, &[]);
             }
             self.draw_ui(&mut pass);
         }
         if self.models.has(Group::Preview) {
-            self.draw_preview(&mut enc, &view);
+            self.draw_preview(&mut enc, game_view);
+        }
+        if let Some((_, bind)) = final_color {
+            let mut pass =
+                passes::scene_pass(&mut enc, &view, &self.depth, false, "BTA final color");
+            pass.set_pipeline(&self.pipes.final_color);
+            pass.set_bind_group(0, bind, &[]);
+            pass.draw(0..3, 0..1);
         }
         q.submit([enc.finish()]);
         let submit = start.elapsed().as_secs_f64() * 1e3;

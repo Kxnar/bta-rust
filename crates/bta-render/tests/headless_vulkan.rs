@@ -1301,6 +1301,25 @@ fn world_post_filters_change_gpu_pixels_without_tinting_hud() -> Result<()> {
         let hud = (7 * width as usize + 7) * 4;
         assert_eq!(baseline[hud..hud + 4], pixels[hud..hud + 4]);
     }
+    // Gamma is applied to the blended menu, even when it fully covers the world.
+    ui.clear();
+    ui.rect([0., 0., width as f32, height as f32], [32, 64, 128, 255]);
+    ui.rect([0., 0., 16., 16.], [128, 160, 224, 128]);
+    frame.effects.post_processing = PostProcessing::default();
+    renderer.render_frame(&frame, &ui)?;
+    let baseline = renderer.capture_offscreen_rgba()?.2;
+    for gamma in [0., 1.] {
+        frame.effects.display_gamma = gamma;
+        renderer.render_frame(&frame, &ui)?;
+        let corrected = renderer.capture_offscreen_rgba()?.2;
+        for (raw, actual) in baseline[..3].iter().zip(&corrected[..3]) {
+            let expected = (255. * (f32::from(*raw) / 255.).powf(1.5 - gamma)).round() as u8;
+            assert!(
+                actual.abs_diff(expected) <= 1,
+                "gamma {gamma}: {actual} vs {expected}"
+            );
+        }
+    }
     Ok(())
 }
 

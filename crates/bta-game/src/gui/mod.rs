@@ -33,6 +33,7 @@ pub(crate) mod sheets;
 mod sign_edit;
 mod title;
 mod widgets;
+mod world_text;
 
 pub(crate) use options::{
     autosave_seconds, music_settings, music_toasts_enabled, mute_on_lost_focus, player_hurt_sounds,

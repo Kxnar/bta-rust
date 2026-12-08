@@ -4,6 +4,7 @@ pub(crate) struct Pipelines {
     pub(crate) layout: BindGroupLayout,
     pub(crate) sky: RenderPipeline,
     pub(crate) display: RenderPipeline,
+    pub(crate) final_color: RenderPipeline,
     pub(crate) sunrise: RenderPipeline,
     pub(crate) celestial: RenderPipeline,
     pub(crate) stars: RenderPipeline,
@@ -184,6 +185,7 @@ impl Pipelines {
         let clouds = crate::shader!(d, "clouds");
         let ui_module = crate::shader!(d, "ui");
         let overlay = crate::shader!(d, "overlay");
+        let display = crate::shader!(d, "display");
         let tri = PrimitiveTopology::TriangleList;
         let vertices = |stride, mode, attributes| {
             Some(VertexBufferLayout {
@@ -222,9 +224,20 @@ impl Pipelines {
         Self {
             layout,
             display: make(
-                &crate::shader!(d, "display"),
+                &display,
                 "display_vs",
                 "display_fs",
+                PipelineSpec {
+                    layout: None,
+                    ..screen
+                },
+                tri,
+                None,
+            ),
+            final_color: make(
+                &display,
+                "display_vs",
+                "final_color_fs",
                 PipelineSpec {
                     layout: None,
                     ..screen

@@ -14,7 +14,7 @@ use super::LiveApp;
 use crate::{
     config::GameConfig,
     gui::{
-        ChatEdit, PadSnapshot, Screen,
+        PadSnapshot, Screen, TextEdit,
         machines::MachineKind,
         menu::{MenuKind, SlotRef},
     },
@@ -480,10 +480,10 @@ impl LiveApp {
             if self.gui.top() == Some(&Screen::ControllerSetup) && pressed(1) {
                 self.gui.pop();
             } else if pressed(1) {
-                if self.gui.top() == Some(&Screen::Chat) {
+                if matches!(self.gui.top(), Some(Screen::Chat | Screen::Create)) {
                     self.input
-                        .chat_edits
-                        .push(ChatEdit::Backspace { word: false });
+                        .text_edits
+                        .push(TextEdit::Backspace { word: false });
                 } else {
                     self.key(KeyCode::Backspace, true, false);
                     self.key(KeyCode::Backspace, false, false);
