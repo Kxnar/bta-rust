@@ -112,10 +112,42 @@ impl Sim {
             self.sounds.push((p, "tile.tnt.fuse"));
         }
     }
-    pub(super) fn explode(&mut self, pos: DVec3, size: f32) {
-        self.explode_with_terrain(pos, size, true);
+    /// `World.createExplosion`. The `Explosion` constructor picks the griefing rule
+    /// from the exploder, and `addEffects` lights fires for a flaming blast.
+    pub(super) fn explode_from(&mut self, pos: DVec3, size: f32, blast: crate::entities::Blast) {
+        use crate::entities::BlastSource;
+        let mut terrain = blast.source != BlastSource::Mob || self.rule_or("doMobGriefing", true);
+        if blast.source == BlastSource::World && !self.rule_or("doExplosionGriefing", true) {
+            terrain = false;
+        }
+        let points = self.explode_with_terrain(pos, size, terrain);
+        if terrain && blast.flaming {
+            self.explosion_fire(&points);
+        }
     }
-    pub(super) fn explode_with_terrain(&mut self, pos: DVec3, size: f32, terrain: bool) {
+    /// `Explosion.createFire`: each cleared position over a solid block catches
+    /// fire one time in three, sulfuric over the sulfur-burning blocks. Java rolls
+    /// a fresh unseeded random here.
+    fn explosion_fire(&mut self, points: &std::collections::BTreeSet<BlockPos>) {
+        for &p in points {
+            let below = self.world.block(p.offset(Direction::Down));
+            if self.world.block(p) != AIR
+                || !self.world.blocks.is_opaque(below)
+                || self.drop_rng.next_int_bounded(3) != 0
+            {
+                continue;
+            }
+            let sulfuric = matches!(below, 820 | 1085..=1092 | 1098);
+            self.world
+                .set_block(p, if sulfuric { 634 } else { FIRE }, 0);
+        }
+    }
+    fn explode_with_terrain(
+        &mut self,
+        pos: DVec3,
+        size: f32,
+        terrain: bool,
+    ) -> std::collections::BTreeSet<BlockPos> {
         let points = crate::explosion::affected_blocks(
             &self.world,
             &self.registry,
@@ -134,9 +166,9 @@ impl Sim {
         self.sounds
             .push((BlockPos::from_coords(pos.to_array()), "random.explode"));
         if !terrain {
-            return;
+            return points;
         }
-        for p in points {
+        for &p in &points {
             match self.world.block(p) {
                 AIR => {}
                 580 => self.ignite_tnt(p, true),
@@ -145,6 +177,7 @@ impl Sim {
                 }
             }
         }
+        points
     }
     pub(super) fn spawner_tick(&mut self, p: BlockPos, id: &str, delay: &mut i16) {
         let origin = center(p);
@@ -197,7 +230,8 @@ impl Sim {
             {
                 continue;
             }
-            self.entities.spawn_extended(kind, pos, DVec3::ZERO);
+            let id = self.entities.spawn_extended(kind, pos, DVec3::ZERO);
+            self.entities.spawn_init(&self.world, id);
         }
     }
 }

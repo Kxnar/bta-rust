@@ -10,7 +10,7 @@ pub(in crate::entities) use wolves::wolf_armor_damage;
 pub(crate) use wolves::{local_owner, owned_wolf, tamed_wolf, wolf_armor_material};
 #[derive(Default)]
 struct TickEffects {
-    blasts: Vec<(DVec3, f32, bool)>,
+    blasts: Vec<(DVec3, f32, crate::entities::Blast)>,
     hits: Vec<(u64, MobSpecies, crate::entities::Hurt)>,
     attackers: Vec<(u64, MobSpecies)>,
     hatch: Vec<DVec3>,
@@ -166,7 +166,7 @@ impl Entities {
         world: &mut World,
         player: &mut crate::Player,
         sky_darkness: u8,
-    ) -> Vec<(DVec3, f32, bool)> {
+    ) -> Vec<(DVec3, f32, Blast)> {
         let mut effects = TickEffects::default();
         let owner_uuid = local_owner(world);
         let targets: Vec<_> =
@@ -211,9 +211,14 @@ impl Entities {
                     let fuse = e.original.entry("Fuse".into()).or_insert(Tag::Byte(80));
                     if let Tag::Byte(n) = fuse {
                         if *n <= 0 {
-                            effects
-                                .blasts
-                                .push((e.state.position + DVec3::Y * 0.5, 4., false));
+                            effects.blasts.push((
+                                e.state.position + DVec3::Y * 0.5,
+                                4.,
+                                Blast {
+                                    source: BlastSource::World,
+                                    flaming: false,
+                                },
+                            ));
                             return false;
                         }
                         *n -= 1;

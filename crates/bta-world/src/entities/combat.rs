@@ -100,6 +100,11 @@ impl Entities {
         if let Some(d) = death {
             self.drop_loot(mob, d, h.attacker);
         }
+        let mut shed = Vec::new();
+        if let Some(e) = self.extra.iter_mut().find(|e| e.state.id == id) {
+            shed = std::mem::take(&mut e.shed);
+        }
+        self.spawn_shed(shed);
         dead
     }
     /// `MobZombiePig.hurt` by a player: every pigman in the victim's box grown by
@@ -390,7 +395,15 @@ impl Entities {
                     && pose_pos.y < player.bounds().max_y
                 {
                     let before = player.health;
-                    player.damage(a.attack_strength);
+                    // MobZombieArmored.setHoldingSword raises the attack to 7.
+                    let strength = if species == MobSpecies::ArmoredZombie
+                        && data.get("hasSword") == Some(&Tag::Byte(1))
+                    {
+                        7
+                    } else {
+                        a.attack_strength
+                    };
+                    player.damage(strength);
                     if player.health < before {
                         attackers.push((id, species));
                     }

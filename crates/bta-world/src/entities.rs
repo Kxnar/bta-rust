@@ -3,8 +3,9 @@ pub use combat::{DebugOutline, EntitySound};
 mod extended;
 mod interact;
 mod living;
+mod spawn_init;
 pub(crate) use extended::{local_owner, owned_wolf, tamed_wolf, wolf_armor_material};
-pub(crate) use living::{Attacker, DamageType, Hurt, MobEnv};
+pub(crate) use living::{Attacker, Blast, BlastSource, DamageType, Hurt, MobEnv};
 mod swimming;
 mod vehicles;
 use crate::{
@@ -147,6 +148,8 @@ struct Entity<K = EntityKind> {
     pending_fizz: Option<f32>,
     /// `EntityItemHoming.homingTicks` for a drop flying to the player.
     homing: Option<u16>,
+    /// Chainlinks an armored zombie's hurt dropped: position and velocity.
+    shed: Vec<(DVec3, DVec3)>,
 }
 struct MobFeedback<'a> {
     world: &'a World,
@@ -156,6 +159,7 @@ struct MobFeedback<'a> {
     splits: &'a mut Vec<(DVec3, i32, JavaRandom)>,
     sounds: &'a mut Vec<EntitySound>,
     deaths: &'a mut Vec<(MobSpecies, living::DeathDrops)>,
+    shed: &'a mut Vec<(DVec3, DVec3)>,
 }
 
 impl MobFeedback<'_> {
@@ -166,6 +170,7 @@ impl MobFeedback<'_> {
         if e.apply_move_damage(species, self.sounds) {
             self.deaths.push((species, e.death_drops(species)));
         }
+        self.shed.append(&mut e.shed);
         if e.dying() {
             e.state.death_time += 1.;
             e.original
@@ -249,9 +254,22 @@ pub struct Entities {
     pub(crate) sounds: Vec<EntitySound>,
 }
 impl Entities {
-    pub(crate) fn throw_player_item(&mut self, stack: ItemStack, position: DVec3, velocity: DVec3) {
+    #[cfg(test)]
+    pub(crate) fn item_lifetimes(&self) -> Vec<u32> {
+        self.list.iter().map(|e| e.lifetime).collect()
+    }
+    /// `Player.dropItem`: a 40-tick pickup delay and `playerItemDespawnDelay`.
+    pub(crate) fn throw_player_item(
+        &mut self,
+        stack: ItemStack,
+        position: DVec3,
+        velocity: DVec3,
+        lifetime: u32,
+    ) {
         self.spawn(EntityKind::Dropped(stack), position, velocity);
-        self.list.last_mut().expect("spawned item").pickup_delay = 40;
+        let item = self.list.last_mut().expect("spawned item");
+        item.pickup_delay = 40;
+        item.lifetime = lifetime;
     }
     pub fn spawn(&mut self, kind: EntityKind, position: DVec3, velocity: DVec3) -> u64 {
         self.next += 1;
@@ -359,6 +377,7 @@ impl Entities {
         let mut particles = Vec::new();
         let mut splits = Vec::new();
         let mut deaths = Vec::new();
+        let mut shed = Vec::new();
         let mut feedback = MobFeedback {
             world,
             registry,
@@ -367,6 +386,7 @@ impl Entities {
             splits: &mut splits,
             sounds: &mut self.sounds,
             deaths: &mut deaths,
+            shed: &mut shed,
         };
         self.list.retain_mut(|e| match e.state.kind {
             EntityKind::Passive(k) => feedback.tick(e, MobSpecies::from(k), e.bounds()),
@@ -384,6 +404,7 @@ impl Entities {
         for (mob, d) in deaths {
             self.drop_loot(mob, d, living::Attacker::None);
         }
+        self.spawn_shed(shed);
         particles
     }
     pub fn interpolated_states(
@@ -495,7 +516,7 @@ impl Entities {
                         });
                     }
                 }
-                if item.count == 0 || e.age >= e.lifetime {
+                if item.count == 0 || item_expired(e.age, e.lifetime) {
                     return false;
                 }
             }
@@ -559,6 +580,24 @@ impl<K: Clone> Entity<K> {
         p
     }
 }
+/// The end of `EntityItem.tick`: an item goes once its fade has blinked out, or 20
+/// ticks after its lifetime at the latest.
+pub(crate) fn item_expired(age: u32, lifetime: u32) -> bool {
+    if age < lifetime {
+        return false;
+    }
+    if age >= lifetime.saturating_add(20) || lifetime == 0 {
+        return true;
+    }
+    // EntityItem.getDespawnFadeAlpha at partial tick 0.
+    let window = (lifetime as i32).saturating_mul(2400) / 12000;
+    let window = window.max(1);
+    let elapsed = age as f32 - (lifetime as i32 - window) as f32;
+    let to_death = 1. - elapsed / window as f32;
+    let period = 6.8 + 1.2 * f64::from(to_death);
+    let alpha = (0.5 + 0.5 * (f64::from(elapsed) * std::f64::consts::PI / period).cos()) as f32;
+    alpha <= 0.01
+}
 impl<K> Entity<K> {
     fn new(id: u64, kind: K, position: DVec3, velocity: DVec3) -> Self {
         Self {
@@ -605,6 +644,7 @@ impl<K> Entity<K> {
             pending_cactus: false,
             pending_fizz: None,
             homing: None,
+            shed: Vec::new(),
         }
     }
     /// `Mob(World)`: every new mob rolls `random.nextInt(255)` as its skin variant.

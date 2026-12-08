@@ -69,7 +69,15 @@ pub(super) fn tick_projectile(
     let bouncy = kind == Cannonball && e.original.contains_key("BtaRustBounceFuse");
     if bouncy && let Some(Tag::Byte(fuse)) = e.original.get_mut("BtaRustBounceFuse") {
         if *fuse <= 0 {
-            effects.blasts.push((p + DVec3::Y * 0.25, 1.5, false));
+            let owner = match e.original.get("BtaRustOwner") {
+                Some(Tag::Long(id)) => Some(*id as u64),
+                _ => None,
+            };
+            let blast = crate::entities::Blast {
+                source: crate::entities::BlastSource::of_owner(owner),
+                flaming: false,
+            };
+            effects.blasts.push((p + DVec3::Y * 0.25, 1.5, blast));
             return false;
         }
         *fuse -= 1;
@@ -179,11 +187,14 @@ pub(super) fn tick_projectile(
                 .extend(std::iter::repeat_n(e.state.position, count));
         }
         if kind == Fireball || kind == Cannonball && (block.is_some() || bouncy) {
-            effects.blasts.push((
-                e.state.position + DVec3::Y * 0.5,
-                1.5,
-                kind == Fireball && owner != Some(0),
-            ));
+            // ProjectileFireball explodes flaming; both blame their owner.
+            let blast = crate::entities::Blast {
+                source: crate::entities::BlastSource::of_owner(owner),
+                flaming: kind == Fireball,
+            };
+            effects
+                .blasts
+                .push((e.state.position + DVec3::Y * 0.5, 1.5, blast));
         }
         if !arrow || strike.is_some() || owner.is_some_and(|id| id != 0) {
             return false;

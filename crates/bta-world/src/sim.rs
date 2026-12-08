@@ -12,6 +12,8 @@ mod progression;
 mod signs;
 mod spawning;
 mod tiles;
+#[cfg(test)]
+mod world_rule_tests;
 
 pub use effects::{ParticleEvent, ParticleKind};
 pub(crate) use paintings::painting_box;
@@ -423,10 +425,12 @@ impl Sim {
                         f64::from((self.drop_rng.next_float() - self.drop_rng.next_float()) * 0.1);
                     let velocity = self.player.look() * 0.3
                         + DVec3::new(angle.cos() * spread, 0.1 + lift, angle.sin() * spread);
+                    let lifetime = self.player_item_lifetime();
                     self.entities.throw_player_item(
                         s,
                         self.player.eye() - DVec3::Y * 0.3,
                         velocity,
+                        lifetime,
                     );
                 }
             }
@@ -477,10 +481,13 @@ impl Sim {
             {
                 let angle = f64::from(self.drop_rng.next_float()) * std::f64::consts::TAU;
                 let speed = f64::from(self.drop_rng.next_float()) * 0.5;
-                self.drop_stack(
+                // Player.dropAllItems goes through Player.dropItem.
+                let lifetime = self.player_item_lifetime();
+                self.entities.throw_player_item(
                     item,
                     self.player.eye(),
                     DVec3::new(-angle.sin() * speed, 0.2, angle.cos() * speed),
+                    lifetime,
                 );
             }
         }
@@ -922,16 +929,20 @@ impl Sim {
             .entities
             .update_hostiles(&self.world, &mut self.player, self.ticks)
         {
-            self.explode_with_terrain(pos, power, self.rule_or("mobGriefing", true));
+            let creeper = entities::Blast {
+                source: entities::BlastSource::Mob,
+                flaming: false,
+            };
+            self.explode_from(pos, power, creeper);
         }
 
-        let mob_griefing = self.rule_or("mobGriefing", true);
+        let mob_griefing = self.rule_or("doMobGriefing", true);
         let sky_darkness = self.sky_darkness(0.);
-        for (pos, size, from_mob) in
+        for (pos, size, blast) in
             self.entities
                 .tick_extra(&mut self.world, &mut self.player, sky_darkness)
         {
-            self.explode_with_terrain(pos, size, !from_mob || mob_griefing);
+            self.explode_from(pos, size, blast);
         }
         for (kind, pos) in self.entities.ambient_particles() {
             self.particle(kind, pos);

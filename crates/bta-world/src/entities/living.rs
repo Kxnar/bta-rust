@@ -71,6 +71,30 @@ impl Hurt {
     }
 }
 
+/// `Explosion.exploder`, which decides the griefing rule, and `isFlaming`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Blast {
+    pub source: BlastSource,
+    pub flaming: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlastSource {
+    /// No exploder: primed TNT, beds and ownerless projectiles (`doExplosionGriefing`).
+    World,
+    Player,
+    /// A mob, or a projectile a mob fired (`doMobGriefing`).
+    Mob,
+}
+impl BlastSource {
+    pub(crate) fn of_owner(owner: Option<u64>) -> Self {
+        match owner {
+            None => Self::World,
+            Some(0) => Self::Player,
+            Some(_) => Self::Mob,
+        }
+    }
+}
+
 /// What `Mob.onDeath` needs after the hit that killed the actor.
 pub(crate) struct DeathDrops {
     pub position: DVec3,
@@ -170,6 +194,16 @@ impl<K> Entity<K> {
     }
     /// `Mob.hurt` and the species overrides. Returns whether the actor died.
     pub(super) fn hit(&mut self, mob: MobSpecies, h: Hurt, sounds: &mut Vec<EntitySound>) -> bool {
+        let before = i32::from(*self.health(mob));
+        let dead = self.hurt(mob, h, sounds);
+        if mob == MobSpecies::ArmoredZombie {
+            let after = i32::from(*self.health(mob));
+            self.shed_chainlinks(before, after);
+        }
+        dead
+    }
+    /// `Mob.hurt` with each species' overrides.
+    fn hurt(&mut self, mob: MobSpecies, h: Hurt, sounds: &mut Vec<EntitySound>) -> bool {
         let mut damage = h.damage;
         if mob == MobSpecies::Wolf {
             // MobWolf.hurt stands the wolf up and halves damage from other mobs.
@@ -246,6 +280,7 @@ impl Entities {
     /// `MobZombie`, `MobSkeleton` and `MobSnowman.onLivingUpdate` follows.
     pub(crate) fn living_tick(&mut self, world: &World, env: &MobEnv) {
         let mut deaths = Vec::new();
+        let mut shed = Vec::new();
         macro_rules! group {
             ($group:expr, $species:expr, $bounds:ident) => {
                 for e in &mut $group {
@@ -260,6 +295,7 @@ impl Entities {
                     if e.base_tick(world, env, mob, height, &mut self.sounds) {
                         deaths.push((mob, e.death_drops(mob)));
                     }
+                    shed.append(&mut e.shed);
                 }
             };
         }
@@ -286,6 +322,17 @@ impl Entities {
         );
         for (mob, d) in deaths {
             self.drop_loot(mob, d, Attacker::None);
+        }
+        self.spawn_shed(shed);
+    }
+    /// Spawns chainlinks that armored zombies shed this tick.
+    pub(super) fn spawn_shed(&mut self, shed: Vec<(DVec3, DVec3)>) {
+        for (position, velocity) in shed {
+            self.spawn(
+                EntityKind::Dropped(ItemStack::new(16503, 1)),
+                position,
+                velocity,
+            );
         }
     }
 }

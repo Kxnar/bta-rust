@@ -245,6 +245,7 @@ impl Sim {
                     .ensure_chunk(column(p))
                     .map_err(|_| "Could not load chunk")?;
                 let id = self.entities.spawn_extended(k, p, DVec3::ZERO);
+                self.entities.spawn_init(&self.world, id);
                 Ok(format!("Summoned {} ({id})", k.key()))
             }
             ["kill"] => {
@@ -262,8 +263,13 @@ impl Sim {
             ["gamerule", name, rest @ ..] if rest.len() <= 1 => {
                 let default = match *name {
                     "keepInventory" | "doInstantHealing" | "treecapitator" => false,
-                    "allowSleeping" | "mobGriefing" | "doWeatherCycle" | "doDaylightCycle"
-                    | "doMobSpawning" => true,
+                    "allowSleeping"
+                    | "mobGriefing"
+                    | "doWeatherCycle"
+                    | "doDaylightCycle"
+                    | "doMobSpawning"
+                    | "doMobGriefing"
+                    | "doExplosionGriefing" => true,
                     _ => return Err("Unknown game rule"),
                 };
                 if let Some(value) = rest.first() {
@@ -285,6 +291,21 @@ impl Sim {
             }
             _ => Err("Unknown command or invalid arguments. Use /help."),
         }
+    }
+    /// A `GameRuleInteger`, saved as an int.
+    pub(super) fn rule_int(&self, name: &str, default: i32) -> i32 {
+        match self
+            .game_rules
+            .get(name)
+            .or_else(|| self.world.storage.as_ref()?.level.game_rules.get(name))
+        {
+            Some(Tag::Int(n)) => *n,
+            _ => default,
+        }
+    }
+    /// `playerItemDespawnDelay` (seconds) in ticks.
+    pub(super) fn player_item_lifetime(&self) -> u32 {
+        self.rule_int("playerItemDespawnDelay", 720).max(0) as u32 * 20
     }
     pub(super) fn rule_or(&self, name: &str, default: bool) -> bool {
         self.game_rules

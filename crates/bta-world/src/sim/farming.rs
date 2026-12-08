@@ -121,6 +121,8 @@ impl Sim {
             .filter(|c| c.x.abs_diff(active.x) <= 8 && c.z.abs_diff(active.z) <= 8)
             .collect();
         chunks.sort_unstable();
+        // GameRules.RANDOM_TICK_SPEED, 4 by default.
+        let random_ticks = self.rule_int("randomTickSpeed", 4);
         for c in chunks {
             self.random_lcg = self.random_lcg.wrapping_mul(3).wrapping_add(1013904223);
             if self.cave_sound_counter == 0 {
@@ -146,7 +148,7 @@ impl Sim {
                 }
             }
             for section in 0..16 {
-                for _ in 0..3 {
+                for _ in 0..random_ticks {
                     self.random_lcg = self.random_lcg.wrapping_mul(3).wrapping_add(1013904223);
                     let v = self.random_lcg >> 2;
                     // The Java expression masks with (15 + section * 16).
@@ -640,7 +642,12 @@ impl Sim {
             self.world.set_block(foot, AIR, 0);
             self.award("sleep_nether");
             self.feedback.push("The bed exploded.".into());
-            self.explode(effects::center(p), 5.);
+            // BlockLogicBed: a flaming blast with no exploder.
+            let blast = crate::entities::Blast {
+                source: crate::entities::BlastSource::World,
+                flaming: true,
+            };
+            self.explode_from(effects::center(p), 5., blast);
             return;
         }
         let center = effects::center(head);
