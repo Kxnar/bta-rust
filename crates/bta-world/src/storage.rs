@@ -197,10 +197,21 @@ impl WorldStorage {
     pub fn open_dimension(path: impl AsRef<Path>, dim: i32) -> io::Result<Self> {
         let root = path.as_ref().to_owned();
         let dim = Self::stored_dimension(&root, dim)?;
+        let mut dimension = DimensionData::from_world_dir(&root, dim)?;
+        // Java `DimensionData.fromCompoundTag` replaces an unregistered type
+        // with `WorldTypeGroups.DEFAULT` for the dimension (SAVE-21).
+        if dimension.world_type.parse::<WorldType>().is_err() {
+            let kind = if dim == 0 {
+                WorldType::OverworldExtended
+            } else {
+                WorldType::Nether
+            };
+            dimension.world_type = kind.key().into();
+        }
         Ok(Self {
             io_gate: save_gate(&root)?,
             level: LevelData::from_world_dir(&root)?,
-            dimension: DimensionData::from_world_dir(&root, dim)?,
+            dimension,
             root,
             dim,
         })

@@ -940,3 +940,24 @@ fn corrupt_player_file_uses_the_embedded_player() -> anyhow::Result<()> {
     assert_eq!(sim.player.health, 17);
     Ok(())
 }
+
+/// SAVE-21: an unregistered saved world type opens as the dimension default.
+#[test]
+fn unknown_world_type_opens_as_the_default() -> anyhow::Result<()> {
+    use bta_core::nbt::NbtTag as Tag;
+    let tmp = Temp::new()?;
+    World::create_new(&tmp.0, "Unknown", FLAT_ORIGIN_SEED, WorldType::Flat)?;
+    let path = tmp.0.join("dimensions/0/dimension.dat");
+    let (name, mut dim) = bta_core::nbt::read_gzip_file(&path)?;
+    let Tag::Compound(root) = &mut dim else {
+        anyhow::bail!("bad dimension.dat");
+    };
+    let Some(Tag::Compound(data)) = root.get_mut("Data") else {
+        anyhow::bail!("missing Data");
+    };
+    data.insert("WorldType".into(), Tag::String("example:unknown".into()));
+    bta_core::nbt::write_gzip_file(&path, &name, &dim)?;
+    let w = World::open_save_dir(&tmp.0)?;
+    assert_eq!(w.generator.world_type, WorldType::OverworldExtended);
+    Ok(())
+}
