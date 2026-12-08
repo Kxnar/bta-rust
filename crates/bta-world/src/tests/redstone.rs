@@ -532,3 +532,172 @@ fn closed_powered_trapdoor_reopens_on_a_new_source() {
     step(&mut sim, 2);
     assert_eq!(sim.world.meta(door) & 4, 4);
 }
+
+/// Load one stack into an east-facing dispenser, power it with a lever and
+/// run five ticks. Returns the simulation and the dispenser position.
+fn dispense_once(stack: Option<ItemStack>) -> (Sim, BlockPos, Vec<(BlockPos, &'static str)>) {
+    use crate::containers::Container;
+    let mut sim = loaded(1);
+    let d = p(4, 7, 6);
+    sim.world.set_block(d, DISPENSER, 5);
+    let mut slots = [None; 9];
+    slots[0] = stack;
+    sim.world.set_container(d, Container::Dispenser(slots));
+    sim.drain_particles();
+    sim.world
+        .set_block(d.offset(Direction::West), LEVER_COBBLE_STONE, 21);
+    let mut sounds = Vec::new();
+    for _ in 0..5 {
+        sim.step(Default::default()).unwrap();
+        sounds.extend_from_slice(sim.interaction_sounds());
+    }
+    (sim, d, sounds)
+}
+fn dispenser_slot(sim: &Sim, d: BlockPos) -> Option<ItemStack> {
+    match sim.world.container(d) {
+        Some(crate::containers::Container::Dispenser(slots)) => slots[0],
+        _ => None,
+    }
+}
+fn extended(sim: &Sim, kind: WorldEntityKind) -> Vec<crate::entities::WorldEntity> {
+    sim.entities
+        .extended_entities()
+        .filter(|e| e.pose.kind == kind)
+        .collect()
+}
+
+// RED-08: an explosive charge is fired as a cannonball.
+#[test]
+fn dispenser_fires_explosive_charges() {
+    let (sim, d, _) = dispense_once(Some(ItemStack::new(16505, 2)));
+    assert_eq!(extended(&sim, WorldEntityKind::Cannonball).len(), 1);
+    assert_eq!(dispenser_slot(&sim, d), Some(ItemStack::new(16505, 1)));
+    assert!(dropped(&sim).is_empty());
+}
+
+// RED-19: purple and flaming arrows are ejected, not fired.
+#[test]
+fn dispenser_ejects_purple_and_flaming_arrows() {
+    for id in [16517, 16568] {
+        let (sim, _, _) = dispense_once(Some(ItemStack::new(id, 1)));
+        assert_eq!(dropped(&sim), [ItemStack::new(id, 1)], "{id}");
+        assert!(
+            sim.entities.extended_entities().all(|e| !matches!(
+                e.pose.kind,
+                WorldEntityKind::PurpleArrow | WorldEntityKind::FlamingArrow
+            )),
+            "{id}"
+        );
+    }
+}
+
+// RED-24: the endless quiver fires a purple arrow and stays.
+#[test]
+fn dispenser_fires_from_the_endless_quiver() {
+    let (sim, d, _) = dispense_once(Some(ItemStack::new(16501, 1)));
+    assert_eq!(extended(&sim, WorldEntityKind::PurpleArrow).len(), 1);
+    assert_eq!(dispenser_slot(&sim, d), Some(ItemStack::new(16501, 1)));
+    assert!(dropped(&sim).is_empty());
+}
+
+// RED-33: a quiver fires one stored arrow until its metadata reaches 192.
+#[test]
+fn dispenser_fires_from_a_quiver() {
+    let mut quiver = ItemStack::new(16508, 1);
+    quiver.meta = 10;
+    let (sim, d, _) = dispense_once(Some(quiver));
+    assert_eq!(extended(&sim, WorldEntityKind::Arrow).len(), 1);
+    quiver.meta = 11;
+    assert_eq!(dispenser_slot(&sim, d), Some(quiver));
+    quiver.meta = 192;
+    let (sim, d, _) = dispense_once(Some(quiver));
+    assert!(extended(&sim, WorldEntityKind::Arrow).is_empty());
+    assert_eq!(dispenser_slot(&sim, d), Some(quiver));
+    assert!(dropped(&sim).is_empty());
+}
+
+// RED-18: a spawner wand spawns its mob (a pig by default) and stays.
+#[test]
+fn dispenser_uses_a_spawner_wand() {
+    let (sim, d, _) = dispense_once(Some(ItemStack::new(16536, 1)));
+    let pigs = sim
+        .entities
+        .render_states()
+        .filter(|e| e.kind == EntityKind::Passive(crate::entities::MobKind::Pig))
+        .count();
+    assert_eq!(pigs, 1);
+    assert_eq!(dispenser_slot(&sim, d), Some(ItemStack::new(16536, 1)));
+    assert!(dropped(&sim).is_empty());
+}
+
+// RED-09: arrows carry a six-fold heading scatter and ejected items a
+// random speed, so neither leaves along the bare axis.
+#[test]
+fn dispenser_output_is_scattered() {
+    let (sim, _, _) = dispense_once(Some(ItemStack::new(16390, 1)));
+    let arrow = &extended(&sim, WorldEntityKind::Arrow)[0];
+    assert_ne!(arrow.velocity.z, 0.);
+    // The old fixed ejection velocity had no sideways part.
+    let (sim, d, _) = dispense_once(Some(ItemStack::new(DIRT, 1)));
+    let z = sim
+        .entities
+        .render_states()
+        .find(|e| matches!(e.kind, EntityKind::Dropped(_)))
+        .map(|e| e.position.z)
+        .unwrap();
+    assert_ne!(z, f64::from(d.z) + 0.5);
+}
+
+// RED-20: distinct cues for empty, ejecting and firing activations, and
+// smoke for nonempty ones.
+#[test]
+fn dispenser_sounds_and_smoke() {
+    let (mut sim, d, sounds) = dispense_once(None);
+    assert!(sounds.contains(&(d, "tile.dispenser.click")));
+    assert!(
+        !sim.drain_particles()
+            .iter()
+            .any(|e| e.kind == crate::sim::ParticleKind::Smoke)
+    );
+    let (mut sim, d, sounds) = dispense_once(Some(ItemStack::new(DIRT, 1)));
+    assert!(sounds.contains(&(d, "tile.dispenser.eject")));
+    let smoke = sim
+        .drain_particles()
+        .iter()
+        .filter(|e| e.kind == crate::sim::ParticleKind::Smoke)
+        .count();
+    assert_eq!(smoke, 10);
+    let (_, d, sounds) = dispense_once(Some(ItemStack::new(16390, 1)));
+    assert!(sounds.contains(&(d, "tile.dispenser.fire")));
+}
+
+// RED-23: sneaking with an item in hand skips note-block and timer use.
+#[test]
+fn sneaking_with_an_item_skips_note_block_and_timer_use() {
+    // Use changes the pitch of a note block and the delay bits of a timer.
+    for (id, meta, mask) in [(NOTE_BLOCK, 0, 63), (512, 0, 12)] {
+        let (mut sim, block) = facing_ore(id);
+        sim.world.set_block(block, id, meta);
+        sim.world.set_block(block.offset(Direction::Down), STONE, 0);
+        sim.inventory.slots[0] = Some(ItemStack::new(16390, 1));
+        let sneak = InputFrame {
+            sneak: true,
+            ..Default::default()
+        };
+        sim.step(sneak.clone()).unwrap();
+        sim.step(InputFrame {
+            use_pressed: true,
+            ..sneak.clone()
+        })
+        .unwrap();
+        assert_eq!(sim.world.meta(block) & mask, meta, "{id} with an item");
+        // An empty hand still uses the block while sneaking.
+        sim.inventory.slots[0] = None;
+        sim.step(InputFrame {
+            use_pressed: true,
+            ..sneak
+        })
+        .unwrap();
+        assert_ne!(sim.world.meta(block) & mask, meta, "{id} empty-handed");
+    }
+}

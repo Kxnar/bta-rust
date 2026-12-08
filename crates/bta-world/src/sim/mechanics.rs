@@ -227,13 +227,10 @@ impl Sim {
             }
         }
         let Some(i) = chosen else {
-            self.sounds.push((p, "random.click"));
+            self.sounds.push((p, "tile.dispenser.click"));
             return;
         };
-        let mut item = slots[i].unwrap();
-        item.count = 1;
-        inventory::consume(&mut slots[i], 1);
-        self.world.set_container(p, Container::Dispenser(slots));
+        let item = slots[i].unwrap();
         let dir = Direction::ALL
             .get(usize::from(m & 7))
             .copied()
@@ -241,24 +238,110 @@ impl Sim {
         let (x, y, z) = dir.normal();
         let axis = DVec3::new(x.into(), y.into(), z.into());
         let origin = super::effects::center(p) + axis * 0.6;
-        use crate::entities::WorldEntityKind::*;
-        let projectile = match item.id {
-            16390 => Some(Arrow),
-            16507 => Some(GoldenArrow),
-            16517 => Some(PurpleArrow),
-            16568 => Some(FlamingArrow),
-            16472 => Some(Egg),
-            16460 => Some(Snowball),
-            AMMO_PEBBLE => Some(Pebble),
-            _ => None,
+        // Projectile.setHeading(dir + 0.1 up, 1.1, 6.0) draws its scatter
+        // from the projectile's own random, not the world's.
+        let mut aim = bta_core::rng::JavaRandom::new(
+            (self.ticks as i64).wrapping_mul(31)
+                ^ i64::from(p.x) << 20
+                ^ i64::from(p.z) << 4
+                ^ i64::from(p.y),
+        );
+        let mut heading = || {
+            let v = axis + DVec3::Y * 0.1;
+            let v = v / f64::from(v.length() as f32);
+            let scatter = DVec3::new(
+                aim.next_gaussian(),
+                aim.next_gaussian(),
+                aim.next_gaussian(),
+            );
+            (v + scatter * (0.0075 * 6.)) * f64::from(1.1f32)
         };
-        if let Some(kind) = projectile {
-            self.entities
-                .spawn_extended(kind, origin, axis * 1.1 + DVec3::Y * 0.1);
-        } else {
-            self.drop_stack(item, origin, axis * 0.2 + DVec3::Y * 0.2);
+        use crate::entities::WorldEntityKind::*;
+        // BlockLogicDispenser.dispenseItem: IDispensable items run their own
+        // callback; only plain and golden arrows and explosive charges are
+        // fired directly; everything else is ejected.
+        let (fired, consumed) = match item.id {
+            16460 | 16472 | AMMO_PEBBLE | 16390 | 16507 | 16505 => {
+                let kind = match item.id {
+                    16460 => Snowball,
+                    16472 => Egg,
+                    AMMO_PEBBLE => Pebble,
+                    16390 => Arrow,
+                    16507 => GoldenArrow,
+                    _ => Cannonball,
+                };
+                self.entities.spawn_extended(kind, origin, heading());
+                (true, true)
+            }
+            // ItemQuiverEndless: a purple arrow; the quiver stays.
+            16501 => {
+                self.entities.spawn_extended(PurpleArrow, origin, heading());
+                (true, false)
+            }
+            // ItemQuiver: one stored arrow while the metadata is below 192.
+            16508 => {
+                if item.meta < 192 {
+                    self.entities.spawn_extended(Arrow, origin, heading());
+                    if let Some(s) = slots[i].as_mut() {
+                        s.meta += 1;
+                    }
+                }
+                (true, false)
+            }
+            // ItemWandSpawner: spawns its mob half a block further out and
+            // stays. Rust stacks carry no entity selection, so this is the
+            // default pig.
+            16536 => {
+                self.entities.spawn(
+                    crate::entities::EntityKind::Passive(crate::entities::MobKind::Pig),
+                    origin + axis * 0.5,
+                    DVec3::ZERO,
+                );
+                (true, false)
+            }
+            _ => {
+                let up = dir == Direction::Up;
+                let at = origin + DVec3::Y * if up { 0.25 } else { -0.3 };
+                let r = self.drop_rng.next_double() * 0.1 + 0.2;
+                let mut v = DVec3::new(
+                    axis.x * r,
+                    axis.y + if up { -0.65 } else { 0.2 },
+                    axis.z * r,
+                );
+                v.x += self.drop_rng.next_gaussian() * 0.0075 * 6.;
+                v.y += self.drop_rng.next_gaussian() * 0.0075 * 6.;
+                v.z += self.drop_rng.next_gaussian() * 0.0075 * 6.;
+                let mut one = item;
+                one.count = 1;
+                self.drop_stack(one, at, v);
+                (false, true)
+            }
+        };
+        if consumed {
+            inventory::consume(&mut slots[i], 1);
         }
-        self.sounds.push((p, "random.click"));
+        self.world.set_container(p, Container::Dispenser(slots));
+        self.sounds.push((
+            p,
+            if fired {
+                "tile.dispenser.fire"
+            } else {
+                "tile.dispenser.eject"
+            },
+        ));
+        // Level event 2000: ten smoke puffs drawn from the world random.
+        let center = super::effects::center(p) + axis * 0.6;
+        for _ in 0..10 {
+            // The puff speed draw comes first.
+            self.drop_rng.next_double();
+            let fx = center.x + axis.x * 0.01 + (self.drop_rng.next_double() - 0.5) * axis.z * 0.5;
+            let fy = center.y + axis.y * 0.01 + (self.drop_rng.next_double() - 0.5) * axis.y * 0.5;
+            let fz = center.z + axis.z * 0.01 + (self.drop_rng.next_double() - 0.5) * axis.x * 0.5;
+            for _ in 0..3 {
+                self.drop_rng.next_gaussian();
+            }
+            self.particle(ParticleKind::Smoke, DVec3::new(fx, fy, fz));
+        }
     }
 }
 

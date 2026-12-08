@@ -381,19 +381,20 @@ impl Sim {
         let id = self.world.block(p);
         let meta = self.world.meta(p);
         let carrying = self.player.held_object.is_some();
+        // PlayerController.useOrPlaceItemStackOnTile: Block.onInteracted runs
+        // unless sneaking with an item (or while carrying a held object).
+        let block_use = !self.player.crouched || !carrying && self.inventory.held().is_none();
         if self.player.crouched && self.inventory.held().is_none() && self.pickup_tile(p) {
             return;
         }
         if !carrying && (self.use_sign(p) || self.paint_block(p))
-            || (!carrying || !self.player.crouched) && self.use_special_tile(p)
+            || block_use && self.use_special_tile(p)
         {
             return;
         }
         // RED-22: BlockLogicOreRedstone.onInteracted lights the ore and
         // returns false, so the held item's use continues.
-        if matches!(id, 390..=394 | 400..=404)
-            && !(self.player.crouched && self.inventory.held().is_some())
-        {
+        if matches!(id, 390..=394 | 400..=404) && block_use {
             // Without a held block: swing, step sound (one world-random
             // pitch draw) and two fizzes.
             if !self.inventory.held().is_some_and(|s| s.id < 16384) {
@@ -416,7 +417,8 @@ impl Sim {
         if !carrying && (self.vehicle_item(p, hit.face) || self.farm_use(p, hit.face)) {
             return;
         }
-        if id == NOTE_BLOCK && !(carrying && self.player.crouched) {
+        // RED-23: sneaking with an item skips the note block.
+        if id == NOTE_BLOCK && block_use {
             let note = match self.world.container(p) {
                 Some(Container::NoteBlock { note }) => note,
                 _ => meta & 63,
