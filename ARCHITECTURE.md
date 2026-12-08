@@ -1,5 +1,9 @@
 # Architecture
 
+This document describes how bta-rust is put together: the crates, how a tick
+and a frame move through them, and which threads exist. For build and
+contribution instructions see [CONTRIBUTING.md](CONTRIBUTING.md).
+
 ## Crates
 
 Arrows point from a crate to the crates it depends on.
@@ -23,6 +27,18 @@ graph TD
     assets --> core
 ```
 
+As a list:
+
+| Crate | Depends on |
+| --- | --- |
+| `bta-core` | nothing internal |
+| `bta-assets` | `bta-core` |
+| `bta-prepare` | `bta-core`, `bta-assets` |
+| `bta-audio` | `bta-core`, `bta-assets` |
+| `bta-world` | `bta-core` |
+| `bta-render` | `bta-core`, `bta-assets`, `bta-world` |
+| `bta-game` | all of the above |
+
 `bta-core` and `bta-world` have no GPU, window or audio dependencies, so world
 generation, simulation and saves can be tested and benchmarked without a
 display. `bta-world` does not know about assets either; it works from the
@@ -36,7 +52,7 @@ display. `bta-world` does not know about assets either; it works from the
   `java/BtaExporter.java` against the JAR to dump the registries as JSON, and
   writes the binary cache.
 - **bta-assets**: loads the prepared cache from
-  `$XDG_CACHE_HOME/bta-rust/v8.0.1/` (the asset loader checks the cache format)
+  `$XDG_CACHE_HOME/bta-rust/v8.0.1/` (cache format version 4, checked on load)
   and builds the block texture array, block models, entity `.geo.json` models,
   fonts, GUI sprites, colormaps and the sound index.
 - **bta-world**: the authoritative simulation (`Sim`) at 20 ticks per second,
