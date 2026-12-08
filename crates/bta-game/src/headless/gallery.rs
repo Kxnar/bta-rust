@@ -468,6 +468,8 @@ pub(crate) fn render(
             config: &mut cfg,
             sim: s.with_sim.then_some(&sim),
             assets: &assets,
+            subtitles: &[],
+            controllers: &[],
             icon: &icon,
             measure: &measure,
             info: &info,
@@ -487,7 +489,9 @@ pub(crate) fn render(
             |id| r.item_icon_layer(id),
             gui.shows_hand(),
         );
-        let frame = sample.world_frame(view, &sim, rd, gui.shows_hand());
+        let mut frame = sample.world_frame(view, &sim, rd, gui.shows_hand());
+        crate::app::apply_visibility_settings(&mut frame, &cfg, Some(&sim));
+        crate::app::apply_post_settings(&mut frame, &cfg, &sim);
         r.render_frame(&frame, &list)?;
         let path = dir.join(format!("{}.png", s.name));
         r.capture_screenshot_png(&path)?;

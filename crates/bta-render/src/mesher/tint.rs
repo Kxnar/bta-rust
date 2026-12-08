@@ -27,7 +27,10 @@ pub(super) fn tint_palette(
         "overworld_fall",
         "overworld_winter",
     ];
-    let (maps, t) = if let Some(fixed) = season.fixed {
+    let (maps, t) = if season.default_colormap {
+        let m = colormaps.get(name, "default");
+        ([m, m], 0.)
+    } else if let Some(fixed) = season.fixed {
         let m = colormaps.get(name, variants[fixed as usize]);
         ([m, m], 0.0f32)
     } else {

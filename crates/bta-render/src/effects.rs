@@ -41,16 +41,20 @@ pub struct LightningBolt {
     pub seed: i64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ParticleKind {
-    /// Block break / hit fragment. `piece` picks one of the 4x4 sub-tiles.
+    /// Block fragment with a shared U/V origin in the interval [0, 0.75).
     BlockBreak {
         block: u16,
         meta: u8,
-        piece: u8,
+        uv_offset: f32,
     },
     Smoke,
     LargeSmoke,
+    DeathPuff,
+    SlimeChunk {
+        uv: [f32; 2],
+    },
     Explosion,
     Flame,
     SoulFlame,
@@ -99,6 +103,31 @@ pub struct ScreenEffects {
     pub in_lava: bool,
     /// Carved pumpkin helmet: `misc/pumpkinblur.png` over the screen.
     pub pumpkin: bool,
+    /// `WorldRenderer.getViewMatrix` nausea warp: the lerped `timeInPortal`, or 0
+    /// when `GameSettings.SCREEN_MOTION_EFFECTS` is off.
+    pub portal_warp: f32,
+    /// `WorldRenderer.tick + partialTick`, the warp's spin phase.
+    pub warp_ticks: f32,
+}
+
+impl ScreenEffects {
+    /// `getViewMatrix`: with `f = 5 / (t² + 5) - 0.04 t`, squared, rotate by
+    /// `(tick + pt) * 20°` about `(0, √½, √½)`, scale X by `1 / f`, rotate back.
+    pub fn portal_warp_matrix(&self) -> Option<glam::Mat4> {
+        let t = self.portal_warp;
+        if t <= 0. {
+            return None;
+        }
+        let f = 5. / (t * t + 5.) - t * 0.04;
+        let f = f * f;
+        let axis = glam::Vec3::new(0., 1., 1.).normalize();
+        let a = (self.warp_ticks * 20.).to_radians();
+        Some(
+            glam::Mat4::from_axis_angle(axis, a)
+                * glam::Mat4::from_scale(glam::Vec3::new(1. / f, 1., 1.))
+                * glam::Mat4::from_axis_angle(axis, -a),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -169,6 +198,10 @@ impl Default for PlayerModel {
 pub enum EntityAppearance {
     Dropped(ItemStack),
     Passive(MobKind),
+    Sheep {
+        color: u8,
+        sheared: bool,
+    },
     Hostile(HostileKind),
     /// `size` is 1, 2 or 4; `squish` is `MobSlime.squishAmount`.
     Slime {
@@ -248,6 +281,22 @@ pub enum EntityAppearance {
     Player(Box<PlayerModel>),
 }
 
+impl EntityAppearance {
+    pub(crate) fn from_saved(kind: EntityKind, data: &bta_core::nbt::Compound) -> Self {
+        use bta_core::nbt::NbtTag;
+        if kind == EntityKind::Passive(MobKind::Sheep) {
+            let color = match data.get("Color") {
+                Some(NbtTag::Byte(v)) => *v as u8 & 15,
+                _ => 0,
+            };
+            let sheared = matches!(data.get("Sheared"), Some(NbtTag::Byte(v)) if *v != 0);
+            Self::Sheep { color, sheared }
+        } else {
+            kind.into()
+        }
+    }
+}
+
 impl From<EntityKind> for EntityAppearance {
     fn from(kind: EntityKind) -> Self {
         match kind {
@@ -261,6 +310,8 @@ impl From<EntityKind> for EntityAppearance {
 pub enum TileEntityKind {
     /// `rotation` is the standing sign's 0..15 metadata or the wall facing 2..5.
     Sign {
+        ink: u8,
+        glowing: bool,
         lines: [String; 4],
         wall: bool,
         rotation: u8,
@@ -272,6 +323,12 @@ pub enum TileEntityKind {
         lid_angle: f32,
         facing: u8,
         double: bool,
+    },
+    Statue {
+        material: &'static str,
+        facing: u8,
+        pose: u8,
+        armor: [Option<ArmorMaterial>; 4],
     },
     /// BTA 8.0.1 custom 24×16 flag (`TileEntityFlag`).
     Flag {
@@ -322,6 +379,10 @@ pub struct TileEntityRender {
 #[derive(Clone, Debug)]
 pub struct FrameEffects {
     pub dimension: Dimension,
+    /// Terrain mip levels requested by the player (0–4).
+    pub terrain_mipmap_levels: u8,
+    /// Use alpha-weighted mip generation instead of nearest decimation.
+    pub terrain_mipmap_smooth: bool,
     /// Block being mined and `curBlockDamageMP` progress 0..=1.
     pub breaking: Option<(BlockPos, f32)>,
     pub weather: WeatherState,
@@ -337,6 +398,7 @@ pub struct FrameEffects {
     pub animation_tick: Option<u64>,
     /// Draw ground shadow blobs (`misc/shadow.png`) under entities.
     pub entity_shadows: bool,
+    pub items_3d: bool,
     /// `World.skylightSubtracted` (`Sim::sky_darkness`): the night darkening plus
     /// `Weather.lightSubtracted` (rain 3, snow 1, storm 5). `None` derives it from
     /// the season clock alone (clear weather).
@@ -352,20 +414,105 @@ pub struct FrameEffects {
     pub display_gamma: f32,
     /// Java `GameSettings.COLORBLINDNESS_FIX` (`shaders/post/base.fsh`).
     pub colorblind: ColorblindMode,
+    pub post_processing: PostProcessing,
     /// Optional multiplier on the fixed 70° hand FOV (e.g. zoom key).
     pub hand_fov_scale: f32,
     /// Easy Bridge target block highlight box (`GameSettings.EASY_BRIDGE_OUTLINE`).
     pub easy_bridge_outline: Option<BlockPos>,
+    pub outline_visibility: f32,
+    pub fancy_sign_outlines: bool,
     /// Active orthographic camera for `ScreenPhotoMode`.
     pub photo_ortho: Option<OrthoCamera>,
     /// Rainbow opacity `0..=1` when a rainbow is visible after rain.
     pub rainbow_alpha: f32,
+    /// The local player's `Player.PlayerConfig` (Options → Player).
+    pub player_skin: PlayerSkin,
+    /// Debug-page wireframes (`SHOW_CHUNK_BORDERS`, `SHOW_COLLISION_BOXES`): world
+    /// space line segments with their colour, drawn after the selection outline.
+    pub debug_lines: Vec<([glam::Vec3; 2], [u8; 4])>,
+}
+
+/// Per-frame world post-processing parameters. Color multipliers are expressed
+/// as deltas from neutral so the default has no effect.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PostProcessing {
+    pub brightness: f32,
+    pub contrast: f32,
+    pub exposure: f32,
+    pub saturation: f32,
+    pub channels: [f32; 3],
+    pub heat_haze: f32,
+    pub time: f32,
+    pub bloom: u8,
+    pub fxaa: bool,
+}
+
+impl PostProcessing {
+    pub(crate) fn active(self) -> bool {
+        self.fxaa
+            || self.bloom > 0
+            || self.heat_haze > 0.0
+            || [
+                self.brightness,
+                self.contrast,
+                self.exposure,
+                self.saturation,
+            ] != [0.0; 4]
+            || self.channels != [0.0; 3]
+    }
+}
+
+/// `Player.PlayerConfig` toggles the renderer reads: `MobRendererPlayer` hides
+/// the outer-layer bones and `ItemRenderer` mirrors the first-person hand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PlayerSkin {
+    pub left_handed: bool,
+    pub cape: bool,
+    pub hat: bool,
+    pub jacket: bool,
+    pub sleeve_left: bool,
+    pub sleeve_right: bool,
+    pub pant_left: bool,
+    pub pant_right: bool,
+}
+
+impl Default for PlayerSkin {
+    fn default() -> Self {
+        Self {
+            left_handed: false,
+            cape: true,
+            hat: true,
+            jacket: true,
+            sleeve_left: true,
+            sleeve_right: true,
+            pant_left: true,
+            pant_right: true,
+        }
+    }
+}
+
+impl PlayerSkin {
+    /// `MobRendererPlayer.setupAnimations` / `drawFirstPersonHand`: whether a
+    /// `player` model bone is drawn.
+    pub fn bone_visible(&self, bone: &str) -> bool {
+        match bone {
+            "hat" => self.hat,
+            "jacket" => self.jacket,
+            "leftSleeve" => self.sleeve_left,
+            "rightSleeve" => self.sleeve_right,
+            "leftPant" => self.pant_left,
+            "rightPant" => self.pant_right,
+            _ => true,
+        }
+    }
 }
 
 impl Default for FrameEffects {
     fn default() -> Self {
         Self {
             dimension: Dimension::Overworld,
+            terrain_mipmap_levels: 0,
+            terrain_mipmap_smooth: true,
             breaking: None,
             weather: WeatherState::default(),
             lightning: Vec::new(),
@@ -376,15 +523,21 @@ impl Default for FrameEffects {
             preview_player: None,
             animation_tick: None,
             entity_shadows: false,
+            items_3d: false,
             sky_darkness: None,
             brightness_setting: None,
             lightmap_gamma: 0.,
             display_gamma: 0.5,
             colorblind: ColorblindMode::None,
+            post_processing: PostProcessing::default(),
             hand_fov_scale: 1.0,
             easy_bridge_outline: None,
+            outline_visibility: 0.25,
+            fancy_sign_outlines: true,
             photo_ortho: None,
             rainbow_alpha: 0.0,
+            player_skin: PlayerSkin::default(),
+            debug_lines: Vec::new(),
         }
     }
 }

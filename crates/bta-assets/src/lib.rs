@@ -14,6 +14,7 @@ pub(crate) mod item_hints;
 pub(crate) mod json_util;
 pub mod lang;
 pub mod models;
+pub mod packs;
 pub mod paths;
 pub mod sounds;
 
@@ -31,8 +32,8 @@ use serde::{Deserialize, Serialize};
 pub use atlas::{BlockTextureArray, RgbaImage};
 pub use colormap::{Colormap, Colormaps};
 pub use entity_geo::{CubeUv, EntityBone, EntityCube, EntityGeoLibrary, EntityModel};
-pub use font::{FontMetrics, GlyphInfo};
-pub use gui_sprites::{GuiSprites, SpriteScaling};
+pub use font::{FontChoice, FontMetrics, GlyphInfo};
+pub use gui_sprites::{GuiSprites, SpriteScaling, TooltipStyle};
 pub use item_hints::{ItemRenderHint, ItemRenderHints};
 pub use lang::Lang;
 pub use models::{Archetype, BakedModel, BlockVisual, BlockVisualLookup, ModelLibrary, TintSource};
@@ -43,7 +44,6 @@ pub use sounds::SoundIndex;
 /// names are kept so packs that still ship them work.
 pub(crate) const EAGER_GUI_TEXTURES: &[&str] = &[
     "background.png",
-    "font/default/font_00.png",
     "ascii.png",
     "gui.png",
     "icons.png",
@@ -80,6 +80,8 @@ pub struct GameplayAssetsIndex {
 /// Everything the game needs from a prepared cache.
 #[derive(Debug)]
 pub struct PreparedAssets {
+    pub chat_colors: [[u8; 4]; 16],
+    pub sign_colors: [[u8; 4]; 16],
     pub cache_dir: PathBuf,
     pub manifest: PreparedManifest,
     pub registry: RegistryBundle,
@@ -92,6 +94,7 @@ pub struct PreparedAssets {
     pub gui: BTreeMap<String, RgbaImage>,
     /// `FontDefault` glyph metrics (`font.txt` + `glyph_sizes.bin`).
     pub font: FontMetrics,
+    alternate_fonts: std::sync::OnceLock<(font::AlternateFonts, Vec<RgbaImage>)>,
     /// Core GUI/HUD/sky sprites, font pages, and the title background list.
     pub gui_sprites: GuiSprites,
     /// Entity `.geo.json` models and primary mob textures.
@@ -225,8 +228,18 @@ impl PreparedAssets {
             (bins, side, ui)
         });
         let (registry, models, (atlas, baked)) = bins?;
-        let (gameplay, colormaps, gui, side_time) = side?;
+        let (gameplay, colormaps, mut gui, side_time) = side?;
         let (font, gui_sprites, entity_geo, item_hints, ui_time) = ui??;
+        const FIRST_FONT_PAGE: &str = "font/default/font_00.png";
+        let first_page = gui_sprites
+            .font_pages
+            .first()
+            .filter(|page| page.width > 0)
+            .cloned()
+            .or_else(|| RgbaImage::load(&assets.join("textures/gui").join(FIRST_FONT_PAGE)).ok());
+        if let Some(page) = first_page {
+            gui.insert(FIRST_FONT_PAGE.to_owned(), page);
+        }
         timings.ui_assets = ui_time;
         timings.binaries = t0.elapsed();
         timings.side_assets = side_time;
@@ -243,7 +256,9 @@ impl PreparedAssets {
             registry.blocks.len(),
             atlas.layers
         );
-        Ok(Self {
+        let mut assets = Self {
+            chat_colors: [[255; 4]; 16],
+            sign_colors: [[0, 0, 0, 255]; 16],
             cache_dir,
             manifest,
             registry,
@@ -254,15 +269,36 @@ impl PreparedAssets {
             colormaps,
             gui,
             font,
+            alternate_fonts: Default::default(),
             gui_sprites,
             entity_geo,
             item_hints,
             splashes: gameplay.splashes,
             gameplay_sprites: gameplay.sprites,
             timings,
-        })
+        };
+        if let Ok(colors) = assets.color_palette("misc/colors_chat.png") {
+            assets.chat_colors = colors;
+        }
+        if let Ok(colors) = assets.color_palette("misc/colors_signs.png") {
+            assets.sign_colors = colors;
+        }
+        Ok(assets)
     }
 
+    /// BlockColorCustom.getFallbackColor uses the default colormap at (1.0, 0.7).
+    /// Applied to the foliage sprite when shown as an item instead of in the world.
+    pub fn flat_plant_item_color(&self, id: u16) -> [u8; 4] {
+        if self.visuals.get(usize::from(id), 0).tint != TintSource::Grass {
+            return [255; 4];
+        }
+        self.colormaps
+            .get("grass", "default")
+            .map_or([255; 4], |map| {
+                let c = map.sample(1.0, 0.7);
+                [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]
+            })
+    }
     /// Item renders as a 3D block model (`ItemModelBlock` + `shouldItemRender3d`).
     pub fn item_is_render_3d(&self, item_id: u16) -> bool {
         self.item_hints.is_render_3d(item_id)
@@ -288,6 +324,20 @@ impl PreparedAssets {
         self.item_hints.is_fullbright(item_id)
     }
 
+    /// Read a sixteen-entry horizontal BTA palette (Colors.fillColorArray).
+    pub fn color_palette(&self, path: &str) -> Result<[[u8; 4]; 16]> {
+        let image = self.load_texture(path)?;
+        anyhow::ensure!(
+            (image.width, image.height) == (16, 1),
+            "invalid palette dimensions for {path}"
+        );
+        let mut colors = [[255; 4]; 16];
+        for (out, rgba) in colors.iter_mut().zip(image.rgba.as_chunks::<4>().0) {
+            out.copy_from_slice(rgba);
+        }
+        Ok(colors)
+    }
+
     /// Load any texture under `textures/` on demand (e.g. `"gui/container/crafting.png"`).
     pub fn load_texture(&self, rel: &str) -> Result<RgbaImage> {
         if rel.contains("..") {
@@ -300,6 +350,36 @@ impl PreparedAssets {
                 .join("textures")
                 .join(rel),
         )
+    }
+
+    fn alternate_fonts(&self) -> &(font::AlternateFonts, Vec<RgbaImage>) {
+        self.alternate_fonts.get_or_init(|| {
+            font::AlternateFonts::load(
+                &self
+                    .cache_dir
+                    .join(paths::ASSETS_DIR)
+                    .join("textures/gui/font"),
+                self.gui_sprites.font_pages.len(),
+            )
+        })
+    }
+
+    /// Complete GPU layer order, including the optional monospace and Unicode faces.
+    pub fn font_texture_pages(&self) -> Vec<&RgbaImage> {
+        self.gui_sprites
+            .font_pages
+            .iter()
+            .chain(&self.alternate_fonts().1)
+            .collect()
+    }
+
+    pub fn font_glyph(&self, font: FontChoice, ch: char) -> Option<GlyphInfo> {
+        if font == FontChoice::Default
+            && let Some(glyph) = self.font.glyph(ch)
+        {
+            return Some(glyph);
+        }
+        self.alternate_fonts().0.glyph(&self.font, font, ch)
     }
 
     pub fn block_by_name(&self, namespace_id: &str) -> Option<&bta_core::registry::BlockDef> {

@@ -53,6 +53,11 @@ pub enum Container {
     Dispenser([Option<ItemStack>; 9]),
     Sign([String; 4]),
     Jukebox(Option<u16>),
+    Statue {
+        pose: u8,
+        armor: [Option<ItemStack>; 4],
+        held: Option<ItemStack>,
+    },
     MobSpawner {
         entity_id: String,
         delay: i16,
@@ -61,6 +66,14 @@ pub enum Container {
 impl Container {
     pub(crate) fn empty(id: u16) -> Option<Self> {
         match id {
+            1010 | 1012 | 1014 | 1016 | 1018 | 1020 | 1075 | 1077 | 1079 | 1081 => {
+                Some(Self::Statue {
+                    pose: 0,
+                    armor: [None; 4],
+                    held: None,
+                })
+            }
+
             900 => Some(Self::Basket {
                 items: Default::default(),
             }),
@@ -223,6 +236,14 @@ impl Container {
             "minecraft:sign" | "Sign" => Some(Self::Sign(std::array::from_fn(|i| {
                 t.get_string(&format!("Text{}", i + 1)).unwrap_or("").into()
             }))),
+            "minecraft:statue_stone" => Some(Self::Statue {
+                pose: t
+                    .get_byte("Pose")
+                    .filter(|p| (0..=8).contains(p))
+                    .unwrap_or(0) as u8,
+                armor: decode_slot_list(t, "Armor"),
+                held: t.get("HeldItem").and_then(crate::save_state::stack),
+            }),
             "minecraft:mob_spawner" | "MobSpawner" => Some(Self::MobSpawner {
                 entity_id: t.get_string("EntityId").unwrap_or("minecraft:pig").into(),
                 delay: t.get_short("Delay").unwrap_or(20),
@@ -331,6 +352,42 @@ impl Container {
                 }
                 "minecraft:sign"
             }
+            Self::Statue { pose, armor, held } => {
+                fields.insert("Pose".into(), Tag::Byte(*pose as i8));
+                let previous = old
+                    .and_then(|tag| tag.get_list("Armor"))
+                    .unwrap_or_default();
+                let items = armor
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(slot, item)| {
+                        let item = (*item)?;
+                        let original = previous
+                            .iter()
+                            .find(|tag| tag.get_byte("Slot") == Some(slot as i8));
+                        let mut entry = crate::save_state::write_stack(item, original);
+                        entry.insert("Slot".into(), Tag::Byte(slot as i8));
+                        Some(Tag::Compound(entry))
+                    })
+                    .collect();
+                fields.insert(
+                    "Armor".into(),
+                    Tag::List {
+                        elem_tag: 10,
+                        items,
+                    },
+                );
+                if let Some(item) = held {
+                    let original = old.and_then(|tag| tag.get("HeldItem"));
+                    fields.insert(
+                        "HeldItem".into(),
+                        Tag::Compound(crate::save_state::write_stack(*item, original)),
+                    );
+                } else {
+                    fields.remove("HeldItem");
+                }
+                "minecraft:statue_stone"
+            }
             Self::MobSpawner { entity_id, delay } => {
                 fields.insert("Delay".into(), Tag::Short(*delay));
                 fields.insert("EntityId".into(), Tag::String(entity_id.clone()));
@@ -402,8 +459,12 @@ pub(crate) fn position(t: &Tag) -> Option<BlockPos> {
 }
 
 pub(crate) fn decode_slots<const N: usize>(t: &Tag) -> [Option<ItemStack>; N] {
+    decode_slot_list(t, "Items")
+}
+
+fn decode_slot_list<const N: usize>(t: &Tag, key: &str) -> [Option<ItemStack>; N] {
     let mut out = [None; N];
-    for v in t.get_list("Items").unwrap_or_default() {
+    for v in t.get_list(key).unwrap_or_default() {
         if let Some(slot) = v
             .get_byte("Slot")
             .and_then(|i| out.get_mut(i as u8 as usize))

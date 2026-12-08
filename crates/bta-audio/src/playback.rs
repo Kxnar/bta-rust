@@ -7,11 +7,12 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bta_assets::SoundIndex;
+use bta_assets::sounds::SoundEvent;
 use bta_core::rng::JavaRandom;
 use rodio::mixer::Mixer;
 use rodio::{Decoder, OutputStreamBuilder, Sink, Source};
 
-use crate::{Controls, MAX_VOICES, PlayRequest, Request};
+use crate::{Controls, MAX_VOICES, PlayRequest, Request, SoundCategory};
 
 const UPDATE_INTERVAL: Duration = Duration::from_millis(10);
 type SoundBytes = Arc<[u8]>;
@@ -42,9 +43,9 @@ pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos() as i64);
     let mut rng = JavaRandom::new(seed);
-    let mut gain = controls.gain();
-    let mut music_gain = controls.music_gain();
+    let mut gains = controls.gains();
     let mut music: Option<Voice> = None;
+    let mut preview: Option<Voice> = None;
     controls.available.store(!failed.load(Relaxed), Relaxed);
 
     while !failed.load(Relaxed) {
@@ -54,26 +55,39 @@ pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<
             music = None;
             controls.music_playing.store(false, Relaxed);
         }
-        let new_gain = controls.gain();
-        if new_gain != gain {
-            gain = new_gain;
-            for voice in &voices {
-                voice.sink.set_volume((voice.volume * gain).min(1.0));
-            }
-        }
-        let new_music_gain = controls.music_gain();
-        if new_music_gain != music_gain {
-            music_gain = new_music_gain;
-            if let Some(m) = &music {
-                m.sink.set_volume((m.volume * music_gain).min(1.0));
+        // Slider changes apply to playing voices of that category at once.
+        let new_gains = controls.gains();
+        if new_gains != gains {
+            gains = new_gains;
+            for voice in voices.iter().chain(&music).chain(&preview) {
+                voice.apply_gain(&gains);
             }
         }
         match request {
-            Ok(Request::Play(request)) if gain > 0.0 => {
+            Ok(Request::Play(request)) if gains[request.category as usize] > 0.0 => {
                 start_voice(&mut voices, || {
                     let sound = resolve(sounds, &request, &mut rng)?;
                     let decoder = load_sound(sounds, &mut cache, sound.file)?;
-                    Some(Voice::new(stream.mixer(), decoder, sound, gain))
+                    Some(Voice::new(
+                        stream.mixer(),
+                        decoder,
+                        sound,
+                        request.category,
+                        &gains,
+                    ))
+                });
+            }
+            Ok(Request::Preview(request)) => {
+                preview = request.and_then(|request| {
+                    let sound = resolve(sounds, &request, &mut rng)?;
+                    let decoder = load_sound(sounds, &mut cache, sound.file)?;
+                    Some(Voice::new(
+                        stream.mixer(),
+                        decoder,
+                        sound,
+                        request.category,
+                        &gains,
+                    ))
                 });
             }
             Ok(Request::Music(event)) => {
@@ -83,6 +97,7 @@ pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<
                 let track = event.and_then(|event| {
                     let request = PlayRequest {
                         event,
+                        category: SoundCategory::Music,
                         volume: 1.0,
                         pitch: 1.0,
                     };
@@ -96,7 +111,13 @@ pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<
                     {
                         *now = Some((title.to_owned(), artist.to_owned()));
                     }
-                    Some(Voice::new(stream.mixer(), decoder, sound, music_gain))
+                    Some(Voice::new(
+                        stream.mixer(),
+                        decoder,
+                        sound,
+                        SoundCategory::Music,
+                        &gains,
+                    ))
                 });
                 controls.music_playing.store(track.is_some(), Relaxed);
                 music = track;
@@ -121,6 +142,7 @@ fn start_voice(voices: &mut Vec<Voice>, create: impl FnOnce() -> Option<Voice>) 
 struct Voice {
     sink: Sink,
     volume: f32,
+    category: SoundCategory,
 }
 
 impl Voice {
@@ -128,15 +150,23 @@ impl Voice {
         mixer: &Mixer,
         source: impl Source + Send + 'static,
         sound: ResolvedSound<'_>,
-        gain: f32,
+        category: SoundCategory,
+        gains: &[f32; SoundCategory::COUNT],
     ) -> Self {
-        let sink = Sink::connect_new(mixer);
-        sink.set_volume((sound.volume * gain).min(1.0));
-        sink.append(source.speed(sound.pitch));
-        Self {
-            sink,
+        let voice = Self {
+            sink: Sink::connect_new(mixer),
             volume: sound.volume,
-        }
+            category,
+        };
+        voice.apply_gain(gains);
+        voice.sink.append(source.speed(sound.pitch));
+        voice
+    }
+
+    /// `volume * SoundCategoryHelper.getEffectiveVolume(category)`.
+    fn apply_gain(&self, gains: &[f32; SoundCategory::COUNT]) {
+        self.sink
+            .set_volume((self.volume * gains[self.category as usize]).min(1.0));
     }
 }
 
@@ -159,19 +189,7 @@ fn resolve<'a>(
     // Select by weight at each event link so an alias with many variants gets
     // the same share as any other entry with the same weight.
     for _ in 0..=8 {
-        let definition = index.events.get(event).or_else(|| {
-            index.events.get(match event {
-                "ui.button.click" => "random.click",
-                "dig.stone" => "step.stone",
-                "dig.grass" => "step.grass",
-                "dig.wood" => "step.wood",
-                "dig.sand" => "step.sand",
-                "dig.glass" => "random.glass",
-                "dig.cloth" => "step.cloth",
-                "dig.snow" => "step.snow",
-                _ => return None,
-            })
-        })?;
+        let definition = lookup(index, event)?;
         let total: f64 = definition
             .sounds
             .iter()
@@ -202,6 +220,29 @@ fn resolve<'a>(
         event = &entry.name;
     }
     None
+}
+
+/// `SoundRepository.getSoundEvent`, plus the pre-1.0 names some callers still use.
+fn lookup<'a>(index: &'a SoundIndex, event: &str) -> Option<&'a SoundEvent> {
+    index
+        .events
+        .get(event)
+        .or_else(|| index.events.get(alias(event)?))
+}
+
+/// The BTA event behind a legacy event name.
+pub(crate) fn alias(event: &str) -> Option<&'static str> {
+    Some(match event {
+        "ui.button.click" => "random.click",
+        "dig.stone" => "step.stone",
+        "dig.grass" => "step.grass",
+        "dig.wood" => "step.wood",
+        "dig.sand" => "step.sand",
+        "dig.glass" => "random.glass",
+        "dig.cloth" => "step.cloth",
+        "dig.snow" => "step.snow",
+        _ => return None,
+    })
 }
 
 fn load_sound<'a>(
@@ -235,6 +276,7 @@ mod tests {
     fn request(event: &str) -> PlayRequest {
         PlayRequest {
             event: event.into(),
+            category: SoundCategory::World,
             volume: 0.5,
             pitch: 1.0,
         }
@@ -312,7 +354,8 @@ mod tests {
                     pitch: 1.0,
                     credit: None,
                 },
-                1.0,
+                SoundCategory::Gui,
+                &[1.0; SoundCategory::COUNT],
             ))
         };
         for _ in 0..MAX_VOICES {
@@ -368,7 +411,7 @@ mod tests {
             "random.splash",
             "item.pickup",
         ] {
-            engine.play_event(event, 1.0, 1.0);
+            engine.play_sound(event, crate::SoundCategory::Gui, 1.0, 1.0);
             let sound = resolve(&assets.sounds, &request(event), &mut rng)
                 .unwrap_or_else(|| panic!("{event} did not resolve"));
             let decoder = load_sound(&assets.sounds, &mut cache, sound.file)
@@ -392,11 +435,11 @@ mod tests {
                 sound.file
             );
         }
-        engine.set_category_volume(crate::Category::Music, 0.25);
-        assert!((engine.controls.music_gain() - 0.1).abs() < 1e-6);
-        assert!((engine.controls.gain() - 0.4).abs() < 1e-6);
+        engine.set_category_volume(crate::SoundCategory::Music, 0.25);
+        assert!((engine.effective_volume(crate::SoundCategory::Music) - 0.1).abs() < 1e-6);
+        assert!((engine.effective_volume(crate::SoundCategory::World) - 0.4).abs() < 1e-6);
         engine.play_music("music.bta.overworld");
         assert!(!engine.is_music_playing());
-        engine.play_event("missing.event", 1.0, 1.0);
+        engine.play_sound("missing.event", crate::SoundCategory::World, 1.0, 1.0);
     }
 }

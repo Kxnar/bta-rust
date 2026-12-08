@@ -1,13 +1,14 @@
 //! Keyboard, mouse and keybind handling for the windowed client.
 
 use super::LiveApp;
+use crate::config::DEBUG_CHORDS;
 use crate::gui::{Screen, achievements::Trigger, menu::MenuKind, screen_for_action, stack_name};
 use bta_world::InputCommand;
 use std::time::{Duration, Instant};
 use winit::{
     event::{MouseButton, MouseScrollDelta},
     keyboard::KeyCode,
-    window::{CursorGrabMode, Fullscreen},
+    window::CursorGrabMode,
 };
 
 /// `KEY_FLY`: a Left-Ctrl tap shorter than this toggles creative flight; longer
@@ -15,6 +16,25 @@ use winit::{
 const FLY_TAP: Duration = Duration::from_millis(400);
 /// Ticks between repeated item uses while the use button is held.
 pub(super) const USE_REPEAT_TICKS: u32 = 4;
+const MOUSE_KEYS: [&str; 5] = [
+    "MouseLeft",
+    "MouseRight",
+    "MouseMiddle",
+    "MouseBack",
+    "MouseForward",
+];
+
+fn mouse_key_index(button: MouseButton) -> Option<usize> {
+    [
+        MouseButton::Left,
+        MouseButton::Right,
+        MouseButton::Middle,
+        MouseButton::Back,
+        MouseButton::Forward,
+    ]
+    .iter()
+    .position(|&candidate| candidate == button)
+}
 
 impl LiveApp {
     pub(super) fn set_grab(&mut self, grab: bool) {
@@ -47,7 +67,15 @@ impl LiveApp {
     /// Whether a text field has keyboard focus (bindings are suspended).
     fn typing(&self) -> bool {
         match self.gui.top() {
-            Some(Screen::Chat | Screen::SignEdit | Screen::Create) => true,
+            Some(
+                Screen::Chat
+                | Screen::SignEdit
+                | Screen::Create
+                | Screen::Console
+                | Screen::TextureViewer
+                | Screen::FontViewer
+                | Screen::ModelViewer,
+            ) => true,
             Some(Screen::Controls | Screen::Options) => {
                 self.gui.options.rebinding.is_some() || self.gui.options.search_focus
             }
@@ -61,16 +89,42 @@ impl LiveApp {
     pub(super) fn held(&self, action: &str) -> bool {
         let key = self.launcher.config.key_for(action);
         self.keys.iter().any(|k| format!("{k:?}") == key)
+            || MOUSE_KEYS
+                .iter()
+                .zip(self.mouse_keys)
+                .any(|(&k, down)| down && k == key)
     }
 
     pub(super) fn key(&mut self, code: KeyCode, pressed: bool, repeat: bool) {
+        let name = format!("{code:?}");
+        if self.gui.in_game()
+            && ["forward", "back"]
+                .iter()
+                .any(|action| self.launcher.config.key_for(action) == name)
+            && let Some(session) = &mut self.session
+        {
+            session.auto_walk = false;
+        }
         if pressed {
             self.keys.insert(code);
         } else {
             self.keys.remove(&code);
         }
         if !pressed {
-            if format!("{code:?}") == self.launcher.config.key_for("fly")
+            if name == self.launcher.config.key_for("debug")
+                && std::mem::take(&mut self.debug_pressed)
+                && self.gui.in_game()
+            {
+                let shift = self.keys.contains(&KeyCode::ShiftLeft)
+                    || self.keys.contains(&KeyCode::ShiftRight);
+                let option = if shift {
+                    "show_frame_times"
+                } else {
+                    "show_debug_screen"
+                };
+                self.toggle_debug_option(option, false);
+            }
+            if name == self.launcher.config.key_for("fly")
                 && let Some(s) = &mut self.session
                 && let Some((t, wheeled)) = s.fly_press.take()
                 && is_fly_tap(t.elapsed(), wheeled)
@@ -90,16 +144,34 @@ impl LiveApp {
             _ => {}
         }
         if repeat {
+            if self.gui.top() == Some(&Screen::HudEditor)
+                && [
+                    "hud_nudge_up",
+                    "hud_nudge_down",
+                    "hud_nudge_left",
+                    "hud_nudge_right",
+                ]
+                .iter()
+                .any(|action| self.launcher.config.key_for(action) == name)
+            {
+                self.input.key = Some(name);
+            }
             return;
         }
-        let name = format!("{code:?}");
         self.input.key = Some(name.clone());
         let in_game = self.gui.in_game() && self.session.is_some();
         if code == KeyCode::Escape {
             match self.gui.top().cloned() {
-                Some(Screen::Title) | Some(Screen::Loading(_)) | Some(Screen::Death) => {}
+                Some(
+                    Screen::Title | Screen::Loading(_) | Screen::Death | Screen::ControllerSetup,
+                ) => {}
                 Some(Screen::Controls | Screen::Options)
                     if self.gui.options.rebinding.is_some() => {}
+                Some(Screen::SoundTest) => {
+                    self.audio.preview(None);
+                    self.gui.pop();
+                }
+                Some(Screen::HudEditor) => {}
                 Some(Screen::PhotoMode) => self.gui.stack.clear(),
                 Some(Screen::Sleep) => {
                     self.queue(InputCommand::WakeUp);
@@ -124,33 +196,170 @@ impl LiveApp {
             }
             return;
         }
+        if name == self.launcher.config.key_for("show_console")
+            && crate::gui::options::developer_mode(&self.launcher.config)
+        {
+            self.input.text.clear();
+            if self.gui.top() == Some(&Screen::Console) {
+                self.gui.pop();
+            } else {
+                self.gui.push(Screen::Console);
+            }
+            return;
+        }
+        if self.gui.top() == Some(&Screen::TextureViewer) && self.held("debug") {
+            if name == self.launcher.config.key_for("debug_texture_atlas") {
+                self.gui.pop();
+                self.input.text.clear();
+                return;
+            }
+            if name == self.launcher.config.key_for("debug_texture_layer") {
+                self.gui.debug_viewers.next_texture_layer();
+                self.input.text.clear();
+                return;
+            }
+        }
         if self.typing() {
             return;
         }
-        if let Some(i) = hotbar_digit(&name) {
-            if in_game {
-                self.select_hotbar(i);
-            } else if self.gui.top() == Some(&Screen::Inventory) {
-                self.input.hotbar_key = Some(i);
+        if in_game {
+            if name == self.launcher.config.key_for("debug") {
+                self.debug_pressed = true;
+                return;
+            }
+            if self.held("debug")
+                && let Some(action) = DEBUG_CHORDS
+                    .into_iter()
+                    .find(|action| self.launcher.config.key_for(action) == name)
+            {
+                self.debug_pressed = false;
+                match action {
+                    "collision_boxes" => self.toggle_debug_option("show_collision_boxes", false),
+                    "chunk_borders" => self.toggle_debug_option("show_chunk_borders", false),
+                    "pause_focus" => self.toggle_debug_option("pause_on_lost_focus", true),
+                    "item_debug_info" => self.toggle_debug_option("show_item_debug_info", false),
+                    "clear_chat" => self.gui.chat.log.clear(),
+                    "debug_texture_atlas" => self.gui.push(Screen::TextureViewer),
+                    "debug_texture_layer" => self.gui.debug_viewers.next_texture_layer(),
+                    "debug_reload_chunks" => {
+                        if let Some(session) = &mut self.session {
+                            session.sim.world.invalidate_all_sections();
+                        }
+                        self.gui.set_status("Reloaded chunk meshes");
+                    }
+                    "debug_smooth_lighting" => {
+                        self.launcher.config.smooth_lighting =
+                            !self.launcher.config.smooth_lighting;
+                        self.apply_renderer_config();
+                        if let Some(session) = &mut self.session {
+                            session.sim.world.invalidate_all_sections();
+                        }
+                        if let Err(e) = self.launcher.save_config() {
+                            self.gui.set_status(format!("saving options failed: {e:#}"));
+                        }
+                    }
+                    "debug_shortcuts" => {
+                        self.gui.open_options(crate::gui::options::Page::Debug);
+                    }
+                    _ => self.key_action(action, true),
+                }
+                return;
             }
         }
+        self.dispatch_binding(&name, in_game);
+    }
+
+    fn dispatch_binding(&mut self, name: &str, in_game: bool) {
         let actions: Vec<&'static str> = crate::config::KEYBINDS
             .iter()
             .map(|(a, _, _)| *a)
-            .filter(|a| self.launcher.config.key_for(a) == name)
+            .filter(|a| !DEBUG_CHORDS.contains(a) && self.launcher.config.key_for(a) == name)
             .collect();
         for action in actions {
             self.key_action(action, in_game);
         }
     }
 
-    fn key_action(&mut self, action: &str, in_game: bool) {
+    fn toggle_debug_option(&mut self, key: &str, default: bool) {
+        let config = &mut self.launcher.config;
+        let on = !config.option_switch(key, default);
+        config.extra.insert(key.into(), f32::from(u8::from(on)));
+        if let Err(e) = self.launcher.save_config() {
+            self.gui.set_status(format!("saving options failed: {e:#}"));
+        }
+    }
+
+    pub(super) fn key_action(&mut self, action: &str, in_game: bool) {
+        if let Some(slot) = crate::config::HOTBAR_BINDINGS
+            .iter()
+            .position(|&key| key == action)
+        {
+            if in_game {
+                self.select_hotbar(slot as u8);
+            } else if self.gui.top() == Some(&Screen::Inventory) {
+                self.input.hotbar_key = Some(slot as u8);
+            }
+            return;
+        }
         match action {
-            "debug" => self.gui.hud.show_f3 = !self.gui.hud.show_f3,
+            "attack" if in_game => {
+                if let Some(s) = &mut self.session {
+                    s.attack_edge = true;
+                }
+            }
+            "interact" if in_game => {
+                if let Some(s) = &mut self.session {
+                    s.use_edge = true;
+                    s.use_timer = USE_REPEAT_TICKS;
+                }
+            }
+            "pick_block" if in_game => self.queue_pick_block(),
+            "sort_inventory" if self.gui.top() == Some(&Screen::Inventory) => {
+                self.input.sort_key = true
+            }
+            "center_view" if in_game => {
+                if let Some(s) = &mut self.session {
+                    s.pitch = 0.0;
+                }
+            }
+            "cinematic_camera" if in_game => self.toggle_debug_option("cinematic", false),
+            "statistics" if in_game => self.gui.push(Screen::Stats),
+            "toggle_info_overlay" if in_game => {
+                let overlays = &mut self.launcher.config.overlays;
+                let show = !overlays.iter().any(|enabled| *enabled);
+                overlays.fill(show);
+            }
+            "toggle_fog" if in_game => {
+                let reverse = self.keys.contains(&KeyCode::ShiftLeft)
+                    || self.keys.contains(&KeyCode::ShiftRight);
+                let distance = cycle_render_distance(self.launcher.config.render_distance, reverse);
+                self.launcher.config.render_distance = distance;
+                self.render_distance = distance;
+                self.apply_renderer_config();
+            }
+            "toggle_gamma" if in_game => {
+                let reverse = self.keys.contains(&KeyCode::ShiftLeft)
+                    || self.keys.contains(&KeyCode::ShiftRight);
+                self.launcher.config.gamma = cycle_gamma(self.launcher.config.gamma, reverse);
+            }
+            "lock_rotation" if in_game => {
+                if let Some(s) = &mut self.session {
+                    s.sim.placement_rotation = if s.sim.placement_rotation.is_some() {
+                        None
+                    } else {
+                        Some([s.yaw, s.pitch])
+                    };
+                }
+            }
             "fullscreen" => {
-                self.fullscreen = !self.fullscreen;
-                if let Some(w) = &self.window {
-                    w.set_fullscreen(self.fullscreen.then_some(Fullscreen::Borderless(None)));
+                let config = &mut self.launcher.config;
+                let fullscreen = !config.option_switch("fullscreen", false);
+                config
+                    .extra
+                    .insert("fullscreen".into(), f32::from(u8::from(fullscreen)));
+                self.apply_fullscreen();
+                if let Err(e) = self.launcher.save_config() {
+                    self.gui.set_status(format!("saving options failed: {e:#}"));
                 }
             }
             "screenshot" => self.screenshot = true,
@@ -160,6 +369,14 @@ impl LiveApp {
                 c.immersive_mode = next_immersive_mode(c.immersive_mode);
             }
             "photo_mode" if in_game => self.gui.open_photo_mode(),
+            "auto_walk" if in_game => {
+                if let Some(s) = &mut self.session {
+                    s.auto_walk = true;
+                }
+            }
+            "easy_bridge" if in_game => {
+                self.launcher.config.easy_bridge = !self.launcher.config.easy_bridge;
+            }
             "fly" if in_game => {
                 if let Some(s) = &mut self.session {
                     s.fly_press = Some((Instant::now(), false));
@@ -183,7 +400,7 @@ impl LiveApp {
                 }
             }
             // `KEY_SHOW_RECIPE` / `KEY_SHOW_USAGE` over a container slot.
-            "guidebook" | "show_usage"
+            "show_recipe" | "show_usage"
                 if self.gui.top() == Some(&Screen::Inventory)
                     && self.gui.slots.hover_item.is_some() =>
             {
@@ -283,32 +500,58 @@ impl LiveApp {
 
     pub(super) fn mouse_button(&mut self, button: MouseButton, pressed: bool) {
         let in_game = self.gui.in_game() && self.session.is_some();
+        if let Some(index) = mouse_key_index(button) {
+            self.mouse_keys[index] = pressed;
+            if pressed {
+                self.input.key = Some(MOUSE_KEYS[index].into());
+                if matches!(self.gui.top(), Some(Screen::Controls | Screen::Options))
+                    && self.gui.options.rebinding.is_some()
+                {
+                    return;
+                }
+                if !self.typing() {
+                    self.dispatch_binding(MOUSE_KEYS[index], in_game);
+                }
+                if in_game {
+                    return;
+                }
+            }
+        }
+        self.ui_mouse_button(button, pressed);
+    }
+
+    pub(super) fn ui_mouse_button(&mut self, button: MouseButton, pressed: bool) {
         match button {
             MouseButton::Left => {
                 self.input.down = pressed;
                 self.input.pressed |= pressed;
                 self.input.released |= !pressed;
-                self.lmb = pressed && in_game;
             }
             MouseButton::Middle => {
                 self.input.middle_pressed |= pressed;
-                if pressed && in_game {
-                    self.queue_pick_block();
-                }
+                self.input.middle_down = pressed;
             }
             MouseButton::Right => {
                 self.input.right_pressed |= pressed;
                 self.input.right_down = pressed;
-                self.rmb = pressed && in_game;
-                if pressed
-                    && in_game
-                    && let Some(s) = &mut self.session
-                {
-                    s.use_edge = true;
-                    s.use_timer = USE_REPEAT_TICKS;
-                }
             }
             _ => {}
+        }
+    }
+
+    pub(super) fn apply_keyboard_look(&mut self, dt: f32) {
+        if !self.focused || !self.gui.in_game() {
+            return;
+        }
+        let axis = |positive, negative| {
+            f32::from(u8::from(self.held(positive))) - f32::from(u8::from(self.held(negative)))
+        };
+        let yaw = axis("look_right", "look_left");
+        let pitch = axis("look_down", "look_up");
+        let sensitivity = ((self.launcher.config.mouse_sensitivity / 1.2).cbrt() - 0.2) / 0.6;
+        let speed = 150.0 * dt * (sensitivity + 0.5) * self.zoom.sensitivity();
+        if let Some(s) = &mut self.session {
+            turn(s, yaw * speed, pitch * speed, false);
         }
     }
 
@@ -339,15 +582,100 @@ impl LiveApp {
         }
     }
 
-    /// Raw mouse motion turns the camera while the cursor is grabbed.
+    /// Raw mouse motion turns the camera while the cursor is grabbed. With
+    /// `SMOOTH_CAMERA` the motion is gathered for [`Self::apply_smooth_look`].
     pub(super) fn mouse_motion(&mut self, delta: (f64, f64)) {
+        let cfg = &self.launcher.config;
         if self.grabbed
             && let Some(s) = &mut self.session
         {
-            let sens = self.launcher.config.mouse_sensitivity * self.zoom.sensitivity();
-            s.yaw = (s.yaw + delta.0 as f32 * sens).rem_euclid(360.0);
-            s.pitch = (s.pitch + delta.1 as f32 * sens).clamp(-90.0, 90.0);
+            let (dx, dy) = (delta.0 as f32, delta.1 as f32);
+            if cfg.option_switch("cinematic", false) {
+                s.pending_look[0] += dx;
+                s.pending_look[1] += dy;
+                return;
+            }
+            let sens = cfg.mouse_sensitivity * self.zoom.sensitivity();
+            turn(s, dx * sens, dy * sens, cfg.invert_mouse);
         }
+    }
+
+    /// `WorldRenderer.updateCameraAndRender` once per frame: the cinematic camera
+    /// feeds this frame's motion through the `MouseFilter`s (which keep gliding
+    /// with no new motion); otherwise the filters reset.
+    pub(super) fn apply_smooth_look(&mut self) {
+        let cfg = &self.launcher.config;
+        let Some(s) = &mut self.session else { return };
+        let delta = std::mem::take(&mut s.pending_look);
+        if !cfg.option_switch("cinematic", false) {
+            s.look_filter = Default::default();
+            return;
+        }
+        if !self.grabbed {
+            return;
+        }
+        // Java works in `f2 = (0.6 s + 0.2)³ · 8` units turned by 0.15°; this port's
+        // sensitivity is degrees per pixel (0.15 at Java's default `f2 = 1`).
+        let f2 = cfg.mouse_sensitivity * self.zoom.sensitivity() / 0.15;
+        let [fx, fy] = &mut s.look_filter;
+        let dx = fx.smoothed(delta[0] * f2, 0.05 * f2) * 0.15;
+        let dy = fy.smoothed(delta[1] * f2, 0.05 * f2) * 0.15;
+        turn(s, dx, dy, cfg.invert_mouse);
+    }
+}
+
+/// `PlayerLocal.interpolateTurn` with `INVERT_MOUSE` flipping the pitch.
+fn turn(s: &mut super::session::Session, yaw: f32, pitch: f32, invert: bool) {
+    let pitch = if invert { -pitch } else { pitch };
+    s.yaw = (s.yaw + yaw).rem_euclid(360.0);
+    s.pitch = (s.pitch + pitch).clamp(-90.0, 90.0);
+}
+
+fn cycle_render_distance(value: u32, reverse: bool) -> u32 {
+    let min = *crate::config::RENDER_DISTANCE_RANGE.start();
+    let max = *crate::config::RENDER_DISTANCE_RANGE.end();
+    match (reverse, value) {
+        (true, v) if v <= min => max,
+        (false, v) if v >= max => min,
+        (true, v) => ((v - 1) / 8 * 8).max(min),
+        (false, v) => (v / 8 * 8 + 8).min(max),
+    }
+}
+
+fn cycle_gamma(value: f32, reverse: bool) -> f32 {
+    let step = if value < 0.125 {
+        0
+    } else if value < 0.375 {
+        1
+    } else if value > 0.875 {
+        4
+    } else if value > 0.625 {
+        3
+    } else {
+        2
+    };
+    ((step + if reverse { 4 } else { 1 }) % 5) as f32 * 0.25
+}
+
+/// `net.minecraft.client.input.MouseFilter`.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(crate) struct MouseFilter {
+    target: f32,
+    applied: f32,
+    velocity: f32,
+}
+
+impl MouseFilter {
+    /// `getSmoothedDelta(delta, factor)`.
+    pub(crate) fn smoothed(&mut self, delta: f32, factor: f32) -> f32 {
+        self.target += delta;
+        let mut d = (self.target - self.applied) * factor;
+        self.velocity += (d - self.velocity) * 0.5;
+        if (d > 0.0 && d > self.velocity) || (d < 0.0 && d < self.velocity) {
+            d = self.velocity;
+        }
+        self.applied += d;
+        d
     }
 }
 
@@ -366,7 +694,7 @@ pub(crate) fn hotbar_digit(key: &str) -> Option<u8> {
 }
 
 /// `KEY_HOTBAR_SWITCH` (Tab): the next hotbar row, Shift+Tab the previous one.
-fn hotbar_switch(shift: bool) -> InputCommand {
+pub(super) fn hotbar_switch(shift: bool) -> InputCommand {
     InputCommand::CycleHotbarRow { reverse: shift }
 }
 
@@ -386,6 +714,32 @@ pub(crate) fn wheel_flight_speed(speed: f32, scroll: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pinned_hotkeys_cycle_setting_steps() {
+        assert_eq!(cycle_render_distance(13, false), 16);
+        assert_eq!(cycle_render_distance(16, true), 8);
+        assert_eq!(cycle_render_distance(32, false), 2);
+        assert_eq!(cycle_render_distance(2, true), 32);
+        assert_eq!(cycle_gamma(0.5, false), 0.75);
+        assert_eq!(cycle_gamma(1.0, false), 0.0);
+        assert_eq!(cycle_gamma(0.0, true), 1.0);
+    }
+
+    #[test]
+    fn mouse_filter_glides_like_java() {
+        let mut f = MouseFilter::default();
+        // getSmoothedDelta(10, 0.05): d = 0.5, velocity 0.25, clamped to 0.25.
+        assert_eq!(f.smoothed(10.0, 0.05), 0.25);
+        // With no new motion the camera keeps easing toward the target.
+        let next = f.smoothed(0.0, 0.05);
+        assert!(next > 0.0 && next < 0.5);
+        let mut total = 0.25 + next;
+        for _ in 0..2000 {
+            total += f.smoothed(0.0, 0.05);
+        }
+        assert!((total - 10.0).abs() < 1e-2, "{total}");
+    }
     use bta_world::{InputFrame, WorldType};
 
     #[test]

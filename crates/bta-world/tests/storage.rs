@@ -38,6 +38,43 @@ impl Drop for Temp {
     }
 }
 #[test]
+fn pause_save_flushes_seven_dirty_chunks_per_tick() -> anyhow::Result<()> {
+    let temp = Temp::new()?;
+    let mut world = World::new(0, WorldType::Empty);
+    world.storage = Some(WorldStorage::create(
+        &temp.0,
+        "Pause save",
+        0,
+        WorldType::Empty,
+    )?);
+    let mut sim = Sim::new(world)?;
+    for x in 0..8 {
+        let chunk = ChunkPos { x, z: 0 };
+        sim.world.ensure_chunk(chunk)?;
+        sim.world.set_block(
+            BlockPos {
+                x: x * 16,
+                y: 64,
+                z: 0,
+            },
+            STONE,
+            0,
+        );
+    }
+    assert!(!sim.pause_screen_save(0)?);
+    let saved_chunks = |sim: &Sim| -> io::Result<usize> {
+        let storage = sim.world.storage.as_ref().unwrap();
+        (0..8).try_fold(0, |n, x| {
+            Ok(n + usize::from(storage.load_chunk(ChunkPos { x, z: 0 })?.is_some()))
+        })
+    };
+    assert_eq!(saved_chunks(&sim)?, 7);
+    assert!(sim.pause_screen_save(1)?);
+    assert_eq!(saved_chunks(&sim)?, 8);
+    Ok(())
+}
+
+#[test]
 fn copied_prism_flat_world() -> anyhow::Result<()> {
     use anyhow::Context;
     let src = PathBuf::from(std::env::var_os("HOME").unwrap())
@@ -392,7 +429,7 @@ fn prism_omitted_sections_have_skylight() -> io::Result<()> {
 }
 
 #[test]
-fn prepare_populates_saved_chunk_and_metadata_preserves_backup() -> io::Result<()> {
+fn loaded_neighbors_trigger_population_and_metadata_preserves_backup() -> io::Result<()> {
     let tmp = Temp::new()?;
     let mut storage = WorldStorage::create(&tmp.0, "Original", 0, WorldType::OverworldDefault)?;
     let pos = ChunkPos::default();
@@ -414,9 +451,10 @@ fn prepare_populates_saved_chunk_and_metadata_preserves_backup() -> io::Result<(
             .join()
             .unwrap()
     })?;
-    assert!(prepared.terrain_populated);
-
+    assert!(!prepared.terrain_populated);
     world.ensure_chunk(pos)?;
+    assert!(!world.chunk_data(pos).unwrap().terrain_populated);
+    world.ensure_chunks((-1..=1).flat_map(|x| (-1..=1).map(move |z| ChunkPos { x, z })))?;
     world.save_dirty_chunks()?;
     let storage = WorldStorage::open(&tmp.0)?;
     assert_eq!(storage.level.level_name, "Updated");
@@ -668,5 +706,71 @@ fn held_object_native_checkpoint_and_reopen() -> io::Result<()> {
     assert!(sim.tile_entities().any(
         |(_, c)| matches!(c, Container::Basket { items } if items.get(&(STONE, 3)) == Some(&126))
     ));
+    Ok(())
+}
+
+#[test]
+fn seeded_overworld_start_matches_bta_initial_spawn_location() -> io::Result<()> {
+    // Coordinates returned by WorldType.getInitialSpawnLocation in v8.0.1.
+    for (seed, x, y, z) in [
+        (-3370000659557309914, -7, 63, 125),
+        (0, 288, 65, -52),
+        (1, 51, 66, -21),
+        (2, 13, 63, 129),
+        (42, 260, 65, 20),
+    ] {
+        let tmp = Temp::new()?;
+        let world = World::create_new(&tmp.0, "Spawn", seed, WorldType::OverworldDefault)?;
+        let stored = &world.storage.as_ref().unwrap().level;
+        assert_eq!(
+            (stored.spawn_x, stored.spawn_y, stored.spawn_z),
+            (x, y, z),
+            "seed {seed}"
+        );
+        let sim = Sim::new(world)?;
+        assert_eq!(
+            sim.player.position,
+            glam::DVec3::new(x as f64 + 0.5, y as f64 + 1., z as f64 + 0.5)
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn tundra_tree_crossing_chunk_edge_survives_reopen() -> io::Result<()> {
+    let temp = Temp::new()?;
+    let seed = -3370000659557309914;
+    let mut world = World::new(seed, WorldType::OverworldDefault);
+    world.storage = Some(WorldStorage::create(
+        &temp.0,
+        "Tundra edge",
+        seed,
+        WorldType::OverworldDefault,
+    )?);
+    let positions = (-1..=5)
+        .flat_map(|x| (45..=51).map(move |z| ChunkPos { x, z }))
+        .collect::<Vec<_>>();
+    world.ensure_chunks(positions.iter().copied())?;
+    let sample = |world: &World| {
+        let mut blocks = vec![];
+        for z in 761..=777 {
+            for x in 34..=50 {
+                for y in 58..=99 {
+                    let p = BlockPos { x, y, z };
+                    blocks.push((world.block(p), world.meta(p)));
+                }
+            }
+        }
+        blocks
+    };
+    let before = sample(&world);
+    assert!(before.iter().any(|&(id, _)| (280..=299).contains(&id)));
+    world.save_dirty_chunks()?;
+    drop(world);
+    let mut reopened = World::open_save_dir(&temp.0)?;
+    for p in positions.into_iter().rev() {
+        reopened.ensure_chunk(p)?;
+    }
+    assert_eq!(sample(&reopened), before);
     Ok(())
 }

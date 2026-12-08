@@ -12,6 +12,7 @@ use crate::{
 use bta_assets::{CubeUv, EntityGeoLibrary, PreparedAssets, RgbaImage};
 use bta_world::entities::EntityRenderState;
 use glam::{Mat4, Vec3};
+pub(crate) use pose::skeleton_bow_pose;
 use std::{collections::BTreeMap, f32::consts::PI, ops::Range};
 
 pub(crate) fn pivot_rotation(p: Vec3, angles: Vec3) -> Mat4 {
@@ -52,6 +53,16 @@ pub(crate) const SKINS: &[(&str, &str)] = &[
     ("boat", "entity/boat.png"),
     ("minecart", "entity/cart.png"),
     ("sign", "entity/sign.png"),
+    ("statue_stone", "entity/statue/stone.png"),
+    ("statue_basalt", "entity/statue/basalt.png"),
+    ("statue_limestone", "entity/statue/limestone.png"),
+    ("statue_granite", "entity/statue/granite.png"),
+    ("statue_marble", "entity/statue/marble.png"),
+    ("statue_pigman", "entity/statue/pigman.png"),
+    ("statue_slate", "entity/statue/slate.png"),
+    ("statue_permafrost", "entity/statue/permafrost.png"),
+    ("statue_netherrack", "entity/statue/netherrack.png"),
+    ("statue_gloomstone", "entity/statue/gloomstone.png"),
     ("arrows", "entity/arrows.png"),
     ("armor_cloth_1", "armor/cloth_1.png"),
     ("armor_cloth_2", "armor/cloth_2.png"),
@@ -73,11 +84,38 @@ pub(crate) const SKINS: &[(&str, &str)] = &[
     ("butterfly_pink_1", "entity/butterfly/pink/0_1.png"),
     ("butterfly_silver_0", "entity/butterfly/silver/0_0.png"),
     ("butterfly_silver_1", "entity/butterfly/silver/0_1.png"),
+    // Local/asset-pack equivalent of the separate cape image used by the Java
+    // player renderer. No cape layer is built when the source is absent.
+    ("player_cape", "entity/char/cape.png"),
 ];
+
+/// Mob skins with extra `variants.json` textures: mesh/skin key, texture folder below
+/// `entity/` and the BTA 8.0.1 `"skins"` count. Variant `n > 0` adds skin `<key>_<n>`
+/// (`entity/<dir>/<n>.png`) and mesh `<key>#<n>`; `Mob.getTextureReference` picks
+/// `SkinVariant % skins`.
+pub(crate) const SKIN_VARIANTS: &[(&str, &str, u8)] = &[
+    ("pig", "pig", 5),
+    ("cow", "cow", 4),
+    ("chicken", "chicken", 4),
+    ("zombie", "zombie", 16),
+    ("skeleton", "skeleton", 5),
+    ("spider", "spider", 4),
+    ("squid", "squid", 4),
+    ("snowman", "snowman", 5),
+    ("deer", "deer", 3),
+];
+
+/// Every extra variant skin as (skin key, texture path), in layer order after [`SKINS`].
+fn variant_skins() -> impl Iterator<Item = (String, String)> {
+    SKIN_VARIANTS.iter().flat_map(|&(key, dir, count)| {
+        (1..count).map(move |n| (format!("{key}_{n}"), format!("entity/{dir}/{n}.png")))
+    })
+}
 
 /// Entity skins, loaded once and shared by the texture array and the UV scale.
 pub(crate) struct SkinSet {
     pub(crate) images: Vec<RgbaImage>,
+    sheep_colors: [[u8; 4]; 16],
     pub width: u32,
     pub height: u32,
 }
@@ -103,17 +141,30 @@ impl SkinSet {
                     .or_else(|| assets.load_texture(path).ok())
                     .unwrap_or_default()
             })
+            .chain(variant_skins().map(|(_, path)| assets.load_texture(&path).unwrap_or_default()))
             .collect();
         let width = images.iter().map(|i| i.width).max().unwrap_or(1).max(1);
         let height = images.iter().map(|i| i.height).max().unwrap_or(1).max(1);
+        let sheep_colors = assets
+            .color_palette("misc/colors_sheep.png")
+            .unwrap_or([[255; 4]; 16]);
         Self {
+            sheep_colors,
             images,
             width,
             height,
         }
     }
     pub(crate) fn layer(key: &str) -> Option<u32> {
-        SKINS.iter().position(|(k, _)| *k == key).map(|i| i as u32)
+        SKINS
+            .iter()
+            .position(|(k, _)| *k == key)
+            .or_else(|| {
+                variant_skins()
+                    .position(|(k, _)| k == key)
+                    .map(|i| SKINS.len() + i)
+            })
+            .map(|i| i as u32)
     }
 }
 
@@ -137,6 +188,7 @@ enum AnimKind {
         zombie: bool,
         sneaking: bool,
     },
+    Skeleton,
     Spider,
     Squid {
         tentacle: f32,
@@ -147,6 +199,9 @@ enum AnimKind {
         tail: f32,
     },
     Chicken,
+    Statue {
+        angles: [f32; 6],
+    },
     Static,
 }
 
@@ -170,6 +225,7 @@ struct BonePose {
 
 #[derive(Clone, Copy)]
 struct PoseMaterial {
+    tint: [u8; 4],
     light: u8,
     flags: u32,
     overlay: [u8; 4],
@@ -203,6 +259,7 @@ fn armor_key(m: ArmorMaterial, piece: &str) -> String {
 }
 
 pub(crate) struct Models {
+    sheep_colors: [[u8; 4]; 16],
     meshes: BTreeMap<String, (Range<u32>, &'static str)>,
     vertices: crate::arena::Stream,
     pub(crate) poses: crate::arena::Stream,
@@ -213,6 +270,17 @@ pub(crate) struct Models {
 }
 
 impl Models {
+    /// The mesh drawing `name` with skin `SkinVariant % skins` (`Mob.getEntityTexture`).
+    fn skin_mesh(&self, name: &str, variant: u8) -> String {
+        if let Some(&(_, _, count)) = SKIN_VARIANTS.iter().find(|(k, _, _)| *k == name) {
+            let n = variant % count;
+            let key = format!("{name}#{n}");
+            if n > 0 && self.meshes.contains_key(&key) {
+                return key;
+            }
+        }
+        name.to_owned()
+    }
     fn entity(
         &mut self,
         ctx: &crate::FrameCtx<'_>,
@@ -222,9 +290,10 @@ impl Models {
         let p = e.position.as_vec3();
         let light = sample_light(p + Vec3::Y * 0.5);
         let material = PoseMaterial {
+            tint: [255; 4],
             light,
             flags: 0,
-            overlay: Self::hurt_overlay(e.hurt_ticks),
+            overlay: Self::hurt_overlay(e.hurt_ticks.max(u8::from(e.death_time > 0.))),
             group: Group::Opaque,
         };
         let age = e.limb_swing;
@@ -232,7 +301,10 @@ impl Models {
             zombie: false,
             sneaking: false,
         };
-        let simple = |s: &mut Self, name: &str, kind| s.mob(ctx, name, e, kind, material);
+        let simple = |s: &mut Self, name: &str, kind| {
+            let name = s.skin_mesh(name, e.skin_variant);
+            s.mob(ctx, &name, e, kind, material);
+        };
         use bta_world::entities::{HostileKind, MobKind};
         match &e.kind {
             EntityAppearance::Dropped(_) => {}
@@ -243,7 +315,14 @@ impl Models {
                     MobKind::Cow => ("cow", AnimKind::Generic),
                     MobKind::Chicken => ("chicken", AnimKind::Chicken),
                 };
-                simple(self, name, anim);
+                if *kind == MobKind::Sheep {
+                    self.sheep(ctx, e, material, 0, false);
+                } else {
+                    simple(self, name, anim);
+                }
+            }
+            EntityAppearance::Sheep { color, sheared } => {
+                self.sheep(ctx, e, material, *color, *sheared);
             }
             EntityAppearance::Hostile(kind) => {
                 let (name, anim) = match kind {
@@ -254,13 +333,7 @@ impl Models {
                             sneaking: false,
                         },
                     ),
-                    HostileKind::Skeleton => (
-                        "skeleton",
-                        AnimKind::Biped {
-                            zombie: false,
-                            sneaking: false,
-                        },
-                    ),
+                    HostileKind::Skeleton => ("skeleton", AnimKind::Skeleton),
                     HostileKind::Creeper => ("creeper", AnimKind::Generic),
                 };
                 simple(self, name, anim);
@@ -273,6 +346,7 @@ impl Models {
                 let f3 = 1. / (f2 + 1.);
                 let root = Mat4::from_translation(p)
                     * Mat4::from_rotation_y(PI - e.body_yaw.to_radians())
+                    * Self::death_rotation(e)
                     * Mat4::from_scale(Vec3::new(f3 * s, s / f3, f3 * s) / 16.);
                 let anim = Anim {
                     kind: AnimKind::Static,
@@ -308,14 +382,15 @@ impl Models {
                     },
                     ..Self::anim_of(e, AnimKind::Static, age)
                 };
-                self.pose(ctx, "squid", root, Some(&anim), material);
+                let name = self.skin_mesh("squid", e.skin_variant);
+                self.pose(ctx, &name, root, Some(&anim), material);
             }
             EntityAppearance::Ghast {
                 attacking,
                 age_ticks,
             } => {
                 // MobRendererGhast scales the 16px body by 4.5.
-                let root = Self::root(p + Vec3::Y * 0.5, e.body_yaw, 4.5);
+                let root = Self::root(p + Vec3::Y * 0.5, e.body_yaw, 4.5) * Self::death_rotation(e);
                 let anim = Anim {
                     age: *age_ticks,
                     kind: AnimKind::Ghast,
@@ -401,11 +476,11 @@ impl Models {
                 }
             }
             EntityAppearance::Arrow { pitch, shake } => {
+                let shake = (shake - ctx.frame.world.partial_tick).max(0.);
                 let wobble = -(shake * 3.).sin() * shake;
                 let root = Mat4::from_translation(p)
                     * Mat4::from_rotation_y((e.yaw - 90.).to_radians())
-                    * Mat4::from_rotation_z(pitch.to_radians())
-                    * Mat4::from_rotation_x(wobble.to_radians())
+                    * Mat4::from_rotation_z((pitch + wobble).to_radians())
                     * Mat4::from_scale(Vec3::splat(0.05625))
                     * Mat4::from_translation(Vec3::new(-4., 0., 0.));
                 self.single(self.arrow.clone(), root, light, 0, Group::Opaque);
@@ -449,6 +524,7 @@ impl Models {
                         root,
                         Some(&anim),
                         PoseMaterial {
+                            tint: [255; 4],
                             light,
                             flags: 0,
                             overlay: [0; 4],
@@ -480,12 +556,51 @@ impl Models {
                         root,
                         Some(&anim),
                         PoseMaterial {
+                            tint: [255; 4],
                             light: 0xff,
                             flags: 0,
                             overlay: [0; 4],
                             group: Group::Opaque,
                         },
                     );
+                }
+                TileEntityKind::Statue {
+                    material,
+                    facing,
+                    pose,
+                    armor,
+                } => {
+                    let root = Mat4::from_translation(base + Vec3::new(0.5, 0., 0.5))
+                        * Mat4::from_rotation_y(-f32::from(*facing) * std::f32::consts::TAU / 16.)
+                        * Mat4::from_scale(Vec3::new(0.062539086, 0.062539086, -0.062539086));
+                    let anim = Anim {
+                        kind: AnimKind::Statue {
+                            angles: statue_angles(*pose),
+                        },
+                        ..Default::default()
+                    };
+                    let lighting = PoseMaterial {
+                        tint: [255; 4],
+                        light,
+                        flags: 0,
+                        overlay: [0; 4],
+                        group: Group::Opaque,
+                    };
+                    self.pose(
+                        ctx,
+                        &format!("statue_{material}"),
+                        root,
+                        Some(&anim),
+                        lighting,
+                    );
+                    for (piece, item) in ["helmet", "chestplate", "leggings", "boots"]
+                        .into_iter()
+                        .zip(armor)
+                    {
+                        if let Some(item) = item {
+                            self.pose(ctx, &armor_key(*item, piece), root, Some(&anim), lighting);
+                        }
+                    }
                 }
                 TileEntityKind::Chest { .. } | TileEntityKind::Flag { .. } => {}
             }
@@ -524,17 +639,27 @@ impl Models {
             && world.held_layer.is_none()
         {
             let light = sample_light(camera.camera_pos.as_vec3());
-            self.pose(
+            // `drawFirstPersonHand`: the drawn arm's sleeve follows its toggle; a
+            // left-handed player sees the left arm (the mirrored right-arm mesh).
+            let skin = effects.player_skin;
+            let sleeve = if skin.left_handed {
+                skin.sleeve_left
+            } else {
+                skin.sleeve_right
+            };
+            self.pose_masked(
                 ctx,
                 "player.base.steve.arms",
-                crate::overlay::hand_pose(world, true),
+                crate::overlay::hand_pose(world, true, skin.left_handed),
                 None,
                 PoseMaterial {
+                    tint: [255; 4],
                     light,
                     flags: FLAG_HAND,
                     overlay: [0; 4],
                     group: Group::Hand,
                 },
+                &|b| b != "rightSleeve" || sleeve,
             );
         }
         let default_player = PlayerModel::default();
@@ -590,6 +715,21 @@ impl Models {
         self.draws.iter().any(|d| d.2 == group)
     }
 }
+/// Pitch of the left/right arms, left/right legs and head, then head yaw.
+fn statue_angles(pose: u8) -> [f32; 6] {
+    match pose {
+        1 => [-2.2, 0., 0., 0., 0., 0.],
+        2 => [0., -2.2, 0., 0., 0., 0.],
+        3 => [-2.2, -2.2, 0., 0., 0., 0.],
+        4 => [0.75, -0.75, -0.5, 0.5, 0., 0.],
+        5 => [0., 0., 0., 0., -0.3, 0.],
+        6 => [0., 0., 0., 0., 0.3, 0.],
+        7 => [0., 0., 0., 0., 0., -1.],
+        8 => [0., 0., 0., 0., 0., 1.],
+        _ => [0.; 6],
+    }
+}
+
 /// Model transform of a sign board (`TileEntityRendererSign`), in 1/16 block units.
 pub(crate) fn sign_root(base: Vec3, wall: bool, rotation: u8) -> Mat4 {
     let yaw = if wall {

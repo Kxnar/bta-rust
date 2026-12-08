@@ -355,3 +355,64 @@ fn painting_places_selected_art_or_opens_the_picker() {
     assert_eq!(sim::painting_direction(Direction::Up), None);
     assert_eq!(sim::painting_direction(Direction::East), Some(3));
 }
+
+#[test]
+fn mining_middle_cane_drops_two_inventory_items_and_leaves_root() {
+    let mut sim = Sim::with_registry(flat(), Arc::new(registry())).unwrap();
+    sim.player.position = DVec3::new(3.5, 7., 3.5);
+    sim.world.set_block(p(3, 6, 6), SAND, 0);
+    sim.world.set_block(p(4, 6, 6), FLUID_WATER_STILL, 0);
+    for y in 7..=9 {
+        sim.world.set_block(p(3, y, 6), SUGARCANE, 0);
+    }
+    let events = sim
+        .step(InputFrame {
+            attack_held: true,
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(events.contains(&SimEvent::BlockBroken {
+        pos: p(3, 8, 6),
+        id: SUGARCANE
+    }));
+    assert_eq!(sim.world.block(p(3, 7, 6)), SUGARCANE);
+    assert_eq!(sim.world.block(p(3, 8, 6)), AIR);
+    assert_eq!(sim.world.block(p(3, 9, 6)), AIR);
+    let count: u16 = sim
+        .entities
+        .render_states()
+        .filter_map(|e| match e.kind {
+            EntityKind::Dropped(stack) if stack.id == SUGARCANE_ITEM => Some(stack.count),
+            _ => None,
+        })
+        .sum();
+    assert_eq!(count, 2);
+    assert_eq!(
+        inventory::placed_block(&sim.registry, SUGARCANE_ITEM),
+        Some(SUGARCANE)
+    );
+}
+
+#[test]
+fn fern_only_drops_for_silk_touch_or_shears() {
+    let reg = registry();
+    let mut rng = bta_core::rng::JavaRandom::new(0);
+    for (tool, drops) in [
+        (None, false),
+        (Some(TOOL_AXE_WOOD), false),
+        (Some(16487), true),
+        (Some(16528), true),
+        (Some(TOOL_AXE_GOLD), true),
+    ] {
+        assert_eq!(
+            inventory::harvest_drop(
+                &reg,
+                TALLGRASS_FERN,
+                0,
+                tool.map(|id| ItemStack::new(id, 1)),
+                &mut rng
+            ),
+            drops.then_some(ItemStack::new(TALLGRASS_FERN, 1))
+        );
+    }
+}

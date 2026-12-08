@@ -13,6 +13,30 @@ fn lava(id: u16) -> bool {
     matches!(id, FLUID_LAVA_STILL | FLUID_LAVA_FLOWING)
 }
 impl Sim {
+    pub(super) fn cane_can_stay(&self, p: BlockPos) -> bool {
+        let soil = p.offset(Direction::Down);
+        let id = self.world.block(soil);
+        id == SUGARCANE
+            || (self.registry.block_props(id).map_or_else(
+                || matches!(id, 200..=202 | 220..=222 | 225..=226 | 240..=243 | SAND),
+                |props| props.tags.iter().any(|t| t == "GROWS_SUGAR_CANE"),
+            ) && Direction::HORIZONTAL
+                .iter()
+                .any(|&d| water(self.world.block(soil.offset(d)))))
+    }
+
+    pub(super) fn check_cane_support(&mut self, mut p: BlockPos) {
+        if self.world.block(p) != SUGARCANE || self.cane_can_stay(p) {
+            return;
+        }
+        // Each removal immediately notifies the next segment in Java.
+        while self.world.block(p) == SUGARCANE {
+            self.world.set_block(p, AIR, 0);
+            self.drop_mined_item(p, ItemStack::new(SUGARCANE_ITEM, 1));
+            p = p.offset(Direction::Up);
+        }
+    }
+
     pub(super) fn neighborhood_fluids(&mut self, p: BlockPos) {
         let id = self.world.block(p);
         let nether = self.world.generator.world_type.is_nether();
@@ -82,7 +106,14 @@ impl Sim {
             _ => 1.,
         }
     }
+    /// Positional cave ambience produced on this tick by the world.
+    pub fn cave_sound(&self) -> Option<(BlockPos, f32)> {
+        self.cave_sound
+    }
+
     pub(super) fn grow_random_blocks(&mut self) {
+        self.cave_sound_counter = self.cave_sound_counter.saturating_sub(1);
+        self.cave_sound = None;
         let active = column(self.player.position);
         let mut chunks: Vec<_> = self
             .world
@@ -91,6 +122,29 @@ impl Sim {
             .collect();
         chunks.sort_unstable();
         for c in chunks {
+            self.random_lcg = self.random_lcg.wrapping_mul(3).wrapping_add(1013904223);
+            if self.cave_sound_counter == 0 {
+                let v = self.random_lcg >> 2;
+                let p = BlockPos {
+                    x: c.x * 16 + (v & 15),
+                    y: (v / 65536) & 255,
+                    z: c.z * 16 + ((v / 256) & 15),
+                };
+                if self.world.block(p) == AIR {
+                    let light = self.world.packed_light(p);
+                    let threshold = self.drop_rng.next_int_bounded(8) as u8;
+                    let distance = effects::center(p).distance_squared(self.player.eye());
+                    if light >> 4 == 0
+                        && (light & 15) <= threshold
+                        && distance > 4.
+                        && distance < 64.
+                    {
+                        self.cave_sound = Some((p, 0.8 + self.drop_rng.next_float() * 0.2));
+                        self.cave_sound_counter =
+                            6000 + self.drop_rng.next_int_bounded(12000) as u16;
+                    }
+                }
+            }
             for section in 0..16 {
                 for _ in 0..3 {
                     self.random_lcg = self.random_lcg.wrapping_mul(3).wrapping_add(1013904223);

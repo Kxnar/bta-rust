@@ -72,6 +72,8 @@ class WorldOracle {
         config.setNumericSeed(Long.parseLong(args[2]));
         config.setWorldTypeGroup(new WorldTypeGroups.Group(type).with(dimension, type));
         Map<Pos, Chunk> loaded = new HashMap<>();
+        boolean streamedDungeon = args[0].equals("streamed_dungeon");
+        var streamedGenerator = new net.minecraft.core.world.generate.chunk.ChunkGenerator[1];
         var strike = new int[3];
         var spawned = new java.util.ArrayList<net.minecraft.core.entity.Entity>();
         var world = new WorldClient(null, new LevelStorageDummy(), config, dimension) {
@@ -113,7 +115,15 @@ class WorldOracle {
                     }
                     @Override
                     public Chunk provideChunk(ChunkPosc pos, boolean load) {
-                        return loaded.getOrDefault(new Pos(pos.x(), pos.z()), blankChunk);
+                        var key = new Pos(pos.x(), pos.z());
+                        var chunk = loaded.get(key);
+                        // World.getChunk requests load=true while labyrinth branches inspect
+                        // terrain beyond the already arrived neighborhood.
+                        if (chunk == null && load && streamedDungeon && streamedGenerator[0] != null) {
+                            chunk = streamedGenerator[0].generate(key.x(), key.z());
+                            loaded.put(key, chunk);
+                        }
+                        return chunk != null ? chunk : blankChunk;
                     }
                     @Override
                     public Chunk prepareChunk(ChunkPosc pos, boolean load) {
@@ -266,13 +276,25 @@ class WorldOracle {
             return;
         }
         var gen = type.createChunkGenerator(world);
+        if (streamedDungeon) streamedGenerator[0] = gen;
         int cx = Integer.parseInt(args[3]), cz = Integer.parseInt(args[4]);
         boolean decorated = args[0].equals("decorated") || args[0].equals("dungeon");
         int radius = decorated || args[0].equals("lightning") || args[0].equals("light") ? 2 : 0;
-        for (int dz = -radius; dz <= radius; dz++) {
-            for (int dx = -radius; dx <= radius; dx++) {
+        if (streamedDungeon) world.rand.setSeed(Long.parseLong(args[2]));
+        int first = streamedDungeon ? -2 : -radius, last = streamedDungeon ? 1 : radius;
+        for (int dz = first; dz <= last; dz++) {
+            for (int dx = first; dx <= last; dx++) {
                 var pos = new Pos(cx + dx, cz + dz);
-                loaded.put(pos, gen.generate(pos.x(), pos.z()));
+                if (!loaded.containsKey(pos)) loaded.put(pos, gen.generate(pos.x(), pos.z()));
+                if (streamedDungeon) {
+                    // For this row-major 4x4 arrival sequence, the last of each
+                    // owner's eight neighbors is its southeast corner.
+                    if (dx >= first + 2 && dz >= first + 2) {
+                        var owner = loaded.get(new Pos(pos.x() - 1, pos.z() - 1));
+                        owner.isTerrainPopulated = true;
+                        gen.decorate(owner);
+                    }
+                }
             }
         }
         if (args[0].equals("light")) {
@@ -370,7 +392,7 @@ class WorldOracle {
                 for (int dx = -1; dx <= 0; dx++) gen.decorate(loaded.get(new Pos(cx + dx, cz + dz)));
         }
         var chunk = loaded.get(new Pos(cx, cz));
-        if (args[0].equals("dungeon")) {
+        if (args[0].equals("dungeon") || streamedDungeon) {
             for (int y = 0; y < 256; y++)
                 for (int z = 0; z < 16; z++)
                     for (int x = 0; x < 16; x++) {

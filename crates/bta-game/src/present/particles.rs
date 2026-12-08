@@ -7,10 +7,11 @@
 
 use bta_core::rng::JavaRandom;
 use bta_render::{Particle, ParticleKind};
-use bta_world::{BlockPos, World};
+use bta_world::{Aabb, BlockPos, Direction, World};
 use glam::DVec3;
 
-/// `EffectRenderer` keeps at most 4000 particles per layer.
+/// `GameSettings.PARTICLES_CAP` default: `ParticleEngine` keeps at most this many
+/// particles per layer.
 pub(crate) const MAX_PARTICLES: usize = 4000;
 
 #[derive(Clone, Copy, Debug)]
@@ -26,6 +27,9 @@ struct Live {
     /// Blocks per tick squared (BTA `particleGravity * 0.04`).
     gravity: f64,
     collide: bool,
+    /// Older `EntityFX` slowed grounded particles to 0.7; BTA's base `Particle`
+    /// (block debris and cracks) does not.
+    ground_friction: bool,
     /// Portal particles fly from `origin + offset` back towards `origin`.
     origin: Option<(DVec3, DVec3)>,
 }
@@ -34,6 +38,10 @@ struct Live {
 pub(crate) struct ParticleSystem {
     live: Vec<Live>,
     rng: JavaRandom,
+    /// `GameSettings.PARTICLES_CAP`.
+    cap: usize,
+    /// `GameSettings.PARTICLES_QUALITY != NONE`.
+    enabled: bool,
 }
 
 impl Default for ParticleSystem {
@@ -47,7 +55,21 @@ impl ParticleSystem {
         Self {
             live: Vec::with_capacity(512),
             rng: JavaRandom::new(seed),
+            cap: MAX_PARTICLES,
+            enabled: true,
         }
+    }
+
+    /// Apply the particle cap and whether particles spawn at all
+    /// (`ParticlesQuality.NONE` spawns none).
+    pub(crate) fn set_options(&mut self, cap: usize, enabled: bool) {
+        self.cap = cap.max(1);
+        self.enabled = enabled;
+        if !enabled {
+            self.live.clear();
+        }
+        let excess = self.live.len().saturating_sub(self.cap);
+        self.live.drain(..excess);
     }
 
     #[cfg(test)]
@@ -77,7 +99,10 @@ impl ParticleSystem {
     }
 
     fn push(&mut self, p: Live) {
-        if self.live.len() >= MAX_PARTICLES {
+        if !self.enabled {
+            return;
+        }
+        if self.live.len() >= self.cap {
             self.live.remove(0);
         }
         self.live.push(p);
@@ -98,14 +123,15 @@ impl ParticleSystem {
             color: [1.0; 4],
             gravity: 0.0,
             collide: true,
+            ground_friction: true,
             origin: None,
         }
     }
 
-    /// `EntityFX(world, x, y, z, vx, vy, vz)`: random jitter around the requested
-    /// velocity, normalised to `0.4 * (rand * 2 + rand + 1) * 0.15`.
+    /// `Particle(world, x, y, z, xa, ya, za)`: random jitter around the requested
+    /// velocity, normalised to `0.4 * (rand + rand + 1) * 0.15`, plus 0.1 upwards.
     fn jittered(&mut self, vel: DVec3) -> DVec3 {
-        let mut v = vel + DVec3::new(self.spread(0.4), self.spread(0.4) + 0.1, self.spread(0.4));
+        let mut v = vel + DVec3::new(self.spread(0.4), self.spread(0.4), self.spread(0.4));
         let speed = (self.rand() + self.rand() + 1.0) * 0.15;
         let len = v.length();
         if len > 1e-9 {
@@ -113,6 +139,28 @@ impl ParticleSystem {
         }
         v.y += 0.1;
         v
+    }
+
+    /// `ParticleBlockBreaking` shared setup: grey tint, half size, base `Particle`
+    /// lifetime `4 / (rand * 0.9 + 0.1)` (alive while `age++ < lifetime`, one tick
+    /// more than `tick`'s `age >= max_age` cut) and no ground friction.
+    fn block_fragment(&mut self, block: u16, meta: u8, p: DVec3, vel: DVec3) -> Live {
+        let uv_offset = self.rng.next_float() * 0.75;
+        let mut l = self.base(
+            ParticleKind::BlockBreak {
+                block,
+                meta,
+                uv_offset,
+            },
+            p,
+            vel,
+        );
+        l.gravity = 0.04;
+        l.size *= 0.5;
+        l.color = [0.6, 0.6, 0.6, 1.0];
+        l.max_age = (4.0 / (self.rand() * 0.9 + 0.1)) as u32 + 1;
+        l.ground_friction = false;
+        l
     }
 
     /// `ParticleDigging` debris for a destroyed block (`addBlockDestroyEffects`, 4x4x4).
@@ -128,38 +176,36 @@ impl ParticleSystem {
                     );
                     let p = base + off;
                     let vel = self.jittered(off - DVec3::splat(0.5));
-                    let piece = self.rng.next_int_bounded(16) as u8;
-                    let mut l = self.base(ParticleKind::BlockBreak { block, meta, piece }, p, vel);
-                    l.gravity = 0.04;
-                    l.size *= 0.5;
-                    l.color = [0.6, 0.6, 0.6, 1.0];
-                    l.max_age = (4.0 / (self.rand() * 0.9 + 0.1)) as u32;
+                    let l = self.block_fragment(block, meta, p, vel);
                     self.push(l);
                 }
             }
         }
     }
 
-    /// `addBlockHitEffects`: one fragment on the struck face while mining.
-    pub(crate) fn block_hit(&mut self, pos: BlockPos, block: u16, meta: u8, face_normal: [i32; 3]) {
-        let mut p = DVec3::new(
-            pos.x as f64 + self.rand() * 0.8 + 0.1,
-            pos.y as f64 + self.rand() * 0.8 + 0.1,
-            pos.z as f64 + self.rand() * 0.8 + 0.1,
-        );
-        for (axis, n) in face_normal.iter().enumerate() {
-            if *n != 0 {
-                let edge = f64::from(*n).max(0.0) + if *n > 0 { 0.1 } else { -0.1 };
-                p[axis] = f64::from([pos.x, pos.y, pos.z][axis]) + edge;
-            }
+    /// `ParticleEngine.crack`: one fragment 0.1 off the struck face of the block's
+    /// shape `bounds` (world space), at power 0.2 and scale 0.6.
+    pub(crate) fn block_hit(&mut self, bounds: Aabb, block: u16, meta: u8, face: Direction) {
+        const R: f64 = 0.1;
+        let min = DVec3::new(bounds.min_x, bounds.min_y, bounds.min_z);
+        let max = DVec3::new(bounds.max_x, bounds.max_y, bounds.max_z);
+        let mut p = DVec3::ZERO;
+        for axis in 0..3 {
+            p[axis] = min[axis] + self.rand() * (max[axis] - min[axis] - R * 2.0) + R;
         }
-        let vel = self.jittered(DVec3::ZERO) * DVec3::new(0.2, 0.6, 0.2);
-        let piece = self.rng.next_int_bounded(16) as u8;
-        let mut l = self.base(ParticleKind::BlockBreak { block, meta, piece }, p, vel);
-        l.gravity = 0.04;
-        l.size *= 0.3;
-        l.color = [0.6, 0.6, 0.6, 1.0];
-        l.max_age = (4.0 / (self.rand() * 0.9 + 0.1)) as u32;
+        match face {
+            Direction::Down => p.y = min.y - R,
+            Direction::Up => p.y = max.y + R,
+            Direction::North => p.z = min.z - R,
+            Direction::South => p.z = max.z + R,
+            Direction::West => p.x = min.x - R,
+            Direction::East => p.x = max.x + R,
+        }
+        // setPower(0.2) keeps the constructor's +0.1 lift.
+        let v = self.jittered(DVec3::ZERO);
+        let vel = DVec3::new(v.x * 0.2, (v.y - 0.1) * 0.2 + 0.1, v.z * 0.2);
+        let mut l = self.block_fragment(block, meta, p, vel);
+        l.size *= 0.6;
         self.push(l);
     }
 
@@ -277,6 +323,17 @@ impl ParticleSystem {
         self.push(l);
     }
 
+    pub(crate) fn slime_chunk(&mut self, pos: DVec3) {
+        let uv = [self.rand() as f32 * 0.75, self.rand() as f32 * 0.75];
+        let velocity = self.jittered(DVec3::ZERO);
+        let mut p = self.base(ParticleKind::SlimeChunk { uv }, pos, velocity);
+        p.gravity = 0.08;
+        p.size *= 0.5;
+        p.max_age = 51;
+        p.ground_friction = false;
+        self.push(p);
+    }
+
     /// Glowing firefly that wanders around a light source.
     pub(crate) fn firefly(&mut self, p: DVec3, color: [f32; 3]) {
         let mut l = self.base(ParticleKind::Firefly, p, DVec3::ZERO);
@@ -350,6 +407,16 @@ impl ParticleSystem {
             K::Flame => self.flame(p),
             K::Smoke => self.smoke(p, 1.0),
             K::Explosion => self.explosion(p),
+            K::DeathPuff { velocity } => {
+                let mut puff = self.base(ParticleKind::DeathPuff, p, velocity);
+                puff.vel += DVec3::new(self.spread(0.05), self.spread(0.05), self.spread(0.05));
+                let gray = (self.rand() * 0.3 + 0.7) as f32;
+                puff.color = [gray, gray, gray, 1.];
+                puff.size = ((self.rand() * self.rand() * 6. + 1.) * 0.1) as f32;
+                puff.max_age = (16. / (self.rand() * 0.8 + 0.2)) as u32 + 3;
+                puff.gravity = -0.004;
+                self.push(puff);
+            }
             K::Splash => {
                 for _ in 0..8 {
                     let q = p + DVec3::new(self.spread(0.5), 0.0, self.spread(0.5));
@@ -406,12 +473,12 @@ impl ParticleSystem {
                     trial[axis] = next[axis];
                     if solid(trial) {
                         l.vel[axis] = 0.0;
-                        if axis == 1 {
+                        if axis == 1 && l.ground_friction {
                             l.vel.x *= 0.7;
                             l.vel.z *= 0.7;
-                            if l.kind == ParticleKind::RainSplash && l.age > 1 {
-                                return false;
-                            }
+                        }
+                        if axis == 1 && l.kind == ParticleKind::RainSplash && l.age > 1 {
+                            return false;
                         }
                     } else {
                         p = trial;
@@ -421,7 +488,11 @@ impl ParticleSystem {
             } else {
                 l.pos = next;
             }
-            l.vel *= 0.98;
+            l.vel *= if l.kind == ParticleKind::DeathPuff {
+                0.9
+            } else {
+                0.98
+            };
             if l.kind == ParticleKind::Flame {
                 l.vel *= 0.96 / 0.98;
             }
@@ -467,6 +538,44 @@ mod tests {
     use bta_world::WorldType;
 
     #[test]
+    fn crack_fragments_leave_the_struck_face_at_power_point_two() {
+        let mut ps = ParticleSystem::new(11);
+        // A bottom slab's shape: the top face is at y + 0.5.
+        let bounds = Aabb {
+            min_x: 4.,
+            min_y: 10.,
+            min_z: -2.,
+            max_x: 5.,
+            max_y: 10.5,
+            max_z: -1.,
+        };
+        for _ in 0..200 {
+            ps.block_hit(bounds, 1, 0, Direction::Up);
+        }
+        ps.block_hit(bounds, 1, 0, Direction::West);
+        let (west, up) = ps.live.split_last().unwrap();
+        assert_eq!(west.pos.x, 3.9);
+        assert!((-1.9..=-1.1).contains(&west.pos.z));
+        for l in up {
+            assert_eq!(l.pos.y, 10.6);
+            assert!((4.1..=4.9).contains(&l.pos.x) && (-1.9..=-1.1).contains(&l.pos.z));
+            // |v| <= 0.45 * 0.4 before setPower(0.2); the 0.1 lift survives.
+            assert!(l.vel.x.abs() <= 0.036 + 1e-9 && l.vel.z.abs() <= 0.036 + 1e-9);
+            assert!(
+                (0.064 - 1e-9..=0.136 + 1e-9).contains(&l.vel.y),
+                "{}",
+                l.vel.y
+            );
+            assert!(!l.ground_friction);
+            assert_eq!(l.color, [0.6, 0.6, 0.6, 1.0]);
+            // (rand * 0.5 + 0.5) * 2 * 0.1, halved, then scale 0.6.
+            assert!((0.03..=0.06).contains(&l.size));
+            // Particle lifetime 4 / (rand * 0.9 + 0.1), plus the final removal tick.
+            assert!((5..=41).contains(&l.max_age));
+        }
+    }
+
+    #[test]
     fn particles_age_out_and_are_capped() {
         let world = World::new(1, WorldType::Flat);
         let mut ps = ParticleSystem::new(7);
@@ -483,6 +592,22 @@ mod tests {
         let r = ps.render(0.5);
         assert_eq!(r.len(), MAX_PARTICLES);
         assert!(r.iter().all(|p| (0.0..=1.0).contains(&p.age)));
+    }
+
+    #[test]
+    fn particle_cap_and_quality_none_limit_spawns() {
+        let mut ps = ParticleSystem::new(1);
+        ps.set_options(500, true);
+        for _ in 0..600 {
+            ps.flame(DVec3::new(0.5, 100.0, 0.5));
+        }
+        assert_eq!(ps.len(), 500);
+        ps.set_options(100, true);
+        assert_eq!(ps.len(), 100);
+        ps.set_options(500, false);
+        assert_eq!(ps.len(), 0);
+        ps.flame(DVec3::new(0.5, 100.0, 0.5));
+        assert_eq!(ps.len(), 0);
     }
 
     #[test]

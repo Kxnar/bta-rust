@@ -13,6 +13,20 @@ python3 tools/parity/run_parity.py --suite save --region /path/to/r.0.2.mcr --sa
 python3 tools/gate.py --parity
 ```
 
+To compare streamed worlds, build the release client and run the following command.
+
+```sh
+python3 tools/parity/compare_loaded_worlds.py --binary target/release/bta-rust --worlds 49 --report target/loaded-worlds.json
+```
+
+The client loads the chunks, records their arrival order, and dumps block IDs and metadata
+from fully populated interiors. The pinned Java generator replays that order. The first
+case covers the tundra tree at (42, 73, 769) in seed -3370000659557309914. Other cases
+use deterministic random seeds and include negative coordinates. Use `--only 0` to rerun
+the tree or `--world-type` to select a different generator. The default Java run preserves
+its unseeded swamp-tree randomness. `--seed-swamp-trees` is a separate diagnostic that
+deliberately controls that randomness.
+
 The default suite is `all`. Individual suites are `rng`, `noise`,
 `chunk-gen`, `lightmap`, and `save`. Java-only runs write complete results
 to `target/oracle/smoke.json`, replacing it after a successful run. The default
@@ -111,19 +125,18 @@ coordinates, metadata and mob records. The replay edits a temporary copy,
 reopens it, and checks that the edit and neighboring metadata survived. These
 checks run without a GPU or a prepared asset cache.
 
-The visual runner can also compare close-ups of the gallery's red and white
-sheep using the same camera poses in Java and Rust. Run it with a prepared
-asset cache and Pillow installed.
+The gallery camera list covers red and white sheep, a chicken, a skeleton, a
+spider, the exhibit floor, a fern, sugarcane and wet sponge. The visual runner
+captures the same poses in Java and Rust. It needs a prepared asset cache and
+Pillow.
 
 ```sh
 python3 tools/parity/run_visual_parity.py --shots-file tools/parity/debug_gallery_shots.json --saves-dir fixtures/local/bta-debug-8.0.1 --render-distance 3
 ```
 
 On Windows pass `--rust-bin target/debug/bta-rust.exe` and use `--instance`
-when the local Prism instance has a different folder name. The sheep shots
-currently produce a parity report because the renderers differ in fleece tint,
-pose, name labels, and floor rendering. Treat the full-frame SSIM as a
-diagnostic until those differences have been addressed.
+when the local Prism instance has a different folder name. For each shot, inspect the subject in the side-by-side PNG as well as the
+full-frame score. The gallery floor and sky occupy much of most frames.
 
 ## Visual Parity (Java OpenGL vs. Rust Vulkan)
 

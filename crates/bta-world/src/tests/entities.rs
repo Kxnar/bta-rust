@@ -2,6 +2,41 @@ use super::*;
 use crate::{entities, inventory};
 
 #[test]
+fn skeleton_launches_from_its_hand_toward_the_player_once_per_cooldown() {
+    use bta_core::nbt::NbtTag as Tag;
+    use entities::{MobSpecies, WorldEntityKind};
+    let world = flat();
+    let mut mobs = entities::Entities::default();
+    let skeleton = DVec3::new(5.5, 7., 5.5);
+    let owner = mobs.spawn_extended(
+        WorldEntityKind::Mob(MobSpecies::Skeleton),
+        skeleton,
+        DVec3::ZERO,
+    );
+    let mut player = crate::Player::new(DVec3::new(5.5, 7., 10.5));
+    mobs.update_hostiles(&world, &mut player, 1);
+    mobs.update_hostiles(&world, &mut player, 2);
+
+    let mut arrows = mobs
+        .extended_entities()
+        .filter(|e| e.pose.kind == WorldEntityKind::Arrow);
+    let arrow = arrows.next().expect("skeleton fired at visible player");
+    assert!(arrows.next().is_none());
+    let head = f64::from(MobSpecies::Skeleton.properties().height * 0.85);
+    let expected = skeleton + DVec3::new(-0.16, head - 0.1, 0.);
+    assert!(arrow.pose.position.distance(expected) < 1e-6);
+    assert_eq!(
+        arrow.data.get("BtaRustOwner"),
+        Some(&Tag::Long(owner as i64))
+    );
+    assert!(arrow.velocity.z > 0.4 && arrow.velocity.y > 0.);
+    assert!(
+        (arrow.pose.yaw - arrow.velocity.x.atan2(arrow.velocity.z).to_degrees() as f32).abs()
+            < 1e-5
+    );
+}
+
+#[test]
 fn swimming_squid_pulses_and_pitches_into_motion() {
     use crate::entities::{MobSpecies, WorldEntityKind};
     let mut world = flat();
@@ -110,4 +145,123 @@ fn clumping_obeys_range_count_metadata_and_toggle() {
         })
         .collect();
     assert_eq!(stacks, [(8, 0), (3, 0), (2, 1), (2, 0)]);
+}
+
+#[test]
+fn dropped_stack_lands_without_rebounding() {
+    let world = flat();
+    let mut entities = entities::Entities::default();
+    let y = (0..16)
+        .rev()
+        .find(|&y| world.block(p(8, y, 8)) != AIR)
+        .unwrap() as f64
+        + 1.;
+    entities.spawn(
+        EntityKind::Dropped(ItemStack::new(DIRT, 1)),
+        DVec3::new(8.5, y + 2., 8.5),
+        DVec3::ZERO,
+    );
+    let reg = registry();
+    let mut inv = Inventory::default();
+    let mut first_ground = None;
+    for tick in 1..40 {
+        entities.begin_tick();
+        entities.tick(&world, DVec3::ZERO, &mut inv, &reg);
+        let actor = entities.extended_entities().next().unwrap();
+        if (actor.pose.position.y - (y + 0.125)).abs() < 1e-7 {
+            first_ground.get_or_insert(tick);
+        }
+        if first_ground.is_some() {
+            assert!((actor.pose.position.y - (y + 0.125)).abs() < 1e-7);
+            assert_eq!(actor.velocity.y, 0.);
+        }
+        assert_eq!(
+            entities.interpolated_states(0.25).next().unwrap().age_ticks,
+            tick as f32 + 0.25
+        );
+    }
+    assert!(first_ground.is_some());
+}
+
+#[test]
+fn player_bow_and_flying_butterflies_face_their_direction_of_travel() {
+    use entities::{MobSpecies, WorldEntityKind};
+    for (yaw, facing) in [
+        (0., DVec3::Z),
+        (90., DVec3::NEG_X),
+        (180., DVec3::NEG_Z),
+        (270., DVec3::X),
+    ] {
+        let mut sim = Sim::new(flat()).unwrap();
+        sim.player.position = DVec3::new(8., 14., 8.);
+        sim.inventory.slots[0] = Some(ItemStack::new(TOOL_BOW, 1));
+        sim.inventory.slots[1] = Some(ItemStack::new(16390, 8));
+        sim.step(InputFrame {
+            yaw: Some(yaw),
+            pitch: Some(0.),
+            use_pressed: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let arrow = sim
+            .extended_entities()
+            .find(|e| e.pose.kind == WorldEntityKind::Arrow)
+            .unwrap();
+        assert!(arrow.velocity.normalize().dot(facing) > 0.99);
+        assert!((arrow.pose.position - sim.player.eye()).dot(facing) > 1.);
+        let butterfly = sim.entities.spawn_extended(
+            WorldEntityKind::Mob(MobSpecies::Butterfly),
+            DVec3::new(8., 19., 8.),
+            facing,
+        );
+        sim.entities.tick_extra(&mut sim.world, &mut sim.player, 0);
+        let insect = sim
+            .extended_entities()
+            .find(|e| e.pose.id == butterfly)
+            .unwrap();
+        for pose in [arrow, insect] {
+            let (x, z) = f64::from(pose.pose.yaw).to_radians().sin_cos();
+            let motion = (pose.velocity * DVec3::new(1., 0., 1.)).normalize();
+            assert!(DVec3::new(x, 0., z).dot(motion) > 0.999);
+        }
+    }
+}
+
+#[test]
+fn mounted_boat_turns_the_view_only_when_enabled() {
+    use crate::entities::WorldEntityKind;
+    for enabled in [false, true] {
+        let mut sim = Sim::new(flat()).unwrap();
+        sim.player.position = DVec3::new(4.5, 7.0, 4.5);
+        let boat = sim.entities.spawn_extended(
+            WorldEntityKind::Boat,
+            DVec3::new(4.5, 8.6, 6.0),
+            DVec3::ZERO,
+        );
+        sim.turn_with_vehicle = enabled;
+        sim.step(InputFrame {
+            yaw: Some(0.0),
+            pitch: Some(0.0),
+            use_pressed: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(sim.mounted_entity(), Some(boat));
+        sim.step(InputFrame {
+            strafe: 1.0,
+            ..Default::default()
+        })
+        .unwrap();
+        let turned = sim.player.yaw;
+        assert_eq!(turned > 0.0, enabled);
+        sim.step(InputFrame::default()).unwrap();
+        if enabled {
+            assert!(
+                sim.player.yaw > turned,
+                "remaining turn is smoothed over later ticks"
+            );
+        } else {
+            assert_eq!(sim.player.yaw, 0.0);
+        }
+    }
 }

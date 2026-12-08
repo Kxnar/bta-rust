@@ -22,17 +22,23 @@ pub(crate) struct AtlasGpu {
     pub(crate) backdrop: TextureView,
     pub(crate) skins: TextureView,
     pub(crate) celestial: TextureView,
+    pub(crate) aurora: TextureView,
     /// Rain, snow, shadow, cracks, particles, overlays and paintings at 256x256.
     pub(crate) misc: TextureView,
     pub(crate) painting_layers: rustc_hash::FxHashMap<String, u32>,
     atlas_texture: Texture,
+    mask_textures: [Texture; 2],
+    terrain_pixels: Vec<u8>,
+    mipmaps: (u32, bool),
+    animated_layers: std::collections::BTreeSet<u16>,
     pub(crate) sprite_sizes: Vec<[f32; 2]>,
     pub(crate) background: TextureView,
     pub(crate) background_opaque: bool,
     pub(crate) nearest: Sampler,
     pub(crate) linear: Sampler,
     light_texture: Texture,
-    last_light: Option<(f32, f32, Option<u8>, f32)>,
+    custom_lightmaps: [Option<RgbaImage>; 2],
+    last_light: Option<(f32, f32, Option<u8>, f32, bool)>,
 }
 fn write(q: &Queue, t: &Texture, mip: u32, size: Extent3d, bytes: &[u8]) {
     q.write_texture(
@@ -258,11 +264,171 @@ pub(crate) mod misc {
         )
     }
 }
+// Every terrain layer is a 16×16 tile, so mip 4 is the final isolated texel.
+const TERRAIN_MIP_LEVELS: u32 = 5;
+
+fn fill_transparent_rgb(pixels: &mut [u8], levels: u32) {
+    // Java scans each footprint from the requested level down, in X-major order.
+    for tile in pixels.as_chunks_mut::<1024>().0 {
+        let texels = tile.as_chunks_mut::<4>().0;
+        for mip in (1..=levels).rev() {
+            let side = 1 << mip;
+            for y in (0..16).step_by(side) {
+                for x in (0..16).step_by(side) {
+                    let source = (x..x + side)
+                        .flat_map(|px| (y..y + side).map(move |py| px + py * 16))
+                        .map(|i| texels[i])
+                        .find(|p| p[3] > 0);
+                    if let Some([r, g, b, _]) = source {
+                        for row in texels.as_chunks_mut::<16>().0.iter_mut().skip(y).take(side) {
+                            for px in &mut row[x..x + side] {
+                                if px[3] == 0 {
+                                    *px = [r, g, b, 0];
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+// Texture.blendColor combines two texels with integer alpha weights.
+fn blend_texels(mut a: [u8; 4], mut b: [u8; 4]) -> [u8; 4] {
+    let (mut aw, mut bw) = (u16::from(a[3]), u16::from(b[3]));
+    let mut alpha = (aw + bw) / 2;
+    match (aw, bw) {
+        (0, 0) => (aw, bw) = (1, 1),
+        (0, _) => {
+            a = b;
+            alpha /= 2;
+        }
+        (_, 0) => {
+            b = a;
+            alpha /= 2;
+        }
+        _ => {}
+    }
+    let mut pixel = [0, 0, 0, alpha as u8];
+    for c in 0..3 {
+        pixel[c] = ((u32::from(a[c]) * u32::from(aw) + u32::from(b[c]) * u32::from(bw))
+            / u32::from(aw + bw)) as u8;
+    }
+    pixel
+}
+
+fn downsample<const N: usize>(
+    pixels: &[u8],
+    side: u32,
+    smooth: bool,
+    blend: impl Fn([u8; N], [u8; N]) -> [u8; N],
+) -> Vec<u8> {
+    let side = side as usize;
+    let mut out = Vec::with_capacity(pixels.len() / 4);
+    for tile in pixels.as_chunks::<N>().0.chunks_exact(side * side) {
+        for y in (0..side).step_by(2) {
+            for x in (0..side).step_by(2) {
+                let i = y * side + x;
+                let pixel = if smooth {
+                    blend(
+                        blend(tile[i], tile[i + 1]),
+                        blend(tile[i + side], tile[i + side + 1]),
+                    )
+                } else {
+                    tile[i]
+                };
+                out.extend_from_slice(&pixel);
+            }
+        }
+    }
+    out
+}
+
 impl AtlasGpu {
-    /// Replace one animated tile at native resolution.
-    pub(crate) fn upload_layer(&self, q: &Queue, layer: u16, rgba: &[u8; 1024]) {
+    pub(crate) fn set_mipmaps(
+        &mut self,
+        q: &Queue,
+        atlas: &bta_assets::atlas::BlockTextureArray,
+        levels: u8,
+        smooth: bool,
+    ) {
+        let levels = u32::from(levels).min(TERRAIN_MIP_LEVELS - 1);
+        if self.mipmaps == (levels, smooth) {
+            return;
+        }
+        self.mipmaps = (levels, smooth);
+        if levels == 0 {
+            return;
+        }
+        let layers = atlas.layers;
+        let mut pixels = self.terrain_pixels.clone();
+        fill_transparent_rgb(&mut pixels, levels);
+        let mut masks = [atlas.cmask_bytes.clone(), atlas.emiss_bytes.clone()];
+        for mip in 1..=levels {
+            let side = 16 >> mip;
+            pixels = downsample(&pixels, side * 2, smooth, blend_texels);
+            write(
+                q,
+                &self.atlas_texture,
+                mip,
+                extent(side, side, layers),
+                &pixels,
+            );
+            for (mask, texture) in masks.iter_mut().zip(&self.mask_textures) {
+                // Prepared masks already encode alpha in the single channel.
+                *mask = downsample(mask, side * 2, smooth, |[a], [b]| [a.midpoint(b)]);
+                write(q, texture, mip, extent(side, side, layers), mask);
+            }
+            for &layer in &self.animated_layers {
+                let start = usize::from(layer) * 1024;
+                let rgba = self.terrain_pixels[start..start + 1024].try_into().unwrap();
+                self.upload_animated_mip(q, layer, rgba, mip);
+            }
+        }
+    }
+
+    pub(crate) fn restore_animated_layers(
+        &mut self,
+        q: &Queue,
+        atlas: &bta_assets::BlockTextureArray,
+    ) {
+        for layer in std::mem::take(&mut self.animated_layers) {
+            let rgba: &[u8; 1024] = atlas.layer_rgba(layer).try_into().expect("16x16 RGBA tile");
+            let start = usize::from(layer) * 1024;
+            self.terrain_pixels[start..start + 1024].copy_from_slice(rgba);
+            self.upload_animated_mip(q, layer, rgba, 0);
+        }
+        // The next frame rebuilds enabled higher levels using the static filter.
+        self.mipmaps.0 = 0;
+    }
+
+    /// Animated textures use nearest decimation in Java for both mipmap types.
+    pub(crate) fn upload_layer(&mut self, q: &Queue, layer: u16, rgba: &[u8; 1024]) {
+        self.animated_layers.insert(layer);
+        let start = usize::from(layer) * 1024;
+        self.terrain_pixels[start..start + 1024].copy_from_slice(rgba);
+        for mip in 0..=self.mipmaps.0 {
+            self.upload_animated_mip(q, layer, rgba, mip);
+        }
+    }
+
+    fn upload_animated_mip(&self, q: &Queue, layer: u16, rgba: &[u8; 1024], mip: u32) {
+        let side = 16 >> mip;
+        let stride = 1usize << mip;
+        let mut pixels = [0; 1024];
+        let count = (side * side) as usize;
+        for (i, pixel) in pixels.as_chunks_mut::<4>().0[..count]
+            .iter_mut()
+            .enumerate()
+        {
+            let side = side as usize;
+            let src = (i / side * 16 + i % side) * stride * 4;
+            pixel.copy_from_slice(&rgba[src..src + 4]);
+        }
         q.write_texture(
             TexelCopyTextureInfo {
+                mip_level: mip,
                 origin: Origin3d {
                     x: 0,
                     y: 0,
@@ -270,13 +436,13 @@ impl AtlasGpu {
                 },
                 ..self.atlas_texture.as_image_copy()
             },
-            rgba,
+            &pixels[..count * 4],
             TexelCopyBufferLayout {
                 offset: 0,
-                bytes_per_row: Some(64),
-                rows_per_image: Some(16),
+                bytes_per_row: Some(side * 4),
+                rows_per_image: Some(side),
             },
-            extent(16, 16, 1),
+            extent(side, side, 1),
         );
     }
     pub(crate) fn new(
@@ -311,6 +477,13 @@ impl AtlasGpu {
                     .filter_map(|c| c.icon_texture.as_deref()),
             )
             .filter_map(|id| id.strip_prefix("minecraft:item/"))
+            .map(str::to_owned)
+            // Partly filled buckets have sprites no catalog entry references.
+            .chain(
+                bta_world::ItemStack::bucket_icon_variants()
+                    .into_iter()
+                    .map(|(_, icon)| icon),
+            )
             .collect::<Vec<_>>();
         names.sort_unstable();
         names.dedup();
@@ -370,6 +543,9 @@ impl AtlasGpu {
                 (i.id, layer)
             })
             .collect::<BTreeMap<u16, u16>>();
+        // Keyed by the runtime stack, so tagged catalog entries (bucket `State`/
+        // `Charges` in the item Data) land on the metadata their stack carries
+        // instead of colliding with the untagged entry of the same id/meta.
         let stack_layers = assets
             .registry
             .creative_catalog
@@ -381,8 +557,14 @@ impl AtlasGpu {
                     .strip_prefix("minecraft:item/")
                     .and_then(|n| icon_layers.get(n).copied())
                     .unwrap_or_else(|| a.layer(icon));
-                (item_layers.get(&c.id) != Some(&layer)).then_some(((c.id, c.meta), layer))
+                let stack = bta_world::ItemStack::from_creative_entry(c);
+                (item_layers.get(&c.id) != Some(&layer)).then_some(((stack.id, stack.meta), layer))
             })
+            .chain(
+                bta_world::ItemStack::bucket_icon_variants()
+                    .into_iter()
+                    .filter_map(|(s, icon)| Some(((s.id, s.meta), *icon_layers.get(&icon)?))),
+            )
             .collect();
         let usage = TextureUsages::TEXTURE_BINDING | TextureUsages::COPY_DST;
         let tex = texture(
@@ -391,7 +573,7 @@ impl AtlasGpu {
             extent(16, 16, layers),
             TextureFormat::Rgba8Unorm,
             usage,
-            1,
+            TERRAIN_MIP_LEVELS,
         );
         write(q, &tex, 0, tex.size(), &base);
         let icon_pixels = base
@@ -406,7 +588,7 @@ impl AtlasGpu {
                 })
             })
             .collect();
-        let mask_view = |label, bytes: &[u8]| -> Result<TextureView> {
+        let mask_texture = |label, bytes: &[u8]| -> Result<Texture> {
             ensure!(
                 bytes.len() == a.layers as usize * 256,
                 "invalid {label} array"
@@ -417,16 +599,21 @@ impl AtlasGpu {
                 extent(16, 16, a.layers),
                 TextureFormat::R8Unorm,
                 usage,
-                1,
+                TERRAIN_MIP_LEVELS,
             );
             write(q, &tex, 0, tex.size(), bytes);
-            Ok(tex.create_view(&TextureViewDescriptor {
+            Ok(tex)
+        };
+        let mask_textures = [
+            mask_texture("block color masks", &a.cmask_bytes)?,
+            mask_texture("block emission masks", &a.emiss_bytes)?,
+        ];
+        let [cmask, emiss] = mask_textures.each_ref().map(|tex| {
+            tex.create_view(&TextureViewDescriptor {
                 dimension: Some(TextureViewDimension::D2Array),
                 ..Default::default()
-            }))
-        };
-        let cmask = mask_view("block color masks", &a.cmask_bytes)?;
-        let emiss = mask_view("block emission masks", &a.emiss_bytes)?;
+            })
+        });
         let mut flags = vec![0u32; layers as usize];
         for (layer, flag) in flags.iter_mut().take(a.layers as usize).enumerate() {
             let cs = &a.cmask_bytes[layer * 256..(layer + 1) * 256];
@@ -481,6 +668,7 @@ impl AtlasGpu {
         let light = light_texture.create_view(&Default::default());
         let nearest = d.create_sampler(&SamplerDescriptor {
             label: Some("nearest texel"),
+            mipmap_filter: MipmapFilterMode::Linear,
             address_mode_u: AddressMode::Repeat,
             address_mode_v: AddressMode::Repeat,
             ..Default::default()
@@ -492,12 +680,7 @@ impl AtlasGpu {
         });
         let gui = &assets.gui_sprites;
         let (font, _) = if assets.font.page_count > 0 {
-            image_array(
-                d,
-                q,
-                "BTA font pages",
-                &gui.font_pages.iter().collect::<Vec<_>>(),
-            )
+            image_array(d, q, "BTA font pages", &assets.font_texture_pages())
         } else {
             let fallback;
             let image = if let Some(image) = assets.gui.get("ascii.png") {
@@ -511,6 +694,11 @@ impl AtlasGpu {
         let images = crate::ui::UiSprite::KEYS
             .iter()
             .map(|k| gui.get(k).unwrap())
+            .chain(
+                gui.tooltip_styles
+                    .iter()
+                    .flat_map(|s| [&s.inner, &s.border]),
+            )
             .collect::<Vec<_>>();
         let (sprites, sprite_sizes) = image_array(d, q, "native UI sprites", &images);
         let (celestial, _) = image_array(d, q, "sun and moon", &[&gui.sun, &gui.moon]);
@@ -562,9 +750,25 @@ impl AtlasGpu {
             backdrop,
             skins,
             celestial,
+            aurora: image_view(
+                d,
+                q,
+                "aurora",
+                &assets
+                    .load_texture("environment/aurora.png")
+                    .unwrap_or_else(|_| RgbaImage {
+                        width: 1,
+                        height: 1,
+                        rgba: vec![0; 4],
+                    }),
+            ),
             misc,
             painting_layers,
             atlas_texture: tex,
+            mask_textures,
+            terrain_pixels: base[..a.rgba_bytes.len()].to_vec(),
+            mipmaps: (0, true),
+            animated_layers: Default::default(),
             sprite_sizes,
             background,
             background_opaque: assets
@@ -574,6 +778,12 @@ impl AtlasGpu {
             nearest,
             linear,
             light_texture,
+            custom_lightmaps: [0, -1].map(|id| {
+                assets
+                    .load_texture(&format!("environment/lightmap{id}.png"))
+                    .ok()
+                    .filter(|img| img.width >= 2 && img.height >= 32)
+            }),
             last_light: None,
         })
     }
@@ -584,8 +794,12 @@ impl AtlasGpu {
         gamma: f32,
         colorized: bool,
         sky_darkness: Option<u8>,
-        min_light: f32,
+        (nether, custom): (bool, bool),
     ) {
+        let min_light = if nether { 0.15 } else { 0.05 };
+        let custom = self.custom_lightmaps[usize::from(nether)]
+            .as_ref()
+            .filter(|_| custom);
         let season = frame.season;
         let partial = frame.partial_tick;
         let k = gamma.clamp(-0.5, 1.0);
@@ -594,13 +808,16 @@ impl AtlasGpu {
             k,
             (!colorized).then(|| sky_darkness.unwrap_or_else(|| season.sky_darkness(partial))),
             min_light,
+            custom.is_some(),
         );
         if self.last_light == Some(key) {
             return;
         }
         // Use exact Java LightmapHelper formula supporting negative k (Moody = -0.5)
         // and per-dimension minimum ramp floor (0.15 Nether, 0.05 Overworld).
-        let rgba = if k >= 0.0 && (min_light - 0.05).abs() < 1e-4 {
+        let rgba = if let Some(image) = custom {
+            custom_lightmap(image, key.0, (k + 0.5).clamp(0., 1.))
+        } else if k >= 0.0 && (min_light - 0.05).abs() < 1e-4 {
             match key.2 {
                 Some(dark) => LightmapHelper::generate_gray_lightmap(dark, k),
                 None => LightmapHelper::generate_colorized_lightmap(key.0, k),
@@ -617,6 +834,26 @@ impl AtlasGpu {
         );
         self.last_light = Some(key);
     }
+}
+
+/// LightmapHelper samples the sky rows at the daylight column and block rows at column zero.
+fn custom_lightmap(image: &RgbaImage, ambient: f32, brightness: f32) -> [[u8; 4]; 256] {
+    let width = image.width as usize;
+    let daylight = ((ambient - 0.2) / 0.8).clamp(0.0, 1.0);
+    let column = (daylight * (width - 2) as f32).floor() as usize;
+    std::array::from_fn(|i| {
+        let sky = 4 * ((i / 16) * width + column);
+        let block = 4 * ((16 + i % 16) * width);
+        let mut color = [255; 4];
+        for (channel, out) in color[..3].iter_mut().enumerate() {
+            let value =
+                f32::from(image.rgba[sky + channel].saturating_add(image.rgba[block + channel]))
+                    / 255.;
+            let curve = 1. - (1. - value).powi(4);
+            *out = ((value * (1. - brightness) + curve * brightness) * 255.) as u8;
+        }
+        color
+    })
 }
 
 /// Exact BTA 8.0.1 `LightmapHelper` generator supporting `k = BRIGHTNESS - 0.5`
@@ -669,7 +906,22 @@ fn generate_bta_lightmap(
 
 #[cfg(test)]
 mod tests {
-    use super::generate_bta_lightmap;
+    use super::{blend_texels, downsample, fill_transparent_rgb, generate_bta_lightmap};
+
+    #[test]
+    fn pack_lightmap_uses_separate_block_and_sky_rows() {
+        let mut image = bta_assets::RgbaImage {
+            width: 4,
+            height: 32,
+            rgba: vec![0; 4 * 32 * 4],
+        };
+        image.rgba[4 * (4 * 7 + 2)] = 80;
+        image.rgba[4 * (4 * (16 + 5)) + 1] = 120;
+        let day = super::custom_lightmap(&image, 1., 0.);
+        assert_eq!(day[7 * 16 + 5], [80, 120, 0, 255]);
+        let night = super::custom_lightmap(&image, 0.2, 0.);
+        assert_eq!(night[7 * 16 + 5], [0, 120, 0, 255]);
+    }
 
     #[test]
     fn moody_is_darker_than_default_and_bright_is_brighter() {
@@ -692,5 +944,34 @@ mod tests {
         // Nether min_light=0.15 lifts dark cells above Overworld min_light=0.05.
         let nether = generate_bta_lightmap(Some(0), 1.0, 0.0, 0.15);
         assert!(nether[0][0] > default[0][0]);
+    }
+
+    #[test]
+    fn terrain_mip_generation_matches_java_pair_blends() {
+        let tile = [
+            [255, 0, 0, 255],
+            [0, 255, 0, 0],
+            [0, 0, 255, 255],
+            [0, 0, 255, 255],
+        ];
+        assert_eq!(
+            downsample(tile.as_flattened(), 2, false, blend_texels),
+            tile[0]
+        );
+        assert_eq!(
+            downsample(tile.as_flattened(), 2, true, blend_texels),
+            [50, 0, 204, 159],
+        );
+    }
+
+    #[test]
+    fn transparent_rgb_fill_stays_within_each_tile() {
+        let mut tiles = [[0; 1024]; 2];
+        tiles[0][4..8].copy_from_slice(&[0, 255, 0, 255]);
+        tiles[0][64..68].copy_from_slice(&[255, 0, 0, 255]);
+        fill_transparent_rgb(tiles.as_flattened_mut(), 1);
+        assert_eq!(&tiles[0][..4], &[255, 0, 0, 0]);
+        assert_eq!(&tiles[0][8..12], &[0; 4]);
+        assert_eq!(tiles[1], [0; 1024]);
     }
 }

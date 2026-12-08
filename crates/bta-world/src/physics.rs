@@ -175,18 +175,77 @@ fn bounded_obstacles(world: &World, b: Aabb) -> Option<Vec<Aabb>> {
     for y in y0..=y1 {
         for x in x0..=x1 {
             for z in z0..=z1 {
-                let p = BlockPos { x, y, z };
-                let id = world.block(p);
-                if id == 70 || !matches!(id, 111 | 620) && world.blocks.is_collidable(id) {
-                    let a = bounds_at(world, p, id, world.meta(p));
-                    if a.intersects(&b) {
-                        out.push(a);
-                    }
+                if let Some(a) = collision_box(world, BlockPos { x, y, z })
+                    && a.intersects(&b)
+                {
+                    out.push(a);
                 }
             }
         }
     }
     Some(out)
+}
+/// The collision box `bounded_obstacles` uses for one block, if it has one.
+pub(crate) fn collision_box(world: &World, p: BlockPos) -> Option<Aabb> {
+    let id = world.block(p);
+    (id == 70 || !matches!(id, 111 | 620) && world.blocks.is_collidable(id))
+        .then(|| bounds_at(world, p, id, world.meta(p)))
+}
+
+/// `Entity.move`'s step-sound probe: the first block (x, then z, then y order) in
+/// the 3x3x2 cells under the feet whose collision box meets the 0.02-block cube
+/// at `(x, min_y, z)`, unless a block tagged `OVERRIDE_STEPSOUND` (snow and ash
+/// layers, pumpkin crops) sits in the cell at the top of that cube.
+pub(crate) fn block_walked_on(
+    world: &World,
+    override_step_sound: impl Fn(u16) -> bool,
+    x: f64,
+    min_y: f64,
+    z: f64,
+) -> Option<(BlockPos, u16)> {
+    let probe = Aabb {
+        min_x: x - 0.01,
+        min_y: min_y - 0.01,
+        min_z: z - 0.01,
+        max_x: x + 0.01,
+        max_y: min_y + 0.01,
+        max_z: z + 0.01,
+    };
+    let (bx, by, bz) = (
+        x.floor() as i32,
+        probe.min_y.floor() as i32,
+        z.floor() as i32,
+    );
+    let mut found = None;
+    'search: for cx in bx - 1..=bx + 1 {
+        for cz in bz - 1..=bz + 1 {
+            for cy in by - 1..by + 1 {
+                let p = BlockPos {
+                    x: cx,
+                    y: cy,
+                    z: cz,
+                };
+                if collision_box(world, p).is_some_and(|a| a.intersects(&probe)) {
+                    found = Some(p);
+                    break 'search;
+                }
+            }
+        }
+    }
+    let base = found.unwrap_or(BlockPos {
+        x: bx,
+        y: by,
+        z: bz,
+    });
+    let above = BlockPos {
+        y: probe.max_y.floor() as i32,
+        ..base
+    };
+    let above_id = world.block(above);
+    if above_id != 0 && override_step_sound(above_id) {
+        return Some((above, above_id));
+    }
+    found.map(|p| (p, world.block(p)))
 }
 pub(crate) struct Motion {
     pub(crate) delta: DVec3,
@@ -286,6 +345,29 @@ pub(crate) fn raycast(
     reach: f64,
     fluids: bool,
 ) -> Option<RaycastHit> {
+    raycast_matching(world, origin, direction, reach, |id| {
+        id != 0 && (fluids || !world.blocks.is_liquid(id))
+    })
+}
+
+pub(crate) fn raycast_colliders(
+    world: &World,
+    origin: DVec3,
+    direction: DVec3,
+    reach: f64,
+) -> Option<RaycastHit> {
+    raycast_matching(world, origin, direction, reach, |id| {
+        id != 0 && world.blocks.is_collidable(id) && !world.blocks.is_liquid(id)
+    })
+}
+
+fn raycast_matching(
+    world: &World,
+    origin: DVec3,
+    direction: DVec3,
+    reach: f64,
+    can_hit: impl Fn(u16) -> bool,
+) -> Option<RaycastHit> {
     let d = direction.try_normalize()?;
     if !origin.is_finite() || !reach.is_finite() || reach < 0. {
         return None;
@@ -304,8 +386,7 @@ pub(crate) fn raycast(
             z: cell.z,
         };
         let id = world.block(p);
-        if id != 0
-            && (fluids || !world.blocks.is_liquid(id))
+        if can_hit(id)
             && let Some((distance, face)) =
                 ray_box(origin, d, bounds_at(world, p, id, world.meta(p)), reach)
         {
@@ -327,5 +408,33 @@ pub(crate) fn raycast(
         }
         cell[i] = cell[i].checked_add(if d[i] > 0. { 1 } else { -1 })?;
         next[i] += 1. / d[i].abs();
+    }
+}
+
+/// Entity.move step cadence shared by players and walking mobs.
+pub(crate) fn advance_steps(
+    walk_dist: &mut f32,
+    next_step: &mut i32,
+    w: &World,
+    override_step_sound: impl Fn(u16) -> bool,
+    p: DVec3,
+    moved: DVec3,
+    can_interact: bool,
+) -> Option<(BlockPos, u16)> {
+    let horizontal = (moved.x * moved.x + moved.z * moved.z).sqrt() as f32;
+    *walk_dist += (f64::from(horizontal) * 0.6) as f32;
+    let walked_on = block_walked_on(w, override_step_sound, p.x, p.y, p.z);
+    if !can_interact {
+        return None;
+    }
+    if *next_step as f32 > *walk_dist + 1. {
+        *next_step = *walk_dist as i32 + 1;
+    }
+    let walked_steps = (*walk_dist - *next_step as f32) as i32;
+    if walked_steps > 0 && walked_on.is_some() {
+        *next_step += walked_steps;
+        walked_on
+    } else {
+        None
     }
 }

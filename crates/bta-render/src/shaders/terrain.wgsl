@@ -63,13 +63,29 @@ fn custom(@location(0) pos: vec3f, @location(1) uv: vec2f, @location(2) layer: u
           @location(3) light_shade: u32, @location(4) tint: u32,
           @builtin(instance_index) section: u32) -> Vertex {
     let shade = f32((light_shade >> 8u) & 255u) / 255.;
-    return vertex(pos, section, uv, layer, light_shade, tint, shade, 1u);
+    return vertex(pos, section, uv, layer, light_shade, tint, shade, 1u | ((light_shade >> 16u) << 1u));
 }
 
-fn terrain(i: Vertex, blend: bool) -> vec4f {
-    // Stock BTA uses nearest sampling with mipmapLevels = 0.
-    let fuv = fract(i.uv);
-    let tex = textureSampleLevel(atlas, pixel_sampler, fuv, i32(i.layer), 0.);
+fn terrain_lod(uv: vec2f) -> f32 {
+    var lod = 0.;
+    if g.terrain.x > 0. {
+        // Derivatives must see the continuous coordinates across greedy-quad tile seams.
+        let dx = dpdx(uv * 16.);
+        let dy = dpdy(uv * 16.);
+        lod = clamp(0.5 * log2(max(dot(dx, dx), dot(dy, dy))), 0., g.terrain.x);
+    }
+    return lod;
+}
+
+// BlockModelCrossedSquares supplies fresh left-to-right UVs on the reverse face.
+fn terrain_uv(i: Vertex, front: bool) -> vec2f {
+    return fract(vec2f(select(-i.uv.x, i.uv.x, front || (i.cutout & 2u) == 0u), i.uv.y));
+}
+
+fn terrain(i: Vertex, blend: bool, front: bool) -> vec4f {
+    let fuv = terrain_uv(i, front);
+    let lod = terrain_lod(i.uv);
+    let tex = textureSampleLevel(atlas, pixel_sampler, fuv, i32(i.layer), lod);
     if blend && tex.a <= 0.004 { discard; }
     if !blend && i.cutout != 0u && tex.a < 0.5 { discard; }
     let light = textureSample(lightmap, light_sampler, i.light).rgb;
@@ -79,7 +95,7 @@ fn terrain(i: Vertex, blend: bool) -> vec4f {
     if cmode == 1u {
         tinted *= i.color;
     } else if cmode == 2u {
-        let mask = textureSampleLevel(cmasks, pixel_sampler, fuv, i32(i.layer), 0.).r;
+        let mask = textureSampleLevel(cmasks, pixel_sampler, fuv, i32(i.layer), lod).r;
         tinted *= mix(vec3f(1.), i.color, mask);
     }
     let emode = (lf >> 2u) & 3u;
@@ -87,7 +103,7 @@ fn terrain(i: Vertex, blend: bool) -> vec4f {
     if emode == 1u {
         lit = vec3f(1.);
     } else if emode == 2u {
-        let emiss = textureSampleLevel(emiss_masks, pixel_sampler, fuv, i32(i.layer), 0.).r;
+        let emiss = textureSampleLevel(emiss_masks, pixel_sampler, fuv, i32(i.layer), lod).r;
         lit = mix(lit, vec3f(1.), emiss);
     }
     let fog = radial_fog(length(i.rel));
@@ -95,12 +111,13 @@ fn terrain(i: Vertex, blend: bool) -> vec4f {
     return vec4f(rgb, select(1., tex.a, blend));
 }
 
-@fragment fn solid(i: Vertex) -> @location(0) vec4f { return terrain(i, false); }
-@fragment fn transparent(i: Vertex) -> @location(0) vec4f { return terrain(i, true); }
+@fragment fn solid(i: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f { return terrain(i, false, front); }
+@fragment fn transparent(i: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f { return terrain(i, true, front); }
 
 // BTA transparencyDepthCheck establishes the nearest visible translucent surface.
-@fragment fn transparent_depth(i: Vertex) -> @location(0) vec4f {
-    let alpha = textureSampleLevel(atlas, pixel_sampler, fract(i.uv), i32(i.layer), 0.).a;
+@fragment fn transparent_depth(i: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    let lod = terrain_lod(i.uv);
+    let alpha = textureSampleLevel(atlas, pixel_sampler, terrain_uv(i, front), i32(i.layer), lod).a;
     if alpha <= 0.004 { discard; }
     return vec4f(0.);
 }

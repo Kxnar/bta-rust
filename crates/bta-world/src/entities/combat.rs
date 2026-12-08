@@ -11,13 +11,15 @@ impl Entities {
         self.list
             .iter()
             .filter_map(|e| {
-                if let EntityKind::Passive(k) = e.state.kind {
+                if let EntityKind::Passive(k) = e.state.kind
+                    && !e.dying()
+                {
                     Some((e.state.id, WorldEntityKind::Mob(k.into()), e.bounds()))
                 } else {
                     None
                 }
             })
-            .chain(self.hostiles.iter().map(|e| {
+            .chain(self.hostiles.iter().filter(|e| !e.dying()).map(|e| {
                 (
                     e.state.id,
                     WorldEntityKind::Mob(e.state.kind.into()),
@@ -27,6 +29,7 @@ impl Entities {
             .chain(
                 self.extra
                     .iter()
+                    .filter(|e| !e.dying())
                     .map(|e| (e.state.id, e.state.kind, e.ext_bounds())),
             )
             .filter_map(|(id, k, b)| Some((physics::ray_box(eye, look, b, reach)?.0, id, k)))
@@ -52,8 +55,14 @@ impl Entities {
         damage: i32,
         push: DVec3,
     ) -> bool {
-        fn hit<K>(e: &mut Entity<K>, mob: MobSpecies, damage: i32, push: DVec3) -> bool {
-            if e.state.hurt_ticks > 0 {
+        fn hit<K>(
+            e: &mut Entity<K>,
+            mob: MobSpecies,
+            damage: i32,
+            push: DVec3,
+            sounds: &mut Vec<EntitySound>,
+        ) -> bool {
+            if e.state.hurt_ticks > 0 || e.dying() {
                 return false;
             }
             let hp = e
@@ -62,71 +71,41 @@ impl Entities {
                 .or_insert(Tag::Short(mob.properties().max_health as i16));
             let Tag::Short(h) = hp else { return false };
             *h = h.saturating_sub(damage.min(i32::from(i16::MAX)) as i16);
+            let dead = *h <= 0;
             e.state.hurt_ticks = 10;
             e.velocity += push;
-            *h <= 0
+            // Mob.hurt: playDeathSound, or playHurtSound when damage > 0.
+            if (dead || damage > 0)
+                && let Some(sound) = EntitySound::hurt(mob, dead, e.state.position, &mut e.rng)
+            {
+                sounds.push(sound);
+            }
+            dead
         }
         if mob == MobSpecies::FireflyCluster {
             return false;
         }
         let mut death = None;
-        let mut dead = false;
-        self.list.retain_mut(|e| {
-            if e.state.id == id {
-                dead = hit(e, mob, damage, push);
-                if dead {
+        macro_rules! hit_group {
+            ($group:expr) => {
+                if let Some(e) = $group.iter_mut().find(|e| e.state.id == id)
+                    && hit(e, mob, damage, push, &mut self.sounds)
+                {
                     death = Some((e.state.position, e.original.clone(), e.rng.next_long()));
                 }
-                !dead
-            } else {
-                true
-            }
-        });
-        self.hostiles.retain_mut(|e| {
-            if e.state.id == id {
-                dead = hit(e, mob, damage, push);
-                if dead {
-                    death = Some((e.state.position, e.original.clone(), e.rng.next_long()));
-                }
-                !dead
-            } else {
-                true
-            }
-        });
-        self.extra.retain_mut(|e| {
-            if e.state.id == id {
-                dead = hit(e, mob, damage, push);
-                if dead {
-                    death = Some((e.state.position, e.original.clone(), e.rng.next_long()));
-                }
-                !dead
-            } else {
-                true
-            }
-        });
+            };
+        }
+        hit_group!(self.list);
+        hit_group!(self.hostiles);
+        hit_group!(self.extra);
+        let dead = death.is_some();
         if let Some((position, data, seed)) = death {
             let mut r = JavaRandom::new(seed);
             let size = match data.get("Size") {
                 Some(Tag::Int(n)) => n.saturating_add(1).clamp(1, 4),
                 _ => 1,
             };
-            if mob == MobSpecies::Slime && size > 1 {
-                for j in 0..1 + r.next_int_bounded(4) {
-                    let offset = DVec3::new(
-                        (f64::from(j % 2) - 0.5) * f64::from(size) / 4.,
-                        0.5,
-                        (f64::from(j / 2) - 0.5) * f64::from(size) / 4.,
-                    );
-                    let id = self.spawn_extended(
-                        WorldEntityKind::Mob(mob),
-                        position + offset,
-                        DVec3::ZERO,
-                    );
-                    let d = self.data_mut(id).unwrap();
-                    d.insert("Size".into(), Tag::Int(size / 2 - 1));
-                    d.insert("Health".into(), Tag::Short((size / 2 * size / 2) as i16));
-                }
-            } else {
+            if mob != MobSpecies::Slime || size == 1 {
                 use MobSpecies::*;
                 let drops: &[(u16, i32, i32)] = match mob {
                     Zombie | ArmoredZombie | Giant | ZombiePigman => &[(16504, 0, 2)],
@@ -170,6 +149,23 @@ impl Entities {
             }
         }
         dead
+    }
+    pub(super) fn split_slime(&mut self, position: DVec3, size: i32, r: &mut JavaRandom) {
+        for j in 0..1 + r.next_int_bounded(4) {
+            let offset = DVec3::new(
+                (f64::from(j % 2) - 0.5) * f64::from(size) / 4.,
+                0.5,
+                (f64::from(j / 2) - 0.5) * f64::from(size) / 4.,
+            );
+            let id = self.spawn_extended(
+                WorldEntityKind::Mob(MobSpecies::Slime),
+                position + offset,
+                DVec3::ZERO,
+            );
+            let d = self.data_mut(id).unwrap();
+            d.insert("Size".into(), Tag::Int(size / 2 - 1));
+            d.insert("Health".into(), Tag::Short((size / 2 * size / 2) as i16));
+        }
     }
     pub(crate) fn deflect(&mut self, id: u64, dir: DVec3) {
         if let Some(e) = self
@@ -222,6 +218,7 @@ impl Entities {
             {
                 return true;
             }
+            let previous_yaw = *yaw;
             let a = species.properties();
             let head = pose_pos + DVec3::Y * f64::from(a.height * 0.85);
             let to = player.eye() - head;
@@ -247,7 +244,7 @@ impl Entities {
                 let dir = (DVec3::new(gx, 0., gz) - pose_pos * DVec3::new(1., 0., 1.))
                     .normalize_or_zero();
                 if dir.length_squared() > 0.01 {
-                    let accel = if grounded { 0.08 } else { 0.02 };
+                    let accel = mob_acceleration(w, pose_pos, grounded, 0.08);
                     motion.x += dir.x * accel;
                     motion.z += dir.z * accel;
                     *yaw = (-dir.x).atan2(dir.z).to_degrees() as f32;
@@ -278,9 +275,21 @@ impl Entities {
                     ));
                     return false;
                 }
+            } else if species == MobSpecies::Skeleton && range < 10. && visible {
+                if cooldown == 0 {
+                    // MobSkeleton.attackEntity, using Projectile's right-hand spawn offset.
+                    let (sin, cos) = previous_yaw.to_radians().sin_cos();
+                    let origin =
+                        head - DVec3::new(f64::from(cos) * 0.16, 0.1, f64::from(sin) * 0.16);
+                    let lift = f64::from(delta.x.hypot(delta.z) as f32 * 0.2);
+                    let vertical = player.eye().y - 0.2 - origin.y + lift;
+                    let aim = DVec3::new(delta.x, vertical, delta.z);
+                    shots.push((id, WorldEntityKind::Arrow, origin, aim));
+                    data.insert(key.into(), Tag::Short(30));
+                }
+                *yaw = (-delta.x).atan2(delta.z).to_degrees() as f32;
             } else if visible && cooldown == 0 {
                 let projectile = match species {
-                    MobSpecies::Skeleton if range < 10. => Some((WorldEntityKind::Arrow, 30)),
                     MobSpecies::Snowman if (4.0..8.0).contains(&range) => {
                         Some((WorldEntityKind::Snowball, 30))
                     }
@@ -306,6 +315,9 @@ impl Entities {
             true
         };
         self.hostiles.retain_mut(|e| {
+            if e.dying() || e.no_ai() {
+                return true;
+            }
             let retained = ai(
                 player,
                 e.state.id,
@@ -321,11 +333,14 @@ impl Entities {
                     || player.creative
                     || player.dead)
             {
-                e.wander_step();
+                e.wander_step(w);
             }
             retained
         });
         self.extra.retain_mut(|e| {
+            if e.dying() || e.no_ai() {
+                return true;
+            }
             if let WorldEntityKind::Mob(k) = e.state.kind {
                 if k == MobSpecies::ZombiePigman
                     && !matches!(e.original.get("Anger"),Some(Tag::Short(n)) if *n>0)
@@ -375,11 +390,78 @@ impl Entities {
         }
         for (owner, kind, pos, v) in shots {
             let id = self.spawn_extended(kind, pos, v);
-            self.data_mut(id)
-                .unwrap()
+            let shot = self.extra.last_mut().filter(|e| e.state.id == id).unwrap();
+            if kind == WorldEntityKind::Arrow {
+                let spread = DVec3::new(
+                    shot.rng.next_gaussian(),
+                    shot.rng.next_gaussian(),
+                    shot.rng.next_gaussian(),
+                );
+                shot.velocity =
+                    (v.normalize_or_zero() + spread * (0.0075 * 12.)) * f64::from(0.6f32);
+                shot.init_arrow_rotation();
+            }
+            shot.original
                 .insert("BtaRustOwner".into(), Tag::Long(owner as i64));
         }
         blasts
+    }
+}
+
+/// One `RenderGlobal.drawDebugEntityOutlines` entry (`SHOW_COLLISION_BOXES`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct DebugOutline {
+    /// Collision box moved to the partial-tick position.
+    pub bounds: Aabb,
+    /// Interpolated feet position (`e.y` for the head and feet planes).
+    pub feet: DVec3,
+    /// `getHeadHeight()` above the feet: `bbHeight * 0.85` for mobs, `0` otherwise.
+    pub head_height: f64,
+    /// Look angles in degrees for `getViewVector`.
+    pub yaw: f32,
+    pub pitch: f32,
+}
+
+impl Entities {
+    /// Every loaded entity's [`DebugOutline`] at `partial`.
+    pub fn debug_outlines(&self, partial: f32) -> Vec<DebugOutline> {
+        fn outline<K: Clone>(
+            bounds: Aabb,
+            now: DVec3,
+            pose: EntityRenderState<K>,
+            mob: bool,
+        ) -> DebugOutline {
+            let d = pose.position - now;
+            DebugOutline {
+                bounds: bounds.offset(d.x, d.y, d.z),
+                feet: pose.position,
+                head_height: if mob {
+                    (bounds.max_y - bounds.min_y) * 0.85
+                } else {
+                    0.0
+                },
+                yaw: pose.head_yaw,
+                pitch: pose.head_pitch,
+            }
+        }
+        let list = self.list.iter().map(|e| {
+            let mob = matches!(e.state.kind, EntityKind::Passive(_));
+            outline(e.bounds(), e.state.position, e.interpolated(partial), mob)
+        });
+        let hostiles = self
+            .hostiles
+            .iter()
+            .map(|e| outline(e.bounds(), e.state.position, e.interpolated(partial), true));
+        let extra = self.extra.iter().map(|e| {
+            let mob = matches!(e.state.kind, WorldEntityKind::Mob(_));
+            outline(
+                e.ext_bounds(),
+                e.state.position,
+                e.interpolated(partial),
+                mob,
+            )
+        });
+        list.chain(hostiles).chain(extra).collect()
     }
 }
 
@@ -409,7 +491,7 @@ impl Entities {
         let mut drops = Vec::new();
         for e in &mut self.list {
             let pos = e.state.position;
-            if !w.has_chunk(crate::sim::column(pos)) {
+            if e.dying() || e.no_ai() || !w.has_chunk(crate::sim::column(pos)) {
                 continue;
             }
             match e.state.kind {
@@ -511,5 +593,51 @@ impl Entities {
         for (id, k, d, v) in hits {
             self.hurt_actor(id, k, d, v);
         }
+    }
+}
+
+/// A sound an entity made (`World.playSoundAtEntity`), heard from its feet.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EntitySound {
+    pub key: &'static str,
+    pub position: DVec3,
+    pub volume: f32,
+    pub pitch: f32,
+}
+
+impl EntitySound {
+    /// `Mob.playHurtSound` / `playDeathSound`: the species' `getHurtSound` or
+    /// `getDeathSound` at `getSoundVolume`, pitch `(r - r) * 0.2 + 1` from the
+    /// mob's own random. Squid, deer, butterflies and fireflies are silent but
+    /// still draw the pitch.
+    pub(crate) fn hurt(
+        mob: MobSpecies,
+        dead: bool,
+        position: DVec3,
+        rng: &mut JavaRandom,
+    ) -> Option<Self> {
+        use MobSpecies::*;
+        let pitch = (rng.next_float() - rng.next_float()) * 0.2 + 1.;
+        let (hurt, death, volume) = match mob {
+            Zombie | ArmoredZombie | Giant | Snowman => ("mob.zombiehurt", "mob.zombiedeath", 1.),
+            ZombiePigman => ("mob.zombiepig.zpighurt", "mob.zombiepig.zpigdeath", 1.),
+            Creeper => ("mob.creeper", "mob.creeperdeath", 1.),
+            Skeleton => ("mob.skeletonhurt", "mob.skeletondeath", 1.),
+            Spider | Scorpion => ("mob.spider", "mob.spiderdeath", 1.),
+            Slime => ("mob.slime", "mob.slime", 0.6),
+            Ghast => ("mob.ghast.scream", "mob.ghast.death", 10.),
+            Pig => ("mob.pig", "mob.pigdeath", 1.),
+            Sheep => ("mob.sheep", "mob.sheep", 1.),
+            Cow => ("mob.cowhurt", "mob.cowhurt", 0.4),
+            Chicken => ("mob.chickenhurt", "mob.chickenhurt", 1.),
+            Wolf => ("mob.wolf.hurt", "mob.wolf.death", 0.4),
+            Squid | Deer | Butterfly | FireflyCluster => return None,
+        };
+        Some(Self {
+            key: if dead { death } else { hurt },
+            position,
+            volume,
+            pitch,
+        })
     }
 }

@@ -2,6 +2,10 @@ use super::*;
 use crate::entities::{MobSpecies, WorldEntityKind, local_owner, owned_wolf, tamed_wolf};
 use bta_core::nbt::NbtTag as Tag;
 impl Sim {
+    /// Mob hurt and death sounds made during this simulation tick.
+    pub fn entity_sounds(&self) -> &[crate::entities::EntitySound] {
+        &self.entities.sounds
+    }
     pub fn mounted_entity(&self) -> Option<u64> {
         self.mounted
     }
@@ -34,9 +38,10 @@ impl Sim {
             .held()
             .and_then(|s| self.registry.item_props(s.id))
             .map_or(1, |p| p.attack_damage.max(1));
+        // `attackTargetEntityWithCurrentItem`: falling adds a point of damage, with
+        // no particles (BTA 8.0.1 has no crit particle).
         if self.player.velocity.y < 0. {
             damage += 1;
-            self.particle(ParticleKind::Crit, self.player.eye() + self.player.look());
         }
         let push = self.player.look() * DVec3::new(0.4, 0., 0.4) + DVec3::Y * 0.4;
         if species == MobSpecies::Wolf {

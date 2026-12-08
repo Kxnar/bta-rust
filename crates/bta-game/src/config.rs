@@ -101,6 +101,14 @@ pub(crate) struct GameConfig {
     /// Further BTA options that are stored and shown on the Options screen but have
     /// no renderer hook yet (key -> value; see `gui::options`).
     pub(crate) extra: BTreeMap<String, f32>,
+    #[serde(default)]
+    pub(crate) selected_controller: String,
+    /// `GameSettings.SKIN`: selected asset pack file names in `texturepacks/`,
+    /// lowest priority first.
+    pub(crate) asset_packs: Vec<String>,
+    /// `GameSettings.LANGUAGE`: language pack id (`en_US` is the built-in default).
+    pub(crate) language: String,
+    pub(crate) tooltip_style: String,
     /// Config schema version.
     #[serde(default = "default_config_version")]
     pub(crate) config_version: u32,
@@ -117,6 +125,9 @@ fn default_config_version() -> u32 {
 /// BTA 8.0.1 `GameSettings` defaults (`R` guidebook/recipe, `U` usage, `Tab` hotbar
 /// row, `Left Ctrl` fly, `P` photo mode, `C` zoom). An empty key is unbound.
 pub(crate) const KEYBINDS: &[(&str, &str, &str)] = &[
+    ("attack", "Attack", "MouseLeft"),
+    ("interact", "Interact", "MouseRight"),
+    ("pick_block", "Pick Block", "MouseMiddle"),
     ("forward", "Forward", "KeyW"),
     ("left", "Left", "KeyA"),
     ("back", "Back", "KeyS"),
@@ -124,26 +135,119 @@ pub(crate) const KEYBINDS: &[(&str, &str, &str)] = &[
     ("jump", "Jump", "Space"),
     ("sneak", "Sneak", "ShiftLeft"),
     ("fly", "Fly/Noclip", "ControlLeft"),
+    ("auto_walk", "Auto Walk", ""),
+    ("easy_bridge", "Easy Bridge", ""),
     ("sprint", "Sprint", ""),
     ("inventory", "Inventory", "KeyE"),
     ("drop", "Drop Item", "KeyQ"),
     ("chat", "Chat", "KeyT"),
     ("command", "Command", "Slash"),
-    ("guidebook", "Guidebook / Show Recipe", "KeyR"),
+    ("guidebook", "Guidebook", "KeyR"),
+    ("show_recipe", "Show Recipe In Guidebook", "KeyR"),
     ("show_usage", "Show Usage", "KeyU"),
+    ("description", "Show item description", "ControlLeft"),
+    ("statistics", "Open Statistics", ""),
+    ("toggle_info_overlay", "Toggle Info Overlay", "F4"),
+    ("sort_inventory", "Sort Inventory", "MouseMiddle"),
     ("hotbar_switch", "Hotbar Switch", "Tab"),
     ("hotbar_left", "Hotbar Left", "Comma"),
     ("hotbar_right", "Hotbar Right", "Period"),
+    ("hotbar_slot_1", "Hotbar Slot 1", "Digit1"),
+    ("hotbar_slot_2", "Hotbar Slot 2", "Digit2"),
+    ("hotbar_slot_3", "Hotbar Slot 3", "Digit3"),
+    ("hotbar_slot_4", "Hotbar Slot 4", "Digit4"),
+    ("hotbar_slot_5", "Hotbar Slot 5", "Digit5"),
+    ("hotbar_slot_6", "Hotbar Slot 6", "Digit6"),
+    ("hotbar_slot_7", "Hotbar Slot 7", "Digit7"),
+    ("hotbar_slot_8", "Hotbar Slot 8", "Digit8"),
+    ("hotbar_slot_9", "Hotbar Slot 9", "Digit9"),
     ("achievements", "Achievements", ""),
     ("player_list", "Player List", "KeyL"),
-    ("gamemode", "Game Mode", "KeyM"),
+    ("gamemode", "Switch gamemode", "KeyN"),
     ("zoom", "Zoom", "KeyC"),
+    ("look_left", "Look Left", "ArrowLeft"),
+    ("look_right", "Look Right", "ArrowRight"),
+    ("look_up", "Look Up", "ArrowUp"),
+    ("look_down", "Look Down", "ArrowDown"),
+    ("center_view", "Center View", "End"),
+    ("cinematic_camera", "Toggle Cinematic Camera", "F8"),
     ("photo_mode", "Photo Mode", "KeyP"),
     ("perspective", "Perspective", "F5"),
     ("hide_hud", "Immersive Mode", "F1"),
     ("screenshot", "Screenshot", "F2"),
-    ("debug", "Debug Info", "F3"),
+    ("debug", "Toggle Debug", "F3"),
+    ("collision_boxes", "Show collision boxes", "KeyB"),
+    ("chunk_borders", "Show chunk borders", "KeyG"),
+    ("clear_chat", "Clear Chat", "KeyC"),
+    ("pause_focus", "Pause on lost focus", "KeyP"),
+    ("item_debug_info", "Show extra item info", "KeyH"),
+    ("debug_texture_atlas", "Toggle Texture Atlas", ""),
+    ("debug_texture_layer", "Shift Texture Atlas Layer", ""),
+    ("debug_reload_chunks", "Reload Chunks", "KeyA"),
+    ("debug_smooth_lighting", "Toggle Smooth Lighting", "KeyS"),
+    ("debug_shortcuts", "Show Debug Shortcuts", "KeyQ"),
     ("fullscreen", "Fullscreen", "F11"),
+    ("toggle_fog", "Toggle Fog Distance", ""),
+    ("toggle_gamma", "Toggle Gamma", ""),
+    ("lock_rotation", "Lock Rotation", "KeyZ"),
+    ("show_console", "Show Console", "Backquote"),
+    ("hud_select", "Select HUD Component", "MouseLeft"),
+    ("hud_context", "Open Component Context Menu", "MouseRight"),
+    ("hud_nudge_up", "Nudge Up Selected Component", "ArrowUp"),
+    (
+        "hud_nudge_down",
+        "Nudge Down Selected Component",
+        "ArrowDown",
+    ),
+    (
+        "hud_nudge_left",
+        "Nudge Left Selected Component",
+        "ArrowLeft",
+    ),
+    (
+        "hud_nudge_right",
+        "Nudge Right Selected Component",
+        "ArrowRight",
+    ),
+    (
+        "hud_nudge_fast",
+        "Nudge Selected Component Faster",
+        "ShiftLeft",
+    ),
+    ("hud_reset", "Reset HUD to Default", "KeyR"),
+    ("hud_exit", "Exit HUD Editor", "Escape"),
+    (
+        "hud_onboarding",
+        "Show HUD Editor Onboarding Screen",
+        "KeyO",
+    ),
+];
+
+pub(crate) const HOTBAR_BINDINGS: [&str; 9] = [
+    "hotbar_slot_1",
+    "hotbar_slot_2",
+    "hotbar_slot_3",
+    "hotbar_slot_4",
+    "hotbar_slot_5",
+    "hotbar_slot_6",
+    "hotbar_slot_7",
+    "hotbar_slot_8",
+    "hotbar_slot_9",
+];
+
+/// Debug actions dispatched only while the Toggle Debug binding is held.
+pub(crate) const DEBUG_CHORDS: [&str; 11] = [
+    "gamemode",
+    "collision_boxes",
+    "chunk_borders",
+    "clear_chat",
+    "pause_focus",
+    "item_debug_info",
+    "debug_texture_atlas",
+    "debug_texture_layer",
+    "debug_reload_chunks",
+    "debug_smooth_lighting",
+    "debug_shortcuts",
 ];
 
 /// Display name of a winit `KeyCode` debug name (`KeyW` -> `W`, `ShiftLeft` -> `LSHIFT`).
@@ -168,6 +272,11 @@ pub(crate) fn key_display(code: &str) -> String {
         "Comma" => ",".into(),
         "Period" => ".".into(),
         "Tab" => "TAB".into(),
+        "MouseLeft" => "Mouse 1".into(),
+        "MouseRight" => "Mouse 2".into(),
+        "MouseMiddle" => "Mouse 3".into(),
+        "MouseBack" => "Mouse 4".into(),
+        "MouseForward" => "Mouse 5".into(),
         "" => "NONE".into(),
         other => other.to_ascii_uppercase(),
     }
@@ -183,7 +292,8 @@ impl Default for GameConfig {
             greedy_meshing: true,
             gpu_culling: true,
             colorized_lightmap: false,
-            master_volume: 0.8,
+            // `GameSettings.MASTER_VOLUME` defaults to 1.0.
+            master_volume: 1.0,
             mouse_sensitivity: 0.15,
             force_software_gpu: false,
             selected_bta_source: None,
@@ -210,6 +320,10 @@ impl Default for GameConfig {
             invert_mouse: false,
             overlays: [true; 6],
             extra: BTreeMap::new(),
+            selected_controller: String::new(),
+            asset_packs: Vec::new(),
+            language: "en_US".into(),
+            tooltip_style: "default".into(),
             config_version: CONFIG_VERSION,
         }
     }
@@ -225,6 +339,46 @@ pub(crate) fn default_keybinds() -> BTreeMap<String, String> {
 }
 
 impl GameConfig {
+    pub(crate) fn font_choice(&self) -> bta_assets::FontChoice {
+        use bta_assets::FontChoice;
+        [
+            FontChoice::Default,
+            FontChoice::Monospace,
+            FontChoice::Unicode,
+        ][(self.option_value("font", 0.0) * 2.0).round() as usize]
+    }
+
+    pub(crate) fn screen_padding(&self) -> f32 {
+        (self.option_value("screen_padding", 0.02) * 100.0).trunc()
+    }
+
+    pub(crate) fn leaves_quality(&self) -> bta_assets::models::LeavesQuality {
+        use bta_assets::models::LeavesQuality::*;
+        [Fast, Smart, Fancy][(self.option_value("leaves_quality", 1.) * 2.).round() as usize]
+    }
+    pub(crate) fn option_value(&self, key: &str, default: f32) -> f32 {
+        self.extra
+            .get(key)
+            .copied()
+            .filter(|v| v.is_finite())
+            .unwrap_or(default)
+            .clamp(0., 1.)
+    }
+
+    pub(crate) fn option_switch(&self, key: &str, default: bool) -> bool {
+        self.option_value(key, f32::from(u8::from(default))) > 0.5
+    }
+
+    pub(crate) fn render_scale(&self) -> f32 {
+        let step = (self.option_value("render_scale", 4. / 6.) * 6.).round() as i32;
+        2_f32.powi(step - 4)
+    }
+
+    pub(crate) fn frame_limit(&self) -> Option<u32> {
+        let fps = (self.option_value("fps_limit", 33. / 60.) * 60.).round() as u32 * 5;
+        (fps >= 15).then_some(fps)
+    }
+
     pub(crate) fn default_path() -> PathBuf {
         config_dir().join(CONFIG_FILE)
     }
@@ -271,6 +425,12 @@ impl GameConfig {
         self.gui_scale = self.gui_scale.min(16);
         self.keybinds
             .retain(|a, _| KEYBINDS.iter().any(|(k, _, _)| k == a));
+        // The old single guidebook binding opened recipes inside inventories.
+        if !self.keybinds.contains_key("show_recipe")
+            && let Some(guidebook) = self.keybinds.get("guidebook").cloned()
+        {
+            self.keybinds.insert("show_recipe".into(), guidebook);
+        }
         for (a, _, k) in KEYBINDS {
             self.keybinds
                 .entry(a.to_string())
@@ -398,6 +558,28 @@ pub(crate) fn validate_world_dir_name(name: &str) -> Result<()> {
             .any(|c| matches!(c, '/' | '\\' | '\0') || c.is_control()),
         "world name {name:?} contains a path separator or control character"
     );
+    #[cfg(windows)]
+    {
+        ensure!(
+            !name.contains(['<', '>', ':', '"', '|', '?', '*']) && !name.ends_with(['.', ' ']),
+            "world name {name:?} is not a valid Windows directory name"
+        );
+        let stem = name.split('.').next().unwrap_or_default().trim_end();
+        let stem = stem.to_ascii_uppercase();
+        let port = stem
+            .strip_prefix("COM")
+            .or_else(|| stem.strip_prefix("LPT"));
+        ensure!(
+            !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+                && !port.is_some_and(|suffix| {
+                    matches!(
+                        suffix,
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                    )
+                }),
+            "world name {name:?} is reserved by Windows"
+        );
+    }
     Ok(())
 }
 
@@ -677,7 +859,7 @@ pub(crate) mod tests {
         assert_eq!(wider.sanitized().fov, 130.0);
         assert!(!defaults.vsync && defaults.smooth_lighting && defaults.greedy_meshing);
         assert!(defaults.gpu_culling && !defaults.colorized_lightmap);
-        assert_eq!(defaults.master_volume, 0.8);
+        assert_eq!(defaults.master_volume, 1.0);
         assert_eq!(defaults.mouse_sensitivity, 0.15);
         assert!(!defaults.force_software_gpu && defaults.selected_bta_source.is_none());
 
@@ -702,7 +884,7 @@ pub(crate) mod tests {
         let partial = GameConfig::load_from(&path).unwrap();
         assert_eq!(partial.render_distance, 32);
         assert_eq!(partial.fov, 75.5);
-        assert_eq!(partial.master_volume, 0.8);
+        assert_eq!(partial.master_volume, 1.0);
     }
 
     #[test]
@@ -721,6 +903,17 @@ pub(crate) mod tests {
         let unversioned: GameConfig = serde_json::from_str(r#"{"brightness": 0.0}"#).unwrap();
         assert_eq!(unversioned.config_version, CONFIG_VERSION);
         assert_eq!(unversioned.sanitized().brightness, 0.0);
+    }
+
+    #[test]
+    fn legacy_guidebook_rebind_carries_into_recipe_lookup() {
+        let mut config: GameConfig =
+            serde_json::from_str(r#"{"keybinds":{"guidebook":"KeyJ"}}"#).unwrap();
+        assert_eq!(config.clone().sanitized().key_for("show_recipe"), "KeyJ");
+        config.keybinds.insert("show_recipe".into(), "KeyK".into());
+        let config = config.sanitized();
+        assert_eq!(config.key_for("guidebook"), "KeyJ");
+        assert_eq!(config.key_for("show_recipe"), "KeyK");
     }
 
     #[test]

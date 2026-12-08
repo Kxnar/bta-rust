@@ -5,6 +5,19 @@ use bta_core::noise::{FractalNoise2D, ImprovedPerlinNoise};
 use glam::IVec3;
 mod area;
 use area::Area;
+#[derive(Default)]
+pub(crate) struct Population {
+    pub(crate) blocks: Vec<(crate::BlockPos, u16, u8)>,
+    pub(crate) tiles: Vec<(crate::BlockPos, u16, bta_core::nbt::NbtTag)>,
+}
+pub(crate) fn loaded_owner(
+    tiles: [std::sync::Arc<ChunkData>; 9],
+    world: &crate::World,
+    rng: &mut JavaRandom,
+    immediate_ticks: &mut rustc_hash::FxHashSet<(crate::BlockPos, u16)>,
+) -> Population {
+    Area::loaded_owner(tiles, world, rng, immediate_ticks)
+}
 pub(super) use area::TerrainCache;
 mod dungeon;
 mod labyrinth;
@@ -64,39 +77,53 @@ fn vein(c: &mut Area, r: &mut JavaRandom, start: glam::DVec3, size: i32, ore: u1
     use glam::DVec3;
     let angle = r.next_float() * std::f32::consts::PI;
     let width = size as f32 / 8.;
-    let direction = DVec3::new(
-        (trig(angle, false) * width).into(),
-        0.,
-        (trig(angle, true) * width).into(),
-    );
     let start = start + DVec3::new(8., 0., 8.);
-    let from = start + direction + DVec3::Y * f64::from(2 + r.next_int_bounded(3));
+    let world_x = f64::from(c.x_pos) * 16.;
+    let world_z = f64::from(c.z_pos) * 16.;
+    let x = (start.x + world_x) as f32;
+    let z = (start.z + world_z) as f32;
+    let dx = trig(angle, false) * width;
+    let dz = trig(angle, true) * width;
+    // WorldFeatureOre adds the offsets to absolute world coordinates in float precision.
+    let from = DVec3::new(
+        f64::from(x + dx) - world_x,
+        start.y + f64::from(2 + r.next_int_bounded(3)),
+        f64::from(z + dz) - world_z,
+    );
     let end_offset = r.next_int_bounded(3);
-    let to = start - direction
-        + DVec3::Y
-            * f64::from(if matches!(ore, BLOCK_CLAY | PERMAICE) {
+    let to = DVec3::new(
+        f64::from(x - dx) - world_x,
+        start.y
+            + f64::from(if matches!(ore, BLOCK_CLAY | PERMAICE) {
                 2 + end_offset
             } else {
                 2 - end_offset
-            });
+            }),
+        f64::from(z - dz) - world_z,
+    );
     for i in 0..=size {
-        let t = f64::from(i) / f64::from(size);
-        let center = from + (to - from) * t;
+        let center = from + (to - from) * f64::from(i) / f64::from(size);
         let amplitude = r.next_double() * f64::from(size) / 16.;
         let radius = (f64::from(trig(i as f32 * std::f32::consts::PI / size as f32, false) + 1.)
             * amplitude
             + 1.)
             * 0.5;
-        let lo = (center - radius).floor().as_ivec3().max(glam::IVec3::ZERO);
-        let hi = (center + radius)
-            .floor()
-            .as_ivec3()
-            .min(glam::IVec3::new(31, 255, 31));
+        // Streamed owners see their whole loaded three-by-three neighborhood.
+        let (min, max) = if c.has_live_neighbors() {
+            (
+                glam::IVec3::new(-16, 0, -16),
+                glam::IVec3::new(31 + 16, 255, 31 + 16),
+            )
+        } else {
+            (glam::IVec3::ZERO, glam::IVec3::new(31, 255, 31))
+        };
+        let lo = (center - radius).floor().as_ivec3().max(min);
+        let hi = (center + radius).floor().as_ivec3().min(max);
         for x in lo.x..=hi.x {
             for y in lo.y..=hi.y {
                 for z in lo.z..=hi.z {
                     let d = DVec3::new(x.into(), y.into(), z.into()) + 0.5 - center;
-                    if d.length_squared() >= radius * radius {
+                    if (d / radius).length_squared() >= 1. {
                         continue;
                     }
                     let pos = IVec3::new(x, y, z);
@@ -291,55 +318,77 @@ fn populate_owner(c: &mut Area, seed: i64, height: usize, density: &Density) {
         place_ore(c, &mut r, height, ore, count * height / 128, size, divisor);
     }
     let noise = density.get_value_2d(f64::from(c.x_pos) * 8., f64::from(c.z_pos) * 8.);
+    // Java suppresses leaf-removal callbacks during tree placement.
+    c.disable_leaf_decay = true;
     trees::place(c, &mut r, height, noise, b);
+    c.disable_leaf_decay = false;
     plants::populate(c, &mut r, height, b);
 }
 fn snow(c: &mut Area, height: i32) {
     for x in 8..24 {
         for z in 8..24 {
-            let endless = c.world_type == crate::WorldType::OverworldWinter;
-            if !endless
-                && !matches!(
-                    c.biome(x, z),
-                    TAIGA | TUNDRA | GLACIER | LEGACY_TUNDRA | LEGACY_TAIGA
-                )
-            {
-                continue;
-            }
-            let y = height_value(c, x, z, height);
-            let p = IVec3::new(x, y, z);
-            let supports_snow = |id| !matches!(id,AIR|270..=273|310..=335|340..=341|ICE|PERMAICE|LAYER_SNOW|OVERLAY_PEBBLES);
-            if y > 0 && y < 256 && get(c, p) == AIR && supports_snow(get(c, p - IVec3::Y)) {
-                c.set_notify(p, LAYER_SNOW);
-            }
-            let mut canopy = false;
-            for sy in ((y - 32).max(1) + 1..y).rev().take(
-                if c.world_type == crate::WorldType::OverworldBeta173 {
-                    0
-                } else {
-                    32
-                },
-            ) {
-                let q = IVec3::new(p.x, sy, p.z);
-                match get(c, q) {
-                    280..=300 => canopy = true,
-                    LAYER_SNOW => {}
-                    AIR => {}
-                    _ => break,
-                }
-                if canopy
-                    && get(c, q) == AIR
-                    && supports_snow(get(c, q - IVec3::Y))
-                    && !matches!(get(c, q - IVec3::Y), 280..=287)
+            snow_column(c, height, x, z);
+        }
+    }
+    if c.has_live_neighbors() {
+        // After its normal 16x16 pass, BTA revisits spillover columns whose
+        // original snow owner was already populated before this decoration.
+        for x in 0..32 {
+            for z in 0..32 {
+                if (!(8..24).contains(&x) || !(8..24).contains(&z))
+                    && c.already_populated((x - 8) >> 4, (z - 8) >> 4)
                 {
-                    c.set_notify(q, LAYER_SNOW);
+                    snow_column(c, height, x, z);
                 }
-            }
-            let water = IVec3::new(p.x, c.world_type.ocean_y() as i32 - 1, p.z);
-            if (endless || c.biome(x, z) != GLACIER) && is_water(get(c, water)) {
-                c.set_notify(water, ICE);
             }
         }
+    }
+}
+
+fn snow_column(c: &mut Area, height: i32, x: i32, z: i32) {
+    let endless = c.world_type == crate::WorldType::OverworldWinter;
+    if !endless
+        && !matches!(
+            c.biome(x, z),
+            TAIGA | TUNDRA | GLACIER | LEGACY_TUNDRA | LEGACY_TAIGA
+        )
+    {
+        return;
+    }
+    let y = height_value(c, x, z, height);
+    let p = IVec3::new(x, y, z);
+    let supports_snow = |id| !matches!(id,AIR|270..=273|310..=335|340..=341|ICE|PERMAICE|LAYER_SNOW|OVERLAY_PEBBLES);
+    if y > 0 && y < 256 && get(c, p) == AIR && supports_snow(get(c, p - IVec3::Y)) {
+        c.set_notify(p, LAYER_SNOW);
+    }
+    let mut canopy = false;
+    for sy in
+        ((y - 32).max(1) + 1..y)
+            .rev()
+            .take(if c.world_type == crate::WorldType::OverworldBeta173 {
+                0
+            } else {
+                32
+            })
+    {
+        let q = IVec3::new(p.x, sy, p.z);
+        match get(c, q) {
+            280..=300 => canopy = true,
+            LAYER_SNOW => {}
+            AIR => {}
+            _ => break,
+        }
+        if canopy
+            && get(c, q) == AIR
+            && supports_snow(get(c, q - IVec3::Y))
+            && !matches!(get(c, q - IVec3::Y), 280..=287)
+        {
+            c.set_notify(q, LAYER_SNOW);
+        }
+    }
+    let water = IVec3::new(p.x, c.world_type.ocean_y() as i32 - 1, p.z);
+    if (endless || c.biome(x, z) != GLACIER) && is_water(get(c, water)) {
+        c.set_notify(water, ICE);
     }
 }
 
@@ -419,6 +468,23 @@ mod tests {
             }
         }
         found
+    }
+    #[test]
+    fn shaded_algae_survives_on_source_water() {
+        let base = std::sync::Arc::new(ChunkData::default());
+        let mut area = Area::new(std::array::from_fn(|_| base.clone()));
+        let algae = IVec3::new(8, 75, 8);
+        let water = algae - IVec3::Y;
+        set(&mut area, water, FLUID_WATER_STILL);
+        set(&mut area, algae, 324);
+        set(&mut area, algae + IVec3::Y, STONE);
+        area.set_notify(algae + IVec3::X, STONE);
+        assert_eq!(area.block(algae), 324);
+        assert_eq!(area.block(water), FLUID_WATER_STILL);
+
+        area.put(water, FLUID_WATER_FLOWING, 1);
+        area.set_notify(algae + IVec3::X, AIR);
+        assert_eq!(area.block(algae), AIR);
     }
     #[test]
     fn outback_spinifex_eucalyptus_and_desert_cacti() {

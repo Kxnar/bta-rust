@@ -104,8 +104,27 @@ pub(crate) enum Button {
     Middle,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CraftAmount {
+    Once,
+    Stack,
+    All,
+}
+
+impl CraftAmount {
+    pub(crate) fn modifiers(shift: bool, ctrl: bool, swap: bool) -> Option<Self> {
+        match (shift, ctrl) {
+            (true, true) => Some(Self::All),
+            (false, false) => None,
+            _ if shift == swap => Some(Self::Once),
+            _ => Some(Self::Stack),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum MenuOp {
+    Craft(CraftAmount),
     Click {
         slot: SlotRef,
         button: Button,
@@ -113,19 +132,165 @@ pub(crate) enum MenuOp {
     },
     /// Double-click with a stack on the cursor: gather matching items.
     Gather(SlotRef),
-    /// Mouse-drag across slots with a stack: split evenly (left) or one each (right).
-    Distribute { slots: Vec<SlotRef>, right: bool },
+    /// Mouse-drag across slots with a stack (`MenuAbstract.dragItemsAcrossSlots`).
+    Distribute {
+        slots: Vec<SlotRef>,
+        mode: DragMode,
+    },
     /// Number key over a slot: swap with that hotbar slot.
-    Hotbar { slot: SlotRef, key: u8 },
+    Hotbar {
+        slot: SlotRef,
+        key: u8,
+    },
+    Sort(SlotRef),
     /// `Q` over a slot (Ctrl: the whole stack).
-    Drop { slot: SlotRef, all: bool },
+    Drop {
+        slot: SlotRef,
+        all: bool,
+    },
     /// Click outside the window.
-    DropCursor { all: bool },
+    DropCursor {
+        all: bool,
+    },
     /// Paint flag canvas pixels (`index` into the 24x16 grid) with colour slot
     /// `color` (0 = blank, 1..=3 = the dye slots).
-    PaintFlag { pixels: Vec<usize>, color: u8 },
+    PaintFlag {
+        pixels: Vec<usize>,
+        color: u8,
+    },
     /// `ScreenFlagEditor` button 50: toggle the flag's `Flip`.
     FlipFlag,
+}
+
+/// How a drag spreads the cursor stack (`ItemDragHandler.spreadItemsAcrossDraggedSlots`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DragMode {
+    /// Left (or survival middle) drag: `DRAG_ITEMS_ALL`, `stackSize / slots` each.
+    Even,
+    /// Right drag: `DRAG_ITEMS_ONE`.
+    One,
+    /// Creative middle drag: `CREATIVE_DRAG`, fills every slot to a full stack and
+    /// clears the cursor.
+    Creative,
+}
+
+impl DragMode {
+    pub(crate) fn of(button: Button, creative: bool) -> Self {
+        match button {
+            Button::Right => Self::One,
+            Button::Middle if creative => Self::Creative,
+            _ => Self::Even,
+        }
+    }
+}
+
+/// Output slots are take-only.
+fn is_output(kind: MenuKind, slot: SlotRef) -> bool {
+    match slot {
+        SlotRef::CraftOut | SlotRef::Furnace(2) | SlotRef::Palette(_) => true,
+        SlotRef::Machine(i) => match kind {
+            MenuKind::Machine(_, k) => k.is_output(i),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// `Slot.mayPlace` (and `enableDragAndPickup`).
+fn accepts(kind: MenuKind, sim: &Sim, slot: SlotRef, item: ItemStack) -> bool {
+    match slot {
+        SlotRef::Armor(i) => armor_index(sim, item.id) == Some(i),
+        s if is_output(kind, s) => false,
+        _ => true,
+    }
+}
+
+/// `min(stack.getMaxStackSize(), slot.getMaxStackSize())`.
+fn limit(sim: &Sim, slot: SlotRef, item: ItemStack) -> u16 {
+    match slot {
+        SlotRef::Armor(_) => 1,
+        _ => max_stack(sim, item),
+    }
+}
+
+/// `ItemDragHandler.onDragOverSlot`: whether a dragged-over slot joins the drag.
+/// `have` is what the slot holds now.
+pub(crate) fn drag_accepts(
+    kind: MenuKind,
+    sim: &Sim,
+    slot: SlotRef,
+    cursor: ItemStack,
+    have: Option<ItemStack>,
+) -> bool {
+    accepts(kind, sim, slot, cursor) && have.is_none_or(|v| same(v, cursor))
+}
+
+/// What a drag of `cursor` over `slots` (each with its current content) leaves in
+/// every slot, and what stays on the cursor. Shared by the live preview
+/// (`ItemDragHandler.drawSlotOverlayWhileDragging`) and the commit
+/// (`MenuAbstract.dragItemsAcrossSlots`).
+pub(crate) fn drag_plan(
+    kind: MenuKind,
+    sim: &Sim,
+    cursor: ItemStack,
+    slots: &[(SlotRef, Option<ItemStack>)],
+    mode: DragMode,
+) -> (Vec<(SlotRef, ItemStack)>, Option<ItemStack>) {
+    let mut out = vec![];
+    let ok = |s: SlotRef, have: Option<ItemStack>| drag_accepts(kind, sim, s, cursor, have);
+    if mode == DragMode::Creative {
+        for &(s, have) in slots {
+            if ok(s, have) {
+                let full = limit(sim, s, cursor);
+                out.push((
+                    s,
+                    ItemStack {
+                        count: full,
+                        ..cursor
+                    },
+                ));
+            }
+        }
+        return (out, None);
+    }
+    let per = match mode {
+        DragMode::One => 1,
+        _ => cursor.count / slots.len().max(1) as u16,
+    };
+    if per == 0 {
+        return (out, Some(cursor));
+    }
+    let mut left = cursor.count;
+    for &(s, have) in slots {
+        if !ok(s, have) {
+            continue;
+        }
+        let have = have.map_or(0, |v| v.count);
+        let n = per
+            .min(limit(sim, s, cursor).saturating_sub(have))
+            .min(left);
+        if n == 0 {
+            continue;
+        }
+        out.push((
+            s,
+            ItemStack {
+                count: have + n,
+                ..cursor
+            },
+        ));
+        left -= n;
+        if left == 0 {
+            break;
+        }
+    }
+    (
+        out,
+        (left > 0).then_some(ItemStack {
+            count: left,
+            ..cursor
+        }),
+    )
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,12 +336,8 @@ impl MenuState {
     }
 }
 
-pub(crate) fn max_stack(sim: &Sim, id: u16) -> u16 {
-    sim.registry
-        .items
-        .iter()
-        .find(|i| i.id == id)
-        .map_or(64, |i| i.max_stack_size.clamp(1, 64))
+fn max_stack(sim: &Sim, item: ItemStack) -> u16 {
+    item.max_stack_size(&sim.registry).min(64)
 }
 
 fn same(a: ItemStack, b: ItemStack) -> bool {
@@ -327,31 +488,16 @@ impl Menu<'_> {
         }
     }
 
-    /// Output slots are take-only.
     fn is_output(&self, slot: SlotRef) -> bool {
-        match slot {
-            SlotRef::CraftOut | SlotRef::Furnace(2) | SlotRef::Palette(_) => true,
-            SlotRef::Machine(i) => match self.st.kind {
-                MenuKind::Machine(_, k) => k.is_output(i),
-                _ => false,
-            },
-            _ => false,
-        }
+        is_output(self.st.kind, slot)
     }
 
     fn accepts(&self, slot: SlotRef, item: ItemStack) -> bool {
-        match slot {
-            SlotRef::Armor(i) => armor_index(self.sim, item.id) == Some(i),
-            s if self.is_output(s) => false,
-            _ => true,
-        }
+        accepts(self.st.kind, self.sim, slot, item)
     }
 
     fn limit(&self, slot: SlotRef, item: ItemStack) -> u16 {
-        match slot {
-            SlotRef::Armor(_) => 1,
-            _ => max_stack(self.sim, item.id),
-        }
+        limit(self.sim, slot, item)
     }
 
     fn take_output(&mut self, slot: SlotRef) -> Option<ItemStack> {
@@ -399,7 +545,7 @@ impl Menu<'_> {
                 return;
             }
             let full = ItemStack {
-                count: max_stack(self.sim, s.id),
+                count: max_stack(self.sim, s),
                 ..s
             };
             if shift {
@@ -418,7 +564,7 @@ impl Menu<'_> {
                 && let Some(s) = self.get(slot)
             {
                 self.st.cursor = Some(ItemStack {
-                    count: max_stack(self.sim, s.id),
+                    count: max_stack(self.sim, s),
                     ..s
                 });
             }
@@ -433,7 +579,7 @@ impl Menu<'_> {
             let Some(out) = self.get(slot) else { return };
             match self.st.cursor {
                 None => self.st.cursor = self.take_output(slot),
-                Some(c) if same(c, out) && c.count + out.count <= max_stack(self.sim, c.id) => {
+                Some(c) if same(c, out) && c.count + out.count <= max_stack(self.sim, c) => {
                     if let Some(t) = self.take_output(slot) {
                         self.st.cursor = Some(ItemStack {
                             count: c.count + t.count,
@@ -602,25 +748,45 @@ impl Menu<'_> {
         }
     }
 
+    fn craft_to_inventory(&mut self, amount: CraftAmount) {
+        let Some(original) = self.st.output() else {
+            return;
+        };
+        let limit = match amount {
+            CraftAmount::Once => 1,
+            CraftAmount::Stack => u32::from(max_stack(self.sim, original) / original.count.max(1)),
+            CraftAmount::All => 65_536,
+        };
+        let targets = Self::player_slots_reversed();
+        for _ in 0..limit {
+            let Some(item) = self.st.output().filter(|&s| same(s, original)) else {
+                break;
+            };
+            let space: u32 = targets
+                .iter()
+                .map(|&slot| {
+                    let limit = self.limit(slot, item);
+                    u32::from(match self.get(slot) {
+                        None => limit,
+                        Some(s) if same(s, item) => limit.saturating_sub(s.count),
+                        _ => 0,
+                    })
+                })
+                .sum();
+            if space < u32::from(item.count) {
+                break;
+            }
+            let Some(crafted) = self.take_output(SlotRef::CraftOut) else {
+                break;
+            };
+            let rest = self.merge(crafted, &targets);
+            debug_assert!(rest.is_none());
+        }
+    }
+
     fn quick_move(&mut self, slot: SlotRef) {
         if slot == SlotRef::CraftOut {
-            // Craft as many as fit, straight into the inventory.
-            let Some((idx, _)) = self.st.matched else {
-                return;
-            };
-            for _ in 0..64 {
-                if self.st.matched.map(|m| m.0) != Some(idx) {
-                    break;
-                }
-                let Some(out) = self.take_output(slot) else {
-                    break;
-                };
-                let targets = Self::player_slots_reversed();
-                if let Some(rest) = self.merge(out, &targets) {
-                    drop_stack(self.sim, rest);
-                    break;
-                }
-            }
+            self.craft_to_inventory(CraftAmount::Stack);
             return;
         }
         let Some(item) = self.get(slot) else { return };
@@ -707,9 +873,44 @@ impl Menu<'_> {
         }
     }
 
+    fn sort(&mut self, selected: SlotRef) {
+        let locked = self
+            .sim
+            .player
+            .held_object
+            .is_some()
+            .then(|| self.sim.inventory.active_slot_index());
+        let slots: Vec<_> = match selected {
+            SlotRef::Inv(_) => (9..36)
+                .filter(|&i| Some(i) != locked)
+                .map(SlotRef::Inv)
+                .collect(),
+            SlotRef::Chest(_) => self.container_slots(),
+            _ => return,
+        };
+        let mut items: Vec<_> = slots.iter().filter_map(|&slot| self.get(slot)).collect();
+        items.sort_by_key(|item| item.id);
+        for i in 0..items.len() {
+            let limit = max_stack(self.sim, items[i]);
+            for j in i + 1..items.len() {
+                if !same(items[i], items[j]) {
+                    continue;
+                }
+                let count = limit.saturating_sub(items[i].count).min(items[j].count);
+                items[i].count += count;
+                items[j].count -= count;
+            }
+        }
+        items.retain(|item| item.count > 0);
+        items.sort_by_key(|item| (item.id, item.meta, std::cmp::Reverse(item.count)));
+        for (i, slot) in slots.into_iter().enumerate() {
+            self.set(slot, items.get(i).copied());
+        }
+    }
+
     fn gather(&mut self) {
         let Some(mut c) = self.st.cursor else { return };
-        let limit = max_stack(self.sim, c.id);
+        let limit = max_stack(self.sim, c);
         for s in self.all_slots() {
             if c.count >= limit {
                 break;
@@ -731,41 +932,15 @@ impl Menu<'_> {
         self.st.cursor = Some(c);
     }
 
-    fn distribute(&mut self, slots: &[SlotRef], right: bool) {
+    fn distribute(&mut self, slots: &[SlotRef], mode: DragMode) {
         let Some(c) = self.st.cursor else { return };
-        let ok: Vec<SlotRef> = slots
-            .iter()
-            .copied()
-            .filter(|&s| self.accepts(s, c) && self.get(s).is_none_or(|v| same(v, c)))
-            .collect();
-        if ok.is_empty() {
-            return;
+        let current: Vec<(SlotRef, Option<ItemStack>)> =
+            slots.iter().map(|&s| (s, self.get(s))).collect();
+        let (placed, left) = drag_plan(self.st.kind, self.sim, c, &current, mode);
+        for (s, v) in placed {
+            self.set(s, Some(v));
         }
-        let per = if right {
-            1
-        } else {
-            (c.count / ok.len() as u16).max(1)
-        };
-        let mut left = c.count;
-        for s in ok {
-            if left == 0 {
-                break;
-            }
-            let have = self.get(s).map_or(0, |v| v.count);
-            let n = per.min(left).min(self.limit(s, c).saturating_sub(have));
-            if n == 0 {
-                continue;
-            }
-            self.set(
-                s,
-                Some(ItemStack {
-                    count: have + n,
-                    ..c
-                }),
-            );
-            left -= n;
-        }
-        self.st.cursor = (left > 0).then_some(ItemStack { count: left, ..c });
+        self.st.cursor = left;
     }
 
     fn hotbar(&mut self, slot: SlotRef, key: u8) {
@@ -843,9 +1018,11 @@ pub(crate) fn apply(
             button,
             shift,
         } => m.click(slot, button, shift),
+        MenuOp::Craft(amount) => m.craft_to_inventory(amount),
         MenuOp::Gather(_) => m.gather(),
-        MenuOp::Distribute { slots, right } => m.distribute(&slots, right),
+        MenuOp::Distribute { slots, mode } => m.distribute(&slots, mode),
         MenuOp::Hotbar { slot, key } => m.hotbar(slot, key),
+        MenuOp::Sort(slot) => m.sort(slot),
         MenuOp::Drop { slot, all } => m.drop_slot(slot, all),
         MenuOp::PaintFlag { pixels, color } => {
             if let MenuKind::Tile(p, TileUi::Flag) = m.st.kind

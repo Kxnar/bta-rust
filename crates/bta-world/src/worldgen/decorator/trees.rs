@@ -54,7 +54,9 @@ fn select(b: i8, r: &mut JavaRandom) -> (u16, u16, i32, Crown) {
             },
         ),
         TAIGA | LEGACY_TAIGA if r.next_int_bounded(3) == 0 => (LOG_PINE, LEAVES_PINE, 7, TallPine),
-        TAIGA | LEGACY_TAIGA | BOREAL_FOREST => (LOG_PINE, LEAVES_PINE, 10, Pine),
+        // `Biomes.OVERWORLD_MEADOW` shares `BiomeBorealForest.getTreeFeature` but
+        // keeps its own identity in the decorator's tree-density calculation.
+        TAIGA | LEGACY_TAIGA | BOREAL_FOREST | MEADOW => (LOG_PINE, LEAVES_PINE, 10, Pine),
         OUTBACK | OUTBACK_GRASSY | PLAINS => (LOG_EUCALYPTUS, LEAVES_EUCALYPTUS, 12, Eucalyptus),
         SWAMPLAND | SWAMPLAND_MUDDY => (LOG_OAK_MOSSY, LEAVES_OAK, 6, Swamp),
         SHRUBLAND => (LOG_OAK, LEAVES_SHRUB, 1, Shrub),
@@ -210,12 +212,12 @@ fn branching(c: &mut Area, p: IVec3, t: &Tree, r: &mut JavaRandom) {
         }
     }
     for q in line(p, p + IVec3::Y * trunk, true) {
-        set(c, q, t.log);
+        c.set_notify(q, t.log);
     }
     for (node, from) in nodes {
         if f64::from(from) >= f64::from(h) * 0.2 {
             for q in line(p + IVec3::Y * from, node, true) {
-                set(c, q, t.log);
+                c.set_notify(q, t.log);
             }
         }
     }
@@ -295,19 +297,7 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
         spooner::grow(c, r, p, &t);
         return;
     }
-    if matches!(t.crown, Branches | Rainforest | Eucalyptus)
-        && matches!(ground, GRASS | 201 | GRASS_SCORCHED)
-    {
-        set(
-            c,
-            p - IVec3::Y,
-            if ground == GRASS_SCORCHED {
-                DIRT_SCORCHED
-            } else {
-                DIRT
-            },
-        );
-    }
+    // Fancy tree features validate the trunk before calling onTreeGrown on the soil.
     if matches!(t.crown, Branches | Eucalyptus | Rainforest)
         && let Some(y) = (0..t.height).find(|&dy| {
             let b = get(c, p + IVec3::Y * dy);
@@ -341,8 +331,7 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
         return;
     }
     if !matches!(t.crown, Palm) && matches!(ground, GRASS | 201 | GRASS_SCORCHED) {
-        set(
-            c,
+        c.set_notify(
             p - IVec3::Y,
             if ground != GRASS_SCORCHED {
                 DIRT
@@ -352,7 +341,7 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
         );
     }
     if matches!(t.crown, Swamp) {
-        set(c, p - IVec3::Y, DIRT);
+        c.set_notify(p - IVec3::Y, DIRT);
     }
     let top = p + IVec3::Y * h;
     let mut trunk = h;
@@ -514,10 +503,11 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
         }
     }
     for dy in 0..trunk {
-        if matches!(t.crown, Pine | TallPine) {
-            c.set_notify(p + IVec3::Y * dy, t.log);
-        } else {
+        // Only WorldFeatureTreeShrub places its log without notifying neighbors.
+        if matches!(t.crown, Shrub) {
             set(c, p + IVec3::Y * dy, t.log);
+        } else {
+            c.set_notify(p + IVec3::Y * dy, t.log);
         }
     }
     if let Some(mut local) = swamp_random {

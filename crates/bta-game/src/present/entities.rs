@@ -163,18 +163,10 @@ pub(crate) fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option
         WorldEntityKind::Arrow
         | WorldEntityKind::FlamingArrow
         | WorldEntityKind::GoldenArrow
-        | WorldEntityKind::PurpleArrow => {
-            let v = e.velocity;
-            let horiz = (v.x * v.x + v.z * v.z).sqrt();
-            EntityAppearance::Arrow {
-                pitch: if v.length_squared() > 1e-6 {
-                    v.y.atan2(horiz).to_degrees() as f32
-                } else {
-                    0.0
-                },
-                shake: int(d, "shake").unwrap_or(0) as f32,
-            }
-        }
+        | WorldEntityKind::PurpleArrow => EntityAppearance::Arrow {
+            pitch: e.pose.head_pitch,
+            shake: int(d, "shake").unwrap_or(0) as f32,
+        },
         WorldEntityKind::Fireball => EntityAppearance::Projectile {
             item: FIREBALL,
             scale: 2.0,

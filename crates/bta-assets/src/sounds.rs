@@ -28,6 +28,13 @@ pub struct SoundEvent {
     pub sounds: Vec<SoundEntry>,
 }
 
+impl SoundEvent {
+    /// `SoundEvent.subtitleKey` (`subtitles.*` in `subtitles.lang`), if any.
+    pub fn subtitle(&self) -> Option<&str> {
+        self.subtitle.as_deref()
+    }
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SoundIndex {
     pub events: BTreeMap<String, SoundEvent>,

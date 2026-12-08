@@ -13,6 +13,12 @@ struct Cloud {
     } else if face.z >= 2 {
         corner = vec3f(uv.x, uv.y, side);
     }
+    if face.z == 6 {
+        let cell = g.terrain.y;
+        let p = vec3f((f32(face.x) + uv.x) * cell - g.clouds.x, g.clouds.z,
+                      (f32(face.y) + uv.y) * cell - g.clouds.y);
+        return Cloud(g.vp * vec4f(p, 1.), p - g.camera_distance.xyz, 1.);
+    }
     let origin = vec3f(f32(face.x) * 12. - g.clouds.x, g.clouds.z, f32(face.y) * 12. - g.clouds.y);
     let p = origin + corner * vec3f(12., 4., 12.);
     let shade = array(0.7, 1., 0.8, 0.8, 0.9, 0.9)[face.z];

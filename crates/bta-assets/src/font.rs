@@ -14,6 +14,121 @@
 use std::path::Path;
 
 use anyhow::{Context, Result};
+use rayon::prelude::*;
+
+use crate::RgbaImage;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum FontChoice {
+    #[default]
+    Default,
+    Monospace,
+    Unicode,
+}
+
+#[derive(Debug)]
+pub(crate) struct AlternateFonts {
+    mono_page: Option<u8>,
+    unicode_pages: [Option<u8>; 256],
+    unicode_sizes: Vec<u8>,
+}
+
+impl AlternateFonts {
+    pub(crate) fn load(dir: &Path, first_layer: usize) -> (Self, Vec<RgbaImage>) {
+        let mut pages = Vec::new();
+        let unicode = dir.join("unicode");
+        let unicode_sizes = std::fs::read(unicode.join("glyph_sizes.bin")).unwrap_or_default();
+        // Keep packed GPU layers within wgpu's downlevel 256-array-layer limit.
+        let mut push_page = |image: RgbaImage| {
+            if image.width == 256 && image.height == 256 {
+                let layer = u8::try_from(first_layer + pages.len()).ok()?;
+                pages.push(image);
+                Some(layer)
+            } else {
+                None
+            }
+        };
+        // The pinned monospace page is stored at 1×; BTA samples 16-texel cells
+        // in the same 256×256 coordinate space as its other fonts.
+        let mono_page = RgbaImage::load(&dir.join("monospace/mono_00.png"))
+            .ok()
+            .map(|image| {
+                if (image.width, image.height) != (128, 128) {
+                    return image;
+                }
+                let mut rgba = Vec::with_capacity(256 * 256 * 4);
+                for y in 0..256 {
+                    for x in 0..256 {
+                        let source = (y / 2 * 128 + x / 2) * 4;
+                        rgba.extend_from_slice(&image.rgba[source..source + 4]);
+                    }
+                }
+                RgbaImage {
+                    width: 256,
+                    height: 256,
+                    rgba,
+                }
+            })
+            .and_then(&mut push_page);
+        let mut unicode_pages = [None; 256];
+        if !unicode_sizes.is_empty() {
+            let images: Vec<_> = (0..256)
+                .into_par_iter()
+                .map(|page| RgbaImage::load(&unicode.join(format!("glyph_{page:02X}.png"))).ok())
+                .collect();
+            for (slot, image) in unicode_pages.iter_mut().zip(images) {
+                *slot = image.and_then(&mut push_page);
+            }
+        }
+        (
+            Self {
+                mono_page,
+                unicode_pages,
+                unicode_sizes,
+            },
+            pages,
+        )
+    }
+
+    pub(crate) fn glyph(
+        &self,
+        base: &FontMetrics,
+        choice: FontChoice,
+        ch: char,
+    ) -> Option<GlyphInfo> {
+        let primary = match (choice, self.mono_page, self.unicode_pages[0]) {
+            (FontChoice::Unicode, _, Some(_)) => None,
+            (FontChoice::Monospace, Some(page), _) => match ch {
+                ' ' => Some(cell_glyph(0, page, 0, 0, 6.0)),
+                '\0'..='\u{ff}' => base
+                    .glyph_index(ch)
+                    .filter(|&i| i < 256)
+                    .map(|index| cell_glyph(index, page, 0, 11, 6.0)),
+                _ => None,
+            },
+            _ => base.glyph(ch),
+        };
+        primary.or_else(|| self.unicode_glyph(ch))
+    }
+
+    fn unicode_glyph(&self, ch: char) -> Option<GlyphInfo> {
+        if ch == ' ' {
+            return Some(cell_glyph(0, 0, 0, 0, SPACE_ADVANCE_PX));
+        }
+        let index = ch as usize;
+        let &byte = self.unicode_sizes.get(index)?;
+        let page = self.unicode_pages.get(index / 256).copied().flatten()?;
+        let left = u32::from(byte >> 4);
+        let width = (u32::from(byte & 15) + 1).saturating_sub(left);
+        Some(cell_glyph(
+            index,
+            page,
+            left,
+            width,
+            width as f32 / 2.0 + 1.0,
+        ))
+    }
+}
 
 /// Page texture size in texels.
 pub(crate) const PAGE_SIZE: f32 = 256.0;
@@ -46,6 +161,21 @@ pub struct GlyphInfo {
     pub width_px: f32,
     pub height_px: f32,
     pub advance_px: f32,
+}
+
+fn cell_glyph(index: usize, page: u8, left: u32, width: u32, advance_px: f32) -> GlyphInfo {
+    let x = CELL * (index as u32 % 16) + left;
+    let y = CELL * ((index as u32 & 255) / 16);
+    GlyphInfo {
+        page,
+        u0: x as f32 / PAGE_SIZE,
+        v0: y as f32 / PAGE_SIZE,
+        u1: (x + width) as f32 / PAGE_SIZE,
+        v1: (y + CELL) as f32 / PAGE_SIZE,
+        width_px: width as f32 / 2.0,
+        height_px: GLYPH_HEIGHT_PX,
+        advance_px,
+    }
 }
 
 #[derive(Debug, Clone, Default)]

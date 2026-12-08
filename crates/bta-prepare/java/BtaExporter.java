@@ -334,6 +334,9 @@ public final class BtaExporter {
         o.add("tags", tags);
         BlockSound sound = b.getSound();
         addNullable(o, "step_sound", sound == null ? null : sound.getStepSoundName());
+        addNullable(o, "break_sound", sound == null ? null : sound.getBreakSoundName());
+        o.addProperty("sound_volume", sound == null ? 1.0f : sound.getVolume());
+        o.addProperty("sound_pitch", sound == null ? 1.0f : sound.getPitch());
         return o;
     }
 

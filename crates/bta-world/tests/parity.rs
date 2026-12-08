@@ -535,6 +535,15 @@ fn live_lightning_target() {
 
 #[test]
 fn live_dungeon_loot_and_spawners() {
+    compare_dungeon_loot(false);
+}
+
+#[test]
+fn streamed_dungeon_loot_and_spawners() {
+    compare_dungeon_loot(true);
+}
+
+fn compare_dungeon_loot(streamed: bool) {
     if !jar_present() {
         return;
     }
@@ -543,7 +552,12 @@ fn live_dungeon_loot_and_spawners() {
     let samples = [(12345, 7, -39), (12345, 7, -38), (0, 2, 1)];
     let cases = samples.map(|(seed, x, z)| {
         vec![
-            "dungeon".into(),
+            if streamed {
+                "streamed_dungeon"
+            } else {
+                "dungeon"
+            }
+            .into(),
             "OVERWORLD_DEFAULT".into(),
             seed.to_string(),
             x.to_string(),
@@ -554,7 +568,20 @@ fn live_dungeon_loot_and_spawners() {
     let mut result = String::new();
     for (seed, cx, cz) in samples {
         let mut w = World::new(seed, WorldType::OverworldDefault);
-        w.ensure_chunk(ChunkPos { x: cx, z: cz }).unwrap();
+        if streamed {
+            for z in cz - 2..=cz + 1 {
+                for x in cx - 2..=cx + 1 {
+                    w.ensure_chunk(ChunkPos { x, z }).unwrap();
+                }
+            }
+        } else {
+            // The original oracle has the complete two-chunk halo available
+            // before the first owner decorates.
+            let generator = WorldGenerator::new(seed, WorldType::OverworldDefault);
+            let mut chunk = generator.generate(cx, cz);
+            generator.decorate(&mut chunk);
+            w.insert_chunk(chunk, true);
+        }
         let chunk = w.chunk_data(ChunkPos { x: cx, z: cz }).unwrap();
         for y in 0..256 {
             for z in 0..16 {

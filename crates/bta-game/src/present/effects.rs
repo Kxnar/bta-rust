@@ -12,7 +12,7 @@ use bta_core::registry::RegistryBundle;
 use bta_render::{
     ArmorMaterial, Dimension, FrameEffects, LightningBolt, PlayerModel, ScreenEffects, WeatherState,
 };
-use bta_world::{BlockPos, Sim, SimEvent, Weather, ids, inventory::block_item};
+use bta_world::{BlockPos, Direction, Sim, SimEvent, Weather, ids, inventory::block_item};
 use glam::DVec3;
 
 /// Ticks BTA's `hurtTime` runs after damage (`maxHurtTime`).
@@ -186,6 +186,18 @@ pub(crate) fn weather_state(sim: &Sim) -> WeatherState {
 
 /// Client-side effect state for one play session.
 pub(crate) struct ClientEffects {
+    pub(crate) slime_particles: bool,
+    /// `HurtSound.hurtSound` / `deathSound` (`GameSettings.PLAYER_HURT_SOUND`).
+    pub(crate) player_sounds: (&'static str, &'static str),
+    /// `PlayerLocal.isSprinting()` for the tick being presented.
+    pub(crate) sprinting: bool,
+    /// `GameSettings.FOV_MODIFICATION`.
+    pub(crate) fov_modification: bool,
+    /// `GameSettings.SCREEN_MOTION_EFFECTS`.
+    pub(crate) screen_motion: bool,
+    /// `WorldRenderer.fovMod` / `fovModOld` (`updateSpeedFov`).
+    fov_mod: f32,
+    prev_fov_mod: f32,
     pub(crate) camera: CameraMode,
     pub(crate) particles: ParticleSystem,
     ids: FxIds,
@@ -218,6 +230,12 @@ pub(crate) struct ClientEffects {
     sim_breaks: Vec<BlockPos>,
     /// Ticks spent standing in a portal block (drives the `portal.portal` hum).
     portal_ticks: u32,
+    /// The block mined last tick: position, id, metadata and struck face.
+    dig: Option<(BlockPos, u16, u8, Direction)>,
+    /// `PlayerController.soundDelay`.
+    dig_sound_delay: u8,
+    /// The block whose mining tap sounds this tick.
+    dig_sound: Option<(BlockPos, u16)>,
 }
 
 impl ClientEffects {
@@ -225,6 +243,13 @@ impl ClientEffects {
         let pos = sim.player.position;
         let seed = sim.world.generator.seed ^ 0x2545_f491;
         Self {
+            slime_particles: true,
+            player_sounds: ("mob.player.masculine.hurt", "mob.player.masculine.death"),
+            sprinting: false,
+            fov_modification: true,
+            screen_motion: true,
+            fov_mod: 1.0,
+            prev_fov_mod: 1.0,
             camera: CameraMode::FirstPerson,
             particles: ParticleSystem::new(seed),
             ids: FxIds::new(&sim.registry),
@@ -252,7 +277,54 @@ impl ClientEffects {
             rain_sound_counter: 0,
             sim_breaks: vec![],
             portal_ticks: 0,
+            dig: None,
+            dig_sound_delay: 0,
+            dig_sound: None,
         }
+    }
+
+    /// `PlayerController.continueDestroyBlock` presentation for each tick spent
+    /// mining, including the tick that breaks the block: one `crack` fragment on
+    /// the struck face and a dig tap every fourth tick (`playDigSound`). Instant
+    /// breaks never crack, and stopping or finishing resets the tap delay.
+    fn mining_effects(&mut self, sim: &Sim, events: &[SimEvent]) {
+        let prev = self.dig.take();
+        self.dig = sim.mining.map(|m| {
+            let face = sim
+                .target()
+                .filter(|h| h.pos == m.pos)
+                .map(|h| h.face)
+                .or(prev.filter(|d| d.0 == m.pos).map(|d| d.3))
+                .unwrap_or(Direction::Up);
+            (m.pos, m.block, sim.world.meta(m.pos), face)
+        });
+        let broke = |pos| {
+            events
+                .iter()
+                .any(|e| matches!(*e, SimEvent::BlockBroken { pos: p, .. } if p == pos))
+        };
+        let worked = self.dig.or(prev.filter(|d| broke(d.0)));
+        self.dig_sound = None;
+        let Some((pos, block, meta, face)) = worked else {
+            self.dig_sound_delay = 0;
+            return;
+        };
+        let bounds = bta_world::physics::bounds_at(&sim.world, pos, block, meta);
+        self.particles.block_hit(bounds, block, meta, face);
+        if self.dig_sound_delay == 0 {
+            self.dig_sound = Some((pos, block));
+            self.dig_sound_delay = 3;
+        } else {
+            self.dig_sound_delay -= 1;
+        }
+        if self.dig.is_none() {
+            self.dig_sound_delay = 0;
+        }
+    }
+
+    /// The block whose mining tap (`EnumBlockSoundEffectType.DIG`) plays this tick.
+    pub(crate) fn dig_sound(&self) -> Option<(BlockPos, u16)> {
+        self.dig_sound
     }
 
     /// Take this tick's authoritative world particle events (`Sim::drain_particles`:
@@ -315,6 +387,18 @@ impl ClientEffects {
         self.prev_limb_amount = self.limb_amount;
         self.prev_body_yaw = self.body_yaw;
         self.hurt_time = self.hurt_time.saturating_sub(1);
+        // WorldRenderer.updateSpeedFov: `PlayerLocal.getFovModifier()` is
+        // `(speed / baseSpeed + 1) / 2` (sprinting adds 0.3 base speed), times 0.8
+        // while carrying an object; 1 with FOV modification off.
+        let target = if self.fov_modification {
+            let speed = if self.sprinting { 1.3 } else { 1.0 };
+            let carry = if p.held_object.is_some() { 0.8 } else { 1.0 };
+            (speed + 1.0) / 2.0 * carry
+        } else {
+            1.0
+        };
+        self.prev_fov_mod = self.fov_mod;
+        self.fov_mod += (target - self.fov_mod) * 0.5;
         self.bolts.retain_mut(|(_, life)| {
             *life = life.saturating_sub(1);
             *life > 0
@@ -347,15 +431,14 @@ impl ClientEffects {
                     "damage.fallsmall"
                 }
             } else {
-                "mob.player.neutral.hurt"
+                self.player_sounds.0
             };
             self.cues.push(SoundCue::ui(key, 1.0, 1.0));
         } else if p.health > self.last_health && self.camera.is_third_person() {
             self.particles.heart(eye + DVec3::new(0.0, 0.6, 0.0));
         }
         if p.dead && !self.was_dead {
-            self.cues
-                .push(SoundCue::ui("mob.player.neutral.death", 1.0, 1.0));
+            self.cues.push(SoundCue::ui(self.player_sounds.1, 1.0, 1.0));
         }
         self.was_dead = p.dead;
         self.last_health = p.health;
@@ -370,23 +453,7 @@ impl ClientEffects {
             }
         }
         self.sim_breaks.clear();
-        if let Some(m) = sim.mining
-            && sim.ticks.is_multiple_of(4)
-        {
-            let normal = sim.target().map_or([0, 1, 0], |h| {
-                use bta_core::pos::Direction::*;
-                match h.face {
-                    Down => [0, -1, 0],
-                    Up => [0, 1, 0],
-                    North => [0, 0, -1],
-                    South => [0, 0, 1],
-                    West => [-1, 0, 0],
-                    East => [1, 0, 0],
-                }
-            });
-            self.particles
-                .block_hit(m.pos, m.block, sim.world.meta(m.pos), normal);
-        }
+        self.mining_effects(sim, events);
 
         // Fire on the player, lava, portals and water entry.
         let feet = BlockPos::from_coords(p.position.to_array());
@@ -594,6 +661,20 @@ impl ClientEffects {
                 continue;
             }
             let c = DVec3::new(pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5);
+            // BlockLogicStone.animationTick on the seven registered stone types.
+            if matches!(id, 1..=4 | 7 | 803 | 1032)
+                && pos.y <= 32
+                && sim.world.block(pos.offset(bta_world::Direction::Down)) == 0
+                && slime_chunk(sim.world.generator.seed, pos.x >> 4, pos.z >> 4)
+                && self.particles.rng().next_int_bounded(50) == 0
+                && self.slime_particles
+            {
+                self.particles.slime_chunk(DVec3::new(
+                    f64::from(pos.x),
+                    f64::from(pos.y),
+                    f64::from(pos.z),
+                ));
+            }
             if id == ids.torch || id == ids.redstone_torch {
                 // BlockTorch: wall torches lean 0.27 away from the wall, 0.22 higher.
                 let meta = sim.world.meta(pos) & 7;
@@ -700,6 +781,18 @@ impl ClientEffects {
         }
     }
 
+    /// `WorldRenderer.getFOVModifier(pt, true)` before zoom: the speed FOV factor,
+    /// and 10 degrees narrower with the eye in water (both `FOV_MODIFICATION`).
+    pub(crate) fn modified_fov(&self, fov: f32, underwater: bool, partial: f32) -> f32 {
+        let t = partial.clamp(0.0, 1.0);
+        let fov = fov * (self.prev_fov_mod + (self.fov_mod - self.prev_fov_mod) * t);
+        if self.fov_modification && underwater {
+            fov - 10.0
+        } else {
+            fov
+        }
+    }
+
     /// Carved pumpkin (or redstone pumpkin) worn as a helmet.
     pub(crate) fn wearing_pumpkin(&self, sim: &Sim) -> bool {
         sim.player.armor[3].is_some_and(|s| self.ids.pumpkin_items.contains(&s.id))
@@ -727,6 +820,12 @@ impl ClientEffects {
             },
             in_lava: matches!(eye_id, ids::FLUID_LAVA_FLOWING | ids::FLUID_LAVA_STILL),
             pumpkin: !third && opts.hud_visible && self.wearing_pumpkin(sim),
+            portal_warp: if self.screen_motion {
+                self.prev_portal + (self.portal - self.prev_portal) * t
+            } else {
+                0.0
+            },
+            warp_ticks: sim.ticks as f32 + t,
         };
         let model = self.player_model(sim, partial);
         FrameEffects {
@@ -746,6 +845,16 @@ impl ClientEffects {
     }
 }
 
+/// Chunk.getChunkRandom(987234911L), including Java's int-width coordinate squares.
+fn slime_chunk(seed: i64, x: i32, z: i32) -> bool {
+    let mix = seed
+        .wrapping_add(i64::from(x.wrapping_mul(x)) * 4_987_142)
+        .wrapping_add(i64::from(x) * 5_947_611)
+        .wrapping_add(i64::from(z.wrapping_mul(z)) * 4_392_871)
+        .wrapping_add(i64::from(z) * 389_711);
+    bta_core::rng::JavaRandom::new(mix ^ 987_234_911).next_int_bounded(10) == 0
+}
+
 pub(crate) fn wrap_degrees(a: f32) -> f32 {
     let a = a.rem_euclid(360.0);
     if a >= 180.0 { a - 360.0 } else { a }
@@ -762,6 +871,93 @@ mod tests {
             .ensure_chunk(bta_world::ChunkPos { x: 0, z: 0 })
             .unwrap();
         s
+    }
+
+    #[test]
+    fn slime_chunk_particles_require_native_chunk_and_enabled_option() {
+        assert!(slime_chunk(5, 0, 2));
+        assert!(!slime_chunk(5, 0, 0));
+        let mut sim = sim();
+        sim.world
+            .ensure_chunk(bta_world::ChunkPos { x: 0, z: 2 })
+            .unwrap();
+        sim.player.position = DVec3::new(8., 24., 40.);
+        for x in 0..16 {
+            for z in 32..48 {
+                for y in (20..=32).step_by(2) {
+                    sim.world
+                        .set_block(BlockPos { x, y, z }, bta_world::ids::STONE, 0);
+                }
+            }
+        }
+        let mut effects = ClientEffects::new(&sim);
+        for enabled in [false, true] {
+            effects.slime_particles = enabled;
+            for _ in 0..16 {
+                effects.random_display_ticks(&sim);
+            }
+            assert_eq!(
+                effects
+                    .particles
+                    .render(0.)
+                    .iter()
+                    .any(|p| matches!(p.kind, bta_render::ParticleKind::SlimeChunk { .. })),
+                enabled
+            );
+        }
+    }
+
+    #[test]
+    fn mining_cracks_every_tick_and_taps_every_fourth() {
+        let mut s = sim();
+        s.player.position = DVec3::new(3.5, 7., 3.5);
+        let target = BlockPos { x: 3, y: 8, z: 5 };
+        s.world.set_block(target, ids::STONE, 0);
+        let mut fx = ClientEffects::new(&s);
+        let run = |s: &mut Sim, fx: &mut ClientEffects, attack: bool| {
+            let events = s
+                .step(bta_world::InputFrame {
+                    attack_held: attack,
+                    ..Default::default()
+                })
+                .unwrap();
+            fx.absorb_world(s);
+            fx.tick(s, &events);
+            fx.dig_sound()
+        };
+        let cracks = |fx: &ClientEffects| {
+            fx.particles
+                .render(0.0)
+                .iter()
+                .filter(|p| {
+                    matches!(
+                        p.kind,
+                        bta_render::ParticleKind::BlockBreak {
+                            block: ids::STONE,
+                            ..
+                        }
+                    )
+                })
+                .count()
+        };
+        let taps: Vec<bool> = (0..9)
+            .map(|_| run(&mut s, &mut fx, true).is_some())
+            .collect();
+        assert!(s.mining.is_some_and(|m| m.pos == target));
+        assert_eq!(
+            taps,
+            [true, false, false, false, true, false, false, false, true]
+        );
+        // Fragments live at least five ticks, so the first ones are all still here.
+        let mut fx2 = ClientEffects::new(&s);
+        for i in 1..=4 {
+            run(&mut s, &mut fx2, true);
+            assert_eq!(cracks(&fx2), i);
+        }
+        // Letting go resets soundDelay: the next swing taps at once.
+        assert_eq!(run(&mut s, &mut fx, false), None);
+        assert!(s.mining.is_none());
+        assert_eq!(run(&mut s, &mut fx, true), Some((target, ids::STONE)));
     }
 
     #[test]
@@ -810,6 +1006,43 @@ mod tests {
     }
 
     #[test]
+    fn speed_fov_hurt_voice_and_portal_warp_follow_settings() {
+        let mut s = sim();
+        let mut fx = ClientEffects::new(&s);
+        assert_eq!(fx.modified_fov(70.0, false, 1.0), 70.0);
+        fx.sprinting = true;
+        fx.tick(&s, &[]);
+        // fovMod moves halfway to (1.3 + 1) / 2 per tick.
+        assert!((fx.modified_fov(70.0, false, 1.0) - 70.0 * 1.075).abs() < 1e-4);
+        assert!((fx.modified_fov(70.0, false, 0.0) - 70.0).abs() < 1e-4);
+        assert!((fx.modified_fov(70.0, true, 1.0) - (70.0 * 1.075 - 10.0)).abs() < 1e-4);
+        fx.fov_modification = false;
+        for _ in 0..40 {
+            fx.tick(&s, &[]);
+        }
+        assert!((fx.modified_fov(70.0, true, 1.0) - 70.0).abs() < 1e-3);
+
+        fx.player_sounds = ("mob.player.feminine.hurt", "mob.player.feminine.death");
+        s.player.health -= 4;
+        fx.tick(&s, &[]);
+        assert!(
+            fx.take_cues()
+                .iter()
+                .any(|c| c.key == "mob.player.feminine.hurt")
+        );
+
+        fx.portal = 0.5;
+        fx.prev_portal = 0.5;
+        let st = fx.render_state(&s, 0.0, FrameOptions::default());
+        assert_eq!(st.screen.portal_warp, 0.5);
+        assert!(st.screen.portal_warp_matrix().is_some());
+        fx.screen_motion = false;
+        let st = fx.render_state(&s, 0.0, FrameOptions::default());
+        assert_eq!(st.screen.portal_warp, 0.0);
+        assert_eq!(st.screen.portal, 0.5, "the portal overlay is not gated");
+    }
+
+    #[test]
     fn hurt_flash_portal_and_render_state() {
         let mut s = sim();
         let mut fx = ClientEffects::new(&s);
@@ -819,7 +1052,7 @@ mod tests {
         assert!(
             fx.take_cues()
                 .iter()
-                .any(|c| c.key == "mob.player.neutral.hurt")
+                .any(|c| c.key == "mob.player.masculine.hurt")
         );
         let st = fx.render_state(&s, 0.0, FrameOptions::default());
         assert!(st.screen.hurt > 0.9);

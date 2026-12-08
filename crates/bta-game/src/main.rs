@@ -11,11 +11,13 @@ mod bench;
 mod chat;
 mod cli;
 mod config;
+#[cfg(target_os = "linux")]
 mod desktop;
 mod gui;
 mod headless;
 mod launcher;
 mod live;
+mod packs;
 mod present;
 mod probe;
 mod scenario;
@@ -27,7 +29,7 @@ use std::process::ExitCode;
 fn main() -> ExitCode {
     // Logs go to stderr: `probe` reserves stdout for a single JSON object.
     tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
+        .with_writer(crate::gui::ConsoleWriter::default)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),

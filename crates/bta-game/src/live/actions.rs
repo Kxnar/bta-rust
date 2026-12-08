@@ -3,6 +3,7 @@
 
 use super::{LiveApp, session::OpenRequest};
 use crate::{
+    app,
     gui::{
         Action, Screen,
         achievements::Trigger,
@@ -13,7 +14,6 @@ use crate::{
     launcher::{self, Launcher},
 };
 use anyhow::Result;
-use bta_audio::Category;
 use bta_world::InputCommand;
 use winit::event_loop::ActiveEventLoop;
 
@@ -113,15 +113,13 @@ impl LiveApp {
                     if let Err(e) = self.launcher.save_config() {
                         self.gui.set_status(format!("saving options failed: {e:#}"));
                     }
+                    self.apply_master_volume();
                     let c = &self.launcher.config;
-                    self.audio.set_master_volume(c.master_volume);
-                    self.audio
-                        .set_category_volume(Category::Music, c.music_volume);
-                    self.audio
-                        .set_category_volume(Category::Sound, c.sfx_volume);
+                    app::apply_sound_volumes(&self.audio, c);
                     self.render_distance = self.launcher.config.render_distance;
                     // Applied live: no renderer or surface rebuild.
                     self.apply_renderer_config();
+                    self.apply_fullscreen();
                 }
                 Action::Menu(op) => {
                     if let Some(s) = &mut self.session {
@@ -154,6 +152,59 @@ impl LiveApp {
                     open_external(dir.as_os_str());
                 }
                 Action::OpenUrl(url) => open_external(std::ffi::OsStr::new(&url)),
+                Action::ApplyAssetPacks => self.apply_asset_packs(true),
+                Action::RefreshPackTextures => self.apply_asset_packs(false),
+                Action::ReloadLanguage => self.reload_language(),
+                Action::ReloadSound => {
+                    // `SoundEngine.destroy()` then `init()`, which also resets the
+                    // music countdown (`resetMusicTicks`).
+                    self.audio.stop_music();
+                    let c = &self.launcher.config;
+                    self.audio = app::audio_engine(&self.assets, false, c.master_volume);
+                    app::apply_sound_volumes(&self.audio, c);
+                    self.apply_master_volume();
+                    let frequency = crate::gui::music_settings(c).frequency;
+                    self.music.sync_sounds(&self.assets.sounds);
+                    self.music.restart(frequency);
+                }
+                Action::PreviewSound(event) => self.audio.preview(event),
+                Action::OpenSeedViewer => {
+                    if let Err(error) = bta_prepare::exporter::launch_seed_viewer(
+                        &self.assets.manifest,
+                        &crate::config::data_dir(),
+                    ) {
+                        self.gui.set_status(format!("Seed Viewer: {error:#}"));
+                    }
+                }
+                Action::ForceAmbientMusic => self.force_ambient_music(),
+                Action::WipeStats => {
+                    self.gui.achievements.wipe();
+                    if let Some(s) = &mut self.session {
+                        s.sim.clear_stats();
+                    }
+                }
+                Action::UnlockStats => {
+                    if let Some(s) = &mut self.session {
+                        s.sim.unlock_all_stats();
+                        self.gui.achievements.sync_from_sim(
+                            &s.sim.registry,
+                            s.sim.unlocked_achievements().iter().map(String::as_str),
+                            false,
+                        );
+                        self.gui.achievements.stats.clone_from(s.sim.stats());
+                    }
+                }
+                Action::EnableCheats => {
+                    if let Some(s) = &mut self.session {
+                        s.cheats = true;
+                        if let Some(storage) = &mut s.sim.world.storage {
+                            storage.level.cheats_enabled = true;
+                            if let Err(error) = storage.save_metadata() {
+                                self.gui.set_status(format!("save failed: {error:#}"));
+                            }
+                        }
+                    }
+                }
                 Action::WakeUp => {
                     self.queue(InputCommand::WakeUp);
                     if self.gui.top() == Some(&Screen::Sleep) {

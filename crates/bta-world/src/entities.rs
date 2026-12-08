@@ -1,4 +1,5 @@
 mod combat;
+pub use combat::{DebugOutline, EntitySound};
 mod extended;
 pub(crate) use extended::{local_owner, owned_wolf, tamed_wolf};
 mod vehicles;
@@ -38,6 +39,7 @@ pub struct EntityRenderState<K = EntityKind> {
     pub kind: K,
     pub position: DVec3,
     pub yaw: f32,
+    pub age_ticks: f32,
     pub limb_swing: f32,
     pub limb_swing_amount: f32,
     /// Absolute rotations in degrees.
@@ -45,7 +47,42 @@ pub struct EntityRenderState<K = EntityKind> {
     pub head_yaw: f32,
     pub head_pitch: f32,
     pub hurt_ticks: u8,
+    /// Native DeathTime, sampled at the frame fraction for the fall pose.
+    pub death_time: f32,
+    /// Native entity visibility radius at 100% render distance.
+    pub render_radius: f32,
+    /// `Mob.getSkinVariant`: the unsigned saved `SkinVariant` byte. Renderers pick
+    /// `entity/<id>/<variant % skins>.png` from the texture's `variants.json`.
+    pub skin_variant: u8,
 }
+fn mob_movement_scale(world: &World, position: DVec3, grounded: bool) -> f32 {
+    if grounded {
+        let feet = crate::BlockPos::from_coords(position.to_array());
+        let above = world.block(feet);
+        let ground = if above == crate::ids::OVERLAY_PEBBLES {
+            above
+        } else {
+            world.block(feet.offset(crate::Direction::Down))
+        };
+        0.91 * world.blocks.friction(ground)
+    } else {
+        0.91
+    }
+}
+
+fn mob_acceleration(world: &World, position: DVec3, grounded: bool, speed: f32) -> f64 {
+    if grounded
+        && !world
+            .blocks
+            .is_liquid(world.block(crate::BlockPos::from_coords(position.to_array())))
+    {
+        let friction = mob_movement_scale(world, position, true);
+        f64::from(speed * (0.1627714 / (friction * friction * friction)))
+    } else {
+        0.02
+    }
+}
+
 impl<K> EntityRenderState<K> {
     /// Attach a render appearance while preserving every component of the sampled pose.
     pub fn map_kind<T>(self, map: impl FnOnce(K) -> T) -> EntityRenderState<T> {
@@ -54,12 +91,16 @@ impl<K> EntityRenderState<K> {
             kind: map(self.kind),
             position: self.position,
             yaw: self.yaw,
+            age_ticks: self.age_ticks,
             limb_swing: self.limb_swing,
             limb_swing_amount: self.limb_swing_amount,
             body_yaw: self.body_yaw,
             head_yaw: self.head_yaw,
             head_pitch: self.head_pitch,
             hurt_ticks: self.hurt_ticks,
+            death_time: self.death_time,
+            render_radius: self.render_radius,
+            skin_variant: self.skin_variant,
         }
     }
 }
@@ -67,16 +108,104 @@ struct Entity<K = EntityKind> {
     original: Compound,
     lifetime: u32,
     basket_pickup_delay: u16,
+    pickup_delay: u16,
     state: EntityRenderState<K>,
     previous: Option<EntityRenderState<K>>,
     velocity: DVec3,
     age: u32,
     grounded: bool,
+    walk_dist: f32,
+    next_step: i32,
     wander: u32,
     /// A live entity handle, valid only until the target unloads or dies.
     target: Option<u64>,
     wolf_path: std::collections::VecDeque<crate::BlockPos>,
     rng: JavaRandom,
+}
+struct MobFeedback<'a> {
+    world: &'a World,
+    registry: &'a RegistryBundle,
+    events: &'a mut Vec<crate::SimEvent>,
+    particles: &'a mut Vec<crate::sim::ParticleEvent>,
+    splits: &'a mut Vec<(DVec3, i32, JavaRandom)>,
+}
+
+impl MobFeedback<'_> {
+    fn tick<K>(&mut self, e: &mut Entity<K>, species: MobSpecies, bounds: Aabb) -> bool {
+        if !self.world.has_chunk(crate::sim::column(e.state.position)) {
+            true
+        } else if e.dying() {
+            e.state.death_time += 1.;
+            e.original
+                .insert("DeathTime".into(), Tag::Short(e.state.death_time as i16));
+            if e.state.death_time > 20. {
+                let width = bounds.max_x - bounds.min_x;
+                let height = bounds.max_y - bounds.min_y;
+                if species == MobSpecies::Slime
+                    && let Some(Tag::Int(n)) = e.original.get("Size")
+                    && *n > 0
+                {
+                    self.splits
+                        .push((e.state.position, n.saturating_add(1).min(4), e.rng.clone()));
+                }
+                for _ in 0..20 {
+                    let velocity = DVec3::new(
+                        e.rng.next_gaussian(),
+                        e.rng.next_gaussian(),
+                        e.rng.next_gaussian(),
+                    ) * 0.02;
+                    let position = e.state.position
+                        + DVec3::new(
+                            (f64::from(e.rng.next_float()) * 2. - 1.) * width,
+                            f64::from(e.rng.next_float()) * height,
+                            (f64::from(e.rng.next_float()) * 2. - 1.) * width,
+                        );
+                    self.particles.push(crate::sim::ParticleEvent {
+                        position,
+                        kind: crate::sim::ParticleKind::DeathPuff { velocity },
+                    });
+                }
+                false
+            } else {
+                e.advance(self.world, e.state.position, bounds, true);
+                true
+            }
+        } else {
+            if !matches!(
+                species,
+                MobSpecies::Wolf
+                    | MobSpecies::FireflyCluster
+                    | MobSpecies::Butterfly
+                    | MobSpecies::Spider
+                    | MobSpecies::Scorpion
+                    | MobSpecies::Squid
+            ) && let Some(prev) = &e.previous
+                && prev.position != e.state.position
+            {
+                let delta = e.state.position - prev.position;
+                if let Some((pos, id)) = crate::physics::advance_steps(
+                    &mut e.walk_dist,
+                    &mut e.next_step,
+                    self.world,
+                    |id| {
+                        self.registry
+                            .block_props(id)
+                            .is_some_and(|b| b.tags.iter().any(|t| t == "OVERRIDE_STEPSOUND"))
+                    },
+                    e.state.position,
+                    delta,
+                    true,
+                ) {
+                    self.events.push(crate::SimEvent::Footstep {
+                        pos,
+                        id,
+                        at: e.state.position,
+                    });
+                }
+            }
+            true
+        }
+    }
 }
 #[derive(Default)]
 pub struct Entities {
@@ -84,13 +213,20 @@ pub struct Entities {
     list: Vec<Entity>,
     hostiles: Vec<Entity<HostileKind>>,
     extra: Vec<Entity<WorldEntityKind>>,
+    /// Hurt and death sounds made since `begin_tick`.
+    pub(crate) sounds: Vec<EntitySound>,
 }
 impl Entities {
+    pub(crate) fn throw_player_item(&mut self, stack: ItemStack, position: DVec3, velocity: DVec3) {
+        self.spawn(EntityKind::Dropped(stack), position, velocity);
+        self.list.last_mut().expect("spawned item").pickup_delay = 40;
+    }
     pub fn spawn(&mut self, kind: EntityKind, position: DVec3, velocity: DVec3) -> u64 {
         self.next += 1;
         let id = self.next;
         let mut e = Entity::new(id, kind, position, velocity);
         if let EntityKind::Passive(k) = kind {
+            e.roll_skin_variant();
             e.original.insert(
                 "Health".into(),
                 Tag::Short(MobSpecies::from(k).properties().max_health as i16),
@@ -170,6 +306,7 @@ impl Entities {
     }
 
     pub(crate) fn begin_tick(&mut self) {
+        self.sounds.clear();
         for e in &mut self.list {
             e.previous = Some(e.state.clone());
         }
@@ -180,17 +317,60 @@ impl Entities {
             e.previous = Some(e.state.clone());
         }
     }
+    /// Finish living entity movement and the Mob.baseTick death countdown.
+    pub(crate) fn mob_feedback(
+        &mut self,
+        world: &World,
+        registry: &RegistryBundle,
+        events: &mut Vec<crate::SimEvent>,
+    ) -> Vec<crate::sim::ParticleEvent> {
+        let mut particles = Vec::new();
+        let mut splits = Vec::new();
+        let mut feedback = MobFeedback {
+            world,
+            registry,
+            events,
+            particles: &mut particles,
+            splits: &mut splits,
+        };
+        self.list.retain_mut(|e| match e.state.kind {
+            EntityKind::Passive(k) => feedback.tick(e, MobSpecies::from(k), e.bounds()),
+            _ => true,
+        });
+        self.hostiles
+            .retain_mut(|e| feedback.tick(e, MobSpecies::from(e.state.kind), e.bounds()));
+        self.extra.retain_mut(|e| match e.state.kind {
+            WorldEntityKind::Mob(k) => feedback.tick(e, k, e.ext_bounds()),
+            _ => true,
+        });
+        for (position, size, mut rng) in splits {
+            self.split_slime(position, size, &mut rng);
+        }
+        particles
+    }
     pub fn interpolated_states(
         &self,
         partial: f32,
     ) -> impl Iterator<Item = EntityRenderState> + '_ {
-        self.list.iter().map(move |e| e.interpolated(partial))
+        self.interpolated_states_with_data(partial)
+            .map(|(pose, _)| pose)
+    }
+
+    pub fn interpolated_states_with_data(
+        &self,
+        partial: f32,
+    ) -> impl Iterator<Item = (EntityRenderState, &Compound)> + '_ {
+        self.list
+            .iter()
+            .map(move |e| (e.sample_with_radius(partial, e.bounds(), 1.), &e.original))
     }
     pub fn interpolated_hostiles(
         &self,
         partial: f32,
     ) -> impl Iterator<Item = EntityRenderState<HostileKind>> + '_ {
-        self.hostiles.iter().map(move |e| e.interpolated(partial))
+        self.hostiles
+            .iter()
+            .map(move |e| e.sample_with_radius(partial, e.bounds(), 1.))
     }
     pub fn render_states(&self) -> impl Iterator<Item = &EntityRenderState> {
         self.list.iter().map(|e| &e.state)
@@ -224,6 +404,7 @@ impl Entities {
         let mut pickups = Vec::new();
         self.list.retain_mut(|e| {
             e.basket_pickup_delay = e.basket_pickup_delay.saturating_sub(1);
+            e.pickup_delay = e.pickup_delay.saturating_sub(1);
             e.age = e.age.saturating_add(1);
             let p = e.state.position;
             if !world.contains(crate::BlockPos::from_coords([
@@ -233,15 +414,34 @@ impl Entities {
             ])) {
                 return true;
             }
-            let body = e.bounds();
+            let mut body = e.bounds();
             let mob = matches!(e.state.kind, EntityKind::Passive(_));
+            // Older Rust saves and some emitters put an item's center at its feet.
+            // Resolve the half-height overlap before sweeping against the floor.
+            if !mob {
+                let floor = crate::BlockPos::from_coords([p.x, body.min_y, p.z]);
+                if let Some(a) = crate::physics::collision_box(world, floor)
+                    && a.intersects(&body)
+                    && a.max_y <= p.y + 1e-8
+                {
+                    let dy = a.max_y - body.min_y;
+                    e.state.position.y += dy;
+                    body = body.offset(0., dy, 0.);
+                }
+            }
             if mob {
-                e.wander_step();
+                if e.dying() || e.no_ai() {
+                    return true;
+                }
+                e.wander_step(world);
             }
             e.advance(world, player, body, mob);
             if let EntityKind::Dropped(item) = &mut e.state.kind {
                 let d = e.state.position - player;
-                if e.age >= 10 && d.x * d.x + d.z * d.z < 1.5 * 1.5 && (-0.5..2.).contains(&d.y) {
+                if e.pickup_delay == 0
+                    && d.x * d.x + d.z * d.z < 1.5 * 1.5
+                    && (-0.5..2.).contains(&d.y)
+                {
                     let old = item.count;
                     item.count = inv.insert(*item, reg);
                     if old != item.count {
@@ -258,6 +458,10 @@ impl Entities {
             e.state.position.y >= -64.
         });
         self.hostiles.retain_mut(|e| {
+            e.age = e.age.saturating_add(1);
+            if e.dying() || e.no_ai() {
+                return true;
+            }
             let p = e.state.position;
             if !world.contains(crate::BlockPos::from_coords([
                 p.x,
@@ -275,8 +479,24 @@ impl Entities {
 }
 
 impl<K: Clone> Entity<K> {
+    fn sample_with_radius(
+        &self,
+        partial: f32,
+        bounds: Aabb,
+        view_scale: f32,
+    ) -> EntityRenderState<K> {
+        let mut pose = self.interpolated(partial);
+        let span =
+            bounds.max_x - bounds.min_x + bounds.max_y - bounds.min_y + bounds.max_z - bounds.min_z;
+        pose.render_radius = (span / 3.) as f32 * 64. * view_scale;
+        pose
+    }
     fn interpolated(&self, partial: f32) -> EntityRenderState<K> {
         let mut p = self.state.clone();
+        if p.death_time > 0. {
+            p.death_time += partial.clamp(0., 1.) - 1.;
+        }
+        p.age_ticks = self.age as f32 + partial.clamp(0., 1.);
         if let Some(prev) = &self.previous {
             let t = partial.clamp(0., 1.);
             let angle = |a: f32, b: f32| a + ((b - a + 180.).rem_euclid(360.) - 180.) * t;
@@ -298,29 +518,53 @@ impl<K> Entity<K> {
             original: Compound::new(),
             lifetime: 12000,
             basket_pickup_delay: 0,
+            pickup_delay: 10,
             state: EntityRenderState {
                 id,
                 kind,
                 position,
                 yaw: 0.,
+                age_ticks: 0.,
                 limb_swing: 0.,
                 limb_swing_amount: 0.,
                 body_yaw: 0.,
                 head_yaw: 0.,
                 head_pitch: 0.,
                 hurt_ticks: 0,
+                death_time: 0.,
+                render_radius: 64.,
+                skin_variant: 0,
             },
             previous: None,
             velocity,
             age: 0,
             grounded: false,
+            walk_dist: 0.,
+            next_step: 1,
             wander: 0,
             target: None,
             wolf_path: Default::default(),
             rng: JavaRandom::new(id as i64),
         }
     }
-    pub(crate) fn wander_step(&mut self) {
+    /// `Mob(World)`: every new mob rolls `random.nextInt(255)` as its skin variant.
+    fn roll_skin_variant(&mut self) {
+        let variant = self.rng.next_int_bounded(255) as i8;
+        self.set_skin_variant(variant);
+    }
+    fn set_skin_variant(&mut self, variant: i8) {
+        self.original
+            .insert("SkinVariant".into(), Tag::Byte(variant));
+        self.state.skin_variant = variant as u8;
+    }
+    fn dying(&self) -> bool {
+        matches!(self.original.get("Health"), Some(Tag::Short(h)) if *h <= 0)
+    }
+    fn no_ai(&self) -> bool {
+        self.original.get("noAI") == Some(&Tag::Byte(1))
+    }
+
+    pub(crate) fn wander_step(&mut self, world: &World) {
         if self.wander == 0 {
             let moving = self.rng.next_float() < 0.6;
             self.wander = 25 + self.rng.next_int_bounded(75) as u32;
@@ -334,7 +578,7 @@ impl<K> Entity<K> {
         self.wander = self.wander.saturating_sub(1);
         if self.original.get("BtaRustMoving") == Some(&Tag::Byte(1)) {
             let (s, c) = f64::from(self.state.yaw).to_radians().sin_cos();
-            let accel = if self.grounded { 0.065 } else { 0.02 };
+            let accel = mob_acceleration(world, self.state.position, self.grounded, 0.065);
             self.velocity.x += -s * accel;
             self.velocity.z += c * accel;
         }
@@ -352,8 +596,25 @@ impl<K> Entity<K> {
                 self.velocity.y += 0.04;
             }
         } else if !mob {
-            self.velocity.y -= 0.04;
+            let drag = if self.grounded {
+                let floor = world.block(foot.offset(crate::Direction::Down));
+                if floor == crate::ids::AIR {
+                    0.588
+                } else {
+                    f64::from(world.blocks.friction(floor))
+                }
+            } else {
+                0.98
+            };
+            self.velocity.x *= drag;
+            self.velocity.z *= drag;
+            self.velocity.y = self.velocity.y * 0.98 - 0.04;
         }
+        let movement_scale = if mob && !wet {
+            mob_movement_scale(world, p, self.grounded)
+        } else {
+            1.
+        };
         let pre_vel = self.velocity;
         let old_y = self.state.position.y;
         let m = move_body(
@@ -375,7 +636,9 @@ impl<K> Entity<K> {
             let wrap = |angle: f32| (angle + 180.).rem_euclid(360.) - 180.;
 
             let to_player = player - p;
-            let (head, pitch) = if to_player.length_squared() < 36. {
+            let (head, pitch) = if to_player.length_squared() < 36.
+                && self.original.get("BtaRustMoving") != Some(&Tag::Byte(1))
+            {
                 (
                     (-to_player.x).atan2(to_player.z).to_degrees() as f32,
                     (-to_player.y)
@@ -387,7 +650,7 @@ impl<K> Entity<K> {
             };
             state.head_yaw += wrap(head - state.head_yaw).clamp(-10., 10.);
             state.head_pitch += (pitch - state.head_pitch).clamp(-10., 10.);
-            if m.delta.x.hypot(m.delta.z) > 0.02 {
+            if m.delta.x.hypot(m.delta.z) > 0.05 {
                 let direction = m.delta.z.atan2(m.delta.x).to_degrees() as f32 - 90.;
                 state.body_yaw += wrap(direction - state.body_yaw) * 0.3;
             }
@@ -405,7 +668,7 @@ impl<K> Entity<K> {
             self.velocity.z = 0.;
         }
         if m.delta.y != pre_vel.y {
-            self.velocity.y = if mob { 0. } else { -pre_vel.y * 0.5 };
+            self.velocity.y = 0.;
         }
         if mob {
             if wet {
@@ -442,31 +705,20 @@ impl<K> Entity<K> {
                 {
                     self.velocity.y = 0.42;
                 }
-                let h_drag = if self.grounded {
-                    0.91 * f64::from(world.blocks.friction(world.block(
-                        crate::BlockPos::from_coords([p.x, self.state.position.y - 0.01, p.z]),
-                    )))
-                } else {
-                    0.91
-                };
-                self.velocity.x *= h_drag;
-                self.velocity.z *= h_drag;
-            }
-        } else {
-            self.velocity *= 0.98;
-            if self.grounded {
-                self.velocity.x *= 0.6;
-                self.velocity.z *= 0.6;
+                self.velocity.x *= f64::from(movement_scale);
+                self.velocity.z *= f64::from(movement_scale);
             }
         }
     }
     fn restore(&mut self, t: &Tag) {
         self.grounded = t.get_byte("OnGround") == Some(1);
         [self.state.yaw, self.state.head_pitch] = save_state::rotation(t);
-        self.state.body_yaw = self.state.yaw;
+        self.original = t.as_compound().unwrap().clone();
+        self.state.body_yaw = if self.no_ai() { 0. } else { self.state.yaw };
         self.state.head_yaw = self.state.yaw;
         self.state.hurt_ticks = t.get_short("HurtTime").unwrap_or_default().clamp(0, 255) as u8;
-        self.original = t.as_compound().unwrap().clone();
+        self.state.death_time = t.get_short("DeathTime").unwrap_or(0).clamp(0, 20) as f32;
+        self.state.skin_variant = t.get_byte("SkinVariant").unwrap_or_default() as u8;
     }
 }
 impl Entity<HostileKind> {
@@ -509,11 +761,16 @@ impl Entity {
             EntityKind::Passive(MobKind::Pig) => (0.45, 0.9),
             _ => (0.45, 1.3),
         };
+        let bottom = if matches!(self.state.kind, EntityKind::Dropped(_)) {
+            p.y - 0.125
+        } else {
+            p.y
+        };
         Aabb {
             min_x: p.x - radius,
             max_x: p.x + radius,
-            min_y: p.y,
-            max_y: p.y + height,
+            min_y: bottom,
+            max_y: bottom + height,
             min_z: p.z - radius,
             max_z: p.z + radius,
         }
@@ -594,6 +851,8 @@ impl Entities {
         self.spawn(kind, pos, velocity);
         let e = self.list.last_mut().unwrap();
         e.age = t.get_short("Age").unwrap_or_default().max(0) as u32;
+        // EntityItem.readAdditionalSaveData restores age and lifetime only.
+        e.pickup_delay = 0;
         e.lifetime = t.get_int("Lifetime").unwrap_or(12000).max(0) as u32;
         e.restore(t);
         true
@@ -671,6 +930,64 @@ pub(crate) fn populate_animals(c: &mut crate::ChunkData, seed: i64) {
 #[cfg(test)]
 mod motion_tests {
     use super::*;
+    #[test]
+    fn no_ai_mob_restores_head_independently_of_default_body_yaw() {
+        let mut mobs = Entities::default();
+        let p = DVec3::new(5.5, 7., 5.5);
+        let mut saved = Entity::new(1, EntityKind::Passive(MobKind::Sheep), p, DVec3::ZERO);
+        saved.state.yaw = 180.;
+        saved.original.insert("noAI".into(), Tag::Byte(1));
+        assert!(mobs.load(&saved.save()));
+        let mut world = World::new(12345, crate::WorldType::Flat);
+        world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+        mobs.tick(
+            &world,
+            p - DVec3::Y,
+            &mut Inventory::default(),
+            &RegistryBundle::default(),
+        );
+        let sheep = mobs.render_states().next().unwrap();
+        assert_eq!(sheep.position, p);
+        assert_eq!(sheep.body_yaw, 0.);
+        assert_eq!(sheep.head_yaw, 180.);
+    }
+
+    #[test]
+    fn passive_walking_body_keeps_its_course_past_a_player() {
+        let mut world = World::new(12345, crate::WorldType::Flat);
+        world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+        let start = DVec3::new(8.5, 7., 5.5);
+        let mut sheep = Entity::new(1, EntityKind::Passive(MobKind::Sheep), start, DVec3::ZERO);
+        sheep.wander = 100;
+        sheep.grounded = true;
+        sheep.original.insert("BtaRustMoving".into(), Tag::Byte(1));
+        let player_behind = start - DVec3::Z * 2.;
+        for _ in 0..20 {
+            sheep.wander_step(&world);
+            sheep.advance(&world, player_behind, sheep.bounds(), true);
+        }
+        assert!(sheep.state.position.z > start.z + 2.);
+        assert!(sheep.state.body_yaw.abs() < 1.);
+        assert!(sheep.state.head_yaw.abs() < 1.);
+    }
+
+    #[test]
+    fn ice_reduces_mob_acceleration_and_retains_more_velocity() {
+        let mut world = World::new(12345, crate::WorldType::Flat);
+        world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+        let pos = DVec3::new(5.5, 7., 5.5);
+        let ground = crate::BlockPos::from_coords([5.5, 6., 5.5]);
+        world.set_block(ground, crate::ids::STONE, 0);
+        let stone = mob_acceleration(&world, pos, true, 0.065);
+        let stone_drag = mob_movement_scale(&world, pos, true);
+        world.set_block(ground, crate::ids::ICE, 0);
+        let ice = mob_acceleration(&world, pos, true, 0.065);
+        let ice_drag = mob_movement_scale(&world, pos, true);
+        assert!((ice / stone - (0.6_f64 / 0.98).powi(3)).abs() < 1e-6);
+        assert!(ice_drag > stone_drag);
+        assert!(ice / f64::from(1. - ice_drag) < stone / f64::from(1. - stone_drag));
+    }
+
     #[test]
     fn walking_mobs_clear_a_block_and_render_between_ticks() {
         let mut world = World::new(12345, crate::WorldType::Flat);

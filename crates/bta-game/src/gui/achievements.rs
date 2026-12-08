@@ -117,6 +117,13 @@ impl Achievements {
         out
     }
 
+    pub(crate) fn wipe(&mut self) {
+        self.unlocked.clear();
+        self.stats.clear();
+        self.toasts.clear();
+        self.save();
+    }
+
     fn save(&self) {
         if let Some(p) = &self.path
             && let Ok(json) = serde_json::to_vec(&self.unlocked)

@@ -1,4 +1,5 @@
 mod entities;
+mod feedback;
 mod interaction;
 mod inventory;
 mod machines;

@@ -244,8 +244,33 @@ impl GuiState {
         let mp = [cx - 100.0, y + 24.0, 200.0, 20.0];
         ui.button(mp, "Multiplayer", false);
         let mp_hover = ui.hovered(mp);
+        // `ScreenMainMenu` button 3 opens Options on `OptionsPages.ASSET_PACKS`; the
+        // cache screen stays the way in while the assets are not prepared.
         if ui.button([cx - 100.0, y + 48.0, 200.0, 20.0], "Asset Packs", true) {
-            self.push(Screen::AssetPacks);
+            if ready {
+                self.open_options(super::options::Page::AssetPacks);
+            } else {
+                self.push(Screen::AssetPacks);
+            }
+        }
+        // Button 9 (`button_language`) opens `OptionsPages.LANGUAGE`.
+        let lang = [cx + 104.0, y + 84.0, 20.0, 20.0];
+        let tex = if ui.hovered(lang) {
+            "gui/sprites/misc/button_language_highlighted.png"
+        } else {
+            "gui/sprites/misc/button_language.png"
+        };
+        let lang_clicked = match sheets::pixel_sprite(ctx.assets, tex) {
+            Some(sprite) => {
+                ui.pixel_sprite(&sprite, lang[0], lang[1], 1.0);
+                let hit = ui.clicked(lang);
+                ui.clicks += u32::from(hit);
+                hit
+            }
+            None => ui.button(lang, "", true),
+        };
+        if lang_clicked {
+            self.open_options(super::options::Page::LanguagePacks);
         }
         if ui.button([cx - 100.0, y + 84.0, 98.0, 20.0], "Options...", true) {
             self.push(Screen::Options);

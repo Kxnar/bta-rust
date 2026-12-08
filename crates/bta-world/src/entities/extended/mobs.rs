@@ -129,6 +129,12 @@ pub(super) fn tick_flying_mob(e: &mut Entity<WorldEntityKind>, world: &World) {
         e.wander = e.rng.next_int_bounded(5) as u32 + 2;
     }
     e.wander -= 1;
+    if e.state.kind == WorldEntityKind::Mob(MobSpecies::Butterfly)
+        && (e.velocity.x != 0. || e.velocity.z != 0.)
+    {
+        // MobButterfly.updateAI and MobRendererButterfly use positive yaw toward +X.
+        e.state.yaw = e.velocity.x.atan2(e.velocity.z).to_degrees() as f32;
+    }
     e.state.position += move_body(world, e.ext_bounds(), e.velocity, false, 0.).delta;
     e.velocity *= 0.91;
 }

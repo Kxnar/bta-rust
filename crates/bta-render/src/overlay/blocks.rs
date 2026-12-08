@@ -67,10 +67,9 @@ pub(super) fn block_entities(
         let basis =
             Mat4::from_translation(p + Vec3::Y * 0.5) * Mat4::from_scale(Vec3::splat(scale));
         // EntityRendererFallingSand / TNT draw the block model, centred on the entity.
-        let geometry = cache
-            .geometry
-            .entry((block, meta))
-            .or_insert_with(|| crate::mesher::item_vertices(assets, &cache.table, block, meta));
+        let geometry = cache.geometry.entry((block, meta)).or_insert_with(|| {
+            crate::mesher::item_vertices(assets, &cache.table, block, meta, cache.leaves_quality)
+        });
         out.extend(geometry.iter().map(|v| OverlayVertex {
             p: basis.transform_point3(Vec3::from(v.pos) - 0.5).to_array(),
             uv: v.uv,
@@ -176,10 +175,13 @@ pub(super) fn sign_text(
     out: &mut Vec<OverlayVertex>,
     effects: &FrameEffects,
     assets: &PreparedAssets,
+    font: bta_assets::FontChoice,
     sample_light: &impl Fn(Vec3) -> u8,
 ) {
     for te in &effects.tile_entities {
         let TileEntityKind::Sign {
+            ink,
+            glowing,
             lines,
             wall,
             rotation,
@@ -194,27 +196,50 @@ pub(super) fn sign_text(
         let center_y = if *wall { 13. } else { 20. };
         let px = 16. / 60.;
         let z = 1.05;
-        let f = flags::FONT | flags::lit(lit);
+        let f = flags::FONT | flags::lit(if *glowing { 0xff } else { lit });
+        let [r, g, b, _] = assets.sign_colors[usize::from(*ink).min(15)];
+        let boost = if *glowing { 96 } else { 0 };
+        let color = [
+            r.saturating_add(boost),
+            g.saturating_add(boost),
+            b.saturating_add(boost),
+            255,
+        ];
+        let border = [color[0] / 4, color[1] / 4, color[2] / 4, 255];
         for (row, line) in lines.iter().enumerate() {
-            let width = crate::ui::measure_text(&assets.font, line, 1.);
+            let width = crate::ui::measure_text(assets, font, line, 1.);
             let mut x = -width / 2.;
             let top = row as f32 * 10. - lines.len() as f32 * 5.;
             for ch in line.chars() {
-                let Some(g) = crate::ui::glyph(&assets.font, ch) else {
+                let Some(g) = crate::ui::glyph(assets, font, ch) else {
                     continue;
                 };
                 if g.width_px > 0. {
                     let (x0, x1) = (x * px, (x + g.width_px) * px);
                     let (y0, y1) = (center_y - top * px, center_y - (top + g.height_px) * px);
-                    let pt = |x: f32, y: f32| root.transform_point3(Vec3::new(x, y, z));
-                    push_quad(
-                        out,
-                        [pt(x0, y1), pt(x1, y1), pt(x1, y0), pt(x0, y0)],
-                        [[g.u0, g.v1], [g.u1, g.v1], [g.u1, g.v0], [g.u0, g.v0]],
-                        [0, 0, 0, 255],
-                        u32::from(g.page),
-                        f,
-                    );
+                    let mut draw = |dx: f32, dy: f32, color| {
+                        let pt = |x: f32, y: f32| {
+                            root.transform_point3(Vec3::new(x + dx * px, y + dy * px, z))
+                        };
+                        push_quad(
+                            out,
+                            [pt(x0, y1), pt(x1, y1), pt(x1, y0), pt(x0, y0)],
+                            [[g.u0, g.v1], [g.u1, g.v1], [g.u1, g.v0], [g.u0, g.v0]],
+                            color,
+                            u32::from(g.page),
+                            f,
+                        );
+                    };
+                    if *glowing && effects.fancy_sign_outlines {
+                        for dx in -1..=1 {
+                            for dy in -1..=1 {
+                                if dx != 0 || dy != 0 {
+                                    draw(dx as f32, dy as f32, border);
+                                }
+                            }
+                        }
+                    }
+                    draw(0., 0., color);
                 }
                 x += g.advance_px;
             }

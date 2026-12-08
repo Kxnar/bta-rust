@@ -81,3 +81,20 @@ struct Horizon {
 @fragment fn sunrise_fs(i: Horizon) -> @location(0) vec4f {
     return i.color;
 }
+
+@group(0) @binding(18) var aurora_texture: texture_2d<f32>;
+@group(0) @binding(6) var aurora_sampler: sampler;
+struct AuroraVertex {
+    @builtin(position) position:vec4f,
+    @location(0) color:vec4f,
+    @location(1) uv:vec2f,
+}
+@vertex fn aurora_vs(@location(0) p:vec3f,@location(1) old:vec3f,@location(2) color:vec4f,@location(3) prev:vec4f,@location(4) uv:vec2f)->AuroraVertex {
+    let t = g.aurora.y;
+    var clip=g.vp*vec4f(mix(old,p,t)+vec3f(g.camera_distance.x,0.,g.camera_distance.z),1.);
+    clip.z=0.;
+    return AuroraVertex(clip,mix(prev,color,t)*vec4f(1.,1.,1.,g.aurora.x),uv);
+}
+@fragment fn aurora_fs(v:AuroraVertex)->@location(0) vec4f {
+    return textureSample(aurora_texture,aurora_sampler,v.uv)*v.color;
+}

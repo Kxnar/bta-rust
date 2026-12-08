@@ -55,6 +55,25 @@ impl Sim {
     pub fn stats(&self) -> &BTreeMap<String, i64> {
         &self.progress.stats
     }
+    pub fn clear_stats(&mut self) {
+        self.progress = Progress::default();
+    }
+
+    /// The Debug page adds one to each zero-valued stat, keeping existing counts.
+    pub fn unlock_all_stats(&mut self) {
+        for stat in &self.registry.stats {
+            let count = self.progress.stats.entry(stat.key.clone()).or_default();
+            if *count == 0 {
+                *count = 1;
+            }
+        }
+        for achievement in &self.registry.achievements {
+            if self.progress.unlocked.insert(achievement.id.clone()) {
+                self.progress.toasts.push(achievement.id.clone());
+            }
+        }
+    }
+
     pub fn drain_achievement_toasts(&mut self) -> Vec<String> {
         std::mem::take(&mut self.progress.toasts)
     }

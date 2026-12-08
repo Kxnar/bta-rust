@@ -67,12 +67,18 @@ pub(crate) fn render(
     open_chest: Option<BlockPos>,
 ) -> Vec<TileEntityRender> {
     let t = sim.ticks as f32 + partial;
-    sim.tile_entities()
-        .filter_map(|(pos, c)| {
+    sim.world
+        .tile_entities_with_data()
+        .filter_map(|(pos, c, tag)| {
             let id = sim.world.block(pos);
             let meta = sim.world.meta(pos);
             let kind = match c {
                 Container::Sign(lines) if is_sign(id) => TileEntityKind::Sign {
+                    ink: tag
+                        .get_int("Color")
+                        .filter(|n| (0..=15).contains(n))
+                        .unwrap_or(15) as u8,
+                    glowing: tag.get_byte("Glowing").is_some_and(|n| n != 0),
                     lines,
                     wall: matches!(id, SIGN_WALL | SIGN_WALL_PAINTED),
                     rotation: meta & 15,
@@ -89,6 +95,27 @@ pub(crate) fn render(
                     lid_angle: if open_chest == Some(pos) { 1.0 } else { 0.0 },
                     facing: meta & 3,
                     double: (meta >> 2) & 3 != 0,
+                },
+                Container::Statue { pose, armor, .. } => TileEntityKind::Statue {
+                    material: match id {
+                        1010 => "stone",
+                        1012 => "basalt",
+                        1014 => "limestone",
+                        1016 => "granite",
+                        1018 => "marble",
+                        1020 => "pigman",
+                        1075 => "slate",
+                        1077 => "permafrost",
+                        1079 => "netherrack",
+                        1081 => "gloomstone",
+                        _ => return None,
+                    },
+                    facing: meta & 15,
+                    pose,
+                    armor: armor.map(|stack| {
+                        stack
+                            .and_then(|item| super::effects::armor_material(&sim.registry, item.id))
+                    }),
                 },
                 Container::Flag { pixels, colors, .. } if id == FLAG => TileEntityKind::Flag {
                     facing: meta & 15,
@@ -107,6 +134,61 @@ mod tests {
     use super::*;
     use crate::gui::machines::{SIGN_LINE_LIMIT, set_sign, sign};
     use bta_world::{World, WorldType};
+
+    #[test]
+    fn statue_lower_halves_render_their_material_and_saved_pose() {
+        let mut sim = Sim::new(World::new(5, WorldType::Flat)).unwrap();
+        sim.world
+            .ensure_chunk(bta_world::ChunkPos { x: 0, z: 0 })
+            .unwrap();
+        let statues = [
+            (1010, "stone"),
+            (1012, "basalt"),
+            (1014, "limestone"),
+            (1016, "granite"),
+            (1018, "marble"),
+            (1020, "pigman"),
+            (1075, "slate"),
+            (1077, "permafrost"),
+            (1079, "netherrack"),
+            (1081, "gloomstone"),
+        ];
+        for (i, &(id, _)) in statues.iter().enumerate() {
+            let pos = BlockPos {
+                x: i as i32,
+                y: 10,
+                z: 3,
+            };
+            assert!(sim.world.set_block(pos, id, i as u8));
+            assert!(
+                sim.world
+                    .set_block(BlockPos { y: 11, ..pos }, id + 1, i as u8)
+            );
+            assert!(sim.world.set_container(
+                pos,
+                Container::Statue {
+                    pose: (i % 9) as u8,
+                    armor: [None; 4],
+                    held: None,
+                }
+            ));
+        }
+        let rendered = render(&sim, 0.0, None);
+        assert_eq!(rendered.len(), statues.len());
+        for te in rendered {
+            let i = te.pos.x as usize;
+            assert_eq!(te.pos.y, 10);
+            assert_eq!(
+                te.kind,
+                TileEntityKind::Statue {
+                    material: statues[i].1,
+                    facing: i as u8,
+                    pose: (i % 9) as u8,
+                    armor: [None; 4],
+                }
+            );
+        }
+    }
 
     #[test]
     fn signs_and_spawners_render_from_sim() {

@@ -6,6 +6,7 @@
 //! entities and tile entities, and [`camera`]/[`zoom`] shape the view.
 
 pub(crate) mod camera;
+pub(crate) mod debug;
 pub(crate) mod effects;
 pub(crate) mod entities;
 pub(crate) mod particles;

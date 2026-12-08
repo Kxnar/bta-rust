@@ -132,7 +132,7 @@ fn distribute_gather_and_close() {
         &mut st,
         MenuOp::Distribute {
             slots,
-            right: false,
+            mode: DragMode::Even,
         },
         &mut s,
         &book,
@@ -178,4 +178,71 @@ fn creative_palette() {
         true,
     );
     assert_eq!(s.inventory.slots[0].map(|c| c.count), Some(64));
+    let data = bta_core::nbt::NbtTag::compound([
+        (
+            "State",
+            bta_core::nbt::NbtTag::String("minecraft:water".into()),
+        ),
+        ("Charges", bta_core::nbt::NbtTag::Int(3)),
+    ]);
+    let filled = ItemStack::from_item_data(16563, 1, 0, Some(&data));
+    click(
+        &mut st,
+        &mut s,
+        SlotRef::Palette(filled),
+        Button::Left,
+        false,
+    );
+    assert_eq!(st.cursor, Some(filled));
+}
+
+#[test]
+fn drag_plan_matches_java_preview_and_commit() {
+    let mut s = sim();
+    let book = RecipeBook::build(&s.registry);
+    let kind = MenuKind::Player;
+    let c = ItemStack::new(3, 10);
+    // Even: 10 / 3 = 3 each, 1 left on the cursor; an existing 62 only takes 2.
+    let slots = [
+        (SlotRef::Inv(9), None),
+        (SlotRef::Inv(10), Some(ItemStack::new(3, 62))),
+        (SlotRef::Inv(11), None),
+    ];
+    let (placed, left) = drag_plan(kind, &s, c, &slots, DragMode::Even);
+    assert_eq!(
+        placed,
+        vec![
+            (SlotRef::Inv(9), ItemStack::new(3, 3)),
+            (SlotRef::Inv(10), ItemStack::new(3, 64)),
+            (SlotRef::Inv(11), ItemStack::new(3, 3)),
+        ]
+    );
+    assert_eq!(left, Some(ItemStack::new(3, 2)));
+    // A foreign stack and the craft output never take part.
+    let slots = [
+        (SlotRef::Inv(9), Some(ItemStack::new(4, 1))),
+        (SlotRef::CraftOut, None),
+        (SlotRef::Inv(11), None),
+    ];
+    let (placed, left) = drag_plan(kind, &s, c, &slots, DragMode::One);
+    assert_eq!(placed, vec![(SlotRef::Inv(11), ItemStack::new(3, 1))]);
+    assert_eq!(left, Some(ItemStack::new(3, 9)));
+    // Creative middle drag fills to a full stack and clears the cursor.
+    let mut st = MenuState {
+        cursor: Some(ItemStack::new(3, 1)),
+        ..Default::default()
+    };
+    s.inventory.slots[12] = Some(ItemStack::new(3, 5));
+    apply(
+        &mut st,
+        MenuOp::Distribute {
+            slots: vec![SlotRef::Inv(12), SlotRef::Inv(13)],
+            mode: DragMode::Creative,
+        },
+        &mut s,
+        &book,
+    );
+    assert_eq!(st.cursor, None);
+    assert_eq!(s.inventory.slots[12], Some(ItemStack::new(3, 64)));
+    assert_eq!(s.inventory.slots[13], Some(ItemStack::new(3, 64)));
 }

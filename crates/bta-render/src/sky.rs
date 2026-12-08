@@ -134,7 +134,7 @@ pub(crate) struct SkyGeometry {
     pub(crate) star_vertices: u32,
     pub(crate) clouds: Stream,
     pub(crate) cloud_faces: u32,
-    region: Option<(i32, i32, i32)>,
+    region: Option<(i32, i32, i32, bool)>,
 }
 impl SkyGeometry {
     pub(crate) fn new(d: &Device, q: &Queue, assets: &bta_assets::PreparedAssets) -> Self {
@@ -187,15 +187,25 @@ impl SkyGeometry {
         img: &bta_assets::RgbaImage,
         eye: Vec3,
         a: &AtmosphereState,
-        distance: f32,
+        (distance, fancy): (f32, bool),
     ) {
-        let cx = ((eye.x + a.cloud_offset[0]) / 12.).floor() as i32;
-        let cz = ((eye.z + a.cloud_offset[1]) / 12.).floor() as i32;
-        let r = (distance / 12.).ceil().clamp(8., 64.) as i32 + 1;
-        if self.region == Some((cx, cz, r)) {
+        let cell_size = if fancy {
+            12.
+        } else {
+            2048. / img.width.max(1) as f32
+        };
+        let cx = ((eye.x + a.cloud_offset[0]) / cell_size).floor() as i32;
+        let cz = ((eye.z + a.cloud_offset[1]) / cell_size).floor() as i32;
+        let r = if fancy {
+            // RenderGlobal.meshFancyClouds covers eight cells per radial band.
+            (1 + (3. * distance).max(1.) as i32) * 8
+        } else {
+            (256. * distance / cell_size).ceil() as i32
+        };
+        if self.region == Some((cx, cz, r, fancy)) {
             return;
         }
-        self.region = Some((cx, cz, r));
+        self.region = Some((cx, cz, r, fancy));
         let opaque = |x: i32, z: i32| {
             if img.width == 0 || img.height == 0 {
                 return false;
@@ -209,6 +219,10 @@ impl SkyGeometry {
         for z in cz - r..=cz + r {
             for x in cx - r..=cx + r {
                 if !opaque(x, z) {
+                    continue;
+                }
+                if !fancy {
+                    faces.push([x, z, 6]);
                     continue;
                 }
                 for (dir, exposed) in [

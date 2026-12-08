@@ -2,7 +2,21 @@
 
 use super::*;
 
-pub(crate) fn hand_pose(world: &FrameWorld<'_>, arm: bool) -> Mat4 {
+/// First-person arm (`arm`) or held-item transform. `left_handed` is
+/// `PlayerConfig.isLeftHand()`: `ItemRenderer` / `ItemModel.renderFirstPerson`
+/// wrap the right-hand transforms in `scale(-1, 1, 1)` on both sides, which
+/// mirrors the placement and rotations without mirroring the geometry.
+pub(crate) fn hand_pose(world: &FrameWorld<'_>, arm: bool, left_handed: bool) -> Mat4 {
+    let m = right_hand_pose(world, arm);
+    if left_handed {
+        let s = Mat4::from_scale(Vec3::new(-1., 1., 1.));
+        s * m * s
+    } else {
+        m
+    }
+}
+
+fn right_hand_pose(world: &FrameWorld<'_>, arm: bool) -> Mat4 {
     let s = world.swing_progress.clamp(0., 1.);
     let a = (s.sqrt() * PI).sin();
     let b = (s * PI).sin();
@@ -107,7 +121,7 @@ pub(super) fn held_item(
             id,
             layer,
             meta: world.held_item_meta,
-            base: hand_pose(world, false),
+            base: hand_pose(world, false, ctx.frame.effects.player_skin.left_handed),
             light: lit,
             hand: true,
             tint,

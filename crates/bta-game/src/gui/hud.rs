@@ -42,15 +42,12 @@ impl HudState {
     }
 }
 
-/// `GameSettings.SCREEN_PADDING` default used by BTA's HUD layouts.
-pub(crate) const HUD_PADDING: f32 = 2.0;
 /// `HudComponentHotbar` size: the 6 px page strip plus the 182 px `hotbar.png`.
 pub(crate) const HOTBAR_SIZE: [f32; 2] = [187.0, 22.0];
 
 /// Top-left of the BTA hotbar component: `LayoutAbsolute(0.5, 1.0, BOTTOM_CENTER)`,
 /// i.e. `pad + (int)(0.5 * (w - 2 pad)) - (int)(187 * 0.5)` and `h - pad - 22`.
-pub(crate) fn hotbar_origin(lw: f32, lh: f32) -> [f32; 2] {
-    let pad = HUD_PADDING;
+pub(crate) fn hotbar_origin(lw: f32, lh: f32, pad: f32) -> [f32; 2] {
     let x = pad + ((0.5 * (lw - 2.0 * pad)) as i32) as f32 - (HOTBAR_SIZE[0] * 0.5).floor();
     let y = pad + ((lh - 2.0 * pad) as i32) as f32 - HOTBAR_SIZE[1];
     [x, y]
@@ -58,16 +55,15 @@ pub(crate) fn hotbar_origin(lw: f32, lh: f32) -> [f32; 2] {
 
 /// `HudComponentCrosshair` (15x15, `LayoutAbsolute(0.5, 0.5, CENTER)`): top-left
 /// `pad + (int)(0.5 * (w - 2 pad)) - (int)(15 * 0.5)` on each axis.
-pub(crate) fn crosshair_origin(lw: f32, lh: f32) -> [f32; 2] {
-    let pad = HUD_PADDING;
+pub(crate) fn crosshair_origin(lw: f32, lh: f32, pad: f32) -> [f32; 2] {
     let axis = |v: f32| pad + ((0.5 * ((v as i32) as f32 - 2.0 * pad)) as i32) as f32 - 7.0;
     [axis(lw), axis(lh)]
 }
 
 /// `HudComponentDynamicTooltip` text top: `LayoutSnap(HOTBAR, ..., 0, -29)`, the
 /// same in survival and creative.
-pub(crate) fn held_tooltip_y(lh: f32) -> f32 {
-    lh - 59.0
+pub(crate) fn held_tooltip_y(lh: f32, pad: f32) -> f32 {
+    lh - pad - 57.0
 }
 
 /// `HudComponentHotbar`: the page strip index `((HotbarOffset + 27) % 36) / 9`.
@@ -88,14 +84,16 @@ pub(crate) fn air_bubbles(air: i32) -> (i32, i32) {
 pub(super) fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, held_alpha: f32, show_f3: bool) {
     let Some(sim) = ctx.sim else { return };
     let (lw, lh, s) = (ui.lw, ui.lh, ui.s);
+    use super::hud_layout::Part;
+    let bounds = |part: Part| part.bounds(ctx.config, lw, lh);
     if !sim.player.dead {
-        let [x, y] = crosshair_origin(lw, lh);
+        let [x, y, _, _] = bounds(Part::Crosshair);
         ui.list.crosshair_inverted(x * s, y * s, 15.0 * s);
     }
     // HudComponentHotbar.drawOrientedBackgrounds: hotbar at +5, the page strip
     // `hotbar_selector<n>` with `n = ((HotbarOffset + 27) % 36) / 9` (3 for the
     // first page) and the selection.
-    let [cx, hy] = hotbar_origin(lw, lh);
+    let [cx, hy, _, _] = bounds(Part::Hotbar);
     let hx = cx + 5.0;
     ui.sprite(UiSprite::Hotbar, hx, hy, 182.0, 22.0, WHITE);
     let strip = format!(
@@ -130,9 +128,10 @@ pub(super) fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, held_alpha: f32, s
     let survival = !sim.player.creative;
     if survival {
         let p = &sim.player;
-        let hearts_y = hy - 10.0;
+        let [hearts_x, hearts_y, _, _] = bounds(Part::Hearts);
+        let show_regen = ctx.config.option_switch("food_health_regen_overlay", true);
         for i in 0..10 {
-            let x = hx + i as f32 * 8.0;
+            let x = hearts_x + i as f32 * 8.0;
             // Hearts shake at low health (GuiIngame uses a per-tick random).
             let jitter = if p.health <= 4 {
                 ((sim.ticks as i64 * 312_871 + i as i64 * 7).rem_euclid(3) - 1) as f32
@@ -149,7 +148,7 @@ pub(super) fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, held_alpha: f32, s
             }
             // Queued food healing: preview hearts up to `health + queued`.
             let goal = (p.health + p.queued_healing()).min(20);
-            let queued = |hp: i32| hp > p.health && hp <= goal;
+            let queued = |hp: i32| show_regen && hp > p.health && hp <= goal;
             let name = match (queued(n), queued(n + 1)) {
                 (true, true) => Some("full"),
                 (false, true) => Some("half_right"),
@@ -164,7 +163,7 @@ pub(super) fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, held_alpha: f32, s
             }
         }
         if p.armor_points > 0 {
-            let y = hearts_y - 10.0;
+            let [x, y, _, _] = bounds(Part::Armor);
             for i in 0..10 {
                 let n = i * 2 + 1;
                 let sprite = if n < p.armor_points {
@@ -174,19 +173,19 @@ pub(super) fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, held_alpha: f32, s
                 } else {
                     UiSprite::ArmorEmpty
                 };
-                ui.sprite(sprite, hx + i as f32 * 8.0, y, 9.0, 9.0, WHITE);
+                ui.sprite(sprite, x + i as f32 * 8.0, y, 9.0, 9.0, WHITE);
             }
         }
         if p.air_supply < 300 {
             let (full, pop) = air_bubbles(p.air_supply);
-            let x0 = hx + 182.0 - 81.0;
+            let [x0, y, _, _] = bounds(Part::Oxygen);
             for i in 0..(full + pop).min(10) {
                 let sprite = if i < full {
                     UiSprite::AirFull
                 } else {
                     UiSprite::AirPop
                 };
-                ui.sprite(sprite, x0 + i as f32 * 8.0, hearts_y, 9.0, 9.0, WHITE);
+                ui.sprite(sprite, x0 + i as f32 * 8.0, y, 9.0, 9.0, WHITE);
             }
         }
     }
@@ -195,14 +194,71 @@ pub(super) fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, held_alpha: f32, s
         && let Some(it) = sim.displayed_item()
     {
         let name = stack_name(ctx.assets, it.id, it.meta);
-        let y = held_tooltip_y(lh);
+        let [x, y, w, _] = bounds(Part::HeldName);
         let a = (alpha.clamp(0.0, 1.0) * 255.0) as u8;
-        ui.centered(lw / 2.0, y, &name, [255, 255, 255, a]);
+        ui.centered(x + w / 2.0, y, &name, [255, 255, 255, a]);
     }
     if show_f3 {
         draw_f3(ui, ctx, sim);
     } else {
         draw_info_overlay(ui, ctx, sim);
+    }
+    if super::options::developer_mode(ctx.config) {
+        let [x, y, w, _] = bounds(Part::Log);
+        for (i, line) in super::console::recent(6).iter().enumerate() {
+            let line = ui.ellipsize(line, w);
+            ui.text(x, y + i as f32 * 10.0, &line, WHITE);
+        }
+    }
+    if super::options::subtitles_enabled(ctx.config) && !ctx.subtitles.is_empty() {
+        draw_subtitles(ui, ctx, ctx.subtitles, 255);
+    }
+}
+
+pub(super) fn draw_subtitles(
+    ui: &mut Ui<'_>,
+    ctx: &GuiContext<'_>,
+    subtitles: &[bta_audio::Subtitle],
+    opacity: u8,
+) {
+    // HudComponents.SUBTITLES is a 100x50 box with its bottom right at (1, 0.75).
+    // drawChat uses five rows at most and defaults to right and bottom alignment.
+    const ROW_HEIGHT: f32 = 9.0;
+    const MAX_ROWS: usize = 5;
+    let entries = &subtitles[..subtitles.len().min(MAX_ROWS)];
+    let lang = &ctx.assets.lang;
+    let left = ui.width("<");
+    let right = ui.width(">");
+    let widest = entries
+        .iter()
+        .map(|entry| ui.width(lang.translate(&entry.key)))
+        .fold(0.0, f32::max);
+    let width = widest + left + right + 6.0;
+    let [x, y, box_width, box_height] = super::options::subtitle_bounds(ctx.config, ui.lw, ui.lh);
+    let [horizontal, vertical] = super::options::subtitle_alignment(ctx.config);
+    let x = x + ((box_width - width).max(0.0) * horizontal).round();
+    let y = y + ((box_height - ROW_HEIGHT * entries.len() as f32).max(0.0) * vertical).round();
+    let now = Instant::now();
+    let player = ctx.sim.map(|sim| &sim.player);
+    for (idx, entry) in entries.iter().enumerate() {
+        let alpha = entry.alpha(now).min(opacity);
+        if alpha == 0 {
+            continue;
+        }
+        let y = y + (entries.len() - 1 - idx) as f32 * ROW_HEIGHT;
+        let color = [255, 255, 255, alpha];
+        ui.fill([x, y - 1.0, width, ROW_HEIGHT], [0, 0, 0, alpha / 2]);
+        ui.centered(
+            x + (width / 2.0).trunc(),
+            y,
+            lang.translate(&entry.key),
+            color,
+        );
+        match player.and_then(|p| entry.arrow(p.position.x, p.position.z, p.yaw)) {
+            Some("<") => ui.text_flat(x + 1.0, y, "<", color),
+            Some(">") => ui.text_flat(x + width - right - 1.0, y, ">", color),
+            _ => {}
+        }
     }
 }
 
@@ -438,7 +494,16 @@ fn draw_info_overlay(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
     let show_compass = creative || has_item_containing(sim, ctx.assets, "tool_compass");
     let show_clock = creative || has_item_containing(sim, ctx.assets, "tool_clock");
     let show_calendar = creative || has_item_containing(sim, ctx.assets, "tool_calendar");
-    let mut lines: Vec<String> = Vec::with_capacity(5);
+    let mut lines: Vec<String> = Vec::with_capacity(7);
+    // `VERSION_IN_OVERLAY`: `"Better than Adventure!" + TextFormatting.WHITE +
+    // Global.VERSION`, then `FPS_IN_OVERLAY`: `Minecraft.lingDebugFPS` (`"<n> fps"`).
+    if ctx.config.option_switch("show_version", false) {
+        lines.push("Better than Adventure!8.0.1".into());
+    }
+    if ctx.config.option_switch("show_fps", false) {
+        let fps = ctx.debug.map_or(0.0, |d| d.fps);
+        lines.push(format!("{} fps", fps.round() as i64));
+    }
     let p = sim.player.position;
     let on = ctx.config.overlays;
     if show_compass && on[0] {
@@ -482,9 +547,9 @@ fn draw_info_overlay(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
         }
     }
     // LayoutAbsolute(0, 0, TOP_LEFT) at SCREEN_PADDING, text inset by two pixels.
-    let o = HUD_PADDING + 2.0;
+    let [x, y, _, _] = super::hud_layout::Part::Info.bounds(ctx.config, ui.lw, ui.lh);
     for (i, line) in lines.iter().enumerate() {
-        ui.text(o, o + i as f32 * 10.0, line, WHITE);
+        ui.text(x + 2.0, y + 2.0 + i as f32 * 10.0, line, WHITE);
     }
 }
 
@@ -517,12 +582,13 @@ mod tests {
         assert_eq!(hotbar_selector_index(9), 0);
         assert_eq!(hotbar_selector_index(27), 2);
         // Measured from the Java BTA 8.0.1 flat_hud capture: component at (120, 216).
-        assert_eq!(hotbar_origin(427.0, 240.0), [120.0, 216.0]);
+        assert_eq!(hotbar_origin(427.0, 240.0, 2.0), [120.0, 216.0]);
+        assert_eq!(hotbar_origin(427.0, 240.0, 15.0), [120.0, 203.0]);
         // 1280x720 at GUI scale 3: the 15x15 crosshair at int(0.5 * w) - 7.
-        assert_eq!(crosshair_origin(427.0, 240.0), [206.0, 113.0]);
-        assert_eq!(crosshair_origin(426.0, 240.0), [206.0, 113.0]);
+        assert_eq!(crosshair_origin(427.0, 240.0, 2.0), [206.0, 113.0]);
+        assert_eq!(crosshair_origin(426.0, 240.0, 15.0), [206.0, 113.0]);
         // The held-item tooltip snaps 29 px above the hotbar top (h - 22 - 29 - 8).
-        assert_eq!(held_tooltip_y(240.0), 181.0);
+        assert_eq!(held_tooltip_y(240.0, 2.0), 181.0);
         // `drawStringCentered`: `x - width / 2` in ints (floors both parts).
         use super::super::centered_left;
         assert_eq!(centered_left(213.5, 41.0), 193.0);

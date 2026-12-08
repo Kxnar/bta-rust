@@ -197,6 +197,14 @@ impl BlockVisual {
     };
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LeavesQuality {
+    Fast,
+    Smart,
+    #[default]
+    Fancy,
+}
+
 /// O(1) `(block_id, meta) -> BlockVisual` table: `table[(block_id << 4) | meta]`.
 #[derive(Debug, Clone, Default)]
 pub struct BlockVisualLookup {
@@ -204,6 +212,7 @@ pub struct BlockVisualLookup {
     meta_masks: Vec<u8>,
     extended: FxHashMap<(usize, u8), BlockVisual>,
     pub models: Vec<BakedModel>,
+    leaf_models: FxHashMap<u16, [BlockVisual; 2]>,
     pub(crate) model_index: FxHashMap<String, u32>,
 }
 
@@ -250,6 +259,27 @@ impl BlockVisualLookup {
                 render_layer: binding.render_layer,
                 tint,
             };
+            if binding.model_class.contains("BlockModelGenericLeaves")
+                && let Some(prefix) = binding
+                    .json_model
+                    .as_deref()
+                    .and_then(|s| s.strip_suffix("_fancy"))
+            {
+                let alternatives = ["fast", "smart"].map(|variant| {
+                    let model =
+                        lookup.intern_model(Some(&format!("{prefix}_{variant}")), models, atlas);
+                    if model == NO_MODEL {
+                        return base;
+                    }
+                    let layer = lookup.models[model as usize].particle_layer;
+                    BlockVisual {
+                        model,
+                        side_layers: [layer; 6],
+                        ..base
+                    }
+                });
+                lookup.leaf_models.insert(binding.block_id, alternatives);
+            }
             let row = (binding.block_id as usize) << 4;
             for meta in 0..16u8 {
                 lookup.table[row | meta as usize] = base;
@@ -261,6 +291,23 @@ impl BlockVisualLookup {
             }
         }
         lookup
+    }
+
+    /// BlockModelGenericLeaves uses the fancy model for standalone Smart items.
+    pub fn for_quality(
+        &self,
+        id: u16,
+        meta: u8,
+        quality: LeavesQuality,
+        standalone: bool,
+    ) -> &BlockVisual {
+        if quality != LeavesQuality::Fancy
+            && !(standalone && quality == LeavesQuality::Smart)
+            && let Some(models) = self.leaf_models.get(&id)
+        {
+            return &models[usize::from(quality == LeavesQuality::Smart)];
+        }
+        self.get(usize::from(id), meta)
     }
 
     fn intern_model(

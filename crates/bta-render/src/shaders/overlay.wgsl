@@ -24,6 +24,7 @@ struct Overlay {
     @location(2) @interpolate(flat) layer: u32,
     @location(3) @interpolate(flat) flags: u32,
     @location(4) rel: vec3f,
+    @location(5) @interpolate(flat) skin_tint: vec3f,
 }
 
 fn overlay_position(p: vec4f, flags: u32) -> vec4f {
@@ -43,7 +44,7 @@ fn overlay_position(p: vec4f, flags: u32) -> vec4f {
 
 @vertex fn overlay_vs(@location(0) p: vec3f, @location(1) color: vec4f, @location(2) uv: vec2f,
                       @location(3) layer: u32, @location(4) flags: u32) -> Overlay {
-    return Overlay(overlay_position(vec4f(p, 1.), flags), color, uv, layer, flags, p - g.camera_distance.xyz);
+    return Overlay(overlay_position(vec4f(p, 1.), flags), color, uv, layer, flags, p - g.camera_distance.xyz, vec3f(1.));
 }
 
 struct BonePose {
@@ -65,7 +66,7 @@ struct BonePose {
     let shade = min(1., 0.5 + 0.5 * (max(0., dot(n, key)) + max(0., dot(n, fill))));
     let flags = (pose.flags.x & 0xffffu) | (u32(round(255. * shade)) << 16u);
     let tint = unpack4x8unorm(pose.flags.y);
-    return Overlay(overlay_position(world, flags), tint, uv, layer, flags, world.xyz - g.camera_distance.xyz);
+    return Overlay(overlay_position(world, flags), tint, uv, layer, flags, world.xyz - g.camera_distance.xyz, unpack4x8unorm(pose.flags.z).rgb);
 }
 
 fn shade_overlay(i: Overlay, blend: bool) -> vec4f {
@@ -75,7 +76,7 @@ fn shade_overlay(i: Overlay, blend: bool) -> vec4f {
     var tex: vec4f;
     var overlay = vec4f(0.);
     if (i.flags & SKIN) != 0u {
-        tex = textureSampleLevel(skins, samp, i.uv, i32(i.layer), 0.);
+        tex = textureSampleLevel(skins, samp, i.uv, i32(i.layer), 0.) * vec4f(i.skin_tint, 1.);
         overlay = i.color;
     } else if (i.flags & MISC) != 0u {
         tex = textureSampleLevel(misc, samp, fract(i.uv), i32(i.layer), 0.) * i.color;

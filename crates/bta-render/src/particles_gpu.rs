@@ -10,7 +10,11 @@ use bta_assets::PreparedAssets;
 use glam::Vec3;
 
 /// Billboard texture, flags and tint for one particle.
-fn appearance(p: &Particle, assets: &PreparedAssets) -> (u32, [[f32; 2]; 4], u32, [f32; 4]) {
+fn appearance(
+    p: &Particle,
+    assets: &PreparedAssets,
+    slimeball_layer: u16,
+) -> (u32, [[f32; 2]; 4], u32, [f32; 4]) {
     let full = [[0., 1.], [1., 1.], [1., 0.], [0., 0.]];
     let age = p.age.clamp(0., 0.999);
     let frames = |base: u32, n: u32| base + ((age * n as f32) as u32).min(n - 1);
@@ -18,17 +22,26 @@ fn appearance(p: &Particle, assets: &PreparedAssets) -> (u32, [[f32; 2]; 4], u32
     let glow = flags::MISC | flags::FULLBRIGHT;
     let c = p.color;
     match p.kind {
-        ParticleKind::BlockBreak { block, meta, piece } => {
+        ParticleKind::BlockBreak {
+            block,
+            meta,
+            uv_offset,
+        } => {
             let layer = u32::from(assets.visuals.get(block as usize, meta).side_layers[2]);
-            // EntityDiggingFX: a quarter-tile square at a random 4x4 jitter.
-            let (ju, jv) = (f32::from(piece & 3) / 4., f32::from((piece >> 2) & 3) / 4.);
-            let (u1, v1) = (ju + 0.25, jv + 0.25);
-            (layer, [[ju, v1], [u1, v1], [u1, jv], [ju, jv]], 0, c)
+            let lo = uv_offset;
+            let hi = lo + 0.25;
+            (layer, [[lo, hi], [hi, hi], [hi, lo], [lo, lo]], 0, c)
         }
         // ParticleSmoke counts its frame down from 7 to 0.
-        ParticleKind::Smoke | ParticleKind::LargeSmoke => {
+        ParticleKind::Smoke | ParticleKind::LargeSmoke | ParticleKind::DeathPuff => {
             (misc::PUFF + 7 - frames(0, 8), full, misc_flags, c)
         }
+        ParticleKind::SlimeChunk { uv: [u, v] } => (
+            u32::from(slimeball_layer),
+            [[u, v + 0.25], [u + 0.25, v + 0.25], [u + 0.25, v], [u, v]],
+            0,
+            c,
+        ),
         ParticleKind::Explosion => (frames(misc::PUFF_LARGE, 4), full, misc_flags, c),
         ParticleKind::Flame => (misc::FIRE, full, glow, c),
         // ParticleLava: ICON_BUBBLE_LAVA, calcBrightness = 1.
@@ -83,6 +96,7 @@ pub(crate) fn particles(
     eye: Vec3,
     forward: Vec3,
     assets: &PreparedAssets,
+    slimeball_layer: u16,
     light: &impl Fn(Vec3) -> u8,
 ) {
     if list.is_empty() {
@@ -104,7 +118,7 @@ pub(crate) fn particles(
     for (_, i) in order {
         let p = &list[i];
         let pos = p.pos.as_vec3();
-        let (layer, uv, extra_flags, color) = appearance(p, assets);
+        let (layer, uv, extra_flags, color) = appearance(p, assets, slimeball_layer);
         let s = p.size.max(0.001);
         let (r, u) = (right * s, up * s);
         let lit = light(pos);

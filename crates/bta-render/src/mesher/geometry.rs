@@ -22,7 +22,7 @@ impl BlockMesh<'_> {
         shade: [u8; 4],
         tint: u32,
     ) {
-        let mut base = Vec3::from_array(self.p.map(|x| x as f32));
+        let mut base = Vec3::from_array(self.p.map(|x| x as f32)) + self.model_offset;
         if self.visual.archetype == Archetype::Torch && (1..=4).contains(&self.meta) {
             let wall = [Vec3::NEG_X, Vec3::X, Vec3::NEG_Z, Vec3::Z][(self.meta - 1) as usize];
             base += wall * 0.5 + Vec3::Y * (3.5 / 16.);
@@ -36,7 +36,9 @@ impl BlockMesh<'_> {
             pos: (base + points[i] / 16.).to_array(),
             uv: uv[i],
             tex_layer: layer.into(),
-            light_and_shade: u32::from(lights[i]) | u32::from(shade[i]) << 8,
+            light_and_shade: u32::from(lights[i])
+                | u32::from(shade[i]) << 8
+                | (u32::from(self.visual.archetype == Archetype::Cross) << 16),
             tint_rgba: tint | 0xff000000,
         }));
     }
@@ -45,7 +47,7 @@ impl BlockMesh<'_> {
             lo,
             hi,
             dir,
-            face,
+            mut face,
             rotation,
             shaded,
             ambient,
@@ -53,6 +55,9 @@ impl BlockMesh<'_> {
         } = desc;
         if face.cull_face.is_some_and(|d| self.hidden(d as usize)) {
             return;
+        }
+        if let Some(layer) = self.connected_glass_layer(dir) {
+            face.layer = layer;
         }
         let [axis, u, v] = AXES[dir];
         let mut anchor = lo;
@@ -76,15 +81,13 @@ impl BlockMesh<'_> {
         let (mut lights, mut occlusion) = if ambient && shaded && self.smooth_lighting {
             let (outer_light, outer_ao) = smooth(&self.scratch.cells, front, dir);
             let (light, ao) = if outer {
-                (outer_light, outer_ao.map(f32::from))
+                (outer_light, outer_ao)
             } else {
                 let (inner_light, inner_ao) = smooth(&self.scratch.cells, idx, dir);
                 (
                     inner_light,
                     std::array::from_fn(|i| {
-                        f32::from(outer_ao[i])
-                            + depth.clamp(0., 1.)
-                                * (f32::from(inner_ao[i]) - f32::from(outer_ao[i]))
+                        outer_ao[i] + depth.clamp(0., 1.) * (inner_ao[i] - outer_ao[i])
                     }),
                 )
             };
@@ -195,6 +198,43 @@ impl BlockMesh<'_> {
             );
         }
     }
+    /// `BlockModelGlass.getBlockTexture` with `CONNECTED_GLASS`: a 4-bit mask of
+    /// same-block neighbours (1 up, 2 down, 4 left, 8 right as seen from outside
+    /// the face; top and bottom faces use north as up and west as left).
+    fn connected_glass_layer(&self, dir: usize) -> Option<u16> {
+        const NAMES: [&str; 16] = [
+            "none",
+            "up",
+            "down",
+            "up_down",
+            "left",
+            "up_left",
+            "down_left",
+            "up_down_left",
+            "right",
+            "up_right",
+            "down_right",
+            "up_down_right",
+            "left_right",
+            "up_left_right",
+            "down_left_right",
+            "up_down_left_right",
+        ];
+        let prefix = match self.id {
+            GLASS => "glass",
+            GLASS_TINTED => "glass_tinted",
+            _ => return None,
+        };
+        if !self.connected_glass || self.item {
+            return None;
+        }
+        let mask = connected_glass_mask(dir, |d| self.neighbor(d).id == self.id);
+        let layer = self
+            .assets
+            .atlas
+            .layer(&format!("minecraft:block/{prefix}/{}", NAMES[mask]));
+        (layer != 0).then_some(layer)
+    }
     pub(super) fn cuboid(&mut self, lo: [f32; 3], hi: [f32; 3], rot: Option<(Vec3, Quat, Vec3)>) {
         for (dir, [axis, _, _]) in AXES.into_iter().enumerate() {
             let edge = if dir % 2 == 0 {
@@ -304,9 +344,11 @@ impl BlockMesh<'_> {
         match v.archetype {
             Empty => return,
             Cross | Fire => {
-                for (a, b) in [(0., 16.), (16., 0.)] {
+                let inset = if v.archetype == Cross { 0.8 } else { 0. };
+                let end = 16. - inset;
+                for (a, b) in [(inset, end), (end, inset)] {
                     self.custom(
-                        [[0., 0., a], [16., 0., b], [16., 16., b], [0., 16., a]]
+                        [[inset, 0., a], [end, 0., b], [end, 16., b], [inset, 16., a]]
                             .map(Vec3::from_array),
                         [[0., 1.], [1., 1.], [1., 0.], [0., 0.]],
                         v.side_layers[1],
@@ -440,24 +482,30 @@ impl BlockMesh<'_> {
                 let b = Vec3::from(e.to);
                 let lo = a.min(b);
                 let hi = a.max(b);
-                let rotation = e
-                    .rotation
-                    .as_ref()
-                    .map(|r| {
-                        let axis = [Vec3::X, Vec3::Y, Vec3::Z][r.axis as usize];
-                        let angle = r.angle.to_radians();
-                        let scale = if r.rescale {
-                            axis + (Vec3::ONE - axis) / angle.cos().abs().max(0.01)
-                        } else {
-                            Vec3::ONE
-                        };
-                        (
-                            Vec3::from(r.origin),
-                            Quat::from_axis_angle(axis, angle),
-                            scale,
-                        )
-                    })
-                    .or(torch_rot);
+                // The Smart leaf model's second cuboid reverses the X axis to
+                // expose an inside-facing surface with the same UV layout.
+                let mirrored_leaf = (290..=300).contains(&self.id) && a.x > b.x;
+                let rotation = if mirrored_leaf {
+                    Some(((lo + hi) * 0.5, Quat::IDENTITY, Vec3::new(-1., 1., 1.)))
+                } else {
+                    e.rotation
+                        .as_ref()
+                        .map(|r| {
+                            let axis = [Vec3::X, Vec3::Y, Vec3::Z][r.axis as usize];
+                            let angle = r.angle.to_radians();
+                            let scale = if r.rescale {
+                                axis + (Vec3::ONE - axis) / angle.cos().abs().max(0.01)
+                            } else {
+                                Vec3::ONE
+                            };
+                            (
+                                Vec3::from(r.origin),
+                                Quat::from_axis_angle(axis, angle),
+                                scale,
+                            )
+                        })
+                        .or(torch_rot)
+                };
                 for (dir, face) in e.faces.iter().enumerate() {
                     if let Some(face) = face {
                         self.face(FaceDesc {
@@ -492,6 +540,24 @@ impl BlockMesh<'_> {
             }
         }
     }
+}
+/// `Blocks.GLASS_TINTED`.
+const GLASS_TINTED: u16 = 191;
+/// Neighbour directions (`[up, down, left, right]`) `BlockModelGlass` checks for
+/// each face; bit `i` of the result is set when direction `i` is the same block.
+pub(super) fn connected_glass_mask(dir: usize, same: impl Fn(usize) -> bool) -> usize {
+    // Directions: 0 down, 1 up, 2 north, 3 south, 4 west, 5 east.
+    let sides = match dir {
+        2 => [1, 0, 5, 4],
+        3 => [1, 0, 4, 5],
+        4 => [1, 0, 2, 3],
+        5 => [1, 0, 3, 2],
+        _ => [2, 3, 4, 5],
+    };
+    sides
+        .into_iter()
+        .enumerate()
+        .fold(0, |m, (bit, d)| m | usize::from(same(d)) << bit)
 }
 /// Post-and-rail fences (`BlockModelFence`); gates and thin fences differ.
 fn is_post_fence(id: u16) -> bool {

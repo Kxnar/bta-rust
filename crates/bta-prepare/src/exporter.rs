@@ -41,6 +41,41 @@ pub fn find_java() -> Result<JavaTools> {
     }
 }
 
+/// Launch the separate Swing seed viewer used by the Java Debug menu.
+pub fn launch_seed_viewer(
+    manifest: &bta_core::registry::PreparedManifest,
+    data_dir: &Path,
+) -> Result<()> {
+    let jar = Path::new(&manifest.jar_path);
+    anyhow::ensure!(
+        super::sha256_file(jar)? == manifest.jar_sha256,
+        "the prepared BTA client JAR has changed"
+    );
+    let cfg = crate::DiscoveryConfig::default();
+    let discovery = crate::discover(&cfg)?;
+    let source = discovery
+        .candidates
+        .iter()
+        .find(|candidate| candidate.path == jar);
+    let libraries = match source {
+        Some(source) => source.exporter_classpath(jar, cfg.prism_root.as_deref())?,
+        None => vec![],
+    };
+    std::fs::create_dir_all(data_dir)?;
+    let mut child = Command::new(find_java()?.java)
+        .args(["-cp"])
+        .arg(classpath(jar, &libraries, None))
+        .args(["org.useless.seedviewer.SeedViewerMain", "-main", "false"])
+        .current_dir(data_dir)
+        .stdin(Stdio::null())
+        .spawn()
+        .context("launching BTA Seed Viewer")?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 fn classpath(jar: &Path, extra: &[PathBuf], classes: Option<&Path>) -> std::ffi::OsString {
     let mut parts: Vec<PathBuf> = vec![jar.to_path_buf()];
     parts.extend(extra.iter().cloned());

@@ -52,12 +52,20 @@ pub(crate) struct UiInput {
     pub(crate) tab: bool,
     pub(crate) shift: bool,
     pub(crate) ctrl: bool,
+    /// The `description` binding (`KEY_DESCRIPTION`, Left Ctrl) is held.
+    pub(crate) description: bool,
     pub(crate) right_down: bool,
     pub(crate) middle_pressed: bool,
+    /// Middle button held.
+    pub(crate) middle_down: bool,
     /// Number key 1-9 (as 0..9) pressed this frame.
     pub(crate) hotbar_key: Option<u8>,
     /// The drop key pressed this frame.
     pub(crate) drop_key: bool,
+    pub(crate) sort_key: bool,
+    pub(crate) controller_quick_move: bool,
+    pub(crate) hud_select_down: bool,
+    pub(crate) hud_fast_down: bool,
     /// Arrow keys this frame.
     pub(crate) key_up: bool,
     pub(crate) key_down: bool,
@@ -79,6 +87,8 @@ impl UiInput {
         self.middle_pressed = false;
         self.hotbar_key = None;
         self.drop_key = false;
+        self.sort_key = false;
+        self.controller_quick_move = false;
         self.key_up = false;
         self.key_down = false;
         self.key = None;
@@ -118,11 +128,14 @@ pub(crate) struct Ui<'a> {
     pub(crate) input: &'a UiInput,
     /// Cursor in logical pixels.
     pub(crate) mouse: [f32; 2],
+    pub(crate) tooltip_styles: &'a [bta_assets::TooltipStyle],
+    pub(crate) tooltip_style: usize,
     measure: &'a dyn Fn(&str) -> f32,
     drag: &'a mut Option<u32>,
     next_id: u32,
     /// Set when a widget consumed the click this frame.
     pub(crate) consumed: bool,
+    pub(crate) cursor_icon: winit::window::CursorIcon,
     /// Buttons activated this frame (UI click sound).
     pub(crate) clicks: u32,
 }
@@ -152,10 +165,13 @@ impl<'a> Ui<'a> {
             lh: (h / s).ceil(),
             input,
             mouse: [input.mouse[0] / s, input.mouse[1] / s],
+            tooltip_styles: &[],
+            tooltip_style: 0,
             measure,
             drag,
             next_id: 0,
             consumed: false,
+            cursor_icon: Default::default(),
             clicks: 0,
         }
     }
@@ -345,6 +361,9 @@ impl<'a> Ui<'a> {
 
     /// The stone button body (normal, highlighted or disabled sprite).
     fn button_body(&mut self, r: [f32; 4], enabled: bool, hover: bool) {
+        if enabled && hover {
+            self.cursor_icon = winit::window::CursorIcon::Pointer;
+        }
         match (enabled, hover) {
             (false, _) => self.nine(UiSprite::ButtonDisabled, r, BUTTON_DISABLED_CUTS, WHITE),
             (true, true) => self.nine(UiSprite::ButtonHighlighted, r, BUTTON_CUTS, WHITE),
@@ -421,6 +440,9 @@ impl<'a> Ui<'a> {
         focused: bool,
         max: usize,
     ) -> bool {
+        if self.hovered(r) {
+            self.cursor_icon = winit::window::CursorIcon::Text;
+        }
         self.fill([r[0] - 1.0, r[1] - 1.0, r[2] + 2.0, r[3] + 2.0], GRAY);
         self.fill(r, [0, 0, 0, 255]);
         let mut changed = false;
@@ -486,6 +508,16 @@ impl<'a> Ui<'a> {
         );
     }
 
+    pub(crate) fn tooltip_background(&mut self, inner: [f32; 4]) {
+        if let Some(style) = self.tooltip_styles.get(self.tooltip_style) {
+            self.list
+                .tooltip_background(self.tooltip_style, style, self.px(inner), self.s);
+        } else {
+            self.nine(UiSprite::TooltipInner, inner, [0.; 4], WHITE);
+            self.nine(UiSprite::TooltipBorder, inner, TOOLTIP_CUTS, WHITE);
+        }
+    }
+
     /// BTA tooltip: tiled `inner.png` under a 9-slice `border.png`.
     pub(crate) fn tooltip(&mut self, lines: &[String]) {
         if lines.is_empty() {
@@ -500,13 +532,81 @@ impl<'a> Ui<'a> {
         }
         y = y.clamp(4.0, (self.lh - th - 4.0).max(4.0));
         let r = [x - 4.0, y - 4.0, tw + 8.0, th + 8.0];
-        self.nine(UiSprite::TooltipInner, r, [0.0; 4], WHITE);
-        self.nine(UiSprite::TooltipBorder, r, TOOLTIP_CUTS, WHITE);
+        self.tooltip_background(r);
         for (i, l) in lines.iter().enumerate() {
             let c = if i == 0 { WHITE } else { GRAY };
             self.text(x, y + i as f32 * 10.0, l, c);
         }
     }
+}
+
+impl Ui<'_> {
+    /// `TooltipElement.render(text, mouseX, mouseY, offsetX, offsetY)` with the
+    /// selected style: lines `fontHeight + 1 = 9` apart, the box `stringWidth - 1`
+    /// by `9 * lines - 1`, flipped left past the 12 px screen margin and clamped
+    /// inside it, `inner.png` 2 px around the text and the 9-slice `border.png`
+    /// outside it according to the style padding. Formatting codes carry across lines
+    /// as in Java's single `renderWidthConstrained` call.
+    pub(crate) fn item_tooltip(&mut self, text: &str, offset_x: f32, offset_y: f32) {
+        let mut lines = Vec::new();
+        let mut carry = String::new();
+        for raw in text.split('\n') {
+            lines.push(format!("{carry}{raw}"));
+            if let Some(code) = last_color_code(raw) {
+                carry = code;
+            }
+        }
+        if text.is_empty() {
+            return;
+        }
+        let raw_w = lines
+            .iter()
+            .map(|l| self.width(l).ceil())
+            .fold(0.0, f32::max)
+            - 1.0;
+        let raw_h = 9.0 * lines.len() as f32 - 1.0;
+        let [mx, my] = [self.mouse[0].floor(), self.mouse[1].floor()];
+        let (sw, sh) = (self.lw.floor(), self.lh.floor());
+        let mut x = mx + offset_x;
+        let mut y = my + offset_y;
+        if x + raw_w > sw - 12.0 {
+            x = mx - raw_w - offset_x;
+        }
+        if y + raw_h > sh - 12.0 {
+            y = sh - raw_h - 12.0;
+        }
+        // `MathHelper.clamp(v, min, max)`: `max` wins when the box does not fit.
+        x = x.max(12.0).min(sw - raw_w - 12.0);
+        y = y.max(12.0).min(sh - raw_h - 12.0);
+        self.tooltip_background([x - 2., y - 2., raw_w + 4., raw_h + 4.]);
+        for (i, l) in lines.iter().enumerate() {
+            self.text(x, y + 9.0 * i as f32, l, WHITE);
+        }
+    }
+}
+
+/// The colour/format state a line leaves for the next: everything after the
+/// last colour code or reset (`§0`-`§f`, `§r`), as `FontRenderer` keeps it.
+fn last_color_code(line: &str) -> Option<String> {
+    let chars: Vec<char> = line.chars().collect();
+    let mut state: Option<String> = None;
+    let mut i = 0;
+    while i + 1 < chars.len() {
+        if chars[i] == '\u{a7}' {
+            let c = chars[i + 1];
+            if c.is_ascii_hexdigit() || c == 'r' {
+                state = Some(format!("\u{a7}{c}"));
+            } else if "klmnop".contains(c) {
+                state
+                    .get_or_insert_with(String::new)
+                    .push_str(&format!("\u{a7}{c}"));
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    state
 }
 
 /// `drawStringCentered`: the left edge `int(cx) - int(width / 2)`.
@@ -529,10 +629,34 @@ pub(crate) fn block_name(assets: &PreparedAssets, id: u16) -> String {
 /// `Lang.item_stack_name`: the subtype-aware display name of a stack (wool
 /// colours, log species...), falling back to the base item's translation.
 pub(crate) fn stack_name(assets: &PreparedAssets, id: u16, meta: i16) -> String {
-    match assets.lang.item_stack_name(&assets.registry, id, meta) {
-        Some(n) => n.to_string(),
+    match stack_key(assets, id, meta) {
+        Some((key, fallback)) => assets
+            .lang
+            .get(&format!("{key}.name"))
+            .map_or(fallback, str::to_string),
         None => item_name(assets, id),
     }
+}
+
+/// `ItemStack.getItemKey()` and the exported display name: the metadata subtype
+/// key, with `ItemBucket.getLanguageKey`'s `.<state>` suffix for a filled bucket
+/// (whose state the compact stack keeps in its metadata).
+pub(crate) fn stack_key(assets: &PreparedAssets, id: u16, meta: i16) -> Option<(String, String)> {
+    let stack = ItemStack { id, count: 1, meta };
+    if let Some(suffix) = stack.language_key_suffix() {
+        let base = assets.registry.subtype_name(id, 0)?;
+        let key = format!("{}.{suffix}", base.item_key);
+        let fallback = assets
+            .registry
+            .creative_catalog
+            .iter()
+            .flatten()
+            .find(|c| c.item_key == key)
+            .map_or_else(|| key.clone(), |c| c.display_name.clone());
+        return Some((key, fallback));
+    }
+    let n = assets.registry.subtype_name(id, meta)?;
+    Some((n.item_key.clone(), n.display_name.clone()))
 }
 
 pub(crate) fn item_name(assets: &PreparedAssets, id: u16) -> String {
@@ -566,6 +690,16 @@ pub(crate) fn draw_item_icon(
     y: f32,
     size: f32,
 ) {
+    draw_item_icon_tinted(ui, ctx, stack, [x, y, size], None);
+}
+
+pub(super) fn draw_item_icon_tinted(
+    ui: &mut Ui<'_>,
+    ctx: &GuiContext<'_>,
+    stack: ItemStack,
+    [x, y, size]: [f32; 3],
+    color: Option<Rgba>,
+) {
     let assets = ctx.assets;
     let id = stack.id;
     if assets.item_is_render_3d(id) {
@@ -576,20 +710,30 @@ pub(crate) fn draw_item_icon(
             .find(|i| i.id == id)
             .and_then(|i| i.block_id)
             .unwrap_or(id);
-        let v = assets
-            .visuals
-            .get(usize::from(block), stack.meta.clamp(0, 15) as u8);
+        let v = assets.visuals.for_quality(
+            block,
+            stack.meta.clamp(0, 15) as u8,
+            ctx.config.leaves_quality(),
+            true,
+        );
         let [_, top, _, south, _, east] = v.side_layers;
         if top != 0 || south != 0 || east != 0 {
-            let season = ctx.sim.map_or(1, |s| s.seasons.season() as usize);
+            let variant = ctx.sim.map_or(SEASON_COLORMAPS[1], |s| {
+                if s.seasons.default_colormap {
+                    "default"
+                } else {
+                    SEASON_COLORMAPS[s.seasons.season() as usize]
+                }
+            });
             let tint = v
                 .tint
                 .colormap_name()
-                .and_then(|k| assets.colormaps.get(k, SEASON_COLORMAPS[season]))
+                .and_then(|k| assets.colormaps.get(k, variant))
                 .map_or(WHITE, |map| {
                     let c = map.sample(0.5, 1.0);
                     [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]
                 });
+            let tint = color.unwrap_or(tint);
             let s = ui.s;
             // Real model cuboids (slabs, stairs, fences, chests...); plain cubes
             // fall back to the three-face icon.
@@ -601,7 +745,7 @@ pub(crate) fn draw_item_icon(
             };
             if !ui
                 .list
-                .iso_block_model(assets, block, meta, tint, tint, slot)
+                .iso_block_model_for(assets, block, meta, v, tint, tint, slot)
             {
                 ui.list.iso_block_icon(top, south, east, tint, tint, slot);
             }
@@ -609,7 +753,12 @@ pub(crate) fn draw_item_icon(
         }
     }
     let r = ui.px([x, y, size, size]);
-    ui.list.atlas_icon(r, (ctx.icon)(id, stack.meta));
+    ui.list.textured_rect(
+        r,
+        bta_render::UiTexture::Atlas((ctx.icon)(id, stack.meta)),
+        [0., 0., 1., 1.],
+        color.unwrap_or_else(|| assets.flat_plant_item_color(id)),
+    );
 }
 
 /// Icon plus the shadowed stack count (bottom-right, like `renderItemOverlayIntoGUI`).
@@ -627,6 +776,7 @@ pub(crate) fn draw_stack(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, stack: ItemStack
 pub(crate) fn icon_button(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, r: [f32; 4], base: &str) -> bool {
     let hover = ui.hovered(r);
     let tex = if hover {
+        ui.cursor_icon = winit::window::CursorIcon::Pointer;
         format!("{base}_highlighted.png")
     } else {
         format!("{base}.png")

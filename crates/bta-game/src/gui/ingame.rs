@@ -4,8 +4,8 @@ use super::{Action, GuiContext, GuiState, Screen, Ui, WHITE, options, overlays, 
 #[cfg(test)]
 use bta_render::UiDrawList;
 
-/// `ScreenPause` button 10 (`button_support`): the BTA issue tracker.
-const BUG_TRACKER: &str = "https://github.com/Better-than-Adventure/bta-issue-tracker/issues";
+/// `ScreenPause` button 10 (`button_support`): `UrlHelper.openURL` target in 8.0.1.
+const BUG_TRACKER: &str = "https://bugs.betterthanadventure.net/";
 
 impl GuiState {
     /// `ScreenPause` over the live world: title, yellow score, the BTA 8.0.1 button
@@ -15,6 +15,14 @@ impl GuiState {
         let cx = (lw / 2.0).floor();
         let q = (lh / 4.0).floor() - 16.0;
         ui.world_scrim();
+        if let Some(start) = self.pause_saving_since {
+            let phase = start.elapsed().as_secs_f32() * 2.0 * std::f32::consts::TAU;
+            let gray = ((phase.sin() * 0.2 + 0.8) * 255.0) as u8;
+            let key = "gui.ingame_menu.label.saving";
+            let label = ctx.assets.lang.translate(key);
+            let label = if label == key { "Saving..." } else { label };
+            ui.text(8.0, lh - 16.0, label, [gray, gray, gray, 255]);
+        }
         ui.centered(cx, 40.0, "Game Menu", WHITE);
         let score = format!("Score: \u{a7}e{}", self.score);
         ui.centered(cx, 56.0, &score, [0xFE, 0xFE, 0xFE, 0xFF]);
@@ -40,6 +48,12 @@ impl GuiState {
             true,
         ) {
             out.push(Action::SaveQuit);
+        }
+        // Button 9: an invisible 8x8 `ButtonElement` in the corner. `mouseClicked`
+        // only checks `enabled`, so it still opens Options on the Debug page.
+        if ui.clicked([lw - 8.0, lh - 8.0, 8.0, 8.0]) {
+            ui.clicks += 1;
+            self.open_options(options::Page::Debug);
         }
         // `button_support` replaces the stone body; it opens the bug tracker in Java.
         let support = [cx - 124.0, q + 120.0, 20.0, 20.0];

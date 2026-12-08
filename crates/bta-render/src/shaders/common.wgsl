@@ -13,6 +13,11 @@ struct Globals {
     /// x: display gamma exponent (1.5 - GAMMA), y: colorblind mode (0..4),
     /// z: ortho camera flag (1.0 in Photo Mode), w: rainbow alpha (0..1).
     post: vec4f,
+    terrain: vec4f,
+    aurora: vec4f,
+    color_grade: vec4f,
+    grade_channels: vec4f,
+    screen_filters: vec4f,
 }
 
 struct Section {
@@ -70,6 +75,7 @@ fn radial_fog(d: f32) -> f32 {
     if mode == 1u { return 1. - exp(-0.1 * d); }
     if mode == 2u { return 1. - exp(-2. * d); }
     if mode == 3u { return clamp(d / g.fog.w, 0., 1.); }
+    if mode == 4u { return 0.; }
     let start_frac = bitcast<f32>(g.flags.w);
     return clamp((d / g.fog.w - start_frac) / max(1. - start_frac, 0.0001), 0., 1.);
 }

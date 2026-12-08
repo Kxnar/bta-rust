@@ -13,8 +13,8 @@ struct Palette {
     slab: u16,
     plate: u16,
 }
-struct Labyrinth<'a> {
-    c: &'a mut Area,
+struct Labyrinth<'a, 'w> {
+    c: &'a mut Area<'w>,
     r: &'a mut JavaRandom,
     palette: Palette,
     size: i32,
@@ -94,11 +94,12 @@ pub(super) fn attempt(c: &mut Area, r: &mut JavaRandom, hell: bool) {
         g.statue(platform, rot);
     }
 }
-impl Labyrinth<'_> {
+impl Labyrinth<'_, '_> {
     fn replaceable(&mut self, p: IVec3) -> bool {
         if p.y <= 11 {
             return false;
         }
+        self.c.include_structure_position(p);
         let id = get(self.c, p);
         if id == self.palette.brick
             || id == self.palette.aged_brick

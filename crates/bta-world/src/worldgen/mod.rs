@@ -60,6 +60,62 @@ impl WorldGenerator {
         }
         chunk.humidity_map[((x & 15) * 16 + (z & 15)) as usize]
     }
+    /// WorldType.getInitialSpawnLocation walks seeded columns, testing from the
+    /// top down. The saved coordinate is the supporting block, including when
+    /// an exposed cave floor is the first valid sand in the column.
+    pub(crate) fn natural_spawn(&self) -> Option<crate::BlockPos> {
+        use crate::{
+            BlockPos, ChunkPos,
+            ids::{GRASS, SAND},
+        };
+        use WorldType::*;
+        if matches!(
+            self.world_type,
+            Flat | Empty
+                | Debug
+                | Nether
+                | NetherBeta173
+                | NetherSkyblock
+                | OverworldIndev
+                | OverworldSkyblock
+        ) {
+            return None;
+        }
+        let mut random = bta_core::rng::JavaRandom::new(self.seed);
+        let (mut x, mut z) = (0, 0);
+        for remaining in (1..=10_000).rev() {
+            x += random.next_int_bounded(64) - random.next_int_bounded(64);
+            z += random.next_int_bounded(64) - random.next_int_bounded(64);
+            let base = self.base_cache.sample(
+                self,
+                ChunkPos {
+                    x: x >> 4,
+                    z: z >> 4,
+                },
+            );
+            let (lx, lz) = ((x & 15) as usize, (z & 15) as usize);
+            for y in (0..self.world_type.height()).rev() {
+                let ground = base.get_block(lx, y, lz);
+                let valid = match self.world_type {
+                    OverworldInland => ground == GRASS,
+                    OverworldFloating => self.table.is_opaque(ground) && base.height_at(lx, lz) > 0,
+                    _ => ground == SAND,
+                };
+                if valid || (remaining < 2500 && self.table.is_opaque(ground)) {
+                    let above = base.get_block(lx, y + 1, lz);
+                    if !self.table.is_collidable(above) && !self.table.is_liquid(above) {
+                        return Some(BlockPos { x, y: y as i32, z });
+                    }
+                }
+            }
+        }
+        let origin = self.base_cache.sample(self, ChunkPos::default());
+        Some(BlockPos {
+            x: 0,
+            y: i32::from(origin.height_at(0, 0)) - 1,
+            z: 0,
+        })
+    }
     pub fn generate(&self, cx: i32, cz: i32) -> ChunkData {
         let mut c = self.generate_unlit(cx, cz);
         solve_chunk_lighting(&mut c, &self.table, self.world_type.has_sky());

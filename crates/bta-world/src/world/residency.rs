@@ -59,9 +59,15 @@ impl World {
         if let Some(storage) = storage
             && let Some(mut c) = storage.load_chunk(pos)?
         {
+            if generator.world_type.shared_overworld_population() {
+                return Ok((c, false));
+            }
             let dirty = !c.terrain_populated;
             generator.decorate_with_table(&mut c, block_table);
             return Ok((c, dirty));
+        }
+        if generator.world_type.shared_overworld_population() {
+            return Ok((generator.generate(pos.x, pos.z), true));
         }
         let mut c = generator.generate_unlit(pos.x, pos.z);
         generator.decorate_with_table(&mut c, block_table);
@@ -178,13 +184,183 @@ impl World {
     pub fn loaded_chunks(&self) -> impl Iterator<Item = ChunkPos> + '_ {
         self.chunks.keys().copied()
     }
+    /// Mark every section of every loaded chunk for remeshing (a renderer was
+    /// recreated, e.g. after an asset pack reload).
+    pub fn invalidate_all_sections(&mut self) {
+        let loaded: Vec<ChunkPos> = self.chunks.keys().copied().collect();
+        for p in loaded {
+            for y in 0..16 {
+                self.invalidate(SectionPos { x: p.x, y, z: p.z });
+            }
+        }
+    }
+    /// World.tick clears the positions already updated immediately during population.
+    pub(crate) fn begin_population_tick(&mut self) {
+        self.population_ticks.clear();
+    }
     pub fn has_chunk(&self, p: ChunkPos) -> bool {
         self.chunks.contains_key(&p)
     }
     pub fn contains(&self, p: BlockPos) -> bool {
         (0..256).contains(&p.y) && self.chunks.contains_key(&p.chunk())
     }
-    pub fn insert_chunk(&mut self, mut c: ChunkData, dirty: bool) {
+    pub fn insert_chunk(&mut self, c: ChunkData, dirty: bool) {
+        let p = ChunkPos {
+            x: c.x_pos,
+            z: c.z_pos,
+        };
+        if self.chunks.contains_key(&p) {
+            return;
+        }
+        self.publish_chunk(c, dirty);
+        if !self.generator.world_type.shared_overworld_population() {
+            return;
+        }
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let owner = ChunkPos {
+                    x: p.x + dx,
+                    z: p.z + dz,
+                };
+                if self
+                    .chunks
+                    .get(&owner)
+                    .is_some_and(|c| !c.meta.terrain_populated)
+                {
+                    self.try_populate_owner(owner);
+                }
+            }
+        }
+    }
+
+    pub(crate) fn population_snapshot(&self, p: ChunkPos) -> Option<ChunkData> {
+        self.chunks.get(&p).map(|chunk| chunk.encode(&[]))
+    }
+
+    fn try_populate_owner(&mut self, owner: ChunkPos) {
+        let positions: [ChunkPos; 9] = std::array::from_fn(|i| ChunkPos {
+            x: owner.x + i as i32 % 3 - 1,
+            z: owner.z + i as i32 / 3 - 1,
+        });
+        if !positions.iter().all(|p| self.chunks.contains_key(p)) {
+            return;
+        }
+        let tiles = positions.map(|p| Arc::new(self.chunks[&p].encode(&[])));
+        let mut rng = self.population_rng.clone();
+        let mut ticks = std::mem::take(&mut self.population_ticks);
+        let updated = crate::worldgen::decorator::loaded_owner(tiles, self, &mut rng, &mut ticks);
+        self.population_rng = rng;
+        self.population_ticks = ticks;
+        self.commit_population(owner, updated);
+    }
+
+    fn commit_population(
+        &mut self,
+        owner: ChunkPos,
+        updates: crate::worldgen::decorator::Population,
+    ) {
+        let mut relight = BTreeSet::new();
+        let mut remove_tiles = FxHashSet::default();
+        for (pos, id, meta) in updates.blocks {
+            if !self.contains(pos) {
+                continue;
+            }
+            let old = self.block(pos);
+            if old == id && self.meta(pos) == meta {
+                continue;
+            }
+            let (x, y, z) = coords(pos);
+            let s = self.edit_section(pos);
+            s.set_block(x, y, z, id);
+            s.set_meta(x, y, z, meta);
+            if self.blocks.light_block(old) != self.blocks.light_block(id)
+                || self.blocks.light_emission(old) != self.blocks.light_emission(id)
+            {
+                relight.insert(pos.chunk());
+            }
+            if old != id {
+                if matches!(id, 270 | 272 | 460 | 461 | 510 | 511 | 630 | 700) {
+                    self.changed.insert(pos);
+                }
+                if crate::redstone::plate(id) || matches!(id, 500 | 501 | 512 | 542) {
+                    self.triggers.insert(pos);
+                } else {
+                    self.triggers.remove(&pos);
+                }
+                self.furnaces.remove(&pos);
+                remove_tiles.insert(pos);
+            }
+        }
+        for p in remove_tiles
+            .iter()
+            .map(|p| p.chunk())
+            .collect::<BTreeSet<_>>()
+        {
+            self.chunks
+                .get_mut(&p)
+                .unwrap()
+                .meta
+                .tile_entities
+                .retain(|tag| {
+                    !containers::position(tag).is_some_and(|p| remove_tiles.contains(&p))
+                });
+        }
+        for (p, id, tile) in updates.tiles {
+            if self.contains(p) && self.block(p) == id {
+                self.restore_tile(p, tile);
+                if matches!(id, 640 | 660..=663 | 670..=671 | 900) {
+                    self.furnaces.insert(p);
+                }
+            }
+        }
+        for &p in &relight {
+            let loaded = self.chunks.get_mut(&p).unwrap();
+            let mut c = loaded.encode(&[]);
+            lighting::solve_chunk_lighting(&mut c, &self.blocks, loaded.has_sky);
+            loaded.height = Arc::new(c.height_map);
+            loaded.meta.average_block_height = c.average_block_height;
+            let mut changed = Vec::new();
+            for (y, s) in c.sections.into_iter().enumerate() {
+                if loaded.sections[y].as_deref() != s.as_deref() {
+                    loaded.sections[y] = s.map(Arc::from);
+                    changed.push(y as i32);
+                }
+            }
+            for y in changed {
+                for dz in -1..=1 {
+                    for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            self.invalidate(SectionPos {
+                                x: p.x + dx,
+                                y: y + dy,
+                                z: p.z + dz,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let seeds: Vec<_> = relight
+            .into_iter()
+            .flat_map(|p| self.seam_seeds(p))
+            .collect();
+        lighting::relax(self, seeds);
+        let loaded = self.chunks.get_mut(&owner).unwrap();
+        let mut residents = loaded.encode(&[]);
+        residents.entities.clear();
+        crate::entities::populate_animals(
+            &mut residents,
+            crate::worldgen::feature_seed(self.generator.seed, owner.x, owner.z),
+        );
+        if !residents.entities.is_empty() {
+            loaded.meta.entities.extend(residents.entities);
+            loaded.entities_loaded = false;
+        }
+        loaded.meta.terrain_populated = true;
+        loaded.dirty = true;
+    }
+
+    fn publish_chunk(&mut self, mut c: ChunkData, dirty: bool) {
         let p = ChunkPos {
             x: c.x_pos,
             z: c.z_pos,
@@ -394,6 +570,30 @@ impl World {
         self.storage.as_ref().ok_or_else(|| {
             io::Error::new(io::ErrorKind::NotConnected, "world has no save directory")
         })
+    }
+    /// `saveChunks(false)`: write at most `limit` dirty chunks. Like Java it reports
+    /// unfinished (`false`) whenever it wrote a full batch, so exactly `limit` dirty
+    /// chunks take a second, empty call to finish.
+    pub fn save_dirty_chunk_batch(&mut self, limit: usize) -> io::Result<bool> {
+        self.storage()?;
+        let mut batch: Vec<ChunkPos> = self
+            .chunks
+            .iter()
+            .filter(|(_, c)| c.dirty)
+            .map(|(&p, _)| p)
+            .collect();
+        batch.sort_unstable_by_key(|p| (p.x, p.z));
+        batch.truncate(limit);
+        if batch.is_empty() {
+            return Ok(true);
+        }
+        self.save_chunk_set(batch.iter().map(|p| &self.chunks[p]), None, |_| true, false)?;
+        for p in &batch {
+            if let Some(c) = self.chunks.get_mut(p) {
+                c.dirty = false;
+            }
+        }
+        Ok(batch.len() < limit)
     }
     pub fn save_dirty_chunks(&mut self) -> io::Result<()> {
         let storage = self.storage()?;

@@ -21,6 +21,11 @@ pub(super) struct Globals {
     /// x: display gamma exponent (1.5 - GAMMA), y: colorblind mode (0..4),
     /// z: ortho camera flag (1.0 in Photo Mode), w: rainbow alpha (0..1).
     post: [f32; 4],
+    terrain: [f32; 4],
+    pub(super) aurora: [f32; 4],
+    color_grade: [f32; 4],
+    grade_channels: [f32; 4],
+    screen_filters: [f32; 4],
 }
 pub(super) struct CameraMatrices {
     pub(super) eye: Vec3,
@@ -72,6 +77,9 @@ impl CameraMatrices {
         let hand_projection =
             Mat4::perspective_infinite_reverse_rh(hand_fov_deg.to_radians(), aspect, 0.05);
         let mut view_m = Mat4::look_to_rh(eye, forward, up);
+        if let Some(warp) = effects.screen.portal_warp_matrix() {
+            view_m = warp * view_m;
+        }
         let hurt = effects.screen.hurt.clamp(0., 1.);
         if hurt > 0. {
             // EntityRenderer.hurtCameraEffect: roll toward the attacker.
@@ -103,6 +111,8 @@ impl Environment {
         scene: &Scene,
         g: &GpuContext,
         n: u32,
+        config: &RendererConfig,
+        post: crate::PostProcessing,
     ) -> Self {
         let frame = ctx.frame;
         let world = &frame.world;
@@ -145,18 +155,25 @@ impl Environment {
             .atmosphere
             .unwrap_or_else(|| sky::atmosphere(frame, dist, temperature.map(|t| t as f32)));
         let in_lava = effects.screen.in_lava;
-        let (atmosphere, plan) =
+        let (mut atmosphere, mut plan) =
             sky::finalize(base, ctx, nether_fog_rgb, camera_light(eye), sky_darkness);
+        plan.clouds &= config.clouds;
+        atmosphere.cloud_height += config.cloud_height_offset;
         let fog_hidden = camera.underwater || in_lava;
         let fog = if in_lava {
             [0.6, 0.1, 0.]
         } else if camera.underwater {
             // FogManager with biome water: the water colour at half brightness.
-            let water = ctx
-                .assets
-                .colormaps
-                .water()
-                .map_or(0x3f76e4, |m| m.sample(temperature.unwrap_or(0.5), 0.5));
+            let water = if config.mesh_options.biome_water {
+                ctx.assets
+                    .colormaps
+                    .water()
+                    .map_or(0x3f76e4, |m| m.sample(temperature.unwrap_or(0.5), 0.5))
+            } else if effects.dimension == Dimension::Nether {
+                0x660a0a
+            } else {
+                0x0a0a66
+            };
             let light = sky::brightness_ramp({
                 let l = camera_light(eye);
                 (l >> 4).saturating_sub(sky_darkness).max(l & 15)
@@ -169,6 +186,8 @@ impl Environment {
             2.
         } else if camera.underwater {
             1.
+        } else if !config.fog {
+            4.
         } else if plan.fog_from_camera {
             3.
         } else {
@@ -186,7 +205,8 @@ impl Environment {
         let display_gamma_exp = 1.5 - effects.display_gamma.clamp(0.0, 1.0);
         let display_flags = u32::from(g.format().is_srgb())
             | (u32::from((display_gamma_exp - 1.0).abs() > 0.0005) << 1)
-            | ((effects.colorblind as u32 & 7) << 2);
+            | ((effects.colorblind as u32 & 7) << 2)
+            | (u32::from(post.active()) << 5);
         let globals = Globals {
             sunrise: atmosphere.sunrise_sunset_color.unwrap_or([0.; 4]),
             clouds: [
@@ -217,13 +237,38 @@ impl Environment {
                 plan.celestial_alpha,
                 fog_mode,
                 effects.weather.precipitation.clamp(0., 1.),
-                dist,
+                dist * config.cloud_distance_scale,
+            ],
+            aurora: [0., ctx.frame.world.partial_tick, 0., 0.],
+            terrain: [
+                f32::from(effects.terrain_mipmap_levels.min(4)),
+                2048. / ctx.assets.gui_sprites.clouds.width.max(1) as f32,
+                u8::from(config.frustum_culling) as f32,
+                0.,
             ],
             post: [
                 display_gamma_exp,
                 (effects.colorblind as u32) as f32,
                 u8::from(ortho.is_some()) as f32,
                 effects.rainbow_alpha.clamp(0.0, 1.0),
+            ],
+            color_grade: [
+                post.brightness,
+                post.contrast,
+                post.exposure,
+                post.saturation,
+            ],
+            grade_channels: [
+                post.channels[0],
+                post.channels[1],
+                post.channels[2],
+                post.heat_haze,
+            ],
+            screen_filters: [
+                f32::from(u8::from(post.fxaa)),
+                f32::from(post.bloom.min(2)),
+                post.time,
+                0.0,
             ],
         };
         Self {

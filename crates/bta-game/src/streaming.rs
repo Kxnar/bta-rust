@@ -168,7 +168,13 @@ impl ChunkStreamer {
             .filter(move |&p| !world.has_chunk(p))
     }
 
-    fn insert_ready(&mut self, sim: &mut Sim, center: ChunkPos, budget: usize) -> usize {
+    fn insert_ready(
+        &mut self,
+        sim: &mut Sim,
+        center: ChunkPos,
+        budget: usize,
+        mut on_insert: impl FnMut(ChunkPos),
+    ) -> usize {
         if self.ready.is_empty() || budget == 0 {
             return 0;
         }
@@ -186,11 +192,12 @@ impl ChunkStreamer {
             if capped && n > 0 && start.elapsed() >= LIVE_INSERT_TIME_CAP {
                 break;
             }
-            let Some((_, data)) = self.ready.pop() else {
+            let Some((pos, data)) = self.ready.pop() else {
                 break;
             };
             // Storage-less worlds never save, so their chunks must not be dirty.
             sim.world.insert_chunk(data, self.storage.is_some());
+            on_insert(pos);
             n += 1;
         }
         self.total_inserted += n;
@@ -226,7 +233,7 @@ impl ChunkStreamer {
         while let Ok(r) = self.rx.try_recv() {
             self.accept(r, &sim.world)?;
         }
-        self.insert_ready(sim, center, budget);
+        self.insert_ready(sim, center, budget, |_| {});
         let free = self.max_in_flight.saturating_sub(self.pending.len());
         if free > 0 {
             let wanted: Vec<ChunkPos> = self
@@ -249,6 +256,15 @@ impl ChunkStreamer {
 
     /// Blocking: load every chunk within `radius` of the player (headless runs).
     pub(crate) fn flush(&mut self, sim: &mut Sim, radius: u32) -> Result<usize> {
+        self.flush_recording(sim, radius, |_| {})
+    }
+
+    pub(crate) fn flush_recording(
+        &mut self,
+        sim: &mut Sim,
+        radius: u32,
+        on_insert: impl FnMut(ChunkPos),
+    ) -> Result<usize> {
         self.set_radius(radius);
         let center = player_chunk(sim);
         self.unload(sim, center)?;
@@ -263,7 +279,7 @@ impl ChunkStreamer {
             let r = self.rx.recv().context("chunk worker channel closed")?;
             self.accept(r, &sim.world)?;
         }
-        let inserted = self.insert_ready(sim, center, usize::MAX);
+        let inserted = self.insert_ready(sim, center, usize::MAX, on_insert);
         sim.sync_chunk_entities();
         Ok(inserted)
     }

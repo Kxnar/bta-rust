@@ -31,10 +31,11 @@ fn face_uv(uv: &CubeUv, size: [f32; 3], dir: usize, mirror: bool) -> Option<[[f3
         ]
     }))
 }
+#[derive(Clone)]
 struct MeshDef {
     key: String,
     model: &'static str,
-    skin: &'static str,
+    skin: String,
     bones: Option<&'static [&'static str]>,
     /// Keep cubes with this edge length only (`Some(true)`) or drop them (`Some(false)`).
     outer_cube: Option<bool>,
@@ -42,10 +43,10 @@ struct MeshDef {
 }
 
 fn mesh_defs() -> Vec<MeshDef> {
-    let def = |key: &str, model: &'static str, skin: &'static str| MeshDef {
+    let def = |key: &str, model: &'static str, skin: &str| MeshDef {
         key: key.into(),
         model,
-        skin,
+        skin: skin.into(),
         bones: None,
         outer_cube: None,
         inflate: 0.,
@@ -53,6 +54,7 @@ fn mesh_defs() -> Vec<MeshDef> {
     let mut v = vec![
         def("pig", "pig", "pig"),
         def("sheep", "sheep.sheared", "sheep"),
+        def("sheep.undercoat", "sheep.sheared", "sheep_wool"),
         def("sheep.wool", "sheep.wool", "sheep_wool"),
         def("cow", "cow", "cow"),
         def("chicken", "chicken", "chicken"),
@@ -83,6 +85,7 @@ fn mesh_defs() -> Vec<MeshDef> {
             ]),
             ..def("player", "player.base.steve", "player")
         },
+        def("player_cape", "player.cape", "player_cape"),
         MeshDef {
             outer_cube: Some(false),
             ..def("slime.inner", "slime", "slime")
@@ -108,6 +111,25 @@ fn mesh_defs() -> Vec<MeshDef> {
         def("sign.post", "sign.post", "sign"),
         def("sign.wall", "sign.wall", "sign"),
     ];
+    v.extend(SKINS.iter().filter_map(|&(key, _)| {
+        let material = key.strip_prefix("statue_")?;
+        let model = if material == "pigman" {
+            "pigman"
+        } else {
+            "player.base.steve"
+        };
+        Some(def(key, model, key))
+    }));
+    for &(key, _, count) in SKIN_VARIANTS {
+        let Some(base) = v.iter().find(|d| d.key == key).cloned() else {
+            continue;
+        };
+        v.extend((1..count).map(|n| MeshDef {
+            key: format!("{key}#{n}"),
+            skin: format!("{key}_{n}"),
+            ..base.clone()
+        }));
+    }
     for m in ArmorMaterial::ALL {
         let stem = m.texture_stem();
         for (piece, model, layer, inflate) in [
@@ -197,18 +219,15 @@ fn arrow_mesh(data: &mut Vec<ModelVertex>, skins: &SkinSet) {
         }
     };
     let (b0, b1) = (5. / 16., 10. / 16.);
-    for x in [-7f32, 7.] {
-        quad(
-            [
-                Vec3::new(x, -2., -2.),
-                Vec3::new(x, -2., 2.),
-                Vec3::new(x, 2., 2.),
-                Vec3::new(x, 2., -2.),
-            ],
-            [uv(0., b0), uv(5. / 16., b0), uv(5. / 16., b1), uv(0., b1)],
-            Vec3::X,
-        );
-    }
+    let tail = [
+        Vec3::new(-7., -2., -2.),
+        Vec3::new(-7., -2., 2.),
+        Vec3::new(-7., 2., 2.),
+        Vec3::new(-7., 2., -2.),
+    ];
+    let tail_uv = [uv(0., b0), uv(5. / 16., b0), uv(5. / 16., b1), uv(0., b1)];
+    quad(tail, tail_uv, -Vec3::X);
+    quad(tail.map(|p| Vec3::new(p.x, -p.y, p.z)), tail_uv, Vec3::X);
     for j in 0..4 {
         let r = Mat4::from_rotation_x(j as f32 * PI / 2. + PI / 4.);
         let p = [
@@ -237,7 +256,7 @@ impl Models {
         let mut data = Vec::new();
         let mut meshes = BTreeMap::new();
         for def in mesh_defs() {
-            let (Some(model), Some(layer)) = (geo.model(def.model), SkinSet::layer(def.skin))
+            let (Some(model), Some(layer)) = (geo.model(def.model), SkinSet::layer(&def.skin))
             else {
                 continue;
             };
@@ -322,6 +341,7 @@ impl Models {
             crate::arena::Stream::new(d, "entity model vertices", wgpu::BufferUsages::VERTEX);
         vertices.write(d, q, &data);
         Self {
+            sheep_colors: skins.sheep_colors,
             meshes,
             vertices,
             poses: crate::arena::Stream::new(d, "entity bone poses", wgpu::BufferUsages::STORAGE),
@@ -339,8 +359,14 @@ mod tests {
     #[test]
     fn every_mesh_def_has_a_skin() {
         for def in mesh_defs() {
-            assert!(SkinSet::layer(def.skin).is_some(), "{} skin", def.key);
+            assert!(SkinSet::layer(&def.skin).is_some(), "{} skin", def.key);
         }
         assert_eq!(SkinSet::layer("player"), Some(0));
+        assert_eq!(SkinSet::layer("pig_1"), Some(SKINS.len() as u32));
+        assert_eq!(
+            SkinSet::layer("chicken_3").map(|l| l as usize),
+            Some(SKINS.len() + 4 + 3 + 2)
+        );
+        assert_eq!(SkinSet::layer("chicken_4"), None);
     }
 }

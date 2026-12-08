@@ -1,6 +1,7 @@
 //! Vulkan-first BTA rendering for an offscreen texture or a native window.
 pub(crate) mod arena;
 mod atlas_gpu;
+mod aurora;
 pub(crate) mod cull;
 mod dynamic_tex;
 pub(crate) mod effects;
@@ -19,8 +20,8 @@ pub(crate) mod ui;
 mod weather_gpu;
 pub use effects::{
     ArmorMaterial, ColorblindMode, Dimension, EntityAppearance, FrameEffects, LightningBolt,
-    OrthoCamera, Particle, ParticleKind, PlayerModel, ScreenEffects, TileEntityKind,
-    TileEntityRender, WeatherState,
+    OrthoCamera, Particle, ParticleKind, PlayerModel, PlayerSkin, PostProcessing, ScreenEffects,
+    TileEntityKind, TileEntityRender, WeatherState,
 };
 pub(crate) use mesh::CustomVertex;
 pub use mesher::MeshOptions;

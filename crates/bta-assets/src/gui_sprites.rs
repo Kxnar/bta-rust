@@ -67,10 +67,25 @@ pub enum SpriteScaling {
     },
 }
 
+/// Art and geometry for a TooltipElement.Style.
+#[derive(Clone, Debug)]
+pub struct TooltipStyle {
+    pub id: String,
+    pub translation_key: String,
+    /// Left, top, right and bottom padding around the inner sprite.
+    pub padding: [f32; 4],
+    pub inner: RgbaImage,
+    pub border: RgbaImage,
+    pub inner_scaling: SpriteScaling,
+    pub border_scaling: SpriteScaling,
+}
+
 /// Eagerly decoded GUI sprites. A sprite missing from the cache is a 0x0 image and its
 /// field name is listed in [`GuiSprites::missing`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GuiSprites {
+    #[serde(skip)]
+    pub tooltip_styles: Vec<TooltipStyle>,
     pub mclogo: RgbaImage,
     pub(crate) background_dirt: RgbaImage,
     pub button: RgbaImage,
@@ -197,6 +212,7 @@ impl GuiSprites {
                 self.scaling.push((key, s));
             }
         }
+        self.tooltip_styles = self.load_tooltip_styles();
         self.title_backgrounds = match title_background_paths(bg_dir) {
             Ok(v) => v,
             Err(e) => {
@@ -204,6 +220,84 @@ impl GuiSprites {
                 Vec::new()
             }
         };
+    }
+
+    fn load_tooltip_styles(&self) -> Vec<TooltipStyle> {
+        let dir = self.gui_dir.join("sprites/tooltip");
+        let json = |path| {
+            std::fs::read(path)
+                .ok()
+                .and_then(|bytes| parse_lenient::<serde_json::Value>(&bytes).ok())
+        };
+        let list = json(dir.join("styles.json"));
+        let mut styles = Vec::new();
+        let ids = list
+            .as_ref()
+            .and_then(|v| v["styles"].as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v.as_str());
+        let start_default = list.as_ref().and_then(|v| v["replace"].as_bool()) != Some(true);
+        for id in start_default
+            .then_some("default")
+            .into_iter()
+            .chain(ids)
+            .chain(["default"])
+        {
+            if !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-'))
+                || styles.iter().any(|s: &TooltipStyle| s.id == id)
+            {
+                continue;
+            }
+            let path = |part| format!("sprites/tooltip/{id}/{part}.png");
+            let load = |part, prepared: &RgbaImage| {
+                if id == "default" && prepared.width > 0 {
+                    Ok(prepared.clone())
+                } else {
+                    self.load_sprite(&path(part))
+                }
+            };
+            let (Ok(inner), Ok(border)) = (
+                load("inner", &self.tooltip_inner),
+                load("border", &self.tooltip_border),
+            ) else {
+                continue;
+            };
+            let props = json(dir.join(id).join("properties.json")).unwrap_or_default();
+            let padding = &props["padding"];
+            let scaling = |part| {
+                if id == "default" {
+                    self.scaling_of(if part == "inner" {
+                        "tooltip_inner"
+                    } else {
+                        "tooltip_border"
+                    })
+                } else {
+                    self.load_sprite_scaling(&path(part)).ok().flatten()
+                }
+                .unwrap_or(SpriteScaling::Stretch)
+            };
+            styles.push(TooltipStyle {
+                id: id.to_owned(),
+                translation_key: props["key"]
+                    .as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| format!("options.tooltipStyle.{id}")),
+                padding: ["left", "top", "right", "bottom"].map(|side| {
+                    padding
+                        .as_i64()
+                        .or_else(|| padding.get(side).and_then(|v| v.as_i64()))
+                        .unwrap_or(3) as f32
+                }),
+                inner,
+                border,
+                inner_scaling: scaling("inner"),
+                border_scaling: scaling("border"),
+            });
+        }
+        styles
     }
 
     /// Decode any prepared GUI texture by its jar-relative path below `textures/gui`,

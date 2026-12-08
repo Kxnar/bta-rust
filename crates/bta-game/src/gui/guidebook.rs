@@ -231,7 +231,7 @@ impl GuiState {
         if self.guide.cover {
             self.guidebook_cover(ui, ctx);
             if let Some(t) = self.guide.tip.take() {
-                ui.tooltip(&[t]);
+                ui.tooltip(&t.lines().map(str::to_owned).collect::<Vec<_>>());
             }
             return;
         }
@@ -452,7 +452,7 @@ impl GuiState {
                 self.guide_jump(&book, format!("Uses of {name}"), used);
             }
         } else if let Some(t) = self.guide.tip.take() {
-            ui.tooltip(&[t]);
+            ui.tooltip(&t.lines().map(str::to_owned).collect::<Vec<_>>());
         }
     }
 
@@ -490,7 +490,7 @@ impl GuiState {
     }
 
     fn guide_slot(
-        &self,
+        &mut self,
         ui: &mut Ui<'_>,
         ctx: &GuiContext<'_>,
         [x, y]: [f32; 2],
@@ -502,6 +502,37 @@ impl GuiState {
             ui.slot_frame(x, y);
         }
         let Some(it) = item else { return };
+        if ctx.config.option_switch("hide_undiscovered_items", true)
+            && let Some(sim) = ctx.sim
+            && !sim.player.creative
+            && let Some(item) = sim.registry.items.iter().find(|i| i.id == it.id)
+            && sim
+                .stats()
+                .get(&format!("{}_stat_picked_up", item.namespace_id))
+                .copied()
+                .unwrap_or(0)
+                <= 0
+        {
+            super::widgets::draw_item_icon_tinted(ui, ctx, it, [x, y, 16.0], Some([0, 0, 0, 255]));
+            if it.count > 1 {
+                let count = it.count.to_string();
+                ui.text(x + 17.0 - ui.width(&count), y + 9.0, &count, WHITE);
+            }
+            if ui.hovered([x - 1.0, y - 1.0, 18.0, 18.0]) {
+                let name = stack_name(ctx.assets, it.id, it.meta);
+                let masked: String = name
+                    .chars()
+                    .map(|c| if c.is_alphanumeric() { '?' } else { c })
+                    .collect();
+                let mut lines = vec![masked];
+                if ui.input.ctrl {
+                    lines.push(ctx.assets.lang.translate("item.unknown.desc").to_owned());
+                }
+                self.guide.tip = Some(lines.join("\n"));
+                ui.fill([x, y, 16.0, 16.0], [255, 255, 255, 0x80]);
+            }
+            return;
+        }
         draw_stack(ui, ctx, it, x, y);
         if ui.hovered([x - 1.0, y - 1.0, 18.0, 18.0]) {
             ui.fill([x, y, 16.0, 16.0], [255, 255, 255, 0x80]);

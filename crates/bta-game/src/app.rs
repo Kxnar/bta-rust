@@ -32,6 +32,23 @@ pub(crate) fn audio_engine(
     engine
 }
 
+pub(crate) fn apply_sound_volumes(
+    engine: &bta_audio::AudioEngine,
+    config: &crate::config::GameConfig,
+) {
+    use bta_audio::SoundCategory::*;
+    engine.set_category_volume(Music, config.music_volume);
+    for (category, key) in [
+        (World, "vol_world"),
+        (Weather, "vol_weather"),
+        (Entity, "vol_entities"),
+        (Cave, "vol_cave"),
+        (Gui, "vol_gui"),
+    ] {
+        engine.set_category_volume(category, config.option_value(key, config.sfx_volume));
+    }
+}
+
 /// Camera override: position plus yaw/pitch in degrees.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Camera {
@@ -341,6 +358,7 @@ pub(crate) fn renderer_config(opts: &PlayOptions) -> RendererConfig {
         view_distance: opts.render_distance as f32 * 16.0,
         mesh_options: MeshOptions {
             greedy_meshing: opts.greedy_meshing,
+            ..Default::default()
         },
         gpu_culling: opts.gpu_culling,
         smooth_lighting: opts.smooth_lighting,
@@ -450,6 +468,119 @@ pub(crate) fn apply_display_settings(
     };
 }
 
+pub(crate) fn apply_post_settings(
+    frame: &mut bta_render::Frame<'_>,
+    config: &crate::config::GameConfig,
+    sim: &Sim,
+) {
+    use bta_world::{Weather, WorldType, seasons::Season};
+    let nether = frame.effects.dimension == bta_render::Dimension::Nether;
+    let kind = sim.world.generator.world_type;
+    let hot = nether || kind == WorldType::OverworldHell;
+    let correction = config.option_value(
+        if nether {
+            "color_correction_nether"
+        } else {
+            "color_correction_overworld"
+        },
+        0.5,
+    );
+    let position = sim.player.position;
+    let [x, z] = [position.x.floor() as i32, position.z.floor() as i32];
+    let temp = sim.world.temperature_at(x, z).unwrap_or(0.5) as f32;
+    let humidity = sim.world.humidity_at(x, z).unwrap_or(0.5) as f32;
+    let height = kind.height() as f32;
+    let altitude = (position.y as f32 / (height * 0.25) - 1.0).clamp(0.0, 1.0);
+    let season = sim.seasons.season();
+    let seasonal = (1.0 - (sim.seasons.progress() * 2.0 - 1.0).abs()) * altitude;
+    let mut post = bta_render::PostProcessing {
+        fxaa: config.option_switch("fxaa", false),
+        bloom: (config.option_value("bloom", 0.0) * 2.0).round() as u8,
+        time: (sim.ticks as f32 + frame.world.partial_tick) / 20.0,
+        ..Default::default()
+    };
+    if kind.key().starts_with("minecraft:overworld.") || kind == WorldType::Flat {
+        let shifted = (temp * 2.0 - 1.0) * altitude;
+        post.saturation += 0.25 * shifted;
+        post.contrast -= 0.1 * shifted;
+    }
+    match season {
+        Season::Spring if !hot => post.saturation += 0.1 * seasonal,
+        Season::Summer if !hot => {
+            post.channels[0] += 0.1 * seasonal;
+            post.channels[1] += 0.1 * seasonal;
+        }
+        Season::Fall if !hot => {
+            post.contrast -= 0.1 * seasonal;
+            post.channels[0] += 0.1 * seasonal;
+        }
+        Season::Winter if !hot => {
+            post.contrast -= 0.1 * seasonal;
+            post.channels[2] += 0.1 * seasonal;
+        }
+        _ => {}
+    }
+    let weather = sim.weather();
+    let rain = weather.intensity.powi(2) * altitude;
+    match weather.current {
+        Weather::Snow | Weather::WinterSnow => {
+            post.contrast -= 0.125 * rain;
+            post.saturation -= 0.25 * rain;
+            post.channels[2] += 0.25 * rain;
+        }
+        Weather::Rain | Weather::Storm => {
+            post.channels[2] += 0.1 * rain;
+            let (saturation, brightness) = if weather.current == Weather::Rain {
+                (0.125, 0.0625)
+            } else {
+                (0.2, 0.1)
+            };
+            post.saturation -= saturation * rain;
+            post.brightness -= brightness * rain;
+        }
+        Weather::BloodRain => {
+            post.channels[0] += 0.4 * rain;
+            post.channels[1] += 0.1 * rain;
+            post.saturation += 0.125 * rain;
+            post.exposure -= 0.125 * rain;
+        }
+        Weather::Fog if config.option_switch("fog", true) => {
+            post.saturation -= 0.4 * rain;
+            post.contrast -= 0.25 * rain;
+        }
+        _ => {}
+    }
+    let mut haze = 0.0;
+    if hot {
+        let warmth = if nether {
+            (temp * 2.0).clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        post.saturation += 0.125 * warmth - (0.5 - temp).max(0.0);
+        post.channels[0] += 1.2 * warmth;
+        post.channels[1] += 0.3 * warmth;
+        post.exposure -= 0.125;
+        post.contrast -= 0.05;
+        post.brightness -= 0.05;
+        haze = warmth;
+    }
+    if !nether
+        && matches!(season, Season::Summer | Season::Fall)
+        && temp >= 0.85
+        && humidity <= 0.15
+    {
+        haze = ((temp - 0.85) / 0.15 * (1.0 - humidity / 0.15)).clamp(0.0, 1.0);
+    }
+    post.heat_haze = haze * config.option_value("heat_haze", 0.5) * 3.0;
+    post.brightness *= correction;
+    post.contrast *= correction;
+    post.exposure *= correction;
+    post.saturation *= correction;
+    post.channels = post.channels.map(|channel| channel * correction);
+    frame.effects.post_processing = post;
+}
+
 /// Effects and extended actor poses sampled together, also reused for live screenshots.
 #[derive(Clone, Default)]
 pub(crate) struct SampledEffects {
@@ -496,6 +627,50 @@ impl SampledEffects {
             effects: self.effects,
         }
     }
+}
+
+/// RenderGlobal, ParticleEngine and TileEntityRenderDispatcher use three distinct distance tests.
+pub(crate) fn apply_visibility_settings(
+    frame: &mut bta_render::Frame<'_>,
+    config: &crate::config::GameConfig,
+    sim: Option<&Sim>,
+) {
+    let eye = frame.camera.camera_pos;
+    let entity_scale = 0.1 + config.option_value("entity_render_distance", 0.9 / 2.9) * 2.9;
+    let mounted = sim.and_then(bta_world::Sim::mounted_entity);
+    let before = frame.world.entities.len();
+    frame.world.entities.retain(|e| {
+        Some(e.id) == mounted
+            || e.position.distance_squared(eye) < f64::from(e.render_radius * entity_scale).powi(2)
+    });
+    if before != frame.world.entities.len() && !frame.world.mob_labels.is_empty() {
+        let visible: std::collections::HashSet<_> = frame
+            .world
+            .entities
+            .iter()
+            .map(|e| e.position.to_array().map(f64::to_bits))
+            .collect();
+        frame
+            .world
+            .mob_labels
+            .retain(|(_, _, p, _)| visible.contains(&p.to_array().map(f64::to_bits)));
+    }
+    let particle_distance =
+        16. * (1. + (config.option_value("particle_render_distance", 7. / 23.) * 23.).round());
+    frame
+        .effects
+        .particles
+        .retain(|p| p.pos.distance_squared(eye) <= f64::from(particle_distance).powi(2));
+    frame.effects.tile_entities.retain(|te| {
+        let pos = glam::DVec3::new(
+            f64::from(te.pos.x) + 0.5,
+            f64::from(te.pos.y) + 0.5,
+            f64::from(te.pos.z) + 0.5,
+        );
+        pos.distance_squared(eye) <= 4096. * f64::from(entity_scale)
+    });
+    frame.effects.fancy_sign_outlines = config.option_switch("text_outline_quality", true);
+    frame.effects.outline_visibility = config.option_value("block_outline_width", 0.25);
 }
 
 /// View values retained across a live screenshot's offscreen mesh flush.
@@ -650,6 +825,52 @@ pub(crate) fn yes_no(b: bool) -> &'static str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn visibility_settings_apply_native_entity_particle_and_tile_distance_units() {
+        use bta_render::{Frame, Particle, ParticleKind, TileEntityKind, TileEntityRender};
+        use bta_world::entities::{EntityKind, MobKind};
+        let mut sim = Sim::new(World::new(1, WorldType::Flat)).unwrap();
+        for x in [3., 30.] {
+            sim.entities.spawn(
+                EntityKind::Passive(MobKind::Pig),
+                DVec3::new(x, 0., 0.),
+                DVec3::ZERO,
+            );
+        }
+        let mut frame = Frame {
+            world: FrameWorld::from_sim(&sim, 8, 0.),
+            ..Default::default()
+        };
+        frame.camera.camera_pos = DVec3::ZERO;
+        for x in [16., 17.] {
+            frame.effects.particles.push(Particle {
+                kind: ParticleKind::Smoke,
+                pos: DVec3::X * x,
+                age: 0.,
+                size: 0.1,
+                color: [1.; 4],
+            });
+        }
+        for x in [18, 23] {
+            frame.effects.tile_entities.push(TileEntityRender {
+                pos: BlockPos { x, y: 0, z: 0 },
+                kind: TileEntityKind::Chest {
+                    lid_angle: 0.,
+                    facing: 2,
+                    double: false,
+                },
+            });
+        }
+        let mut cfg = crate::config::GameConfig::default();
+        cfg.extra.insert("entity_render_distance".into(), 0.);
+        cfg.extra.insert("particle_render_distance".into(), 0.);
+        apply_visibility_settings(&mut frame, &cfg, Some(&sim));
+        assert_eq!(frame.world.entities.len(), 1);
+        assert_eq!(frame.effects.particles.len(), 1);
+        assert_eq!(frame.effects.tile_entities.len(), 1);
+        assert_eq!(frame.effects.particles[0].pos.x, 16.);
+        assert_eq!(frame.effects.tile_entities[0].pos.x, 18);
+    }
     #[test]
     fn carried_block_replaces_selected_hotbar_item_in_hand() {
         let mut sim = Sim::new(World::new(0, WorldType::Empty)).unwrap();

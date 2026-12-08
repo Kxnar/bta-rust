@@ -154,6 +154,9 @@ pub struct World {
     pub(crate) triggers: BTreeSet<BlockPos>,
     chunks: FxHashMap<ChunkPos, Loaded>,
     dirty: FxHashSet<SectionPos>,
+    population_rng: bta_core::rng::JavaRandom,
+    /// World.immediatelyUpdatedPositions: shared by every owner decorated in one tick.
+    population_ticks: FxHashSet<(BlockPos, u16)>,
     clock: u64,
     async_eviction: bool,
     pub blocks: BlockTable,
@@ -180,6 +183,8 @@ impl World {
             changed: Default::default(),
             chunks: Default::default(),
             dirty: Default::default(),
+            population_rng: bta_core::rng::JavaRandom::new(seed),
+            population_ticks: Default::default(),
             clock: 0,
             async_eviction: false,
             generator: WorldGenerator::with_table(seed, world_type, blocks.clone()),
@@ -235,9 +240,19 @@ impl World {
         kind: WorldType,
     ) -> io::Result<Self> {
         let mut world = Self::from_storage(WorldStorage::create(path, name, seed, kind)?)?;
-        world.ensure_chunk(ChunkPos::default())?;
-        let y = world.height(0, 0).unwrap_or(1);
-        world.storage.as_mut().unwrap().level.spawn_y = y;
+        let spawn = if let Some(spawn) = world.generator.natural_spawn() {
+            world.ensure_chunk(spawn.chunk())?;
+            spawn
+        } else {
+            world.ensure_chunk(ChunkPos::default())?;
+            BlockPos {
+                x: 0,
+                y: world.height(0, 0).unwrap_or(1),
+                z: 0,
+            }
+        };
+        let level = &mut world.storage.as_mut().unwrap().level;
+        (level.spawn_x, level.spawn_y, level.spawn_z) = (spawn.x, spawn.y, spawn.z);
         world.save_dirty_chunks()?;
         Ok(world)
     }
@@ -331,6 +346,13 @@ impl World {
             z: z >> 4,
         })?;
         Some(c.temperature[((x & 15) * 16 + (z & 15)) as usize])
+    }
+    pub fn humidity_at(&self, x: i32, z: i32) -> Option<f64> {
+        let c = self.chunks.get(&ChunkPos {
+            x: x >> 4,
+            z: z >> 4,
+        })?;
+        Some(c.humidity[((x & 15) * 16 + (z & 15)) as usize])
     }
     pub fn height(&self, x: i32, z: i32) -> Option<i32> {
         let p = BlockPos { x, y: 0, z };
@@ -606,11 +628,13 @@ impl World {
             biome_registry: c.biomes.clone(),
         })
     }
-    pub(crate) fn tile_entities(&self) -> impl Iterator<Item = (BlockPos, Container)> + '_ {
+    pub fn tile_entities_with_data(
+        &self,
+    ) -> impl Iterator<Item = (BlockPos, Container, &bta_core::nbt::NbtTag)> + '_ {
         self.chunks
             .values()
             .flat_map(|c| c.meta.tile_entities.iter())
-            .filter_map(|t| Some((containers::position(t)?, Container::decode(t)?)))
+            .filter_map(|t| Some((containers::position(t)?, Container::decode(t)?, t)))
     }
     pub fn container(&self, p: BlockPos) -> Option<Container> {
         let c = self.chunks.get(&p.chunk())?;

@@ -7,6 +7,7 @@ pub(crate) struct Pipelines {
     pub(crate) sunrise: RenderPipeline,
     pub(crate) celestial: RenderPipeline,
     pub(crate) stars: RenderPipeline,
+    pub(crate) aurora: RenderPipeline,
     pub(crate) cloud: RenderPipeline,
     pub(crate) cloud_depth: RenderPipeline,
     pub(crate) solid: RenderPipeline,
@@ -71,6 +72,7 @@ impl Pipelines {
             storage,                            // entity bone transforms
             storage,                            // per-layer cmask/emiss fast-path flags
             tex(TextureViewDimension::D2Array), // misc effects (rain, cracks, particles)
+            tex(TextureViewDimension::D2),      // aurora
         ]
         .into_iter()
         .enumerate()
@@ -240,6 +242,18 @@ impl Pipelines {
                 },
                 tri,
                 None,
+            ),
+            aurora: make(
+                &sky_module,
+                "aurora_vs",
+                "aurora_fs",
+                alpha,
+                tri,
+                vertices(
+                    64,
+                    VertexStepMode::Vertex,
+                    &wgpu::vertex_attr_array![0=>Float32x3,1=>Float32x3,2=>Float32x4,3=>Float32x4,4=>Float32x2],
+                ),
             ),
             stars: make(
                 &sky_module,
@@ -426,6 +440,7 @@ impl Pipelines {
             poses.as_entire_binding(),
             a.layer_flags.as_entire_binding(),
             T(&a.misc),
+            T(&a.aurora),
         ];
         let entries = resources
             .into_iter()

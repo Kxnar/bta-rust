@@ -65,30 +65,12 @@ pub(crate) fn stack(t: &Tag) -> Option<ItemStack> {
     if count <= 0 {
         return None;
     }
-    let mut stack = ItemStack {
+    let stack = ItemStack::from_item_data(
         id,
-        count: count as u16,
-        meta: t.get_short("Damage").unwrap_or(0),
-    };
-    if id == crate::ids::PAINTBRUSH {
-        let color = t
-            .get("Data")
-            .and_then(|v| v.get_int("Color"))
-            .filter(|v| *v >= 0)
-            .map(|v| v as u8);
-        stack.set_brush_color(color);
-    }
-    if stack.bucket_capacity() > 0
-        && let Some(data) = t.get("Data")
-        && let Some(state) = data
-            .get_string("State")
-            .and_then(crate::bucket::BucketContent::from_key)
-    {
-        stack.bucket_fill(
-            state,
-            data.get_int("Charges").unwrap_or(0).clamp(0, 255) as u8,
-        );
-    }
+        count as u16,
+        t.get_short("Damage").unwrap_or(0),
+        t.get("Data"),
+    );
     Some(stack)
 }
 pub(crate) fn write_stack(s: ItemStack, original: Option<&Tag>) -> Compound {

@@ -24,7 +24,7 @@ pub struct LevelData {
     pub spawn_z: i32,
     pub version: i32,
     pub difficulty: i32,
-    pub(crate) cheats_enabled: bool,
+    pub cheats_enabled: bool,
     pub difficulty_lock: bool,
     pub level_name: String,
     pub last_player_uuid: Option<String>,

@@ -2,9 +2,70 @@
 
 use super::*;
 
+/// `ChunkProviderThreaded.saveChunks(false)` (the default `CHUNK_PROVIDER`) returns
+/// after its seventh chunk.
+const PAUSE_SAVE_BATCH: usize = 7;
+
 impl Sim {
     /// Checkpoint terrain, moving entities and the active player to their native NBT records.
     pub fn save_dirty_chunks(&mut self) -> io::Result<()> {
+        self.save_world_data()?;
+        self.world.save_dirty_chunks()
+    }
+    /// `World.pauseScreenSave(tickCount)`, called by `ScreenPause` on open (tick 0)
+    /// and every screen tick: the first call writes the world data, then each call
+    /// writes one `ChunkProviderThreaded.saveChunks(false)` batch. `false` while
+    /// chunks remain (the pause screen shows "Saving..."); unsaved worlds report
+    /// done (`canSave() == false`).
+    pub fn pause_screen_save(&mut self, tick: u32) -> io::Result<bool> {
+        if self.world.storage.is_none() {
+            return Ok(true);
+        }
+        if tick == 0 {
+            self.save_world_data()?;
+            if let Some(storage) = &self.world.storage {
+                storage.save_metadata()?;
+            }
+        }
+        self.world.save_dirty_chunk_batch(PAUSE_SAVE_BATCH)
+    }
+    /// `SHOW_COLLISION_BOXES` input: the local player first (at its current
+    /// position, head height at its eye), then every loaded entity at `partial`.
+    pub fn debug_outlines(&self, partial: f32) -> Vec<crate::entities::DebugOutline> {
+        let p = &self.player;
+        let player = crate::entities::DebugOutline {
+            bounds: p.bounds(),
+            feet: p.position,
+            head_height: p.eye().y - p.position.y,
+            yaw: p.yaw,
+            pitch: p.pitch,
+        };
+        std::iter::once(player)
+            .chain(self.entities.debug_outlines(partial))
+            .collect()
+    }
+
+    /// Collision boxes touching the local player, including the block supporting them.
+    pub fn debug_contact_boxes(&self) -> Vec<Aabb> {
+        let margin = 0.002;
+        let contact = self
+            .player
+            .bounds()
+            .expand(-margin, -margin, -margin)
+            .expand(margin, margin, margin);
+        crate::physics::obstacles(&self.world, contact)
+            .into_iter()
+            .filter(|bounds| bounds.intersects(&contact))
+            .map(|bounds| {
+                bounds
+                    .expand(-margin, -margin, -margin)
+                    .expand(margin, margin, margin)
+            })
+            .collect()
+    }
+    /// `World.saveWorldData`: entity records into their chunks, the player, weather
+    /// and time; chunk terrain is left to [`World::save_dirty_chunks`].
+    fn save_world_data(&mut self) -> io::Result<()> {
         let destinations = self.entities.positions().map(column);
         self.world.ensure_chunks(destinations)?;
         self.sync_chunk_entities();
@@ -43,7 +104,7 @@ impl Sim {
         storage.level.time = self.seasons.time;
         storage.save_player(tag.clone())?;
         self.original_player = tag;
-        self.world.save_dirty_chunks()
+        Ok(())
     }
     /// Evict chunks outside the player-centered square of the given radius.
     /// Entities are removed from the simulation only after their records are saved.

@@ -3,7 +3,7 @@ use bta_core::nbt::NbtTag as Tag;
 
 impl Sim {
     pub fn tile_entities(&self) -> impl Iterator<Item = (BlockPos, Container)> + '_ {
-        self.world.tile_entities()
+        self.world.tile_entities_with_data().map(|(p, c, _)| (p, c))
     }
     pub(crate) fn open_tile_entity(&mut self, p: BlockPos) -> bool {
         self.screen = Some(match self.world.block(p) {

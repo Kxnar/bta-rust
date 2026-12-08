@@ -20,14 +20,28 @@ use std::{
 };
 use tint::{redstone_color, tint_palette};
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeshOptions {
     pub greedy_meshing: bool,
+    /// `GameSettings.CONNECTED_GLASS`: `BlockModelGlass` picks one of 16 border
+    /// textures from same-block neighbours.
+    pub connected_glass: bool,
+    /// `GameSettings.BIOME_WATER`: `BlockColorWater` samples `colormap/water`;
+    /// off, water is untinted (the animated texture keeps its own blue).
+    pub biome_water: bool,
+    /// `GameSettings.TREE_SHADOWS` (`BlockLogicLeavesBase.enableTreeShadowing`):
+    /// leaves darken neighbouring ambient occlusion.
+    pub leaf_shadow: bool,
+    pub leaves_quality: bta_assets::models::LeavesQuality,
 }
 impl Default for MeshOptions {
     fn default() -> Self {
         Self {
             greedy_meshing: true,
+            connected_glass: false,
+            biome_water: true,
+            leaf_shadow: true,
+            leaves_quality: Default::default(),
         }
     }
 }
@@ -63,6 +77,7 @@ impl Scratch {
         n: &SectionNeighborhood,
         center: &bta_world::ChunkSection,
         table: &BlockTable,
+        leaf_shadow: bool,
     ) {
         if self.cells.len() != 18 * 18 * 18 {
             self.cells.resize(
@@ -95,7 +110,7 @@ impl Scratch {
                         meta: center.data[i],
                         opaque,
                         light: render_light(n, id, x as i32, y as i32, z as i32, (sky << 4) | blk),
-                        ao: cell_ao(id, opaque),
+                        ao: cell_ao(id, opaque, leaf_shadow),
                     };
                 }
             }
@@ -112,7 +127,7 @@ impl Scratch {
                 meta,
                 opaque,
                 light: render_light(n, id, x, y, z, n.packed_light(x, y, z)),
-                ao: cell_ao(id, opaque),
+                ao: cell_ao(id, opaque, leaf_shadow),
             }
         };
         for y in -1i32..17 {
@@ -146,15 +161,36 @@ struct BlockMesh<'a> {
     assets: &'a PreparedAssets,
     table: &'a BlockTable,
     p: [usize; 3],
+    model_offset: Vec3,
     index: usize,
     id: u16,
     meta: u8,
     visual: BlockVisual,
     tint: u32,
     greedy: bool,
+    connected_glass: bool,
+    cull_matching_leaves: bool,
     smooth_lighting: bool,
     item: bool,
 }
+/// Attached translation from BTA's BlockModelGenericShifted. Arithmetic wraps as a Java long.
+fn plant_offset(section: SectionPos, local: [usize; 3]) -> Vec3 {
+    let [x, y, z] = std::array::from_fn(|i| {
+        i64::from([section.x, section.y, section.z][i]) * 16 + local[i] as i64
+    });
+    let seed = (x * 3_129_871) ^ (z * 116_129_781) ^ y;
+    let mixed = seed
+        .wrapping_mul(seed)
+        .wrapping_mul(42_317_861)
+        .wrapping_add(seed.wrapping_mul(11));
+    let sample = |shift: u32| ((mixed >> shift) & 15) as f32 / 15.0;
+    Vec3::new(
+        (sample(16) - 0.5) * 0.5,
+        (sample(20) - 1.0) * 0.2,
+        (sample(24) - 0.5) * 0.5,
+    )
+}
+
 impl BlockMesh<'_> {
     fn neighbor(&self, dir: usize) -> Cell {
         self.scratch.cells[self.index.wrapping_add_signed(normal(dir))]
@@ -162,6 +198,7 @@ impl BlockMesh<'_> {
     fn hidden(&self, dir: usize) -> bool {
         let n = self.neighbor(dir);
         n.opaque
+            || (self.cull_matching_leaves && self.id == n.id && (290..=300).contains(&self.id))
             || (self.visual.archetype == Archetype::Fluid
                 && n.id != 0
                 && (self.id == n.id
@@ -230,7 +267,7 @@ fn mesh_section_lit(
         return mesh;
     };
     SCRATCH.with_borrow_mut(|scratch| {
-        scratch.fill(n, center, table);
+        scratch.fill(n, center, table, options.leaf_shadow);
         let mut palettes: [Option<[u32; 256]>; 16] = [None; 16];
         for (i, &raw) in center.blocks.iter().enumerate() {
             let id = raw & 0x3fff;
@@ -240,7 +277,9 @@ fn mesh_section_lit(
             let p = [i % 16, i / 256, i / 16 % 16];
             let index = cell_index(p);
             let meta = center.data[i];
-            let visual = *assets.visuals.get(id as usize, meta);
+            let visual = *assets
+                .visuals
+                .for_quality(id, meta, options.leaves_quality, false);
             // Solid interior blocks have no visible surfaces.
             if table.is_opaque(id)
                 && visual.archetype == Archetype::Cube
@@ -248,21 +287,33 @@ fn mesh_section_lit(
             {
                 continue;
             }
-            let tint = palettes[visual.tint as usize]
-                .get_or_insert_with(|| tint_palette(&assets.colormaps, visual.tint, n, season))
-                [p[2] + 16 * p[0]];
+            let tint = if visual.tint == TintSource::Water && !options.biome_water {
+                0xffffff
+            } else {
+                palettes[visual.tint as usize]
+                    .get_or_insert_with(|| tint_palette(&assets.colormaps, visual.tint, n, season))
+                    [p[2] + 16 * p[0]]
+            };
             BlockMesh {
                 scratch,
                 mesh: &mut mesh,
                 assets,
                 table,
                 p,
+                model_offset: if matches!(id, 320 | 321 | 323) {
+                    plant_offset(n.pos, p)
+                } else {
+                    Vec3::ZERO
+                },
                 index,
                 id,
                 meta,
                 visual,
                 tint,
                 greedy: options.greedy_meshing,
+                connected_glass: options.connected_glass,
+                cull_matching_leaves: options.leaves_quality
+                    != bta_assets::models::LeavesQuality::Fancy,
                 smooth_lighting,
                 item: false,
             }
@@ -291,6 +342,7 @@ pub(crate) fn item_vertices(
     table: &BlockTable,
     id: u16,
     meta: u8,
+    leaves_quality: bta_assets::models::LeavesQuality,
 ) -> Vec<CustomVertex> {
     let mut mesh = SectionMesh::default();
     SCRATCH.with_borrow_mut(|scratch| {
@@ -314,12 +366,15 @@ pub(crate) fn item_vertices(
             assets,
             table,
             p,
+            model_offset: Vec3::ZERO,
             index,
             id,
             meta,
-            visual: *assets.visuals.get(id as usize, meta),
+            visual: *assets.visuals.for_quality(id, meta, leaves_quality, true),
             tint: 0,
             greedy: false,
+            connected_glass: false,
+            cull_matching_leaves: false,
             smooth_lighting: false,
             item: true,
         }
@@ -426,11 +481,11 @@ mod tests {
         cells[base - 1] = solid;
         let (light, ao) = smooth(&cells, base, 1);
         assert_eq!(light, [0xfa; 4]);
-        assert_eq!(ao, [1, 0, 0, 1]);
+        assert_eq!(ao, [1.0, 0.0, 0.0, 1.0]);
         cells[base - 18] = solid;
         let (light, ao) = smooth(&cells, base, 1);
         assert_eq!(light, [0xfa; 4]);
-        assert_eq!(ao, [3, 1, 0, 1]);
+        assert_eq!(ao, [3.0, 1.0, 0.0, 1.0]);
     }
 
     #[test]
@@ -482,6 +537,29 @@ mod tests {
             assert_eq!(east[7], 0x080000);
             assert_eq!(west[15 + 16 * 15], 0x000800);
         }
+    }
+
+    #[test]
+    fn connected_glass_mask_follows_block_model_glass_sides() {
+        use geometry::connected_glass_mask;
+        // Glass above and to the east only.
+        let same = |d: usize| matches!(d, 1 | 5);
+        // South face: left is west, right is east -> up | right.
+        assert_eq!(connected_glass_mask(3, same), 1 | 8);
+        // North face mirrors: east is on the left.
+        assert_eq!(connected_glass_mask(2, same), 1 | 4);
+        // West face: north left, south right; east is behind it.
+        assert_eq!(connected_glass_mask(4, same), 1);
+        // Top face: north up, south down, west left, east right.
+        assert_eq!(connected_glass_mask(1, same), 8);
+        assert_eq!(connected_glass_mask(0, |_| true), 15);
+    }
+
+    #[test]
+    fn leaf_shadowing_toggles_leaf_ambient_occlusion() {
+        assert_eq!(cell_ao(290, false, true), 8); // Oak leaves.
+        assert_eq!(cell_ao(290, false, false), 0);
+        assert_eq!(cell_ao(STONE, true, false), 10);
     }
 
     #[test]

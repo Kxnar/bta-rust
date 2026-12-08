@@ -161,6 +161,7 @@ fn check_mesher(assets: &PreparedAssets, table: &BlockTable) {
             Default::default(),
             MeshOptions {
                 greedy_meshing: greedy,
+                ..Default::default()
             },
         )
     };
@@ -632,9 +633,13 @@ fn capture_parity(
         body_yaw: 0.,
         head_yaw: 12.,
         head_pitch: 8.,
+        age_ticks: 0.,
         limb_swing: 0.,
         limb_swing_amount: 0.8,
         hurt_ticks: 0,
+        death_time: 0.,
+        render_radius: 64.,
+        skin_variant: 0,
     };
     for kind in [
         HostileKind::Zombie,
@@ -658,9 +663,13 @@ fn capture_parity(
         body_yaw: 0.,
         head_yaw: 0.,
         head_pitch: 0.,
+        age_ticks: 0.,
         limb_swing: 0.,
         limb_swing_amount: 0.,
         hurt_ticks: 0,
+        death_time: 0.,
+        render_radius: 64.,
+        skin_variant: 0,
     });
     renderer.render_frame(&frame, &empty)?;
     assert!(differing_pixels(&terrain, &renderer.capture_offscreen_rgba()?.2) > 300);
@@ -669,6 +678,393 @@ fn capture_parity(
     frame.world.held_item_id = Some(GRASS);
     renderer.render_frame(&frame, &empty)?;
     assert!(differing_pixels(&terrain, &renderer.capture_offscreen_rgba()?.2) > 300);
+    Ok(())
+}
+
+#[test]
+fn leaves_quality_and_translucent_depth_change_world_pixels() -> Result<()> {
+    use bta_assets::models::LeavesQuality::{Fancy, Fast, Smart};
+    use bta_world::{ChunkData, ChunkSection};
+    if paths::current_cache_dir(&paths::version_root()).is_none() {
+        return Ok(());
+    }
+    let assets = Arc::new(PreparedAssets::load_default()?);
+    let table = BlockTable::from_registry(&assets.registry);
+    let mut cfg = RendererConfig {
+        width: 320,
+        height: 200,
+        ..Default::default()
+    };
+    let mut renderer = BtaRenderer::new_headless(assets.clone(), cfg.clone())?;
+    let mut world = World::new(7, WorldType::Flat);
+    world.blocks = table;
+    let mut chunk = ChunkData::default();
+    let mut section = ChunkSection::new(0);
+    section.sky_light.fill(255);
+    for z in 2..10 {
+        for x in 3..13 {
+            for y in 5..9 {
+                section.set_block(x, y, z, 290);
+            }
+        }
+    }
+    chunk.sections[0] = Some(Box::new(section));
+    world.insert_chunk(chunk, false);
+    let frame = Frame {
+        camera: FrameCamera {
+            camera_pos: DVec3::new(8., 7., 13.),
+            forward: Vec3::NEG_Z,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let ui = UiDrawList::new();
+    let mut shots = Vec::new();
+    for quality in [Fast, Smart, Fancy] {
+        cfg.mesh_options.leaves_quality = quality;
+        renderer.update_config(cfg.clone());
+        renderer.flush_all_meshes(&mut world, frame.camera.camera_pos)?;
+        renderer.render_frame(&frame, &ui)?;
+        shots.push(renderer.capture_offscreen_rgba()?.2);
+    }
+    assert!(differing_pixels(&shots[0], &shots[2]) > 100);
+    assert!(differing_pixels(&shots[1], &shots[2]) > 100);
+    let smart = assets.visuals.for_quality(290, 0, Smart, false);
+    assert_eq!(assets.visuals.model(smart).unwrap().elements.len(), 2);
+    assert_eq!(
+        assets.visuals.for_quality(290, 0, Smart, true),
+        assets.visuals.for_quality(290, 0, Fancy, true)
+    );
+    let mut world = World::new(0, WorldType::Flat);
+    world.blocks = BlockTable::from_registry(&assets.registry);
+    let mut chunk = ChunkData::default();
+    let mut section = ChunkSection::new(0);
+    section.sky_light.fill(255);
+    for x in 1..15 {
+        for z in 1..15 {
+            for y in [7, 10] {
+                section.set_block(x, y, z, bta_world::ids::FLUID_WATER_STILL);
+            }
+        }
+    }
+    chunk.sections[0] = Some(Box::new(section));
+    world.insert_chunk(chunk, false);
+    let frame = Frame {
+        camera: FrameCamera {
+            camera_pos: DVec3::new(8., 14., 8.),
+            forward: Vec3::NEG_Y,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    renderer.clear_world()?;
+    renderer.flush_all_meshes(&mut world, frame.camera.camera_pos)?;
+    renderer.render_frame(&frame, &ui)?;
+    let checked = renderer.capture_offscreen_rgba()?.2;
+    cfg.transparency_depth_check = false;
+    renderer.update_config(cfg);
+    renderer.render_frame(&frame, &ui)?;
+    assert!(differing_pixels(&checked, &renderer.capture_offscreen_rgba()?.2) > 100);
+    Ok(())
+}
+#[test]
+fn tooltip_styles_render_from_the_pinned_sprites() -> Result<()> {
+    if paths::current_cache_dir(&paths::version_root()).is_none() {
+        return Ok(());
+    }
+    let assets = Arc::new(PreparedAssets::load_default()?);
+    let styles = &assets.gui_sprites.tooltip_styles;
+    assert_eq!(styles.len(), 17);
+    let mut renderer = BtaRenderer::new_headless(assets.clone(), RendererConfig::default())?;
+    let mut ui = UiDrawList::new();
+    ui.rect([0., 0., 1280., 720.], [36, 54, 78, 255]);
+    for (i, style) in styles.iter().enumerate() {
+        let x = 10. + (i % 8) as f32 * 120.;
+        let y = 10. + (i / 8) as f32 * 60.;
+        ui.tooltip_background(i, style, [x, y, 88., 30.], 1.);
+    }
+    renderer.render_frame(&Frame::default(), &ui)?;
+    let (width, _, pixels) = renderer.capture_offscreen_rgba()?;
+    let mut boxes = BTreeSet::new();
+    for (i, style) in styles.iter().enumerate() {
+        let x = 10 + i % 8 * 120;
+        let y = 10 + i / 8 * 60;
+        if style.id == "crt" {
+            let pixel = |x, y| {
+                let start = 4 * (y * width as usize + x);
+                &pixels[start..start + 4]
+            };
+            // Native CRT inner is solid. Border texel (1, 1) sits two pixels
+            // outside the inner rectangle because this style pads left/top by 3.
+            assert_eq!(pixel(x + 40, y + 15), &style.inner.rgba[..4]);
+            let texel = 4 * (style.border.width as usize + 1);
+            assert_eq!(pixel(x - 2, y - 2), &style.border.rgba[texel..texel + 4]);
+        }
+        let mut image = Vec::new();
+        for row in y - 4..y + 37 {
+            let start = 4 * (row * width as usize + x - 4);
+            image.extend_from_slice(&pixels[start..start + 4 * 96]);
+        }
+        assert!(
+            boxes.insert(image),
+            "duplicate tooltip render for {}",
+            style.id
+        );
+    }
+    assert_eq!(styles[0].id, "default");
+    assert_eq!(styles[0].padding, [0.; 4]);
+    assert_eq!(
+        styles.iter().find(|s| s.id == "crt").unwrap().padding,
+        [3., 3., 3., 6.]
+    );
+    Ok(())
+}
+
+#[test]
+fn outline_width_and_frustum_options_change_vulkan_output() -> Result<()> {
+    if paths::current_cache_dir(&paths::version_root()).is_none() {
+        return Ok(());
+    }
+    let assets = Arc::new(PreparedAssets::load_default()?);
+    let mut cfg = RendererConfig::default();
+    let mut renderer = BtaRenderer::new_headless(assets, cfg.clone())?;
+    let ui = UiDrawList::new();
+    let mut frame = Frame::default();
+    frame.camera.camera_pos = DVec3::new(0.5, 10.5, 3.);
+    frame.world.show_hand = true;
+    frame.world.selection = Some(bta_world::physics::RaycastHit {
+        pos: bta_world::BlockPos { x: 0, y: 10, z: 0 },
+        face: bta_world::Direction::South,
+        distance: 2.,
+    });
+    let mut renders = Vec::new();
+    for v in [0., 0.01, 0.25, 1.] {
+        frame.effects.outline_visibility = v;
+        renderer.render_frame(&frame, &ui)?;
+        renders.push(renderer.capture_offscreen_rgba()?.2);
+    }
+    assert_eq!(differing_pixels(&renders[0], &renders[1]), 0);
+    let thin = differing_pixels(&renders[0], &renders[2]);
+    let thick = differing_pixels(&renders[0], &renders[3]);
+    assert!(
+        thin > 0 && thick > thin * 2,
+        "outline pixels {thin}/{thick}"
+    );
+    let mut world = World::new(0, WorldType::Flat);
+    world.ensure_chunks([
+        ChunkPos { x: 0, z: 0 },
+        ChunkPos { x: 0, z: 1 },
+        ChunkPos { x: 0, z: 2 },
+    ])?;
+    frame.camera.camera_pos = DVec3::new(8., 8., 8.);
+    renderer.flush_all_meshes(&mut world, frame.camera.camera_pos)?;
+    for gpu in [false, true] {
+        cfg.gpu_culling = gpu;
+        cfg.frustum_culling = true;
+        renderer.update_config(cfg.clone());
+        let culled = renderer.render_frame(&frame, &ui)?.drawn_sections;
+        cfg.frustum_culling = false;
+        renderer.update_config(cfg.clone());
+        let unculled = renderer.render_frame(&frame, &ui)?.drawn_sections;
+        assert!(unculled > culled, "GPU culling {gpu}: {culled}/{unculled}");
+    }
+    Ok(())
+}
+
+#[test]
+fn aurora_option_changes_cold_night_sky_only() -> Result<()> {
+    if paths::current_cache_dir(&paths::version_root()).is_none() {
+        return Ok(());
+    }
+    let assets = Arc::new(PreparedAssets::load_default()?);
+    let mut config = RendererConfig {
+        width: 400,
+        height: 250,
+        clouds: false,
+        ..Default::default()
+    };
+    let mut renderer = BtaRenderer::new_headless(assets, config.clone())?;
+    let mut world = World::new(0, WorldType::OverworldDefault);
+    world.insert_chunk(
+        bta_world::ChunkData {
+            temperature_map: [0.; 256],
+            ..Default::default()
+        },
+        false,
+    );
+    let mut f = Frame::default();
+    f.world.source = Some(&world);
+    f.camera.camera_pos = DVec3::new(8., 90., 8.);
+    f.camera.forward = Vec3::new(0., 0.6, -1.).normalize();
+    let ui = UiDrawList::new();
+    for (time, expected) in [(6000, false), (18000, true)] {
+        f.world.season = bta_world::SeasonState::new(time);
+        config.aurora = false;
+        renderer.update_config(config.clone());
+        renderer.render_frame(&f, &ui)?;
+        let disabled = renderer.capture_offscreen_rgba()?.2;
+        config.aurora = true;
+        renderer.update_config(config.clone());
+        renderer.render_frame(&f, &ui)?;
+        let enabled = renderer.capture_offscreen_rgba()?.2;
+        let difference = differing_pixels(&disabled, &enabled);
+        assert_eq!(
+            difference > 100,
+            expected,
+            "{time}: {difference} differing pixels"
+        );
+    }
+    Ok(())
+}
+#[test]
+fn sign_outline_quality_changes_only_glowing_sign_pixels() -> Result<()> {
+    use bta_render::{TileEntityKind, TileEntityRender};
+    if paths::current_cache_dir(&paths::version_root()).is_none() {
+        return Ok(());
+    }
+    let assets = Arc::new(PreparedAssets::load_default()?);
+    let mut renderer = BtaRenderer::new_headless(
+        assets,
+        RendererConfig {
+            width: 640,
+            height: 360,
+            ..Default::default()
+        },
+    )?;
+    let ui = UiDrawList::new();
+    let mut frame = Frame::default();
+    frame.camera.camera_pos = DVec3::new(0.5, 0.8, 2.);
+    for glowing in [false, true] {
+        frame.effects.tile_entities = vec![TileEntityRender {
+            pos: bta_world::BlockPos { x: 0, y: 0, z: 0 },
+            kind: TileEntityKind::Sign {
+                lines: ["Text".into(), String::new(), String::new(), String::new()],
+                wall: false,
+                rotation: 0,
+                ink: 4,
+                glowing,
+            },
+        }];
+        frame.effects.fancy_sign_outlines = false;
+        renderer.render_frame(&frame, &ui)?;
+        let fast = renderer.capture_offscreen_rgba()?.2;
+        frame.effects.fancy_sign_outlines = true;
+        renderer.render_frame(&frame, &ui)?;
+        let difference = differing_pixels(&fast, &renderer.capture_offscreen_rgba()?.2);
+        if glowing {
+            assert!(difference > 10, "outline changed {difference} pixels");
+        } else {
+            assert_eq!(difference, 0);
+        }
+    }
+    Ok(())
+}
+#[test]
+fn pinned_font_choices_change_rendered_glyphs() -> Result<()> {
+    use bta_assets::FontChoice;
+    if paths::current_cache_dir(&paths::version_root()).is_none() {
+        return Ok(());
+    }
+    let assets = Arc::new(PreparedAssets::load_default()?);
+    let unicode = assets.font_glyph(FontChoice::Unicode, '中').unwrap();
+    assert_eq!(assets.font_glyph(FontChoice::Default, '中'), Some(unicode));
+    assert_eq!(
+        assets.font_glyph(FontChoice::Monospace, '中'),
+        Some(unicode)
+    );
+    let mut renderer = BtaRenderer::new_headless(assets, RendererConfig::default())?;
+    let mut ui = UiDrawList::new();
+    ui.rect([0., 0., 1280., 720.], [16, 16, 16, 255]);
+    ui.text_centered([200., 40.], "Wii 中", 3., [255; 4]);
+    let mut captures = Vec::new();
+    for font in [
+        FontChoice::Default,
+        FontChoice::Monospace,
+        FontChoice::Unicode,
+    ] {
+        renderer.set_font(font);
+        let width = renderer.measure_text("Wii", 1.);
+        if font == FontChoice::Monospace {
+            assert_eq!(width, 18.);
+        }
+        renderer.render_frame(&Frame::default(), &ui)?;
+        let pixels = renderer.capture_offscreen_rgba()?.2;
+        assert!(
+            pixels.as_chunks::<4>().0.iter().any(|p| p[0] > 180),
+            "{font:?} did not render text"
+        );
+        assert!(
+            !captures.contains(&pixels),
+            "{font:?} drew identical glyphs"
+        );
+        captures.push(pixels);
+    }
+    Ok(())
+}
+
+#[test]
+fn world_post_filters_change_gpu_pixels_without_tinting_hud() -> Result<()> {
+    use bta_render::PostProcessing;
+    if paths::current_cache_dir(&paths::version_root()).is_none() {
+        return Ok(());
+    }
+    let assets = Arc::new(PreparedAssets::load_default()?);
+    let (width, height) = (480, 270);
+    let mut renderer = BtaRenderer::new_headless(
+        assets,
+        RendererConfig {
+            width,
+            height,
+            clouds: false,
+            ..Default::default()
+        },
+    )?;
+    let mut frame = Frame::default();
+    frame.camera.forward = Vec3::new(0.0, 0.7, -1.0).normalize();
+    frame.world.atmosphere = Some(bta_world::AtmosphereState {
+        celestial_angle: 0.5,
+        sky_color: [0.14, 0.24, 0.38],
+        fog_color: [0.14, 0.24, 0.38],
+        sunrise_sunset_color: None,
+        star_brightness: 1.0,
+        cloud_offset: [0.; 2],
+        cloud_height: -500.,
+    });
+    let mut ui = UiDrawList::new();
+    ui.rect([3.0, 3.0, 16.0, 16.0], [235, 43, 28, 255]);
+    renderer.render_frame(&frame, &ui)?;
+    let baseline = renderer.capture_offscreen_rgba()?.2;
+    for filters in [
+        PostProcessing {
+            fxaa: true,
+            ..Default::default()
+        },
+        PostProcessing {
+            bloom: 1,
+            ..Default::default()
+        },
+        PostProcessing {
+            bloom: 2,
+            ..Default::default()
+        },
+        PostProcessing {
+            heat_haze: 12.0,
+            time: 3.0,
+            ..Default::default()
+        },
+        PostProcessing {
+            saturation: -0.5,
+            channels: [0.2, 0.0, 0.0],
+            ..Default::default()
+        },
+    ] {
+        frame.effects.post_processing = filters;
+        renderer.render_frame(&frame, &ui)?;
+        let pixels = renderer.capture_offscreen_rgba()?.2;
+        assert_ne!(baseline, pixels, "{filters:?} did not change the world");
+        let hud = (7 * width as usize + 7) * 4;
+        assert_eq!(baseline[hud..hud + 4], pixels[hud..hud + 4]);
+    }
     Ok(())
 }
 
@@ -716,7 +1112,15 @@ fn headless_vulkan() -> Result<()> {
     assert_ne!(item, 0);
     menu.atlas_icon([40., 40., 32., 32.], item);
     let mut ui_times = vec![];
-    renderer.render_frame(&Default::default(), &menu)?;
+    let mut menu_frame = Frame::default();
+    renderer.render_frame(&menu_frame, &menu)?;
+    let ui_at_level_zero = renderer.capture_offscreen_rgba()?.2;
+    menu_frame.effects.terrain_mipmap_levels = 4;
+    renderer.render_frame(&menu_frame, &menu)?;
+    assert!(
+        renderer.capture_offscreen_rgba()?.2 == ui_at_level_zero,
+        "terrain mipmaps changed menu pixels"
+    );
     for _ in 0..30 {
         ui_times.push(
             renderer
@@ -779,6 +1183,22 @@ fn headless_vulkan() -> Result<()> {
         stats.resident_sections,
         stats.using_gpu_culling
     );
+    let mut mipmapped = frame.clone();
+    mipmapped.effects.terrain_mipmap_levels = 4;
+    renderer.render_frame(&mipmapped, &ui)?;
+    let smooth = renderer.capture_offscreen_rgba()?.2;
+    assert!(smooth != rgba, "distant terrain must use the mip chain");
+    mipmapped.effects.terrain_mipmap_smooth = false;
+    renderer.render_frame(&mipmapped, &ui)?;
+    assert!(
+        renderer.capture_offscreen_rgba()?.2 != smooth,
+        "Rough and Smooth must produce different terrain pixels"
+    );
+    renderer.render_frame(&frame, &ui)?;
+    assert!(
+        renderer.capture_offscreen_rgba()?.2 == rgba,
+        "disabling terrain mipmaps must restore the original pixels"
+    );
     capture_parity(&mut renderer, &world, &assets, &frame)?;
     let cfg = RendererConfig {
         smooth_lighting: false,
@@ -787,6 +1207,7 @@ fn headless_vulkan() -> Result<()> {
         vertical_fov_radians: Some(65f32.to_radians()),
         mesh_options: bta_render::MeshOptions {
             greedy_meshing: false,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -900,5 +1321,61 @@ fn headless_vulkan() -> Result<()> {
     let stats = renderer.render_frame(&frame, &ui)?;
     assert_eq!(stats.resident_sections, 0);
     assert_eq!(stats.drawn_quads, 0);
+    Ok(())
+}
+
+#[test]
+fn cape_option_controls_asset_pack_cape_pixels() -> Result<()> {
+    if paths::current_cache_dir(&paths::version_root()).is_none() {
+        return Ok(());
+    }
+    let mut assets = PreparedAssets::load_default()?;
+    assert!(assets.entity_geo.model("player.cape").is_some());
+    let temp = TempSave(std::env::temp_dir().join(format!("bta-cape-test-{}", std::process::id())));
+    let cape_dir = temp.0.join(paths::ASSETS_DIR).join("textures/entity/char");
+    fs::create_dir_all(&cape_dir)?;
+    image::RgbaImage::from_pixel(64, 32, image::Rgba([255, 0, 190, 255]))
+        .save(cape_dir.join("cape.png"))?;
+    assets.cache_dir = temp.0.clone();
+    let mut renderer = BtaRenderer::new_headless(
+        Arc::new(assets),
+        RendererConfig {
+            width: 320,
+            height: 240,
+            clouds: false,
+            ..Default::default()
+        },
+    )?;
+    let mut frame = Frame::default();
+    // Above the world, sampling light yields full skylight without meshing terrain.
+    frame.effects.third_person_player = Some(bta_render::PlayerModel {
+        position: DVec3::new(0.0, 270.0, 0.0),
+        ..Default::default()
+    });
+    let ui = UiDrawList::new();
+    let mut changed = false;
+    for z in [-3.0_f64, 3.0] {
+        frame.camera.camera_pos = DVec3::new(0.0, 271.1, z);
+        frame.camera.forward = Vec3::new(0.0, 0.0, -z.signum() as f32);
+        frame.effects.player_skin.cape = false;
+        renderer.render_frame(&frame, &ui)?;
+        let disabled = renderer.capture_offscreen_rgba()?.2;
+        frame.effects.player_skin.cape = true;
+        renderer.render_frame(&frame, &ui)?;
+        let enabled = renderer.capture_offscreen_rgba()?.2;
+        changed |= enabled
+            .chunks_exact(4)
+            .zip(disabled.chunks_exact(4))
+            .any(|(on, off)| {
+                on != off
+                    && on[0] > 40
+                    && on[0] > on[1].saturating_add(30)
+                    && on[2] > on[1].saturating_add(20)
+            });
+    }
+    assert!(
+        changed,
+        "enabling the cape did not draw its supplied texture"
+    );
     Ok(())
 }

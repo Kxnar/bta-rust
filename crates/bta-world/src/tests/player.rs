@@ -112,7 +112,10 @@ fn huge_entity_motion_is_clamped_and_large_sweeps_stop() {
     );
     sim.step(InputFrame::default()).unwrap();
     let state = sim.entities.render_states().next().unwrap();
-    assert_eq!(state.position, DVec3::new(14.5, 15., -5.5));
+    // The clamped motion is applied after the pig's airborne steering input.
+    let steering = state.position - DVec3::new(14.5, 15., -5.5);
+    assert_eq!(steering.y, 0.);
+    assert!(steering.length() <= 0.020_000_001);
     let huge = DVec3::new(1e9, 0., -1e9);
     assert_eq!(
         physics::move_body(&sim.world, sim.player.bounds(), huge, false, 0.).delta,

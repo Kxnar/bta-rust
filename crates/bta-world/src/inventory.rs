@@ -18,6 +18,15 @@ impl ItemStack {
         (self.id == crate::ids::PAINTBRUSH && (1..=16).contains(&encoded))
             .then(|| (encoded - 1) as u8)
     }
+    /// Native item stack limit, including ItemBucket's single filled bucket limit.
+    pub fn max_stack_size(self, reg: &RegistryBundle) -> u16 {
+        if self.bucket_contents().is_some() {
+            1
+        } else {
+            maximum(reg, self.id)
+        }
+    }
+
     pub fn new(id: u16, count: u16) -> Self {
         Self { id, count, meta: 0 }
     }
@@ -30,6 +39,7 @@ pub fn block_item(reg: &RegistryBundle, block: u16) -> u16 {
 }
 pub(crate) fn placed_block(reg: &RegistryBundle, id: u16) -> Option<u16> {
     if let Some(bottom) = match id {
+        crate::ids::SUGARCANE_ITEM => Some(crate::ids::SUGARCANE),
         crate::ids::BASKET_ITEM => Some(crate::ids::BASKET),
         crate::ids::DUST_REDSTONE => Some(crate::ids::REDSTONE_WIRE),
         16451 => Some(710),
@@ -176,11 +186,7 @@ impl Inventory {
     }
     /// Returns the uninserted remainder, allowing partial pickup without losing items.
     pub fn insert(&mut self, mut item: ItemStack, reg: &RegistryBundle) -> u16 {
-        let limit = if item.bucket_contents().is_some() {
-            1
-        } else {
-            maximum(reg, item.id)
-        };
+        let limit = item.max_stack_size(reg);
         for slot in self.slots.iter_mut().filter(|s| s.is_some()) {
             put(slot, &mut item, limit);
         }
@@ -493,11 +499,7 @@ pub(crate) fn transfer(
         return false;
     };
     let before = item.count;
-    let limit = if item.bucket_contents().is_some() {
-        1
-    } else {
-        maximum(reg, item.id)
-    };
+    let limit = item.max_stack_size(reg);
     put(dest, &mut item, limit);
     if item.count == before {
         return false;
@@ -703,6 +705,16 @@ pub(crate) fn harvest_drop(
     let mut count = 1;
     let mut meta = 0;
     let id = match block {
+        SUGARCANE => SUGARCANE_ITEM,
+        TALLGRASS | TALLGRASS_FERN => {
+            let silk = held.is_some_and(|s| {
+                matches!(s.id, 16487 | 16528) || mining_tool(s.id).is_some_and(|tool| tool.silk)
+            });
+            if !silk {
+                return None;
+            }
+            block
+        }
         BASKET => BASKET_ITEM,
         _ if crate::block_props::is_slab(block) => {
             count = if data & 3 == 1 { 2 } else { 1 };

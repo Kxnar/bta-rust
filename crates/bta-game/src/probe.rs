@@ -44,6 +44,14 @@ pub(crate) enum ProbeCommand {
     ChunkGenReal(ChunkArgs),
     /// Terrain after all four overlapping owners have populated it.
     ChunkDecorated(ChunkArgs),
+    /// Record actual streamed chunk insertion order and populated interior blocks for the Java differential.
+    LoadedRegion {
+        #[command(flatten)]
+        chunk: ChunkArgs,
+        #[arg(value_parser = clap::value_parser!(u32).range(2..=12))]
+        radius: u32,
+        dump: PathBuf,
+    },
     /// World type, climate and sky at a camera position.
     Atmosphere {
         world_type: String,
@@ -119,6 +127,11 @@ pub(crate) fn evaluate(cmd: &ProbeCommand) -> Result<Value> {
             args.cz,
             ChunkStage::Decorated,
         ),
+        ProbeCommand::LoadedRegion {
+            chunk,
+            radius,
+            dump,
+        } => loaded_region(chunk, *radius, dump),
         ProbeCommand::Replay { scenario, watch } => replay(scenario, watch),
         ProbeCommand::RegistrySummary => registry_summary(),
         ProbeCommand::Atmosphere {
@@ -144,6 +157,45 @@ pub(crate) fn evaluate(cmd: &ProbeCommand) -> Result<Value> {
         }
         ProbeCommand::ChunkRead { mcr_path, cx, cz } => chunk_read(mcr_path, *cx, *cz),
     }
+}
+
+fn loaded_region(args: &ChunkArgs, radius: u32, dump: &Path) -> Result<Value> {
+    use bta_world::{ChunkPos, Sim, World};
+    use std::io::{BufWriter, Write};
+    // Sim initialization loads a spawn chunk. Start the streaming trace with a
+    // fresh generator so Java receives every insertion, including the origin.
+    let mut sim = Sim::new(World::new(args.seed, bta_world::WorldType::Empty))?;
+    sim.world = World::new(args.seed, args.world_type.parse()?);
+    sim.player.position.x = f64::from(args.cx) * 16. + 0.5;
+    sim.player.position.z = f64::from(args.cz) * 16. + 0.5;
+    let mut order = Vec::new();
+    let mut streamer = crate::streaming::ChunkStreamer::new(&sim.world, None, 1)?;
+    streamer.flush_recording(&mut sim, radius, |p| order.push([p.x, p.z]))?;
+    let mut output = BufWriter::new(std::fs::File::create(dump)?);
+    let interior = radius as i32 - 2;
+    for cz in args.cz - interior..=args.cz + interior {
+        for cx in args.cx - interior..=args.cx + interior {
+            let c = sim
+                .world
+                .chunk_data(ChunkPos { x: cx, z: cz })
+                .context("missing streamed chunk")?;
+            ensure!(c.terrain_populated, "unpopulated interior chunk {cx},{cz}");
+            for y in 0..HEIGHT {
+                for z in 0..SIDE {
+                    for x in 0..SIDE {
+                        let id = c.get_block(x, y, z) & BLOCK_ID_MASK;
+                        output.write_all(&id.to_le_bytes())?;
+                        let meta = c.sections[y / 16]
+                            .as_ref()
+                            .map_or(0, |s| s.get_meta(x, y % 16, z));
+                        output.write_all(&[meta])?;
+                    }
+                }
+            }
+        }
+    }
+    output.flush()?;
+    Ok(json!({"order": order}))
 }
 
 fn replay(path: &Path, watch: &Path) -> Result<Value> {

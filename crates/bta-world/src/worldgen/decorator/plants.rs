@@ -4,6 +4,15 @@ fn offset(r: &mut JavaRandom, bound: i32) -> i32 {
     r.next_int_bounded(bound) - r.next_int_bounded(bound)
 }
 
+/// `BlockLogicSugarcane.canStay` with the pinned `GROWS_SUGAR_CANE` and `IS_WATER` tags.
+pub(super) fn cane_can_stay(c: &Area, p: IVec3) -> bool {
+    let soil = p - IVec3::Y;
+    let id = get(c, soil);
+    id == SUGARCANE
+        || (matches!(id, 200..=202 | 220..=222 | 225..=226 | 240..=243 | SAND)
+            && neighbors(soil).any(|q| is_water(get(c, q))))
+}
+
 pub(super) fn enough_light(c: &Area, p: IVec3) -> bool {
     let mut light = 15u8;
     for y in (p.y..height_value(c, p.x, p.z, 256)).rev() {
@@ -89,7 +98,7 @@ fn scatter_patch(
             for dy in 0..layers {
                 let q = p + IVec3::Y * dy;
                 let ground = get(c, q - IVec3::Y);
-                if inside(q)
+                if c.in_view(q)
                     && matches!(
                         ground,
                         SAND | GRASS_SCORCHED
@@ -107,7 +116,7 @@ fn scatter_patch(
             }
             continue;
         }
-        if !inside(p) || p.y <= 0 || p.y >= height || get(c, p) != AIR {
+        if !c.in_view(p) || p.y <= 0 || p.y >= height || get(c, p) != AIR {
             continue;
         }
         let ground = p - IVec3::Y;
@@ -144,8 +153,7 @@ fn scatter_patch(
                 if q.y >= height || get(c, q) != AIR {
                     continue;
                 }
-                let below = get(c, q - IVec3::Y);
-                if below == SUGARCANE || below == SAND || is_flower_soil(below) {
+                if cane_can_stay(c, q) {
                     set(c, q, SUGARCANE);
                 }
             }
@@ -168,9 +176,11 @@ fn scatter_patch(
                     | DIRT_SCORCHED_RICH
                     | GRASS_SCORCHED
             ),
+            // BlockLogicMushroom.mayPlaceOn checks Block.solid(), which caches
+            // isSolidRender. Collidable leaves cannot support mushrooms.
             MUSHROOM_BROWN | MUSHROOM_RED => c.generator.as_ref().map_or_else(
-                || !matches!(soil,AIR|270..=273|310..=345|LAYER_SNOW),
-                |g| g.table.is_solid(soil),
+                || !matches!(soil, AIR | 270..=273 | 290..=300 | 310..=345 | ICE | GLASS | LAYER_SNOW),
+                |g| g.table.is_opaque(soil),
             ),
             PUMPKIN => soil == GRASS,
             _ => flowers,
@@ -218,7 +228,7 @@ fn sponge(c: &mut Area, r: &mut JavaRandom, height: i32) {
         }
         let p = IVec3::new(px, y, pz);
         if matches!(get(c, p - IVec3::Y), SAND | DIRT) && get(c, p + IVec3::Y) != AIR {
-            set(c, p, SPONGE_WET);
+            c.set_notify(p, SPONGE_WET);
         }
     }
 }

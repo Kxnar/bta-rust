@@ -188,6 +188,7 @@ impl Entities {
             if let Some(k) = hostile {
                 self.next += 1;
                 let mut e = Entity::new(self.next, k, pos, velocity);
+                e.roll_skin_variant();
                 e.original
                     .insert("id".into(), Tag::String(kind.key().into()));
                 e.original.insert(
@@ -200,11 +201,23 @@ impl Entities {
         }
         self.next += 1;
         let mut e = Entity::new(self.next, kind, pos, velocity);
+        if matches!(
+            kind,
+            WorldEntityKind::Arrow
+                | WorldEntityKind::FlamingArrow
+                | WorldEntityKind::GoldenArrow
+                | WorldEntityKind::PurpleArrow
+        ) {
+            e.init_arrow_rotation();
+        }
+        if matches!(kind, WorldEntityKind::Mob(_)) {
+            e.roll_skin_variant();
+        }
         if kind == WorldEntityKind::Mob(MobSpecies::Butterfly) {
             // MobButterfly.spawnInit gives each of the four colors equal weight.
             let variant = e.rng.next_int_bounded(2) as i8;
             let color = (e.rng.next_double() * 4.) as i8;
-            e.original.insert("SkinVariant".into(), Tag::Byte(variant));
+            e.set_skin_variant(variant);
             e.original.insert("Color".into(), Tag::Byte(color));
         }
         e.original

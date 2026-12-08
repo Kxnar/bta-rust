@@ -103,6 +103,16 @@ public final class BtaOracle {
                 yield chunkGen(args[1], Long.parseLong(args[2]),
                     Integer.parseInt(args[3]), Integer.parseInt(args[4]), true);
             }
+            case "loaded-trace" -> {
+                if (args.length != 5) requireArgs(args, 6);
+                yield loadedTrace(args[1], Long.parseLong(args[2]), Path.of(args[3]), Path.of(args[4]),
+                    args.length > 6 ? Integer.parseInt(args[5]) : -1, args.length > 6 ? Path.of(args[6]) : null);
+            }
+            case "loaded-region" -> {
+                requireArgs(args, 7);
+                yield loadedRegion(args[1], Long.parseLong(args[2]), Integer.parseInt(args[3]),
+                    Integer.parseInt(args[4]), Integer.parseInt(args[5]), Path.of(args[6]), Path.of(args[7]));
+            }
             case "chunk-decorated" -> {
                 requireArgs(args, 4);
                 yield chunkDecorated(args[1], Long.parseLong(args[2]),
@@ -471,6 +481,124 @@ public final class BtaOracle {
         return result;
     }
 
+    /** Replay the Rust client's exact arrivals in a writable pinned-JAR world. */
+    private static Object loadedRegion(String type, long seed, int cx, int cz, int radius,
+                                        Path arrivals, Path dump) throws Exception {
+        var world = new RealHeadlessWorld(type, seed);
+        var provider = world.memoryProvider();
+        var arrived = new java.util.HashSet<Long>();
+        world.rand.setSeed(seed);
+        for (String line : Files.readAllLines(arrivals)) {
+            String[] pair = line.split(" ");
+            int x = Integer.parseInt(pair[0]), z = Integer.parseInt(pair[1]);
+            provider.ensureBaseChunk(x, z);
+            if (!arrived.add(packChunkKey(x, z))) throw new IllegalArgumentException("duplicate arrival");
+            for (int oz = z - 1; oz <= z + 1; oz++) {
+                for (int ox = x - 1; ox <= x + 1; ox++) {
+                    boolean ready = true;
+                    for (int dz = -1; dz <= 1 && ready; dz++) {
+                        for (int dx = -1; dx <= 1; dx++) {
+                            if (!arrived.contains(packChunkKey(ox + dx, oz + dz))) { ready = false; break; }
+                        }
+                    }
+                    if (ready) provider.populate(new ChunkPos(ox, oz));
+                }
+            }
+        }
+        int interior = radius - 2;
+        try (var out = new java.io.BufferedOutputStream(Files.newOutputStream(dump))) {
+            for (int z = cz - interior; z <= cz + interior; z++) {
+                for (int x = cx - interior; x <= cx + interior; x++) {
+                    Chunk chunk = provider.ensureBaseChunk(x, z);
+                    if (!chunk.isTerrainPopulated) throw new IllegalStateException("unpopulated interior");
+                    for (int y = 0; y < HEIGHT; y++) {
+                        for (int lz = 0; lz < SIDE; lz++) {
+                            for (int lx = 0; lx < SIDE; lx++) {
+                                int id = chunk.getBlockID(lx, y, lz) & BLOCK_ID_MASK;
+                                out.write(id);
+                                out.write(id >>> 8);
+                                out.write(chunk.getSection(y >> 4).getData(lx, y & 15, lz));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return Map.of("loaded", arrived.size());
+    }
+    /** FNV-1a over every arrived chunk after each arrival, to locate the first divergent owner. */
+    private static Object loadedTrace(String type, long seed, Path arrivals, Path trace, int stop, Path dump)
+            throws Exception {
+        var world = new RealHeadlessWorld(type, seed);
+        var provider = world.memoryProvider();
+        var arrived = new java.util.LinkedHashSet<Long>();
+        world.rand.setSeed(seed);
+        try (var out = Files.newBufferedWriter(trace)) {
+            for (String line : Files.readAllLines(arrivals)) {
+                String[] pair = line.split(" ");
+                int x = Integer.parseInt(pair[0]), z = Integer.parseInt(pair[1]);
+                provider.ensureBaseChunk(x, z);
+                arrived.add(packChunkKey(x, z));
+                for (int oz = z - 1; oz <= z + 1; oz++) {
+                    for (int ox = x - 1; ox <= x + 1; ox++) {
+                        boolean ready = true;
+                        for (int dz = -1; dz <= 1 && ready; dz++) {
+                            for (int dx = -1; dx <= 1; dx++) {
+                                if (!arrived.contains(packChunkKey(ox + dx, oz + dz))) { ready = false; break; }
+                            }
+                        }
+                        if (ready && !provider.ensureBaseChunk(ox, oz).isTerrainPopulated) {
+                            provider.populate(new ChunkPos(ox, oz));
+                            out.write("populate " + ox + " " + oz + "\n");
+                        }
+                    }
+                }
+                String probe = System.getenv("PROBE_LIGHT");
+                if (probe != null) {
+                    String[] q = probe.split(",");
+                    int px = Integer.parseInt(q[0]), py = Integer.parseInt(q[1]), pz = Integer.parseInt(q[2]);
+                    if (arrived.contains(packChunkKey(px >> 4, pz >> 4))) {
+                        System.err.println("light step " + x + "," + z + " block=" + world.getBlockId(px, py, pz)
+                            + " sky=" + world.getFullBlockLightValue(px, py, pz) + " height=" + world.getHeightValue(px, pz));
+                    }
+                }
+                StringBuilder row = new StringBuilder("arrive " + x + " " + z);
+                for (int qz = z - 2; qz <= z + 2; qz++) {
+                    for (int qx = x - 2; qx <= x + 2; qx++) {
+                        if (!arrived.contains(packChunkKey(qx, qz))) continue;
+                        Chunk chunk = provider.ensureBaseChunk(qx, qz);
+                        long h = 0xcbf29ce484222325L;
+                        for (int y = 0; y < HEIGHT; y++) for (int lz = 0; lz < SIDE; lz++) for (int lx = 0; lx < SIDE; lx++) {
+                            int id = chunk.getBlockID(lx, y, lz) & BLOCK_ID_MASK;
+                            int data = chunk.getSection(y >> 4).getData(lx, y & 15, lz);
+                            for (int b : new int[] {id & 255, id >>> 8, data & 255}) { h ^= b; h *= 0x100000001b3L; }
+                        }
+                        row.append(" ").append(qx).append(",").append(qz).append("=").append(Long.toHexString(h));
+                    }
+                }
+                out.write(row + "\n");
+                if (stop-- == 0) {
+                    String center = System.getenv("DUMP_CENTER");
+                    if (center != null) {
+                        x = Integer.parseInt(center.split(",")[0]);
+                        z = Integer.parseInt(center.split(",")[1]);
+                    }
+                    try (var d = new java.io.BufferedOutputStream(Files.newOutputStream(dump))) {
+                        for (int qz = z - 2; qz <= z + 2; qz++) for (int qx = x - 2; qx <= x + 2; qx++) {
+                            Chunk chunk = arrived.contains(packChunkKey(qx, qz)) ? provider.ensureBaseChunk(qx, qz) : null;
+                            for (int y = 0; y < HEIGHT; y++) for (int lz = 0; lz < SIDE; lz++) for (int lx = 0; lx < SIDE; lx++) {
+                                int id = chunk == null ? 0 : chunk.getBlockID(lx, y, lz) & BLOCK_ID_MASK;
+                                d.write(id); d.write(id >>> 8);
+                                d.write(chunk == null ? 0 : chunk.getSection(y >> 4).getData(lx, y & 15, lz));
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+        }
+        return Map.of("loaded", arrived.size());
+    }
     private static Object chunkDecorated(String type, long seed, int cx, int cz) throws Exception {
         WorldType expectedType = resolveWorldType(type);
         var world = new RealHeadlessWorld(type, seed);

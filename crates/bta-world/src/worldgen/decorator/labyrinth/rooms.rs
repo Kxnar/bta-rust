@@ -63,7 +63,7 @@ fn roll(r: &mut JavaRandom, dispenser: bool) -> Option<ItemStack> {
     }
     None
 }
-impl Labyrinth<'_> {
+impl Labyrinth<'_, '_> {
     pub(super) fn dispenser(&mut self, p: IVec3, face: u8) {
         self.c.put(p, 560, face);
         let mut slots = [None; 9];

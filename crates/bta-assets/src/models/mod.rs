@@ -4,8 +4,8 @@
 mod bake;
 mod raw;
 pub use bake::{
-    Archetype, BakedElement, BakedFace, BakedModel, BlockVisual, BlockVisualLookup, NO_MODEL,
-    TintSource,
+    Archetype, BakedElement, BakedFace, BakedModel, BlockVisual, BlockVisualLookup, LeavesQuality,
+    NO_MODEL, TintSource,
 };
 pub use raw::{ModelLibrary, default_uv};
 #[cfg(test)]

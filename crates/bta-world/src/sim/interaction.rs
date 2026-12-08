@@ -74,13 +74,32 @@ impl Sim {
         {
             return false;
         }
-        self.inventory.slots[self.inventory.active_slot_index()] =
-            Some(ItemStack::new(block_item(&self.registry, id), 64));
+        let picked = if id == SUGARCANE {
+            SUGARCANE_ITEM
+        } else {
+            block_item(&self.registry, id)
+        };
+        self.inventory.slots[self.inventory.active_slot_index()] = Some(ItemStack::new(picked, 64));
         true
     }
     pub(super) fn drop_stack(&mut self, stack: ItemStack, pos: DVec3, velocity: DVec3) {
         self.entities
             .spawn(EntityKind::Dropped(stack), pos, velocity);
+    }
+    pub(super) fn drop_mined_item(&mut self, p: BlockPos, stack: ItemStack) {
+        // World.dropItem(TilePosc, ItemStack) and EntityItem's initial throw.
+        let pos = effects::center(p)
+            + DVec3::new(
+                (self.drop_rng.next_double() - 0.5) * 0.7,
+                self.drop_rng.next_double() * 0.175,
+                (self.drop_rng.next_double() - 0.5) * 0.7,
+            );
+        let velocity = DVec3::new(
+            (self.drop_rng.next_double() * 0.2 - 0.1) as f32 as f64,
+            0.2,
+            (self.drop_rng.next_double() * 0.2 - 0.1) as f32 as f64,
+        );
+        self.drop_stack(stack, pos, velocity);
     }
     pub(super) fn container_transfer(&mut self, slot: u8, player_slot: Option<u8>) {
         if let Some(id) = self.open_cart() {
@@ -154,17 +173,12 @@ impl Sim {
             self.mining = None;
             return;
         }
-        let progress = if self.player.creative || h == 0. {
+        // `PlayerController.continueDestroyBlock`: a strength of 1 breaks at once,
+        // otherwise progress accumulates until it exceeds 1.
+        let strength = if self.player.creative || h == 0. {
             1.
         } else {
-            self.mining
-                .filter(|s| s.pos == p && s.block == id)
-                .map_or(0., |s| s.progress)
-                + crate::inventory::MiningProperties::for_block(
-                    &self.registry,
-                    id,
-                    self.inventory.held(),
-                )
+            crate::inventory::MiningProperties::for_block(&self.registry, id, self.inventory.held())
                 .progress(
                     h,
                     (if self.player.grounded { 1. } else { 5. })
@@ -175,7 +189,13 @@ impl Sim {
                         }),
                 )
         };
-        if progress < 1. {
+        let instant = strength >= 1.;
+        let progress = self
+            .mining
+            .filter(|s| s.pos == p && s.block == id)
+            .map_or(0., |s| s.progress)
+            + strength;
+        if !instant && progress <= 1. {
             self.mining = Some(Mining {
                 pos: p,
                 block: id,
@@ -184,6 +204,16 @@ impl Sim {
             return;
         }
         self.mining = None;
+        if !self.player.creative {
+            // The pause before the next block can be worked on.
+            self.destroy_delay = match strength {
+                s if s >= 1. => 1,
+                s if s > 0.5 => 2,
+                s if s > 0.4 => 3,
+                s if s > 0.3 => 4,
+                _ => 5,
+            };
+        }
         let center = DVec3::new(p.x as f64 + 0.5, p.y as f64 + 0.25, p.z as f64 + 0.5);
         if let Some(container) = self.world.container(p) {
             let mut items = container.slots();
@@ -265,12 +295,21 @@ impl Sim {
                     self.inventory.held(),
                     &mut self.drop_rng,
                 ) {
-                    self.drop_stack(stack, center, DVec3::Y * 0.12);
+                    self.drop_mined_item(p, stack);
                 }
                 if id == 690 && data == 7 {
                     self.drop_stack(ItemStack::new(16424, 1), center, DVec3::Y * 0.12);
                 }
-                self.inventory.wear_tool(h, &self.registry);
+                if matches!(id, TALLGRASS | TALLGRASS_FERN)
+                    && self
+                        .inventory
+                        .held()
+                        .is_some_and(|s| matches!(s.id, 16487 | 16528))
+                {
+                    self.damage_held(1);
+                } else {
+                    self.inventory.wear_tool(h, &self.registry);
+                }
             }
         }
     }
@@ -530,10 +569,13 @@ impl Sim {
         self.place_held_block(hit, stack, events);
     }
     pub(super) fn placement_face(&self, face: Direction, rotation: u8) -> Direction {
+        let pitch = self
+            .placement_rotation
+            .map_or(self.player.pitch, |lock| lock[1]);
         match self.placement_mode {
             PlacementMode::Default => face,
-            PlacementMode::Auto if self.player.pitch.abs() > 45. => {
-                if self.player.pitch > 0. {
+            PlacementMode::Auto if pitch.abs() > 45. => {
+                if pitch > 0. {
                     Direction::Up
                 } else {
                     Direction::Down
@@ -546,7 +588,7 @@ impl Sim {
                 Direction::West,
             ][rotation as usize],
             PlacementMode::Vertical => {
-                if self.player.pitch >= 0. {
+                if pitch >= 0. {
                     Direction::Up
                 } else {
                     Direction::Down
@@ -597,15 +639,24 @@ impl Sim {
             }
             return;
         }
-        let q = if self.world.blocks.is_replaceable(self.world.block(p)) {
+        // IPlaceable shifts out of sugarcane, which lacks PLACE_OVERWRITES.
+        let q = if self.world.block(p) != SUGARCANE
+            && self.world.blocks.is_replaceable(self.world.block(p))
+        {
             p
         } else {
             p.offset(hit.face)
         };
-        if !self.world.contains(q) || !self.world.blocks.is_replaceable(self.world.block(q)) {
+        if !self.world.contains(q)
+            || !self.world.blocks.is_replaceable(self.world.block(q))
+            || (id == SUGARCANE && !self.cane_can_stay(q))
+        {
             return;
         }
-        let rotation = ((self.player.yaw / 90.).round() as i32).rem_euclid(4) as u8;
+        let yaw = self
+            .placement_rotation
+            .map_or(self.player.yaw, |lock| lock[0]);
+        let rotation = ((yaw / 90.).round() as i32).rem_euclid(4) as u8;
         let upper = hit.face == Direction::Down
             || (Direction::HORIZONTAL.contains(&hit.face) && hit_y > 0.5);
         let place_face = self.placement_face(hit.face, rotation);

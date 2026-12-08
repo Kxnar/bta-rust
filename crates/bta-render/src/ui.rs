@@ -1,4 +1,3 @@
-use bta_assets::{FontMetrics, GuiSprites};
 use bytemuck::{Pod, Zeroable};
 
 #[derive(Clone, Copy, Debug)]
@@ -28,11 +27,11 @@ sprite_registry!(McLogo=>"mclogo", DirtBackground=>"background_dirt", Button=>"b
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable, Debug)]
 pub(crate) struct Sprite {
-    rect: [f32; 4],
-    uv: [f32; 4],
-    color: u32,
+    pub(crate) rect: [f32; 4],
+    pub(crate) uv: [f32; 4],
+    pub(crate) color: u32,
     kind: u32,
-    layer: u32,
+    pub(crate) layer: u32,
     repeat: [f32; 2],
 }
 impl Sprite {
@@ -73,7 +72,8 @@ enum Draw {
     },
     Preview(crate::entities_gpu::PreviewSpec),
     Nine {
-        sprite: UiSprite,
+        layer: u32,
+        source: Option<[u32; 2]>,
         rect: [f32; 4],
         cuts: [f32; 4],
         scale: f32,
@@ -136,6 +136,10 @@ impl UiDrawList {
         };
         self.quad(rect, uv, rgba, k, l);
     }
+    pub fn font_page(&mut self, rect: [f32; 4], page: u8, uv: [f32; 4], tint: [u8; 4]) {
+        self.quad(rect, uv, tint, 2, u32::from(page));
+    }
+
     pub fn atlas_icon(&mut self, rect: [f32; 4], layer: u16) {
         self.textured_rect(rect, UiTexture::Atlas(layer), FULL, [255; 4]);
     }
@@ -170,12 +174,55 @@ impl UiDrawList {
         tint: [u8; 4],
     ) {
         self.draws.push(Draw::Nine {
-            sprite,
+            layer: sprite as u32,
+            source: None,
             rect,
             cuts,
             scale,
             color: tint,
         });
+    }
+    /// Draw TooltipElement's tiled inner and independently padded border sprites.
+    pub fn tooltip_background(
+        &mut self,
+        index: usize,
+        style: &bta_assets::TooltipStyle,
+        rect: [f32; 4],
+        scale: f32,
+    ) {
+        use bta_assets::SpriteScaling;
+        let [x, y, w, h] = rect;
+        let [l, t, r, b] = style.padding.map(|n| n * scale);
+        let border = [x - l, y - t, w + l + r, h + t + b];
+        let first = (UiSprite::KEYS.len() + 2 * index) as u32;
+        for (layer, rect, scaling) in [
+            (first, rect, style.inner_scaling),
+            (first + 1, border, style.border_scaling),
+        ] {
+            let (width, height, cuts) = match scaling {
+                SpriteScaling::Stretch => {
+                    self.quad(rect, FULL, [255; 4], 4, layer);
+                    continue;
+                }
+                SpriteScaling::Tile { width, height } => (width, height, [0.; 4]),
+                SpriteScaling::NineSlice {
+                    width,
+                    height,
+                    left,
+                    top,
+                    right,
+                    bottom,
+                } => (width, height, [left, top, right, bottom].map(|n| n as f32)),
+            };
+            self.draws.push(Draw::Nine {
+                layer,
+                source: Some([width, height]),
+                rect,
+                cuts,
+                scale,
+                color: [255; 4],
+            });
+        }
     }
     /// 3D player model like `GuiInventory.drawPlayerModel`: feet at `(x, y)` in
     /// pixels, `scale` pixels per block (BTA uses 30 GUI px), and the mouse
@@ -298,8 +345,28 @@ impl UiDrawList {
         side_tint: [u8; 4],
         slot: SlotRect,
     ) -> bool {
+        self.iso_block_model_for(
+            assets,
+            block_id,
+            meta,
+            assets.visuals.get(usize::from(block_id), meta),
+            top_tint,
+            side_tint,
+            slot,
+        )
+    }
+    #[allow(clippy::too_many_arguments)]
+    pub fn iso_block_model_for(
+        &mut self,
+        assets: &bta_assets::PreparedAssets,
+        block_id: u16,
+        meta: u8,
+        vis: &bta_assets::models::BlockVisual,
+        top_tint: [u8; 4],
+        side_tint: [u8; 4],
+        slot: SlotRect,
+    ) -> bool {
         use bta_assets::models::{Archetype, NO_MODEL};
-        let vis = assets.visuals.get(usize::from(block_id), meta);
         match vis.archetype {
             Archetype::Empty
             | Archetype::Cross
@@ -510,7 +577,13 @@ impl UiDrawList {
             shadow: false,
         });
     }
-    pub(crate) fn resolve(&self, font: &FontMetrics, gui: &GuiSprites, out: &mut Vec<Sprite>) {
+    pub(crate) fn resolve(
+        &self,
+        assets: &bta_assets::PreparedAssets,
+        font: bta_assets::FontChoice,
+        out: &mut Vec<Sprite>,
+    ) {
+        let gui = &assets.gui_sprites;
         for draw in &self.draws {
             match draw {
                 Draw::Quad(s) => out.push(*s),
@@ -525,7 +598,7 @@ impl UiDrawList {
                 } => {
                     for (row, line) in value.split('\n').enumerate() {
                         let x = if *centered {
-                            pos[0] - 0.5 * measure_text(font, line, *scale)
+                            pos[0] - 0.5 * measure_text(assets, font, line, *scale)
                         } else {
                             pos[0]
                         };
@@ -533,7 +606,7 @@ impl UiDrawList {
                         if *shadow {
                             text_run(
                                 out,
-                                font,
+                                (assets, font),
                                 line,
                                 [x + scale, y + scale],
                                 *scale,
@@ -541,20 +614,23 @@ impl UiDrawList {
                                 true,
                             );
                         }
-                        text_run(out, font, line, [x, y], *scale, *color, false);
+                        text_run(out, (assets, font), line, [x, y], *scale, *color, false);
                     }
                 }
                 Draw::Nine {
-                    sprite,
+                    layer,
+                    source,
                     rect: [x, y, w, h],
                     cuts: [l, t, r, b],
                     scale,
                     color,
                 } => {
-                    let Some(img) = UiSprite::KEYS
-                        .get(*sprite as usize)
-                        .and_then(|key| gui.get(key))
-                    else {
+                    let Some([width, height]) = source.or_else(|| {
+                        UiSprite::KEYS
+                            .get(*layer as usize)
+                            .and_then(|key| gui.get(key))
+                            .map(|image| [image.width, image.height])
+                    }) else {
                         continue;
                     };
                     if !scale.is_finite() || *scale <= 0. {
@@ -568,8 +644,8 @@ impl UiDrawList {
                             [0., a / src, 1. - b / src, 1.],
                         )
                     };
-                    let (xs, us) = axis(*x, *w, img.width, *l, *r);
-                    let (ys, vs) = axis(*y, *h, img.height, *t, *b);
+                    let (xs, us) = axis(*x, *w, width, *l, *r);
+                    let (ys, vs) = axis(*y, *h, height, *t, *b);
                     for j in 0..3 {
                         for i in 0..3 {
                             let rect = [xs[i], ys[j], xs[i + 1] - xs[i], ys[j + 1] - ys[j]];
@@ -579,15 +655,15 @@ impl UiDrawList {
                                     [us[i], vs[j], us[i + 1], vs[j + 1]],
                                     *color,
                                     11,
-                                    *sprite as u32,
+                                    *layer,
                                 );
                                 if i == 1 {
                                     tile.repeat[0] =
-                                        rect[2] / ((img.width as f32 - l - r).max(1.) * scale);
+                                        rect[2] / ((width as f32 - l - r).max(1.) * scale);
                                 }
                                 if j == 1 {
                                     tile.repeat[1] =
-                                        rect[3] / ((img.height as f32 - t - b).max(1.) * scale);
+                                        rect[3] / ((height as f32 - t - b).max(1.) * scale);
                                 }
                                 out.push(tile);
                             }
@@ -598,9 +674,9 @@ impl UiDrawList {
         }
     }
 }
-fn text_run(
+pub(crate) fn text_run(
     out: &mut Vec<Sprite>,
-    font: &FontMetrics,
+    (assets, font): (&bta_assets::PreparedAssets, bta_assets::FontChoice),
     text: &str,
     [mut x, y]: [f32; 2],
     scale: f32,
@@ -614,11 +690,7 @@ fn text_run(
             && let Some(&code) = chars.peek()
         {
             if let Some(n) = code.to_digit(16) {
-                let extra = (n >> 3) * 85;
-                for (i, c) in color[..3].iter_mut().enumerate() {
-                    *c = (extra + ((n >> (2 - i)) & 1) * 170 + u32::from(n == 6 && i == 0) * 85)
-                        as u8;
-                }
+                color[..3].copy_from_slice(&assets.chat_colors[n as usize][..3]);
                 chars.next();
                 continue;
             }
@@ -634,7 +706,7 @@ fn text_run(
                 continue;
             }
         }
-        if let Some(g) = glyph(font, ch) {
+        if let Some(g) = glyph(assets, font, ch) {
             let mut tint = color;
             if shadow {
                 for c in &mut tint[..3] {
@@ -655,9 +727,13 @@ fn text_run(
     }
 }
 
-pub(crate) fn glyph(font: &FontMetrics, ch: char) -> Option<bta_assets::GlyphInfo> {
-    if font.page_count > 0 {
-        return font.glyph(ch);
+pub(crate) fn glyph(
+    assets: &bta_assets::PreparedAssets,
+    font: bta_assets::FontChoice,
+    ch: char,
+) -> Option<bta_assets::GlyphInfo> {
+    if assets.font.page_count > 0 {
+        return assets.font_glyph(font, ch);
     }
     let id = u8::try_from(ch as u32).unwrap_or(b'?');
     let u = f32::from(id % 16) / 16.;
@@ -673,21 +749,28 @@ pub(crate) fn glyph(font: &FontMetrics, ch: char) -> Option<bta_assets::GlyphInf
         advance_px: 8.,
     })
 }
-pub(crate) fn measure_text(font: &FontMetrics, text: &str, scale: f32) -> f32 {
-    if font.page_count > 0 {
-        return font.measure_width(text, scale);
-    }
+pub(crate) fn measure_text(
+    assets: &bta_assets::PreparedAssets,
+    font: bta_assets::FontChoice,
+    text: &str,
+    scale: f32,
+) -> f32 {
     let mut chars = text.chars().peekable();
     let mut width = 0.;
     while let Some(ch) = chars.next() {
-        if ch == '§'
-            && chars
+        if ch == '§' {
+            if chars
                 .next_if(|c| "0123456789abcdefklmnopr+-".contains(*c))
                 .is_some()
-        {
-            continue;
+            {
+                continue;
+            }
+            if chars.peek() == Some(&'<') && chars.clone().any(|c| c == '>') {
+                chars.by_ref().find(|&c| c == '>');
+                continue;
+            }
         }
-        width += 8. * scale;
+        width += glyph(assets, font, ch).map_or(0.0, |g| g.advance_px);
     }
-    width
+    width * scale
 }

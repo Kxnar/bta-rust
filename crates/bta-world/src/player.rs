@@ -68,6 +68,8 @@ pub struct Player {
     pub dead: bool,
     pub walk_dist: f32,
     pub prev_walk_dist: f32,
+    /// `Entity.nextStep`: the `walk_dist` mark of the next step sound.
+    next_step: i32,
     pub bob_velocity: f32,
     pub prev_bob_velocity: f32,
     pub swing_progress: f32,
@@ -116,6 +118,7 @@ impl Player {
             dead: false,
             walk_dist: 0.,
             prev_walk_dist: 0.,
+            next_step: 1,
             bob_velocity: 0.,
             prev_bob_velocity: 0.,
             swing_progress: 0.,
@@ -253,6 +256,26 @@ impl Player {
             self.equipped = held;
         }
     }
+    /// `Entity.move`'s walk accounting after a move by `moved`, for an entity that
+    /// is neither sneaking nor riding: `walkDist` grows by 0.6 per horizontal block
+    /// and a step sounds each time it passes `nextStep` by a whole unit while a
+    /// block is underfoot. Returns that block for the step sound.
+    pub(crate) fn advance_steps(
+        &mut self,
+        w: &World,
+        override_step_sound: impl Fn(u16) -> bool,
+        moved: DVec3,
+    ) -> Option<(BlockPos, u16)> {
+        physics::advance_steps(
+            &mut self.walk_dist,
+            &mut self.next_step,
+            w,
+            override_step_sound,
+            self.position,
+            moved,
+            !self.dead,
+        )
+    }
     pub fn tick(&mut self, w: &World, input: &InputFrame) {
         self.prev_walk_dist = self.walk_dist;
         self.prev_bob_velocity = self.bob_velocity;
@@ -285,7 +308,6 @@ impl Player {
         let old = self.position;
         self.move_player(w, input);
         let moved = self.position - old;
-        self.walk_dist += (moved.x.hypot(moved.z) * 0.6) as f32;
         let speed = if self.grounded {
             self.velocity.x.hypot(self.velocity.z).min(0.1) as f32
         } else {

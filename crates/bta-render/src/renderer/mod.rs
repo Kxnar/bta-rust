@@ -35,10 +35,25 @@ pub struct RendererConfig {
     pub mesh_threads: usize,
     pub mesh_options: MeshOptions,
     pub upload_budget_bytes: usize,
+    pub chunk_rebuilds_per_frame: usize,
+    pub frustum_culling: bool,
+    pub transparency_depth_check: bool,
+    pub aurora: bool,
     pub gpu_culling: bool,
     pub smooth_lighting: bool,
+    /// `GameSettings.FOG`: off, terrain and sky skip distance fog.
+    pub fog: bool,
+    pub clouds: bool,
+    pub cloud_height_offset: f32,
+    pub cloud_distance_scale: f32,
+    pub fancy_clouds: bool,
+    pub animate_textures: bool,
+    pub use_custom_animations: bool,
+    pub render_scale: f32,
     pub colorized_lightmap: bool,
+    pub custom_lightmap: bool,
     pub vsync: bool,
+    pub font: bta_assets::FontChoice,
     /// Overrides the per-frame projection when supplied.
     pub vertical_fov_radians: Option<f32>,
 }
@@ -52,10 +67,24 @@ impl Default for RendererConfig {
             mesh_threads: std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(1)),
             mesh_options: Default::default(),
             upload_budget_bytes: 4 << 20,
+            chunk_rebuilds_per_frame: 6,
+            frustum_culling: true,
+            transparency_depth_check: true,
+            aurora: true,
             gpu_culling: true,
             smooth_lighting: true,
+            fog: true,
+            clouds: true,
+            cloud_height_offset: 0.,
+            cloud_distance_scale: 2.,
+            fancy_clouds: true,
+            animate_textures: true,
+            use_custom_animations: true,
+            render_scale: 1.,
             colorized_lightmap: false,
+            custom_lightmap: true,
             vsync: false,
+            font: bta_assets::FontChoice::Default,
             vertical_fov_radians: None,
         }
     }
@@ -73,6 +102,63 @@ pub(crate) struct FrameCtx<'a> {
     pub(crate) dimensions: [u32; 2],
     pub(crate) view_distance: f32,
     pub(crate) assets: &'a PreparedAssets,
+    pub(crate) font: bta_assets::FontChoice,
+}
+
+#[derive(Default)]
+struct DisplayTransition {
+    tick: Option<u64>,
+    previous: [f32; 8],
+    current: [f32; 8],
+}
+
+impl DisplayTransition {
+    fn sample(
+        &mut self,
+        mut target: crate::PostProcessing,
+        tick: Option<u64>,
+        partial: f32,
+    ) -> crate::PostProcessing {
+        let Some(tick) = tick else { return target };
+        let goal = [
+            target.brightness,
+            target.contrast,
+            target.exposure,
+            target.saturation,
+            target.channels[0],
+            target.channels[1],
+            target.channels[2],
+            target.heat_haze,
+        ];
+        if self.tick != Some(tick) {
+            let count = self.tick.map_or(1, |last| tick.saturating_sub(last).max(1));
+            let decay = |ticks: u64| 0.95_f32.powf(ticks as f32);
+            for (i, goal) in goal.into_iter().enumerate() {
+                self.previous[i] = goal + (self.current[i] - goal) * decay(count - 1);
+                self.current[i] = goal + (self.current[i] - goal) * decay(count);
+            }
+            self.tick = Some(tick);
+        }
+        let [
+            brightness,
+            contrast,
+            exposure,
+            saturation,
+            r,
+            g,
+            b,
+            heat_haze,
+        ] = std::array::from_fn(|i| {
+            self.previous[i] + (self.current[i] - self.previous[i]) * partial.clamp(0.0, 1.0)
+        });
+        target.brightness = brightness;
+        target.contrast = contrast;
+        target.exposure = exposure;
+        target.saturation = saturation;
+        target.channels = [r, g, b];
+        target.heat_haze = heat_haze;
+        target
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -114,6 +200,7 @@ pub struct FrameWorld<'a> {
     pub held_item_meta: u8,
     pub selected_bounds: Option<[f32; 6]>,
     pub entities: Vec<EntityRenderState<crate::EntityAppearance>>,
+    pub mob_labels: Vec<(&'a str, u8, DVec3, f32)>,
     pub source: Option<&'a World>,
     pub show_hand: bool,
 }
@@ -133,6 +220,7 @@ impl Default for FrameWorld<'_> {
             held_item_meta: 0,
             selected_bounds: None,
             entities: Vec::new(),
+            mob_labels: Vec::new(),
             source: None,
             show_hand: false,
         }
@@ -173,14 +261,15 @@ impl<'a> FrameWorld<'a> {
             selected_bounds,
             entities: sim
                 .entities
-                .interpolated_states(partial_tick)
-                .map(|e| e.map_kind(crate::EntityAppearance::from))
+                .interpolated_states_with_data(partial_tick)
+                .map(|(e, data)| e.map_kind(|kind| crate::EntityAppearance::from_saved(kind, data)))
                 .chain(
                     sim.entities
                         .interpolated_hostiles(t)
                         .map(|e| e.map_kind(crate::EntityAppearance::Hostile)),
                 )
                 .collect(),
+            mob_labels: sim.entities.named_mobs(t).collect(),
             source: Some(&sim.world),
             show_hand: true,
         }
@@ -211,10 +300,12 @@ pub struct BtaRenderer {
     atlas: AtlasGpu,
     pipes: Pipelines,
     sky: sky::SkyGeometry,
+    aurora: crate::aurora::Aurora,
     models: crate::entities_gpu::Models,
     culler: Option<Culler>,
     depth: TextureView,
-    display_target: Option<(TextureView, BindGroup)>,
+    display_target: Option<(TextureView, BindGroup, TextureView)>,
+    display_transition: DisplayTransition,
     globals: Buffer,
     records: Stream,
     bind: BindGroup,
@@ -264,7 +355,11 @@ impl BtaRenderer {
         let scene = Scene::new(&gpu, &config)?;
         let skins = SkinSet::load(&assets);
         let atlas = AtlasGpu::new(d, &gpu.queue, &assets, &skins)?;
-        let dynamic = DynamicTextures::new(&assets.atlas);
+        let dynamic = DynamicTextures::new(
+            &assets.atlas,
+            config.animate_textures,
+            config.use_custom_animations,
+        );
         let pipes = Pipelines::new(d, gpu.format());
         let culler = (gpu.supports_mdi && config.gpu_culling).then(|| Culler::new(d));
         let globals = gpu::buffer(
@@ -287,10 +382,12 @@ impl BtaRenderer {
         let ui = Stream::new(d, "UI sprites", BufferUsages::VERTEX);
         let overlay = Stream::new(d, "selection entities and hand", BufferUsages::VERTEX);
         let sky = sky::SkyGeometry::new(d, &gpu.queue, &assets);
-        let items = overlay::ItemMeshes::new(&assets);
+        let mut items = overlay::ItemMeshes::new(&assets);
+        items.leaves_quality = config.mesh_options.leaves_quality;
         Ok(Self {
             items,
             sky,
+            aurora: crate::aurora::Aurora::new(d),
             models,
             gpu,
             config,
@@ -301,6 +398,7 @@ impl BtaRenderer {
             culler,
             depth,
             display_target: None,
+            display_transition: DisplayTransition::default(),
             globals,
             records,
             bind,
@@ -321,12 +419,15 @@ impl BtaRenderer {
     }
     fn depth_buffer(g: &GpuContext) -> TextureView {
         let (w, h) = g.dimensions();
+        Self::depth_at(g, w, h)
+    }
+    fn depth_at(g: &GpuContext, w: u32, h: u32) -> TextureView {
         gpu::texture(
             &g.device,
             "reversed Z depth",
             gpu::extent(w, h, 1),
             TextureFormat::Depth32Float,
-            TextureUsages::RENDER_ATTACHMENT,
+            TextureUsages::RENDER_ATTACHMENT | TextureUsages::TEXTURE_BINDING,
             1,
         )
         .create_view(&Default::default())
@@ -346,7 +447,18 @@ impl BtaRenderer {
     }
     pub fn update_config(&mut self, cfg: RendererConfig) {
         self.gpu.set_vsync(cfg.vsync);
-        if cfg.mesh_options.greedy_meshing != self.config.mesh_options.greedy_meshing
+        if cfg.animate_textures != self.config.animate_textures
+            || cfg.use_custom_animations != self.config.use_custom_animations
+        {
+            self.atlas
+                .restore_animated_layers(&self.gpu.queue, &self.assets.atlas);
+            self.dynamic = DynamicTextures::new(
+                &self.assets.atlas,
+                cfg.animate_textures,
+                cfg.use_custom_animations,
+            );
+        }
+        if cfg.mesh_options != self.config.mesh_options
             || cfg.smooth_lighting != self.config.smooth_lighting
         {
             self.scene.invalidate_meshes();
@@ -355,7 +467,14 @@ impl BtaRenderer {
             self.culler =
                 (self.gpu.supports_mdi && cfg.gpu_culling).then(|| Culler::new(&self.gpu.device));
         }
+        if cfg.render_scale != self.config.render_scale {
+            self.display_target = None;
+        }
         self.visibility_camera = None;
+        if self.items.leaves_quality != cfg.mesh_options.leaves_quality {
+            self.items.leaves_quality = cfg.mesh_options.leaves_quality;
+            self.items.geometry.clear();
+        }
         self.config = cfg;
     }
     pub fn set_title_backdrop(&mut self, index: usize) -> Result<()> {
@@ -377,7 +496,10 @@ impl BtaRenderer {
         Ok(())
     }
     pub fn measure_text(&self, text: &str, scale: f32) -> f32 {
-        crate::ui::measure_text(&self.assets.font, text, scale)
+        crate::ui::measure_text(&self.assets, self.config.font, text, scale)
+    }
+    pub fn set_font(&mut self, font: bta_assets::FontChoice) {
+        self.config.font = font;
     }
     pub fn adapter_info(&self) -> &AdapterInfo {
         self.gpu.adapter_info()
@@ -395,6 +517,8 @@ impl BtaRenderer {
     }
     /// Release geometry and pending jobs before switching to a different World.
     pub fn clear_world(&mut self) -> Result<()> {
+        self.aurora.clear();
+        self.display_transition = DisplayTransition::default();
         self.scene.reset()
     }
     /// Release geometry and cancel mesh jobs for sections returned by world unloading.
@@ -445,17 +569,26 @@ impl BtaRenderer {
             dimensions: [width, height],
             view_distance: self.config.view_distance,
             assets: &self.assets,
+            font: self.config.font,
         };
         let matrices = CameraMatrices::new(&ctx, &self.config)?;
         let eye = matrices.eye;
         let vp = matrices.vp;
         let ortho = effects.photo_ortho;
-        self.dynamic
-            .set_nether(effects.dimension == Dimension::Nether);
+        self.dynamic.set_water_style(
+            effects.dimension == Dimension::Nether,
+            self.config.mesh_options.biome_water,
+        );
         let tick = effects
             .animation_tick
             .unwrap_or(world.season.time.max(0) as u64);
         self.dynamic.advance_to(tick);
+        self.atlas.set_mipmaps(
+            &self.gpu.queue,
+            &self.assets.atlas,
+            effects.terrain_mipmap_levels,
+            effects.terrain_mipmap_smooth,
+        );
         for (layer, rgba) in self.dynamic.take_dirty() {
             self.atlas.upload_layer(&self.gpu.queue, layer, &rgba);
         }
@@ -497,20 +630,30 @@ impl BtaRenderer {
         let lightmap_k = effects
             .brightness_setting
             .map_or(effects.lightmap_gamma, |b| b.clamp(0.0, 1.0) - 0.5);
-        let min_light = if effects.dimension == Dimension::Nether {
-            0.15
-        } else {
-            0.05
-        };
         self.atlas.update(
             q,
             world,
             lightmap_k,
             self.config.colorized_lightmap,
             effects.sky_darkness,
-            min_light,
+            (
+                effects.dimension == Dimension::Nether,
+                self.config.custom_lightmap,
+            ),
         );
-        let env = Environment::sample(&ctx, &matrices, &self.scene, g, n);
+        let filters = self.display_transition.sample(
+            effects.post_processing,
+            effects.animation_tick,
+            world.partial_tick,
+        );
+        let mut env =
+            Environment::sample(&ctx, &matrices, &self.scene, g, n, &self.config, filters);
+        env.globals.aurora[0] = self.aurora.prepare(
+            d,
+            q,
+            &ctx,
+            self.config.aurora && !covered && ortho.is_none(),
+        );
         let dist = ctx.view_distance;
         if !covered && !env.fog_hidden && env.plan.clouds && ortho.is_none() {
             self.sky.prepare(
@@ -519,20 +662,30 @@ impl BtaRenderer {
                 &self.assets.gui_sprites.clouds,
                 eye,
                 &env.atmosphere,
-                dist,
+                (self.config.cloud_distance_scale, self.config.fancy_clouds),
             );
         }
-        let post = if env.needs_display_pass() && !covered {
+        let limit = g.device.limits().max_texture_dimension_2d;
+        let scale = self
+            .config
+            .render_scale
+            .clamp(0.0625, 4.)
+            .min(limit as f32 / width.max(height) as f32);
+        let scaled_width = ((width as f32 * scale) as u32).max(1);
+        let scaled_height = ((height as f32 * scale) as u32).max(1);
+        let scaled = (width, height) != (scaled_width, scaled_height);
+        let post = if (env.needs_display_pass() || scaled) && !covered {
             self.display_target.get_or_insert_with(|| {
                 let view = gpu::texture(
                     d,
                     "unadjusted world color",
-                    gpu::extent(width, height, 1),
+                    gpu::extent(scaled_width, scaled_height, 1),
                     g.format(),
                     TextureUsages::TEXTURE_BINDING | TextureUsages::RENDER_ATTACHMENT,
                     1,
                 )
                 .create_view(&Default::default());
+                let depth = Self::depth_at(g, scaled_width, scaled_height);
                 let bind = d.create_bind_group(&BindGroupDescriptor {
                     label: Some("world display correction"),
                     layout: &self.pipes.display.get_bind_group_layout(0),
@@ -545,9 +698,17 @@ impl BtaRenderer {
                             binding: 2,
                             resource: BindingResource::TextureView(&view),
                         },
+                        BindGroupEntry {
+                            binding: 3,
+                            resource: BindingResource::TextureView(&depth),
+                        },
+                        BindGroupEntry {
+                            binding: 4,
+                            resource: BindingResource::Sampler(&self.atlas.linear),
+                        },
                     ],
                 });
-                (view, bind)
+                (view, bind, depth)
             });
             self.display_target.as_ref()
         } else {
@@ -559,11 +720,7 @@ impl BtaRenderer {
             Self::screen_overlays(&mut self.sprites, &ctx, &sample_light);
         }
         let prefix = self.sprites.len();
-        ui.resolve(
-            &self.assets.font,
-            &self.assets.gui_sprites,
-            &mut self.sprites,
-        );
+        ui.resolve(&self.assets, self.config.font, &mut self.sprites);
         for s in &mut self.sprites[prefix..] {
             s.fit_texture(&self.atlas.sprite_sizes);
         }
@@ -580,6 +737,7 @@ impl BtaRenderer {
             &sample_light,
             &ctx,
             &height_fn,
+            vp,
             &self.atlas,
             &mut self.overlay_vertices,
         );
@@ -589,7 +747,11 @@ impl BtaRenderer {
             || self.visibility_camera != Some(vp)
             || self.visibility_gpu_cull != culler.is_some();
         if vis_dirty {
-            let planes = cull::frustum_planes(vp);
+            let planes = if self.config.frustum_culling {
+                cull::frustum_planes(vp)
+            } else {
+                [glam::Vec4::ZERO; 6]
+            };
             let mut quads = 0;
             let mut sections_drawn = 0;
             self.visible.clear();
@@ -689,7 +851,8 @@ impl BtaRenderer {
             let mut pass = passes::scene_pass(
                 &mut enc,
                 post.map_or(&view, |p| &p.0),
-                &self.depth,
+                post.map_or(&self.depth, |p| &p.2),
+                post.is_some(),
                 "BTA scene and UI",
             );
             pass.set_bind_group(0, &self.bind, &[]);
@@ -700,9 +863,15 @@ impl BtaRenderer {
                 self.draw_water(&mut pass);
                 self.draw_translucent_and_hand(&mut pass, &ranges);
             }
-            if let Some((_, bind)) = post {
+            if let Some((_, bind, _)) = post {
                 drop(pass);
-                pass = passes::scene_pass(&mut enc, &view, &self.depth, "BTA world gamma and HUD");
+                pass = passes::scene_pass(
+                    &mut enc,
+                    &view,
+                    &self.depth,
+                    false,
+                    "BTA world gamma and HUD",
+                );
                 pass.set_pipeline(&self.pipes.display);
                 pass.set_bind_group(0, bind, &[]);
                 pass.draw(0..3, 0..1);

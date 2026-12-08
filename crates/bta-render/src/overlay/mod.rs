@@ -161,13 +161,15 @@ fn rz(d: f32) -> Mat4 {
 }
 pub(crate) struct ItemMeshes {
     table: bta_world::BlockTable,
-    geometry: std::collections::BTreeMap<(u16, u8), Vec<crate::CustomVertex>>,
+    pub(crate) leaves_quality: bta_assets::models::LeavesQuality,
+    pub(crate) geometry: std::collections::BTreeMap<(u16, u8), Vec<crate::CustomVertex>>,
 }
 impl ItemMeshes {
     pub(crate) fn new(assets: &PreparedAssets) -> Self {
         Self {
             table: bta_world::BlockTable::from_registry(&assets.registry),
             geometry: Default::default(),
+            leaves_quality: Default::default(),
         }
     }
 }
@@ -214,10 +216,9 @@ fn item(
         } else {
             base
         };
-        let geometry = cache
-            .geometry
-            .entry((block, meta))
-            .or_insert_with(|| crate::mesher::item_vertices(assets, &cache.table, block, meta));
+        let geometry = cache.geometry.entry((block, meta)).or_insert_with(|| {
+            crate::mesher::item_vertices(assets, &cache.table, block, meta, cache.leaves_quality)
+        });
         out.extend(geometry.iter().map(|v| OverlayVertex {
             p: basis.transform_point3(Vec3::from(v.pos) - 0.5).to_array(),
             uv: v.uv,
@@ -253,6 +254,7 @@ fn item(
             base
         };
         let mut m = Material::block(layer, light, hand);
+        m.color = id.map_or([255; 4], |id| assets.flat_plant_item_color(id));
         if id.is_some_and(|id| assets.item_is_fullbright(id)) {
             m.flags |= 4;
         }
@@ -263,6 +265,7 @@ fn item(
 #[derive(Clone, Default, Debug)]
 pub(crate) struct OverlayRanges {
     pub(crate) lines: std::ops::Range<u32>,
+    pub(crate) outline: std::ops::Range<u32>,
     pub(crate) opaque: std::ops::Range<u32>,
     pub(crate) hand: std::ops::Range<u32>,
     pub(crate) blend: std::ops::Range<u32>,
@@ -275,6 +278,7 @@ pub(crate) fn build(
     sample_light: &impl Fn(Vec3) -> u8,
     ctx: &FrameCtx<'_>,
     height: &impl Fn(i32, i32) -> Option<i32>,
+    vp: Mat4,
     atlas: &AtlasGpu,
     out: &mut Vec<OverlayVertex>,
 ) -> OverlayRanges {
@@ -284,15 +288,16 @@ pub(crate) fn build(
     let assets = ctx.assets;
     out.clear();
     let show_outlines = world.show_hand && effects.photo_ortho.is_none();
-    if show_outlines && let Some(hit) = world.selection {
-        let p = hit.pos;
-        let origin = Vec3::new(p.x as f32, p.y as f32, p.z as f32);
-        let bounds = world.selected_bounds.unwrap_or([0., 0., 0., 1., 1., 1.]);
-        push_wire_box(out, origin, bounds, [0, 0, 0, 108]);
-    }
-    if show_outlines && let Some(p) = effects.easy_bridge_outline {
-        let origin = Vec3::new(p.x as f32, p.y as f32, p.z as f32);
-        push_wire_box(out, origin, [0., 0., 0., 1., 1., 1.], [220, 240, 255, 180]);
+    for &(ends, color) in &effects.debug_lines {
+        for p in ends {
+            out.push(OverlayVertex {
+                p: p.to_array(),
+                color,
+                uv: [0.; 2],
+                layer: u32::MAX,
+                flags: 0,
+            });
+        }
     }
     // Fishing rod lines from owner's eye/hand to bobber.
     for e in &world.entities {
@@ -321,29 +326,101 @@ pub(crate) fn build(
         }
     }
     let lines = out.len() as u32;
+    if show_outlines && effects.outline_visibility > 0.01 {
+        let full = [0., 0., 0., 1., 1., 1.];
+        let selection = world
+            .selection
+            .map(|hit| (hit.pos, world.selected_bounds.unwrap_or(full)));
+        let bridge = effects.easy_bridge_outline.map(|p| (p, full));
+        for (pos, bounds) in selection.into_iter().chain(bridge) {
+            let origin = Vec3::new(pos.x as f32, pos.y as f32, pos.z as f32);
+            push_selection(
+                out,
+                origin,
+                bounds,
+                effects.outline_visibility,
+                vp,
+                ctx.dimensions,
+            );
+        }
+    }
+    let outline_end = out.len() as u32;
+
     for e in &world.entities {
         if let EntityAppearance::Dropped(stack) = e.kind {
             let p = e.position.as_vec3();
-            let lit = sample_light(p + Vec3::Y * 0.5);
-            let basis = Mat4::from_translation(p + Vec3::Y * 0.15)
-                * ry(e.yaw)
-                * Mat4::from_scale(Vec3::splat(0.3));
-            item(
-                cache,
-                out,
-                ctx,
-                atlas,
-                ItemDraw {
-                    id: Some(stack.id),
-                    layer: atlas.item_layers.get(&stack.id).copied().unwrap_or(0),
-                    meta: stack.meta as u8,
-                    base: basis,
-                    light: lit,
-                    hand: false,
-                    tint: [255; 4],
-                    normal_xform: None,
-                },
-            );
+            let light = sample_light(p);
+            // A stable per-entity phase substitutes for EntityItem's random bobOffset.
+            let mut phase_rng =
+                bta_core::rng::JavaRandom::new((e.id.wrapping_mul(0x9e3779b97f4a7c15)) as i64);
+            let phase = phase_rng.next_float() * 2.0 * PI;
+            let bob = 0.1 + 0.1 * (e.age_ticks / 10. + phase).sin();
+            let block = assets.item_is_render_3d(stack.id);
+            let (height, scale) = if block { (0.1875, 0.25) } else { (0.125, 0.5) };
+            let angle = if block || effects.items_3d {
+                e.age_ticks / 20. + phase
+            } else {
+                (-camera.forward.x).atan2(-camera.forward.z)
+            };
+            let basis = Mat4::from_translation(p + Vec3::Y * (bob + height))
+                * Mat4::from_rotation_y(angle)
+                * Mat4::from_scale(Vec3::splat(scale));
+            let layer = atlas
+                .stack_layers
+                .get(&(stack.id, stack.meta))
+                .or_else(|| atlas.item_layers.get(&stack.id))
+                .copied()
+                .unwrap_or(0);
+            let copies = match stack.count {
+                0..=1 => 1,
+                2..=5 => 2,
+                6..=20 => 3,
+                _ => 4,
+            };
+            let mut rng = bta_core::rng::JavaRandom::new(187);
+            for i in 0..copies {
+                let offset = if i == 0 {
+                    Vec3::ZERO
+                } else if !block && effects.items_3d {
+                    Vec3::Z * (0.1 * i as f32)
+                } else {
+                    Vec3::from_array(std::array::from_fn(|_| {
+                        (rng.next_float() * 2. - 1.) * 0.2 / scale
+                    }))
+                };
+                let base = basis * Mat4::from_translation(offset);
+                if !block && !effects.items_3d {
+                    let mut m = Material::block(layer, light, false);
+                    m.color = assets.flat_plant_item_color(stack.id);
+                    if assets.item_is_fullbright(stack.id) {
+                        m.flags |= flags::FULLBRIGHT;
+                    }
+                    let uv = CORNERS.map(|[x, y]| [x as f32, y as f32]);
+                    quad(
+                        out,
+                        uv.map(|[u, v]| base.transform_point3(Vec3::new(u - 0.5, 0.5 - v, 0.))),
+                        uv,
+                        m,
+                    );
+                } else {
+                    item(
+                        cache,
+                        out,
+                        ctx,
+                        atlas,
+                        ItemDraw {
+                            id: Some(stack.id),
+                            layer,
+                            meta: stack.meta as u8,
+                            base,
+                            light,
+                            hand: false,
+                            tint: [255; 4],
+                            normal_xform: None,
+                        },
+                    );
+                }
+            }
         }
     }
     // EntityRendererSnowball: the projectile's item icon, turned to face the camera.
@@ -374,12 +451,40 @@ pub(crate) fn build(
             },
         );
     }
+    for e in &world.entities {
+        use bta_world::entities::HostileKind;
+        if !matches!(e.kind, EntityAppearance::Hostile(HostileKind::Skeleton)) {
+            continue;
+        }
+        let Some(base) = crate::entities_gpu::skeleton_bow_pose(ctx, e) else {
+            continue;
+        };
+        let id = bta_world::ids::TOOL_BOW;
+        if let Some(&layer) = atlas.item_layers.get(&id) {
+            item(
+                cache,
+                out,
+                ctx,
+                atlas,
+                ItemDraw {
+                    id: Some(id),
+                    layer,
+                    meta: 0,
+                    base,
+                    light: sample_light(e.position.as_vec3() + Vec3::Y * 0.5),
+                    hand: false,
+                    tint: [255; 4],
+                    normal_xform: None,
+                },
+            );
+        }
+    }
     let mut flashes = Vec::new();
     block_entities(cache, out, &mut flashes, ctx, sample_light);
     bobbers_and_cannonballs(out, ctx, sample_light);
     paintings(out, ctx, atlas, sample_light);
     flags_tile_entities(out, effects, sample_light);
-    sign_text(out, effects, assets, sample_light);
+    sign_text(out, effects, assets, ctx.font, sample_light);
     let hand_start = out.len() as u32;
     if effects.photo_ortho.is_none() {
         held_item(cache, sample_light, ctx, atlas, out);
@@ -388,6 +493,7 @@ pub(crate) fn build(
     if effects.entity_shadows {
         shadows(out, ctx, sample_light);
     }
+    world::statue_shadows(out, ctx, sample_light);
     crate::weather_gpu::precipitation(out, ctx, height, sample_light);
     crate::particles_gpu::particles(
         out,
@@ -395,8 +501,10 @@ pub(crate) fn build(
         camera.camera_pos.as_vec3(),
         camera.forward.normalize_or_zero(),
         assets,
+        atlas.item_layers.get(&16469).copied().unwrap_or(0),
         sample_light,
     );
+    world::mob_labels(out, ctx);
     let blend_end = out.len() as u32;
     out.append(&mut flashes);
     for bolt in &effects.lightning {
@@ -415,10 +523,56 @@ pub(crate) fn build(
     let mul_end = out.len() as u32;
     OverlayRanges {
         lines: 0..lines,
-        opaque: lines..hand_start,
+        outline: lines..outline_end,
+        opaque: outline_end..hand_start,
         hand: hand_start..hand_end,
         blend: hand_end..blend_end,
         add: blend_end..add_end,
         mul: add_end..mul_end,
+    }
+}
+
+/// Expand native screen-space line widths into quads on WebGPU.
+fn push_selection(
+    out: &mut Vec<OverlayVertex>,
+    origin: Vec3,
+    bounds: [f32; 6],
+    value: f32,
+    vp: Mat4,
+    dimensions: [u32; 2],
+) {
+    let color = [0, 0, 0, ((0.35 + value * 0.3) * 255.).round() as u8];
+    let mut edges = Vec::with_capacity(24);
+    push_wire_box(&mut edges, origin, bounds, color);
+    let view = glam::Vec2::new(dimensions[0] as f32, dimensions[1] as f32);
+    let inverse = vp.inverse();
+    for edge in edges.as_chunks::<2>().0 {
+        let mut a = vp * Vec3::from(edge[0].p).extend(1.);
+        let mut b = vp * Vec3::from(edge[1].p).extend(1.);
+        // Clip against the reversed-Z near plane before perspective division.
+        let (da, db) = (a.w - a.z, b.w - b.z);
+        if da < 0. && db < 0. {
+            continue;
+        }
+        if da < 0. {
+            a = a.lerp(b, da / (da - db));
+        } else if db < 0. {
+            b = b.lerp(a, db / (db - da));
+        }
+        let project = |p: glam::Vec4| p.truncate().truncate() / p.w;
+        let tangent = ((project(b) - project(a)) * view).normalize_or_zero();
+        let normal = glam::Vec2::new(-tangent.y, tangent.x) * (value * 8.).max(1.) / view;
+        let side = |p: glam::Vec4, sign: f32| {
+            let world = inverse * (p + (normal * (sign * p.w)).extend(0.).extend(0.));
+            world.truncate() / world.w
+        };
+        push_quad(
+            out,
+            [side(a, -1.), side(b, -1.), side(b, 1.), side(a, 1.)],
+            [[0.; 2]; 4],
+            color,
+            u32::MAX,
+            0,
+        );
     }
 }

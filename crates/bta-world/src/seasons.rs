@@ -18,7 +18,11 @@ impl SeasonConfig {
         match self {
             Self::Cycle => SeasonState::new(time),
             Self::Fixed(season) => SeasonState::fixed(time, season),
-            Self::Hell | Self::None => SeasonState::fixed(time, Season::Spring),
+            Self::Hell => SeasonState::fixed(time, Season::Spring),
+            Self::None => SeasonState {
+                default_colormap: true,
+                ..SeasonState::fixed(time, Season::Spring)
+            },
         }
     }
 }
@@ -30,18 +34,25 @@ pub struct SeasonState {
     pub time: i64,
     /// Single-season override (e.g. `WorldType::Flat` uses `Some(Season::Summer)`).
     pub fixed: Option<Season>,
+    /// Seasons.NULL selects the base colorizer rather than a seasonal map.
+    pub default_colormap: bool,
 }
 fn cos_bta(x: f32) -> f32 {
     crate::math::trig(x, true)
 }
 impl SeasonState {
     pub const fn new(time: i64) -> Self {
-        Self { time, fixed: None }
+        Self {
+            time,
+            fixed: None,
+            default_colormap: false,
+        }
     }
     pub(crate) const fn fixed(time: i64, season: Season) -> Self {
         Self {
             time,
             fixed: Some(season),
+            default_colormap: false,
         }
     }
     pub fn season(&self) -> Season {

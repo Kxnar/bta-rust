@@ -3,10 +3,10 @@
 use super::*;
 
 #[inline(always)]
-pub(super) fn cell_ao(id: u16, opaque: bool) -> u8 {
+pub(super) fn cell_ao(id: u16, opaque: bool, leaf_shadow: bool) -> u8 {
     if opaque {
         10
-    } else if (290..=300).contains(&id) {
+    } else if leaf_shadow && (290..=300).contains(&id) {
         8
     } else {
         0
@@ -49,25 +49,21 @@ pub(super) fn render_light(
 fn average_light(a: u8, b: u8) -> u8 {
     ((((a >> 4) + (b >> 4)) / 2) << 4) | (((a & 15) + (b & 15)) / 2)
 }
-pub(super) fn smooth(cells: &[Cell], base: usize, dir: usize) -> ([u8; 4], [u8; 4]) {
+pub(super) fn smooth(cells: &[Cell], base: usize, dir: usize) -> ([u8; 4], [f32; 4]) {
     let [_, u, v] = AXES[dir];
     let front = cells[base];
     let mut light = [0; 4];
-    let mut ao = [0; 4];
+    let mut ao = [0.0; 4];
     for (i, [x, y]) in CORNERS.into_iter().enumerate() {
         let a = STRIDE[u] * (2 * x as isize - 1);
         let b = STRIDE[v] * (2 * y as isize - 1);
         let s = cells[base.wrapping_add_signed(a)];
         let t = cells[base.wrapping_add_signed(b)];
         let corner = cells[base.wrapping_add_signed(a + b)];
-        let occ = f32::from(front.ao) * 0.1
-            + if s.opaque && t.opaque {
-                3.0
-            } else {
-                f32::from(s.ao + t.ao + corner.ao) * 0.1
-            };
-        ao[i] = occ.clamp(0.0, 3.0).round() as u8;
-        let diagonal = if s.opaque && t.opaque { s } else { corner };
+        // Dragonfly averages four sample brightnesses. Express the loss in
+        // quarter-brightness units so exact packed-quad levels need no conversion.
+        let diagonal = if s.opaque && t.opaque { t } else { corner };
+        ao[i] = f32::from(front.ao + s.ao + t.ao + diagonal.ao) / 10.0;
         // A solid sample contributes occlusion, but its internal (usually zero)
         // light index is replaced by the center index in StaticBlockModelMojang.
         let index = |c: Cell| if c.opaque { front.light } else { c.light };
@@ -77,4 +73,32 @@ pub(super) fn smooth(cells: &[Cell], base: usize, dir: usize) -> ([u8; 4], [u8; 
         );
     }
     (light, ao)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn leaf_ao_keeps_fractional_strength_and_solid_corner_can_be_black() {
+        let air = Cell {
+            id: 0,
+            meta: 0,
+            opaque: false,
+            light: 0xf0,
+            ao: 0,
+        };
+        let mut cells = vec![air; 18 * 18 * 18];
+        let base = cell_index([1, 1, 1]);
+        let [_, u, v] = AXES[1];
+        let du = STRIDE[u] as usize;
+        let dv = STRIDE[v] as usize;
+        cells[base - du].ao = 8;
+        assert_eq!(smooth(&cells, base, 1).1, [0.8, 0.0, 0.0, 0.8]);
+        for i in [base, base - du, base - dv] {
+            cells[i].opaque = true;
+            cells[i].ao = 10;
+        }
+        assert_eq!(smooth(&cells, base, 1).1[0], 4.0);
+    }
 }

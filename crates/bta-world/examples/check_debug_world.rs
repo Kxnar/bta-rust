@@ -152,6 +152,17 @@ fn main() -> Result<()> {
         })?;
     }
     ensure!(sim.seasons.time == world_time && sim.player.position.z > 2.5);
+    let named_positions = sim
+        .entities
+        .named_mobs(1.)
+        .map(|(name, _, feet, _)| (name.to_owned(), feet.to_array()))
+        .collect::<BTreeMap<_, _>>();
+    for (name, (_, expected)) in &native_mobs {
+        ensure!(
+            named_positions.get(name) == Some(expected),
+            "missing or misplaced label for {name}"
+        );
+    }
     let actual_mobs = sim
         .extended_entities()
         .filter_map(|entity| {

@@ -27,7 +27,7 @@ fn cull(@builtin(global_invocation_id) id: vec3u) {
     for (var j = 0u; j < 6u; j++) {
         let p = planes[j];
         let radius = dot(abs(p.xyz), vec3f(8.));
-        visible = visible && dot(p, vec4f(center, 1.)) + radius >= 0.;
+        visible = visible && (g.terrain.z < 0.5 || dot(p, vec4f(center, 1.)) + radius >= 0.);
     }
     if !visible && g.flags.y != 0u { return; }
     let faces = array(ortho || eye.y <= 16., ortho || eye.y >= 0., ortho || eye.z <= 16.,

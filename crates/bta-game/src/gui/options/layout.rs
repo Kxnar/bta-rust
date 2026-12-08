@@ -10,7 +10,6 @@ use super::catalog::on_off;
 use crate::gui::{BUTTON_HOVER, BUTTON_TEXT, Rgba, Ui, WHITE};
 
 pub(super) const TOP: f32 = 24.0;
-pub(super) const SPACING: f32 = 4.0;
 pub(super) const SEPARATOR: f32 = 8.0;
 pub(super) const PAD: f32 = 8.0;
 pub(super) const PAGE_H: f32 = 20.0;

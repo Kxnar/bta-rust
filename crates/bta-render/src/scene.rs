@@ -40,6 +40,15 @@ pub(crate) struct SceneView {
     pub(crate) camera: DVec3,
     pub(crate) season: SeasonState,
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct SceneRegion {
+    center: (i32, i32),
+    radius: i32,
+    day: i64,
+    season: Option<bta_world::seasons::Season>,
+    default_colormap: bool,
+}
+
 pub(crate) struct Scene {
     light: FxHashMap<SectionPos, SectionLight>,
     pub(crate) quads: QuadArena,
@@ -53,7 +62,7 @@ pub(crate) struct Scene {
     dirty: FxHashSet<SectionPos>,
     dirty_queue: Vec<SectionPos>,
     dirty_sorted: bool,
-    region: Option<(i32, i32, i32, i64, Option<bta_world::seasons::Season>)>,
+    region: Option<SceneRegion>,
     last_sort_eye: Option<Vec3>,
     pub(crate) changed: bool,
     pub(crate) records: Vec<SectionGpuRecord>,
@@ -182,22 +191,26 @@ impl Scene {
         self.last_sort_eye = None;
         Ok(())
     }
-    fn in_range(
-        region: (i32, i32, i32, i64, Option<bta_world::seasons::Season>),
-        p: SectionPos,
-    ) -> bool {
-        (p.x - region.0).abs().max((p.z - region.1).abs()) <= region.2
+    fn in_range(region: SceneRegion, p: SectionPos) -> bool {
+        (p.x - region.center.0)
+            .abs()
+            .max((p.z - region.center.1).abs())
+            <= region.radius
     }
     fn discover(&mut self, world: &mut World, camera: DVec3, distance: f32, season: SeasonState) {
-        let reg = (
-            camera.x.floor() as i32 >> 4,
-            camera.z.floor() as i32 >> 4,
-            (distance / 16.).ceil() as i32,
-            season.time.div_euclid(24000),
-            season.fixed,
-        );
+        let reg = SceneRegion {
+            center: (camera.x.floor() as i32 >> 4, camera.z.floor() as i32 >> 4),
+            radius: (distance / 16.).ceil() as i32,
+            day: season.time.div_euclid(24000),
+            season: season.fixed,
+            default_colormap: season.default_colormap,
+        };
         if self.region != Some(reg) {
-            let season_changed = self.region.is_some_and(|r| r.3 != reg.3 || r.4 != reg.4);
+            let season_changed = self.region.is_some_and(|r| {
+                r.day != reg.day
+                    || r.season != reg.season
+                    || r.default_colormap != reg.default_colormap
+            });
             self.region = Some(reg);
             self.light.retain(|p, _| Self::in_range(reg, *p));
             let expired = self
@@ -247,7 +260,7 @@ impl Scene {
             return;
         }
         if !self.dirty_sorted {
-            let (cx, cz) = self.region.map_or((0, 0), |r| (r.0, r.1));
+            let (cx, cz) = self.region.map_or((0, 0), |r| r.center);
             self.dirty_queue.clear();
             self.dirty_queue.extend(self.dirty.iter().copied());
             // Farthest first so `pop()` dispatches nearest sections in O(1).
@@ -347,7 +360,7 @@ impl Scene {
         if !Self::in_range(reg, r.pos) {
             return Ok(0);
         }
-        if world.section_revision(r.pos) != Some(r.revision) || r.day != reg.3 {
+        if world.section_revision(r.pos) != Some(r.revision) || r.day != reg.day {
             self.dirty.insert(r.pos);
             self.dirty_sorted = false;
             return Ok(0);
@@ -375,6 +388,7 @@ impl Scene {
         self.discover(world, camera, config.view_distance, season);
         let limit = config.upload_budget_bytes.max(1);
         let mut budget = limit;
+        let mut rebuilds = 0;
         loop {
             self.dispatch(world, assets, season, config);
             let r = if let Some(r) = self.deferred.take() {
@@ -395,10 +409,15 @@ impl Scene {
                 self.deferred = Some(r);
                 break;
             }
+            let pos = r.pos;
+            let center =
+                DVec3::new(pos.x as f64, pos.y as f64, pos.z as f64) * 16. + DVec3::splat(8.);
+            let distant = center.distance_squared(camera) > 2048.;
             let bytes = self.finish(g, world, r)?;
             if !flush {
+                rebuilds += usize::from(distant);
                 budget = budget.saturating_sub(bytes);
-                if budget == 0 {
+                if budget == 0 || rebuilds >= config.chunk_rebuilds_per_frame.max(1) {
                     break;
                 }
             }

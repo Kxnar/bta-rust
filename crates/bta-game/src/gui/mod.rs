@@ -9,11 +9,19 @@
 
 pub(crate) mod achievements;
 mod chat;
+mod console;
+mod controller;
+mod debug_viewers;
+mod sound_test;
+pub(crate) use console::ConsoleWriter;
+pub(crate) use controller::PadSnapshot;
 pub(crate) mod containers;
 pub(crate) mod flag;
 mod guidebook;
 pub(crate) mod hud;
+mod hud_layout;
 mod ingame;
+mod keyboard;
 pub(crate) mod machines;
 pub(crate) mod menu;
 pub(crate) mod options;
@@ -26,13 +34,17 @@ mod sign_edit;
 mod title;
 mod widgets;
 
+pub(crate) use options::{
+    autosave_seconds, music_settings, music_toasts_enabled, mute_on_lost_focus, player_hurt_sounds,
+    player_skin,
+};
 pub(crate) use sign_edit::SignEdit;
 pub(crate) use title::short_world_type;
 pub(crate) use widgets::*;
 
 use crate::config::GameConfig;
 use bta_assets::PreparedAssets;
-use bta_render::{UiDrawList, UiSprite};
+use bta_render::UiDrawList;
 use bta_world::{BlockPos, Sim, WorldType};
 use std::path::PathBuf;
 use std::time::Instant;
@@ -73,6 +85,13 @@ pub(crate) enum Screen {
     Create,
     AssetPacks,
     Options,
+    HudEditor,
+    SoundTest,
+    TextureViewer,
+    FontViewer,
+    ModelViewer,
+    ControllerSetup,
+    Console,
     Pause,
     Inventory,
     Death,
@@ -134,8 +153,21 @@ pub(crate) enum Action {
     PhotoScreenshot,
     /// Open a web page in the desktop browser.
     OpenUrl(String),
+    /// Options > Audio "Reload Sound Engine" (`sndManager.destroy(); init()`).
+    ReloadSound,
+    OpenSeedViewer,
+    PreviewSound(Option<String>),
+    ForceAmbientMusic,
+    EnableCheats,
+    WipeStats,
+    UnlockStats,
     /// `ScreenPaintingPicker` choice: index into `bta_world::art::ART`.
     SetPaintingArt(usize),
+    /// "Apply Asset Packs": reload when `config.asset_packs` changed.
+    ApplyAssetPacks,
+    RefreshPackTextures,
+    /// A language pack was picked (`config.language` is already updated).
+    ReloadLanguage,
 }
 
 pub(crate) struct GuiState {
@@ -149,6 +181,11 @@ pub(crate) struct GuiState {
     pub(crate) worlds: title::WorldListState,
     pub(crate) form: title::CreateForm,
     pub(crate) hud: hud::HudState,
+    hud_editor: options::HudEditor,
+    console: console::ConsoleState,
+    sound_test: sound_test::SoundTest,
+    pub(crate) debug_viewers: debug_viewers::DebugViewers,
+    keyboard_shift: bool,
     /// Open container: cursor stack, crafting grid, kind.
     pub(crate) menu: menu::MenuState,
     pub(crate) slots: containers::SlotInput,
@@ -165,9 +202,11 @@ pub(crate) struct GuiState {
     pub(crate) sign: Option<SignEdit>,
     /// Player score shown on the pause and game-over screens (`PlayerLocal.getScore`).
     pub(crate) score: i32,
+    pub(crate) pause_saving_since: Option<Instant>,
     /// Wall-clock origin for GUI animations (caret blink, splash pulse).
     epoch: Instant,
     button_clicked: bool,
+    pub(crate) cursor_icon: winit::window::CursorIcon,
 }
 
 impl Default for GuiState {
@@ -181,6 +220,11 @@ impl Default for GuiState {
             worlds: title::WorldListState::default(),
             form: title::CreateForm::default(),
             hud: hud::HudState::default(),
+            hud_editor: options::HudEditor::default(),
+            console: console::ConsoleState::default(),
+            sound_test: sound_test::SoundTest::default(),
+            debug_viewers: debug_viewers::DebugViewers::default(),
+            keyboard_shift: false,
             menu: menu::MenuState::default(),
             slots: containers::SlotInput::default(),
             creative: containers::CreativeState::default(),
@@ -195,8 +239,10 @@ impl Default for GuiState {
             achievements: achievements::Achievements::default(),
             sign: None,
             score: 0,
+            pause_saving_since: None,
             epoch: Instant::now(),
             button_clicked: false,
+            cursor_icon: Default::default(),
         }
     }
 }
@@ -206,6 +252,8 @@ pub(crate) struct GuiContext<'a> {
     pub(crate) config: &'a mut GameConfig,
     pub(crate) sim: Option<&'a Sim>,
     pub(crate) assets: &'a PreparedAssets,
+    pub(crate) subtitles: &'a [bta_audio::Subtitle],
+    pub(crate) controllers: &'a [PadSnapshot],
     /// Atlas layer of a stack's 2D icon (`BtaRenderer::item_stack_icon_layer`).
     pub(crate) icon: &'a dyn Fn(u16, i16) -> u16,
     /// Logical width of a string at scale 1 (`BtaRenderer::measure_text(t, 1.0)`).
@@ -270,6 +318,12 @@ impl GuiState {
     }
 
     pub(crate) fn push(&mut self, s: Screen) {
+        if s == Screen::SoundTest {
+            self.sound_test = sound_test::SoundTest::default();
+        }
+        if s == Screen::HudEditor {
+            self.hud_editor = options::HudEditor::default();
+        }
         if s == Screen::Controls {
             self.options.page = options::Page::Controls;
             self.options.scroll = 0.0;
@@ -292,6 +346,10 @@ impl GuiState {
 
     /// Show a chat line (also on the HUD for a few seconds).
     pub(crate) fn chat_line(&mut self, line: impl Into<String>) {
+        let line = line.into();
+        if self.top() == Some(&Screen::Console) {
+            console::push(line.clone());
+        }
         self.chat.push(line);
     }
 
@@ -317,6 +375,35 @@ impl GuiState {
         let mut actions = vec![];
         self.slots.hover_item = None;
         let screen = self.top().cloned();
+        let typing = match screen {
+            Some(
+                Screen::Chat
+                | Screen::SignEdit
+                | Screen::Create
+                | Screen::Console
+                | Screen::TextureViewer
+                | Screen::FontViewer
+                | Screen::ModelViewer,
+            ) => true,
+            Some(Screen::Options | Screen::Controls) => self.options.search_focus,
+            Some(Screen::Inventory) => {
+                self.menu.kind == menu::MenuKind::Creative && self.creative.focus
+            }
+            _ => false,
+        };
+        let requested = ctx.config.option_switch("force_onscreen_keyboard", false)
+            || ctx
+                .controllers
+                .iter()
+                .any(|pad| pad.guid == ctx.config.selected_controller);
+        let scale = scaled_resolution(w, h, ctx.config.gui_scale) as f32;
+        let keyboard = (typing && requested)
+            .then(|| keyboard::Keyboard::new((w / scale).ceil(), (h / scale).ceil()));
+        let keyboard_screen = keyboard.as_ref().and(screen.clone());
+        let keyboard_input = keyboard
+            .as_ref()
+            .map(|keyboard| keyboard.input(input, scale, &mut self.keyboard_shift));
+        let input = keyboard_input.as_ref().unwrap_or(input);
         if !matches!(screen, Some(Screen::Title)) {
             // Outside the title screen the backdrop slot holds the GUI sheet atlas.
             self.backdrop = sheets::atlas().map(|a| a.backdrop_index);
@@ -327,11 +414,20 @@ impl GuiState {
         {
             let mut ui =
                 Ui::with_scale(list, w, h, ctx.config.gui_scale, input, &mut drag, measure);
+            let styles = &ctx.assets.gui_sprites.tooltip_styles;
+            let index = styles
+                .iter()
+                .position(|s| s.id == ctx.config.tooltip_style)
+                .or_else(|| styles.iter().position(|s| s.id == "default"))
+                .unwrap_or(0);
+            ui.tooltip_styles = styles;
+            ui.tooltip_style = index;
             let covered = matches!(
                 screen,
                 Some(Screen::Loading(_) | Screen::Title | Screen::Worlds | Screen::Create)
                     | Some(Screen::AssetPacks | Screen::ConfirmDelete(_) | Screen::WorldSettings)
-                    | Some(Screen::PhotoMode)
+                    | Some(Screen::PhotoMode | Screen::HudEditor | Screen::ControllerSetup)
+                    | Some(Screen::TextureViewer | Screen::FontViewer | Screen::ModelViewer)
             );
             let hud = ctx.sim.is_some() && !covered && ctx.config.immersive_mode == 0;
             if hud {
@@ -341,12 +437,18 @@ impl GuiState {
                     &mut ui,
                     ctx,
                     held_alpha,
-                    self.hud.show_f3 && screen.is_none(),
+                    (self.hud.show_f3 || ctx.config.option_switch("show_debug_screen", false))
+                        && screen.is_none(),
                 );
-                let chat_open = matches!(screen, Some(Screen::Chat));
-                if screen.is_none() || chat_open {
-                    self.draw_chat_log(&mut ui, chat_open);
-                }
+            }
+            let chat_open = matches!(screen, Some(Screen::Chat));
+            let visibility = (ctx.config.option_value("chat_visibility", 0.0) * 2.0).round() as u8;
+            if ctx.sim.is_some()
+                && !covered
+                && ctx.config.immersive_mode < 2
+                && (visibility == 0 || (chat_open && visibility == 1))
+            {
+                self.draw_chat_log(&mut ui, chat_open, ctx.config);
             }
             match screen {
                 None => {}
@@ -357,6 +459,25 @@ impl GuiState {
                 Some(Screen::Options | Screen::Controls) => {
                     self.options_screen(&mut ui, ctx, &mut actions)
                 }
+                Some(
+                    screen @ (Screen::TextureViewer | Screen::FontViewer | Screen::ModelViewer),
+                ) => {
+                    if self.debug_viewers.draw(screen, &mut ui, ctx) {
+                        self.pop();
+                    }
+                }
+                Some(Screen::SoundTest) => {
+                    if self.sound_test.draw(&mut ui, ctx, &mut actions) {
+                        self.pop();
+                    }
+                }
+                Some(Screen::HudEditor) => {
+                    if self.hud_editor.draw(&mut ui, ctx, &mut actions) {
+                        self.pop();
+                    }
+                }
+                Some(Screen::ControllerSetup) => self.controller_setup(&mut ui, ctx, &mut actions),
+                Some(Screen::Console) => self.console(&mut ui, ctx.sim.is_some(), &mut actions),
                 Some(Screen::Stats) => self.stats_screen(&mut ui, ctx, &mut actions),
                 Some(Screen::PhotoMode) => self.photo_screen(&mut ui, ctx, &mut actions),
                 Some(Screen::WorldSettings) => self.world_settings(&mut ui, ctx),
@@ -389,17 +510,26 @@ impl GuiState {
             if ctx.sim.is_some() && !covered {
                 self.draw_toast(&mut ui, ctx);
             }
+            if let Some(keyboard) = keyboard
+                && self.top() == keyboard_screen.as_ref()
+            {
+                keyboard.draw(&mut ui, self.keyboard_shift);
+            }
             if self.top() != Some(&Screen::PhotoMode) {
                 self.draw_music_toast(&mut ui, ctx);
             }
+            self.cursor_icon = if ctx.config.option_switch("dynamic_cursor", true) {
+                ui.cursor_icon
+            } else {
+                Default::default()
+            };
             self.button_clicked |= ui.clicks > 0;
             if let Some((msg, at)) = &self.status {
                 if at.elapsed().as_secs_f32() < 4.0 {
                     let tw = ui.width(msg).min(ui.lw - 16.0);
                     let msg = ui.ellipsize(msg, tw);
                     let r = [((ui.lw - tw) / 2.0).floor() - 4.0, 4.0, tw + 8.0, 16.0];
-                    ui.nine(UiSprite::TooltipInner, r, [0.0; 4], WHITE);
-                    ui.nine(UiSprite::TooltipBorder, r, TOOLTIP_CUTS, WHITE);
+                    ui.tooltip_background(r);
                     let lw = ui.lw;
                     ui.centered(lw / 2.0, 8.0, &msg, YELLOW);
                 } else {

@@ -1,10 +1,11 @@
 //! Command-line interface for the `bta-rust` binary.
 
+#[cfg(target_os = "linux")]
+use crate::desktop::DesktopInstall;
 use crate::{
     app::{self, Camera, Resolution},
     bench::{self, RenderBenchOptions, SimBenchOptions},
     config::{GameConfig, RENDER_DISTANCE_RANGE, WorldManager},
-    desktop::DesktopInstall,
     headless,
     launcher::{self, Launcher, LauncherPaths},
     live,
@@ -45,6 +46,7 @@ pub(crate) enum Command {
         command: ProbeCommand,
     },
     /// Install a desktop menu entry and a ~/.local/bin/bta-rust symlink.
+    #[cfg(target_os = "linux")]
     InstallDesktop(InstallDesktopArgs),
 }
 
@@ -323,6 +325,7 @@ pub(crate) struct BenchArgs {
     pub(crate) output: Option<PathBuf>,
 }
 
+#[cfg(target_os = "linux")]
 #[derive(Debug, Args)]
 pub(crate) struct InstallDesktopArgs {
     /// Binary to launch (default: this executable).
@@ -352,6 +355,7 @@ pub(crate) fn run(cli: Cli) -> Result<ExitCode> {
             probe::run(&command)?;
             Ok(ExitCode::SUCCESS)
         }
+        #[cfg(target_os = "linux")]
         Command::InstallDesktop(a) => install_desktop(a),
     }
 }
@@ -508,10 +512,17 @@ fn play(a: PlayArgs) -> Result<ExitCode> {
 
 /// Prepared assets for the graphical client, preparing them first if needed (the
 /// GUI itself is drawn with BTA's textures and font).
+/// The selected asset packs and language pack are applied on top.
 fn gui_assets() -> Result<Arc<bta_assets::PreparedAssets>> {
     let root = bta_assets::paths::version_root();
-    if let Some(a) = launcher::load_assets_if_prepared(&root)? {
-        return Ok(crate::gui::sheets::shared(a));
+    let config = crate::config::GameConfig::load().unwrap_or_else(|e| {
+        tracing::warn!("{e:#}");
+        crate::config::GameConfig::default()
+    });
+    if let Some(base) = bta_assets::paths::current_cache_dir(&root) {
+        return Ok(crate::gui::sheets::shared(crate::packs::load_with_packs(
+            &base, &config,
+        )?));
     }
     eprintln!("No prepared BTA 8.0.1 assets yet; preparing them now...");
     let l = Launcher::open_default()?;
@@ -519,9 +530,9 @@ fn gui_assets() -> Result<Arc<bta_assets::PreparedAssets>> {
         "preparing BTA 8.0.1 assets (set a source with `bta-rust launcher --set-source <jar>`)",
     )?;
     eprintln!("{}", launcher::format_prepare(&outcome));
-    launcher::load_assets_if_prepared(&root)?
-        .context("assets still missing after prepare")
-        .map(crate::gui::sheets::shared)
+    let base = bta_assets::paths::current_cache_dir(&root)
+        .context("assets still missing after prepare")?;
+    crate::packs::load_with_packs(&base, &config).map(crate::gui::sheets::shared)
 }
 
 /// `--world`, `--seed` and `--world-type` override the scenario's world source.
@@ -679,6 +690,7 @@ fn bench(a: BenchArgs) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
+#[cfg(target_os = "linux")]
 fn install_desktop(a: InstallDesktopArgs) -> Result<ExitCode> {
     let exec = match a.bin {
         Some(p) => p

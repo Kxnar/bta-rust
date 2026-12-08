@@ -59,7 +59,8 @@ pub const REQUIRED_FILES: &[&str] = &[
 ///   layers); caches gained `font.txt`, `bg/`, and `item_render_hints.json`.
 /// * 3: Expanded registry layout and a binary index for splash text and gameplay sprites.
 /// * 4: Ordered creative stacks, subtype names, GUI model transforms and full GUI sprite index.
-pub(crate) const CACHE_FORMAT_VERSION: u32 = 4;
+/// * 5: Block break sound names and sound volume/pitch in the registry.
+pub(crate) const CACHE_FORMAT_VERSION: u32 = 5;
 
 /// Exact contents of a valid `ready.stamp`.
 pub fn ready_stamp_contents() -> String {
@@ -70,7 +71,8 @@ pub fn ready_stamp_contents() -> String {
     )
 }
 
-/// `$XDG_CACHE_HOME/bta-rust`, falling back to `~/.cache/bta-rust`, then the temp dir.
+/// Cache base under XDG_CACHE_HOME, the user's local data directory on Windows,
+/// `~/.cache`, or the temporary directory.
 pub(crate) fn cache_base() -> PathBuf {
     if let Some(x) = std::env::var_os("XDG_CACHE_HOME").filter(|v| !v.is_empty()) {
         let p = PathBuf::from(x);
@@ -78,13 +80,19 @@ pub(crate) fn cache_base() -> PathBuf {
             return p.join("bta-rust");
         }
     }
+    #[cfg(windows)]
+    if let Some(path) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from)
+        && path.is_absolute()
+    {
+        return path.join("bta-rust");
+    }
     if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
         return PathBuf::from(home).join(".cache").join("bta-rust");
     }
     std::env::temp_dir().join("bta-rust-cache")
 }
 
-/// `$XDG_CACHE_HOME/bta-rust/v8.0.1`.
+/// The cache directory for this BTA version.
 pub fn version_root() -> PathBuf {
     cache_base().join(VERSION_DIR)
 }

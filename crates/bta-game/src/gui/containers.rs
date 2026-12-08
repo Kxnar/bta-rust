@@ -4,7 +4,10 @@
 //! pages, delete slot). One slot-interaction routine drives every screen.
 
 use super::machines::{self, MachineKind};
-use super::menu::{Button, MenuKind, MenuOp, SlotRef, TileUi, max_stack, tile_slot};
+use super::menu::{
+    Button, CraftAmount, DragMode, MenuKind, MenuOp, SlotRef, TileUi, drag_accepts, drag_plan,
+    tile_slot,
+};
 use super::recipes::RecipeBook;
 use super::{
     Action, CONTAINER_TEXT, DOUBLE_CLICK, GuiContext, GuiState, Ui, WHITE, draw_stack, sheets,
@@ -30,6 +33,7 @@ mod layout {
 /// Per-frame and gesture state of slot interaction in container screens.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SlotInput {
+    pub(crate) controller_slots: Vec<[f32; 2]>,
     /// Stack under the cursor this frame (`R`/`U` guidebook lookups).
     pub(crate) hover_item: Option<ItemStack>,
     /// Inventory overlay icon clicked this frame (toggles `config.overlays[i]`).
@@ -117,11 +121,9 @@ pub(crate) fn creative_palette(
     reg: &bta_core::registry::RegistryBundle,
     search: &str,
 ) -> Vec<ItemStack> {
-    let stack = |c: &bta_core::registry::CreativeItemDef| ItemStack {
-        id: c.id,
-        count: u16::from(c.count.max(1)),
-        meta: c.meta,
-    };
+    // Tagged entries (bucket `State`/`Charges`) keep their item Data in the
+    // runtime stack, so picking one hands out that exact stack.
+    let stack = ItemStack::from_creative_entry;
     if search.is_empty() {
         return reg
             .creative_catalog
@@ -790,32 +792,29 @@ impl GuiState {
         out: &mut Vec<Action>,
     ) {
         let cursor = self.menu.cursor;
-        let mut hovered: Option<SlotView> = None;
-        let dragging = self.slots.drag.as_ref().is_some_and(|(_, v)| v.len() > 1);
-        for sv in slots {
-            let r = [sv.x - 1.0, sv.y - 1.0, 18.0, 18.0];
-            let in_drag = dragging
-                && self
-                    .slots
-                    .drag
-                    .as_ref()
-                    .is_some_and(|(_, v)| v.contains(&sv.slot));
-            if let Some(it) = sv.item {
-                draw_stack(ui, ctx, it, sv.x, sv.y);
-            }
-            if ui.hovered(r) {
-                hovered = Some(*sv);
-            }
-            if ui.hovered(r) || in_drag {
-                ui.fill([sv.x, sv.y, 16.0, 16.0], [255, 255, 255, 0x80]);
-            }
-        }
+        self.slots.controller_slots.clear();
+        self.slots.controller_slots.extend(
+            slots
+                .iter()
+                .map(|sv| [(sv.x + 8.0) * ui.s, (sv.y + 8.0) * ui.s]),
+        );
+        let hovered = slots
+            .iter()
+            .copied()
+            .find(|sv| ui.hovered([sv.x - 1., sv.y - 1., 18., 18.]));
+        let drag_enabled = ctx.config.option_switch("item_dragging", true);
         let menu = |op| Action::Menu(op);
         if let Some(h) = hovered {
+            if ui.input.sort_key && !matches!(h.slot, SlotRef::Palette(_)) {
+                out.push(menu(MenuOp::Sort(h.slot)));
+                ui.consumed = true;
+            }
             let press = if ui.input.pressed {
                 Some(Button::Left)
             } else if ui.input.right_pressed {
                 Some(Button::Right)
+            } else if ui.input.middle_pressed {
+                Some(Button::Middle)
             } else {
                 None
             };
@@ -830,7 +829,15 @@ impl GuiState {
                         .last_click
                         .is_some_and(|(s, t)| s == h.slot && now - t < DOUBLE_CLICK);
                 let takes_drag = !matches!(h.slot, SlotRef::Palette(_) | SlotRef::CraftOut);
-                if ui.input.shift {
+                if h.slot == SlotRef::CraftOut
+                    && let Some(amount) = CraftAmount::modifiers(
+                        ui.input.shift,
+                        ui.input.ctrl,
+                        ctx.config.option_switch("swap_crafting_buttons", false),
+                    )
+                {
+                    out.push(menu(MenuOp::Craft(amount)));
+                } else if ui.input.shift || ui.input.controller_quick_move {
                     out.push(menu(MenuOp::Click {
                         slot: h.slot,
                         button,
@@ -839,7 +846,10 @@ impl GuiState {
                 } else if cursor.is_some() && double {
                     out.push(menu(MenuOp::Gather(h.slot)));
                     self.slots.last_click = None;
-                } else if cursor.is_some() && takes_drag {
+                } else if drag_enabled
+                    && takes_drag
+                    && cursor.is_some_and(|c| drag_accepts(self.menu.kind, sim, h.slot, c, h.item))
+                {
                     self.slots.drag = Some((button, vec![h.slot]));
                 } else {
                     out.push(menu(MenuOp::Click {
@@ -849,13 +859,6 @@ impl GuiState {
                     }));
                     self.slots.last_click = Some((h.slot, now));
                 }
-            }
-            if ui.input.middle_pressed {
-                out.push(menu(MenuOp::Click {
-                    slot: h.slot,
-                    button: Button::Middle,
-                    shift: false,
-                }));
             }
             if let Some(key) = ui.input.hotbar_key {
                 out.push(menu(MenuOp::Hotbar { slot: h.slot, key }));
@@ -871,14 +874,17 @@ impl GuiState {
         if let Some((button, mut v)) = self.slots.drag.take() {
             let held = match button {
                 Button::Left => ui.input.down,
-                _ => ui.input.right_down,
+                Button::Right => ui.input.right_down,
+                Button::Middle => ui.input.middle_down,
             };
             if held {
                 if let Some(h) = hovered
                     && !v.contains(&h.slot)
-                    && !matches!(h.slot, SlotRef::Palette(_) | SlotRef::CraftOut)
-                    && cursor
-                        .is_some_and(|c| v.len() < usize::from(c.count) || button == Button::Left)
+                    && cursor.is_some_and(|c| {
+                        drag_accepts(self.menu.kind, sim, h.slot, c, h.item)
+                            && (v.len() < usize::from(c.count)
+                                || DragMode::of(button, sim.player.creative) == DragMode::Creative)
+                    })
                 {
                     v.push(h.slot);
                 }
@@ -893,7 +899,7 @@ impl GuiState {
             } else {
                 out.push(menu(MenuOp::Distribute {
                     slots: v,
-                    right: button == Button::Right,
+                    mode: DragMode::of(button, sim.player.creative),
                 }));
             }
         }
@@ -909,33 +915,281 @@ impl GuiState {
                 all: ui.input.pressed,
             }));
         }
-        if let Some(c) = cursor {
+        let mut cursor_preview = cursor;
+        let mut preview = Vec::new();
+        if let Some((button, dragged)) = &self.slots.drag
+            && dragged.len() > 1
+            && let Some(stack) = cursor
+        {
+            let contents: Vec<_> = dragged
+                .iter()
+                .filter_map(|slot| {
+                    slots
+                        .iter()
+                        .find(|sv| sv.slot == *slot)
+                        .map(|sv| (*slot, sv.item))
+                })
+                .collect();
+            let mode = DragMode::of(*button, sim.player.creative);
+            let (items, remainder) = drag_plan(self.menu.kind, sim, stack, &contents, mode);
+            preview = items;
+            cursor_preview = Some(ItemStack {
+                count: if mode == DragMode::Creative {
+                    1
+                } else {
+                    remainder.map_or(0, |v| v.count)
+                },
+                ..stack
+            });
+        }
+        for sv in slots {
+            if let Some((_, item)) = preview.iter().find(|(slot, _)| *slot == sv.slot) {
+                ui.fill([sv.x, sv.y, 16., 16.], [255, 255, 255, 128]);
+                draw_stack(ui, ctx, *item, sv.x, sv.y);
+            } else {
+                if let Some(item) = sv.item {
+                    draw_stack(ui, ctx, item, sv.x, sv.y);
+                }
+                if hovered.is_some_and(|h| h.slot == sv.slot) {
+                    ui.fill([sv.x, sv.y, 16., 16.], [255, 255, 255, 128]);
+                }
+            }
+        }
+        if let Some(c) = cursor_preview {
             let [mx, my] = ui.mouse;
             draw_stack(ui, ctx, c, mx - 8.0, my - 8.0);
         } else if let Some(h) = hovered
             && let Some(it) = h.item
         {
             self.slots.hover_item = Some(it);
-            let mut lines = vec![stack_name(ctx.assets, it.id, it.meta)];
-            let max = sim
-                .registry
-                .items
-                .iter()
-                .find(|i| i.id == it.id)
-                .map_or(0, |i| i.max_damage);
-            if max > 0 && it.meta > 0 {
-                lines.push(format!(
-                    "Durability: {}/{}",
-                    i32::from(max) - i32::from(it.meta),
-                    max
-                ));
-            }
-            if matches!(h.slot, SlotRef::Palette(_)) {
-                lines.push(format!("Stack of {}", max_stack(sim, it.id)));
-            }
-            ui.tooltip(&lines);
+            let settings = super::options::tooltip_settings(ctx.config, &ctx.assets.lang);
+            let keys = ModifierKeys {
+                description: ui.input.description,
+                shift: ui.input.shift,
+                ctrl: ui.input.ctrl,
+            };
+            let text = stack_tooltip(
+                ctx.assets,
+                it,
+                &it.item_data(),
+                &settings,
+                h.slot == SlotRef::CraftOut,
+                keys,
+            );
+            // `ScreenContainerAbstract.render`: `tooltipElement.render(str, mx, my, 8, -8)`.
+            ui.item_tooltip(&text, 8.0, -8.0);
         }
     }
+}
+
+/// Modifier state `TooltipElement.getTooltipText` reads.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ModifierKeys {
+    /// `KEY_DESCRIPTION.isPressed()` (the rebindable `description` action).
+    pub(crate) description: bool,
+    pub(crate) shift: bool,
+    pub(crate) ctrl: bool,
+}
+
+/// What `TooltipElement.getTooltipText` reads from an `ItemStack`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct TooltipItem<'a> {
+    /// `Item.getTranslatedName(stack)`.
+    pub(crate) name: &'a str,
+    /// `getItemDescription()`: the translated `<item key>.desc`.
+    pub(crate) description: &'a str,
+    /// `getItem().namespaceID`.
+    pub(crate) namespace_id: &'a str,
+    /// `getItemKey()`.
+    pub(crate) item_key: &'a str,
+    pub(crate) id: u16,
+    /// `getMetadata()` (native `Damage`).
+    pub(crate) metadata: i16,
+    /// `getMaxDamage()` when `isItemStackDamageable()`.
+    pub(crate) max_damage: Option<i32>,
+    /// `getData()`: the item tag.
+    pub(crate) data: Option<&'a bta_core::nbt::Compound>,
+}
+
+/// `TextFormatting` codes (BTA's palette: `0` white, `2` magenta, `7` gray,
+/// `8` light gray, `o` italic, `r` reset).
+const FMT_CODES: &[u8] = b"0123456789abcdefklmnopr+-";
+fn fmt(id: usize) -> String {
+    format!(
+        "\u{a7}{}",
+        FMT_CODES.get(id).copied().unwrap_or(b'0') as char
+    )
+}
+const RESET: &str = "\u{a7}r";
+const MAGENTA: &str = "\u{a7}2";
+const ITALIC: &str = "\u{a7}o";
+const GRAY: &str = "\u{a7}7";
+const LIGHT_GRAY: &str = "\u{a7}8";
+
+/// `TooltipElement.getTooltipText(stack, DescriptionPromptEnum.showDescription(), slot)`
+/// for a discovered stack: `getDisplayColor`/`getDisplayName` (an `overrideName`
+/// is italic), the magenta bullet (or `+NBT` with debug info) for a
+/// `tileEntityData` tag, then with `SHOW_ITEM_DEBUG_INFO` the `#id:meta`,
+/// namespace and key lines and durability, the wrapped description or the
+/// `gui.tooltip.prompt.description` prompt, the crafting hints of a result slot
+/// (Shift/Ctrl swapped by `SWAP_CRAFTING_BUTTONS`) and the debug tag count.
+pub(crate) fn tooltip_text(
+    item: &TooltipItem<'_>,
+    settings: &super::options::TooltipSettings,
+    result: bool,
+    keys: ModifierKeys,
+) -> String {
+    let ModifierKeys {
+        description,
+        mut shift,
+        mut ctrl,
+    } = keys;
+    let debug = settings.debug;
+    let mut show_description = settings.descriptions == 2 || description;
+    if result {
+        show_description = false;
+        if settings.swap_crafting {
+            std::mem::swap(&mut shift, &mut ctrl);
+        }
+    }
+    let data = item.data;
+    let flag = |k: &str| {
+        data.and_then(|d| d.get(k))
+            .is_some_and(|v| matches!(v, bta_core::nbt::NbtTag::Byte(1)))
+    };
+    let color = if flag("overrideColor") {
+        match data.and_then(|d| d.get("color")) {
+            Some(bta_core::nbt::NbtTag::Byte(c)) => *c as u8 as usize,
+            _ => 0,
+        }
+    } else {
+        0
+    };
+    let name = match data.and_then(|d| d.get("name")) {
+        Some(bta_core::nbt::NbtTag::String(n)) if flag("overrideName") => format!("{ITALIC}{n}"),
+        _ => item.name.to_string(),
+    };
+    let mut text = format!("{}{name}{RESET}", fmt(color));
+    if data.is_some_and(|d| d.contains_key("tileEntityData")) {
+        if debug {
+            text.push_str(&format!(" {MAGENTA}{ITALIC}+NBT{RESET}{}", fmt(color)));
+        } else {
+            text.push_str(&format!(" {MAGENTA}\u{2022}{RESET}"));
+        }
+    }
+    if debug {
+        text.push_str(&format!(" #{}:{}", item.id, item.metadata));
+        text.push_str(&format!("\n{LIGHT_GRAY}{}", item.namespace_id));
+        text.push_str(&format!("\n{LIGHT_GRAY}{}", item.item_key));
+        if let Some(max) = item.max_damage {
+            let remaining = max - i32::from(item.metadata);
+            text.push_str(&format!("\n{LIGHT_GRAY}{} / {}", remaining + 1, max + 1));
+        }
+    }
+    if show_description {
+        text.push('\n');
+        text.push_str(&format_description(item.description));
+    } else if !result && settings.descriptions != 0 {
+        text.push('\n');
+        text.push_str(&format_description(&settings.prompt));
+    }
+    if result {
+        if shift && !ctrl {
+            text.push_str(&format!("\n{LIGHT_GRAY}Craft Stack"));
+        } else if ctrl && !shift {
+            text.push_str(&format!("\n{LIGHT_GRAY}Craft Once"));
+        } else if ctrl {
+            text.push_str(&format!("\n{LIGHT_GRAY}Craft All"));
+        }
+    }
+    if debug && let Some(d) = data.filter(|d| !d.is_empty()) {
+        if ctrl && let Some(expanded) = expanded_stack_data(d) {
+            text.push('\n');
+            text.push_str(&expanded);
+        } else {
+            let n = d.len();
+            let word = if n == 1 { " Tag" } else { " Tags" };
+            text.push_str(&format!("\n{GRAY}{n}{word} <CTRL>"));
+        }
+    }
+    text
+}
+
+/// Inline compounds emitted by `NBTFormatHelper` for the native tags that the
+/// runtime stack carries. Java's bucket compound iterates State before Charges.
+fn expanded_stack_data(data: &bta_core::nbt::Compound) -> Option<String> {
+    use bta_core::nbt::NbtTag::{Int, String as NbtString};
+    let fields = match (data.get("State"), data.get("Charges"), data.get("Color")) {
+        (Some(NbtString(state)), Some(Int(charges)), None) if data.len() == 2 => {
+            format!(
+                "{MAGENTA}State{GRAY}: {LIGHT_GRAY}\"{state}\"{GRAY}; {MAGENTA}Charges{GRAY}: {LIGHT_GRAY}{charges}{GRAY};"
+            )
+        }
+        (None, None, Some(Int(color))) if data.len() == 1 => {
+            format!("{MAGENTA}Color{GRAY}: {LIGHT_GRAY}{color}{GRAY};")
+        }
+        _ => return None,
+    };
+    Some(format!("{MAGENTA}Tag{GRAY}: {GRAY}{{ {fields} {GRAY}}}"))
+}
+
+/// [`tooltip_text`] for a runtime stack: the name and key follow the stack's
+/// identity (a filled bucket's `.<state>` key), the description is the JAR's
+/// `<item key>.desc` (Java's `translateKey` falls back to the raw key) and
+/// `data` is the item tag the stack carries.
+pub(crate) fn stack_tooltip(
+    assets: &bta_assets::PreparedAssets,
+    it: ItemStack,
+    data: &bta_core::nbt::Compound,
+    settings: &super::options::TooltipSettings,
+    result: bool,
+    keys: ModifierKeys,
+) -> String {
+    let name = stack_name(assets, it.id, it.meta);
+    let key = super::widgets::stack_key(assets, it.id, it.meta).map(|(k, _)| k);
+    let description = key
+        .as_deref()
+        .map(|k| assets.lang.translate(&format!("{k}.desc")).to_string())
+        .unwrap_or_default();
+    let def = assets.registry.items.iter().find(|i| i.id == it.id);
+    tooltip_text(
+        &TooltipItem {
+            name: &name,
+            description: &description,
+            namespace_id: def.map_or("", |d| d.namespace_id.as_str()),
+            item_key: key.as_deref().unwrap_or(""),
+            id: it.id,
+            metadata: it.native_damage(),
+            max_damage: def
+                .filter(|d| d.max_damage > 0)
+                .map(|d| i32::from(d.max_damage)),
+            data: Some(data),
+        },
+        settings,
+        result,
+        keys,
+    )
+}
+
+/// `TooltipElement.formatDescription`: light gray (`\u{a7}8`), wrapping at the
+/// first space after more than 16 non-space characters.
+fn format_description(description: &str) -> String {
+    let mut out = String::from("\u{a7}8");
+    let mut len = 0;
+    for c in description.chars() {
+        if c == ' ' {
+            if len > 16 {
+                len = 0;
+                out.push_str("\n\u{a7}8");
+                continue;
+            }
+            out.push(c);
+            continue;
+        }
+        len += 1;
+        out.push(c);
+    }
+    out
 }
 
 /// Furnace-style flame (`burn` 0..1) and arrow (`cook` 0..1) from the sheet's icons at
@@ -972,6 +1226,173 @@ fn draw_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tooltip_lines(
+        name: &str,
+        description: &str,
+        result: bool,
+        shift: bool,
+        ctrl: bool,
+    ) -> Vec<String> {
+        let settings = super::super::options::TooltipSettings {
+            descriptions: 1,
+            debug: false,
+            swap_crafting: false,
+            prompt: "LCONTROL: Show more...".into(),
+        };
+        tooltip_text(
+            &TooltipItem {
+                name,
+                description,
+                ..Default::default()
+            },
+            &settings,
+            result,
+            ModifierKeys {
+                description: ctrl,
+                shift,
+                ctrl,
+            },
+        )
+        .lines()
+        .map(str::to_owned)
+        .collect()
+    }
+
+    #[test]
+    fn tooltips_follow_tooltip_element() {
+        assert_eq!(
+            tooltip_lines("Stone", "A block of solid stone.", false, false, false),
+            vec!["§0Stone§r", "\u{a7}8LCONTROL: Show more..."]
+        );
+        assert_eq!(
+            tooltip_lines("Stone", "A block of solid stone.", false, false, true),
+            vec!["§0Stone§r", "\u{a7}8A block of solid stone."]
+        );
+        assert_eq!(
+            format_description("aaaaaaaaaaaaaaaaa bb cc"),
+            "\u{a7}8aaaaaaaaaaaaaaaaa\n\u{a7}8bb cc"
+        );
+        assert_eq!(
+            tooltip_lines("Torch", "", true, false, false),
+            vec!["§0Torch§r"]
+        );
+        assert_eq!(
+            tooltip_lines("Torch", "", true, true, true),
+            vec!["§0Torch§r", "\u{a7}8Craft All"]
+        );
+    }
+
+    #[test]
+    fn tagged_creative_stacks_match_exported_data_and_tooltip() {
+        let Some(assets) =
+            crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root()).unwrap()
+        else {
+            return;
+        };
+        let settings = super::super::options::TooltipSettings {
+            descriptions: 0,
+            debug: true,
+            swap_crafting: false,
+            prompt: String::new(),
+        };
+        let mut tested = 0;
+        for entry in assets
+            .registry
+            .creative_catalog
+            .iter()
+            .flatten()
+            .filter(|e| !e.nbt.is_empty())
+        {
+            let stack = ItemStack::from_creative_entry(entry);
+            let (_, exported) = bta_core::nbt::read_named_root(entry.nbt.as_slice()).unwrap();
+            let data = stack.item_data();
+            assert_eq!(exported.as_compound(), Some(&data));
+            assert_eq!(stack.native_damage(), entry.meta);
+            let name = assets
+                .lang
+                .translate(&format!("{}.name", entry.item_key))
+                .to_string();
+            let text = stack_tooltip(
+                &assets,
+                stack,
+                &data,
+                &settings,
+                false,
+                ModifierKeys::default(),
+            );
+            assert_eq!(
+                text.lines().next().unwrap(),
+                format!("§0{name}§r #{}:{}", entry.id, entry.meta)
+            );
+            assert!(text.ends_with("§72 Tags <CTRL>"));
+            let expanded = stack_tooltip(
+                &assets,
+                stack,
+                &data,
+                &settings,
+                false,
+                ModifierKeys {
+                    ctrl: true,
+                    ..Default::default()
+                },
+            );
+            let state = exported.get_string("State").unwrap();
+            let charges = exported.get_int("Charges").unwrap();
+            assert!(expanded.ends_with(&format!(
+                "§2Tag§7: §7{{ §2State§7: §8\"{state}\"§7; §2Charges§7: §8{charges}§7; §7}}"
+            )));
+            tested += 1;
+        }
+        assert_eq!(tested, 10);
+    }
+
+    /// Every creative palette entry gets the `TooltipElement` text from the JAR's
+    /// lang: the name and `<item key>.desc` (Java's `translateKey` falls back to the
+    /// raw key when a description is missing, and so does this port).
+    #[test]
+    fn creative_tooltips_cover_the_catalog() {
+        let Some(assets) =
+            crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root()).unwrap()
+        else {
+            return;
+        };
+        let reg = &assets.registry;
+        let settings = super::super::options::TooltipSettings {
+            descriptions: 2,
+            debug: false,
+            swap_crafting: false,
+            prompt: String::new(),
+        };
+        let palette = creative_palette(&assets, reg, "");
+        assert_eq!(palette.len(), reg.creative_catalog.len());
+        let mut tested = 0;
+        for (stack, entry) in palette.into_iter().zip(&reg.creative_catalog) {
+            let Some(entry) = entry else { continue };
+            let key = &entry.item_key;
+            let name = assets
+                .lang
+                .get(&format!("{key}.name"))
+                .unwrap_or(&entry.display_name);
+            let desc_key = format!("{key}.desc");
+            let desc = assets.lang.translate(&desc_key);
+            let tooltip = stack_tooltip(
+                &assets,
+                stack,
+                &stack.item_data(),
+                &settings,
+                false,
+                ModifierKeys::default(),
+            );
+            assert_eq!(
+                tooltip,
+                format!("§0{name}§r\n{}", format_description(desc)),
+                "{key}"
+            );
+            tested += 1;
+        }
+        assert_eq!(tested, 767);
+    }
 
     #[test]
     fn creative_catalog_has_1008_slots_and_no_mystery_names() {

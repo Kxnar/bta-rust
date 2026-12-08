@@ -11,7 +11,7 @@ fn bone_angles(name: &str, base: Vec3, a: &Anim) -> (Vec3, Vec3) {
     let ls = a.limb_swing * 0.6662;
     let amount = a.limb_amount;
     if name == "head" && !matches!(a.kind, AnimKind::Ghast | AnimKind::Squid { .. }) {
-        angles.y -= a.head_yaw;
+        angles.y += a.head_yaw;
         angles.x -= a.head_pitch;
     }
     match a.kind {
@@ -47,19 +47,31 @@ fn bone_angles(name: &str, base: Vec3, a: &Anim) -> (Vec3, Vec3) {
                 offset.z += 4.;
             }
         }
+        AnimKind::Skeleton => {
+            let leg = ls.cos() * 1.4 * amount;
+            let sway = (a.age * 0.067).sin() * 0.05;
+            let roll = (a.age * 0.09).cos() * 0.05 + 0.05;
+            match name {
+                "rightLeg" => angles.x += leg,
+                "leftLeg" => angles.x -= leg,
+                "rightArm" => angles += Vec3::new(PI / 2. - sway, -0.1, -roll),
+                "leftArm" => angles += Vec3::new(PI / 2. + sway, 0.1, roll),
+                _ => {}
+            }
+        }
         AnimKind::Spider => {
-            // ModelSpider swing deltas; the rest pose lives in the geometry.
+            // MobRendererSpider supplies both the resting spread and walking offsets.
             let idx = name
                 .strip_prefix("leg")
                 .and_then(|n| n.parse::<usize>().ok());
-            if let Some(i) = idx {
+            if let Some(i @ 0..=7) = idx {
                 let pair = i / 2;
-                let phase = [0., PI, PI / 2., 3. * PI / 2.][pair.min(3)];
-                let y = -((ls * 2. + phase).cos() * 0.4) * amount;
-                let z = ((ls + phase).sin() * 0.4).abs() * amount;
+                let phase = [0., PI, PI / 2., 3. * PI / 2.][pair];
+                let yaw = [45., 22.5, -22.5, -45.][pair] * (PI / 180.);
+                let roll = -PI / 4. * [1., 0.74, 0.74, 1.][pair];
                 let sign = if i % 2 == 0 { 1. } else { -1. };
-                angles.y += sign * y;
-                angles.z += sign * z;
+                angles.y += sign * (yaw - (ls * 2. + phase).cos() * 0.4 * amount);
+                angles.z -= sign * (roll + ((ls + phase).sin() * 0.4).abs() * amount);
             }
         }
         AnimKind::Squid { tentacle } => {
@@ -106,9 +118,8 @@ fn bone_angles(name: &str, base: Vec3, a: &Anim) -> (Vec3, Vec3) {
             }
         }
         AnimKind::Chicken => match name {
-            "leg0" => angles.x += ls.cos() * 1.4 * amount,
-            "leg1" => angles.x -= ls.cos() * 1.4 * amount,
-            "wing0" => angles.z -= a.age.sin() * 0.0,
+            "leg0" => angles.x -= ls.cos() * 1.4 * amount,
+            "leg1" => angles.x += ls.cos() * 1.4 * amount,
             _ => {}
         },
         AnimKind::Generic => {
@@ -126,6 +137,27 @@ fn bone_angles(name: &str, base: Vec3, a: &Anim) -> (Vec3, Vec3) {
                 angles.x -= (a.age * 0.1 + i).sin() * 0.05;
             }
         }
+        AnimKind::Statue {
+            angles:
+                [
+                    left_arm,
+                    right_arm,
+                    left_leg,
+                    right_leg,
+                    head_pitch,
+                    head_yaw,
+                ],
+        } => match name {
+            "leftArm" => angles.x += left_arm,
+            "rightArm" => angles.x += right_arm,
+            "leftLeg" => angles.x += left_leg,
+            "rightLeg" => angles.x += right_leg,
+            "head" => {
+                angles.x += head_pitch;
+                angles.y += head_yaw;
+            }
+            _ => {}
+        },
         AnimKind::Static => {}
     }
     (angles, offset)
@@ -137,6 +169,44 @@ fn bone_pose(bone: &bta_assets::EntityBone, a: Option<&Anim>) -> Mat4 {
     Mat4::from_translation(offset) * pivot_rotation(bone.pivot.into(), angles)
 }
 
+fn bone_chain(
+    model: &bta_assets::EntityModel,
+    bone: &bta_assets::EntityBone,
+    anim: Option<&Anim>,
+) -> Mat4 {
+    let mut transform = bone_pose(bone, anim);
+    let mut parent = bone.parent.as_deref();
+    for _ in 0..model.bones.len() {
+        let Some(b) = parent.and_then(|name| model.bone(name)) else {
+            break;
+        };
+        transform = bone_pose(b, anim) * transform;
+        parent = b.parent.as_deref();
+    }
+    transform
+}
+
+pub(crate) fn skeleton_bow_pose(
+    ctx: &crate::FrameCtx<'_>,
+    e: &EntityRenderState<EntityAppearance>,
+) -> Option<Mat4> {
+    let model = ctx.assets.entity_geo.model("skeleton")?;
+    let item = model.bone("rightItem")?;
+    let anim = Models::anim_of(e, AnimKind::Skeleton, e.age_ticks);
+    let root = Models::mob_root(e);
+    // MobRendererBiped attaches the third-person item to the posed rightItem bone.
+    Some(
+        root * bone_chain(model, item, Some(&anim))
+            * Mat4::from_translation(item.pivot.into())
+            * Mat4::from_scale(Vec3::new(-15.99, 15.99, 15.99))
+            * Mat4::from_translation(Vec3::new(-0.0625, -0.125, 0.15625))
+            * Mat4::from_rotation_x(-80_f32.to_radians())
+            * Mat4::from_rotation_y(260_f32.to_radians())
+            * Mat4::from_rotation_z(-40_f32.to_radians())
+            * Mat4::from_scale(Vec3::splat(0.9)),
+    )
+}
+
 impl Models {
     pub(super) fn pose(
         &mut self,
@@ -146,7 +216,21 @@ impl Models {
         anim: Option<&Anim>,
         material: PoseMaterial,
     ) {
+        self.pose_masked(ctx, name, root, anim, material, &|_| true);
+    }
+    /// [`Self::pose`] with `BoneTransform.visible`: a hidden bone collapses to a
+    /// zero transform, so its triangles degenerate and draw nothing.
+    pub(super) fn pose_masked(
+        &mut self,
+        ctx: &crate::FrameCtx<'_>,
+        name: &str,
+        root: Mat4,
+        anim: Option<&Anim>,
+        material: PoseMaterial,
+        visible: &dyn Fn(&str) -> bool,
+    ) {
         let PoseMaterial {
+            tint,
             light,
             flags,
             overlay,
@@ -163,21 +247,17 @@ impl Models {
         let pose_flags = [
             FLAG_SKIN | flags | (u32::from(light) << 8),
             u32::from_le_bytes(overlay),
-            0,
+            u32::from_le_bytes(tint),
             0,
         ];
         for bone in &model.bones {
-            let mut transform = bone_pose(bone, anim);
-            let mut parent = bone.parent.as_deref();
-            for _ in 0..model.bones.len() {
-                let Some(b) = parent.and_then(|n| model.bone(n)) else {
-                    break;
-                };
-                transform = bone_pose(b, anim) * transform;
-                parent = b.parent.as_deref();
-            }
+            let transform = if visible(&bone.name) {
+                root * bone_chain(model, bone, anim)
+            } else {
+                Mat4::ZERO
+            };
             self.transforms.push(BonePose {
-                transform: root * transform,
+                transform,
                 flags: pose_flags,
             });
         }
@@ -197,7 +277,7 @@ impl Models {
             .push((range, self.transforms.len() as u32, group));
         self.transforms.push(BonePose {
             transform: root,
-            flags: [FLAG_SKIN | flags | (u32::from(light) << 8), 0, 0, 0],
+            flags: [FLAG_SKIN | flags | (u32::from(light) << 8), 0, u32::MAX, 0],
         });
     }
     pub(super) fn anim_of<K>(e: &EntityRenderState<K>, kind: AnimKind, age: f32) -> Anim {
@@ -217,6 +297,24 @@ impl Models {
             * Mat4::from_rotation_y(PI - yaw.to_radians())
             * Mat4::from_scale(Vec3::splat(scale / 16.))
     }
+    // MobRenderer.preRenderTransform reflects the model along Z.
+    fn mob_root(e: &EntityRenderState<EntityAppearance>) -> Mat4 {
+        let p = e.position.as_vec3();
+        let yaw = e.body_yaw;
+        Mat4::from_translation(p)
+            * Mat4::from_rotation_y(-yaw.to_radians())
+            * Mat4::from_scale(Vec3::new(1., 1., -1.) / 15.99)
+            * Self::death_rotation(e)
+    }
+    /// MobRenderer.preRenderTransform; MobRendererSpider doubles the final angle.
+    pub(super) fn death_rotation(e: &EntityRenderState<EntityAppearance>) -> Mat4 {
+        let max = if matches!(e.kind, EntityAppearance::Spider) {
+            PI
+        } else {
+            PI * 0.5
+        };
+        Mat4::from_rotation_z((e.death_time * 0.08).sqrt().min(1.) * max)
+    }
     pub(super) fn hurt_overlay(hurt_ticks: u8) -> [u8; 4] {
         // RenderLiving: red at 0.4 alpha while hurtTime > 0.
         if hurt_ticks > 0 {
@@ -233,12 +331,37 @@ impl Models {
         kind: AnimKind,
         material: PoseMaterial,
     ) {
-        let p = e.position.as_vec3();
-        let root = Self::root(p, e.body_yaw, 1.);
-        let anim = Self::anim_of(e, kind, e.limb_swing);
+        let mut root = Self::mob_root(e);
+        if kind == AnimKind::Chicken {
+            // The client translates by 0.3 model pixels after scaling the model.
+            root *= Mat4::from_translation(Vec3::Y * 0.3);
+        }
+        let age = if kind == AnimKind::Skeleton {
+            e.age_ticks
+        } else {
+            e.limb_swing
+        };
+        let anim = Self::anim_of(e, kind, age);
         self.pose(ctx, name, root, Some(&anim), material);
-        if name == "sheep" {
-            self.pose(ctx, "sheep.wool", root, Some(&anim), material);
+    }
+    pub(super) fn sheep(
+        &mut self,
+        ctx: &crate::FrameCtx<'_>,
+        e: &EntityRenderState<EntityAppearance>,
+        material: PoseMaterial,
+        color: u8,
+        sheared: bool,
+    ) {
+        let root = Self::mob_root(e);
+        let anim = Self::anim_of(e, AnimKind::Generic, e.limb_swing);
+        self.pose(ctx, "sheep", root, Some(&anim), material);
+        let dyed = PoseMaterial {
+            tint: self.sheep_colors[usize::from(color & 15)],
+            ..material
+        };
+        self.pose(ctx, "sheep.undercoat", root, Some(&anim), dyed);
+        if !sheared {
+            self.pose(ctx, "sheep.wool", root, Some(&anim), dyed);
         }
     }
     pub(super) fn player(
@@ -251,7 +374,7 @@ impl Models {
         group: Group,
     ) {
         let anim = Anim {
-            head_yaw: (p.head_yaw - p.body_yaw).to_radians(),
+            head_yaw: (p.body_yaw - p.head_yaw).to_radians(),
             head_pitch: p.head_pitch.to_radians(),
             limb_swing: p.limb_swing,
             limb_amount: p.limb_swing_amount,
@@ -263,12 +386,36 @@ impl Models {
             },
         };
         let material = PoseMaterial {
+            tint: [255; 4],
             light,
             flags,
             overlay: Self::hurt_overlay(p.hurt_ticks),
             group,
         };
-        self.pose(ctx, "player", root, Some(&anim), material);
+        let skin = ctx.frame.effects.player_skin;
+        self.pose_masked(ctx, "player", root, Some(&anim), material, &|b| {
+            skin.bone_visible(b)
+        });
+        if skin.cape
+            && self.meshes.contains_key("player_cape")
+            && let Some(model) = ctx.assets.entity_geo.model("player.base.steve")
+            && let Some(bone) = model.bone("cape")
+        {
+            let sway = (f32::from(u8::from(p.sneaking)) * 15.0
+                + p.limb_swing_amount.clamp(0.0, 1.0) * (30.0 + 5.0 * p.limb_swing.sin())
+                + 5.0)
+                .to_radians();
+            let attachment = root
+                * bone_chain(model, bone, Some(&anim))
+                * Mat4::from_translation(Vec3::from(bone.pivot) + Vec3::Z * 2.0);
+            self.pose(
+                ctx,
+                "player_cape",
+                attachment * Mat4::from_rotation_x(-sway),
+                None,
+                material,
+            );
+        }
         for (slot, piece) in ["helmet", "chestplate", "leggings", "boots"]
             .into_iter()
             .enumerate()
@@ -282,6 +429,21 @@ impl Models {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spider_legs_fan_out_and_angle_down_at_rest() {
+        let anim = Anim {
+            kind: AnimKind::Spider,
+            ..Default::default()
+        };
+        let (front, _) = bone_angles("leg0", Vec3::ZERO, &anim);
+        let (mirror, _) = bone_angles("leg1", Vec3::ZERO, &anim);
+        let (rear, _) = bone_angles("leg6", Vec3::ZERO, &anim);
+        assert_eq!(front, Vec3::new(0., PI / 4., PI / 4.));
+        assert!((Mat4::from_rotation_z(front.z) * Vec3::NEG_X.extend(0.)).y < 0.);
+        assert_eq!(mirror, -front);
+        assert_eq!(rear, Vec3::new(0., -PI / 4., PI / 4.));
+    }
 
     #[test]
     fn biped_limbs_swing_in_opposition() {

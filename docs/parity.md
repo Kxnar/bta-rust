@@ -106,12 +106,77 @@ seed, camera pose and time with `bta-rust play --headless`. Both capture at
 ### Known gaps
 
 The generated Overworld shots (`day`, `autumn`, `rain`, `winter`, `outback`)
-score lowest. The base terrain matches (see `chunk-gen-real` above). Most of
-the remaining difference is decoration, which is placed differently in the two
-engines: Java decorates chunks in its live load order, while bta-rust populates
-the four corner owners of each chunk independently and in parallel. Rain
+score lowest. The base terrain matches (see `chunk-gen-real` above). Those
+captures predate shared chunk population in Rust. Current streamed Overworld
+chunks are decorated once their eight neighbors arrive. To compare the resulting
+block IDs and metadata, run `tools/parity/compare_loaded_worlds.py` with a built client. Rain
 curtains also start at a different UV phase. The winter shot is consistently
 darker in Rust (bias around -7 per channel).
+
+## World generation and gameplay checks
+
+The pinned 8.0.1 client generates wet sponge on submerged ground. A comparison
+across 49 regions found 38 wet sponge blocks in three regions, with every sponge
+coordinate matching Rust. The new-world spawn regression checks five Java seeds,
+including ground at (-7, 63, 125) for seed -3370000659557309914. The saved
+ground coordinate and the player's starting feet differ by one block vertically.
+
+World population now commits features across chunk borders. The streamed-region
+test records native arrivals, gives Java the same order, and compares every ID
+and metadata value in each interior column. With the lake and plant callback
+fixes, the 25 interior chunks around (42, 73, 769) matched a pinned Java run on
+that seed (81 arrivals, 4,915,200 bytes compared). A 49-world release-client
+run loaded 2,433 chunks and compared 457 interiors. All 48 non-swamp cases
+matched byte for byte. Two untouched Java runs at the swamp seed differed in
+592 block IDs. Giving only the swamp tree a controlled random seed in the
+comparison also matched the default swamp interior after checking its two
+remaining algae and water blocks. Four Extended cases matched all 52 interiors
+under the same controlled comparison. An unseeded random generator in Java's swamp tree can produce
+different placements even with the same world seed and load order.
+
+The standalone decoration fixture still differs on seed 12345, chunk
+(33, 38), at local block (11, 66, 0), where Rust produced grass and Java
+produced dirt. A separate client run around those coordinates loaded 49 chunks
+and matched Java across all nine interior chunks.
+
+The player bow and butterfly test checks all four cardinal directions. Footstep
+tests use distance traveled and test silent crouching. The sugarcane tests check
+both the supported lower segment and the item drops from the upper segments.
+BTA's default flat dropped item faces the camera and bobs. Enabling 3D Items
+makes it rotate, as do dropped block models.
+
+## Menus, settings and music
+
+Checked against the pinned 8.0.1 client JAR (sha256 `389f042b…`), decompiled with
+CFR: `ScreenPause`, `ScreenOptions`, `OptionsPages`, `OptionsPageDebug`,
+`ShortcutComponent`, `GameSettings`, `SoundEngine`, `MusicFrequency`,
+`SelectedSoundtrack`, `MusicCategoryManager`, `TooltipElement` and
+`ItemDragHandler`, plus `en_US` `options.lang`/`gui.lang`.
+
+| Area | Status |
+| --- | --- |
+| Pause screen | Saves world data and up to seven dirty chunks on open. Later screen ticks finish the chunk batches while the bottom-left “Saving...” label pulses. Button 10 opens `https://bugs.betterthanadventure.net/`. The invisible 8x8 button 9 at bottom right opens the Debug Menu. |
+| Debug Menu | Developer Mode, debug text, the frame-interval graph, chunk borders, collision boxes, advanced item info, available debug keybinds, Open Achievements, Force Ambient Music, and Enable Cheats work. The menu opens the native sound, texture, font and model tools, the pinned Seed Viewer, and the achievement screen. Some profiler, data-export and developer tools remain incomplete. |
+| Options sidebar | Pages drawn from `top`, centered when the list fits (`top + (bottom - top - 20n) / 2`). Hover color overrides selected. Idle color is `#7F7F7F`. Debug is listed only with Developer Mode on. |
+| Page topology | Categories are collapsible headers. Page-level `ShortcutComponent`s render as a 200x20 button centered in the full row (Audio "Reload Sound Engine"). |
+| Labels, defaults, ranges | Master Volume defaults to 1.0. Connected Glass defaults off. Render Distance is 2..32. FPS Limit is 0..300 in steps of 5 (below 15 is "Unlimited"). Autosave shows `n*5 seconds` or "Off". Cloud Height shows 50..200% ("Default" at 100). Render Scale has 7 steps. FOV ends show "Binoculars"/"Quake Pro"; Sensitivity ends show "\*yawn\*"/"PLAID". Controls keybinds use Java's categories. |
+| Music | Java scheduler. Countdown starts at `nextInt(f)`; after a track it is `nextInt(f) + f` for Frequency Continuous/Frequent/Default/Unusual/Rare (10/3000/6000/12000/24000). The countdown is frozen while paused and while music volume is 0. Title music only plays with "Play Music on Title Screen" (default off), and then immediately. Changing world stops the track. Soundtrack Mixed/Minecraft/BTA! is honored. Category: Nether, sky = Overworld, else Underground at or below the ocean Y, otherwise none. Mute on Lost Focus and Reload Sound Engine are wired. |
+| Container tooltips | `TooltipElement` text with default options: the name, then the `LCONTROL: Show more...` prompt, or the wrapped `<item key>.desc` while Ctrl is held (light gray `§8`, wraps after more than 16 characters). Result slots show Craft Stack/Once/All hints. All 767 creative stacks resolve a description. |
+| Drag | `ItemDragHandler` preview/commit (`drag_plan`, shared). |
+
+The Audio and Accessibility pages share the Subtitles switch. The six category
+volumes feed the live mixer. The background scheduler also checks the exact
+`ambient.cave` event used by Java. The base 8.0.1 assets define
+`ambient.cave.cave`, so that background lookup only succeeds with a pack that
+provides the requested event. The separate positional cave sampler plays the stock cave event when the local light, distance and cooldown tests pass.
+
+General supports Item Descriptions and Show Food Regen. Crafting hints follow
+Swap Crafting Buttons. The creative palette includes tagged filled buckets.
+The HUD editor moves 11 components, including the hotbar, health, chat, and
+subtitles. Native controller tests use a virtual SDL gamepad. Optional local cape
+art follows the Cape setting. The Discord Rich Presence switch defaults off.
+Arbitrary custom item data and specialized HUD and Debug tools still have
+coverage gaps beyond the stock catalog.
 
 ## Performance reference
 

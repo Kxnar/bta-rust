@@ -174,24 +174,25 @@ impl Entities {
         rider: Option<u64>,
         input: &InputFrame,
         velocity: DVec3,
-    ) -> Option<DVec3> {
+    ) -> Option<(DVec3, f32)> {
         let mut seat = None;
         for e in &mut self.extra {
             if !w.has_chunk(crate::sim::column(e.state.position)) {
                 continue;
             }
             let mounted = rider == Some(e.state.id);
+            let previous_yaw = e.state.yaw;
             match e.state.kind {
                 WorldEntityKind::Boat => e.boat(w, mounted.then_some(input)),
                 WorldEntityKind::Minecart => e.cart(w, mounted.then_some(velocity)),
                 _ => continue,
             }
             if mounted {
-                seat = Some(e.state.position);
+                seat = Some((e.state.position, e.state.yaw - previous_yaw));
             }
         }
         if let Some(e) = self.list.iter().find(|e| rider == Some(e.state.id)) {
-            seat = Some(e.state.position + DVec3::Y * 0.675);
+            seat = Some((e.state.position + DVec3::Y * 0.675, 0.0));
         }
         seat
     }

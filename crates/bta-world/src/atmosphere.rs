@@ -70,7 +70,7 @@ pub fn world_fog_color(kind: crate::WorldType, angle: f32, temperature: f32) -> 
     }
     if matches!(
         kind,
-        crate::WorldType::Flat | crate::WorldType::OverworldHell
+        crate::WorldType::Debug | crate::WorldType::Flat | crate::WorldType::OverworldHell
     ) {
         return [1.; 3];
     }
@@ -113,7 +113,7 @@ pub fn world_sunrise_color(kind: crate::WorldType, angle: f32) -> Option<[f32; 4
     if kind.is_nether()
         || matches!(
             kind,
-            crate::WorldType::OverworldHell | crate::WorldType::Flat
+            crate::WorldType::OverworldHell | crate::WorldType::Flat | crate::WorldType::Debug
         )
     {
         Some([0.; 4])

@@ -17,6 +17,7 @@ import net.minecraft.client.player.controller.PlayerControllerSP;
 import net.minecraft.client.render.OpenGLHelper;
 import net.minecraft.client.render.window.CursorShape;
 import net.minecraft.client.render.window.GameWindowGLFW;
+import net.minecraft.core.block.BlockLogicLeavesBase;
 import net.minecraft.core.player.Session;
 import net.minecraft.core.player.gamemode.Gamemodes;
 import net.minecraft.core.util.debug.Debug;
@@ -244,6 +245,8 @@ public final class BtaVisualOracle {
         GameSettings.RENDER_DISTANCE.set(manifest.render_distance);
         GameSettings.VIEW_BOBBING.set(false);
         GameSettings.AMBIENT_OCCLUSION.set(shot.smooth_lighting);
+        // Minecraft.run synchronizes this before rendering. The oracle drives render calls itself.
+        BlockLogicLeavesBase.enableTreeShadowing = GameSettings.TREE_SHADOWS.value;
         GameSettings.THIRD_PERSON_VIEW.set(0);
         GameSettings.IMMERSIVE_MODE.set(shot.hud ? 0 : 2);
         GameSettings.CHUNK_REBUILDS_PER_FRAME.set(GameSettings.CHUNK_REBUILDS_PER_FRAME.highest);
@@ -254,6 +257,11 @@ public final class BtaVisualOracle {
         if (shot.fov != null) {
             // WorldRenderer.getFOVModifier: fov = (int)(camera.getFov() * 100.0 + 30.0).
             float norm = Math.max(0.0f, Math.min(1.0f, (shot.fov - 30.0f) / 100.0f));
+            // A float such as 0.08 rounds down. Java then truncates 37.9999998
+            // to 37 degrees while the Rust camera renders the requested 38.
+            if ((int) (norm * 100.0 + 30.0) < shot.fov.intValue() && norm < 1.0f) {
+                norm = Math.nextUp(norm);
+            }
             GameSettings.FOV.set(norm);
         } else {
             // Exact BTA 8.0.1 default GameSettings.FOV (0.40140846f -> 70 degrees).

@@ -2,6 +2,76 @@
 
 use super::*;
 
+/// Statue shadows cover only the cube directly below the statue.
+pub(super) fn statue_shadows(
+    out: &mut Vec<OverlayVertex>,
+    ctx: &FrameCtx<'_>,
+    sample_light: &impl Fn(Vec3) -> u8,
+) {
+    let Some(world) = ctx.frame.world.source else {
+        return;
+    };
+    let frame = ctx.frame;
+    let sky_dark = frame
+        .effects
+        .sky_darkness
+        .unwrap_or_else(|| frame.world.season.sky_darkness(frame.world.partial_tick));
+    for te in &frame.effects.tile_entities {
+        if !matches!(te.kind, crate::TileEntityKind::Statue { .. }) {
+            continue;
+        }
+        let below = BlockPos {
+            y: te.pos.y - 1,
+            ..te.pos
+        };
+        let id = world.block(below);
+        if !world.blocks.is_collidable(id)
+            || !ctx
+                .assets
+                .registry
+                .blocks
+                .binary_search_by_key(&id, |b| b.id)
+                .ok()
+                .map_or_else(
+                    || world.blocks.is_opaque(id),
+                    |i| ctx.assets.registry.blocks[i].is_cube_shaped,
+                )
+        {
+            continue;
+        }
+        let base = Vec3::new(te.pos.x as f32, te.pos.y as f32, te.pos.z as f32);
+        let light = sample_light(base + 0.5);
+        let level = (light & 15).max((light >> 4).saturating_sub(sky_dark));
+        if level <= 3 {
+            continue;
+        }
+        let bounds = bta_world::physics::bounds_at(world, below, id, world.meta(below));
+        let w = (bounds.max_x - bounds.min_x) as f32;
+        let h = (bounds.max_y - bounds.min_y) as f32;
+        let d = (bounds.max_z - bounds.min_z) as f32;
+        // TileEntityRendererStatue uses size 0.5, opacity 2, and adds 0.4 - 1.39 to Y.
+        let origin = base + Vec3::Y * (h - 0.99);
+        push_quad(
+            out,
+            [
+                origin,
+                origin + Vec3::X * w,
+                origin + Vec3::new(w, 0., d),
+                origin + Vec3::Z * d,
+            ],
+            [[1., 1.], [1. - w, 1.], [1. - w, 1. - d], [1., 1. - d]],
+            [
+                255,
+                255,
+                255,
+                (127.5 * crate::sky::brightness_ramp(level)) as u8,
+            ],
+            misc::SHADOW,
+            flags::MISC | flags::FULLBRIGHT | flags::lit(255),
+        );
+    }
+}
+
 /// `EntityRenderer.renderShadow`: a `misc/shadow.png` blob on the ground below.
 pub(super) fn shadows(
     out: &mut Vec<OverlayVertex>,
@@ -12,13 +82,18 @@ pub(super) fn shadows(
     let Some(world) = frame.world.source else {
         return;
     };
+    use bta_world::entities::MobKind;
     let mut casters: Vec<(Vec3, f32)> = Vec::new();
     for e in &frame.world.entities {
         let r = match &e.kind {
             EntityAppearance::Dropped(_) => 0.15,
             EntityAppearance::Slime { size, .. } => 0.25 * f32::from(*size),
+            EntityAppearance::Passive(MobKind::Chicken) => 0.3,
+            EntityAppearance::Passive(MobKind::Pig | MobKind::Cow | MobKind::Sheep)
+            | EntityAppearance::Sheep { .. }
+            | EntityAppearance::Squid { .. } => 0.7,
             EntityAppearance::Spider => 1.,
-            EntityAppearance::Squid { .. } | EntityAppearance::Ghast { .. } => 0.,
+            EntityAppearance::Butterfly { .. } => 0.,
             EntityAppearance::Boat | EntityAppearance::Minecart => 0.5,
             EntityAppearance::Arrow { .. }
             | EntityAppearance::Painting { .. }
@@ -35,54 +110,76 @@ pub(super) fn shadows(
     }
     let eye = frame.camera.camera_pos.as_vec3();
     for (pos, radius) in casters {
-        // RenderManager skips shadows beyond 16 blocks of fancy graphics.
-        if pos.distance_squared(eye) > 32. * 32. {
+        let opacity = 1. - pos.distance_squared(eye) / 256.;
+        if opacity <= 0. {
             continue;
         }
-        let bx = pos.x.floor() as i32;
-        let bz = pos.z.floor() as i32;
-        let mut ground = None;
-        for dy in 0..3 {
-            let y = pos.y.floor() as i32 - dy;
-            let id = world.block(BlockPos {
-                x: bx,
-                y: y - 1,
-                z: bz,
-            });
-            if world.blocks.is_opaque(id) {
-                ground = Some(y);
-                break;
+        let sky_dark = frame
+            .effects
+            .sky_darkness
+            .unwrap_or_else(|| frame.world.season.sky_darkness(frame.world.partial_tick));
+        for x in (pos.x - radius).floor() as i32..=(pos.x + radius).floor() as i32 {
+            for z in (pos.z - radius).floor() as i32..=(pos.z + radius).floor() as i32 {
+                for y in (pos.y - radius).floor() as i32..=pos.y.floor() as i32 {
+                    let block = BlockPos { x, y: y - 1, z };
+                    let id = world.block(block);
+                    if !world.blocks.is_collidable(id)
+                        || !ctx
+                            .assets
+                            .registry
+                            .blocks
+                            .binary_search_by_key(&id, |b| b.id)
+                            .ok()
+                            .map(|i| &ctx.assets.registry.blocks[i])
+                            .map_or_else(
+                                || world.blocks.is_opaque(id),
+                                |props| props.is_cube_shaped,
+                            )
+                    {
+                        continue;
+                    }
+                    let light =
+                        sample_light(Vec3::new(x as f32 + 0.5, y as f32 + 0.5, z as f32 + 0.5));
+                    let level = (light & 15).max((light >> 4).saturating_sub(sky_dark));
+                    if level <= 3 {
+                        continue;
+                    }
+                    let alpha = ((opacity - (pos.y - y as f32 - 1.) / 2.)
+                        * 0.5
+                        * crate::sky::brightness_ramp(level))
+                    .clamp(0., 1.);
+                    let bounds = bta_world::physics::bounds_at(world, block, id, world.meta(block));
+                    let y = bounds.max_y as f32 + 1. / 64.;
+                    let x0 = (bounds.min_x as f32).max(pos.x - radius);
+                    let x1 = (bounds.max_x as f32).min(pos.x + radius);
+                    let z0 = (bounds.min_z as f32).max(pos.z - radius);
+                    let z1 = (bounds.max_z as f32).min(pos.z + radius);
+                    if x0 >= x1 || z0 >= z1 {
+                        continue;
+                    }
+                    let points = [
+                        Vec3::new(x0, y, z0),
+                        Vec3::new(x1, y, z0),
+                        Vec3::new(x1, y, z1),
+                        Vec3::new(x0, y, z1),
+                    ];
+                    let uv = points.map(|v| {
+                        [
+                            0.5 + (pos.x - v.x) / (2. * radius),
+                            0.5 + (pos.z - v.z) / (2. * radius),
+                        ]
+                    });
+                    push_quad(
+                        out,
+                        points,
+                        uv,
+                        [255, 255, 255, (255. * alpha) as u8],
+                        misc::SHADOW,
+                        flags::MISC | flags::FULLBRIGHT | flags::lit(255),
+                    );
+                }
             }
         }
-        let Some(gy) = ground else {
-            continue;
-        };
-        let height = pos.y - gy as f32;
-        let light = sample_light(Vec3::new(pos.x, gy as f32 + 0.5, pos.z));
-        let alpha = ((1. - height / 2.) * 0.5).clamp(0., 1.);
-        if alpha <= 0. {
-            continue;
-        }
-        let y = gy as f32 + 1. / 64.;
-        let (x0, x1, z0, z1) = (
-            pos.x - radius,
-            pos.x + radius,
-            pos.z - radius,
-            pos.z + radius,
-        );
-        push_quad(
-            out,
-            [
-                Vec3::new(x0, y, z0),
-                Vec3::new(x1, y, z0),
-                Vec3::new(x1, y, z1),
-                Vec3::new(x0, y, z1),
-            ],
-            [[0., 0.], [1., 0.], [1., 1.], [0., 1.]],
-            [255, 255, 255, (alpha * 255.) as u8],
-            misc::SHADOW,
-            flags::MISC | flags::lit(light),
-        );
     }
 }
 
@@ -247,6 +344,61 @@ pub(super) fn bobbers_and_cannonballs(
                 push_solid_box(out, p, Vec3::splat(0.18), col, sample_light(p));
             }
             _ => {}
+        }
+    }
+}
+
+/// Camera-facing, depth-tested nicknames (EntityRenderer.renderLivingLabel).
+pub(super) fn mob_labels(out: &mut Vec<OverlayVertex>, ctx: &FrameCtx<'_>) {
+    let camera = &ctx.frame.camera;
+    let forward = camera.forward.normalize_or_zero();
+    let up_axis = if forward.y.abs() > 0.999 {
+        Vec3::Z
+    } else {
+        Vec3::Y
+    };
+    let right = forward.cross(up_axis).normalize_or_zero();
+    let up = right.cross(forward);
+    let mut glyphs = Vec::new();
+    for &(name, color, feet, height) in &ctx.frame.world.mob_labels {
+        if camera.camera_pos.distance_squared(feet) > 64. * 64. {
+            continue;
+        }
+        let origin = feet.as_vec3() + Vec3::Y * height;
+        let rect = |x: f32, y: f32, w: f32, h: f32| {
+            let pt = |x: f32, y: f32| origin + (right * x - up * y) * (1.6 / 60.);
+            [pt(x, y + h), pt(x + w, y + h), pt(x + w, y), pt(x, y)]
+        };
+        let half = (crate::ui::measure_text(ctx.assets, ctx.font, name, 1.) / 2.).floor();
+        push_quad(
+            out,
+            rect(-half - 1., -1., 2. * half + 1., 9.),
+            [[0.; 2]; 4],
+            [0, 0, 0, 64],
+            u32::MAX,
+            0,
+        );
+        glyphs.clear();
+        crate::ui::text_run(
+            &mut glyphs,
+            (ctx.assets, ctx.font),
+            name,
+            [-half, 0.],
+            1.,
+            ctx.assets.chat_colors[usize::from(color)],
+            false,
+        );
+        for g in &glyphs {
+            let [x, y, w, h] = g.rect;
+            let [u, v, r, b] = g.uv;
+            push_quad(
+                out,
+                rect(x, y, w, h),
+                [[u, b], [r, b], [r, v], [u, v]],
+                g.color.to_le_bytes(),
+                g.layer,
+                flags::FONT | flags::FULLBRIGHT | flags::NO_FOG | flags::lit(255),
+            );
         }
     }
 }

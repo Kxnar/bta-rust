@@ -73,6 +73,20 @@ impl WorldType {
             Self::Debug => "minecraft:debug",
         }
     }
+    pub(crate) const fn shared_overworld_population(self) -> bool {
+        matches!(
+            self,
+            Self::OverworldDefault
+                | Self::OverworldExtended
+                | Self::OverworldWoods
+                | Self::OverworldWinter
+                | Self::OverworldParadise
+                | Self::OverworldIslands
+                | Self::OverworldFloating
+                | Self::OverworldAmplified
+                | Self::OverworldInland
+        )
+    }
     pub const fn height(self) -> usize {
         match self {
             Self::Flat => 32,
@@ -117,7 +131,7 @@ impl WorldType {
         match self {
             Self::Flat => 236.,
             Self::OverworldFloating => 32.,
-            Self::OverworldAmplified | Self::Empty => 108.,
+            Self::OverworldAmplified | Self::Empty | Self::Debug => 108.,
             _ => self.height() as f32 - 20.,
         }
     }

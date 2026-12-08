@@ -35,9 +35,20 @@ use std::{
 pub const TICKS_PER_SECOND: u32 = 20;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SimEvent {
-    BlockBroken { pos: BlockPos, id: u16 },
-    BlockPlaced { pos: BlockPos, id: u16 },
-    Footstep { pos: BlockPos, id: u16 },
+    BlockBroken {
+        pos: BlockPos,
+        id: u16,
+    },
+    BlockPlaced {
+        pos: BlockPos,
+        id: u16,
+    },
+    /// A step sound for block `id` at `pos`, heard from `at` (the feet).
+    Footstep {
+        pos: BlockPos,
+        id: u16,
+        at: DVec3,
+    },
     Pickup(ItemStack),
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -76,13 +87,15 @@ pub struct Sim {
     creative_attack_repeat: u8,
     pub item_clumping: bool,
     pub placement_mode: PlacementMode,
+    pub placement_rotation: Option<[f32; 2]>,
     pub easy_bridge: bool,
     feedback: Vec<String>,
     pub screen: Option<Screen>,
     pub ticks: u64,
     pending: BTreeSet<BlockPos>,
     fluid_ticks: std::collections::BTreeMap<(BlockPos, u16), u64>,
-    walked: f64,
+    /// `PlayerController.destroyDelay`: ticks before the next block can be mined.
+    destroy_delay: u8,
     clouds: atmosphere::Clouds,
     fog_brightness: atmosphere::FogBrightness,
     spawn_position: DVec3,
@@ -98,8 +111,12 @@ pub struct Sim {
     pub selected_painting_art: u8,
     painting_picker: bool,
     mounted: Option<u64>,
+    rider_yaw_delta: f32,
+    pub turn_with_vehicle: bool,
     spawn_rng: bta_core::rng::JavaRandom,
     random_lcg: i32,
+    cave_sound_counter: u16,
+    cave_sound: Option<(BlockPos, f32)>,
     particles: effects::ParticleQueue,
     game_rules: bta_core::nbt::Compound,
     circuit_ticks: std::collections::BTreeMap<(BlockPos, u16), u64>,
@@ -150,7 +167,14 @@ impl Sim {
         });
         let mut p = DVec3::new(x as f64 + 0.5, y as f64, z as f64 + 0.5);
         world.ensure_chunk(column(p))?;
-        if y <= 0 {
+        if world.storage.is_some()
+            && world
+                .blocks
+                .is_collidable(world.block(BlockPos { x, y, z }))
+        {
+            // Java saves the supporting block. Older native saves stored feet Y.
+            p.y += 1.;
+        } else if y <= 0 {
             p.y = world.height(x, z).unwrap_or(1) as f64;
         }
         let mut player = Player::new(p);
@@ -195,8 +219,13 @@ impl Sim {
             selected_painting_art: 0,
             painting_picker: false,
             mounted: None,
+            rider_yaw_delta: 0.0,
+            turn_with_vehicle: true,
             spawn_rng: bta_core::rng::JavaRandom::new(world.generator.seed),
             random_lcg: bta_core::rng::JavaRandom::new(world.generator.seed).next_int(),
+            cave_sound_counter: bta_core::rng::JavaRandom::new(world.generator.seed)
+                .next_int_bounded(12000) as u16,
+            cave_sound: None,
             particles: Default::default(),
             game_rules: Default::default(),
             circuit_ticks: Default::default(),
@@ -217,13 +246,14 @@ impl Sim {
             creative_attack_repeat: 0,
             item_clumping: true,
             placement_mode: PlacementMode::Default,
+            placement_rotation: None,
             easy_bridge: true,
             feedback: Vec::new(),
             screen: None,
             ticks: 0,
             pending: Default::default(),
             fluid_ticks: Default::default(),
-            walked: 0.,
+            destroy_delay: 0,
         };
         if sim.dimension == 1 {
             sim.award("enter_nether");
@@ -316,7 +346,6 @@ impl Sim {
                     self.death_processed = false;
                     self.screen = None;
                     self.mining = None;
-                    self.walked = 0.;
                 }
             }
             InputCommand::PickCreative(id) => {
@@ -373,7 +402,17 @@ impl Sim {
                 if self.player.held_object.is_some() {
                     self.drop_held_object();
                 } else if let Some(s) = self.inventory.take_one() {
-                    self.drop_stack(s, self.player.eye(), self.player.look() * 0.3);
+                    let angle = f64::from(self.drop_rng.next_float() * std::f32::consts::TAU);
+                    let spread = f64::from(self.drop_rng.next_float() * 0.02);
+                    let lift =
+                        f64::from((self.drop_rng.next_float() - self.drop_rng.next_float()) * 0.1);
+                    let velocity = self.player.look() * 0.3
+                        + DVec3::new(angle.cos() * spread, 0.1 + lift, angle.sin() * spread);
+                    self.entities.throw_player_item(
+                        s,
+                        self.player.eye() - DVec3::Y * 0.3,
+                        velocity,
+                    );
                 }
             }
             InputCommand::OpenInventory => {
@@ -444,6 +483,7 @@ impl Sim {
                 self.button_releases.remove(&p);
             }
             for q in std::iter::once(p).chain(Direction::ALL.map(|d| p.offset(d))) {
+                self.check_cane_support(q);
                 self.neighborhood_fluids(q);
                 if self.world.block(q) == FIRE {
                     self.circuit_ticks
@@ -606,6 +646,7 @@ impl Sim {
         }
     }
     pub fn step(&mut self, input: InputFrame) -> io::Result<Vec<SimEvent>> {
+        self.world.begin_population_tick();
         // Load all chunks needed by this input before mutating player or clock state.
         let mut dest = self.player.position;
         for cmd in &input.commands {
@@ -676,18 +717,32 @@ impl Sim {
         {
             if let Some((id, kind)) = actor {
                 self.mining = None;
+                self.destroy_delay = self.destroy_delay.saturating_sub(1);
                 self.attack_actor(id, kind);
             } else if self.player.held_object.is_none()
                 && let Some(hit) = hit
             {
-                if !self.player.creative || creative_click {
+                if self.player.creative {
+                    if creative_click {
+                        self.mine(hit, &mut events);
+                    }
+                } else if self.destroy_delay > 0 {
+                    self.destroy_delay -= 1;
+                } else {
                     self.mine(hit, &mut events);
                 }
             } else {
                 self.mining = None;
+                // Carrying something over a block skips `continueDestroyBlock`
+                // entirely; anything else is `stopDestroyBlock`.
+                if hit.is_none() {
+                    self.destroy_delay = self.destroy_delay.saturating_sub(1);
+                }
             }
         } else {
             self.mining = None;
+            // `stopDestroyBlock` also counts the delay down.
+            self.destroy_delay = self.destroy_delay.saturating_sub(1);
         }
         if !self.player.dead && !self.player.sleeping && self.screen.is_none() && input.use_pressed
         {
@@ -725,12 +780,19 @@ impl Sim {
                 "minecraft:travel_walk",
                 (d.x.hypot(d.z) * 100.).round() as i64,
             );
-            self.walked += d.x.hypot(d.z);
-            if self.walked >= 1. {
-                self.walked %= 1.;
-                let p = self.player.position - DVec3::Y * 0.01;
-                let p = BlockPos::from_coords(p.to_array());
-                if self.world.block(p) == 700
+        }
+        // `Entity.move` only counts walking (and steps) while not sneaking or riding.
+        let riding = self.mounted.is_some() || self.seated.is_some() || self.player.sleeping;
+        if !riding && !(input.sneak || self.player.crouched) {
+            let reg = self.registry.clone();
+            let overrides = |id| {
+                reg.block_props(id)
+                    .is_some_and(|b| b.tags.iter().any(|t| t == "OVERRIDE_STEPSOUND"))
+            };
+            let moved = self.player.position - old;
+            if let Some((p, id)) = self.player.advance_steps(&self.world, overrides, moved) {
+                // `onEntityWalking`: farmland may revert to dirt (or mud when wet).
+                if id == 700
                     && self.drop_rng.next_int_bounded(4) == 0
                     && !self.player.armor[3].is_some_and(|i| i.id == 16429)
                 {
@@ -746,13 +808,15 @@ impl Sim {
                 }
                 events.push(SimEvent::Footstep {
                     pos: p,
-                    id: self.world.block(p),
+                    id,
+                    at: self.player.position,
                 });
             }
         }
         self.ticks += 1;
         // Keep Debug exhibits stable while the player can still move and interact.
         if self.world.generator.world_type == WorldType::Debug {
+            self.mob_feedback(&mut events);
             self.update_camera_fog();
             return Ok(events);
         }
@@ -805,14 +869,23 @@ impl Sim {
         if input.sneak || self.player.dead {
             self.dismount();
         }
-        if let Some(seat) =
+        if let Some((seat, rotation)) =
             self.entities
                 .tick_vehicles(&self.world, self.mounted, &input, self.player.velocity)
         {
+            // Entity.rideTick accumulates turns across ticks and applies up to ten degrees.
+            self.rider_yaw_delta =
+                (self.rider_yaw_delta + rotation + 180.0).rem_euclid(360.0) - 180.0;
+            let turn = (self.rider_yaw_delta * 0.5).clamp(-10.0, 10.0);
+            self.rider_yaw_delta -= turn;
+            if self.turn_with_vehicle {
+                self.player.yaw += turn;
+            }
             self.player.position = seat;
             self.player.velocity = DVec3::ZERO;
             self.player.fall_distance = 0.;
         } else {
+            self.rider_yaw_delta = 0.0;
             self.mounted = None;
         }
         for (pos, power) in self
@@ -852,7 +925,17 @@ impl Sim {
             self.receive_item(stack, false);
             events.push(SimEvent::Pickup(stack));
         }
+        self.mob_feedback(&mut events);
         Ok(events)
+    }
+
+    fn mob_feedback(&mut self, events: &mut Vec<SimEvent>) {
+        for puff in self
+            .entities
+            .mob_feedback(&self.world, &self.registry, events)
+        {
+            self.particle(puff.kind, puff.position);
+        }
     }
 }
 

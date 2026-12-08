@@ -31,12 +31,16 @@ fn pose<K>(s: &EntityRenderState<K>, kind: WorldEntityKind) -> EntityRenderState
         kind,
         position: s.position,
         yaw: s.yaw,
+        age_ticks: s.age_ticks,
         limb_swing: s.limb_swing,
         limb_swing_amount: s.limb_swing_amount,
         body_yaw: s.body_yaw,
         head_yaw: s.head_yaw,
         head_pitch: s.head_pitch,
         hurt_ticks: s.hurt_ticks,
+        death_time: s.death_time,
+        render_radius: s.render_radius,
+        skin_variant: s.skin_variant,
     }
 }
 impl<K> Entity<K> {
@@ -68,6 +72,48 @@ impl<K> Entity<K> {
     }
 }
 impl Entities {
+    /// Saved name, chat color, feet and label anchor used by MobRenderer.
+    pub fn named_mobs(&self, partial: f32) -> impl Iterator<Item = (&str, u8, DVec3, f32)> + '_ {
+        fn label<K: Clone>(
+            e: &Entity<K>,
+            mob: MobSpecies,
+            height: f32,
+            t: f32,
+        ) -> Option<(&str, u8, DVec3, f32)> {
+            let Tag::String(name) = e.original.get("Nickname")? else {
+                return None;
+            };
+            if name.trim().is_empty() {
+                return None;
+            }
+            let color = match e.original.get("ChatColor") {
+                Some(Tag::Byte(c)) if (0..16).contains(c) => *c as u8,
+                _ => 0,
+            };
+            let head = height * if mob == MobSpecies::Wolf { 0.8 } else { 0.85 };
+            Some((name, color, e.interpolated(t).position, head + 0.8))
+        }
+        self.list
+            .iter()
+            .filter_map(move |e| {
+                let EntityKind::Passive(kind) = e.state.kind else {
+                    return None;
+                };
+                let mob = MobSpecies::from(kind);
+                label(e, mob, mob.properties().height, partial)
+            })
+            .chain(self.hostiles.iter().filter_map(move |e| {
+                let mob = MobSpecies::from(e.state.kind);
+                label(e, mob, mob.properties().height, partial)
+            }))
+            .chain(self.extra.iter().filter_map(move |e| {
+                let WorldEntityKind::Mob(mob) = e.state.kind else {
+                    return None;
+                };
+                let b = e.ext_bounds();
+                label(e, mob, (b.max_y - b.min_y) as f32, partial)
+            }))
+    }
     pub(crate) fn extended_entities(&self) -> impl Iterator<Item = WorldEntity> + '_ {
         self.list
             .iter()
@@ -87,7 +133,16 @@ impl Entities {
     pub fn interpolated_extras(&self, partial: f32) -> impl Iterator<Item = WorldEntity> + '_ {
         self.extra.iter().map(move |e| {
             let mut actor = e.inspect(e.state.kind);
-            actor.pose = e.interpolated(partial);
+            use WorldEntityKind::*;
+            let view_scale = match e.state.kind {
+                FishingBobber | Arrow | FlamingArrow | GoldenArrow | PurpleArrow | Snowball
+                | Egg | Pebble | Cannonball | Fireball => 4.,
+                _ => 1.,
+            };
+            actor.pose = e.sample_with_radius(partial, e.ext_bounds(), view_scale);
+            if e.state.kind == Painting {
+                actor.pose.render_radius = 16.;
+            }
             actor
         })
     }
@@ -112,23 +167,27 @@ impl Entities {
     ) -> Vec<(DVec3, f32, bool)> {
         let mut effects = TickEffects::default();
         let owner_uuid = local_owner(world);
-        let targets: Vec<_> = self
-            .list
-            .iter()
-            .filter_map(|e| match e.state.kind {
-                EntityKind::Passive(k) => Some((e.state.id, MobSpecies::from(k), e.bounds())),
-                _ => None,
-            })
-            .chain(
-                self.hostiles
-                    .iter()
-                    .map(|e| (e.state.id, MobSpecies::from(e.state.kind), e.bounds())),
-            )
-            .chain(self.extra.iter().filter_map(|e| match e.state.kind {
-                WorldEntityKind::Mob(k) => Some((e.state.id, k, e.ext_bounds())),
-                _ => None,
-            }))
-            .collect();
+        let targets: Vec<_> =
+            self.list
+                .iter()
+                .filter(|e| !e.dying())
+                .filter_map(|e| match e.state.kind {
+                    EntityKind::Passive(k) => Some((e.state.id, MobSpecies::from(k), e.bounds())),
+                    _ => None,
+                })
+                .chain(
+                    self.hostiles
+                        .iter()
+                        .filter(|e| !e.dying())
+                        .map(|e| (e.state.id, MobSpecies::from(e.state.kind), e.bounds())),
+                )
+                .chain(self.extra.iter().filter(|e| !e.dying()).filter_map(
+                    |e| match e.state.kind {
+                        WorldEntityKind::Mob(k) => Some((e.state.id, k, e.ext_bounds())),
+                        _ => None,
+                    },
+                ))
+                .collect();
         self.extra.retain_mut(|e| {
             use WorldEntityKind::*;
             let p = e.state.position;
@@ -137,6 +196,7 @@ impl Entities {
             }
             let kind = e.state.kind;
             match kind {
+                Mob(_) if e.dying() || e.no_ai() => return true,
                 PrimedTnt => {
                     e.velocity.y -= 0.04;
                     let m = move_body(world, e.ext_bounds(), e.velocity, e.grounded, 0.);
@@ -262,7 +322,7 @@ impl Entities {
                         || player.creative
                         || player.dead
                     {
-                        e.wander_step();
+                        e.wander_step(world);
                     }
                     let bounds = e.ext_bounds();
                     e.advance(world, player.position, bounds, true);

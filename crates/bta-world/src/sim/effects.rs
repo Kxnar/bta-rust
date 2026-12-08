@@ -8,6 +8,7 @@ pub enum ParticleKind {
     Flame,
     Smoke,
     Explosion,
+    DeathPuff { velocity: DVec3 },
     Splash,
     Portal,
     Heart,

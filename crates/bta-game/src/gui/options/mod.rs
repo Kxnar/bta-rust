@@ -7,19 +7,30 @@
 //! while dragged and commit one `ConfigChanged` when the drag is released.
 
 mod catalog;
+mod hud_editor;
 mod layout;
+mod packs;
 
-pub(crate) use catalog::Page;
+pub(super) use hud_editor::{HudEditor, subtitle_bounds};
+
+pub(crate) use catalog::{
+    Page, TooltipSettings, autosave_seconds, developer_mode, music_settings, music_toasts_enabled,
+    mute_on_lost_focus, particle_settings, player_hurt_sounds, player_skin, subtitle_alignment,
+    subtitles_enabled, tooltip_settings,
+};
 
 use super::{Action, BUTTON_HOVER, GuiContext, GuiState, Ui, WHITE, draw_item_icon, sheets};
-use crate::config::{KEYBINDS, key_display};
+use crate::config::{DEBUG_CHORDS, KEYBINDS, key_display};
 use bta_world::ItemStack;
 use catalog::{Opt, Widget, page_sections};
 use layout::{
     CONTROL_W, DIM, HAIRLINE, HEADER, KEY_CLEAR_W, KEY_W, OptionsLayout, PAD, PAGE_H, ROW,
-    SCROLLBAR_W, SEPARATOR, SPACING, TOP,
+    SCROLLBAR_W, SEPARATOR, TOP,
 };
 use std::collections::BTreeSet;
+
+/// Idle sidebar page label (`-8421505` = `#7F7F7F`).
+const PAGE_IDLE: super::Rgba = [0x7F, 0x7F, 0x7F, 255];
 
 /// Persistent Options screen state.
 #[derive(Clone, Debug, Default)]
@@ -36,6 +47,8 @@ pub(crate) struct OptionsState {
     pub(crate) rebinding: Option<&'static str>,
     /// Slider edits waiting for the drag to end; `true` when one needs a rebuild.
     dirty: Option<bool>,
+    /// Asset/language pack lists of the pack pages.
+    packs: packs::PacksState,
 }
 
 /// What a click in the pane asks for besides config edits.
@@ -44,12 +57,30 @@ enum Request {
     OpenWorlds,
     OpenScreenshots,
     Prepare,
+    ReloadSound,
+    OpenAchievements,
+    OpenSoundTest,
+    OpenTextureViewer,
+    OpenFontViewer,
+    OpenModelViewer,
+    OpenSeedViewer,
+    ForceAmbientMusic,
+    EnableCheats,
+    WipeStats,
+    UnlockStats,
+    EditHud,
+    ControllerSetup,
 }
 
 /// One laid-out pane row.
 enum Row {
     Header(String, String),
     Opt(Opt),
+    /// A page-level `ShortcutComponent` outside any category: a `200x20` button
+    /// centred in the full content row.
+    Shortcut(Opt),
+    /// An asset/language pack component with its height (see [`packs`]).
+    Pack(packs::PackRow, f32),
     Note(String),
 }
 
@@ -64,6 +95,12 @@ fn rows(st: &OptionsState) -> Vec<Row> {
     let q = st.search.trim().to_lowercase();
     for page in pages {
         for (section, opts) in page_sections(page) {
+            if section.is_empty() {
+                if st.page != Page::Search {
+                    out.extend(opts.into_iter().map(Row::Shortcut));
+                }
+                continue;
+            }
             let opts: Vec<Opt> = if st.page == Page::Search {
                 if q.is_empty() {
                     continue;
@@ -86,7 +123,21 @@ fn rows(st: &OptionsState) -> Vec<Row> {
             let collapsed = st.collapsed.contains(&key);
             out.push(Row::Header(title, key));
             if !collapsed {
-                out.extend(opts.into_iter().map(Row::Opt));
+                out.extend(opts.into_iter().map(|opt| match opt {
+                    Opt::EditHud
+                    | Opt::ControllerSetup
+                    | Opt::OpenAchievements
+                    | Opt::OpenTextureViewer
+                    | Opt::OpenFontViewer
+                    | Opt::OpenModelViewer
+                    | Opt::OpenSoundTest
+                    | Opt::OpenSeedViewer
+                    | Opt::ForceAmbientMusic
+                    | Opt::WipeStats
+                    | Opt::UnlockStats
+                    | Opt::EnableCheats => Row::Shortcut(opt),
+                    _ => Row::Opt(opt),
+                }));
             }
         }
     }
@@ -103,7 +154,8 @@ fn rows(st: &OptionsState) -> Vec<Row> {
 fn row_height(r: &Row) -> f32 {
     match r {
         Row::Header(..) => HEADER,
-        Row::Opt(_) | Row::Note(_) => ROW,
+        Row::Opt(_) | Row::Shortcut(_) | Row::Note(_) => ROW,
+        Row::Pack(_, h) => *h,
     }
 }
 
@@ -138,6 +190,7 @@ impl GuiState {
         ctx: &mut GuiContext<'_>,
         out: &mut Vec<Action>,
     ) {
+        let holiday_textures = ctx.config.option_switch("holiday_textures", true);
         let (lw, lh) = (ui.lw, ui.lh);
         let in_world = ctx.sim.is_some();
         let geo = OptionsLayout::new(lw);
@@ -162,8 +215,21 @@ impl GuiState {
 
         // Page list.
         let page_area = [0.0, TOP, geo.sidebar, bottom - TOP];
-        let pages_h = Page::ALL.len() as f32 * PAGE_H + SPACING * 2.0;
+        // `OptionsPage.isVisible`: Debug only with Developer Mode.
+        let dev = developer_mode(ctx.config);
+        let pages: Vec<Page> = Page::ALL
+            .into_iter()
+            .filter(|p| *p != Page::Debug || dev)
+            .collect();
+        // `getTotalPagesListHeight` (20 per page); a list that fits is centred
+        // (`top + (bottom - top - h) / 2`), otherwise it scrolls from `top`.
+        let pages_h = pages.len() as f32 * PAGE_H;
         let page_max = (pages_h - (bottom - TOP)).max(0.0);
+        let list_y = if page_max > 0.0 {
+            TOP - self.options.page_scroll
+        } else {
+            TOP + ((bottom - TOP - pages_h) / 2.0).floor()
+        };
         if ui.hovered(page_area) && ui.input.scroll != 0.0 {
             self.options.page_scroll =
                 (self.options.page_scroll - ui.input.scroll * 10.0).clamp(0.0, page_max);
@@ -179,8 +245,8 @@ impl GuiState {
                 [192, 192, 192, 255],
             );
         }
-        for (i, page) in Page::ALL.iter().enumerate() {
-            let y = TOP + SPACING + PAGE_H * i as f32 - self.options.page_scroll;
+        for (i, page) in pages.iter().enumerate() {
+            let y = list_y + PAGE_H * i as f32;
             if y + PAGE_H <= TOP || y >= bottom {
                 continue;
             }
@@ -190,12 +256,14 @@ impl GuiState {
             if let Some(id) = icon_item(ctx, page.icon()) {
                 draw_item_icon(ui, ctx, ItemStack::new(id, 1), r[0], y + 1.0, 16.0);
             }
-            let c = if selected {
-                WHITE
-            } else if hover {
+            // `drawPagesListItems`: hover (-96) overrides selected (-1) and the
+            // idle -8421505.
+            let c = if hover {
                 BUTTON_HOVER
+            } else if selected {
+                WHITE
             } else {
-                DIM
+                PAGE_IDLE
             };
             ui.text(r[0] + 19.0, y + 6.0, page.title(), c);
             if hover && ui.input.pressed && !ui.consumed {
@@ -236,7 +304,17 @@ impl GuiState {
             }
             y0 += 28.0;
         }
-        let rows = rows(&self.options);
+        self.options.packs.refresh(self.options.page);
+        let rows: Vec<Row> = rows(&self.options)
+            .into_iter()
+            .map(|r| match r {
+                Row::Opt(Opt::Pack(p)) | Row::Shortcut(Opt::Pack(p)) => {
+                    Row::Pack(p, self.options.packs.height(p, ctx.config))
+                }
+                r => r,
+            })
+            .collect();
+        let mut pack_event = None;
         let content: f32 = rows.iter().map(row_height).sum::<f32>() + PAD;
         let view = bottom - y0;
         let max_scroll = (content - view).max(0.0);
@@ -275,6 +353,52 @@ impl GuiState {
                     }
                 }
                 Row::Note(t) if visible => ui.text(label_x, y + 6.0, t, DIM),
+                Row::Pack(p, _) if visible => {
+                    let (x, w) = if p.is_shortcut() {
+                        (geo.row_x, geo.row_w)
+                    } else {
+                        (label_x, wx + ww - label_x)
+                    };
+                    if let Some(e) = self.options.packs.draw(ui, ctx, *p, x, y, w, clip) {
+                        pack_event = Some(e);
+                    }
+                }
+                Row::Shortcut(opt) if visible => {
+                    let (x, w) = if matches!(opt, Opt::EditHud | Opt::ControllerSetup) {
+                        (geo.child_x, geo.child_w)
+                    } else {
+                        (geo.row_x, geo.row_w)
+                    };
+                    let r = [(x + w / 2.0).floor() - 100.0, y + 2.0, 200.0, 20.0];
+                    let enabled = !matches!(opt, Opt::EnableCheats | Opt::UnlockStats) || in_world;
+                    let label = opt.label();
+                    let label = if *opt == Opt::EditHud {
+                        ctx.assets
+                            .lang
+                            .get("gui.options.page.general.button.edit_hud")
+                            .unwrap_or(&label)
+                    } else {
+                        &label
+                    };
+                    if r[1] >= clip[0] && r[1] + 20.0 <= clip[1] && ui.button(r, label, enabled) {
+                        request = match opt {
+                            Opt::ReloadSound => Some(Request::ReloadSound),
+                            Opt::EditHud => Some(Request::EditHud),
+                            Opt::ControllerSetup => Some(Request::ControllerSetup),
+                            Opt::OpenAchievements => Some(Request::OpenAchievements),
+                            Opt::OpenTextureViewer => Some(Request::OpenTextureViewer),
+                            Opt::OpenFontViewer => Some(Request::OpenFontViewer),
+                            Opt::OpenModelViewer => Some(Request::OpenModelViewer),
+                            Opt::OpenSoundTest => Some(Request::OpenSoundTest),
+                            Opt::OpenSeedViewer => Some(Request::OpenSeedViewer),
+                            Opt::ForceAmbientMusic => Some(Request::ForceAmbientMusic),
+                            Opt::EnableCheats => Some(Request::EnableCheats),
+                            Opt::WipeStats => Some(Request::WipeStats),
+                            Opt::UnlockStats => Some(Request::UnlockStats),
+                            _ => None,
+                        };
+                    }
+                }
                 Row::Opt(opt) if visible => {
                     let wy = y;
                     let label = opt.label();
@@ -329,7 +453,41 @@ impl GuiState {
                             ui.pixel_sprite(&s, lock[0], lock[1], 1.0);
                         }
                     }
+                    if ui.hovered(wr) && ui.mouse[1] >= clip[0] && ui.mouse[1] < clip[1] {
+                        ui.cursor_icon = winit::window::CursorIcon::Pointer;
+                    }
                     match opt.widget(ctx.config, gui_max) {
+                        Widget::TooltipStyle => {
+                            let styles = ui.tooltip_styles;
+                            let last = styles.len().saturating_sub(1);
+                            let mut index = if ctx.config.tooltip_style == "default" {
+                                styles.iter().position(|s| s.id == "default").unwrap_or(0)
+                            } else {
+                                ui.tooltip_style
+                            };
+                            let v = index as f32 / last.max(1) as f32;
+                            if let Some(nv) = ui.bta_slider(wr, "", v, clip) {
+                                index = (nv * last as f32).round() as usize;
+                                if let Some(style) = styles.get(index)
+                                    && ctx.config.tooltip_style != style.id
+                                {
+                                    ctx.config.tooltip_style.clone_from(&style.id);
+                                    self.options.dirty.get_or_insert(false);
+                                }
+                            }
+                            if let Some(style) = styles.get(index)
+                                && wy >= clip[0]
+                                && wy + 20. <= clip[1]
+                            {
+                                ui.tooltip_style = index;
+                                let label = ctx.assets.lang.translate(&style.translation_key);
+                                let w = ui.width(label);
+                                let x = wr[0] + (wr[2] / 2.).floor() - (w / 2.).floor();
+                                let y = wy + 6.;
+                                ui.tooltip_background([x - 2., y - 2., w + 3., 12.]);
+                                ui.text(x, y, label, WHITE);
+                            }
+                        }
                         Widget::Switch(on) => {
                             if ui.switch(wr, on, clip) {
                                 opt.toggle(ctx.config);
@@ -352,23 +510,21 @@ impl GuiState {
                                 request = Some(match opt {
                                     Opt::OpenWorlds => Request::OpenWorlds,
                                     Opt::OpenScreenshots => Request::OpenScreenshots,
+                                    Opt::ReloadSound => Request::ReloadSound,
+                                    Opt::OpenAchievements => Request::OpenAchievements,
                                     _ => Request::Prepare,
                                 });
                             }
                         }
-                        Widget::Info(t) => {
-                            if wy + 14.0 <= clip[1] {
-                                let t = ui.ellipsize(&t, ww);
-                                let tw = ui.width(&t);
-                                ui.text(wx + ww - tw, wy + 6.0, &t, DIM);
-                            }
-                        }
                         Widget::Key(action) => {
                             let key = ctx.config.key_for(action).to_string();
+                            let chord = DEBUG_CHORDS.contains(&action);
                             let clash = !key.is_empty()
-                                && KEYBINDS
-                                    .iter()
-                                    .any(|(a, _, _)| *a != action && ctx.config.key_for(a) == key);
+                                && KEYBINDS.iter().any(|(a, _, _)| {
+                                    *a != action
+                                        && DEBUG_CHORDS.contains(a) == chord
+                                        && ctx.config.key_for(a) == key
+                                });
                             let shown = if self.options.rebinding == Some(action) {
                                 "> ??? <".to_string()
                             } else if clash {
@@ -435,9 +591,24 @@ impl GuiState {
         {
             committed = Some(committed.unwrap_or(false) | rebuild);
         }
+        let mut pack_action = None;
+        match pack_event {
+            Some(packs::PackEvent::Selection) => committed = Some(committed.unwrap_or(false)),
+            Some(packs::PackEvent::Language) => {
+                committed = Some(committed.unwrap_or(false));
+                pack_action = Some(Action::ReloadLanguage);
+            }
+            Some(packs::PackEvent::Apply) => pack_action = Some(Action::ApplyAssetPacks),
+            Some(packs::PackEvent::OpenFolder(dir)) => pack_action = Some(Action::OpenFolder(dir)),
+            None => {}
+        }
         if let Some(rebuild) = committed {
             out.push(Action::ConfigChanged { rebuild });
         }
+        if holiday_textures != ctx.config.option_switch("holiday_textures", true) {
+            out.push(Action::RefreshPackTextures);
+        }
+        out.extend(pack_action);
         match request {
             Some(Request::OpenWorlds) => out.push(Action::OpenFolder(
                 crate::config::WorldManager::default_root(),
@@ -446,6 +617,19 @@ impl GuiState {
                 out.push(Action::OpenFolder(crate::live::screenshot_dir()))
             }
             Some(Request::Prepare) => out.push(Action::Prepare),
+            Some(Request::ReloadSound) => out.push(Action::ReloadSound),
+            Some(Request::OpenAchievements) => self.push(super::Screen::Achievements),
+            Some(Request::OpenTextureViewer) => self.push(super::Screen::TextureViewer),
+            Some(Request::OpenFontViewer) => self.push(super::Screen::FontViewer),
+            Some(Request::OpenModelViewer) => self.push(super::Screen::ModelViewer),
+            Some(Request::OpenSoundTest) => self.push(super::Screen::SoundTest),
+            Some(Request::OpenSeedViewer) => out.push(Action::OpenSeedViewer),
+            Some(Request::ForceAmbientMusic) => out.push(Action::ForceAmbientMusic),
+            Some(Request::EnableCheats) => out.push(Action::EnableCheats),
+            Some(Request::WipeStats) => out.push(Action::WipeStats),
+            Some(Request::UnlockStats) => out.push(Action::UnlockStats),
+            Some(Request::EditHud) => self.push(super::Screen::HudEditor),
+            Some(Request::ControllerSetup) => self.push(super::Screen::ControllerSetup),
             None => {}
         }
         if ui.button([cx - 100.0, lh - 24.0, 200.0, 20.0], "Done", true) {
@@ -459,6 +643,78 @@ impl GuiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn general_user_interface_opens_with_hud_editor_shortcut() {
+        let rows = rows(&OptionsState::default());
+        let ui = rows
+            .iter()
+            .position(|row| matches!(row, Row::Header(title, _) if title == "User Interface"))
+            .unwrap();
+        assert!(matches!(rows[ui + 1], Row::Shortcut(Opt::EditHud)));
+        assert!(matches!(rows[ui + 2], Row::Opt(Opt::GuiScale)));
+    }
+
+    #[test]
+    fn tooltip_style_picker_updates_and_resets_the_saved_style() {
+        use crate::gui::{SystemInfo, UiInput};
+        let Some(assets) =
+            crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root()).unwrap()
+        else {
+            return;
+        };
+        let mut state = GuiState::default();
+        state.open_options(Page::General);
+        let rows = rows(&state.options);
+        let row = rows
+            .iter()
+            .position(|row| matches!(row, Row::Opt(Opt::TooltipStyle)))
+            .unwrap();
+        let y = TOP + PAD + rows[..row].iter().map(row_height).sum::<f32>() + 10.;
+        let geometry = OptionsLayout::new(800.);
+        let mut config = crate::config::GameConfig {
+            gui_scale: 1,
+            ..Default::default()
+        };
+        let mut ctx = GuiContext {
+            config: &mut config,
+            sim: None,
+            assets: &assets,
+            subtitles: &[],
+            controllers: &[],
+            icon: &|_, _| 0,
+            measure: &|s| s.len() as f32 * 6.,
+            info: &SystemInfo::default(),
+            debug: None,
+            preparing: false,
+        };
+        let mut list = bta_render::UiDrawList::new();
+        let mut input = UiInput {
+            mouse: [geometry.control_x + CONTROL_W - 1., y],
+            pressed: true,
+            down: true,
+            ..Default::default()
+        };
+        state.draw(&mut list, 800., 720., &input, &mut ctx);
+        assert_eq!(ctx.config.tooltip_style, "stone");
+        input.pressed = false;
+        input.down = false;
+        input.released = true;
+        assert!(
+            state
+                .draw(&mut list, 800., 720., &input, &mut ctx)
+                .iter()
+                .any(|a| matches!(a, Action::ConfigChanged { rebuild: false }))
+        );
+        input = UiInput {
+            mouse: [geometry.reset_x + 10., y],
+            pressed: true,
+            down: true,
+            ..Default::default()
+        };
+        state.draw(&mut list, 800., 720., &input, &mut ctx);
+        assert_eq!(ctx.config.tooltip_style, "default");
+    }
 
     #[test]
     fn search_filters_across_pages() {

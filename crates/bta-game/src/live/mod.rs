@@ -11,8 +11,11 @@
 //! * [`frame`]: per-frame simulation stepping, rendering, music and screenshots.
 
 mod actions;
+mod controllers;
 mod frame;
 mod input;
+mod packs;
+mod presence;
 mod session;
 
 pub(crate) use input::hotbar_digit;
@@ -28,14 +31,14 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use bta_assets::PreparedAssets;
-use bta_audio::{AudioEngine, Category, MusicDirector};
+use bta_audio::{AudioEngine, MusicDirector};
 use bta_render::{BtaRenderer, FrameStats, RendererConfig, UiDrawList};
 use session::{OpenRequest, Session};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
     sync::Arc,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use winit::{
     application::ApplicationHandler,
@@ -43,7 +46,7 @@ use winit::{
     event::{DeviceEvent, DeviceId, ElementState, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{KeyCode, PhysicalKey},
-    window::{Window, WindowId},
+    window::{Fullscreen, Window, WindowId},
 };
 
 /// Seconds per simulation tick (20 Hz).
@@ -83,14 +86,17 @@ struct LiveApp {
     render_distance: u32,
     window: Option<Arc<Window>>,
     renderer: Option<BtaRenderer>,
+    active_asset_packs: Vec<String>,
+    presence: presence::Presence,
     /// Title backdrop currently uploaded to the renderer.
     backdrop: Option<usize>,
     info: SystemInfo,
     audio: AudioEngine,
-    /// `block_properties[id].step_sound` (`step.stone`...).
-    step_sounds: HashMap<u16, String>,
+    /// Each block's `BlockSound` (step/break names, volume, pitch).
+    step_sounds: HashMap<u16, bta_audio::BlockSound>,
     music: MusicDirector,
     music_acc: f64,
+    pause_save: Option<(Instant, u32)>,
     /// Cheats flag chosen on Create World, applied to the next session.
     pending_cheats: Option<bool>,
     last_extra: Option<app::SampledEffects>,
@@ -99,17 +105,18 @@ struct LiveApp {
     pending_open: Option<(OpenRequest, bool)>,
     gui: GuiState,
     input: UiInput,
+    controllers: controllers::Controllers,
     ui: UiDrawList,
     keys: HashSet<KeyCode>,
-    lmb: bool,
-    rmb: bool,
+    mouse_keys: [bool; 5],
+    debug_pressed: bool,
     grabbed: bool,
     /// `KEY_ZOOM` state (hold C).
     zoom: Zoom,
     focused: bool,
-    fullscreen: bool,
     screenshot: bool,
     frames: FrameWindow,
+    frame_times: crate::present::debug::FrameTimes,
     last_stats: Option<FrameStats>,
     last_frame: Instant,
     frame_errors: u32,
@@ -119,7 +126,10 @@ struct LiveApp {
 
 impl LiveApp {
     fn new(start: StartMode, assets: Arc<PreparedAssets>) -> Result<Self> {
-        let launcher = Launcher::open_default()?;
+        let mut launcher = Launcher::open_default()?;
+        if !launcher.config.option_switch("start_in_fullscreen", true) {
+            launcher.config.extra.insert("fullscreen".into(), 0.);
+        }
         let cli = match &start {
             StartMode::World(o, _) => Some((**o).clone()),
             StartMode::Title => None,
@@ -128,13 +138,22 @@ impl LiveApp {
             .as_ref()
             .map_or(launcher.config.render_distance, |o| o.render_distance);
         let audio = app::audio_engine(&assets, false, launcher.config.master_volume);
-        audio.set_category_volume(Category::Music, launcher.config.music_volume);
-        audio.set_category_volume(Category::Sound, launcher.config.sfx_volume);
+        app::apply_sound_volumes(&audio, &launcher.config);
         let step_sounds = assets
             .registry
             .block_properties
             .iter()
-            .filter_map(|(&id, p)| Some((id, p.step_sound.clone().filter(|s| !s.is_empty())?)))
+            .filter(|(_, p)| p.step_sound.is_some() || p.break_sound.is_some())
+            .map(|(&id, p)| {
+                let step = p.step_sound.clone().unwrap_or_default();
+                let sound = bta_audio::BlockSound {
+                    broken: p.break_sound.clone().unwrap_or_else(|| step.clone()),
+                    step,
+                    volume: p.sound_volume,
+                    pitch: p.sound_pitch,
+                };
+                (id, sound)
+            })
             .collect();
         let mut gui = GuiState::default();
         gui.achievements = Achievements::load(achievements::default_path());
@@ -144,8 +163,12 @@ impl LiveApp {
         if matches!(start, StartMode::Title) {
             gui.push(Screen::Title);
         }
+        let mut music = MusicDirector::new(seed);
+        music.sync_sounds(&assets.sounds);
         Ok(Self {
             assets,
+            active_asset_packs: launcher.config.asset_packs.clone(),
+            presence: Default::default(),
             launcher,
             cli,
             render_distance,
@@ -155,8 +178,9 @@ impl LiveApp {
             info: SystemInfo::default(),
             audio,
             step_sounds,
-            music: MusicDirector::new(seed),
+            music,
             music_acc: 0.0,
+            pause_save: None,
             pending_cheats: None,
             last_extra: None,
             start: Some(start),
@@ -164,16 +188,17 @@ impl LiveApp {
             pending_open: None,
             gui,
             input: UiInput::default(),
+            controllers: controllers::Controllers::new(),
             ui: UiDrawList::new(),
             keys: HashSet::new(),
-            lmb: false,
-            rmb: false,
+            mouse_keys: [false; 5],
+            debug_pressed: false,
             grabbed: false,
             zoom: Default::default(),
             focused: true,
-            fullscreen: false,
             screenshot: false,
             frames: FrameWindow::new(240),
+            frame_times: Default::default(),
             last_stats: None,
             last_frame: Instant::now(),
             frame_errors: 0,
@@ -196,12 +221,65 @@ impl LiveApp {
             view_distance: self.render_distance as f32 * 16.0,
             mesh_options: bta_render::MeshOptions {
                 greedy_meshing: c.greedy_meshing,
+                connected_glass: c.option_switch("connected_glass", false),
+                biome_water: c.option_switch("biome_water", true),
+                leaf_shadow: c.option_switch("leaf_shadow", true),
+                leaves_quality: c.leaves_quality(),
             },
             gpu_culling: c.gpu_culling,
+            frustum_culling: c.option_switch("frustum_culling", true),
+            transparency_depth_check: c.option_switch("transparency_depth_check", true),
+            aurora: c.option_switch("aurora", true),
+            chunk_rebuilds_per_frame: 2
+                + (10. * c.option_value("chunk_rebuilds", 0.4)).round() as usize,
             smooth_lighting: c.smooth_lighting,
             colorized_lightmap: c.colorized_lightmap,
+            custom_lightmap: c.option_switch("custom_lightmap", true),
+            fog: c.option_switch("fog", true),
+            clouds: c.option_switch("clouds", true),
+            cloud_distance_scale: 0.25
+                + c.option_value("cloud_render_distance", 1.75 / 2.75) * 2.75,
+            fancy_clouds: c.option_switch("cloud_quality", true),
+            animate_textures: (2. * c.option_value("texture_animations", 1.)).round() > 0.,
+            use_custom_animations: (2. * c.option_value("texture_animations", 1.)).round() == 2.
+                && c.option_switch("custom_animations", true),
+            cloud_height_offset: 128. * (c.option_value("cloud_height", 1. / 3.) * 1.5 - 0.5),
+            render_scale: c.render_scale(),
             vsync: c.vsync || self.cli.as_ref().is_some_and(|o| o.vsync),
+            font: c.font_choice(),
             ..Default::default()
+        }
+    }
+
+    fn apply_fullscreen(&self) {
+        use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
+        let Some(window) = &self.window else { return };
+        let c = &self.launcher.config;
+        let target = if !c.option_switch("fullscreen", false) {
+            None
+        } else {
+            let wayland = window
+                .window_handle()
+                .is_ok_and(|h| matches!(h.as_raw(), RawWindowHandle::Wayland(_)));
+            let monitor = window
+                .current_monitor()
+                .or_else(|| window.primary_monitor());
+            let mode = if c.option_switch("borderless", true) || wayland {
+                None
+            } else {
+                monitor.as_ref().and_then(|m| {
+                    m.video_modes()
+                        .filter(|v| v.size() == m.size())
+                        .min_by_key(|v| {
+                            v.refresh_rate_millihertz()
+                                .abs_diff(m.refresh_rate_millihertz().unwrap_or(60_000))
+                        })
+                })
+            };
+            Some(mode.map_or(Fullscreen::Borderless(monitor), Fullscreen::Exclusive))
+        };
+        if window.fullscreen() != target {
+            window.set_fullscreen(target);
         }
     }
 
@@ -262,6 +340,7 @@ impl ApplicationHandler for LiveApp {
             }
         };
         self.window = Some(window);
+        self.apply_fullscreen();
         if let Err(e) = self.ensure_renderer() {
             self.fatal = Some(e);
             el.exit();
@@ -283,9 +362,18 @@ impl ApplicationHandler for LiveApp {
             }
             WindowEvent::Focused(f) => {
                 self.focused = f;
+                self.apply_master_volume();
                 if !f {
                     self.keys.clear();
-                    if self.gui.in_game() && self.session.is_some() {
+                    self.mouse_keys = [false; 5];
+                    self.debug_pressed = false;
+                    if self.gui.in_game()
+                        && self.session.is_some()
+                        && self
+                            .launcher
+                            .config
+                            .option_switch("pause_on_lost_focus", true)
+                    {
                         self.gui.push(Screen::Pause);
                     }
                 }
@@ -324,10 +412,19 @@ impl ApplicationHandler for LiveApp {
         }
     }
 
-    fn about_to_wait(&mut self, _: &ActiveEventLoop) {
-        if let Some(w) = &self.window {
-            w.request_redraw();
+    fn about_to_wait(&mut self, el: &ActiveEventLoop) {
+        let Some(w) = &self.window else { return };
+        let config = &self.launcher.config;
+        let vsync = config.vsync || self.cli.as_ref().is_some_and(|o| o.vsync);
+        if !vsync && let Some(fps) = config.frame_limit() {
+            let deadline = self.last_frame + Duration::from_secs_f64(1. / f64::from(fps));
+            if Instant::now() < deadline {
+                el.set_control_flow(ControlFlow::WaitUntil(deadline));
+                return;
+            }
         }
+        el.set_control_flow(ControlFlow::Poll);
+        w.request_redraw();
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {

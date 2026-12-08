@@ -18,7 +18,7 @@ use crate::{
     streaming::ChunkStreamer,
 };
 use anyhow::{Context, Result};
-use bta_audio::BlockSoundKind;
+use bta_audio::{BlockSoundKind, SoundCategory};
 use bta_world::{BlockPos, Direction, InputCommand, InputFrame, SimEvent, WorldType};
 use glam::DVec3;
 use std::{path::PathBuf, time::Instant};
@@ -33,6 +33,7 @@ pub(super) struct Session {
     pub(super) pitch: f32,
     pub(super) commands: Vec<InputCommand>,
     pub(super) use_edge: bool,
+    pub(super) attack_edge: bool,
     pub(super) use_timer: u32,
     pub(super) hotbar: Option<u8>,
     /// When the fly key went down, and whether the wheel changed the flight speed
@@ -40,6 +41,11 @@ pub(super) struct Session {
     pub(super) fly_press: Option<(Instant, bool)>,
     /// `toggle_sneaking`: the latched sneak state.
     pub(super) sneak_latched: bool,
+    pub(super) auto_walk: bool,
+    /// `GameSettings.SMOOTH_CAMERA`: `WorldRenderer.mouseFilterXAxis` / `YAxis`
+    /// and the raw look delta (pixels) gathered since the last frame.
+    pub(super) look_filter: [super::input::MouseFilter; 2],
+    pub(super) pending_look: [f32; 2],
     pub(super) in_flight: usize,
     /// Particles, camera mode, vignette, hurt/fire/portal state, sound cues.
     pub(super) fx: ClientEffects,
@@ -76,13 +82,14 @@ impl LiveApp {
 
     fn start_session_inner(&mut self, render_distance: u32, world: OpenedWorld) -> Result<()> {
         self.session = None;
+        self.launcher.config.extra.remove("show_collision_boxes");
         self.render_distance = render_distance;
         self.ensure_renderer()?;
         if let Some(r) = &mut self.renderer {
             r.clear_world()?;
         }
         let OpenedWorld {
-            sim,
+            mut sim,
             temp,
             save_root,
         } = world;
@@ -102,7 +109,15 @@ impl LiveApp {
             ChunkStreamer::default_threads(),
         )?;
         let fx = ClientEffects::new(&sim);
-        let cheats = self.pending_cheats.take().unwrap_or(true);
+        let cheats = match (&mut sim.world.storage, self.pending_cheats.take()) {
+            (Some(storage), Some(cheats)) => {
+                storage.level.cheats_enabled = cheats;
+                storage.save_metadata()?;
+                cheats
+            }
+            (Some(storage), None) => storage.level.cheats_enabled,
+            (None, cheats) => cheats.unwrap_or(true),
+        };
         self.gui.menu = menu::MenuState::default();
         self.session = Some(Session {
             fx,
@@ -118,10 +133,14 @@ impl LiveApp {
             acc: 0.0,
             commands: vec![],
             use_edge: false,
+            attack_edge: false,
             use_timer: 0,
             hotbar: None,
             fly_press: None,
             sneak_latched: false,
+            auto_walk: false,
+            look_filter: Default::default(),
+            pending_look: [0.0; 2],
             in_flight: 0,
         });
         self.gui.stack.clear();
@@ -168,6 +187,7 @@ impl LiveApp {
             self.gui.set_status(format!("save failed: {e:#}"));
         }
         self.session = None;
+        self.launcher.config.extra.remove("show_collision_boxes");
         if let Some(r) = &mut self.renderer {
             let _ = r.clear_world();
         }
@@ -178,20 +198,32 @@ impl LiveApp {
     pub(super) fn tick(&mut self) -> Result<()> {
         let in_game = self.gui.in_game();
         let axis = |a: bool, b: bool| f32::from(u8::from(a)) - f32::from(u8::from(b));
+        let pad = self.controllers.state;
+        let walking = self.session.as_ref().is_some_and(|s| s.auto_walk);
         let (forward, strafe) = (
-            axis(self.held("forward"), self.held("back")),
-            axis(self.held("left"), self.held("right")),
+            (axis(self.held("forward") || walking, self.held("back")) - pad.movement[1])
+                .clamp(-1.0, 1.0),
+            (axis(self.held("left"), self.held("right")) - pad.movement[0]).clamp(-1.0, 1.0),
         );
-        let (jump, sprint) = (self.held("jump"), self.held("sprint"));
+        let (jump, sprint) = (self.held("jump") || pad.buttons[0], self.held("sprint"));
         let sneak = if self.launcher.config.toggle_sneaking {
             self.session.as_ref().is_some_and(|s| s.sneak_latched)
         } else {
             self.held("sneak")
         };
-        let (lmb, rmb) = (self.lmb, self.rmb);
+        let (lmb, rmb) = (
+            self.held("attack") || pad.attack,
+            self.held("interact") || pad.interact,
+        );
         let Some(s) = &mut self.session else {
             return Ok(());
         };
+        let sneak = sneak
+            || if s.sim.player.flying {
+                pad.buttons[8]
+            } else {
+                self.controllers.sneak_latched
+            };
         let mut input = InputFrame {
             yaw: Some(s.yaw),
             pitch: Some(s.pitch),
@@ -204,7 +236,7 @@ impl LiveApp {
             input.jump = jump;
             input.sneak = sneak;
             input.sprint = sprint && forward > 0.0;
-            input.attack_held = lmb;
+            input.attack_held = lmb | std::mem::take(&mut s.attack_edge);
             let repeat = rmb && {
                 s.use_timer = s.use_timer.saturating_sub(1);
                 s.use_timer == 0
@@ -227,7 +259,23 @@ impl LiveApp {
             input.use_pressed = false;
         }
         s.prev_pos = s.sim.player.position;
+        let cfg = &self.launcher.config;
+        s.fx.sprinting = input.sprint && !input.sneak;
+        s.fx.fov_modification = cfg.option_switch("fov_modification", true);
+        s.fx.screen_motion = cfg.option_switch("camera_shake", true);
+        s.fx.player_sounds = crate::gui::player_hurt_sounds(cfg);
+        let autosave_ticks = u64::from(crate::gui::autosave_seconds(cfg)) * 20;
+        s.sim.turn_with_vehicle = cfg.option_switch("turn_with_vehicle", true);
         let events = s.sim.step(input).context("simulation tick")?;
+        s.yaw = s.sim.player.yaw;
+        // World.tick: `AUTOSAVE` when the timer is non-zero, saving whenever
+        // `runtime % (seconds * 20) == 0`.
+        if autosave_ticks > 0
+            && s.sim.ticks.is_multiple_of(autosave_ticks)
+            && let Err(e) = s.sim.save_dirty_chunks()
+        {
+            tracing::warn!("autosave failed: {e:#}");
+        }
         s.hotbar = None;
         s.fx.absorb_world(&mut s.sim);
         s.fx.tick(&s.sim, &events);
@@ -241,7 +289,8 @@ impl LiveApp {
                     if let Some(r) = &mut self.renderer {
                         r.clear_world()?;
                     }
-                    self.audio.play_event("portal.travel", 0.25, 1.0);
+                    self.audio
+                        .play_sound("portal.travel", SoundCategory::World, 0.25, 1.0);
                 }
                 Err(e) => self.gui.chat_line(format!("§cPortal travel failed: {e:#}")),
             }
@@ -263,47 +312,83 @@ impl LiveApp {
             |p: bta_world::BlockPos| [p.x as f32 + 0.5, p.y as f32 + 0.5, p.z as f32 + 0.5];
         let reg = s.sim.registry.clone();
         for e in &events {
-            let (pos, id, kind) = match *e {
-                SimEvent::BlockBroken { pos, id } => (pos, id, BlockSoundKind::Break),
-                SimEvent::BlockPlaced { pos, id } => (pos, id, BlockSoundKind::Place),
-                SimEvent::Footstep { pos, id } => (pos, id, BlockSoundKind::Step),
+            let (at, id, kind) = match *e {
+                SimEvent::BlockBroken { pos, id } => (center(pos), id, BlockSoundKind::Break),
+                SimEvent::BlockPlaced { pos, id } => (center(pos), id, BlockSoundKind::Place),
+                SimEvent::Footstep { id, at, .. } => {
+                    (at.as_vec3().to_array(), id, BlockSoundKind::Step)
+                }
                 SimEvent::Pickup(stack) => {
                     let r = s.fx.particles.rng();
                     let pitch = ((r.next_float() - r.next_float()) * 0.7 + 1.0) * 2.0;
-                    self.audio.play_event("random.pop", 0.2, pitch);
+                    self.audio
+                        .play_sound("random.pop", SoundCategory::Entity, 0.2, pitch);
                     self.gui.achievements.trigger(&reg, Trigger::Pickup(stack));
                     continue;
                 }
             };
             if let Some(step) = self.step_sounds.get(&id) {
-                self.audio
-                    .play_step_sound(step, kind, center(pos), listener);
+                self.audio.play_block_sound(step, kind, at, listener);
             }
         }
-        // Mining progress taps (`PlayerController` every 4 ticks).
-        if let Some(m) = s.sim.mining
-            && s.sim.ticks % 4 == 0
-            && let Some(step) = self.step_sounds.get(&m.block)
+        // Mining taps (`PlayerController.playDigSound`, every fourth mining tick).
+        if let Some((pos, block)) = s.fx.dig_sound()
+            && let Some(step) = self.step_sounds.get(&block)
         {
             self.audio
-                .play_step_sound(step, BlockSoundKind::Hit, center(m.pos), listener);
+                .play_block_sound(step, BlockSoundKind::Hit, center(pos), listener);
+        }
+        if let Some((pos, pitch)) = s.sim.cave_sound() {
+            self.audio.play_sound_at(
+                "ambient.cave.cave",
+                SoundCategory::Cave,
+                center(pos),
+                listener,
+                0.7,
+                pitch,
+            );
+        }
+        for sound in s.sim.entity_sounds() {
+            self.audio.play_sound_at(
+                sound.key,
+                SoundCategory::Entity,
+                sound.position.as_vec3().to_array(),
+                listener,
+                sound.volume,
+                sound.pitch,
+            );
         }
         for cue in s.fx.take_cues() {
-            match cue.pos {
-                Some(p) => self.audio.play_positional(
+            let category = if cue.key.starts_with("ambient.weather.") {
+                SoundCategory::Weather
+            } else if cue.key.starts_with("mob.")
+                || matches!(
                     cue.key,
+                    "random.splash" | "damage.fallbig" | "damage.fallsmall"
+                )
+            {
+                SoundCategory::Entity
+            } else {
+                SoundCategory::World
+            };
+            match cue.pos {
+                Some(p) => self.audio.play_sound_at(
+                    cue.key,
+                    category,
                     p.as_vec3().to_array(),
                     listener,
                     cue.volume,
                     cue.pitch,
                 ),
-                None => self.audio.play_event(cue.key, cue.volume, cue.pitch),
+                None => self
+                    .audio
+                    .play_sound(cue.key, category, cue.volume, cue.pitch),
             }
         }
         // Doors, trapdoors, buttons, levers, chests... queued by this tick.
         for &(pos, key) in s.sim.interaction_sounds() {
             self.audio
-                .play_positional(key, center(pos), listener, 1.0, 1.0);
+                .play_sound_at(key, SoundCategory::World, center(pos), listener, 1.0, 1.0);
         }
         if s.sim.dimension != s.dimension {
             s.dimension = s.sim.dimension;

@@ -6,6 +6,7 @@ pub(super) fn scene_pass<'a>(
     enc: &'a mut CommandEncoder,
     target: &TextureView,
     depth: &TextureView,
+    store_depth: bool,
     label: &str,
 ) -> RenderPass<'a> {
     fn scene_color(target: &TextureView) -> RenderPassColorAttachment<'_> {
@@ -26,7 +27,11 @@ pub(super) fn scene_pass<'a>(
             view: depth,
             depth_ops: Some(Operations {
                 load: LoadOp::Clear(0.),
-                store: StoreOp::Discard,
+                store: if store_depth {
+                    StoreOp::Store
+                } else {
+                    StoreOp::Discard
+                },
             }),
             stencil_ops: None,
         }),
@@ -75,6 +80,11 @@ impl BtaRenderer {
             }
             pass.set_pipeline(&self.pipes.celestial);
             pass.draw(0..6, 0..2);
+            if self.aurora.count != 0 {
+                pass.set_pipeline(&self.pipes.aurora);
+                pass.set_vertex_buffer(0, self.aurora.buffer.buf.slice(..));
+                pass.draw(0..self.aurora.count, 0..1);
+            }
             if env.atmosphere.star_brightness > 0. {
                 pass.set_pipeline(&self.pipes.stars);
                 pass.set_vertex_buffer(0, self.sky.stars.buf.slice(..));
@@ -99,6 +109,10 @@ impl BtaRenderer {
             pass.set_pipeline(&self.pipes.lines);
             pass.draw(ranges.lines.clone(), 0..1);
         }
+        if !ranges.outline.is_empty() {
+            pass.set_pipeline(&self.pipes.overlay_blend);
+            pass.draw(ranges.outline.clone(), 0..1);
+        }
         if !ranges.opaque.is_empty() {
             pass.set_pipeline(&self.pipes.boxes);
             pass.draw(ranges.opaque.clone(), 0..1);
@@ -113,7 +127,10 @@ impl BtaRenderer {
         for (packed, custom) in [
             (&self.pipes.water_depth, &self.pipes.custom_water_depth),
             (&self.pipes.water, &self.pipes.custom_water),
-        ] {
+        ]
+        .into_iter()
+        .skip(usize::from(!self.config.transparency_depth_check))
+        {
             let mut water_pipe = 0u8;
             for v in &self.visible_extra {
                 let ranges = &self.scene.ranges[v.slot as usize];

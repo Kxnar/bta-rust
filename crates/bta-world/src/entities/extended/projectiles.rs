@@ -29,6 +29,23 @@ impl Entities {
         true
     }
 }
+impl Entity<WorldEntityKind> {
+    pub(in crate::entities) fn init_arrow_rotation(&mut self) {
+        let v = self.velocity;
+        self.state.yaw = v.x.atan2(v.z).to_degrees() as f32;
+        self.state.head_pitch = v.y.atan2(v.x.hypot(v.z)).to_degrees() as f32;
+    }
+
+    fn update_arrow_rotation(&mut self) {
+        let yaw = self.state.yaw;
+        let pitch = self.state.head_pitch;
+        self.init_arrow_rotation();
+        let wrap = |d: f32| (d + 180.).rem_euclid(360.) - 180.;
+        self.state.yaw = yaw + wrap(self.state.yaw - yaw) * 0.2;
+        self.state.head_pitch = pitch + wrap(self.state.head_pitch - pitch) * 0.2;
+    }
+}
+
 pub(super) fn tick_projectile(
     e: &mut Entity<WorldEntityKind>,
     world: &World,
@@ -40,8 +57,14 @@ pub(super) fn tick_projectile(
     let kind = e.state.kind;
     let p = e.state.position;
     let arrow = matches!(kind, Arrow | FlamingArrow | GoldenArrow | PurpleArrow);
-    if arrow && e.original.get("inGround") == Some(&Tag::Byte(1)) {
-        return true;
+    if arrow {
+        if let Some(Tag::Byte(shake)) = e.original.get_mut("shake") {
+            *shake = shake.saturating_sub(1).max(0);
+        }
+        if e.original.get("inGround") == Some(&Tag::Byte(1)) {
+            e.age = e.age.saturating_add(1);
+            return e.age < 1200;
+        }
     }
     let bouncy = kind == Cannonball && e.original.contains_key("BtaRustBounceFuse");
     if bouncy && let Some(Tag::Byte(fuse)) = e.original.get_mut("BtaRustBounceFuse") {
@@ -52,22 +75,38 @@ pub(super) fn tick_projectile(
         *fuse -= 1;
     }
     let speed = e.velocity.length();
-    let block = physics::raycast_block(world, p, e.velocity, speed);
+    let block = if arrow {
+        physics::raycast_colliders(world, p, e.velocity, speed)
+    } else {
+        physics::raycast_block(world, p, e.velocity, speed)
+    };
     let reach = block.as_ref().map_or(speed, |h| h.distance);
     let dir = e.velocity.normalize_or_zero();
     let owner = match e.original.get("BtaRustOwner") {
         Some(Tag::Long(id)) => Some(*id as u64),
         _ => None,
     };
+    e.age = e.age.saturating_add(1);
+    let clip = |mut bounds: Aabb| {
+        if arrow {
+            let margin = f64::from(0.3f32);
+            bounds.min_x -= margin;
+            bounds.min_y -= margin;
+            bounds.min_z -= margin;
+            bounds.max_x += margin;
+            bounds.max_y += margin;
+            bounds.max_z += margin;
+        }
+        physics::ray_box(p, dir, bounds, reach).map(|hit| hit.0)
+    };
     let actor = targets
         .iter()
         .filter(|(id, _, _)| Some(*id) != owner || e.age >= 5)
-        .filter_map(|(id, k, b)| Some((physics::ray_box(p, dir, *b, reach)?.0, *id, *k)))
+        .filter_map(|(id, k, b)| Some((clip(*b)?, *id, *k)))
         .min_by(|a, b| a.0.total_cmp(&b.0));
     let player_hit = (!player.creative && !player.dead && (owner != Some(0) || e.age >= 5))
-        .then(|| physics::ray_box(p, dir, player.bounds(), reach))
+        .then(|| clip(player.bounds()))
         .flatten();
-    e.age = e.age.saturating_add(1);
     let damage = match kind {
         Arrow => 5,
         FlamingArrow => 6,
@@ -75,26 +114,27 @@ pub(super) fn tick_projectile(
         Pebble => 1,
         _ => 0,
     };
-    let struck = if player_hit.is_some_and(|(d, _)| actor.is_none_or(|(a, _, _)| d <= a)) {
-        let before = player.health;
-        player.damage(damage);
-        if player.health < before
-            && let Some(id) = owner
-            && let Some((_, species, _)) = targets.iter().find(|(i, _, _)| *i == id)
-        {
-            effects.attackers.push((id, *species));
-        }
-        true
-    } else if let Some((_, id, k)) = actor {
-        effects
-            .hits
-            .push((id, k, damage, dir * 0.4, owner == Some(0)));
-        true
-    } else {
-        false
-    };
+    let strike =
+        if let Some(distance) = player_hit.filter(|d| actor.is_none_or(|(a, _, _)| *d <= a)) {
+            let before = player.health;
+            player.damage(damage);
+            if player.health < before
+                && let Some(id) = owner
+                && let Some((_, species, _)) = targets.iter().find(|(i, _, _)| *i == id)
+            {
+                effects.attackers.push((id, *species));
+            }
+            Some(distance)
+        } else if let Some((distance, id, k)) = actor {
+            effects
+                .hits
+                .push((id, k, damage, dir * 0.4, owner == Some(0)));
+            Some(distance)
+        } else {
+            None
+        };
     if bouncy
-        && !struck
+        && strike.is_none()
         && let Some(hit) = block
     {
         let (x, y, z) = hit.face.normal();
@@ -107,12 +147,8 @@ pub(super) fn tick_projectile(
         }
         return true;
     }
-    if struck || block.is_some() {
-        e.state.position += dir
-            * actor
-                .map(|a| a.0)
-                .or_else(|| player_hit.map(|a| a.0))
-                .unwrap_or(reach);
+    if strike.is_some() || block.is_some() {
+        e.state.position += dir * strike.unwrap_or(reach);
         if kind == Egg && e.rng.next_int_bounded(8) == 0 {
             let count = if e.rng.next_int_bounded(32) == 0 {
                 4
@@ -130,13 +166,20 @@ pub(super) fn tick_projectile(
                 kind == Fireball && owner != Some(0),
             ));
         }
-        if !arrow || struck {
+        if !arrow || strike.is_some() || owner.is_some_and(|id| id != 0) {
             return false;
         }
+        e.state.position -= dir * 0.05;
+        e.update_arrow_rotation();
         e.original.insert("inGround".into(), Tag::Byte(1));
+        e.original.insert("shake".into(), Tag::Byte(7));
+        e.age = 0;
         e.velocity = DVec3::ZERO;
     } else {
         e.state.position += e.velocity;
+        if arrow {
+            e.update_arrow_rotation();
+        }
         let pos = BlockPos::from_coords(e.state.position.to_array());
         let id = world.block(pos);
         let drag = if matches!(
@@ -159,4 +202,69 @@ pub(super) fn tick_projectile(
         });
     }
     e.state.position.y >= -64.
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hostile_skeleton_arrow_uses_drag_gravity_and_hit_margin() {
+        let mut world = World::new(17, crate::WorldType::Flat);
+        world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+        world.set_block(BlockPos { x: 5, y: 9, z: 5 }, crate::ids::TALLGRASS, 0);
+        let start = DVec3::new(5., 9., 5.95);
+        let motion = DVec3::new(0.6, 0., 0.);
+        let mut arrow = Entity::new(2, WorldEntityKind::Arrow, start, motion);
+        arrow.init_arrow_rotation();
+        arrow.original.insert("BtaRustOwner".into(), Tag::Long(1));
+        let mut player = crate::Player::new(DVec3::new(6.5, 7.7, 5.5));
+        let mut effects = TickEffects::default();
+        assert!(tick_projectile(
+            &mut arrow,
+            &world,
+            &mut player,
+            &[],
+            &mut effects
+        ));
+        assert_eq!(arrow.state.position, start + motion);
+        assert_eq!(arrow.state.yaw, 90.);
+        assert_eq!(
+            arrow.velocity,
+            motion * f64::from(0.99f32) - DVec3::Y * f64::from(0.03f32),
+        );
+        let before = player.health;
+        assert!(!tick_projectile(
+            &mut arrow,
+            &world,
+            &mut player,
+            &[],
+            &mut effects
+        ));
+        assert_eq!(player.health, before - 5);
+    }
+
+    #[test]
+    fn hostile_arrow_stops_at_wall_ahead_of_player() {
+        let mut world = World::new(17, crate::WorldType::Flat);
+        world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+        world.set_block(BlockPos { x: 6, y: 9, z: 5 }, crate::ids::STONE, 0);
+        let mut arrow = Entity::new(
+            2,
+            WorldEntityKind::Arrow,
+            DVec3::new(5.7, 9.1, 5.5),
+            DVec3::X * 0.6,
+        );
+        arrow.original.insert("BtaRustOwner".into(), Tag::Long(1));
+        let mut player = crate::Player::new(DVec3::new(7., 7.7, 5.5));
+        let before = player.health;
+        assert!(!tick_projectile(
+            &mut arrow,
+            &world,
+            &mut player,
+            &[],
+            &mut TickEffects::default()
+        ));
+        assert_eq!(player.health, before);
+    }
 }

@@ -1,6 +1,9 @@
 //! `GuiChat`: the chat input bar with history and Tab completion, and the fading
 //! chat log above the hotbar.
 
+use super::hud_layout::Part;
+use crate::config::GameConfig;
+
 use super::{Action, BUTTON_TEXT, GuiContext, GuiState, Ui};
 use std::time::Instant;
 
@@ -30,7 +33,6 @@ impl ChatState {
 impl GuiState {
     /// `GuiChat`: the input bar; Enter sends, Up/Down browse history, Tab completes.
     pub(super) fn chat(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>, out: &mut Vec<Action>) {
-        let (lw, lh) = (ui.lw, ui.lh);
         let c = &mut self.chat;
         let typed: String = ui
             .input
@@ -87,7 +89,8 @@ impl GuiState {
             self.pop();
             return;
         }
-        ui.fill([2.0, lh - 14.0, lw - 4.0, 12.0], [0, 0, 0, 0x80]);
+        let [x, y, width, h] = Part::ChatInput.bounds(ctx.config, ui.lw, ui.lh);
+        ui.fill([x, y, width, h], [0, 0, 0, 0x80]);
         let caret = if (self.gui_tick() / 6).is_multiple_of(2) {
             "_"
         } else {
@@ -96,17 +99,17 @@ impl GuiState {
         let text = format!("> {}{caret}", self.chat.input);
         let shown = {
             let mut t: Vec<char> = text.chars().collect();
-            while t.len() > 2 && ui.width(&t.iter().collect::<String>()) > lw - 12.0 {
+            while t.len() > 2 && ui.width(&t.iter().collect::<String>()) > width - 8.0 {
                 t.remove(2);
             }
             t.into_iter().collect::<String>()
         };
-        ui.text(4.0, lh - 12.0, &shown, BUTTON_TEXT);
+        ui.text(x + 2.0, y + 2.0, &shown, BUTTON_TEXT);
     }
 
     /// Chat log above the hotbar: recent lines fade out, all recent lines while typing.
-    pub(super) fn draw_chat_log(&self, ui: &mut Ui<'_>, open: bool) {
-        let lh = ui.lh;
+    pub(super) fn draw_chat_log(&self, ui: &mut Ui<'_>, open: bool, config: &GameConfig) {
+        let [x, top, w, h] = Part::Chat.bounds(config, ui.lw, ui.lh);
         let max = if open { 20 } else { 10 };
         for (i, (line, at)) in self.chat.log.iter().rev().take(max).enumerate() {
             let age = at.elapsed().as_secs_f32();
@@ -119,9 +122,9 @@ impl GuiState {
             if alpha <= 0.02 {
                 continue;
             }
-            let y = lh - 48.0 - i as f32 * 9.0;
-            ui.fill([2.0, y - 1.0, 320.0, 9.0], [0, 0, 0, (alpha * 127.0) as u8]);
-            ui.text(2.0, y, line, [255, 255, 255, (alpha * 255.0) as u8]);
+            let y = top + h - 2.0 - i as f32 * 9.0;
+            ui.fill([x, y - 1.0, w, 9.0], [0, 0, 0, (alpha * 127.0) as u8]);
+            ui.text(x, y, line, [255, 255, 255, (alpha * 255.0) as u8]);
         }
     }
 }

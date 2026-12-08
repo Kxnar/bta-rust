@@ -101,6 +101,8 @@ fn hud_list(
         config: &mut config,
         sim: (!covered).then_some(sim),
         assets,
+        subtitles: &[],
+        controllers: &[],
         icon: &icon,
         measure: &measure,
         info: hud.info,
@@ -178,7 +180,11 @@ pub(crate) fn render_view(
         },
     );
     let extra = &mut sample.effects;
+    extra.tile_entities = crate::present::tile_entities::render(sim, 0.0, None);
+    renderer.set_font(hud.map_or(bta_assets::FontChoice::Default, |h| h.config.font_choice()));
     if let Some(h) = hud {
+        extra.items_3d = h.config.extra.get("3Ditems").copied().unwrap_or_default() > 0.5;
+        extra.player_skin = crate::gui::player_skin(h.config);
         app::apply_display_settings(
             extra,
             h.config.brightness,
@@ -205,7 +211,11 @@ pub(crate) fn render_view(
         |id| renderer.item_icon_layer(id),
         show_hand,
     );
-    let frame = sample.world_frame(input, sim, render_distance, show_hand);
+    let mut frame = sample.world_frame(input, sim, render_distance, show_hand);
+    let defaults = GameConfig::default();
+    let config = hud.map_or(&defaults, |h| h.config);
+    app::apply_visibility_settings(&mut frame, config, Some(sim));
+    app::apply_post_settings(&mut frame, config, sim);
     let ui = match hud {
         Some(hud) => {
             let (list, backdrop) = hud_list(renderer, assets, sim, hud);

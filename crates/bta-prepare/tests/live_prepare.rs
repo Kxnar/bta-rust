@@ -520,8 +520,16 @@ fn check_parity_assets(assets: &PreparedAssets) {
     assert_eq!(dims(&g.clouds), (256, 256));
     assert_eq!(dims(&g.sun), (32, 32));
     assert_eq!(dims(&g.moon), (32, 32));
+    // The pinned atlas contains 12 default pages, one monospace page and 222 Unicode pages.
     assert_eq!(g.font_pages.len(), 12);
+    assert_eq!(assets.font_texture_pages().len(), 12 + 1 + 222);
     assert!(g.font_pages.iter().all(|p| dims(p) == (256, 256)));
+    assert_eq!(
+        assets.gui["font/default/font_00.png"].rgba,
+        g.font_pages[0].rgba
+    );
+    let default_tooltip = g.tooltip_styles.iter().find(|s| s.id == "default").unwrap();
+    assert_eq!(default_tooltip.border.rgba, g.tooltip_border.rgba);
     assert!(g.scaling_of("button").is_some());
     eprintln!(
         "gui: mclogo {:?} button {:?} hotbar {:?} crosshair {:?} heart {:?} inventory {:?} tooltip_border {:?} title_backgrounds={}",

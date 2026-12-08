@@ -76,28 +76,49 @@ fn zeroed() -> Box<[f32; AREA]> {
     Box::new([0.; AREA])
 }
 
-/// Water colour from `DynamicTextureWaterStill/Flow.update` with BIOME_WATER on.
-fn water_rgba(v: f32, nether: bool, out: &mut [u8]) {
+/// Water colour from `DynamicTextureWaterStill/Flow.update`.
+fn water_rgba(v: f32, style: WaterStyle, out: &mut [u8]) {
     let v = v.clamp(0., 1.);
     let s = v * v;
-    let r = (32. + s * 32.) as i32;
-    let g = (50. + s * 64.) as i32;
-    let b = 255;
-    let a = if nether {
+    let (mut r, mut g, mut b) = ((32. + s * 32.) as i32, (50. + s * 64.) as i32, 255);
+    let a = if style.nether {
+        // Nether water without BIOME_WATER is a dark red.
+        if !style.biome_water {
+            (r, g, b) = (
+                76,
+                ((50. + s * 64.) * 0.3) as i32,
+                ((32. + s * 32.) * 0.3) as i32,
+            );
+        }
         (225. + s * 50.) as i32
     } else {
         (146. + s * 50.) as i32
     };
+    let [r, g, b] = [r, g, b].map(|c| c.clamp(0, 255));
     // BIOME_WATER desaturates so `colormap/water` can tint it in the terrain shader.
-    let gray = (r.clamp(0, 255) + g.clamp(0, 255) + b) / 3;
-    out[0] = gray as u8;
-    out[1] = gray as u8;
-    out[2] = gray as u8;
+    let rgb = if style.biome_water {
+        [(r + g + b) / 3; 3]
+    } else {
+        [r, g, b]
+    };
+    out[..3].copy_from_slice(&rgb.map(|c| c as u8));
     out[3] = a.clamp(0, 255) as u8;
 }
 
+const DEFAULT_WATER: WaterStyle = WaterStyle {
+    nether: false,
+    biome_water: true,
+};
+
+/// World and option state the water textures depend on.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct WaterStyle {
+    pub nether: bool,
+    pub biome_water: bool,
+}
+
 impl Sim {
-    fn step(&mut self, rng: &mut Random, nether: bool, out: &mut [u8; AREA * 4]) {
+    fn step(&mut self, rng: &mut Random, water: WaterStyle, out: &mut [u8; AREA * 4]) {
         match self {
             Sim::WaterStill {
                 cur,
@@ -126,7 +147,7 @@ impl Sim {
                 }
                 std::mem::swap(cur, next);
                 for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    water_rgba(cur[i], nether, px);
+                    water_rgba(cur[i], water, px);
                 }
             }
             Sim::WaterFlow {
@@ -160,7 +181,7 @@ impl Sim {
                 let shift = (*ticks as usize % W) * W;
                 for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let src = (i + AREA - shift) % AREA;
-                    water_rgba(cur[src], nether, px);
+                    water_rgba(cur[src], water, px);
                 }
             }
             Sim::Lava {
@@ -384,19 +405,23 @@ pub(crate) struct DynamicTextures {
     frames: Vec<FrameAnimation>,
     rng: Random,
     tick: Option<u64>,
-    nether: bool,
+    water: WaterStyle,
     /// Layers whose pixels changed since the last [`Self::take_dirty`].
     dirty: Vec<(u16, [u8; AREA * 4])>,
 }
 
 impl DynamicTextures {
-    pub(crate) fn new(atlas: &BlockTextureArray) -> Self {
+    pub(crate) fn new(atlas: &BlockTextureArray, enabled: bool, custom: bool) -> Self {
         let find = |name: &str| Some(atlas.layer(name)).filter(|&l| l != 0);
-        let animated: rustc_hash::FxHashSet<u16> =
-            atlas.animations.iter().map(|a| a.layer).collect();
+        let animated: rustc_hash::FxHashSet<u16> = atlas
+            .animations
+            .iter()
+            .filter(|a| enabled && custom && a.frame_count > 1 && u32::from(a.layer) < atlas.layers)
+            .map(|a| a.layer)
+            .collect();
         let mut procedural = Vec::new();
         let mut add = |name: &str, sim: Sim| {
-            if let Some(layer) = find(name).filter(|l| !animated.contains(l)) {
+            if let Some(layer) = find(name).filter(|l| enabled && !animated.contains(l)) {
                 procedural.push(Procedural {
                     layer,
                     sim,
@@ -463,7 +488,12 @@ impl DynamicTextures {
         let frames = atlas
             .animations
             .iter()
-            .filter(|a| a.frame_count > 1 && usize::from(a.layer) < atlas.layers as usize)
+            .filter(|a| {
+                enabled
+                    && custom
+                    && a.frame_count > 1
+                    && usize::from(a.layer) < atlas.layers as usize
+            })
             .map(|a| FrameAnimation {
                 anim: a.clone(),
                 last: None,
@@ -475,7 +505,7 @@ impl DynamicTextures {
             frames,
             rng: Random(0x9e37_79b9_7f4a_7c15),
             tick: None,
-            nether: false,
+            water: DEFAULT_WATER,
             dirty: Vec::new(),
         };
         for _ in 0..WARMUP_TICKS {
@@ -484,15 +514,19 @@ impl DynamicTextures {
         this.warm = (this.procedural.clone(), this.rng.clone());
         this
     }
-    pub(crate) fn set_nether(&mut self, nether: bool) {
-        if self.nether != nether {
-            self.nether = nether;
+    pub(crate) fn set_water_style(&mut self, nether: bool, biome_water: bool) {
+        let water = WaterStyle {
+            nether,
+            biome_water,
+        };
+        if self.water != water {
+            self.water = water;
             self.tick = None;
         }
     }
     fn step_procedural(&mut self) {
         for p in &mut self.procedural {
-            p.sim.step(&mut self.rng, self.nether, &mut p.pixels);
+            p.sim.step(&mut self.rng, self.water, &mut p.pixels);
         }
     }
     /// Advance to an absolute game tick. The first call, and any jump backwards
@@ -552,7 +586,7 @@ mod tests {
             let mut rng = Random(7);
             let mut sums = vec![];
             for _ in 0..WARMUP_TICKS + 3 {
-                sim.step(&mut rng, false, &mut out);
+                sim.step(&mut rng, DEFAULT_WATER, &mut out);
                 sums.push(checksum(&out));
             }
             sums
@@ -575,13 +609,48 @@ mod tests {
     }
 
     #[test]
+    fn custom_animation_settings_control_atlas_updates() {
+        let mut atlas = BlockTextureArray::default();
+        atlas.layers = 2;
+        atlas.animations.push(TextureAnimation {
+            layer: 1,
+            frame_count: 2,
+            frame_time: 1,
+            frames_rgba: [vec![17; AREA * 4], vec![29; AREA * 4]].concat(),
+            ..Default::default()
+        });
+        for (enabled, custom) in [(false, true), (true, false), (true, true)] {
+            let mut textures = DynamicTextures::new(&atlas, enabled, custom);
+            for (tick, value) in [(0, 17), (1, 29)] {
+                textures.advance_to(tick);
+                let updates: Vec<_> = textures.take_dirty().collect();
+                if enabled && custom {
+                    assert_eq!(updates, [(1, [value; AREA * 4])]);
+                } else {
+                    assert!(updates.is_empty());
+                }
+            }
+        }
+    }
+
+    #[test]
     fn water_matches_bta_alpha_and_grayscale() {
+        let style = |nether, biome_water| WaterStyle {
+            nether,
+            biome_water,
+        };
         let mut px = [0u8; 4];
-        water_rgba(1., false, &mut px);
+        water_rgba(1., style(false, true), &mut px);
         // r=64 g=114 b=255 -> gray 144, alpha 146 + 50.
         assert_eq!(px, [144, 144, 144, 196]);
-        water_rgba(0., true, &mut px);
+        water_rgba(0., style(true, true), &mut px);
         assert_eq!(px[3], 225);
+        // Without BIOME_WATER the texture keeps its own colour.
+        water_rgba(1., style(false, false), &mut px);
+        assert_eq!(px, [64, 114, 255, 196]);
+        water_rgba(1., style(true, false), &mut px);
+        // Alpha 225 + 50 clamps to 255.
+        assert_eq!(px, [76, 34, 19, 255]);
     }
 
     #[test]
@@ -595,7 +664,7 @@ mod tests {
             ticks: 0,
         };
         let mut out = [0u8; AREA * 4];
-        sim.step(&mut Random(1), false, &mut out);
+        sim.step(&mut Random(1), DEFAULT_WATER, &mut out);
         // f = 9 * 0.5 / 10 * 2 = 0.9.
         assert_eq!(&out[..4], &[245, 206, 83, 255]);
     }

@@ -141,7 +141,7 @@ pub struct ItemDef {
     pub icon_texture: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BlockProperties {
     /// The block's configured blast resistance, also available on `BlockDef`.
     #[serde(default)]
@@ -164,6 +164,38 @@ pub struct BlockProperties {
     pub tags: Vec<String>,
     #[serde(default)]
     pub step_sound: Option<String>,
+    /// `BlockSound.getBreakSoundName` (`random.glass` for glass, `random.fizz` for fire).
+    #[serde(default)]
+    pub break_sound: Option<String>,
+    /// `BlockSound.getVolume` and `getPitch` (metal 1.5 pitch, fire 0.5 volume).
+    #[serde(default = "one")]
+    pub sound_volume: f32,
+    #[serde(default = "one")]
+    pub sound_pitch: f32,
+}
+
+fn one() -> f32 {
+    1.0
+}
+
+impl Default for BlockProperties {
+    fn default() -> Self {
+        Self {
+            blast_resistance: 0.0,
+            flammability: 0,
+            burn_chance: 0,
+            slipperiness: 0.0,
+            is_solid: false,
+            blocks_motion: false,
+            tool_tier: None,
+            mining_level: None,
+            tags: Vec::new(),
+            step_sound: None,
+            break_sound: None,
+            sound_volume: 1.0,
+            sound_pitch: 1.0,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

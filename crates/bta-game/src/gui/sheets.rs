@@ -127,6 +127,12 @@ pub(crate) const SHEETS: &[(&str, &str, Option<[u32; 4]>)] = &[
         "gui/sprites/widgets/slider/slider_background.png",
         Some([0, 0, 200, 20]),
     ),
+    ("hud_designer", "gui/designer_bg.png", Some([0, 0, 16, 16])),
+    (
+        "controller_layout",
+        "gui/controller/layout.png",
+        Some([0, 0, 232, 164]),
+    ),
     (
         "slider",
         "gui/sprites/widgets/slider/slider.png",
@@ -286,11 +292,24 @@ impl SheetAtlas {
     }
 }
 
-static ATLAS: OnceLock<SheetAtlas> = OnceLock::new();
+/// Installed atlas. Each install after a [`reset`] leaks one small `SheetAtlas`
+/// (asset pack reloads only).
+static ATLAS: std::sync::RwLock<Option<&'static SheetAtlas>> = std::sync::RwLock::new(None);
 
 /// The installed atlas, if [`install`] ran in this process.
 pub(crate) fn atlas() -> Option<&'static SheetAtlas> {
-    ATLAS.get()
+    ATLAS.read().ok().and_then(|a| *a)
+}
+
+/// Forget the sheet atlas and decoded sprites so the next [`install`] and
+/// [`pixel_sprite`] read the (asset pack) textures of the newly loaded assets.
+pub(crate) fn reset() {
+    if let Ok(mut a) = ATLAS.write() {
+        *a = None;
+    }
+    if let Ok(mut c) = pixel_cache().lock() {
+        c.clear();
+    }
 }
 
 /// Number of genuine title-screen backgrounds (excluding the sheet atlas).
@@ -384,7 +403,7 @@ pub(crate) fn shared(mut assets: PreparedAssets) -> std::sync::Arc<PreparedAsset
 /// Build (or reuse) the sheet atlas and append it to the title background list.
 /// Call before the assets are shared with a renderer. Missing sheets are skipped.
 pub(crate) fn install(assets: &mut PreparedAssets) -> anyhow::Result<()> {
-    if let Some(a) = ATLAS.get() {
+    if let Some(a) = atlas() {
         let path = atlas_path(assets);
         let list = &mut assets.gui_sprites.title_backgrounds;
         if list.len() == a.title_backgrounds {
@@ -445,7 +464,9 @@ pub(crate) fn install(assets: &mut PreparedAssets) -> anyhow::Result<()> {
         entries,
     };
     list.push(path);
-    let _ = ATLAS.set(atlas);
+    if let Ok(mut slot) = ATLAS.write() {
+        *slot = Some(Box::leak(Box::new(atlas)));
+    }
     Ok(())
 }
 
