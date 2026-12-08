@@ -98,7 +98,7 @@ impl Default for CreateForm {
     fn default() -> Self {
         Self {
             fields: Default::default(),
-            world_type: WorldType::OverworldDefault,
+            world_type: WorldType::OverworldExtended,
             creative: false,
             cheats: false,
             focus: None,
@@ -203,10 +203,10 @@ pub(crate) fn creatable_world_types() -> Vec<WorldType> {
         .into_iter()
         .filter(|t| !t.key().starts_with("minecraft:nether"))
         .collect();
-    // BTA lists the two defaults first.
+    // BTA lists Extended first, followed by Default.
     v.sort_by_key(|t| match t {
-        WorldType::OverworldDefault => 0,
-        WorldType::OverworldExtended => 1,
+        WorldType::OverworldExtended => 0,
+        WorldType::OverworldDefault => 1,
         _ => 2,
     });
     v
@@ -879,6 +879,18 @@ mod tests {
     use super::*;
     use crate::gui::UiInput;
     use bta_render::UiDrawList;
+
+    #[test]
+    fn new_world_starts_with_overworld_extended() {
+        assert_eq!(
+            CreateForm::default().world_type,
+            WorldType::OverworldExtended
+        );
+        assert_eq!(
+            creatable_world_types()[..2],
+            [WorldType::OverworldExtended, WorldType::OverworldDefault]
+        );
+    }
 
     #[test]
     fn seeds_and_world_type_names() {
