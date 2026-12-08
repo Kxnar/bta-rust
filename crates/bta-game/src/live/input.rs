@@ -128,7 +128,7 @@ impl LiveApp {
                 && let Some(s) = &mut self.session
                 && let Some((t, wheeled)) = s.fly_press.take()
                 && is_fly_tap(t.elapsed(), wheeled)
-                && s.sim.player.creative
+                && s.sim.player.creative()
                 && self.gui.in_game()
             {
                 s.commands.push(InputCommand::ToggleNoclip);
@@ -421,7 +421,10 @@ impl LiveApp {
                     self.gui.pop();
                     self.close_inventory();
                 } else if in_game {
-                    let creative = self.session.as_ref().is_some_and(|s| s.sim.player.creative);
+                    let creative = self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.sim.player.creative());
                     self.open_menu(if creative {
                         MenuKind::Creative
                     } else {
@@ -477,7 +480,7 @@ impl LiveApp {
     /// Creative middle click: pick the targeted block into the hotbar.
     fn queue_pick_block(&mut self) {
         if let Some(s) = &mut self.session
-            && s.sim.player.creative
+            && s.sim.player.creative()
             && let Some(hit) = s.sim.target()
         {
             let id = s.sim.world.block(hit.pos);
@@ -580,7 +583,7 @@ impl LiveApp {
             && y != 0.0
             && let Some(s) = &mut self.session
         {
-            if ctrl && s.sim.player.creative {
+            if ctrl && s.sim.player.creative() {
                 let v = wheel_flight_speed(s.sim.player.flight_speed, y);
                 s.commands.push(InputCommand::SetFlightSpeed(v));
                 if let Some((_, wheeled)) = &mut s.fly_press {

@@ -53,7 +53,8 @@ pub(super) struct Session {
 }
 
 pub(super) enum OpenRequest {
-    Path(PathBuf, Option<bool>),
+    /// The world, and the game mode of a newly created one.
+    Path(PathBuf, Option<bta_world::Gamemode>),
 }
 
 impl LiveApp {
@@ -146,8 +147,8 @@ impl LiveApp {
     }
 
     pub(super) fn open(&mut self, req: OpenRequest) -> Result<()> {
-        let (opts, creative) = match req {
-            OpenRequest::Path(path, creative) => {
+        let (opts, gamemode) = match req {
+            OpenRequest::Path(path, gamemode) => {
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -160,13 +161,12 @@ impl LiveApp {
                         (WorldType::OverworldDefault, 0),
                     ),
                 };
-                (opts, creative)
+                (opts, gamemode)
             }
         };
         let mut world = app::open_world(&opts, Some(&self.assets))?;
-        if let Some(c) = creative {
-            world.sim.player.creative = c;
-            world.sim.player.flying = false;
+        if let Some(mode) = gamemode {
+            world.sim.start_new_world(mode);
         }
         self.cli = None;
         self.start_session(opts, world)
@@ -388,11 +388,16 @@ impl LiveApp {
         }
         // Death opens the game-over screen; a respawn closes it again.
         let dead = s.sim.player.dead;
+        let spectate = matches!(
+            s.sim.player.gamemode,
+            bta_world::Gamemode::Hardcore | bta_world::Gamemode::Spectator
+        );
         if dead && self.gui.top() != Some(&Screen::Death) {
             if self.gui.top() == Some(&Screen::Inventory) {
                 self.gui.pop();
                 self.close_inventory();
             }
+            self.gui.respawn_spectate = spectate;
             self.gui.push(Screen::Death);
             return Ok(());
         } else if !dead && self.gui.top() == Some(&Screen::Death) {

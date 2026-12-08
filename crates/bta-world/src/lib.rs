@@ -43,7 +43,7 @@ pub use bta_core::{
 pub use input::{InputCommand, InputFrame};
 pub use inventory::{Inventory, ItemStack};
 pub use item_data::ItemData;
-pub use player::{HeldObject, Player};
+pub use player::{Gamemode, HeldObject, Player};
 pub use seasons::SeasonState;
 pub use sim::{PlacementMode, Sim, SimEvent};
 pub use storage::WorldStorage;

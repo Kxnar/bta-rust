@@ -366,7 +366,7 @@ impl Sim {
                     && matches!(id, GRASS | 201 | DIRT | 210 | MUD) =>
             {
                 self.world.set_block(p, 700, u8::from(id == MUD));
-                if !self.player.creative {
+                if !self.player.creative() {
                     let max = self.registry.item_props(s.id).map_or_else(
                         || match s.id {
                             16418 => 64,
@@ -415,7 +415,7 @@ impl Sim {
             },
             _ => false,
         };
-        if planted && !self.player.creative {
+        if planted && !self.player.creative() {
             self.inventory.take_one();
         }
         planted
@@ -451,7 +451,7 @@ impl Sim {
         };
         let contents = s.bucket_contents();
         if let Some((Milk, n)) = contents {
-            if !self.player.creative {
+            if !self.player.creative() {
                 s.bucket_fill(Milk, n - 1);
                 self.inventory.slots[self.inventory.active_slot_index()] = Some(s);
             }
@@ -497,7 +497,7 @@ impl Sim {
                     0,
                 )
             {
-                if !self.player.creative {
+                if !self.player.creative() {
                     s.bucket_fill(state, n - 1);
                     self.inventory.slots[self.inventory.active_slot_index()] = Some(s);
                 }

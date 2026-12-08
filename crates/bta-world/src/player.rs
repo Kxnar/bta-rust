@@ -36,6 +36,87 @@ impl HeldObject {
         Tag::Compound(fields)
     }
 }
+/// `Gamemodes`: the five registered 8.0.1 game modes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Gamemode {
+    #[default]
+    Survival,
+    Creative,
+    Hardcore,
+    Adventure,
+    Spectator,
+}
+impl Gamemode {
+    /// `ScreenCreateWorld.GAMEMODES` order.
+    pub const CREATABLE: [Self; 4] = [
+        Self::Survival,
+        Self::Creative,
+        Self::Hardcore,
+        Self::Adventure,
+    ];
+    /// Registry key, as saved in the player's `Gamemode` string.
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Survival => "minecraft:gamemode/survival",
+            Self::Creative => "minecraft:gamemode/creative",
+            Self::Hardcore => "minecraft:gamemode/hardcore",
+            Self::Adventure => "minecraft:gamemode/adventure",
+            Self::Spectator => "minecraft:gamemode/spectator",
+        }
+    }
+    pub fn from_id(id: &str) -> Option<Self> {
+        [
+            Self::Survival,
+            Self::Creative,
+            Self::Hardcore,
+            Self::Adventure,
+            Self::Spectator,
+        ]
+        .into_iter()
+        .find(|m| m.id() == id)
+    }
+    /// `Gamemodes.getGamemodeByLegacyId`.
+    pub const fn from_legacy(id: i32) -> Option<Self> {
+        match id {
+            0 => Some(Self::Survival),
+            1 => Some(Self::Creative),
+            2 => Some(Self::Hardcore),
+            3 => Some(Self::Adventure),
+            4 => Some(Self::Spectator),
+            _ => None,
+        }
+    }
+    /// `Gamemode.getLanguageKey`.
+    pub const fn language_key(self) -> &'static str {
+        match self {
+            Self::Survival => "gamemode.survival",
+            Self::Creative => "gamemode.creative",
+            Self::Hardcore => "gamemode.hardcore",
+            Self::Adventure => "gamemode.adventure",
+            Self::Spectator => "gamemode.spectator",
+        }
+    }
+    /// `Gamemode.hasPlayerFlight`.
+    pub const fn has_player_flight(self) -> bool {
+        matches!(self, Self::Creative | Self::Spectator)
+    }
+    /// `Gamemode.hasInvulnerablePlayer`.
+    pub const fn invulnerable(self) -> bool {
+        matches!(self, Self::Creative | Self::Spectator)
+    }
+    /// `Gamemode.canInteract`.
+    pub const fn can_interact(self) -> bool {
+        !matches!(self, Self::Spectator)
+    }
+    /// `Gamemode.hasPermaDeath`.
+    pub const fn has_perma_death(self) -> bool {
+        matches!(self, Self::Hardcore)
+    }
+    /// `Gamemode.isProperToolNeededToMine`.
+    pub const fn proper_tool_needed(self) -> bool {
+        matches!(self, Self::Adventure)
+    }
+}
 #[derive(Clone, Debug)]
 pub struct Player {
     pub held_object: Option<HeldObject>,
@@ -45,7 +126,8 @@ pub struct Player {
     pub pitch: f32,
     pub grounded: bool,
     pub crouched: bool,
-    pub creative: bool,
+    /// `Player.gamemode` (WORLD-01..03).
+    pub gamemode: Gamemode,
     pub flying: bool,
     pub flight_speed: f32,
     pub flight_smoothness: f32,
@@ -82,6 +164,18 @@ pub struct Player {
     last_damage: i32,
 }
 impl Player {
+    /// `getGamemode() == Gamemodes.CREATIVE`.
+    pub fn creative(&self) -> bool {
+        self.gamemode == Gamemode::Creative
+    }
+    /// Switch between Creative and Survival, as the debug toggle does.
+    pub fn set_creative(&mut self, creative: bool) {
+        self.gamemode = if creative {
+            Gamemode::Creative
+        } else {
+            Gamemode::Survival
+        };
+    }
     pub(crate) fn swing_arm(&mut self) {
         self.swing_tick = 8;
     }
@@ -94,7 +188,7 @@ impl Player {
             pitch: 0.,
             grounded: false,
             crouched: false,
-            creative: false,
+            gamemode: Gamemode::Survival,
             flying: false,
             flight_speed: 0.5,
             flight_smoothness: 0.5,
@@ -151,7 +245,7 @@ impl Player {
         DVec3::new(-sy * cp, -sp, cy * cp)
     }
     pub(crate) fn reach(&self) -> f64 {
-        if self.creative { 6. } else { 4.5 }
+        if self.creative() { 6. } else { 4.5 }
     }
     pub fn underwater(&self, w: &World) -> bool {
         let eye = self.eye();
@@ -170,7 +264,7 @@ impl Player {
     pub(crate) fn blast_damage(&mut self, damage: i32, knockback: DVec3) {
         let protection = self.protection(3);
         self.hurt_with_armor(damage, Some(3));
-        if !self.creative {
+        if !self.creative() {
             self.velocity += knockback * (1. - f64::from(protection) * 0.5);
         }
     }
@@ -189,7 +283,7 @@ impl Player {
         self.hurt_with_armor(amount, None);
     }
     fn hurt_with_armor(&mut self, amount: i32, kind: Option<usize>) {
-        if self.dead || self.creative || amount <= 0 {
+        if self.dead || self.gamemode.invulnerable() || amount <= 0 {
             return;
         }
         let actual = if self.invulnerable_ticks > 10 {
@@ -316,7 +410,7 @@ impl Player {
         self.bob_velocity += (speed - self.bob_velocity) * 0.4;
         let feet = BlockPos::from_coords(self.position.to_array());
         let fluid = w.block(feet);
-        if self.creative || physics::is_on_ladder(w, self.position) || w.blocks.is_liquid(fluid) {
+        if self.creative() || physics::is_on_ladder(w, self.position) || w.blocks.is_liquid(fluid) {
             self.fall_distance = 0.;
         } else {
             if self.grounded {
@@ -394,7 +488,7 @@ impl Player {
                 }
             }
         }
-        if !self.creative && self.underwater(w) {
+        if !self.creative() && self.underwater(w) {
             self.air_supply -= 1;
             if self.air_supply <= -20 {
                 self.air_supply = 0;

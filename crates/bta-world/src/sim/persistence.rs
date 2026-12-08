@@ -7,6 +7,16 @@ use super::*;
 const PAUSE_SAVE_BATCH: usize = 7;
 
 impl Sim {
+    /// The end of `Minecraft.createAndStartWorld`: the player takes the chosen
+    /// game mode, and an Adventure player gets a wooden axe (WORLD-01/02).
+    pub fn start_new_world(&mut self, gamemode: crate::Gamemode) {
+        self.player.gamemode = gamemode;
+        self.player.flying = false;
+        if gamemode == crate::Gamemode::Adventure {
+            self.inventory
+                .insert(ItemStack::new(crate::ids::TOOL_AXE_WOOD, 1), &self.registry);
+        }
+    }
     /// Checkpoint terrain, moving entities and the active player to their native NBT records.
     pub fn save_dirty_chunks(&mut self) -> io::Result<()> {
         self.save_world_data()?;

@@ -163,7 +163,7 @@ impl Sim {
                     "1" | "creative" | "c" => true,
                     _ => return Err("Expected survival or creative"),
                 };
-                self.player.creative = creative;
+                self.player.set_creative(creative);
                 if !creative {
                     self.player.flying = false;
                 }

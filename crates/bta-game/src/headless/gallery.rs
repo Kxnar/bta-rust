@@ -98,11 +98,11 @@ pub(crate) fn render(
     put(30, block("sand"), 33);
     put(31, block("cobble_stone"), 64);
     put(32, block("glass"), 9);
-    sim.player.creative = true;
+    sim.player.set_creative(true);
 
     fn none(_: &mut Sim) {}
     fn survival(sim: &mut Sim) {
-        sim.player.creative = false;
+        sim.player.set_creative(false);
         sim.player.flying = false;
         sim.player.health = 13;
         sim.player.armor_points = 7;
@@ -110,7 +110,7 @@ pub(crate) fn render(
         sim.inventory.selected = 1;
     }
     fn creative_arm(sim: &mut Sim) {
-        sim.player.creative = true;
+        sim.player.set_creative(true);
         sim.inventory.selected = 8;
     }
     fn grass_in_hand(sim: &mut Sim) {
@@ -435,7 +435,7 @@ pub(crate) fn render(
     let fx = crate::present::effects::ClientEffects::new(&sim);
     let mut out = vec![];
     for s in shots {
-        sim.player.creative = true;
+        sim.player.set_creative(true);
         sim.player.flying = true;
         sim.player.health = 20;
         sim.player.armor_points = 0;

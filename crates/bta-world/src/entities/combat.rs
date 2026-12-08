@@ -213,7 +213,7 @@ impl Entities {
                 } else {
                     16.
                 }
-                || player.creative
+                || player.creative()
                 || player.dead
             {
                 return true;
@@ -330,7 +330,7 @@ impl Entities {
             );
             if retained
                 && (player.position.distance_squared(e.state.position) > 16. * 16.
-                    || player.creative
+                    || player.creative()
                     || player.dead)
             {
                 e.wander_step(w);

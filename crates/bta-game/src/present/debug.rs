@@ -106,7 +106,7 @@ pub(crate) fn collision_boxes(lines: &mut Lines, sim: &Sim, partial: f32) {
     for bounds in sim.debug_contact_boxes() {
         wire_box(lines, bounds, [0, 0, 255, 255]);
     }
-    let range = if sim.player.creative { 100. } else { 10. };
+    let range = if sim.player.creative() { 100. } else { 10. };
     let outlines = sim.debug_outlines(partial);
     let Some(local) = outlines.first() else {
         return;

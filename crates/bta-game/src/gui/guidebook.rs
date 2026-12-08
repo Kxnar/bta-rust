@@ -504,7 +504,7 @@ impl GuiState {
         let Some(it) = item else { return };
         if ctx.config.option_switch("hide_undiscovered_items", true)
             && let Some(sim) = ctx.sim
-            && !sim.player.creative
+            && !sim.player.creative()
             && let Some(item) = sim.registry.items.iter().find(|i| i.id == it.id)
             && sim
                 .stats()

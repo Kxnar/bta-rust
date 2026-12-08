@@ -504,7 +504,7 @@ fn test_wolf(row: &[&str], reg: &RegistryBundle) {
             );
         }
         "TAME" => {
-            sim.player.creative = true;
+            sim.player.set_creative(true);
             sim.inventory.slots[0] = Some(ItemStack::new(16480, 1));
             use_item(&mut sim);
             let e = wolf(&sim);

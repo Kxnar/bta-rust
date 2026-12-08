@@ -341,7 +341,10 @@ impl Sim {
             InputCommand::Respawn => {
                 if self.player.dead {
                     let armor = self.player.armor;
+                    // Minecraft.respawn carries the game mode over (WORLD-40).
+                    let gamemode = self.player.gamemode;
                     self.player = Player::new(self.respawn_position());
+                    self.player.gamemode = gamemode;
                     if self.rule("keepInventory") {
                         self.player.armor = armor;
                         self.player.refresh_armor();
@@ -363,8 +366,8 @@ impl Sim {
             }
             InputCommand::SelectHotbar(i) => self.inventory.select(i),
             InputCommand::ToggleGamemode => {
-                self.player.creative = !self.player.creative;
-                if !self.player.creative {
+                self.player.set_creative(!self.player.creative());
+                if !self.player.creative() {
                     self.player.flying = false;
                 }
             }
@@ -384,7 +387,7 @@ impl Sim {
             }
             InputCommand::WakeUp => self.wake_up(),
             InputCommand::ToggleFly | InputCommand::ToggleNoclip => {
-                if self.player.creative {
+                if self.player.gamemode.has_player_flight() {
                     self.player.flying = !self.player.flying;
                     self.player.velocity.y = 0.;
                 }
@@ -449,6 +452,10 @@ impl Sim {
     fn on_death(&mut self) {
         if !self.player.dead || self.death_processed {
             return;
+        }
+        // Player.onDeath: permanent death turns Hardcore into Spectator (WORLD-01).
+        if self.player.gamemode.has_perma_death() {
+            self.player.gamemode = crate::Gamemode::Spectator;
         }
         self.wake_up();
         self.dismount();
@@ -710,7 +717,7 @@ impl Sim {
         // BTA repeats a held creative click at ticksPerSecond / 5.
         let creative_click = self.creative_attack_repeat == 0;
         self.creative_attack_repeat =
-            if self.player.creative && input.attack_held && self.screen.is_none() {
+            if self.player.creative() && input.attack_held && self.screen.is_none() {
                 if creative_click {
                     3
                 } else {
@@ -725,7 +732,13 @@ impl Sim {
         } else {
             None
         };
-        if !self.player.dead && !self.player.sleeping && self.screen.is_none() && input.attack_held
+        // PlayerController: a Spectator (`!canInteract`) neither attacks nor mines.
+        let interact = self.player.gamemode.can_interact();
+        if interact
+            && !self.player.dead
+            && !self.player.sleeping
+            && self.screen.is_none()
+            && input.attack_held
         {
             if let Some((id, kind)) = actor {
                 self.mining = None;
@@ -734,7 +747,7 @@ impl Sim {
             } else if self.player.held_object.is_none()
                 && let Some(hit) = hit
             {
-                if self.player.creative {
+                if self.player.creative() {
                     if creative_click {
                         self.mine(hit, &mut events);
                     }
@@ -756,7 +769,11 @@ impl Sim {
             // `stopDestroyBlock` also counts the delay down.
             self.destroy_delay = self.destroy_delay.saturating_sub(1);
         }
-        if !self.player.dead && !self.player.sleeping && self.screen.is_none() && input.use_pressed
+        if interact
+            && !self.player.dead
+            && !self.player.sleeping
+            && self.screen.is_none()
+            && input.use_pressed
         {
             let carrying = self.player.held_object.is_some();
             let used = actor.is_some_and(|(id, kind)| self.use_actor(id, kind))

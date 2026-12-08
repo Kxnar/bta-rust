@@ -103,7 +103,7 @@ impl Sim {
                     self.mounted = Some(id);
                 } else if held.is_some_and(|s| s.id == 16457) {
                     data.insert("Saddle".into(), Tag::Byte(1));
-                    if !self.player.creative {
+                    if !self.player.creative() {
                         self.inventory.take_one();
                     }
                 } else {
@@ -127,7 +127,7 @@ impl Sim {
                     );
                 } else if let Some(s) = held.filter(|s| s.id == DYE) {
                     data.insert("Color".into(), Tag::Byte(15 - (s.meta as i8 & 15)));
-                    if !self.player.creative {
+                    if !self.player.creative() {
                         self.inventory.take_one();
                     }
                 } else {
@@ -139,7 +139,7 @@ impl Sim {
                     && held.is_some_and(|s| s.id == 16480)
                     && data.get("Angry") != Some(&Tag::Byte(1))
                 {
-                    if self.player.creative || self.drop_rng.next_int_bounded(3) == 0 {
+                    if self.player.creative() || self.drop_rng.next_int_bounded(3) == 0 {
                         if let Some(uuid) = owner {
                             data.insert("OwnerUUID_msb".into(), Tag::Long((uuid >> 64) as i64));
                             data.insert("OwnerUUID_lsb".into(), Tag::Long(uuid as i64));
@@ -150,7 +150,7 @@ impl Sim {
                         data.insert("Health".into(), Tag::Short(20));
                         self.particle(ParticleKind::Heart, self.player.eye() + self.player.look());
                     }
-                    if !self.player.creative {
+                    if !self.player.creative() {
                         self.inventory.take_one();
                     }
                 } else if tamed_wolf(data)
@@ -169,7 +169,7 @@ impl Sim {
                         _ => inventory::food_healing(item.id) as i16,
                     };
                     *hp = hp.saturating_add(heal).min(20);
-                    if !self.player.creative {
+                    if !self.player.creative() {
                         self.inventory.take_one();
                     }
                 } else if owned_wolf(data, owner) {
@@ -192,7 +192,7 @@ impl Sim {
                     );
                     data.insert("PushX".into(), Tag::Double(self.player.look().x));
                     data.insert("PushZ".into(), Tag::Double(self.player.look().z));
-                    if !self.player.creative {
+                    if !self.player.creative() {
                         self.inventory.take_one();
                     }
                 }
@@ -236,7 +236,7 @@ impl Sim {
                 .unwrap()
                 .insert("Type".into(), Tag::Int(cart));
         }
-        if !self.player.creative {
+        if !self.player.creative() {
             self.inventory.take_one();
         }
         true
@@ -285,7 +285,7 @@ impl Sim {
                 return true;
             }
             HANDCANNON_LOADED => {
-                let wear = item.meta.saturating_add(i16::from(!self.player.creative));
+                let wear = item.meta.saturating_add(i16::from(!self.player.creative()));
                 self.inventory.slots[self.inventory.active_slot_index()] =
                     (wear <= 100).then_some(ItemStack {
                         id: HANDCANNON_UNLOADED,
@@ -296,6 +296,7 @@ impl Sim {
                 Cannonball
             }
             16389 => {
+                let creative = self.player.creative();
                 let quiver = self.player.armor[1]
                     .iter_mut()
                     .chain(self.inventory.slots.iter_mut().flatten())
@@ -304,7 +305,7 @@ impl Sim {
                     let arrow = if q.id == QUIVER_GOLD {
                         PurpleArrow
                     } else {
-                        if !self.player.creative {
+                        if !creative {
                             q.meta += 1;
                         }
                         Arrow
@@ -325,7 +326,7 @@ impl Sim {
                     else {
                         return true;
                     };
-                    if !self.player.creative {
+                    if !self.player.creative() {
                         inventory::consume(&mut self.inventory.slots[index], 1);
                         self.damage_held(1);
                     }
@@ -368,7 +369,7 @@ impl Sim {
             .data_mut(id)
             .unwrap()
             .insert("BtaRustOwner".into(), Tag::Long(0));
-        if !self.player.creative && matches!(kind, Snowball | Egg | Pebble) {
+        if !self.player.creative() && matches!(kind, Snowball | Egg | Pebble) {
             self.inventory.take_one();
         }
         self.sounds
@@ -376,7 +377,7 @@ impl Sim {
         true
     }
     pub(super) fn damage_held(&mut self, damage: i16) {
-        if self.player.creative {
+        if self.player.creative() {
             return;
         }
         let i = self.inventory.active_slot_index();

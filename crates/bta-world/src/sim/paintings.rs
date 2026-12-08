@@ -153,7 +153,7 @@ impl Sim {
             data.insert("TileY".into(), Tag::Int(hit.pos.y));
             data.insert("TileZ".into(), Tag::Int(hit.pos.z));
         }
-        if !self.player.creative {
+        if !self.player.creative() {
             self.inventory.take_one();
         }
         true

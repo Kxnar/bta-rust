@@ -401,7 +401,7 @@ pub(crate) fn look_vector(yaw: f32, pitch: f32) -> Vec3 {
 /// Place the player so its eye sits at the camera position, looking along it.
 pub(crate) fn apply_camera(sim: &mut Sim, cam: Camera) {
     let eye = DVec3::from(cam.pos);
-    sim.player.creative = true;
+    sim.player.set_creative(true);
     sim.player.flying = true;
     sim.player.crouched = false;
     sim.player.velocity = DVec3::ZERO;

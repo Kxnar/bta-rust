@@ -70,7 +70,7 @@ impl Sim {
     }
 
     pub(crate) fn select_creative(&mut self, id: u16) -> bool {
-        if !self.player.creative
+        if !self.player.creative()
             || !self.world.blocks.palette.contains(&id)
             || self.inventory.selected >= 9
         {
@@ -167,17 +167,44 @@ impl Sim {
             false
         }
     }
+    /// `Gamemode.isProperToolNeededToMine` in `Player.getCurrentPlayerStrVsBlock`:
+    /// the held item's `getStrVsBlock` must beat 1.01 (1.51 for a sword).
+    fn adventure_needs_tool(&self, block: u16) -> bool {
+        if !self.player.gamemode.proper_tool_needed() {
+            return false;
+        }
+        let held = self.inventory.held();
+        // BlockLogic.getStrength only asks the player on a harvestable block.
+        if !crate::inventory::MiningProperties::for_block(&self.registry, block, held).harvestable {
+            return false;
+        }
+        let sword =
+            held.is_some_and(|s| matches!(s.id, 16395 | 16396 | 16400 | 16404 | 16411 | 16493));
+        let (strength, default) = if sword {
+            (if block == 620 { 15. } else { 1.5 }, 1.51) // 620: cobweb
+        } else {
+            let props = crate::inventory::MiningProperties::for_block(&self.registry, block, held);
+            (if held.is_some() { props.speed } else { 1. }, 1.01)
+        };
+        strength <= default
+    }
     pub(super) fn mine(&mut self, hit: RaycastHit, events: &mut Vec<SimEvent>) {
         let p = hit.pos;
         let id = self.world.block(p);
         let h = self.world.blocks.hardness(id);
-        if h < 0. && !self.player.creative {
+        if h < 0. && !self.player.creative() {
             self.mining = None;
             return;
         }
         // `PlayerController.continueDestroyBlock`: a strength of 1 breaks at once,
         // otherwise progress accumulates until it exceeds 1.
-        let strength = if self.player.creative || h == 0. {
+        let strength = if self.player.creative() {
+            1.
+        } else if self.adventure_needs_tool(id) {
+            // Player.getCurrentPlayerStrVsBlock returns 0 (WORLD-02); 0/0 stays
+            // below 1 in Java too, so even hardness-0 blocks never break.
+            0.
+        } else if h == 0. {
             1.
         } else {
             crate::inventory::MiningProperties::for_block(&self.registry, id, self.inventory.held())
@@ -206,7 +233,7 @@ impl Sim {
             return;
         }
         self.mining = None;
-        if !self.player.creative {
+        if !self.player.creative() {
             // The pause before the next block can be worked on.
             self.destroy_delay = match strength {
                 s if s >= 1. => 1,
@@ -253,7 +280,7 @@ impl Sim {
         }
         if self.world.set_block(p, AIR, 0) {
             if (280..=287).contains(&id)
-                && !self.player.creative
+                && !self.player.creative()
                 && self.rule("treecapitator")
                 && self.inventory.held().is_some_and(|s| {
                     matches!(
@@ -289,7 +316,7 @@ impl Sim {
                 center,
             );
             events.push(SimEvent::BlockBroken { pos: p, id });
-            if !self.player.creative {
+            if !self.player.creative() {
                 if let Some(stack) = crate::inventory::harvest_drop(
                     &self.registry,
                     id,
@@ -340,7 +367,7 @@ impl Sim {
         self.eat()
     }
     fn eat(&mut self) -> bool {
-        if self.player.creative
+        if self.player.creative()
             || self.player.dead
             || self.player.health + self.player.remaining_healing() >= 20
         {
@@ -432,7 +459,7 @@ impl Sim {
             {
                 self.world
                     .set_container(p, Container::Jukebox(Some(stack.id)));
-                if !self.player.creative {
+                if !self.player.creative() {
                     self.inventory.take_one();
                 }
                 self.sounds.push((
@@ -551,7 +578,7 @@ impl Sim {
         if matches!(stack.id, 16387 | 16529) {
             let pos = p.offset(hit.face);
             if self.world.block(pos) == AIR && self.world.set_block(pos, FIRE, 0) {
-                if !self.player.creative {
+                if !self.player.creative() {
                     let limit = self
                         .registry
                         .items
@@ -601,7 +628,7 @@ impl Sim {
         if !self.world.set_block(pos, OVERLAY_PEBBLES, meta) {
             return false;
         }
-        if !self.player.creative {
+        if !self.player.creative() {
             self.inventory.take_one();
         }
         events.push(SimEvent::BlockPlaced {
@@ -677,7 +704,7 @@ impl Sim {
         {
             if !physics::bounds_at(&self.world, p, id, data | 1).intersects(&self.player.bounds()) {
                 self.world.set_block(p, id, data | 1);
-                if !self.player.creative {
+                if !self.player.creative() {
                     self.inventory.take_one();
                 }
                 events.push(SimEvent::BlockPlaced { pos: p, id });
@@ -865,7 +892,7 @@ impl Sim {
             if (680..=683).contains(&id) {
                 self.join_chest(q, id, meta);
             }
-            if !self.player.creative {
+            if !self.player.creative() {
                 self.inventory.take_one();
             }
             events.push(SimEvent::BlockPlaced { pos: q, id });

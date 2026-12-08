@@ -198,7 +198,7 @@ fn tools_mining_levels_and_drops() {
 fn aimed_placement_torches_slabs_and_doors() {
     let mut s = Sim::new(flat()).unwrap();
     s.player.position = DVec3::new(4.5, 7., 4.5);
-    s.player.creative = true;
+    s.player.set_creative(true);
     let click = InputFrame {
         use_pressed: true,
         ..Default::default()

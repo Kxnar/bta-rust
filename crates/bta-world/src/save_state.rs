@@ -123,8 +123,15 @@ pub(crate) fn read_player(t: &Tag, player: &mut Player, inv: &mut Inventory) {
     }
     player.grounded = t.get_byte("OnGround") == Some(1);
     player.crouched = t.get_byte("Sneaking") == Some(1);
-    player.creative = t.get_string("Gamemode") == Some("minecraft:gamemode/creative");
-    player.flying = player.creative && t.get_byte("Noclip") == Some(1);
+    // Player.readAdditionalSaveData: a registry key, or a legacy integer id
+    // (SAVE-13); anything unresolved is Survival.
+    player.gamemode = match t.get("Gamemode") {
+        Some(Tag::String(id)) => crate::Gamemode::from_id(id),
+        Some(Tag::Int(id)) => crate::Gamemode::from_legacy(*id),
+        _ => None,
+    }
+    .unwrap_or_default();
+    player.flying = player.gamemode.has_player_flight() && t.get_byte("Noclip").unwrap_or(0) != 0;
     let offset = hotbar_offset(t);
     inv.hotbar_offset = offset as u8;
     inv.select((t.get_int("CurrentItem").unwrap_or(0).rem_euclid(36) - offset).rem_euclid(9) as u8);
@@ -193,13 +200,7 @@ pub(crate) fn write_player(old: &Tag, p: &Player, inv: &Inventory) -> Tag {
         ),
         ("CurrentItem", Tag::Int(i32::from(inv.selected) + offset)),
         ("HotbarOffset", Tag::Int(offset)),
-        (
-            "Gamemode",
-            Tag::String(format!(
-                "minecraft:gamemode/{}",
-                if p.creative { "creative" } else { "survival" }
-            )),
-        ),
+        ("Gamemode", Tag::String(p.gamemode.id().into())),
         ("Noclip", Tag::Byte(p.flying.into())),
         ("Sneaking", Tag::Byte(p.crouched.into())),
     ] {

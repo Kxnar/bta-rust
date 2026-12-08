@@ -892,7 +892,7 @@ fn live_survival_controls_and_items() {
             }
             "fly" => {
                 sim.player = Player::new(start);
-                sim.player.creative = true;
+                sim.player.set_creative(true);
                 sim.step(InputFrame {
                     forward: 1.,
                     jump: true,

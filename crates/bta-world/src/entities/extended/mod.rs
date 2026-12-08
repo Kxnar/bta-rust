@@ -320,7 +320,7 @@ impl Entities {
                 Mob(species) => {
                     if matches!(species, MobSpecies::Deer)
                         || player.position.distance_squared(p) > 16. * 16.
-                        || player.creative
+                        || player.creative()
                         || player.dead
                     {
                         e.wander_step(world);

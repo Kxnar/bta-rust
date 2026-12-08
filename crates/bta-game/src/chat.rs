@@ -174,13 +174,13 @@ pub(crate) fn execute(line: &str, player: &str, sim: &mut Sim) -> CommandOutput 
             let want = match args.get(1).map(|s| s.to_ascii_lowercase()) {
                 Some(m) if matches!(m.as_str(), "0" | "s" | "survival") => false,
                 Some(m) if matches!(m.as_str(), "1" | "c" | "creative") => true,
-                None => !sim.player.creative,
+                None => !sim.player.creative(),
                 _ => return CommandOutput::error("Usage: /gamemode <survival|creative>"),
             };
             let label = if want { "Creative" } else { "Survival" };
             CommandOutput {
                 lines: vec![format!("Set own game mode to {label} Mode")],
-                commands: if want != sim.player.creative {
+                commands: if want != sim.player.creative() {
                     vec![InputCommand::ToggleGamemode]
                 } else {
                     vec![]
@@ -345,7 +345,7 @@ mod tests {
         );
         assert!(execute("/nope", "Steve", &mut sim).lines[0].starts_with("§4"));
         let out = execute("/gamemode creative", "Steve", &mut sim);
-        assert_eq!(out.commands.len(), usize::from(!sim.player.creative));
+        assert_eq!(out.commands.len(), usize::from(!sim.player.creative()));
         execute("/weather rain 10", "Steve", &mut sim);
         assert_eq!(sim.weather().current, Weather::Rain);
         assert_eq!(complete("/we", 0, None).as_deref(), Some("/weather"));

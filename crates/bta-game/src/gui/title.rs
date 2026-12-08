@@ -8,7 +8,7 @@ use super::{
 use crate::config::{PrismWorldSummary, WorldSummary};
 use bta_assets::PreparedAssets;
 use bta_render::UiSprite;
-use bta_world::WorldType;
+use bta_world::{Gamemode, WorldType};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -67,7 +67,6 @@ pub(crate) struct CreateForm {
     pub(crate) name: String,
     pub(crate) seed: String,
     pub(crate) world_type: WorldType,
-    pub(crate) creative: bool,
     pub(crate) cheats: bool,
     pub(crate) focus: u8,
     /// `Survival`, `Creative`, `Hardcore`, `Adventure`.
@@ -84,13 +83,19 @@ impl Default for CreateForm {
             name: String::new(),
             seed: String::new(),
             world_type: WorldType::OverworldDefault,
-            creative: false,
             cheats: false,
             focus: 0,
             mode: 0,
             seed_hint: 0,
             rules: [true, true, true, true],
         }
+    }
+}
+
+impl CreateForm {
+    /// The selected `ScreenCreateWorld.GAMEMODES` entry.
+    pub(crate) fn gamemode(&self) -> Gamemode {
+        Gamemode::CREATABLE[usize::from(self.mode.min(3))]
     }
 }
 
@@ -571,17 +576,16 @@ impl GuiState {
         const MODES: [&str; 4] = ["Survival", "Creative", "Hardcore", "Adventure"];
         let mode = MODES[usize::from(self.form.mode.min(3))];
         if ui.button([x, 124.0, 98.0, 20.0], &format!("Mode: {mode}"), true) {
+            // ScreenCreateWorld.buttonClicked: the next mode, with cheats reset
+            // to whether it is Creative (WORLD-08).
             self.form.mode = (self.form.mode + 1) % 4;
-            self.form.creative = self.form.mode == 1;
-            if self.form.mode == 1 {
-                self.form.cheats = true;
-            }
+            self.form.cheats = self.form.gamemode() == Gamemode::Creative;
         }
         let cheats = if self.form.cheats { "ON" } else { "OFF" };
         if ui.button(
             [x + 102.0, 124.0, 98.0, 20.0],
             &format!("Cheats: {cheats}"),
-            self.form.mode != 2,
+            true,
         ) {
             self.form.cheats = !self.form.cheats;
         }
@@ -599,7 +603,7 @@ impl GuiState {
                 name,
                 seed,
                 world_type: self.form.world_type,
-                creative: self.form.mode == 1,
+                gamemode: self.form.gamemode(),
                 cheats: self.form.cheats,
             });
             self.form.seed_hint = 0;

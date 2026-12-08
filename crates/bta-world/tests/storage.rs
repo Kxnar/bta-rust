@@ -219,7 +219,7 @@ fn sim_checkpoint_roundtrip() -> io::Result<()> {
     let mut sim = Sim::new(World::open_save_dir(&tmp.0)?)?;
     assert_eq!(sim.player.position, pos);
     assert_eq!(sim.player.yaw, 37.);
-    assert!(sim.player.creative);
+    assert!(sim.player.creative());
     assert_eq!(sim.inventory.held(), Some(ItemStack::new(LOG_OAK, 64)));
     assert_eq!(sim.seasons.time, time);
     assert_eq!(

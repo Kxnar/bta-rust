@@ -566,7 +566,7 @@ impl Menu<'_> {
             return;
         }
         if button == Button::Middle {
-            if self.sim.player.creative
+            if self.sim.player.creative()
                 && self.st.cursor.is_none()
                 && let Some(s) = self.get(slot)
             {

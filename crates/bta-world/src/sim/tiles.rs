@@ -563,7 +563,7 @@ impl Sim {
         if !self.world.set_block(p, painted, meta) {
             return true;
         }
-        if !self.player.creative {
+        if !self.player.creative() {
             if brush.meta & 127 >= 64 {
                 brush.set_brush_color(None);
             } else {

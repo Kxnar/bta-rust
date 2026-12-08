@@ -104,7 +104,7 @@ pub(super) fn tick_projectile(
         .filter(|(id, _, _)| Some(*id) != owner || e.age >= 5)
         .filter_map(|(id, k, b)| Some((clip(*b)?, *id, *k)))
         .min_by(|a, b| a.0.total_cmp(&b.0));
-    let player_hit = (!player.creative && !player.dead && (owner != Some(0) || e.age >= 5))
+    let player_hit = (!player.creative() && !player.dead && (owner != Some(0) || e.age >= 5))
         .then(|| clip(player.bounds()))
         .flatten();
     let damage = match kind {

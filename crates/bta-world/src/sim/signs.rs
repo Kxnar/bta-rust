@@ -37,7 +37,7 @@ impl Sim {
                     units <= 15
                 })
                 .collect();
-            if self.player.creative {
+            if self.player.creative() {
                 clipped
             } else {
                 strip_sign_colors(&clipped)
@@ -115,7 +115,7 @@ impl Sim {
             }
             _ => return false,
         };
-        if !self.player.creative {
+        if !self.player.creative() {
             let slot = self.inventory.active_slot_index();
             inventory::consume(&mut self.inventory.slots[slot], consumed);
         }
@@ -167,7 +167,7 @@ impl Sim {
                 fields.insert("OwnerUUID_lsb".into(), Tag::Long(owner as i64));
                 self.world.restore_tile(pos, Tag::Compound(fields));
             }
-            if !self.player.creative {
+            if !self.player.creative() {
                 self.inventory.take_one();
             }
             self.sign_editor = Some(pos);

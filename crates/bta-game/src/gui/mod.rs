@@ -128,7 +128,7 @@ pub(crate) enum Action {
         name: String,
         seed: i64,
         world_type: WorldType,
-        creative: bool,
+        gamemode: bta_world::Gamemode,
         cheats: bool,
     },
     Resume,
@@ -203,6 +203,9 @@ pub(crate) struct GuiState {
     pub(crate) sign: Option<SignEdit>,
     /// Player score shown on the pause and game-over screens (`PlayerLocal.getScore`).
     pub(crate) score: i32,
+    /// `ScreenGameOver.init`: a Hardcore or Spectator player's respawn button
+    /// reads "Spectate".
+    pub(crate) respawn_spectate: bool,
     pub(crate) pause_saving_since: Option<Instant>,
     /// Wall-clock origin for GUI animations (caret blink, splash pulse).
     epoch: Instant,
@@ -240,6 +243,7 @@ impl Default for GuiState {
             achievements: achievements::Achievements::default(),
             sign: None,
             score: 0,
+            respawn_spectate: false,
             pause_saving_since: None,
             epoch: Instant::now(),
             button_clicked: false,
