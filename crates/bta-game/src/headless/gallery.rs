@@ -428,13 +428,7 @@ pub(crate) fn render(
         machine_pos(4),
         bta_world::containers::Container::Flag {
             pixels,
-            colors: [1i16, 11, 4].map(|m| {
-                dye.map(|id| ItemStack {
-                    id,
-                    count: 1,
-                    meta: m,
-                })
-            }),
+            colors: [1i16, 11, 4].map(|m| dye.map(|id| ItemStack::with_meta(id, 1, m))),
             flipped: true,
         },
     );

@@ -324,10 +324,7 @@ impl Container {
                 if let Some(s) = filter {
                     fields.insert(
                         "item".into(),
-                        Tag::Compound(crate::save_state::write_stack(
-                            *s,
-                            old.and_then(|t| t.get("item")),
-                        )),
+                        Tag::Compound(crate::save_state::write_stack(*s)),
                     );
                 } else {
                     fields.remove("item");
@@ -354,18 +351,11 @@ impl Container {
             }
             Self::Statue { pose, armor, held } => {
                 fields.insert("Pose".into(), Tag::Byte(*pose as i8));
-                let previous = old
-                    .and_then(|tag| tag.get_list("Armor"))
-                    .unwrap_or_default();
                 let items = armor
                     .iter()
                     .enumerate()
                     .filter_map(|(slot, item)| {
-                        let item = (*item)?;
-                        let original = previous
-                            .iter()
-                            .find(|tag| tag.get_byte("Slot") == Some(slot as i8));
-                        let mut entry = crate::save_state::write_stack(item, original);
+                        let mut entry = crate::save_state::write_stack((*item)?);
                         entry.insert("Slot".into(), Tag::Byte(slot as i8));
                         Some(Tag::Compound(entry))
                     })
@@ -378,10 +368,9 @@ impl Container {
                     },
                 );
                 if let Some(item) = held {
-                    let original = old.and_then(|tag| tag.get("HeldItem"));
                     fields.insert(
                         "HeldItem".into(),
-                        Tag::Compound(crate::save_state::write_stack(*item, original)),
+                        Tag::Compound(crate::save_state::write_stack(*item)),
                     );
                 } else {
                     fields.remove("HeldItem");
@@ -422,11 +411,7 @@ impl Container {
                 .into_iter()
                 .enumerate()
                 .filter_map(|(slot, s)| {
-                    let s = s?;
-                    let prev = old
-                        .and_then(|t| t.get_list("Items"))
-                        .and_then(|v| v.iter().find(|t| t.get_byte("Slot") == Some(slot as i8)));
-                    let mut v = crate::save_state::write_stack(s, prev);
+                    let mut v = crate::save_state::write_stack(s?);
                     v.insert("Slot".into(), Tag::Byte(slot as i8));
                     Some(Tag::Compound(v))
                 })
@@ -504,8 +489,8 @@ fn basket_data_matters(entry: &Tag) -> bool {
         })
 }
 
-pub(crate) fn add_basket_stack(entries: &mut Vec<Tag>, stack: ItemStack, original: Option<&Tag>) {
-    let mut fields = crate::save_state::write_stack(stack, original);
+pub(crate) fn add_basket_stack(entries: &mut Vec<Tag>, stack: ItemStack) {
+    let mut fields = crate::save_state::write_stack(stack);
     fields.remove("Expanded");
     fields.remove("Slot");
     fields

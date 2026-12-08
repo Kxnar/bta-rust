@@ -237,17 +237,13 @@ impl Entities {
     }
     /// Offer every dropped item stack inside `area` to `take`, which returns how
     /// many items it accepted; fully taken item entities are removed.
-    pub(crate) fn absorb_dropped(
-        &mut self,
-        area: Aabb,
-        mut take: impl FnMut(ItemStack, Option<&Tag>) -> u16,
-    ) {
+    pub(crate) fn absorb_dropped(&mut self, area: Aabb, mut take: impl FnMut(ItemStack) -> u16) {
         for e in &mut self.list {
             if !area.intersects(&e.bounds()) || e.basket_pickup_delay != 0 {
                 continue;
             }
             if let EntityKind::Dropped(stack) = &mut e.state.kind {
-                let n = take(*stack, e.original.get("Item")).min(stack.count);
+                let n = take(*stack).min(stack.count);
                 stack.count -= n;
             }
         }

@@ -279,13 +279,10 @@ impl Entities {
                                 let EntityKind::Dropped(target) = &mut other.state.kind else {
                                     continue;
                                 };
-                                if target.id == stack.id
-                                    && target.meta == stack.meta
+                                if target.can_stack_with(*stack)
                                     && target.count < limit
                                     && e.state.position.distance_squared(other.state.position)
                                         <= 2.25
-                                    && e.original.get("Item").and_then(|t| t.get("Data"))
-                                        == other.original.get("Item").and_then(|t| t.get("Data"))
                                 {
                                     let n = stack.count.min(limit - target.count);
                                     target.count += n;
@@ -859,7 +856,7 @@ impl Entity {
                 MobKind::Chicken => "chicken",
             },
             EntityKind::Dropped(s) => {
-                let item = save_state::write_stack(s, t.get("Item"));
+                let item = save_state::write_stack(s);
                 t.insert("Item".into(), Tag::Compound(item));
                 t.insert("Age".into(), Tag::Short(self.age.min(32767) as i16));
                 t.insert("Lifetime".into(), Tag::Int(self.lifetime as i32));

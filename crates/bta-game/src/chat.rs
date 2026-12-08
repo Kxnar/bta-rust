@@ -247,23 +247,11 @@ pub(crate) fn execute(line: &str, player: &str, sim: &mut Sim) -> CommandOutput 
             let mut left = count;
             while left > 0 {
                 let n = left.min(64);
-                let rest = sim.inventory.insert(
-                    ItemStack {
-                        id: item,
-                        count: n,
-                        meta,
-                    },
-                    &reg,
-                );
+                let rest = sim
+                    .inventory
+                    .insert(ItemStack::with_meta(item, n, meta), &reg);
                 if rest > 0 {
-                    crate::gui::menu::drop_stack(
-                        sim,
-                        ItemStack {
-                            id: item,
-                            count: rest,
-                            meta,
-                        },
-                    );
+                    crate::gui::menu::drop_stack(sim, ItemStack::with_meta(item, rest, meta));
                 }
                 left -= n;
             }

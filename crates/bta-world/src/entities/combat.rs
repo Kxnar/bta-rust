@@ -133,7 +133,7 @@ impl Entities {
                             0
                         };
                         self.spawn(
-                            EntityKind::Dropped(ItemStack { id, meta, count: 1 }),
+                            EntityKind::Dropped(ItemStack::with_meta(id, 1, meta)),
                             position,
                             DVec3::Y * 0.2,
                         );

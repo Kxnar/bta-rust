@@ -90,19 +90,19 @@ impl Sim {
             id => id,
         };
         self.drop_stack(
-            ItemStack {
-                id: if block == BASKET {
+            ItemStack::with_meta(
+                if block == BASKET {
                     BASKET_ITEM
                 } else {
                     block_item(&self.registry, block)
                 },
-                count: 1,
-                meta: if block == 683 {
+                1,
+                if block == 683 {
                     i16::from(held.meta & 0xf0)
                 } else {
                     0
                 },
-            },
+            ),
             self.player.eye(),
             DVec3::Y * 0.1,
         );

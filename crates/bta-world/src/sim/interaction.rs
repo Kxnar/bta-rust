@@ -59,10 +59,12 @@ impl Sim {
         self.player
             .held_object
             .as_ref()
-            .map(|held| ItemStack {
-                id: block_item(&self.registry, held.block),
-                meta: i16::from(held.meta),
-                count: 1,
+            .map(|held| {
+                ItemStack::with_meta(
+                    block_item(&self.registry, held.block),
+                    1,
+                    i16::from(held.meta),
+                )
             })
             .or_else(|| self.inventory.held())
     }
@@ -267,11 +269,11 @@ impl Sim {
             {
                 let mut q = p.offset(Direction::Up);
                 while self.world.block(q) == id {
-                    let stack = ItemStack {
-                        id: block_item(&self.registry, id),
-                        meta: self.world.meta(q) as i16,
-                        count: 1,
-                    };
+                    let stack = ItemStack::with_meta(
+                        block_item(&self.registry, id),
+                        1,
+                        self.world.meta(q) as i16,
+                    );
                     self.world.set_block(q, AIR, 0);
                     self.drop_stack(stack, effects::center(q), DVec3::Y * 0.12);
                     events.push(SimEvent::BlockBroken { pos: q, id });

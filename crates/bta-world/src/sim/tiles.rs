@@ -309,7 +309,7 @@ impl Sim {
                 let n = remaining.min(limit) as u16;
                 let rest = self
                     .inventory
-                    .insert(ItemStack { id, meta, count: n }, &self.registry);
+                    .insert(ItemStack::with_meta(id, n, meta), &self.registry);
                 remaining -= u32::from(n - rest);
                 if rest > 0 {
                     break;
@@ -395,7 +395,7 @@ impl Sim {
             max_z: origin.z + 1.,
         };
         let mut changed = false;
-        self.entities.absorb_dropped(area, |stack, original| {
+        self.entities.absorb_dropped(area, |stack| {
             let units = u64::from(self.world.blocks.basket_unit_cost(stack.id));
             let n = (containers::BASKET_CAPACITY.saturating_sub(used) / units)
                 .min(u64::from(stack.count)) as u16;
@@ -403,7 +403,7 @@ impl Sim {
                 return 0;
             }
             *elem_tag = 10; // Native empty lists can have TAG_End as their element type.
-            containers::add_basket_stack(items, ItemStack { count: n, ..stack }, original);
+            containers::add_basket_stack(items, ItemStack { count: n, ..stack });
             used += u64::from(n) * units;
             changed = true;
             n

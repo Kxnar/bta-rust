@@ -800,11 +800,7 @@ fn live_survival_controls_and_items() {
     let start = DVec3::new(8.5, 80.5, 8.5);
     let mut inv = Inventory::default();
     for (i, slot) in inv.slots.iter_mut().enumerate() {
-        *slot = Some(ItemStack {
-            id: FOOD_APPLE,
-            count: 1,
-            meta: i as i16,
-        });
+        *slot = Some(ItemStack::with_meta(FOOD_APPLE, 1, i as i16));
     }
     inv.select(3);
     let mut cycles = 0;
@@ -992,11 +988,7 @@ fn live_survival_controls_and_items() {
             }
             "load" | "fire" => {
                 if row[0] == "load" {
-                    sim.inventory.slots[0] = Some(ItemStack {
-                        id: HANDCANNON_UNLOADED,
-                        count: 1,
-                        meta: 6,
-                    });
+                    sim.inventory.slots[0] = Some(ItemStack::with_meta(HANDCANNON_UNLOADED, 1, 6));
                     sim.inventory.slots[2] = Some(ItemStack::new(CHARGE_EXPLOSIVE, 1));
                 }
                 use_item(&mut sim);

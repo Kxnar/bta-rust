@@ -46,18 +46,20 @@ fn roll(r: &mut JavaRandom, dispenser: bool) -> Option<ItemStack> {
     for &(id, weight, lo, hi, low_meta, high_meta) in table {
         choice -= weight;
         if choice <= 0. {
-            return (id != 0).then(|| ItemStack {
-                id,
-                count: (if hi > lo {
-                    lo + r.next_int_bounded(hi - lo + 1)
-                } else {
-                    lo
-                }) as u16,
-                meta: (if high_meta > low_meta {
-                    low_meta + r.next_int_bounded(high_meta - low_meta + 1)
-                } else {
-                    0
-                }) as i16,
+            return (id != 0).then(|| {
+                ItemStack::with_meta(
+                    id,
+                    (if hi > lo {
+                        lo + r.next_int_bounded(hi - lo + 1)
+                    } else {
+                        lo
+                    }) as u16,
+                    (if high_meta > low_meta {
+                        low_meta + r.next_int_bounded(high_meta - low_meta + 1)
+                    } else {
+                        0
+                    }) as i16,
+                )
             });
         }
     }
@@ -76,7 +78,7 @@ impl Labyrinth<'_, '_> {
             .into_iter()
             .enumerate()
             .filter_map(|(slot, item)| {
-                let mut fields = crate::save_state::write_stack(item?, None);
+                let mut fields = crate::save_state::write_stack(item?);
                 fields.insert("Slot".into(), Tag::Byte(slot as i8));
                 Some(Tag::Compound(fields))
             })
@@ -265,7 +267,7 @@ impl Labyrinth<'_, '_> {
         self.c.put(p, 1020, meta);
         self.c.put(p + IVec3::Y, 1021, meta);
         let (id, slot) = if self.cold { (16527, 3) } else { (16501, 1) };
-        let mut armor = crate::save_state::write_stack(ItemStack::new(id, 1), None);
+        let mut armor = crate::save_state::write_stack(ItemStack::new(id, 1));
         armor.insert("Slot".into(), Tag::Byte(slot));
         let mut fields = entity("minecraft:statue_stone", self.c.world_pos(p));
         fields.insert("Pose".into(), Tag::Byte(5));

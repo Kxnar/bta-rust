@@ -584,11 +584,7 @@ fn native_hotbar_sleep_score_and_tile_checkpoint() -> io::Result<()> {
     sim.execute_command("/gamerule doMobSpawning false");
     sim.player.position = DVec3::new(4.5, 7., 4.5);
     for (i, slot) in sim.inventory.slots.iter_mut().enumerate() {
-        *slot = Some(ItemStack {
-            id: STONE,
-            count: (i + 1) as u16,
-            meta: 0,
-        });
+        *slot = Some(ItemStack::with_meta(STONE, (i + 1) as u16, 0));
     }
     sim.inventory.select(2);
     sim.inventory.cycle_hotbar_row(true);

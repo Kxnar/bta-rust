@@ -18,11 +18,7 @@ fn spec(s: &str) -> ItemStackSpec {
 fn stack(s: &str) -> Option<ItemStack> {
     (s != "-").then(|| {
         let st = spec(s);
-        ItemStack {
-            id: st.id.parse().unwrap(),
-            count: st.amount,
-            meta: st.meta,
-        }
+        ItemStack::with_meta(st.id.parse().unwrap(), st.amount, st.meta)
     })
 }
 fn registry() -> RegistryBundle {

@@ -84,27 +84,30 @@ impl ItemStack {
     /// and `Data` tag: bucket `State`/`Charges` and paintbrush `Color` live in
     /// the compact metadata so the stack keeps its identity through every copy.
     pub fn from_item_data(id: u16, count: u16, damage: i16, data: Option<&Tag>) -> Self {
-        let mut stack = Self {
-            id,
-            count,
-            meta: damage,
-        };
-        if id == crate::ids::PAINTBRUSH {
-            let color = data
-                .and_then(|v| v.get_int("Color"))
-                .filter(|v| *v >= 0)
-                .map(|v| v as u8);
-            stack.set_brush_color(color);
-        }
-        if stack.bucket_capacity() > 0
-            && let Some(data) = data
-            && let Some(state) = data.get_string("State").and_then(BucketContent::from_key)
+        let mut stack = Self::with_meta(id, count, damage);
+        // Item.getDefaultTag is an empty compound for every 8.0.1 item.
+        let mut rest = data.and_then(Tag::as_compound).cloned().unwrap_or_default();
+        normalize_display_tags(&mut rest);
+        if id == crate::ids::PAINTBRUSH
+            && let Some(Tag::Int(color)) = rest.remove("Color")
         {
-            stack.bucket_fill(
-                state,
-                data.get_int("Charges").unwrap_or(0).clamp(0, 255) as u8,
-            );
+            stack.set_brush_color((color >= 0).then_some(color as u8));
         }
+        let state = match rest.get("State") {
+            Some(Tag::String(key)) => BucketContent::from_key(key),
+            _ => None,
+        };
+        if stack.bucket_capacity() > 0
+            && let Some(state) = state
+        {
+            let charges = match rest.remove("Charges") {
+                Some(Tag::Int(n)) => n.clamp(0, 255) as u8,
+                _ => 0,
+            };
+            rest.remove("State");
+            stack.bucket_fill(state, charges);
+        }
+        stack.data = crate::ItemData::intern(rest);
         stack
     }
 
@@ -118,10 +121,10 @@ impl ItemStack {
         Self::from_item_data(def.id, u16::from(def.count.max(1)), def.meta, data.as_ref())
     }
 
-    /// `ItemStack.getData()` as far as the compact stack carries it: the bucket
-    /// `State`/`Charges` and paintbrush `Color` (empty for untagged stacks).
+    /// `ItemStack.getData()`: the opaque compound plus the bucket
+    /// `State`/`Charges` and paintbrush `Color` decoded into the metadata.
     pub fn item_data(self) -> Compound {
-        let mut data = Compound::new();
+        let mut data = Compound::clone(&self.data.get());
         if let Some((state, charges)) = self.bucket_contents() {
             data.insert("State".into(), Tag::String(state.key().into()));
             data.insert("Charges".into(), Tag::Int(i32::from(charges)));
@@ -163,11 +166,7 @@ impl ItemStack {
     pub fn bucket_icon_variants() -> Vec<(Self, String)> {
         let mut out = Vec::new();
         for id in [16562, 16563] {
-            let base = Self {
-                id,
-                count: 1,
-                meta: 0,
-            };
+            let base = Self::new(id, 1);
             for state in BucketContent::ALL {
                 for charges in 1..=base.bucket_capacity() {
                     let mut s = base;
@@ -179,5 +178,24 @@ impl ItemStack {
             }
         }
         out
+    }
+}
+
+/// `ItemStack.readFromNBT`: drop a custom `color`/`name` without its override
+/// flag, and an override flag without its value.
+fn normalize_display_tags(data: &mut Compound) {
+    let flag = |data: &Compound, key: &str| matches!(data.get(key), Some(Tag::Byte(v)) if *v != 0);
+    if data.contains_key("color") && !flag(data, "overrideColor") {
+        data.remove("color");
+    }
+    if data.contains_key("name") && !flag(data, "overrideName") {
+        data.remove("name");
+    }
+    if flag(data, "overrideColor") && !data.contains_key("color") {
+        data.remove("overrideColor");
+    }
+    let named = matches!(data.get("name"), Some(Tag::String(n)) if !n.is_empty());
+    if flag(data, "overrideName") && !named {
+        data.remove("overrideName");
     }
 }

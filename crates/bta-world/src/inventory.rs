@@ -5,6 +5,10 @@ pub struct ItemStack {
     pub id: u16,
     pub count: u16,
     pub meta: i16,
+    /// The stack's opaque `Data` compound (SAVE-01). Bucket contents and the
+    /// paintbrush colour are decoded into `meta` and are not part of it.
+    #[serde(skip)]
+    pub data: crate::ItemData,
 }
 impl ItemStack {
     /// Keep the Java dye tag alongside durability in the compact runtime stack.
@@ -28,7 +32,23 @@ impl ItemStack {
     }
 
     pub fn new(id: u16, count: u16) -> Self {
-        Self { id, count, meta: 0 }
+        Self::with_meta(id, count, 0)
+    }
+
+    /// A stack with the item's default (empty) `Data` compound.
+    pub const fn with_meta(id: u16, count: u16, meta: i16) -> Self {
+        Self {
+            id,
+            count,
+            meta,
+            data: crate::ItemData::NONE,
+        }
+    }
+
+    /// `ItemStack.canStackWith` for a non-null stack: same item, metadata and
+    /// `Data` compound.
+    pub fn can_stack_with(self, other: Self) -> bool {
+        self.id == other.id && self.meta == other.meta && self.data == other.data
     }
 }
 pub fn block_item(reg: &RegistryBundle, block: u16) -> u16 {
@@ -82,11 +102,7 @@ pub fn resolve(reg: &RegistryBundle, s: &ItemStackSpec) -> Option<ItemStack> {
                 .find(|b| b.namespace_id == s.id)
                 .map(|b| block_item(reg, b.id))
         })?;
-    Some(ItemStack {
-        id,
-        count: s.amount,
-        meta: s.meta,
-    })
+    Some(ItemStack::with_meta(id, s.amount, s.meta))
 }
 pub(crate) fn required(
     reg: &RegistryBundle,
@@ -132,7 +148,7 @@ pub(crate) fn put(slot: &mut Option<ItemStack>, item: &mut ItemStack, limit: u16
         return;
     }
     let old = slot.get_or_insert(ItemStack { count: 0, ..*item });
-    if old.id == item.id && old.meta == item.meta {
+    if old.can_stack_with(*item) {
         let n = limit.saturating_sub(old.count).min(item.count);
         old.count += n;
         item.count -= n;
@@ -783,11 +799,11 @@ pub(crate) fn harvest_drop(
         590..=599 => [DOOR_OAK, 16458, 16532, 16533, 16537][usize::from((block - 590) / 2)],
         _ => block,
     };
-    Some(ItemStack {
-        id: if id < 16384 { block_item(reg, id) } else { id },
+    Some(ItemStack::with_meta(
+        if id < 16384 { block_item(reg, id) } else { id },
         count,
         meta,
-    })
+    ))
 }
 
 pub(crate) fn ticks_per_heal(id: u16) -> u8 {

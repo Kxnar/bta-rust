@@ -73,60 +73,21 @@ pub(crate) fn stack(t: &Tag) -> Option<ItemStack> {
     );
     Some(stack)
 }
-pub(crate) fn write_stack(s: ItemStack, original: Option<&Tag>) -> Compound {
-    let mut fields = original
-        .filter(|t| {
-            t.get_short("id") == Some(s.id as i16)
-                && (s.id == crate::ids::PAINTBRUSH
-                    || s.bucket_capacity() > 0
-                    || t.get_short("Damage").unwrap_or(0) == s.meta)
-        })
-        .and_then(Tag::as_compound)
-        .cloned()
-        .unwrap_or_default();
-    let mut damage = s.meta;
-    if s.id == crate::ids::PAINTBRUSH {
-        damage = s.meta & 127;
-        let mut data = fields
-            .remove("Data")
-            .and_then(|v| v.as_compound().cloned())
-            .unwrap_or_default();
-        if let Some(color) = s.brush_color() {
-            data.insert("Color".into(), Tag::Int(color.into()));
-        } else {
-            data.remove("Color");
-        }
-        if !data.is_empty() {
-            fields.insert("Data".into(), Tag::Compound(data));
-        }
-    }
-    if s.bucket_capacity() > 0 {
-        let mut data = fields
-            .remove("Data")
-            .and_then(|v| v.as_compound().cloned())
-            .unwrap_or_default();
-        if let Some((state, charges)) = s.bucket_contents() {
-            data.insert("State".into(), Tag::String(state.key().into()));
-            data.insert("Charges".into(), Tag::Int(i32::from(charges)));
-            damage = 0;
-        } else if data.get("State").is_some_and(
-            |v| matches!(v,Tag::String(k) if crate::bucket::BucketContent::from_key(k).is_some()),
-        ) {
-            data.remove("State");
-            data.remove("Charges");
-        }
-        if !data.is_empty() {
-            fields.insert("Data".into(), Tag::Compound(data));
-        }
-    }
+/// `ItemStack.writeToNBT`: a fresh compound with the stack's own `Data`.
+pub(crate) fn write_stack(s: ItemStack) -> Compound {
+    let mut fields = Compound::new();
     for (key, v) in [
         ("id", Tag::Short(s.id as i16)),
-        ("Damage", Tag::Short(damage)),
         ("Count", Tag::Byte(s.count.clamp(1, 127) as i8)),
+        ("Damage", Tag::Short(s.native_damage())),
         ("Expanded", Tag::Byte(1)),
         ("Version", Tag::Int(19135)),
     ] {
         fields.insert(key.into(), v);
+    }
+    let data = s.item_data();
+    if !data.is_empty() {
+        fields.insert("Data".into(), Tag::Compound(data));
     }
     fields
 }
@@ -210,21 +171,14 @@ pub(crate) fn write_player(old: &Tag, p: &Player, inv: &Inventory) -> Tag {
     for (i, s) in inv.slots.iter().enumerate() {
         let Some(s) = s else { continue };
         let slot = i as i8;
-        let mut v = write_stack(
-            *s,
-            previous.iter().find(|t| t.get_byte("Slot") == Some(slot)),
-        );
+        let mut v = write_stack(*s);
         v.insert("Slot".into(), Tag::Byte(slot));
         items.push(Tag::Compound(v));
     }
     for (i, stack) in p.armor.iter().enumerate() {
         if let Some(stack) = stack {
             let slot = 100 + i as i8;
-            let old = previous.iter().find(|t| {
-                t.get_byte("Slot") == Some(slot) && t.get_short("id") == Some(stack.id as i16)
-            });
-            let mut fields = old.and_then(Tag::as_compound).cloned().unwrap_or_default();
-            fields.extend(write_stack(*stack, None));
+            let mut fields = write_stack(*stack);
             fields.insert("Slot".into(), Tag::Byte(slot));
             items.push(Tag::Compound(fields));
         }

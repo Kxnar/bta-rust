@@ -121,11 +121,7 @@ impl Sim {
                     };
                     let count = (2 + self.drop_rng.next_int_bounded(3)) as u16;
                     self.drop_stack(
-                        ItemStack {
-                            id: 110,
-                            meta,
-                            count,
-                        },
+                        ItemStack::with_meta(110, count, meta),
                         self.player.eye() + self.player.look(),
                         DVec3::Y * 0.1,
                     );

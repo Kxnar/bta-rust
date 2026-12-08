@@ -83,11 +83,7 @@ fn sneak_pickup_place_roundtrip_and_carried_basket_capacity() {
             }
         } else {
             Container::Chest(std::array::from_fn(|i| {
-                Some(ItemStack {
-                    id: STONE,
-                    meta: i as i16,
-                    count: 31,
-                })
+                Some(ItemStack::with_meta(STONE, 31, i as i16))
             }))
         };
         s.world.set_container(pos, container.clone());
@@ -105,11 +101,7 @@ fn sneak_pickup_place_roundtrip_and_carried_basket_capacity() {
             // The item's center lies outside the carried AABB; its box overlaps.
             let drop = s.player.position + DVec3::new(0.55, 1.8, 0.);
             s.entities.spawn(
-                EntityKind::Dropped(ItemStack {
-                    id: COBBLE_STONE,
-                    meta: 5,
-                    count: 8,
-                }),
+                EntityKind::Dropped(ItemStack::with_meta(COBBLE_STONE, 8, 5)),
                 drop,
                 DVec3::ZERO,
             );
@@ -440,19 +432,10 @@ fn empty_native_carried_basket_collects_distinct_item_data() {
         entity: Some(entity),
     });
     for name in ["first", "second", "first"] {
-        let stack = ItemStack::new(STONE, 3);
-        let id = s
-            .entities
-            .spawn(EntityKind::Dropped(stack), s.player.position, DVec3::ZERO);
-        let mut fields = save_state::write_stack(stack, None);
-        fields.insert(
-            "Data".into(),
-            Tag::Compound([("State".into(), Tag::String(name.into()))].into()),
-        );
+        let mut stack = ItemStack::new(STONE, 3);
+        stack.data = ItemData::intern([("State".into(), Tag::String(name.into()))].into());
         s.entities
-            .data_mut(id)
-            .unwrap()
-            .insert("Item".into(), Tag::Compound(fields));
+            .spawn(EntityKind::Dropped(stack), s.player.position, DVec3::ZERO);
     }
     s.step(Default::default()).unwrap();
     let tile = s.player.held_object.unwrap().entity.unwrap();

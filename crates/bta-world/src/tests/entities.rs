@@ -123,11 +123,7 @@ fn clumping_obeys_range_count_metadata_and_toggle() {
     sim.player.position = DVec3::new(1., 12., 1.);
     for (x, n, meta) in [(8., 6, 0), (9., 5, 0), (8., 2, 1), (12., 2, 0)] {
         sim.entities.spawn(
-            EntityKind::Dropped(ItemStack {
-                id: FOOD_APPLE,
-                count: n,
-                meta,
-            }),
+            EntityKind::Dropped(ItemStack::with_meta(FOOD_APPLE, n, meta)),
             DVec3::new(x, 12., 5.),
             DVec3::ZERO,
         );

@@ -145,11 +145,7 @@ const SEARCH_HINT: [u8; 4] = [95, 95, 95, 255];
 pub(crate) const SEARCH_MAX: usize = 14;
 
 /// A palette gap (`CreativeMenuContents.addGap`): drawn and clicked as nothing.
-const GAP: ItemStack = ItemStack {
-    id: 0,
-    count: 0,
-    meta: 0,
-};
+const GAP: ItemStack = ItemStack::with_meta(0, 0, 0);
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CreativeState {

@@ -207,7 +207,7 @@ impl Sim {
                 }
                 let n = self
                     .inventory
-                    .insert(ItemStack { id, count, meta }, &self.registry);
+                    .insert(ItemStack::with_meta(id, count, meta), &self.registry);
                 Ok(format!("Added {} items", count - n))
             }
             ["setblock", x, y, z, name, rest @ ..] if rest.len() <= 1 => {

@@ -18,6 +18,7 @@ pub mod explosion;
 pub mod ids;
 pub(crate) mod input;
 pub mod inventory;
+mod item_data;
 pub mod lighting;
 pub mod machines;
 mod math;
@@ -41,6 +42,7 @@ pub use bta_core::{
 };
 pub use input::{InputCommand, InputFrame};
 pub use inventory::{Inventory, ItemStack};
+pub use item_data::ItemData;
 pub use player::{HeldObject, Player};
 pub use seasons::SeasonState;
 pub use sim::{PlacementMode, Sim, SimEvent};

@@ -647,7 +647,7 @@ pub(crate) fn stack_name(assets: &PreparedAssets, id: u16, meta: i16) -> String 
 /// key, with `ItemBucket.getLanguageKey`'s `.<state>` suffix for a filled bucket
 /// (whose state the compact stack keeps in its metadata).
 pub(crate) fn stack_key(assets: &PreparedAssets, id: u16, meta: i16) -> Option<(String, String)> {
-    let stack = ItemStack { id, count: 1, meta };
+    let stack = ItemStack::with_meta(id, 1, meta);
     if let Some(suffix) = stack.language_key_suffix() {
         let base = assets.registry.subtype_name(id, 0)?;
         let key = format!("{}.{suffix}", base.item_key);
