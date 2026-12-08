@@ -10,6 +10,7 @@ pub enum ParticleKind {
     Explosion,
     DeathPuff { velocity: DVec3 },
     Splash,
+    WaterEntry { width: f32, impact: f32 },
     Portal,
     Heart,
     Crit,

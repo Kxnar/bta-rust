@@ -117,9 +117,11 @@ fn bone_angles(name: &str, base: Vec3, a: &Anim) -> (Vec3, Vec3) {
                 _ => {}
             }
         }
-        AnimKind::Chicken => match name {
+        AnimKind::Chicken { wing_angle } => match name {
             "leg0" => angles.x -= ls.cos() * 1.4 * amount,
             "leg1" => angles.x += ls.cos() * 1.4 * amount,
+            "wing0" => angles.z -= wing_angle,
+            "wing1" => angles.z += wing_angle,
             _ => {}
         },
         AnimKind::Generic => {
@@ -332,7 +334,7 @@ impl Models {
         material: PoseMaterial,
     ) {
         let mut root = Self::mob_root(e);
-        if kind == AnimKind::Chicken {
+        if matches!(kind, AnimKind::Chicken { .. }) {
             // The client translates by 0.3 model pixels after scaling the model.
             root *= Mat4::from_translation(Vec3::Y * 0.3);
         }

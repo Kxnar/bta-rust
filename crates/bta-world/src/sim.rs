@@ -555,6 +555,15 @@ impl Sim {
                     );
                     data.insert("hasRemovedBlock".into(), bta_core::nbt::NbtTag::Byte(1));
                 }
+                OVERLAY_PEBBLES if !self.has_pebble_support(p) => {
+                    let count = u16::from(self.world.meta(p)) + 1;
+                    self.world.set_block(p, AIR, 0);
+                    self.drop_stack(
+                        ItemStack::new(AMMO_PEBBLE, count),
+                        effects::center(p),
+                        DVec3::ZERO,
+                    );
+                }
                 TORCH_COAL => {
                     let dir = match self.world.meta(p) & 7 {
                         1 => Direction::West,
@@ -748,7 +757,11 @@ impl Sim {
         {
             let carrying = self.player.held_object.is_some();
             let used = actor.is_some_and(|(id, kind)| self.use_actor(id, kind))
-                || !carrying && (self.use_bucket() || self.launch_held());
+                || !carrying
+                    && (self.use_bucket()
+                        || (hit.is_none()
+                            || !self.inventory.held().is_some_and(|s| s.id == AMMO_PEBBLE))
+                            && self.launch_held());
             if !used {
                 if let Some(hit) = hit {
                     self.use_block(hit, &mut events);
@@ -926,6 +939,10 @@ impl Sim {
             events.push(SimEvent::Pickup(stack));
         }
         self.mob_feedback(&mut events);
+        let water_entries: Vec<_> = self.entities.water_entries().collect();
+        for entry in water_entries {
+            self.particle(entry.kind, entry.position);
+        }
         Ok(events)
     }
 

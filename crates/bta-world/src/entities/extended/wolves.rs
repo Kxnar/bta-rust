@@ -244,5 +244,5 @@ pub(super) fn tick_wolf(
     ) {
         e.original.insert("Sitting".into(), Tag::Byte(0));
     }
-    e.advance(world, player.position, e.ext_bounds(), true);
+    e.advance(world, player.position, e.ext_bounds(), true, false);
 }

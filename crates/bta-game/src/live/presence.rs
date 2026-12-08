@@ -36,18 +36,17 @@ impl Presence {
                         if !connected {
                             connected = client.connect().is_ok();
                         }
-                        if connected {
-                            if client
+                        if connected
+                            && client
                                 .set_activity(
                                     activity
                                         .timestamps(activity::Timestamps::new().start(timestamp)),
                                 )
                                 .and_then(|()| client.recv().map(|_| ()))
                                 .is_err()
-                            {
-                                let _ = client.close();
-                                connected = false;
-                            }
+                        {
+                            let _ = client.close();
+                            connected = false;
                         }
                     }
                     if connected {

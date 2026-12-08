@@ -131,12 +131,16 @@ mod tests {
             mouse: [2.0 * (x + 1.), 2.0 * (y + 1.)],
             ..Default::default()
         };
-        let rect = |find: fn(&([f32; 4], Key)) -> Option<[f32; 4]>| {
-            keyboard.keys.iter().find_map(find).unwrap()
+        let rect = |matches_key: fn(Key) -> bool| {
+            keyboard
+                .keys
+                .iter()
+                .find_map(|&(rect, key)| matches_key(key).then_some(rect))
+                .unwrap()
         };
-        let shift_key = rect(|&(r, key)| matches!(key, Key::Shift).then_some(r));
+        let shift_key = rect(|key| matches!(key, Key::Shift));
         keyboard.input(&click(shift_key), 2.0, &mut shift);
-        let letter = rect(|&(r, key)| matches!(key, Key::Char('q')).then_some(r));
+        let letter = rect(|key| matches!(key, Key::Char('q')));
         let input = keyboard.input(&click(letter), 2.0, &mut shift);
         assert_eq!(input.text, "Q");
         assert!(!input.pressed);

@@ -337,6 +337,16 @@ impl ClientEffects {
                 // Water entry: `tick` plays the splash sound and spawns the full
                 // `handleWaterMovement` bubble/splash burst itself.
                 bta_world::sim::ParticleKind::Splash => continue,
+                bta_world::sim::ParticleKind::WaterEntry { impact, .. } => {
+                    let pitch =
+                        1.0 + (self.sound_rng.next_float() - self.sound_rng.next_float()) * 0.4;
+                    self.cues.push(SoundCue::at(
+                        "random.splash",
+                        e.position,
+                        impact.min(1.0),
+                        pitch,
+                    ));
+                }
                 bta_world::sim::ParticleKind::BlockBreak { .. } => {
                     self.sim_breaks
                         .push(BlockPos::from_coords(e.position.to_array()));

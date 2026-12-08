@@ -2,6 +2,7 @@ mod combat;
 pub use combat::{DebugOutline, EntitySound};
 mod extended;
 pub(crate) use extended::{local_owner, owned_wolf, tamed_wolf};
+mod swimming;
 mod vehicles;
 use crate::{
     Aabb, World,
@@ -54,6 +55,8 @@ pub struct EntityRenderState<K = EntityKind> {
     /// `Mob.getSkinVariant`: the unsigned saved `SkinVariant` byte. Renderers pick
     /// `entity/<id>/<variant % skins>.png` from the texture's `variants.json`.
     pub skin_variant: u8,
+    /// Chicken wing phase (radians) and amplitude, interpolated independently.
+    pub chicken_flap: [f32; 2],
 }
 fn mob_movement_scale(world: &World, position: DVec3, grounded: bool) -> f32 {
     if grounded {
@@ -101,6 +104,7 @@ impl<K> EntityRenderState<K> {
             death_time: self.death_time,
             render_radius: self.render_radius,
             skin_variant: self.skin_variant,
+            chicken_flap: self.chicken_flap,
         }
     }
 }
@@ -116,6 +120,9 @@ struct Entity<K = EntityKind> {
     grounded: bool,
     walk_dist: f32,
     next_step: i32,
+    was_in_water: Option<bool>,
+    water_entry: Option<crate::sim::ParticleEvent>,
+    chicken_flapping: f32,
     wander: u32,
     /// A live entity handle, valid only until the target unloads or dies.
     target: Option<u64>,
@@ -167,7 +174,7 @@ impl MobFeedback<'_> {
                 }
                 false
             } else {
-                e.advance(self.world, e.state.position, bounds, true);
+                e.advance(self.world, e.state.position, bounds, true, false);
                 true
             }
         } else {
@@ -416,6 +423,7 @@ impl Entities {
             }
             let mut body = e.bounds();
             let mob = matches!(e.state.kind, EntityKind::Passive(_));
+            let chicken = e.state.kind == EntityKind::Passive(MobKind::Chicken);
             // Older Rust saves and some emitters put an item's center at its feet.
             // Resolve the half-height overlap before sweeping against the floor.
             if !mob {
@@ -433,9 +441,11 @@ impl Entities {
                 if e.dying() || e.no_ai() {
                     return true;
                 }
-                e.wander_step(world);
+                if !chicken {
+                    e.wander_step(world);
+                }
             }
-            e.advance(world, player, body, mob);
+            e.advance(world, player, body, mob, chicken);
             if let EntityKind::Dropped(item) = &mut e.state.kind {
                 let d = e.state.position - player;
                 if e.pickup_delay == 0
@@ -471,7 +481,7 @@ impl Entities {
                 return true;
             }
             let body = e.bounds();
-            e.advance(world, player, body, true);
+            e.advance(world, player, body, true, false);
             e.state.position.y >= -64.
         });
         pickups
@@ -508,6 +518,9 @@ impl<K: Clone> Entity<K> {
             p.limb_swing = prev.limb_swing + (p.limb_swing - prev.limb_swing) * t;
             p.limb_swing_amount =
                 prev.limb_swing_amount + (p.limb_swing_amount - prev.limb_swing_amount) * t;
+            for (current, previous) in p.chicken_flap.iter_mut().zip(prev.chicken_flap) {
+                *current = previous + (*current - previous) * t;
+            }
         }
         p
     }
@@ -534,6 +547,7 @@ impl<K> Entity<K> {
                 death_time: 0.,
                 render_radius: 64.,
                 skin_variant: 0,
+                chicken_flap: [0.; 2],
             },
             previous: None,
             velocity,
@@ -541,6 +555,9 @@ impl<K> Entity<K> {
             grounded: false,
             walk_dist: 0.,
             next_step: 1,
+            was_in_water: None,
+            water_entry: None,
+            chicken_flapping: 1.,
             wander: 0,
             target: None,
             wolf_path: Default::default(),
@@ -564,7 +581,7 @@ impl<K> Entity<K> {
         self.original.get("noAI") == Some(&Tag::Byte(1))
     }
 
-    pub(crate) fn wander_step(&mut self, world: &World) {
+    fn update_wander(&mut self) {
         if self.wander == 0 {
             let moving = self.rng.next_float() < 0.6;
             self.wander = 25 + self.rng.next_int_bounded(75) as u32;
@@ -576,20 +593,66 @@ impl<K> Entity<K> {
                 .insert("BtaRustMoving".into(), Tag::Byte(i8::from(moving)));
         }
         self.wander = self.wander.saturating_sub(1);
+    }
+    pub(crate) fn wander_step(&mut self, world: &World) {
+        self.update_wander();
+        self.apply_wander(mob_acceleration(
+            world,
+            self.state.position,
+            self.grounded,
+            0.065,
+        ));
+    }
+    fn apply_wander(&mut self, accel: f64) {
         if self.original.get("BtaRustMoving") == Some(&Tag::Byte(1)) {
             let (s, c) = f64::from(self.state.yaw).to_radians().sin_cos();
-            let accel = mob_acceleration(world, self.state.position, self.grounded, 0.065);
             self.velocity.x += -s * accel;
             self.velocity.z += c * accel;
         }
     }
-    fn advance(&mut self, world: &World, player: DVec3, body: Aabb, mob: bool) {
+    fn advance(&mut self, world: &World, player: DVec3, body: Aabb, mob: bool, chicken: bool) {
         let p = self.state.position;
         let foot = crate::BlockPos::from_coords(p.to_array());
         let fluid_pos = crate::BlockPos::from_coords([p.x, p.y + 0.1, p.z]);
         let fluid = world.block(fluid_pos);
-        let wet = mob && world.blocks.is_liquid(fluid);
-        self.velocity += world.water_current(foot);
+        let water = mob.then(|| swimming::water_contact(world, body)).flatten();
+        let lava = mob
+            && matches!(
+                fluid,
+                crate::ids::FLUID_LAVA_STILL | crate::ids::FLUID_LAVA_FLOWING
+            );
+        let wet = water.is_some() || lava;
+        if chicken {
+            self.update_wander();
+            let speed = if self.grounded && !wet {
+                let below = crate::BlockPos::from_coords([p.x, p.y - 0.01, p.z]);
+                let friction = 0.91 * f64::from(world.blocks.friction(world.block(below)));
+                0.1 * (0.1627714 / friction.powi(3))
+            } else {
+                0.02
+            };
+            // MobPathfinder's forward input and Mob.onLivingUpdate's damping.
+            self.apply_wander(0.7 * 0.98 * speed);
+        }
+        if let Some((surface, current)) = water {
+            self.velocity += current;
+            if self.was_in_water == Some(false) {
+                self.water_entry = Some(crate::sim::ParticleEvent {
+                    position: p.with_y(surface),
+                    kind: crate::sim::ParticleKind::WaterEntry {
+                        width: (body.max_x - body.min_x) as f32,
+                        impact: (self.velocity.x * self.velocity.x * 0.2
+                            + self.velocity.y * self.velocity.y
+                            + self.velocity.z * self.velocity.z * 0.2)
+                            .sqrt() as f32
+                            * 0.2,
+                    },
+                });
+            }
+        } else if !mob {
+            self.velocity += world.water_current(foot);
+        }
+        self.was_in_water = Some(water.is_some());
         if wet {
             // Java `Mob.onLivingUpdate`: land mobs swim upward in water instead of sinking.
             if self.rng.next_float() < 0.8 {
@@ -672,14 +735,7 @@ impl<K> Entity<K> {
         }
         if mob {
             if wet {
-                let drag = if matches!(
-                    fluid,
-                    crate::ids::FLUID_LAVA_STILL | crate::ids::FLUID_LAVA_FLOWING
-                ) {
-                    0.5
-                } else {
-                    0.8
-                };
+                let drag = if lava { 0.5 } else { 0.8 };
                 self.velocity *= drag;
                 self.velocity.y -= 0.02;
                 let moved_body = body.offset(m.delta.x, m.delta.y, m.delta.z);
@@ -709,6 +765,23 @@ impl<K> Entity<K> {
                 self.velocity.z *= f64::from(movement_scale);
             }
         }
+        if chicken {
+            self.flap_wings();
+        }
+    }
+    fn flap_wings(&mut self) {
+        // MobChicken.onLivingUpdate runs this after movement and collision.
+        let [phase, strength] = &mut self.state.chicken_flap;
+        let delta = if self.grounded { -0.3 } else { 1.2 };
+        *strength = (*strength + delta).clamp(0., 1.);
+        if !self.grounded {
+            self.chicken_flapping = 1.;
+            if self.velocity.y < 0. {
+                self.velocity.y *= 0.6;
+            }
+        }
+        self.chicken_flapping *= 0.9;
+        *phase += self.chicken_flapping * 2.;
     }
     fn restore(&mut self, t: &Tag) {
         self.grounded = t.get_byte("OnGround") == Some(1);
@@ -964,7 +1037,7 @@ mod motion_tests {
         let player_behind = start - DVec3::Z * 2.;
         for _ in 0..20 {
             sheep.wander_step(&world);
-            sheep.advance(&world, player_behind, sheep.bounds(), true);
+            sheep.advance(&world, player_behind, sheep.bounds(), true, false);
         }
         assert!(sheep.state.position.z > start.z + 2.);
         assert!(sheep.state.body_yaw.abs() < 1.);
@@ -1024,5 +1097,75 @@ mod motion_tests {
             let pos = entities.list[0].state.position;
             assert!(pos.y == 8. && pos.z > 5.5, "{species:?} at {pos}");
         }
+    }
+
+    #[test]
+    fn sheep_and_chickens_bob_and_emit_water_entry_effects() {
+        use crate::{BlockPos, Sim, ids::FLUID_WATER_STILL, sim::ParticleKind};
+        let mut world = World::new(12345, crate::WorldType::Flat);
+        world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+        for x in 5..=11 {
+            for z in 5..=11 {
+                for y in 7..=9 {
+                    world.set_block(BlockPos { x, y, z }, FLUID_WATER_STILL, 0);
+                }
+            }
+        }
+        let mut sim = Sim::new(world).unwrap();
+        sim.player.position = DVec3::new(2.5, 7., 2.5);
+        for (kind, x) in [(MobKind::Sheep, 7.5), (MobKind::Chicken, 9.5)] {
+            sim.entities.spawn(
+                EntityKind::Passive(kind),
+                DVec3::new(x, 11., 8.5),
+                DVec3::ZERO,
+            );
+        }
+        // Keep the animals over the same still-water surface for the full trace.
+        for e in &mut sim.entities.list {
+            e.wander = 100;
+        }
+        let mut entries = [0; 2];
+        let mut previous_y = [11.; 2];
+        let mut went_down_near_surface = [false; 2];
+        let mut rose_near_surface = [false; 2];
+        let mut chicken_flapped_in_water = false;
+        let mut peak_sheep_descent = 0.0_f64;
+        let mut peak_chicken_descent = 0.0_f64;
+        for _ in 0..90 {
+            sim.step(Default::default()).unwrap();
+            for event in sim.drain_particles() {
+                if let ParticleKind::WaterEntry { width, .. } = event.kind {
+                    let index = usize::from(width < 0.5);
+                    entries[index] += 1;
+                    assert!((9.5..10.).contains(&event.position.y), "{event:?}");
+                }
+            }
+            for e in sim.extended_entities() {
+                let index = match e.pose.kind {
+                    WorldEntityKind::Mob(MobSpecies::Sheep) => 0,
+                    WorldEntityKind::Mob(MobSpecies::Chicken) => 1,
+                    _ => continue,
+                };
+                if e.pose.position.y > 10. {
+                    if index == 0 {
+                        peak_sheep_descent = peak_sheep_descent.max(-e.velocity.y);
+                    } else {
+                        peak_chicken_descent = peak_chicken_descent.max(-e.velocity.y);
+                    }
+                }
+                if (9.3..10.1).contains(&e.pose.position.y) && entries[index] > 0 {
+                    let dy = e.pose.position.y - previous_y[index];
+                    went_down_near_surface[index] |= dy < -0.005;
+                    rose_near_surface[index] |= dy > 0.005;
+                    chicken_flapped_in_water |= index == 1 && e.pose.chicken_flap[1] > 0.9;
+                }
+                previous_y[index] = e.pose.position.y;
+            }
+        }
+        assert!(entries.into_iter().all(|count| count >= 2), "{entries:?}");
+        assert!(went_down_near_surface.into_iter().all(|v| v));
+        assert!(rose_near_surface.into_iter().all(|v| v));
+        assert!(chicken_flapped_in_water);
+        assert!(peak_chicken_descent < peak_sheep_descent);
     }
 }

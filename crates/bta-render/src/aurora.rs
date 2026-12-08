@@ -228,7 +228,7 @@ mod tests {
         assert!((height - 6.0788627).abs() < 1e-5);
         for (actual, expected) in color
             .into_iter()
-            .zip([0.14542149, 0.8686573, 0.56371057, alpha])
+            .zip([0.14542149, 0.8686573, 0.563_710_6, alpha])
         {
             assert!((actual - expected).abs() < 1e-6);
         }

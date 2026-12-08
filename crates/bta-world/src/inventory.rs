@@ -32,6 +32,9 @@ impl ItemStack {
     }
 }
 pub fn block_item(reg: &RegistryBundle, block: u16) -> u16 {
+    if block == crate::ids::OVERLAY_PEBBLES {
+        return crate::ids::AMMO_PEBBLE;
+    }
     reg.items
         .iter()
         .find(|i| i.block_id == Some(block))
@@ -714,6 +717,10 @@ pub(crate) fn harvest_drop(
                 return None;
             }
             block
+        }
+        OVERLAY_PEBBLES => {
+            count = u16::from(data) + 1;
+            AMMO_PEBBLE
         }
         BASKET => BASKET_ITEM,
         _ if crate::block_props::is_slab(block) => {

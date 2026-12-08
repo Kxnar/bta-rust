@@ -640,6 +640,7 @@ fn capture_parity(
         death_time: 0.,
         render_radius: 64.,
         skin_variant: 0,
+        chicken_flap: [0.; 2],
     };
     for kind in [
         HostileKind::Zombie,
@@ -654,6 +655,19 @@ fn capture_parity(
         renderer.render_frame(&frame, &empty)?;
         assert!(differing_pixels(&standing, &renderer.capture_offscreen_rgba()?.2) > 50);
     }
+    frame.world.entities.clear();
+    frame
+        .world
+        .entities
+        .push(state(bta_render::EntityAppearance::Passive(
+            MobKind::Chicken,
+        )));
+    renderer.render_frame(&frame, &empty)?;
+    let chicken_rest = renderer.capture_offscreen_rgba()?.2;
+    frame.world.entities[0].chicken_flap = [1.0, 1.0];
+    renderer.render_frame(&frame, &empty)?;
+    let chicken_flapping = renderer.capture_offscreen_rgba()?.2;
+    assert!(differing_pixels(&chicken_rest, &chicken_flapping) > 20);
     frame.world.entities.clear();
     frame.world.entities.push(EntityRenderState {
         id: 1,
@@ -670,6 +684,7 @@ fn capture_parity(
         death_time: 0.,
         render_radius: 64.,
         skin_variant: 0,
+        chicken_flap: [0.; 2],
     });
     renderer.render_frame(&frame, &empty)?;
     assert!(differing_pixels(&terrain, &renderer.capture_offscreen_rgba()?.2) > 300);
@@ -1364,8 +1379,10 @@ fn cape_option_controls_asset_pack_cape_pixels() -> Result<()> {
         renderer.render_frame(&frame, &ui)?;
         let enabled = renderer.capture_offscreen_rgba()?.2;
         changed |= enabled
-            .chunks_exact(4)
-            .zip(disabled.chunks_exact(4))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(disabled.as_chunks::<4>().0)
             .any(|(on, off)| {
                 on != off
                     && on[0] > 40
