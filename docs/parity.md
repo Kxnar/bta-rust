@@ -1,7 +1,7 @@
 # Parity with BTA 8.0.1
 
-bta-rust is checked against the real Java client, not against screenshots or
-notes. The harnesses under `tools/parity/` compile small oracle classes
+The pinned BTA 8.0.1 Java client is the reference for bta-rust. The harnesses
+under `tools/parity/` compile Java probes
 (`BtaOracle`, `BtaReplayOracle`, `BtaVisualOracle`) against your local
 `bta-client-v8.0.1-client.jar` and compare their output with `bta-rust probe`,
 `bta-rust play --headless` and the scenario runner. `tools/parity/README.md`
@@ -11,9 +11,9 @@ None of these checks run in hosted CI because they need the proprietary JAR,
 Prism save fixtures, a JDK and a GPU. Run them locally before sending changes
 that touch world generation, simulation, rendering or UI.
 
-The parity results below were recorded at commit `2eee016` on a Ryzen 7 5700U
-laptop with integrated Radeon graphics, Mesa 26.3.1 and Linux 7.3.6. Rerun the
-commands to get numbers for your own tree.
+The differential, replay and visual results in the next three sections are
+from commit `2eee016` on a Ryzen 7 5700U with integrated Radeon graphics,
+Mesa 26.3.1 and Linux 7.3.6. Each suite covers the cases listed in its section.
 
 ## Differential suite
 

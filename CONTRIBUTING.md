@@ -1,57 +1,27 @@
 # Contributing
 
-Thanks for taking an interest. This file covers the setup, the checks a change
-has to pass, and where to start when adding common kinds of content.
+For setup and bug reports, start with the [README](README.md). Use this guide
+when working on a fix or comparing the Rust and Java clients.
 
-## Ground rules
+## Before you change behavior
 
-- **No proprietary files.** Do not commit Mojang or BTA assets, JARs, saves,
-  sounds, textures or decompiled source. Everything the game needs at runtime is
-  extracted from the user's own copy by `bta-rust prepare`.
-  `tools/check_public_tree.py` rejects the obvious file types, but it cannot
-  catch pasted code, so this is on reviewers too.
-- **Match the Java client.** The goal is BTA 8.0.1 behavior, not an
-  interpretation of it. When the two disagree, the JVM is right. Back a
-  behavior change with a parity check where one exists (see
-  [docs/parity.md](docs/parity.md)).
-- **No lint suppressions.** The workspace builds with `-D warnings` and has
-  `unreachable_pub` enabled. Do not add `#[allow(...)]`; remove the dead code or
-  narrow the visibility instead.
+- Use the pinned BTA 8.0.1 Java client as the reference for gameplay and
+  presentation. Run the relevant [parity checks](docs/parity.md) and describe
+  any differences you find.
+- Keep BTA and Mojang assets, JARs, saves and decompiled code out of commits.
+  `bta-rust prepare` extracts assets locally.
+- Use disposable copies of saves when testing load, save or import.
 
-## Setup
+## Development build
 
-You need:
-
-- Linux. Other platforms may build but are not tested.
-- Rust 1.90 or newer (the workspace `rust-version`).
-- A Vulkan driver (Mesa RADV, ANV or NVIDIA). `--software` falls back to a CPU
-  adapter for headless runs.
-- `pkg-config` and the ALSA headers (`libasound2-dev` on Debian/Ubuntu,
-  `alsa-lib` on Arch).
-- A JDK 17 or newer and a Better than Adventure! 8.0.1 client, normally a Prism
-  Launcher instance. `prepare` runs a small exporter against the JAR, and the
-  parity tools use it as the reference.
-- For the parity tools: Python 3.11+ with Pillow.
+Build with the dependencies listed in the README. Install Python 3.11 or newer
+and Pillow to run parity checks.
 
 ```sh
-cargo build -p bta-game
+cargo build --locked -p bta-game --bin bta-rust
 target/debug/bta-rust prepare
 target/debug/bta-rust launcher
 ```
-
-`prepare` finds the client under `$XDG_DATA_HOME/PrismLauncher` on its own; pass
-`--source` with a `.jar`, `.mmc.zip` or instance directory otherwise.
-
-Linking is the slowest part of an incremental build. If you have
-[mold](https://github.com/rui314/mold) installed you can opt in without touching
-the repository:
-
-```sh
-export RUSTFLAGS="-C link-arg=-fuse-ld=mold"
-```
-
-or put the equivalent `[target.x86_64-unknown-linux-gnu]` section in your own
-`~/.cargo/config.toml`.
 
 ## Checks
 
@@ -62,11 +32,9 @@ python3 tools/gate.py
 ```
 
 It runs the public tree check, `cargo fmt --check`,
-`cargo clippy --workspace --all-targets` and `cargo test --workspace`. CI runs
-the same steps with warnings denied, so treat any warning as a failure. Use
-`--fix` to run `cargo fmt` first. Tests that need prepared assets, a GPU, the
-BTA JAR or Prism saves print a "skipping" line and pass when those are absent,
-so a green CI run does not cover them.
+`cargo clippy --workspace --all-targets` and `cargo test --workspace`. CI also
+checks the minimum supported Rust version. Some tests skip when prepared
+assets, a GPU, the BTA JAR or Prism saves are unavailable.
 
 If your change touches world generation, simulation, rendering or UI, also run
 the local parity gate:
@@ -87,18 +55,20 @@ Open `target/visual-parity/report.html` and include the before/after scores for
 the shots you affected in the pull request. A drop in a score needs an
 explanation.
 
-## Code style
+## Debugging from the command line
 
-- Format with `cargo fmt`. Keep functions short enough to read and modules
-  focused on one thing; split a file before it turns into a grab bag.
-- Use the narrowest visibility that works: private, then `pub(super)`, then
-  `pub(crate)`. Library crates export only what other crates use.
-- Write comments for what the code cannot say: the BTA rule being reproduced
-  (name the Java class or method), a formula, a timing constant, a geometry
-  convention or an invariant. Do not narrate the code or leave section banners.
-- Prefer `let ... else` and `if let` over `unwrap` outside tests.
-- Tests that need external fixtures must skip, not fail, when the fixture is
-  missing.
+Run these from the checkout after building and preparing assets.
+
+```sh
+target/debug/bta-rust launcher --status
+target/debug/bta-rust play --headless --seed 12345 --world-type overworld --screenshot shot.png
+target/debug/bta-rust play --headless --scenario scenarios/visual_overworld_play.json --screenshot-dir out/
+target/debug/bta-rust bench --sim-only --seed 12345 --render-distance 8 --frames 600
+```
+
+For crash or startup reports, capture the terminal output with
+`RUST_BACKTRACE=1 target/debug/bta-rust launcher 2>&1 | tee bta-rust.log`.
+Check the log for private details before attaching it.
 
 ## Where things live
 
