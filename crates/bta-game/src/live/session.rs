@@ -423,6 +423,7 @@ impl LiveApp {
                     glowing,
                     paint: matches!(block, 713 | 714).then(|| s.sim.world.meta(pos) >> 4),
                     wall: matches!(block, 711 | 714),
+                    keyboard: false,
                 });
                 self.gui.push(Screen::SignEdit);
             }

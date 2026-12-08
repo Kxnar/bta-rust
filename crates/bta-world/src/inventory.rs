@@ -140,7 +140,8 @@ pub(crate) fn put(slot: &mut Option<ItemStack>, item: &mut ItemStack, limit: u16
 }
 pub(crate) fn consume(slot: &mut Option<ItemStack>, n: u16) {
     if let Some(s) = slot {
-        s.count -= n;
+        // Java lets the raw count go negative and then clears the slot.
+        s.count = s.count.saturating_sub(n);
         if s.count == 0 {
             *slot = None;
         }

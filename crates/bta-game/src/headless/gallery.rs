@@ -160,6 +160,7 @@ pub(crate) fn render(
             glowing: false,
             paint: None,
             wall: false,
+            keyboard: false,
         });
     }
     let shot = |name, stack, mouse, with_sim, setup| Shot {

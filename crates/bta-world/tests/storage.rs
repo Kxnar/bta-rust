@@ -542,7 +542,7 @@ fn machines_signs_double_chest_and_entities_roundtrip() -> io::Result<()> {
         "line four".into(),
     ];
     sim.world.set_block(p(3), 710, 0);
-    assert!(sim.set_sign_lines(p(3), lines.clone()));
+    assert!(sim.finish_sign_edit(p(3), lines.clone(), 4));
     sim.world.set_block(p(4), CHEST_PLANKS_OAK, 8);
     sim.world.set_block(p(5), CHEST_PLANKS_OAK, 4);
     sim.inventory.slots[1] = Some(ItemStack::new(DIAMOND, 2));
@@ -562,6 +562,7 @@ fn machines_signs_double_chest_and_entities_roundtrip() -> io::Result<()> {
     let reopened = Sim::new(World::open_save_dir(&tmp.0)?)?;
     assert_eq!(reopened.world.container(p(2)), Some(machine));
     assert_eq!(reopened.world.container(p(3)), Some(Container::Sign(lines)));
+    assert_eq!(reopened.sign_style(p(3)), (15, 4, false));
     assert_eq!(
         reopened.container_slots(p(5))[53],
         Some(ItemStack::new(DIAMOND, 2))

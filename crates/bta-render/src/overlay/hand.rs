@@ -70,7 +70,13 @@ pub(super) fn held_item(
     let lit = sample_light(eye);
     let layer = world
         .held_item_id
-        .and_then(|id| atlas.item_layers.get(&id).copied())
+        .and_then(|id| {
+            atlas
+                .stack_layers
+                .get(&(id, i16::from(world.held_item_meta)))
+                .or_else(|| atlas.item_layers.get(&id))
+                .copied()
+        })
         .or(world.held_layer);
     let Some(layer) = layer else {
         return;

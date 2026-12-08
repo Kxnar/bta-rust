@@ -635,6 +635,23 @@ mod tests {
     }
 
     #[test]
+    fn fragments_use_the_sampled_color_for_their_texture_face() {
+        let mut ps = ParticleSystem::new(3);
+        let mut tints = [0x00ff00; 6];
+        tints[Direction::Down as usize] = 0xffffff;
+        ps.block_destroyed(BlockPos { x: 0, y: 100, z: 0 }, 200, 0, tints);
+        let particles = ps.render(0.0);
+        assert!(particles.iter().any(|p| p.color == [0.0, 0.6, 0.0, 1.0]));
+        assert!(particles.iter().any(|p| p.color == [0.6, 0.6, 0.6, 1.0]));
+        for particle in particles {
+            let ParticleKind::BlockBreak { face, .. } = particle.kind else {
+                unreachable!()
+            };
+            assert_eq!(particle.color[0] == 0.6, face == Direction::Down);
+        }
+    }
+
+    #[test]
     fn world_particle_events_spawn_client_particles() {
         use bta_world::sim::{ParticleEvent, ParticleKind as K};
         let mut ps = ParticleSystem::new(3);
