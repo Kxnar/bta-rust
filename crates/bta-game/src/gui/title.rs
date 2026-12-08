@@ -298,7 +298,7 @@ impl GuiState {
         let cx = (lw / 2.0).floor();
         ui.dirt_background();
         let top = 32.0;
-        let bottom = (lh - 64.0).max(top + 36.0);
+        let bottom = (lh - 88.0).max(top + 36.0);
         ui.dirt([0.0, top, lw, bottom - top], [32, 32, 32, 255]);
         enum Row {
             Native(usize),
@@ -432,6 +432,13 @@ impl GuiState {
             .and_then(|i| self.worlds.prism.get(i))
             .is_some_and(|p| p.summary.is_some());
         let (r1, r2) = (lh - 52.0, lh - 28.0);
+        if ui.button(
+            [cx - 100.0, lh - 76.0, 200.0, 20.0],
+            "Create Debug Gallery",
+            true,
+        ) {
+            out.push(Action::CreateDebugGallery);
+        }
         if ui.button(
             [cx - 154.0, r1, 150.0, 20.0],
             "Play Selected World",

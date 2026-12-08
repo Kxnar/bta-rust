@@ -7,7 +7,6 @@ use crate::{
     gui::{
         Action, Screen,
         achievements::Trigger,
-        machines,
         menu::{self, MenuKind},
         recipes::RecipeBook,
     },
@@ -40,6 +39,16 @@ impl LiveApp {
                     }
                     Err(e) => self.gui.set_status(format!("{e:#}")),
                 },
+                Action::CreateDebugGallery => {
+                    if self.creating_gallery.is_none() {
+                        let paths = self.launcher.paths.clone();
+                        self.gui
+                            .push(Screen::Loading("Creating BTA Debug Gallery...".into()));
+                        self.creating_gallery = Some(std::thread::spawn(move || {
+                            Ok(Launcher::open(paths)?.create_debug_gallery()?.path)
+                        }));
+                    }
+                }
                 Action::ImportPrism(i) => {
                     if let Some(p) = self.gui.worlds.prism.get(i).cloned() {
                         let base: String = p
@@ -136,9 +145,9 @@ impl LiveApp {
                     }
                 }
                 Action::Chat(line) => self.chat(&line),
-                Action::SignDone(pos, lines) => {
+                Action::SignDone(pos, lines, picture) => {
                     if let Some(s) = &mut self.session {
-                        machines::set_sign(&mut s.sim, pos, lines);
+                        s.sim.finish_sign_edit(pos, lines, picture);
                     }
                 }
                 Action::CloseScreen => {
@@ -258,6 +267,25 @@ impl LiveApp {
         }
     }
 
+    pub(super) fn poll_debug_gallery(&mut self) {
+        let Some(worker) = self.creating_gallery.take_if(|worker| worker.is_finished()) else {
+            return;
+        };
+        let result = worker.join().unwrap_or_else(|_| {
+            Err(anyhow::anyhow!(
+                "Debug Gallery generator stopped unexpectedly"
+            ))
+        });
+        match result {
+            Ok(path) => self.pending_open = Some((OpenRequest::Path(path, None), false)),
+            Err(error) => {
+                self.gui.pop();
+                tracing::warn!("Debug Gallery creation failed: {error:#}");
+                self.gui.set_status(format!("Debug Gallery: {error}"));
+            }
+        }
+    }
+
     /// Close the container screen: crafting grid and cursor go back to the inventory.
     pub(super) fn close_inventory(&mut self) {
         if let Some(s) = &mut self.session {
@@ -285,7 +313,7 @@ impl LiveApp {
 
     pub(super) fn sign_done(&mut self) {
         if let (Some(edit), Some(s)) = (self.gui.sign.take(), &mut self.session) {
-            machines::set_sign(&mut s.sim, edit.pos, edit.lines);
+            s.sim.finish_sign_edit(edit.pos, edit.lines, edit.picture);
         }
     }
 }

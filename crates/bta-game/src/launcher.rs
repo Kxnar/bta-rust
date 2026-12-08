@@ -171,6 +171,30 @@ impl Launcher {
         self.worlds.create_world(name, seed, kind)
     }
 
+    pub(crate) fn create_debug_gallery(&self) -> Result<WorldSummary> {
+        const BASE: &str = "BTA Debug Gallery";
+        let cache = self
+            .prepared_cache()
+            .context("prepare BTA 8.0.1 assets first")?;
+        let manifest = std::fs::File::open(cache.join(bta_assets::paths::MANIFEST_FILE))?;
+        let manifest =
+            serde_json::from_reader(manifest).context("reading the prepared manifest")?;
+        let mut name = BASE.to_owned();
+        let mut number = 2;
+        while self.worlds.world_path(&name)?.exists() {
+            name = format!("{BASE} ({number})");
+            number += 1;
+        }
+        let scratch = crate::scenario::TempDir::new("debug-gallery")?;
+        let save = bta_prepare::exporter::generate_debug_gallery(
+            &manifest,
+            &self.discovery_config(),
+            scratch.path(),
+            &name,
+        )?;
+        self.worlds.import_copy(&save, &name)
+    }
+
     pub(crate) fn delete_world(&mut self, name: &str) -> Result<()> {
         self.worlds.delete_world(name)?;
         if self.config.last_world.as_deref() == Some(name) {

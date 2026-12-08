@@ -130,6 +130,12 @@ pub(crate) enum MenuOp {
         button: Button,
         shift: bool,
     },
+    /// Quick-move each occupied slot crossed during a held Shift-click.
+    ShiftDrag {
+        slots: Vec<SlotRef>,
+        button: Button,
+        craft_amount: CraftAmount,
+    },
     /// Double-click with a stack on the cursor: gather matching items.
     Gather(SlotRef),
     /// Mouse-drag across slots with a stack (`MenuAbstract.dragItemsAcrossSlots`).
@@ -1018,6 +1024,20 @@ pub(crate) fn apply(
             button,
             shift,
         } => m.click(slot, button, shift),
+        MenuOp::ShiftDrag {
+            slots,
+            button,
+            craft_amount,
+        } => {
+            for slot in slots {
+                if slot == SlotRef::CraftOut {
+                    m.st.refresh(book);
+                    m.craft_to_inventory(craft_amount);
+                } else if m.get(slot).is_some() {
+                    m.click(slot, button, true);
+                }
+            }
+        }
         MenuOp::Craft(amount) => m.craft_to_inventory(amount),
         MenuOp::Gather(_) => m.gather(),
         MenuOp::Distribute { slots, mode } => m.distribute(&slots, mode),

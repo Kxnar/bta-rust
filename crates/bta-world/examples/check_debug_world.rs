@@ -1,4 +1,4 @@
-//! Verify a local fixture made by tools/parity/java/BtaDebugWorld.java.
+//! Verify a local fixture made by crates/bta-prepare/java/BtaDebugWorld.java.
 use anyhow::{Context, Result, ensure};
 use bta_core::nbt::NbtTag;
 use bta_world::{

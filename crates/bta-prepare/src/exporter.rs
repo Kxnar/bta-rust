@@ -46,25 +46,11 @@ pub fn launch_seed_viewer(
     manifest: &bta_core::registry::PreparedManifest,
     data_dir: &Path,
 ) -> Result<()> {
-    let jar = Path::new(&manifest.jar_path);
-    anyhow::ensure!(
-        super::sha256_file(jar)? == manifest.jar_sha256,
-        "the prepared BTA client JAR has changed"
-    );
-    let cfg = crate::DiscoveryConfig::default();
-    let discovery = crate::discover(&cfg)?;
-    let source = discovery
-        .candidates
-        .iter()
-        .find(|candidate| candidate.path == jar);
-    let libraries = match source {
-        Some(source) => source.exporter_classpath(jar, cfg.prism_root.as_deref())?,
-        None => vec![],
-    };
+    let cp = prepared_classpath(manifest, &crate::DiscoveryConfig::default())?;
     std::fs::create_dir_all(data_dir)?;
     let mut child = Command::new(find_java()?.java)
         .args(["-cp"])
-        .arg(classpath(jar, &libraries, None))
+        .arg(cp)
         .args(["org.useless.seedviewer.SeedViewerMain", "-main", "false"])
         .current_dir(data_dir)
         .stdin(Stdio::null())
@@ -74,6 +60,63 @@ pub fn launch_seed_viewer(
         let _ = child.wait();
     });
     Ok(())
+}
+
+/// Generate one gallery with the prepared BTA client. Java logs and the
+/// temporary save stay inside `work_dir` until the caller publishes the save.
+pub fn generate_debug_gallery(
+    manifest: &bta_core::registry::PreparedManifest,
+    discovery: &crate::DiscoveryConfig,
+    work_dir: &Path,
+    name: &str,
+) -> Result<PathBuf> {
+    let cp = prepared_classpath(manifest, discovery)?;
+    let work_dir = work_dir.canonicalize()?;
+    let source = work_dir.join("BtaDebugWorld.java");
+    let saves = work_dir.join("saves");
+    std::fs::write(&source, include_str!("../java/BtaDebugWorld.java"))?;
+    let output = Command::new(find_java()?.java)
+        .arg("-Djava.awt.headless=true")
+        .arg("-cp")
+        .arg(cp)
+        .arg(&source)
+        .arg(&saves)
+        .arg(name)
+        .current_dir(work_dir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .output()
+        .context("running BTA Debug Gallery generator")?;
+    let save = saves.join(name);
+    anyhow::ensure!(
+        output.status.success() && save.join("level.dat").is_file(),
+        "BTA Debug Gallery generation failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr).trim()
+    );
+    Ok(save)
+}
+
+fn prepared_classpath(
+    manifest: &bta_core::registry::PreparedManifest,
+    config: &crate::DiscoveryConfig,
+) -> Result<std::ffi::OsString> {
+    let jar = Path::new(&manifest.jar_path);
+    anyhow::ensure!(
+        super::sha256_file(jar).context("reading the prepared BTA client JAR")?
+            == manifest.jar_sha256,
+        "the prepared BTA client JAR has changed"
+    );
+    let discovery = crate::discover(config)?;
+    let libraries = match discovery
+        .candidates
+        .iter()
+        .find(|source| source.path == jar)
+    {
+        Some(source) => source.exporter_classpath(jar, config.prism_root.as_deref())?,
+        None => vec![],
+    };
+    Ok(classpath(jar, &libraries, None))
 }
 
 fn classpath(jar: &Path, extra: &[PathBuf], classes: Option<&Path>) -> std::ffi::OsString {

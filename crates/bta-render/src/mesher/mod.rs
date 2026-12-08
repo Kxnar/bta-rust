@@ -18,6 +18,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+pub use tint::particle_block_color;
 use tint::{redstone_color, tint_palette};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

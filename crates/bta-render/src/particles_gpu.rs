@@ -25,9 +25,11 @@ fn appearance(
         ParticleKind::BlockBreak {
             block,
             meta,
+            face,
             uv_offset,
         } => {
-            let layer = u32::from(assets.visuals.get(block as usize, meta).side_layers[2]);
+            let layer =
+                u32::from(assets.visuals.get(block as usize, meta).side_layers[face as usize]);
             let lo = uv_offset;
             let hi = lo + 0.25;
             (layer, [[lo, hi], [hi, hi], [hi, lo], [lo, lo]], 0, c)

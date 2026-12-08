@@ -228,6 +228,8 @@ pub(crate) struct ClientEffects {
     rain_sound_counter: i32,
     /// Blocks whose break debris already came from `Sim::drain_particles` this tick.
     sim_breaks: Vec<BlockPos>,
+    pub(crate) particle_assets: Option<std::sync::Arc<bta_assets::PreparedAssets>>,
+    pub(crate) biome_water: bool,
     /// Ticks spent standing in a portal block (drives the `portal.portal` hum).
     portal_ticks: u32,
     /// The block mined last tick: position, id, metadata and struck face.
@@ -276,6 +278,8 @@ impl ClientEffects {
             sound_rng: bta_core::rng::JavaRandom::new(seed ^ 0x5eed),
             rain_sound_counter: 0,
             sim_breaks: vec![],
+            particle_assets: None,
+            biome_water: true,
             portal_ticks: 0,
             dig: None,
             dig_sound_delay: 0,
@@ -310,7 +314,9 @@ impl ClientEffects {
             return;
         };
         let bounds = bta_world::physics::bounds_at(&sim.world, pos, block, meta);
-        self.particles.block_hit(bounds, block, meta, face);
+        let tints = self.block_particle_tints(sim, pos, block, meta);
+        self.particles
+            .block_hit(bounds, block, meta, face, tints[face as usize]);
         if self.dig_sound_delay == 0 {
             self.dig_sound = Some((pos, block));
             self.dig_sound_delay = 3;
@@ -347,14 +353,33 @@ impl ClientEffects {
                         pitch,
                     ));
                 }
-                bta_world::sim::ParticleKind::BlockBreak { .. } => {
-                    self.sim_breaks
-                        .push(BlockPos::from_coords(e.position.to_array()));
+                bta_world::sim::ParticleKind::BlockBreak { block, meta } => {
+                    let pos = BlockPos::from_coords(e.position.to_array());
+                    self.sim_breaks.push(pos);
+                    let tints = self.block_particle_tints(sim, pos, block, meta);
+                    self.particles.block_destroyed(pos, block, meta, tints);
+                    continue;
                 }
                 _ => {}
             }
             self.particles.world_event(&e);
         }
+    }
+
+    fn block_particle_tints(&self, sim: &Sim, pos: BlockPos, block: u16, meta: u8) -> [u32; 6] {
+        self.particle_assets
+            .as_ref()
+            .map_or([0xffffff; 6], |assets| {
+                bta_render::mesher::particle_block_color(
+                    assets,
+                    &sim.world,
+                    sim.seasons,
+                    pos,
+                    block,
+                    meta,
+                    self.biome_water,
+                )
+            })
     }
 
     /// Sound cues raised since the last call.
@@ -459,7 +484,8 @@ impl ClientEffects {
             if let SimEvent::BlockBroken { pos, id } = *e
                 && !self.sim_breaks.contains(&pos)
             {
-                self.particles.block_destroyed(pos, id, 0);
+                let tints = self.block_particle_tints(sim, pos, id, 0);
+                self.particles.block_destroyed(pos, id, 0, tints);
             }
         }
         self.sim_breaks.clear();

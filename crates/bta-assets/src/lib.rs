@@ -30,6 +30,75 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
 pub use atlas::{BlockTextureArray, RgbaImage};
+/// Sign picture IDs in BTA's saved `EnumSignPicture` order.
+pub const SIGN_PICTURES: [&str; 45] = [
+    "none",
+    "arrow_right",
+    "arrow_left",
+    "arrow_down",
+    "arrow_up",
+    "caution",
+    "mobs",
+    "trees",
+    "chest",
+    "pickaxe",
+    "wolf",
+    "sword",
+    "hoe",
+    "axe",
+    "shovel",
+    "bowl",
+    "tnt",
+    "mob_farm",
+    "mine",
+    "redstone",
+    "farm",
+    "barricade",
+    "question_mark",
+    "face_smile",
+    "face_sad",
+    "face_crying",
+    "face_gasp",
+    "face_thinking",
+    "face_confused",
+    "big_sign",
+    "mob_zombie",
+    "mob_skeleton",
+    "mob_creeper",
+    "one_player",
+    "two_players",
+    "three_players",
+    "cross",
+    "craft",
+    "afk",
+    "brb",
+    "heart",
+    "arrows_left_right",
+    "arrows_up_down",
+    "check",
+    "exit",
+];
+
+/// Painted sign textures in block metadata order.
+pub const SIGN_BOARD_COLORS: [&str; 16] = [
+    "white",
+    "orange",
+    "magenta",
+    "lightblue",
+    "yellow",
+    "lime",
+    "pink",
+    "gray",
+    "silver",
+    "cyan",
+    "purple",
+    "blue",
+    "brown",
+    "green",
+    "red",
+    "black",
+];
+
 pub use colormap::{Colormap, Colormaps};
 pub use entity_geo::{CubeUv, EntityBone, EntityCube, EntityGeoLibrary, EntityModel};
 pub use font::{FontChoice, FontMetrics, GlyphInfo};

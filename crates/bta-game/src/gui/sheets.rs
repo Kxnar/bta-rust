@@ -273,7 +273,7 @@ pub(crate) struct SheetAtlas {
     pub(crate) title_backgrounds: usize,
     /// Atlas size in source texels (before the upscale).
     pub(crate) size: [u32; 2],
-    entries: HashMap<&'static str, [u32; 4]>,
+    entries: HashMap<String, [u32; 4]>,
 }
 
 impl SheetAtlas {
@@ -387,8 +387,8 @@ fn atlas_path(assets: &PreparedAssets) -> PathBuf {
         .collect();
     crate::config::data_dir().join("gui-cache").join(format!(
         "sheets-{tag}-x{ATLAS_UPSCALE}-v{}-{}.png",
-        2,
-        SHEETS.len() + ART_SHEETS.len()
+        3,
+        SHEETS.len() + ART_SHEETS.len() + bta_assets::SIGN_BOARD_COLORS.len()
     ))
 }
 
@@ -414,7 +414,12 @@ pub(crate) fn install(assets: &mut PreparedAssets) -> anyhow::Result<()> {
     let mut images = vec![];
     for (name, rel, region) in SHEETS.iter().chain(ART_SHEETS) {
         if let Ok(img) = assets.load_texture(rel) {
-            images.push((*name, crop(&img, *region)));
+            images.push((name.to_string(), crop(&img, *region)));
+        }
+    }
+    for color in bta_assets::SIGN_BOARD_COLORS {
+        if let Ok(img) = assets.load_texture(&format!("entity/sign/{color}.png")) {
+            images.push((format!("sign-board-{color}"), img));
         }
     }
     anyhow::ensure!(!images.is_empty(), "no GUI sheets in the prepared cache");
@@ -454,7 +459,7 @@ pub(crate) fn install(assets: &mut PreparedAssets) -> anyhow::Result<()> {
     let entries = images
         .iter()
         .zip(&pos)
-        .map(|((name, img), [x, y])| (*name, [*x, *y, img.width, img.height]))
+        .map(|((name, img), [x, y])| (name.clone(), [*x, *y, img.width, img.height]))
         .collect();
     let list = &mut assets.gui_sprites.title_backgrounds;
     let atlas = SheetAtlas {

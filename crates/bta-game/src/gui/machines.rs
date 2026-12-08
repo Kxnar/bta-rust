@@ -1,9 +1,8 @@
-//! GUI views of the simulation's machine and sign tile entities.
+//! GUI views of the simulation's machine tile entities.
 //!
 //! Blast furnaces, trommels and dispensers live in the world's native tile-entity NBT
 //! and tick inside `Sim::step`. [`machine`] reads one as a GUI-friendly [`Machine`],
-//! [`set_machine_slot`] writes a slot back, and [`sign`]/[`set_sign`] go through
-//! `Sim::set_sign_lines`.
+//! [`set_machine_slot`] writes a slot back.
 
 use bta_world::{
     BlockPos, ItemStack, Sim,
@@ -21,8 +20,6 @@ const TROMMEL_ACTIVE: u16 = 671;
 const BLAST_COOK_TICKS: u16 = 100;
 /// Trommel sieve time per item (`bta_world::machines::Trommel`).
 const TROMMEL_SIEVE_TICKS: u16 = 50;
-/// Characters per sign line.
-pub(crate) const SIGN_LINE_LIMIT: usize = 15;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum MachineKind {
@@ -196,20 +193,6 @@ pub(crate) fn set_machine_slot(
 /// Which machine screen a used block opens.
 pub(crate) fn open_machine(sim: &Sim, pos: BlockPos) -> Option<MachineKind> {
     MachineKind::of_block(sim.world.block(pos))
-}
-
-/// A sign's four lines (`TileEntitySign.signText`).
-pub(crate) fn sign(sim: &Sim, pos: BlockPos) -> Option<[String; 4]> {
-    match sim.world.container(pos)? {
-        Container::Sign(lines) => Some(lines),
-        _ => None,
-    }
-}
-
-/// Edit a sign through `Sim::set_sign_lines` (lines are clipped to 15 characters).
-pub(crate) fn set_sign(sim: &mut Sim, pos: BlockPos, lines: [String; 4]) -> bool {
-    let lines = lines.map(|l| l.chars().take(SIGN_LINE_LIMIT).collect());
-    sim.set_sign_lines(pos, lines)
 }
 
 #[cfg(test)]

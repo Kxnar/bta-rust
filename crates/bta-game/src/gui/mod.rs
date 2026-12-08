@@ -122,6 +122,7 @@ pub(crate) enum Action {
     OpenWorld(PathBuf),
     Prepare,
     ImportPrism(usize),
+    CreateDebugGallery,
     DeleteWorld(String),
     CreateWorld {
         name: String,
@@ -143,7 +144,7 @@ pub(crate) enum Action {
     /// A chat line or `/command`.
     Chat(String),
     /// Sign text confirmed in the editor.
-    SignDone(BlockPos, [String; 4]),
+    SignDone(BlockPos, [String; 4], u8),
     CloseScreen,
     /// Open a directory in the desktop file manager.
     OpenFolder(PathBuf),
@@ -330,7 +331,7 @@ impl GuiState {
             return self.push(Screen::Options);
         }
         self.worlds.scroll = 0.0;
-        self.slots.drag = None;
+        self.slots.cancel_drag();
         if s == Screen::Title {
             self.title.reopen();
         }
@@ -339,7 +340,7 @@ impl GuiState {
 
     pub(crate) fn pop(&mut self) {
         self.stack.pop();
-        self.slots.drag = None;
+        self.slots.cancel_drag();
         self.options.rebinding = None;
         self.drag = None;
     }
@@ -496,7 +497,7 @@ impl GuiState {
                 Some(Screen::Chat) => self.chat(&mut ui, ctx, &mut actions),
                 Some(Screen::Guidebook) => self.guidebook(&mut ui, ctx),
                 Some(Screen::Achievements) => self.achievements_screen(&mut ui, ctx),
-                Some(Screen::SignEdit) => self.sign_editor(&mut ui, &mut actions),
+                Some(Screen::SignEdit) => self.sign_editor(&mut ui, ctx.assets, &mut actions),
                 Some(Screen::Death) => self.death(&mut ui, &mut actions),
                 Some(Screen::ConfirmDelete(dir)) => {
                     self.confirm_delete(&mut ui, &dir, &mut actions)

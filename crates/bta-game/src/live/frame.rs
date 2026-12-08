@@ -31,6 +31,7 @@ impl LiveApp {
         let dt = elapsed.min(MAX_FRAME_DT);
         self.last_frame = now;
         self.poll_prepare();
+        self.poll_debug_gallery();
         if let Some(start) = self.start.take() {
             match start {
                 StartMode::Title => self.refresh_worlds(),

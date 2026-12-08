@@ -74,6 +74,11 @@ pub(crate) fn render(
             let meta = sim.world.meta(pos);
             let kind = match c {
                 Container::Sign(lines) if is_sign(id) => TileEntityKind::Sign {
+                    paint: matches!(id, SIGN_POST_PAINTED | SIGN_WALL_PAINTED).then_some(meta >> 4),
+                    picture: tag
+                        .get_int("Picture")
+                        .and_then(|n| u8::try_from(n).ok())
+                        .unwrap_or(0),
                     ink: tag
                         .get_int("Color")
                         .filter(|n| (0..=15).contains(n))
@@ -132,7 +137,6 @@ pub(crate) fn render(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::gui::machines::{SIGN_LINE_LIMIT, set_sign, sign};
     use bta_world::{World, WorldType};
 
     #[test]
@@ -198,24 +202,26 @@ mod tests {
             .unwrap();
         let p = BlockPos { x: 3, y: 10, z: 3 };
         assert!(s.world.set_block(p, SIGN_POST, 0));
-        assert!(set_sign(
-            &mut s,
+        assert!(s.finish_sign_edit(
             p,
             [
                 "hello".into(),
                 "a very long sign line".into(),
                 String::new(),
                 "d".into()
-            ]
+            ],
+            4
         ));
-        let lines = sign(&s, p).unwrap();
+        let Some(Container::Sign(lines)) = s.world.container(p) else {
+            panic!("missing sign");
+        };
         assert_eq!(lines[0], "hello");
-        assert_eq!(lines[1].chars().count(), SIGN_LINE_LIMIT);
+        assert_eq!(lines[1].chars().count(), 15);
         let q = BlockPos { x: 5, y: 10, z: 5 };
         assert!(s.world.set_block(q, MOB_SPAWNER, 0));
         let r = render(&s, 0.0, None);
         assert!(r.iter().any(|t| t.pos == p
-            && matches!(&t.kind, TileEntityKind::Sign { lines, wall: false, .. } if lines[0] == "hello")));
+            && matches!(&t.kind, TileEntityKind::Sign { lines, wall: false, picture: 4, .. } if lines[0] == "hello")));
         assert!(r.iter().any(|t| t.pos == q
             && matches!(&t.kind, TileEntityKind::MobSpawner { mob, .. } if mob == "pig")));
         assert_eq!(spawner_model("minecraft:zombie_pigman"), "zombie.pig");

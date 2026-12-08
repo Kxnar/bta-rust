@@ -121,6 +121,7 @@ struct LiveApp {
     last_frame: Instant,
     frame_errors: u32,
     preparing: Option<std::thread::JoinHandle<Result<String>>>,
+    creating_gallery: Option<std::thread::JoinHandle<Result<PathBuf>>>,
     fatal: Option<anyhow::Error>,
 }
 
@@ -203,6 +204,7 @@ impl LiveApp {
             last_frame: Instant::now(),
             frame_errors: 0,
             preparing: None,
+            creating_gallery: None,
             fatal: None,
         })
     }
@@ -366,6 +368,7 @@ impl ApplicationHandler for LiveApp {
                 if !f {
                     self.keys.clear();
                     self.mouse_keys = [false; 5];
+                    self.gui.slots.cancel_drag();
                     self.debug_pressed = false;
                     if self.gui.in_game()
                         && self.session.is_some()

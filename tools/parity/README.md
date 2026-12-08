@@ -88,6 +88,11 @@ A missing oracle, invalid fixture, mismatched state or failed crop exits nonzero
 
 ## BTA Debug Gallery
 
+In Rust, choose **Singleplayer → Create Debug Gallery** to create and open a
+fresh save from the prepared BTA 8.0.1 JAR. The terminal equivalent for creating
+the save is `bta-rust launcher --create-debug-gallery`. Each run creates a
+separate native save, adding a number if the default name is taken.
+
 `BtaDebugWorld.java` uses a local BTA 8.0.1 client JAR to create two McRegion
 saves with the `minecraft:debug` world type. Generate them from a scratch working
 directory, since Java BTA writes its own logs to the working directory. Give the
@@ -95,7 +100,7 @@ generator an absolute path to a new output directory under the repo's ignored
 `fixtures/local/` tree.
 
 ```sh
-java -Djava.awt.headless=true -cp "$BTA_JAR" /path/to/repo/tools/parity/java/BtaDebugWorld.java /path/to/repo/fixtures/local/bta-debug-8.0.1
+java -Djava.awt.headless=true -cp "$BTA_JAR" /path/to/repo/crates/bta-prepare/java/BtaDebugWorld.java /path/to/repo/fixtures/local/bta-debug-8.0.1
 python3 tools/gate.py --debug-only --debug-fixture fixtures/local/bta-debug-8.0.1
 bta-rust play --world "fixtures/local/bta-debug-8.0.1/BTA Debug Gallery"
 ```

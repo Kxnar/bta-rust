@@ -12,9 +12,8 @@ env:
 # This runs the JVM-free half of `tools/gate.py`. The differential parity
 # gates (`tools/gate.py --parity`, `tools/parity/run_visual_parity.py`) need the
 # proprietary BTA 8.0.1 client JAR, a Java 17 runtime, local Prism Launcher save
-# fixtures and a Vulkan GPU. None of those can be redistributed or provided on a
-# hosted runner, so contributors run them locally (see CONTRIBUTING.md). Tests
-# that need prepared assets, a GPU or the JAR print "skipping" and pass here.
+# fixtures and a Vulkan GPU, so contributors run them locally (see CONTRIBUTING.md).
+# The geometry eviction test runs on Mesa's software Vulkan driver.
 jobs:
   check:
     runs-on: ubuntu-latest
@@ -22,7 +21,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Install system libraries
-        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config mesa-vulkan-drivers
 
       - uses: dtolnay/rust-toolchain@stable
         with:

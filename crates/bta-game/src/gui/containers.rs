@@ -9,6 +9,7 @@ use super::menu::{
     tile_slot,
 };
 use super::recipes::RecipeBook;
+use super::widgets::UiInput;
 use super::{
     Action, CONTAINER_TEXT, DOUBLE_CLICK, GuiContext, GuiState, Ui, WHITE, draw_stack, sheets,
     stack_name,
@@ -39,8 +40,55 @@ pub(crate) struct SlotInput {
     /// Inventory overlay icon clicked this frame (toggles `config.overlays[i]`).
     pub(super) overlay_click: Option<usize>,
     /// Button held and the slots painted by a drag across several slots.
-    pub(super) drag: Option<(Button, Vec<SlotRef>)>,
+    drag: Option<(Button, Vec<SlotRef>)>,
+    shift_drag: Option<ShiftDrag>,
     last_click: Option<(SlotRef, Instant)>,
+}
+
+impl SlotInput {
+    pub(crate) fn cancel_drag(&mut self) {
+        self.drag = None;
+        self.shift_drag = None;
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ShiftDrag {
+    button: Button,
+    previous: [f32; 2],
+    visited: Vec<SlotRef>,
+}
+
+impl ShiftDrag {
+    fn sweep(&mut self, mouse: [f32; 2], slots: &[SlotView]) -> Vec<SlotRef> {
+        let [x, y] = self.previous;
+        let [mx, my] = mouse;
+        self.previous = mouse;
+        let (min_x, max_x) = (x.min(mx), x.max(mx));
+        let (min_y, max_y) = (y.min(my), y.max(my));
+        let mut crossed = Vec::new();
+        // BTA checks overlap on one axis while the sweep stays within the slot
+        // on the other. This also catches slots skipped between rendered frames.
+        for slot in slots {
+            let (left, top) = (slot.x - 1.0, slot.y - 1.0);
+            let (right, bottom) = (left + 18.0, top + 18.0);
+            let vertical = min_x >= left && max_x < right && min_y < bottom && max_y > top;
+            let horizontal = min_y >= top && max_y < bottom && min_x < right && max_x > left;
+            if (vertical || horizontal) && !self.visited.contains(&slot.slot) {
+                self.visited.push(slot.slot);
+                crossed.push(slot.slot);
+            }
+        }
+        crossed
+    }
+}
+
+fn button_down(input: &UiInput, button: Button) -> bool {
+    match button {
+        Button::Left => input.down,
+        Button::Right => input.right_down,
+        Button::Middle => input.middle_down,
+    }
 }
 
 /// `ScreenContainer` for a storage minecart: centered 176x167 (`ySize = 113 + 18 * 3`).
@@ -804,20 +852,40 @@ impl GuiState {
             .find(|sv| ui.hovered([sv.x - 1., sv.y - 1., 18., 18.]));
         let drag_enabled = ctx.config.option_switch("item_dragging", true);
         let menu = |op| Action::Menu(op);
+        let press = if ui.input.pressed {
+            Some(Button::Left)
+        } else if ui.input.right_pressed {
+            Some(Button::Right)
+        } else if ui.input.middle_pressed {
+            Some(Button::Middle)
+        } else {
+            None
+        };
+        if let Some(h) = hovered
+            && ui.input.sort_key
+            && !matches!(h.slot, SlotRef::Palette(_))
+        {
+            out.push(menu(MenuOp::Sort(h.slot)));
+            ui.consumed = true;
+        }
+        if let Some(button @ (Button::Left | Button::Right)) = press
+            && !ui.consumed
+            && drag_enabled
+            && ui.input.shift
+        {
+            self.slots.cancel_drag();
+            self.slots.shift_drag = Some(ShiftDrag {
+                button,
+                previous: ui.mouse,
+                visited: hovered.iter().map(|h| h.slot).collect(),
+            });
+        }
+        let craft_amount = CraftAmount::modifiers(
+            ui.input.shift,
+            ui.input.ctrl,
+            ctx.config.option_switch("swap_crafting_buttons", false),
+        );
         if let Some(h) = hovered {
-            if ui.input.sort_key && !matches!(h.slot, SlotRef::Palette(_)) {
-                out.push(menu(MenuOp::Sort(h.slot)));
-                ui.consumed = true;
-            }
-            let press = if ui.input.pressed {
-                Some(Button::Left)
-            } else if ui.input.right_pressed {
-                Some(Button::Right)
-            } else if ui.input.middle_pressed {
-                Some(Button::Middle)
-            } else {
-                None
-            };
             if let Some(button) = press
                 && !ui.consumed
             {
@@ -830,11 +898,7 @@ impl GuiState {
                         .is_some_and(|(s, t)| s == h.slot && now - t < DOUBLE_CLICK);
                 let takes_drag = !matches!(h.slot, SlotRef::Palette(_) | SlotRef::CraftOut);
                 if h.slot == SlotRef::CraftOut
-                    && let Some(amount) = CraftAmount::modifiers(
-                        ui.input.shift,
-                        ui.input.ctrl,
-                        ctx.config.option_switch("swap_crafting_buttons", false),
-                    )
+                    && let Some(amount) = craft_amount
                 {
                     out.push(menu(MenuOp::Craft(amount)));
                 } else if ui.input.shift || ui.input.controller_quick_move {
@@ -870,14 +934,23 @@ impl GuiState {
                 }));
             }
         }
+        if let Some(drag) = &mut self.slots.shift_drag {
+            if !drag_enabled || !ui.input.shift || !button_down(ui.input, drag.button) {
+                self.slots.shift_drag = None;
+            } else {
+                let crossed = drag.sweep(ui.mouse, slots);
+                if !crossed.is_empty() {
+                    out.push(menu(MenuOp::ShiftDrag {
+                        slots: crossed,
+                        button: drag.button,
+                        craft_amount: craft_amount.unwrap_or(CraftAmount::Stack),
+                    }));
+                }
+            }
+        }
         // Drag-distribute across slots while the button stays down.
         if let Some((button, mut v)) = self.slots.drag.take() {
-            let held = match button {
-                Button::Left => ui.input.down,
-                Button::Right => ui.input.right_down,
-                Button::Middle => ui.input.middle_down,
-            };
-            if held {
+            if button_down(ui.input, button) {
                 if let Some(h) = hovered
                     && !v.contains(&h.slot)
                     && cursor.is_some_and(|c| {
@@ -1226,6 +1299,94 @@ fn draw_progress(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_shift_click_moves_stacks_between_cart_and_inventory() {
+        let Some(assets) =
+            crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root()).unwrap()
+        else {
+            return;
+        };
+        let mut sim = Sim::new(bta_world::World::new(1, bta_world::WorldType::Empty)).unwrap();
+        sim.inventory.slots.fill(None);
+        let cart = sim.spawn_storage_minecart(glam::DVec3::ZERO);
+        let stack = Some(ItemStack::new(4, 5));
+        let mut contents = [None; 27];
+        contents[..3].fill(stack);
+        assert!(sim.set_cart_slots(cart, contents));
+        let book = RecipeBook::shared(&sim.registry);
+        let mut state = GuiState::default();
+        state.menu.kind = MenuKind::Cart(cart);
+        state.push(super::super::Screen::Inventory);
+        let mut config = crate::config::GameConfig {
+            gui_scale: 1,
+            ..Default::default()
+        };
+        let [gx, gy, _, _] = cart_window(320., 240.);
+        let mut frame = |input, sim: &mut Sim| {
+            let mut ctx = GuiContext {
+                config: &mut config,
+                sim: Some(sim),
+                assets: &assets,
+                subtitles: &[],
+                controllers: &[],
+                icon: &|_, _| 0,
+                measure: &|_| 0.,
+                info: &super::super::SystemInfo::default(),
+                debug: None,
+                preparing: false,
+            };
+            let mut list = bta_render::UiDrawList::new();
+            for action in state.draw(&mut list, 320., 240., &input, &mut ctx) {
+                if let Action::Menu(op) = action {
+                    super::super::menu::apply(&mut state.menu, op, sim, &book);
+                }
+            }
+        };
+        let mut input = UiInput {
+            mouse: [gx + 16., gy + 26.],
+            pressed: true,
+            down: true,
+            shift: true,
+            ..Default::default()
+        };
+        frame(input.clone(), &mut sim);
+        assert_eq!(sim.cart_slots(cart).unwrap()[..3], [None, stack, stack]);
+        input.end_frame();
+        input.mouse[0] += 36.;
+        frame(input.clone(), &mut sim);
+        assert_eq!(sim.cart_slots(cart).unwrap()[..3], [None; 3]);
+        assert_eq!(sim.inventory.slots[8], Some(ItemStack::new(4, 15)));
+
+        // Re-entering a visited slot does not move a stack added during the hold.
+        contents[..3].fill(None);
+        contents[0] = stack;
+        assert!(sim.set_cart_slots(cart, contents));
+        input.mouse[0] -= 36.;
+        frame(input.clone(), &mut sim);
+        assert_eq!(sim.cart_slots(cart).unwrap()[0], stack);
+        input.down = false;
+        input.released = true;
+        frame(input.clone(), &mut sim);
+
+        // A fresh Shift-right drag transfers in the other direction.
+        sim.inventory.slots[0] = stack;
+        sim.inventory.slots[1] = stack;
+        input.end_frame();
+        input.mouse = [gx + 16., gy + 151.];
+        input.right_pressed = true;
+        input.right_down = true;
+        frame(input.clone(), &mut sim);
+        assert_eq!(sim.inventory.slots[0], None);
+        input.end_frame();
+        input.mouse[0] += 18.;
+        frame(input, &mut sim);
+        assert_eq!(sim.inventory.slots[1], None);
+        assert_eq!(
+            sim.cart_slots(cart).unwrap()[0],
+            Some(ItemStack::new(4, 15))
+        );
+    }
 
     fn tooltip_lines(
         name: &str,

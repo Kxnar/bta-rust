@@ -710,12 +710,10 @@ pub(super) fn draw_item_icon_tinted(
             .find(|i| i.id == id)
             .and_then(|i| i.block_id)
             .unwrap_or(id);
-        let v = assets.visuals.for_quality(
-            block,
-            stack.meta.clamp(0, 15) as u8,
-            ctx.config.leaves_quality(),
-            true,
-        );
+        let meta = stack.meta.clamp(0, i16::from(u8::MAX)) as u8;
+        let v = assets
+            .visuals
+            .for_quality(block, meta, ctx.config.leaves_quality(), true);
         let [_, top, _, south, _, east] = v.side_layers;
         if top != 0 || south != 0 || east != 0 {
             let variant = ctx.sim.map_or(SEASON_COLORMAPS[1], |s| {
@@ -737,7 +735,6 @@ pub(super) fn draw_item_icon_tinted(
             let s = ui.s;
             // Real model cuboids (slabs, stairs, fences, chests...); plain cubes
             // fall back to the three-face icon.
-            let meta = stack.meta.clamp(0, 15) as u8;
             let slot = bta_render::SlotRect {
                 x: x * s,
                 y: y * s,

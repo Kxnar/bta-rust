@@ -155,6 +155,11 @@ pub(crate) fn render(
                 String::new(),
             ],
             line: 2,
+            picture: 0,
+            ink: 15,
+            glowing: false,
+            paint: None,
+            wall: false,
         });
     }
     let shot = |name, stack, mouse, with_sim, setup| Shot {

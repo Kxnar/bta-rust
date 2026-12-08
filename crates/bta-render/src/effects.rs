@@ -47,6 +47,7 @@ pub enum ParticleKind {
     BlockBreak {
         block: u16,
         meta: u8,
+        face: bta_world::Direction,
         uv_offset: f32,
     },
     Smoke,
@@ -311,6 +312,8 @@ pub enum TileEntityKind {
     /// `rotation` is the standing sign's 0..15 metadata or the wall facing 2..5.
     Sign {
         ink: u8,
+        paint: Option<u8>,
+        picture: u8,
         glowing: bool,
         lines: [String; 4],
         wall: bool,

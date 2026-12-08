@@ -9,6 +9,7 @@ mod mechanics;
 mod paintings;
 mod persistence;
 mod progression;
+mod signs;
 mod spawning;
 mod tiles;
 
@@ -110,6 +111,7 @@ pub struct Sim {
     /// player data in BTA, not saved).
     pub selected_painting_art: u8,
     painting_picker: bool,
+    sign_editor: Option<BlockPos>,
     mounted: Option<u64>,
     rider_yaw_delta: f32,
     pub turn_with_vehicle: bool,
@@ -218,6 +220,7 @@ impl Sim {
             cart_screen: None,
             selected_painting_art: 0,
             painting_picker: false,
+            sign_editor: None,
             mounted: None,
             rider_yaw_delta: 0.0,
             turn_with_vehicle: true,

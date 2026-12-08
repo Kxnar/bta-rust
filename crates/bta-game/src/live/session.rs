@@ -11,15 +11,12 @@ use crate::{
         menu::{self, MenuKind},
     },
     launcher,
-    present::{
-        effects::{self, ClientEffects},
-        tile_entities,
-    },
+    present::effects::{self, ClientEffects},
     streaming::ChunkStreamer,
 };
 use anyhow::{Context, Result};
 use bta_audio::{BlockSoundKind, SoundCategory};
-use bta_world::{BlockPos, Direction, InputCommand, InputFrame, SimEvent, WorldType};
+use bta_world::{BlockPos, InputCommand, InputFrame, SimEvent, WorldType};
 use glam::DVec3;
 use std::{path::PathBuf, time::Instant};
 
@@ -108,7 +105,8 @@ impl LiveApp {
             Some(&save_root),
             ChunkStreamer::default_threads(),
         )?;
-        let fx = ClientEffects::new(&sim);
+        let mut fx = ClientEffects::new(&sim);
+        fx.particle_assets = Some(self.assets.clone());
         let cheats = match (&mut sim.world.storage, self.pending_cheats.take()) {
             (Some(storage), Some(cheats)) => {
                 storage.level.cheats_enabled = cheats;
@@ -246,20 +244,9 @@ impl LiveApp {
                 s.use_timer = USE_REPEAT_TICKS;
             }
         }
-        // Signs are placed client-side so the editor opens on the new tile entity;
-        // every container (furnaces, blast furnaces, trommels, chests, dispensers) is
-        // opened and ticked by the simulation itself.
-        let mut edit_sign = None;
-        if input.use_pressed
-            && !s.sim.player.crouched
-            && let Some(hit) = s.sim.target()
-            && let Some(pos) = place_sign(&mut s.sim, hit.pos, hit.face)
-        {
-            edit_sign = Some(pos);
-            input.use_pressed = false;
-        }
         s.prev_pos = s.sim.player.position;
         let cfg = &self.launcher.config;
+        s.fx.biome_water = cfg.option_switch("biome_water", true);
         s.fx.sprinting = input.sprint && !input.sneak;
         s.fx.fov_modification = cfg.option_switch("fov_modification", true);
         s.fx.screen_motion = cfg.option_switch("camera_shake", true);
@@ -413,26 +400,29 @@ impl LiveApp {
         }
         // Using a workbench/chest/furnace/machine opens its container screen.
         let opened = s.sim.screen.map(|sc| menu_for(&s.sim, sc));
-        let picker = self
-            .session
-            .as_mut()
-            .is_some_and(|s| s.sim.take_painting_picker_request());
+        let picker = s.sim.take_painting_picker_request();
+        let edit_sign = s.sim.take_sign_editor_request();
         if self.gui.in_game() {
-            if picker && let Some(s) = &self.session {
-                let art = usize::from(s.sim.selected_painting_art);
-                self.gui.open_painting_picker(art);
+            if picker {
+                self.gui
+                    .open_painting_picker(usize::from(s.sim.selected_painting_art));
             } else if let Some(kind) = opened {
                 self.open_menu(kind);
-            } else if let Some(pos) = edit_sign {
-                let lines = self
-                    .session
-                    .as_ref()
-                    .and_then(|s| machines::sign(&s.sim, pos))
-                    .unwrap_or_default();
+            } else if let Some(pos) = edit_sign
+                && let Some(bta_world::containers::Container::Sign(lines)) =
+                    s.sim.world.container(pos)
+            {
+                let (ink, picture, glowing) = s.sim.sign_style(pos);
+                let block = s.sim.world.block(pos);
                 self.gui.sign = Some(SignEdit {
                     pos,
                     lines,
                     line: 0,
+                    picture,
+                    ink,
+                    glowing,
+                    paint: matches!(block, 713 | 714).then(|| s.sim.world.meta(pos) >> 4),
+                    wall: matches!(block, 711 | 714),
                 });
                 self.gui.push(Screen::SignEdit);
             }
@@ -498,16 +488,15 @@ fn menu_for(sim: &bta_world::Sim, sc: bta_world::sim::Screen) -> MenuKind {
         S::Chest(p) | S::Furnace(p) if machines::open_machine(sim, p).is_some() => {
             MenuKind::Machine(p, machines::open_machine(sim, p).unwrap())
         }
-        S::Chest(p)
-            if let Some(t) = sim
-                .world
-                .container(p)
-                .as_ref()
-                .and_then(crate::gui::menu::TileUi::of_container) =>
+        S::Chest(p) => match sim
+            .world
+            .container(p)
+            .as_ref()
+            .and_then(crate::gui::menu::TileUi::of_container)
         {
-            MenuKind::Tile(p, t)
-        }
-        S::Chest(p) => MenuKind::Chest(p, double_chest(sim, p)),
+            Some(tile) => MenuKind::Tile(p, tile),
+            None => MenuKind::Chest(p, double_chest(sim, p)),
+        },
         S::Furnace(p) => MenuKind::Furnace(p),
         S::Inventory => match sim.open_cart() {
             Some(id) => MenuKind::Cart(id),
@@ -528,71 +517,4 @@ fn double_chest(sim: &bta_world::Sim, p: BlockPos) -> Option<BlockPos> {
             z: p.z + dz,
         })
         .find(|q| sim.world.block(*q) == id)
-}
-
-/// Place a held sign on the clicked face (posts on top faces, rotated to face the
-/// player; wall signs on sides). Returns the new sign position.
-fn place_sign(sim: &mut bta_world::Sim, hit: BlockPos, face: Direction) -> Option<BlockPos> {
-    if sim.player.held_object.is_some() {
-        return None;
-    }
-    let held = sim.inventory.held()?;
-    let ns = sim
-        .registry
-        .items
-        .iter()
-        .find(|i| i.id == held.id)
-        .map(|i| i.namespace_id.as_str())?;
-    let painted = match ns {
-        "minecraft:item/sign" => false,
-        "minecraft:item/sign_painted" => true,
-        _ => return None,
-    };
-    let (block, meta) = match face {
-        Direction::Down => return None,
-        Direction::Up => {
-            let r = (((sim.player.yaw + 180.0) * 16.0 / 360.0) + 0.5).floor() as i32 & 15;
-            (
-                if painted {
-                    tile_entities::SIGN_POST_PAINTED
-                } else {
-                    tile_entities::SIGN_POST
-                },
-                r as u8,
-            )
-        }
-        d => {
-            let m = match d {
-                Direction::North => 2,
-                Direction::South => 3,
-                Direction::West => 4,
-                _ => 5,
-            };
-            (
-                if painted {
-                    tile_entities::SIGN_WALL_PAINTED
-                } else {
-                    tile_entities::SIGN_WALL
-                },
-                m,
-            )
-        }
-    };
-    let pos = hit.offset(face);
-    let here = sim.world.block(pos);
-    if here != 0 && !sim.world.blocks.is_liquid(here) {
-        return None;
-    }
-    let paint = if painted {
-        (held.meta.max(0) as u8) << 4
-    } else {
-        0
-    };
-    if !sim.world.set_block(pos, block, meta | paint) {
-        return None;
-    }
-    if !sim.player.creative {
-        sim.inventory.take_one();
-    }
-    Some(pos)
 }

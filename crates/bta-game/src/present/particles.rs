@@ -144,12 +144,19 @@ impl ParticleSystem {
     /// `ParticleBlockBreaking` shared setup: grey tint, half size, base `Particle`
     /// lifetime `4 / (rand * 0.9 + 0.1)` (alive while `age++ < lifetime`, one tick
     /// more than `tick`'s `age >= max_age` cut) and no ground friction.
-    fn block_fragment(&mut self, block: u16, meta: u8, p: DVec3, vel: DVec3) -> Live {
+    fn block_fragment(
+        &mut self,
+        (block, meta, face): (u16, u8, Direction),
+        p: DVec3,
+        vel: DVec3,
+        tint: u32,
+    ) -> Live {
         let uv_offset = self.rng.next_float() * 0.75;
         let mut l = self.base(
             ParticleKind::BlockBreak {
                 block,
                 meta,
+                face,
                 uv_offset,
             },
             p,
@@ -157,14 +164,16 @@ impl ParticleSystem {
         );
         l.gravity = 0.04;
         l.size *= 0.5;
-        l.color = [0.6, 0.6, 0.6, 1.0];
+        for (channel, shift) in l.color.iter_mut().zip([16, 8, 0]) {
+            *channel = f32::from(((tint >> shift) & 255) as u8) / 255.0 * 0.6;
+        }
         l.max_age = (4.0 / (self.rand() * 0.9 + 0.1)) as u32 + 1;
         l.ground_friction = false;
         l
     }
 
     /// `ParticleDigging` debris for a destroyed block (`addBlockDestroyEffects`, 4x4x4).
-    pub(crate) fn block_destroyed(&mut self, pos: BlockPos, block: u16, meta: u8) {
+    pub(crate) fn block_destroyed(&mut self, pos: BlockPos, block: u16, meta: u8, tints: [u32; 6]) {
         let base = DVec3::new(pos.x as f64, pos.y as f64, pos.z as f64);
         for i in 0..4 {
             for j in 0..4 {
@@ -176,7 +185,8 @@ impl ParticleSystem {
                     );
                     let p = base + off;
                     let vel = self.jittered(off - DVec3::splat(0.5));
-                    let l = self.block_fragment(block, meta, p, vel);
+                    let face = Direction::ALL[self.rng.next_int_bounded(6) as usize];
+                    let l = self.block_fragment((block, meta, face), p, vel, tints[face as usize]);
                     self.push(l);
                 }
             }
@@ -185,7 +195,14 @@ impl ParticleSystem {
 
     /// `ParticleEngine.crack`: one fragment 0.1 off the struck face of the block's
     /// shape `bounds` (world space), at power 0.2 and scale 0.6.
-    pub(crate) fn block_hit(&mut self, bounds: Aabb, block: u16, meta: u8, face: Direction) {
+    pub(crate) fn block_hit(
+        &mut self,
+        bounds: Aabb,
+        block: u16,
+        meta: u8,
+        face: Direction,
+        tint: u32,
+    ) {
         const R: f64 = 0.1;
         let min = DVec3::new(bounds.min_x, bounds.min_y, bounds.min_z);
         let max = DVec3::new(bounds.max_x, bounds.max_y, bounds.max_z);
@@ -204,7 +221,7 @@ impl ParticleSystem {
         // setPower(0.2) keeps the constructor's +0.1 lift.
         let v = self.jittered(DVec3::ZERO);
         let vel = DVec3::new(v.x * 0.2, (v.y - 0.1) * 0.2 + 0.1, v.z * 0.2);
-        let mut l = self.block_fragment(block, meta, p, vel);
+        let mut l = self.block_fragment((block, meta, face), p, vel, tint);
         l.size *= 0.6;
         self.push(l);
     }
@@ -401,9 +418,7 @@ impl ParticleSystem {
         use bta_world::sim::ParticleKind as K;
         let p = e.position;
         match e.kind {
-            K::BlockBreak { block, meta } => {
-                self.block_destroyed(BlockPos::from_coords(p.to_array()), block, meta)
-            }
+            K::BlockBreak { .. } => {}
             K::Flame => self.flame(p),
             K::Smoke => self.smoke(p, 1.0),
             K::Explosion => self.explosion(p),
@@ -559,9 +574,9 @@ mod tests {
             max_z: -1.,
         };
         for _ in 0..200 {
-            ps.block_hit(bounds, 1, 0, Direction::Up);
+            ps.block_hit(bounds, 1, 0, Direction::Up, 0xffffff);
         }
-        ps.block_hit(bounds, 1, 0, Direction::West);
+        ps.block_hit(bounds, 1, 0, Direction::West, 0xffffff);
         let (west, up) = ps.live.split_last().unwrap();
         assert_eq!(west.pos.x, 3.9);
         assert!((-1.9..=-1.1).contains(&west.pos.z));
@@ -588,7 +603,7 @@ mod tests {
     fn particles_age_out_and_are_capped() {
         let world = World::new(1, WorldType::Flat);
         let mut ps = ParticleSystem::new(7);
-        ps.block_destroyed(BlockPos { x: 0, y: 100, z: 0 }, 1, 0);
+        ps.block_destroyed(BlockPos { x: 0, y: 100, z: 0 }, 1, 0, [0xffffff; 6]);
         assert_eq!(ps.len(), 64);
         for _ in 0..200 {
             ps.tick(&world);
@@ -627,7 +642,7 @@ mod tests {
             position: DVec3::new(0.5, 100.5, 0.5),
             kind,
         };
-        ps.world_event(&at(K::BlockBreak { block: 1, meta: 0 }));
+        ps.block_destroyed(BlockPos { x: 0, y: 100, z: 0 }, 1, 0, [0xffffff; 6]);
         assert_eq!(ps.len(), 64);
         ps.world_event(&at(K::Explosion));
         ps.world_event(&at(K::Note {

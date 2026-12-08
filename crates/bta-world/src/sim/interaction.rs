@@ -374,7 +374,7 @@ impl Sim {
         if self.player.crouched && self.inventory.held().is_none() && self.pickup_tile(p) {
             return;
         }
-        if !carrying && self.paint_block(p)
+        if !carrying && (self.use_sign(p) || self.paint_block(p))
             || (!carrying || !self.player.crouched) && self.use_special_tile(p)
         {
             return;
@@ -652,18 +652,13 @@ impl Sim {
     ) {
         let p = hit.pos;
         let meta = self.world.meta(p);
+        if matches!(stack.id, 16451 | 16549) {
+            self.place_sign(hit, stack, events);
+            return;
+        }
         let Some(mut id) = placed_block(&self.registry, stack.id) else {
             return;
         };
-        if stack.id == 16451 {
-            id = if hit.face == Direction::Up {
-                710
-            } else if hit.face == Direction::Down {
-                return;
-            } else {
-                711
-            };
-        }
         if id == AIR || !self.world.blocks.palette.contains(&id) {
             return;
         }
@@ -719,16 +714,18 @@ impl Sim {
             }
             id if block_props::is_slab(id) => data & !3 | if upper { 2 } else { 0 },
             id if block_props::is_stairs(id) => {
-                [2, 1, 3, 0][rotation as usize] | if upper { 8 } else { 0 }
+                (data & 0xf0) | [2, 1, 3, 0][rotation as usize] | if upper { 8 } else { 0 }
             }
             570..=574 => {
-                (match hit.face {
-                    Direction::South => 1,
-                    Direction::North => 0,
-                    Direction::East => 3,
-                    Direction::West => 2,
-                    _ => [0, 3, 1, 2][rotation as usize],
-                }) | if upper { 8 } else { 0 }
+                (data & 0xf0)
+                    | (match hit.face {
+                        Direction::South => 1,
+                        Direction::North => 0,
+                        Direction::East => 3,
+                        Direction::West => 2,
+                        _ => [0, 3, 1, 2][rotation as usize],
+                    })
+                    | if upper { 8 } else { 0 }
             }
             id if matches!(
                 id,
@@ -738,7 +735,7 @@ impl Sim {
                 if !self.world.blocks.is_solid(self.world.block(p)) {
                     return;
                 }
-                match hit.face {
+                let side = match hit.face {
                     Direction::East => 1,
                     Direction::West => 2,
                     Direction::South => 3,
@@ -753,7 +750,8 @@ impl Sim {
                         7 + u8::from(rotation.is_multiple_of(2))
                     }
                     _ => return,
-                }
+                };
+                (data & 0xf0) | side
             }
             590..=599 => {
                 let left = Direction::HORIZONTAL[((rotation + 1) % 4) as usize];

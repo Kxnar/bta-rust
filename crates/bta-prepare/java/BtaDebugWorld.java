@@ -129,7 +129,9 @@ public final class BtaDebugWorld {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 1) throw new IllegalArgumentException("Usage: BtaDebugWorld.java <new output directory>");
+        if (args.length < 1 || args.length > 2) {
+            throw new IllegalArgumentException("Usage: BtaDebugWorld.java <new output directory> [gallery name]");
+        }
         Class.forName("org.useless.seedviewer.bta.BTAChunkProvider");
         EntityDispatcher.init();
         TileEntityDispatcher.init();
@@ -139,10 +141,12 @@ public final class BtaDebugWorld {
 
         var blocks = Arrays.stream(Blocks.blocksList)
             .filter(block -> block != null && block.id() != 0).toList();
-        writeGallery(output, blocks);
-        writeMetadataArchive(output, blocks);
-        System.out.printf("Saved %d non-air blocks and %,d raw metadata cases under %s%n",
-            blocks.size(), blocks.size() * 256, output);
+        writeGallery(output, blocks, args.length == 2 ? args[1] : "BTA Debug Gallery");
+        if (args.length == 1) {
+            writeMetadataArchive(output, blocks);
+            System.out.printf("Saved %d non-air blocks and %,d raw metadata cases under %s%n",
+                blocks.size(), blocks.size() * 256, output);
+        }
         // BTA's human mob can start a background skin fetch during decoding.
         System.exit(0);
     }
@@ -170,8 +174,7 @@ public final class BtaDebugWorld {
         return world;
     }
 
-    private static void writeGallery(Path output, List<Block<?>> blocks) throws IOException {
-        String name = "BTA Debug Gallery";
+    private static void writeGallery(Path output, List<Block<?>> blocks, String name) throws IOException {
         var format = new SaveFormat19135(output.toFile());
         var storage = new LevelStorageCore(format, output.toFile(), name);
         Fixture world = newFixture(storage, name, -64, 2);

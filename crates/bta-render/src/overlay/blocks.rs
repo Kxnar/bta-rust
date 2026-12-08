@@ -170,7 +170,7 @@ pub(super) fn paintings(
     }
 }
 
-/// `TileEntityRendererSign`: black text centred on the board, 10 px line pitch.
+/// `TileEntityRendererSign`: board picture and centred text.
 pub(super) fn sign_text(
     out: &mut Vec<OverlayVertex>,
     effects: &FrameEffects,
@@ -181,10 +181,12 @@ pub(super) fn sign_text(
     for te in &effects.tile_entities {
         let TileEntityKind::Sign {
             ink,
+            picture,
             glowing,
             lines,
             wall,
             rotation,
+            ..
         } = &te.kind
         else {
             continue;
@@ -194,8 +196,19 @@ pub(super) fn sign_text(
         let root = crate::entities_gpu::sign_root(base, *wall, *rotation);
         // Board centre in model pixels; one font pixel is 0.016666668 / (1/16) model px.
         let center_y = if *wall { 13. } else { 20. };
+        if (1..bta_assets::SIGN_PICTURES.len() as u8).contains(picture) {
+            let pt = |x, y| root.transform_point3(Vec3::new(x, center_y + y, 1.05));
+            push_quad(
+                out,
+                [pt(-12., -6.), pt(12., -6.), pt(12., 6.), pt(-12., 6.)],
+                [[0., 1.], [1., 1.], [1., 0.], [0., 0.]],
+                [255; 4],
+                misc::SIGN_PICTURES + u32::from(*picture),
+                flags::MISC | flags::lit(lit),
+            );
+        }
         let px = 16. / 60.;
-        let z = 1.05;
+        let z = 1.1;
         let f = flags::FONT | flags::lit(if *glowing { 0xff } else { lit });
         let [r, g, b, _] = assets.sign_colors[usize::from(*ink).min(15)];
         let boost = if *glowing { 96 } else { 0 };
@@ -205,43 +218,48 @@ pub(super) fn sign_text(
             b.saturating_add(boost),
             255,
         ];
-        let border = [color[0] / 4, color[1] / 4, color[2] / 4, 255];
+        let mut glyphs = Vec::new();
         for (row, line) in lines.iter().enumerate() {
             let width = crate::ui::measure_text(assets, font, line, 1.);
-            let mut x = -width / 2.;
             let top = row as f32 * 10. - lines.len() as f32 * 5.;
-            for ch in line.chars() {
-                let Some(g) = crate::ui::glyph(assets, font, ch) else {
-                    continue;
-                };
-                if g.width_px > 0. {
-                    let (x0, x1) = (x * px, (x + g.width_px) * px);
-                    let (y0, y1) = (center_y - top * px, center_y - (top + g.height_px) * px);
-                    let mut draw = |dx: f32, dy: f32, color| {
-                        let pt = |x: f32, y: f32| {
-                            root.transform_point3(Vec3::new(x + dx * px, y + dy * px, z))
-                        };
-                        push_quad(
-                            out,
-                            [pt(x0, y1), pt(x1, y1), pt(x1, y0), pt(x0, y0)],
-                            [[g.u0, g.v1], [g.u1, g.v1], [g.u1, g.v0], [g.u0, g.v0]],
-                            color,
-                            u32::from(g.page),
-                            f,
-                        );
+            glyphs.clear();
+            crate::ui::text_run(
+                &mut glyphs,
+                (assets, font),
+                line,
+                [-width / 2., top],
+                1.,
+                color,
+                false,
+            );
+            for glyph in &glyphs {
+                let [x, y, w, h] = glyph.rect;
+                let [u0, v0, u1, v1] = glyph.uv;
+                let tint = glyph.color.to_le_bytes();
+                let mut draw = |dx, dy, tint| {
+                    let pt = |x: f32, y: f32| {
+                        root.transform_point3(Vec3::new((x + dx) * px, center_y - (y + dy) * px, z))
                     };
-                    if *glowing && effects.fancy_sign_outlines {
-                        for dx in -1..=1 {
-                            for dy in -1..=1 {
-                                if dx != 0 || dy != 0 {
-                                    draw(dx as f32, dy as f32, border);
-                                }
+                    push_quad(
+                        out,
+                        [pt(x, y + h), pt(x + w, y + h), pt(x + w, y), pt(x, y)],
+                        [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+                        tint,
+                        glyph.layer,
+                        f,
+                    );
+                };
+                if *glowing && effects.fancy_sign_outlines {
+                    let border = [tint[0] / 4, tint[1] / 4, tint[2] / 4, 255];
+                    for dx in -1..=1 {
+                        for dy in -1..=1 {
+                            if dx != 0 || dy != 0 {
+                                draw(dx as f32, dy as f32, border);
                             }
                         }
                     }
-                    draw(0., 0., color);
                 }
-                x += g.advance_px;
+                draw(0., 0., tint);
             }
         }
     }

@@ -107,9 +107,15 @@ pub(crate) const SKIN_VARIANTS: &[(&str, &str, u8)] = &[
 
 /// Every extra variant skin as (skin key, texture path), in layer order after [`SKINS`].
 fn variant_skins() -> impl Iterator<Item = (String, String)> {
-    SKIN_VARIANTS.iter().flat_map(|&(key, dir, count)| {
-        (1..count).map(move |n| (format!("{key}_{n}"), format!("entity/{dir}/{n}.png")))
-    })
+    SKIN_VARIANTS
+        .iter()
+        .flat_map(|&(key, dir, count)| {
+            (1..count).map(move |n| (format!("{key}_{n}"), format!("entity/{dir}/{n}.png")))
+        })
+        .chain(
+            bta_assets::SIGN_BOARD_COLORS
+                .map(|color| (format!("sign_{color}"), format!("entity/sign/{color}.png"))),
+        )
 }
 
 /// Entity skins, loaded once and shared by the texture array and the UV scale.
@@ -521,9 +527,18 @@ impl Models {
             let base = Vec3::new(te.pos.x as f32, te.pos.y as f32, te.pos.z as f32);
             let light = sample_light(base + 0.5);
             match &te.kind {
-                TileEntityKind::Sign { wall, rotation, .. } => {
+                TileEntityKind::Sign {
+                    wall,
+                    rotation,
+                    paint,
+                    ..
+                } => {
                     let root = sign_root(base, *wall, *rotation);
-                    let name = if *wall { "sign.wall" } else { "sign.post" };
+                    let model = if *wall { "sign.wall" } else { "sign.post" };
+                    let painted = paint.map(|n| {
+                        format!("{model}#{}", bta_assets::SIGN_BOARD_COLORS[usize::from(n)])
+                    });
+                    let name = painted.as_deref().unwrap_or(model);
                     let anim = Anim {
                         kind: AnimKind::Static,
                         ..Default::default()

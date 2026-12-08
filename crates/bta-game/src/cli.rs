@@ -285,6 +285,9 @@ pub(crate) struct LauncherArgs {
     pub(crate) seed: Option<i64>,
     #[arg(long, requires = "create")]
     pub(crate) world_type: Option<WorldTypeArg>,
+    /// Generate a fresh BTA Debug Gallery in native saves.
+    #[arg(long)]
+    pub(crate) create_debug_gallery: bool,
     /// Delete a native world (permanent).
     #[arg(long, value_name = "NAME")]
     pub(crate) delete: Option<String>,
@@ -609,6 +612,11 @@ fn launcher(a: LauncherArgs) -> Result<ExitCode> {
             w.world_type,
             w.path.display()
         );
+        acted = true;
+    }
+    if a.create_debug_gallery {
+        let world = l.create_debug_gallery()?;
+        println!("created {:?} at {}", world.name, world.path.display());
         acted = true;
     }
     if let Some(name) = &a.delete {

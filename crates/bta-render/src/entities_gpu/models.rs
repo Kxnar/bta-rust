@@ -111,6 +111,12 @@ fn mesh_defs() -> Vec<MeshDef> {
         def("sign.post", "sign.post", "sign"),
         def("sign.wall", "sign.wall", "sign"),
     ];
+    for model in ["sign.post", "sign.wall"] {
+        v.extend(
+            bta_assets::SIGN_BOARD_COLORS
+                .map(|color| def(&format!("{model}#{color}"), model, &format!("sign_{color}"))),
+        );
+    }
     v.extend(SKINS.iter().filter_map(|&(key, _)| {
         let material = key.strip_prefix("statue_")?;
         let model = if material == "pigman" {
@@ -195,7 +201,7 @@ fn push_box(data: &mut Vec<ModelVertex>, cuboid: BoxPrimitive<'_>, layer: u32, b
     }
 }
 
-/// `EntityRendererArrow`: two crossed shaft quads plus the fletching square.
+/// `EntityRendererArrow`: two crossed shaft quads plus the end cap.
 fn arrow_mesh(data: &mut Vec<ModelVertex>, skins: &SkinSet) {
     let Some(layer) = SkinSet::layer("arrows") else {
         return;
@@ -226,9 +232,10 @@ fn arrow_mesh(data: &mut Vec<ModelVertex>, skins: &SkinSet) {
         Vec3::new(-7., 2., -2.),
     ];
     let tail_uv = [uv(0., b0), uv(5. / 16., b0), uv(5. / 16., b1), uv(0., b1)];
+    // The entity pass draws both sides. Duplicate faces compete for depth and
+    // flicker because their opposite normals give them different shading.
     quad(tail, tail_uv, -Vec3::X);
-    quad(tail.map(|p| Vec3::new(p.x, -p.y, p.z)), tail_uv, Vec3::X);
-    for j in 0..4 {
+    for j in 0..2 {
         let r = Mat4::from_rotation_x(j as f32 * PI / 2. + PI / 4.);
         let p = [
             Vec3::new(-8., -2., 0.),
@@ -355,6 +362,26 @@ impl Models {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrow_mesh_has_one_quad_per_surface() {
+        let layer = SkinSet::layer("arrows").unwrap() as usize;
+        let mut images = vec![RgbaImage::default(); layer + 1];
+        images[layer] = RgbaImage {
+            width: 16,
+            height: 32,
+            rgba: vec![255; 16 * 32 * 4],
+        };
+        let skins = SkinSet {
+            images,
+            sheep_colors: [[255; 4]; 16],
+            width: 16,
+            height: 32,
+        };
+        let mut vertices = Vec::new();
+        arrow_mesh(&mut vertices, &skins);
+        assert_eq!(vertices.len(), 3 * crate::mesh::TRI.len());
+    }
 
     #[test]
     fn every_mesh_def_has_a_skin() {

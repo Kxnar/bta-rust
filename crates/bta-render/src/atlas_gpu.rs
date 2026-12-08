@@ -125,7 +125,7 @@ fn image_array(
         sizes,
     )
 }
-/// Fixed layers of the misc texture array; paintings follow [`misc::FIXED`].
+/// Fixed layers of the misc texture array, followed by sign pictures and paintings.
 pub(crate) mod misc {
     use super::*;
     pub(crate) const SIZE: u32 = 256;
@@ -153,7 +153,7 @@ pub(crate) mod misc {
     pub(crate) const BUBBLE_LAVA: u32 = 39;
     pub(crate) const PUMPKIN: u32 = 40;
     pub(crate) const ART_BACKING: u32 = 41;
-    pub(crate) const FIXED: u32 = 42;
+    pub(crate) const SIGN_PICTURES: u32 = 42;
     fn paths() -> Vec<String> {
         let mut v: Vec<String> = [
             "environment/rain.png",
@@ -189,7 +189,8 @@ pub(crate) mod misc {
             ]
             .map(String::from),
         );
-        debug_assert_eq!(v.len(), FIXED as usize);
+        debug_assert_eq!(v.len(), SIGN_PICTURES as usize);
+        v.extend(bta_assets::SIGN_PICTURES.map(|name| format!("gui/sign/{name}.png")));
         v
     }
     /// Nearest-neighbour resample so every layer tiles with plain `fract(uv)`.

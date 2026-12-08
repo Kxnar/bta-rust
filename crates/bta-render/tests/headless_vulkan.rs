@@ -953,6 +953,8 @@ fn sign_outline_quality_changes_only_glowing_sign_pixels() -> Result<()> {
         frame.effects.tile_entities = vec![TileEntityRender {
             pos: bta_world::BlockPos { x: 0, y: 0, z: 0 },
             kind: TileEntityKind::Sign {
+                paint: None,
+                picture: 0,
                 lines: ["Text".into(), String::new(), String::new(), String::new()],
                 wall: false,
                 rotation: 0,
