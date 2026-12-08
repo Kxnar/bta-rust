@@ -8,8 +8,8 @@ use crate::{
 };
 use bta_core::{
     chunk::{ChunkData, ChunkSection},
-    nbt::NbtTag as Tag,
-    pos::{BlockPos, ChunkPos, SectionPos},
+    nbt::{Compound, NbtTag as Tag},
+    pos::{BlockPos, ChunkPos, Direction, SectionPos},
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
@@ -18,6 +18,18 @@ use std::{
     path::Path,
     sync::Arc,
 };
+
+pub struct CommandBlock {
+    pub id: u16,
+    pub metadata: i32,
+    pub data: Compound,
+}
+
+impl CommandBlock {
+    pub fn matches_state(&self, id: u16, metadata: u8) -> bool {
+        self.id == id && self.metadata == i32::from(metadata)
+    }
+}
 
 #[derive(Clone)]
 pub struct SectionNeighborhood {
@@ -326,6 +338,34 @@ impl World {
             c.packed_light(x, p.y as usize, z, &self.blocks)
         })
     }
+    /// Native entity light lookup, including upward and lateral light at lit interior surfaces.
+    pub fn entity_light(&self, p: BlockPos) -> u8 {
+        let in_bounds = |p: BlockPos| {
+            (0..256).contains(&p.y)
+                && (-32_000_000..=32_000_000).contains(&p.x)
+                && (-32_000_000..=32_000_000).contains(&p.z)
+        };
+        let saved_light = |p: BlockPos| {
+            if !in_bounds(p) {
+                0xf0
+            } else {
+                self.packed_light(p)
+            }
+        };
+        if in_bounds(p) && !self.blocks.is_lit_interior_surface(self.block(p)) {
+            return saved_light(p);
+        }
+        [
+            crate::Direction::Up,
+            crate::Direction::West,
+            crate::Direction::East,
+            crate::Direction::South,
+            crate::Direction::North,
+        ]
+        .into_iter()
+        .map(|d| saved_light(p.offset(d)))
+        .fold(0, |a, b| (a & 0xf0).max(b & 0xf0) | (a & 15).max(b & 15))
+    }
     /// Registry key stored in the chunk, including imported saves with remapped biome IDs.
     pub fn biome_at(&self, p: BlockPos) -> Option<&str> {
         let chunk = self.chunks.get(&p.chunk())?;
@@ -340,6 +380,66 @@ impl World {
             .find(|(_, value)| **value == id)
             .map(|(key, _)| key.as_str())
     }
+
+    /// A command query can sample an unloaded column without loading or populating it.
+    pub fn command_biome_at(&self, p: BlockPos) -> Option<String> {
+        if !(0..256).contains(&p.y)
+            || !(-32_000_000..=32_000_000).contains(&p.x)
+            || !(-32_000_000..=32_000_000).contains(&p.z)
+        {
+            return Some("minecraft:overworld.plains".to_owned());
+        }
+        let x = (p.x & 15) as usize;
+        let z = (p.z & 15) as usize;
+        let y = p.y as usize;
+        if let Some(chunk) = self.chunks.get(&p.chunk())
+            && let Some(section) = &chunk.sections[y / 16]
+        {
+            let id = i32::from(section.get_biome(x, y % 16, z));
+            if let Some((key, _)) = chunk.biomes.iter().find(|(_, value)| **value == id) {
+                return Some(key.clone());
+            }
+        }
+        let generated = self.generator.generate_unlit(p.x >> 4, p.z >> 4);
+        let y = y.min(self.generator.world_type.height() - 1);
+        let section = generated.sections[y / 16].as_ref()?;
+        let id = i32::from(section.get_biome(x, y % 16, z));
+        generated.biome_key(id).map(str::to_owned)
+    }
+
+    pub fn set_command_chunk_biome(&mut self, pos: ChunkPos, key: &str) -> bool {
+        if self.ensure_chunk(pos).is_err() {
+            return false;
+        }
+        let Some(chunk) = self.chunks.get_mut(&pos) else {
+            return false;
+        };
+        let biomes = Arc::make_mut(&mut chunk.biomes);
+        let id = match biomes.get(key).and_then(|&id| i8::try_from(id).ok()) {
+            Some(id) => id,
+            None => {
+                let Some(id) = (0..=i8::MAX)
+                    .find(|&id| !biomes.values().any(|&stored| stored == i32::from(id)))
+                else {
+                    return false;
+                };
+                biomes.insert(key.to_owned(), i32::from(id));
+                id
+            }
+        };
+        chunk.dirty = true;
+        for y in 0..16 {
+            self.edit_section(BlockPos {
+                x: pos.x * 16,
+                y: y * 16,
+                z: pos.z * 16,
+            })
+            .biome_map
+            .fill(id);
+        }
+        true
+    }
+
     pub fn temperature_at(&self, x: i32, z: i32) -> Option<f64> {
         let c = self.chunks.get(&ChunkPos {
             x: x >> 4,
@@ -427,6 +527,101 @@ impl World {
             .iter()
             .find(|t| containers::position(t) == Some(p))
     }
+    pub fn command_blocks_equal(&self, a: BlockPos, b: BlockPos) -> bool {
+        self.block(a) == self.block(b)
+            && self.meta(a) == self.meta(b)
+            && Self::command_tiles_equal(&self.command_tile_data(a), &self.command_tile_data(b))
+    }
+    pub(crate) fn command_tile_data(&self, pos: BlockPos) -> Compound {
+        let raw = self.tile_tag(pos);
+        let Some(tile) = self.container(pos) else {
+            return raw.and_then(Tag::as_compound).cloned().unwrap_or_default();
+        };
+        let Tag::Compound(mut data) = tile.encode(pos, raw) else {
+            return Compound::new();
+        };
+        match tile {
+            Container::Sign(_) => {
+                data.retain(|key, _| {
+                    matches!(
+                        key.as_str(),
+                        "id" | "x"
+                            | "y"
+                            | "z"
+                            | "Text1"
+                            | "Text2"
+                            | "Text3"
+                            | "Text4"
+                            | "Color"
+                            | "Picture"
+                            | "Glowing"
+                            | "Locked"
+                            | "OwnerUUID_msb"
+                            | "OwnerUUID_lsb"
+                    )
+                });
+                for (key, default) in [("Color", 15), ("Picture", 0)] {
+                    if !matches!(data.get(key), Some(Tag::Int(_))) {
+                        data.insert(key.into(), Tag::Int(default));
+                    }
+                }
+                for key in ["Locked", "Glowing"] {
+                    let value = matches!(data.get(key), Some(Tag::Byte(n)) if *n != 0);
+                    data.insert(key.into(), Tag::Byte(value.into()));
+                }
+            }
+            Container::Chest(_) => {
+                data.retain(|key, _| matches!(key.as_str(), "id" | "x" | "y" | "z" | "Items"));
+                if let Some(Tag::List { items, .. }) = data.get_mut("Items") {
+                    for item in items {
+                        if let Tag::Compound(fields) = item {
+                            fields.retain(|key, value| match key.as_str() {
+                                "id" | "Damage" | "Count" | "Expanded" | "Version" | "Slot" => true,
+                                "Data" => matches!(value, Tag::Compound(data) if !data.is_empty()),
+                                _ => false,
+                            });
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        data
+    }
+
+    pub(crate) fn command_tiles_equal(first: &Compound, second: &Compound) -> bool {
+        fn equal(a: &Tag, b: &Tag) -> bool {
+            let equal_float =
+                |a: f64, b: f64| a.to_bits() == b.to_bits() || a.is_nan() && b.is_nan();
+            match (a, b) {
+                (Tag::Float(a), Tag::Float(b)) => equal_float(f64::from(*a), f64::from(*b)),
+                (Tag::Double(a), Tag::Double(b)) => equal_float(*a, *b),
+                (Tag::DoubleArray(a), Tag::DoubleArray(b)) => {
+                    a.len() == b.len() && a.iter().zip(b).all(|(&a, &b)| equal_float(a, b))
+                }
+                (Tag::List { items: a, .. }, Tag::List { items: b, .. }) => {
+                    a.len() == b.len() && a.iter().zip(b).all(|(a, b)| equal(a, b))
+                }
+                (Tag::Compound(a), Tag::Compound(b)) => {
+                    a.len() == b.len()
+                        && a.iter()
+                            .zip(b)
+                            .all(|((ak, a), (bk, b))| ak == bk && equal(a, b))
+                }
+                _ => a == b,
+            }
+        }
+        let is_data = |key: &str| !matches!(key, "x" | "y" | "z");
+        let mut first = first.iter().filter(|(key, _)| is_data(key));
+        let mut second = second.iter().filter(|(key, _)| is_data(key));
+        loop {
+            match (first.next(), second.next()) {
+                (None, None) => return true,
+                (Some((ak, a)), Some((bk, b))) if ak == bk && equal(a, b) => {}
+                _ => return false,
+            }
+        }
+    }
     pub(crate) fn restore_tile(&mut self, to: BlockPos, tile: Tag) {
         if let Tag::Compound(mut fields) = tile {
             for (key, coord) in [("x", to.x), ("y", to.y), ("z", to.z)] {
@@ -443,6 +638,113 @@ impl World {
             }
         }
     }
+    /// BTA sets the block at metadata zero before applying metadata and tile data.
+    pub fn set_command_block(
+        &mut self,
+        pos: BlockPos,
+        id: u16,
+        meta: u8,
+        data: bta_core::nbt::Compound,
+    ) -> bool {
+        if !self.contains(pos) || id > 0x3fff {
+            return false;
+        }
+        let replaces = (self.block(pos), self.meta(pos)) != (id, 0);
+        if replaces && !self.set_block(pos, id, 0) {
+            return false;
+        }
+        let placed = self.block(pos);
+        if replaces && let Some(tile) = Container::empty(placed) {
+            self.restore_tile(pos, tile.encode(pos, None));
+        }
+        self.set_block(pos, placed, meta);
+        self.set_command_tile_data(pos, data);
+        true
+    }
+
+    fn set_command_tile_data(&mut self, pos: BlockPos, mut data: bta_core::nbt::Compound) {
+        let Some(current) = self.tile_tag(pos) else {
+            return;
+        };
+        let Some(id) = current.get_string("id") else {
+            return;
+        };
+        // BTA accepts mixed lists while reading commands, but the binary save format
+        // stores a single element type. Unknown values of that form cannot be saved.
+        data.retain(|_, field| field.retain_serializable_lists());
+        if matches!(id, "Sign" | "minecraft:sign") {
+            data.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "Text1"
+                        | "Text2"
+                        | "Text3"
+                        | "Text4"
+                        | "Color"
+                        | "Picture"
+                        | "Glowing"
+                        | "Locked"
+                        | "Owner"
+                        | "OwnerUUID_msb"
+                        | "OwnerUUID_lsb"
+                )
+            });
+            for key in ["Text1", "Text2", "Text3", "Text4"] {
+                let mut line = match data.remove(key) {
+                    Some(Tag::String(line)) => line,
+                    _ => String::new(),
+                };
+                let mut units = 0;
+                let end = line
+                    .char_indices()
+                    .find_map(|(i, ch)| {
+                        units += ch.len_utf16();
+                        (units > 15).then_some(i)
+                    })
+                    .unwrap_or(line.len());
+                line.truncate(end);
+                data.insert(key.into(), Tag::String(line));
+            }
+            for (key, default) in [("Color", 15), ("Picture", 0)] {
+                if !matches!(data.get(key), Some(Tag::Int(_))) {
+                    data.insert(key.into(), Tag::Int(default));
+                }
+            }
+            for key in ["Locked", "Glowing"] {
+                let value = matches!(data.get(key), Some(Tag::Byte(n)) if *n != 0);
+                data.insert(key.into(), Tag::Byte(value.into()));
+            }
+            let owner_keys = ["OwnerUUID_msb", "OwnerUUID_lsb"];
+            if !owner_keys
+                .iter()
+                .all(|key| matches!(data.get(*key), Some(Tag::Long(_))))
+            {
+                for key in owner_keys {
+                    if let Some(value) = current.get_long(key) {
+                        data.insert(key.into(), Tag::Long(value));
+                    }
+                }
+            }
+        }
+        data.insert("id".into(), Tag::String(id.into()));
+        self.restore_tile(pos, Tag::Compound(data));
+    }
+    pub(crate) fn bed_mate(&mut self, pos: BlockPos, meta: u8) -> io::Result<Option<BlockPos>> {
+        let direction = [
+            Direction::South,
+            Direction::West,
+            Direction::North,
+            Direction::East,
+        ][usize::from(meta & 3)];
+        let mate = pos.offset(if meta & 8 == 0 {
+            direction
+        } else {
+            direction.opposite()
+        });
+        self.ensure_chunk(mate.chunk())?;
+        Ok((self.block(mate) == 610 && (self.meta(mate) ^ meta) & 11 == 8).then_some(mate))
+    }
+
     pub fn set_block(&mut self, p: BlockPos, id: u16, meta: u8) -> bool {
         if !self.contains(p) || id > 0x3fff {
             return false;
@@ -451,9 +753,18 @@ impl World {
             return true;
         }
         let old = self.block(p);
-        if old == id && self.meta(p) == meta {
+        let old_meta = self.meta(p);
+        if old == id && old_meta == meta {
             return false;
         }
+        let bed_mate = if old == 610 && id != old {
+            let Ok(mate) = self.bed_mate(p, old_meta) else {
+                return false;
+            };
+            mate
+        } else {
+            None
+        };
         let (x, y, z) = coords(p);
         let old_col = if old != id {
             let c = &self.chunks[&p.chunk()];
@@ -493,8 +804,20 @@ impl World {
         } else {
             self.changed.insert(p);
         }
-        if old != id && matches!(old,280..=287|290..=300) {
-            let radius = if old < 290 { 4 } else { 1 };
+        if let Some(mate) = bed_mate {
+            self.set_block(mate, crate::ids::AIR, 0);
+        }
+        if old != id && matches!(old, 280..=287 | 290..=300 | crate::ids::LOG_SCORCHED) {
+            let radius = if matches!(old, 290..=300) { 1 } else { 4 };
+            let border = radius + 1;
+            let x_chunks = (p.x.saturating_sub(border) >> 4)..=(p.x.saturating_add(border) >> 4);
+            let z_chunks = (p.z.saturating_sub(border) >> 4)..=(p.z.saturating_add(border) >> 4);
+            if !x_chunks
+                .into_iter()
+                .all(|x| z_chunks.clone().all(|z| self.has_chunk(ChunkPos { x, z })))
+            {
+                return true;
+            }
             for x in -radius..=radius {
                 for y in -radius..=radius {
                     for z in -radius..=radius {
@@ -506,7 +829,7 @@ impl World {
                         let leaf = self.block(q);
                         let m = self.meta(q);
                         if (290..=300).contains(&leaf) && m & 9 == 0 {
-                            self.set_block(q, leaf, m | 8);
+                            self.set_metadata_without_neighbor_updates(q, m | 8);
                         }
                     }
                 }
@@ -683,6 +1006,17 @@ impl World {
     }
     pub(crate) fn furnaces(&self) -> Vec<BlockPos> {
         self.furnaces.iter().copied().collect()
+    }
+    pub(crate) fn set_metadata_without_neighbor_updates(&mut self, p: BlockPos, data: u8) {
+        let (x, y, z) = coords(p);
+        self.edit_section(p).set_meta(x, y, z, data);
+    }
+
+    /// The flowing/still IDs use the same material, light and block data.
+    /// A phase change redraws the section without notifying block neighbors.
+    pub(crate) fn set_fluid_phase(&mut self, p: BlockPos, id: u16) {
+        let (x, y, z) = coords(p);
+        self.edit_section(p).set_block(x, y, z, id);
     }
     pub(crate) fn take_changes(&mut self) -> BTreeSet<BlockPos> {
         std::mem::take(&mut self.changed)

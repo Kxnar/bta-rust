@@ -53,6 +53,10 @@ pub(crate) struct Choice {
 }
 
 impl Choice {
+    fn has_item(&self, id: u16) -> bool {
+        self.options.iter().any(|o| o.id == id)
+    }
+
     fn accepts(&self, s: ItemStack) -> Option<u16> {
         self.options
             .iter()
@@ -91,8 +95,44 @@ pub(crate) struct Entry {
     pub(crate) inputs: Vec<Choice>,
     pub(crate) output: Option<ItemStack>,
     pub(crate) weighted: Vec<WeightedOutput>,
+    pub(crate) acid_conversion: bool,
+    dye_encoding: DyeEncoding,
+    consumes_container: bool,
     /// Every item id any input accepts (fast rejection).
     ids: HashSet<u16>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum DyeEncoding {
+    Block,
+    UpperBlock,
+    Item,
+}
+
+impl DyeEncoding {
+    fn for_recipe(name: &str) -> Self {
+        // The prepared 8.0.1 registry omits useUpperMeta and useItemMeta.
+        match name {
+            "minecraft:workbench/buttons_planks_dyeing"
+            | "minecraft:workbench/chests_dyeing"
+            | "minecraft:workbench/fence_gates_planks_dyeing"
+            | "minecraft:workbench/pressureplates_planks_dyeing"
+            | "minecraft:workbench/slabs_planks_dyeing"
+            | "minecraft:workbench/stairs_planks_dyeing"
+            | "minecraft:workbench/trapdoor_planks_dyeing" => Self::UpperBlock,
+            "minecraft:workbench/doors_dyeing" | "minecraft:workbench/signs_dyeing" => Self::Item,
+            _ => Self::Block,
+        }
+    }
+
+    fn encode(self, dye_meta: i16) -> i16 {
+        let dye = dye_meta & 15;
+        match self {
+            Self::Block => 15 - dye,
+            Self::UpperBlock => (15 - dye) << 4,
+            Self::Item => dye,
+        }
+    }
 }
 
 impl Entry {
@@ -112,6 +152,15 @@ impl Entry {
             .map(|s| s.id)
             .chain(self.weighted.iter().map(|w| w.stack.id))
     }
+
+    fn matches_cell_count(&self, filled: usize) -> bool {
+        match self.recipe_type.as_str() {
+            "minecraft:crafting/dyeing"
+            | "minecraft:crafting/undyeing"
+            | "minecraft:crafting/repairable" => filled >= 2,
+            _ => self.cells() == filled,
+        }
+    }
 }
 
 pub(crate) struct RecipeBook {
@@ -119,7 +168,7 @@ pub(crate) struct RecipeBook {
     by_category: HashMap<Category, Vec<usize>>,
     producing: HashMap<u16, Vec<usize>>,
     using: HashMap<u16, Vec<usize>>,
-    dye: Option<u16>,
+    max_damage: HashMap<u16, u16>,
 }
 
 fn choice(reg: &RegistryBundle, ing: &RecipeIngredient) -> Choice {
@@ -129,7 +178,20 @@ fn choice(reg: &RegistryBundle, ing: &RecipeIngredient) -> Choice {
     } else if let Some(g) = &ing.group
         && let Some(list) = reg.item_groups.get(g.trim_start_matches('#'))
     {
-        options.extend(list.iter().filter_map(|s| resolve(reg, s)));
+        let stacks = list.iter().filter_map(|s| resolve(reg, s));
+        match g.trim_start_matches('#').strip_suffix("_buckets") {
+            Some(
+                state @ ("minecraft:acid" | "minecraft:icecream" | "minecraft:lava"
+                | "minecraft:milk" | "minecraft:water"),
+            ) => {
+                options.extend(
+                    stacks.flat_map(|stack| {
+                        (1..=3).filter_map(move |n| stack.filled_bucket(state, n))
+                    }),
+                );
+            }
+            _ => options.extend(stacks),
+        }
     }
     Choice { options }
 }
@@ -141,12 +203,17 @@ impl RecipeBook {
             .iter()
             .find(|i| i.namespace_id == "minecraft:item/dye")
             .map(|i| i.id);
+        let wet_sponge = reg
+            .blocks
+            .iter()
+            .find(|b| b.namespace_id == "minecraft:block/sponge_wet")
+            .map(|b| block_item(reg, b.id));
         let mut entries = vec![];
         for r in &reg.recipes {
             let Some(category) = Category::of(&r.recipe_type) else {
                 continue;
             };
-            entries.push(Self::entry(reg, r, category, dye));
+            entries.push(Self::entry(reg, r, category, dye, wet_sponge));
         }
         let mut by_category: HashMap<Category, Vec<usize>> = HashMap::new();
         let mut producing: HashMap<u16, Vec<usize>> = HashMap::new();
@@ -165,14 +232,39 @@ impl RecipeBook {
             by_category,
             producing,
             using,
-            dye,
+            max_damage: reg
+                .items
+                .iter()
+                .filter(|item| item.max_damage > 0)
+                .map(|item| (item.id, item.max_damage))
+                .collect(),
         }
     }
 
-    fn entry(reg: &RegistryBundle, r: &RecipeDef, category: Category, dye: Option<u16>) -> Entry {
+    fn entry(
+        reg: &RegistryBundle,
+        r: &RecipeDef,
+        category: Category,
+        dye: Option<u16>,
+        wet_sponge: Option<u16>,
+    ) -> Entry {
         let mut grid: [Option<Choice>; 9] = Default::default();
         let mut inputs = vec![];
         let shaped = !r.pattern.is_empty();
+        // These 8.0.1 recipes carry state tags and consumeContainers in the source.
+        let bucket_transform = match r.name.as_str() {
+            "minecraft:workbench/icecream_bucket_iron_from_milk"
+            | "minecraft:workbench/icecream_bucket_steel_from_milk" => {
+                Some(("minecraft:milk", 1..=3, 1))
+            }
+            "minecraft:workbench/icecream_bucket_steel_upgrade_1_to_2" => {
+                Some(("minecraft:icecream", 1..=1, 2))
+            }
+            "minecraft:workbench/icecream_bucket_steel_upgrade_2_to_3" => {
+                Some(("minecraft:icecream", 2..=2, 3))
+            }
+            _ => None,
+        };
         let (mut width, mut height) = (0, 0);
         if shaped {
             height = r.pattern.len().min(3);
@@ -183,7 +275,20 @@ impl RecipeBook {
                         continue;
                     }
                     if let Some(ing) = r.symbols.get(&c.to_string()) {
-                        let ch = choice(reg, ing);
+                        let mut ch = choice(reg, ing);
+                        if c == 'X'
+                            && let Some((state, charges, _)) = &bucket_transform
+                        {
+                            ch.options = ch
+                                .options
+                                .into_iter()
+                                .flat_map(|stack| {
+                                    charges
+                                        .clone()
+                                        .filter_map(move |n| stack.filled_bucket(state, n))
+                                })
+                                .collect();
+                        }
                         inputs.push(ch.clone());
                         grid[y * 3 + x] = Some(ch);
                     }
@@ -204,6 +309,13 @@ impl RecipeBook {
                         .collect(),
                 });
             }
+            if r.recipe_type == "minecraft:crafting/undyeing"
+                && let Some(id) = wet_sponge
+            {
+                inputs.push(Choice {
+                    options: vec![ItemStack::new(id, 1)],
+                });
+            }
             for (i, c) in inputs.iter().take(9).enumerate() {
                 grid[i] = Some(c.clone());
             }
@@ -213,6 +325,9 @@ impl RecipeBook {
             .flat_map(|c| c.options.iter().map(|o| o.id))
             .collect();
         let mut output = r.output.as_ref().and_then(|s| resolve(reg, s));
+        if let Some((_, _, charges)) = bucket_transform.as_ref() {
+            output = output.and_then(|stack| stack.filled_bucket("minecraft:icecream", *charges));
+        }
         if output.is_none() && r.recipe_type == "minecraft:crafting/repairable" {
             output = inputs.first().and_then(|c| c.options.first().copied());
         }
@@ -237,6 +352,9 @@ impl RecipeBook {
                     })
                 })
                 .collect(),
+            dye_encoding: DyeEncoding::for_recipe(&r.name),
+            consumes_container: bucket_transform.is_some(),
+            acid_conversion: r.name.starts_with("minecraft:workbench/acid_conversion_"),
             ids,
         }
     }
@@ -277,7 +395,9 @@ impl RecipeBook {
         }
         for &i in self.category(Category::Crafting) {
             let e = &self.entries[i];
-            if e.cells() != filled || !grid.iter().flatten().all(|s| e.ids.contains(&s.id)) {
+            if !e.matches_cell_count(filled)
+                || !grid.iter().flatten().all(|s| e.ids.contains(&s.id))
+            {
                 continue;
             }
             if let Some(out) = self.try_entry(e, grid) {
@@ -294,6 +414,9 @@ impl RecipeBook {
         grid: &mut [Option<ItemStack>; 9],
     ) -> Option<ItemStack> {
         let e = self.entries.get(index)?;
+        if !e.matches_cell_count(grid.iter().flatten().count()) {
+            return None;
+        }
         let (out, next) = self.try_entry(e, grid)?;
         *grid = next;
         Some(out)
@@ -310,44 +433,81 @@ impl RecipeBook {
                 for dx in 0..=3 - e.width {
                     for mirror in [false, true] {
                         if let Some(next) = shaped_at(e, grid, dx, dy, mirror) {
-                            return Some((out, next));
+                            return Some((out, restore_containers(e, grid, next)));
                         }
                     }
                 }
             }
             return None;
         }
-        let mut next = *grid;
-        let mut used = [false; 9];
-        if !assign(&e.inputs, 0, &mut next, &mut used) {
-            return None;
-        }
         match e.recipe_type.as_str() {
-            "minecraft:crafting/dyeing" => {
-                // Painted blocks keep the colour in the upper metadata nibble.
-                let d = grid.iter().flatten().find(|s| Some(s.id) == self.dye)?;
-                out.meta = (15 - d.meta.clamp(0, 15)) << 4;
-            }
-            "minecraft:crafting/repairable" => out.meta = 0,
-            "minecraft:crafting/uses_tool" => {
-                // The tool survives (one use of durability).
-                for (i, s) in grid.iter().enumerate() {
-                    if let Some(s) = s
-                        && next[i].is_none()
-                        && e.inputs
-                            .last()
-                            .is_some_and(|c| c.options.iter().any(|o| o.id == s.id))
-                    {
-                        next[i] = Some(ItemStack {
-                            meta: s.meta + 1,
-                            ..*s
-                        });
+            "minecraft:crafting/dyeing" | "minecraft:crafting/undyeing" => {
+                let [material, catalyst] = e.inputs.as_slice() else {
+                    return None;
+                };
+                let dyeing = e.recipe_type == "minecraft:crafting/dyeing";
+                let (i, count) = batch(grid, catalyst, material)?;
+                out.count = count;
+                if dyeing {
+                    out.meta = e.dye_encoding.encode(grid[i]?.meta);
+                }
+                let mut next = *grid;
+                for (slot, stack) in next.iter_mut().enumerate() {
+                    if dyeing || slot != i {
+                        take(stack, 1);
                     }
                 }
+                return Some((out, next));
+            }
+            "minecraft:crafting/repairable" => {
+                let [armor, repair_material] = e.inputs.as_slice() else {
+                    return None;
+                };
+                let (i, count) = batch(grid, armor, repair_material)?;
+                out = grid[i]?;
+                let max_damage = i32::from(*self.max_damage.get(&out.id)?);
+                if i32::from(out.meta) <= max_damage {
+                    out.meta =
+                        (i32::from(out.meta) - (max_damage / 8) * i32::from(count)).max(0) as i16;
+                }
+                return Some((out, consume_and_reset(grid)));
+            }
+            "minecraft:crafting/scrap" => {
+                let stack = *grid.iter().flatten().next()?;
+                if !e.inputs.first()?.has_item(stack.id) {
+                    return None;
+                }
+                let max_damage = f32::from(*self.max_damage.get(&stack.id)?);
+                // Stock chainmail recipes all have maxYield = 4.
+                let yield_count = (max_damage - f32::from(stack.meta)) / max_damage * 3.0 + 1.0;
+                if yield_count < 1.0 {
+                    return None;
+                }
+                out.count = yield_count as u16;
+                return Some((out, consume_and_reset(grid)));
+            }
+            "minecraft:crafting/uses_tool" => {
+                let [material, tool] = e.inputs.as_slice() else {
+                    return None;
+                };
+                let (i, 1) = batch(grid, tool, material)? else {
+                    return None;
+                };
+                let stack = grid[i]?;
+                let wear = stack.meta.checked_add(1);
+                let mut next = consume_and_reset(grid);
+                next[i] = wear
+                    .filter(|&meta| {
+                        i32::from(meta) <= i32::from(*self.max_damage.get(&stack.id).unwrap_or(&0))
+                    })
+                    .map(|meta| ItemStack { meta, ..stack });
+                return Some((out, next));
             }
             _ => {}
         }
-        Some((out, next))
+        let mut next = *grid;
+        let mut used = [false; 9];
+        assign(&e.inputs, 0, &mut next, &mut used).then(|| (out, restore_containers(e, grid, next)))
     }
 
     /// Smelting result of `input` in a furnace (`Furnace`) or blast furnace (`Blast`):
@@ -355,13 +515,17 @@ impl RecipeBook {
     pub(crate) fn smelt(&self, c: Category, input: ItemStack) -> Option<(u16, ItemStack)> {
         self.category(c).iter().find_map(|&i| {
             let e = &self.entries[i];
-            let n = e.inputs.first()?.accepts(input)?;
+            let n = e
+                .inputs
+                .iter()
+                .find_map(|ingredient| ingredient.accepts(input))?;
             Some((n, e.output?))
         })
     }
 
     /// Trommel loot table for `input`.
-    pub(crate) fn trommel(&self, input: ItemStack) -> Option<&Entry> {
+    #[cfg(test)]
+    fn trommel(&self, input: ItemStack) -> Option<&Entry> {
         self.category(Category::Trommel).iter().find_map(|&i| {
             let e = &self.entries[i];
             e.inputs.first()?.accepts(input).map(|_| e)
@@ -376,6 +540,53 @@ fn take(slot: &mut Option<ItemStack>, n: u16) {
             *slot = None;
         }
     }
+}
+
+/// One catalyst slot and one or more material slots, regardless of stack size.
+fn batch(
+    grid: &[Option<ItemStack>; 9],
+    catalyst: &Choice,
+    material: &Choice,
+) -> Option<(usize, u16)> {
+    let mut catalyst_slot = None;
+    let mut material_count = 0;
+    for (i, stack) in grid
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.map(|s| (i, s)))
+    {
+        if catalyst.has_item(stack.id) {
+            if catalyst_slot.replace(i).is_some() {
+                return None;
+            }
+        } else {
+            material.accepts(stack)?;
+            material_count += 1;
+        }
+    }
+    Some((catalyst_slot?, material_count)).filter(|&(_, count)| count > 0)
+}
+
+fn consume_and_reset(grid: &[Option<ItemStack>; 9]) -> [Option<ItemStack>; 9] {
+    grid.map(|slot| {
+        let s = slot?;
+        (s.count > 1).then(|| ItemStack::new(s.id, s.count - 1))
+    })
+}
+
+fn restore_containers(
+    e: &Entry,
+    grid: &[Option<ItemStack>; 9],
+    mut next: [Option<ItemStack>; 9],
+) -> [Option<ItemStack>; 9] {
+    if !e.consumes_container {
+        for (before, after) in grid.iter().zip(&mut next) {
+            if let Some(bucket) = before.and_then(ItemStack::bucket_crafting_remainder) {
+                *after = Some(bucket);
+            }
+        }
+    }
+    next
 }
 
 fn shaped_at(
@@ -432,46 +643,6 @@ fn assign(
         grid[i] = before;
     }
     false
-}
-
-/// Burn time of `item` in a regular furnace (`item_properties.fuel_ticks`, plus the
-/// coal/charcoal/lava items BTA's `LookupFuelFurnace` adds).
-pub(crate) fn fuel_ticks(reg: &RegistryBundle, item: u16) -> u16 {
-    let props = reg.item_props(item).map_or(0, |p| p.fuel_ticks);
-    if props > 0 {
-        return props.min(u16::MAX as i32) as u16;
-    }
-    match reg
-        .items
-        .iter()
-        .find(|i| i.id == item)
-        .map(|i| i.namespace_id.as_str())
-    {
-        Some("minecraft:item/coal" | "minecraft:item/charcoal") => 1600,
-        Some("minecraft:item/nethercoal") => 3200,
-        Some("minecraft:item/bucket_iron_lava" | "minecraft:item/bucket_lava") => 20000,
-        Some("minecraft:item/stick") => 100,
-        _ => 0,
-    }
-}
-
-/// Blast furnaces only burn nether coal (`LookupFuelFurnaceBlast`).
-pub(crate) fn blast_fuel_ticks(reg: &RegistryBundle, item: u16) -> u16 {
-    match reg
-        .items
-        .iter()
-        .find(|i| i.id == item)
-        .map(|i| i.namespace_id.as_str())
-    {
-        Some("minecraft:item/nethercoal") => 1600,
-        _ if reg.blocks.iter().any(|b| {
-            b.namespace_id == "minecraft:block/block_nethercoal" && block_item(reg, b.id) == item
-        }) =>
-        {
-            14400
-        }
-        _ => 0,
-    }
 }
 
 #[cfg(test)]
@@ -584,7 +755,10 @@ mod tests {
         );
         assert_eq!(book.producing(4).len(), 1);
         assert_eq!(book.using(1).len(), 1);
-        assert_eq!(fuel_ticks(&reg, 5), 1600);
+        assert_eq!(
+            bta_world::inventory::Furnace::fuel_ticks(&reg, ItemStack::new(5, 1)),
+            1600
+        );
     }
 
     /// Against the prepared BTA 8.0.1 registry when a local cache exists.

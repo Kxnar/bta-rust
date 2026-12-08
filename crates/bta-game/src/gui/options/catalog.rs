@@ -4,6 +4,7 @@
 
 use super::packs::PackRow;
 use crate::config::{DEBUG_CHORDS, GameConfig, HOTBAR_BINDINGS, KEYBINDS};
+use crate::present::particles::ParticleQuality;
 
 /// `OptionsPages` in sidebar order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -642,9 +643,15 @@ pub(crate) fn page_sections(page: Page) -> Vec<(&'static str, Vec<Opt>)> {
             ),
             (
                 "Debug Controls",
-                std::iter::once(Key("debug"))
-                    .chain(keys(&DEBUG_CHORDS))
-                    .collect(),
+                [
+                    Key("debug"),
+                    Key("release_cursor"),
+                    Key("toggle_frame_limit"),
+                    Key("load_chunks_quickly"),
+                ]
+                .into_iter()
+                .chain(keys(&DEBUG_CHORDS))
+                .collect(),
             ),
             (
                 "Utilities",
@@ -775,11 +782,16 @@ pub(crate) fn music_settings(c: &GameConfig) -> bta_audio::MusicSettings {
 
 /// `GameSettings.PARTICLES_CAP` and whether `PARTICLES_QUALITY` spawns any
 /// particles (`NONE` does not).
-pub(crate) fn particle_settings(c: &GameConfig) -> (usize, bool) {
+pub(crate) fn particle_settings(c: &GameConfig) -> (usize, ParticleQuality) {
     let (lo, hi, d) = (500, 15000, 4000);
     let cap = span_value(extra(c, "particle_cap", span_pos(lo, hi, d)), lo, hi);
-    let quality = from_step(extra(c, "particle_quality", 1.0), 3);
-    (usize::from(cap), quality > 0)
+    let index = from_step(extra(c, "particle_quality", 1.0), 3) as usize;
+    let quality = [
+        ParticleQuality::None,
+        ParticleQuality::Reduced,
+        ParticleQuality::All,
+    ][index];
+    (usize::from(cap), quality)
 }
 
 /// `GameSettings.MUSIC_TOASTS`.
@@ -1141,7 +1153,7 @@ impl Opt {
         let v = v.clamp(0.0, 1.0);
         match self {
             // BTA `int(cameraFov * 100 + 30)`: 30..=130 degrees.
-            Opt::Fov => c.fov = (30.0 + v * 100.0).round().clamp(30.0, 130.0),
+            Opt::Fov => c.fov = (30.0 + f64::from(v) * 100.0).trunc().clamp(30.0, 130.0) as f32,
             Opt::Difficulty => c.difficulty = from_step(v, 4) as u8,
             Opt::PlacementMode => c.placement_mode = from_step(v, 4) as u8,
             Opt::GuiScale => {
@@ -1157,7 +1169,7 @@ impl Opt {
             Opt::LightmapStyle => c.colorized_lightmap = v >= 0.5,
             Opt::Brightness => c.brightness = (v * 200.0).round() / 200.0,
             Opt::RenderDistance => c.render_distance = (2.0 + v * 30.0).round() as u32,
-            Opt::Sensitivity => c.mouse_sensitivity = (v * 0.3).max(0.005),
+            Opt::Sensitivity => c.set_mouse_sensitivity_position(v),
             Opt::FlightSmoothness => c.flight_smoothness = (v * 100.0).round() / 100.0,
             Opt::Extra(key, _, kind) => {
                 let v = match kind {
@@ -1304,12 +1316,22 @@ pub(crate) fn brightness_label(v: f32) -> String {
 
 /// Mouse sensitivity slider position (Java `0.5` = 100% = our `0.15`).
 fn sensitivity_pos(c: &GameConfig) -> f32 {
-    (c.mouse_sensitivity / 0.3).clamp(0.0, 1.0)
+    c.mouse_sensitivity_position().clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mouse_sensitivity_slider_follows_java_cubic_curve() {
+        let mut config = GameConfig::default();
+        for (position, degrees) in [(0.0, 0.0096), (0.5, 0.15), (1.0, 0.6144)] {
+            Opt::Sensitivity.set_slider(&mut config, position, 3);
+            assert!((config.mouse_sensitivity - degrees).abs() < 0.000_001);
+            assert!((sensitivity_pos(&config) - position).abs() < 0.000_001);
+        }
+    }
 
     #[test]
     fn video_page_lists_every_java_option_with_java_defaults() {
@@ -1357,10 +1379,10 @@ mod tests {
             row("Entity Render Distance").widget(&c, 3),
             Widget::Slider(1.0, "300%".into())
         );
-        assert_eq!(particle_settings(&c), (4000, true));
+        assert_eq!(particle_settings(&c), (4000, ParticleQuality::All));
         row("Max Particles").set_slider(&mut c, 0.0, 3);
         row("Particle Quality").set_slider(&mut c, 0.0, 3);
-        assert_eq!(particle_settings(&c), (500, false));
+        assert_eq!(particle_settings(&c), (500, ParticleQuality::None));
         assert_eq!(
             row("Particle Quality").widget(&c, 3),
             Widget::Slider(0.0, "None".into())
@@ -1525,5 +1547,7 @@ mod tests {
         );
         Opt::Fov.set_slider(&mut c, 0.0, 3);
         assert_eq!(c.fov, 30.0);
+        Opt::Fov.set_slider(&mut c, 0.406, 3);
+        assert_eq!(c.fov, 70.0);
     }
 }

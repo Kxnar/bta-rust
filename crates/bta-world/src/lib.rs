@@ -39,11 +39,11 @@ pub use bta_core::{
     chunk::{ChunkData, ChunkSection},
     pos::{Aabb, BlockPos, ChunkPos, Direction, SectionPos},
 };
-pub use input::{InputCommand, InputFrame};
+pub use input::{AttackClick, InputCommand, InputFrame};
 pub use inventory::{Inventory, ItemStack};
 pub use player::{HeldObject, Player};
 pub use seasons::SeasonState;
-pub use sim::{PlacementMode, Sim, SimEvent};
+pub use sim::{FillMode, PlacementMode, Sim, SimEvent};
 pub use storage::WorldStorage;
 pub use world::{SectionNeighborhood, World};
 pub use worldgen::{WorldGenerator, WorldType};

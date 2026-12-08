@@ -38,6 +38,7 @@ fn appearance(
         ParticleKind::Smoke | ParticleKind::LargeSmoke | ParticleKind::DeathPuff => {
             (misc::PUFF + 7 - frames(0, 8), full, misc_flags, c)
         }
+        ParticleKind::AshMote => (misc::PUFF, full, misc_flags, c),
         ParticleKind::SlimeChunk { uv: [u, v] } => (
             u32::from(slimeball_layer),
             [[u, v + 0.25], [u + 0.25, v + 0.25], [u + 0.25, v], [u, v]],

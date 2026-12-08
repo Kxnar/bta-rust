@@ -168,15 +168,13 @@ impl Sim {
         self.seasons = kind.season_config().state(self.seasons.time);
         self.weather_manager = weather;
         self.dimension = dimension;
-        if dimension == 1 {
-            self.award("enter_nether");
-        }
         self.portal_cooldown = 10;
         self.portal_request = None;
         self.fog_brightness = Default::default();
         self.clouds = atmosphere::Clouds::new(self.world.generator.seed);
         self.button_releases.clear();
         self.powered_doors.clear();
+        self.rubyglass_ticks.clear();
         self.circuit_ticks.clear();
         self.pending.clear();
         self.fluid_ticks.clear();

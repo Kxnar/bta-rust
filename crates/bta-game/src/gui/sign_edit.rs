@@ -45,7 +45,9 @@ impl GuiState {
         ui.centered(cx, top, title, WHITE);
         let line = &mut sign.lines[sign.line];
         for ch in ui.input.text.chars() {
-            if !ch.is_control() && line.encode_utf16().count() + ch.len_utf16() <= 15 {
+            if super::widgets::net_text_character(ch)
+                && line.encode_utf16().count() + ch.len_utf16() <= 15
+            {
                 line.push(ch);
             }
         }
@@ -57,7 +59,7 @@ impl GuiState {
         }
         if keyboard && ui.input.enter && sign.line == 3 {
             sign.keyboard = false;
-        } else if ui.input.key_down || ui.input.enter || ui.input.tab {
+        } else if ui.input.key_down || ui.input.enter {
             sign.line = (sign.line + 1) % 4;
         }
 

@@ -3,10 +3,11 @@
 use crate::{atlas::MISSING_NAME, paths::namespaced};
 use anyhow::{Context, Result};
 use bta_core::registry::{
-    ModelElementRotation, ResolvedBlockModel, ResolvedModelElement, ResolvedModelFace,
+    ModelElementRotation, RegistryBundle, ResolvedBlockModel, ResolvedModelElement,
+    ResolvedModelFace,
 };
-use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 const MAX_PARENT_DEPTH: usize = 32;
 const MAX_ALIAS_DEPTH: usize = 16;
@@ -31,7 +32,36 @@ pub(crate) struct RawModel {
     pub(crate) elements: Option<Vec<RawElement>>,
     pub(crate) ambientocclusion: Option<bool>,
     pub(crate) renderlayer: Option<serde_json::Value>,
+    #[serde(default)]
+    display: BTreeMap<String, ModelDisplayPos>,
 }
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize)]
+pub struct ModelDisplayPos {
+    /// Translation on the 16-unit model grid.
+    #[serde(default)]
+    pub translation: [f32; 3],
+    #[serde(default)]
+    pub rotation: [f32; 3],
+    #[serde(default = "unit_scale")]
+    pub scale: [f32; 3],
+}
+
+impl Default for ModelDisplayPos {
+    fn default() -> Self {
+        Self {
+            translation: [0.; 3],
+            rotation: [0.; 3],
+            scale: unit_scale(),
+        }
+    }
+}
+
+fn unit_scale() -> [f32; 3] {
+    [1.; 3]
+}
+
+pub(crate) type ModelDisplayOverrides = BTreeMap<String, BTreeMap<String, ModelDisplayPos>>;
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct RawElement {
@@ -39,6 +69,8 @@ pub(crate) struct RawElement {
     pub(crate) to: [f32; 3],
     #[serde(default = "yes")]
     pub(crate) shade: bool,
+    #[serde(default)]
+    pub(crate) light_emission: u8,
     pub(crate) rotation: Option<RawRotation>,
     #[serde(default)]
     pub(crate) faces: BTreeMap<String, RawFace>,
@@ -76,6 +108,7 @@ fn center() -> [f32; 3] {
 #[derive(Debug, Default, Clone)]
 pub struct ModelLibrary {
     pub(crate) raw: HashMap<String, RawModel>,
+    missing: BTreeSet<String>,
     /// Files that failed to parse: `(id, error)`.
     pub errors: Vec<(String, String)>,
 }
@@ -103,9 +136,16 @@ impl ModelLibrary {
     }
 
     pub(crate) fn insert_json(&mut self, id: String, json: &[u8]) {
-        match serde_json::from_slice::<RawModel>(json) {
-            Ok(m) => {
+        if json.iter().all(u8::is_ascii_whitespace) {
+            self.missing.insert(id);
+            return;
+        }
+        match crate::json_util::parse_lenient::<Option<RawModel>>(json) {
+            Ok(Some(m)) => {
                 self.raw.insert(id, m);
+            }
+            Ok(None) => {
+                self.missing.insert(id);
             }
             Err(e) => self.errors.push((id, e.to_string())),
         }
@@ -133,6 +173,9 @@ impl ModelLibrary {
 
     /// Resolve a model: inherited textures, `#alias` references, elements and UVs.
     pub(crate) fn resolve(&self, id: &str) -> Option<ResolvedBlockModel> {
+        if self.missing.contains(&namespaced(id)) {
+            return Some(missing_model());
+        }
         let chain = self.chain(id);
         if chain.is_empty() {
             return None;
@@ -188,11 +231,94 @@ impl ModelLibrary {
     }
 
     pub fn resolve_all(&self) -> BTreeMap<String, ResolvedBlockModel> {
-        let mut ids: Vec<&String> = self.raw.keys().collect();
+        let mut ids: Vec<&String> = self.raw.keys().chain(&self.missing).collect();
         ids.sort();
         ids.into_iter()
             .filter_map(|id| self.resolve(id).map(|m| (id.clone(), m)))
             .collect()
+    }
+
+    pub(crate) fn display_overrides(&self, changed: &BTreeSet<String>) -> ModelDisplayOverrides {
+        self.raw
+            .keys()
+            .chain(&self.missing)
+            .filter_map(|id| {
+                let chain = self.chain(id);
+                if !changed.contains(id) && !chain.iter().any(|(name, _)| changed.contains(*name)) {
+                    return None;
+                }
+                let mut display = BTreeMap::new();
+                for (_, model) in chain.into_iter().rev() {
+                    display.extend(
+                        model
+                            .display
+                            .iter()
+                            .map(|(key, &value)| (key.clone(), value)),
+                    );
+                    for (right, left) in [
+                        ("firstperson_righthand", "firstperson_lefthand"),
+                        ("thirdperson_righthand", "thirdperson_lefthand"),
+                    ] {
+                        if let Some(&pose) = model.display.get(right)
+                            && !model.display.contains_key(left)
+                        {
+                            display.insert(left.to_owned(), pose);
+                        }
+                    }
+                }
+                Some((id.clone(), display))
+            })
+            .collect()
+    }
+
+    pub(crate) fn validate_dispatcher_models(&self, registry: &RegistryBundle) -> Result<()> {
+        let invalid: BTreeMap<_, _> = self
+            .errors
+            .iter()
+            .map(|(id, error)| (id.as_str(), error))
+            .collect();
+        for binding in &registry.block_models {
+            for id in binding.json_model.iter().chain(
+                binding
+                    .meta_variants
+                    .values()
+                    .filter_map(|variant| variant.json_model.as_ref()),
+            ) {
+                let chain = self.chain(id);
+                let unresolved = chain
+                    .last()
+                    .map_or(Some(id), |(_, model)| model.parent.as_ref());
+                if let Some(unresolved) = unresolved
+                    && let Some(error) = invalid.get(namespaced(unresolved).as_str())
+                {
+                    anyhow::bail!("asset pack model {unresolved}, required by {id}: {error}");
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn missing_model() -> ResolvedBlockModel {
+    ResolvedBlockModel {
+        ambient_occlusion: true,
+        elements: vec![ResolvedModelElement {
+            from: [0.; 3],
+            to: [16.; 3],
+            shade: true,
+            light_emission: 0,
+            rotation: None,
+            faces: std::array::from_fn(|face| {
+                Some(ResolvedModelFace {
+                    texture: "minecraft:block/missing".into(),
+                    uv: default_uv(face as u8, [0.; 3], [16.; 3]),
+                    cull_face: None,
+                    rotation: 0,
+                    tint_index: -1,
+                })
+            }),
+        }],
+        ..Default::default()
     }
 }
 
@@ -251,6 +377,7 @@ fn resolve_element(e: &RawElement, textures: &BTreeMap<String, String>) -> Resol
         from: e.from,
         to: e.to,
         shade: e.shade,
+        light_emission: e.light_emission.min(15),
         rotation,
         faces,
     }

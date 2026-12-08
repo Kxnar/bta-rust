@@ -61,9 +61,9 @@ impl CameraMatrices {
         let ortho = effects.photo_ortho;
         let projection = match ortho {
             Some(o) => {
-                let hh = o.half_height.max(1.0);
+                let hh = o.half_height;
                 let hw = hh * aspect;
-                let depth = (config.view_distance * 2.0).max(512.0);
+                let depth = config.view_distance * 2.0;
                 // Reversed-Z orthographic projection for BTA ScreenPhotoMode (near=-2F, far=+2F).
                 Mat4::orthographic_rh(-hw, hw, -hh, hh, depth, -depth)
             }
@@ -79,6 +79,9 @@ impl CameraMatrices {
         let mut view_m = Mat4::look_to_rh(eye, forward, up);
         if let Some(warp) = effects.screen.portal_warp_matrix() {
             view_m = warp * view_m;
+        }
+        if ortho.is_none() {
+            view_m = ctx.frame.world.view_bob(false) * view_m;
         }
         let hurt = effects.screen.hurt.clamp(0., 1.);
         if hurt > 0. {

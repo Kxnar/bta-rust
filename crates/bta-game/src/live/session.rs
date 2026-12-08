@@ -1,22 +1,20 @@
 //! The play session: opening a world, the 20 Hz simulation tick with its sounds,
 //! achievements and screen requests, portal travel, saving and closing.
 
-use super::{LiveApp, input::USE_REPEAT_TICKS};
+use super::LiveApp;
 use crate::{
     app::{self, OpenedWorld, PlayOptions},
     gui::{
-        Screen, SignEdit,
-        achievements::Trigger,
-        machines,
+        Screen, SignEdit, machines,
         menu::{self, MenuKind},
     },
     launcher,
-    present::effects::{self, ClientEffects},
+    present::effects::ClientEffects,
     streaming::ChunkStreamer,
 };
 use anyhow::{Context, Result};
 use bta_audio::{BlockSoundKind, SoundCategory};
-use bta_world::{BlockPos, InputCommand, InputFrame, SimEvent, WorldType};
+use bta_world::{AttackClick, BlockPos, InputCommand, InputFrame, SimEvent, WorldType};
 use glam::DVec3;
 use std::{path::PathBuf, time::Instant};
 
@@ -31,7 +29,8 @@ pub(super) struct Session {
     pub(super) commands: Vec<InputCommand>,
     pub(super) use_edge: bool,
     pub(super) attack_edge: bool,
-    pub(super) use_timer: u32,
+    pub(super) cancel_attack_until_release: bool,
+    pub(super) click_timer: u32,
     pub(super) hotbar: Option<u8>,
     /// When the fly key went down, and whether the wheel changed the flight speed
     /// during the hold (which cancels the toggle).
@@ -56,6 +55,32 @@ pub(super) enum OpenRequest {
     Path(PathBuf, Option<bool>),
 }
 
+fn click_actions(
+    cooldown: &mut u32,
+    attack_pressed: bool,
+    use_pressed: bool,
+    attack_held: bool,
+    use_held: bool,
+    auto_hit: bool,
+) -> (AttackClick, bool) {
+    *cooldown = cooldown.saturating_sub(1);
+    let due = *cooldown == 0;
+    let attack = if attack_pressed || due && attack_held && !use_pressed {
+        if attack_pressed || auto_hit {
+            AttackClick::Any
+        } else {
+            AttackClick::Tile
+        }
+    } else {
+        AttackClick::Inactive
+    };
+    let use_item = use_pressed || due && use_held && attack == AttackClick::Inactive;
+    if attack != AttackClick::Inactive || use_item {
+        *cooldown = 4;
+    }
+    (attack, use_item)
+}
+
 impl LiveApp {
     pub(super) fn refresh_worlds(&mut self) {
         let native = self.launcher.worlds.list_native().unwrap_or_default();
@@ -78,6 +103,8 @@ impl LiveApp {
     }
 
     fn start_session_inner(&mut self, render_distance: u32, world: OpenedWorld) -> Result<()> {
+        self.audio.stop_music();
+        self.audio.stop_music();
         self.session = None;
         self.launcher.config.extra.remove("show_collision_boxes");
         self.render_distance = render_distance;
@@ -90,7 +117,9 @@ impl LiveApp {
             temp,
             save_root,
         } = world;
-        // The world's own achievement progress is authoritative.
+        sim.player.flight_speed = self.launcher.config.flight_speed;
+        // The client profile predates per-world counters and may already have unlocks.
+        self.gui.achievements.restore_into_sim(&mut sim);
         let reg = sim.registry.clone();
         self.gui.achievements.sync_from_sim(
             &reg,
@@ -132,7 +161,8 @@ impl LiveApp {
             commands: vec![],
             use_edge: false,
             attack_edge: false,
-            use_timer: 0,
+            cancel_attack_until_release: false,
+            click_timer: 0,
             hotbar: None,
             fly_press: None,
             sneak_latched: false,
@@ -184,6 +214,7 @@ impl LiveApp {
         if let Err(e) = self.save_session() {
             self.gui.set_status(format!("save failed: {e:#}"));
         }
+        self.audio.stop_music();
         self.session = None;
         self.launcher.config.extra.remove("show_collision_boxes");
         if let Some(r) = &mut self.renderer {
@@ -226,6 +257,7 @@ impl LiveApp {
             yaw: Some(s.yaw),
             pitch: Some(s.pitch),
             commands: std::mem::take(&mut s.commands),
+            attack_suppressed: self.gui.top() == Some(&Screen::Guidebook),
             ..Default::default()
         };
         if in_game {
@@ -233,16 +265,26 @@ impl LiveApp {
             input.strafe = strafe;
             input.jump = jump;
             input.sneak = sneak;
-            input.sprint = sprint && forward > 0.0;
-            input.attack_held = lmb | std::mem::take(&mut s.attack_edge);
-            let repeat = rmb && {
-                s.use_timer = s.use_timer.saturating_sub(1);
-                s.use_timer == 0
-            };
-            input.use_pressed = std::mem::take(&mut s.use_edge) || repeat;
-            if input.use_pressed {
-                s.use_timer = USE_REPEAT_TICKS;
+            input.sprint = sprint && forward > 0.0 && s.sim.allows_sprinting();
+            let attack_edge = std::mem::take(&mut s.attack_edge);
+            let use_edge = std::mem::take(&mut s.use_edge);
+            input.defer_hotbar_controls = attack_edge || use_edge;
+            if s.cancel_attack_until_release {
+                input.attack_suppressed = true;
+                s.cancel_attack_until_release = lmb;
+            } else {
+                input.attack_held = lmb || attack_edge;
             }
+            let (attack, use_item) = click_actions(
+                &mut s.click_timer,
+                attack_edge,
+                use_edge,
+                lmb,
+                rmb,
+                self.launcher.config.auto_hit,
+            );
+            input.attack_click = Some(attack);
+            input.use_pressed = use_item;
         }
         s.prev_pos = s.sim.player.position;
         let cfg = &self.launcher.config;
@@ -276,6 +318,7 @@ impl LiveApp {
                     if let Some(r) = &mut self.renderer {
                         r.clear_world()?;
                     }
+                    self.audio.stop_music();
                     self.audio
                         .play_sound("portal.travel", SoundCategory::World, 0.25, 1.0);
                 }
@@ -283,36 +326,76 @@ impl LiveApp {
             }
         }
         // Achievements and statistics the simulation recorded this tick.
-        let toasts = s.sim.drain_achievement_toasts();
-        if !toasts.is_empty() {
-            let reg = s.sim.registry.clone();
-            self.gui
-                .achievements
-                .sync_from_sim(&reg, toasts.iter().map(String::as_str), true);
-        }
+        self.gui.achievements.collect_sim_progress(&mut s.sim);
         if s.sim.ticks.is_multiple_of(20) {
-            self.gui.achievements.stats = s.sim.stats().clone();
+            self.gui.achievements.stats.clone_from(s.sim.stats());
         }
         let eye = s.sim.player.eye();
         let listener = eye.as_vec3().to_array();
+        self.audio.set_listener_position(listener);
         let center =
             |p: bta_world::BlockPos| [p.x as f32 + 0.5, p.y as f32 + 0.5, p.z as f32 + 0.5];
-        let reg = s.sim.registry.clone();
         for e in &events {
             let (at, id, kind) = match *e {
                 SimEvent::BlockBroken { pos, id } => (center(pos), id, BlockSoundKind::Break),
-                SimEvent::BlockPlaced { pos, id } => (center(pos), id, BlockSoundKind::Place),
+                SimEvent::BlockPlaced { pos, id } | SimEvent::BlockPlacementSound { pos, id } => {
+                    (center(pos), id, BlockSoundKind::Place)
+                }
                 SimEvent::Footstep { id, at, .. } => {
                     (at.as_vec3().to_array(), id, BlockSoundKind::Step)
                 }
-                SimEvent::Pickup(stack) => {
-                    let r = s.fx.particles.rng();
-                    let pitch = ((r.next_float() - r.next_float()) * 0.7 + 1.0) * 2.0;
-                    self.audio
-                        .play_sound("random.pop", SoundCategory::Entity, 0.2, pitch);
-                    self.gui.achievements.trigger(&reg, Trigger::Pickup(stack));
+                SimEvent::LandingSound { id, at } => {
+                    (at.as_vec3().to_array(), id, BlockSoundKind::Land)
+                }
+                SimEvent::PlayerHurtSound { at, pitch, fatal } => {
+                    let key = if fatal {
+                        s.fx.player_sounds.1
+                    } else {
+                        s.fx.player_sounds.0
+                    };
+                    self.audio.play_sound_at(
+                        key,
+                        SoundCategory::Entity,
+                        at.as_vec3().to_array(),
+                        listener,
+                        1.0,
+                        pitch,
+                    );
                     continue;
                 }
+                SimEvent::PlayerDeath { key } => {
+                    let template = self.assets.lang.translate(key);
+                    let name = &self.launcher.config.profile_name;
+                    let victim = format!("§0{name}§e");
+                    let message = if template.contains("%1$s") {
+                        template.replacen("%1$s", &victim, 1)
+                    } else {
+                        template.replacen("%s", &victim, 1)
+                    };
+                    self.gui.chat_line(format!("§e{message}"));
+                    continue;
+                }
+                SimEvent::Record { pos, event } => {
+                    self.audio.play_record(event, [pos.x, pos.y, pos.z]);
+                    continue;
+                }
+                SimEvent::WorldSound {
+                    key,
+                    at,
+                    volume,
+                    pitch,
+                } => {
+                    self.audio.play_sound_at(
+                        key,
+                        SoundCategory::World,
+                        at.as_vec3().to_array(),
+                        listener,
+                        volume,
+                        pitch,
+                    );
+                    continue;
+                }
+                SimEvent::Pickup(_) => continue,
             };
             if let Some(step) = self.step_sounds.get(&id) {
                 self.audio.play_block_sound(step, kind, at, listener);
@@ -346,18 +429,15 @@ impl LiveApp {
             );
         }
         for cue in s.fx.take_cues() {
-            let category = if cue.key.starts_with("ambient.weather.") {
-                SoundCategory::Weather
-            } else if cue.key.starts_with("mob.")
-                || matches!(
-                    cue.key,
-                    "random.splash" | "damage.fallbig" | "damage.fallsmall"
-                )
-            {
-                SoundCategory::Entity
-            } else {
-                SoundCategory::World
-            };
+            let category = cue.category.unwrap_or_else(|| {
+                if cue.key.starts_with("ambient.weather.") {
+                    SoundCategory::Weather
+                } else if cue.key.starts_with("mob.") || cue.key == "random.splash" {
+                    SoundCategory::Entity
+                } else {
+                    SoundCategory::World
+                }
+            });
             match cue.pos {
                 Some(p) => self.audio.play_sound_at(
                     cue.key,
@@ -372,6 +452,16 @@ impl LiveApp {
                     .play_sound(cue.key, category, cue.volume, cue.pitch),
             }
         }
+        for &(pos, powered) in s.sim.switch_sounds() {
+            self.audio.play_sound_at(
+                "random.click",
+                SoundCategory::World,
+                center(pos),
+                listener,
+                0.3,
+                if powered { 0.6 } else { 0.5 },
+            );
+        }
         // Doors, trapdoors, buttons, levers, chests... queued by this tick.
         for &(pos, key) in s.sim.interaction_sounds() {
             self.audio
@@ -379,12 +469,6 @@ impl LiveApp {
         }
         if s.sim.dimension != s.dimension {
             s.dimension = s.sim.dimension;
-            let dim = if effects::dimension_of(&s.sim) == bta_render::Dimension::Nether {
-                1
-            } else {
-                0
-            };
-            self.gui.achievements.trigger(&reg, Trigger::Dimension(dim));
         }
         // Death opens the game-over screen; a respawn closes it again.
         let dead = s.sim.player.dead;
@@ -435,6 +519,7 @@ impl LiveApp {
 /// Move the session to the other dimension and land the player on solid ground.
 fn travel(s: &mut Session, dest: bta_world::portal::PortalDestination) -> Result<()> {
     s.sim.travel_to(dest)?;
+    s.sim.record_dimension_transition(dest.position);
     let p = s.sim.player.position;
     let c = bta_world::ChunkPos {
         x: (p.x.floor() as i32) >> 4,
@@ -518,4 +603,40 @@ fn double_chest(sim: &bta_world::Sim, p: BlockPos) -> Option<BlockPos> {
             z: p.z + dz,
         })
         .find(|q| sim.world.block(*q) == id)
+}
+
+#[cfg(test)]
+mod click_tests {
+    use super::*;
+
+    #[test]
+    fn fresh_clicks_share_the_repeat_clock_and_held_attack_wins() {
+        let mut clock = 10_004;
+        assert_eq!(
+            click_actions(&mut clock, false, false, true, true, true),
+            (AttackClick::Inactive, false)
+        );
+        assert_eq!(
+            click_actions(&mut clock, true, false, true, true, true),
+            (AttackClick::Any, false)
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                click_actions(&mut clock, false, false, true, true, true),
+                (AttackClick::Inactive, false)
+            );
+        }
+        assert_eq!(
+            click_actions(&mut clock, false, false, true, true, false),
+            (AttackClick::Tile, false)
+        );
+        assert_eq!(
+            click_actions(&mut clock, false, true, true, true, true),
+            (AttackClick::Inactive, true)
+        );
+        assert_eq!(
+            click_actions(&mut clock, false, false, true, false, true),
+            (AttackClick::Inactive, false)
+        );
+    }
 }

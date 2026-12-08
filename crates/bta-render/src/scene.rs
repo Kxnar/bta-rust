@@ -18,13 +18,27 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SceneSync {
+    Interactive,
+    Quick,
+    Flush,
+}
 use wgpu::BufferUsages;
 
 #[derive(Clone, Default)]
 pub(crate) struct Ranges {
     pub(crate) custom: Range<u32>,
+    pub(crate) leaves: Range<u32>,
     pub(crate) water: Range<u32>,
     pub(crate) custom_water: Range<u32>,
+}
+impl Ranges {
+    pub(crate) fn extra_quads(&self) -> u32 {
+        (self.water.len() + (self.custom.len() + self.leaves.len() + self.custom_water.len()) / 6)
+            as u32
+    }
 }
 struct Resident {
     packed: Range<u32>,
@@ -319,7 +333,9 @@ impl Scene {
         }
         let solid = mesh.quads.len() as u32;
         let custom_len = mesh.custom_opaque.len() as u32;
+        let leaf_end = custom_len + mesh.leaf_faces.len() as u32;
         mesh.quads.append(&mut mesh.translucent_quads);
+        mesh.custom_opaque.append(&mut mesh.leaf_faces);
         mesh.custom_opaque.append(&mut mesh.custom_translucent);
         let packed = self.quads.upload(&g.device, &g.queue, &mesh.quads)?;
         let vertices = match self.custom.upload(&g.device, &g.queue, &mesh.custom_opaque) {
@@ -339,7 +355,8 @@ impl Scene {
         let ranges = Ranges {
             water: packed.start + solid..packed.end,
             custom: vertices.start..vertices.start + custom_len,
-            custom_water: vertices.start + custom_len..vertices.end,
+            leaves: vertices.start + custom_len..vertices.start + leaf_end,
+            custom_water: vertices.start + leaf_end..vertices.end,
         };
         self.remove(p);
         self.resident.insert(
@@ -382,18 +399,19 @@ impl Scene {
         config: &RendererConfig,
         world: &mut World,
         view: SceneView,
-        flush: bool,
+        mode: SceneSync,
     ) -> Result<()> {
         let SceneView { camera, season } = view;
         self.discover(world, camera, config.view_distance, season);
         let limit = config.upload_budget_bytes.max(1);
+        let flush = mode == SceneSync::Flush;
         let mut budget = limit;
         let mut rebuilds = 0;
         loop {
             self.dispatch(world, assets, season, config);
             let r = if let Some(r) = self.deferred.take() {
                 r
-            } else if flush && !self.jobs.is_empty() {
+            } else if mode != SceneSync::Interactive && !self.jobs.is_empty() {
                 self.mesh_pool.rx.recv()?
             } else if let Ok(r) = self.mesh_pool.rx.try_recv() {
                 r
@@ -446,10 +464,7 @@ impl Scene {
         self.ranges.clear();
         self.extra_slots.clear();
         for (slot, (_, r)) in ordered.into_iter().enumerate() {
-            if !r.ranges.custom.is_empty()
-                || !r.ranges.water.is_empty()
-                || !r.ranges.custom_water.is_empty()
-            {
+            if r.ranges.extra_quads() > 0 {
                 self.extra_slots.push(slot as u32);
             }
             self.records.push(r.record);

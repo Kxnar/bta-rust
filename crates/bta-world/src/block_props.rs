@@ -6,7 +6,7 @@ const CORE: &[(u16, f32)] = &[
     (70, 0.4),
     (111, 0.8),
     (550, 1.5),
-    (620, 4.),
+    (COBWEB, 4.),
     (90, 2.00),
     (91, 2.00),
     (230, 0.60),
@@ -74,17 +74,23 @@ const CORE: &[(u16, f32)] = &[
     (TORCH_COAL, 0.0),
     (SLAB_COBBLE_STONE, 2.0),
     (GLASS, 0.3),
+    (GLASS_STEEL, 0.3),
     (GRASS, 0.6),
     (GRASS_SCORCHED, 0.6),
     (DIRT, 0.5),
     (DIRT_SCORCHED, 0.5),
     (MUD, 0.6),
     (MUD_BAKED, 1.5),
+    (232, 0.6),
+    (233, 1.0),
     (SAND, 0.5),
     (GRAVEL, 0.6),
     (BEDROCK, -1.0),
+    (BONESHALE, 16.0),
     (FLUID_WATER_FLOWING, 100.0),
     (FLUID_WATER_STILL, 100.0),
+    (FLUID_ACID_FLOWING, 100.0),
+    (FLUID_ACID_STILL, 100.0),
     (FLUID_LAVA_FLOWING, 0.0),
     (FLUID_LAVA_STILL, 100.0),
     (LOG_OAK, 2.0),
@@ -94,6 +100,7 @@ const CORE: &[(u16, f32)] = &[
     (LEAVES_PINE, 0.2),
     (LEAVES_BIRCH, 0.2),
     (TALLGRASS, 0.0),
+    (TALLGRASS_FERN, 0.0),
     (FLOWER_YELLOW, 0.0),
     (FLOWER_RED, 0.0),
     (ORE_COAL_STONE, 3.0),
@@ -142,9 +149,20 @@ const CORE: &[(u16, f32)] = &[
     (FURNACE_STONE_ACTIVE, 3.5),
     (CHEST_PLANKS_OAK, 2.5),
     (LAYER_SNOW, 0.1),
+    (721, 0.),
+    (722, 1.5),
+    (723, 0.1),
     (ICE, 0.5),
     (PERMAICE, 1.5),
     (BLOCK_SNOW, 0.2),
+    (870, 0.1),
+    (871, 0.1),
+    (872, 0.1),
+    (873, 0.1),
+    (920, 0.1),
+    (921, 0.1),
+    (922, 0.1),
+    (923, 0.1),
     (BLOCK_CLAY, 0.6),
     (OVERLAY_PEBBLES, 0.),
     (MUSHROOM_RED, 0.),
@@ -291,6 +309,8 @@ const CORE: &[(u16, f32)] = &[
 #[derive(Debug, Clone, Copy)]
 struct Properties {
     solid: bool,
+    material_solid: bool,
+    material_blocks_motion: bool,
     opaque: bool,
     collidable: bool,
     liquid: bool,
@@ -300,9 +320,17 @@ struct Properties {
     hardness: f32,
     friction: f32,
     bounds: [f32; 6],
+    fence_connections: Option<u8>,
+    catches_fire: Option<bool>,
+    lit_interior_surface: Option<bool>,
 }
+const WOOD_FENCE_CONNECTION: u8 = 1;
+const METAL_FENCE_CONNECTION: u8 = 2;
+
 const CUBE: Properties = Properties {
     solid: true,
+    material_solid: true,
+    material_blocks_motion: true,
     opaque: true,
     collidable: true,
     liquid: false,
@@ -312,6 +340,9 @@ const CUBE: Properties = Properties {
     hardness: 1.0,
     friction: 0.6,
     bounds: [0., 0., 0., 1., 1., 1.],
+    fence_connections: None,
+    catches_fire: None,
+    lit_interior_surface: None,
 };
 #[derive(Clone, Debug)]
 pub struct BlockTable {
@@ -336,6 +367,8 @@ impl BlockTable {
         let mut entries = vec![CUBE; max as usize + 1];
         let air = Properties {
             solid: false,
+            material_solid: false,
+            material_blocks_motion: false,
             opaque: false,
             collidable: false,
             replace: true,
@@ -401,10 +434,17 @@ impl BlockTable {
                         p.bounds = [0.3, 0., 0.3, 0.7, 0.6, 0.7];
                     }
                 }
-                ICE | GLASS | 290..=300 => {
+                FLUID_ACID_FLOWING | FLUID_ACID_STILL => {
+                    *p = Properties {
+                        liquid: true,
+                        hardness,
+                        ..air
+                    };
+                }
+                ICE | GLASS | GLASS_STEEL | 290..=300 => {
                     p.opaque = false;
                     p.absorption = match id {
-                        GLASS => 0,
+                        GLASS | GLASS_STEEL => 0,
                         ICE | PERMAICE => 3,
                         _ => 1,
                     };
@@ -412,12 +452,20 @@ impl BlockTable {
                         p.friction = 0.98;
                     }
                 }
-                id if id == LAYER_SNOW || is_slab(id) => {
+                720..=723 => {
                     p.opaque = false;
                     p.absorption = 0;
-                    p.bounds[4] = if id == LAYER_SNOW { 0.125 } else { 0.5 };
-                    p.replace = id == LAYER_SNOW;
-                    p.absorption = u8::from(is_slab(id));
+                    p.bounds[4] = 0.125;
+                    p.replace = matches!(id, 720 | 723);
+                    p.solid = matches!(id, 721 | 722);
+                    p.material_solid = p.solid;
+                    p.material_blocks_motion = p.solid;
+                }
+                id if is_slab(id) => {
+                    p.opaque = false;
+                    p.absorption = 1;
+                    p.bounds[4] = 0.5;
+                    p.replace = false;
                 }
                 590..=599 => {
                     p.opaque = false;
@@ -425,6 +473,14 @@ impl BlockTable {
                     p.bounds[5] = 0.1875;
                 }
                 PERMAICE => p.friction = 0.98,
+                870..=873 | 920..=923 => {
+                    p.opaque = false;
+                    p.absorption = 0;
+                    p.emission = if id < 900 { 14 } else { 0 };
+                    p.bounds = [0.3125, 0., 0.3125, 0.6875, 0.5, 0.6875];
+                }
+                CACTUS => p.bounds = [0.0625, 0., 0.0625, 0.9375, 1., 0.9375],
+                233 => p.emission = 9,
                 FURNACE_STONE_ACTIVE => p.emission = 13,
                 _ => {}
             }
@@ -436,6 +492,8 @@ impl BlockTable {
             let p = &mut entries[id];
             p.opaque = false;
             p.solid = false;
+            p.material_solid = matches!(id, 490..=493 | 710..=711 | 713..=714);
+            p.material_blocks_motion = p.material_solid;
             p.collidable = false;
             p.absorption = 0;
         }
@@ -447,6 +505,7 @@ impl BlockTable {
         entries[461].emission = 7;
         entries[610].bounds[4] = 0.5625;
         entries[700].bounds[4] = 0.9375;
+        entries[700].opaque = false;
         for b in &reg.blocks {
             // BTA isCollidable includes selectable fluids and nonblocking decorations.
             let collidable = b.is_collidable
@@ -461,8 +520,12 @@ impl BlockTable {
                     b.material.to_ascii_lowercase().as_str(),
                     "plant" | "plants" | "fire" | "decoration"
                 );
+            let solid = collidable && !b.is_replaceable;
+            let material = reg.block_props(b.id);
             entries[b.id as usize] = Properties {
-                solid: collidable && !b.is_replaceable,
+                solid,
+                material_solid: material.map_or(solid, |p| p.is_solid),
+                material_blocks_motion: material.map_or(solid, |p| p.blocks_motion),
                 opaque: b.is_solid_render,
                 collidable,
                 liquid: b.is_liquid,
@@ -472,6 +535,17 @@ impl BlockTable {
                 hardness: b.hardness,
                 friction: b.friction,
                 bounds: b.bounds,
+                fence_connections: material.map(|p| {
+                    p.tags.iter().fold(0, |mask, tag| {
+                        mask | match tag.as_str() {
+                            "FENCES_CONNECT" => WOOD_FENCE_CONNECTION,
+                            "CHAINLINK_FENCES_CONNECT" => METAL_FENCE_CONNECTION,
+                            _ => 0,
+                        }
+                    })
+                }),
+                catches_fire: material.map(|p| p.flammability > 0),
+                lit_interior_surface: material.and_then(|p| p.lit_interior_surface),
             };
         }
         let mut palette: Vec<_> = CORE
@@ -510,11 +584,55 @@ impl BlockTable {
     pub fn is_solid(&self, id: u16) -> bool {
         self.props(id).solid
     }
+    pub(crate) fn material_is_solid(&self, id: u16) -> bool {
+        self.props(id).material_solid
+    }
+
+    pub(crate) fn catches_fire(&self, id: u16) -> bool {
+        self.props(id).catches_fire.unwrap_or({
+            matches!(id, 50..=51 | 80..=81 | 100 | 110 | 140 | 154 | 160 | 240..=243 | 280..=287 | 290..=300 | 580)
+        })
+    }
+    pub(crate) fn material_blocks_motion(&self, id: u16) -> bool {
+        self.props(id).material_blocks_motion
+    }
     pub fn is_opaque(&self, id: u16) -> bool {
         self.props(id).opaque
     }
+    pub(crate) fn is_lit_interior_surface(&self, id: u16) -> bool {
+        // Pinned block flags for callers with an older or built-in registry.
+        self.props(id).lit_interior_surface.unwrap_or({
+            matches!(
+                id,
+                140..=177 | 210 | 270..=273 | 324 | 610 | 691 | 700 | 720..=723
+                    | 808..=809 | 998..=1009 | 1038..=1039 | 1048..=1055 | 1060..=1063
+                    | 1087..=1088 | 1090..=1091
+            )
+        })
+    }
     pub fn is_collidable(&self, id: u16) -> bool {
         self.props(id).collidable
+    }
+    pub(crate) fn fence_connects_to(&self, id: u16, metal: bool) -> bool {
+        if let Some(connections) = self.props(id).fence_connections {
+            let mask = if metal {
+                METAL_FENCE_CONNECTION
+            } else {
+                WOOD_FENCE_CONNECTION
+            };
+            return connections & mask != 0;
+        }
+        // Bare worlds without a prepared registry still use the pinned block IDs and tags.
+        if metal {
+            matches!(
+                id,
+                1..=7 | 10..=18 | 20..=21 | 30 | 40..=46 | 120..=137 | 180 | 240..=243
+                    | 260..=261 | 430..=440 | 500..=501 | 560..=561 | 600..=601 | 800 | 802..=803
+                    | 811 | 824 | 860..=867 | 890 | 892 | 1032..=1034 | 1040..=1041 | 1070 | 1086 | 1089
+            )
+        } else {
+            matches!(id, 50..=51 | 80..=81 | 90..=91 | 100 | 280..=287 | 650 | 682..=683 | 771..=772 | 891 | 910 | 1072)
+        }
     }
     pub fn is_liquid(&self, id: u16) -> bool {
         self.props(id).liquid

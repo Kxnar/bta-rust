@@ -15,9 +15,13 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
+use rustc_hash::FxHashMap;
 use serde_json::Value;
 
 use crate::{GameplayAssetsIndex, Lang, RgbaImage, paths};
+
+#[path = "pack_atlas.rs"]
+mod pack_atlas;
 
 /// `Global.TEXTURE_PACK_FORMAT` of BTA 8.0.1 (the JAR's own `manifest.json`).
 pub const PACK_FORMAT: i32 = 4;
@@ -364,11 +368,33 @@ pub fn select_packs<'a>(available: &'a [AssetPack], selected: &[String]) -> Vec<
     out
 }
 
-/// Cache-relative paths a pack may replace: everything under `assets/`, `bg/` and
-/// the JAR-root `font.txt`. (`sounds/` is the Prism resource mirror and the binary
-/// files are derived.)
+/// Cache-relative paths a pack may replace. The JAR-root character table and
+/// Prism sound mirror are outside the pack's resources.
 fn overridable(rel: &str) -> bool {
-    rel.starts_with("assets/") || rel.starts_with("bg/") || rel == paths::FONT_TXT
+    rel.starts_with("assets/") || rel.starts_with("bg/")
+}
+
+const SOUND_EVENTS: &str = "assets/minecraft/sounds/sounds.json";
+const LEGACY_SOUNDS: &str = "assets/minecraft/sounds/mojangSounds.json";
+
+fn texture_path(rel: &str) -> Option<&str> {
+    rel.strip_prefix("assets/")?
+        .split_once('/')?
+        .1
+        .strip_prefix("textures/")
+}
+
+fn stitched_texture(path: &str) -> bool {
+    [
+        "block/",
+        "item/",
+        "particle/",
+        "art/",
+        "gui/sprites/",
+        "gui/sign/",
+    ]
+    .iter()
+    .any(|prefix| path.starts_with(prefix))
 }
 
 /// Which derived binaries a set of overridden paths invalidates.
@@ -384,11 +410,11 @@ impl Rebuild {
     fn of<'a>(paths: impl IntoIterator<Item = &'a String>) -> Self {
         let mut r = Rebuild::default();
         for p in paths {
+            r.atlas |= texture_path(p).is_some_and(|name| name.starts_with("block/"));
             let Some(a) = p.strip_prefix("assets/minecraft/") else {
                 r.ui |= p.starts_with("bg/");
                 continue;
             };
-            r.atlas |= a.starts_with("textures/block/");
             r.models |= a.starts_with("models/") && !a.starts_with("models/entity/");
             r.gameplay |= a.starts_with("textures/colormap/")
                 || a == "textures/gui/title/splashes.txt"
@@ -420,7 +446,7 @@ pub fn themed_overlay_cache(
         .context("prepared cache has no parent directory")?
         .join(OVERLAYS_DIR);
     let mut h = rustc_hash::FxHasher::default();
-    h.write(b"holiday-textures-v1");
+    h.write(b"holiday-textures-v4");
     h.write(theme.unwrap_or("").as_bytes());
     h.write(base.file_name().unwrap_or_default().as_encoded_bytes());
     h.write(paths::ready_stamp_contents().as_bytes());
@@ -468,28 +494,49 @@ fn build_overlay(base: &Path, packs: &[&AssetPack], theme: Option<&str>, out: &P
         None
     };
     let mut owner = BTreeMap::new();
+    let mut generated = BTreeMap::new();
+    let mut metadata = FxHashMap::default();
+    let mut sound_layers = Vec::new();
     for (source, is_builtin) in builtin
         .iter()
         .map(|s| (s, true))
         .chain(packs.iter().map(|p| (&p.source, false)))
     {
         let files = source.files()?;
-        if !is_builtin {
-            for rel in &files {
-                if overridable(rel) && safe_rel(rel) {
-                    owner.insert(rel.clone(), (source, rel.clone()));
-                }
+        let mut sidecars = FxHashMap::default();
+        let mut sound_events = None;
+        let ordinary = files
+            .iter()
+            .filter(|_| !is_builtin)
+            .map(|path| (path.as_str(), path));
+        let themed = files
+            .iter()
+            .filter_map(|path| Some((path.strip_prefix(prefix.as_deref()?)?, path)));
+        let layer: Vec<_> = ordinary.chain(themed).collect();
+        for (rel, png) in pack_atlas::slice_layer(base, source, &layer)? {
+            owner.insert(rel.clone(), (source, None));
+            generated.insert(rel, png);
+        }
+        for (rel, path) in layer {
+            if !overridable(rel) || !safe_rel(rel) {
+                continue;
+            }
+            if rel == SOUND_EVENTS {
+                sound_events = Some(path.clone());
+            }
+            if let Some(png) = rel.strip_suffix(".mcmeta")
+                && png.ends_with(".png")
+                && texture_path(png).is_some()
+            {
+                sidecars.insert(png.to_owned(), path.clone());
+            } else {
+                generated.remove(rel);
+                owner.insert(rel.to_owned(), (source, Some(path.clone())));
             }
         }
-        if let Some(prefix) = &prefix {
-            for path in &files {
-                if let Some(rel) = path.strip_prefix(prefix)
-                    && overridable(rel)
-                    && safe_rel(rel)
-                {
-                    owner.insert(rel.to_owned(), (source, path.clone()));
-                }
-            }
+        metadata.insert(source.path(), sidecars);
+        if let Some(path) = sound_events {
+            sound_layers.push((source, path));
         }
     }
     let rebuild = Rebuild::of(owner.keys());
@@ -530,13 +577,24 @@ fn build_overlay(base: &Path, packs: &[&AssetPack], theme: Option<&str>, out: &P
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        if dst.symlink_metadata().is_ok() {
-            std::fs::remove_file(&dst)?;
+        if let Some(path) = path {
+            install_resource(source, path, &dst)?;
+        } else {
+            remove_resource(&dst)?;
+            std::fs::write(&dst, &generated[rel])?;
         }
-        let bytes = source
-            .read(path)?
-            .with_context(|| format!("{path} vanished from {}", source.path().display()))?;
-        std::fs::write(&dst, bytes)?;
+        if rel.ends_with(".png")
+            && let Some(texture) = texture_path(rel)
+        {
+            let meta_dst = out.join(format!("{rel}.mcmeta"));
+            if let Some(meta) = metadata[source.path()].get(rel) {
+                install_resource(source, meta, &meta_dst)?;
+            } else if stitched_texture(texture) {
+                // An atlas only uses the supplying pack's metadata. Standalone
+                // textures can also use the built-in sidecar linked above.
+                remove_resource(&meta_dst)?;
+            }
+        }
     }
     // TooltipElement.reloadStyles visits the selected packs in reverse order,
     // then the built-in pack. A style list can clear the accumulated entries.
@@ -574,7 +632,22 @@ fn build_overlay(base: &Path, packs: &[&AssetPack], theme: Option<&str>, out: &P
             serde_json::to_vec(&serde_json::json!({"replace":true,"styles":ids}))?,
         )?;
     }
-    rebuild_derived(base, out, rebuild)?;
+    rebuild_derived(
+        base,
+        out,
+        rebuild,
+        owner
+            .keys()
+            .filter_map(|path| {
+                let stem = path
+                    .strip_prefix("assets/minecraft/models/")?
+                    .strip_suffix(".json")?;
+                Some(format!("minecraft:{stem}"))
+            })
+            .collect(),
+        &sound_layers,
+        owner.contains_key(LEGACY_SOUNDS),
+    )?;
     let manifest: Vec<_> = packs
         .iter()
         .map(|p| serde_json::json!({"file": p.file_name, "path": p.source.path()}))
@@ -591,19 +664,49 @@ fn build_overlay(base: &Path, packs: &[&AssetPack], theme: Option<&str>, out: &P
     Ok(())
 }
 
-fn rebuild_derived(base: &Path, out: &Path, r: Rebuild) -> Result<()> {
+fn remove_resource(path: &Path) -> Result<()> {
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).with_context(|| format!("removing {}", path.display())),
+    }
+}
+
+fn install_resource(source: &PackSource, path: &str, dst: &Path) -> Result<()> {
+    let bytes = source
+        .read(path)?
+        .with_context(|| format!("{path} vanished from {}", source.path().display()))?;
+    remove_resource(dst)?;
+    std::fs::write(dst, bytes)?;
+    Ok(())
+}
+
+fn rebuild_derived(
+    base: &Path,
+    out: &Path,
+    r: Rebuild,
+    changed_models: BTreeSet<String>,
+    sound_layers: &[(&PackSource, String)],
+    legacy_overridden: bool,
+) -> Result<()> {
     let assets = out.join(paths::ASSETS_DIR);
     if r.atlas {
-        let atlas = crate::atlas::bake_block_atlas(&assets.join("textures/block"))
+        let atlas = crate::atlas::bake_namespaced_block_atlas(&out.join("assets"))
             .context("baking the block atlas with asset packs")?;
         crate::write_bin(&out.join(paths::ATLAS_BIN), &atlas)?;
     }
     if r.models {
         let lib = crate::ModelLibrary::load_dir(&assets.join("models"))?;
-        for (id, err) in &lib.errors {
-            tracing::warn!("asset pack model {id}: {err}");
+        if !lib.errors.is_empty() {
+            let registry = crate::read_bin(&base.join(paths::REGISTRY_BIN))
+                .context("reading block model bindings")?;
+            lib.validate_dispatcher_models(&registry)?;
         }
         crate::write_bin(&out.join(paths::MODELS_BIN), &lib.resolve_all())?;
+        std::fs::write(
+            out.join(paths::MODEL_DISPLAY_OVERRIDES),
+            serde_json::to_vec(&lib.display_overrides(&changed_models))?,
+        )?;
     }
     if r.gameplay {
         let mut g: GameplayAssetsIndex = crate::read_bin(&base.join(paths::GAMEPLAY_ASSETS_BIN))?;
@@ -616,12 +719,18 @@ fn rebuild_derived(base: &Path, out: &Path, r: Rebuild) -> Result<()> {
                 .map(str::to_owned)
                 .collect();
         }
-        if let Ok(s) = crate::SoundIndex::load(
-            &assets.join("sounds/sounds.json"),
-            Some(&assets.join("sounds/mojangSounds.json")),
-            Vec::new(),
-        ) {
-            g.sounds = s;
+        for (source, path) in sound_layers {
+            if let Some(bytes) = source.read(path)?
+                && let Err(error) = crate::sounds::merge_sounds_json(
+                    &mut g.sounds.events,
+                    &String::from_utf8_lossy(&bytes),
+                )
+            {
+                tracing::warn!("{}: {path}: {error:#}", source.path().display());
+            }
+        }
+        if legacy_overridden {
+            g.sounds.legacy_files = crate::SoundIndex::read_legacy_files(&out.join(LEGACY_SOUNDS));
         }
         crate::write_bin(&out.join(paths::GAMEPLAY_ASSETS_BIN), &g)?;
     }
@@ -816,6 +925,83 @@ mod tests {
     }
 
     #[test]
+    fn pack_sound_definitions_layer_over_default_and_keep_the_builtin_font_table() {
+        let root = tmp("sound-layers");
+        let base = root.join("v/base");
+        std::fs::create_dir_all(&base).unwrap();
+        let original = r#"{
+            "append":{"subtitle":"base","sounds":["base.ogg"]},
+            "replace":{"subtitle":"discard","sounds":["discard.ogg"]},
+            "untouched":{"sounds":["untouched.ogg"]}
+        }"#;
+        crate::write_bin(
+            &base.join(paths::GAMEPLAY_ASSETS_BIN),
+            &GameplayAssetsIndex {
+                sounds: crate::SoundIndex {
+                    events: crate::sounds::parse_sounds_json(original).unwrap(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        std::fs::write(base.join(paths::FONT_TXT), b"built-in").unwrap();
+
+        let pack = |name: &str, json: &str| {
+            let source = root.join(name);
+            let events = source.join(SOUND_EVENTS);
+            std::fs::create_dir_all(events.parent().unwrap()).unwrap();
+            std::fs::write(events, json).unwrap();
+            std::fs::write(source.join(paths::FONT_TXT), b"overlaid").unwrap();
+            std::fs::write(
+                source.join("manifest.json"),
+                r#"{"description":{"packVersion":"1","format":4}}"#,
+            )
+            .unwrap();
+            AssetPack::open(&source).unwrap()
+        };
+        let low = pack(
+            "low",
+            r#"{
+                "append":{"subtitle":"low","sounds":["low.ogg"]},
+                "replace":{"sounds":["discard-low.ogg"]},
+                "low-only":{"sounds":["unique.ogg"]}
+            }"#,
+        );
+        let high = pack(
+            "high",
+            r#"{
+                "append":{"sounds":["high.ogg"]},
+                "replace":{"replace":true,"sounds":["replacement.ogg"]}
+            }"#,
+        );
+        let overlay = overlay_cache(&base, &[&low, &high]).unwrap();
+        let index: GameplayAssetsIndex =
+            crate::read_bin(&overlay.join(paths::GAMEPLAY_ASSETS_BIN)).unwrap();
+        let events = index.sounds.events;
+        let sounds = |name| {
+            events
+                .get(name)
+                .unwrap()
+                .sounds
+                .iter()
+                .map(|sound| sound.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(sounds("append"), ["base.ogg", "low.ogg", "high.ogg"]);
+        assert_eq!(events["append"].subtitle(), Some("low"));
+        assert_eq!(sounds("replace"), ["replacement.ogg"]);
+        assert_eq!(events["replace"].subtitle(), None);
+        assert_eq!(sounds("low-only"), ["unique.ogg"]);
+        assert_eq!(sounds("untouched"), ["untouched.ogg"]);
+        assert_eq!(
+            std::fs::read(overlay.join(paths::FONT_TXT)).unwrap(),
+            b"built-in"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn manifest_parsing_matches_java() {
         let m = PackManifest::parse(
             "x.zip",
@@ -934,6 +1120,167 @@ mod tests {
             b"zip"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn texture_metadata_follows_the_png_supplier() {
+        let root = tmp("texture-metadata");
+        let base = root.join("cache/base");
+        let packs = root.join("packs");
+        let lower = packs.join("lower");
+        let higher = packs.join("higher");
+        let png = "assets/minecraft/textures/block/test.png";
+        let standalone = "assets/minecraft/textures/misc/test.png";
+        let lower_only = "assets/minecraft/textures/misc/lower_only.png";
+        let meta = |path: &str| format!("{path}.mcmeta");
+        let write = |root: &Path, path: &str, bytes: &[u8]| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        let animations = |dir: &Path| {
+            crate::read_bin::<crate::atlas::BlockTextureArray>(&dir.join(paths::ATLAS_BIN))
+                .unwrap()
+                .animations
+        };
+        let mut strip = Vec::new();
+        image::RgbaImage::from_fn(16, 32, |_, y| image::Rgba([y as u8, 0, 0, 255]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut strip),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
+        for pack in [&lower, &higher] {
+            write(pack, "pack.txt", b"Synthetic pack");
+        }
+        write(&base, png, &strip);
+        write(&base, &meta(png), br#"{"animation":{"frametime":8}}"#);
+        write(&base, standalone, &strip);
+        write(&base, &meta(standalone), b"built-in standalone metadata");
+        write(&lower, png, &strip);
+        write(&lower, &meta(png), br#"{"animation":{"frametime":3}}"#);
+        write(&lower, &meta(standalone), b"lower standalone metadata");
+        write(&lower, &meta(lower_only), b"lower standalone metadata");
+        write(&higher, standalone, &strip);
+        write(&higher, lower_only, &strip);
+        write(&higher, &meta(png), br#"{"animation":{"frametime":7}}"#);
+
+        let found = scan_asset_packs(&packs);
+        let selected = select_packs(&found, &["lower".into(), "higher".into()]);
+        assert_eq!(selected.len(), 2);
+        let overlay = overlay_cache(&base, &selected).unwrap();
+        assert_eq!(animations(&overlay)[0].frame_time, 3);
+        assert_eq!(
+            std::fs::read(overlay.join(meta(standalone))).unwrap(),
+            b"built-in standalone metadata"
+        );
+        assert!(!overlay.join(meta(lower_only)).exists());
+
+        // Replacing the strip without a sidecar removes both selected and built-in metadata.
+        write(&higher, png, &strip);
+        std::fs::remove_file(higher.join(meta(png))).unwrap();
+        let found = scan_asset_packs(&packs);
+        let selected = select_packs(&found, &["lower".into(), "higher".into()]);
+        let overlay = overlay_cache(&base, &selected).unwrap();
+        assert!(animations(&overlay).is_empty());
+        assert!(!overlay.join(meta(png)).exists());
+        assert!(base.join(meta(png)).is_file());
+        let atlas: crate::atlas::BlockTextureArray =
+            crate::read_bin(&overlay.join(paths::ATLAS_BIN)).unwrap();
+        let pixels = atlas.layer_rgba(atlas.layer("block/test"));
+        assert_eq!(pixels[pixels.len() - 4], 30);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn pack_atlases_slice_tiles_and_obey_png_precedence() {
+        use std::io::{Cursor, Write};
+
+        let root = tmp("pack-atlas");
+        let base = root.join("cache/base");
+        let packs = root.join("packs");
+        let lower = packs.join("lower");
+        let write = |root: &Path, path: &str, bytes: &[u8]| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        };
+        let png = |width, height, halves: ([u8; 4], [u8; 4])| {
+            let mut bytes = Cursor::new(Vec::new());
+            image::RgbaImage::from_fn(width, height, |x, _| {
+                image::Rgba(if x < width / 2 { halves.0 } else { halves.1 })
+            })
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .unwrap();
+            bytes.into_inner()
+        };
+        let red = [17, 222, 111, 255];
+        let blue = [100, 34, 244, 255];
+        let green = [7, 205, 9, 255];
+        let sheet = png(32, 16, (red, blue));
+        let explicit = png(16, 16, (green, green));
+        let stone = "assets/minecraft/textures/block/stone.png";
+        let apple = "assets/minecraft/textures/item/food_apple.png";
+        write(&base, "terrain.tiles", b"size=2x1\n0,0=stone\n1,0=bricks\n");
+        write(&base, stone, &explicit);
+        write(&lower, "pack.txt", b"Legacy resource pack");
+        write(&lower, "terrain.png", &sheet);
+        write(&lower, "gui/items.png", &sheet);
+        write(&lower, "items.tiles", b"size=2x1\n0,0=food_apple\n");
+        write(&lower, apple, &explicit);
+        let zip = std::fs::File::create(packs.join("higher.zip")).unwrap();
+        let mut zip = zip::ZipWriter::new(zip);
+        let opts = zip::write::SimpleFileOptions::default();
+        for (path, bytes) in [
+            ("pack.txt", b"ZIP namespace".as_slice()),
+            (
+                "assets/test/textures/block/composite.tiles",
+                b"0,0=panels/wide <2,1>\n",
+            ),
+            ("assets/test/textures/block/composite.png", &sheet),
+            (
+                "assets/minecraft/textures/item/composite.tiles",
+                b"1,0=food_apple\n",
+            ),
+            ("assets/minecraft/textures/item/composite.png", &sheet),
+        ] {
+            zip.start_file(path, opts).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+        let scanned = scan_asset_packs(&packs);
+        let lower = scanned.iter().find(|p| p.file_name == "lower").unwrap();
+        let higher = scanned
+            .iter()
+            .find(|p| p.file_name == "higher.zip")
+            .unwrap();
+        let overlay = overlay_cache(&base, &[lower, higher]).unwrap();
+        assert_eq!(
+            RgbaImage::load(&overlay.join(stone)).unwrap().rgba[..4],
+            red
+        );
+        assert_eq!(
+            RgbaImage::load(&overlay.join(apple)).unwrap().rgba[..4],
+            blue
+        );
+        let wide =
+            RgbaImage::load(&overlay.join("assets/test/textures/block/panels/wide.png")).unwrap();
+        assert_eq!((wide.width, wide.height), (32, 16));
+        assert_eq!(wide.rgba[..4], red);
+        assert_eq!(wide.rgba[64..68], blue);
+        let atlas: crate::atlas::BlockTextureArray =
+            crate::read_bin(&overlay.join(paths::ATLAS_BIN)).unwrap();
+        assert_ne!(atlas.layer("test:block/panels/wide"), 0);
+        assert_eq!(
+            atlas.layer_rgba(atlas.layer("minecraft:block/stone"))[..4],
+            red
+        );
+        assert_eq!(RgbaImage::load(&base.join(stone)).unwrap().rgba[..4], green);
+        let reverse = overlay_cache(&base, &[higher, lower]).unwrap();
+        assert_eq!(
+            RgbaImage::load(&reverse.join(apple)).unwrap().rgba[..4],
+            green
+        );
     }
 
     #[test]

@@ -12,9 +12,23 @@ pub struct InputFrame {
     pub pitch: Option<f32>,
     pub look_delta: [f32; 2],
     pub attack_held: bool,
+    /// Windowed input supplies discrete clicks separately from continuous block mining.
+    pub attack_click: Option<AttackClick>,
+    /// The client skipped mining input for this tick, including the stop callback.
+    pub attack_suppressed: bool,
     pub use_pressed: bool,
+    /// Apply same-tick slot keybinds after a fresh mouse or trigger click.
+    pub defer_hotbar_controls: bool,
     pub commands: Vec<InputCommand>,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AttackClick {
+    Inactive,
+    Tile,
+    Any,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "snake_case")]
 pub enum InputCommand {
@@ -26,6 +40,7 @@ pub enum InputCommand {
     WakeUp,
     FireBouncyCannonball,
     PickCreative(u16),
+    PickBlock { pos: [i32; 3] },
     StoreItem { player_slot: u8, container_slot: u8 },
     TakeItem { container_slot: u8 },
     Respawn,
@@ -33,7 +48,14 @@ pub enum InputCommand {
     ToggleGamemode,
     Craft(String),
     DropItem,
+    DropStack,
     OpenInventory,
     SetTime(i64),
     Teleport([f64; 3]),
+}
+
+impl InputCommand {
+    pub(crate) fn selects_hotbar(&self) -> bool {
+        matches!(self, Self::SelectHotbar(_) | Self::CycleHotbarRow { .. })
+    }
 }

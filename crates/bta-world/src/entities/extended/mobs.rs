@@ -119,6 +119,7 @@ pub(super) fn tick_squid(e: &mut Entity<WorldEntityKind>, world: &World) {
 }
 
 pub(super) fn tick_flying_mob(e: &mut Entity<WorldEntityKind>, world: &World) {
+    e.state.hurt_ticks = e.state.hurt_ticks.saturating_sub(1);
     if e.wander == 0 {
         let v = DVec3::new(
             f64::from(e.rng.next_float() * 2. - 1.),

@@ -12,7 +12,7 @@ use crate::{
 use bta_assets::{CubeUv, EntityGeoLibrary, PreparedAssets, RgbaImage};
 use bta_world::entities::EntityRenderState;
 use glam::{Mat4, Vec3};
-pub(crate) use pose::skeleton_bow_pose;
+pub(crate) use pose::{player_item_attachment, skeleton_bow_pose};
 use std::{collections::BTreeMap, f32::consts::PI, ops::Range};
 
 pub(crate) fn pivot_rotation(p: Vec3, angles: Vec3) -> Mat4 {
@@ -296,7 +296,10 @@ impl Models {
         sample_light: &impl Fn(Vec3) -> u8,
     ) {
         let p = e.position.as_vec3();
-        let light = sample_light(p + Vec3::Y * 0.5);
+        let light = ctx.frame.world.source.map_or_else(
+            || sample_light(e.light_sample.as_vec3()),
+            |world| world.entity_light(bta_world::BlockPos::from_coords(e.light_sample.to_array())),
+        );
         let material = PoseMaterial {
             tint: [255; 4],
             light,
@@ -650,11 +653,7 @@ impl Models {
         if let Some(p) = &effects.third_person_player {
             let pos = p.position.as_vec3();
             let light = sample_light(pos + Vec3::Y * 0.5);
-            let mut root = Self::root(pos, p.body_yaw, 0.9375);
-            if p.sneaking {
-                root *= Mat4::from_translation(Vec3::Y * -2.);
-            }
-            self.player(ctx, p, root, light, 0, Group::Opaque);
+            self.player(ctx, p, Self::player_root(p), light, 0, Group::Opaque);
         }
         let spin = (world.season.time.rem_euclid(360 * 20) as f32 + world.partial_tick) % 3600.;
         self.tile_entities(ctx, effects, sample_light, spin);

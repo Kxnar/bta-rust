@@ -1,6 +1,25 @@
-use crate::{Aabb, BlockPos, World, input::InputFrame, physics};
+use crate::{Aabb, BlockPos, World, ids::ICE_SKATES, input::InputFrame, physics};
 use bta_core::nbt::{Compound, NbtTag as Tag};
 use glam::DVec3;
+
+mod liquid;
+use liquid::Liquid;
+
+const SPIKES: u16 = 550;
+
+fn fire_touches(world: &World, p: BlockPos, body: Aabb) -> bool {
+    let id = world.block(p);
+    if !matches!(id, crate::ids::FIRE | 633 | 634) {
+        return false;
+    }
+    let bounds = physics::selection_bounds_at(world, p, id, world.meta(p));
+    body.min_x <= bounds.max_x
+        && body.max_x >= bounds.min_x
+        && body.min_y <= bounds.max_y
+        && body.max_y >= bounds.min_y
+        && body.min_z <= bounds.max_z
+        && body.max_z >= bounds.min_z
+}
 
 /// A native CarriedBlock. Keep the complete tile record so mod and item data
 /// survive transfers between the player, a chunk and a storage minecart.
@@ -36,6 +55,16 @@ impl HeldObject {
         Tag::Compound(fields)
     }
 }
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct MovementStats {
+    pub delta: DVec3,
+    pub water: bool,
+    pub acid: bool,
+    pub submerged: bool,
+    pub climbing: bool,
+    pub landed: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct Player {
     pub held_object: Option<HeldObject>,
@@ -58,20 +87,30 @@ pub struct Player {
     pub air_supply: i32,
     pub armor_points: i32,
     pub(crate) fire_ticks: u16,
+    fire_contact_delay: u8,
+    acid_exit_ticks: u8,
+    skating: bool,
+    last_skate_strafe: f32,
     /// Native armor slots in head, chest, legs, boots order.
     pub armor: [Option<crate::ItemStack>; 4],
+    last_armor_items: [Option<u16>; 4],
     damage_rng: bta_core::rng::JavaRandom,
     pub fall_distance: f64,
+    pub(crate) movement_stats: MovementStats,
     pub stuck_in_cobweb: bool,
     pub stuck_in_spikes: bool,
     age: u64,
     pub dead: bool,
+    pub(crate) death_message: Option<&'static str>,
+    pub(crate) pending_hurt_sound: Option<(DVec3, bool)>,
     pub walk_dist: f32,
     pub prev_walk_dist: f32,
     /// `Entity.nextStep`: the `walk_dist` mark of the next step sound.
     next_step: i32,
     pub bob_velocity: f32,
     pub prev_bob_velocity: f32,
+    pub bob_pitch: f32,
+    pub prev_bob_pitch: f32,
     pub swing_progress: f32,
     pub prev_swing_progress: f32,
     pub equip_progress: f32,
@@ -107,20 +146,30 @@ impl Player {
             air_supply: 300,
             armor_points: 0,
             fire_ticks: 0,
+            fire_contact_delay: 0,
+            acid_exit_ticks: 0,
+            skating: false,
+            last_skate_strafe: 0.,
             armor: [None; 4],
+            last_armor_items: [None; 4],
             damage_rng: bta_core::rng::JavaRandom::new(
                 position.x.to_bits() as i64 ^ position.z.to_bits() as i64,
             ),
             fall_distance: 0.,
+            movement_stats: MovementStats::default(),
             stuck_in_cobweb: false,
             stuck_in_spikes: false,
             age: 0,
             dead: false,
+            death_message: None,
+            pending_hurt_sound: None,
             walk_dist: 0.,
             prev_walk_dist: 0.,
             next_step: 1,
             bob_velocity: 0.,
             prev_bob_velocity: 0.,
+            bob_pitch: 0.,
+            prev_bob_pitch: 0.,
             swing_progress: 0.,
             prev_swing_progress: 0.,
             equip_progress: 0.,
@@ -154,28 +203,57 @@ impl Player {
         if self.creative { 6. } else { 4.5 }
     }
     pub fn underwater(&self, w: &World) -> bool {
-        let eye = self.eye();
+        self.head_liquid(w) == Some(Liquid::Water)
+    }
+
+    pub fn is_skating(&self) -> bool {
+        self.skating
+    }
+    /// Test body contact against the water surface without applying a current.
+    pub fn touches_water(&self, w: &World) -> bool {
+        liquid::water_contact(w, self.bounds(), false).0
+    }
+
+    pub(crate) fn head_in_water_or_acid(&self, w: &World) -> bool {
+        matches!(self.head_liquid(w), Some(Liquid::Water | Liquid::Acid))
+    }
+
+    fn head_liquid(&self, w: &World) -> Option<Liquid> {
+        let height = if self.crouched { 1.5f32 } else { 1.8f32 } - 0.18f32;
+        let eye = self.position + DVec3::Y * f64::from(height);
         let p = BlockPos::from_coords(eye.to_array());
-        let level = w.meta(p) & 15;
-        let depth = if level >= 8 { 0 } else { level };
-        matches!(
-            w.block(p),
-            crate::ids::FLUID_WATER_STILL | crate::ids::FLUID_WATER_FLOWING
-        ) && eye.y < f64::from((p.y + 1) as f32 - (f32::from(depth + 1) / 8. - 0.2))
+        let surface = (p.y + 1) as f32 - (liquid::height_fraction(w.meta(p)) - 0.2);
+        Liquid::of(w.block(p)).filter(|_| eye.y < f64::from(surface))
     }
     /// Apply armor-reducible damage (for example a mob attack).
-    pub(crate) fn damage(&mut self, amount: i32) {
-        self.hurt_with_armor(amount, Some(0));
+    pub(crate) fn damage(&mut self, amount: i32) -> bool {
+        if self.dead
+            || self.creative
+            || amount <= 0
+            || (self.invulnerable_ticks > 10 && amount <= self.last_damage)
+        {
+            return false;
+        }
+        if self.hurt_with_armor(amount, Some(0)) {
+            self.death_message = Some("messages.death.player.generic");
+        }
+        true
     }
     pub(crate) fn blast_damage(&mut self, damage: i32, knockback: DVec3) {
         let protection = self.protection(3);
-        self.hurt_with_armor(damage, Some(3));
+        if self.hurt_with_armor(damage, Some(3)) {
+            self.death_message = Some("messages.death.player.generic");
+        }
         if !self.creative {
             self.velocity += knockback * (1. - f64::from(protection) * 0.5);
         }
     }
     pub(crate) fn refresh_armor(&mut self) {
         self.armor_points = (self.protection(0) * 20.).round() as i32;
+    }
+    pub(crate) fn armor_items_changed(&mut self) -> bool {
+        let items = self.armor.map(|stack| stack.map(|item| item.id));
+        std::mem::replace(&mut self.last_armor_items, items) != items
     }
     fn protection(&self, kind: usize) -> f32 {
         self.armor
@@ -185,14 +263,38 @@ impl Player {
             .map(|piece| piece.resist[kind] * piece.weight)
             .sum()
     }
-    fn hurt(&mut self, amount: i32) {
-        self.hurt_with_armor(amount, None);
-    }
-    fn hurt_with_armor(&mut self, amount: i32, kind: Option<usize>) {
-        if self.dead || self.creative || amount <= 0 {
-            return;
+    fn hurt_in_environment(&mut self, w: &World, amount: i32, armor_kind: Option<usize>) {
+        if self.hurt_with_armor(amount, armor_kind) {
+            self.death_message = Some(self.environment_death_key(w));
         }
-        let actual = if self.invulnerable_ticks > 10 {
+    }
+    fn environment_death_key(&self, w: &World) -> &'static str {
+        let body = self.bounds();
+        let feet = BlockPos::from_coords(self.position.to_array());
+        if Liquid::Lava.touches(w, body) {
+            "messages.death.player.lava"
+        } else if Liquid::Acid.touches(w, body) {
+            "messages.death.player.acid"
+        } else if w.block(feet) == SPIKES {
+            "messages.death.player.spikes"
+        } else if self.fall_distance > 0. {
+            "messages.death.player.fall"
+        } else if self.air_supply <= 0 {
+            "messages.death.player.drowned"
+        } else if self.fire_ticks > 0 {
+            "messages.death.player.fire"
+        } else {
+            "messages.death.player.generic"
+        }
+    }
+
+    /// Returns true on the transition to death.
+    fn hurt_with_armor(&mut self, amount: i32, kind: Option<usize>) -> bool {
+        if self.dead || self.creative || amount <= 0 {
+            return false;
+        }
+        let fresh_hit = self.invulnerable_ticks <= 10;
+        let actual = if !fresh_hit {
             (amount - self.last_damage).max(0)
         } else {
             self.invulnerable_ticks = 20;
@@ -225,7 +327,11 @@ impl Player {
             };
             self.health = self.health.saturating_sub(reduced).max(0);
             self.dead = self.health == 0;
+            if fresh_hit {
+                self.pending_hurt_sound = Some((self.position, self.dead));
+            }
         }
+        self.dead
     }
     pub(crate) fn remaining_healing(&self) -> i32 {
         self.queued_healing()
@@ -239,6 +345,19 @@ impl Player {
             self.heal(hp);
         } else {
             self.healing.entry(id).or_default().0 += hp;
+        }
+    }
+
+    pub(crate) fn eat_bucket_food(&mut self, id: u16, milk: bool, instant: bool) {
+        if self.dead {
+            return;
+        }
+        if milk {
+            self.invulnerable_ticks = 10;
+        } else if instant {
+            self.heal(15);
+        } else {
+            self.healing.entry(id).or_default().0 += 15;
         }
     }
     pub(crate) fn heal(&mut self, hp: i32) {
@@ -275,16 +394,33 @@ impl Player {
             moved,
             !self.dead,
         )
+        .filter(|_| !self.skating)
     }
     pub fn tick(&mut self, w: &World, input: &InputFrame) {
+        self.tick_in_weather(w, input, crate::Weather::Clear);
+    }
+
+    pub(crate) fn tick_in_weather(
+        &mut self,
+        w: &World,
+        input: &InputFrame,
+        weather: crate::Weather,
+    ) {
+        self.movement_stats = MovementStats::default();
         self.prev_walk_dist = self.walk_dist;
         self.prev_bob_velocity = self.bob_velocity;
+        self.prev_bob_pitch = self.bob_pitch;
         self.prev_swing_progress = self.swing_progress;
         self.invulnerable_ticks = self.invulnerable_ticks.saturating_sub(1);
         if self.dead {
+            self.advance_healing();
             return;
         }
-        if input.attack_held && self.swing_tick == 0 {
+        if input.attack_held
+            && !input.attack_suppressed
+            && self.held_object.is_none()
+            && self.swing_tick == 0
+        {
             self.swing_tick = 8;
         }
         self.swing_progress = if self.swing_tick > 0 {
@@ -293,62 +429,64 @@ impl Player {
         } else {
             0.
         };
-        let mut recovered = 0;
-        self.healing.retain(|&id, (hp, ticks)| {
-            *ticks += 1;
-            if *ticks >= crate::inventory::ticks_per_heal(id) {
-                *hp -= 1;
-                *ticks = 0;
-                recovered += 1;
-            }
-            *hp > 0
-        });
-        self.heal(recovered);
         self.age = self.age.wrapping_add(1);
+        self.update_crouch(w, input.sneak);
+        let body = self.bounds();
+        let (water, current) = liquid::water_contact(w, body, !self.flying);
+        let lava = Liquid::Lava.touches(w, body);
+        let acid = Liquid::Acid.touches(w, body);
+        self.environment_before_move(w, water, lava, acid);
+        self.advance_healing();
+        if self.dead {
+            return;
+        }
+        let medium = if water {
+            Some(Liquid::Water)
+        } else if lava {
+            Some(Liquid::Lava)
+        } else {
+            acid.then_some(Liquid::Acid)
+        };
+        self.velocity += current;
         let old = self.position;
-        self.move_player(w, input);
+        self.move_player(w, input, medium);
         let moved = self.position - old;
+        self.movement_stats = MovementStats {
+            delta: moved,
+            water,
+            acid,
+            submerged: matches!(self.head_liquid(w), Some(Liquid::Water | Liquid::Acid)),
+            climbing: physics::is_on_ladder(w, self.position),
+            landed: 0.0,
+        };
         let speed = if self.grounded {
             self.velocity.x.hypot(self.velocity.z).min(0.1) as f32
         } else {
             0.
         };
         self.bob_velocity += (speed - self.bob_velocity) * 0.4;
-        let feet = BlockPos::from_coords(self.position.to_array());
-        let fluid = w.block(feet);
-        if self.creative || physics::is_on_ladder(w, self.position) || w.blocks.is_liquid(fluid) {
+        let pitch = if self.grounded {
+            0.0
+        } else {
+            (-self.velocity.y * 0.2).atan() as f32 * 15.0
+        };
+        self.bob_pitch += (pitch - self.bob_pitch) * 0.8;
+        let body = self.bounds();
+        let wet = liquid::water_contact(w, body, false).0;
+        if self.creative || self.movement_stats.climbing || wet || medium.is_some() {
             self.fall_distance = 0.;
         } else {
             if self.grounded {
-                self.hurt_with_armor((self.fall_distance - 3.).ceil() as i32, Some(1));
+                self.movement_stats.landed = self.fall_distance;
+                self.hurt_in_environment(w, (self.fall_distance - 3.).ceil() as i32, Some(1));
                 self.fall_distance = 0.;
             } else if moved.y < 0. {
                 self.fall_distance = f64::from(self.fall_distance as f32 - moved.y as f32);
             }
         }
-        if matches!(
-            fluid,
-            crate::ids::FLUID_LAVA_FLOWING | crate::ids::FLUID_LAVA_STILL
-        ) {
-            self.hurt_with_armor(4, Some(2));
-            self.fire_ticks = 600;
-        } else if fluid == crate::ids::FIRE {
-            self.hurt_with_armor(1, Some(2));
-            self.fire_ticks = 300;
-        } else if matches!(
-            fluid,
-            crate::ids::FLUID_WATER_FLOWING | crate::ids::FLUID_WATER_STILL
-        ) {
-            self.fire_ticks = 0;
-        } else if self.fire_ticks > 0 {
-            if self.fire_ticks.is_multiple_of(20) {
-                self.hurt_with_armor(1, Some(2));
-            }
-            self.fire_ticks -= 1;
-        }
-        let eye = BlockPos::from_coords(self.eye().to_array());
-        if w.blocks.is_opaque(w.block(eye)) {
-            self.hurt(1);
+        if !self.flying {
+            let feet = BlockPos::from_coords(self.position.to_array());
+            self.fire_contact(w, body, wet, weather.precipitation_at(w, feet).is_some());
         }
         let b = self.bounds();
         for x in b.min_x.floor() as i32..=b.max_x.floor() as i32 {
@@ -356,7 +494,7 @@ impl Player {
                 if (b.min_y.floor() as i32..=b.max_y.floor() as i32)
                     .any(|y| w.block(BlockPos { x, y, z }) == crate::ids::CACTUS)
                 {
-                    self.damage(1);
+                    self.hurt_in_environment(w, 1, Some(0));
                 }
             }
         }
@@ -368,7 +506,7 @@ impl Player {
                     for x in min.x.floor() as i32..=max.x.floor() as i32 {
                         let p = BlockPos { x, y, z };
                         match w.block(p) {
-                            810 => {
+                            810 | 1031 => {
                                 self.velocity.x *= 0.4;
                                 self.velocity.z *= 0.4;
                             }
@@ -376,7 +514,7 @@ impl Player {
                                 self.stuck_in_cobweb = true;
                                 self.fall_distance = 0.;
                             }
-                            550 if w.meta(p) & 1 == 0 => {
+                            SPIKES if w.meta(p) & 1 == 0 => {
                                 let (period, damage) = if self.crouched {
                                     self.velocity.y = 0.;
                                     (20, 1)
@@ -385,7 +523,7 @@ impl Player {
                                     (10, 2)
                                 };
                                 if self.age.is_multiple_of(period) {
-                                    self.damage(damage);
+                                    self.hurt_in_environment(w, damage, Some(0));
                                 }
                             }
                             _ => {}
@@ -394,35 +532,193 @@ impl Player {
                 }
             }
         }
-        if !self.creative && self.underwater(w) {
-            self.air_supply -= 1;
-            if self.air_supply <= -20 {
-                self.air_supply = 0;
-                self.hurt(2);
+    }
+
+    pub(crate) fn advance_healing(&mut self) {
+        let mut recovered = 0;
+        self.healing.retain(|&id, (hp, ticks)| {
+            *ticks += 1;
+            let interval = match id {
+                crate::ids::BUCKET_IRON | crate::ids::BUCKET_STEEL => 4,
+                _ => crate::inventory::ticks_per_heal(id),
+            };
+            if *ticks >= interval {
+                *hp -= 1;
+                *ticks = 0;
+                recovered += 1;
             }
+            *hp > 0
+        });
+        self.heal(recovered);
+    }
+
+    fn environment_before_move(&mut self, w: &World, water: bool, lava: bool, acid: bool) {
+        if water {
+            self.fire_ticks = 0;
+            self.fire_contact_delay = 0;
+        }
+        if self.fire_ticks > 0 {
+            if self.fire_ticks.is_multiple_of(20) {
+                self.hurt_in_environment(w, 1, Some(2));
+            }
+            self.fire_ticks -= 1;
+        }
+        if lava {
+            let protection = (1. - self.protection(2)).max(0.01);
+            self.hurt_in_environment(w, 4, Some(2));
+            self.fire_ticks = (80. + 520. * protection) as u16;
+            self.fire_contact_delay = 0;
+        }
+        let acid_exposure = acid || self.acid_exit_ticks != 0;
+        self.acid_exit_ticks = if self.creative {
+            0
+        } else if acid {
+            2
+        } else {
+            self.acid_exit_ticks.saturating_sub(1)
+        };
+        if acid_exposure && self.age.is_multiple_of(20) {
+            let uncovered = self
+                .armor
+                .iter()
+                .filter(|slot| {
+                    !slot.is_some_and(|item| crate::inventory::armor_properties(item.id).is_some())
+                })
+                .count();
+            self.hurt_in_environment(w, uncovered.saturating_sub(1) as i32, None);
+        }
+        if self.position.y < -64. {
+            self.hurt_in_environment(w, 4, None);
+        }
+        let eye = BlockPos::from_coords(self.eye().to_array());
+        if w.blocks.is_opaque(w.block(eye)) {
+            self.hurt_in_environment(w, 1, None);
+        }
+        if !self.dead && !self.creative && self.head_in_water_or_acid(w) {
+            self.air_supply -= 1;
+            if self.air_supply == -20 {
+                self.air_supply = 0;
+                self.hurt_in_environment(w, 2, None);
+            }
+            self.fire_ticks = 0;
+            self.fire_contact_delay = 0;
         } else {
             self.air_supply = 300;
         }
-        if self.position.y < -64. {
-            self.hurt(4);
+    }
+
+    fn fire_contact(&mut self, w: &World, body: Aabb, wet: bool, rained_on: bool) {
+        if wet {
+            self.fire_ticks = 0;
+            self.fire_contact_delay = 0;
+        }
+        let b = liquid::inset(body, 0.001);
+        if Liquid::Lava.touches(w, b) || liquid::cells(b).any(|p| fire_touches(w, p, b)) {
+            self.hurt_in_environment(w, 1, Some(2));
+            if !wet && !rained_on {
+                if self.fire_contact_delay != 0 {
+                    self.fire_contact_delay -= 1;
+                    if self.fire_contact_delay == 0 {
+                        let protection = (1. - self.protection(2)).max(0.01);
+                        self.fire_ticks = (40. + 260. * protection) as u16;
+                    }
+                } else {
+                    self.fire_ticks = self.fire_ticks.saturating_add(1);
+                }
+            }
+        } else if self.fire_ticks == 0 {
+            self.fire_contact_delay = 20;
+        }
+        if rained_on && self.fire_ticks > 0 {
+            self.fire_ticks = 0;
+            self.fire_contact_delay = 20;
         }
     }
-    fn move_player(&mut self, w: &World, input: &InputFrame) {
+
+    fn update_crouch(&mut self, w: &World, sneak: bool) {
+        if sneak || self.flying {
+            self.crouched = sneak;
+            return;
+        }
+        let b = self.bounds();
+        let mut inset = Aabb {
+            min_x: b.min_x + 0.0125,
+            min_y: b.min_y + 0.0125,
+            min_z: b.min_z + 0.0125,
+            max_x: b.max_x - 0.0125,
+            max_y: b.min_y + f64::from(1.8f32) - 0.0125,
+            max_z: b.max_z - 0.0125,
+        };
+        if physics::obstacles(w, inset).is_empty() {
+            self.crouched = false;
+        } else {
+            inset.max_y = b.min_y + 1.5 - 0.0125;
+            if physics::obstacles(w, inset).is_empty() {
+                self.crouched = true;
+            }
+        }
+    }
+
+    fn push_out_of_blocks(&mut self, w: &World) {
+        use crate::Direction::{Down, East, North, South, Up, West};
+
+        let pushes = |p: BlockPos| {
+            let id = w.block(p);
+            match id {
+                190..=192 | 210 | 700 | 730..=731 => true,
+                500..=501 | 580 => false,
+                520..=521 | 524 => w.meta(p) & 8 == 0,
+                _ if crate::block_props::is_slab(id) => w.meta(p) & 3 == 1,
+                _ => w.blocks.is_opaque(id),
+            }
+        };
+        let blocked = |p| pushes(p) || !self.crouched && pushes(p.offset(Up));
+        let reach = f64::from(0.6f32) * 0.35;
+        for (dx, dz) in [
+            (-reach, reach),
+            (-reach, -reach),
+            (reach, -reach),
+            (reach, reach),
+        ] {
+            let probe = self.position + DVec3::new(dx, 0.5, dz);
+            let cell = BlockPos::from_coords(probe.to_array());
+            if !blocked(cell) {
+                continue;
+            }
+            let x = probe.x - f64::from(cell.x);
+            let z = probe.z - f64::from(cell.z);
+            let dir = [(West, x), (East, 1. - x), (North, z), (South, 1. - z)]
+                .into_iter()
+                .filter(|(dir, _)| !blocked(cell.offset(*dir)))
+                .min_by(|a, b| a.1.total_cmp(&b.1))
+                .map_or(Down, |(dir, _)| dir);
+            let adjacent = cell.offset(dir);
+            let strength = f64::from(0.1f32);
+            self.velocity.x = f64::from(adjacent.x - cell.x) * strength;
+            self.velocity.z = f64::from(adjacent.z - cell.z) * strength;
+        }
+    }
+
+    fn move_player(&mut self, w: &World, input: &InputFrame, medium: Option<Liquid>) {
         self.yaw = (input.yaw.unwrap_or(self.yaw) + input.look_delta[0]).rem_euclid(360.);
         self.pitch = (input.pitch.unwrap_or(self.pitch) + input.look_delta[1]).clamp(-90., 90.);
-        let mut standing = self.bounds();
-        standing.max_y = standing.min_y + 1.8;
-        self.crouched = input.sneak && !self.flying
-            || self.crouched && !physics::obstacles(w, standing).is_empty();
-        let p = self.position;
-        let block_at = |dy: f64| BlockPos::from_coords([p.x, p.y + dy, p.z]);
-        let fluid = w.block(block_at(0.1));
-        let wet = w.blocks.is_liquid(fluid);
         if !self.flying {
-            self.velocity += w.water_current(block_at(0.1));
+            self.push_out_of_blocks(w);
         }
+        let feet = BlockPos::from_coords(self.position.to_array());
+        let floor = w.block(feet.offset(crate::Direction::Down));
+        self.skating = !self.flying
+            && medium.is_none()
+            && self.armor[3].is_some_and(|s| s.id == ICE_SKATES)
+            && matches!(floor, crate::ids::ICE | crate::ids::PERMAICE | 823);
         let friction: f32 = if self.grounded {
-            0.91 * w.blocks.friction(w.block(block_at(-0.01)))
+            let feet = w.block(feet);
+            let support = if feet == crate::ids::OVERLAY_PEBBLES {
+                feet
+            } else {
+                floor
+            };
+            0.91 * w.blocks.friction(support)
         } else {
             0.91
         };
@@ -431,34 +727,34 @@ impl Player {
         let lerp = |a: f32, b: f32| a + (b - a) * s;
         let speed = if self.flying {
             2. * v * lerp(0.5, 0.1)
-        } else if wet {
-            0.02
+        } else if let Some(liquid) = medium {
+            if liquid == Liquid::Acid { 0.01 } else { 0.02 }
         } else if self.grounded {
             0.1 * (0.1627714 / (friction * friction * friction))
         } else {
             0.02
         };
-        let speed = if input.sprint && !self.crouched && !wet && !self.flying {
+        let speed = if input.sprint && !self.crouched && medium.is_none() && !self.flying {
             speed * 1.3
         } else {
             speed
         };
-        let scale = if self.crouched { 0.3 * 0.98 } else { 0.98 };
-        let (s, f) = (
+        let scale = if self.crouched && !self.flying {
+            0.3 * 0.98
+        } else {
+            0.98
+        };
+        let (strafe, forward) = (
             input.strafe.clamp(-1., 1.) * scale,
             input.forward.clamp(-1., 1.) * scale,
         );
-        let len = (s * s + f * f).sqrt();
         let angle = self.yaw * std::f32::consts::PI / 180.;
         let (sin, cos) = (
             crate::math::trig(angle, false),
             crate::math::trig(angle, true),
         );
-        if len >= 0.01 {
-            let factor = speed / len.max(1.);
-            let (s, f) = (s * factor, f * factor);
-            self.velocity.x += f64::from(s * cos - f * sin);
-            self.velocity.z += f64::from(f * cos + s * sin);
+        if !self.skating {
+            self.accelerate(strafe, forward, speed, sin, cos);
         }
         if self.flying {
             let vertical = if v == 0. { 0. } else { 0.25 + 0.5 * (v - 0.25) };
@@ -475,8 +771,8 @@ impl Player {
             return;
         }
         if input.jump {
-            if wet {
-                self.velocity.y += 0.04;
+            if let Some(liquid) = medium {
+                self.velocity.y += if liquid == Liquid::Acid { 0.02 } else { 0.04 };
             } else if self.grounded {
                 self.velocity.y = 0.42;
                 if input.sprint {
@@ -485,27 +781,8 @@ impl Player {
                 }
             }
         }
-        if self.grounded && self.crouched {
-            let body = self.bounds();
-            for axes in [(true, false), (false, true), (true, true)] {
-                let mut x = if axes.0 { self.velocity.x } else { 0. };
-                let mut z = if axes.1 { self.velocity.z } else { 0. };
-                while (!axes.0 || x != 0.)
-                    && (!axes.1 || z != 0.)
-                    && physics::obstacles(w, body.offset(x, -1., z)).is_empty()
-                {
-                    x = x.signum() * (x.abs() - 0.05).max(0.);
-                    z = z.signum() * (z.abs() - 0.05).max(0.);
-                }
-                if axes.0 {
-                    self.velocity.x = x;
-                }
-                if axes.1 {
-                    self.velocity.z = z;
-                }
-            }
-        }
-        if physics::is_on_ladder(w, self.position) {
+        let can_climb = medium.is_none() && !self.skating;
+        if can_climb && physics::is_on_ladder(w, self.position) {
             let max = f64::from(0.15f32);
             self.velocity.x = self.velocity.x.clamp(-max, max);
             self.velocity.z = self.velocity.z.clamp(-max, max);
@@ -521,46 +798,289 @@ impl Player {
             delta *= DVec3::new(0.25, 1., 0.25);
             self.velocity = DVec3::ZERO;
         }
+        if self.grounded && self.crouched {
+            let body = self.bounds();
+            for axes in [(true, false), (false, true), (true, true)] {
+                let mut x = if axes.0 { delta.x } else { 0. };
+                let mut z = if axes.1 { delta.z } else { 0. };
+                while (!axes.0 || x != 0.)
+                    && (!axes.1 || z != 0.)
+                    && physics::obstacles(w, body.offset(x, -1., z)).is_empty()
+                {
+                    x = x.signum() * (x.abs() - 0.05).max(0.);
+                    z = z.signum() * (z.abs() - 0.05).max(0.);
+                }
+                if axes.0 {
+                    delta.x = x;
+                }
+                if axes.1 {
+                    delta.z = z;
+                }
+            }
+        }
         let old_y = self.position.y;
         let movement = physics::move_body(w, self.bounds(), delta, self.grounded, 0.5);
         self.position += movement.delta;
         self.grounded = movement.grounded;
         let horiz_collided = movement.delta.x != delta.x || movement.delta.z != delta.z;
         for i in 0..3 {
-            if movement.delta[i] != self.velocity[i] {
+            if movement.delta[i] != delta[i] {
                 self.velocity[i] = 0.;
             }
         }
-        if (input.jump || horiz_collided) && physics::is_on_ladder(w, self.position) {
+        if can_climb && (input.jump || horiz_collided) && physics::is_on_ladder(w, self.position) {
             self.velocity.y = 0.25;
         }
-        if wet {
-            self.velocity *= if matches!(
-                fluid,
-                crate::ids::FLUID_LAVA_STILL | crate::ids::FLUID_LAVA_FLOWING
-            ) {
-                0.5
-            } else {
-                0.8
-            };
-            self.velocity.y -= 0.02;
-            // Java `Mob.moveEntityWithHeading`: pop out of water/lava onto a 1-block shore.
-            if horiz_collided
-                && physics::is_free(
-                    w,
-                    self.bounds().offset(
-                        self.velocity.x,
-                        self.velocity.y + 0.6 - self.position.y + old_y,
-                        self.velocity.z,
-                    ),
-                )
-            {
-                self.velocity.y = 0.3;
-            }
+        if let Some(liquid) = medium {
+            self.finish_liquid_move(w, liquid, old_y, horiz_collided);
+        } else if self.skating {
+            self.finish_skate(strafe, sin, cos);
         } else {
             self.velocity.x *= f64::from(friction);
             self.velocity.z *= f64::from(friction);
             self.velocity.y = (self.velocity.y - 0.08) * 0.98;
+        }
+    }
+
+    fn accelerate(&mut self, strafe: f32, forward: f32, speed: f32, sin: f32, cos: f32) {
+        let len = (strafe * strafe + forward * forward).sqrt();
+        if len >= 0.01 {
+            let factor = speed / len.max(1.);
+            let (s, f) = (strafe * factor, forward * factor);
+            self.velocity.x += f64::from(s * cos - f * sin);
+            self.velocity.z += f64::from(f * cos + s * sin);
+        }
+    }
+
+    fn finish_liquid_move(&mut self, w: &World, medium: Liquid, old_y: f64, hit_wall: bool) {
+        self.velocity *= if medium == Liquid::Water { 0.8 } else { 0.5 };
+        self.velocity.y -= if medium == Liquid::Acid { 0.01 } else { 0.02 };
+        if !hit_wall {
+            return;
+        }
+        let p = BlockPos::from_coords(self.position.to_array());
+        let block = w.block(p);
+        let lift = if medium == Liquid::Lava {
+            0.6
+        } else {
+            let top = Liquid::of(block).map_or_else(
+                || physics::bounds_at(w, p, block, w.meta(p)).max_y - f64::from(p.y),
+                |liquid| liquid.surface(w, p),
+            );
+            f64::from(1. - top as f32) + 0.2
+        };
+        let next = self.bounds().offset(
+            self.velocity.x,
+            self.velocity.y + lift - self.position.y + old_y,
+            self.velocity.z,
+        );
+        if physics::is_free(w, liquid::inset(next, 0.01)) {
+            self.velocity.y = if medium == Liquid::Acid { 0.2 } else { 0.3 };
+        }
+    }
+
+    fn finish_skate(&mut self, strafe: f32, sin: f32, cos: f32) {
+        self.velocity *= DVec3::new(0.99, 1., 0.99);
+        self.velocity.y = (self.velocity.y - 0.08) * 0.98;
+        for axis in [0, 2] {
+            if self.velocity[axis].abs() < 0.001 {
+                self.velocity[axis] = 0.;
+            }
+            if self.crouched {
+                self.velocity[axis] *= 0.8;
+            }
+        }
+        if self.last_skate_strafe * strafe < 0. {
+            self.accelerate(strafe * 0.1, 0., 0.125, sin, cos);
+            let boost = DVec3::new(-f64::from(0.025 * sin), 0., f64::from(0.025 * cos));
+            let velocity = self.velocity + boost;
+            if velocity.x * velocity.x + velocity.z * velocity.z < 0.25 {
+                self.velocity = velocity;
+            }
+        }
+        if strafe != 0. {
+            self.last_skate_strafe = strafe;
+        }
+    }
+}
+
+#[cfg(test)]
+mod death_tests {
+    use super::*;
+    use crate::{Sim, SimEvent, WorldType, ids::*};
+
+    fn fixture() -> Sim {
+        let mut sim = Sim::new(World::new(887, WorldType::Empty)).unwrap();
+        sim.player = Player::new(DVec3::new(8.5, 10., 8.5));
+        sim.player.health = 1;
+        sim.world.set_block(BlockPos { x: 8, y: 9, z: 8 }, STONE, 0);
+        sim
+    }
+
+    #[test]
+    fn environment_deaths_emit_the_pinned_message_key_once() {
+        for cause in [
+            "lava", "acid", "spikes", "fall", "drowned", "fire", "generic",
+        ] {
+            let mut sim = fixture();
+            let feet = BlockPos { x: 8, y: 10, z: 8 };
+            match cause {
+                "lava" => {
+                    sim.world.set_block(feet, FLUID_LAVA_STILL, 0);
+                }
+                "acid" => {
+                    sim.world.set_block(feet, FLUID_ACID_STILL, 0);
+                    sim.player.age = 19;
+                }
+                "spikes" => {
+                    sim.world.set_block(feet, SPIKES, 0);
+                    sim.player.age = 9;
+                }
+                "fall" => {
+                    sim.player.position.y += 0.05;
+                    sim.player.velocity.y = -0.2;
+                    sim.player.fall_distance = 8.;
+                }
+                "drowned" => {
+                    sim.world.set_block(feet, FLUID_WATER_STILL, 0);
+                    sim.world
+                        .set_block(feet.offset(crate::Direction::Up), FLUID_WATER_STILL, 0);
+                    sim.player.air_supply = -19;
+                }
+                "fire" => sim.player.fire_ticks = 20,
+                _ => sim.player.position.y = -65.,
+            }
+            let events = sim.step(InputFrame::default()).unwrap();
+            let keys: Vec<_> = events
+                .iter()
+                .filter_map(|event| match event {
+                    SimEvent::PlayerDeath { key } => Some(*key),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(keys, [format!("messages.death.player.{cause}")]);
+            assert!(
+                !sim.step(InputFrame::default())
+                    .unwrap()
+                    .iter()
+                    .any(|event| matches!(event, SimEvent::PlayerDeath { .. }))
+            );
+        }
+    }
+
+    #[test]
+    fn environmental_death_precedence_matches_java() {
+        for mask in 0..64 {
+            let mut sim = fixture();
+            let feet = BlockPos { x: 8, y: 10, z: 8 };
+            if mask & 1 != 0 {
+                sim.world.set_block(feet, SPIKES, 0);
+            }
+            if mask & 2 != 0 {
+                sim.world
+                    .set_block(feet.offset(crate::Direction::Up), FLUID_ACID_STILL, 0);
+            }
+            if mask & 4 != 0 {
+                sim.world.set_block(feet, FLUID_LAVA_STILL, 0);
+            }
+            if mask & 8 != 0 {
+                sim.player.fall_distance = 8.;
+            }
+            if mask & 16 != 0 {
+                sim.player.air_supply = 0;
+            }
+            if mask & 32 != 0 {
+                sim.player.fire_ticks = 20;
+            }
+            sim.player.hurt_in_environment(&sim.world, 100, None);
+            let key = sim.player.death_message.unwrap();
+            let cause = [
+                (4, "lava"),
+                (2, "acid"),
+                (1, "spikes"),
+                (8, "fall"),
+                (16, "drowned"),
+                (32, "fire"),
+            ]
+            .into_iter()
+            .find_map(|(bit, name)| (mask & bit != 0).then_some(name))
+            .unwrap_or("generic");
+            assert_eq!(key, format!("messages.death.player.{cause}"));
+            println!("death-case {mask} {key}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod weather_contact_tests {
+    use super::*;
+    use crate::{Sim, Weather, WorldType, ids::*};
+    use bta_core::chunk::{ChunkData, ChunkSection};
+
+    #[test]
+    fn exposed_precipitation_extinguishes_a_burning_player() {
+        for weather in [
+            Weather::Clear,
+            Weather::Rain,
+            Weather::Snow,
+            Weather::Storm,
+            Weather::Fog,
+            Weather::WinterSnow,
+            Weather::BloodRain,
+        ] {
+            for cover in [AIR, STONE, GLASS] {
+                for (label, biome) in [
+                    ("plains", "plains"),
+                    ("desert", "desert"),
+                    ("grasslands", "grasslands"),
+                    ("legacy_desert", "legacy.desert"),
+                ] {
+                    for fire in [false, true] {
+                        let mut world = World::new(887, WorldType::Empty);
+                        let mut chunk = ChunkData::default();
+                        let mut section = Box::new(ChunkSection::new(0));
+                        section.set_biome(8, 10, 8, 1);
+                        chunk.sections[0] = Some(section);
+                        chunk
+                            .biome_registry
+                            .insert(format!("minecraft:overworld.{biome}"), 1);
+                        world.insert_chunk(chunk, false);
+                        let mut sim = Sim::new(world).unwrap();
+                        sim.player = Player::new(DVec3::new(8.5, 10., 8.5));
+                        sim.player.fire_ticks = 40;
+                        sim.world.set_block(BlockPos { x: 8, y: 9, z: 8 }, STONE, 0);
+                        sim.world
+                            .set_block(BlockPos { x: 8, y: 13, z: 8 }, cover, 0);
+                        let feet = BlockPos { x: 8, y: 10, z: 8 };
+                        if fire {
+                            sim.world.set_block(feet, FIRE, 0);
+                        }
+                        sim.player
+                            .tick_in_weather(&sim.world, &InputFrame::default(), weather);
+                        let exposed = weather.precipitation_at(&sim.world, feet).is_some();
+                        let burning = sim.player.fire_ticks > 0;
+                        println!(
+                            "rain-case {} {cover} {label} {} {exposed} {burning}",
+                            weather as u8,
+                            u8::from(fire)
+                        );
+                        let expected = cover != STONE
+                            && match weather {
+                                Weather::Rain | Weather::Storm => {
+                                    matches!(biome, "plains" | "grasslands")
+                                }
+                                Weather::Snow => biome == "plains",
+                                Weather::WinterSnow | Weather::BloodRain => true,
+                                _ => false,
+                            };
+                        assert_eq!(exposed, expected);
+                        assert_ne!(burning, expected);
+                        if expected {
+                            assert_eq!(sim.player.fire_contact_delay, 20);
+                        }
+                    }
+                }
+            }
         }
     }
 }

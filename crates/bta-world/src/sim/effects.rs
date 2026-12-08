@@ -7,6 +7,8 @@ pub enum ParticleKind {
     BlockBreak { block: u16, meta: u8 },
     Flame,
     Smoke,
+    LargeSmoke,
+    AshMote,
     Explosion,
     DeathPuff { velocity: DVec3 },
     Splash,
@@ -98,16 +100,14 @@ impl Sim {
         ));
     }
     pub(super) fn ignite_tnt(&mut self, p: BlockPos, chain: bool) {
-        if self.world.block(p) != 580 {
-            return;
-        }
         self.world.set_block(p, AIR, 0);
         let fuse = if chain {
             10 + self.drop_rng.next_int_bounded(20) as i8
         } else {
             80
         };
-        self.entities.spawn_tnt(center(p), fuse, &mut self.drop_rng);
+        self.entities
+            .spawn_tnt(center(p), fuse, &mut self.tnt_launch_rng);
         if !chain {
             self.sounds.push((p, "tile.tnt.fuse"));
         }
@@ -131,8 +131,13 @@ impl Sim {
             self.player.blast_damage(damage, push);
         }
         self.particle(ParticleKind::Explosion, pos);
-        self.sounds
-            .push((BlockPos::from_coords(pos.to_array()), "random.explode"));
+        let pitch = (1.0 + (self.sound_rng.next_float() - self.sound_rng.next_float()) * 0.2) * 0.7;
+        self.pending_world_sounds.push(SimEvent::WorldSound {
+            key: "random.explode",
+            at: pos,
+            volume: 4.0,
+            pitch,
+        });
         if !terrain {
             return;
         }
@@ -202,3 +207,65 @@ impl Sim {
     }
 }
 pub(super) type ParticleQueue = VecDeque<ParticleEvent>;
+
+#[cfg(test)]
+mod impact_audio_tests {
+    use super::*;
+
+    #[test]
+    fn impact_audio_uses_the_original_explosion_origin() {
+        for (index, position) in [
+            DVec3::new(12.375, 17.625, 11.125),
+            DVec3::new(-2.25, 23.875, 6.375),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for terrain in [false, true] {
+                let mut sim = Sim::new(World::new(887, WorldType::Empty)).unwrap();
+                sim.explode_with_terrain(position, 4.0, terrain);
+                let events = sim.step(InputFrame::default()).unwrap();
+                let cues: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| {
+                        if let SimEvent::WorldSound {
+                            key: "random.explode",
+                            at,
+                            volume,
+                            pitch,
+                        } = *event
+                        {
+                            Some((at, volume, pitch))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                assert_eq!(cues.len(), 1);
+                let (at, volume, pitch) = cues[0];
+                assert_eq!(at, position);
+                assert_eq!(volume, 4.0);
+                println!(
+                    "explosion {index}.{terrain} random.explode {} {} {:.9} {:.9} {:.9}",
+                    volume.to_bits(),
+                    pitch.to_bits(),
+                    at.x,
+                    at.y,
+                    at.z
+                );
+                assert!(
+                    !sim.step(InputFrame::default())
+                        .unwrap()
+                        .iter()
+                        .any(|event| matches!(
+                            event,
+                            SimEvent::WorldSound {
+                                key: "random.explode",
+                                ..
+                            }
+                        ))
+                );
+            }
+        }
+    }
+}

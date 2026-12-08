@@ -23,7 +23,7 @@ pub(crate) use input::hotbar_digit;
 use crate::{
     app::{self, FrameWindow, OpenedWorld, PlayOptions},
     gui::{
-        GuiState, Screen, SystemInfo, UiInput,
+        ChatEdit, GuiState, Screen, SystemInfo, UiInput,
         achievements::{self, Achievements},
     },
     launcher::Launcher,
@@ -42,7 +42,7 @@ use std::{
 };
 use winit::{
     application::ApplicationHandler,
-    dpi::PhysicalSize,
+    dpi::{LogicalSize, PhysicalSize},
     event::{DeviceEvent, DeviceId, ElementState, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{KeyCode, PhysicalKey},
@@ -51,10 +51,11 @@ use winit::{
 
 /// Seconds per simulation tick (20 Hz).
 const TICK: f64 = 0.05;
+const FOCUS_PAUSE_DELAY: Duration = Duration::from_millis(250);
 
 /// What the window shows first.
 pub(crate) enum StartMode {
-    Title,
+    Title(Option<app::Resolution>),
     World(Box<PlayOptions>, Box<OpenedWorld>),
 }
 
@@ -110,10 +111,13 @@ struct LiveApp {
     keys: HashSet<KeyCode>,
     mouse_keys: [bool; 5],
     debug_pressed: bool,
+    fullbright: bool,
     grabbed: bool,
+    cursor_released: bool,
     /// `KEY_ZOOM` state (hold C).
     zoom: Zoom,
     focused: bool,
+    last_focused_frame: Instant,
     screenshot: bool,
     frames: FrameWindow,
     frame_times: crate::present::debug::FrameTimes,
@@ -133,7 +137,7 @@ impl LiveApp {
         }
         let cli = match &start {
             StartMode::World(o, _) => Some((**o).clone()),
-            StartMode::Title => None,
+            StartMode::Title(_) => None,
         };
         let render_distance = cli
             .as_ref()
@@ -161,14 +165,15 @@ impl LiveApp {
         let seed = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos() as i64);
-        if matches!(start, StartMode::Title) {
+        if matches!(start, StartMode::Title(_)) {
             gui.push(Screen::Title);
         }
         let mut music = MusicDirector::new(seed);
         music.sync_sounds(&assets.sounds);
+        let active_asset_packs = crate::packs::applied_names(&assets.cache_dir);
         Ok(Self {
             assets,
-            active_asset_packs: launcher.config.asset_packs.clone(),
+            active_asset_packs,
             presence: Default::default(),
             launcher,
             cli,
@@ -194,9 +199,12 @@ impl LiveApp {
             keys: HashSet::new(),
             mouse_keys: [false; 5],
             debug_pressed: false,
+            fullbright: false,
             grabbed: false,
+            cursor_released: false,
             zoom: Default::default(),
             focused: true,
+            last_focused_frame: Instant::now(),
             screenshot: false,
             frames: FrameWindow::new(240),
             frame_times: Default::default(),
@@ -326,13 +334,16 @@ impl ApplicationHandler for LiveApp {
         if self.window.is_some() {
             return;
         }
-        let res = self
-            .cli
-            .as_ref()
-            .map_or(app::Resolution::default(), |o| o.resolution);
+        let explicit_title_size = match self.start.as_ref() {
+            Some(StartMode::Title(size)) => *size,
+            _ => None,
+        };
+        let res = explicit_title_size
+            .or_else(|| self.cli.as_ref().map(|options| options.resolution))
+            .unwrap_or_else(|| self.launcher.config.window_resolution());
         let attrs = Window::default_attributes()
             .with_title("BTA-Rust - Better than Adventure! 8.0.1")
-            .with_inner_size(PhysicalSize::new(res.width, res.height));
+            .with_inner_size(LogicalSize::new(res.width, res.height));
         let window = match el.create_window(attrs) {
             Ok(w) => Arc::new(w),
             Err(e) => {
@@ -371,22 +382,51 @@ impl ApplicationHandler for LiveApp {
                     self.gui.slots.cancel_drag();
                     self.input.shift_drag_start = None;
                     self.input.shift_drag_path.clear();
+                    self.input.right_drag_start = None;
+                    self.input.right_drag_path.clear();
                     self.debug_pressed = false;
-                    if self.gui.in_game()
-                        && self.session.is_some()
-                        && self
-                            .launcher
-                            .config
-                            .option_switch("pause_on_lost_focus", true)
-                    {
-                        self.gui.push(Screen::Pause);
-                    }
                 }
             }
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
-                if pressed && let Some(t) = &event.text {
-                    self.input.text.push_str(t);
+                if pressed {
+                    if self.gui.top() == Some(&Screen::Chat) {
+                        let word = self.keys.contains(&KeyCode::ControlLeft)
+                            || self.keys.contains(&KeyCode::ControlRight);
+                        let reverse = self.keys.contains(&KeyCode::ShiftLeft)
+                            || self.keys.contains(&KeyCode::ShiftRight);
+                        let edit = match event.physical_key {
+                            PhysicalKey::Code(KeyCode::Backspace) => {
+                                Some(ChatEdit::Backspace { word })
+                            }
+                            PhysicalKey::Code(KeyCode::Delete) => Some(ChatEdit::Delete { word }),
+                            PhysicalKey::Code(KeyCode::ArrowLeft) => Some(ChatEdit::Move {
+                                forward: false,
+                                word,
+                            }),
+                            PhysicalKey::Code(KeyCode::ArrowRight) => Some(ChatEdit::Move {
+                                forward: true,
+                                word,
+                            }),
+                            PhysicalKey::Code(KeyCode::Home) => Some(ChatEdit::Home),
+                            PhysicalKey::Code(KeyCode::End) => Some(ChatEdit::End),
+                            PhysicalKey::Code(KeyCode::KeyC) if word => Some(ChatEdit::Copy),
+                            PhysicalKey::Code(KeyCode::KeyV) if word => Some(ChatEdit::Paste),
+                            PhysicalKey::Code(KeyCode::ArrowUp) => Some(ChatEdit::Older),
+                            PhysicalKey::Code(KeyCode::ArrowDown) => Some(ChatEdit::Newer),
+                            PhysicalKey::Code(KeyCode::Tab) => Some(ChatEdit::Complete { reverse }),
+                            PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => {
+                                Some(ChatEdit::Submit)
+                            }
+                            _ => event
+                                .text
+                                .as_ref()
+                                .map(|text| ChatEdit::Text(text.to_string())),
+                        };
+                        self.input.chat_edits.extend(edit);
+                    } else if let Some(t) = &event.text {
+                        self.input.text.push_str(t);
+                    }
                 }
                 if let PhysicalKey::Code(code) = event.physical_key {
                     self.key(code, pressed, event.repeat);
@@ -396,6 +436,9 @@ impl ApplicationHandler for LiveApp {
                 self.input.mouse = [position.x as f32, position.y as f32];
                 if (self.input.down || self.input.right_down) && self.inventory_shift_held() {
                     self.input.shift_drag_path.push(self.input.mouse);
+                }
+                if self.input.right_down && self.activator_menu_open() {
+                    self.input.right_drag_path.push(self.input.mouse);
                 }
             }
             WindowEvent::MouseInput { state, button, .. } => {

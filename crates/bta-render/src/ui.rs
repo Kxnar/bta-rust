@@ -33,6 +33,8 @@ pub(crate) struct Sprite {
     kind: u32,
     pub(crate) layer: u32,
     repeat: [f32; 2],
+    /// Projected block faces use a light multiplier and three affine depth terms.
+    model: [f32; 4],
 }
 impl Sprite {
     pub(crate) fn new(rect: [f32; 4], uv: [f32; 4], color: [u8; 4], kind: u32, layer: u32) -> Self {
@@ -43,6 +45,7 @@ impl Sprite {
             kind,
             layer,
             repeat: [1.; 2],
+            model: [1., 0., 0., 0.],
         }
     }
     pub(crate) fn fit_texture(&mut self, sizes: &[[f32; 2]]) {
@@ -57,11 +60,15 @@ impl Sprite {
     pub(crate) fn inverted(&self) -> bool {
         self.kind == 6
     }
+    pub(crate) fn posed_block(&self) -> bool {
+        matches!(self.kind, 17 | 18)
+    }
 }
 const FULL: [f32; 4] = [0., 0., 1., 1.];
 #[derive(Debug, Clone)]
 enum Draw {
     Quad(Sprite),
+    PosedBlock(Vec<Sprite>),
     Text {
         pos: [f32; 2],
         value: String,
@@ -94,6 +101,129 @@ pub struct SlotRect {
 struct IsoBounds {
     from: [f32; 3],
     to: [f32; 3],
+}
+
+fn block_gui_matrix(slot: SlotRect, pose: bta_assets::models::ModelDisplayPos) -> glam::Mat4 {
+    use glam::{Mat4, Vec3};
+    let half = slot.size * 0.5;
+    Mat4::from_translation(Vec3::new(slot.x + half, slot.y + half, half))
+        * Mat4::from_scale(Vec3::new(slot.size, -slot.size, slot.size))
+        * crate::overlay::block_display_matrix(pose, false)
+}
+
+fn project_block_model(
+    model: &bta_assets::models::BakedModel,
+    pose: bta_assets::models::ModelDisplayPos,
+    top_tint: [u8; 4],
+    side_tint: [u8; 4],
+    slot: SlotRect,
+) -> Vec<Sprite> {
+    use crate::mesh::AXES;
+    use glam::{Mat4, Quat, Vec3};
+
+    let model_matrix = block_gui_matrix(slot, pose);
+    let inventory_lights = [
+        Vec3::new(0.2, 1., -0.7).normalize(),
+        Vec3::new(-0.2, 1., 0.7).normalize(),
+    ];
+    let normal_matrix = (Mat4::from_rotation_y(-30_f32.to_radians())
+        * Mat4::from_rotation_x(155_f32.to_radians()))
+    .inverse()
+        * model_matrix;
+    let mut sprites = Vec::new();
+    let mut min_depth = f32::INFINITY;
+    let mut max_depth = f32::NEG_INFINITY;
+    for element in &model.elements {
+        let from = Vec3::from(element.from);
+        let delta = Vec3::from(element.to) - from;
+        let transform_element = |point: Vec3| {
+            let Some(rotation) = &element.rotation else {
+                return point;
+            };
+            let axis = [Vec3::X, Vec3::Y, Vec3::Z][usize::from(rotation.axis)];
+            let pivot = Vec3::from(rotation.origin);
+            let scale = if rotation.rescale {
+                let fraction = (45. - ((rotation.angle + 90.) % 90. - 45.).abs()) / 45.;
+                axis + (Vec3::ONE - axis) * (1. + fraction * fraction).sqrt()
+            } else {
+                Vec3::ONE
+            };
+            pivot
+                + Quat::from_axis_angle(axis, rotation.angle.to_radians())
+                    * ((point - pivot) * scale)
+        };
+        for (direction, face) in element.faces.iter().enumerate() {
+            let Some(face) = face else { continue };
+            let [axis, u, v] = AXES[direction];
+            let [p, pu, pv] = [[0., 0.], [1., 0.], [0., 1.]].map(|[x, y]| {
+                let mut point = from;
+                point[axis] += (direction % 2) as f32 * delta[axis];
+                point[u] += x * delta[u];
+                point[v] += y * delta[v];
+                transform_element(point) / 16. - 0.5
+            });
+            let winding = if matches!(direction, 1 | 2 | 5) {
+                -1.
+            } else {
+                1.
+            };
+            let normal = if element.shade {
+                (pu - p).cross(pv - p) * winding
+            } else {
+                Vec3::Y
+            };
+            let [p, pu, pv] = [p, pu, pv].map(|point| model_matrix.transform_point3(point));
+            let u_axis = pu - p;
+            let v_axis = pv - p;
+            if u_axis.cross(v_axis).z * winding >= 0. {
+                continue;
+            }
+            let light_normal = normal_matrix.transform_vector3(normal).normalize_or_zero();
+            let shade = (0.4
+                + inventory_lights
+                    .iter()
+                    .map(|&light| 0.5 * light.dot(light_normal).max(0.))
+                    .sum::<f32>())
+            .min(1.);
+            let [uv0, _, uv2, _] = crate::mesher::face_uvs(*face, direction);
+            let tint = if face.tint_index < 0 {
+                [255; 4]
+            } else if direction == 1 {
+                top_tint
+            } else {
+                side_tint
+            };
+            let mut sprite = Sprite::new(
+                [p.x, p.y, u_axis.x, u_axis.y],
+                [uv0[0], uv0[1], uv2[0], uv2[1]],
+                tint,
+                if (face.rotation / 90).is_multiple_of(2) {
+                    17
+                } else {
+                    18
+                },
+                u32::from(face.layer),
+            );
+            sprite.repeat = [v_axis.x, v_axis.y];
+            sprite.model = [shade, p.z, u_axis.z, v_axis.z];
+            for z in [p.z, pu.z, pv.z, p.z + u_axis.z + v_axis.z] {
+                min_depth = min_depth.min(z);
+                max_depth = max_depth.max(z);
+            }
+            sprites.push(sprite);
+        }
+    }
+    let depth_range = max_depth - min_depth;
+    for sprite in &mut sprites {
+        if depth_range > 0. {
+            sprite.model[1] = (sprite.model[1] - min_depth) / depth_range;
+            sprite.model[2] /= depth_range;
+            sprite.model[3] /= depth_range;
+        } else {
+            sprite.model[1..].fill(0.);
+        }
+    }
+    sprites
 }
 
 impl UiDrawList {
@@ -367,6 +497,14 @@ impl UiDrawList {
         slot: SlotRect,
     ) -> bool {
         use bta_assets::models::{Archetype, NO_MODEL};
+        if let Some(pose) = assets.pack_block_display(vis, "gui")
+            && let Some(model) = assets.visuals.model(vis)
+        {
+            self.draws.push(Draw::PosedBlock(project_block_model(
+                model, pose, top_tint, side_tint, slot,
+            )));
+            return true;
+        }
         match vis.archetype {
             Archetype::Empty
             | Archetype::Cross
@@ -379,13 +517,24 @@ impl UiDrawList {
         }
         // Extra Y quarter-turns relative to DEFAULT_BLOCK_GUI (Ry=225°).
         // E.g. stairs.json uses Ry=135° -> -90° -> 3 clockwise steps around +Y: (x,z) -> (1-z,x).
-        let gui_ry = assets
+        let gui_transform = assets
             .registry
             .item_models
             .iter()
             .find(|m| m.item_id == block_id)
-            .and_then(|m| m.gui_transform.as_ref())
-            .map_or(225.0, |g| g.rotation[1]);
+            .and_then(|m| m.gui_transform.as_ref());
+        let gui_ry = gui_transform.map_or(225.0, |g| g.rotation[1]);
+        let slot = if let Some(transform) = gui_transform {
+            // The GUI matrix scales X by the slot size and Y by its negative
+            // before applying the model's translation.
+            SlotRect {
+                x: slot.x + transform.translation[0] * slot.size,
+                y: slot.y - transform.translation[1] * slot.size,
+                ..slot
+            }
+        } else {
+            slot
+        };
         let turns = (((gui_ry - 225.0) / 90.0).round() as i32).rem_euclid(4);
         let rot_box = |from: [f32; 3], to: [f32; 3]| -> ([f32; 3], [f32; 3]) {
             let [x0, y0, z0] = from;
@@ -584,9 +733,20 @@ impl UiDrawList {
         out: &mut Vec<Sprite>,
     ) {
         let gui = &assets.gui_sprites;
-        for draw in &self.draws {
+        let depth_step = 1. / self.draws.len().max(1) as f32;
+        for (index, draw) in self.draws.iter().enumerate() {
             match draw {
                 Draw::Quad(s) => out.push(*s),
+                Draw::PosedBlock(faces) => {
+                    for &face in faces {
+                        let mut face = face;
+                        for depth in &mut face.model[1..] {
+                            *depth *= depth_step * 0.8;
+                        }
+                        face.model[1] += depth_step * (index as f32 + 0.1);
+                        out.push(face);
+                    }
+                }
                 Draw::Preview(_) => {}
                 Draw::Text {
                     pos,
@@ -603,18 +763,7 @@ impl UiDrawList {
                             pos[0]
                         };
                         let y = pos[1] + row as f32 * 8. * scale;
-                        if *shadow {
-                            text_run(
-                                out,
-                                (assets, font),
-                                line,
-                                [x + scale, y + scale],
-                                *scale,
-                                *color,
-                                true,
-                            );
-                        }
-                        text_run(out, (assets, font), line, [x, y], *scale, *color, false);
+                        ui_text_run(out, (assets, font), line, [x, y], *scale, *color, *shadow);
                     }
                 }
                 Draw::Nine {
@@ -674,6 +823,96 @@ impl UiDrawList {
         }
     }
 }
+const ITALIC: u8 = 1;
+const UNDERLINE: u8 = 2;
+const STRIKE: u8 = 4;
+const BOLD: u8 = 8;
+const OBFUSCATED: u8 = 16;
+const OUTLINE: u8 = 32;
+const SHADOW: u8 = 128;
+
+#[derive(Clone, Copy)]
+struct TextStyle {
+    tint: [u8; 4],
+    flags: u8,
+}
+
+fn styled_chars<'a>(
+    text: &'a str,
+    palette: &'a [[u8; 4]; 16],
+    base: [u8; 4],
+) -> impl Iterator<Item = (char, TextStyle)> + 'a {
+    let default = TextStyle {
+        tint: base,
+        flags: 0,
+    };
+    let mut style = default;
+    let mut stack = Vec::new();
+    let mut chars = text.chars().peekable();
+    std::iter::from_fn(move || {
+        while let Some(ch) = chars.next() {
+            if ch != '§' {
+                return Some((ch, style));
+            }
+            match chars.peek().copied() {
+                Some(code @ ('0'..='9' | 'a'..='f')) => {
+                    let color = palette[code.to_digit(16).unwrap() as usize];
+                    style.tint = [
+                        color[0],
+                        color[1],
+                        color[2],
+                        if base[3] == 0 { 255 } else { base[3] },
+                    ];
+                }
+                Some('<') => {
+                    let mut tail = chars.clone().skip(1);
+                    let mut hex = String::new();
+                    let mut closed = false;
+                    for c in tail.by_ref().take(8) {
+                        if c == '>' {
+                            closed = true;
+                            break;
+                        }
+                        hex.push(c);
+                    }
+                    if !closed {
+                        return Some((ch, style));
+                    }
+                    let packed = if hex.bytes().all(|c| c.is_ascii_hexdigit()) {
+                        u32::from_str_radix(&hex, 16).unwrap_or(0)
+                    } else {
+                        0xffffff
+                    };
+                    let [a, r, g, b] = packed.to_be_bytes();
+                    style.tint = [r, g, b, if a == 0 { base[3] } else { a }];
+                    chars.by_ref().find(|&c| c == '>');
+                    continue;
+                }
+                Some('k') => style.flags |= OBFUSCATED,
+                Some('l') => style.flags |= BOLD,
+                Some('m') => style.flags |= STRIKE,
+                Some('n') => style.flags |= UNDERLINE,
+                Some('o') => style.flags |= ITALIC,
+                Some('p') => style.flags |= OUTLINE,
+                Some('r') => style = default,
+                Some('+') => {
+                    if stack.len() < 31 {
+                        stack.push(style);
+                    }
+                }
+                Some('-') => {
+                    if let Some(previous) = stack.pop() {
+                        style = previous;
+                    }
+                }
+                _ => return Some((ch, style)),
+            }
+            chars.next();
+        }
+        None
+    })
+}
+
 pub(crate) fn text_run(
     out: &mut Vec<Sprite>,
     (assets, font): (&bta_assets::PreparedAssets, bta_assets::FontChoice),
@@ -683,31 +922,9 @@ pub(crate) fn text_run(
     base: [u8; 4],
     shadow: bool,
 ) {
-    let mut chars = text.chars().peekable();
-    let mut color = base;
-    while let Some(ch) = chars.next() {
-        if ch == '§'
-            && let Some(&code) = chars.peek()
-        {
-            if let Some(n) = code.to_digit(16) {
-                color[..3].copy_from_slice(&assets.chat_colors[n as usize][..3]);
-                chars.next();
-                continue;
-            }
-            if "klmnopr+-".contains(code) {
-                if code == 'r' {
-                    color = base;
-                }
-                chars.next();
-                continue;
-            }
-            if code == '<' && chars.clone().any(|c| c == '>') {
-                chars.by_ref().find(|&c| c == '>');
-                continue;
-            }
-        }
+    for (ch, style) in styled_chars(text, &assets.chat_colors, base) {
         if let Some(g) = glyph(assets, font, ch) {
-            let mut tint = color;
+            let mut tint = style.tint;
             if shadow {
                 for c in &mut tint[..3] {
                     *c /= 4;
@@ -722,8 +939,37 @@ pub(crate) fn text_run(
                     u32::from(g.page),
                 ));
             }
-            x += g.advance_px * scale;
+            x += (g.advance_px + f32::from(style.flags & BOLD != 0)) * scale;
         }
+    }
+}
+
+fn ui_text_run(
+    out: &mut Vec<Sprite>,
+    (assets, font): (&bta_assets::PreparedAssets, bta_assets::FontChoice),
+    text: &str,
+    [mut x, y]: [f32; 2],
+    scale: f32,
+    base: [u8; 4],
+    shadow: bool,
+) {
+    for (ch, style) in styled_chars(text, &assets.chat_colors, base) {
+        let Some(glyph) = glyph(assets, font, ch) else {
+            continue;
+        };
+        if glyph.width_px > 0.0 {
+            let mut sprite = Sprite::new(
+                [x, y, glyph.width_px * scale, glyph.height_px * scale],
+                [glyph.u0, glyph.v0, glyph.u1, glyph.v1],
+                style.tint,
+                19,
+                u32::from(glyph.page),
+            );
+            sprite.repeat[0] = scale;
+            sprite.model[0] = f32::from(style.flags | if shadow { SHADOW } else { 0 });
+            out.push(sprite);
+        }
+        x += (glyph.advance_px + f32::from(style.flags & BOLD != 0)) * scale;
     }
 }
 
@@ -773,4 +1019,107 @@ pub(crate) fn measure_text(
         width += glyph(assets, font, ch).map_or(0.0, |g| g.advance_px);
     }
     width * scale
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn formatting_preserves_style_on_color_change_and_restores_the_saved_scope() {
+        let mut palette = [[0; 4]; 16];
+        palette[5] = [70, 80, 90, 255];
+        let base = [8, 9, 10, 212];
+        let text = "§lA§+§<DC3407>§oB§-C§5D§rE§<a112233>F§<bad-token>G";
+        let read = styled_chars(text, &palette, base)
+            .map(|(ch, style)| (ch, style.tint, style.flags))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            &read[..6],
+            &[
+                ('A', base, BOLD),
+                ('B', [220, 52, 7, 212], BOLD | ITALIC),
+                ('C', base, BOLD),
+                ('D', [70, 80, 90, 212], BOLD),
+                ('E', base, 0),
+                ('F', [17, 34, 51, 10], 0),
+            ],
+        );
+        assert_eq!(read[6].0, '§');
+        let invalid = styled_chars("§<z>Z", &palette, base).next().unwrap();
+        assert_eq!(invalid.1.tint, [255, 255, 255, 212]);
+    }
+
+    #[test]
+    fn pack_gui_matrix_matches_pinned_item_display() {
+        let matrix = block_gui_matrix(
+            SlotRect {
+                x: 20.,
+                y: 40.,
+                size: 16.,
+            },
+            bta_assets::models::ModelDisplayPos {
+                translation: [2., -3., 1.],
+                rotation: [21., 144., -18.],
+                scale: [0.8, 1., 0.6],
+            },
+        );
+        let corner = matrix.transform_point3(glam::Vec3::new(0.5, -0.5, 0.5));
+        assert!(
+            corner.abs_diff_eq(glam::Vec3::new(29.897_076, 57.796_41, -0.044_235_71), 1e-5),
+            "{corner:?}"
+        );
+    }
+
+    #[test]
+    fn native_gui_translation_moves_block_icon_geometry_before_drawing() {
+        let Some(cache) = bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
+        else {
+            return;
+        };
+        let mut assets = bta_assets::PreparedAssets::load(&cache).unwrap();
+        let slot = SlotRect {
+            x: 20.,
+            y: 40.,
+            size: 16.,
+        };
+        let draw = |assets: &bta_assets::PreparedAssets, id| {
+            let mut ui = UiDrawList::new();
+            assert!(ui.iso_block_model(assets, id, 0, [255; 4], [255; 4], slot));
+            ui.draws
+                .into_iter()
+                .map(|draw| match draw {
+                    Draw::Quad(sprite) => sprite.rect,
+                    _ => unreachable!(),
+                })
+                .collect::<Vec<_>>()
+        };
+        for (id, dy) in [
+            (280, 0.),
+            (490, -2.),
+            (493, -2.),
+            (570, -2.),
+            (574, -2.),
+            (1104, -2.),
+        ] {
+            let translated = draw(&assets, id);
+            assets
+                .registry
+                .item_models
+                .iter_mut()
+                .find(|m| m.item_id == id)
+                .unwrap()
+                .gui_transform
+                .as_mut()
+                .unwrap()
+                .translation = [0.; 3];
+            let untranslated = draw(&assets, id);
+            assert!(!translated.is_empty());
+            assert_eq!(translated.len(), untranslated.len());
+            for ([x, y, w, h], [ox, oy, ow, oh]) in translated.into_iter().zip(untranslated) {
+                assert_eq!([x, w, h], [ox, ow, oh]);
+                assert!((y - oy - dy).abs() < 1e-5, "GUI translation for {id}");
+            }
+        }
+    }
 }

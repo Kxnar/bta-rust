@@ -1,8 +1,9 @@
 use super::*;
 use crate::entities::{MobSpecies, WorldEntityKind, local_owner, owned_wolf, tamed_wolf};
 use bta_core::nbt::NbtTag as Tag;
+
 impl Sim {
-    /// Mob hurt and death sounds made during this simulation tick.
+    /// Positional sounds made by an entity during this simulation tick.
     pub fn entity_sounds(&self) -> &[crate::entities::EntitySound] {
         &self.entities.sounds
     }
@@ -18,31 +19,75 @@ impl Sim {
         }
     }
     pub(super) fn actor_target(&self, hit: Option<RaycastHit>) -> Option<(u64, WorldEntityKind)> {
+        self.hovered_entity(hit, 1.).map(|(id, kind, _)| (id, kind))
+    }
+
+    /// Entity selected by the player and its unexpanded, interpolated bounds.
+    pub fn hovered_entity(
+        &self,
+        hit: Option<RaycastHit>,
+        partial: f32,
+    ) -> Option<(u64, WorldEntityKind, Aabb)> {
+        let reach: f64 = if self.player.creative { 4.5 } else { 3. };
         self.entities.target_entity(
             self.player.eye(),
             self.player.look(),
-            hit.map_or(self.player.reach(), |h| h.distance),
+            hit.map_or(reach, |h| reach.min(h.distance)),
+            self.inventory.held().map(|s| s.id),
+            self.mounted,
+            partial,
         )
     }
     pub(super) fn attack_actor(&mut self, id: u64, k: WorldEntityKind) {
+        let mut damage = self
+            .inventory
+            .held()
+            .and_then(|s| self.registry.item_props(s.id))
+            .map_or(1, |p| p.attack_damage);
+        if damage <= 0 {
+            return;
+        }
+        // A falling attack adds one point after checking the held item's attack damage.
+        if self.player.velocity.y < 0. {
+            damage += 1;
+        }
+        if matches!(k, WorldEntityKind::Boat | WorldEntityKind::Minecart) {
+            let lifetime = self.rule_integer("itemDespawnDelay", 600);
+            if let Some(exit) = self.entities.hurt_vehicle(
+                &self.world,
+                id,
+                damage,
+                self.player.creative,
+                lifetime,
+                &mut self.drop_rng,
+            ) && self.mounted == Some(id)
+            {
+                self.dismount();
+                self.player.position = exit;
+            }
+            return;
+        }
+        if k == WorldEntityKind::Painting {
+            self.entities.break_painting(id, !self.player.creative);
+            return;
+        }
         if k == WorldEntityKind::Fireball {
-            self.entities.deflect(id, self.player.look());
+            if let Some((at, pitches)) = self.entities.deflect(id, self.player.look()) {
+                for (key, pitch) in ["random.drr", "random.bow"].into_iter().zip(pitches) {
+                    self.pending_world_sounds.push(SimEvent::WorldSound {
+                        key,
+                        at,
+                        volume: 1.0,
+                        pitch,
+                    });
+                }
+            }
             self.award("hit_fireball");
             return;
         }
         let WorldEntityKind::Mob(species) = k else {
             return;
         };
-        let mut damage = self
-            .inventory
-            .held()
-            .and_then(|s| self.registry.item_props(s.id))
-            .map_or(1, |p| p.attack_damage.max(1));
-        // `attackTargetEntityWithCurrentItem`: falling adds a point of damage, with
-        // no particles (BTA 8.0.1 has no crit particle).
-        if self.player.velocity.y < 0. {
-            damage += 1;
-        }
         let push = self.player.look() * DVec3::new(0.4, 0., 0.4) + DVec3::Y * 0.4;
         if species == MobSpecies::Wolf {
             self.entities.anger_wolves(id);
@@ -64,28 +109,26 @@ impl Sim {
                 }
             }
         }
-        if self.entities.hurt_actor(id, species, damage, push) {
-            self.player.score = self.player.score.saturating_add(species.kill_score());
-            self.count_stat("minecraft:kills_mob", 1);
-            if matches!(
-                species,
-                MobSpecies::Zombie
-                    | MobSpecies::ArmoredZombie
-                    | MobSpecies::ZombiePigman
-                    | MobSpecies::Creeper
-                    | MobSpecies::Skeleton
-                    | MobSpecies::Spider
-                    | MobSpecies::Giant
-                    | MobSpecies::Scorpion
-            ) {
-                self.award("kill_enemy");
-            }
+        let outcome = self.entities.hurt_actor_result(id, species, damage, push);
+        if outcome.is_some()
+            && let Some((wear, _)) = self
+                .inventory
+                .held()
+                .and_then(|item| inventory::attack_tool_wear(item.id))
+        {
+            self.damage_held(wear);
+        }
+        if outcome == Some(true) {
+            self.record_mob_kill(species);
         } else {
             self.entities
                 .alert_wolves(&self.world, self.player.position, id, species, true);
         }
     }
     pub(super) fn use_actor(&mut self, id: u64, k: WorldEntityKind) -> bool {
+        if k == WorldEntityKind::Painting {
+            return self.use_painting(id);
+        }
         let held = self.inventory.held();
         if k == WorldEntityKind::Minecart && self.player.crouched && self.transfer_cart_chest(id) {
             return true;
@@ -134,6 +177,19 @@ impl Sim {
                     if !self.player.creative {
                         self.inventory.take_one();
                     }
+                } else if let Some(brush) = held
+                    && let Some(color) = brush.brush_color()
+                {
+                    let color = (15 - color) as i8;
+                    let current = match data.get("Color") {
+                        Some(Tag::Byte(value)) => *value & 15,
+                        _ => 0,
+                    };
+                    if current == color {
+                        return false;
+                    }
+                    data.insert("Color".into(), Tag::Byte(color));
+                    self.consume_brush_paint(brush);
                 } else {
                     return false;
                 }
@@ -289,21 +345,20 @@ impl Sim {
                 return true;
             }
             HANDCANNON_LOADED => {
-                let wear = item.meta.saturating_add(i16::from(!self.player.creative));
+                self.damage_held(1);
                 self.inventory.slots[self.inventory.active_slot_index()] =
-                    (wear <= 100).then_some(ItemStack {
+                    self.inventory.held().map(|remaining| ItemStack {
                         id: HANDCANNON_UNLOADED,
-                        meta: wear,
-                        ..item
+                        count: 1,
+                        ..remaining
                     });
                 self.player.velocity -= self.player.look() * 0.25;
                 Cannonball
             }
             16389 => {
                 let quiver = self.player.armor[1]
-                    .iter_mut()
-                    .chain(self.inventory.slots.iter_mut().flatten())
-                    .find(|s| s.id == QUIVER_GOLD || (s.id == QUIVER && s.meta < 192));
+                    .as_mut()
+                    .filter(|s| s.id == QUIVER_GOLD || (s.id == QUIVER && s.meta < 192));
                 if let Some(q) = quiver {
                     let arrow = if q.id == QUIVER_GOLD {
                         PurpleArrow
@@ -337,6 +392,7 @@ impl Sim {
                 }
             }
             16474 => {
+                self.player.swing_arm();
                 if self.entities.reel_bobber(self.player.position) {
                     return true;
                 }
@@ -375,35 +431,385 @@ impl Sim {
         if !self.player.creative && matches!(kind, Snowball | Egg | Pebble) {
             self.inventory.take_one();
         }
-        self.sounds
-            .push((BlockPos::from_coords(from.to_array()), "random.bow"));
+        let rng = &mut self.projectile_sound_rng;
+        let mix = match kind {
+            Snowball | Egg => Some((0.5, 0.4 / (rng.next_float() * 0.4 + 0.8))),
+            Arrow | GoldenArrow | PurpleArrow | FlamingArrow => {
+                Some((0.3, 1.0 / (rng.next_float() * 0.4 + 0.8)))
+            }
+            Cannonball => Some((0.3, 1.0 / (rng.next_float() * -0.2 - 0.4))),
+            _ => None,
+        };
+        if let Some((volume, pitch)) = mix {
+            self.entities.sounds.push(crate::entities::EntitySound {
+                key: "random.bow",
+                position: self.player.position,
+                volume,
+                pitch,
+            });
+        } else {
+            self.sounds
+                .push((BlockPos::from_coords(from.to_array()), "random.bow"));
+        }
         true
     }
-    pub(super) fn damage_held(&mut self, damage: i16) {
-        if self.player.creative {
-            return;
-        }
-        let i = self.inventory.active_slot_index();
-        let Some(Some(s)) = self.inventory.slots.get_mut(i) else {
-            return;
-        };
-        let max = self
-            .registry
-            .item_props(s.id)
+    pub(super) fn item_max_damage(&self, id: u16) -> i32 {
+        self.registry
+            .item_props(id)
             .map(|v| v.max_damage)
             .or_else(|| {
                 self.registry
                     .items
                     .iter()
-                    .find(|i| i.id == s.id)
+                    .find(|i| i.id == id)
                     .map(|i| i32::from(i.max_damage))
             })
-            .unwrap_or(0);
+            .or_else(|| inventory::attack_tool_wear(id).map(|(_, durability)| durability))
+            .unwrap_or(0)
+    }
+
+    pub(super) fn damage_held(&mut self, damage: i16) {
+        if self.player.creative {
+            return;
+        }
+        let Some(held) = self.inventory.held() else {
+            return;
+        };
+        let max = self.item_max_damage(held.id);
         if max > 0 {
+            let i = self.inventory.active_slot_index();
+            let Some(s) = &mut self.inventory.slots[i] else {
+                return;
+            };
             s.meta = s.meta.saturating_add(damage);
             if i32::from(s.meta) > max {
+                s.meta = 0;
                 self.inventory.take_one();
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod targeting_tests {
+    use super::*;
+
+    fn at_eye() -> Sim {
+        let mut world = World::new(12345, crate::WorldType::Empty);
+        world.ensure_chunk(ChunkPos::default()).unwrap();
+        let mut sim = Sim::new(world).unwrap();
+        sim.player.position = DVec3::new(8.5, 10., 8.5);
+        sim
+    }
+
+    #[test]
+    fn projectile_audio_release_cues() {
+        let feet = DVec3::new(6.375, 10.25, 7.625);
+        let cases = [
+            (16389, None, None),
+            (16389, Some(16390), None),
+            (16389, Some(16507), None),
+            (16389, Some(16568), None),
+            (16389, None, Some((QUIVER, 0))),
+            (16389, None, Some((QUIVER_GOLD, 0))),
+            (16389, None, Some((QUIVER, 192))),
+            (16472, None, None),
+            (HANDCANNON_LOADED, None, None),
+        ];
+        for seed in [1, 887, 34419] {
+            for creative in [false, true] {
+                for (i, (item, ammo, quiver)) in cases.into_iter().enumerate() {
+                    let mut sim = at_eye();
+                    sim.player.position = feet;
+                    sim.player.creative = creative;
+                    sim.projectile_sound_rng = bta_core::rng::JavaRandom::new(seed);
+                    sim.inventory.slots[0] = Some(ItemStack::new(item, 1));
+                    sim.inventory.slots[1] = ammo.map(|id| ItemStack::new(id, 3));
+                    sim.player.armor[1] = quiver.map(|(id, meta)| ItemStack {
+                        meta,
+                        ..ItemStack::new(id, 1)
+                    });
+                    let events = sim
+                        .step(InputFrame {
+                            use_pressed: true,
+                            ..Default::default()
+                        })
+                        .unwrap();
+                    assert!(sim.sounds.is_empty());
+                    assert!(!events.iter().any(|event| matches!(
+                        event,
+                        SimEvent::WorldSound {
+                            key: "random.bow",
+                            ..
+                        }
+                    )));
+                    let sounds: Vec<_> = sim
+                        .entity_sounds()
+                        .iter()
+                        .filter(|sound| sound.key == "random.bow")
+                        .collect();
+                    let label = format!("launch.{seed}.{creative}.{i}");
+                    if matches!(i, 0 | 6) {
+                        assert!(sounds.is_empty());
+                        println!("cue {label} silent");
+                    } else {
+                        let [sound] = sounds.as_slice() else {
+                            panic!("expected one release cue, got {sounds:?}");
+                        };
+                        assert_eq!(sound.key, "random.bow");
+                        assert_eq!(sound.volume, if i == 7 { 0.5 } else { 0.3 });
+                        assert_eq!(sound.pitch.is_sign_negative(), i == 8);
+                        assert_eq!(sound.position, sim.player.position);
+                        let DVec3 { x, y, z } = sound.position;
+                        println!(
+                            "cue {label} entity {} {} {} {x:.6} {y:.6} {z:.6}",
+                            sound.key,
+                            sound.volume.to_bits(),
+                            sound.pitch.to_bits(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn projectile_audio_reflection_cues() {
+        let kind = WorldEntityKind::Fireball;
+        for seed in [1, 2, 3] {
+            for ahead in [false, true] {
+                for hit in [false, true] {
+                    let mut sim = at_eye();
+                    let at = DVec3::new(6.375, 10.25, if ahead { 8.875 } else { 6.375 });
+                    for _ in 1..seed {
+                        sim.entities.spawn_extended(kind, DVec3::ZERO, DVec3::ZERO);
+                    }
+                    let id = sim.entities.spawn_extended(kind, at, DVec3::Z);
+                    assert_eq!(id, seed);
+                    for attack in 0..2 {
+                        if hit {
+                            sim.attack_actor(id, kind);
+                        }
+                        let label = format!("reflect.{seed}.{ahead}.{hit}.{attack}");
+                        assert!(sim.entity_sounds().is_empty());
+                        let events = std::mem::take(&mut sim.pending_world_sounds);
+                        assert_eq!(events.len(), if hit { 2 } else { 0 });
+                        if events.is_empty() {
+                            println!("cue {label} silent");
+                        }
+                        for event in events {
+                            let SimEvent::WorldSound {
+                                key,
+                                at: DVec3 { x, y, z },
+                                volume,
+                                pitch,
+                            } = event
+                            else {
+                                panic!("unexpected reflection event: {event:?}");
+                            };
+                            println!(
+                                "cue {label} world {key} {} {} {x:.6} {y:.6} {z:.6}",
+                                volume.to_bits(),
+                                pitch.to_bits(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn projectile_audio_live_swat() {
+        for ahead in [false, true] {
+            let mut sim = at_eye();
+            let at = sim.player.eye() + DVec3::Z * if ahead { 1.25 } else { -2.0 };
+            sim.entities
+                .spawn_extended(WorldEntityKind::Fireball, at, DVec3::ZERO);
+            let events = sim
+                .step(InputFrame {
+                    attack_held: true,
+                    ..Default::default()
+                })
+                .unwrap();
+            let keys: Vec<_> = events
+                .into_iter()
+                .filter_map(|event| match event {
+                    SimEvent::WorldSound {
+                        key,
+                        at: origin,
+                        volume: 1.0,
+                        pitch,
+                    } => {
+                        assert_eq!(origin, at);
+                        assert!((1.3..=1.7).contains(&pitch));
+                        Some(key)
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(
+                keys.as_slice(),
+                if ahead {
+                    &["random.drr", "random.bow"][..]
+                } else {
+                    &[]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn entity_reach_and_margin_allow_nearby_edges_but_not_targets_behind_a_block() {
+        let mut sim = at_eye();
+        let kind = WorldEntityKind::Mob(MobSpecies::Cow);
+        let cow = sim
+            .entities
+            .spawn_extended(kind, DVec3::new(7.97, 11., 12.2), DVec3::ZERO);
+        assert_eq!(sim.actor_target(None), None);
+        sim.player.creative = true;
+        assert_eq!(sim.actor_target(None), Some((cow, kind)));
+        sim.world
+            .set_block(BlockPos { x: 8, y: 11, z: 11 }, STONE, 0);
+        assert_eq!(sim.actor_target(sim.target()), None);
+    }
+
+    #[test]
+    fn butterflies_require_an_eligible_item_and_mounted_pigs_require_food() {
+        let mut sim = at_eye();
+        let kind = WorldEntityKind::Mob(MobSpecies::Butterfly);
+        let butterfly = sim
+            .entities
+            .spawn_extended(kind, DVec3::new(8.5, 11.4, 10.), DVec3::ZERO);
+        assert_eq!(sim.actor_target(None), None);
+        sim.inventory.slots[0] = Some(ItemStack::new(16519, 1));
+        assert_eq!(sim.actor_target(None), Some((butterfly, kind)));
+
+        let mut sim = at_eye();
+        let kind = WorldEntityKind::Mob(MobSpecies::Pig);
+        let pig = sim
+            .entities
+            .spawn_extended(kind, DVec3::new(8.5, 11., 10.), DVec3::ZERO);
+        sim.mounted = Some(pig);
+        for health in [10, 1] {
+            sim.entities
+                .data_mut(pig)
+                .unwrap()
+                .insert("Health".into(), Tag::Short(health));
+            for held in [None, Some(MUSHROOM_BROWN), Some(MUSHROOM_RED), Some(16400)] {
+                sim.inventory.slots[0] = held.map(|id| ItemStack::new(id, 1));
+                let feeds = health < 10 && matches!(held, Some(MUSHROOM_BROWN | MUSHROOM_RED));
+                assert_eq!(sim.actor_target(None), feeds.then_some((pig, kind)));
+            }
+        }
+
+        let mut sim = at_eye();
+        let kind = WorldEntityKind::Boat;
+        let boat = sim
+            .entities
+            .spawn_extended(kind, DVec3::new(8.5, 11.5, 9.5), DVec3::ZERO);
+        sim.mounted = Some(boat);
+        assert_eq!(sim.actor_target(None), Some((boat, kind)));
+    }
+
+    #[test]
+    fn sword_wears_on_a_landed_hit_and_zero_damage_items_cannot_crit() {
+        let mut sim = at_eye();
+        let kind = WorldEntityKind::Mob(MobSpecies::Cow);
+        let cow = sim
+            .entities
+            .spawn_extended(kind, DVec3::new(8.5, 11., 10.), DVec3::ZERO);
+        let sword = 16396;
+        let mut sword_props = bta_core::registry::ItemProperties::default();
+        sword_props.attack_damage = 4;
+        sword_props.max_damage = 64;
+        Arc::make_mut(&mut sim.registry)
+            .item_properties
+            .insert(sword, sword_props);
+        let zero_damage = 16666;
+        Arc::make_mut(&mut sim.registry)
+            .item_properties
+            .insert(zero_damage, Default::default());
+        sim.player.velocity.y = -0.08;
+        sim.inventory.slots[0] = Some(ItemStack::new(zero_damage, 1));
+        sim.attack_actor(cow, kind);
+        assert_eq!(
+            sim.entities.data_mut(cow).unwrap().get("Health"),
+            Some(&Tag::Short(10))
+        );
+
+        sim.inventory.slots[0] = Some(ItemStack::new(sword, 1));
+        sim.attack_actor(cow, kind);
+        assert_eq!(sim.inventory.held().unwrap().meta, 1);
+        assert_eq!(
+            sim.entities.data_mut(cow).unwrap().get("Health"),
+            Some(&Tag::Short(5))
+        );
+        sim.attack_actor(cow, kind);
+        assert_eq!(sim.inventory.held().unwrap().meta, 1);
+    }
+
+    #[test]
+    fn painted_sheep_use_the_brush_color_and_charge_only_for_a_change() {
+        let mut sim = at_eye();
+        let kind = WorldEntityKind::Mob(MobSpecies::Sheep);
+        let sheep = sim.entities.spawn_extended(kind, DVec3::ZERO, DVec3::ZERO);
+        for creative in [false, true] {
+            sim.player.creative = creative;
+            for color in -1_i16..16 {
+                for old in [0, 15 - color.max(0)] {
+                    for wear in [0, 63, 64] {
+                        for sheared in [false, true] {
+                            let data = sim.entities.data_mut(sheep).unwrap();
+                            data.insert("Color".into(), Tag::Byte(old as i8));
+                            data.insert("Sheared".into(), Tag::Byte(i8::from(sheared)));
+                            let mut brush = ItemStack::new(PAINTBRUSH, 1);
+                            brush.meta = wear;
+                            brush.set_brush_color(u8::try_from(color).ok());
+                            sim.inventory.slots[0] = Some(brush);
+                            let handled = sim.use_actor(sheep, kind);
+                            let brush = sim.inventory.held().unwrap();
+                            let data = sim.entities.data_mut(sheep).unwrap();
+                            let next = data["Color"].clone();
+                            let Tag::Byte(next) = next else {
+                                unreachable!()
+                            };
+                            let next_wear = brush.meta & 127;
+                            let next_color = brush.brush_color().map_or(-1, i16::from);
+                            println!(
+                                "brush-case {creative} {color} {old} {wear} {sheared} {handled} {next} {next_wear} {next_color}"
+                            );
+                            assert_eq!(data["Sheared"], Tag::Byte(i8::from(sheared)));
+                            assert_eq!(handled, color >= 0 && old != 15 - color);
+                            assert_eq!(i16::from(next), if handled { 15 - color } else { old });
+                            assert_eq!(
+                                next_wear,
+                                wear + i16::from(handled && !creative && wear < 64)
+                            );
+                            assert_eq!(next_color, if handled && wear == 64 { -1 } else { color });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_creative_attack_reaches_and_breaks_a_vehicle() {
+        for kind in [WorldEntityKind::Boat, WorldEntityKind::Minecart] {
+            let mut sim = at_eye();
+            sim.player.creative = true;
+            let id = sim
+                .entities
+                .spawn_extended(kind, DVec3::new(8.5, 11.6, 10.), DVec3::ZERO);
+            let target = sim.actor_target(sim.target());
+            assert_eq!(target, Some((id, kind)));
+            sim.step(InputFrame {
+                attack_held: true,
+                ..Default::default()
+            })
+            .unwrap();
+            assert!(sim.entities.entity_position(id).is_none());
         }
     }
 }

@@ -115,12 +115,20 @@ pub(crate) fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option
                 tail_angle: wolf_tail(d, e.health.unwrap_or(8)),
             },
             MobSpecies::FireflyCluster => EntityAppearance::FireflyCluster {
-                count: int(d, "ClusterSize").map_or(5, |n| n.clamp(1, 16)) as u8,
-                color: match int(d, "Color").unwrap_or(0) {
-                    1 => [0.3, 0.7, 1.0],
-                    2 => [1.0, 0.6, 0.2],
-                    3 => [1.0, 0.25, 0.2],
-                    _ => [0.6, 1.0, 0.3],
+                count: int(d, "FireflyCount")
+                    .or_else(|| int(d, "ClusterSize"))
+                    .map_or(5, |n| n.clamp(1, 16)) as u8,
+                color: match int(d, "colour") {
+                    Some(1) => [1.0, 0.9, 0.58],
+                    Some(2) => [0.67, 1.0, 0.99],
+                    Some(3) => [1.0, 0.25, 0.25],
+                    Some(_) => [0.7, 0.95, 0.35],
+                    None => match int(d, "Color").unwrap_or(0) {
+                        1 => [0.3, 0.7, 1.0],
+                        2 => [1.0, 0.6, 0.2],
+                        3 => [1.0, 0.25, 0.2],
+                        _ => [0.6, 1.0, 0.3],
+                    },
                 },
             },
             MobSpecies::Butterfly => {
@@ -284,5 +292,31 @@ mod tests {
         assert_eq!(painting_size("skull_and_roses"), (2, 2));
         assert_eq!(painting_size("pointer"), (4, 4));
         assert_eq!(painting_size("kebab"), (1, 1));
+    }
+
+    #[test]
+    fn released_fireflies_render_the_saved_count_and_java_colour() {
+        let mut s = sim();
+        let kind = WorldEntityKind::Mob(MobSpecies::FireflyCluster);
+        s.entities
+            .spawn_extended(kind, DVec3::new(4.5, 12.0, 4.5), DVec3::ZERO);
+        let mut entity = s.extended_entities().find(|e| e.pose.kind == kind).unwrap();
+        entity.data.insert("FireflyCount".into(), Tag::Int(1));
+        entity.data.insert("ClusterSize".into(), Tag::Int(0));
+        for (id, rgb) in [
+            (0, [0.7, 0.95, 0.35]),
+            (1, [1.0, 0.9, 0.58]),
+            (2, [0.67, 1.0, 0.99]),
+            (3, [1.0, 0.25, 0.25]),
+        ] {
+            entity.data.insert("colour".into(), Tag::Byte(id));
+            let Some(EntityAppearance::FireflyCluster { count, color }) =
+                appearance(&entity, 0., DVec3::ZERO)
+            else {
+                panic!("firefly cluster has no render appearance");
+            };
+            assert_eq!(count, 1);
+            assert_eq!(color, rgb);
+        }
     }
 }

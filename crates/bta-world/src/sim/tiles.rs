@@ -8,7 +8,7 @@ impl Sim {
     pub(crate) fn open_tile_entity(&mut self, p: BlockPos) -> bool {
         self.screen = Some(match self.world.block(p) {
             WORKBENCH => Screen::Workbench(p),
-            561 | 712 | 680..=683 | DISPENSER | 670..=671 => Screen::Chest(p),
+            561 | 680..=683 | DISPENSER | 670..=671 => Screen::Chest(p),
             660..=663 => Screen::Furnace(p),
             _ => return false,
         });
@@ -18,15 +18,18 @@ impl Sim {
         self.world.set_container(p, Container::Sign(lines))
     }
     pub fn craft_3x3(&mut self, grid: &mut [Option<ItemStack>; 9]) -> Option<ItemStack> {
-        let result = self
-            .registry
-            .recipes
-            .iter()
-            .find_map(|r| inventory::craft_grid(&self.registry, r, grid));
-        if let Some(item) = result {
-            self.receive_item(item, true);
-        }
-        result
+        let (item, acid_conversion) = self.registry.recipes.iter().find_map(|recipe| {
+            inventory::craft_grid(&self.registry, recipe, grid).map(|item| {
+                (
+                    item,
+                    recipe
+                        .name
+                        .starts_with("minecraft:workbench/acid_conversion_"),
+                )
+            })
+        })?;
+        self.crafted_recipe(item, acid_conversion);
+        Some(item)
     }
     fn chest_pair(&self, p: BlockPos) -> Option<[BlockPos; 2]> {
         if !(680..=683).contains(&self.world.block(p)) {
@@ -512,15 +515,66 @@ impl Sim {
         }
         self.world.set_container(p, Container::Seat { occupied })
     }
+    pub(super) fn use_gold_mesh(&mut self, pos: BlockPos, held: Option<ItemStack>) -> bool {
+        let Some(Container::MeshGold { filter }) = self.world.container(pos) else {
+            return false;
+        };
+        if !self.player.creative
+            && let Some(previous) = filter
+        {
+            let count = self.inventory.insert(previous, &self.registry);
+            if count > 0 {
+                self.drop_stack(
+                    ItemStack { count, ..previous },
+                    self.player.position,
+                    DVec3::ZERO,
+                );
+            }
+        }
+        let next = held
+            .filter(|stack| stack.count > 0)
+            .map(|stack| ItemStack { count: 1, ..stack });
+        if next.is_some() && !self.player.creative {
+            self.inventory.take_one();
+        }
+        self.world
+            .set_container(pos, Container::MeshGold { filter: next });
+        next.is_some() || filter.is_some() || !self.player.creative
+    }
     pub(super) fn use_special_tile(&mut self, p: BlockPos) -> bool {
         match self.world.block(p) {
+            712 if !self.player.crouched || self.inventory.held().is_none() => {
+                if !matches!(self.world.container(p), Some(Container::Flag { .. })) {
+                    return true;
+                }
+                if self
+                    .inventory
+                    .held()
+                    .is_some_and(|stack| matches!(stack.id, 16486 | 16526))
+                {
+                    return false;
+                }
+                let tile = self.world.tile_tag(p);
+                let owner = tile
+                    .and_then(|tag| {
+                        tag.get_long("OwnerUUID_msb")
+                            .zip(tag.get_long("OwnerUUID_lsb"))
+                    })
+                    .map(|(hi, lo)| (u128::from(hi as u64) << 64) | u128::from(lo as u64));
+                if owner.is_some_and(|owner| {
+                    owner != crate::entities::local_owner(&self.world).unwrap_or_default()
+                }) {
+                    return false;
+                }
+                self.screen = Some(Screen::Chest(p));
+                true
+            }
             512 => {
                 let m = self.world.meta(p);
                 self.world
                     .set_block(p, 512, (m & 3) | (m.wrapping_add(4) & 12));
                 true
             }
-            611 => self.set_seat(p, self.seated != Some(p)),
             // `BlockLogicBasket.onInteracted`: no GUI, the held stack is never
             // inserted. Sneaking with a stack bypasses the basket entirely.
             900 if self.player.crouched && self.inventory.held().is_some() => false,
@@ -530,7 +584,7 @@ impl Sim {
     }
 
     pub fn paint_block(&mut self, p: BlockPos) -> bool {
-        let Some(mut brush) = self.inventory.held() else {
+        let Some(brush) = self.inventory.held() else {
             return false;
         };
         let Some(dye) = brush.brush_color() else {
@@ -538,6 +592,16 @@ impl Sim {
         };
         let color = 15 - dye;
         let id = self.world.block(p);
+        if self.player.crouched
+            && matches!(id, 710 | 711 | 713 | 714)
+            && matches!(self.world.container(p), Some(Container::Sign(_)))
+        {
+            if !self.set_sign_ink(p, color) {
+                return false;
+            }
+            self.consume_brush_paint(brush);
+            return true;
+        }
         let (painted, upper) = match id {
             50 | 51 => (51, false),
             80 | 81 => (81, false),
@@ -555,23 +619,30 @@ impl Sim {
             _ => return false,
         };
         let data = self.world.meta(p);
+        let old_color = if upper { data >> 4 } else { data & 15 };
+        if id == painted && old_color == color {
+            return false;
+        }
         let meta = if upper {
             (data & 15) | (color << 4)
         } else {
-            (data & 0xf0) | color
+            color
         };
         if !self.world.set_block(p, painted, meta) {
             return true;
         }
-        if !self.player.creative {
-            if brush.meta & 127 >= 64 {
-                brush.set_brush_color(None);
-            } else {
-                brush.meta += 1;
-            }
-            self.inventory.slots[self.inventory.active_slot_index()] = Some(brush);
-        }
+        self.consume_brush_paint(brush);
         true
+    }
+
+    pub(super) fn consume_brush_paint(&mut self, mut brush: ItemStack) {
+        if brush.meta & 127 >= 64 {
+            brush.set_brush_color(None);
+            brush.meta = 64;
+        } else if !self.player.creative {
+            brush.meta += 1;
+        }
+        self.inventory.slots[self.inventory.active_slot_index()] = Some(brush);
     }
 }
 

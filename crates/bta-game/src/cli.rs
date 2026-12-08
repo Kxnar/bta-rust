@@ -124,6 +124,7 @@ pub(crate) enum WeatherArg {
     Rain,
     Snow,
     Storm,
+    BloodRain,
     Fog,
 }
 
@@ -134,6 +135,7 @@ impl From<WeatherArg> for bta_world::Weather {
             WeatherArg::Rain => Self::Rain,
             WeatherArg::Snow => Self::Snow,
             WeatherArg::Storm => Self::Storm,
+            WeatherArg::BloodRain => Self::BloodRain,
             WeatherArg::Fog => Self::Fog,
         }
     }
@@ -223,8 +225,9 @@ pub(crate) struct PlayArgs {
     /// Force a software (CPU) GPU adapter.
     #[arg(long)]
     pub(crate) software: bool,
-    #[arg(long, default_value = "1280x720")]
-    pub(crate) resolution: Resolution,
+    /// Output size. Graphical play defaults to the configured window size.
+    #[arg(long)]
+    pub(crate) resolution: Option<Resolution>,
     /// Render offscreen without a window.
     #[arg(long)]
     pub(crate) headless: bool,
@@ -393,7 +396,11 @@ fn play(a: PlayArgs) -> Result<ExitCode> {
     opts.render_distance = a.render_distance.unwrap_or(opts.render_distance);
     opts.vsync |= a.vsync;
     opts.force_software |= a.software;
-    opts.resolution = a.resolution;
+    if let Some(resolution) = a.resolution {
+        opts.resolution = resolution;
+    } else if a.headless || a.scenario.is_some() {
+        opts.resolution = Resolution::default();
+    }
     opts.headless = a.headless;
     opts.camera = a.camera;
     opts.time = a.time;
@@ -505,7 +512,7 @@ fn play(a: PlayArgs) -> Result<ExitCode> {
     let assets = gui_assets()?;
     if a.world.is_none() && a.seed.is_none() && a.world_type.is_none() && a.camera.is_none() {
         // No world requested: open the standalone launcher / title screen.
-        live::run_live(live::StartMode::Title, assets)?;
+        live::run_live(live::StartMode::Title(a.resolution), assets)?;
         return Ok(ExitCode::SUCCESS);
     }
     let world = app::open_world(&opts, Some(&assets))?;
@@ -626,7 +633,7 @@ fn launcher(a: LauncherArgs) -> Result<ExitCode> {
     }
     if !acted && !a.list_worlds && !a.json && !a.status && live::display_available() {
         drop(l);
-        live::run_live(live::StartMode::Title, gui_assets()?)?;
+        live::run_live(live::StartMode::Title(None), gui_assets()?)?;
         return Ok(ExitCode::SUCCESS);
     }
     if a.list_worlds || !acted {
@@ -798,6 +805,13 @@ mod tests {
             Some(WorldTypeArg(WorldType::OverworldExtended))
         );
         assert_eq!(p.camera.unwrap().yaw, -90.0);
+        assert_eq!(
+            p.resolution,
+            Some(Resolution {
+                width: 1920,
+                height: 1080
+            })
+        );
         assert!(Cli::try_parse_from(["bta-rust", "play", "--render-distance", "64"]).is_err());
         assert!(
             Cli::try_parse_from(["bta-rust", "launcher", "--import-prism", "a/b"]).is_err(),

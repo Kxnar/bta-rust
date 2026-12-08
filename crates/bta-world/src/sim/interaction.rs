@@ -8,6 +8,11 @@ impl Sim {
         &self.sounds
     }
 
+    /// Button and lever clicks, paired with the new powered state.
+    pub fn switch_sounds(&self) -> &[(BlockPos, bool)] {
+        &self.switch_sounds
+    }
+
     /// Supporting block and outward face for the bridge placement preview.
     pub fn easy_bridge_target(&self) -> Option<(BlockPos, Direction)> {
         if !self.inventory.held().is_some_and(|s| {
@@ -47,12 +52,55 @@ impl Sim {
         .then_some((support, face))
     }
     pub fn target(&self) -> Option<RaycastHit> {
-        physics::raycast_block(
+        physics::raycast_selection(
             &self.world,
             self.player.eye(),
             self.player.look(),
             self.player.reach(),
         )
+    }
+
+    pub fn pick_target(&self) -> Option<RaycastHit> {
+        physics::raycast_selection(&self.world, self.player.eye(), self.player.look(), 256.0)
+    }
+
+    pub(super) fn pick_block(&mut self, pos: BlockPos) {
+        let Some(wanted) = inventory::pick_block_stack(
+            &self.registry,
+            self.world.block(pos),
+            self.world.meta(pos),
+        ) else {
+            return;
+        };
+        let matches = |slot: Option<ItemStack>| {
+            slot.is_some_and(|stack| stack.id == wanted.id && stack.meta == wanted.meta)
+        };
+        if let Some(index) = self.inventory.hotbar().iter().position(|&s| matches(s)) {
+            self.inventory.select(index as u8);
+            return;
+        }
+        let empty_hotbar = self.inventory.hotbar().iter().position(Option::is_none);
+        let hotbar_index = empty_hotbar.unwrap_or(usize::from(self.inventory.selected));
+        let target = (usize::from(self.inventory.hotbar_offset) + hotbar_index) % 36;
+        let owned = self
+            .inventory
+            .slots
+            .iter()
+            .enumerate()
+            .filter(|(_, slot)| matches(**slot))
+            .min_by_key(|(_, slot)| slot.unwrap().count)
+            .map(|(index, _)| index);
+        if let Some(owned) = owned {
+            self.inventory.slots.swap(target, owned);
+        } else if self.player.creative {
+            if let Some(empty) = self.inventory.slots.iter().position(Option::is_none) {
+                self.inventory.slots.swap(empty, target);
+            }
+            self.inventory.slots[target] = Some(wanted);
+        } else {
+            return;
+        }
+        self.inventory.select(hotbar_index as u8);
     }
     /// Item shown in first person and above the hotbar.
     pub fn displayed_item(&self) -> Option<ItemStack> {
@@ -83,8 +131,9 @@ impl Sim {
         true
     }
     pub(super) fn drop_stack(&mut self, stack: ItemStack, pos: DVec3, velocity: DVec3) {
+        let lifetime = self.rule_integer("itemDespawnDelay", 600);
         self.entities
-            .spawn(EntityKind::Dropped(stack), pos, velocity);
+            .spawn_item(stack, pos, velocity, lifetime, false);
     }
     pub(super) fn drop_mined_item(&mut self, p: BlockPos, stack: ItemStack) {
         // World.dropItem(TilePosc, ItemStack) and EntityItem's initial throw.
@@ -165,9 +214,18 @@ impl Sim {
             false
         }
     }
-    pub(super) fn mine(&mut self, hit: RaycastHit, events: &mut Vec<SimEvent>) {
+    pub(super) fn mine(&mut self, hit: RaycastHit, opening_hit: bool, events: &mut Vec<SimEvent>) {
         let p = hit.pos;
         let id = self.world.block(p);
+        if opening_hit
+            && !self
+                .inventory
+                .held()
+                .is_some_and(|s| inventory::prevents_attack_interaction(s.id))
+        {
+            self.harvest_foliage(p);
+        }
+        let data = self.world.meta(p);
         let h = self.world.blocks.hardness(id);
         if h < 0. && !self.player.creative {
             self.mining = None;
@@ -179,22 +237,37 @@ impl Sim {
             1.
         } else {
             crate::inventory::MiningProperties::for_block(&self.registry, id, self.inventory.held())
-                .progress(
+                .block_progress(
+                    id,
+                    data,
+                    hit.face,
                     h,
-                    (if self.player.grounded { 1. } else { 5. })
-                        * (if self.player.underwater(&self.world) {
-                            5.
-                        } else {
-                            1.
-                        }),
+                    (if self.player.grounded
+                        || self.mounted.is_some()
+                        || crate::physics::is_on_ladder(&self.world, self.player.position)
+                    {
+                        1.
+                    } else {
+                        5.
+                    }) * (if self.player.head_in_water_or_acid(&self.world) {
+                        5.
+                    } else {
+                        1.
+                    }),
                 )
         };
         let instant = strength >= 1.;
-        let progress = self
-            .mining
-            .filter(|s| s.pos == p && s.block == id)
-            .map_or(0., |s| s.progress)
-            + strength;
+        let same_target = self.mining.filter(|s| s.pos == p && s.block == id);
+        if !instant
+            && (opening_hit || same_target.is_none() && !(590..=599).contains(&id))
+            && !self
+                .inventory
+                .held()
+                .is_some_and(|item| crate::inventory::prevents_attack_interaction(item.id))
+        {
+            self.operate_toggle(p, id, data);
+        }
+        let progress = same_target.map_or(0., |s| s.progress) + strength;
         if !instant && progress <= 1. {
             self.mining = Some(Mining {
                 pos: p,
@@ -214,6 +287,9 @@ impl Sim {
                 _ => 5,
             };
         }
+        if self.chop_tree(p, id, events) {
+            return;
+        }
         let center = DVec3::new(p.x as f64 + 0.5, p.y as f64 + 0.25, p.z as f64 + 0.5);
         if let Some(container) = self.world.container(p) {
             let mut items = container.slots();
@@ -222,6 +298,10 @@ impl Sim {
             }
             if let Container::Jukebox(Some(record)) = container {
                 items.push(Some(ItemStack::new(record, 1)));
+                events.push(SimEvent::Record {
+                    pos: p,
+                    event: None,
+                });
             }
             for s in items.into_iter().flatten() {
                 self.drop_stack(s, center, DVec3::Y * 0.1);
@@ -238,47 +318,14 @@ impl Sim {
                 self.world.set_block(q, AIR, 0);
             }
         }
-        let data = self.world.meta(p);
         if (680..=683).contains(&id) {
             self.split_chest(p);
         }
-        if id == 610 {
-            let dir = redstone::repeater_input(data);
-            let other = p.offset(if data & 8 == 0 { dir } else { dir.opposite() });
-            if self.world.block(other) == 610 {
-                self.world.set_block(other, AIR, 0);
-            }
-        }
         if self.world.set_block(p, AIR, 0) {
-            if (280..=287).contains(&id)
-                && !self.player.creative
-                && self.rule("treecapitator")
-                && self.inventory.held().is_some_and(|s| {
-                    matches!(
-                        s.id,
-                        TOOL_AXE_WOOD
-                            | TOOL_AXE_STONE
-                            | TOOL_AXE_GOLD
-                            | TOOL_AXE_IRON
-                            | TOOL_AXE_DIAMOND
-                            | TOOL_AXE_STEEL
-                    )
-                })
-            {
-                let mut q = p.offset(Direction::Up);
-                while self.world.block(q) == id {
-                    let stack = ItemStack {
-                        id: block_item(&self.registry, id),
-                        meta: self.world.meta(q) as i16,
-                        count: 1,
-                    };
-                    self.world.set_block(q, AIR, 0);
-                    self.drop_stack(stack, effects::center(q), DVec3::Y * 0.12);
-                    events.push(SimEvent::BlockBroken { pos: q, id });
-                    q = q.offset(Direction::Up);
-                }
+            self.release_specimen(p, id);
+            if id == 690 {
+                self.harvested_wheat(p);
             }
-            self.item_stat(id, "mined", 1);
             self.particle(
                 ParticleKind::BlockBreak {
                     block: id,
@@ -288,28 +335,30 @@ impl Sim {
             );
             events.push(SimEvent::BlockBroken { pos: p, id });
             if !self.player.creative {
-                if let Some(stack) = crate::inventory::harvest_drop(
+                if id == ICE {
+                    self.harvested_ice(p, self.inventory.held());
+                }
+                self.harvested_block(id);
+                let hoe_seed = self.inventory.hoe_seed_drop(id, &mut self.drop_rng);
+                if hoe_seed {
+                    self.drop_mined_item(p, ItemStack::new(SEEDS_WHEAT, 1));
+                }
+                for stack in inventory::mined_drops(
                     &self.registry,
                     id,
                     data,
                     self.inventory.held(),
                     &mut self.drop_rng,
-                ) {
+                )
+                .into_iter()
+                .flatten()
+                {
                     self.drop_mined_item(p, stack);
                 }
                 if id == 690 && data == 7 {
                     self.drop_stack(ItemStack::new(16424, 1), center, DVec3::Y * 0.12);
                 }
-                if matches!(id, TALLGRASS | TALLGRASS_FERN)
-                    && self
-                        .inventory
-                        .held()
-                        .is_some_and(|s| matches!(s.id, 16487 | 16528))
-                {
-                    self.damage_held(1);
-                } else {
-                    self.inventory.wear_tool(h, &self.registry);
-                }
+                self.inventory.wear_tool(h, id, hoe_seed, &self.registry);
             }
         }
     }
@@ -317,31 +366,23 @@ impl Sim {
         if self.painting_picker_use() {
             return true;
         }
-        if let Some(held) = self
-            .inventory
-            .held()
-            .filter(|s| matches!(s.id, QUIVER | QUIVER_GOLD))
-        {
-            self.inventory.slots[self.inventory.active_slot_index()] =
-                self.player.armor[1].replace(held);
-            self.player.refresh_armor();
-            return true;
-        }
         if let Some(held) = self.inventory.held()
-            && let Some(piece) = crate::inventory::armor_properties(held.id)
+            && let Some(slot) = match held.id {
+                QUIVER | QUIVER_GOLD => Some(1),
+                ICE_SKATES => Some(3),
+                id => crate::inventory::armor_properties(id).map(|piece| piece.slot),
+            }
         {
             self.inventory.slots[self.inventory.active_slot_index()] =
-                self.player.armor[piece.slot].replace(held);
+                self.player.armor[slot].replace(held);
             self.player.refresh_armor();
+            self.check_armor_sound(self.player.position);
             return true;
         }
         self.eat()
     }
     fn eat(&mut self) -> bool {
-        if self.player.creative
-            || self.player.dead
-            || self.player.health + self.player.remaining_healing() >= 20
-        {
+        if self.player.dead || self.player.health + self.player.remaining_healing() >= 20 {
             return false;
         }
         let Some(stack) = self.inventory.held() else {
@@ -351,42 +392,139 @@ impl Sim {
         if hp == 0 {
             return false;
         }
-        self.inventory.take_one();
+        if !self.player.creative {
+            self.inventory.take_one();
+        }
         let instant = self.rule("doInstantHealing");
         self.player.eat_food(stack.id, instant);
-        if stack.id == crate::ids::FOOD_STEW_MUSHROOM {
-            let bowl = ItemStack::new(crate::ids::BOWL, 1);
-            if self.inventory.held().is_none() {
-                self.inventory.slots[self.inventory.active_slot_index()] = Some(bowl);
-                return true;
-            }
-            if self.inventory.insert(bowl, &self.registry) > 0 {
-                self.drop_stack(bowl, self.player.position, DVec3::ZERO);
-            }
+        self.bite_sound(crate::inventory::ticks_per_heal(stack.id));
+        if stack.id == crate::ids::FOOD_STEW_MUSHROOM && self.inventory.held().is_none() {
+            self.inventory.slots[self.inventory.active_slot_index()] =
+                Some(ItemStack::new(crate::ids::BOWL, 1));
         }
         true
     }
-    pub(super) fn use_block(&mut self, hit: RaycastHit, events: &mut Vec<SimEvent>) {
+
+    pub(super) fn bite_sound(&mut self, ticks_per_heal: u8) {
+        let rng = &mut self.sound_rng;
+        self.entities.sounds.push(crate::entities::EntitySound {
+            key: if ticks_per_heal >= 10 {
+                "random.bite_extended"
+            } else {
+                "random.bite"
+            },
+            position: self.player.position,
+            volume: 0.5 + (rng.next_float() - rng.next_float()) * 0.1,
+            pitch: 1.1 + (rng.next_float() - rng.next_float()) * 0.1,
+        });
+    }
+
+    pub(super) fn check_armor_sound(&mut self, position: DVec3) {
+        if self.player.armor_items_changed()
+            && self
+                .entities
+                .sounds
+                .iter()
+                .all(|cue| cue.key != "random.equip")
+        {
+            self.entities.sounds.push(crate::entities::EntitySound {
+                key: "random.equip",
+                position,
+                volume: 2.0,
+                pitch: 1.0,
+            });
+        }
+    }
+    fn operate_toggle(&mut self, p: BlockPos, id: u16, meta: u8) -> bool {
+        let opened = match id {
+            LEVER_COBBLE_STONE => {
+                self.world.set_block(p, id, meta ^ 16);
+                self.switch_sounds.push((p, meta & 16 == 0));
+                return true;
+            }
+            id if block_props::is_button(id) => {
+                if meta & 8 == 0 {
+                    self.world.set_block(p, id, meta | 8);
+                    self.button_releases.insert(
+                        p,
+                        self.ticks + if matches!(id, 471 | 472) { 10 } else { 20 },
+                    );
+                    self.switch_sounds.push((p, true));
+                }
+                return true;
+            }
+            90 | 91 => {
+                let direction = ((self.player.yaw * 4.0 / 360.0 + 0.5).floor() as i32 & 3) as u8;
+                let state = if meta & 4 == 0 && meta & 3 == (direction + 2) % 4 {
+                    meta & 0xf0 | direction
+                } else {
+                    meta
+                };
+                self.world.set_block(p, id, state ^ 4);
+                state & 4 == 0
+            }
+            570 | 572 | 573 => {
+                self.world.set_block(p, id, meta ^ 4);
+                meta & 4 == 0
+            }
+            590 | 591 | 594..=597 => {
+                let lower = if id.is_multiple_of(2) {
+                    p
+                } else {
+                    p.offset(Direction::Down)
+                };
+                if self.world.block(lower) != id & !1 {
+                    return false;
+                }
+                let toggled = self.world.meta(lower) ^ 4;
+                self.world.set_block(lower, id & !1, toggled);
+                let upper = lower.offset(Direction::Up);
+                if self.world.block(upper) == id | 1 {
+                    self.world.set_block(upper, id | 1, toggled);
+                }
+                self.sounds.push((
+                    lower,
+                    if self.drop_rng.next_boolean() {
+                        "random.door_open"
+                    } else {
+                        "random.door_close"
+                    },
+                ));
+                return true;
+            }
+            _ => return false,
+        };
+        self.sounds.push((
+            p,
+            if opened {
+                "random.door_open"
+            } else {
+                "random.door_close"
+            },
+        ));
+        true
+    }
+
+    pub(super) fn use_block(&mut self, hit: RaycastHit, events: &mut Vec<SimEvent>) -> bool {
         let p = hit.pos;
         let id = self.world.block(p);
         let meta = self.world.meta(p);
         let carrying = self.player.held_object.is_some();
         if self.player.crouched && self.inventory.held().is_none() && self.pickup_tile(p) {
-            return;
+            return true;
         }
-        if !carrying && (self.use_sign(p) || self.paint_block(p))
-            || (!carrying || !self.player.crouched) && self.use_special_tile(p)
-        {
-            return;
+        let can_use_tile = !self.player.crouched || !carrying && self.inventory.held().is_none();
+        if can_use_tile && self.use_block_attachment(p, id, meta) {
+            return true;
         }
-        if id == 610 && !self.player.crouched {
+        if !carrying && self.use_sign(p) || can_use_tile && self.use_special_tile(p) {
+            return true;
+        }
+        if id == 610 && can_use_tile {
             self.sleep_at(p);
-            return;
+            return true;
         }
-        if !carrying && (self.vehicle_item(p, hit.face) || self.farm_use(p, hit.face)) {
-            return;
-        }
-        if id == NOTE_BLOCK && !(carrying && self.player.crouched) {
+        if id == NOTE_BLOCK && can_use_tile {
             let note = match self.world.container(p) {
                 Some(Container::NoteBlock { note }) => note,
                 _ => meta & 63,
@@ -396,9 +534,9 @@ impl Sim {
             self.world
                 .set_container(p, Container::NoteBlock { note: n & 63 });
             self.play_note(p, n);
-            return;
+            return true;
         }
-        if !carrying
+        if can_use_tile
             && id == 580
             && self
                 .inventory
@@ -407,22 +545,30 @@ impl Sim {
         {
             self.ignite_tnt(p, false);
             self.damage_held(1);
-            return;
+            return true;
         }
         if id == JUKEBOX
             && !(carrying && self.player.crouched)
             && let Some(Container::Jukebox(record)) = self.world.container(p)
         {
-            if let Some(record) = record {
+            if let Some(record) = record
+                && (!self.player.crouched || self.inventory.held().is_none())
+            {
                 self.drop_stack(
                     ItemStack::new(record, 1),
                     effects::center(p) + DVec3::Y,
                     DVec3::ZERO,
                 );
                 self.world.set_container(p, Container::Jukebox(None));
-                self.sounds.push((p, "records.stop"));
-                return;
+                self.world.set_block(p, JUKEBOX, 0);
+                events.push(SimEvent::Record {
+                    pos: p,
+                    event: None,
+                });
+                return true;
             } else if !carrying
+                && record.is_none()
+                && meta == 0
                 && let Some(stack) = self
                     .inventory
                     .held()
@@ -430,100 +576,56 @@ impl Sim {
             {
                 self.world
                     .set_container(p, Container::Jukebox(Some(stack.id)));
+                self.world.set_block(p, JUKEBOX, 1);
                 if !self.player.creative {
                     self.inventory.take_one();
                 }
-                self.sounds.push((
-                    p,
-                    [
-                        "records.13",
-                        "records.cat",
-                        "records.blocks",
-                        "records.chirp",
-                        "records.far",
-                        "records.mall",
-                        "records.mellohi",
-                        "records.stal",
-                        "records.strad",
-                        "records.ward",
-                        "records.wait",
-                        "records.dog",
-                    ][usize::from(stack.id - 18384)],
-                ));
-                return;
+                let event = [
+                    "record.13",
+                    "record.cat",
+                    "record.blocks",
+                    "record.chirp",
+                    "record.far",
+                    "record.mall",
+                    "record.mellohi",
+                    "record.stal",
+                    "record.strad",
+                    "record.ward",
+                    "record.wait",
+                    "record.dog",
+                ][usize::from(stack.id - 18384)];
+                events.push(SimEvent::Record {
+                    pos: p,
+                    event: Some(event),
+                });
+                return true;
             }
         }
-        if !self.player.crouched {
+        if matches!(id, CAKE | PUMPKIN_PIE)
+            && (!self.player.crouched || !carrying && self.inventory.held().is_none())
+            && self.player.health < 20
+        {
+            let (slices, hp) = if id == CAKE { (6, 3) } else { (4, 5) };
+            self.player.heal(hp);
+            if meta >= slices - 1 {
+                self.world.set_block(p, AIR, 0);
+            } else {
+                self.world.set_block(p, id, meta + 1);
+            }
+            return true;
+        }
+        if can_use_tile {
+            if self.harvest_foliage(p) || self.stack_flower(p, events) {
+                return true;
+            }
             match id {
-                CAKE | PUMPKIN_PIE if self.player.health < 20 => {
-                    let (slices, hp) = if id == CAKE { (6, 3) } else { (4, 5) };
-                    self.player.heal(hp);
-                    if meta >= slices - 1 {
-                        self.world.set_block(p, AIR, 0);
-                    } else {
-                        self.world.set_block(p, id, meta + 1);
-                    }
-                    return;
-                }
-                _ if self.open_tile_entity(p) => return,
+                _ if self.open_tile_entity(p) => return true,
                 REPEATER_IDLE | REPEATER_ACTIVE => {
                     self.world
                         .set_block(p, id, meta & 3 | meta.wrapping_add(4) & 12);
-                    return;
+                    return true;
                 }
-                LEVER_COBBLE_STONE => {
-                    self.world.set_block(p, id, meta ^ 16);
-                    self.sounds.push((p, "random.click"));
-                    return;
-                }
-                id if block_props::is_button(id) => {
-                    if meta & 8 == 0 {
-                        self.world.set_block(p, id, meta | 8);
-                        self.button_releases.insert(
-                            p,
-                            self.ticks + if matches!(id, 471 | 472) { 10 } else { 20 },
-                        );
-                        self.sounds.push((p, "random.click"));
-                    }
-                    return;
-                }
-                90 | 91 | 570 | 572 | 573 => {
-                    self.world.set_block(p, id, meta ^ 4);
-                    self.sounds.push((
-                        p,
-                        if meta & 4 == 0 {
-                            "random.door_open"
-                        } else {
-                            "random.door_close"
-                        },
-                    ));
-                    return;
-                }
-                590 | 591 | 594..=597 => {
-                    let lower = if id.is_multiple_of(2) {
-                        p
-                    } else {
-                        p.offset(Direction::Down)
-                    };
-                    if self.world.block(lower) != id & !1 {
-                        return;
-                    }
-                    let toggled = self.world.meta(lower) ^ 4;
-                    self.world.set_block(lower, id & !1, toggled);
-                    let upper = lower.offset(Direction::Up);
-                    if self.world.block(upper) == id | 1 {
-                        self.world.set_block(upper, id | 1, toggled);
-                    }
-                    self.sounds.push((
-                        lower,
-                        if self.drop_rng.next_boolean() {
-                            "random.door_open"
-                        } else {
-                            "random.door_close"
-                        },
-                    ));
-                    return;
-                }
+                _ if self.operate_toggle(p, id, meta) => return true,
                 _ => {}
             }
         }
@@ -532,47 +634,56 @@ impl Sim {
             if let Some(id) = self.place_held_object(dest, hit.face) {
                 events.push(SimEvent::BlockPlaced { pos: dest, id });
             }
-            return;
+            return false;
         }
-        if self.place_painting(hit) || self.use_held_item() {
-            return;
+        if self.paint_block(p)
+            || self.vehicle_item(p, hit.face)
+            || self.farm_use(p, hit.face, events)
+            || self.place_painting(hit)
+        {
+            return true;
         }
         let Some(stack) = self.inventory.held() else {
-            return;
+            return false;
         };
         if stack.id == AMMO_PEBBLE {
             if !self.place_pebbles(hit, events) {
                 self.launch_held();
             }
-            return;
+            return false;
+        }
+        // These are Java's item-on-air fallback, even if the ray hit a tile.
+        if self.launch_held() || self.use_bucket(events) || self.use_held_item() {
+            return false;
         }
         if matches!(stack.id, 16387 | 16529) {
             let pos = p.offset(hit.face);
-            if self.world.block(pos) == AIR && self.world.set_block(pos, FIRE, 0) {
-                if !self.player.creative {
-                    let limit = self
-                        .registry
-                        .items
-                        .iter()
-                        .find(|i| i.id == stack.id)
-                        .map_or(64, |i| i.max_damage);
-                    let i = self.inventory.active_slot_index();
-                    let slot = &mut self.inventory.slots[i];
-                    if let Some(s) = slot {
-                        s.meta += 1;
-                        if s.meta as u16 > limit {
-                            *slot = None;
-                        }
-                    }
+            let fire = if self.infinite_fire_fuel(id, FIRE_SULFURIC) {
+                FIRE_SULFURIC
+            } else {
+                FIRE
+            };
+            if self.world.block(pos) == AIR && self.world.set_block(pos, fire, 0) {
+                if self.world.block(pos) == fire && !self.can_fire_stay(pos) {
+                    self.world.set_block(pos, AIR, 0);
                 }
+                self.entities.sounds.push(crate::entities::EntitySound {
+                    key: "fire.ignite",
+                    position: effects::center(pos),
+                    volume: 1.0,
+                    pitch: self.sound_rng.next_float() * 0.4 + 0.8,
+                });
+                self.damage_held(1);
                 events.push(SimEvent::BlockPlaced {
                     pos,
                     id: self.world.block(pos),
                 });
             }
-            return;
+            return false;
         }
         self.place_held_block(hit, stack, events);
+        // Successful block placement emits BlockPlaced, including signs and layers.
+        false
     }
     fn place_pebbles(&mut self, hit: RaycastHit, events: &mut Vec<SimEvent>) -> bool {
         let accumulates = |p| self.world.block(p) == OVERLAY_PEBBLES && self.world.meta(p) < 2;
@@ -609,13 +720,6 @@ impl Sim {
         true
     }
 
-    pub(super) fn has_pebble_support(&self, pos: BlockPos) -> bool {
-        let below = pos.offset(Direction::Down);
-        let id = self.world.block(below);
-        self.world.blocks.is_solid(id)
-            && (!block_props::is_slab(id) || self.world.meta(below) & 3 != 0)
-    }
-
     pub(super) fn placement_face(&self, face: Direction, rotation: u8) -> Direction {
         let pitch = self
             .placement_rotation
@@ -644,6 +748,15 @@ impl Sim {
             }
         }
     }
+
+    fn placement_blocked(&self, pos: BlockPos, id: u16, meta: u8) -> bool {
+        if !self.world.blocks.is_collidable(id) {
+            return false;
+        }
+        let bounds = physics::bounds_at(&self.world, pos, id, meta);
+        bounds.intersects(&self.player.bounds()) || self.entities.blocks_placement(&bounds)
+    }
+
     pub(super) fn place_held_block(
         &mut self,
         hit: RaycastHit,
@@ -651,15 +764,19 @@ impl Sim {
         events: &mut Vec<SimEvent>,
     ) {
         let p = hit.pos;
-        let meta = self.world.meta(p);
         if matches!(stack.id, 16451 | 16549) {
             self.place_sign(hit, stack, events);
             return;
         }
-        let Some(mut id) = placed_block(&self.registry, stack.id) else {
+        let Some(mut id) =
+            Self::attachment_block(stack.id).or_else(|| placed_block(&self.registry, stack.id))
+        else {
             return;
         };
         if id == AIR || !self.world.blocks.palette.contains(&id) {
+            return;
+        }
+        if self.place_layer_item(hit, stack, id, events) {
             return;
         }
         if (590..=599).contains(&id) {
@@ -667,51 +784,87 @@ impl Sim {
         }
         let hit_y = self.player.eye().y + self.player.look().y * hit.distance - f64::from(p.y);
         let data = stack.meta as u8;
-        if id == self.world.block(p)
-            && block_props::is_slab(id)
-            && meta & !3 == data
-            && ((meta & 3 == 0 && hit_y >= 0.5 - 1. / 4096.)
-                || (meta & 3 == 2 && hit_y <= 0.5 + 1. / 4096.))
-        {
-            if !physics::bounds_at(&self.world, p, id, data | 1).intersects(&self.player.bounds()) {
-                self.world.set_block(p, id, data | 1);
-                if !self.player.creative {
-                    self.inventory.take_one();
-                }
-                events.push(SimEvent::BlockPlaced { pos: p, id });
-            }
-            return;
-        }
-        // IPlaceable shifts out of sugarcane, which lacks PLACE_OVERWRITES.
-        let q = if self.world.block(p) != SUGARCANE
-            && self.world.blocks.is_replaceable(self.world.block(p))
-        {
+        let q = if self.world.block(p) != id && self.can_place_inside(p) {
             p
         } else {
             p.offset(hit.face)
         };
-        if !self.world.contains(q)
-            || !self.world.blocks.is_replaceable(self.world.block(q))
+        if block_props::is_slab(id)
+            && let Some(target) = [p, q].into_iter().find(|&pos| {
+                let meta = self.world.meta(pos);
+                let y = hit_y - f64::from(pos.y - p.y);
+                self.world.block(pos) == id
+                    && meta & !3 == data
+                    && ((meta & 3 == 0 && y > 0.5 - 1. / 4096.)
+                        || (meta & 3 == 2 && y < 0.5 + 1. / 4096.))
+            })
+        {
+            if !self.placement_blocked(target, id, data | 1)
+                && self.world.set_block(target, id, data | 1)
+            {
+                if !self.player.creative {
+                    self.inventory.take_one();
+                }
+                events.push(SimEvent::BlockPlaced { pos: target, id });
+            }
+            return;
+        }
+        if self.place_climbable(hit, stack, id, events) {
+            return;
+        }
+        if Self::specimen_item(id).is_some() {
+            let pos = if self.can_place_inside(p) {
+                p
+            } else {
+                p.offset(hit.face)
+            };
+            if self.can_place_inside(pos)
+                && !self.placement_blocked(pos, id, self.world.meta(pos))
+                && let Some(meta) = self.specimen_mount(pos, hit.face, hit_y)
+                && self.world.set_block(pos, id, meta)
+            {
+                if !self.player.creative {
+                    self.inventory.take_one();
+                }
+                events.push(SimEvent::BlockPlaced { pos, id });
+            }
+            return;
+        }
+        if !self.can_place_inside(q)
             || (id == SUGARCANE && !self.cane_can_stay(q))
+            || (id == CACTUS && !self.cactus_can_stay(q))
+            || (id == 874 && !self.jar_has_support(q))
+            || (matches!(id, CAKE | PUMPKIN_PIE) && !self.edible_has_support(q))
         {
             return;
         }
-        let yaw = self
+        let [yaw, pitch] = self
             .placement_rotation
-            .map_or(self.player.yaw, |lock| lock[0]);
+            .unwrap_or([self.player.yaw, self.player.pitch]);
         let rotation = ((yaw / 90.).round() as i32).rem_euclid(4) as u8;
+        let heading = (-f64::from(yaw) / 90. + 0.5).floor() as i32;
+        let horizontal = [
+            Direction::South,
+            Direction::East,
+            Direction::North,
+            Direction::West,
+        ][heading.rem_euclid(4) as usize];
         let upper = hit.face == Direction::Down
             || (Direction::HORIZONTAL.contains(&hit.face) && hit_y > 0.5);
         let place_face = self.placement_face(hit.face, rotation);
         let meta = match id {
-            280..=287 => {
-                data & !12
-                    | match place_face {
-                        Direction::East | Direction::West => 4,
-                        Direction::North | Direction::South => 8,
-                        _ => 0,
-                    }
-            }
+            20 | 280..=287 | 771 | 772 | 1072 => match place_face {
+                Direction::North | Direction::South => 1,
+                Direction::East | Direction::West => 2,
+                _ => 0,
+            },
+            90 | 91 => (data & !3) | [2, 1, 0, 3][heading.rem_euclid(4) as usize],
+            WORKBENCH => horizontal.opposite() as u8,
+            261 => match pitch {
+                p if p < -45.0 => Direction::Down as u8,
+                p if p > 45.0 => Direction::Up as u8,
+                _ => horizontal.opposite() as u8,
+            },
             id if block_props::is_slab(id) => data & !3 | if upper { 2 } else { 0 },
             id if block_props::is_stairs(id) => {
                 (data & 0xf0) | [2, 1, 3, 0][rotation as usize] | if upper { 8 } else { 0 }
@@ -727,9 +880,15 @@ impl Sim {
                     })
                     | if upper { 8 } else { 0 }
             }
+            TORCH_COAL => {
+                let Some(orientation) = self.coal_torch_placement(q, hit.face) else {
+                    return;
+                };
+                orientation
+            }
             id if matches!(
                 id,
-                TORCH_COAL | REDSTONE_TORCH_ACTIVE | REDSTONE_TORCH_IDLE | LEVER_COBBLE_STONE
+                REDSTONE_TORCH_ACTIVE | REDSTONE_TORCH_IDLE | LEVER_COBBLE_STONE
             ) || block_props::is_button(id) =>
             {
                 if !self.world.blocks.is_solid(self.world.block(p)) {
@@ -787,14 +946,28 @@ impl Sim {
                     }
             }
             610 => rotation,
-            70 if hit.face.is_horizontal() && self.world.blocks.is_solid(self.world.block(p)) => {
-                hit.face as u8
-            }
-            70 => return,
             512 => rotation & 1,
-            550 => (hit.face as u8) << 1,
+            550 => {
+                let direction = match self.placement_rotation {
+                    Some([_, pitch]) if pitch < -45. => Direction::Up,
+                    Some([_, pitch]) if pitch > 45. => Direction::Down,
+                    Some([yaw, _]) => {
+                        let turns = (-f64::from(yaw) / 90. + 0.5).floor() as i32;
+                        [
+                            Direction::South,
+                            Direction::East,
+                            Direction::North,
+                            Direction::West,
+                        ][turns.rem_euclid(4) as usize]
+                    }
+                    None => hit.face.opposite(),
+                };
+                ((direction as u8) << 1) | u8::from(redstone::powered(&self.world, q))
+            }
             REPEATER_IDLE | REPEATER_ACTIVE => (rotation + 2) & 3,
-            290..=300 => data | 1,
+            290..=300 => 1,
+            310..=323 | MUSHROOM_BROWN | MUSHROOM_RED => 128,
+            330..=335 => data | 128,
             id if redstone::plate(id) => (hit.face.opposite() as u8) << 1 | data & 0xf0,
             500 | 520 | 521 | 561 | DISPENSER => {
                 place_face as u8
@@ -812,10 +985,6 @@ impl Sim {
             790..=793 | 660..=663 | 670..=671 => [2, 5, 3, 4][rotation as usize],
             _ => stack.meta as u8,
         };
-        let collides = |p, id| {
-            self.world.blocks.is_collidable(id)
-                && physics::bounds_at(&self.world, p, id, meta).intersects(&self.player.bounds())
-        };
         if matches!(id, CAKE | PUMPKIN_PIE)
             && !self
                 .world
@@ -824,7 +993,7 @@ impl Sim {
         {
             return;
         }
-        if collides(q, id) {
+        if self.placement_blocked(q, id, meta) {
             return;
         }
         if (590..=599).contains(&id) {
@@ -835,7 +1004,7 @@ impl Sim {
                     .world
                     .blocks
                     .is_solid(self.world.block(q.offset(Direction::Down)))
-                || collides(up, id + 1)
+                || self.placement_blocked(up, id + 1, meta)
             {
                 return;
             }
@@ -843,20 +1012,16 @@ impl Sim {
         }
         if id == 610 {
             let h = q.offset(redstone::repeater_input(meta));
-            if !self.world.blocks.is_replaceable(self.world.block(h))
-                || ![q, h].into_iter().all(|b| {
-                    self.world.contains(b)
-                        && self
-                            .world
-                            .blocks
-                            .is_solid(self.world.block(b.offset(Direction::Down)))
-                })
+            if !self.world.contains(h)
+                || !self.world.blocks.is_replaceable(self.world.block(h))
+                || self.placement_blocked(h, id, meta | 8)
             {
                 return;
             }
             self.world.set_block(h, id, meta | 8);
         }
         if self.world.set_block(q, id, meta) {
+            self.update_placed_pumice(q, id);
             if (540..=542).contains(&id) {
                 redstone::place_track(&mut self.world, q);
             }

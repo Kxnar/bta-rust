@@ -30,6 +30,15 @@ impl Entities {
     }
 }
 impl Entity<WorldEntityKind> {
+    fn arrow_impact_sound(&mut self, position: DVec3) -> EntitySound {
+        EntitySound {
+            key: "random.drr",
+            position,
+            volume: 1.0,
+            pitch: 1.2 / (self.rng.next_float() * 0.2 + 0.9),
+        }
+    }
+
     pub(in crate::entities) fn init_arrow_rotation(&mut self) {
         let v = self.velocity;
         self.state.yaw = v.x.atan2(v.z).to_degrees() as f32;
@@ -117,7 +126,10 @@ pub(super) fn tick_projectile(
     let strike =
         if let Some(distance) = player_hit.filter(|d| actor.is_none_or(|(a, _, _)| *d <= a)) {
             let before = player.health;
-            player.damage(damage);
+            let accepted = player.damage(damage);
+            if arrow && accepted {
+                effects.sounds.push(e.arrow_impact_sound(p));
+            }
             if player.health < before
                 && let Some(id) = owner
                 && let Some((_, species, _)) = targets.iter().find(|(i, _, _)| *i == id)
@@ -126,9 +138,15 @@ pub(super) fn tick_projectile(
             }
             Some(distance)
         } else if let Some((distance, id, k)) = actor {
-            effects
-                .hits
-                .push((id, k, damage, dir * 0.4, owner == Some(0)));
+            effects.hits.push(HitEffect {
+                id,
+                species: k,
+                damage,
+                push: dir * 0.4,
+                from_player: owner == Some(0),
+                sound: (arrow && (kind != FlamingArrow || k != MobSpecies::ZombiePigman))
+                    .then(|| e.arrow_impact_sound(p)),
+            });
             Some(distance)
         } else {
             None
@@ -148,6 +166,25 @@ pub(super) fn tick_projectile(
         return true;
     }
     if strike.is_some() || block.is_some() {
+        if arrow && strike.is_none() {
+            // The callback sounds before the grounded arrow advances to the hit.
+            let motion = (dir * reach).as_vec3().as_dvec3();
+            let speed = f64::from(motion.length() as f32);
+            let origin = if speed == 0.0 {
+                p
+            } else {
+                p - motion / speed * 0.05
+            };
+            if kind == FlamingArrow {
+                effects.sounds.push(EntitySound {
+                    key: "random.fizz",
+                    position: origin,
+                    volume: 0.1,
+                    pitch: e.rng.next_float() * 1.4 + 0.8,
+                });
+            }
+            effects.sounds.push(e.arrow_impact_sound(origin));
+        }
         e.state.position += dir * strike.unwrap_or(reach);
         if kind == Egg && e.rng.next_int_bounded(8) == 0 {
             let count = if e.rng.next_int_bounded(32) == 0 {
@@ -266,5 +303,115 @@ mod tests {
             &mut TickEffects::default()
         ));
         assert_eq!(player.health, before);
+    }
+}
+
+#[cfg(test)]
+mod impact_audio_tests {
+    use super::*;
+
+    #[test]
+    fn impact_audio_against_the_player_requires_an_accepted_hit() {
+        let mut world = World::new(887, crate::WorldType::Empty);
+        world.ensure_chunk(ChunkPos::default()).unwrap();
+        let origin = DVec3::new(5.5, 10.25, 5.25);
+        for protected in [false, true] {
+            let mut player = crate::Player::new(DVec3::new(6.5, 10.0, origin.z));
+            if protected {
+                assert!(player.damage(5));
+            }
+            let mut arrow = Entity::new(2, WorldEntityKind::Arrow, origin, DVec3::X);
+            arrow.original.insert("BtaRustOwner".into(), Tag::Long(99));
+            let mut effects = TickEffects::default();
+            tick_projectile(&mut arrow, &world, &mut player, &[], &mut effects);
+            assert_eq!(effects.sounds.len(), usize::from(!protected));
+            if let Some(cue) = effects.sounds.first() {
+                assert_eq!(cue.key, "random.drr");
+                assert_eq!(cue.position, origin);
+            }
+        }
+    }
+
+    #[test]
+    fn impact_audio_follows_the_arrow_callback() {
+        for (name, kind) in [
+            ("normal", WorldEntityKind::Arrow),
+            ("gold", WorldEntityKind::GoldenArrow),
+            ("purple", WorldEntityKind::PurpleArrow),
+            ("flaming", WorldEntityKind::FlamingArrow),
+        ] {
+            for player_owned in [false, true] {
+                for diagonal in [false, true] {
+                    for outcome in ["wall", "accepted", "rejected"] {
+                        let mut world = World::new(887, crate::WorldType::Empty);
+                        world.ensure_chunk(ChunkPos::default()).unwrap();
+                        let mut entities = Entities::default();
+                        if outcome == "wall" {
+                            world.set_block(BlockPos { x: 6, y: 10, z: 5 }, crate::ids::STONE, 0);
+                        } else {
+                            entities.spawn(
+                                EntityKind::Passive(MobKind::Cow),
+                                DVec3::new(6.45, 9.8, 5.4),
+                                DVec3::ZERO,
+                            );
+                            if outcome == "rejected" {
+                                entities.list[0].state.hurt_ticks = 10;
+                            }
+                        }
+                        let pos = DVec3::new(5.5, 10.25, 5.25);
+                        let motion = if diagonal {
+                            DVec3::new(1., 0.25, 0.5)
+                        } else {
+                            DVec3::X
+                        };
+                        let arrow = entities.spawn_extended(kind, pos, motion);
+                        let e = entities.extra.last_mut().unwrap();
+                        e.rng = JavaRandom::new(887);
+                        e.original.insert(
+                            "BtaRustOwner".into(),
+                            Tag::Long(if player_owned { 0 } else { 99 }),
+                        );
+                        let mut player = crate::Player::new(DVec3::new(12., 10., 12.));
+                        entities.tick_extra(&mut world, &mut player, 0);
+                        let cues: Vec<_> = entities
+                            .sounds
+                            .iter()
+                            .filter(|sound| matches!(sound.key, "random.drr" | "random.fizz"))
+                            .collect();
+                        let label = format!("{name}.{player_owned}.{diagonal}.{outcome}");
+                        if cues.is_empty() {
+                            println!("arrow {label} silent");
+                        }
+                        for cue in &cues {
+                            println!(
+                                "arrow {label} {} {} {} {:.9} {:.9} {:.9}",
+                                cue.key,
+                                cue.volume.to_bits(),
+                                cue.pitch.to_bits(),
+                                cue.position.x,
+                                cue.position.y,
+                                cue.position.z
+                            );
+                        }
+                        assert_eq!(
+                            cues.iter()
+                                .filter(|sound| sound.key == "random.drr")
+                                .count(),
+                            usize::from(outcome != "rejected")
+                        );
+                        entities.begin_tick();
+                        if entities.entity_position(arrow).is_some() {
+                            entities.tick_extra(&mut world, &mut player, 0);
+                            assert!(
+                                !entities
+                                    .sounds
+                                    .iter()
+                                    .any(|sound| sound.key == "random.drr")
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 }

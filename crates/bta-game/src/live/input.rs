@@ -2,7 +2,7 @@
 
 use super::LiveApp;
 use crate::config::DEBUG_CHORDS;
-use crate::gui::{Screen, achievements::Trigger, menu::MenuKind, screen_for_action, stack_name};
+use crate::gui::{Screen, menu::MenuKind, screen_for_action, stack_name};
 use bta_world::InputCommand;
 use std::time::{Duration, Instant};
 use winit::{
@@ -14,8 +14,6 @@ use winit::{
 /// `KEY_FLY`: a Left-Ctrl tap shorter than this toggles creative flight; longer
 /// holds (with the wheel) adjust the flight speed instead.
 const FLY_TAP: Duration = Duration::from_millis(400);
-/// Ticks between repeated item uses while the use button is held.
-pub(super) const USE_REPEAT_TICKS: u32 = 4;
 const MOUSE_KEYS: [&str; 5] = [
     "MouseLeft",
     "MouseRight",
@@ -43,6 +41,9 @@ impl LiveApp {
         }
         let Some(w) = &self.window else { return };
         if grab {
+            if let Some(session) = &mut self.session {
+                session.click_timer = 10_004;
+            }
             let locked = w.set_cursor_grab(CursorGrabMode::Locked);
             if locked.is_err()
                 && let Err(e) = w.set_cursor_grab(CursorGrabMode::Confined)
@@ -51,6 +52,10 @@ impl LiveApp {
             }
             w.set_cursor_visible(false);
         } else {
+            if let Some(session) = &mut self.session {
+                session.attack_edge = false;
+                session.use_edge = false;
+            }
             let _ = w.set_cursor_grab(CursorGrabMode::None);
             w.set_cursor_visible(true);
             if let Some(r) = &self.renderer {
@@ -115,14 +120,14 @@ impl LiveApp {
                 && std::mem::take(&mut self.debug_pressed)
                 && self.gui.in_game()
             {
-                let shift = self.keys.contains(&KeyCode::ShiftLeft)
-                    || self.keys.contains(&KeyCode::ShiftRight);
-                let option = if shift {
+                let control = self.keys.contains(&KeyCode::ControlLeft)
+                    || self.keys.contains(&KeyCode::ControlRight);
+                let option = if control {
                     "show_frame_times"
                 } else {
                     "show_debug_screen"
                 };
-                self.toggle_debug_option(option, false);
+                self.toggle_debug_option(option, None, false);
             }
             if name == self.launcher.config.key_for("fly")
                 && let Some(s) = &mut self.session
@@ -135,13 +140,15 @@ impl LiveApp {
             }
             return;
         }
-        match code {
-            KeyCode::Backspace => self.input.backspace = true,
-            KeyCode::Enter | KeyCode::NumpadEnter => self.input.enter = true,
-            KeyCode::Tab => self.input.tab = true,
-            KeyCode::ArrowUp => self.input.key_up = true,
-            KeyCode::ArrowDown => self.input.key_down = true,
-            _ => {}
+        if self.gui.top() != Some(&Screen::Chat) {
+            match code {
+                KeyCode::Backspace => self.input.backspace = true,
+                KeyCode::Enter | KeyCode::NumpadEnter => self.input.enter = true,
+                KeyCode::Tab => self.input.tab = true,
+                KeyCode::ArrowUp => self.input.key_up = true,
+                KeyCode::ArrowDown => self.input.key_down = true,
+                _ => {}
+            }
         }
         if repeat {
             if self.gui.top() == Some(&Screen::HudEditor)
@@ -167,6 +174,10 @@ impl LiveApp {
                 ) => {}
                 Some(Screen::Controls | Screen::Options)
                     if self.gui.options.rebinding.is_some() => {}
+                Some(Screen::Controls | Screen::Options) => {
+                    self.gui.pop();
+                    self.apply_pending_asset_packs();
+                }
                 Some(Screen::SoundTest) => {
                     self.audio.preview(None);
                     self.gui.pop();
@@ -220,6 +231,9 @@ impl LiveApp {
             }
         }
         if self.typing() {
+            if name == self.launcher.config.key_for("screenshot") {
+                self.screenshot = true;
+            }
             return;
         }
         if in_game {
@@ -234,10 +248,26 @@ impl LiveApp {
             {
                 self.debug_pressed = false;
                 match action {
-                    "collision_boxes" => self.toggle_debug_option("show_collision_boxes", false),
-                    "chunk_borders" => self.toggle_debug_option("show_chunk_borders", false),
-                    "pause_focus" => self.toggle_debug_option("pause_on_lost_focus", true),
-                    "item_debug_info" => self.toggle_debug_option("show_item_debug_info", false),
+                    "collision_boxes" => self.toggle_debug_option(
+                        "show_collision_boxes",
+                        Some("options.showCollisionBoxes"),
+                        false,
+                    ),
+                    "chunk_borders" => self.toggle_debug_option(
+                        "show_chunk_borders",
+                        Some("options.showChunkBorders"),
+                        false,
+                    ),
+                    "pause_focus" => self.toggle_debug_option(
+                        "pause_on_lost_focus",
+                        Some("options.pauseOnLostFocus"),
+                        true,
+                    ),
+                    "item_debug_info" => self.toggle_debug_option(
+                        "show_item_debug_info",
+                        Some("options.showItemDebugInfo"),
+                        false,
+                    ),
                     "clear_chat" => self.gui.chat.log.clear(),
                     "debug_texture_atlas" => self.gui.push(Screen::TextureViewer),
                     "debug_texture_layer" => self.gui.debug_viewers.next_texture_layer(),
@@ -247,9 +277,14 @@ impl LiveApp {
                         }
                         self.gui.set_status("Reloaded chunk meshes");
                     }
+                    "debug_reload_client" => self.reload_client_resources(),
                     "debug_smooth_lighting" => {
                         self.launcher.config.smooth_lighting =
                             !self.launcher.config.smooth_lighting;
+                        self.show_debug_option_feedback(
+                            "options.ambientOcclusion",
+                            self.launcher.config.smooth_lighting,
+                        );
                         self.apply_renderer_config();
                         if let Some(session) = &mut self.session {
                             session.sim.world.invalidate_all_sections();
@@ -258,11 +293,23 @@ impl LiveApp {
                             self.gui.set_status(format!("saving options failed: {e:#}"));
                         }
                     }
-                    "debug_shortcuts" => {
-                        self.gui.open_options(crate::gui::options::Page::Debug);
+                    "debug_lightmap" => self.toggle_debug_lightmap(),
+                    "debug_fullbright" => {
+                        if self.session.as_ref().is_some_and(|session| session.cheats) {
+                            self.fullbright = !self.fullbright;
+                        }
+                        let value = if self.fullbright { "On" } else { "Off" };
+                        self.gui
+                            .hud
+                            .show_option_feedback(format!("Fullbright: {value}"));
                     }
+                    "debug_shortcuts" => self.show_debug_shortcuts(),
                     _ => self.key_action(action, true),
                 }
+                return;
+            }
+            if self.held("debug") {
+                self.debug_pressed = false;
                 return;
             }
         }
@@ -280,13 +327,61 @@ impl LiveApp {
         }
     }
 
-    fn toggle_debug_option(&mut self, key: &str, default: bool) {
+    fn toggle_debug_option(&mut self, key: &str, label: Option<&str>, default: bool) {
         let config = &mut self.launcher.config;
         let on = !config.option_switch(key, default);
         config.extra.insert(key.into(), f32::from(u8::from(on)));
+        if let Some(label) = label {
+            self.show_debug_option_feedback(label, on);
+        }
         if let Err(e) = self.launcher.save_config() {
             self.gui.set_status(format!("saving options failed: {e:#}"));
         }
+    }
+
+    fn show_debug_option_feedback(&mut self, label: &str, on: bool) {
+        let lang = &self.assets.lang;
+        let name = lang.translate(label);
+        let value = lang.translate(if on { "options.on" } else { "options.off" });
+        self.gui
+            .hud
+            .show_option_feedback(format!("{name}: {value}"));
+    }
+
+    fn toggle_debug_lightmap(&mut self) {
+        let config = &mut self.launcher.config;
+        config.colorized_lightmap = !config.colorized_lightmap;
+        let style = if config.colorized_lightmap {
+            "Colored"
+        } else {
+            "Gray"
+        };
+        self.gui
+            .hud
+            .show_option_feedback(format!("Lightmap: {style}"));
+        self.apply_renderer_config();
+        if let Err(error) = self.launcher.save_config() {
+            self.gui
+                .set_status(format!("saving options failed: {error:#}"));
+        }
+    }
+
+    fn show_debug_shortcuts(&mut self) {
+        use crate::config::{KEYBINDS, key_display};
+        let config = &self.launcher.config;
+        let debug = key_display(config.key_for("debug"));
+        let mut chords: Vec<_> = KEYBINDS
+            .iter()
+            .filter(|(action, _, _)| DEBUG_CHORDS.contains(action) && *action != "debug_shortcuts")
+            .map(|(action, label, _)| (key_display(config.key_for(action)), label))
+            .collect();
+        chords.sort_by(|a, b| a.0.cmp(&b.0));
+        self.gui.chat_line("§eKeyboard shortcuts: ");
+        for (key, label) in chords {
+            self.gui.chat_line(format!("{debug} + {key}: {label}"));
+        }
+        let release = key_display(config.key_for("release_cursor"));
+        self.gui.chat_line(format!("{release}: Release Cursor"));
     }
 
     pub(super) fn key_action(&mut self, action: &str, in_game: bool) {
@@ -302,6 +397,24 @@ impl LiveApp {
             return;
         }
         match action {
+            "release_cursor" if in_game => {
+                self.cursor_released = true;
+                self.set_grab(false);
+            }
+            "toggle_frame_limit" if in_game => {
+                let config = &mut self.launcher.config;
+                let vsync = config.vsync || self.cli.as_ref().is_some_and(|options| options.vsync);
+                if let Some(options) = &mut self.cli {
+                    options.vsync = false;
+                }
+                config.vsync = !vsync;
+                config.extra.insert("fps_limit".to_owned(), 0.0);
+                self.apply_renderer_config();
+                if let Err(error) = self.launcher.save_config() {
+                    self.gui
+                        .set_status(format!("saving options failed: {error:#}"));
+                }
+            }
             "attack" if in_game => {
                 if let Some(s) = &mut self.session {
                     s.attack_edge = true;
@@ -310,7 +423,6 @@ impl LiveApp {
             "interact" if in_game => {
                 if let Some(s) = &mut self.session {
                     s.use_edge = true;
-                    s.use_timer = USE_REPEAT_TICKS;
                 }
             }
             "pick_block" if in_game => self.queue_pick_block(),
@@ -322,12 +434,22 @@ impl LiveApp {
                     s.pitch = 0.0;
                 }
             }
-            "cinematic_camera" if in_game => self.toggle_debug_option("cinematic", false),
+            "cinematic_camera" if in_game => self.toggle_debug_option("cinematic", None, false),
             "statistics" if in_game => self.gui.push(Screen::Stats),
             "toggle_info_overlay" if in_game => {
-                let overlays = &mut self.launcher.config.overlays;
-                let show = !overlays.iter().any(|enabled| *enabled);
-                overlays.fill(show);
+                if self.keys.contains(&KeyCode::ControlLeft)
+                    || self.keys.contains(&KeyCode::ControlRight)
+                {
+                    let config = &mut self.launcher.config;
+                    let mode = config.option_value("overlay_mode", 0.0) as u8;
+                    config
+                        .extra
+                        .insert("overlay_mode".into(), f32::from((mode % 3 + 1) % 3));
+                } else {
+                    let overlays = &mut self.launcher.config.overlays;
+                    let show = !overlays.iter().any(|enabled| *enabled);
+                    overlays.fill(show);
+                }
             }
             "toggle_fog" if in_game => {
                 let reverse = self.keys.contains(&KeyCode::ShiftLeft)
@@ -343,7 +465,16 @@ impl LiveApp {
                 self.launcher.config.gamma = cycle_gamma(self.launcher.config.gamma, reverse);
             }
             "lock_rotation" if in_game => {
-                if let Some(s) = &mut self.session {
+                if self.keys.contains(&KeyCode::ControlLeft)
+                    || self.keys.contains(&KeyCode::ControlRight)
+                {
+                    let config = &mut self.launcher.config;
+                    let mode = config.option_value("rotation_overlay_mode", 0.0) as u8;
+                    config.extra.insert(
+                        "rotation_overlay_mode".into(),
+                        f32::from((mode % 4 + 1) % 4),
+                    );
+                } else if let Some(s) = &mut self.session {
                     s.sim.placement_rotation = if s.sim.placement_rotation.is_some() {
                         None
                     } else {
@@ -404,11 +535,16 @@ impl LiveApp {
                 if self.gui.top() == Some(&Screen::Inventory)
                     && self.gui.slots.hover_item.is_some() =>
             {
-                if let (Some(it), Some(s)) = (self.gui.slots.hover_item, &self.session) {
+                if let (Some(it), Some(s)) = (self.gui.slots.hover_item, &mut self.session) {
                     let name = stack_name(&self.assets, it.id, it.meta);
                     let reg = s.sim.registry.clone();
-                    self.gui
-                        .guide_lookup(&reg, name, it.id, action == "show_usage");
+                    if self
+                        .gui
+                        .guide_lookup(&reg, name, it.id, action == "show_usage")
+                    {
+                        s.sim.award("open_guidebook");
+                        self.gui.achievements.collect_sim_progress(&mut s.sim);
+                    }
                 }
             }
             "perspective" if in_game => {
@@ -431,7 +567,13 @@ impl LiveApp {
             }
             "drop" => {
                 if in_game {
-                    self.queue(InputCommand::DropItem);
+                    let whole = self.keys.contains(&KeyCode::ControlLeft)
+                        || self.keys.contains(&KeyCode::ControlRight);
+                    self.queue(if whole {
+                        InputCommand::DropStack
+                    } else {
+                        InputCommand::DropItem
+                    });
                 } else if self.gui.top() == Some(&Screen::Inventory) {
                     self.input.drop_key = true;
                 }
@@ -440,16 +582,23 @@ impl LiveApp {
                 if let Some(screen) = screen_for_action(action) {
                     // The key's own character must not land in the chat line.
                     self.input.text.clear();
+                    if screen == Screen::Chat {
+                        self.input.chat_edits.clear();
+                        self.input.backspace = false;
+                        self.input.enter = false;
+                        self.input.tab = false;
+                        self.input.key_up = false;
+                        self.input.key_down = false;
+                    }
                     if action == "command" {
                         self.gui.chat.input = "/".into();
                     } else if action == "chat" {
                         self.gui.chat.input.clear();
                     }
                     if screen == Screen::Guidebook {
-                        if let Some(s) = &self.session {
-                            self.gui
-                                .achievements
-                                .trigger(&s.sim.registry, Trigger::OpenGuidebook);
+                        if let Some(s) = &mut self.session {
+                            s.sim.award("open_guidebook");
+                            self.gui.achievements.collect_sim_progress(&mut s.sim);
                         }
                         self.gui.open_guidebook_cover();
                     } else {
@@ -474,14 +623,19 @@ impl LiveApp {
         }
     }
 
-    /// Creative middle click: pick the targeted block into the hotbar.
+    /// Middle click uses the pick ray rather than the normal interaction reach.
     fn queue_pick_block(&mut self) {
         if let Some(s) = &mut self.session
-            && s.sim.player.creative
-            && let Some(hit) = s.sim.target()
+            && let Some(hit) = s.sim.pick_target()
         {
-            let id = s.sim.world.block(hit.pos);
-            s.commands.push(InputCommand::PickCreative(id));
+            let control = self.keys.contains(&KeyCode::ControlLeft)
+                || self.keys.contains(&KeyCode::ControlRight);
+            if !control || !s.sim.player.creative || s.sim.world.container(hit.pos).is_none() {
+                let pos = hit.pos;
+                s.commands.push(InputCommand::PickBlock {
+                    pos: [pos.x, pos.y, pos.z],
+                });
+            }
         }
     }
 
@@ -492,7 +646,9 @@ impl LiveApp {
     }
 
     pub(super) fn select_hotbar(&mut self, i: u8) {
-        if let Some(s) = &mut self.session {
+        if let Some(s) = &mut self.session
+            && s.sim.player.held_object.is_none()
+        {
             s.hotbar = Some(i);
             s.commands.push(InputCommand::SelectHotbar(i));
         }
@@ -503,6 +659,10 @@ impl LiveApp {
         if let Some(index) = mouse_key_index(button) {
             self.mouse_keys[index] = pressed;
             if pressed {
+                if in_game && self.cursor_released && self.focused {
+                    self.cursor_released = false;
+                    self.set_grab(true);
+                }
                 self.input.key = Some(MOUSE_KEYS[index].into());
                 if matches!(self.gui.top(), Some(Screen::Controls | Screen::Options))
                     && self.gui.options.rebinding.is_some()
@@ -524,7 +684,19 @@ impl LiveApp {
             self.input.shift_drag_start = Some(self.input.mouse);
             self.input.shift_drag_path.clear();
         }
+        if pressed && button == MouseButton::Right && self.activator_menu_open() {
+            self.input.right_drag_start = Some(self.input.mouse);
+            self.input.right_drag_path.clear();
+        }
         self.ui_mouse_button(button, pressed);
+    }
+
+    pub(super) fn activator_menu_open(&self) -> bool {
+        self.gui.top() == Some(&Screen::Inventory)
+            && matches!(
+                self.gui.menu.kind,
+                crate::gui::menu::MenuKind::Tile(_, crate::gui::menu::TileUi::Activator)
+            )
     }
 
     pub(super) fn inventory_shift_held(&self) -> bool {
@@ -560,9 +732,14 @@ impl LiveApp {
         };
         let yaw = axis("look_right", "look_left");
         let pitch = axis("look_down", "look_up");
-        let sensitivity = ((self.launcher.config.mouse_sensitivity / 1.2).cbrt() - 0.2) / 0.6;
-        let speed = 150.0 * dt * (sensitivity + 0.5) * self.zoom.sensitivity();
+        let sensitivity = self.launcher.config.mouse_sensitivity_position();
         if let Some(s) = &mut self.session {
+            let speed = keyboard_look_speed(
+                dt,
+                sensitivity,
+                self.zoom.sensitivity(),
+                s.sim.player.crouched,
+            );
             turn(s, yaw * speed, pitch * speed, false);
         }
     }
@@ -580,11 +757,16 @@ impl LiveApp {
             && y != 0.0
             && let Some(s) = &mut self.session
         {
-            if ctrl && s.sim.player.creative {
-                let v = wheel_flight_speed(s.sim.player.flight_speed, y);
+            if ctrl && s.sim.player.flying {
+                let v = wheel_flight_speed(self.launcher.config.flight_speed, y);
                 s.commands.push(InputCommand::SetFlightSpeed(v));
                 if let Some((_, wheeled)) = &mut s.fly_press {
                     *wheeled = true;
+                }
+                self.launcher.config.flight_speed = v;
+                if let Err(error) = self.launcher.save_config() {
+                    self.gui
+                        .set_status(format!("saving options failed: {error:#}"));
                 }
             } else {
                 let cur = s.hotbar.unwrap_or(s.sim.inventory.selected) as i32;
@@ -697,6 +879,11 @@ fn is_fly_tap(held: Duration, wheeled: bool) -> bool {
     !wheeled && held < FLY_TAP
 }
 
+fn keyboard_look_speed(dt: f32, sensitivity: f32, zoom: f32, sneaking: bool) -> f32 {
+    let speed = 150.0 * dt * (sensitivity + 0.5) * zoom;
+    if sneaking { speed * 0.5 } else { speed }
+}
+
 /// Physical key names are shared by live keyboard bindings and scenario input.
 pub(crate) fn hotbar_digit(key: &str) -> Option<u8> {
     match key.strip_prefix("Digit")?.as_bytes() {
@@ -720,12 +907,19 @@ pub(crate) fn wheel_flight_speed(speed: f32, scroll: f32) -> f32 {
     if scroll == 0.0 {
         return speed;
     }
-    (speed + 0.05 * scroll.signum()).clamp(0.0, 5.0)
+    (((speed * 20.0).round() + scroll.signum()) / 20.0).clamp(0.0, 5.0)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_look_halves_the_turn_when_sneaking() {
+        assert_eq!(keyboard_look_speed(1.0, 0.5, 1.0, false), 150.0);
+        assert_eq!(keyboard_look_speed(1.0, 0.5, 1.0, true), 75.0);
+        assert_eq!(keyboard_look_speed(1.0, 0.5, 0.25, true), 18.75);
+    }
 
     #[test]
     fn pinned_hotkeys_cycle_setting_steps() {

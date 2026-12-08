@@ -3,10 +3,10 @@
 use super::*;
 use crate::art::{self, ArtType, PAINTING_ITEM};
 use crate::entities::WorldEntityKind;
-use bta_core::nbt::NbtTag as Tag;
+use bta_core::nbt::{Compound, NbtTag as Tag};
 
 /// `EntityPainting` wall offset from the clicked block's centre.
-const WALL_OFFSET: f64 = 0.53;
+const WALL_OFFSET: f64 = 0.53_f32 as f64;
 
 /// `EntityPainting.getOffset`: 32/64-unit spans are shifted half a block.
 fn span_offset(units: u8) -> f64 {
@@ -53,7 +53,7 @@ pub(crate) fn painting_box(p: DVec3, dir: u8, art: &ArtType) -> Aabb {
     let (hw, hh, t) = (
         f64::from(art.width) / 32.0,
         f64::from(art.height) / 32.0,
-        1.0 / 32.0,
+        0.5 / 32.0 + f64::from(0.01_f32),
     );
     let (hx, hz) = if dir.is_multiple_of(2) {
         (hw, t)
@@ -68,6 +68,66 @@ pub(crate) fn painting_box(p: DVec3, dir: u8, art: &ArtType) -> Aabb {
         min_z: p.z - hz,
         max_z: p.z + hz,
     }
+}
+
+pub(crate) fn painting_has_wall(world: &World, p: DVec3, dir: u8, art: &ArtType) -> bool {
+    let bounds = painting_box(p, dir, art);
+    let (width, height) = art.blocks();
+    let normal = painting_normal(dir);
+    let along = if dir.is_multiple_of(2) {
+        DVec3::X
+    } else {
+        DVec3::Z
+    };
+    for x in 0..width {
+        for y in 0..height {
+            let cell = p
+                + along * (f64::from(x) - f64::from(width - 1) / 2.0)
+                + DVec3::Y * (f64::from(y) - f64::from(height - 1) / 2.0);
+            let front = BlockPos::from_coords(cell.to_array());
+            let back = BlockPos::from_coords((cell - normal * 0.5).to_array());
+            if !world.blocks.material_is_solid(world.block(back)) {
+                return false;
+            }
+            if world.blocks.is_opaque(world.block(front)) {
+                let mut intersects = false;
+                physics::visit_collision_boxes(world, front, |shape| {
+                    intersects |= shape.intersects(&bounds);
+                });
+                if intersects {
+                    return false;
+                }
+            }
+        }
+    }
+    true
+}
+
+pub(crate) fn painting_normal(dir: u8) -> DVec3 {
+    match dir {
+        0 => DVec3::NEG_Z,
+        1 => DVec3::NEG_X,
+        2 => DVec3::Z,
+        _ => DVec3::X,
+    }
+}
+
+pub(crate) fn painting_border(data: &Compound) -> Option<ItemStack> {
+    if data.get("itemExists") != Some(&Tag::Byte(1)) {
+        return None;
+    }
+    let Some(Tag::Int(id)) = data.get("itemID") else {
+        return None;
+    };
+    let meta = match data.get("itemMeta") {
+        Some(Tag::Int(meta)) => i16::from(*meta as u8),
+        _ => 0,
+    };
+    (*id != 0).then_some(ItemStack {
+        id: *id as u16,
+        count: 1,
+        meta,
+    })
 }
 
 impl Sim {
@@ -94,39 +154,12 @@ impl Sim {
     /// `EntityPainting.canStay` for a painting at `p` facing `dir`.
     pub(crate) fn painting_can_stay(&self, p: DVec3, dir: u8, art: &ArtType) -> bool {
         let bb = painting_box(p, dir, art);
-        let (wb, hb) = art.blocks();
-        let normal = match dir {
-            0 => DVec3::NEG_Z,
-            1 => DVec3::NEG_X,
-            2 => DVec3::Z,
-            _ => DVec3::X,
-        };
-        let along = if dir.is_multiple_of(2) {
-            DVec3::X
-        } else {
-            DVec3::Z
-        };
-        let floor = |v: DVec3| BlockPos::from_coords(v.to_array());
-        for i in 0..wb {
-            for j in 0..hb {
-                let cell = p
-                    + along * (f64::from(i) - f64::from(wb - 1) / 2.0)
-                    + DVec3::Y * (f64::from(j) - f64::from(hb - 1) / 2.0);
-                let front = floor(cell);
-                let back = floor(cell - normal * 0.5);
-                let blocks = &self.world.blocks;
-                if !blocks.is_solid(self.world.block(back))
-                    || blocks.is_collidable(self.world.block(front))
-                {
-                    return false;
-                }
-            }
-        }
-        !self
-            .entities
-            .painting_boxes()
-            .iter()
-            .any(|o| o.intersects(&bb))
+        painting_has_wall(&self.world, p, dir, art)
+            && !self
+                .entities
+                .painting_boxes()
+                .iter()
+                .any(|(_, other)| other.intersects(&bb))
     }
     /// `ItemPainting.onUseOnBlock`: hang the selected art on a lateral face.
     pub(super) fn place_painting(&mut self, hit: RaycastHit) -> bool {
@@ -157,5 +190,144 @@ impl Sim {
             self.inventory.take_one();
         }
         true
+    }
+
+    pub(super) fn use_painting(&mut self, id: u64) -> bool {
+        let held = self.inventory.held();
+        if held.is_some_and(|stack| {
+            !matches!(
+                (stack.id, stack.meta),
+                (
+                    16393 | 16394 | 16498 | DIAMOND | DUST_REDSTONE | 16512 | 16513 | 16555,
+                    0
+                ) | (16479, 4)
+            )
+        }) {
+            return false;
+        }
+        let Some(data) = self.entities.data_mut(id) else {
+            return false;
+        };
+        let old = painting_border(data);
+        if held.is_none() && old.is_none() {
+            return false;
+        }
+        data.insert("itemExists".into(), Tag::Byte(i8::from(held.is_some())));
+        if let Some(stack) = held {
+            data.insert("itemID".into(), Tag::Int(i32::from(stack.id)));
+            data.insert("itemMeta".into(), Tag::Int(i32::from(stack.meta)));
+            if !self.player.creative {
+                self.inventory.take_one();
+            }
+        } else {
+            data.remove("itemID");
+            data.remove("itemMeta");
+        }
+        if !self.player.creative
+            && let Some(old) = old
+            && self.inventory.insert(old, &self.registry) != 0
+            && held.is_some()
+        {
+            self.throw_player_stack(old);
+        }
+        true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture() -> (Sim, BlockPos, u64) {
+        let mut sim = Sim::new(World::new(555, WorldType::Flat)).unwrap();
+        let wall = BlockPos { x: 8, y: 14, z: 8 };
+        sim.world.set_block(wall, STONE, 0);
+        sim.inventory.slots[0] = Some(ItemStack::new(PAINTING_ITEM, 1));
+        assert!(sim.place_painting(RaycastHit {
+            pos: wall,
+            face: Direction::North,
+            distance: 2.0
+        }));
+        let id = sim
+            .extended_entities()
+            .find(|entity| entity.pose.kind == WorldEntityKind::Painting)
+            .unwrap()
+            .pose
+            .id;
+        (sim, wall, id)
+    }
+
+    fn painting_drops(sim: &Sim) -> Vec<ItemStack> {
+        sim.entities
+            .render_states()
+            .filter_map(|entity| match entity.kind {
+                EntityKind::Dropped(item) => Some(item),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn painting_loses_wall_support_on_its_one_hundred_and_first_tick() {
+        let (mut sim, wall, _) = fixture();
+        sim.world.set_block(wall, AIR, 0);
+        for _ in 0..100 {
+            sim.entities.tick_extra(&mut sim.world, &mut sim.player, 0);
+        }
+        assert!(
+            sim.extended_entities()
+                .any(|entity| entity.pose.kind == WorldEntityKind::Painting)
+        );
+        sim.entities.tick_extra(&mut sim.world, &mut sim.player, 0);
+        assert!(
+            !sim.extended_entities()
+                .any(|entity| entity.pose.kind == WorldEntityKind::Painting)
+        );
+        assert_eq!(painting_drops(&sim), [ItemStack::new(PAINTING_ITEM, 1)]);
+    }
+
+    #[test]
+    fn painting_border_replacement_returns_the_old_item_and_attack_drops_both() {
+        let (mut sim, _, id) = fixture();
+        let kind = WorldEntityKind::Painting;
+        sim.inventory.slots[0] = Some(ItemStack::new(STONE, 1));
+        assert!(!sim.use_actor(id, kind));
+        let iron = ItemStack::new(16393, 1);
+        let gold = ItemStack::new(16394, 1);
+        sim.inventory.slots[0] = Some(iron);
+        assert!(sim.use_actor(id, kind));
+        assert!(sim.inventory.held().is_none());
+        sim.inventory.slots[0] = Some(gold);
+        assert!(sim.use_actor(id, kind));
+        assert_eq!(sim.inventory.held(), Some(iron));
+        sim.inventory.slots[0] = None;
+        assert!(sim.use_actor(id, kind));
+        assert_eq!(sim.inventory.held(), Some(gold));
+        assert!(sim.use_actor(id, kind));
+        sim.attack_actor(id, kind);
+        assert_eq!(
+            painting_drops(&sim),
+            [ItemStack::new(PAINTING_ITEM, 1), gold]
+        );
+        let (mut sim, _, id) = fixture();
+        sim.player.creative = true;
+        sim.inventory.slots[0] = Some(gold);
+        assert!(sim.use_actor(id, kind));
+        assert_eq!(sim.inventory.held(), Some(gold));
+        sim.attack_actor(id, kind);
+        assert!(painting_drops(&sim).is_empty());
+    }
+
+    #[test]
+    fn replacing_a_painting_border_throws_the_old_item_when_the_inventory_is_full() {
+        let (mut sim, _, id) = fixture();
+        let kind = WorldEntityKind::Painting;
+        sim.inventory.slots[0] = Some(ItemStack::new(16393, 1));
+        assert!(sim.use_actor(id, kind));
+        sim.inventory.slots.fill(Some(ItemStack::new(STONE, 64)));
+        sim.inventory.slots[0] = Some(ItemStack::new(16394, 2));
+        assert!(sim.use_actor(id, kind));
+        assert_eq!(sim.inventory.held(), Some(ItemStack::new(16394, 1)));
+        assert_eq!(painting_drops(&sim), [ItemStack::new(16393, 1)]);
     }
 }

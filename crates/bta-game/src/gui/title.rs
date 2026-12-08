@@ -2,15 +2,15 @@
 //! World Settings and Asset Packs.
 
 use super::{
-    Action, DARK_GRAY, DOUBLE_CLICK, GRAY, GuiContext, GuiState, RED, Rgba, Screen, Ui, WHITE,
-    YELLOW, icon_button, sheets,
+    Action, DARK_GRAY, GRAY, GuiContext, GuiState, RED, Rgba, Screen, Ui, WHITE, YELLOW,
+    icon_button, sheets,
 };
 use crate::config::{PrismWorldSummary, WorldSummary};
 use bta_assets::PreparedAssets;
 use bta_render::UiSprite;
 use bta_world::WorldType;
 use std::path::PathBuf;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 /// Seconds each title backdrop is shown.
 const BACKDROP_SECONDS: f32 = 20.0;
@@ -18,6 +18,7 @@ const BACKDROP_FADE: f32 = 0.6;
 const SPLASH: Rgba = [0xFF, 0xFF, 0x00, 255];
 /// Shown when the prepared assets carry no `splashes.txt`.
 const FALLBACK_SPLASH: &str = "Better than Adventure!";
+const WORLD_DOUBLE_CLICK: Duration = Duration::from_millis(250);
 
 /// Title screen backdrop cycle and splash choice.
 #[derive(Clone, Debug)]
@@ -62,6 +63,22 @@ pub(crate) struct WorldListState {
     last_click: Option<(usize, Instant)>,
 }
 
+impl WorldListState {
+    fn move_selection(&mut self, up: bool, down: bool) {
+        let next = if up {
+            self.selected.and_then(|index| index.checked_sub(1))
+        } else if down {
+            Some(self.selected.map_or(0, |index| index + 1))
+        } else {
+            None
+        };
+        if let Some(index) = next.filter(|&index| index < self.native.len()) {
+            self.selected = Some(index);
+            self.selected_prism = None;
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct CreateForm {
     pub(crate) name: String,
@@ -73,7 +90,7 @@ pub(crate) struct CreateForm {
     /// `Survival`, `Creative`, `Hardcore`, `Adventure`.
     pub(crate) mode: u8,
     /// Placeholder seed shown in the empty Seed field (used when it stays empty).
-    pub(crate) seed_hint: i64,
+    pub(crate) seed_hint: Option<i64>,
     /// Game rules toggled on World Settings (`doDaylightCycle`, ...).
     pub(crate) rules: [bool; 4],
 }
@@ -88,26 +105,74 @@ impl Default for CreateForm {
             cheats: false,
             focus: 0,
             mode: 0,
-            seed_hint: 0,
+            seed_hint: None,
             rules: [true, true, true, true],
         }
     }
 }
 
-/// Seed text: integers are used as-is, anything else hashes like Java's `String.hashCode`.
-pub(crate) fn parse_seed(text: &str) -> Option<i64> {
-    let t = text.trim();
-    if t.is_empty() {
+impl CreateForm {
+    fn reroll_seed(&mut self, seed: i64) {
+        self.seed.clear();
+        self.seed_hint = Some(seed);
+    }
+}
+
+/// Seed text uses the generated seed when empty or numerically zero.
+fn parse_seed(text: &str) -> Option<i64> {
+    if text.is_empty() {
         return None;
     }
-    if let Ok(v) = t.parse::<i64>() {
-        return Some(v);
+    if let Some(value) = text
+        .parse::<i64>()
+        .ok()
+        .or_else(|| parse_non_ascii_number(text))
+    {
+        return (value != 0).then_some(value);
     }
     let mut h: i32 = 0;
-    for u in t.encode_utf16() {
+    for u in text.encode_utf16() {
         h = h.wrapping_mul(31).wrapping_add(i32::from(u));
     }
     Some(i64::from(h))
+}
+
+fn parse_non_ascii_number(text: &str) -> Option<i64> {
+    if text.is_ascii() {
+        return None;
+    }
+    // Long.parseLong uses Character.digit on UTF-16 units. These are the
+    // non-ASCII decimal zeroes in the Java 17 basic multilingual plane.
+    const ZEROES: [u16; 36] = [
+        0x0660, 0x06f0, 0x07c0, 0x0966, 0x09e6, 0x0a66, 0x0ae6, 0x0b66, 0x0be6, 0x0c66, 0x0ce6,
+        0x0d66, 0x0de6, 0x0e50, 0x0ed0, 0x0f20, 0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0,
+        0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0, 0xa900, 0xa9d0, 0xa9f0,
+        0xaa50, 0xabf0, 0xff10,
+    ];
+    let mut ascii = String::with_capacity(text.len());
+    let digits = text.strip_prefix(['+', '-']).unwrap_or(text);
+    if digits.len() < text.len() {
+        ascii.push(char::from(text.as_bytes()[0]));
+    }
+    for unit in digits.encode_utf16() {
+        let unit = if unit < 128 {
+            unit as u8
+        } else {
+            let index = ZEROES
+                .partition_point(|&zero| zero <= unit)
+                .checked_sub(1)?;
+            let digit = unit - ZEROES[index];
+            if digit >= 10 {
+                return None;
+            }
+            b'0' + digit as u8
+        };
+        if !unit.is_ascii_digit() {
+            return None;
+        }
+        ascii.push(char::from(unit));
+    }
+    ascii.parse().ok()
 }
 
 pub(crate) fn world_type_label(t: WorldType) -> &'static str {
@@ -294,6 +359,8 @@ impl GuiState {
 
     /// `ScreenSelectWorld`: native saves plus PrismLauncher BTA worlds to import.
     pub(super) fn world_list(&mut self, ui: &mut Ui<'_>, out: &mut Vec<Action>) {
+        self.worlds
+            .move_selection(ui.input.key_up, ui.input.key_down);
         let (lw, lh) = (ui.lw, ui.lh);
         let cx = (lw / 2.0).floor();
         ui.dirt_background();
@@ -359,7 +426,7 @@ impl GuiState {
                             && self
                                 .worlds
                                 .last_click
-                                .is_some_and(|(j, t)| j == i && t.elapsed() < DOUBLE_CLICK);
+                                .is_some_and(|(j, t)| j == i && t.elapsed() < WORLD_DOUBLE_CLICK);
                         if double {
                             open = Some(wsum.path.clone());
                         }
@@ -459,10 +526,19 @@ impl GuiState {
         {
             out.push(Action::ImportPrism(i));
         }
-        if ui.button([cx + 4.0, r2, 72.0, 20.0], "Delete", sel.is_some())
+        let delete_button = ui.button([cx + 4.0, r2, 72.0, 20.0], "Delete", sel.is_some());
+        let delete_key = ui.input.key.as_deref() == Some("Delete");
+        if (delete_button || delete_key)
             && let Some((_, dir)) = sel
         {
-            self.push(Screen::ConfirmDelete(dir));
+            if delete_key && ui.input.shift {
+                out.push(Action::DeleteWorld(dir));
+                self.worlds.selected = None;
+                self.worlds.last_click = None;
+            } else {
+                self.push(Screen::ConfirmDelete(dir));
+            }
+            return;
         }
         if ui.button([cx + 80.0, r2, 74.0, 20.0], "Cancel", true) {
             self.pop();
@@ -518,9 +594,10 @@ impl GuiState {
         if ui.input.tab {
             self.form.focus = (self.form.focus + 1) % 2;
         }
-        if self.form.seed_hint == 0 {
-            self.form.seed_hint = crate::cli::random_seed();
-        }
+        let mut seed_hint = *self
+            .form
+            .seed_hint
+            .get_or_insert_with(crate::cli::random_seed);
         const HINT: Rgba = [0x60, 0x60, 0x60, 255];
         for (i, (label, y)) in [("World Name", 60.0), ("Seed", 100.0)]
             .into_iter()
@@ -543,7 +620,7 @@ impl GuiState {
             let hint = if i == 0 {
                 "New World".to_string()
             } else {
-                self.form.seed_hint.to_string()
+                seed_hint.to_string()
             };
             ui.text_field_hint(r, value, focus, max, &hint, HINT);
             // `button_random`: a fresh name or seed.
@@ -564,7 +641,8 @@ impl GuiState {
                         (crate::cli::random_seed().unsigned_abs() % NAMES.len() as u64) as usize;
                     self.form.name = NAMES[k].to_string();
                 } else {
-                    self.form.seed = crate::cli::random_seed().to_string();
+                    seed_hint = crate::cli::random_seed();
+                    self.form.reroll_seed(seed_hint);
                 }
             }
         }
@@ -589,7 +667,7 @@ impl GuiState {
             self.push(Screen::WorldSettings);
         }
         if ui.button([x, 176.0, 200.0, 20.0], "Create New World", true) || ui.input.enter {
-            let seed = parse_seed(&self.form.seed).unwrap_or(self.form.seed_hint);
+            let seed = parse_seed(&self.form.seed).unwrap_or(seed_hint);
             let name = if self.form.name.trim().is_empty() {
                 "New World".to_string()
             } else {
@@ -602,7 +680,7 @@ impl GuiState {
                 creative: self.form.mode == 1,
                 cheats: self.form.cheats,
             });
-            self.form.seed_hint = 0;
+            self.form.seed_hint = None;
         }
         if ui.button([x, 200.0, 200.0, 20.0], "Cancel", true) {
             self.pop();
@@ -767,17 +845,93 @@ impl GuiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gui::UiInput;
+    use bta_render::UiDrawList;
 
     #[test]
     fn seeds_and_world_type_names() {
         assert_eq!(parse_seed("12345"), Some(12345));
         assert_eq!(parse_seed("-7"), Some(-7));
-        assert_eq!(parse_seed("  "), None);
+        assert_eq!(parse_seed(""), None);
+        assert_eq!(parse_seed("0"), None);
+        assert_eq!(parse_seed("-٠"), None);
+        assert_eq!(parse_seed("+１２"), Some(12));
+        assert_eq!(parse_seed("  "), Some(1024));
+        assert_eq!(parse_seed(" 1 "), Some(32_303));
         // Java "hello".hashCode() == 99162322
         assert_eq!(parse_seed("hello"), Some(99_162_322));
         assert_eq!(
             short_world_type("minecraft:overworld.default"),
             "overworld.default"
         );
+    }
+
+    #[test]
+    fn reroll_seed_clears_the_manual_seed() {
+        let mut form = CreateForm {
+            seed: "manual seed".to_owned(),
+            seed_hint: Some(77),
+            ..CreateForm::default()
+        };
+        form.reroll_seed(0);
+        assert!(form.seed.is_empty());
+        assert_eq!(form.seed_hint, Some(0));
+    }
+
+    #[test]
+    fn world_list_keyboard_selection_and_delete_use_the_selected_native_world() {
+        fn frame(gui: &mut GuiState, input: UiInput) -> Vec<Action> {
+            let mut list = UiDrawList::default();
+            let mut drag = None;
+            let mut ui = Ui::with_scale(&mut list, 400.0, 300.0, 1, &input, &mut drag, &|_| 32.0);
+            let mut actions = Vec::new();
+            gui.world_list(&mut ui, &mut actions);
+            actions
+        }
+
+        let mut gui = GuiState::default();
+        gui.push(Screen::Worlds);
+        gui.worlds.native = ["first", "second"]
+            .map(|name| WorldSummary {
+                dir_name: name.to_owned(),
+                path: PathBuf::from(name),
+                name: name.to_owned(),
+                seed: 0,
+                last_played: 0,
+                world_type: "minecraft:overworld.default".to_owned(),
+            })
+            .into();
+        for selected in [0, 1, 1] {
+            frame(
+                &mut gui,
+                UiInput {
+                    key_down: true,
+                    ..UiInput::default()
+                },
+            );
+            assert_eq!(gui.worlds.selected, Some(selected));
+        }
+        frame(
+            &mut gui,
+            UiInput {
+                key_up: true,
+                ..UiInput::default()
+            },
+        );
+        assert_eq!(gui.worlds.selected, Some(0));
+
+        let mut input = UiInput {
+            key: Some("Delete".to_owned()),
+            ..UiInput::default()
+        };
+        assert!(frame(&mut gui, input.clone()).is_empty());
+        assert_eq!(gui.top(), Some(&Screen::ConfirmDelete("first".to_owned())));
+        gui.pop();
+        input.shift = true;
+        assert!(matches!(
+            frame(&mut gui, input).as_slice(),
+            [Action::DeleteWorld(dir)] if dir == "first"
+        ));
+        assert_eq!(gui.worlds.selected, None);
     }
 }

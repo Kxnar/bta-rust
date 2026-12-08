@@ -2,7 +2,7 @@
 //! the renderer, draw the GUI, then apply what it asked for. Music scheduling and
 //! screenshots run from here too.
 
-use super::{LiveApp, StartMode, TICK, screenshot_dir};
+use super::{FOCUS_PAUSE_DELAY, LiveApp, StartMode, TICK, screenshot_dir};
 use crate::{
     app,
     gui::{DebugInfo, GuiContext, Screen, menu::MenuKind},
@@ -16,8 +16,13 @@ use crate::{
 use anyhow::Result;
 use bta_audio::{MusicAction, MusicContext};
 use bta_render::BtaRenderer;
-use bta_world::{InputCommand, PlacementMode};
-use std::{path::PathBuf, time::Instant};
+use bta_world::{InputCommand, PlacementMode, seasons::SeasonState};
+use std::{
+    fs::File,
+    io::{ErrorKind, Write},
+    path::{Path, PathBuf},
+    time::Instant,
+};
 use winit::{event_loop::ActiveEventLoop, keyboard::KeyCode};
 
 /// Frame spikes longer than this are not caught up (prevents a tick spiral).
@@ -34,7 +39,7 @@ impl LiveApp {
         self.poll_debug_gallery();
         if let Some(start) = self.start.take() {
             match start {
-                StartMode::Title => self.refresh_worlds(),
+                StartMode::Title(_) => self.refresh_worlds(),
                 StartMode::World(opts, world) => {
                     self.refresh_worlds();
                     self.start_session(*opts, *world)?;
@@ -56,6 +61,18 @@ impl LiveApp {
         if self.session.is_none() && self.gui.stack.is_empty() {
             self.gui.push(Screen::Title);
         }
+        if self.focused {
+            self.last_focused_frame = now;
+        } else if now.duration_since(self.last_focused_frame) > FOCUS_PAUSE_DELAY
+            && self.gui.in_game()
+            && self.session.is_some()
+            && self
+                .launcher
+                .config
+                .option_switch("pause_on_lost_focus", true)
+        {
+            self.gui.push(Screen::Pause);
+        }
         self.update_pause_save(now);
         self.update_music(dt);
         self.presence.update(
@@ -67,11 +84,20 @@ impl LiveApp {
             self.gui.sim_paused(),
         );
         self.poll_controllers(now, dt as f32);
-        let want_grab = self.focused && self.gui.in_game() && self.session.is_some();
-        self.set_grab(want_grab);
+        let in_game = self.gui.in_game() && self.session.is_some();
+        if !in_game {
+            self.cursor_released = false;
+        }
+        self.set_grab(self.focused && in_game && !self.cursor_released);
         self.apply_smooth_look();
         self.apply_keyboard_look(dt as f32);
 
+        if let Some(s) = &mut self.session {
+            let cfg = &self.launcher.config;
+            let (cap, quality) = crate::gui::options::particle_settings(cfg);
+            s.fx.particles.set_options(cap, quality);
+            s.fx.slime_particles = cfg.option_switch("slime_particles", true);
+        }
         let mut alpha = 1.0;
         let mut evicted_sections = Vec::new();
         if self.session.is_some() && !self.gui.sim_paused() {
@@ -88,10 +114,8 @@ impl LiveApp {
             alpha = (s.acc / TICK).clamp(0.0, 1.0);
         }
 
-        let zoom_held = self.gui.in_game()
-            && self.session.is_some()
-            && self.held("zoom")
-            && !self.held("debug");
+        let zoom_held = self.gui.in_game() && self.session.is_some() && self.held("zoom");
+        let quick_chunks = self.focused && self.held("load_chunks_quickly");
         self.zoom.set_active(zoom_held);
         let zoom = self.zoom;
         let Some(renderer) = &mut self.renderer else {
@@ -105,14 +129,20 @@ impl LiveApp {
         let mut extra = None;
         let immersive = self.launcher.config.immersive_mode;
         let photo = self.gui.photo_active();
-        let hud_visible = immersive == 0
-            && !photo
+        let photo_screenshot = photo && std::mem::take(&mut self.gui.photo.screenshot_pending);
+        let photo_season = self
+            .session
+            .as_ref()
+            .and_then(|s| photo.then(|| self.gui.photo.render_season(s.sim.seasons)));
+        let photo_camera = photo.then(|| self.gui.photo.camera(alpha as f32));
+        let world_overlays = !photo
             && !matches!(
                 self.gui.top(),
                 Some(Screen::Title | Screen::Loading(_) | Screen::Worlds | Screen::Create)
             );
         // `KEY_ZOOM`: `getZoomedFOV` for the world; the held item is not drawn.
-        let mut show_hand = self.gui.shows_hand() && immersive < 2 && !photo && zoom.shows_hand();
+        let hand_allowed = self.gui.shows_hand() && immersive < 2 && !photo;
+        let mut show_hand = hand_allowed && zoom.shows_hand();
         let open_chest = match (self.gui.top(), self.gui.menu.kind) {
             (Some(Screen::Inventory), MenuKind::Chest(p, _)) => Some(p),
             _ => None,
@@ -124,7 +154,9 @@ impl LiveApp {
             } else {
                 s.prev_pos.lerp(p, alpha)
             };
-            let eye = interp + (s.sim.player.eye() - p) + entities::mounted_eye_offset(&s.sim);
+            let head = interp + (s.sim.player.eye() - p);
+            self.audio.set_listener_position(head.as_vec3().to_array());
+            let eye = head + entities::mounted_eye_offset(&s.sim);
             let cfg = &self.launcher.config;
             s.sim.placement_mode = match cfg.placement_mode {
                 1 => PlacementMode::Auto,
@@ -139,20 +171,24 @@ impl LiveApp {
                     .push(InputCommand::SetFlightSmoothness(cfg.flight_smoothness));
             }
             self.gui.sync_sleep(s.sim.player.sleeping);
-            renderer.set_season(s.sim.seasons);
+            renderer.set_season(photo_season.unwrap_or(s.sim.seasons));
             let view = app::View {
                 eye,
                 yaw: s.yaw,
                 pitch: s.pitch,
             };
-            let view = if photo {
-                let mut p = app::photo_view(&s.sim, &self.gui.photo);
+            let view = if let Some(camera) = photo_camera {
+                let mut p = app::photo_view(&s.sim, camera);
                 p.eye = eye + (p.eye - s.sim.player.eye());
                 p
             } else {
                 camera::camera_view(&s.sim.world, view, s.fx.camera)
             };
-            renderer.sync_world(&mut s.sim.world, view.eye)?;
+            if quick_chunks {
+                renderer.sync_world_quickly(&mut s.sim.world, view.eye)?;
+            } else {
+                renderer.sync_world(&mut s.sim.world, view.eye)?;
+            }
             show_hand &= !s.fx.camera.is_third_person();
             // `getFOVModifier`: speed/underwater FOV first, then `KEY_ZOOM`.
             let underwater = app::eye_underwater(&s.sim, view.eye);
@@ -168,19 +204,17 @@ impl LiveApp {
             if !photo && cfg.option_switch("lock_camera", false) {
                 input.camera.forward = glam::Vec3::NEG_Z;
             }
-            if hud_visible {
+            let vignette = immersive < 2 && self.launcher.config.vignette;
+            if world_overlays && vignette {
                 s.fx.step_vignette(effects::player_brightness(&s.sim, alpha as f32));
             }
-            let (cap, particles) = crate::gui::options::particle_settings(&self.launcher.config);
-            s.fx.particles.set_options(cap, particles);
-            s.fx.slime_particles = self.launcher.config.option_switch("slime_particles", true);
             let mut sample = app::SampledEffects::sample(
                 &s.fx,
                 &s.sim,
                 alpha as f32,
                 FrameOptions {
-                    hud_visible,
-                    vignette: self.launcher.config.vignette,
+                    world_overlays,
+                    vignette,
                     tick_animations: true,
                 },
             );
@@ -190,13 +224,18 @@ impl LiveApp {
             e.items_3d = cfg.option_switch("3Ditems", false);
             e.entity_shadows = cfg.option_switch("entity_shadows", true);
             e.player_skin = crate::gui::player_skin(cfg);
+            e.fullbright = self.fullbright;
+            e.outline_during_zoom = hand_allowed
+                && !s.fx.camera.is_third_person()
+                && !s.sim.player.dead
+                && !zoom.shows_hand();
             app::apply_display_settings(e, cfg.brightness, cfg.gamma, cfg.colorblind);
             e.easy_bridge_outline = cfg
                 .easy_bridge_outline
                 .then(|| s.sim.easy_bridge_target().map(|(p, _)| p))
                 .flatten();
-            if photo {
-                e.photo_ortho = Some(self.gui.photo.ortho(h as f32));
+            if let Some(camera) = photo_camera {
+                e.photo_ortho = Some(camera.ortho(h as f32));
                 if self.gui.photo.show_player {
                     e.third_person_player = e.preview_player.clone();
                 }
@@ -261,6 +300,10 @@ impl LiveApp {
         let mut ctx = GuiContext {
             config: &mut config,
             sim: self.session.as_ref().map(|s| &s.sim),
+            third_person: self
+                .session
+                .as_ref()
+                .is_some_and(|s| s.fx.camera.is_third_person()),
             assets: &self.assets,
             subtitles: &subtitles,
             controllers: &self.controllers.snapshots,
@@ -270,6 +313,9 @@ impl LiveApp {
             debug: Some(&debug),
             preparing: self.preparing.is_some(),
         };
+        if photo {
+            self.gui.photo.advance_camera(now);
+        }
         let actions = self
             .gui
             .draw(&mut self.ui, w as f32, h as f32, &self.input, &mut ctx);
@@ -319,7 +365,13 @@ impl LiveApp {
             None => self.last_extra.clone().unwrap_or_default(),
         };
         let mut frame = match &self.session {
-            Some(s) => sample.world_frame(input, &s.sim, self.render_distance, show_hand),
+            Some(s) => {
+                let mut frame = sample.world_frame(input, &s.sim, self.render_distance, show_hand);
+                if let Some(season) = photo_season {
+                    apply_photo_season(&mut frame, &s.sim, season, self.render_distance);
+                }
+                frame
+            }
             None => sample.menu_frame(),
         };
         apply_frame_settings(
@@ -347,15 +399,23 @@ impl LiveApp {
             self.audio
                 .play_sound("random.click", bta_audio::SoundCategory::Gui, 1.0, 1.0);
         }
-        if std::mem::take(&mut self.screenshot) {
-            match self.take_screenshot(input) {
-                Ok(p) if self.session.is_some() => {
+        let screenshot = std::mem::take(&mut self.screenshot);
+        if screenshot || photo_screenshot {
+            match self.take_screenshot(input, show_hand, photo_season, photo_screenshot, screenshot)
+            {
+                Ok((p, copied)) if self.session.is_some() => {
                     let name = p
                         .file_name()
                         .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-                    self.gui.chat_line(format!("Saved screenshot as {name}"));
+                    let suffix = if copied {
+                        " and copied to clipboard."
+                    } else {
+                        ""
+                    };
+                    self.gui
+                        .chat_line(format!("Saved screenshot as {name}{suffix}"));
                 }
-                Ok(p) => self
+                Ok((p, _)) => self
                     .gui
                     .set_status(format!("Saved screenshot {}", p.display())),
                 Err(e) => self.gui.set_status(format!("screenshot failed: {e:#}")),
@@ -383,13 +443,12 @@ impl LiveApp {
         Ok(())
     }
 
-    /// Master volume, silenced while unfocused under "Mute on Lost Focus"
-    /// (`SoundEngine.setMuted(MUTE_ON_LOST_FOCUS && !focused)`).
+    /// Apply the master slider and Java's focus mute state.
     pub(super) fn apply_master_volume(&self) {
         let c = &self.launcher.config;
         let muted = !self.focused && crate::gui::mute_on_lost_focus(c);
-        self.audio
-            .set_master_volume(if muted { 0.0 } else { c.master_volume });
+        self.audio.set_master_volume(c.master_volume);
+        self.audio.set_muted(muted);
     }
 
     fn update_pause_save(&mut self, now: Instant) {
@@ -459,35 +518,111 @@ impl LiveApp {
         }
     }
 
-    fn take_screenshot(&mut self, view: app::SampledView) -> Result<PathBuf> {
+    fn take_screenshot(
+        &mut self,
+        view: app::SampledView,
+        show_hand: bool,
+        photo_season: Option<SeasonState>,
+        hide_controls: bool,
+        copy_to_clipboard: bool,
+    ) -> Result<(PathBuf, bool)> {
+        let stamp = chrono::Local::now().format("%Y-%m-%d_%H.%M.%S").to_string();
         let mut config = self.renderer_config();
-        let (Some(r), Some(s)) = (&self.renderer, &mut self.session) else {
-            anyhow::bail!("no world to capture");
+        let Some(renderer) = &self.renderer else {
+            anyhow::bail!("no frame to capture");
         };
-        let (w, h) = r.gpu.dimensions();
+        let (w, h) = renderer.gpu.dimensions();
         config.width = w;
         config.height = h;
         let mut off = BtaRenderer::new_headless(self.assets.clone(), config)?;
-        off.set_season(s.sim.seasons);
-        off.flush_all_meshes(&mut s.sim.world, view.camera.camera_pos)?;
+        if let Some(backdrop) = self.backdrop {
+            off.set_title_backdrop(backdrop)?;
+        }
         let extra = self.last_extra.clone().unwrap_or_default();
-        let mut frame = extra.world_frame(
-            view,
-            &s.sim,
-            self.render_distance,
-            view.held_layer.is_some() && self.gui.shows_hand(),
-        );
-        apply_frame_settings(&mut frame, &self.launcher.config, Some(&s.sim));
-        off.render_frame(&frame, &self.ui)?;
-        let millis = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis();
-        let path = screenshot_dir().join(format!("bta-rust_{millis}.png"));
-        std::fs::create_dir_all(screenshot_dir())?;
-        off.capture_screenshot_png(&path)?;
-        Ok(path)
+        let frame = match &mut self.session {
+            Some(session) => {
+                off.set_season(photo_season.unwrap_or(session.sim.seasons));
+                off.flush_all_meshes(&mut session.sim.world, view.camera.camera_pos)?;
+                let mut frame =
+                    extra.world_frame(view, &session.sim, self.render_distance, show_hand);
+                if let Some(season) = photo_season {
+                    apply_photo_season(&mut frame, &session.sim, season, self.render_distance);
+                }
+                apply_frame_settings(&mut frame, &self.launcher.config, Some(&session.sim));
+                frame
+            }
+            None => {
+                let mut frame = extra.menu_frame();
+                apply_frame_settings(&mut frame, &self.launcher.config, None);
+                frame
+            }
+        };
+        let empty_ui = bta_render::UiDrawList::new();
+        off.render_frame(&frame, if hide_controls { &empty_ui } else { &self.ui })?;
+        let (w, h, rgba) = off.capture_offscreen_rgba()?;
+        let mut png = Vec::new();
+        image::ImageEncoder::write_image(
+            image::codecs::png::PngEncoder::new(&mut png),
+            &rgba,
+            w,
+            h,
+            image::ExtendedColorType::Rgba8,
+        )?;
+        let dir = screenshot_dir();
+        std::fs::create_dir_all(&dir)?;
+        let (path, mut file) = reserve_screenshot(&dir, &stamp)?;
+        if let Err(error) = file.write_all(&png) {
+            drop(file);
+            let _ = std::fs::remove_file(&path);
+            return Err(error.into());
+        }
+        let mut copied = false;
+        if copy_to_clipboard {
+            let image = arboard::ImageData {
+                width: w as usize,
+                height: h as usize,
+                bytes: rgba.into(),
+            };
+            match self
+                .gui
+                .chat
+                .clipboard()
+                .and_then(|clipboard| clipboard.set_image(image))
+            {
+                Ok(()) => copied = true,
+                Err(error) => tracing::warn!("copying screenshot to clipboard: {error}"),
+            }
+        }
+        Ok((path, copied))
     }
+}
+
+fn reserve_screenshot(dir: &Path, stamp: &str) -> std::io::Result<(PathBuf, File)> {
+    for id in 1u64.. {
+        let suffix = if id == 1 {
+            String::new()
+        } else {
+            format!("_{id}")
+        };
+        let path = dir.join(format!("{stamp}{suffix}.png"));
+        match File::create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("screenshot suffixes exhausted")
+}
+
+fn apply_photo_season(
+    frame: &mut bta_render::Frame<'_>,
+    sim: &bta_world::Sim,
+    season: SeasonState,
+    distance: u32,
+) {
+    frame.world.season = season;
+    frame.world.atmosphere = Some(sim.atmosphere_at(season, distance));
+    frame.effects.sky_darkness = Some(sim.sky_darkness_at(season, frame.world.partial_tick));
 }
 
 /// Per-frame option state: `MIPMAP_LEVELS`/`MIPMAP_TYPE`, and `MOB_VARIANTS`
@@ -507,6 +642,7 @@ fn apply_frame_settings(
             crate::present::debug::chunk_borders(&mut effects.debug_lines, sim);
         }
         if config.option_switch("show_collision_boxes", false) {
+            frame.world.selected_entity_bounds = None;
             crate::present::debug::collision_boxes(
                 &mut effects.debug_lines,
                 sim,
@@ -541,4 +677,31 @@ fn music_context(sim: &bta_world::Sim) -> (MusicContext, bool) {
         MusicContext::Unmatched
     };
     (context, sky)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn screenshot_names_reserve_consecutive_suffixes_without_overwriting() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("bta-photo-test-{}", std::process::id()));
+        std::fs::create_dir(&dir)?;
+        let result = (|| -> Result<()> {
+            let stamp = "2026-12-08_14.25.51";
+            let (first, mut file) = reserve_screenshot(&dir, stamp)?;
+            file.write_all(b"existing photo")?;
+            let (second, _) = reserve_screenshot(&dir, stamp)?;
+            let (third, _) = reserve_screenshot(&dir, stamp)?;
+            assert_eq!(first, dir.join("2026-12-08_14.25.51.png"));
+            assert_eq!(second, dir.join("2026-12-08_14.25.51_2.png"));
+            assert_eq!(third, dir.join("2026-12-08_14.25.51_3.png"));
+            std::fs::remove_file(&second)?;
+            assert_eq!(reserve_screenshot(&dir, stamp)?.0, second);
+            assert_eq!(std::fs::read(first)?, b"existing photo");
+            Ok(())
+        })();
+        std::fs::remove_dir_all(dir)?;
+        result
+    }
 }

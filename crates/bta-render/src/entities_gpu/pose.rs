@@ -209,6 +209,80 @@ pub(crate) fn skeleton_bow_pose(
     )
 }
 
+fn player_anim(p: &PlayerModel) -> Anim {
+    Anim {
+        head_yaw: (p.body_yaw - p.head_yaw).to_radians(),
+        head_pitch: p.head_pitch.to_radians(),
+        limb_swing: p.limb_swing,
+        limb_amount: p.limb_swing_amount,
+        age: 0.,
+        swing: p.swing_progress,
+        kind: AnimKind::Biped {
+            zombie: false,
+            sneaking: p.sneaking,
+        },
+    }
+}
+
+pub(crate) fn player_item_attachment(
+    assets: &PreparedAssets,
+    player: &PlayerModel,
+    left_handed: bool,
+) -> Option<Mat4> {
+    let model = assets.entity_geo.model("player.base.steve")?;
+    let bone = model.bone(if left_handed { "leftItem" } else { "rightItem" })?;
+    Some(
+        Models::player_root(player)
+            * bone_chain(model, bone, Some(&player_anim(player)))
+            * Mat4::from_translation(bone.pivot.into())
+            * item_bone_scale(left_handed),
+    )
+}
+
+fn item_bone_scale(left_handed: bool) -> Mat4 {
+    let scale = if left_handed {
+        Vec3::new(1., 1., -1.)
+    } else {
+        Vec3::new(-1., 1., 1.)
+    };
+    Mat4::from_scale(scale * 15.99)
+}
+
+#[cfg(test)]
+#[test]
+fn pack_third_person_display_matches_pinned_item_bone_matrices() {
+    use bta_assets::models::ModelDisplayPos;
+
+    let sample = Vec3::new(0.5, -0.5, 0.5);
+    for (left, pose, expected) in [
+        (
+            false,
+            ModelDisplayPos {
+                translation: [-3., 7., 5.],
+                rotation: [31., -46., 67.],
+                scale: [1.1, 0.7, 0.3],
+            },
+            Vec3::new(-1.242_188_2, 8.020_5, 14.763_462),
+        ),
+        (
+            true,
+            ModelDisplayPos {
+                translation: [5., 2., -4.],
+                rotation: [-19., 55., 24.],
+                scale: [0.8, 1.35, 0.6],
+            },
+            Vec3::new(-8.092_926, -8.500_645, -3.786_551),
+        ),
+    ] {
+        let matrix = item_bone_scale(left) * crate::overlay::block_display_matrix(pose, left);
+        let actual = matrix.transform_point3(sample);
+        assert!(
+            actual.abs_diff_eq(expected, 1e-5),
+            "{actual:?} != {expected:?}"
+        );
+    }
+}
+
 impl Models {
     pub(super) fn pose(
         &mut self,
@@ -299,6 +373,14 @@ impl Models {
             * Mat4::from_rotation_y(PI - yaw.to_radians())
             * Mat4::from_scale(Vec3::splat(scale / 16.))
     }
+    pub(super) fn player_root(player: &PlayerModel) -> Mat4 {
+        let root = Self::root(player.position.as_vec3(), player.body_yaw, 0.9375);
+        if player.sneaking {
+            root * Mat4::from_translation(Vec3::Y * -2.)
+        } else {
+            root
+        }
+    }
     // MobRenderer.preRenderTransform reflects the model along Z.
     fn mob_root(e: &EntityRenderState<EntityAppearance>) -> Mat4 {
         let p = e.position.as_vec3();
@@ -375,18 +457,7 @@ impl Models {
         flags: u32,
         group: Group,
     ) {
-        let anim = Anim {
-            head_yaw: (p.body_yaw - p.head_yaw).to_radians(),
-            head_pitch: p.head_pitch.to_radians(),
-            limb_swing: p.limb_swing,
-            limb_amount: p.limb_swing_amount,
-            age: 0.,
-            swing: p.swing_progress,
-            kind: AnimKind::Biped {
-                zombie: false,
-                sneaking: p.sneaking,
-            },
-        };
+        let anim = player_anim(p);
         let material = PoseMaterial {
             tint: [255; 4],
             light,

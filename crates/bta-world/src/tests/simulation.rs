@@ -5,7 +5,7 @@ fn falling_blocks_water_and_replay() {
     fn play() -> (DVec3, u16, u16, i64) {
         let mut sim = Sim::new(flat()).unwrap();
         sim.world.set_block(p(3, 12, 3), SAND, 0);
-        sim.world.set_block(p(8, 7, 8), FLUID_WATER_STILL, 0);
+        sim.world.set_block(p(8, 7, 8), FLUID_WATER_FLOWING, 0);
         for tick in 0..28 {
             let commands = if tick == 0 {
                 vec![
@@ -33,10 +33,7 @@ fn falling_blocks_water_and_replay() {
     }
     let first = play();
     assert_eq!(first, play());
-    assert_eq!(
-        (first.1, first.2, first.3),
-        (SAND, FLUID_WATER_FLOWING, 128)
-    );
+    assert_eq!((first.1, first.2, first.3), (SAND, FLUID_WATER_STILL, 128));
 }
 
 #[test]
@@ -71,7 +68,7 @@ fn water_replenishes_a_supported_gap_and_pushes_downstream() {
     }
     assert_eq!(
         (s.world.block(gap), s.world.meta(gap)),
-        (FLUID_WATER_STILL, 0)
+        (FLUID_WATER_FLOWING, 0)
     );
     assert!(s.world.water_current(gap.offset(Direction::South)).z > 0.);
 }
@@ -105,7 +102,7 @@ fn clear_sky_fog_stars_glow_and_cloud_motion() {
 fn lava_clock_and_water_prefers_the_nearest_drop() {
     let mut sim = Sim::new(flat()).unwrap();
     let spring = p(8, 7, 8);
-    sim.world.set_block(spring, FLUID_WATER_STILL, 0);
+    sim.world.set_block(spring, FLUID_WATER_FLOWING, 0);
     sim.world.set_block(p(8, 6, 9), AIR, 0);
     for _ in 0..5 {
         sim.step(Default::default()).unwrap();
@@ -113,7 +110,7 @@ fn lava_clock_and_water_prefers_the_nearest_drop() {
     assert_eq!(sim.world.block(p(8, 7, 9)), FLUID_WATER_FLOWING);
     assert_eq!(sim.world.block(p(8, 7, 7)), AIR);
     let lava = p(3, 7, 3);
-    sim.world.set_block(lava, FLUID_LAVA_STILL, 0);
+    sim.world.set_block(lava, FLUID_LAVA_FLOWING, 0);
     for _ in 0..29 {
         sim.step(Default::default()).unwrap();
     }
@@ -197,4 +194,30 @@ fn fill_score_and_difficulty_commands_affect_simulation_state() {
     })
     .unwrap();
     assert_eq!((sim.player.health, sim.player.queued_healing()), (15, 0));
+}
+
+#[test]
+fn cactus_placement_checks_substrate_and_loses_support_after_neighbor_change() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(4.5, 7., 4.5);
+    sim.player.pitch = 35.;
+    sim.player.creative = true;
+    sim.select_creative(CACTUS);
+    let root = p(4, 7, 6);
+    let soil = root.offset(Direction::Down);
+    let use_cactus = InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    };
+    sim.world.set_block(soil, STONE, 0);
+    sim.step(use_cactus.clone()).unwrap();
+    assert_eq!(sim.world.block(root), AIR);
+
+    sim.world.set_block(soil, SAND, 0);
+    sim.step(use_cactus).unwrap();
+    assert_eq!(sim.world.block(root), CACTUS);
+
+    sim.world.set_block(root.offset(Direction::East), STONE, 0);
+    sim.step(Default::default()).unwrap();
+    assert_eq!(sim.world.block(root), AIR);
 }

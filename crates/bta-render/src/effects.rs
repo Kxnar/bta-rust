@@ -17,10 +17,17 @@ pub enum Dimension {
 /// Precipitation drawn around the camera.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WeatherState {
-    /// `WeatherManager.getWeatherIntensity() * getWeatherPower()`, 0..=1.
+    /// Local precipitation intensity, after the biome permits rain or snow.
     pub precipitation: f32,
+    /// Opacity of rain curtains after the native intensity threshold.
+    pub rain_curtain_strength: Option<f32>,
+    /// Weather intensity times power for the sun, moon and stars.
+    /// Unspecified values use precipitation for standalone renderer callers.
+    pub celestial_obscuration: Option<f32>,
     /// Snow instead of rain.
     pub snow: bool,
+    /// Blood rain selects a separate texture that scrolls in reverse.
+    pub blood_rain: bool,
     /// `Weather.getFogDistanceMultiplier()`; 1 leaves the fog distance unchanged.
     pub fog_distance_multiplier: f32,
 }
@@ -28,7 +35,10 @@ impl Default for WeatherState {
     fn default() -> Self {
         Self {
             precipitation: 0.,
+            rain_curtain_strength: None,
+            celestial_obscuration: None,
             snow: false,
+            blood_rain: false,
             fog_distance_multiplier: 1.,
         }
     }
@@ -52,6 +62,7 @@ pub enum ParticleKind {
     },
     Smoke,
     LargeSmoke,
+    AshMote,
     DeathPuff,
     SlimeChunk {
         uv: [f32; 2],
@@ -422,6 +433,9 @@ pub struct FrameEffects {
     pub hand_fov_scale: f32,
     /// Easy Bridge target block highlight box (`GameSettings.EASY_BRIDGE_OUTLINE`).
     pub easy_bridge_outline: Option<BlockPos>,
+    /// Keep world outlines when first-person zoom hides the held item.
+    pub outline_during_zoom: bool,
+    pub fullbright: bool,
     pub outline_visibility: f32,
     pub fancy_sign_outlines: bool,
     /// Active orthographic camera for `ScreenPhotoMode`.
@@ -535,6 +549,8 @@ impl Default for FrameEffects {
             post_processing: PostProcessing::default(),
             hand_fov_scale: 1.0,
             easy_bridge_outline: None,
+            outline_during_zoom: false,
+            fullbright: false,
             outline_visibility: 0.25,
             fancy_sign_outlines: true,
             photo_ortho: None,

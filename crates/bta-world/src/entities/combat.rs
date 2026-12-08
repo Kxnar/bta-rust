@@ -1,40 +1,131 @@
 use super::*;
 use crate::{BlockPos, Player, pathfinding, physics};
 
+fn grow_bounds(bounds: Aabb, radius: f64) -> Aabb {
+    Aabb {
+        min_x: bounds.min_x - radius,
+        min_y: bounds.min_y - radius,
+        min_z: bounds.min_z - radius,
+        max_x: bounds.max_x + radius,
+        max_y: bounds.max_y + radius,
+        max_z: bounds.max_z + radius,
+    }
+}
+
+fn render_offset<K>(entity: &Entity<K>, partial: f32) -> DVec3 {
+    entity.previous.as_ref().map_or(DVec3::ZERO, |previous| {
+        (previous.position - entity.state.position) * f64::from(1. - partial.clamp(0., 1.))
+    })
+}
+
 impl Entities {
     pub(crate) fn target_entity(
         &self,
         eye: DVec3,
         look: DVec3,
         reach: f64,
-    ) -> Option<(u64, WorldEntityKind)> {
-        self.list
-            .iter()
-            .filter_map(|e| {
-                if let EntityKind::Passive(k) = e.state.kind
-                    && !e.dying()
-                {
-                    Some((e.state.id, WorldEntityKind::Mob(k.into()), e.bounds()))
-                } else {
-                    None
+        held: Option<u16>,
+        mount: Option<u64>,
+        partial: f32,
+    ) -> Option<(u64, WorldEntityKind, Aabb)> {
+        use WorldEntityKind::*;
+
+        let passive = self.list.iter().filter_map(|e| {
+            if let EntityKind::Passive(k) = e.state.kind {
+                if Some(e.state.id) == mount && k == MobKind::Pig {
+                    let hp = match e.original.get("Health") {
+                        Some(Tag::Short(hp)) => i32::from(*hp),
+                        _ => MobSpecies::Pig.properties().max_health,
+                    };
+                    let feeds = matches!(
+                        held,
+                        Some(crate::ids::MUSHROOM_BROWN | crate::ids::MUSHROOM_RED)
+                    );
+                    if !feeds || hp >= MobSpecies::Pig.properties().max_health {
+                        return None;
+                    }
                 }
-            })
-            .chain(self.hostiles.iter().filter(|e| !e.dying()).map(|e| {
-                (
+                Some((
                     e.state.id,
-                    WorldEntityKind::Mob(e.state.kind.into()),
+                    Mob(k.into()),
                     e.bounds(),
-                )
-            }))
-            .chain(
-                self.extra
-                    .iter()
-                    .filter(|e| !e.dying())
-                    .map(|e| (e.state.id, e.state.kind, e.ext_bounds())),
+                    render_offset(e, partial),
+                ))
+            } else {
+                None
+            }
+        });
+        let hostiles = self.hostiles.iter().map(|e| {
+            (
+                e.state.id,
+                Mob(e.state.kind.into()),
+                e.bounds(),
+                render_offset(e, partial),
             )
-            .filter_map(|(id, k, b)| Some((physics::ray_box(eye, look, b, reach)?.0, id, k)))
-            .min_by(|a, b| a.0.total_cmp(&b.0))
-            .map(|(_, id, k)| (id, k))
+        });
+        let extra = self.extra.iter().filter_map(|e| {
+            let kind = e.state.kind;
+            let bounds = match kind {
+                Mob(MobSpecies::Butterfly) if !matches!(held, Some(16518 | 16519 | 16553)) => {
+                    return None;
+                }
+                Mob(MobSpecies::FireflyCluster) if !matches!(held, Some(16519 | 16553)) => {
+                    return None;
+                }
+                Mob(_) | PrimedTnt | Boat | Minecart | Painting => e.ext_bounds(),
+                Fireball => {
+                    let p = e.state.position;
+                    Aabb {
+                        min_x: p.x - 0.5,
+                        min_y: p.y,
+                        min_z: p.z - 0.5,
+                        max_x: p.x + 0.5,
+                        max_y: p.y + 1.,
+                        max_z: p.z + 0.5,
+                    }
+                }
+                FallingBlock => {
+                    let p = e.state.position;
+                    Aabb {
+                        min_x: p.x - 0.5,
+                        min_y: p.y - 0.5,
+                        min_z: p.z - 0.5,
+                        max_x: p.x + 0.5,
+                        max_y: p.y + 0.5,
+                        max_z: p.z + 0.5,
+                    }
+                }
+                _ => return None,
+            };
+            Some((e.state.id, kind, bounds, render_offset(e, partial)))
+        });
+        let mut closest = None;
+        let mut distance = f64::INFINITY;
+        for (id, kind, bounds, offset) in passive.chain(hostiles).chain(extra) {
+            let radius = if mount == Some(id) {
+                0.
+            } else if kind == Fireball {
+                1.
+            } else {
+                f64::from(0.1f32)
+            };
+            let pick = grow_bounds(bounds, radius);
+            let contains_eye = (pick.min_x..=pick.max_x).contains(&eye.x)
+                && (pick.min_y..=pick.max_y).contains(&eye.y)
+                && (pick.min_z..=pick.max_z).contains(&eye.z);
+            let hit = if contains_eye {
+                Some(0.)
+            } else {
+                physics::ray_box(eye, look, pick, reach).map(|h| h.0)
+            };
+            if let Some(hit) = hit
+                && (contains_eye || hit < distance)
+            {
+                distance = hit;
+                closest = Some((id, kind, bounds.offset(offset.x, offset.y, offset.z)));
+            }
+        }
+        closest
     }
     pub(crate) fn data_mut(&mut self, id: u64) -> Option<&mut Compound> {
         if let Some(e) = self.list.iter_mut().find(|e| e.state.id == id) {
@@ -55,21 +146,33 @@ impl Entities {
         damage: i32,
         push: DVec3,
     ) -> bool {
+        self.hurt_actor_result(id, mob, damage, push)
+            .unwrap_or(false)
+    }
+
+    /// Returns death status for a landed hit, or `None` when damage was rejected.
+    pub(crate) fn hurt_actor_result(
+        &mut self,
+        id: u64,
+        mob: MobSpecies,
+        damage: i32,
+        push: DVec3,
+    ) -> Option<bool> {
         fn hit<K>(
             e: &mut Entity<K>,
             mob: MobSpecies,
             damage: i32,
             push: DVec3,
             sounds: &mut Vec<EntitySound>,
-        ) -> bool {
+        ) -> Option<bool> {
             if e.state.hurt_ticks > 0 || e.dying() {
-                return false;
+                return None;
             }
             let hp = e
                 .original
                 .entry("Health".into())
                 .or_insert(Tag::Short(mob.properties().max_health as i16));
-            let Tag::Short(h) = hp else { return false };
+            let Tag::Short(h) = hp else { return None };
             *h = h.saturating_sub(damage.min(i32::from(i16::MAX)) as i16);
             let dead = *h <= 0;
             e.state.hurt_ticks = 10;
@@ -80,25 +183,28 @@ impl Entities {
             {
                 sounds.push(sound);
             }
-            dead
+            Some(dead)
         }
         if mob == MobSpecies::FireflyCluster {
-            return false;
+            return None;
         }
+        let mut outcome = None;
         let mut death = None;
         macro_rules! hit_group {
             ($group:expr) => {
                 if let Some(e) = $group.iter_mut().find(|e| e.state.id == id)
-                    && hit(e, mob, damage, push, &mut self.sounds)
+                    && let Some(dead) = hit(e, mob, damage, push, &mut self.sounds)
                 {
-                    death = Some((e.state.position, e.original.clone(), e.rng.next_long()));
+                    outcome = Some(dead);
+                    if dead {
+                        death = Some((e.state.position, e.original.clone(), e.rng.next_long()));
+                    }
                 }
             };
         }
         hit_group!(self.list);
         hit_group!(self.hostiles);
         hit_group!(self.extra);
-        let dead = death.is_some();
         if let Some((position, data, seed)) = death {
             let mut r = JavaRandom::new(seed);
             let size = match data.get("Size") {
@@ -148,7 +254,7 @@ impl Entities {
                 }
             }
         }
-        dead
+        outcome
     }
     pub(super) fn split_slime(&mut self, position: DVec3, size: i32, r: &mut JavaRandom) {
         for j in 0..1 + r.next_int_bounded(4) {
@@ -167,16 +273,16 @@ impl Entities {
             d.insert("Health".into(), Tag::Short((size / 2 * size / 2) as i16));
         }
     }
-    pub(crate) fn deflect(&mut self, id: u64, dir: DVec3) {
-        if let Some(e) = self
+    pub(crate) fn deflect(&mut self, id: u64, dir: DVec3) -> Option<(DVec3, [f32; 2])> {
+        let e = self
             .extra
             .iter_mut()
-            .find(|e| e.state.id == id && e.state.kind == WorldEntityKind::Fireball)
-        {
-            e.velocity = dir * 2.;
-            e.original.insert("BtaRustOwner".into(), Tag::Long(0));
-            e.age = 0;
-        }
+            .find(|e| e.state.id == id && e.state.kind == WorldEntityKind::Fireball)?;
+        e.velocity = dir * 2.;
+        e.original.insert("BtaRustOwner".into(), Tag::Long(0));
+        e.age = 0;
+        let pitches = std::array::from_fn(|_| 1.3 + e.rng.next_float() * 0.4);
+        Some((e.state.position, pitches))
     }
     pub(crate) fn update_hostiles(
         &mut self,
@@ -565,6 +671,24 @@ impl Entities {
                 }
             }))
     }
+    pub(crate) fn ember_wolf_contacts(&self) -> impl Iterator<Item = (u64, Aabb)> + '_ {
+        self.extra
+            .iter()
+            .filter(|entity| {
+                entity.state.kind == WorldEntityKind::Mob(MobSpecies::Wolf) && !entity.dying()
+            })
+            .map(|entity| (entity.state.id, entity.ext_bounds()))
+    }
+
+    pub(crate) fn ignite_wolf_on_ember(&mut self, id: u64) {
+        self.hurt_actor(id, MobSpecies::Wolf, 8, DVec3::ZERO);
+        if let Some(wolf) = self.extra.iter_mut().find(|e| e.state.id == id) {
+            wolf.original.insert("Fire".into(), Tag::Short(100));
+            wolf.original.insert("FallDistance".into(), Tag::Float(0.));
+            wolf.velocity += crate::sim::ember_fling(wolf.velocity);
+        }
+    }
+
     pub(crate) fn blast_mobs(&mut self, w: &World, pos: DVec3, size: f32) {
         let mut hits = Vec::new();
         for e in &self.list {

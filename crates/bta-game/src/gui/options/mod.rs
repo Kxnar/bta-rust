@@ -270,6 +270,9 @@ impl GuiState {
                 ui.consumed = true;
                 ui.clicks += 1;
                 if !selected {
+                    if self.options.page == Page::AssetPacks {
+                        out.push(Action::ApplyPendingAssetPacks);
+                    }
                     self.options.page = *page;
                     self.options.scroll = 0.0;
                     self.options.search_focus = *page == Page::Search;
@@ -633,6 +636,9 @@ impl GuiState {
             None => {}
         }
         if ui.button([cx - 100.0, lh - 24.0, 200.0, 20.0], "Done", true) {
+            if self.options.page == Page::AssetPacks {
+                out.push(Action::ApplyPendingAssetPacks);
+            }
             self.options.rebinding = None;
             self.options.search_focus = false;
             self.pop();
@@ -679,6 +685,7 @@ mod tests {
         let mut ctx = GuiContext {
             config: &mut config,
             sim: None,
+            third_person: false,
             assets: &assets,
             subtitles: &[],
             controllers: &[],

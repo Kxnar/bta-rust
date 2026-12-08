@@ -22,6 +22,12 @@ pub struct SoundEntry {
     pub(crate) attenuation_distance: Option<f32>,
 }
 
+impl SoundEntry {
+    pub fn attenuation_distance(&self) -> f32 {
+        self.attenuation_distance.unwrap_or(16.0)
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct SoundEvent {
     pub(crate) subtitle: Option<String>,
@@ -46,22 +52,35 @@ pub struct SoundIndex {
 }
 
 pub fn parse_sounds_json(text: &str) -> Result<BTreeMap<String, SoundEvent>> {
+    let mut events = BTreeMap::new();
+    merge_sounds_json(&mut events, text)?;
+    Ok(events)
+}
+
+pub(crate) fn merge_sounds_json(
+    events: &mut BTreeMap<String, SoundEvent>,
+    text: &str,
+) -> Result<()> {
     let v: Value = serde_json::from_str(text).context("sounds.json is not valid JSON")?;
     let obj = v.as_object().context("sounds.json root is not an object")?;
-    let mut out = BTreeMap::new();
-    for (event, def) in obj {
-        let subtitle = def
-            .get("subtitle")
-            .and_then(Value::as_str)
-            .map(str::to_string);
-        let sounds = def
-            .get("sounds")
-            .and_then(Value::as_array)
-            .map(|arr| arr.iter().filter_map(parse_entry).collect())
-            .unwrap_or_default();
-        out.insert(event.clone(), SoundEvent { subtitle, sounds });
+    for (name, def) in obj {
+        let event = events.entry(name.clone()).or_default();
+        let replace = &def["replace"];
+        if replace.as_bool() == Some(true)
+            || replace
+                .as_str()
+                .is_some_and(|value| value.eq_ignore_ascii_case("true"))
+        {
+            *event = SoundEvent::default();
+        }
+        if let Some(subtitle) = def["subtitle"].as_str() {
+            event.subtitle = Some(subtitle.to_owned());
+        }
+        if let Some(sounds) = def["sounds"].as_array() {
+            event.sounds.extend(sounds.iter().filter_map(parse_entry));
+        }
     }
-    Ok(out)
+    Ok(())
 }
 
 fn parse_entry(v: &Value) -> Option<SoundEntry> {
@@ -108,21 +127,29 @@ impl SoundIndex {
         let text = std::fs::read_to_string(sounds_json)
             .with_context(|| format!("reading {}", sounds_json.display()))?;
         let events = parse_sounds_json(&text)?;
-        let legacy_files = mojang_sounds_json
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .and_then(|t| serde_json::from_str::<Value>(&t).ok())
-            .and_then(|v| v.get("sounds").and_then(Value::as_array).cloned())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|s| s.as_str().map(str::to_string))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let legacy_files = mojang_sounds_json.map_or_else(Vec::new, Self::read_legacy_files);
         Ok(Self {
             events,
             legacy_files,
             roots,
         })
+    }
+
+    pub(crate) fn read_legacy_files(path: &Path) -> Vec<String> {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|json| {
+                Some(
+                    json["sounds"]
+                        .as_array()?
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                        .collect(),
+                )
+            })
+            .unwrap_or_default()
     }
 
     /// Expand an event into concrete file entries, following `type: event` links.

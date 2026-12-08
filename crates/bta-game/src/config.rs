@@ -39,6 +39,8 @@ pub(crate) fn data_dir() -> PathBuf {
 #[serde(default)]
 pub(crate) struct GameConfig {
     pub(crate) render_distance: u32,
+    pub(crate) window_width: u32,
+    pub(crate) window_height: u32,
     pub(crate) fov: f32,
     pub(crate) vsync: bool,
     pub(crate) smooth_lighting: bool,
@@ -75,6 +77,7 @@ pub(crate) struct GameConfig {
     pub(crate) keybinds: BTreeMap<String, String>,
     /// `GameSettings.FLIGHT_SMOOTHNESS` (`0..=1`, default `0.5`).
     pub(crate) flight_smoothness: f32,
+    pub(crate) flight_speed: f32,
     /// `GameSettings.PLACEMENT_MODE`: 0 Default, 1 Auto, 2 Horizontal, 3 Vertical.
     pub(crate) placement_mode: u8,
     /// `GameSettings.AUTO_HIT`: holding attack keeps swinging at entities.
@@ -176,6 +179,9 @@ pub(crate) const KEYBINDS: &[(&str, &str, &str)] = &[
     ("hide_hud", "Immersive Mode", "F1"),
     ("screenshot", "Screenshot", "F2"),
     ("debug", "Toggle Debug", "F3"),
+    ("release_cursor", "Release Cursor", "F12"),
+    ("toggle_frame_limit", "Toggle Frame Limit", ""),
+    ("load_chunks_quickly", "Load Chunks Quickly", ""),
     ("collision_boxes", "Show collision boxes", "KeyB"),
     ("chunk_borders", "Show chunk borders", "KeyG"),
     ("clear_chat", "Clear Chat", "KeyC"),
@@ -184,6 +190,9 @@ pub(crate) const KEYBINDS: &[(&str, &str, &str)] = &[
     ("debug_texture_atlas", "Toggle Texture Atlas", ""),
     ("debug_texture_layer", "Shift Texture Atlas Layer", ""),
     ("debug_reload_chunks", "Reload Chunks", "KeyA"),
+    ("debug_reload_client", "Reload Client Resources", "KeyR"),
+    ("debug_lightmap", "Toggle Lightmap Style", "KeyL"),
+    ("debug_fullbright", "Toggle Fullbright", "KeyF"),
     ("debug_smooth_lighting", "Toggle Smooth Lighting", "KeyS"),
     ("debug_shortcuts", "Show Debug Shortcuts", "KeyQ"),
     ("fullscreen", "Fullscreen", "F11"),
@@ -236,7 +245,7 @@ pub(crate) const HOTBAR_BINDINGS: [&str; 9] = [
 ];
 
 /// Debug actions dispatched only while the Toggle Debug binding is held.
-pub(crate) const DEBUG_CHORDS: [&str; 11] = [
+pub(crate) const DEBUG_CHORDS: [&str; 14] = [
     "gamemode",
     "collision_boxes",
     "chunk_borders",
@@ -246,6 +255,9 @@ pub(crate) const DEBUG_CHORDS: [&str; 11] = [
     "debug_texture_atlas",
     "debug_texture_layer",
     "debug_reload_chunks",
+    "debug_reload_client",
+    "debug_lightmap",
+    "debug_fullbright",
     "debug_smooth_lighting",
     "debug_shortcuts",
 ];
@@ -286,6 +298,8 @@ impl Default for GameConfig {
     fn default() -> Self {
         Self {
             render_distance: 12,
+            window_width: 854,
+            window_height: 480,
             fov: 70.0,
             vsync: false,
             smooth_lighting: true,
@@ -308,6 +322,7 @@ impl Default for GameConfig {
             vignette: true,
             keybinds: default_keybinds(),
             flight_smoothness: 0.5,
+            flight_speed: 0.5,
             placement_mode: 0,
             auto_hit: true,
             easy_bridge: true,
@@ -339,6 +354,23 @@ pub(crate) fn default_keybinds() -> BTreeMap<String, String> {
 }
 
 impl GameConfig {
+    pub(crate) fn window_resolution(&self) -> crate::app::Resolution {
+        crate::app::Resolution {
+            width: self.window_width.clamp(16, 16384),
+            height: self.window_height.clamp(16, 16384),
+        }
+    }
+
+    /// The position of the Java mouse sensitivity slider for the saved degrees per count.
+    pub(crate) fn mouse_sensitivity_position(&self) -> f32 {
+        ((self.mouse_sensitivity / 1.2).cbrt() - 0.2) / 0.6
+    }
+
+    pub(crate) fn set_mouse_sensitivity_position(&mut self, position: f32) {
+        let base = position.clamp(0.0, 1.0) * 0.6 + 0.2;
+        self.mouse_sensitivity = (base * base * base * 8.0) * 0.15;
+    }
+
     pub(crate) fn font_choice(&self) -> bta_assets::FontChoice {
         use bta_assets::FontChoice;
         [
@@ -418,6 +450,11 @@ impl GameConfig {
                 0.5
             };
         }
+        self.flight_speed = if self.flight_speed.is_finite() {
+            self.flight_speed.clamp(0.0, 5.0)
+        } else {
+            0.5
+        };
         self.colorblind = self.colorblind.min(4);
         self.placement_mode = self.placement_mode.min(3);
         self.immersive_mode = self.immersive_mode.min(2);
@@ -847,6 +884,14 @@ pub(crate) mod tests {
         assert_eq!(defaults, GameConfig::default());
         assert_eq!(defaults.render_distance, 12);
         assert_eq!(defaults.fov, 70.0);
+        assert_eq!(
+            defaults.window_resolution(),
+            crate::app::Resolution {
+                width: 854,
+                height: 480
+            }
+        );
+        assert_eq!(defaults.flight_speed, 0.5);
         let wide = GameConfig {
             fov: 125.0,
             ..GameConfig::default()
@@ -866,6 +911,9 @@ pub(crate) mod tests {
         let custom = GameConfig {
             render_distance: 20,
             fov: 90.0,
+            window_width: 1024,
+            window_height: 768,
+            flight_speed: 2.25,
             vsync: true,
             master_volume: 0.25,
             selected_bta_source: Some("/opt/bta/client.jar".into()),

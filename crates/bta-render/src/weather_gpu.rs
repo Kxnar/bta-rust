@@ -18,8 +18,10 @@ pub(crate) const RADIUS: i32 = 10;
 
 /// Column hash from `EntityRenderer.renderRainSnow`.
 fn column_seed(x: i32, z: i32) -> i64 {
-    let (x, z) = (i64::from(x), i64::from(z));
-    x * x * 3121 + x * 45_238_971 + z * z * 418_711 + z * 13761
+    i64::from(x.wrapping_mul(x)) * 3121
+        + i64::from(x) * 45_238_971
+        + i64::from(z.wrapping_mul(z)) * 418_711
+        + i64::from(z) * 13761
 }
 
 /// Vertical curtains for every column around the camera whose precipitation
@@ -47,10 +49,16 @@ fn rain_columns(
     snow_at: &impl Fn(i32, i32) -> bool,
 ) {
     let camera = frame.camera.camera_pos;
-    let ticks = frame.world.season.time;
+    let ticks = frame
+        .effects
+        .animation_tick
+        .map_or(frame.world.season.time, |t| t as i64);
     let partial = frame.world.partial_tick;
     let weather = &frame.effects.weather;
-    let strength = weather.precipitation.clamp(0., 1.);
+    let strength = weather
+        .rain_curtain_strength
+        .unwrap_or(weather.precipitation)
+        .clamp(0., 1.);
     if strength <= 0. {
         return;
     }
@@ -60,8 +68,8 @@ fn rain_columns(
         camera.z.floor() as i32,
     );
     let mut rng = JavaRandom::new(0);
-    for z in cz - RADIUS..=cz + RADIUS {
-        for x in cx - RADIUS..=cx + RADIUS {
+    for x in cx - RADIUS..=cx + RADIUS {
+        for z in cz - RADIUS..=cz + RADIUS {
             let Some(top) = height(x, z) else {
                 continue;
             };
@@ -71,14 +79,17 @@ fn rain_columns(
                 continue;
             }
             // Snow columns (snow weather, or rain over cold biomes) fall as particles.
-            if weather.snow || snow_at(x, z) {
+            if weather.snow || (!weather.blood_rain && snow_at(x, z)) {
                 continue;
             }
             let seed = column_seed(x, z);
             rng.set_seed(seed);
-            let (u_off, v_off, layer) = {
-                let t = (((ticks + seed) & 31) as f32 + partial) / 32. * (3. + rng.next_float());
-                (0., t, misc::RAIN)
+            let scroll =
+                ((ticks.wrapping_add(seed) & 31) as f32 + partial) / 32. * (3. + rng.next_float());
+            let (v_off, layer) = if weather.blood_rain {
+                (-scroll, misc::BLOOD_RAIN)
+            } else {
+                (scroll, misc::RAIN)
             };
             let dx = f64::from(x) + 0.5 - camera.x;
             let dz = f64::from(z) + 0.5 - camera.z;
@@ -116,7 +127,7 @@ fn rain_columns(
                         b + Vec3::Y * fy1,
                         a + Vec3::Y * fy1,
                     ],
-                    [[u_off, v1], [u_off + 1., v1], [u_off + 1., v0], [u_off, v0]],
+                    [[0., v0], [1., v0], [1., v1], [0., v1]],
                     color,
                     layer,
                     f,
@@ -195,6 +206,48 @@ pub(crate) fn lightning(out: &mut Vec<OverlayVertex>, bolt: &LightningBolt) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn blood_rain_selects_its_texture_and_reverses_scroll_at_the_same_tick() {
+        let mut frame = crate::Frame {
+            camera: crate::FrameCamera {
+                camera_pos: glam::DVec3::new(0.5, 64., 0.5),
+                ..Default::default()
+            },
+            world: crate::FrameWorld {
+                season: bta_world::SeasonState::new(6000),
+                partial_tick: 0.5,
+                ..Default::default()
+            },
+            effects: crate::FrameEffects {
+                animation_tick: Some(8),
+                weather: crate::WeatherState {
+                    precipitation: 1.,
+                    rain_curtain_strength: Some(0.6),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        };
+        let height = |x, z| ((x, z) == (0, 0)).then_some(60);
+        let mut ordinary = vec![];
+        rain_columns(&mut ordinary, &frame, &height, &|_| 0xf0, &|_, _| false);
+        frame.effects.weather.blood_rain = true;
+        let mut blood = vec![];
+        rain_columns(&mut blood, &frame, &height, &|_| 0xf0, &|_, _| true);
+        assert_eq!(ordinary.len(), 12);
+        assert_eq!(blood.len(), 12);
+        let scroll = (8.5 / 32.) * (3. + 0.730_967_76);
+        for (normal, inverted) in ordinary.iter().zip(&blood) {
+            assert_eq!(normal.layer, misc::RAIN);
+            assert_eq!(inverted.layer, misc::BLOOD_RAIN);
+            assert_eq!(normal.color[3], 153);
+            assert_eq!(normal.color, inverted.color);
+            let base = normal.p[1] * 0.25;
+            assert!((normal.uv[1] - (base + scroll)).abs() < 1e-6);
+            assert!((inverted.uv[1] - (base - scroll)).abs() < 1e-6);
+        }
+    }
 
     #[test]
     fn rain_stops_at_the_column_height() {

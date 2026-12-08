@@ -159,6 +159,41 @@ fn ry(d: f32) -> Mat4 {
 fn rz(d: f32) -> Mat4 {
     Mat4::from_rotation_z(d.to_radians())
 }
+
+pub(crate) fn block_display_matrix(
+    pose: bta_assets::models::ModelDisplayPos,
+    left_handed: bool,
+) -> Mat4 {
+    let sign = if left_handed { -1. } else { 1. };
+    let [x, y, z] = pose.translation;
+    let [pitch, yaw, roll] = pose.rotation;
+    t(sign * x / 16., y / 16., z / 16.)
+        * rx(pitch)
+        * ry(sign * yaw)
+        * rz(sign * roll)
+        * Mat4::from_scale(Vec3::from(pose.scale))
+}
+
+#[cfg(test)]
+#[test]
+fn pack_block_display_uses_pinned_hand_transforms() {
+    let pose = bta_assets::models::ModelDisplayPos {
+        translation: [4., 2., -6.],
+        rotation: [18., 59., -33.],
+        scale: [0.55, 1.25, 0.75],
+    };
+    let corner = Vec3::new(0.5, -0.5, 0.5);
+    for (left, expected) in [
+        (false, Vec3::new(0.514_904_56, -0.604_717_4, -0.310_092_03)),
+        (true, Vec3::new(-0.277_333_56, -0.442_007_54, 0.158_507_5)),
+    ] {
+        let actual = block_display_matrix(pose, left).transform_point3(corner);
+        assert!(
+            actual.abs_diff_eq(expected, 1e-6),
+            "{actual:?} != {expected:?}"
+        );
+    }
+}
 pub(crate) struct ItemMeshes {
     table: bta_world::BlockTable,
     pub(crate) leaves_quality: bta_assets::models::LeavesQuality,
@@ -211,8 +246,20 @@ fn item(
             .and_then(|i| i.block_id)
             .unwrap_or(id);
         let basis = if hand {
-            // BlockModelStandard.DEFAULT_BLOCK_FIRST_PERSON_RIGHT_HAND: Ry(45°), scale 0.4.
-            base * ry(45.) * Mat4::from_scale(Vec3::splat(0.4))
+            let left_handed = ctx.frame.effects.player_skin.left_handed;
+            let context = if left_handed {
+                "firstperson_lefthand"
+            } else {
+                "firstperson_righthand"
+            };
+            let visual = assets.visuals.get(usize::from(block), meta);
+            let transform = if let Some(pose) = assets.pack_block_display(visual, context) {
+                block_display_matrix(pose, left_handed)
+            } else {
+                // BlockModelStandard's stock first-person block pose.
+                ry(45.) * Mat4::from_scale(Vec3::splat(0.4))
+            };
+            base * transform
         } else {
             base
         };
@@ -287,7 +334,8 @@ pub(crate) fn build(
     let effects = &ctx.frame.effects;
     let assets = ctx.assets;
     out.clear();
-    let show_outlines = world.show_hand && effects.photo_ortho.is_none();
+    let show_outlines =
+        (world.show_hand || effects.outline_during_zoom) && effects.photo_ortho.is_none();
     for &(ends, color) in &effects.debug_lines {
         for p in ends {
             out.push(OverlayVertex {
@@ -334,9 +382,43 @@ pub(crate) fn build(
         let bridge = effects.easy_bridge_outline.map(|p| (p, full));
         for (pos, bounds) in selection.into_iter().chain(bridge) {
             let origin = Vec3::new(pos.x as f32, pos.y as f32, pos.z as f32);
+            if world.selection.is_some_and(|hit| hit.pos == pos)
+                && let Some(edges) = world
+                    .source
+                    .and_then(|source| bta_world::physics::selection_outline(source, pos))
+            {
+                let edges = edges.iter().map(|edge| {
+                    edge.map(|p| {
+                        let p = Vec3::from(p);
+                        origin + p + (p - 0.5) * 2. * 0.002
+                    })
+                });
+                stroke_selection(out, edges, effects.outline_visibility, vp, ctx.dimensions);
+                continue;
+            }
             push_selection(
                 out,
                 origin,
+                bounds,
+                effects.outline_visibility,
+                vp,
+                ctx.dimensions,
+            );
+        }
+        if let Some(bounds) = world.selected_entity_bounds {
+            // The box helper expands by 0.002. Java entity outlines expand by 0.02.
+            let extra = 0.02f32 - 0.002;
+            let bounds = [
+                bounds.min_x as f32 - extra,
+                bounds.min_y as f32 - extra,
+                bounds.min_z as f32 - extra,
+                bounds.max_x as f32 + extra,
+                bounds.max_y as f32 + extra,
+                bounds.max_z as f32 + extra,
+            ];
+            push_selection(
+                out,
+                Vec3::ZERO,
                 bounds,
                 effects.outline_visibility,
                 vp,
@@ -479,6 +561,38 @@ pub(crate) fn build(
             );
         }
     }
+    if let Some(player) = &effects.third_person_player
+        && let Some(id) = world.held_item_id
+        && let Some(visual) = assets.item_block_visual(id, i16::from(world.held_item_meta))
+    {
+        let left_handed = effects.player_skin.left_handed;
+        let context = if left_handed {
+            "thirdperson_lefthand"
+        } else {
+            "thirdperson_righthand"
+        };
+        if let Some(pose) = assets.pack_block_display(visual, context)
+            && let Some(attachment) =
+                crate::entities_gpu::player_item_attachment(assets, player, left_handed)
+        {
+            item(
+                cache,
+                out,
+                ctx,
+                atlas,
+                ItemDraw {
+                    id: Some(id),
+                    layer: atlas.item_layers.get(&id).copied().unwrap_or(0),
+                    meta: world.held_item_meta,
+                    base: attachment * block_display_matrix(pose, left_handed),
+                    light: sample_light(player.position.as_vec3() + Vec3::Y * 0.5),
+                    hand: false,
+                    tint: [255; 4],
+                    normal_xform: None,
+                },
+            );
+        }
+    }
     let mut flashes = Vec::new();
     block_entities(cache, out, &mut flashes, ctx, sample_light);
     bobbers_and_cannonballs(out, ctx, sample_light);
@@ -544,11 +658,32 @@ fn push_selection(
     let color = [0, 0, 0, ((0.35 + value * 0.3) * 255.).round() as u8];
     let mut edges = Vec::with_capacity(24);
     push_wire_box(&mut edges, origin, bounds, color);
+    stroke_selection(
+        out,
+        edges
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|edge| [Vec3::from(edge[0].p), Vec3::from(edge[1].p)]),
+        value,
+        vp,
+        dimensions,
+    );
+}
+
+fn stroke_selection(
+    out: &mut Vec<OverlayVertex>,
+    edges: impl IntoIterator<Item = [Vec3; 2]>,
+    value: f32,
+    vp: Mat4,
+    dimensions: [u32; 2],
+) {
+    let color = [0, 0, 0, ((0.35 + value * 0.3) * 255.).round() as u8];
     let view = glam::Vec2::new(dimensions[0] as f32, dimensions[1] as f32);
     let inverse = vp.inverse();
-    for edge in edges.as_chunks::<2>().0 {
-        let mut a = vp * Vec3::from(edge[0].p).extend(1.);
-        let mut b = vp * Vec3::from(edge[1].p).extend(1.);
+    for [from, to] in edges {
+        let mut a = vp * from.extend(1.);
+        let mut b = vp * to.extend(1.);
         // Clip against the reversed-Z near plane before perspective division.
         let (da, db) = (a.w - a.z, b.w - b.z);
         if da < 0. && db < 0. {

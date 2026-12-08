@@ -821,11 +821,12 @@ fn live_gameplay_edges() {
         let s: Vec<_> = row.split_whitespace().collect();
         match s[0] {
             "ENTER" => {
-                let sim = Sim::with_registry(
+                let mut sim = Sim::with_registry(
                     World::new(0, WorldType::Nether),
                     std::sync::Arc::new(reg.clone()),
                 )
                 .unwrap();
+                sim.step(InputFrame::default()).unwrap();
                 let keys = sim
                     .unlocked_achievements()
                     .iter()

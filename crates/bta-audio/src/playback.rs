@@ -12,7 +12,7 @@ use bta_core::rng::JavaRandom;
 use rodio::mixer::Mixer;
 use rodio::{Decoder, OutputStreamBuilder, Sink, Source};
 
-use crate::{Controls, MAX_VOICES, PlayRequest, Request, SoundCategory};
+use crate::{Controls, MAX_VOICES, Placement, PlayRequest, RecordRequest, Request, record_codec};
 
 const UPDATE_INTERVAL: Duration = Duration::from_millis(10);
 type SoundBytes = Arc<[u8]>;
@@ -37,143 +37,286 @@ pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<
     };
     stream.log_on_drop(false);
 
-    let mut voices = Vec::with_capacity(MAX_VOICES);
+    let mut voices = Voices::default();
     let mut cache = HashMap::new();
     let seed = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos() as i64);
     let mut rng = JavaRandom::new(seed);
-    let mut gains = controls.gains();
-    let mut music: Option<Voice> = None;
-    let mut preview: Option<Voice> = None;
+    let mut music_controls = controls.music_controls();
+    let mut music: Option<Sink> = None;
+    let mut record: Option<RecordVoice> = None;
+    let mut preview: Option<Sink> = None;
     controls.available.store(!failed.load(Relaxed), Relaxed);
 
     while !failed.load(Relaxed) {
         let request = requests.recv_timeout(UPDATE_INTERVAL);
-        voices.retain(|voice: &Voice| !voice.sink.empty());
-        if music.as_ref().is_some_and(|m| m.sink.empty()) {
+        if music.as_ref().is_some_and(Sink::empty) {
             music = None;
             controls.music_playing.store(false, Relaxed);
         }
-        // Slider changes apply to playing voices of that category at once.
-        let new_gains = controls.gains();
-        if new_gains != gains {
-            gains = new_gains;
-            for voice in voices.iter().chain(&music).chain(&preview) {
-                voice.apply_gain(&gains);
+        if record.as_ref().is_some_and(|active| active.sink.empty()) {
+            record = None;
+            controls.record_playing.store(false, Relaxed);
+        }
+        let listener = controls.listener_position.lock().map_or([0.0; 3], |p| *p);
+        voices.update_listener(listener);
+        if let Some(active) = &record {
+            active.update_listener(listener);
+        }
+        let new_controls = controls.music_controls();
+        let (music_gain, muted) = new_controls;
+        if new_controls != music_controls {
+            music_controls = new_controls;
+            if music_gain == 0.0 && music.take().is_some() {
+                controls.music_playing.store(false, Relaxed);
+            } else if let Some(music) = &music {
+                music.set_volume(if muted { 0.0 } else { music_gain });
             }
         }
         match request {
-            Ok(Request::Play(request)) if gains[request.category as usize] > 0.0 => {
-                start_voice(&mut voices, || {
-                    let sound = resolve(sounds, &request, &mut rng)?;
-                    let decoder = load_sound(sounds, &mut cache, sound.file)?;
-                    Some(Voice::new(
-                        stream.mixer(),
-                        decoder,
-                        sound,
-                        request.category,
-                        &gains,
-                    ))
-                });
+            Ok(Request::Play(request)) => {
+                if let Some(sound) = resolve(sounds, &request, &mut rng) {
+                    voices.start(sound.priority, sound.position, || {
+                        let decoder = load_sound(sounds, &mut cache, sound.file)?;
+                        Some(start_sink(stream.mixer(), decoder, &sound))
+                    });
+                }
             }
             Ok(Request::Preview(request)) => {
+                drop(preview.take());
                 preview = request.and_then(|request| {
                     let sound = resolve(sounds, &request, &mut rng)?;
                     let decoder = load_sound(sounds, &mut cache, sound.file)?;
-                    Some(Voice::new(
-                        stream.mixer(),
-                        decoder,
-                        sound,
-                        request.category,
-                        &gains,
-                    ))
+                    Some(start_sink(stream.mixer(), decoder, &sound))
                 });
             }
             Ok(Request::Music(event)) => {
-                if let Some(m) = music.take() {
-                    m.sink.stop();
+                drop(music.take());
+                if event.is_none() {
+                    drop(record.take());
+                    controls.record_playing.store(false, Relaxed);
                 }
-                let track = event.and_then(|event| {
-                    let request = PlayRequest {
-                        event,
-                        category: SoundCategory::Music,
-                        volume: 1.0,
-                        pitch: 1.0,
-                    };
-                    let sound = resolve(sounds, &request, &mut rng)?;
-                    // Music streams from disk: tracks are minutes long.
-                    let path = sounds.find_file(sound.file)?;
-                    let file = std::fs::File::open(path).ok()?;
-                    let decoder = Decoder::new_vorbis(std::io::BufReader::new(file)).ok()?;
-                    if let Some((title, artist)) = sound.credit
-                        && let Ok(mut now) = controls.now_playing.lock()
-                    {
-                        *now = Some((title.to_owned(), artist.to_owned()));
-                    }
-                    Some(Voice::new(
-                        stream.mixer(),
-                        decoder,
-                        sound,
-                        SoundCategory::Music,
-                        &gains,
-                    ))
-                });
+                let track = event
+                    .filter(|_| record.is_none() && music_gain > 0.0)
+                    .and_then(|event| {
+                        let request = PlayRequest {
+                            event,
+                            slider_gain: if muted { 0.0 } else { music_gain },
+                            volume: 1.0,
+                            pitch: 1.0,
+                            placement: Placement::Unattenuated,
+                        };
+                        let sound = resolve(sounds, &request, &mut rng)?;
+                        let sink = start_streamed_sink(sounds, stream.mixer(), &sound)?;
+                        if let Some((title, artist)) = sound.credit
+                            && let Ok(mut now) = controls.now_playing.lock()
+                        {
+                            *now = Some((title.to_owned(), artist.to_owned()));
+                        }
+                        Some(sink)
+                    });
                 controls.music_playing.store(track.is_some(), Relaxed);
                 music = track;
             }
-            Ok(Request::Play(_)) | Err(RecvTimeoutError::Timeout) => {}
+            Ok(Request::Record(request)) => {
+                drop(record.take());
+                if let Some(request) = request
+                    && let Some(sound) = resolve_record(sounds, &request, &mut rng)
+                {
+                    drop(music.take());
+                    controls.music_playing.store(false, Relaxed);
+                    record = RecordVoice::start(
+                        sounds,
+                        stream.mixer(),
+                        sound,
+                        request.position,
+                        listener,
+                    );
+                }
+                controls.record_playing.store(record.is_some(), Relaxed);
+            }
+            Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => break,
         }
     }
 
     controls.available.store(false, Relaxed);
     controls.music_playing.store(false, Relaxed);
+    controls.record_playing.store(false, Relaxed);
 }
 
-fn start_voice(voices: &mut Vec<Voice>, create: impl FnOnce() -> Option<Voice>) {
-    if voices.len() < MAX_VOICES
-        && let Some(voice) = create()
-    {
-        voices.push(voice);
-    }
+#[derive(Default)]
+struct Voices {
+    slots: [Option<Voice>; MAX_VOICES],
+    next: usize,
 }
 
 struct Voice {
     sink: Sink,
-    volume: f32,
-    category: SoundCategory,
+    priority: bool,
+    position: Option<PositionalGain>,
 }
 
-impl Voice {
-    fn new(
-        mixer: &Mixer,
-        source: impl Source + Send + 'static,
-        sound: ResolvedSound<'_>,
-        category: SoundCategory,
-        gains: &[f32; SoundCategory::COUNT],
-    ) -> Self {
-        let voice = Self {
-            sink: Sink::connect_new(mixer),
-            volume: sound.volume,
-            category,
-        };
-        voice.apply_gain(gains);
-        voice.sink.append(source.speed(sound.pitch));
-        voice
+impl Voices {
+    fn start(
+        &mut self,
+        priority: bool,
+        position: Option<PositionalGain>,
+        create: impl FnOnce() -> Option<Sink>,
+    ) {
+        let mut indices = (0..MAX_VOICES).map(|offset| (self.next + offset) % MAX_VOICES);
+        let slot = indices
+            .clone()
+            .find(|&slot| {
+                self.slots[slot]
+                    .as_ref()
+                    .is_none_or(|voice| voice.sink.empty())
+            })
+            .or_else(|| {
+                indices.find(|&slot| {
+                    self.slots[slot]
+                        .as_ref()
+                        .is_some_and(|voice| !voice.priority)
+                })
+            });
+        if let Some(slot) = slot
+            && let Some(sink) = create()
+        {
+            self.slots[slot] = Some(Voice {
+                sink,
+                priority,
+                position,
+            });
+            self.next = (slot + 1) % MAX_VOICES;
+        }
+    }
+    fn update_listener(&self, listener: [f32; 3]) {
+        for voice in self.slots.iter().flatten() {
+            if let Some(position) = voice.position
+                && !voice.sink.empty()
+            {
+                position.update(&voice.sink, listener);
+            }
+        }
+    }
+}
+
+fn start_sink(
+    mixer: &Mixer,
+    source: impl Source + Send + 'static,
+    sound: &ResolvedSound<'_>,
+) -> Sink {
+    let sink = Sink::connect_new(mixer);
+    sink.set_volume(sound.gain);
+    sink.append(source.speed(sound.pitch));
+    sink
+}
+
+/// Records have their own streaming source, admitted independent of distance.
+struct RecordVoice {
+    sink: Sink,
+    position: PositionalGain,
+}
+
+#[derive(Clone, Copy)]
+struct PositionalGain {
+    position: [f32; 3],
+    gain: f32,
+    range: f32,
+}
+
+impl PositionalGain {
+    fn at(self, listener: [f32; 3]) -> f32 {
+        let [x, y, z] = std::array::from_fn(|i| self.position[i] - listener[i]);
+        self.with_distance((x * x + y * y + z * z).sqrt())
     }
 
-    /// `volume * SoundCategoryHelper.getEffectiveVolume(category)`.
-    fn apply_gain(&self, gains: &[f32; SoundCategory::COUNT]) {
-        self.sink
-            .set_volume((self.volume * gains[self.category as usize]).min(1.0));
+    fn with_distance(self, distance: f32) -> f32 {
+        if distance <= 0.0 {
+            self.gain
+        } else if distance >= self.range {
+            0.0
+        } else {
+            self.gain * (1.0 - distance / self.range)
+        }
     }
+
+    fn update(self, sink: &Sink, listener: [f32; 3]) {
+        let gain = self.at(listener);
+        if gain != sink.volume() {
+            sink.set_volume(gain);
+        }
+    }
+}
+
+impl RecordVoice {
+    fn start(
+        sounds: &SoundIndex,
+        mixer: &Mixer,
+        mut sound: ResolvedSound<'_>,
+        position: [f32; 3],
+        listener: [f32; 3],
+    ) -> Option<Self> {
+        let position = PositionalGain {
+            position,
+            gain: sound.gain,
+            range: sound.attenuation_distance,
+        };
+        sound.gain = position.at(listener);
+        let sink = start_streamed_sink(sounds, mixer, &sound)?;
+        Some(Self { sink, position })
+    }
+
+    fn update_listener(&self, listener: [f32; 3]) {
+        self.position.update(&self.sink, listener);
+    }
+}
+
+fn start_streamed_sink(
+    sounds: &SoundIndex,
+    mixer: &Mixer,
+    sound: &ResolvedSound<'_>,
+) -> Option<Sink> {
+    let path = sounds.find_file(sound.file)?;
+    if record_codec::is_mus(&path) {
+        // MUS obfuscation depends on all preceding bytes. Decode the compressed
+        // container once so that the Vorbis decoder can seek without restarting it.
+        let bytes = record_codec::read_compressed(&path).ok()?;
+        let source = Decoder::new_vorbis(Cursor::new(bytes)).ok()?;
+        Some(start_sink(mixer, source, sound))
+    } else {
+        let file = std::fs::File::open(path).ok()?;
+        let source = Decoder::new_vorbis(std::io::BufReader::new(file)).ok()?;
+        Some(start_sink(mixer, source, sound))
+    }
+}
+
+fn resolve_record<'a>(
+    sounds: &'a SoundIndex,
+    record: &RecordRequest,
+    rng: &mut JavaRandom,
+) -> Option<ResolvedSound<'a>> {
+    resolve(
+        sounds,
+        &PlayRequest {
+            event: record.event.clone(),
+            slider_gain: record.master_gain,
+            volume: 1.0,
+            pitch: 1.0,
+            placement: Placement::Streaming,
+        },
+        rng,
+    )
 }
 
 struct ResolvedSound<'a> {
     file: &'a str,
-    volume: f32,
+    gain: f32,
+    priority: bool,
     pitch: f32,
+    attenuation_distance: f32,
+    position: Option<PositionalGain>,
     /// MusicToast credit (`title`, `author`) of the chosen entry.
     credit: Option<(&'a str, &'a str)>,
 }
@@ -200,24 +343,65 @@ fn resolve<'a>(
             roll -= f64::from(entry.weight);
             roll < 0.0
         })?;
-        volume *= entry.volume;
+        if entry.is_event && matches!(request.placement, Placement::Streaming) {
+            // playMusic follows a link with the original call's gain and pitch.
+            event = &entry.name;
+            continue;
+        }
         pitch *= entry.pitch;
-        if !volume.is_finite() || volume <= 0.0 || !pitch.is_finite() || pitch <= 0.0 {
+        if !pitch.is_finite() {
             return None;
         }
-        if !entry.is_event {
-            return Some(ResolvedSound {
-                file: &entry.name,
-                volume,
-                // Keep Rodio's resampling rate and duration in a practical range.
-                pitch: pitch.clamp(0.125, 8.0),
-                credit: entry
-                    .title
-                    .as_deref()
-                    .map(|t| (t, entry.artist.as_deref().unwrap_or(""))),
-            });
+        let attenuation_distance = entry.attenuation_distance();
+        let range = attenuation_distance * volume.max(1.0);
+        let (base_volume, priority) = match request.placement {
+            Placement::Positional { distance, .. } => {
+                if distance > range {
+                    return None;
+                }
+                (volume.min(1.0), volume > 1.0)
+            }
+            Placement::Global => (volume.min(1.0) * 0.25, false),
+            Placement::Unattenuated => (volume, false),
+            Placement::Streaming => (volume, true),
+        };
+        if entry.is_event {
+            volume *= entry.volume;
+            if !volume.is_finite() || volume <= 0.0 {
+                return None;
+            }
+            event = &entry.name;
+            continue;
         }
-        event = &entry.name;
+        if !entry.volume.is_finite() || entry.volume <= 0.0 {
+            return None;
+        }
+        // The backend clamps the source gain before applying distance falloff.
+        let gain = (base_volume * request.slider_gain * entry.volume).clamp(0.0, 1.0);
+        let position = match request.placement {
+            Placement::Positional { position, distance } => {
+                let spatial = PositionalGain {
+                    position,
+                    gain,
+                    range,
+                };
+                (Some(spatial), spatial.with_distance(distance))
+            }
+            _ => (None, gain),
+        };
+        return Some(ResolvedSound {
+            file: &entry.name,
+            gain: position.1,
+            priority,
+            // The Java sound source clamps after applying the selected entry's pitch.
+            pitch: pitch.clamp(0.5, 2.0),
+            attenuation_distance,
+            position: position.0,
+            credit: entry
+                .title
+                .as_deref()
+                .map(|t| (t, entry.artist.as_deref().unwrap_or(""))),
+        });
     }
     None
 }
@@ -255,7 +439,7 @@ fn load_sound<'a>(
     }
     let bytes = cache.entry(file).or_insert_with(|| {
         let path = index.find_file(file)?;
-        std::fs::read(path).ok().map(Arc::from)
+        record_codec::read_compressed(&path).ok().map(Arc::from)
     });
     match Decoder::new_vorbis(Cursor::new(Arc::clone(bytes.as_ref()?))) {
         Ok(decoder) => Some(decoder),
@@ -276,9 +460,46 @@ mod tests {
     fn request(event: &str) -> PlayRequest {
         PlayRequest {
             event: event.into(),
-            category: SoundCategory::World,
+            slider_gain: 1.0,
             volume: 0.5,
             pitch: 1.0,
+            placement: Placement::Unattenuated,
+        }
+    }
+
+    #[test]
+    fn source_pitch_uses_java_backend_limits_after_entry_scaling() {
+        let sounds = SoundIndex {
+            events: parse_sounds_json(
+                r#"{
+                    "bow": {"sounds": ["bow.ogg"]},
+                    "scaled": {"sounds": [{"name": "bow.ogg", "pitch": 0.75}]}
+                }"#,
+            )
+            .unwrap(),
+            ..SoundIndex::default()
+        };
+        let mut rng = JavaRandom::new(42);
+        for (i, (event, pitch, expected)) in [
+            ("bow", -2.5, 0.5),
+            ("bow", -1.67, 0.5),
+            ("bow", 0.3, 0.5),
+            ("bow", 0.5, 0.5),
+            ("bow", 1.5, 1.5),
+            ("bow", 2.0, 2.0),
+            ("bow", 2.5, 2.0),
+            ("scaled", -0.65, 0.5),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let request = PlayRequest {
+                pitch,
+                ..request(event)
+            };
+            let sound = resolve(&sounds, &request, &mut rng).unwrap();
+            assert_eq!(sound.pitch, expected);
+            println!("pitch {i} {}", sound.pitch.to_bits());
         }
     }
 
@@ -304,7 +525,7 @@ mod tests {
         let mut second_variant_count = 0;
         for _ in 0..1000 {
             let sound = resolve(&sounds, &request("ui.button.click"), &mut rng).unwrap();
-            assert_eq!(sound.volume, 0.125);
+            assert_eq!(sound.gain, 0.125);
             assert_eq!(sound.pitch, 1.5);
             match sound.file {
                 "click1.ogg" => {}
@@ -341,38 +562,190 @@ mod tests {
     }
 
     #[test]
-    fn limits_voices_and_admits_more_after_completion_without_output() {
-        let (mixer, mut output) = mixer(1, 44_100);
-        let mut voices = Vec::new();
-        let create = || {
-            Some(Voice::new(
-                &mixer,
-                Zero::new_samples(1, 44_100, 32),
-                ResolvedSound {
-                    file: "",
-                    volume: 1.0,
-                    pitch: 1.0,
-                    credit: None,
-                },
-                SoundCategory::Gui,
-                &[1.0; SoundCategory::COUNT],
-            ))
+    fn clamps_source_gain_before_positional_falloff() {
+        let sounds = SoundIndex {
+            events: parse_sounds_json(
+                r#"{
+                    "amplified": {"sounds": [{"name": "effect.ogg", "volume": 2}]},
+                    "linked": {"sounds": [{"name": "amplified", "type": "event", "volume": 2}]}
+                }"#,
+            )
+            .unwrap(),
+            ..SoundIndex::default()
         };
-        for _ in 0..MAX_VOICES {
-            start_voice(&mut voices, create);
+        let mut rng = JavaRandom::new(0);
+        let mut request = request("amplified");
+        request.volume = 1.0;
+        request.placement = Placement::Positional {
+            position: [0.0; 3],
+            distance: 12.0,
+        };
+        let sound = resolve(&sounds, &request, &mut rng).unwrap();
+        assert_eq!(sound.gain, 0.25);
+        assert!(!sound.priority);
+        request.slider_gain = 0.25;
+        assert_eq!(resolve(&sounds, &request, &mut rng).unwrap().gain, 0.125);
+
+        request.slider_gain = 1.0;
+        request.event = "linked".into();
+        let sound = resolve(&sounds, &request, &mut rng).unwrap();
+        assert_eq!(sound.gain, 0.625);
+        assert!(sound.priority);
+
+        request.volume = 10.0;
+        request.placement = Placement::Positional {
+            position: [0.0; 3],
+            distance: 80.0,
+        };
+        assert_eq!(resolve(&sounds, &request, &mut rng).unwrap().gain, 0.75);
+        request.placement = Placement::Global;
+        let sound = resolve(&sounds, &request, &mut rng).unwrap();
+        assert_eq!(sound.gain, 0.5);
+        assert!(!sound.priority);
+    }
+
+    #[test]
+    fn reuses_completed_or_non_priority_voices_in_channel_order() {
+        let (mixer, mut output) = mixer(1, 44_100);
+        let mut voices = Voices::default();
+        let create = |samples, volume| {
+            let sink = Sink::connect_new(&mixer);
+            sink.set_volume(volume);
+            sink.append(Zero::new_samples(1, 44_100, samples));
+            Some(sink)
+        };
+        for slot in 0..28 {
+            let samples = if slot == 3 { 32 } else { 44_100 };
+            voices.start(slot != 1 && slot != 2, None, || create(samples, 1.0));
         }
-        assert_eq!(voices.len(), 32);
-        start_voice(&mut voices, || {
-            panic!("saturated mixer attempted to create a voice")
-        });
+        assert_eq!(voices.next, 0);
+        voices.start(false, None, || None);
+        assert_eq!(voices.next, 0);
+        voices.start(true, None, || create(44_100, 0.5));
+        assert_eq!(voices.next, 2);
+        assert!(voices.slots[1].as_ref().unwrap().priority);
+
         // Rodio's sink initially feeds the mixer a block of idle silence.
         for _ in 0..2048 {
             output.next();
         }
-        voices.retain(|voice| !voice.sink.empty());
-        assert!(voices.is_empty());
-        start_voice(&mut voices, create);
-        assert_eq!(voices.len(), 1);
+        voices.start(true, None, || create(44_100, 0.5));
+        assert_eq!(voices.next, 4);
+        assert!(!voices.slots[2].as_ref().unwrap().priority);
+        voices.start(true, None, || create(44_100, 0.5));
+        assert_eq!(voices.next, 3);
+        assert!(voices.slots[2].as_ref().unwrap().priority);
+        voices.start(true, None, || {
+            panic!("all 28 playing channels have priority")
+        });
+    }
+
+    #[test]
+    fn active_one_shot_gain_follows_listener_and_can_return_from_silence() {
+        let (mixer, _output) = mixer(1, 44_100);
+        let mut voices = Voices::default();
+        voices.start(
+            false,
+            Some(PositionalGain {
+                position: [8., 4., 2.],
+                gain: 0.8,
+                range: 16.0,
+            }),
+            || {
+                let sink = Sink::connect_new(&mixer);
+                sink.append(Zero::new_samples(1, 44_100, 44_100));
+                Some(sink)
+            },
+        );
+        for (distance, expected) in [(8., 0.4), (17., 0.0), (4., 0.6)] {
+            voices.update_listener([8. + distance, 4., 2.]);
+            assert_eq!(voices.slots[0].as_ref().unwrap().sink.volume(), expected);
+        }
+    }
+
+    #[test]
+    fn record_uses_file_gain_and_range_as_the_listener_moves() {
+        let index = SoundIndex {
+            events: parse_sounds_json(r#"{
+                "record.relay": {"sounds": [{"name": "record.cat", "type": "event", "volume": 0.1, "pitch": 2}]},
+                "record.cat": {"sounds": [{"name": "record/cat.mus", "volume": 0.5, "attenuation_distance": 64}]}
+            }"#).unwrap(),
+            ..SoundIndex::default()
+        };
+        let request = RecordRequest {
+            event: "record.relay".into(),
+            position: [6.0, 8.0, 10.0],
+            master_gain: 0.8,
+        };
+        let sound = resolve_record(&index, &request, &mut JavaRandom::new(0)).unwrap();
+        assert_eq!(sound.file, "record/cat.mus");
+        assert_eq!(sound.gain, 0.4);
+        assert_eq!(sound.pitch, 1.0);
+        assert_eq!(sound.attenuation_distance, 64.0);
+        for (distance, expected) in [(0.0, 0.4), (32.0, 0.2), (64.0, 0.0), (80.0, 0.0)] {
+            assert_eq!(
+                PositionalGain {
+                    position: request.position,
+                    gain: sound.gain,
+                    range: sound.attenuation_distance,
+                }
+                .at([6.0 + distance, 8.0, 10.0]),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn decodes_installed_records_without_an_output_device() {
+        if !paths::version_root().join(paths::CURRENT_POINTER).exists() {
+            println!("SKIP: no prepared BTA cache");
+            return;
+        }
+        let assets = PreparedAssets::load_default().expect("load prepared BTA cache");
+        let (mixer, _output) = mixer(2, 44_100);
+        let mut cache = HashMap::new();
+        let mut available = 0;
+        let mut unavailable = 0;
+        for (name, event) in &assets.sounds.events {
+            if !name.starts_with("record.") {
+                continue;
+            }
+            for entry in &event.sounds {
+                if assets.sounds.find_file(&entry.name).is_none() {
+                    unavailable += 1;
+                    continue;
+                }
+                let decoder = load_sound(&assets.sounds, &mut cache, &entry.name)
+                    .unwrap_or_else(|| panic!("failed to decode {}", entry.name));
+                let (channels, rate) = (decoder.channels(), decoder.sample_rate());
+                let count = decoder.take(rate as usize).count();
+                assert!(count > 0, "record is empty: {}", entry.name);
+                println!(
+                    "{name} {}: {channels}ch, {rate} Hz, {count} PCM samples",
+                    entry.name
+                );
+                let sound = ResolvedSound {
+                    file: &entry.name,
+                    gain: 0.5,
+                    pitch: 1.0,
+                    priority: true,
+                    attenuation_distance: entry.attenuation_distance(),
+                    position: None,
+                    credit: None,
+                };
+                let voice =
+                    RecordVoice::start(&assets.sounds, &mixer, sound, [0.0; 3], [80.0, 0.0, 0.0])
+                        .unwrap_or_else(|| panic!("failed to stream {}", entry.name));
+                assert!(!voice.sink.empty());
+                assert_eq!(voice.sink.volume(), 0.0);
+                voice.update_listener([32.0, 0.0, 0.0]);
+                assert_eq!(voice.sink.volume(), 0.25);
+                available += 1;
+            }
+        }
+        println!(
+            "decoded and started {available} installed record variants; {unavailable} unresolved"
+        );
     }
 
     #[test]

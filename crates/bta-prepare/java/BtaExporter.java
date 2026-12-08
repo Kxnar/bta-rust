@@ -319,6 +319,7 @@ public final class BtaExporter {
         o.addProperty("slipperiness", fin(b.friction));
         o.addProperty("is_solid", b.getMaterial().isSolid());
         o.addProperty("blocks_motion", b.getMaterial().blocksMotion());
+        o.addProperty("lit_interior_surface", b.isLitInteriorSurface);
         Integer level = ItemToolPickaxe.miningLevels.get(b);
         o.addProperty("mining_level", level);
         // Several materials can share a level. The least efficient one names the tier.

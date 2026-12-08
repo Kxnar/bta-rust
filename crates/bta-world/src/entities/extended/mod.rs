@@ -10,10 +10,26 @@ pub(crate) use wolves::{local_owner, owned_wolf, tamed_wolf};
 #[derive(Default)]
 struct TickEffects {
     blasts: Vec<(DVec3, f32, bool)>,
-    hits: Vec<(u64, MobSpecies, i32, DVec3, bool)>,
+    hits: Vec<HitEffect>,
+    sounds: Vec<EntitySound>,
     attackers: Vec<(u64, MobSpecies)>,
     hatch: Vec<DVec3>,
 }
+
+struct HitEffect {
+    id: u64,
+    species: MobSpecies,
+    damage: i32,
+    push: DVec3,
+    from_player: bool,
+    sound: Option<EntitySound>,
+}
+
+pub(crate) struct ExtraTickOutcome {
+    pub blasts: Vec<(DVec3, f32, bool)>,
+    pub player_kills: Vec<MobSpecies>,
+}
+
 #[derive(Clone, Debug)]
 pub struct WorldEntity {
     pub pose: EntityRenderState<WorldEntityKind>,
@@ -30,6 +46,7 @@ fn pose<K>(s: &EntityRenderState<K>, kind: WorldEntityKind) -> EntityRenderState
         id: s.id,
         kind,
         position: s.position,
+        light_sample: s.light_sample,
         yaw: s.yaw,
         age_ticks: s.age_ticks,
         limb_swing: s.limb_swing,
@@ -165,7 +182,7 @@ impl Entities {
         world: &mut World,
         player: &mut crate::Player,
         sky_darkness: u8,
-    ) -> Vec<(DVec3, f32, bool)> {
+    ) -> ExtraTickOutcome {
         let mut effects = TickEffects::default();
         let owner_uuid = local_owner(world);
         let targets: Vec<_> =
@@ -189,6 +206,9 @@ impl Entities {
                     },
                 ))
                 .collect();
+        let mut paintings = self.painting_boxes();
+        let mut painting_drops = Vec::new();
+        let mut cactus_hits = Vec::new();
         self.extra.retain_mut(|e| {
             use WorldEntityKind::*;
             let p = e.state.position;
@@ -197,6 +217,26 @@ impl Entities {
             }
             let kind = e.state.kind;
             match kind {
+                Painting => {
+                    e.age += 1;
+                    if e.age == 101 {
+                        e.age = 0;
+                        let bounds = e.ext_bounds();
+                        if !crate::sim::painting_has_wall(
+                            world,
+                            p,
+                            e.painting_dir(),
+                            e.painting_art(),
+                        ) || paintings
+                            .iter()
+                            .any(|(id, other)| *id != e.state.id && other.intersects(&bounds))
+                        {
+                            paintings.retain(|(id, _)| *id != e.state.id);
+                            e.drop_painting(&mut painting_drops);
+                            return false;
+                        }
+                    }
+                }
                 Mob(_) if e.dying() || e.no_ai() => return true,
                 PrimedTnt => {
                     e.velocity.y -= 0.04;
@@ -330,24 +370,112 @@ impl Entities {
                 }
                 _ => {}
             }
+            if let Mob(species) = kind
+                && !matches!(species, MobSpecies::Butterfly | MobSpecies::FireflyCluster)
+                && crate::physics::touches_cactus(world, e.ext_bounds())
+            {
+                if species == MobSpecies::Wolf {
+                    e.original.insert("Sitting".into(), Tag::Byte(0));
+                }
+                cactus_hits.push((e.state.id, species));
+            }
             e.state.position.y >= -64.
         });
+        for (id, species) in cactus_hits {
+            self.hurt_actor(id, species, 1, DVec3::ZERO);
+        }
+        self.spawn_painting_drops(painting_drops);
+        self.sounds.extend(effects.sounds);
         for (id, species) in effects.attackers {
             self.alert_wolves(world, player.position, id, species, false);
         }
-        for (id, k, damage, push, from_player) in effects.hits {
-            if self.hurt_actor(id, k, damage, push) && from_player {
-                player.score = player.score.saturating_add(k.kill_score());
+        let mut player_kills = Vec::new();
+        for hit in effects.hits {
+            if let Some(killed) = self.hurt_actor_result(hit.id, hit.species, hit.damage, hit.push)
+            {
+                self.sounds.extend(hit.sound);
+                if killed && hit.from_player {
+                    player_kills.push(hit.species);
+                }
             }
         }
         for p in effects.hatch {
             self.spawn(EntityKind::Passive(MobKind::Chicken), p, DVec3::ZERO);
         }
-        effects.blasts
+        ExtraTickOutcome {
+            blasts: effects.blasts,
+            player_kills,
+        }
+    }
+
+    pub(crate) fn break_painting(&mut self, id: u64, drops: bool) {
+        let Some(index) = self.extra.iter().position(|entity| {
+            entity.state.id == id && entity.state.kind == WorldEntityKind::Painting
+        }) else {
+            return;
+        };
+        let mut painting = self.extra.swap_remove(index);
+        self.sounds.push(EntitySound {
+            position: painting.state.position,
+            key: "step.wood",
+            volume: 1.0,
+            pitch: 0.8,
+        });
+        if drops {
+            let mut items = Vec::new();
+            painting.drop_painting(&mut items);
+            self.spawn_painting_drops(items);
+        }
+    }
+
+    fn spawn_painting_drops(&mut self, drops: Vec<(ItemStack, DVec3, DVec3)>) {
+        for (stack, position, velocity) in drops {
+            self.spawn(EntityKind::Dropped(stack), position, velocity);
+            self.list.last_mut().unwrap().pickup_delay = 0;
+        }
     }
 }
 impl Entity<WorldEntityKind> {
+    fn painting_art(&self) -> &'static crate::art::ArtType {
+        crate::art::by_key(match self.original.get("Motive") {
+            Some(Tag::String(motive)) => motive,
+            _ => "Kebab",
+        })
+    }
+
+    fn painting_dir(&self) -> u8 {
+        match self.original.get("Dir") {
+            Some(Tag::Byte(dir @ 0..=3)) => *dir as u8,
+            _ => (self.state.yaw / 90.0).round().rem_euclid(4.0) as u8,
+        }
+    }
+
+    fn drop_painting(&mut self, out: &mut Vec<(ItemStack, DVec3, DVec3)>) {
+        let position = self.state.position + crate::sim::painting_normal(self.painting_dir()) / 4.0;
+        for stack in [
+            Some(ItemStack::new(crate::art::PAINTING_ITEM, 1)),
+            crate::sim::painting_border(&self.original),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            let velocity = DVec3::new(
+                (self.rng.next_double() * 0.2 - 0.1) as f32 as f64,
+                0.2,
+                (self.rng.next_double() * 0.2 - 0.1) as f32 as f64,
+            );
+            out.push((stack, position, velocity));
+        }
+    }
+
     pub(super) fn ext_bounds(&self) -> Aabb {
+        if self.state.kind == WorldEntityKind::Painting {
+            return crate::sim::painting_box(
+                self.state.position,
+                self.painting_dir(),
+                self.painting_art(),
+            );
+        }
         let (w, h) = match self.state.kind {
             WorldEntityKind::Mob(MobSpecies::Slime) if self.original.contains_key("Size") => {
                 let size = match self.original.get("Size") {

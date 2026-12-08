@@ -8,6 +8,7 @@ pub(super) enum Part {
     ChatInput,
     Hotbar,
     Crosshair,
+    RotationLock,
     Subtitles,
     Log,
     Info,
@@ -19,10 +20,11 @@ pub(super) enum Part {
 }
 
 impl Part {
-    pub(super) const ALL: [Self; 11] = [
+    pub(super) const ALL: [Self; 12] = [
         Self::ChatInput,
         Self::Hotbar,
         Self::Crosshair,
+        Self::RotationLock,
         Self::Subtitles,
         Self::Log,
         Self::Info,
@@ -38,6 +40,7 @@ impl Part {
             Self::ChatInput => "Chat Input",
             Self::Hotbar => "Hotbar",
             Self::Crosshair => "Crosshair",
+            Self::RotationLock => "Rotation Lock",
             Self::Subtitles => "Subtitles",
             Self::Log => "Developer Log",
             Self::Info => "Information Overlay",
@@ -54,6 +57,7 @@ impl Part {
             Self::ChatInput => "chat_input",
             Self::Hotbar => "hotbar",
             Self::Crosshair => "crosshair",
+            Self::RotationLock => "rotation_lock",
             Self::Subtitles => "subtitles_box",
             Self::Log => "log",
             Self::Info => "info_overlay",
@@ -80,6 +84,10 @@ impl Part {
             Self::Crosshair => {
                 let [x, y] = hud::crosshair_origin(width, height, pad);
                 [x, y, 15.0, 15.0]
+            }
+            Self::RotationLock => {
+                let [x, y, w, _] = Self::Crosshair.bounds(config, width, height);
+                [x + w, y - 1.0, 24.0, 16.0]
             }
             Self::Info => [pad, pad, 142.0, 70.0],
             Self::Log => [width - pad - 160.0, pad, 160.0, 59.0],

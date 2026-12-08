@@ -71,13 +71,15 @@ pub struct SectionMesh {
     pub quads: Vec<PackedQuad>,
     pub buckets: [Range<u32>; 7],
     pub custom_opaque: Vec<CustomVertex>,
+    pub(crate) leaf_faces: Vec<CustomVertex>,
     pub translucent_quads: Vec<PackedQuad>,
     pub custom_translucent: Vec<CustomVertex>,
 }
 impl SectionMesh {
     pub(crate) fn bytes(&self) -> usize {
         (self.quads.len() + self.translucent_quads.len()) * 16
-            + (self.custom_opaque.len() + self.custom_translucent.len()) * 32
+            + (self.custom_opaque.len() + self.leaf_faces.len() + self.custom_translucent.len())
+                * 32
     }
 }
 // (normal axis, horizontal extent axis, vertical extent axis). Same ordering in terrain.wgsl.

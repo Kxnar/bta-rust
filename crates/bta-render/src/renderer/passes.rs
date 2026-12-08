@@ -38,6 +38,34 @@ pub(super) fn scene_pass<'a>(
         ..Default::default()
     })
 }
+
+pub(super) fn model_ui_pass<'a>(
+    enc: &'a mut CommandEncoder,
+    target: &TextureView,
+    depth: &TextureView,
+) -> RenderPass<'a> {
+    enc.begin_render_pass(&RenderPassDescriptor {
+        label: Some("BTA UI with model depth"),
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view: target,
+            resolve_target: None,
+            depth_slice: None,
+            ops: Operations {
+                load: LoadOp::Load,
+                store: StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+            view: depth,
+            depth_ops: Some(Operations {
+                load: LoadOp::Clear(0.),
+                store: StoreOp::Discard,
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    })
+}
 impl BtaRenderer {
     pub(super) fn draw_opaque(&self, pass: &mut RenderPass, culler: Option<&Culler>, n: u32) {
         // Draw opaque terrain and opaque entities BEFORE sky so RADV Early-Z
@@ -64,6 +92,13 @@ impl BtaRenderer {
         pass.set_vertex_buffer(0, self.scene.custom.buffer.slice(..));
         for v in self.visible_extra.iter().rev() {
             let range = &self.scene.ranges[v.slot as usize].custom;
+            if !range.is_empty() {
+                pass.draw(range.clone(), v.slot..v.slot + 1);
+            }
+        }
+        pass.set_pipeline(&self.pipes.leaves);
+        for v in self.visible_extra.iter().rev() {
+            let range = &self.scene.ranges[v.slot as usize].leaves;
             if !range.is_empty() {
                 pass.draw(range.clone(), v.slot..v.slot + 1);
             }
@@ -181,9 +216,14 @@ impl BtaRenderer {
         if !self.sprites.is_empty() {
             pass.set_vertex_buffer(0, self.ui.buf.slice(..));
             let mut first = 0;
-            for batch in self.sprites.chunk_by(|a, b| a.inverted() == b.inverted()) {
+            for batch in self
+                .sprites
+                .chunk_by(|a, b| (a.inverted(), a.posed_block()) == (b.inverted(), b.posed_block()))
+            {
                 pass.set_pipeline(if batch[0].inverted() {
                     &self.pipes.invert
+                } else if batch[0].posed_block() {
+                    &self.pipes.ui_model
                 } else {
                     &self.pipes.ui
                 });
@@ -257,16 +297,41 @@ impl BtaRenderer {
             ));
         }
         if camera.underwater {
-            // Scrolls with the view: yaw / 64 and pitch / 64 texture offsets, 4x tiling.
-            let yaw = camera.forward.x.atan2(-camera.forward.z).to_degrees();
-            let pitch = (-camera.forward.y).asin().to_degrees();
-            let (u, v) = (-yaw / 64., pitch / 64.);
-            let l = light(camera.camera_pos.as_vec3());
-            let b = sky::brightness_ramp((l >> 4).max(l & 15));
-            let c = (b * 255.) as u8;
+            let frame = ctx.frame;
+            let source = frame.world.source;
+            let (rotation, raw) = frame.world.first_person_overlay.map_or_else(
+                || {
+                    let forward = camera.forward;
+                    let angles = [
+                        (-forward.x).atan2(forward.z).to_degrees(),
+                        (-forward.y).asin().to_degrees(),
+                    ];
+                    (angles, light(camera.camera_pos.as_vec3()))
+                },
+                |(angles, sample)| {
+                    let raw = source.map_or_else(
+                        || light(Vec3::new(sample.x as f32, sample.y as f32, sample.z as f32)),
+                        |world| world.entity_light(sample),
+                    );
+                    (angles, raw)
+                },
+            );
+            let kind = source.map(|w| w.generator.world_type);
+            let sky_darkness = effects
+                .sky_darkness
+                .unwrap_or_else(|| frame.world.season.sky_darkness(frame.world.partial_tick));
+            let nether = effects.dimension == crate::Dimension::Nether;
+            let has_sky = kind.map_or(!nether, |kind| kind.has_sky());
+            let c = underwater_tint(
+                raw,
+                sky_darkness,
+                has_sky,
+                nether,
+                effects.fullbright || kind == Some(bta_world::WorldType::Debug),
+            );
             sprites.push(Sprite::new(
                 full,
-                [u, v, u + 4., v + 4.],
+                underwater_uv(rotation),
                 [c, c, c, 128],
                 12,
                 misc::WATER,
@@ -295,10 +360,7 @@ impl BtaRenderer {
         if fx.portal > 0. {
             let layer = u32::from(assets.atlas.layer("minecraft:block/portal_nether"));
             if layer != 0 {
-                let mut p = fx.portal.clamp(0., 1.);
-                if p < 1. {
-                    p = p * p * p * 0.8 + 0.2;
-                }
+                let p = portal_opacity(fx.portal);
                 sprites.push(Sprite::new(
                     full,
                     [0., 0., 1., 1.],
@@ -308,5 +370,54 @@ impl BtaRenderer {
                 ));
             }
         }
+    }
+}
+
+fn underwater_uv([yaw, pitch]: [f32; 2]) -> [f32; 4] {
+    let u = -yaw / 64.;
+    let v = pitch / 64.;
+    [4. + u, v, u, 4. + v]
+}
+
+fn underwater_tint(raw: u8, darkness: u8, has_sky: bool, nether: bool, fullbright: bool) -> u8 {
+    if fullbright {
+        return 255;
+    }
+    let sky = if has_sky {
+        (raw >> 4).saturating_sub(darkness)
+    } else {
+        0
+    };
+    let block = raw & 15;
+    let min = if nether { 0.15 } else { 0.05 };
+    (sky::brightness_ramp_with_min(sky.max(block), min) * 255.) as u8
+}
+
+fn portal_opacity(intensity: f32) -> f32 {
+    let p = intensity.clamp(0., 1.).powi(2);
+    p * p * 0.8 + 0.2
+}
+
+#[cfg(test)]
+mod overlay_tests {
+    use super::*;
+
+    #[test]
+    fn water_overlay_uses_native_uv_order_and_darkened_sky() {
+        assert_eq!(underwater_uv([0., 0.]), [4., 0., 0., 4.]);
+        assert_eq!(underwater_uv([64., 32.]), [3., 0.5, -1., 4.5]);
+        assert_eq!(underwater_uv([-64., -32.]), [5., -0.5, 1., 3.5]);
+        // Java ChunkSection gets level 4 from sky 15 minus skylightSubtracted 11.
+        assert_eq!(underwater_tint(0xf0, 11, true, false, false), 32);
+        assert_eq!(underwater_tint(0xf0, 0, true, false, false), 255);
+        assert_eq!(underwater_tint(0xf8, 11, true, false, false), 66);
+        assert_eq!(underwater_tint(0xf0, 0, false, true, false), 38);
+        assert_eq!(underwater_tint(0, 15, true, false, true), 255);
+    }
+
+    #[test]
+    fn partial_portal_intensity_is_fourth_power() {
+        assert_eq!(portal_opacity(0.5), 0.25);
+        assert_eq!(portal_opacity(1.), 1.);
     }
 }

@@ -21,11 +21,15 @@ impl Sim {
                 }
                 REPEATER_IDLE => REPEATER_ACTIVE,
                 REPEATER_ACTIVE if !self.repeater_power(p, m) => REPEATER_IDLE,
-                FIRE => {
+                FIRE | FIRE_COLD | FIRE_SULFURIC => {
                     self.fire_tick(p);
-                    if self.world.block(p) == FIRE {
-                        self.circuit_ticks.insert((p, FIRE), self.ticks + 40);
+                    if self.world.block(p) == id {
+                        self.circuit_ticks.insert((p, id), self.ticks + 40);
                     }
+                    continue;
+                }
+                LEAVES_CHERRY_FLOWERING | LEAVES_CACAO => {
+                    self.tick_leaves(p, id);
                     continue;
                 }
                 700 => {
@@ -36,6 +40,10 @@ impl Sim {
                         self.circuit_ticks
                             .insert((p, 700), self.ticks + delay as u64);
                     }
+                    continue;
+                }
+                MUD | MUD_BAKED => {
+                    self.update_mud(p, id);
                     continue;
                 }
                 ACTIVATOR => {

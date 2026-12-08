@@ -26,6 +26,88 @@ fn compare(args: &[&str], bytes: &[u8]) {
     assert!(child.wait().unwrap().success(), "oracle case {args:?}");
 }
 #[test]
+fn cactus_mob_contact_matches_java() {
+    use bta_world::{
+        BlockPos, ChunkPos, InputFrame, Sim, World,
+        entities::{MobSpecies, WorldEntityKind},
+        ids::{SAND, STONE},
+    };
+    use glam::DVec3;
+
+    if !jar_present() {
+        return;
+    }
+    let java = live_oracle(&[vec!["cactus_mob_contact".into(), "FLAT".into(), "0".into()]]);
+    let mut rust = String::new();
+    for species in [
+        MobSpecies::Cow,
+        MobSpecies::Zombie,
+        MobSpecies::Squid,
+        MobSpecies::Butterfly,
+    ] {
+        let mut world = World::new(0, WorldType::Flat);
+        world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+        let mut sim = Sim::new(world).unwrap();
+        sim.execute_command("/gamerule doMobSpawning false");
+        sim.world
+            .set_block(BlockPos { x: 8, y: 78, z: 8 }, STONE, 0);
+        sim.world.set_block(BlockPos { x: 8, y: 79, z: 8 }, SAND, 0);
+        sim.world.set_block(BlockPos { x: 8, y: 80, z: 8 }, 750, 0);
+        let kind = WorldEntityKind::Mob(species);
+        let clear = sim
+            .entities
+            .spawn_extended(kind, DVec3::new(6., 80., 8.5), DVec3::ZERO);
+        sim.step(InputFrame::default()).unwrap();
+        let loss = |sim: &Sim, id| {
+            let mob = sim
+                .extended_entities()
+                .find(|mob| mob.pose.id == id)
+                .unwrap();
+            species.properties().max_health - mob.health.unwrap()
+        };
+        rust.push_str(&loss(&sim, clear).to_string());
+        let contact = sim
+            .entities
+            .spawn_extended(kind, DVec3::new(8.5, 80., 8.5), DVec3::ZERO);
+        // Squid remain at the cactus on land while walking mobs can wander away.
+        let last_tick = if species == MobSpecies::Squid { 10 } else { 0 };
+        for tick in 0..=last_tick {
+            sim.step(InputFrame::default()).unwrap();
+            assert_eq!(sim.world.block(BlockPos { x: 8, y: 80, z: 8 }), 750);
+            if matches!(tick, 0 | 9 | 10) {
+                rust.push_str(&format!(" {}", loss(&sim, contact)));
+            }
+        }
+        rust.push('\n');
+    }
+    assert_eq!(rust, String::from_utf8(java).unwrap());
+
+    let mut world = World::new(0, WorldType::Flat);
+    world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+    let mut sim = Sim::new(world).unwrap();
+    sim.execute_command("/gamerule doMobSpawning false");
+    sim.world
+        .set_block(BlockPos { x: 8, y: 78, z: 8 }, STONE, 0);
+    sim.world.set_block(BlockPos { x: 8, y: 79, z: 8 }, SAND, 0);
+    sim.world.set_block(BlockPos { x: 8, y: 80, z: 8 }, 750, 0);
+    let cow = sim.entities.spawn_extended(
+        WorldEntityKind::Mob(MobSpecies::Cow),
+        DVec3::new(7.5, 80., 8.5),
+        DVec3::new(0.2, 0., 0.),
+    );
+    sim.step(InputFrame::default()).unwrap();
+    let cow = sim
+        .extended_entities()
+        .find(|mob| mob.pose.id == cow)
+        .unwrap();
+    assert!((cow.pose.position.x - (8.0625 - 0.45)).abs() < 1e-9);
+    assert_eq!(
+        cow.health,
+        Some(MobSpecies::Cow.properties().max_health - 1)
+    );
+}
+
+#[test]
 fn chunk_generation() {
     if !jar_present() {
         return;

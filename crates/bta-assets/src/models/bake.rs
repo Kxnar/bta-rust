@@ -124,6 +124,7 @@ pub struct BakedElement {
     pub from: [f32; 3],
     pub to: [f32; 3],
     pub shade: bool,
+    pub light_emission: u8,
     pub rotation: Option<ModelElementRotation>,
     pub faces: [Option<BakedFace>; 6],
 }
@@ -147,6 +148,7 @@ impl BakedModel {
                 from: e.from,
                 to: e.to,
                 shade: e.shade,
+                light_emission: e.light_emission,
                 rotation: e.rotation.clone(),
                 faces: std::array::from_fn(|i| {
                     e.faces[i].as_ref().map(|f| BakedFace {
@@ -185,6 +187,100 @@ pub struct BlockVisual {
     pub archetype: Archetype,
     pub render_layer: u8,
     pub tint: TintSource,
+    attachment: Attachment,
+    rotation: [i16; 2],
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Attachment {
+    #[default]
+    Static,
+    Axis,
+    Door,
+    Trapdoor,
+    FenceGate,
+    Workbench,
+    Rotatable,
+    FullyRotatable,
+    VeryRotatable,
+    PistonHead,
+    PressurePlate,
+}
+
+impl Attachment {
+    fn from_dispatcher(class: &str) -> Self {
+        match class.rsplit('.').next().unwrap_or(class) {
+            "BlockModelGenericAxis" => Self::Axis,
+            "BlockModelGenericDoor" | "BlockModelGenericDoorPainted" => Self::Door,
+            "BlockModelGenericTrapdoor" | "BlockModelGenericTrapdoorPainted" => Self::Trapdoor,
+            "BlockModelGenericFenceGate" | "BlockModelGenericFenceGatePainted" => Self::FenceGate,
+            "BlockModelGenericWorkbench" => Self::Workbench,
+            "BlockModelGenericRotatable" => Self::Rotatable,
+            "BlockModelGenericFullyRotatable" => Self::FullyRotatable,
+            "BlockModelGenericVeryRotatable" | "BlockModelGenericPiston" => Self::VeryRotatable,
+            "BlockModelGenericPistonHead" => Self::PistonHead,
+            "BlockModelGenericPressurePlate" | "BlockModelGenericPressurePlatePainted" => {
+                Self::PressurePlate
+            }
+            _ => Self::Static,
+        }
+    }
+
+    fn rotation(self, meta: u8) -> Option<[i8; 3]> {
+        use Attachment::*;
+        let side = usize::from(meta & 7);
+        let axes = match self {
+            Static => [0; 3],
+            Axis => match meta {
+                1 => [1, 0, 0],
+                2 => [0, 1, 1],
+                _ => [0; 3],
+            },
+            Door => [0, ((4 - (meta & 3) - u8::from(meta & 4 != 0)) & 3) as i8, 0],
+            Trapdoor => [0, [0, 2, 1, 3][usize::from(meta & 3)], 0],
+            FenceGate => [0, -((meta & 3) as i8), 0],
+            Workbench => [0, i8::from(matches!(side, 4 | 5)), 0],
+            Rotatable => [
+                [-1, 0, 0],
+                [1, 0, 0],
+                [0, 2, 0],
+                [0, 0, 0],
+                [0, 3, 0],
+                [0, 1, 0],
+                [0; 3],
+                [0; 3],
+            ][side],
+            FullyRotatable => *[
+                [2, 0, 0],
+                [0, 0, 0],
+                [-1, 0, 0],
+                [1, 0, 0],
+                [0, 0, 1],
+                [0, 0, -1],
+            ]
+            .get(side)?,
+            VeryRotatable | PistonHead => *[
+                [-1, 0, 0],
+                [1, 0, 0],
+                [0, 0, 0],
+                [0, 2, 0],
+                [0, 1, 0],
+                [0, 3, 0],
+            ]
+            .get(side)?,
+            PressurePlate => [
+                [0, 0, 0],
+                [2, 0, 0],
+                [1, 0, 0],
+                [1, 2, 0],
+                [1, 1, 0],
+                [1, 3, 0],
+                [0; 3],
+                [0; 3],
+            ][usize::from((meta >> 1) & 7)],
+        };
+        Some(axes)
+    }
 }
 
 impl BlockVisual {
@@ -194,7 +290,20 @@ impl BlockVisual {
         archetype: Archetype::Empty,
         render_layer: 0,
         tint: TintSource::None,
+        attachment: Attachment::Static,
+        rotation: [0; 2],
     };
+
+    /// Quarter turns around the block center and whether the UVs stay world-aligned.
+    pub fn attached_rotation(&self, meta: u8) -> Option<([i8; 3], bool)> {
+        let [x, y] = self.rotation;
+        let rotation = if x != 0 || y != 0 {
+            [(x / 90) as i8, (y / 90) as i8, 0]
+        } else {
+            self.attachment.rotation(meta)?
+        };
+        Some((rotation, self.attachment == Attachment::PressurePlate))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -213,6 +322,8 @@ pub struct BlockVisualLookup {
     extended: FxHashMap<(usize, u8), BlockVisual>,
     pub models: Vec<BakedModel>,
     leaf_models: FxHashMap<u16, [BlockVisual; 2]>,
+    plate_models: FxHashMap<u32, [u32; 2]>,
+    piston_heads: Option<[u32; 3]>,
     pub(crate) model_index: FxHashMap<String, u32>,
 }
 
@@ -258,7 +369,38 @@ impl BlockVisualLookup {
                 archetype,
                 render_layer: binding.render_layer,
                 tint,
+                attachment: Attachment::from_dispatcher(&binding.model_class),
+                rotation: [0; 2],
             };
+            if base.attachment == Attachment::PressurePlate {
+                for inventory in binding.json_model.iter().chain(
+                    binding
+                        .meta_variants
+                        .values()
+                        .filter_map(|variant| variant.json_model.as_ref()),
+                ) {
+                    let Some(prefix) = inventory.strip_suffix("/inventory") else {
+                        continue;
+                    };
+                    let id = lookup.intern_model(Some(inventory), models, atlas);
+                    let attached = ["idle", "active"].map(|state| {
+                        lookup.intern_model(Some(&format!("{prefix}/{state}")), models, atlas)
+                    });
+                    if id != NO_MODEL {
+                        lookup.plate_models.insert(id, attached);
+                    }
+                }
+            }
+            if base.attachment == Attachment::PistonHead && lookup.piston_heads.is_none() {
+                lookup.piston_heads = Some(
+                    [
+                        "minecraft:block/piston/head",
+                        "minecraft:block/piston_sticky/head",
+                        "minecraft:block/piston_steel/head",
+                    ]
+                    .map(|id| lookup.intern_model(Some(id), models, atlas)),
+                );
+            }
             if binding.model_class.contains("BlockModelGenericLeaves")
                 && let Some(prefix) = binding
                     .json_model
@@ -356,6 +498,21 @@ impl BlockVisualLookup {
             self.models.get(v.model as usize)
         }
     }
+
+    pub fn attached_model(&self, v: &BlockVisual, meta: u8) -> Option<&BakedModel> {
+        if let Some(models) = self.plate_models.get(&v.model) {
+            self.models.get(models[usize::from(meta & 1)] as usize)
+        } else if v.attachment == Attachment::PistonHead
+            && let Some(models) = self.piston_heads
+        {
+            let kind = usize::from((meta >> 3) & 3) % models.len();
+            self.models
+                .get(models[kind] as usize)
+                .or_else(|| self.model(v))
+        } else {
+            self.model(v)
+        }
+    }
 }
 
 fn apply_variants(
@@ -376,6 +533,7 @@ fn apply_variants(
         let visual = BlockVisual {
             side_layers: layers,
             model,
+            rotation: [v.rot_x, v.rot_y],
             ..base
         };
         if meta < 16 {

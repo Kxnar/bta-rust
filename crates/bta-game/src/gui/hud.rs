@@ -8,7 +8,7 @@ use super::{
 use crate::app::yes_no;
 use bta_assets::PreparedAssets;
 use bta_render::UiSprite;
-use bta_world::{BlockPos, Sim};
+use bta_world::{BlockPos, Direction, Sim, Weather};
 use std::time::Instant;
 
 /// HUD state that outlives a frame.
@@ -19,9 +19,20 @@ pub(crate) struct HudState {
     /// `MusicToast`: `(title, artist, shown at)`.
     pub(super) music_toast: Option<(String, String, Instant)>,
     held_name: Option<(u16, Instant)>,
+    option_feedback: Option<(String, Instant)>,
 }
 
 impl HudState {
+    pub(crate) fn show_option_feedback(&mut self, text: String) {
+        self.option_feedback = Some((text, Instant::now()));
+    }
+
+    pub(super) fn option_feedback(&self) -> Option<(&str, f32)> {
+        let (text, at) = self.option_feedback.as_ref()?;
+        let alpha = ((2.5 - at.elapsed().as_secs_f32()) / 0.5).clamp(0.0, 1.0);
+        (alpha > 0.0).then_some((text.as_str(), alpha))
+    }
+
     /// Opacity of the held-item name above the hotbar (2 s, then a short fade).
     pub(super) fn held_name_alpha(&mut self, sim: Option<&Sim>) -> f32 {
         let held = sim.and_then(|s| s.inventory.held()).map(|s| s.id);
@@ -79,17 +90,34 @@ pub(crate) fn air_bubbles(air: i32) -> (i32, i32) {
     (full, pop)
 }
 
-/// In-game HUD: inverted crosshair, hotbar, held item name, hearts, armor and air,
-/// plus the F3 overlay when `show_f3` is set.
-pub(super) fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, held_alpha: f32, show_f3: bool) {
-    let Some(sim) = ctx.sim else { return };
-    let (lw, lh, s) = (ui.lw, ui.lh, ui.s);
-    use super::hud_layout::Part;
-    let bounds = |part: Part| part.bounds(ctx.config, lw, lh);
-    if !sim.player.dead {
-        let [x, y, _, _] = bounds(Part::Crosshair);
+/// The crosshair remains visible in the first immersive mode.
+pub(super) fn draw_crosshair(ui: &mut Ui<'_>, ctx: &GuiContext<'_>) {
+    if crosshair_is_visible(ctx.config.immersive_mode, ctx.third_person)
+        && ctx.sim.is_some_and(|sim| !sim.player.dead)
+    {
+        let [x, y, _, _] = super::hud_layout::Part::Crosshair.bounds(ctx.config, ui.lw, ui.lh);
+        let s = ui.s;
         ui.list.crosshair_inverted(x * s, y * s, 15.0 * s);
     }
+}
+
+fn crosshair_is_visible(immersive: u8, third_person: bool) -> bool {
+    immersive < 2 && !third_person
+}
+
+/// In-game HUD: hotbar, held item name, hearts, armor and air,
+/// plus the F3 overlay when `show_f3` is set.
+pub(super) fn draw_hud(
+    ui: &mut Ui<'_>,
+    ctx: &GuiContext<'_>,
+    held_alpha: f32,
+    option_feedback: Option<(&str, f32)>,
+    show_f3: bool,
+) {
+    let Some(sim) = ctx.sim else { return };
+    let (lw, lh) = (ui.lw, ui.lh);
+    use super::hud_layout::Part;
+    let bounds = |part: Part| part.bounds(ctx.config, lw, lh);
     // HudComponentHotbar.drawOrientedBackgrounds: hotbar at +5, the page strip
     // `hotbar_selector<n>` with `n = ((HotbarOffset + 27) % 36) / 9` (3 for the
     // first page) and the selection.
@@ -102,6 +130,11 @@ pub(super) fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, held_alpha: f32, s
     );
     if let Some(strip) = sheets::pixel_sprite(ctx.assets, &strip) {
         ui.pixel_sprite(&strip, cx, hy, 1.0);
+    }
+    if let Some(locked) = sim.placement_rotation {
+        let [x, y, _, _] = bounds(Part::RotationLock);
+        let icons = rotation_icons(locked, [sim.player.yaw, sim.player.pitch]);
+        draw_rotation_icons(ui, ctx, [x, y], icons);
     }
     let sel = f32::from(sim.inventory.selected.min(8));
     let carrying = sim.player.held_object.is_some();
@@ -190,7 +223,10 @@ pub(super) fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, held_alpha: f32, s
         }
     }
     let alpha = if carrying { 1.0 } else { held_alpha };
-    if alpha > 0.0
+    if let Some((text, alpha)) = option_feedback {
+        let [x, y, w, _] = bounds(Part::HeldName);
+        ui.centered(x + w / 2.0, y, text, [255, 255, 255, (alpha * 255.0) as u8]);
+    } else if alpha > 0.0
         && let Some(it) = sim.displayed_item()
     {
         let name = stack_name(ctx.assets, it.id, it.meta);
@@ -212,6 +248,66 @@ pub(super) fn draw_hud(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, held_alpha: f32, s
     }
     if super::options::subtitles_enabled(ctx.config) && !ctx.subtitles.is_empty() {
         draw_subtitles(ui, ctx, ctx.subtitles, 255);
+    }
+}
+
+fn rotation_icons(
+    [locked_yaw, locked_pitch]: [f32; 2],
+    [yaw, pitch]: [f32; 2],
+) -> [&'static str; 2] {
+    use Direction::*;
+    let yaw_index = |yaw: f32| (-f64::from(yaw) / 90.0 + 0.5).floor().rem_euclid(4.0) as usize;
+    let main = if locked_pitch < -45.0 {
+        match pitch {
+            p if p < -45.0 => South,
+            p if p > 45.0 => North,
+            _ => Down,
+        }
+    } else if locked_pitch > 45.0 {
+        match pitch {
+            p if p < -45.0 => North,
+            p if p > 45.0 => South,
+            _ => Up,
+        }
+    } else {
+        let locked_horizontal = (6 - yaw_index(locked_yaw)) % 4;
+        let view_quarter_turns = (4 - yaw_index(yaw)) % 4;
+        let relative = (locked_horizontal + 4 - view_quarter_turns) % 4;
+        match (Direction::HORIZONTAL[relative], pitch) {
+            (South, p) if p < -45.0 => Up,
+            (North, p) if p < -45.0 => Down,
+            (South, p) if p > 45.0 => Down,
+            (North, p) if p > 45.0 => Up,
+            (dir, _) => dir,
+        }
+    };
+    [
+        ["down", "up", "back", "front", "left", "right"][main as usize],
+        if locked_pitch.is_sign_negative() {
+            "upper"
+        } else {
+            "downer"
+        },
+    ]
+}
+
+pub(super) fn draw_rotation_icons(
+    ui: &mut Ui<'_>,
+    ctx: &GuiContext<'_>,
+    [x, y]: [f32; 2],
+    [main, vertical]: [&str; 2],
+) {
+    let mode = ctx.config.option_value("rotation_overlay_mode", 0.0) as u8;
+    let style = if mode.is_multiple_of(2) {
+        "cube"
+    } else {
+        "arrow"
+    };
+    for (icon, [x, y]) in [(main, [x, y]), (vertical, [x + 16.0, y + 4.0])] {
+        let path = format!("gui/sprites/hud/rotation/{style}_{icon}.png");
+        if let Some(sprite) = sheets::pixel_sprite(ctx.assets, &path) {
+            ui.pixel_sprite(&sprite, x, y, 1.0);
+        }
     }
 }
 
@@ -487,37 +583,64 @@ fn format_floor10(v: f64) -> String {
     format!("{scaled:.1}")
 }
 
-/// BTA `HudComponentInfoOverlay`: top-left coords, direction, time, season, biome.
+fn weather_label_key(weather: Weather, default: Weather) -> Option<&'static str> {
+    if weather == default {
+        return None;
+    }
+    Some(match weather {
+        Weather::Clear => "weather.overworld.clear.name",
+        Weather::Rain => "weather.overworld.rain.name",
+        Weather::Snow => "weather.overworld.snow.name",
+        Weather::Storm => "weather.overworld.storm.name",
+        Weather::Fog => "weather.overworld.fog.name",
+        Weather::HellClear => "weather.overworld.hell.clear.name",
+        Weather::WoodsClear => "weather.overworld.woods.clear.name",
+        Weather::WinterSnow => "weather.overworld.winter.snow.name",
+        Weather::BloodRain => "weather.overworld.rain.blood.name",
+        Weather::Nether => return None,
+    })
+}
+
+/// BTA `HudComponentInfoOverlay`: top-left coords, direction, time, season, weather, biome.
 /// In Creative all lines show; in Survival Compass/Clock/Calendar gate their sections.
 fn draw_info_overlay(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
     let creative = sim.player.creative;
     let show_compass = creative || has_item_containing(sim, ctx.assets, "tool_compass");
     let show_clock = creative || has_item_containing(sim, ctx.assets, "tool_clock");
     let show_calendar = creative || has_item_containing(sim, ctx.assets, "tool_calendar");
-    let mut lines: Vec<String> = Vec::with_capacity(7);
+    let mode = ctx.config.option_value("overlay_mode", 0.0) as u8;
+    let mut lines = Vec::with_capacity(11);
+    let color = |rgb| if mode == 2 { rgb } else { WHITE };
     // `VERSION_IN_OVERLAY`: `"Better than Adventure!" + TextFormatting.WHITE +
     // Global.VERSION`, then `FPS_IN_OVERLAY`: `Minecraft.lingDebugFPS` (`"<n> fps"`).
     if ctx.config.option_switch("show_version", false) {
-        lines.push("Better than Adventure!8.0.1".into());
+        lines.push((
+            "Better than Adventure! 8.0.1".into(),
+            color([255, 255, 96, 255]),
+        ));
     }
     if ctx.config.option_switch("show_fps", false) {
         let fps = ctx.debug.map_or(0.0, |d| d.fps);
-        lines.push(format!("{} fps", fps.round() as i64));
+        lines.push((format!("{} fps", fps.round() as i64), WHITE));
     }
     let p = sim.player.position;
     let on = ctx.config.overlays;
     if show_compass && on[0] {
-        lines.push(format!(
-            "x: {} y: {} z: {}",
-            format_floor10(p.x),
-            format_floor10(p.y),
-            format_floor10(p.z),
-        ));
+        let [x, y, z] = p.to_array().map(format_floor10);
+        if mode == 0 {
+            lines.push((format!("x: {x} y: {y} z: {z}"), WHITE));
+        } else {
+            lines.extend([
+                (format!("x: {x}"), color([255, 128, 128, 255])),
+                (format!("y: {y}"), color([128, 255, 128, 255])),
+                (format!("z: {z}"), color([128, 128, 255, 255])),
+            ]);
+        }
     }
     if show_compass && on[1] {
         let dir = ["North", "East", "South", "West"]
             [((sim.player.yaw * 4.0 / 360.0 + 0.5).floor() as i32 + 2).rem_euclid(4) as usize];
-        lines.push(dir.into());
+        lines.push((dir.into(), WHITE));
     }
     if show_clock && on[2] {
         let t = sim.seasons.time;
@@ -525,7 +648,14 @@ fn draw_info_overlay(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
         let hours = (ticks / 1000 + 6) % 24;
         let mins = ((ticks % 1000) * 60) / 1000;
         let day = t.div_euclid(24000);
-        lines.push(format!("{hours}:{mins:02} Day {day}"));
+        let day_unit = ctx.assets.lang.translate("unit.day");
+        let clock = color([255, 255, 128, 255]);
+        if mode == 0 {
+            lines.push((format!("{hours}:{mins:02} {day_unit} {day}"), clock));
+        } else {
+            lines.push((format!("{hours}:{mins:02}"), clock));
+            lines.push((format!("{day_unit} {day}"), clock));
+        }
     }
     if show_calendar && on[3] {
         let season = match sim.seasons.season() {
@@ -534,7 +664,16 @@ fn draw_info_overlay(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
             bta_world::seasons::Season::Fall => "Fall",
             bta_world::seasons::Season::Winter => "Winter",
         };
-        lines.push(season.into());
+        lines.push((season.into(), color([128, 255, 255, 255])));
+    }
+    if show_calendar && on[5] {
+        let default = Weather::default_for(sim.world.generator.world_type);
+        if let Some(key) = weather_label_key(sim.weather().current, default) {
+            lines.push((
+                ctx.assets.lang.translate(key).to_owned(),
+                color([255, 128, 255, 255]),
+            ));
+        }
     }
     if show_calendar && on[4] {
         let bp = BlockPos {
@@ -543,19 +682,42 @@ fn draw_info_overlay(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
             z: p.z.floor() as i32,
         };
         if let Some(biome) = biome_display_name(sim, ctx.assets, bp) {
-            lines.push(biome);
+            lines.push((biome, WHITE));
         }
     }
     // LayoutAbsolute(0, 0, TOP_LEFT) at SCREEN_PADDING, text inset by two pixels.
     let [x, y, _, _] = super::hud_layout::Part::Info.bounds(ctx.config, ui.lw, ui.lh);
-    for (i, line) in lines.iter().enumerate() {
-        ui.text(x + 2.0, y + 2.0 + i as f32 * 10.0, line, WHITE);
+    for (i, (line, color)) in lines.iter().enumerate() {
+        ui.text(x + 2.0, y + 2.0 + i as f32 * 10.0, line, *color);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn weather_overlay_uses_localization_and_skips_the_world_default() {
+        assert_eq!(weather_label_key(Weather::Clear, Weather::Clear), None);
+        assert_eq!(
+            weather_label_key(Weather::HellClear, Weather::HellClear),
+            None
+        );
+        assert_eq!(
+            weather_label_key(Weather::BloodRain, Weather::HellClear),
+            Some("weather.overworld.rain.blood.name")
+        );
+    }
+
+    #[test]
+    fn crosshair_follows_camera_and_immersive_mode() {
+        assert!(crosshair_is_visible(0, false));
+        assert!(crosshair_is_visible(1, false));
+        assert!(!crosshair_is_visible(2, false));
+        for immersive in 0..3 {
+            assert!(!crosshair_is_visible(immersive, true));
+        }
+    }
 
     #[test]
     fn air_bubble_counts() {

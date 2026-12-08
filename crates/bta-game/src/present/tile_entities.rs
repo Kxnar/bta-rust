@@ -200,8 +200,18 @@ mod tests {
         s.world
             .ensure_chunk(bta_world::ChunkPos { x: 0, z: 0 })
             .unwrap();
-        let p = BlockPos { x: 3, y: 10, z: 3 };
-        assert!(s.world.set_block(p, SIGN_POST, 0));
+        let p = BlockPos { x: 3, y: 20, z: 3 };
+        let floor = p.offset(bta_world::Direction::Down);
+        assert!(s.world.set_block(floor, bta_world::ids::STONE, 0));
+        s.player.position = glam::DVec3::new(3.5, 22.0, 3.5);
+        s.player.pitch = 90.;
+        s.inventory.slots[0] = Some(bta_world::ItemStack::new(16451, 1));
+        s.step(bta_world::InputFrame {
+            use_pressed: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(s.world.block(p), SIGN_POST);
         assert!(s.finish_sign_edit(
             p,
             [
