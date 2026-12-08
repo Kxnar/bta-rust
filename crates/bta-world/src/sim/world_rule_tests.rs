@@ -174,3 +174,33 @@ fn sleeping_through_the_night_clears_rain() {
         assert_eq!(now == Weather::Clear, cleared, "{weather:?} -> {now:?}");
     }
 }
+
+/// SIM-17: Peaceful heals a damaged player one point every 20 ticks.
+#[test]
+fn peaceful_regenerates_health() {
+    let mut s = flat();
+    let ground = (0..64)
+        .rev()
+        .find(|&y| s.world.block(BlockPos { x: 8, y, z: 8 }) != AIR)
+        .unwrap();
+    s.player.position = DVec3::new(8.5, f64::from(ground + 1), 8.5);
+    s.player.grounded = true;
+    s.player.health = 10;
+    s.world.difficulty = 0;
+    let input = InputFrame::default();
+    for _ in 0..19 {
+        s.player.tick(&s.world, &input);
+    }
+    assert_eq!(s.player.health, 10);
+    s.player.tick(&s.world, &input);
+    assert_eq!(s.player.health, 11);
+    for _ in 0..40 {
+        s.player.tick(&s.world, &input);
+    }
+    assert_eq!(s.player.health, 13);
+    s.world.difficulty = 2;
+    for _ in 0..40 {
+        s.player.tick(&s.world, &input);
+    }
+    assert_eq!(s.player.health, 13);
+}

@@ -55,6 +55,8 @@ pub struct Player {
     pub sleep_pos: Option<BlockPos>,
     pub health: i32,
     pub(crate) invulnerable_ticks: u32,
+    /// `Entity.tickCount`, counted from when the player joined.
+    pub(crate) tick_count: u32,
     pub air_supply: i32,
     pub armor_points: i32,
     pub(crate) fire_ticks: u16,
@@ -104,6 +106,7 @@ impl Player {
             sleep_pos: None,
             health: 20,
             invulnerable_ticks: 0,
+            tick_count: 0,
             air_supply: 300,
             armor_points: 0,
             fire_ticks: 0,
@@ -283,6 +286,11 @@ impl Player {
         self.invulnerable_ticks = self.invulnerable_ticks.saturating_sub(1);
         if self.dead {
             return;
+        }
+        self.tick_count = self.tick_count.wrapping_add(1);
+        // Player.onLivingUpdate: Peaceful heals a point every 20 ticks.
+        if w.difficulty == 0 && self.health < 20 && self.tick_count % 20 == 0 {
+            self.heal(1);
         }
         if input.attack_held && self.swing_tick == 0 {
             self.swing_tick = 8;
