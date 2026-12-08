@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run the repository's public-tree, Rust, and optional Java parity checks."""
+"""Run repository checks, with optional Java parity and Debug World checks."""
 
 import argparse
 import json
@@ -49,15 +49,37 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--fix", action="store_true", help="apply cargo fmt before checking")
     parser.add_argument("--parity", action="store_true", help="also run Java/Rust differential parity")
+    parser.add_argument("--debug-fixture", type=Path, help="run the BTA Debug World checks with this fixture directory")
+    parser.add_argument("--debug-only", action="store_true", help="run only the Debug World checks")
     args = parser.parse_args()
-    checks = [
-        ("Public tree", [sys.executable, "tools/check_public_tree.py"]),
-        ("Rust format", ["cargo", "fmt", "--all", "--", "--check"]),
-        ("Clippy", ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]),
-        ("Rust tests", ["cargo", "test", "--workspace"]),
-    ]
-    if args.fix:
-        checks.insert(1, ("Format fix", ["cargo", "fmt", "--all"]))
+    if args.debug_only and (args.debug_fixture is None or args.fix or args.parity):
+        parser.error("--debug-only requires --debug-fixture and cannot be combined with --fix or --parity")
+
+    checks = []
+    if not args.debug_only:
+        checks.extend([
+            ("Public tree", [sys.executable, "tools/check_public_tree.py"]),
+            ("Rust format", ["cargo", "fmt", "--all", "--", "--check"]),
+            ("Clippy", ["cargo", "clippy", "--workspace", "--all-targets", "--", "-D", "warnings"]),
+            ("Rust tests", ["cargo", "test", "--workspace"]),
+        ])
+        if args.fix:
+            checks.insert(1, ("Format fix", ["cargo", "fmt", "--all"]))
+
+    if args.debug_fixture is not None:
+        fixture = args.debug_fixture.expanduser().resolve()
+        if not fixture.is_dir():
+            parser.error(f"Debug World fixture directory does not exist: {fixture}")
+        checks.extend([
+            ("Debug save", [
+                "cargo", "run", "-p", "bta-world", "--example", "check_debug_world", "--", str(fixture),
+            ]),
+            ("Debug replay", [
+                "cargo", "run", "-p", "bta-game", "--bin", "bta-rust", "--", "play",
+                "--scenario", "scenarios/debug_gallery_roundtrip.json",
+                "--world", str(fixture / "BTA Debug Gallery"), "--fallback-registry",
+            ]),
+        ])
 
     results = []
     for name, command in checks:
@@ -70,8 +92,10 @@ def main():
         results.append((name, status))
     if args.parity:
         results.extend(parity_checks())
-    else:
+    elif not args.debug_only:
         results.append(("Parity", None))
+    if args.debug_fixture is None:
+        results.append(("Debug World", None))
 
     print(f"\n{'Check':<16} Result")
     print(f"{'-----':<16} ------")

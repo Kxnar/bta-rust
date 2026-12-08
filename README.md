@@ -111,6 +111,7 @@ Add `--output report.json` to save the results.
 ```sh
 python3 tools/gate.py           # format, clippy, tests, public tree check
 python3 tools/gate.py --parity  # plus the Java comparison suites
+python3 tools/gate.py --debug-only --debug-fixture fixtures/local/bta-debug-8.0.1
 ```
 
 The parity gate needs the BTA JAR, a JDK, Prism save fixtures and a GPU, so it

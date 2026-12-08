@@ -7,7 +7,7 @@ impl Sim {
     pub fn save_dirty_chunks(&mut self) -> io::Result<()> {
         let destinations = self.entities.positions().map(column);
         self.world.ensure_chunks(destinations)?;
-        self.world.load_entities(&mut self.entities);
+        self.sync_chunk_entities();
         self.world.store_entities(self.entities.records());
         let mut tag =
             crate::save_state::write_player(&self.original_player, &self.player, &self.inventory);

@@ -130,6 +130,11 @@ fn take_due_ticks(
 }
 
 impl Sim {
+    /// Make entities from newly loaded chunks available before the next simulation step.
+    pub fn sync_chunk_entities(&mut self) {
+        self.world.load_entities(&mut self.entities);
+    }
+
     pub fn new(world: World) -> io::Result<Self> {
         Self::with_registry(world, Arc::new(crate::inventory::fallback_registry()))
     }
@@ -621,7 +626,7 @@ impl Sim {
                 z: center.z + z,
             })
         }))?;
-        self.world.load_entities(&mut self.entities);
+        self.sync_chunk_entities();
         self.entities.begin_tick();
         self.on_death();
         self.sounds.clear();
@@ -746,6 +751,11 @@ impl Sim {
             }
         }
         self.ticks += 1;
+        // Keep Debug exhibits stable while the player can still move and interact.
+        if self.world.generator.world_type == WorldType::Debug {
+            self.update_camera_fog();
+            return Ok(events);
+        }
         if self.rule_or("doDaylightCycle", true) {
             self.seasons.time = self.seasons.time.wrapping_add(1);
         }

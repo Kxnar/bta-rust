@@ -22,14 +22,15 @@ pub struct JavaTools {
 pub fn find_java() -> Result<JavaTools> {
     let from_home = std::env::var_os("JAVA_HOME").map(|h| PathBuf::from(h).join("bin"));
     let find = |name: &str| -> Option<PathBuf> {
+        let executable = format!("{name}{}", std::env::consts::EXE_SUFFIX);
         if let Some(b) = &from_home {
-            let p = b.join(name);
+            let p = b.join(&executable);
             if p.is_file() {
                 return Some(p);
             }
         }
         std::env::split_paths(&std::env::var_os("PATH")?)
-            .map(|d| d.join(name))
+            .map(|d| d.join(&executable))
             .find(|p| p.is_file())
     };
     match (find("java"), find("javac")) {

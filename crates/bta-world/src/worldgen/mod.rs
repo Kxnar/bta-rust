@@ -40,6 +40,7 @@ impl WorldGenerator {
                 world_type,
                 WorldType::Flat
                     | WorldType::Empty
+                    | WorldType::Debug
                     | WorldType::Nether
                     | WorldType::NetherBeta173
                     | WorldType::NetherSkyblock
@@ -99,7 +100,7 @@ impl WorldGenerator {
             nether.fill(&mut c, self.seed, seed_viewer);
         } else if let Some(g) = &self.terrain {
             g.fill(&mut c, self.world_type.height(), self.seed, seed_viewer);
-        } else if self.world_type == WorldType::Empty {
+        } else if matches!(self.world_type, WorldType::Empty | WorldType::Debug) {
             c.temperature_map.fill(1.);
             c.humidity_map.fill(1.);
             biomes::store(&mut c, &[biomes::PLAINS; 256]);
@@ -149,6 +150,9 @@ impl WorldGenerator {
                 crate::entities::populate_animals(c, feature_seed(self.seed, c.x_pos, c.z_pos));
             }
         } else {
+            if self.world_type == WorldType::Debug {
+                fill_debug_grid(c, table);
+            }
             if self.world_type == WorldType::Empty && (c.x_pos, c.z_pos) == (0, 0) {
                 put(c, 0, 0, 0, crate::ids::BEDROCK);
             }
@@ -157,6 +161,22 @@ impl WorldGenerator {
         c.terrain_populated = true;
     }
 }
+fn fill_debug_grid(c: &mut ChunkData, table: &BlockTable) {
+    let section = c.sections[0].get_or_insert_with(|| Box::new(ChunkSection::new(0)));
+    for x in (0..16).step_by(2) {
+        let id = i64::from(c.x_pos) * 8 + x as i64 / 2;
+        let Ok(id) = u16::try_from(id) else { continue };
+        if id == crate::ids::REDSTONE_WIRE || table.palette.binary_search(&id).is_err() {
+            continue;
+        }
+        for z in (0..16).step_by(2) {
+            let metadata = (i64::from(c.z_pos) * 8 + z as i64 / 2) as u8;
+            section.set_block(x, 0, z, id);
+            section.set_meta(x, 0, z, metadata);
+        }
+    }
+}
+
 fn put(c: &mut ChunkData, x: usize, y: usize, z: usize, id: u16) {
     c.sections[y / 16]
         .get_or_insert_with(|| Box::new(ChunkSection::new((y / 16) as u8)))
@@ -174,4 +194,35 @@ pub(super) fn feature_seed(seed: i64, x: i32, z: i32) -> i64 {
         .wrapping_mul(a)
         .wrapping_add(i64::from(z).wrapping_mul(b)))
         ^ seed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ids::{BEDROCK, REDSTONE_WIRE};
+
+    #[test]
+    fn debug_grid_matches_java_coordinate_and_byte_layout() {
+        let generator = WorldGenerator::new(801, WorldType::Debug);
+        let cx = i32::from(BEDROCK / 8);
+        let x = usize::from(BEDROCK % 8) * 2;
+        let mut chunk = generator.generate(cx, 31);
+        assert_eq!(chunk.get_block(x, 0, 14), 0);
+        generator.decorate(&mut chunk);
+        let section = chunk.sections[0].as_ref().unwrap();
+        assert_eq!(section.get_block(x, 0, 14), BEDROCK);
+        assert_eq!(section.get_meta(x, 0, 14), 255);
+        assert_eq!(section.get_block(x, 0, 15), 0);
+
+        let mut negative_z = generator.generate(cx, -1);
+        generator.decorate(&mut negative_z);
+        assert_eq!(
+            negative_z.sections[0].as_ref().unwrap().get_meta(x, 0, 14),
+            255
+        );
+
+        let mut wire = generator.generate(i32::from(REDSTONE_WIRE / 8), 0);
+        generator.decorate(&mut wire);
+        assert_eq!(wire.get_block(usize::from(REDSTONE_WIRE % 8) * 2, 0, 0), 0);
+    }
 }

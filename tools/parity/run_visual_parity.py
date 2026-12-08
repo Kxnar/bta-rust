@@ -29,7 +29,12 @@ from PIL import Image, ImageChops, ImageDraw, ImageStat
 ROOT = Path(__file__).resolve().parents[2]
 ORACLE_SRC = ROOT / "tools/parity/java/BtaVisualOracle.java"
 OUT_ROOT = ROOT / "target/visual-parity"
-PRISM = Path.home() / ".local/share/PrismLauncher"
+if sys.platform == "win32":
+    PRISM = Path(os.environ.get("APPDATA", Path.home() / "AppData/Roaming")) / "PrismLauncher"
+elif sys.platform == "darwin":
+    PRISM = Path.home() / "Library/Application Support/PrismLauncher"
+else:
+    PRISM = Path.home() / ".local/share/PrismLauncher"
 DEFAULT_JAR = PRISM / "libraries/net/betterthanadventure/bta-client/v8.0.1/bta-client-v8.0.1-client.jar"
 DEFAULT_INSTANCE = PRISM / "instances/bta.v8.0.1.mmc"
 DEFAULT_RUST_BIN = ROOT / "target/debug/bta-rust"
@@ -41,6 +46,7 @@ JSON_END = "__BTA_VISUAL_ORACLE_JSON_END__"
 def collect_prism_classpath(jar: Path, prism_root: Path, instance_dir: Path) -> tuple[list[Path], Path | None]:
     """Build the runtime classpath from Prism's libraries matching the BTA 8.0.1 instance."""
     libs_root = prism_root / "libraries"
+    host_os = {"win32": "windows", "darwin": "osx"}.get(sys.platform, "linux")
     jars: list[Path] = [jar]
     seen = {jar.resolve()}
 
@@ -67,7 +73,7 @@ def collect_prism_classpath(jar: Path, prism_root: Path, instance_dir: Path) -> 
                         action = rule.get("action") == "allow"
                         os_rule = rule.get("os", {})
                         os_name = os_rule.get("name")
-                        if os_name is None or os_name == "linux":
+                        if os_name is None or os_name == host_os:
                             allowed = action
                     if not allowed:
                         continue
@@ -83,21 +89,22 @@ def collect_prism_classpath(jar: Path, prism_root: Path, instance_dir: Path) -> 
                         classifier = f"-{parts[3]}" if len(parts) >= 4 else ""
                         rel = Path(*group.split(".")) / art / ver / f"{art}-{ver}{classifier}.jar"
                         add_jar(libs_root / rel)
-                # Linux natives
                 classifiers = downloads.get("classifiers", {})
-                for key in ("natives-linux", "natives-linux-x86_64"):
+                for key in (f"natives-{host_os}", f"natives-{host_os}-x86_64"):
                     nat = classifiers.get(key, {})
                     if nat.get("path"):
                         add_jar(libs_root / nat["path"])
 
-    # Fallback: pick up any LWJGL 3.3.3 linux jars under libraries/org/lwjgl if missed.
+    # Fill gaps from the shared LWJGL 3.3.3 libraries and host natives.
     lwjgl_dir = libs_root / "org/lwjgl"
     if lwjgl_dir.is_dir():
         for p in sorted(lwjgl_dir.rglob("*.jar")):
             n = p.name
             if "3.3.3" not in str(p):
                 continue
-            if "natives-" in n and "natives-linux.jar" not in n:
+            if "natives-" in n and not (
+                n.endswith(f"natives-{host_os}.jar") or n.endswith(f"natives-{host_os}-x86_64.jar")
+            ):
                 continue
             add_jar(p)
 
@@ -502,6 +509,7 @@ def main() -> int:
     parser.add_argument("--jar", type=Path, default=Path(os.environ.get("BTA_JAR") or DEFAULT_JAR))
     parser.add_argument("--prism-root", type=Path, default=PRISM)
     parser.add_argument("--instance", type=Path, default=DEFAULT_INSTANCE)
+    parser.add_argument("--saves-dir", type=Path, help="read saves from this directory instead of the Prism instance")
     parser.add_argument("--rust-bin", type=Path, default=DEFAULT_RUST_BIN)
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
@@ -518,7 +526,7 @@ def main() -> int:
     jar = args.jar.expanduser().resolve()
     prism_root = args.prism_root.expanduser().resolve()
     instance_dir = args.instance.expanduser().resolve()
-    saves_dir = instance_dir / "minecraft/saves"
+    saves_dir = args.saves_dir.expanduser().resolve() if args.saves_dir else instance_dir / "minecraft/saves"
     rust_bin = args.rust_bin.expanduser().resolve()
 
     if args.shots_file:

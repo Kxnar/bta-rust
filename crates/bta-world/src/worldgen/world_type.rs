@@ -21,9 +21,11 @@ pub enum WorldType {
     OverworldIndev,
     OverworldAmplified,
     Empty,
+    Debug,
 }
 
 impl WorldType {
+    // World types offered in the creation menu.
     pub const ALL: [Self; 20] = [
         Self::Flat,
         Self::OverworldDefault,
@@ -68,6 +70,7 @@ impl WorldType {
             Self::OverworldIndev => "minecraft:overworld.indev",
             Self::OverworldAmplified => "minecraft:overworld.amplified",
             Self::Empty => "minecraft:empty",
+            Self::Debug => "minecraft:debug",
         }
     }
     pub const fn height(self) -> usize {
@@ -94,6 +97,7 @@ impl WorldType {
             | Self::NetherSkyblock
             | Self::OverworldFloating
             | Self::OverworldInland
+            | Self::Debug
             | Self::Empty => 0,
             Self::OverworldIslands => 160,
             Self::Nether => 96,
@@ -105,7 +109,7 @@ impl WorldType {
     pub fn celestial_angle(self, seasons: &crate::SeasonState, partial: f32) -> f32 {
         match self {
             Self::Nether | Self::NetherBeta173 | Self::NetherSkyblock | Self::OverworldHell => 0.5,
-            Self::OverworldParadise => 0.,
+            Self::OverworldParadise | Self::Debug => 0.,
             _ => seasons.celestial_angle(partial),
         }
     }
@@ -132,7 +136,11 @@ impl WorldType {
     pub const fn has_floor(self) -> bool {
         !matches!(
             self,
-            Self::OverworldFloating | Self::OverworldSkyblock | Self::NetherSkyblock | Self::Empty
+            Self::OverworldFloating
+                | Self::OverworldSkyblock
+                | Self::NetherSkyblock
+                | Self::Empty
+                | Self::Debug
         )
     }
     pub const fn has_sky(self) -> bool {
@@ -160,6 +168,7 @@ impl WorldType {
             | Self::NetherBeta173
             | Self::NetherSkyblock
             | Self::Empty
+            | Self::Debug
             | Self::OverworldRetro
             | Self::OverworldClassic
             | Self::OverworldIndev => SeasonConfig::None,
@@ -172,6 +181,7 @@ impl std::str::FromStr for WorldType {
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         Self::ALL
             .into_iter()
+            .chain([Self::Debug])
             .find(|v| v.key() == s || v.key().strip_prefix("minecraft:") == Some(s))
             .ok_or_else(|| {
                 std::io::Error::new(

@@ -517,6 +517,7 @@ pub(crate) fn run_rendered_scenario(
                 x: c.x + dx,
                 z: c.z + dz,
             }))?;
+        sim.sync_chunk_entities();
         // The save may have been reopened since the last checkpoint.
         renderer.clear_world()?;
         renderer.set_season(sim.seasons);

@@ -92,6 +92,7 @@ impl std::str::FromStr for WorldTypeArg {
             "beta" | "beta_173" | "beta173" => WorldType::OverworldBeta173,
             "skyblock" => WorldType::OverworldSkyblock,
             "empty" | "void" => WorldType::Empty,
+            "debug" => WorldType::Debug,
             "nether" => WorldType::Nether,
             "nether_beta" | "nether_beta_173" | "nether_beta173" => WorldType::NetherBeta173,
             "nether_skyblock" => WorldType::NetherSkyblock,
@@ -186,7 +187,7 @@ pub(crate) struct PlayArgs {
     #[arg(long, allow_hyphen_values = true)]
     pub(crate) seed: Option<i64>,
     /// World type for a generated world (see `WorldTypeArg`: flat, overworld, winter,
-    /// nether, overworld.paradise, ...).
+    /// nether, overworld.paradise, debug, ...).
     #[arg(long)]
     pub(crate) world_type: Option<WorldTypeArg>,
     /// Dimension to play in: 0 overworld, 1 Nether (travels through the save's link).

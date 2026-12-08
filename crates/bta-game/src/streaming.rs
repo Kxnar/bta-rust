@@ -263,7 +263,9 @@ impl ChunkStreamer {
             let r = self.rx.recv().context("chunk worker channel closed")?;
             self.accept(r, &sim.world)?;
         }
-        Ok(self.insert_ready(sim, center, usize::MAX))
+        let inserted = self.insert_ready(sim, center, usize::MAX);
+        sim.sync_chunk_entities();
+        Ok(inserted)
     }
 }
 

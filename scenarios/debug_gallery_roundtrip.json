@@ -1,0 +1,27 @@
+{
+  "name": "debug_gallery_roundtrip",
+  "world": {
+    "kind": "copy_save",
+    "path": "../fixtures/local/bta-debug-8.0.1/BTA Debug Gallery"
+  },
+  "initial_player": {
+    "pos": [-81.5, 66.5, 72.5],
+    "pitch": 90.0,
+    "creative": true,
+    "flying": true
+  },
+  "steps": [
+    {"tick": {"count": 1}},
+    {"assert": {"block_at": {"pos": [-82, 64, 72], "block_id": 154, "meta": 96}}},
+    {"assert": {"block_at": {"pos": [-78, 64, 72], "block_id": 154, "meta": 112}}},
+    {"tick": {"count": 1, "input": {"pitch": 90.0, "attack_held": true}}},
+    {"assert": {"block_at": {"pos": [-82, 64, 72], "block_id": 0, "meta": 0}}},
+    "save_and_reopen",
+    {"assert": {"block_at": {"pos": [-82, 64, 72], "block_id": 0, "meta": 0}}},
+    {"assert": {"block_at": {"pos": [-78, 64, 72], "block_id": 154, "meta": 112}}},
+    {"command": {"teleport": [-45.5, 66.5, 72.5]}},
+    {"assert": {"block_at": {"pos": [-46, 64, 72], "block_id": 154, "meta": 240}}},
+    {"command": {"teleport": [-29.5, 66.5, 92.5]}},
+    {"assert": {"block_at": {"pos": [-30, 64, 92], "block_id": 450, "meta": 0}}}
+  ]
+}

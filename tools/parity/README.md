@@ -72,6 +72,59 @@ seed, reproduction command, and a unique directory under `target/replay-parity`
 containing both transcripts, screenshots, crops, heatmaps, logs and verdict.
 A missing oracle, invalid fixture, mismatched state or failed crop exits nonzero.
 
+## BTA Debug Gallery
+
+`BtaDebugWorld.java` uses a local BTA 8.0.1 client JAR to create two McRegion
+saves with the `minecraft:debug` world type. Generate them from a scratch working
+directory, since Java BTA writes its own logs to the working directory. Give the
+generator an absolute path to a new output directory under the repo's ignored
+`fixtures/local/` tree.
+
+```sh
+java -Djava.awt.headless=true -cp "$BTA_JAR" /path/to/repo/tools/parity/java/BtaDebugWorld.java /path/to/repo/fixtures/local/bta-debug-8.0.1
+python3 tools/gate.py --debug-only --debug-fixture fixtures/local/bta-debug-8.0.1
+bta-rust play --world "fixtures/local/bta-debug-8.0.1/BTA Debug Gallery"
+```
+
+On PowerShell, quote `'-Djava.awt.headless=true'` and use `$env:BTA_JAR`.
+For Java BTA, copy the generated `BTA Debug Gallery` folder into a BTA 8.0.1
+instance's `minecraft/saves/` directory. The player starts at `(-64, 64, 2)`.
+The open mob rows start at Z 14 and the block rows at Z 56. The TSV files
+list exhibit coordinates.
+
+The gallery has samples for every non-air block ID and its creative inventory
+metadata variants, with all concrete mobs placed on an open grid. Sheep fleece
+and butterfly colours each get their own exhibits. Java uses BTA's saved
+`noAI` flag. Rust keeps world simulation paused in Debug while accepting
+player movement and interactions. The legacy Human mob is present in the Java
+save and Rust preserves its NBT. It has no native actor.
+
+The `BTA Raw Metadata` save is for save-codec checks. It holds the full byte
+range for every non-air block, including redstone wire. A sample's Y coordinate
+is its metadata value. These combinations include invalid and unused values.
+States that need neighbours or extra tile data require a separate scene for
+visual or behavioural parity.
+
+Pass `--debug-fixture` to include the save verifier and the gallery replay in
+the full gate. The verifier checks the pinned BTA 8.0.1 exhibit counts,
+coordinates, metadata and mob records. The replay edits a temporary copy,
+reopens it, and checks that the edit and neighboring metadata survived. These
+checks run without a GPU or a prepared asset cache.
+
+The visual runner can also compare close-ups of the gallery's red and white
+sheep using the same camera poses in Java and Rust. Run it with a prepared
+asset cache and Pillow installed.
+
+```sh
+python3 tools/parity/run_visual_parity.py --shots-file tools/parity/debug_gallery_shots.json --saves-dir fixtures/local/bta-debug-8.0.1 --render-distance 3
+```
+
+On Windows pass `--rust-bin target/debug/bta-rust.exe` and use `--instance`
+when the local Prism instance has a different folder name. The sheep shots
+currently produce a parity report because the renderers differ in fleece tint,
+pose, name labels, and floor rendering. Treat the full-frame SSIM as a
+diagnostic until those differences have been addressed.
+
 ## Visual Parity (Java OpenGL vs. Rust Vulkan)
 
 `tools/parity/run_visual_parity.py` runs real BTA 8.0.1 OpenGL in a hidden GLFW
