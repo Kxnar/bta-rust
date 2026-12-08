@@ -9,7 +9,7 @@ use super::menu::{
     tile_slot,
 };
 use super::recipes::RecipeBook;
-use super::widgets::UiInput;
+use super::widgets::{UiInput, inside};
 use super::{
     Action, CONTAINER_TEXT, DOUBLE_CLICK, GuiContext, GuiState, Ui, WHITE, draw_stack, sheets,
     stack_name,
@@ -60,26 +60,14 @@ struct ShiftDrag {
 }
 
 impl ShiftDrag {
-    fn sweep(&mut self, mouse: [f32; 2], slots: &[SlotView]) -> Vec<SlotRef> {
-        let [x, y] = self.previous;
-        let [mx, my] = mouse;
-        self.previous = mouse;
-        let (min_x, max_x) = (x.min(mx), x.max(mx));
-        let (min_y, max_y) = (y.min(my), y.max(my));
-        let mut crossed = Vec::new();
-        // BTA checks overlap on one axis while the sweep stays within the slot
-        // on the other. This also catches slots skipped between rendered frames.
+    fn sweep(&mut self, mouse: [f32; 2], slots: &[SlotView], crossed: &mut Vec<SlotRef>) {
         for slot in slots {
-            let (left, top) = (slot.x - 1.0, slot.y - 1.0);
-            let (right, bottom) = (left + 18.0, top + 18.0);
-            let vertical = min_x >= left && max_x < right && min_y < bottom && max_y > top;
-            let horizontal = min_y >= top && max_y < bottom && min_x < right && max_x > left;
-            if (vertical || horizontal) && !self.visited.contains(&slot.slot) {
+            if !self.visited.contains(&slot.slot) && slot.crossed_by(self.previous, mouse) {
                 self.visited.push(slot.slot);
                 crossed.push(slot.slot);
             }
         }
-        crossed
+        self.previous = mouse;
     }
 }
 
@@ -114,6 +102,39 @@ pub(crate) struct SlotView {
     pub(crate) x: f32,
     pub(crate) y: f32,
     pub(crate) item: Option<ItemStack>,
+}
+
+impl SlotView {
+    fn contains(&self, point: [f32; 2]) -> bool {
+        inside([self.x - 1.0, self.y - 1.0, 18.0, 18.0], point)
+    }
+
+    fn crossed_by(&self, from: [f32; 2], to: [f32; 2]) -> bool {
+        if self.contains(to) {
+            return true;
+        }
+        // Clip the cursor segment to the slot so fast diagonal motion still hits
+        // crossed slots, even when neither cursor sample lands inside them.
+        let (mut enter, mut exit) = (0.0_f32, 1.0_f32);
+        for (start, end, low) in [
+            (from[0], to[0], self.x - 1.0),
+            (from[1], to[1], self.y - 1.0),
+        ] {
+            let high = low + 18.0;
+            let delta = end - start;
+            if delta == 0.0 {
+                if start < low || start >= high {
+                    return false;
+                }
+                continue;
+            }
+            let a = (low - start) / delta;
+            let b = (high - start) / delta;
+            enter = enter.max(a.min(b));
+            exit = exit.min(a.max(b));
+        }
+        enter < exit
+    }
 }
 
 const PALETTE_COLS: usize = 6;
@@ -846,10 +867,12 @@ impl GuiState {
                 .iter()
                 .map(|sv| [(sv.x + 8.0) * ui.s, (sv.y + 8.0) * ui.s]),
         );
-        let hovered = slots
-            .iter()
-            .copied()
-            .find(|sv| ui.hovered([sv.x - 1., sv.y - 1., 18., 18.]));
+        let slot_at = |point| slots.iter().copied().find(|sv| sv.contains(point));
+        let hovered = slot_at(ui.mouse);
+        let logical = |[x, y]: [f32; 2]| [x / ui.s, y / ui.s];
+        let press_point = ui.input.shift_drag_start.map_or(ui.mouse, logical);
+        let pressed_slot = slot_at(press_point);
+        let press_shift = ui.input.shift || ui.input.shift_drag_start.is_some();
         let drag_enabled = ctx.config.option_switch("item_dragging", true);
         let menu = |op| Action::Menu(op);
         let press = if ui.input.pressed {
@@ -871,21 +894,23 @@ impl GuiState {
         if let Some(button @ (Button::Left | Button::Right)) = press
             && !ui.consumed
             && drag_enabled
-            && ui.input.shift
+            && press_shift
         {
             self.slots.cancel_drag();
             self.slots.shift_drag = Some(ShiftDrag {
                 button,
-                previous: ui.mouse,
-                visited: hovered.iter().map(|h| h.slot).collect(),
+                previous: press_point,
+                visited: pressed_slot.iter().map(|h| h.slot).collect(),
             });
         }
-        let craft_amount = CraftAmount::modifiers(
-            ui.input.shift,
-            ui.input.ctrl,
-            ctx.config.option_switch("swap_crafting_buttons", false),
-        );
-        if let Some(h) = hovered {
+        let craft_amount = |shift| {
+            CraftAmount::modifiers(
+                shift,
+                ui.input.ctrl,
+                ctx.config.option_switch("swap_crafting_buttons", false),
+            )
+        };
+        if let Some(h) = pressed_slot {
             if let Some(button) = press
                 && !ui.consumed
             {
@@ -898,10 +923,10 @@ impl GuiState {
                         .is_some_and(|(s, t)| s == h.slot && now - t < DOUBLE_CLICK);
                 let takes_drag = !matches!(h.slot, SlotRef::Palette(_) | SlotRef::CraftOut);
                 if h.slot == SlotRef::CraftOut
-                    && let Some(amount) = craft_amount
+                    && let Some(amount) = craft_amount(press_shift)
                 {
                     out.push(menu(MenuOp::Craft(amount)));
-                } else if ui.input.shift || ui.input.controller_quick_move {
+                } else if press_shift || ui.input.controller_quick_move {
                     out.push(menu(MenuOp::Click {
                         slot: h.slot,
                         button,
@@ -924,6 +949,8 @@ impl GuiState {
                     self.slots.last_click = Some((h.slot, now));
                 }
             }
+        }
+        if let Some(h) = hovered {
             if let Some(key) = ui.input.hotbar_key {
                 out.push(menu(MenuOp::Hotbar { slot: h.slot, key }));
             }
@@ -935,17 +962,24 @@ impl GuiState {
             }
         }
         if let Some(drag) = &mut self.slots.shift_drag {
-            if !drag_enabled || !ui.input.shift || !button_down(ui.input, drag.button) {
-                self.slots.shift_drag = None;
-            } else {
-                let crossed = drag.sweep(ui.mouse, slots);
+            if drag_enabled {
+                let mut crossed = Vec::new();
+                for &point in &ui.input.shift_drag_path {
+                    drag.sweep(logical(point), slots, &mut crossed);
+                }
+                if ui.input.shift && button_down(ui.input, drag.button) {
+                    drag.sweep(ui.mouse, slots, &mut crossed);
+                }
                 if !crossed.is_empty() {
                     out.push(menu(MenuOp::ShiftDrag {
                         slots: crossed,
                         button: drag.button,
-                        craft_amount: craft_amount.unwrap_or(CraftAmount::Stack),
+                        craft_amount: craft_amount(true).unwrap_or(CraftAmount::Stack),
                     }));
                 }
+            }
+            if !drag_enabled || !ui.input.shift || !button_down(ui.input, drag.button) {
+                self.slots.shift_drag = None;
             }
         }
         // Drag-distribute across slots while the button stays down.
@@ -978,9 +1012,9 @@ impl GuiState {
         }
         // Clicking outside the window throws the cursor stack.
         if (ui.input.pressed || ui.input.right_pressed)
-            && hovered.is_none()
+            && pressed_slot.is_none()
             && !ui.consumed
-            && !ui.hovered(window)
+            && !inside(window, press_point)
             && cursor.is_some()
         {
             ui.consumed = true;
@@ -1380,12 +1414,33 @@ mod tests {
         assert_eq!(sim.inventory.slots[0], None);
         input.end_frame();
         input.mouse[0] += 18.;
-        frame(input, &mut sim);
+        frame(input.clone(), &mut sim);
         assert_eq!(sim.inventory.slots[1], None);
         assert_eq!(
             sim.cart_slots(cart).unwrap()[0],
             Some(ItemStack::new(4, 15))
         );
+
+        // A complete gesture can arrive between redraws. Preserve the initial
+        // click, the diagonal intermediate slot, and the turn before release.
+        contents.fill(None);
+        for i in [0, 10, 20, 21, 22] {
+            contents[i] = stack;
+        }
+        assert!(sim.set_cart_slots(cart, contents));
+        input.end_frame();
+        input.right_down = false;
+        input.pressed = true;
+        input.released = true;
+        input.shift_drag_start = Some([gx + 16., gy + 26.]);
+        input.shift_drag_path = vec![[gx + 52., gy + 62.], [gx + 70., gy + 62.]];
+        input.mouse = [gx + 88., gy + 62.];
+        frame(input, &mut sim);
+        let remaining = sim.cart_slots(cart).unwrap();
+        for i in [0, 10, 20, 21] {
+            assert_eq!(remaining[i], None, "slot {i} was crossed before release");
+        }
+        assert_eq!(remaining[22], stack);
     }
 
     fn tooltip_lines(

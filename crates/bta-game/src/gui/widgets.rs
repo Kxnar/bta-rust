@@ -45,6 +45,9 @@ pub(crate) struct UiInput {
     pub(crate) down: bool,
     pub(crate) released: bool,
     pub(crate) right_pressed: bool,
+    /// Device-pixel positions sampled by the window during a Shift-drag.
+    pub(crate) shift_drag_start: Option<[f32; 2]>,
+    pub(crate) shift_drag_path: Vec<[f32; 2]>,
     pub(crate) scroll: f32,
     pub(crate) text: String,
     pub(crate) backspace: bool,
@@ -79,6 +82,8 @@ impl UiInput {
         self.pressed = false;
         self.released = false;
         self.right_pressed = false;
+        self.shift_drag_start = None;
+        self.shift_drag_path.clear();
         self.scroll = 0.0;
         self.text.clear();
         self.backspace = false;
@@ -109,7 +114,7 @@ pub(crate) fn scaled_resolution(w: f32, h: f32, setting: u32) -> u32 {
     if setting == 0 { max } else { setting.min(max) }
 }
 
-fn inside(r: [f32; 4], p: [f32; 2]) -> bool {
+pub(super) fn inside(r: [f32; 4], p: [f32; 2]) -> bool {
     p[0] >= r[0] && p[1] >= r[1] && p[0] < r[0] + r[2] && p[1] < r[1] + r[3]
 }
 

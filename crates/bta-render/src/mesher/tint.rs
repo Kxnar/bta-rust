@@ -87,7 +87,7 @@ fn sample_seasonal(
     })
 }
 
-/// The same biome and seasonal color used by the mesher, at a particle's source block.
+/// Sample the block color at the source of a fragment, as ParticleBlockBreaking does.
 pub fn particle_block_color(
     assets: &PreparedAssets,
     world: &bta_world::World,
@@ -99,38 +99,25 @@ pub fn particle_block_color(
 ) -> [u32; 6] {
     let visual = assets.visuals.get(block.into(), meta);
     let source = visual.tint;
-    let climate = |x, z| {
-        (
-            world.temperature_at(x, z).unwrap_or(0.5),
-            world.humidity_at(x, z).unwrap_or(0.5),
-        )
-    };
-    let color = if source == TintSource::Redstone {
-        redstone_color(assets, meta & 15)
-    } else if source == TintSource::Water {
-        assets
-            .colormaps
-            .water()
-            .filter(|_| biome_water)
-            .map_or(0xffffff, |map| {
-                let (temperature, humidity) = climate(pos.x, pos.z);
-                map.sample(temperature, humidity)
-            })
-    } else if let Some(name) = source.colormap_name() {
-        let (maps, t) = seasonal_maps(&assets.colormaps, name, season);
-        let mut sum = [0; 3];
-        for dx in -1..=1 {
-            for dz in -1..=1 {
-                let (temperature, humidity) = climate(pos.x + dx, pos.z + dz);
-                let sample = sample_seasonal(maps, t, temperature, humidity);
-                for (channel, shift) in sum.iter_mut().zip([0, 8, 16]) {
-                    *channel += (sample >> shift) & 255;
-                }
-            }
+    let color = match source {
+        TintSource::Redstone => redstone_color(assets, meta & 15),
+        TintSource::Water if biome_water => {
+            let temperature = world.temperature_at(pos.x, pos.z).unwrap_or(0.5);
+            let humidity = world.humidity_at(pos.x, pos.z).unwrap_or(0.5);
+            assets
+                .colormaps
+                .water()
+                .map_or(0xffffff, |map| map.sample(temperature, humidity))
         }
-        (sum[0] / 9) | ((sum[1] / 9) << 8) | ((sum[2] / 9) << 16)
-    } else {
-        0xffffff
+        TintSource::Water => 0xffffff,
+        source => source.colormap_name().map_or(0xffffff, |name| {
+            // ParticleBlockBreaking calls BlockColor directly at the source position.
+            // Dragonfly's geometry smoothing does not apply to the fragments.
+            let temperature = world.temperature_at(pos.x, pos.z).unwrap_or(0.5);
+            let humidity = world.humidity_at(pos.x, pos.z).unwrap_or(0.5);
+            let (maps, t) = seasonal_maps(&assets.colormaps, name, season);
+            sample_seasonal(maps, t, temperature, humidity)
+        }),
     };
     let mut faces = [color; 6];
     // grass.json explicitly disables particle tint on the dirt underside.

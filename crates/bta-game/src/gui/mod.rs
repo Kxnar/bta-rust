@@ -379,13 +379,13 @@ impl GuiState {
         let typing = match screen {
             Some(
                 Screen::Chat
-                | Screen::SignEdit
                 | Screen::Create
                 | Screen::Console
                 | Screen::TextureViewer
                 | Screen::FontViewer
                 | Screen::ModelViewer,
             ) => true,
+            Some(Screen::SignEdit) => self.sign.as_ref().is_some_and(|s| s.keyboard),
             Some(Screen::Options | Screen::Controls) => self.options.search_focus,
             Some(Screen::Inventory) => {
                 self.menu.kind == menu::MenuKind::Creative && self.creative.focus
@@ -497,7 +497,9 @@ impl GuiState {
                 Some(Screen::Chat) => self.chat(&mut ui, ctx, &mut actions),
                 Some(Screen::Guidebook) => self.guidebook(&mut ui, ctx),
                 Some(Screen::Achievements) => self.achievements_screen(&mut ui, ctx),
-                Some(Screen::SignEdit) => self.sign_editor(&mut ui, ctx.assets, &mut actions),
+                Some(Screen::SignEdit) => {
+                    self.sign_editor(&mut ui, ctx.assets, keyboard.is_some(), &mut actions)
+                }
                 Some(Screen::Death) => self.death(&mut ui, &mut actions),
                 Some(Screen::ConfirmDelete(dir)) => {
                     self.confirm_delete(&mut ui, &dir, &mut actions)
@@ -513,6 +515,8 @@ impl GuiState {
             }
             if let Some(keyboard) = keyboard
                 && self.top() == keyboard_screen.as_ref()
+                && (self.top() != Some(&Screen::SignEdit)
+                    || self.sign.as_ref().is_some_and(|s| s.keyboard))
             {
                 keyboard.draw(&mut ui, self.keyboard_shift);
             }

@@ -30,12 +30,18 @@ impl Sim {
         }
         let lines = lines.map(|line| {
             let mut units = 0;
-            line.chars()
+            let clipped: String = line
+                .chars()
                 .take_while(|ch| {
                     units += ch.len_utf16();
                     units <= 15
                 })
-                .collect()
+                .collect();
+            if self.player.creative {
+                clipped
+            } else {
+                strip_sign_colors(&clipped)
+            }
         });
         self.set_sign_lines(p, lines)
             && self.set_sign_field(p, "Picture", Tag::Int(i32::from(picture)))
@@ -78,36 +84,40 @@ impl Sim {
             .tile_tag(p)
             .is_some_and(|t| t.get_byte("Locked").is_none_or(|n| n == 0));
         let (ink, _, glowing) = self.sign_style(p);
-        let held = self.inventory.held();
-        let edit = match held.map(|s| s.id) {
-            Some(16479) => {
-                let color = 15 - (held.unwrap().meta as u8 & 15);
+        let consumed = match self.inventory.held() {
+            Some(ItemStack {
+                id: 16479, meta, ..
+            }) => {
+                let color = 15 - (meta as u8 & 15);
                 if color == ink || !self.set_sign_field(p, "Color", Tag::Int(i32::from(color))) {
                     return false;
                 }
-                false
+                1
             }
-            Some(16476) if unlocked && !glowing && !self.player.crouched => {
+            Some(ItemStack { id: 16476, .. }) if unlocked && !glowing && !self.player.crouched => {
                 if !self.set_sign_field(p, "Glowing", Tag::Byte(1)) {
                     return false;
                 }
                 self.award("light_sign");
-                false
+                // BlockLogicSign decrements again after the initial consumeItem.
+                2
             }
-            Some(16469) if unlocked && !self.player.crouched => {
+            Some(ItemStack { id: 16469, .. }) if unlocked && !self.player.crouched => {
                 if !self.set_sign_field(p, "Locked", Tag::Byte(1)) {
                     return false;
                 }
-                false
+                1
             }
-            Some(16538) => return false,
-            _ if !self.player.crouched && self.sign_editable(p) => true,
+            Some(ItemStack { id: 16538, .. }) => return false,
+            _ if !self.player.crouched && self.sign_editable(p) => {
+                self.sign_editor = Some(p);
+                return true;
+            }
             _ => return false,
         };
-        if edit {
-            self.sign_editor = Some(p);
-        } else if !self.player.creative {
-            self.inventory.take_one();
+        if !self.player.creative {
+            let slot = self.inventory.active_slot_index();
+            inventory::consume(&mut self.inventory.slots[slot], consumed);
         }
         true
     }
@@ -162,6 +172,117 @@ impl Sim {
             }
             self.sign_editor = Some(pos);
             events.push(SimEvent::BlockPlaced { pos, id });
+        }
+    }
+}
+
+/// Survival signs use the dyed ink color. Creative permits inline colors.
+fn strip_sign_colors(line: &str) -> String {
+    let mut chars = line.chars().peekable();
+    let mut text = String::with_capacity(line.len());
+    while let Some(ch) = chars.next() {
+        if ch == '§' {
+            match chars.peek().copied() {
+                Some('0'..='9' | 'a'..='f') => {
+                    chars.next();
+                    continue;
+                }
+                Some('<') if chars.clone().any(|c| c == '>') => {
+                    chars.by_ref().find(|&c| c == '>');
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        text.push(ch);
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn painted_sign_reopens_with_picture_and_supports_ink_glow_and_lock() {
+        let mut sim = Sim::new(World::new(5, crate::WorldType::Flat)).unwrap();
+        let base = BlockPos { x: 4, y: 100, z: 4 };
+        sim.world.ensure_chunk(base.chunk()).unwrap();
+        assert!(sim.world.set_block(base, STONE, 0));
+        let pos = base.offset(Direction::Up);
+        let hit = |pos, face| RaycastHit {
+            pos,
+            face,
+            distance: 1.,
+        };
+        let mut events = Vec::new();
+        sim.inventory.slots[0] = Some(ItemStack {
+            id: 16549,
+            meta: 1,
+            count: 1,
+        });
+        sim.use_block(hit(base, Direction::Up), &mut events);
+        assert_eq!((sim.world.block(pos), sim.world.meta(pos) >> 4), (713, 14));
+        assert_eq!(sim.take_sign_editor_request(), Some(pos));
+        assert!(sim.inventory.held().is_none());
+
+        let text = ["North".into(), String::new(), String::new(), String::new()];
+        let colored = [
+            "§cNorth".into(),
+            String::new(),
+            String::new(),
+            String::new(),
+        ];
+        assert!(sim.finish_sign_edit(pos, colored, 4));
+        sim.use_block(hit(pos, Direction::North), &mut events);
+        assert_eq!(sim.take_sign_editor_request(), Some(pos));
+        assert_eq!(sim.world.container(pos), Some(Container::Sign(text)));
+        // BLOCK-61: a single dust lights the sign and clears the slot.
+        for (item, meta, count) in [(16479, 1, 1), (16476, 0, 1), (16469, 0, 1)] {
+            sim.inventory.slots[0] = Some(ItemStack {
+                id: item,
+                meta,
+                count,
+            });
+            sim.use_block(hit(pos, Direction::North), &mut events);
+            assert!(sim.inventory.held().is_none());
+            assert_eq!(sim.take_sign_editor_request(), None);
+        }
+        assert_eq!(sim.sign_style(pos), (14, 4, true));
+        sim.use_block(hit(pos, Direction::North), &mut events);
+        assert_eq!(sim.take_sign_editor_request(), None);
+        assert!(!sim.finish_sign_edit(pos, Default::default(), 0));
+    }
+
+    #[test]
+    fn painted_block_placement_keeps_the_color_bits() {
+        let mut sim = Sim::new(World::new(5, crate::WorldType::Flat)).unwrap();
+        let base = BlockPos { x: 4, y: 100, z: 4 };
+        sim.world.ensure_chunk(base.chunk()).unwrap();
+        for (x, id) in [154, 171, 472, 493, 573, 683].into_iter().enumerate() {
+            let pos = BlockPos {
+                x: base.x + x as i32,
+                ..base
+            };
+            assert!(sim.world.set_block(pos, STONE, 0));
+            let stack = ItemStack {
+                id,
+                count: 1,
+                meta: 0xe0,
+            };
+            sim.inventory.slots[0] = Some(stack);
+            let hit = RaycastHit {
+                pos,
+                face: Direction::Up,
+                distance: 1.,
+            };
+            sim.place_held_block(hit, stack, &mut Vec::new());
+            assert_eq!(sim.world.block(pos.offset(Direction::Up)), id);
+            assert_eq!(
+                sim.world.meta(pos.offset(Direction::Up)) >> 4,
+                14,
+                "block {id}"
+            );
         }
     }
 }

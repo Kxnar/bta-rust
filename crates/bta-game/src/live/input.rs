@@ -517,7 +517,19 @@ impl LiveApp {
                 }
             }
         }
+        if pressed
+            && matches!(button, MouseButton::Left | MouseButton::Right)
+            && self.inventory_shift_held()
+        {
+            self.input.shift_drag_start = Some(self.input.mouse);
+            self.input.shift_drag_path.clear();
+        }
         self.ui_mouse_button(button, pressed);
+    }
+
+    pub(super) fn inventory_shift_held(&self) -> bool {
+        self.gui.top() == Some(&Screen::Inventory)
+            && (self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight))
     }
 
     pub(super) fn ui_mouse_button(&mut self, button: MouseButton, pressed: bool) {

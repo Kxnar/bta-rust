@@ -974,6 +974,22 @@ fn sign_outline_quality_changes_only_glowing_sign_pixels() -> Result<()> {
             assert_eq!(difference, 0);
         }
     }
+    renderer.render_frame(&frame, &ui)?;
+    let plain = renderer.capture_offscreen_rgba()?.2;
+    let TileEntityKind::Sign { picture, .. } = &mut frame.effects.tile_entities[0].kind else {
+        unreachable!();
+    };
+    *picture = 4;
+    renderer.render_frame(&frame, &ui)?;
+    let pictured = renderer.capture_offscreen_rgba()?.2;
+    assert!(differing_pixels(&plain, &pictured) > 10);
+
+    let TileEntityKind::Sign { paint, .. } = &mut frame.effects.tile_entities[0].kind else {
+        unreachable!();
+    };
+    *paint = Some(14);
+    renderer.render_frame(&frame, &ui)?;
+    assert!(differing_pixels(&pictured, &renderer.capture_offscreen_rgba()?.2) > 10);
     Ok(())
 }
 #[test]
@@ -1396,5 +1412,33 @@ fn cape_option_controls_asset_pack_cape_pixels() -> Result<()> {
         changed,
         "enabling the cape did not draw its supplied texture"
     );
+    Ok(())
+}
+
+#[test]
+fn block_fragments_sample_foliage_colormaps_and_keep_the_dirt_face_neutral() -> Result<()> {
+    use bta_render::mesher::particle_block_color;
+    use bta_world::{BlockPos, SeasonState, World, WorldType};
+
+    if paths::current_cache_dir(&paths::version_root()).is_none() {
+        return Ok(());
+    }
+    let assets = PreparedAssets::load_default()?;
+    let mut world = World::new(12345, WorldType::OverworldDefault);
+    let pos = BlockPos { x: 8, y: 64, z: 8 };
+    world.ensure_chunk(pos.chunk())?;
+    let summer = SeasonState::new(21 * 24000);
+    let winter = SeasonState::new(49 * 24000);
+    let tint = |id, season| particle_block_color(&assets, &world, season, pos, id, 0, true);
+    for id in [290, 320, 321] {
+        let summer_faces = tint(id, summer);
+        assert_ne!(summer_faces[0], 0xffffff, "block {id}");
+        assert_ne!(summer_faces, tint(id, winter), "block {id}");
+        assert!(summer_faces.iter().all(|&rgb| rgb == summer_faces[0]));
+    }
+    let grass = tint(200, summer);
+    assert_eq!(grass[0], 0xffffff);
+    assert!(grass[1..].iter().all(|&rgb| rgb != 0xffffff));
+    assert_eq!(tint(1, summer), [0xffffff; 6]);
     Ok(())
 }

@@ -210,6 +210,7 @@ pub(crate) const ART_SHEETS: &[(&str, &str, Option<[u32; 4]>)] = &[
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PixelSprite {
+    pub(crate) size: [u32; 2],
     /// `(x, y, len, rgba)`
     pub(crate) runs: Vec<(u16, u16, u16, [u8; 4])>,
 }
@@ -239,7 +240,10 @@ impl PixelSprite {
                 }
             }
         }
-        Self { runs }
+        Self {
+            size: [img.width, img.height],
+            runs,
+        }
     }
 }
 

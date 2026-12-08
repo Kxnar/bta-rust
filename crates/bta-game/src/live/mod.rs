@@ -369,6 +369,8 @@ impl ApplicationHandler for LiveApp {
                     self.keys.clear();
                     self.mouse_keys = [false; 5];
                     self.gui.slots.cancel_drag();
+                    self.input.shift_drag_start = None;
+                    self.input.shift_drag_path.clear();
                     self.debug_pressed = false;
                     if self.gui.in_game()
                         && self.session.is_some()
@@ -392,6 +394,9 @@ impl ApplicationHandler for LiveApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.input.mouse = [position.x as f32, position.y as f32];
+                if (self.input.down || self.input.right_down) && self.inventory_shift_held() {
+                    self.input.shift_drag_path.push(self.input.mouse);
+                }
             }
             WindowEvent::MouseInput { state, button, .. } => {
                 self.mouse_button(button, state == ElementState::Pressed);
