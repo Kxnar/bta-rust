@@ -164,9 +164,21 @@ pub(super) fn tick_slime(
             effects.attackers.push((e.state.id, MobSpecies::Slime));
         }
     }
-    e.advance(world, player.position, e.ext_bounds(), true);
+    e.advance(world, player.position, e.ext_bounds(), true, false);
 }
 impl Entities {
+    pub(crate) fn water_entries(&mut self) -> impl Iterator<Item = crate::sim::ParticleEvent> + '_ {
+        self.list
+            .iter_mut()
+            .filter_map(|e| e.water_entry.take())
+            .chain(
+                self.hostiles
+                    .iter_mut()
+                    .filter_map(|e| e.water_entry.take()),
+            )
+            .chain(self.extra.iter_mut().filter_map(|e| e.water_entry.take()))
+    }
+
     pub(crate) fn ambient_particles(&mut self) -> Vec<(crate::sim::ParticleKind, DVec3)> {
         use crate::sim::ParticleKind;
         let mut out = Vec::new();

@@ -356,6 +356,15 @@ impl ParticleSystem {
                     self.splash(q);
                 }
             }
+            K::WaterEntry { width, .. } => {
+                for _ in 0..(1.0 + width * 20.0).ceil() as u32 {
+                    let radius = f64::from(width);
+                    let bubble = p + DVec3::new(self.spread(radius), -0.15, self.spread(radius));
+                    let splash = p + DVec3::new(self.spread(radius), 0.0, self.spread(radius));
+                    self.bubble(bubble);
+                    self.splash(splash);
+                }
+            }
             K::Portal => self.portal(p),
             K::Heart => {
                 for _ in 0..7 {
@@ -501,12 +510,18 @@ mod tests {
             instrument: 0,
         }));
         ps.world_event(&at(K::Flame));
+        ps.world_event(&at(K::WaterEntry {
+            width: 0.9,
+            impact: 0.2,
+        }));
         let kinds: Vec<_> = ps.render(0.0).iter().map(|p| p.kind).collect();
         for k in [
             ParticleKind::Explosion,
             ParticleKind::LargeSmoke,
             ParticleKind::Note,
             ParticleKind::Flame,
+            ParticleKind::Bubble,
+            ParticleKind::Splash,
         ] {
             assert!(kinds.contains(&k), "{k:?}");
         }

@@ -9,6 +9,7 @@ pub enum ParticleKind {
     Smoke,
     Explosion,
     Splash,
+    WaterEntry { width: f32, impact: f32 },
     Portal,
     Heart,
     Crit,

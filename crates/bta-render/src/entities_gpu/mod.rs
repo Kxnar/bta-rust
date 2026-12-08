@@ -146,7 +146,9 @@ enum AnimKind {
         sitting: bool,
         tail: f32,
     },
-    Chicken,
+    Chicken {
+        wing_angle: f32,
+    },
     Static,
 }
 
@@ -241,7 +243,15 @@ impl Models {
                     MobKind::Pig => ("pig", AnimKind::Generic),
                     MobKind::Sheep => ("sheep", AnimKind::Generic),
                     MobKind::Cow => ("cow", AnimKind::Generic),
-                    MobKind::Chicken => ("chicken", AnimKind::Chicken),
+                    MobKind::Chicken => {
+                        let [phase, strength] = e.chicken_flap;
+                        (
+                            "chicken",
+                            AnimKind::Chicken {
+                                wing_angle: (phase.sin() + 1.) * strength,
+                            },
+                        )
+                    }
                 };
                 simple(self, name, anim);
             }

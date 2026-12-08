@@ -37,6 +37,7 @@ fn pose<K>(s: &EntityRenderState<K>, kind: WorldEntityKind) -> EntityRenderState
         head_yaw: s.head_yaw,
         head_pitch: s.head_pitch,
         hurt_ticks: s.hurt_ticks,
+        chicken_flap: s.chicken_flap,
     }
 }
 impl<K> Entity<K> {
@@ -265,7 +266,7 @@ impl Entities {
                         e.wander_step();
                     }
                     let bounds = e.ext_bounds();
-                    e.advance(world, player.position, bounds, true);
+                    e.advance(world, player.position, bounds, true, false);
                 }
                 _ => {}
             }

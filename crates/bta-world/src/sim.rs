@@ -865,6 +865,10 @@ impl Sim {
             self.receive_item(stack, false);
             events.push(SimEvent::Pickup(stack));
         }
+        let water_entries: Vec<_> = self.entities.water_entries().collect();
+        for entry in water_entries {
+            self.particle(entry.kind, entry.position);
+        }
         Ok(events)
     }
 }

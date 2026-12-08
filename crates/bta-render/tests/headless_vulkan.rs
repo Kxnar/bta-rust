@@ -635,6 +635,7 @@ fn capture_parity(
         limb_swing: 0.,
         limb_swing_amount: 0.8,
         hurt_ticks: 0,
+        chicken_flap: [0.; 2],
     };
     for kind in [
         HostileKind::Zombie,
@@ -650,6 +651,19 @@ fn capture_parity(
         assert!(differing_pixels(&standing, &renderer.capture_offscreen_rgba()?.2) > 50);
     }
     frame.world.entities.clear();
+    frame
+        .world
+        .entities
+        .push(state(bta_render::EntityAppearance::Passive(
+            MobKind::Chicken,
+        )));
+    renderer.render_frame(&frame, &empty)?;
+    let chicken_rest = renderer.capture_offscreen_rgba()?.2;
+    frame.world.entities[0].chicken_flap = [1.0, 1.0];
+    renderer.render_frame(&frame, &empty)?;
+    let chicken_flapping = renderer.capture_offscreen_rgba()?.2;
+    assert!(differing_pixels(&chicken_rest, &chicken_flapping) > 20);
+    frame.world.entities.clear();
     frame.world.entities.push(EntityRenderState {
         id: 1,
         kind: bta_render::EntityAppearance::Spider,
@@ -661,6 +675,7 @@ fn capture_parity(
         limb_swing: 0.,
         limb_swing_amount: 0.,
         hurt_ticks: 0,
+        chicken_flap: [0.; 2],
     });
     renderer.render_frame(&frame, &empty)?;
     assert!(differing_pixels(&terrain, &renderer.capture_offscreen_rgba()?.2) > 300);
