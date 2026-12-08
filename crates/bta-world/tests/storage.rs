@@ -818,3 +818,19 @@ fn new_world_clock_and_spawn_follow_the_world_type() -> io::Result<()> {
     }
     Ok(())
 }
+
+/// SAVE-11: every level.dat write stamps the current wall-clock time.
+#[test]
+fn saving_advances_last_played() -> io::Result<()> {
+    let tmp = Temp::new()?;
+    let before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let world = World::create_new(&tmp.0, "Clock", 1, WorldType::Flat)?;
+    drop(world);
+    let (_, level) = bta_core::nbt::read_gzip_file(tmp.0.join("level.dat"))?;
+    let played = level.get("Data").unwrap().get_long("LastPlayed").unwrap();
+    assert!(played >= before, "{played} < {before}");
+    Ok(())
+}

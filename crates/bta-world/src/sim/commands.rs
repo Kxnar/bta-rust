@@ -290,7 +290,12 @@ impl Sim {
         self.game_rules
             .get(name)
             .or_else(|| self.world.storage.as_ref()?.level.game_rules.get(name))
-            .map_or(default, |t| t == &Tag::Byte(1))
+            // GameRuleBoolean.readFromNBT: any nonzero byte is true, and any
+            // other tag type falls back to the default (SAVE-45).
+            .map_or(default, |t| match t {
+                Tag::Byte(v) => *v != 0,
+                _ => default,
+            })
     }
     fn teleport(&mut self, p: DVec3) -> Result<String, &'static str> {
         self.world

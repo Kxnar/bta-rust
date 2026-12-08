@@ -120,7 +120,7 @@ pub struct Sim {
     cave_sound_counter: u16,
     cave_sound: Option<(BlockPos, f32)>,
     particles: effects::ParticleQueue,
-    game_rules: bta_core::nbt::Compound,
+    pub(crate) game_rules: bta_core::nbt::Compound,
     circuit_ticks: std::collections::BTreeMap<(BlockPos, u16), u64>,
     powered_doors: BTreeSet<BlockPos>,
     button_releases: BTreeMap<BlockPos, u64>,

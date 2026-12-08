@@ -424,7 +424,17 @@ impl WorldStorage {
         self.io_gate.flush()?;
         let _guard = self.io_gate.inner.io.write();
         write_metadata(&self.dim_dir(), "dimension.dat", &self.dimension.to_nbt())?;
-        write_metadata(&self.root, "level.dat", &self.level.to_nbt())
+        // LevelData.serialize writes System.currentTimeMillis() (SAVE-11).
+        let mut level = self.level.to_nbt();
+        if let NbtTag::Compound(root) = &mut level
+            && let Some(NbtTag::Compound(data)) = root.get_mut("Data")
+        {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64);
+            data.insert("LastPlayed".into(), NbtTag::Long(now));
+        }
+        write_metadata(&self.root, "level.dat", &level)
     }
 }
 fn write_metadata(dir: &Path, name: &str, tag: &NbtTag) -> io::Result<()> {

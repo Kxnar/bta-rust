@@ -205,3 +205,24 @@ fn fill_score_and_difficulty_commands_affect_simulation_state() {
     .unwrap();
     assert_eq!((sim.player.health, sim.player.queued_healing()), (15, 0));
 }
+
+/// SAVE-45: GameRuleBoolean.readFromNBT treats any nonzero byte as true and
+/// any other tag type as the rule's default.
+#[test]
+fn saved_boolean_rules_read_like_java() {
+    use bta_core::nbt::NbtTag as Tag;
+    for (value, advances) in [
+        (Tag::Byte(2), true),
+        (Tag::Byte(-1), true),
+        (Tag::Byte(0), false),
+        (Tag::String("false".into()), true),
+        (Tag::Int(0), true),
+    ] {
+        let mut sim = Sim::new(flat()).unwrap();
+        sim.game_rules
+            .insert("doDaylightCycle".into(), value.clone());
+        let before = sim.seasons.time;
+        sim.step(Default::default()).unwrap();
+        assert_eq!(sim.seasons.time != before, advances, "{value:?}");
+    }
+}
