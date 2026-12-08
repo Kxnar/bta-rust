@@ -104,6 +104,15 @@ impl WorldType {
             _ => 256,
         }
     }
+    /// `WorldType.getMinPortalY`/`getMaxPortalY`: `portalBounds` when registered,
+    /// otherwise the `bounds` min/max Y (default 0..255).
+    pub const fn portal_y_bounds(self) -> (i32, i32) {
+        match self {
+            Self::Nether => (63, 255),
+            Self::NetherBeta173 | Self::NetherSkyblock | Self::OverworldBeta173 => (0, 127),
+            _ => (0, 255),
+        }
+    }
     pub const fn ocean_y(self) -> usize {
         match self {
             Self::Flat

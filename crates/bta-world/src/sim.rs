@@ -8,6 +8,7 @@ mod interaction;
 mod mechanics;
 mod paintings;
 mod persistence;
+mod portals;
 mod progression;
 mod signs;
 mod spawning;
@@ -79,8 +80,20 @@ pub struct Sim {
     pub inventory: Inventory,
     pub seasons: SeasonState,
     pub dimension: i32,
+    /// `Player.timeUntilPortal`: standing in a portal keeps it at 10.
     pub(crate) portal_cooldown: u16,
-    portal_request: Option<portal::PortalDestination>,
+    /// `Player.inPortal`, set by `handlePortal` during collision checks.
+    in_portal: bool,
+    /// `Player.portalColor` as a `DyeColor.blockMeta`.
+    portal_color: u8,
+    /// `Player.timeInPortal`/`prevTimeInPortal`: the 80-tick portal charge.
+    pub time_in_portal: f32,
+    pub prev_time_in_portal: f32,
+    /// The target dimension once the charge completes (`Minecraft.usePortal`).
+    portal_request: Option<i32>,
+    portal_charging: bool,
+    /// `PortalHandler.rand` (unseeded in Java) for new portal orientation.
+    portal_rng: bta_core::rng::JavaRandom,
     pub weather_manager: WeatherManager,
     pub entities: Entities,
     pub registry: Arc<RegistryBundle>,
@@ -112,7 +125,7 @@ pub struct Sim {
     pub selected_painting_art: u8,
     painting_picker: bool,
     sign_editor: Option<BlockPos>,
-    mounted: Option<u64>,
+    pub(crate) mounted: Option<u64>,
     rider_yaw_delta: f32,
     pub turn_with_vehicle: bool,
     spawn_rng: bta_core::rng::JavaRandom,
@@ -167,6 +180,7 @@ impl Sim {
                 s.level.time,
             )
         });
+        let seed = world.generator.seed;
         let mut p = DVec3::new(x as f64 + 0.5, y as f64, z as f64 + 0.5);
         world.ensure_chunk(column(p))?;
         if world.storage.is_some()
@@ -240,8 +254,14 @@ impl Sim {
             original_player,
             seasons: kind.season_config().state(time),
             dimension: kind.dimension(),
-            portal_cooldown: 0,
+            portal_cooldown: 10,
+            in_portal: false,
+            portal_color: portal::PURPLE,
+            time_in_portal: 0.,
+            prev_time_in_portal: 0.,
             portal_request: None,
+            portal_charging: false,
+            portal_rng: bta_core::rng::JavaRandom::new(seed ^ 0x5DEECE66D),
             weather_manager,
             entities,
             registry,
@@ -487,6 +507,10 @@ impl Sim {
             }
             for q in std::iter::once(p).chain(Direction::ALL.map(|d| p.offset(d))) {
                 self.check_cane_support(q);
+                // PORTAL-03: BlockLogicPortal.onNeighborChanged.
+                if self.world.block(q) == PORTAL_NETHER {
+                    self.world.portal_neighbor_changed(q);
+                }
                 self.neighborhood_fluids(q);
                 if self.world.block(q) == FIRE {
                     self.circuit_ticks
@@ -860,18 +884,7 @@ impl Sim {
         );
         self.weather_manager.update_day(self.seasons.time);
         self.update_camera_fog();
-        let feet = BlockPos::from_coords(self.player.position.to_array());
-        if self.world.block(feet) == PORTAL_NETHER
-            || self.world.block(feet.offset(Direction::Up)) == PORTAL_NETHER
-        {
-            self.particle(ParticleKind::Portal, self.player.position);
-            if self.portal_cooldown == 0 {
-                self.portal_request = portal::destination(self.dimension, self.player.position);
-            }
-            self.portal_cooldown = 10;
-        } else {
-            self.portal_cooldown = self.portal_cooldown.saturating_sub(1);
-        }
+        self.tick_portal();
         self.clouds.tick(self.seasons.time);
         self.tick_held_object();
         self.update_sensors();
@@ -941,6 +954,7 @@ impl Sim {
             self.receive_item(stack, false);
             events.push(SimEvent::Pickup(stack));
         }
+        self.recolor_portals_with_dye();
         self.mob_feedback(&mut events);
         let water_entries: Vec<_> = self.entities.water_entries().collect();
         for entry in water_entries {

@@ -356,6 +356,60 @@ fn live_dimension_properties() {
     }
 }
 #[test]
+fn live_partial_portal_relight_recolor_and_frame_break() {
+    // PORTAL-03/04: BlockLogicPortal.tryToCreatePortal accepts existing portal
+    // blocks, setColor recolours the interior and onNeighborChanged collapses it.
+    if !jar_present() {
+        return;
+    }
+    use bta_world::{BlockPos, Sim, World, ids::*};
+    let args = vec![
+        ["portal_partial", "FLAT", "12345", "0", "0"]
+            .map(str::to_owned)
+            .to_vec(),
+    ];
+    let text = String::from_utf8(live_oracle(&args)).unwrap();
+    let mut rows = text.lines();
+    let mut world = World::new(12345, WorldType::Flat);
+    world.ensure_chunk(Default::default()).unwrap();
+    let mut sim = Sim::new(world).unwrap();
+    let at = |w: i32, h: i32| BlockPos {
+        x: 2,
+        y: 20 + h,
+        z: 2 + w,
+    };
+    for w in 0..4 {
+        for h in 0..5 {
+            if w == 0 || w == 3 || h == 0 || h == 4 {
+                sim.world.set_block(at(w, h), OBSIDIAN, 0);
+            }
+        }
+    }
+    sim.world.set_block(at(1, 3), 830, 1);
+    sim.world.set_block(at(2, 3), 830, 1);
+    sim.world.set_block(at(1, 1), FIRE, 0);
+    let mut check = |sim: &Sim, stage: &str| {
+        for w in 1..=2 {
+            for h in 1..=3 {
+                let pos = at(w, h);
+                assert_eq!(
+                    format!("{} {}", sim.world.block(pos), sim.world.meta(pos)),
+                    rows.next().unwrap(),
+                    "{stage} {pos:?}"
+                );
+            }
+        }
+    };
+    check(&sim, "lit");
+    sim.world.set_portal_color(at(2, 2), 14);
+    check(&sim, "recolored");
+    sim.world.set_block(at(0, 2), AIR, 0);
+    sim.step(Default::default()).unwrap();
+    check(&sim, "broken");
+    assert!(rows.next().is_none());
+}
+
+#[test]
 fn live_weather_transition_and_portals() {
     if !jar_present() {
         return;

@@ -201,6 +201,44 @@ impl World {
     pub fn has_chunk(&self, p: ChunkPos) -> bool {
         self.chunks.contains_key(&p)
     }
+    /// `ChunkProviderThreaded.chunkExists` followed by `provideChunk`: load each
+    /// listed chunk that is resident or saved, without generating missing ones.
+    /// Returns the positions that are resident afterwards.
+    pub(crate) fn load_existing_chunks(
+        &mut self,
+        positions: impl IntoIterator<Item = ChunkPos>,
+    ) -> io::Result<Vec<ChunkPos>> {
+        let mut present = Vec::new();
+        for p in positions {
+            if !self.chunks.contains_key(&p) {
+                let Some(storage) = self.storage.as_ref() else {
+                    continue;
+                };
+                let Some(mut c) = storage.load_chunk(p)? else {
+                    continue;
+                };
+                let mut dirty = false;
+                if !self.generator.world_type.shared_overworld_population() {
+                    dirty = !c.terrain_populated;
+                    self.generator.decorate_with_table(&mut c, &self.blocks);
+                }
+                self.insert_chunk(c, dirty);
+            }
+            present.push(p);
+        }
+        Ok(present)
+    }
+    /// Direct block reads inside one resident chunk (local x/z, absolute y).
+    pub(crate) fn chunk_reader(&self, p: ChunkPos) -> Option<impl Fn(i32, i32, i32) -> u16 + '_> {
+        let c = self.chunks.get(&p)?;
+        Some(move |x: i32, y: i32, z: i32| {
+            if (0..256).contains(&y) {
+                c.block(x as usize, y as usize, z as usize)
+            } else {
+                0
+            }
+        })
+    }
     pub fn contains(&self, p: BlockPos) -> bool {
         (0..256).contains(&p.y) && self.chunks.contains_key(&p.chunk())
     }

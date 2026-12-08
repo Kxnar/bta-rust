@@ -266,18 +266,25 @@ impl LiveApp {
         s.hotbar = None;
         s.fx.absorb_world(&mut s.sim);
         s.fx.tick(&s.sim, &events);
-        // Nether portals: the simulation requests a destination while the player
-        // stands in a portal; BTA teleports once `timeInPortal` reaches 1.
-        if let Some(dest) = s.sim.take_portal_destination()
-            && s.fx.portal_time() >= 1.0
-        {
-            match travel(s, dest) {
+        // PlayerLocal closes container screens while the portal charge advances.
+        if s.sim.portal_charging() && self.gui.top() == Some(&Screen::Inventory) {
+            self.gui.pop();
+            self.close_inventory();
+        }
+        let Some(s) = &mut self.session else {
+            return Ok(());
+        };
+        // Nether portals: the simulation charges `timeInPortal` (instantly in
+        // Creative) and requests `Minecraft.usePortal` once it reaches 1.
+        if s.sim.portal_travel_requested() {
+            let pitch = s.fx.portal_sound_pitch();
+            self.audio
+                .play_sound("portal.travel", SoundCategory::World, 1.0, pitch);
+            match travel(s) {
                 Ok(()) => {
                     if let Some(r) = &mut self.renderer {
                         r.clear_world()?;
                     }
-                    self.audio
-                        .play_sound("portal.travel", SoundCategory::World, 0.25, 1.0);
                 }
                 Err(e) => self.gui.chat_line(format!("§cPortal travel failed: {e:#}")),
             }
@@ -432,48 +439,9 @@ impl LiveApp {
     }
 }
 
-/// Move the session to the other dimension and land the player on solid ground.
-fn travel(s: &mut Session, dest: bta_world::portal::PortalDestination) -> Result<()> {
-    s.sim.travel_to(dest)?;
-    let p = s.sim.player.position;
-    let c = bta_world::ChunkPos {
-        x: (p.x.floor() as i32) >> 4,
-        z: (p.z.floor() as i32) >> 4,
-    };
-    s.sim.world.ensure_chunk(c)?;
-    let (x, z) = (p.x.floor() as i32, p.z.floor() as i32);
-    let at = |y| BlockPos { x, y, z };
-    let w = &s.sim.world;
-    let free = |y| {
-        let id = w.block(at(y));
-        !w.blocks.is_collidable(id) && !w.blocks.is_liquid(id)
-    };
-    let top = (w.generator.world_type.height() as i32 - 2).max(2);
-    let start = (p.y.floor() as i32).clamp(1, top);
-    // Nearest standable spot: solid floor with two free blocks above.
-    let landing = (0..top).find_map(|d| {
-        [start - d, start + d].into_iter().find(|&y| {
-            (1..top).contains(&y)
-                && free(y)
-                && free(y + 1)
-                && w.blocks.is_collidable(w.block(at(y - 1)))
-        })
-    });
-    let y = match landing {
-        Some(y) => y,
-        None => {
-            // Carve a pocket on an obsidian floor (`Teleporter.makePortal`'s platform).
-            for dy in 0..2 {
-                s.sim.world.set_block(at(start + dy), 0, 0);
-            }
-            s.sim
-                .world
-                .set_block(at(start - 1), bta_world::ids::OBSIDIAN, 0);
-            start
-        }
-    };
-    s.sim.player.position = glam::DVec3::new(x as f64 + 0.5, f64::from(y), z as f64 + 0.5);
-    s.sim.player.velocity = glam::DVec3::ZERO;
+/// Move the session through the portal (`Minecraft.usePortal`) and restart streaming.
+fn travel(s: &mut Session) -> Result<()> {
+    s.sim.use_portal()?;
     s.prev_pos = s.sim.player.position;
     s.streamer.reset(&s.sim.world, Some(&s.save_root))?;
     s.fx.reset_world_state();
