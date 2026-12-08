@@ -237,7 +237,7 @@ impl GuiState {
             out.push(Action::PhotoScreenshot);
         }
         let folder = [cx + 40.0, by, 20.0, 20.0];
-        if self.icon_button(ui, ctx, folder, "gui/sprites/misc/button_folder") {
+        if super::icon_button(ui, ctx, folder, "gui/sprites/misc/button_folder") {
             out.push(Action::OpenFolder(crate::live::screenshot_dir()));
         }
         let p = &mut self.photo;
@@ -327,5 +327,21 @@ mod tests {
         assert!((p.ortho(720.0).half_height - 90.0).abs() < 1e-4);
         p.pan = [3.0, 0.0];
         assert!(p.center_enabled());
+    }
+
+    #[test]
+    fn p_opens_photo_mode_with_fresh_state() {
+        let mut g = GuiState::default();
+        g.photo.zoom = 3.0;
+        g.photo.shader = 4;
+        g.stack = vec![Screen::Pause];
+        g.open_photo_mode();
+        assert!(g.photo_active());
+        assert_eq!(g.stack, vec![Screen::PhotoMode]);
+        assert_eq!(g.photo, crate::gui::photo::PhotoState::default());
+        let c = crate::config::GameConfig::default();
+        assert_eq!(c.key_for("photo_mode"), "KeyP");
+        assert_eq!(c.key_for("guidebook"), "KeyR");
+        assert_eq!(c.key_for("show_usage"), "KeyU");
     }
 }

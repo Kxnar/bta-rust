@@ -1,27 +1,25 @@
-//! `bta-rust` game shell: CLI, parity probes, scripted scenarios, config, launcher.
+//! `bta-rust`: the game binary. CLI, launcher, config, parity probes and scripted
+//! scenarios around the windowed and headless clients.
 //!
-//! Rendering: [`app`] dispatches to the windowed client ([`live`], [`gui`]) or the
-//! headless Vulkan runner ([`headless`]); [`streaming`] loads chunks off-thread.
+//! [`app`] dispatches to the windowed client ([`live`], drawing [`gui`]) or the
+//! headless Vulkan runner ([`headless`]). [`present`] turns simulation state into
+//! renderer frames, [`streaming`] loads chunks off-thread and [`chat`] runs `/`
+//! commands.
 
-mod actors;
 mod app;
 mod bench;
-mod camera;
+mod chat;
 mod cli;
-mod commands;
 mod config;
 mod desktop;
-mod effects;
 mod gui;
 mod headless;
 mod launcher;
 mod live;
-mod particles;
+mod present;
 mod probe;
 mod scenario;
 mod streaming;
-mod tiles;
-mod zoom;
 
 use clap::Parser;
 use std::process::ExitCode;

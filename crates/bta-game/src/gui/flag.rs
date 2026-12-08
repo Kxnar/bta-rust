@@ -11,7 +11,7 @@
 use super::containers::{SlotView, player_slots, sheet_or_panel, view};
 use super::menu::{MenuOp, SlotRef};
 use super::{Action, CONTAINER_TEXT, GuiContext, GuiState, Ui, WHITE, sheets};
-use crate::tiles;
+use crate::present::tile_entities;
 use bta_world::{Sim, containers::Container};
 
 /// Flag canvas size in pixels (`TileEntityFlag`).
@@ -307,7 +307,6 @@ pub(crate) fn shape(tool_id: u8, a: (i32, i32), b: (i32, i32)) -> Vec<usize> {
 }
 
 impl GuiState {
-    /// `ScreenFlagEditor`.
     pub(super) fn flag_screen(
         &mut self,
         ui: &mut Ui<'_>,
@@ -330,7 +329,7 @@ impl GuiState {
         else {
             return window;
         };
-        let palette = colors.map(|c| c.map(|s| tiles::flag_rgb(s.meta)));
+        let palette = colors.map(|c| c.map(|s| tile_entities::flag_rgb(s.meta)));
         let (cx0, cy0) = (gx + CANVAS[0], gy + CANVAS[1]);
         let cell_rect = |i: usize| {
             let (x, y) = ((i as i32 % FLAG_W) as f32, (i as i32 / FLAG_W) as f32);

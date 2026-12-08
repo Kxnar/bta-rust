@@ -7,7 +7,7 @@
 //! body-yaw animation of the local player model. It is ticked with the 20 Hz
 //! simulation and sampled every frame with the partial tick.
 
-use crate::{camera::CameraMode, particles::ParticleSystem};
+use super::{camera::CameraMode, particles::ParticleSystem};
 use bta_core::registry::RegistryBundle;
 use bta_render::{
     ArmorMaterial, Dimension, FrameEffects, LightningBolt, PlayerModel, ScreenEffects, WeatherState,

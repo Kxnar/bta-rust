@@ -3,16 +3,41 @@
 //! furnace, trommel, dispenser and the creative inventory (palette, search, tabs,
 //! pages, delete slot). One slot-interaction routine drives every screen.
 
+use super::machines::{self, MachineKind};
 use super::menu::{Button, MenuKind, MenuOp, SlotRef, TileUi, max_stack, tile_slot};
 use super::recipes::RecipeBook;
 use super::{
-    Action, CONTAINER_TEXT, CONTAINER_UV, DOUBLE_CLICK, GuiContext, GuiState, Ui, WHITE,
-    draw_stack, layout, sheets, stack_name,
+    Action, CONTAINER_TEXT, DOUBLE_CLICK, GuiContext, GuiState, Ui, WHITE, draw_stack, sheets,
+    stack_name,
 };
-use crate::tiles::{self, MachineKind};
 use bta_render::UiSprite;
 use bta_world::{ItemStack, Sim, containers::Container};
 use std::time::Instant;
+
+/// `176x166` container backgrounds inside their `256x256` textures.
+const CONTAINER_UV: [f32; 4] = [0.0, 0.0, 176.0 / 256.0, 166.0 / 256.0];
+
+/// Slot item origins (top-left of the 16x16 icon) inside `inventory.png`.
+mod layout {
+    pub(super) const ARMOR: [f32; 2] = [8.0, 8.0];
+    pub(super) const CRAFT_2X2: [f32; 2] = [88.0, 26.0];
+    pub(super) const CRAFT_2X2_OUT: [f32; 2] = [144.0, 36.0];
+    /// `crafting.png`: 3x3 grid and result slot.
+    pub(super) const CRAFT_3X3: [f32; 2] = [30.0, 17.0];
+    pub(super) const CRAFT_3X3_OUT: [f32; 2] = [124.0, 35.0];
+}
+
+/// Per-frame and gesture state of slot interaction in container screens.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SlotInput {
+    /// Stack under the cursor this frame (`R`/`U` guidebook lookups).
+    pub(crate) hover_item: Option<ItemStack>,
+    /// Inventory overlay icon clicked this frame (toggles `config.overlays[i]`).
+    pub(super) overlay_click: Option<usize>,
+    /// Button held and the slots painted by a drag across several slots.
+    pub(super) drag: Option<(Button, Vec<SlotRef>)>,
+    last_click: Option<(SlotRef, Instant)>,
+}
 
 /// `ScreenContainer` for a storage minecart: centered 176x167 (`ySize = 113 + 18 * 3`).
 pub(crate) fn cart_window(lw: f32, lh: f32) -> [f32; 4] {
@@ -152,7 +177,7 @@ pub(crate) fn slot_item(
             _ => None,
         },
         SlotRef::Machine(i) => match st.menu.kind {
-            MenuKind::Machine(p, _) => tiles::machine(sim, p)?.slots.get(i).copied().flatten(),
+            MenuKind::Machine(p, _) => machines::machine(sim, p)?.slots.get(i).copied().flatten(),
             _ => None,
         },
         SlotRef::Tile(i) => match st.menu.kind {
@@ -276,7 +301,7 @@ fn overlay_toggles(
     gy: f32,
 ) -> Option<usize> {
     let creative = sim.player.creative;
-    let has = |needle| creative || super::has_item_containing(sim, ctx.assets, needle);
+    let has = |needle| creative || super::hud::has_item_containing(sim, ctx.assets, needle);
     let mut icons = vec![];
     if has("tool_compass") {
         icons.extend([0, 1]);
@@ -338,8 +363,8 @@ impl GuiState {
         };
         let book = RecipeBook::shared(&sim.registry);
         self.menu.refresh(&book);
-        // The inventory key opens `ScreenInventoryCreative` for creative players (see
-        // `live.rs`); a plain `ScreenInventory` stays the survival layout, as in BTA.
+        // The inventory key opens `ScreenInventoryCreative` for creative players; a
+        // plain `ScreenInventory` stays the survival layout, as in BTA.
         if self.menu.kind == MenuKind::Creative && !sim.player.creative {
             self.menu.kind = MenuKind::Player;
         }
@@ -359,7 +384,8 @@ impl GuiState {
                 preview(ui, gx, gy);
                 armor_and_grid(self, ctx, sim, gx, gy, &mut slots);
                 armor_outlines(ui, ctx, sim, gx, gy);
-                self.overlay_click = overlay_toggles(ui, ctx, sim, gx, gy).or(self.overlay_click);
+                self.slots.overlay_click =
+                    overlay_toggles(ui, ctx, sim, gx, gy).or(self.slots.overlay_click);
                 slots.extend(player_slots(self, ctx, sim, gx, gy, 84.0, 142.0));
                 if sim.player.creative {
                     // A creative player's `inventoryMenu` is `MenuInventoryCreative`:
@@ -491,7 +517,7 @@ impl GuiState {
                 [gx, gy, 176.0, 166.0]
             }
             MenuKind::Machine(p, kind) => {
-                let machine = tiles::machine(sim, p);
+                let machine = machines::machine(sim, p);
                 let (h, sheet) = match kind {
                     MachineKind::Trommel => (192.0, "trommel"),
                     MachineKind::BlastFurnace => (166.0, "blastfurnace"),
@@ -660,7 +686,8 @@ impl GuiState {
         preview(ui, gx, gy);
         armor_and_grid(self, ctx, sim, gx, gy, slots);
         armor_outlines(ui, ctx, sim, gx, gy);
-        self.overlay_click = overlay_toggles(ui, ctx, sim, gx, gy).or(self.overlay_click);
+        self.slots.overlay_click =
+            overlay_toggles(ui, ctx, sim, gx, gy).or(self.slots.overlay_click);
         slots.extend(player_slots(self, ctx, sim, gx, gy, 84.0, 142.0));
 
         // Search box.
@@ -686,7 +713,7 @@ impl GuiState {
                 cs.page = 0;
             }
         }
-        let blink = (self.title_since.elapsed().as_millis() / 300).is_multiple_of(2);
+        let blink = (self.title.since.elapsed().as_millis() / 300).is_multiple_of(2);
         let cs = &mut self.creative;
         let (tx, ty) = (field[0] + 4.0, field[1] + 5.0);
         if cs.search.is_empty() && !cs.focus {
@@ -764,12 +791,13 @@ impl GuiState {
     ) {
         let cursor = self.menu.cursor;
         let mut hovered: Option<SlotView> = None;
-        let dragging = self.slot_drag.as_ref().is_some_and(|(_, v)| v.len() > 1);
+        let dragging = self.slots.drag.as_ref().is_some_and(|(_, v)| v.len() > 1);
         for sv in slots {
             let r = [sv.x - 1.0, sv.y - 1.0, 18.0, 18.0];
             let in_drag = dragging
                 && self
-                    .slot_drag
+                    .slots
+                    .drag
                     .as_ref()
                     .is_some_and(|(_, v)| v.contains(&sv.slot));
             if let Some(it) = sv.item {
@@ -798,7 +826,8 @@ impl GuiState {
                 let now = Instant::now();
                 let double = button == Button::Left
                     && self
-                        .last_slot_click
+                        .slots
+                        .last_click
                         .is_some_and(|(s, t)| s == h.slot && now - t < DOUBLE_CLICK);
                 let takes_drag = !matches!(h.slot, SlotRef::Palette(_) | SlotRef::CraftOut);
                 if ui.input.shift {
@@ -809,16 +838,16 @@ impl GuiState {
                     }));
                 } else if cursor.is_some() && double {
                     out.push(menu(MenuOp::Gather(h.slot)));
-                    self.last_slot_click = None;
+                    self.slots.last_click = None;
                 } else if cursor.is_some() && takes_drag {
-                    self.slot_drag = Some((button, vec![h.slot]));
+                    self.slots.drag = Some((button, vec![h.slot]));
                 } else {
                     out.push(menu(MenuOp::Click {
                         slot: h.slot,
                         button,
                         shift: false,
                     }));
-                    self.last_slot_click = Some((h.slot, now));
+                    self.slots.last_click = Some((h.slot, now));
                 }
             }
             if ui.input.middle_pressed {
@@ -839,7 +868,7 @@ impl GuiState {
             }
         }
         // Drag-distribute across slots while the button stays down.
-        if let Some((button, mut v)) = self.slot_drag.take() {
+        if let Some((button, mut v)) = self.slots.drag.take() {
             let held = match button {
                 Button::Left => ui.input.down,
                 _ => ui.input.right_down,
@@ -853,14 +882,14 @@ impl GuiState {
                 {
                     v.push(h.slot);
                 }
-                self.slot_drag = Some((button, v));
+                self.slots.drag = Some((button, v));
             } else if v.len() == 1 {
                 out.push(menu(MenuOp::Click {
                     slot: v[0],
                     button,
                     shift: false,
                 }));
-                self.last_slot_click = Some((v[0], Instant::now()));
+                self.slots.last_click = Some((v[0], Instant::now()));
             } else {
                 out.push(menu(MenuOp::Distribute {
                     slots: v,
@@ -886,7 +915,7 @@ impl GuiState {
         } else if let Some(h) = hovered
             && let Some(it) = h.item
         {
-            self.hover_item = Some(it);
+            self.slots.hover_item = Some(it);
             let mut lines = vec![stack_name(ctx.assets, it.id, it.meta)];
             let max = sim
                 .registry

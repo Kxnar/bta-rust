@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  RUSTFLAGS: -D warnings
+
+# This runs the JVM-free half of `tools/gate.py`. The differential parity
+# gates (`tools/gate.py --parity`, `tools/parity/run_visual_parity.py`) need the
+# proprietary BTA 8.0.1 client JAR, a Java 17 runtime, local Prism Launcher save
+# fixtures and a Vulkan GPU. None of those can be redistributed or provided on a
+# hosted runner, so contributors run them locally (see CONTRIBUTING.md). Tests
+# that need prepared assets, a GPU or the JAR print "skipping" and pass here.
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system libraries
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Public tree
+        run: python3 tools/check_public_tree.py
+
+      - name: Format
+        run: cargo fmt --all -- --check
+
+      - name: Clippy
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Tests
+        run: cargo test --workspace --locked

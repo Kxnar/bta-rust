@@ -295,7 +295,7 @@ impl GuiState {
 
     /// Show the `MusicToast` for a track that just started.
     pub(crate) fn show_music_toast(&mut self, title: impl Into<String>, artist: impl Into<String>) {
-        self.music_toast = Some((title.into(), artist.into(), Instant::now()));
+        self.hud.music_toast = Some((title.into(), artist.into(), Instant::now()));
     }
 
     /// BTA `MusicToast`: `toast_music.png` sliding in at the top right with a disc
@@ -304,11 +304,11 @@ impl GuiState {
         if ctx.config.extra.get("music_toast").copied().unwrap_or(1.0) < 0.5 {
             return;
         }
-        let Some((title, artist, at)) = &self.music_toast else {
+        let Some((title, artist, at)) = &self.hud.music_toast else {
             return;
         };
         let Some(slide) = music_toast_slide(at.elapsed().as_secs_f32()) else {
-            self.music_toast = None;
+            self.hud.music_toast = None;
             return;
         };
         let x = ui.lw - 160.0;
@@ -361,9 +361,9 @@ mod tests {
     #[test]
     fn music_toast_triggers_slides_in_and_decays() {
         let mut g = GuiState::default();
-        assert!(g.music_toast.is_none());
+        assert!(g.hud.music_toast.is_none());
         g.show_music_toast("Sweden", "C418");
-        let (title, artist, _) = g.music_toast.as_ref().unwrap();
+        let (title, artist, _) = g.hud.music_toast.as_ref().unwrap();
         assert_eq!((title.as_str(), artist.as_str()), ("Sweden", "C418"));
         // Hidden at the start, fully shown mid-way, sliding out, gone after 6 s.
         assert_eq!(music_toast_slide(0.0), Some(1.0));

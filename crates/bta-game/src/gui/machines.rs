@@ -1,13 +1,10 @@
-//! Tile entities, backed by the authoritative `bta_world::Sim`.
+//! GUI views of the simulation's machine and sign tile entities.
 //!
-//! Furnaces, blast furnaces, trommels, chests, dispensers, signs, jukeboxes and mob
-//! spawners all live in the world's native tile-entity NBT (persisted in the `.mcr`
-//! regions) and tick inside `Sim::step`. This module is the client's view of them:
-//! [`machine`] reads a blast furnace / trommel / dispenser as a GUI-friendly [`Machine`],
-//! [`set_machine_slot`] writes a slot back, [`sign`]/[`set_sign`] go through
-//! `Sim::set_sign_lines`, and [`render`] builds `FrameEffects::tile_entities`.
+//! Blast furnaces, trommels and dispensers live in the world's native tile-entity NBT
+//! and tick inside `Sim::step`. [`machine`] reads one as a GUI-friendly [`Machine`],
+//! [`set_machine_slot`] writes a slot back, and [`sign`]/[`set_sign`] go through
+//! `Sim::set_sign_lines`.
 
-use bta_render::{TileEntityKind, TileEntityRender};
 use bta_world::{
     BlockPos, ItemStack, Sim,
     containers::Container,
@@ -16,21 +13,14 @@ use bta_world::{
 
 pub(crate) const DISPENSER: u16 = 560;
 pub(crate) const BLAST_FURNACE_IDLE: u16 = 662;
-pub(crate) const BLAST_FURNACE_ACTIVE: u16 = 663;
+const BLAST_FURNACE_ACTIVE: u16 = 663;
 pub(crate) const TROMMEL_IDLE: u16 = 670;
-pub(crate) const TROMMEL_ACTIVE: u16 = 671;
-pub(crate) const SIGN_POST: u16 = 710;
-pub(crate) const SIGN_WALL: u16 = 711;
-pub(crate) const SIGN_POST_PAINTED: u16 = 713;
-pub(crate) const SIGN_WALL_PAINTED: u16 = 714;
+const TROMMEL_ACTIVE: u16 = 671;
 
-pub(crate) const CHEST_IDS: std::ops::RangeInclusive<u16> = 680..=683;
-pub(crate) const MOB_SPAWNER: u16 = bta_world::ids::MOB_SPAWNER;
-
-/// `TileEntityBlastFurnace` cooks twice as fast as a furnace (`bta_world::machines`).
-pub(crate) const BLAST_COOK_TICKS: u16 = 100;
-/// `TileEntityTrommel` sieve time per item (`bta_world::machines::Trommel`).
-pub(crate) const TROMMEL_SIEVE_TICKS: u16 = 50;
+/// Blast furnaces cook twice as fast as a furnace (`bta_world::machines`).
+const BLAST_COOK_TICKS: u16 = 100;
+/// Trommel sieve time per item (`bta_world::machines::Trommel`).
+const TROMMEL_SIEVE_TICKS: u16 = 50;
 /// Characters per sign line.
 pub(crate) const SIGN_LINE_LIMIT: usize = 15;
 
@@ -222,103 +212,6 @@ pub(crate) fn set_sign(sim: &mut Sim, pos: BlockPos, lines: [String; 4]) -> bool
     sim.set_sign_lines(pos, lines)
 }
 
-/// `bta_assets` entity model for a spawner's `EntityId`.
-pub(crate) fn spawner_model(entity_id: &str) -> &'static str {
-    match entity_id
-        .strip_prefix("minecraft:")
-        .unwrap_or(entity_id)
-        .to_ascii_lowercase()
-        .as_str()
-    {
-        "pig" => "pig",
-        "sheep" => "sheep",
-        "cow" => "cow",
-        "chicken" => "chicken",
-        "zombie" | "giant" => "zombie",
-        "zombie_armored" => "zombie.armored",
-        "zombie_pigman" | "pigzombie" => "zombie.pig",
-        "skeleton" => "skeleton",
-        "creeper" => "creeper",
-        "spider" => "spider",
-        "slime" => "slime.inner",
-        "ghast" => "ghast",
-        "squid" => "squid",
-        "wolf" => "wolf",
-        "scorpion" => "scorpion",
-        "snowman" => "snowman",
-        "deer" => "deer",
-        _ => "pig",
-    }
-}
-
-/// `FrameEffects::tile_entities` from the simulation: signs with their text, mob
-/// spawners spinning their mob, and chests (the open one, `open_chest`, lifts its lid).
-pub(crate) fn render(
-    sim: &Sim,
-    partial: f32,
-    open_chest: Option<BlockPos>,
-) -> Vec<TileEntityRender> {
-    let t = sim.ticks as f32 + partial;
-    sim.tile_entities()
-        .filter_map(|(pos, c)| {
-            let id = sim.world.block(pos);
-            let meta = sim.world.meta(pos);
-            let kind = match c {
-                Container::Sign(lines) if is_sign(id) => TileEntityKind::Sign {
-                    lines,
-                    wall: matches!(id, SIGN_WALL | SIGN_WALL_PAINTED),
-                    rotation: meta & 15,
-                },
-                Container::MobSpawner { entity_id, .. } if id == MOB_SPAWNER => {
-                    // TileEntityMobSpawner.yaw advances 1000/(delay+200) deg/tick; the
-                    // renderer adds its own spin, so feed a steady per-tick rotation.
-                    TileEntityKind::MobSpawner {
-                        mob: spawner_model(&entity_id).to_string(),
-                        rotation: (t * 10.0).rem_euclid(360.0),
-                    }
-                }
-                Container::Chest(_) if CHEST_IDS.contains(&id) => TileEntityKind::Chest {
-                    lid_angle: if open_chest == Some(pos) { 1.0 } else { 0.0 },
-                    facing: meta & 3,
-                    double: (meta >> 2) & 3 != 0,
-                },
-                Container::Flag { pixels, colors, .. } if id == FLAG => TileEntityKind::Flag {
-                    facing: meta & 15,
-                    pixels: pixels.to_vec(),
-                    palette: colors.map(|c| c.map_or([238, 238, 238], |s| flag_rgb(s.meta))),
-                },
-                _ => return None,
-            };
-            Some(TileEntityRender { pos, kind })
-        })
-        .collect()
-}
-
-/// `minecraft:block/flag` (`TileEntityFlag`).
-pub(crate) const FLAG: u16 = 712;
-
-/// `textures/misc/colors_flag.png` (`Colors.allFlagColors`) in block-metadata order.
-pub(crate) const FLAG_COLORS: [u32; 16] = [
-    0xFFFFFF, 0xF76527, 0xC02DD0, 0x4E7ED8, 0xD6C512, 0x2AB71D, 0xE9648C, 0x484848, 0x949E9E,
-    0x1E6C8D, 0x6222BC, 0x192796, 0x492B17, 0x334715, 0x9E1D1A, 0x1B1616,
-];
-
-fn rgb(c: u32) -> [u8; 3] {
-    [(c >> 16) as u8, (c >> 8) as u8, c as u8]
-}
-
-/// Flag canvas colour of a dye stack: `allFlagColors[15 - itemMeta]`.
-pub(crate) fn flag_rgb(meta: i16) -> [u8; 3] {
-    rgb(FLAG_COLORS[15 - (meta & 15) as usize])
-}
-
-pub(crate) fn is_sign(id: u16) -> bool {
-    matches!(
-        id,
-        SIGN_POST | SIGN_WALL | SIGN_POST_PAINTED | SIGN_WALL_PAINTED
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -356,31 +249,5 @@ mod tests {
             MachineKind::of_block(TROMMEL_ACTIVE),
             Some(MachineKind::Trommel)
         );
-    }
-
-    #[test]
-    fn signs_and_spawners_render_from_sim() {
-        let (mut s, p) = sim_with(SIGN_POST);
-        assert!(set_sign(
-            &mut s,
-            p,
-            [
-                "hello".into(),
-                "a very long sign line".into(),
-                String::new(),
-                "d".into()
-            ]
-        ));
-        let lines = sign(&s, p).unwrap();
-        assert_eq!(lines[0], "hello");
-        assert_eq!(lines[1].chars().count(), SIGN_LINE_LIMIT);
-        let q = BlockPos { x: 5, y: 10, z: 5 };
-        assert!(s.world.set_block(q, MOB_SPAWNER, 0));
-        let r = render(&s, 0.0, None);
-        assert!(r.iter().any(|t| t.pos == p
-            && matches!(&t.kind, TileEntityKind::Sign { lines, wall: false, .. } if lines[0] == "hello")));
-        assert!(r.iter().any(|t| t.pos == q
-            && matches!(&t.kind, TileEntityKind::MobSpawner { mob, .. } if mob == "pig")));
-        assert_eq!(spawner_model("minecraft:zombie_pigman"), "zombie.pig");
     }
 }

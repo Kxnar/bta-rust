@@ -1,0 +1,141 @@
+//! `FrameEffects::tile_entities` from the simulation's native tile entities: signs
+//! with their text, spinning mob spawners, chests and flags.
+
+use bta_render::{TileEntityKind, TileEntityRender};
+use bta_world::{BlockPos, Sim, containers::Container};
+
+pub(crate) const SIGN_POST: u16 = 710;
+pub(crate) const SIGN_WALL: u16 = 711;
+pub(crate) const SIGN_POST_PAINTED: u16 = 713;
+pub(crate) const SIGN_WALL_PAINTED: u16 = 714;
+pub(crate) const FLAG: u16 = 712;
+const CHEST_IDS: std::ops::RangeInclusive<u16> = 680..=683;
+const MOB_SPAWNER: u16 = bta_world::ids::MOB_SPAWNER;
+
+/// `textures/misc/colors_flag.png` (`Colors.allFlagColors`) in block-metadata order.
+const FLAG_COLORS: [u32; 16] = [
+    0xFFFFFF, 0xF76527, 0xC02DD0, 0x4E7ED8, 0xD6C512, 0x2AB71D, 0xE9648C, 0x484848, 0x949E9E,
+    0x1E6C8D, 0x6222BC, 0x192796, 0x492B17, 0x334715, 0x9E1D1A, 0x1B1616,
+];
+
+/// Flag canvas colour of a dye stack: `allFlagColors[15 - itemMeta]`.
+pub(crate) fn flag_rgb(meta: i16) -> [u8; 3] {
+    let c = FLAG_COLORS[15 - (meta & 15) as usize];
+    [(c >> 16) as u8, (c >> 8) as u8, c as u8]
+}
+
+fn is_sign(id: u16) -> bool {
+    matches!(
+        id,
+        SIGN_POST | SIGN_WALL | SIGN_POST_PAINTED | SIGN_WALL_PAINTED
+    )
+}
+
+/// `bta_assets` entity model for a spawner's `EntityId`.
+fn spawner_model(entity_id: &str) -> &'static str {
+    match entity_id
+        .strip_prefix("minecraft:")
+        .unwrap_or(entity_id)
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "pig" => "pig",
+        "sheep" => "sheep",
+        "cow" => "cow",
+        "chicken" => "chicken",
+        "zombie" | "giant" => "zombie",
+        "zombie_armored" => "zombie.armored",
+        "zombie_pigman" | "pigzombie" => "zombie.pig",
+        "skeleton" => "skeleton",
+        "creeper" => "creeper",
+        "spider" => "spider",
+        "slime" => "slime.inner",
+        "ghast" => "ghast",
+        "squid" => "squid",
+        "wolf" => "wolf",
+        "scorpion" => "scorpion",
+        "snowman" => "snowman",
+        "deer" => "deer",
+        _ => "pig",
+    }
+}
+
+/// Every renderable tile entity; the chest at `open_chest` lifts its lid.
+pub(crate) fn render(
+    sim: &Sim,
+    partial: f32,
+    open_chest: Option<BlockPos>,
+) -> Vec<TileEntityRender> {
+    let t = sim.ticks as f32 + partial;
+    sim.tile_entities()
+        .filter_map(|(pos, c)| {
+            let id = sim.world.block(pos);
+            let meta = sim.world.meta(pos);
+            let kind = match c {
+                Container::Sign(lines) if is_sign(id) => TileEntityKind::Sign {
+                    lines,
+                    wall: matches!(id, SIGN_WALL | SIGN_WALL_PAINTED),
+                    rotation: meta & 15,
+                },
+                Container::MobSpawner { entity_id, .. } if id == MOB_SPAWNER => {
+                    // TileEntityMobSpawner.yaw advances 1000/(delay+200) deg/tick; the
+                    // renderer adds its own spin, so feed a steady per-tick rotation.
+                    TileEntityKind::MobSpawner {
+                        mob: spawner_model(&entity_id).to_string(),
+                        rotation: (t * 10.0).rem_euclid(360.0),
+                    }
+                }
+                Container::Chest(_) if CHEST_IDS.contains(&id) => TileEntityKind::Chest {
+                    lid_angle: if open_chest == Some(pos) { 1.0 } else { 0.0 },
+                    facing: meta & 3,
+                    double: (meta >> 2) & 3 != 0,
+                },
+                Container::Flag { pixels, colors, .. } if id == FLAG => TileEntityKind::Flag {
+                    facing: meta & 15,
+                    pixels: pixels.to_vec(),
+                    palette: colors.map(|c| c.map_or([238, 238, 238], |s| flag_rgb(s.meta))),
+                },
+                _ => return None,
+            };
+            Some(TileEntityRender { pos, kind })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::machines::{SIGN_LINE_LIMIT, set_sign, sign};
+    use bta_world::{World, WorldType};
+
+    #[test]
+    fn signs_and_spawners_render_from_sim() {
+        let mut s = Sim::new(World::new(5, WorldType::Flat)).unwrap();
+        s.world
+            .ensure_chunk(bta_world::ChunkPos { x: 0, z: 0 })
+            .unwrap();
+        let p = BlockPos { x: 3, y: 10, z: 3 };
+        assert!(s.world.set_block(p, SIGN_POST, 0));
+        assert!(set_sign(
+            &mut s,
+            p,
+            [
+                "hello".into(),
+                "a very long sign line".into(),
+                String::new(),
+                "d".into()
+            ]
+        ));
+        let lines = sign(&s, p).unwrap();
+        assert_eq!(lines[0], "hello");
+        assert_eq!(lines[1].chars().count(), SIGN_LINE_LIMIT);
+        let q = BlockPos { x: 5, y: 10, z: 5 };
+        assert!(s.world.set_block(q, MOB_SPAWNER, 0));
+        let r = render(&s, 0.0, None);
+        assert!(r.iter().any(|t| t.pos == p
+            && matches!(&t.kind, TileEntityKind::Sign { lines, wall: false, .. } if lines[0] == "hello")));
+        assert!(r.iter().any(|t| t.pos == q
+            && matches!(&t.kind, TileEntityKind::MobSpawner { mob, .. } if mob == "pig")));
+        assert_eq!(spawner_model("minecraft:zombie_pigman"), "zombie.pig");
+    }
+}

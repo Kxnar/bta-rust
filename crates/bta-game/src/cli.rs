@@ -1,8 +1,8 @@
 //! Command-line interface for the `bta-rust` binary.
 
 use crate::{
-    app::{self, Camera, RenderBenchOptions, Resolution},
-    bench::{self, SimBenchOptions},
+    app::{self, Camera, Resolution},
+    bench::{self, RenderBenchOptions, SimBenchOptions},
     config::{GameConfig, RENDER_DISTANCE_RANGE, WorldManager},
     desktop::DesktopInstall,
     headless,
@@ -662,7 +662,7 @@ fn bench(a: BenchArgs) -> Result<ExitCode> {
         );
         serde_json::to_value(report)?
     } else {
-        app::render_bench(&RenderBenchOptions {
+        bench::render_bench(&RenderBenchOptions {
             seed: a.seed,
             world_type: a.world_type.into(),
             render_distance: a.render_distance,

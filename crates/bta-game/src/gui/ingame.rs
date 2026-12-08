@@ -1,0 +1,150 @@
+//! Screens over a running world: pause, game over and the in-bed screen.
+
+use super::{Action, GuiContext, GuiState, Screen, Ui, WHITE, options, overlays, sheets};
+#[cfg(test)]
+use bta_render::UiDrawList;
+
+/// `ScreenPause` button 10 (`button_support`): the BTA issue tracker.
+const BUG_TRACKER: &str = "https://github.com/Better-than-Adventure/bta-issue-tracker/issues";
+
+impl GuiState {
+    /// `ScreenPause` over the live world: title, yellow score, the BTA 8.0.1 button
+    /// grid (`y0 = -16` offsets from `height / 4`) and the bug-report button.
+    pub(super) fn pause(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>, out: &mut Vec<Action>) {
+        let (lw, lh) = (ui.lw, ui.lh);
+        let cx = (lw / 2.0).floor();
+        let q = (lh / 4.0).floor() - 16.0;
+        ui.world_scrim();
+        ui.centered(cx, 40.0, "Game Menu", WHITE);
+        let score = format!("Score: \u{a7}e{}", self.score);
+        ui.centered(cx, 56.0, &score, [0xFE, 0xFE, 0xFE, 0xFF]);
+        if ui.button([cx - 100.0, q + 24.0, 200.0, 20.0], "Back to game", true) {
+            out.push(Action::Resume);
+        }
+        if ui.button([cx - 100.0, q + 48.0, 98.0, 20.0], "Achievements", true) {
+            self.push(Screen::Achievements);
+        }
+        if ui.button([cx + 2.0, q + 48.0, 98.0, 20.0], "Statistics", true) {
+            self.stats = overlays::StatsState::default();
+            self.push(Screen::Stats);
+        }
+        if ui.button([cx - 100.0, q + 96.0, 98.0, 20.0], "Options...", true) {
+            self.open_options(options::Page::General);
+        }
+        if ui.button([cx + 2.0, q + 96.0, 98.0, 20.0], "Photo Mode...", true) {
+            self.open_photo_mode();
+        }
+        if ui.button(
+            [cx - 100.0, q + 120.0, 200.0, 20.0],
+            "Save and quit to title",
+            true,
+        ) {
+            out.push(Action::SaveQuit);
+        }
+        // `button_support` replaces the stone body; it opens the bug tracker in Java.
+        let support = [cx - 124.0, q + 120.0, 20.0, 20.0];
+        let tex = if ui.hovered(support) {
+            "gui/sprites/misc/button_support_highlighted.png"
+        } else {
+            "gui/sprites/misc/button_support.png"
+        };
+        match sheets::pixel_sprite(ctx.assets, tex) {
+            Some(sprite) => {
+                ui.pixel_sprite(&sprite, support[0], support[1], 1.0);
+                if ui.clicked(support) {
+                    ui.clicks += 1;
+                    out.push(Action::OpenUrl(BUG_TRACKER.into()));
+                }
+            }
+            None => {
+                ui.button(support, "?", true);
+            }
+        }
+    }
+
+    /// `ScreenGameOver`: red gradient, "Game Over!", the yellow score, Respawn and
+    /// Title Screen.
+    pub(super) fn death(&mut self, ui: &mut Ui<'_>, out: &mut Vec<Action>) {
+        let (lw, lh) = (ui.lw, ui.lh);
+        let cx = (lw / 2.0).floor();
+        ui.gradient(
+            [0.0, 0.0, lw, lh],
+            [0x50, 0, 0, 0x60],
+            [0x80, 0x30, 0x30, 0xA0],
+        );
+        ui.text_zoom(cx, 30.0, "Game Over!", 2.0, WHITE);
+        let score = format!("Score: \u{a7}e{}", self.score);
+        ui.centered(cx, 100.0, &score, WHITE);
+        let q = (lh / 4.0).floor();
+        if ui.button([cx - 100.0, q + 72.0, 200.0, 20.0], "Respawn", true) {
+            out.push(Action::Respawn);
+        }
+        if ui.button([cx - 100.0, q + 96.0, 200.0, 20.0], "Title Screen", true) {
+            out.push(Action::SaveQuit);
+        }
+    }
+
+    /// `ScreenSleepSP`: the darkened in-bed view with a Leave Bed button.
+    pub(super) fn sleep_screen(&mut self, ui: &mut Ui<'_>, out: &mut Vec<Action>) {
+        let (lw, lh) = (ui.lw, ui.lh);
+        let cx = (lw / 2.0).floor();
+        ui.fill([0.0, 0.0, lw, lh], [0, 0, 0, 0x60]);
+        if ui.button([cx - 100.0, lh - 40.0, 200.0, 20.0], "Leave Bed", true) {
+            out.push(Action::WakeUp);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::gui::UiInput;
+
+    fn measure(t: &str) -> f32 {
+        t.chars().count() as f32 * 6.0
+    }
+
+    #[test]
+    fn sleep_screen_opens_in_bed_and_leave_bed_wakes() {
+        use bta_world::{BlockPos, ChunkPos, Sim, World, WorldType};
+        let mut w = World::new(3, WorldType::Flat);
+        w.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+        let mut sim = Sim::new(w).unwrap();
+        let foot = BlockPos { x: 4, y: 10, z: 4 };
+        let head = BlockPos { x: 4, y: 10, z: 5 };
+        sim.world.set_block(foot, 610, 0);
+        sim.world.set_block(head, 610, 8);
+        sim.player.position = glam::DVec3::new(4.5, 10.0, 3.5);
+        sim.seasons.time = 18000;
+        sim.sleep_at(foot);
+        assert!(sim.player.sleeping, "{:?}", sim.drain_feedback());
+        let mut g = GuiState::default();
+        g.sync_sleep(sim.player.sleeping);
+        assert_eq!(g.top(), Some(&Screen::Sleep));
+        assert!(!g.sim_paused(), "ScreenSleepSP keeps the world ticking");
+        g.sync_sleep(true);
+        assert_eq!(g.stack.len(), 1, "opened once");
+        // "Leave Bed" at (cx - 100, lh - 40, 200, 20): 640x480 is GUI scale 2.
+        let mut list = UiDrawList::new();
+        let mut drag = None;
+        let input = UiInput {
+            mouse: [320.0, 420.0],
+            pressed: true,
+            down: true,
+            ..Default::default()
+        };
+        let mut ui = Ui::with_scale(&mut list, 640.0, 480.0, 0, &input, &mut drag, &measure);
+        let mut out = vec![];
+        g.sleep_screen(&mut ui, &mut out);
+        assert!(matches!(out.as_slice(), [Action::WakeUp]));
+        sim.wake_up();
+        assert!(!sim.player.sleeping);
+        assert_eq!(sim.world.meta(head) & 4, 0, "the bed is free again");
+        g.sync_sleep(sim.player.sleeping);
+        assert!(g.in_game());
+        // Never opens over another screen.
+        g.stack = vec![Screen::Pause];
+        g.sync_sleep(true);
+        assert_eq!(g.top(), Some(&Screen::Pause));
+    }
+}

@@ -1,0 +1,253 @@
+//! Applying the [`Action`]s the GUI returns each frame: opening, creating, importing
+//! and deleting worlds, preparing assets, options, container gestures and chat.
+
+use super::{LiveApp, session::OpenRequest};
+use crate::{
+    gui::{
+        Action, Screen,
+        achievements::Trigger,
+        machines,
+        menu::{self, MenuKind},
+        recipes::RecipeBook,
+    },
+    launcher::{self, Launcher},
+};
+use anyhow::Result;
+use bta_audio::Category;
+use bta_world::InputCommand;
+use winit::event_loop::ActiveEventLoop;
+
+impl LiveApp {
+    pub(super) fn apply(&mut self, actions: Vec<Action>, el: &ActiveEventLoop) -> Result<()> {
+        for a in actions {
+            match a {
+                Action::OpenWorld(p) => {
+                    self.gui.stack = vec![Screen::Loading("Loading world...".into())];
+                    self.pending_open = Some((OpenRequest::Path(p, None), false));
+                }
+                Action::CreateWorld {
+                    name,
+                    seed,
+                    world_type,
+                    creative,
+                    cheats,
+                } => match self.launcher.create_world(&name, seed, world_type) {
+                    Ok(w) => {
+                        self.pending_cheats = Some(cheats);
+                        self.gui.stack = vec![Screen::Loading(format!("Creating {}...", w.name))];
+                        self.pending_open =
+                            Some((OpenRequest::Path(w.path, Some(creative)), false));
+                    }
+                    Err(e) => self.gui.set_status(format!("{e:#}")),
+                },
+                Action::ImportPrism(i) => {
+                    if let Some(p) = self.gui.worlds.prism.get(i).cloned() {
+                        let base: String = p
+                            .dir_name
+                            .chars()
+                            .filter(|c| !matches!(c, '/' | '\\') && !c.is_control())
+                            .collect::<String>()
+                            .trim_start_matches('.')
+                            .to_string();
+                        let base = if base.trim().is_empty() {
+                            "Imported".to_string()
+                        } else {
+                            base
+                        };
+                        let mut name = base.clone();
+                        let mut n = 2;
+                        while self
+                            .launcher
+                            .worlds
+                            .world_path(&name)
+                            .is_ok_and(|p| p.exists())
+                        {
+                            name = format!("{base} ({n})");
+                            n += 1;
+                        }
+                        match self.launcher.import_prism(&p.reference(), &name) {
+                            Ok(w) => {
+                                self.gui.set_status(format!(
+                                    "Imported {} as {}",
+                                    p.reference(),
+                                    w.dir_name
+                                ));
+                                self.refresh_worlds();
+                            }
+                            Err(e) => self.gui.set_status(format!("import failed: {e:#}")),
+                        }
+                    }
+                }
+                Action::Prepare => {
+                    if self.preparing.is_none() {
+                        let force = self.info.cache.is_some();
+                        self.gui.set_status("Preparing BTA 8.0.1 assets...");
+                        self.preparing = Some(std::thread::spawn(move || {
+                            let l = Launcher::open_default()?;
+                            let outcome = l.prepare(force)?;
+                            Ok(format!(
+                                "{} (restart to use a rebuilt cache)",
+                                launcher::format_prepare(&outcome)
+                                    .lines()
+                                    .next()
+                                    .unwrap_or("prepared")
+                            ))
+                        }));
+                    }
+                }
+                Action::Resume => self.gui.stack.clear(),
+                Action::Respawn => self.queue(InputCommand::Respawn),
+                Action::DeleteWorld(dir) => {
+                    match self.launcher.worlds.delete_world(&dir) {
+                        Ok(()) => self.gui.set_status(format!("Deleted {dir}")),
+                        Err(e) => self.gui.set_status(format!("delete failed: {e:#}")),
+                    }
+                    self.refresh_worlds();
+                }
+                Action::SaveQuit => self.quit_to_title(),
+                Action::Quit => {
+                    let _ = self.save_session();
+                    el.exit();
+                }
+                Action::ConfigChanged { rebuild: _ } => {
+                    if let Err(e) = self.launcher.save_config() {
+                        self.gui.set_status(format!("saving options failed: {e:#}"));
+                    }
+                    let c = &self.launcher.config;
+                    self.audio.set_master_volume(c.master_volume);
+                    self.audio
+                        .set_category_volume(Category::Music, c.music_volume);
+                    self.audio
+                        .set_category_volume(Category::Sound, c.sfx_volume);
+                    self.render_distance = self.launcher.config.render_distance;
+                    // Applied live: no renderer or surface rebuild.
+                    self.apply_renderer_config();
+                }
+                Action::Menu(op) => {
+                    if let Some(s) = &mut self.session {
+                        let book = RecipeBook::shared(&s.sim.registry);
+                        let events = menu::apply(&mut self.gui.menu, op, &mut s.sim, &book);
+                        let reg = s.sim.registry.clone();
+                        for e in events {
+                            let t = match e {
+                                menu::MenuEvent::Crafted(st) => Trigger::Crafted(st),
+                                menu::MenuEvent::Smelted(st) => Trigger::Smelted(st),
+                            };
+                            self.gui.achievements.trigger(&reg, t);
+                        }
+                    }
+                }
+                Action::Chat(line) => self.chat(&line),
+                Action::SignDone(pos, lines) => {
+                    if let Some(s) = &mut self.session {
+                        machines::set_sign(&mut s.sim, pos, lines);
+                    }
+                }
+                Action::CloseScreen => {
+                    if self.gui.top() == Some(&Screen::Inventory) {
+                        self.gui.pop();
+                        self.close_inventory();
+                    }
+                }
+                Action::OpenFolder(dir) => {
+                    let _ = std::fs::create_dir_all(&dir);
+                    open_external(dir.as_os_str());
+                }
+                Action::OpenUrl(url) => open_external(std::ffi::OsStr::new(&url)),
+                Action::WakeUp => {
+                    self.queue(InputCommand::WakeUp);
+                    if self.gui.top() == Some(&Screen::Sleep) {
+                        self.gui.pop();
+                    }
+                }
+                Action::PhotoScreenshot => self.screenshot = true,
+                Action::SetPaintingArt(i) => {
+                    if let Some(s) = &mut self.session {
+                        s.sim.set_painting_art(i);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Run a chat line: plain text is echoed, `/` commands go through [`crate::chat`].
+    fn chat(&mut self, line: &str) {
+        let Some(s) = &mut self.session else { return };
+        let name = self.launcher.config.profile_name.clone();
+        let cmd = line
+            .strip_prefix('/')
+            .and_then(|c| c.split_whitespace().next())
+            .map(str::to_ascii_lowercase);
+        if let Some(c) = &cmd
+            && !s.cheats
+            && !matches!(c.as_str(), "help" | "?" | "seed")
+        {
+            self.gui.chat_line("§cCheats are not enabled in this world");
+            return;
+        }
+        let out = crate::chat::execute(line, &name, &mut s.sim);
+        s.commands.extend(out.commands);
+        for l in out.lines {
+            self.gui.chat_line(l);
+        }
+    }
+
+    pub(super) fn poll_prepare(&mut self) {
+        if self.preparing.as_ref().is_some_and(|h| h.is_finished()) {
+            let h = self.preparing.take().unwrap();
+            let msg = match h.join() {
+                Ok(Ok(m)) => m,
+                Ok(Err(e)) => format!("prepare failed: {e:#}"),
+                Err(_) => "prepare panicked".into(),
+            };
+            self.info.cache =
+                bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root());
+            self.gui.set_status(msg);
+        }
+    }
+
+    /// Close the container screen: crafting grid and cursor go back to the inventory.
+    pub(super) fn close_inventory(&mut self) {
+        if let Some(s) = &mut self.session {
+            s.sim.screen = None;
+            menu::close(&mut self.gui.menu, &mut s.sim);
+        }
+        self.gui.menu.kind = MenuKind::Player;
+    }
+
+    /// Open a container screen of `kind`.
+    pub(super) fn open_menu(&mut self, kind: MenuKind) {
+        if self.gui.top() == Some(&Screen::Inventory) {
+            return;
+        }
+        self.gui.menu.kind = kind;
+        self.gui.push(Screen::Inventory);
+        if matches!(kind, MenuKind::Player | MenuKind::Creative)
+            && let Some(s) = &self.session
+        {
+            self.gui
+                .achievements
+                .trigger(&s.sim.registry, Trigger::OpenInventory);
+        }
+    }
+
+    pub(super) fn sign_done(&mut self) {
+        if let (Some(edit), Some(s)) = (self.gui.sign.take(), &mut self.session) {
+            machines::set_sign(&mut s.sim, edit.pos, edit.lines);
+        }
+    }
+}
+
+/// Hand a folder or URL to the desktop (`xdg-open`), detached.
+fn open_external(target: &std::ffi::OsStr) {
+    if let Err(e) = std::process::Command::new("xdg-open")
+        .arg(target)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        tracing::warn!("xdg-open {}: {e}", target.to_string_lossy());
+    }
+}

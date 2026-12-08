@@ -6,7 +6,11 @@
 //! frame input construction, frame-time statistics and process memory readings.
 
 use crate::{
-    gui::SystemInfo,
+    gui::{SystemInfo, photo::PhotoState},
+    present::{
+        effects::{ClientEffects, FrameOptions},
+        entities,
+    },
     scenario::{ScenarioWorld, TempDir},
 };
 use anyhow::{Context, Result};
@@ -251,19 +255,11 @@ fn open_world_impl(
     })
 }
 
-/// Apply `--dimension` and `--weather` to a freshly opened world.
-///
-/// `--dimension 1` travels through the save's linked Nether (`Minecraft.usePortal`
-/// in `BtaVisualOracle`), arriving at the camera position when one is given and at
-/// the scaled player position otherwise. The weather override then applies to the
-/// dimension the player ends up in.
 /// Saved player fields the client shows but the Sim does not model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct SavedPlayerInfo {
     /// `Score`, shown on `ScreenPause` (`PlayerLocal.getScore`).
     pub(crate) score: i32,
-    /// `HotbarOffset` rounded to a page (0, 9, 18 or 27), as the Sim applies it.
-    pub(crate) hotbar_offset: usize,
 }
 
 /// Read [`SavedPlayerInfo`] from a save (`players/<LastPlayerUUID>.dat`, else the
@@ -285,10 +281,15 @@ pub(crate) fn saved_player_info(root: &std::path::Path) -> SavedPlayerInfo {
     };
     SavedPlayerInfo {
         score: tag.get_int("Score").unwrap_or(0),
-        hotbar_offset: (tag.get_int("HotbarOffset").unwrap_or(0).clamp(0, 27) / 9 * 9) as usize,
     }
 }
 
+/// Apply `--dimension` and `--weather` to a freshly opened world.
+///
+/// `--dimension 1` travels through the save's linked Nether (`Minecraft.usePortal`
+/// in `BtaVisualOracle`), arriving at the camera position when one is given and at
+/// the scaled player position otherwise. The weather override then applies to the
+/// dimension the player ends up in.
 pub(crate) fn apply_world_overrides(sim: &mut Sim, opts: &PlayOptions) -> Result<()> {
     if let Some(dim) = opts.dimension
         && dim != sim.dimension
@@ -329,24 +330,6 @@ pub(crate) fn run(
             assets,
         )
     }
-}
-
-/// Parameters for the GPU benchmark.
-#[derive(Clone, Debug)]
-pub(crate) struct RenderBenchOptions {
-    pub(crate) seed: i64,
-    pub(crate) world_type: WorldType,
-    pub(crate) render_distance: u32,
-    pub(crate) frames: u32,
-    pub(crate) resolution: Resolution,
-    pub(crate) flythrough: bool,
-}
-
-/// Headless Vulkan GPU benchmark (see [`crate::headless::render_bench`]).
-pub(crate) fn render_bench(opts: &RenderBenchOptions) -> Result<serde_json::Value> {
-    let report = crate::headless::render_bench(opts)?;
-    eprintln!("{}", report.format_table());
-    Ok(serde_json::to_value(report)?)
 }
 
 /// Renderer settings for a play session.
@@ -437,7 +420,7 @@ impl View {
 
 /// `EntityCameraIsometric` for `ScreenPhotoMode`: looks at the player from
 /// `yaw = 45 + 45 * rotation`, `pitch = tilt`, offset by the screen-space pan.
-pub(crate) fn photo_view(sim: &Sim, p: &crate::gui::photo::PhotoState) -> View {
+pub(crate) fn photo_view(sim: &Sim, p: &PhotoState) -> View {
     let (yaw, pitch) = (p.yaw(), p.pitch());
     let look = look_vector(yaw, pitch).as_dvec3();
     let right = look.cross(DVec3::Y).normalize_or_zero();
@@ -476,14 +459,14 @@ pub(crate) struct SampledEffects {
 
 impl SampledEffects {
     pub(crate) fn sample(
-        fx: &crate::effects::ClientEffects,
+        fx: &ClientEffects,
         sim: &Sim,
         partial: f32,
-        options: crate::effects::FrameOptions,
+        options: FrameOptions,
     ) -> Self {
         Self {
             effects: fx.render_state(sim, partial, options),
-            actors: crate::actors::render_states(sim, partial),
+            actors: entities::render_states(sim, partial),
         }
     }
 
@@ -653,6 +636,16 @@ impl FrameWindow {
     }
 }
 
+/// Milliseconds elapsed since `t`.
+pub(crate) fn ms_since(t: std::time::Instant) -> f64 {
+    t.elapsed().as_secs_f64() * 1000.0
+}
+
+/// `"yes"` / `"no"` for report and overlay lines.
+pub(crate) fn yes_no(b: bool) -> &'static str {
+    if b { "yes" } else { "no" }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -691,7 +684,7 @@ mod tests {
         let level = compound(vec![("Data", compound(vec![("Player", embedded)]))]);
         write_gzip_file(root.join("level.dat"), "", &level).unwrap();
         let info = saved_player_info(root);
-        assert_eq!((info.score, info.hotbar_offset), (7, 18));
+        assert_eq!(info.score, 7);
 
         let uuid = "ed0f6908-5beb-4eb2-aa18-ae2afbc984d5";
         let level = compound(vec![(
@@ -711,7 +704,7 @@ mod tests {
         )
         .unwrap();
         let info = saved_player_info(root);
-        assert_eq!((info.score, info.hotbar_offset), (120, 9));
+        assert_eq!(info.score, 120);
     }
 
     #[test]

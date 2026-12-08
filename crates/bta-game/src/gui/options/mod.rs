@@ -1,0 +1,484 @@
+//! BTA 8.0.1 `ScreenOptions`: a scrolling page list on the left (nine `OptionsPages`
+//! with their item icons), a scrolling pane of collapsible `OptionsCategory` sections
+//! on the right, per-option reset icons, keybind rows with a clear button, a live
+//! Search page and the `200x20` Done button.
+//!
+//! Switches, buttons and resets commit immediately; sliders preview their value
+//! while dragged and commit one `ConfigChanged` when the drag is released.
+
+mod catalog;
+mod layout;
+
+pub(crate) use catalog::Page;
+
+use super::{Action, BUTTON_HOVER, GuiContext, GuiState, Ui, WHITE, draw_item_icon, sheets};
+use crate::config::{KEYBINDS, key_display};
+use bta_world::ItemStack;
+use catalog::{Opt, Widget, page_sections};
+use layout::{
+    CONTROL_W, DIM, HAIRLINE, HEADER, KEY_CLEAR_W, KEY_W, OptionsLayout, PAD, PAGE_H, ROW,
+    SCROLLBAR_W, SEPARATOR, SPACING, TOP,
+};
+use std::collections::BTreeSet;
+
+/// Persistent Options screen state.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct OptionsState {
+    pub(crate) page: Page,
+    /// Pane scroll in logical pixels.
+    pub(crate) scroll: f32,
+    pub(crate) page_scroll: f32,
+    /// Collapsed `OptionsCategory` sections (`page/section`).
+    pub(crate) collapsed: BTreeSet<String>,
+    pub(crate) search: String,
+    pub(crate) search_focus: bool,
+    /// Keybind waiting for a key.
+    pub(crate) rebinding: Option<&'static str>,
+    /// Slider edits waiting for the drag to end; `true` when one needs a rebuild.
+    dirty: Option<bool>,
+}
+
+/// What a click in the pane asks for besides config edits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Request {
+    OpenWorlds,
+    OpenScreenshots,
+    Prepare,
+}
+
+/// One laid-out pane row.
+enum Row {
+    Header(String, String),
+    Opt(Opt),
+    Note(String),
+}
+
+/// Rows of a page, honoring collapsed sections and the search query.
+fn rows(st: &OptionsState) -> Vec<Row> {
+    let mut out = vec![];
+    let pages: Vec<Page> = if st.page == Page::Search {
+        Page::ALL[..8].to_vec()
+    } else {
+        vec![st.page]
+    };
+    let q = st.search.trim().to_lowercase();
+    for page in pages {
+        for (section, opts) in page_sections(page) {
+            let opts: Vec<Opt> = if st.page == Page::Search {
+                if q.is_empty() {
+                    continue;
+                }
+                opts.into_iter()
+                    .filter(|o| o.label().to_lowercase().contains(&q))
+                    .collect()
+            } else {
+                opts
+            };
+            if opts.is_empty() {
+                continue;
+            }
+            let title = if st.page == Page::Search {
+                format!("{} - {section}", page.title())
+            } else {
+                section.to_string()
+            };
+            let key = format!("{}/{section}", page.title());
+            let collapsed = st.collapsed.contains(&key);
+            out.push(Row::Header(title, key));
+            if !collapsed {
+                out.extend(opts.into_iter().map(Row::Opt));
+            }
+        }
+    }
+    if st.page == Page::Search && out.is_empty() {
+        out.push(Row::Note(if q.is_empty() {
+            "Type to search all options".into()
+        } else {
+            "No matching options".into()
+        }));
+    }
+    out
+}
+
+fn row_height(r: &Row) -> f32 {
+    match r {
+        Row::Header(..) => HEADER,
+        Row::Opt(_) | Row::Note(_) => ROW,
+    }
+}
+
+/// Item id for the first namespace in `names` that exists.
+fn icon_item(ctx: &GuiContext<'_>, names: &[&str]) -> Option<u16> {
+    let reg = &ctx.assets.registry;
+    names.iter().find_map(|ns| {
+        reg.items
+            .iter()
+            .find(|i| i.namespace_id == *ns)
+            .map(|i| i.id)
+            .or_else(|| {
+                reg.blocks
+                    .iter()
+                    .find(|b| b.namespace_id == *ns)
+                    .map(|b| bta_world::inventory::block_item(reg, b.id))
+            })
+    })
+}
+
+impl GuiState {
+    /// Open the options screen at `page`.
+    pub(crate) fn open_options(&mut self, page: Page) {
+        self.options.page = page;
+        self.options.scroll = 0.0;
+        self.push(super::Screen::Options);
+    }
+
+    pub(super) fn options_screen(
+        &mut self,
+        ui: &mut Ui<'_>,
+        ctx: &mut GuiContext<'_>,
+        out: &mut Vec<Action>,
+    ) {
+        let (lw, lh) = (ui.lw, ui.lh);
+        let in_world = ctx.sim.is_some();
+        let geo = OptionsLayout::new(lw);
+        let pane_x = geo.sidebar + SEPARATOR;
+        ui.options_frame(in_world, Some(geo.sidebar));
+        let cx = (lw / 2.0).floor();
+        ui.centered(cx, 5.0, "Options", WHITE);
+        let gui_max = super::max_gui_scale(ui.w, ui.h);
+        let bottom = lh - 28.0;
+        let clip = [TOP, bottom];
+
+        // Key capture for a pending rebind.
+        if let Some(action) = self.options.rebinding
+            && let Some(key) = ui.input.key.clone()
+        {
+            if key != "Escape" {
+                ctx.config.keybinds.insert(action.to_string(), key);
+                out.push(Action::ConfigChanged { rebuild: false });
+            }
+            self.options.rebinding = None;
+        }
+
+        // Page list.
+        let page_area = [0.0, TOP, geo.sidebar, bottom - TOP];
+        let pages_h = Page::ALL.len() as f32 * PAGE_H + SPACING * 2.0;
+        let page_max = (pages_h - (bottom - TOP)).max(0.0);
+        if ui.hovered(page_area) && ui.input.scroll != 0.0 {
+            self.options.page_scroll =
+                (self.options.page_scroll - ui.input.scroll * 10.0).clamp(0.0, page_max);
+        }
+        if page_max > 0.0 {
+            let track = [geo.page_scrollbar_x, TOP, SCROLLBAR_W, bottom - TOP];
+            ui.fill(track, [0, 0, 0, 255]);
+            let th = ((track[3] / pages_h) * track[3]).clamp(32.0, track[3]);
+            let ty = TOP + (track[3] - th) * self.options.page_scroll / page_max;
+            ui.fill([track[0], ty, SCROLLBAR_W, th], [128, 128, 128, 255]);
+            ui.fill(
+                [track[0], ty, SCROLLBAR_W - 1.0, th - 1.0],
+                [192, 192, 192, 255],
+            );
+        }
+        for (i, page) in Page::ALL.iter().enumerate() {
+            let y = TOP + SPACING + PAGE_H * i as f32 - self.options.page_scroll;
+            if y + PAGE_H <= TOP || y >= bottom {
+                continue;
+            }
+            let r = [geo.page_x, y, geo.page_w, PAGE_H];
+            let selected = *page == self.options.page;
+            let hover = ui.hovered(r) && ui.mouse[1] < bottom;
+            if let Some(id) = icon_item(ctx, page.icon()) {
+                draw_item_icon(ui, ctx, ItemStack::new(id, 1), r[0], y + 1.0, 16.0);
+            }
+            let c = if selected {
+                WHITE
+            } else if hover {
+                BUTTON_HOVER
+            } else {
+                DIM
+            };
+            ui.text(r[0] + 19.0, y + 6.0, page.title(), c);
+            if hover && ui.input.pressed && !ui.consumed {
+                ui.consumed = true;
+                ui.clicks += 1;
+                if !selected {
+                    self.options.page = *page;
+                    self.options.scroll = 0.0;
+                    self.options.search_focus = *page == Page::Search;
+                }
+            }
+        }
+
+        // Option pane.
+        let pane_r = geo.scrollbar_x;
+        let mut y0 = TOP + PAD;
+        if self.options.page == Page::Search {
+            let field = [
+                pane_x + PAD,
+                TOP + PAD,
+                pane_r - pane_x - 2.0 * PAD - 24.0,
+                20.0,
+            ];
+            if ui.input.pressed && ui.hovered(field) {
+                self.options.search_focus = true;
+                ui.consumed = true;
+            }
+            let focus = self.options.search_focus;
+            if ui.text_field(field, &mut self.options.search, focus, 32) {
+                self.options.scroll = 0.0;
+            }
+            if self.options.search.is_empty() && !focus {
+                ui.text(field[0] + 4.0, field[1] + 6.0, "Search...", DIM);
+            }
+            let clear = [field[0] + field[2] + 4.0, field[1], 20.0, 20.0];
+            if ui.button(clear, "X", !self.options.search.is_empty()) {
+                self.options.search.clear();
+            }
+            y0 += 28.0;
+        }
+        let rows = rows(&self.options);
+        let content: f32 = rows.iter().map(row_height).sum::<f32>() + PAD;
+        let view = bottom - y0;
+        let max_scroll = (content - view).max(0.0);
+        let pane = [pane_x, TOP, pane_r - pane_x, bottom - TOP];
+        if ui.hovered(pane) && ui.input.scroll != 0.0 {
+            self.options.scroll =
+                (self.options.scroll - ui.input.scroll * 24.0).clamp(0.0, max_scroll);
+        }
+        self.options.scroll = self.options.scroll.clamp(0.0, max_scroll);
+        let ww = CONTROL_W;
+        let wx = geo.control_x;
+        let label_x = geo.child_x;
+        let clip = [clip[0].max(y0 - PAD), clip[1]];
+        let mut y = y0 - self.options.scroll;
+        let mut toggle_section = None;
+        let mut committed: Option<bool> = None;
+        let mut request = None;
+        for row in &rows {
+            let h = row_height(row);
+            let visible = y + h > clip[0] && y < clip[1];
+            match row {
+                Row::Header(title, key) if visible => {
+                    let collapsed = self.options.collapsed.contains(key);
+                    let mark = if collapsed { "\u{25b7}" } else { "\u{25bd}" };
+                    let t = format!("{mark} {title}");
+                    let r = [pane_x + PAD, y, ui.width(&t) + 4.0, 12.0];
+                    let hover = ui.hovered(r);
+                    if y + 4.0 >= clip[0] && y + 12.0 <= clip[1] {
+                        let c = if hover { BUTTON_HOVER } else { DIM };
+                        ui.text(pane_x + PAD, y + 4.0, &t, c);
+                    }
+                    if hover && ui.input.pressed && !ui.consumed && ui.mouse[1] >= clip[0] {
+                        ui.consumed = true;
+                        ui.clicks += 1;
+                        toggle_section = Some(key.clone());
+                    }
+                }
+                Row::Note(t) if visible => ui.text(label_x, y + 6.0, t, DIM),
+                Row::Opt(opt) if visible => {
+                    let wy = y;
+                    let label = opt.label();
+                    if wy + 6.0 >= clip[0] && wy + 14.0 <= clip[1] {
+                        let l = ui.ellipsize(&label, wx - label_x - 40.0);
+                        ui.text(label_x, wy + 6.0, &l, WHITE);
+                    }
+                    let changed = opt.changed(ctx.config, gui_max);
+                    let reset_x = geo.reset_x;
+                    let line_from = label_x + ui.width(&label).min(wx - label_x - 40.0) + 9.0;
+                    let line_to = if changed { reset_x - 8.0 } else { wx - 8.0 };
+                    if line_to > line_from {
+                        ui.fill_clipped(
+                            [line_from, wy + 10.0, line_to - line_from, 1.0],
+                            HAIRLINE,
+                            clip,
+                        );
+                    }
+                    if changed {
+                        let r = [reset_x, wy, 20.0, 20.0];
+                        let hover = ui.hovered(r);
+                        let tex = if hover {
+                            "gui/sprites/misc/icon_reset_highlighted.png"
+                        } else {
+                            "gui/sprites/misc/icon_reset.png"
+                        };
+                        if wy >= clip[0]
+                            && wy + 20.0 <= clip[1] + 2.0
+                            && let Some(s) = sheets::pixel_sprite(ctx.assets, tex)
+                        {
+                            ui.pixel_sprite(&s, reset_x, wy, 1.0);
+                        }
+                        if hover && ui.input.pressed && !ui.consumed {
+                            ui.consumed = true;
+                            ui.clicks += 1;
+                            opt.reset(ctx.config);
+                            committed = Some(committed.unwrap_or(false) | opt.rebuild());
+                        }
+                    }
+                    let mut wr = [wx, wy, ww, 20.0];
+                    if *opt == Opt::Difficulty {
+                        // Difficulty lock button beside a narrower slider.
+                        wr[2] = ww - 24.0;
+                        let lock = [wx + ww - 20.0, wy, 20.0, 20.0];
+                        ui.sheet_split("button", 200.0, lock, clip);
+                        if let Some(s) = sheets::pixel_sprite(
+                            ctx.assets,
+                            "gui/sprites/widgets/button/button_locked.png",
+                        ) && wy >= clip[0]
+                            && wy + 20.0 <= clip[1] + 2.0
+                        {
+                            ui.pixel_sprite(&s, lock[0], lock[1], 1.0);
+                        }
+                    }
+                    match opt.widget(ctx.config, gui_max) {
+                        Widget::Switch(on) => {
+                            if ui.switch(wr, on, clip) {
+                                opt.toggle(ctx.config);
+                                committed = Some(committed.unwrap_or(false) | opt.rebuild());
+                            }
+                        }
+                        Widget::Slider(v, label) => {
+                            if let Some(nv) = ui.bta_slider(wr, &label, v, clip) {
+                                let before = ctx.config.clone();
+                                opt.set_slider(ctx.config, nv, gui_max);
+                                if *ctx.config != before {
+                                    let d = self.options.dirty.get_or_insert(false);
+                                    *d |= opt.rebuild();
+                                }
+                            }
+                        }
+                        Widget::Button(label) => {
+                            if wy >= clip[0] && wy + 20.0 <= clip[1] && ui.button(wr, &label, true)
+                            {
+                                request = Some(match opt {
+                                    Opt::OpenWorlds => Request::OpenWorlds,
+                                    Opt::OpenScreenshots => Request::OpenScreenshots,
+                                    _ => Request::Prepare,
+                                });
+                            }
+                        }
+                        Widget::Info(t) => {
+                            if wy + 14.0 <= clip[1] {
+                                let t = ui.ellipsize(&t, ww);
+                                let tw = ui.width(&t);
+                                ui.text(wx + ww - tw, wy + 6.0, &t, DIM);
+                            }
+                        }
+                        Widget::Key(action) => {
+                            let key = ctx.config.key_for(action).to_string();
+                            let clash = !key.is_empty()
+                                && KEYBINDS
+                                    .iter()
+                                    .any(|(a, _, _)| *a != action && ctx.config.key_for(a) == key);
+                            let shown = if self.options.rebinding == Some(action) {
+                                "> ??? <".to_string()
+                            } else if clash {
+                                format!("\u{a7}c{}", key_display(&key))
+                            } else {
+                                key_display(&key)
+                            };
+                            let kr = [wx, wy, KEY_W, 20.0];
+                            if wy >= clip[0] && wy + 20.0 <= clip[1] {
+                                if ui.button(kr, &shown, true) {
+                                    self.options.rebinding = Some(action);
+                                }
+                                let cr = [wx + KEY_W, wy, KEY_CLEAR_W, 20.0];
+                                let tex = if ui.hovered(cr) {
+                                    "gui/sprites/screen/options/clear_highlighted.png"
+                                } else {
+                                    "gui/sprites/screen/options/clear.png"
+                                };
+                                if let Some(s) = sheets::pixel_sprite(ctx.assets, tex) {
+                                    ui.pixel_sprite(&s, cr[0], cr[1], 1.0);
+                                }
+                                if ui.hovered(cr) && ui.input.pressed && !ui.consumed {
+                                    ui.consumed = true;
+                                    ui.clicks += 1;
+                                    ctx.config
+                                        .keybinds
+                                        .insert(action.to_string(), String::new());
+                                    committed = Some(committed.unwrap_or(false));
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            y += h;
+        }
+        if let Some(key) = toggle_section
+            && !self.options.collapsed.remove(&key)
+        {
+            self.options.collapsed.insert(key);
+        }
+        // Scrollbar: black track, `#C0C0C0` thumb with a `#808080` edge.
+        let track = [pane_r, TOP, SCROLLBAR_W, bottom - TOP];
+        ui.fill(track, [0, 0, 0, 255]);
+        let th = if content > view {
+            ((view / content) * track[3]).clamp(32.0, track[3])
+        } else {
+            track[3]
+        };
+        let ty = if max_scroll > 0.0 {
+            TOP + (track[3] - th) * self.options.scroll / max_scroll
+        } else {
+            TOP
+        };
+        ui.fill([pane_r, ty, SCROLLBAR_W, th], [128, 128, 128, 255]);
+        ui.fill(
+            [pane_r, ty, SCROLLBAR_W - 1.0, th - 1.0],
+            [192, 192, 192, 255],
+        );
+
+        if !ui.dragging()
+            && let Some(rebuild) = self.options.dirty.take()
+        {
+            committed = Some(committed.unwrap_or(false) | rebuild);
+        }
+        if let Some(rebuild) = committed {
+            out.push(Action::ConfigChanged { rebuild });
+        }
+        match request {
+            Some(Request::OpenWorlds) => out.push(Action::OpenFolder(
+                crate::config::WorldManager::default_root(),
+            )),
+            Some(Request::OpenScreenshots) => {
+                out.push(Action::OpenFolder(crate::live::screenshot_dir()))
+            }
+            Some(Request::Prepare) => out.push(Action::Prepare),
+            None => {}
+        }
+        if ui.button([cx - 100.0, lh - 24.0, 200.0, 20.0], "Done", true) {
+            self.options.rebinding = None;
+            self.options.search_focus = false;
+            self.pop();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn search_filters_across_pages() {
+        let mut st = OptionsState {
+            page: Page::Search,
+            ..Default::default()
+        };
+        assert!(matches!(rows(&st).as_slice(), [Row::Note(_)]));
+        st.search = "bright".into();
+        let r = rows(&st);
+        let opts: Vec<Opt> = r
+            .iter()
+            .filter_map(|r| match r {
+                Row::Opt(o) => Some(*o),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(opts, vec![Opt::Brightness]);
+        st.page = Page::General;
+        st.collapsed.insert("General/Gameplay".into());
+        assert!(rows(&st).iter().all(|r| !matches!(r, Row::Opt(Opt::Fov))));
+    }
+}

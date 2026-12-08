@@ -2,8 +2,8 @@
 //!
 //! [`Launcher`] gathers everything a launcher screen shows (config, prepared-asset
 //! status, native worlds, Prism worlds and BTA sources) and performs its actions
-//! (prepare, import, create, delete, choose a world). The CLI drives it today; a
-//! `bta-render` menu can drive the same struct later.
+//! (prepare, import, create, delete, choose a world). Both the CLI and the windowed
+//! client's menus drive it.
 
 use crate::{
     app::{PlayOptions, Resolution},
