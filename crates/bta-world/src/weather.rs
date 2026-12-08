@@ -159,6 +159,13 @@ impl WeatherManager {
         self.state.power = power.clamp(0., 1.);
         self.initial = false;
     }
+    /// `WeatherManager.overrideWeather(weather)`: a random duration, then a random
+    /// power (Java rolls both from `world.rand`).
+    pub(crate) fn override_weather_randomly(&mut self, weather: Weather) {
+        let duration = self.duration();
+        let power = self.rng.next_float() * 0.5 + 0.5;
+        self.override_weather(weather, duration, power);
+    }
     pub(crate) fn restore(&mut self, saved: &SavedWeather) {
         if let Some(current) = Weather::from_id(saved.current_id) {
             self.override_weather(current, saved.duration, saved.power);

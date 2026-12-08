@@ -127,3 +127,50 @@ fn expired_items_fade_out_within_twenty_ticks() {
         .unwrap();
     assert!(gone <= 12020);
 }
+
+fn asleep_at(time: i64, weather: Weather, ticks: u16, power: f32) -> Sim {
+    let mut s = flat();
+    let head = BlockPos { x: 8, y: 4, z: 8 };
+    s.world.set_block(head, 610, 4);
+    s.player.sleeping = true;
+    s.player.sleep_pos = Some(head);
+    s.player.sleep_ticks = ticks;
+    s.seasons.time = time;
+    s.weather_manager.override_weather(weather, 10000, power);
+    s
+}
+
+/// SIM-40: daylight wakes a sleeper at once, except in a storm.
+#[test]
+fn daylight_wakes_sleepers_unless_storming() {
+    for (weather, wakes) in [
+        (Weather::Clear, true),
+        (Weather::Rain, true),
+        (Weather::Snow, true),
+        (Weather::Storm, false),
+    ] {
+        // Light weather: the sky stays bright enough to count as day.
+        let mut s = asleep_at(6000, weather, 10, 0.);
+        assert!(s.sky_darkness(0.) < 4);
+        s.tick_sleep();
+        assert_eq!(!s.player.sleeping, wakes, "{weather:?}");
+        assert_eq!(s.seasons.time, 6000);
+    }
+}
+
+/// SIM-41: a full night's sleep clears rain and storms but keeps snow.
+#[test]
+fn sleeping_through_the_night_clears_rain() {
+    for (weather, cleared) in [
+        (Weather::Rain, true),
+        (Weather::Storm, true),
+        (Weather::Snow, false),
+    ] {
+        let mut s = asleep_at(18000, weather, 99, 1.);
+        s.tick_sleep();
+        assert!(!s.player.sleeping);
+        assert!(s.seasons.time > 18000);
+        let now = s.weather().current;
+        assert_eq!(now == Weather::Clear, cleared, "{weather:?} -> {now:?}");
+    }
+}

@@ -734,6 +734,11 @@ impl Sim {
             return;
         }
         self.player.sleep_ticks = self.player.sleep_ticks.saturating_add(1);
+        // Player.onLivingUpdate: daylight wakes a sleeper unless it is storming.
+        if self.sky_darkness(0.) < 4 && self.weather().current != Weather::Storm {
+            self.wake_up();
+            return;
+        }
         if self.player.sleep_ticks < 100 {
             return;
         }
@@ -742,5 +747,13 @@ impl Sim {
         self.seasons.time = tomorrow - tomorrow % 24000 + sunrise + 1000;
         self.bed_spawn = Some(head);
         self.wake_up();
+        // World.wakeUpAllPlayers clears weather that makes rain particles.
+        if matches!(
+            self.weather().current,
+            Weather::Rain | Weather::Storm | Weather::BloodRain
+        ) {
+            let clear = Weather::default_for(self.world.generator.world_type);
+            self.weather_manager.override_weather_randomly(clear);
+        }
     }
 }
