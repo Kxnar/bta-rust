@@ -17,6 +17,9 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+/// A seed whose `WorldTypeFlat` spawn search lands in chunk (0, 0): the first
+/// seeded step is (2, 9), and every flat column has grass at Y=6.
+const FLAT_ORIGIN_SEED: i64 = 111;
 struct Temp(PathBuf);
 impl Temp {
     fn new() -> io::Result<Self> {
@@ -272,7 +275,7 @@ fn concurrent_region_writes() -> io::Result<()> {
 #[test]
 fn world_unload_saves_dirty_chunks_and_invalidates_borders() -> io::Result<()> {
     let tmp = Temp::new()?;
-    let mut world = World::create_new(&tmp.0, "Eviction", 0, WorldType::Flat)?;
+    let mut world = World::create_new(&tmp.0, "Eviction", FLAT_ORIGIN_SEED, WorldType::Flat)?;
     let furnace = BlockPos { x: 16, y: 7, z: 5 };
     let border = BlockPos { x: 15, ..furnace }.section();
     world.ensure_chunk(furnace.chunk())?;
@@ -312,7 +315,7 @@ fn sim_unload_persists_migrating_entities_without_duplicates() -> io::Result<()>
     let mut sim = Sim::new(World::create_new(
         &tmp.0,
         "Entity eviction",
-        0,
+        FLAT_ORIGIN_SEED,
         WorldType::Flat,
     )?)?;
     let mob = EntityKind::Passive(MobKind::Sheep);
@@ -486,7 +489,7 @@ fn portal_trip_preserves_both_dimensions_and_the_player() -> io::Result<()> {
     let mut sim = Sim::new(World::create_new(
         &tmp.0,
         "Portal trip",
-        12345,
+        FLAT_ORIGIN_SEED,
         WorldType::Flat,
     )?)?;
     let home = glam::DVec3::new(-12., 75., 4.);
@@ -518,7 +521,12 @@ fn machines_signs_double_chest_and_entities_roundtrip() -> io::Result<()> {
         machines::BlastFurnace,
     };
     let tmp = Temp::new()?;
-    let mut sim = Sim::new(World::create_new(&tmp.0, "Machines", 3, WorldType::Flat)?)?;
+    let mut sim = Sim::new(World::create_new(
+        &tmp.0,
+        "Machines",
+        FLAT_ORIGIN_SEED,
+        WorldType::Flat,
+    )?)?;
     let p = |x| BlockPos { x, y: 15, z: 4 };
     let machine = Container::BlastFurnace(BlastFurnace {
         slots: [
@@ -580,7 +588,12 @@ fn native_hotbar_sleep_score_and_tile_checkpoint() -> io::Result<()> {
     use bta_core::nbt::NbtTag as Tag;
     use glam::DVec3;
     let tmp = Temp::new()?;
-    let mut sim = Sim::new(World::create_new(&tmp.0, "Controls", 12, WorldType::Flat)?)?;
+    let mut sim = Sim::new(World::create_new(
+        &tmp.0,
+        "Controls",
+        FLAT_ORIGIN_SEED,
+        WorldType::Flat,
+    )?)?;
     sim.execute_command("/gamerule doMobSpawning false");
     sim.player.position = DVec3::new(4.5, 7., 4.5);
     for (i, slot) in sim.inventory.slots.iter_mut().enumerate() {
@@ -647,7 +660,12 @@ fn native_hotbar_sleep_score_and_tile_checkpoint() -> io::Result<()> {
 fn held_object_native_checkpoint_and_reopen() -> io::Result<()> {
     use bta_core::nbt::NbtTag as Tag;
     let tmp = Temp::new()?;
-    let mut sim = Sim::new(World::create_new(&tmp.0, "Carry", 66, WorldType::Flat)?)?;
+    let mut sim = Sim::new(World::create_new(
+        &tmp.0,
+        "Carry",
+        FLAT_ORIGIN_SEED,
+        WorldType::Flat,
+    )?)?;
     sim.player.position = glam::DVec3::new(4.5, 7., 4.5);
     sim.player.pitch = 40.;
     sim.inventory.slots = [None; 36];
