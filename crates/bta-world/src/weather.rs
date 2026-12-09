@@ -175,6 +175,10 @@ impl WeatherManager {
             can_have_rainbow: true,
         }
     }
+    pub fn active_weather(&self) -> Option<Weather> {
+        (!self.initial && self.state.current != Weather::Nether).then_some(self.state.current)
+    }
+
     pub fn snapshot(&self) -> WeatherSnapshot {
         self.state
     }

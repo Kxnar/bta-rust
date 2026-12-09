@@ -38,6 +38,12 @@ fn appearance(
         ParticleKind::Smoke | ParticleKind::LargeSmoke | ParticleKind::DeathPuff => {
             (misc::PUFF + 7 - frames(0, 8), full, misc_flags, c)
         }
+        ParticleKind::RedstoneDust { stage } => {
+            let tint = crate::mesher::redstone_color(assets, 10);
+            let rgb = [16, 8, 0].map(|shift| ((tint >> shift) & 255u32) as f32 / 255.);
+            let color = [c[0] * rgb[0], c[1] * rgb[1], c[2] * rgb[2], c[3]];
+            (misc::PUFF + u32::from(stage), full, misc_flags, color)
+        }
         ParticleKind::AshMote => (misc::PUFF, full, misc_flags, c),
         ParticleKind::SlimeChunk { uv: [u, v] } => (
             u32::from(slimeball_layer),
@@ -124,7 +130,10 @@ pub(crate) fn particles(
         let (layer, uv, extra_flags, color) = appearance(p, assets, slimeball_layer);
         let s = p.size.max(0.001);
         let (r, u) = (right * s, up * s);
-        let lit = light(pos);
+        let mut lit = light(pos);
+        if matches!(p.kind, ParticleKind::RedstoneDust { .. }) {
+            lit = lit & 0xf0 | (lit & 0x0f).max(10);
+        }
         let rgba = color.map(|c| (c.clamp(0., 1.) * 255.).round() as u8);
         push_quad(
             out,

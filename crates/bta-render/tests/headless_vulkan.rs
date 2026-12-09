@@ -893,6 +893,15 @@ fn leaves_quality_and_translucent_depth_change_world_pixels() -> Result<()> {
     }
     assert!(differing_pixels(&shots[0], &shots[2]) > 100);
     assert!(differing_pixels(&shots[1], &shots[2]) > 100);
+    for id in 290..=300 {
+        let fast = assets.visuals.for_quality(id, 0, Fast, false);
+        assert!(
+            fast.side_layers
+                .iter()
+                .all(|&layer| !assets.atlas.layer_has_alpha[layer as usize]),
+            "Fast leaf block {id} has a transparent texture"
+        );
+    }
     let smart = assets.visuals.for_quality(290, 0, Smart, false);
     assert_eq!(assets.visuals.model(smart).unwrap().elements.len(), 2);
     assert_eq!(

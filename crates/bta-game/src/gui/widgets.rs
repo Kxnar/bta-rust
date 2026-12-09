@@ -658,18 +658,6 @@ pub(crate) fn centered_left(cx: f32, width: f32) -> f32 {
     cx.floor() - (width / 2.0).floor()
 }
 
-pub(crate) fn block_name(assets: &PreparedAssets, id: u16) -> String {
-    assets
-        .registry
-        .blocks
-        .iter()
-        .find(|b| b.id == id)
-        .map_or_else(
-            || format!("block {id}"),
-            |b| assets.lang.name_of(&b.translation_key).to_string(),
-        )
-}
-
 /// `Lang.item_stack_name`: the subtype-aware display name of a stack (wool
 /// colours, log species...), falling back to the base item's translation.
 pub(crate) fn stack_name(assets: &PreparedAssets, id: u16, meta: i16) -> String {

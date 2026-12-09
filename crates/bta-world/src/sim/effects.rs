@@ -8,6 +8,7 @@ pub enum ParticleKind {
     Flame,
     Smoke,
     LargeSmoke,
+    RedstoneDust,
     AshMote,
     Explosion,
     DeathPuff { velocity: DVec3 },

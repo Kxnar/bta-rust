@@ -468,7 +468,7 @@ pub(crate) fn render(
             mouse: [s.mouse[0] * scale + 1.0, s.mouse[1] * scale + 1.0],
             ..Default::default()
         };
-        let debug = debug_info(None, &[16.6, 16.8, 17.0], &sim, rd);
+        let debug = debug_info(None, &[16.6, 16.8, 17.0], &sim, &fx);
         let mut list = UiDrawList::new();
         let mut ctx = GuiContext {
             config: &mut cfg,

@@ -184,6 +184,13 @@ impl World {
     pub fn loaded_chunks(&self) -> impl Iterator<Item = ChunkPos> + '_ {
         self.chunks.keys().copied()
     }
+    pub fn undecorated_chunk_count(&self) -> usize {
+        self.chunks
+            .values()
+            .filter(|chunk| !chunk.meta.terrain_populated)
+            .count()
+    }
+
     /// Mark every section of every loaded chunk for remeshing (a renderer was
     /// recreated, e.g. after an asset pack reload).
     pub fn invalidate_all_sections(&mut self) {

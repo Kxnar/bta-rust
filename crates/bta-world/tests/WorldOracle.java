@@ -76,6 +76,7 @@ class WorldOracle {
         var streamedGenerator = new net.minecraft.core.world.generate.chunk.ChunkGenerator[1];
         var strike = new int[3];
         var spawned = new java.util.ArrayList<net.minecraft.core.entity.Entity>();
+        var oreDust = new java.util.ArrayList<String>();
         var world = new WorldClient(null, new LevelStorageDummy(), config, dimension) {
             @Override
             public float getAmbientBrightness(float dt) {
@@ -99,10 +100,22 @@ class WorldOracle {
             @Override
             public void scheduleBlockUpdate(
                 net.minecraft.core.world.pos.TilePosc pos, net.minecraft.core.block.Block<?> b, long delay) {
-                if (args[0].equals("gameplay") || args[0].equals("edges"))
+                if (args[0].equals("gameplay") || args[0].equals("edges") || args[0].equals("redstone_ore"))
                     scheduledDelay = delay;
                 else
                     super.scheduleBlockUpdate(pos, b, delay);
+            }
+            @Override
+            public void spawnParticle(String key, double x, double y, double z,
+                                      double dx, double dy, double dz, int data, boolean serverSided) {
+                if (args[0].equals("redstone_ore") && key.equals("reddust")) {
+                    if (data != 10 || dx != 0 || dy != 0 || dz != 0 || serverSided)
+                        throw new AssertionError("Unexpected redstone dust parameters");
+                    oreDust.add(String.format("%016x %016x %016x", Double.doubleToLongBits(x),
+                        Double.doubleToLongBits(y), Double.doubleToLongBits(z)));
+                } else {
+                    super.spawnParticle(key, x, y, z, dx, dy, dz, data, serverSided);
+                }
             }
             @Override
             protected void getInitialSpawnLocation(Biome biome) {}
@@ -156,6 +169,41 @@ class WorldOracle {
         }
         if (args[0].equals("world_lightmap")) {
             lightmap(world, output);
+            return;
+        }
+        if (args[0].equals("redstone_ore")) {
+            loaded.put(new Pos(0, 0), new Chunk(world, 0, 0));
+            world.isClientSide = false;
+            var player = new net.minecraft.core.entity.player.Player(world) {
+                public void animate4() {}
+                public void sendMessage(boolean b, net.minecraft.core.net.command.TextFormatting.Base f, String s) {}
+                public void sendMessageTranslated(boolean b, net.minecraft.core.net.command.TextFormatting.Base f,
+                                                  String s, String... args) {}
+            };
+            var pos = new TilePos(8, 80, 8);
+            world.setBlockAndMetadataRaw(9, 80, 8, Blocks.STONE.id(), 0);
+            for (int id = 390; id <= 394; id++) {
+                world.setBlockAndMetadataRaw(8, 80, 8, id, 7);
+                world.rand.setSeed(0);
+                var ore = Blocks.getBlock(id);
+                if (ore.onInteracted(world, pos, player, net.minecraft.core.util.helper.Side.TOP, 0.5, 0.5))
+                    throw new AssertionError("Redstone ore consumed interaction");
+                oreDust.forEach(output::println);
+                oreDust.clear();
+                var glowing = world.getBlockType(pos);
+                output.printf("%d %d %b %b %d%n", glowing.id(), world.getBlockData(pos),
+                    glowing.isEmittingSignal(world, pos, net.minecraft.core.util.helper.Side.TOP),
+                    glowing.isEmittingDirectSignal(world, pos, net.minecraft.core.util.helper.Side.TOP),
+                    scheduledDelay);
+                scheduledDelay = -1;
+                glowing.onEntityWalking(world, 8, 80, 8, player);
+                if (scheduledDelay != -1)
+                    throw new AssertionError("Walking on glowing ore scheduled a second update");
+                output.println(oreDust.size());
+                oreDust.clear();
+                glowing.updateTick(world, pos, world.rand, false);
+                output.println(world.getBlockId(8, 80, 8));
+            }
             return;
         }
         if (args[0].equals("cactus_mob_contact")) {

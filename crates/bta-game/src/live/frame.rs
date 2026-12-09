@@ -242,23 +242,18 @@ impl LiveApp {
             extra = Some(sample);
         }
         let debug = {
+            let show_f3 = self.gui.hud.show_f3
+                || self
+                    .launcher
+                    .config
+                    .option_switch("show_debug_screen", false);
             let f = self.frames.summary();
             let st = self.last_stats.as_ref();
             DebugInfo {
                 fps: f.mean_fps,
-                median_ms: f.median_ms,
-                p95_ms: f.p95_ms,
-                p99_ms: f.p99_ms,
-                rss_mib: if self.gui.hud.show_f3
-                    || self
-                        .launcher
-                        .config
-                        .option_switch("show_debug_screen", false)
-                {
-                    app::rss_mib()
-                } else {
-                    0.0
-                },
+                rss_mib: if show_f3 { app::rss_mib() } else { 0.0 },
+                peak_rss_mib: if show_f3 { app::peak_rss_mib() } else { 0.0 },
+                particles: self.session.as_ref().map_or(0, |s| s.fx.particles.len()),
                 resident_sections: st.map_or(0, |s| s.resident_sections),
                 drawn_sections: st.map_or(0, |s| s.drawn_sections),
                 drawn_quads: st.map_or(0, |s| s.drawn_quads),
@@ -268,7 +263,6 @@ impl LiveApp {
                     .as_ref()
                     .map_or(0, |s| s.sim.world.loaded_chunks().count()),
                 chunks_in_flight: self.session.as_ref().map_or(0, |s| s.in_flight),
-                render_distance: self.render_distance,
             }
         };
         let hud_select_down = self.held("hud_select");

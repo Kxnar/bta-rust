@@ -56,6 +56,8 @@ pub(crate) struct SystemInfo {
     pub(crate) gpu_name: String,
     pub(crate) backend: String,
     pub(crate) driver: String,
+    pub(crate) driver_info: String,
+    pub(crate) gpu_pci_path: Option<PathBuf>,
     pub(crate) mdi: bool,
     pub(crate) mdi_count: bool,
     pub(crate) gpu_culling: bool,
@@ -66,17 +68,15 @@ pub(crate) struct SystemInfo {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DebugInfo {
     pub(crate) fps: f64,
-    pub(crate) median_ms: f64,
-    pub(crate) p95_ms: f64,
-    pub(crate) p99_ms: f64,
     pub(crate) rss_mib: f64,
+    pub(crate) peak_rss_mib: f64,
+    pub(crate) particles: usize,
     pub(crate) resident_sections: usize,
     pub(crate) drawn_sections: usize,
     pub(crate) drawn_quads: u32,
     pub(crate) mesh_jobs: usize,
     pub(crate) chunks_loaded: usize,
     pub(crate) chunks_in_flight: usize,
-    pub(crate) render_distance: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -436,6 +436,7 @@ impl GuiState {
                 hud::draw_crosshair(&mut ui, ctx);
             }
             let hud = ctx.sim.is_some() && !covered && ctx.config.immersive_mode == 0;
+            let show_f3 = self.hud.show_f3 || ctx.config.option_switch("show_debug_screen", false);
             if hud {
                 // The HUD (with the held-item tooltip) keeps rendering behind
                 // translucent screens such as ScreenPause and ScreenOptions.
@@ -444,8 +445,7 @@ impl GuiState {
                     ctx,
                     held_alpha,
                     self.hud.option_feedback(),
-                    (self.hud.show_f3 || ctx.config.option_switch("show_debug_screen", false))
-                        && screen.is_none(),
+                    show_f3,
                 );
             }
             let chat_open = matches!(screen, Some(Screen::Chat));
@@ -456,6 +456,12 @@ impl GuiState {
                 && (visibility == 0 || (chat_open && visibility == 1))
             {
                 self.draw_chat_log(&mut ui, chat_open, ctx.config);
+            }
+            if hud
+                && show_f3
+                && let Some(sim) = ctx.sim
+            {
+                hud::draw_f3(&mut ui, ctx, sim);
             }
             match screen {
                 None => {}

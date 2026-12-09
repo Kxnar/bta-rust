@@ -19,7 +19,10 @@ use bta_render::{BtaRenderer, FrameCamera, FrameWorld, MeshOptions, RendererConf
 use bta_world::{BlockPos, Sim, World, WorldType, ids};
 use glam::{DVec3, Vec3};
 use serde::Serialize;
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 /// Start audio for a play session (`headless` gives a silent engine).
 pub(crate) fn audio_engine(
@@ -725,11 +728,21 @@ pub(crate) fn system_info(r: &BtaRenderer, gpu_culling: bool) -> SystemInfo {
         gpu_name: info.name.clone(),
         backend: format!("{:?}", info.backend),
         driver: info.driver.clone(),
+        driver_info: info.driver_info.clone(),
+        gpu_pci_path: gpu_pci_path(&info.device_pci_bus_id),
         mdi: r.gpu.supports_mdi,
         mdi_count: r.gpu.supports_mdi_count,
         gpu_culling: gpu_culling && r.gpu.supports_mdi,
         cache: bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root()),
     }
+}
+
+fn gpu_pci_path(bus_id: &str) -> Option<PathBuf> {
+    if !cfg!(target_os = "linux") || bus_id.is_empty() {
+        return None;
+    }
+    let path = Path::new("/sys/bus/pci/devices").join(bus_id);
+    path.join("mem_info_vram_total").is_file().then_some(path)
 }
 
 /// A `/proc/self/status` memory field (e.g. `VmRSS`, `VmHWM`) in MiB.

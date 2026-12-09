@@ -73,6 +73,7 @@ public final class BtaVisualOracle {
         double[] camera;       // [eyeX, eyeY, eyeZ, yaw, pitch]
         Long time;             // optional world time override
         boolean hud = false;   // true = normal HUD+hand (immersiveMode=0), false = world only (immersiveMode=2)
+        boolean f3;            // F3 debug overlay
         boolean smooth_lighting = true;
         Float fov;             // vertical world FOV in degrees
         Float brightness;
@@ -249,7 +250,8 @@ public final class BtaVisualOracle {
         // Minecraft.run synchronizes this before rendering. The oracle drives render calls itself.
         BlockLogicLeavesBase.enableTreeShadowing = GameSettings.TREE_SHADOWS.value;
         GameSettings.THIRD_PERSON_VIEW.set(0);
-        GameSettings.IMMERSIVE_MODE.set(shot.hud ? 0 : 2);
+        GameSettings.IMMERSIVE_MODE.set(shot.hud || shot.f3 ? 0 : 2);
+        GameSettings.SHOW_DEBUG_SCREEN.set(shot.f3);
         GameSettings.CHUNK_REBUILDS_PER_FRAME.set(GameSettings.CHUNK_REBUILDS_PER_FRAME.highest);
         GameSettings.BRIGHTNESS.set(shot.brightness == null ? GameSettings.BRIGHTNESS.getDefaultValue() : shot.brightness);
         GameSettings.GAMMA.set(shot.gamma == null ? GameSettings.GAMMA.getDefaultValue() : shot.gamma);

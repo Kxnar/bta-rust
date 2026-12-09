@@ -454,6 +454,21 @@ impl World {
         })?;
         Some(c.humidity[((x & 15) * 16 + (z & 15)) as usize])
     }
+    /// WindProviderGeneric sampled at the F3 overlay's (0, 500, 0).
+    pub fn wind_at_debug_height(&self, time: i64) -> [f32; 2] {
+        use bta_core::{noise::ImprovedPerlinNoise, rng::JavaRandom};
+        let sample = |factor, period| {
+            let mut rng = JavaRandom::new(self.generator.seed.wrapping_mul(factor));
+            ImprovedPerlinNoise::new(&mut rng).get_value_2d(f64::from(time as f32 / period), 0.0)
+        };
+        let limit = 0.75_f64.sqrt();
+        // The sample is above all supported world heights, so altitude has full intensity.
+        [
+            (sample(16237, 2500.0) / limit) as f32,
+            ((sample(3183, 150.0) + limit) / (2.0 * limit)) as f32,
+        ]
+    }
+
     pub fn height(&self, x: i32, z: i32) -> Option<i32> {
         let p = BlockPos { x, y: 0, z };
         Some(self.chunks.get(&p.chunk())?.height[((x & 15) + 16 * (z & 15)) as usize].into())
@@ -951,6 +966,13 @@ impl World {
             biome_registry: c.biomes.clone(),
         })
     }
+    pub fn loaded_tile_entity_count(&self) -> usize {
+        self.chunks
+            .values()
+            .map(|chunk| chunk.meta.tile_entities.len())
+            .sum()
+    }
+
     pub fn tile_entities_with_data(
         &self,
     ) -> impl Iterator<Item = (BlockPos, Container, &bta_core::nbt::NbtTag)> + '_ {
