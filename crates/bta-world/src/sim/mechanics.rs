@@ -1,7 +1,50 @@
 use super::*;
-use crate::redstone::{powered, propagate, repeater_input, signal, support};
+use crate::redstone::{
+    GLOWING_REDSTONE_ORE, ORE_VARIANT_OFFSET, REDSTONE_ORE, ore_dust_positions, powered, propagate,
+    repeater_input, signal, support,
+};
 
 impl Sim {
+    pub(super) fn activate_redstone_ore(&mut self, pos: BlockPos, id: u16) {
+        if !(REDSTONE_ORE.contains(&id) || GLOWING_REDSTONE_ORE.contains(&id)) {
+            return;
+        }
+        for point in ore_dust_positions(&self.world, pos, &mut self.drop_rng) {
+            self.particle(ParticleKind::RedstoneDust, point);
+        }
+        if REDSTONE_ORE.contains(&id) {
+            let glowing = id + ORE_VARIANT_OFFSET;
+            let delay = 30 + self.drop_rng.next_int_bounded(180) as u64;
+            if self.ore_tick_area_loaded(pos) {
+                self.glowing_ore_ticks
+                    .entry((pos, glowing))
+                    .or_insert(self.ticks + delay);
+            }
+            self.world.set_block(pos, glowing, 0);
+        }
+    }
+
+    pub(super) fn tick_glowing_ores(&mut self) {
+        for (pos, id) in take_due_ticks(&mut self.glowing_ore_ticks, self.ticks) {
+            if self.world.block(pos) == id && self.ore_tick_area_loaded(pos) {
+                self.world.set_block(pos, id - ORE_VARIANT_OFFSET, 0);
+            }
+        }
+    }
+
+    fn ore_tick_area_loaded(&self, pos: BlockPos) -> bool {
+        // World.scheduleBlockUpdate and tickPendingTicks both require radius 8.
+        [-8, 8].into_iter().all(|dx| {
+            [-8, 8].into_iter().all(|dz| {
+                self.world.contains(BlockPos {
+                    x: pos.x + dx,
+                    z: pos.z + dz,
+                    ..pos
+                })
+            })
+        })
+    }
+
     pub(super) fn update_circuits(&mut self, changed: &mut BTreeSet<BlockPos>) -> Vec<BlockPos> {
         let mut activators = Vec::new();
         let due = take_due_ticks(&mut self.circuit_ticks, self.ticks);

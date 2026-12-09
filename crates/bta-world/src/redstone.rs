@@ -1,6 +1,56 @@
 //! Signal queries use the direction from the receiving block to its neighbor.
 use crate::{BlockPos, Direction, World, block_props, ids::*};
+use bta_core::rng::JavaRandom;
+use glam::DVec3;
 use std::collections::BTreeSet;
+
+pub(crate) const REDSTONE_ORE: std::ops::RangeInclusive<u16> = 390..=394;
+pub const GLOWING_REDSTONE_ORE: std::ops::RangeInclusive<u16> = 400..=404;
+pub(crate) const ORE_VARIANT_OFFSET: u16 = 10;
+
+pub(crate) fn unlit_ore_id(id: u16) -> u16 {
+    if GLOWING_REDSTONE_ORE.contains(&id) {
+        id - ORE_VARIANT_OFFSET
+    } else {
+        id
+    }
+}
+
+/// BlockLogicOreRedstone samples three coordinates for each face, including
+/// covered faces. Its final bounds test uses world zero for the lower Y bound.
+pub fn ore_dust_positions(
+    world: &World,
+    pos: BlockPos,
+    rng: &mut JavaRandom,
+) -> impl Iterator<Item = DVec3> + use<> {
+    let origin = DVec3::new(f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
+    Direction::ALL
+        .map(|side| {
+            let mut point = DVec3::from_array(std::array::from_fn(|axis| {
+                origin[axis] + f64::from(rng.next_float())
+            }));
+            if !world.blocks.is_opaque(world.block(pos.offset(side))) {
+                let (axis, offset) = match side {
+                    Direction::Down => (1, -0.0625),
+                    Direction::Up => (1, 1.0625),
+                    Direction::North => (2, -0.0625),
+                    Direction::South => (2, 1.0625),
+                    Direction::West => (0, -0.0625),
+                    Direction::East => (0, 1.0625),
+                };
+                point[axis] = origin[axis] + offset;
+            }
+            (point.x < origin.x
+                || point.x > origin.x + 1.
+                || point.y < 0.
+                || point.y > origin.y + 1.
+                || point.z < origin.z
+                || point.z > origin.z + 1.)
+                .then_some(point)
+        })
+        .into_iter()
+        .flatten()
+}
 pub(crate) fn plate(id: u16) -> bool {
     matches!(id,490..=493|1100..=1105|1110..=1119)
 }
@@ -34,6 +84,8 @@ fn connects(id: u16, d: Direction, m: u8) -> bool {
         | 501
         | 512
         | 542
+        | 390..=394
+        | 400..=404
         | BASKET => true,
         _ => plate(id) || block_props::is_button(id),
     }
@@ -70,7 +122,7 @@ fn emits(w: &World, p: BlockPos, side: Direction, strong: bool, wires: bool) -> 
                 crate::containers::basket_units(items, &w.blocks)
                     >= crate::containers::BASKET_CAPACITY
             }),
-        434 => !strong,
+        434 | 400..=404 => !strong,
         501 => true,
         512 => {
             side == [
@@ -124,6 +176,48 @@ pub(crate) fn signal(w: &World, p: BlockPos, side: Direction, wires: bool) -> bo
                 .into_iter()
                 .any(|d| emits(w, p.offset(d), d, true, wires)))
 }
+impl World {
+    /// Native weak and direct output as seen from the supplied receiving direction.
+    pub fn block_signal(&self, p: BlockPos, side: Direction) -> (bool, bool, Option<u8>) {
+        let id = self.block(p);
+        let strength = if id == REDSTONE_WIRE {
+            Some(self.meta(p) & 15)
+        } else if matches!(
+            id,
+            BASKET
+                | 434
+                | 500
+                | 501
+                | 512
+                | 542
+                | LEVER_COBBLE_STONE
+                | REDSTONE_TORCH_ACTIVE
+                | REDSTONE_TORCH_IDLE
+                | REPEATER_ACTIVE
+                | REPEATER_IDLE
+                | 390..=394
+                | 400..=404
+        ) || block_props::is_button(id)
+            || plate(id)
+        {
+            Some(
+                if Direction::ALL.into_iter().any(|d| signal(self, p, d, true)) {
+                    15
+                } else {
+                    0
+                },
+            )
+        } else {
+            None
+        };
+        (
+            signal(self, p, side, true),
+            emits(self, p, side, true, true),
+            strength,
+        )
+    }
+}
+
 pub(crate) fn powered(w: &World, p: BlockPos) -> bool {
     Direction::ALL
         .into_iter()

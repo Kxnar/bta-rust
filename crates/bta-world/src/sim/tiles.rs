@@ -480,6 +480,7 @@ impl Sim {
         };
         let target = p.offset(dir);
         if slots[usize::from(stack_selector)].is_none() {
+            self.activate_redstone_ore(target, self.world.block(target));
             match self.world.block(target) {
                 BASKET if self.basket(target).is_some_and(|items| !items.is_empty()) => {
                     self.basket_drop_contents(target);

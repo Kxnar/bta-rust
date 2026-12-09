@@ -6,7 +6,7 @@ mod tint;
 use crate::mesh::*;
 use bta_assets::{
     Archetype, BlockVisual, Colormaps, PreparedAssets, TintSource,
-    models::{BakedFace, default_uv},
+    models::{BakedFace, LeavesQuality, default_uv},
 };
 use bta_world::{BlockTable, SeasonState, SectionNeighborhood, SectionPos, ids::*};
 use crossbeam_channel::{Receiver, Sender};
@@ -20,7 +20,8 @@ use std::{
     },
 };
 pub use tint::particle_block_color;
-use tint::{redstone_color, tint_palette};
+pub(crate) use tint::redstone_color;
+use tint::tint_palette;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeshOptions {
@@ -34,7 +35,7 @@ pub struct MeshOptions {
     /// `GameSettings.TREE_SHADOWS` (`BlockLogicLeavesBase.enableTreeShadowing`):
     /// leaves darken neighbouring ambient occlusion.
     pub leaf_shadow: bool,
-    pub leaves_quality: bta_assets::models::LeavesQuality,
+    pub leaves_quality: LeavesQuality,
 }
 impl Default for MeshOptions {
     fn default() -> Self {
@@ -171,7 +172,7 @@ struct BlockMesh<'a> {
     tint: u32,
     greedy: bool,
     connected_glass: bool,
-    cull_matching_leaves: bool,
+    leaves_quality: LeavesQuality,
     smooth_lighting: bool,
     item: bool,
 }
@@ -200,7 +201,14 @@ impl BlockMesh<'_> {
     fn hidden(&self, dir: usize) -> bool {
         let n = self.neighbor(dir);
         n.opaque
-            || (self.cull_matching_leaves && self.id == n.id && (290..=300).contains(&self.id))
+            || match self.leaves_quality {
+                LeavesQuality::Fast => self.id == n.id && (290..=300).contains(&self.id),
+                // Cull shared faces across species as well as within a single leaf type.
+                LeavesQuality::Smart => {
+                    (290..=300).contains(&self.id) && (290..=300).contains(&n.id)
+                }
+                LeavesQuality::Fancy => false,
+            }
             || (self.visual.archetype == Archetype::Fluid
                 && n.id != 0
                 && (self.id == n.id
@@ -314,8 +322,7 @@ fn mesh_section_lit(
                 tint,
                 greedy: options.greedy_meshing,
                 connected_glass: options.connected_glass,
-                cull_matching_leaves: options.leaves_quality
-                    != bta_assets::models::LeavesQuality::Fancy,
+                leaves_quality: options.leaves_quality,
                 smooth_lighting,
                 item: false,
             }
@@ -344,7 +351,7 @@ pub(crate) fn item_vertices(
     table: &BlockTable,
     id: u16,
     meta: u8,
-    leaves_quality: bta_assets::models::LeavesQuality,
+    leaves_quality: LeavesQuality,
 ) -> Vec<CustomVertex> {
     let mut mesh = SectionMesh::default();
     SCRATCH.with_borrow_mut(|scratch| {
@@ -376,7 +383,7 @@ pub(crate) fn item_vertices(
             tint: 0,
             greedy: false,
             connected_glass: false,
-            cull_matching_leaves: false,
+            leaves_quality: LeavesQuality::Fancy,
             smooth_lighting: false,
             item: true,
         }
@@ -529,6 +536,74 @@ mod tests {
             }
             assert!(normals.contains(&1.));
             assert_eq!(normals.contains(&-1.), quality == Smart);
+        }
+    }
+
+    #[test]
+    fn smart_leaves_cull_mixed_canopies_across_chunk_borders() {
+        use LeavesQuality::{Fancy, Fast, Smart};
+        use bta_core::chunk::{ChunkData, ChunkSection};
+        use bta_world::{World, WorldType};
+
+        if bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root()).is_none() {
+            return;
+        }
+        let assets = PreparedAssets::load_default().unwrap();
+        let table = BlockTable::from_registry(&assets.registry);
+        for split in [false, true] {
+            for neighbor_id in [290, 293] {
+                let mut world = World::new(0, WorldType::Empty);
+                let mut chunk = ChunkData::default();
+                let mut section = ChunkSection::new(0);
+                section.set_block(if split { 15 } else { 8 }, 8, 8, 290);
+                if split {
+                    let mut neighbor = ChunkData {
+                        x_pos: 1,
+                        ..Default::default()
+                    };
+                    let mut neighbor_section = ChunkSection::new(0);
+                    neighbor_section.set_block(0, 8, 8, neighbor_id);
+                    neighbor.sections[0] = Some(Box::new(neighbor_section));
+                    world.insert_chunk(neighbor, false);
+                } else {
+                    section.set_block(9, 8, 8, neighbor_id);
+                }
+                chunk.sections[0] = Some(Box::new(section));
+                world.insert_chunk(chunk, false);
+                let sections: Vec<_> = (0..=i32::from(split))
+                    .map(|x| {
+                        world
+                            .snapshot_section_3x3(SectionPos { x, y: 0, z: 0 })
+                            .unwrap()
+                    })
+                    .collect();
+                let fast_faces = if neighbor_id == 290 { 10 } else { 12 };
+                // The Smart model draws both sides of each exposed face.
+                for (quality, expected) in [(Fast, fast_faces), (Smart, 20), (Fancy, 12)] {
+                    let faces: usize = sections
+                        .iter()
+                        .map(|section| {
+                            let mesh = mesh_section_lit(
+                                section,
+                                &assets,
+                                &table,
+                                SeasonState::new(0),
+                                MeshOptions {
+                                    leaves_quality: quality,
+                                    greedy_meshing: false,
+                                    ..Default::default()
+                                },
+                                true,
+                            );
+                            mesh.quads.len() + mesh.leaf_faces.len() / 6
+                        })
+                        .sum();
+                    assert_eq!(
+                        faces, expected,
+                        "{quality:?}, neighbor {neighbor_id}, split {split}"
+                    );
+                }
+            }
         }
     }
 

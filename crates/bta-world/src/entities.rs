@@ -228,6 +228,10 @@ pub struct Entities {
     pub(crate) sounds: Vec<EntitySound>,
 }
 impl Entities {
+    pub fn loaded_count(&self) -> usize {
+        self.list.len() + self.hostiles.len() + self.extra.len()
+    }
+
     pub(crate) fn spawn_item(
         &mut self,
         stack: ItemStack,

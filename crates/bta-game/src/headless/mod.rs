@@ -121,21 +121,24 @@ fn hud_list(
     (list, gui.backdrop)
 }
 
-fn debug_info(stats: Option<&FrameStats>, frames: &[f64], sim: &Sim, rd: u32) -> DebugInfo {
+fn debug_info(
+    stats: Option<&FrameStats>,
+    frames: &[f64],
+    sim: &Sim,
+    fx: &ClientEffects,
+) -> DebugInfo {
     let s = FrameSummary::from_ms(frames);
     DebugInfo {
         fps: s.mean_fps,
-        median_ms: s.median_ms,
-        p95_ms: s.p95_ms,
-        p99_ms: s.p99_ms,
         rss_mib: app::rss_mib(),
+        peak_rss_mib: app::peak_rss_mib(),
+        particles: fx.particles.len(),
         resident_sections: stats.map_or(0, |s| s.resident_sections),
         drawn_sections: stats.map_or(0, |s| s.drawn_sections),
         drawn_quads: stats.map_or(0, |s| s.drawn_quads),
         mesh_jobs: stats.map_or(0, |s| s.active_mesh_jobs),
         chunks_loaded: sim.world.loaded_chunks().count(),
         chunks_in_flight: 0,
-        render_distance: rd,
     }
 }
 
@@ -390,7 +393,7 @@ pub(crate) fn run_headless(
     let mut submit = Vec::with_capacity(frames as usize);
     let mut last: Option<FrameStats> = None;
     for i in 0..frames {
-        let debug = debug_info(last.as_ref(), &times, &sim, opts.render_distance);
+        let debug = debug_info(last.as_ref(), &times, &sim, &fx);
         let hud = draw_hud.then_some(Hud {
             info: &info,
             debug: &debug,
@@ -543,7 +546,7 @@ pub(crate) fn run_rendered_scenario(
         fx.settle_vignette_steady(sim);
         let config = capture_config(opts);
         for _ in 0..3 {
-            let debug = debug_info(stats.as_ref(), &frame_times, sim, radius);
+            let debug = debug_info(stats.as_ref(), &frame_times, sim, &fx);
             let hud = opts.hud.then_some(Hud {
                 info: &info,
                 debug: &debug,

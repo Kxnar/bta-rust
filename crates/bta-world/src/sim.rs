@@ -163,6 +163,7 @@ pub struct Sim {
     game_rules: bta_core::nbt::Compound,
     rubyglass_ticks: BTreeMap<BlockPos, u64>,
     circuit_ticks: std::collections::BTreeMap<(BlockPos, u16), u64>,
+    glowing_ore_ticks: BTreeMap<(BlockPos, u16), u64>,
     powered_doors: BTreeSet<BlockPos>,
     button_releases: BTreeMap<BlockPos, u64>,
     original_player: bta_core::nbt::NbtTag,
@@ -279,6 +280,7 @@ impl Sim {
             game_rules: Default::default(),
             rubyglass_ticks: Default::default(),
             circuit_ticks: Default::default(),
+            glowing_ore_ticks: Default::default(),
             powered_doors: Default::default(),
             button_releases: Default::default(),
             world,
@@ -911,9 +913,11 @@ impl Sim {
                     id,
                     at: self.player.position,
                 });
+                self.activate_redstone_ore(p, id);
             }
         }
         self.ticks += 1;
+        self.tick_glowing_ores();
         // WorldRenderer updates its lightmap before the world clock and weather tick.
         self.tick_smoothed_sky_darkness();
         self.record_nether_progress();
@@ -1071,11 +1075,17 @@ impl Sim {
     }
 
     fn mob_feedback(&mut self, events: &mut Vec<SimEvent>) {
+        let first = events.len();
         for puff in self
             .entities
             .mob_feedback(&self.world, &self.registry, events)
         {
             self.particle(puff.kind, puff.position);
+        }
+        for event in &events[first..] {
+            if let SimEvent::Footstep { pos, id, .. } = *event {
+                self.activate_redstone_ore(pos, id);
+            }
         }
     }
 }

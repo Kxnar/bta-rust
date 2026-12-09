@@ -283,6 +283,10 @@ def full_ui_shots(saves_dir: Path) -> list[dict]:
         shots.append(dict(flat, name=name, screen=screen))
     shots.append({"name": "create_world", "kind": "screen", "screen": "create_world"})
     shots.append(dict(flat, name="stats_screen", screen="stats"))
+    debug_flat = {"create_seed": 12345, "world_type": "flat", "time": 6000, "f3": True}
+    shots.append(dict(debug_flat, name="f3_target", camera=[0.5, 11.0, 0.5, 45.0, 65.0]))
+    shots.append(dict(debug_flat, name="f3_sky_scale_2",
+                      camera=[0.5, 11.0, 0.5, 45.0, -55.0], gui_scale=2))
     return shots
 
 
@@ -487,6 +491,8 @@ def run_rust_shot(rust_bin: Path, shot: dict, saves_dir: Path, width: int, heigh
         cmd += ["--time", str(shot["time"])]
     if shot.get("hud"):
         cmd += ["--hud"]
+    if shot.get("f3"):
+        cmd += ["--f3"]
     if shot.get("dimension") is not None:
         cmd += ["--dimension", str(shot["dimension"])]
     if shot.get("weather"):
@@ -675,7 +681,7 @@ def main() -> int:
             "name": name,
             "camera": s.get("camera"),
             "time": s.get("time"),
-            "hud": s.get("hud", False),
+            "hud": bool(s.get("hud") or s.get("f3")),
             "java_png": str(java_png),
             "rust_png": str(rust_png),
             "diff_png": str(diff_png),

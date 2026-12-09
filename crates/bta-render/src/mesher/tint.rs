@@ -128,7 +128,7 @@ pub fn particle_block_color(
 }
 
 /// `Colors.allRedstoneColors[power]` from `misc/colors_redstone.png` (16x1).
-pub(super) fn redstone_color(assets: &PreparedAssets, power: u8) -> u32 {
+pub(crate) fn redstone_color(assets: &PreparedAssets, power: u8) -> u32 {
     static PALETTE: std::sync::OnceLock<[u32; 16]> = std::sync::OnceLock::new();
     let palette = PALETTE.get_or_init(|| {
         let fallback = std::array::from_fn(|i| {

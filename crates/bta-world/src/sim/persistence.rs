@@ -176,6 +176,7 @@ impl Sim {
         self.powered_doors.clear();
         self.rubyglass_ticks.clear();
         self.circuit_ticks.clear();
+        self.glowing_ore_ticks.clear();
         self.pending.clear();
         self.fluid_ticks.clear();
         self.mining = None;

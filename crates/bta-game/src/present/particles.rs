@@ -85,7 +85,6 @@ impl ParticleSystem {
         }
     }
 
-    #[cfg(test)]
     pub(crate) fn len(&self) -> usize {
         self.live.len()
     }
@@ -283,6 +282,17 @@ impl ParticleSystem {
         self.push(l);
     }
 
+    pub(crate) fn redstone_dust(&mut self, pos: DVec3) {
+        let velocity = self.jittered(DVec3::ZERO) * 0.1;
+        let mut dust = self.base(ParticleKind::RedstoneDust { stage: 7 }, pos, velocity);
+        let tint = 0.6 + self.rand() as f32 * 0.4;
+        for channel in &mut dust.color[..3] {
+            *channel = (0.8 + (self.rand() * 0.2) as f32) * tint;
+        }
+        dust.size *= 0.75;
+        self.push(dust);
+    }
+
     /// `ParticleRain`: bounces off the ground once.
     pub(crate) fn rain_splash(&mut self, p: DVec3) {
         let mut l = self.base(ParticleKind::RainSplash, p, DVec3::ZERO);
@@ -452,6 +462,7 @@ impl ParticleSystem {
             K::Flame => self.flame(p),
             K::Smoke => self.smoke(p, 1.0),
             K::LargeSmoke => self.smoke(p, 2.5),
+            K::RedstoneDust => self.redstone_dust(p),
             K::AshMote => self.ash_mote(p, DVec3::ZERO),
             K::Explosion => self.explosion(p),
             K::DeathPuff { velocity } => {
@@ -510,7 +521,21 @@ impl ParticleSystem {
                 if l.age > l.max_age {
                     return false;
                 }
-                tick_ash_mote(l, world);
+                move_particle(l, world);
+                l.vel.x *= 0.9;
+                l.vel.z *= 0.9;
+                return true;
+            }
+            if matches!(l.kind, ParticleKind::RedstoneDust { .. }) {
+                if l.age > l.max_age {
+                    return false;
+                }
+                move_particle(l, world);
+                if l.pos.y == l.prev.y {
+                    l.vel.x *= 1.1;
+                    l.vel.z *= 1.1;
+                }
+                l.vel *= 0.96;
                 return true;
             }
             if l.age >= l.max_age {
@@ -551,14 +576,11 @@ impl ParticleSystem {
             } else {
                 l.pos = next;
             }
-            l.vel *= if l.kind == ParticleKind::DeathPuff {
-                0.9
-            } else {
-                0.98
+            l.vel *= match l.kind {
+                ParticleKind::DeathPuff => 0.9,
+                ParticleKind::Flame => 0.96,
+                _ => 0.98,
             };
-            if l.kind == ParticleKind::Flame {
-                l.vel *= 0.96 / 0.98;
-            }
             true
         });
     }
@@ -568,13 +590,25 @@ impl ParticleSystem {
         let t = f64::from(partial.clamp(0.0, 1.0));
         self.live
             .iter()
-            .map(|l| {
+            .filter_map(|l| {
+                let kind = if matches!(l.kind, ParticleKind::RedstoneDust { .. }) {
+                    if l.age == 0 {
+                        return None;
+                    }
+                    ParticleKind::RedstoneDust {
+                        stage: (7 - l.age * 7 / l.max_age) as u8,
+                    }
+                } else {
+                    l.kind
+                };
                 let age = ((l.age as f32 + partial) / l.max_age.max(1) as f32).clamp(0.0, 1.0);
                 let size = match l.kind {
                     // Flames shrink: scale * (1 - age^2 * 0.5).
                     ParticleKind::Flame => l.size * (1.0 - age * age * 0.5),
-                    // Smoke grows: scale * clamp(age * 32, 0, 1).
-                    ParticleKind::Smoke | ParticleKind::LargeSmoke => {
+                    // Smoke and redstone dust grow during the opening fraction.
+                    ParticleKind::Smoke
+                    | ParticleKind::LargeSmoke
+                    | ParticleKind::RedstoneDust { .. } => {
                         l.size * (age * 32.0).clamp(0.0, 1.0)
                     }
                     _ => l.size,
@@ -583,19 +617,19 @@ impl ParticleSystem {
                 if l.kind == ParticleKind::Firefly {
                     color[3] = (age * std::f32::consts::PI).sin().max(0.0);
                 }
-                Particle {
-                    kind: l.kind,
+                Some(Particle {
+                    kind,
                     pos: l.prev.lerp(l.pos, t),
                     age,
                     size,
                     color,
-                }
+                })
             })
             .collect()
     }
 }
 
-fn tick_ash_mote(particle: &mut Live, world: &World) {
+fn move_particle(particle: &mut Live, world: &World) {
     let delta = particle.vel;
     for axis in [1, 0, 2] {
         let motion = delta[axis];
@@ -640,8 +674,6 @@ fn tick_ash_mote(particle: &mut Live, world: &World) {
         }
         particle.pos = target;
     }
-    particle.vel.x *= 0.9;
-    particle.vel.z *= 0.9;
 }
 
 #[cfg(test)]

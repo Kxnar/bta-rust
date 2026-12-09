@@ -701,16 +701,16 @@ impl ClientEffects {
     /// `Block.randomDisplayTick` for torches, burning furnaces, fire, lava, portals and
     /// firefly lanterns around the player.
     fn random_display_ticks(&mut self, sim: &Sim) {
-        let eye = BlockPos::from_coords(sim.player.eye().to_array());
+        let feet = BlockPos::from_coords(sim.player.position.to_array());
         let ids = self.ids.clone();
         for _ in 0..DISPLAY_SAMPLES {
             let rng = self.particles.rng();
             let pos = BlockPos {
-                x: eye.x + rng.next_int_bounded(DISPLAY_RADIUS)
+                x: feet.x + rng.next_int_bounded(DISPLAY_RADIUS)
                     - rng.next_int_bounded(DISPLAY_RADIUS),
-                y: eye.y + rng.next_int_bounded(DISPLAY_RADIUS)
+                y: feet.y + rng.next_int_bounded(DISPLAY_RADIUS)
                     - rng.next_int_bounded(DISPLAY_RADIUS),
-                z: eye.z + rng.next_int_bounded(DISPLAY_RADIUS)
+                z: feet.z + rng.next_int_bounded(DISPLAY_RADIUS)
                     - rng.next_int_bounded(DISPLAY_RADIUS),
             };
             let id = sim.world.block(pos);
@@ -732,7 +732,13 @@ impl ClientEffects {
                     f64::from(pos.z),
                 ));
             }
-            if id == ids.torch || id == ids.redstone_torch {
+            if bta_world::redstone::GLOWING_REDSTONE_ORE.contains(&id) {
+                for point in
+                    bta_world::redstone::ore_dust_positions(&sim.world, pos, self.particles.rng())
+                {
+                    self.particles.redstone_dust(point);
+                }
+            } else if id == ids.torch || id == ids.redstone_torch {
                 // BlockTorch: wall torches lean 0.27 away from the wall, 0.22 higher.
                 let meta = sim.world.meta(pos) & 7;
                 let (dx, dz, dy) = match meta {
@@ -1103,6 +1109,38 @@ mod tests {
                 enabled
             );
         }
+    }
+
+    #[test]
+    fn glowing_redstone_ore_spawns_click_and_display_dust() {
+        let mut sim = sim();
+        sim.player.position = DVec3::new(8.5, 81., 8.5);
+        let pos = BlockPos { x: 8, y: 80, z: 8 };
+        sim.world.set_block(pos, 392, 0);
+        let mut effects = ClientEffects::new(&sim);
+        let events = sim
+            .step(bta_world::InputFrame {
+                pitch: Some(90.),
+                use_pressed: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(sim.world.block(pos), 402);
+        let has_dust = |effects: &ClientEffects| {
+            effects
+                .particles
+                .render(0.)
+                .iter()
+                .any(|p| matches!(p.kind, bta_render::ParticleKind::RedstoneDust { .. }))
+        };
+        effects.absorb_world(&mut sim);
+        effects.tick(&sim, &events);
+        assert!(has_dust(&effects));
+        effects.particles.clear();
+        for _ in 0..40 {
+            effects.tick(&sim, &[]);
+        }
+        assert!(has_dust(&effects));
     }
 
     #[test]

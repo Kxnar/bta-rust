@@ -1061,6 +1061,7 @@ fn block_drop(
             meta = 4;
             DYE
         }
+        390..=394 | 400..=404 if silk_touch => crate::redstone::unlit_ore_id(block),
         390..=394 | 400..=404 => {
             count = 4 + rng.next_int_bounded(2) as u16;
             DUST_REDSTONE

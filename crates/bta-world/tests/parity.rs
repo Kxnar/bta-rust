@@ -25,6 +25,72 @@ fn compare(args: &[&str], bytes: &[u8]) {
     child.stdin.take().unwrap().write_all(bytes).unwrap();
     assert!(child.wait().unwrap().success(), "oracle case {args:?}");
 }
+
+#[test]
+fn redstone_ore_click_walk_dust_and_expiry_match_java() {
+    use bta_world::{BlockPos, Direction, InputFrame, Sim, SimEvent, World, sim::ParticleKind};
+    use glam::DVec3;
+    use std::fmt::Write as _;
+
+    if !jar_present() {
+        return;
+    }
+    let java = live_oracle(&[vec!["redstone_ore".into(), "FLAT".into(), "0".into()]]);
+    let mut rust = String::new();
+    let pos = BlockPos { x: 8, y: 80, z: 8 };
+    let dust = |sim: &mut Sim, out: &mut String| {
+        for particle in sim.drain_particles() {
+            assert_eq!(particle.kind, ParticleKind::RedstoneDust);
+            let [x, y, z] = particle.position.to_array().map(f64::to_bits);
+            writeln!(out, "{x:016x} {y:016x} {z:016x}").unwrap();
+        }
+    };
+    for id in 390..=394 {
+        let mut sim = Sim::new(World::new(0, WorldType::Flat)).unwrap();
+        sim.execute_command("/gamerule doMobSpawning false");
+        sim.player.position = DVec3::new(8.5, 81., 8.5);
+        sim.world.set_block(pos, id, 7);
+        sim.world.set_block(pos.offset(Direction::East), 1, 0);
+        let events = sim
+            .step(InputFrame {
+                pitch: Some(90.),
+                use_pressed: true,
+                ..Default::default()
+            })
+            .unwrap();
+        let sounds: Vec<_> = events
+            .iter()
+            .filter_map(|event| match event {
+                SimEvent::WorldSound { key, .. } => Some(*key),
+                _ => None,
+            })
+            .collect();
+        let step = if id == 394 { "step.permafrost" } else { "step.stone" };
+        assert_eq!(sounds, [step, "random.fizz", "random.fizz"]);
+        dust(&mut sim, &mut rust);
+        let glowing = sim.world.block(pos);
+        assert_eq!(glowing, id + 10);
+        let (weak, direct, strength) = sim.world.block_signal(pos, Direction::Up);
+        assert_eq!(strength, Some(15));
+        let meta = sim.world.meta(pos);
+        assert_eq!(sim.world.packed_light(pos.offset(Direction::Up)) & 15, 0);
+        sim.player.walk_dist = 2.1;
+        let events = sim.step(InputFrame::default()).unwrap();
+        assert!(
+            events.iter().any(|e| matches!(e, SimEvent::Footstep { pos: p, .. } if *p == pos))
+        );
+        let walked_dust = sim.drain_particles();
+        assert!(walked_dust.iter().all(|p| p.kind == ParticleKind::RedstoneDust));
+        while sim.world.block(pos) == glowing {
+            assert!(sim.ticks < 210);
+            sim.step(InputFrame::default()).unwrap();
+        }
+        writeln!(rust, "{glowing} {meta} {weak} {direct} {}", sim.ticks).unwrap();
+        writeln!(rust, "{}\n{}", walked_dust.len(), sim.world.block(pos)).unwrap();
+    }
+    assert_eq!(rust, String::from_utf8(java).unwrap());
+}
+
 #[test]
 fn cactus_mob_contact_matches_java() {
     use bta_world::{

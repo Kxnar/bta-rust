@@ -1,11 +1,7 @@
 //! The in-game HUD: crosshair, hotbar, hearts, armor, air, the held-item name, the
 //! info overlay and the F3 debug screen. Anchors follow BTA's `HudComponent` layouts.
 
-use super::{
-    BUTTON_TEXT, GuiContext, Ui, WHITE, block_name, draw_stack, sheets, short_world_type,
-    stack_name,
-};
-use crate::app::yes_no;
+use super::{GuiContext, Ui, WHITE, draw_stack, sheets, short_world_type, stack_name};
 use bta_assets::PreparedAssets;
 use bta_render::UiSprite;
 use bta_world::{BlockPos, Direction, Sim, Weather};
@@ -106,7 +102,7 @@ fn crosshair_is_visible(immersive: u8, third_person: bool) -> bool {
 }
 
 /// In-game HUD: hotbar, held item name, hearts, armor and air,
-/// plus the F3 overlay when `show_f3` is set.
+/// Hide the info overlay when the F3 screen is enabled.
 pub(super) fn draw_hud(
     ui: &mut Ui<'_>,
     ctx: &GuiContext<'_>,
@@ -234,9 +230,7 @@ pub(super) fn draw_hud(
         let a = (alpha.clamp(0.0, 1.0) * 255.0) as u8;
         ui.centered(x + w / 2.0, y, &name, [255, 255, 255, a]);
     }
-    if show_f3 {
-        draw_f3(ui, ctx, sim);
-    } else {
+    if !show_f3 {
         draw_info_overlay(ui, ctx, sim);
     }
     if super::options::developer_mode(ctx.config) {
@@ -358,155 +352,277 @@ pub(super) fn draw_subtitles(
     }
 }
 
-fn draw_f3(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
-    let p = sim.player.position;
-    let eye = sim.player.eye();
-    let block = |v: glam::DVec3| BlockPos {
-        x: v.x.floor() as i32,
-        y: v.y.floor() as i32,
-        z: v.z.floor() as i32,
+pub(super) fn draw_f3(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
+    let has = |item| sim.player.creative || has_item_containing(sim, ctx.assets, item);
+    let compass = has("tool_compass");
+    let clock = has("tool_clock");
+    let calendar = has("tool_calendar");
+    let position = sim.player.position;
+    let [x, y, z] = position.floor().to_array().map(|v| v as i32);
+    let pos = BlockPos { x, y, z };
+    let time = sim.seasons.time;
+    let day_time = time % 24000;
+    let seed = sim.world.generator.seed;
+    let entity_count = sim.entities.loaded_count() + 1;
+    let light = |pos| {
+        let light = sim.world.packed_light(pos);
+        format!("Light: Sky: {} Block: {}", light >> 4, light & 15)
     };
-    let (bp, ebp) = (block(p), block(eye));
-    let light = sim.world.packed_light(ebp);
-    let t = sim.seasons.time;
-    let mut left = vec![format!(
-        "BTA-Rust {} (Better than Adventure! 8.0.1)",
-        env!("CARGO_PKG_VERSION")
-    )];
-    if let Some(d) = ctx.debug {
-        left.push(format!(
-            "{:.0} fps ({:.2} ms, p95 {:.2}, p99 {:.2})",
-            d.fps, d.median_ms, d.p95_ms, d.p99_ms
-        ));
-        left.push(format!(
-            "C: {}/{} sections, {} quads, {} jobs",
-            d.drawn_sections, d.resident_sections, d.drawn_quads, d.mesh_jobs
-        ));
-        left.push(format!(
-            "Chunks: {} loaded, {} streaming, RD {}",
-            d.chunks_loaded, d.chunks_in_flight, d.render_distance
-        ));
-    }
-    left.push(String::new());
-    left.push(format!("XYZ: {:.3} / {:.5} / {:.3}", p.x, p.y, p.z));
-    left.push(format!("Block: {} {} {}", bp.x, bp.y, bp.z));
-    left.push(format!(
-        "Chunk: {} {} {} in {} {} {}",
-        bp.x & 15,
-        bp.y & 15,
-        bp.z & 15,
-        bp.x >> 4,
-        bp.y >> 4,
-        bp.z >> 4
-    ));
-    left.push(format!(
-        "Facing: {} ({:.1} / {:.1})",
-        facing(sim.player.yaw),
-        sim.player.yaw,
-        sim.player.pitch
-    ));
-    left.push(format!(
-        "Biome: {}",
-        biome_at(sim, bp).unwrap_or_else(|| "?".into())
-    ));
-    left.push(format!(
-        "Season: {:?} ({:.0}%), day {}",
-        sim.seasons.season(),
-        sim.seasons.progress() * 100.0,
-        t.div_euclid(24000)
-    ));
-    left.push(format!("Time: {}", t.rem_euclid(24000)));
-    left.push(format!(
-        "Light: {} ({} sky, {} block)",
-        (light >> 4).max(light & 15),
-        light >> 4,
-        light & 15
-    ));
-    left.push(format!(
-        "Mode: {}{}",
-        if sim.player.creative {
-            "creative"
-        } else {
-            "survival"
-        },
-        if sim.player.flying { ", flying" } else { "" }
-    ));
-    if let Some(hit) = sim.target() {
-        left.push(format!(
-            "Looking at: {} {} {} ({:?})",
-            hit.pos.x, hit.pos.y, hit.pos.z, hit.face
-        ));
-        left.push(format!(
-            "{} ({}:{})",
-            block_name(ctx.assets, sim.world.block(hit.pos)),
-            sim.world.block(hit.pos),
-            sim.world.meta(hit.pos)
-        ));
-    }
-    let info = ctx.info;
-    let mut right = vec![
-        format!("Rust {} / wgpu", info.backend),
-        format!("GPU: {}", info.gpu_name),
-        info.driver.clone(),
-        format!(
-            "MDI {}, count {}, cull {}",
-            yes_no(info.mdi),
-            yes_no(info.mdi_count),
-            yes_no(info.gpu_culling)
-        ),
-    ];
-    if let Some(d) = ctx.debug {
-        right.push(format!("Mem: {:.0} MiB", d.rss_mib));
-    }
-    right.push(format!("Ticks: {}", sim.ticks));
-    right.retain(|l| !l.is_empty());
 
-    // Lay out in device pixels at the largest text scale where both columns fit
-    // side by side; otherwise stack the right column under the left one.
-    let lws: Vec<f32> = left.iter().map(|l| ui.width(l)).collect();
-    let rws: Vec<f32> = right.iter().map(|l| ui.width(l)).collect();
-    let max_l = lws.iter().copied().fold(0.0, f32::max);
-    let max_r = rws.iter().copied().fold(0.0, f32::max);
-    let fits = |fs: f32| (max_l + max_r + 8.0) * fs <= ui.w;
-    let mut fs = ui.s;
-    while fs > 1.0 && !fits(fs) {
-        fs -= 1.0;
+    let debug = ctx.debug.cloned().unwrap_or_default();
+    let mut left = DebugColumn::default();
+    left.line("Better than Adventure! 8.0.1");
+    left.line(format!("{:.0} fps", debug.fps));
+    left.line(format!(
+        "Sections: {}/{} Q: {}",
+        debug.drawn_sections, debug.resident_sections, debug.drawn_quads
+    ));
+    left.line(format!("Mesh jobs: {}", debug.mesh_jobs));
+    left.line(format!("E: {entity_count}"));
+    left.line(format!("P: {}. T: All: {entity_count}", debug.particles));
+    left.line(format!(
+        "Loaded: {}, Queued: {}, Undecorated: {}",
+        debug.chunks_loaded,
+        debug.chunks_in_flight,
+        sim.world.undecorated_chunk_count()
+    ));
+    left.gap();
+    if compass {
+        left.line(format!("X: {:?}", position.x));
+        left.line(format!("Y: {:?}", position.y));
+        left.line(format!("Z: {:?}", position.z));
+        left.line(format!("Chunk: {}, {}", x >> 4, z >> 4));
+        let yaw = java_round(sim.player.yaw).rem_euclid(360);
+        let pitch = java_round(sim.player.pitch);
+        let direction = ctx.assets.lang.translate(facing_key(sim.player.yaw));
+        left.line(format!("Facing: {yaw}°, {pitch}° ({direction})"));
+    } else {
+        left.line("Hold a compass for more information");
     }
-    let side_by_side = fits(fs);
-    let line = 9.0 * fs;
-    let bg = [0x50, 0x50, 0x50, 0x90];
-    let mut draw = |l: &str, w: f32, x: f32, y: f32| {
-        ui.list.rect([x - fs, y - fs, w * fs + 2.0 * fs, line], bg);
-        ui.list.text([x, y], l, fs, BUTTON_TEXT);
+    if clock {
+        if !compass {
+            left.gap();
+        }
+        left.line(light(pos));
+    }
+
+    left.gap();
+    left.line(format!("Entities: {entity_count}"));
+    left.line(format!(
+        "Tile Entities: {}",
+        sim.world.loaded_tile_entity_count()
+    ));
+    left.gap();
+    if clock {
+        let hour = (day_time / 1000 + 6) % 24;
+        let minute = ((day_time % 1000) as f64 / 1000.0 * 60.0) as i32;
+        let zero = if minute < 10 { "0" } else { "" };
+        left.line(format!(
+            "Time: {hour}:{zero}{minute} (Day {})",
+            time / 24000
+        ));
+    } else {
+        left.line("Hold a clock for more information");
+    }
+    left.gap();
+    if calendar {
+        let lang = &ctx.assets.lang;
+        let season = match (sim.world.generator.world_type, sim.seasons.season()) {
+            (bta_world::WorldType::OverworldHell, _) => "season.overworld.hell.name",
+            (bta_world::WorldType::OverworldWinter, _) => "season.overworld.winter.endless.name",
+            (_, bta_world::seasons::Season::Spring) => "season.overworld.spring.name",
+            (_, bta_world::seasons::Season::Summer) => "season.overworld.summer.name",
+            (_, bta_world::seasons::Season::Fall) => "season.overworld.fall.name",
+            (_, bta_world::seasons::Season::Winter) => "season.overworld.winter.name",
+        };
+        left.line(format!(
+            "Season: {}",
+            lang.translate(if sim.seasons.default_colormap {
+                "season.null.name"
+            } else {
+                season
+            })
+        ));
+        let weather = sim.weather();
+        let (name, duration, power) =
+            sim.weather_manager
+                .active_weather()
+                .map_or(("None", 0, 0.0), |current| {
+                    (
+                        weather_label_key(current).map_or("None", |key| lang.translate(key)),
+                        weather.duration,
+                        weather.power,
+                    )
+                });
+        let percent = |n: f32| (f64::from(n) * 100.0).round() as i32;
+        left.line(format!(
+            "Weather: {name} ({}s I: {}% P: {}%)",
+            duration / 20,
+            percent(weather.intensity),
+            percent(power)
+        ));
+        left.line(format!("Biome: {}", sim.world.biome_at(pos).unwrap_or("?")));
+        let floor100 = |n: f64| ((n * 100.0).trunc() / 100.0) as f32;
+        if let (Some(temperature), Some(humidity)) =
+            (sim.world.temperature_at(x, z), sim.world.humidity_at(x, z))
+        {
+            left.line(format!(
+                "Temperature: {:?} Humidity: {:?}",
+                floor100(temperature),
+                floor100(humidity)
+            ));
+        }
+        let [direction, intensity] = sim.world.wind_at_debug_height(time);
+        let yaw = java_round(floor100(f64::from(direction)) * 360.0 + 270.0).rem_euclid(360);
+        let power = java_round(floor100(f64::from(intensity)) * 100.0);
+        left.line(format!("Wind: {yaw}°, {power}%"));
+    } else {
+        left.line("Hold a rotary calendar for more information");
+    }
+    left.gap();
+    left.line(format!("Seed: {seed}"));
+    left.gap();
+    left.line("CTRL + F3: Show Frametimes");
+    left.line("F3 + Q: Show Keyboard Shortcuts");
+
+    let info = ctx.info;
+    let mut right = DebugColumn::default();
+    right.line(format!("Used memory: {}MB", debug.rss_mib as u64));
+    right.line(format!("Peak memory: {}MB", debug.peak_rss_mib as u64));
+    right.line(format!("BTA-Rust: {}", env!("CARGO_PKG_VERSION")));
+    right.line("Renderer: wgpu");
+    right.gap();
+    right.line(info.driver.as_str());
+    right.line(info.gpu_name.as_str());
+    right.line(info.driver_info.as_str());
+    right.line(info.backend.as_str());
+    if let Some((available, total)) = info.gpu_pci_path.as_deref().and_then(video_memory) {
+        right.line(format!(
+            "Available Video Memory ({available}MB) of {total}MB"
+        ));
+    }
+    right.line(format!("Resolution: {}x{}", ui.w, ui.h));
+    let scale = ctx.config.render_scale();
+    right.line(format!(
+        "Render Resolution: {}x{}",
+        ((ui.w * scale) as u32).max(1),
+        ((ui.h * scale) as u32).max(1),
+    ));
+    let mut target = DebugColumn {
+        y: right.y,
+        lines: Vec::new(),
     };
-    for (i, (l, w)) in left.iter().zip(&lws).enumerate() {
-        if !l.is_empty() {
-            draw(l, *w, 2.0 * fs, 2.0 * fs + i as f32 * line);
+    if let Some(hit) = sim.target()
+        && let Some(block) = sim
+            .registry
+            .blocks
+            .iter()
+            .find(|b| b.id == sim.world.block(hit.pos))
+    {
+        let meta = sim.world.meta(hit.pos);
+        let id = block.id;
+        target.gap();
+        target.line("Looking at:");
+        target.line(stack_name(ctx.assets, id, i16::from(meta)));
+        let key = super::stack_key(ctx.assets, id, i16::from(meta))
+            .map_or_else(|| block.translation_key.clone(), |(key, _)| key);
+        target.line(key);
+        target.line(format!("{} [{id}:{meta}]", block.namespace_id));
+        if compass {
+            let BlockPos { x, y, z } = hit.pos;
+            target.line(format!("[{x}, {y}, {z}]"));
+        }
+        let harvest = bta_world::inventory::MiningProperties::for_block(
+            &sim.registry,
+            id,
+            sim.inventory.held(),
+        )
+        .harvestable;
+        target.line(format!("Harvest: {harvest}"));
+        if clock {
+            target.line(light(hit.pos.offset(hit.face)));
+        }
+        let (signal, direct, strength) = sim.world.block_signal(hit.pos, hit.face.opposite());
+        target.line(format!("Signal: {signal}"));
+        target.line(format!("Direct signal: {direct}"));
+        if let Some(strength) = strength {
+            target.line(format!("Signal strength: {strength}"));
+        }
+        if let Some(properties) = sim.registry.block_props(id) {
+            for tag in &properties.tags {
+                target.line(tag.to_ascii_lowercase());
+            }
         }
     }
-    let right_y0 = if side_by_side {
-        2.0 * fs
-    } else {
-        2.0 * fs + (left.len() as f32 + 1.0) * line
-    };
-    let screen_w = ui.w;
-    for (i, (l, w)) in right.iter().zip(&rws).enumerate() {
-        let x = if side_by_side {
-            screen_w - w * fs - 2.0 * fs
-        } else {
-            2.0 * fs
-        };
-        draw(l, *w, x, right_y0 + i as f32 * line);
+
+    // HudIngame batches the two columns' rectangles before drawing either column's text.
+    let text = [(right, true), (left, false), (target, true)]
+        .into_iter()
+        .flat_map(|(column, right)| column.lines.into_iter().map(move |line| (line, right)))
+        .map(|((y, text), right)| {
+            let width = ui.width(&text).ceil();
+            let x = if right { ui.lw - width - 2.0 } else { 2.0 };
+            (x, y, width, text)
+        })
+        .collect::<Vec<_>>();
+    for (x, y, width, _) in &text {
+        ui.fill([x - 1.0, y - 1.0, width + 2.0, 10.0], [51, 51, 51, 153]);
+    }
+    for (x, y, _, text) in text {
+        ui.text_flat(x, y, &text, WHITE);
     }
 }
 
-fn facing(yaw: f32) -> &'static str {
-    match (((yaw.rem_euclid(360.0) + 45.0) / 90.0) as i32) % 4 {
-        0 => "south (+Z)",
-        1 => "west (-X)",
-        2 => "north (-Z)",
-        _ => "east (+X)",
+fn video_memory(device: &std::path::Path) -> Option<(u64, u64)> {
+    let read = |name| {
+        std::fs::read_to_string(device.join(name))
+            .ok()?
+            .trim()
+            .parse::<u64>()
+            .ok()
+    };
+    let total = read("mem_info_vram_total")?;
+    let used = read("mem_info_vram_used")?;
+    let mib = 1024 * 1024;
+    Some((total.saturating_sub(used) / mib, total / mib))
+}
+
+struct DebugColumn {
+    y: f32,
+    lines: Vec<(f32, String)>,
+}
+
+impl Default for DebugColumn {
+    fn default() -> Self {
+        Self {
+            y: 3.0,
+            lines: Vec::new(),
+        }
     }
+}
+
+impl DebugColumn {
+    fn gap(&mut self) {
+        self.y += 6.0;
+    }
+
+    fn line(&mut self, text: impl Into<String>) {
+        self.lines.push((self.y, text.into()));
+        self.y += 10.0;
+    }
+}
+
+fn java_round(value: f32) -> i32 {
+    (f64::from(value) + 0.5).floor() as i32
+}
+
+fn facing_key(yaw: f32) -> &'static str {
+    [
+        "direction.south",
+        "direction.west",
+        "direction.north",
+        "direction.east",
+    ][java_round(yaw * 4.0 / 360.0).rem_euclid(4) as usize]
 }
 
 fn biome_key_at(sim: &Sim, p: BlockPos) -> Option<String> {
@@ -533,10 +649,6 @@ fn biome_key_at(sim: &Sim, p: BlockPos) -> Option<String> {
         .iter()
         .find(|(_, v)| **v == i32::from(id))
         .map(|(k, _)| k.clone())
-}
-
-fn biome_at(sim: &Sim, p: BlockPos) -> Option<String> {
-    biome_key_at(sim, p).map(|k| short_world_type(&k).to_string())
 }
 
 fn biome_display_name(sim: &Sim, assets: &PreparedAssets, p: BlockPos) -> Option<String> {
@@ -583,10 +695,7 @@ fn format_floor10(v: f64) -> String {
     format!("{scaled:.1}")
 }
 
-fn weather_label_key(weather: Weather, default: Weather) -> Option<&'static str> {
-    if weather == default {
-        return None;
-    }
+fn weather_label_key(weather: Weather) -> Option<&'static str> {
     Some(match weather {
         Weather::Clear => "weather.overworld.clear.name",
         Weather::Rain => "weather.overworld.rain.name",
@@ -668,7 +777,10 @@ fn draw_info_overlay(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
     }
     if show_calendar && on[5] {
         let default = Weather::default_for(sim.world.generator.world_type);
-        if let Some(key) = weather_label_key(sim.weather().current, default) {
+        let current = sim.weather().current;
+        if current != default
+            && let Some(key) = weather_label_key(current)
+        {
             lines.push((
                 ctx.assets.lang.translate(key).to_owned(),
                 color([255, 128, 255, 255]),
@@ -698,13 +810,13 @@ mod tests {
 
     #[test]
     fn weather_overlay_uses_localization_and_skips_the_world_default() {
-        assert_eq!(weather_label_key(Weather::Clear, Weather::Clear), None);
+        assert_eq!(weather_label_key(Weather::Nether), None);
         assert_eq!(
-            weather_label_key(Weather::HellClear, Weather::HellClear),
-            None
+            weather_label_key(Weather::HellClear),
+            Some("weather.overworld.hell.clear.name")
         );
         assert_eq!(
-            weather_label_key(Weather::BloodRain, Weather::HellClear),
+            weather_label_key(Weather::BloodRain),
             Some("weather.overworld.rain.blood.name")
         );
     }
@@ -731,11 +843,11 @@ mod tests {
 
     #[test]
     fn facing_names() {
-        assert_eq!(facing(0.0), "south (+Z)");
-        assert_eq!(facing(90.0), "west (-X)");
-        assert_eq!(facing(180.0), "north (-Z)");
-        assert_eq!(facing(270.0), "east (+X)");
-        assert_eq!(facing(359.0), "south (+Z)");
+        assert_eq!(facing_key(0.0), "direction.south");
+        assert_eq!(facing_key(90.0), "direction.west");
+        assert_eq!(facing_key(180.0), "direction.north");
+        assert_eq!(facing_key(270.0), "direction.east");
+        assert_eq!(facing_key(359.0), "direction.south");
     }
 
     #[test]

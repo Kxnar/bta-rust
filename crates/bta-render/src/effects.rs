@@ -62,6 +62,7 @@ pub enum ParticleKind {
     },
     Smoke,
     LargeSmoke,
+    RedstoneDust { stage: u8 },
     AshMote,
     DeathPuff,
     SlimeChunk {

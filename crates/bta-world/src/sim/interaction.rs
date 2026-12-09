@@ -216,7 +216,7 @@ impl Sim {
     }
     pub(super) fn mine(&mut self, hit: RaycastHit, opening_hit: bool, events: &mut Vec<SimEvent>) {
         let p = hit.pos;
-        let id = self.world.block(p);
+        let mut id = self.world.block(p);
         if opening_hit
             && !self
                 .inventory
@@ -225,7 +225,7 @@ impl Sim {
         {
             self.harvest_foliage(p);
         }
-        let data = self.world.meta(p);
+        let mut data = self.world.meta(p);
         let h = self.world.blocks.hardness(id);
         if h < 0. && !self.player.creative {
             self.mining = None;
@@ -257,15 +257,24 @@ impl Sim {
                 )
         };
         let instant = strength >= 1.;
-        let same_target = self.mining.filter(|s| s.pos == p && s.block == id);
+        let same_target = self.mining.filter(|s| {
+            s.pos == p && crate::redstone::unlit_ore_id(s.block) == crate::redstone::unlit_ore_id(id)
+        });
         if !instant
             && (opening_hit || same_target.is_none() && !(590..=599).contains(&id))
-            && !self
+        {
+            self.activate_redstone_ore(p, id);
+            if !self
                 .inventory
                 .held()
                 .is_some_and(|item| crate::inventory::prevents_attack_interaction(item.id))
-        {
-            self.operate_toggle(p, id, data);
+            {
+                self.operate_toggle(p, id, data);
+            }
+            if crate::redstone::REDSTONE_ORE.contains(&id) {
+                id = self.world.block(p);
+                data = self.world.meta(p);
+            }
         }
         let progress = same_target.map_or(0., |s| s.progress) + strength;
         if !instant && progress <= 1. {
@@ -514,6 +523,41 @@ impl Sim {
             return true;
         }
         let can_use_tile = !self.player.crouched || !carrying && self.inventory.held().is_none();
+        if can_use_tile
+            && (crate::redstone::REDSTONE_ORE.contains(&id)
+                || crate::redstone::GLOWING_REDSTONE_ORE.contains(&id))
+        {
+            let block_item = self.inventory.held().is_some_and(|stack| {
+                self.registry
+                    .items
+                    .iter()
+                    .find(|item| item.id == stack.id)
+                    .map_or(stack.id < 16384, |item| item.is_block_item)
+            });
+            if !block_item {
+                self.player.swing_arm();
+                let at = DVec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z));
+                let pitch = 0.8 + self.drop_rng.next_float() * 0.1;
+                let step = if matches!(id, 394 | 404) {
+                    "step.permafrost"
+                } else {
+                    "step.stone"
+                };
+                for (key, volume, pitch) in [
+                    (step, 1., pitch),
+                    ("random.fizz", 0.1, 2.),
+                    ("random.fizz", 0.1, 1.4),
+                ] {
+                    events.push(SimEvent::WorldSound {
+                        key,
+                        at,
+                        volume,
+                        pitch,
+                    });
+                }
+            }
+            self.activate_redstone_ore(p, id);
+        }
         if can_use_tile && self.use_block_attachment(p, id, meta) {
             return true;
         }
