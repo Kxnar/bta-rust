@@ -258,11 +258,10 @@ impl Sim {
         };
         let instant = strength >= 1.;
         let same_target = self.mining.filter(|s| {
-            s.pos == p && crate::redstone::unlit_ore_id(s.block) == crate::redstone::unlit_ore_id(id)
+            s.pos == p
+                && crate::redstone::unlit_ore_id(s.block) == crate::redstone::unlit_ore_id(id)
         });
-        if !instant
-            && (opening_hit || same_target.is_none() && !(590..=599).contains(&id))
-        {
+        if !instant && (opening_hit || same_target.is_none() && !(590..=599).contains(&id)) {
             self.activate_redstone_ore(p, id);
             if !self
                 .inventory
