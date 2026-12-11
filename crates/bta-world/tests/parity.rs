@@ -65,7 +65,11 @@ fn redstone_ore_click_walk_dust_and_expiry_match_java() {
                 _ => None,
             })
             .collect();
-        let step = if id == 394 { "step.permafrost" } else { "step.stone" };
+        let step = if id == 394 {
+            "step.permafrost"
+        } else {
+            "step.stone"
+        };
         assert_eq!(sounds, [step, "random.fizz", "random.fizz"]);
         dust(&mut sim, &mut rust);
         let glowing = sim.world.block(pos);
@@ -77,10 +81,16 @@ fn redstone_ore_click_walk_dust_and_expiry_match_java() {
         sim.player.walk_dist = 2.1;
         let events = sim.step(InputFrame::default()).unwrap();
         assert!(
-            events.iter().any(|e| matches!(e, SimEvent::Footstep { pos: p, .. } if *p == pos))
+            events
+                .iter()
+                .any(|e| matches!(e, SimEvent::Footstep { pos: p, .. } if *p == pos))
         );
         let walked_dust = sim.drain_particles();
-        assert!(walked_dust.iter().all(|p| p.kind == ParticleKind::RedstoneDust));
+        assert!(
+            walked_dust
+                .iter()
+                .all(|p| p.kind == ParticleKind::RedstoneDust)
+        );
         while sim.world.block(pos) == glowing {
             assert!(sim.ticks < 210);
             sim.step(InputFrame::default()).unwrap();

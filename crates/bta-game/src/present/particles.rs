@@ -608,9 +608,7 @@ impl ParticleSystem {
                     // Smoke and redstone dust grow during the opening fraction.
                     ParticleKind::Smoke
                     | ParticleKind::LargeSmoke
-                    | ParticleKind::RedstoneDust { .. } => {
-                        l.size * (age * 32.0).clamp(0.0, 1.0)
-                    }
+                    | ParticleKind::RedstoneDust { .. } => l.size * (age * 32.0).clamp(0.0, 1.0),
                     _ => l.size,
                 };
                 let mut color = l.color;
