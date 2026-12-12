@@ -680,7 +680,7 @@ impl Sim {
                     );
                     data.insert("hasRemovedBlock".into(), bta_core::nbt::NbtTag::Byte(1));
                 }
-                OVERLAY_PEBBLES if !self.has_pebble_support(p) => {
+                OVERLAY_PEBBLES if !self.full_support_below(p) => {
                     let count = u16::from(self.world.meta(p)) + 1;
                     self.world.set_block(p, AIR, 0);
                     self.drop_stack(

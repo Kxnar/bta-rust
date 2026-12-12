@@ -50,6 +50,7 @@ pub(crate) fn placed_block(reg: &RegistryBundle, id: u16) -> Option<u16> {
         16483 => Some(610),
         16531 => Some(611),
         16484 => Some(crate::ids::REPEATER_IDLE),
+        16524 => Some(512),
         crate::ids::DOOR_OAK => Some(590),
         16458 => Some(592),
         16532 => Some(594),

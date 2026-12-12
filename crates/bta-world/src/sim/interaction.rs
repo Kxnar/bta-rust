@@ -458,8 +458,9 @@ impl Sim {
                         self.ticks + if matches!(id, 471 | 472) { 10 } else { 20 },
                     );
                     self.switch_sounds.push((p, true));
+                    return true;
                 }
-                return true;
+                return false;
             }
             90 | 91 => {
                 let direction = ((self.player.yaw * 4.0 / 360.0 + 0.5).floor() as i32 & 3) as u8;
@@ -744,7 +745,7 @@ impl Sim {
             }
             count + 1
         } else if self.world.blocks.is_replaceable(self.world.block(pos))
-            && self.has_pebble_support(pos)
+            && self.full_support_below(pos)
         {
             0
         } else {
@@ -874,6 +875,10 @@ impl Sim {
             return;
         }
         if !self.can_place_inside(q)
+            || (matches!(id, 510..=512 | 540..=542 | OVERLAY_PEBBLES)
+                && !self.full_support_below(q))
+            || (id == REDSTONE_WIRE && !self.center_supported(q, Direction::Down))
+            || (redstone::plate(id) && !self.center_supported(q, hit.face.opposite()))
             || (id == SUGARCANE && !self.cane_can_stay(q))
             || (id == CACTUS && !self.cactus_can_stay(q))
             || (id == 874 && !self.jar_has_support(q))
@@ -934,7 +939,7 @@ impl Sim {
                 REDSTONE_TORCH_ACTIVE | REDSTONE_TORCH_IDLE | LEVER_COBBLE_STONE
             ) || block_props::is_button(id) =>
             {
-                if !self.world.blocks.is_solid(self.world.block(p)) {
+                if !self.center_supported(q, hit.face.opposite()) {
                     return;
                 }
                 let side = match hit.face {

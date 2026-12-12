@@ -316,6 +316,7 @@ struct Properties {
     solid: bool,
     material_solid: bool,
     material_blocks_motion: bool,
+    normal_cube: bool,
     opaque: bool,
     collidable: bool,
     liquid: bool,
@@ -336,6 +337,7 @@ const CUBE: Properties = Properties {
     solid: true,
     material_solid: true,
     material_blocks_motion: true,
+    normal_cube: true,
     opaque: true,
     collidable: true,
     liquid: false,
@@ -491,8 +493,8 @@ impl BlockTable {
             }
         }
         for id in [
-            450, 460, 461, 490, 491, 492, 493, 510, 511, 540, 541, 542, 690, 691, 710, 711, 713,
-            714,
+            450, 460, 461, 490, 491, 492, 493, 510, 511, 512, 540, 541, 542, 690, 691, 710, 711,
+            713, 714,
         ] {
             let p = &mut entries[id];
             p.opaque = false;
@@ -503,7 +505,7 @@ impl BlockTable {
             p.absorption = 0;
         }
         entries[450].bounds[4] = 0.0625;
-        for id in [510, 511, 540, 541, 542] {
+        for id in [510, 511, 512, 540, 541, 542] {
             entries[id].bounds[4] = 0.125;
         }
         entries[820].emission = 15;
@@ -511,6 +513,16 @@ impl BlockTable {
         entries[610].bounds[4] = 0.5625;
         entries[700].bounds[4] = 0.9375;
         entries[700].opaque = false;
+        for (id, p) in entries.iter_mut().enumerate() {
+            p.normal_cube = p.opaque && p.solid && !is_stairs(id as u16);
+            if crate::redstone::plate(id as u16) || is_button(id as u16) {
+                p.normal_cube = false;
+                p.opaque = false;
+                p.collidable = false;
+                p.solid = false;
+                p.absorption = 0;
+            }
+        }
         for b in &reg.blocks {
             // BTA isCollidable includes selectable fluids and nonblocking decorations.
             let collidable = b.is_collidable
@@ -531,6 +543,19 @@ impl BlockTable {
                 solid,
                 material_solid: material.map_or(solid, |p| p.is_solid),
                 material_blocks_motion: material.map_or(solid, |p| p.blocks_motion),
+                normal_cube: b.is_cube_shaped
+                    && b.is_solid_render
+                    && material.is_none_or(|p| p.blocks_motion)
+                    && !matches!(
+                        b.material.as_str(),
+                        "leaves"
+                            | "glass"
+                            | "explosive"
+                            | "ice"
+                            | "top_snow"
+                            | "top_ash"
+                            | "cactus"
+                    ),
                 opaque: b.is_solid_render,
                 collidable,
                 liquid: b.is_liquid,
@@ -600,6 +625,13 @@ impl BlockTable {
     }
     pub(crate) fn material_blocks_motion(&self, id: u16) -> bool {
         self.props(id).material_blocks_motion
+    }
+    pub(crate) fn is_normal_cube(&self, id: u16, meta: u8) -> bool {
+        if is_slab(id) {
+            meta & 3 == 1
+        } else {
+            self.props(id).normal_cube
+        }
     }
     pub fn is_opaque(&self, id: u16) -> bool {
         self.props(id).opaque
