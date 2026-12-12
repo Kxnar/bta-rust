@@ -42,6 +42,9 @@ target/debug/bta-rust launcher
 `prepare` finds the client under `$XDG_DATA_HOME/PrismLauncher` on its own; pass
 `--source` with a `.jar`, `.mmc.zip` or instance directory otherwise.
 
+See the [command line guide](docs/cli.md) for world imports, headless runs,
+scenarios and benchmarks.
+
 Linking is the slowest part of an incremental build. If you have
 [mold](https://github.com/rui314/mold) installed you can opt in without touching
 the repository:
@@ -187,5 +190,16 @@ Any new per-frame input belongs in `Frame` (`FrameCamera`, `FrameWorld` or
 
 ## License
 
-By contributing you agree that your contributions are dual licensed under the
-MIT and Apache 2.0 licenses, as described in the README.
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+Unless you explicitly state otherwise, any contribution intentionally submitted
+for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
+dual licensed as above, without any additional terms or conditions.
+
+Minecraft is a trademark of Mojang Studios. Better than Adventure! is developed
+by its own team. This project is not affiliated with either.
