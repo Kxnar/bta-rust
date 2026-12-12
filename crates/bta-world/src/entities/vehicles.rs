@@ -127,6 +127,11 @@ impl Entity<WorldEntityKind> {
             };
         self.velocity *= if rider.is_some() { 0.997 } else { 0.96 };
         if self.original.get("Type") == Some(&Tag::Int(2)) {
+            // RAIL-07: EntityMinecart.readAdditionalData also accepts a short
+            // Fuel tag from older saves.
+            if let Some(&Tag::Short(fuel)) = self.original.get("Fuel") {
+                self.original.insert("Fuel".into(), Tag::Int(fuel.into()));
+            }
             let push = |k| match self.original.get(k) {
                 Some(Tag::Double(v)) => *v,
                 _ => 0.,
@@ -155,9 +160,10 @@ impl Entity<WorldEntityKind> {
                 } else {
                     Direction::West
                 };
-                if w.blocks.is_solid(w.block(p.offset(d))) {
+                // RAIL-04: BlockLogic.canBoostMinecarts needs a normal cube.
+                if crate::redstone::normal_cube(w, p.offset(d)) {
                     self.velocity = unit * 0.02;
-                } else if w.blocks.is_solid(w.block(p.offset(d.opposite()))) {
+                } else if crate::redstone::normal_cube(w, p.offset(d.opposite())) {
                     self.velocity = unit * (-0.02);
                 }
             }

@@ -188,6 +188,7 @@ impl Sim {
                 if fuel > 0 {
                     let n = match data.get("Fuel") {
                         Some(Tag::Int(n)) => *n,
+                        Some(&Tag::Short(n)) => n.into(),
                         _ => 0,
                     };
                     data.insert(

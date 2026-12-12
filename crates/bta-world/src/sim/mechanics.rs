@@ -69,6 +69,12 @@ impl Sim {
                 self.update_matcher(p, id);
                 return;
             }
+            542 => {
+                if m & 8 != 0 {
+                    self.check_detector(p, m, now);
+                }
+                return;
+            }
             // BlockLogicOreRedstone.updateTick: lit ore goes dark.
             400..=404 => id - 10,
             id if crate::redstone::plate(id) => {
@@ -482,6 +488,26 @@ impl Sim {
             self.world.set_block(p, id + 10, self.world.meta(p));
         }
     }
+    /// `BlockLogicRailDetector.checkForMinecart` (RED-10): carts count only
+    /// inside the block inset by 1/8, and a detection rechecks 20 ticks on.
+    pub(super) fn check_detector(&mut self, p: BlockPos, m: u8, base: u64) {
+        let inset = 0.125;
+        let area = Aabb {
+            min_x: p.x as f64 + inset,
+            min_y: p.y as f64 + inset,
+            min_z: p.z as f64 + inset,
+            max_x: (p.x + 1) as f64 - inset,
+            max_y: (p.y + 1) as f64 - inset,
+            max_z: (p.z + 1) as f64 - inset,
+        };
+        let present = self.entities.cart_in(area);
+        if present != (m & 8 != 0) {
+            self.world.set_block(p, 542, m ^ 8);
+        }
+        if present {
+            self.schedule_tick(p, 542, base + 20);
+        }
+    }
     pub(super) fn update_sensors(&mut self) {
         for p in self.world.triggers.iter().copied().collect::<Vec<_>>() {
             let id = self.world.block(p);
@@ -573,11 +599,10 @@ impl Sim {
                 if m & 1 == 0 {
                     self.update_plate(p, id, m, self.ticks.saturating_sub(1));
                 }
-            } else if id == 542 {
-                let on = self.entities.cart_in(area);
-                if on != (m & 8 != 0) {
-                    self.world.set_block(p, id, m ^ 8);
-                }
+            } else if id == 542 && m & 8 == 0 && self.entities.cart_in(area) {
+                // BlockLogicRailDetector.onEntityCollision checks only while
+                // unpowered; a powered rail rechecks on its scheduled update.
+                self.check_detector(p, m, self.ticks.saturating_sub(1));
             }
         }
     }

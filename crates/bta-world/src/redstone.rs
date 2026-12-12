@@ -315,46 +315,48 @@ pub fn piston_push_length(w: &World, base: BlockPos, dir: Direction) -> Option<u
     None
 }
 
-/// Follow each end of a straight or ascending powered rail for eight rail links.
+/// `BlockLogicRail` powered-rail input: a signal at the rail or above it, or
+/// a chain of powered rails (each with its power bit set) along the same
+/// axis that reaches one within eight links.
 pub(crate) fn rail_powered(w: &World, p: BlockPos) -> bool {
-    let source = |q: BlockPos| powered(w, q) || powered(w, q.offset(Direction::Up));
-    if source(p) {
-        return true;
+    rail_source(w, p) || [true, false].into_iter().any(|forward| rail_chain(w, p, forward, 0))
+}
+fn rail_source(w: &World, p: BlockPos) -> bool {
+    powered(w, p) || powered(w, p.offset(Direction::Up))
+}
+/// Rail axis: `Some(true)` along X, `Some(false)` along Z.
+fn rail_axis(m: u8) -> Option<bool> {
+    match m & 7 {
+        1..=3 => Some(true),
+        0 | 4 | 5 => Some(false),
+        _ => None,
     }
-    let along_x = matches!(w.meta(p) & 7, 1..=3);
-    let ends = if along_x {
-        [Direction::West, Direction::East]
-    } else {
-        [Direction::North, Direction::South]
+}
+/// `BlockLogicRail.isConnectedPoweredRail1/2` (RAIL-05).
+fn rail_chain(w: &World, p: BlockPos, forward: bool, distance: u8) -> bool {
+    if distance >= 8 {
+        return false;
+    }
+    let m = w.meta(p) & 7;
+    let axis = rail_axis(m);
+    let dir = match (axis == Some(true), forward) {
+        (true, true) => Direction::East,
+        (true, false) => Direction::West,
+        (false, true) => Direction::South,
+        (false, false) => Direction::North,
     };
-    ends.into_iter().any(|dir| {
-        let mut cursor = p;
-        for _ in 0..8 {
-            let rises = matches!(
-                (w.meta(cursor) & 7, dir),
-                (2, Direction::East)
-                    | (3, Direction::West)
-                    | (4, Direction::North)
-                    | (5, Direction::South)
-            );
-            let ahead = cursor.offset(dir);
-            let q = if rises {
-                ahead.offset(Direction::Up)
-            } else {
-                ahead
-            };
-            let Some(next) = [q, q.offset(Direction::Down)]
-                .into_iter()
-                .find(|&r| w.block(r) == 541 && matches!(w.meta(r) & 7, 1..=3) == along_x)
-            else {
-                return false;
-            };
-            if source(next) {
-                return true;
-            }
-            cursor = next;
-        }
-        false
+    let rises = matches!(
+        (m, dir),
+        (2, Direction::East) | (3, Direction::West) | (4, Direction::North) | (5, Direction::South)
+    );
+    let ahead = p.offset(dir);
+    let next = if rises { ahead.offset(Direction::Up) } else { ahead };
+    [next, next.offset(Direction::Down)].into_iter().any(|q| {
+        let n = w.meta(q);
+        w.block(q) == 541
+            && !matches!((axis, rail_axis(n)), (Some(a), Some(b)) if a != b)
+            && n & 8 != 0
+            && (rail_source(w, q) || rail_chain(w, q, forward, distance + 1))
     })
 }
 pub(crate) fn place_track(w: &mut World, p: BlockPos) {

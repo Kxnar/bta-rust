@@ -578,6 +578,30 @@ impl Sim {
                 );
             }
             TORCH_COAL | REDSTONE_TORCH_IDLE | REDSTONE_TORCH_ACTIVE => self.torch_support(q, id),
+            // RAIL-02: BlockLogicRail.onNeighborChanged drops a rail without
+            // a floor and flattens a slope whose upper end lost support.
+            540..=542 => {
+                let solid = |w: &World, d: Direction| w.blocks.is_solid(w.block(q.offset(d)));
+                if !solid(&self.world, Direction::Down) {
+                    self.world.set_block(q, AIR, 0);
+                    self.drop_mined_item(q, ItemStack::new(id, 1));
+                    return;
+                }
+                let m = self.world.meta(q);
+                let shape = if id == 540 { m & 15 } else { m & 7 };
+                let high = match shape {
+                    2 => Some(Direction::East),
+                    3 => Some(Direction::West),
+                    4 => Some(Direction::North),
+                    5 => Some(Direction::South),
+                    _ => None,
+                };
+                if let Some(d) = high
+                    && !solid(&self.world, d)
+                {
+                    self.world.set_block(q, id, u8::from(shape <= 3));
+                }
+            }
             // BlockLogicMatcher.onNeighborChanged and onPlaced*.
             crate::redstone::MATCHER | crate::redstone::MATCHER_ACTIVE => {
                 self.schedule_tick(q, id, base + 2)
