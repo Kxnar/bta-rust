@@ -430,9 +430,9 @@ impl ClientEffects {
         std::mem::take(&mut self.cues)
     }
 
-    /// `timeInPortal` 0..=1; BTA teleports once it reaches 1.
-    pub(crate) fn portal_time(&self) -> f32 {
-        self.portal
+    /// `PlayerLocal`'s `random.nextFloat() * 0.4 + 0.8` portal sound pitch.
+    pub(crate) fn portal_sound_pitch(&mut self) -> f32 {
+        self.particles.rng().next_float() * 0.4 + 0.8
     }
 
     /// `HudIngame.renderVignette`: converge 1% per rendered frame toward `1 - brightness`.
@@ -451,8 +451,6 @@ impl ClientEffects {
     pub(crate) fn reset_world_state(&mut self) {
         self.particles.clear();
         self.bolts.clear();
-        self.portal = 0.0;
-        self.prev_portal = 0.0;
     }
 
     /// Advance one 20 Hz game tick after `sim.step` produced `events`.
@@ -460,7 +458,6 @@ impl ClientEffects {
         let p = &sim.player;
         self.prev_pos = self.pos;
         self.pos = p.position;
-        self.prev_portal = self.portal;
         self.prev_limb_swing = self.limb_swing;
         self.prev_limb_amount = self.limb_amount;
         self.prev_body_yaw = self.body_yaw;
@@ -534,15 +531,15 @@ impl ClientEffects {
             self.fire_ticks = 0;
         }
         self.fire_ticks = self.fire_ticks.saturating_sub(1);
+        // `timeInPortal` lives in the simulation (PORTAL-01); the trigger sound
+        // plays when a charge starts from zero.
+        self.portal = sim.time_in_portal;
+        self.prev_portal = sim.prev_time_in_portal;
+        if sim.portal_charging() && self.prev_portal == 0.0 {
+            let pitch = self.portal_sound_pitch();
+            self.cues.push(SoundCue::ui("portal.trigger", 1.0, pitch));
+        }
         if self.ids.portal.contains(&feet_id) || self.ids.portal.contains(&eye_id) {
-            if self.portal == 0.0 {
-                self.cues.push(SoundCue::ui(
-                    "portal.trigger",
-                    1.0,
-                    self.particles.rng().next_float() * 0.4 + 0.8,
-                ));
-            }
-            self.portal = (self.portal + 0.0125).min(1.0);
             // BlockPortal's ambient hum while standing in the portal.
             if self.portal_ticks.is_multiple_of(80) {
                 let pitch = self.sound_rng.next_float() * 0.4 + 0.8;
@@ -551,7 +548,6 @@ impl ClientEffects {
             }
             self.portal_ticks += 1;
         } else {
-            self.portal = (self.portal - 0.05).max(0.0);
             self.portal_ticks = 0;
         }
         let now_in_water = p.touches_water(&sim.world);

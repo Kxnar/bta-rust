@@ -123,9 +123,6 @@ impl Sim {
         self.entities.retain_chunks(keep);
         Ok(unloaded)
     }
-    pub fn take_portal_destination(&mut self) -> Option<portal::PortalDestination> {
-        self.portal_request.take()
-    }
     /// Switch a saved simulation to the requested portal exit after checkpointing
     /// its current dimension. The caller may adjust the scaled position to the
     /// exit portal before passing it here.
@@ -168,7 +165,9 @@ impl Sim {
         self.seasons = kind.season_config().state(self.seasons.time);
         self.weather_manager = weather;
         self.dimension = dimension;
-        self.portal_cooldown = 10;
+        // Minecraft.usePortal keeps the player's portal timers; only the
+        // pending request is consumed.
+        self.in_portal = false;
         self.portal_request = None;
         self.fog_brightness = Default::default();
         self.clouds = atmosphere::Clouds::new(self.world.generator.seed);

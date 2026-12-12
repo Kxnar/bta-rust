@@ -30,12 +30,25 @@ pub(super) fn enough_light(c: &Area, p: IVec3) -> bool {
 }
 
 pub(super) fn scatter(c: &mut Area, r: &mut JavaRandom, height: i32, ids: &[u16], count: i32) {
-    scatter_patch(c, r, height, ids, count, false);
+    scatter_patch(c, r, height, height, ids, count, false);
+}
+/// GEN-02: ChunkDecoratorNetherB173 draws mushroom origins from `nextInt(128)`, but
+/// WorldFeatureFlowers itself only stops at the 256-block world ceiling, not
+/// at the 128-block generation height.
+pub(super) fn scatter_unbounded(
+    c: &mut Area,
+    r: &mut JavaRandom,
+    height: i32,
+    ids: &[u16],
+    count: i32,
+) {
+    scatter_patch(c, r, height, 256, ids, count, false);
 }
 fn scatter_patch(
     c: &mut Area,
     r: &mut JavaRandom,
     height: i32,
+    limit: i32,
     ids: &[u16],
     count: i32,
     tall_cane: bool,
@@ -116,7 +129,7 @@ fn scatter_patch(
             }
             continue;
         }
-        if !c.in_view(p) || p.y <= 0 || p.y >= height || get(c, p) != AIR {
+        if !c.in_view(p) || p.y <= 0 || p.y >= limit || get(c, p) != AIR {
             continue;
         }
         let ground = p - IVec3::Y;
@@ -269,7 +282,7 @@ pub(super) fn populate(c: &mut Area, r: &mut JavaRandom, h: i32, b: i8) {
         _ => (0, 0, 0, 0, 0, 0),
     };
     if b == RAINFOREST {
-        scatter_patch(c, r, h, &[SUGARCANE], 20, true);
+        scatter_patch(c, r, h, h, &[SUGARCANE], 20, true);
     }
     for _ in 0..meadow {
         scatter(c, r, h, &[FLOWER_YELLOW, FLOWER_PINK, FLOWER_RED], 128);

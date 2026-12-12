@@ -297,7 +297,19 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
         spooner::grow(c, r, p, &t);
         return;
     }
-    // Fancy tree features validate the trunk before calling onTreeGrown on the soil.
+    // GEN-06: WorldFeatureTreeFancyRainforest.func_519_e calls onTreeGrown before
+    // checking the trunk, so a blocked rainforest tree still turns grass into dirt.
+    if matches!(t.crown, Rainforest) && matches!(ground, GRASS | 201 | GRASS_SCORCHED) {
+        c.set_notify(
+            p - IVec3::Y,
+            if ground == GRASS_SCORCHED {
+                DIRT_SCORCHED
+            } else {
+                DIRT
+            },
+        );
+    }
+    // The other fancy tree features validate the trunk before calling onTreeGrown.
     if matches!(t.crown, Branches | Eucalyptus | Rainforest)
         && let Some(y) = (0..t.height).find(|&dy| {
             let b = get(c, p + IVec3::Y * dy);

@@ -273,6 +273,22 @@ impl Entities {
         self.list.push(e);
         id
     }
+    /// Visit each dropped item stack with its collision box, then remove the
+    /// stacks the visitor emptied (`EntityItem.remove`).
+    pub(crate) fn visit_dropped(&mut self, mut f: impl FnMut(Aabb, &mut ItemStack)) {
+        let mut emptied = false;
+        for e in &mut self.list {
+            let bounds = e.bounds();
+            if let EntityKind::Dropped(item) = &mut e.state.kind {
+                f(bounds, item);
+                emptied |= item.count == 0;
+            }
+        }
+        if emptied {
+            self.list
+                .retain(|e| !matches!(e.state.kind, EntityKind::Dropped(item) if item.count == 0));
+        }
+    }
     pub(crate) fn clump_drops(&mut self, reg: &RegistryBundle) {
         let mut nearby = rustc_hash::FxHashMap::<(i32, i32, i32), Vec<usize>>::default();
         for i in 0..self.list.len() {

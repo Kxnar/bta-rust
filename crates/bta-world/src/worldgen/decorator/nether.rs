@@ -94,7 +94,10 @@ fn beta(c: &mut Area, seed: i64) {
             air += i32::from(b == AIR);
         }
         if rock == 4 && air == 1 {
-            c.set_notify(p, FLUID_LAVA_FLOWING);
+            // GEN-02: setBlockTypeNotify runs the immediate flowing update before
+            // the neighbor notifications; the explicit updateTick that follows
+            // finds a settled source and changes nothing.
+            c.place_flowing(p, FLUID_LAVA_FLOWING);
         }
     }
     let n = 1 + r.next_int_bounded(10);
@@ -105,7 +108,11 @@ fn beta(c: &mut Area, seed: i64) {
             let mut offset = |n| r.next_int_bounded(n) - r.next_int_bounded(n);
             let q = p + IVec3::new(offset(8), offset(4), offset(8));
             if get(c, q) == AIR && get(c, q - IVec3::Y) == 800 {
+                // GEN-02: WorldFeatureFireB173 uses setBlockTypeRaw, so no
+                // immediate fire tick rolls an age.
+                c.immediate_updates = false;
                 set(c, q, FIRE);
+                c.immediate_updates = true;
             }
         }
     }
@@ -122,7 +129,7 @@ fn beta(c: &mut Area, seed: i64) {
         }
     }
     for block in [MUSHROOM_BROWN, MUSHROOM_RED] {
-        plants::scatter(c, &mut r, 128, &[block], 64);
+        plants::scatter_unbounded(c, &mut r, 128, &[block], 64);
     }
 }
 pub(super) fn populate(c: &mut Area, world_seed: i64, noise: &Density) {

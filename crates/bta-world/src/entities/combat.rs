@@ -127,6 +127,42 @@ impl Entities {
         }
         closest
     }
+    pub(crate) fn is_pig(&self, id: u64) -> bool {
+        self.list
+            .iter()
+            .any(|e| e.state.id == id && e.state.kind == EntityKind::Passive(MobKind::Pig))
+    }
+    /// Remove an entity and return its save record (`World.setEntityDead`
+    /// before `Minecraft.usePortal` carries a mount to the other dimension).
+    pub(crate) fn take_record(&mut self, id: u64) -> Option<Tag> {
+        if let Some(i) = self.list.iter().position(|e| e.state.id == id) {
+            return Some(self.list.remove(i).save());
+        }
+        if let Some(i) = self.hostiles.iter().position(|e| e.state.id == id) {
+            return Some(self.hostiles.remove(i).save());
+        }
+        let i = self.extra.iter().position(|e| e.state.id == id)?;
+        Some(self.extra.remove(i).save_extra())
+    }
+    /// Load one saved record at `position` (`Entity.moveTo` then
+    /// `World.entityJoinedWorld`) and return its new runtime id.
+    pub(crate) fn load_at(&mut self, t: &Tag, position: DVec3) -> Option<u64> {
+        if !self.load(t) {
+            return None;
+        }
+        let id = self.next;
+        if let Some(e) = self.list.iter_mut().find(|e| e.state.id == id) {
+            e.state.position = position;
+            e.previous = None;
+        } else if let Some(e) = self.hostiles.iter_mut().find(|e| e.state.id == id) {
+            e.state.position = position;
+            e.previous = None;
+        } else if let Some(e) = self.extra.iter_mut().find(|e| e.state.id == id) {
+            e.state.position = position;
+            e.previous = None;
+        }
+        Some(id)
+    }
     pub(crate) fn data_mut(&mut self, id: u64) -> Option<&mut Compound> {
         if let Some(e) = self.list.iter_mut().find(|e| e.state.id == id) {
             Some(&mut e.original)

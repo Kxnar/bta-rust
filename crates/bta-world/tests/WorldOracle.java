@@ -440,6 +440,33 @@ class WorldOracle {
             output.printf("%d %d %d%n", strike[0], strike[1], strike[2]);
             return;
         }
+        if (args[0].equals("portal_partial")) {
+            // PORTAL-03/04: relight a frame whose top row already holds portal
+            // blocks, recolour it, then break one frame block.
+            for (int w = 0; w < 4; w++)
+                for (int h = 0; h < 5; h++)
+                    if (w == 0 || w == 3 || h == 0 || h == 4)
+                        world.setBlock(2, 20 + h, 2 + w, Blocks.OBSIDIAN.id());
+            world.setBlockAndMetadata(2, 23, 3, Blocks.PORTAL_NETHER.id(), 1);
+            world.setBlockAndMetadata(2, 23, 4, Blocks.PORTAL_NETHER.id(), 1);
+            world.setBlockWithNotify(2, 21, 3, Blocks.FIRE.id());
+            var logic = (net.minecraft.core.block.BlockLogicPortal) Blocks.PORTAL_NETHER.getLogic();
+            for (int w = 1; w <= 2; w++)
+                for (int h = 1; h <= 3; h++)
+                    output.printf("%d %d%n", world.getBlockId(2, 20 + h, 2 + w),
+                        world.getBlockMetadata(2, 20 + h, 2 + w));
+            logic.setColor(world, new TilePos(2, 22, 4), net.minecraft.core.util.helper.DyeColor.RED);
+            for (int w = 1; w <= 2; w++)
+                for (int h = 1; h <= 3; h++)
+                    output.printf("%d %d%n", world.getBlockId(2, 20 + h, 2 + w),
+                        world.getBlockMetadata(2, 20 + h, 2 + w));
+            world.setBlockWithNotify(2, 22, 2, 0);
+            for (int w = 1; w <= 2; w++)
+                for (int h = 1; h <= 3; h++)
+                    output.printf("%d %d%n", world.getBlockId(2, 20 + h, 2 + w),
+                        world.getBlockMetadata(2, 20 + h, 2 + w));
+            return;
+        }
         if (args[0].equals("portal")) {
             for (int axis = 0; axis < 2; axis++) {
                 final int z0 = 2 + axis * 6;
