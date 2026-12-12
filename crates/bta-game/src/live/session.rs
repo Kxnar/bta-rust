@@ -233,7 +233,7 @@ impl LiveApp {
             input.strafe = strafe;
             input.jump = jump;
             input.sneak = sneak;
-            input.sprint = sprint && forward > 0.0;
+            input.sprint = sprint;
             input.attack_held = lmb | std::mem::take(&mut s.attack_edge);
             let repeat = rmb && {
                 s.use_timer = s.use_timer.saturating_sub(1);
@@ -247,7 +247,7 @@ impl LiveApp {
         s.prev_pos = s.sim.player.position;
         let cfg = &self.launcher.config;
         s.fx.biome_water = cfg.option_switch("biome_water", true);
-        s.fx.sprinting = input.sprint && !input.sneak;
+        s.fx.sprinting = s.sim.player.sprinting;
         s.fx.fov_modification = cfg.option_switch("fov_modification", true);
         s.fx.screen_motion = cfg.option_switch("camera_shake", true);
         s.fx.player_sounds = crate::gui::player_hurt_sounds(cfg);

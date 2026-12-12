@@ -711,6 +711,7 @@ impl Sim {
             self.seated = None;
         }
         if !self.player.sleeping && self.seated.is_none() {
+            self.player.allow_sprinting = self.rule("allowSprinting");
             self.player.tick(&self.world, &input);
         }
         self.on_death();

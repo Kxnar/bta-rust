@@ -57,6 +57,16 @@ pub struct Player {
     pub(crate) invulnerable_ticks: u32,
     /// `Entity.tickCount`, counted from when the player joined.
     pub(crate) tick_count: u32,
+    /// `Entity.isSprinting()`, driven by `PlayerLocal.onLivingUpdate`.
+    pub sprinting: bool,
+    /// The `allowSprinting` game rule, set by the simulation each tick.
+    pub(crate) allow_sprinting: bool,
+    sprint_timer: u8,
+    /// `PlayerInput.moveForward` from the previous tick.
+    last_move_forward: f32,
+    /// `Player.speed` includes the sprint bonus from the end of the previous tick.
+    sprint_speed: bool,
+    horizontal_collision: bool,
     pub air_supply: i32,
     pub armor_points: i32,
     pub(crate) fire_ticks: u16,
@@ -107,6 +117,12 @@ impl Player {
             health: 20,
             invulnerable_ticks: 0,
             tick_count: 0,
+            sprinting: false,
+            allow_sprinting: false,
+            sprint_timer: 0,
+            last_move_forward: 0.,
+            sprint_speed: false,
+            horizontal_collision: false,
             air_supply: 300,
             armor_points: 0,
             fire_ticks: 0,
@@ -279,6 +295,34 @@ impl Player {
             !self.dead,
         )
     }
+    /// `PlayerLocal.onLivingUpdate`: a forward double-tap within seven ticks or the
+    /// sprint key starts a sprint on the ground; slowing below 0.8 forward, a
+    /// horizontal collision or the game rule stops it.
+    fn update_sprint(&mut self, input: &InputFrame) {
+        const FORWARD: f32 = 0.8;
+        // Player.onLivingUpdate set this tick's speed from last tick's sprint state.
+        self.sprint_speed = self.sprinting;
+        self.sprint_timer = self.sprint_timer.saturating_sub(1);
+        let was_forward = self.last_move_forward >= FORWARD;
+        // PlayerInput.tick: sneaking scales the forward input by 0.3.
+        let forward = input.forward.clamp(-1., 1.) * if self.crouched { 0.3 } else { 1. };
+        self.last_move_forward = forward;
+        let can_sprint = self.allow_sprinting;
+        if self.grounded && !was_forward && forward >= FORWARD && !self.sprinting && can_sprint {
+            if self.sprint_timer == 0 {
+                self.sprint_timer = 7;
+            } else {
+                self.sprinting = true;
+                self.sprint_timer = 0;
+            }
+        }
+        if self.grounded && can_sprint && input.sprint {
+            self.sprinting = true;
+        }
+        if self.sprinting && (forward < FORWARD || self.horizontal_collision || !can_sprint) {
+            self.sprinting = false;
+        }
+    }
     pub fn tick(&mut self, w: &World, input: &InputFrame) {
         self.prev_walk_dist = self.walk_dist;
         self.prev_bob_velocity = self.bob_velocity;
@@ -418,6 +462,8 @@ impl Player {
     fn move_player(&mut self, w: &World, input: &InputFrame) {
         self.yaw = (input.yaw.unwrap_or(self.yaw) + input.look_delta[0]).rem_euclid(360.);
         self.pitch = (input.pitch.unwrap_or(self.pitch) + input.look_delta[1]).clamp(-90., 90.);
+        // PlayerLocal decides sprinting before Player.onLivingUpdate updates sneaking.
+        self.update_sprint(input);
         let mut standing = self.bounds();
         standing.max_y = standing.min_y + 1.8;
         self.crouched = input.sneak && !self.flying
@@ -446,7 +492,7 @@ impl Player {
         } else {
             0.02
         };
-        let speed = if input.sprint && !self.crouched && !wet && !self.flying {
+        let speed = if self.sprint_speed && !wet && !self.flying {
             speed * 1.3
         } else {
             speed
@@ -487,7 +533,7 @@ impl Player {
                 self.velocity.y += 0.04;
             } else if self.grounded {
                 self.velocity.y = 0.42;
-                if input.sprint {
+                if self.sprinting {
                     self.velocity.x -= f64::from(sin * 0.2);
                     self.velocity.z += f64::from(cos * 0.2);
                 }
@@ -534,6 +580,7 @@ impl Player {
         self.position += movement.delta;
         self.grounded = movement.grounded;
         let horiz_collided = movement.delta.x != delta.x || movement.delta.z != delta.z;
+        self.horizontal_collision = horiz_collided;
         for i in 0..3 {
             if movement.delta[i] != self.velocity[i] {
                 self.velocity[i] = 0.;

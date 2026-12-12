@@ -262,7 +262,9 @@ impl Sim {
             }
             ["gamerule", name, rest @ ..] if rest.len() <= 1 => {
                 let default = match *name {
-                    "keepInventory" | "doInstantHealing" | "treecapitator" => false,
+                    "keepInventory" | "doInstantHealing" | "treecapitator" | "allowSprinting" => {
+                        false
+                    }
                     "allowSleeping"
                     | "mobGriefing"
                     | "doWeatherCycle"

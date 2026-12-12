@@ -204,3 +204,61 @@ fn peaceful_regenerates_health() {
     }
     assert_eq!(s.player.health, 13);
 }
+
+fn grounded_player() -> Sim {
+    let mut s = flat();
+    let ground = (0..64)
+        .rev()
+        .find(|&y| s.world.block(BlockPos { x: 8, y, z: 8 }) != AIR)
+        .unwrap();
+    s.player.position = DVec3::new(8.5, f64::from(ground + 1), 8.5);
+    s.player.grounded = true;
+    s
+}
+fn walk(s: &mut Sim, forward: f32, sprint: bool) {
+    let input = InputFrame {
+        forward,
+        sprint,
+        ..Default::default()
+    };
+    s.player.tick(&s.world, &input);
+}
+
+/// SIM-23: sprinting needs `allowSprinting` (off by default); then a forward
+/// double-tap or the sprint key starts it and letting go of forward stops it.
+#[test]
+fn sprinting_follows_the_game_rule_and_double_tap() {
+    let mut s = grounded_player();
+    walk(&mut s, 1., true);
+    assert!(!s.player.sprinting, "allowSprinting defaults to false");
+
+    s.player.allow_sprinting = true;
+    walk(&mut s, 1., true);
+    assert!(s.player.sprinting);
+    walk(&mut s, 0., false);
+    assert!(!s.player.sprinting);
+
+    // Double-tap forward: press, release, press again within seven ticks.
+    let mut s = grounded_player();
+    s.player.allow_sprinting = true;
+    walk(&mut s, 1., false);
+    assert!(!s.player.sprinting);
+    walk(&mut s, 0., false);
+    walk(&mut s, 1., false);
+    assert!(s.player.sprinting);
+    // Holding forward keeps the sprint without the key.
+    for _ in 0..5 {
+        walk(&mut s, 1., false);
+    }
+    assert!(s.player.sprinting);
+
+    // A slow second tap does nothing.
+    let mut s = grounded_player();
+    s.player.allow_sprinting = true;
+    walk(&mut s, 1., false);
+    for _ in 0..8 {
+        walk(&mut s, 0., false);
+    }
+    walk(&mut s, 1., false);
+    assert!(!s.player.sprinting);
+}
