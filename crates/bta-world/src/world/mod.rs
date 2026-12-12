@@ -295,6 +295,37 @@ impl World {
         self.section(p.section())
             .map_or(0, |s| s.get_block(x, y, z) & 0x3fff)
     }
+    /// Continue one chunk's random-tick draws (`updateBlocksAndPlayCaveSounds`)
+    /// up to the next block `wanted` accepts. `draw` counts the draws made so
+    /// far, with `per_section` of them in each of the sixteen sections. The
+    /// chunk is looked up once per call rather than once per draw.
+    pub(crate) fn next_random_tick(
+        &self,
+        c: ChunkPos,
+        per_section: i32,
+        draw: &mut i32,
+        lcg: &mut i32,
+        wanted: impl Fn(u16) -> bool,
+    ) -> Option<BlockPos> {
+        let chunk = self.chunks.get(&c);
+        while i64::from(*draw) < 16 * i64::from(per_section) {
+            let section = *draw / per_section;
+            *draw += 1;
+            *lcg = lcg.wrapping_mul(3).wrapping_add(1013904223);
+            let v = *lcg >> 2;
+            // The Java expression masks with (15 + section * 16).
+            let (x, y, z) = (v & 15, (v / 4096) & (15 + section * 16), (v / 256) & 15);
+            let id = chunk.map_or(0, |c| c.block(x as usize, y as usize, z as usize));
+            if wanted(id) {
+                return Some(BlockPos {
+                    x: c.x * 16 + x,
+                    y,
+                    z: c.z * 16 + z,
+                });
+            }
+        }
+        None
+    }
     pub fn meta(&self, p: BlockPos) -> u8 {
         let (x, y, z) = coords(p);
         self.section(p.section()).map_or(0, |s| s.get_meta(x, y, z))

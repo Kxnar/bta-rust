@@ -231,18 +231,15 @@ impl Sim {
                     }
                 }
             }
-            for section in 0..16 {
-                for _ in 0..random_ticks {
-                    self.random_lcg = self.random_lcg.wrapping_mul(3).wrapping_add(1013904223);
-                    let v = self.random_lcg >> 2;
-                    // The Java expression masks with (15 + section * 16).
-                    let p = BlockPos {
-                        x: c.x * 16 + (v & 15),
-                        y: (v / 4096) & (15 + section * 16),
-                        z: c.z * 16 + ((v / 256) & 15),
-                    };
-                    self.random_block(p);
-                }
+            let mut draw = 0;
+            while let Some(p) = self.world.next_random_tick(
+                c,
+                random_ticks,
+                &mut draw,
+                &mut self.random_lcg,
+                has_random_tick,
+            ) {
+                self.random_block(p);
             }
         }
     }
@@ -1144,6 +1141,35 @@ impl Sim {
                 .override_from_command(clear, None, None);
         }
     }
+}
+
+/// Whether [`Sim::random_block`] has a case for `id`; its match arms and this
+/// list must cover the same blocks.
+fn has_random_tick(id: u16) -> bool {
+    matches!(
+        id,
+        GRASS
+            | 201
+            | GRASS_SCORCHED
+            | CACTUS
+            | SUGARCANE
+            | ICE
+            | BLOCK_SNOW
+            | 721
+            | 690
+            | 691
+            | 700
+            | FIRE
+            | FIRE_COLD
+            | FIRE_SULFURIC
+            | FLUID_LAVA_STILL
+            | 825
+            | 240..=243
+            | 290..=300
+            | 310..=319
+            | MUSHROOM_RED
+            | MUSHROOM_BROWN
+    )
 }
 
 fn fire_burn_result(id: u16) -> u16 {
