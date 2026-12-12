@@ -371,6 +371,7 @@ pub(crate) fn run_headless(
     )?;
     streamer.flush(&mut sim, opts.render_distance)?;
     sim.settle_fog_brightness();
+    sim.settle_sky_darkness();
     let chunk_load_ms = ms_since(t);
     let tm = Instant::now();
     renderer.set_season(sim.seasons);

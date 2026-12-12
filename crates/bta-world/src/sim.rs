@@ -379,6 +379,10 @@ impl Sim {
         let [previous, current] = self.smoothed_sky_darkness;
         previous + (current - previous) * partial
     }
+    /// Skip the lightmap transition after a still capture jumps the clock.
+    pub fn settle_sky_darkness(&mut self) {
+        self.smoothed_sky_darkness = [f32::from(self.sky_darkness(1.)); 2];
+    }
     fn tick_smoothed_sky_darkness(&mut self) {
         let target = f32::from(self.sky_darkness(1.));
         let current = self.smoothed_sky_darkness[1];
