@@ -92,19 +92,15 @@ impl Sim {
         }
     }
 
-    pub(super) fn schedule_fluid(&mut self, p: BlockPos) -> bool {
-        // Changes from the preceding tick are delivered at the beginning of this tick.
-        self.schedule_fluid_from(p, self.ticks.saturating_sub(1))
-    }
-
-    fn schedule_fluid_from(&mut self, p: BlockPos, at: u64) -> bool {
+    /// Returns whether `p` holds a fluid, which schedules only while flowing.
+    pub(super) fn schedule_fluid_from(&mut self, p: BlockPos, at: u64) -> bool {
         let id = self.world.block(p);
         let Some(flowing) = flowing_id(id) else {
             return false;
         };
         if id == flowing {
             let deadline = at + self.fluid_delay(flowing);
-            self.fluid_ticks.entry((p, flowing)).or_insert(deadline);
+            self.schedule_tick(p, flowing, deadline);
         }
         true
     }

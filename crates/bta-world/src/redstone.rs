@@ -62,6 +62,15 @@ pub(crate) fn repeater_input(meta: u8) -> Direction {
         Direction::East,
     ][usize::from(meta & 3)]
 }
+/// `TileEntityTimer.tick`: the metadata after a clock tick, if the timer
+/// switches. Java uses the signed remainder of the total world time.
+pub(crate) fn timer_meta(m: u8, time: i64) -> Option<u8> {
+    let interval = 2 * i64::from(1 + ((m >> 2) & 3));
+    (time % interval == 0).then(|| {
+        let output = if time % (interval * 2) == 0 { 0 } else { 2 };
+        m & 0xc | output | m & 1
+    })
+}
 pub(crate) fn support(meta: u8) -> Direction {
     match meta & 15 {
         1 => Direction::West,
@@ -72,30 +81,109 @@ pub(crate) fn support(meta: u8) -> Direction {
         _ => Direction::Down,
     }
 }
-/// Whether dust connects to this neighbor in the direction from the wire.
+/// `Side.fromId`: metadata 0-5 name a side; other values name none.
+fn side_from_id(m: u8) -> Option<Direction> {
+    Direction::ALL.get(usize::from(m)).copied()
+}
+/// `Axis` index of a direction: 0 for Y, 1 for Z, 2 for X.
+fn axis(d: Direction) -> u8 {
+    d as u8 / 2
+}
+/// `BlockLogicAxisAligned.metaToAxis`.
+fn matcher_axis(m: u8) -> u8 {
+    match m {
+        1 => 1,
+        2 => 2,
+        _ => 0,
+    }
+}
+pub(crate) const CONDUIT: u16 = 824;
+pub(crate) const MATCHER: u16 = 1040;
+pub(crate) const MATCHER_ACTIVE: u16 = 1041;
+pub(crate) const PUMPKIN_REDSTONE: u16 = 793;
+/// `BlockLogicConduit.STATE_TABLE` as direction bit masks.
+const CONDUIT_STATES: [u8; 16] = {
+    use Direction::*;
+    const fn b(a: Direction, c: Direction) -> u8 {
+        1 << a as u8 | 1 << c as u8
+    }
+    [
+        0,
+        b(Down, Up),
+        b(North, South),
+        b(West, East),
+        b(Down, North),
+        b(Down, South),
+        b(Down, West),
+        b(Down, East),
+        b(Up, North),
+        b(Up, South),
+        b(Up, West),
+        b(Up, East),
+        b(North, West),
+        b(North, East),
+        b(South, West),
+        b(South, East),
+    ]
+};
+/// `BlockLogicConduit.getOpenSides` as a direction bit mask.
+pub(crate) fn conduit_open(m: u8) -> u8 {
+    match (m & 15, (m >> 4) & 7) {
+        (0, cap @ 1..=6) => 1 << (cap - 1),
+        (state, _) => CONDUIT_STATES[usize::from(state)],
+    }
+}
+/// `BlockLogicConduit.getPower(int)`.
+fn conduit_power(m: u8) -> u8 {
+    match (m & 15, (m >> 4) & 7) {
+        (0, 1..=6) => m >> 7,
+        (0, _) => 0,
+        _ => m >> 4,
+    }
+}
+/// `BlockLogicWireRedstone.shouldConnectTo`: whether dust connects to this
+/// neighbor, with `d` pointing from the wire.
 pub fn wire_connects(id: u16, d: Direction, m: u8) -> bool {
     match id {
         REPEATER_IDLE | REPEATER_ACTIVE | 512 => [d, d.opposite()].contains(&repeater_input(m)),
-        REDSTONE_WIRE
-        | REDSTONE_TORCH_IDLE
-        | REDSTONE_TORCH_ACTIVE
-        | LEVER_COBBLE_STONE
-        | 434
-        | 500
-        | 501
-        | 542
-        | 390..=394
-        | 400..=404
-        | BASKET => true,
-        _ => plate(id) || block_props::is_button(id),
+        PUMPKIN_REDSTONE => d.is_horizontal() && side_from_id(m) == Some(d.opposite()),
+        MATCHER | MATCHER_ACTIVE => matcher_axis(m) != axis(d),
+        CONDUIT => conduit_open(m) & 1 << d.opposite() as u8 != 0,
+        _ => signal_source(id),
     }
 }
+/// `Block.isSignalSource`.
+pub(crate) fn signal_source(id: u16) -> bool {
+    matches!(
+        id,
+        REDSTONE_WIRE
+            | REDSTONE_TORCH_IDLE
+            | REDSTONE_TORCH_ACTIVE
+            | LEVER_COBBLE_STONE
+            | 390..=394
+            | 400..=404
+            | 434
+            | 500
+            | 501
+            | REPEATER_IDLE
+            | REPEATER_ACTIVE
+            | 512
+            | 542
+            | PUMPKIN_REDSTONE
+            | CONDUIT
+            | MATCHER
+            | MATCHER_ACTIVE
+            | BASKET
+    ) || plate(id)
+        || block_props::is_button(id)
+}
+/// `World.isBlockNormalCube`.
 pub(crate) fn normal_cube(w: &World, p: BlockPos) -> bool {
     w.blocks.is_normal_cube(w.block(p), w.meta(p))
 }
 fn diagonal(w: &World, p: BlockPos, d: Direction) -> Option<BlockPos> {
     let adjacent = p.offset(d);
-    if w.blocks.is_opaque(w.block(adjacent)) {
+    if normal_cube(w, adjacent) {
         (!w.blocks.is_opaque(w.block(p.offset(Direction::Up))))
             .then(|| adjacent.offset(Direction::Up))
     } else {
@@ -114,7 +202,7 @@ fn wire_connections(w: &World, p: BlockPos) -> u8 {
     }
     mask
 }
-fn emits(w: &World, p: BlockPos, side: Direction, strong: bool, wires: bool) -> bool {
+pub(crate) fn emits(w: &World, p: BlockPos, side: Direction, strong: bool, wires: bool) -> bool {
     let id = w.block(p);
     let m = w.meta(p);
     match id {
@@ -125,7 +213,18 @@ fn emits(w: &World, p: BlockPos, side: Direction, strong: bool, wires: bool) -> 
                 crate::containers::basket_units(items, &w.blocks)
                     >= crate::containers::BASKET_CAPACITY
             }),
-        434 | 400..=404 => !strong,
+        // BlockLogicRedstone emits weak and direct power on every side.
+        434 => true,
+        // Lit redstone ore emits weak power only.
+        400..=404 => !strong,
+        PUMPKIN_REDSTONE => side_from_id(m) == Some(side.opposite()),
+        MATCHER_ACTIVE => !strong && matcher_axis(m) != axis(side),
+        CONDUIT => {
+            let toward = side.opposite();
+            conduit_power(m) != 0
+                && conduit_open(m) & 1 << toward as u8 != 0
+                && !matches!(w.block(p.offset(toward)), REDSTONE_WIRE | CONDUIT)
+        }
         501 => true,
         512 => {
             side == [
@@ -160,6 +259,8 @@ fn emits(w: &World, p: BlockPos, side: Direction, strong: bool, wires: bool) -> 
             if !side.is_horizontal() {
                 return side == Direction::Up;
             }
+            // BlockLogicWireRedstone.isEmittingSignal recomputes the
+            // connections on every query instead of trusting the saved mask.
             let mask = wire_connections(w, p);
             let along = if matches!(side, Direction::West | Direction::East) {
                 12
@@ -171,13 +272,26 @@ fn emits(w: &World, p: BlockPos, side: Direction, strong: bool, wires: bool) -> 
         _ => false,
     }
 }
+/// `World.hasSignal`: the block's own output, or strong power relayed
+/// through a normal cube. Redstone pumpkins relay strong power from any
+/// side except the one they face.
 pub(crate) fn signal(w: &World, p: BlockPos, side: Direction, wires: bool) -> bool {
+    let id = w.block(p);
+    let strong_from = |except: Option<Direction>| {
+        Direction::ALL
+            .into_iter()
+            .any(|d| Some(d) != except && emits(w, p.offset(d), d, true, wires))
+    };
+    if !matches!(id, 434 | PUMPKIN_REDSTONE | MATCHER | MATCHER_ACTIVE)
+        && normal_cube(w, p)
+        && strong_from(None)
+    {
+        return true;
+    }
+    if id == PUMPKIN_REDSTONE && strong_from(side_from_id(w.meta(p))) {
+        return true;
+    }
     emits(w, p, side, false, wires)
-        || (normal_cube(w, p)
-            && w.block(p) != 434
-            && Direction::ALL
-                .into_iter()
-                .any(|d| emits(w, p.offset(d), d, true, wires)))
 }
 impl World {
     /// Native weak and direct output as seen from the supplied receiving direction.

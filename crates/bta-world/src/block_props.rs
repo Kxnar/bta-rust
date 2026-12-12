@@ -379,6 +379,7 @@ impl BlockTable {
             opaque: false,
             collidable: false,
             replace: true,
+            normal_cube: false,
             absorption: 0,
             hardness: 0.,
             ..CUBE
@@ -507,6 +508,10 @@ impl BlockTable {
         entries[450].bounds[4] = 0.0625;
         for id in [510, 511, 512, 540, 541, 542] {
             entries[id].bounds[4] = 0.125;
+        }
+        // Without registry data, approximate normal cubes by opaque solids.
+        for p in entries.iter_mut() {
+            p.normal_cube = p.opaque && p.solid;
         }
         entries[820].emission = 15;
         entries[461].emission = 7;

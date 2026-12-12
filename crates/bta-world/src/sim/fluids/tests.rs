@@ -4,7 +4,10 @@ const ORIGIN: BlockPos = BlockPos { x: 8, y: 78, z: 8 };
 
 fn scene(kind: WorldType) -> Sim {
     let mut sim = Sim::new(World::new(71921, kind)).unwrap();
-    sim.world.ensure_chunk(ORIGIN.chunk()).unwrap();
+    // World.scheduleBlockUpdate needs every chunk within eight blocks.
+    sim.world
+        .ensure_chunks((-1..=1).flat_map(|x| (-1..=1).map(move |z| crate::ChunkPos { x, z })))
+        .unwrap();
     for x in 0..16 {
         for z in 0..16 {
             sim.world.set_block(BlockPos { x, y: 77, z }, STONE, 0);

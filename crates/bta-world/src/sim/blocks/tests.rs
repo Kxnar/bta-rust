@@ -1010,7 +1010,9 @@ fn pressure_plate_drives_dust_for_twenty_ticks_from_contact() {
     assert_eq!(sim.world.meta(p), 1);
     assert_eq!(sim.world.meta(wire) & 15, 15);
     sim.player.position.x += 3.;
-    for _ in 0..19 {
+    // World.updateEntities presses the plate before World.tick advances the
+    // clock, so its 20-tick recheck runs during the 20th step from the press.
+    for _ in 0..18 {
         sim.step(Default::default()).unwrap();
     }
     assert_eq!(sim.world.meta(p), 1);
@@ -1113,7 +1115,7 @@ fn right_click_places_then_mounts_a_cart_and_trips_the_detector() {
     .unwrap();
     assert_eq!(sim.mounted_entity(), None);
     sim.entities = entities::Entities::default();
-    for _ in 0..17 {
+    for _ in 0..16 {
         sim.step(Default::default()).unwrap();
     }
     assert_eq!(sim.world.meta(p), 9);

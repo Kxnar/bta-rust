@@ -548,10 +548,12 @@ impl Sim {
         let id = self.world.block(p);
         let meta = self.world.meta(p);
         let carrying = self.player.held_object.is_some();
+        // PlayerController.useOrPlaceItemStackOnTile: Block.onInteracted runs
+        // unless sneaking with an item (or while carrying a held object).
+        let can_use_tile = !self.player.crouched || !carrying && self.inventory.held().is_none();
         if self.player.crouched && self.inventory.held().is_none() && self.pickup_tile(p) {
             return true;
         }
-        let can_use_tile = !self.player.crouched || !carrying && self.inventory.held().is_none();
         if can_use_tile
             && (crate::redstone::REDSTONE_ORE.contains(&id)
                 || crate::redstone::GLOWING_REDSTONE_ORE.contains(&id))

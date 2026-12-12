@@ -184,10 +184,8 @@ impl Sim {
         self.button_releases.clear();
         self.powered_doors.clear();
         self.rubyglass_ticks.clear();
-        self.circuit_ticks.clear();
-        self.glowing_ore_ticks.clear();
-        self.pending.clear();
-        self.fluid_ticks.clear();
+        self.block_ticks.clear();
+        self.falling_spawns.clear();
         self.mining = None;
         self.screen = None;
         self.save_dirty_chunks()

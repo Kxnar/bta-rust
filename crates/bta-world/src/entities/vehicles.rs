@@ -374,6 +374,7 @@ impl Entity<WorldEntityKind> {
                 } else {
                     Direction::West
                 };
+                // RAIL-04: BlockLogic.canBoostMinecarts needs a normal cube.
                 if crate::redstone::normal_cube(w, p.offset(d)) {
                     self.velocity = unit * 0.02;
                 } else if crate::redstone::normal_cube(w, p.offset(d.opposite())) {

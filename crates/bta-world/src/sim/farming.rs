@@ -452,7 +452,7 @@ impl Sim {
         };
         if let Some(growth) = next {
             self.world.set_block(p, id, meta & 15 | growth << 4);
-            self.circuit_ticks.entry((p, id)).or_insert(self.ticks + 10);
+            self.schedule_tick(p, id, self.ticks + 10);
         }
     }
 
@@ -469,9 +469,7 @@ impl Sim {
             self.drop_mined_item(pos, drop);
         }
         self.world.set_block(pos, id, meta & 15);
-        self.circuit_ticks
-            .entry((pos, id))
-            .or_insert(self.ticks + 10);
+        self.schedule_tick(pos, id, self.ticks + 10);
         true
     }
 

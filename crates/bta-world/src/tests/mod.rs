@@ -6,6 +6,7 @@ mod machines;
 mod mob_interaction;
 mod player;
 mod portals;
+mod redstone;
 mod simulation;
 mod terrain;
 
