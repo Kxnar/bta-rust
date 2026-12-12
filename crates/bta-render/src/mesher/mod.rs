@@ -690,6 +690,33 @@ mod tests {
     }
 
     #[test]
+    fn switches_and_delay_controls_use_their_attached_state_models() {
+        let Some(cache) = bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
+        else {
+            return;
+        };
+        let assets = PreparedAssets::load(&cache).unwrap();
+        let table = BlockTable::from_registry(&assets.registry);
+        for (id, meta, suffix, rotation) in [
+            (470, 1, "button/stone/stone/idle", [1, 1, 0]),
+            (470, 9, "button/stone/stone/active", [1, 1, 0]),
+            (480, 6, "lever_idle", [0, 1, 0]),
+            (480, 22, "lever_active", [0, 1, 0]),
+            (510, 13, "repeater/3", [0, 3, 0]),
+            (511, 10, "repeater/active2", [0, 2, 0]),
+            (512, 4, "timer/1_b", [0, 1, 0]),
+            (512, 7, "timer/1_a", [0, 0, 0]),
+        ] {
+            let visual = assets.visuals.get(id, meta);
+            let model = assets.visuals.attached_model(visual, meta).unwrap();
+            assert_eq!(model.id, format!("minecraft:block/{suffix}"));
+            assert_eq!(visual.attached_rotation(meta).unwrap().0, rotation);
+            let mesh = model_fixture_mesh(&assets, &table, id as u16, meta);
+            assert!(!mesh.custom_opaque.is_empty(), "{id} {meta}");
+        }
+    }
+
+    #[test]
     fn attached_mesh_bounds_match_the_pinned_client_when_supplied() {
         let Some(cases) = std::env::var_os("BTA_ATTACHED_MODEL_ORACLE") else {
             return;

@@ -397,12 +397,11 @@ impl BlockMesh<'_> {
     /// `BlockModelWireRedstone`: straight or trimmed cross dust, 1/64 above the
     /// floor, tinted from `misc/colors_redstone.png` by power level.
     fn wire(&mut self) {
-        let connects = |id: u16| matches!(id, 450 | 460 | 461 | 470..=472 | 480 | 510..=512);
         let up_open = !self.neighbor(1).opaque;
         let conn: [bool; 4] = std::array::from_fn(|i| {
             let (dir, dx, dz) = [(2usize, 0isize, -1isize), (3, 0, 1), (4, -1, 0), (5, 1, 0)][i];
             let n = self.neighbor(dir);
-            connects(n.id)
+            bta_world::redstone::wire_connects(n.id, bta_world::Direction::ALL[dir], n.meta)
                 || (!n.opaque && self.cell_at(dx, -1, dz).id == 450)
                 || (up_open && n.opaque && self.cell_at(dx, 1, dz).id == 450)
         });

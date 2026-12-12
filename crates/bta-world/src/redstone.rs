@@ -72,9 +72,10 @@ pub(crate) fn support(meta: u8) -> Direction {
         _ => Direction::Down,
     }
 }
-fn connects(id: u16, d: Direction, m: u8) -> bool {
+/// Whether dust connects to this neighbor in the direction from the wire.
+pub fn wire_connects(id: u16, d: Direction, m: u8) -> bool {
     match id {
-        REPEATER_IDLE | REPEATER_ACTIVE => [d, d.opposite()].contains(&repeater_input(m)),
+        REPEATER_IDLE | REPEATER_ACTIVE | 512 => [d, d.opposite()].contains(&repeater_input(m)),
         REDSTONE_WIRE
         | REDSTONE_TORCH_IDLE
         | REDSTONE_TORCH_ACTIVE
@@ -82,13 +83,15 @@ fn connects(id: u16, d: Direction, m: u8) -> bool {
         | 434
         | 500
         | 501
-        | 512
         | 542
         | 390..=394
         | 400..=404
         | BASKET => true,
         _ => plate(id) || block_props::is_button(id),
     }
+}
+pub(crate) fn normal_cube(w: &World, p: BlockPos) -> bool {
+    w.blocks.is_normal_cube(w.block(p), w.meta(p))
 }
 fn diagonal(w: &World, p: BlockPos, d: Direction) -> Option<BlockPos> {
     let adjacent = p.offset(d);
@@ -103,7 +106,7 @@ fn wire_connections(w: &World, p: BlockPos) -> u8 {
     let mut mask = 0;
     for d in Direction::HORIZONTAL {
         let q = p.offset(d);
-        if connects(w.block(q), d, w.meta(q))
+        if wire_connects(w.block(q), d, w.meta(q))
             || diagonal(w, p, d).is_some_and(|q| w.block(q) == REDSTONE_WIRE)
         {
             mask |= 1 << (d as u8 - 2);
@@ -157,7 +160,7 @@ fn emits(w: &World, p: BlockPos, side: Direction, strong: bool, wires: bool) -> 
             if !side.is_horizontal() {
                 return side == Direction::Up;
             }
-            let mask = m >> 4;
+            let mask = wire_connections(w, p);
             let along = if matches!(side, Direction::West | Direction::East) {
                 12
             } else {
@@ -170,7 +173,7 @@ fn emits(w: &World, p: BlockPos, side: Direction, strong: bool, wires: bool) -> 
 }
 pub(crate) fn signal(w: &World, p: BlockPos, side: Direction, wires: bool) -> bool {
     emits(w, p, side, false, wires)
-        || (w.blocks.is_opaque(w.block(p))
+        || (normal_cube(w, p)
             && w.block(p) != 434
             && Direction::ALL
                 .into_iter()
@@ -291,81 +294,99 @@ pub fn piston_push_length(w: &World, base: BlockPos, dir: Direction) -> Option<u
     None
 }
 
-/// Follow each end of a straight or ascending powered rail for eight rail links.
+/// `BlockLogicRail` powered-rail input: a signal at the rail or above it, or
+/// a chain of powered rails (each with its power bit set) along the same
+/// axis that reaches one within eight links.
 pub(crate) fn rail_powered(w: &World, p: BlockPos) -> bool {
-    let source = |q: BlockPos| powered(w, q) || powered(w, q.offset(Direction::Up));
-    if source(p) {
-        return true;
+    rail_source(w, p)
+        || [true, false]
+            .into_iter()
+            .any(|forward| rail_chain(w, p, forward, 0))
+}
+fn rail_source(w: &World, p: BlockPos) -> bool {
+    powered(w, p) || powered(w, p.offset(Direction::Up))
+}
+/// Rail axis: `Some(true)` along X, `Some(false)` along Z.
+fn rail_axis(m: u8) -> Option<bool> {
+    match m & 7 {
+        1..=3 => Some(true),
+        0 | 4 | 5 => Some(false),
+        _ => None,
     }
-    let along_x = matches!(w.meta(p) & 7, 1..=3);
-    let ends = if along_x {
-        [Direction::West, Direction::East]
-    } else {
-        [Direction::North, Direction::South]
+}
+/// `BlockLogicRail.isConnectedPoweredRail1/2` (RAIL-05).
+fn rail_chain(w: &World, p: BlockPos, forward: bool, distance: u8) -> bool {
+    if distance >= 8 {
+        return false;
+    }
+    let m = w.meta(p) & 7;
+    let axis = rail_axis(m);
+    let dir = match (axis == Some(true), forward) {
+        (true, true) => Direction::East,
+        (true, false) => Direction::West,
+        (false, true) => Direction::South,
+        (false, false) => Direction::North,
     };
-    ends.into_iter().any(|dir| {
-        let mut cursor = p;
-        for _ in 0..8 {
-            let rises = matches!(
-                (w.meta(cursor) & 7, dir),
-                (2, Direction::East)
-                    | (3, Direction::West)
-                    | (4, Direction::North)
-                    | (5, Direction::South)
-            );
-            let ahead = cursor.offset(dir);
-            let q = if rises {
-                ahead.offset(Direction::Up)
-            } else {
-                ahead
-            };
-            let Some(next) = [q, q.offset(Direction::Down)]
-                .into_iter()
-                .find(|&r| w.block(r) == 541 && matches!(w.meta(r) & 7, 1..=3) == along_x)
-            else {
-                return false;
-            };
-            if source(next) {
-                return true;
-            }
-            cursor = next;
-        }
-        false
+    let rises = matches!(
+        (m, dir),
+        (2, Direction::East) | (3, Direction::West) | (4, Direction::North) | (5, Direction::South)
+    );
+    let ahead = p.offset(dir);
+    let next = if rises {
+        ahead.offset(Direction::Up)
+    } else {
+        ahead
+    };
+    [next, next.offset(Direction::Down)].into_iter().any(|q| {
+        let n = w.meta(q);
+        w.block(q) == 541
+            && !matches!((axis, rail_axis(n)), (Some(a), Some(b)) if a != b)
+            && n & 8 != 0
+            && (rail_source(w, q) || rail_chain(w, q, forward, distance + 1))
     })
 }
+fn track_neighbor(w: &World, p: BlockPos, d: Direction) -> Option<BlockPos> {
+    let q = p.offset(d);
+    [q, q.offset(Direction::Up), q.offset(Direction::Down)]
+        .into_iter()
+        .find(|&n| matches!(w.block(n), 540..=542))
+}
+
+fn turn([n, e, s, w]: [bool; 4], powered: bool) -> u8 {
+    match (n && (powered || !s), w && (powered || !e)) {
+        (false, false) => 6,
+        (false, true) => 7,
+        (true, true) => 8,
+        (true, false) => 9,
+    }
+}
+
+pub(crate) fn switch_junction(w: &mut World, p: BlockPos) {
+    let sides = Direction::HORIZONTAL.map(|d| track_neighbor(w, p, d).is_some());
+    if sides.iter().filter(|&&side| side).count() == 3 {
+        w.set_block(p, 540, turn(sides, powered(w, p)));
+    }
+}
+
 pub(crate) fn place_track(w: &mut World, p: BlockPos) {
-    let dimensions = |w: &World, p: BlockPos, d: Direction| {
-        let q = p.offset(d);
-        [q, q.offset(Direction::Up), q.offset(Direction::Down)]
-            .into_iter()
-            .find(|&n| matches!(w.block(n), 540..=542))
-    };
     let mut neighbors = vec![p];
     for dir in Direction::HORIZONTAL {
-        if let Some(q) = dimensions(w, p, dir) {
+        if let Some(q) = track_neighbor(w, p, dir) {
             neighbors.push(q)
         }
     }
     for q in neighbors {
-        let [n, e, s, west] = Direction::HORIZONTAL.map(|d| dimensions(w, q, d));
+        let [n, e, s, west] = Direction::HORIZONTAL.map(|d| track_neighbor(w, q, d));
         let x = e.is_some() || west.is_some();
         let z = n.is_some() || s.is_some();
         let id = w.block(q);
         let m = w.meta(q);
-        let mut shape = if x && !z { 1 } else { 0 };
+        let mut shape = u8::from(!z || x);
         if id == 540 && x && z {
-            if n.is_none() && west.is_none() {
-                shape = 6;
-            }
-            if n.is_none() && e.is_none() {
-                shape = 7;
-            }
-            if s.is_none() && e.is_none() {
-                shape = 8;
-            }
-            if s.is_none() && west.is_none() {
-                shape = 9;
-            }
+            shape = turn(
+                [n.is_some(), e.is_some(), s.is_some(), west.is_some()],
+                powered(w, q),
+            );
         }
         if shape <= 1 {
             let slopes = if shape == 0 {

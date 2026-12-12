@@ -91,6 +91,8 @@ fn registry() -> RegistryBundle {
                         blast_resistance: s[5].parse().unwrap(),
                         mining_level: s[6].parse::<i32>().ok().filter(|&n| n > 0),
                         tags: s[7..].iter().map(|s| s.to_string()).collect(),
+                        // The synthetic full-cube registry must let stone relay power.
+                        blocks_motion: id == ids::STONE,
                         ..Default::default()
                     },
                 );
@@ -364,6 +366,9 @@ fn circuit(s: &[&str]) {
         }
         "DELAY" => {
             let dest = p(6, 20, 0);
+            // Match the oracle floor and support the simulated floor lever.
+            sim.world.set_block(p(6, 19, 0), STONE, 0);
+            sim.world.set_block(p(6, 19, 1), STONE, 0);
             sim.world
                 .set_block(dest, REPEATER_IDLE, s[1].parse::<u8>().unwrap() << 2);
             sim.world.set_block(p(6, 20, 1), LEVER_COBBLE_STONE, 21);
@@ -613,6 +618,7 @@ fn machines_edge(row: &[&str], reg: &RegistryBundle) {
             let id = row[1].parse().unwrap();
             sim.world.set_block(east, id, 0);
             sim.world.set_block(p, 521, 5);
+            sim.world.set_block(lever.offset(Direction::Down), STONE, 0);
             sim.world.set_block(lever, LEVER_COBBLE_STONE, 21);
             step(&mut sim, 1);
             let encoded: usize = row[2].parse().unwrap();
@@ -691,6 +697,7 @@ fn machines_edge(row: &[&str], reg: &RegistryBundle) {
             let mut slots = [None; 9];
             slots[0] = Some(item);
             sim.world.set_container(p, Container::Dispenser(slots));
+            sim.world.set_block(lever.offset(Direction::Down), STONE, 0);
             sim.world.set_block(lever, LEVER_COBBLE_STONE, 21);
             step(&mut sim, 5);
             let expected = match row[2] {

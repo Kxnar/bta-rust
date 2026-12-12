@@ -426,7 +426,11 @@ impl Sim {
         block_face_support(&self.world, pos.offset(Direction::Down), Direction::Up) & CENTER != 0
     }
 
-    pub(super) fn has_pebble_support(&self, pos: BlockPos) -> bool {
+    pub(super) fn center_supported(&self, pos: BlockPos, side: Direction) -> bool {
+        block_face_support(&self.world, pos.offset(side), side.opposite()) & CENTER != 0
+    }
+
+    pub(super) fn full_support_below(&self, pos: BlockPos) -> bool {
         block_face_support(&self.world, pos.offset(Direction::Down), Direction::Up) == FULL
     }
 
@@ -526,6 +530,26 @@ impl Sim {
             .find(|&side| self.torch_has_support(pos, side))
     }
 
+    fn lost_circuit_support(&self, pos: BlockPos, id: u16, meta: u8) -> bool {
+        let face = match id {
+            510..=512 | 540..=542 => return !self.full_support_below(pos),
+            REDSTONE_WIRE => Direction::Down,
+            LEVER_COBBLE_STONE | REDSTONE_TORCH_IDLE | REDSTONE_TORCH_ACTIVE => {
+                redstone::support(meta)
+            }
+            id if block_props::is_button(id) => match meta & 7 {
+                5 => Direction::Up,
+                n => redstone::support(n),
+            },
+            id if redstone::plate(id) => Direction::ALL
+                .get(usize::from((meta >> 1) & 7))
+                .copied()
+                .unwrap_or(Direction::East),
+            _ => return false,
+        };
+        !self.center_supported(pos, face)
+    }
+
     pub(super) fn check_block_support(&mut self, pos: BlockPos, changed_id: u16) {
         let block = self.world.block(pos);
         let meta = self.world.meta(pos);
@@ -539,7 +563,32 @@ impl Sim {
                 self.world.set_block(pos, AIR, 0);
                 self.drop_mined_item(pos, ItemStack::new(block_item(&self.registry, block), 1));
             }
-            OVERLAY_PEBBLES if !self.has_pebble_support(pos) => {
+            id if self.lost_circuit_support(pos, id, meta) => {
+                self.world.set_block(pos, AIR, 0);
+                for stack in
+                    inventory::world_break_drops(&self.registry, id, meta, &mut self.drop_rng)
+                        .into_iter()
+                        .flatten()
+                {
+                    self.drop_mined_item(pos, stack);
+                }
+            }
+            540..=542 => {
+                let shape = if block == 540 { meta } else { meta & 7 };
+                if let 2..=5 = shape {
+                    let high = [
+                        Direction::East,
+                        Direction::West,
+                        Direction::North,
+                        Direction::South,
+                    ][usize::from(shape - 2)];
+                    if !self.full_support_below(pos.offset(high).offset(Direction::Up)) {
+                        self.world
+                            .set_block(pos, block, (meta & 8) | u8::from(shape <= 3));
+                    }
+                }
+            }
+            OVERLAY_PEBBLES if !self.full_support_below(pos) => {
                 self.drop_mined_item(pos, ItemStack::new(AMMO_PEBBLE, u16::from(meta) + 1));
                 self.world.set_block(pos, AIR, 0);
             }

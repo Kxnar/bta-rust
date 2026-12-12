@@ -133,6 +133,13 @@ impl Sim {
         if k == WorldEntityKind::Minecart && self.player.crouched && self.transfer_cart_chest(id) {
             return true;
         }
+        let cart_offset = if k == WorldEntityKind::Minecart {
+            self.entities
+                .entity_position(id)
+                .map(|pos| pos - self.player.position)
+        } else {
+            None
+        };
         let owner = local_owner(&self.world);
         let Some(data) = self.entities.data_mut(id) else {
             return false;
@@ -244,17 +251,20 @@ impl Sim {
                 if fuel > 0 {
                     let n = match data.get("Fuel") {
                         Some(Tag::Int(n)) => *n,
+                        Some(Tag::Short(n)) => i32::from(*n),
                         _ => 0,
                     };
                     data.insert(
                         "Fuel".into(),
                         Tag::Int(n.saturating_add((f32::from(fuel) * 0.75).round() as i32)),
                     );
-                    data.insert("PushX".into(), Tag::Double(self.player.look().x));
-                    data.insert("PushZ".into(), Tag::Double(self.player.look().z));
                     if !self.player.creative {
                         self.inventory.take_one();
                     }
+                }
+                if let Some(offset) = cart_offset {
+                    data.insert("PushX".into(), Tag::Double(offset.x));
+                    data.insert("PushZ".into(), Tag::Double(offset.z));
                 }
             }
             WorldEntityKind::Minecart if data.get("Type") == Some(&Tag::Int(1)) => {

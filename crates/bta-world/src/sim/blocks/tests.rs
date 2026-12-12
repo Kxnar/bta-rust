@@ -992,3 +992,157 @@ fn wet_mud_uses_java_unloaded_neighborhood_fall_path() {
         (MUD, 0)
     );
 }
+
+#[test]
+fn thin_blocks_refuse_stacked_placement_and_rails_drop_on_floor_loss() {
+    let (mut sim, p) = fixture();
+    let floor = p.offset(Direction::Down);
+    sim.world.set_block(floor, STONE, 0);
+    sim.world
+        .blocks
+        .palette
+        .extend([540, 541, 542, 510, 512, 490, 450, 880]);
+    for id in [540, 541, 542] {
+        sim.inventory.slots[0] = Some(ItemStack::new(id, 2));
+        use_on(&mut sim, floor, Direction::Up);
+        assert_eq!((sim.world.block(p), sim.world.meta(p)), (id, 1));
+        for item in [540, 541, 542, 16484, 512, 490, DUST_REDSTONE, 880] {
+            sim.inventory.slots[0] = Some(ItemStack::new(item, 2));
+            use_on(&mut sim, p, Direction::Up);
+            assert_eq!(sim.world.block(p.offset(Direction::Up)), AIR, "{item}");
+            assert_eq!(sim.inventory.held().unwrap().count, 2);
+        }
+        sim.world.set_block(p, AIR, 0);
+    }
+    sim.world.set_block(p, 540, 1);
+    sim.world.set_block(floor, AIR, 0);
+    sim.scheduled_blocks();
+    assert_eq!(sim.world.block(p), AIR);
+    assert_eq!(drops(&sim), [ItemStack::new(540, 1)]);
+}
+
+#[test]
+fn pressure_plate_drives_dust_for_twenty_ticks_from_contact() {
+    let (mut sim, p) = fixture();
+    let wire = p.offset(Direction::East);
+    for q in [p, wire] {
+        sim.world.set_block(q.offset(Direction::Down), STONE, 0);
+    }
+    sim.world.set_block(p, 490, 0);
+    sim.world.set_block(wire, REDSTONE_WIRE, 0);
+    sim.ticks = 16;
+    sim.player.position = effects::center(p) - DVec3::Y * 0.5;
+    sim.step(Default::default()).unwrap();
+    assert_eq!(sim.world.meta(p), 1);
+    assert_eq!(sim.world.meta(wire) & 15, 15);
+    sim.player.position.x += 3.;
+    for _ in 0..19 {
+        sim.step(Default::default()).unwrap();
+    }
+    assert_eq!(sim.world.meta(p), 1);
+    sim.step(Default::default()).unwrap();
+    assert_eq!(sim.world.meta(p), 0);
+    assert_eq!(sim.world.meta(wire) & 15, 0);
+}
+
+#[test]
+fn aimed_switch_clicks_change_power_and_delay() {
+    for (id, meta, expected) in [(480, 5, 21), (470, 6, 14), (510, 0, 4), (512, 0, 4)] {
+        let (mut sim, p) = fixture();
+        sim.world.set_block(p.offset(Direction::Down), STONE, 0);
+        sim.world.set_block(p, id, meta);
+        sim.player.position = effects::center(p) + DVec3::Y * 0.5;
+        sim.player.pitch = 90.;
+        assert_eq!(sim.target().unwrap().pos, p);
+        sim.step(InputFrame {
+            use_pressed: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(sim.world.meta(p), expected, "{id}");
+        if id == 480 || id == 470 {
+            assert!(sim.world.block_signal(p, Direction::Up).1);
+        }
+    }
+}
+
+#[test]
+fn powered_rail_chain_reacts_in_one_tick_and_stops_after_eight_links() {
+    let (mut sim, mut p) = fixture();
+    p.x = 2;
+    for x in 1..=11 {
+        let q = BlockPos { x, ..p };
+        sim.world.set_block(q.offset(Direction::Down), STONE, 0);
+        if x > 1 {
+            sim.world.set_block(q, 541, 1);
+        }
+    }
+    let source = p.offset(Direction::West);
+    for on in [true, false] {
+        sim.world
+            .set_block(source, LEVER_COBBLE_STONE, if on { 21 } else { 5 });
+        sim.scheduled_blocks();
+        for x in 2..=11 {
+            assert_eq!(
+                sim.world.meta(BlockPos { x, ..p }) & 8 != 0,
+                on && x <= 10,
+                "{x}"
+            );
+        }
+    }
+}
+
+#[test]
+fn timer_item_places_and_switches_break_with_their_support() {
+    let (mut sim, p) = fixture();
+    let floor = p.offset(Direction::Down);
+    sim.world.blocks.palette.push(512);
+    sim.world.set_block(floor, STONE, 0);
+    sim.inventory.slots[0] = Some(ItemStack::new(16524, 1));
+    use_on(&mut sim, floor, Direction::Up);
+    assert_eq!(sim.world.block(p), 512);
+    for (id, meta) in [(512, 0), (470, 6), (480, 5), (490, 0), (510, 0), (450, 0)] {
+        sim.world.set_block(floor, STONE, 0);
+        sim.world.set_block(p, id, meta);
+        sim.world.set_block(floor, AIR, 0);
+        sim.scheduled_blocks();
+        assert_eq!(sim.world.block(p), AIR, "{id}");
+    }
+}
+
+#[test]
+fn right_click_places_then_mounts_a_cart_and_trips_the_detector() {
+    let (mut sim, p) = fixture();
+    sim.world.set_block(p.offset(Direction::Down), STONE, 0);
+    sim.world.set_block(p, 542, 1);
+    sim.player.position = effects::center(p) + DVec3::Y * 0.5;
+    sim.player.pitch = 90.;
+    sim.inventory.slots[0] = Some(ItemStack::new(16456, 1));
+    let click = || InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    };
+    sim.step(click()).unwrap();
+    assert_eq!(sim.world.meta(p), 9);
+    let cart = sim
+        .extended_entities()
+        .find(|e| e.pose.kind == entities::WorldEntityKind::Minecart)
+        .unwrap()
+        .pose
+        .id;
+    sim.step(click()).unwrap();
+    assert_eq!(sim.mounted_entity(), Some(cart));
+    sim.step(InputFrame {
+        sneak: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(sim.mounted_entity(), None);
+    sim.entities = entities::Entities::default();
+    for _ in 0..17 {
+        sim.step(Default::default()).unwrap();
+    }
+    assert_eq!(sim.world.meta(p), 9);
+    sim.step(Default::default()).unwrap();
+    assert_eq!(sim.world.meta(p), 1);
+}

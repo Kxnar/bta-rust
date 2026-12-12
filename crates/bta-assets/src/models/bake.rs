@@ -205,11 +205,20 @@ enum Attachment {
     VeryRotatable,
     PistonHead,
     PressurePlate,
+    Button,
+    Lever,
+    Repeater,
+    ActiveRepeater,
+    Timer,
 }
 
 impl Attachment {
     fn from_dispatcher(class: &str) -> Self {
         match class.rsplit('.').next().unwrap_or(class) {
+            "BlockModelGenericLever" => Self::Lever,
+            "BlockModelGenericButton" | "BlockModelGenericButtonPainted" => Self::Button,
+            "BlockModelGenericRepeater" => Self::Repeater,
+            "BlockModelGenericTimer" => Self::Timer,
             "BlockModelGenericAxis" => Self::Axis,
             "BlockModelGenericDoor" | "BlockModelGenericDoorPainted" => Self::Door,
             "BlockModelGenericTrapdoor" | "BlockModelGenericTrapdoorPainted" => Self::Trapdoor,
@@ -268,6 +277,19 @@ impl Attachment {
                 [0, 3, 0],
             ]
             .get(side)?,
+            Lever | Button => match if self == Button { meta & 7 } else { meta & 15 } {
+                1 => [1, 1, 0],
+                2 => [1, 3, 0],
+                3 => [1, 0, 0],
+                4 => [1, 2, 0],
+                5 if self == Button => [2, 0, 0],
+                6 if self == Lever => [0, 1, 0],
+                7 if self == Lever => [2, 0, 0],
+                8 => [2, 1, 0],
+                _ => [0; 3],
+            },
+            Repeater | ActiveRepeater => [0, (4 - (meta & 3)) as i8, 0],
+            Timer => [0, (1 - (meta & 1)) as i8, 0],
             PressurePlate => [
                 [0, 0, 0],
                 [2, 0, 0],
@@ -302,7 +324,13 @@ impl BlockVisual {
         } else {
             self.attachment.rotation(meta)?
         };
-        Some((rotation, self.attachment == Attachment::PressurePlate))
+        Some((
+            rotation,
+            matches!(
+                self.attachment,
+                Attachment::PressurePlate | Attachment::Button
+            ),
+        ))
     }
 }
 
@@ -322,7 +350,10 @@ pub struct BlockVisualLookup {
     extended: FxHashMap<(usize, u8), BlockVisual>,
     pub models: Vec<BakedModel>,
     leaf_models: FxHashMap<u16, [BlockVisual; 2]>,
-    plate_models: FxHashMap<u32, [u32; 2]>,
+    switch_models: FxHashMap<u32, [u32; 2]>,
+    lever_active: Option<u32>,
+    repeaters: Option<[[u32; 4]; 2]>,
+    timers: Option<[[u32; 4]; 2]>,
     piston_heads: Option<[u32; 3]>,
     pub(crate) model_index: FxHashMap<String, u32>,
 }
@@ -369,10 +400,49 @@ impl BlockVisualLookup {
                 archetype,
                 render_layer: binding.render_layer,
                 tint,
-                attachment: Attachment::from_dispatcher(&binding.model_class),
+                attachment: if binding.block_id == 511 {
+                    Attachment::ActiveRepeater
+                } else {
+                    Attachment::from_dispatcher(&binding.model_class)
+                },
                 rotation: [0; 2],
             };
-            if base.attachment == Attachment::PressurePlate {
+            match base.attachment {
+                Attachment::Lever => {
+                    lookup.lever_active = Some(lookup.intern_model(
+                        Some("minecraft:block/lever_active"),
+                        models,
+                        atlas,
+                    ))
+                }
+                Attachment::Repeater | Attachment::ActiveRepeater if lookup.repeaters.is_none() => {
+                    lookup.repeaters = Some(["", "active"].map(|prefix| {
+                        std::array::from_fn(|delay| {
+                            lookup.intern_model(
+                                Some(&format!("minecraft:block/repeater/{prefix}{delay}")),
+                                models,
+                                atlas,
+                            )
+                        })
+                    }));
+                }
+                Attachment::Timer => {
+                    lookup.timers = Some(["b", "a"].map(|phase| {
+                        std::array::from_fn(|delay| {
+                            lookup.intern_model(
+                                Some(&format!("minecraft:block/timer/{delay}_{phase}")),
+                                models,
+                                atlas,
+                            )
+                        })
+                    }));
+                }
+                _ => {}
+            }
+            if matches!(
+                base.attachment,
+                Attachment::PressurePlate | Attachment::Button
+            ) {
                 for inventory in binding.json_model.iter().chain(
                     binding
                         .meta_variants
@@ -387,7 +457,7 @@ impl BlockVisualLookup {
                         lookup.intern_model(Some(&format!("{prefix}/{state}")), models, atlas)
                     });
                     if id != NO_MODEL {
-                        lookup.plate_models.insert(id, attached);
+                        lookup.switch_models.insert(id, attached);
                     }
                 }
             }
@@ -500,18 +570,32 @@ impl BlockVisualLookup {
     }
 
     pub fn attached_model(&self, v: &BlockVisual, meta: u8) -> Option<&BakedModel> {
-        if let Some(models) = self.plate_models.get(&v.model) {
-            self.models.get(models[usize::from(meta & 1)] as usize)
-        } else if v.attachment == Attachment::PistonHead
-            && let Some(models) = self.piston_heads
-        {
-            let kind = usize::from((meta >> 3) & 3) % models.len();
-            self.models
-                .get(models[kind] as usize)
-                .or_else(|| self.model(v))
-        } else {
-            self.model(v)
-        }
+        use Attachment::*;
+        let delay = usize::from((meta >> 2) & 3);
+        let index = match v.attachment {
+            PressurePlate | Button => {
+                let bit = if v.attachment == Button { 8 } else { 1 };
+                self.switch_models
+                    .get(&v.model)
+                    .map(|pair| pair[usize::from(meta & bit != 0)])
+            }
+            Lever if meta & 16 != 0 => self.lever_active,
+            Repeater | ActiveRepeater => self
+                .repeaters
+                .as_ref()
+                .map(|pair| pair[usize::from(v.attachment == ActiveRepeater)][delay]),
+            Timer => self
+                .timers
+                .as_ref()
+                .map(|pair| pair[usize::from(meta & 2 != 0)][delay]),
+            PistonHead => self
+                .piston_heads
+                .map(|models| models[usize::from((meta >> 3) & 3) % models.len()]),
+            _ => None,
+        };
+        index
+            .and_then(|id| self.models.get(id as usize))
+            .or_else(|| self.model(v))
     }
 }
 

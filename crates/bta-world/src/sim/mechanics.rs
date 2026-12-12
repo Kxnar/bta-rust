@@ -54,6 +54,20 @@ impl Sim {
             }
             let m = self.world.meta(p);
             let result = match id {
+                id if crate::redstone::plate(id) => {
+                    if m & 1 != 0 {
+                        self.update_plate(p, id, m, self.ticks);
+                        changed.insert(p);
+                    }
+                    continue;
+                }
+                542 => {
+                    if m & 8 != 0 {
+                        self.check_detector(p, m, self.ticks);
+                        changed.insert(p);
+                    }
+                    continue;
+                }
                 REDSTONE_TORCH_ACTIVE | REDSTONE_TORCH_IDLE => {
                     let d = support(m & 7);
                     if signal(&self.world, p.offset(d), d, true) {
@@ -108,14 +122,14 @@ impl Sim {
         for &p in changed.iter() {
             for q in std::iter::once(p).chain(Direction::ALL.map(|d| p.offset(d))) {
                 for n in std::iter::once(q).chain(Direction::ALL.map(|d| q.offset(d))) {
-                    if matches!(self.world.block(n),90|91|460|461|510|511|530|541|560|561|570..=574|590..=599|520|521|580)
+                    if matches!(self.world.block(n),90|91|460|461|510|511|530|540|541|560|561|570..=574|590..=599|520|521|580)
                     {
                         devices.insert(n);
                     }
                 }
             }
         }
-        for p in devices {
+        while let Some(p) = devices.pop_first() {
             let id = self.world.block(p);
             let m = self.world.meta(p);
             match id {
@@ -132,10 +146,20 @@ impl Sim {
                             .or_insert(self.ticks + 2 * u64::from(1 + ((m >> 2) & 3)));
                     }
                 }
+                540 => redstone::switch_junction(&mut self.world, p),
                 541 => {
                     let powered = crate::redstone::rail_powered(&self.world, p);
                     if powered != (m & 8 != 0) {
                         self.world.set_block(p, id, m ^ 8);
+                        // A changed power bit notifies adjacent rails in this tick.
+                        for d in Direction::HORIZONTAL {
+                            let q = p.offset(d);
+                            for rail in [q, q.offset(Direction::Down), q.offset(Direction::Up)] {
+                                if self.world.block(rail) == 541 {
+                                    devices.insert(rail);
+                                }
+                            }
+                        }
                     }
                 }
                 520 | 521 => self.piston(p, id, m),
@@ -322,19 +346,89 @@ impl Sim {
 }
 
 impl Sim {
+    pub(super) fn update_plate(&mut self, p: BlockPos, id: u16, m: u8, base: u64) {
+        let was = m & 1 != 0;
+        let half = if was { 0.0625 } else { 0.125 };
+        let mut area = Aabb {
+            min_x: p.x as f64 + 0.125,
+            min_y: p.y as f64 + 0.125,
+            min_z: p.z as f64 + 0.125,
+            max_x: p.x as f64 + 0.875,
+            max_y: p.y as f64 + 0.875,
+            max_z: p.z as f64 + 0.875,
+        };
+        match Direction::ALL.get(usize::from((m >> 1) & 7)) {
+            Some(Direction::Down) => {
+                area.min_y = p.y as f64;
+                area.max_y = area.min_y + half;
+            }
+            Some(Direction::Up) => {
+                area.max_y = p.y as f64 + 1.;
+                area.min_y = area.max_y - half;
+            }
+            Some(Direction::North) => {
+                area.min_z = p.z as f64;
+                area.max_z = area.min_z + half;
+            }
+            Some(Direction::South) => {
+                area.max_z = p.z as f64 + 1.;
+                area.min_z = area.max_z - half;
+            }
+            Some(Direction::West) => {
+                area.min_x = p.x as f64;
+                area.max_x = area.min_x + half;
+            }
+            _ => {
+                area.max_x = p.x as f64 + 1.;
+                area.min_x = area.max_x - half;
+            }
+        }
+        // Entity.canInteract rejects a dead player; a vehicle counts for its
+        // rider when the rider matches the plate's entity class.
+        let alive = !self.player.dead;
+        let player_only = matches!(id, 492 | 1100..=1105);
+        let on = alive && self.player.bounds().intersects(&area)
+            || (!player_only
+                && self
+                    .entities
+                    .trigger_bounds(matches!(id, 491 | 493))
+                    .any(|b| b.intersects(&area)))
+            || alive
+                && self
+                    .mounted
+                    .and_then(|v| self.entities.actor_bounds(v))
+                    .is_some_and(|b| b.intersects(&area));
+        if on != was {
+            self.world.set_block(p, id, m ^ 1);
+            self.sounds.push((p, "random.click"));
+        }
+        if on {
+            self.circuit_ticks.insert((p, id), base + 20);
+        }
+    }
+    pub(super) fn check_detector(&mut self, p: BlockPos, m: u8, base: u64) {
+        let inset = 0.125;
+        let area = Aabb {
+            min_x: p.x as f64 + inset,
+            min_y: p.y as f64 + inset,
+            min_z: p.z as f64 + inset,
+            max_x: (p.x + 1) as f64 - inset,
+            max_y: (p.y + 1) as f64 - inset,
+            max_z: (p.z + 1) as f64 - inset,
+        };
+        let present = self.entities.cart_in(area);
+        if present != (m & 8 != 0) {
+            self.world.set_block(p, 542, m ^ 8);
+        }
+        if present {
+            self.circuit_ticks.insert((p, 542), base + 20);
+        }
+    }
     pub(super) fn update_sensors(&mut self) {
         for p in self.world.triggers.iter().copied().collect::<Vec<_>>() {
             let id = self.world.block(p);
             let m = self.world.meta(p);
             let pressed = crate::redstone::plate(id);
-            let mut area = Aabb {
-                min_x: p.x as f64,
-                min_y: p.y as f64,
-                min_z: p.z as f64,
-                max_x: p.x as f64 + 1.,
-                max_y: p.y as f64 + 1.,
-                max_z: p.z as f64 + 1.,
-            };
             if id == 512 {
                 let delay = 2 * (1 + u16::from((m >> 2) & 3));
                 let time = self
@@ -374,7 +468,7 @@ impl Sim {
                 let on = if last == p {
                     false
                 } else {
-                    area = Aabb {
+                    let area = Aabb {
                         min_x: first.x.min(last.x) as f64,
                         min_y: first.y.min(last.y) as f64,
                         min_z: first.z.min(last.z) as f64,
@@ -403,60 +497,10 @@ impl Sim {
                 if self.world.container(p).as_ref() != Some(&sensor) {
                     self.world.set_container(p, sensor);
                 }
-            } else if pressed {
-                let was = m & 1 != 0;
-                if was && !self.ticks.is_multiple_of(20) {
-                    continue;
-                }
-                let half = if was { 0.0625 } else { 0.125 };
-                area.min_x += 0.125;
-                area.min_y += 0.125;
-                area.min_z += 0.125;
-                area.max_x -= 0.125;
-                area.max_y -= 0.125;
-                area.max_z -= 0.125;
-                match Direction::ALL.get(usize::from((m >> 1) & 7)) {
-                    Some(Direction::Down) => {
-                        area.min_y = p.y as f64;
-                        area.max_y = area.min_y + half;
-                    }
-                    Some(Direction::Up) => {
-                        area.max_y = p.y as f64 + 1.;
-                        area.min_y = area.max_y - half;
-                    }
-                    Some(Direction::North) => {
-                        area.min_z = p.z as f64;
-                        area.max_z = area.min_z + half;
-                    }
-                    Some(Direction::South) => {
-                        area.max_z = p.z as f64 + 1.;
-                        area.min_z = area.max_z - half;
-                    }
-                    Some(Direction::West) => {
-                        area.min_x = p.x as f64;
-                        area.max_x = area.min_x + half;
-                    }
-                    Some(Direction::East) => {
-                        area.max_x = p.x as f64 + 1.;
-                        area.min_x = area.max_x - half;
-                    }
-                    None => continue,
-                }
-                let on = self.player.bounds().intersects(&area)
-                    || (!matches!(id, 492 | 1100..=1105)
-                        && self
-                            .entities
-                            .trigger_bounds(matches!(id, 491 | 493))
-                            .any(|b| b.intersects(&area)));
-                if on != was {
-                    self.world.set_block(p, id, m ^ 1);
-                    self.sounds.push((p, "random.click"));
-                }
-            } else if id == 542 {
-                let on = self.entities.cart_in(area);
-                if on != (m & 8 != 0) {
-                    self.world.set_block(p, id, m ^ 8);
-                }
+            } else if pressed && m & 1 == 0 {
+                self.update_plate(p, id, m, self.ticks);
+            } else if id == 542 && m & 8 == 0 {
+                self.check_detector(p, m, self.ticks);
             }
         }
     }

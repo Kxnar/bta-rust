@@ -585,6 +585,25 @@ impl Entities {
                     .map(|e| e.ext_bounds()),
             )
     }
+    /// Bounding box of a loaded actor (the player's vehicle, for example).
+    pub(crate) fn actor_bounds(&self, id: u64) -> Option<Aabb> {
+        self.list
+            .iter()
+            .find(|e| e.state.id == id)
+            .map(|e| e.bounds())
+            .or_else(|| {
+                self.hostiles
+                    .iter()
+                    .find(|e| e.state.id == id)
+                    .map(|e| e.bounds())
+            })
+            .or_else(|| {
+                self.extra
+                    .iter()
+                    .find(|e| e.state.id == id)
+                    .map(|e| e.ext_bounds())
+            })
+    }
     pub(crate) fn cart_in(&self, area: Aabb) -> bool {
         self.extra
             .iter()
