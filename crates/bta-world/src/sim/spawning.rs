@@ -206,8 +206,10 @@ impl Sim {
                         if k == M::Butterfly && brightness <= 8 {
                             continue;
                         }
-                        self.entities
-                            .spawn_extended(WorldEntityKind::Mob(k), pos, DVec3::ZERO);
+                        let id =
+                            self.entities
+                                .spawn_extended(WorldEntityKind::Mob(k), pos, DVec3::ZERO);
+                        self.entities.spawn_init(&self.world, id);
                         count += 1;
                     }
                 }

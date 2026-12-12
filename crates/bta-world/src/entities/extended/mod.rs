@@ -6,10 +6,11 @@ mod projectiles;
 mod species;
 mod wolves;
 pub use species::{MobProperties, MobSpecies, WorldEntityKind};
-pub(crate) use wolves::{local_owner, owned_wolf, tamed_wolf};
+pub(in crate::entities) use wolves::wolf_armor_damage;
+pub(crate) use wolves::{local_owner, owned_wolf, tamed_wolf, wolf_armor_material};
 #[derive(Default)]
 struct TickEffects {
-    blasts: Vec<(DVec3, f32, bool)>,
+    blasts: Vec<(DVec3, f32, Blast)>,
     hits: Vec<HitEffect>,
     sounds: Vec<EntitySound>,
     attackers: Vec<(u64, MobSpecies)>,
@@ -19,14 +20,12 @@ struct TickEffects {
 struct HitEffect {
     id: u64,
     species: MobSpecies,
-    damage: i32,
-    push: DVec3,
-    from_player: bool,
+    hurt: Hurt,
     sound: Option<EntitySound>,
 }
 
 pub(crate) struct ExtraTickOutcome {
-    pub blasts: Vec<(DVec3, f32, bool)>,
+    pub blasts: Vec<(DVec3, f32, Blast)>,
     pub player_kills: Vec<MobSpecies>,
 }
 
@@ -250,9 +249,14 @@ impl Entities {
                     let fuse = e.original.entry("Fuse".into()).or_insert(Tag::Byte(80));
                     if let Tag::Byte(n) = fuse {
                         if *n <= 0 {
-                            effects
-                                .blasts
-                                .push((e.state.position + DVec3::Y * 0.5, 4., false));
+                            effects.blasts.push((
+                                e.state.position + DVec3::Y * 0.5,
+                                4.,
+                                Blast {
+                                    source: BlastSource::World,
+                                    flaming: false,
+                                },
+                            ));
                             return false;
                         }
                         *n -= 1;
@@ -372,19 +376,16 @@ impl Entities {
                 }
                 _ => {}
             }
-            if let Mob(species) = kind
-                && !matches!(species, MobSpecies::Butterfly | MobSpecies::FireflyCluster)
+            // `entity_move_effects` covers the mobs that move through `advance`.
+            if let Mob(species @ (MobSpecies::Squid | MobSpecies::Ghast)) = kind
                 && crate::physics::touches_cactus(world, e.ext_bounds())
             {
-                if species == MobSpecies::Wolf {
-                    e.original.insert("Sitting".into(), Tag::Byte(0));
-                }
                 cactus_hits.push((e.state.id, species));
             }
             e.state.position.y >= -64.
         });
         for (id, species) in cactus_hits {
-            self.hurt_actor(id, species, 1, DVec3::ZERO);
+            self.hurt_actor_with(id, species, Hurt::environment(1, Some(DamageType::Combat)));
         }
         self.spawn_painting_drops(painting_drops);
         self.sounds.extend(effects.sounds);
@@ -393,10 +394,10 @@ impl Entities {
         }
         let mut player_kills = Vec::new();
         for hit in effects.hits {
-            if let Some(killed) = self.hurt_actor_result(hit.id, hit.species, hit.damage, hit.push)
-            {
+            let by_player = hit.hurt.attacker == Attacker::Player;
+            if let Some(killed) = self.hurt_actor_outcome(hit.id, hit.species, hit.hurt) {
                 self.sounds.extend(hit.sound);
-                if killed && hit.from_player {
+                if killed && by_player {
                     player_kills.push(hit.species);
                 }
             }

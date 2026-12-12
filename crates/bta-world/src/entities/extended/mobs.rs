@@ -2,120 +2,159 @@
 
 use super::*;
 
+/// `MobSquid.updateAI`, `Mob.onLivingUpdate`'s move and `MobSquid.onLivingUpdate`'s
+/// tentacle and swimming update, in Java's order.
 pub(super) fn tick_squid(e: &mut Entity<WorldEntityKind>, world: &World) {
-    let p = e.state.position;
-    let is_water = |pos| {
+    use std::f32::consts::{PI, TAU};
+    let float = |e: &Entity<WorldEntityKind>, key: &str| match e.original.get(key) {
+        Some(Tag::Float(v)) => Some(*v),
+        _ => None,
+    };
+    // Constructor: tentacleSpeed = 1 / (nextFloat + 1) * 0.2; tentacleMovement starts at 0.
+    let mut tentacle_speed = match float(e, "BtaRustSquidRotVel") {
+        Some(v) => v,
+        None => 1.0 / (e.rng.next_float() + 1.0) * 0.2,
+    };
+    let mut movement = float(e, "BtaRustSquidPhase").unwrap_or(0.);
+    let mut speed = float(e, "BtaRustSquidSpeed").unwrap_or(0.);
+    let mut rotate = float(e, "BtaRustSquidRotate").unwrap_or(0.);
+    let mut t = [
+        float(e, "BtaRustSquidDx").unwrap_or(0.),
+        float(e, "BtaRustSquidDy").unwrap_or(0.),
+        float(e, "BtaRustSquidDz").unwrap_or(0.),
+    ];
+    // Entity.baseTick: checkOnWater(true) adds the current and sets wasInWater.
+    let was_in_water = if let Some((_, current)) = swimming::water_contact(world, e.ext_bounds()) {
+        e.velocity += current;
+        true
+    } else {
+        false
+    };
+    let block = |x: i32, y: i32, z: i32| world.block(BlockPos { x, y, z });
+    let water = |id: u16| {
         matches!(
-            world.block(pos),
+            id,
             crate::ids::FLUID_WATER_FLOWING | crate::ids::FLUID_WATER_STILL
         )
     };
-    let tile = BlockPos::from_coords((p + DVec3::Y * 0.25).to_array());
-    let in_water = is_water(tile);
-    let mut rot_vel = match e.original.get("BtaRustSquidRotVel") {
-        Some(Tag::Float(v)) => *v,
-        _ => 1.0 / (e.rng.next_float() + 1.0) * 0.2,
-    };
-    let mut phase = match e.original.get("BtaRustSquidPhase") {
-        Some(Tag::Float(v)) => *v,
-        _ => e.rng.next_float() * std::f32::consts::TAU,
-    };
-    let mut speed = match e.original.get("BtaRustSquidSpeed") {
-        Some(Tag::Float(v)) => *v,
-        _ => 0.0,
-    };
-    phase += rot_vel;
-    if phase > std::f32::consts::TAU {
-        phase -= std::f32::consts::TAU;
-        if e.rng.next_int_bounded(10) == 0 {
-            rot_vel = 1.0 / (e.rng.next_float() + 1.0) * 0.2;
+    // MobSquid.updateAI.
+    if e.rng.next_int_bounded(50) == 0 || !was_in_water || t == [0.; 3] {
+        let f = e.rng.next_float() * PI * 2.0;
+        t[0] = crate::math::trig(f, true) * 0.2;
+        let p = e.state.position;
+        let (x, y, z) = (p.x as i32, p.y as i32, p.z as i32);
+        let up = block(x, y + 3, z);
+        let down = block(x, y - 3, z);
+        let body = e.ext_bounds();
+        let touching = touching_non_water(world, body);
+        t[1] = if touching
+            && was_in_water
+            && block(x, (p.y + 1.) as i32, z) != crate::ids::AIR
+            && block(x, (p.y + 2.) as i32, z) != crate::ids::AIR
+        {
+            e.rng.next_float() * 0.2
+        } else if !water(up) {
+            -0.15 + e.rng.next_float() * 0.2
+        } else if !water(down) {
+            -0.05 + e.rng.next_float() * 0.4
+        } else {
+            -0.1 + e.rng.next_float() * 0.2
+        };
+        t[2] = crate::math::trig(f, false) * 0.2;
+    }
+    // MobSquid.moveEntityWithHeading: a plain Entity.move.
+    let m = move_body(world, e.ext_bounds(), e.velocity, e.grounded, 0.5);
+    e.state.position += m.delta;
+    e.grounded = m.grounded;
+    if m.delta.x != e.velocity.x {
+        e.velocity.x = 0.;
+    }
+    if m.delta.y != e.velocity.y {
+        e.velocity.y = 0.;
+    }
+    if m.delta.z != e.velocity.z {
+        e.velocity.z = 0.;
+    }
+    // Entity.move: checkOnWater(false).
+    let in_water = swimming::water_contact(world, e.ext_bounds()).is_some();
+    e.was_in_water = Some(in_water);
+    // MobSquid.onLivingUpdate after super.onLivingUpdate.
+    movement += tentacle_speed;
+    if movement > TAU {
+        movement = 0.0;
+        if e.rng.next_int_bounded(10) == 9 {
+            tentacle_speed = 1.0 / (e.rng.next_float() + 1.0) * 0.2;
         }
     }
-    let mut dir = match (
-        e.original.get("BtaRustSquidDx"),
-        e.original.get("BtaRustSquidDy"),
-        e.original.get("BtaRustSquidDz"),
-    ) {
-        (Some(Tag::Float(x)), Some(Tag::Float(y)), Some(Tag::Float(z))) => {
-            DVec3::new(f64::from(*x), f64::from(*y), f64::from(*z))
-        }
-        _ => DVec3::ZERO,
-    };
+    let wrap = |angle: f32| (angle + 180.).rem_euclid(360.) - 180.;
     if in_water {
-        let tentacle = if phase < std::f32::consts::PI {
-            let f = phase / std::f32::consts::PI;
+        let angle = if movement < PI {
+            let f = movement / PI;
             if f > 0.75 {
                 speed = 1.0;
+                rotate = 1.0;
+            } else {
+                rotate *= 0.8;
             }
-            (f * f * std::f32::consts::PI).sin() * std::f32::consts::PI * 0.25
+            crate::math::trig(f * f * PI, false) * PI * 0.25
         } else {
             speed *= 0.9;
+            rotate *= 0.99;
             0.0
         };
-        e.state.limb_swing_amount = tentacle;
-        if e.wander == 0 || dir.length_squared() < 1e-6 {
-            let a = e.rng.next_float() * std::f32::consts::TAU;
-            let mut dy = -0.1 + e.rng.next_float() * 0.2;
-            if !is_water(tile.offset(crate::Direction::Up)) && dy > 0.0 {
-                dy = -0.08;
-            }
-            dir = DVec3::new(
-                f64::from(a.cos() * 0.2),
-                f64::from(dy),
-                f64::from(a.sin() * 0.2),
-            );
-            e.wander = 40 + e.rng.next_int_bounded(40) as u32;
-        }
-        e.wander = e.wander.saturating_sub(1);
-        if !is_water(tile.offset(crate::Direction::Up)) && dir.y > 0.0 {
-            dir.y = -0.05;
-        }
-        e.velocity = dir * f64::from(speed);
-        let m = move_body(world, e.ext_bounds(), e.velocity, false, 0.);
-        e.state.position += m.delta;
-        e.grounded = m.grounded;
-        if (m.delta.x - e.velocity.x).abs() > 1e-5
-            || (m.delta.y - e.velocity.y).abs() > 1e-5
-            || (m.delta.z - e.velocity.z).abs() > 1e-5
-        {
-            e.wander = 0;
-        }
-        let horiz = e.velocity.x.hypot(e.velocity.z);
-        if horiz > 1e-4 || e.velocity.y.abs() > 1e-4 {
-            let wrap = |angle: f32| (angle + 180.).rem_euclid(360.) - 180.;
-            let target_yaw = (-e.velocity.x).atan2(e.velocity.z).to_degrees() as f32;
-            e.state.body_yaw += wrap(target_yaw - e.state.body_yaw) * 0.1;
-            e.state.yaw = e.state.body_yaw;
-            e.state.head_yaw = e.state.body_yaw;
-            let target_pitch = -horiz.atan2(e.velocity.y).to_degrees() as f32;
-            e.state.head_pitch += (target_pitch - e.state.head_pitch) * 0.1;
-        }
+        e.state.limb_swing_amount = angle;
+        e.velocity = DVec3::new(
+            f64::from(t[0] * speed),
+            f64::from(t[1] * speed),
+            f64::from(t[2] * speed),
+        );
+        let horizontal = e.velocity.x.hypot(e.velocity.z) as f32;
+        let yaw = -(e.velocity.x.atan2(e.velocity.z) as f32) * 180.0 / PI;
+        e.state.body_yaw += wrap(yaw - e.state.body_yaw) * 0.1;
+        e.state.yaw = e.state.body_yaw;
+        e.state.head_yaw = e.state.body_yaw;
+        let pitch = -(horizontal.atan2(e.velocity.y as f32)) * 180.0 / PI;
+        e.state.head_pitch += (pitch - e.state.head_pitch) * 0.1;
     } else {
-        e.state.limb_swing_amount = phase.sin().abs() * std::f32::consts::PI * 0.25;
+        e.state.limb_swing_amount = crate::math::trig(movement, false).abs() * PI * 0.25;
         e.velocity.x = 0.0;
-        e.velocity.z = 0.0;
         e.velocity.y = (e.velocity.y - 0.08) * 0.98;
-        let m = move_body(world, e.ext_bounds(), e.velocity, e.grounded, 0.);
-        e.state.position += m.delta;
-        e.grounded = m.grounded;
-        if m.delta.y != e.velocity.y {
-            e.velocity.y = 0.0;
-        }
+        e.velocity.z = 0.0;
         e.state.head_pitch += (-90.0 - e.state.head_pitch) * 0.02;
     }
-    e.state.hurt_ticks = e.state.hurt_ticks.saturating_sub(1);
-    e.original
-        .insert("BtaRustSquidRotVel".into(), Tag::Float(rot_vel));
-    e.original
-        .insert("BtaRustSquidPhase".into(), Tag::Float(phase));
-    e.original
-        .insert("BtaRustSquidSpeed".into(), Tag::Float(speed));
-    e.original
-        .insert("BtaRustSquidDx".into(), Tag::Float(dir.x as f32));
-    e.original
-        .insert("BtaRustSquidDy".into(), Tag::Float(dir.y as f32));
-    e.original
-        .insert("BtaRustSquidDz".into(), Tag::Float(dir.z as f32));
+    for (key, value) in [
+        ("BtaRustSquidRotVel", tentacle_speed),
+        ("BtaRustSquidPhase", movement),
+        ("BtaRustSquidSpeed", speed),
+        ("BtaRustSquidRotate", rotate),
+        ("BtaRustSquidDx", t[0]),
+        ("BtaRustSquidDy", t[1]),
+        ("BtaRustSquidDz", t[2]),
+    ] {
+        e.original.insert(key.into(), Tag::Float(value));
+    }
+}
+
+/// `MobSquid.isTouchingBlock`: a non-water block within a quarter block of the body.
+fn touching_non_water(world: &World, b: Aabb) -> bool {
+    let min = BlockPos::from_coords([b.min_x - 0.25, b.min_y - 0.25, b.min_z - 0.25]);
+    let max = BlockPos::from_coords([b.max_x + 0.25, b.max_y + 0.25, b.max_z + 0.25]);
+    for x in min.x..=max.x {
+        for y in min.y..=max.y {
+            for z in min.z..=max.z {
+                let id = world.block(BlockPos { x, y, z });
+                if id != crate::ids::AIR
+                    && !matches!(
+                        id,
+                        crate::ids::FLUID_WATER_FLOWING | crate::ids::FLUID_WATER_STILL
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 pub(super) fn tick_flying_mob(e: &mut Entity<WorldEntityKind>, world: &World) {

@@ -93,6 +93,18 @@ impl MobSpecies {
             Self::Pig | Self::Sheep | Self::Cow | Self::Chicken | Self::Squid | Self::Deer => 10,
         }
     }
+    /// `Entity.fireImmune`.
+    pub(crate) fn fire_immune(self) -> bool {
+        matches!(self, Self::Ghast | Self::FireflyCluster)
+    }
+    /// `Mob.canBreatheUnderwater`.
+    pub(crate) fn breathes_underwater(self) -> bool {
+        matches!(self, Self::Squid | Self::ZombiePigman | Self::Ghast)
+    }
+    /// `getHeadHeight() / bbHeight`.
+    pub(crate) fn head_scale(self) -> f64 {
+        if self == Self::Wolf { 0.8 } else { 0.85 }
+    }
     pub fn properties(self) -> MobProperties {
         let (max_health, width, height, attack_strength) = match self {
             Self::Zombie => (20, 0.6, 1.825, 5),

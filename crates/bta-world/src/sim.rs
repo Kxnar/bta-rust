@@ -17,6 +17,8 @@ mod signs;
 mod spawning;
 mod tiles;
 mod treecapitator;
+#[cfg(test)]
+mod world_rule_tests;
 
 pub(crate) use blocks::ember_fling;
 pub use commands::FillMode;
@@ -338,6 +340,18 @@ impl Sim {
     }
     pub fn weather(&self) -> WeatherSnapshot {
         self.weather_manager.snapshot()
+    }
+    /// World state for living-mob updates this tick.
+    pub(crate) fn mob_env(&self) -> crate::entities::MobEnv {
+        let kind = self.world.generator.world_type;
+        let weather = self.weather();
+        crate::entities::MobEnv {
+            sky_darkness: self.sky_darkness(0.),
+            weather: weather.current,
+            weather_power: weather.power,
+            has_sky: kind.has_sky(),
+            nether: kind.is_nether(),
+        }
     }
     pub fn sky_darkness(&self, partial: f32) -> u8 {
         self.sky_darkness_at(self.seasons, partial)
@@ -773,6 +787,7 @@ impl Sim {
             self.seated = None;
         }
         if !self.player.sleeping && self.seated.is_none() {
+            self.player.allow_sprinting = self.allows_sprinting();
             self.player.tick_in_weather(
                 &self.world,
                 &input,
@@ -1026,14 +1041,20 @@ impl Sim {
             self.mounted = None;
             self.end_riding();
         }
+        let env = self.mob_env();
+        self.entities.living_tick(&self.world, &env);
         for (pos, power) in self
             .entities
             .update_hostiles(&self.world, &mut self.player, self.ticks)
         {
-            self.explode_with_terrain(pos, power, self.rule_or("mobGriefing", true));
+            let creeper = entities::Blast {
+                source: entities::BlastSource::Mob,
+                flaming: false,
+            };
+            self.explode_from(pos, power, creeper);
         }
 
-        let mob_griefing = self.rule_or("mobGriefing", true);
+        let mob_griefing = self.rule_or("doMobGriefing", true);
         let sky_darkness = self.sky_darkness(0.);
         let effects = self
             .entities
@@ -1041,8 +1062,8 @@ impl Sim {
         for species in effects.player_kills {
             self.record_mob_kill(species);
         }
-        for (pos, size, from_mob) in effects.blasts {
-            self.explode_with_terrain(pos, size, !from_mob || mob_griefing);
+        for (pos, size, blast) in effects.blasts {
+            self.explode_from(pos, size, blast);
         }
         for (kind, pos) in self.entities.ambient_particles() {
             self.particle(kind, pos);

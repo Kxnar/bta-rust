@@ -1,0 +1,265 @@
+//! `Entity.interact` and `Item.useOnEntity` against Java 8.0.1.
+
+use super::*;
+use crate::entities::{MobSpecies, WorldEntityKind};
+use bta_core::nbt::NbtTag as Tag;
+
+const SHEARS: u16 = 16487;
+const JAR: u16 = 16519;
+
+fn sim_with_shears() -> Sim {
+    let mut reg = registry();
+    reg.items.push(ItemDef {
+        max_damage: 238,
+        max_stack_size: 1,
+        is_block_item: false,
+        block_id: None,
+        ..item(SHEARS, "minecraft:item/tool_shears")
+    });
+    let mut s = Sim::with_registry(flat(), Arc::new(reg)).unwrap();
+    s.player.position = DVec3::new(3.5, 7., 3.5);
+    s
+}
+fn mob(s: &mut Sim, species: MobSpecies, at: DVec3) -> (u64, WorldEntityKind) {
+    let k = WorldEntityKind::Mob(species);
+    (s.entities.spawn_extended(k, at, DVec3::ZERO), k)
+}
+fn data(s: &mut Sim, id: u64, key: &str) -> Option<Tag> {
+    s.entities.data_mut(id).and_then(|d| d.get(key).cloned())
+}
+fn drops(s: &Sim) -> Vec<ItemStack> {
+    s.entities
+        .render_states()
+        .filter_map(|e| match e.kind {
+            EntityKind::Dropped(stack) => Some(stack),
+            _ => None,
+        })
+        .collect()
+}
+
+// SIM-10: shears roll 2-4 wool from the sheep's random, spawn one stack per item
+// and wear the shears.
+#[test]
+fn shearing_sheep_drops_single_wool_items_and_wears_shears() {
+    let mut s = sim_with_shears();
+    let (id, k) = mob(&mut s, MobSpecies::Sheep, DVec3::new(5.5, 4., 5.5));
+    s.entities
+        .data_mut(id)
+        .unwrap()
+        .insert("Color".into(), Tag::Byte(14));
+    let mut rng = s.entities.actor(id).unwrap().rng.clone();
+    let expected = 2 + rng.next_int_bounded(3);
+    s.inventory.slots[0] = Some(ItemStack::new(SHEARS, 1));
+    assert!(s.use_actor(id, k));
+    assert_eq!(data(&mut s, id, "Sheared"), Some(Tag::Byte(1)));
+    let wool = drops(&s);
+    assert_eq!(wool.len(), expected as usize);
+    assert!(wool.iter().all(|w| *w == ItemStack::with_meta(110, 1, 14)));
+    assert_eq!(s.inventory.held().unwrap().meta, 1);
+    // Sheared sheep ignore further shearing.
+    assert!(!s.use_actor(id, k));
+}
+
+// SIM-11: dye is only used when it changes the fleece colour.
+#[test]
+fn dyeing_a_sheep_its_own_colour_keeps_the_dye() {
+    let mut s = sim_with_shears();
+    let (id, k) = mob(&mut s, MobSpecies::Sheep, DVec3::new(5.5, 4., 5.5));
+    s.entities
+        .data_mut(id)
+        .unwrap()
+        .insert("Color".into(), Tag::Byte(0));
+    // Bone meal (meta 15) is white, which the sheep already is.
+    s.inventory.slots[0] = Some(ItemStack::with_meta(ids::DYE, 2, 15));
+    assert!(!s.use_actor(id, k));
+    assert_eq!(s.inventory.held().unwrap().count, 2);
+    // Rose red (meta 1) turns it red (14).
+    s.inventory.slots[0] = Some(ItemStack::with_meta(ids::DYE, 2, 1));
+    assert!(s.use_actor(id, k));
+    assert_eq!(data(&mut s, id, "Color"), Some(Tag::Byte(14)));
+    assert_eq!(s.inventory.held().unwrap().count, 1);
+}
+
+// ANIMAL-01: shears pluck one or two feathers and hurt the chicken.
+#[test]
+fn shearing_a_chicken_plucks_feathers_and_hurts_it() {
+    let mut s = sim_with_shears();
+    let (id, k) = mob(&mut s, MobSpecies::Chicken, DVec3::new(5.5, 4., 5.5));
+    let mut rng = s.entities.actor(id).unwrap().rng.clone();
+    let expected = 1 + rng.next_int_bounded(2);
+    s.inventory.slots[0] = Some(ItemStack::new(SHEARS, 1));
+    assert!(s.use_actor(id, k));
+    let feathers = drops(&s);
+    assert_eq!(feathers.len(), expected as usize);
+    assert!(feathers.iter().all(|f| *f == ItemStack::new(16416, 1)));
+    assert_eq!(data(&mut s, id, "Health"), Some(Tag::Short(3)));
+    assert_eq!(s.inventory.held().unwrap().meta, 1);
+    // The hurt chicken can't be plucked again until it recovers.
+    assert!(!s.use_actor(id, k));
+}
+
+// ANIMAL-02, ANIMAL-03: mushrooms heal pigs; sneaking takes the saddle back.
+#[test]
+fn pigs_eat_mushrooms_and_give_back_saddles() {
+    let mut s = sim_with_shears();
+    let (id, k) = mob(&mut s, MobSpecies::Pig, DVec3::new(5.5, 4., 5.5));
+    s.entities
+        .data_mut(id)
+        .unwrap()
+        .insert("Health".into(), Tag::Short(5));
+    s.inventory.slots[0] = Some(ItemStack::new(340, 2));
+    assert!(s.use_actor(id, k));
+    assert_eq!(data(&mut s, id, "Health"), Some(Tag::Short(9)));
+    assert_eq!(s.inventory.held().unwrap().count, 1);
+    assert!(s.entities.sounds.iter().any(|e| e.key == "random.bite"));
+
+    s.inventory.slots[0] = Some(ItemStack::new(16457, 1));
+    assert!(s.use_actor(id, k));
+    assert_eq!(data(&mut s, id, "Saddle"), Some(Tag::Byte(1)));
+    assert!(s.inventory.held().is_none());
+    s.player.crouched = true;
+    assert!(s.use_actor(id, k));
+    assert_eq!(data(&mut s, id, "Saddle"), Some(Tag::Byte(0)));
+    assert_eq!(s.inventory.slots[0], Some(ItemStack::new(16457, 1)));
+}
+
+// ANIMAL-07, ANIMAL-08: owners fit and remove wolf armor and take carried items.
+#[test]
+fn owners_dress_wolves_and_take_their_items() {
+    let mut s = sim_with_shears();
+    let (id, k) = mob(&mut s, MobSpecies::Wolf, DVec3::new(5.5, 4., 5.5));
+    let wolf = s.entities.data_mut(id).unwrap();
+    wolf.insert("BtaRustTamed".into(), Tag::Byte(1));
+    wolf.insert("Sitting".into(), Tag::Byte(1));
+    wolf.insert(
+        "HeldItem".into(),
+        Tag::Compound(save_state::write_stack(ItemStack::new(18395, 1))),
+    );
+    s.inventory.slots[0] = Some(ItemStack::new(16558, 1));
+    assert!(s.use_actor(id, k));
+    let armor = data(&mut s, id, "Armor").and_then(|t| save_state::stack(&t));
+    assert_eq!(armor, Some(ItemStack::new(16558, 1)));
+    assert!(s.inventory.slots[0].is_none());
+
+    // A sitting wolf hands over its item instead of standing up.
+    assert!(s.use_actor(id, k));
+    assert_eq!(s.inventory.slots[0], Some(ItemStack::new(18395, 1)));
+    assert_eq!(data(&mut s, id, "HeldItem"), None);
+    assert_eq!(data(&mut s, id, "Sitting"), Some(Tag::Byte(1)));
+
+    s.inventory.slots[0] = None;
+    s.player.crouched = true;
+    assert!(s.use_actor(id, k));
+    assert_eq!(data(&mut s, id, "Armor"), None);
+    assert_eq!(drops(&s), vec![ItemStack::new(16558, 1)]);
+}
+
+// ANIMAL-06: jars capture butterflies and take fireflies from a cluster.
+#[test]
+fn jars_capture_butterflies_and_fireflies() {
+    let mut s = sim_with_shears();
+    let (fly, k) = mob(&mut s, MobSpecies::Butterfly, DVec3::new(5.5, 5., 5.5));
+    s.entities
+        .data_mut(fly)
+        .unwrap()
+        .insert("Color".into(), Tag::Byte(2));
+    s.inventory.slots[0] = Some(ItemStack::new(JAR, 3));
+    assert!(s.use_actor(fly, k));
+    assert!(s.entities.data_mut(fly).is_none());
+    assert_eq!(s.inventory.slots[0], Some(ItemStack::new(JAR, 2)));
+    assert_eq!(s.inventory.slots[1], Some(ItemStack::new(16541, 1)));
+
+    let (cluster, k) = mob(&mut s, MobSpecies::FireflyCluster, DVec3::new(5.5, 5., 5.5));
+    let d = s.entities.data_mut(cluster).unwrap();
+    d.insert("FireflyCount".into(), Tag::Int(2));
+    d.insert("colour".into(), Tag::Byte(1));
+    assert!(s.use_actor(cluster, k));
+    assert_eq!(data(&mut s, cluster, "FireflyCount"), Some(Tag::Int(1)));
+    assert_eq!(s.inventory.slots[2], Some(ItemStack::new(16522, 1)));
+    // The cluster's last firefly escapes: the cluster goes, the jar stays empty.
+    assert!(!s.use_actor(cluster, k));
+    assert!(s.entities.data_mut(cluster).is_none());
+    assert_eq!(s.inventory.slots[0], Some(ItemStack::new(JAR, 1)));
+}
+
+// ANIMAL-21: butterflies and fireflies can't be selected without a jar, and
+// butterflies ignore melee and fall damage.
+#[test]
+fn butterflies_are_only_selectable_with_a_jar() {
+    let mut s = sim_with_shears();
+    s.player.pitch = 0.;
+    s.player.yaw = 0.;
+    let eye = s.player.eye();
+    let at = eye + s.player.look() * 2. - DVec3::Y * 0.1;
+    let (fly, _) = mob(&mut s, MobSpecies::Butterfly, at);
+    assert_eq!(
+        s.entities
+            .target_entity(eye, s.player.look(), 4., None, None, 1.),
+        None
+    );
+    assert_eq!(
+        s.entities
+            .target_entity(eye, s.player.look(), 4., Some(16519), None, 1.)
+            .map(|t| t.0),
+        Some(fly)
+    );
+    let before = data(&mut s, fly, "Health");
+    for kind in [
+        crate::entities::DamageType::Combat,
+        crate::entities::DamageType::Fall,
+    ] {
+        s.entities.hurt_actor_with(
+            fly,
+            MobSpecies::Butterfly,
+            crate::entities::Hurt::environment(1, Some(kind)),
+        );
+    }
+    assert_eq!(data(&mut s, fly, "Health"), before);
+}
+
+// SIM-14: a furnace minecart is always pushed away from the player.
+#[test]
+fn furnace_minecart_push_points_away_from_the_player() {
+    let mut s = sim_with_shears();
+    let id = s.entities.spawn_extended(
+        WorldEntityKind::Minecart,
+        DVec3::new(6.5, 4., 3.5),
+        DVec3::ZERO,
+    );
+    s.entities
+        .data_mut(id)
+        .unwrap()
+        .insert("Type".into(), Tag::Int(2));
+    s.player.yaw = 90.;
+    assert!(s.use_actor(id, WorldEntityKind::Minecart));
+    assert_eq!(data(&mut s, id, "PushX"), Some(Tag::Double(3.)));
+    assert_eq!(data(&mut s, id, "PushZ"), Some(Tag::Double(0.)));
+}
+
+// SIM-03: a player's hit angers pigmen within 32 of the victim's box, from each
+// pigman's random; fire neither hurts nor angers them.
+#[test]
+fn hitting_a_pigman_angers_pigmen_near_the_victim() {
+    let mut s = sim_with_shears();
+    let victim_at = DVec3::new(40.5, 4., 3.5);
+    let (victim, k) = mob(&mut s, MobSpecies::ZombiePigman, victim_at);
+    let (near, _) = mob(&mut s, MobSpecies::ZombiePigman, victim_at + DVec3::X * 30.);
+    let (far, _) = mob(&mut s, MobSpecies::ZombiePigman, victim_at - DVec3::X * 34.);
+    s.entities.hurt_actor_with(
+        victim,
+        MobSpecies::ZombiePigman,
+        crate::entities::Hurt::environment(4, Some(crate::entities::DamageType::Fire)),
+    );
+    assert_eq!(data(&mut s, victim, "Anger"), None);
+    assert_eq!(data(&mut s, victim, "Health"), Some(Tag::Short(20)));
+
+    let mut expect = |id| {
+        let mut r = s.entities.actor(id).unwrap().rng.clone();
+        Tag::Short(400 + r.next_int_bounded(400) as i16)
+    };
+    let (want_victim, want_near) = (expect(victim), expect(near));
+    s.attack_actor(victim, k);
+    assert_eq!(data(&mut s, victim, "Anger"), Some(want_victim));
+    assert_eq!(data(&mut s, near, "Anger"), Some(want_near));
+    assert_eq!(data(&mut s, far, "Anger"), None);
+}

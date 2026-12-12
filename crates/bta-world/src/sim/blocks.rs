@@ -126,9 +126,14 @@ impl Sim {
 
     fn explode_ember(&mut self, pos: BlockPos) {
         self.world.set_block(pos, AIR, 0);
-        self.explode(
+        // BlockLogicEmber: no exploder, flaming.
+        self.explode_from(
             DVec3::new(f64::from(pos.x), f64::from(pos.y), f64::from(pos.z)),
             3.,
+            entities::Blast {
+                source: entities::BlastSource::World,
+                flaming: true,
+            },
         );
     }
 

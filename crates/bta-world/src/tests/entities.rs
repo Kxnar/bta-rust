@@ -150,6 +150,17 @@ fn passive_population_and_hostile_pose_roundtrip() {
     );
     assert!(mobs.load(&Tag::Compound(saved)));
     world.ensure_chunk(ChunkPos { x: 1, z: 0 }).unwrap();
+    // Mob.baseTick counts hurtTime down before the movement step.
+    mobs.living_tick(
+        &world,
+        &entities::MobEnv {
+            sky_darkness: 11,
+            weather: crate::Weather::Clear,
+            weather_power: 0.,
+            has_sky: true,
+            nether: false,
+        },
+    );
     mobs.tick(
         &world,
         DVec3::new(8., 7., 8.),

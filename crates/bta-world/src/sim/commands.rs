@@ -261,6 +261,7 @@ impl Sim {
                     .ensure_chunk(column(p))
                     .map_err(|_| "Could not load chunk")?;
                 let id = self.entities.spawn_extended(k, p, DVec3::ZERO);
+                self.entities.spawn_init(&self.world, id);
                 Ok(format!("Summoned {} ({id})", k.key()))
             }
             ["kill"] => {

@@ -1,0 +1,933 @@
+//! Shared living-mob state from Java `Entity.baseTick`, `Mob.baseTick` and `Mob.hurt`:
+//! fire, air, fall distance and the hearts-flash hurt window.
+
+use super::*;
+use crate::{BlockPos, weather::Weather};
+
+/// `DamageType`. `None` in [`Hurt::kind`] is Java's `null` type.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DamageType {
+    Combat,
+    Blast,
+    Fall,
+    Fire,
+    Drown,
+}
+impl DamageType {
+    /// `DamageType.shouldDamageArmor`.
+    pub(crate) fn damages_armor(self) -> bool {
+        self != Self::Drown
+    }
+    /// Index into [`crate::inventory::ArmorPiece::resist`] (`ArmorMaterial.getProtection`).
+    pub(crate) fn resist_index(self) -> Option<usize> {
+        match self {
+            Self::Combat => Some(0),
+            Self::Fall => Some(1),
+            Self::Fire => Some(2),
+            Self::Blast => Some(3),
+            Self::Drown => None,
+        }
+    }
+}
+
+/// The attacker classes that `Mob.hurt` overrides test with `instanceof`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Attacker {
+    /// `hurt(null, ...)`: environment damage without knockback.
+    None,
+    Player,
+    /// An ownerless `ProjectileArrow` (owned projectiles pass their owner).
+    Arrow,
+    Mob(MobSpecies),
+    /// Any other entity, such as primed TNT in an explosion.
+    Other,
+}
+
+/// One `Mob.hurt(attacker, damage, type)` call. `push` is the knockback that the
+/// first hit of a flash window applies.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Hurt {
+    pub damage: i32,
+    pub kind: Option<DamageType>,
+    pub attacker: Attacker,
+    pub push: DVec3,
+}
+impl Hurt {
+    pub(crate) fn player(damage: i32, push: DVec3) -> Self {
+        Self {
+            damage,
+            kind: Some(DamageType::Combat),
+            attacker: Attacker::Player,
+            push,
+        }
+    }
+    pub(crate) fn environment(damage: i32, kind: Option<DamageType>) -> Self {
+        Self {
+            damage,
+            kind,
+            attacker: Attacker::None,
+            push: DVec3::ZERO,
+        }
+    }
+}
+
+/// `Explosion.exploder`, which decides the griefing rule, and `isFlaming`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Blast {
+    pub source: BlastSource,
+    pub flaming: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BlastSource {
+    /// No exploder: primed TNT, beds and ownerless projectiles (`doExplosionGriefing`).
+    World,
+    Player,
+    /// A mob, or a projectile a mob fired (`doMobGriefing`).
+    Mob,
+}
+impl BlastSource {
+    pub(crate) fn of_owner(owner: Option<u64>) -> Self {
+        match owner {
+            None => Self::World,
+            Some(0) => Self::Player,
+            Some(_) => Self::Mob,
+        }
+    }
+}
+
+/// What `Mob.onDeath` needs after the hit that killed the actor.
+pub(crate) struct DeathDrops {
+    pub position: DVec3,
+    pub data: Compound,
+    pub seed: i64,
+    /// The actor's own random as it was at death, for drops Java rolls from it.
+    pub rng: JavaRandom,
+    /// `Entity.isOnFire()` when the actor died.
+    pub burning: bool,
+}
+
+/// Per-tick world state that living-mob updates read.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MobEnv {
+    /// `World.skyDarken`.
+    pub sky_darkness: u8,
+    pub weather: Weather,
+    /// `WeatherManager.getWeatherPower`.
+    pub weather_power: f32,
+    pub has_sky: bool,
+    pub nether: bool,
+}
+impl MobEnv {
+    /// `World.isDaytime`.
+    pub(crate) fn daytime(&self) -> bool {
+        self.sky_darkness < 4
+    }
+    /// `World.getLightBrightness`: the world type's ramp at `getBlockLightValue`.
+    pub(crate) fn brightness(&self, world: &World, p: BlockPos) -> f32 {
+        let light = world.packed_light(p);
+        let sky = if self.has_sky { light >> 4 } else { 0 };
+        let level = sky.saturating_sub(self.sky_darkness).max(light & 15);
+        crate::lighting::ramp_with_min(level, if self.nether { 0.15 } else { 0.05 })
+    }
+    /// `World.isBlockBeingRainedOn`.
+    pub(crate) fn rained_on(&self, world: &World, p: BlockPos) -> bool {
+        world.height(p.x, p.z).is_some_and(|h| h <= p.y)
+            && world
+                .biome_at(p)
+                .is_some_and(|b| self.weather.precipitation(b).is_some())
+    }
+    /// `MobZombie`, `MobSkeleton` and `MobSnowman`: the daylight test before
+    /// `random.nextFloat()`, and the weather test after it.
+    fn sunlit(&self, world: &World, feet: BlockPos, brightness: f32) -> bool {
+        self.daytime()
+            && brightness > 0.5
+            && world.height(feet.x, feet.z).is_some_and(|h| h <= feet.y)
+    }
+    fn dry_enough_to_burn(&self) -> bool {
+        // `!weather.isDamp()`, except Fog at power 0.8 or more.
+        !matches!(
+            self.weather,
+            Weather::Rain
+                | Weather::Snow
+                | Weather::Storm
+                | Weather::WinterSnow
+                | Weather::BloodRain
+        ) && (self.weather != Weather::Fog || self.weather_power < 0.8)
+            && self.weather != Weather::Nether
+    }
+}
+
+impl<K> Entity<K> {
+    /// `Entity.isOnFire()` for a mob of `mob`.
+    pub(super) fn burning(&self, mob: MobSpecies) -> bool {
+        !mob.fire_immune() && self.fire > 0
+    }
+    pub(super) fn death_drops(&mut self, mob: MobSpecies) -> DeathDrops {
+        DeathDrops {
+            position: self.state.position,
+            data: self.original.clone(),
+            rng: self.rng.clone(),
+            seed: self.rng.next_long(),
+            burning: self.burning(mob),
+        }
+    }
+    fn health(&mut self, mob: MobSpecies) -> &mut i16 {
+        let hp = self
+            .original
+            .entry("Health".into())
+            .or_insert(Tag::Short(mob.properties().max_health as i16));
+        if !matches!(hp, Tag::Short(_)) {
+            *hp = Tag::Short(0);
+        }
+        let Tag::Short(h) = hp else { unreachable!() };
+        h
+    }
+    /// `Mob.damageEntity`, with `MobWolf`'s armor reduction.
+    fn damage_entity(&mut self, mob: MobSpecies, amount: i32, kind: Option<DamageType>) {
+        let amount = if mob == MobSpecies::Wolf {
+            super::extended::wolf_armor_damage(self, amount, kind)
+        } else {
+            amount
+        };
+        let h = self.health(mob);
+        *h = (i32::from(*h) - amount).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16;
+    }
+    /// `Mob.hurt` and the species overrides: `None` when the damage was refused,
+    /// else whether the actor died.
+    pub(super) fn hit(
+        &mut self,
+        mob: MobSpecies,
+        h: Hurt,
+        sounds: &mut Vec<EntitySound>,
+    ) -> Option<bool> {
+        let before = i32::from(*self.health(mob));
+        let dead = self.hurt(mob, h, sounds);
+        if mob == MobSpecies::ArmoredZombie {
+            let after = i32::from(*self.health(mob));
+            self.shed_chainlinks(before, after);
+        }
+        dead
+    }
+    /// `Mob.hurt` with each species' overrides.
+    fn hurt(&mut self, mob: MobSpecies, h: Hurt, sounds: &mut Vec<EntitySound>) -> Option<bool> {
+        let mut damage = h.damage;
+        if mob == MobSpecies::Wolf {
+            // MobWolf.hurt stands the wolf up and halves damage from other mobs.
+            self.original.insert("Sitting".into(), Tag::Byte(0));
+            if !matches!(
+                h.attacker,
+                Attacker::None | Attacker::Player | Attacker::Arrow
+            ) {
+                damage = (damage + 1) / 2;
+            }
+        }
+        // MobButterfly.hurt only accepts environmental damage; MobZombiePig.hurt
+        // refuses fire.
+        if mob == MobSpecies::Butterfly
+            && matches!(h.kind, Some(DamageType::Combat | DamageType::Fall))
+            || mob == MobSpecies::ZombiePigman && h.kind == Some(DamageType::Fire)
+        {
+            return None;
+        }
+        if self.dying() {
+            return None;
+        }
+        let first = if self.hearts_flash > 10 {
+            if damage <= self.last_damage {
+                return None;
+            }
+            self.damage_entity(mob, damage - self.last_damage, h.kind);
+            self.last_damage = damage;
+            false
+        } else {
+            self.last_damage = damage;
+            self.hearts_flash = 20;
+            self.damage_entity(mob, damage, h.kind);
+            if damage > 0 {
+                self.state.hurt_ticks = 10;
+            }
+            true
+        };
+        if first {
+            self.velocity += h.push;
+        }
+        let dead = self.dying();
+        // Mob.hurt: playDeathSound, or playHurtSound when damage > 0.
+        if first
+            && (dead || damage > 0)
+            && let Some(sound) = EntitySound::hurt(mob, dead, self.state.position, &mut self.rng)
+        {
+            sounds.push(sound);
+        }
+        Some(dead)
+    }
+    /// `Mob.isUnderAcidOrWater` at `getHeadHeight`.
+    fn head_under_water(&self, world: &World, mob: MobSpecies, height: f64) -> bool {
+        let head = self.state.position.y + height * mob.head_scale();
+        let p = BlockPos::from_coords([self.state.position.x, head, self.state.position.z]);
+        let id = world.block(p);
+        if !matches!(
+            id,
+            crate::ids::FLUID_WATER_STILL | crate::ids::FLUID_WATER_FLOWING | 1062 | 1063
+        ) {
+            return false;
+        }
+        let level = world.meta(p) & 15;
+        let depth = if level >= 8 { 0 } else { level };
+        // (y + 1) - (BlockLogicFluid.getHeight(meta) - 0.2).
+        let surface = (p.y + 1) as f32 - (f32::from(depth + 1) / 8. - 0.2);
+        head < f64::from(surface)
+    }
+}
+
+impl Entities {
+    /// `Entity.baseTick` and `Mob.baseTick` before the AI step: fire damage,
+    /// drowning and the hurt and hearts-flash timers. Daylight ignition from
+    /// `MobZombie`, `MobSkeleton` and `MobSnowman.onLivingUpdate` follows.
+    pub(crate) fn living_tick(&mut self, world: &World, env: &MobEnv) {
+        let mut deaths = Vec::new();
+        let mut shed = Vec::new();
+        macro_rules! group {
+            ($group:expr, $species:expr, $bounds:ident) => {
+                for e in &mut $group {
+                    let Some(mob) = $species(e) else { continue };
+                    if !world.has_chunk(crate::sim::column(e.state.position)) {
+                        continue;
+                    }
+                    let height = {
+                        let b = e.$bounds();
+                        b.max_y - b.min_y
+                    };
+                    if e.base_tick(world, env, mob, height, &mut self.sounds) {
+                        deaths.push((mob, e.death_drops(mob)));
+                    }
+                    shed.append(&mut e.shed);
+                }
+            };
+        }
+        group!(
+            self.list,
+            |e: &Entity| match e.state.kind {
+                EntityKind::Passive(k) => Some(MobSpecies::from(k)),
+                _ => None,
+            },
+            bounds
+        );
+        group!(
+            self.hostiles,
+            |e: &Entity<HostileKind>| Some(MobSpecies::from(e.state.kind)),
+            bounds
+        );
+        group!(
+            self.extra,
+            |e: &Entity<WorldEntityKind>| match e.state.kind {
+                WorldEntityKind::Mob(k) => Some(k),
+                _ => None,
+            },
+            ext_bounds
+        );
+        for (mob, d) in deaths {
+            self.drop_loot(mob, d, Attacker::None);
+        }
+        self.spawn_shed(shed);
+    }
+    /// Spawns chainlinks that armored zombies shed this tick.
+    pub(super) fn spawn_shed(&mut self, shed: Vec<(DVec3, DVec3)>) {
+        for (position, velocity) in shed {
+            self.spawn(
+                EntityKind::Dropped(ItemStack::new(16503, 1)),
+                position,
+                velocity,
+            );
+        }
+    }
+}
+
+impl<K> Entity<K> {
+    /// One living base tick. Returns whether fire or drowning killed the mob.
+    fn base_tick(
+        &mut self,
+        world: &World,
+        env: &MobEnv,
+        mob: MobSpecies,
+        height: f64,
+        sounds: &mut Vec<EntitySound>,
+    ) -> bool {
+        if mob == MobSpecies::ZombiePigman {
+            self.pigman_grunt(sounds);
+        }
+        let mut died = false;
+        // The end of the previous Entity.move: rain puts a burning mob out.
+        if self.fire > 0
+            && env.rained_on(world, BlockPos::from_coords(self.state.position.to_array()))
+        {
+            self.put_out_fire();
+            if let Some(pitch) = self.pending_fizz.take() {
+                sounds.push(EntitySound {
+                    key: "random.fizz",
+                    position: self.state.position,
+                    volume: 0.7,
+                    pitch,
+                });
+            }
+        }
+        // Entity.checkOnWater: water puts the mob out.
+        if self.was_in_water == Some(true) {
+            self.fire = 0;
+            self.fall_distance = 0.;
+        }
+        if self.fire > 0 {
+            if mob.fire_immune() {
+                self.fire = (self.fire - 4).max(0);
+            } else {
+                if self.fire % 20 == 0 {
+                    died |= self.hit(mob, Hurt::environment(1, Some(DamageType::Fire)), sounds)
+                        == Some(true);
+                }
+                self.fire -= 1;
+            }
+        }
+        let under = !self.dying() && self.head_under_water(world, mob, height);
+        if mob == MobSpecies::Squid {
+            // MobSquid.trySuffocate: squid run out of air out of the water.
+            if !self.dying() && !under {
+                self.air -= 1;
+                if self.air == -20 {
+                    self.air = 0;
+                    died |= self.hit(mob, Hurt::environment(2, Some(DamageType::Drown)), sounds)
+                        == Some(true);
+                }
+                self.fire = 0;
+            } else {
+                self.air = 300;
+            }
+        } else if under && !mob.breathes_underwater() {
+            // Mob.trySuffocate.
+            self.air -= 1;
+            if self.air == -20 {
+                self.air = 0;
+                for _ in 0..8 {
+                    for _ in 0..3 {
+                        let _ = self.rng.next_float() - self.rng.next_float();
+                    }
+                }
+                died |= self.hit(mob, Hurt::environment(2, Some(DamageType::Drown)), sounds)
+                    == Some(true);
+            }
+            self.fire = 0;
+        } else {
+            self.air = 300;
+        }
+        self.state.hurt_ticks = self.state.hurt_ticks.saturating_sub(1);
+        self.hearts_flash = self.hearts_flash.saturating_sub(1);
+        if !died && !self.dying() && !self.no_ai() {
+            self.daylight_ignition(world, env, mob, height);
+        }
+        died
+    }
+    /// `MobZombie`, `MobSkeleton` and `MobSnowman.onLivingUpdate`'s sunlight fire.
+    /// `MobZombiePig.becomeAngryAt`.
+    pub(super) fn become_angry(&mut self) {
+        let anger = 400 + self.rng.next_int_bounded(400);
+        let delay = self.rng.next_int_bounded(40);
+        self.original
+            .insert("Anger".into(), Tag::Short(anger as i16));
+        self.original
+            .insert("BtaRustSoundDelay".into(), Tag::Int(delay));
+    }
+    /// The start of `MobZombiePig.tick`: the delayed angry grunt.
+    fn pigman_grunt(&mut self, sounds: &mut Vec<EntitySound>) {
+        let Some(Tag::Int(delay)) = self.original.get_mut("BtaRustSoundDelay") else {
+            return;
+        };
+        if *delay <= 0 {
+            return;
+        }
+        *delay -= 1;
+        if *delay == 0 {
+            self.original.remove("BtaRustSoundDelay");
+            let pitch = ((self.rng.next_float() - self.rng.next_float()) * 0.2 + 1.) * 1.8;
+            sounds.push(EntitySound {
+                key: "mob.zombiepig.zpigangry",
+                position: self.state.position,
+                volume: 2.,
+                pitch,
+            });
+        }
+    }
+    fn daylight_ignition(&mut self, world: &World, env: &MobEnv, mob: MobSpecies, height: f64) {
+        if !matches!(
+            mob,
+            // MobZombie.onLivingUpdate, inherited by armored zombies, giants and pigmen.
+            MobSpecies::Zombie
+                | MobSpecies::ArmoredZombie
+                | MobSpecies::Giant
+                | MobSpecies::ZombiePigman
+                | MobSpecies::Skeleton
+                | MobSpecies::Snowman
+        ) {
+            return;
+        }
+        if !env.daytime() {
+            return;
+        }
+        let p = self.state.position;
+        let feet = BlockPos::from_coords(p.to_array());
+        let eye = BlockPos::from_coords([p.x, p.y + height * 0.66, p.z]);
+        let f = env.brightness(world, eye);
+        let weather_allows = if mob == MobSpecies::Snowman {
+            // MobSnowman: snowfall protects it, and fog only from power 0.75.
+            (env.weather != Weather::Fog || env.weather_power < 0.75)
+                && !matches!(env.weather, Weather::Snow | Weather::WinterSnow)
+        } else {
+            env.dry_enough_to_burn()
+        };
+        if env.sunlit(world, feet, f)
+            && self.rng.next_float() * 30. < (f - 0.4) * 2.
+            && weather_allows
+        {
+            self.fire = 300;
+        }
+    }
+}
+
+impl<K> Entity<K> {
+    /// `Entity.move` after the collision sweep, for a mob: `checkOnWater(false)`,
+    /// `checkFallDamage` and the cactus `onEntityCollision` over the inset body.
+    /// The damage is applied by [`Entities::mob_feedback`] in the same tick.
+    pub(super) fn entity_move_effects(&mut self, world: &World, moved: Aabb, dy: f64) {
+        let wet = (self.fall_distance > 0. || dy < 0. || self.fire > 0)
+            && super::swimming::water_contact(world, moved).is_some();
+        if wet {
+            self.fall_distance = 0.;
+        }
+        if self.grounded {
+            if self.fall_distance > 0. {
+                // Mob.causeFallDamage.
+                let damage = (self.fall_distance - 3.).ceil() as i32;
+                if damage > 0 {
+                    self.pending_fall = damage;
+                }
+                self.fall_distance = 0.;
+            }
+        } else if dy < 0. {
+            self.fall_distance -= dy as f32;
+        }
+        // Not in fire or lava: `remainingFireTicks = -fireImmuneTicks` once out. Rain is
+        // checked at the start of the next living tick, which has the weather.
+        if wet && self.fire > 0 {
+            self.put_out_fire();
+        } else if self.fire <= 0 {
+            self.fire = -1;
+        }
+        if crate::physics::touches_cactus(world, moved) {
+            self.pending_cactus = true;
+        }
+    }
+    /// `Entity.move`: water or rain puts a burning entity out with `random.fizz`.
+    fn put_out_fire(&mut self) {
+        let pitch = 1.6 + (self.rng.next_float() - self.rng.next_float()) * 0.4;
+        self.pending_fizz = Some(pitch);
+        self.fire = -1;
+    }
+    /// Apply the fall and cactus hurts recorded during this tick's move.
+    pub(super) fn apply_move_damage(
+        &mut self,
+        mob: MobSpecies,
+        sounds: &mut Vec<EntitySound>,
+    ) -> bool {
+        let mut died = false;
+        if let Some(pitch) = self.pending_fizz.take() {
+            sounds.push(EntitySound {
+                key: "random.fizz",
+                position: self.state.position,
+                volume: 0.7,
+                pitch,
+            });
+        }
+        let fall = std::mem::take(&mut self.pending_fall);
+        // MobChicken.causeFallDamage does nothing.
+        if fall > 0 && mob != MobSpecies::Chicken {
+            died |= self.hit(mob, Hurt::environment(fall, Some(DamageType::Fall)), sounds)
+                == Some(true);
+        }
+        if std::mem::take(&mut self.pending_cactus) {
+            died |=
+                self.hit(mob, Hurt::environment(1, Some(DamageType::Combat)), sounds) == Some(true);
+        }
+        died
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{ChunkPos, WorldType};
+
+    fn flat() -> World {
+        let mut w = World::new(12345, WorldType::Flat);
+        w.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+        w
+    }
+    fn env(sky_darkness: u8, weather: Weather) -> MobEnv {
+        MobEnv {
+            sky_darkness,
+            weather,
+            weather_power: 1.,
+            has_sky: true,
+            nether: false,
+        }
+    }
+    fn health(mobs: &Entities, id: u64) -> i32 {
+        mobs.extended_entities()
+            .find(|e| e.pose.id == id)
+            .and_then(|e| e.health)
+            .unwrap()
+    }
+    fn spawn(mobs: &mut Entities, mob: MobSpecies, at: DVec3) -> u64 {
+        mobs.spawn_extended(WorldEntityKind::Mob(mob), at, DVec3::ZERO)
+    }
+
+    /// AI-07: a stronger hit during the first half of the flash window deals the difference.
+    #[test]
+    fn stronger_hit_during_hurt_flash_applies_the_difference() {
+        let mut mobs = Entities::default();
+        let pig = spawn(&mut mobs, MobSpecies::Pig, DVec3::new(1.5, 7., 1.5));
+        assert!(!mobs.hurt_actor(pig, MobSpecies::Pig, 1, DVec3::ZERO));
+        assert!(!mobs.hurt_actor(pig, MobSpecies::Pig, 5, DVec3::ZERO));
+        assert_eq!(health(&mobs, pig), 5);
+        // Not stronger than the last hit: rejected.
+        assert!(!mobs.hurt_actor(pig, MobSpecies::Pig, 5, DVec3::ZERO));
+        assert_eq!(health(&mobs, pig), 5);
+        let world = flat();
+        for _ in 0..10 {
+            mobs.living_tick(&world, &env(11, Weather::Clear));
+        }
+        // heartsFlashTime is 10: a fresh hit again.
+        assert!(!mobs.hurt_actor(pig, MobSpecies::Pig, 1, DVec3::ZERO));
+        assert_eq!(health(&mobs, pig), 4);
+    }
+
+    /// AI-05: Mob.causeFallDamage applies ceil(distance - 3) on landing.
+    #[test]
+    fn falling_mobs_take_landing_damage() {
+        let world = flat();
+        let reg = RegistryBundle::default();
+        for (height, expected) in [(3., 10), (8., 5)] {
+            let mut mobs = Entities::default();
+            let cow = mobs.spawn(
+                EntityKind::Passive(MobKind::Cow),
+                DVec3::new(5.5, 7. + height, 5.5),
+                DVec3::ZERO,
+            );
+            mobs.list[0].original.insert("noAI".into(), Tag::Byte(0));
+            for _ in 0..40 {
+                let e = &mut mobs.list[0];
+                let body = e.bounds();
+                e.advance(&world, DVec3::splat(100.), body, true, false);
+                mobs.mob_feedback(&world, &reg, &mut Vec::new());
+            }
+            assert_eq!(health(&mobs, cow), expected, "drop of {height}");
+        }
+    }
+
+    /// SIM-44: a mob on a ladder falls at most 0.25 per tick.
+    #[test]
+    fn ladders_limit_mob_descent() {
+        let mut world = flat();
+        let ladder = BlockPos { x: 5, y: 46, z: 5 };
+        world.set_block(ladder, 70, 2);
+        let start = DVec3::new(5.5, 46.5, 5.5);
+        let mut cow = Entity::new(1, EntityKind::Passive(MobKind::Cow), start, DVec3::Y * -0.5);
+        let body = cow.bounds();
+        cow.advance(&world, DVec3::splat(100.), body, true, false);
+        assert!(
+            (cow.state.position.y - 46.25).abs() < 1e-9,
+            "{}",
+            cow.state.position.y
+        );
+        world.set_block(ladder, crate::ids::AIR, 0);
+        let mut air = Entity::new(2, EntityKind::Passive(MobKind::Cow), start, DVec3::Y * -0.5);
+        let body = air.bounds();
+        air.advance(&world, DVec3::splat(100.), body, true, false);
+        assert!((air.state.position.y - 46.).abs() < 1e-9);
+    }
+
+    /// SIM-16 and AI-03: Mob.trySuffocate drowns land mobs; MobSquid's inverted
+    /// rule drowns squid out of the water.
+    #[test]
+    fn land_mobs_drown_underwater_and_squid_drown_on_land() {
+        let mut world = flat();
+        for y in 7..12 {
+            world.set_block(BlockPos { x: 5, y, z: 5 }, crate::ids::FLUID_WATER_STILL, 0);
+        }
+        let mut mobs = Entities::default();
+        let cow = spawn(&mut mobs, MobSpecies::Cow, DVec3::new(5.5, 7., 5.5));
+        let squid = spawn(&mut mobs, MobSpecies::Squid, DVec3::new(9.5, 7., 9.5));
+        let swimmer = spawn(&mut mobs, MobSpecies::Squid, DVec3::new(5.5, 9., 5.5));
+        for _ in 0..319 {
+            mobs.living_tick(&world, &env(0, Weather::Clear));
+        }
+        assert_eq!(health(&mobs, cow), 10);
+        assert_eq!(health(&mobs, squid), 10);
+        mobs.living_tick(&world, &env(0, Weather::Clear));
+        assert_eq!(health(&mobs, cow), 8);
+        assert_eq!(health(&mobs, squid), 8);
+        assert_eq!(health(&mobs, swimmer), 10);
+    }
+
+    /// AI-06: cactus contact hurts mobs through Entity.move's collision callback.
+    #[test]
+    fn cactus_hurts_touching_mobs() {
+        let mut world = flat();
+        world.set_block(BlockPos { x: 6, y: 7, z: 5 }, crate::ids::CACTUS, 0);
+        let mut mobs = Entities::default();
+        let cow = mobs.spawn(
+            EntityKind::Passive(MobKind::Cow),
+            DVec3::new(5.6, 7., 5.5),
+            DVec3::ZERO,
+        );
+        let e = &mut mobs.list[0];
+        let body = e.bounds();
+        e.advance(&world, DVec3::splat(100.), body, true, false);
+        mobs.mob_feedback(&world, &RegistryBundle::default(), &mut Vec::new());
+        assert_eq!(health(&mobs, cow), 9);
+    }
+
+    fn ignition_ticks(mob: MobSpecies, env: MobEnv) -> Option<u32> {
+        let world = flat();
+        let mut mobs = Entities::default();
+        spawn(&mut mobs, mob, DVec3::new(5.5, 7., 5.5));
+        (0..2000).find(|_| {
+            mobs.living_tick(&world, &env);
+            let e = mobs
+                .hostiles
+                .first()
+                .map(|e| e.fire)
+                .or(mobs.extra.first().map(|e| e.fire));
+            e.unwrap() > 0
+        })
+    }
+
+    /// SIM-15 and AI-09: daylight ignition, with the weather exceptions.
+    #[test]
+    fn undead_and_snowmen_ignite_in_clear_daylight_only() {
+        let day = env(0, Weather::Clear);
+        assert!(ignition_ticks(MobSpecies::Zombie, day).is_some());
+        assert!(ignition_ticks(MobSpecies::Skeleton, day).is_some());
+        assert!(ignition_ticks(MobSpecies::Snowman, day).is_some());
+        assert!(ignition_ticks(MobSpecies::Creeper, day).is_none());
+        let night = env(11, Weather::Clear);
+        assert!(ignition_ticks(MobSpecies::Zombie, night).is_none());
+        let rain = env(0, Weather::Rain);
+        assert!(ignition_ticks(MobSpecies::Zombie, rain).is_none());
+        // Snowmen only resist snowfall, not rain.
+        assert!(ignition_ticks(MobSpecies::Snowman, rain).is_some());
+        assert!(ignition_ticks(MobSpecies::Snowman, env(0, Weather::Snow)).is_none());
+        let mut fog = env(0, Weather::Fog);
+        assert!(ignition_ticks(MobSpecies::Zombie, fog).is_none());
+        fog.weather_power = 0.5;
+        assert!(ignition_ticks(MobSpecies::Zombie, fog).is_some());
+    }
+
+    /// Entity.baseTick: a burning mob takes one damage every 20 fire ticks.
+    #[test]
+    fn burning_mobs_take_fire_damage() {
+        let world = flat();
+        let mut mobs = Entities::default();
+        let zombie = spawn(&mut mobs, MobSpecies::Zombie, DVec3::new(5.5, 7., 5.5));
+        mobs.hostiles[0].fire = 40;
+        for _ in 0..41 {
+            mobs.living_tick(&world, &env(11, Weather::Clear));
+        }
+        assert_eq!(health(&mobs, zombie), 18);
+    }
+
+    /// ANIMAL-11: wolves halve damage from attackers other than players and arrows.
+    #[test]
+    fn wolves_halve_mob_damage() {
+        let mut mobs = Entities::default();
+        let wolf = spawn(&mut mobs, MobSpecies::Wolf, DVec3::new(1.5, 7., 1.5));
+        mobs.data_mut(wolf)
+            .unwrap()
+            .insert("Health".into(), Tag::Short(20));
+        mobs.extra[0].rng = JavaRandom::new(0);
+        let zombie = Hurt {
+            damage: 5,
+            kind: Some(DamageType::Combat),
+            attacker: Attacker::Mob(MobSpecies::Zombie),
+            push: DVec3::ZERO,
+        };
+        mobs.hurt_actor_with(wolf, MobSpecies::Wolf, zombie);
+        assert_eq!(health(&mobs, wolf), 17);
+    }
+
+    /// ANIMAL-12: wolf body armor protects and wears.
+    #[test]
+    fn wolf_armor_reduces_damage_and_wears() {
+        let mut mobs = Entities::default();
+        let wolf = spawn(&mut mobs, MobSpecies::Wolf, DVec3::new(1.5, 7., 1.5));
+        let data = mobs.data_mut(wolf).unwrap();
+        data.insert("Health".into(), Tag::Short(20));
+        data.insert(
+            "Armor".into(),
+            Tag::compound([
+                ("id", Tag::Short(16556)),
+                ("Count", Tag::Byte(1)),
+                ("Damage", Tag::Short(0)),
+            ]),
+        );
+        // new Random(0).nextFloat() > 0.5 rounds 4.5 down.
+        mobs.extra[0].rng = JavaRandom::new(0);
+        mobs.hurt_actor(wolf, MobSpecies::Wolf, 5, DVec3::ZERO);
+        assert_eq!(health(&mobs, wolf), 16);
+        let armor = mobs.data_mut(wolf).unwrap().get("Armor").cloned().unwrap();
+        assert_eq!(armor.get_short("Damage"), Some(1));
+    }
+
+    fn drops(mobs: &Entities) -> Vec<ItemStack> {
+        mobs.list
+            .iter()
+            .filter_map(|e| match e.state.kind {
+                EntityKind::Dropped(s) => Some(s),
+                _ => None,
+            })
+            .collect()
+    }
+    fn kill(mobs: &mut Entities, id: u64, mob: MobSpecies, attacker: Attacker) {
+        let hit = Hurt {
+            attacker,
+            ..Hurt::environment(1000, Some(DamageType::Combat))
+        };
+        assert!(mobs.hurt_actor_with(id, mob, hit));
+    }
+
+    /// SIM-04: pigmen drop pork, raw gold or a gold sword, never cloth.
+    #[test]
+    fn pigmen_drop_their_own_loot() {
+        let mut mobs = Entities::default();
+        for i in 0..200 {
+            let id = spawn(
+                &mut mobs,
+                MobSpecies::ZombiePigman,
+                DVec3::new(f64::from(i), 7., 0.),
+            );
+            kill(&mut mobs, id, MobSpecies::ZombiePigman, Attacker::None);
+        }
+        let loot = drops(&mobs);
+        assert!(
+            loot.iter()
+                .all(|s| matches!(s.id, 16447 | 16510 | 16411) && s.count == 1)
+        );
+        assert!(loot.iter().any(|s| s.id == 16447));
+        assert!(loot.iter().any(|s| s.id == 16510));
+    }
+
+    /// ANIMAL-04: burning pigs, deer and pigmen drop cooked meat.
+    #[test]
+    fn burning_animals_drop_cooked_meat() {
+        let mut mobs = Entities::default();
+        for (mob, cooked) in [
+            (MobSpecies::Pig, 16448),
+            (MobSpecies::Deer, 16551),
+            (MobSpecies::ZombiePigman, 16448),
+        ] {
+            for _ in 0..20 {
+                let id = spawn(&mut mobs, mob, DVec3::new(0.5, 7., 0.5));
+                if let Some(e) = mobs.list.iter_mut().find(|e| e.state.id == id) {
+                    e.fire = 100;
+                }
+                if let Some(e) = mobs.extra.iter_mut().find(|e| e.state.id == id) {
+                    e.fire = 100;
+                }
+                kill(&mut mobs, id, mob, Attacker::Player);
+            }
+            let loot = drops(&mobs);
+            assert!(loot.iter().any(|s| s.id == cooked), "{mob:?}");
+            assert!(
+                !loot.iter().any(|s| matches!(s.id, 16447 | 16550)),
+                "{mob:?}"
+            );
+            mobs.list.clear();
+        }
+    }
+
+    /// SIM-38: a skeleton's kill releases one of the eleven creeper discs.
+    #[test]
+    fn creepers_killed_by_skeletons_drop_a_disc() {
+        let mut mobs = Entities::default();
+        let creeper = spawn(&mut mobs, MobSpecies::Creeper, DVec3::new(0.5, 7., 0.5));
+        kill(&mut mobs, creeper, MobSpecies::Creeper, Attacker::Player);
+        assert!(drops(&mobs).iter().all(|s| s.id == 16417));
+        let creeper = spawn(&mut mobs, MobSpecies::Creeper, DVec3::new(0.5, 7., 0.5));
+        kill(
+            &mut mobs,
+            creeper,
+            MobSpecies::Creeper,
+            Attacker::Mob(MobSpecies::Skeleton),
+        );
+        // The disc rolls from the creeper's random after its death sound.
+        let discs: Vec<_> = drops(&mobs).into_iter().filter(|s| s.id != 16417).collect();
+        assert_eq!(discs.len(), 1);
+        assert!((18384..=18394).contains(&discs[0].id) && discs[0].count == 1);
+    }
+
+    /// SIM-39: a player's ghast kill sends single gunpowder homing to the player.
+    #[test]
+    fn player_ghast_kills_send_gunpowder_home() {
+        let world = flat();
+        let mut mobs = Entities::default();
+        let ghast = spawn(&mut mobs, MobSpecies::Ghast, DVec3::new(8.5, 20., 2.5));
+        kill(&mut mobs, ghast, MobSpecies::Ghast, Attacker::Player);
+        assert!((3..=8).contains(&mobs.list.len()));
+        assert!(
+            mobs.list
+                .iter()
+                .all(|e| e.homing == Some(0) && e.pickup_delay == 20)
+        );
+        assert!(drops(&mobs).iter().all(|s| *s == ItemStack::new(16417, 1)));
+
+        let player = DVec3::new(8.5, 4., 13.5);
+        let start = mobs.list[0].state.position.distance(player);
+        let mut inv = crate::inventory::Inventory::default();
+        let reg = bta_core::registry::RegistryBundle::default();
+        let mut closest = start;
+        for _ in 0..40 {
+            mobs.tick(&world, player, &mut inv, &reg);
+            if let Some(e) = mobs.list.first() {
+                closest = closest.min(e.state.position.distance(player));
+            }
+        }
+        assert!(closest < 3., "{start} -> {closest}");
+
+        // Another killer gets the whole stack at the ghast.
+        let mut mobs = Entities::default();
+        let ghast = spawn(&mut mobs, MobSpecies::Ghast, DVec3::new(8.5, 20., 8.5));
+        kill(&mut mobs, ghast, MobSpecies::Ghast, Attacker::None);
+        let stack = drops(&mobs);
+        assert_eq!(stack.len(), 1);
+        assert!(stack[0].id == 16417 && (3..=8).contains(&stack[0].count));
+        assert_eq!(mobs.list[0].homing, None);
+    }
+
+    /// ANIMAL-13: a dead wolf drops its carried item and armor.
+    #[test]
+    fn dead_wolves_drop_carried_items_and_armor() {
+        let mut mobs = Entities::default();
+        let wolf = spawn(&mut mobs, MobSpecies::Wolf, DVec3::new(0.5, 7., 0.5));
+        let data = &mut mobs.extra[0].original;
+        data.insert(
+            "HeldItem".into(),
+            Tag::Compound(save_state::write_stack(ItemStack::new(18395, 1))),
+        );
+        data.insert(
+            "Armor".into(),
+            Tag::Compound(save_state::write_stack(ItemStack::new(16556, 1))),
+        );
+        kill(&mut mobs, wolf, MobSpecies::Wolf, Attacker::Player);
+        // The killing blow wears the armor before it drops.
+        let loot = drops(&mobs);
+        assert_eq!(loot[0], ItemStack::new(18395, 1));
+        assert_eq!((loot[1].id, loot.len()), (16556, 2));
+    }
+}

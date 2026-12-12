@@ -3,6 +3,7 @@ mod feedback;
 mod interaction;
 mod inventory;
 mod machines;
+mod mob_interaction;
 mod player;
 mod portals;
 mod simulation;

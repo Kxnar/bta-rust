@@ -78,7 +78,15 @@ pub(super) fn tick_projectile(
     let bouncy = kind == Cannonball && e.original.contains_key("BtaRustBounceFuse");
     if bouncy && let Some(Tag::Byte(fuse)) = e.original.get_mut("BtaRustBounceFuse") {
         if *fuse <= 0 {
-            effects.blasts.push((p + DVec3::Y * 0.25, 1.5, false));
+            let owner = match e.original.get("BtaRustOwner") {
+                Some(Tag::Long(id)) => Some(*id as u64),
+                _ => None,
+            };
+            let blast = crate::entities::Blast {
+                source: crate::entities::BlastSource::of_owner(owner),
+                flaming: false,
+            };
+            effects.blasts.push((p + DVec3::Y * 0.25, 1.5, blast));
             return false;
         }
         *fuse -= 1;
@@ -138,12 +146,25 @@ pub(super) fn tick_projectile(
             }
             Some(distance)
         } else if let Some((distance, id, k)) = actor {
+            // Projectiles hurt with their owner as the attacker.
+            let attacker = match owner {
+                Some(0) => Attacker::Player,
+                Some(owner) => targets
+                    .iter()
+                    .find(|(i, _, _)| *i == owner)
+                    .map_or(Attacker::None, |(_, s, _)| Attacker::Mob(*s)),
+                None if arrow => Attacker::Arrow,
+                None => Attacker::None,
+            };
             effects.hits.push(HitEffect {
                 id,
                 species: k,
-                damage,
-                push: dir * 0.4,
-                from_player: owner == Some(0),
+                hurt: Hurt {
+                    damage,
+                    kind: Some(DamageType::Combat),
+                    attacker,
+                    push: dir * 0.4,
+                },
                 sound: (arrow && (kind != FlamingArrow || k != MobSpecies::ZombiePigman))
                     .then(|| e.arrow_impact_sound(p)),
             });
@@ -197,11 +218,14 @@ pub(super) fn tick_projectile(
                 .extend(std::iter::repeat_n(e.state.position, count));
         }
         if kind == Fireball || kind == Cannonball && (block.is_some() || bouncy) {
-            effects.blasts.push((
-                e.state.position + DVec3::Y * 0.5,
-                1.5,
-                kind == Fireball && owner != Some(0),
-            ));
+            // ProjectileFireball explodes flaming; both blame their owner.
+            let blast = crate::entities::Blast {
+                source: crate::entities::BlastSource::of_owner(owner),
+                flaming: kind == Fireball,
+            };
+            effects
+                .blasts
+                .push((e.state.position + DVec3::Y * 0.5, 1.5, blast));
         }
         if !arrow || strike.is_some() || owner.is_some_and(|id| id != 0) {
             return false;
@@ -355,7 +379,8 @@ mod impact_audio_tests {
                                 DVec3::ZERO,
                             );
                             if outcome == "rejected" {
-                                entities.list[0].state.hurt_ticks = 10;
+                                entities.list[0].hearts_flash = 20;
+                                entities.list[0].last_damage = i32::MAX;
                             }
                         }
                         let pos = DVec3::new(5.5, 10.25, 5.25);

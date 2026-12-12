@@ -1,7 +1,11 @@
 mod combat;
 pub use combat::{DebugOutline, EntitySound};
 mod extended;
-pub(crate) use extended::{local_owner, owned_wolf, tamed_wolf};
+mod interact;
+mod living;
+mod spawn_init;
+pub(crate) use extended::{local_owner, owned_wolf, tamed_wolf, wolf_armor_material};
+pub(crate) use living::{Attacker, Blast, BlastSource, DamageType, Hurt, MobEnv};
 mod swimming;
 mod vehicles;
 use crate::{
@@ -134,6 +138,24 @@ struct Entity<K = EntityKind> {
     target: Option<u64>,
     wolf_path: std::collections::VecDeque<crate::BlockPos>,
     rng: JavaRandom,
+    /// `Entity.remainingFireTicks`, saved as `Fire`.
+    fire: i32,
+    /// `Entity.airSupply`, saved as `Air`.
+    air: i32,
+    /// `Entity.fallDistance`, saved as `FallDistance`.
+    fall_distance: f32,
+    /// `Mob.heartsFlashTime` and `Mob.lastDamage` for the hurt-immunity window.
+    hearts_flash: u8,
+    last_damage: i32,
+    /// Damage `Entity.move` dealt this tick (fall, then cactus), applied by `mob_feedback`.
+    pending_fall: i32,
+    pending_cactus: bool,
+    /// `random.fizz` from a burning mob that `Entity.move` put out this tick.
+    pending_fizz: Option<f32>,
+    /// `EntityItemHoming.homingTicks` for a drop flying to the player.
+    homing: Option<u16>,
+    /// Chainlinks an armored zombie's hurt dropped: position and velocity.
+    shed: Vec<(DVec3, DVec3)>,
 }
 struct MobFeedback<'a> {
     world: &'a World,
@@ -141,13 +163,21 @@ struct MobFeedback<'a> {
     events: &'a mut Vec<crate::SimEvent>,
     particles: &'a mut Vec<crate::sim::ParticleEvent>,
     splits: &'a mut Vec<(DVec3, i32, JavaRandom)>,
+    sounds: &'a mut Vec<EntitySound>,
+    deaths: &'a mut Vec<(MobSpecies, living::DeathDrops)>,
+    shed: &'a mut Vec<(DVec3, DVec3)>,
 }
 
 impl MobFeedback<'_> {
     fn tick<K>(&mut self, e: &mut Entity<K>, species: MobSpecies, bounds: Aabb) -> bool {
         if !self.world.has_chunk(crate::sim::column(e.state.position)) {
-            true
-        } else if e.dying() {
+            return true;
+        }
+        if e.apply_move_damage(species, self.sounds) {
+            self.deaths.push((species, e.death_drops(species)));
+        }
+        self.shed.append(&mut e.shed);
+        if e.dying() {
             e.state.death_time += 1.;
             e.original
                 .insert("DeathTime".into(), Tag::Short(e.state.death_time as i16));
@@ -230,6 +260,10 @@ pub struct Entities {
     pub(crate) sounds: Vec<EntitySound>,
 }
 impl Entities {
+    #[cfg(test)]
+    pub(crate) fn item_lifetimes(&self) -> Vec<i32> {
+        self.list.iter().map(|e| e.lifetime).collect()
+    }
     pub fn loaded_count(&self) -> usize {
         self.list.len() + self.hostiles.len() + self.extra.len()
     }
@@ -367,12 +401,17 @@ impl Entities {
     ) -> Vec<crate::sim::ParticleEvent> {
         let mut particles = Vec::new();
         let mut splits = Vec::new();
+        let mut deaths = Vec::new();
+        let mut shed = Vec::new();
         let mut feedback = MobFeedback {
             world,
             registry,
             events,
             particles: &mut particles,
             splits: &mut splits,
+            sounds: &mut self.sounds,
+            deaths: &mut deaths,
+            shed: &mut shed,
         };
         self.list.retain_mut(|e| match e.state.kind {
             EntityKind::Passive(k) => feedback.tick(e, MobSpecies::from(k), e.bounds()),
@@ -387,6 +426,10 @@ impl Entities {
         for (position, size, mut rng) in splits {
             self.split_slime(position, size, &mut rng);
         }
+        for (mob, d) in deaths {
+            self.drop_loot(mob, d, living::Attacker::None);
+        }
+        self.spawn_shed(shed);
         particles
     }
     pub fn interpolated_states(
@@ -467,7 +510,6 @@ impl Entities {
         reg: &RegistryBundle,
     ) -> Vec<(ItemStack, bool)> {
         let mut pickups = Vec::new();
-        let mut cactus_hits = Vec::new();
         let sounds = &mut self.sounds;
         self.list.retain_mut(|e| {
             e.basket_pickup_delay = e.basket_pickup_delay.saturating_sub(1);
@@ -508,10 +550,8 @@ impl Entities {
                 }
             }
             e.advance(world, player, body, mob, chicken);
-            if let EntityKind::Passive(kind) = e.state.kind
-                && crate::physics::touches_cactus(world, e.bounds())
-            {
-                cactus_hits.push((e.state.id, kind.into()));
+            if e.homing.is_some() {
+                e.home_toward(player);
             }
             if let EntityKind::Dropped(item) = &mut e.state.kind {
                 let d = e.state.position - player;
@@ -541,8 +581,7 @@ impl Entities {
                         ));
                     }
                 }
-                if item.count == 0 || (e.lifetime >= 0 && i64::from(e.age) >= i64::from(e.lifetime))
-                {
+                if item.count == 0 || item_expired(e.age, e.lifetime) {
                     return false;
                 }
             }
@@ -563,14 +602,8 @@ impl Entities {
             }
             let body = e.bounds();
             e.advance(world, player, body, true, false);
-            if crate::physics::touches_cactus(world, e.bounds()) {
-                cactus_hits.push((e.state.id, e.state.kind.into()));
-            }
             e.state.position.y >= -64.
         });
-        for (id, species) in cactus_hits {
-            self.hurt_actor(id, species, 1, DVec3::ZERO);
-        }
         pickups
     }
 }
@@ -614,6 +647,23 @@ impl<K: Clone> Entity<K> {
         p
     }
 }
+/// The end of `EntityItem.tick`: an item goes once its fade has blinked out, or 20
+/// ticks after its lifetime at the latest.
+pub(crate) fn item_expired(age: u32, lifetime: i32) -> bool {
+    if lifetime < 0 || i64::from(age) < i64::from(lifetime) {
+        return false;
+    }
+    if lifetime == 0 || i64::from(age) >= i64::from(lifetime) + 20 {
+        return true;
+    }
+    // EntityItem.getDespawnFadeAlpha at partial tick 0.
+    let window = (lifetime.wrapping_mul(2400) / 12000).max(1);
+    let elapsed = age as f32 - (lifetime - window) as f32;
+    let to_death = 1. - elapsed / window as f32;
+    let period = 6.8 + 1.2 * f64::from(to_death);
+    let alpha = (0.5 + 0.5 * (f64::from(elapsed) * std::f64::consts::PI / period).cos()) as f32;
+    alpha <= 0.01
+}
 impl<K> Entity<K> {
     fn new(id: u64, kind: K, position: DVec3, velocity: DVec3) -> Self {
         Self {
@@ -654,6 +704,16 @@ impl<K> Entity<K> {
             target: None,
             wolf_path: Default::default(),
             rng: JavaRandom::new(id as i64),
+            fire: 0,
+            air: 300,
+            fall_distance: 0.,
+            hearts_flash: 0,
+            last_damage: 0,
+            pending_fall: 0,
+            pending_cactus: false,
+            pending_fizz: None,
+            homing: None,
+            shed: Vec::new(),
         }
     }
     /// `Mob(World)`: every new mob rolls `random.nextInt(255)` as its skin variant.
@@ -770,8 +830,21 @@ impl<K> Entity<K> {
         } else {
             1.
         };
+        // Mob.canClimb: a climbable block at the feet (Mob.moveEntityWithHeading).
+        let climbing = mob && !wet && crate::physics::is_on_ladder(world, p);
+        if climbing {
+            self.velocity.x = self.velocity.x.clamp(-0.15, 0.15);
+            self.velocity.z = self.velocity.z.clamp(-0.15, 0.15);
+            self.fall_distance = 0.;
+            self.velocity.y = self.velocity.y.max(-0.25);
+        }
         let pre_vel = self.velocity;
         let old_y = self.state.position.y;
+        if self.homing.is_some_and(|t| t > 10) {
+            // Entity.move with noPhysics.
+            self.state.position += self.velocity;
+            return;
+        }
         let m = if mob {
             move_body(world, body, self.velocity, self.grounded && !wet, 0.5)
         } else {
@@ -781,6 +854,13 @@ impl<K> Entity<K> {
         let was_grounded = self.grounded;
         self.grounded = m.grounded;
         self.state.position += m.delta;
+        if mob {
+            self.entity_move_effects(
+                world,
+                body.offset(m.delta.x, m.delta.y, m.delta.z),
+                m.delta.y,
+            );
+        }
         if mob {
             let state = &mut self.state;
             let speed = (m.delta.x.hypot(m.delta.z) as f32 * 4.).min(1.);
@@ -812,7 +892,6 @@ impl<K> Entity<K> {
             if twist * twist > 2500. {
                 state.body_yaw += twist * 0.2;
             }
-            state.hurt_ticks = state.hurt_ticks.saturating_sub(1);
         }
         if m.delta.x != pre_vel.x {
             self.velocity.x = 0.;
@@ -842,6 +921,9 @@ impl<K> Entity<K> {
                     self.velocity.y = 0.3;
                 }
             } else {
+                if horiz_collided && crate::physics::is_on_ladder(world, self.state.position) {
+                    self.velocity.y = 0.25;
+                }
                 self.velocity.y = (self.velocity.y - 0.08) * 0.98;
                 // Jump over 1-block obstacles when actively moving horizontally.
                 if (was_grounded || self.grounded)
@@ -882,6 +964,16 @@ impl<K> Entity<K> {
         self.state.hurt_ticks = t.get_short("HurtTime").unwrap_or_default().clamp(0, 255) as u8;
         self.state.death_time = t.get_short("DeathTime").unwrap_or(0).clamp(0, 20) as f32;
         self.state.skin_variant = t.get_byte("SkinVariant").unwrap_or_default() as u8;
+        // Entity.readAdditionalSaveData: absent shorts read as zero.
+        self.fire = i32::from(t.get_short("Fire").unwrap_or(0));
+        self.air = i32::from(t.get_short("Air").unwrap_or(0));
+        self.fall_distance = t.get_float("FallDistance").unwrap_or(0.);
+    }
+    /// `Entity.addAdditionalSaveData`'s living fields.
+    fn write_living(&self, t: &mut Compound) {
+        t.insert("Fire".into(), Tag::Short(self.fire as i16));
+        t.insert("Air".into(), Tag::Short(self.air as i16));
+        t.insert("FallDistance".into(), Tag::Float(self.fall_distance));
     }
 }
 impl Entity<HostileKind> {
@@ -912,6 +1004,7 @@ impl Entity<HostileKind> {
             self.bounds(),
         );
         fields.insert("HurtTime".into(), Tag::Short(self.state.hurt_ticks.into()));
+        self.write_living(&mut fields);
         Tag::Compound(fields)
     }
 }
@@ -959,7 +1052,11 @@ impl Entity {
         t.insert("id".into(), Tag::String(format!("minecraft:{key}")));
         t.entry("Health".into()).or_insert(Tag::Short(10));
         t.insert("HurtTime".into(), Tag::Short(i16::from(state.hurt_ticks)));
-        t.entry("Air".into()).or_insert(Tag::Short(300));
+        if matches!(state.kind, EntityKind::Passive(_)) {
+            self.write_living(&mut t);
+        } else {
+            t.entry("Air".into()).or_insert(Tag::Short(300));
+        }
         save_state::write_motion(
             &mut t,
             state.position,
