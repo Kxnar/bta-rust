@@ -8,7 +8,12 @@ FORBIDDEN_EXTS = {
     ".jar", ".mcr", ".mca", ".dat", ".dat_old", ".ogg", ".wav", ".mus",
     ".zip", ".class", ".png", ".jpg", ".jpeg", ".tga",
 }
-ALLOWED_PATHS = set()
+# Rendered screenshots in the README.
+ALLOWED_PATHS = {
+    "previews/forest.png",
+    "previews/outback.png",
+    "previews/winter.png",
+}
 
 def main() -> int:
     root = Path(__file__).resolve().parent.parent
