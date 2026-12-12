@@ -28,7 +28,7 @@ impl Sim {
         hit: Option<RaycastHit>,
         partial: f32,
     ) -> Option<(u64, WorldEntityKind, Aabb)> {
-        let reach: f64 = if self.player.creative { 4.5 } else { 3. };
+        let reach: f64 = if self.player.creative() { 4.5 } else { 3. };
         self.entities.target_entity(
             self.player.eye(),
             self.player.look(),
@@ -57,7 +57,7 @@ impl Sim {
                 &self.world,
                 id,
                 damage,
-                self.player.creative,
+                self.player.creative(),
                 lifetime,
                 &mut self.drop_rng,
             ) && self.mounted == Some(id)
@@ -68,7 +68,7 @@ impl Sim {
             return;
         }
         if k == WorldEntityKind::Painting {
-            self.entities.break_painting(id, !self.player.creative);
+            self.entities.break_painting(id, !self.player.creative());
             return;
         }
         if k == WorldEntityKind::Fireball {
@@ -153,7 +153,7 @@ impl Sim {
                     self.mounted = Some(id);
                 } else if held.is_some_and(|s| s.id == 16457) {
                     data.insert("Saddle".into(), Tag::Byte(1));
-                    if !self.player.creative {
+                    if !self.player.creative() {
                         self.inventory.take_one();
                     }
                 } else {
@@ -171,17 +171,13 @@ impl Sim {
                     };
                     let count = (2 + self.drop_rng.next_int_bounded(3)) as u16;
                     self.drop_stack(
-                        ItemStack {
-                            id: 110,
-                            meta,
-                            count,
-                        },
+                        ItemStack::with_meta(110, count, meta),
                         self.player.eye() + self.player.look(),
                         DVec3::Y * 0.1,
                     );
                 } else if let Some(s) = held.filter(|s| s.id == DYE) {
                     data.insert("Color".into(), Tag::Byte(15 - (s.meta as i8 & 15)));
-                    if !self.player.creative {
+                    if !self.player.creative() {
                         self.inventory.take_one();
                     }
                 } else if let Some(brush) = held
@@ -206,7 +202,7 @@ impl Sim {
                     && held.is_some_and(|s| s.id == 16480)
                     && data.get("Angry") != Some(&Tag::Byte(1))
                 {
-                    if self.player.creative || self.drop_rng.next_int_bounded(3) == 0 {
+                    if self.player.creative() || self.drop_rng.next_int_bounded(3) == 0 {
                         if let Some(uuid) = owner {
                             data.insert("OwnerUUID_msb".into(), Tag::Long((uuid >> 64) as i64));
                             data.insert("OwnerUUID_lsb".into(), Tag::Long(uuid as i64));
@@ -217,7 +213,7 @@ impl Sim {
                         data.insert("Health".into(), Tag::Short(20));
                         self.particle(ParticleKind::Heart, self.player.eye() + self.player.look());
                     }
-                    if !self.player.creative {
+                    if !self.player.creative() {
                         self.inventory.take_one();
                     }
                 } else if tamed_wolf(data)
@@ -236,7 +232,7 @@ impl Sim {
                         _ => inventory::food_healing(item.id) as i16,
                     };
                     *hp = hp.saturating_add(heal).min(20);
-                    if !self.player.creative {
+                    if !self.player.creative() {
                         self.inventory.take_one();
                     }
                 } else if owned_wolf(data, owner) {
@@ -258,7 +254,7 @@ impl Sim {
                         "Fuel".into(),
                         Tag::Int(n.saturating_add((f32::from(fuel) * 0.75).round() as i32)),
                     );
-                    if !self.player.creative {
+                    if !self.player.creative() {
                         self.inventory.take_one();
                     }
                 }
@@ -306,7 +302,7 @@ impl Sim {
                 .unwrap()
                 .insert("Type".into(), Tag::Int(cart));
         }
-        if !self.player.creative {
+        if !self.player.creative() {
             self.inventory.take_one();
         }
         true
@@ -366,6 +362,7 @@ impl Sim {
                 Cannonball
             }
             16389 => {
+                let creative = self.player.creative();
                 let quiver = self.player.armor[1]
                     .as_mut()
                     .filter(|s| s.id == QUIVER_GOLD || (s.id == QUIVER && s.meta < 192));
@@ -373,7 +370,7 @@ impl Sim {
                     let arrow = if q.id == QUIVER_GOLD {
                         PurpleArrow
                     } else {
-                        if !self.player.creative {
+                        if !creative {
                             q.meta += 1;
                         }
                         Arrow
@@ -394,7 +391,7 @@ impl Sim {
                     else {
                         return true;
                     };
-                    if !self.player.creative {
+                    if !self.player.creative() {
                         inventory::consume(&mut self.inventory.slots[index], 1);
                         self.damage_held(1);
                     }
@@ -438,7 +435,7 @@ impl Sim {
             .data_mut(id)
             .unwrap()
             .insert("BtaRustOwner".into(), Tag::Long(0));
-        if !self.player.creative && matches!(kind, Snowball | Egg | Pebble) {
+        if !self.player.creative() && matches!(kind, Snowball | Egg | Pebble) {
             self.inventory.take_one();
         }
         let rng = &mut self.projectile_sound_rng;
@@ -479,7 +476,7 @@ impl Sim {
     }
 
     pub(super) fn damage_held(&mut self, damage: i16) {
-        if self.player.creative {
+        if self.player.creative() {
             return;
         }
         let Some(held) = self.inventory.held() else {
@@ -531,7 +528,7 @@ mod targeting_tests {
                 for (i, (item, ammo, quiver)) in cases.into_iter().enumerate() {
                     let mut sim = at_eye();
                     sim.player.position = feet;
-                    sim.player.creative = creative;
+                    sim.player.set_creative(creative);
                     sim.projectile_sound_rng = bta_core::rng::JavaRandom::new(seed);
                     sim.inventory.slots[0] = Some(ItemStack::new(item, 1));
                     sim.inventory.slots[1] = ammo.map(|id| ItemStack::new(id, 3));
@@ -677,7 +674,7 @@ mod targeting_tests {
             .entities
             .spawn_extended(kind, DVec3::new(7.97, 11., 12.2), DVec3::ZERO);
         assert_eq!(sim.actor_target(None), None);
-        sim.player.creative = true;
+        sim.player.gamemode = crate::player::Gamemode::Creative;
         assert_eq!(sim.actor_target(None), Some((cow, kind)));
         sim.world
             .set_block(BlockPos { x: 8, y: 11, z: 11 }, STONE, 0);
@@ -765,7 +762,7 @@ mod targeting_tests {
         let kind = WorldEntityKind::Mob(MobSpecies::Sheep);
         let sheep = sim.entities.spawn_extended(kind, DVec3::ZERO, DVec3::ZERO);
         for creative in [false, true] {
-            sim.player.creative = creative;
+            sim.player.set_creative(creative);
             for color in -1_i16..16 {
                 for old in [0, 15 - color.max(0)] {
                     for wear in [0, 63, 64] {
@@ -808,7 +805,7 @@ mod targeting_tests {
     fn a_creative_attack_reaches_and_breaks_a_vehicle() {
         for kind in [WorldEntityKind::Boat, WorldEntityKind::Minecart] {
             let mut sim = at_eye();
-            sim.player.creative = true;
+            sim.player.gamemode = crate::player::Gamemode::Creative;
             let id = sim
                 .entities
                 .spawn_extended(kind, DVec3::new(8.5, 11.6, 10.), DVec3::ZERO);

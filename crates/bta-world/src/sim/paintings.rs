@@ -123,11 +123,7 @@ pub(crate) fn painting_border(data: &Compound) -> Option<ItemStack> {
         Some(Tag::Int(meta)) => i16::from(*meta as u8),
         _ => 0,
     };
-    (*id != 0).then_some(ItemStack {
-        id: *id as u16,
-        count: 1,
-        meta,
-    })
+    (*id != 0).then_some(ItemStack::with_meta(*id as u16, 1, meta))
 }
 
 impl Sim {
@@ -186,7 +182,7 @@ impl Sim {
             data.insert("TileY".into(), Tag::Int(hit.pos.y));
             data.insert("TileZ".into(), Tag::Int(hit.pos.z));
         }
-        if !self.player.creative {
+        if !self.player.creative() {
             self.inventory.take_one();
         }
         true
@@ -216,14 +212,14 @@ impl Sim {
         if let Some(stack) = held {
             data.insert("itemID".into(), Tag::Int(i32::from(stack.id)));
             data.insert("itemMeta".into(), Tag::Int(i32::from(stack.meta)));
-            if !self.player.creative {
+            if !self.player.creative() {
                 self.inventory.take_one();
             }
         } else {
             data.remove("itemID");
             data.remove("itemMeta");
         }
-        if !self.player.creative
+        if !self.player.creative()
             && let Some(old) = old
             && self.inventory.insert(old, &self.registry) != 0
             && held.is_some()
@@ -310,7 +306,7 @@ mod tests {
             [ItemStack::new(PAINTING_ITEM, 1), gold]
         );
         let (mut sim, _, id) = fixture();
-        sim.player.creative = true;
+        sim.player.gamemode = crate::player::Gamemode::Creative;
         sim.inventory.slots[0] = Some(gold);
         assert!(sim.use_actor(id, kind));
         assert_eq!(sim.inventory.held(), Some(gold));

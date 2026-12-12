@@ -179,7 +179,7 @@ impl Sim {
                     "1" | "creative" | "c" => true,
                     _ => return Err("Expected survival or creative"),
                 };
-                self.player.creative = creative;
+                self.player.set_creative(creative);
                 if !creative {
                     self.player.flying = false;
                 }
@@ -223,7 +223,7 @@ impl Sim {
                 }
                 let n = self
                     .inventory
-                    .insert(ItemStack { id, count, meta }, &self.registry);
+                    .insert(ItemStack::with_meta(id, count, meta), &self.registry);
                 Ok(format!("Added {} items", count - n))
             }
             ["setblock", x, y, z, name, rest @ ..] if rest.len() <= 1 => {

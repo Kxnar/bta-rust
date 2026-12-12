@@ -171,11 +171,7 @@ impl GuiState {
         draw_item_icon(
             ui,
             ctx,
-            ItemStack {
-                id: a.icon_item_id,
-                count: 1,
-                meta: a.icon_meta.max(0),
-            },
+            ItemStack::with_meta(a.icon_item_id, 1, a.icon_meta.max(0)),
             x + 8.0,
             y + 8.0,
             16.0,
@@ -321,11 +317,7 @@ impl GuiState {
                 draw_item_icon(
                     ui,
                     ctx,
-                    ItemStack {
-                        id: a.icon_item_id,
-                        count: 1,
-                        meta: a.icon_meta.max(0),
-                    },
+                    ItemStack::with_meta(a.icon_item_id, 1, a.icon_meta.max(0)),
                     x + 3.0,
                     y + 3.0,
                     16.0,

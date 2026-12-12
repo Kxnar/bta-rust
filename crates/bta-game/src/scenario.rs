@@ -453,7 +453,7 @@ pub(crate) fn run_scenario(
         sim.player.velocity = DVec3::ZERO;
         sim.player.yaw = p.yaw;
         sim.player.pitch = p.pitch.clamp(-90.0, 90.0);
-        sim.player.creative = p.creative;
+        sim.player.set_creative(p.creative);
         sim.player.flying = p.creative && p.flying;
         sim.player.grounded = false;
     }

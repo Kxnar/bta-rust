@@ -252,7 +252,16 @@ impl World {
         kind: WorldType,
     ) -> io::Result<Self> {
         let mut world = Self::from_storage(WorldStorage::create(path, name, seed, kind)?)?;
-        let spawn = if let Some(spawn) = world.generator.natural_spawn() {
+        // Fixed `getInitialSpawnLocation` overrides (WORLD-14, WORLD-16).
+        let fixed = match kind {
+            WorldType::OverworldSkyblock => Some(BlockPos { x: 0, y: 66, z: 0 }),
+            WorldType::Empty | WorldType::Debug => Some(BlockPos { x: 0, y: 1, z: 0 }),
+            _ => None,
+        };
+        let spawn = if let Some(spawn) = fixed {
+            world.ensure_chunk(spawn.chunk())?;
+            spawn
+        } else if let Some(spawn) = world.generator.natural_spawn() {
             world.ensure_chunk(spawn.chunk())?;
             spawn
         } else {

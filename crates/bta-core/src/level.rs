@@ -72,7 +72,9 @@ impl LevelData {
             spawn_y: t.get_int("SpawnY").unwrap_or_default(),
             spawn_z: t.get_int("SpawnZ").unwrap_or_default(),
             version: t.get_int("version").unwrap_or(crate::BTA_SAVE_VERSION),
-            difficulty: t.get_int("Difficulty").unwrap_or(2),
+            // LevelData.setDifficulty(int, true) clamps to the four
+            // difficulties, ignoring Difficulty Lock (SAVE-46).
+            difficulty: t.get_int("Difficulty").unwrap_or(2).clamp(0, 3),
             cheats_enabled: t.get_byte("CheatsEnabled").unwrap_or(0) != 0,
             difficulty_lock: t.get_byte("DifficultyLock").unwrap_or(0) != 0,
             level_name: t.get_string("LevelName").unwrap_or_default().into(),
@@ -178,5 +180,24 @@ impl DimensionData {
             ]),
         );
         Tag::compound([("Data", Tag::Compound(c))])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    /// SAVE-46: imported difficulty is clamped to Peaceful..Hard.
+    #[test]
+    fn saved_difficulty_is_clamped() {
+        for (saved, loaded) in [(-5, 0), (0, 0), (3, 3), (4, 3), (i32::MAX, 3)] {
+            let root = Tag::compound([(
+                "Data",
+                Tag::compound([
+                    ("Difficulty", Tag::Int(saved)),
+                    ("DifficultyLock", Tag::Byte(1)),
+                ]),
+            )]);
+            assert_eq!(LevelData::from_nbt(&root).unwrap().difficulty, loaded);
+        }
     }
 }

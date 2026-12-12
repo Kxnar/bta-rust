@@ -8,7 +8,7 @@ use super::{
 use crate::config::{PrismWorldSummary, WorldSummary};
 use bta_assets::PreparedAssets;
 use bta_render::UiSprite;
-use bta_world::WorldType;
+use bta_world::{Gamemode, WorldType};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -83,7 +83,6 @@ impl WorldListState {
 pub(crate) struct CreateForm {
     fields: [WorldText; 2],
     pub(crate) world_type: WorldType,
-    pub(crate) creative: bool,
     pub(crate) cheats: bool,
     focus: Option<usize>,
     /// `Survival`, `Creative`, `Hardcore`, `Adventure`.
@@ -99,7 +98,6 @@ impl Default for CreateForm {
         Self {
             fields: Default::default(),
             world_type: WorldType::OverworldExtended,
-            creative: false,
             cheats: false,
             focus: None,
             mode: 0,
@@ -110,6 +108,11 @@ impl Default for CreateForm {
 }
 
 impl CreateForm {
+    /// The selected `ScreenCreateWorld.GAMEMODES` entry.
+    pub(crate) fn gamemode(&self) -> Gamemode {
+        Gamemode::CREATABLE[usize::from(self.mode.min(3))]
+    }
+
     fn reroll_seed(&mut self, seed: i64) {
         self.fields[1].set(String::new());
         self.seed_hint = Some(seed);
@@ -424,7 +427,13 @@ impl GuiState {
                         );
                     }
                     let name = ui.ellipsize(&wsum.name, 216.0);
-                    ui.text(x + 2.0, y + 1.0, &name, WHITE);
+                    // `ScreenSelectWorld` draws corrupted saves in red.
+                    ui.text(
+                        x + 2.0,
+                        y + 1.0,
+                        &name,
+                        if wsum.corrupted { RED } else { WHITE },
+                    );
                     let sub =
                         ui.ellipsize(&format!("{} (seed {})", wsum.dir_name, wsum.seed), 216.0);
                     ui.text(x + 2.0, y + 12.0, &sub, DARK_GRAY);
@@ -440,7 +449,7 @@ impl GuiState {
                                 .worlds
                                 .last_click
                                 .is_some_and(|(j, t)| j == i && t.elapsed() < WORLD_DOUBLE_CLICK);
-                        if double {
+                        if double && !wsum.corrupted {
                             open = Some(wsum.path.clone());
                         }
                         self.worlds.selected = Some(i);
@@ -505,7 +514,7 @@ impl GuiState {
             .worlds
             .selected
             .and_then(|i| self.worlds.native.get(i))
-            .map(|w| (w.path.clone(), w.dir_name.clone()));
+            .map(|w| (w.path.clone(), w.dir_name.clone(), w.corrupted));
         let prism_ok = self
             .worlds
             .selected_prism
@@ -522,8 +531,8 @@ impl GuiState {
         if ui.button(
             [cx - 154.0, r1, 150.0, 20.0],
             "Play Selected World",
-            sel.is_some(),
-        ) && let Some((path, _)) = &sel
+            sel.as_ref().is_some_and(|s| !s.2),
+        ) && let Some((path, _, false)) = &sel
         {
             open = Some(path.clone());
         }
@@ -542,7 +551,7 @@ impl GuiState {
         let delete_button = ui.button([cx + 4.0, r2, 72.0, 20.0], "Delete", sel.is_some());
         let delete_key = ui.input.key.as_deref() == Some("Delete");
         if (delete_button || delete_key)
-            && let Some((_, dir)) = sel
+            && let Some((_, dir, _)) = sel
         {
             if delete_key && ui.input.shift {
                 out.push(Action::DeleteWorld(dir));
@@ -680,17 +689,16 @@ impl GuiState {
         const MODES: [&str; 4] = ["Survival", "Creative", "Hardcore", "Adventure"];
         let mode = MODES[usize::from(self.form.mode.min(3))];
         if ui.button([x, 124.0, 98.0, 20.0], &format!("Mode: {mode}"), true) {
+            // ScreenCreateWorld.buttonClicked: the next mode, with cheats reset
+            // to whether it is Creative (WORLD-08).
             self.form.mode = (self.form.mode + 1) % 4;
-            self.form.creative = self.form.mode == 1;
-            if self.form.mode == 1 {
-                self.form.cheats = true;
-            }
+            self.form.cheats = self.form.gamemode() == Gamemode::Creative;
         }
         let cheats = if self.form.cheats { "ON" } else { "OFF" };
         if ui.button(
             [x + 102.0, 124.0, 98.0, 20.0],
             &format!("Cheats: {cheats}"),
-            self.form.mode != 2,
+            true,
         ) {
             self.form.cheats = !self.form.cheats;
         }
@@ -709,7 +717,7 @@ impl GuiState {
                 name,
                 seed,
                 world_type: self.form.world_type,
-                creative: self.form.mode == 1,
+                gamemode: self.form.gamemode(),
                 cheats: self.form.cheats,
             });
             self.form.seed_hint = None;
@@ -937,6 +945,7 @@ mod tests {
         gui.push(Screen::Worlds);
         gui.worlds.native = ["first", "second"]
             .map(|name| WorldSummary {
+                corrupted: false,
                 dir_name: name.to_owned(),
                 path: PathBuf::from(name),
                 name: name.to_owned(),

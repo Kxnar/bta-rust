@@ -90,7 +90,12 @@ impl GuiState {
         let score = format!("Score: \u{a7}e{}", self.score);
         ui.centered(cx, 100.0, &score, WHITE);
         let q = (lh / 4.0).floor();
-        if ui.button([cx - 100.0, q + 72.0, 200.0, 20.0], "Respawn", true) {
+        let respawn = if self.respawn_spectate {
+            "Spectate"
+        } else {
+            "Respawn"
+        };
+        if ui.button([cx - 100.0, q + 72.0, 200.0, 20.0], respawn, true) {
             out.push(Action::Respawn);
         }
         if ui.button([cx - 100.0, q + 96.0, 200.0, 20.0], "Title Screen", true) {

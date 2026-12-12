@@ -133,7 +133,7 @@ impl LiveApp {
                 && let Some(s) = &mut self.session
                 && let Some((t, wheeled)) = s.fly_press.take()
                 && is_fly_tap(t.elapsed(), wheeled)
-                && s.sim.player.creative
+                && s.sim.player.creative()
                 && self.gui.in_game()
             {
                 s.commands.push(InputCommand::ToggleNoclip);
@@ -557,7 +557,10 @@ impl LiveApp {
                     self.gui.pop();
                     self.close_inventory();
                 } else if in_game {
-                    let creative = self.session.as_ref().is_some_and(|s| s.sim.player.creative);
+                    let creative = self
+                        .session
+                        .as_ref()
+                        .is_some_and(|s| s.sim.player.creative());
                     self.open_menu(if creative {
                         MenuKind::Creative
                     } else {
@@ -630,7 +633,7 @@ impl LiveApp {
         {
             let control = self.keys.contains(&KeyCode::ControlLeft)
                 || self.keys.contains(&KeyCode::ControlRight);
-            if !control || !s.sim.player.creative || s.sim.world.container(hit.pos).is_none() {
+            if !control || !s.sim.player.creative() || s.sim.world.container(hit.pos).is_none() {
                 let pos = hit.pos;
                 s.commands.push(InputCommand::PickBlock {
                     pos: [pos.x, pos.y, pos.z],

@@ -16,6 +16,21 @@ pub(crate) fn vector(t: &Tag, key: &str) -> Option<DVec3> {
     let v = DVec3::from(xyz);
     v.is_finite().then_some(v)
 }
+/// `Entity.load`: each saved `Motion` component whose float magnitude exceeds
+/// ten is zeroed, not clamped (SAVE-08).
+pub(crate) fn motion(t: &Tag) -> DVec3 {
+    vector(t, "Motion")
+        .unwrap_or_default()
+        .to_array()
+        .map(|v| {
+            if f64::from((v as f32).abs()) > 10. {
+                0.
+            } else {
+                v
+            }
+        })
+        .into()
+}
 pub(crate) fn rotation(t: &Tag) -> [f32; 2] {
     if let Some([Tag::Float(y), Tag::Float(p)]) = t.get_list("Rotation")
         && y.is_finite()
@@ -73,60 +88,21 @@ pub(crate) fn stack(t: &Tag) -> Option<ItemStack> {
     );
     Some(stack)
 }
-pub(crate) fn write_stack(s: ItemStack, original: Option<&Tag>) -> Compound {
-    let mut fields = original
-        .filter(|t| {
-            t.get_short("id") == Some(s.id as i16)
-                && (s.id == crate::ids::PAINTBRUSH
-                    || s.bucket_capacity() > 0
-                    || t.get_short("Damage").unwrap_or(0) == s.meta)
-        })
-        .and_then(Tag::as_compound)
-        .cloned()
-        .unwrap_or_default();
-    let mut damage = s.meta;
-    if s.id == crate::ids::PAINTBRUSH {
-        damage = s.meta & 127;
-        let mut data = fields
-            .remove("Data")
-            .and_then(|v| v.as_compound().cloned())
-            .unwrap_or_default();
-        if let Some(color) = s.brush_color() {
-            data.insert("Color".into(), Tag::Int(color.into()));
-        } else {
-            data.remove("Color");
-        }
-        if !data.is_empty() {
-            fields.insert("Data".into(), Tag::Compound(data));
-        }
-    }
-    if s.bucket_capacity() > 0 {
-        let mut data = fields
-            .remove("Data")
-            .and_then(|v| v.as_compound().cloned())
-            .unwrap_or_default();
-        if let Some((state, charges)) = s.bucket_contents() {
-            data.insert("State".into(), Tag::String(state.key().into()));
-            data.insert("Charges".into(), Tag::Int(i32::from(charges)));
-            damage = 0;
-        } else if data.get("State").is_some_and(
-            |v| matches!(v,Tag::String(k) if crate::bucket::BucketContent::from_key(k).is_some()),
-        ) {
-            data.remove("State");
-            data.remove("Charges");
-        }
-        if !data.is_empty() {
-            fields.insert("Data".into(), Tag::Compound(data));
-        }
-    }
+/// `ItemStack.writeToNBT`: a fresh compound with the stack's own `Data`.
+pub(crate) fn write_stack(s: ItemStack) -> Compound {
+    let mut fields = Compound::new();
     for (key, v) in [
         ("id", Tag::Short(s.id as i16)),
-        ("Damage", Tag::Short(damage)),
         ("Count", Tag::Byte(s.count.clamp(1, 127) as i8)),
+        ("Damage", Tag::Short(s.native_damage())),
         ("Expanded", Tag::Byte(1)),
         ("Version", Tag::Int(19135)),
     ] {
         fields.insert(key.into(), v);
+    }
+    let data = s.item_data();
+    if !data.is_empty() {
+        fields.insert("Data".into(), Tag::Compound(data));
     }
     fields
 }
@@ -148,9 +124,7 @@ pub(crate) fn read_player(t: &Tag, player: &mut Player, inv: &mut Inventory) {
     {
         player.position = p;
     }
-    player.velocity = vector(t, "Motion")
-        .unwrap_or_default()
-        .clamp(DVec3::splat(-10.), DVec3::splat(10.));
+    player.velocity = motion(t);
     [player.yaw, player.pitch] = rotation(t);
     player.health = i32::from(t.get_short("Health").unwrap_or(20)).clamp(0, 20);
     player.dead = player.health == 0;
@@ -162,8 +136,15 @@ pub(crate) fn read_player(t: &Tag, player: &mut Player, inv: &mut Inventory) {
     }
     player.grounded = t.get_byte("OnGround") == Some(1);
     player.crouched = t.get_byte("Sneaking") == Some(1);
-    player.creative = t.get_string("Gamemode") == Some("minecraft:gamemode/creative");
-    player.flying = player.creative && t.get_byte("Noclip") == Some(1);
+    // Player.readAdditionalSaveData: a registry key, or a legacy integer id
+    // (SAVE-13); anything unresolved is Survival.
+    player.gamemode = match t.get("Gamemode") {
+        Some(Tag::String(id)) => crate::Gamemode::from_id(id),
+        Some(Tag::Int(id)) => crate::Gamemode::from_legacy(*id),
+        _ => None,
+    }
+    .unwrap_or_default();
+    player.flying = player.gamemode.has_player_flight() && t.get_byte("Noclip").unwrap_or(0) != 0;
     let offset = hotbar_offset(t);
     inv.hotbar_offset = offset as u8;
     inv.select((t.get_int("CurrentItem").unwrap_or(0).rem_euclid(36) - offset).rem_euclid(9) as u8);
@@ -210,21 +191,14 @@ pub(crate) fn write_player(old: &Tag, p: &Player, inv: &Inventory) -> Tag {
     for (i, s) in inv.slots.iter().enumerate() {
         let Some(s) = s else { continue };
         let slot = i as i8;
-        let mut v = write_stack(
-            *s,
-            previous.iter().find(|t| t.get_byte("Slot") == Some(slot)),
-        );
+        let mut v = write_stack(*s);
         v.insert("Slot".into(), Tag::Byte(slot));
         items.push(Tag::Compound(v));
     }
     for (i, stack) in p.armor.iter().enumerate() {
         if let Some(stack) = stack {
             let slot = 100 + i as i8;
-            let old = previous.iter().find(|t| {
-                t.get_byte("Slot") == Some(slot) && t.get_short("id") == Some(stack.id as i16)
-            });
-            let mut fields = old.and_then(Tag::as_compound).cloned().unwrap_or_default();
-            fields.extend(write_stack(*stack, None));
+            let mut fields = write_stack(*stack);
             fields.insert("Slot".into(), Tag::Byte(slot));
             items.push(Tag::Compound(fields));
         }
@@ -239,13 +213,7 @@ pub(crate) fn write_player(old: &Tag, p: &Player, inv: &Inventory) -> Tag {
         ),
         ("CurrentItem", Tag::Int(i32::from(inv.selected) + offset)),
         ("HotbarOffset", Tag::Int(offset)),
-        (
-            "Gamemode",
-            Tag::String(format!(
-                "minecraft:gamemode/{}",
-                if p.creative { "creative" } else { "survival" }
-            )),
-        ),
+        ("Gamemode", Tag::String(p.gamemode.id().into())),
         ("Noclip", Tag::Byte(p.flying.into())),
         ("Sneaking", Tag::Byte(p.crouched.into())),
     ] {

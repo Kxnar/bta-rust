@@ -84,7 +84,7 @@ impl Sim {
             (id, first_data)
         };
         if self.world.set_block(pos, placed, meta) {
-            if !self.player.creative {
+            if !self.player.creative() {
                 self.inventory.take_one();
             }
             events.push(SimEvent::BlockPlaced { pos, id: placed });

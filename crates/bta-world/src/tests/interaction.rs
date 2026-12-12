@@ -93,7 +93,7 @@ fn crouched_empty_hand_cake_use_heals_and_swings() {
 fn edible_buckets_consume_one_charge_and_use_independent_healing_clocks() {
     let mut sim = Sim::new(flat()).unwrap();
     sim.player.position = DVec3::new(8., 14., 8.);
-    sim.player.creative = true;
+    sim.player.gamemode = crate::player::Gamemode::Creative;
     let right_click = InputFrame {
         use_pressed: true,
         ..Default::default()
@@ -132,30 +132,15 @@ fn pick_uses_long_reach_and_moves_the_smallest_exact_stack() {
     assert!(sim.target().is_none());
     assert_eq!(sim.pick_target().unwrap().pos, target);
     sim.inventory.slots[0] = Some(ItemStack::new(STONE, 4));
-    sim.inventory.slots[12] = Some(ItemStack {
-        id: 110,
-        meta: 3,
-        count: 8,
-    });
-    sim.inventory.slots[13] = Some(ItemStack {
-        id: 110,
-        meta: 3,
-        count: 2,
-    });
+    sim.inventory.slots[12] = Some(ItemStack::with_meta(110, 8, 3));
+    sim.inventory.slots[13] = Some(ItemStack::with_meta(110, 2, 3));
     sim.step(InputFrame {
         commands: vec![InputCommand::PickBlock { pos: [3, 8, 12] }],
         ..Default::default()
     })
     .unwrap();
     assert_eq!(sim.inventory.selected, 1);
-    assert_eq!(
-        sim.inventory.held(),
-        Some(ItemStack {
-            id: 110,
-            meta: 3,
-            count: 2
-        })
-    );
+    assert_eq!(sim.inventory.held(), Some(ItemStack::with_meta(110, 2, 3)));
     assert!(sim.inventory.slots[13].is_none());
 }
 
@@ -217,7 +202,7 @@ fn mining_progress_is_preserved_when_attack_input_is_suppressed_or_player_carrie
 fn creative_food_heals_without_consuming_and_ice_skates_swap_with_boots() {
     let mut sim = Sim::new(flat()).unwrap();
     sim.player.position = DVec3::new(8., 14., 8.);
-    sim.player.creative = true;
+    sim.player.gamemode = crate::player::Gamemode::Creative;
     sim.player.health = 12;
     let use_item = InputFrame {
         use_pressed: true,
@@ -574,7 +559,7 @@ fn hoes_swords_and_shears_apply_their_break_callbacks() {
 fn aimed_placement_torches_slabs_and_doors() {
     let mut s = Sim::new(flat()).unwrap();
     s.player.position = DVec3::new(4.5, 7., 4.5);
-    s.player.creative = true;
+    s.player.set_creative(true);
     let click = InputFrame {
         use_pressed: true,
         ..Default::default()
@@ -891,7 +876,7 @@ fn jukebox_insertion_and_ejection_emit_record_events() {
 
     sim.inventory.slots[0] = Some(ItemStack::new(18385, 1));
     sim.step(click).unwrap();
-    sim.player.creative = true;
+    sim.player.gamemode = crate::player::Gamemode::Creative;
     let broken = sim
         .step(InputFrame {
             attack_held: true,
@@ -962,11 +947,7 @@ fn flower_placement_sets_permanent_and_keeps_stem_count() {
     sim.player.pitch = 35.;
     let plant = p(4, 7, 6);
     sim.world.set_block(plant.offset(Direction::Down), GRASS, 0);
-    sim.inventory.slots[0] = Some(ItemStack {
-        id: FLOWER_YELLOW,
-        count: 1,
-        meta: 32,
-    });
+    sim.inventory.slots[0] = Some(ItemStack::with_meta(FLOWER_YELLOW, 1, 32));
     let events = sim
         .step(InputFrame {
             use_pressed: true,

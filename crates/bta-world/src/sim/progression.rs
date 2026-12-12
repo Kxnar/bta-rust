@@ -271,7 +271,7 @@ impl Sim {
 
     pub(super) fn record_player_movement(&mut self) {
         let motion = self.player.movement_stats;
-        if motion.acid && !self.player.creative {
+        if motion.acid && !self.player.creative() {
             self.progress.acid_contact_ticks = self.progress.acid_contact_ticks.saturating_add(1);
             if self.progress.acid_contact_ticks > 200 {
                 self.award("acid_bath");

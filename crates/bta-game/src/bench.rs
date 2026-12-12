@@ -100,7 +100,7 @@ pub(crate) fn run_sim_bench(opts: &SimBenchOptions) -> Result<SimBenchReport> {
     let load = t.elapsed().as_secs_f64();
 
     let mut sim = Sim::new(world)?;
-    sim.player.creative = true;
+    sim.player.set_creative(true);
     sim.player.flying = opts.flythrough;
     let mut times = Vec::with_capacity(opts.ticks as usize);
     for i in 0..opts.ticks {

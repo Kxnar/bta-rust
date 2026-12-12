@@ -155,7 +155,7 @@ impl Container {
     pub(crate) fn decode(t: &Tag) -> Option<Self> {
         let ticks = |k| t.get_short(k).unwrap_or(0).max(0) as u16;
         match t.get_string("id")? {
-            "minecraft:basket" => {
+            "minecraft:basket" | "Basket" => {
                 let mut items = BTreeMap::<_, u32>::new();
                 for tag in t.get_list("Items").unwrap_or_default() {
                     if let Some((key, n)) = basket_entry(tag) {
@@ -164,7 +164,7 @@ impl Container {
                 }
                 Some(Self::Basket { items })
             }
-            "minecraft:flag" => {
+            "minecraft:flag" | "Flag" => {
                 let packed = t.get_byte_array("Colors").unwrap_or_default();
                 let pixels = std::array::from_fn(|i| {
                     packed.get(i / 4).copied().unwrap_or(0) >> (i % 4 * 2) & 3
@@ -175,30 +175,33 @@ impl Container {
                     flipped: t.get_byte("Flip").is_some_and(|b| b != 0),
                 })
             }
-            "minecraft:activator" => Some(Self::Activator {
+            "minecraft:activator" | "Activator" => Some(Self::Activator {
                 slots: decode_slots(t),
                 locked_slots: t.get_short("LockedSlots").unwrap_or(0) as u16,
                 stack_selector: t.get_byte("Selector").unwrap_or(0) as u8 % 9,
             }),
-            "minecraft:sensor" => Some(Self::Sensor {
+            "minecraft:sensor" | "Sensor" => Some(Self::Sensor {
                 range: t.get_int("BtaRustRange").unwrap_or(4),
                 active: t.get_byte("BtaRustActive") == Some(1),
             }),
-            "minecraft:seat" => Some(Self::Seat {
+            "minecraft:seat" | "Seat" => Some(Self::Seat {
                 occupied: t.get_byte("BtaRustOccupied") == Some(1),
             }),
             "minecraft:timer" => Some(Self::Timer {
                 delay: t.get_short("BtaRustDelay").unwrap_or(2) as u16,
                 remaining: t.get_short("BtaRustRemaining").unwrap_or(2) as u16,
             }),
-            "minecraft:jar_flower" => Some(Self::FlowerJar {
+            "minecraft:jar_flower" | "FlowerJar" => Some(Self::FlowerJar {
                 flower_id: t.get_int("PlantedId").unwrap_or(0) as u16,
                 flower_meta: t.get_byte("PlantedData").unwrap_or(0) as u8,
             }),
+            // TileEntityJarButterfly: an unregistered colour becomes blue (SAVE-28).
             "minecraft:jar_butterfly" => Some(Self::JarButterfly {
-                color: t.get_byte("color").unwrap_or(0) as u8,
+                color: Some(t.get_byte("color").unwrap_or(0) as u8)
+                    .filter(|c| *c < 4)
+                    .unwrap_or(0),
             }),
-            "minecraft:mesh_gold" => Some(Self::MeshGold {
+            "minecraft:mesh_gold" | "MeshGold" => Some(Self::MeshGold {
                 filter: t
                     .get("item")
                     .filter(|_| t.get_byte("hasItem") == Some(1))
@@ -219,13 +222,13 @@ impl Container {
                     max_burn_ticks: t.get_short("MaxBurnTime").unwrap_or(0).max(0) as u16,
                 }))
             }
-            "minecraft:furnace_blast" => Some(Self::BlastFurnace(BlastFurnace {
+            "minecraft:furnace_blast" | "BlastFurnace" => Some(Self::BlastFurnace(BlastFurnace {
                 slots: decode_slots(t),
                 burn_ticks: ticks("BurnTime"),
                 cook_ticks: ticks("CookTime"),
                 max_burn_ticks: ticks("MaxBurnTime"),
             })),
-            "minecraft:trommel" => Some(Self::Trommel(Trommel {
+            "minecraft:trommel" | "Trommel" => Some(Self::Trommel(Trommel {
                 slots: decode_slots(t),
                 burn_ticks: ticks("BurnTime"),
                 cook_ticks: ticks("CookTime"),
@@ -233,8 +236,15 @@ impl Container {
                 next_input: t.get_byte("NextInput").unwrap_or(0) as u8 % 4,
             })),
             "minecraft:dispenser" | "Trap" => Some(Self::Dispenser(decode_slots(t))),
+            // TileEntitySign keeps at most 15 UTF-16 code units per row (SAVE-26).
             "minecraft:sign" | "Sign" => Some(Self::Sign(std::array::from_fn(|i| {
-                t.get_string(&format!("Text{}", i + 1)).unwrap_or("").into()
+                let line = t.get_string(&format!("Text{}", i + 1)).unwrap_or("");
+                let units: Vec<u16> = line.encode_utf16().take(16).collect();
+                if units.len() <= 15 {
+                    line.into()
+                } else {
+                    String::from_utf16_lossy(&units[..15])
+                }
             }))),
             "minecraft:statue_stone" => Some(Self::Statue {
                 pose: t
@@ -244,9 +254,12 @@ impl Container {
                 armor: decode_slot_list(t, "Armor"),
                 held: t.get("HeldItem").and_then(crate::save_state::stack),
             }),
+            // TileEntityMobSpawner.readAdditionalData: `getString` and
+            // `getShort` default to "" and 0 (SAVE-27); setMobId turns "none"
+            // into no mob and resolves legacy names (SAVE-15).
             "minecraft:mob_spawner" | "MobSpawner" => Some(Self::MobSpawner {
-                entity_id: t.get_string("EntityId").unwrap_or("minecraft:pig").into(),
-                delay: t.get_short("Delay").unwrap_or(20),
+                entity_id: spawner_mob_id(t.get_string("EntityId").unwrap_or("")),
+                delay: t.get_short("Delay").unwrap_or(0),
             }),
             "minecraft:jukebox" | "RecordPlayer" => {
                 let mut record = t.get_int("Record").unwrap_or(0);
@@ -324,10 +337,7 @@ impl Container {
                 if let Some(s) = filter {
                     fields.insert(
                         "item".into(),
-                        Tag::Compound(crate::save_state::write_stack(
-                            *s,
-                            old.and_then(|t| t.get("item")),
-                        )),
+                        Tag::Compound(crate::save_state::write_stack(*s)),
                     );
                 } else {
                     fields.remove("item");
@@ -354,18 +364,11 @@ impl Container {
             }
             Self::Statue { pose, armor, held } => {
                 fields.insert("Pose".into(), Tag::Byte(*pose as i8));
-                let previous = old
-                    .and_then(|tag| tag.get_list("Armor"))
-                    .unwrap_or_default();
                 let items = armor
                     .iter()
                     .enumerate()
                     .filter_map(|(slot, item)| {
-                        let item = (*item)?;
-                        let original = previous
-                            .iter()
-                            .find(|tag| tag.get_byte("Slot") == Some(slot as i8));
-                        let mut entry = crate::save_state::write_stack(item, original);
+                        let mut entry = crate::save_state::write_stack((*item)?);
                         entry.insert("Slot".into(), Tag::Byte(slot as i8));
                         Some(Tag::Compound(entry))
                     })
@@ -378,10 +381,9 @@ impl Container {
                     },
                 );
                 if let Some(item) = held {
-                    let original = old.and_then(|tag| tag.get("HeldItem"));
                     fields.insert(
                         "HeldItem".into(),
-                        Tag::Compound(crate::save_state::write_stack(*item, original)),
+                        Tag::Compound(crate::save_state::write_stack(*item)),
                     );
                 } else {
                     fields.remove("HeldItem");
@@ -422,11 +424,7 @@ impl Container {
                 .into_iter()
                 .enumerate()
                 .filter_map(|(slot, s)| {
-                    let s = s?;
-                    let prev = old
-                        .and_then(|t| t.get_list("Items"))
-                        .and_then(|v| v.iter().find(|t| t.get_byte("Slot") == Some(slot as i8)));
-                    let mut v = crate::save_state::write_stack(s, prev);
+                    let mut v = crate::save_state::write_stack(s?);
                     v.insert("Slot".into(), Tag::Byte(slot as i8));
                     Some(Tag::Compound(v))
                 })
@@ -504,8 +502,8 @@ fn basket_data_matters(entry: &Tag) -> bool {
         })
 }
 
-pub(crate) fn add_basket_stack(entries: &mut Vec<Tag>, stack: ItemStack, original: Option<&Tag>) {
-    let mut fields = crate::save_state::write_stack(stack, original);
+pub(crate) fn add_basket_stack(entries: &mut Vec<Tag>, stack: ItemStack) {
+    let mut fields = crate::save_state::write_stack(stack);
     fields.remove("Expanded");
     fields.remove("Slot");
     fields
@@ -567,4 +565,56 @@ fn basket_tags(items: &BTreeMap<(u16, i16), u32>, old: Option<&Tag>) -> Tag {
         elem_tag: 10,
         items: tags,
     }
+}
+
+/// `EntityDispatcher.Legacy` names and the registered entity each resolves to.
+const LEGACY_ENTITY_IDS: [(&str, &str); 35] = [
+    ("Item", "minecraft:item"),
+    ("Lightning", "minecraft:lightning"),
+    ("Painting", "minecraft:painting"),
+    ("Arrow", "minecraft:arrow"),
+    ("Snowball", "minecraft:snowball"),
+    ("Fireball", "minecraft:fireball"),
+    ("PrimedTnt", "minecraft:primed_tnt"),
+    ("FallingSand", "minecraft:falling_block"),
+    ("Minecart", "minecraft:minecart"),
+    ("Boat", "minecraft:boat"),
+    ("ArmouredZombie", "minecraft:zombie_armored"),
+    ("ArrowGolden", "minecraft:arrow_golden"),
+    ("Cannonball", "minecraft:cannonball"),
+    ("ArrowPurple", "minecraft:arrow_purple"),
+    ("Pebble", "minecraft:pebble"),
+    ("FireflyCluster", "minecraft:firefly_cluster"),
+    ("Mob", "minecraft:mob"),
+    ("MobMonster", "minecraft:human"),
+    ("Creeper", "minecraft:creeper"),
+    ("Skeleton", "minecraft:skeleton"),
+    ("Spider", "minecraft:spider"),
+    ("Giant", "minecraft:giant"),
+    ("Zombie", "minecraft:zombie"),
+    ("Slime", "minecraft:slime"),
+    ("Ghast", "minecraft:ghast"),
+    ("PigZombie", "minecraft:zombie_pigman"),
+    ("Snowman", "minecraft:snowman"),
+    ("Scorpion", "minecraft:scorpion"),
+    ("Pig", "minecraft:pig"),
+    ("Sheep", "minecraft:sheep"),
+    ("Cow", "minecraft:cow"),
+    ("Chicken", "minecraft:chicken"),
+    ("Squid", "minecraft:squid"),
+    ("Wolf", "minecraft:wolf"),
+    ("FlamingArrow", "minecraft:arrow_flaming"),
+];
+
+/// `TileEntityMobSpawner.setMobId`: "none" (any case) means no mob, which is
+/// saved back as "none"; a legacy name resolves to its registered key.
+fn spawner_mob_id(id: &str) -> String {
+    if id.eq_ignore_ascii_case("none") {
+        return "none".into();
+    }
+    LEGACY_ENTITY_IDS
+        .iter()
+        .find(|(legacy, _)| *legacy == id)
+        .map_or(id, |(_, key)| key)
+        .into()
 }

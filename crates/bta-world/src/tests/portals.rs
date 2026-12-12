@@ -31,7 +31,7 @@ fn survival_portal_charges_for_80_ticks_and_creative_travels_at_once() {
         sim.world.set_block(origin, FIRE, 0);
         assert_eq!(sim.world.block(origin), PORTAL_NETHER);
         sim.player.position = DVec3::new(3.5, 21., 2.5);
-        sim.player.creative = creative;
+        sim.player.set_creative(creative);
         sim.portal_cooldown = 0;
         for tick in 1..=ticks {
             assert!(!sim.portal_travel_requested(), "tick {tick}");
@@ -88,11 +88,7 @@ fn breaking_the_frame_removes_the_portal_and_dye_recolours_it() {
     assert!(cells.iter().all(|&q| sim.world.block(q) == PORTAL_NETHER));
 
     // A red dye (item meta 1, block colour 14) recolours every cell and is used up.
-    let dye = ItemStack {
-        id: DYE,
-        count: 2,
-        meta: 1,
-    };
+    let dye = ItemStack::with_meta(DYE, 2, 1);
     sim.entities.spawn(
         EntityKind::Dropped(dye),
         DVec3::new(3.5, 22.5, 2.5),
@@ -147,14 +143,16 @@ fn portal_travel_builds_and_reuses_destination_portals() {
     ));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
-    let world = World::create_new(&dir, "Portal", 12345, WorldType::Flat).unwrap();
+    let mut world = World::create_new(&dir, "Portal", 12345, WorldType::Flat).unwrap();
+    // Flat worlds spawn at a searched column (WORLD-13), not at the origin.
+    world.ensure_chunk(ChunkPos::default()).unwrap();
     let mut sim = Sim::new(world).unwrap();
     let origin = p(3, 21, 2);
     frame(&mut sim.world, origin, false);
     sim.world.set_block(origin, FIRE, 0);
     sim.player.position = DVec3::new(3.5, 21., 2.5);
     sim.portal_cooldown = 0;
-    sim.player.creative = true;
+    sim.player.gamemode = crate::player::Gamemode::Creative;
     sim.step(InputFrame::default()).unwrap();
     sim.step(InputFrame::default()).unwrap();
     // PORTAL-05: a ridden pig travels with the player and stays mounted.

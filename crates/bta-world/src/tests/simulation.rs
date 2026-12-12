@@ -53,6 +53,13 @@ fn seasonal_cycle() {
     assert_eq!(s.ambient_brightness(0.), 1.);
     s.time = 18000;
     assert_eq!(s.sky_darkness(0.), 11);
+    // TIME-02: Java's signed remainder keeps Spring with negative progress.
+    s.time = -24000;
+    assert_eq!(s.season(), Season::Spring);
+    assert_eq!(s.progress(), -24000. / SEASON_TICKS as f32);
+    s.time = -SEASON_TICKS * 4 - 1;
+    assert_eq!(s.season(), Season::Spring);
+    assert_eq!(s.progress(), -1. / SEASON_TICKS as f32);
 }
 
 #[test]
@@ -201,7 +208,7 @@ fn cactus_placement_checks_substrate_and_loses_support_after_neighbor_change() {
     let mut sim = Sim::new(flat()).unwrap();
     sim.player.position = DVec3::new(4.5, 7., 4.5);
     sim.player.pitch = 35.;
-    sim.player.creative = true;
+    sim.player.gamemode = crate::player::Gamemode::Creative;
     sim.select_creative(CACTUS);
     let root = p(4, 7, 6);
     let soil = root.offset(Direction::Down);
@@ -220,4 +227,25 @@ fn cactus_placement_checks_substrate_and_loses_support_after_neighbor_change() {
     sim.world.set_block(root.offset(Direction::East), STONE, 0);
     sim.step(Default::default()).unwrap();
     assert_eq!(sim.world.block(root), AIR);
+}
+
+/// SAVE-45: GameRuleBoolean.readFromNBT treats any nonzero byte as true and
+/// any other tag type as the rule's default.
+#[test]
+fn saved_boolean_rules_read_like_java() {
+    use bta_core::nbt::NbtTag as Tag;
+    for (value, advances) in [
+        (Tag::Byte(2), true),
+        (Tag::Byte(-1), true),
+        (Tag::Byte(0), false),
+        (Tag::String("false".into()), true),
+        (Tag::Int(0), true),
+    ] {
+        let mut sim = Sim::new(flat()).unwrap();
+        sim.game_rules
+            .insert("doDaylightCycle".into(), value.clone());
+        let before = sim.seasons.time;
+        sim.step(Default::default()).unwrap();
+        assert_eq!(sim.seasons.time != before, advances, "{value:?}");
+    }
 }

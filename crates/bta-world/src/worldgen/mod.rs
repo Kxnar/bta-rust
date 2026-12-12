@@ -71,7 +71,7 @@ impl WorldGenerator {
         use WorldType::*;
         if matches!(
             self.world_type,
-            Flat | Empty
+            Empty
                 | Debug
                 | Nether
                 | NetherBeta173
@@ -97,7 +97,8 @@ impl WorldGenerator {
             for y in (0..self.world_type.height()).rev() {
                 let ground = base.get_block(lx, y, lz);
                 let valid = match self.world_type {
-                    OverworldInland => ground == GRASS,
+                    // WorldTypeFlat.isValidSpawn (WORLD-13).
+                    OverworldInland | Flat => ground == GRASS,
                     OverworldFloating => self.table.is_opaque(ground) && base.height_at(lx, lz) > 0,
                     _ => ground == SAND,
                 };

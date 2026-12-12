@@ -27,14 +27,14 @@ impl LiveApp {
                     name,
                     seed,
                     world_type,
-                    creative,
+                    gamemode,
                     cheats,
                 } => match self.launcher.create_world(&name, seed, world_type) {
                     Ok(w) => {
                         self.pending_cheats = Some(cheats);
                         self.gui.stack = vec![Screen::Loading(format!("Creating {}...", w.name))];
                         self.pending_open =
-                            Some((OpenRequest::Path(w.path, Some(creative)), false));
+                            Some((OpenRequest::Path(w.path, Some(gamemode)), false));
                     }
                     Err(e) => self.gui.set_status(format!("{e:#}")),
                 },

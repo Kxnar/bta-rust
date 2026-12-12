@@ -38,7 +38,7 @@ impl Sim {
         self.portal_charging = self.in_portal;
         if self.in_portal {
             self.time_in_portal += 0.0125;
-            if self.time_in_portal >= 1.0 || self.player.creative {
+            if self.time_in_portal >= 1.0 || self.player.creative() {
                 self.time_in_portal = 1.0;
                 self.portal_cooldown = 10;
                 // BlockLogicPortal.targetDimension is the Nether: from there, go home.

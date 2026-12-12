@@ -176,7 +176,7 @@ impl Sim {
             !supported
         }) {
             for pos in leaves {
-                if !self.player.creative {
+                if !self.player.creative() {
                     for stack in inventory::world_break_drops(
                         &self.registry,
                         self.world.block(pos),
@@ -210,7 +210,7 @@ impl Sim {
         pos: BlockPos,
         mut stack: ItemStack,
     ) {
-        if self.player.creative {
+        if self.player.creative() {
             return;
         }
         if self.item_clumping {

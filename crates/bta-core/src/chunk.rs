@@ -89,7 +89,8 @@ impl ChunkSection {
             .ok_or_else(|| invalid("invalid section yPos"))?;
         let mut s = Self::new(y as u8);
         if let Some(b) = t.get_short_array("Blocks") {
-            s.blocks = fixed::<_, 4096>(b)?.map(|v| v as u16)
+            // MissingBlockFixer masks every saved ID to 14 bits (SAVE-32).
+            s.blocks = fixed::<_, 4096>(b)?.map(|v| v as u16 & 0x3fff)
         }
         for (key, dst) in [
             ("Data", &mut s.data[..]),
@@ -244,10 +245,14 @@ impl ChunkData {
         }
         match version {
             2 | 3 => {
+                // ChunkReaderVersion3.findSection takes the first tag with a
+                // matching yPos (SAVE-33).
                 for section in t.get_list("Sections").unwrap_or_default() {
                     let s = ChunkSection::decode(section)?;
                     let y = s.y_pos as usize;
-                    chunk.sections[y] = Some(Box::new(s));
+                    if chunk.sections[y].is_none() {
+                        chunk.sections[y] = Some(Box::new(s));
+                    }
                 }
             }
             -1..=1 => chunk.decode_dense(t)?,
@@ -315,7 +320,8 @@ impl ChunkData {
                         let i = y + 256 * z + 4096 * x;
                         let j = index(x, ly, z);
                         s.blocks[j] = short
-                            .map_or_else(|| byte.map_or(0, |a| u16::from(a[i])), |a| a[i] as u16);
+                            .map_or_else(|| byte.map_or(0, |a| u16::from(a[i])), |a| a[i] as u16)
+                            & 0x3fff;
                         if let Some(a) = data {
                             s.data[j] = a[i]
                         }

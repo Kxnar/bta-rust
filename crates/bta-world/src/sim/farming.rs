@@ -487,7 +487,7 @@ impl Sim {
             return false;
         }
         self.world.set_block(pos, id, (meta + 0x20) | 0x80);
-        if !self.player.creative {
+        if !self.player.creative() {
             self.inventory.take_one();
         }
         events.push(SimEvent::BlockPlacementSound { pos, id });
@@ -553,7 +553,7 @@ impl Sim {
                     && matches!(id, GRASS | 201 | DIRT | 210 | MUD) =>
             {
                 self.world.set_block(p, 700, u8::from(id == MUD));
-                if !self.player.creative {
+                if !self.player.creative() {
                     let max = self.registry.item_props(s.id).map_or_else(
                         || match s.id {
                             16418 => 64,
@@ -604,7 +604,7 @@ impl Sim {
                     }
                     if self.seasons.season() == season {
                         self.world.set_block(p, id, meta & 15 | ripe << 4);
-                        if !self.player.creative {
+                        if !self.player.creative() {
                             self.inventory.take_one();
                         }
                     }
@@ -631,7 +631,7 @@ impl Sim {
             },
             _ => false,
         };
-        if planted && !self.player.creative {
+        if planted && !self.player.creative() {
             self.inventory.take_one();
         }
         planted
@@ -743,7 +743,7 @@ impl Sim {
             if self.world.blocks.is_replaceable(previous) && self.world.set_block(p, fluid, 0) {
                 self.note_fluid_placement(state, p);
                 self.drop_replaced_block_items(p, previous, previous_meta);
-                if !self.player.creative {
+                if !self.player.creative() {
                     s.bucket_fill(state, n - 1);
                     self.inventory.slots[self.inventory.active_slot_index()] = Some(s);
                 }
@@ -1298,11 +1298,7 @@ mod plant_tests {
     #[test]
     fn obstructed_cane_and_saplings_consume_bonemeal() {
         let mut sim = scene();
-        let meal = ItemStack {
-            id: DYE,
-            count: 2,
-            meta: 15,
-        };
+        let meal = ItemStack::with_meta(DYE, 2, 15);
         sim.world.set_block(SOIL, GRASS, 0);
         sim.world.set_block(PLANT.offset(Direction::Up), STONE, 0);
         for plant in [SUGARCANE, 310] {

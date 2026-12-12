@@ -418,7 +418,7 @@ fn player_food_bucket_and_equip_audio() {
         ("remove", None, None),
         ("quiet", None, None),
     ] {
-        let stack = |(id, meta)| ItemStack { id, count: 1, meta };
+        let stack = |(id, meta)| ItemStack::with_meta(id, 1, meta);
         sim.player.armor[0] = helmet.map(stack);
         sim.player.armor[3] = boots.map(stack);
         sim.step(InputFrame::default()).unwrap();

@@ -154,9 +154,16 @@ pub(super) fn draw_hud(
             draw_stack(ui, ctx, it, cx + 8.0 + i as f32 * 20.0, hy + 3.0);
         }
     }
-    let survival = !sim.player.creative;
+    // HudComponentHealthBar.isVisible: hidden for invulnerable game modes.
+    let survival = !sim.player.gamemode.invulnerable();
     if survival {
         let p = &sim.player;
+        // `styleFolder`: Hardcore hearts use their own sprites.
+        let style = if p.gamemode == bta_world::Gamemode::Hardcore {
+            "hardcore"
+        } else {
+            "survival"
+        };
         let [hearts_x, hearts_y, _, _] = bounds(Part::Hearts);
         let show_regen = ctx.config.option_switch("food_health_regen_overlay", true);
         for i in 0..10 {
@@ -170,10 +177,22 @@ pub(super) fn draw_hud(
             let y = hearts_y + jitter;
             ui.sprite(UiSprite::HeartContainer, x, y, 9.0, 9.0, WHITE);
             let n = i * 2 + 1;
-            if n < p.health {
-                ui.sprite(UiSprite::HeartFull, x, y, 9.0, 9.0, WHITE);
+            let heart = if n < p.health {
+                Some((UiSprite::HeartFull, "full"))
             } else if n == p.health {
-                ui.sprite(UiSprite::HeartHalf, x, y, 9.0, 9.0, WHITE);
+                Some((UiSprite::HeartHalf, "half"))
+            } else {
+                None
+            };
+            if let Some((sprite, name)) = heart {
+                if style == "survival" {
+                    ui.sprite(sprite, x, y, 9.0, 9.0, WHITE);
+                } else if let Some(spr) = sheets::pixel_sprite(
+                    ctx.assets,
+                    &format!("gui/sprites/hud/heart/{style}/{name}.png"),
+                ) {
+                    ui.pixel_sprite(&spr, x, y, 1.0);
+                }
             }
             // Queued food healing: preview hearts up to `health + queued`.
             let goal = (p.health + p.queued_healing()).min(20);
@@ -185,7 +204,7 @@ pub(super) fn draw_hud(
                 _ => None,
             };
             if let Some(name) = name {
-                let rel = format!("gui/sprites/hud/heart/survival/preview/{name}.png");
+                let rel = format!("gui/sprites/hud/heart/{style}/preview/{name}.png");
                 if let Some(spr) = sheets::pixel_sprite(ctx.assets, &rel) {
                     ui.pixel_sprite(&spr, x, y, 1.0);
                 }
@@ -353,7 +372,7 @@ pub(super) fn draw_subtitles(
 }
 
 pub(super) fn draw_f3(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
-    let has = |item| sim.player.creative || has_item_containing(sim, ctx.assets, item);
+    let has = |item| sim.player.creative() || has_item_containing(sim, ctx.assets, item);
     let compass = has("tool_compass");
     let clock = has("tool_clock");
     let calendar = has("tool_calendar");
@@ -713,7 +732,7 @@ fn weather_label_key(weather: Weather) -> Option<&'static str> {
 /// BTA `HudComponentInfoOverlay`: top-left coords, direction, time, season, weather, biome.
 /// In Creative all lines show; in Survival Compass/Clock/Calendar gate their sections.
 fn draw_info_overlay(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
-    let creative = sim.player.creative;
+    let creative = sim.player.creative();
     let show_compass = creative || has_item_containing(sim, ctx.assets, "tool_compass");
     let show_clock = creative || has_item_containing(sim, ctx.assets, "tool_clock");
     let show_calendar = creative || has_item_containing(sim, ctx.assets, "tool_calendar");

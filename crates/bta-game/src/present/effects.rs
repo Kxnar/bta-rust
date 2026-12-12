@@ -527,7 +527,7 @@ impl ClientEffects {
         } else if self.ids.fire.contains(&feet_id) {
             self.fire_ticks = self.fire_ticks.max(160);
         }
-        if water(feet_id) || water(eye_id) || p.creative || p.dead {
+        if water(feet_id) || water(eye_id) || p.creative() || p.dead {
             self.fire_ticks = 0;
         }
         self.fire_ticks = self.fire_ticks.saturating_sub(1);

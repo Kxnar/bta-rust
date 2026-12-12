@@ -281,11 +281,7 @@ fn item_argument(sim: &Sim, value: &str) -> Option<ItemStack> {
         .items
         .iter()
         .find(|item| matches_namespace(&item.namespace_id, name))?;
-    Some(ItemStack {
-        id: item.id,
-        count: 1,
-        meta: i16::try_from(meta).ok()?,
-    })
+    Some(ItemStack::with_meta(item.id, 1, i16::try_from(meta).ok()?))
 }
 
 fn integer_coordinate(value: &str, origin: f64, allow_type_suffix: bool) -> Option<i32> {
@@ -951,7 +947,7 @@ pub(crate) fn execute(line: &str, player: &str, sim: &mut Sim) -> CommandOutput 
             let label = if want { "Creative" } else { "Survival" };
             CommandOutput {
                 lines: vec![format!("Set own game mode to {label} Mode")],
-                commands: if want != sim.player.creative {
+                commands: if want != sim.player.creative() {
                     vec![InputCommand::ToggleGamemode]
                 } else {
                     vec![]
@@ -1122,7 +1118,7 @@ mod tests {
         );
         assert!(execute("/nope", "Steve", &mut sim).lines[0].starts_with("§4"));
         let out = execute("/gamemode creative", "Steve", &mut sim);
-        assert_eq!(out.commands.len(), usize::from(!sim.player.creative));
+        assert_eq!(out.commands.len(), usize::from(!sim.player.creative()));
         execute("/weather weather.overworld.rain 10s", "Steve", &mut sim);
         assert_eq!(sim.weather().current, Weather::Rain);
         assert_eq!(complete("/we", 0, None).as_deref(), Some("/weather"));
@@ -1254,16 +1250,8 @@ mod tests {
         assert!(
             !execute("/give @p item/test[ 2 ] 70", "Steve", &mut sim).lines[0].starts_with("§4")
         );
-        sim.player.armor[3] = Some(ItemStack {
-            id: 24000,
-            count: 1,
-            meta: 2,
-        });
-        sim.player.armor[0] = Some(ItemStack {
-            id: 24000,
-            count: 1,
-            meta: 1,
-        });
+        sim.player.armor[3] = Some(ItemStack::with_meta(24000, 1, 2));
+        sim.player.armor[0] = Some(ItemStack::with_meta(24000, 1, 1));
         assert_eq!(
             execute("/clear Alex", "Steve", &mut sim).lines,
             ["§4No matching player"]
@@ -1644,11 +1632,7 @@ mod tests {
         );
         assert_eq!(
             sim.world.container(pos).unwrap().slots()[0],
-            Some(ItemStack {
-                id: 1,
-                count: 3,
-                meta: 2
-            })
+            Some(ItemStack::with_meta(1, 3, 2))
         );
         execute("/setblock 8 14 8 block/chest_planks_oak", "Steve", &mut sim);
         assert!(

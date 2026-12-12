@@ -373,8 +373,9 @@ fn max_stack(sim: &Sim, item: ItemStack) -> u16 {
     item.max_stack_size(&sim.registry).min(64)
 }
 
+/// `ItemStack.canStackWith`, including the `Data` compound (SAVE-01).
 fn same(a: ItemStack, b: ItemStack) -> bool {
-    a.id == b.id && a.meta == b.meta
+    a.can_stack_with(b)
 }
 
 /// Armor slot index (`player.armor`, 0 boots .. 3 helmet) an item is worn in.
@@ -596,7 +597,7 @@ impl Menu<'_> {
             return;
         }
         if button == Button::Middle {
-            if self.sim.player.creative
+            if self.sim.player.creative()
                 && self.st.cursor.is_none()
                 && let Some(s) = self.get(slot)
             {

@@ -344,11 +344,7 @@ impl DebugViewers {
             draw_item_icon(
                 ui,
                 ctx,
-                ItemStack {
-                    id,
-                    count: 1,
-                    meta: i16::from(self.metadata),
-                },
+                ItemStack::with_meta(id, 1, i16::from(self.metadata)),
                 x,
                 y,
                 size,

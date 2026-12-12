@@ -1016,11 +1016,7 @@ fn live_survival_controls_and_items() {
     let start = DVec3::new(8.5, 80.5, 8.5);
     let mut inv = Inventory::default();
     for (i, slot) in inv.slots.iter_mut().enumerate() {
-        *slot = Some(ItemStack {
-            id: FOOD_APPLE,
-            count: 1,
-            meta: i as i16,
-        });
+        *slot = Some(ItemStack::with_meta(FOOD_APPLE, 1, i as i16));
     }
     inv.select(3);
     let mut cycles = 0;
@@ -1112,7 +1108,7 @@ fn live_survival_controls_and_items() {
             }
             "fly" => {
                 sim.player = Player::new(start);
-                sim.player.creative = true;
+                sim.player.set_creative(true);
                 sim.step(InputFrame {
                     forward: 1.,
                     jump: true,
@@ -1208,11 +1204,7 @@ fn live_survival_controls_and_items() {
             }
             "load" | "fire" => {
                 if row[0] == "load" {
-                    sim.inventory.slots[0] = Some(ItemStack {
-                        id: HANDCANNON_UNLOADED,
-                        count: 1,
-                        meta: 6,
-                    });
+                    sim.inventory.slots[0] = Some(ItemStack::with_meta(HANDCANNON_UNLOADED, 1, 6));
                     sim.inventory.slots[2] = Some(ItemStack::new(CHARGE_EXPLOSIVE, 1));
                 }
                 use_item(&mut sim);
@@ -1310,9 +1302,15 @@ fn live_typed_tiles() {
             Container::NoteBlock { note } => assert_eq!(*note, 19),
             other => panic!("unexpected {other:?}"),
         }
+        // SAVE-14: the legacy note tile migrates into block data and is removed.
+        if matches!(value, Container::NoteBlock { .. }) {
+            assert_eq!(w.meta(pos(i)), 19);
+            continue;
+        }
         assert!(w.set_container(pos(i), value.clone()));
         assert_eq!(w.container(pos(i)), Some(value));
     }
+    assert_eq!(w.chunk_data(cp).unwrap().tile_entities.len(), 9);
     assert!(
         w.chunk_data(cp)
             .unwrap()

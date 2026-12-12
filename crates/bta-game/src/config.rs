@@ -538,27 +538,65 @@ pub(crate) struct WorldSummary {
     pub(crate) last_played: i64,
     /// Overworld world type key such as `minecraft:overworld.default`.
     pub(crate) world_type: String,
+    /// Java `SaveFile.isCorrupted`: no readable level metadata, or a current
+    /// save without readable Overworld metadata. Play is disabled.
+    pub(crate) corrupted: bool,
 }
 
 impl WorldSummary {
     pub(crate) fn read(path: &Path) -> Result<Self> {
         let level = LevelData::from_world_dir(path)
             .with_context(|| format!("reading level.dat in {}", path.display()))?;
-        let world_type = DimensionData::from_world_dir(path, 0)
-            .map(|d| d.world_type)
-            .unwrap_or_default();
-        Ok(Self {
-            dir_name: path
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default(),
+        Ok(Self::from_level(path, level))
+    }
+
+    /// A `ScreenSelectWorld` row for any save directory, as Java
+    /// `SaveFormatBase.getSaveFileList` builds it (SAVE-18, SAVE-19, SAVE-20).
+    pub(crate) fn discover(path: &Path) -> Self {
+        match LevelData::from_world_dir(path) {
+            Ok(level) => Self::from_level(path, level),
+            Err(e) => {
+                tracing::warn!("unreadable level metadata in {}: {e:#}", path.display());
+                Self {
+                    dir_name: dir_name(path),
+                    path: path.to_owned(),
+                    name: "Level Metadata Missing!".into(),
+                    seed: 0,
+                    last_played: std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map_or(0, |d| d.as_millis() as i64),
+                    world_type: String::new(),
+                    corrupted: true,
+                }
+            }
+        }
+    }
+
+    fn from_level(path: &Path, level: LevelData) -> Self {
+        let dimension = DimensionData::from_world_dir(path, 0).ok();
+        let needs_conversion = level.version != bta_core::BTA_SAVE_VERSION;
+        let dir_name = dir_name(path);
+        Self {
+            // Java falls back to the directory name for a blank name (SAVE-22).
+            name: if level.level_name.is_empty() {
+                dir_name.clone()
+            } else {
+                level.level_name
+            },
+            dir_name,
             path: path.to_owned(),
-            name: level.level_name,
             seed: level.random_seed,
             last_played: level.last_played,
-            world_type,
-        })
+            corrupted: !needs_conversion && dimension.is_none(),
+            world_type: dimension.map(|d| d.world_type).unwrap_or_default(),
+        }
     }
+}
+
+fn dir_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// A world discovered in a Prism Launcher instance. Never modified.
@@ -644,7 +682,7 @@ impl WorldManager {
         Ok(self.root.join(dir_name))
     }
 
-    /// Native worlds with a readable `level.dat`, most recently played first.
+    /// Every native save directory, most recently played first.
     pub(crate) fn list_native(&self) -> Result<Vec<WorldSummary>> {
         let entries = match fs::read_dir(&self.root) {
             Ok(e) => e,
@@ -654,14 +692,8 @@ impl WorldManager {
         let mut worlds: Vec<_> = entries
             .filter_map(|e| e.ok())
             .map(|e| e.path())
-            .filter(|p| p.join("level.dat").is_file())
-            .filter_map(|p| match WorldSummary::read(&p) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    tracing::warn!("skipping unreadable world {}: {e:#}", p.display());
-                    None
-                }
-            })
+            .filter(|p| p.is_dir())
+            .map(|p| WorldSummary::discover(&p))
             .collect();
         worlds.sort_by(|a, b| {
             b.last_played
@@ -1027,5 +1059,47 @@ pub(crate) mod tests {
         manager.delete_world("Imported").unwrap();
         assert!(manager.delete_world("Imported").is_err());
         assert_eq!(manager.list_native().unwrap().len(), 1);
+    }
+
+    /// SAVE-18, SAVE-19, SAVE-20, SAVE-22: Java lists every save directory,
+    /// reads `level.dat_old`, marks unreadable metadata as corrupted and
+    /// shows the directory name for a blank world name.
+    #[test]
+    fn native_discovery_matches_java_save_list() {
+        let dir = TempDir::new("discovery").unwrap();
+        let saves = dir.path().join("saves");
+        let manager = WorldManager::new(&saves);
+        for name in ["ok", "backup", "bad-metadata", "no-dimension", "blank-name"] {
+            World::create_new(saves.join(name), name, 1, WorldType::Flat).unwrap();
+        }
+        let backup = saves.join("backup");
+        let _ = fs::remove_file(backup.join("level.dat_old"));
+        fs::rename(backup.join("level.dat"), backup.join("level.dat_old")).unwrap();
+        fs::write(saves.join("bad-metadata/level.dat"), b"garbage").unwrap();
+        let _ = fs::remove_file(saves.join("bad-metadata/level.dat_old"));
+        for f in ["dimension.dat", "dimension.dat_old"] {
+            let _ = fs::remove_file(saves.join("no-dimension/dimensions/0").join(f));
+        }
+        let blank = saves.join("blank-name/level.dat");
+        let mut level = LevelData::from_world_dir(saves.join("blank-name")).unwrap();
+        level.level_name.clear();
+        bta_core::nbt::write_gzip_file(&blank, "", &level.to_nbt()).unwrap();
+        fs::create_dir_all(saves.join("empty")).unwrap();
+        let rows: std::collections::BTreeMap<_, _> = manager
+            .list_native()
+            .unwrap()
+            .into_iter()
+            .map(|w| (w.dir_name.clone(), (w.name, w.corrupted)))
+            .collect();
+        let row = |d: &str| rows[d].clone();
+        assert_eq!(row("ok"), ("ok".into(), false));
+        assert_eq!(row("backup"), ("backup".into(), false));
+        assert_eq!(
+            row("bad-metadata"),
+            ("Level Metadata Missing!".into(), true)
+        );
+        assert_eq!(row("empty"), ("Level Metadata Missing!".into(), true));
+        assert_eq!(row("no-dimension"), ("no-dimension".into(), true));
+        assert_eq!(row("blank-name"), ("blank-name".into(), false));
     }
 }

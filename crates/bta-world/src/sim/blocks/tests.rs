@@ -136,11 +136,7 @@ fn signs_drop_the_matching_item_when_their_material_support_is_removed() {
             let support = pos.offset(face.opposite());
             sim.world.set_block(support, 140, 0);
             let painted = item == 16549;
-            let stack = ItemStack {
-                id: item,
-                count: 1,
-                meta: if painted { 8 } else { 0 },
-            };
+            let stack = ItemStack::with_meta(item, 1, if painted { 8 } else { 0 });
             sim.inventory.slots[0] = Some(stack);
             use_on(&mut sim, support, face);
             let expected = if painted {
@@ -789,25 +785,14 @@ fn door_keeps_hinge_support_then_drops_once_when_it_is_removed() {
     sim.scheduled_blocks();
     assert_eq!(sim.world.block(pos), AIR);
     assert_eq!(sim.world.block(upper), AIR);
-    assert_eq!(
-        drops(&sim),
-        [ItemStack {
-            id: 16532,
-            count: 1,
-            meta: 9
-        }]
-    );
+    assert_eq!(drops(&sim), [ItemStack::with_meta(16532, 1, 9)]);
 }
 
 #[test]
 fn flower_jar_stacks_identical_flowers_and_returns_the_contents_before_the_jar() {
     let (mut sim, pos) = fixture();
     sim.world.set_block(pos, FLOWER_JAR, 0);
-    sim.inventory.slots[0] = Some(ItemStack {
-        id: 330,
-        count: 2,
-        meta: 3,
-    });
+    sim.inventory.slots[0] = Some(ItemStack::with_meta(330, 2, 3));
     use_on(&mut sim, pos, Direction::North);
     assert_eq!(sim.world.meta(pos), 1);
     assert_eq!(
@@ -917,11 +902,7 @@ fn baked_mud_needs_a_wet_neighbor_with_distant_water_and_stays_baked_in_hot_worl
 fn gold_mesh_takes_one_filter_item_and_returns_it_on_empty_hand_use() {
     let (mut sim, pos) = fixture();
     sim.world.set_block(pos, 601, 0);
-    let one = ItemStack {
-        id: 110,
-        count: 1,
-        meta: 7,
-    };
+    let one = ItemStack::with_meta(110, 1, 7);
     sim.inventory.slots[0] = Some(ItemStack { count: 2, ..one });
     use_on(&mut sim, pos, Direction::North);
     assert_eq!(
@@ -945,14 +926,7 @@ fn paint_mud_shears_and_gravel_drops_match_java_callbacks() {
     let mut rng = bta_core::rng::JavaRandom::new(42);
     for block in [MUD, MUD_BAKED, 51, 110] {
         let drops = crate::inventory::world_break_drops(&reg, block, 173, &mut rng);
-        assert_eq!(
-            drops[0],
-            Some(ItemStack {
-                id: block,
-                count: 1,
-                meta: 173
-            })
-        );
+        assert_eq!(drops[0], Some(ItemStack::with_meta(block, 1, 173)));
     }
     let flint: Vec<_> = (0..32)
         .filter(|_| {

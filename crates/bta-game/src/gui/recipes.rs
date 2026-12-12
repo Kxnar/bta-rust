@@ -300,13 +300,7 @@ impl RecipeBook {
                 && let Some(d) = dye
             {
                 inputs.push(Choice {
-                    options: (0..16)
-                        .map(|m| ItemStack {
-                            id: d,
-                            count: 1,
-                            meta: m,
-                        })
-                        .collect(),
+                    options: (0..16).map(|m| ItemStack::with_meta(d, 1, m)).collect(),
                 });
             }
             if r.recipe_type == "minecraft:crafting/undyeing"

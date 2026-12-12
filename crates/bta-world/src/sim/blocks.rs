@@ -166,7 +166,7 @@ impl Sim {
             && stack.count > 0
             && self.world.set_block(pos, id, meta)
         {
-            if !self.player.creative {
+            if !self.player.creative() {
                 self.inventory.take_one();
             }
             events.push(SimEvent::BlockPlaced { pos, id });
@@ -314,7 +314,7 @@ impl Sim {
         while self.world.block(bottom.offset(Direction::Down)) == ROPE {
             bottom = bottom.offset(Direction::Down);
         }
-        if self.world.set_block(bottom, AIR, 0) && !self.player.creative {
+        if self.world.set_block(bottom, AIR, 0) && !self.player.creative() {
             let item = ItemStack::new(ROPE_ITEM, 1);
             if self.inventory.insert(item, &self.registry) > 0 {
                 self.drop_stack(item, self.player.position, DVec3::ZERO);
@@ -415,7 +415,7 @@ impl Sim {
                 flower_meta: next_meta,
             },
         );
-        if !self.player.creative {
+        if !self.player.creative() {
             self.inventory.take_one();
         }
         self.sounds.push((pos, "step.stone"));

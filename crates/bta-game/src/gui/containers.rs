@@ -196,11 +196,7 @@ const SEARCH_HINT: [u8; 4] = [95, 95, 95, 255];
 pub(crate) const SEARCH_MAX: usize = 14;
 
 /// A palette gap (`CreativeMenuContents.addGap`): drawn and clicked as nothing.
-const GAP: ItemStack = ItemStack {
-    id: 0,
-    count: 0,
-    meta: 0,
-};
+const GAP: ItemStack = ItemStack::with_meta(0, 0, 0);
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CreativeState {
@@ -422,7 +418,7 @@ fn overlay_toggles(
     gx: f32,
     gy: f32,
 ) -> Option<usize> {
-    let creative = sim.player.creative;
+    let creative = sim.player.creative();
     let has = |needle| creative || super::hud::has_item_containing(sim, ctx.assets, needle);
     let mut icons = vec![];
     if has("tool_compass") {
@@ -487,7 +483,7 @@ impl GuiState {
         self.menu.refresh(&book);
         // The inventory key opens `ScreenInventoryCreative` for creative players; a
         // plain `ScreenInventory` stays the survival layout, as in BTA.
-        if self.menu.kind == MenuKind::Creative && !sim.player.creative {
+        if self.menu.kind == MenuKind::Creative && !sim.player.creative() {
             self.menu.kind = MenuKind::Player;
         }
         ui.world_scrim();
@@ -509,7 +505,7 @@ impl GuiState {
                 self.slots.overlay_click =
                     overlay_toggles(ui, ctx, sim, gx, gy).or(self.slots.overlay_click);
                 slots.extend(player_slots(self, ctx, sim, gx, gy, 84.0, 142.0));
-                if sim.player.creative {
+                if sim.player.creative() {
                     // A creative player's `inventoryMenu` is `MenuInventoryCreative`:
                     // `ScreenInventory` draws its palette slots (no slot art) at the
                     // creative positions beside the survival panel.
@@ -1103,7 +1099,8 @@ impl GuiState {
                     && cursor.is_some_and(|c| {
                         drag_accepts(self.menu.kind, sim, h.slot, c, h.item)
                             && (v.len() < usize::from(c.count)
-                                || DragMode::of(button, sim.player.creative) == DragMode::Creative)
+                                || DragMode::of(button, sim.player.creative())
+                                    == DragMode::Creative)
                     })
                 {
                     v.push(h.slot);
@@ -1119,7 +1116,7 @@ impl GuiState {
             } else {
                 out.push(menu(MenuOp::Distribute {
                     slots: v,
-                    mode: DragMode::of(button, sim.player.creative),
+                    mode: DragMode::of(button, sim.player.creative()),
                 }));
             }
         }
@@ -1150,7 +1147,7 @@ impl GuiState {
                         .map(|sv| (*slot, sv.item))
                 })
                 .collect();
-            let mode = DragMode::of(*button, sim.player.creative);
+            let mode = DragMode::of(*button, sim.player.creative());
             let (items, remainder) = drag_plan(self.menu.kind, sim, stack, &contents, mode);
             preview = items;
             cursor_preview = Some(ItemStack {

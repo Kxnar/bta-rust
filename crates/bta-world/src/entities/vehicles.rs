@@ -547,11 +547,6 @@ impl Entities {
                 && let Some(stack) = crate::save_state::stack(&flag)
             {
                 drop_part(stack);
-                self.list
-                    .last_mut()
-                    .unwrap()
-                    .original
-                    .insert("Item".into(), flag);
             }
             return Some(DVec3::new(pos.x, vehicle.ext_bounds().max_y + 0.1, pos.z));
         }
@@ -566,11 +561,7 @@ impl Entities {
                         _ => 0,
                     };
                     if meta & 1 != 0 {
-                        drop_part(ItemStack {
-                            id: 683,
-                            count: 1,
-                            meta: (meta & 0xf0) as i16,
-                        });
+                        drop_part(ItemStack::with_meta(683, 1, (meta & 0xf0) as i16));
                     } else {
                         drop_part(ItemStack::new(CHEST_PLANKS_OAK, 1));
                     }
@@ -591,14 +582,11 @@ impl Entities {
             }
             for tag in slots.into_iter().flatten() {
                 if let Some(stack) = crate::save_state::stack(&tag) {
-                    let mut data = crate::save_state::write_stack(stack, Some(&tag));
-                    data.remove("Slot");
                     let mut scatter =
                         || f64::from(vehicle.rng.next_float() * 0.7f32) + f64::from(0.15f32);
                     let origin = pos + DVec3::new(scatter(), scatter(), scatter());
                     self.spawn_item(stack, origin, throw(rng) * 0.5, lifetime, false);
                     let drop = self.list.last_mut().unwrap();
-                    drop.original.insert("Item".into(), Tag::Compound(data));
                     drop.pickup_delay = 0;
                 }
             }
@@ -677,17 +665,13 @@ impl Entities {
     }
     /// Offer every dropped item stack inside `area` to `take`, which returns how
     /// many items it accepted; fully taken item entities are removed.
-    pub(crate) fn absorb_dropped(
-        &mut self,
-        area: Aabb,
-        mut take: impl FnMut(ItemStack, Option<&Tag>) -> u16,
-    ) {
+    pub(crate) fn absorb_dropped(&mut self, area: Aabb, mut take: impl FnMut(ItemStack) -> u16) {
         for e in &mut self.list {
             if !area.intersects(&e.bounds()) || e.basket_pickup_delay != 0 {
                 continue;
             }
             if let EntityKind::Dropped(stack) = &mut e.state.kind {
-                let n = take(*stack, e.original.get("Item")).min(stack.count);
+                let n = take(*stack).min(stack.count);
                 stack.count -= n;
             }
         }
@@ -899,11 +883,13 @@ mod damage_tests {
                                 let EntityKind::Dropped(stack) = item.state.kind else {
                                     return None;
                                 };
-                                let audit = item
-                                    .original
-                                    .get("Item")
-                                    .and_then(|x| x.get("Data"))
-                                    .and_then(|x| x.get_int("Audit"))
+                                let audit = stack
+                                    .item_data()
+                                    .get("Audit")
+                                    .and_then(|x| match x {
+                                        Tag::Int(v) => Some(*v),
+                                        _ => None,
+                                    })
                                     .unwrap_or(0);
                                 Some(format!(
                                     "{}:{}:{}:{audit}",

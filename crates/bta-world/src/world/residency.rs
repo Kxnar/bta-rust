@@ -57,12 +57,19 @@ impl World {
             ));
         }
         if let Some(storage) = storage
-            && let Some(mut c) = storage.load_chunk(pos)?
+            && let Some((mut c, no_height_map)) = storage.load_chunk_checked(pos)?
         {
-            if generator.world_type.shared_overworld_population() {
-                return Ok((c, false));
+            if no_height_map {
+                recalc_height_and_sky_light(
+                    &mut c,
+                    block_table,
+                    generator.world_type.has_ceiling(),
+                );
             }
-            let dirty = !c.terrain_populated;
+            if generator.world_type.shared_overworld_population() {
+                return Ok((c, no_height_map));
+            }
+            let dirty = no_height_map || !c.terrain_populated;
             generator.decorate_with_table(&mut c, block_table);
             return Ok((c, dirty));
         }
@@ -405,7 +412,7 @@ impl World {
         loaded.dirty = true;
     }
 
-    fn publish_chunk(&mut self, mut c: ChunkData, dirty: bool) {
+    fn publish_chunk(&mut self, mut c: ChunkData, mut dirty: bool) {
         let p = ChunkPos {
             x: c.x_pos,
             z: c.z_pos,
@@ -416,6 +423,7 @@ impl World {
         {
             return;
         }
+        dirty |= migrate_legacy_note_tiles(&mut c);
         for (y, sec) in c.sections.iter().enumerate() {
             let Some(sec) = sec else { continue };
             for (i, &id) in sec.blocks.iter().enumerate() {
@@ -648,5 +656,75 @@ impl World {
             c.dirty = false;
         }
         Ok(())
+    }
+}
+
+/// `TileEntityNoteblock.tick`: a legacy note-block tile writes its clamped
+/// `note` into the note block's data and invalidates itself on the first tick
+/// after loading (SAVE-14). True when the chunk changed.
+fn migrate_legacy_note_tiles(c: &mut ChunkData) -> bool {
+    let before = c.tile_entities.len();
+    let (cx, cz) = (c.x_pos, c.z_pos);
+    let sections = &mut c.sections;
+    c.tile_entities.retain(|t| {
+        if !matches!(t.get_string("id"), Some("minecraft:noteblock" | "Music")) {
+            return true;
+        }
+        if let Some(pos) = crate::containers::position(t)
+            && pos.x >> 4 == cx
+            && pos.z >> 4 == cz
+            && (0..256).contains(&pos.y)
+            && let Some(section) = sections[(pos.y >> 4) as usize].as_mut()
+        {
+            let i = ((pos.y & 15) << 8 | (pos.z & 15) << 4 | (pos.x & 15)) as usize;
+            if section.blocks[i] & 0x3fff == crate::ids::NOTE_BLOCK {
+                let note = t.get_byte("note").unwrap_or(0).clamp(0, 24) as u8;
+                // BlockLogicNote.setNote(0, note) also clears the powered bit.
+                section.data[i] = note;
+            }
+        }
+        false
+    });
+    c.tile_entities.len() != before
+}
+
+/// `Chunk.recalcHeightmapAndLightmap`, run by `ChunkLoaderLegacy` for a chunk
+/// saved without a height map (SAVE-07): heights from `lightBlock`, then a
+/// straight-down sky light pass over the loaded light.
+fn recalc_height_and_sky_light(c: &mut ChunkData, table: &BlockTable, has_ceiling: bool) {
+    let block = |c: &ChunkData, x: usize, y: usize, z: usize| c.get_block(x, y, z) & 0x3fff;
+    let mut acc = 0;
+    for x in 0..16 {
+        for z in 0..16 {
+            let mut y = 255;
+            while y > 0 && table.light_block(block(c, x, y - 1, z)) == 0 {
+                y -= 1;
+            }
+            c.height_map[x + 16 * z] = y as i16;
+            acc += y as i32;
+        }
+    }
+    c.average_block_height = acc / 256;
+    if has_ceiling {
+        return;
+    }
+    for x in 0..16 {
+        for z in 0..16 {
+            let mut sky = 15i32;
+            let mut y = 255usize;
+            loop {
+                sky -= i32::from(table.light_block(block(c, x, y, z)));
+                if sky > 0 {
+                    let section = c.sections[y >> 4].get_or_insert_with(|| {
+                        Box::new(bta_core::chunk::ChunkSection::new((y >> 4) as u8))
+                    });
+                    section.set_sky_light(x, y & 15, z, sky as u8);
+                }
+                y -= 1;
+                if y == 0 || sky <= 0 {
+                    break;
+                }
+            }
+        }
     }
 }

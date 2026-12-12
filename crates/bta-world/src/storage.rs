@@ -197,10 +197,21 @@ impl WorldStorage {
     pub fn open_dimension(path: impl AsRef<Path>, dim: i32) -> io::Result<Self> {
         let root = path.as_ref().to_owned();
         let dim = Self::stored_dimension(&root, dim)?;
+        let mut dimension = DimensionData::from_world_dir(&root, dim)?;
+        // Java `DimensionData.fromCompoundTag` replaces an unregistered type
+        // with `WorldTypeGroups.DEFAULT` for the dimension (SAVE-21).
+        if dimension.world_type.parse::<WorldType>().is_err() {
+            let kind = if dim == 0 {
+                WorldType::OverworldExtended
+            } else {
+                WorldType::Nether
+            };
+            dimension.world_type = kind.key().into();
+        }
         Ok(Self {
             io_gate: save_gate(&root)?,
             level: LevelData::from_world_dir(&root)?,
-            dimension: DimensionData::from_world_dir(&root, dim)?,
+            dimension,
             root,
             dim,
         })
@@ -268,7 +279,7 @@ impl WorldStorage {
         let mut level = LevelData::from_nbt(&blank)?;
         level.level_name = name.into();
         level.random_seed = seed;
-        level.time = 75000;
+        level.time = creation_time(kind);
         let dimension = Self::new_dimension(seed, kind)?;
         let dim = kind.dimension();
         if dim != 0 {
@@ -315,10 +326,10 @@ impl WorldStorage {
     pub(crate) fn read_player(&self) -> io::Result<Option<NbtTag>> {
         if let Some(name) = self.player_name()? {
             let path = self.root.join("players").join(name);
-            match bta_core::nbt::read_gzip_file(path) {
-                Ok((_, t)) => return Ok(Some(t)),
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+            // Java `LevelStorageBase.getPlayerData` logs any read failure and
+            // falls back to the `level.dat` player (SAVE-41).
+            if let Ok((_, t)) = bta_core::nbt::read_gzip_file(path) {
+                return Ok(Some(t));
             }
         }
         Ok(self.level.player.clone().map(NbtTag::Compound))
@@ -341,6 +352,11 @@ impl WorldStorage {
         self.dim_dir().join("region").join(format!("r.{x}.{z}.mcr"))
     }
     pub fn load_chunk(&self, p: ChunkPos) -> io::Result<Option<ChunkData>> {
+        Ok(self.load_chunk_checked(p)?.map(|(c, _)| c))
+    }
+    /// [`Self::load_chunk`], also reporting whether the saved chunk had no
+    /// `HeightMap` (Java then recalculates height and sky light, SAVE-07).
+    pub(crate) fn load_chunk_checked(&self, p: ChunkPos) -> io::Result<Option<(ChunkData, bool)>> {
         if let Some(cached) = self
             .io_gate
             .inner
@@ -350,21 +366,28 @@ impl WorldStorage {
             .get(&(self.dim, p))
             .cloned()
         {
-            return Ok(Some((*cached).clone()));
+            return Ok(Some(((*cached).clone(), false)));
         }
         let _guard = self.io_gate.inner.io.read();
-        let read = || -> io::Result<ChunkData> {
+        let read = || -> io::Result<(ChunkData, bool)> {
             let (_, t) = RegionFile::open_readonly(self.region((p.x >> 5, p.z >> 5)))?
                 .read_chunk_nbt(p.x, p.z)?;
-            let c = ChunkData::from_nbt(&t)?;
+            let mut c = ChunkData::from_nbt(&t)?;
+            let no_height_map = t.get("Level").and_then(|l| l.get("HeightMap")).is_none();
             tracing::trace!(x = p.x, z = p.z, "read region chunk");
+            // ChunkLoaderRegion.loadChunk relocates a chunk whose embedded
+            // coordinates disagree with its region slot (SAVE-31).
             if (c.x_pos, c.z_pos) != (p.x, p.z) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "chunk coordinates disagree with region slot",
-                ));
+                tracing::warn!(
+                    x = p.x,
+                    z = p.z,
+                    got_x = c.x_pos,
+                    got_z = c.z_pos,
+                    "relocating chunk"
+                );
+                (c.x_pos, c.z_pos) = (p.x, p.z);
             }
-            Ok(c)
+            Ok((c, no_height_map))
         };
         match read() {
             Ok(c) => Ok(Some(c)),
@@ -424,7 +447,17 @@ impl WorldStorage {
         self.io_gate.flush()?;
         let _guard = self.io_gate.inner.io.write();
         write_metadata(&self.dim_dir(), "dimension.dat", &self.dimension.to_nbt())?;
-        write_metadata(&self.root, "level.dat", &self.level.to_nbt())
+        // LevelData.serialize writes System.currentTimeMillis() (SAVE-11).
+        let mut level = self.level.to_nbt();
+        if let NbtTag::Compound(root) = &mut level
+            && let Some(NbtTag::Compound(data)) = root.get_mut("Data")
+        {
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64);
+            data.insert("LastPlayed".into(), NbtTag::Long(now));
+        }
+        write_metadata(&self.root, "level.dat", &level)
     }
 }
 fn write_metadata(dir: &Path, name: &str, tag: &NbtTag) -> io::Result<()> {
@@ -443,4 +476,16 @@ fn write_metadata(dir: &Path, name: &str, tag: &NbtTag) -> io::Result<()> {
     #[cfg(unix)]
     fs::File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+/// `WorldType.onWorldCreation` for the created dimension's type: the base type
+/// leaves the clock at zero, `WorldTypeOverworld` sets 75000, `WorldTypeNether`
+/// 72000 and `WorldTypeOverworldHell` 576000 (WORLD-10, WORLD-16).
+pub(crate) const fn creation_time(kind: WorldType) -> i64 {
+    match kind {
+        WorldType::Nether | WorldType::NetherBeta173 | WorldType::NetherSkyblock => 72_000,
+        WorldType::OverworldHell => 576_000,
+        WorldType::Empty | WorldType::Debug => 0,
+        _ => 75_000,
+    }
 }

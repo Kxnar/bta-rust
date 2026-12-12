@@ -176,11 +176,7 @@ fn clumping_obeys_range_count_metadata_and_toggle() {
     sim.player.position = DVec3::new(1., 12., 1.);
     for (x, n, meta) in [(8., 6, 0), (9., 5, 0), (8., 2, 1), (12., 2, 0)] {
         sim.entities.spawn(
-            EntityKind::Dropped(ItemStack {
-                id: FOOD_APPLE,
-                count: n,
-                meta,
-            }),
+            EntityKind::Dropped(ItemStack::with_meta(FOOD_APPLE, n, meta)),
             DVec3::new(x, 12., 5.),
             DVec3::ZERO,
         );
@@ -291,11 +287,7 @@ fn bow_uses_equipped_quiver_and_spent_weapons_reset_the_surviving_stack() {
         ..Default::default()
     };
     let quiver = ItemStack::new(QUIVER, 1);
-    let bow = ItemStack {
-        id: TOOL_BOW,
-        meta: 384,
-        count: 2,
-    };
+    let bow = ItemStack::with_meta(TOOL_BOW, 2, 384);
     sim.inventory.slots[0] = Some(bow);
     sim.inventory.slots[1] = Some(quiver);
     sim.step(use_item.clone()).unwrap();
@@ -315,19 +307,11 @@ fn bow_uses_equipped_quiver_and_spent_weapons_reset_the_surviving_stack() {
     assert_eq!(sim.inventory.slots[1], Some(quiver));
 
     for (wear, next_wear) in [(99, 100), (100, 0)] {
-        sim.inventory.slots[0] = Some(ItemStack {
-            id: HANDCANNON_LOADED,
-            meta: wear,
-            count: 2,
-        });
+        sim.inventory.slots[0] = Some(ItemStack::with_meta(HANDCANNON_LOADED, 2, wear));
         sim.step(use_item.clone()).unwrap();
         assert_eq!(
             sim.inventory.held(),
-            Some(ItemStack {
-                id: HANDCANNON_UNLOADED,
-                meta: next_wear,
-                count: 1,
-            })
+            Some(ItemStack::with_meta(HANDCANNON_UNLOADED, 1, next_wear))
         );
     }
 }
@@ -516,4 +500,65 @@ fn boat_motion_matches_java_in_air_at_the_waterline_and_in_a_current() {
         );
         assert_eq!(boat.pose.yaw, yaw, "{scene}");
     }
+}
+
+/// SAVE-17: a negative `Lifetime` never despawns the item.
+#[test]
+fn imported_item_with_negative_lifetime_stays() {
+    use bta_core::nbt::NbtTag as Tag;
+    let mut sim = Sim::new(flat()).unwrap();
+    let doubles = |values: [f64; 3]| Tag::List {
+        elem_tag: 6,
+        items: values.into_iter().map(Tag::Double).collect(),
+    };
+    let item = |lifetime: i32| {
+        Tag::compound([
+            ("id", Tag::String("minecraft:item".into())),
+            ("Pos", doubles([12.5, 7., 12.5])),
+            ("Lifetime", Tag::Int(lifetime)),
+            (
+                "Item",
+                Tag::Compound(save_state::write_stack(ItemStack::new(STONE, 1))),
+            ),
+        ])
+    };
+    assert!(sim.entities.load(&item(-1)));
+    assert!(sim.entities.load(&item(0)));
+    for _ in 0..3 {
+        sim.step(InputFrame::default()).unwrap();
+    }
+    let lifetimes: Vec<_> = sim.entities.records()[&ChunkPos::default()]
+        .iter()
+        .map(|t| t.get_int("Lifetime"))
+        .collect();
+    assert_eq!(lifetimes, [Some(-1)]);
+}
+
+#[test]
+fn falling_block_without_removal_flag_keeps_its_source() {
+    // SAVE-36: Java reads a missing `hasRemovedBlock` as true.
+    use bta_core::nbt::NbtTag as Tag;
+    let mut sim = Sim::new(flat()).unwrap();
+    let doubles = |values: [f64; 3]| Tag::List {
+        elem_tag: 6,
+        items: values.into_iter().map(Tag::Double).collect(),
+    };
+    let falling = |x: f64, flag: Option<u8>| {
+        let mut t = Tag::compound([
+            ("id", Tag::String("minecraft:falling_block".into())),
+            ("Pos", doubles([x, 12.5, 4.5])),
+            ("Tile", Tag::Short(SAND as i16)),
+        ]);
+        if let (Tag::Compound(c), Some(v)) = (&mut t, flag) {
+            c.insert("hasRemovedBlock".into(), Tag::Byte(v as i8));
+        }
+        t
+    };
+    sim.world.set_block(p(4, 12, 4), SAND, 0);
+    sim.world.set_block(p(8, 12, 4), SAND, 0);
+    assert!(sim.entities.load(&falling(4.5, None)));
+    assert!(sim.entities.load(&falling(8.5, Some(0))));
+    sim.step(InputFrame::default()).unwrap();
+    assert_eq!(sim.world.block(p(4, 12, 4)), SAND);
+    assert_ne!(sim.world.block(p(8, 12, 4)), SAND);
 }

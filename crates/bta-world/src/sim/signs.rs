@@ -37,7 +37,7 @@ impl Sim {
                     units <= 15
                 })
                 .collect();
-            if self.player.creative {
+            if self.player.creative() {
                 clipped
             } else {
                 strip_sign_colors(&clipped)
@@ -123,7 +123,7 @@ impl Sim {
             }
             _ => return false,
         };
-        if !self.player.creative {
+        if !self.player.creative() {
             let slot = self.inventory.active_slot_index();
             inventory::consume(&mut self.inventory.slots[slot], consumed);
         }
@@ -172,7 +172,7 @@ impl Sim {
                 fields.insert("OwnerUUID_lsb".into(), Tag::Long(owner as i64));
                 self.world.restore_tile(pos, Tag::Compound(fields));
             }
-            if !self.player.creative {
+            if !self.player.creative() {
                 self.inventory.take_one();
             }
             self.sign_editor = Some(pos);
@@ -204,11 +204,7 @@ impl Sim {
             }
         }
         let item = if matches!(block, 713 | 714) {
-            ItemStack {
-                id: 16549,
-                count: 1,
-                meta: 15 - i16::from(meta >> 4),
-            }
+            ItemStack::with_meta(16549, 1, 15 - i16::from(meta >> 4))
         } else {
             ItemStack::new(16451, 1)
         };
@@ -257,11 +253,7 @@ mod tests {
             distance: 1.,
         };
         let mut events = Vec::new();
-        sim.inventory.slots[0] = Some(ItemStack {
-            id: 16549,
-            meta: 1,
-            count: 1,
-        });
+        sim.inventory.slots[0] = Some(ItemStack::with_meta(16549, 1, 1));
         sim.use_block(hit(base, Direction::Up), &mut events);
         assert_eq!((sim.world.block(pos), sim.world.meta(pos) >> 4), (713, 14));
         assert_eq!(sim.take_sign_editor_request(), Some(pos));
@@ -280,11 +272,7 @@ mod tests {
         assert_eq!(sim.world.container(pos), Some(Container::Sign(text)));
         // BLOCK-61: a single dust lights the sign and clears the slot.
         for (item, meta, count) in [(16479, 1, 1), (16476, 0, 1), (16469, 0, 1)] {
-            sim.inventory.slots[0] = Some(ItemStack {
-                id: item,
-                meta,
-                count,
-            });
+            sim.inventory.slots[0] = Some(ItemStack::with_meta(item, count, meta));
             sim.use_block(hit(pos, Direction::North), &mut events);
             assert!(sim.inventory.held().is_none());
             assert_eq!(sim.take_sign_editor_request(), None);
@@ -306,11 +294,7 @@ mod tests {
                 ..base
             };
             assert!(sim.world.set_block(pos, STONE, 0));
-            let stack = ItemStack {
-                id,
-                count: 1,
-                meta: 0xe0,
-            };
+            let stack = ItemStack::with_meta(id, 1, 0xe0);
             sim.inventory.slots[0] = Some(stack);
             let hit = RaycastHit {
                 pos,

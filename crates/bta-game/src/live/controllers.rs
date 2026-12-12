@@ -390,7 +390,12 @@ impl LiveApp {
             if pressed(11) || pressed(12) {
                 self.queue(super::input::hotbar_switch(pressed(11)));
             }
-            if pressed(13) && self.session.as_ref().is_some_and(|s| s.sim.player.creative) {
+            if pressed(13)
+                && self
+                    .session
+                    .as_ref()
+                    .is_some_and(|s| s.sim.player.creative())
+            {
                 self.queue(bta_world::InputCommand::ToggleNoclip);
             }
             if pressed(2) || pressed(3) {

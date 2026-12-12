@@ -312,7 +312,7 @@ impl Sim {
                 let n = remaining.min(limit) as u16;
                 let rest = self
                     .inventory
-                    .insert(ItemStack { id, meta, count: n }, &self.registry);
+                    .insert(ItemStack::with_meta(id, n, meta), &self.registry);
                 remaining -= u32::from(n - rest);
                 if rest > 0 {
                     break;
@@ -398,7 +398,7 @@ impl Sim {
             max_z: origin.z + 1.,
         };
         let mut changed = false;
-        self.entities.absorb_dropped(area, |stack, original| {
+        self.entities.absorb_dropped(area, |stack| {
             let units = u64::from(self.world.blocks.basket_unit_cost(stack.id));
             let n = (containers::BASKET_CAPACITY.saturating_sub(used) / units)
                 .min(u64::from(stack.count)) as u16;
@@ -406,7 +406,7 @@ impl Sim {
                 return 0;
             }
             *elem_tag = 10; // Native empty lists can have TAG_End as their element type.
-            containers::add_basket_stack(items, ItemStack { count: n, ..stack }, original);
+            containers::add_basket_stack(items, ItemStack { count: n, ..stack });
             used += u64::from(n) * units;
             changed = true;
             n
@@ -520,7 +520,7 @@ impl Sim {
         let Some(Container::MeshGold { filter }) = self.world.container(pos) else {
             return false;
         };
-        if !self.player.creative
+        if !self.player.creative()
             && let Some(previous) = filter
         {
             let count = self.inventory.insert(previous, &self.registry);
@@ -535,12 +535,12 @@ impl Sim {
         let next = held
             .filter(|stack| stack.count > 0)
             .map(|stack| ItemStack { count: 1, ..stack });
-        if next.is_some() && !self.player.creative {
+        if next.is_some() && !self.player.creative() {
             self.inventory.take_one();
         }
         self.world
             .set_container(pos, Container::MeshGold { filter: next });
-        next.is_some() || filter.is_some() || !self.player.creative
+        next.is_some() || filter.is_some() || !self.player.creative()
     }
     pub(super) fn use_special_tile(&mut self, p: BlockPos) -> bool {
         match self.world.block(p) {
@@ -640,7 +640,7 @@ impl Sim {
         if brush.meta & 127 >= 64 {
             brush.set_brush_color(None);
             brush.meta = 64;
-        } else if !self.player.creative {
+        } else if !self.player.creative() {
             brush.meta += 1;
         }
         self.inventory.slots[self.inventory.active_slot_index()] = Some(brush);

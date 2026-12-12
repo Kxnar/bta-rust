@@ -18,11 +18,7 @@ fn spec(s: &str) -> ItemStackSpec {
 fn stack(s: &str) -> Option<ItemStack> {
     (s != "-").then(|| {
         let st = spec(s);
-        ItemStack {
-            id: st.id.parse().unwrap(),
-            count: st.amount,
-            meta: st.meta,
-        }
+        ItemStack::with_meta(st.id.parse().unwrap(), st.amount, st.meta)
     })
 }
 fn registry() -> RegistryBundle {
@@ -513,7 +509,7 @@ fn test_wolf(row: &[&str], reg: &RegistryBundle) {
             );
         }
         "TAME" => {
-            sim.player.creative = true;
+            sim.player.set_creative(true);
             sim.inventory.slots[0] = Some(ItemStack::new(16480, 1));
             use_item(&mut sim);
             let e = wolf(&sim);

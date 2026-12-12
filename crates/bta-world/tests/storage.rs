@@ -17,16 +17,21 @@ fn copy_tree(from: &Path, to: &Path) -> io::Result<()> {
     }
     Ok(())
 }
+/// A seed whose `WorldTypeFlat` spawn search lands in chunk (0, 0): the first
+/// seeded step is (2, 9), and every flat column has grass at Y=6.
+const FLAT_ORIGIN_SEED: i64 = 111;
 struct Temp(PathBuf);
 impl Temp {
     fn new() -> io::Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let p = std::env::temp_dir().join(format!(
-            "bta-world-{}-{}",
+            "bta-world-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap()
-                .as_nanos()
+                .as_nanos(),
+            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
         ));
         fs::create_dir(&p)?;
         Ok(Self(p))
@@ -219,7 +224,7 @@ fn sim_checkpoint_roundtrip() -> io::Result<()> {
     let mut sim = Sim::new(World::open_save_dir(&tmp.0)?)?;
     assert_eq!(sim.player.position, pos);
     assert_eq!(sim.player.yaw, 37.);
-    assert!(sim.player.creative);
+    assert!(sim.player.creative());
     assert_eq!(sim.inventory.held(), Some(ItemStack::new(LOG_OAK, 64)));
     assert_eq!(sim.seasons.time, time);
     assert_eq!(
@@ -272,7 +277,7 @@ fn concurrent_region_writes() -> io::Result<()> {
 #[test]
 fn world_unload_saves_dirty_chunks_and_invalidates_borders() -> io::Result<()> {
     let tmp = Temp::new()?;
-    let mut world = World::create_new(&tmp.0, "Eviction", 0, WorldType::Flat)?;
+    let mut world = World::create_new(&tmp.0, "Eviction", FLAT_ORIGIN_SEED, WorldType::Flat)?;
     let furnace = BlockPos { x: 16, y: 7, z: 5 };
     let border = BlockPos { x: 15, ..furnace }.section();
     world.ensure_chunk(furnace.chunk())?;
@@ -312,7 +317,7 @@ fn sim_unload_persists_migrating_entities_without_duplicates() -> io::Result<()>
     let mut sim = Sim::new(World::create_new(
         &tmp.0,
         "Entity eviction",
-        0,
+        FLAT_ORIGIN_SEED,
         WorldType::Flat,
     )?)?;
     let mob = EntityKind::Passive(MobKind::Sheep);
@@ -486,7 +491,7 @@ fn portal_trip_preserves_both_dimensions_and_the_player() -> io::Result<()> {
     let mut sim = Sim::new(World::create_new(
         &tmp.0,
         "Portal trip",
-        12345,
+        FLAT_ORIGIN_SEED,
         WorldType::Flat,
     )?)?;
     let home = glam::DVec3::new(-12., 75., 4.);
@@ -518,7 +523,12 @@ fn machines_signs_double_chest_and_entities_roundtrip() -> io::Result<()> {
         machines::BlastFurnace,
     };
     let tmp = Temp::new()?;
-    let mut sim = Sim::new(World::create_new(&tmp.0, "Machines", 3, WorldType::Flat)?)?;
+    let mut sim = Sim::new(World::create_new(
+        &tmp.0,
+        "Machines",
+        FLAT_ORIGIN_SEED,
+        WorldType::Flat,
+    )?)?;
     let p = |x| BlockPos { x, y: 15, z: 4 };
     let sign = p(3);
     assert!(sim.world.set_block(sign.offset(Direction::Down), STONE, 0));
@@ -590,15 +600,16 @@ fn native_hotbar_sleep_score_and_tile_checkpoint() -> io::Result<()> {
     use bta_core::nbt::NbtTag as Tag;
     use glam::DVec3;
     let tmp = Temp::new()?;
-    let mut sim = Sim::new(World::create_new(&tmp.0, "Controls", 12, WorldType::Flat)?)?;
+    let mut sim = Sim::new(World::create_new(
+        &tmp.0,
+        "Controls",
+        FLAT_ORIGIN_SEED,
+        WorldType::Flat,
+    )?)?;
     sim.execute_command("/gamerule doMobSpawning false");
     sim.player.position = DVec3::new(4.5, 7., 4.5);
     for (i, slot) in sim.inventory.slots.iter_mut().enumerate() {
-        *slot = Some(ItemStack {
-            id: STONE,
-            count: (i + 1) as u16,
-            meta: 0,
-        });
+        *slot = Some(ItemStack::with_meta(STONE, (i + 1) as u16, 0));
     }
     sim.inventory.select(2);
     sim.inventory.cycle_hotbar_row(true);
@@ -661,7 +672,12 @@ fn native_hotbar_sleep_score_and_tile_checkpoint() -> io::Result<()> {
 fn held_object_native_checkpoint_and_reopen() -> io::Result<()> {
     use bta_core::nbt::NbtTag as Tag;
     let tmp = Temp::new()?;
-    let mut sim = Sim::new(World::create_new(&tmp.0, "Carry", 66, WorldType::Flat)?)?;
+    let mut sim = Sim::new(World::create_new(
+        &tmp.0,
+        "Carry",
+        FLAT_ORIGIN_SEED,
+        WorldType::Flat,
+    )?)?;
     sim.player.position = glam::DVec3::new(4.5, 7., 4.5);
     sim.player.pitch = 40.;
     sim.inventory.slots = [None; 36];
@@ -783,5 +799,177 @@ fn tundra_tree_crossing_chunk_edge_survives_reopen() -> io::Result<()> {
         reopened.ensure_chunk(p)?;
     }
     assert_eq!(sample(&reopened), before);
+    Ok(())
+}
+
+/// WORLD-10, WORLD-13, WORLD-14, WORLD-16: `onWorldCreation` clocks and the
+/// spawn tags written by `getInitialSpawnLocation` for each type.
+#[test]
+fn new_world_clock_and_spawn_follow_the_world_type() -> io::Result<()> {
+    for (kind, time, spawn) in [
+        (WorldType::Flat, 75_000, Some((-9, 6, 1))),
+        (WorldType::OverworldSkyblock, 75_000, Some((0, 66, 0))),
+        (WorldType::OverworldHell, 576_000, None),
+        (WorldType::Nether, 72_000, None),
+        (WorldType::Empty, 0, Some((0, 1, 0))),
+        (WorldType::Debug, 0, Some((0, 1, 0))),
+    ] {
+        let tmp = Temp::new()?;
+        World::create_new(&tmp.0, "Clock", 12345, kind)?;
+        let (_, level) = bta_core::nbt::read_gzip_file(tmp.0.join("level.dat"))?;
+        let data = level.get("Data").unwrap();
+        assert_eq!(data.get_long("Time"), Some(time), "{kind:?}");
+        if let Some(spawn) = spawn {
+            let saved = (
+                data.get_int("SpawnX").unwrap(),
+                data.get_int("SpawnY").unwrap(),
+                data.get_int("SpawnZ").unwrap(),
+            );
+            assert_eq!(saved, spawn, "{kind:?}");
+        }
+    }
+    Ok(())
+}
+
+/// SAVE-11: every level.dat write stamps the current wall-clock time.
+#[test]
+fn saving_advances_last_played() -> io::Result<()> {
+    let tmp = Temp::new()?;
+    let before = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let world = World::create_new(&tmp.0, "Clock", 1, WorldType::Flat)?;
+    drop(world);
+    let (_, level) = bta_core::nbt::read_gzip_file(tmp.0.join("level.dat"))?;
+    let played = level.get("Data").unwrap().get_long("LastPlayed").unwrap();
+    assert!(played >= before, "{played} < {before}");
+    Ok(())
+}
+
+/// SAVE-31, SAVE-32, SAVE-33: a chunk in the right region slot with a wrong
+/// embedded X is relocated, block IDs lose their high bits and the first of
+/// two sections with the same Y wins.
+#[test]
+fn region_chunk_repairs_match_java() -> io::Result<()> {
+    use bta_core::nbt::NbtTag as Tag;
+    let tmp = Temp::new()?;
+    World::create_new(&tmp.0, "Repair", FLAT_ORIGIN_SEED, WorldType::Flat)?;
+    let section = |fill: i16| {
+        Tag::compound([
+            ("yPos", Tag::Int(4)),
+            ("Blocks", Tag::ShortArray(vec![fill; 4096])),
+        ])
+    };
+    let level = Tag::compound([(
+        "Level",
+        Tag::compound([
+            ("Version", Tag::Int(3)),
+            ("xPos", Tag::Int(6)),
+            ("zPos", Tag::Int(0)),
+            ("TerrainPopulated", Tag::Byte(1)),
+            (
+                "Sections",
+                Tag::List {
+                    elem_tag: 10,
+                    // 16385 = stone (1) with the 0x4000 bit set.
+                    items: vec![section(16385), section(STONE as i16 + 2)],
+                },
+            ),
+        ]),
+    )]);
+    bta_core::region::RegionFile::open_or_create(tmp.0.join("dimensions/0/region/r.0.0.mcr"))?
+        .write_chunk_nbt(5, 0, "", &level)?;
+    let mut w = World::open_save_dir(&tmp.0)?;
+    let pos = BlockPos { x: 85, y: 70, z: 3 };
+    w.ensure_chunk(pos.chunk())?;
+    assert_eq!(w.block(pos), STONE);
+    Ok(())
+}
+
+/// SAVE-07: a chunk saved without a height map gets Java's recalculated
+/// heights and straight-down sky light instead of zeros.
+#[test]
+fn missing_height_map_is_recalculated() -> io::Result<()> {
+    use bta_core::nbt::NbtTag as Tag;
+    let tmp = Temp::new()?;
+    World::create_new(&tmp.0, "Heights", FLAT_ORIGIN_SEED, WorldType::Flat)?;
+    let level = Tag::compound([(
+        "Level",
+        Tag::compound([
+            ("Version", Tag::Int(3)),
+            ("xPos", Tag::Int(4)),
+            ("zPos", Tag::Int(0)),
+            ("TerrainPopulated", Tag::Byte(1)),
+            (
+                "Sections",
+                Tag::List {
+                    elem_tag: 10,
+                    items: vec![Tag::compound([
+                        ("yPos", Tag::Int(3)),
+                        ("Blocks", Tag::ShortArray(vec![STONE as i16; 4096])),
+                    ])],
+                },
+            ),
+        ]),
+    )]);
+    bta_core::region::RegionFile::open_or_create(tmp.0.join("dimensions/0/region/r.0.0.mcr"))?
+        .write_chunk_nbt(4, 0, "", &level)?;
+    let mut w = World::open_save_dir(&tmp.0)?;
+    w.ensure_chunk(ChunkPos { x: 4, z: 0 })?;
+    assert_eq!(w.height(70, 5), Some(64));
+    let data = w.chunk_data(ChunkPos { x: 4, z: 0 }).unwrap();
+    assert_eq!(data.height_at(6, 5), 64);
+    assert_eq!(data.average_block_height, 64);
+    assert_eq!(
+        data.sections[4].as_ref().unwrap().get_sky_light(6, 0, 5),
+        15
+    );
+    Ok(())
+}
+
+/// SAVE-41: an unreadable UUID player file falls back to the player embedded
+/// in level.dat instead of blocking the open.
+#[test]
+fn corrupt_player_file_uses_the_embedded_player() -> anyhow::Result<()> {
+    use bta_core::nbt::NbtTag as Tag;
+    let tmp = Temp::new()?;
+    World::create_new(&tmp.0, "Players", FLAT_ORIGIN_SEED, WorldType::Flat)?;
+    let uuid = "01234567-89ab-cdef-0123-456789abcdef";
+    let (name, mut level) = bta_core::nbt::read_gzip_file(tmp.0.join("level.dat"))?;
+    let Tag::Compound(root) = &mut level else {
+        anyhow::bail!("bad level.dat");
+    };
+    let Some(Tag::Compound(data)) = root.get_mut("Data") else {
+        anyhow::bail!("missing Data");
+    };
+    data.insert("LastPlayerUUID".into(), Tag::String(uuid.into()));
+    data.insert("Player".into(), Tag::compound([("Health", Tag::Short(17))]));
+    bta_core::nbt::write_gzip_file(tmp.0.join("level.dat"), &name, &level)?;
+    fs::create_dir_all(tmp.0.join("players"))?;
+    fs::write(tmp.0.join(format!("players/{uuid}.dat")), b"not gzip")?;
+    let sim = Sim::new(World::open_save_dir(&tmp.0)?)?;
+    assert_eq!(sim.player.health, 17);
+    Ok(())
+}
+
+/// SAVE-21: an unregistered saved world type opens as the dimension default.
+#[test]
+fn unknown_world_type_opens_as_the_default() -> anyhow::Result<()> {
+    use bta_core::nbt::NbtTag as Tag;
+    let tmp = Temp::new()?;
+    World::create_new(&tmp.0, "Unknown", FLAT_ORIGIN_SEED, WorldType::Flat)?;
+    let path = tmp.0.join("dimensions/0/dimension.dat");
+    let (name, mut dim) = bta_core::nbt::read_gzip_file(&path)?;
+    let Tag::Compound(root) = &mut dim else {
+        anyhow::bail!("bad dimension.dat");
+    };
+    let Some(Tag::Compound(data)) = root.get_mut("Data") else {
+        anyhow::bail!("missing Data");
+    };
+    data.insert("WorldType".into(), Tag::String("example:unknown".into()));
+    bta_core::nbt::write_gzip_file(&path, &name, &dim)?;
+    let w = World::open_save_dir(&tmp.0)?;
+    assert_eq!(w.generator.world_type, WorldType::OverworldExtended);
     Ok(())
 }
