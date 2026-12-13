@@ -171,6 +171,16 @@ impl Launcher {
         self.worlds.create_world(name, seed, kind)
     }
 
+    pub(crate) fn create_named_world(
+        &self,
+        name: &str,
+        seed: i64,
+        kind: WorldType,
+        rules: Vec<(String, bta_core::nbt::NbtTag)>,
+    ) -> Result<WorldSummary> {
+        self.worlds.create_named_world(name, seed, kind, rules)
+    }
+
     pub(crate) fn create_debug_gallery(&self) -> Result<WorldSummary> {
         const BASE: &str = "BTA Debug Gallery";
         let cache = self

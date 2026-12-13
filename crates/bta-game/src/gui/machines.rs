@@ -67,9 +67,9 @@ impl MachineKind {
 pub(crate) struct Machine {
     pub(crate) kind: MachineKind,
     pub(crate) slots: Vec<Option<ItemStack>>,
-    pub(crate) burn_ticks: u16,
-    pub(crate) max_burn_ticks: u16,
-    pub(crate) cook_ticks: u16,
+    pub(crate) burn_ticks: i16,
+    pub(crate) max_burn_ticks: i16,
+    pub(crate) cook_ticks: i16,
 }
 
 impl Machine {

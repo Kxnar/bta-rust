@@ -133,6 +133,14 @@ impl Entities {
             .iter()
             .any(|e| e.state.id == id && e.state.kind == EntityKind::Passive(MobKind::Pig))
     }
+    /// The handle of the entity loaded or spawned last.
+    pub(crate) fn last_id(&self) -> u64 {
+        self.next
+    }
+    /// A passive mob's save record.
+    pub(crate) fn record(&self, id: u64) -> Option<Tag> {
+        Some(self.list.iter().find(|e| e.state.id == id)?.save())
+    }
     /// Remove an entity and return its save record (`World.setEntityDead`
     /// before `Minecraft.usePortal` carries a mount to the other dimension).
     pub(crate) fn take_record(&mut self, id: u64) -> Option<Tag> {
@@ -424,7 +432,7 @@ impl Entities {
                       rng: &mut JavaRandom| {
             let delta = player.position - pose_pos;
             let range = delta.length();
-            if peaceful || range > 128. {
+            if peaceful {
                 return false;
             }
             let key = "AttackTime";
@@ -584,7 +592,7 @@ impl Entities {
             true
         };
         self.hostiles.retain_mut(|e| {
-            if e.dying() || e.no_ai() {
+            if e.asleep || e.dying() || e.no_ai() {
                 return true;
             }
             let retained = ai(
@@ -615,9 +623,9 @@ impl Entities {
                 && matches!(e.original.get("Anger"), Some(Tag::Short(n)) if *n > 0)
             {
                 targeting += 1;
-                most_wanted_due |= e.age.is_multiple_of(200);
+                most_wanted_due |= !e.asleep && e.age.is_multiple_of(200);
             }
-            if e.dying() || e.no_ai() {
+            if e.asleep || e.dying() || e.no_ai() {
                 return true;
             }
             if let WorldEntityKind::Mob(k) = e.state.kind {
@@ -796,7 +804,7 @@ impl Entities {
         let mut drops = Vec::new();
         for e in &mut self.list {
             let pos = e.state.position;
-            if e.dying() || e.no_ai() || !w.has_chunk(crate::sim::column(pos)) {
+            if e.asleep || e.dying() || e.no_ai() || !w.has_chunk(crate::sim::column(pos)) {
                 continue;
             }
             match e.state.kind {
@@ -851,9 +859,12 @@ impl Entities {
             self.spawn(EntityKind::Dropped(ItemStack::new(id, 1)), pos, DVec3::ZERO);
         }
     }
-    pub(crate) fn mob_kinds(&self) -> impl Iterator<Item = MobSpecies> + '_ {
+    /// The mobs `World.countEntities` counts: `isSpawnCapExempt` leaves out named
+    /// mobs, and wolves only when they have an owner.
+    pub(crate) fn capped_mobs(&self) -> impl Iterator<Item = MobSpecies> + '_ {
         self.list
             .iter()
+            .filter(|e| !e.named())
             .filter_map(|e| {
                 if let EntityKind::Passive(k) = e.state.kind {
                     Some(k.into())
@@ -861,13 +872,18 @@ impl Entities {
                     None
                 }
             })
-            .chain(self.hostiles.iter().map(|e| e.state.kind.into()))
-            .chain(self.extra.iter().filter_map(|e| {
-                if let WorldEntityKind::Mob(k) = e.state.kind {
-                    Some(k)
-                } else {
-                    None
+            .chain(
+                self.hostiles
+                    .iter()
+                    .filter(|e| !e.named())
+                    .map(|e| e.state.kind.into()),
+            )
+            .chain(self.extra.iter().filter_map(|e| match e.state.kind {
+                WorldEntityKind::Mob(MobSpecies::Wolf) => {
+                    (!tamed_wolf(&e.original)).then_some(MobSpecies::Wolf)
                 }
+                WorldEntityKind::Mob(k) => (!e.named()).then_some(k),
+                _ => None,
             }))
     }
     pub(crate) fn ember_wolf_contacts(&self) -> impl Iterator<Item = (u64, Aabb)> + '_ {

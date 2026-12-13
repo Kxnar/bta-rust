@@ -36,10 +36,14 @@ impl HeldObject {
             return None;
         }
         let block = u16::try_from(tag.get_int("block")?).ok()?;
+        let mut entity = tag.get("entity").cloned();
+        if let Some(Tag::Compound(fields)) = &mut entity {
+            crate::legacy_items::convert_basket(fields);
+        }
         (1..=0x3fff).contains(&block).then(|| Self {
             block,
             meta: tag.get_short("meta").unwrap_or(0) as u8,
-            entity: tag.get("entity").cloned(),
+            entity,
         })
     }
 
@@ -323,17 +327,30 @@ impl Player {
     }
     pub(crate) fn bounds(&self) -> Aabb {
         let p = self.position;
+        // Player.setupScale
+        let (radius, height) = if self.sleeping {
+            (0.1, 0.2)
+        } else {
+            (0.3, if self.crouched { 1.5 } else { 1.8 })
+        };
         Aabb {
-            min_x: p.x - 0.3,
-            max_x: p.x + 0.3,
+            min_x: p.x - radius,
+            max_x: p.x + radius,
             min_y: p.y,
-            max_y: p.y + if self.crouched { 1.5 } else { 1.8 },
-            min_z: p.z - 0.3,
-            max_z: p.z + 0.3,
+            max_y: p.y + height,
+            min_z: p.z - radius,
+            max_z: p.z + radius,
         }
     }
     pub fn eye(&self) -> DVec3 {
-        self.position + DVec3::Y * if self.crouched { 1.32 } else { 1.62 }
+        let height = if self.sleeping {
+            0.02
+        } else if self.crouched {
+            1.32
+        } else {
+            1.62
+        };
+        self.position + DVec3::Y * height
     }
     pub(crate) fn look(&self) -> DVec3 {
         let (sy, cy) = f64::from(self.yaw).to_radians().sin_cos();

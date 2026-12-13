@@ -446,6 +446,10 @@ fn with_mob(key: &str, pos: [f64; 3], hp: i16, tamed: bool, sitting: bool, id: u
         .into(),
     ));
     world.insert_chunk(chunk, false);
+    // The chunks within 32 blocks, which the mob needs to tick.
+    world
+        .ensure_chunks((-2..=2).flat_map(|x| (-2..=2).map(move |z| ChunkPos { x, z })))
+        .unwrap();
     world
 }
 
@@ -786,6 +790,10 @@ fn progression_edge(row: &[&str], reg: &RegistryBundle) {
             assert!(sim.click_container_slot(p, 2, None));
         }
         "PICKUP" => {
+            // The chunks within 32 blocks, which the drop needs to tick.
+            sim.world
+                .ensure_chunks((-2..=2).flat_map(|x| (-2..=2).map(move |z| ChunkPos { x, z })))
+                .unwrap();
             sim.entities.spawn_extended(
                 WorldEntityKind::Dropped(ItemStack::new(id, 1)),
                 sim.player.position,

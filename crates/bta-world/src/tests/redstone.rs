@@ -541,7 +541,7 @@ fn closed_powered_trapdoor_reopens_on_a_new_source() {
 /// run five ticks. Returns the simulation and the dispenser position.
 fn dispense_once(stack: Option<ItemStack>) -> (Sim, BlockPos, Vec<(BlockPos, &'static str)>) {
     use crate::containers::Container;
-    let mut sim = loaded(1);
+    let mut sim = loaded(2);
     let d = p(4, 7, 6);
     sim.world.set_block(d, DISPENSER, 5);
     let mut slots = [None; 9];
@@ -705,5 +705,27 @@ fn sneaking_with_an_item_skips_note_block_and_timer_use() {
         })
         .unwrap();
         assert_ne!(sim.world.meta(block) & mask, meta, "{id} empty-handed");
+    }
+}
+
+/// WORLD-19: a piston works up to the storage height, above the Default
+/// Overworld's 128 blocks of terrain, and not through its top.
+#[test]
+fn pistons_push_above_the_terrain_height() {
+    for (y, up, pushed) in [(135, false, true), (127, true, true), (254, true, false)] {
+        let mut w = World::new(12345, WorldType::OverworldDefault);
+        w.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+        let dir = if up { Direction::Up } else { Direction::East };
+        let base = p(4, y, 4);
+        let ahead = base.offset(dir);
+        for q in [base, ahead, ahead.offset(dir)] {
+            w.set_block(q, 0, 0);
+        }
+        w.set_block(ahead, PLANKS_OAK, 0);
+        assert_eq!(
+            crate::redstone::piston_push_length(&w, base, dir),
+            pushed.then_some(1),
+            "{y}"
+        );
     }
 }

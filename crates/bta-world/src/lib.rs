@@ -19,6 +19,7 @@ pub mod ids;
 pub(crate) mod input;
 pub mod inventory;
 mod item_data;
+mod legacy_items;
 pub mod lighting;
 pub mod machines;
 mod math;

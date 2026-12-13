@@ -367,13 +367,14 @@ pub struct Furnace {
     pub input: Option<ItemStack>,
     pub fuel: Option<ItemStack>,
     pub output: Option<ItemStack>,
-    pub burn_ticks: u16,
-    pub cook_ticks: u16,
-    pub max_burn_ticks: u16,
+    /// Signed like Java's saved shorts: a negative burn time never refuels.
+    pub burn_ticks: i16,
+    pub cook_ticks: i16,
+    pub max_burn_ticks: i16,
 }
 impl Furnace {
     pub fn tick(&mut self, reg: &RegistryBundle) {
-        self.burn_ticks = self.burn_ticks.saturating_sub(1);
+        self.burn_ticks -= i16::from(self.burn_ticks > 0);
         let recipe = self.input.and_then(|item| {
             reg.recipes
                 .iter()
@@ -398,15 +399,15 @@ impl Furnace {
             return;
         };
         if self.burn_ticks == 0 && self.fuel.is_some() {
-            self.burn_ticks = ignite_fuel(reg, &mut self.fuel);
+            self.burn_ticks = ignite_fuel(reg, &mut self.fuel) as i16;
             self.max_burn_ticks = self.burn_ticks;
         }
-        if self.burn_ticks == 0 {
+        if self.burn_ticks <= 0 {
             self.cook_ticks = 0;
             return;
         }
-        self.cook_ticks += 1;
-        if self.cook_ticks >= 200 {
+        self.cook_ticks = self.cook_ticks.wrapping_add(1);
+        if self.cook_ticks == 200 {
             consume(&mut self.input, n);
             let mut item = out;
             put(&mut self.output, &mut item, maximum(reg, out.id));

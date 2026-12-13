@@ -1,3 +1,5 @@
+mod import;
+pub(crate) use import::known_block;
 mod residency;
 
 use crate::{
@@ -160,6 +162,8 @@ impl Loaded {
         }
     }
 }
+/// `World.MAX_BLOCK_X` and `MAX_BLOCK_Z`, the last block on either axis.
+pub(crate) const MAX_BLOCK: i32 = 32_000_000;
 pub struct World {
     changed: BTreeSet<BlockPos>,
     furnaces: BTreeSet<BlockPos>,
@@ -269,6 +273,8 @@ impl World {
         let spawn = if let Some(spawn) = fixed {
             world.ensure_chunk(spawn.chunk())?;
             spawn
+        } else if kind == WorldType::OverworldIndev {
+            world.indev_spawn()?
         } else if let Some(spawn) = world.generator.natural_spawn() {
             world.ensure_chunk(spawn.chunk())?;
             spawn
@@ -284,6 +290,59 @@ impl World {
         (level.spawn_x, level.spawn_y, level.spawn_z) = (spawn.x, spawn.y, spawn.z);
         world.save_dirty_chunks()?;
         Ok(world)
+    }
+    /// `WorldTypeOverworldIndev.getInitialSpawnLocation`: grass or sand with air
+    /// above it on the island, under a starting house.
+    fn indev_spawn(&mut self) -> io::Result<BlockPos> {
+        use crate::ids::{GRASS, SAND};
+        let mut random = bta_core::rng::JavaRandom::new(self.generator.seed);
+        let spawn = loop {
+            let x = random.next_int_bounded(256);
+            let z = random.next_int_bounded(256);
+            self.ensure_chunk(BlockPos { x, y: 0, z }.chunk())?;
+            let column = |y| self.block(BlockPos { x, y, z });
+            let top = self.generator.world_type.height() as i32 - 1;
+            let ground = (0..=top)
+                .rev()
+                .find(|&y| column(y + 1) == 0 && matches!(column(y), GRASS | SAND | 201));
+            if let Some(y) = ground {
+                break BlockPos { x, y, z };
+            }
+        };
+        self.build_indev_house(spawn)?;
+        Ok(spawn)
+    }
+    /// `LevelGenerator.generateHouse`.
+    fn build_indev_house(&mut self, spawn: BlockPos) -> io::Result<()> {
+        use crate::ids::{PLANKS_OAK, STONE, TORCH_COAL};
+        let at = |x, y, z| BlockPos {
+            x: spawn.x + x,
+            y: spawn.y + y,
+            z: spawn.z + z,
+        };
+        self.ensure_chunks([
+            at(-3, 0, -3).chunk(),
+            at(-3, 0, 3).chunk(),
+            at(3, 0, -3).chunk(),
+            at(3, 0, 3).chunk(),
+        ])?;
+        for x in -3..=3 {
+            for y in 0..=4 {
+                for z in -3..=3 {
+                    let block = match y {
+                        0 => STONE,
+                        1 | 2 if z == -3 && x == 0 => 0,
+                        _ if i32::abs(x) == 3 || i32::abs(z) == 3 || y == 4 => PLANKS_OAK,
+                        _ => 0,
+                    };
+                    self.set_block(at(x, y, z), block, 0);
+                }
+            }
+        }
+        // `onPlacedByWorld` turns each torch to the wall beside it.
+        self.set_block(at(-2, 2, 0), TORCH_COAL, 1);
+        self.set_block(at(2, 2, 0), TORCH_COAL, 2);
+        Ok(())
     }
     pub(crate) fn from_storage(s: WorldStorage) -> io::Result<Self> {
         let mut w = Self::new(s.level.random_seed, s.dimension.world_type.parse()?);
@@ -420,8 +479,8 @@ impl World {
     pub fn entity_light(&self, p: BlockPos) -> u8 {
         let in_bounds = |p: BlockPos| {
             (0..256).contains(&p.y)
-                && (-32_000_000..=32_000_000).contains(&p.x)
-                && (-32_000_000..=32_000_000).contains(&p.z)
+                && (-MAX_BLOCK..=MAX_BLOCK).contains(&p.x)
+                && (-MAX_BLOCK..=MAX_BLOCK).contains(&p.z)
         };
         let saved_light = |p: BlockPos| {
             if !in_bounds(p) {
@@ -466,8 +525,8 @@ impl World {
     /// A command query can sample an unloaded column without loading or populating it.
     pub fn command_biome_at(&self, p: BlockPos) -> Option<String> {
         if !(0..256).contains(&p.y)
-            || !(-32_000_000..=32_000_000).contains(&p.x)
-            || !(-32_000_000..=32_000_000).contains(&p.z)
+            || !(-MAX_BLOCK..=MAX_BLOCK).contains(&p.x)
+            || !(-MAX_BLOCK..=MAX_BLOCK).contains(&p.z)
         {
             return Some("minecraft:overworld.plains".to_owned());
         }
@@ -506,6 +565,10 @@ impl World {
                     return false;
                 };
                 biomes.insert(key.to_owned(), i32::from(id));
+                chunk
+                    .meta
+                    .biome_registry
+                    .insert(key.to_owned(), i32::from(id));
                 id
             }
         };

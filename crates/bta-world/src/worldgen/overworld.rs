@@ -82,6 +82,9 @@ impl Overworld {
             floes: ice::Floes::new(seed),
         }
     }
+    pub(super) fn climate(&self, c: &mut ChunkData) {
+        self.climate.fill(c);
+    }
     pub(crate) fn fill(&self, c: &mut ChunkData, height: usize, seed: i64, seed_viewer: bool) {
         let biomes = self.climate.fill(c);
         if let Some(terrain) = &self.classic {

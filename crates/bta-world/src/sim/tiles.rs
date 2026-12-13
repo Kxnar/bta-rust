@@ -6,6 +6,7 @@ impl Sim {
         self.world.tile_entities_with_data().map(|(p, c, _)| (p, c))
     }
     pub(crate) fn open_tile_entity(&mut self, p: BlockPos) -> bool {
+        self.upgrade_legacy_chest(p);
         self.screen = Some(match self.world.block(p) {
             WORKBENCH => Screen::Workbench(p),
             561 | 680..=683 | DISPENSER | 670..=671 => Screen::Chest(p),
@@ -31,8 +32,87 @@ impl Sim {
         self.crafted_recipe(item, acid_conversion);
         Some(item)
     }
+    /// `BlockLogicChestLegacy.updateLegacyChest`: using an old chest turns it, and
+    /// an old chest beside it, into current chests with the same contents.
+    fn upgrade_legacy_chest(&mut self, p: BlockPos) {
+        const FACING: [Direction; 4] = [
+            Direction::North,
+            Direction::East,
+            Direction::South,
+            Direction::West,
+        ];
+        let legacy = |w: &World, p| matches!(w.block(p), 680 | 681);
+        if !legacy(&self.world, p) {
+            return;
+        }
+        let w = &self.world;
+        let opaque = |q| w.blocks.is_opaque(w.block(q));
+        let other = [
+            Direction::North,
+            Direction::South,
+            Direction::West,
+            Direction::East,
+        ]
+        .into_iter()
+        .find(|&d| legacy(w, p.offset(d)));
+        let facing = match other {
+            None => [
+                Direction::South,
+                Direction::North,
+                Direction::West,
+                Direction::East,
+            ]
+            .into_iter()
+            .find(|&d| opaque(p.offset(d.opposite())) && !opaque(p.offset(d)))
+            .unwrap_or(Direction::South),
+            Some(o) => {
+                let (front, back) = match o {
+                    Direction::North | Direction::South => (Direction::East, Direction::West),
+                    _ => (Direction::South, Direction::North),
+                };
+                if opaque(p.offset(front)) || opaque(p.offset(o).offset(front)) {
+                    back
+                } else {
+                    front
+                }
+            }
+        };
+        let turn = FACING.iter().position(|&d| d == facing).unwrap() as u8;
+        // The left half's partner lies a quarter turn back from the front.
+        let left = FACING[usize::from(turn + 3) % 4];
+        let half = match other {
+            None => 0,
+            Some(o) if o == left => 1,
+            Some(_) => 2,
+        };
+        let contents = |w: &World, q| w.container(q).unwrap_or(Container::Chest([None; 27]));
+        let mut cells = vec![(p, half, contents(w, p))];
+        if let Some(o) = other {
+            let q = p.offset(o);
+            cells.push((q, 3 - half, contents(w, q)));
+            if matches!(facing, Direction::North | Direction::East) {
+                let [a, b] = &mut cells[..] else {
+                    unreachable!()
+                };
+                std::mem::swap(&mut a.2, &mut b.2);
+            }
+        }
+        for (q, half, items) in cells {
+            let old = self.world.meta(q);
+            let mut meta = old & 0xf0 | half << 2 | turn;
+            let id = if self.world.block(q) == 681 {
+                meta |= old << 4;
+                683
+            } else {
+                682
+            };
+            self.world.set_block(q, id, meta);
+            self.world.set_container(q, items);
+        }
+    }
     fn chest_pair(&self, p: BlockPos) -> Option<[BlockPos; 2]> {
-        if !(680..=683).contains(&self.world.block(p)) {
+        // A legacy chest's metadata says nothing about halves.
+        if !(682..=683).contains(&self.world.block(p)) {
             return None;
         }
         let meta = self.world.meta(p);
@@ -48,7 +128,7 @@ impl Sim {
             2 => p.offset(dir.opposite()),
             _ => return None,
         };
-        if !(680..=683).contains(&self.world.block(q))
+        if !(682..=683).contains(&self.world.block(q))
             || self.world.meta(q) & 15 != ((3 - kind) << 2 | meta & 3)
         {
             return None;
@@ -73,8 +153,37 @@ impl Sim {
         }
         (p, i)
     }
+    /// `TileEntityMovingPistonBlock.tick`. Pistons here move their blocks at once,
+    /// so this only finishes a move that Java saved halfway (SAVE-06).
+    fn tick_moving_block(&mut self, p: BlockPos) {
+        let Some(tag) = self.world.tile_tag(p) else {
+            return;
+        };
+        let lifetime = tag.get_int("lifetime").unwrap_or(0);
+        let mut tag = tag.clone();
+        if lifetime < 2 {
+            if let Tag::Compound(fields) = &mut tag {
+                fields.insert("lifetime".into(), Tag::Int(lifetime + 1));
+            }
+            self.world.restore_tile(p, tag);
+            return;
+        }
+        let id = tag.get_int("blockId").unwrap_or(0);
+        let id = u16::try_from(id)
+            .ok()
+            .filter(|&id| crate::world::known_block(id));
+        let meta = tag.get_int("blockData").unwrap_or(0) as u8;
+        self.world.set_block(p, id.unwrap_or(AIR), meta);
+        if let Some(tile @ Tag::Compound(_)) = tag.get("tileEntity") {
+            self.world.restore_tile(p, tile.clone());
+        }
+    }
     pub(super) fn tick_machines(&mut self) {
         for p in self.world.furnaces() {
+            if self.world.block(p) == 523 {
+                self.tick_moving_block(p);
+                continue;
+            }
             if self.world.block(p) == BASKET {
                 self.basket_tick(p);
                 continue;
@@ -429,6 +538,9 @@ impl Sim {
                 remaining -= count;
                 let mut fields = entry.as_compound().unwrap().clone();
                 fields.insert("Count".into(), Tag::Byte(count as i8));
+                // BasketEntry IDs are native, unlike an unversioned stack's.
+                fields.insert("Expanded".into(), Tag::Byte(1));
+                fields.insert("Version".into(), Tag::Int(19135));
                 let item = Tag::Compound(fields);
                 let stack = save_state::stack(&item).unwrap();
                 let r = &mut self.drop_rng;

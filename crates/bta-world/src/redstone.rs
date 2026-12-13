@@ -383,7 +383,6 @@ pub(crate) fn propagate(w: &mut World, changed: &mut BTreeSet<BlockPos>) {
 pub(crate) fn piston_movable(w: &World, p: BlockPos) -> bool {
     let id = w.block(p);
     w.contains(p)
-        && p.y < w.generator.world_type.height() as i32
         && !matches!(id, AIR | BEDROCK | OBSIDIAN | MOB_SPAWNER | 522 | 523)
         && w.blocks.hardness(id) >= 0.
         && !(matches!(id, 520 | 521 | 524) && w.meta(p) & 64 != 0)
@@ -394,7 +393,7 @@ pub fn piston_push_length(w: &World, base: BlockPos, dir: Direction) -> Option<u
     let mut p = base;
     for length in 0..=12 {
         p = p.offset(dir);
-        if !w.contains(p) || p.y >= w.generator.world_type.height() as i32 {
+        if !w.contains(p) {
             return None;
         }
         let id = w.block(p);

@@ -40,6 +40,15 @@ pub(super) struct Nether {
     floe_height: FractalNoise2D<ImprovedPerlinNoise>,
     climate: [FractalNoise2D<SimplexNoise>; 3],
 }
+/// `BiomeProviderNetherB173`: one biome at temperature 1 and humidity 0.
+pub(super) fn beta_climate(c: &mut ChunkData) {
+    c.biome_registry
+        .insert("minecraft:nether.legacy.hell".into(), 0);
+    c.temperature_map.fill(1.);
+    for section in c.sections.iter_mut().flatten() {
+        section.biome_map.fill(0);
+    }
+}
 impl Nether {
     pub(crate) fn new(seed: i64, kind: super::WorldType) -> Self {
         let beta = kind == super::WorldType::NetherBeta173;
@@ -227,17 +236,7 @@ impl Nether {
                 AIR
             }
         });
-        c.biome_registry
-            .insert("minecraft:nether.legacy.hell".into(), 0);
-        c.temperature_map.fill(1.);
-        for section in c.sections.iter_mut().flatten() {
-            for x in 0..16 {
-                for z in 0..16 {
-                    section.set_biome(x, 0, z, 0);
-                    section.set_biome(x, 8, z, 0);
-                }
-            }
-        }
+        beta_climate(c);
         let [x0, z0] = [c.x_pos, c.z_pos].map(|v| f64::from(v.wrapping_mul(16)));
         let sand = self.beach.plane(x0, z0, 16, 1. / 32.);
         let gravel = self

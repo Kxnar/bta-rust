@@ -122,7 +122,9 @@ fn cactus_mob_contact_matches_java() {
         MobSpecies::Butterfly,
     ] {
         let mut world = World::new(0, WorldType::Flat);
-        world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+        world
+            .ensure_chunks((-2..=2).flat_map(|x| (-2..=2).map(move |z| ChunkPos { x, z })))
+            .unwrap();
         let mut sim = Sim::new(world).unwrap();
         sim.execute_command("/gamerule doMobSpawning false");
         sim.world
@@ -159,7 +161,9 @@ fn cactus_mob_contact_matches_java() {
     assert_eq!(rust, String::from_utf8(java).unwrap());
 
     let mut world = World::new(0, WorldType::Flat);
-    world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+    world
+        .ensure_chunks((-2..=2).flat_map(|x| (-2..=2).map(move |z| ChunkPos { x, z })))
+        .unwrap();
     let mut sim = Sim::new(world).unwrap();
     sim.execute_command("/gamerule doMobSpawning false");
     sim.world
@@ -1490,13 +1494,17 @@ fn live_typed_tiles() {
 
 #[test]
 fn live_bed_and_bouncy_cannonball() {
-    use bta_world::{BlockPos, InputFrame, Sim, World};
+    use bta_world::{BlockPos, ChunkPos, InputFrame, Sim, World};
     use glam::DVec3;
     if !jar_present() {
         return;
     }
     let output = live_oracle(&[vec!["lifecycle".into(), "FLAT".into(), "0".into()]]);
     let mut sim = Sim::new(World::new(0, WorldType::Flat)).unwrap();
+    // The chunks within 32 blocks, which the cannonball needs to tick.
+    sim.world
+        .ensure_chunks((-2..=2).flat_map(|x| (-2..=2).map(move |z| ChunkPos { x, z })))
+        .unwrap();
     sim.execute_command("/gamerule doMobSpawning false");
     let head = BlockPos { x: 8, y: 80, z: 8 };
     sim.world.set_block(head, 610, 8);

@@ -75,11 +75,18 @@ impl Sim {
     }
     /// `World.saveWorldData`: entity records into their chunks, the player, weather
     /// and time; chunk terrain is left to [`World::save_dirty_chunks`].
+    fn ridden_pig(&self) -> Option<u64> {
+        self.mounted.filter(|&id| self.entities.is_pig(id))
+    }
+    /// Entity records by chunk. `MobPig.save` refuses while a player rides it.
+    fn chunk_records(&self) -> std::collections::BTreeMap<ChunkPos, Vec<bta_core::nbt::NbtTag>> {
+        self.entities.records(self.ridden_pig())
+    }
     fn save_world_data(&mut self) -> io::Result<()> {
         let destinations = self.entities.positions().map(column);
         self.world.ensure_chunks(destinations)?;
         self.sync_chunk_entities();
-        self.world.store_entities(self.entities.records());
+        self.world.store_entities(self.chunk_records());
         let mut tag =
             crate::save_state::write_player(&self.original_player, &self.player, &self.inventory);
         if let bta_core::nbt::NbtTag::Compound(fields) = &mut tag {
@@ -97,10 +104,23 @@ impl Sim {
                     fields.remove(key);
                 }
             }
-            if let Some(p) = self.bed_spawn {
-                for (k, n) in [("SpawnX", p.x), ("SpawnY", p.y), ("SpawnZ", p.z)] {
-                    fields.insert(k.into(), bta_core::nbt::NbtTag::Int(n));
+            for (point, keys) in [
+                (self.bed_spawn, ["SpawnX", "SpawnY", "SpawnZ"]),
+                (self.last_death, ["LastDeathX", "LastDeathY", "LastDeathZ"]),
+            ] {
+                for (i, key) in keys.into_iter().enumerate() {
+                    if let Some(p) = point {
+                        fields.insert(key.into(), bta_core::nbt::NbtTag::Int([p.x, p.y, p.z][i]));
+                    } else {
+                        fields.remove(key);
+                    }
                 }
+            }
+            // A ridden pig is saved with its rider, not its chunk (SAVE-04).
+            if let Some(pig) = self.ridden_pig().and_then(|id| self.entities.record(id)) {
+                fields.insert("Vehicle".into(), pig);
+            } else {
+                fields.remove("Vehicle");
             }
             fields.insert(
                 "Dimension".into(),
@@ -127,7 +147,7 @@ impl Sim {
         {
             return Ok(Vec::new());
         }
-        let entities = self.entities.records();
+        let entities = self.chunk_records();
         self.world.ensure_chunks(entities.keys().copied())?;
         let unloaded = self.world.unload(keep, Some(entities))?;
         self.entities.retain_chunks(keep);

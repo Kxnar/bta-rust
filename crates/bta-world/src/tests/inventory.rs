@@ -146,6 +146,8 @@ fn item_custom_data_travels_with_the_stack() {
             ("id".into(), Tag::Short(16385)),
             ("Count".into(), Tag::Byte(1)),
             ("Damage".into(), Tag::Short(damage)),
+            ("Expanded".into(), Tag::Byte(1)),
+            ("Version".into(), Tag::Int(19135)),
             ("Data".into(), Tag::Compound(data)),
         ]))
     };

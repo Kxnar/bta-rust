@@ -117,6 +117,37 @@ impl WorldGenerator {
             z: 0,
         })
     }
+    /// What the world type's biome provider answers for one column of chunk
+    /// sections, without generating terrain.
+    pub(crate) fn climate(&self, cx: i32, cz: i32) -> ChunkData {
+        use WorldType::*;
+        let mut c = ChunkData {
+            x_pos: cx,
+            z_pos: cz,
+            sections: std::array::from_fn(|i| Some(Box::new(ChunkSection::new(i as u8)))),
+            ..Default::default()
+        };
+        match self.world_type {
+            NetherBeta173 => nether::beta_climate(&mut c),
+            Flat => {
+                c.temperature_map.fill(0.5);
+                biomes::store(&mut c, &[biomes::PLAINS; 256]);
+            }
+            Empty | Debug | OverworldSkyblock => {
+                c.temperature_map.fill(1.);
+                c.humidity_map.fill(1.);
+                biomes::store(&mut c, &[biomes::PLAINS; 256]);
+            }
+            _ => {
+                if let Some(nether) = &self.nether {
+                    nether.biomes(&mut c);
+                } else if let Some(terrain) = &self.terrain {
+                    terrain.climate(&mut c);
+                }
+            }
+        }
+        c
+    }
     pub fn generate(&self, cx: i32, cz: i32) -> ChunkData {
         let mut c = self.generate_unlit(cx, cz);
         solve_chunk_lighting(&mut c, &self.table, self.world_type.has_sky());

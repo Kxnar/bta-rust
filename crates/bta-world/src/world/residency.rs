@@ -57,15 +57,9 @@ impl World {
             ));
         }
         if let Some(storage) = storage
-            && let Some((mut c, no_height_map)) = storage.load_chunk_checked(pos)?
+            && let Some((mut c, no_height_map)) =
+                Self::load_saved(storage, generator, block_table, pos)?
         {
-            if no_height_map {
-                recalc_height_and_sky_light(
-                    &mut c,
-                    block_table,
-                    generator.world_type.has_ceiling(),
-                );
-            }
             if generator.world_type.streamed_population() {
                 return Ok((c, no_height_map));
             }
@@ -82,6 +76,23 @@ impl World {
         generator.decorate_with_table(&mut c, block_table);
         c.terrain_populated = false;
         Ok((c, true))
+    }
+    /// Read a saved chunk as `ChunkLoaderRegion` does, also reporting whether
+    /// its height and sky light had to be recalculated (SAVE-07).
+    fn load_saved(
+        storage: &WorldStorage,
+        generator: &WorldGenerator,
+        block_table: &BlockTable,
+        pos: ChunkPos,
+    ) -> io::Result<Option<(ChunkData, bool)>> {
+        let Some((mut c, no_height_map)) = storage.load_chunk_checked(pos)? else {
+            return Ok(None);
+        };
+        if no_height_map {
+            recalc_height_and_sky_light(&mut c, block_table, generator.world_type.has_ceiling());
+        }
+        import::repair_chunk(&mut c, generator);
+        Ok(Some((c, no_height_map)))
     }
     pub(crate) fn load_entities(&mut self, entities: &mut crate::entities::Entities) {
         for c in self.chunks.values_mut().filter(|c| !c.entities_loaded) {
@@ -232,14 +243,17 @@ impl World {
                 let Some(storage) = self.storage.as_ref() else {
                     continue;
                 };
-                let Some(mut c) = storage.load_chunk(p)? else {
+                let Some((mut c, mut dirty)) =
+                    Self::load_saved(storage, &self.generator, &self.blocks, p)?
+                else {
                     continue;
                 };
-                let mut dirty = false;
                 if !self.generator.world_type.streamed_population() {
-                    dirty = !c.terrain_populated;
+                    let populated = c.terrain_populated;
+                    dirty |= !populated;
                     self.generator.decorate_with_table(&mut c, &self.blocks);
-                    c.terrain_populated = !dirty;
+                    // `insert_chunk` finishes a new population with the world's weather.
+                    c.terrain_populated = populated;
                 }
                 self.insert_chunk(c, dirty);
             }
@@ -258,8 +272,13 @@ impl World {
             }
         })
     }
+    /// `TilePos.inBounds` for a loaded column.
     pub fn contains(&self, p: BlockPos) -> bool {
-        (0..256).contains(&p.y) && self.chunks.contains_key(&p.chunk())
+        let limit = super::MAX_BLOCK.unsigned_abs();
+        (0..256).contains(&p.y)
+            && p.x.unsigned_abs() <= limit
+            && p.z.unsigned_abs() <= limit
+            && self.chunks.contains_key(&p.chunk())
     }
     pub fn insert_chunk(&mut self, mut c: ChunkData, mut dirty: bool) {
         let p = ChunkPos {
@@ -575,6 +594,8 @@ impl World {
                         t.get_string("id"),
                         Some(
                             "minecraft:furnace"
+                                | "minecraft:piston_moving"
+                                | "Piston"
                                 | "Furnace"
                                 | "minecraft:furnace_blast"
                                 | "minecraft:trommel"
@@ -590,7 +611,7 @@ impl World {
                         && (0..256).contains(&b.y)
                         && matches!(
                             local.block((b.x & 15) as usize, b.y as usize, (b.z & 15) as usize),
-                            660..=663 | 670..=671 | 640 | 900
+                            523 | 660..=663 | 670..=671 | 640 | 900
                         )
                 }),
         );

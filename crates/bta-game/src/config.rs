@@ -5,7 +5,10 @@
 //!   read; importing copies them into the native saves directory and never overwrites.
 
 use anyhow::{Context, Result, bail, ensure};
-use bta_core::level::{DimensionData, LevelData};
+use bta_core::{
+    level::{DimensionData, LevelData},
+    nbt::NbtTag,
+};
 use bta_world::{World, WorldType};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -750,6 +753,48 @@ impl WorldManager {
         WorldSummary::read(&path)
     }
 
+    /// `WorldConfiguration.getFolderName`: the trimmed display name with the
+    /// characters a file name cannot hold replaced, then numbered past any folder
+    /// already there. Java only counts folders that hold a world.
+    fn folder_name(&self, name: &str) -> String {
+        let name = name.trim_matches(|c| c <= ' ');
+        let name = if name.is_empty() { "New World" } else { name };
+        let base = name.replace(
+            [
+                '/', '\n', '\r', '\t', '\0', '\u{c}', '`', '?', '*', '\\', '<', '>', '|', '"', ':',
+            ],
+            "_",
+        );
+        (0..)
+            .map(|n| match n {
+                0 => base.clone(),
+                n => format!("{base} ({n})"),
+            })
+            .find(|folder| !self.root.join(folder).exists())
+            .unwrap()
+    }
+
+    /// Create a world from the Create World screen: any display name, in a folder
+    /// of its own, with the game rules chosen on World Settings.
+    pub(crate) fn create_named_world(
+        &self,
+        name: &str,
+        seed: i64,
+        kind: WorldType,
+        rules: Vec<(String, NbtTag)>,
+    ) -> Result<WorldSummary> {
+        let path = self.world_path(&self.folder_name(name))?;
+        fs::create_dir_all(&self.root)?;
+        let mut world = World::create_new(&path, name, seed, kind)
+            .with_context(|| format!("creating world in {}", path.display()))?;
+        if let Some(storage) = &mut world.storage {
+            storage.level.game_rules.extend(rules);
+            storage.save_metadata()?;
+        }
+        drop(world);
+        WorldSummary::read(&path)
+    }
+
     /// Permanently delete a native world. Only direct children of the root holding a
     /// `level.dat` can be removed.
     pub(crate) fn delete_world(&self, dir_name: &str) -> Result<()> {
@@ -1018,6 +1063,38 @@ pub(crate) mod tests {
                 .create_world("../escape", 1, WorldType::Flat)
                 .is_err()
         );
+
+        // WORLD-29: the Create World screen keeps the display name and finds a
+        // free folder. WORLD-06: its game rules reach the level.
+        for (name, folder) in [
+            ("Flat Test", "Flat Test (1)"),
+            ("Flat Test", "Flat Test (2)"),
+            (" a/b: c? ", "a_b_ c_"),
+            ("New World", "New World"),
+            ("  ", "New World (1)"),
+        ] {
+            let rules = vec![("doMobSpawning".to_owned(), NbtTag::Byte(0))];
+            let world = manager
+                .create_named_world(name, 1, WorldType::Flat, rules)
+                .unwrap();
+            assert_eq!(
+                (world.name.as_str(), world.dir_name.as_str()),
+                (name, folder)
+            );
+            let opened = World::open_save_dir(&world.path).unwrap();
+            let level = &opened.storage.as_ref().unwrap().level;
+            assert_eq!(level.game_rules["doMobSpawning"], NbtTag::Byte(0));
+            drop(opened);
+            manager
+                .delete_world(folder)
+                .unwrap_or_else(|e| panic!("{e}"));
+            if folder == "Flat Test (1)" || folder == "New World" {
+                fs::create_dir(manager.world_path(folder).unwrap()).unwrap();
+            }
+        }
+        for folder in ["Flat Test (1)", "New World"] {
+            fs::remove_dir(manager.world_path(folder).unwrap()).unwrap();
+        }
 
         // A fake Prism instance holding one world.
         let prism = dir.path().join("prism");

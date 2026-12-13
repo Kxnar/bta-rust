@@ -267,6 +267,7 @@ impl WeatherManager {
                     (
                         WorldType::OverworldHell
                         | WorldType::Empty
+                        | WorldType::Debug
                         | WorldType::OverworldRetro
                         | WorldType::OverworldClassic
                         | WorldType::OverworldIndev,

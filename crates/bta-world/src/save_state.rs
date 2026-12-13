@@ -75,18 +75,17 @@ pub(crate) fn write_motion(
     }
 }
 pub(crate) fn stack(t: &Tag) -> Option<ItemStack> {
-    let id = t.get_short("id")? as u16;
     let count = t.get_byte("Count")?;
     if count <= 0 {
         return None;
     }
-    let stack = ItemStack::from_item_data(
+    let (id, damage, data) = crate::legacy_items::read(t)?;
+    Some(ItemStack::from_item_data(
         id,
         count as u16,
-        t.get_short("Damage").unwrap_or(0),
-        t.get("Data"),
-    );
-    Some(stack)
+        damage,
+        data.as_deref(),
+    ))
 }
 /// `ItemStack.writeToNBT`: a fresh compound with the stack's own `Data`.
 pub(crate) fn write_stack(s: ItemStack) -> Compound {
@@ -106,21 +105,20 @@ pub(crate) fn write_stack(s: ItemStack) -> Compound {
     }
     fields
 }
+/// A position whose column can hold blocks. Java has no limit of its own on an
+/// entity's position, and height is only bounded here to keep it a block position.
+pub(crate) fn in_world(p: DVec3) -> bool {
+    let limit = f64::from(crate::world::MAX_BLOCK);
+    p.is_finite() && p.x.abs() <= limit && p.z.abs() <= limit && p.y.abs() < 1e9
+}
 pub(crate) fn read_player(t: &Tag, player: &mut Player, inv: &mut Inventory) {
     player.held_object = t.get("HeldObject").and_then(crate::HeldObject::decode);
-    if t.get_byte("Sleeping") == Some(1) {
-        player.sleep_pos = t
-            .get_int("SleepX")
-            .zip(t.get_int("SleepY"))
-            .zip(t.get_int("SleepZ"))
-            .map(|((x, y), z)| crate::BlockPos { x, y, z });
-        player.sleeping = player.sleep_pos.is_some();
-        player.sleep_ticks = t.get_short("SleepTimer").unwrap_or(0).clamp(0, 99) as u16;
-    }
+    // The world wakes the player once it is loaded (SAVE-03).
+    player.sleeping = t.get_byte("Sleeping").unwrap_or(0) != 0;
     player.score = t.get_int("Score").unwrap_or(0);
     player.fire_ticks = t.get_short("Fire").unwrap_or(0).max(0) as u16;
     if let Some(p) = vector(t, "Pos")
-        && p.abs().max_element() < 30_000_000.
+        && in_world(p)
     {
         player.position = p;
     }
@@ -221,12 +219,8 @@ pub(crate) fn write_player(old: &Tag, p: &Player, inv: &Inventory) -> Tag {
     }
     fields.insert("Sleeping".into(), Tag::Byte(p.sleeping.into()));
     fields.insert("SleepTimer".into(), Tag::Short(p.sleep_ticks as i16));
-    for (i, key) in ["SleepX", "SleepY", "SleepZ"].into_iter().enumerate() {
-        if let Some(pos) = p.sleep_pos {
-            fields.insert(key.into(), Tag::Int([pos.x, pos.y, pos.z][i]));
-        } else {
-            fields.remove(key);
-        }
+    for key in ["SleepX", "SleepY", "SleepZ"] {
+        fields.remove(key);
     }
     fields.insert("Score".into(), Tag::Int(p.score));
     fields.insert("Health".into(), Tag::Short(p.health as i16));

@@ -213,7 +213,7 @@ impl Entities {
         self.extra.retain_mut(|e| {
             use WorldEntityKind::*;
             let p = e.state.position;
-            if !world.has_chunk(crate::sim::column(p)) {
+            if e.asleep || !world.has_chunk(crate::sim::column(p)) {
                 return true;
             }
             let kind = e.state.kind;
@@ -358,7 +358,7 @@ impl Entities {
             {
                 cactus_hits.push((e.state.id, species));
             }
-            e.state.position.y >= -64.
+            matches!(kind, Mob(_)) || e.state.position.y >= -64.
         });
         for (id, species) in cactus_hits {
             self.hurt_actor_with(id, species, Hurt::environment(1, Some(DamageType::Combat)));
