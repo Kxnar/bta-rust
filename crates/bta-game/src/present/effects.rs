@@ -112,6 +112,8 @@ struct FxIds {
     portal: [u16; 2],
     fireflies: [(u16, [f32; 3]); 4],
     pumpkin_items: [u16; 2],
+    brazier_lit: u16,
+    acid: [u16; 2],
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -150,6 +152,8 @@ impl FxIds {
                 block_item(reg, b("pumpkin_carved_idle", 791)),
                 block_item(reg, b("pumpkin_redstone", 793)),
             ],
+            brazier_lit: b("brazier_active", 632),
+            acid: [b("fluid_acid_flowing", 1062), b("fluid_acid_still", 1063)],
         }
     }
 }
@@ -276,7 +280,6 @@ pub(crate) struct ClientEffects {
     pub(crate) particle_assets: Option<std::sync::Arc<bta_assets::PreparedAssets>>,
     pub(crate) biome_water: bool,
     /// Ticks spent standing in a portal block (drives the `portal.portal` hum).
-    portal_ticks: u32,
     /// The block mined last tick: position, id, metadata and struck face.
     dig: Option<(BlockPos, u16, u8, Direction)>,
     /// `PlayerController.soundDelay`.
@@ -323,7 +326,6 @@ impl ClientEffects {
             sim_breaks: vec![],
             particle_assets: None,
             biome_water: true,
-            portal_ticks: 0,
             dig: None,
             dig_sound_delay: 0,
             dig_sound: None,
@@ -539,17 +541,8 @@ impl ClientEffects {
             let pitch = self.portal_sound_pitch();
             self.cues.push(SoundCue::ui("portal.trigger", 1.0, pitch));
         }
-        if self.ids.portal.contains(&feet_id) || self.ids.portal.contains(&eye_id) {
-            // BlockPortal's ambient hum while standing in the portal.
-            if self.portal_ticks.is_multiple_of(80) {
-                let pitch = self.sound_rng.next_float() * 0.4 + 0.8;
-                self.cues
-                    .push(SoundCue::at("portal.portal", p.position, 0.5, pitch));
-            }
-            self.portal_ticks += 1;
-        } else {
-            self.portal_ticks = 0;
-        }
+        // `BlockLogicPortal.animationTick` is the only source of `portal.portal`
+        // (see `random_display_ticks`); standing in a portal makes no sound of its own.
         let now_in_water = p.touches_water(&sim.world);
         if self.in_water.replace(now_in_water) == Some(false) && now_in_water && !p.dead {
             let volume = water_entry_volume(p.velocity);
@@ -757,9 +750,7 @@ impl ClientEffects {
                     [Furnace, BlastFurnace, Trommel][i],
                 );
             } else if ids.fire.contains(&id) {
-                if self.particles.rng().next_int_bounded(24) == 0 {
-                    self.cues.push(SoundCue::at("fire.fire", c, 1.0, 1.0));
-                }
+                self.fire_crackle(c);
                 let rng = self.particles.rng();
                 let p = DVec3::new(
                     pos.x as f64 + rng.next_double(),
@@ -779,18 +770,65 @@ impl ClientEffects {
                         pos.y as f64 + 1.0,
                         pos.z as f64 + rng.next_double(),
                     );
+                    // `FluidLava.animationTick` spawns the spark silently (AUDIO-41).
                     self.particles.lava_spark(p);
-                    self.cues.push(SoundCue::at("liquid.lavapop", p, 0.2, 0.9));
                 }
-            } else if ids.portal.contains(&id) {
-                if self.particles.rng().next_int_bounded(100) == 0 {
-                    let pitch = self.particles.rng().next_float() * 0.4 + 0.8;
+            } else if id == ids.brazier_lit {
+                // `BlockLogicBrazier.animationTick` (AUDIO-39): the fire crackle, then
+                // three large smoke puffs.
+                self.fire_crackle(c);
+                for _ in 0..3 {
+                    let rng = self.particles.rng();
+                    let p = DVec3::new(
+                        f64::from(pos.x as f32 + rng.next_float()),
+                        f64::from(pos.y as f32 + rng.next_float() * 0.5 + 0.5),
+                        f64::from(pos.z as f32 + rng.next_float()),
+                    );
+                    self.particles.smoke(p, 2.5);
+                }
+            } else if matches!(id, ids::FLUID_WATER_FLOWING | ids::FLUID_WATER_STILL) {
+                // `FluidWater.animationTick` (AUDIO-28): levels 1 to 7 murmur.
+                let level = sim.world.meta(pos) & 15;
+                let rng = self.particles.rng();
+                if level > 0 && level < 8 && rng.next_int_bounded(64) == 0 {
+                    let volume = rng.next_float() * 0.25 + 0.75;
+                    let pitch = rng.next_float() * 1.0 + 0.5;
                     self.cues.push(SoundCue::at(
-                        "portal.portal",
+                        "liquid.water",
                         c + DVec3::Y * 0.5,
-                        0.5,
+                        volume,
                         pitch,
                     ));
+                }
+            } else if ids.acid.contains(&id) {
+                // `FluidAcid.animationTick` (AUDIO-38): two independent one-in-64 rolls.
+                let at = c + DVec3::Y * 0.5;
+                let rng = self.particles.rng();
+                if rng.next_int_bounded(64) == 0 {
+                    let (volume, pitch) = (rng.next_float() * 0.125, rng.next_float() + 0.5);
+                    self.cues
+                        .push(SoundCue::at("random.fizz", at, volume, pitch));
+                }
+                let rng = self.particles.rng();
+                if rng.next_int_bounded(64) == 0 {
+                    let (volume, pitch) = (rng.next_float() * 0.25 + 0.25, rng.next_float() - 1.0);
+                    self.cues
+                        .push(SoundCue::at("tile.acidbubble", at, volume, pitch));
+                }
+            } else if ids.portal.contains(&id) {
+                // `BlockLogicPortal.animationTick` (AUDIO-40): only the source cell
+                // (meta bit 2) hums, one time in twenty, from the cell centre.
+                if sim.world.meta(pos) & 2 != 0 {
+                    let rng = self.particles.rng();
+                    if rng.next_int_bounded(20) == 0 {
+                        let pitch = rng.next_float() * 0.4 + 0.8;
+                        self.cues.push(SoundCue::at(
+                            "portal.portal",
+                            c + DVec3::Y * 0.5,
+                            0.5,
+                            pitch,
+                        ));
+                    }
                 }
                 for _ in 0..4 {
                     self.particles.portal(c + DVec3::Y * 0.5);
@@ -806,6 +844,19 @@ impl ClientEffects {
                 );
                 self.particles.firefly(p, color);
             }
+        }
+    }
+
+    /// The one-in-24 `fire.fire` roll shared by `BlockLogicFire` and a lit
+    /// `BlockLogicBrazier` (AUDIO-13, AUDIO-39): gain `1 + rand`, pitch
+    /// `rand * 0.7 + 0.3`, from the block's centre.
+    fn fire_crackle(&mut self, c: DVec3) {
+        let rng = self.particles.rng();
+        if rng.next_int_bounded(24) == 0 {
+            let volume = 1.0 + rng.next_float();
+            let pitch = rng.next_float() * 0.7 + 0.3;
+            self.cues
+                .push(SoundCue::at("fire.fire", c + DVec3::Y * 0.5, volume, pitch));
         }
     }
 
@@ -1000,6 +1051,35 @@ mod tests {
             assert_eq!(particles[0].kind, Smoke);
             assert!(particles[0].pos.distance(top) < 1e-12);
         }
+    }
+
+    /// AUDIO-13 and AUDIO-39: fire and braziers crackle on a 1 in 24 roll with gain
+    /// `1 + rand` and pitch `rand * 0.7 + 0.3`, half a block above the cell centre.
+    #[test]
+    fn fire_crackle_varies_gain_and_pitch() {
+        let sim = sim();
+        let mut effects = ClientEffects::new(&sim);
+        let centre = DVec3::new(3.5, 64.5, 5.5);
+        let mut cues = Vec::new();
+        for seed in 0..400 {
+            effects.particles = ParticleSystem::new(seed);
+            effects.cues.clear();
+            let mut mirror = bta_core::rng::JavaRandom::new(seed as i64);
+            effects.fire_crackle(centre);
+            let expected = mirror.next_int_bounded(24) == 0;
+            assert_eq!(effects.cues.len(), usize::from(expected), "seed {seed}");
+            if expected {
+                let volume = 1.0 + mirror.next_float();
+                let pitch = mirror.next_float() * 0.7 + 0.3;
+                let cue = &effects.cues[0];
+                assert_eq!(cue.key, "fire.fire");
+                assert_eq!(cue.pos, Some(centre + DVec3::Y * 0.5));
+                assert_eq!((cue.volume, cue.pitch), (volume, pitch));
+                cues.push((volume, pitch));
+            }
+        }
+        assert!(cues.len() > 5);
+        assert!(cues.iter().any(|&(v, p)| v != 1.0 && p != 1.0));
     }
 
     #[test]
