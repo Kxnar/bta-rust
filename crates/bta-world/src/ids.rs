@@ -88,6 +88,7 @@ pub(crate) const LEAVES_CACAO: u16 = 298;
 pub(crate) const LEAVES_THORN: u16 = 299;
 pub(crate) const LEAVES_PALM: u16 = 300;
 pub(crate) const TALLGRASS_FERN: u16 = 321;
+pub(crate) const LAYER_LEAVES_OAK: u16 = 721;
 pub(crate) const DEADBUSH: u16 = 322;
 pub(crate) const SPINIFEX: u16 = 323;
 pub(crate) const FLOWER_PURPLE: u16 = 333;

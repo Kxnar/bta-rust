@@ -111,7 +111,9 @@ impl Sim {
                     .world
                     .height(p.x, p.z)
                     .is_some_and(|height| p.y >= height);
-                suitable && (sees_sky || self.light(p) >= 8)
+                // World.getFullBlockLightValue ignores the time of day.
+                let light = self.world.packed_light(p);
+                suitable && (sees_sky || (light >> 4).max(light & 15) >= 8)
             }
             _ => true,
         };
@@ -188,6 +190,77 @@ impl Sim {
             seasons::SeasonConfig::Fixed(s) => s.crop_growth_factor(),
             seasons::SeasonConfig::Cycle => self.seasons.season().crop_growth_factor(),
             _ => 1.,
+        }
+    }
+    /// `SeasonManager.getCurrentSeason` for a world type that has one of the
+    /// overworld's seasons.
+    fn current_season(&self) -> Option<seasons::Season> {
+        match self.world.generator.world_type.season_config() {
+            seasons::SeasonConfig::Fixed(_) | seasons::SeasonConfig::Cycle => {
+                Some(self.seasons.season())
+            }
+            _ => None,
+        }
+    }
+    /// The tail of `BlockLogicGrass.updateTick`: a plant above the grass in Spring.
+    fn seed_grass(&mut self, up: BlockPos) {
+        if self.current_season() != Some(seasons::Season::Spring)
+            || self.world.block(up) != AIR
+            || !self.rule_or("doSeasonalGrowth", true)
+            || self.drop_rng.next_int_bounded(256) != 0
+        {
+            return;
+        }
+        let plant = match self.drop_rng.next_int_bounded(400) {
+            0..26 => FLOWER_RED,
+            26..41 => FLOWER_YELLOW,
+            41..60 => match self
+                .world
+                .biome_at(up)
+                .and_then(|b| b.strip_prefix("minecraft:overworld."))
+            {
+                Some("birch_forest" | "seasonal_forest") => FLOWER_PINK,
+                Some("meadow" | "boreal_forest" | "shrubland") => FLOWER_PURPLE,
+                Some("forest" | "swampland" | "rainforest" | "caatinga") => FLOWER_LIGHT_BLUE,
+                _ => return,
+            },
+            _ if self.drop_rng.next_int_bounded(8) == 0 => TALLGRASS_FERN,
+            _ => TALLGRASS,
+        };
+        self.world.set_block(up, plant, 0);
+    }
+    /// `BlockLogicFlower.updateTick` for plants that Winter kills.
+    fn tick_flower(&mut self, p: BlockPos) {
+        self.check_plant_support(p);
+        if self.current_season() == Some(seasons::Season::Winter)
+            && self.world.meta(p) & 0x80 == 0
+            && self.rule_or("doSeasonalGrowth", true)
+            && self.drop_rng.next_int_bounded(256) == 0
+        {
+            self.world.set_block(p, AIR, 0);
+        }
+    }
+    /// The tail of `BlockLogicLeavesOak.updateTick`. Its loop ends at the first
+    /// block that is not air, so an existing layer never gets thicker.
+    fn drop_oak_leaves(&mut self, p: BlockPos) {
+        if self.drop_rng.next_int_bounded(128) != 0
+            || self.current_season() != Some(seasons::Season::Fall)
+        {
+            return;
+        }
+        for y in 1..16 {
+            let q = offset(p, 0, -y, 0);
+            if self.world.block(q) != AIR {
+                return;
+            }
+            let floor = self.world.block(q.offset(Direction::Down));
+            if self.world.contains(q)
+                && super::layers::has_layer_support(&self.world, q, LAYER_LEAVES_OAK)
+                && self.world.blocks.material_blocks_motion(floor)
+            {
+                self.world.set_block(q, LAYER_LEAVES_OAK, 0);
+                return;
+            }
         }
     }
     /// Positional cave ambience produced on this tick by the world.
@@ -272,8 +345,10 @@ impl Sim {
                             self.world.set_block(q, id, 0);
                         }
                     }
+                    self.seed_grass(up);
                 }
             }
+            TALLGRASS | TALLGRASS_FERN | 330..=335 => self.tick_flower(p),
             CACTUS | SUGARCANE if self.world.block(up) == AIR => {
                 if self.world.block(offset(p, 0, -1, 0)) != id
                     || self.world.block(offset(p, 0, -2, 0)) != id
@@ -294,7 +369,11 @@ impl Sim {
                 self.drop_mined_item(p, ItemStack::new(AMMO_SNOWBALL, 4));
                 self.world.set_block(p, AIR, 0);
             }
-            721 if self.seasons.season() != crate::seasons::Season::Fall => {
+            LAYER_LEAVES_OAK
+                if self.seasons.season() != crate::seasons::Season::Fall
+                    && self.world.generator.world_type.season_config()
+                        != seasons::SeasonConfig::None =>
+            {
                 self.thin_leaf_layer(p);
             }
             690 | 691 if self.light(up) >= 9 => self.crop(p, id),
@@ -428,6 +507,10 @@ impl Sim {
         use crate::seasons::Season;
         if self.world.meta(p) & 9 == 8 {
             self.decay(p, id);
+        }
+        if id == LEAVES_OAK {
+            self.drop_oak_leaves(p);
+            return;
         }
         if self.world.block(p) != id {
             return;
@@ -1017,7 +1100,10 @@ fn has_random_tick(id: u16) -> bool {
             | SUGARCANE
             | ICE
             | BLOCK_SNOW
-            | 721
+            | LAYER_LEAVES_OAK
+            | TALLGRASS
+            | TALLGRASS_FERN
+            | 330..=335
             | 690
             | 691
             | 700
@@ -1054,14 +1140,118 @@ mod plant_tests {
     const SOIL: BlockPos = BlockPos { x: 8, y: 39, z: 8 };
 
     fn scene() -> Sim {
-        let mut sim = Sim::new(World::new(12345, WorldType::Empty)).unwrap();
+        scene_in(WorldType::Empty)
+    }
+    /// A world whose seasons change, with nothing at chunk (0, 0).
+    fn seasonal_scene() -> Sim {
+        let mut sim = scene_in(WorldType::OverworldSkyblock);
+        for y in 0..256 {
+            for x in 0..16 {
+                for z in 0..16 {
+                    sim.world.set_block(BlockPos { x, y, z }, AIR, 0);
+                }
+            }
+        }
+        sim
+    }
+    fn scene_in(world_type: WorldType) -> Sim {
+        let mut sim = Sim::new(World::new(12345, world_type)).unwrap();
         sim.world.ensure_chunk(PLANT.chunk()).unwrap();
         sim
     }
 
+    /// The first seed whose draws below each bound are the given values.
+    fn rolls(draws: &[(i32, i32)]) -> JavaRandom {
+        (0..)
+            .map(JavaRandom::new)
+            .find(|rng| {
+                let mut rng = rng.clone();
+                draws.iter().all(|&(n, v)| rng.next_int_bounded(n) == v)
+            })
+            .unwrap()
+    }
+
+    fn season(sim: &mut Sim, season: crate::seasons::Season) {
+        sim.seasons = crate::seasons::SeasonState::fixed(0, season);
+    }
+
+    /// SEASON-01: grass grows plants in Spring and Winter kills natural ones.
+    #[test]
+    fn grass_seeds_plants_in_spring_and_winter_kills_them() {
+        use crate::seasons::Season;
+        let mut sim = seasonal_scene();
+        sim.world.set_block(SOIL, GRASS, 0);
+        for (roll, extra, expected) in [
+            (0, None, FLOWER_RED),
+            (40, None, FLOWER_YELLOW),
+            (60, Some(1), TALLGRASS),
+            (399, Some(0), TALLGRASS_FERN),
+        ] {
+            sim.world.set_block(PLANT, AIR, 0);
+            let mut draws = vec![(256, 0), (400, roll)];
+            draws.extend(extra.map(|v| (8, v)));
+            for (now, rule, plant) in [
+                (Season::Summer, "true", AIR),
+                (Season::Spring, "false", AIR),
+                (Season::Spring, "true", expected),
+            ] {
+                season(&mut sim, now);
+                sim.execute_command(&format!("/gamerule doSeasonalGrowth {rule}"));
+                sim.drop_rng = rolls(&draws);
+                sim.seed_grass(PLANT);
+                assert_eq!(sim.world.block(PLANT), plant, "{now:?} {rule}");
+            }
+        }
+        for (now, meta, plant) in [
+            (Season::Fall, 0, FLOWER_RED),
+            (Season::Winter, 0x80, FLOWER_RED),
+            (Season::Winter, 0, AIR),
+        ] {
+            season(&mut sim, now);
+            sim.world.set_block(PLANT, FLOWER_RED, meta);
+            sim.drop_rng = rolls(&[(256, 0)]);
+            sim.random_block(PLANT);
+            assert_eq!(sim.world.block(PLANT), plant, "{now:?} {meta}");
+        }
+        // A plant on lost ground drops whatever the season.
+        season(&mut sim, Season::Summer);
+        sim.world.set_block(SOIL, STONE, 0);
+        sim.world.set_block(PLANT, TALLGRASS, 0);
+        sim.random_block(PLANT);
+        assert_eq!(sim.world.block(PLANT), AIR);
+    }
+
+    /// SEASON-02: oak leaves drop a layer up to fifteen blocks below in autumn.
+    #[test]
+    fn autumn_oak_leaves_form_one_layer_below() {
+        use crate::seasons::Season;
+        let mut sim = seasonal_scene();
+        sim.world.set_block(SOIL, STONE, 0);
+        for (now, leaves, height, layer) in [
+            (Season::Summer, LEAVES_OAK, 5, AIR),
+            (Season::Fall, 291, 5, AIR),
+            (Season::Fall, LEAVES_OAK, 16, AIR),
+            (Season::Fall, LEAVES_OAK, 15, LAYER_LEAVES_OAK),
+            (Season::Fall, LEAVES_OAK, 5, LAYER_LEAVES_OAK),
+        ] {
+            season(&mut sim, now);
+            sim.world.set_block(PLANT, AIR, 0);
+            let tree = offset(PLANT, 0, height, 0);
+            sim.world.set_block(tree, leaves, 0);
+            for _ in 0..2 {
+                // The second layer finds the first in its way and leaves it alone.
+                sim.drop_rng = rolls(&[(128, 0)]);
+                sim.random_block(tree);
+                assert_eq!(sim.world.block(PLANT), layer, "{now:?} {leaves} {height}");
+                assert_eq!(sim.world.meta(PLANT), 0);
+            }
+            sim.world.set_block(tree, AIR, 0);
+        }
+    }
+
     #[test]
     fn leaf_layer_ticks_thin_only_natural_layers_outside_fall() {
-        let mut sim = scene();
+        let mut sim = seasonal_scene();
         sim.world.set_block(SOIL, STONE, 0);
         sim.world.set_block(PLANT, 721, 2);
         sim.seasons = crate::seasons::SeasonState::fixed(0, crate::seasons::Season::Fall);
