@@ -131,6 +131,8 @@ pub(crate) enum Action {
         world_type: WorldType,
         gamemode: bta_world::Gamemode,
         cheats: bool,
+        /// Game rules changed on World Settings.
+        rules: Vec<(String, bta_core::nbt::NbtTag)>,
     },
     Resume,
     SaveQuit,

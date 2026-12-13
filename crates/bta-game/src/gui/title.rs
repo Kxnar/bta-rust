@@ -7,6 +7,7 @@ use super::{
 };
 use crate::config::{PrismWorldSummary, WorldSummary};
 use bta_assets::PreparedAssets;
+use bta_core::nbt::NbtTag;
 use bta_render::UiSprite;
 use bta_world::{Gamemode, WorldType};
 use std::path::PathBuf;
@@ -113,6 +114,23 @@ impl CreateForm {
         Gamemode::CREATABLE[usize::from(self.mode.min(3))]
     }
 
+    /// The game rules whose World Settings switch is off; the rest keep their
+    /// defaults (WORLD-06).
+    fn changed_rules(&self) -> Vec<(String, NbtTag)> {
+        [
+            ("doDaylightCycle", NbtTag::Byte(0)),
+            ("doMobSpawning", NbtTag::Byte(0)),
+            // The switch reads "Keep Inventory Off".
+            ("keepInventory", NbtTag::Byte(1)),
+            ("fireSpread", NbtTag::String("none".into())),
+        ]
+        .into_iter()
+        .zip(self.rules)
+        .filter(|(_, on)| !on)
+        .map(|((key, value), _)| (key.to_owned(), value))
+        .collect()
+    }
+
     fn reroll_seed(&mut self, seed: i64) {
         self.fields[1].set(String::new());
         self.seed_hint = Some(seed);
@@ -200,20 +218,27 @@ pub(crate) fn world_type_label(t: WorldType) -> &'static str {
     }
 }
 
-/// World types offered by Create World (every overworld preset, flat and empty).
-pub(crate) fn creatable_world_types() -> Vec<WorldType> {
-    let mut v: Vec<WorldType> = WorldType::ALL
-        .into_iter()
-        .filter(|t| !t.key().starts_with("minecraft:nether"))
-        .collect();
-    // BTA lists Extended first, followed by Default.
-    v.sort_by_key(|t| match t {
-        WorldType::OverworldExtended => 0,
-        WorldType::OverworldDefault => 1,
-        _ => 2,
-    });
-    v
-}
+/// `WorldTypeGroups.GROUPS`, the presets offered by Create World.
+pub(crate) const WORLD_TYPE_GROUPS: [WorldType; 18] = [
+    WorldType::OverworldExtended,
+    WorldType::OverworldDefault,
+    WorldType::OverworldWinter,
+    WorldType::OverworldFloating,
+    WorldType::OverworldAmplified,
+    WorldType::OverworldIslands,
+    WorldType::OverworldInland,
+    WorldType::Flat,
+    WorldType::OverworldHell,
+    WorldType::OverworldWoods,
+    WorldType::OverworldParadise,
+    WorldType::OverworldBeta173,
+    WorldType::OverworldClassic,
+    WorldType::OverworldIndev,
+    WorldType::OverworldRetro,
+    WorldType::OverworldSkyblock,
+    WorldType::Empty,
+    WorldType::Debug,
+];
 
 fn world_type_def(assets: &PreparedAssets, t: WorldType) -> Option<&str> {
     assets
@@ -707,11 +732,10 @@ impl GuiState {
         }
         if ui.button([x, 176.0, 200.0, 20.0], "Create New World", true) || submit {
             let seed = parse_seed(&self.form.fields[1].value).unwrap_or(seed_hint);
-            let name = self.form.fields[0].value.trim();
-            let name = if name.is_empty() {
-                "New World".to_string()
-            } else {
-                name.to_string()
+            // `WorldConfiguration.getFinalWorldName`.
+            let name = match self.form.fields[0].value.as_str() {
+                "" => "New World".to_string(),
+                name => name.to_string(),
             };
             out.push(Action::CreateWorld {
                 name,
@@ -719,6 +743,7 @@ impl GuiState {
                 world_type: self.form.world_type,
                 gamemode: self.form.gamemode(),
                 cheats: self.form.cheats,
+                rules: self.form.changed_rules(),
             });
             self.form.seed_hint = None;
         }
@@ -734,7 +759,7 @@ impl GuiState {
         ui.dirt_background();
         ui.centered(cx, 20.0, "World Settings", WHITE);
         let x = cx - 100.0;
-        let types = creatable_world_types();
+        let types = WORLD_TYPE_GROUPS;
         let label = format!(
             "World Type: {}",
             world_type_name(ctx.assets, self.form.world_type)
@@ -888,16 +913,31 @@ mod tests {
     use crate::gui::UiInput;
     use bta_render::UiDrawList;
 
+    /// WORLD-06: a switched-off rule travels with the created world.
+    #[test]
+    fn world_settings_switches_become_game_rules() {
+        let mut form = CreateForm::default();
+        assert!(form.changed_rules().is_empty());
+        form.rules = [true, false, false, false];
+        assert_eq!(
+            form.changed_rules(),
+            [
+                ("doMobSpawning".to_owned(), NbtTag::Byte(0)),
+                ("keepInventory".to_owned(), NbtTag::Byte(1)),
+                ("fireSpread".to_owned(), NbtTag::String("none".into())),
+            ]
+        );
+    }
+
+    /// WORLD-28: Extended is the default and Debug ends the list.
     #[test]
     fn new_world_starts_with_overworld_extended() {
         assert_eq!(
             CreateForm::default().world_type,
             WorldType::OverworldExtended
         );
-        assert_eq!(
-            creatable_world_types()[..2],
-            [WorldType::OverworldExtended, WorldType::OverworldDefault]
-        );
+        assert_eq!(WORLD_TYPE_GROUPS[0], CreateForm::default().world_type);
+        assert_eq!(WORLD_TYPE_GROUPS[17], WorldType::Debug);
     }
 
     #[test]

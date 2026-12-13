@@ -29,7 +29,11 @@ impl LiveApp {
                     world_type,
                     gamemode,
                     cheats,
-                } => match self.launcher.create_world(&name, seed, world_type) {
+                    rules,
+                } => match self
+                    .launcher
+                    .create_named_world(&name, seed, world_type, rules)
+                {
                     Ok(w) => {
                         self.pending_cheats = Some(cheats);
                         self.gui.stack = vec![Screen::Loading(format!("Creating {}...", w.name))];
