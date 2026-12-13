@@ -410,9 +410,7 @@ impl World {
                 continue;
             }
             let (x, y, z) = coords(pos);
-            let s = self.edit_section(pos);
-            s.set_block(x, y, z, id);
-            s.set_meta(x, y, z, meta);
+            self.store_block(pos, id).set_meta(x, y, z, meta);
             if self.blocks.light_block(old) != self.blocks.light_block(id)
                 || self.blocks.light_emission(old) != self.blocks.light_emission(id)
             {
@@ -559,8 +557,9 @@ impl World {
             }
         }
         let sections = std::mem::take(&mut c.sections).map(|s| s.map(Arc::from));
-        let loaded = Loaded {
+        let mut loaded = Loaded {
             near: 0,
+            ticking: 0,
             has_sky: self.generator.world_type.has_sky(),
             resident_entities: vec![],
             entities_loaded: false,
@@ -579,6 +578,7 @@ impl World {
             };
             for (i, &block) in section.blocks.iter().enumerate() {
                 let id = block & 0x3fff;
+                loaded.ticking |= u16::from(crate::sim::farming::has_random_tick(id)) << section_y;
                 if matches!(
                     id,
                     crate::ids::FLUID_WATER_FLOWING | crate::ids::FLUID_LAVA_FLOWING

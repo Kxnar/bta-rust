@@ -327,13 +327,10 @@ impl Sim {
                 }
             }
             let mut draw = 0;
-            while let Some(p) = self.world.next_random_tick(
-                c,
-                random_ticks,
-                &mut draw,
-                &mut self.random_lcg,
-                has_random_tick,
-            ) {
+            while let Some(p) =
+                self.world
+                    .next_random_tick(c, random_ticks, &mut draw, &mut self.random_lcg)
+            {
                 self.random_block(p);
             }
         }
@@ -1228,9 +1225,9 @@ impl Sim {
 
 /// Whether [`Sim::random_block`] has a case for `id`; its match arms and this
 /// list must cover the same blocks.
-fn has_random_tick(id: u16) -> bool {
+pub(crate) fn has_random_tick(id: u16) -> bool {
     // The predicate runs for every draw, including air and inert stone.
-    const TICKS: [bool; 16384] = {
+    static TICKS: [bool; 16384] = {
         let mut ticks = [false; 16384];
         let mut i = 0;
         while i < ticks.len() {
@@ -1488,13 +1485,8 @@ mod plant_tests {
             expected.retain(|&p| random_tick_block(sim.world.block(p)));
             let (mut draw, mut actual_seed) = (0, -12345);
             let actual: Vec<_> = std::iter::from_fn(|| {
-                sim.world.next_random_tick(
-                    chunk,
-                    speed,
-                    &mut draw,
-                    &mut actual_seed,
-                    has_random_tick,
-                )
+                sim.world
+                    .next_random_tick(chunk, speed, &mut draw, &mut actual_seed)
             })
             .collect();
             assert_eq!(actual, expected, "speed {speed}");

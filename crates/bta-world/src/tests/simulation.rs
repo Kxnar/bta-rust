@@ -343,3 +343,56 @@ fn surrounded_columns_have_every_neighbour_loaded() {
     drop(w);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// Skipping sections without random ticks never hides a block that has one, in
+/// generated columns, after edits and after a light rebuild.
+#[test]
+fn random_tick_draws_match_reading_every_block() {
+    use crate::sim::farming::has_random_tick;
+    let mut w = World::new(12345, WorldType::OverworldDefault);
+    let check = |w: &World, c: ChunkPos| {
+        let (mut seed, mut expected) = (99, Vec::new());
+        for draw in 0..16 * 64 {
+            seed = i32::wrapping_mul(seed, 3).wrapping_add(1013904223);
+            let v = seed >> 2;
+            let q = p(
+                c.x * 16 + (v & 15),
+                (v / 4096) & (15 + draw / 64 * 16),
+                c.z * 16 + ((v / 256) & 15),
+            );
+            if has_random_tick(w.block(q)) {
+                expected.push(q);
+            }
+        }
+        let (mut draw, mut lcg) = (0, 99);
+        let found: Vec<_> =
+            std::iter::from_fn(|| w.next_random_tick(c, 64, &mut draw, &mut lcg)).collect();
+        assert_eq!(found, expected);
+        assert_eq!(lcg, seed);
+        found.len()
+    };
+    let mut natural = 0;
+    for x in 0..5 {
+        for z in 0..5 {
+            let c = ChunkPos { x, z };
+            w.ensure_chunk(c).unwrap();
+            natural += check(&w, c);
+        }
+    }
+    assert!(natural > 0);
+    let c = ChunkPos { x: 3, z: 2 };
+    let natural = check(&w, c);
+    for y in 200..216 {
+        for x in 0..16 {
+            for z in 0..16 {
+                w.set_block(p(c.x * 16 + x, y, c.z * 16 + z), GRASS, 0);
+            }
+        }
+    }
+    assert!(check(&w, c) > natural);
+    w.set_block_table(w.blocks.clone());
+    assert!(check(&w, c) > natural);
+    let saved = w.chunk_data(c).unwrap();
+    w.insert_chunk(saved, false);
+    assert!(check(&w, c) > natural);
+}

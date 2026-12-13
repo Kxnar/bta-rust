@@ -7,7 +7,7 @@ mod carry;
 pub mod clone_blocks;
 mod commands;
 mod effects;
-mod farming;
+pub(crate) mod farming;
 mod fluids;
 mod interaction;
 mod item_editor;

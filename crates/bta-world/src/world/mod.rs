@@ -101,6 +101,9 @@ impl SectionNeighborhood {
 struct Loaded {
     /// Loaded columns in the 5x5 around this one, itself included.
     near: u8,
+    /// Sections that may hold a block with a random tick. Writes only ever set a
+    /// bit, so a clear one proves that no draw there can find such a block.
+    ticking: u16,
     has_sky: bool,
     resident_entities: Vec<Tag>,
     entities_loaded: bool,
@@ -428,7 +431,7 @@ impl World {
         }
     }
     /// Continue one chunk's random-tick draws (`updateBlocksAndPlayCaveSounds`)
-    /// up to the next block `wanted` accepts. `draw` counts the draws made so
+    /// up to the next block with a random tick. `draw` counts the draws made so
     /// far, with `per_section` of them in each of the sixteen sections. The
     /// chunk is looked up once per call rather than once per draw.
     pub(crate) fn next_random_tick(
@@ -437,9 +440,9 @@ impl World {
         per_section: i32,
         draw: &mut i32,
         lcg: &mut i32,
-        wanted: impl Fn(u16) -> bool,
     ) -> Option<BlockPos> {
         let chunk = self.chunks.get(&c);
+        let ticking = chunk.map_or(0, |c| c.ticking);
         while i64::from(*draw) < 16 * i64::from(per_section) {
             let section = if per_section == 4 {
                 *draw >> 2
@@ -451,8 +454,11 @@ impl World {
             let v = *lcg >> 2;
             // The Java expression masks with (15 + section * 16).
             let (x, y, z) = (v & 15, (v / 4096) & (15 + section * 16), (v / 256) & 15);
+            if ticking >> (y >> 4) & 1 == 0 {
+                continue;
+            }
             let id = chunk.map_or(0, |c| c.block(x as usize, y as usize, z as usize));
-            if wanted(id) {
+            if crate::sim::farming::has_random_tick(id) {
                 return Some(BlockPos {
                     x: c.x * 16 + x,
                     y,
@@ -1078,9 +1084,7 @@ impl World {
         {
             self.removed_spawners.push((p, entity_id));
         }
-        let s = self.edit_section(p);
-        s.set_block(x, y, z, id);
-        s.set_meta(x, y, z, meta);
+        self.store_block(p, id).set_meta(x, y, z, meta);
         if old != id {
             self.changed.insert(p);
             if old == crate::ids::THERMAL_VENT {
@@ -1177,6 +1181,16 @@ impl World {
             }
         }
     }
+    /// The only way to store a block ID in a resident section: it also keeps
+    /// `Loaded::ticking` a superset of the sections with random ticks.
+    fn store_block(&mut self, p: BlockPos, id: u16) -> &mut ChunkSection {
+        let (x, y, z) = coords(p);
+        self.edit_section(p).set_block(x, y, z, id);
+        let c = self.chunks.get_mut(&p.chunk()).unwrap();
+        c.ticking |= u16::from(crate::sim::farming::has_random_tick(id & 0x3fff)) << (p.y >> 4);
+        Arc::make_mut(c.sections[(p.y >> 4) as usize].as_mut().unwrap())
+    }
+    /// For light, biome and metadata writes; block IDs go through `store_block`.
     fn edit_section(&mut self, p: BlockPos) -> &mut ChunkSection {
         self.invalidate_block_neighbors(p);
         let center = p.section();
@@ -1361,8 +1375,7 @@ impl World {
     /// `Chunk.setBlockIDWithMetadataRaw` keeping the cell's data: redraws the section
     /// without notifications, fluid updates, light or height changes.
     pub(crate) fn set_block_raw(&mut self, p: BlockPos, id: u16) {
-        let (x, y, z) = coords(p);
-        self.edit_section(p).set_block(x, y, z, id);
+        self.store_block(p, id);
     }
 
     /// The flowing/still IDs use the same material, light and block data.
