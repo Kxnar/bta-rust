@@ -2,6 +2,18 @@
 
 use super::*;
 
+/// `MobGiant.GIANT_SCALE` / `EntityRendererDispatcher`'s `MobRendererGiant(0.5, 6)`.
+pub(crate) const GIANT_SCALE: f32 = 6.;
+
+/// MODEL-07: the `preRenderTransform` scale of an appearance's renderer.
+pub(crate) fn model_scale(kind: &EntityAppearance) -> f32 {
+    if matches!(kind, EntityAppearance::Giant) {
+        GIANT_SCALE
+    } else {
+        1.
+    }
+}
+
 fn bone_angles(name: &str, base: Vec3, a: &Anim) -> (Vec3, Vec3) {
     let mut angles = base;
     let mut offset = Vec3::ZERO;
@@ -416,6 +428,8 @@ impl Models {
         material: PoseMaterial,
     ) {
         let mut root = Self::mob_root(e);
+        // MobRendererGiant.preRenderTransform: scale(6, 6, 6) after the base transform.
+        root *= Mat4::from_scale(Vec3::splat(model_scale(&e.kind)));
         if matches!(kind, AnimKind::Chicken { .. }) {
             // The client translates by 0.3 model pixels after scaling the model.
             root *= Mat4::from_translation(Vec3::Y * 0.3);
@@ -516,6 +530,14 @@ mod tests {
         assert!((Mat4::from_rotation_z(front.z) * Vec3::NEG_X.extend(0.)).y < 0.);
         assert_eq!(mirror, -front);
         assert_eq!(rear, Vec3::new(0., -PI / 4., PI / 4.));
+    }
+
+    #[test]
+    fn giants_scale_the_zombie_model_by_six() {
+        // MODEL-07: MobRendererGiant(0.5, 6).
+        assert_eq!(model_scale(&EntityAppearance::Giant), 6.);
+        assert_eq!(model_scale(&EntityAppearance::ArmoredZombie), 1.);
+        assert_eq!(model_scale(&EntityAppearance::Spider), 1.);
     }
 
     #[test]

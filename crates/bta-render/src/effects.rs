@@ -235,6 +235,8 @@ pub enum EntityAppearance {
     },
     ZombiePigman,
     ArmoredZombie,
+    /// `MobRendererGiant`: the plain zombie model scaled by `MobGiant.GIANT_SCALE` (6).
+    Giant,
     Pigman,
     Scorpion,
     Snowman,

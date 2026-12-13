@@ -573,3 +573,16 @@ fn falling_block_without_removal_flag_keeps_its_source() {
     assert_eq!(sim.world.block(p(4, 12, 4)), SAND);
     assert_ne!(sim.world.block(p(8, 12, 4)), SAND);
 }
+
+/// MODEL-06: `EntityItem.getDespawnFadeAlpha` pulses opacity over the last fifth of
+/// the lifetime and leaves every other entity opaque.
+#[test]
+fn dropped_items_pulse_over_their_despawn_window() {
+    use crate::entities::despawn_fade_alpha;
+    assert_eq!(despawn_fade_alpha(9_000, 12_000, 0.9), 1.0);
+    assert_eq!(despawn_fade_alpha(9_600, 12_000, 0.0), 1.0, "window start");
+    assert_eq!(despawn_fade_alpha(5, -1, 0.5), 1.0, "negative lifetime");
+    assert!((despawn_fade_alpha(9_610, 12_000, 0.5) - 0.223_341_6).abs() < 1e-5);
+    assert!((despawn_fade_alpha(9_600, 12_000, 1.0) - 0.961_935).abs() < 1e-5);
+    assert!((despawn_fade_alpha(100, 100, 0.0) - 0.008_513_45).abs() < 1e-6);
+}

@@ -181,6 +181,8 @@ pub struct Player {
     pub sleep_pos: Option<BlockPos>,
     pub health: i32,
     pub(crate) invulnerable_ticks: u32,
+    /// `Mob.prevHealth`: the health before the last fresh hit (HUD-03).
+    pub prev_health: i32,
     /// `Entity.tickCount`, counted from when the player joined.
     pub(crate) tick_count: u32,
     /// `Entity.isSprinting()`, driven by `PlayerLocal.onLivingUpdate`.
@@ -196,6 +198,9 @@ pub struct Player {
     pub air_supply: i32,
     pub armor_points: i32,
     pub(crate) fire_ticks: u16,
+    /// `Entity.maxFireTicks`: the burn length last set, for the fire bar.
+    max_fire_ticks: u16,
+    fire_seen: u16,
     fire_contact_delay: u8,
     acid_exit_ticks: u8,
     skating: bool,
@@ -228,6 +233,8 @@ pub struct Player {
     healing: std::collections::BTreeMap<u16, (i32, u8)>,
     swing_tick: u8,
     equipped: Option<(u16, i16)>,
+    /// `ItemRenderer.lastSlot`.
+    equipped_slot: usize,
     last_damage: i32,
 }
 impl Player {
@@ -265,6 +272,7 @@ impl Player {
             sleep_pos: None,
             health: 20,
             invulnerable_ticks: 0,
+            prev_health: 0,
             tick_count: 0,
             sprinting: false,
             allow_sprinting: false,
@@ -275,6 +283,8 @@ impl Player {
             air_supply: 300,
             armor_points: 0,
             fire_ticks: 0,
+            max_fire_ticks: 0,
+            fire_seen: 0,
             fire_contact_delay: 0,
             acid_exit_ticks: 0,
             skating: false,
@@ -307,6 +317,7 @@ impl Player {
             healing: Default::default(),
             swing_tick: 0,
             equipped: None,
+            equipped_slot: 0,
             last_damage: 0,
         }
     }
@@ -441,6 +452,7 @@ impl Player {
             (amount - self.last_damage).max(0)
         } else {
             self.invulnerable_ticks = 20;
+            self.prev_health = self.health;
             amount
         };
         if actual > 0 {
@@ -476,6 +488,10 @@ impl Player {
         }
         self.dead
     }
+    /// `Mob.heartsFlashTime`.
+    pub fn hearts_flash_time(&self) -> u32 {
+        self.invulnerable_ticks
+    }
     pub(crate) fn remaining_healing(&self) -> i32 {
         self.queued_healing()
     }
@@ -509,14 +525,46 @@ impl Player {
             self.invulnerable_ticks = 10;
         }
     }
-    pub(crate) fn update_equip(&mut self, held: Option<crate::ItemStack>) {
+    /// `ItemRenderer.updateEquippedItem` (MODEL-13). Java compares stack objects: the
+    /// hand stays up when the same stack only gains wear or when another stack has the
+    /// same id and metadata. Without object identity, wear on a damageable item in the
+    /// same slot is the in-place change and every other metadata change is a new stack.
+    pub(crate) fn update_equip(
+        &mut self,
+        held: Option<crate::ItemStack>,
+        slot: usize,
+        damageable: bool,
+    ) {
+        let same = match (held, self.equipped) {
+            (None, None) => true,
+            (Some(now), Some((id, meta))) => {
+                now.id == id && (now.meta == meta || (damageable && slot == self.equipped_slot))
+            }
+            _ => false,
+        };
         let held = held.map(|s| (s.id, s.meta));
+        if same {
+            self.equipped = held;
+            self.equipped_slot = slot;
+        }
         self.prev_equip_progress = self.equip_progress;
-        let target = if held == self.equipped { 1.0 } else { 0.0 };
+        let target = if same { 1.0 } else { 0.0 };
         self.equip_progress += (target - self.equip_progress).clamp(-0.4, 0.4);
         if self.equip_progress < 0.1 {
             self.equipped = held;
+            self.equipped_slot = slot;
         }
+    }
+    /// The same item in the same slot with a different `meta`: the only case in
+    /// which `update_equip` needs to know whether the item is damageable.
+    pub(crate) fn equip_damage_changed(&self, now: crate::ItemStack, slot: usize) -> bool {
+        self.equipped
+            .is_some_and(|(id, meta)| id == now.id && meta != now.meta)
+            && slot == self.equipped_slot
+    }
+    /// `ItemRenderer.resetEquippedProgress`: the hand snaps down (`height = 0`).
+    pub(crate) fn reset_equip_progress(&mut self) {
+        self.equip_progress = 0.;
     }
     /// `Entity.move`'s walk accounting after a move by `moved`, for an entity that
     /// is neither sneaking nor riding: `walkDist` grows by 0.6 per horizontal block
@@ -783,6 +831,28 @@ impl Player {
         } else {
             self.air_supply = 300;
         }
+        self.track_fire();
+    }
+
+    /// Every Java site that raises `remainingFireTicks` also sets `maxFireTicks`.
+    pub(crate) fn track_fire(&mut self) {
+        if self.fire_ticks > self.fire_seen {
+            self.max_fire_ticks = self.fire_ticks;
+        }
+        self.fire_seen = self.fire_ticks;
+    }
+
+    /// `remainingFireTicks > 0`.
+    pub fn is_burning(&self) -> bool {
+        self.fire_ticks > 0
+    }
+
+    /// `HudComponentFireBar`: `(int)min(remaining / max * 20, 20)` half flames.
+    pub fn fire_bar(&self) -> i32 {
+        if self.fire_ticks == 0 || self.max_fire_ticks == 0 {
+            return 0;
+        }
+        (f32::from(self.fire_ticks) / f32::from(self.max_fire_ticks) * 20.).min(20.) as i32
     }
 
     fn fire_contact(&mut self, w: &World, body: Aabb, wet: bool, rained_on: bool) {
@@ -811,6 +881,7 @@ impl Player {
             self.fire_ticks = 0;
             self.fire_contact_delay = 20;
         }
+        self.track_fire();
     }
 
     fn update_crouch(&mut self, w: &World, sneak: bool) {

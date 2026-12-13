@@ -102,6 +102,35 @@ impl Sim {
         }
         self.inventory.select(hotbar_index as u8);
     }
+    /// `HudComponentHealthBar.getPotentialHealing`: the held food's healing, replaced by
+    /// the targeted edible block's (cake, pumpkin pie) when the ray hits one.
+    /// `HudComponentVehicleHealthBar`: the ridden mob's `(health, max health, flash)`.
+    /// Only the saddled pig carries a bar, and it has 10 health.
+    pub fn vehicle_health(&self) -> Option<(i32, i32, u8)> {
+        let id = self.mounted?;
+        let (health, flash) = self.entities.health_flash(id)?;
+        Some((health, 10, flash))
+    }
+
+    /// `Player.isUnderAcidOrWater`: whether the oxygen bar shows.
+    pub fn head_under_water_or_acid(&self) -> bool {
+        self.player.head_in_water_or_acid(&self.world)
+    }
+
+    pub fn potential_healing(&self) -> i32 {
+        let mut healing = self
+            .inventory
+            .held()
+            .map_or(0, |held| crate::inventory::food_healing(held.id));
+        if let Some(hit) = self.target() {
+            match self.world.block(hit.pos) {
+                CAKE => healing = 3,
+                PUMPKIN_PIE => healing = 5,
+                _ => {}
+            }
+        }
+        healing
+    }
     /// Item shown in first person and above the hotbar.
     pub fn displayed_item(&self) -> Option<ItemStack> {
         self.player

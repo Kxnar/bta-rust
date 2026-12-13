@@ -948,9 +948,13 @@ impl Sim {
             && input.use_pressed
             && !actor.is_some_and(|(id, kind)| self.use_actor(id, kind))
         {
+            let held_before = self.inventory.held();
+            let events_before = events.len();
+            let mut tile_used = false;
             if let Some(hit) = hit.filter(|_| actor.is_none()) {
                 if self.use_block(hit, &mut events) {
                     self.player.swing_arm();
+                    tile_used = true;
                 }
             } else if self.player.held_object.is_none()
                 && !self.launch_held()
@@ -970,6 +974,25 @@ impl Sim {
                     self.use_held_item();
                 }
             }
+            // `Minecraft.clickMouse` (MODEL-13): after a use on a tile, a surviving stack
+            // whose count changed snaps the hand down. After the use-on-nothing
+            // fallback, any changed or consumed stack does.
+            tile_used |= events[events_before..]
+                .iter()
+                .any(|event| matches!(event, SimEvent::BlockPlaced { .. }));
+            let held_after = self.inventory.held();
+            let changed = |a: Option<ItemStack>, b: Option<ItemStack>| {
+                a.map(|s| (s.id, s.count)) != b.map(|s| (s.id, s.count))
+            };
+            if let Some(before) = held_before
+                && if tile_used {
+                    held_after.is_some_and(|after| after.count != before.count)
+                } else {
+                    changed(held_before, held_after)
+                }
+            {
+                self.player.reset_equip_progress();
+            }
         }
         if events
             .iter()
@@ -987,7 +1010,13 @@ impl Sim {
                 self.command(cmd);
             }
         }
-        self.player.update_equip(self.displayed_item());
+        let displayed = self.displayed_item();
+        // The registry lookup runs only when the held stack's damage changed.
+        let slot = self.inventory.active_slot_index();
+        let damageable = displayed.is_some_and(|d| {
+            self.player.equip_damage_changed(d, slot) && self.item_max_damage(d.id) > 0
+        });
+        self.player.update_equip(displayed, slot, damageable);
         // `Entity.move` only counts walking (and steps) while not sneaking or riding.
         let riding = self.mounted.is_some() || self.seated.is_some() || self.player.sleeping;
         if !riding && !(input.sneak || self.player.crouched) {
