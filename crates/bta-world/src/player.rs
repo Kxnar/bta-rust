@@ -212,6 +212,8 @@ pub struct Player {
     healing: std::collections::BTreeMap<u16, (i32, u8)>,
     swing_tick: u8,
     equipped: Option<(u16, i16)>,
+    /// `ItemRenderer.lastSlot`.
+    equipped_slot: usize,
     last_damage: i32,
 }
 impl Player {
@@ -290,6 +292,7 @@ impl Player {
             healing: Default::default(),
             swing_tick: 0,
             equipped: None,
+            equipped_slot: 0,
             last_damage: 0,
         }
     }
@@ -479,14 +482,39 @@ impl Player {
             self.invulnerable_ticks = 10;
         }
     }
-    pub(crate) fn update_equip(&mut self, held: Option<crate::ItemStack>) {
+    /// `ItemRenderer.updateEquippedItem` (MODEL-13). Java compares stack objects: the
+    /// hand stays up when the same stack only gains wear or when another stack has the
+    /// same id and metadata. Without object identity, wear on a damageable item in the
+    /// same slot is the in-place change and every other metadata change is a new stack.
+    pub(crate) fn update_equip(
+        &mut self,
+        held: Option<crate::ItemStack>,
+        slot: usize,
+        damageable: bool,
+    ) {
+        let same = match (held, self.equipped) {
+            (None, None) => true,
+            (Some(now), Some((id, meta))) => {
+                now.id == id && (now.meta == meta || (damageable && slot == self.equipped_slot))
+            }
+            _ => false,
+        };
         let held = held.map(|s| (s.id, s.meta));
+        if same {
+            self.equipped = held;
+            self.equipped_slot = slot;
+        }
         self.prev_equip_progress = self.equip_progress;
-        let target = if held == self.equipped { 1.0 } else { 0.0 };
+        let target = if same { 1.0 } else { 0.0 };
         self.equip_progress += (target - self.equip_progress).clamp(-0.4, 0.4);
         if self.equip_progress < 0.1 {
             self.equipped = held;
+            self.equipped_slot = slot;
         }
+    }
+    /// `ItemRenderer.resetEquippedProgress`: the hand snaps down (`height = 0`).
+    pub(crate) fn reset_equip_progress(&mut self) {
+        self.equip_progress = 0.;
     }
     /// `Entity.move`'s walk accounting after a move by `moved`, for an entity that
     /// is neither sneaking nor riding: `walkDist` grows by 0.6 per horizontal block

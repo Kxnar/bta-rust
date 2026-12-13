@@ -63,6 +63,8 @@ pub struct EntityRenderState<K = EntityKind> {
     pub skin_variant: u8,
     /// Chicken wing phase (radians) and amplitude, interpolated independently.
     pub chicken_flap: [f32; 2],
+    /// `EntityItem.getDespawnFadeAlpha` (MODEL-06); 1 for everything else.
+    pub fade_alpha: f32,
 }
 fn mob_movement_scale(world: &World, position: DVec3, grounded: bool) -> f32 {
     if grounded {
@@ -112,6 +114,7 @@ impl<K> EntityRenderState<K> {
             render_radius: self.render_radius,
             skin_variant: self.skin_variant,
             chicken_flap: self.chicken_flap,
+            fade_alpha: self.fade_alpha,
         }
     }
 }
@@ -444,9 +447,13 @@ impl Entities {
         &self,
         partial: f32,
     ) -> impl Iterator<Item = (EntityRenderState, &Compound)> + '_ {
-        self.list
-            .iter()
-            .map(move |e| (e.sample_with_radius(partial, e.bounds(), 1.), &e.original))
+        self.list.iter().map(move |e| {
+            let mut pose = e.sample_with_radius(partial, e.bounds(), 1.);
+            if matches!(e.state.kind, EntityKind::Dropped(_)) {
+                pose.fade_alpha = despawn_fade_alpha(e.age, e.lifetime, partial.clamp(0., 1.));
+            }
+            (pose, &e.original)
+        })
     }
     pub fn interpolated_hostiles(
         &self,
@@ -647,6 +654,33 @@ impl<K: Clone> Entity<K> {
         p
     }
 }
+/// `EntityItem.getDespawnFadeTicks`.
+fn despawn_fade_ticks(lifetime: i32) -> i32 {
+    if lifetime <= 0 {
+        0
+    } else {
+        (lifetime.wrapping_mul(2400) / 12000).max(1)
+    }
+}
+
+/// `EntityItem.getDespawnFadeAlpha` (MODEL-06): opacity pulses over the last fifth of
+/// the lifetime.
+pub(crate) fn despawn_fade_alpha(age: u32, lifetime: i32, partial: f32) -> f32 {
+    if lifetime < 0 {
+        return 1.;
+    }
+    let adjusted = age as f32 + partial;
+    let window = despawn_fade_ticks(lifetime);
+    let start = (lifetime - window) as f32;
+    if adjusted <= start {
+        return 1.;
+    }
+    let elapsed = adjusted - start;
+    let to_death = 1. - elapsed / window as f32;
+    let period = 6.8 + 1.2 * f64::from(to_death);
+    (0.5 + 0.5 * (f64::from(elapsed) * std::f64::consts::PI / period).cos()) as f32
+}
+
 /// The end of `EntityItem.tick`: an item goes once its fade has blinked out, or 20
 /// ticks after its lifetime at the latest.
 pub(crate) fn item_expired(age: u32, lifetime: i32) -> bool {
@@ -656,13 +690,7 @@ pub(crate) fn item_expired(age: u32, lifetime: i32) -> bool {
     if lifetime == 0 || i64::from(age) >= i64::from(lifetime) + 20 {
         return true;
     }
-    // EntityItem.getDespawnFadeAlpha at partial tick 0.
-    let window = (lifetime.wrapping_mul(2400) / 12000).max(1);
-    let elapsed = age as f32 - (lifetime - window) as f32;
-    let to_death = 1. - elapsed / window as f32;
-    let period = 6.8 + 1.2 * f64::from(to_death);
-    let alpha = (0.5 + 0.5 * (f64::from(elapsed) * std::f64::consts::PI / period).cos()) as f32;
-    alpha <= 0.01
+    despawn_fade_alpha(age, lifetime, 0.) <= 0.01
 }
 impl<K> Entity<K> {
     fn new(id: u64, kind: K, position: DVec3, velocity: DVec3) -> Self {
@@ -688,6 +716,7 @@ impl<K> Entity<K> {
                 render_radius: 64.,
                 skin_variant: 0,
                 chicken_flap: [0.; 2],
+                fade_alpha: 1.,
             },
             previous: None,
             velocity,

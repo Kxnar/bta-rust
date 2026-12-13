@@ -12,7 +12,7 @@ use crate::{
 use bta_assets::{CubeUv, EntityGeoLibrary, PreparedAssets, RgbaImage};
 use bta_world::entities::EntityRenderState;
 use glam::{Mat4, Vec3};
-pub(crate) use pose::{player_item_attachment, skeleton_bow_pose};
+pub(crate) use pose::{GIANT_SCALE, player_item_attachment, skeleton_bow_pose};
 use std::{collections::BTreeMap, f32::consts::PI, ops::Range};
 
 pub(crate) fn pivot_rotation(p: Vec3, angles: Vec3) -> Mat4 {
@@ -429,6 +429,14 @@ impl Models {
             EntityAppearance::ArmoredZombie => simple(
                 self,
                 "zombie.armored",
+                AnimKind::Biped {
+                    zombie: true,
+                    sneaking: false,
+                },
+            ),
+            EntityAppearance::Giant => simple(
+                self,
+                "zombie",
                 AnimKind::Biped {
                     zombie: true,
                     sneaking: false,

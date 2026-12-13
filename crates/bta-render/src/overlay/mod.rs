@@ -428,6 +428,7 @@ pub(crate) fn build(
     }
     let outline_end = out.len() as u32;
 
+    let mut fading: Vec<OverlayVertex> = Vec::new();
     for e in &world.entities {
         if let EntityAppearance::Dropped(stack) = e.kind {
             let p = e.position.as_vec3();
@@ -460,6 +461,7 @@ pub(crate) fn build(
                 _ => 4,
             };
             let mut rng = bta_core::rng::JavaRandom::new(187);
+            let drawn_from = out.len();
             for i in 0..copies {
                 let offset = if i == 0 {
                     Vec3::ZERO
@@ -502,6 +504,14 @@ pub(crate) fn build(
                         },
                     );
                 }
+            }
+            // MODEL-06: a fading item is alpha-blended (`EntityRendererItem.render`).
+            if e.fade_alpha < 1. {
+                let mut faded: Vec<OverlayVertex> = out.drain(drawn_from..).collect();
+                for v in &mut faded {
+                    v.color[3] = (f32::from(v.color[3]) * e.fade_alpha.clamp(0., 1.)).round() as u8;
+                }
+                fading.extend(faded);
             }
         }
     }
@@ -604,6 +614,7 @@ pub(crate) fn build(
         held_item(cache, sample_light, ctx, atlas, out);
     }
     let hand_end = out.len() as u32;
+    out.append(&mut fading);
     if effects.entity_shadows {
         shadows(out, ctx, sample_light);
     }
