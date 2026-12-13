@@ -82,6 +82,9 @@ impl Overworld {
             floes: ice::Floes::new(seed),
         }
     }
+    pub(super) fn climate(&self, c: &mut ChunkData) {
+        self.climate.fill(c);
+    }
     pub(crate) fn fill(&self, c: &mut ChunkData, height: usize, seed: i64, seed_viewer: bool) {
         let biomes = self.climate.fill(c);
         if let Some(terrain) = &self.classic {
@@ -285,11 +288,17 @@ impl Overworld {
                             .map(|v| (v[x + z] + r.next_double() * 0.5) as i32)
                     };
                 let defaults = biomes::surface(biome);
-                let (mut top, mut fill) = defaults;
+                // GEN-19: the materials stay unset until the column has passed some air, and
+                // Java ignores writes of unset materials.
+                const UNSET: u16 = u16::MAX;
+                let (mut top, mut fill) = (UNSET, UNSET);
                 let mut left = -1;
                 for y in (0..height as i32).rev() {
                     let id = c.get_block(x, y as usize, z);
                     if id == AIR {
+                        if top == UNSET || fill == UNSET {
+                            (top, fill) = defaults;
+                        }
                         left = -1;
                         continue;
                     }
@@ -371,7 +380,9 @@ impl Overworld {
                             STONE
                         }
                     };
-                    put(c, x, y as usize, z, block);
+                    if block != UNSET {
+                        put(c, x, y as usize, z, block);
+                    }
                 }
             }
         }

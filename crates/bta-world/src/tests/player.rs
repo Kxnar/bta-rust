@@ -308,7 +308,7 @@ fn huge_entity_motion_is_zeroed_and_large_sweeps_stop() {
         ("Motion", doubles([1e9, -3., -10.000_001])),
     ]);
     assert!(sim.entities.load(&entity));
-    let records = sim.entities.records();
+    let records = sim.entities.records(None);
     let saved = &records[&ChunkPos::default()][0];
     assert_eq!(
         crate::save_state::vector(saved, "Motion"),

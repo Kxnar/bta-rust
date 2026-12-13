@@ -9,9 +9,9 @@ use bta_core::{
 pub struct BlastFurnace {
     /// Left ingredient, right ingredient, fuel, result.
     pub slots: [Option<ItemStack>; 4],
-    pub burn_ticks: u16,
-    pub max_burn_ticks: u16,
-    pub cook_ticks: u16,
+    pub burn_ticks: i16,
+    pub max_burn_ticks: i16,
+    pub cook_ticks: i16,
 }
 
 impl BlastFurnace {
@@ -43,7 +43,7 @@ impl BlastFurnace {
         .then_some(out)
     }
     pub fn tick(&mut self, reg: &RegistryBundle) {
-        self.burn_ticks = self.burn_ticks.saturating_sub(1);
+        self.burn_ticks -= i16::from(self.burn_ticks > 0);
         let Some(mut item) = self.recipe(reg) else {
             self.cook_ticks = 0;
             return;
@@ -51,18 +51,18 @@ impl BlastFurnace {
         if self.burn_ticks == 0
             && let Some(fuel) = self.slots[2]
         {
-            self.burn_ticks = Self::fuel_ticks(fuel.id);
+            self.burn_ticks = Self::fuel_ticks(fuel.id) as i16;
             self.max_burn_ticks = self.burn_ticks;
             if self.burn_ticks > 0 {
                 consume(&mut self.slots[2], 1);
             }
         }
-        if self.burn_ticks == 0 {
+        if self.burn_ticks <= 0 {
             self.cook_ticks = 0;
             return;
         }
-        self.cook_ticks = self.cook_ticks.saturating_add(1);
-        if self.cook_ticks >= 100 {
+        self.cook_ticks = self.cook_ticks.wrapping_add(1);
+        if self.cook_ticks == 100 {
             self.cook_ticks = 0;
             consume(&mut self.slots[0], 1);
             consume(&mut self.slots[1], 1);
@@ -76,9 +76,9 @@ impl BlastFurnace {
 pub struct Trommel {
     /// Four sieve inputs followed by the fuel slot.
     pub slots: [Option<ItemStack>; 5],
-    pub burn_ticks: u16,
-    pub max_burn_ticks: u16,
-    pub cook_ticks: u16,
+    pub burn_ticks: i16,
+    pub max_burn_ticks: i16,
+    pub cook_ticks: i16,
     pub next_input: u8,
 }
 impl Trommel {
@@ -95,7 +95,7 @@ impl Trommel {
     }
 
     pub(crate) fn advance(&mut self, reg: &RegistryBundle) -> Option<usize> {
-        self.burn_ticks = self.burn_ticks.saturating_sub(1);
+        self.burn_ticks -= i16::from(self.burn_ticks > 0);
         self.next_input %= 4;
         if self.recipe(reg).is_none() {
             self.next_input = (self.next_input + 1) % 4;
@@ -105,10 +105,10 @@ impl Trommel {
             return None;
         };
         if self.burn_ticks == 0 {
-            self.burn_ticks = ignite_fuel(reg, &mut self.slots[4]);
+            self.burn_ticks = ignite_fuel(reg, &mut self.slots[4]) as i16;
             self.max_burn_ticks = self.burn_ticks;
         }
-        if self.burn_ticks == 0 {
+        if self.burn_ticks <= 0 {
             self.cook_ticks = 0;
             return None;
         }

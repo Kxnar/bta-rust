@@ -1,6 +1,7 @@
 mod audio_pack;
 mod entities;
 mod feedback;
+mod imports;
 mod interaction;
 mod inventory;
 mod machines;
@@ -24,10 +25,24 @@ use std::sync::Arc;
 fn p(x: i32, y: i32, z: i32) -> BlockPos {
     BlockPos { x, y, z }
 }
+/// A flat world of one chunk, where entities do not tick.
 fn flat() -> World {
     let mut w = World::new(12345, WorldType::Flat);
     w.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
     w
+}
+/// Chunk (0, 0) and the two rings around it, which its entities need to tick.
+fn flat_area() -> World {
+    let mut w = flat();
+    load_rings(&mut w);
+    w
+}
+pub(crate) fn load_rings(w: &mut World) {
+    for x in -2..=2 {
+        for z in -2..=2 {
+            w.ensure_chunk(ChunkPos { x, z }).unwrap();
+        }
+    }
 }
 fn item(id: u16, name: &str) -> ItemDef {
     ItemDef {

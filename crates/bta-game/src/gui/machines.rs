@@ -67,9 +67,9 @@ impl MachineKind {
 pub(crate) struct Machine {
     pub(crate) kind: MachineKind,
     pub(crate) slots: Vec<Option<ItemStack>>,
-    pub(crate) burn_ticks: u16,
-    pub(crate) max_burn_ticks: u16,
-    pub(crate) cook_ticks: u16,
+    pub(crate) burn_ticks: i16,
+    pub(crate) max_burn_ticks: i16,
+    pub(crate) cook_ticks: i16,
 }
 
 impl Machine {
@@ -163,7 +163,7 @@ impl Machine {
             self.max_burn_ticks
         };
         let flame = (self.burn_ticks > 0)
-            .then(|| (u32::from(self.burn_ticks) * 12 / u32::from(duration)) as f32);
+            .then(|| (i32::from(self.burn_ticks) * 12 / i32::from(duration)) as f32);
         let frame = (self.cook_fraction() * 8.) as u8 % 4;
         (flame, f32::from(frame))
     }

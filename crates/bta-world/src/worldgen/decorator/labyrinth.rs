@@ -28,7 +28,7 @@ struct Labyrinth<'a, 'w> {
 pub(super) fn attempt(c: &mut Area, r: &mut JavaRandom, hell: bool) {
     let x = 8 + r.next_int_bounded(16);
     let z = 8 + r.next_int_bounded(16);
-    let mut y = height_value(c, x, z, 256) - (2 + r.next_int_bounded(2));
+    let mut y = height_value(c, x, z) - (2 + r.next_int_bounded(2));
     if r.next_int_bounded(if hell { 10 } else { 5 }) == 0 {
         y -= 30 + r.next_int_bounded(10);
     }
@@ -157,7 +157,7 @@ impl Labyrinth<'_, '_> {
     }
     fn trap(&mut self, p: IVec3, dy: i32, hollow: bool, face: u8) {
         if dy == 0 && !hollow && self.r.next_int_bounded(32) == 0 {
-            self.c.put(p, 500, face);
+            self.c.put_notify(p, 500, face);
             self.dispenser(p - IVec3::Y, face);
         } else if dy == -1 && hollow && self.r.next_int_bounded(64) == 0 {
             self.floor_trap(p);

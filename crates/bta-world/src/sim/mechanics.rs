@@ -603,6 +603,58 @@ impl Sim {
             self.schedule_tick(p, 542, base + 20);
         }
     }
+    /// `BlockTags.EXTENDS_MOTION_SENSOR_RANGE`.
+    fn extends_sensor(&self, q: BlockPos) -> bool {
+        let id = self.world.block(q);
+        matches!(id, 190 | 192)
+            || self
+                .registry
+                .block_props(id)
+                .is_some_and(|b| b.tags.iter().any(|k| k == "EXTENDS_MOTION_SENSOR_RANGE"))
+    }
+    /// `TileEntitySensor.heldTick`: whether the sensor a player carries sees any
+    /// other entity. It measures from the player's feet.
+    pub(super) fn held_sensor_sees(&self, meta: u8) -> bool {
+        let Some(&d) = Direction::ALL.get(usize::from(meta & 7)) else {
+            return false;
+        };
+        let feet = self.player.position;
+        let step = BlockPos { x: 0, y: 0, z: 0 }.offset(d);
+        let step = DVec3::new(step.x as f64, step.y as f64, step.z as f64);
+        // MathHelper.round: truncate, then go up past one half.
+        let round = |v: f64| v as i32 + i32::from(v > f64::from(v as i32) + 0.5);
+        let cell = |i: i32| {
+            let p = feet + step * f64::from(i);
+            BlockPos {
+                x: round(p.x),
+                y: round(p.y),
+                z: round(p.z),
+            }
+        };
+        let limit = if self.extends_sensor(cell(1)) { 8 } else { 4 };
+        let range = (1..=limit)
+            .find(|&i| {
+                let q = cell(i);
+                self.world.blocks.is_opaque(self.world.block(q)) && !self.extends_sensor(q)
+            })
+            .map_or(limit, |i| i - 1);
+        if range == 0 {
+            return false;
+        }
+        let (a, b) = (feet + step, feet + step * f64::from(range));
+        let (min, max) = (a.min(b), a.max(b) + DVec3::ONE);
+        let area = Aabb {
+            min_x: min.x,
+            min_y: min.y,
+            min_z: min.z,
+            max_x: max.x,
+            max_y: max.y,
+            max_z: max.z,
+        };
+        self.entities
+            .trigger_bounds(true)
+            .any(|b| b.intersects(&area))
+    }
     pub(super) fn update_sensors(&mut self) {
         for p in self.world.triggers.iter().copied().collect::<Vec<_>>() {
             let id = self.world.block(p);
@@ -629,15 +681,7 @@ impl Sim {
                     continue;
                 };
                 let first = p.offset(d);
-                let extender = |q| {
-                    matches!(self.world.block(q), 190 | 192)
-                        || self
-                            .registry
-                            .block_props(self.world.block(q))
-                            .is_some_and(|b| {
-                                b.tags.iter().any(|k| k == "EXTENDS_MOTION_SENSOR_RANGE")
-                            })
-                };
+                let extender = |q| self.extends_sensor(q);
                 let mut last = p;
                 for _ in 0..if extender(first) { 8 } else { 4 } {
                     let q = last.offset(d);

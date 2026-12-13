@@ -79,10 +79,14 @@ impl HeldObject {
             return None;
         }
         let block = u16::try_from(tag.get_int("block")?).ok()?;
+        let mut entity = tag.get("entity").cloned();
+        if let Some(Tag::Compound(fields)) = &mut entity {
+            crate::legacy_items::convert_basket(fields);
+        }
         (1..=0x3fff).contains(&block).then(|| Self {
             block,
             meta: tag.get_short("meta").unwrap_or(0) as u8,
-            entity: tag.get("entity").cloned(),
+            entity,
         })
     }
 
@@ -233,6 +237,8 @@ pub struct Player {
     pub sleeping: bool,
     pub sleep_ticks: u16,
     pub sleep_pos: Option<BlockPos>,
+    /// `Player.hurt` reached a sleeper; the `Sim` runs `wakeUpPlayer`.
+    pub(crate) startled: bool,
     pub health: i32,
     pub(crate) invulnerable_ticks: u32,
     /// `Mob.prevHealth`: the health before the last fresh hit (HUD-03).
@@ -343,6 +349,7 @@ impl Player {
             sleeping: false,
             sleep_ticks: 0,
             sleep_pos: None,
+            startled: false,
             health: 20,
             invulnerable_ticks: 0,
             prev_health: 0,
@@ -529,9 +536,7 @@ impl Player {
     }
     fn hurt_in_environment(&mut self, w: &World, amount: i32, armor_kind: Option<usize>) {
         // Player.hurt wakes before armor and hurt cooldown are evaluated.
-        if self.sleeping && !self.gamemode.invulnerable() && !self.dead {
-            self.sleeping = false;
-        }
+        self.startled |= self.sleeping && !self.gamemode.invulnerable() && !self.dead;
         if !self.dead && !self.gamemode.invulnerable() && amount > 0 {
             self.stat_events.damage_taken += i64::from(amount);
         }
@@ -539,6 +544,20 @@ impl Player {
             // Mob.onDeath chooses the message before Player.onDeath shrinks the body.
             self.death_message = Some(self.environment_death_key(w));
             self.begin_death(None, false);
+        }
+    }
+    /// `Entity.thunderHit`: five fire damage, then one step towards burning.
+    pub(crate) fn thunder_hit(&mut self, w: &World) {
+        self.hurt_in_environment(w, 5, Some(2));
+        if self.fire_ticks > 0 {
+            self.fire_ticks = self.fire_ticks.saturating_add(1);
+        } else if self.fire_contact_delay > 0 {
+            self.fire_contact_delay -= 1;
+            if self.fire_contact_delay == 0 {
+                self.fire_ticks = 300;
+            }
+        } else {
+            self.fire_ticks = 1;
         }
     }
     fn environment_death_key(&self, w: &World) -> &'static str {

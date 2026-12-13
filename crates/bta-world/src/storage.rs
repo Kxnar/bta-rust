@@ -36,8 +36,43 @@ struct AsyncQueue {
     closed: bool,
 }
 
-#[derive(Default)]
+/// `LevelStorageBase.lockSession`: opening a save stamps `session.lock`, and
+/// every later write first checks that the stamp is still this session's
+/// (SAVE-39). Handles opened within this process share one stamp.
+struct SessionLock {
+    path: PathBuf,
+    token: i64,
+}
+
+impl SessionLock {
+    fn acquire(root: &Path) -> io::Result<Self> {
+        let path = root.join("session.lock");
+        let token = unix_millis();
+        fs::write(&path, token.to_be_bytes())?;
+        Ok(Self { path, token })
+    }
+    fn check(&self) -> io::Result<()> {
+        let held = fs::read(&self.path)
+            .ok()
+            .and_then(|bytes| bytes.first_chunk().copied().map(i64::from_be_bytes))
+            .ok_or_else(|| io::Error::other("Failed to check session lock, aborting"))?;
+        if held != self.token {
+            return Err(io::Error::other(
+                "The save is being accessed from another location, aborting",
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn unix_millis() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
+
 struct SaveGateInner {
+    session: SessionLock,
     io: RwLock<()>,
     regions: Mutex<HashMap<(i32, i32, i32), RegionFile>>,
     async_q: Mutex<AsyncQueue>,
@@ -53,6 +88,7 @@ impl SaveGateInner {
         chunks: impl IntoIterator<Item = T>,
     ) -> io::Result<()> {
         let _guard = self.io.write();
+        self.session.check()?;
         let mut cache = self.regions.lock();
         let key = (dim, x, z);
         // Bound the number of open files as the player visits new regions.
@@ -82,13 +118,24 @@ impl SaveGateInner {
     }
 }
 
-#[derive(Default)]
 struct SaveGate {
     inner: Arc<SaveGateInner>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 impl SaveGate {
+    fn open(root: &Path) -> io::Result<Self> {
+        Ok(Self {
+            inner: Arc::new(SaveGateInner {
+                session: SessionLock::acquire(root)?,
+                io: Default::default(),
+                regions: Default::default(),
+                async_q: Default::default(),
+                cv: Default::default(),
+            }),
+            worker: Default::default(),
+        })
+    }
     fn ensure_worker(&self) {
         let mut slot = self.worker.lock();
         if slot.is_some() {
@@ -179,7 +226,7 @@ fn save_gate(path: &Path) -> io::Result<Arc<SaveGate>> {
         return Ok(gate);
     }
     gates.retain(|_, g| g.strong_count() > 0);
-    let gate = Arc::new(SaveGate::default());
+    let gate = Arc::new(SaveGate::open(&key)?);
     gates.insert(key, Arc::downgrade(&gate));
     Ok(gate)
 }
@@ -206,6 +253,15 @@ impl WorldStorage {
     }
     pub fn open_dimension(path: impl AsRef<Path>, dim: i32) -> io::Result<Self> {
         let root = path.as_ref().to_owned();
+        let level = LevelData::from_world_dir(&root)?;
+        // Chunks older than this hold byte block IDs, which Java converts
+        // before loading. Reading them unconverted would erase the terrain.
+        if level.version < 19133 {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("save version {} must be converted first", level.version),
+            ));
+        }
         let dim = Self::stored_dimension(&root, dim)?;
         let mut dimension = DimensionData::from_world_dir(&root, dim)?;
         // Java `DimensionData.fromCompoundTag` replaces an unregistered type
@@ -220,7 +276,7 @@ impl WorldStorage {
         }
         Ok(Self {
             io_gate: save_gate(&root)?,
-            level: LevelData::from_world_dir(&root)?,
+            level,
             dimension,
             root,
             dim,
@@ -252,25 +308,18 @@ impl WorldStorage {
                 && !dir.join("dimension.dat_old").try_exists()?
             {
                 fs::create_dir_all(dir.join("region"))?;
-                let kind = Self::nether_kind(self.dimension.world_type.parse()?);
-                let record = Self::new_dimension(self.level.random_seed, kind)?;
+                let kind = linked_nether(self.dimension.world_type.parse::<WorldType>()?);
+                let record = Self::new_dimension(kind)?;
                 write_metadata(&dir, "dimension.dat", &record.to_nbt())?;
             }
         }
         Self::open_dimension(&self.root, dim)
     }
-    fn nether_kind(kind: WorldType) -> WorldType {
-        match kind {
-            WorldType::OverworldSkyblock => WorldType::NetherSkyblock,
-            WorldType::OverworldBeta173 => WorldType::NetherBeta173,
-            _ => WorldType::Nether,
-        }
-    }
-    fn new_dimension(seed: i64, kind: WorldType) -> io::Result<DimensionData> {
+    fn new_dimension(kind: WorldType) -> io::Result<DimensionData> {
         let blank = NbtTag::compound([("Data", NbtTag::Compound(Default::default()))]);
         let mut data = DimensionData::from_nbt(&blank)?;
         data.world_type = kind.key().into();
-        data.weather = crate::WeatherManager::new(seed, kind).saved();
+        data.weather = crate::WeatherManager::new(kind).saved();
         Ok(data)
     }
     pub fn create(
@@ -305,17 +354,10 @@ impl WorldStorage {
         level.level_name = name.into();
         level.random_seed = seed;
         level.time = creation_time(kind);
-        let mut dimension = Self::new_dimension(seed, kind)?;
+        let mut dimension = Self::new_dimension(kind)?;
         let dim = kind.dimension();
         if dim == 0 {
             dimension.dimension_settings = settings.overworld_settings;
-            if !settings.nether_settings.is_empty() {
-                let dir = root.join("dimensions/1");
-                fs::create_dir_all(dir.join("region"))?;
-                let mut nether = Self::new_dimension(seed, Self::nether_kind(kind))?;
-                nether.dimension_settings = settings.nether_settings;
-                write_metadata(&dir, "dimension.dat", &nether.to_nbt())?;
-            }
         }
         if dim != 0 {
             let home = root.join("dimensions/0");
@@ -323,7 +365,7 @@ impl WorldStorage {
             write_metadata(
                 &home,
                 "dimension.dat",
-                &Self::new_dimension(seed, WorldType::OverworldDefault)?.to_nbt(),
+                &Self::new_dimension(WorldType::OverworldDefault)?.to_nbt(),
             )?;
             level.player = Some([("Dimension".into(), NbtTag::Int(dim))].into());
         }
@@ -336,6 +378,19 @@ impl WorldStorage {
         };
         fs::create_dir_all(s.dim_dir().join("region"))?;
         s.save_metadata()?;
+        // Minecraft.createAndStartWorld writes a header for every dimension, so
+        // the linked types are known before the first visit (SAVE-38).
+        if dim == 0 {
+            let mut nether = Self::new_dimension(linked_nether(kind))?;
+            let mut drift = nether.clone();
+            nether.dimension_settings = settings.nether_settings;
+            drift.world_type = "minecraft:drift.default".into();
+            for (id, header) in [(1, nether), (2, drift)] {
+                let dir = s.root.join("dimensions").join(id.to_string());
+                fs::create_dir_all(&dir)?;
+                write_metadata(&dir, "dimension.dat", &header.to_nbt())?;
+            }
+        }
         Ok(s)
     }
     fn player_name(&self) -> io::Result<Option<String>> {
@@ -371,6 +426,7 @@ impl WorldStorage {
     }
     pub(crate) fn save_player(&mut self, tag: NbtTag) -> io::Result<()> {
         let _guard = self.io_gate.inner.io.write();
+        self.io_gate.inner.session.check()?;
         if let Some(name) = self.player_name()? {
             let dir = self.root.join("players");
             fs::create_dir_all(&dir)?;
@@ -408,7 +464,9 @@ impl WorldStorage {
             let (_, t) = RegionFile::open_readonly(self.region((p.x >> 5, p.z >> 5)))?
                 .read_chunk_nbt(p.x, p.z)?;
             let mut c = ChunkData::from_nbt(&t)?;
-            let no_height_map = t.get("Level").and_then(|l| l.get("HeightMap")).is_none();
+            let no_height_map = t
+                .get("Level")
+                .is_none_or(|l| l.get_short_array("HeightMap").is_none());
             tracing::trace!(x = p.x, z = p.z, "read region chunk");
             // ChunkLoaderRegion.loadChunk relocates a chunk whose embedded
             // coordinates disagree with its region slot (SAVE-31).
@@ -501,16 +559,14 @@ impl WorldStorage {
     pub fn save_metadata(&self) -> io::Result<()> {
         self.io_gate.flush()?;
         let _guard = self.io_gate.inner.io.write();
+        self.io_gate.inner.session.check()?;
         write_metadata(&self.dim_dir(), "dimension.dat", &self.dimension.to_nbt())?;
         // LevelData.serialize writes System.currentTimeMillis() (SAVE-11).
         let mut level = self.level.to_nbt();
         if let NbtTag::Compound(root) = &mut level
             && let Some(NbtTag::Compound(data)) = root.get_mut("Data")
         {
-            let now = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_millis() as i64);
-            data.insert("LastPlayed".into(), NbtTag::Long(now));
+            data.insert("LastPlayed".into(), NbtTag::Long(unix_millis()));
         }
         write_metadata(&self.root, "level.dat", &level)
     }
@@ -531,6 +587,15 @@ fn write_metadata(dir: &Path, name: &str, tag: &NbtTag) -> io::Result<()> {
     #[cfg(unix)]
     fs::File::open(dir)?.sync_all()?;
     Ok(())
+}
+
+/// `WorldTypeGroups.Group.get(Dimension.NETHER)`.
+const fn linked_nether(overworld: WorldType) -> WorldType {
+    match overworld {
+        WorldType::OverworldSkyblock => WorldType::NetherSkyblock,
+        WorldType::OverworldBeta173 => WorldType::NetherBeta173,
+        _ => WorldType::Nether,
+    }
 }
 
 /// `WorldType.onWorldCreation` for the created dimension's type: the base type

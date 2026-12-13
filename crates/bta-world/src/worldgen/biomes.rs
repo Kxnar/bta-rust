@@ -1,5 +1,6 @@
 use super::ChunkData;
 use crate::ids::*;
+use bta_core::chunk::ChunkSection;
 use bta_core::noise::{FractalNoise2D, SimplexNoise};
 pub(crate) const RAINFOREST: i8 = 33;
 pub(crate) const SWAMPLAND: i8 = 37;
@@ -67,6 +68,27 @@ fn key(id: i8) -> &'static str {
         CAATINGA_PLAINS => "minecraft:overworld.caatinga.plains",
         _ => unreachable!("provider returned an unregistered biome"),
     }
+}
+/// Whether `Registries.BIOMES` of the pinned client holds this key.
+pub(crate) fn is_registered(name: &str) -> bool {
+    const NETHER: [&str; 9] = [
+        "crag",
+        "volcanic_islands",
+        "sulfur_pools",
+        "crystal_plains",
+        "crystal_forest",
+        "old_world",
+        "old_world.desert",
+        "shelf",
+        "legacy.hell",
+    ];
+    if name == "minecraft:drift.drift" {
+        return true;
+    }
+    if let Some(nether) = name.strip_prefix("minecraft:nether.") {
+        return NETHER.contains(&nether);
+    }
+    (BIRCH_FOREST..=TUNDRA).any(|id| key(id) == name)
 }
 const RANGES: &[(i8, [f64; 6])] = &[
     (GLACIER, [0.0, 0.3, 0.0, 0.01, 0.0, 1.0]),
@@ -228,6 +250,25 @@ fn lookup(t: f64, h: f64, v: f64) -> i8 {
         })
         .expect("complete biome ranges")
         .0
+}
+/// Biomes of an omitted section. Generated sections repeat one biome map through the whole
+/// column, so GEN-18 takes it from the closest stored section, below first.
+pub(crate) fn omitted_section<S: std::ops::Deref<Target = ChunkSection>>(
+    sections: &[Option<S>; 16],
+    y: usize,
+) -> [i8; 512] {
+    let (below, above) = sections.split_at(y);
+    let (layer, section) = match below.iter().rev().flatten().next() {
+        Some(s) => (256, s),
+        None => match above.iter().flatten().next() {
+            Some(s) => (0, s),
+            None => return [-1; 512],
+        },
+    };
+    let mut map = [0; 512];
+    map[..256].copy_from_slice(&section.biome_map[layer..layer + 256]);
+    map.copy_within(..256, 256);
+    map
 }
 pub(super) fn store(c: &mut ChunkData, ids: &[i8; 256]) {
     let mut map = [0i8; 512];

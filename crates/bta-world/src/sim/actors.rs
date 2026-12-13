@@ -696,6 +696,7 @@ mod targeting_tests {
     #[test]
     fn fishing_reel_wears_rod_and_switching_items_removes_the_hook() {
         let mut sim = at_eye();
+        crate::tests::load_rings(&mut sim.world);
         sim.inventory.slots[0] = Some(ItemStack::new(FISHING_ROD, 1));
         assert!(sim.launch_held());
         let hook = sim

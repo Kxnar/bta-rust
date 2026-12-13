@@ -5,6 +5,7 @@ pub(crate) use combat::WolfVoice;
 pub use combat::{DebugOutline, EntitySound};
 mod extended;
 mod interact;
+mod lifecycle;
 mod living;
 mod passive;
 mod pushing;
@@ -212,6 +213,13 @@ struct Entity<K = EntityKind> {
     pending_fizz: Option<f32>,
     /// `EntityItemHoming.homingTicks` for a drop flying to the player.
     homing: Option<u16>,
+    /// `Mob.entityAge`, the ticks since a hurt or a nearby player kept the mob.
+    idle: u32,
+    /// `World.updateEntityWithOptionalForce` skips this tick: a chunk within 32
+    /// blocks is not loaded.
+    asleep: bool,
+    /// `MobFireflyCluster.slowUpdateCooldown`, drawn on the first tick after a load.
+    slow_update: Option<i32>,
     /// Chainlinks an armored zombie's hurt dropped: position and velocity.
     shed: Vec<(DVec3, DVec3)>,
     /// `Mob.livingSoundTime`.
@@ -230,7 +238,7 @@ struct MobFeedback<'a> {
 
 impl MobFeedback<'_> {
     fn tick<K>(&mut self, e: &mut Entity<K>, species: MobSpecies, bounds: Aabb) -> bool {
-        if !self.world.has_chunk(crate::sim::column(e.state.position)) {
+        if e.asleep || !self.world.has_chunk(crate::sim::column(e.state.position)) {
             return true;
         }
         if e.apply_move_damage(species, self.sounds) {
@@ -519,6 +527,15 @@ impl Entities {
             .map(|e| e.bounds())
             .chain(self.hostiles.iter().map(|e| e.bounds()))
     }
+    /// Boxes of every mob, whichever list holds it.
+    pub(crate) fn living_bounds(&self) -> impl Iterator<Item = Aabb> + '_ {
+        self.mob_bounds().chain(
+            self.extra
+                .iter()
+                .filter(|e| matches!(e.state.kind, WorldEntityKind::Mob(_)))
+                .map(Entity::ext_bounds),
+        )
+    }
     pub(crate) fn fling_in(&mut self, area: Aabb, impulse: DVec3) {
         fn fling<K>(e: &mut Entity<K>, impulse: DVec3) {
             e.fall_distance = 0.;
@@ -611,6 +628,9 @@ impl Entities {
         let mut nearby = None;
         for i in 0..self.list.len() {
             let e = &mut self.list[i];
+            if e.asleep {
+                continue;
+            }
             if matches!(e.state.kind, EntityKind::Dropped(item) if item.count == 0) {
                 continue;
             }
@@ -686,11 +706,13 @@ impl Entities {
                 }
             }
         }
-        self.list.retain(|e| match e.state.kind {
-            EntityKind::Dropped(stack) => stack.count > 0,
-            EntityKind::Passive(_) => e.state.position.y >= -64.,
-        });
+        // Mob.outOfWorld hurts instead (WORLD-23); see `base_tick`.
+        self.list
+            .retain(|e| !matches!(e.state.kind, EntityKind::Dropped(stack) if stack.count == 0));
         self.hostiles.retain_mut(|e| {
+            if e.asleep {
+                return true;
+            }
             e.age = e.age.saturating_add(1);
             if e.dying() || e.no_ai() {
                 return true;
@@ -712,7 +734,7 @@ impl Entities {
             let b = e.bounds();
             pushes.moved(e, b);
             e.push_player(actor, b);
-            e.state.position.y >= -64.
+            true
         });
         pushes.finish(self);
     }
@@ -887,6 +909,9 @@ impl<K> Entity<K> {
             stuck_in_spikes: false,
             pending_fizz: None,
             homing: None,
+            idle: 0,
+            asleep: false,
+            slow_update: None,
             shed: Vec::new(),
             living_sound_time: 0,
         }
@@ -1122,6 +1147,9 @@ impl<K> Entity<K> {
         self.grounded = t.get_byte("OnGround") == Some(1);
         [self.state.yaw, self.state.head_pitch] = save_state::rotation(t);
         self.original = t.as_compound().unwrap().clone();
+        // Java's projectile codecs drop the shooter, and entity handles do not
+        // outlive a load (SAVE-44).
+        self.original.remove("BtaRustOwner");
         self.state.body_yaw = if self.no_ai() { 0. } else { self.state.yaw };
         self.state.head_yaw = self.state.yaw;
         self.state.hurt_ticks = t.get_short("HurtTime").unwrap_or_default().clamp(0, 255) as u8;
@@ -1242,7 +1270,7 @@ impl Entities {
         let Some(pos) = save_state::vector(t, "Pos") else {
             return false;
         };
-        if pos.abs().max_element() >= 30_000_000. {
+        if !save_state::in_world(pos) {
             return false;
         }
         let velocity = save_state::motion(t);
@@ -1284,9 +1312,10 @@ impl Entities {
         e.restore(t);
         true
     }
-    pub(crate) fn records(&self) -> BTreeMap<ChunkPos, Vec<Tag>> {
+    /// Every save record by chunk, leaving out one passive mob.
+    pub(crate) fn records(&self, skip: Option<u64>) -> BTreeMap<ChunkPos, Vec<Tag>> {
         let mut map = BTreeMap::<_, Vec<_>>::new();
-        for e in &self.list {
+        for e in self.list.iter().filter(|e| Some(e.state.id) != skip) {
             let chunk = crate::sim::column(e.state.position);
             map.entry(chunk).or_default().push(e.save());
         }
@@ -1454,7 +1483,11 @@ mod motion_tests {
     fn sheep_and_chickens_bob_and_emit_water_entry_effects() {
         use crate::{BlockPos, Sim, ids::FLUID_WATER_STILL, sim::ParticleKind};
         let mut world = World::new(12345, crate::WorldType::Flat);
-        world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+        for x in -2..=2 {
+            for z in -2..=2 {
+                world.ensure_chunk(ChunkPos { x, z }).unwrap();
+            }
+        }
         for x in 5..=11 {
             for z in 5..=11 {
                 for y in 7..=9 {

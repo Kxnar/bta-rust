@@ -1,6 +1,7 @@
 //! One call to step advances one authoritative 50 ms tick.
 mod activator;
 mod actors;
+mod beds;
 mod blocks;
 mod carry;
 pub mod clone_blocks;
@@ -12,6 +13,7 @@ mod interaction;
 mod item_editor;
 pub use item_editor::ItemEditor;
 mod layers;
+mod lightning;
 mod matcher;
 mod mechanics;
 mod paintings;
@@ -25,11 +27,15 @@ mod tiles;
 mod treecapitator;
 mod vents;
 #[cfg(test)]
+mod weather_tests;
+#[cfg(test)]
 mod world_rule_tests;
 
 pub(crate) use blocks::ember_fling;
 pub use commands::FillMode;
 pub use effects::{ParticleEvent, ParticleKind};
+pub(crate) use layers::has_layer_support;
+pub use lightning::VisibleBolt;
 pub(crate) use paintings::{painting_border, painting_box, painting_has_wall, painting_normal};
 #[cfg(test)]
 pub(crate) use paintings::{painting_direction, painting_position};
@@ -139,6 +145,7 @@ pub struct Sim {
     /// `PortalHandler.rand` (unseeded in Java) for new portal orientation.
     portal_rng: bta_core::rng::JavaRandom,
     pub weather_manager: WeatherManager,
+    lightning: lightning::Lightning,
     pub entities: Entities,
     pub registry: Arc<RegistryBundle>,
     pub mining: Option<Mining>,
@@ -174,6 +181,8 @@ pub struct Sim {
     projectile_sound_rng: bta_core::rng::JavaRandom,
     progress: progression::Progress,
     bed_spawn: Option<BlockPos>,
+    /// `Player.lastDeathPoint` (SAVE-12).
+    last_death: Option<BlockPos>,
     seated: Option<BlockPos>,
     cart_screen: Option<u64>,
     /// Index into [`crate::art::ART`] used by the next placed painting (synched
@@ -222,16 +231,10 @@ impl Sim {
             )
         });
         let seed = world.generator.seed;
-        let mut p = DVec3::new(x as f64 + 0.5, y as f64, z as f64 + 0.5);
+        // The Player constructor stands on the saved supporting block.
+        let mut p = DVec3::new(x as f64 + 0.5, (y + 1) as f64, z as f64 + 0.5);
         world.ensure_chunk(column(p))?;
-        if world.storage.is_some()
-            && world
-                .blocks
-                .is_collidable(world.block(BlockPos { x, y, z }))
-        {
-            // Java saves the supporting block. Older native saves stored feet Y.
-            p.y += 1.;
-        } else if y <= 0 {
+        if y <= 0 {
             p.y = world.height(x, z).unwrap_or(1) as f64;
         }
         let mut player = Player::new(p);
@@ -255,17 +258,28 @@ impl Sim {
         let mut entities = Entities::default();
         world.load_entities(&mut entities);
         let kind = world.generator.world_type;
-        let mut weather_manager = WeatherManager::new(world.generator.seed, kind);
+        let mut weather_manager = WeatherManager::new(kind);
         if let Some(storage) = &world.storage {
             weather_manager.restore(&storage.dimension.weather);
         }
-        let bed_spawn = original_player
-            .get_int("SpawnX")
-            .zip(original_player.get_int("SpawnY"))
-            .zip(original_player.get_int("SpawnZ"))
-            .map(|((x, y), z)| BlockPos { x, y, z });
+        let point = |[x, y, z]: [&str; 3]| {
+            Some(BlockPos {
+                x: original_player.get_int(x)?,
+                y: original_player.get_int(y)?,
+                z: original_player.get_int(z)?,
+            })
+        };
+        let bed_spawn = point(["SpawnX", "SpawnY", "SpawnZ"]);
+        let last_death = point(["LastDeathX", "LastDeathY", "LastDeathZ"]);
+        // Player.tick spawns the pig saved with its rider and mounts it (SAVE-04).
+        let mounted = original_player
+            .get("Vehicle")
+            .filter(|t| matches!(t.get_string("id"), Some("minecraft:pig" | "Pig")))
+            .filter(|t| entities.load(t))
+            .map(|_| entities.last_id());
         let mut sim = Self {
             bed_spawn,
+            last_death,
             fog_brightness: Default::default(),
             clouds: atmosphere::Clouds::new(world.generator.seed),
             spawn_position: p,
@@ -291,7 +305,7 @@ impl Sim {
             painting_picker: false,
             item_editor: None,
             sign_editor: None,
-            mounted: None,
+            mounted,
             rider_yaw_delta: 0.0,
             turn_with_vehicle: true,
             spawn_rng: bta_core::rng::JavaRandom::new(world.generator.seed),
@@ -319,6 +333,7 @@ impl Sim {
             portal_charging: false,
             portal_rng: bta_core::rng::JavaRandom::new(seed ^ 0x5DEECE66D),
             weather_manager,
+            lightning: lightning::Lightning::new(seed),
             entities,
             registry,
             mining: None,
@@ -337,12 +352,27 @@ impl Sim {
             destroy_delay: 0,
         };
         sim.player.dwarf = sim.rule("dwarfMode");
+        if sim.original_player.get("Pos").is_none() {
+            // Minecraft.changeWorld: a new player starts clear of any block.
+            sim.raise_player();
+        }
+        sim.wake_loaded_player()?;
         Ok(sim)
     }
     pub fn precipitation_at(&self, position: BlockPos) -> Option<crate::Weather> {
         self.weather()
             .current
             .precipitation_at(&self.world, position)
+    }
+    /// `WeatherManager.overrideWeather`; an omitted duration or power is rolled.
+    pub fn override_weather(
+        &mut self,
+        weather: crate::Weather,
+        duration: Option<i64>,
+        power: Option<f32>,
+    ) {
+        self.weather_manager
+            .override_from_command(weather, duration, power, &mut self.drop_rng);
     }
     pub fn weather(&self) -> WeatherSnapshot {
         self.weather_manager.snapshot()
@@ -447,7 +477,7 @@ impl Sim {
         let weather = self.weather();
         let mut sky = atmosphere::sky_color(angle, temperature, season.season());
         sky = weather.current.modify_sky_color(sky, weather.strength());
-        if weather.lightning_flash > 0 {
+        if self.lightning.flicker > 0 {
             sky = std::array::from_fn(|i| sky[i] * 0.55 + [0.8, 0.8, 1.][i] * 0.45);
         }
         let fog = if self.player.underwater(&self.world) {
@@ -471,28 +501,14 @@ impl Sim {
             cloud_height: kind.cloud_height(),
         }
     }
-    fn command(&mut self, cmd: InputCommand) {
+    fn command(&mut self, cmd: InputCommand) -> io::Result<()> {
         if self.player.dead && !matches!(cmd, InputCommand::Respawn | InputCommand::SetTime(_)) {
-            return;
+            return Ok(());
         }
         match cmd {
             InputCommand::Respawn => {
                 if self.player.dead {
-                    let armor = self.player.armor;
-                    let flight_speed = self.player.flight_speed;
-                    // Minecraft.respawn carries the game mode over (WORLD-40).
-                    let gamemode = self.player.gamemode;
-                    self.player = Player::new(self.respawn_position());
-                    self.player.dwarf = self.rule("dwarfMode");
-                    self.player.flight_speed = flight_speed;
-                    self.player.gamemode = gamemode;
-                    if self.rule("keepInventory") {
-                        self.player.armor = armor;
-                        self.player.refresh_armor();
-                    }
-                    self.death_processed = false;
-                    self.screen = None;
-                    self.mining = None;
+                    self.respawn()?;
                 }
             }
             InputCommand::PickCreative(id) => {
@@ -595,7 +611,7 @@ impl Sim {
             InputCommand::SetTime(time) => self.seasons.time = time,
             InputCommand::Teleport(p) => {
                 let pos = DVec3::from(p);
-                if pos.is_finite() && pos.abs().max_element() < 30_000_000. {
+                if crate::save_state::in_world(pos) {
                     self.wake_up();
                     self.dismount();
                     self.player.fall_distance = 0.;
@@ -605,6 +621,7 @@ impl Sim {
                 }
             }
         }
+        Ok(())
     }
     fn rule(&self, name: &str) -> bool {
         self.rule_or(name, false)
@@ -635,6 +652,7 @@ impl Sim {
         }
         self.wake_up();
         self.dismount();
+        self.last_death = Some(BlockPos::from_coords(self.player.position.to_array()));
         self.drop_held_object();
         self.death_processed = true;
         // STAT-20: Player.onDeath adds one to the death statistic.
@@ -837,17 +855,14 @@ impl Sim {
             data.insert("hasRemovedBlock".into(), bta_core::nbt::NbtTag::Byte(0));
         }
     }
-    pub fn step(&mut self, input: InputFrame) -> io::Result<Vec<SimEvent>> {
+    pub fn step(&mut self, mut input: InputFrame) -> io::Result<Vec<SimEvent>> {
         self.world.begin_population_tick();
         // Load all chunks needed by this input before mutating player or clock state.
         let mut dest = self.player.position;
         for cmd in &input.commands {
-            if matches!(cmd, InputCommand::Respawn) && self.player.dead {
-                dest = self.bed_spawn.map_or(self.spawn_position, effects::center);
-            }
             if let InputCommand::Teleport(p) = cmd {
                 let v = DVec3::from(*p);
-                if v.is_finite() && v.abs().max_element() < 30_000_000. {
+                if crate::save_state::in_world(v) {
                     dest = v;
                 }
             }
@@ -867,13 +882,19 @@ impl Sim {
         self.emit_player_death(&mut events);
         self.sounds.clear();
         self.switch_sounds.clear();
+        let deferred = input.defer_hotbar_controls;
         for cmd in input
             .commands
-            .iter()
-            .filter(|cmd| !input.defer_hotbar_controls || !cmd.selects_hotbar())
-            .cloned()
+            .clone()
+            .into_iter()
+            .filter(|cmd| !deferred || !cmd.selects_hotbar())
         {
-            self.command(cmd)
+            let respawned = self.player.dead && matches!(cmd, InputCommand::Respawn);
+            self.command(cmd)?;
+            if respawned {
+                // The new player's view replaces the one this frame captured.
+                (input.yaw, input.pitch) = (None, None);
+            }
         }
         let dwarf = self.rule("dwarfMode");
         let was_sleeping = self.player.sleeping;
@@ -917,6 +938,7 @@ impl Sim {
                 }
             }
             self.record_player_movement();
+            self.tick_last_death();
         } else {
             self.player.tick_body(
                 &self.world,
@@ -925,7 +947,7 @@ impl Sim {
                 crate::player::Travel::Stationary,
                 dwarf,
             );
-            if was_sleeping && !self.player.sleeping {
+            if std::mem::take(&mut self.player.startled) {
                 self.wake_up();
             }
             self.emit_player_hurt_sound(&mut events);
@@ -1086,7 +1108,7 @@ impl Sim {
                 .filter(|cmd| cmd.selects_hotbar())
                 .cloned()
             {
-                self.command(cmd);
+                self.command(cmd)?;
             }
         }
         let displayed = self.displayed_item();
@@ -1133,14 +1155,6 @@ impl Sim {
         // WorldRenderer updates its lightmap before the world clock and weather tick.
         self.tick_smoothed_sky_darkness();
         self.record_nether_progress();
-        // Keep Debug exhibits stable while the player can still move and interact.
-        if self.world.generator.world_type == WorldType::Debug {
-            self.mob_feedback(&mut events);
-            self.update_camera_fog();
-            self.flush_player_stats();
-            events.append(&mut self.pending_world_sounds);
-            return Ok(events);
-        }
         if self.rule_or("doDaylightCycle", true) {
             self.seasons.time = self.seasons.time.wrapping_add(1);
         }
@@ -1152,22 +1166,14 @@ impl Sim {
             self.tick_sleep_with_events(&mut events);
         }
         let cycling = self.rule_or("doWeatherCycle", true);
+        self.tick_lightning();
         self.weather_manager.tick(
             self.world.generator.world_type,
             self.seasons.season(),
             cycling,
+            &mut self.drop_rng,
         );
-        self.weather_manager.environmental_tick(
-            &mut self.world,
-            self.seasons.season(),
-            &self.entities,
-            self.player.bounds(),
-        );
-        // AUDIO-18: `EntityLightning.tick` at life 2 makes every wolf whine.
-        if self.weather_manager.snapshot().lightning_strike.is_some() {
-            self.entities.whine_wolves();
-        }
-        self.weather_manager.update_day(self.seasons.time);
+        self.world.load_weather = self.weather_manager.load_weather(self.seasons.season());
         self.update_camera_fog();
         self.tick_portal();
         self.clouds.tick(self.seasons.time);
@@ -1176,6 +1182,8 @@ impl Sim {
         let activators = self.scheduled_blocks();
         self.update_rubyglass_weight(&mut events);
         self.grow_random_blocks();
+        self.weather_manager
+            .update_day(self.seasons.time, &mut self.drop_rng);
         let spawners = self.tick_machines();
         // Items emitted by a pulse enter the next basket collection pass.
         for p in activators {
@@ -1184,6 +1192,9 @@ impl Sim {
         if input.sneak || self.player.dead {
             self.dismount();
         }
+        let env = self.mob_env();
+        self.entities
+            .tick_residency(&self.world, &env, self.player.position, self.mounted);
         if let Some((seat, rotation)) = self.entities.tick_vehicles(
             &mut self.world,
             self.mounted.map(|id| (id, self.player.riding_height())),
@@ -1208,7 +1219,6 @@ impl Sim {
             self.mounted = None;
             self.end_riding();
         }
-        let env = self.mob_env();
         self.entities.living_tick(&self.world, &env);
         for (pos, power) in self.entities.update_hostiles(
             &self.world,
@@ -1244,6 +1254,8 @@ impl Sim {
         for (kind, pos) in self.entities.ambient_particles() {
             self.particle(kind, pos);
         }
+        self.entities
+            .tick_fireflies(&self.world, &env, &mut self.spawn_rng);
         self.entities.animals(&mut self.world, &mut events);
         self.natural_spawning();
         self.record_contacts();
@@ -1317,47 +1329,4 @@ impl Sim {
             }
         }
     }
-}
-
-pub(crate) fn spread_paths(
-    p: BlockPos,
-    radius: u8,
-    open: impl Fn(BlockPos) -> bool,
-    drain: impl Fn(BlockPos) -> bool,
-) -> u8 {
-    if radius == 0 {
-        return 0;
-    }
-    let mut visited = BTreeSet::from([p]);
-    let mut frontier = std::collections::BTreeMap::from([(p, 0u8)]);
-    let mut adjacent = 0;
-    for distance in 1..=radius {
-        let mut next = std::collections::BTreeMap::new();
-        for (from, path) in frontier {
-            for (i, dir) in Direction::HORIZONTAL.into_iter().enumerate() {
-                let q = from.offset(dir);
-                if visited.contains(&q) || !open(q) {
-                    continue;
-                }
-                let mask = if distance == 1 { 1 << i } else { path };
-                *next.entry(q).or_insert(0u8) |= mask;
-                if distance == 1 {
-                    adjacent |= mask;
-                }
-            }
-        }
-        let mut drains = 0;
-        for (&q, &path) in &next {
-            let down = q.offset(Direction::Down);
-            if drain(down) {
-                drains |= path;
-            }
-        }
-        if drains != 0 {
-            return drains;
-        }
-        visited.extend(next.keys().copied());
-        frontier = next;
-    }
-    adjacent
 }

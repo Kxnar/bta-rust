@@ -1138,6 +1138,7 @@ mod tests {
     use crate::gui::UiInput;
     use bta_render::UiDrawList;
 
+    /// WORLD-28: Extended is the default and Debug ends the list.
     #[test]
     fn world_settings_survive_creation_and_reopening() {
         use bta_core::nbt::NbtTag;

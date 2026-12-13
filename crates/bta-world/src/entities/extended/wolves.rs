@@ -40,6 +40,40 @@ pub(crate) fn wolf_armor_material(id: u16) -> Option<crate::inventory::ArmorPiec
     Some(piece)
 }
 
+/// `MobWolf.readAdditionalSaveData`: armor saved as a material name, or as a
+/// player chestplate, becomes the new body armor of that material (SAVE-43).
+pub(super) fn migrate_armor(data: &mut Compound) {
+    let armor = match data.get("Armor") {
+        Some(Tag::String(name)) => {
+            let material = ["cloth", "chain", "iron", "diamond", "gold", "steel"]
+                .iter()
+                .position(|m| format!("minecraft:{m}").eq_ignore_ascii_case(name));
+            // Java fails on an unknown name; the wolf loads without armor here.
+            material.map(|i| ItemStack::new(16556 + i as u16, 1))
+        }
+        Some(tag @ Tag::Compound(_)) => match save_state::stack(tag).map(|s| s.id) {
+            Some(chest) => match [16427, 16431, 16435, 16439, 16443, 16490]
+                .iter()
+                .position(|&id| id == chest)
+            {
+                Some(i) => Some(ItemStack::new(16556 + i as u16, 1)),
+                None => return,
+            },
+            None => return,
+        },
+        _ => return,
+    };
+    match armor {
+        Some(stack) => {
+            let tag = Tag::Compound(save_state::write_stack(stack));
+            data.insert("Armor".into(), tag);
+        }
+        None => {
+            data.remove("Armor");
+        }
+    }
+}
+
 /// `MobWolf.damageEntity`: body armor reduction, the rounding roll and armor wear.
 pub(in crate::entities) fn wolf_armor_damage<K>(
     e: &mut Entity<K>,

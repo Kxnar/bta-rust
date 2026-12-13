@@ -133,6 +133,14 @@ impl Entities {
             .iter()
             .any(|e| e.state.id == id && e.state.kind == EntityKind::Passive(MobKind::Pig))
     }
+    /// The handle of the entity loaded or spawned last.
+    pub(crate) fn last_id(&self) -> u64 {
+        self.next
+    }
+    /// A passive mob's save record.
+    pub(crate) fn record(&self, id: u64) -> Option<Tag> {
+        Some(self.list.iter().find(|e| e.state.id == id)?.save())
+    }
     /// Remove an entity and return its save record (`World.setEntityDead`
     /// before `Minecraft.usePortal` carries a mount to the other dimension).
     pub(crate) fn take_record(&mut self, id: u64) -> Option<Tag> {
@@ -442,7 +450,7 @@ impl Entities {
                       shots: &mut Vec<_>| {
             let delta = player.position - pose_pos;
             let range = delta.length();
-            if peaceful || (range > 128. && !named(data)) {
+            if peaceful {
                 return false;
             }
             let key = "AttackTime";
@@ -626,7 +634,7 @@ impl Entities {
             true
         };
         self.hostiles.retain_mut(|e| {
-            if e.dying() || e.no_ai() {
+            if e.asleep || e.dying() || e.no_ai() {
                 return true;
             }
             let retained = ai(
@@ -655,17 +663,14 @@ impl Entities {
                 && matches!(e.original.get("Anger"), Some(Tag::Short(n)) if *n > 0)
             {
                 targeting += 1;
-                most_wanted_due |= e.age.is_multiple_of(200);
+                most_wanted_due |= !e.asleep && e.age.is_multiple_of(200);
             }
-            if e.dying() || e.no_ai() {
+            if e.asleep || e.dying() || e.no_ai() {
                 return true;
             }
             if let WorldEntityKind::Mob(k) = e.state.kind {
                 if k == MobSpecies::Ghast {
-                    if peaceful
-                        || (!named(&e.original)
-                            && player.position.distance_squared(e.state.position) > 128. * 128.)
-                    {
+                    if peaceful {
                         return false;
                     }
                     e.ghast_course(w);
@@ -995,7 +1000,7 @@ impl Entities {
         let mut drops = Vec::new();
         for e in &mut self.list {
             let pos = e.state.position;
-            if e.dying() || e.no_ai() || !w.has_chunk(crate::sim::column(pos)) {
+            if e.asleep || e.dying() || e.no_ai() || !w.has_chunk(crate::sim::column(pos)) {
                 continue;
             }
             match e.state.kind {
@@ -1027,10 +1032,12 @@ impl Entities {
             self.spawn(EntityKind::Dropped(ItemStack::new(id, 1)), pos, DVec3::ZERO);
         }
     }
-    pub(crate) fn mob_kinds(&self) -> impl Iterator<Item = MobSpecies> + '_ {
+    /// The mobs `World.countEntities` counts: `isSpawnCapExempt` leaves out named
+    /// mobs, and wolves only when they have an owner.
+    pub(crate) fn capped_mobs(&self) -> impl Iterator<Item = MobSpecies> + '_ {
         self.list
             .iter()
-            .filter(|e| !named(&e.original))
+            .filter(|e| !e.named())
             .filter_map(|e| {
                 if let EntityKind::Passive(k) = e.state.kind {
                     Some(k.into())
@@ -1041,20 +1048,15 @@ impl Entities {
             .chain(
                 self.hostiles
                     .iter()
-                    .filter(|e| !named(&e.original))
+                    .filter(|e| !e.named())
                     .map(|e| e.state.kind.into()),
             )
-            .chain(self.extra.iter().filter_map(|e| {
-                if let WorldEntityKind::Mob(k) = e.state.kind {
-                    let exempt = if k == MobSpecies::Wolf {
-                        extended::tamed_wolf(&e.original)
-                    } else {
-                        named(&e.original)
-                    };
-                    (!exempt).then_some(k)
-                } else {
-                    None
+            .chain(self.extra.iter().filter_map(|e| match e.state.kind {
+                WorldEntityKind::Mob(MobSpecies::Wolf) => {
+                    (!tamed_wolf(&e.original)).then_some(MobSpecies::Wolf)
                 }
+                WorldEntityKind::Mob(k) => (!e.named()).then_some(k),
+                _ => None,
             }))
     }
     pub(crate) fn ember_wolf_contacts(&self) -> impl Iterator<Item = (u64, Aabb)> + '_ {
@@ -1064,6 +1066,60 @@ impl Entities {
                 entity.state.kind == WorldEntityKind::Mob(MobSpecies::Wolf) && !entity.dying()
             })
             .map(|entity| (entity.state.id, entity.ext_bounds()))
+    }
+
+    /// Every entity whose box meets `area`.
+    pub(crate) fn within(&self, area: &Aabb) -> Vec<(u64, WorldEntityKind)> {
+        let list = self.list.iter().filter(|e| e.bounds().intersects(area));
+        let hostiles = self.hostiles.iter().filter(|e| e.bounds().intersects(area));
+        let extra = self
+            .extra
+            .iter()
+            .filter(|e| e.ext_bounds().intersects(area));
+        list.map(|e| {
+            let kind = match e.state.kind {
+                EntityKind::Dropped(stack) => WorldEntityKind::Dropped(stack),
+                EntityKind::Passive(k) => WorldEntityKind::Mob(k.into()),
+            };
+            (e.state.id, kind)
+        })
+        .chain(hostiles.map(|e| (e.state.id, WorldEntityKind::Mob(e.state.kind.into()))))
+        .chain(extra.map(|e| (e.state.id, e.state.kind)))
+        .collect()
+    }
+
+    /// `MobPig.thunderHit`: a zombie pigman takes the pig's place and pose.
+    pub(crate) fn strike_pig(&mut self, id: u64) -> Option<u64> {
+        let index = self.list.iter().position(|e| e.state.id == id)?;
+        let pig = self.list.remove(index).state;
+        let pigman = WorldEntityKind::Mob(MobSpecies::ZombiePigman);
+        let id = self.spawn_extended(pigman, pig.position, DVec3::ZERO);
+        if let Some(e) = self.extra.iter_mut().find(|e| e.state.id == id) {
+            e.state.yaw = pig.yaw;
+            e.state.head_pitch = pig.head_pitch;
+        }
+        Some(id)
+    }
+
+    /// The fire half of `Entity.thunderHit`.
+    pub(crate) fn thunder_burn(&mut self, id: u64) {
+        let fire = if let Some(e) = self.list.iter_mut().find(|e| e.state.id == id) {
+            &mut e.fire
+        } else if let Some(e) = self.hostiles.iter_mut().find(|e| e.state.id == id) {
+            &mut e.fire
+        } else if let Some(e) = self.extra.iter_mut().find(|e| e.state.id == id) {
+            &mut e.fire
+        } else {
+            return;
+        };
+        *fire += 1;
+        if *fire == 0 {
+            *fire = 300;
+        }
+    }
+
+    pub(crate) fn discard_item(&mut self, id: u64) {
+        self.list.retain(|e| e.state.id != id);
     }
 
     pub(crate) fn ignite_wolf_on_ember(&mut self, id: u64) {
@@ -1569,15 +1625,9 @@ fn sheep_grazing_matches_java_tick_trace() {
     }
 }
 
-fn named(data: &Compound) -> bool {
-    matches!(data.get("Nickname"),Some(Tag::String(name)) if !name.is_empty())
-}
-
 #[test]
-fn named_hostiles_ignore_distance_despawn_and_spawn_cap() {
-    let w = World::new(112, crate::WorldType::Empty);
+fn named_hostiles_do_not_fill_the_spawn_cap() {
     let mut mobs = Entities::default();
-    let mut player = Player::new(DVec3::ZERO);
     for named in [true, false] {
         let id = mobs.spawn_extended(
             WorldEntityKind::Mob(MobSpecies::Zombie),
@@ -1590,10 +1640,7 @@ fn named_hostiles_ignore_distance_despawn_and_spawn_cap() {
                 .insert("Nickname".into(), Tag::String("Zed".into()));
         }
     }
-    assert_eq!(mobs.mob_kinds().count(), 1);
-    mobs.update_hostiles(&w, &mut player, 1, 0);
-    assert_eq!(mobs.hostiles.len(), 1);
-    assert_eq!(mobs.mob_kinds().count(), 0);
+    assert_eq!(mobs.capped_mobs().count(), 1);
 }
 
 #[test]

@@ -544,7 +544,14 @@ fn stat15_most_wanted_needs_twenty_pigmen_targeting_the_player() {
     sim.restore_achievement_unlocks(["achievement/enter_nether"]);
     sim.world.difficulty = 2;
     let at = sim.player.position + DVec3::new(6., 0., 0.);
-    for count in 0..19 {
+    // Java ticks an entity only while every chunk within 32 blocks is loaded.
+    let center = BlockPos::from_coords(at.to_array()).chunk();
+    for x in center.x - 2..=center.x + 2 {
+        for z in center.z - 2..=center.z + 2 {
+            sim.world.ensure_chunk(ChunkPos { x, z }).unwrap();
+        }
+    }
+    for _ in 0..19 {
         let id = sim.entities.spawn_extended(
             WorldEntityKind::Mob(MobSpecies::ZombiePigman),
             at,
@@ -555,7 +562,6 @@ fn stat15_most_wanted_needs_twenty_pigmen_targeting_the_player() {
             .unwrap()
             .data
             .insert("Anger".into(), bta_core::nbt::NbtTag::Short(400));
-        let _ = count;
     }
     sim.step(Default::default()).unwrap();
     assert_eq!(count(&sim, "most_wanted"), 1);

@@ -328,6 +328,12 @@ fn sim_unload_persists_migrating_entities_without_duplicates() -> io::Result<()>
         DVec3::new(5.5, 9., 5.5),
         DVec3::ZERO,
     );
+    // Entities only tick with every chunk within 32 blocks loaded.
+    for x in -2..=2 {
+        for z in -2..=2 {
+            sim.world.ensure_chunk(ChunkPos { x, z })?;
+        }
+    }
     sim.save_dirty_chunks()?;
     sim.step(InputFrame::default())?;
 
@@ -649,11 +655,14 @@ fn native_hotbar_sleep_score_and_tile_checkpoint() -> io::Result<()> {
         (27, 29)
     );
     assert_eq!(sim.player.score, 73);
-    assert_eq!(
-        (sim.player.sleep_pos, sim.player.sleep_ticks),
-        (Some(head), 15)
-    );
-    for _ in 15..99 {
+    // SAVE-03: Player.readAdditionalSaveData wakes a player saved in bed and
+    // stands them in the first free cell around the head.
+    assert!(!sim.player.sleeping);
+    assert_eq!(sim.player.sleep_pos, Some(head));
+    assert_eq!(sim.world.meta(head) & 4, 0);
+    assert_eq!(sim.player.position, glam::DVec3::new(3.5, 7.1, 6.5));
+    sim.sleep_at(head);
+    for _ in 0..99 {
         sim.step(InputFrame::default())?;
     }
     assert!(sim.player.sleeping);
@@ -974,5 +983,446 @@ fn unknown_world_type_opens_as_the_default() -> anyhow::Result<()> {
     bta_core::nbt::write_gzip_file(&path, &name, &dim)?;
     let w = World::open_save_dir(&tmp.0)?;
     assert_eq!(w.generator.world_type, WorldType::OverworldExtended);
+    Ok(())
+}
+
+/// Write one version 3 chunk of stone at section 4 into the Overworld.
+fn write_chunk(
+    root: &Path,
+    pos: ChunkPos,
+    extra: Vec<(&str, bta_core::nbt::NbtTag)>,
+) -> io::Result<()> {
+    use bta_core::nbt::NbtTag as Tag;
+    let mut blocks = vec![STONE as i16; 4096];
+    // A basket at chunk-local (3, 69, 5), in Y, Z, X section order.
+    blocks[5 << 8 | 5 << 4 | 3] = BASKET as i16;
+    let mut fields = vec![
+        ("Version", Tag::Int(3)),
+        ("xPos", Tag::Int(pos.x)),
+        ("zPos", Tag::Int(pos.z)),
+        ("TerrainPopulated", Tag::Byte(1)),
+        (
+            "Sections",
+            Tag::List {
+                elem_tag: 10,
+                items: vec![Tag::compound([
+                    ("yPos", Tag::Int(4)),
+                    ("Blocks", Tag::ShortArray(blocks)),
+                    ("BiomeMap", Tag::ByteArray(vec![5; 512])),
+                ])],
+            },
+        ),
+    ];
+    fields.extend(extra);
+    let fields = fields.into_iter().map(|(k, v)| (k.into(), v)).collect();
+    let level = Tag::compound([("Level", Tag::Compound(fields))]);
+    bta_core::region::RegionFile::open_or_create(root.join("dimensions/0/region/r.0.0.mcr"))?
+        .write_chunk_nbt(pos.x, pos.z, "", &level)
+}
+
+/// SAVE-30: a tile entity binds to the cell its coordinates wrap into, and is
+/// dropped where no tile block stands. SAVE-48: an entity positioned in another
+/// chunk is refused.
+#[test]
+fn misplaced_tiles_and_entities_load_like_java() -> io::Result<()> {
+    use bta_core::nbt::NbtTag as Tag;
+    let tmp = Temp::new()?;
+    World::create_new(&tmp.0, "Tiles", FLAT_ORIGIN_SEED, WorldType::Flat)?;
+    let pos = ChunkPos { x: 5, z: 2 };
+    let tile = |x, y, z, count| {
+        Tag::compound([
+            ("id", Tag::String("minecraft:basket".into())),
+            ("x", Tag::Int(x)),
+            ("y", Tag::Int(y)),
+            ("z", Tag::Int(z)),
+            (
+                "Items",
+                Tag::List {
+                    elem_tag: 10,
+                    items: vec![Tag::compound([
+                        ("id", Tag::Short(STONE as i16)),
+                        ("Damage", Tag::Short(0)),
+                        ("Count", Tag::Short(count)),
+                    ])],
+                },
+            ),
+        ])
+    };
+    let entity = |x: f64| {
+        Tag::compound([
+            ("id", Tag::String("minecraft:pig".into())),
+            (
+                "Pos",
+                Tag::List {
+                    elem_tag: 6,
+                    items: [x, 81., 40.].map(Tag::Double).to_vec(),
+                },
+            ),
+        ])
+    };
+    let list = |items| Tag::List {
+        elem_tag: 10,
+        items,
+    };
+    write_chunk(
+        &tmp.0,
+        pos,
+        vec![
+            (
+                "TileEntities",
+                // Wrong chunk but the right cell, then a stone cell.
+                list(vec![tile(3, 69, 5, 9), tile(84, 69, 37, 1)]),
+            ),
+            ("Entities", list(vec![entity(85.), entity(200.)])),
+        ],
+    )?;
+    let mut w = World::open_save_dir(&tmp.0)?;
+    w.ensure_chunk(pos)?;
+    let basket = BlockPos {
+        x: 83,
+        y: 69,
+        z: 37,
+    };
+    assert_eq!(w.block(basket), BASKET);
+    let Some(Container::Basket { items }) = w.container(basket) else {
+        panic!("the basket lost its tile");
+    };
+    assert_eq!(items[&(STONE, 0)], 9);
+    let data = w.chunk_data(pos).unwrap();
+    assert_eq!(data.tile_entities.len(), 1);
+    assert_eq!(data.tile_entities[0].get_int("x"), Some(83));
+    assert_eq!(data.entities.len(), 1);
+    Ok(())
+}
+
+/// SAVE-09: unset climate cells ask the world's biome provider. SAVE-37: an
+/// unregistered biome name reads as unset, so the provider answers for it too.
+#[test]
+fn missing_climate_comes_from_the_provider() -> io::Result<()> {
+    use bta_core::nbt::NbtTag as Tag;
+    let tmp = Temp::new()?;
+    let kind = WorldType::OverworldDefault;
+    World::create_new(&tmp.0, "Climate", 12345, kind)?;
+    let expected = World::new(12345, kind).generator.generate(5, 2);
+    for (z, name) in [(2, "example:removed"), (3, "minecraft:overworld.desert")] {
+        let pos = ChunkPos { x: 5, z };
+        write_chunk(
+            &tmp.0,
+            pos,
+            vec![(
+                "Registries",
+                Tag::compound([("Biomes", Tag::compound([(name, Tag::Int(5))]))]),
+            )],
+        )?;
+        let mut w = World::open_save_dir(&tmp.0)?;
+        w.ensure_chunk(pos)?;
+        let at = BlockPos {
+            x: 84,
+            y: 70,
+            z: z * 16 + 6,
+        };
+        if z == 2 {
+            assert_eq!(
+                w.temperature_at(at.x, at.z),
+                Some(expected.temperature_map[4 << 4 | 6])
+            );
+            let id = expected.sections[4].as_ref().unwrap().get_biome(4, 6, 6);
+            let native = expected
+                .biome_registry
+                .iter()
+                .find(|(_, v)| **v == i32::from(id))
+                .unwrap()
+                .0;
+            assert_eq!(w.biome_at(at), Some(native.as_str()));
+            assert!(!w.chunk_data(pos).unwrap().biome_registry.contains_key(name));
+        } else {
+            // A registered saved biome is kept.
+            assert_eq!(w.biome_at(at), Some(name));
+        }
+    }
+    Ok(())
+}
+
+/// SAVE-38: a new save holds the Nether and drift headers at once.
+#[test]
+fn new_worlds_write_every_dimension_header() -> io::Result<()> {
+    let tmp = Temp::new()?;
+    World::create_new(&tmp.0, "Headers", 1, WorldType::OverworldSkyblock)?;
+    let kind =
+        |dim| bta_core::level::DimensionData::from_world_dir(&tmp.0, dim).map(|d| d.world_type);
+    assert_eq!(kind(1)?, WorldType::NetherSkyblock.key());
+    assert_eq!(kind(2)?, "minecraft:drift.default");
+    Ok(())
+}
+
+/// SAVE-39: once another program stamps session.lock, this session's writes
+/// fail and leave the other program's files alone.
+#[test]
+fn a_stolen_session_lock_stops_every_write() -> io::Result<()> {
+    let tmp = Temp::new()?;
+    World::create_new(&tmp.0, "Lock", FLAT_ORIGIN_SEED, WorldType::Flat)?;
+    let mut w = World::open_save_dir(&tmp.0)?;
+    let pos = ChunkPos { x: 0, z: 0 };
+    w.ensure_chunk(pos)?;
+    let lock = tmp.0.join("session.lock");
+    assert_eq!(fs::read(&lock)?.len(), 8);
+    w.storage.as_ref().unwrap().save_metadata()?;
+    fs::write(&lock, 1i64.to_be_bytes())?;
+    let before = fs::read(tmp.0.join("level.dat"))?;
+    let error = w.storage.as_ref().unwrap().save_metadata().unwrap_err();
+    assert!(error.to_string().contains("accessed from another location"));
+    assert_eq!(fs::read(tmp.0.join("level.dat"))?, before);
+    fs::remove_file(&lock)?;
+    let error = w.storage.as_ref().unwrap().save_metadata().unwrap_err();
+    assert!(error.to_string().contains("Failed to check session lock"));
+    Ok(())
+}
+
+/// SAVE-35: a save older than the short block palette is refused, not emptied.
+#[test]
+fn unconverted_saves_are_refused() -> anyhow::Result<()> {
+    use bta_core::nbt::NbtTag as Tag;
+    let tmp = Temp::new()?;
+    World::create_new(&tmp.0, "Old", FLAT_ORIGIN_SEED, WorldType::Flat)?;
+    let path = tmp.0.join("level.dat");
+    let (name, mut level) = bta_core::nbt::read_gzip_file(&path)?;
+    if let Tag::Compound(root) = &mut level
+        && let Some(Tag::Compound(data)) = root.get_mut("Data")
+    {
+        data.insert("version".into(), Tag::Int(19132));
+    }
+    bta_core::nbt::write_gzip_file(&path, &name, &level)?;
+    let error = WorldStorage::open(&tmp.0).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    Ok(())
+}
+
+fn player_fields(sim: &Sim) -> bta_core::nbt::Compound {
+    let storage = sim.world.storage.as_ref().unwrap();
+    storage.level.player.clone().unwrap()
+}
+
+/// A flat save with a bed whose head is at (4, 7, 6), facing south.
+fn bed_world(root: &Path) -> anyhow::Result<(Sim, BlockPos)> {
+    let mut sim = Sim::new(World::create_new(
+        root,
+        "Bed",
+        FLAT_ORIGIN_SEED,
+        WorldType::Flat,
+    )?)?;
+    sim.execute_command("/gamerule doMobSpawning false");
+    let head = BlockPos { x: 4, y: 7, z: 6 };
+    sim.world.set_block(head.offset(Direction::North), 610, 0);
+    sim.world.set_block(head, 610, 8);
+    sim.player.position = glam::DVec3::new(4.5, 7., 3.5);
+    sim.seasons.time = 18000;
+    Ok((sim, head))
+}
+
+fn die_and_respawn(sim: &mut Sim) -> io::Result<()> {
+    sim.player.health = 0;
+    sim.player.dead = true;
+    sim.step(InputFrame::default())?;
+    sim.step(InputFrame {
+        commands: vec![InputCommand::Respawn],
+        ..Default::default()
+    })?;
+    Ok(())
+}
+
+/// WORLD-22: reach is three blocks per axis from the head's corner, and the
+/// sleeper lies towards the head in a 0.2 block box. WORLD-42: an occupied bit
+/// nobody sleeps behind does not block the bed, but is cleared by day.
+#[test]
+fn sleeping_follows_the_bed() -> anyhow::Result<()> {
+    let tmp = Temp::new()?;
+    let (mut sim, head) = bed_world(&tmp.0)?;
+    sim.player.position.z = 2.9;
+    sim.sleep_at(head);
+    assert!(!sim.player.sleeping && sim.drain_feedback().is_empty());
+    sim.player.position.z = 3.5;
+    sim.world.set_block(head, 610, 8 | 4);
+    sim.seasons.time = 6000;
+    sim.sleep_at(head);
+    assert!(!sim.player.sleeping);
+    assert_eq!(sim.world.meta(head), 8);
+    assert_eq!(
+        sim.drain_feedback(),
+        [
+            "Respawn point set.",
+            "You can only sleep at night or during thunderstorms."
+        ]
+    );
+    sim.world.set_block(head, 610, 8 | 4);
+    sim.seasons.time = 18000;
+    sim.sleep_at(head);
+    assert!(sim.player.sleeping);
+    assert!(sim.drain_feedback().is_empty(), "the spawn was already set");
+    assert_eq!(sim.player.position, glam::DVec3::new(4.5, 7.9375, 6. + 0.9));
+    sim.wake_up();
+    assert_eq!(sim.player.position, glam::DVec3::new(3.5, 7.1, 5.5));
+    Ok(())
+}
+
+/// WORLD-21: a destroyed or walled-in bed falls back to the world spawn and is
+/// forgotten; an intact one offers the first free cell beside it.
+/// SAVE-12: the death point is saved until the player returns to it.
+#[test]
+fn respawning_needs_a_usable_bed() -> anyhow::Result<()> {
+    let tmp = Temp::new()?;
+    let (mut sim, head) = bed_world(&tmp.0)?;
+    sim.sleep_at(head);
+    sim.wake_up();
+    sim.drain_feedback();
+    sim.player.position = glam::DVec3::new(30.5, 7., 3.5);
+    die_and_respawn(&mut sim)?;
+    assert_eq!(sim.player.position.x, 3.5);
+    assert_eq!(sim.player.position.z, 5.5);
+    sim.save_dirty_chunks()?;
+    assert_eq!(
+        player_fields(&sim)["LastDeathX"],
+        bta_core::nbt::NbtTag::Int(30)
+    );
+    sim.player.position = glam::DVec3::new(26.5, 7., 3.5);
+    sim.world.set_block(head, AIR, 0);
+    sim.step(InputFrame::default())?;
+    sim.save_dirty_chunks()?;
+    assert!(!player_fields(&sim).contains_key("LastDeathX"));
+    assert!(player_fields(&sim).contains_key("SpawnX"));
+    die_and_respawn(&mut sim)?;
+    assert_eq!(
+        sim.drain_feedback(),
+        ["Your home bed was missing or obstructed."]
+    );
+    let spawn = sim.world_spawn_position();
+    assert_eq!(sim.player.position.x, f64::from(spawn.x) + 0.5);
+    assert_eq!(sim.player.position.y, f64::from(spawn.y) + 1.);
+    sim.save_dirty_chunks()?;
+    assert!(!player_fields(&sim).contains_key("SpawnX"));
+    Ok(())
+}
+
+/// WORLD-20: an empty spawn column sends the respawn search to one with ground
+/// and saves that column.
+#[test]
+fn respawning_moves_an_empty_world_spawn() -> anyhow::Result<()> {
+    let tmp = Temp::new()?;
+    let kind = WorldType::OverworldDefault;
+    let mut sim = Sim::new(World::create_new(&tmp.0, "Spawn", 12345, kind)?)?;
+    let old = sim.world_spawn_position();
+    for y in 0..128 {
+        sim.world.set_block(BlockPos { y, ..old }, AIR, 0);
+    }
+    die_and_respawn(&mut sim)?;
+    let new = sim.world_spawn_position();
+    assert_ne!((new.x, new.z), (old.x, old.z));
+    assert_eq!(new.y, old.y);
+    let below = BlockPos {
+        y: new.y - 1,
+        ..new
+    };
+    assert!(sim.world.block(new) != AIR || sim.world.block(below) != AIR);
+    Ok(())
+}
+
+/// WORLD-39: dying in the Nether respawns in the Overworld.
+#[test]
+fn nether_deaths_respawn_in_the_overworld() -> anyhow::Result<()> {
+    let tmp = Temp::new()?;
+    let (mut sim, _) = bed_world(&tmp.0)?;
+    sim.travel_to(portal::destination(0, sim.player.position).unwrap())?;
+    assert_eq!(sim.dimension, 1);
+    die_and_respawn(&mut sim)?;
+    assert_eq!(sim.dimension, 0);
+    assert_eq!(sim.world.generator.world_type, WorldType::Flat);
+    let spawn = sim.world_spawn_position();
+    assert_eq!(sim.player.position.x, f64::from(spawn.x) + 0.5);
+    Ok(())
+}
+
+/// SAVE-04: a ridden pig is saved in the player's `Vehicle`, not in its chunk,
+/// and is mounted again on load. Dismounting drops the tag.
+#[test]
+fn a_ridden_pig_travels_in_the_player_file() -> anyhow::Result<()> {
+    use bta_core::nbt::NbtTag as Tag;
+    let tmp = Temp::new()?;
+    let (mut sim, _) = bed_world(&tmp.0)?;
+    sim.save_dirty_chunks()?;
+    drop(sim);
+    let path = tmp.0.join("level.dat");
+    let (name, mut level) = bta_core::nbt::read_gzip_file(&path)?;
+    let doubles = |v: [f64; 3]| Tag::List {
+        elem_tag: 6,
+        items: v.map(Tag::Double).to_vec(),
+    };
+    if let Tag::Compound(root) = &mut level
+        && let Some(Tag::Compound(data)) = root.get_mut("Data")
+        && let Some(Tag::Compound(player)) = data.get_mut("Player")
+    {
+        player.insert(
+            "Vehicle".into(),
+            Tag::compound([
+                ("id", Tag::String("minecraft:pig".into())),
+                ("Pos", doubles([4.5, 7., 3.5])),
+                ("Motion", doubles([0.; 3])),
+                ("Saddle", Tag::Byte(1)),
+                ("Health", Tag::Short(7)),
+            ]),
+        );
+    }
+    bta_core::nbt::write_gzip_file(&path, &name, &level)?;
+    let pigs = |sim: &Sim| {
+        sim.world
+            .loaded_chunks()
+            .flat_map(|p| sim.world.chunk_data(p).unwrap().entities)
+            .filter(|t| t.get_string("id") == Some("minecraft:pig"))
+            .count()
+    };
+    for _ in 0..2 {
+        let mut sim = Sim::new(World::open_save_dir(&tmp.0)?)?;
+        assert!(sim.mounted_entity().is_some());
+        sim.save_dirty_chunks()?;
+        let vehicle = &player_fields(&sim)["Vehicle"];
+        assert_eq!(vehicle.get_short("Health"), Some(7));
+        assert_eq!(pigs(&sim), 0);
+    }
+    let mut sim = Sim::new(World::open_save_dir(&tmp.0)?)?;
+    sim.step(InputFrame {
+        sneak: true,
+        ..Default::default()
+    })?;
+    assert_eq!(sim.mounted_entity(), None);
+    sim.save_dirty_chunks()?;
+    assert!(!player_fields(&sim).contains_key("Vehicle"));
+    assert_eq!(pigs(&sim), 1);
+    Ok(())
+}
+
+/// WORLD-15: an Indev world spawns on its island, inside the starting house.
+/// Java 8.0.1 picks (92, 64, 131) for this seed.
+#[test]
+fn indev_worlds_start_in_a_house() -> io::Result<()> {
+    const PLANKS: u16 = 50;
+    let tmp = Temp::new()?;
+    let w = World::create_new(&tmp.0, "Indev", 12345, WorldType::OverworldIndev)?;
+    let level = &w.storage.as_ref().unwrap().level;
+    assert_eq!((level.spawn_x, level.spawn_y, level.spawn_z), (92, 64, 131));
+    drop(w);
+    let mut w = World::open_save_dir(&tmp.0)?;
+    for (x, y, z, id, meta) in [
+        (92, 64, 131, STONE, 0),
+        (92, 65, 131, 0, 0),
+        (89, 65, 128, PLANKS, 0),
+        (95, 68, 134, PLANKS, 0),
+        (92, 65, 128, 0, 0),
+        (92, 66, 128, 0, 0),
+        (92, 67, 128, PLANKS, 0),
+        (90, 66, 131, TORCH_COAL, 1),
+        (94, 66, 131, TORCH_COAL, 2),
+    ] {
+        let p = BlockPos { x, y, z };
+        w.ensure_chunk(p.chunk())?;
+        assert_eq!((w.block(p), w.meta(p)), (id, meta), "{p:?}");
+    }
     Ok(())
 }

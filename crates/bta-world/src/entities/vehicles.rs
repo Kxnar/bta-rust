@@ -562,7 +562,7 @@ impl Entities {
         for index in 0..self.extra.len() {
             let (before, rest) = self.extra.split_at_mut(index);
             let (e, after) = rest.split_first_mut().unwrap();
-            if !w.has_chunk(crate::sim::column(e.state.position)) {
+            if e.asleep || !w.has_chunk(crate::sim::column(e.state.position)) {
                 continue;
             }
             let mounted = rider == Some(e.state.id);

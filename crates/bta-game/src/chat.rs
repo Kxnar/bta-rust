@@ -308,8 +308,7 @@ fn weather_command(args: &[&str], sim: &mut Sim, msg: Messages<'_>) -> CommandOu
         }
         _ => return CommandOutput::error("Usage: /weather <clear|weather> [duration] [power]"),
     };
-    sim.weather_manager
-        .override_from_command(weather, duration, power);
+    sim.override_weather(weather, duration, power);
     CommandOutput::say(msg.text(
         "command.commands.weather.success",
         "Set the weather to %s",

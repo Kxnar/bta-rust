@@ -58,6 +58,7 @@ fn mobs_make_their_living_calls() {
         (MobSpecies::Spider, "mob.spider", 1.),
     ] {
         let mut sim = aimed_sim();
+        load_rings(&mut sim.world);
         sim.execute_command("/difficulty easy");
         sim.entities.spawn_extended(
             WorldEntityKind::Mob(species),
@@ -348,6 +349,7 @@ fn hostile_attacks_make_their_cues() {
         ),
     ] {
         let mut sim = Sim::new(flat()).unwrap();
+        load_rings(&mut sim.world);
         sim.execute_command("/gamerule doMobSpawning false");
         sim.player.position = DVec3::new(4.5, 7., 4.5);
         sim.entities.spawn_extended(

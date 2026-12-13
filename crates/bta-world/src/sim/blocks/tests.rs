@@ -87,7 +87,7 @@ fn ember_ignites_from_player_or_wolf_contact_but_not_pig_contact() {
     assert_eq!(sim.world.block(pos), AIR);
     assert!(
         sim.entities
-            .records()
+            .records(None)
             .values()
             .flatten()
             .any(|tag| tag.get_short("Fire") == Some(100))
@@ -1142,7 +1142,7 @@ fn hazard_magmatic_boulder_ignites_player_and_pig() {
         assert_eq!(sim.player.fire_ticks, fire);
         assert!(
             sim.entities
-                .records()
+                .records(None)
                 .values()
                 .flatten()
                 .any(|tag| tag.get_short("Fire") == Some(fire as i16))

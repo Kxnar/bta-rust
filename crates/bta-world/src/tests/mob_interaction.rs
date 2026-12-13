@@ -61,7 +61,7 @@ fn label_sets_mob_name_without_consuming_or_handling() {
         assert_eq!(s.inventory.held(), Some(label));
         assert_eq!(
             s.entities
-                .mob_kinds()
+                .capped_mobs()
                 .filter(|k| *k == MobSpecies::Cow)
                 .count(),
             usize::from(named == 0)

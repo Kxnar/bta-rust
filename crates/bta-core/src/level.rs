@@ -79,8 +79,8 @@ impl LevelData {
             difficulty_lock: t.get_byte("DifficultyLock").unwrap_or(0) != 0,
             level_name: t.get_string("LevelName").unwrap_or_default().into(),
             last_player_uuid: t.get_string("LastPlayerUUID").map(str::to_owned),
-            game_rules: t.get_compound("GameRules").cloned().unwrap_or_default(),
-            spawn_config: t.get_compound("SpawnConfig").cloned().unwrap_or_default(),
+            game_rules: game_rules(t.get_compound("GameRules")),
+            spawn_config: spawn_config(t.get_compound("SpawnConfig")),
             player: t.get_compound("Player").cloned(),
             raw_extra_tags: extra,
         })
@@ -114,6 +114,35 @@ impl LevelData {
         }
         Tag::compound([("Data", Tag::Compound(c))])
     }
+}
+/// `GameRuleCollection.applyLegacyConversions`: without a `fireSpread` rule, the
+/// old `doFireSpread` switch sets both fire rules (SAVE-47).
+fn game_rules(saved: Option<&Compound>) -> Compound {
+    let mut rules = saved.cloned().unwrap_or_default();
+    if let Some(legacy) = rules.remove("doFireSpread")
+        && !rules.contains_key("fireSpread")
+    {
+        let on = !matches!(legacy, Tag::Byte(0));
+        let spread = if on { "all" } else { "none" };
+        rules.insert("fireSpread".into(), Tag::String(spread.into()));
+        rules.insert("doFireBurn".into(), Tag::Byte(on.into()));
+    }
+    rules
+}
+/// `SpawnerConfig.readFromTag` and `writeToTag`: a tag without a category flag
+/// turns that category off (WORLD-26), while a world without the tag keeps the
+/// defaults. Java never writes an empty tag. Earlier bta-rust builds did, with
+/// spawning on, so an empty one also means the defaults.
+fn spawn_config(saved: Option<&Compound>) -> Compound {
+    let mut config = saved.cloned().unwrap_or_default();
+    let default = Tag::Byte(config.is_empty().into());
+    for key in ["passive", "hostile"] {
+        config.entry(key.into()).or_insert_with(|| default.clone());
+    }
+    config
+        .entry("overrides".into())
+        .or_insert_with(|| Tag::Compound(Compound::default()));
+    config
 }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Weather {

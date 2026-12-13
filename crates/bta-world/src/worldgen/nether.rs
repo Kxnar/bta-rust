@@ -40,6 +40,15 @@ pub(super) struct Nether {
     floe_height: FractalNoise2D<ImprovedPerlinNoise>,
     climate: [FractalNoise2D<SimplexNoise>; 3],
 }
+/// `BiomeProviderNetherB173`: one biome at temperature 1 and humidity 0.
+pub(super) fn beta_climate(c: &mut ChunkData) {
+    c.biome_registry
+        .insert("minecraft:nether.legacy.hell".into(), 0);
+    c.temperature_map.fill(1.);
+    for section in c.sections.iter_mut().flatten() {
+        section.biome_map.fill(0);
+    }
+}
 impl Nether {
     pub(crate) fn new(seed: i64, kind: super::WorldType) -> Self {
         let beta = kind == super::WorldType::NetherBeta173;
@@ -227,17 +236,7 @@ impl Nether {
                 AIR
             }
         });
-        c.biome_registry
-            .insert("minecraft:nether.legacy.hell".into(), 0);
-        c.temperature_map.fill(1.);
-        for section in c.sections.iter_mut().flatten() {
-            for x in 0..16 {
-                for z in 0..16 {
-                    section.set_biome(x, 0, z, 0);
-                    section.set_biome(x, 8, z, 0);
-                }
-            }
-        }
+        beta_climate(c);
         let [x0, z0] = [c.x_pos, c.z_pos].map(|v| f64::from(v.wrapping_mul(16)));
         let sand = self.beach.plane(x0, z0, 16, 1. / 32.);
         let gravel = self
@@ -316,7 +315,15 @@ impl Nether {
                 }
                 let px = f64::from(c.x_pos.wrapping_mul(16).wrapping_add(x as i32));
                 let pz = f64::from(c.z_pos.wrapping_mul(16).wrapping_add(z as i32));
-                let (index, distance) = self.floes.cell(glam::DVec2::new(px / 16., pz / 16.));
+                // GEN-20: lava floes and the shelf add the local fraction in float32.
+                let cell = if matches!(biome, VOLCANIC | SHELF) {
+                    let coordinate =
+                        |chunk: i32, local: usize| f64::from(chunk as f32 + local as f32 / 16.);
+                    glam::DVec2::new(coordinate(c.x_pos, x), coordinate(c.z_pos, z))
+                } else {
+                    glam::DVec2::new(px / 16., pz / 16.)
+                };
+                let (index, distance) = self.floes.cell(cell);
                 let mut cell = JavaRandom::new(i64::from(index));
                 let mut write = |y: i32, id: u16| {
                     if (0..256).contains(&y) {

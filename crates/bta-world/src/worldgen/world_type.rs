@@ -73,7 +73,14 @@ impl WorldType {
             Self::Debug => "minecraft:debug",
         }
     }
-    pub(crate) const fn shared_overworld_population(self) -> bool {
+    /// World types whose chunks are decorated in the loaded world, once all
+    /// eight neighbors have arrived (`ChunkProviderThreaded`). The others have
+    /// a decorator which only writes its own chunk.
+    pub(crate) const fn streamed_population(self) -> bool {
+        !matches!(self, Self::Flat | Self::Empty | Self::Debug)
+    }
+    /// Presets which use `ChunkDecoratorOverworld`.
+    pub(crate) const fn modern_overworld(self) -> bool {
         matches!(
             self,
             Self::OverworldDefault

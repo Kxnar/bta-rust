@@ -100,6 +100,8 @@ fn directional_axis_clipping() {
     let expanded = b.expand(-1., 2., 0.);
     assert_eq!((expanded.min_x, expanded.max_y), (-1., 3.));
 }
+/// SAVE-32 and SAVE-35: both dense readers take a short palette, masked to 14
+/// bits; only version 1 reads biomes.
 #[test]
 fn sectioned_and_dense_layouts() {
     for version in [-1, 1] {
@@ -107,11 +109,7 @@ fn sectioned_and_dense_layouts() {
         let i = y + z * 256 + x * 4096;
         let mut b = vec![0i16; 65536];
         b[i] = if version == 1 { -1 } else { 212 };
-        let blocks = if version == 1 {
-            T::ShortArray(b)
-        } else {
-            T::ByteArray(b.into_iter().map(|v| v as u8).collect())
-        };
+        let blocks = T::ShortArray(b);
         let mut meta = vec![0; 65536];
         meta[i] = 232;
         let mut sky = vec![0; 32768];
@@ -132,12 +130,12 @@ fn sectioned_and_dense_layouts() {
         let s = c.sections[15].as_ref().unwrap();
         assert_eq!(
             s.get_block(x, y & 15, z),
-            if version == 1 { 0x3fff } else { 212 } // SAVE-32: Java masks ids to 14 bits
+            if version == 1 { 0x3fff } else { 212 }
         );
         assert_eq!(s.get_meta(x, 9, z), 232);
         assert_eq!(s.get_sky_light(x, 9, z), 11);
         assert_eq!(s.get_sky_light(x, 8, z), 4);
-        assert_eq!(s.get_biome(x, 9, z), -32);
+        assert_eq!(s.get_biome(x, 9, z), if version == 1 { -32 } else { -1 });
         let canonical = c.to_nbt();
         c.version = 3;
         assert_eq!(ChunkData::from_nbt(&canonical).unwrap(), c);
@@ -173,6 +171,68 @@ fn sectioned_and_dense_layouts() {
             })
         );
     }
+}
+/// SAVE-34, SAVE-35: the tolerant parts of Java's three chunk readers.
+#[test]
+fn malformed_chunk_arrays_read_like_java() {
+    let compound = |fields: Vec<(&str, T)>| {
+        T::Compound(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
+    };
+    let read =
+        |fields: Vec<(&str, T)>| ChunkData::from_nbt(&T::compound([("Level", compound(fields))]));
+    let section = |fields: Vec<(&str, T)>| {
+        read(vec![
+            ("Version", T::Int(3)),
+            (
+                "Sections",
+                T::List {
+                    elem_tag: 10,
+                    items: vec![compound(fields)],
+                },
+            ),
+        ])
+    };
+    // Wrong-length metadata and biomes are replaced; a long palette is cut.
+    let c = section(vec![
+        ("yPos", T::Int(2)),
+        ("Blocks", T::ShortArray(vec![1; 5000])),
+        ("Data", T::ByteArray(vec![3; 7])),
+        ("BiomeMap", T::ByteArray(vec![3; 7])),
+    ])
+    .unwrap();
+    let s = c.sections[2].as_ref().unwrap();
+    assert_eq!((s.get_block(15, 15, 15), s.get_meta(0, 0, 0)), (1, 0));
+    assert_eq!(s.get_biome(0, 0, 0), -1);
+    // A short palette still fails the chunk.
+    assert!(section(vec![("Blocks", T::ShortArray(vec![1; 9]))]).is_err());
+    // A missing yPos is section 0, one outside the world is never read.
+    let c = section(vec![("Blocks", T::ShortArray(vec![1; 4096]))]).unwrap();
+    assert_eq!(c.get_block(0, 0, 0), 1);
+    let c = section(vec![
+        ("yPos", T::Int(16)),
+        ("Blocks", T::ShortArray(vec![1; 9])),
+    ])
+    .unwrap();
+    assert!(c.sections.iter().all(Option::is_none));
+    // An unknown version uses the dense reader; its arrays are tested per
+    // section, so the complete lower sections of a truncated one survive.
+    let mut blocks = vec![1i16; 65536];
+    blocks.truncate(65536 - 100);
+    let c = read(vec![
+        ("Version", T::Int(9)),
+        ("Blocks", T::ShortArray(blocks)),
+    ])
+    .unwrap();
+    assert_eq!((c.get_block(15, 0, 15), c.get_block(0, 255, 0)), (1, 0));
+    // A byte palette needs world conversion and reads as absent.
+    let c = read(vec![
+        ("Version", T::Int(1)),
+        ("Blocks", T::ByteArray(vec![1; 65536])),
+    ])
+    .unwrap();
+    assert_eq!(c.get_block(0, 0, 0), 0);
+    // SAVE-09: absent climate maps stay marked until the provider fills them.
+    assert!(c.temperature_map.iter().all(|&v| v == f64::NEG_INFINITY));
 }
 #[test]
 fn region_allocation_and_compression() {
@@ -259,4 +319,46 @@ fn chunk_bounds_and_pending_ticks() {
     assert_eq!(decoded.raw_extra_level_tags.get("TicksList"), None);
     let nbt = decoded.to_nbt();
     assert_eq!(nbt.get("Level").unwrap().get("TicksList"), Some(&empty));
+}
+
+/// WORLD-26: a saved tag without a category flag turns that category off, as
+/// `SpawnerConfig.readFromTag` does. No tag at all keeps both on.
+#[test]
+fn missing_spawn_flags_read_like_java() {
+    let read = |config: Option<T>| {
+        let mut data = crate::nbt::Compound::default();
+        if let Some(c) = config {
+            data.insert("SpawnConfig".into(), c);
+        }
+        let level =
+            crate::level::LevelData::from_nbt(&T::compound([("Data", T::Compound(data))])).unwrap();
+        ["passive", "hostile"].map(|k| level.spawn_config[k].clone())
+    };
+    assert_eq!(read(None), [T::Byte(1), T::Byte(1)]);
+    let hostile = T::compound([("hostile", T::Byte(1))]);
+    assert_eq!(read(Some(hostile)), [T::Byte(0), T::Byte(1)]);
+    let overrides = T::compound([("overrides", T::compound([]))]);
+    assert_eq!(read(Some(overrides)), [T::Byte(0), T::Byte(0)]);
+}
+
+/// SAVE-47: `doFireSpread` alone sets `fireSpread` and `doFireBurn`, and the old key
+/// is not written again.
+#[test]
+fn legacy_fire_rule_converts_on_load() {
+    let read = |rules: T| {
+        let data = T::compound([("Data", T::compound([("GameRules", rules)]))]);
+        crate::level::LevelData::from_nbt(&data).unwrap().game_rules
+    };
+    for (old, spread) in [(0, "none"), (1, "all")] {
+        let rules = read(T::compound([("doFireSpread", T::Byte(old))]));
+        assert_eq!(rules["fireSpread"], T::String(spread.into()));
+        assert_eq!(rules["doFireBurn"], T::Byte(old));
+        assert!(!rules.contains_key("doFireSpread"));
+    }
+    let rules = read(T::compound([
+        ("doFireSpread", T::Byte(0)),
+        ("fireSpread", T::String("foliage".into())),
+    ]));
+    assert_eq!(rules["fireSpread"], T::String("foliage".into()));
+    assert!(!rules.contains_key("doFireBurn"));
 }

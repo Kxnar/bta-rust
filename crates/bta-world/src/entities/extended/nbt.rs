@@ -85,6 +85,9 @@ impl Entities {
         let id = self.spawn_extended(kind, pos, velocity);
         if let Some(e) = self.extra.last_mut().filter(|e| e.state.id == id) {
             e.restore(t);
+            if kind == WorldEntityKind::Mob(MobSpecies::Wolf) {
+                wolves::migrate_armor(&mut e.original);
+            }
         } else if let Some(e) = self.hostiles.last_mut().filter(|e| e.state.id == id) {
             e.restore(t);
         } else if let Some(e) = self.list.last_mut().filter(|e| e.state.id == id) {

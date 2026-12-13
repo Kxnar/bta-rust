@@ -57,28 +57,42 @@ impl World {
             ));
         }
         if let Some(storage) = storage
-            && let Some((mut c, no_height_map)) = storage.load_chunk_checked(pos)?
+            && let Some((mut c, no_height_map)) =
+                Self::load_saved(storage, generator, block_table, pos)?
         {
-            if no_height_map {
-                recalc_height_and_sky_light(
-                    &mut c,
-                    block_table,
-                    generator.world_type.has_ceiling(),
-                );
-            }
-            if generator.world_type.shared_overworld_population() {
+            if generator.world_type.streamed_population() {
                 return Ok((c, no_height_map));
             }
-            let dirty = no_height_map || !c.terrain_populated;
+            let populated = c.terrain_populated;
             generator.decorate_with_table(&mut c, block_table);
-            return Ok((c, dirty));
+            // `insert_chunk` finishes a new population with the world's weather.
+            c.terrain_populated = populated;
+            return Ok((c, no_height_map || !populated));
         }
-        if generator.world_type.shared_overworld_population() {
+        if generator.world_type.streamed_population() {
             return Ok((generator.generate(pos.x, pos.z), true));
         }
         let mut c = generator.generate_unlit(pos.x, pos.z);
         generator.decorate_with_table(&mut c, block_table);
+        c.terrain_populated = false;
         Ok((c, true))
+    }
+    /// Read a saved chunk as `ChunkLoaderRegion` does, also reporting whether
+    /// its height and sky light had to be recalculated (SAVE-07).
+    fn load_saved(
+        storage: &WorldStorage,
+        generator: &WorldGenerator,
+        block_table: &BlockTable,
+        pos: ChunkPos,
+    ) -> io::Result<Option<(ChunkData, bool)>> {
+        let Some((mut c, no_height_map)) = storage.load_chunk_checked(pos)? else {
+            return Ok(None);
+        };
+        if no_height_map {
+            recalc_height_and_sky_light(&mut c, block_table, generator.world_type.has_ceiling());
+        }
+        import::repair_chunk(&mut c, generator);
+        Ok(Some((c, no_height_map)))
     }
     pub(crate) fn load_entities(&mut self, entities: &mut crate::entities::Entities) {
         for c in self.chunks.values_mut().filter(|c| !c.entities_loaded) {
@@ -212,6 +226,7 @@ impl World {
     /// World.tick clears the positions already updated immediately during population.
     pub(crate) fn begin_population_tick(&mut self) {
         self.population_ticks.clear();
+        self.population_sky.clear();
     }
     pub fn has_chunk(&self, p: ChunkPos) -> bool {
         self.chunks.contains_key(&p)
@@ -229,13 +244,17 @@ impl World {
                 let Some(storage) = self.storage.as_ref() else {
                     continue;
                 };
-                let Some(mut c) = storage.load_chunk(p)? else {
+                let Some((mut c, mut dirty)) =
+                    Self::load_saved(storage, &self.generator, &self.blocks, p)?
+                else {
                     continue;
                 };
-                let mut dirty = false;
-                if !self.generator.world_type.shared_overworld_population() {
-                    dirty = !c.terrain_populated;
+                if !self.generator.world_type.streamed_population() {
+                    let populated = c.terrain_populated;
+                    dirty |= !populated;
                     self.generator.decorate_with_table(&mut c, &self.blocks);
+                    // `insert_chunk` finishes a new population with the world's weather.
+                    c.terrain_populated = populated;
                 }
                 self.insert_chunk(c, dirty);
             }
@@ -254,10 +273,15 @@ impl World {
             }
         })
     }
+    /// `TilePos.inBounds` for a loaded column.
     pub fn contains(&self, p: BlockPos) -> bool {
-        (0..256).contains(&p.y) && self.chunks.contains_key(&p.chunk())
+        let limit = super::MAX_BLOCK.unsigned_abs();
+        (0..256).contains(&p.y)
+            && p.x.unsigned_abs() <= limit
+            && p.z.unsigned_abs() <= limit
+            && self.chunks.contains_key(&p.chunk())
     }
-    pub fn insert_chunk(&mut self, c: ChunkData, dirty: bool) {
+    pub fn insert_chunk(&mut self, mut c: ChunkData, mut dirty: bool) {
         let p = ChunkPos {
             x: c.x_pos,
             z: c.z_pos,
@@ -265,8 +289,23 @@ impl World {
         if self.chunks.contains_key(&p) {
             return;
         }
+        if let Some(spill) = self.population_spill.remove(&p) {
+            apply_spill(&mut c, &spill);
+            lighting::solve_chunk_lighting(
+                &mut c,
+                &self.blocks,
+                self.generator.world_type.has_sky(),
+            );
+            dirty = true;
+        }
+        self.population_sky.fresh.insert((p.x, p.z));
         self.publish_chunk(c, dirty);
-        if !self.generator.world_type.shared_overworld_population() {
+        if !self.generator.world_type.streamed_population() {
+            let loaded = self.chunks.get_mut(&p);
+            if let Some(loaded) = loaded.filter(|c| !c.meta.terrain_populated) {
+                loaded.meta.terrain_populated = true;
+                self.settle_weather(p);
+            }
             return;
         }
         for dz in -1..=1 {
@@ -286,8 +325,26 @@ impl World {
         }
     }
 
+    /// A chunk as a decorating owner sees it, or `None` for pristine terrain. Java loads
+    /// chunks beyond the population window on first access.
     pub(crate) fn population_snapshot(&self, p: ChunkPos) -> Option<ChunkData> {
-        self.chunks.get(&p).map(|chunk| chunk.encode(&[]))
+        if let Some(chunk) = self.chunks.get(&p) {
+            return Some(chunk.encode(&[]));
+        }
+        let stored = self
+            .storage
+            .as_ref()
+            .and_then(|storage| storage.load_chunk_checked(p).ok().flatten());
+        let spill = self.population_spill.get(&p);
+        let mut c = match stored {
+            Some((c, _)) => c,
+            None if spill.is_some() => self.generator.generate_unlit(p.x, p.z),
+            None => return None,
+        };
+        if let Some(spill) = spill {
+            apply_spill(&mut c, spill);
+        }
+        Some(c)
     }
 
     fn try_populate_owner(&mut self, owner: ChunkPos) {
@@ -301,7 +358,10 @@ impl World {
         let tiles = positions.map(|p| Arc::new(self.chunks[&p].encode(&[])));
         let mut rng = self.population_rng.clone();
         let mut ticks = std::mem::take(&mut self.population_ticks);
-        let updated = crate::worldgen::decorator::loaded_owner(tiles, self, &mut rng, &mut ticks);
+        let mut sky = std::mem::take(&mut self.population_sky);
+        let updated =
+            crate::worldgen::decorator::loaded_owner(tiles, self, &mut rng, &mut ticks, &mut sky);
+        self.population_sky = sky;
         self.population_rng = rng;
         self.population_ticks = ticks;
         self.commit_population(owner, updated);
@@ -316,6 +376,11 @@ impl World {
         let mut remove_tiles = FxHashSet::default();
         for (pos, id, meta) in updates.blocks {
             if !self.contains(pos) {
+                self.population_spill
+                    .entry(pos.chunk())
+                    .or_default()
+                    .blocks
+                    .push((pos, id, meta));
                 continue;
             }
             let old = self.block(pos);
@@ -363,7 +428,13 @@ impl World {
                 });
         }
         for (p, id, tile) in updates.tiles {
-            if self.contains(p) && self.block(p) == id {
+            if !self.contains(p) {
+                self.population_spill
+                    .entry(p.chunk())
+                    .or_default()
+                    .tiles
+                    .push((p, id, tile));
+            } else if self.block(p) == id {
                 self.restore_tile(p, tile);
                 if id == crate::ids::THERMAL_VENT {
                     self.vents.insert(p);
@@ -408,16 +479,27 @@ impl World {
         let loaded = self.chunks.get_mut(&owner).unwrap();
         let mut residents = loaded.encode(&[]);
         residents.entities.clear();
-        crate::entities::populate_animals(
-            &mut residents,
-            crate::worldgen::feature_seed(self.generator.seed, owner.x, owner.z),
-        );
+        let kind = self.generator.world_type;
+        if !kind.is_nether() && !kind.is_skyblock() {
+            crate::entities::populate_animals(
+                &mut residents,
+                crate::worldgen::feature_seed(self.generator.seed, owner.x, owner.z),
+            );
+        }
         if !residents.entities.is_empty() {
             loaded.meta.entities.extend(residents.entities);
             loaded.entities_loaded = false;
         }
         loaded.meta.terrain_populated = true;
         loaded.dirty = true;
+        self.settle_weather(owner);
+    }
+
+    /// WEATHER-02: `ChunkProviderThreaded.decorate` ends with the weather's effect.
+    fn settle_weather(&mut self, p: ChunkPos) {
+        if let Some(weather) = self.load_weather {
+            weather.settle(self, p);
+        }
     }
 
     fn publish_chunk(&mut self, mut c: ChunkData, mut dirty: bool) {
@@ -531,6 +613,8 @@ impl World {
                         t.get_string("id"),
                         Some(
                             "minecraft:furnace"
+                                | "minecraft:piston_moving"
+                                | "Piston"
                                 | "Furnace"
                                 | "minecraft:furnace_blast"
                                 | "minecraft:trommel"
@@ -546,7 +630,7 @@ impl World {
                         && (0..256).contains(&b.y)
                         && matches!(
                             local.block((b.x & 15) as usize, b.y as usize, (b.z & 15) as usize),
-                            660..=663 | 670..=671 | 640 | 900
+                            523 | 660..=663 | 670..=671 | 640 | 900
                         )
                 }),
         );
@@ -668,6 +752,10 @@ impl World {
         Ok(batch.len() < limit)
     }
     pub fn save_dirty_chunks(&mut self) -> io::Result<()> {
+        while !self.population_spill.is_empty() {
+            let waiting: Vec<_> = self.population_spill.keys().copied().collect();
+            self.ensure_chunks(waiting)?;
+        }
         let storage = self.storage()?;
         self.save_chunk_set(self.chunks.values(), None, |_| true, false)?;
         storage.save_metadata()?;
@@ -675,6 +763,29 @@ impl World {
             c.dirty = false;
         }
         Ok(())
+    }
+}
+
+fn apply_spill(c: &mut ChunkData, spill: &crate::worldgen::decorator::Population) {
+    for &(pos, id, meta) in &spill.blocks {
+        let (x, y, z) = coords(pos);
+        let section = pos.y as usize / 16;
+        if c.sections[section].is_none() {
+            let mut s = Box::new(bta_core::chunk::ChunkSection::new(section as u8));
+            s.biome_map = crate::worldgen::biomes::omitted_section(&c.sections, section);
+            c.sections[section] = Some(s);
+        }
+        let s = c.sections[section].as_mut().unwrap();
+        s.set_block(x, y, z, id);
+        s.set_meta(x, y, z, meta);
+        c.tile_entities
+            .retain(|tag| containers::position(tag) != Some(pos));
+    }
+    for (pos, id, tag) in &spill.tiles {
+        let (x, _, z) = coords(*pos);
+        if c.get_block(x, pos.y as usize, z) == *id {
+            c.tile_entities.push(tag.clone());
+        }
     }
 }
 

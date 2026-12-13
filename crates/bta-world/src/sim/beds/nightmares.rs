@@ -1,13 +1,10 @@
+//! `SpawnerMobs.isUnsafeToSleep` and `performSleepSpawning` (SIM-09).
+
+use super::super::{farming::offset, spawning::suffocates};
 use super::*;
 use crate::entities::{MobSpecies, WorldEntityKind};
 
 impl Sim {
-    fn nightmare_suffocates(&self, p: BlockPos) -> bool {
-        // Farmland, dirt paths, conduits and permaice override BlockLogic.
-        matches!(self.world.block(p), 210 | 700 | 731 | 824)
-            || crate::redstone::normal_cube(&self.world, p)
-    }
-
     // BlockLogicBed.getNearestEmptyTilePos scans both halves, including overlap.
     pub(super) fn bed_exit(&self, head: BlockPos, mut skip: usize) -> Option<BlockPos> {
         let foot = head.offset(crate::redstone::repeater_input(self.world.meta(head)).opposite());
@@ -45,13 +42,13 @@ impl Sim {
             let mut p = offset(base, delta(32), delta(16), delta(32));
             let start = p.y.clamp(1, height);
             p.y = start - 1;
-            while p.y > 2 && !self.nightmare_suffocates(p) {
+            while p.y > 2 && !suffocates(&self.world, p) {
                 p.y -= 1;
             }
             while p.y < start + 16
                 && p.y < height
-                && (!self.nightmare_suffocates(p.offset(Direction::Down))
-                    || self.nightmare_suffocates(p)
+                && (!suffocates(&self.world, p.offset(Direction::Down))
+                    || suffocates(&self.world, p)
                     || self.world.blocks.is_liquid(self.world.block(p)))
             {
                 p.y += 1;
@@ -154,8 +151,11 @@ mod tests {
         let mut s = room();
         s.sleep_at(HEAD);
         assert!(!s.player.sleeping);
-        assert_eq!(s.drain_feedback(), ["It's not safe to sleep here."]);
-        assert_eq!(s.entities.mob_kinds().count(), 0);
+        assert_eq!(
+            s.drain_feedback(),
+            ["Respawn point set.", "It's not safe to sleep here."]
+        );
+        assert_eq!(s.entities.capped_mobs().count(), 0);
         assert_eq!(s.bed_spawn, Some(HEAD));
 
         s.execute_command("/gamerule doNightmares false");
@@ -192,7 +192,10 @@ mod tests {
         s.world.difficulty = 0;
         s.sleep_at(HEAD);
         assert!(!s.player.sleeping);
-        assert_eq!(s.drain_feedback(), ["It's not safe to sleep here."]);
+        assert_eq!(
+            s.drain_feedback(),
+            ["Respawn point set.", "It's not safe to sleep here."]
+        );
         s.execute_command("/gamerule doNightmares false");
         s.sleep_at(HEAD);
         s.execute_command("/gamerule doNightmares true");
@@ -200,7 +203,7 @@ mod tests {
         s.player.sleep_ticks = 99;
         s.tick_sleep();
         assert!(s.seasons.time >= 24000);
-        assert_eq!(s.entities.mob_kinds().count(), 0);
+        assert_eq!(s.entities.capped_mobs().count(), 0);
     }
 
     #[test]

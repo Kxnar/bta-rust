@@ -299,7 +299,7 @@ impl LiveApp {
         use crate::chat::CommandEffect;
         match out.effect {
             Some(CommandEffect::DimensionChanged) => {
-                super::session::reset_dimension(s)?;
+                super::session::enter_dimension(s)?;
                 if let Some(r) = &mut self.renderer {
                     r.clear_world()?;
                 }

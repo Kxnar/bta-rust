@@ -174,7 +174,7 @@ fn passive_population_and_hostile_pose_roundtrip() {
     assert!(state.limb_swing_amount > 0.);
     assert_eq!(state.limb_swing, state.limb_swing_amount);
     assert!(
-        mobs.records()
+        mobs.records(None)
             .values()
             .flatten()
             .any(|t| t.get_string("id") == Some("minecraft:skeleton")
@@ -184,7 +184,7 @@ fn passive_population_and_hostile_pose_roundtrip() {
 
 #[test]
 fn clumping_obeys_range_count_metadata_and_toggle() {
-    let mut sim = Sim::new(flat()).unwrap();
+    let mut sim = Sim::new(flat_area()).unwrap();
     sim.player.position = DVec3::new(1., 12., 1.);
     for (x, n, meta) in [(8., 6, 0), (8.5, 5, 0), (8., 2, 1), (12., 2, 0)] {
         sim.entities.spawn(
@@ -256,7 +256,7 @@ fn player_bow_and_flying_butterflies_face_their_direction_of_travel() {
         (180., DVec3::NEG_Z),
         (270., DVec3::X),
     ] {
-        let mut sim = Sim::new(flat()).unwrap();
+        let mut sim = Sim::new(flat_area()).unwrap();
         sim.player.position = DVec3::new(8., 14., 8.);
         sim.inventory.slots[0] = Some(ItemStack::new(TOOL_BOW, 1));
         sim.inventory.slots[1] = Some(ItemStack::new(16390, 8));
@@ -522,7 +522,7 @@ fn boat_motion_matches_java_in_air_at_the_waterline_and_in_a_current() {
 #[test]
 fn imported_item_with_negative_lifetime_stays() {
     use bta_core::nbt::NbtTag as Tag;
-    let mut sim = Sim::new(flat()).unwrap();
+    let mut sim = Sim::new(flat_area()).unwrap();
     let doubles = |values: [f64; 3]| Tag::List {
         elem_tag: 6,
         items: values.into_iter().map(Tag::Double).collect(),
@@ -543,7 +543,7 @@ fn imported_item_with_negative_lifetime_stays() {
     for _ in 0..3 {
         sim.step(InputFrame::default()).unwrap();
     }
-    let lifetimes: Vec<_> = sim.entities.records()[&ChunkPos::default()]
+    let lifetimes: Vec<_> = sim.entities.records(None)[&ChunkPos::default()]
         .iter()
         .map(|t| t.get_int("Lifetime"))
         .collect();
@@ -554,7 +554,7 @@ fn imported_item_with_negative_lifetime_stays() {
 fn falling_block_without_removal_flag_keeps_its_source() {
     // SAVE-36: Java reads a missing `hasRemovedBlock` as true.
     use bta_core::nbt::NbtTag as Tag;
-    let mut sim = Sim::new(flat()).unwrap();
+    let mut sim = Sim::new(flat_area()).unwrap();
     let doubles = |values: [f64; 3]| Tag::List {
         elem_tag: 6,
         items: values.into_iter().map(Tag::Double).collect(),

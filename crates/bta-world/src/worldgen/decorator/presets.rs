@@ -45,11 +45,22 @@ fn hell(c: &mut Area, seed: i64, noise: f64) {
         } else {
             FLUID_LAVA_STILL
         };
-        lake::place(c, &mut r, fluid, IVec3::new(x, y, z), 128);
+        lake::place(c, &mut r, fluid, IVec3::new(x, y, z));
     }
     rooms(c, &mut stream("dungeon"), true);
     labyrinth::attempt(c, &mut stream("labyrinth"), true);
-    place_ore(c, &mut stream("clay"), 128, BLOCK_CLAY, 20, 32, 1);
+    // GEN-22: Java adds the owner's world X to both horizontal offsets.
+    let origin = c.world_pos(IVec3::ZERO);
+    let mut r = stream("clay");
+    for _ in 0..20 {
+        let x = r.next_int_bounded(16);
+        let y = r.next_int_bounded(128);
+        let z = origin.x - origin.z + r.next_int_bounded(16);
+        let p = IVec3::new(x, y, z);
+        if is_water(get(c, p)) {
+            vein(c, &mut r, p.as_dvec3(), 32, BLOCK_CLAY);
+        }
+    }
     for ((ore, count, size, divisor), key) in VEINS.into_iter().zip([
         "dirt_ore",
         "gravel_ore",
@@ -103,7 +114,7 @@ pub(super) fn beta(c: &mut Area, r: &mut JavaRandom, noise: f64) {
                 r.next_int_bounded(16),
             );
             if fluid == FLUID_WATER_STILL || p.y < 64 || r.next_int_bounded(10) == 0 {
-                lake::place(c, r, fluid, p, 128);
+                lake::place(c, r, fluid, p);
             }
         }
     }
@@ -126,7 +137,7 @@ pub(super) fn beta(c: &mut Area, r: &mut JavaRandom, noise: f64) {
             );
         }
     }
-    trees::place(c, r, 128, noise, b);
+    trees::place(c, r, noise, b);
     let flowers = match b {
         LEGACY_FOREST | LEGACY_TAIGA => 2,
         LEGACY_SEASONAL_FOREST => 4,

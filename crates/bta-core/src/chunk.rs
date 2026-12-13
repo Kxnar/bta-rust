@@ -82,30 +82,27 @@ impl ChunkSection {
     pub fn is_empty(&self) -> bool {
         self.blocks.iter().all(|&v| v == 0)
     }
-    fn decode(t: &Tag) -> io::Result<Self> {
-        let y = t
-            .get_int("yPos")
-            .filter(|v| (0..16).contains(v))
-            .ok_or_else(|| invalid("invalid section yPos"))?;
-        let mut s = Self::new(y as u8);
+    /// `ChunkLoaderLegacy.loadChunkSectionFromCompound`. Metadata and biome
+    /// arrays of the wrong length are replaced by empty ones (SAVE-34). Java
+    /// indexes the block and light arrays, so a longer one keeps its prefix
+    /// and a shorter one fails the chunk.
+    fn decode(y: u8, t: &Tag) -> io::Result<Self> {
+        let mut s = Self::new(y);
         if let Some(b) = t.get_short_array("Blocks") {
             // MissingBlockFixer masks every saved ID to 14 bits (SAVE-32).
-            s.blocks = fixed::<_, 4096>(b)?.map(|v| v as u16 & 0x3fff)
+            s.blocks = prefix::<_, 4096>(b)?.map(|v| v as u16 & 0x3fff)
         }
-        for (key, dst) in [
-            ("Data", &mut s.data[..]),
-            ("SkyLight", &mut s.sky_light[..]),
-            ("BlockLight", &mut s.block_light[..]),
-        ] {
-            if let Some(b) = t.get_byte_array(key) {
-                if b.len() != dst.len() {
-                    return Err(invalid("invalid section array length"));
-                }
-                dst.copy_from_slice(b)
-            }
+        if let Some(b) = t.get_byte_array("Data").and_then(|b| b.try_into().ok()) {
+            s.data = b;
         }
-        if let Some(b) = t.get_byte_array("BiomeMap") {
-            s.biome_map = fixed::<_, 512>(b)?.map(|v| v as i8)
+        if let Some(b) = t.get_byte_array("SkyLight") {
+            s.sky_light = prefix(b)?;
+        }
+        if let Some(b) = t.get_byte_array("BlockLight") {
+            s.block_light = prefix(b)?;
+        }
+        if let Some(Ok(b)) = t.get_byte_array("BiomeMap").map(<[u8; 512]>::try_from) {
+            s.biome_map = b.map(|v| v as i8)
         }
         Ok(s)
     }
@@ -135,9 +132,10 @@ impl ChunkSection {
         Tag::Compound(c)
     }
 }
-fn fixed<T: Copy, const N: usize>(s: &[T]) -> io::Result<[T; N]> {
-    s.try_into()
-        .map_err(|_| invalid("unexpected chunk array length"))
+fn prefix<T: Copy, const N: usize>(s: &[T]) -> io::Result<[T; N]> {
+    s.first_chunk()
+        .copied()
+        .ok_or_else(|| invalid("truncated chunk array"))
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChunkData {
@@ -204,16 +202,23 @@ impl ChunkData {
             .get("Level")
             .filter(|v| v.as_compound().is_some())
             .ok_or_else(|| invalid("missing Level compound"))?;
+        // ChunkLoaderLegacy.getChunkReaderByVersion: every version other than
+        // 1, 2 and 3 uses the pre-versioned dense reader (SAVE-34).
         let version = t.get_int("Version").unwrap_or(-1);
+        let legacy = !matches!(version, 1..=3);
         let mut chunk = Self {
             x_pos: t.get_int("xPos").unwrap_or(0),
             z_pos: t.get_int("zPos").unwrap_or(0),
             version,
-            average_block_height: t.get_int("AverageBlockHeight").unwrap_or(if version < 1 {
+            average_block_height: if legacy {
                 -1
             } else {
-                0
-            }),
+                t.get_int("AverageBlockHeight").unwrap_or(0)
+            },
+            // Unset climate cells hold Java's negative infinity marker until
+            // the world asks its biome provider for them (SAVE-09).
+            temperature_map: [f64::NEG_INFINITY; 256],
+            humidity_map: [f64::NEG_INFINITY; 256],
             ticks_on_unload: if version == 3 {
                 t.get_long("TicksOnUnload").unwrap_or_default()
             } else {
@@ -225,38 +230,59 @@ impl ChunkData {
             ..Default::default()
         };
         if let Some(a) = t.get_short_array("HeightMap") {
-            chunk.height_map = fixed(a)?
-        } else if let Some(a) = t.get_byte_array("HeightMap") {
-            chunk.height_map = fixed::<_, 256>(a)?.map(i16::from)
+            chunk.height_map = prefix(a)?
         }
-        if let Some(a) = t.get_double_array("TemperatureMap") {
-            chunk.temperature_map = fixed(a)?
-        }
-        if let Some(a) = t.get_double_array("HumidityMap") {
-            chunk.humidity_map = fixed(a)?
-        }
-        if let Some(reg) = t.get("Registries").and_then(|r| r.get_compound("Biomes")) {
-            for (k, v) in reg {
-                let Tag::Int(id) = v else {
-                    return Err(invalid("invalid biome ID"));
-                };
-                chunk.biome_registry.insert(k.clone(), *id);
+        if !legacy {
+            for (key, map) in [
+                ("TemperatureMap", &mut chunk.temperature_map),
+                ("HumidityMap", &mut chunk.humidity_map),
+            ] {
+                if let Some(a) = t.get_double_array(key).filter(|a| !a.is_empty()) {
+                    *map = prefix(a)?
+                }
+            }
+            if let Some(reg) = t.get("Registries").and_then(|r| r.get_compound("Biomes")) {
+                for (k, v) in reg {
+                    let Tag::Int(id) = v else {
+                        return Err(invalid("invalid biome ID"));
+                    };
+                    chunk.biome_registry.insert(k.clone(), *id);
+                }
             }
         }
         match version {
             2 | 3 => {
                 // ChunkReaderVersion3.findSection takes the first tag with a
-                // matching yPos (SAVE-33).
+                // matching yPos (SAVE-33), so a section outside Y 0..16 is
+                // never read and a missing yPos reads as zero (SAVE-34).
                 for section in t.get_list("Sections").unwrap_or_default() {
-                    let s = ChunkSection::decode(section)?;
-                    let y = s.y_pos as usize;
-                    if chunk.sections[y].is_none() {
-                        chunk.sections[y] = Some(Box::new(s));
+                    if section.as_compound().is_none() {
+                        continue;
+                    }
+                    let y = section.get_int("yPos").unwrap_or(0);
+                    if let Some(slot @ None) = usize::try_from(y)
+                        .ok()
+                        .and_then(|y| chunk.sections.get_mut(y))
+                    {
+                        *slot = Some(Box::new(ChunkSection::decode(y as u8, section)?));
                     }
                 }
             }
-            -1..=1 => chunk.decode_dense(t)?,
-            _ => return Err(invalid("unsupported chunk version")),
+            _ => {
+                // Java's native ID 0, left in sections without a biome map.
+                const DRIFT: &str = "minecraft:drift.drift";
+                let unset = if legacy {
+                    -1
+                } else {
+                    let used = &mut chunk.biome_registry;
+                    let free = (0..=i8::MAX)
+                        .find(|&id| !used.values().any(|&v| v == i32::from(id)))
+                        .unwrap_or(-1);
+                    let id = *used.entry(DRIFT.into()).or_insert(free.into());
+                    i8::try_from(id).unwrap_or(-1)
+                };
+                chunk.decode_dense(t, legacy, unset);
+            }
         }
         for (k, v) in t.as_compound().unwrap() {
             // SCHED-01: ChunkReaderVersion3.getTickList returns an empty map
@@ -290,39 +316,34 @@ impl ChunkData {
         }
         Ok(chunk)
     }
-    fn decode_dense(&mut self, t: &Tag) -> io::Result<()> {
-        let short = t.get_short_array("Blocks");
-        let byte = t.get_byte_array("Blocks");
+    /// `ChunkReaderLegacy` and `ChunkReaderVersion1`. Each array is tested per
+    /// section, so a truncated one keeps its complete lower sections (SAVE-34).
+    /// The palette must be a short array; an unconverted byte array reads as
+    /// absent (SAVE-35). World conversion handles those saves.
+    fn decode_dense(&mut self, t: &Tag, legacy: bool, unset: i8) {
+        let blocks = t.get_short_array("Blocks");
         let data = t.get_byte_array("Data");
         let sky = t.get_byte_array("SkyLight");
         let light = t.get_byte_array("BlockLight");
-        let biome = t.get_byte_array("BiomeMap");
-        for (len, n) in [
-            (short.map(<[_]>::len), 65536),
-            (byte.map(<[_]>::len), 65536),
-            (data.map(<[_]>::len), 65536),
-            (sky.map(<[_]>::len), 32768),
-            (light.map(<[_]>::len), 32768),
-            (biome.map(<[_]>::len), 8192),
-        ] {
-            if len.is_some_and(|len| len != n) {
-                return Err(invalid("invalid dense chunk array length"));
-            }
-        }
+        let biome = t.get_byte_array("BiomeMap").filter(|_| !legacy);
         for (sy, section) in self.sections.iter_mut().enumerate() {
+            let last = 15 * 4096 + 15 * 256 + sy * 16 + 15;
+            let blocks = blocks.filter(|a| last < a.len());
+            let data = data.filter(|a| last < a.len());
+            let sky = sky.filter(|a| last < a.len() * 2);
+            let light = light.filter(|a| last < a.len() * 2);
+            let biome = biome.filter(|a| (sy * 2 + 1) * 256 + 255 < a.len());
             let mut s = ChunkSection::new(sy as u8);
-            if self.version == 1 && biome.is_none() {
-                s.biome_map.fill(0);
-            }
+            s.biome_map.fill(unset);
             for ly in 0..16 {
                 let y = ly + 16 * sy;
                 for z in 0..16 {
                     for x in 0..16 {
                         let i = y + 256 * z + 4096 * x;
                         let j = index(x, ly, z);
-                        s.blocks[j] = short
-                            .map_or_else(|| byte.map_or(0, |a| u16::from(a[i])), |a| a[i] as u16)
-                            & 0x3fff;
+                        if let Some(a) = blocks {
+                            s.blocks[j] = a[i] as u16 & 0x3fff
+                        }
                         if let Some(a) = data {
                             s.data[j] = a[i]
                         }
@@ -342,7 +363,6 @@ impl ChunkData {
             }
             *section = Some(Box::new(s));
         }
-        Ok(())
     }
     pub fn to_nbt(&self) -> Tag {
         let mut c = self.raw_extra_level_tags.clone();

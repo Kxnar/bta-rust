@@ -24,7 +24,7 @@ fn position(args: &[&str], base: DVec3) -> Option<DVec3> {
         coordinate(y, base.y)?,
         coordinate(z, base.z)?,
     );
-    (p.is_finite() && p.abs().max_element() < 30_000_000.).then_some(p)
+    crate::save_state::in_world(p).then_some(p)
 }
 
 impl Sim {
@@ -93,7 +93,13 @@ impl Sim {
                 let p = position(xyz, self.player.position).ok_or("Usage: /tp x y z")?;
                 self.teleport(p)
             }
-            ["spawn"] => self.teleport(self.respawn_position()),
+            // CommandSpawn uses the world spawn, never the player's bed.
+            ["spawn"] => {
+                let p = self
+                    .world_spawn_teleport_position()
+                    .ok_or("Could not load chunk")?;
+                self.teleport(p.into())
+            }
             ["spawn", "get"] => {
                 let BlockPos { x, y, z } = self.world_spawn_position();
                 Ok(format!(
@@ -368,7 +374,7 @@ impl Sim {
     }
     pub fn world_spawn_position(&self) -> BlockPos {
         self.world.storage.as_ref().map_or_else(
-            || BlockPos::from_coords(self.spawn_position.to_array()),
+            || BlockPos::from_coords(self.spawn_position.to_array()).offset(Direction::Down),
             |storage| BlockPos {
                 x: storage.level.spawn_x,
                 y: storage.level.spawn_y,
@@ -385,7 +391,7 @@ impl Sim {
         }
         self.spawn_position = DVec3::new(
             f64::from(pos.x) + 0.5,
-            f64::from(pos.y),
+            f64::from(pos.y) + 1.,
             f64::from(pos.z) + 0.5,
         );
     }
@@ -641,7 +647,8 @@ impl Sim {
         self.world
             .ensure_chunk(column(p))
             .map_err(|_| "Could not load chunk")?;
-        self.command(InputCommand::Teleport(p.to_array()));
+        self.command(InputCommand::Teleport(p.to_array()))
+            .map_err(|_| "Could not load chunk")?;
         Ok(format!("Position {} {} {}", p.x, p.y, p.z))
     }
     fn lookup_id(&self, name: &str, block: bool) -> Option<u16> {
@@ -714,7 +721,7 @@ mod tests {
         let index = sim.inventory.active_slot_index();
         let item = ItemStack::new(1, 9);
         sim.inventory.slots[index] = Some(item);
-        sim.command(InputCommand::DropStack);
+        sim.command(InputCommand::DropStack).unwrap();
         assert!(sim.inventory.slots[index].is_none());
         assert!(
             sim.entities

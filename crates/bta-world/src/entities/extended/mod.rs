@@ -245,7 +245,7 @@ impl Entities {
         self.extra.retain_mut(|e| {
             use WorldEntityKind::*;
             let p = e.state.position;
-            if !world.has_chunk(crate::sim::column(p)) {
+            if e.asleep || !world.has_chunk(crate::sim::column(p)) {
                 return true;
             }
             let kind = e.state.kind;
@@ -376,7 +376,7 @@ impl Entities {
             if matches!(kind, Mob(MobSpecies::Squid | MobSpecies::Ghast)) {
                 e.block_effects(world, e.ext_bounds(), e.was_in_water == Some(true));
             }
-            e.state.position.y >= -64.
+            matches!(kind, Mob(_)) || e.state.position.y >= -64.
         });
         pushes.finish(self);
         self.apply_hooks(hooks, player.position);

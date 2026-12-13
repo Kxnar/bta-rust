@@ -92,7 +92,7 @@ impl Sim {
     }
 }
 
-pub(super) fn has_layer_support(world: &World, pos: BlockPos, id: u16) -> bool {
+pub(crate) fn has_layer_support(world: &World, pos: BlockPos, id: u16) -> bool {
     id == SLATE_LAYER
         || block_face_support(world, pos.offset(Direction::Down), Direction::Up) == FULL
 }

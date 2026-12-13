@@ -232,7 +232,7 @@ fn mob_death_countdown_survives_native_reload_without_respending_loot() {
         mobs.begin_tick();
         assert!(mobs.mob_feedback(&world, &reg, &mut Vec::new()).is_empty());
     }
-    let saved = mobs.records();
+    let saved = mobs.records(None);
     assert!(
         saved
             .values()
@@ -278,11 +278,7 @@ fn mob_death_countdown_survives_native_reload_without_respending_loot() {
 #[test]
 fn walking_mob_footsteps_use_ice_at_native_distance_marks() {
     let mut sim = settled_sim();
-    for x in 0..16 {
-        for z in 0..16 {
-            sim.world.set_block(p(x, 6, z), ICE, 0);
-        }
-    }
+    load_rings(&mut sim.world);
     let at = DVec3::new(3.5, 7., 3.5);
     let pig = sim
         .entities
@@ -291,6 +287,12 @@ fn walking_mob_footsteps_use_ice_at_native_distance_marks() {
     let mut previous = at;
     let mut heard = 0;
     for _ in 0..7 {
+        // Weather melts ice outside snowy biomes, so lay it again every tick.
+        for x in 0..16 {
+            for z in 0..16 {
+                sim.world.set_block(p(x, 6, z), ICE, 0);
+            }
+        }
         let events = sim.step(InputFrame::default()).unwrap();
         let pose = sim.entities.render_states().find(|e| e.id == pig).unwrap();
         let delta = pose.position - previous;
@@ -299,7 +301,10 @@ fn walking_mob_footsteps_use_ice_at_native_distance_marks() {
         for (_, id, at) in footsteps(&events) {
             if at == pose.position {
                 let mark = (heard + 2) as f64;
-                assert!(before < mark && mark <= distance);
+                assert!(
+                    before < mark && mark <= distance,
+                    "{before} {mark} {distance} {pose:?}"
+                );
                 assert_eq!(id, ICE);
                 heard += 1;
             }
@@ -313,6 +318,7 @@ fn audio_fixture() -> Sim {
     let mut sim = Sim::new(World::new(887, WorldType::Empty)).unwrap();
     sim.execute_command("/gamerule doMobSpawning false");
     sim.player.position = DVec3::new(8.5, 10., 8.5);
+    load_rings(&mut sim.world);
     sim.world.set_block(p(8, 9, 8), STONE, 0);
     sim
 }

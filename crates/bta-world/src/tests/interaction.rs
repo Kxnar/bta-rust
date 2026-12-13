@@ -315,7 +315,7 @@ fn seat_item_places_and_swings() {
 
 #[test]
 fn mining_placement_pickup_and_furnace() {
-    let mut sim = Sim::with_registry(flat(), Arc::new(registry())).unwrap();
+    let mut sim = Sim::with_registry(flat_area(), Arc::new(registry())).unwrap();
     sim.player.position = DVec3::new(3.5, 7., 3.5);
     sim.world.set_block(p(3, 8, 5), DIRT, 0);
     sim.world.set_block(p(3, 8, 6), STONE, 0);
