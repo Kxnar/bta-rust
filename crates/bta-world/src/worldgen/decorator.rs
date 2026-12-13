@@ -32,6 +32,18 @@ pub(super) type Density = FractalNoise2D<ImprovedPerlinNoise>;
 pub(super) fn density(seed: i64) -> Density {
     Density::new(ImprovedPerlinNoise::gen_octaves(seed, 8, 74))
 }
+impl crate::WorldGenerator {
+    /// `ChunkDecoratorOverworldB173.forestNoise` skips 82 octaves, the others 74.
+    fn tree_density(&self) -> &Density {
+        self.tree_density.get_or_init(|| {
+            if self.world_type == crate::WorldType::OverworldBeta173 {
+                Density::new(ImprovedPerlinNoise::gen_octaves(self.seed, 8, 82))
+            } else {
+                density(self.seed)
+            }
+        })
+    }
+}
 fn inside(p: IVec3) -> bool {
     (0..32).contains(&p.x) && (0..256).contains(&p.y) && (0..32).contains(&p.z)
 }
@@ -203,13 +215,7 @@ pub(super) fn populate_region(
             )
         }
     });
-    let noise = g.tree_density.get_or_init(|| {
-        if g.world_type == crate::WorldType::OverworldBeta173 {
-            Density::new(ImprovedPerlinNoise::gen_octaves(g.seed, 8, 82))
-        } else {
-            density(g.seed)
-        }
-    });
+    let noise = g.tree_density();
     let mut area = Area::new(tiles);
     area.swamp_seeds.extend(seeds.iter().copied());
     area.callback_rng = JavaRandom::new(g.seed);

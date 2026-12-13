@@ -66,14 +66,14 @@ impl World {
                     generator.world_type.has_ceiling(),
                 );
             }
-            if generator.world_type.shared_overworld_population() {
+            if generator.world_type.streamed_population() {
                 return Ok((c, no_height_map));
             }
             let dirty = no_height_map || !c.terrain_populated;
             generator.decorate_with_table(&mut c, block_table);
             return Ok((c, dirty));
         }
-        if generator.world_type.shared_overworld_population() {
+        if generator.world_type.streamed_population() {
             return Ok((generator.generate(pos.x, pos.z), true));
         }
         let mut c = generator.generate_unlit(pos.x, pos.z);
@@ -232,7 +232,7 @@ impl World {
                     continue;
                 };
                 let mut dirty = false;
-                if !self.generator.world_type.shared_overworld_population() {
+                if !self.generator.world_type.streamed_population() {
                     dirty = !c.terrain_populated;
                     self.generator.decorate_with_table(&mut c, &self.blocks);
                 }
@@ -265,7 +265,7 @@ impl World {
             return;
         }
         self.publish_chunk(c, dirty);
-        if !self.generator.world_type.shared_overworld_population() {
+        if !self.generator.world_type.streamed_population() {
             return;
         }
         for dz in -1..=1 {
@@ -400,10 +400,13 @@ impl World {
         let loaded = self.chunks.get_mut(&owner).unwrap();
         let mut residents = loaded.encode(&[]);
         residents.entities.clear();
-        crate::entities::populate_animals(
-            &mut residents,
-            crate::worldgen::feature_seed(self.generator.seed, owner.x, owner.z),
-        );
+        let kind = self.generator.world_type;
+        if !kind.is_nether() && !kind.is_skyblock() {
+            crate::entities::populate_animals(
+                &mut residents,
+                crate::worldgen::feature_seed(self.generator.seed, owner.x, owner.z),
+            );
+        }
         if !residents.entities.is_empty() {
             loaded.meta.entities.extend(residents.entities);
             loaded.entities_loaded = false;

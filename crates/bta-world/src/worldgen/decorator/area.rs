@@ -242,7 +242,7 @@ impl<'w> Area<'w> {
     }
     #[inline]
     pub(crate) fn put(&mut self, p: IVec3, id: u16, meta: u8) {
-        let modern = self.world_type.shared_overworld_population();
+        let modern = self.world_type.modern_overworld();
         let decay = self.world_type.uses_retro_surface()
             || matches!(
                 self.world_type,
@@ -617,6 +617,17 @@ impl<'w> Area<'w> {
             .max(self.max_overlay_y + 1)
             .min(height)
     }
+    /// Run the decorator of the owner chunk selected by `origin` and `x_pos`/`z_pos`.
+    fn populate_current(&mut self, seed: i64, height: usize, noise: &Density) {
+        if self.world_type.is_skyblock() {
+            skyblock::populate(self);
+        } else if self.world_type.is_nether() {
+            nether::populate(self, seed, noise);
+        } else {
+            populate_owner(self, seed, height, noise);
+            snow(self, height as i32);
+        }
+    }
     pub(super) fn populate_target(
         mut self,
         c: &mut ChunkData,
@@ -630,14 +641,7 @@ impl<'w> Area<'w> {
                 self.origin = IVec3::new((dx + pad) * 16, 0, (dz + pad) * 16);
                 self.x_pos = c.x_pos.wrapping_add(dx - 1);
                 self.z_pos = c.z_pos.wrapping_add(dz - 1);
-                if self.world_type.is_skyblock() {
-                    skyblock::populate(&mut self);
-                } else if self.world_type.is_nether() {
-                    nether::populate(&mut self, seed, noise);
-                } else {
-                    populate_owner(&mut self, seed, height, noise);
-                    snow(&mut self, height as i32);
-                }
+                self.populate_current(seed, height, noise);
                 // Later origins see edits from all earlier population passes.
                 for (x, y, z, before, after, meta) in self.writes.drain(..) {
                     if c.get_block(x, y, z) == before {
@@ -681,12 +685,9 @@ impl<'w> Area<'w> {
         area.z_pos = area.tiles[4].z_pos;
         area.callback_rng = random.clone();
         area.immediate_ticks = std::mem::take(immediate_ticks);
-        let noise = generator
-            .tree_density
-            .get_or_init(|| density(generator.seed));
+        let noise = generator.tree_density();
         let height = generator.world_type.height();
-        populate_owner(&mut area, generator.seed, height, noise);
-        snow(&mut area, height as i32);
+        area.populate_current(generator.seed, height, noise);
         *random = area.callback_rng;
         *immediate_ticks = std::mem::take(&mut area.immediate_ticks);
         let blocks = area
