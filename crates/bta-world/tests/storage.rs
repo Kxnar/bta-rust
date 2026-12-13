@@ -1394,3 +1394,32 @@ fn a_ridden_pig_travels_in_the_player_file() -> anyhow::Result<()> {
     assert_eq!(pigs(&sim), 1);
     Ok(())
 }
+
+/// WORLD-15: an Indev world spawns on its island, inside the starting house.
+/// Java 8.0.1 picks (92, 64, 131) for this seed.
+#[test]
+fn indev_worlds_start_in_a_house() -> io::Result<()> {
+    const PLANKS: u16 = 50;
+    let tmp = Temp::new()?;
+    let w = World::create_new(&tmp.0, "Indev", 12345, WorldType::OverworldIndev)?;
+    let level = &w.storage.as_ref().unwrap().level;
+    assert_eq!((level.spawn_x, level.spawn_y, level.spawn_z), (92, 64, 131));
+    drop(w);
+    let mut w = World::open_save_dir(&tmp.0)?;
+    for (x, y, z, id, meta) in [
+        (92, 64, 131, STONE, 0),
+        (92, 65, 131, 0, 0),
+        (89, 65, 128, PLANKS, 0),
+        (95, 68, 134, PLANKS, 0),
+        (92, 65, 128, 0, 0),
+        (92, 66, 128, 0, 0),
+        (92, 67, 128, PLANKS, 0),
+        (90, 66, 131, TORCH_COAL, 1),
+        (94, 66, 131, TORCH_COAL, 2),
+    ] {
+        let p = BlockPos { x, y, z };
+        w.ensure_chunk(p.chunk())?;
+        assert_eq!((w.block(p), w.meta(p)), (id, meta), "{p:?}");
+    }
+    Ok(())
+}
