@@ -1,3 +1,4 @@
+mod audio_pack;
 mod entities;
 mod feedback;
 mod interaction;

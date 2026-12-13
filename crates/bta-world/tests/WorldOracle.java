@@ -1050,12 +1050,16 @@ class WorldOracle {
         }
         for (int x = 0; x < 16; x++)
             for (int z = 0; z < 16; z++) world.setBlockAndMetadataRaw(x, 19, z, Blocks.GRASS.id(), 0);
-        // Seeds 83 and 288 exercise the first and second idle draws respectively.
-        for (int seed : new int[] {1, 83, 288})
+        // Seeds 83 and 71 exercise the first and second idle draws after those two draws.
+        for (int seed : new int[] {1, 83, 71})
             for (boolean sitting : new boolean[] {false, true}) {
                 var roamer = new net.minecraft.core.entity.animal.MobWolf(world) {
                     boolean decide() {
                         random.setSeed(seed);
+                        // The spawn draw for the dog disc, then Mob.baseTick's living-sound
+                        // roll (AUDIO-08), precede the first AI step of a live wolf.
+                        random.nextInt(25);
+                        random.nextInt(1000);
                         updateAI();
                         return hasPath();
                     }

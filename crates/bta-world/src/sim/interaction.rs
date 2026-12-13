@@ -292,6 +292,10 @@ impl Sim {
         });
         if !instant && (opening_hit || same_target.is_none() && !(590..=599).contains(&id)) {
             self.activate_redstone_ore(p, id);
+            if id == NOTE_BLOCK {
+                // `BlockLogicNote.onAttacked` (AUDIO-20) plays the current note.
+                self.play_note(p, data);
+            }
             if !self
                 .inventory
                 .held()
@@ -520,26 +524,13 @@ impl Sim {
                 if self.world.block(upper) == id | 1 {
                     self.world.set_block(upper, id | 1, toggled);
                 }
-                self.sounds.push((
-                    lower,
-                    if self.drop_rng.next_boolean() {
-                        "random.door_open"
-                    } else {
-                        "random.door_close"
-                    },
-                ));
+                self.door_event(lower);
                 return true;
             }
             _ => return false,
         };
-        self.sounds.push((
-            p,
-            if opened {
-                "random.door_open"
-            } else {
-                "random.door_close"
-            },
-        ));
+        let _ = opened;
+        self.door_event(p);
         true
     }
 
