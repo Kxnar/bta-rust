@@ -1,6 +1,7 @@
 use super::*;
 use crate::entities::{MobEnv, MobSpecies as M, WorldEntityKind};
 use crate::weather::Weather;
+use crate::world::BlockCursor;
 use bta_core::rng::JavaRandom;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -28,12 +29,50 @@ impl Category {
         }
     }
 }
-fn species(b: &str, c: Category, r: &mut JavaRandom) -> Option<M> {
+/// What `Biome.getSpawnableList` depends on.
+#[derive(Clone, Copy)]
+struct SpawnBiome {
+    nether: bool,
+    drift: bool,
+    retro: bool,
+    outback: bool,
+    /// The wolf's weight.
+    wolf: i32,
+}
+impl SpawnBiome {
+    fn of(b: &str) -> Self {
+        const WOLVES: [&str; 6] = [
+            "minecraft:overworld.forest",
+            "minecraft:overworld.taiga",
+            "minecraft:overworld.meadow",
+            "minecraft:overworld.boreal_forest",
+            "minecraft:overworld.birch_forest",
+            "minecraft:overworld.seasonal_forest",
+        ];
+        Self {
+            nether: b.starts_with("minecraft:nether."),
+            drift: b == "minecraft:drift.drift",
+            retro: b == "minecraft:overworld.retro",
+            outback: b.contains(".outback"),
+            wolf: if b.ends_with(".legacy.forest") {
+                2
+            } else if WOLVES.contains(&b) {
+                25
+            } else {
+                0
+            },
+        }
+    }
+}
+fn species(biome: SpawnBiome, c: Category, r: &mut JavaRandom) -> Option<M> {
     use M::*;
-    let nether = b.starts_with("minecraft:nether.");
-    let drift = b == "minecraft:drift.drift";
-    let retro = b == "minecraft:overworld.retro";
-    let outback = b.contains(".outback");
+    let SpawnBiome {
+        nether,
+        drift,
+        retro,
+        outback,
+        wolf,
+    } = biome;
     let choices: &[(M, i32)] = match c {
         _ if drift => {
             return match c {
@@ -71,23 +110,6 @@ fn species(b: &str, c: Category, r: &mut JavaRandom) -> Option<M> {
         _ if nether => return None,
         Category::Creature if outback => return None,
         Category::Creature => {
-            let wolf = if b.ends_with(".legacy.forest") {
-                2
-            } else if [
-                "overworld.forest",
-                "overworld.taiga",
-                "overworld.meadow",
-                "overworld.boreal_forest",
-                "overworld.birch_forest",
-                "overworld.seasonal_forest",
-            ]
-            .iter()
-            .any(|n| b.strip_prefix("minecraft:") == Some(*n))
-            {
-                25
-            } else {
-                0
-            };
             let roll = r.next_int_bounded(if retro { 408 } else { 418 + wolf });
             return Some(match roll {
                 0..=101 => Sheep,
@@ -112,8 +134,11 @@ fn species(b: &str, c: Category, r: &mut JavaRandom) -> Option<M> {
 /// `BlockLogic.suffocatesEntities`: a solid blocking material on a cube-shaped
 /// block, or a class that always answers true (path, farmland, perma-ice, conduit).
 pub(super) fn suffocates(world: &World, p: BlockPos) -> bool {
-    match world.block(p) {
-        140..=159 => world.meta(p) & 3 == 1,
+    suffocating(world.block(p), || world.meta(p))
+}
+fn suffocating(id: u16, meta: impl FnOnce() -> u8) -> bool {
+    match id {
+        140..=159 => meta() & 3 == 1,
         1..=7
         | 10..=18
         | 20..=21
@@ -259,12 +284,17 @@ fn group_limit(k: M, season: SpawnSeason) -> usize {
 }
 
 /// `SpawnerMobs.canCreatureTypeSpawnAtLocation`.
-fn space_for(world: &World, p: BlockPos, cat: Category) -> bool {
-    let liquid = world.blocks.is_liquid(world.block(p));
+fn space_for(world: &World, blocks: &mut BlockCursor, p: BlockPos, cat: Category) -> bool {
+    let mut suffocates = |p| suffocating(blocks.block(p), || world.meta(p));
     if cat == Category::Water {
-        liquid && !suffocates(world, p.offset(Direction::Up)) && world.meta(p) == 0
+        world.blocks.is_liquid(world.block(p))
+            && !suffocates(p.offset(Direction::Up))
+            && world.meta(p) == 0
     } else {
-        !liquid && suffocates(world, p.offset(Direction::Down)) && !suffocates(world, p)
+        // The floor first: most attempts are in open air.
+        suffocates(p.offset(Direction::Down))
+            && !suffocates(p)
+            && !world.blocks.is_liquid(world.block(p))
     }
 }
 
@@ -498,8 +528,24 @@ impl Sim {
                     z: center.z + z,
                 })
             })
-            .filter(|&c| self.world.has_chunk(c))
+            .filter_map(|c| {
+                let corner = BlockPos {
+                    x: c.x * 16,
+                    y: 255,
+                    z: c.z * 16,
+                };
+                self.world
+                    .has_chunk(c)
+                    .then(|| (c, self.world.biome_at(corner).map(SpawnBiome::of)))
+            })
             .collect();
+        let overrides = self.world.storage.as_ref().is_some_and(|s| {
+            matches!(
+                s.level.spawn_config.get("overrides"),
+                Some(bta_core::nbt::NbtTag::Compound(c)) if !c.is_empty()
+            )
+        });
+        let mut blocks = self.world.cursor();
         let mut counts = [0usize; 4];
         for k in self.entities.capped_mobs() {
             counts[Category::of(k) as usize] += 1;
@@ -528,15 +574,10 @@ impl Sim {
             if !allowed || counts[cat as usize] > cat.cap() * chunks.len() / 256 {
                 continue;
             }
-            'chunks: for &c in &chunks {
+            'chunks: for &(c, biome) in &chunks {
                 let near_spawn =
                     c.x.abs_diff(spawn_chunk.x) <= 1 && c.z.abs_diff(spawn_chunk.z) <= 1;
-                let corner = BlockPos {
-                    x: c.x * 16,
-                    y: 255,
-                    z: c.z * 16,
-                };
-                let Some(biome) = self.world.biome_at(corner) else {
+                let Some(biome) = biome else {
                     continue;
                 };
                 let Some(k) = species(biome, cat, &mut self.spawn_rng) else {
@@ -544,16 +585,16 @@ impl Sim {
                 };
                 // The species draw precedes SpawnerConfig.canMobSpawn. A disabled
                 // entry skips the chunk without drawing any positions.
-                if !self.spawn_flag(k.key()) {
+                if overrides && !self.spawn_flag(k.key()) {
                     continue;
                 }
                 let start = BlockPos {
-                    x: corner.x + self.spawn_rng.next_int_bounded(16),
+                    x: c.x * 16 + self.spawn_rng.next_int_bounded(16),
                     y: self.spawn_rng.next_int_bounded(256),
-                    z: corner.z + self.spawn_rng.next_int_bounded(16),
+                    z: c.z * 16 + self.spawn_rng.next_int_bounded(16),
                 };
                 // Materials.AIR and Materials.WATER; neither suffocates.
-                let id = self.world.block(start);
+                let id = blocks.block(start);
                 if !(if cat == Category::Water {
                     matches!(id, FLUID_WATER_STILL | FLUID_WATER_FLOWING)
                 } else {
@@ -571,7 +612,7 @@ impl Sim {
                         q.x += step(6);
                         q.y += step(2);
                         q.z += step(6);
-                        if !self.world.contains(q) || !space_for(&self.world, q, cat) {
+                        if !space_for(&self.world, &mut blocks, q, cat) || !self.world.contains(q) {
                             continue;
                         }
                         let feet = DVec3::new(q.x as f64 + 0.5, q.y as f64, q.z as f64 + 0.5);
@@ -705,7 +746,7 @@ mod tests {
         };
         let feet = DVec3::new(8.5, f64::from(c.y), 8.5);
         let mut rng = JavaRandom::new(c.seed);
-        let allowed = space_for(spot.world, p, Category::of(c.mob))
+        let allowed = space_for(spot.world, &mut spot.world.cursor(), p, Category::of(c.mob))
             && spot.allows(c.mob, feet, &body(c.mob, feet, 2), &mut rng);
         for y in [-1, 0, 1, 2, 6] {
             w.set_block(above(y), 0, 0);

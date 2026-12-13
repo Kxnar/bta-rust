@@ -163,6 +163,7 @@ impl World {
         let mut unloaded = Vec::with_capacity(removed.len() * 16);
         for p in &removed {
             self.chunks.remove(p);
+            self.count_near(*p, -1);
             for y in 0..16 {
                 let section = SectionPos { x: p.x, y, z: p.z };
                 self.dirty.remove(&section);
@@ -227,6 +228,27 @@ impl World {
     pub(crate) fn begin_population_tick(&mut self) {
         self.population_ticks.clear();
         self.population_sky.clear();
+    }
+    /// Keeps `Loaded::near` current after the column at `p` came or went.
+    fn count_near(&mut self, p: ChunkPos, change: i8) {
+        let mut near = 0;
+        for x in p.x - 2..=p.x + 2 {
+            for z in p.z - 2..=p.z + 2 {
+                if let Some(c) = self.chunks.get_mut(&ChunkPos { x, z }) {
+                    near += 1;
+                    if x != p.x || z != p.z {
+                        c.near = c.near.wrapping_add_signed(change);
+                    }
+                }
+            }
+        }
+        if let Some(c) = self.chunks.get_mut(&p) {
+            c.near = near;
+        }
+    }
+    /// Whether every column within 32 blocks of anything in `p` is loaded.
+    pub(crate) fn surrounded(&self, p: ChunkPos) -> bool {
+        self.chunks.get(&p).is_some_and(|c| c.near == 25)
     }
     pub fn has_chunk(&self, p: ChunkPos) -> bool {
         self.chunks.contains_key(&p)
@@ -538,6 +560,7 @@ impl World {
         }
         let sections = std::mem::take(&mut c.sections).map(|s| s.map(Arc::from));
         let loaded = Loaded {
+            near: 0,
             has_sky: self.generator.world_type.has_sky(),
             resident_entities: vec![],
             entities_loaded: false,
@@ -569,7 +592,10 @@ impl World {
                 }
             }
         }
-        self.chunks.insert(p, loaded);
+        match self.chunks.insert(p, loaded) {
+            Some(old) => self.chunks.get_mut(&p).unwrap().near = old.near,
+            None => self.count_near(p, 1),
+        }
         for dz in -1..=1 {
             for dx in -1..=1 {
                 let q = ChunkPos {

@@ -307,3 +307,39 @@ fn the_world_ends_at_thirty_two_million() {
     }
     assert!(crate::save_state::in_world(DVec3::Y * 4e7));
 }
+
+/// The neighbour counts behind `surrounded` follow loading, replacing and unloading.
+#[test]
+fn surrounded_columns_have_every_neighbour_loaded() {
+    let dir = std::env::temp_dir().join(format!("bta-surrounded-{}", std::process::id()));
+    let mut w = World::create_new(&dir, "Surrounded", 12345, WorldType::Flat).unwrap();
+    let check = |w: &World| {
+        for x in -5..=5 {
+            for z in -5..=5 {
+                let all = (-2..=2).all(|dx| {
+                    (-2..=2).all(|dz| {
+                        w.has_chunk(ChunkPos {
+                            x: x + dx,
+                            z: z + dz,
+                        })
+                    })
+                });
+                assert_eq!(w.surrounded(ChunkPos { x, z }), all, "{x} {z}");
+            }
+        }
+    };
+    for x in -3..=3 {
+        for z in -3..=3 {
+            w.ensure_chunk(ChunkPos { x, z }).unwrap();
+        }
+    }
+    check(&w);
+    let again = w.chunk_data(ChunkPos { x: 1, z: 1 }).unwrap();
+    w.insert_chunk(again, false);
+    check(&w);
+    w.unload_chunks(|c| c.x.abs_diff(1) <= 2 && c.z.abs_diff(0) <= 2)
+        .unwrap();
+    check(&w);
+    drop(w);
+    std::fs::remove_dir_all(dir).unwrap();
+}

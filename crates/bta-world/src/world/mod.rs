@@ -99,6 +99,8 @@ impl SectionNeighborhood {
     }
 }
 struct Loaded {
+    /// Loaded columns in the 5x5 around this one, itself included.
+    near: u8,
     has_sky: bool,
     resident_entities: Vec<Tag>,
     entities_loaded: bool,
@@ -164,6 +166,25 @@ impl Loaded {
             containers::strip_trommel_state(tile);
         }
         chunk
+    }
+}
+/// See [`World::cursor`].
+pub(crate) struct BlockCursor<'a> {
+    world: &'a World,
+    at: ChunkPos,
+    chunk: Option<&'a Loaded>,
+}
+impl BlockCursor<'_> {
+    /// `World::block`.
+    pub(crate) fn block(&mut self, p: BlockPos) -> u16 {
+        let at = p.chunk();
+        if at != self.at {
+            (self.at, self.chunk) = (at, self.world.chunks.get(&at));
+        }
+        let Some(chunk) = self.chunk.filter(|_| (0..256).contains(&p.y)) else {
+            return 0;
+        };
+        chunk.block((p.x & 15) as usize, p.y as usize, (p.z & 15) as usize)
     }
 }
 /// `World.MAX_BLOCK_X` and `MAX_BLOCK_Z`, the last block on either axis.
@@ -397,6 +418,14 @@ impl World {
         let (x, y, z) = coords(p);
         self.section(p.section())
             .map_or(0, |s| s.get_block(x, y, z) & 0x3fff)
+    }
+    /// Reads scattered blocks that mostly share a chunk with the previous read.
+    pub(crate) fn cursor(&self) -> BlockCursor<'_> {
+        BlockCursor {
+            world: self,
+            at: ChunkPos::default(),
+            chunk: self.chunks.get(&ChunkPos::default()),
+        }
     }
     /// Continue one chunk's random-tick draws (`updateBlocksAndPlayCaveSounds`)
     /// up to the next block `wanted` accepts. `draw` counts the draws made so

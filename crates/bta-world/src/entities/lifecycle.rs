@@ -1,10 +1,8 @@
 //! Which entities tick, when mobs despawn, and the life of firefly clusters.
 
 use super::*;
-use crate::{BlockPos, ChunkPos};
+use crate::BlockPos;
 
-/// `World.updateEntityWithOptionalForce` needs every column within 32 blocks.
-const TICK_MARGIN: i32 = 32;
 /// `MobFireflyCluster.maxLifetime`.
 const FIREFLY_LIFETIME: i32 = 12000;
 const FIREFLY_SLOW_UPDATE: i32 = 500;
@@ -79,18 +77,9 @@ impl Entities {
         player: DVec3,
         mounted: Option<u64>,
     ) {
-        // Entities cluster in few chunks, and the corner cells decide the span.
-        let mut spans = rustc_hash::FxHashMap::<(i32, i32, i32, i32), bool>::default();
-        let mut outside = |p: DVec3| {
-            let span = |v: f64| {
-                let v = v.floor() as i32;
-                ((v - TICK_MARGIN) >> 4, (v + TICK_MARGIN) >> 4)
-            };
-            let ((x0, x1), (z0, z1)) = (span(p.x), span(p.z));
-            *spans.entry((x0, x1, z0, z1)).or_insert_with(|| {
-                (x0..=x1).any(|x| (z0..=z1).any(|z| !world.has_chunk(ChunkPos { x, z })))
-            })
-        };
+        // World.updateEntityWithOptionalForce needs every column within 32 blocks,
+        // which is always the two chunks on each side.
+        let outside = |p: DVec3| !world.surrounded(crate::sim::column(p));
         macro_rules! group {
             ($group:expr, $species:expr) => {
                 $group.retain_mut(|e| {
@@ -275,7 +264,7 @@ fn firefly_count(data: &Compound) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Weather, WorldType};
+    use crate::{ChunkPos, Weather, WorldType};
 
     fn world(radius: i32) -> World {
         let mut w = World::new(12345, WorldType::Flat);
