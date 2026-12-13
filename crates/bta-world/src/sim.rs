@@ -1068,6 +1068,9 @@ impl Sim {
         if input.sneak || self.player.dead {
             self.dismount();
         }
+        let env = self.mob_env();
+        self.entities
+            .tick_residency(&self.world, &env, self.player.position, self.mounted);
         if let Some((seat, rotation)) = self.entities.tick_vehicles(
             &mut self.world,
             self.mounted,
@@ -1092,7 +1095,6 @@ impl Sim {
             self.mounted = None;
             self.end_riding();
         }
-        let env = self.mob_env();
         self.entities.living_tick(&self.world, &env);
         for (pos, power) in self
             .entities
@@ -1120,6 +1122,8 @@ impl Sim {
         for (kind, pos) in self.entities.ambient_particles() {
             self.particle(kind, pos);
         }
+        self.entities
+            .tick_fireflies(&self.world, &env, &mut self.spawn_rng);
         self.entities.animals(&mut self.world, mob_griefing);
         self.natural_spawning();
         let pickup_position = if self.player.dead {

@@ -229,6 +229,7 @@ impl<K> Entity<K> {
         {
             return None;
         }
+        self.idle = 0;
         if self.dying() {
             return None;
         }
@@ -291,7 +292,7 @@ impl Entities {
             ($group:expr, $species:expr, $bounds:ident) => {
                 for e in &mut $group {
                     let Some(mob) = $species(e) else { continue };
-                    if !world.has_chunk(crate::sim::column(e.state.position)) {
+                    if e.asleep || !world.has_chunk(crate::sim::column(e.state.position)) {
                         continue;
                     }
                     let height = {
@@ -386,6 +387,11 @@ impl<K> Entity<K> {
                 }
                 self.fire -= 1;
             }
+        }
+        // Entity.baseTick: Mob.outOfWorld is hurt(null, 4, null), which the hurt
+        // window thins out. Fireflies refuse all damage.
+        if self.state.position.y < -64. && mob != MobSpecies::FireflyCluster {
+            died |= self.hit(mob, Hurt::environment(4, None), sounds) == Some(true);
         }
         let under = !self.dying() && self.head_under_water(world, mob, height);
         if mob == MobSpecies::Squid {

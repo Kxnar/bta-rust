@@ -320,3 +320,45 @@ fn chunk_bounds_and_pending_ticks() {
     let nbt = decoded.to_nbt();
     assert_eq!(nbt.get("Level").unwrap().get("TicksList"), Some(&empty));
 }
+
+/// WORLD-26: a saved tag without a category flag turns that category off, as
+/// `SpawnerConfig.readFromTag` does. No tag at all keeps both on.
+#[test]
+fn missing_spawn_flags_read_like_java() {
+    let read = |config: Option<T>| {
+        let mut data = crate::nbt::Compound::default();
+        if let Some(c) = config {
+            data.insert("SpawnConfig".into(), c);
+        }
+        let level =
+            crate::level::LevelData::from_nbt(&T::compound([("Data", T::Compound(data))])).unwrap();
+        ["passive", "hostile"].map(|k| level.spawn_config[k].clone())
+    };
+    assert_eq!(read(None), [T::Byte(1), T::Byte(1)]);
+    let hostile = T::compound([("hostile", T::Byte(1))]);
+    assert_eq!(read(Some(hostile)), [T::Byte(0), T::Byte(1)]);
+    let overrides = T::compound([("overrides", T::compound([]))]);
+    assert_eq!(read(Some(overrides)), [T::Byte(0), T::Byte(0)]);
+}
+
+/// SAVE-47: `doFireSpread` alone sets `fireSpread` and `doFireBurn`, and the old key
+/// is not written again.
+#[test]
+fn legacy_fire_rule_converts_on_load() {
+    let read = |rules: T| {
+        let data = T::compound([("Data", T::compound([("GameRules", rules)]))]);
+        crate::level::LevelData::from_nbt(&data).unwrap().game_rules
+    };
+    for (old, spread) in [(0, "none"), (1, "all")] {
+        let rules = read(T::compound([("doFireSpread", T::Byte(old))]));
+        assert_eq!(rules["fireSpread"], T::String(spread.into()));
+        assert_eq!(rules["doFireBurn"], T::Byte(old));
+        assert!(!rules.contains_key("doFireSpread"));
+    }
+    let rules = read(T::compound([
+        ("doFireSpread", T::Byte(0)),
+        ("fireSpread", T::String("foliage".into())),
+    ]));
+    assert_eq!(rules["fireSpread"], T::String("foliage".into()));
+    assert!(!rules.contains_key("doFireBurn"));
+}

@@ -328,6 +328,12 @@ fn sim_unload_persists_migrating_entities_without_duplicates() -> io::Result<()>
         DVec3::new(5.5, 9., 5.5),
         DVec3::ZERO,
     );
+    // Entities only tick with every chunk within 32 blocks loaded.
+    for x in -2..=2 {
+        for z in -2..=2 {
+            sim.world.ensure_chunk(ChunkPos { x, z })?;
+        }
+    }
     sim.save_dirty_chunks()?;
     sim.step(InputFrame::default())?;
 

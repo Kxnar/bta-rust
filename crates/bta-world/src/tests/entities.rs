@@ -252,7 +252,7 @@ fn player_bow_and_flying_butterflies_face_their_direction_of_travel() {
         (180., DVec3::NEG_Z),
         (270., DVec3::X),
     ] {
-        let mut sim = Sim::new(flat()).unwrap();
+        let mut sim = Sim::new(flat_area()).unwrap();
         sim.player.position = DVec3::new(8., 14., 8.);
         sim.inventory.slots[0] = Some(ItemStack::new(TOOL_BOW, 1));
         sim.inventory.slots[1] = Some(ItemStack::new(16390, 8));
@@ -549,7 +549,7 @@ fn imported_item_with_negative_lifetime_stays() {
 fn falling_block_without_removal_flag_keeps_its_source() {
     // SAVE-36: Java reads a missing `hasRemovedBlock` as true.
     use bta_core::nbt::NbtTag as Tag;
-    let mut sim = Sim::new(flat()).unwrap();
+    let mut sim = Sim::new(flat_area()).unwrap();
     let doubles = |values: [f64; 3]| Tag::List {
         elem_tag: 6,
         items: values.into_iter().map(Tag::Double).collect(),

@@ -541,7 +541,7 @@ fn closed_powered_trapdoor_reopens_on_a_new_source() {
 /// run five ticks. Returns the simulation and the dispenser position.
 fn dispense_once(stack: Option<ItemStack>) -> (Sim, BlockPos, Vec<(BlockPos, &'static str)>) {
     use crate::containers::Container;
-    let mut sim = loaded(1);
+    let mut sim = loaded(2);
     let d = p(4, 7, 6);
     sim.world.set_block(d, DISPENSER, 5);
     let mut slots = [None; 9];

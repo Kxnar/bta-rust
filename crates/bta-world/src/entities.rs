@@ -2,6 +2,7 @@ mod combat;
 pub use combat::{DebugOutline, EntitySound};
 mod extended;
 mod interact;
+mod lifecycle;
 mod living;
 mod spawn_init;
 pub(crate) use extended::{local_owner, owned_wolf, tamed_wolf, wolf_armor_material};
@@ -154,6 +155,13 @@ struct Entity<K = EntityKind> {
     pending_fizz: Option<f32>,
     /// `EntityItemHoming.homingTicks` for a drop flying to the player.
     homing: Option<u16>,
+    /// `Mob.entityAge`, the ticks since a hurt or a nearby player kept the mob.
+    idle: u32,
+    /// `World.updateEntityWithOptionalForce` skips this tick: a chunk within 32
+    /// blocks is not loaded.
+    asleep: bool,
+    /// `MobFireflyCluster.slowUpdateCooldown`, drawn on the first tick after a load.
+    slow_update: Option<i32>,
     /// Chainlinks an armored zombie's hurt dropped: position and velocity.
     shed: Vec<(DVec3, DVec3)>,
 }
@@ -170,7 +178,7 @@ struct MobFeedback<'a> {
 
 impl MobFeedback<'_> {
     fn tick<K>(&mut self, e: &mut Entity<K>, species: MobSpecies, bounds: Aabb) -> bool {
-        if !self.world.has_chunk(crate::sim::column(e.state.position)) {
+        if e.asleep || !self.world.has_chunk(crate::sim::column(e.state.position)) {
             return true;
         }
         if e.apply_move_damage(species, self.sounds) {
@@ -512,6 +520,9 @@ impl Entities {
         let mut pickups = Vec::new();
         let sounds = &mut self.sounds;
         self.list.retain_mut(|e| {
+            if e.asleep {
+                return true;
+            }
             e.basket_pickup_delay = e.basket_pickup_delay.saturating_sub(1);
             e.pickup_delay = e.pickup_delay.saturating_sub(1);
             e.age = e.age.saturating_add(1);
@@ -585,9 +596,13 @@ impl Entities {
                     return false;
                 }
             }
-            e.state.position.y >= -64.
+            // Mob.outOfWorld hurts instead (WORLD-23); see `base_tick`.
+            mob || e.state.position.y >= -64.
         });
         self.hostiles.retain_mut(|e| {
+            if e.asleep {
+                return true;
+            }
             e.age = e.age.saturating_add(1);
             if e.dying() || e.no_ai() {
                 return true;
@@ -602,7 +617,7 @@ impl Entities {
             }
             let body = e.bounds();
             e.advance(world, player, body, true, false);
-            e.state.position.y >= -64.
+            true
         });
         pickups
     }
@@ -713,6 +728,9 @@ impl<K> Entity<K> {
             pending_cactus: false,
             pending_fizz: None,
             homing: None,
+            idle: 0,
+            asleep: false,
+            slow_update: None,
             shed: Vec::new(),
         }
     }
@@ -959,6 +977,9 @@ impl<K> Entity<K> {
         self.grounded = t.get_byte("OnGround") == Some(1);
         [self.state.yaw, self.state.head_pitch] = save_state::rotation(t);
         self.original = t.as_compound().unwrap().clone();
+        // Java's projectile codecs drop the shooter, and entity handles do not
+        // outlive a load (SAVE-44).
+        self.original.remove("BtaRustOwner");
         self.state.body_yaw = if self.no_ai() { 0. } else { self.state.yaw };
         self.state.head_yaw = self.state.yaw;
         self.state.hurt_ticks = t.get_short("HurtTime").unwrap_or_default().clamp(0, 255) as u8;
@@ -1289,7 +1310,11 @@ mod motion_tests {
     fn sheep_and_chickens_bob_and_emit_water_entry_effects() {
         use crate::{BlockPos, Sim, ids::FLUID_WATER_STILL, sim::ParticleKind};
         let mut world = World::new(12345, crate::WorldType::Flat);
-        world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+        for x in -2..=2 {
+            for z in -2..=2 {
+                world.ensure_chunk(ChunkPos { x, z }).unwrap();
+            }
+        }
         for x in 5..=11 {
             for z in 5..=11 {
                 for y in 7..=9 {

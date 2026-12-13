@@ -228,7 +228,7 @@ impl Entities {
     pub(crate) fn ambient_particles(&mut self) -> Vec<(crate::sim::ParticleKind, DVec3)> {
         use crate::sim::ParticleKind;
         let mut out = Vec::new();
-        for e in &mut self.extra {
+        for e in self.extra.iter_mut().filter(|e| !e.asleep) {
             match e.state.kind {
                 WorldEntityKind::Mob(MobSpecies::FireflyCluster) => {
                     let n = match e.original.get("FireflyCount") {
