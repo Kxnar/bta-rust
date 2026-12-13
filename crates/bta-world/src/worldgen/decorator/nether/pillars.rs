@@ -143,7 +143,7 @@ fn place(c: &mut Area, r: &mut JavaRandom, p: IVec3, block: u16, lava: bool) {
             let q = IVec3::new(x, low.y + r.next_int_bounded(d.y), z);
             if get(c, q) == 800 {
                 c.set_notify(q, FLUID_LAVA_FLOWING);
-                c.immediate_updates = false;
+                c.spring_tick(q, FLUID_LAVA_FLOWING);
             }
         }
     }
@@ -185,14 +185,10 @@ pub(super) fn populate(c: &mut Area, world_seed: i64, seed: i64, biome: i8) {
                 ox.wrapping_add(r.next_int_bounded(16)) >> 5,
                 oz.wrapping_add(r.next_int_bounded(16)) >> 5,
             );
-            c.expand();
-            place(
-                c,
-                &mut r,
-                IVec3::new(x.wrapping_sub(ox), 200, z.wrapping_sub(oz)),
-                id,
-                lava,
-            );
+            // The cell center can lie two chunks away, and the pillar leans 16 blocks from it.
+            let p = IVec3::new(x.wrapping_sub(ox), 200, z.wrapping_sub(oz));
+            c.include_margin(p, 17);
+            place(c, &mut r, p, id, lava);
         }
     }
 }

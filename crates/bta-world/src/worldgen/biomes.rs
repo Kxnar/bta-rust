@@ -1,5 +1,6 @@
 use super::ChunkData;
 use crate::ids::*;
+use bta_core::chunk::ChunkSection;
 use bta_core::noise::{FractalNoise2D, SimplexNoise};
 pub(crate) const RAINFOREST: i8 = 33;
 pub(crate) const SWAMPLAND: i8 = 37;
@@ -215,6 +216,25 @@ fn lookup(t: f64, h: f64, v: f64) -> i8 {
         })
         .expect("complete biome ranges")
         .0
+}
+/// Biomes of an omitted section. Generated sections repeat one biome map through the whole
+/// column, so GEN-18 takes it from the closest stored section, below first.
+pub(crate) fn omitted_section<S: std::ops::Deref<Target = ChunkSection>>(
+    sections: &[Option<S>; 16],
+    y: usize,
+) -> [i8; 512] {
+    let (below, above) = sections.split_at(y);
+    let (layer, section) = match below.iter().rev().flatten().next() {
+        Some(s) => (256, s),
+        None => match above.iter().flatten().next() {
+            Some(s) => (0, s),
+            None => return [-1; 512],
+        },
+    };
+    let mut map = [0; 512];
+    map[..256].copy_from_slice(&section.biome_map[layer..layer + 256]);
+    map.copy_within(..256, 256);
+    map
 }
 pub(super) fn store(c: &mut ChunkData, ids: &[i8; 256]) {
     let mut map = [0i8; 512];

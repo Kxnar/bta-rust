@@ -207,15 +207,17 @@ fn spire(c: &mut Area, r: &mut JavaRandom, mut p: IVec3, block: u16, floor: bool
         set(c, tip, if floor { 1025 } else { pick(r) });
     }
 }
+/// Registered before the pillars. The second terrace shares its key with the magma boulder.
+pub(super) fn lava_terraces(c: &mut Area, seed: i64) {
+    for name in ["lava_pool_terrace", "boulder_magma"] {
+        let mut r = stream(seed, name);
+        if r.next_int_bounded(3) == 0 {
+            terrace(c, &mut r, FLUID_LAVA_STILL, 1086, 4, 4);
+        }
+    }
+}
 pub(super) fn populate(c: &mut Area, seed: i64, biome: i8) {
     if biome == VOLCANIC {
-        // Two separate terrace registrations share a key with the magma boulder.
-        for name in ["lava_pool_terrace", "boulder_magma"] {
-            let mut r = stream(seed, name);
-            if r.next_int_bounded(3) == 0 {
-                terrace(c, &mut r, FLUID_LAVA_STILL, 1086, 4, 4);
-            }
-        }
         let mut r = stream(seed, "boulder_magma");
         for _ in 0..2 {
             let p = position(&mut r, 100, 248);
@@ -310,7 +312,7 @@ pub(super) fn scatter(c: &mut Area, seed: i64, biome: i8) {
             let soil = get(c, p);
             if p.y <= 0
                 || !inside(p)
-                || (!solid_surface(soil) || matches!(soil, 821 | 826))
+                || matches!(soil, 821 | 825 | 826)
                 || get(c, p + IVec3::Y) != AIR
             {
                 continue;
@@ -320,7 +322,10 @@ pub(super) fn scatter(c: &mut Area, seed: i64, biome: i8) {
             {
                 continue;
             }
-            set(c, p + IVec3::Y, block);
+            // GEN-01: the ash roll comes before `canStay`, so a thin ash layer still draws.
+            if solid_surface(soil) {
+                set(c, p + IVec3::Y, block);
+            }
         }
     }
     let mut r = stream(seed, "patch_soul_catcher");
@@ -344,18 +349,32 @@ pub(super) fn scatter(c: &mut Area, seed: i64, biome: i8) {
             }
         }
     }
+}
+/// GEN-17: `ChunkDecoratorNether.postDecorate` covers exposed floors after every feature.
+/// The surface biome is looked up once per eight-block cell of each column.
+pub(super) fn surface_ash(c: &mut Area) {
+    let bottom = c.world_type.ocean_y() as i32;
     for x in 0..16 {
         for z in 0..16 {
-            for y in (97..256).rev() {
+            let mut open = get(c, IVec3::new(x, 255, z)) == AIR;
+            let mut cell = None;
+            for y in (bottom + 1..256).rev() {
                 let p = IVec3::new(x, y, z);
-                if !matches!(c.biome_at(p), OLD_WORLD | OLD_DESERT) || get(c, p) != AIR {
-                    continue;
-                }
                 let below = get(c, p - IVec3::Y);
-                if !matches!(below,AIR|270..=273|1062..=1063|OBSIDIAN|810|821|825|826|723|FIRE|630..=634|1030..=1031|1060..=1061)
+                if open
+                    && traits::has(below, traits::SOLID)
+                    && !matches!(below, OBSIDIAN | 810 | 821 | 825 | 826)
                 {
-                    set(c, p, 723);
+                    let ash = match cell {
+                        Some((at, ash)) if at == y >> 3 => ash,
+                        _ => matches!(c.biome_at(p), OLD_WORLD | OLD_DESERT),
+                    };
+                    cell = Some((y >> 3, ash));
+                    if ash {
+                        set(c, p, 723);
+                    }
                 }
+                open = below == AIR;
             }
         }
     }

@@ -2,7 +2,7 @@ use super::*;
 
 /// Intersecting ellipsoids occupy the inner 14 x 6 x 14 cells. Validate their
 /// entire shell before cutting the upper cavity or filling the lower half.
-pub(super) fn place(c: &mut Area, r: &mut JavaRandom, fluid: u16, start: IVec3, height: i32) {
+pub(super) fn place(c: &mut Area, r: &mut JavaRandom, fluid: u16, start: IVec3) {
     let mut origin = start;
 
     while origin.y > 0 && get(c, origin) == AIR {
@@ -50,8 +50,8 @@ pub(super) fn place(c: &mut Area, r: &mut JavaRandom, fluid: u16, start: IVec3, 
     if points().filter(|&p| edge(p)).any(|p| {
         let block = get(c, origin + p);
         block == ICE
-            || (p.y >= 4 && matches!(block, 270..=273))
-            || (p.y < 4 && block != fluid && matches!(block, AIR | 270..=273))
+            || (p.y >= 4 && traits::is_fluid(block))
+            || (p.y < 4 && block != fluid && !traits::has(block, traits::SOLID))
     }) {
         return;
     }
@@ -70,7 +70,7 @@ pub(super) fn place(c: &mut Area, r: &mut JavaRandom, fluid: u16, start: IVec3, 
         for p in points().filter(|&p| p.y >= 4 && cavity[index(p)]) {
             let q = origin + p;
             let below = q - IVec3::Y;
-            if get(c, below) == DIRT && height_value(c, q.x, q.z, height) <= q.y {
+            if get(c, below) == DIRT && c.saved_sky(q) > 0 {
                 set(c, below, GRASS);
             }
         }
@@ -78,7 +78,10 @@ pub(super) fn place(c: &mut Area, r: &mut JavaRandom, fluid: u16, start: IVec3, 
     if fluid == FLUID_LAVA_STILL {
         for p in points().filter(|&p| edge(p)) {
             let q = origin + p;
-            if (p.y < 4 || r.next_boolean()) && !matches!(get(c, q), AIR | BEDROCK | 270..=273) {
+            if (p.y < 4 || r.next_boolean())
+                && get(c, q) != BEDROCK
+                && traits::has(get(c, q), traits::SOLID)
+            {
                 set(c, q, if c.world_type.is_nether() { 800 } else { STONE });
             }
         }
@@ -88,11 +91,11 @@ pub(super) fn populate(c: &mut Area, r: &mut JavaRandom, b: i8, height: i32) {
     if matches!(b, SWAMPLAND | SWAMPLAND_MUDDY) {
         // ChunkDecoratorOverworld swamp_water: World.getHeightValue picks the
         // column, then neighbors must be solid or water and the floor solid.
-        let solid = |id| !matches!(id, AIR | 270..=273 | 310..=345 | SUGARCANE | OVERLAY_PEBBLES | LAYER_SNOW | FIRE);
+        let solid = |id| traits::has(id, traits::SOLID);
         let mut swamp_rng = r.clone();
         for x in 0..16 {
             for z in 0..16 {
-                let p = IVec3::new(x, height_value(c, x, z, height) - 1, z);
+                let p = IVec3::new(x, height_value(c, x, z) - 1, z);
                 if get(c, p) == GRASS
                     && swamp_rng.next_float() < 0.5
                     && neighbors(p).all(|q| solid(get(c, q)) || is_water(get(c, q)))
@@ -117,7 +120,6 @@ pub(super) fn populate(c: &mut Area, r: &mut JavaRandom, b: i8, height: i32) {
                 FLUID_WATER_STILL
             },
             IVec3::new(x, y, z),
-            height,
         );
     }
     if r.next_int_bounded(8) == 0 {
@@ -126,7 +128,7 @@ pub(super) fn populate(c: &mut Area, r: &mut JavaRandom, b: i8, height: i32) {
         let y = r.next_int_bounded(bound);
         let z = r.next_int_bounded(16);
         if y < height / 2 || r.next_int_bounded(10) == 0 {
-            place(c, r, FLUID_LAVA_STILL, IVec3::new(x, y, z), height);
+            place(c, r, FLUID_LAVA_STILL, IVec3::new(x, y, z));
         }
     }
 }

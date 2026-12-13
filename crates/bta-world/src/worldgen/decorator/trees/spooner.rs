@@ -11,8 +11,10 @@ fn section(c: &mut Area, p: IVec3, radius: f64, axis: usize, id: u16, leaf: bool
             let mut q = p;
             q[(axis + 1) % 3] += a;
             q[(axis + 2) % 3] += b;
-            if !leaf || Area::place_overwrites(get(c, q)) {
+            if !leaf {
                 set(c, q, id);
+            } else if overwrites(get(c, q)) {
+                c.set_notify(q, id);
             }
         }
     }
@@ -26,7 +28,16 @@ fn limb(c: &mut Area, from: IVec3, to: IVec3, start: f64, end: f64, log: u16) {
     // Java casts absolute world coordinates to int, truncating negative values toward zero.
     let world = c.world_pos(from);
     let a = IVec3::new(world.x, world.y, world.z);
-    let axis = (0..3).find(|&i| d[i].abs() == n).unwrap();
+    // GEN-11: `MathHelper.maxAbs` keeps the sign and prefers the later component on ties, so
+    // the limb follows the first axis that moves by that signed distance.
+    let major = if d.x.abs() > d.y.abs().max(d.z.abs()) {
+        d.x
+    } else if d.y.abs() > d.z.abs() {
+        d.y
+    } else {
+        d.z
+    };
+    let axis = (0..3).find(|&i| d[i] == major).unwrap();
     for i in 0..=n {
         let mut q = from;
         for k in 0..3 {
@@ -57,10 +68,7 @@ pub(super) fn grow(c: &mut Area, r: &mut JavaRandom, p: IVec3, t: &Tree) {
         return;
     }
     let thorn = matches!(t.crown, Crown::Thorn);
-    let solid = (0..256 - p.y).find(|&i| {
-        let b = get(c, p + IVec3::Y * i);
-        !matches!(b,AIR|270..=273|290..=345|720..=721|750)
-    });
+    let solid = (0..256 - p.y).find(|&i| traits::has(get(c, p + IVec3::Y * i), traits::OPAQUE));
     if solid.is_some_and(|y| y < 6) {
         return;
     }

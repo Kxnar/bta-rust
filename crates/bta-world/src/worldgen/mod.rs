@@ -165,15 +165,15 @@ impl WorldGenerator {
             flat::fill(&mut c);
             c.height_map.fill(7);
         }
-        if self.nether.is_some() || self.terrain.is_some() {
-            // Populate height_map using light opacity so decorator `base_height` matches `direct_column`.
+        if self.nether.is_some() || self.terrain.is_some() || self.world_type.is_skyblock() {
+            // Chunk.recalcHeightmapAndLightmap runs before decoration.
             let top = self.world_type.height().min(255);
             for z in 0..16 {
                 for x in 0..16 {
                     let mut h = 0i16;
                     for y in (0..top).rev() {
                         let id = c.get_block(x, y, z) & 0x3fff;
-                        if self.table.light_block(id) > 0 {
+                        if decorator::casts_shade(id) {
                             h = (y as i16) + 1;
                             break;
                         }
@@ -208,7 +208,7 @@ impl WorldGenerator {
             }
         } else {
             if self.world_type == WorldType::Debug {
-                fill_debug_grid(c, table);
+                fill_debug_grid(c);
             }
             if self.world_type == WorldType::Empty && (c.x_pos, c.z_pos) == (0, 0) {
                 put(c, 0, 0, 0, crate::ids::BEDROCK);
@@ -218,12 +218,30 @@ impl WorldGenerator {
         c.terrain_populated = true;
     }
 }
-fn fill_debug_grid(c: &mut ChunkData, table: &BlockTable) {
+/// GEN-05: IDs registered by the pinned build. Live block tables only hold blocks with
+/// loaded assets. Air belongs to the grid too and keeps the metadata of its row.
+const fn registered_block(id: u16) -> bool {
+    matches!(id,
+        0..=7 | 10..=18 | 20..=21 | 30 | 40..=46 | 50..=51 | 60 | 70 | 80..=81 | 90..=91 | 100
+        | 110..=111 | 120..=137 | 140..=177 | 180 | 190..=192 | 200..=202 | 210 | 220..=222
+        | 225..=226 | 230..=233 | 240..=243 | 250..=251 | 260..=261 | 270..=273 | 280..=287
+        | 290..=300 | 310..=324 | 330..=335 | 340..=341 | 350..=354 | 360..=364 | 370..=374
+        | 380..=384 | 390..=394 | 400..=404 | 410..=414 | 420..=422 | 430..=440 | 450
+        | 460..=461 | 470..=472 | 480 | 490..=493 | 500..=501 | 510..=512 | 520..=525 | 530
+        | 540..=542 | 550 | 560..=561 | 570..=574 | 580 | 590..=601 | 610..=611 | 620
+        | 630..=634 | 640..=641 | 650 | 660..=663 | 670..=671 | 680..=683 | 690..=691 | 700
+        | 710..=714 | 720..=723 | 730..=731 | 740..=741 | 750 | 760 | 770..=772 | 780
+        | 790..=793 | 800..=811 | 820..=827 | 830..=831 | 840..=841 | 850..=853 | 860..=867
+        | 870..=874 | 880 | 890..=892 | 900 | 910 | 920..=923 | 998..=1021 | 1025
+        | 1030..=1041 | 1048..=1055 | 1060..=1063 | 1065 | 1070..=1072 | 1075..=1082
+        | 1085..=1092 | 1098 | 1100..=1105 | 1110..=1129)
+}
+fn fill_debug_grid(c: &mut ChunkData) {
     let section = c.sections[0].get_or_insert_with(|| Box::new(ChunkSection::new(0)));
     for x in (0..16).step_by(2) {
         let id = i64::from(c.x_pos) * 8 + x as i64 / 2;
         let Ok(id) = u16::try_from(id) else { continue };
-        if id == crate::ids::REDSTONE_WIRE || table.palette.binary_search(&id).is_err() {
+        if id == crate::ids::REDSTONE_WIRE || !registered_block(id) {
             continue;
         }
         for z in (0..16).step_by(2) {
@@ -235,8 +253,14 @@ fn fill_debug_grid(c: &mut ChunkData, table: &BlockTable) {
 }
 
 fn put(c: &mut ChunkData, x: usize, y: usize, z: usize, id: u16) {
+    if c.sections[y / 16].is_none() {
+        let mut section = Box::new(ChunkSection::new((y / 16) as u8));
+        section.biome_map = biomes::omitted_section(&c.sections, y / 16);
+        c.sections[y / 16] = Some(section);
+    }
     c.sections[y / 16]
-        .get_or_insert_with(|| Box::new(ChunkSection::new((y / 16) as u8)))
+        .as_mut()
+        .unwrap()
         .set_block(x, y % 16, z, id);
 }
 fn chunk_seed(x: i32, z: i32) -> i64 {

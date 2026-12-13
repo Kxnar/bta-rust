@@ -13,20 +13,29 @@ pub(super) fn cane_can_stay(c: &Area, p: IVec3) -> bool {
             && neighbors(soil).any(|q| is_water(get(c, q))))
 }
 
-pub(super) fn enough_light(c: &Area, p: IVec3) -> bool {
-    let mut light = 15u8;
-    for y in (p.y..height_value(c, p.x, p.z, 256)).rev() {
-        let opacity = match get(c, IVec3::new(p.x, y, p.z)) {
-            AIR | 290..=300 | 310..=345 | OVERLAY_PEBBLES | LAYER_SNOW => 1,
-            270 | 271 | ICE => 3,
-            _ => 15,
-        };
-        light = light.saturating_sub(opacity);
-        if light < 8 {
-            return false;
+/// `BlockLogicCactus.canStay`.
+pub(super) fn cactus_can_stay(c: &Area, p: IVec3) -> bool {
+    neighbors(p).all(|q| !traits::has(get(c, q), traits::SOLID))
+        && matches!(
+            get(c, p - IVec3::Y),
+            SAND | GRASS_SCORCHED | DIRT_SCORCHED | DIRT_SCORCHED_RICH | MUD_BAKED | MUD | CACTUS
+        )
+}
+
+/// `canStay` of `BlockLogicFlower` and its subclasses. GEN-23: dead bushes accept sand
+/// as soil, but still need the flower's light.
+pub(super) fn can_stay(c: &Area, p: IVec3, id: u16) -> bool {
+    let soil = get(c, p - IVec3::Y);
+    match id {
+        // `mayPlaceOn` is `Block.solid` here, so leaves cannot support a mushroom.
+        MUSHROOM_BROWN | MUSHROOM_RED | 1030..=1031 | 1060..=1061 => {
+            traits::has(soil, traits::OPAQUE)
+        }
+        _ => {
+            (traits::has(soil, traits::GROWS_FLOWERS) || (id == DEADBUSH && soil == SAND))
+                && c.flower_light(p)
         }
     }
-    true
 }
 
 pub(super) fn scatter(c: &mut Area, r: &mut JavaRandom, height: i32, ids: &[u16], count: i32) {
@@ -74,9 +83,9 @@ fn scatter_patch(
     let z = r.next_int_bounded(16) + 8;
     if surface {
         y = if id == SUGARCANE {
-            height_value(c, x, z, height)
+            height_value(c, x, z)
         } else {
-            surface_y(c, x, z, height)
+            height_value(c, x, z)
         };
     }
     if matches!(id, TALLGRASS | TALLGRASS_FERN | DEADBUSH | SPINIFEX) || (ids.len() > 1) {
@@ -110,20 +119,7 @@ fn scatter_patch(
             let layers = 1 + r.next_int_bounded(bound);
             for dy in 0..layers {
                 let q = p + IVec3::Y * dy;
-                let ground = get(c, q - IVec3::Y);
-                if c.in_view(q)
-                    && matches!(
-                        ground,
-                        SAND | GRASS_SCORCHED
-                            | DIRT_SCORCHED
-                            | DIRT_SCORCHED_RICH
-                            | MUD_BAKED
-                            | MUD
-                            | CACTUS
-                    )
-                    && neighbors(q)
-                        .all(|n| matches!(get(c,n),AIR|270..=273|310..=345|FIRE|OVERLAY_PEBBLES))
-                {
+                if c.in_view(q) && cactus_can_stay(c, q) {
                     set(c, q, CACTUS);
                 }
             }
@@ -134,24 +130,6 @@ fn scatter_patch(
         }
         let ground = p - IVec3::Y;
         let soil = get(c, ground);
-        let is_flower_soil = |s: u16| {
-            matches!(
-                s,
-                GRASS
-                    | 201
-                    | GRASS_SCORCHED
-                    | DIRT
-                    | DIRT_SCORCHED
-                    | DIRT_SCORCHED_RICH
-                    | MUD
-                    | MUD_BAKED
-                    | 240..=243
-                    | LOG_OAK_MOSSY
-                    | 11
-                    | 16..=18
-                    | 122
-            )
-        };
         if id == SUGARCANE {
             // WorldFeatureSugarCane checks air + adjacent water, then draws height
             // BEFORE checking whether the soil can sustain sugarcane.
@@ -163,22 +141,13 @@ fn scatter_patch(
             let layers = min + r.next_int_bounded(bound);
             for dy in 0..layers {
                 let q = p + IVec3::Y * dy;
-                if q.y >= height || get(c, q) != AIR {
-                    continue;
-                }
                 if cane_can_stay(c, q) {
                     set(c, q, SUGARCANE);
                 }
             }
             continue;
         }
-        let flowers = is_flower_soil(soil);
-        if matches!(id, 320..=335) && flowers && !enough_light(c, p) {
-            continue;
-        }
         let valid = match id {
-            DEADBUSH => soil == SAND || flowers,
-            SPINIFEX => flowers,
             OVERLAY_PEBBLES => matches!(
                 soil,
                 GRASS
@@ -189,20 +158,15 @@ fn scatter_patch(
                     | DIRT_SCORCHED_RICH
                     | GRASS_SCORCHED
             ),
-            // BlockLogicMushroom.mayPlaceOn checks Block.solid(), which caches
-            // isSolidRender. Collidable leaves cannot support mushrooms.
-            MUSHROOM_BROWN | MUSHROOM_RED => c.generator.as_ref().map_or_else(
-                || !matches!(soil, AIR | 270..=273 | 290..=300 | 310..=345 | ICE | GLASS | LAYER_SNOW),
-                |g| g.table.is_opaque(soil),
-            ),
             PUMPKIN => soil == GRASS,
-            _ => flowers,
+            _ => can_stay(c, p, id),
         };
         if !valid {
             continue;
         }
         let (block, meta) = match id {
-            330..=335 if c.world_type != crate::WorldType::OverworldBeta173 => (
+            // GEN-13 to GEN-15: only `ChunkDecoratorOverworld` asks for varied stacks.
+            330..=335 if c.world_type.modern_overworld() => (
                 id,
                 32 * match r.next_int_bounded(15) {
                     0..8 => 0,
@@ -223,13 +187,16 @@ fn scatter_patch(
             _ => (id, 0),
         };
         c.put(p, block, meta);
+        if block == PUMPKIN {
+            c.notify_neighbors(p);
+        }
     }
 }
 
-fn sponge(c: &mut Area, r: &mut JavaRandom, height: i32) {
+fn sponge(c: &mut Area, r: &mut JavaRandom) {
     let x = 8 + r.next_int_bounded(16);
     let z = 8 + r.next_int_bounded(16);
-    let mut y = height_value(c, x, z, height);
+    let mut y = height_value(c, x, z);
     if get(c, IVec3::new(x, y - 1, z)) != FLUID_WATER_STILL {
         return;
     }
@@ -345,7 +312,7 @@ pub(super) fn populate(c: &mut Area, r: &mut JavaRandom, h: i32, b: i8) {
         scatter(c, r, h, &[PUMPKIN], 64);
     }
     if r.next_int_bounded(64) == 0 {
-        sponge(c, r, h);
+        sponge(c, r);
     }
     if arid {
         for _ in 0..10 {

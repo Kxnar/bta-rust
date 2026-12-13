@@ -316,7 +316,15 @@ impl Nether {
                 }
                 let px = f64::from(c.x_pos.wrapping_mul(16).wrapping_add(x as i32));
                 let pz = f64::from(c.z_pos.wrapping_mul(16).wrapping_add(z as i32));
-                let (index, distance) = self.floes.cell(glam::DVec2::new(px / 16., pz / 16.));
+                // GEN-20: lava floes and the shelf add the local fraction in float32.
+                let cell = if matches!(biome, VOLCANIC | SHELF) {
+                    let coordinate =
+                        |chunk: i32, local: usize| f64::from(chunk as f32 + local as f32 / 16.);
+                    glam::DVec2::new(coordinate(c.x_pos, x), coordinate(c.z_pos, z))
+                } else {
+                    glam::DVec2::new(px / 16., pz / 16.)
+                };
+                let (index, distance) = self.floes.cell(cell);
                 let mut cell = JavaRandom::new(i64::from(index));
                 let mut write = |y: i32, id: u16| {
                     if (0..256).contains(&y) {

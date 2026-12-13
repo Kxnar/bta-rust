@@ -169,6 +169,9 @@ pub struct World {
     population_rng: bta_core::rng::JavaRandom,
     /// World.immediatelyUpdatedPositions: shared by every owner decorated in one tick.
     population_ticks: FxHashSet<(BlockPos, u16)>,
+    population_sky: crate::worldgen::decorator::SavedSky,
+    /// Blocks that far-reaching features left in chunks which have not arrived yet.
+    population_spill: FxHashMap<ChunkPos, crate::worldgen::decorator::Population>,
     clock: u64,
     async_eviction: bool,
     pub blocks: BlockTable,
@@ -197,6 +200,8 @@ impl World {
             dirty: Default::default(),
             population_rng: bta_core::rng::JavaRandom::new(seed),
             population_ticks: Default::default(),
+            population_sky: Default::default(),
+            population_spill: Default::default(),
             clock: 0,
             async_eviction: false,
             generator: WorldGenerator::with_table(seed, world_type, blocks.clone()),
@@ -410,9 +415,13 @@ impl World {
     pub fn biome_at(&self, p: BlockPos) -> Option<&str> {
         let chunk = self.chunks.get(&p.chunk())?;
         let y = p.y.clamp(0, 255) as usize;
-        let slot = chunk.sections[y / 16]
-            .as_ref()
-            .or_else(|| chunk.sections.iter().rev().flatten().next())?;
+        let (below, above) = chunk.sections.split_at(y / 16 + 1);
+        let slot = below
+            .iter()
+            .rev()
+            .flatten()
+            .next()
+            .or_else(|| above.iter().flatten().next())?;
         let id = i32::from(slot.get_biome((p.x & 15) as usize, y % 16, (p.z & 15) as usize));
         chunk
             .biomes
@@ -920,6 +929,7 @@ impl World {
         c.dirty = true;
         if c.sections[center.y as usize].is_none() {
             let mut s = ChunkSection::new(center.y as u8);
+            s.biome_map = crate::worldgen::biomes::omitted_section(&c.sections, center.y as usize);
             let base_y = center.y as usize * 16;
             if c.has_sky {
                 for z in 0..16 {
