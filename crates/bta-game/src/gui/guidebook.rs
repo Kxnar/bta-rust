@@ -28,9 +28,27 @@ pub(crate) struct GuideState {
     pending_query: Option<String>,
     variants: [u8; 18],
     tip: Option<String>,
+    /// The cleared `ScreenGuidebook.canPlaySound`, re-armed every game tick.
+    pub(super) page_sound_played: bool,
+    /// The pitch of a `random.page` cue waiting for the audio engine.
+    pub(super) page_sound: Option<f32>,
 }
 
 impl GuideState {
+    /// `ScreenGuidebook.playPageSound` (AUDIO-29): pitch `0.9 + (r - r) * 0.1` from a
+    /// fresh `Random`, once per tick and only when the left page left `previous`.
+    fn play_page_sound(&mut self, previous: usize) {
+        if self.page_sound_played || self.spread == previous {
+            return;
+        }
+        self.page_sound_played = true;
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as i64);
+        let mut random = bta_core::rng::JavaRandom::new(seed);
+        self.page_sound = Some(0.9 + (random.next_float() - random.next_float()) * 0.1);
+    }
+
     fn go(&mut self, spread: usize) {
         if self.spread != spread {
             self.history.push(self.spread);
@@ -46,8 +64,10 @@ impl GuideState {
             (&mut self.history, &mut self.forward)
         };
         if let Some(dest) = from.pop() {
-            to.push(self.spread);
+            let previous = self.spread;
+            to.push(previous);
             self.spread = dest;
+            self.play_page_sound(previous);
         }
     }
 
@@ -294,6 +314,10 @@ impl GuiState {
         if turn != 0 {
             self.guide
                 .go(previous.saturating_add_signed(turn).min(last));
+            // Arrow keys turn the page silently.
+            if ui.input.scroll != 0. {
+                self.guide.play_page_sound(previous);
+            }
         }
         let spread = self.guide.spread;
         let right = spread * 2;
@@ -313,6 +337,7 @@ impl GuiState {
             && let Some(first) = view.starts[section]
         {
             self.guide.go(view.spread(first));
+            self.guide.play_page_sound(previous);
         }
         let mut hover = None;
         for (side, idx) in [left, Some(right)].into_iter().enumerate() {
@@ -389,18 +414,11 @@ impl GuiState {
                             ui.consumed = true;
                             self.guide
                                 .go(if side == 0 { spread - 1 } else { spread + 1 });
+                            self.guide.play_page_sound(previous);
                         }
                     }
                 }
             }
-        }
-        if previous != self.guide.spread
-            && (ui.input.scroll != 0.
-                || ui.input.pressed
-                || ui.input.right_pressed
-                || ui.input.middle_pressed)
-        {
-            out.push(Action::GuideSound("random.page"));
         }
         if let Some((stack, extra)) = hover {
             let name = stack_name(ctx.assets, stack);
@@ -474,6 +492,24 @@ impl GuiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// AUDIO-29: `random.page` plays once per tick, only when the left page changed.
+    #[test]
+    fn turning_a_page_plays_the_page_sound_once_per_tick() {
+        let mut g = GuiState::default();
+        g.guide.play_page_sound(0);
+        assert!(g.take_page_sound().is_none(), "unchanged page stays quiet");
+        g.guide.go(1);
+        assert!(g.take_page_sound().is_none(), "index links turn silently");
+        g.guide.play_page_sound(0);
+        let pitch = g.take_page_sound().expect("page turn cue");
+        assert!((0.8..=1.0).contains(&pitch));
+        g.guide.history(false);
+        assert!(g.take_page_sound().is_none(), "one cue per tick");
+        g.tick_guidebook();
+        g.guide.history(true);
+        assert!(g.take_page_sound().is_some());
+    }
+
     #[test]
     fn lookup_keeps_exact_item_names_even_when_no_recipe_matches() {
         let mut gui = GuiState::default();

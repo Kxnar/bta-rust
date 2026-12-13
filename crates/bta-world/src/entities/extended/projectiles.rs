@@ -321,15 +321,15 @@ mod tests {
                 ));
                 assert_eq!(effects.particles.len(), 3 * (i + 1));
                 let frame = &effects.particles[i * 3..];
-                for j in 0..2 {
+                for (j, flame) in frame[..2].iter().enumerate() {
                     assert_eq!(
-                        frame[j].kind,
+                        flame.kind,
                         ParticleKind::VentFlame {
                             velocity: velocity * 0.05 - DVec3::Y * 0.1
                         }
                     );
                     assert_eq!(
-                        frame[j].position,
+                        flame.position,
                         start + velocity * (i as f64 + j as f64 * 0.5)
                     );
                 }

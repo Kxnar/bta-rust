@@ -68,6 +68,7 @@ fn pose<K>(s: &EntityRenderState<K>, kind: WorldEntityKind) -> EntityRenderState
         render_radius: s.render_radius,
         skin_variant: s.skin_variant,
         chicken_flap: s.chicken_flap,
+        fade_alpha: s.fade_alpha,
     }
 }
 impl<K> Entity<K> {

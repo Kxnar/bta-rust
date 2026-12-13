@@ -46,7 +46,7 @@ impl Sim {
                     self.activate_item(p, dir, item, slot);
                 }
             } else if id == AIR {
-                self.sounds.push((p, "tile.activator.click"));
+                self.activator_sound(p, "tile.activator.click");
             } else {
                 self.activate_block(target, id, dir);
             }
@@ -58,7 +58,7 @@ impl Sim {
                 self.update_device_signal(p, ACTIVATOR, self.world.meta(p), self.ticks);
             }
             if used {
-                self.sounds.push((p, "tile.activator.use"));
+                self.activator_sound(p, "tile.activator.use");
                 // The gold mesh intercepts use without invoking the item.
                 if id != 601 {
                     self.directional_smoke(p, dir);
@@ -77,6 +77,12 @@ impl Sim {
         }
     }
 
+    /// Java plays these at the integer block coordinates, not the block centre.
+    fn activator_sound(&mut self, p: BlockPos, key: &'static str) {
+        let at = DVec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z));
+        self.world_sound(key, at, 1., 1.);
+    }
+
     fn activate_block(&mut self, p: BlockPos, id: u16, dir: Direction) {
         let meta = self.world.meta(p);
         match id {
@@ -89,7 +95,7 @@ impl Sim {
                 self.world.set_block(p, id, meta.wrapping_add(4) & 15);
             }
             NOTE_BLOCK => {
-                let n = meta & !63 | ((meta & 63) + 1) % 25;
+                let n = meta & !63 | (((meta & 63) + 1) % 25);
                 self.world.set_block(p, id, n);
                 self.play_note(p, n);
             }
@@ -626,7 +632,11 @@ mod tests {
             sim.fire_activator(p);
             assert_eq!(sim.activator(p).unwrap().0[0], bow);
             assert_eq!(sim.world.block(p.offset(dir)), AIR);
-            assert_eq!(sim.sounds, [(p, "tile.activator.use")]);
+            assert!(matches!(
+                sim.pending_world_sounds[..],
+                [SimEvent::WorldSound { key: "tile.activator.use", at, volume: 1., pitch: 1. }]
+                    if at == DVec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z))
+            ));
             let events = sim.drain_particles();
             assert_eq!(events.len(), 10);
             let mut hash = 0_i64;

@@ -119,14 +119,6 @@ pub(in crate::entities) struct DeerBrain {
 
 impl DeerBrain {
     fn navigate(&mut self, e: &mut Animal, world: &World, player: &crate::Player, sky: u8) {
-        // Mob.baseTick rolls living sound even for the deer's empty sound key.
-        if e.rng.next_int_bounded(1000) < e.living_sound_time {
-            e.living_sound_time = -120;
-            e.rng.next_float();
-            e.rng.next_float();
-        } else {
-            e.living_sound_time += 1;
-        }
         let random = matches!(self.state, State::Roaming | State::Sniffing { .. });
         if random
             && ((e.ground_path.is_empty() && e.rng.next_int_bounded(80) == 0)
@@ -334,6 +326,12 @@ pub(super) fn tick(
 mod tests {
     use super::*;
 
+    /// Mob.baseTick rolls the living sound before the deer's AI.
+    fn step(entities: &mut Entities, world: &mut World, player: &mut crate::Player) {
+        entities.extra[0].living_call(Deer, &mut Vec::new());
+        entities.tick_extra(world, player, &Default::default(), false);
+    }
+
     #[test]
     fn threat_selection_and_sneaking_boundaries() {
         let p = DVec3::ZERO;
@@ -376,12 +374,12 @@ mod tests {
         entities.extra.push(deer);
         let mut player = crate::Player::new(p + DVec3::X * 8.);
         for yaw in [0., -30.] {
-            entities.tick_extra(&mut world, &mut player, &Default::default(), false);
+            step(&mut entities, &mut world, &mut player);
             assert!(matches!(entities.deer[&1].state, State::Spooked { .. }));
             assert_eq!(entities.extra[0].state.head_yaw, yaw);
         }
         player.position.x -= 0.25;
-        entities.tick_extra(&mut world, &mut player, &Default::default(), false);
+        step(&mut entities, &mut world, &mut player);
         assert!(matches!(entities.deer[&1].state, State::Fleeing { .. }));
     }
 
@@ -409,7 +407,7 @@ mod tests {
                 player.position.x += 20.;
             }
             for tick in 1..=34 {
-                entities.tick_extra(&mut world, &mut player, &Default::default(), false);
+                step(&mut entities, &mut world, &mut player);
                 let deer = &entities.extra[0];
                 assert!(matches!(entities.deer[&1].state, State::Fleeing { .. }));
                 assert_eq!(deer.ground_path.is_empty(), tick < 32);

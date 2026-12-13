@@ -65,7 +65,7 @@ impl GuiState {
             .unwrap_or('0');
         let text = &self.label.field.value;
         ui.centered(center, 100., &format!("§{code}> {text} <"), WHITE);
-        if !text.is_empty() && (self.gui_tick() - self.label.opened) / 6 % 2 == 0 {
+        if !text.is_empty() && ((self.gui_tick() - self.label.opened) / 6).is_multiple_of(2) {
             // The pinned screen uses the full screen width for this cursor.
             let x = (ui.lw - ui.width(text) / 2.).ceil()
                 + ui.width(self.label.field.before_cursor()).ceil();

@@ -100,6 +100,19 @@ impl HeldObject {
         Tag::Compound(fields)
     }
 }
+/// Statistic callbacks `Player` raises that only the owning `Sim` can store
+/// (STAT-20, STAT-15). The `Sim` drains them each tick.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StatEvents {
+    /// `Player.jump`: one per jump.
+    pub jumps: u32,
+    /// `Player.hurt`: the damage argument of every call that got past the
+    /// early returns, before armour and the invulnerability window.
+    pub damage_taken: i64,
+    /// `MobZombiePig.tick`: twenty pigmen target the player.
+    pub most_wanted: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MovementStats {
     pub delta: DVec3,
@@ -222,6 +235,8 @@ pub struct Player {
     pub sleep_pos: Option<BlockPos>,
     pub health: i32,
     pub(crate) invulnerable_ticks: u32,
+    /// `Mob.prevHealth`: the health before the last fresh hit (HUD-03).
+    pub prev_health: i32,
     /// `Entity.tickCount`, counted from when the player joined.
     pub(crate) tick_count: u32,
     /// `Entity.isSprinting()`, driven by `PlayerLocal.onLivingUpdate`.
@@ -238,6 +253,9 @@ pub struct Player {
     pub armor_points: i32,
     pub(crate) fire_ticks: u16,
     pub(crate) sulfuric_fire: bool,
+    /// `Entity.maxFireTicks`: the burn length last set, for the fire bar.
+    max_fire_ticks: u16,
+    fire_seen: u16,
     fire_contact_delay: u8,
     acid_exit_ticks: u8,
     acid_intensity: u8,
@@ -251,6 +269,7 @@ pub struct Player {
     damage_rng: bta_core::rng::JavaRandom,
     pub fall_distance: f64,
     pub(crate) movement_stats: MovementStats,
+    pub(crate) stat_events: StatEvents,
     pub stuck_in_cobweb: bool,
     pub stuck_in_spikes: bool,
     age: u64,
@@ -275,6 +294,8 @@ pub struct Player {
     healing: std::collections::BTreeMap<u16, (i32, u8)>,
     swing_tick: u8,
     equipped: Option<(u16, i16)>,
+    /// `ItemRenderer.lastSlot`.
+    equipped_slot: usize,
     last_damage: i32,
     /// Entity dispatcher IDs received during entity ticks, before Sim updates stats.
     pub(crate) encounters: Vec<&'static str>,
@@ -324,6 +345,7 @@ impl Player {
             sleep_pos: None,
             health: 20,
             invulnerable_ticks: 0,
+            prev_health: 0,
             tick_count: 0,
             push: Default::default(),
             sprinting: false,
@@ -336,6 +358,8 @@ impl Player {
             armor_points: 0,
             fire_ticks: 0,
             sulfuric_fire: false,
+            max_fire_ticks: 0,
+            fire_seen: 0,
             fire_contact_delay: 0,
             acid_exit_ticks: 0,
             acid_intensity: 0,
@@ -350,6 +374,7 @@ impl Player {
             ),
             fall_distance: 0.,
             movement_stats: MovementStats::default(),
+            stat_events: StatEvents::default(),
             stuck_in_cobweb: false,
             stuck_in_spikes: false,
             age: 0,
@@ -372,6 +397,7 @@ impl Player {
             healing: Default::default(),
             swing_tick: 0,
             equipped: None,
+            equipped_slot: 0,
             last_damage: 0,
             encounters: Vec::new(),
         }
@@ -457,11 +483,12 @@ impl Player {
     }
     /// Apply armor-reducible damage (for example a mob attack).
     pub(crate) fn damage_from(&mut self, amount: i32, attacker: Option<DVec3>) -> bool {
-        if self.dead
-            || self.creative()
-            || amount <= 0
-            || (self.invulnerable_ticks > 10 && amount <= self.last_damage)
-        {
+        if self.dead || self.creative() || amount <= 0 {
+            return false;
+        }
+        // STAT-20: Player.hurt counts the damage before the invulnerability window.
+        self.stat_events.damage_taken += i64::from(amount);
+        if self.invulnerable_ticks > 10 && amount <= self.last_damage {
             return false;
         }
         let fresh = self.invulnerable_ticks <= 10;
@@ -472,6 +499,9 @@ impl Player {
         true
     }
     pub(crate) fn blast_damage(&mut self, damage: i32, knockback: DVec3, attacker: Option<DVec3>) {
+        if !self.dead && !self.gamemode.invulnerable() && damage > 0 {
+            self.stat_events.damage_taken += i64::from(damage);
+        }
         let protection = self.protection(3);
         let fresh = self.invulnerable_ticks <= 10;
         if self.hurt_with_armor(damage, Some(3)) {
@@ -501,6 +531,9 @@ impl Player {
         // Player.hurt wakes before armor and hurt cooldown are evaluated.
         if self.sleeping && !self.gamemode.invulnerable() && !self.dead {
             self.sleeping = false;
+        }
+        if !self.dead && !self.gamemode.invulnerable() && amount > 0 {
+            self.stat_events.damage_taken += i64::from(amount);
         }
         if self.hurt_with_armor(amount, armor_kind) {
             // Mob.onDeath chooses the message before Player.onDeath shrinks the body.
@@ -574,6 +607,7 @@ impl Player {
             (amount - self.last_damage).max(0)
         } else {
             self.invulnerable_ticks = 20;
+            self.prev_health = self.health;
             amount
         };
         if actual > 0 {
@@ -609,6 +643,10 @@ impl Player {
         }
         self.dead
     }
+    /// `Mob.heartsFlashTime`.
+    pub fn hearts_flash_time(&self) -> u32 {
+        self.invulnerable_ticks
+    }
     pub(crate) fn remaining_healing(&self) -> i32 {
         self.queued_healing()
     }
@@ -642,14 +680,46 @@ impl Player {
             self.invulnerable_ticks = 10;
         }
     }
-    pub(crate) fn update_equip(&mut self, held: Option<crate::ItemStack>) {
+    /// `ItemRenderer.updateEquippedItem` (MODEL-13). Java compares stack objects: the
+    /// hand stays up when the same stack only gains wear or when another stack has the
+    /// same id and metadata. Without object identity, wear on a damageable item in the
+    /// same slot is the in-place change and every other metadata change is a new stack.
+    pub(crate) fn update_equip(
+        &mut self,
+        held: Option<crate::ItemStack>,
+        slot: usize,
+        damageable: bool,
+    ) {
+        let same = match (held, self.equipped) {
+            (None, None) => true,
+            (Some(now), Some((id, meta))) => {
+                now.id == id && (now.meta == meta || (damageable && slot == self.equipped_slot))
+            }
+            _ => false,
+        };
         let held = held.map(|s| (s.id, s.meta));
+        if same {
+            self.equipped = held;
+            self.equipped_slot = slot;
+        }
         self.prev_equip_progress = self.equip_progress;
-        let target = if held == self.equipped { 1.0 } else { 0.0 };
+        let target = if same { 1.0 } else { 0.0 };
         self.equip_progress += (target - self.equip_progress).clamp(-0.4, 0.4);
         if self.equip_progress < 0.1 {
             self.equipped = held;
+            self.equipped_slot = slot;
         }
+    }
+    /// The same item in the same slot with a different `meta`: the only case in
+    /// which `update_equip` needs to know whether the item is damageable.
+    pub(crate) fn equip_damage_changed(&self, now: crate::ItemStack, slot: usize) -> bool {
+        self.equipped
+            .is_some_and(|(id, meta)| id == now.id && meta != now.meta)
+            && slot == self.equipped_slot
+    }
+    /// `ItemRenderer.resetEquippedProgress`: the hand snaps down (`height = 0`).
+    pub(crate) fn reset_equip_progress(&mut self) {
+        self.equip_progress = 0.;
     }
     /// `Entity.move`'s walk accounting after a move by `moved`, for an entity that
     /// is neither sneaking nor riding: `walkDist` grows by 0.6 per horizontal block
@@ -1023,6 +1093,23 @@ impl Player {
         } else {
             self.air_supply = 300;
         }
+        self.track_fire();
+    }
+
+    /// Every Java site that raises `remainingFireTicks` also sets `maxFireTicks`.
+    pub(crate) fn track_fire(&mut self) {
+        if self.fire_ticks > self.fire_seen {
+            self.max_fire_ticks = self.fire_ticks;
+        }
+        self.fire_seen = self.fire_ticks;
+    }
+
+    /// `HudComponentFireBar`: `(int)min(remaining / max * 20, 20)` half flames.
+    pub fn fire_bar(&self) -> i32 {
+        if self.fire_ticks == 0 || self.max_fire_ticks == 0 {
+            return 0;
+        }
+        (f32::from(self.fire_ticks) / f32::from(self.max_fire_ticks) * 20.).min(20.) as i32
     }
 
     fn fire_contact(&mut self, w: &World, body: Aabb, wet: bool, rained_on: bool) {
@@ -1053,6 +1140,7 @@ impl Player {
             self.fire_ticks = 0;
             self.fire_contact_delay = 20;
         }
+        self.track_fire();
     }
 
     fn update_crouch(&mut self, w: &World, sneak: bool) {
@@ -1195,6 +1283,8 @@ impl Player {
                 self.velocity.y += if liquid == Liquid::Acid { 0.02 } else { 0.04 };
             } else if self.grounded {
                 self.velocity.y = 0.42;
+                // STAT-20: Player.jump adds the jump statistic.
+                self.stat_events.jumps += 1;
                 if self.sprinting {
                     self.velocity.x -= f64::from(sin * 0.2);
                     self.velocity.z += f64::from(cos * 0.2);

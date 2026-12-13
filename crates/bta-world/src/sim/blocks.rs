@@ -266,14 +266,7 @@ impl Sim {
                     meta | 4
                 };
                 self.world.set_block(pos, id, data);
-                self.sounds.push((
-                    pos,
-                    if self.drop_rng.next_boolean() {
-                        "random.door_open"
-                    } else {
-                        "random.door_close"
-                    },
-                ));
+                self.door_event(pos);
                 true
             }
             BRAZIER

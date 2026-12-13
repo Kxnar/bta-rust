@@ -98,10 +98,11 @@ impl Doom {
             h - 36. + 9. * f32::from(hotbar_selector_index(inv.hotbar_offset)),
         );
         let start = active - (active % 9).saturating_sub(5);
-        for i in start..start + 4 {
-            let Some(stack) = inv.slots[i] else { continue };
+        for (row, slot) in inv.slots[start..start + 4].iter().enumerate() {
+            let Some(stack) = *slot else { continue };
+            let i = start + row;
             let left = x + 94.;
-            let top = h - 37. + (i - start) as f32 * 9.;
+            let top = h - 37. + row as f32 * 9.;
             let units = stack_name(ctx.assets, stack)
                 .encode_utf16()
                 .take(10)

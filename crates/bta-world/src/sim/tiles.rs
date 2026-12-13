@@ -266,21 +266,100 @@ impl Sim {
     }
 }
 impl Sim {
-    pub(super) fn join_chest(&mut self, p: BlockPos, id: u16, m: u8) {
+    /// `BlockLogicChest.isChest`: both the plain and painted `BlockLogicChest` blocks.
+    fn is_double_chest_block(id: u16) -> bool {
+        matches!(id, 682 | 683)
+    }
+    /// `BlockLogicChest.isSingleChestWithDirection`.
+    fn single_chest_with_direction(&self, q: BlockPos, direction: u8) -> bool {
+        let meta = self.world.meta(q);
+        Self::is_double_chest_block(self.world.block(q)) && meta & 12 == 0 && meta & 3 == direction
+    }
+    fn set_chest_type(&mut self, q: BlockPos, kind: u8) {
+        let id = self.world.block(q);
+        if Self::is_double_chest_block(id) {
+            let meta = self.world.meta(q);
+            self.world.set_block(q, id, meta & !12 | kind << 2);
+        }
+    }
+    /// `BlockLogicChest.onPlacedByMob`. `sneak` is `Some(clicked face)` while
+    /// the player is crouching, and `None` for ordinary placement.
+    pub(super) fn join_chest(&mut self, p: BlockPos, id: u16, m: u8, sneak: Option<Direction>) {
+        // INV-08/INV-20: only the `BlockLogicChest` blocks pair, whichever
+        // of the plain and painted blocks sit on either side.
+        if !Self::is_double_chest_block(id) {
+            return;
+        }
+        let compass = [
+            Direction::West,
+            Direction::North,
+            Direction::East,
+            Direction::South,
+        ];
+        let mut direction = m & 3;
+        let mut kind = 0;
+        if let Some(face) = sneak {
+            // Crouching: only a horizontal click on a single chest adopts it.
+            if Direction::HORIZONTAL.contains(&face) {
+                let placed_on = p.offset(face.opposite());
+                let meta = self.world.meta(placed_on);
+                if Self::is_double_chest_block(self.world.block(placed_on)) && meta & 12 == 0 {
+                    let left = compass[usize::from(meta & 3)];
+                    if face == left {
+                        self.set_chest_type(placed_on, 1);
+                        kind = 2;
+                        direction = meta & 3;
+                    } else if face == left.opposite() {
+                        self.set_chest_type(placed_on, 2);
+                        kind = 1;
+                        direction = meta & 3;
+                    }
+                }
+            }
+        } else {
+            let left = compass[usize::from(direction)];
+            let a = p.offset(left);
+            let b = p.offset(left.opposite());
+            let a_single = self.single_chest_with_direction(a, direction);
+            let b_single = self.single_chest_with_direction(b, direction);
+            if a_single && !b_single {
+                kind = 1;
+                self.set_chest_type(a, 2);
+            } else if b_single && !a_single {
+                kind = 2;
+                self.set_chest_type(b, 1);
+            }
+        }
+        let meta = m & 0xf0 | kind << 2 | direction;
+        if meta != self.world.meta(p) {
+            self.world.set_block(p, id, meta);
+        }
+    }
+    /// `BlockLogicChest.checkIfOtherHalfExists`, run from `onNeighborChanged`.
+    pub(super) fn check_chest_other_half(&mut self, p: BlockPos) {
+        let id = self.world.block(p);
+        if !Self::is_double_chest_block(id) {
+            return;
+        }
+        let meta = self.world.meta(p);
+        let kind = (meta >> 2) & 3;
+        if kind == 0 || kind == 3 {
+            return;
+        }
+        let direction = meta & 3;
         let left = [
             Direction::West,
             Direction::North,
             Direction::East,
             Direction::South,
-        ][usize::from(m & 3)];
-        for (d, kind) in [(left, 1), (left.opposite(), 2)] {
-            let q = p.offset(d);
-            if self.world.block(q) == id && self.world.meta(q) & 15 == m & 3 {
-                self.world.set_block(p, id, m | kind << 2);
-                self.world
-                    .set_block(q, id, self.world.meta(q) | (3 - kind) << 2);
-                return;
-            }
+        ][usize::from(direction)];
+        let other = p.offset(if kind == 1 { left } else { left.opposite() });
+        let other_meta = self.world.meta(other);
+        let valid = Self::is_double_chest_block(self.world.block(other))
+            && other_meta & 3 == direction
+            && (other_meta >> 2) & 3 == 3 - kind;
+        if !valid {
+            self.world.set_block(p, id, meta & !12);
         }
     }
     pub(super) fn split_chest(&mut self, p: BlockPos) {
@@ -811,3 +890,6 @@ mod trommel_tests {
         assert!(sim.extended_entities().next().is_none());
     }
 }
+
+#[cfg(test)]
+mod tests;

@@ -83,7 +83,7 @@ pub(super) fn shadows(
         return;
     };
     use bta_world::entities::MobKind;
-    let mut casters: Vec<(Vec3, f32)> = Vec::new();
+    let mut casters: Vec<(Vec3, f32, f32)> = Vec::new();
     for e in &frame.world.entities {
         let r = match &e.kind {
             EntityAppearance::Dropped(_) => 0.15,
@@ -94,6 +94,8 @@ pub(super) fn shadows(
             | EntityAppearance::Squid { .. } => 0.7,
             EntityAppearance::Spider => 1.,
             EntityAppearance::Butterfly { .. } => 0.,
+            // MobRendererGiant(0.5, 6): shadow size scales with the model.
+            EntityAppearance::Giant => 0.5 * crate::entities_gpu::GIANT_SCALE,
             EntityAppearance::Boat | EntityAppearance::Minecart => 0.5,
             EntityAppearance::Arrow { .. }
             | EntityAppearance::Painting { .. }
@@ -102,15 +104,16 @@ pub(super) fn shadows(
             _ => 0.5,
         };
         if r > 0. {
-            casters.push((e.position.as_vec3(), r));
+            casters.push((e.position.as_vec3(), r, e.fade_alpha));
         }
     }
     if let Some(p) = &frame.effects.third_person_player {
-        casters.push((p.position.as_vec3(), 0.5));
+        casters.push((p.position.as_vec3(), 0.5, 1.));
     }
     let eye = frame.camera.camera_pos.as_vec3();
-    for (pos, radius) in casters {
-        let opacity = 1. - pos.distance_squared(eye) / 256.;
+    for (pos, radius, fade) in casters {
+        // EntityRendererItem.postRender scales the shadow by the despawn fade (MODEL-06).
+        let opacity = (1. - pos.distance_squared(eye) / 256.) * fade;
         if opacity <= 0. {
             continue;
         }

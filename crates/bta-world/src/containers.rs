@@ -619,7 +619,7 @@ const LEGACY_ENTITY_IDS: [(&str, &str); 35] = [
 
 /// `TileEntityMobSpawner.setMobId`: "none" (any case) means no mob, which is
 /// saved back as "none"; a legacy name resolves to its registered key.
-fn spawner_mob_id(id: &str) -> String {
+pub(crate) fn spawner_mob_id(id: &str) -> String {
     if id.eq_ignore_ascii_case("none") {
         return "none".into();
     }

@@ -207,15 +207,14 @@ impl Climate {
         let h = sample(1, if floating { 0.0125 } else { 0.025 });
         let v = sample(2, 0.25);
         let fuzz = sample(3, if floating { 8. } else { 0.25 });
-        let ids = std::array::from_fn(|i| {
+        std::array::from_fn(|i| {
             let f = (fuzz[i] * 1.1 + 0.5) * 0.01;
             let temp = ((t[i] * 0.15 + 0.7) * 0.99 + f).clamp(0., 1.);
             let humid = ((h[i] * 0.15 + 0.5) * 0.99 + f).clamp(0., 1.);
             temperatures[i] = temp;
             humidity[i] = humid;
             lookup(temp, humid, v[i] * 0.15 + 0.5)
-        });
-        ids
+        })
     }
 }
 fn lookup(t: f64, h: f64, v: f64) -> i8 {

@@ -637,6 +637,8 @@ impl Sim {
         self.dismount();
         self.drop_held_object();
         self.death_processed = true;
+        // STAT-20: Player.onDeath adds one to the death statistic.
+        self.count_stat("minecraft:deaths", 1);
         self.screen = None;
         self.mining = None;
         if !self.rule("keepInventory") {
@@ -647,6 +649,8 @@ impl Sim {
                 .chain(std::mem::take(&mut self.player.armor))
                 .flatten()
             {
+                // STAT-20: each dropItem call adds to the drop statistic.
+                self.count_stat("minecraft:drop", 1);
                 let angle = f64::from(self.drop_rng.next_float()) * std::f64::consts::TAU;
                 let speed = f64::from(self.drop_rng.next_float()) * 0.5;
                 self.entities.spawn_item(
@@ -781,6 +785,8 @@ impl Sim {
                 self.schedule_tick(q, id, base + delay as u64);
             }
             MUD | MUD_BAKED => self.schedule_tick(q, id, base + 5),
+            // INV-21: BlockLogicChest.onNeighborChanged.
+            682 | 683 if q != p => self.check_chest_other_half(q),
             // BlockLogicFallingBlock.tickDelay
             SAND | GRAVEL => self.schedule_tick(q, id, base + 3),
             // BlockLogicMatcher.onNeighborChanged and onPlaced*.
@@ -876,6 +882,8 @@ impl Sim {
         if self.dimension == 1 {
             self.award("enter_nether");
         }
+        // STAT-20: Player.tick adds one to the play time statistic.
+        self.count_stat("minecraft:playtime", 1);
         if self.seated.is_some_and(|p| self.world.block(p) != 611) {
             self.seated = None;
         }
@@ -1019,9 +1027,13 @@ impl Sim {
             && input.use_pressed
             && !actor.is_some_and(|(id, kind)| self.use_actor(id, kind))
         {
+            let held_before = self.inventory.held();
+            let events_before = events.len();
+            let mut tile_used = false;
             if let Some(hit) = hit.filter(|_| actor.is_none()) {
                 if self.use_block(hit, &mut events) {
                     self.player.swing_arm();
+                    tile_used = true;
                 }
             } else if self.player.held_object.is_none()
                 && !self.launch_held()
@@ -1041,6 +1053,25 @@ impl Sim {
                     self.use_held_item();
                 }
             }
+            // `Minecraft.clickMouse` (MODEL-13): after a use on a tile, a surviving stack
+            // whose count changed snaps the hand down. After the use-on-nothing
+            // fallback, any changed or consumed stack does.
+            tile_used |= events[events_before..]
+                .iter()
+                .any(|event| matches!(event, SimEvent::BlockPlaced { .. }));
+            let held_after = self.inventory.held();
+            let changed = |a: Option<ItemStack>, b: Option<ItemStack>| {
+                a.map(|s| (s.id, s.count)) != b.map(|s| (s.id, s.count))
+            };
+            if let Some(before) = held_before
+                && if tile_used {
+                    held_after.is_some_and(|after| after.count != before.count)
+                } else {
+                    changed(held_before, held_after)
+                }
+            {
+                self.player.reset_equip_progress();
+            }
         }
         if events
             .iter()
@@ -1058,7 +1089,13 @@ impl Sim {
                 self.command(cmd);
             }
         }
-        self.player.update_equip(self.displayed_item());
+        let displayed = self.displayed_item();
+        // The registry lookup runs only when the held stack's damage changed.
+        let slot = self.inventory.active_slot_index();
+        let damageable = displayed.is_some_and(|d| {
+            self.player.equip_damage_changed(d, slot) && self.item_max_damage(d.id) > 0
+        });
+        self.player.update_equip(displayed, slot, damageable);
         // `Entity.move` only counts walking (and steps) while not sneaking or riding.
         let riding = self.mounted.is_some() || self.seated.is_some() || self.player.sleeping;
         if !riding && !(input.sneak || self.player.crouched) {
@@ -1100,6 +1137,7 @@ impl Sim {
         if self.world.generator.world_type == WorldType::Debug {
             self.mob_feedback(&mut events);
             self.update_camera_fog();
+            self.flush_player_stats();
             events.append(&mut self.pending_world_sounds);
             return Ok(events);
         }
@@ -1125,6 +1163,10 @@ impl Sim {
             &self.entities,
             self.player.bounds(),
         );
+        // AUDIO-18: `EntityLightning.tick` at life 2 makes every wolf whine.
+        if self.weather_manager.snapshot().lightning_strike.is_some() {
+            self.entities.whine_wolves();
+        }
         self.weather_manager.update_day(self.seasons.time);
         self.update_camera_fog();
         self.tick_portal();
@@ -1235,6 +1277,7 @@ impl Sim {
         self.emit_player_hurt_sound(&mut events);
         self.on_death();
         self.emit_player_death(&mut events);
+        self.flush_player_stats();
         events.append(&mut self.pending_world_sounds);
         Ok(events)
     }
@@ -1244,6 +1287,7 @@ impl Sim {
         if stack.count == 0 {
             return;
         }
+        self.count_stat("minecraft:drop", 1);
         let angle = f64::from(self.drop_rng.next_float() * std::f32::consts::TAU);
         let spread = f64::from(self.drop_rng.next_float() * 0.02);
         let lift = f64::from((self.drop_rng.next_float() - self.drop_rng.next_float()) * 0.1);

@@ -89,6 +89,10 @@ pub(crate) struct UiInput {
     pub(crate) tab: bool,
     pub(crate) shift: bool,
     pub(crate) ctrl: bool,
+    /// Either Alt key is held (`KEY_LMENU`/`KEY_RMENU`).
+    pub(crate) alt: bool,
+    /// Space is held.
+    pub(crate) space: bool,
     /// The `description` binding (`KEY_DESCRIPTION`, Left Ctrl) is held.
     pub(crate) description: bool,
     pub(crate) right_down: bool,

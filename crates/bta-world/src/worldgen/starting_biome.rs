@@ -90,8 +90,9 @@ mod tests {
 
     // Separate RealHeadlessWorld per row, seed 42. Reusing a world changes
     // which chunks World.getHeightValue can see at the start of the walk.
+    type Case = (WorldType, &'static str, (i32, i32), (i32, i32, i32));
     #[rustfmt::skip]
-    const CASES: &[(WorldType, &str, (i32,i32), (i32,i32,i32))] = &[
+    const CASES: &[Case] = &[
         (OverworldExtended, "minecraft:overworld.taiga", (2304, 944), (3151, 125, 1819)),
         (OverworldExtended, "minecraft:overworld.boreal_forest", (1888, 1296), (2818, 127, 2199)),
         (OverworldExtended, "minecraft:overworld.birch_forest", (176, 16), (-678, 132, 518)),

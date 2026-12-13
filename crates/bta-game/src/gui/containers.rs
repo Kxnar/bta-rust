@@ -5,8 +5,8 @@
 
 use super::machines::{self, MachineKind};
 use super::menu::{
-    Button, CraftAmount, DragMode, MenuKind, MenuOp, SlotRef, TileUi, drag_accepts, drag_plan,
-    tile_slot,
+    Button, CraftAmount, DragMode, MenuKind, MenuOp, MoveAction, SlotRef, TileUi, drag_accepts,
+    drag_plan, tile_slot,
 };
 use super::recipes::RecipeBook;
 use super::widgets::{UiInput, inside};
@@ -1070,11 +1070,30 @@ impl GuiState {
                     shift: quick_move,
                     ctrl: ui.input.ctrl,
                 }));
-            } else if quick_move {
-                out.push(menu(MenuOp::Click {
-                    slot: h.slot,
-                    button,
-                    shift: true,
+            } else if let Some(action) = (button != Button::Middle && h.slot != SlotRef::CraftOut)
+                .then(|| {
+                    MoveAction::from_modifiers(
+                        quick_move,
+                        ui.input.ctrl,
+                        ui.input.alt,
+                        ui.input.space,
+                    )
+                })
+                .flatten()
+            {
+                // INV-03: Shift, Ctrl, Shift+Ctrl, Alt and Space pick the move.
+                out.push(menu(if action == MoveAction::Stack && !ui.input.alt {
+                    MenuOp::Click {
+                        slot: h.slot,
+                        button,
+                        shift: true,
+                    }
+                } else {
+                    MenuOp::Move {
+                        slot: h.slot,
+                        action,
+                        alt: ui.input.alt,
+                    }
                 }));
             } else if cursor.is_some() && double {
                 out.push(menu(MenuOp::Gather(h.slot)));

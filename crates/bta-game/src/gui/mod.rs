@@ -464,7 +464,7 @@ impl GuiState {
             // Outside the title screen the backdrop slot holds the GUI sheet atlas.
             self.backdrop = sheets::atlas().map(|a| a.backdrop_index);
         }
-        let held_alpha = self.hud.held_name_alpha(ctx.sim);
+        let sim_paused = self.sim_paused();
         let mut drag = self.drag;
         let measure = ctx.measure;
         {
@@ -503,13 +503,10 @@ impl GuiState {
             if hud {
                 // The HUD (with the held-item tooltip) keeps rendering behind
                 // translucent screens such as ScreenPause and ScreenOptions.
-                hud::draw_hud(
-                    &mut ui,
-                    ctx,
-                    held_alpha,
-                    self.hud.option_feedback(),
-                    show_f3,
-                );
+                let tooltip = ctx
+                    .sim
+                    .and_then(|sim| self.hud.tooltip(ctx, sim, sim_paused));
+                hud::draw_hud(&mut ui, ctx, tooltip, show_f3);
             }
             let chat_open = matches!(screen, Some(Screen::Chat));
             let visibility = (ctx.config.option_value("chat_visibility", 0.0) * 2.0).round() as u8;
@@ -654,6 +651,16 @@ impl GuiState {
     /// True once after a frame in which a button was clicked.
     pub(crate) fn take_button_click(&mut self) -> bool {
         std::mem::take(&mut self.button_clicked)
+    }
+
+    /// `ScreenGuidebook.tick`: the page cue may play again.
+    pub(crate) fn tick_guidebook(&mut self) {
+        self.guide.page_sound_played = false;
+    }
+
+    /// The pitch of a `random.page` cue the guidebook raised this frame.
+    pub(crate) fn take_page_sound(&mut self) -> Option<f32> {
+        self.guide.page_sound.take()
     }
 }
 

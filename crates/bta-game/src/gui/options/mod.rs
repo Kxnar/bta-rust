@@ -516,8 +516,7 @@ impl GuiState {
                         }
                         Widget::Button(key) if *opt == Opt::PlacementMode => {
                             let label = ctx.assets.lang.translate(&key);
-                            if wy >= clip[0] && wy + 20.0 <= clip[1] && ui.button(wr, &label, true)
-                            {
+                            if wy >= clip[0] && wy + 20.0 <= clip[1] && ui.button(wr, label, true) {
                                 opt.toggle(ctx.config);
                                 committed.get_or_insert(false);
                             }

@@ -607,9 +607,18 @@ fn aimed_placement_torches_slabs_and_doors() {
         (DOOR_PLANKS_OAK_BOTTOM, DOOR_PLANKS_OAK_TOP)
     );
     s.player.position.x = 4.05;
-    s.step(click.clone()).unwrap();
+    let events = s.step(click.clone()).unwrap();
     assert_ne!(s.world.meta(slab) & 4, 0);
-    assert_eq!(s.interaction_sounds().len(), 1);
+    // AUDIO-22: the door sound is level event 1003, a positional world sound.
+    assert_eq!(
+        events
+            .iter()
+            .filter(
+                |e| matches!(e, SimEvent::WorldSound { key, .. } if key.starts_with("random.door_"))
+            )
+            .count(),
+        1
+    );
     // The open door occupies the east side of the block.
     s.player.position.x = 4.95;
     s.step(click).unwrap();

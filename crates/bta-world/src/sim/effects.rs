@@ -75,6 +75,28 @@ impl Sim {
             _ => 0,
         }
     }
+    /// A positional `World.playSoundEffect` in `WORLD_SOUNDS`, delivered with this
+    /// tick's events.
+    pub(super) fn world_sound(&mut self, key: &'static str, at: DVec3, volume: f32, pitch: f32) {
+        self.pending_world_sounds.push(SimEvent::WorldSound {
+            key,
+            at,
+            volume,
+            pitch,
+        });
+    }
+    /// `RenderGlobal.levelEvent` 1003: either door sample, chosen by an unseeded
+    /// `Math.random()` independent of the new state, at pitch `rand * 0.1 + 0.9`
+    /// from the world random, from the block's centre (AUDIO-22).
+    pub(super) fn door_event(&mut self, p: BlockPos) {
+        let key = if self.sound_rng.next_boolean() {
+            "random.door_open"
+        } else {
+            "random.door_close"
+        };
+        let pitch = self.drop_rng.next_float() * 0.1 + 0.9;
+        self.world_sound(key, center(p), 1.0, pitch);
+    }
     pub(super) fn play_note(&mut self, p: BlockPos, meta: u8) {
         if self
             .world
@@ -91,22 +113,23 @@ impl Sim {
             },
             center(p) + DVec3::Y * 0.7,
         );
-        self.sounds.push((
-            p,
-            [
-                "note.harp",
-                "note.bd",
-                "note.snare",
-                "note.hat",
-                "note.bassattack",
-                "note.chant",
-                "note.drum_steel",
-                "note.chip_triangle",
-                "note.guitar_electric",
-                "note.celesta",
-                "note.wood_block",
-            ][usize::from(instrument)],
-        ));
+        // `BlockLogicNote.triggerEvent` (AUDIO-19): pitch `2^((note - 12) / 12)`
+        // at volume 3, which widens the 16-block range to 48.
+        let key = [
+            "note.harp",
+            "note.bd",
+            "note.snare",
+            "note.hat",
+            "note.bassattack",
+            "note.chant",
+            "note.drum_steel",
+            "note.chip_triangle",
+            "note.guitar_electric",
+            "note.celesta",
+            "note.wood_block",
+        ][usize::from(instrument)];
+        let pitch = 2f64.powf(f64::from(i32::from(meta & 63) - 12) / 12.0) as f32;
+        self.world_sound(key, center(p), 3.0, pitch);
     }
     pub(super) fn ignite_tnt(&mut self, p: BlockPos, chain: bool) {
         self.world.set_block(p, AIR, 0);

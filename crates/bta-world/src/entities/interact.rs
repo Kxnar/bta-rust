@@ -63,6 +63,23 @@ impl Entities {
         true
     }
 
+    /// Health and `heartsFlashTime` of a live mob, for the vehicle health bar.
+    pub(crate) fn health_flash(&self, id: u64) -> Option<(i32, u8)> {
+        macro_rules! find {
+            ($group:expr) => {
+                if let Some(e) = $group.iter().find(|e| e.state.id == id) {
+                    return match e.original.get("Health") {
+                        Some(Tag::Short(h)) => Some((i32::from(*h), e.hearts_flash)),
+                        _ => None,
+                    };
+                }
+            };
+        }
+        find!(self.list);
+        find!(self.hostiles);
+        find!(self.extra);
+        None
+    }
     pub(crate) fn actor(&mut self, id: u64) -> Option<ActorHandle<'_>> {
         macro_rules! find {
             ($group:expr) => {

@@ -1812,3 +1812,42 @@ fn junction_retunes_only_on_a_signal_source_notification() {
     sim.react_to_changes(2);
     assert_eq!(sim.world.meta(p), 6);
 }
+
+#[test]
+fn stat13_player_ember_contact_unlocks_trigger_ember() {
+    let (mut sim, pos) = fixture();
+    let mut registry = (*sim.registry).clone();
+    registry
+        .achievements
+        .push(bta_core::registry::AchievementDef {
+            id: String::new(),
+            key: "achievement/trigger_ember".into(),
+            name_key: String::new(),
+            desc_key: String::new(),
+            parent_key: None,
+            icon_item_id: 0,
+            icon_meta: 0,
+            page: None,
+            x: None,
+            y: None,
+            is_special: false,
+            is_secret: false,
+            clientside: false,
+        });
+    sim.registry = std::sync::Arc::new(registry);
+    assert!(sim.world.set_block(pos, EMBER, 0));
+    sim.player.position = effects::center(pos) + DVec3::Y * 0.484375;
+    assert!(
+        !sim.unlocked_achievements()
+            .iter()
+            .any(|k| k.contains("trigger_ember"))
+    );
+    sim.step(InputFrame::default()).unwrap();
+    assert!(
+        sim.unlocked_achievements()
+            .iter()
+            .any(|k| k.contains("trigger_ember")),
+        "{:?}",
+        sim.unlocked_achievements()
+    );
+}

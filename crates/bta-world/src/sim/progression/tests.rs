@@ -447,3 +447,116 @@ fn encounters_count_each_player_contact_and_attack_before_hurt_cooldown() {
     sim.record_contacts();
     assert_eq!(sim.stats()[zombie], 4);
 }
+
+fn stat(sim: &Sim, key: &str) -> i64 {
+    sim.stats().get(key).copied().unwrap_or_default()
+}
+fn track(sim: &mut Sim, keys: &[&str]) {
+    for key in keys {
+        sim.progress.stats.insert((*key).into(), 0);
+    }
+}
+
+/// STAT-20: play time, jump, drop, death, damage taken and damage dealt.
+#[test]
+fn stat20_player_callbacks_feed_their_counters() {
+    let mut sim = setup(&[]);
+    track(
+        &mut sim,
+        &[
+            "minecraft:playtime",
+            "minecraft:jump",
+            "minecraft:drop",
+            "minecraft:deaths",
+            "minecraft:damage_taken",
+            "minecraft:damage_dealt",
+        ],
+    );
+    sim.step(Default::default()).unwrap();
+    sim.step(Default::default()).unwrap();
+    assert_eq!(stat(&sim, "minecraft:playtime"), 2);
+
+    sim.throw_player_stack(ItemStack::new(STONE, 1));
+    assert_eq!(stat(&sim, "minecraft:drop"), 1);
+
+    sim.player.stat_events.jumps = 1;
+    sim.player.damage(4);
+    sim.step(Default::default()).unwrap();
+    assert_eq!(stat(&sim, "minecraft:jump"), 1);
+    assert_eq!(stat(&sim, "minecraft:damage_taken"), 4);
+
+    sim.player.health = 0;
+    sim.player.dead = true;
+    sim.step(Default::default()).unwrap();
+    assert_eq!(stat(&sim, "minecraft:deaths"), 1);
+}
+
+/// STAT-21: placing, mining and breaking a tool.
+#[test]
+fn stat21_used_and_broken_item_counters() {
+    let mut sim = setup(&[]);
+    let pickaxe = sim
+        .registry
+        .items
+        .iter()
+        .find(|item| item.id == TOOL_PICKAXE_WOOD)
+        .map(|item| item.namespace_id.clone())
+        .unwrap_or_default();
+    if pickaxe.is_empty() {
+        return;
+    }
+    let used = format!("{pickaxe}_stat_used");
+    let broken = format!("{pickaxe}_stat_broken");
+    track(&mut sim, &[&used, &broken]);
+    sim.item_used(TOOL_PICKAXE_WOOD);
+    sim.item_broken(TOOL_PICKAXE_WOOD);
+    assert_eq!((stat(&sim, &used), stat(&sim, &broken)), (1, 1));
+}
+
+/// STAT-22: a furnace output moved into an empty inventory slot is a pickup.
+#[test]
+fn stat22_container_transfers_count_inventory_slot_sets() {
+    let mut sim = setup(&[]);
+    let name = sim
+        .registry
+        .items
+        .iter()
+        .find(|item| item.id == IRON_INGOT_FOR_TEST)
+        .map(|item| item.namespace_id.clone());
+    let Some(name) = name else { return };
+    let key = format!("{name}_stat_picked_up");
+    track(&mut sim, &[&key]);
+    let mut target = Some(ItemStack::new(IRON_INGOT_FOR_TEST, 3));
+    sim.transfer_slot(&mut target, None);
+    assert_eq!(stat(&sim, &key), 1);
+    assert!(target.is_none());
+}
+const IRON_INGOT_FOR_TEST: u16 = 16393;
+
+/// STAT-15: nineteen angry pigmen plus the checking one reach twenty.
+#[test]
+fn stat15_most_wanted_needs_twenty_pigmen_targeting_the_player() {
+    use entities::{MobSpecies, WorldEntityKind};
+    let mut sim = setup(&[
+        ("enter_nether", None),
+        ("most_wanted", Some("enter_nether")),
+    ]);
+    sim.restore_achievement_unlocks(["achievement/enter_nether"]);
+    sim.world.difficulty = 2;
+    let at = sim.player.position + DVec3::new(6., 0., 0.);
+    for count in 0..19 {
+        let id = sim.entities.spawn_extended(
+            WorldEntityKind::Mob(MobSpecies::ZombiePigman),
+            at,
+            DVec3::ZERO,
+        );
+        sim.entities
+            .actor(id)
+            .unwrap()
+            .data
+            .insert("Anger".into(), bta_core::nbt::NbtTag::Short(400));
+        let _ = count;
+    }
+    sim.step(Default::default()).unwrap();
+    assert_eq!(count(&sim, "most_wanted"), 1);
+}

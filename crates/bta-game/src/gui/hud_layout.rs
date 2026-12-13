@@ -15,12 +15,42 @@ pub(super) enum Part {
     Chat,
     HeldName,
     Hearts,
-    Armor,
+    Boots,
+    Leggings,
+    Chestplate,
+    Helmet,
+    Vehicle,
     Oxygen,
+    Fire,
+    Acid,
+    HeldCount,
+}
+
+/// Which snapped components currently show. `LayoutSnap` collapses a component onto
+/// an invisible parent's slot unless the HUD editor is open (HUD-04).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Live {
+    pub(super) hearts: bool,
+    pub(super) vehicle: bool,
+    pub(super) oxygen: bool,
+    pub(super) fire: bool,
+    /// Boots, leggings, chestplate, helmet.
+    pub(super) armor: [bool; 4],
+}
+
+impl Live {
+    /// The editor lays everything out as if visible.
+    pub(super) const EDITOR: Self = Self {
+        hearts: true,
+        vehicle: true,
+        oxygen: true,
+        fire: true,
+        armor: [true; 4],
+    };
 }
 
 impl Part {
-    pub(super) const ALL: [Self; 12] = [
+    pub(super) const ALL: [Self; 19] = [
         Self::ChatInput,
         Self::Hotbar,
         Self::Crosshair,
@@ -31,8 +61,15 @@ impl Part {
         Self::Chat,
         Self::HeldName,
         Self::Hearts,
-        Self::Armor,
+        Self::Boots,
+        Self::Leggings,
+        Self::Chestplate,
+        Self::Helmet,
+        Self::Vehicle,
         Self::Oxygen,
+        Self::Fire,
+        Self::Acid,
+        Self::HeldCount,
     ];
 
     pub(super) fn label(self) -> &'static str {
@@ -47,8 +84,15 @@ impl Part {
             Self::Chat => "Chat",
             Self::HeldName => "Held Item Name",
             Self::Hearts => "Health Bar",
-            Self::Armor => "Armor Bar",
+            Self::Boots => "Boots Bar",
+            Self::Leggings => "Leggings Bar",
+            Self::Chestplate => "Chestplate Bar",
+            Self::Helmet => "Helmet Bar",
+            Self::Vehicle => "Vehicle Health Bar",
             Self::Oxygen => "Oxygen Bar",
+            Self::Fire => "Fire Bar",
+            Self::Acid => "Acid Bar",
+            Self::HeldCount => "Held Item Count",
         }
     }
 
@@ -64,12 +108,57 @@ impl Part {
             Self::Chat => "chat",
             Self::HeldName => "dynamic_tooltip",
             Self::Hearts => "health_bar",
-            Self::Armor => "armor_bar",
+            Self::Boots => "boots_bar",
+            Self::Leggings => "leggings_bar",
+            Self::Chestplate => "chestplate_bar",
+            Self::Helmet => "helmet_bar",
+            Self::Vehicle => "vehicle_bar",
             Self::Oxygen => "oxygen_bar",
+            Self::Fire => "fire_bar",
+            Self::Acid => "acid_bar",
+            Self::HeldCount => "held_item_count",
         }
     }
 
     pub(super) fn bounds(self, config: &GameConfig, width: f32, height: f32) -> [f32; 4] {
+        self.bounds_live(config, width, height, &Live::EDITOR)
+    }
+
+    /// `LayoutSnap` position of a bar stacked above `parent` (`TOP_LEFT` to
+    /// `BOTTOM_LEFT`, offset -1): collapses onto an invisible parent.
+    fn stacked(
+        parent: Self,
+        parent_visible: bool,
+        config: &GameConfig,
+        width: f32,
+        height: f32,
+        live: &Live,
+    ) -> [f32; 4] {
+        let [x, y, _, _] = parent.bounds_live(config, width, height, live);
+        [x, if parent_visible { y - 10.0 } else { y }, 81.0, 9.0]
+    }
+
+    /// The armor widget `n` steps left of the boots (`CENTER_LEFT` to `CENTER_RIGHT`,
+    /// offset -3, collapsing by the parent's width).
+    fn armor_step(
+        parent: Self,
+        parent_visible: bool,
+        config: &GameConfig,
+        width: f32,
+        height: f32,
+        live: &Live,
+    ) -> [f32; 4] {
+        let [x, y, _, _] = parent.bounds_live(config, width, height, live);
+        [if parent_visible { x - 12.0 } else { x }, y, 9.0, 12.0]
+    }
+
+    pub(super) fn bounds_live(
+        self,
+        config: &GameConfig,
+        width: f32,
+        height: f32,
+        live: &Live,
+    ) -> [f32; 4] {
         if self == Self::Subtitles {
             return super::options::subtitle_bounds(config, width, height);
         }
@@ -114,13 +203,28 @@ impl Part {
                 let [x, y, _, _] = hotbar();
                 [x + 5.0, y - 10.0, 81.0, 9.0]
             }
-            Self::Armor => {
-                let [x, y, _, _] = Self::Hearts.bounds(config, width, height);
-                [x, y - 10.0, 81.0, 9.0]
-            }
-            Self::Oxygen => {
+            Self::Boots => {
+                // LayoutSnap(HOTBAR, TOP_RIGHT, BOTTOM_RIGHT, 0, -1), 9x12.
                 let [x, y, w, _] = hotbar();
-                [x + w - 81.0, y - 10.0, 81.0, 9.0]
+                [x + w - 9.0, y - 13.0, 9.0, 12.0]
+            }
+            Self::Leggings => {
+                Self::armor_step(Self::Boots, live.armor[0], config, width, height, live)
+            }
+            Self::Chestplate => {
+                Self::armor_step(Self::Leggings, live.armor[1], config, width, height, live)
+            }
+            Self::Helmet => {
+                Self::armor_step(Self::Chestplate, live.armor[2], config, width, height, live)
+            }
+            Self::Vehicle => Self::stacked(Self::Hearts, live.hearts, config, width, height, live),
+            Self::Oxygen => Self::stacked(Self::Vehicle, live.vehicle, config, width, height, live),
+            Self::Fire => Self::stacked(Self::Oxygen, live.oxygen, config, width, height, live),
+            Self::Acid => Self::stacked(Self::Fire, live.fire, config, width, height, live),
+            Self::HeldCount => {
+                // LayoutSnap(HOTBAR, CENTER_RIGHT, CENTER_LEFT): the 24x24 base box.
+                let [x, y, w, h] = hotbar();
+                [x + w, y + (h * 0.5).floor() - 12.0, 24.0, 24.0]
             }
             Self::Subtitles => unreachable!(),
         };
@@ -236,5 +340,54 @@ mod tests {
         assert_eq!(x + width, 402.0);
         let [chat_x, chat_y, _, _] = Part::Chat.bounds(&config, 404.0, 244.0);
         assert_eq!([chat_x, chat_y], [x, y - 124.0]);
+    }
+
+    #[test]
+    fn snapped_bars_stack_above_health_and_collapse_when_hidden() {
+        // HUD-04 / HUD-02: health -> vehicle -> oxygen -> fire -> acid chain.
+        let config = GameConfig::default();
+        let (w, h) = (404.0, 244.0);
+        let hearts = Part::Hearts.bounds(&config, w, h);
+        let mut live = Live::EDITOR;
+        assert_eq!(
+            Part::Vehicle.bounds_live(&config, w, h, &live)[1],
+            hearts[1] - 10.0
+        );
+        assert_eq!(
+            Part::Oxygen.bounds_live(&config, w, h, &live)[1],
+            hearts[1] - 20.0
+        );
+        // Oxygen sits above the left health bar, not at the right of the hotbar.
+        assert_eq!(Part::Oxygen.bounds_live(&config, w, h, &live)[0], hearts[0]);
+        // Without a vehicle the oxygen bar drops into its slot; without health too.
+        live.vehicle = false;
+        assert_eq!(
+            Part::Oxygen.bounds_live(&config, w, h, &live)[1],
+            hearts[1] - 10.0
+        );
+        live.hearts = false;
+        assert_eq!(Part::Oxygen.bounds_live(&config, w, h, &live)[1], hearts[1]);
+        live.oxygen = false;
+        assert_eq!(Part::Fire.bounds_live(&config, w, h, &live)[1], hearts[1]);
+    }
+
+    #[test]
+    fn armor_widgets_chain_leftwards_from_the_hotbar_corner() {
+        // HUD-01: boots at the hotbar's top-right, each next piece 12px left.
+        let config = GameConfig::default();
+        let (w, h) = (404.0, 244.0);
+        let [hx, hy, hw, _] = Part::Hotbar.bounds(&config, w, h);
+        let live = Live::EDITOR;
+        let at = |part: Part| part.bounds_live(&config, w, h, &live);
+        assert_eq!(at(Part::Boots), [hx + hw - 9.0, hy - 13.0, 9.0, 12.0]);
+        assert_eq!(at(Part::Leggings)[0], hx + hw - 21.0);
+        assert_eq!(at(Part::Chestplate)[0], hx + hw - 33.0);
+        assert_eq!(at(Part::Helmet)[0], hx + hw - 45.0);
+        let mut live = Live::EDITOR;
+        live.armor = [false, true, true, true];
+        assert_eq!(
+            Part::Leggings.bounds_live(&config, w, h, &live)[0],
+            hx + hw - 9.0
+        );
     }
 }

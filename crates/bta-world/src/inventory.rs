@@ -18,6 +18,30 @@ impl ItemStack {
             self.meta = (self.meta & 127) | item_color.map_or(0, |v| (i16::from(v & 15) + 1) << 7);
         }
     }
+    /// `ItemPaintBrush.onInventoryInteract` (ITEM-07) with a dye on the cursor:
+    /// a different colour is replaced by eight fresh uses, the same colour adds
+    /// eight (up to the brush's 64), and one dye is used up either way.
+    /// Returns whether a dye was applied.
+    pub fn apply_dye_to_brush(&mut self, dye: &mut ItemStack) -> bool {
+        const MAX_DAMAGE: i16 = 64;
+        const USES_PER_DYE: i16 = 8;
+        if self.id != crate::ids::PAINTBRUSH || dye.id != crate::ids::DYE || dye.count == 0 {
+            return false;
+        }
+        let color = (dye.meta & 15) as u8;
+        let remaining = MAX_DAMAGE - (self.meta & 127);
+        let damage = if self.brush_color() != Some(color) {
+            self.set_brush_color(Some(color));
+            MAX_DAMAGE - USES_PER_DYE
+        } else if remaining < MAX_DAMAGE {
+            MAX_DAMAGE - (remaining + USES_PER_DYE).min(MAX_DAMAGE)
+        } else {
+            return false;
+        };
+        self.meta = (self.meta & !127) | damage;
+        dye.count -= 1;
+        true
+    }
     pub fn brush_color(self) -> Option<u8> {
         let encoded = self.meta >> 7;
         (self.id == crate::ids::PAINTBRUSH && (1..=16).contains(&encoded))
@@ -709,14 +733,16 @@ impl Inventory {
         block: u16,
         hoe_seed: bool,
         reg: &RegistryBundle,
-    ) {
+    ) -> ToolWear {
+        let mut result = ToolWear::default();
         let i = self.active_slot_index();
         let Some(Some(s)) = self.slots.get_mut(i) else {
-            return;
+            return result;
         };
         let Some(tool) = mining_tool(s.id) else {
-            return;
+            return result;
         };
+        result.used = Some(s.id);
         let ordinary_wear = hardness > 0. || tool.silk;
         let wear = match tool.kind {
             ToolKind::Sword => 2 * i16::from(ordinary_wear),
@@ -725,7 +751,7 @@ impl Inventory {
             _ => i16::from(ordinary_wear),
         };
         if wear == 0 {
-            return;
+            return result;
         }
         s.meta = s.meta.saturating_add(wear);
         if i32::from(s.meta)
@@ -734,9 +760,19 @@ impl Inventory {
                 .map_or(i32::from(tool.durability), |p| p.max_damage)
         {
             s.meta = 0;
+            result.broken = Some(s.id);
             self.take_one();
         }
+        result
     }
+}
+/// What `Inventory::wear_tool` did to the held tool (STAT-21).
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ToolWear {
+    /// `Item.onBlockDestroyed` returned true for this tool.
+    pub used: Option<u16>,
+    /// The tool wore out and was removed.
+    pub broken: Option<u16>,
 }
 fn fallback_harvestable(block: u16, tool: Option<Tool>) -> bool {
     use crate::block_props::effective_tool;

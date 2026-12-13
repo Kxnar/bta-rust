@@ -14,6 +14,8 @@ pub(super) struct Progress {
     acid_contact_ticks: u32,
     last_water_placement: Option<FluidPlacement>,
     last_acid_placement: Option<FluidPlacement>,
+    /// `minecraft:encounter_*` keys per dispatcher key; `None` when unregistered.
+    encounter_keys: BTreeMap<&'static str, Option<String>>,
 }
 
 #[derive(Clone, Copy)]
@@ -193,18 +195,15 @@ impl Sim {
             self.progress.unlocked.remove(id);
         }
     }
-    pub(super) fn record_encounter(&mut self, dispatcher: &str) {
-        let key = format!("minecraft:encounter_{}", dispatcher.replace(':', "_"));
-        self.count_stat(&key, 1);
-    }
-
+    /// STAT-23: `Player.onLivingUpdate` counts every entity near the body, and
+    /// `Player.hurt` every attacker.
     pub(super) fn record_contacts(&mut self) {
         if self.player.health > 0 && !self.player.dead {
             let contacts = self.entities.player_contacts(self.player.bounds());
             self.player.encounters.extend(contacts);
         }
         while let Some(key) = self.player.encounters.pop() {
-            self.record_encounter(key);
+            self.count_encounter(key);
         }
     }
 
@@ -219,6 +218,49 @@ impl Sim {
         }
         let val = self.progress.stats.entry(key.into()).or_default();
         *val = val.saturating_add(n);
+    }
+    /// `Player.mobEncounterStats`: the dispatcher key's encounter counter.
+    pub(super) fn count_encounter(&mut self, entity_key: &'static str) {
+        if !self.progress.encounter_keys.contains_key(entity_key) {
+            let key = format!("minecraft:encounter_{}", entity_key.replace(':', "_"));
+            let registered = self.progress.stats.contains_key(&key)
+                || self.registry.stats.iter().any(|stat| stat.key == key);
+            self.progress
+                .encounter_keys
+                .insert(entity_key, registered.then_some(key));
+        }
+        if let Some(Some(key)) = self.progress.encounter_keys.get(entity_key) {
+            let value = self.progress.stats.entry(key.clone()).or_default();
+            *value = value.saturating_add(1);
+        }
+    }
+    /// STAT-20: apply the statistic callbacks the player raised this tick.
+    pub(super) fn flush_player_stats(&mut self) {
+        let events = std::mem::take(&mut self.player.stat_events);
+        if events.jumps > 0 {
+            self.count_stat("minecraft:jump", i64::from(events.jumps));
+        }
+        if events.damage_taken > 0 {
+            self.count_stat("minecraft:damage_taken", events.damage_taken);
+        }
+        // MobZombiePig.tick: only while Most Wanted is not yet counted.
+        if events.most_wanted
+            && self
+                .progress
+                .stats
+                .get("minecraft:achievement/most_wanted")
+                .is_none_or(|&count| count <= 0)
+        {
+            self.award("most_wanted");
+        }
+    }
+    /// `ItemStack.useItemOnBlock`, `hitEntity` and `onBlockDestroyed` count a use.
+    pub(super) fn item_used(&mut self, id: u16) {
+        self.item_stat(id, "used", 1);
+    }
+    /// `ItemStack.damageItem` counts a break when the player's tool wears out.
+    pub(super) fn item_broken(&mut self, id: u16) {
+        self.item_stat(id, "broken", 1);
     }
     pub(super) fn item_stat(&mut self, id: u16, action: &str, count: u16) {
         if let Some(item) = self.registry.items.iter().find(|i| i.id == id) {

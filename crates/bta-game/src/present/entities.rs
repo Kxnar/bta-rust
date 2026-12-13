@@ -58,12 +58,20 @@ pub(crate) fn painting_size(key: &str) -> (u8, u8) {
     bta_world::art::by_key(key).blocks()
 }
 
+/// `MobWolf.isWolfTamed` as the renderer sees saved data (MODEL-15): the Java
+/// `OwnerUUID` pair, the Rust-private flag or a legacy `Owner` name.
+fn wolf_tamed(d: &Compound) -> bool {
+    flag(d, "BtaRustTamed")
+        || d.get("Owner").is_some()
+        || (d.contains_key("OwnerUUID_msb") && d.contains_key("OwnerUUID_lsb"))
+}
+
 /// `MobWolf.getTailRotation`.
 fn wolf_tail(d: &Compound, health: i32) -> f32 {
     use std::f32::consts::PI;
     if flag(d, "Angry") {
         1.539_380_4
-    } else if flag(d, "BtaRustTamed") || d.get("Owner").is_some() {
+    } else if wolf_tamed(d) {
         (0.55 - (20 - health) as f32 * 0.02) * PI
     } else {
         PI / 5.0
@@ -104,12 +112,13 @@ pub(crate) fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option
                 age_ticks: time + id * 7.0,
             },
             MobSpecies::ZombiePigman => EntityAppearance::ZombiePigman,
-            MobSpecies::ArmoredZombie | MobSpecies::Giant => EntityAppearance::ArmoredZombie,
+            MobSpecies::ArmoredZombie => EntityAppearance::ArmoredZombie,
+            MobSpecies::Giant => EntityAppearance::Giant,
             MobSpecies::Scorpion => EntityAppearance::Scorpion,
             MobSpecies::Snowman => EntityAppearance::Snowman,
             MobSpecies::Deer => EntityAppearance::Deer,
             MobSpecies::Wolf => EntityAppearance::Wolf {
-                tamed: flag(d, "BtaRustTamed") || d.get("Owner").is_some(),
+                tamed: wolf_tamed(d),
                 angry: flag(d, "Angry"),
                 sitting: flag(d, "Sitting"),
                 shake: e.wolf_shake,
@@ -319,5 +328,22 @@ mod tests {
             assert_eq!(count, 1);
             assert_eq!(color, rgb);
         }
+    }
+
+    /// MODEL-15: a wolf owned through Java's `OwnerUUID` pair renders tame.
+    #[test]
+    fn uuid_owned_wolves_use_the_tame_texture_and_tail() {
+        let mut d = Compound::new();
+        assert!(!wolf_tamed(&d));
+        let wild_tail = wolf_tail(&d, 20);
+        d.insert("OwnerUUID_msb".into(), Tag::Long(1));
+        assert!(!wolf_tamed(&d), "both halves are needed");
+        d.insert("OwnerUUID_lsb".into(), Tag::Long(2));
+        assert!(wolf_tamed(&d));
+        assert_ne!(wolf_tail(&d, 20), wild_tail);
+        assert!(wolf_tamed(&Compound::from_iter([(
+            "BtaRustTamed".to_string(),
+            Tag::Byte(1)
+        )])));
     }
 }

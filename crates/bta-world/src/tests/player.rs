@@ -582,3 +582,60 @@ fn adventure_needs_a_proper_tool_to_mine() {
     }
     assert!(broken);
 }
+
+/// MODEL-13: `ItemRenderer.updateEquippedItem` keeps the hand raised when the same
+/// stack only gains wear, and `resetEquippedProgress` snaps it down after a throw.
+#[test]
+fn bow_wear_keeps_the_hand_raised_and_throws_snap_it_down() {
+    use crate::ids::TOOL_BOW;
+    let mut reg = registry();
+    reg.items.push(ItemDef {
+        max_damage: 384,
+        ..item(TOOL_BOW, "bow")
+    });
+    let mut s = Sim::with_registry(flat(), Arc::new(reg)).unwrap();
+    s.inventory.slots[0] = Some(ItemStack::new(TOOL_BOW, 1));
+    for _ in 0..4 {
+        s.step(Default::default()).unwrap();
+    }
+    assert_eq!(s.player.equip_progress, 1.);
+    // The same stack gains wear in place.
+    s.inventory.slots[0] = Some(ItemStack::with_meta(TOOL_BOW, 1, 3));
+    s.step(Default::default()).unwrap();
+    assert_eq!(s.player.equip_progress, 1., "wear alone does not re-equip");
+    // Another item in the slot does.
+    s.inventory.slots[0] = Some(ItemStack::new(FOOD_APPLE, 1));
+    s.step(Default::default()).unwrap();
+    assert_eq!(s.player.equip_progress, 0.6);
+
+    // Throwing one of a stack of snowballs snaps the hand to height 0.
+    let mut s = Sim::new(flat()).unwrap();
+    s.inventory.slots[0] = Some(ItemStack::new(16460, 5));
+    for _ in 0..4 {
+        s.step(Default::default()).unwrap();
+    }
+    assert_eq!(s.player.equip_progress, 1.);
+    s.step(InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(s.inventory.held().map(|s| s.count), Some(4));
+    assert_eq!(
+        s.player.equip_progress, 0.4,
+        "reset to 0 during the tick, then one 0.4 step toward 1"
+    );
+}
+
+#[test]
+fn fire_bar_follows_the_burn_length_last_set() {
+    // HUD-02: `fireBar = (int)min(remaining / maxFireTicks * 20, 20)`.
+    let mut sim = Sim::new(flat()).unwrap();
+    assert_eq!(sim.player.fire_bar(), 0);
+    sim.player.fire_ticks = 80;
+    sim.player.track_fire();
+    assert_eq!(sim.player.fire_bar(), 20);
+    sim.player.fire_ticks = 40;
+    sim.player.track_fire();
+    assert_eq!(sim.player.fire_bar(), 10);
+}

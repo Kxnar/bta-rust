@@ -7,6 +7,13 @@ fn offset(p: BlockPos, x: i32, y: i32, z: i32) -> BlockPos {
         z: p.z + z,
     }
 }
+/// `World.tickBlocksAndAmbience`: the sampled cave cell must be farther than 2 and
+/// closer than 8 blocks from `getClosestPlayer`, which measures from `Entity.y`: the
+/// feet, not the eye (AUDIO-42).
+pub(super) fn cave_cue_in_range(cell_center: glam::DVec3, player_feet: glam::DVec3) -> bool {
+    let distance = cell_center.distance_squared(player_feet);
+    distance > 4. && distance < 64.
+}
 fn water(id: u16) -> bool {
     matches!(id, FLUID_WATER_STILL | FLUID_WATER_FLOWING)
 }
@@ -215,11 +222,9 @@ impl Sim {
                 if self.world.block(p) == AIR {
                     let light = self.world.packed_light(p);
                     let threshold = self.drop_rng.next_int_bounded(8) as u8;
-                    let distance = effects::center(p).distance_squared(self.player.eye());
                     if light >> 4 == 0
                         && (light & 15) <= threshold
-                        && distance > 4.
-                        && distance < 64.
+                        && cave_cue_in_range(effects::center(p), self.player.position)
                     {
                         self.cave_sound = Some((p, 0.8 + self.drop_rng.next_float() * 0.2));
                         self.cave_sound_counter =

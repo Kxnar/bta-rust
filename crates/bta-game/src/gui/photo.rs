@@ -230,6 +230,36 @@ impl PhotoState {
     }
 }
 
+/// PHOTO-08: `ScreenPhotoMode.updateButtonsText` tilt text (`(int)(v * 90.0)`, literal
+/// ` degrees`, `DEFAULT` at 30).
+pub(crate) fn tilt_label(slider: f32) -> String {
+    let degrees = (f64::from(slider) * 90.0) as i32;
+    if degrees == 30 {
+        "Tilt: DEFAULT".to_string()
+    } else {
+        format!("Tilt: {degrees} degrees")
+    }
+}
+
+/// PHOTO-08: raw world ticks `(long)(v * 24000.0)`, `DEFAULT` only for slider value 0.
+pub(crate) fn time_label(slider: f32) -> String {
+    if slider == 0.0 {
+        "Time of Day: DEFAULT".to_string()
+    } else {
+        format!("Time of Day: {}", (f64::from(slider) * 24000.0) as i64)
+    }
+}
+
+/// PHOTO-08: linear `(int)(v * 200.0)` percent, independent of the exponential fog goal.
+pub(crate) fn fog_label(slider: f32) -> String {
+    format!("Fog: {}%", (f64::from(slider) * 200.0) as i32)
+}
+
+/// PHOTO-08: truncated `(int)(v * 100.0)` percent.
+pub(crate) fn intensity_label(slider: f32) -> String {
+    format!("Intensity: {}%", (f64::from(slider) * 100.0) as i32)
+}
+
 const SEASONS: [&str; 5] = ["DEFAULT", "SPRING", "SUMMER", "FALL", "WINTER"];
 
 impl GuiState {
@@ -265,30 +295,15 @@ impl GuiState {
         if ui.button(row(1), &format!("Show Player: {show}"), true) {
             p.show_player = !p.show_player;
         }
-        let tilt = (90.0 * f64::from(p.tilt)) as i32;
-        let tilt_label = if tilt == 30 {
-            "Tilt: DEFAULT".to_string()
-        } else {
-            format!("Tilt: {tilt}°")
-        };
-        if let Some(v) = ui.slider(row(2), &tilt_label, p.tilt) {
+        if let Some(v) = ui.slider(row(2), &tilt_label(p.tilt), p.tilt) {
             p.tilt = v;
             p.goal.tilt = (90.0 * f64::from(v)).trunc() as f32;
         }
-        let time_label = match p.time_override() {
-            None => "Time of Day: DEFAULT".to_string(),
-            Some(t) => {
-                let h = (t / 1000 + 6) % 24;
-                let m = (t % 1000) * 60 / 1000;
-                format!("Time of Day: {h}:{m:02}")
-            }
-        };
-        if let Some(v) = ui.slider(row(3), &time_label, p.time) {
+        if let Some(v) = ui.slider(row(3), &time_label(p.time), p.time) {
             p.time = v;
             p.preview_clock = true;
         }
-        let fog_label = format!("Fog: {}%", (p.fog_goal() * 100.0).round() as i64);
-        if let Some(v) = ui.slider(row(4), &fog_label, p.fog) {
+        if let Some(v) = ui.slider(row(4), &fog_label(p.fog), p.fog) {
             p.fog = v;
             p.goal.fog = p.fog_goal();
         }
@@ -303,7 +318,7 @@ impl GuiState {
         if ui.button(row(6), &format!("Shader: {}", p.shader_name()), true) {
             p.cycle_shader(ui.input.ctrl);
         }
-        let intensity = format!("Intensity: {}%", (p.intensity * 100.0).round() as i32);
+        let intensity = intensity_label(p.intensity);
         if !p.intensity_enabled() {
             // Disabled slider: the dark body with the handle at the value.
             let r = row(7);
@@ -380,6 +395,21 @@ impl GuiState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn photo_labels_match_update_buttons_text() {
+        // PHOTO-08
+        assert_eq!(time_label(0.0), "Time of Day: DEFAULT");
+        assert_eq!(time_label(0.5), "Time of Day: 12000");
+        assert_eq!(time_label(0.99999), "Time of Day: 23999");
+        assert_eq!(fog_label(0.5), "Fog: 100%");
+        assert_eq!(fog_label(1.0), "Fog: 200%");
+        assert_eq!(fog_label(0.337), "Fog: 67%");
+        assert_eq!(tilt_label(1.0 / 3.0), "Tilt: DEFAULT");
+        assert_eq!(tilt_label(0.5), "Tilt: 45 degrees");
+        assert_eq!(intensity_label(0.999), "Intensity: 99%");
+        assert_eq!(intensity_label(1.0), "Intensity: 100%");
+    }
 
     #[test]
     fn photo_defaults_match_java() {

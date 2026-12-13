@@ -1,5 +1,7 @@
 mod combat;
 mod drops;
+#[cfg(test)]
+pub(crate) use combat::WolfVoice;
 pub use combat::{DebugOutline, EntitySound};
 mod extended;
 mod interact;
@@ -67,6 +69,8 @@ pub struct EntityRenderState<K = EntityKind> {
     pub skin_variant: u8,
     /// Chicken wing phase (radians) and amplitude, interpolated independently.
     pub chicken_flap: [f32; 2],
+    /// `EntityItem.getDespawnFadeAlpha` (MODEL-06); 1 for everything else.
+    pub fade_alpha: f32,
 }
 fn mob_movement_scale(world: &World, position: DVec3, grounded: bool) -> f32 {
     if grounded {
@@ -116,6 +120,7 @@ impl<K> EntityRenderState<K> {
             render_radius: self.render_radius,
             skin_variant: self.skin_variant,
             chicken_flap: self.chicken_flap,
+            fade_alpha: self.fade_alpha,
         }
     }
 }
@@ -178,7 +183,6 @@ struct Entity<K = EntityKind> {
     chicken_flapping: f32,
     wander: u32,
     idle_turn: f32,
-    living_sound_time: i32,
     forward: f32,
     sheep_eating: u8,
     // MobGhast's AI fields are transient and never written to NBT.
@@ -210,6 +214,8 @@ struct Entity<K = EntityKind> {
     homing: Option<u16>,
     /// Chainlinks an armored zombie's hurt dropped: position and velocity.
     shed: Vec<(DVec3, DVec3)>,
+    /// `Mob.livingSoundTime`.
+    living_sound_time: i32,
 }
 struct MobFeedback<'a> {
     world: &'a World,
@@ -481,9 +487,13 @@ impl Entities {
         &self,
         partial: f32,
     ) -> impl Iterator<Item = (EntityRenderState, &Compound)> + '_ {
-        self.list
-            .iter()
-            .map(move |e| (e.sample_with_radius(partial, e.bounds(), 1.), &e.original))
+        self.list.iter().map(move |e| {
+            let mut pose = e.sample_with_radius(partial, e.bounds(), 1.);
+            if matches!(e.state.kind, EntityKind::Dropped(_)) {
+                pose.fade_alpha = despawn_fade_alpha(e.age, e.lifetime, partial.clamp(0., 1.));
+            }
+            (pose, &e.original)
+        })
     }
     pub fn interpolated_hostiles(
         &self,
@@ -641,7 +651,7 @@ impl Entities {
                 }
                 pushes.receive(e);
                 if let EntityKind::Passive(k) = e.state.kind {
-                    e.passive_ai(world, k, player, held, sky_darkness, &mut self.sounds);
+                    e.passive_ai(world, k, player, held, sky_darkness);
                 }
             }
             if let EntityKind::Dropped(stack) = e.state.kind
@@ -665,7 +675,7 @@ impl Entities {
             }
             if !mob {
                 let crossed = p.floor() != e.state.position.floor();
-                if item_clumping && (crossed || e.age % 25 == 0) {
+                if item_clumping && (crossed || e.age.is_multiple_of(25)) {
                     let grid = nearby.get_or_insert_with(|| drops::DropGrid::new(&self.list));
                     grid.clump(&mut self.list, i, p);
                 }
@@ -747,6 +757,33 @@ impl<K: Clone> Entity<K> {
         p
     }
 }
+/// `EntityItem.getDespawnFadeTicks`.
+fn despawn_fade_ticks(lifetime: i32) -> i32 {
+    if lifetime <= 0 {
+        0
+    } else {
+        (lifetime.wrapping_mul(2400) / 12000).max(1)
+    }
+}
+
+/// `EntityItem.getDespawnFadeAlpha` (MODEL-06): opacity pulses over the last fifth of
+/// the lifetime.
+pub(crate) fn despawn_fade_alpha(age: u32, lifetime: i32, partial: f32) -> f32 {
+    if lifetime < 0 {
+        return 1.;
+    }
+    let adjusted = age as f32 + partial;
+    let window = despawn_fade_ticks(lifetime);
+    let start = (lifetime - window) as f32;
+    if adjusted <= start {
+        return 1.;
+    }
+    let elapsed = adjusted - start;
+    let to_death = 1. - elapsed / window as f32;
+    let period = 6.8 + 1.2 * f64::from(to_death);
+    (0.5 + 0.5 * (f64::from(elapsed) * std::f64::consts::PI / period).cos()) as f32
+}
+
 /// The end of `EntityItem.tick`: an item goes once its fade has blinked out, or 20
 /// ticks after its lifetime at the latest.
 pub(crate) fn item_expired(age: u32, lifetime: i32) -> bool {
@@ -756,17 +793,7 @@ pub(crate) fn item_expired(age: u32, lifetime: i32) -> bool {
     if i64::from(age) >= i64::from(lifetime) + 20 {
         return true;
     }
-    // A zero fade window leaves Java's alpha at 1 until the hard cutoff.
-    if lifetime == 0 {
-        return false;
-    }
-    // EntityItem.getDespawnFadeAlpha at partial tick 0.
-    let window = (lifetime.wrapping_mul(2400) / 12000).max(1);
-    let elapsed = age as f32 - (lifetime - window) as f32;
-    let to_death = 1. - elapsed / window as f32;
-    let period = 6.8 + 1.2 * f64::from(to_death);
-    let alpha = (0.5 + 0.5 * (f64::from(elapsed) * std::f64::consts::PI / period).cos()) as f32;
-    alpha <= 0.01
+    despawn_fade_alpha(age, lifetime, 0.) <= 0.01
 }
 // Entity.tickCount restarts on load, unlike EntityItem.age.
 #[derive(Default, Clone, Copy)]
@@ -821,6 +848,7 @@ impl<K> Entity<K> {
                 render_radius: 64.,
                 skin_variant: 0,
                 chicken_flap: [0.; 2],
+                fade_alpha: 1.,
             },
             previous: None,
             velocity,
@@ -839,7 +867,6 @@ impl<K> Entity<K> {
             chicken_flapping: 1.,
             wander: 0,
             idle_turn: 0.,
-            living_sound_time: 0,
             forward: 0.,
             sheep_eating: 0,
             flight_waypoint: DVec3::ZERO,
@@ -861,6 +888,7 @@ impl<K> Entity<K> {
             pending_fizz: None,
             homing: None,
             shed: Vec::new(),
+            living_sound_time: 0,
         }
     }
     /// `Mob(World)`: every new mob rolls `random.nextInt(255)` as its skin variant.

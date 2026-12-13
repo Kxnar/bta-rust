@@ -144,29 +144,9 @@ impl Entity {
         player: DVec3,
         held: Option<u16>,
         sky_darkness: u8,
-        sounds: &mut Vec<EntitySound>,
     ) {
         self.path_controlled = true;
         let species = kind.into();
-        // Mob.baseTick checks ambient sounds before any AI rolls.
-        let sound = self.rng.next_int_bounded(1000) < self.living_sound_time;
-        self.living_sound_time += 1;
-        if sound {
-            self.living_sound_time = -120;
-            let key = match kind {
-                MobKind::Cow => "mob.cow",
-                MobKind::Chicken => "mob.chicken",
-                MobKind::Sheep => "mob.sheep",
-                MobKind::Pig => "mob.pig",
-            };
-            let pitch = (self.rng.next_float() - self.rng.next_float()) * 0.2 + 1.;
-            sounds.push(EntitySound {
-                key,
-                position: self.state.position,
-                volume: if kind == MobKind::Cow { 0.4 } else { 1. },
-                pitch,
-            });
-        }
         if self.sheep_eating != 0 {
             self.forward = 0.;
             return;
@@ -260,6 +240,8 @@ fn java_food_and_roaming_positions_after_64_ticks() {
         );
         mobs.list[0].rng = JavaRandom::new(seed);
         for _ in 0..64 {
+            // Mob.baseTick rolls the living sound before any AI.
+            mobs.list[0].living_call(MobSpecies::Cow, &mut Vec::new());
             mobs.tick_actors_with_player(&world, &mut player, false, food, 0);
             assert_eq!(mobs.list[0].target.is_some(), food.is_some());
         }

@@ -144,7 +144,7 @@ mod tests {
             );
             let particles = sim.drain_particles();
             assert_eq!(particles.len(), if erupted { 80 } else { 0 });
-            for pair in particles.chunks_exact(2) {
+            for pair in particles.as_chunks::<2>().0 {
                 assert!(matches!(pair[0].kind, ParticleKind::VentSmoke { .. }));
                 assert!(matches!(pair[1].kind, ParticleKind::VentFlame { .. }));
                 assert_eq!(pair[0].position, DVec3::new(8.5, 41.125, 8.5));
