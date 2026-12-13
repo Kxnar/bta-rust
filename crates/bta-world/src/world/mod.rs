@@ -162,6 +162,8 @@ impl Loaded {
         }
     }
 }
+/// `World.MAX_BLOCK_X` and `MAX_BLOCK_Z`, the last block on either axis.
+pub(crate) const MAX_BLOCK: i32 = 32_000_000;
 pub struct World {
     changed: BTreeSet<BlockPos>,
     furnaces: BTreeSet<BlockPos>,
@@ -384,8 +386,8 @@ impl World {
     pub fn entity_light(&self, p: BlockPos) -> u8 {
         let in_bounds = |p: BlockPos| {
             (0..256).contains(&p.y)
-                && (-32_000_000..=32_000_000).contains(&p.x)
-                && (-32_000_000..=32_000_000).contains(&p.z)
+                && (-MAX_BLOCK..=MAX_BLOCK).contains(&p.x)
+                && (-MAX_BLOCK..=MAX_BLOCK).contains(&p.z)
         };
         let saved_light = |p: BlockPos| {
             if !in_bounds(p) {
@@ -426,8 +428,8 @@ impl World {
     /// A command query can sample an unloaded column without loading or populating it.
     pub fn command_biome_at(&self, p: BlockPos) -> Option<String> {
         if !(0..256).contains(&p.y)
-            || !(-32_000_000..=32_000_000).contains(&p.x)
-            || !(-32_000_000..=32_000_000).contains(&p.z)
+            || !(-MAX_BLOCK..=MAX_BLOCK).contains(&p.x)
+            || !(-MAX_BLOCK..=MAX_BLOCK).contains(&p.z)
         {
             return Some("minecraft:overworld.plains".to_owned());
         }

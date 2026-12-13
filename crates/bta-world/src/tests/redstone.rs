@@ -707,3 +707,25 @@ fn sneaking_with_an_item_skips_note_block_and_timer_use() {
         assert_ne!(sim.world.meta(block) & mask, meta, "{id} empty-handed");
     }
 }
+
+/// WORLD-19: a piston works up to the storage height, above the Default
+/// Overworld's 128 blocks of terrain, and not through its top.
+#[test]
+fn pistons_push_above_the_terrain_height() {
+    for (y, up, pushed) in [(135, false, true), (127, true, true), (254, true, false)] {
+        let mut w = World::new(12345, WorldType::OverworldDefault);
+        w.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+        let dir = if up { Direction::Up } else { Direction::East };
+        let base = p(4, y, 4);
+        let ahead = base.offset(dir);
+        for q in [base, ahead, ahead.offset(dir)] {
+            w.set_block(q, 0, 0);
+        }
+        w.set_block(ahead, PLANKS_OAK, 0);
+        assert_eq!(
+            crate::redstone::piston_push_length(&w, base, dir),
+            pushed.then_some(1),
+            "{y}"
+        );
+    }
+}

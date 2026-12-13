@@ -254,3 +254,55 @@ fn saved_boolean_rules_read_like_java() {
         assert_eq!(sim.seasons.time != before, advances, "{value:?}");
     }
 }
+
+/// WORLD-11: a Debug world keeps its sky but runs the rest of `World.tick`.
+#[test]
+fn debug_worlds_tick_under_a_fixed_sky() {
+    let mut sim = Sim::new(World::new(12345, WorldType::Debug)).unwrap();
+    sim.execute_command("/gamerule doMobSpawning false");
+    sim.player.gamemode = crate::Gamemode::Creative;
+    let sand = p(8, 100, 8);
+    sim.world.set_block(sand, SAND, 0);
+    sim.seasons.time = 17_990;
+    for _ in 0..20 {
+        sim.step(InputFrame::default()).unwrap();
+    }
+    assert_eq!(sim.seasons.time, 18_010);
+    assert_eq!(sim.sky_darkness(0.), 0);
+    assert_eq!(sim.world.block(sand), 0);
+    for seed in 0..16 {
+        let mut weather = crate::weather::WeatherManager::new(seed, WorldType::Debug);
+        weather.override_weather(Weather::Clear, 1, 1.);
+        for _ in 0..3 {
+            weather.tick(WorldType::Debug, sim.seasons.season(), true);
+        }
+        let next = weather.snapshot().next;
+        assert!(next.is_none_or(|w| w == Weather::Clear), "{next:?}");
+    }
+}
+
+/// WORLD-18: blocks and positions reach exactly 32,000,000 on X and Z.
+#[test]
+fn the_world_ends_at_thirty_two_million() {
+    let mut w = World::new(12345, WorldType::Empty);
+    for x in [-2_000_001, -2_000_000, 2_000_000] {
+        w.ensure_chunk(ChunkPos { x, z: 0 }).unwrap();
+        w.ensure_chunk(ChunkPos { x: 0, z: x }).unwrap();
+    }
+    for (v, inside) in [
+        (32_000_000, true),
+        (32_000_001, false),
+        (-32_000_000, true),
+        (-32_000_001, false),
+    ] {
+        for q in [p(v, 64, 3), p(3, 64, v)] {
+            assert_eq!(w.set_block(q, STONE, 0), inside, "{q:?}");
+            assert_eq!(w.block(q) == STONE, inside, "{q:?}");
+        }
+        let at = f64::from(v);
+        for q in [DVec3::new(at, 64., 0.), DVec3::new(0., 64., at)] {
+            assert_eq!(crate::save_state::in_world(q), inside);
+        }
+    }
+    assert!(crate::save_state::in_world(DVec3::Y * 4e7));
+}

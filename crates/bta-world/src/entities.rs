@@ -1097,7 +1097,7 @@ impl Entities {
         let Some(pos) = save_state::vector(t, "Pos") else {
             return false;
         };
-        if pos.abs().max_element() >= 30_000_000. {
+        if !save_state::in_world(pos) {
             return false;
         }
         let velocity = save_state::motion(t);

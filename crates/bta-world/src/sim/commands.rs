@@ -24,7 +24,7 @@ fn position(args: &[&str], base: DVec3) -> Option<DVec3> {
         coordinate(y, base.y)?,
         coordinate(z, base.z)?,
     );
-    (p.is_finite() && p.abs().max_element() < 30_000_000.).then_some(p)
+    crate::save_state::in_world(p).then_some(p)
 }
 
 impl Sim {

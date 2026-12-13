@@ -562,7 +562,7 @@ impl Sim {
             InputCommand::SetTime(time) => self.seasons.time = time,
             InputCommand::Teleport(p) => {
                 let pos = DVec3::from(p);
-                if pos.is_finite() && pos.abs().max_element() < 30_000_000. {
+                if crate::save_state::in_world(pos) {
                     self.wake_up();
                     self.dismount();
                     self.player.fall_distance = 0.;
@@ -794,7 +794,7 @@ impl Sim {
         for cmd in &input.commands {
             if let InputCommand::Teleport(p) = cmd {
                 let v = DVec3::from(*p);
-                if v.is_finite() && v.abs().max_element() < 30_000_000. {
+                if crate::save_state::in_world(v) {
                     dest = v;
                 }
             }
@@ -1022,13 +1022,6 @@ impl Sim {
         // WorldRenderer updates its lightmap before the world clock and weather tick.
         self.tick_smoothed_sky_darkness();
         self.record_nether_progress();
-        // Keep Debug exhibits stable while the player can still move and interact.
-        if self.world.generator.world_type == WorldType::Debug {
-            self.mob_feedback(&mut events);
-            self.update_camera_fog();
-            events.append(&mut self.pending_world_sounds);
-            return Ok(events);
-        }
         if self.rule_or("doDaylightCycle", true) {
             self.seasons.time = self.seasons.time.wrapping_add(1);
         }

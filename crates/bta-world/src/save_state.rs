@@ -105,6 +105,12 @@ pub(crate) fn write_stack(s: ItemStack) -> Compound {
     }
     fields
 }
+/// A position whose column can hold blocks. Java has no limit of its own on an
+/// entity's position, and height is only bounded here to keep it a block position.
+pub(crate) fn in_world(p: DVec3) -> bool {
+    let limit = f64::from(crate::world::MAX_BLOCK);
+    p.is_finite() && p.x.abs() <= limit && p.z.abs() <= limit && p.y.abs() < 1e9
+}
 pub(crate) fn read_player(t: &Tag, player: &mut Player, inv: &mut Inventory) {
     player.held_object = t.get("HeldObject").and_then(crate::HeldObject::decode);
     // The world wakes the player once it is loaded (SAVE-03).
@@ -112,7 +118,7 @@ pub(crate) fn read_player(t: &Tag, player: &mut Player, inv: &mut Inventory) {
     player.score = t.get_int("Score").unwrap_or(0);
     player.fire_ticks = t.get_short("Fire").unwrap_or(0).max(0) as u16;
     if let Some(p) = vector(t, "Pos")
-        && p.abs().max_element() < 30_000_000.
+        && in_world(p)
     {
         player.position = p;
     }

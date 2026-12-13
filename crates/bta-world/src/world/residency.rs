@@ -265,8 +265,13 @@ impl World {
             }
         })
     }
+    /// `TilePos.inBounds` for a loaded column.
     pub fn contains(&self, p: BlockPos) -> bool {
-        (0..256).contains(&p.y) && self.chunks.contains_key(&p.chunk())
+        let limit = super::MAX_BLOCK.unsigned_abs();
+        (0..256).contains(&p.y)
+            && p.x.unsigned_abs() <= limit
+            && p.z.unsigned_abs() <= limit
+            && self.chunks.contains_key(&p.chunk())
     }
     pub fn insert_chunk(&mut self, c: ChunkData, dirty: bool) {
         let p = ChunkPos {
