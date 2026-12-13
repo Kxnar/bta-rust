@@ -479,6 +479,36 @@ impl Entities {
             .chain(self.hostiles.iter().map(Entity::<HostileKind>::bounds))
             .chain(self.extra.iter().map(Entity::ext_bounds))
     }
+    /// `Player.onLivingUpdate` (STAT-23): the dispatcher key of every entity whose
+    /// bounds meet `area`, which `collideWithPlayer` counts once a tick.
+    pub(crate) fn visit_touching(&self, area: &Aabb, mut f: impl FnMut(&'static str)) {
+        let near = |p: DVec3| {
+            p.x > area.min_x - 8.
+                && p.x < area.max_x + 8.
+                && p.z > area.min_z - 8.
+                && p.z < area.max_z + 8.
+                && p.y > area.min_y - 8.
+                && p.y < area.max_y + 8.
+        };
+        for e in self.list.iter().filter(|e| near(e.state.position)) {
+            if e.bounds().intersects(area) {
+                f(match e.state.kind {
+                    EntityKind::Dropped(_) => "minecraft:item",
+                    EntityKind::Passive(kind) => MobSpecies::from(kind).key(),
+                });
+            }
+        }
+        for e in self.hostiles.iter().filter(|e| near(e.state.position)) {
+            if e.bounds().intersects(area) {
+                f(MobSpecies::from(e.state.kind).key());
+            }
+        }
+        for e in self.extra.iter().filter(|e| near(e.state.position)) {
+            if e.ext_bounds().intersects(area) {
+                f(e.state.kind.key());
+            }
+        }
+    }
     pub(crate) fn supports_rubyglass(&self, bounds: &Aabb) -> bool {
         self.mob_bounds().any(|other| bounds.intersects(&other))
             || self.extra.iter().any(|entity| {

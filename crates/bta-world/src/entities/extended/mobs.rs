@@ -205,7 +205,7 @@ pub(super) fn tick_slime(
     }
     if size > 1 && delta.length() < 0.6 * f64::from(size) {
         let before = player.health;
-        player.damage(size);
+        player.damage_from(size, Some(MobSpecies::Slime.key()));
         if player.health < before {
             effects.attackers.push((e.state.id, MobSpecies::Slime));
         }

@@ -134,7 +134,7 @@ pub(super) fn tick_projectile(
     let strike =
         if let Some(distance) = player_hit.filter(|d| actor.is_none_or(|(a, _, _)| *d <= a)) {
             let before = player.health;
-            let accepted = player.damage(damage);
+            let accepted = player.damage_from(damage, Some(kind.key()));
             if arrow && accepted {
                 effects.sounds.push(e.arrow_impact_sound(p));
             }

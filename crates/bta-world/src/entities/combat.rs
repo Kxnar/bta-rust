@@ -537,7 +537,7 @@ impl Entities {
                     } else {
                         a.attack_strength
                     };
-                    player.damage(strength);
+                    player.damage_from(strength, Some(species.key()));
                     if player.health < before {
                         attackers.push((id, species));
                     }
@@ -569,7 +569,16 @@ impl Entities {
             }
             retained
         });
+        // STAT-15: MobZombiePig.tick counts the pigmen targeting the player.
+        let mut targeting = 0u32;
+        let mut most_wanted_due = false;
         self.extra.retain_mut(|e| {
+            if e.state.kind == WorldEntityKind::Mob(MobSpecies::ZombiePigman)
+                && matches!(e.original.get("Anger"), Some(Tag::Short(n)) if *n > 0)
+            {
+                targeting += 1;
+                most_wanted_due |= e.age.is_multiple_of(200);
+            }
             if e.dying() || e.no_ai() {
                 return true;
             }
@@ -617,6 +626,11 @@ impl Entities {
             }
             true
         });
+        // agroNumber starts at one and counts every targeting pigman, itself included.
+        if most_wanted_due && targeting + 1 >= 20 && !peaceful && !player.creative() && !player.dead
+        {
+            player.stat_events.most_wanted = true;
+        }
         for (id, species) in attackers {
             self.alert_wolves(w, player.position, id, species, false);
         }

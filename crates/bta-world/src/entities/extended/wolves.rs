@@ -303,7 +303,7 @@ pub(super) fn tick_wolf(
             e.wander = 20;
         } else if pursuing && !is_owner {
             let before = player.health;
-            player.damage(2);
+            player.damage_from(2, Some(MobSpecies::Wolf.key()));
             if player.health < before {
                 effects.attackers.push((e.state.id, MobSpecies::Wolf));
             }

@@ -55,6 +55,21 @@ impl HeldObject {
         Tag::Compound(fields)
     }
 }
+/// Statistic callbacks `Player` raises that only the owning `Sim` can store
+/// (STAT-20, STAT-23, STAT-15). The `Sim` drains them each tick.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct StatEvents {
+    /// `Player.jump`: one per jump.
+    pub jumps: u32,
+    /// `Player.hurt`: the damage argument of every call that got past the
+    /// early returns, before armour and the invulnerability window.
+    pub damage_taken: i64,
+    /// `Player.hurt`: the dispatcher keys of attackers that hurt the player.
+    pub attackers: Vec<&'static str>,
+    /// `MobZombiePig.tick`: twenty pigmen target the player.
+    pub most_wanted: bool,
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct MovementStats {
     pub delta: DVec3,
@@ -191,6 +206,7 @@ pub struct Player {
     damage_rng: bta_core::rng::JavaRandom,
     pub fall_distance: f64,
     pub(crate) movement_stats: MovementStats,
+    pub(crate) stat_events: StatEvents,
     pub stuck_in_cobweb: bool,
     pub stuck_in_spikes: bool,
     age: u64,
@@ -270,6 +286,7 @@ impl Player {
             ),
             fall_distance: 0.,
             movement_stats: MovementStats::default(),
+            stat_events: StatEvents::default(),
             stuck_in_cobweb: false,
             stuck_in_spikes: false,
             age: 0,
@@ -339,12 +356,19 @@ impl Player {
         Liquid::of(w.block(p)).filter(|_| eye.y < f64::from(surface))
     }
     /// Apply armor-reducible damage (for example a mob attack).
+    #[cfg(test)]
     pub(crate) fn damage(&mut self, amount: i32) -> bool {
-        if self.dead
-            || self.creative()
-            || amount <= 0
-            || (self.invulnerable_ticks > 10 && amount <= self.last_damage)
-        {
+        self.damage_from(amount, None)
+    }
+    /// `Player.hurt` from an attacker whose dispatcher key is `attacker`.
+    pub(crate) fn damage_from(&mut self, amount: i32, attacker: Option<&'static str>) -> bool {
+        if self.dead || self.creative() || amount <= 0 {
+            return false;
+        }
+        // STAT-20/STAT-23: these statistics count before the invulnerability window.
+        self.stat_events.damage_taken += i64::from(amount);
+        self.stat_events.attackers.extend(attacker);
+        if self.invulnerable_ticks > 10 && amount <= self.last_damage {
             return false;
         }
         if self.hurt_with_armor(amount, Some(0)) {
@@ -353,6 +377,9 @@ impl Player {
         true
     }
     pub(crate) fn blast_damage(&mut self, damage: i32, knockback: DVec3) {
+        if !self.dead && !self.gamemode.invulnerable() && damage > 0 {
+            self.stat_events.damage_taken += i64::from(damage);
+        }
         let protection = self.protection(3);
         if self.hurt_with_armor(damage, Some(3)) {
             self.death_message = Some("messages.death.player.generic");
@@ -377,6 +404,9 @@ impl Player {
             .sum()
     }
     fn hurt_in_environment(&mut self, w: &World, amount: i32, armor_kind: Option<usize>) {
+        if !self.dead && !self.gamemode.invulnerable() && amount > 0 {
+            self.stat_events.damage_taken += i64::from(amount);
+        }
         if self.hurt_with_armor(amount, armor_kind) {
             self.death_message = Some(self.environment_death_key(w));
         }
@@ -923,6 +953,8 @@ impl Player {
                 self.velocity.y += if liquid == Liquid::Acid { 0.02 } else { 0.04 };
             } else if self.grounded {
                 self.velocity.y = 0.42;
+                // STAT-20: Player.jump adds the jump statistic.
+                self.stat_events.jumps += 1;
                 if self.sprinting {
                     self.velocity.x -= f64::from(sin * 0.2);
                     self.velocity.z += f64::from(cos * 0.2);

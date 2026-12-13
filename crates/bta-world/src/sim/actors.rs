@@ -39,6 +39,9 @@ impl Sim {
         )
     }
     pub(crate) fn attack_actor(&mut self, id: u64, k: WorldEntityKind) {
+        // STAT-23: Player.attackTargetEntityWithCurrentItem ends by counting the
+        // encounter, whether or not any damage was dealt.
+        self.count_encounter(k.key());
         let mut damage = self
             .inventory
             .held()
@@ -88,6 +91,8 @@ impl Sim {
         let WorldEntityKind::Mob(species) = k else {
             return;
         };
+        // STAT-20: every Mob attack with positive damage adds to damage dealt.
+        self.count_stat("minecraft:damage_dealt", i64::from(damage));
         let push = self.player.look() * DVec3::new(0.4, 0., 0.4) + DVec3::Y * 0.4;
         if species == MobSpecies::Wolf {
             self.entities.anger_wolves(id);
@@ -99,6 +104,8 @@ impl Sim {
                 .held()
                 .and_then(|item| inventory::attack_tool_wear(item.id))
         {
+            // STAT-21: ItemTool.hitEntity returns true, which counts a use.
+            self.item_used(self.inventory.held().map_or(0, |s| s.id));
             self.damage_held(wear);
         }
         if outcome == Some(true) {
@@ -642,7 +649,9 @@ impl Sim {
             s.meta = s.meta.saturating_add(damage);
             if i32::from(s.meta) > max {
                 s.meta = 0;
+                // STAT-21: ItemStack.damageItem counts a broken tool.
                 self.inventory.take_one();
+                self.item_broken(held.id);
             }
         }
     }

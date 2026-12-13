@@ -51,7 +51,7 @@ impl Sim {
             self.world.restore_tile(p, tile);
         }
         if (680..=683).contains(&block) {
-            self.join_chest(p, block, meta);
+            self.join_chest(p, block, meta, None);
         }
         Some(block)
     }

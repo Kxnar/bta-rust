@@ -602,6 +602,8 @@ impl Sim {
         self.dismount();
         self.drop_held_object();
         self.death_processed = true;
+        // STAT-20: Player.onDeath adds one to the death statistic.
+        self.count_stat("minecraft:deaths", 1);
         self.screen = None;
         self.mining = None;
         if !self.rule("keepInventory") {
@@ -612,6 +614,8 @@ impl Sim {
                 .chain(std::mem::take(&mut self.player.armor))
                 .flatten()
             {
+                // STAT-20: each dropItem call adds to the drop statistic.
+                self.count_stat("minecraft:drop", 1);
                 let angle = f64::from(self.drop_rng.next_float()) * std::f64::consts::TAU;
                 let speed = f64::from(self.drop_rng.next_float()) * 0.5;
                 self.entities.spawn_item(
@@ -735,6 +739,8 @@ impl Sim {
                 }
             }
             MUD | MUD_BAKED => self.schedule_tick(q, id, base + 5),
+            // INV-21: BlockLogicChest.onNeighborChanged.
+            682 | 683 if q != p => self.check_chest_other_half(q),
             // BlockLogicFallingBlock.tickDelay
             SAND | GRAVEL => self.schedule_tick(q, id, base + 3),
             // BlockLogicMatcher.onNeighborChanged and onPlaced*.
@@ -829,6 +835,8 @@ impl Sim {
         if self.dimension == 1 {
             self.award("enter_nether");
         }
+        // STAT-20: Player.tick adds one to the play time statistic.
+        self.count_stat("minecraft:playtime", 1);
         if self.seated.is_some_and(|p| self.world.block(p) != 611) {
             self.seated = None;
         }
@@ -853,6 +861,7 @@ impl Sim {
         } else {
             self.player.advance_healing();
         }
+        self.count_player_contacts();
         self.on_death();
         self.emit_player_death(&mut events);
         let old_feet = BlockPos::from_coords(old.to_array());
@@ -1020,6 +1029,7 @@ impl Sim {
         if self.world.generator.world_type == WorldType::Debug {
             self.mob_feedback(&mut events);
             self.update_camera_fog();
+            self.flush_player_stats();
             events.append(&mut self.pending_world_sounds);
             return Ok(events);
         }
@@ -1142,6 +1152,7 @@ impl Sim {
         }
         self.emit_player_hurt_sound(&mut events);
         self.emit_player_death(&mut events);
+        self.flush_player_stats();
         events.append(&mut self.pending_world_sounds);
         Ok(events)
     }
@@ -1151,6 +1162,7 @@ impl Sim {
         if stack.count == 0 {
             return;
         }
+        self.count_stat("minecraft:drop", 1);
         let angle = f64::from(self.drop_rng.next_float() * std::f32::consts::TAU);
         let spread = f64::from(self.drop_rng.next_float() * 0.02);
         let lift = f64::from((self.drop_rng.next_float() - self.drop_rng.next_float()) * 0.1);

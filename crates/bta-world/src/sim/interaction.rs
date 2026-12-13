@@ -202,13 +202,37 @@ impl Sim {
         player_slot: Option<u8>,
     ) -> bool {
         if let Some(i) = player_slot {
-            self.inventory
+            let before = self.inventory.slots.get(i as usize).copied().flatten();
+            let changed = self
+                .inventory
                 .slots
                 .get_mut(i as usize)
-                .is_some_and(|s| crate::inventory::transfer(s, target, &self.registry))
+                .is_some_and(|s| crate::inventory::transfer(s, target, &self.registry));
+            // STAT-22: ContainerInventory slots count a pickup whenever `Slot.set`
+            // gives them a new item.
+            if let Some(after) = self.inventory.slots.get(i as usize).copied().flatten()
+                && changed
+                && before.is_none_or(|old| old.id != after.id)
+            {
+                self.count_inventory_pickup(after.id);
+            }
+            changed
         } else if let Some(mut item) = *target {
+            let held_slots = |inventory: &Inventory| {
+                inventory
+                    .slots
+                    .iter()
+                    .flatten()
+                    .filter(|slot| slot.id == item.id)
+                    .count()
+            };
+            let slots_before = held_slots(&self.inventory);
             let n = self.inventory.insert(item, &self.registry);
             let changed = n != item.count;
+            // STAT-22: each empty inventory slot that receives the item is a `Slot.set`.
+            for _ in slots_before..held_slots(&self.inventory) {
+                self.count_inventory_pickup(item.id);
+            }
             item.count = n;
             *target = (n > 0).then_some(item);
             changed
@@ -395,9 +419,59 @@ impl Sim {
                 if id == 690 && data == 7 {
                     self.drop_stack(ItemStack::new(16424, 1), center, DVec3::Y * 0.12);
                 }
-                self.inventory.wear_tool(h, id, hoe_seed, &self.registry);
+                let wear = self.inventory.wear_tool(h, id, hoe_seed, &self.registry);
+                // STAT-21: ItemStack.onBlockDestroyed counts a use, damageItem a break.
+                if let Some(tool) = wear.used {
+                    self.item_used(tool);
+                }
+                if let Some(tool) = wear.broken {
+                    self.item_broken(tool);
+                }
             }
         }
+    }
+    /// `ItemWandSpawner.onUseOnBlock` (ITEM-10): a Creative player who is not
+    /// sneaking spawns the wand's `monster` entity (a pig by default) half a
+    /// block out from the clicked face, and the wand stays held.
+    pub(super) fn use_spawner_wand(&mut self, hit: RaycastHit) -> bool {
+        use crate::entities::WorldEntityKind;
+        let Some(stack) = self.inventory.held() else {
+            return false;
+        };
+        if stack.id != 16536 || !self.player.creative() || self.player.crouched {
+            return false;
+        }
+        let key = match stack.data.get().get("monster") {
+            Some(bta_core::nbt::NbtTag::String(id)) if !id.is_empty() => id.clone(),
+            _ => "Pig".to_owned(),
+        };
+        // Entity ids may be stored in the legacy dispatcher spelling ("Pig").
+        let kind = WorldEntityKind::from_key(&crate::containers::spawner_mob_id(&key));
+        if let Some(kind) = kind {
+            let (nx, ny, nz) = hit.face.normal();
+            let at = DVec3::new(
+                f64::from(hit.pos.x) + 0.5 + f64::from(nx) * 0.5,
+                f64::from(hit.pos.y) + 0.5 + f64::from(ny) * 0.5,
+                f64::from(hit.pos.z) + 0.5 + f64::from(nz) * 0.5,
+            );
+            let id = self.entities.spawn_extended(kind, at, DVec3::ZERO);
+            self.entities.spawn_init(&self.world, id);
+        }
+        true
+    }
+    /// `farm_use` plus STAT-21: `Item.onUseOnBlock` returning true counts a use.
+    fn counted_farm_use(
+        &mut self,
+        p: BlockPos,
+        face: Direction,
+        events: &mut Vec<SimEvent>,
+    ) -> bool {
+        let held = self.inventory.held().map(|stack| stack.id);
+        let used = self.farm_use(p, face, events);
+        if used && let Some(id) = held {
+            self.item_used(id);
+        }
+        used
     }
     pub(super) fn use_held_item(&mut self) -> bool {
         if self.painting_picker_use() {
@@ -707,9 +781,10 @@ impl Sim {
             }
             return false;
         }
-        if self.paint_block(p)
+        if self.use_spawner_wand(hit)
+            || self.paint_block(p)
             || self.vehicle_item(p, hit.face)
-            || self.farm_use(p, hit.face, events)
+            || self.counted_farm_use(p, hit.face, events)
             || self.place_painting(hit)
         {
             return true;
@@ -1101,8 +1176,11 @@ impl Sim {
                 redstone::place_track(&mut self.world, q);
             }
             if (680..=683).contains(&id) {
-                self.join_chest(q, id, meta);
+                let sneak = self.player.crouched.then_some(hit.face);
+                self.join_chest(q, id, meta, sneak);
             }
+            // STAT-21: ItemBlock.onUseOnBlock returned true, which counts a use.
+            self.item_used(stack.id);
             if !self.player.creative() {
                 self.inventory.take_one();
             }
