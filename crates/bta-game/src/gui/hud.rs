@@ -21,12 +21,15 @@ pub(crate) struct HudState {
 const TOOLTIP_DISPLAY: f32 = 2.5;
 const TOOLTIP_FADE: f32 = 0.5;
 
+/// An item's label text, color and tile-entity flag.
+type ItemLabel = (String, [u8; 3], bool);
+
 /// `HudComponentDynamicTooltip`'s fields.
 #[derive(Clone, Debug)]
 struct Tooltip {
     last_id: i32,
     last_slot: i32,
-    item: Option<(String, [u8; 3], bool)>,
+    item: Option<ItemLabel>,
     item_time: f32,
     system: Option<(String, [u8; 3])>,
     system_time: f32,
@@ -62,18 +65,18 @@ impl Tooltip {
     /// in seconds and does not run while the game is paused.
     fn update(
         &mut self,
-        held: Option<(i32, i32, Option<(String, [u8; 3], bool)>)>,
+        held: Option<(i32, i32, Option<ItemLabel>)>,
         delta: f32,
         paused: bool,
     ) -> Option<TooltipDraw> {
-        if let Some((id, slot, item)) = held {
-            if id != self.last_id || slot != self.last_slot {
-                self.item = item;
-                self.item_time = TOOLTIP_DISPLAY;
-                self.last_id = id;
-                self.last_slot = slot;
-                self.system_time = 0.0;
-            }
+        if let Some((id, slot, item)) = held
+            && (id != self.last_id || slot != self.last_slot)
+        {
+            self.item = item;
+            self.item_time = TOOLTIP_DISPLAY;
+            self.last_id = id;
+            self.last_slot = slot;
+            self.system_time = 0.0;
         }
         if !paused {
             if self.system_time > 0.0 {
@@ -130,14 +133,14 @@ impl HudState {
         let slot = i32::from(sim.inventory.hotbar_offset) + i32::from(sim.inventory.selected);
         let stack = sim.inventory.held();
         let id = stack.map_or(-1, |s| i32::from(s.id));
-        let item = (id != self.tooltip.last_id || slot != self.tooltip.last_slot)
-            .then(|| {
-                stack.map(|it| {
-                    let (color, nbt) = tooltip_style(ctx.assets, &it);
-                    (stack_name(ctx.assets, it.id, it.meta), color, nbt)
-                })
+        let item = if id != self.tooltip.last_id || slot != self.tooltip.last_slot {
+            stack.map(|it| {
+                let (color, nbt) = tooltip_style(ctx.assets, &it);
+                (stack_name(ctx.assets, it.id, it.meta), color, nbt)
             })
-            .unwrap_or_default();
+        } else {
+            None
+        };
         let held = Some((id, slot, item));
         self.tooltip.update(held, delta, paused)
     }
