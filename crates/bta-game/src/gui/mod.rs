@@ -415,7 +415,7 @@ impl GuiState {
             // Outside the title screen the backdrop slot holds the GUI sheet atlas.
             self.backdrop = sheets::atlas().map(|a| a.backdrop_index);
         }
-        let held_alpha = self.hud.held_name_alpha(ctx.sim);
+        let sim_paused = self.sim_paused();
         let mut drag = self.drag;
         let measure = ctx.measure;
         {
@@ -444,13 +444,10 @@ impl GuiState {
             if hud {
                 // The HUD (with the held-item tooltip) keeps rendering behind
                 // translucent screens such as ScreenPause and ScreenOptions.
-                hud::draw_hud(
-                    &mut ui,
-                    ctx,
-                    held_alpha,
-                    self.hud.option_feedback(),
-                    show_f3,
-                );
+                let tooltip = ctx
+                    .sim
+                    .and_then(|sim| self.hud.tooltip(ctx, sim, sim_paused));
+                hud::draw_hud(&mut ui, ctx, tooltip, show_f3);
             }
             let chat_open = matches!(screen, Some(Screen::Chat));
             let visibility = (ctx.config.option_value("chat_visibility", 0.0) * 2.0).round() as u8;

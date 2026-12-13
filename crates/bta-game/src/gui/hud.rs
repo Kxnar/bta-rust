@@ -14,39 +14,148 @@ pub(crate) struct HudState {
     pub(crate) show_f3: bool,
     /// `MusicToast`: `(title, artist, shown at)`.
     pub(super) music_toast: Option<(String, String, Instant)>,
-    held_name: Option<(u16, Instant)>,
-    option_feedback: Option<(String, Instant)>,
+    tooltip: Tooltip,
+}
+
+/// `HudComponentDynamicTooltip` timers: 2.5 s shown, the last 0.5 s fading.
+const TOOLTIP_DISPLAY: f32 = 2.5;
+const TOOLTIP_FADE: f32 = 0.5;
+
+/// `HudComponentDynamicTooltip`'s fields.
+#[derive(Clone, Debug)]
+struct Tooltip {
+    last_id: i32,
+    last_slot: i32,
+    item: Option<(String, [u8; 3], bool)>,
+    item_time: f32,
+    system: Option<(String, [u8; 3])>,
+    system_time: f32,
+    last_frame: Option<Instant>,
+}
+
+impl Default for Tooltip {
+    fn default() -> Self {
+        Self {
+            last_id: -1,
+            last_slot: -1,
+            item: None,
+            item_time: 0.0,
+            system: None,
+            system_time: 0.0,
+            last_frame: None,
+        }
+    }
+}
+
+/// What the tooltip draws this frame.
+#[derive(Clone, Debug, PartialEq)]
+pub(super) struct TooltipDraw {
+    pub(super) text: String,
+    pub(super) color: [u8; 3],
+    pub(super) alpha: u8,
+    /// A tile-entity item: a magenta " \u{2022}" follows the name.
+    pub(super) bullet: bool,
+}
+
+impl Tooltip {
+    /// `HudComponentDynamicTooltip.render`'s state update; `delta` is `Time.delta`
+    /// in seconds and does not run while the game is paused.
+    fn update(
+        &mut self,
+        held: Option<(i32, i32, Option<(String, [u8; 3], bool)>)>,
+        delta: f32,
+        paused: bool,
+    ) -> Option<TooltipDraw> {
+        if let Some((id, slot, item)) = held {
+            if id != self.last_id || slot != self.last_slot {
+                self.item = item;
+                self.item_time = TOOLTIP_DISPLAY;
+                self.last_id = id;
+                self.last_slot = slot;
+                self.system_time = 0.0;
+            }
+        }
+        if !paused {
+            if self.system_time > 0.0 {
+                self.system_time -= delta;
+            }
+            if self.item_time > 0.0 {
+                self.item_time -= delta;
+            }
+        }
+        let (text, color, time, bullet) =
+            if let (Some((text, color)), true) = (&self.system, self.system_time > 0.0) {
+                (text, *color, self.system_time, false)
+            } else if let (Some((text, color, nbt)), true) = (&self.item, self.item_time > 0.0) {
+                (text, *color, self.item_time, *nbt)
+            } else {
+                return None;
+            };
+        let alpha = if time < TOOLTIP_FADE {
+            time / TOOLTIP_FADE
+        } else {
+            1.0
+        };
+        let alpha = (f64::from(alpha) * 255.0) as u8;
+        (alpha >= 1).then(|| TooltipDraw {
+            text: text.clone(),
+            color,
+            alpha,
+            bullet,
+        })
+    }
 }
 
 impl HudState {
+    /// `HudComponentDynamicTooltip.setString`: a system message that replaces the
+    /// item name for 2.5 seconds.
     pub(crate) fn show_option_feedback(&mut self, text: String) {
-        self.option_feedback = Some((text, Instant::now()));
+        self.tooltip.system = Some((text, [255, 255, 255]));
+        self.tooltip.system_time = TOOLTIP_DISPLAY;
     }
 
-    pub(super) fn option_feedback(&self) -> Option<(&str, f32)> {
-        let (text, at) = self.option_feedback.as_ref()?;
-        let alpha = ((2.5 - at.elapsed().as_secs_f32()) / 0.5).clamp(0.0, 1.0);
-        (alpha > 0.0).then_some((text.as_str(), alpha))
+    /// Advance and read the tooltip; called only on frames that draw the HUD.
+    pub(super) fn tooltip(
+        &mut self,
+        ctx: &GuiContext<'_>,
+        sim: &Sim,
+        paused: bool,
+    ) -> Option<TooltipDraw> {
+        let now = Instant::now();
+        let delta = self
+            .tooltip
+            .last_frame
+            .replace(now)
+            .map_or(0.0, |at| now.duration_since(at).as_secs_f32().min(0.25));
+        let slot = i32::from(sim.inventory.hotbar_offset) + i32::from(sim.inventory.selected);
+        let stack = sim.inventory.held();
+        let id = stack.map_or(-1, |s| i32::from(s.id));
+        let item = (id != self.tooltip.last_id || slot != self.tooltip.last_slot)
+            .then(|| {
+                stack.map(|it| {
+                    let (color, nbt) = tooltip_style(ctx.assets, &it);
+                    (stack_name(ctx.assets, it.id, it.meta), color, nbt)
+                })
+            })
+            .unwrap_or_default();
+        let held = Some((id, slot, item));
+        self.tooltip.update(held, delta, paused)
     }
+}
 
-    /// Opacity of the held-item name above the hotbar (2 s, then a short fade).
-    pub(super) fn held_name_alpha(&mut self, sim: Option<&Sim>) -> f32 {
-        let held = sim.and_then(|s| s.inventory.held()).map(|s| s.id);
-        match (held, self.held_name) {
-            (None, _) => {
-                self.held_name = None;
-                0.0
-            }
-            (Some(id), Some((cur, at))) if cur == id => {
-                let t = at.elapsed().as_secs_f32();
-                (1.0 - (t - 2.0) / 0.5).clamp(0.0, 1.0)
-            }
-            (Some(id), _) => {
-                self.held_name = Some((id, Instant::now()));
-                1.0
-            }
+/// `ItemStack.getDisplayColor` (`overrideColor` then `color` in the stack tag) and
+/// whether the tag holds `tileEntityData`.
+fn tooltip_style(assets: &PreparedAssets, stack: &bta_world::ItemStack) -> ([u8; 3], bool) {
+    use bta_core::nbt::NbtTag;
+    let data = stack.data.get();
+    let color = match (data.get("overrideColor"), data.get("color")) {
+        (Some(NbtTag::Byte(over)), Some(NbtTag::Byte(c))) if *over != 0 => {
+            usize::from(*c as u8).min(15)
         }
-    }
+        _ => 0,
+    };
+    let [r, g, b, _] = assets.chat_colors[color];
+    ([r, g, b], data.contains_key("tileEntityData"))
 }
 
 /// `HudComponentHotbar` size: the 6 px page strip plus the 182 px `hotbar.png`.
@@ -127,8 +236,7 @@ fn crosshair_is_visible(immersive: u8, third_person: bool) -> bool {
 pub(super) fn draw_hud(
     ui: &mut Ui<'_>,
     ctx: &GuiContext<'_>,
-    held_alpha: f32,
-    option_feedback: Option<(&str, f32)>,
+    tooltip: Option<TooltipDraw>,
     show_f3: bool,
 ) {
     let Some(sim) = ctx.sim else { return };
@@ -296,17 +404,22 @@ pub(super) fn draw_hud(
             }
         }
     }
-    let alpha = if carrying { 1.0 } else { held_alpha };
-    if let Some((text, alpha)) = option_feedback {
+    if let Some(tip) = tooltip {
         let [x, y, w, _] = bounds(Part::HeldName);
-        ui.centered(x + w / 2.0, y, text, [255, 255, 255, (alpha * 255.0) as u8]);
-    } else if alpha > 0.0
-        && let Some(it) = sim.displayed_item()
-    {
-        let name = stack_name(ctx.assets, it.id, it.meta);
-        let [x, y, w, _] = bounds(Part::HeldName);
-        let a = (alpha.clamp(0.0, 1.0) * 255.0) as u8;
-        ui.centered(x + w / 2.0, y, &name, [255, 255, 255, a]);
+        let a = tip.alpha;
+        let color = [tip.color[0], tip.color[1], tip.color[2], a];
+        if tip.bullet {
+            // The component is as wide as the name plus the bullet, so both center.
+            let name = ui.width(&tip.text);
+            let total = name + ui.width(" \u{2022}");
+            let left = x + w / 2.0 - (total / 2.0).floor();
+            ui.text(left, y, &tip.text, color);
+            // `TextFormatting.MAGENTA` is chat code 2.
+            let [r, g, b, _] = ctx.assets.chat_colors[2];
+            ui.text(left + name, y, " \u{2022}", [r, g, b, a]);
+        } else {
+            ui.centered(x + w / 2.0, y, &tip.text, color);
+        }
     }
     if !show_f3 {
         draw_info_overlay(ui, ctx, sim);
@@ -1087,6 +1200,31 @@ mod tests {
         assert_eq!(names, [None, None, Some("half_right"), Some("full"), None]);
         assert_eq!(healing_preview(9, 5, 4), Some("half"));
         assert_eq!(healing_preview(5, 5, 0), None);
+    }
+
+    #[test]
+    fn dynamic_tooltip_pauses_overrides_and_fades() {
+        // HUD-05: `HudComponentDynamicTooltip.render`.
+        let mut tip = Tooltip::default();
+        let pick = |id, slot| Some((id, slot, Some(("Pickaxe".to_string(), [255; 3], true))));
+        let shown = tip.update(pick(5, 0), 0.0, false).unwrap();
+        assert_eq!((shown.alpha, shown.bullet), (255, true));
+        // Paused frames keep the timer, even for a long time.
+        assert!(tip.update(pick(5, 0), 100.0, true).is_some());
+        assert_eq!(tip.item_time, TOOLTIP_DISPLAY);
+        // Half way through the 0.5 s fade the label is half transparent.
+        let fading = tip.update(pick(5, 0), 2.25, false).unwrap();
+        assert_eq!(fading.alpha, 127);
+        assert!(tip.update(pick(5, 0), 0.5, false).is_none());
+        // Selecting another slot with the same item id restarts it.
+        assert!(tip.update(pick(5, 1), 0.0, false).is_some());
+        // A system string overrides the item name until the slot changes.
+        tip.system = Some(("Fullbright: ON".into(), [255; 3]));
+        tip.system_time = TOOLTIP_DISPLAY;
+        let sys = tip.update(pick(5, 1), 0.1, false).unwrap();
+        assert_eq!((sys.text.as_str(), sys.bullet), ("Fullbright: ON", false));
+        let back = tip.update(pick(5, 2), 0.0, false).unwrap();
+        assert_eq!(back.text, "Pickaxe");
     }
 
     #[test]
