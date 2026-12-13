@@ -80,7 +80,6 @@ fn preview_part(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, part: Part, [x, y, w, h]:
     }
     let bar = match part {
         Part::Hearts => Some(UiSprite::HeartFull),
-        Part::Armor => Some(UiSprite::ArmorFull),
         Part::Oxygen => Some(UiSprite::AirFull),
         _ => None,
     };
@@ -88,6 +87,48 @@ fn preview_part(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, part: Part, [x, y, w, h]:
         for index in 0..10 {
             ui.sprite(sprite, x + index as f32 * 8.0, y, 9.0, 9.0, WHITE);
         }
+    }
+    // The Java previews: armor widgets show a half-worn sample piece, the fire
+    // bar five flames and the vehicle bar full pig hearts.
+    let pixel = |ui: &mut Ui<'_>, rel: &str, x: f32, y: f32| {
+        if let Some(spr) = super::super::sheets::pixel_sprite(ctx.assets, rel) {
+            ui.pixel_sprite(&spr, x, y, 1.0);
+        }
+    };
+    match part {
+        Part::Helmet | Part::Chestplate | Part::Leggings | Part::Boots => {
+            let item = match part {
+                Part::Helmet => "armor_helmet_leather",
+                Part::Chestplate => "armor_chestplate_iron",
+                Part::Leggings => "armor_leggings_gold",
+                _ => "armor_boots_diamond",
+            };
+            pixel(
+                ui,
+                &format!("gui/sprites/hud/armor_bar/item/{item}/half.png"),
+                x,
+                y,
+            );
+            ui.fill([x, y + 10.0, 9.0, 2.0], [0, 0, 0, 255]);
+        }
+        Part::Fire => {
+            for i in 0..5 {
+                pixel(ui, "gui/sprites/hud/fire.png", x + i as f32 * 8.0, y);
+            }
+        }
+        Part::Vehicle => {
+            for i in 0..10 {
+                let hx = x + i as f32 * 8.0;
+                pixel(ui, "gui/sprites/hud/heart/vehicle/pig/container.png", hx, y);
+                pixel(ui, "gui/sprites/hud/heart/vehicle/pig/full.png", hx, y);
+            }
+        }
+        Part::Acid => {
+            for i in 0..5 {
+                pixel(ui, "gui/sprites/hud/acid.png", x + i as f32 * 8.0, y);
+            }
+        }
+        _ => {}
     }
     match part {
         Part::ChatInput => {

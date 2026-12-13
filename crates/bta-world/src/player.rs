@@ -166,6 +166,8 @@ pub struct Player {
     pub sleep_pos: Option<BlockPos>,
     pub health: i32,
     pub(crate) invulnerable_ticks: u32,
+    /// `Mob.prevHealth`: the health before the last fresh hit (HUD-03).
+    pub prev_health: i32,
     /// `Entity.tickCount`, counted from when the player joined.
     pub(crate) tick_count: u32,
     /// `Entity.isSprinting()`, driven by `PlayerLocal.onLivingUpdate`.
@@ -181,6 +183,9 @@ pub struct Player {
     pub air_supply: i32,
     pub armor_points: i32,
     pub(crate) fire_ticks: u16,
+    /// `Entity.maxFireTicks`: the burn length last set, for the fire bar.
+    max_fire_ticks: u16,
+    fire_seen: u16,
     fire_contact_delay: u8,
     acid_exit_ticks: u8,
     skating: bool,
@@ -251,6 +256,7 @@ impl Player {
             sleep_pos: None,
             health: 20,
             invulnerable_ticks: 0,
+            prev_health: 0,
             tick_count: 0,
             sprinting: false,
             allow_sprinting: false,
@@ -261,6 +267,8 @@ impl Player {
             air_supply: 300,
             armor_points: 0,
             fire_ticks: 0,
+            max_fire_ticks: 0,
+            fire_seen: 0,
             fire_contact_delay: 0,
             acid_exit_ticks: 0,
             skating: false,
@@ -414,6 +422,7 @@ impl Player {
             (amount - self.last_damage).max(0)
         } else {
             self.invulnerable_ticks = 20;
+            self.prev_health = self.health;
             amount
         };
         if actual > 0 {
@@ -448,6 +457,10 @@ impl Player {
             }
         }
         self.dead
+    }
+    /// `Mob.heartsFlashTime`.
+    pub fn hearts_flash_time(&self) -> u32 {
+        self.invulnerable_ticks
     }
     pub(crate) fn remaining_healing(&self) -> i32 {
         self.queued_healing()
@@ -781,6 +794,28 @@ impl Player {
         } else {
             self.air_supply = 300;
         }
+        self.track_fire();
+    }
+
+    /// Every Java site that raises `remainingFireTicks` also sets `maxFireTicks`.
+    pub(crate) fn track_fire(&mut self) {
+        if self.fire_ticks > self.fire_seen {
+            self.max_fire_ticks = self.fire_ticks;
+        }
+        self.fire_seen = self.fire_ticks;
+    }
+
+    /// `remainingFireTicks > 0`.
+    pub fn is_burning(&self) -> bool {
+        self.fire_ticks > 0
+    }
+
+    /// `HudComponentFireBar`: `(int)min(remaining / max * 20, 20)` half flames.
+    pub fn fire_bar(&self) -> i32 {
+        if self.fire_ticks == 0 || self.max_fire_ticks == 0 {
+            return 0;
+        }
+        (f32::from(self.fire_ticks) / f32::from(self.max_fire_ticks) * 20.).min(20.) as i32
     }
 
     fn fire_contact(&mut self, w: &World, body: Aabb, wet: bool, rained_on: bool) {
@@ -809,6 +844,7 @@ impl Player {
             self.fire_ticks = 0;
             self.fire_contact_delay = 20;
         }
+        self.track_fire();
     }
 
     fn update_crouch(&mut self, w: &World, sneak: bool) {

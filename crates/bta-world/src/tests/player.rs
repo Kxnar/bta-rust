@@ -587,3 +587,16 @@ fn bow_wear_keeps_the_hand_raised_and_throws_snap_it_down() {
         "reset to 0 during the tick, then one 0.4 step toward 1"
     );
 }
+
+#[test]
+fn fire_bar_follows_the_burn_length_last_set() {
+    // HUD-02: `fireBar = (int)min(remaining / maxFireTicks * 20, 20)`.
+    let mut sim = Sim::new(flat()).unwrap();
+    assert_eq!(sim.player.fire_bar(), 0);
+    sim.player.fire_ticks = 80;
+    sim.player.track_fire();
+    assert_eq!(sim.player.fire_bar(), 20);
+    sim.player.fire_ticks = 40;
+    sim.player.track_fire();
+    assert_eq!(sim.player.fire_bar(), 10);
+}

@@ -78,6 +78,27 @@ pub(crate) fn hotbar_selector_index(offset: u8) -> u8 {
     ((offset % 36 + 27) % 36) / 9
 }
 
+/// `HudComponentHealthBar`: `heartsFlashTime / 3 % 2 == 1`, only from ten ticks up.
+pub(crate) fn heart_flash(hearts_flash_time: u32) -> bool {
+    hearts_flash_time >= 10 && hearts_flash_time / 3 % 2 == 1
+}
+
+/// The `preview/<name>` overlay for heart `n` (`i * 2 + 1`) of a bar at `health` with
+/// `healing` points of food in reach.
+pub(crate) fn healing_preview(n: i32, health: i32, healing: i32) -> Option<&'static str> {
+    if healing <= 0 || n < health {
+        None
+    } else if n == health {
+        Some("half_right")
+    } else if n < health + healing {
+        Some("full")
+    } else if n == health + healing {
+        Some("half")
+    } else {
+        None
+    }
+}
+
 /// BTA bubble counts `(full, popping)` for an air supply out of 300.
 pub(crate) fn air_bubbles(air: i32) -> (i32, i32) {
     let ceil_div = |a: i32| (a * 10 + 299).div_euclid(300);
@@ -156,6 +177,19 @@ pub(super) fn draw_hud(
     }
     // HudComponentHealthBar.isVisible: hidden for invulnerable game modes.
     let survival = !sim.player.gamemode.invulnerable();
+    // HUD-01/02/04: each snapped widget collapses onto an invisible parent.
+    let worn: [Option<ArmorWidget>; 4] = std::array::from_fn(|slot| armor_widget(sim, slot));
+    let vehicle = sim.vehicle_health();
+    let under_liquid = survival && sim.head_under_water_or_acid();
+    let fire_bar = if survival { sim.player.fire_bar() } else { 0 };
+    let live = super::hud_layout::Live {
+        hearts: survival,
+        vehicle: vehicle.is_some(),
+        oxygen: under_liquid,
+        fire: sim.player.is_burning() && survival,
+        armor: worn.map(|piece| piece.is_some()),
+    };
+    let bounds = |part: Part| part.bounds_live(ctx.config, lw, lh, &live);
     if survival {
         let p = &sim.player;
         // `styleFolder`: Hardcore hearts use their own sprites.
@@ -166,17 +200,46 @@ pub(super) fn draw_hud(
         };
         let [hearts_x, hearts_y, _, _] = bounds(Part::Hearts);
         let show_regen = ctx.config.option_switch("food_health_regen_overlay", true);
+        let healing = if show_regen {
+            sim.potential_healing()
+        } else {
+            0
+        };
+        let pixel = |rel: String| sheets::pixel_sprite(ctx.assets, &rel);
+        let flash = heart_flash(p.hearts_flash_time());
+        let mut jitter = bta_core::rng::JavaRandom::new(sim.ticks as i64 * 312_871);
         for i in 0..10 {
             let x = hearts_x + i as f32 * 8.0;
-            // Hearts shake at low health (GuiIngame uses a per-tick random).
-            let jitter = if p.health <= 4 {
-                ((sim.ticks as i64 * 312_871 + i as i64 * 7).rem_euclid(3) - 1) as f32
+            // HudComponentHealthBar: one `nextInt(2)` per heart at four health or less.
+            let shake = if p.health <= 4 {
+                jitter.next_int_bounded(2) as f32
             } else {
                 0.0
             };
-            let y = hearts_y + jitter;
-            ui.sprite(UiSprite::HeartContainer, x, y, 9.0, 9.0, WHITE);
+            let y = hearts_y + shake;
+            if flash {
+                if let Some(spr) = pixel("gui/sprites/hud/heart/container_blinking.png".into()) {
+                    ui.pixel_sprite(&spr, x, y, 1.0);
+                }
+            } else {
+                ui.sprite(UiSprite::HeartContainer, x, y, 9.0, 9.0, WHITE);
+            }
             let n = i * 2 + 1;
+            // The previous health blinks while the hurt window is on.
+            if flash {
+                let name = if n < p.prev_health {
+                    Some("full_blinking")
+                } else if n == p.prev_health {
+                    Some("half_blinking")
+                } else {
+                    None
+                };
+                if let Some(spr) =
+                    name.and_then(|name| pixel(format!("gui/sprites/hud/heart/{style}/{name}.png")))
+                {
+                    ui.pixel_sprite(&spr, x, y, 1.0);
+                }
+            }
             let heart = if n < p.health {
                 Some((UiSprite::HeartFull, "full"))
             } else if n == p.health {
@@ -187,53 +250,49 @@ pub(super) fn draw_hud(
             if let Some((sprite, name)) = heart {
                 if style == "survival" {
                     ui.sprite(sprite, x, y, 9.0, 9.0, WHITE);
-                } else if let Some(spr) = sheets::pixel_sprite(
-                    ctx.assets,
-                    &format!("gui/sprites/hud/heart/{style}/{name}.png"),
-                ) {
+                } else if let Some(spr) = pixel(format!("gui/sprites/hud/heart/{style}/{name}.png"))
+                {
                     ui.pixel_sprite(&spr, x, y, 1.0);
                 }
             }
-            // Queued food healing: preview hearts up to `health + queued`.
-            let goal = (p.health + p.queued_healing()).min(20);
-            let queued = |hp: i32| show_regen && hp > p.health && hp <= goal;
-            let name = match (queued(n), queued(n + 1)) {
-                (true, true) => Some("full"),
-                (false, true) => Some("half_right"),
-                (true, false) => Some("half"),
-                _ => None,
+            if let Some(name) = healing_preview(n, p.health, healing)
+                && let Some(spr) =
+                    pixel(format!("gui/sprites/hud/heart/{style}/preview/{name}.png"))
+            {
+                ui.pixel_sprite(&spr, x, y, 1.0);
+            }
+        }
+    }
+    if let Some((health, max, flash)) = vehicle {
+        let [x, y, _, _] = bounds(Part::Vehicle);
+        draw_vehicle_bar(ui, ctx, [x, y], sim.ticks, health, max, flash);
+    }
+    for (slot, piece) in worn.iter().enumerate() {
+        if let Some(piece) = piece {
+            // `HumanArmorShape` order is head, chest, legs, boots.
+            let part = [Part::Helmet, Part::Chestplate, Part::Leggings, Part::Boots][slot];
+            let [x, y, _, _] = bounds(part);
+            draw_armor_widget(ui, ctx, [x, y], slot, piece, sim.ticks);
+        }
+    }
+    if under_liquid {
+        // HudComponentOxygenBar: shown only with the head under water or acid.
+        let (full, pop) = air_bubbles(sim.player.air_supply);
+        let [x0, y, _, _] = bounds(Part::Oxygen);
+        for i in 0..(full + pop).min(10) {
+            let sprite = if i < full {
+                UiSprite::AirFull
+            } else {
+                UiSprite::AirPop
             };
-            if let Some(name) = name {
-                let rel = format!("gui/sprites/hud/heart/{style}/preview/{name}.png");
-                if let Some(spr) = sheets::pixel_sprite(ctx.assets, &rel) {
-                    ui.pixel_sprite(&spr, x, y, 1.0);
-                }
-            }
+            ui.sprite(sprite, x0 + i as f32 * 8.0, y, 9.0, 9.0, WHITE);
         }
-        if p.armor_points > 0 {
-            let [x, y, _, _] = bounds(Part::Armor);
-            for i in 0..10 {
-                let n = i * 2 + 1;
-                let sprite = if n < p.armor_points {
-                    UiSprite::ArmorFull
-                } else if n == p.armor_points {
-                    UiSprite::ArmorHalf
-                } else {
-                    UiSprite::ArmorEmpty
-                };
-                ui.sprite(sprite, x + i as f32 * 8.0, y, 9.0, 9.0, WHITE);
-            }
-        }
-        if p.air_supply < 300 {
-            let (full, pop) = air_bubbles(p.air_supply);
-            let [x0, y, _, _] = bounds(Part::Oxygen);
-            for i in 0..(full + pop).min(10) {
-                let sprite = if i < full {
-                    UiSprite::AirFull
-                } else {
-                    UiSprite::AirPop
-                };
-                ui.sprite(sprite, x0 + i as f32 * 8.0, y, 9.0, 9.0, WHITE);
+    }
+    if fire_bar > 0 {
+        let [x0, y, _, _] = bounds(Part::Fire);
+        if let Some(spr) = sheets::pixel_sprite(ctx.assets, "gui/sprites/hud/fire.png") {
+            for i in 0..fire_bar / 2 {
+                ui.pixel_sprite(&spr, x0 + i as f32 * 8.0, y, 1.0);
             }
         }
     }
@@ -261,6 +320,197 @@ pub(super) fn draw_hud(
     }
     if super::options::subtitles_enabled(ctx.config) && !ctx.subtitles.is_empty() {
         draw_subtitles(ui, ctx, ctx.subtitles, 255);
+    }
+}
+
+/// `HudComponentArmorBar.ArmorState`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArmorState {
+    Half,
+    Full,
+    Infinite,
+}
+
+/// One worn piece as `HudComponentArmorBar` shows it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ArmorWidget {
+    pub(crate) id: u16,
+    pub(crate) state: ArmorState,
+    pub(crate) current: f64,
+    pub(crate) max: f64,
+}
+
+/// `ArmorState.calculate`: `None` is `EMPTY`, which hides the widget by default
+/// (`HIDE_*_BAR` is `WHEN_NOT_WEARING`).
+pub(crate) fn armor_state(max: i32, damage: i32) -> Option<ArmorState> {
+    if max <= 0 {
+        return Some(ArmorState::Infinite);
+    }
+    let current = max - damage;
+    if current <= 0 {
+        None
+    } else if current as f32 / max as f32 > 0.5 {
+        Some(ArmorState::Full)
+    } else {
+        Some(ArmorState::Half)
+    }
+}
+
+fn armor_widget(sim: &bta_world::Sim, slot: usize) -> Option<ArmorWidget> {
+    let stack = sim.player.armor[slot]?;
+    let max =
+        bta_world::inventory::armor_properties(stack.id).map_or(0, |a| i32::from(a.durability));
+    let state = armor_state(max, i32::from(stack.meta))?;
+    Some(ArmorWidget {
+        id: stack.id,
+        state,
+        current: if max > 0 {
+            f64::from(max - i32::from(stack.meta))
+        } else {
+            0.0
+        },
+        max: f64::from(max),
+    })
+}
+
+/// The `gui/hud/armor_bar/item/<item>` folder of a worn item.
+fn armor_item_folder(id: u16, slot: usize) -> Option<String> {
+    let material = match id {
+        16426..=16429 => "leather",
+        16430..=16433 => "chainmail",
+        16434..=16437 => "iron",
+        16438..=16441 => "diamond",
+        16442..=16445 => "gold",
+        16489..=16492 => "steel",
+        16508 => return Some("armor_quiver".into()),
+        16501 => return Some("armor_quiver_gold".into()),
+        16527 => return Some("armor_boots_iceskates".into()),
+        _ => return None,
+    };
+    let shape = ["helmet", "chestplate", "leggings", "boots"][slot];
+    Some(format!("armor_{shape}_{material}"))
+}
+
+/// `java.awt.Color.HSBtoRGB` without the alpha byte.
+pub(crate) fn hsb_to_rgb(hue: f32, saturation: f32, brightness: f32) -> [u8; 3] {
+    let channel = |v: f32| (v * 255.0 + 0.5) as u8;
+    if saturation == 0.0 {
+        let v = channel(brightness);
+        return [v, v, v];
+    }
+    let h = (hue - hue.floor()) * 6.0;
+    let f = h - h.floor();
+    let p = brightness * (1.0 - saturation);
+    let q = brightness * (1.0 - saturation * f);
+    let t = brightness * (1.0 - saturation * (1.0 - f));
+    let (r, g, b) = match h as i32 {
+        0 => (brightness, t, p),
+        1 => (q, brightness, p),
+        2 => (p, brightness, t),
+        3 => (p, q, brightness),
+        4 => (t, p, brightness),
+        _ => (brightness, p, q),
+    };
+    [channel(r), channel(g), channel(b)]
+}
+
+/// `HudComponentArmorBar.render`: the icon plus the durability strip beneath it.
+fn draw_armor_widget(
+    ui: &mut Ui<'_>,
+    ctx: &GuiContext<'_>,
+    [x, y]: [f32; 2],
+    slot: usize,
+    piece: &ArmorWidget,
+    ticks: u64,
+) {
+    let mut icon_y = y;
+    if piece.max > 0.0 && piece.current / piece.max <= 0.15 {
+        let seed = (ticks as i64)
+            .wrapping_mul(312_871)
+            .wrapping_add((slot as i64).wrapping_mul(2_654_435_769));
+        icon_y += bta_core::rng::JavaRandom::new(seed).next_int_bounded(2) as f32;
+    }
+    let state = match piece.state {
+        ArmorState::Half => "half",
+        ArmorState::Full => "full",
+        ArmorState::Infinite => "infinite",
+    };
+    let sprite = armor_item_folder(piece.id, slot)
+        .and_then(|folder| {
+            sheets::pixel_sprite(
+                ctx.assets,
+                &format!("gui/sprites/hud/armor_bar/item/{folder}/{state}.png"),
+            )
+        })
+        .or_else(|| {
+            let shape = ["helmet", "chestplate", "leggings", "boots"][slot];
+            sheets::pixel_sprite(
+                ctx.assets,
+                &format!("gui/sprites/hud/armor_bar/slot/{shape}/generic_item.png"),
+            )
+        });
+    if let Some(sprite) = sprite {
+        ui.pixel_sprite(&sprite, x, icon_y, 1.0);
+    }
+    // `drawDurabilityBar`: a 2px black strip with a 1px colored bar.
+    let bar_y = y + 10.0;
+    ui.fill([x, bar_y, 9.0, 2.0], [0, 0, 0, 255]);
+    if piece.state == ArmorState::Infinite {
+        ui.fill([x, bar_y, 9.0, 1.0], [255, 0, 255, 255]);
+        return;
+    }
+    let ratio = piece.current / piece.max;
+    let bar_max = 9.0_f32;
+    let width = (ratio * f64::from(bar_max) + 0.5).floor() as f32;
+    let progress = (ratio * 255.0 + 0.5).floor() as i32;
+    let [r, g, b] = hsb_to_rgb(progress as f32 / 255.0 / 3.0, 1.0, 1.0);
+    let bg = [((255 - progress) / 4) as u8, 0x3F, 0, 255];
+    ui.fill([x, bar_y, bar_max, 1.0], bg);
+    if width > 0.0 {
+        ui.fill([x, bar_y, width, 1.0], [r, g, b, 255]);
+    }
+}
+
+/// `HudComponentVehicleHealthBar.render` for the saddled pig (health only: Java's
+/// `prevHealth` blink is not tracked on actors).
+fn draw_vehicle_bar(
+    ui: &mut Ui<'_>,
+    ctx: &GuiContext<'_>,
+    [x, y]: [f32; 2],
+    ticks: u64,
+    health: i32,
+    max: i32,
+    flash: u8,
+) {
+    let flash = heart_flash(u32::from(flash));
+    let mut jitter = bta_core::rng::JavaRandom::new(ticks as i64 * 312_871);
+    let base = "gui/sprites/hud/heart/vehicle/pig";
+    let pixel = |name: &str| sheets::pixel_sprite(ctx.assets, &format!("{base}/{name}.png"));
+    for i in 0..(max + 1) / 2 {
+        let hx = x + i as f32 * 8.0;
+        let hy = y + if health <= 4 {
+            jitter.next_int_bounded(2) as f32
+        } else {
+            0.0
+        };
+        let container = if flash {
+            "container_blinking"
+        } else {
+            "container"
+        };
+        let n = i * 2 + 1;
+        let fill = if n < health {
+            Some("full")
+        } else if n == health {
+            Some("half")
+        } else {
+            None
+        };
+        for name in [Some(container), fill].into_iter().flatten() {
+            if let Some(spr) = pixel(name) {
+                ui.pixel_sprite(&spr, hx, hy, 1.0);
+            }
+        }
     }
 }
 
@@ -826,6 +1076,37 @@ fn draw_info_overlay(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn health_bar_blinks_previous_hearts_and_previews_healing() {
+        // HUD-03: `heartsFlashTime / 3 % 2 == 1` from ten ticks up.
+        let flashing: Vec<u32> = (0..=20).filter(|t| heart_flash(*t)).collect();
+        assert_eq!(flashing, vec![10, 11, 15, 16, 17]);
+        // Healing 3 at health 5 (hearts n = 1, 3, 5, ...): n=5 is `half_right`.
+        let names: Vec<_> = (0..5).map(|i| healing_preview(i * 2 + 1, 5, 3)).collect();
+        assert_eq!(names, [None, None, Some("half_right"), Some("full"), None]);
+        assert_eq!(healing_preview(9, 5, 4), Some("half"));
+        assert_eq!(healing_preview(5, 5, 0), None);
+    }
+
+    #[test]
+    fn armor_widget_states_and_colors_follow_java() {
+        // HUD-01: `ArmorState.calculate` and `HSBtoRGB` for the durability strip.
+        assert_eq!(armor_state(0, 0), Some(ArmorState::Infinite));
+        assert_eq!(armor_state(100, 100), None);
+        assert_eq!(armor_state(100, 50), Some(ArmorState::Half));
+        assert_eq!(armor_state(100, 49), Some(ArmorState::Full));
+        assert_eq!(hsb_to_rgb(0.0, 1.0, 1.0), [255, 0, 0]);
+        assert_eq!(hsb_to_rgb(1.0 / 3.0, 1.0, 1.0), [0, 255, 0]);
+        assert_eq!(
+            armor_item_folder(16426, 0).as_deref(),
+            Some("armor_helmet_leather")
+        );
+        assert_eq!(
+            armor_item_folder(16441, 3).as_deref(),
+            Some("armor_boots_diamond")
+        );
+    }
 
     #[test]
     fn weather_overlay_uses_localization_and_skips_the_world_default() {
