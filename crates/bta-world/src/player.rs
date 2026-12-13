@@ -525,6 +525,13 @@ impl Player {
             self.equipped_slot = slot;
         }
     }
+    /// The same item in the same slot with a different `meta`: the only case in
+    /// which `update_equip` needs to know whether the item is damageable.
+    pub(crate) fn equip_damage_changed(&self, now: crate::ItemStack, slot: usize) -> bool {
+        self.equipped
+            .is_some_and(|(id, meta)| id == now.id && meta != now.meta)
+            && slot == self.equipped_slot
+    }
     /// `ItemRenderer.resetEquippedProgress`: the hand snaps down (`height = 0`).
     pub(crate) fn reset_equip_progress(&mut self) {
         self.equip_progress = 0.;

@@ -1002,9 +1002,12 @@ impl Sim {
             }
         }
         let displayed = self.displayed_item();
-        let damageable = displayed.is_some_and(|s| self.item_max_damage(s.id) > 0);
-        self.player
-            .update_equip(displayed, self.inventory.active_slot_index(), damageable);
+        // The registry lookup runs only when the held stack's damage changed.
+        let slot = self.inventory.active_slot_index();
+        let damageable = displayed.is_some_and(|d| {
+            self.player.equip_damage_changed(d, slot) && self.item_max_damage(d.id) > 0
+        });
+        self.player.update_equip(displayed, slot, damageable);
         // `Entity.move` only counts walking (and steps) while not sneaking or riding.
         let riding = self.mounted.is_some() || self.seated.is_some() || self.player.sleeping;
         if !riding && !(input.sneak || self.player.crouched) {
