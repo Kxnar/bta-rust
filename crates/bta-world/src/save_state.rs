@@ -75,18 +75,17 @@ pub(crate) fn write_motion(
     }
 }
 pub(crate) fn stack(t: &Tag) -> Option<ItemStack> {
-    let id = t.get_short("id")? as u16;
     let count = t.get_byte("Count")?;
     if count <= 0 {
         return None;
     }
-    let stack = ItemStack::from_item_data(
+    let (id, damage, data) = crate::legacy_items::read(t)?;
+    Some(ItemStack::from_item_data(
         id,
         count as u16,
-        t.get_short("Damage").unwrap_or(0),
-        t.get("Data"),
-    );
-    Some(stack)
+        damage,
+        data.as_deref(),
+    ))
 }
 /// `ItemStack.writeToNBT`: a fresh compound with the stack's own `Data`.
 pub(crate) fn write_stack(s: ItemStack) -> Compound {

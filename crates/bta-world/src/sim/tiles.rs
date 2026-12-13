@@ -350,6 +350,9 @@ impl Sim {
                 remaining -= count;
                 let mut fields = entry.as_compound().unwrap().clone();
                 fields.insert("Count".into(), Tag::Byte(count as i8));
+                // BasketEntry IDs are native, unlike an unversioned stack's.
+                fields.insert("Expanded".into(), Tag::Byte(1));
+                fields.insert("Version".into(), Tag::Int(19135));
                 let item = Tag::Compound(fields);
                 let stack = save_state::stack(&item).unwrap();
                 let r = &mut self.drop_rng;

@@ -214,9 +214,13 @@ impl Sim {
         let id = self
             .entities
             .spawn(EntityKind::Dropped(stack), pos, velocity);
+        // Keep foreign fields, but store the migrated stack: a tag without the
+        // version marks would be converted again on the next load.
+        let mut item = tag.as_compound().cloned().unwrap_or_default();
+        item.extend(save_state::write_stack(stack));
         self.entities
             .data_mut(id)
             .unwrap()
-            .insert("Item".into(), tag.clone());
+            .insert("Item".into(), Tag::Compound(item));
     }
 }

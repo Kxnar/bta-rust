@@ -775,6 +775,8 @@ mod tests {
                 ("id", Tag::Short(16556)),
                 ("Count", Tag::Byte(1)),
                 ("Damage", Tag::Short(0)),
+                ("Expanded", Tag::Byte(1)),
+                ("Version", Tag::Int(19135)),
             ]),
         );
         // new Random(0).nextFloat() > 0.5 rounds 4.5 down.

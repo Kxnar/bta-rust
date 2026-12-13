@@ -36,10 +36,14 @@ impl HeldObject {
             return None;
         }
         let block = u16::try_from(tag.get_int("block")?).ok()?;
+        let mut entity = tag.get("entity").cloned();
+        if let Some(Tag::Compound(fields)) = &mut entity {
+            crate::legacy_items::convert_basket(fields);
+        }
         (1..=0x3fff).contains(&block).then(|| Self {
             block,
             meta: tag.get_short("meta").unwrap_or(0) as u8,
-            entity: tag.get("entity").cloned(),
+            entity,
         })
     }
 
