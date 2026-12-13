@@ -1,4 +1,6 @@
 mod combat;
+#[cfg(test)]
+pub(crate) use combat::WolfVoice;
 pub use combat::{DebugOutline, EntitySound};
 mod extended;
 mod interact;

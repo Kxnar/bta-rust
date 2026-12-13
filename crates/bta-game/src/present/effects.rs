@@ -1064,7 +1064,7 @@ mod tests {
         for seed in 0..400 {
             effects.particles = ParticleSystem::new(seed);
             effects.cues.clear();
-            let mut mirror = bta_core::rng::JavaRandom::new(seed as i64);
+            let mut mirror = bta_core::rng::JavaRandom::new(seed);
             effects.fire_crackle(centre);
             let expected = mirror.next_int_bounded(24) == 0;
             assert_eq!(effects.cues.len(), usize::from(expected), "seed {seed}");
