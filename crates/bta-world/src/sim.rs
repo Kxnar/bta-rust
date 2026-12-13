@@ -8,6 +8,7 @@ mod farming;
 mod fluids;
 mod interaction;
 mod layers;
+mod lightning;
 mod matcher;
 mod mechanics;
 mod paintings;
@@ -20,11 +21,15 @@ mod spawning;
 mod tiles;
 mod treecapitator;
 #[cfg(test)]
+mod weather_tests;
+#[cfg(test)]
 mod world_rule_tests;
 
 pub(crate) use blocks::ember_fling;
 pub use commands::FillMode;
 pub use effects::{ParticleEvent, ParticleKind};
+pub(crate) use layers::has_layer_support;
+pub use lightning::VisibleBolt;
 pub(crate) use paintings::{painting_border, painting_box, painting_has_wall, painting_normal};
 #[cfg(test)]
 pub(crate) use paintings::{painting_direction, painting_position};
@@ -132,6 +137,7 @@ pub struct Sim {
     /// `PortalHandler.rand` (unseeded in Java) for new portal orientation.
     portal_rng: bta_core::rng::JavaRandom,
     pub weather_manager: WeatherManager,
+    lightning: lightning::Lightning,
     pub entities: Entities,
     pub registry: Arc<RegistryBundle>,
     pub mining: Option<Mining>,
@@ -238,7 +244,7 @@ impl Sim {
         let mut entities = Entities::default();
         world.load_entities(&mut entities);
         let kind = world.generator.world_type;
-        let mut weather_manager = WeatherManager::new(world.generator.seed, kind);
+        let mut weather_manager = WeatherManager::new(kind);
         if let Some(storage) = &world.storage {
             weather_manager.restore(&storage.dimension.weather);
         }
@@ -299,6 +305,7 @@ impl Sim {
             portal_charging: false,
             portal_rng: bta_core::rng::JavaRandom::new(seed ^ 0x5DEECE66D),
             weather_manager,
+            lightning: lightning::Lightning::new(seed),
             entities,
             registry,
             mining: None,
@@ -322,6 +329,16 @@ impl Sim {
         self.weather()
             .current
             .precipitation_at(&self.world, position)
+    }
+    /// `WeatherManager.overrideWeather`; an omitted duration or power is rolled.
+    pub fn override_weather(
+        &mut self,
+        weather: crate::Weather,
+        duration: Option<i64>,
+        power: Option<f32>,
+    ) {
+        self.weather_manager
+            .override_from_command(weather, duration, power, &mut self.drop_rng);
     }
     pub fn weather(&self) -> WeatherSnapshot {
         self.weather_manager.snapshot()
@@ -426,7 +443,7 @@ impl Sim {
         let weather = self.weather();
         let mut sky = atmosphere::sky_color(angle, temperature, season.season());
         sky = weather.current.modify_sky_color(sky, weather.strength());
-        if weather.lightning_flash > 0 {
+        if self.lightning.flicker > 0 {
             sky = std::array::from_fn(|i| sky[i] * 0.55 + [0.8, 0.8, 1.][i] * 0.45);
         }
         let fog = if self.player.underwater(&self.world) {
@@ -1073,22 +1090,14 @@ impl Sim {
             self.tick_sleep();
         }
         let cycling = self.rule_or("doWeatherCycle", true);
+        self.tick_lightning();
         self.weather_manager.tick(
             self.world.generator.world_type,
             self.seasons.season(),
             cycling,
+            &mut self.drop_rng,
         );
-        self.weather_manager.environmental_tick(
-            &mut self.world,
-            self.seasons.season(),
-            &self.entities,
-            self.player.bounds(),
-        );
-        // AUDIO-18: `EntityLightning.tick` at life 2 makes every wolf whine.
-        if self.weather_manager.snapshot().lightning_strike.is_some() {
-            self.entities.whine_wolves();
-        }
-        self.weather_manager.update_day(self.seasons.time);
+        self.world.load_weather = self.weather_manager.load_weather(self.seasons.season());
         self.update_camera_fog();
         self.tick_portal();
         self.clouds.tick(self.seasons.time);
@@ -1097,6 +1106,8 @@ impl Sim {
         let activators = self.scheduled_blocks();
         self.update_rubyglass_weight(&mut events);
         self.grow_random_blocks();
+        self.weather_manager
+            .update_day(self.seasons.time, &mut self.drop_rng);
         self.tick_machines();
         // Items emitted by a pulse enter the next basket collection pass.
         for p in activators {
@@ -1225,47 +1236,4 @@ impl Sim {
             }
         }
     }
-}
-
-pub(crate) fn spread_paths(
-    p: BlockPos,
-    radius: u8,
-    open: impl Fn(BlockPos) -> bool,
-    drain: impl Fn(BlockPos) -> bool,
-) -> u8 {
-    if radius == 0 {
-        return 0;
-    }
-    let mut visited = BTreeSet::from([p]);
-    let mut frontier = std::collections::BTreeMap::from([(p, 0u8)]);
-    let mut adjacent = 0;
-    for distance in 1..=radius {
-        let mut next = std::collections::BTreeMap::new();
-        for (from, path) in frontier {
-            for (i, dir) in Direction::HORIZONTAL.into_iter().enumerate() {
-                let q = from.offset(dir);
-                if visited.contains(&q) || !open(q) {
-                    continue;
-                }
-                let mask = if distance == 1 { 1 << i } else { path };
-                *next.entry(q).or_insert(0u8) |= mask;
-                if distance == 1 {
-                    adjacent |= mask;
-                }
-            }
-        }
-        let mut drains = 0;
-        for (&q, &path) in &next {
-            let down = q.offset(Direction::Down);
-            if drain(down) {
-                drains |= path;
-            }
-        }
-        if drains != 0 {
-            return drains;
-        }
-        visited.extend(next.keys().copied());
-        frontier = next;
-    }
-    adjacent
 }

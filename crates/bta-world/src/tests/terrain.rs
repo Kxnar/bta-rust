@@ -223,3 +223,19 @@ fn population_is_independent_of_chunk_request_order() {
     assert_ne!(base.sections, left.sections);
     assert_eq!(another.generate(-1, 0).sections, base.sections);
 }
+#[test]
+fn high_blocks_keep_the_column_biome() {
+    // GEN-18: air-only sections are omitted, so a new one takes its biomes from the column.
+    use crate::{BlockPos, ChunkPos, World, WorldType};
+    for kind in [WorldType::OverworldDefault, WorldType::NetherBeta173] {
+        let mut world = World::new(12345, kind);
+        world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+        let at = |x, y| BlockPos { x, y, z: 7 };
+        let biome = world.biome_at(at(7, 4)).map(str::to_owned);
+        assert!(biome.is_some());
+        assert_eq!(world.biome_at(at(7, 200)), biome.as_deref());
+        world.set_block(at(7, 200), 190, 0);
+        assert_eq!(world.biome_at(at(7, 200)), biome.as_deref());
+        assert_eq!(world.biome_at(at(8, 200)), world.biome_at(at(8, 4)));
+    }
+}

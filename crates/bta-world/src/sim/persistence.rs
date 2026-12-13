@@ -163,7 +163,7 @@ impl Sim {
         world.set_block_table(self.world.blocks.clone());
         world.ensure_chunk(column(destination.position))?;
         let kind = world.generator.world_type;
-        let mut weather = WeatherManager::new(world.generator.seed, kind);
+        let mut weather = WeatherManager::new(kind);
         weather.restore(&world.storage.as_ref().unwrap().dimension.weather);
         self.cart_screen = None;
         self.mounted = None;
@@ -174,6 +174,7 @@ impl Sim {
         self.player.fall_distance = 0.;
         self.seasons = kind.season_config().state(self.seasons.time);
         self.weather_manager = weather;
+        self.lightning.clear();
         self.dimension = dimension;
         // Minecraft.usePortal keeps the player's portal timers; only the
         // pending request is consumed.

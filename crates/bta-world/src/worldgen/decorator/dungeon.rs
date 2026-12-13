@@ -50,7 +50,7 @@ fn chest(r: &mut JavaRandom, pos: BlockPos) -> Tag {
     Container::Chest(slots).encode(pos, None)
 }
 fn solid(id: u16) -> bool {
-    !matches!(id,AIR | 270..=273 | 310..=345 | SUGARCANE | OVERLAY_PEBBLES)
+    traits::has(id, traits::SOLID)
 }
 pub(super) fn chest_direction(c: &Area, p: IVec3) -> u8 {
     let west = solid(get(c, p - IVec3::X));
@@ -94,10 +94,9 @@ pub(super) fn place(c: &mut Area, r: &mut JavaRandom, p: IVec3, walls: u16, floo
                 let q = p + IVec3::new(x, y, z);
                 if (x.abs() < rx + 1 && z.abs() < rz + 1 && y >= 0) || !solid(get(c, q - IVec3::Y))
                 {
-                    set(c, q, AIR);
+                    c.set_notify(q, AIR);
                 } else if solid(get(c, q)) {
-                    set(
-                        c,
+                    c.set_notify(
                         q,
                         if y == -1 && r.next_int_bounded(4) != 0 {
                             floor
@@ -119,13 +118,13 @@ pub(super) fn place(c: &mut Area, r: &mut JavaRandom, p: IVec3, walls: u16, floo
             if get(c, q) != AIR || neighbors(q).filter(|&v| solid(get(c, v))).count() != 1 {
                 continue;
             }
-            c.put(q, CHEST_PLANKS_OAK, chest_direction(c, q));
+            c.put_notify(q, CHEST_PLANKS_OAK, chest_direction(c, q));
             let pos = c.world_pos(q);
             c.tile_entity(q, CHEST_PLANKS_OAK, chest(r, pos));
             break;
         }
     }
-    set(c, p, 640);
+    c.set_notify(p, 640);
     let roll = r.next_double() * 4.;
     let mob = if roll <= 1. {
         "minecraft:skeleton"

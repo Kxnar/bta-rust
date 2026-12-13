@@ -60,16 +60,16 @@ impl Weather {
         }
     }
     pub(crate) fn precipitation_at(self, world: &World, position: BlockPos) -> Option<Self> {
-        if !matches!(
-            self,
-            Self::Rain | Self::Snow | Self::Storm | Self::WinterSnow | Self::BloodRain
-        ) {
+        if !self.is_precipitation() {
             return None;
         }
         if position.y < world.height(position.x, position.z)? {
             return None;
         }
-        let biome = world.biome_at(position)?;
+        self.falls_in(world.biome_at(position)?)
+    }
+    /// What falls in `biome`, or `None` where `Biome.blockedWeathers` lists this weather.
+    fn falls_in(self, biome: &str) -> Option<Self> {
         let blocks_ordinary = biome.starts_with("minecraft:nether.")
             || matches!(
                 biome,
@@ -85,6 +85,16 @@ impl Weather {
             return None;
         }
         self.precipitation(biome)
+    }
+    fn is_precipitation(self) -> bool {
+        matches!(
+            self,
+            Self::Rain | Self::Snow | Self::Storm | Self::WinterSnow | Self::BloodRain
+        )
+    }
+    /// `Weather.isMobDaylightSpawnAllowed`.
+    pub(crate) fn mob_daylight_spawns(self) -> bool {
+        matches!(self, Self::Storm | Self::BloodRain)
     }
     pub(crate) fn modify_sky_color(self, sky: [f32; 3], strength: f32) -> [f32; 3] {
         let [r, g, b] = sky;
@@ -134,10 +144,7 @@ pub struct WeatherSnapshot {
     pub duration: i64,
     pub intensity: f32,
     pub power: f32,
-    pub(crate) lightning_flash: u8,
     pub(crate) rainbow_ticks: u16,
-    /// Strike location for the tick on which a bolt is spawned.
-    pub lightning_strike: Option<BlockPos>,
 }
 impl WeatherSnapshot {
     pub fn strength(self) -> f32 {
@@ -149,14 +156,12 @@ impl WeatherSnapshot {
 }
 pub struct WeatherManager {
     state: WeatherSnapshot,
-    rng: JavaRandom,
     initial: bool,
-    environment_lcg: i32,
     rainbow_day: i64,
     can_have_rainbow: bool,
 }
 impl WeatherManager {
-    pub fn new(seed: i64, kind: WorldType) -> Self {
+    pub fn new(kind: WorldType) -> Self {
         Self {
             state: WeatherSnapshot {
                 current: Weather::default_for(kind),
@@ -164,13 +169,9 @@ impl WeatherManager {
                 duration: 24000,
                 intensity: 1.,
                 power: 1.,
-                lightning_flash: 0,
                 rainbow_ticks: 0,
-                lightning_strike: None,
             },
-            rng: JavaRandom::new(seed),
             initial: true,
-            environment_lcg: JavaRandom::new(seed).next_int(),
             rainbow_day: 0,
             can_have_rainbow: true,
         }
@@ -195,16 +196,18 @@ impl WeatherManager {
         weather: Weather,
         duration: Option<i64>,
         power: Option<f32>,
+        rng: &mut JavaRandom,
     ) {
-        let duration = duration.unwrap_or_else(|| self.duration());
-        let power = power.unwrap_or_else(|| self.rng.next_float() * 0.5 + 0.5);
+        let duration = duration.unwrap_or_else(|| random_duration(rng));
+        let power = power.unwrap_or_else(|| random_power(rng));
         self.override_weather(weather, duration, power);
     }
     pub(crate) fn restore(&mut self, saved: &SavedWeather) {
         if let Some(current) = Weather::from_id(saved.current_id) {
             self.override_weather(current, saved.duration, saved.power);
             self.state.next = Weather::from_id(saved.next_id);
-            self.state.intensity = saved.intensity.clamp(0., 1.);
+            // The constructor Java loads through ignores the saved intensity.
+            self.state.intensity = if self.state.next.is_some() { 0. } else { 1. };
         }
     }
     pub(crate) fn saved(&self) -> SavedWeather {
@@ -220,16 +223,13 @@ impl WeatherManager {
             power: self.state.power,
         }
     }
-    fn duration(&mut self) -> i64 {
-        (self.rng.next_float() * 36000. + 6000.) as i64
-    }
-    pub fn tick(&mut self, kind: WorldType, season: Season, cycling: bool) {
-        self.state.rainbow_ticks = self.state.rainbow_ticks.saturating_sub(1);
-        if kind.is_nether() {
+    /// `WeatherManager.tick`, drawing from the shared `World.rand`.
+    pub fn tick(&mut self, kind: WorldType, season: Season, cycling: bool, rng: &mut JavaRandom) {
+        if kind.has_ceiling() {
             return;
         }
         if self.initial {
-            self.state.duration = self.duration();
+            self.state.duration = random_duration(rng);
             self.initial = false;
         }
         if let Some(next) = self.state.next {
@@ -237,15 +237,18 @@ impl WeatherManager {
             if self.state.intensity < 0.5
                 && self.can_have_rainbow
                 && self.state.rainbow_ticks == 0
-                && matches!(self.state.current, Weather::Rain | Weather::Storm)
-                && matches!(next, Weather::Clear | Weather::Fog | Weather::WoodsClear)
+                && matches!(
+                    self.state.current,
+                    Weather::Rain | Weather::Storm | Weather::BloodRain
+                )
+                && !next.is_precipitation()
             {
-                self.state.rainbow_ticks = (600 + self.rng.next_int_bounded(1800)) as u16;
+                self.state.rainbow_ticks = (600 + rng.next_int_bounded(1800)) as u16;
             }
             if self.state.intensity == 0. {
                 self.state.current = next;
                 self.state.next = None;
-                self.state.power = self.rng.next_float() * 0.5 + 0.5;
+                self.state.power = random_power(rng);
             }
         } else {
             self.state.intensity = (self.state.intensity + 0.002).min(1.);
@@ -274,7 +277,7 @@ impl WeatherManager {
                     (_, Season::Fall) => &[(Rain, 0.2), (Storm, 0.05), (Fog, 0.5)],
                     (_, Season::Winter) => &[(Snow, 0.5), (Fog, 0.25)],
                 };
-                let roll = self.rng.next_float();
+                let roll = rng.next_float();
                 let mut cumulative = 0.;
                 choices
                     .iter()
@@ -285,168 +288,267 @@ impl WeatherManager {
                     .map_or(default, |entry| entry.0)
             };
             self.state.next = Some(next);
-            self.state.duration = self.duration();
+            self.state.duration = random_duration(rng);
         }
     }
-    pub(crate) fn update_day(&mut self, time: i64) {
+    /// `World.updateSeasonAndLight` rolls each day's rainbow chance; the tick then
+    /// ends by counting the rainbow down.
+    pub(crate) fn update_day(&mut self, time: i64, rng: &mut JavaRandom) {
         let day = time / 24000;
         if day != self.rainbow_day {
             self.rainbow_day = day;
-            self.can_have_rainbow = self.rng.next_int_bounded(3) == 0;
+            self.can_have_rainbow = rng.next_int_bounded(3) == 0;
         }
+        self.state.rainbow_ticks = self.state.rainbow_ticks.saturating_sub(1);
     }
-    pub(crate) fn environmental_tick(
-        &mut self,
-        world: &mut crate::World,
-        season: Season,
-        entities: &crate::entities::Entities,
-        player: crate::Aabb,
-    ) {
-        self.state.lightning_flash = self.state.lightning_flash.saturating_sub(1);
-        self.state.lightning_strike = None;
-        if world.generator.world_type.is_nether() {
-            return;
-        }
-        let mut loaded: Vec<_> = world.loaded_chunks().collect();
-        loaded.sort_unstable();
-        for pos in loaded {
-            self.environment_lcg = self
-                .environment_lcg
-                .wrapping_mul(3)
-                .wrapping_add(1013904223);
-            let column = self.environment_lcg >> 2;
-            let x = pos.x.wrapping_mul(16).wrapping_add(column & 15);
-            let z = pos.z.wrapping_mul(16).wrapping_add((column / 256) & 15);
-            if matches!(self.state.current, Weather::Snow | Weather::WinterSnow) {
-                snow_column(
-                    world,
-                    self.state,
-                    &mut self.rng,
-                    x,
-                    z,
-                    season == Season::Winter,
-                );
-                continue;
-            }
-            if season != Season::Winter && self.rng.next_int_bounded(4) == 0 {
-                clear_snow_column(world, x, z);
-            }
-            if self.state.current != Weather::Storm {
-                continue;
-            }
-            let chance = (100000. * (1. / self.state.power)) as i32;
-            if self.rng.next_int_bounded(chance.max(1)) != 0 {
-                continue;
-            }
-            let mobs: Vec<_> = entities.mob_bounds().chain([player]).collect();
-            if let Some(target) = lightning_target(world, &mut self.rng, x, z, &mobs) {
-                self.state.lightning_strike = Some(target);
-                self.state.lightning_flash = 2;
-            }
-        }
+    /// The weather a chunk decorated now is settled under, if there is any.
+    pub fn load_weather(&self, season: Season) -> Option<LoadWeather> {
+        self.active_weather().map(|weather| LoadWeather {
+            weather,
+            power: self.state.power,
+            clean_up: clears_snow(season),
+        })
     }
 }
 
-fn clear_snow_column(world: &mut crate::World, x: i32, z: i32) {
+/// `getRandomWeatherDuration`.
+fn random_duration(rng: &mut JavaRandom) -> i64 {
+    (rng.next_float() * 36000. + 6000.) as i64
+}
+/// `getRandomWeatherPower`.
+fn random_power(rng: &mut JavaRandom) -> f32 {
+    rng.next_float() * 0.5 + 0.5
+}
+
+/// `LAYER_SNOW` data bit set on snow a player placed (`MASK_PERMANENT`).
+const PERMANENT_SNOW: u8 = 0x80;
+
+/// `Season.letWeatherCleanUpSnow`: every overworld season but winter, which is also
+/// the only one with `hasDeeperSnow`.
+fn clears_snow(season: Season) -> bool {
+    season != Season::Winter
+}
+
+/// `BiomeTags.HAS_SURFACE_SNOW`.
+fn has_surface_snow(biome: Option<&str>) -> bool {
+    matches!(
+        biome,
+        Some(
+            "minecraft:overworld.taiga"
+                | "minecraft:overworld.tundra"
+                | "minecraft:overworld.glacier"
+                | "minecraft:overworld.legacy.taiga"
+                | "minecraft:overworld.legacy.tundra"
+        )
+    )
+}
+
+/// `Weather.doEnvironmentUpdate` for one column. Returns the column's strike
+/// target when a storm calls down lightning.
+pub fn environment_update(
+    world: &mut World,
+    state: WeatherSnapshot,
+    season: Season,
+    rng: &mut JavaRandom,
+    (x, z): (i32, i32),
+    mobs: impl FnOnce() -> Vec<crate::Aabb>,
+) -> Option<BlockPos> {
+    if matches!(state.current, Weather::Snow | Weather::WinterSnow) {
+        snow_column(world, state, rng, x, z, season);
+        return None;
+    }
+    if clears_snow(season) && rng.next_int_bounded(4) == 0 {
+        clear_snow_column(world, x, z);
+    }
+    if !matches!(state.current, Weather::Storm | Weather::BloodRain)
+        || rng.next_int_bounded(((100000. * (1. / state.power)) as i32).max(1)) != 0
+    {
+        return None;
+    }
+    lightning_target(world, state.current, rng, x, z, &mobs())
+}
+
+fn clear_snow_column(world: &mut World, x: i32, z: i32) {
     use crate::{Direction, ids::*};
     let Some(y) = world.height(x, z) else {
         return;
     };
     let p = BlockPos { x, y, z };
-    let snowy = matches!(
-        world.biome_at(p),
-        Some(
-            "minecraft:overworld.taiga"
-                | "minecraft:overworld.tundra"
-                | "minecraft:overworld.glacier"
-        )
-    );
     if world.block(p) == LAYER_SNOW {
         let depth = world.meta(p);
-        if depth & 8 != 0 {
+        if depth & PERMANENT_SNOW != 0 {
             return;
         }
         if depth > 0 {
-            world.set_block(p, LAYER_SNOW, depth - 1);
-        } else if !snowy {
+            world.set_metadata_without_neighbor_updates(p, depth - 1);
+        } else if !has_surface_snow(world.biome_at(p)) {
             world.set_block(p, AIR, 0);
         }
-    } else if !snowy && world.block(p.offset(Direction::Down)) == ICE {
+    } else if world.block(p.offset(Direction::Down)) == ICE && !has_surface_snow(world.biome_at(p))
+    {
         world.set_block(p.offset(Direction::Down), FLUID_WATER_STILL, 0);
     }
 }
 
+/// `WeatherSnow.doEnvironmentUpdate`.
 fn snow_column(
-    world: &mut crate::World,
+    world: &mut World,
     state: WeatherSnapshot,
     rng: &mut JavaRandom,
     x: i32,
     z: i32,
-    deep: bool,
+    season: Season,
 ) {
     use crate::{Direction, ids::*};
-    let chance = (64. * (1. / state.power)) as i32;
-    let accumulate = rng.next_int_bounded(if deep { chance / 2 } else { chance }) == 0;
+    let mut chance = (64. * (1. / state.power)) as i32;
+    if !clears_snow(season) {
+        chance /= 2;
+    }
+    let snow = rng.next_int_bounded(chance.max(1)) == 0;
     if state.power <= 0.6 {
         return;
     }
-    let Some(mut y) = world.height(x, z) else {
+    let Some(y) = world.top_surface(x, z) else {
         return;
     };
-    // findTopSolidBlock includes water and glass, and skips plants and snow layers.
-    while y < 256 {
-        let b = world.block(BlockPos { x, y, z });
-        if b == LAYER_SNOW || (!world.blocks.is_solid(b) && !world.blocks.is_liquid(b)) {
-            break;
-        }
-        y += 1;
-    }
     let p = BlockPos { x, y, z };
-    if world
-        .biome_at(p)
-        .is_none_or(|b| state.current.precipitation(b).is_none())
-        || y <= 0
-        || y >= 256
+    let biome = world.biome_at(p);
+    if y > 255
+        || biome.is_none_or(|b| state.current.falls_in(b).is_none())
         || world.packed_light(p) & 15 >= 10
     {
         return;
     }
+    let deeper = !clears_snow(season) || biome == Some("minecraft:overworld.glacier");
     let below = p.offset(Direction::Down);
     let ground = world.block(below);
     let block = world.block(p);
-    if block == AIR && world.blocks.is_solid(ground) && ground != ICE {
-        if accumulate {
+    if block == AIR
+        && ground != AIR
+        && ground != ICE
+        && crate::sim::has_layer_support(world, p, LAYER_SNOW)
+    {
+        if snow {
             world.set_block(p, LAYER_SNOW, 0);
         }
-    } else if block == LAYER_SNOW
-        && (deep || world.biome_at(p) == Some("minecraft:overworld.glacier"))
-    {
+    } else if block == LAYER_SNOW && deeper {
+        // `BlockLogicLayerSnow.accumulate`; permanent layers read as full.
         let depth = world.meta(p);
-        if accumulate
+        if snow
             && depth < 6
             && Direction::HORIZONTAL.into_iter().all(|d| {
                 let q = p.offset(d);
-                world.blocks.is_opaque(world.block(q))
-                    || (world.block(q) == LAYER_SNOW && world.meta(q) >= depth)
+                let side = world.block(q);
+                world.blocks.is_opaque(side) || (side == LAYER_SNOW && world.meta(q) >= depth)
             })
         {
-            world.set_block(p, LAYER_SNOW, depth + 1);
+            world.set_metadata_without_neighbor_updates(p, depth + 1);
         }
     } else if ground == FLUID_WATER_STILL
         && world.meta(below) == 0
         && rng.next_float() < state.strength()
         && Direction::HORIZONTAL.into_iter().any(|d| {
-            let b = world.block(below.offset(d));
-            b == ICE || world.blocks.is_opaque(b)
+            let side = world.block(below.offset(d));
+            side == ICE || world.blocks.is_opaque(side)
         })
     {
         world.set_block(below, ICE, 0);
     }
 }
 
+/// `BlockLogicLayerSnow.updateTick`: strong block light melts weather snow, and so
+/// does a season that clears it outside the snowy biomes.
+pub fn snow_layer_melts(world: &World, p: BlockPos, season: Season) -> bool {
+    world.meta(p) & PERMANENT_SNOW == 0
+        && (world.packed_light(p) & 15 > 11
+            || (clears_snow(season) && !has_surface_snow(world.biome_at(p))))
+}
+
+/// Weather state `doChunkLoadEffect` reads when a chunk is decorated.
+#[derive(Clone, Copy)]
+pub struct LoadWeather {
+    weather: Weather,
+    power: f32,
+    clean_up: bool,
+}
+impl LoadWeather {
+    /// `Weather.doChunkLoadEffect`: settle snow and ice over a chunk right after its
+    /// decoration. The writes are raw, without notifications or light updates.
+    pub fn settle(self, world: &mut World, chunk: crate::ChunkPos) {
+        let snowing = matches!(self.weather, Weather::Snow | Weather::WinterSnow);
+        if if snowing {
+            self.power <= 0.6
+        } else {
+            !self.clean_up
+        } {
+            return;
+        }
+        for x in 0..16 {
+            for z in 0..16 {
+                let (x, z) = (chunk.x * 16 + x, chunk.z * 16 + z);
+                if snowing {
+                    self.settle_snow(world, x, z);
+                } else {
+                    thaw_column(world, x, z);
+                }
+            }
+        }
+    }
+    fn settle_snow(self, world: &mut World, x: i32, z: i32) {
+        use crate::{Direction, ids::*};
+        let Some(y) = world.top_surface(x, z).filter(|&y| y < 256) else {
+            return;
+        };
+        let p = BlockPos { x, y, z };
+        if world
+            .biome_at(p)
+            .is_none_or(|b| self.weather.falls_in(b).is_none())
+            || world.packed_light(p) & 15 >= 10
+        {
+            return;
+        }
+        let below = p.offset(Direction::Down);
+        let ground = world.block(below);
+        if world.block(p) == AIR
+            && ground != ICE
+            && crate::sim::has_layer_support(world, p, LAYER_SNOW)
+        {
+            world.set_block_raw(p, LAYER_SNOW);
+        } else if ground == FLUID_WATER_STILL && world.meta(below) == 0 {
+            world.set_block_raw(below, ICE);
+            let deep = below.offset(Direction::Down);
+            if world.block(deep) == FLUID_WATER_STILL {
+                world.set_block_raw(deep, FLUID_WATER_FLOWING);
+            }
+        }
+    }
+}
+
+fn thaw_column(world: &mut World, x: i32, z: i32) {
+    use crate::{Direction, ids::*};
+    let Some(y) = world.height(x, z).filter(|&y| y != 0) else {
+        return;
+    };
+    let p = BlockPos { x, y, z };
+    let below = p.offset(Direction::Down);
+    if world.block(p) == LAYER_SNOW {
+        if world.meta(p) & PERMANENT_SNOW != 0 {
+            return;
+        }
+        if !has_surface_snow(world.biome_at(p)) {
+            world.set_block_raw(p, AIR);
+        }
+        world.set_metadata_without_neighbor_updates(p, 0);
+    } else if world.block(below) == ICE && !has_surface_snow(world.biome_at(p)) {
+        world.set_block_raw(below, FLUID_WATER_STILL);
+        world.set_metadata_without_neighbor_updates(below, 0);
+    }
+}
+
 /// Search the exposed columns used by WeatherStorm, preserving Java's tie order.
 pub fn lightning_target(
-    world: &crate::World,
+    world: &World,
+    weather: Weather,
     rng: &mut JavaRandom,
     x: i32,
     z: i32,
@@ -464,7 +566,7 @@ pub fn lightning_target(
             let p = BlockPos { x, y, z };
             if world
                 .biome_at(p)
-                .is_none_or(|b| Weather::Storm.precipitation(b).is_none())
+                .is_none_or(|b| weather.falls_in(b).is_none())
             {
                 continue;
             }

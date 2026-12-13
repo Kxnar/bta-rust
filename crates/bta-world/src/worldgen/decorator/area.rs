@@ -5,6 +5,7 @@ use crate::{ChunkPos, WorldGenerator};
 use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use std::{
+    cell::OnceCell,
     collections::VecDeque,
     sync::{Arc, OnceLock},
 };
@@ -50,10 +51,31 @@ fn overlay_key(tile: usize, x: usize, y: usize, z: usize) -> u32 {
     ((tile as u32) << 16) | ((y as u32) << 8) | ((z as u32) << 4) | (x as u32)
 }
 
+/// Skylight columns saved by `Chunk.recalcHeight`. Java queues its other light updates, so
+/// decoration reads these values until the world tick ends.
+#[derive(Default)]
+pub(crate) struct SavedSky {
+    /// Chunks published during this tick, which still hold their generated skylight.
+    pub(crate) fresh: rustc_hash::FxHashSet<(i32, i32)>,
+    index: FxHashMap<(i32, i32), u32>,
+    columns: Vec<[u8; 256]>,
+}
+impl SavedSky {
+    pub(crate) fn clear(&mut self) {
+        self.fresh.clear();
+        self.index.clear();
+        self.columns.clear();
+    }
+}
+
+const UNCHANGED: i16 = i16::MIN;
+
 pub(super) struct Area<'w> {
     pub(super) swamp_seeds: VecDeque<i64>,
     pub(super) world_type: crate::WorldType,
-    tiles: Vec<Arc<ChunkData>>,
+    /// Outer tiles are read on first use, since few features reach them.
+    tiles: Vec<OnceCell<Arc<ChunkData>>>,
+    center: ChunkPos,
     side: i32,
     pub(super) generator: Option<WorldGenerator>,
     /// Sparse per-owner overlay edits so decoration never deep-clones 264 KiB `ChunkData`s.
@@ -71,15 +93,21 @@ pub(super) struct Area<'w> {
     // Only changes to the center (requested) chunk are committed to it.
     tile_entities: Vec<(IVec3, u16, bta_core::nbt::NbtTag)>,
     writes: Vec<(usize, usize, usize, u16, u16, u8)>,
-    /// Highest Y modified in the current owner overlay for fast `surface_y` lookup.
-    max_overlay_y: i32,
+    /// `Chunk.heightMap` columns changed by a write. `UNCHANGED` columns use their tile.
+    heights: Vec<i16>,
+    sky: SavedSky,
 }
 impl<'w> Area<'w> {
     pub(super) fn new(tiles: [Arc<ChunkData>; 9]) -> Self {
+        let center = ChunkPos {
+            x: tiles[4].x_pos,
+            z: tiles[4].z_pos,
+        };
         Self {
             swamp_seeds: VecDeque::new(),
             world_type: crate::WorldType::OverworldDefault,
-            tiles: Vec::from(tiles),
+            tiles: tiles.into_iter().map(OnceCell::from).collect(),
+            center,
             side: 3,
             generator: None,
             immediate_updates: true,
@@ -93,7 +121,8 @@ impl<'w> Area<'w> {
             live_world: None,
             tile_entities: Vec::new(),
             writes: Vec::with_capacity(512),
-            max_overlay_y: 0,
+            heights: vec![UNCHANGED; 9 * 256],
+            sky: SavedSky::default(),
         }
     }
     /// Labyrinth corridors and Nether pillars may extend past the usual four population tiles.
@@ -103,12 +132,22 @@ impl<'w> Area<'w> {
 
     /// Labyrinth corridors can continue across several chunks before they turn back.
     pub(super) fn include_structure_position(&mut self, p: IVec3) {
+        self.include_margin(p, 1);
+    }
+
+    /// Extend the view until it holds every column within `margin` of a position.
+    pub(super) fn include_margin(&mut self, p: IVec3, margin: i32) {
         let v = self.origin + p;
         let limit = self.side * 16;
-        let needed = [1 - v.x, 1 - v.z, v.x + 2 - limit, v.z + 2 - limit]
-            .into_iter()
-            .max()
-            .unwrap_or(0);
+        let needed = [
+            margin - v.x,
+            margin - v.z,
+            v.x + margin + 1 - limit,
+            v.z + margin + 1 - limit,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
         if needed > 0 {
             self.expand_to_size(self.side + 2 * ((needed + 15) / 16));
         }
@@ -119,51 +158,65 @@ impl<'w> Area<'w> {
         if side <= old_side {
             return;
         }
-        let Some(generator) = &self.generator else {
+        if self.generator.is_none() {
             return;
-        };
-        let center = &self.tiles[self.tiles.len() / 2];
+        }
         let pad = (side - old_side) / 2;
-        let existing = pad..pad + old_side;
-        let tiles = (0..side * side)
-            .map(|i| {
-                let x = i % side;
-                let z = i / side;
-                if existing.contains(&x) && existing.contains(&z) {
-                    return self.tiles[(x - pad + old_side * (z - pad)) as usize].clone();
-                }
-                let pos = ChunkPos {
-                    x: center.x_pos.wrapping_add(x - side / 2),
-                    z: center.z_pos.wrapping_add(z - side / 2),
-                };
-                if let Some(world) = self.live_world {
-                    // Do not replace an already populated neighbor with pristine terrain.
-                    if let Some(chunk) = world.population_snapshot(pos) {
-                        return Arc::new(chunk);
-                    }
-                }
-                generator.base_cache.sample(generator, pos)
-            })
-            .collect();
+        let remap = |key: u32| {
+            let old = key >> 16;
+            let old_side = old_side as u32;
+            let pad = pad as u32;
+            let new = pad + old % old_side + side as u32 * (pad + old / old_side);
+            (new << 16) | (key & 0xffff)
+        };
         self.overlay = self
             .overlay
             .drain()
-            .map(|(key, id)| {
-                let old = key >> 16;
-                let old_side = old_side as u32;
-                let pad = pad as u32;
-                let new = pad + old % old_side + side as u32 * (pad + old / old_side);
-                ((new << 16) | (key & 0xffff), id)
-            })
+            .map(|(key, id)| (remap(key), id))
             .collect();
+        let mut heights = vec![UNCHANGED; (side * side) as usize * 256];
+        for (old, columns) in self.heights.as_chunks::<256>().0.iter().enumerate() {
+            let start = (remap((old as u32) << 16) >> 16) as usize * 256;
+            heights[start..start + 256].copy_from_slice(columns);
+        }
+        self.heights = heights;
+        let mut tiles: Vec<_> = (0..side * side).map(|_| OnceCell::new()).collect();
+        for (old, tile) in std::mem::take(&mut self.tiles).into_iter().enumerate() {
+            tiles[(remap((old as u32) << 16) >> 16) as usize] = tile;
+        }
         self.tiles = tiles;
         self.side = side;
         self.origin += IVec3::new(pad * 16, 0, pad * 16);
     }
-    /// Feature bounds: the classic 32x32 population window, or every loaded
-    /// neighbor tile while a streamed owner decorates.
+    fn tile_pos(&self, i: usize) -> ChunkPos {
+        let (i, side) = (i as i32, self.side);
+        ChunkPos {
+            x: self.center.x.wrapping_add(i % side - side / 2),
+            z: self.center.z.wrapping_add(i / side - side / 2),
+        }
+    }
+    #[inline]
+    fn tile(&self, i: usize) -> &ChunkData {
+        self.tiles[i].get_or_init(|| {
+            let pos = self.tile_pos(i);
+            // Do not replace an already populated neighbor with pristine terrain.
+            if let Some(chunk) = self.live_world.and_then(|w| w.population_snapshot(pos)) {
+                return Arc::new(chunk);
+            }
+            let generator = self.generator.as_ref().unwrap();
+            generator.base_cache.sample(generator, pos)
+        })
+    }
+    fn column_height(&self, column: usize) -> i32 {
+        i32::from(match self.heights[column] {
+            UNCHANGED => self.tile(column / 256).height_map[column & 255],
+            height => height,
+        })
+    }
+    /// Feature bounds: every tile in view when missing ones can be generated, or the
+    /// classic 32x32 population window.
     pub(super) fn in_view(&self, p: IVec3) -> bool {
-        if self.live_world.is_some() {
+        if self.has_neighbors() {
             self.locate(p).is_some()
         } else {
             super::inside(p)
@@ -172,20 +225,25 @@ impl<'w> Area<'w> {
     /// World.scheduleBlockUpdate while scheduledUpdatesAreImmediate: a position
     /// ticks once per world tick, and only when every chunk within eight blocks
     /// is loaded. Otherwise the block stays exactly as placed.
-    fn immediate_tick(&mut self, p: IVec3, id: u16) -> bool {
+    pub(super) fn immediate_tick(&mut self, p: IVec3, id: u16) -> bool {
         let pos = self.world_pos(p);
         if self.immediate_ticks.contains(&(pos, id)) {
             return false;
         }
-        if let Some(world) = self.live_world {
-            let loaded = ((pos.x - 8) >> 4..=(pos.x + 8) >> 4).all(|x| {
-                ((pos.z - 8) >> 4..=(pos.z + 8) >> 4).all(|z| world.has_chunk(ChunkPos { x, z }))
-            });
-            if !loaded {
-                return false;
-            }
+        if !self.neighborhood_loaded(p, 8) {
+            return false;
         }
         self.immediate_ticks.insert((pos, id))
+    }
+    /// Springs and pillars tick their fluid themselves, which also ends immediate updates
+    /// for the remaining features of this owner.
+    pub(super) fn spring_tick(&mut self, p: IVec3, fluid: u16) {
+        self.immediate_updates = true;
+        self.flow(p, fluid);
+        self.immediate_updates = false;
+    }
+    pub(super) fn has_neighbors(&self) -> bool {
+        self.live_world.is_some() || self.generator.is_some()
     }
     pub(super) fn has_live_neighbors(&self) -> bool {
         self.live_world.is_some()
@@ -193,11 +251,11 @@ impl<'w> Area<'w> {
 
     pub(super) fn already_populated(&self, dx: i32, dz: i32) -> bool {
         let tile = self.side / 2 + dx + (self.side / 2 + dz) * self.side;
-        self.tiles[tile as usize].terrain_populated
+        self.tile(tile as usize).terrain_populated
     }
 
     #[inline]
-    fn locate(&self, p: IVec3) -> Option<(usize, usize, usize, usize)> {
+    pub(super) fn locate(&self, p: IVec3) -> Option<(usize, usize, usize, usize)> {
         if self.side == 3
             && self.live_world.is_none()
             && !self.world_type.is_nether()
@@ -226,13 +284,13 @@ impl<'w> Area<'w> {
         if let Some(&(id, _)) = self.overlay.get(&overlay_key(i, x, y, z)) {
             return id;
         }
-        self.tiles[i].get_block(x, y, z)
+        self.tile(i).get_block(x, y, z)
     }
     pub(super) fn meta(&self, p: IVec3) -> u8 {
         self.locate(p).map_or(0, |(i, x, y, z)| {
             self.overlay.get(&overlay_key(i, x, y, z)).map_or_else(
                 || {
-                    self.tiles[i].sections[y / 16]
+                    self.tile(i).sections[y / 16]
                         .as_ref()
                         .map_or(0, |s| s.get_meta(x, y % 16, z))
                 },
@@ -240,336 +298,166 @@ impl<'w> Area<'w> {
             )
         })
     }
-    #[inline]
-    pub(crate) fn put(&mut self, p: IVec3, id: u16, meta: u8) {
-        let modern = self.world_type.shared_overworld_population();
-        let decay = self.world_type.uses_retro_surface()
-            || matches!(
-                self.world_type,
-                crate::WorldType::OverworldBeta173 | crate::WorldType::OverworldSkyblock
-            )
-            || (modern && !self.disable_leaf_decay);
-        let previous = self.block(p);
-        // Java marks a wider canopy neighborhood when a removed block was a log.
-        let decay_radius = if modern && previous != id && matches!(previous, 280..=287) {
-            4
-        } else if decay
-            && matches!(previous, 290..=300)
-            && (previous != id || (!modern && self.meta(p) != meta))
-        {
-            1
-        } else {
-            0
-        };
-        let meta = if self.world_type.is_nether()
-            && matches!(id, 801 | 1092 | 1025 | 630 | 634)
-            && self.locate(p).is_some()
-            && previous != id
-        {
-            match id {
-                801 | 1092 => {
-                    self.callback_rng.next_int_bounded(5);
-                    self.callback_rng.next_int_bounded(5);
-                    meta
-                }
-                1025 if self.block(p - IVec3::Y) == 1025 => {
-                    self.callback_rng.next_int_bounded(4) as u8
-                }
-                630 | 634 if self.immediate_updates && self.immediate_tick(p, id) => {
-                    let age = self.callback_rng.next_int_bounded(3) / 2;
-                    let soil = self.block(p - IVec3::Y);
-                    if nether::infinite_burn(soil, id) {
-                        for bound in [300, 300, 250, 250, 300, 300] {
-                            self.callback_rng.next_int_bounded(bound);
-                        }
-                    }
-                    age as u8
-                }
-                _ => meta,
-            }
-        } else {
-            meta
-        };
-        self.write(p, id, meta);
-        if id == 1025 {
-            let tag = bta_core::nbt::NbtTag::Compound(entity(
-                "minecraft:thermal_vent",
-                self.world_pos(p),
-            ));
-            self.tile_entity(p, id, tag);
-        }
-        if decay_radius > 0 && (!modern || self.leaf_neighborhood_loaded(p, decay_radius + 1)) {
-            for x in -decay_radius..=decay_radius {
-                for y in -decay_radius..=decay_radius {
-                    for z in -decay_radius..=decay_radius {
-                        let q = p + IVec3::new(x, y, z);
-                        let leaf = self.block(q);
-                        if matches!(leaf, 290..=300) {
-                            let meta = self.meta(q);
-                            if meta & (if modern { 9 } else { 8 }) == 0 {
-                                self.write(q, leaf, meta | 8);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    fn leaf_neighborhood_loaded(&self, p: IVec3, radius: i32) -> bool {
+    pub(super) fn neighborhood_loaded(&self, p: IVec3, radius: i32) -> bool {
         self.live_world.is_none_or(|world| {
             let pos = self.world_pos(p);
             ((pos.x - radius) >> 4..=(pos.x + radius) >> 4).all(|x| {
                 ((pos.z - radius) >> 4..=(pos.z + radius) >> 4)
-                    .all(|z| world.has_chunk(ChunkPos { x, z }))
+                    .all(|z| world.has_chunk(ChunkPos { x, z }) || self.touched(x, z))
             })
         })
     }
-    fn write(&mut self, p: IVec3, id: u16, meta: u8) {
+    /// Reading a missing chunk loads it in Java, so the rest of this owner counts it as loaded.
+    fn touched(&self, x: i32, z: i32) -> bool {
+        let half = self.side / 2;
+        let (dx, dz) = (x - self.center.x + half, z - self.center.z + half);
+        (0..self.side).contains(&dx)
+            && (0..self.side).contains(&dz)
+            && self.tiles[(dx + dz * self.side) as usize].get().is_some()
+    }
+    /// Store a block without callbacks and keep the sky column current.
+    pub(super) fn write(&mut self, p: IVec3, id: u16, meta: u8) {
         if let Some((i, x, y, z)) = self.locate(p) {
             let key = overlay_key(i, x, y, z);
-            if i == self.tiles.len() / 2 {
+            if i == self.tiles.len() / 2 && self.live_world.is_none() {
                 let before = self
                     .overlay
                     .get(&key)
                     .map(|&(id, _)| id)
-                    .unwrap_or_else(|| self.tiles[i].get_block(x, y, z));
+                    .unwrap_or_else(|| self.tile(i).get_block(x, y, z));
                 self.writes.push((x, y, z, before, id, meta));
             }
             self.overlay.insert(key, (id, meta));
-            if y as i32 > self.max_overlay_y {
-                self.max_overlay_y = y as i32;
+            let column = i * 256 + z * 16 + x;
+            let height = self.column_height(column);
+            if traits::has(id, traits::CASTS_SHADE) {
+                if p.y >= height {
+                    self.recalc_height(column, p.y + 1);
+                }
+            } else if p.y == height - 1 {
+                self.recalc_height(column, height);
             }
         }
     }
-    /// World.scheduleBlockUpdate runs a fluid position immediately only once
-    /// during population. An enclosed source settles on its first update.
-    pub(crate) fn set_notify(&mut self, p: IVec3, block: u16) {
-        if self.block(p) == block && self.meta(p) == 0 {
+    fn stored(&self, key: u32) -> u16 {
+        self.overlay.get(&key).map_or_else(
+            || {
+                self.tile((key >> 16) as usize).get_block(
+                    (key & 15) as usize,
+                    (key >> 8 & 255) as usize,
+                    (key >> 4 & 15) as usize,
+                )
+            },
+            |&(id, _)| id,
+        )
+    }
+    /// `Chunk.recalcHeight`. Worlds with a ceiling keep their generated height map.
+    fn recalc_height(&mut self, column: usize, start: i32) {
+        if !self.world_type.has_sky() {
             return;
         }
-        self.put(p, block, 0);
-        self.harden_overworld_fluid(p);
-        self.tick_falling(p);
-        self.notify_neighbors(p);
-    }
-    fn notify_neighbors(&mut self, p: IVec3) {
-        // NeighborUpdates.diamondD1 order is observable during immediate population ticks.
-        for offset in [
-            IVec3::NEG_X,
-            IVec3::X,
-            IVec3::NEG_Y,
-            IVec3::Y,
-            IVec3::NEG_Z,
-            IVec3::Z,
-        ] {
-            let q = p + offset;
-            // BlockLogicAlgae checks its water source and removes itself without notifying.
-            if self.block(q) == 324 {
-                let below = q - IVec3::Y;
-                if !is_water(self.block(below)) || self.meta(below) != 0 {
-                    self.put(q, AIR, 0);
-                }
-                continue;
-            }
-            let remove = match self.block(q) {
-                320..=335 => !plants::enough_light(self, q),
-                SUGARCANE => !plants::cane_can_stay(self, q),
-                // A lake can carve out the support of an already populated snow layer.
-                LAYER_SNOW => self.block(q - IVec3::Y) == AIR,
-                _ => false,
-            };
-            if remove {
-                self.set_notify(q, AIR);
-            }
-            self.tick_falling(q);
-            if !self.world_type.is_nether() {
-                if self.harden_overworld_fluid(q) {
-                    continue;
-                }
-                let flowing = match self.block(q) {
-                    FLUID_WATER_STILL | FLUID_WATER_FLOWING => Some(FLUID_WATER_FLOWING),
-                    FLUID_LAVA_STILL | FLUID_LAVA_FLOWING => Some(FLUID_LAVA_FLOWING),
-                    _ => None,
-                };
-                if let Some(flowing) = flowing {
-                    self.update_fluid(q, flowing);
-                    continue;
-                }
-            }
-            // GEN-02: Nether lava runs the same flowing update as the Overworld,
-            // with FluidLava's Nether decay step of 1.
-            if matches!(self.block(q), FLUID_LAVA_STILL | FLUID_LAVA_FLOWING) {
-                self.update_fluid(q, FLUID_LAVA_FLOWING);
-                continue;
-            }
-            let flowing = match self.block(q) {
-                FLUID_WATER_STILL => FLUID_WATER_FLOWING,
-                1063 => 1062,
-                _ => continue,
-            };
-            if !self.immediate_tick(q, flowing) {
-                self.put(q, flowing, 0);
-            }
+        let key = |y: i32| ((column as u32 >> 8) << 16) | (y as u32) << 8 | (column as u32 & 255);
+        let old = self.column_height(column);
+        let mut y = start;
+        while y > 0 && !traits::has(self.stored(key(y - 1)), traits::CASTS_SHADE) {
+            y -= 1;
         }
-    }
-    /// World.setBlockTypeNotify for a flowing fluid: onPlacedByWorld runs the
-    /// immediate update before the neighbors are notified.
-    pub(super) fn place_flowing(&mut self, p: IVec3, flowing: u16) {
-        if self.block(p) == flowing && self.meta(p) == 0 {
+        if y == old {
             return;
         }
-        self.put(p, flowing, 0);
-        if !self.harden_overworld_fluid(p) {
-            self.update_fluid(p, flowing);
+        self.heights[column] = y as i16;
+        let at = self.sky_column(column);
+        let mut saved = std::mem::replace(&mut self.sky.columns[at], [0; 256]);
+        let uncovered = if y < old { 15 } else { 0 };
+        saved[y.min(old) as usize..y.max(old).min(256) as usize].fill(uncovered);
+        let mut light = 15u8;
+        while y > 0 && light > 0 {
+            y -= 1;
+            light = light.saturating_sub(traits::light_block(self.stored(key(y))).max(1));
+            saved[y as usize] = light;
         }
-        self.notify_neighbors(p);
+        self.sky.columns[at] = saved;
     }
-    fn flow_into(&mut self, p: IVec3, flowing: u16, level: u8) {
-        if self.locate(p).is_none()
-            || matches!(self.block(p), FLUID_WATER_FLOWING..=FLUID_LAVA_STILL)
-            || !Self::place_overwrites(self.block(p))
-        {
-            return;
-        }
-        if flowing == FLUID_LAVA_FLOWING && level != 8 {
-            // BlockLogicFluidFlowing.flowIntoBlock: FluidLava.onFlowIntoBlock fizzes,
-            // drawing the sound pitch from world.rand. Falling flow skips it.
-            self.callback_rng.next_float();
-            self.callback_rng.next_float();
-        }
-        self.put(p, flowing, level);
-        // Chunk.setBlockIdData runs onPlacedByWorld before World notifies neighbors.
-        if !self.harden_overworld_fluid(p) {
-            self.update_fluid(p, flowing);
-        }
-        self.notify_neighbors(p);
+    fn sky_key(&self, column: usize) -> (i32, i32) {
+        let tile = self.tile_pos(column / 256);
+        (
+            tile.x.wrapping_mul(16) + (column & 15) as i32,
+            tile.z.wrapping_mul(16) + (column >> 4 & 15) as i32,
+        )
     }
-    fn harden_overworld_fluid(&mut self, p: IVec3) -> bool {
-        if self.world_type.is_nether() {
-            return false;
+    /// The saved light of a column, filled from its chunk on the first change.
+    fn sky_column(&mut self, column: usize) -> usize {
+        let key = self.sky_key(column);
+        if let Some(&at) = self.sky.index.get(&key) {
+            return at as usize;
         }
-        let is_lava = |id| matches!(id, FLUID_LAVA_FLOWING | FLUID_LAVA_STILL);
-        let id = self.block(p);
-        let solid = if is_lava(id)
-            && neighbors(p)
-                .chain([p + IVec3::Y])
-                .any(|q| is_water(self.block(q)))
-        {
-            match self.meta(p) {
-                0 => OBSIDIAN,
-                1..=2 => 14,
-                3..=4 => COBBLE_STONE,
-                _ => 12,
+        let (x, z) = (column & 15, column >> 4 & 15);
+        let tile = self.tile(column / 256);
+        let mut saved = [0; 256];
+        if self.generated_light(tile) {
+            let mut light = 15u8;
+            for y in (1..256).rev() {
+                light = light.saturating_sub(traits::light_block(tile.get_block(x, y, z)));
+                if light == 0 {
+                    break;
+                }
+                saved[y] = light;
             }
-        } else if is_water(id) && is_lava(self.block(p + IVec3::Y)) {
-            13
         } else {
-            return false;
+            for (y, light) in saved.iter_mut().enumerate() {
+                *light = tile.sections[y / 16]
+                    .as_ref()
+                    .map_or(15, |s| s.get_sky_light(x, y % 16, z));
+            }
+        }
+        let at = self.sky.columns.len();
+        self.sky.columns.push(saved);
+        self.sky.index.insert(key, at as u32);
+        at
+    }
+    /// Chunks from earlier ticks have finished their queued light updates.
+    fn generated_light(&self, tile: &ChunkData) -> bool {
+        self.live_world.is_none() || self.sky.fresh.contains(&(tile.x_pos, tile.z_pos))
+    }
+    /// `World.getHeightValue`.
+    pub(super) fn height(&self, x: i32, z: i32) -> i32 {
+        self.locate(IVec3::new(x, 0, z))
+            .map_or(0, |(i, x, _, z)| self.column_height(i * 256 + z * 16 + x))
+    }
+    /// The skylight at or above eight, or the visible-sky exception of `BlockLogicFlower.canStay`.
+    pub(super) fn flower_light(&self, p: IVec3) -> bool {
+        p.y >= self.height(p.x, p.z) || self.saved_sky(p) >= 8
+    }
+    /// `World.getSavedLightValue` for skylight, before the queued light updates run.
+    pub(super) fn saved_sky(&self, p: IVec3) -> u8 {
+        let Some((i, x, y, z)) = self.locate(p) else {
+            return 0;
         };
-        self.set_notify(p, solid);
-        true
-    }
-    fn update_fluid(&mut self, p: IVec3, flowing: u16) {
-        let still = flowing + 1;
-        let water = flowing == FLUID_WATER_FLOWING;
-        let step = if water || self.world_type.is_nether() {
-            1
-        } else {
-            2
-        };
-        let same_fluid = |id| id == flowing || id == still;
-        let original = self.meta(p);
-        if self.block(p) == still {
-            self.put(p, flowing, original);
+        if !self.world_type.has_sky() {
+            return 0;
         }
-        if !self.immediate_updates || !self.immediate_tick(p, flowing) {
-            return;
+        if p.y >= self.column_height(i * 256 + z * 16 + x) {
+            return 15;
         }
-        let down = p - IVec3::Y;
-        let mut level = original;
-        if level > 0 {
-            let mut sources = 0;
-            let mut lowest = 8;
-            for q in neighbors(p).filter(|&q| same_fluid(self.block(q))) {
-                let depth = self.meta(q);
-                sources += usize::from(depth == 0);
-                lowest = lowest.min(if depth >= 8 { 0 } else { depth });
-            }
-            let above = p + IVec3::Y;
-            level = if water
-                && sources >= 2
-                && (!Self::place_overwrites(self.block(down))
-                    || (is_water(self.block(down)) && self.meta(down) == 0))
-            {
-                0
-            } else if same_fluid(self.block(above)) {
-                self.meta(above).max(8)
-            } else if lowest + step < 8 {
-                lowest + step
-            } else {
-                self.set_notify(p, AIR);
-                return;
-            };
+        let column = i * 256 + z * 16 + x;
+        if let Some(&at) = self.sky.index.get(&self.sky_key(column)) {
+            return self.sky.columns[at as usize][y];
         }
-        if level == original {
-            self.put(p, still, level);
-        } else {
-            self.put(p, flowing, level);
-            self.notify_neighbors(p);
+        let tile = self.tile(i);
+        if !self.generated_light(tile) {
+            return tile.sections[y / 16]
+                .as_ref()
+                .map_or(15, |s| s.get_sky_light(x, y % 16, z));
         }
-        if !matches!(self.block(down), FLUID_WATER_FLOWING..=FLUID_LAVA_STILL)
-            && Self::place_overwrites(self.block(down))
-        {
-            self.flow_into(down, flowing, 8);
-        } else if level == 0 || !Self::place_overwrites(self.block(down)) {
-            let next = if level >= 8 { 1 } else { level + step };
-            let origin = crate::BlockPos {
-                x: p.x,
-                y: p.y,
-                z: p.z,
-            };
-            let local = |q: crate::BlockPos| IVec3::new(q.x, q.y, q.z);
-            let dirs = crate::sim::spread_paths(
-                origin,
-                8u8.saturating_sub(next) / step,
-                |q| {
-                    let q = local(q);
-                    self.locate(q).is_some()
-                        && Self::place_overwrites(self.block(q))
-                        && !(same_fluid(self.block(q)) && self.meta(q) == 0)
-                },
-                |q| Self::place_overwrites(self.block(local(q))),
-            );
-            for (dir, mask) in [
-                (IVec3::NEG_X, 8),
-                (IVec3::X, 2),
-                (IVec3::NEG_Z, 1),
-                (IVec3::Z, 4),
-            ] {
-                if dirs & mask != 0 {
-                    self.flow_into(p + dir, flowing, next);
-                }
+        // `Chunk.recalcHeightmapAndLightmap` charges nothing for transparent blocks.
+        let mut light = 15u8;
+        for y in (y..usize::from(tile.height_at(x, z).max(0) as u16)).rev() {
+            light = light.saturating_sub(traits::light_block(tile.get_block(x, y, z)));
+            if light == 0 {
+                break;
             }
         }
-    }
-    pub(super) fn tick_falling(&mut self, p: IVec3) {
-        let falling = self.block(p);
-        if !matches!(falling, SAND | GRAVEL) || !self.immediate_tick(p, falling) {
-            return;
-        }
-        let mut landing = p - IVec3::Y;
-        if Self::place_overwrites(self.block(landing)) {
-            self.set_notify(p, AIR);
-            while landing.y > 0 && Self::place_overwrites(self.block(landing)) {
-                landing.y -= 1;
-            }
-            if landing.y > 0 {
-                self.set_notify(landing, falling);
-            }
-        }
-    }
-    pub(super) fn place_overwrites(block: u16) -> bool {
-        matches!(block, 0 | 270..=273 | 320..=324 | 630 | 633..=634 | 720..=721 | 723 | 1030..=1031 | 1062..=1063)
+        light
     }
     pub(crate) fn world_pos(&self, p: IVec3) -> crate::BlockPos {
         crate::BlockPos {
@@ -583,12 +471,8 @@ impl<'w> Area<'w> {
             && (self.live_world.is_some() || tile == self.tiles.len() / 2)
         {
             let local = if self.live_world.is_some() {
-                let chunk = &self.tiles[tile];
-                IVec3::new(
-                    chunk.x_pos * 16 + x as i32,
-                    y as i32,
-                    chunk.z_pos * 16 + z as i32,
-                )
+                let chunk = self.tile_pos(tile);
+                IVec3::new(chunk.x * 16 + x as i32, y as i32, chunk.z * 16 + z as i32)
             } else {
                 IVec3::new(x as i32, y as i32, z as i32)
             };
@@ -602,20 +486,25 @@ impl<'w> Area<'w> {
     pub(crate) fn biome_at(&self, p: IVec3) -> i8 {
         self.locate(p)
             .and_then(|(i, x, y, z)| {
-                self.tiles[i].sections[y / 16]
-                    .as_ref()
-                    .map(|s| s.get_biome(x, y % 16, z))
+                let sections = &self.tile(i).sections;
+                match &sections[y / 16] {
+                    Some(s) => Some(s.get_biome(x, y % 16, z)),
+                    // Air-only sections are omitted; generated columns repeat one biome map.
+                    None => sections[0].as_ref().map(|s| s.get_biome(x, 0, z)),
+                }
             })
             .unwrap_or(PLAINS)
     }
-    pub(crate) fn base_height(&self, x: i32, z: i32) -> i32 {
-        self.locate(IVec3::new(x, 0, z))
-            .map_or(0, |(i, x, _, z)| i32::from(self.tiles[i].height_at(x, z)))
-    }
-    pub(crate) fn top_hint(&self, x: i32, z: i32, height: i32) -> i32 {
-        self.base_height(x, z)
-            .max(self.max_overlay_y + 1)
-            .min(height)
+    /// Run the decorator of the owner chunk selected by `origin` and `x_pos`/`z_pos`.
+    fn populate_current(&mut self, seed: i64, height: usize, noise: &Density) {
+        if self.world_type.is_skyblock() {
+            skyblock::populate(self);
+        } else if self.world_type.is_nether() {
+            nether::populate(self, seed, noise);
+        } else {
+            populate_owner(self, seed, height, noise);
+            snow(self);
+        }
     }
     pub(super) fn populate_target(
         mut self,
@@ -630,14 +519,7 @@ impl<'w> Area<'w> {
                 self.origin = IVec3::new((dx + pad) * 16, 0, (dz + pad) * 16);
                 self.x_pos = c.x_pos.wrapping_add(dx - 1);
                 self.z_pos = c.z_pos.wrapping_add(dz - 1);
-                if self.world_type.is_skyblock() {
-                    skyblock::populate(&mut self);
-                } else if self.world_type.is_nether() {
-                    nether::populate(&mut self, seed, noise);
-                } else {
-                    populate_owner(&mut self, seed, height, noise);
-                    snow(&mut self, height as i32);
-                }
+                self.populate_current(seed, height, noise);
                 // Later origins see edits from all earlier population passes.
                 for (x, y, z, before, after, meta) in self.writes.drain(..) {
                     if c.get_block(x, y, z) == before {
@@ -670,6 +552,7 @@ impl<'w> Area<'w> {
         world: &'w crate::World,
         random: &mut JavaRandom,
         immediate_ticks: &mut rustc_hash::FxHashSet<(crate::BlockPos, u16)>,
+        sky: &mut SavedSky,
     ) -> Population {
         let mut area = Self::new(tiles);
         let generator = &world.generator;
@@ -677,27 +560,28 @@ impl<'w> Area<'w> {
         area.world_type = generator.world_type;
         area.generator = Some(generator.clone());
         area.origin = IVec3::new(16, 0, 16);
-        area.x_pos = area.tiles[4].x_pos;
-        area.z_pos = area.tiles[4].z_pos;
+        area.x_pos = area.center.x;
+        area.z_pos = area.center.z;
+        area.expand();
         area.callback_rng = random.clone();
         area.immediate_ticks = std::mem::take(immediate_ticks);
-        let noise = generator
-            .tree_density
-            .get_or_init(|| density(generator.seed));
+        area.sky = std::mem::take(sky);
+        let noise = generator.tree_density();
         let height = generator.world_type.height();
-        populate_owner(&mut area, generator.seed, height, noise);
-        snow(&mut area, height as i32);
+        area.populate_current(generator.seed, height, noise);
+        let positions: Vec<_> = (0..area.tiles.len()).map(|i| area.tile_pos(i)).collect();
         *random = area.callback_rng;
         *immediate_ticks = std::mem::take(&mut area.immediate_ticks);
+        *sky = std::mem::take(&mut area.sky);
         let blocks = area
             .overlay
             .into_iter()
             .map(|(key, (id, meta))| {
-                let chunk = &area.tiles[(key >> 16) as usize];
+                let chunk = positions[(key >> 16) as usize];
                 let pos = crate::BlockPos {
-                    x: chunk.x_pos * 16 + (key as i32 & 15),
+                    x: chunk.x * 16 + (key as i32 & 15),
                     y: ((key >> 8) & 255) as i32,
-                    z: chunk.z_pos * 16 + ((key as i32 >> 4) & 15),
+                    z: chunk.z * 16 + ((key as i32 >> 4) & 15),
                 };
                 (pos, id, meta)
             })
@@ -739,15 +623,16 @@ impl<'w> Area<'w> {
         Some((area, IVec3::new(8 + (p.x & 15), p.y, 8 + (p.z & 15))))
     }
     pub(super) fn apply_growth(self, w: &mut crate::World) {
+        let positions: Vec<_> = (0..self.tiles.len()).map(|i| self.tile_pos(i)).collect();
         let mut changes: Vec<_> = self.overlay.into_iter().collect();
         changes.sort_unstable();
         for (key, (id, meta)) in changes {
-            let chunk = &self.tiles[(key >> 16) as usize];
+            let chunk = positions[(key >> 16) as usize];
             w.set_block(
                 crate::BlockPos {
-                    x: chunk.x_pos * 16 + (key as i32 & 15),
+                    x: chunk.x * 16 + (key as i32 & 15),
                     y: (key >> 8 & 255) as i32,
-                    z: chunk.z_pos * 16 + (key as i32 >> 4 & 15),
+                    z: chunk.z * 16 + (key as i32 >> 4 & 15),
                 },
                 id,
                 meta,

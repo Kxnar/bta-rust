@@ -28,10 +28,10 @@ pub(super) fn infinite_burn(ground: u16, fire: u16) -> bool {
     }
 }
 fn glowstone(c: &mut Area, r: &mut JavaRandom, p: IVec3) {
-    if !inside(p) || get(c, p) != AIR || matches!(get(c, p + IVec3::Y), AIR | 270..=273 | FIRE) {
+    if get(c, p) != AIR || !traits::has(get(c, p + IVec3::Y), traits::OPAQUE) {
         return;
     }
-    set(c, p, 820);
+    c.set_notify(p, 820);
     for _ in 0..1500 {
         let q = p + IVec3::new(
             r.next_int_bounded(8) - r.next_int_bounded(8),
@@ -45,7 +45,7 @@ fn glowstone(c: &mut Area, r: &mut JavaRandom, p: IVec3) {
                 .count()
                 == 1
         {
-            set(c, q, 820);
+            c.set_notify(q, 820);
         }
     }
 }
@@ -68,8 +68,22 @@ fn spring(c: &mut Area, r: &mut JavaRandom, p: IVec3, fluid: u16) {
             }
         } else {
             c.set_notify(p, fluid);
-            c.immediate_updates = false;
+            c.spring_tick(p, fluid);
         }
+    }
+}
+fn springs(c: &mut Area, seed: i64, key: &str, fluid: u16, top_biased: bool) {
+    let mut r = stream(seed, key);
+    for _ in 0..16 {
+        let x = 8 + r.next_int_bounded(16);
+        let z = 8 + r.next_int_bounded(16);
+        let bound = if top_biased {
+            16 + r.next_int_bounded(240)
+        } else {
+            256
+        };
+        let p = IVec3::new(x, r.next_int_bounded(bound), z);
+        spring(c, &mut r, p, fluid);
     }
 }
 fn beta_position(r: &mut JavaRandom, floor: i32, range: i32) -> IVec3 {
@@ -95,9 +109,10 @@ fn beta(c: &mut Area, seed: i64) {
         }
         if rock == 4 && air == 1 {
             // GEN-02: setBlockTypeNotify runs the immediate flowing update before
-            // the neighbor notifications; the explicit updateTick that follows
-            // finds a settled source and changes nothing.
-            c.place_flowing(p, FLUID_LAVA_FLOWING);
+            // the neighbor notifications. The explicit updateTick that follows only
+            // matters where a neighboring chunk was still missing.
+            c.set_notify(p, FLUID_LAVA_FLOWING);
+            c.flow(p, FLUID_LAVA_FLOWING);
         }
     }
     let n = 1 + r.next_int_bounded(10);
@@ -162,33 +177,26 @@ pub(super) fn populate(c: &mut Area, world_seed: i64, noise: &Density) {
         }
     }
     for (key, enabled, fluid) in [
-        ("acid_spring", biome == SULFUR_POOLS, 1062),
         ("water_spring", crystal, FLUID_WATER_FLOWING),
         ("lava_spring", warm, FLUID_LAVA_FLOWING),
         ("lava_spring_2", biome == VOLCANIC, FLUID_LAVA_FLOWING),
     ] {
-        if !enabled {
-            continue;
-        }
-        let mut r = stream(seed, key);
-        for _ in 0..16 {
-            let x = 8 + r.next_int_bounded(16);
-            let z = 8 + r.next_int_bounded(16);
-            let bound = if crystal {
-                16 + r.next_int_bounded(240)
-            } else {
-                256
-            };
-            let p = IVec3::new(x, r.next_int_bounded(bound), z);
-            spring(c, &mut r, p, fluid);
+        if enabled {
+            springs(c, seed, key, fluid, crystal);
         }
     }
     if crystal || warm || biome == SULFUR_POOLS {
         let mut r = stream(seed, "lava_lake");
         if r.next_int_bounded(4) == 0 {
             let p = position(&mut r, 132, 248) - IVec3::new(8, 0, 8);
-            lake::place(c, &mut r, FLUID_LAVA_STILL, p, 256);
+            lake::place(c, &mut r, FLUID_LAVA_STILL, p);
         }
+    }
+    if biome == VOLCANIC {
+        structures::lava_terraces(c, seed);
+    }
+    if biome == SULFUR_POOLS {
+        springs(c, seed, "acid_spring", 1062, false);
     }
     pillars::populate(c, world_seed, seed, biome);
     structures::populate(c, seed, biome);
@@ -251,13 +259,13 @@ pub(super) fn populate(c: &mut Area, world_seed: i64, noise: &Density) {
                 }
                 if biome == VOLCANIC {
                     if nether_surface(ground) {
-                        set(c, q, FIRE);
-                        set(c, below, 803);
+                        c.set_notify(q, FIRE);
+                        c.set_notify(below, 803);
                     }
                 } else if infinite_burn(ground, 634) {
-                    set(c, q, 634);
+                    c.set_notify(q, 634);
                 } else if infinite_burn(ground, FIRE) {
-                    set(c, q, FIRE);
+                    c.set_notify(q, FIRE);
                 }
             }
         }
@@ -267,4 +275,5 @@ pub(super) fn populate(c: &mut Area, world_seed: i64, noise: &Density) {
     for _ in 0..16 {
         plants::scatter(c, &mut r, 256, &[OVERLAY_PEBBLES], 16);
     }
+    structures::surface_ash(c);
 }

@@ -15,9 +15,11 @@ pub(crate) fn loaded_owner(
     world: &crate::World,
     rng: &mut JavaRandom,
     immediate_ticks: &mut rustc_hash::FxHashSet<(crate::BlockPos, u16)>,
+    sky: &mut SavedSky,
 ) -> Population {
-    Area::loaded_owner(tiles, world, rng, immediate_ticks)
+    Area::loaded_owner(tiles, world, rng, immediate_ticks, sky)
 }
+pub(crate) use area::SavedSky;
 pub(super) use area::TerrainCache;
 mod dungeon;
 mod labyrinth;
@@ -26,11 +28,25 @@ mod nether;
 mod plants;
 mod presets;
 mod skyblock;
+mod traits;
 mod trees;
+mod update;
 
 pub(super) type Density = FractalNoise2D<ImprovedPerlinNoise>;
 pub(super) fn density(seed: i64) -> Density {
     Density::new(ImprovedPerlinNoise::gen_octaves(seed, 8, 74))
+}
+impl crate::WorldGenerator {
+    /// `ChunkDecoratorOverworldB173.forestNoise` skips 82 octaves, the others 74.
+    fn tree_density(&self) -> &Density {
+        self.tree_density.get_or_init(|| {
+            if self.world_type == crate::WorldType::OverworldBeta173 {
+                Density::new(ImprovedPerlinNoise::gen_octaves(self.seed, 8, 82))
+            } else {
+                density(self.seed)
+            }
+        })
+    }
 }
 fn inside(p: IVec3) -> bool {
     (0..32).contains(&p.x) && (0..256).contains(&p.y) && (0..32).contains(&p.z)
@@ -39,7 +55,7 @@ fn get(c: &Area, p: IVec3) -> u16 {
     c.block(p)
 }
 fn set(c: &mut Area, p: IVec3, id: u16) {
-    c.put(p, id, 0)
+    c.put(p, id, 0);
 }
 fn neighbors(p: IVec3) -> impl Iterator<Item = IVec3> {
     [IVec3::X, IVec3::NEG_X, IVec3::Z, IVec3::NEG_Z]
@@ -49,26 +65,17 @@ fn neighbors(p: IVec3) -> impl Iterator<Item = IVec3> {
 fn is_water(id: u16) -> bool {
     matches!(id, FLUID_WATER_STILL | FLUID_WATER_FLOWING)
 }
-fn surface_y(c: &Area, x: i32, z: i32, height: i32) -> i32 {
-    let top = c.top_hint(x, z, height);
-    (0..top)
-        .rev()
-        .find(|&y| get(c, IVec3::new(x, y, z)) != AIR)
-        .map_or(0, |y| y + 1)
+/// `BlockTags.PLACE_OVERWRITES`.
+fn overwrites(id: u16) -> bool {
+    traits::has(id, traits::OVERWRITE)
 }
-/// Matches BTA `World.getHeightValue` (`Chunk.recalcHeightmapOnly`): top block with `lightBlock != 0`,
-/// skipping transparent non-occluding plants (flowers, tall grass, sugarcane, snow layer, pebbles).
-fn height_value(c: &Area, x: i32, z: i32, height: i32) -> i32 {
-    let top = c.top_hint(x, z, height);
-    (0..top)
-        .rev()
-        .find(|&y| {
-            !matches!(
-                get(c, IVec3::new(x, y, z)),
-                AIR | LAYER_SNOW | OVERLAY_PEBBLES | SUGARCANE | 310..=345
-            )
-        })
-        .map_or(0, |y| y + 1)
+/// The generated height map counts blocks with a nonzero `lightBlock`.
+pub(super) fn casts_shade(id: u16) -> bool {
+    traits::has(id, traits::CASTS_SHADE)
+}
+/// `World.getHeightValue`: one above the top block with a nonzero `lightBlock`.
+fn height_value(c: &Area, x: i32, z: i32) -> i32 {
+    c.height(x, z)
 }
 use bta_core::{chunk::ChunkData, rng::JavaRandom};
 /// A vein is the union of a row of overlapping ellipsoids through host stone.
@@ -108,12 +115,9 @@ fn vein(c: &mut Area, r: &mut JavaRandom, start: glam::DVec3, size: i32, ore: u1
             * amplitude
             + 1.)
             * 0.5;
-        // Streamed owners see their whole loaded three-by-three neighborhood.
-        let (min, max) = if c.has_live_neighbors() {
-            (
-                glam::IVec3::new(-16, 0, -16),
-                glam::IVec3::new(31 + 16, 255, 31 + 16),
-            )
+        // Nether pockets of a streamed owner reach eight blocks past its neighbors.
+        let (min, max) = if c.has_neighbors() {
+            (glam::IVec3::new(-32, 0, -32), glam::IVec3::new(47, 255, 47))
         } else {
             (glam::IVec3::ZERO, glam::IVec3::new(31, 255, 31))
         };
@@ -161,8 +165,7 @@ fn vein(c: &mut Area, r: &mut JavaRandom, start: glam::DVec3, size: i32, ore: u1
                         continue;
                     }
                     if ore == GRAVEL && matches!(host, STONE | BASALT | LIMESTONE | GRANITE) {
-                        c.put(pos, GRAVEL, 0);
-                        c.tick_falling(pos);
+                        set(c, pos, GRAVEL);
                         continue;
                     }
                     if let Some(i) = [STONE, BASALT, LIMESTONE, GRANITE, PERMAFROST]
@@ -203,13 +206,7 @@ pub(super) fn populate_region(
             )
         }
     });
-    let noise = g.tree_density.get_or_init(|| {
-        if g.world_type == crate::WorldType::OverworldBeta173 {
-            Density::new(ImprovedPerlinNoise::gen_octaves(g.seed, 8, 82))
-        } else {
-            density(g.seed)
-        }
-    });
+    let noise = g.tree_density();
     let mut area = Area::new(tiles);
     area.swamp_seeds.extend(seeds.iter().copied());
     area.callback_rng = JavaRandom::new(g.seed);
@@ -291,7 +288,7 @@ fn populate_owner(c: &mut Area, seed: i64, height: usize, density: &Density) {
     if matches!(b, OUTBACK | OUTBACK_GRASSY) {
         let x = r.next_int_bounded(16);
         let z = r.next_int_bounded(16);
-        let y = surface_y(c, x, z, height);
+        let y = height_value(c, x, z);
         for bx in x - 10..x + 10 {
             for by in y - 2..=y + 2 {
                 for bz in z - 10..z + 10 {
@@ -320,14 +317,14 @@ fn populate_owner(c: &mut Area, seed: i64, height: usize, density: &Density) {
     let noise = density.get_value_2d(f64::from(c.x_pos) * 8., f64::from(c.z_pos) * 8.);
     // Java suppresses leaf-removal callbacks during tree placement.
     c.disable_leaf_decay = true;
-    trees::place(c, &mut r, height, noise, b);
+    trees::place(c, &mut r, noise, b);
     c.disable_leaf_decay = false;
     plants::populate(c, &mut r, height, b);
 }
-fn snow(c: &mut Area, height: i32) {
+fn snow(c: &mut Area) {
     for x in 8..24 {
         for z in 8..24 {
-            snow_column(c, height, x, z);
+            snow_column(c, x, z);
         }
     }
     if c.has_live_neighbors() {
@@ -338,56 +335,69 @@ fn snow(c: &mut Area, height: i32) {
                 if (!(8..24).contains(&x) || !(8..24).contains(&z))
                     && c.already_populated((x - 8) >> 4, (z - 8) >> 4)
                 {
-                    snow_column(c, height, x, z);
+                    snow_column(c, x, z);
                 }
             }
         }
     }
 }
 
-fn snow_column(c: &mut Area, height: i32, x: i32, z: i32) {
+/// `ChunkDecoratorOverworld.applySnowAndIceForColumn`. The Beta preset has no canopy scan.
+fn snow_column(c: &mut Area, x: i32, z: i32) {
+    const WOOD: std::ops::RangeInclusive<u16> = 280..=287;
+    const LEAVES: std::ops::RangeInclusive<u16> = 290..=300;
+    const BOOKSHELF: u16 = 100;
+    let y = height_value(c, x, z);
+    let p = IVec3::new(x, y, z);
     let endless = c.world_type == crate::WorldType::OverworldWinter;
+    let biome = c.biome_at(p);
     if !endless
         && !matches!(
-            c.biome(x, z),
+            biome,
             TAIGA | TUNDRA | GLACIER | LEGACY_TUNDRA | LEGACY_TAIGA
         )
     {
         return;
     }
-    let y = height_value(c, x, z, height);
-    let p = IVec3::new(x, y, z);
-    let supports_snow = |id| !matches!(id,AIR|270..=273|310..=335|340..=341|ICE|PERMAICE|LAYER_SNOW|OVERLAY_PEBBLES);
-    if y > 0 && y < 256 && get(c, p) == AIR && supports_snow(get(c, p - IVec3::Y)) {
-        c.set_notify(p, LAYER_SNOW);
-    }
-    let mut canopy = false;
-    for sy in
-        ((y - 32).max(1) + 1..y)
-            .rev()
-            .take(if c.world_type == crate::WorldType::OverworldBeta173 {
-                0
-            } else {
-                32
-            })
-    {
-        let q = IVec3::new(p.x, sy, p.z);
-        match get(c, q) {
-            280..=300 => canopy = true,
-            LAYER_SNOW => {}
-            AIR => {}
-            _ => break,
+    let holds = |id| traits::has(id, traits::SOLID) && !matches!(id, ICE | PERMAICE);
+    if y > 0 && y < 256 {
+        if get(c, p) == AIR && holds(get(c, p - IVec3::Y)) {
+            c.set_notify(p, LAYER_SNOW);
         }
-        if canopy
-            && get(c, q) == AIR
-            && supports_snow(get(c, q - IVec3::Y))
-            && !matches!(get(c, q - IVec3::Y), 280..=287)
-        {
-            c.set_notify(q, LAYER_SNOW);
+        // GEN-08: below a tree, snow settles on every leaf layer and then on the first floor.
+        let bottom = if c.world_type == crate::WorldType::OverworldBeta173 {
+            y
+        } else {
+            (y - 32).max(1)
+        };
+        let mut canopy = false;
+        for y in (bottom + 1..y).rev() {
+            let q = IVec3::new(x, y, z);
+            let here = get(c, q);
+            if LEAVES.contains(&here) || WOOD.contains(&here) || here == BOOKSHELF {
+                canopy = true;
+                continue;
+            }
+            if here == LAYER_SNOW {
+                continue;
+            }
+            if here != AIR {
+                break;
+            }
+            let below = get(c, q - IVec3::Y);
+            if !canopy || matches!(below, AIR | LAYER_SNOW) {
+                continue;
+            }
+            if LEAVES.contains(&below) {
+                c.set_notify(q, LAYER_SNOW);
+            } else if holds(below) && !WOOD.contains(&below) && below != BOOKSHELF {
+                c.set_notify(q, LAYER_SNOW);
+                break;
+            }
         }
     }
-    let water = IVec3::new(p.x, c.world_type.ocean_y() as i32 - 1, p.z);
-    if (endless || c.biome(x, z) != GLACIER) && is_water(get(c, water)) {
+    let water = IVec3::new(x, c.world_type.ocean_y() as i32 - 1, z);
+    if (endless || biome != GLACIER) && is_water(get(c, water)) {
         c.set_notify(water, ICE);
     }
 }
@@ -402,13 +412,7 @@ pub(crate) fn grow_sapling(
     };
     let id = area.block(at);
     area.put(at, AIR, 0);
-    trees::sapling(
-        &mut area,
-        at,
-        id,
-        r,
-        world.generator.world_type.height() as i32,
-    );
+    trees::sapling(&mut area, at, id, r);
     if matches!(area.block(at), AIR | 310..=319) {
         return false;
     }
@@ -453,6 +457,7 @@ mod tests {
             }
         }
         super::super::biomes::store(&mut base, &[b; 256]);
+        base.height_map.fill(8);
         for cx in 0..96 {
             let mut c = base.clone();
             c.x_pos = cx;
@@ -485,6 +490,59 @@ mod tests {
         area.put(water, FLUID_WATER_FLOWING, 1);
         area.set_notify(algae + IVec3::X, AIR);
         assert_eq!(area.block(algae), AIR);
+    }
+    /// A level floor of one block with open sky above it.
+    fn floor(id: u16) -> Area<'static> {
+        let mut base = ChunkData::default();
+        for x in 0..16 {
+            for z in 0..16 {
+                put(&mut base, x, 70, z, id);
+            }
+        }
+        base.height_map.fill(71);
+        let base = std::sync::Arc::new(base);
+        Area::new(std::array::from_fn(|_| base.clone()))
+    }
+    #[test]
+    fn dead_bushes_on_sand_need_flower_light() {
+        // GEN-23
+        let mut area = floor(SAND);
+        let bush = IVec3::new(24, 71, 24);
+        assert!(plants::can_stay(&area, bush, DEADBUSH));
+        for x in 8..40 {
+            for z in 8..40 {
+                set(&mut area, IVec3::new(x, 74, z), STONE);
+            }
+        }
+        assert!(!plants::can_stay(&area, bush, DEADBUSH));
+    }
+    #[test]
+    fn shrub_crowns_roll_against_the_absolute_x() {
+        // GEN-24: at world X 2 the radius-two rows can lose a leaf outside the corners.
+        let full = |x: i32| {
+            (0..32).all(|seed| {
+                let mut area = floor(GRASS);
+                let p = IVec3::new(24, 71, 24);
+                let p = p + IVec3::X * (x - area.world_pos(p).x);
+                trees::sapling(&mut area, p, 316, &mut JavaRandom::new(seed));
+                assert_eq!(area.block(p), LOG_OAK);
+                area.block(p + IVec3::Z * 2) != AIR && area.block(p - IVec3::Z * 2) != AIR
+            })
+        };
+        assert!(full(9));
+        assert!(!full(2));
+    }
+    #[test]
+    fn rich_scorched_dirt_grows_no_trees() {
+        // GEN-25
+        let p = IVec3::new(24, 71, 24);
+        for (ground, grows) in [(GRASS, true), (DIRT_SCORCHED_RICH, false)] {
+            for sapling in [310, 316] {
+                let mut area = floor(ground);
+                trees::sapling(&mut area, p, sapling, &mut JavaRandom::new(4));
+                assert_eq!(area.block(p) == LOG_OAK, grows, "{sapling} on {ground}");
+            }
+        }
     }
     #[test]
     fn outback_spinifex_eucalyptus_and_desert_cacti() {

@@ -66,10 +66,9 @@ fn select(b: i8, r: &mut JavaRandom) -> (u16, u16, i32, Crown) {
             if r.next_int_bounded(10) == 0 { 11 } else { 7 },
             Palm,
         ),
-        CAATINGA | CAATINGA_PLAINS if r.next_int_bounded(3) != 0 => {
-            (LOG_OAK, LEAVES_THORN, 1, Shrub)
-        }
-        CAATINGA | CAATINGA_PLAINS => (LOG_THORN, LEAVES_THORN, 4, Thorn),
+        // GEN-11: `overworld.caatinga.plains` is a plain `Biome`, so it grows the default oaks.
+        CAATINGA if r.next_int_bounded(3) != 0 => (LOG_OAK, LEAVES_THORN, 1, Shrub),
+        CAATINGA => (LOG_THORN, LEAVES_THORN, 4, Thorn),
         RAINFOREST if r.next_int_bounded(1000) == 0 => (
             LOG_OAK,
             LEAVES_OAK,
@@ -120,12 +119,8 @@ fn species(b: i8, r: &mut JavaRandom) -> Tree {
 }
 
 fn leaves(c: &mut Area, p: IVec3, id: u16) {
-    if Area::place_overwrites(get(c, p)) {
-        if c.world_type.uses_retro_surface() {
-            set(c, p, id);
-        } else {
-            c.set_notify(p, id);
-        }
+    if overwrites(get(c, p)) {
+        c.set_notify(p, id);
     }
 }
 fn line(a: IVec3, b: IVec3, round: bool) -> impl Iterator<Item = IVec3> {
@@ -202,7 +197,10 @@ fn branching(c: &mut Area, p: IVec3, t: &Tree, r: &mut JavaRandom) {
                             c.set_notify(q, t.leaf);
                             if matches!(t.crown, Crown::Rainforest) && r.next_int_bounded(10) == 0 {
                                 for i in 0..r.next_int_bounded(5) {
-                                    leaves(c, q - IVec3::Y * i, t.leaf);
+                                    let vine = q - IVec3::Y * i;
+                                    if get(c, vine) == AIR {
+                                        set(c, vine, t.leaf);
+                                    }
                                 }
                             }
                         }
@@ -222,7 +220,7 @@ fn branching(c: &mut Area, p: IVec3, t: &Tree, r: &mut JavaRandom) {
         }
     }
 }
-fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32) {
+fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom) {
     use Crown::*;
     // BTA constructs an unseeded Random for hanging leaves and algae.
     // Use an independent position seed so these details replay in native saves.
@@ -284,12 +282,10 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
         None
     };
     let ground = get(c, p - IVec3::Y);
-    if !(matches!(
-        ground,
-        GRASS | 201 | DIRT | GRASS_SCORCHED | DIRT_SCORCHED | DIRT_SCORCHED_RICH | MUD | MUD_BAKED
-    ) || matches!(t.crown, Palm)
-        && ground == SAND
-        && (-1..=1).any(|x| (-1..=1).any(|z| is_water(get(c, p + IVec3::new(x, -1, z))))))
+    if !(traits::has(ground, traits::GROWS_TREES)
+        || matches!(t.crown, Palm)
+            && ground == SAND
+            && (-1..=1).any(|x| (-1..=1).any(|z| is_water(get(c, p + IVec3::new(x, -1, z))))))
     {
         return;
     }
@@ -326,7 +322,7 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
     }
     let h = t.height + sink;
     if p.y < 1
-        || p.y + h + 1 >= height
+        || p.y + h + 1 >= 256
         || (matches!(t.crown, Round | TallBirch)
             && !(0..=h + 1).all(|dy| {
                 let radius = if dy >= h - 1 { 2 } else { i32::from(dy > 0) };
@@ -475,9 +471,13 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
                 };
                 for dx in -radius..=radius {
                     for dz in -radius..=radius {
-                        if shrub && (c.world_pos(top).x + dx).abs() == radius && dz.abs() == radius
+                        // WorldFeatureTreeShrub compares the absolute X with the radius.
+                        if shrub
+                            && (c.world_pos(top).x + dx).abs() == radius
+                            && dz.abs() == radius
+                            && r.next_int_bounded(2) == 0
                         {
-                            r.next_int_bounded(2);
+                            continue;
                         }
                         if dx.abs() == radius
                             && dz.abs() == radius
@@ -486,7 +486,7 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
                             continue;
                         }
                         let at = top + IVec3::new(dx, dy, dz);
-                        if !Area::place_overwrites(get(c, at)) {
+                        if !overwrites(get(c, at)) {
                             continue;
                         }
                         leaves(
@@ -543,15 +543,15 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
                 } else {
                     IVec3::Z * sign
                 };
-            c.put(q, t.log, if x_axis { 2 } else { 1 });
+            c.put_notify(q, t.log, if x_axis { 2 } else { 1 });
             if r.next_int_bounded(10) == 0 && get(c, q + IVec3::Y) == AIR {
-                set(c, q + IVec3::Y, MUSHROOM_BROWN);
+                c.set_notify(q + IVec3::Y, MUSHROOM_BROWN);
             }
         }
     }
 }
 
-pub(super) fn place(c: &mut Area, r: &mut JavaRandom, height: i32, noise: f64, b: i8) {
+pub(super) fn place(c: &mut Area, r: &mut JavaRandom, noise: f64, b: i8) {
     let density = ((noise / 8. + r.next_double() * 4. + 4.) / 3.) as i32;
     let bonus = i32::from(r.next_int_bounded(10) == 0);
     let count = bonus
@@ -575,13 +575,13 @@ pub(super) fn place(c: &mut Area, r: &mut JavaRandom, height: i32, noise: f64, b
     for _ in 0..count {
         let x = r.next_int_bounded(16) + 8;
         let z = r.next_int_bounded(16) + 8;
-        let p = IVec3::new(x, height_value(c, x, z, height), z);
+        let p = IVec3::new(x, height_value(c, x, z), z);
         if c.world_type == crate::WorldType::OverworldBeta173 {
             // B173 initializes one feature, then draws a fresh feature to place.
             select(b, r);
         }
         let t = species(b, r);
-        grow(c, p, t, r, height);
+        grow(c, p, t, r);
     }
 }
 
@@ -605,7 +605,7 @@ pub(super) fn preset_trees(c: &mut Area, r: &mut JavaRandom, noise: f64, hell: b
         };
         let x = 8 + r.next_int_bounded(16);
         let z = 8 + r.next_int_bounded(16);
-        let p = IVec3::new(x, height_value(c, x, z, 128), z);
+        let p = IVec3::new(x, height_value(c, x, z), z);
         if fancy_retro || (hell && r.next_int_bounded(10) == 0) {
             let mut local = JavaRandom::new(r.next_long());
             let height = if hell {
@@ -624,7 +624,6 @@ pub(super) fn preset_trees(c: &mut Area, r: &mut JavaRandom, noise: f64, hell: b
                     branch_rng: Some(local),
                 },
                 r,
-                128,
             );
         } else {
             let height = 4 + r.next_int_bounded(3);
@@ -639,7 +638,6 @@ pub(super) fn preset_trees(c: &mut Area, r: &mut JavaRandom, noise: f64, hell: b
                     branch_rng: None,
                 },
                 r,
-                128,
             );
         }
     }
@@ -654,10 +652,10 @@ pub(super) fn starter_oak(c: &mut Area, p: IVec3) {
         crown: Crown::Round,
         branch_rng: None,
     };
-    grow(c, p, t, &mut r, 256);
+    grow(c, p, t, &mut r);
 }
 
-pub(super) fn sapling(area: &mut Area, p: IVec3, id: u16, r: &mut JavaRandom, limit: i32) {
+pub(super) fn sapling(area: &mut Area, p: IVec3, id: u16, r: &mut JavaRandom) {
     let (log, leaf, h, crown) = match id {
         310 => (LOG_OAK, LEAVES_OAK, 4, Crown::Round),
         311 => (LOG_OAK, 291, 4, Crown::Round),
@@ -689,6 +687,5 @@ pub(super) fn sapling(area: &mut Area, p: IVec3, id: u16, r: &mut JavaRandom, li
             branch_rng,
         },
         r,
-        limit,
     );
 }

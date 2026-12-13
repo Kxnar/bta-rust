@@ -879,6 +879,60 @@ impl Entities {
             .map(|entity| (entity.state.id, entity.ext_bounds()))
     }
 
+    /// Every entity whose box meets `area`.
+    pub(crate) fn within(&self, area: &Aabb) -> Vec<(u64, WorldEntityKind)> {
+        let list = self.list.iter().filter(|e| e.bounds().intersects(area));
+        let hostiles = self.hostiles.iter().filter(|e| e.bounds().intersects(area));
+        let extra = self
+            .extra
+            .iter()
+            .filter(|e| e.ext_bounds().intersects(area));
+        list.map(|e| {
+            let kind = match e.state.kind {
+                EntityKind::Dropped(stack) => WorldEntityKind::Dropped(stack),
+                EntityKind::Passive(k) => WorldEntityKind::Mob(k.into()),
+            };
+            (e.state.id, kind)
+        })
+        .chain(hostiles.map(|e| (e.state.id, WorldEntityKind::Mob(e.state.kind.into()))))
+        .chain(extra.map(|e| (e.state.id, e.state.kind)))
+        .collect()
+    }
+
+    /// `MobPig.thunderHit`: a zombie pigman takes the pig's place and pose.
+    pub(crate) fn strike_pig(&mut self, id: u64) -> Option<u64> {
+        let index = self.list.iter().position(|e| e.state.id == id)?;
+        let pig = self.list.remove(index).state;
+        let pigman = WorldEntityKind::Mob(MobSpecies::ZombiePigman);
+        let id = self.spawn_extended(pigman, pig.position, DVec3::ZERO);
+        if let Some(e) = self.extra.iter_mut().find(|e| e.state.id == id) {
+            e.state.yaw = pig.yaw;
+            e.state.head_pitch = pig.head_pitch;
+        }
+        Some(id)
+    }
+
+    /// The fire half of `Entity.thunderHit`.
+    pub(crate) fn thunder_burn(&mut self, id: u64) {
+        let fire = if let Some(e) = self.list.iter_mut().find(|e| e.state.id == id) {
+            &mut e.fire
+        } else if let Some(e) = self.hostiles.iter_mut().find(|e| e.state.id == id) {
+            &mut e.fire
+        } else if let Some(e) = self.extra.iter_mut().find(|e| e.state.id == id) {
+            &mut e.fire
+        } else {
+            return;
+        };
+        *fire += 1;
+        if *fire == 0 {
+            *fire = 300;
+        }
+    }
+
+    pub(crate) fn discard_item(&mut self, id: u64) {
+        self.list.retain(|e| e.state.id != id);
+    }
+
     pub(crate) fn ignite_wolf_on_ember(&mut self, id: u64) {
         // BlockLogicEmber.ignite: no attacker, `DamageType.BLAST`.
         self.hurt_actor_with(

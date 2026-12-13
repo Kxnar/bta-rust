@@ -67,7 +67,7 @@ fn roll(r: &mut JavaRandom, dispenser: bool) -> Option<ItemStack> {
 }
 impl Labyrinth<'_, '_> {
     pub(super) fn dispenser(&mut self, p: IVec3, face: u8) {
-        self.c.put(p, 560, face);
+        self.c.put_notify(p, 560, face);
         let mut slots = [None; 9];
         for _ in 0..3 {
             if let Some(item) = roll(self.r, true) {
@@ -130,7 +130,7 @@ impl Labyrinth<'_, '_> {
                     slots[self.r.next_int_bounded(27) as usize] = Some(item);
                 }
             }
-            self.c.put(
+            self.c.put_notify(
                 chest,
                 CHEST_PLANKS_OAK,
                 dungeon::chest_direction(self.c, chest),
@@ -150,7 +150,7 @@ impl Labyrinth<'_, '_> {
             } else {
                 "minecraft:zombie_armored"
             };
-            set(self.c, q, 640);
+            self.c.set_notify(q, 640);
             let mut fields = entity("minecraft:mob_spawner", self.c.world_pos(q));
             fields.insert("EntityId".into(), Tag::String(id.into()));
             fields.insert("Delay".into(), Tag::Short(20));
@@ -235,15 +235,10 @@ impl Labyrinth<'_, '_> {
                         }
                         AIR
                     };
-                    self.c.put(
-                        q,
-                        if x.abs() == 2 && z.abs() == 2 {
-                            self.palette.brick
-                        } else {
-                            block
-                        },
-                        meta,
-                    );
+                    self.c.put_notify(q, block, meta);
+                    if x.abs() == 2 && z.abs() == 2 {
+                        self.c.set_notify(q, self.palette.brick);
+                    }
                 }
             }
         }
@@ -256,7 +251,7 @@ impl Labyrinth<'_, '_> {
     pub(super) fn statue(&mut self, p: IVec3, rot: usize) {
         for x in -1..=1 {
             for z in -1..=1 {
-                self.c.put(
+                self.c.put_notify(
                     p + IVec3::new(x, -1, z),
                     self.palette.slab,
                     u8::from(x == 0 && z == 0),

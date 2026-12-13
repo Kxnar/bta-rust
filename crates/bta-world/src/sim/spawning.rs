@@ -92,6 +92,13 @@ fn species(b: &str, c: Category, r: &mut JavaRandom) -> Option<M> {
         (n < 0).then_some(kind)
     })
 }
+/// `MobMonster.canSpawnHere`, which firefly clusters repeat: no block light, a roll
+/// against the sky light, then at most light 4. Storms halve that light (WEATHER-09).
+fn dark_enough(light: u8, brightness: u8, daylight_spawns: bool, rng: &mut JavaRandom) -> bool {
+    light & 15 == 0
+        && i32::from(light >> 4) <= rng.next_int_bounded(32)
+        && brightness >> u8::from(daylight_spawns) <= 4
+}
 impl Sim {
     pub(super) fn natural_spawning(&mut self) {
         if !self.rule_or("doMobSpawning", true) {
@@ -178,10 +185,13 @@ impl Sim {
                         let light = self.world.packed_light(q);
                         let sky = light >> 4;
                         let brightness = sky.saturating_sub(self.sky_darkness(0.)).max(light & 15);
-                        if hostile
-                            && !self.world.generator.world_type.is_nether()
-                            && (sky > self.spawn_rng.next_int_bounded(32) as u8
-                                || brightness > self.spawn_rng.next_int_bounded(8) as u8)
+                        let daylight_spawns = self
+                            .weather_manager
+                            .active_weather()
+                            .is_some_and(Weather::mob_daylight_spawns);
+                        if (hostile && !self.world.generator.world_type.is_nether()
+                            || k == M::FireflyCluster)
+                            && !dark_enough(light, brightness, daylight_spawns, &mut self.spawn_rng)
                         {
                             continue;
                         }
@@ -198,9 +208,6 @@ impl Sim {
                             && (!matches!(self.world.block(q.offset(Direction::Down)), GRASS | 201)
                                 || brightness <= 8)
                         {
-                            continue;
-                        }
-                        if k == M::FireflyCluster && (light & 15 > 0 || brightness > 7) {
                             continue;
                         }
                         if k == M::Butterfly && brightness <= 8 {
@@ -228,5 +235,33 @@ impl Sim {
                         .blocks
                         .is_collidable(self.world.block(p.offset(Direction::Up)))
             }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// WEATHER-09: the Java rule over every sky light and darkness, with its one roll.
+    #[test]
+    fn storms_halve_the_light_monsters_accept() {
+        for storm in [false, true] {
+            for brightness in 0..16 {
+                let mut rng = JavaRandom::new(7);
+                let limit = if storm { 9 } else { 4 };
+                assert_eq!(
+                    dark_enough(0, brightness, storm, &mut rng),
+                    brightness <= limit,
+                    "storm {storm}, light {brightness}"
+                );
+                assert!(!dark_enough(1, 0, storm, &mut rng), "block light");
+            }
+        }
+        let mut rolls = JavaRandom::new(11);
+        let mut rng = JavaRandom::new(11);
+        for _ in 0..200 {
+            let roll = rolls.next_int_bounded(32);
+            assert_eq!(dark_enough(12 << 4, 4, false, &mut rng), 12 <= roll);
+        }
     }
 }

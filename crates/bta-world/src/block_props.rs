@@ -487,7 +487,11 @@ impl BlockTable {
                     p.emission = if id < 900 { 14 } else { 0 };
                     p.bounds = [0.3125, 0., 0.3125, 0.6875, 0.5, 0.6875];
                 }
-                CACTUS => p.bounds = [0.0625, 0., 0.0625, 0.9375, 1., 0.9375],
+                CACTUS => {
+                    p.opaque = false;
+                    p.absorption = 0;
+                    p.bounds = [0.0625, 0., 0.0625, 0.9375, 1., 0.9375];
+                }
                 233 => p.emission = 9,
                 FURNACE_STONE_ACTIVE => p.emission = 13,
                 _ => {}

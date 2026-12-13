@@ -483,6 +483,15 @@ impl Entities {
             .map(|e| e.bounds())
             .chain(self.hostiles.iter().map(|e| e.bounds()))
     }
+    /// Boxes of every mob, whichever list holds it.
+    pub(crate) fn living_bounds(&self) -> impl Iterator<Item = Aabb> + '_ {
+        self.mob_bounds().chain(
+            self.extra
+                .iter()
+                .filter(|e| matches!(e.state.kind, WorldEntityKind::Mob(_)))
+                .map(Entity::ext_bounds),
+        )
+    }
     pub(crate) fn block_contact_bounds(&self) -> impl Iterator<Item = Aabb> + '_ {
         self.list
             .iter()

@@ -169,12 +169,17 @@ pub struct World {
     population_rng: bta_core::rng::JavaRandom,
     /// World.immediatelyUpdatedPositions: shared by every owner decorated in one tick.
     population_ticks: FxHashSet<(BlockPos, u16)>,
+    population_sky: crate::worldgen::decorator::SavedSky,
+    /// Blocks that far-reaching features left in chunks which have not arrived yet.
+    population_spill: FxHashMap<ChunkPos, crate::worldgen::decorator::Population>,
     clock: u64,
     async_eviction: bool,
     pub blocks: BlockTable,
     pub generator: WorldGenerator,
     pub storage: Option<WorldStorage>,
     pub(crate) difficulty: i32,
+    /// The weather that settles over each newly decorated chunk.
+    pub(crate) load_weather: Option<crate::weather::LoadWeather>,
 }
 fn coords(p: BlockPos) -> (usize, usize, usize) {
     (
@@ -197,12 +202,15 @@ impl World {
             dirty: Default::default(),
             population_rng: bta_core::rng::JavaRandom::new(seed),
             population_ticks: Default::default(),
+            population_sky: Default::default(),
+            population_spill: Default::default(),
             clock: 0,
             async_eviction: false,
             generator: WorldGenerator::with_table(seed, world_type, blocks.clone()),
             blocks,
             storage: None,
             difficulty: 2,
+            load_weather: None,
         }
     }
     pub(crate) fn set_block_table(&mut self, blocks: BlockTable) {
@@ -280,6 +288,11 @@ impl World {
     pub(crate) fn from_storage(s: WorldStorage) -> io::Result<Self> {
         let mut w = Self::new(s.level.random_seed, s.dimension.world_type.parse()?);
         w.difficulty = s.level.difficulty;
+        let kind = w.generator.world_type;
+        let mut weather = crate::WeatherManager::new(kind);
+        weather.restore(&s.dimension.weather);
+        let season = kind.season_config().state(s.level.time).season();
+        w.load_weather = weather.load_weather(season);
         w.storage = Some(s);
         Ok(w)
     }
@@ -366,6 +379,31 @@ impl World {
         }
         flow.normalize_or_zero() * 0.014
     }
+    /// `World.findTopSolidBlock`: the cell above the column's highest block that
+    /// blocks motion or is a liquid.
+    pub(crate) fn top_surface(&self, x: i32, z: i32) -> Option<i32> {
+        let p = BlockPos { x, y: 0, z };
+        let chunk = self.chunks.get(&p.chunk())?;
+        let (lx, _, lz) = coords(p);
+        chunk
+            .sections
+            .iter()
+            .enumerate()
+            .rev()
+            .filter_map(|(i, s)| Some((i * 16, s.as_ref()?)))
+            .flat_map(|(base, s)| {
+                (0..16)
+                    .rev()
+                    .map(move |y| (base + y, s.get_block(lx, y, lz)))
+            })
+            .find(|&(y, id)| {
+                let id = id & 0x3fff;
+                y > 0
+                    && id != 0
+                    && (self.blocks.material_blocks_motion(id) || self.blocks.is_liquid(id))
+            })
+            .map(|(y, _)| y as i32 + 1)
+    }
     pub fn packed_light(&self, p: BlockPos) -> u8 {
         if p.y >= 256 {
             return 0xf0;
@@ -410,9 +448,13 @@ impl World {
     pub fn biome_at(&self, p: BlockPos) -> Option<&str> {
         let chunk = self.chunks.get(&p.chunk())?;
         let y = p.y.clamp(0, 255) as usize;
-        let slot = chunk.sections[y / 16]
-            .as_ref()
-            .or_else(|| chunk.sections.iter().rev().flatten().next())?;
+        let (below, above) = chunk.sections.split_at(y / 16 + 1);
+        let slot = below
+            .iter()
+            .rev()
+            .flatten()
+            .next()
+            .or_else(|| above.iter().flatten().next())?;
         let id = i32::from(slot.get_biome((p.x & 15) as usize, y % 16, (p.z & 15) as usize));
         chunk
             .biomes
@@ -920,6 +962,7 @@ impl World {
         c.dirty = true;
         if c.sections[center.y as usize].is_none() {
             let mut s = ChunkSection::new(center.y as u8);
+            s.biome_map = crate::worldgen::biomes::omitted_section(&c.sections, center.y as usize);
             let base_y = center.y as usize * 16;
             if c.has_sky {
                 for z in 0..16 {
@@ -1074,11 +1117,17 @@ impl World {
         self.edit_section(p).set_meta(x, y, z, data);
     }
 
+    /// `Chunk.setBlockIDWithMetadataRaw` keeping the cell's data: redraws the section
+    /// without notifications, fluid updates, light or height changes.
+    pub(crate) fn set_block_raw(&mut self, p: BlockPos, id: u16) {
+        let (x, y, z) = coords(p);
+        self.edit_section(p).set_block(x, y, z, id);
+    }
+
     /// The flowing/still IDs use the same material, light and block data.
     /// A phase change redraws the section without notifying block neighbors.
     pub(crate) fn set_fluid_phase(&mut self, p: BlockPos, id: u16) {
-        let (x, y, z) = coords(p);
-        self.edit_section(p).set_block(x, y, z, id);
+        self.set_block_raw(p, id);
     }
     pub(crate) fn take_changes(&mut self) -> BTreeSet<BlockPos> {
         std::mem::take(&mut self.changed)

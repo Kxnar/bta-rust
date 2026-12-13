@@ -327,6 +327,10 @@ class WorldOracle {
             }
             return;
         }
+        if (args[0].equals("weather_columns")) {
+            weatherColumns(args, world, loaded, output);
+            return;
+        }
         if (args[0].equals("weather")) {
             world.setWorldTime(0);
             world.rand.setSeed(Long.parseLong(args[2]));
@@ -357,7 +361,9 @@ class WorldOracle {
         if (streamedDungeon) streamedGenerator[0] = gen;
         int cx = Integer.parseInt(args[3]), cz = Integer.parseInt(args[4]);
         boolean decorated = args[0].equals("decorated") || args[0].equals("dungeon");
-        int radius = decorated || args[0].equals("lightning") || args[0].equals("light") ? 2 : 0;
+        // Nether pillars read terrain up to three chunks away from the decorated one.
+        int radius = args[0].equals("decorated") && args[1].startsWith("NETHER_") ? 3
+            : decorated || args[0].equals("lightning") || args[0].equals("light") ? 2 : 0;
         if (streamedDungeon) world.rand.setSeed(Long.parseLong(args[2]));
         int first = streamedDungeon ? -2 : -radius, last = streamedDungeon ? 1 : radius;
         for (int dz = first; dz <= last; dz++) {
@@ -546,6 +552,72 @@ class WorldOracle {
     }
 
     // Query the installed client. Only the scenario and output format live in this project.
+    /**
+     * WEATHER-02, 03, 04, 08, 10 and 11: run one weather callback over a fixture of
+     * exposed, roofed, frozen, flooded and lit columns. Arguments after the seed: weather
+     * field, power, then "env", "load" or "tick".
+     */
+    static void weatherColumns(String[] args, WorldClient world, Map<Pos, Chunk> loaded,
+                               java.io.PrintStream out) throws Exception {
+        world.isClientSide = false;
+        for (int x = -1; x <= 1; x++)
+            for (int z = -1; z <= 1; z++) loaded.put(new Pos(x, z), new Chunk(world, x, z));
+        var chunk = loaded.get(new Pos(0, 0));
+        var biomes = new Biome[] {net.minecraft.core.world.biome.Biomes.OVERWORLD_PLAINS,
+            net.minecraft.core.world.biome.Biomes.OVERWORLD_TAIGA,
+            net.minecraft.core.world.biome.Biomes.OVERWORLD_DESERT,
+            net.minecraft.core.world.biome.Biomes.OVERWORLD_GLACIER};
+        for (int x = 0; x < 16; x++)
+            for (int z = 0; z < 16; z++) {
+                for (int y = 0; y < 16; y++)
+                    chunk.setBlockBiome(
+                        new net.minecraft.core.world.pos.ChunkTilePos(x, y, z), biomes[x / 4]);
+                int k = Math.floorMod(x * 7 + z * 5, 12);
+                boolean lit = x == 15 && z == 15;
+                int top = k == 4 || k == 11 ? Blocks.ICE.id()
+                    : k == 5                ? Blocks.FLUID_WATER_STILL.id()
+                                            : Blocks.STONE.id();
+                world.setBlockAndMetadata(x, 1, z, Blocks.STONE.id(), 0);
+                world.setBlockAndMetadata(x, 2, z,
+                    k == 5 || k == 11 ? Blocks.FLUID_WATER_STILL.id() : Blocks.STONE.id(), 0);
+                world.setBlockAndMetadata(x, 3, z, lit ? Blocks.GLOWSTONE.id() : top, 0);
+                int[] snow = {-1, 0, 3, 0x82, -1, -1, -1, 1, -1, -1, 6, -1};
+                if (snow[k] >= 0)
+                    world.setBlockAndMetadata(x, 4, z, Blocks.LAYER_SNOW.id(), snow[k]);
+                if (k == 6)
+                    world.setBlockAndMetadata(x, 10, z, Blocks.GLASS.id(), 0);
+                if (k == 8)
+                    world.setBlockAndMetadata(x, 4, z, Blocks.FENCE_PLANKS_OAK.id(), 0);
+                if (k == 9)
+                    world.setBlockAndMetadata(x, 7, z, Blocks.LEAVES_OAK.id(), 0);
+            }
+        while (world.updatingLighting()) {
+        }
+        var weather =
+            (net.minecraft.core.world.weather.Weather) Weathers.class.getField(args[3]).get(null);
+        world.getWeatherManager().overrideWeather(weather, 1000, Float.parseFloat(args[4]));
+        var rand = new java.util.Random(Long.parseLong(args[2]));
+        if (args[5].equals("load"))
+            weather.doChunkLoadEffect(world, chunk);
+        else if (args[5].equals("env"))
+            for (int pass = 0; pass < 300; pass++)
+                for (int x = 0; x < 16; x++)
+                    for (int z = 0; z < 16; z++) weather.doEnvironmentUpdate(world, rand, x, z);
+        else
+            for (int x = 0; x < 16; x++)
+                for (int z = 0; z < 16; z++)
+                    if (world.getBlockId(x, 4, z) == Blocks.LAYER_SNOW.id())
+                        Blocks.LAYER_SNOW.updateTick(world, new TilePos(x, 4, z), rand, true);
+        for (int x = 0; x < 16; x++)
+            for (int z = 0; z < 16; z++) {
+                out.printf("%d %d:", x, z);
+                for (int y = 1; y < 13; y++)
+                    out.printf(" %d/%d", world.getBlockId(x, y, z), world.getBlockMetadata(x, y, z));
+                out.println();
+            }
+        out.println(rand.nextInt());
+    }
+
     static void lightmap(WorldClient w, java.io.PrintStream out) throws Exception {
         var mc = net.minecraft.client.Minecraft.getMinecraft();
         if (mc == null)

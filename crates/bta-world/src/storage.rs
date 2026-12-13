@@ -247,17 +247,17 @@ impl WorldStorage {
                     WorldType::OverworldBeta173 => WorldType::NetherBeta173,
                     _ => WorldType::Nether,
                 };
-                let record = Self::new_dimension(self.level.random_seed, kind)?;
+                let record = Self::new_dimension(kind)?;
                 write_metadata(&dir, "dimension.dat", &record.to_nbt())?;
             }
         }
         Self::open_dimension(&self.root, dim)
     }
-    fn new_dimension(seed: i64, kind: WorldType) -> io::Result<DimensionData> {
+    fn new_dimension(kind: WorldType) -> io::Result<DimensionData> {
         let blank = NbtTag::compound([("Data", NbtTag::Compound(Default::default()))]);
         let mut data = DimensionData::from_nbt(&blank)?;
         data.world_type = kind.key().into();
-        data.weather = crate::WeatherManager::new(seed, kind).saved();
+        data.weather = crate::WeatherManager::new(kind).saved();
         Ok(data)
     }
     pub fn create(
@@ -280,7 +280,7 @@ impl WorldStorage {
         level.level_name = name.into();
         level.random_seed = seed;
         level.time = creation_time(kind);
-        let dimension = Self::new_dimension(seed, kind)?;
+        let dimension = Self::new_dimension(kind)?;
         let dim = kind.dimension();
         if dim != 0 {
             let home = root.join("dimensions/0");
@@ -288,7 +288,7 @@ impl WorldStorage {
             write_metadata(
                 &home,
                 "dimension.dat",
-                &Self::new_dimension(seed, WorldType::OverworldDefault)?.to_nbt(),
+                &Self::new_dimension(WorldType::OverworldDefault)?.to_nbt(),
             )?;
             level.player = Some([("Dimension".into(), NbtTag::Int(dim))].into());
         }
