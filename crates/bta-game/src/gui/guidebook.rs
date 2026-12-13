@@ -24,6 +24,53 @@ pub(crate) struct GuideState {
     history: Vec<GuidePlace>,
     /// Hovered ribbon label (its tooltip is drawn last).
     tip: Option<String>,
+    /// `ScreenGuidebook.lastPage`: the left page when the frame began.
+    last_left: LeftPage,
+    /// `ScreenGuidebook.canPlaySound`, re-armed every game tick.
+    pub(super) can_play_sound: bool,
+    /// The pitch of a `random.page` cue waiting for the audio engine.
+    pub(super) page_sound: Option<f32>,
+}
+
+/// Identity of the left page of the open spread (`GuidebookPageManager.getLeftPage`).
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub(crate) struct LeftPage {
+    cover: bool,
+    category: Option<Category>,
+    spread: usize,
+    filter: Option<u64>,
+}
+
+impl GuideState {
+    fn left_page(&self) -> LeftPage {
+        use std::hash::{Hash, Hasher};
+        LeftPage {
+            cover: self.cover,
+            category: Some(self.category),
+            spread: self.spread,
+            filter: self.filter.as_ref().map(|(label, list)| {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                label.hash(&mut hasher);
+                list.hash(&mut hasher);
+                hasher.finish()
+            }),
+        }
+    }
+
+    /// `ScreenGuidebook.playPageSound` (AUDIO-29): `random.page` at volume 0.8 and
+    /// pitch `0.9 + (r - r) * 0.1` from a fresh `Random`, once per tick and only
+    /// when the left page differs from the one the frame started with.
+    fn play_page_sound(&mut self) {
+        if !self.can_play_sound || self.last_left == self.left_page() {
+            return;
+        }
+        self.can_play_sound = false;
+        let seed = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos() as i64);
+        let mut random = bta_core::rng::JavaRandom::new(seed);
+        self.page_sound = Some(0.9 + (random.next_float() - random.next_float()) * 0.1);
+    }
 }
 
 impl Default for GuideState {
@@ -35,6 +82,9 @@ impl Default for GuideState {
             filter: None,
             history: vec![],
             tip: None,
+            last_left: LeftPage::default(),
+            can_play_sound: true,
+            page_sound: None,
         }
     }
 }
@@ -177,8 +227,9 @@ impl GuiState {
             if ui.hovered(hit) {
                 tip = Some(label.to_string());
                 if ui.input.pressed && !ui.consumed {
+                    // Tabs are not `GuiButton`s: the click makes the page cue, not
+                    // the button click (AUDIO-29).
                     ui.consumed = true;
-                    ui.clicks += 1;
                     clicked = Some(i);
                 }
             }
@@ -196,6 +247,7 @@ impl GuiState {
         let by = ((lh - PAGE_H) / 2.0).floor().max(0.0);
         if let Some(i) = self.guide_ribbons(ui, ctx, bx, by, 0) {
             self.guide_select(i);
+            self.guide.play_page_sound();
         }
         let r = [bx, by, PAGE_W, PAGE_H];
         if !ui.sheet("guide_cover", [0.0, 0.0, PAGE_W, PAGE_H], bx, by) {
@@ -217,10 +269,10 @@ impl GuiState {
         );
         if ui.hovered(r) && ui.input.pressed && !ui.consumed {
             ui.consumed = true;
-            ui.clicks += 1;
             self.guide.cover = false;
             self.guide.category = Category::Crafting;
             self.guide.spread = 0;
+            self.guide.play_page_sound();
         }
     }
 
@@ -228,6 +280,8 @@ impl GuiState {
     pub(super) fn guidebook(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>) {
         ui.world_scrim();
         self.guide.tip = None;
+        // `ScreenGuidebook.render` records the left page before any input.
+        self.guide.last_left = self.guide.left_page();
         if self.guide.cover {
             self.guidebook_cover(ui, ctx);
             if let Some(t) = self.guide.tip.take() {
@@ -251,6 +305,7 @@ impl GuiState {
         };
         if let Some(i) = self.guide_ribbons(ui, ctx, left[0], py, selected) {
             self.guide_select(i);
+            self.guide.play_page_sound();
         }
         // Left page mirrored, right page as drawn in the sheet.
         if let Some(uv) =
@@ -279,6 +334,7 @@ impl GuiState {
             let d = -ui.input.scroll.signum() as isize;
             self.guide.spread =
                 (self.guide.spread as isize + d).clamp(0, spreads as isize - 1) as usize;
+            self.guide.play_page_sound();
         }
         self.guide.spread = self.guide.spread.min(spreads - 1);
         let title = match &self.guide.filter {
@@ -401,6 +457,7 @@ impl GuiState {
             if ui.input.pressed && ui.hovered(prev) {
                 ui.consumed = true;
                 self.guide.spread -= 1;
+                self.guide.play_page_sound();
             }
         }
         if self.guide.spread + 1 < spreads {
@@ -415,6 +472,7 @@ impl GuiState {
             if ui.input.pressed && ui.hovered(next) {
                 ui.consumed = true;
                 self.guide.spread += 1;
+                self.guide.play_page_sound();
             }
         }
         if !self.guide.history.is_empty() {
@@ -548,6 +606,25 @@ impl GuiState {
 mod tests {
     use super::*;
     use bta_world::{Sim, World, WorldType};
+
+    /// AUDIO-29: `random.page` plays once per tick, only when the left page changed.
+    #[test]
+    fn turning_a_page_plays_the_page_sound_once_per_tick() {
+        let mut g = GuiState::default();
+        g.guide.last_left = g.guide.left_page();
+        g.guide.play_page_sound();
+        assert!(g.take_page_sound().is_none(), "unchanged page stays quiet");
+        g.guide.spread += 1;
+        g.guide.play_page_sound();
+        let pitch = g.take_page_sound().expect("page turn cue");
+        assert!((0.9 - 0.1..=0.9 + 0.1).contains(&pitch));
+        g.guide.spread += 1;
+        g.guide.play_page_sound();
+        assert!(g.take_page_sound().is_none(), "one cue per tick");
+        g.tick_guidebook();
+        g.guide.play_page_sound();
+        assert!(g.take_page_sound().is_some());
+    }
 
     #[test]
     fn r_and_u_open_the_guidebook_on_recipes_and_uses() {

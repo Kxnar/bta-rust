@@ -184,6 +184,10 @@ impl LiveApp {
             } else {
                 camera::camera_view(&s.sim.world, view, s.fx.camera)
             };
+            // `SoundEngine.playSoundWithIdAtPos` admits new sounds against the active
+            // camera, not the head (AUDIO-34).
+            self.audio
+                .set_camera_position(view.eye.as_vec3().to_array());
             if quick_chunks {
                 renderer.sync_world_quickly(&mut s.sim.world, view.eye)?;
             } else {
@@ -391,6 +395,10 @@ impl LiveApp {
         if self.gui.take_button_click() {
             self.audio
                 .play_sound("random.click", bta_audio::SoundCategory::Gui, 1.0, 1.0);
+        }
+        if let Some(pitch) = self.gui.take_page_sound() {
+            self.audio
+                .play_sound("random.page", bta_audio::SoundCategory::Gui, 0.8, pitch);
         }
         let screenshot = std::mem::take(&mut self.screenshot);
         if screenshot || photo_screenshot {
@@ -653,29 +661,56 @@ fn apply_frame_settings(
     }
 }
 
-/// `MusicCategoryManager.resolve` at the player's `TilePos(x, y, z)` (Java's player
-/// `y` is the eye-level position): Nether for nether world types, Overworld when the
-/// block can see the sky (`y >= heightmap`), Underground below the world type's
-/// ocean Y, otherwise no category.
+/// `MusicCategoryManager.resolve` at the player's `TilePos(x, y, z)`. `Entity.y` is
+/// the feet for a player (`heightOffset` stays 0), so the eye does not enter
+/// (AUDIO-35). The pinned process tested its category map in the order Overworld,
+/// Nether, Underground (AUDIO-36): an open-sky Nether column is Overworld, and the
+/// Nether wins over Underground below the ocean line.
 fn music_context(sim: &bta_world::Sim) -> (MusicContext, bool) {
-    let p = sim.player.eye();
+    let p = sim.player.position;
     let (x, y, z) = (p.x.floor() as i32, p.y.floor() as i32, p.z.floor() as i32);
     let sky = sim.world.height(x, z).is_none_or(|h| y >= h);
-    let context = if effects::dimension_of(sim) == bta_render::Dimension::Nether {
-        MusicContext::Nether
-    } else if sky {
+    let nether = effects::dimension_of(sim) == bta_render::Dimension::Nether;
+    let ocean = sim.world.generator.world_type.ocean_y() as i32;
+    (classify_music(nether, sky, y, ocean), sky)
+}
+
+fn classify_music(nether: bool, sky: bool, y: i32, ocean_y: i32) -> MusicContext {
+    if sky {
         MusicContext::Overworld
-    } else if y <= sim.world.generator.world_type.ocean_y() as i32 {
+    } else if nether {
+        MusicContext::Nether
+    } else if y <= ocean_y {
         MusicContext::Underground
     } else {
         MusicContext::Unmatched
-    };
-    (context, sky)
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// AUDIO-35 and AUDIO-36 against the pinned `MusicCategoryManager` rows.
+    #[test]
+    fn music_category_follows_the_pinned_resolution_order() {
+        assert!(matches!(
+            classify_music(false, false, 64, 64),
+            MusicContext::Underground
+        ));
+        assert!(matches!(
+            classify_music(false, false, 65, 64),
+            MusicContext::Unmatched
+        ));
+        assert!(matches!(
+            classify_music(true, true, 40, 32),
+            MusicContext::Overworld
+        ));
+        assert!(matches!(
+            classify_music(true, false, 20, 32),
+            MusicContext::Nether
+        ));
+    }
 
     #[test]
     fn screenshot_names_reserve_consecutive_suffixes_without_overwriting() -> Result<()> {

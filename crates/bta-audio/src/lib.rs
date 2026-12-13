@@ -92,6 +92,8 @@ struct Controls {
     music_playing: AtomicBool,
     record_playing: AtomicBool,
     listener_position: Mutex<[f32; 3]>,
+    /// `Minecraft.activeCamera`'s position, which admits new positional sounds.
+    camera_position: Mutex<Option<[f32; 3]>>,
     /// `(title, artist)` of a track that just started, for the MusicToast.
     now_playing: Mutex<Option<(String, String)>>,
 }
@@ -106,6 +108,7 @@ impl Default for Controls {
             music_playing: AtomicBool::new(false),
             record_playing: AtomicBool::new(false),
             listener_position: Mutex::new([0.0; 3]),
+            camera_position: Mutex::new(None),
             now_playing: Mutex::new(None),
         }
     }
@@ -188,9 +191,10 @@ impl AudioEngine {
         self.queue(event, category, volume, pitch, Placement::Global);
     }
 
-    /// `SoundEngine.playSoundAt`: silent (and without a subtitle) beyond the
-    /// attenuation distance, which a volume above 1 widens instead of raising the
-    /// gain; otherwise linear roll-off to that distance.
+    /// `SoundEngine.playSoundAt`: silent (and without a subtitle) when the active
+    /// camera is beyond the attenuation distance, which a volume above 1 widens
+    /// instead of raising the gain (AUDIO-34); otherwise linear roll-off from the
+    /// listener (the interpolated head) to that distance.
     pub fn play_sound_at(
         &self,
         event: &str,
@@ -201,9 +205,20 @@ impl AudioEngine {
         pitch: f32,
     ) {
         let range = ROLLOFF_DISTANCE * volume.max(1.0);
+        let camera = self
+            .controls
+            .camera_position
+            .lock()
+            .ok()
+            .and_then(|camera| *camera)
+            .unwrap_or(listener);
+        let [x, y, z] = std::array::from_fn(|i| pos[i] - camera[i]);
+        if !x.hypot(y).hypot(z).is_finite() || x.hypot(y).hypot(z) > range {
+            return;
+        }
         let [x, y, z] = std::array::from_fn(|i| pos[i] - listener[i]);
         let distance = x.hypot(y).hypot(z);
-        if !distance.is_finite() || distance > range {
+        if !distance.is_finite() {
             return;
         }
         self.heard(event, pos.map(f64::from));
@@ -279,6 +294,16 @@ impl AudioEngine {
             if request.is_none() || !self.controls.muted.load(Relaxed) {
                 let _ = tx.send(Request::Preview(request));
             }
+        }
+    }
+
+    /// The active camera (`Minecraft.activeCamera`) that new positional sounds are
+    /// culled against; third-person views place it away from the head.
+    pub fn set_camera_position(&self, position: [f32; 3]) {
+        if position.into_iter().all(f32::is_finite)
+            && let Ok(mut camera) = self.controls.camera_position.lock()
+        {
+            *camera = Some(position);
         }
     }
 
@@ -525,6 +550,52 @@ mod tests {
         assert_eq!(request.master_gain, 0.75);
         engine.play_record(None, [0; 3]);
         assert!(matches!(receiver.try_recv(), Ok(Request::Record(None))));
+    }
+
+    /// AUDIO-34: a new positional sound is admitted against the active camera, while
+    /// the gain still rolls off from the listener.
+    #[test]
+    fn positional_sounds_are_admitted_against_the_camera() {
+        let (sender, receiver) = channel();
+        let engine = AudioEngine {
+            requests: Some(sender),
+            controls: Arc::new(Controls::default()),
+            subtitle_keys: HashMap::new(),
+            subtitles: Mutex::default(),
+        };
+        engine.controls.available.store(true, Relaxed);
+        let head = [0.0, 0.0, 0.0];
+        // Beyond 16 blocks of the head, but inside range of a third-person camera.
+        engine.play_sound_at(
+            "random.click",
+            SoundCategory::World,
+            [20.0, 0.0, 0.0],
+            head,
+            1.0,
+            1.0,
+        );
+        assert!(receiver.try_recv().is_err());
+        engine.set_camera_position([10.0, 0.0, 0.0]);
+        engine.play_sound_at(
+            "random.click",
+            SoundCategory::World,
+            [20.0, 0.0, 0.0],
+            head,
+            1.0,
+            1.0,
+        );
+        assert!(receiver.try_recv().is_ok());
+        // Near the head but beyond 16 blocks of the camera: culled.
+        engine.set_camera_position([-10.0, 0.0, 0.0]);
+        engine.play_sound_at(
+            "random.click",
+            SoundCategory::World,
+            [8.0, 0.0, 0.0],
+            head,
+            1.0,
+            1.0,
+        );
+        assert!(receiver.try_recv().is_err());
     }
 
     #[test]
