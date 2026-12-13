@@ -116,7 +116,7 @@ fn vein(c: &mut Area, r: &mut JavaRandom, start: glam::DVec3, size: i32, ore: u1
             + 1.)
             * 0.5;
         // Nether pockets of a streamed owner reach eight blocks past its neighbors.
-        let (min, max) = if c.has_live_neighbors() {
+        let (min, max) = if c.has_neighbors() {
             (glam::IVec3::new(-32, 0, -32), glam::IVec3::new(47, 255, 47))
         } else {
             (glam::IVec3::ZERO, glam::IVec3::new(31, 255, 31))

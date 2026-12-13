@@ -357,7 +357,9 @@ class WorldOracle {
         if (streamedDungeon) streamedGenerator[0] = gen;
         int cx = Integer.parseInt(args[3]), cz = Integer.parseInt(args[4]);
         boolean decorated = args[0].equals("decorated") || args[0].equals("dungeon");
-        int radius = decorated || args[0].equals("lightning") || args[0].equals("light") ? 2 : 0;
+        // Nether pillars read terrain up to three chunks away from the decorated one.
+        int radius = args[0].equals("decorated") && args[1].startsWith("NETHER_") ? 3
+            : decorated || args[0].equals("lightning") || args[0].equals("light") ? 2 : 0;
         if (streamedDungeon) world.rand.setSeed(Long.parseLong(args[2]));
         int first = streamedDungeon ? -2 : -radius, last = streamedDungeon ? 1 : radius;
         for (int dz = first; dz <= last; dz++) {

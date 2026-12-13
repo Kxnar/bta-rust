@@ -213,10 +213,10 @@ impl<'w> Area<'w> {
             height => height,
         })
     }
-    /// Feature bounds: the classic 32x32 population window, or every loaded
-    /// neighbor tile while a streamed owner decorates.
+    /// Feature bounds: every tile in view when missing ones can be generated, or the
+    /// classic 32x32 population window.
     pub(super) fn in_view(&self, p: IVec3) -> bool {
-        if self.live_world.is_some() {
+        if self.has_neighbors() {
             self.locate(p).is_some()
         } else {
             super::inside(p)
@@ -241,6 +241,9 @@ impl<'w> Area<'w> {
         self.immediate_updates = true;
         self.flow(p, fluid);
         self.immediate_updates = false;
+    }
+    pub(super) fn has_neighbors(&self) -> bool {
+        self.live_world.is_some() || self.generator.is_some()
     }
     pub(super) fn has_live_neighbors(&self) -> bool {
         self.live_world.is_some()
