@@ -391,6 +391,11 @@ fn live_preset_terrain_and_decoration() {
         (WorldType::Nether, 0, -1, -1, false),
         (WorldType::Nether, 12345, 4, 9, false),
         (WorldType::Nether, 12345, 6, -39, false),
+        // GEN-19: solid columns that reach the generation ceiling keep their stone.
+        (WorldType::OverworldDefault, 0, 1999999, 1999999, false),
+        (WorldType::OverworldExtended, 0, 1999999, 1999999, false),
+        // GEN-20: lava floes and shelves round their cell fraction through float32.
+        (WorldType::Nether, 0, 1999999, 1999999, false),
         (WorldType::OverworldDefault, 12345, 6, -39, true),
         (WorldType::OverworldDefault, 12345, 6, -38, true),
         (WorldType::OverworldDefault, 12345, 6, -37, true),

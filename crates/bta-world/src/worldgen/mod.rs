@@ -302,6 +302,15 @@ mod tests {
             255
         );
 
+        // GEN-05: variants without loaded assets and the air row belong to the grid too.
+        let mut origin = generator.generate(0, 0);
+        generator.decorate(&mut origin);
+        assert_eq!(origin.get_block(10, 0, 0), 5);
+        let section = origin.sections[0].as_ref().unwrap();
+        let blocks = (0..256).filter(|i| section.get_block(i & 15, 0, i >> 4) != 0);
+        assert_eq!(blocks.count(), 56);
+        assert_eq!(section.get_meta(0, 0, 2), 1);
+
         let mut wire = generator.generate(i32::from(REDSTONE_WIRE / 8), 0);
         generator.decorate(&mut wire);
         assert_eq!(wire.get_block(usize::from(REDSTONE_WIRE % 8) * 2, 0, 0), 0);
