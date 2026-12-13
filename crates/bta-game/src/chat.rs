@@ -221,8 +221,7 @@ fn weather_command(args: &[&str], sim: &mut Sim) -> CommandOutput {
         }
         _ => return CommandOutput::error("Usage: /weather <clear|weather> [duration] [power]"),
     };
-    sim.weather_manager
-        .override_from_command(weather, duration, power);
+    sim.override_weather(weather, duration, power);
     CommandOutput::say(format!("Set the weather to weather.{key}.name"))
 }
 

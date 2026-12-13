@@ -591,10 +591,12 @@ fn live_weather_transition_and_portals() {
     .collect::<Vec<_>>();
     let text = String::from_utf8(live_oracle(&args)).unwrap();
     let mut rows = text.lines();
-    let mut wm = WeatherManager::new(12345, WorldType::OverworldDefault);
+    let mut wm = WeatherManager::new(WorldType::OverworldDefault);
+    // WEATHER-07: every roll comes from the shared `World.rand`.
+    let mut rng = bta_core::rng::JavaRandom::new(12345);
     wm.override_weather(Weather::Storm, 1, 0.8);
     for i in 0..1005 {
-        wm.tick(WorldType::OverworldDefault, Season::Spring, true);
+        wm.tick(WorldType::OverworldDefault, Season::Spring, true, &mut rng);
         if [0, 250, 501, 1004].contains(&i) {
             let w = wm.snapshot();
             let row = rows.next().unwrap();
@@ -721,6 +723,166 @@ fn live_atmosphere_colors() {
     }
 }
 
+/// WEATHER-02, 03, 04, 08, 10 and 11: the weather callbacks over one fixture of
+/// exposed, roofed, frozen, flooded and lit columns in four biomes.
+#[test]
+fn live_weather_columns() {
+    if !jar_present() {
+        return;
+    }
+    use bta_core::chunk::{ChunkData, ChunkSection};
+    use bta_world::{BlockPos, ChunkPos, Weather, WeatherManager, World, ids::*, weather::*};
+    let cases = [
+        ("FLAT", "OVERWORLD_CLEAR", "1", "env"),
+        ("FLAT", "OVERWORLD_RAIN_BLOOD", "1", "env"),
+        ("FLAT", "OVERWORLD_SNOW", "0.9", "env"),
+        ("OVERWORLD_WINTER", "OVERWORLD_CLEAR", "1", "env"),
+        ("OVERWORLD_WINTER", "OVERWORLD_WINTER_SNOW", "0.9", "env"),
+        ("OVERWORLD_WINTER", "OVERWORLD_SNOW", "0.9", "env"),
+        ("OVERWORLD_WINTER", "OVERWORLD_SNOW", "0.55", "env"),
+        ("OVERWORLD_RETRO", "OVERWORLD_SNOW", "0.9", "env"),
+        ("FLAT", "OVERWORLD_CLEAR", "1", "load"),
+        ("FLAT", "OVERWORLD_SNOW", "0.9", "load"),
+        ("FLAT", "OVERWORLD_SNOW", "0.6", "load"),
+        ("OVERWORLD_WINTER", "OVERWORLD_CLEAR", "1", "load"),
+        ("OVERWORLD_WINTER", "OVERWORLD_WINTER_SNOW", "0.9", "load"),
+        ("FLAT", "OVERWORLD_CLEAR", "1", "tick"),
+        ("OVERWORLD_WINTER", "OVERWORLD_CLEAR", "1", "tick"),
+        ("OVERWORLD_RETRO", "OVERWORLD_CLEAR", "1", "tick"),
+    ];
+    let args: Vec<_> = cases
+        .iter()
+        .map(|(kind, weather, power, what)| {
+            ["weather_columns", kind, "12345", weather, power, what]
+                .map(str::to_owned)
+                .to_vec()
+        })
+        .collect();
+    let text = String::from_utf8(live_oracle(&args)).unwrap();
+    let mut rows = text.lines();
+    for case @ (kind, weather, power, what) in cases {
+        let kind = match kind {
+            "FLAT" => WorldType::Flat,
+            "OVERWORLD_WINTER" => WorldType::OverworldWinter,
+            _ => WorldType::OverworldRetro,
+        };
+        let weather = match weather {
+            "OVERWORLD_CLEAR" => Weather::Clear,
+            "OVERWORLD_RAIN_BLOOD" => Weather::BloodRain,
+            "OVERWORLD_SNOW" => Weather::Snow,
+            _ => Weather::WinterSnow,
+        };
+        let mut world = World::new(12345, kind);
+        for x in -1..=1 {
+            for z in -1..=1 {
+                let mut section = Box::new(ChunkSection::new(0));
+                let mut registry = std::collections::BTreeMap::new();
+                for (i, name) in ["plains", "taiga", "desert", "glacier"].iter().enumerate() {
+                    registry.insert(format!("minecraft:overworld.{name}"), i as i32);
+                }
+                for i in 0..512 {
+                    let x = i & 15;
+                    section.set_biome(x, i >> 8 << 3, i >> 4 & 15, (x / 4) as i8);
+                }
+                let mut chunk = ChunkData {
+                    x_pos: x,
+                    z_pos: z,
+                    terrain_populated: true,
+                    biome_registry: registry,
+                    ..Default::default()
+                };
+                chunk.sections[0] = Some(section);
+                world.insert_chunk(chunk, false);
+            }
+        }
+        for x in 0..16 {
+            for z in 0..16 {
+                let k = (x * 7 + z * 5) % 12;
+                let mut set = |y, id, meta| {
+                    world.set_block(BlockPos { x, y, z }, id, meta);
+                };
+                set(1, STONE, 0);
+                let flooded = matches!(k, 5 | 11);
+                set(2, if flooded { FLUID_WATER_STILL } else { STONE }, 0);
+                let top = match k {
+                    _ if (x, z) == (15, 15) => 820,
+                    4 | 11 => ICE,
+                    5 => FLUID_WATER_STILL,
+                    _ => STONE,
+                };
+                set(3, top, 0);
+                let snow = [-1i32, 0, 3, 0x82, -1, -1, -1, 1, -1, -1, 6, -1][k as usize];
+                if snow >= 0 {
+                    set(4, LAYER_SNOW, snow as u8);
+                }
+                match k {
+                    6 => set(10, GLASS, 0),
+                    8 => set(4, 80, 0),
+                    9 => set(7, 290, 0),
+                    _ => {}
+                }
+            }
+        }
+        let mut wm = WeatherManager::new(kind);
+        wm.override_weather(weather, 1000, power.parse().unwrap());
+        let season = kind.season_config().state(0).season();
+        let mut rng = bta_core::rng::JavaRandom::new(12345);
+        match what {
+            "load" => wm
+                .load_weather(season)
+                .unwrap()
+                .settle(&mut world, ChunkPos { x: 0, z: 0 }),
+            "env" => {
+                for i in 0..300 * 256 {
+                    let column = (i >> 4 & 15, i & 15);
+                    environment_update(
+                        &mut world,
+                        wm.snapshot(),
+                        season,
+                        &mut rng,
+                        column,
+                        Vec::new,
+                    );
+                }
+            }
+            _ => {
+                for i in 0..256 {
+                    let (x, z) = (i >> 4, i & 15);
+                    let p = BlockPos { x, y: 4, z };
+                    if world.block(p) == LAYER_SNOW && snow_layer_melts(&world, p, season) {
+                        world.set_block(p, AIR, 0);
+                    }
+                }
+            }
+        }
+        for x in 0..16 {
+            for z in 0..16 {
+                let mut row = format!("{x} {z}:");
+                for y in 1..13 {
+                    let p = BlockPos { x, y, z };
+                    row += &format!(" {}/{}", world.block(p), world.meta(p));
+                }
+                let mut expected = rows.next().unwrap().to_owned();
+                if what == "env" {
+                    // Java wakes fluids inside the neighbor notification; the simulation
+                    // does so when it next drains block changes.
+                    expected = expected.replace(
+                        &format!(" {FLUID_WATER_FLOWING}/"),
+                        &format!(" {FLUID_WATER_STILL}/"),
+                    );
+                }
+                assert_eq!(row, expected, "{case:?}");
+            }
+        }
+        assert_eq!(
+            rng.next_int().to_string(),
+            rows.next().unwrap(),
+            "{case:?} rolls"
+        );
+    }
+    assert!(rows.next().is_none());
+}
+
 #[test]
 fn live_lightning_target() {
     if !jar_present() {
@@ -742,6 +904,7 @@ fn live_lightning_target() {
     }
     let target = lightning_target(
         &world,
+        bta_world::Weather::Storm,
         &mut bta_core::rng::JavaRandom::new(12345),
         0,
         0,

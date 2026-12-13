@@ -82,11 +82,7 @@ fn scatter_patch(
     };
     let z = r.next_int_bounded(16) + 8;
     if surface {
-        y = if id == SUGARCANE {
-            height_value(c, x, z)
-        } else {
-            height_value(c, x, z)
-        };
+        y = height_value(c, x, z);
     }
     if matches!(id, TALLGRASS | TALLGRASS_FERN | DEADBUSH | SPINIFEX) || (ids.len() > 1) {
         while y > 0 && matches!(get(c, IVec3::new(x, y, z)), AIR | 290..=300) {

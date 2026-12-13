@@ -69,15 +69,18 @@ impl World {
             if generator.world_type.streamed_population() {
                 return Ok((c, no_height_map));
             }
-            let dirty = no_height_map || !c.terrain_populated;
+            let populated = c.terrain_populated;
             generator.decorate_with_table(&mut c, block_table);
-            return Ok((c, dirty));
+            // `insert_chunk` finishes a new population with the world's weather.
+            c.terrain_populated = populated;
+            return Ok((c, no_height_map || !populated));
         }
         if generator.world_type.streamed_population() {
             return Ok((generator.generate(pos.x, pos.z), true));
         }
         let mut c = generator.generate_unlit(pos.x, pos.z);
         generator.decorate_with_table(&mut c, block_table);
+        c.terrain_populated = false;
         Ok((c, true))
     }
     pub(crate) fn load_entities(&mut self, entities: &mut crate::entities::Entities) {
@@ -236,6 +239,7 @@ impl World {
                 if !self.generator.world_type.streamed_population() {
                     dirty = !c.terrain_populated;
                     self.generator.decorate_with_table(&mut c, &self.blocks);
+                    c.terrain_populated = !dirty;
                 }
                 self.insert_chunk(c, dirty);
             }
@@ -277,6 +281,11 @@ impl World {
         self.population_sky.fresh.insert((p.x, p.z));
         self.publish_chunk(c, dirty);
         if !self.generator.world_type.streamed_population() {
+            let loaded = self.chunks.get_mut(&p);
+            if let Some(loaded) = loaded.filter(|c| !c.meta.terrain_populated) {
+                loaded.meta.terrain_populated = true;
+                self.settle_weather(p);
+            }
             return;
         }
         for dz in -1..=1 {
@@ -456,6 +465,14 @@ impl World {
         }
         loaded.meta.terrain_populated = true;
         loaded.dirty = true;
+        self.settle_weather(owner);
+    }
+
+    /// WEATHER-02: `ChunkProviderThreaded.decorate` ends with the weather's effect.
+    fn settle_weather(&mut self, p: ChunkPos) {
+        if let Some(weather) = self.load_weather {
+            weather.settle(self, p);
+        }
     }
 
     fn publish_chunk(&mut self, mut c: ChunkData, mut dirty: bool) {

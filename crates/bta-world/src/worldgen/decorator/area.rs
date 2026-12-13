@@ -175,7 +175,7 @@ impl<'w> Area<'w> {
             .map(|(key, id)| (remap(key), id))
             .collect();
         let mut heights = vec![UNCHANGED; (side * side) as usize * 256];
-        for (old, columns) in self.heights.chunks_exact(256).enumerate() {
+        for (old, columns) in self.heights.as_chunks::<256>().0.iter().enumerate() {
             let start = (remap((old as u32) << 16) >> 16) as usize * 256;
             heights[start..start + 256].copy_from_slice(columns);
         }

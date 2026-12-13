@@ -250,7 +250,7 @@ pub(crate) struct ClientEffects {
     ids: FxIds,
     /// `HudIngame.prevVignetteBrightness` (starts at 1).
     vignette: f32,
-    bolts: Vec<(LightningBolt, u8)>,
+    bolts: Vec<LightningBolt>,
     hurt_time: u8,
     hurt_yaw: f32,
     last_health: i32,
@@ -474,10 +474,6 @@ impl ClientEffects {
         };
         self.prev_fov_mod = self.fov_mod;
         self.fov_mod += (target - self.fov_mod) * 0.5;
-        self.bolts.retain_mut(|(_, life)| {
-            *life = life.saturating_sub(1);
-            *life > 0
-        });
 
         // Limb swing (EntityLiving.onUpdate) and body yaw (renderYawOffset).
         let d = self.pos - self.prev_pos;
@@ -570,15 +566,17 @@ impl ClientEffects {
         }
 
         // Lightning bolts and thunder.
-        let w = sim.weather();
-        if let Some(strike) = w.lightning_strike {
-            let pos = DVec3::new(
-                strike.x as f64 + 0.5,
-                strike.y as f64,
-                strike.z as f64 + 0.5,
-            );
-            let seed = self.particles.rng().next_long();
-            self.bolts.push((LightningBolt { pos, seed }, 8));
+        self.bolts.clear();
+        self.bolts
+            .extend(sim.lightning_bolts().map(|bolt| LightningBolt {
+                pos: DVec3::new(
+                    f64::from(bolt.at.x) + 0.5,
+                    f64::from(bolt.at.y),
+                    f64::from(bolt.at.z) + 0.5,
+                ),
+                seed: bolt.seed,
+            }));
+        for &strike in sim.lightning_strikes() {
             self.cues
                 .extend(lightning_sounds(strike, &mut self.sound_rng));
         }
@@ -915,7 +913,7 @@ impl ClientEffects {
             dimension: dimension_of(sim),
             breaking: sim.mining.map(|m| (m.pos, m.progress.clamp(0.0, 1.0))),
             weather: weather_state(sim),
-            lightning: self.bolts.iter().map(|(b, _)| *b).collect(),
+            lightning: self.bolts.clone(),
             particles: self.particles.render(partial),
             screen,
             third_person_player: third.then(|| model.clone()).filter(|_| !sim.player.dead),

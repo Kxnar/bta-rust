@@ -201,6 +201,11 @@ impl Sim {
         let active = column(self.player.position);
         // GameRules.RANDOM_TICK_SPEED, 4 by default.
         let random_ticks = self.rule_integer("randomTickSpeed", 4);
+        let season = self.seasons.season();
+        let weather = self
+            .weather_manager
+            .active_weather()
+            .map(|_| self.weather_manager.snapshot());
         let mut chunks: Vec<_> = self
             .world
             .loaded_chunks()
@@ -229,6 +234,23 @@ impl Sim {
                         self.cave_sound_counter =
                             6000 + self.drop_rng.next_int_bounded(12000) as u16;
                     }
+                }
+            }
+            // WEATHER-01: the weather column is the same generator's next sample.
+            if let Some(weather) = weather {
+                self.random_lcg = self.random_lcg.wrapping_mul(3).wrapping_add(1013904223);
+                let v = self.random_lcg >> 2;
+                let column = (c.x * 16 + (v & 15), c.z * 16 + ((v / 256) & 15));
+                let (entities, player) = (&self.entities, self.player.bounds());
+                if let Some(strike) = weather::environment_update(
+                    &mut self.world,
+                    weather,
+                    season,
+                    &mut self.drop_rng,
+                    column,
+                    || entities.living_bounds().chain([player]).collect(),
+                ) {
+                    self.lightning.strike(strike);
                 }
             }
             let mut draw = 0;
@@ -289,6 +311,13 @@ impl Sim {
                 > 11u8.saturating_sub(self.world.blocks.light_block(ICE)) =>
             {
                 self.world.set_block(p, FLUID_WATER_FLOWING, 0);
+            }
+            // The world drop cause leaves nothing behind.
+            LAYER_SNOW => {
+                let season = self.seasons.season();
+                if weather::snow_layer_melts(&self.world, p, season) {
+                    self.world.set_block(p, AIR, 0);
+                }
             }
             BLOCK_SNOW if self.world.packed_light(p) & 15 > 11 => {
                 self.drop_mined_item(p, ItemStack::new(AMMO_SNOWBALL, 4));
@@ -1137,8 +1166,7 @@ impl Sim {
             Weather::Rain | Weather::Storm | Weather::BloodRain
         ) {
             let clear = Weather::default_for(self.world.generator.world_type);
-            self.weather_manager
-                .override_from_command(clear, None, None);
+            self.override_weather(clear, None, None);
         }
     }
 }
@@ -1155,6 +1183,7 @@ fn has_random_tick(id: u16) -> bool {
             | SUGARCANE
             | ICE
             | BLOCK_SNOW
+            | LAYER_SNOW
             | 721
             | 690
             | 691

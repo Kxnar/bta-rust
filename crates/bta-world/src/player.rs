@@ -381,6 +381,20 @@ impl Player {
             self.death_message = Some(self.environment_death_key(w));
         }
     }
+    /// `Entity.thunderHit`: five fire damage, then one step towards burning.
+    pub(crate) fn thunder_hit(&mut self, w: &World) {
+        self.hurt_in_environment(w, 5, Some(2));
+        if self.fire_ticks > 0 {
+            self.fire_ticks = self.fire_ticks.saturating_add(1);
+        } else if self.fire_contact_delay > 0 {
+            self.fire_contact_delay -= 1;
+            if self.fire_contact_delay == 0 {
+                self.fire_ticks = 300;
+            }
+        } else {
+            self.fire_ticks = 1;
+        }
+    }
     fn environment_death_key(&self, w: &World) -> &'static str {
         let body = self.bounds();
         let feet = BlockPos::from_coords(self.position.to_array());
