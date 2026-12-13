@@ -647,3 +647,129 @@ fn drag_plan_matches_java_preview_and_commit() {
     assert_eq!(s.inventory.slots[12], Some(ItemStack::new(3, 64)));
     assert_eq!(s.inventory.slots[13], Some(ItemStack::new(3, 64)));
 }
+
+fn mv(st: &mut MenuState, s: &mut Sim, slot: SlotRef, action: MoveAction, alt: bool) {
+    let book = RecipeBook::build(&s.registry);
+    apply(st, MenuOp::Move { slot, action, alt }, s, &book);
+}
+
+#[test]
+fn inv03_modifier_keys_pick_the_java_move_action() {
+    use MoveAction::*;
+    // (shift, ctrl, alt, space)
+    assert_eq!(MoveAction::from_modifiers(false, false, false, false), None);
+    assert_eq!(
+        MoveAction::from_modifiers(true, false, false, false),
+        Some(Stack)
+    );
+    assert_eq!(
+        MoveAction::from_modifiers(false, false, true, false),
+        Some(Stack)
+    );
+    assert_eq!(
+        MoveAction::from_modifiers(false, true, false, false),
+        Some(Single)
+    );
+    assert_eq!(
+        MoveAction::from_modifiers(true, true, false, false),
+        Some(Similar)
+    );
+    assert_eq!(
+        MoveAction::from_modifiers(true, true, true, true),
+        Some(All)
+    );
+}
+
+#[test]
+fn inv03_ctrl_moves_one_item_and_shift_ctrl_moves_similar_stacks() {
+    let mut s = sim();
+    let mut st = MenuState::default();
+    s.inventory.slots[9] = Some(ItemStack::new(5, 10));
+    s.inventory.slots[10] = Some(ItemStack::new(5, 4));
+    s.inventory.slots[11] = Some(ItemStack::new(6, 3));
+    mv(&mut st, &mut s, SlotRef::Inv(9), MoveAction::Single, false);
+    assert_eq!(s.inventory.slots[9], Some(ItemStack::new(5, 9)));
+    assert_eq!(s.inventory.slots[0], Some(ItemStack::new(5, 1)));
+    mv(&mut st, &mut s, SlotRef::Inv(9), MoveAction::Similar, false);
+    // Both stacks of item 5 go to the hotbar; item 6 stays.
+    assert_eq!(s.inventory.slots[9], None);
+    assert_eq!(s.inventory.slots[10], None);
+    assert_eq!(s.inventory.slots[11], Some(ItemStack::new(6, 3)));
+    let moved: u16 = s.inventory.slots[..9]
+        .iter()
+        .flatten()
+        .map(|s| s.count)
+        .sum();
+    assert_eq!(moved, 14);
+}
+
+#[test]
+fn inv03_space_moves_the_whole_group_and_alt_targets_the_crafting_grid() {
+    let mut s = sim();
+    let mut st = MenuState::default();
+    s.inventory.slots[9] = Some(ItemStack::new(5, 3));
+    s.inventory.slots[12] = Some(ItemStack::new(6, 2));
+    s.inventory.slots[2] = Some(ItemStack::new(7, 2));
+    mv(&mut st, &mut s, SlotRef::Inv(9), MoveAction::All, false);
+    // Main inventory stacks go to the hotbar; the hotbar stack is untouched.
+    assert!(s.inventory.slots[9..].iter().all(Option::is_none));
+    assert_eq!(s.inventory.slots[2], Some(ItemStack::new(7, 2)));
+    let main_moved: u16 = s.inventory.slots[..9]
+        .iter()
+        .flatten()
+        .filter(|s| s.id != 7)
+        .map(|s| s.count)
+        .sum();
+    assert_eq!(main_moved, 5);
+
+    let mut s = sim();
+    s.inventory.slots[9] = Some(ItemStack::new(5, 3));
+    mv(&mut st, &mut s, SlotRef::Inv(9), MoveAction::Stack, true);
+    assert_eq!(s.inventory.slots[9], None);
+    assert_eq!(st.craft.iter().flatten().map(|c| c.count).sum::<u16>(), 3);
+}
+
+#[test]
+fn item07_dye_on_the_cursor_refills_or_recolors_a_brush() {
+    use bta_world::ids::PAINTBRUSH;
+    let mut s = sim();
+    let mut st = MenuState::default();
+    let dye = |meta| ItemStack::with_meta(16479, 2, meta);
+    s.inventory.slots[9] = Some(ItemStack::new(PAINTBRUSH, 1));
+    st.cursor = Some(dye(3));
+    click(&mut st, &mut s, SlotRef::Inv(9), Button::Right, false);
+    let brush = s.inventory.slots[9].unwrap();
+    assert_eq!(brush.meta & 127, 56);
+    assert_eq!(st.cursor.map(|c| c.count), Some(1));
+    // The same colour adds eight more uses.
+    click(&mut st, &mut s, SlotRef::Inv(9), Button::Right, false);
+    assert_eq!(s.inventory.slots[9].unwrap().meta & 127, 48);
+    assert_eq!(st.cursor, None);
+}
+
+#[test]
+fn inv18_result_slot_shift_and_controller_x_follow_swap_crafting_buttons() {
+    // Controller X is a synthetic Shift click (Java mouse button 10), so the
+    // shift argument below is what `quick_move` feeds in for both inputs.
+    assert_eq!(
+        CraftAmount::modifiers(true, false, false),
+        Some(CraftAmount::Stack)
+    );
+    assert_eq!(
+        CraftAmount::modifiers(true, false, true),
+        Some(CraftAmount::Once)
+    );
+    assert_eq!(
+        CraftAmount::modifiers(false, true, false),
+        Some(CraftAmount::Once)
+    );
+    assert_eq!(
+        CraftAmount::modifiers(false, true, true),
+        Some(CraftAmount::Stack)
+    );
+    assert_eq!(
+        CraftAmount::modifiers(true, true, true),
+        Some(CraftAmount::All)
+    );
+    assert_eq!(CraftAmount::modifiers(false, false, true), None);
+}

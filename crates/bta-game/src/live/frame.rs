@@ -284,6 +284,9 @@ impl LiveApp {
             self.keys.contains(&KeyCode::ControlLeft) || self.keys.contains(&KeyCode::ControlRight);
         self.input.shift = shift;
         self.input.ctrl = ctrl;
+        self.input.alt =
+            self.keys.contains(&KeyCode::AltLeft) || self.keys.contains(&KeyCode::AltRight);
+        self.input.space = self.keys.contains(&KeyCode::Space);
         let description = self.launcher.config.key_for("description");
         self.input.description =
             !description.is_empty() && self.keys.iter().any(|k| format!("{k:?}") == description);

@@ -135,8 +135,45 @@ impl CraftAmount {
     }
 }
 
+/// `InventoryAction.MOVE_*` for a non-result slot (INV-03).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MoveAction {
+    /// Shift or Alt: the whole stack.
+    Stack,
+    /// Ctrl: one item.
+    Single,
+    /// Shift+Ctrl: every stack that stacks with the clicked one.
+    Similar,
+    /// Space: every stack in the clicked slot's group.
+    All,
+}
+
+impl MoveAction {
+    /// `ScreenContainerAbstract.clickInventory` for a slot that is not a result slot.
+    pub(crate) fn from_modifiers(shift: bool, ctrl: bool, alt: bool, space: bool) -> Option<Self> {
+        if space {
+            Some(Self::All)
+        } else if shift && ctrl {
+            Some(Self::Similar)
+        } else if shift || alt {
+            Some(Self::Stack)
+        } else if ctrl {
+            Some(Self::Single)
+        } else {
+            None
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum MenuOp {
+    /// Shift, Ctrl, Shift+Ctrl, Alt or Space click on a non-result slot. `alt`
+    /// sends the items to the crafting grid in the Player and Workbench menus.
+    Move {
+        slot: SlotRef,
+        action: MoveAction,
+        alt: bool,
+    },
     Craft(CraftAmount),
     Click {
         slot: SlotRef,
@@ -596,6 +633,9 @@ impl Menu<'_> {
         if button == Button::Right && self.interact_quiver(slot) {
             return;
         }
+        if button == Button::Right && self.interact_brush(slot) {
+            return;
+        }
         if button == Button::Middle {
             if self.sim.player.creative()
                 && self.st.cursor.is_none()
@@ -864,7 +904,21 @@ impl Menu<'_> {
             return;
         }
         let Some(item) = self.get(slot) else { return };
-        let targets: Vec<SlotRef> = match slot {
+        let targets = self.quick_targets(slot, item);
+        if targets.is_empty() {
+            return;
+        }
+        let Some(taken) = self.take(slot, item.count) else {
+            return;
+        };
+        // A shift move runs the take callback even when the destination is full.
+        let rest = self.merge(taken, &targets);
+        self.set(slot, rest);
+    }
+
+    /// `MenuAbstract.getTargetSlots` for the clicked slot.
+    fn quick_targets(&self, slot: SlotRef, item: ItemStack) -> Vec<SlotRef> {
+        match slot {
             SlotRef::Inv(i) => {
                 let mut t = self.container_targets(item);
                 if t.is_empty() {
@@ -896,16 +950,115 @@ impl Menu<'_> {
                 }
                 t
             }
-        };
-        if targets.is_empty() {
-            return;
         }
-        let Some(taken) = self.take(slot, item.count) else {
-            return;
+    }
+
+    /// `MenuAbstract.getMoveSlots`: the slots Space and Shift+Ctrl sweep for the
+    /// clicked slot. Space keeps the 27 main and 9 hotbar slots apart.
+    fn move_group(&self, slot: SlotRef, action: MoveAction) -> Vec<SlotRef> {
+        let inventory = |range: std::ops::Range<usize>| range.map(SlotRef::Inv).collect();
+        match slot {
+            SlotRef::Inv(i) if action == MoveAction::All => {
+                if i >= 9 {
+                    inventory(9..36)
+                } else {
+                    inventory(0..9)
+                }
+            }
+            SlotRef::Inv(_) => (9..36).chain(0..9).map(SlotRef::Inv).collect(),
+            SlotRef::Armor(_) => (0..4).map(SlotRef::Armor).collect(),
+            SlotRef::Craft(_) => self
+                .st
+                .kind
+                .grid_cells()
+                .iter()
+                .map(|&i| SlotRef::Craft(i))
+                .collect(),
+            SlotRef::Chest(_) | SlotRef::Tile(_) => self.container_slots(),
+            other => vec![other],
+        }
+    }
+
+    /// `MenuAbstract.handleItemMove` for MOVE_SINGLE_ITEM, MOVE_SIMILAR, MOVE_ALL
+    /// and a crafting-grid MOVE_STACK (INV-03).
+    fn move_items(&mut self, slot: SlotRef, action: MoveAction, alt: bool) {
+        let Some(item) = self.get(slot) else { return };
+        let to_grid = alt
+            && matches!(self.st.kind, MenuKind::Player | MenuKind::Workbench(_))
+            && matches!(slot, SlotRef::Inv(_) | SlotRef::Armor(_));
+        let targets: Vec<SlotRef> = if to_grid {
+            self.st
+                .kind
+                .grid_cells()
+                .iter()
+                .map(|&i| SlotRef::Craft(i))
+                .collect()
+        } else {
+            self.quick_targets(slot, item)
         };
-        // A shift move runs the take callback even when the destination is full.
-        let rest = self.merge(taken, &targets);
-        self.set(slot, rest);
+        match action {
+            MoveAction::Stack => {
+                if let Some(taken) = self.take(slot, item.count) {
+                    let rest = self.merge(taken, &targets);
+                    self.set(slot, rest);
+                }
+            }
+            MoveAction::Single => {
+                if targets.is_empty() {
+                    return;
+                }
+                if let Some(taken) = self.take(slot, 1)
+                    && let Some(rest) = self.merge(taken, &targets)
+                {
+                    // `stackInSlot.stackSize += item.stackSize`.
+                    let now = self.get(slot).map_or(0, |s| s.count);
+                    self.set(
+                        slot,
+                        Some(ItemStack {
+                            count: now + rest.count,
+                            ..item
+                        }),
+                    );
+                }
+            }
+            MoveAction::Similar | MoveAction::All => {
+                if targets.is_empty() {
+                    return;
+                }
+                for source in self.move_group(slot, action) {
+                    let Some(stack) = self.get(source) else {
+                        continue;
+                    };
+                    if action == MoveAction::Similar && !same(item, stack) {
+                        continue;
+                    }
+                    let space: u32 = targets
+                        .iter()
+                        .map(|&target| {
+                            if !self.accepts(target, stack) {
+                                return 0;
+                            }
+                            let limit = self.limit(target, stack);
+                            u32::from(match self.get(target) {
+                                None => limit,
+                                Some(held) if same(held, stack) => limit.saturating_sub(held.count),
+                                _ => 0,
+                            })
+                        })
+                        .sum();
+                    let amount = space.min(u32::from(stack.count)) as u16;
+                    if amount == 0 {
+                        continue;
+                    }
+                    let Some(taken) = self.take(source, amount) else {
+                        continue;
+                    };
+                    if let Some(rest) = self.merge(taken, &targets) {
+                        drop_stack(self.sim, rest);
+                    }
+                }
+            }
+        }
     }
 
     fn all_slots(&self) -> Vec<SlotRef> {
@@ -939,6 +1092,32 @@ impl Menu<'_> {
             MenuKind::Tile(_, t) => (0..t.slots()).map(SlotRef::Tile).collect(),
             _ => vec![],
         }
+    }
+
+    /// `ItemPaintBrush.onInventoryInteract` (ITEM-07). Right-clicking a brush
+    /// with a dye on the cursor adds eight uses, or replaces the colour with a
+    /// fresh eight. A brush on the cursor is `INTERACT_GRABBED` and does nothing.
+    fn interact_brush(&mut self, slot: SlotRef) -> bool {
+        use bta_world::ids::PAINTBRUSH;
+        if self.is_output(slot)
+            || matches!(slot, SlotRef::Tile(_) if matches!(self.st.kind, MenuKind::Tile(_, TileUi::Flag)))
+        {
+            return false;
+        }
+        if self.st.cursor.is_some_and(|stack| stack.id == PAINTBRUSH) {
+            return true;
+        }
+        let Some(mut brush) = self.get(slot).filter(|stack| stack.id == PAINTBRUSH) else {
+            return false;
+        };
+        let Some(mut dye) = self.st.cursor else {
+            return true;
+        };
+        if brush.apply_dye_to_brush(&mut dye) {
+            self.st.cursor = Some(dye).filter(|stack| stack.count > 0);
+            self.set(slot, Some(brush));
+        }
+        true
     }
 
     fn interact_quiver(&mut self, slot: SlotRef) -> bool {
@@ -1164,6 +1343,7 @@ pub(crate) fn apply(
                 }
             }
         }
+        MenuOp::Move { slot, action, alt } => m.move_items(slot, action, alt),
         MenuOp::Craft(amount) => m.craft_to_inventory(amount),
         MenuOp::Gather(_) => m.gather(),
         MenuOp::Distribute { slots, mode } => m.distribute(&slots, mode),
