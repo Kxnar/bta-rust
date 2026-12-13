@@ -32,7 +32,7 @@ const KNOWN_BLOCKS: [u64; 18] = [
     0x000003ffffc3f41f,
 ];
 
-const fn known_block(id: u16) -> bool {
+pub(crate) const fn known_block(id: u16) -> bool {
     let word = (id >> 6) as usize;
     word < KNOWN_BLOCKS.len() && KNOWN_BLOCKS[word] >> (id & 63) & 1 != 0
 }

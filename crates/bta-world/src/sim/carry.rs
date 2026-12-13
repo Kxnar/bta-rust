@@ -198,6 +198,15 @@ impl Sim {
                             .encode(containers::position(tile).unwrap_or_default(), Some(tile));
                     }
                 }
+                500 | 501 => {
+                    let seen = self.held_sensor_sees(held.meta);
+                    if seen && held.block == 500 {
+                        // Java plays it at the position left in the carried tile.
+                        let at = containers::position(tile).unwrap_or_default();
+                        self.sounds.push((at, "tile.sensor_block.sense"));
+                    }
+                    held.block = 500 + u16::from(seen);
+                }
                 _ => {}
             }
         }

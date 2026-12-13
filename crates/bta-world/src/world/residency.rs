@@ -524,6 +524,8 @@ impl World {
                         t.get_string("id"),
                         Some(
                             "minecraft:furnace"
+                                | "minecraft:piston_moving"
+                                | "Piston"
                                 | "Furnace"
                                 | "minecraft:furnace_blast"
                                 | "minecraft:trommel"
@@ -539,7 +541,7 @@ impl World {
                         && (0..256).contains(&b.y)
                         && matches!(
                             local.block((b.x & 15) as usize, b.y as usize, (b.z & 15) as usize),
-                            660..=663 | 670..=671 | 640 | 900
+                            523 | 660..=663 | 670..=671 | 640 | 900
                         )
                 }),
         );

@@ -153,7 +153,7 @@ impl Container {
         }
     }
     pub(crate) fn decode(t: &Tag) -> Option<Self> {
-        let ticks = |k| t.get_short(k).unwrap_or(0).max(0) as u16;
+        let ticks = |k| t.get_short(k).unwrap_or(0);
         match t.get_string("id")? {
             "minecraft:basket" | "Basket" => {
                 let mut items = BTreeMap::<_, u32>::new();
@@ -217,9 +217,9 @@ impl Container {
                     input,
                     fuel,
                     output,
-                    burn_ticks: t.get_short("BurnTime").unwrap_or(0).max(0) as u16,
-                    cook_ticks: t.get_short("CookTime").unwrap_or(0).max(0) as u16,
-                    max_burn_ticks: t.get_short("MaxBurnTime").unwrap_or(0).max(0) as u16,
+                    burn_ticks: ticks("BurnTime"),
+                    cook_ticks: ticks("CookTime"),
+                    max_burn_ticks: ticks("MaxBurnTime"),
                 }))
             }
             "minecraft:furnace_blast" | "BlastFurnace" => Some(Self::BlastFurnace(BlastFurnace {
@@ -415,7 +415,7 @@ impl Container {
                 .into_iter()
                 .zip(times)
             {
-                fields.insert(k.into(), Tag::Short(n as i16));
+                fields.insert(k.into(), Tag::Short(n));
             }
         }
         if !self.slots().is_empty() {

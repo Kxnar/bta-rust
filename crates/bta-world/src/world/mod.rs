@@ -1,4 +1,5 @@
 mod import;
+pub(crate) use import::known_block;
 mod residency;
 
 use crate::{
