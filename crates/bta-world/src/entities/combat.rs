@@ -1337,149 +1337,243 @@ fn arachnid_pursues(acquiring: bool, visible: bool, brightness: f32, rng: &mut J
 }
 
 #[test]
-fn bright_spider_can_disengage_only_on_a_visible_attack_tick() {
-    for (light, expected) in [(0.2, 0), (0.5, 0), (0.8, 11)] {
-        assert_eq!(
-            arachnid_pursues(true, false, light, &mut JavaRandom::new(0)),
-            light < 0.5
+fn hostile_targeting_pounce_and_wall_climb() {
+    {
+        for (light, expected) in [(0.2, 0), (0.5, 0), (0.8, 11)] {
+            assert_eq!(
+                arachnid_pursues(true, false, light, &mut JavaRandom::new(0)),
+                light < 0.5
+            );
+            let drops = (0..1000)
+                .filter(|&seed| {
+                    let mut rng = JavaRandom::new(seed);
+                    assert!(arachnid_pursues(false, false, light, &mut rng));
+                    !arachnid_pursues(false, true, light, &mut rng)
+                })
+                .count();
+            assert_eq!(drops, expected);
+        }
+    }
+    {
+        let mut w = World::new(82718, crate::WorldType::Empty);
+        w.difficulty = 2;
+        w.ensure_chunk(BlockPos { x: 0, y: 10, z: 0 }.chunk())
+            .unwrap();
+        for x in 0..16 {
+            for z in 0..16 {
+                w.set_block(BlockPos { x, y: 10, z }, 1, 0);
+            }
+        }
+        let mut mobs = Entities::default();
+        mobs.spawn_extended(
+            WorldEntityKind::Mob(MobSpecies::Zombie),
+            DVec3::new(5.5, 11., 8.5),
+            DVec3::ZERO,
         );
-        let drops = (0..1000)
-            .filter(|&seed| {
-                let mut rng = JavaRandom::new(seed);
-                assert!(arachnid_pursues(false, false, light, &mut rng));
-                !arachnid_pursues(false, true, light, &mut rng)
-            })
-            .count();
-        assert_eq!(drops, expected);
-    }
-}
-
-#[test]
-fn zombie_must_see_player_before_pursuing_around_a_wall() {
-    let mut w = World::new(82718, crate::WorldType::Empty);
-    w.difficulty = 2;
-    w.ensure_chunk(BlockPos { x: 0, y: 10, z: 0 }.chunk())
-        .unwrap();
-    for x in 0..16 {
-        for z in 0..16 {
-            w.set_block(BlockPos { x, y: 10, z }, 1, 0);
-        }
-    }
-    let mut mobs = Entities::default();
-    mobs.spawn_extended(
-        WorldEntityKind::Mob(MobSpecies::Zombie),
-        DVec3::new(5.5, 11., 8.5),
-        DVec3::ZERO,
-    );
-    let mut player = Player::new(DVec3::new(11.5, 11., 8.5));
-    for (tick, wall, expected) in [(5, 1, None), (6, 0, Some(0)), (10, 1, Some(0))] {
-        for y in 11..15 {
-            w.set_block(BlockPos { x: 8, y, z: 8 }, wall, 0);
-        }
-        mobs.update_hostiles(&w, &mut player, tick, 0);
-        assert_eq!(mobs.hostiles[0].target, expected);
-    }
-}
-
-#[test]
-fn snowman_gravel_damage_and_strict_range() {
-    let mut w = World::new(123, crate::WorldType::Empty);
-    w.difficulty = 2;
-    let floor = BlockPos { x: 5, y: 10, z: 5 };
-    w.ensure_chunk(floor.chunk()).unwrap();
-    for block in [1, crate::ids::GRAVEL] {
-        w.set_block(floor, block, 0);
-        for distance in [3.9, 4., 4.1, 6., 7.9, 8.] {
-            let mut mobs = Entities::default();
-            let pos = DVec3::new(5.5, 11., 5.5);
-            mobs.spawn_extended(WorldEntityKind::Mob(MobSpecies::Snowman), pos, DVec3::ZERO);
-            let mut player = Player::new(pos + DVec3::Z * distance);
-            for tick in 1..=2 {
-                mobs.update_hostiles(&w, &mut player, tick, 0);
+        let mut player = Player::new(DVec3::new(11.5, 11., 8.5));
+        for (tick, wall, expected) in [(5, 1, None), (6, 0, Some(0)), (10, 1, Some(0))] {
+            for y in 11..15 {
+                w.set_block(BlockPos { x: 8, y, z: 8 }, wall, 0);
             }
-            let shot = mobs
-                .extra
-                .iter()
-                .find(|e| e.state.kind == WorldEntityKind::Snowball);
-            assert_eq!(shot.is_some(), distance > 4. && distance < 8.);
-            if let Some(shot) = shot {
-                assert_eq!(
-                    shot.snowball_damage(),
-                    i32::from(block == crate::ids::GRAVEL)
-                );
+            mobs.update_hostiles(&w, &mut player, tick, 0);
+            assert_eq!(mobs.hostiles[0].target, expected);
+        }
+    }
+    {
+        for (distance, grounded, jump) in [
+            (2., true, false),
+            (2.5, true, true),
+            (4., false, false),
+            (5.5, true, true),
+            (6., true, false),
+        ] {
+            let initial = DVec3::new(0.1, 0., -0.5);
+            let mut motion = initial;
+            arachnid_pounce(
+                DVec3::X * distance,
+                &mut motion,
+                grounded,
+                &mut JavaRandom::new(0),
+            );
+            let expected = if jump {
+                DVec3::new(f64::from(0.4f32) + 0.1 * 0.2, f64::from(0.4f32), -0.1)
+            } else {
+                initial
+            };
+            assert_eq!(motion, expected);
+        }
+    }
+    {
+        let mut w = World::new(112, crate::WorldType::Empty);
+        w.ensure_chunk(BlockPos { x: 9, y: 20, z: 8 }.chunk())
+            .unwrap();
+        for y in 20..28 {
+            w.set_block(BlockPos { x: 9, y, z: 8 }, 1, 0);
+        }
+        let mut mobs = Entities::default();
+        mobs.spawn_extended(
+            WorldEntityKind::Mob(MobSpecies::Spider),
+            DVec3::new(8.25, 21., 8.5),
+            DVec3::ZERO,
+        );
+        let e = &mut mobs.extra[0];
+        for (i, (y, z)) in [
+            (21., 8.5),
+            (20.75, 8.650000005960464),
+            (20.9166, 8.786500015318394),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            e.velocity.x = 0.3;
+            if i == 1 {
+                e.velocity.z = 0.3;
+                e.velocity.y = -0.6;
+            }
+            e.advance(&w, DVec3::ZERO, e.ext_bounds(), true, false);
+            assert!(
+                e.state
+                    .position
+                    .distance(DVec3::new(8.300000011920929, y, z))
+                    < 1e-10,
+                "{:?}",
+                e.state.position
+            );
+            assert_eq!(e.velocity.y, 0.16659999999999997);
+        }
+    }
+    {
+        // RareMobCombat invokes attackEntity on a visible, grounded actor.
+        let bright_drops = [18, 61, 180, 271, 465, 605, 620, 743];
+        for (brightness, jumps) in [
+            (
+                1.,
+                &[
+                    16558, 47713, 60175, 85099, 191026, 203488, 296953, 377956, 440266, 446497,
+                ][..],
+            ),
+            (
+                0.12916666,
+                &[
+                    47713, 128716, 134947, 191026, 272029, 465190, 18, 61, 180, 271, 465, 605, 620,
+                    743,
+                ],
+            ),
+        ] {
+            for distance in [2., 2.5, 4., 5.5, 6.] {
+                for seed in (0..96).map(|n| 4096 + n * 6231).chain(bright_drops) {
+                    let mut rng = JavaRandom::new(seed);
+                    let pursuing = arachnid_pursues(false, true, brightness, &mut rng);
+                    assert_eq!(pursuing, brightness < 0.5 || !bright_drops.contains(&seed));
+                    let mut motion = DVec3::ZERO;
+                    if pursuing {
+                        arachnid_pounce(DVec3::X * distance, &mut motion, true, &mut rng);
+                    }
+                    let leap = distance > 2. && distance < 6. && jumps.contains(&seed);
+                    assert_eq!(motion.y, if leap { f64::from(0.4f32) } else { 0. });
+                }
             }
         }
     }
 }
 
 #[test]
-fn ghast_visible_charge_cover_and_fireball() {
-    let mut world = World::new(12345, crate::WorldType::Empty);
-    world.difficulty = 2;
-    let wall = BlockPos { x: 6, y: 45, z: 8 };
-    world.ensure_chunk(wall.chunk()).unwrap();
-    let mut player = Player::new(DVec3::new(8.5, 43., 8.5));
-    let mut mobs = Entities::default();
-    let p = DVec3::new(3.5, 43., 8.5);
-    mobs.spawn_extended(WorldEntityKind::Mob(MobSpecies::Ghast), p, DVec3::ZERO);
-    mobs.extra[0].rng = JavaRandom::new(42);
-    mobs.extra[0].flight_waypoint = p + DVec3::X * 7.;
-    // Pinned MobGhast.updateAI, with motion held between calls and cover on tick 12.
-    let cooldowns = [
-        1, 0, 4, 3, 2, 1, 0, 4, 3, 2, 1, 0, 1, 0, 5, 4, 3, 2, 1, 0, 4, 3,
-    ];
-    for (index, cooldown) in cooldowns.into_iter().enumerate() {
-        let tick = index as u64 + 1;
-        world.set_block(wall, u16::from(tick == 12), 0);
-        mobs.update_hostiles(&world, &mut player, tick, 0);
-        let ghast = &mobs.extra[0];
-        assert_eq!(ghast.wander, cooldown, "tick {tick}");
-        let charge = match tick {
-            1..=11 => tick as i32,
-            22 => -40,
-            _ => tick as i32 - 2,
-        };
-        assert_eq!(ghast.ghast_charge, charge, "tick {tick}");
-        assert_eq!(mobs.extra.len(), if tick == 22 { 2 } else { 1 });
-        let expected = match tick {
-            11 | 13 => Some("mob.ghast.charge"),
-            22 => Some("mob.ghast.fireball"),
-            _ => None,
-        };
-        assert_eq!(mobs.sounds.pop().map(|s| s.key), expected);
+fn ranged_hostile_combat_snowman_and_ghast() {
+    {
+        let mut w = World::new(123, crate::WorldType::Empty);
+        w.difficulty = 2;
+        let floor = BlockPos { x: 5, y: 10, z: 5 };
+        w.ensure_chunk(floor.chunk()).unwrap();
+        for block in [1, crate::ids::GRAVEL] {
+            w.set_block(floor, block, 0);
+            for distance in [3.9, 4., 4.1, 6., 7.9, 8.] {
+                let mut mobs = Entities::default();
+                let pos = DVec3::new(5.5, 11., 5.5);
+                mobs.spawn_extended(WorldEntityKind::Mob(MobSpecies::Snowman), pos, DVec3::ZERO);
+                let mut player = Player::new(pos + DVec3::Z * distance);
+                for tick in 1..=2 {
+                    mobs.update_hostiles(&w, &mut player, tick, 0);
+                }
+                let shot = mobs
+                    .extra
+                    .iter()
+                    .find(|e| e.state.kind == WorldEntityKind::Snowball);
+                assert_eq!(shot.is_some(), distance > 4. && distance < 8.);
+                if let Some(shot) = shot {
+                    assert_eq!(
+                        shot.snowball_damage(),
+                        i32::from(block == crate::ids::GRAVEL)
+                    );
+                }
+            }
+        }
     }
-    let shot = &mobs.extra[1];
-    assert_eq!(shot.state.kind, WorldEntityKind::Fireball);
-    assert_eq!(shot.state.position, DVec3::new(3.5, 45.25, 8.5));
-    // ProjectileFireball's Gaussian offsets with java.util.Random(2), the shot ID.
-    let expected = DVec3::new(0.939308232982509, -0.26230715250205205, 0.22112224440557057);
-    assert!(
-        shot.velocity.distance(expected) < 1e-12,
-        "{:?}",
-        shot.velocity
-    );
-    world.set_block(wall, 1, 0);
-    mobs.update_hostiles(&world, &mut player, 23, 0);
-    assert_eq!(mobs.extra[0].ghast_charge, -40);
-    world.set_block(wall, 0, 0);
-    mobs.update_hostiles(&world, &mut player, 24, 0);
-    assert_eq!(mobs.extra[0].ghast_charge, -39);
-}
-
-#[test]
-fn ghast_course_checks_whole_body_and_unloaded_chunks() {
-    let mut world = World::new(12345, crate::WorldType::Empty);
-    let wall = BlockPos { x: 9, y: 47, z: 10 };
-    world.ensure_chunk(wall.chunk()).unwrap();
-    let p = DVec3::new(3.5, 43., 8.5);
-    for (distance, block, clear) in [(7., 0, true), (7., 1, false), (14., 0, false)] {
-        world.set_block(wall, block, 0);
-        let mut e = Entity::new(1, WorldEntityKind::Mob(MobSpecies::Ghast), p, DVec3::ZERO);
-        let goal = p + DVec3::X * distance;
-        e.flight_waypoint = goal;
-        e.ghast_course(&world);
-        assert_eq!(e.flight_waypoint, if clear { goal } else { p });
-        assert_eq!(e.velocity, if clear { DVec3::X * 0.1 } else { DVec3::ZERO });
+    {
+        let mut world = World::new(12345, crate::WorldType::Empty);
+        world.difficulty = 2;
+        let wall = BlockPos { x: 6, y: 45, z: 8 };
+        world.ensure_chunk(wall.chunk()).unwrap();
+        let mut player = Player::new(DVec3::new(8.5, 43., 8.5));
+        let mut mobs = Entities::default();
+        let p = DVec3::new(3.5, 43., 8.5);
+        mobs.spawn_extended(WorldEntityKind::Mob(MobSpecies::Ghast), p, DVec3::ZERO);
+        mobs.extra[0].rng = JavaRandom::new(42);
+        mobs.extra[0].flight_waypoint = p + DVec3::X * 7.;
+        // Pinned MobGhast.updateAI, with motion held between calls and cover on tick 12.
+        let cooldowns = [
+            1, 0, 4, 3, 2, 1, 0, 4, 3, 2, 1, 0, 1, 0, 5, 4, 3, 2, 1, 0, 4, 3,
+        ];
+        for (index, cooldown) in cooldowns.into_iter().enumerate() {
+            let tick = index as u64 + 1;
+            world.set_block(wall, u16::from(tick == 12), 0);
+            mobs.update_hostiles(&world, &mut player, tick, 0);
+            let ghast = &mobs.extra[0];
+            assert_eq!(ghast.wander, cooldown, "tick {tick}");
+            let charge = match tick {
+                1..=11 => tick as i32,
+                22 => -40,
+                _ => tick as i32 - 2,
+            };
+            assert_eq!(ghast.ghast_charge, charge, "tick {tick}");
+            assert_eq!(mobs.extra.len(), if tick == 22 { 2 } else { 1 });
+            let expected = match tick {
+                11 | 13 => Some("mob.ghast.charge"),
+                22 => Some("mob.ghast.fireball"),
+                _ => None,
+            };
+            assert_eq!(mobs.sounds.pop().map(|s| s.key), expected);
+        }
+        let shot = &mobs.extra[1];
+        assert_eq!(shot.state.kind, WorldEntityKind::Fireball);
+        assert_eq!(shot.state.position, DVec3::new(3.5, 45.25, 8.5));
+        // ProjectileFireball's Gaussian offsets with java.util.Random(2), the shot ID.
+        let expected = DVec3::new(0.939308232982509, -0.26230715250205205, 0.22112224440557057);
+        assert!(
+            shot.velocity.distance(expected) < 1e-12,
+            "{:?}",
+            shot.velocity
+        );
+        world.set_block(wall, 1, 0);
+        mobs.update_hostiles(&world, &mut player, 23, 0);
+        assert_eq!(mobs.extra[0].ghast_charge, -40);
+        world.set_block(wall, 0, 0);
+        mobs.update_hostiles(&world, &mut player, 24, 0);
+        assert_eq!(mobs.extra[0].ghast_charge, -39);
+    }
+    {
+        let mut world = World::new(12345, crate::WorldType::Empty);
+        let wall = BlockPos { x: 9, y: 47, z: 10 };
+        world.ensure_chunk(wall.chunk()).unwrap();
+        let p = DVec3::new(3.5, 43., 8.5);
+        for (distance, block, clear) in [(7., 0, true), (7., 1, false), (14., 0, false)] {
+            world.set_block(wall, block, 0);
+            let mut e = Entity::new(1, WorldEntityKind::Mob(MobSpecies::Ghast), p, DVec3::ZERO);
+            let goal = p + DVec3::X * distance;
+            e.flight_waypoint = goal;
+            e.ghast_course(&world);
+            assert_eq!(e.flight_waypoint, if clear { goal } else { p });
+            assert_eq!(e.velocity, if clear { DVec3::X * 0.1 } else { DVec3::ZERO });
+        }
     }
 }
 
@@ -1494,185 +1588,84 @@ fn arachnid_pounce(delta: DVec3, motion: &mut DVec3, grounded: bool, rng: &mut J
 }
 
 #[test]
-fn pounce_respects_range_endpoints_and_ground_contact() {
-    for (distance, grounded, jump) in [
-        (2., true, false),
-        (2.5, true, true),
-        (4., false, false),
-        (5.5, true, true),
-        (6., true, false),
-    ] {
-        let initial = DVec3::new(0.1, 0., -0.5);
-        let mut motion = initial;
-        arachnid_pounce(
-            DVec3::X * distance,
-            &mut motion,
-            grounded,
-            &mut JavaRandom::new(0),
-        );
-        let expected = if jump {
-            DVec3::new(f64::from(0.4f32) + 0.1 * 0.2, f64::from(0.4f32), -0.1)
-        } else {
-            initial
-        };
-        assert_eq!(motion, expected);
-    }
-}
-
-#[test]
-fn spider_wall_climb_uses_previous_and_current_collisions() {
-    let mut w = World::new(112, crate::WorldType::Empty);
-    w.ensure_chunk(BlockPos { x: 9, y: 20, z: 8 }.chunk())
-        .unwrap();
-    for y in 20..28 {
-        w.set_block(BlockPos { x: 9, y, z: 8 }, 1, 0);
-    }
-    let mut mobs = Entities::default();
-    mobs.spawn_extended(
-        WorldEntityKind::Mob(MobSpecies::Spider),
-        DVec3::new(8.25, 21., 8.5),
-        DVec3::ZERO,
-    );
-    let e = &mut mobs.extra[0];
-    for (i, (y, z)) in [
-        (21., 8.5),
-        (20.75, 8.650000005960464),
-        (20.9166, 8.786500015318394),
-    ]
-    .into_iter()
-    .enumerate()
+fn sheep_grazing_and_named_hostile_cap() {
     {
-        e.velocity.x = 0.3;
-        if i == 1 {
-            e.velocity.z = 0.3;
-            e.velocity.y = -0.6;
-        }
-        e.advance(&w, DVec3::ZERO, e.ext_bounds(), true, false);
-        assert!(
-            e.state
-                .position
-                .distance(DVec3::new(8.300000011920929, y, z))
-                < 1e-10,
-            "{:?}",
-            e.state.position
-        );
-        assert_eq!(e.velocity.y, 0.16659999999999997);
-    }
-}
-
-#[test]
-fn sheep_grazing_matches_java_tick_trace() {
-    // SIM-12: pinned MobSheep.tick with GrowthTimer 399 and a fixed position.
-    use crate::ids::{DIRT, GRASS, STONE};
-    let mut w = World::new(112, crate::WorldType::Empty);
-    w.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
-    let tile = BlockPos { x: 4, y: 20, z: 8 };
-    let pos = DVec3::new(4.5, 21., 8.5);
-    for (ground, interrupt) in [(GRASS, false), (201, false), (GRASS, true), (STONE, false)] {
-        w.set_block(tile, ground, 0);
-        let mut animals = Entities::default();
-        animals.spawn(EntityKind::Passive(MobKind::Sheep), pos, DVec3::ZERO);
-        let data = &mut animals.list[0].original;
-        data.insert("Sheared".into(), Tag::Byte(1));
-        data.insert("GrowthTimer".into(), Tag::Short(399));
-        let mut events = Vec::new();
-        for tick in 400..=441 {
-            if interrupt && tick == 410 {
-                w.set_block(tile, STONE, 0);
-            }
-            animals.animals(&mut w, &mut events);
-            let sheep = &animals.list[0];
-            let eating = ground != STONE && (401..=440).contains(&tick);
-            let regrown = ground != STONE && !interrupt && tick >= 436;
-            let timer = match tick {
-                400 => 400,
-                _ if regrown => 35,
-                _ => tick - 401,
-            };
-            assert_eq!(sheep.original["GrowthTimer"], Tag::Short(timer));
-            assert_eq!(sheep.original["Sheared"], Tag::Byte(i8::from(!regrown)));
-            assert_eq!(
-                sheep.sheep_eating,
-                if eating { (tick - 400) as u8 } else { 0 }
-            );
-            if eating && tick == 435 {
-                let mut restored = Entities::default();
-                assert!(restored.load(&sheep.save()));
-                assert_eq!(restored.list[0].sheep_eating, 0);
-                assert_eq!(restored.list[0].original["GrowthTimer"], Tag::Short(34));
-            }
-            assert_eq!(w.block(tile) == DIRT, regrown);
-            if regrown && tick == 436 {
-                assert_eq!(
-                    events.pop(),
-                    Some(SimEvent::BlockBroken {
-                        pos: tile,
-                        id: ground
-                    })
-                );
-            }
-            if eating && tick <= 436 && (tick - 401) % 5 == 0 && tick > 401 {
-                assert!(matches!(
-                    events.pop(),
-                    Some(SimEvent::WorldSound {
-                        key: "step.grass",
-                        ..
-                    })
-                ));
-            }
-            assert!(events.is_empty());
-        }
-    }
-}
-
-#[test]
-fn named_hostiles_do_not_fill_the_spawn_cap() {
-    let mut mobs = Entities::default();
-    for named in [true, false] {
-        let id = mobs.spawn_extended(
-            WorldEntityKind::Mob(MobSpecies::Zombie),
-            DVec3::new(150., 21., 0.),
-            DVec3::ZERO,
-        );
-        if named {
-            mobs.data_mut(id)
-                .unwrap()
-                .insert("Nickname".into(), Tag::String("Zed".into()));
-        }
-    }
-    assert_eq!(mobs.capped_mobs().count(), 1);
-}
-
-#[test]
-fn java_scorpion_pounce_and_disengagement_rolls() {
-    // RareMobCombat invokes attackEntity on a visible, grounded actor.
-    let bright_drops = [18, 61, 180, 271, 465, 605, 620, 743];
-    for (brightness, jumps) in [
-        (
-            1.,
-            &[
-                16558, 47713, 60175, 85099, 191026, 203488, 296953, 377956, 440266, 446497,
-            ][..],
-        ),
-        (
-            0.12916666,
-            &[
-                47713, 128716, 134947, 191026, 272029, 465190, 18, 61, 180, 271, 465, 605, 620, 743,
-            ],
-        ),
-    ] {
-        for distance in [2., 2.5, 4., 5.5, 6.] {
-            for seed in (0..96).map(|n| 4096 + n * 6231).chain(bright_drops) {
-                let mut rng = JavaRandom::new(seed);
-                let pursuing = arachnid_pursues(false, true, brightness, &mut rng);
-                assert_eq!(pursuing, brightness < 0.5 || !bright_drops.contains(&seed));
-                let mut motion = DVec3::ZERO;
-                if pursuing {
-                    arachnid_pounce(DVec3::X * distance, &mut motion, true, &mut rng);
+        // SIM-12: pinned MobSheep.tick with GrowthTimer 399 and a fixed position.
+        use crate::ids::{DIRT, GRASS, STONE};
+        let mut w = World::new(112, crate::WorldType::Empty);
+        w.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+        let tile = BlockPos { x: 4, y: 20, z: 8 };
+        let pos = DVec3::new(4.5, 21., 8.5);
+        for (ground, interrupt) in [(GRASS, false), (201, false), (GRASS, true), (STONE, false)] {
+            w.set_block(tile, ground, 0);
+            let mut animals = Entities::default();
+            animals.spawn(EntityKind::Passive(MobKind::Sheep), pos, DVec3::ZERO);
+            let data = &mut animals.list[0].original;
+            data.insert("Sheared".into(), Tag::Byte(1));
+            data.insert("GrowthTimer".into(), Tag::Short(399));
+            let mut events = Vec::new();
+            for tick in 400..=441 {
+                if interrupt && tick == 410 {
+                    w.set_block(tile, STONE, 0);
                 }
-                let leap = distance > 2. && distance < 6. && jumps.contains(&seed);
-                assert_eq!(motion.y, if leap { f64::from(0.4f32) } else { 0. });
+                animals.animals(&mut w, &mut events);
+                let sheep = &animals.list[0];
+                let eating = ground != STONE && (401..=440).contains(&tick);
+                let regrown = ground != STONE && !interrupt && tick >= 436;
+                let timer = match tick {
+                    400 => 400,
+                    _ if regrown => 35,
+                    _ => tick - 401,
+                };
+                assert_eq!(sheep.original["GrowthTimer"], Tag::Short(timer));
+                assert_eq!(sheep.original["Sheared"], Tag::Byte(i8::from(!regrown)));
+                assert_eq!(
+                    sheep.sheep_eating,
+                    if eating { (tick - 400) as u8 } else { 0 }
+                );
+                if eating && tick == 435 {
+                    let mut restored = Entities::default();
+                    assert!(restored.load(&sheep.save()));
+                    assert_eq!(restored.list[0].sheep_eating, 0);
+                    assert_eq!(restored.list[0].original["GrowthTimer"], Tag::Short(34));
+                }
+                assert_eq!(w.block(tile) == DIRT, regrown);
+                if regrown && tick == 436 {
+                    assert_eq!(
+                        events.pop(),
+                        Some(SimEvent::BlockBroken {
+                            pos: tile,
+                            id: ground
+                        })
+                    );
+                }
+                if eating && tick <= 436 && (tick - 401) % 5 == 0 && tick > 401 {
+                    assert!(matches!(
+                        events.pop(),
+                        Some(SimEvent::WorldSound {
+                            key: "step.grass",
+                            ..
+                        })
+                    ));
+                }
+                assert!(events.is_empty());
             }
         }
+    }
+    {
+        let mut mobs = Entities::default();
+        for named in [true, false] {
+            let id = mobs.spawn_extended(
+                WorldEntityKind::Mob(MobSpecies::Zombie),
+                DVec3::new(150., 21., 0.),
+                DVec3::ZERO,
+            );
+            if named {
+                mobs.data_mut(id)
+                    .unwrap()
+                    .insert("Nickname".into(), Tag::String("Zed".into()));
+            }
+        }
+        assert_eq!(mobs.capped_mobs().count(), 1);
     }
 }

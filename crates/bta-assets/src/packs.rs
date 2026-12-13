@@ -925,362 +925,356 @@ mod tests {
     }
 
     #[test]
-    fn pack_sound_definitions_layer_over_default_and_keep_the_builtin_font_table() {
-        let root = tmp("sound-layers");
-        let base = root.join("v/base");
-        std::fs::create_dir_all(&base).unwrap();
-        let original = r#"{
+    fn pack_manifests_layers_and_atlases() {
+        {
+            let root = tmp("sound-layers");
+            let base = root.join("v/base");
+            std::fs::create_dir_all(&base).unwrap();
+            let original = r#"{
             "append":{"subtitle":"base","sounds":["base.ogg"]},
             "replace":{"subtitle":"discard","sounds":["discard.ogg"]},
             "untouched":{"sounds":["untouched.ogg"]}
         }"#;
-        crate::write_bin(
-            &base.join(paths::GAMEPLAY_ASSETS_BIN),
-            &GameplayAssetsIndex {
-                sounds: crate::SoundIndex {
-                    events: crate::sounds::parse_sounds_json(original).unwrap(),
+            crate::write_bin(
+                &base.join(paths::GAMEPLAY_ASSETS_BIN),
+                &GameplayAssetsIndex {
+                    sounds: crate::SoundIndex {
+                        events: crate::sounds::parse_sounds_json(original).unwrap(),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
-                ..Default::default()
-            },
-        )
-        .unwrap();
-        std::fs::write(base.join(paths::FONT_TXT), b"built-in").unwrap();
-
-        let pack = |name: &str, json: &str| {
-            let source = root.join(name);
-            let events = source.join(SOUND_EVENTS);
-            std::fs::create_dir_all(events.parent().unwrap()).unwrap();
-            std::fs::write(events, json).unwrap();
-            std::fs::write(source.join(paths::FONT_TXT), b"overlaid").unwrap();
-            std::fs::write(
-                source.join("manifest.json"),
-                r#"{"description":{"packVersion":"1","format":4}}"#,
             )
             .unwrap();
-            AssetPack::open(&source).unwrap()
-        };
-        let low = pack(
-            "low",
-            r#"{
+            std::fs::write(base.join(paths::FONT_TXT), b"built-in").unwrap();
+
+            let pack = |name: &str, json: &str| {
+                let source = root.join(name);
+                let events = source.join(SOUND_EVENTS);
+                std::fs::create_dir_all(events.parent().unwrap()).unwrap();
+                std::fs::write(events, json).unwrap();
+                std::fs::write(source.join(paths::FONT_TXT), b"overlaid").unwrap();
+                std::fs::write(
+                    source.join("manifest.json"),
+                    r#"{"description":{"packVersion":"1","format":4}}"#,
+                )
+                .unwrap();
+                AssetPack::open(&source).unwrap()
+            };
+            let low = pack(
+                "low",
+                r#"{
                 "append":{"subtitle":"low","sounds":["low.ogg"]},
                 "replace":{"sounds":["discard-low.ogg"]},
                 "low-only":{"sounds":["unique.ogg"]}
             }"#,
-        );
-        let high = pack(
-            "high",
-            r#"{
+            );
+            let high = pack(
+                "high",
+                r#"{
                 "append":{"sounds":["high.ogg"]},
                 "replace":{"replace":true,"sounds":["replacement.ogg"]}
             }"#,
-        );
-        let overlay = overlay_cache(&base, &[&low, &high]).unwrap();
-        let index: GameplayAssetsIndex =
-            crate::read_bin(&overlay.join(paths::GAMEPLAY_ASSETS_BIN)).unwrap();
-        let events = index.sounds.events;
-        let sounds = |name| {
-            events
-                .get(name)
-                .unwrap()
-                .sounds
-                .iter()
-                .map(|sound| sound.name.as_str())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(sounds("append"), ["base.ogg", "low.ogg", "high.ogg"]);
-        assert_eq!(events["append"].subtitle(), Some("low"));
-        assert_eq!(sounds("replace"), ["replacement.ogg"]);
-        assert_eq!(events["replace"].subtitle(), None);
-        assert_eq!(sounds("low-only"), ["unique.ogg"]);
-        assert_eq!(sounds("untouched"), ["untouched.ogg"]);
-        assert_eq!(
-            std::fs::read(overlay.join(paths::FONT_TXT)).unwrap(),
-            b"built-in"
-        );
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
-    #[test]
-    fn manifest_parsing_matches_java() {
-        let m = PackManifest::parse(
-            "x.zip",
-            r#"{"description":{"name":"Pack","line1":"a","packVersion":"1.0","format":4}}"#,
-        )
-        .unwrap();
-        assert_eq!(
-            (m.name.as_str(), m.line1.as_str(), m.line2.as_str()),
-            ("Pack", "a", "")
-        );
-        assert_eq!((m.format, m.min_format, m.max_format), (4, 4, 4));
-        assert!(m.is_compatible());
-        let m = PackManifest::parse(
-            "x.zip",
-            r#"{"description":{"packVersion":"1","format":2,"max_format":5}}"#,
-        )
-        .unwrap();
-        assert_eq!(m.name, "x.zip");
-        assert_eq!((m.min_format, m.max_format), (2, 5));
-        assert!(m.is_compatible());
-        let old =
-            PackManifest::parse("x", r#"{"description":{"packVersion":"1","format":3}}"#).unwrap();
-        assert!(!old.is_compatible() && !old.is_broken());
-        assert_eq!(
-            PackManifest::parse("x", r#"{"description":{"format":4}}"#).unwrap_err(),
-            "Missing \"packVersion\" String!"
-        );
-        assert_eq!(
-            PackManifest::parse("x", "{}").unwrap_err(),
-            "Missing \"description\" Object!"
-        );
-        assert_eq!(PackManifest::parse("x", "").unwrap_err(), "File is empty!");
-        assert!(!PackManifest::fallback("x", "", "", 0).is_compatible());
-        assert!(PackManifest::default_pack().is_compatible());
-    }
-
-    #[test]
-    fn scans_dirs_and_zips_and_overlays_cache() {
-        let root = tmp("scan");
-        let packs = root.join("texturepacks");
-        std::fs::create_dir_all(packs.join("b_dir/assets/minecraft/textures/gui")).unwrap();
-        std::fs::write(packs.join("b_dir/pack.txt"), "Line one\nLine two\n").unwrap();
-        std::fs::write(
-            packs.join("b_dir/assets/minecraft/textures/gui/a.png"),
-            b"dir",
-        )
-        .unwrap();
-        std::fs::create_dir_all(packs.join("not_a_pack")).unwrap();
+            );
+            let overlay = overlay_cache(&base, &[&low, &high]).unwrap();
+            let index: GameplayAssetsIndex =
+                crate::read_bin(&overlay.join(paths::GAMEPLAY_ASSETS_BIN)).unwrap();
+            let events = index.sounds.events;
+            let sounds = |name| {
+                events
+                    .get(name)
+                    .unwrap()
+                    .sounds
+                    .iter()
+                    .map(|sound| sound.name.as_str())
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(sounds("append"), ["base.ogg", "low.ogg", "high.ogg"]);
+            assert_eq!(events["append"].subtitle(), Some("low"));
+            assert_eq!(sounds("replace"), ["replacement.ogg"]);
+            assert_eq!(events["replace"].subtitle(), None);
+            assert_eq!(sounds("low-only"), ["unique.ogg"]);
+            assert_eq!(sounds("untouched"), ["untouched.ogg"]);
+            assert_eq!(
+                std::fs::read(overlay.join(paths::FONT_TXT)).unwrap(),
+                b"built-in"
+            );
+            std::fs::remove_dir_all(root).unwrap();
+        }
         {
-            let f = std::fs::File::create(packs.join("a.ZIP")).unwrap();
-            let mut z = zip::ZipWriter::new(f);
-            let o = zip::write::SimpleFileOptions::default();
-            z.start_file("manifest.json", o).unwrap();
-            std::io::Write::write_all(
-                &mut z,
-                br#"{"description":{"name":"Zip","packVersion":"2","format":4}}"#,
+            let m = PackManifest::parse(
+                "x.zip",
+                r#"{"description":{"name":"Pack","line1":"a","packVersion":"1.0","format":4}}"#,
             )
             .unwrap();
-            for (p, b) in [
-                ("assets/minecraft/textures/gui/a.png", &b"zip"[..]),
-                ("assets/minecraft/textures/gui/new.png", b"new"),
-                ("assets/../evil", b"x"),
-                ("ready.stamp", b"x"),
-            ] {
-                z.start_file(p, o).unwrap();
-                std::io::Write::write_all(&mut z, b).unwrap();
+            assert_eq!(
+                (m.name.as_str(), m.line1.as_str(), m.line2.as_str()),
+                ("Pack", "a", "")
+            );
+            assert_eq!((m.format, m.min_format, m.max_format), (4, 4, 4));
+            assert!(m.is_compatible());
+            let m = PackManifest::parse(
+                "x.zip",
+                r#"{"description":{"packVersion":"1","format":2,"max_format":5}}"#,
+            )
+            .unwrap();
+            assert_eq!(m.name, "x.zip");
+            assert_eq!((m.min_format, m.max_format), (2, 5));
+            assert!(m.is_compatible());
+            let old = PackManifest::parse("x", r#"{"description":{"packVersion":"1","format":3}}"#)
+                .unwrap();
+            assert!(!old.is_compatible() && !old.is_broken());
+            assert_eq!(
+                PackManifest::parse("x", r#"{"description":{"format":4}}"#).unwrap_err(),
+                "Missing \"packVersion\" String!"
+            );
+            assert_eq!(
+                PackManifest::parse("x", "{}").unwrap_err(),
+                "Missing \"description\" Object!"
+            );
+            assert_eq!(PackManifest::parse("x", "").unwrap_err(), "File is empty!");
+            assert!(!PackManifest::fallback("x", "", "", 0).is_compatible());
+            assert!(PackManifest::default_pack().is_compatible());
+        }
+        {
+            let root = tmp("scan");
+            let packs = root.join("texturepacks");
+            std::fs::create_dir_all(packs.join("b_dir/assets/minecraft/textures/gui")).unwrap();
+            std::fs::write(packs.join("b_dir/pack.txt"), "Line one\nLine two\n").unwrap();
+            std::fs::write(
+                packs.join("b_dir/assets/minecraft/textures/gui/a.png"),
+                b"dir",
+            )
+            .unwrap();
+            std::fs::create_dir_all(packs.join("not_a_pack")).unwrap();
+            {
+                let f = std::fs::File::create(packs.join("a.ZIP")).unwrap();
+                let mut z = zip::ZipWriter::new(f);
+                let o = zip::write::SimpleFileOptions::default();
+                z.start_file("manifest.json", o).unwrap();
+                std::io::Write::write_all(
+                    &mut z,
+                    br#"{"description":{"name":"Zip","packVersion":"2","format":4}}"#,
+                )
+                .unwrap();
+                for (p, b) in [
+                    ("assets/minecraft/textures/gui/a.png", &b"zip"[..]),
+                    ("assets/minecraft/textures/gui/new.png", b"new"),
+                    ("assets/../evil", b"x"),
+                    ("ready.stamp", b"x"),
+                ] {
+                    z.start_file(p, o).unwrap();
+                    std::io::Write::write_all(&mut z, b).unwrap();
+                }
+                z.finish().unwrap();
             }
-            z.finish().unwrap();
+            let found = scan_asset_packs(&packs);
+            let names: Vec<_> = found.iter().map(|p| p.file_name.as_str()).collect();
+            assert_eq!(names, ["a.ZIP", "b_dir"]);
+            assert_eq!(found[0].manifest.name, "Zip");
+            assert_eq!(found[1].manifest.line1, "Line one");
+            assert_eq!(found[1].manifest.format, 0);
+
+            let base = root.join("cache/v/abc");
+            std::fs::create_dir_all(base.join("assets/minecraft/textures/gui")).unwrap();
+            std::fs::create_dir_all(base.join("sounds")).unwrap();
+            std::fs::write(base.join("assets/minecraft/textures/gui/a.png"), b"base").unwrap();
+            std::fs::write(base.join("assets/minecraft/textures/gui/b.png"), b"keep").unwrap();
+            std::fs::write(base.join("sounds/s.ogg"), b"ogg").unwrap();
+            std::fs::write(base.join("manifest.json"), b"{}").unwrap();
+            std::fs::write(base.join(paths::READY_STAMP), paths::ready_stamp_contents()).unwrap();
+
+            // b_dir selected last = highest priority.
+            let sel = select_packs(&found, &["a.ZIP".into(), "b_dir".into(), "gone".into()]);
+            assert_eq!(sel.len(), 2);
+            let dir = overlay_cache(&base, &sel).unwrap();
+            assert!(dir.starts_with(root.join("cache/v/overlays")));
+            let read = |r: &str| std::fs::read(dir.join(r)).unwrap();
+            assert_eq!(read("assets/minecraft/textures/gui/a.png"), b"dir");
+            assert_eq!(read("assets/minecraft/textures/gui/new.png"), b"new");
+            assert_eq!(read("assets/minecraft/textures/gui/b.png"), b"keep");
+            assert_eq!(read("sounds/s.ogg"), b"ogg");
+            assert_eq!(
+                read(paths::READY_STAMP),
+                paths::ready_stamp_contents().as_bytes()
+            );
+            // The prepared cache and the user's packs are untouched.
+            assert_eq!(
+                std::fs::read(base.join("assets/minecraft/textures/gui/a.png")).unwrap(),
+                b"base"
+            );
+            assert!(!root.join("cache/v/evil").exists());
+            assert_eq!(overlay_cache(&base, &sel).unwrap(), dir);
+            assert_eq!(overlay_cache(&base, &[]).unwrap(), base);
+
+            // Reordering builds a new overlay without removing another active client's assets.
+            let sel2 = select_packs(&found, &["b_dir".into(), "a.ZIP".into()]);
+            let dir2 = overlay_cache(&base, &sel2).unwrap();
+            assert_ne!(dir, dir2);
+            assert!(dir.is_dir());
+            assert_eq!(
+                std::fs::read(dir2.join("assets/minecraft/textures/gui/a.png")).unwrap(),
+                b"zip"
+            );
+            let _ = std::fs::remove_dir_all(&root);
         }
-        let found = scan_asset_packs(&packs);
-        let names: Vec<_> = found.iter().map(|p| p.file_name.as_str()).collect();
-        assert_eq!(names, ["a.ZIP", "b_dir"]);
-        assert_eq!(found[0].manifest.name, "Zip");
-        assert_eq!(found[1].manifest.line1, "Line one");
-        assert_eq!(found[1].manifest.format, 0);
+        {
+            let root = tmp("texture-metadata");
+            let base = root.join("cache/base");
+            let packs = root.join("packs");
+            let lower = packs.join("lower");
+            let higher = packs.join("higher");
+            let png = "assets/minecraft/textures/block/test.png";
+            let standalone = "assets/minecraft/textures/misc/test.png";
+            let lower_only = "assets/minecraft/textures/misc/lower_only.png";
+            let meta = |path: &str| format!("{path}.mcmeta");
+            let write = |root: &Path, path: &str, bytes: &[u8]| {
+                let path = root.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, bytes).unwrap();
+            };
+            let animations = |dir: &Path| {
+                crate::read_bin::<crate::atlas::BlockTextureArray>(&dir.join(paths::ATLAS_BIN))
+                    .unwrap()
+                    .animations
+            };
+            let mut strip = Vec::new();
+            image::RgbaImage::from_fn(16, 32, |_, y| image::Rgba([y as u8, 0, 0, 255]))
+                .write_to(
+                    &mut std::io::Cursor::new(&mut strip),
+                    image::ImageFormat::Png,
+                )
+                .unwrap();
+            for pack in [&lower, &higher] {
+                write(pack, "pack.txt", b"Synthetic pack");
+            }
+            write(&base, png, &strip);
+            write(&base, &meta(png), br#"{"animation":{"frametime":8}}"#);
+            write(&base, standalone, &strip);
+            write(&base, &meta(standalone), b"built-in standalone metadata");
+            write(&lower, png, &strip);
+            write(&lower, &meta(png), br#"{"animation":{"frametime":3}}"#);
+            write(&lower, &meta(standalone), b"lower standalone metadata");
+            write(&lower, &meta(lower_only), b"lower standalone metadata");
+            write(&higher, standalone, &strip);
+            write(&higher, lower_only, &strip);
+            write(&higher, &meta(png), br#"{"animation":{"frametime":7}}"#);
 
-        let base = root.join("cache/v/abc");
-        std::fs::create_dir_all(base.join("assets/minecraft/textures/gui")).unwrap();
-        std::fs::create_dir_all(base.join("sounds")).unwrap();
-        std::fs::write(base.join("assets/minecraft/textures/gui/a.png"), b"base").unwrap();
-        std::fs::write(base.join("assets/minecraft/textures/gui/b.png"), b"keep").unwrap();
-        std::fs::write(base.join("sounds/s.ogg"), b"ogg").unwrap();
-        std::fs::write(base.join("manifest.json"), b"{}").unwrap();
-        std::fs::write(base.join(paths::READY_STAMP), paths::ready_stamp_contents()).unwrap();
+            let found = scan_asset_packs(&packs);
+            let selected = select_packs(&found, &["lower".into(), "higher".into()]);
+            assert_eq!(selected.len(), 2);
+            let overlay = overlay_cache(&base, &selected).unwrap();
+            assert_eq!(animations(&overlay)[0].frame_time, 3);
+            assert_eq!(
+                std::fs::read(overlay.join(meta(standalone))).unwrap(),
+                b"built-in standalone metadata"
+            );
+            assert!(!overlay.join(meta(lower_only)).exists());
 
-        // b_dir selected last = highest priority.
-        let sel = select_packs(&found, &["a.ZIP".into(), "b_dir".into(), "gone".into()]);
-        assert_eq!(sel.len(), 2);
-        let dir = overlay_cache(&base, &sel).unwrap();
-        assert!(dir.starts_with(root.join("cache/v/overlays")));
-        let read = |r: &str| std::fs::read(dir.join(r)).unwrap();
-        assert_eq!(read("assets/minecraft/textures/gui/a.png"), b"dir");
-        assert_eq!(read("assets/minecraft/textures/gui/new.png"), b"new");
-        assert_eq!(read("assets/minecraft/textures/gui/b.png"), b"keep");
-        assert_eq!(read("sounds/s.ogg"), b"ogg");
-        assert_eq!(
-            read(paths::READY_STAMP),
-            paths::ready_stamp_contents().as_bytes()
-        );
-        // The prepared cache and the user's packs are untouched.
-        assert_eq!(
-            std::fs::read(base.join("assets/minecraft/textures/gui/a.png")).unwrap(),
-            b"base"
-        );
-        assert!(!root.join("cache/v/evil").exists());
-        assert_eq!(overlay_cache(&base, &sel).unwrap(), dir);
-        assert_eq!(overlay_cache(&base, &[]).unwrap(), base);
-
-        // Reordering builds a new overlay without removing another active client's assets.
-        let sel2 = select_packs(&found, &["b_dir".into(), "a.ZIP".into()]);
-        let dir2 = overlay_cache(&base, &sel2).unwrap();
-        assert_ne!(dir, dir2);
-        assert!(dir.is_dir());
-        assert_eq!(
-            std::fs::read(dir2.join("assets/minecraft/textures/gui/a.png")).unwrap(),
-            b"zip"
-        );
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn texture_metadata_follows_the_png_supplier() {
-        let root = tmp("texture-metadata");
-        let base = root.join("cache/base");
-        let packs = root.join("packs");
-        let lower = packs.join("lower");
-        let higher = packs.join("higher");
-        let png = "assets/minecraft/textures/block/test.png";
-        let standalone = "assets/minecraft/textures/misc/test.png";
-        let lower_only = "assets/minecraft/textures/misc/lower_only.png";
-        let meta = |path: &str| format!("{path}.mcmeta");
-        let write = |root: &Path, path: &str, bytes: &[u8]| {
-            let path = root.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, bytes).unwrap();
-        };
-        let animations = |dir: &Path| {
-            crate::read_bin::<crate::atlas::BlockTextureArray>(&dir.join(paths::ATLAS_BIN))
-                .unwrap()
-                .animations
-        };
-        let mut strip = Vec::new();
-        image::RgbaImage::from_fn(16, 32, |_, y| image::Rgba([y as u8, 0, 0, 255]))
-            .write_to(
-                &mut std::io::Cursor::new(&mut strip),
-                image::ImageFormat::Png,
-            )
-            .unwrap();
-        for pack in [&lower, &higher] {
-            write(pack, "pack.txt", b"Synthetic pack");
+            // Replacing the strip without a sidecar removes both selected and built-in metadata.
+            write(&higher, png, &strip);
+            std::fs::remove_file(higher.join(meta(png))).unwrap();
+            let found = scan_asset_packs(&packs);
+            let selected = select_packs(&found, &["lower".into(), "higher".into()]);
+            let overlay = overlay_cache(&base, &selected).unwrap();
+            assert!(animations(&overlay).is_empty());
+            assert!(!overlay.join(meta(png)).exists());
+            assert!(base.join(meta(png)).is_file());
+            let atlas: crate::atlas::BlockTextureArray =
+                crate::read_bin(&overlay.join(paths::ATLAS_BIN)).unwrap();
+            let pixels = atlas.layer_rgba(atlas.layer("block/test"));
+            assert_eq!(pixels[pixels.len() - 4], 30);
+            let _ = std::fs::remove_dir_all(root);
         }
-        write(&base, png, &strip);
-        write(&base, &meta(png), br#"{"animation":{"frametime":8}}"#);
-        write(&base, standalone, &strip);
-        write(&base, &meta(standalone), b"built-in standalone metadata");
-        write(&lower, png, &strip);
-        write(&lower, &meta(png), br#"{"animation":{"frametime":3}}"#);
-        write(&lower, &meta(standalone), b"lower standalone metadata");
-        write(&lower, &meta(lower_only), b"lower standalone metadata");
-        write(&higher, standalone, &strip);
-        write(&higher, lower_only, &strip);
-        write(&higher, &meta(png), br#"{"animation":{"frametime":7}}"#);
+        {
+            use std::io::{Cursor, Write};
 
-        let found = scan_asset_packs(&packs);
-        let selected = select_packs(&found, &["lower".into(), "higher".into()]);
-        assert_eq!(selected.len(), 2);
-        let overlay = overlay_cache(&base, &selected).unwrap();
-        assert_eq!(animations(&overlay)[0].frame_time, 3);
-        assert_eq!(
-            std::fs::read(overlay.join(meta(standalone))).unwrap(),
-            b"built-in standalone metadata"
-        );
-        assert!(!overlay.join(meta(lower_only)).exists());
-
-        // Replacing the strip without a sidecar removes both selected and built-in metadata.
-        write(&higher, png, &strip);
-        std::fs::remove_file(higher.join(meta(png))).unwrap();
-        let found = scan_asset_packs(&packs);
-        let selected = select_packs(&found, &["lower".into(), "higher".into()]);
-        let overlay = overlay_cache(&base, &selected).unwrap();
-        assert!(animations(&overlay).is_empty());
-        assert!(!overlay.join(meta(png)).exists());
-        assert!(base.join(meta(png)).is_file());
-        let atlas: crate::atlas::BlockTextureArray =
-            crate::read_bin(&overlay.join(paths::ATLAS_BIN)).unwrap();
-        let pixels = atlas.layer_rgba(atlas.layer("block/test"));
-        assert_eq!(pixels[pixels.len() - 4], 30);
-        let _ = std::fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn pack_atlases_slice_tiles_and_obey_png_precedence() {
-        use std::io::{Cursor, Write};
-
-        let root = tmp("pack-atlas");
-        let base = root.join("cache/base");
-        let packs = root.join("packs");
-        let lower = packs.join("lower");
-        let write = |root: &Path, path: &str, bytes: &[u8]| {
-            let path = root.join(path);
-            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-            std::fs::write(path, bytes).unwrap();
-        };
-        let png = |width, height, halves: ([u8; 4], [u8; 4])| {
-            let mut bytes = Cursor::new(Vec::new());
-            image::RgbaImage::from_fn(width, height, |x, _| {
-                image::Rgba(if x < width / 2 { halves.0 } else { halves.1 })
-            })
-            .write_to(&mut bytes, image::ImageFormat::Png)
-            .unwrap();
-            bytes.into_inner()
-        };
-        let red = [17, 222, 111, 255];
-        let blue = [100, 34, 244, 255];
-        let green = [7, 205, 9, 255];
-        let sheet = png(32, 16, (red, blue));
-        let explicit = png(16, 16, (green, green));
-        let stone = "assets/minecraft/textures/block/stone.png";
-        let apple = "assets/minecraft/textures/item/food_apple.png";
-        write(&base, "terrain.tiles", b"size=2x1\n0,0=stone\n1,0=bricks\n");
-        write(&base, stone, &explicit);
-        write(&lower, "pack.txt", b"Legacy resource pack");
-        write(&lower, "terrain.png", &sheet);
-        write(&lower, "gui/items.png", &sheet);
-        write(&lower, "items.tiles", b"size=2x1\n0,0=food_apple\n");
-        write(&lower, apple, &explicit);
-        let zip = std::fs::File::create(packs.join("higher.zip")).unwrap();
-        let mut zip = zip::ZipWriter::new(zip);
-        let opts = zip::write::SimpleFileOptions::default();
-        for (path, bytes) in [
-            ("pack.txt", b"ZIP namespace".as_slice()),
-            (
-                "assets/test/textures/block/composite.tiles",
-                b"0,0=panels/wide <2,1>\n",
-            ),
-            ("assets/test/textures/block/composite.png", &sheet),
-            (
-                "assets/minecraft/textures/item/composite.tiles",
-                b"1,0=food_apple\n",
-            ),
-            ("assets/minecraft/textures/item/composite.png", &sheet),
-        ] {
-            zip.start_file(path, opts).unwrap();
-            zip.write_all(bytes).unwrap();
+            let root = tmp("pack-atlas");
+            let base = root.join("cache/base");
+            let packs = root.join("packs");
+            let lower = packs.join("lower");
+            let write = |root: &Path, path: &str, bytes: &[u8]| {
+                let path = root.join(path);
+                std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+                std::fs::write(path, bytes).unwrap();
+            };
+            let png = |width, height, halves: ([u8; 4], [u8; 4])| {
+                let mut bytes = Cursor::new(Vec::new());
+                image::RgbaImage::from_fn(width, height, |x, _| {
+                    image::Rgba(if x < width / 2 { halves.0 } else { halves.1 })
+                })
+                .write_to(&mut bytes, image::ImageFormat::Png)
+                .unwrap();
+                bytes.into_inner()
+            };
+            let red = [17, 222, 111, 255];
+            let blue = [100, 34, 244, 255];
+            let green = [7, 205, 9, 255];
+            let sheet = png(32, 16, (red, blue));
+            let explicit = png(16, 16, (green, green));
+            let stone = "assets/minecraft/textures/block/stone.png";
+            let apple = "assets/minecraft/textures/item/food_apple.png";
+            write(&base, "terrain.tiles", b"size=2x1\n0,0=stone\n1,0=bricks\n");
+            write(&base, stone, &explicit);
+            write(&lower, "pack.txt", b"Legacy resource pack");
+            write(&lower, "terrain.png", &sheet);
+            write(&lower, "gui/items.png", &sheet);
+            write(&lower, "items.tiles", b"size=2x1\n0,0=food_apple\n");
+            write(&lower, apple, &explicit);
+            let zip = std::fs::File::create(packs.join("higher.zip")).unwrap();
+            let mut zip = zip::ZipWriter::new(zip);
+            let opts = zip::write::SimpleFileOptions::default();
+            for (path, bytes) in [
+                ("pack.txt", b"ZIP namespace".as_slice()),
+                (
+                    "assets/test/textures/block/composite.tiles",
+                    b"0,0=panels/wide <2,1>\n",
+                ),
+                ("assets/test/textures/block/composite.png", &sheet),
+                (
+                    "assets/minecraft/textures/item/composite.tiles",
+                    b"1,0=food_apple\n",
+                ),
+                ("assets/minecraft/textures/item/composite.png", &sheet),
+            ] {
+                zip.start_file(path, opts).unwrap();
+                zip.write_all(bytes).unwrap();
+            }
+            zip.finish().unwrap();
+            let scanned = scan_asset_packs(&packs);
+            let lower = scanned.iter().find(|p| p.file_name == "lower").unwrap();
+            let higher = scanned
+                .iter()
+                .find(|p| p.file_name == "higher.zip")
+                .unwrap();
+            let overlay = overlay_cache(&base, &[lower, higher]).unwrap();
+            assert_eq!(
+                RgbaImage::load(&overlay.join(stone)).unwrap().rgba[..4],
+                red
+            );
+            assert_eq!(
+                RgbaImage::load(&overlay.join(apple)).unwrap().rgba[..4],
+                blue
+            );
+            let wide = RgbaImage::load(&overlay.join("assets/test/textures/block/panels/wide.png"))
+                .unwrap();
+            assert_eq!((wide.width, wide.height), (32, 16));
+            assert_eq!(wide.rgba[..4], red);
+            assert_eq!(wide.rgba[64..68], blue);
+            let atlas: crate::atlas::BlockTextureArray =
+                crate::read_bin(&overlay.join(paths::ATLAS_BIN)).unwrap();
+            assert_ne!(atlas.layer("test:block/panels/wide"), 0);
+            assert_eq!(
+                atlas.layer_rgba(atlas.layer("minecraft:block/stone"))[..4],
+                red
+            );
+            assert_eq!(RgbaImage::load(&base.join(stone)).unwrap().rgba[..4], green);
+            let reverse = overlay_cache(&base, &[higher, lower]).unwrap();
+            assert_eq!(
+                RgbaImage::load(&reverse.join(apple)).unwrap().rgba[..4],
+                green
+            );
         }
-        zip.finish().unwrap();
-        let scanned = scan_asset_packs(&packs);
-        let lower = scanned.iter().find(|p| p.file_name == "lower").unwrap();
-        let higher = scanned
-            .iter()
-            .find(|p| p.file_name == "higher.zip")
-            .unwrap();
-        let overlay = overlay_cache(&base, &[lower, higher]).unwrap();
-        assert_eq!(
-            RgbaImage::load(&overlay.join(stone)).unwrap().rgba[..4],
-            red
-        );
-        assert_eq!(
-            RgbaImage::load(&overlay.join(apple)).unwrap().rgba[..4],
-            blue
-        );
-        let wide =
-            RgbaImage::load(&overlay.join("assets/test/textures/block/panels/wide.png")).unwrap();
-        assert_eq!((wide.width, wide.height), (32, 16));
-        assert_eq!(wide.rgba[..4], red);
-        assert_eq!(wide.rgba[64..68], blue);
-        let atlas: crate::atlas::BlockTextureArray =
-            crate::read_bin(&overlay.join(paths::ATLAS_BIN)).unwrap();
-        assert_ne!(atlas.layer("test:block/panels/wide"), 0);
-        assert_eq!(
-            atlas.layer_rgba(atlas.layer("minecraft:block/stone"))[..4],
-            red
-        );
-        assert_eq!(RgbaImage::load(&base.join(stone)).unwrap().rgba[..4], green);
-        let reverse = overlay_cache(&base, &[higher, lower]).unwrap();
-        assert_eq!(
-            RgbaImage::load(&reverse.join(apple)).unwrap().rgba[..4],
-            green
-        );
     }
 
     #[test]

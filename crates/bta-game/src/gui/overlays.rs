@@ -452,57 +452,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn music_toast_triggers_slides_in_and_decays() {
-        let mut g = GuiState::default();
-        assert!(g.hud.music_toast.is_none());
-        g.show_music_toast("Sweden", "C418");
-        let (title, artist, _) = g.hud.music_toast.as_ref().unwrap();
-        assert_eq!((title.as_str(), artist.as_str()), ("Sweden", "C418"));
-        // Hidden at the start, fully shown mid-way, sliding out, gone after 6 s.
-        assert_eq!(music_toast_slide(0.0), Some(1.0));
-        assert_eq!(music_toast_slide(3.0), Some(0.0));
-        let early = music_toast_slide(0.4).unwrap();
-        let later = music_toast_slide(0.6).unwrap();
-        assert!(1.0 > early && early > later && later >= 0.0);
-        let leaving = music_toast_slide(5.8).unwrap();
-        assert!(0.0 < leaving && leaving < 1.0);
-        assert_eq!(music_toast_slide(MUSIC_TOAST_SECONDS + 1.01), None);
-    }
-
-    #[test]
-    fn item_sort_matches_screen_stats_and_leaves_blocks_independent() {
-        let mut state = StatsState::default();
-        let mut rows = [
-            (16384, [Some(0), Some(0), Some(2)]),
-            (16385, [Some(3), Some(0), Some(5)]),
-            (16479, [None, Some(0), Some(2)]),
-        ];
-        state.blocks.click(1);
-        for (column, expected) in [
-            (0, [16385, 16384, 16479]),
-            (0, [16384, 16385, 16479]),
-            (0, [16384, 16385, 16479]),
-            (2, [16385, 16384, 16479]),
-            (2, [16384, 16479, 16385]),
-            (2, [16384, 16385, 16479]),
-        ] {
-            state.items.click(column);
-            state.items.apply(&mut rows);
-            assert_eq!(rows.map(|r| r.0), expected);
+    fn overlays_music_toast_and_stats_formatting() {
+        {
+            let mut g = GuiState::default();
+            assert!(g.hud.music_toast.is_none());
+            g.show_music_toast("Sweden", "C418");
+            let (title, artist, _) = g.hud.music_toast.as_ref().unwrap();
+            assert_eq!((title.as_str(), artist.as_str()), ("Sweden", "C418"));
+            // Hidden at the start, fully shown mid-way, sliding out, gone after 6 s.
+            assert_eq!(music_toast_slide(0.0), Some(1.0));
+            assert_eq!(music_toast_slide(3.0), Some(0.0));
+            let early = music_toast_slide(0.4).unwrap();
+            let later = music_toast_slide(0.6).unwrap();
+            assert!(1.0 > early && early > later && later >= 0.0);
+            let leaving = music_toast_slide(5.8).unwrap();
+            assert!(0.0 < leaving && leaving < 1.0);
+            assert_eq!(music_toast_slide(MUSIC_TOAST_SECONDS + 1.01), None);
         }
-        assert_eq!(state.items.column, None);
-        assert_eq!(state.blocks.column, Some(1));
-        assert_eq!(stat_value(None), "-");
-        assert_eq!(stat_value(Some(0)), "0");
-        assert_eq!(stat_value(Some(1111)), "1,111");
-    }
-
-    #[test]
-    fn stat_formats_follow_java_types() {
-        assert_eq!(format_stat(0, Unit::Time), "0.0 s");
-        assert_eq!(format_stat(0, Unit::Distance), "0 cm");
-        assert_eq!(format_stat(250, Unit::Distance), "2.50 m");
-        assert_eq!(format_stat(20 * 60 * 2, Unit::Time), "2.00 m");
-        assert_eq!(format_stat(5, Unit::Count), "5");
+        {
+            let mut state = StatsState::default();
+            let mut rows = [
+                (16384, [Some(0), Some(0), Some(2)]),
+                (16385, [Some(3), Some(0), Some(5)]),
+                (16479, [None, Some(0), Some(2)]),
+            ];
+            state.blocks.click(1);
+            for (column, expected) in [
+                (0, [16385, 16384, 16479]),
+                (0, [16384, 16385, 16479]),
+                (0, [16384, 16385, 16479]),
+                (2, [16385, 16384, 16479]),
+                (2, [16384, 16479, 16385]),
+                (2, [16384, 16385, 16479]),
+            ] {
+                state.items.click(column);
+                state.items.apply(&mut rows);
+                assert_eq!(rows.map(|r| r.0), expected);
+            }
+            assert_eq!(state.items.column, None);
+            assert_eq!(state.blocks.column, Some(1));
+            assert_eq!(stat_value(None), "-");
+            assert_eq!(stat_value(Some(0)), "0");
+            assert_eq!(stat_value(Some(1111)), "1,111");
+        }
+        {
+            assert_eq!(format_stat(0, Unit::Time), "0.0 s");
+            assert_eq!(format_stat(0, Unit::Distance), "0 cm");
+            assert_eq!(format_stat(250, Unit::Distance), "2.50 m");
+            assert_eq!(format_stat(20 * 60 * 2, Unit::Time), "2.00 m");
+            assert_eq!(format_stat(5, Unit::Count), "5");
+        }
     }
 }

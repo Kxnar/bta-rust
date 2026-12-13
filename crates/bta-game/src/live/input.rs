@@ -960,103 +960,94 @@ mod tests {
     use super::*;
 
     #[test]
-    fn keyboard_look_halves_the_turn_when_sneaking() {
-        assert_eq!(keyboard_look_speed(1.0, 0.5, 1.0, false), 150.0);
-        assert_eq!(keyboard_look_speed(1.0, 0.5, 1.0, true), 75.0);
-        assert_eq!(keyboard_look_speed(1.0, 0.5, 0.25, true), 18.75);
-    }
-
-    #[test]
-    fn pinned_hotkeys_cycle_setting_steps() {
-        assert_eq!(cycle_render_distance(13, false), 16);
-        assert_eq!(cycle_render_distance(16, true), 8);
-        assert_eq!(cycle_render_distance(32, false), 2);
-        assert_eq!(cycle_render_distance(2, true), 32);
-        assert_eq!(cycle_gamma(0.5, false), 0.75);
-        assert_eq!(cycle_gamma(1.0, false), 0.0);
-        assert_eq!(cycle_gamma(0.0, true), 1.0);
-    }
-
-    #[test]
-    fn mouse_filter_glides_like_java() {
-        let mut f = MouseFilter::default();
-        // getSmoothedDelta(10, 0.05): d = 0.5, velocity 0.25, clamped to 0.25.
-        assert_eq!(f.smoothed(10.0, 0.05), 0.25);
-        // With no new motion the camera keeps easing toward the target.
-        let next = f.smoothed(0.0, 0.05);
-        assert!(next > 0.0 && next < 0.5);
-        let mut total = 0.25 + next;
-        for _ in 0..2000 {
-            total += f.smoothed(0.0, 0.05);
+    fn live_input_hotkeys_flight_filter_and_hotbar() {
+        {
+            assert_eq!(keyboard_look_speed(1.0, 0.5, 1.0, false), 150.0);
+            assert_eq!(keyboard_look_speed(1.0, 0.5, 1.0, true), 75.0);
+            assert_eq!(keyboard_look_speed(1.0, 0.5, 0.25, true), 18.75);
         }
-        assert!((total - 10.0).abs() < 1e-2, "{total}");
+        {
+            assert_eq!(cycle_render_distance(13, false), 16);
+            assert_eq!(cycle_render_distance(16, true), 8);
+            assert_eq!(cycle_render_distance(32, false), 2);
+            assert_eq!(cycle_render_distance(2, true), 32);
+            assert_eq!(cycle_gamma(0.5, false), 0.75);
+            assert_eq!(cycle_gamma(1.0, false), 0.0);
+            assert_eq!(cycle_gamma(0.0, true), 1.0);
+        }
+        {
+            let mut f = MouseFilter::default();
+            // getSmoothedDelta(10, 0.05): d = 0.5, velocity 0.25, clamped to 0.25.
+            assert_eq!(f.smoothed(10.0, 0.05), 0.25);
+            // With no new motion the camera keeps easing toward the target.
+            let next = f.smoothed(0.0, 0.05);
+            assert!(next > 0.0 && next < 0.5);
+            let mut total = 0.25 + next;
+            for _ in 0..2000 {
+                total += f.smoothed(0.0, 0.05);
+            }
+            assert!((total - 10.0).abs() < 1e-2, "{total}");
+        }
+        {
+            assert_eq!(next_immersive_mode(0), 1);
+            assert_eq!(next_immersive_mode(1), 2);
+            assert_eq!(next_immersive_mode(2), 0);
+            // Default bind and the HUD rule (`immersive == 0` draws the HUD).
+            let c = crate::config::GameConfig::default();
+            assert_eq!(c.key_for("hide_hud"), "F1");
+            assert_eq!(c.immersive_mode, 0);
+        }
+        {
+            assert!((wheel_flight_speed(1.0, 1.0) - 1.05).abs() < 1e-6);
+            assert!(
+                (wheel_flight_speed(1.0, -3.0) - 0.95).abs() < 1e-6,
+                "one step per read"
+            );
+            assert_eq!(wheel_flight_speed(1.0, 0.0), 1.0);
+            assert_eq!(wheel_flight_speed(0.02, -1.0), 0.0);
+            assert_eq!(wheel_flight_speed(4.99, 1.0), 5.0);
+            let mut v = 0.0;
+            for _ in 0..200 {
+                v = wheel_flight_speed(v, 1.0);
+            }
+            assert_eq!(v, 5.0);
+            // A Ctrl press that wheeled never toggles flight on release.
+            assert!(!is_fly_tap(Duration::from_millis(50), true));
+        }
+        {
+            assert!(is_fly_tap(Duration::from_millis(120), false));
+            assert!(is_fly_tap(Duration::from_millis(399), false));
+            assert!(!is_fly_tap(Duration::from_millis(400), false));
+            assert!(!is_fly_tap(Duration::from_millis(900), false));
+            // Ctrl + wheel adjusted the flight speed: no toggle on release.
+            assert!(!is_fly_tap(Duration::from_millis(100), true));
+        }
+        {
+            let mut sim = bta_world::Sim::new(bta_world::World::new(1, WorldType::Empty)).unwrap();
+            sim.inventory.slots = [None; 36];
+            sim.inventory.slots[9] = Some(bta_world::ItemStack::new(1, 1));
+            let run = |sim: &mut bta_world::Sim, cmd| {
+                sim.step(InputFrame {
+                    commands: vec![cmd],
+                    ..Default::default()
+                })
+                .unwrap();
+            };
+            let row = |sim: &bta_world::Sim| {
+                crate::gui::hud::hotbar_selector_index(sim.inventory.hotbar_offset)
+            };
+            assert_eq!(row(&sim), 3);
+            for (shift, offset) in [(false, 9), (false, 18), (true, 9), (true, 0), (true, 27)] {
+                run(&mut sim, hotbar_switch(shift));
+                assert_eq!(sim.inventory.hotbar_offset, offset);
+            }
+            run(&mut sim, hotbar_switch(true));
+            run(&mut sim, hotbar_switch(true));
+            assert_eq!(sim.inventory.hotbar_offset, 9);
+            assert_eq!(sim.inventory.hotbar()[0].map(|s| s.id), Some(1));
+            assert_eq!(row(&sim), 0);
+        }
     }
+
     use bta_world::{InputFrame, WorldType};
-
-    #[test]
-    fn f1_cycles_immersive_mode_and_hides_the_hud() {
-        assert_eq!(next_immersive_mode(0), 1);
-        assert_eq!(next_immersive_mode(1), 2);
-        assert_eq!(next_immersive_mode(2), 0);
-        // Default bind and the HUD rule (`immersive == 0` draws the HUD).
-        let c = crate::config::GameConfig::default();
-        assert_eq!(c.key_for("hide_hud"), "F1");
-        assert_eq!(c.immersive_mode, 0);
-    }
-
-    #[test]
-    fn ctrl_wheel_steps_flight_speed_by_0_05_within_0_to_5() {
-        assert!((wheel_flight_speed(1.0, 1.0) - 1.05).abs() < 1e-6);
-        assert!(
-            (wheel_flight_speed(1.0, -3.0) - 0.95).abs() < 1e-6,
-            "one step per read"
-        );
-        assert_eq!(wheel_flight_speed(1.0, 0.0), 1.0);
-        assert_eq!(wheel_flight_speed(0.02, -1.0), 0.0);
-        assert_eq!(wheel_flight_speed(4.99, 1.0), 5.0);
-        let mut v = 0.0;
-        for _ in 0..200 {
-            v = wheel_flight_speed(v, 1.0);
-        }
-        assert_eq!(v, 5.0);
-        // A Ctrl press that wheeled never toggles flight on release.
-        assert!(!is_fly_tap(Duration::from_millis(50), true));
-    }
-
-    #[test]
-    fn ctrl_tap_under_400ms_toggles_flight() {
-        assert!(is_fly_tap(Duration::from_millis(120), false));
-        assert!(is_fly_tap(Duration::from_millis(399), false));
-        assert!(!is_fly_tap(Duration::from_millis(400), false));
-        assert!(!is_fly_tap(Duration::from_millis(900), false));
-        // Ctrl + wheel adjusted the flight speed: no toggle on release.
-        assert!(!is_fly_tap(Duration::from_millis(100), true));
-    }
-
-    #[test]
-    fn tab_cycles_hotbar_rows_like_java() {
-        let mut sim = bta_world::Sim::new(bta_world::World::new(1, WorldType::Empty)).unwrap();
-        sim.inventory.slots = [None; 36];
-        sim.inventory.slots[9] = Some(bta_world::ItemStack::new(1, 1));
-        let run = |sim: &mut bta_world::Sim, cmd| {
-            sim.step(InputFrame {
-                commands: vec![cmd],
-                ..Default::default()
-            })
-            .unwrap();
-        };
-        let row = |sim: &bta_world::Sim| {
-            crate::gui::hud::hotbar_selector_index(sim.inventory.hotbar_offset)
-        };
-        assert_eq!(row(&sim), 3);
-        for (shift, offset) in [(false, 9), (false, 18), (true, 9), (true, 0), (true, 27)] {
-            run(&mut sim, hotbar_switch(shift));
-            assert_eq!(sim.inventory.hotbar_offset, offset);
-        }
-        run(&mut sim, hotbar_switch(true));
-        run(&mut sim, hotbar_switch(true));
-        assert_eq!(sim.inventory.hotbar_offset, 9);
-        assert_eq!(sim.inventory.hotbar()[0].map(|s| s.id), Some(1));
-        assert_eq!(row(&sim), 0);
-    }
 }

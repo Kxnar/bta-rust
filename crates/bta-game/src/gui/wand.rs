@@ -241,37 +241,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn java_dispatcher_names_and_search() {
-        assert_eq!(matches("").count(), 21);
-        assert!(MOBS.windows(2).all(|pair| pair[0] < pair[1]));
-        assert_eq!(
-            matches("ZoMb").collect::<Vec<_>>(),
-            ["zombie", "zombie_armored", "zombie_pigman"]
-        );
-        assert_eq!(
-            matches("fly").collect::<Vec<_>>(),
-            ["butterfly", "firefly_cluster"]
-        );
-        assert_eq!(matches("firefly cluster").count(), 0);
-    }
-
-    #[test]
-    fn popup_edges_and_last_row_at_gui_scale_three() {
-        let list = List::new(427., 240., 21);
-        assert!(!list.outside([138., 34.]));
-        assert!(!list.outside([288., 206.]));
-        assert!(list.outside([289., 206.]));
-        assert_eq!(list.row(0, 0.), [147., 84., 126., 20.]);
-        assert_eq!(list.row(20, 1.), [147., 177., 126., 20.]);
-        assert_eq!(list.thumb(0.), Some([273., 84., 6., 30.]));
-        assert_eq!(list.thumb(1.), Some([273., 167., 6., 30.]));
-    }
-
-    #[test]
-    fn six_rows_are_clipped_without_a_scrollbar() {
-        let list = List::new(427., 240., 6);
-        assert_eq!(list.thumb(0.), None);
-        assert_eq!(list.row(5, 0.), [147., 184., 132., 20.]);
-        assert!(List::new(427., 240., 7).thumb(0.).is_some());
+    fn wand_popup_names_search_and_clipping() {
+        {
+            assert_eq!(matches("").count(), 21);
+            assert!(MOBS.windows(2).all(|pair| pair[0] < pair[1]));
+            assert_eq!(
+                matches("ZoMb").collect::<Vec<_>>(),
+                ["zombie", "zombie_armored", "zombie_pigman"]
+            );
+            assert_eq!(
+                matches("fly").collect::<Vec<_>>(),
+                ["butterfly", "firefly_cluster"]
+            );
+            assert_eq!(matches("firefly cluster").count(), 0);
+        }
+        {
+            let list = List::new(427., 240., 21);
+            assert!(!list.outside([138., 34.]));
+            assert!(!list.outside([288., 206.]));
+            assert!(list.outside([289., 206.]));
+            assert_eq!(list.row(0, 0.), [147., 84., 126., 20.]);
+            assert_eq!(list.row(20, 1.), [147., 177., 126., 20.]);
+            assert_eq!(list.thumb(0.), Some([273., 84., 6., 30.]));
+            assert_eq!(list.thumb(1.), Some([273., 167., 6., 30.]));
+        }
+        {
+            let list = List::new(427., 240., 6);
+            assert_eq!(list.thumb(0.), None);
+            assert_eq!(list.row(5, 0.), [147., 184., 132., 20.]);
+            assert!(List::new(427., 240., 7).thumb(0.).is_some());
+        }
     }
 }

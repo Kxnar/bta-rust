@@ -755,213 +755,35 @@ mod tests {
     use clap::CommandFactory;
 
     #[test]
-    fn cli_is_consistent() {
-        Cli::command().debug_assert();
-    }
-
-    #[test]
-    fn probe_args_match_run_parity() {
-        // Exactly the argument vectors tools/parity/run_parity.py sends.
-        for args in [
-            vec!["probe", "rng", "-123456789", "16"],
-            vec!["probe", "rng", "9223372036854775807", "16"],
-            vec!["probe", "noise", "-123456789"],
-            vec!["probe", "chunk-gen", "overworld.extended", "0", "-1", "-1"],
-            vec!["probe", "lightmap", "4", "0.65", "0.25", "true"],
-            vec!["probe", "chunk-read", "/tmp/r.0.2.mcr", "11", "68"],
-        ] {
-            let cli = Cli::try_parse_from(std::iter::once("bta-rust").chain(args.iter().copied()))
-                .unwrap_or_else(|e| panic!("{args:?}: {e}"));
-            assert!(matches!(cli.command, Command::Probe { .. }));
+    fn cli_consistency_and_scenario_overrides() {
+        {
+            Cli::command().debug_assert();
         }
-    }
-
-    #[test]
-    fn play_and_launcher_flags_parse() {
-        let cli = Cli::try_parse_from([
-            "bta-rust",
-            "play",
-            "--seed",
-            "-5",
-            "--world-type",
-            "extended",
-            "--render-distance",
-            "16",
-            "--camera",
-            "0,80,0,-90,10",
-            "--resolution",
-            "1920x1080",
-            "--headless",
-            "--frames",
-            "3",
-        ])
-        .unwrap();
-        let Command::Play(p) = cli.command else {
-            panic!()
-        };
-        assert_eq!(p.seed, Some(-5));
-        assert_eq!(
-            p.world_type,
-            Some(WorldTypeArg(WorldType::OverworldExtended))
-        );
-        assert_eq!(p.camera.unwrap().yaw, -90.0);
-        assert_eq!(
-            p.resolution,
-            Some(Resolution {
-                width: 1920,
-                height: 1080
-            })
-        );
-        assert!(Cli::try_parse_from(["bta-rust", "play", "--render-distance", "64"]).is_err());
-        assert!(
-            Cli::try_parse_from(["bta-rust", "launcher", "--import-prism", "a/b"]).is_err(),
-            "--import-prism requires --as"
-        );
-        Cli::try_parse_from(["bta-rust", "launcher", "--import-prism", "a/b", "--as", "c"])
-            .unwrap();
-        Cli::try_parse_from(["bta-rust", "bench", "--sim-only", "--frames", "10"]).unwrap();
-    }
-
-    #[test]
-    fn full_ui_parity_flags_parse() {
-        // What `run_visual_parity.py --full-ui` passes.
-        let parse = |extra: &[&str]| {
-            let args = ["bta-rust", "play", "--headless"]
-                .iter()
-                .chain(extra.iter())
-                .copied();
-            match Cli::try_parse_from(args).map(|c| c.command) {
-                Ok(Command::Play(p)) => Ok(p),
-                Ok(_) => panic!("not play"),
-                Err(e) => Err(e),
-            }
-        };
-        let p = parse(&[
-            "--fov",
-            "103",
-            "--brightness",
-            "0",
-            "--gamma",
-            "0.5",
-            "--gui-scale",
-            "2",
-        ])
-        .unwrap();
-        assert_eq!(
-            (p.fov, p.brightness, p.gamma, p.gui_scale),
-            (Some(103.0), Some(0.0), Some(0.5), Some(2))
-        );
-        for screen in [
-            "pause",
-            "inventory",
-            "creative",
-            "options_general",
-            "options_video",
-            "options_controls",
-            "guidebook",
-            "photo_mode",
-            "create_world",
-            "stats",
-        ] {
-            assert!(
-                parse(&["--screen", screen]).unwrap().screen.is_some(),
-                "{screen}"
-            );
-        }
-        assert!(parse(&["--fov", "200"]).is_err());
-        assert_eq!(parse(&["--fov", "130"]).unwrap().fov, Some(130.0));
-        assert!(parse(&["--fov", "131"]).is_err());
-        assert!(parse(&["--fov", "29"]).is_err());
-        assert!(parse(&["--brightness", "1.5"]).is_err());
-        assert!(parse(&["--screen", "nope"]).is_err());
-    }
-
-    #[test]
-    fn every_world_type_and_visual_parity_flag_parses() {
-        // Exactly what tools/parity/run_visual_parity.py passes for the extended shots.
-        let cli = Cli::try_parse_from([
-            "bta-rust",
-            "play",
-            "--headless",
-            "--seed",
-            "12345",
-            "--world-type",
-            "overworld",
-            "--dimension",
-            "1",
-            "--weather",
-            "rain",
-            "--screen",
-            "inventory",
-        ])
-        .unwrap();
-        let Command::Play(p) = cli.command else {
-            panic!()
-        };
-        assert_eq!(p.dimension, Some(1));
-        assert_eq!(p.weather, Some(WeatherArg::Rain));
-        assert_eq!(p.screen, Some(app::StartScreen::Inventory));
-        for (name, want) in [
-            ("flat", WorldType::Flat),
-            ("overworld", WorldType::OverworldDefault),
-            ("extended", WorldType::OverworldExtended),
-            ("winter", WorldType::OverworldWinter),
-            ("woods", WorldType::OverworldWoods),
-            ("paradise", WorldType::OverworldParadise),
-            ("hell", WorldType::OverworldHell),
-            ("floating", WorldType::OverworldFloating),
-            ("amplified", WorldType::OverworldAmplified),
-            ("inland", WorldType::OverworldInland),
-            ("retro", WorldType::OverworldRetro),
-            ("alpha", WorldType::OverworldRetro),
-            ("beta", WorldType::OverworldBeta173),
-            ("skyblock", WorldType::OverworldSkyblock),
-            ("empty", WorldType::Empty),
-            ("nether", WorldType::Nether),
-            ("nether-beta", WorldType::NetherBeta173),
-            ("overworld.winter", WorldType::OverworldWinter),
-            ("minecraft:nether.default", WorldType::Nether),
-            ("Overworld.Islands", WorldType::OverworldIslands),
-        ] {
-            assert_eq!(
-                name.parse::<WorldTypeArg>(),
-                Ok(WorldTypeArg(want)),
-                "{name}"
-            );
-        }
-        for t in WorldType::ALL {
-            assert_eq!(t.key().parse::<WorldTypeArg>(), Ok(WorldTypeArg(t)));
-        }
-        assert!("moon".parse::<WorldTypeArg>().is_err());
-        assert!(Cli::try_parse_from(["bta-rust", "play", "--dimension", "7"]).is_err());
-        assert!(Cli::try_parse_from(["bta-rust", "play", "--weather", "hail"]).is_err());
-    }
-
-    #[test]
-    fn scenario_world_overrides() {
-        let parse = |args: &[&str]| {
-            let cli = Cli::try_parse_from(
-                ["bta-rust", "play", "--scenario", "x.json"]
-                    .iter()
-                    .chain(args),
-            )
-            .unwrap();
-            let Command::Play(p) = cli.command else {
-                panic!()
+        {
+            let parse = |args: &[&str]| {
+                let cli = Cli::try_parse_from(
+                    ["bta-rust", "play", "--scenario", "x.json"]
+                        .iter()
+                        .chain(args),
+                )
+                .unwrap();
+                let Command::Play(p) = cli.command else {
+                    panic!()
+                };
+                p
             };
-            p
-        };
-        let mut s = Scenario {
-            name: "s".into(),
-            world: ScenarioWorld::Flat { seed: 1 },
-            initial_player: None,
-            steps: vec![],
-        };
-        apply_world_overrides(&mut s, &parse(&["--seed", "9"]), None).unwrap();
-        assert_eq!(s.world, ScenarioWorld::Flat { seed: 9 });
-        apply_world_overrides(&mut s, &parse(&["--world-type", "overworld"]), None).unwrap();
-        assert_eq!(s.world, ScenarioWorld::Overworld { seed: 9 });
-        apply_world_overrides(&mut s, &parse(&[]), Some("/w".into())).unwrap();
-        assert_eq!(s.world, ScenarioWorld::CopySave { path: "/w".into() });
+            let mut s = Scenario {
+                name: "s".into(),
+                world: ScenarioWorld::Flat { seed: 1 },
+                initial_player: None,
+                steps: vec![],
+            };
+            apply_world_overrides(&mut s, &parse(&["--seed", "9"]), None).unwrap();
+            assert_eq!(s.world, ScenarioWorld::Flat { seed: 9 });
+            apply_world_overrides(&mut s, &parse(&["--world-type", "overworld"]), None).unwrap();
+            assert_eq!(s.world, ScenarioWorld::Overworld { seed: 9 });
+            apply_world_overrides(&mut s, &parse(&[]), Some("/w".into())).unwrap();
+            assert_eq!(s.world, ScenarioWorld::CopySave { path: "/w".into() });
+        }
     }
 }

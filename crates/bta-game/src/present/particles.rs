@@ -762,326 +762,308 @@ mod tests {
     use super::*;
 
     #[test]
-    fn ash_motes_match_java_drag_landing_and_wall_rebound() {
-        let mut world = World::new(71_921, bta_world::WorldType::Empty);
-        world
-            .ensure_chunk(bta_world::ChunkPos { x: 0, z: 0 })
-            .unwrap();
-        world.set_block(BlockPos { x: 8, y: 10, z: 8 }, bta_world::ids::STONE, 0);
-        world.set_block(BlockPos { x: 9, y: 13, z: 8 }, bta_world::ids::STONE, 0);
-        for (from, velocity, position, after) in [
-            (
-                [8.5, 17.0, 8.5],
-                [0.05, -0.06, 0.01],
-                [8.82566077995, 16.4, 8.56513215599],
-                [0.017433922005, -0.06, 0.003486784401],
-            ),
-            (
-                [8.5, 11.1, 8.5],
-                [0.05, -0.06, 0.01],
-                [8.595, 11.001, 8.519],
-                [0.0, 0.0, 0.0],
-            ),
-            (
-                [8.96, 13.7, 8.5],
-                [0.05, -0.02, 0.01],
-                [8.916301766015, 13.5, 8.56513215599],
-                [-0.0052301766015, -0.02, 0.003486784401],
-            ),
-        ] {
-            let mut system = ParticleSystem::new(1);
-            let mut mote = system.base(
-                ParticleKind::AshMote,
-                DVec3::from(from),
-                DVec3::from(velocity),
-            );
-            mote.max_age = 66;
-            system.live.push(mote);
-            for _ in 0..10 {
-                system.tick(&world);
+    fn particle_physics_ash_smoke_bubbles_and_vents() {
+        {
+            let mut world = World::new(71_921, bta_world::WorldType::Empty);
+            world
+                .ensure_chunk(bta_world::ChunkPos { x: 0, z: 0 })
+                .unwrap();
+            world.set_block(BlockPos { x: 8, y: 10, z: 8 }, bta_world::ids::STONE, 0);
+            world.set_block(BlockPos { x: 9, y: 13, z: 8 }, bta_world::ids::STONE, 0);
+            for (from, velocity, position, after) in [
+                (
+                    [8.5, 17.0, 8.5],
+                    [0.05, -0.06, 0.01],
+                    [8.82566077995, 16.4, 8.56513215599],
+                    [0.017433922005, -0.06, 0.003486784401],
+                ),
+                (
+                    [8.5, 11.1, 8.5],
+                    [0.05, -0.06, 0.01],
+                    [8.595, 11.001, 8.519],
+                    [0.0, 0.0, 0.0],
+                ),
+                (
+                    [8.96, 13.7, 8.5],
+                    [0.05, -0.02, 0.01],
+                    [8.916301766015, 13.5, 8.56513215599],
+                    [-0.0052301766015, -0.02, 0.003486784401],
+                ),
+            ] {
+                let mut system = ParticleSystem::new(1);
+                let mut mote = system.base(
+                    ParticleKind::AshMote,
+                    DVec3::from(from),
+                    DVec3::from(velocity),
+                );
+                mote.max_age = 66;
+                system.live.push(mote);
+                for _ in 0..10 {
+                    system.tick(&world);
+                }
+                let result = system.live[0];
+                assert!(result.pos.distance(DVec3::from(position)) < 1e-12);
+                assert!(result.vel.distance(DVec3::from(after)) < 1e-12);
             }
-            let result = system.live[0];
-            assert!(result.pos.distance(DVec3::from(position)) < 1e-12);
-            assert!(result.vel.distance(DVec3::from(after)) < 1e-12);
+        }
+        {
+            use bta_world::ids::{FLUID_LAVA_STILL, FLUID_WATER_FLOWING, FLUID_WATER_STILL};
+            let mut world = World::new(534, WorldType::Empty);
+            world
+                .ensure_chunk(bta_world::ChunkPos { x: 0, z: 0 })
+                .unwrap();
+            world.set_block(BlockPos { x: 8, y: 20, z: 8 }, FLUID_WATER_STILL, 0);
+            for (above, alive) in [
+                (0, false),
+                (FLUID_LAVA_STILL, false),
+                (1063, false),
+                (FLUID_WATER_FLOWING, true),
+                (FLUID_WATER_STILL, true),
+            ] {
+                world.set_block(BlockPos { x: 8, y: 21, z: 8 }, above, 0);
+                let mut ps = ParticleSystem::new(0);
+                ps.bubble(DVec3::new(8.5, 20.95, 8.5));
+                ps.live[0].vel = DVec3::Y * 0.05;
+                ps.tick(&world);
+                assert_eq!(ps.len(), usize::from(alive), "above={above}");
+                if alive {
+                    assert!((ps.live[0].pos.y - 21.002).abs() < 1e-12);
+                    assert!((ps.live[0].vel.y - 0.0442).abs() < 1e-12);
+                }
+            }
+        }
+        {
+            let mut world = World::new(534, WorldType::Empty);
+            world
+                .ensure_chunk(bta_world::ChunkPos { x: 0, z: 0 })
+                .unwrap();
+            world.set_block(
+                BlockPos { x: 8, y: 100, z: 8 },
+                bta_world::ids::FLUID_WATER_STILL,
+                0,
+            );
+            let mut ps = ParticleSystem::new(0);
+            let pos = DVec3::new(8.5, 100., 8.5);
+            ps.bubble(pos);
+            ps.smoke(pos, 1.);
+            ps.smoke(pos, 2.5);
+            for p in &mut ps.live {
+                p.max_age = 2;
+                p.vel = DVec3::Y * 0.05;
+            }
+            ps.tick(&world);
+            ps.tick(&world);
+            assert_eq!(ps.len(), 3);
+            for (p, (y, vy)) in ps.live.iter().zip([
+                (100.0982, 0.03927),
+                (100.10984, 0.0536064),
+                (100.10984, 0.0536064),
+            ]) {
+                assert!((p.pos.y - y).abs() < 1e-12);
+                assert!((p.vel.y - vy).abs() < 1e-12);
+            }
+            ps.tick(&world);
+            assert_eq!(ps.len(), 0);
+        }
+        {
+            use bta_world::sim::{ParticleEvent, ParticleKind as K};
+            let mut ps = ParticleSystem::new(0);
+            let mut large = ParticleSystem::new(0);
+            for _ in 0..1024 {
+                ps.smoke(DVec3::ZERO, 1.);
+                large.smoke(DVec3::ZERO, 2.5);
+                let small = ps.live.last().unwrap();
+                let big = large.live.last().unwrap();
+                assert_eq!(big.max_age, 2 * small.max_age);
+                assert!((16..=78).contains(&big.max_age));
+            }
+            let velocity = DVec3::new(-0.3, 0.05, 0.1);
+            ps.world_event(&ParticleEvent {
+                position: DVec3::ZERO,
+                kind: K::DirectionalSmoke { velocity },
+            });
+            large.smoke(DVec3::ZERO, 1.);
+            let directed = ps.live.last().unwrap();
+            let still = large.live.last().unwrap();
+            assert_eq!(directed.kind, ParticleKind::Smoke);
+            assert_eq!(directed.vel, still.vel + velocity);
+        }
+        {
+            use bta_world::sim::{ParticleEvent, ParticleKind as K};
+            let mut ps = ParticleSystem::new(5);
+            let velocity = DVec3::new(0.2, 0.5, -0.15);
+            for kind in [K::VentSmoke { lift: 0.75 }, K::VentFlame { velocity }] {
+                ps.world_event(&ParticleEvent {
+                    kind,
+                    position: DVec3::ZERO,
+                });
+            }
+            let smoke = &ps.live[0];
+            assert!(smoke.kind == ParticleKind::LargeSmoke && smoke.collide);
+            assert!((40..=200).contains(&smoke.max_age));
+            assert!((0.8..=1.).contains(&smoke.color[0]));
+            assert!((smoke.vel.y - 0.75).abs() < 0.03);
+            assert!(!ps.live[1].collide);
+            assert!(ps.live[1].vel.distance(velocity) < 0.004);
         }
     }
     use bta_world::WorldType;
 
     #[test]
-    fn crack_fragments_leave_the_struck_face_at_power_point_two() {
-        let mut ps = ParticleSystem::new(11);
-        // A bottom slab's shape: the top face is at y + 0.5.
-        let bounds = Aabb {
-            min_x: 4.,
-            min_y: 10.,
-            min_z: -2.,
-            max_x: 5.,
-            max_y: 10.5,
-            max_z: -1.,
-        };
-        for _ in 0..200 {
-            ps.block_hit(bounds, 1, 0, Direction::Up, 0xffffff);
-        }
-        ps.block_hit(bounds, 1, 0, Direction::West, 0xffffff);
-        let (west, up) = ps.live.split_last().unwrap();
-        assert_eq!(west.pos.x, 3.9);
-        assert!((-1.9..=-1.1).contains(&west.pos.z));
-        for l in up {
-            assert_eq!(l.pos.y, 10.6);
-            assert!((4.1..=4.9).contains(&l.pos.x) && (-1.9..=-1.1).contains(&l.pos.z));
-            // |v| <= 0.45 * 0.4 before setPower(0.2); the 0.1 lift survives.
-            assert!(l.vel.x.abs() <= 0.036 + 1e-9 && l.vel.z.abs() <= 0.036 + 1e-9);
-            assert!(
-                (0.064 - 1e-9..=0.136 + 1e-9).contains(&l.vel.y),
-                "{}",
-                l.vel.y
-            );
-            assert!(!l.ground_friction);
-            assert_eq!(l.color, [0.6, 0.6, 0.6, 1.0]);
-            // (rand * 0.5 + 0.5) * 2 * 0.1, halved, then scale 0.6.
-            assert!((0.03..=0.06).contains(&l.size));
-            // Particle lifetime 4 / (rand * 0.9 + 0.1), plus the final removal tick.
-            assert!((5..=41).contains(&l.max_age));
-        }
-    }
-
-    #[test]
-    fn particles_age_out_and_are_capped() {
-        let world = World::new(1, WorldType::Flat);
-        let mut ps = ParticleSystem::new(7);
-        ps.block_destroyed(BlockPos { x: 0, y: 100, z: 0 }, 1, 0, [0xffffff; 6]);
-        assert_eq!(ps.len(), 64);
-        for _ in 0..200 {
-            ps.tick(&world);
-        }
-        assert_eq!(ps.len(), 0);
-        for _ in 0..(MAX_PARTICLES + 10) {
-            ps.flame(DVec3::new(0.5, 100.0, 0.5));
-        }
-        assert_eq!(ps.len(), MAX_PARTICLES);
-        let r = ps.render(0.5);
-        assert_eq!(r.len(), MAX_PARTICLES);
-        assert!(r.iter().all(|p| (0.0..=1.0).contains(&p.age)));
-    }
-
-    #[test]
-    fn bubble_checks_the_destination_material_after_moving() {
-        use bta_world::ids::{FLUID_LAVA_STILL, FLUID_WATER_FLOWING, FLUID_WATER_STILL};
-        let mut world = World::new(534, WorldType::Empty);
-        world
-            .ensure_chunk(bta_world::ChunkPos { x: 0, z: 0 })
-            .unwrap();
-        world.set_block(BlockPos { x: 8, y: 20, z: 8 }, FLUID_WATER_STILL, 0);
-        for (above, alive) in [
-            (0, false),
-            (FLUID_LAVA_STILL, false),
-            (1063, false),
-            (FLUID_WATER_FLOWING, true),
-            (FLUID_WATER_STILL, true),
-        ] {
-            world.set_block(BlockPos { x: 8, y: 21, z: 8 }, above, 0);
-            let mut ps = ParticleSystem::new(0);
-            ps.bubble(DVec3::new(8.5, 20.95, 8.5));
-            ps.live[0].vel = DVec3::Y * 0.05;
-            ps.tick(&world);
-            assert_eq!(ps.len(), usize::from(alive), "above={above}");
-            if alive {
-                assert!((ps.live[0].pos.y - 21.002).abs() < 1e-12);
-                assert!((ps.live[0].vel.y - 0.0442).abs() < 1e-12);
+    fn particle_caps_quality_and_block_fragments() {
+        {
+            let mut ps = ParticleSystem::new(11);
+            // A bottom slab's shape: the top face is at y + 0.5.
+            let bounds = Aabb {
+                min_x: 4.,
+                min_y: 10.,
+                min_z: -2.,
+                max_x: 5.,
+                max_y: 10.5,
+                max_z: -1.,
+            };
+            for _ in 0..200 {
+                ps.block_hit(bounds, 1, 0, Direction::Up, 0xffffff);
+            }
+            ps.block_hit(bounds, 1, 0, Direction::West, 0xffffff);
+            let (west, up) = ps.live.split_last().unwrap();
+            assert_eq!(west.pos.x, 3.9);
+            assert!((-1.9..=-1.1).contains(&west.pos.z));
+            for l in up {
+                assert_eq!(l.pos.y, 10.6);
+                assert!((4.1..=4.9).contains(&l.pos.x) && (-1.9..=-1.1).contains(&l.pos.z));
+                // |v| <= 0.45 * 0.4 before setPower(0.2); the 0.1 lift survives.
+                assert!(l.vel.x.abs() <= 0.036 + 1e-9 && l.vel.z.abs() <= 0.036 + 1e-9);
+                assert!(
+                    (0.064 - 1e-9..=0.136 + 1e-9).contains(&l.vel.y),
+                    "{}",
+                    l.vel.y
+                );
+                assert!(!l.ground_friction);
+                assert_eq!(l.color, [0.6, 0.6, 0.6, 1.0]);
+                // (rand * 0.5 + 0.5) * 2 * 0.1, halved, then scale 0.6.
+                assert!((0.03..=0.06).contains(&l.size));
+                // Particle lifetime 4 / (rand * 0.9 + 0.1), plus the final removal tick.
+                assert!((5..=41).contains(&l.max_age));
             }
         }
-    }
-
-    #[test]
-    fn java_smoke_and_bubble_last_tick() {
-        let mut world = World::new(534, WorldType::Empty);
-        world
-            .ensure_chunk(bta_world::ChunkPos { x: 0, z: 0 })
-            .unwrap();
-        world.set_block(
-            BlockPos { x: 8, y: 100, z: 8 },
-            bta_world::ids::FLUID_WATER_STILL,
-            0,
-        );
-        let mut ps = ParticleSystem::new(0);
-        let pos = DVec3::new(8.5, 100., 8.5);
-        ps.bubble(pos);
-        ps.smoke(pos, 1.);
-        ps.smoke(pos, 2.5);
-        for p in &mut ps.live {
-            p.max_age = 2;
-            p.vel = DVec3::Y * 0.05;
-        }
-        ps.tick(&world);
-        ps.tick(&world);
-        assert_eq!(ps.len(), 3);
-        for (p, (y, vy)) in ps.live.iter().zip([
-            (100.0982, 0.03927),
-            (100.10984, 0.0536064),
-            (100.10984, 0.0536064),
-        ]) {
-            assert!((p.pos.y - y).abs() < 1e-12);
-            assert!((p.vel.y - vy).abs() < 1e-12);
-        }
-        ps.tick(&world);
-        assert_eq!(ps.len(), 0);
-    }
-
-    #[test]
-    fn smoke_truncates_before_scaling_and_preserves_directed_velocity() {
-        use bta_world::sim::{ParticleEvent, ParticleKind as K};
-        let mut ps = ParticleSystem::new(0);
-        let mut large = ParticleSystem::new(0);
-        for _ in 0..1024 {
-            ps.smoke(DVec3::ZERO, 1.);
-            large.smoke(DVec3::ZERO, 2.5);
-            let small = ps.live.last().unwrap();
-            let big = large.live.last().unwrap();
-            assert_eq!(big.max_age, 2 * small.max_age);
-            assert!((16..=78).contains(&big.max_age));
-        }
-        let velocity = DVec3::new(-0.3, 0.05, 0.1);
-        ps.world_event(&ParticleEvent {
-            position: DVec3::ZERO,
-            kind: K::DirectionalSmoke { velocity },
-        });
-        large.smoke(DVec3::ZERO, 1.);
-        let directed = ps.live.last().unwrap();
-        let still = large.live.last().unwrap();
-        assert_eq!(directed.kind, ParticleKind::Smoke);
-        assert_eq!(directed.vel, still.vel + velocity);
-    }
-
-    #[test]
-    fn cap_uses_java_random_removal_and_preserves_survivor_order() {
-        let mut ps = ParticleSystem::new(1);
-        ps.set_options(5, ParticleQuality::All);
-        for i in 100..108 {
-            ps.smoke(DVec3::Y * f64::from(i), 1.);
-        }
-        // Random(1).nextInt(5) gives 0, 3 and 2.
-        let ys: Vec<_> = ps.live.iter().map(|p| p.pos.y as i32).collect();
-        assert_eq!(ys, [101, 102, 105, 106, 107]);
-    }
-
-    #[test]
-    fn particle_cap_and_quality_none_limit_spawns() {
-        let mut ps = ParticleSystem::new(1);
-        ps.set_options(500, ParticleQuality::All);
-        for _ in 0..600 {
-            ps.flame(DVec3::new(0.5, 100.0, 0.5));
-        }
-        assert_eq!(ps.len(), 500);
-        ps.set_options(100, ParticleQuality::All);
-        ps.flame(DVec3::ZERO);
-        assert_eq!(ps.len(), 500);
-        ps.set_options(500, ParticleQuality::None);
-        assert_eq!(ps.len(), 0);
-        ps.flame(DVec3::new(0.5, 100.0, 0.5));
-        assert_eq!(ps.len(), 0);
-    }
-
-    #[test]
-    fn reduced_quality_uses_eight_fragments_and_half_the_rain_level() {
-        let mut ps = ParticleSystem::new(1);
-        ps.set_options(500, ParticleQuality::Reduced);
-        ps.block_destroyed(BlockPos { x: 0, y: 0, z: 0 }, 1, 0, [0xffffff; 6]);
-        assert_eq!(ps.len(), 8);
-        assert_eq!(ps.rain_splash_level(0.8), 0.4);
-    }
-
-    #[test]
-    fn fragments_use_the_sampled_color_for_their_texture_face() {
-        let mut ps = ParticleSystem::new(3);
-        let mut tints = [0x00ff00; 6];
-        tints[Direction::Down as usize] = 0xffffff;
-        ps.block_destroyed(BlockPos { x: 0, y: 100, z: 0 }, 200, 0, tints);
-        let particles = ps.render(0.0);
-        assert!(particles.iter().any(|p| p.color == [0.0, 0.6, 0.0, 1.0]));
-        assert!(particles.iter().any(|p| p.color == [0.6, 0.6, 0.6, 1.0]));
-        for particle in particles {
-            let ParticleKind::BlockBreak { face, .. } = particle.kind else {
-                unreachable!()
-            };
-            assert_eq!(particle.color[0] == 0.6, face == Direction::Down);
-        }
-    }
-
-    #[test]
-    fn vent_eruption_preserves_directed_motion_and_smoke_lifetime() {
-        use bta_world::sim::{ParticleEvent, ParticleKind as K};
-        let mut ps = ParticleSystem::new(5);
-        let velocity = DVec3::new(0.2, 0.5, -0.15);
-        for kind in [K::VentSmoke { lift: 0.75 }, K::VentFlame { velocity }] {
-            ps.world_event(&ParticleEvent {
-                kind,
-                position: DVec3::ZERO,
-            });
-        }
-        let smoke = &ps.live[0];
-        assert!(smoke.kind == ParticleKind::LargeSmoke && smoke.collide);
-        assert!((40..=200).contains(&smoke.max_age));
-        assert!((0.8..=1.).contains(&smoke.color[0]));
-        assert!((smoke.vel.y - 0.75).abs() < 0.03);
-        assert!(!ps.live[1].collide);
-        assert!(ps.live[1].vel.distance(velocity) < 0.004);
-    }
-
-    #[test]
-    fn world_particle_events_spawn_client_particles() {
-        use bta_world::sim::{ParticleEvent, ParticleKind as K};
-        let mut ps = ParticleSystem::new(3);
-        let at = |kind| ParticleEvent {
-            position: DVec3::new(0.5, 100.5, 0.5),
-            kind,
-        };
-        ps.block_destroyed(BlockPos { x: 0, y: 100, z: 0 }, 1, 0, [0xffffff; 6]);
-        assert_eq!(ps.len(), 64);
-        ps.world_event(&at(K::Explosion));
-        ps.world_event(&at(K::Note {
-            pitch: 12,
-            instrument: 0,
-        }));
-        ps.world_event(&at(K::Flame));
-        ps.world_event(&at(K::WaterEntry {
-            width: 0.9,
-            impact: 0.2,
-        }));
-        let kinds: Vec<_> = ps.render(0.0).iter().map(|p| p.kind).collect();
-        for k in [
-            ParticleKind::Explosion,
-            ParticleKind::LargeSmoke,
-            ParticleKind::Note,
-            ParticleKind::Flame,
-            ParticleKind::Bubble,
-            ParticleKind::Splash,
-        ] {
-            assert!(kinds.contains(&k), "{k:?}");
-        }
-    }
-
-    #[test]
-    fn deterministic_with_seed_and_portal_converges() {
-        let world = World::new(1, WorldType::Flat);
-        let run = || {
-            let mut ps = ParticleSystem::new(42);
-            ps.rain_splash(DVec3::new(0.5, 120.0, 0.5));
-            ps.portal(DVec3::new(0.5, 120.5, 0.5));
-            for _ in 0..3 {
+        {
+            let world = World::new(1, WorldType::Flat);
+            let mut ps = ParticleSystem::new(7);
+            ps.block_destroyed(BlockPos { x: 0, y: 100, z: 0 }, 1, 0, [0xffffff; 6]);
+            assert_eq!(ps.len(), 64);
+            for _ in 0..200 {
                 ps.tick(&world);
             }
-            ps.render(0.0).iter().map(|p| p.pos).collect::<Vec<_>>()
-        };
-        assert_eq!(run(), run());
-        let mut ps = ParticleSystem::new(1);
-        let c = DVec3::new(0.5, 120.5, 0.5);
-        ps.portal(c);
-        let start = ps.render(0.0)[0].pos.distance(c);
-        for _ in 0..30 {
-            ps.tick(&world);
+            assert_eq!(ps.len(), 0);
+            for _ in 0..(MAX_PARTICLES + 10) {
+                ps.flame(DVec3::new(0.5, 100.0, 0.5));
+            }
+            assert_eq!(ps.len(), MAX_PARTICLES);
+            let r = ps.render(0.5);
+            assert_eq!(r.len(), MAX_PARTICLES);
+            assert!(r.iter().all(|p| (0.0..=1.0).contains(&p.age)));
         }
-        if let Some(p) = ps.render(0.0).first() {
-            assert!(p.pos.distance(c) < start + 1.0);
+        {
+            let mut ps = ParticleSystem::new(1);
+            ps.set_options(5, ParticleQuality::All);
+            for i in 100..108 {
+                ps.smoke(DVec3::Y * f64::from(i), 1.);
+            }
+            // Random(1).nextInt(5) gives 0, 3 and 2.
+            let ys: Vec<_> = ps.live.iter().map(|p| p.pos.y as i32).collect();
+            assert_eq!(ys, [101, 102, 105, 106, 107]);
+        }
+        {
+            let mut ps = ParticleSystem::new(1);
+            ps.set_options(500, ParticleQuality::All);
+            for _ in 0..600 {
+                ps.flame(DVec3::new(0.5, 100.0, 0.5));
+            }
+            assert_eq!(ps.len(), 500);
+            ps.set_options(100, ParticleQuality::All);
+            ps.flame(DVec3::ZERO);
+            assert_eq!(ps.len(), 500);
+            ps.set_options(500, ParticleQuality::None);
+            assert_eq!(ps.len(), 0);
+            ps.flame(DVec3::new(0.5, 100.0, 0.5));
+            assert_eq!(ps.len(), 0);
+        }
+        {
+            let mut ps = ParticleSystem::new(1);
+            ps.set_options(500, ParticleQuality::Reduced);
+            ps.block_destroyed(BlockPos { x: 0, y: 0, z: 0 }, 1, 0, [0xffffff; 6]);
+            assert_eq!(ps.len(), 8);
+            assert_eq!(ps.rain_splash_level(0.8), 0.4);
+        }
+        {
+            let mut ps = ParticleSystem::new(3);
+            let mut tints = [0x00ff00; 6];
+            tints[Direction::Down as usize] = 0xffffff;
+            ps.block_destroyed(BlockPos { x: 0, y: 100, z: 0 }, 200, 0, tints);
+            let particles = ps.render(0.0);
+            assert!(particles.iter().any(|p| p.color == [0.0, 0.6, 0.0, 1.0]));
+            assert!(particles.iter().any(|p| p.color == [0.6, 0.6, 0.6, 1.0]));
+            for particle in particles {
+                let ParticleKind::BlockBreak { face, .. } = particle.kind else {
+                    unreachable!()
+                };
+                assert_eq!(particle.color[0] == 0.6, face == Direction::Down);
+            }
+        }
+        {
+            use bta_world::sim::{ParticleEvent, ParticleKind as K};
+            let mut ps = ParticleSystem::new(3);
+            let at = |kind| ParticleEvent {
+                position: DVec3::new(0.5, 100.5, 0.5),
+                kind,
+            };
+            ps.block_destroyed(BlockPos { x: 0, y: 100, z: 0 }, 1, 0, [0xffffff; 6]);
+            assert_eq!(ps.len(), 64);
+            ps.world_event(&at(K::Explosion));
+            ps.world_event(&at(K::Note {
+                pitch: 12,
+                instrument: 0,
+            }));
+            ps.world_event(&at(K::Flame));
+            ps.world_event(&at(K::WaterEntry {
+                width: 0.9,
+                impact: 0.2,
+            }));
+            let kinds: Vec<_> = ps.render(0.0).iter().map(|p| p.kind).collect();
+            for k in [
+                ParticleKind::Explosion,
+                ParticleKind::LargeSmoke,
+                ParticleKind::Note,
+                ParticleKind::Flame,
+                ParticleKind::Bubble,
+                ParticleKind::Splash,
+            ] {
+                assert!(kinds.contains(&k), "{k:?}");
+            }
+        }
+        {
+            let world = World::new(1, WorldType::Flat);
+            let run = || {
+                let mut ps = ParticleSystem::new(42);
+                ps.rain_splash(DVec3::new(0.5, 120.0, 0.5));
+                ps.portal(DVec3::new(0.5, 120.5, 0.5));
+                for _ in 0..3 {
+                    ps.tick(&world);
+                }
+                ps.render(0.0).iter().map(|p| p.pos).collect::<Vec<_>>()
+            };
+            assert_eq!(run(), run());
+            let mut ps = ParticleSystem::new(1);
+            let c = DVec3::new(0.5, 120.5, 0.5);
+            ps.portal(c);
+            let start = ps.render(0.0)[0].pos.distance(c);
+            for _ in 0..30 {
+                ps.tick(&world);
+            }
+            if let Some(p) = ps.render(0.0).first() {
+                assert!(p.pos.distance(c) < start + 1.0);
+            }
         }
     }
 }

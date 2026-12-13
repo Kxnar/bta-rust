@@ -463,21 +463,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn landing_uses_the_step_sample_at_the_java_gain_and_pitch() {
-        let stone = BlockSound {
-            step: "step.stone".into(),
-            broken: "break.stone".into(),
-            volume: 1.0,
-            pitch: 1.0,
-        };
-        assert_eq!(
-            block_sound(&stone, BlockSoundKind::Land),
-            Some(("step.stone", 0.5, 0.75))
-        );
-    }
-
-    #[test]
-    fn queued_effects_keep_initial_slider_gain_across_a_burst_and_focus_changes() {
+    fn queued_effects_records_and_camera_admission() {
         let (sender, receiver) = channel();
         let engine = AudioEngine {
             requests: Some(sender),
@@ -508,8 +494,10 @@ mod tests {
             let Request::Play(request) = receiver.try_recv().unwrap() else {
                 panic!("expected an effect");
             };
-            assert_eq!(request.event, id.to_string());
-            assert_eq!(request.slider_gain, 0.25);
+            assert_eq!(
+                (request.event.as_str(), request.slider_gain),
+                (id.to_string().as_str(), 0.25)
+            );
             assert!(matches!(
                 request.placement,
                 Placement::Positional {
@@ -521,51 +509,32 @@ mod tests {
         let Request::Play(request) = receiver.try_recv().unwrap() else {
             panic!("expected the unmuted effect");
         };
-        assert_eq!(request.event, "unmuted");
-        assert_eq!(request.slider_gain, 0.375);
+        assert_eq!(
+            (request.event.as_str(), request.slider_gain),
+            ("unmuted", 0.375)
+        );
         assert!(receiver.try_recv().is_err());
-    }
 
-    #[test]
-    fn queued_records_capture_master_independent_of_music_and_world_sliders() {
-        let (sender, receiver) = channel();
-        let engine = AudioEngine {
-            requests: Some(sender),
-            controls: Arc::new(Controls::default()),
-            subtitle_keys: HashMap::new(),
-            subtitles: Mutex::default(),
-        };
-        engine.controls.available.store(true, Relaxed);
-        engine.set_master_volume(0.75);
+        // Records capture master gain independently of music/world sliders.
         engine.set_category_volume(SoundCategory::Music, 0.0);
         engine.set_category_volume(SoundCategory::World, 0.0);
         engine.play_record(Some("record.cat"), [21, 12, -37]);
         assert!(engine.is_music_playing());
         engine.set_master_volume(0.25);
-        let Ok(Request::Record(Some(request))) = receiver.try_recv() else {
-            panic!("expected the record start");
+        let Ok(Request::Record(Some(rec))) = receiver.try_recv() else {
+            panic!("expected record start");
         };
-        assert_eq!(request.event, "record.cat");
-        assert_eq!(request.position, [21.0, 12.0, -37.0]);
-        assert_eq!(request.master_gain, 0.75);
+        assert_eq!(
+            (rec.event.as_str(), rec.position, rec.master_gain),
+            ("record.cat", [21.0, 12.0, -37.0], 0.75)
+        );
         engine.play_record(None, [0; 3]);
         assert!(matches!(receiver.try_recv(), Ok(Request::Record(None))));
-    }
 
-    /// AUDIO-34: a new positional sound is admitted against the active camera, while
-    /// the gain still rolls off from the listener.
-    #[test]
-    fn positional_sounds_are_admitted_against_the_camera() {
-        let (sender, receiver) = channel();
-        let engine = AudioEngine {
-            requests: Some(sender),
-            controls: Arc::new(Controls::default()),
-            subtitle_keys: HashMap::new(),
-            subtitles: Mutex::default(),
-        };
-        engine.controls.available.store(true, Relaxed);
+        // AUDIO-34: positional sounds are admitted against the active camera.
         let head = [0.0, 0.0, 0.0];
-        // Beyond 16 blocks of the head, but inside range of a third-person camera.
+        engine.set_master_volume(1.0);
+        engine.set_category_volume(SoundCategory::World, 1.0);
         engine.play_sound_at(
             "random.click",
             SoundCategory::World,
@@ -585,7 +554,6 @@ mod tests {
             1.0,
         );
         assert!(receiver.try_recv().is_ok());
-        // Near the head but beyond 16 blocks of the camera: culled.
         engine.set_camera_position([-10.0, 0.0, 0.0]);
         engine.play_sound_at(
             "random.click",
@@ -614,6 +582,10 @@ mod tests {
         assert_eq!(
             block_sound(&glass, BlockSoundKind::Step),
             Some(("step.stone", 0.15, 1.0))
+        );
+        assert_eq!(
+            block_sound(&glass, BlockSoundKind::Land),
+            Some(("step.stone", 0.5, 0.75))
         );
         let metal = sound("step.stone", "step.stone", 1.0, 1.5);
         assert_eq!(

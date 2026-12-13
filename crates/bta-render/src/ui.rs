@@ -1095,99 +1095,98 @@ mod tests {
     use super::*;
 
     #[test]
-    fn formatting_preserves_style_on_color_change_and_restores_the_saved_scope() {
-        let mut palette = [[0; 4]; 16];
-        palette[5] = [70, 80, 90, 255];
-        let base = [8, 9, 10, 212];
-        let text = "§lA§+§<DC3407>§oB§-C§5D§rE§<a112233>F§<bad-token>G";
-        let read = styled_chars(text, &palette, base)
-            .map(|(ch, style)| (ch, style.tint, style.flags))
-            .collect::<Vec<_>>();
-        assert_eq!(
-            &read[..6],
-            &[
-                ('A', base, BOLD),
-                ('B', [220, 52, 7, 212], BOLD | ITALIC),
-                ('C', base, BOLD),
-                ('D', [70, 80, 90, 212], BOLD),
-                ('E', base, 0),
-                ('F', [17, 34, 51, 10], 0),
-            ],
-        );
-        assert_eq!(read[6].0, '§');
-        let invalid = styled_chars("§<z>Z", &palette, base).next().unwrap();
-        assert_eq!(invalid.1.tint, [255, 255, 255, 212]);
-    }
-
-    #[test]
-    fn pack_gui_matrix_matches_pinned_item_display() {
-        let matrix = block_gui_matrix(
-            SlotRect {
+    fn ui_formatting_and_pack_gui_transforms() {
+        {
+            let mut palette = [[0; 4]; 16];
+            palette[5] = [70, 80, 90, 255];
+            let base = [8, 9, 10, 212];
+            let text = "§lA§+§<DC3407>§oB§-C§5D§rE§<a112233>F§<bad-token>G";
+            let read = styled_chars(text, &palette, base)
+                .map(|(ch, style)| (ch, style.tint, style.flags))
+                .collect::<Vec<_>>();
+            assert_eq!(
+                &read[..6],
+                &[
+                    ('A', base, BOLD),
+                    ('B', [220, 52, 7, 212], BOLD | ITALIC),
+                    ('C', base, BOLD),
+                    ('D', [70, 80, 90, 212], BOLD),
+                    ('E', base, 0),
+                    ('F', [17, 34, 51, 10], 0),
+                ],
+            );
+            assert_eq!(read[6].0, '§');
+            let invalid = styled_chars("§<z>Z", &palette, base).next().unwrap();
+            assert_eq!(invalid.1.tint, [255, 255, 255, 212]);
+        }
+        {
+            let matrix = block_gui_matrix(
+                SlotRect {
+                    x: 20.,
+                    y: 40.,
+                    size: 16.,
+                },
+                bta_assets::models::ModelDisplayPos {
+                    translation: [2., -3., 1.],
+                    rotation: [21., 144., -18.],
+                    scale: [0.8, 1., 0.6],
+                },
+            );
+            let corner = matrix.transform_point3(glam::Vec3::new(0.5, -0.5, 0.5));
+            assert!(
+                corner.abs_diff_eq(glam::Vec3::new(29.897_076, 57.796_41, -0.044_235_71), 1e-5),
+                "{corner:?}"
+            );
+        }
+        {
+            let Some(cache) =
+                bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
+            else {
+                return;
+            };
+            let mut assets = bta_assets::PreparedAssets::load(&cache).unwrap();
+            let slot = SlotRect {
                 x: 20.,
                 y: 40.,
                 size: 16.,
-            },
-            bta_assets::models::ModelDisplayPos {
-                translation: [2., -3., 1.],
-                rotation: [21., 144., -18.],
-                scale: [0.8, 1., 0.6],
-            },
-        );
-        let corner = matrix.transform_point3(glam::Vec3::new(0.5, -0.5, 0.5));
-        assert!(
-            corner.abs_diff_eq(glam::Vec3::new(29.897_076, 57.796_41, -0.044_235_71), 1e-5),
-            "{corner:?}"
-        );
-    }
-
-    #[test]
-    fn native_gui_translation_moves_block_icon_geometry_before_drawing() {
-        let Some(cache) = bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
-        else {
-            return;
-        };
-        let mut assets = bta_assets::PreparedAssets::load(&cache).unwrap();
-        let slot = SlotRect {
-            x: 20.,
-            y: 40.,
-            size: 16.,
-        };
-        let draw = |assets: &bta_assets::PreparedAssets, id| {
-            let mut ui = UiDrawList::new();
-            assert!(ui.iso_block_model(assets, id, 0, [255; 4], [255; 4], slot));
-            ui.draws
-                .into_iter()
-                .map(|draw| match draw {
-                    Draw::Quad(sprite) => sprite.rect,
-                    _ => unreachable!(),
-                })
-                .collect::<Vec<_>>()
-        };
-        for (id, dy) in [
-            (280, 0.),
-            (490, -2.),
-            (493, -2.),
-            (570, -2.),
-            (574, -2.),
-            (1104, -2.),
-        ] {
-            let translated = draw(&assets, id);
-            assets
-                .registry
-                .item_models
-                .iter_mut()
-                .find(|m| m.item_id == id)
-                .unwrap()
-                .gui_transform
-                .as_mut()
-                .unwrap()
-                .translation = [0.; 3];
-            let untranslated = draw(&assets, id);
-            assert!(!translated.is_empty());
-            assert_eq!(translated.len(), untranslated.len());
-            for ([x, y, w, h], [ox, oy, ow, oh]) in translated.into_iter().zip(untranslated) {
-                assert_eq!([x, w, h], [ox, ow, oh]);
-                assert!((y - oy - dy).abs() < 1e-5, "GUI translation for {id}");
+            };
+            let draw = |assets: &bta_assets::PreparedAssets, id| {
+                let mut ui = UiDrawList::new();
+                assert!(ui.iso_block_model(assets, id, 0, [255; 4], [255; 4], slot));
+                ui.draws
+                    .into_iter()
+                    .map(|draw| match draw {
+                        Draw::Quad(sprite) => sprite.rect,
+                        _ => unreachable!(),
+                    })
+                    .collect::<Vec<_>>()
+            };
+            for (id, dy) in [
+                (280, 0.),
+                (490, -2.),
+                (493, -2.),
+                (570, -2.),
+                (574, -2.),
+                (1104, -2.),
+            ] {
+                let translated = draw(&assets, id);
+                assets
+                    .registry
+                    .item_models
+                    .iter_mut()
+                    .find(|m| m.item_id == id)
+                    .unwrap()
+                    .gui_transform
+                    .as_mut()
+                    .unwrap()
+                    .translation = [0.; 3];
+                let untranslated = draw(&assets, id);
+                assert!(!translated.is_empty());
+                assert_eq!(translated.len(), untranslated.len());
+                for ([x, y, w, h], [ox, oy, ow, oh]) in translated.into_iter().zip(untranslated) {
+                    assert_eq!([x, w, h], [ox, ow, oh]);
+                    assert!((y - oy - dy).abs() < 1e-5, "GUI translation for {id}");
+                }
             }
         }
     }

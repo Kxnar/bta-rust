@@ -1,13 +1,12 @@
 use crate::{
     chunk::ChunkData,
     nbt::{self, NbtTag as T},
-    pos::Aabb,
     region::RegionFile,
     rng::JavaRandom,
 };
 use std::{fs, io::Write};
 #[test]
-fn extended_nbt_wire_bytes() {
+fn nbt_wire_utf8_and_empty_lists() {
     for (tag, id, payload) in [
         (
             T::ShortArray(vec![260, 2]),
@@ -30,9 +29,6 @@ fn extended_nbt_wire_bytes() {
         assert_eq!(wire, [vec![id, 0, 0], payload].concat());
         assert_eq!(nbt::read_named_root(&wire[..]).unwrap().1, tag);
     }
-}
-#[test]
-fn modified_utf_and_empty_list() {
     let s = "A\0🦀";
     let mut b = vec![];
     let t = T::String(s.into());
@@ -50,60 +46,9 @@ fn modified_utf_and_empty_list() {
         assert_eq!(nbt::read_zlib_bytes(&b).unwrap(), ("list".into(), t))
     }
 }
+/// SAVE-32, SAVE-34, SAVE-35, SCHED-01: dense/sectioned chunk readers, malformed arrays and TicksList.
 #[test]
-fn java_random_sequences() {
-    let mut r = JavaRandom::new(0);
-    assert_eq!(r.next_int(), -1155484576);
-    assert_eq!(r.next_int(), -723955400);
-    r.set_seed(0);
-    assert_eq!(r.next_long(), -4962768465676381896);
-    r.set_seed(0);
-    assert_eq!(r.next_double(), 0.730967787376657);
-    r.set_seed(0);
-    assert_eq!(r.next_float(), 0.73096776);
-    r.set_seed(0);
-    assert!(r.next_boolean());
-    r.set_seed(0);
-    assert_eq!(
-        (0..5).map(|_| r.next_int_bounded(10)).collect::<Vec<_>>(),
-        [0, 8, 9, 7, 5]
-    );
-    r.set_seed(0);
-    assert_eq!(r.next_int_bounded(16), 11);
-    r.set_seed(0);
-    let g = r.next_gaussian();
-    assert_eq!(g, 0.8025330637390305);
-    r.set_seed(0);
-    assert_eq!(g, r.next_gaussian());
-}
-#[test]
-fn directional_axis_clipping() {
-    let b = Aabb {
-        min_x: 0.,
-        min_y: 0.,
-        min_z: 0.,
-        max_x: 1.,
-        max_y: 1.,
-        max_z: 1.,
-    };
-    let wall = b.offset(2., 0., 0.);
-    assert!(!b.intersects(&b.offset(1., 0., 0.)));
-    assert!(b.intersects(&b.offset(0.9, 0., 0.)));
-    assert_eq!(wall.clip_x_collide(&b, 4.), 1.);
-    assert_eq!(b.clip_x_collide(&wall, -3.), -1.);
-    let step = b.offset(2., 1., 0.);
-    assert_eq!(b.clip_movement(&[step], 3., 1., 2.), (1., 1., 2.));
-    assert_eq!(
-        b.clip_movement(&[b.offset(0., 0., -2.)], 0., 0., -3.),
-        (0., 0., -1.)
-    );
-    let expanded = b.expand(-1., 2., 0.);
-    assert_eq!((expanded.min_x, expanded.max_y), (-1., 3.));
-}
-/// SAVE-32 and SAVE-35: both dense readers take a short palette, masked to 14
-/// bits; only version 1 reads biomes.
-#[test]
-fn sectioned_and_dense_layouts() {
+fn chunk_nbt_layouts_and_malformed_recovery() {
     for version in [-1, 1] {
         let (x, y, z) = (7, 249, 13);
         let i = y + z * 256 + x * 4096;
@@ -171,10 +116,6 @@ fn sectioned_and_dense_layouts() {
             })
         );
     }
-}
-/// SAVE-34, SAVE-35: the tolerant parts of Java's three chunk readers.
-#[test]
-fn malformed_chunk_arrays_read_like_java() {
     let compound = |fields: Vec<(&str, T)>| {
         T::Compound(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
     };
@@ -233,6 +174,36 @@ fn malformed_chunk_arrays_read_like_java() {
     assert_eq!(c.get_block(0, 0, 0), 0);
     // SAVE-09: absent climate maps stay marked until the provider fills them.
     assert!(c.temperature_map.iter().all(|&v| v == f64::NEG_INFINITY));
+    let mut c = ChunkData::default();
+    assert_eq!(c.get_block(0, 300, 0), 0);
+    let ticks = T::List {
+        elem_tag: 10,
+        items: vec![T::compound([
+            ("x", T::Int(1)),
+            ("y", T::Int(7)),
+            ("z", T::Int(2)),
+            ("t", T::Int(5)),
+        ])],
+    };
+    c.raw_extra_level_tags
+        .insert("TicksList".into(), ticks.clone());
+    // SCHED-01: BTA 8.0.1 neither reads nor writes scheduled ticks; the writer emits an empty TicksList.
+    let empty = T::List {
+        elem_tag: 1,
+        items: vec![],
+    };
+    let mut nbt = c.to_nbt();
+    assert_eq!(nbt.get("Level").unwrap().get("TicksList"), Some(&empty));
+    if let Some(T::Compound(level)) = match &mut nbt {
+        T::Compound(root) => root.get_mut("Level"),
+        _ => None,
+    } {
+        level.insert("TicksList".into(), ticks);
+    }
+    let decoded = ChunkData::from_nbt(&nbt).unwrap();
+    assert_eq!(decoded.raw_extra_level_tags.get("TicksList"), None);
+    let nbt = decoded.to_nbt();
+    assert_eq!(nbt.get("Level").unwrap().get("TicksList"), Some(&empty));
 }
 #[test]
 fn region_allocation_and_compression() {
@@ -286,45 +257,9 @@ fn region_allocation_and_compression() {
     fs::remove_dir_all(tmp).unwrap();
 }
 
+/// WORLD-26, SAVE-47: spawn config and legacy fire rule conversions on load.
 #[test]
-fn chunk_bounds_and_pending_ticks() {
-    let mut c = ChunkData::default();
-    assert_eq!(c.get_block(0, 300, 0), 0);
-    let ticks = T::List {
-        elem_tag: 10,
-        items: vec![T::compound([
-            ("x", T::Int(1)),
-            ("y", T::Int(7)),
-            ("z", T::Int(2)),
-            ("t", T::Int(5)),
-        ])],
-    };
-    c.raw_extra_level_tags
-        .insert("TicksList".into(), ticks.clone());
-    // SCHED-01: BTA 8.0.1 neither reads nor writes scheduled ticks; the
-    // writer always emits an empty TicksList.
-    let empty = T::List {
-        elem_tag: 1,
-        items: vec![],
-    };
-    let mut nbt = c.to_nbt();
-    assert_eq!(nbt.get("Level").unwrap().get("TicksList"), Some(&empty));
-    if let Some(T::Compound(level)) = match &mut nbt {
-        T::Compound(root) => root.get_mut("Level"),
-        _ => None,
-    } {
-        level.insert("TicksList".into(), ticks);
-    }
-    let decoded = ChunkData::from_nbt(&nbt).unwrap();
-    assert_eq!(decoded.raw_extra_level_tags.get("TicksList"), None);
-    let nbt = decoded.to_nbt();
-    assert_eq!(nbt.get("Level").unwrap().get("TicksList"), Some(&empty));
-}
-
-/// WORLD-26: a saved tag without a category flag turns that category off, as
-/// `SpawnerConfig.readFromTag` does. No tag at all keeps both on.
-#[test]
-fn missing_spawn_flags_read_like_java() {
+fn level_nbt_spawn_and_fire_rules() {
     let read = |config: Option<T>| {
         let mut data = crate::nbt::Compound::default();
         if let Some(c) = config {
@@ -339,12 +274,7 @@ fn missing_spawn_flags_read_like_java() {
     assert_eq!(read(Some(hostile)), [T::Byte(0), T::Byte(1)]);
     let overrides = T::compound([("overrides", T::compound([]))]);
     assert_eq!(read(Some(overrides)), [T::Byte(0), T::Byte(0)]);
-}
 
-/// SAVE-47: `doFireSpread` alone sets `fireSpread` and `doFireBurn`, and the old key
-/// is not written again.
-#[test]
-fn legacy_fire_rule_converts_on_load() {
     let read = |rules: T| {
         let data = T::compound([("Data", T::compound([("GameRules", rules)]))]);
         crate::level::LevelData::from_nbt(&data).unwrap().game_rules

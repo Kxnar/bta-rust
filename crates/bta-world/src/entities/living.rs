@@ -675,189 +675,203 @@ mod tests {
 
     /// AI-07: a stronger hit during the first half of the flash window deals the difference.
     #[test]
-    fn stronger_hit_during_hurt_flash_applies_the_difference() {
-        let mut mobs = Entities::default();
-        let pig = spawn(&mut mobs, MobSpecies::Pig, DVec3::new(1.5, 7., 1.5));
-        assert!(!mobs.hurt_actor(pig, MobSpecies::Pig, 1, DVec3::ZERO));
-        assert!(!mobs.hurt_actor(pig, MobSpecies::Pig, 5, DVec3::ZERO));
-        assert_eq!(health(&mobs, pig), 5);
-        // Not stronger than the last hit: rejected.
-        assert!(!mobs.hurt_actor(pig, MobSpecies::Pig, 5, DVec3::ZERO));
-        assert_eq!(health(&mobs, pig), 5);
-        let world = flat();
-        for _ in 0..10 {
-            mobs.living_tick(&world, &env(11, Weather::Clear));
-        }
-        // heartsFlashTime is 10: a fresh hit again.
-        assert!(!mobs.hurt_actor(pig, MobSpecies::Pig, 1, DVec3::ZERO));
-        assert_eq!(health(&mobs, pig), 4);
-    }
-
-    /// AI-05: Mob.causeFallDamage applies ceil(distance - 3) on landing.
-    #[test]
-    fn falling_mobs_take_landing_damage() {
-        let world = flat();
-        let reg = RegistryBundle::default();
-        for (height, expected) in [(3., 10), (8., 5)] {
+    fn mob_hurt_flash_fall_and_ladder_descent() {
+        {
             let mut mobs = Entities::default();
-            let cow = mobs.spawn(
-                EntityKind::Passive(MobKind::Cow),
-                DVec3::new(5.5, 7. + height, 5.5),
-                DVec3::ZERO,
-            );
-            mobs.list[0].original.insert("noAI".into(), Tag::Byte(0));
-            for _ in 0..40 {
-                let e = &mut mobs.list[0];
-                let body = e.bounds();
-                e.advance(&world, DVec3::splat(100.), body, true, false);
-                mobs.mob_feedback(&world, &reg, &mut Vec::new());
+            let pig = spawn(&mut mobs, MobSpecies::Pig, DVec3::new(1.5, 7., 1.5));
+            assert!(!mobs.hurt_actor(pig, MobSpecies::Pig, 1, DVec3::ZERO));
+            assert!(!mobs.hurt_actor(pig, MobSpecies::Pig, 5, DVec3::ZERO));
+            assert_eq!(health(&mobs, pig), 5);
+            // Not stronger than the last hit: rejected.
+            assert!(!mobs.hurt_actor(pig, MobSpecies::Pig, 5, DVec3::ZERO));
+            assert_eq!(health(&mobs, pig), 5);
+            let world = flat();
+            for _ in 0..10 {
+                mobs.living_tick(&world, &env(11, Weather::Clear));
             }
-            assert_eq!(health(&mobs, cow), expected, "drop of {height}");
+            // heartsFlashTime is 10: a fresh hit again.
+            assert!(!mobs.hurt_actor(pig, MobSpecies::Pig, 1, DVec3::ZERO));
+            assert_eq!(health(&mobs, pig), 4);
         }
-    }
-
-    /// SIM-44: a mob on a ladder falls at most 0.25 per tick.
-    #[test]
-    fn ladders_limit_mob_descent() {
-        let mut world = flat();
-        let ladder = BlockPos { x: 5, y: 46, z: 5 };
-        world.set_block(ladder, 70, 2);
-        let start = DVec3::new(5.5, 46.5, 5.5);
-        let mut cow = Entity::new(1, EntityKind::Passive(MobKind::Cow), start, DVec3::Y * -0.5);
-        let body = cow.bounds();
-        cow.advance(&world, DVec3::splat(100.), body, true, false);
-        assert!(
-            (cow.state.position.y - 46.25).abs() < 1e-9,
-            "{}",
-            cow.state.position.y
-        );
-        world.set_block(ladder, crate::ids::AIR, 0);
-        let mut air = Entity::new(2, EntityKind::Passive(MobKind::Cow), start, DVec3::Y * -0.5);
-        let body = air.bounds();
-        air.advance(&world, DVec3::splat(100.), body, true, false);
-        assert!((air.state.position.y - 46.).abs() < 1e-9);
+        {
+            let world = flat();
+            let reg = RegistryBundle::default();
+            for (height, expected) in [(3., 10), (8., 5)] {
+                let mut mobs = Entities::default();
+                let cow = mobs.spawn(
+                    EntityKind::Passive(MobKind::Cow),
+                    DVec3::new(5.5, 7. + height, 5.5),
+                    DVec3::ZERO,
+                );
+                mobs.list[0].original.insert("noAI".into(), Tag::Byte(0));
+                for _ in 0..40 {
+                    let e = &mut mobs.list[0];
+                    let body = e.bounds();
+                    e.advance(&world, DVec3::splat(100.), body, true, false);
+                    mobs.mob_feedback(&world, &reg, &mut Vec::new());
+                }
+                assert_eq!(health(&mobs, cow), expected, "drop of {height}");
+            }
+        }
+        {
+            let mut world = flat();
+            let ladder = BlockPos { x: 5, y: 46, z: 5 };
+            world.set_block(ladder, 70, 2);
+            let start = DVec3::new(5.5, 46.5, 5.5);
+            let mut cow = Entity::new(1, EntityKind::Passive(MobKind::Cow), start, DVec3::Y * -0.5);
+            let body = cow.bounds();
+            cow.advance(&world, DVec3::splat(100.), body, true, false);
+            assert!(
+                (cow.state.position.y - 46.25).abs() < 1e-9,
+                "{}",
+                cow.state.position.y
+            );
+            world.set_block(ladder, crate::ids::AIR, 0);
+            let mut air = Entity::new(2, EntityKind::Passive(MobKind::Cow), start, DVec3::Y * -0.5);
+            let body = air.bounds();
+            air.advance(&world, DVec3::splat(100.), body, true, false);
+            assert!((air.state.position.y - 46.).abs() < 1e-9);
+        }
     }
 
     /// SIM-16 and AI-03: Mob.trySuffocate drowns land mobs; MobSquid's inverted
     /// rule drowns squid out of the water.
     #[test]
-    fn land_mobs_drown_underwater_and_squid_drown_on_land() {
-        let mut world = flat();
-        for y in 7..12 {
-            world.set_block(BlockPos { x: 5, y, z: 5 }, crate::ids::FLUID_WATER_STILL, 0);
-        }
-        let mut mobs = Entities::default();
-        let cow = spawn(&mut mobs, MobSpecies::Cow, DVec3::new(5.5, 7., 5.5));
-        let squid = spawn(&mut mobs, MobSpecies::Squid, DVec3::new(9.5, 7., 9.5));
-        let swimmer = spawn(&mut mobs, MobSpecies::Squid, DVec3::new(5.5, 9., 5.5));
-        for _ in 0..319 {
-            mobs.living_tick(&world, &env(0, Weather::Clear));
-        }
-        assert_eq!(health(&mobs, cow), 10);
-        assert_eq!(health(&mobs, squid), 10);
-        mobs.living_tick(&world, &env(0, Weather::Clear));
-        assert_eq!(health(&mobs, cow), 8);
-        assert_eq!(health(&mobs, squid), 8);
-        assert_eq!(health(&mobs, swimmer), 10);
-    }
-
-    // HAZ-02/03: hot water hurts ordinary mobs, lava also starts a fire timer.
-    #[test]
-    fn hazard_mob_water_and_lava() {
-        for (fluid, hp, fire) in [
-            (crate::ids::FLUID_WATER_STILL, 9, 0),
-            (crate::ids::FLUID_LAVA_STILL, 6, 600),
-        ] {
+    fn mob_environmental_hazards_and_daylight_burn() {
+        {
             let mut world = flat();
-            world.generator.world_type = WorldType::OverworldHell;
-            world.set_block(BlockPos { x: 5, y: 7, z: 5 }, fluid, 0);
+            for y in 7..12 {
+                world.set_block(BlockPos { x: 5, y, z: 5 }, crate::ids::FLUID_WATER_STILL, 0);
+            }
             let mut mobs = Entities::default();
-            let pos = DVec3::new(5.5, 7., 5.5);
-            let cow = spawn(&mut mobs, MobSpecies::Cow, pos);
-            let ghast = spawn(&mut mobs, MobSpecies::Ghast, pos);
-            let before = health(&mobs, ghast);
+            let cow = spawn(&mut mobs, MobSpecies::Cow, DVec3::new(5.5, 7., 5.5));
+            let squid = spawn(&mut mobs, MobSpecies::Squid, DVec3::new(9.5, 7., 9.5));
+            let swimmer = spawn(&mut mobs, MobSpecies::Squid, DVec3::new(5.5, 9., 5.5));
+            for _ in 0..319 {
+                mobs.living_tick(&world, &env(0, Weather::Clear));
+            }
+            assert_eq!(health(&mobs, cow), 10);
+            assert_eq!(health(&mobs, squid), 10);
             mobs.living_tick(&world, &env(0, Weather::Clear));
-            assert_eq!(health(&mobs, cow), hp);
-            assert_eq!(mobs.list[0].fire, fire);
-            assert_eq!(health(&mobs, ghast), before);
-            assert_eq!(mobs.extra[0].fire, 0);
+            assert_eq!(health(&mobs, cow), 8);
+            assert_eq!(health(&mobs, squid), 8);
+            assert_eq!(health(&mobs, swimmer), 10);
         }
-    }
-
-    // HAZ-01: the center is clear but a corner of the head is in stone.
-    #[test]
-    fn hazard_cow_suffocates_at_wall_edge() {
-        let mut world = flat();
-        world.set_block(BlockPos { x: 6, y: 8, z: 5 }, crate::ids::STONE, 0);
-        let mut mobs = Entities::default();
-        let cow = spawn(&mut mobs, MobSpecies::Cow, DVec3::new(5.8, 7., 5.5));
-        let clear = spawn(&mut mobs, MobSpecies::Cow, DVec3::new(5.5, 7., 5.5));
-        mobs.living_tick(&world, &env(0, Weather::Clear));
-        assert_eq!(health(&mobs, cow), 9);
-        assert_eq!(health(&mobs, clear), 10);
-    }
-
-    // HAZ-03/04: pinned MobCow.baseTick followed by move(0, 0, 0).
-    #[test]
-    fn hazard_mob_contact_trace() {
-        for (id, meta, expected, fire, trapped) in [
-            (550, 0, [10, 10, 8, 8, 6], -1, true),
-            (550, 1, [10; 5], -1, false),
-            (630, 0, [9, 9, 9, 8, 8], 1, false),
-            (1063, 0, [10, 10, 10, 10, 6], -1, false),
-            (273, 0, [6, 6, 5, 2, 1], 601, false),
-        ] {
+        {
+            for (fluid, hp, fire) in [
+                (crate::ids::FLUID_WATER_STILL, 9, 0),
+                (crate::ids::FLUID_LAVA_STILL, 6, 600),
+            ] {
+                let mut world = flat();
+                world.generator.world_type = WorldType::OverworldHell;
+                world.set_block(BlockPos { x: 5, y: 7, z: 5 }, fluid, 0);
+                let mut mobs = Entities::default();
+                let pos = DVec3::new(5.5, 7., 5.5);
+                let cow = spawn(&mut mobs, MobSpecies::Cow, pos);
+                let ghast = spawn(&mut mobs, MobSpecies::Ghast, pos);
+                let before = health(&mobs, ghast);
+                mobs.living_tick(&world, &env(0, Weather::Clear));
+                assert_eq!(health(&mobs, cow), hp);
+                assert_eq!(mobs.list[0].fire, fire);
+                assert_eq!(health(&mobs, ghast), before);
+                assert_eq!(mobs.extra[0].fire, 0);
+            }
+        }
+        {
             let mut world = flat();
-            for x in 6..=10 {
-                for z in 6..=10 {
-                    for y in 11..=12 {
-                        world.set_block(BlockPos { x, y, z }, id, meta);
+            world.set_block(BlockPos { x: 6, y: 8, z: 5 }, crate::ids::STONE, 0);
+            let mut mobs = Entities::default();
+            let cow = spawn(&mut mobs, MobSpecies::Cow, DVec3::new(5.8, 7., 5.5));
+            let clear = spawn(&mut mobs, MobSpecies::Cow, DVec3::new(5.5, 7., 5.5));
+            mobs.living_tick(&world, &env(0, Weather::Clear));
+            assert_eq!(health(&mobs, cow), 9);
+            assert_eq!(health(&mobs, clear), 10);
+        }
+        {
+            for (id, meta, expected, fire, trapped) in [
+                (550, 0, [10, 10, 8, 8, 6], -1, true),
+                (550, 1, [10; 5], -1, false),
+                (630, 0, [9, 9, 9, 8, 8], 1, false),
+                (1063, 0, [10, 10, 10, 10, 6], -1, false),
+                (273, 0, [6, 6, 5, 2, 1], 601, false),
+            ] {
+                let mut world = flat();
+                for x in 6..=10 {
+                    for z in 6..=10 {
+                        for y in 11..=12 {
+                            world.set_block(BlockPos { x, y, z }, id, meta);
+                        }
                     }
                 }
-            }
-            let mut mobs = Entities::default();
-            let cow = spawn(&mut mobs, MobSpecies::Cow, DVec3::new(8.5, 11.1, 8.5));
-            for t in 1..=20 {
-                mobs.living_tick(&world, &env(0, Weather::Clear));
-                let e = &mut mobs.list[0];
-                let _ = e.spike_motion();
-                e.entity_move_effects(&world, e.bounds(), 0.);
-                mobs.mob_feedback(&world, &RegistryBundle::default(), &mut Vec::new());
-                if let Some(index) = [1, 9, 10, 19, 20].iter().position(|&tick| tick == t) {
-                    assert_eq!(
-                        health(&mobs, cow),
-                        expected[index],
-                        "block {id}:{meta}, tick {t}"
-                    );
-                    assert_eq!(mobs.list[0].fire, fire, "block {id}:{meta}, tick {t}");
-                    assert_eq!(mobs.list[0].stuck_in_spikes, trapped);
+                let mut mobs = Entities::default();
+                let cow = spawn(&mut mobs, MobSpecies::Cow, DVec3::new(8.5, 11.1, 8.5));
+                for t in 1..=20 {
+                    mobs.living_tick(&world, &env(0, Weather::Clear));
+                    let e = &mut mobs.list[0];
+                    let _ = e.spike_motion();
+                    e.entity_move_effects(&world, e.bounds(), 0.);
+                    mobs.mob_feedback(&world, &RegistryBundle::default(), &mut Vec::new());
+                    if let Some(index) = [1, 9, 10, 19, 20].iter().position(|&tick| tick == t) {
+                        assert_eq!(
+                            health(&mobs, cow),
+                            expected[index],
+                            "block {id}:{meta}, tick {t}"
+                        );
+                        assert_eq!(mobs.list[0].fire, fire, "block {id}:{meta}, tick {t}");
+                        assert_eq!(mobs.list[0].stuck_in_spikes, trapped);
+                    }
+                }
+                if trapped {
+                    let e = &mut mobs.list[0];
+                    e.velocity = DVec3::new(0.4, 0.1, -0.4);
+                    assert_eq!(e.spike_motion(), DVec3::new(0.1, 0.1, -0.1));
+                    assert_eq!(e.velocity, DVec3::ZERO);
                 }
             }
-            if trapped {
-                let e = &mut mobs.list[0];
-                e.velocity = DVec3::new(0.4, 0.1, -0.4);
-                assert_eq!(e.spike_motion(), DVec3::new(0.1, 0.1, -0.1));
-                assert_eq!(e.velocity, DVec3::ZERO);
-            }
         }
-    }
-
-    /// AI-06: cactus contact hurts mobs through Entity.move's collision callback.
-    #[test]
-    fn cactus_hurts_touching_mobs() {
-        let mut world = flat();
-        world.set_block(BlockPos { x: 6, y: 7, z: 5 }, crate::ids::CACTUS, 0);
-        let mut mobs = Entities::default();
-        let cow = mobs.spawn(
-            EntityKind::Passive(MobKind::Cow),
-            DVec3::new(5.6, 7., 5.5),
-            DVec3::ZERO,
-        );
-        let e = &mut mobs.list[0];
-        let body = e.bounds();
-        e.advance(&world, DVec3::splat(100.), body, true, false);
-        mobs.mob_feedback(&world, &RegistryBundle::default(), &mut Vec::new());
-        assert_eq!(health(&mobs, cow), 9);
+        {
+            let mut world = flat();
+            world.set_block(BlockPos { x: 6, y: 7, z: 5 }, crate::ids::CACTUS, 0);
+            let mut mobs = Entities::default();
+            let cow = mobs.spawn(
+                EntityKind::Passive(MobKind::Cow),
+                DVec3::new(5.6, 7., 5.5),
+                DVec3::ZERO,
+            );
+            let e = &mut mobs.list[0];
+            let body = e.bounds();
+            e.advance(&world, DVec3::splat(100.), body, true, false);
+            mobs.mob_feedback(&world, &RegistryBundle::default(), &mut Vec::new());
+            assert_eq!(health(&mobs, cow), 9);
+        }
+        {
+            let day = env(0, Weather::Clear);
+            assert!(ignition_ticks(MobSpecies::Zombie, day).is_some());
+            assert!(ignition_ticks(MobSpecies::Skeleton, day).is_some());
+            assert!(ignition_ticks(MobSpecies::Snowman, day).is_some());
+            assert!(ignition_ticks(MobSpecies::Creeper, day).is_none());
+            let night = env(11, Weather::Clear);
+            assert!(ignition_ticks(MobSpecies::Zombie, night).is_none());
+            let rain = env(0, Weather::Rain);
+            assert!(ignition_ticks(MobSpecies::Zombie, rain).is_none());
+            // Snowmen only resist snowfall, not rain.
+            assert!(ignition_ticks(MobSpecies::Snowman, rain).is_some());
+            assert!(ignition_ticks(MobSpecies::Snowman, env(0, Weather::Snow)).is_none());
+            let mut fog = env(0, Weather::Fog);
+            assert!(ignition_ticks(MobSpecies::Zombie, fog).is_none());
+            fog.weather_power = 0.5;
+            assert!(ignition_ticks(MobSpecies::Zombie, fog).is_some());
+        }
+        {
+            let world = flat();
+            let mut mobs = Entities::default();
+            let zombie = spawn(&mut mobs, MobSpecies::Zombie, DVec3::new(5.5, 7., 5.5));
+            mobs.hostiles[0].fire = 40;
+            for _ in 0..41 {
+                mobs.living_tick(&world, &env(11, Weather::Clear));
+            }
+            assert_eq!(health(&mobs, zombie), 18);
+        }
     }
 
     fn ignition_ticks(mob: MobSpecies, env: MobEnv) -> Option<u32> {
@@ -875,82 +889,47 @@ mod tests {
         })
     }
 
-    /// SIM-15 and AI-09: daylight ignition, with the weather exceptions.
-    #[test]
-    fn undead_and_snowmen_ignite_in_clear_daylight_only() {
-        let day = env(0, Weather::Clear);
-        assert!(ignition_ticks(MobSpecies::Zombie, day).is_some());
-        assert!(ignition_ticks(MobSpecies::Skeleton, day).is_some());
-        assert!(ignition_ticks(MobSpecies::Snowman, day).is_some());
-        assert!(ignition_ticks(MobSpecies::Creeper, day).is_none());
-        let night = env(11, Weather::Clear);
-        assert!(ignition_ticks(MobSpecies::Zombie, night).is_none());
-        let rain = env(0, Weather::Rain);
-        assert!(ignition_ticks(MobSpecies::Zombie, rain).is_none());
-        // Snowmen only resist snowfall, not rain.
-        assert!(ignition_ticks(MobSpecies::Snowman, rain).is_some());
-        assert!(ignition_ticks(MobSpecies::Snowman, env(0, Weather::Snow)).is_none());
-        let mut fog = env(0, Weather::Fog);
-        assert!(ignition_ticks(MobSpecies::Zombie, fog).is_none());
-        fog.weather_power = 0.5;
-        assert!(ignition_ticks(MobSpecies::Zombie, fog).is_some());
-    }
-
-    /// Entity.baseTick: a burning mob takes one damage every 20 fire ticks.
-    #[test]
-    fn burning_mobs_take_fire_damage() {
-        let world = flat();
-        let mut mobs = Entities::default();
-        let zombie = spawn(&mut mobs, MobSpecies::Zombie, DVec3::new(5.5, 7., 5.5));
-        mobs.hostiles[0].fire = 40;
-        for _ in 0..41 {
-            mobs.living_tick(&world, &env(11, Weather::Clear));
-        }
-        assert_eq!(health(&mobs, zombie), 18);
-    }
-
     /// ANIMAL-11: wolves halve damage from attackers other than players and arrows.
     #[test]
-    fn wolves_halve_mob_damage() {
-        let mut mobs = Entities::default();
-        let wolf = spawn(&mut mobs, MobSpecies::Wolf, DVec3::new(1.5, 7., 1.5));
-        mobs.data_mut(wolf)
-            .unwrap()
-            .insert("Health".into(), Tag::Short(20));
-        mobs.extra[0].rng = JavaRandom::new(0);
-        let zombie = Hurt {
-            damage: 5,
-            kind: Some(DamageType::Combat),
-            attacker: Attacker::Mob(MobSpecies::Zombie),
-            push: DVec3::ZERO,
-        };
-        mobs.hurt_actor_with(wolf, MobSpecies::Wolf, zombie);
-        assert_eq!(health(&mobs, wolf), 17);
-    }
-
-    /// ANIMAL-12: wolf body armor protects and wears.
-    #[test]
-    fn wolf_armor_reduces_damage_and_wears() {
-        let mut mobs = Entities::default();
-        let wolf = spawn(&mut mobs, MobSpecies::Wolf, DVec3::new(1.5, 7., 1.5));
-        let data = mobs.data_mut(wolf).unwrap();
-        data.insert("Health".into(), Tag::Short(20));
-        data.insert(
-            "Armor".into(),
-            Tag::compound([
-                ("id", Tag::Short(16556)),
-                ("Count", Tag::Byte(1)),
-                ("Damage", Tag::Short(0)),
-                ("Expanded", Tag::Byte(1)),
-                ("Version", Tag::Int(19135)),
-            ]),
-        );
-        // new Random(0).nextFloat() > 0.5 rounds 4.5 down.
-        mobs.extra[0].rng = JavaRandom::new(0);
-        mobs.hurt_actor(wolf, MobSpecies::Wolf, 5, DVec3::ZERO);
-        assert_eq!(health(&mobs, wolf), 16);
-        let armor = mobs.data_mut(wolf).unwrap().get("Armor").cloned().unwrap();
-        assert_eq!(armor.get_short("Damage"), Some(1));
+    fn wolf_damage_reduction_and_armor() {
+        {
+            let mut mobs = Entities::default();
+            let wolf = spawn(&mut mobs, MobSpecies::Wolf, DVec3::new(1.5, 7., 1.5));
+            mobs.data_mut(wolf)
+                .unwrap()
+                .insert("Health".into(), Tag::Short(20));
+            mobs.extra[0].rng = JavaRandom::new(0);
+            let zombie = Hurt {
+                damage: 5,
+                kind: Some(DamageType::Combat),
+                attacker: Attacker::Mob(MobSpecies::Zombie),
+                push: DVec3::ZERO,
+            };
+            mobs.hurt_actor_with(wolf, MobSpecies::Wolf, zombie);
+            assert_eq!(health(&mobs, wolf), 17);
+        }
+        {
+            let mut mobs = Entities::default();
+            let wolf = spawn(&mut mobs, MobSpecies::Wolf, DVec3::new(1.5, 7., 1.5));
+            let data = mobs.data_mut(wolf).unwrap();
+            data.insert("Health".into(), Tag::Short(20));
+            data.insert(
+                "Armor".into(),
+                Tag::compound([
+                    ("id", Tag::Short(16556)),
+                    ("Count", Tag::Byte(1)),
+                    ("Damage", Tag::Short(0)),
+                    ("Expanded", Tag::Byte(1)),
+                    ("Version", Tag::Int(19135)),
+                ]),
+            );
+            // new Random(0).nextFloat() > 0.5 rounds 4.5 down.
+            mobs.extra[0].rng = JavaRandom::new(0);
+            mobs.hurt_actor(wolf, MobSpecies::Wolf, 5, DVec3::ZERO);
+            assert_eq!(health(&mobs, wolf), 16);
+            let armor = mobs.data_mut(wolf).unwrap().get("Armor").cloned().unwrap();
+            assert_eq!(armor.get_short("Damage"), Some(1));
+        }
     }
 
     fn drops(mobs: &Entities) -> Vec<ItemStack> {
@@ -972,130 +951,120 @@ mod tests {
 
     /// SIM-04: pigmen drop pork, raw gold or a gold sword, never cloth.
     #[test]
-    fn pigmen_drop_their_own_loot() {
-        let mut mobs = Entities::default();
-        for i in 0..200 {
-            let id = spawn(
-                &mut mobs,
-                MobSpecies::ZombiePigman,
-                DVec3::new(f64::from(i), 7., 0.),
-            );
-            kill(&mut mobs, id, MobSpecies::ZombiePigman, Attacker::None);
-        }
-        let loot = drops(&mobs);
-        assert!(
-            loot.iter()
-                .all(|s| matches!(s.id, 16447 | 16510 | 16411) && s.count == 1)
-        );
-        assert!(loot.iter().any(|s| s.id == 16447));
-        assert!(loot.iter().any(|s| s.id == 16510));
-    }
-
-    /// ANIMAL-04: burning pigs, deer and pigmen drop cooked meat.
-    #[test]
-    fn burning_animals_drop_cooked_meat() {
-        let mut mobs = Entities::default();
-        for (mob, cooked) in [
-            (MobSpecies::Pig, 16448),
-            (MobSpecies::Deer, 16551),
-            (MobSpecies::ZombiePigman, 16448),
-        ] {
-            for _ in 0..20 {
-                let id = spawn(&mut mobs, mob, DVec3::new(0.5, 7., 0.5));
-                if let Some(e) = mobs.list.iter_mut().find(|e| e.state.id == id) {
-                    e.fire = 100;
-                }
-                if let Some(e) = mobs.extra.iter_mut().find(|e| e.state.id == id) {
-                    e.fire = 100;
-                }
-                kill(&mut mobs, id, mob, Attacker::Player);
+    fn mob_death_loot_and_special_drops() {
+        {
+            let mut mobs = Entities::default();
+            for i in 0..200 {
+                let id = spawn(
+                    &mut mobs,
+                    MobSpecies::ZombiePigman,
+                    DVec3::new(f64::from(i), 7., 0.),
+                );
+                kill(&mut mobs, id, MobSpecies::ZombiePigman, Attacker::None);
             }
             let loot = drops(&mobs);
-            assert!(loot.iter().any(|s| s.id == cooked), "{mob:?}");
             assert!(
-                !loot.iter().any(|s| matches!(s.id, 16447 | 16550)),
-                "{mob:?}"
+                loot.iter()
+                    .all(|s| matches!(s.id, 16447 | 16510 | 16411) && s.count == 1)
             );
-            mobs.list.clear();
+            assert!(loot.iter().any(|s| s.id == 16447));
+            assert!(loot.iter().any(|s| s.id == 16510));
         }
-    }
-
-    /// SIM-38: a skeleton's kill releases one of the eleven creeper discs.
-    #[test]
-    fn creepers_killed_by_skeletons_drop_a_disc() {
-        let mut mobs = Entities::default();
-        let creeper = spawn(&mut mobs, MobSpecies::Creeper, DVec3::new(0.5, 7., 0.5));
-        kill(&mut mobs, creeper, MobSpecies::Creeper, Attacker::Player);
-        assert!(drops(&mobs).iter().all(|s| s.id == 16417));
-        let creeper = spawn(&mut mobs, MobSpecies::Creeper, DVec3::new(0.5, 7., 0.5));
-        kill(
-            &mut mobs,
-            creeper,
-            MobSpecies::Creeper,
-            Attacker::Mob(MobSpecies::Skeleton),
-        );
-        // The disc rolls from the creeper's random after its death sound.
-        let discs: Vec<_> = drops(&mobs).into_iter().filter(|s| s.id != 16417).collect();
-        assert_eq!(discs.len(), 1);
-        assert!((18384..=18394).contains(&discs[0].id) && discs[0].count == 1);
-    }
-
-    /// SIM-39: a player's ghast kill sends single gunpowder homing to the player.
-    #[test]
-    fn player_ghast_kills_send_gunpowder_home() {
-        let world = flat();
-        let mut mobs = Entities::default();
-        let ghast = spawn(&mut mobs, MobSpecies::Ghast, DVec3::new(8.5, 20., 2.5));
-        kill(&mut mobs, ghast, MobSpecies::Ghast, Attacker::Player);
-        assert!((3..=8).contains(&mobs.list.len()));
-        assert!(
-            mobs.list
-                .iter()
-                .all(|e| e.homing == Some(0) && e.pickup_delay == 20)
-        );
-        assert!(drops(&mobs).iter().all(|s| *s == ItemStack::new(16417, 1)));
-
-        let player = DVec3::new(8.5, 4., 13.5);
-        let start = mobs.list[0].state.position.distance(player);
-        let mut inv = crate::inventory::Inventory::default();
-        let reg = bta_core::registry::RegistryBundle::default();
-        let mut closest = start;
-        for _ in 0..40 {
-            mobs.tick(&world, player, &mut inv, &reg);
-            if let Some(e) = mobs.list.first() {
-                closest = closest.min(e.state.position.distance(player));
+        {
+            let mut mobs = Entities::default();
+            for (mob, cooked) in [
+                (MobSpecies::Pig, 16448),
+                (MobSpecies::Deer, 16551),
+                (MobSpecies::ZombiePigman, 16448),
+            ] {
+                for _ in 0..20 {
+                    let id = spawn(&mut mobs, mob, DVec3::new(0.5, 7., 0.5));
+                    if let Some(e) = mobs.list.iter_mut().find(|e| e.state.id == id) {
+                        e.fire = 100;
+                    }
+                    if let Some(e) = mobs.extra.iter_mut().find(|e| e.state.id == id) {
+                        e.fire = 100;
+                    }
+                    kill(&mut mobs, id, mob, Attacker::Player);
+                }
+                let loot = drops(&mobs);
+                assert!(loot.iter().any(|s| s.id == cooked), "{mob:?}");
+                assert!(
+                    !loot.iter().any(|s| matches!(s.id, 16447 | 16550)),
+                    "{mob:?}"
+                );
+                mobs.list.clear();
             }
         }
-        assert!(closest < 3., "{start} -> {closest}");
+        {
+            let mut mobs = Entities::default();
+            let creeper = spawn(&mut mobs, MobSpecies::Creeper, DVec3::new(0.5, 7., 0.5));
+            kill(&mut mobs, creeper, MobSpecies::Creeper, Attacker::Player);
+            assert!(drops(&mobs).iter().all(|s| s.id == 16417));
+            let creeper = spawn(&mut mobs, MobSpecies::Creeper, DVec3::new(0.5, 7., 0.5));
+            kill(
+                &mut mobs,
+                creeper,
+                MobSpecies::Creeper,
+                Attacker::Mob(MobSpecies::Skeleton),
+            );
+            // The disc rolls from the creeper's random after its death sound.
+            let discs: Vec<_> = drops(&mobs).into_iter().filter(|s| s.id != 16417).collect();
+            assert_eq!(discs.len(), 1);
+            assert!((18384..=18394).contains(&discs[0].id) && discs[0].count == 1);
+        }
+        {
+            let world = flat();
+            let mut mobs = Entities::default();
+            let ghast = spawn(&mut mobs, MobSpecies::Ghast, DVec3::new(8.5, 20., 2.5));
+            kill(&mut mobs, ghast, MobSpecies::Ghast, Attacker::Player);
+            assert!((3..=8).contains(&mobs.list.len()));
+            assert!(
+                mobs.list
+                    .iter()
+                    .all(|e| e.homing == Some(0) && e.pickup_delay == 20)
+            );
+            assert!(drops(&mobs).iter().all(|s| *s == ItemStack::new(16417, 1)));
 
-        // Another killer gets the whole stack at the ghast.
-        let mut mobs = Entities::default();
-        let ghast = spawn(&mut mobs, MobSpecies::Ghast, DVec3::new(8.5, 20., 8.5));
-        kill(&mut mobs, ghast, MobSpecies::Ghast, Attacker::None);
-        let stack = drops(&mobs);
-        assert_eq!(stack.len(), 1);
-        assert!(stack[0].id == 16417 && (3..=8).contains(&stack[0].count));
-        assert_eq!(mobs.list[0].homing, None);
-    }
+            let player = DVec3::new(8.5, 4., 13.5);
+            let start = mobs.list[0].state.position.distance(player);
+            let mut inv = crate::inventory::Inventory::default();
+            let reg = bta_core::registry::RegistryBundle::default();
+            let mut closest = start;
+            for _ in 0..40 {
+                mobs.tick(&world, player, &mut inv, &reg);
+                if let Some(e) = mobs.list.first() {
+                    closest = closest.min(e.state.position.distance(player));
+                }
+            }
+            assert!(closest < 3., "{start} -> {closest}");
 
-    /// ANIMAL-13: a dead wolf drops its carried item and armor.
-    #[test]
-    fn dead_wolves_drop_carried_items_and_armor() {
-        let mut mobs = Entities::default();
-        let wolf = spawn(&mut mobs, MobSpecies::Wolf, DVec3::new(0.5, 7., 0.5));
-        let data = &mut mobs.extra[0].original;
-        data.insert(
-            "HeldItem".into(),
-            Tag::Compound(save_state::write_stack(ItemStack::new(18395, 1))),
-        );
-        data.insert(
-            "Armor".into(),
-            Tag::Compound(save_state::write_stack(ItemStack::new(16556, 1))),
-        );
-        kill(&mut mobs, wolf, MobSpecies::Wolf, Attacker::Player);
-        // The killing blow wears the armor before it drops.
-        let loot = drops(&mobs);
-        assert_eq!(loot[0], ItemStack::new(18395, 1));
-        assert_eq!((loot[1].id, loot.len()), (16556, 2));
+            // Another killer gets the whole stack at the ghast.
+            let mut mobs = Entities::default();
+            let ghast = spawn(&mut mobs, MobSpecies::Ghast, DVec3::new(8.5, 20., 8.5));
+            kill(&mut mobs, ghast, MobSpecies::Ghast, Attacker::None);
+            let stack = drops(&mobs);
+            assert_eq!(stack.len(), 1);
+            assert!(stack[0].id == 16417 && (3..=8).contains(&stack[0].count));
+            assert_eq!(mobs.list[0].homing, None);
+        }
+        {
+            let mut mobs = Entities::default();
+            let wolf = spawn(&mut mobs, MobSpecies::Wolf, DVec3::new(0.5, 7., 0.5));
+            let data = &mut mobs.extra[0].original;
+            data.insert(
+                "HeldItem".into(),
+                Tag::Compound(save_state::write_stack(ItemStack::new(18395, 1))),
+            );
+            data.insert(
+                "Armor".into(),
+                Tag::Compound(save_state::write_stack(ItemStack::new(16556, 1))),
+            );
+            kill(&mut mobs, wolf, MobSpecies::Wolf, Attacker::Player);
+            // The killing blow wears the armor before it drops.
+            let loot = drops(&mobs);
+            assert_eq!(loot[0], ItemStack::new(18395, 1));
+            assert_eq!((loot[1].id, loot.len()), (16556, 2));
+        }
     }
 }

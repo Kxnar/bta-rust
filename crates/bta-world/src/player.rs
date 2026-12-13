@@ -1510,96 +1510,85 @@ mod hurt_tests {
 
     /// PLAYER-09: only `MobMonster` and arrow damage follows the difficulty.
     #[test]
-    fn difficulty_scales_monster_damage() {
-        for (species, damage) in [
-            (MobSpecies::Zombie, [0, 2, 5, 7]),
-            (MobSpecies::Creeper, [0, 2, 5, 7]),
-            (MobSpecies::Ghast, [5; 4]),
-            (MobSpecies::Slime, [5; 4]),
-            (MobSpecies::Wolf, [5; 4]),
-        ] {
-            for (difficulty, expected) in (0..).zip(damage) {
-                let mut p = Player::new(DVec3::ZERO);
-                let by = Some(Assailant::mob(species, DVec3::X));
-                let hit = p.hurt(difficulty, 5, DamageType::Combat, by);
-                assert_eq!(hit, expected > 0, "{species:?} {difficulty}");
-                assert_eq!(20 - p.health, expected, "{species:?} {difficulty}");
+    fn player_damage_scaling_knockback_and_sleep_interruption() {
+        {
+            for (species, damage) in [
+                (MobSpecies::Zombie, [0, 2, 5, 7]),
+                (MobSpecies::Creeper, [0, 2, 5, 7]),
+                (MobSpecies::Ghast, [5; 4]),
+                (MobSpecies::Slime, [5; 4]),
+                (MobSpecies::Wolf, [5; 4]),
+            ] {
+                for (difficulty, expected) in (0..).zip(damage) {
+                    let mut p = Player::new(DVec3::ZERO);
+                    let by = Some(Assailant::mob(species, DVec3::X));
+                    let hit = p.hurt(difficulty, 5, DamageType::Combat, by);
+                    assert_eq!(hit, expected > 0, "{species:?} {difficulty}");
+                    assert_eq!(20 - p.health, expected, "{species:?} {difficulty}");
+                }
             }
+            let mut p = Player::new(DVec3::ZERO);
+            assert!(p.hurt(3, 5, DamageType::Blast, None));
+            assert_eq!(p.health, 15);
         }
-        let mut p = Player::new(DVec3::ZERO);
-        assert!(p.hurt(3, 5, DamageType::Blast, None));
-        assert_eq!(p.health, 15);
-    }
+        {
+            const FORCE: f64 = 0.4f32 as f64;
+            let mut p = Player::new(DVec3::ZERO);
+            p.velocity = DVec3::new(0.2, -1., 0.6);
+            assert!(p.hurt(2, 2, DamageType::Combat, zombie(DVec3::new(3., 0., 4.))));
+            let pushed = DVec3::new(0.1 - 0.6 * FORCE, -0.5 + FORCE, 0.3 - 0.8 * FORCE);
+            assert!(p.velocity.distance(pushed) < 1e-12, "{}", p.velocity);
+            assert!(p.hurt(2, 5, DamageType::Combat, zombie(DVec3::X)));
+            assert!(p.velocity.distance(pushed) < 1e-12);
+            assert!(!p.hurt(2, 5, DamageType::Combat, zombie(DVec3::X)));
 
-    /// PLAYER-08: `Mob.knockBack` halves the motion, then pushes 0.4 away and up. A
-    /// stronger hit inside the flash window hurts without pushing again.
-    #[test]
-    fn hits_knock_the_player_back() {
-        const FORCE: f64 = 0.4f32 as f64;
-        let mut p = Player::new(DVec3::ZERO);
-        p.velocity = DVec3::new(0.2, -1., 0.6);
-        assert!(p.hurt(2, 2, DamageType::Combat, zombie(DVec3::new(3., 0., 4.))));
-        let pushed = DVec3::new(0.1 - 0.6 * FORCE, -0.5 + FORCE, 0.3 - 0.8 * FORCE);
-        assert!(p.velocity.distance(pushed) < 1e-12, "{}", p.velocity);
-        assert!(p.hurt(2, 5, DamageType::Combat, zombie(DVec3::X)));
-        assert!(p.velocity.distance(pushed) < 1e-12);
-        assert!(!p.hurt(2, 5, DamageType::Combat, zombie(DVec3::X)));
+            // The lift never exceeds 0.4, and damage without an attacker does not push.
+            let mut p = Player::new(DVec3::ZERO);
+            p.velocity.y = 0.5;
+            p.hurt(2, 1, DamageType::Combat, zombie(DVec3::X));
+            assert_eq!(p.velocity.y, FORCE);
+            let mut p = Player::new(DVec3::ZERO);
+            p.hurt(2, 1, DamageType::Combat, None);
+            assert_eq!(p.velocity, DVec3::ZERO);
+        }
+        {
+            let mut p = Player::new(DVec3::ZERO);
+            let by = Some(Assailant::mob(MobSpecies::Snowman, DVec3::X));
+            assert!(p.hurt(2, 0, DamageType::Combat, by));
+            assert_eq!((p.health, p.invulnerable_ticks), (20, 20));
+            assert!(p.velocity.x < -0.39);
+            assert!(p.pending_hurt_sound.is_none());
+        }
+        {
+            let push = DVec3::new(0.5, 0.25, 0.);
+            let mut p = Player::new(DVec3::ZERO);
+            p.set_creative(true);
+            p.fall_distance = 12.;
+            p.blast(2, 4, push, None);
+            assert_eq!((p.health, p.fall_distance), (20, 0.));
+            assert_eq!(p.velocity, push);
+            p.blast(2, 4, push, None);
+            assert!(p.velocity.distance(push * 2f64.sqrt()) < 1e-12);
 
-        // The lift never exceeds 0.4, and damage without an attacker does not push.
-        let mut p = Player::new(DVec3::ZERO);
-        p.velocity.y = 0.5;
-        p.hurt(2, 1, DamageType::Combat, zombie(DVec3::X));
-        assert_eq!(p.velocity.y, FORCE);
-        let mut p = Player::new(DVec3::ZERO);
-        p.hurt(2, 1, DamageType::Combat, None);
-        assert_eq!(p.velocity, DVec3::ZERO);
-    }
-
-    /// A snowman's harmless snowball still pushes and opens the flash window.
-    #[test]
-    fn snowballs_push_without_hurting() {
-        let mut p = Player::new(DVec3::ZERO);
-        let by = Some(Assailant::mob(MobSpecies::Snowman, DVec3::X));
-        assert!(p.hurt(2, 0, DamageType::Combat, by));
-        assert_eq!((p.health, p.invulnerable_ticks), (20, 20));
-        assert!(p.velocity.x < -0.39);
-        assert!(p.pending_hurt_sound.is_none());
-    }
-
-    /// BLAST-02: a blast clears the fall, also pushes Creative players, and several
-    /// in one tick stack by the square root of their count.
-    #[test]
-    fn blasts_fling_the_player() {
-        let push = DVec3::new(0.5, 0.25, 0.);
-        let mut p = Player::new(DVec3::ZERO);
-        p.set_creative(true);
-        p.fall_distance = 12.;
-        p.blast(2, 4, push, None);
-        assert_eq!((p.health, p.fall_distance), (20, 0.));
-        assert_eq!(p.velocity, push);
-        p.blast(2, 4, push, None);
-        assert!(p.velocity.distance(push * 2f64.sqrt()) < 1e-12);
-
-        let mut p = Player::new(DVec3::ZERO);
-        p.gamemode = crate::Gamemode::Spectator;
-        p.blast(2, 4, push, None);
-        assert_eq!(p.velocity, DVec3::ZERO);
-    }
-
-    /// `Player.hurt` wakes a sleeper through `wakeUpPlayer`.
-    #[test]
-    fn hits_startle_sleepers() {
-        let mut p = Player::new(DVec3::ZERO);
-        p.sleeping = true;
-        p.hurt(0, 5, DamageType::Combat, zombie(DVec3::X));
-        assert!(p.startled, "even a hit that Peaceful cancels");
+            let mut p = Player::new(DVec3::ZERO);
+            p.gamemode = crate::Gamemode::Spectator;
+            p.blast(2, 4, push, None);
+            assert_eq!(p.velocity, DVec3::ZERO);
+        }
+        {
+            let mut p = Player::new(DVec3::ZERO);
+            p.sleeping = true;
+            p.hurt(0, 5, DamageType::Combat, zombie(DVec3::X));
+            assert!(p.startled, "even a hit that Peaceful cancels");
+        }
     }
 }
 
 #[cfg(test)]
 mod death_tests {
     use super::*;
-    use crate::{Sim, SimEvent, WorldType, ids::*};
+    use crate::{Sim, SimEvent, Weather, WorldType, ids::*};
+    use bta_core::chunk::{ChunkData, ChunkSection};
 
     fn fixture() -> Sim {
         let mut sim = Sim::new(World::new(887, WorldType::Empty)).unwrap();
@@ -1610,247 +1599,239 @@ mod death_tests {
     }
 
     #[test]
-    fn player_death_motion_and_bounds_match_pinned_hurt_and_tick() {
-        // Player.hurt, Normal difficulty, empty world, yRot = 37.25.
-        let world = World::new(12345, WorldType::Empty);
-        let start = DVec3::new(8.5, 43., 8.5);
-        let attacker = DVec3::new(11.5, 43., 4.5);
-        for (source, repeated, vx, vz) in [
-            (None, false, 0., 0.),
-            (Some(start + DVec3::X), false, -0.10000000149011612, 0.),
-            (
-                Some(attacker),
-                false,
-                -0.05999263748526573,
-                0.07999976724386215,
-            ),
-            (
-                Some(attacker),
-                true,
-                -0.07960110157728195,
-                -0.060528215020895004,
-            ),
-        ] {
-            let by = source.map(Assailant::player);
-            let mut p = Player::new(start);
-            p.yaw = 37.25;
-            p.velocity = DVec3::new(2., -1., -3.);
-            if repeated {
-                assert!(p.hurt(2, 1, DamageType::Combat, by));
-            }
-            assert!(p.hurt(2, 99, DamageType::Combat, by));
-            assert!(p.dead);
-            assert_eq!(p.velocity, DVec3::new(vx, 0.1, vz));
-            assert_eq!(p.bounds().min_x, 8.399999998509884);
-            assert_eq!(p.bounds().max_y, 43.20000000298023);
-            assert_eq!(p.eye().y, start.y + f64::from(0.2_f32 - 0.18));
-            let input = InputFrame {
-                jump: true,
-                forward: 1.,
-                strafe: 1.,
-                ..Default::default()
-            };
-            p.tick(&world, &input);
-            assert_eq!(p.position, start + DVec3::new(vx, 0.1, vz));
-            assert_eq!(p.bounds().max_y, 44.899999952316286);
-            assert_eq!(p.velocity.y, 0.019600000000000003);
-            p.tick(&world, &input);
-            assert_eq!(p.position.y, 43.1196);
-            for _ in 2..21 {
+    fn player_death_motion_and_impulse_ordering() {
+        {
+            // Player.hurt, Normal difficulty, empty world, yRot = 37.25.
+            let world = World::new(12345, WorldType::Empty);
+            let start = DVec3::new(8.5, 43., 8.5);
+            let attacker = DVec3::new(11.5, 43., 4.5);
+            for (source, repeated, vx, vz) in [
+                (None, false, 0., 0.),
+                (Some(start + DVec3::X), false, -0.10000000149011612, 0.),
+                (
+                    Some(attacker),
+                    false,
+                    -0.05999263748526573,
+                    0.07999976724386215,
+                ),
+                (
+                    Some(attacker),
+                    true,
+                    -0.07960110157728195,
+                    -0.060528215020895004,
+                ),
+            ] {
+                let by = source.map(Assailant::player);
+                let mut p = Player::new(start);
+                p.yaw = 37.25;
+                p.velocity = DVec3::new(2., -1., -3.);
+                if repeated {
+                    assert!(p.hurt(2, 1, DamageType::Combat, by));
+                }
+                assert!(p.hurt(2, 99, DamageType::Combat, by));
+                assert!(p.dead);
+                assert_eq!(p.velocity, DVec3::new(vx, 0.1, vz));
+                assert_eq!(p.bounds().min_x, 8.399999998509884);
+                assert_eq!(p.bounds().max_y, 43.20000000298023);
+                assert_eq!(p.eye().y, start.y + f64::from(0.2_f32 - 0.18));
+                let input = InputFrame {
+                    jump: true,
+                    forward: 1.,
+                    strafe: 1.,
+                    ..Default::default()
+                };
                 p.tick(&world, &input);
+                assert_eq!(p.position, start + DVec3::new(vx, 0.1, vz));
+                assert_eq!(p.bounds().max_y, 44.899999952316286);
+                assert_eq!(p.velocity.y, 0.019600000000000003);
+                p.tick(&world, &input);
+                assert_eq!(p.position.y, 43.1196);
+                for _ in 2..21 {
+                    p.tick(&world, &input);
+                }
+                assert_eq!(p.position.y, 30.17458172368149);
+                let removed = p.position;
+                p.tick(&world, &input);
+                assert_eq!(p.position, removed);
             }
-            assert_eq!(p.position.y, 30.17458172368149);
-            let removed = p.position;
-            p.tick(&world, &input);
-            assert_eq!(p.position, removed);
+        }
+        {
+            let world = World::new(12345, WorldType::Empty);
+            let mut p = Player::new(DVec3::new(8.5, 43., 8.5));
+            p.health = 1;
+            p.fire_ticks = 20;
+            p.velocity = DVec3::new(2., -1., -3.);
+            p.tick(&world, &InputFrame::default());
+            assert_eq!(p.death_time, 1);
+            assert_eq!(p.position, DVec3::new(8.5, 43.1, 8.5));
+            assert_eq!(p.bounds().max_y, 43.300000002980234);
+            p.tick(&world, &InputFrame::default());
+            assert_eq!(p.bounds().max_y, 44.91959995231628);
+        }
+        {
+            let mut p = Player::new(DVec3::ZERO);
+            let push = DVec3::new(-0.5, 0.2, 0.);
+            p.blast(2, 99, push, Some(Assailant::player(DVec3::X)));
+            assert_eq!(p.velocity, DVec3::new(-f64::from(0.1_f32), 0.1, 0.) + push);
+            p.begin_death(None, false);
+            assert_eq!(p.velocity, DVec3::new(-f64::from(0.1_f32), 0.1, 0.) + push);
         }
     }
 
     #[test]
-    fn player_death_in_base_tick_moves_before_scale_resets() {
-        let world = World::new(12345, WorldType::Empty);
-        let mut p = Player::new(DVec3::new(8.5, 43., 8.5));
-        p.health = 1;
-        p.fire_ticks = 20;
-        p.velocity = DVec3::new(2., -1., -3.);
-        p.tick(&world, &InputFrame::default());
-        assert_eq!(p.death_time, 1);
-        assert_eq!(p.position, DVec3::new(8.5, 43.1, 8.5));
-        assert_eq!(p.bounds().max_y, 43.300000002980234);
-        p.tick(&world, &InputFrame::default());
-        assert_eq!(p.bounds().max_y, 44.91959995231628);
-    }
-
-    #[test]
-    fn player_death_impulse_precedes_explosion_push() {
-        let mut p = Player::new(DVec3::ZERO);
-        let push = DVec3::new(-0.5, 0.2, 0.);
-        p.blast(2, 99, push, Some(Assailant::player(DVec3::X)));
-        assert_eq!(p.velocity, DVec3::new(-f64::from(0.1_f32), 0.1, 0.) + push);
-        p.begin_death(None, false);
-        assert_eq!(p.velocity, DVec3::new(-f64::from(0.1_f32), 0.1, 0.) + push);
-    }
-
-    #[test]
-    fn environment_deaths_emit_the_pinned_message_key_once() {
-        for cause in [
-            "lava", "acid", "spikes", "fall", "drowned", "fire", "generic",
-        ] {
-            let mut sim = fixture();
-            let feet = BlockPos { x: 8, y: 10, z: 8 };
-            match cause {
-                "lava" => {
+    fn player_environmental_deaths_and_rain_extinguish() {
+        {
+            for cause in [
+                "lava", "acid", "spikes", "fall", "drowned", "fire", "generic",
+            ] {
+                let mut sim = fixture();
+                let feet = BlockPos { x: 8, y: 10, z: 8 };
+                match cause {
+                    "lava" => {
+                        sim.world.set_block(feet, FLUID_LAVA_STILL, 0);
+                    }
+                    "acid" => {
+                        sim.world.set_block(feet, FLUID_ACID_STILL, 0);
+                        sim.player.age = 19;
+                    }
+                    "spikes" => {
+                        sim.world.set_block(feet, SPIKES, 0);
+                        sim.player.age = 9;
+                    }
+                    "fall" => {
+                        sim.player.position.y += 0.05;
+                        sim.player.velocity.y = -0.2;
+                        sim.player.fall_distance = 8.;
+                    }
+                    "drowned" => {
+                        sim.world.set_block(feet, FLUID_WATER_STILL, 0);
+                        sim.world.set_block(
+                            feet.offset(crate::Direction::Up),
+                            FLUID_WATER_STILL,
+                            0,
+                        );
+                        sim.player.air_supply = -19;
+                    }
+                    "fire" => sim.player.fire_ticks = 20,
+                    _ => sim.player.position.y = -65.,
+                }
+                let events = sim.step(InputFrame::default()).unwrap();
+                let keys: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| match event {
+                        SimEvent::PlayerDeath { key } => Some(*key),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(keys, [format!("messages.death.player.{cause}")]);
+                assert!(
+                    !sim.step(InputFrame::default())
+                        .unwrap()
+                        .iter()
+                        .any(|event| matches!(event, SimEvent::PlayerDeath { .. }))
+                );
+            }
+        }
+        {
+            for mask in 0..64 {
+                let mut sim = fixture();
+                let feet = BlockPos { x: 8, y: 10, z: 8 };
+                if mask & 1 != 0 {
+                    sim.world.set_block(feet, SPIKES, 0);
+                }
+                if mask & 2 != 0 {
+                    sim.world
+                        .set_block(feet.offset(crate::Direction::Up), FLUID_ACID_STILL, 0);
+                }
+                if mask & 4 != 0 {
                     sim.world.set_block(feet, FLUID_LAVA_STILL, 0);
                 }
-                "acid" => {
-                    sim.world.set_block(feet, FLUID_ACID_STILL, 0);
-                    sim.player.age = 19;
-                }
-                "spikes" => {
-                    sim.world.set_block(feet, SPIKES, 0);
-                    sim.player.age = 9;
-                }
-                "fall" => {
-                    sim.player.position.y += 0.05;
-                    sim.player.velocity.y = -0.2;
+                if mask & 8 != 0 {
                     sim.player.fall_distance = 8.;
                 }
-                "drowned" => {
-                    sim.world.set_block(feet, FLUID_WATER_STILL, 0);
-                    sim.world
-                        .set_block(feet.offset(crate::Direction::Up), FLUID_WATER_STILL, 0);
-                    sim.player.air_supply = -19;
+                if mask & 16 != 0 {
+                    sim.player.air_supply = 0;
                 }
-                "fire" => sim.player.fire_ticks = 20,
-                _ => sim.player.position.y = -65.,
+                if mask & 32 != 0 {
+                    sim.player.fire_ticks = 20;
+                }
+                sim.player.hurt_in_environment(&sim.world, 100, None);
+                let key = sim.player.death_message.unwrap();
+                let cause = [
+                    (4, "lava"),
+                    (2, "acid"),
+                    (1, "spikes"),
+                    (8, "fall"),
+                    (16, "drowned"),
+                    (32, "fire"),
+                ]
+                .into_iter()
+                .find_map(|(bit, name)| (mask & bit != 0).then_some(name))
+                .unwrap_or("generic");
+                assert_eq!(key, format!("messages.death.player.{cause}"));
+                println!("death-case {mask} {key}");
             }
-            let events = sim.step(InputFrame::default()).unwrap();
-            let keys: Vec<_> = events
-                .iter()
-                .filter_map(|event| match event {
-                    SimEvent::PlayerDeath { key } => Some(*key),
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(keys, [format!("messages.death.player.{cause}")]);
-            assert!(
-                !sim.step(InputFrame::default())
-                    .unwrap()
-                    .iter()
-                    .any(|event| matches!(event, SimEvent::PlayerDeath { .. }))
-            );
         }
-    }
-
-    #[test]
-    fn environmental_death_precedence_matches_java() {
-        for mask in 0..64 {
-            let mut sim = fixture();
-            let feet = BlockPos { x: 8, y: 10, z: 8 };
-            if mask & 1 != 0 {
-                sim.world.set_block(feet, SPIKES, 0);
-            }
-            if mask & 2 != 0 {
-                sim.world
-                    .set_block(feet.offset(crate::Direction::Up), FLUID_ACID_STILL, 0);
-            }
-            if mask & 4 != 0 {
-                sim.world.set_block(feet, FLUID_LAVA_STILL, 0);
-            }
-            if mask & 8 != 0 {
-                sim.player.fall_distance = 8.;
-            }
-            if mask & 16 != 0 {
-                sim.player.air_supply = 0;
-            }
-            if mask & 32 != 0 {
-                sim.player.fire_ticks = 20;
-            }
-            sim.player.hurt_in_environment(&sim.world, 100, None);
-            let key = sim.player.death_message.unwrap();
-            let cause = [
-                (4, "lava"),
-                (2, "acid"),
-                (1, "spikes"),
-                (8, "fall"),
-                (16, "drowned"),
-                (32, "fire"),
-            ]
-            .into_iter()
-            .find_map(|(bit, name)| (mask & bit != 0).then_some(name))
-            .unwrap_or("generic");
-            assert_eq!(key, format!("messages.death.player.{cause}"));
-            println!("death-case {mask} {key}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod weather_contact_tests {
-    use super::*;
-    use crate::{Sim, Weather, WorldType, ids::*};
-    use bta_core::chunk::{ChunkData, ChunkSection};
-
-    #[test]
-    fn exposed_precipitation_extinguishes_a_burning_player() {
-        for weather in [
-            Weather::Clear,
-            Weather::Rain,
-            Weather::Snow,
-            Weather::Storm,
-            Weather::Fog,
-            Weather::WinterSnow,
-            Weather::BloodRain,
-        ] {
-            for cover in [AIR, STONE, GLASS] {
-                for (label, biome) in [
-                    ("plains", "plains"),
-                    ("desert", "desert"),
-                    ("grasslands", "grasslands"),
-                    ("legacy_desert", "legacy.desert"),
-                ] {
-                    for fire in [false, true] {
-                        let mut world = World::new(887, WorldType::Empty);
-                        let mut chunk = ChunkData::default();
-                        let mut section = Box::new(ChunkSection::new(0));
-                        section.set_biome(8, 10, 8, 1);
-                        chunk.sections[0] = Some(section);
-                        chunk
-                            .biome_registry
-                            .insert(format!("minecraft:overworld.{biome}"), 1);
-                        world.insert_chunk(chunk, false);
-                        let mut sim = Sim::new(world).unwrap();
-                        sim.player = Player::new(DVec3::new(8.5, 10., 8.5));
-                        sim.player.fire_ticks = 40;
-                        sim.world.set_block(BlockPos { x: 8, y: 9, z: 8 }, STONE, 0);
-                        sim.world
-                            .set_block(BlockPos { x: 8, y: 13, z: 8 }, cover, 0);
-                        let feet = BlockPos { x: 8, y: 10, z: 8 };
-                        if fire {
-                            sim.world.set_block(feet, FIRE, 0);
-                        }
-                        sim.player
-                            .tick_in_weather(&sim.world, &InputFrame::default(), weather);
-                        let exposed = weather.precipitation_at(&sim.world, feet).is_some();
-                        let burning = sim.player.fire_ticks > 0;
-                        println!(
-                            "rain-case {} {cover} {label} {} {exposed} {burning}",
-                            weather as u8,
-                            u8::from(fire)
-                        );
-                        let expected = cover != STONE
-                            && match weather {
-                                Weather::Rain | Weather::Storm => {
-                                    matches!(biome, "plains" | "grasslands")
-                                }
-                                Weather::Snow => biome == "plains",
-                                Weather::WinterSnow | Weather::BloodRain => true,
-                                _ => false,
-                            };
-                        assert_eq!(exposed, expected);
-                        assert_ne!(burning, expected);
-                        if expected {
-                            assert_eq!(sim.player.fire_contact_delay, 20);
+        {
+            for weather in [
+                Weather::Clear,
+                Weather::Rain,
+                Weather::Snow,
+                Weather::Storm,
+                Weather::Fog,
+                Weather::WinterSnow,
+                Weather::BloodRain,
+            ] {
+                for cover in [AIR, STONE, GLASS] {
+                    for (label, biome) in [
+                        ("plains", "plains"),
+                        ("desert", "desert"),
+                        ("grasslands", "grasslands"),
+                        ("legacy_desert", "legacy.desert"),
+                    ] {
+                        for fire in [false, true] {
+                            let mut world = World::new(887, WorldType::Empty);
+                            let mut chunk = ChunkData::default();
+                            let mut section = Box::new(ChunkSection::new(0));
+                            section.set_biome(8, 10, 8, 1);
+                            chunk.sections[0] = Some(section);
+                            chunk
+                                .biome_registry
+                                .insert(format!("minecraft:overworld.{biome}"), 1);
+                            world.insert_chunk(chunk, false);
+                            let mut sim = Sim::new(world).unwrap();
+                            sim.player = Player::new(DVec3::new(8.5, 10., 8.5));
+                            sim.player.fire_ticks = 40;
+                            sim.world.set_block(BlockPos { x: 8, y: 9, z: 8 }, STONE, 0);
+                            sim.world
+                                .set_block(BlockPos { x: 8, y: 13, z: 8 }, cover, 0);
+                            let feet = BlockPos { x: 8, y: 10, z: 8 };
+                            if fire {
+                                sim.world.set_block(feet, FIRE, 0);
+                            }
+                            sim.player
+                                .tick_in_weather(&sim.world, &InputFrame::default(), weather);
+                            let exposed = weather.precipitation_at(&sim.world, feet).is_some();
+                            let burning = sim.player.fire_ticks > 0;
+                            println!(
+                                "rain-case {} {cover} {label} {} {exposed} {burning}",
+                                weather as u8,
+                                u8::from(fire)
+                            );
+                            let expected = cover != STONE
+                                && match weather {
+                                    Weather::Rain | Weather::Storm => {
+                                        matches!(biome, "plains" | "grasslands")
+                                    }
+                                    Weather::Snow => biome == "plains",
+                                    Weather::WinterSnow | Weather::BloodRain => true,
+                                    _ => false,
+                                };
+                            assert_eq!(exposed, expected);
+                            assert_ne!(burning, expected);
+                            if expected {
+                                assert_eq!(sim.player.fire_contact_delay, 20);
+                            }
                         }
                     }
                 }

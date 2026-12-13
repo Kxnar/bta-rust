@@ -22,6 +22,7 @@ fn walk(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 #[test]
+#[ignore = "slow local Prism save scan; run with --ignored or gate.py --parity"]
 fn prism_saves() -> Result<()> {
     let prism = common::prism();
     if !prism.try_exists()? {

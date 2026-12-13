@@ -333,99 +333,97 @@ mod tests {
     }
 
     #[test]
-    fn threat_selection_and_sneaking_boundaries() {
-        let p = DVec3::ZERO;
-        let wolf = |id, x| {
-            let e = Entity::new(id, WorldEntityKind::Mob(Wolf), DVec3::X * x, DVec3::ZERO);
-            (id, Wolf, e.ext_bounds())
-        };
-        let actors = [wolf(1, 5.), wolf(2, 3.)];
-        let mut player = crate::Player::new(DVec3::X * 10.);
-        assert_eq!(Threat::nearby(p, &player, &actors).unwrap().wolf, Some(2));
-        player.position.x = 7.;
-        assert!(matches!(
-            Threat::nearby(p, &player, &actors).unwrap().reaction(p),
-            Some(Reaction::Spook(Threat { wolf: None, .. }, _))
-        ));
-        player.set_creative(true);
-        assert!(Threat::nearby(p, &player, &actors).is_none());
-        player.set_creative(false);
-        player.crouched = true;
-        player.position.x = 3.;
-        assert!(matches!(
-            Threat::player(&player).reaction(p),
-            Some(Reaction::Spook(..))
-        ));
-        player.position.x = 2.99;
-        assert!(matches!(
-            Threat::player(&player).reaction(p),
-            Some(Reaction::Flee(_))
-        ));
-    }
-
-    #[test]
-    fn approaching_a_spooked_deer_triggers_flight_outside_seven_blocks() {
-        let mut world = World::new(112, crate::WorldType::Flat);
-        world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
-        let p = DVec3::new(4.5, 7., 8.5);
-        let mut entities = Entities::default();
-        let mut deer = Entity::new(1, WorldEntityKind::Mob(Deer), p, DVec3::ZERO);
-        deer.rng = JavaRandom::new(0);
-        entities.extra.push(deer);
-        let mut player = crate::Player::new(p + DVec3::X * 8.);
-        for yaw in [0., -30.] {
-            step(&mut entities, &mut world, &mut player);
-            assert!(matches!(entities.deer[&1].state, State::Spooked { .. }));
-            assert_eq!(entities.extra[0].state.head_yaw, yaw);
+    fn deer_threat_detection_and_flee_paths() {
+        {
+            let p = DVec3::ZERO;
+            let wolf = |id, x| {
+                let e = Entity::new(id, WorldEntityKind::Mob(Wolf), DVec3::X * x, DVec3::ZERO);
+                (id, Wolf, e.ext_bounds())
+            };
+            let actors = [wolf(1, 5.), wolf(2, 3.)];
+            let mut player = crate::Player::new(DVec3::X * 10.);
+            assert_eq!(Threat::nearby(p, &player, &actors).unwrap().wolf, Some(2));
+            player.position.x = 7.;
+            assert!(matches!(
+                Threat::nearby(p, &player, &actors).unwrap().reaction(p),
+                Some(Reaction::Spook(Threat { wolf: None, .. }, _))
+            ));
+            player.set_creative(true);
+            assert!(Threat::nearby(p, &player, &actors).is_none());
+            player.set_creative(false);
+            player.crouched = true;
+            player.position.x = 3.;
+            assert!(matches!(
+                Threat::player(&player).reaction(p),
+                Some(Reaction::Spook(..))
+            ));
+            player.position.x = 2.99;
+            assert!(matches!(
+                Threat::player(&player).reaction(p),
+                Some(Reaction::Flee(_))
+            ));
         }
-        player.position.x -= 0.25;
-        step(&mut entities, &mut world, &mut player);
-        assert!(matches!(entities.deer[&1].state, State::Fleeing { .. }));
-    }
-
-    #[test]
-    fn java_flee_path_and_first_bound() {
-        // MobDeer.tick, seed 0, player or wolf two blocks east on a flat grass plane.
-        let mut world = World::new(112, crate::WorldType::Flat);
-        for x in -1..=0 {
-            for z in 0..=1 {
-                world.ensure_chunk(ChunkPos { x, z }).unwrap();
-            }
-        }
-        let p = DVec3::new(4.5, 7., 8.5);
-        for wolf in [false, true] {
+        {
+            let mut world = World::new(112, crate::WorldType::Flat);
+            world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+            let p = DVec3::new(4.5, 7., 8.5);
             let mut entities = Entities::default();
             let mut deer = Entity::new(1, WorldEntityKind::Mob(Deer), p, DVec3::ZERO);
             deer.rng = JavaRandom::new(0);
             entities.extra.push(deer);
-            let mut player = crate::Player::new(p + DVec3::X * 2.);
-            if wolf {
-                let mut stationary =
-                    Entity::new(2, WorldEntityKind::Mob(Wolf), player.position, DVec3::ZERO);
-                stationary.original.insert("noAI".into(), Tag::Byte(1));
-                entities.extra.push(stationary);
-                player.position.x += 20.;
-            }
-            for tick in 1..=34 {
+            let mut player = crate::Player::new(p + DVec3::X * 8.);
+            for yaw in [0., -30.] {
                 step(&mut entities, &mut world, &mut player);
-                let deer = &entities.extra[0];
-                assert!(matches!(entities.deer[&1].state, State::Fleeing { .. }));
-                assert_eq!(deer.ground_path.is_empty(), tick < 32);
-                if tick == 33 {
-                    assert_eq!(deer.state.head_yaw, if wolf { 78.69006 } else { -60. });
+                assert!(matches!(entities.deer[&1].state, State::Spooked { .. }));
+                assert_eq!(entities.extra[0].state.head_yaw, yaw);
+            }
+            player.position.x -= 0.25;
+            step(&mut entities, &mut world, &mut player);
+            assert!(matches!(entities.deer[&1].state, State::Fleeing { .. }));
+        }
+        {
+            // MobDeer.tick, seed 0, player or wolf two blocks east on a flat grass plane.
+            let mut world = World::new(112, crate::WorldType::Flat);
+            for x in -1..=0 {
+                for z in 0..=1 {
+                    world.ensure_chunk(ChunkPos { x, z }).unwrap();
                 }
-                let expected = match tick {
-                    33 if wolf => DVec3::new(4.401942081749439, 7., 8.519612459465861),
-                    34 if wolf => DVec3::new(4.005199779267095, 7.35, 8.598964461463996),
-                    33 => DVec3::new(4.5865993574261665, 7., 8.549997240304947),
-                    34 => DVec3::new(4.8088729307885, 7.35, 8.88039345414621),
-                    _ => p,
-                };
-                assert!(
-                    deer.state.position.distance(expected) < 1e-6,
-                    "wolf={wolf} tick {tick}: {:?}",
-                    deer.state.position
-                );
+            }
+            let p = DVec3::new(4.5, 7., 8.5);
+            for wolf in [false, true] {
+                let mut entities = Entities::default();
+                let mut deer = Entity::new(1, WorldEntityKind::Mob(Deer), p, DVec3::ZERO);
+                deer.rng = JavaRandom::new(0);
+                entities.extra.push(deer);
+                let mut player = crate::Player::new(p + DVec3::X * 2.);
+                if wolf {
+                    let mut stationary =
+                        Entity::new(2, WorldEntityKind::Mob(Wolf), player.position, DVec3::ZERO);
+                    stationary.original.insert("noAI".into(), Tag::Byte(1));
+                    entities.extra.push(stationary);
+                    player.position.x += 20.;
+                }
+                for tick in 1..=34 {
+                    step(&mut entities, &mut world, &mut player);
+                    let deer = &entities.extra[0];
+                    assert!(matches!(entities.deer[&1].state, State::Fleeing { .. }));
+                    assert_eq!(deer.ground_path.is_empty(), tick < 32);
+                    if tick == 33 {
+                        assert_eq!(deer.state.head_yaw, if wolf { 78.69006 } else { -60. });
+                    }
+                    let expected = match tick {
+                        33 if wolf => DVec3::new(4.401942081749439, 7., 8.519612459465861),
+                        34 if wolf => DVec3::new(4.005199779267095, 7.35, 8.598964461463996),
+                        33 => DVec3::new(4.5865993574261665, 7., 8.549997240304947),
+                        34 => DVec3::new(4.8088729307885, 7.35, 8.88039345414621),
+                        _ => p,
+                    };
+                    assert!(
+                        deer.state.position.distance(expected) < 1e-6,
+                        "wolf={wolf} tick {tick}: {:?}",
+                        deer.state.position
+                    );
+                }
             }
         }
     }

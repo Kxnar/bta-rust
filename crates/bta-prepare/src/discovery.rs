@@ -463,10 +463,6 @@ mod tests {
             assert!(read_non_sensitive(Path::new(n)).is_err());
         }
         assert!(!is_sensitive_path(Path::new("patches/net.minecraft.json")));
-    }
-
-    #[test]
-    fn maven_paths() {
         let r = Path::new("/p");
         assert_eq!(
             maven_path(r, "com.google.code.gson:gson:2.10.1").unwrap(),
@@ -476,8 +472,7 @@ mod tests {
             maven_path(r, "com.mojang:minecraft:b1.7.3:client").unwrap(),
             Path::new("/p/libraries/com/mojang/minecraft/b1.7.3/minecraft-b1.7.3-client.jar")
         );
-        assert!(maven_path(r, "bad").is_none());
-        assert!(maven_path(r, "a:..:c").is_none());
+        assert!(maven_path(r, "bad").is_none() && maven_path(r, "a:..:c").is_none());
     }
 
     #[test]
@@ -532,16 +527,17 @@ mod tests {
         assert!(dest.join("level.dat").is_file());
         assert!(import_world(&d.worlds[0], &root.join("imported")).is_err());
         let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn explicit_instance_dir() {
-        let root = tmp("inst");
-        assert!(classify_explicit(&root).is_err());
-        std::fs::create_dir_all(root.join("jarmods")).unwrap();
-        std::fs::write(root.join("jarmods/bta.jar"), b"x").unwrap();
-        let s = classify_explicit(&root).unwrap();
-        assert_eq!(s.instance_dir.as_deref(), Some(root.as_path()));
-        let _ = std::fs::remove_dir_all(&root);
+        let inst_root = tmp("inst");
+        assert!(classify_explicit(&inst_root).is_err());
+        std::fs::create_dir_all(inst_root.join("jarmods")).unwrap();
+        std::fs::write(inst_root.join("jarmods/bta.jar"), b"x").unwrap();
+        assert_eq!(
+            classify_explicit(&inst_root)
+                .unwrap()
+                .instance_dir
+                .as_deref(),
+            Some(inst_root.as_path())
+        );
+        let _ = std::fs::remove_dir_all(&inst_root);
     }
 }

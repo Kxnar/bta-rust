@@ -613,191 +613,185 @@ mod tests {
     }
 
     #[test]
-    fn activator_smokes_even_when_the_item_callback_does_nothing() {
-        // RenderGlobal.levelEvent(2000) with Random(391), hashing all ten
-        // (x, y, z, xd, yd, zd) tuples as raw Java double bits.
-        let hashes = [
-            4509672481168728779_i64,
-            8645685503236879232,
-            2523165429830809076,
-            -6370200915183431250,
-            3508646790958520905,
-            2358296151358974424,
-        ];
-        let bow = Some(ItemStack::new(TOOL_BOW, 2));
-        for (dir, expected) in Direction::ALL.into_iter().zip(hashes) {
-            let (mut sim, p, _) = fixture(AIR, bow);
-            sim.world.set_block(p, ACTIVATOR, dir as u8 | 8);
-            sim.drop_rng.set_seed(391);
-            sim.fire_activator(p);
-            assert_eq!(sim.activator(p).unwrap().0[0], bow);
-            assert_eq!(sim.world.block(p.offset(dir)), AIR);
-            assert!(matches!(
-                sim.pending_world_sounds[..],
-                [SimEvent::WorldSound { key: "tile.activator.use", at, volume: 1., pitch: 1. }]
-                    if at == DVec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z))
-            ));
-            let events = sim.drain_particles();
-            assert_eq!(events.len(), 10);
-            let mut hash = 0_i64;
-            for event in events {
-                let ParticleKind::DirectionalSmoke { velocity } = event.kind else {
-                    panic!("unexpected {event:?}")
-                };
-                for v in event
-                    .position
-                    .to_array()
-                    .into_iter()
-                    .chain(velocity.to_array())
-                {
-                    hash = hash.wrapping_mul(31).wrapping_add(v.to_bits() as i64);
+    fn activator_smoke_controls_and_placement() {
+        {
+            // RenderGlobal.levelEvent(2000) with Random(391), hashing all ten
+            // (x, y, z, xd, yd, zd) tuples as raw Java double bits.
+            let hashes = [
+                4509672481168728779_i64,
+                8645685503236879232,
+                2523165429830809076,
+                -6370200915183431250,
+                3508646790958520905,
+                2358296151358974424,
+            ];
+            let bow = Some(ItemStack::new(TOOL_BOW, 2));
+            for (dir, expected) in Direction::ALL.into_iter().zip(hashes) {
+                let (mut sim, p, _) = fixture(AIR, bow);
+                sim.world.set_block(p, ACTIVATOR, dir as u8 | 8);
+                sim.drop_rng.set_seed(391);
+                sim.fire_activator(p);
+                assert_eq!(sim.activator(p).unwrap().0[0], bow);
+                assert_eq!(sim.world.block(p.offset(dir)), AIR);
+                assert!(matches!(
+                    sim.pending_world_sounds[..],
+                    [SimEvent::WorldSound { key: "tile.activator.use", at, volume: 1., pitch: 1. }]
+                        if at == DVec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z))
+                ));
+                let events = sim.drain_particles();
+                assert_eq!(events.len(), 10);
+                let mut hash = 0_i64;
+                for event in events {
+                    let ParticleKind::DirectionalSmoke { velocity } = event.kind else {
+                        panic!("unexpected {event:?}")
+                    };
+                    for v in event
+                        .position
+                        .to_array()
+                        .into_iter()
+                        .chain(velocity.to_array())
+                    {
+                        hash = hash.wrapping_mul(31).wrapping_add(v.to_bits() as i64);
+                    }
                 }
+                assert_eq!(hash, expected, "{dir:?}");
+                assert_eq!(sim.drop_rng.next_long(), 7219040166181765075);
             }
-            assert_eq!(hash, expected, "{dir:?}");
-            assert_eq!(sim.drop_rng.next_long(), 7219040166181765075);
         }
-    }
-
-    #[test]
-    fn activator_skips_smoke_for_empty_locked_and_mesh_branches() {
-        let bow = Some(ItemStack::new(TOOL_BOW, 2));
-        for (id, item, locked) in [(AIR, None, false), (601, bow, false), (AIR, bow, true)] {
-            let (mut sim, p, _) = fixture(id, item);
-            if locked {
-                let mut slots = [None; 9];
-                slots[0] = bow;
-                sim.world.set_container(
-                    p,
-                    Container::Activator {
-                        slots,
-                        stack_selector: 0,
-                        locked_slots: 1,
-                    },
+        {
+            let bow = Some(ItemStack::new(TOOL_BOW, 2));
+            for (id, item, locked) in [(AIR, None, false), (601, bow, false), (AIR, bow, true)] {
+                let (mut sim, p, _) = fixture(id, item);
+                if locked {
+                    let mut slots = [None; 9];
+                    slots[0] = bow;
+                    sim.world.set_container(
+                        p,
+                        Container::Activator {
+                            slots,
+                            stack_selector: 0,
+                            locked_slots: 1,
+                        },
+                    );
+                }
+                sim.fire_activator(p);
+                assert!(sim.drain_particles().is_empty());
+            }
+        }
+        {
+            for (id, block, data) in [
+                (90, 90, 4),
+                (470, 470, 8),
+                (480, 480, 16),
+                (510, 510, 4),
+                (512, 512, 4),
+                (530, 530, 1),
+                (570, 570, 4),
+                (632, 631, 0),
+                (850, 853, 0),
+                (824, 824, 80),
+            ] {
+                let (mut sim, p, q) = fixture(id, None);
+                sim.player.crouched = true;
+                sim.player.yaw = 180.;
+                sim.fire_activator(p);
+                assert_eq!(
+                    (sim.world.block(q), sim.world.meta(q)),
+                    (block, data),
+                    "control {id}"
                 );
+                assert_eq!(sim.activator(p).unwrap().1, 1);
             }
+        }
+        {
+            for (id, data) in [
+                (STONE, 0),
+                (DISPENSER, 4),
+                (520, 132),
+                (TORCH_COAL, 1),
+                (70, 5),
+            ] {
+                let (mut sim, p, q) = fixture(AIR, Some(ItemStack::new(id, 2)));
+                sim.world.blocks.palette.push(id);
+                sim.placement_rotation = Some([90., 60.]);
+                sim.fire_activator(p);
+                assert_eq!((sim.world.block(q), sim.world.meta(q)), (id, data));
+                assert_eq!(sim.activator(p).unwrap().0[0], Some(ItemStack::new(id, 1)));
+            }
+            let stack = Some(ItemStack::new(DIRT, 2));
+            let (mut sim, p, q) = fixture(STONE, stack);
             sim.fire_activator(p);
-            assert!(sim.drain_particles().is_empty());
+            assert_eq!(sim.world.block(q.offset(Direction::East)), AIR);
+            assert_eq!(sim.activator(p).unwrap().0[0], stack);
         }
     }
 
     #[test]
-    fn empty_activator_operates_controls_without_using_the_player() {
-        for (id, block, data) in [
-            (90, 90, 4),
-            (470, 470, 8),
-            (480, 480, 16),
-            (510, 510, 4),
-            (512, 512, 4),
-            (530, 530, 1),
-            (570, 570, 4),
-            (632, 631, 0),
-            (850, 853, 0),
-            (824, 824, 80),
-        ] {
-            let (mut sim, p, q) = fixture(id, None);
-            sim.player.crouched = true;
-            sim.player.yaw = 180.;
+    fn activator_buckets_filters_and_tools() {
+        {
+            let bucket = ItemStack::new(BUCKET_STEEL, 2);
+            let (mut sim, p, q) = fixture(FLUID_WATER_STILL, Some(bucket));
+            sim.toggle_activator_lock(p, 1);
+            sim.fire_activator(p);
+            let (slots, next) = sim.activator(p).unwrap();
+            assert_eq!(next, 2);
+            assert!(slots[1].is_none());
+            assert_eq!(slots[0].unwrap().count, 1);
+            assert_eq!(
+                slots[2],
+                ItemStack::new(BUCKET_STEEL, 1).filled_bucket("minecraft:water", 1)
+            );
+            assert_eq!(sim.world.block(q), AIR);
+            sim.fire_activator(p);
+            assert_eq!(sim.world.block(q), FLUID_WATER_FLOWING);
+            assert_eq!(
+                sim.activator(p).unwrap().0[2],
+                Some(ItemStack::new(BUCKET_STEEL, 1))
+            );
+        }
+        {
+            let (mut sim, p, q) = fixture(601, Some(ItemStack::new(STONE, 2)));
+            let (mut slots, _) = sim.activator(p).unwrap();
+            slots[2] = Some(ItemStack::new(DIRT, 2));
+            sim.world.set_container(
+                p,
+                Container::Activator {
+                    slots,
+                    stack_selector: 0,
+                    locked_slots: 2,
+                },
+            );
+            sim.fire_activator(p);
+            let (result, next) = sim.activator(p).unwrap();
+            assert_eq!(next, 2);
+            assert_eq!(result[0], slots[0]);
+            assert_eq!(result[2], Some(ItemStack::new(DIRT, 1)));
+            assert_eq!(
+                sim.world.container(q),
+                Some(Container::MeshGold { filter: result[2] })
+            );
+        }
+        {
+            let (mut sim, p, q) = fixture(AIR, Some(ItemStack::new(16487, 1)));
+            let sheep = sim.entities.spawn(
+                EntityKind::Passive(MobKind::Sheep),
+                effects::center(q),
+                DVec3::ZERO,
+            );
             sim.fire_activator(p);
             assert_eq!(
-                (sim.world.block(q), sim.world.meta(q)),
-                (block, data),
-                "control {id}"
+                sim.entities.actor(sheep).unwrap().data.get("Sheared"),
+                Some(&Tag::Byte(1))
             );
-            assert_eq!(sim.activator(p).unwrap().1, 1);
-        }
-    }
-
-    #[test]
-    fn activator_places_directly_and_does_not_overwrite_a_solid_target() {
-        for (id, data) in [
-            (STONE, 0),
-            (DISPENSER, 4),
-            (520, 132),
-            (TORCH_COAL, 1),
-            (70, 5),
-        ] {
-            let (mut sim, p, q) = fixture(AIR, Some(ItemStack::new(id, 2)));
-            sim.world.blocks.palette.push(id);
-            sim.placement_rotation = Some([90., 60.]);
+            assert_eq!(sim.activator(p).unwrap().0[0].unwrap().meta, 1);
+            let mut wand = ItemStack::new(SPAWNER_WAND, 1);
+            wand.data = ItemData::intern([("monster".into(), Tag::String("Cow".into()))].into());
+            let (mut sim, p, _) = fixture(AIR, Some(wand));
             sim.fire_activator(p);
-            assert_eq!((sim.world.block(q), sim.world.meta(q)), (id, data));
-            assert_eq!(sim.activator(p).unwrap().0[0], Some(ItemStack::new(id, 1)));
+            assert_eq!(sim.activator(p).unwrap().0[0], Some(wand));
+            let cow = sim.extended_entities().next().unwrap();
+            assert_eq!(cow.pose.kind, WorldEntityKind::Mob(MobSpecies::Cow));
+            assert_eq!(cow.pose.position, DVec3::new(8.6, 40.5, 8.5));
         }
-        let stack = Some(ItemStack::new(DIRT, 2));
-        let (mut sim, p, q) = fixture(STONE, stack);
-        sim.fire_activator(p);
-        assert_eq!(sim.world.block(q.offset(Direction::East)), AIR);
-        assert_eq!(sim.activator(p).unwrap().0[0], stack);
-    }
-
-    #[test]
-    fn activator_splits_bucket_into_first_unlocked_slot_and_can_pour_it() {
-        let bucket = ItemStack::new(BUCKET_STEEL, 2);
-        let (mut sim, p, q) = fixture(FLUID_WATER_STILL, Some(bucket));
-        sim.toggle_activator_lock(p, 1);
-        sim.fire_activator(p);
-        let (slots, next) = sim.activator(p).unwrap();
-        assert_eq!(next, 2);
-        assert!(slots[1].is_none());
-        assert_eq!(slots[0].unwrap().count, 1);
-        assert_eq!(
-            slots[2],
-            ItemStack::new(BUCKET_STEEL, 1).filled_bucket("minecraft:water", 1)
-        );
-        assert_eq!(sim.world.block(q), AIR);
-        sim.fire_activator(p);
-        assert_eq!(sim.world.block(q), FLUID_WATER_FLOWING);
-        assert_eq!(
-            sim.activator(p).unwrap().0[2],
-            Some(ItemStack::new(BUCKET_STEEL, 1))
-        );
-    }
-
-    #[test]
-    fn activator_uses_advanced_selector_for_gold_mesh_filter() {
-        let (mut sim, p, q) = fixture(601, Some(ItemStack::new(STONE, 2)));
-        let (mut slots, _) = sim.activator(p).unwrap();
-        slots[2] = Some(ItemStack::new(DIRT, 2));
-        sim.world.set_container(
-            p,
-            Container::Activator {
-                slots,
-                stack_selector: 0,
-                locked_slots: 2,
-            },
-        );
-        sim.fire_activator(p);
-        let (result, next) = sim.activator(p).unwrap();
-        assert_eq!(next, 2);
-        assert_eq!(result[0], slots[0]);
-        assert_eq!(result[2], Some(ItemStack::new(DIRT, 1)));
-        assert_eq!(
-            sim.world.container(q),
-            Some(Container::MeshGold { filter: result[2] })
-        );
-    }
-
-    #[test]
-    fn activator_shears_once_and_spawner_wand_retains_its_selection() {
-        let (mut sim, p, q) = fixture(AIR, Some(ItemStack::new(16487, 1)));
-        let sheep = sim.entities.spawn(
-            EntityKind::Passive(MobKind::Sheep),
-            effects::center(q),
-            DVec3::ZERO,
-        );
-        sim.fire_activator(p);
-        assert_eq!(
-            sim.entities.actor(sheep).unwrap().data.get("Sheared"),
-            Some(&Tag::Byte(1))
-        );
-        assert_eq!(sim.activator(p).unwrap().0[0].unwrap().meta, 1);
-        let mut wand = ItemStack::new(SPAWNER_WAND, 1);
-        wand.data = ItemData::intern([("monster".into(), Tag::String("Cow".into()))].into());
-        let (mut sim, p, _) = fixture(AIR, Some(wand));
-        sim.fire_activator(p);
-        assert_eq!(sim.activator(p).unwrap().0[0], Some(wand));
-        let cow = sim.extended_entities().next().unwrap();
-        assert_eq!(cow.pose.kind, WorldEntityKind::Mob(MobSpecies::Cow));
-        assert_eq!(cow.pose.position, DVec3::new(8.6, 40.5, 8.5));
     }
 }

@@ -255,18 +255,10 @@ mod tests {
         assert!(!wanted(
             "holidays/xmas/assets/minecraft/textures/block/chest.png"
         ));
-    }
-
-    #[test]
-    fn traversal_rejected() {
         assert!(safe_relative("assets/minecraft/x.png").is_some());
         for bad in ["../x", "a/../../x", "/etc/passwd", "a\\b", "", "a/./b"] {
             assert!(safe_relative(bad).is_none(), "{bad}");
         }
-    }
-
-    #[test]
-    fn extracts_filtered_entries() {
         let dir = std::env::temp_dir().join(format!("bta-prepare-extract-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();

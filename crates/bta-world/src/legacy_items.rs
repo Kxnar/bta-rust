@@ -155,83 +155,79 @@ mod tests {
 
     /// SAVE-02: `ItemStack.readFromNBT` expansion, block table and chests.
     #[test]
-    fn legacy_stacks_migrate_like_java() {
-        let read = |id, damage, version, expanded| {
-            stack(&tag(id, damage, version, expanded)).map(|s| (s.id, s.native_damage()))
-        };
-        // Unexpanded item IDs shift past the block table.
-        assert_eq!(read(256, 7, None, false), Some((16384, 7)));
-        // 19132 block IDs: simple, metadata-to-ID, leaves and double slabs.
-        assert_eq!(read(4, 0, None, false), Some((10, 0)));
-        assert_eq!(read(17, 1, None, false), Some((281, 0)));
-        assert_eq!(read(18, 9, None, false), Some((292, 8)));
-        assert_eq!(read(43, 2, None, false), Some((140, 1)));
-        assert_eq!(read(54, 0, None, false), Some((682, 0)));
-        assert_eq!(read(95, 0, None, false), None);
-        // Newer tags keep their block IDs.
-        assert_eq!(read(4, 3, Some(19133), true), Some((4, 3)));
-        assert_eq!(read(681, 5, Some(19135), true), Some((683, 5)));
-        assert_eq!(read(16384, 7, Some(19135), true), Some((16384, 7)));
-    }
-
-    /// SAVE-02: the five bucket items become one with a stored state.
-    #[test]
-    fn legacy_buckets_gain_their_state() {
-        for (id, state) in [
-            (16453, None),
-            (16454, Some("minecraft:water")),
-            (16455, Some("minecraft:lava")),
-            (16463, Some("minecraft:milk")),
-            (16516, Some("minecraft:icecream")),
-        ] {
-            let bucket = stack(&tag(id, 0, Some(19134), true)).unwrap();
-            assert_eq!(bucket.id, crate::ids::BUCKET_IRON);
-            let saved = Tag::Compound(crate::save_state::write_stack(bucket));
-            let data = saved.get("Data");
-            assert_eq!(data.and_then(|d| d.get_string("State")), state);
-            assert_eq!(
-                data.and_then(|d| d.get_int("Charges")),
-                state.is_some().then_some(1)
-            );
-            // The same ID in a current tag is left alone.
-            assert_eq!(stack(&tag(id, 0, Some(19135), true)).unwrap().id, id as u16);
+    fn legacy_item_and_bucket_migrations() {
+        {
+            let read = |id, damage, version, expanded| {
+                stack(&tag(id, damage, version, expanded)).map(|s| (s.id, s.native_damage()))
+            };
+            // Unexpanded item IDs shift past the block table.
+            assert_eq!(read(256, 7, None, false), Some((16384, 7)));
+            // 19132 block IDs: simple, metadata-to-ID, leaves and double slabs.
+            assert_eq!(read(4, 0, None, false), Some((10, 0)));
+            assert_eq!(read(17, 1, None, false), Some((281, 0)));
+            assert_eq!(read(18, 9, None, false), Some((292, 8)));
+            assert_eq!(read(43, 2, None, false), Some((140, 1)));
+            assert_eq!(read(54, 0, None, false), Some((682, 0)));
+            assert_eq!(read(95, 0, None, false), None);
+            // Newer tags keep their block IDs.
+            assert_eq!(read(4, 3, Some(19133), true), Some((4, 3)));
+            assert_eq!(read(681, 5, Some(19135), true), Some((683, 5)));
+            assert_eq!(read(16384, 7, Some(19135), true), Some((16384, 7)));
         }
-    }
-
-    /// SAVE-25: basket entries convert old buckets and nothing else.
-    #[test]
-    fn legacy_basket_buckets_convert() {
-        let entry = |id: i16, version: i32| {
-            Tag::compound([
-                ("id", Tag::Short(id)),
-                ("Damage", Tag::Short(0)),
-                ("Count", Tag::Short(1)),
-                ("Version", Tag::Int(version)),
-            ])
-        };
-        let mut tile = Compound::from([
-            ("id".into(), Tag::String("minecraft:basket".into())),
-            (
-                "Items".into(),
-                Tag::List {
-                    elem_tag: 10,
-                    items: vec![entry(16454, 19134), entry(17, 0), entry(16455, 19135)],
-                },
-            ),
-        ]);
-        convert_basket(&mut tile);
-        let tile = Tag::Compound(tile);
-        let items = tile.get_list("Items").unwrap();
-        assert_eq!(items[0].get_short("id"), Some(16562));
-        assert_eq!(
-            items[0].get("Data").unwrap().get_string("State"),
-            Some("minecraft:water")
-        );
-        assert_eq!(items[1], entry(17, 0));
-        assert_eq!(items[2], entry(16455, 19135));
-        let Some(Container::Basket { items }) = Container::decode(&tile) else {
-            panic!("basket");
-        };
-        assert_eq!(items[&(crate::ids::BUCKET_IRON, 0)], 1);
+        {
+            for (id, state) in [
+                (16453, None),
+                (16454, Some("minecraft:water")),
+                (16455, Some("minecraft:lava")),
+                (16463, Some("minecraft:milk")),
+                (16516, Some("minecraft:icecream")),
+            ] {
+                let bucket = stack(&tag(id, 0, Some(19134), true)).unwrap();
+                assert_eq!(bucket.id, crate::ids::BUCKET_IRON);
+                let saved = Tag::Compound(crate::save_state::write_stack(bucket));
+                let data = saved.get("Data");
+                assert_eq!(data.and_then(|d| d.get_string("State")), state);
+                assert_eq!(
+                    data.and_then(|d| d.get_int("Charges")),
+                    state.is_some().then_some(1)
+                );
+                // The same ID in a current tag is left alone.
+                assert_eq!(stack(&tag(id, 0, Some(19135), true)).unwrap().id, id as u16);
+            }
+        }
+        {
+            let entry = |id: i16, version: i32| {
+                Tag::compound([
+                    ("id", Tag::Short(id)),
+                    ("Damage", Tag::Short(0)),
+                    ("Count", Tag::Short(1)),
+                    ("Version", Tag::Int(version)),
+                ])
+            };
+            let mut tile = Compound::from([
+                ("id".into(), Tag::String("minecraft:basket".into())),
+                (
+                    "Items".into(),
+                    Tag::List {
+                        elem_tag: 10,
+                        items: vec![entry(16454, 19134), entry(17, 0), entry(16455, 19135)],
+                    },
+                ),
+            ]);
+            convert_basket(&mut tile);
+            let tile = Tag::Compound(tile);
+            let items = tile.get_list("Items").unwrap();
+            assert_eq!(items[0].get_short("id"), Some(16562));
+            assert_eq!(
+                items[0].get("Data").unwrap().get_string("State"),
+                Some("minecraft:water")
+            );
+            assert_eq!(items[1], entry(17, 0));
+            assert_eq!(items[2], entry(16455, 19135));
+            let Some(Container::Basket { items }) = Container::decode(&tile) else {
+                panic!("basket");
+            };
+            assert_eq!(items[&(crate::ids::BUCKET_IRON, 0)], 1);
+        }
     }
 }

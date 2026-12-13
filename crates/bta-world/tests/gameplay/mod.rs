@@ -144,6 +144,7 @@ fn registry() -> RegistryBundle {
     reg
 }
 #[test]
+#[ignore = "slow live JVM oracle; run with --ignored or gate.py --parity"]
 fn live_gameplay() {
     if !jar_present() {
         return;
@@ -829,6 +830,7 @@ fn progression_edge(row: &[&str], reg: &RegistryBundle) {
 }
 
 #[test]
+#[ignore = "slow live JVM oracle; run with --ignored or gate.py --parity"]
 fn live_gameplay_edges() {
     if !jar_present() {
         return;
@@ -879,6 +881,7 @@ fn live_gameplay_edges() {
 }
 
 #[test]
+#[ignore = "slow live JVM oracle; run with --ignored or gate.py --parity"]
 fn live_nether_seam_lighting() {
     if !jar_present() {
         return;

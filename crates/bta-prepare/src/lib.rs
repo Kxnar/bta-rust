@@ -392,14 +392,6 @@ mod tests {
         assert_eq!(cached_sha256(&dir, &f).unwrap(), want);
         assert!(dir.join("source-index.json").is_file());
         assert_eq!(cached_sha256(&dir, &f).unwrap(), want);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn invalid_cache_is_rejected() {
-        let dir = std::env::temp_dir().join(format!("bta-prepare-val-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
         assert!(validate_cache(&dir, "x").is_none());
         std::fs::write(dir.join(paths::READY_STAMP), "bogus").unwrap();
         assert!(validate_cache(&dir, "x").is_none());

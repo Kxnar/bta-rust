@@ -37,420 +37,402 @@ fn count(sim: &Sim, key: &str) -> i64 {
 }
 
 #[test]
-fn entering_nether_counts_each_player_tick() {
-    let mut registry = crate::inventory::fallback_registry();
-    registry.achievements = vec![achievement("enter_nether", None)];
-    let mut sim =
-        Sim::with_registry(World::new(555, WorldType::Nether), Arc::new(registry)).unwrap();
-    assert_eq!(count(&sim, "enter_nether"), 0);
-    sim.step(Default::default()).unwrap();
-    assert_eq!(count(&sim, "enter_nether"), 1);
-    sim.step(Default::default()).unwrap();
-    assert_eq!(count(&sim, "enter_nether"), 2);
-    assert_eq!(
-        sim.drain_achievement_toasts(),
-        ["minecraft:achievement/enter_nether"]
-    );
-}
-
-#[test]
-fn award_counts_each_eligible_callback_toasts_once_and_never_changes_score() {
-    let mut sim = setup(&[
-        ("open_inventory", None),
-        ("build_pickaxe", Some("open_inventory")),
-        ("build_better_pickaxe", Some("build_pickaxe")),
-    ]);
-    sim.player.score = 79;
-    let pickaxe = ItemStack::new(TOOL_PICKAXE_STONE, 1);
-
-    sim.receive_item(pickaxe, true);
-    assert_eq!(count(&sim, "build_pickaxe"), 0);
-    assert!(sim.drain_achievement_toasts().is_empty());
-
-    sim.restore_achievement_unlocks(["achievement/open_inventory"]);
-    assert_eq!(count(&sim, "open_inventory"), 1);
-    sim.receive_item(pickaxe, true);
-    assert_eq!(count(&sim, "build_pickaxe"), 1);
-    assert_eq!(count(&sim, "build_better_pickaxe"), 0);
-    sim.receive_item(pickaxe, true);
-    assert_eq!(count(&sim, "build_pickaxe"), 2);
-    assert_eq!(count(&sim, "build_better_pickaxe"), 1);
-    assert_eq!(
-        sim.drain_achievement_toasts(),
-        [
-            "minecraft:achievement/build_pickaxe",
-            "minecraft:achievement/build_better_pickaxe"
-        ]
-    );
-    assert_eq!(sim.player.score, 79);
-}
-
-#[test]
-fn collect_stone_checks_each_base_block_harvest_without_pickup() {
-    let mut sim = setup(&[("collect_stone", None)]);
-    let stones = [
-        (1, "stone"),
-        (2, "basalt"),
-        (4, "granite"),
-        (3, "limestone"),
-        (7, "permafrost"),
-    ];
-    for (id, name) in stones {
-        Arc::make_mut(&mut sim.registry).blocks.push(BlockDef {
-            id,
-            namespace_id: format!("minecraft:block/{name}"),
-            translation_key: String::new(),
-            hardness: 1.5,
-            blast_resistance: 10.,
-            light_block: 255,
-            light_emission: 0,
-            material: "stone".into(),
-            material_color: 0,
-            is_solid_render: true,
-            is_cube_shaped: true,
-            is_collidable: true,
-            is_translucent: false,
-            is_liquid: false,
-            is_replaceable: false,
-            friction: 0.6,
-            render_layer: 0,
-            bounds: [0., 0., 0., 1., 1., 1.],
-            particle_texture: None,
-            tint_source: String::new(),
-        });
-        sim.progress
-            .stats
-            .insert(format!("minecraft:block/{name}_stat_mined"), 0);
-    }
-    sim.picked_up_item(ItemStack::new(COBBLE_STONE, 1), true);
-    for (id, _) in stones {
-        assert_eq!(count(&sim, "collect_stone"), 0);
-        sim.harvested_block(id);
-    }
-    assert_eq!(count(&sim, "collect_stone"), 1);
-}
-
-#[test]
-fn steel_achievement_requires_a_crafting_or_entity_pickup_callback() {
-    let mut sim = setup(&[("obtain_steel", None)]);
-    let steel = ItemStack::new(16498, 3);
-    sim.smelted_item(steel);
-    assert_eq!(count(&sim, "obtain_steel"), 0);
-    sim.receive_item(steel, true);
-    assert_eq!(count(&sim, "obtain_steel"), 1);
-    sim.picked_up_item(steel, true);
-    assert_eq!(count(&sim, "obtain_steel"), 2);
-}
-
-#[test]
-fn minecart_award_uses_displacement_from_the_start_of_a_moving_ride() {
-    let mut sim = setup(&[("on_a_rail", None)]);
-    sim.receive_item(ItemStack::new(540, 1), true);
-    sim.player.position = DVec3::new(0.25, 14., 0.);
-    sim.mounted = Some(sim.entities.spawn_extended(
-        WorldEntityKind::Minecart,
-        sim.player.position,
-        DVec3::ZERO,
-    ));
-
-    sim.record_mounted_travel(sim.player.position, DVec3::new(0.75, 14., 0.));
-    sim.record_mounted_travel(sim.player.position, DVec3::new(999.99, 14., 0.));
-    assert_eq!(count(&sim, "on_a_rail"), 0);
-    sim.record_mounted_travel(sim.player.position, DVec3::new(1000., 14., 0.));
-    assert_eq!(count(&sim, "on_a_rail"), 1);
-    sim.end_riding();
-    sim.record_mounted_travel(sim.player.position, DVec3::new(1100., 14., 0.));
-    assert_eq!(count(&sim, "on_a_rail"), 1);
-}
-
-#[test]
-fn achievement_collection_needs_every_record_and_firefly_and_counts_completed_pickups() {
-    let mut sim = setup(&[
-        ("crush_blocks", None),
-        ("all_music_discs", None),
-        ("caught_em_all", None),
-        ("collect_pumice", None),
-    ]);
-    let ids = (16520..=16523).chain(18384..=18395);
-    for id in ids {
-        let namespace_id = format!("minecraft:item/{id}");
-        Arc::make_mut(&mut sim.registry).items.push(ItemDef {
-            id,
-            namespace_id: namespace_id.clone(),
-            translation_key: String::new(),
-            max_stack_size: 1,
-            max_damage: 0,
-            has_subtypes: false,
-            is_block_item: false,
-            block_id: None,
-            icon_texture: None,
-        });
-        sim.progress
-            .stats
-            .insert(format!("{namespace_id}_stat_picked_up"), 0);
-    }
-    for (ids, award) in [
-        (16520..=16523, "caught_em_all"),
-        (18384..=18395, "all_music_discs"),
-    ] {
-        for id in ids.clone() {
-            assert_eq!(count(&sim, award), 0);
-            sim.picked_up_item(ItemStack::new(id, 3), id != *ids.end());
-        }
-        assert_eq!(count(&sim, award), 0);
-        sim.picked_up_item(ItemStack::new(*ids.end(), 2), true);
-        assert_eq!(count(&sim, award), 1);
-        assert_eq!(
-            sim.stats()[&format!("minecraft:item/{}_stat_picked_up", ids.end())],
-            1
-        );
-    }
-    sim.picked_up_item(ItemStack::new(232, 1), true);
-    assert_eq!(count(&sim, "collect_pumice"), 0);
-    sim.picked_up_item(ItemStack::new(233, 1), true);
-    sim.picked_up_item(ItemStack::new(ICE, 1), true);
-    assert_eq!(count(&sim, "collect_pumice"), 1);
-    assert_eq!(count(&sim, "crush_blocks"), 1);
-}
-
-#[test]
-fn chainmail_and_mixed_armor_check_the_equipped_set_on_menu_slot_changes() {
-    let mut sim = setup(&[
-        ("repair_armor", None),
-        ("get_chainmail", Some("repair_armor")),
-        ("all_armor_types", None),
-    ]);
-    sim.receive_item(ItemStack::new(16430, 1), true);
-    assert_eq!(count(&sim, "repair_armor"), 1);
-    assert_eq!(count(&sim, "get_chainmail"), 0);
-    sim.player.armor = [16430, 16431, 16432, 16433].map(|id| Some(ItemStack::new(id, 1)));
-    sim.player.armor[0].as_mut().unwrap().meta = 1;
-    sim.armor_slot_changed();
-    assert_eq!(count(&sim, "get_chainmail"), 0);
-    sim.player.armor[0].as_mut().unwrap().meta = 0;
-    sim.armor_slot_changed();
-    assert_eq!(count(&sim, "get_chainmail"), 1);
-    sim.player.armor = [16426, QUIVER, 16436, 16441].map(|id| Some(ItemStack::new(id, 1)));
-    sim.armor_slot_changed();
-    assert_eq!(count(&sim, "all_armor_types"), 1);
-}
-
-#[test]
-fn nether_discovery_uses_chunk_biome_keys_only_on_its_hundred_tick_boundary() {
-    use bta_core::chunk::{ChunkData, ChunkSection};
-
-    let entries = [
-        ("sulfur_pools", "discover_sulfurpools"),
-        ("volcanic_islands", "discover_volcanicislands"),
-        ("crystal_plains", "discover_crystalforest"),
-        ("crystal_forest", "discover_crystalforest"),
-        ("old_world.desert", "discover_oldworld"),
-        ("old_world", "discover_oldworld"),
-    ];
-    for (biome, award) in entries {
-        let mut sim = setup(&[(award, None)]);
-        sim.player.position = DVec3::new(24.5, 12.0, 8.5);
-        let mut chunk = ChunkData {
-            x_pos: 1,
-            ..Default::default()
-        };
-        let mut section = ChunkSection::new(0);
-        section.set_biome(8, 12, 8, 2);
-        chunk.sections[0] = Some(Box::new(section));
-        chunk
-            .biome_registry
-            .insert(format!("minecraft:nether.{biome}"), 2);
-        sim.world.insert_chunk(chunk, false);
-        assert_eq!(
-            sim.world
-                .biome_at(BlockPos::from_coords(sim.player.position.to_array())),
-            Some(format!("minecraft:nether.{biome}").as_str())
-        );
-
-        sim.ticks = 100;
-        sim.record_nether_progress();
-        assert_eq!(count(&sim, award), 0);
-        sim.dimension = 1;
-        sim.ticks = 99;
-        sim.record_nether_progress();
-        assert_eq!(count(&sim, award), 0);
-        sim.ticks = 100;
-        sim.record_nether_progress();
-        assert_eq!(count(&sim, award), 1, "{biome}");
-    }
-}
-
-#[test]
-fn fast_travel_checks_strictly_over_eight_thousand_blocks_from_scaled_entry() {
-    let mut sim = setup(&[("fast_travel", None)]);
-    sim.record_dimension_transition(DVec3::new(0.75, 64., 0.));
-    sim.record_dimension_transition(DVec3::new(8000., 64., 0.));
-    assert_eq!(count(&sim, "fast_travel"), 0);
-    sim.record_dimension_transition(DVec3::new(16000.01, 64., 0.));
-    assert_eq!(count(&sim, "fast_travel"), 1);
-    sim.player.dead = true;
-    sim.record_dimension_transition(DVec3::new(25000., 64., 0.));
-    assert_eq!(count(&sim, "fast_travel"), 1);
-}
-
-#[test]
-fn acid_crafting_award_depends_on_the_recipe_and_not_the_output() {
-    let mut sim = setup(&[("acid_cobble_conversion", None)]);
-    let stone = ItemStack::new(STONE, 1);
-    sim.crafted_recipe(stone, false);
-    sim.smelted_item(stone);
-    assert_eq!(count(&sim, "acid_cobble_conversion"), 0);
-    sim.crafted_recipe(stone, true);
-    assert_eq!(count(&sim, "acid_cobble_conversion"), 1);
-}
-
-#[test]
-fn player_kills_count_non_monster_species_without_awarding_kill_enemy() {
-    use entities::MobSpecies::*;
-    let mut sim = setup(&[("kill_enemy", None)]);
-    sim.progress.stats.insert("minecraft:kills_mob".into(), 0);
-    sim.record_mob_kill(Ghast);
-    sim.record_mob_kill(Slime);
-    assert_eq!(count(&sim, "kill_enemy"), 0);
-    sim.record_mob_kill(Snowman);
-    assert_eq!(count(&sim, "kill_enemy"), 1);
-    assert_eq!(sim.stats()["minecraft:kills_mob"], 3);
-    assert_eq!(sim.player.score, 1400);
-}
-
-#[test]
-fn continuous_acid_contact_and_surface_water_have_distinct_achievement_triggers() {
-    let mut sim = setup(&[("acid_bath", None), ("swim_nether", None)]);
-    sim.player.movement_stats.acid = true;
-    for _ in 0..200 {
-        sim.record_player_movement();
-    }
-    assert_eq!(count(&sim, "acid_bath"), 0);
-    sim.record_player_movement();
-    assert_eq!(count(&sim, "acid_bath"), 1);
-    sim.player.movement_stats.acid = false;
-    sim.record_player_movement();
-    sim.player.movement_stats.acid = true;
-    sim.record_player_movement();
-    assert_eq!(count(&sim, "acid_bath"), 1);
-
-    sim.dimension = 1;
-    sim.player.movement_stats.delta = DVec3::new(0.01, 0., 0.);
-    sim.player.movement_stats.water = true;
-    sim.player.movement_stats.submerged = true;
-    sim.record_player_movement();
-    assert_eq!(count(&sim, "swim_nether"), 0);
-    sim.player.movement_stats.submerged = false;
-    sim.record_player_movement();
-    assert_eq!(count(&sim, "swim_nether"), 1);
-}
-
-#[test]
-fn pig_riding_award_uses_actual_ground_contact_after_falling_more_than_five_blocks() {
-    let mut sim = setup(&[("fly_pig", None)]);
-    sim.player.position = DVec3::new(8.5, 20., 8.5);
-    let pig = sim.entities.spawn(
-        EntityKind::Passive(entities::MobKind::Pig),
-        sim.player.position,
-        DVec3::ZERO,
-    );
-    sim.mounted = Some(pig);
-    for _ in 0..30 {
+fn achievements_core_collection_and_armor() {
+    {
+        let mut registry = crate::inventory::fallback_registry();
+        registry.achievements = vec![achievement("enter_nether", None)];
+        let mut sim =
+            Sim::with_registry(World::new(555, WorldType::Nether), Arc::new(registry)).unwrap();
+        assert_eq!(count(&sim, "enter_nether"), 0);
         sim.step(Default::default()).unwrap();
+        assert_eq!(count(&sim, "enter_nether"), 1);
+        sim.step(Default::default()).unwrap();
+        assert_eq!(count(&sim, "enter_nether"), 2);
+        assert_eq!(
+            sim.drain_achievement_toasts(),
+            ["minecraft:achievement/enter_nether"]
+        );
     }
-    assert_eq!(count(&sim, "fly_pig"), 1);
+    {
+        let mut sim = setup(&[
+            ("open_inventory", None),
+            ("build_pickaxe", Some("open_inventory")),
+            ("build_better_pickaxe", Some("build_pickaxe")),
+        ]);
+        sim.player.score = 79;
+        let pickaxe = ItemStack::new(TOOL_PICKAXE_STONE, 1);
+
+        sim.receive_item(pickaxe, true);
+        assert_eq!(count(&sim, "build_pickaxe"), 0);
+        assert!(sim.drain_achievement_toasts().is_empty());
+
+        sim.restore_achievement_unlocks(["achievement/open_inventory"]);
+        assert_eq!(count(&sim, "open_inventory"), 1);
+        sim.receive_item(pickaxe, true);
+        assert_eq!(count(&sim, "build_pickaxe"), 1);
+        assert_eq!(count(&sim, "build_better_pickaxe"), 0);
+        sim.receive_item(pickaxe, true);
+        assert_eq!(count(&sim, "build_pickaxe"), 2);
+        assert_eq!(count(&sim, "build_better_pickaxe"), 1);
+        assert_eq!(
+            sim.drain_achievement_toasts(),
+            [
+                "minecraft:achievement/build_pickaxe",
+                "minecraft:achievement/build_better_pickaxe"
+            ]
+        );
+        assert_eq!(sim.player.score, 79);
+    }
+    {
+        let mut sim = setup(&[("collect_stone", None)]);
+        let stones = [
+            (1, "stone"),
+            (2, "basalt"),
+            (4, "granite"),
+            (3, "limestone"),
+            (7, "permafrost"),
+        ];
+        for (id, name) in stones {
+            Arc::make_mut(&mut sim.registry).blocks.push(BlockDef {
+                id,
+                namespace_id: format!("minecraft:block/{name}"),
+                translation_key: String::new(),
+                hardness: 1.5,
+                blast_resistance: 10.,
+                light_block: 255,
+                light_emission: 0,
+                material: "stone".into(),
+                material_color: 0,
+                is_solid_render: true,
+                is_cube_shaped: true,
+                is_collidable: true,
+                is_translucent: false,
+                is_liquid: false,
+                is_replaceable: false,
+                friction: 0.6,
+                render_layer: 0,
+                bounds: [0., 0., 0., 1., 1., 1.],
+                particle_texture: None,
+                tint_source: String::new(),
+            });
+            sim.progress
+                .stats
+                .insert(format!("minecraft:block/{name}_stat_mined"), 0);
+        }
+        sim.picked_up_item(ItemStack::new(COBBLE_STONE, 1), true);
+        for (id, _) in stones {
+            assert_eq!(count(&sim, "collect_stone"), 0);
+            sim.harvested_block(id);
+        }
+        assert_eq!(count(&sim, "collect_stone"), 1);
+    }
+    {
+        let mut sim = setup(&[("obtain_steel", None)]);
+        let steel = ItemStack::new(16498, 3);
+        sim.smelted_item(steel);
+        assert_eq!(count(&sim, "obtain_steel"), 0);
+        sim.receive_item(steel, true);
+        assert_eq!(count(&sim, "obtain_steel"), 1);
+        sim.picked_up_item(steel, true);
+        assert_eq!(count(&sim, "obtain_steel"), 2);
+    }
+    {
+        let mut sim = setup(&[
+            ("crush_blocks", None),
+            ("all_music_discs", None),
+            ("caught_em_all", None),
+            ("collect_pumice", None),
+        ]);
+        let ids = (16520..=16523).chain(18384..=18395);
+        for id in ids {
+            let namespace_id = format!("minecraft:item/{id}");
+            Arc::make_mut(&mut sim.registry).items.push(ItemDef {
+                id,
+                namespace_id: namespace_id.clone(),
+                translation_key: String::new(),
+                max_stack_size: 1,
+                max_damage: 0,
+                has_subtypes: false,
+                is_block_item: false,
+                block_id: None,
+                icon_texture: None,
+            });
+            sim.progress
+                .stats
+                .insert(format!("{namespace_id}_stat_picked_up"), 0);
+        }
+        for (ids, award) in [
+            (16520..=16523, "caught_em_all"),
+            (18384..=18395, "all_music_discs"),
+        ] {
+            for id in ids.clone() {
+                assert_eq!(count(&sim, award), 0);
+                sim.picked_up_item(ItemStack::new(id, 3), id != *ids.end());
+            }
+            assert_eq!(count(&sim, award), 0);
+            sim.picked_up_item(ItemStack::new(*ids.end(), 2), true);
+            assert_eq!(count(&sim, award), 1);
+            assert_eq!(
+                sim.stats()[&format!("minecraft:item/{}_stat_picked_up", ids.end())],
+                1
+            );
+        }
+        sim.picked_up_item(ItemStack::new(232, 1), true);
+        assert_eq!(count(&sim, "collect_pumice"), 0);
+        sim.picked_up_item(ItemStack::new(233, 1), true);
+        sim.picked_up_item(ItemStack::new(ICE, 1), true);
+        assert_eq!(count(&sim, "collect_pumice"), 1);
+        assert_eq!(count(&sim, "crush_blocks"), 1);
+    }
+    {
+        let mut sim = setup(&[
+            ("repair_armor", None),
+            ("get_chainmail", Some("repair_armor")),
+            ("all_armor_types", None),
+        ]);
+        sim.receive_item(ItemStack::new(16430, 1), true);
+        assert_eq!(count(&sim, "repair_armor"), 1);
+        assert_eq!(count(&sim, "get_chainmail"), 0);
+        sim.player.armor = [16430, 16431, 16432, 16433].map(|id| Some(ItemStack::new(id, 1)));
+        sim.player.armor[0].as_mut().unwrap().meta = 1;
+        sim.armor_slot_changed();
+        assert_eq!(count(&sim, "get_chainmail"), 0);
+        sim.player.armor[0].as_mut().unwrap().meta = 0;
+        sim.armor_slot_changed();
+        assert_eq!(count(&sim, "get_chainmail"), 1);
+        sim.player.armor = [16426, QUIVER, 16436, 16441].map(|id| Some(ItemStack::new(id, 1)));
+        sim.armor_slot_changed();
+        assert_eq!(count(&sim, "all_armor_types"), 1);
+    }
 }
 
 #[test]
-fn acid_hardening_credits_only_a_recent_nearby_placement_in_this_dimension() {
-    use crate::bucket::BucketContent::{Acid, Water};
-    let mut sim = setup(&[
-        ("acid_stone_generation", None),
-        ("acid_sulfur_conversion", None),
-    ]);
-    let conversion = BlockPos { x: 8, y: 14, z: 8 };
-    let nearby = BlockPos {
-        x: conversion.x + 16,
-        ..conversion
-    };
-    sim.note_fluid_placement(Water, nearby);
-    sim.ticks = 240;
-    sim.record_acid_hardening(conversion, STONE);
-    sim.record_acid_hardening(conversion, SULFUR);
-    assert_eq!(count(&sim, "acid_stone_generation"), 0);
-    assert_eq!(count(&sim, "acid_sulfur_conversion"), 1);
-    sim.ticks += 1;
-    sim.record_acid_hardening(conversion, SULFUR);
-    assert_eq!(count(&sim, "acid_sulfur_conversion"), 1);
+fn achievements_travel_biomes_and_riding() {
+    {
+        let mut sim = setup(&[("on_a_rail", None)]);
+        sim.receive_item(ItemStack::new(540, 1), true);
+        sim.player.position = DVec3::new(0.25, 14., 0.);
+        sim.mounted = Some(sim.entities.spawn_extended(
+            WorldEntityKind::Minecart,
+            sim.player.position,
+            DVec3::ZERO,
+        ));
 
-    sim.note_fluid_placement(Acid, nearby);
-    sim.dimension = 1;
-    sim.record_acid_hardening(conversion, STONE);
-    assert_eq!(count(&sim, "acid_stone_generation"), 0);
-    sim.dimension = 0;
-    sim.record_acid_hardening(conversion, STONE);
-    assert_eq!(count(&sim, "acid_stone_generation"), 1);
-    sim.note_fluid_placement(
-        Acid,
-        BlockPos {
-            x: nearby.x + 1,
-            ..nearby
-        },
-    );
-    sim.record_acid_hardening(conversion, STONE);
-    assert_eq!(count(&sim, "acid_stone_generation"), 1);
+        sim.record_mounted_travel(sim.player.position, DVec3::new(0.75, 14., 0.));
+        sim.record_mounted_travel(sim.player.position, DVec3::new(999.99, 14., 0.));
+        assert_eq!(count(&sim, "on_a_rail"), 0);
+        sim.record_mounted_travel(sim.player.position, DVec3::new(1000., 14., 0.));
+        assert_eq!(count(&sim, "on_a_rail"), 1);
+        sim.end_riding();
+        sim.record_mounted_travel(sim.player.position, DVec3::new(1100., 14., 0.));
+        assert_eq!(count(&sim, "on_a_rail"), 1);
+    }
+    {
+        use bta_core::chunk::{ChunkData, ChunkSection};
+
+        let entries = [
+            ("sulfur_pools", "discover_sulfurpools"),
+            ("volcanic_islands", "discover_volcanicislands"),
+            ("crystal_plains", "discover_crystalforest"),
+            ("crystal_forest", "discover_crystalforest"),
+            ("old_world.desert", "discover_oldworld"),
+            ("old_world", "discover_oldworld"),
+        ];
+        for (biome, award) in entries {
+            let mut sim = setup(&[(award, None)]);
+            sim.player.position = DVec3::new(24.5, 12.0, 8.5);
+            let mut chunk = ChunkData {
+                x_pos: 1,
+                ..Default::default()
+            };
+            let mut section = ChunkSection::new(0);
+            section.set_biome(8, 12, 8, 2);
+            chunk.sections[0] = Some(Box::new(section));
+            chunk
+                .biome_registry
+                .insert(format!("minecraft:nether.{biome}"), 2);
+            sim.world.insert_chunk(chunk, false);
+            assert_eq!(
+                sim.world
+                    .biome_at(BlockPos::from_coords(sim.player.position.to_array())),
+                Some(format!("minecraft:nether.{biome}").as_str())
+            );
+
+            sim.ticks = 100;
+            sim.record_nether_progress();
+            assert_eq!(count(&sim, award), 0);
+            sim.dimension = 1;
+            sim.ticks = 99;
+            sim.record_nether_progress();
+            assert_eq!(count(&sim, award), 0);
+            sim.ticks = 100;
+            sim.record_nether_progress();
+            assert_eq!(count(&sim, award), 1, "{biome}");
+        }
+    }
+    {
+        let mut sim = setup(&[("fast_travel", None)]);
+        sim.record_dimension_transition(DVec3::new(0.75, 64., 0.));
+        sim.record_dimension_transition(DVec3::new(8000., 64., 0.));
+        assert_eq!(count(&sim, "fast_travel"), 0);
+        sim.record_dimension_transition(DVec3::new(16000.01, 64., 0.));
+        assert_eq!(count(&sim, "fast_travel"), 1);
+        sim.player.dead = true;
+        sim.record_dimension_transition(DVec3::new(25000., 64., 0.));
+        assert_eq!(count(&sim, "fast_travel"), 1);
+    }
+    {
+        let mut sim = setup(&[("fly_pig", None)]);
+        sim.player.position = DVec3::new(8.5, 20., 8.5);
+        let pig = sim.entities.spawn(
+            EntityKind::Passive(entities::MobKind::Pig),
+            sim.player.position,
+            DVec3::ZERO,
+        );
+        sim.mounted = Some(pig);
+        for _ in 0..30 {
+            sim.step(Default::default()).unwrap();
+        }
+        assert_eq!(count(&sim, "fly_pig"), 1);
+    }
+}
+
+#[test]
+fn achievements_acid_and_combat_encounters() {
+    {
+        let mut sim = setup(&[("acid_cobble_conversion", None)]);
+        let stone = ItemStack::new(STONE, 1);
+        sim.crafted_recipe(stone, false);
+        sim.smelted_item(stone);
+        assert_eq!(count(&sim, "acid_cobble_conversion"), 0);
+        sim.crafted_recipe(stone, true);
+        assert_eq!(count(&sim, "acid_cobble_conversion"), 1);
+    }
+    {
+        let mut sim = setup(&[("acid_bath", None), ("swim_nether", None)]);
+        sim.player.movement_stats.acid = true;
+        for _ in 0..200 {
+            sim.record_player_movement();
+        }
+        assert_eq!(count(&sim, "acid_bath"), 0);
+        sim.record_player_movement();
+        assert_eq!(count(&sim, "acid_bath"), 1);
+        sim.player.movement_stats.acid = false;
+        sim.record_player_movement();
+        sim.player.movement_stats.acid = true;
+        sim.record_player_movement();
+        assert_eq!(count(&sim, "acid_bath"), 1);
+
+        sim.dimension = 1;
+        sim.player.movement_stats.delta = DVec3::new(0.01, 0., 0.);
+        sim.player.movement_stats.water = true;
+        sim.player.movement_stats.submerged = true;
+        sim.record_player_movement();
+        assert_eq!(count(&sim, "swim_nether"), 0);
+        sim.player.movement_stats.submerged = false;
+        sim.record_player_movement();
+        assert_eq!(count(&sim, "swim_nether"), 1);
+    }
+    {
+        use crate::bucket::BucketContent::{Acid, Water};
+        let mut sim = setup(&[
+            ("acid_stone_generation", None),
+            ("acid_sulfur_conversion", None),
+        ]);
+        let conversion = BlockPos { x: 8, y: 14, z: 8 };
+        let nearby = BlockPos {
+            x: conversion.x + 16,
+            ..conversion
+        };
+        sim.note_fluid_placement(Water, nearby);
+        sim.ticks = 240;
+        sim.record_acid_hardening(conversion, STONE);
+        sim.record_acid_hardening(conversion, SULFUR);
+        assert_eq!(count(&sim, "acid_stone_generation"), 0);
+        assert_eq!(count(&sim, "acid_sulfur_conversion"), 1);
+        sim.ticks += 1;
+        sim.record_acid_hardening(conversion, SULFUR);
+        assert_eq!(count(&sim, "acid_sulfur_conversion"), 1);
+
+        sim.note_fluid_placement(Acid, nearby);
+        sim.dimension = 1;
+        sim.record_acid_hardening(conversion, STONE);
+        assert_eq!(count(&sim, "acid_stone_generation"), 0);
+        sim.dimension = 0;
+        sim.record_acid_hardening(conversion, STONE);
+        assert_eq!(count(&sim, "acid_stone_generation"), 1);
+        sim.note_fluid_placement(
+            Acid,
+            BlockPos {
+                x: nearby.x + 1,
+                ..nearby
+            },
+        );
+        sim.record_acid_hardening(conversion, STONE);
+        assert_eq!(count(&sim, "acid_stone_generation"), 1);
+    }
+    {
+        use entities::MobSpecies::*;
+        let mut sim = setup(&[("kill_enemy", None)]);
+        sim.progress.stats.insert("minecraft:kills_mob".into(), 0);
+        sim.record_mob_kill(Ghast);
+        sim.record_mob_kill(Slime);
+        assert_eq!(count(&sim, "kill_enemy"), 0);
+        sim.record_mob_kill(Snowman);
+        assert_eq!(count(&sim, "kill_enemy"), 1);
+        assert_eq!(sim.stats()["minecraft:kills_mob"], 3);
+        assert_eq!(sim.player.score, 1400);
+    }
+    {
+        use crate::entities::MobSpecies::{Cow, Deer, Zombie};
+        let mut sim = setup(&[]);
+        sim.player.set_creative(false);
+        let cow = "minecraft:encounter_minecraft_cow";
+        let deer = "minecraft:encounter_minecraft_deer";
+        let zombie = "minecraft:encounter_minecraft_zombie";
+        let snowman = "minecraft:encounter_minecraft_snowman";
+        for key in [cow, deer, zombie, snowman] {
+            sim.progress.stats.insert(key.into(), 0);
+        }
+
+        let pos = sim.player.position;
+        let target = WorldEntityKind::Mob(Cow);
+        let id = sim
+            .entities
+            .spawn_extended(target, pos + DVec3::X, DVec3::ZERO);
+        sim.entities
+            .spawn_extended(WorldEntityKind::Mob(Deer), pos + DVec3::Y * 3., DVec3::ZERO);
+        sim.entities
+            .spawn_extended(WorldEntityKind::Mob(Zombie), pos - DVec3::Z, DVec3::ZERO);
+        sim.record_contacts();
+        sim.record_contacts();
+        assert_eq!(sim.stats()[cow], 2);
+        assert_eq!(sim.stats()[deer], 0);
+        assert_eq!(sim.stats()[zombie], 2);
+        sim.attack_actor(id, target);
+        sim.attack_actor(id, target);
+        assert_eq!(sim.stats()[cow], 4);
+
+        sim.player.position += DVec3::X * 10.;
+        for i in 0..2 {
+            assert_eq!(hurt(&mut sim, Zombie, 2), i == 0);
+        }
+        hurt(&mut sim, Zombie, 0);
+        hurt(&mut sim, MobSpecies::Snowman, 0);
+        sim.record_contacts();
+        assert_eq!(sim.stats()[zombie], 4);
+        assert_eq!(sim.stats()[snowman], 1);
+        sim.player.set_creative(true);
+        hurt(&mut sim, Zombie, 2);
+        sim.record_contacts();
+        assert_eq!(sim.stats()[zombie], 4);
+    }
 }
 
 fn hurt(sim: &mut Sim, mob: MobSpecies, amount: i32) -> bool {
     let by = crate::player::Assailant::mob(mob, sim.player.position);
     sim.player
         .hurt(2, amount, entities::DamageType::Combat, Some(by))
-}
-
-#[test]
-fn encounters_count_each_player_contact_and_attack_before_hurt_cooldown() {
-    use crate::entities::MobSpecies::{Cow, Deer, Zombie};
-    let mut sim = setup(&[]);
-    sim.player.set_creative(false);
-    let cow = "minecraft:encounter_minecraft_cow";
-    let deer = "minecraft:encounter_minecraft_deer";
-    let zombie = "minecraft:encounter_minecraft_zombie";
-    let snowman = "minecraft:encounter_minecraft_snowman";
-    for key in [cow, deer, zombie, snowman] {
-        sim.progress.stats.insert(key.into(), 0);
-    }
-
-    let pos = sim.player.position;
-    let target = WorldEntityKind::Mob(Cow);
-    let id = sim
-        .entities
-        .spawn_extended(target, pos + DVec3::X, DVec3::ZERO);
-    sim.entities
-        .spawn_extended(WorldEntityKind::Mob(Deer), pos + DVec3::Y * 3., DVec3::ZERO);
-    sim.entities
-        .spawn_extended(WorldEntityKind::Mob(Zombie), pos - DVec3::Z, DVec3::ZERO);
-    sim.record_contacts();
-    sim.record_contacts();
-    assert_eq!(sim.stats()[cow], 2);
-    assert_eq!(sim.stats()[deer], 0);
-    assert_eq!(sim.stats()[zombie], 2);
-    sim.attack_actor(id, target);
-    sim.attack_actor(id, target);
-    assert_eq!(sim.stats()[cow], 4);
-
-    sim.player.position += DVec3::X * 10.;
-    for i in 0..2 {
-        assert_eq!(hurt(&mut sim, Zombie, 2), i == 0);
-    }
-    hurt(&mut sim, Zombie, 0);
-    hurt(&mut sim, MobSpecies::Snowman, 0);
-    sim.record_contacts();
-    assert_eq!(sim.stats()[zombie], 4);
-    assert_eq!(sim.stats()[snowman], 1);
-    sim.player.set_creative(true);
-    hurt(&mut sim, Zombie, 2);
-    sim.record_contacts();
-    assert_eq!(sim.stats()[zombie], 4);
 }
 
 fn stat(sim: &Sim, key: &str) -> i64 {
@@ -464,110 +446,104 @@ fn track(sim: &mut Sim, keys: &[&str]) {
 
 /// STAT-20: play time, jump, drop, death, damage taken and damage dealt.
 #[test]
-fn stat20_player_callbacks_feed_their_counters() {
-    let mut sim = setup(&[]);
-    track(
-        &mut sim,
-        &[
-            "minecraft:playtime",
-            "minecraft:jump",
-            "minecraft:drop",
-            "minecraft:deaths",
-            "minecraft:damage_taken",
-            "minecraft:damage_dealt",
-        ],
-    );
-    sim.step(Default::default()).unwrap();
-    sim.step(Default::default()).unwrap();
-    assert_eq!(stat(&sim, "minecraft:playtime"), 2);
-
-    sim.throw_player_stack(ItemStack::new(STONE, 1));
-    assert_eq!(stat(&sim, "minecraft:drop"), 1);
-
-    sim.player.stat_events.jumps = 1;
-    sim.player.damage(4);
-    sim.step(Default::default()).unwrap();
-    assert_eq!(stat(&sim, "minecraft:jump"), 1);
-    assert_eq!(stat(&sim, "minecraft:damage_taken"), 4);
-
-    sim.player.health = 0;
-    sim.player.dead = true;
-    sim.step(Default::default()).unwrap();
-    assert_eq!(stat(&sim, "minecraft:deaths"), 1);
-}
-
-/// STAT-21: placing, mining and breaking a tool.
-#[test]
-fn stat21_used_and_broken_item_counters() {
-    let mut sim = setup(&[]);
-    let pickaxe = sim
-        .registry
-        .items
-        .iter()
-        .find(|item| item.id == TOOL_PICKAXE_WOOD)
-        .map(|item| item.namespace_id.clone())
-        .unwrap_or_default();
-    if pickaxe.is_empty() {
-        return;
-    }
-    let used = format!("{pickaxe}_stat_used");
-    let broken = format!("{pickaxe}_stat_broken");
-    track(&mut sim, &[&used, &broken]);
-    sim.item_used(TOOL_PICKAXE_WOOD);
-    sim.item_broken(TOOL_PICKAXE_WOOD);
-    assert_eq!((stat(&sim, &used), stat(&sim, &broken)), (1, 1));
-}
-
-/// STAT-22: a furnace output moved into an empty inventory slot is a pickup.
-#[test]
-fn stat22_container_transfers_count_inventory_slot_sets() {
-    let mut sim = setup(&[]);
-    let name = sim
-        .registry
-        .items
-        .iter()
-        .find(|item| item.id == IRON_INGOT_FOR_TEST)
-        .map(|item| item.namespace_id.clone());
-    let Some(name) = name else { return };
-    let key = format!("{name}_stat_picked_up");
-    track(&mut sim, &[&key]);
-    let mut target = Some(ItemStack::new(IRON_INGOT_FOR_TEST, 3));
-    sim.transfer_slot(&mut target, None);
-    assert_eq!(stat(&sim, &key), 1);
-    assert!(target.is_none());
-}
-const IRON_INGOT_FOR_TEST: u16 = 16393;
-
-/// STAT-15: nineteen angry pigmen plus the checking one reach twenty.
-#[test]
-fn stat15_most_wanted_needs_twenty_pigmen_targeting_the_player() {
-    use entities::{MobSpecies, WorldEntityKind};
-    let mut sim = setup(&[
-        ("enter_nether", None),
-        ("most_wanted", Some("enter_nether")),
-    ]);
-    sim.restore_achievement_unlocks(["achievement/enter_nether"]);
-    sim.world.difficulty = 2;
-    let at = sim.player.position + DVec3::new(6., 0., 0.);
-    // Java ticks an entity only while every chunk within 32 blocks is loaded.
-    let center = BlockPos::from_coords(at.to_array()).chunk();
-    for x in center.x - 2..=center.x + 2 {
-        for z in center.z - 2..=center.z + 2 {
-            sim.world.ensure_chunk(ChunkPos { x, z }).unwrap();
-        }
-    }
-    for _ in 0..19 {
-        let id = sim.entities.spawn_extended(
-            WorldEntityKind::Mob(MobSpecies::ZombiePigman),
-            at,
-            DVec3::ZERO,
+fn stat_counters_and_most_wanted() {
+    {
+        let mut sim = setup(&[]);
+        track(
+            &mut sim,
+            &[
+                "minecraft:playtime",
+                "minecraft:jump",
+                "minecraft:drop",
+                "minecraft:deaths",
+                "minecraft:damage_taken",
+                "minecraft:damage_dealt",
+            ],
         );
-        sim.entities
-            .actor(id)
-            .unwrap()
-            .data
-            .insert("Anger".into(), bta_core::nbt::NbtTag::Short(400));
+        sim.step(Default::default()).unwrap();
+        sim.step(Default::default()).unwrap();
+        assert_eq!(stat(&sim, "minecraft:playtime"), 2);
+
+        sim.throw_player_stack(ItemStack::new(STONE, 1));
+        assert_eq!(stat(&sim, "minecraft:drop"), 1);
+
+        sim.player.stat_events.jumps = 1;
+        sim.player.damage(4);
+        sim.step(Default::default()).unwrap();
+        assert_eq!(stat(&sim, "minecraft:jump"), 1);
+        assert_eq!(stat(&sim, "minecraft:damage_taken"), 4);
+
+        sim.player.health = 0;
+        sim.player.dead = true;
+        sim.step(Default::default()).unwrap();
+        assert_eq!(stat(&sim, "minecraft:deaths"), 1);
     }
-    sim.step(Default::default()).unwrap();
-    assert_eq!(count(&sim, "most_wanted"), 1);
+    {
+        let mut sim = setup(&[]);
+        let pickaxe = sim
+            .registry
+            .items
+            .iter()
+            .find(|item| item.id == TOOL_PICKAXE_WOOD)
+            .map(|item| item.namespace_id.clone())
+            .unwrap_or_default();
+        if pickaxe.is_empty() {
+            return;
+        }
+        let used = format!("{pickaxe}_stat_used");
+        let broken = format!("{pickaxe}_stat_broken");
+        track(&mut sim, &[&used, &broken]);
+        sim.item_used(TOOL_PICKAXE_WOOD);
+        sim.item_broken(TOOL_PICKAXE_WOOD);
+        assert_eq!((stat(&sim, &used), stat(&sim, &broken)), (1, 1));
+    }
+    {
+        let mut sim = setup(&[]);
+        let name = sim
+            .registry
+            .items
+            .iter()
+            .find(|item| item.id == IRON_INGOT_FOR_TEST)
+            .map(|item| item.namespace_id.clone());
+        let Some(name) = name else { return };
+        let key = format!("{name}_stat_picked_up");
+        track(&mut sim, &[&key]);
+        let mut target = Some(ItemStack::new(IRON_INGOT_FOR_TEST, 3));
+        sim.transfer_slot(&mut target, None);
+        assert_eq!(stat(&sim, &key), 1);
+        assert!(target.is_none());
+    }
+    {
+        use entities::{MobSpecies, WorldEntityKind};
+        let mut sim = setup(&[
+            ("enter_nether", None),
+            ("most_wanted", Some("enter_nether")),
+        ]);
+        sim.restore_achievement_unlocks(["achievement/enter_nether"]);
+        sim.world.difficulty = 2;
+        let at = sim.player.position + DVec3::new(6., 0., 0.);
+        // Java ticks an entity only while every chunk within 32 blocks is loaded.
+        let center = BlockPos::from_coords(at.to_array()).chunk();
+        for x in center.x - 2..=center.x + 2 {
+            for z in center.z - 2..=center.z + 2 {
+                sim.world.ensure_chunk(ChunkPos { x, z }).unwrap();
+            }
+        }
+        for _ in 0..19 {
+            let id = sim.entities.spawn_extended(
+                WorldEntityKind::Mob(MobSpecies::ZombiePigman),
+                at,
+                DVec3::ZERO,
+            );
+            sim.entities
+                .actor(id)
+                .unwrap()
+                .data
+                .insert("Anger".into(), bta_core::nbt::NbtTag::Short(400));
+        }
+        sim.step(Default::default()).unwrap();
+        assert_eq!(count(&sim, "most_wanted"), 1);
+    }
 }
+
+const IRON_INGOT_FOR_TEST: u16 = 16393;

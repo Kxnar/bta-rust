@@ -303,58 +303,58 @@ mod tests {
     use bta_world::WorldType;
 
     #[test]
-    fn spiral_is_nearest_first_and_complete() {
-        let s = spiral(3);
-        assert_eq!(s.len(), 49);
-        assert_eq!(s[0], (0, 0));
-        assert!(s[1..5].iter().all(|&(x, z)| x.abs() + z.abs() == 1));
-        let d: Vec<i32> = s.iter().map(|&(x, z)| x * x + z * z).collect();
-        assert!(d.windows(2).all(|w| w[0] <= w[1]));
-    }
-
-    #[test]
-    fn streams_and_unloads_matching_sync_generation() {
-        let dir = crate::scenario::TempDir::new("stream-test").unwrap();
-        let save = dir.path().join("world");
-        let world = World::create_new(&save, "s", 7, WorldType::Flat).unwrap();
-        let mut sim = Sim::new(world).unwrap();
-        let mut s = ChunkStreamer::new(&sim.world, Some(&save), 2).unwrap();
-        s.flush(&mut sim, 3).unwrap();
-        assert!(sim.world.loaded_chunks().count() >= 49);
-        // Live updates converge without exceeding the per-frame budget.
-        sim.player.position.x += 16.0 * 8.0;
-        let start = std::time::Instant::now();
-        loop {
-            let before = s.total_inserted;
-            let st = s.update(&mut sim, 3, 4).unwrap();
-            assert!(s.total_inserted - before <= 4);
-            if s.missing(&sim.world, player_chunk(&sim)).next().is_none() {
-                break;
-            }
-            assert!(
-                start.elapsed().as_secs() < 60,
-                "streaming did not converge: {st:?}"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(1));
+    fn spiral_and_streaming_sync_generation() {
+        {
+            let s = spiral(3);
+            assert_eq!(s.len(), 49);
+            assert_eq!(s[0], (0, 0));
+            assert!(s[1..5].iter().all(|&(x, z)| x.abs() + z.abs() == 1));
+            let d: Vec<i32> = s.iter().map(|&(x, z)| x * x + z * z).collect();
+            assert!(d.windows(2).all(|w| w[0] <= w[1]));
         }
-        // Chunks far behind the player were evicted (radius 3 + margin 2).
-        let c = player_chunk(&sim);
-        assert!(
-            sim.world
-                .loaded_chunks()
-                .all(|p| (p.x - c.x).abs().max((p.z - c.z).abs()) <= 5)
-        );
-        // Same terrain as direct generation.
-        let p = ChunkPos { x: c.x + 2, z: c.z };
-        let mut direct = Sim::new(World::new(7, WorldType::Flat)).unwrap().world;
-        direct.ensure_chunk(p).unwrap();
-        for y in 0..8 {
-            let b = bta_world::BlockPos {
-                x: p.x * 16 + 3,
-                y,
-                z: p.z * 16 + 5,
-            };
-            assert_eq!(sim.world.block(b), direct.block(b));
+        {
+            let dir = crate::scenario::TempDir::new("stream-test").unwrap();
+            let save = dir.path().join("world");
+            let world = World::create_new(&save, "s", 7, WorldType::Flat).unwrap();
+            let mut sim = Sim::new(world).unwrap();
+            let mut s = ChunkStreamer::new(&sim.world, Some(&save), 2).unwrap();
+            s.flush(&mut sim, 3).unwrap();
+            assert!(sim.world.loaded_chunks().count() >= 49);
+            // Live updates converge without exceeding the per-frame budget.
+            sim.player.position.x += 16.0 * 8.0;
+            let start = std::time::Instant::now();
+            loop {
+                let before = s.total_inserted;
+                let st = s.update(&mut sim, 3, 4).unwrap();
+                assert!(s.total_inserted - before <= 4);
+                if s.missing(&sim.world, player_chunk(&sim)).next().is_none() {
+                    break;
+                }
+                assert!(
+                    start.elapsed().as_secs() < 60,
+                    "streaming did not converge: {st:?}"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            // Chunks far behind the player were evicted (radius 3 + margin 2).
+            let c = player_chunk(&sim);
+            assert!(
+                sim.world
+                    .loaded_chunks()
+                    .all(|p| (p.x - c.x).abs().max((p.z - c.z).abs()) <= 5)
+            );
+            // Same terrain as direct generation.
+            let p = ChunkPos { x: c.x + 2, z: c.z };
+            let mut direct = Sim::new(World::new(7, WorldType::Flat)).unwrap().world;
+            direct.ensure_chunk(p).unwrap();
+            for y in 0..8 {
+                let b = bta_world::BlockPos {
+                    x: p.x * 16 + 3,
+                    y,
+                    z: p.z * 16 + 5,
+                };
+                assert_eq!(sim.world.block(b), direct.block(b));
+            }
         }
     }
 }

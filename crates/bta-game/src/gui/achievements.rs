@@ -607,66 +607,66 @@ mod tests {
     }
 
     #[test]
-    fn achievement_wheel_and_hidden_endpoints() {
-        let mut view = AchievementView {
-            zoom: 1.,
-            ..Default::default()
-        };
-        view.wheel(1.);
-        assert_eq!(view.zoom, 1.1);
-        view.wheel(-1.);
-        assert_eq!(view.zoom, 1.);
-        view.wheel(15.);
-        assert_eq!(view.zoom, 2.);
-        view.wheel(-30.);
-        assert_eq!(view.zoom, 0.5);
-        let mut stats = Achievements::default();
-        let mut secret = ach("secret", None);
-        secret.is_secret = true;
-        assert!(stats.hidden(&secret));
-        stats.unlocked.insert(secret.key.clone());
-        assert!(!stats.hidden(&secret));
-    }
-
-    #[test]
-    fn sim_unlocks_mirror_and_persist() {
-        let reg = RegistryBundle {
-            achievements: vec![
-                ach("achievement/open_inventory", None),
-                ach("achievement/mine_wood", Some("achievement/open_inventory")),
-            ],
-            ..Default::default()
-        };
-        let path = std::env::temp_dir().join(format!("bta-ach-{}.json", std::process::id()));
-        let mut a = Achievements::load(path.clone());
-        assert_eq!(
-            a.sync_from_sim(
-                &reg,
-                ["achievement/open_inventory", "achievement/mine_wood"],
-                true
-            )
-            .len(),
-            2
-        );
-        assert!(a.current_toast().is_some());
-        let back = Achievements::load(path.clone());
-        assert_eq!(back.unlocked.len(), 2);
-        let _ = std::fs::remove_file(path);
-        assert!(toast_slide(TOAST_SECONDS / 2.0) < 1e-6);
-        // Simulation unlocks mirror in by id, ignoring parents.
-        let mut reg2 = reg.clone();
-        reg2.achievements[1].id = "minecraft:mine_wood".into();
-        let mut b = Achievements::default();
-        assert_eq!(
-            b.sync_from_sim(&reg2, ["minecraft:mine_wood"], true),
-            vec!["achievement/mine_wood".to_string()]
-        );
-        assert!(b.is_unlocked("achievement/mine_wood"));
-        assert!(b.current_toast().is_some());
-        assert!(
-            b.sync_from_sim(&reg2, ["minecraft:mine_wood"], true)
-                .is_empty()
-        );
-        assert!((toast_slide(0.0) - 1.0).abs() < 1e-6);
+    fn achievements_wheel_unlocks_and_persistence() {
+        {
+            let mut view = AchievementView {
+                zoom: 1.,
+                ..Default::default()
+            };
+            view.wheel(1.);
+            assert_eq!(view.zoom, 1.1);
+            view.wheel(-1.);
+            assert_eq!(view.zoom, 1.);
+            view.wheel(15.);
+            assert_eq!(view.zoom, 2.);
+            view.wheel(-30.);
+            assert_eq!(view.zoom, 0.5);
+            let mut stats = Achievements::default();
+            let mut secret = ach("secret", None);
+            secret.is_secret = true;
+            assert!(stats.hidden(&secret));
+            stats.unlocked.insert(secret.key.clone());
+            assert!(!stats.hidden(&secret));
+        }
+        {
+            let reg = RegistryBundle {
+                achievements: vec![
+                    ach("achievement/open_inventory", None),
+                    ach("achievement/mine_wood", Some("achievement/open_inventory")),
+                ],
+                ..Default::default()
+            };
+            let path = std::env::temp_dir().join(format!("bta-ach-{}.json", std::process::id()));
+            let mut a = Achievements::load(path.clone());
+            assert_eq!(
+                a.sync_from_sim(
+                    &reg,
+                    ["achievement/open_inventory", "achievement/mine_wood"],
+                    true
+                )
+                .len(),
+                2
+            );
+            assert!(a.current_toast().is_some());
+            let back = Achievements::load(path.clone());
+            assert_eq!(back.unlocked.len(), 2);
+            let _ = std::fs::remove_file(path);
+            assert!(toast_slide(TOAST_SECONDS / 2.0) < 1e-6);
+            // Simulation unlocks mirror in by id, ignoring parents.
+            let mut reg2 = reg.clone();
+            reg2.achievements[1].id = "minecraft:mine_wood".into();
+            let mut b = Achievements::default();
+            assert_eq!(
+                b.sync_from_sim(&reg2, ["minecraft:mine_wood"], true),
+                vec!["achievement/mine_wood".to_string()]
+            );
+            assert!(b.is_unlocked("achievement/mine_wood"));
+            assert!(b.current_toast().is_some());
+            assert!(
+                b.sync_from_sim(&reg2, ["minecraft:mine_wood"], true)
+                    .is_empty()
+            );
+            assert!((toast_slide(0.0) - 1.0).abs() < 1e-6);
+        }
     }
 }

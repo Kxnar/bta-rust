@@ -168,72 +168,70 @@ mod tests {
     use crate::scenario::TempDir;
 
     #[test]
-    fn entry_has_required_keys() {
-        let entry = desktop_entry(Path::new("/home/u/.local/bin/bta-rust"));
-        assert!(entry.starts_with("[Desktop Entry]\n"));
-        assert!(entry.contains("\nType=Application\n"));
-        assert!(entry.contains("\nName=Better than Adventure! (Rust)\n"));
-        assert!(entry.contains("\nExec=/home/u/.local/bin/bta-rust launcher\n"));
-        assert!(entry.contains("\nCategories=Game;\n"));
-        assert!(entry.contains("\nTerminal=false\n"));
-    }
-
-    #[test]
-    fn exec_paths_are_quoted() {
-        assert_eq!(quote_exec_arg("/usr/bin/bta-rust"), "/usr/bin/bta-rust");
-        assert_eq!(quote_exec_arg("/opt/My Games/bta"), "\"/opt/My Games/bta\"");
-        assert_eq!(quote_exec_arg("/opt/a$b"), "\"/opt/a\\\\$b\"");
-        assert_eq!(quote_exec_arg("/opt/100%"), "/opt/100%%");
-    }
-
-    #[test]
-    fn install_into_temp_dirs() {
-        let dir = TempDir::new("desktop").unwrap();
-        let exec = dir.path().join("target/bta-rust");
-        std::fs::create_dir_all(exec.parent().unwrap()).unwrap();
-        std::fs::write(&exec, b"#!/bin/sh\n").unwrap();
-        let install = DesktopInstall {
-            exec: exec.clone(),
-            applications_dir: dir.path().join("share/applications"),
-            bin_dir: Some(dir.path().join("bin")),
-            dry_run: true,
-        };
-        let planned = install.install().unwrap();
-        assert!(!planned.desktop_file.exists(), "dry run must not write");
-        assert!(!dir.path().join("bin").exists());
-
-        let report = DesktopInstall {
-            dry_run: false,
-            ..install.clone()
+    fn desktop_entry_quoting_and_install() {
+        {
+            let entry = desktop_entry(Path::new("/home/u/.local/bin/bta-rust"));
+            assert!(entry.starts_with("[Desktop Entry]\n"));
+            assert!(entry.contains("\nType=Application\n"));
+            assert!(entry.contains("\nName=Better than Adventure! (Rust)\n"));
+            assert!(entry.contains("\nExec=/home/u/.local/bin/bta-rust launcher\n"));
+            assert!(entry.contains("\nCategories=Game;\n"));
+            assert!(entry.contains("\nTerminal=false\n"));
         }
-        .install()
-        .unwrap();
-        let written = std::fs::read_to_string(&report.desktop_file).unwrap();
-        assert_eq!(written, planned.contents);
-        let link = dir.path().join("bin/bta-rust");
-        assert_eq!(std::fs::read_link(&link).unwrap(), exec);
-        assert!(written.contains(&format!("Exec={} launcher", link.display())));
-        // Reinstalling is idempotent.
-        DesktopInstall {
-            dry_run: false,
-            ..install
+        {
+            assert_eq!(quote_exec_arg("/usr/bin/bta-rust"), "/usr/bin/bta-rust");
+            assert_eq!(quote_exec_arg("/opt/My Games/bta"), "\"/opt/My Games/bta\"");
+            assert_eq!(quote_exec_arg("/opt/a$b"), "\"/opt/a\\\\$b\"");
+            assert_eq!(quote_exec_arg("/opt/100%"), "/opt/100%%");
         }
-        .install()
-        .unwrap();
+        {
+            let dir = TempDir::new("desktop").unwrap();
+            let exec = dir.path().join("target/bta-rust");
+            std::fs::create_dir_all(exec.parent().unwrap()).unwrap();
+            std::fs::write(&exec, b"#!/bin/sh\n").unwrap();
+            let install = DesktopInstall {
+                exec: exec.clone(),
+                applications_dir: dir.path().join("share/applications"),
+                bin_dir: Some(dir.path().join("bin")),
+                dry_run: true,
+            };
+            let planned = install.install().unwrap();
+            assert!(!planned.desktop_file.exists(), "dry run must not write");
+            assert!(!dir.path().join("bin").exists());
 
-        // A regular file at the symlink location is never replaced.
-        let blocked = DesktopInstall {
-            exec,
-            applications_dir: dir.path().join("apps2"),
-            bin_dir: Some(dir.path().join("bin2")),
-            dry_run: false,
-        };
-        std::fs::create_dir_all(dir.path().join("bin2")).unwrap();
-        std::fs::write(dir.path().join("bin2/bta-rust"), b"keep").unwrap();
-        assert!(blocked.install().is_err());
-        assert_eq!(
-            std::fs::read(dir.path().join("bin2/bta-rust")).unwrap(),
-            b"keep"
-        );
+            let report = DesktopInstall {
+                dry_run: false,
+                ..install.clone()
+            }
+            .install()
+            .unwrap();
+            let written = std::fs::read_to_string(&report.desktop_file).unwrap();
+            assert_eq!(written, planned.contents);
+            let link = dir.path().join("bin/bta-rust");
+            assert_eq!(std::fs::read_link(&link).unwrap(), exec);
+            assert!(written.contains(&format!("Exec={} launcher", link.display())));
+            // Reinstalling is idempotent.
+            DesktopInstall {
+                dry_run: false,
+                ..install
+            }
+            .install()
+            .unwrap();
+
+            // A regular file at the symlink location is never replaced.
+            let blocked = DesktopInstall {
+                exec,
+                applications_dir: dir.path().join("apps2"),
+                bin_dir: Some(dir.path().join("bin2")),
+                dry_run: false,
+            };
+            std::fs::create_dir_all(dir.path().join("bin2")).unwrap();
+            std::fs::write(dir.path().join("bin2/bta-rust"), b"keep").unwrap();
+            assert!(blocked.install().is_err());
+            assert_eq!(
+                std::fs::read(dir.path().join("bin2/bta-rust")).unwrap(),
+                b"keep"
+            );
+        }
     }
 }

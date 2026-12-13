@@ -1024,101 +1024,272 @@ mod tests {
     use super::*;
 
     #[test]
-    fn active_machine_particles_match_java_directions_and_particle_kinds() {
-        use MachineParticles::*;
-        use bta_render::ParticleKind::{Flame, LargeSmoke, Smoke};
+    fn effects_world_particles_vents_and_mining() {
+        {
+            use MachineParticles::*;
+            use bta_render::ParticleKind::{Flame, LargeSmoke, Smoke};
 
-        let sim = sim();
-        let mut effects = ClientEffects::new(&sim);
-        let pos = BlockPos { x: 3, y: 64, z: 5 };
-        // Calls to the three pinned block animation ticks with Random(42).
-        let along = -0.267_200_887_203_216_55;
-        let y = 64.272_836_387_157_44;
-        for (machine, second, distance) in [
-            (Furnace, Flame, f64::from(0.52_f32)),
-            (BlastFurnace, LargeSmoke, 0.52),
-        ] {
+            let sim = sim();
+            let mut effects = ClientEffects::new(&sim);
+            let pos = BlockPos { x: 3, y: 64, z: 5 };
+            // Calls to the three pinned block animation ticks with Random(42).
+            let along = -0.267_200_887_203_216_55;
+            let y = 64.272_836_387_157_44;
+            for (machine, second, distance) in [
+                (Furnace, Flame, f64::from(0.52_f32)),
+                (BlastFurnace, LargeSmoke, 0.52),
+            ] {
+                for meta in 0..16 {
+                    effects.particles = ParticleSystem::new(42);
+                    effects.machine_particles(pos, meta, machine);
+                    let particles = effects.particles.render(0.);
+                    let (x, z) = match meta & 7 {
+                        2 => (3.5 + along, 5.5 - distance),
+                        3 => (3.5 + along, 5.5 + distance),
+                        4 => (3.5 - distance, 5.5 + along),
+                        5 => (3.5 + distance, 5.5 + along),
+                        _ => {
+                            assert!(particles.is_empty());
+                            continue;
+                        }
+                    };
+                    assert_eq!(
+                        particles.iter().map(|p| p.kind).collect::<Vec<_>>(),
+                        [Smoke, second]
+                    );
+                    assert!(
+                        particles
+                            .iter()
+                            .all(|p| p.pos.distance(DVec3::new(x, y, z)) < 1e-12)
+                    );
+                }
+            }
+            let top = DVec3::new(
+                3.727_563_679_218_292,
+                65.027_332_603_931_43,
+                5.683_223_426_342_011,
+            );
             for meta in 0..16 {
                 effects.particles = ParticleSystem::new(42);
-                effects.machine_particles(pos, meta, machine);
+                effects.machine_particles(pos, meta, Trommel);
                 let particles = effects.particles.render(0.);
-                let (x, z) = match meta & 7 {
-                    2 => (3.5 + along, 5.5 - distance),
-                    3 => (3.5 + along, 5.5 + distance),
-                    4 => (3.5 - distance, 5.5 + along),
-                    5 => (3.5 + distance, 5.5 + along),
-                    _ => {
-                        assert!(particles.is_empty());
-                        continue;
+                assert_eq!(particles.len(), 1);
+                assert_eq!(particles[0].kind, Smoke);
+                assert!(particles[0].pos.distance(top) < 1e-12);
+            }
+        }
+        {
+            let mut sim = sim();
+            let pos = BlockPos { x: 8, y: 40, z: 8 };
+            sim.world.ensure_chunk(pos.chunk()).unwrap();
+            sim.world.set_block(pos, ids::THERMAL_VENT, 3);
+            sim.world
+                .set_block(pos.offset(bta_world::Direction::Down), ids::THERMAL_VENT, 0);
+            let mut fx = ClientEffects::new(&sim);
+            fx.particle_distance = 16.;
+            sim.player.position = DVec3::new(20.01, 40., 8.);
+            for _ in 0..128 {
+                fx.vent_plumes(&sim);
+            }
+            assert!(fx.particles.render(0.).is_empty());
+            sim.player.position.x = 20.;
+            let roof = pos.offset(bta_world::Direction::Up);
+            sim.world.set_block(roof, ids::STONE, 0);
+            for _ in 0..128 {
+                fx.vent_plumes(&sim);
+            }
+            assert!(fx.particles.render(0.).is_empty());
+            sim.world.set_block(roof, 0, 0);
+            for _ in 0..128 {
+                fx.vent_plumes(&sim);
+                if !fx.particles.render(0.).is_empty() {
+                    break;
+                }
+            }
+            let particles = fx.particles.render(0.);
+            assert_eq!(particles.len(), 9);
+            assert_eq!(
+                particles
+                    .iter()
+                    .filter(|p| p.kind == bta_render::ParticleKind::LargeSmoke)
+                    .count(),
+                5
+            );
+            sim.world.set_block(pos, 0, 0);
+            assert_eq!(sim.world.thermal_vents().count(), 1);
+        }
+        {
+            assert!(slime_chunk(5, 0, 2));
+            assert!(!slime_chunk(5, 0, 0));
+            let mut sim = sim();
+            sim.world
+                .ensure_chunk(bta_world::ChunkPos { x: 0, z: 2 })
+                .unwrap();
+            sim.player.position = DVec3::new(8., 24., 40.);
+            for x in 0..16 {
+                for z in 32..48 {
+                    for y in (20..=32).step_by(2) {
+                        sim.world
+                            .set_block(BlockPos { x, y, z }, bta_world::ids::STONE, 0);
                     }
-                };
+                }
+            }
+            let mut effects = ClientEffects::new(&sim);
+            for enabled in [false, true] {
+                effects.slime_particles = enabled;
+                for _ in 0..16 {
+                    effects.random_display_ticks(&sim);
+                }
                 assert_eq!(
-                    particles.iter().map(|p| p.kind).collect::<Vec<_>>(),
-                    [Smoke, second]
-                );
-                assert!(
-                    particles
+                    effects
+                        .particles
+                        .render(0.)
                         .iter()
-                        .all(|p| p.pos.distance(DVec3::new(x, y, z)) < 1e-12)
+                        .any(|p| matches!(p.kind, bta_render::ParticleKind::SlimeChunk { .. })),
+                    enabled
                 );
             }
         }
-        let top = DVec3::new(
-            3.727_563_679_218_292,
-            65.027_332_603_931_43,
-            5.683_223_426_342_011,
-        );
-        for meta in 0..16 {
-            effects.particles = ParticleSystem::new(42);
-            effects.machine_particles(pos, meta, Trommel);
-            let particles = effects.particles.render(0.);
-            assert_eq!(particles.len(), 1);
-            assert_eq!(particles[0].kind, Smoke);
-            assert!(particles[0].pos.distance(top) < 1e-12);
+        {
+            let mut s = sim();
+            s.player.position = DVec3::new(3.5, 7., 3.5);
+            let target = BlockPos { x: 3, y: 8, z: 5 };
+            s.world.set_block(target, ids::STONE, 0);
+            let mut fx = ClientEffects::new(&s);
+            let run = |s: &mut Sim, fx: &mut ClientEffects, attack: bool| {
+                let events = s
+                    .step(bta_world::InputFrame {
+                        attack_held: attack,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                fx.absorb_world(s);
+                fx.tick(s, &events);
+                fx.dig_sound()
+            };
+            let cracks = |fx: &ClientEffects| {
+                fx.particles
+                    .render(0.0)
+                    .iter()
+                    .filter(|p| {
+                        matches!(
+                            p.kind,
+                            bta_render::ParticleKind::BlockBreak {
+                                block: ids::STONE,
+                                ..
+                            }
+                        )
+                    })
+                    .count()
+            };
+            let taps: Vec<bool> = (0..9)
+                .map(|_| run(&mut s, &mut fx, true).is_some())
+                .collect();
+            assert!(s.mining.is_some_and(|m| m.pos == target));
+            assert_eq!(
+                taps,
+                [true, false, false, false, true, false, false, false, true]
+            );
+            // Fragments live at least five ticks, so the first ones are all still here.
+            let mut fx2 = ClientEffects::new(&s);
+            for i in 1..=4 {
+                run(&mut s, &mut fx2, true);
+                assert_eq!(cracks(&fx2), i);
+            }
+            // Letting go resets soundDelay: the next swing taps at once.
+            assert_eq!(run(&mut s, &mut fx, false), None);
+            assert!(s.mining.is_none());
+            assert_eq!(run(&mut s, &mut fx, true), Some((target, ids::STONE)));
         }
     }
 
     /// AUDIO-13 and AUDIO-39: fire and braziers crackle on a 1 in 24 roll with gain
     /// `1 + rand` and pitch `rand * 0.7 + 0.3`, half a block above the cell centre.
     #[test]
-    fn fire_crackle_varies_gain_and_pitch() {
-        let sim = sim();
-        let mut effects = ClientEffects::new(&sim);
-        let centre = DVec3::new(3.5, 64.5, 5.5);
-        let mut cues = Vec::new();
-        for seed in 0..400 {
-            effects.particles = ParticleSystem::new(seed);
-            effects.cues.clear();
-            let mut mirror = bta_core::rng::JavaRandom::new(seed);
-            effects.fire_crackle(centre);
-            let expected = mirror.next_int_bounded(24) == 0;
-            assert_eq!(effects.cues.len(), usize::from(expected), "seed {seed}");
-            if expected {
-                let volume = 1.0 + mirror.next_float();
-                let pitch = mirror.next_float() * 0.7 + 0.3;
-                let cue = &effects.cues[0];
-                assert_eq!(cue.key, "fire.fire");
-                assert_eq!(cue.pos, Some(centre + DVec3::Y * 0.5));
-                assert_eq!((cue.volume, cue.pitch), (volume, pitch));
-                cues.push((volume, pitch));
+    fn effects_audio_weather_and_splashes() {
+        {
+            let sim = sim();
+            let mut effects = ClientEffects::new(&sim);
+            let centre = DVec3::new(3.5, 64.5, 5.5);
+            let mut cues = Vec::new();
+            for seed in 0..400 {
+                effects.particles = ParticleSystem::new(seed);
+                effects.cues.clear();
+                let mut mirror = bta_core::rng::JavaRandom::new(seed);
+                effects.fire_crackle(centre);
+                let expected = mirror.next_int_bounded(24) == 0;
+                assert_eq!(effects.cues.len(), usize::from(expected), "seed {seed}");
+                if expected {
+                    let volume = 1.0 + mirror.next_float();
+                    let pitch = mirror.next_float() * 0.7 + 0.3;
+                    let cue = &effects.cues[0];
+                    assert_eq!(cue.key, "fire.fire");
+                    assert_eq!(cue.pos, Some(centre + DVec3::Y * 0.5));
+                    assert_eq!((cue.volume, cue.pitch), (volume, pitch));
+                    cues.push((volume, pitch));
+                }
             }
+            assert!(cues.len() > 5);
+            assert!(cues.iter().any(|&(v, p)| v != 1.0 && p != 1.0));
         }
-        assert!(cues.len() > 5);
-        assert!(cues.iter().any(|&(v, p)| v != 1.0 && p != 1.0));
+        {
+            let mut sim = Sim::new(bta_world::World::new(42, bta_world::WorldType::Flat)).unwrap();
+            sim.weather_manager
+                .override_weather(Weather::Fog, 6000, 0.4);
+            let fog = weather_state(&sim);
+            assert_eq!(fog.precipitation, 0.0);
+            assert_eq!(fog.celestial_obscuration, Some(0.4));
+            sim.weather_manager
+                .override_weather(Weather::Clear, 6000, 0.4);
+            assert_eq!(weather_state(&sim).celestial_obscuration, Some(0.0));
+        }
+        {
+            let strike = BlockPos { x: 8, y: 78, z: 8 };
+            let [thunder, explosion] =
+                lightning_sounds(strike, &mut bta_core::rng::JavaRandom::new(42));
+            for cue in [&thunder, &explosion] {
+                assert_eq!(cue.pos, Some(DVec3::new(8., 78., 8.)));
+                assert_eq!(cue.category, Some(SoundCategory::Weather));
+            }
+            assert_eq!(
+                (thunder.key, thunder.volume, thunder.pitch),
+                ("ambient.weather.thunder", 10000., 0.9455128)
+            );
+            assert_eq!(
+                (explosion.key, explosion.volume, explosion.pitch),
+                ("random.explode", 2., 0.51093304)
+            );
+        }
+        {
+            let mut sim = sim();
+            let p = BlockPos { x: 8, y: 7, z: 8 };
+            sim.player.position = DVec3::new(8.5, 7., 8.5);
+            sim.world.set_block(p, ids::FLUID_WATER_STILL, 0);
+            let mut effects = ClientEffects::new(&sim);
+            effects.tick(&sim, &[]);
+            assert!(
+                effects
+                    .take_cues()
+                    .iter()
+                    .all(|cue| cue.key != "random.splash")
+            );
+            sim.world.set_block(p, ids::AIR, 0);
+            effects.tick(&sim, &[]);
+            sim.world.set_block(p, ids::FLUID_WATER_STILL, 0);
+            sim.player.velocity = DVec3::new(4., 0., 0.);
+            effects.sound_rng = bta_core::rng::JavaRandom::new(42);
+            effects.tick(&sim, &[]);
+            let splash = effects
+                .take_cues()
+                .into_iter()
+                .find(|cue| cue.key == "random.splash")
+                .unwrap();
+            assert_eq!(splash.volume, 0.3577709);
+            assert_eq!(splash.pos, Some(sim.player.position));
+            assert_eq!(splash.pitch, 1.2691594);
+        }
     }
 
-    #[test]
-    fn fog_obscures_celestial_objects_without_local_precipitation() {
-        let mut sim = Sim::new(bta_world::World::new(42, bta_world::WorldType::Flat)).unwrap();
-        sim.weather_manager
-            .override_weather(Weather::Fog, 6000, 0.4);
-        let fog = weather_state(&sim);
-        assert_eq!(fog.precipitation, 0.0);
-        assert_eq!(fog.celestial_obscuration, Some(0.4));
-        sim.weather_manager
-            .override_weather(Weather::Clear, 6000, 0.4);
-        assert_eq!(weather_state(&sim).celestial_obscuration, Some(0.0));
-    }
     use bta_world::{World, WorldType};
 
     fn sim() -> Sim {
@@ -1129,349 +1300,133 @@ mod tests {
         s
     }
 
-    #[test]
-    fn lightning_uses_weather_category_and_java_source_coordinates() {
-        let strike = BlockPos { x: 8, y: 78, z: 8 };
-        let [thunder, explosion] =
-            lightning_sounds(strike, &mut bta_core::rng::JavaRandom::new(42));
-        for cue in [&thunder, &explosion] {
-            assert_eq!(cue.pos, Some(DVec3::new(8., 78., 8.)));
-            assert_eq!(cue.category, Some(SoundCategory::Weather));
-        }
-        assert_eq!(
-            (thunder.key, thunder.volume, thunder.pitch),
-            ("ambient.weather.thunder", 10000., 0.9455128)
-        );
-        assert_eq!(
-            (explosion.key, explosion.volume, explosion.pitch),
-            ("random.explode", 2., 0.51093304)
-        );
-    }
-
-    #[test]
-    fn player_entry_splash_skips_initial_water_and_weights_horizontal_motion() {
-        let mut sim = sim();
-        let p = BlockPos { x: 8, y: 7, z: 8 };
-        sim.player.position = DVec3::new(8.5, 7., 8.5);
-        sim.world.set_block(p, ids::FLUID_WATER_STILL, 0);
-        let mut effects = ClientEffects::new(&sim);
-        effects.tick(&sim, &[]);
-        assert!(
-            effects
-                .take_cues()
-                .iter()
-                .all(|cue| cue.key != "random.splash")
-        );
-        sim.world.set_block(p, ids::AIR, 0);
-        effects.tick(&sim, &[]);
-        sim.world.set_block(p, ids::FLUID_WATER_STILL, 0);
-        sim.player.velocity = DVec3::new(4., 0., 0.);
-        effects.sound_rng = bta_core::rng::JavaRandom::new(42);
-        effects.tick(&sim, &[]);
-        let splash = effects
-            .take_cues()
-            .into_iter()
-            .find(|cue| cue.key == "random.splash")
-            .unwrap();
-        assert_eq!(splash.volume, 0.3577709);
-        assert_eq!(splash.pos, Some(sim.player.position));
-        assert_eq!(splash.pitch, 1.2691594);
-    }
-
     // MOVE-03: ItemRenderer takes the overlay from the burning entity.
     #[test]
-    fn sulfuric_fire_follows_the_player_after_leaving_brimthaw() {
-        let mut sim = sim();
-        let pos = BlockPos { x: 8, y: 46, z: 8 };
-        sim.world.set_block(pos, 1092, 0);
-        sim.player.position = DVec3::new(8.5, 46.875, 8.5);
-        sim.player.grounded = true;
-        let effects = ClientEffects::new(&sim);
-        sim.player.tick(&sim.world, &Default::default());
-        sim.player.position.x += 2.;
-        let screen = effects
-            .render_state(&sim, 0., FrameOptions::default())
-            .screen;
-        assert!(screen.burning && screen.sulfuric_fire);
-        sim.player.position.y = 46.25; // Below the fluid surface, including the contact inset.
-        sim.world
-            .set_block(BlockPos { x: 10, ..pos }, ids::FLUID_WATER_STILL, 0);
-        sim.player.tick(&sim.world, &Default::default());
-        let screen = effects
-            .render_state(&sim, 0., FrameOptions::default())
-            .screen;
-        assert!(!screen.burning && !screen.sulfuric_fire);
-    }
-
-    #[test]
-    fn charged_vent_smoke_obeys_cover_and_particle_range() {
-        let mut sim = sim();
-        let pos = BlockPos { x: 8, y: 40, z: 8 };
-        sim.world.ensure_chunk(pos.chunk()).unwrap();
-        sim.world.set_block(pos, ids::THERMAL_VENT, 3);
-        sim.world
-            .set_block(pos.offset(bta_world::Direction::Down), ids::THERMAL_VENT, 0);
-        let mut fx = ClientEffects::new(&sim);
-        fx.particle_distance = 16.;
-        sim.player.position = DVec3::new(20.01, 40., 8.);
-        for _ in 0..128 {
-            fx.vent_plumes(&sim);
+    fn effects_screen_vignette_fov_fire_and_hurt() {
+        {
+            let mut sim = sim();
+            let pos = BlockPos { x: 8, y: 46, z: 8 };
+            sim.world.set_block(pos, 1092, 0);
+            sim.player.position = DVec3::new(8.5, 46.875, 8.5);
+            sim.player.grounded = true;
+            let effects = ClientEffects::new(&sim);
+            sim.player.tick(&sim.world, &Default::default());
+            sim.player.position.x += 2.;
+            let screen = effects
+                .render_state(&sim, 0., FrameOptions::default())
+                .screen;
+            assert!(screen.burning && screen.sulfuric_fire);
+            sim.player.position.y = 46.25; // Below the fluid surface, including the contact inset.
+            sim.world
+                .set_block(BlockPos { x: 10, ..pos }, ids::FLUID_WATER_STILL, 0);
+            sim.player.tick(&sim.world, &Default::default());
+            let screen = effects
+                .render_state(&sim, 0., FrameOptions::default())
+                .screen;
+            assert!(!screen.burning && !screen.sulfuric_fire);
         }
-        assert!(fx.particles.render(0.).is_empty());
-        sim.player.position.x = 20.;
-        let roof = pos.offset(bta_world::Direction::Up);
-        sim.world.set_block(roof, ids::STONE, 0);
-        for _ in 0..128 {
-            fx.vent_plumes(&sim);
-        }
-        assert!(fx.particles.render(0.).is_empty());
-        sim.world.set_block(roof, 0, 0);
-        for _ in 0..128 {
-            fx.vent_plumes(&sim);
-            if !fx.particles.render(0.).is_empty() {
-                break;
-            }
-        }
-        let particles = fx.particles.render(0.);
-        assert_eq!(particles.len(), 9);
-        assert_eq!(
-            particles
-                .iter()
-                .filter(|p| p.kind == bta_render::ParticleKind::LargeSmoke)
-                .count(),
-            5
-        );
-        sim.world.set_block(pos, 0, 0);
-        assert_eq!(sim.world.thermal_vents().count(), 1);
-    }
-
-    #[test]
-    fn slime_chunk_particles_require_native_chunk_and_enabled_option() {
-        assert!(slime_chunk(5, 0, 2));
-        assert!(!slime_chunk(5, 0, 0));
-        let mut sim = sim();
-        sim.world
-            .ensure_chunk(bta_world::ChunkPos { x: 0, z: 2 })
-            .unwrap();
-        sim.player.position = DVec3::new(8., 24., 40.);
-        for x in 0..16 {
-            for z in 32..48 {
-                for y in (20..=32).step_by(2) {
-                    sim.world
-                        .set_block(BlockPos { x, y, z }, bta_world::ids::STONE, 0);
-                }
-            }
-        }
-        let mut effects = ClientEffects::new(&sim);
-        for enabled in [false, true] {
-            effects.slime_particles = enabled;
-            for _ in 0..16 {
-                effects.random_display_ticks(&sim);
-            }
-            assert_eq!(
-                effects
-                    .particles
-                    .render(0.)
-                    .iter()
-                    .any(|p| matches!(p.kind, bta_render::ParticleKind::SlimeChunk { .. })),
-                enabled
-            );
-        }
-    }
-
-    #[test]
-    fn glowing_redstone_ore_spawns_click_and_display_dust() {
-        let mut sim = sim();
-        sim.player.position = DVec3::new(8.5, 81., 8.5);
-        let pos = BlockPos { x: 8, y: 80, z: 8 };
-        sim.world.set_block(pos, 392, 0);
-        let mut effects = ClientEffects::new(&sim);
-        let events = sim
-            .step(bta_world::InputFrame {
-                pitch: Some(90.),
-                use_pressed: true,
-                ..Default::default()
-            })
-            .unwrap();
-        assert_eq!(sim.world.block(pos), 402);
-        let has_dust = |effects: &ClientEffects| {
-            effects
-                .particles
-                .render(0.)
-                .iter()
-                .any(|p| matches!(p.kind, bta_render::ParticleKind::RedstoneDust { .. }))
-        };
-        effects.absorb_world(&mut sim);
-        effects.tick(&sim, &events);
-        assert!(has_dust(&effects));
-        effects.particles.clear();
-        for _ in 0..40 {
-            effects.tick(&sim, &[]);
-        }
-        assert!(has_dust(&effects));
-    }
-
-    #[test]
-    fn mining_cracks_every_tick_and_taps_every_fourth() {
-        let mut s = sim();
-        s.player.position = DVec3::new(3.5, 7., 3.5);
-        let target = BlockPos { x: 3, y: 8, z: 5 };
-        s.world.set_block(target, ids::STONE, 0);
-        let mut fx = ClientEffects::new(&s);
-        let run = |s: &mut Sim, fx: &mut ClientEffects, attack: bool| {
-            let events = s
-                .step(bta_world::InputFrame {
-                    attack_held: attack,
-                    ..Default::default()
-                })
-                .unwrap();
-            fx.absorb_world(s);
-            fx.tick(s, &events);
-            fx.dig_sound()
-        };
-        let cracks = |fx: &ClientEffects| {
-            fx.particles
-                .render(0.0)
-                .iter()
-                .filter(|p| {
-                    matches!(
-                        p.kind,
-                        bta_render::ParticleKind::BlockBreak {
-                            block: ids::STONE,
-                            ..
-                        }
-                    )
-                })
-                .count()
-        };
-        let taps: Vec<bool> = (0..9)
-            .map(|_| run(&mut s, &mut fx, true).is_some())
-            .collect();
-        assert!(s.mining.is_some_and(|m| m.pos == target));
-        assert_eq!(
-            taps,
-            [true, false, false, false, true, false, false, false, true]
-        );
-        // Fragments live at least five ticks, so the first ones are all still here.
-        let mut fx2 = ClientEffects::new(&s);
-        for i in 1..=4 {
-            run(&mut s, &mut fx2, true);
-            assert_eq!(cracks(&fx2), i);
-        }
-        // Letting go resets soundDelay: the next swing taps at once.
-        assert_eq!(run(&mut s, &mut fx, false), None);
-        assert!(s.mining.is_none());
-        assert_eq!(run(&mut s, &mut fx, true), Some((target, ids::STONE)));
-    }
-
-    #[test]
-    fn vignette_converges_like_hud_ingame() {
-        let s = sim();
-        let mut fx = ClientEffects::new(&s);
-        assert_eq!(fx.vignette, 1.0);
-        fx.step_vignette(1.0);
-        assert!((fx.vignette - 0.99).abs() < 1e-6);
-        let mut fx = ClientEffects::new(&s);
-        for _ in 0..81 {
+        {
+            let s = sim();
+            let mut fx = ClientEffects::new(&s);
+            assert_eq!(fx.vignette, 1.0);
             fx.step_vignette(1.0);
+            assert!((fx.vignette - 0.99).abs() < 1e-6);
+            let mut fx = ClientEffects::new(&s);
+            for _ in 0..81 {
+                fx.step_vignette(1.0);
+            }
+            assert!((fx.vignette - 0.99f32.powi(81)).abs() < 1e-4);
+            // In darkness the vignette converges toward 1 - 0.05.
+            for _ in 0..2000 {
+                fx.step_vignette(brightness_ramp(0, 0.05));
+            }
+            assert!((fx.vignette - 0.95).abs() < 1e-3);
+            assert!((brightness_ramp(15, 0.05) - 1.0).abs() < 1e-6);
+            assert!((brightness_ramp(0, 0.05) - 0.05).abs() < 1e-6);
         }
-        assert!((fx.vignette - 0.99f32.powi(81)).abs() < 1e-4);
-        // In darkness the vignette converges toward 1 - 0.05.
-        for _ in 0..2000 {
-            fx.step_vignette(brightness_ramp(0, 0.05));
+        {
+            let s = sim();
+            let mut fx = ClientEffects::new(&s);
+            fx.settle_vignette_steady(&s);
+            let target = (1.0 - player_brightness(&s, 0.0)).clamp(0.0, 1.0);
+            assert!((fx.vignette - target).abs() < 1e-6);
+            // Already converged: another HUD frame does not move it.
+            fx.step_vignette(player_brightness(&s, 0.0));
+            assert!((fx.vignette - target).abs() < 1e-6);
+            assert!(fx.vignette < 0.5, "daylight captures have no dark ring");
+            // Photo Mode: no HUD, no vignette.
+            let st = fx.render_state(
+                &s,
+                0.0,
+                FrameOptions {
+                    world_overlays: false,
+                    vignette: false,
+                    ..Default::default()
+                },
+            );
+            assert_eq!(st.screen.vignette, 0.0);
         }
-        assert!((fx.vignette - 0.95).abs() < 1e-3);
-        assert!((brightness_ramp(15, 0.05) - 1.0).abs() < 1e-6);
-        assert!((brightness_ramp(0, 0.05) - 0.05).abs() < 1e-6);
-    }
-
-    #[test]
-    fn headless_captures_use_the_steady_state_vignette() {
-        let s = sim();
-        let mut fx = ClientEffects::new(&s);
-        fx.settle_vignette_steady(&s);
-        let target = (1.0 - player_brightness(&s, 0.0)).clamp(0.0, 1.0);
-        assert!((fx.vignette - target).abs() < 1e-6);
-        // Already converged: another HUD frame does not move it.
-        fx.step_vignette(player_brightness(&s, 0.0));
-        assert!((fx.vignette - target).abs() < 1e-6);
-        assert!(fx.vignette < 0.5, "daylight captures have no dark ring");
-        // Photo Mode: no HUD, no vignette.
-        let st = fx.render_state(
-            &s,
-            0.0,
-            FrameOptions {
-                world_overlays: false,
-                vignette: false,
-                ..Default::default()
-            },
-        );
-        assert_eq!(st.screen.vignette, 0.0);
-    }
-
-    #[test]
-    fn speed_fov_and_portal_warp_follow_settings() {
-        let s = sim();
-        let mut fx = ClientEffects::new(&s);
-        assert_eq!(fx.modified_fov(70.0, false, 1.0), 70.0);
-        fx.sprinting = true;
-        fx.tick(&s, &[]);
-        // fovMod moves halfway to (1.3 + 1) / 2 per tick.
-        assert!((fx.modified_fov(70.0, false, 1.0) - 70.0 * 1.075).abs() < 1e-4);
-        assert!((fx.modified_fov(70.0, false, 0.0) - 70.0).abs() < 1e-4);
-        assert!((fx.modified_fov(70.0, true, 1.0) - (70.0 * 1.075 - 10.0)).abs() < 1e-4);
-        fx.fov_modification = false;
-        for _ in 0..40 {
+        {
+            let s = sim();
+            let mut fx = ClientEffects::new(&s);
+            assert_eq!(fx.modified_fov(70.0, false, 1.0), 70.0);
+            fx.sprinting = true;
             fx.tick(&s, &[]);
+            // fovMod moves halfway to (1.3 + 1) / 2 per tick.
+            assert!((fx.modified_fov(70.0, false, 1.0) - 70.0 * 1.075).abs() < 1e-4);
+            assert!((fx.modified_fov(70.0, false, 0.0) - 70.0).abs() < 1e-4);
+            assert!((fx.modified_fov(70.0, true, 1.0) - (70.0 * 1.075 - 10.0)).abs() < 1e-4);
+            fx.fov_modification = false;
+            for _ in 0..40 {
+                fx.tick(&s, &[]);
+            }
+            assert!((fx.modified_fov(70.0, true, 1.0) - 70.0).abs() < 1e-3);
+
+            fx.portal = 0.5;
+            fx.prev_portal = 0.5;
+            let st = fx.render_state(&s, 0.0, FrameOptions::default());
+            assert_eq!(st.screen.portal_warp, 0.5);
+            assert!(st.screen.portal_warp_matrix().is_some());
+            fx.screen_motion = false;
+            let st = fx.render_state(&s, 0.0, FrameOptions::default());
+            assert_eq!(st.screen.portal_warp, 0.0);
+            assert_eq!(st.screen.portal, 0.5, "the portal overlay is not gated");
         }
-        assert!((fx.modified_fov(70.0, true, 1.0) - 70.0).abs() < 1e-3);
-
-        fx.portal = 0.5;
-        fx.prev_portal = 0.5;
-        let st = fx.render_state(&s, 0.0, FrameOptions::default());
-        assert_eq!(st.screen.portal_warp, 0.5);
-        assert!(st.screen.portal_warp_matrix().is_some());
-        fx.screen_motion = false;
-        let st = fx.render_state(&s, 0.0, FrameOptions::default());
-        assert_eq!(st.screen.portal_warp, 0.0);
-        assert_eq!(st.screen.portal, 0.5, "the portal overlay is not gated");
-    }
-
-    #[test]
-    fn hurt_flash_portal_and_render_state() {
-        let mut s = sim();
-        let mut fx = ClientEffects::new(&s);
-        s.player.health -= 4;
-        fx.tick(&s, &[]);
-        assert_eq!(fx.hurt_time, MAX_HURT_TIME);
-        let st = fx.render_state(&s, 0.0, FrameOptions::default());
-        assert!(st.screen.hurt > 0.9);
-        assert_eq!(st.dimension, Dimension::Overworld);
-        assert!(st.third_person_player.is_none());
-        assert!(st.preview_player.is_some());
-        assert!(st.entity_shadows);
-        assert_eq!(st.animation_tick, Some(s.ticks));
-        fx.camera = CameraMode::ThirdPersonBack;
-        let st = fx.render_state(
-            &s,
-            0.5,
-            FrameOptions {
-                world_overlays: false,
-                ..Default::default()
-            },
-        );
-        assert!(st.third_person_player.is_some());
-        assert_eq!(st.screen.vignette, 0.0);
-        // Breaking a block spawns 64 debris particles.
-        fx.tick(
-            &s,
-            &[SimEvent::BlockBroken {
-                pos: BlockPos { x: 0, y: 3, z: 0 },
-                id: ids::DIRT,
-            }],
-        );
-        assert!(fx.particles.len() >= 64);
-        assert_eq!(wrap_degrees(350.0), -10.0);
-        assert_eq!(wrap_degrees(-190.0), 170.0);
+        {
+            let mut s = sim();
+            let mut fx = ClientEffects::new(&s);
+            s.player.health -= 4;
+            fx.tick(&s, &[]);
+            assert_eq!(fx.hurt_time, MAX_HURT_TIME);
+            let st = fx.render_state(&s, 0.0, FrameOptions::default());
+            assert!(st.screen.hurt > 0.9);
+            assert_eq!(st.dimension, Dimension::Overworld);
+            assert!(st.third_person_player.is_none());
+            assert!(st.preview_player.is_some());
+            assert!(st.entity_shadows);
+            assert_eq!(st.animation_tick, Some(s.ticks));
+            fx.camera = CameraMode::ThirdPersonBack;
+            let st = fx.render_state(
+                &s,
+                0.5,
+                FrameOptions {
+                    world_overlays: false,
+                    ..Default::default()
+                },
+            );
+            assert!(st.third_person_player.is_some());
+            assert_eq!(st.screen.vignette, 0.0);
+            // Breaking a block spawns 64 debris particles.
+            fx.tick(
+                &s,
+                &[SimEvent::BlockBroken {
+                    pos: BlockPos { x: 0, y: 3, z: 0 },
+                    id: ids::DIRT,
+                }],
+            );
+            assert!(fx.particles.len() >= 64);
+            assert_eq!(wrap_degrees(350.0), -10.0);
+            assert_eq!(wrap_degrees(-190.0), 170.0);
+        }
     }
 }

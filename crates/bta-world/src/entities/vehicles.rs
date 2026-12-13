@@ -844,293 +844,296 @@ mod damage_tests {
     use crate::{ChunkPos, WorldType};
 
     #[test]
-    fn minecart_push_and_pickup_match_java_across_cart_types_and_speeds() {
-        // Pinned EntityMinecart.push(cow): mount result and both X velocities.
-        let mut hash = 0xcbf29ce484222325u64;
-        for kind in 0..=2 {
-            for speed in [0., 0.099, 0.1, 0.101, 0.4] {
-                for offset in [0., 0.005, 0.25, -0.5, 1.1] {
-                    let mut cart =
-                        Entity::new(1, WorldEntityKind::Minecart, DVec3::ZERO, DVec3::X * speed);
-                    cart.original.insert("Type".into(), Tag::Int(kind));
-                    let mut velocity = DVec3::ZERO;
-                    let mounted = cart.push_actor(DVec3::X * offset, &mut velocity, true);
-                    for n in [
-                        i64::from(mounted),
-                        (cart.velocity.x * 1e10).round() as i64,
-                        (velocity.x * 1e10).round() as i64,
-                    ] {
-                        hash = (hash ^ n as u64).wrapping_mul(0x100000001b3);
+    fn minecart_mounting_pushing_and_furnace_pairs() {
+        {
+            // Pinned EntityMinecart.push(cow): mount result and both X velocities.
+            let mut hash = 0xcbf29ce484222325u64;
+            for kind in 0..=2 {
+                for speed in [0., 0.099, 0.1, 0.101, 0.4] {
+                    for offset in [0., 0.005, 0.25, -0.5, 1.1] {
+                        let mut cart = Entity::new(
+                            1,
+                            WorldEntityKind::Minecart,
+                            DVec3::ZERO,
+                            DVec3::X * speed,
+                        );
+                        cart.original.insert("Type".into(), Tag::Int(kind));
+                        let mut velocity = DVec3::ZERO;
+                        let mounted = cart.push_actor(DVec3::X * offset, &mut velocity, true);
+                        for n in [
+                            i64::from(mounted),
+                            (cart.velocity.x * 1e10).round() as i64,
+                            (velocity.x * 1e10).round() as i64,
+                        ] {
+                            hash = (hash ^ n as u64).wrapping_mul(0x100000001b3);
+                        }
                     }
                 }
             }
+            assert_eq!(hash, 0x7af6cdd6215cc7fd);
         }
-        assert_eq!(hash, 0x7af6cdd6215cc7fd);
-    }
-
-    #[test]
-    fn cart_carries_one_cow_and_releases_it_when_broken() {
-        let mut world = World::new(845231, WorldType::Empty);
-        world.ensure_chunk(ChunkPos::default()).unwrap();
-        for x in 0..16 {
-            world.set_block(BlockPos { x, y: 9, z: 8 }, STONE, 0);
-            world.set_block(BlockPos { x, y: 10, z: 8 }, 540, 1);
-        }
-        let mut player = crate::Player::new(DVec3::new(4., 10., 4.));
-        let mut entities = Entities::default();
-        let cart = entities.spawn_extended(
-            WorldEntityKind::Minecart,
-            DVec3::new(8., 10.35, 8.5),
-            DVec3::X * 0.25,
-        );
-        let cow = entities.spawn_extended(
-            WorldEntityKind::Mob(MobSpecies::Cow),
-            DVec3::new(8.25, 10., 8.5),
-            DVec3::ZERO,
-        );
-        entities.cart_contacts(&mut player, None);
-        assert_eq!(entities.cart_passengers.get(&cart), Some(&cow));
-        for x in [
-            8.29955,
-            8.597305395950,
-            8.893276939323,
-            9.187475317179,
-            9.479911152554,
-        ] {
-            entities.tick_vehicles(
-                &mut world,
-                None,
-                &InputFrame::default(),
+        {
+            let mut world = World::new(845231, WorldType::Empty);
+            world.ensure_chunk(ChunkPos::default()).unwrap();
+            for x in 0..16 {
+                world.set_block(BlockPos { x, y: 9, z: 8 }, STONE, 0);
+                world.set_block(BlockPos { x, y: 10, z: 8 }, 540, 1);
+            }
+            let mut player = crate::Player::new(DVec3::new(4., 10., 4.));
+            let mut entities = Entities::default();
+            let cart = entities.spawn_extended(
+                WorldEntityKind::Minecart,
+                DVec3::new(8., 10.35, 8.5),
+                DVec3::X * 0.25,
+            );
+            let cow = entities.spawn_extended(
+                WorldEntityKind::Mob(MobSpecies::Cow),
+                DVec3::new(8.25, 10., 8.5),
                 DVec3::ZERO,
-                &mut vec![],
             );
             entities.cart_contacts(&mut player, None);
-            let pos = entities.entity_position(cow).unwrap();
-            assert!((pos - DVec3::new(x, 10.2, 8.5)).length() < 1e-10, "{pos:?}");
-        }
-        entities.hurt_vehicle(&world, cart, 5, true, 600, &mut JavaRandom::new(0));
-        assert!(!entities.cart_occupied(cart));
-        assert!(entities.entity_position(cow).is_some());
-    }
-
-    #[test]
-    fn occupied_cart_pushes_instead_of_mounting_another_actor() {
-        let mut player = crate::Player::new(DVec3::new(8., 10., 8.));
-        let mut entities = Entities::default();
-        let cart = entities.spawn_extended(
-            WorldEntityKind::Minecart,
-            DVec3::new(8., 10.35, 8.),
-            DVec3::X * 0.4,
-        );
-        for offset in [-0.25, 0.25] {
-            entities.spawn_extended(
-                WorldEntityKind::Mob(MobSpecies::Pig),
-                DVec3::new(8. + offset, 10., 8.),
-                DVec3::ZERO,
-            );
-        }
-        entities.cart_contacts(&mut player, Some(cart));
-        assert!(!entities.cart_occupied(cart));
-        assert!(entities.list[0].velocity.x < 0. && entities.list[1].velocity.x > 0.);
-        entities.cart_contacts(&mut player, None);
-        assert_eq!(
-            entities.cart_passengers.get(&cart),
-            Some(&entities.list[0].state.id)
-        );
-    }
-
-    #[test]
-    fn cart_push_matches_java_for_each_furnace_pair() {
-        for (a, b, vx, wx) in [
-            (0, 0, 0.045, 0.111),
-            (0, 2, -0.04, -0.014),
-            (2, 0, 0.105, 0.196),
-            (2, 2, 0.045, 0.111),
-        ] {
-            let mut entities = Entities::default();
-            for (kind, x, speed) in [(a, 6.5, 0.15), (b, 7.5, -0.02)] {
-                let id = entities.spawn_extended(
-                    WorldEntityKind::Minecart,
-                    DVec3::new(x, 11.5, 8.5),
-                    DVec3::X * speed,
+            assert_eq!(entities.cart_passengers.get(&cart), Some(&cow));
+            for x in [
+                8.29955,
+                8.597305395950,
+                8.893276939323,
+                9.187475317179,
+                9.479911152554,
+            ] {
+                entities.tick_vehicles(
+                    &mut world,
+                    None,
+                    &InputFrame::default(),
+                    DVec3::ZERO,
+                    &mut vec![],
                 );
-                entities
-                    .data_mut(id)
-                    .unwrap()
-                    .insert("Type".into(), Tag::Int(kind));
+                entities.cart_contacts(&mut player, None);
+                let pos = entities.entity_position(cow).unwrap();
+                assert!((pos - DVec3::new(x, 10.2, 8.5)).length() < 1e-10, "{pos:?}");
             }
-            let (cart, others) = entities.extra.split_first_mut().unwrap();
-            cart.push_cart(&mut others[0]);
-            assert!((cart.velocity.x - vx).abs() < 1e-12);
-            assert!((others[0].velocity.x - wx).abs() < 1e-12);
+            entities.hurt_vehicle(&world, cart, 5, true, 600, &mut JavaRandom::new(0));
+            assert!(!entities.cart_occupied(cart));
+            assert!(entities.entity_position(cow).is_some());
+        }
+        {
+            let mut player = crate::Player::new(DVec3::new(8., 10., 8.));
+            let mut entities = Entities::default();
+            let cart = entities.spawn_extended(
+                WorldEntityKind::Minecart,
+                DVec3::new(8., 10.35, 8.),
+                DVec3::X * 0.4,
+            );
+            for offset in [-0.25, 0.25] {
+                entities.spawn_extended(
+                    WorldEntityKind::Mob(MobSpecies::Pig),
+                    DVec3::new(8. + offset, 10., 8.),
+                    DVec3::ZERO,
+                );
+            }
+            entities.cart_contacts(&mut player, Some(cart));
+            assert!(!entities.cart_occupied(cart));
+            assert!(entities.list[0].velocity.x < 0. && entities.list[1].velocity.x > 0.);
+            entities.cart_contacts(&mut player, None);
+            assert_eq!(
+                entities.cart_passengers.get(&cart),
+                Some(&entities.list[0].state.id)
+            );
+        }
+        {
+            for (a, b, vx, wx) in [
+                (0, 0, 0.045, 0.111),
+                (0, 2, -0.04, -0.014),
+                (2, 0, 0.105, 0.196),
+                (2, 2, 0.045, 0.111),
+            ] {
+                let mut entities = Entities::default();
+                for (kind, x, speed) in [(a, 6.5, 0.15), (b, 7.5, -0.02)] {
+                    let id = entities.spawn_extended(
+                        WorldEntityKind::Minecart,
+                        DVec3::new(x, 11.5, 8.5),
+                        DVec3::X * speed,
+                    );
+                    entities
+                        .data_mut(id)
+                        .unwrap()
+                        .insert("Type".into(), Tag::Int(kind));
+                }
+                let (cart, others) = entities.extra.split_first_mut().unwrap();
+                cart.push_cart(&mut others[0]);
+                assert!((cart.velocity.x - vx).abs() < 1e-12);
+                assert!((others[0].velocity.x - wx).abs() < 1e-12);
+            }
         }
     }
 
     #[test]
-    fn minecart_motion_matches_java_braking_boost_and_curve_exit() {
-        let mut world = World::new(845231, WorldType::Empty);
-        world.ensure_chunk(ChunkPos::default()).unwrap();
-        let rail = |x, z| BlockPos { x, y: 11, z };
-        for (meta, x, speed) in [(1, 6.611, 0.03456), (9, 6.854, 0.25584)] {
-            world.set_block(rail(6, 8), 541, meta);
-            let mut entities = Entities::default();
-            entities.spawn_extended(
-                WorldEntityKind::Minecart,
-                DVec3::new(6.5, 11.5, 8.5),
-                DVec3::X * 0.15,
-            );
-            let cart = &mut entities.extra[0];
-            cart.cart(&world, None, &mut [], &mut []);
-            assert!((cart.state.position.x - x).abs() < 1e-7);
-            assert!((cart.velocity.x - speed).abs() < 1e-7);
-        }
-        world.set_block(rail(8, 8), 540, 1);
-        world.set_block(rail(9, 8), 540, 7);
-        world.set_block(rail(9, 9), 540, 0);
-        for (furnace, x, z, speed) in [
-            (false, 9.577888, 9.077888, 0.1082084),
-            (true, 9.5, 9.258081, 0.1611164),
-        ] {
-            let mut entities = Entities::default();
-            entities.spawn_extended(
-                WorldEntityKind::Minecart,
-                DVec3::new(8.8, 11.5, 8.5),
-                DVec3::X * 0.15,
-            );
-            let cart = &mut entities.extra[0];
-            if furnace {
-                cart.original.insert("Type".into(), Tag::Int(2));
-                cart.original.insert("PushX".into(), Tag::Double(1.));
-                cart.original.insert("Fuel".into(), Tag::Short(1600));
-            }
-            for _ in 0..4 {
+    fn minecart_rail_physics_and_vehicle_damage() {
+        {
+            let mut world = World::new(845231, WorldType::Empty);
+            world.ensure_chunk(ChunkPos::default()).unwrap();
+            let rail = |x, z| BlockPos { x, y: 11, z };
+            for (meta, x, speed) in [(1, 6.611, 0.03456), (9, 6.854, 0.25584)] {
+                world.set_block(rail(6, 8), 541, meta);
+                let mut entities = Entities::default();
+                entities.spawn_extended(
+                    WorldEntityKind::Minecart,
+                    DVec3::new(6.5, 11.5, 8.5),
+                    DVec3::X * 0.15,
+                );
+                let cart = &mut entities.extra[0];
                 cart.cart(&world, None, &mut [], &mut []);
+                assert!((cart.state.position.x - x).abs() < 1e-7);
+                assert!((cart.velocity.x - speed).abs() < 1e-7);
             }
-            assert!(cart.state.position.distance(DVec3::new(x, 11.5, z)) < 1e-6);
-            assert!(cart.velocity.distance(DVec3::Z * speed) < 1e-6);
-            if furnace {
-                assert_eq!(cart.original["PushZ"], Tag::Double(cart.velocity.z));
-                assert!(matches!(cart.original["Fuel"], Tag::Int(_)));
+            world.set_block(rail(8, 8), 540, 1);
+            world.set_block(rail(9, 8), 540, 7);
+            world.set_block(rail(9, 9), 540, 0);
+            for (furnace, x, z, speed) in [
+                (false, 9.577888, 9.077888, 0.1082084),
+                (true, 9.5, 9.258081, 0.1611164),
+            ] {
+                let mut entities = Entities::default();
+                entities.spawn_extended(
+                    WorldEntityKind::Minecart,
+                    DVec3::new(8.8, 11.5, 8.5),
+                    DVec3::X * 0.15,
+                );
+                let cart = &mut entities.extra[0];
+                if furnace {
+                    cart.original.insert("Type".into(), Tag::Int(2));
+                    cart.original.insert("PushX".into(), Tag::Double(1.));
+                    cart.original.insert("Fuel".into(), Tag::Short(1600));
+                }
+                for _ in 0..4 {
+                    cart.cart(&world, None, &mut [], &mut []);
+                }
+                assert!(cart.state.position.distance(DVec3::new(x, 11.5, z)) < 1e-6);
+                assert!(cart.velocity.distance(DVec3::Z * speed) < 1e-6);
+                if furnace {
+                    assert_eq!(cart.original["PushZ"], Tag::Double(cart.velocity.z));
+                    assert!(matches!(cart.original["Fuel"], Tag::Int(_)));
+                }
             }
         }
-    }
-
-    #[test]
-    fn vehicle_hits_accumulate_damage_and_recover_the_java_items() {
-        let mut world = World::new(887, WorldType::Empty);
-        world.ensure_chunk(ChunkPos::default()).unwrap();
-        let input = InputFrame::default();
-        let position = DVec3::new(8.5, 10., 8.5);
-        for mode in -2..=3 {
-            for creative in [false, true] {
-                for damage in [1, 4, 5] {
-                    for gap in [0, 4, 12] {
-                        let mut entities = Entities::default();
-                        let kind = if mode < 0 {
-                            WorldEntityKind::Boat
-                        } else {
-                            WorldEntityKind::Minecart
-                        };
-                        let id = entities.spawn_extended(kind, position, DVec3::ZERO);
-                        let e = entities.data_mut(id).unwrap();
-                        if mode == -2 {
-                            let flag = Compound::from([
-                                ("id".into(), Tag::Short(16526)),
-                                ("Count".into(), Tag::Byte(1)),
-                                ("Damage".into(), Tag::Short(0)),
-                                (
-                                    "Data".into(),
-                                    Tag::Compound(Compound::from([("Audit".into(), Tag::Int(37))])),
-                                ),
-                            ]);
-                            e.insert("Flag".into(), Tag::Compound(flag));
-                        }
-                        if mode >= 0 {
-                            e.insert("Type".into(), Tag::Int(if mode == 3 { 1 } else { mode }));
-                            if mode == 3 {
-                                e.insert("TypeMeta".into(), Tag::Int(0xa1));
-                            }
-                            if matches!(mode, 1 | 3) {
-                                let cargo = Compound::from([
-                                    ("Slot".into(), Tag::Byte(2)),
-                                    ("id".into(), Tag::Short(1)),
-                                    ("Count".into(), Tag::Byte(7)),
+        {
+            let mut world = World::new(887, WorldType::Empty);
+            world.ensure_chunk(ChunkPos::default()).unwrap();
+            let input = InputFrame::default();
+            let position = DVec3::new(8.5, 10., 8.5);
+            for mode in -2..=3 {
+                for creative in [false, true] {
+                    for damage in [1, 4, 5] {
+                        for gap in [0, 4, 12] {
+                            let mut entities = Entities::default();
+                            let kind = if mode < 0 {
+                                WorldEntityKind::Boat
+                            } else {
+                                WorldEntityKind::Minecart
+                            };
+                            let id = entities.spawn_extended(kind, position, DVec3::ZERO);
+                            let e = entities.data_mut(id).unwrap();
+                            if mode == -2 {
+                                let flag = Compound::from([
+                                    ("id".into(), Tag::Short(16526)),
+                                    ("Count".into(), Tag::Byte(1)),
                                     ("Damage".into(), Tag::Short(0)),
                                     (
                                         "Data".into(),
                                         Tag::Compound(Compound::from([(
                                             "Audit".into(),
-                                            Tag::Int(73),
+                                            Tag::Int(37),
                                         )])),
                                     ),
                                 ]);
-                                e.insert(
-                                    "Items".into(),
-                                    Tag::List {
-                                        elem_tag: 10,
-                                        items: vec![Tag::Compound(cargo)],
-                                    },
-                                );
+                                e.insert("Flag".into(), Tag::Compound(flag));
                             }
-                        }
-                        let mut rng = JavaRandom::new(887);
-                        let mut hits = 0;
-                        while entities.entity_position(id).is_some() && hits < 12 {
-                            entities.hurt_vehicle(&world, id, damage, creative, 600, &mut rng);
-                            hits += 1;
-                            if entities.entity_position(id).is_some() {
-                                for _ in 0..gap {
-                                    entities.tick_vehicles(
-                                        &mut world,
-                                        None,
-                                        &input,
-                                        DVec3::ZERO,
-                                        &mut Vec::new(),
+                            if mode >= 0 {
+                                e.insert("Type".into(), Tag::Int(if mode == 3 { 1 } else { mode }));
+                                if mode == 3 {
+                                    e.insert("TypeMeta".into(), Tag::Int(0xa1));
+                                }
+                                if matches!(mode, 1 | 3) {
+                                    let cargo = Compound::from([
+                                        ("Slot".into(), Tag::Byte(2)),
+                                        ("id".into(), Tag::Short(1)),
+                                        ("Count".into(), Tag::Byte(7)),
+                                        ("Damage".into(), Tag::Short(0)),
+                                        (
+                                            "Data".into(),
+                                            Tag::Compound(Compound::from([(
+                                                "Audit".into(),
+                                                Tag::Int(73),
+                                            )])),
+                                        ),
+                                    ]);
+                                    e.insert(
+                                        "Items".into(),
+                                        Tag::List {
+                                            elem_tag: 10,
+                                            items: vec![Tag::Compound(cargo)],
+                                        },
                                     );
-                                    let e = &mut entities.extra[0];
-                                    e.state.position = position;
-                                    e.velocity = DVec3::ZERO;
                                 }
                             }
-                        }
-                        let mut drops = entities
-                            .list
-                            .iter()
-                            .filter_map(|item| {
-                                let EntityKind::Dropped(stack) = item.state.kind else {
-                                    return None;
-                                };
-                                let audit = stack
-                                    .item_data()
-                                    .get("Audit")
-                                    .and_then(|x| match x {
-                                        Tag::Int(v) => Some(*v),
-                                        _ => None,
-                                    })
-                                    .unwrap_or(0);
-                                Some(format!(
-                                    "{}:{}:{}:{audit}",
-                                    stack.id, stack.meta, stack.count
-                                ))
-                            })
-                            .collect::<Vec<_>>();
-                        drops.sort();
-                        let alive = entities.entity_position(id).is_some();
-                        println!(
-                            "vehicle-case {mode} {creative} {damage} {gap} {hits} {alive} {}",
-                            drops.join(",")
-                        );
-                        let expected_break = if creative {
-                            1
-                        } else {
-                            (1..=12)
-                                .find(|&n| 10 * damage * n - gap * (n - 1) > 40)
-                                .unwrap_or(13)
-                        };
-                        assert_eq!(hits, expected_break.min(12));
-                        assert_eq!(alive, expected_break > 12);
-                        if !alive && matches!(mode, 1 | 3) {
-                            assert!(drops.iter().any(|item| item == "1:0:7:73"));
+                            let mut rng = JavaRandom::new(887);
+                            let mut hits = 0;
+                            while entities.entity_position(id).is_some() && hits < 12 {
+                                entities.hurt_vehicle(&world, id, damage, creative, 600, &mut rng);
+                                hits += 1;
+                                if entities.entity_position(id).is_some() {
+                                    for _ in 0..gap {
+                                        entities.tick_vehicles(
+                                            &mut world,
+                                            None,
+                                            &input,
+                                            DVec3::ZERO,
+                                            &mut Vec::new(),
+                                        );
+                                        let e = &mut entities.extra[0];
+                                        e.state.position = position;
+                                        e.velocity = DVec3::ZERO;
+                                    }
+                                }
+                            }
+                            let mut drops = entities
+                                .list
+                                .iter()
+                                .filter_map(|item| {
+                                    let EntityKind::Dropped(stack) = item.state.kind else {
+                                        return None;
+                                    };
+                                    let audit = stack
+                                        .item_data()
+                                        .get("Audit")
+                                        .and_then(|x| match x {
+                                            Tag::Int(v) => Some(*v),
+                                            _ => None,
+                                        })
+                                        .unwrap_or(0);
+                                    Some(format!(
+                                        "{}:{}:{}:{audit}",
+                                        stack.id, stack.meta, stack.count
+                                    ))
+                                })
+                                .collect::<Vec<_>>();
+                            drops.sort();
+                            let alive = entities.entity_position(id).is_some();
+                            println!(
+                                "vehicle-case {mode} {creative} {damage} {gap} {hits} {alive} {}",
+                                drops.join(",")
+                            );
+                            let expected_break = if creative {
+                                1
+                            } else {
+                                (1..=12)
+                                    .find(|&n| 10 * damage * n - gap * (n - 1) > 40)
+                                    .unwrap_or(13)
+                            };
+                            assert_eq!(hits, expected_break.min(12));
+                            assert_eq!(alive, expected_break > 12);
+                            if !alive && matches!(mode, 1 | 3) {
+                                assert!(drops.iter().any(|item| item == "1:0:7:73"));
+                            }
                         }
                     }
                 }

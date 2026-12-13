@@ -494,45 +494,44 @@ mod tests {
     use super::*;
     /// AUDIO-29: `random.page` plays once per tick, only when the left page changed.
     #[test]
-    fn turning_a_page_plays_the_page_sound_once_per_tick() {
-        let mut g = GuiState::default();
-        g.guide.play_page_sound(0);
-        assert!(g.take_page_sound().is_none(), "unchanged page stays quiet");
-        g.guide.go(1);
-        assert!(g.take_page_sound().is_none(), "index links turn silently");
-        g.guide.play_page_sound(0);
-        let pitch = g.take_page_sound().expect("page turn cue");
-        assert!((0.8..=1.0).contains(&pitch));
-        g.guide.history(false);
-        assert!(g.take_page_sound().is_none(), "one cue per tick");
-        g.tick_guidebook();
-        g.guide.history(true);
-        assert!(g.take_page_sound().is_some());
-    }
-
-    #[test]
-    fn lookup_keeps_exact_item_names_even_when_no_recipe_matches() {
-        let mut gui = GuiState::default();
-        gui.open_guidebook_cover();
-        assert_eq!(gui.guide.spread, 0);
-        gui.guide_lookup("Red Wool".into(), false);
-        assert_eq!(gui.guide.pending_query.as_deref(), Some("r:Red Wool!"));
-        gui.guide_lookup("Nothing".into(), true);
-        assert_eq!(gui.guide.pending_query.as_deref(), Some("u:Nothing!"));
-        assert_eq!(gui.stack, vec![Screen::Guidebook]);
-    }
-    #[test]
-    fn page_history_tracks_both_directions_and_discards_the_forward_branch() {
-        let mut g = GuideState::default();
-        g.go(2);
-        g.go(13);
-        g.history(false);
-        assert_eq!(g.spread, 2);
-        g.history(true);
-        assert_eq!(g.spread, 13);
-        g.history(false);
-        g.go(4);
-        g.history(true);
-        assert_eq!(g.spread, 4);
+    fn guidebook_lookup_history_and_page_sound() {
+        {
+            let mut g = GuiState::default();
+            g.guide.play_page_sound(0);
+            assert!(g.take_page_sound().is_none(), "unchanged page stays quiet");
+            g.guide.go(1);
+            assert!(g.take_page_sound().is_none(), "index links turn silently");
+            g.guide.play_page_sound(0);
+            let pitch = g.take_page_sound().expect("page turn cue");
+            assert!((0.8..=1.0).contains(&pitch));
+            g.guide.history(false);
+            assert!(g.take_page_sound().is_none(), "one cue per tick");
+            g.tick_guidebook();
+            g.guide.history(true);
+            assert!(g.take_page_sound().is_some());
+        }
+        {
+            let mut gui = GuiState::default();
+            gui.open_guidebook_cover();
+            assert_eq!(gui.guide.spread, 0);
+            gui.guide_lookup("Red Wool".into(), false);
+            assert_eq!(gui.guide.pending_query.as_deref(), Some("r:Red Wool!"));
+            gui.guide_lookup("Nothing".into(), true);
+            assert_eq!(gui.guide.pending_query.as_deref(), Some("u:Nothing!"));
+            assert_eq!(gui.stack, vec![Screen::Guidebook]);
+        }
+        {
+            let mut g = GuideState::default();
+            g.go(2);
+            g.go(13);
+            g.history(false);
+            assert_eq!(g.spread, 2);
+            g.history(true);
+            assert_eq!(g.spread, 13);
+            g.history(false);
+            g.go(4);
+            g.history(true);
+            assert_eq!(g.spread, 4);
+        }
     }
 }

@@ -1387,169 +1387,167 @@ pub(crate) fn populate_animals(c: &mut crate::ChunkData, seed: i64) {
 mod motion_tests {
     use super::*;
     #[test]
-    fn no_ai_mob_restores_head_independently_of_default_body_yaw() {
-        let mut mobs = Entities::default();
-        let p = DVec3::new(5.5, 7., 5.5);
-        let mut saved = Entity::new(1, EntityKind::Passive(MobKind::Sheep), p, DVec3::ZERO);
-        saved.state.yaw = 180.;
-        saved.original.insert("noAI".into(), Tag::Byte(1));
-        assert!(mobs.load(&saved.save()));
-        let mut world = World::new(12345, crate::WorldType::Flat);
-        world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
-        mobs.tick(
-            &world,
-            p - DVec3::Y,
-            &mut Inventory::default(),
-            &RegistryBundle::default(),
-        );
-        let sheep = mobs.render_states().next().unwrap();
-        assert_eq!(sheep.position, p);
-        assert_eq!(sheep.body_yaw, 0.);
-        assert_eq!(sheep.head_yaw, 180.);
-    }
-
-    #[test]
-    fn passive_walking_body_keeps_its_course_past_a_player() {
-        let mut world = World::new(12345, crate::WorldType::Flat);
-        world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
-        let start = DVec3::new(8.5, 7., 5.5);
-        let mut sheep = Entity::new(1, EntityKind::Passive(MobKind::Sheep), start, DVec3::ZERO);
-        sheep.wander = 100;
-        sheep.grounded = true;
-        sheep.original.insert("BtaRustMoving".into(), Tag::Byte(1));
-        let player_behind = start - DVec3::Z * 2.;
-        for _ in 0..20 {
-            sheep.wander_step(&world);
-            sheep.advance(&world, player_behind, sheep.bounds(), true, false);
-        }
-        assert!(sheep.state.position.z > start.z + 2.);
-        assert!(sheep.state.body_yaw.abs() < 1.);
-        assert!(sheep.state.head_yaw.abs() < 1.);
-    }
-
-    #[test]
-    fn ice_reduces_mob_acceleration_and_retains_more_velocity() {
-        let mut world = World::new(12345, crate::WorldType::Flat);
-        world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
-        let pos = DVec3::new(5.5, 7., 5.5);
-        let ground = crate::BlockPos::from_coords([5.5, 6., 5.5]);
-        world.set_block(ground, crate::ids::STONE, 0);
-        let stone = mob_acceleration(&world, pos, true, 0.065);
-        let stone_drag = mob_movement_scale(&world, pos, true);
-        world.set_block(ground, crate::ids::ICE, 0);
-        let ice = mob_acceleration(&world, pos, true, 0.065);
-        let ice_drag = mob_movement_scale(&world, pos, true);
-        assert!((ice / stone - (0.6_f64 / 0.98).powi(3)).abs() < 1e-6);
-        assert!(ice_drag > stone_drag);
-        assert!(ice / f64::from(1. - ice_drag) < stone / f64::from(1. - stone_drag));
-    }
-
-    #[test]
-    fn walking_mobs_clear_a_block_and_render_between_ticks() {
-        let mut world = World::new(12345, crate::WorldType::Flat);
-        world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
-        for z in 5..15 {
-            world.set_block(crate::BlockPos { x: 5, y: 7, z }, crate::ids::STONE, 0);
-        }
-        for species in [MobKind::Pig, MobKind::Sheep, MobKind::Cow, MobKind::Chicken] {
-            let mut entities = Entities::default();
-            entities.spawn(
-                EntityKind::Passive(species),
-                DVec3::new(5.5, 7., 4.),
-                DVec3::ZERO,
+    fn mob_pose_heading_and_step_motion() {
+        {
+            let mut mobs = Entities::default();
+            let p = DVec3::new(5.5, 7., 5.5);
+            let mut saved = Entity::new(1, EntityKind::Passive(MobKind::Sheep), p, DVec3::ZERO);
+            saved.state.yaw = 180.;
+            saved.original.insert("noAI".into(), Tag::Byte(1));
+            assert!(mobs.load(&saved.save()));
+            let mut world = World::new(12345, crate::WorldType::Flat);
+            world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+            mobs.tick(
+                &world,
+                p - DVec3::Y,
+                &mut Inventory::default(),
+                &RegistryBundle::default(),
             );
-            let mut inv = Inventory::default();
-            let reg = RegistryBundle::default();
-            entities.list[0].set_path(&world, DVec3::new(5.5, 8., 12.5), 16, species.into());
-            for _ in 0..45 {
-                let old = entities.list[0].state.position;
-                entities.begin_tick();
-                entities.tick(&world, DVec3::ZERO, &mut inv, &reg);
-                let new = entities.list[0].state.position;
-                assert_eq!(
-                    entities.interpolated_states(0.5).next().unwrap().position,
-                    old.lerp(new, 0.5)
+            let sheep = mobs.render_states().next().unwrap();
+            assert_eq!(sheep.position, p);
+            assert_eq!(sheep.body_yaw, 0.);
+            assert_eq!(sheep.head_yaw, 180.);
+        }
+        {
+            let mut world = World::new(12345, crate::WorldType::Flat);
+            world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+            let start = DVec3::new(8.5, 7., 5.5);
+            let mut sheep = Entity::new(1, EntityKind::Passive(MobKind::Sheep), start, DVec3::ZERO);
+            sheep.wander = 100;
+            sheep.grounded = true;
+            sheep.original.insert("BtaRustMoving".into(), Tag::Byte(1));
+            let player_behind = start - DVec3::Z * 2.;
+            for _ in 0..20 {
+                sheep.wander_step(&world);
+                sheep.advance(&world, player_behind, sheep.bounds(), true, false);
+            }
+            assert!(sheep.state.position.z > start.z + 2.);
+            assert!(sheep.state.body_yaw.abs() < 1.);
+            assert!(sheep.state.head_yaw.abs() < 1.);
+        }
+        {
+            let mut world = World::new(12345, crate::WorldType::Flat);
+            world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+            for z in 5..15 {
+                world.set_block(crate::BlockPos { x: 5, y: 7, z }, crate::ids::STONE, 0);
+            }
+            for species in [MobKind::Pig, MobKind::Sheep, MobKind::Cow, MobKind::Chicken] {
+                let mut entities = Entities::default();
+                entities.spawn(
+                    EntityKind::Passive(species),
+                    DVec3::new(5.5, 7., 4.),
+                    DVec3::ZERO,
                 );
-                if new.y == 8. && new.z > 5.5 {
-                    break;
-                }
-            }
-            let pos = entities.list[0].state.position;
-            assert!(pos.y == 8. && pos.z > 5.5, "{species:?} at {pos}");
-        }
-    }
-
-    #[test]
-    fn sheep_and_chickens_bob_and_emit_water_entry_effects() {
-        use crate::{BlockPos, Sim, ids::FLUID_WATER_STILL, sim::ParticleKind};
-        let mut world = World::new(12345, crate::WorldType::Flat);
-        for x in -2..=2 {
-            for z in -2..=2 {
-                world.ensure_chunk(ChunkPos { x, z }).unwrap();
-            }
-        }
-        for x in 5..=11 {
-            for z in 5..=11 {
-                for y in 7..=9 {
-                    world.set_block(BlockPos { x, y, z }, FLUID_WATER_STILL, 0);
-                }
-            }
-        }
-        let mut sim = Sim::new(world).unwrap();
-        sim.player.position = DVec3::new(2.5, 7., 2.5);
-        for (kind, x) in [(MobKind::Sheep, 7.5), (MobKind::Chicken, 9.5)] {
-            sim.entities.spawn(
-                EntityKind::Passive(kind),
-                DVec3::new(x, 11., 8.5),
-                DVec3::ZERO,
-            );
-        }
-        // Keep the animals over the same still-water surface for the full trace.
-        for e in &mut sim.entities.list {
-            e.wander = 100;
-        }
-        let mut entries = [0; 2];
-        let mut previous_y = [11.; 2];
-        let mut went_down_near_surface = [false; 2];
-        let mut rose_near_surface = [false; 2];
-        let mut chicken_flapped_in_water = false;
-        let mut peak_sheep_descent = 0.0_f64;
-        let mut peak_chicken_descent = 0.0_f64;
-        for _ in 0..90 {
-            sim.step(Default::default()).unwrap();
-            for event in sim.drain_particles() {
-                if let ParticleKind::WaterEntry { width, .. } = event.kind {
-                    let index = usize::from(width < 0.5);
-                    entries[index] += 1;
-                    assert!((9.5..10.).contains(&event.position.y), "{event:?}");
-                }
-            }
-            for e in sim.extended_entities() {
-                let index = match e.pose.kind {
-                    WorldEntityKind::Mob(MobSpecies::Sheep) => 0,
-                    WorldEntityKind::Mob(MobSpecies::Chicken) => 1,
-                    _ => continue,
-                };
-                if e.pose.position.y > 10. {
-                    if index == 0 {
-                        peak_sheep_descent = peak_sheep_descent.max(-e.velocity.y);
-                    } else {
-                        peak_chicken_descent = peak_chicken_descent.max(-e.velocity.y);
+                let mut inv = Inventory::default();
+                let reg = RegistryBundle::default();
+                entities.list[0].set_path(&world, DVec3::new(5.5, 8., 12.5), 16, species.into());
+                for _ in 0..45 {
+                    let old = entities.list[0].state.position;
+                    entities.begin_tick();
+                    entities.tick(&world, DVec3::ZERO, &mut inv, &reg);
+                    let new = entities.list[0].state.position;
+                    assert_eq!(
+                        entities.interpolated_states(0.5).next().unwrap().position,
+                        old.lerp(new, 0.5)
+                    );
+                    if new.y == 8. && new.z > 5.5 {
+                        break;
                     }
                 }
-                if (9.3..10.1).contains(&e.pose.position.y) && entries[index] > 0 {
-                    let dy = e.pose.position.y - previous_y[index];
-                    went_down_near_surface[index] |= dy < -0.005;
-                    rose_near_surface[index] |= dy > 0.005;
-                    chicken_flapped_in_water |= index == 1 && e.pose.chicken_flap[1] > 0.9;
-                }
-                previous_y[index] = e.pose.position.y;
+                let pos = entities.list[0].state.position;
+                assert!(pos.y == 8. && pos.z > 5.5, "{species:?} at {pos}");
             }
         }
-        assert!(entries.into_iter().all(|count| count >= 2), "{entries:?}");
-        assert!(went_down_near_surface.into_iter().all(|v| v));
-        assert!(rose_near_surface.into_iter().all(|v| v));
-        assert!(chicken_flapped_in_water);
-        assert!(peak_chicken_descent < peak_sheep_descent);
+    }
+
+    #[test]
+    fn mob_ice_and_water_entry_physics() {
+        {
+            let mut world = World::new(12345, crate::WorldType::Flat);
+            world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+            let pos = DVec3::new(5.5, 7., 5.5);
+            let ground = crate::BlockPos::from_coords([5.5, 6., 5.5]);
+            world.set_block(ground, crate::ids::STONE, 0);
+            let stone = mob_acceleration(&world, pos, true, 0.065);
+            let stone_drag = mob_movement_scale(&world, pos, true);
+            world.set_block(ground, crate::ids::ICE, 0);
+            let ice = mob_acceleration(&world, pos, true, 0.065);
+            let ice_drag = mob_movement_scale(&world, pos, true);
+            assert!((ice / stone - (0.6_f64 / 0.98).powi(3)).abs() < 1e-6);
+            assert!(ice_drag > stone_drag);
+            assert!(ice / f64::from(1. - ice_drag) < stone / f64::from(1. - stone_drag));
+        }
+        {
+            use crate::{BlockPos, Sim, ids::FLUID_WATER_STILL, sim::ParticleKind};
+            let mut world = World::new(12345, crate::WorldType::Flat);
+            for x in -2..=2 {
+                for z in -2..=2 {
+                    world.ensure_chunk(ChunkPos { x, z }).unwrap();
+                }
+            }
+            for x in 5..=11 {
+                for z in 5..=11 {
+                    for y in 7..=9 {
+                        world.set_block(BlockPos { x, y, z }, FLUID_WATER_STILL, 0);
+                    }
+                }
+            }
+            let mut sim = Sim::new(world).unwrap();
+            sim.player.position = DVec3::new(2.5, 7., 2.5);
+            for (kind, x) in [(MobKind::Sheep, 7.5), (MobKind::Chicken, 9.5)] {
+                sim.entities.spawn(
+                    EntityKind::Passive(kind),
+                    DVec3::new(x, 11., 8.5),
+                    DVec3::ZERO,
+                );
+            }
+            // Keep the animals over the same still-water surface for the full trace.
+            for e in &mut sim.entities.list {
+                e.wander = 100;
+            }
+            let mut entries = [0; 2];
+            let mut previous_y = [11.; 2];
+            let mut went_down_near_surface = [false; 2];
+            let mut rose_near_surface = [false; 2];
+            let mut chicken_flapped_in_water = false;
+            let mut peak_sheep_descent = 0.0_f64;
+            let mut peak_chicken_descent = 0.0_f64;
+            for _ in 0..90 {
+                sim.step(Default::default()).unwrap();
+                for event in sim.drain_particles() {
+                    if let ParticleKind::WaterEntry { width, .. } = event.kind {
+                        let index = usize::from(width < 0.5);
+                        entries[index] += 1;
+                        assert!((9.5..10.).contains(&event.position.y), "{event:?}");
+                    }
+                }
+                for e in sim.extended_entities() {
+                    let index = match e.pose.kind {
+                        WorldEntityKind::Mob(MobSpecies::Sheep) => 0,
+                        WorldEntityKind::Mob(MobSpecies::Chicken) => 1,
+                        _ => continue,
+                    };
+                    if e.pose.position.y > 10. {
+                        if index == 0 {
+                            peak_sheep_descent = peak_sheep_descent.max(-e.velocity.y);
+                        } else {
+                            peak_chicken_descent = peak_chicken_descent.max(-e.velocity.y);
+                        }
+                    }
+                    if (9.3..10.1).contains(&e.pose.position.y) && entries[index] > 0 {
+                        let dy = e.pose.position.y - previous_y[index];
+                        went_down_near_surface[index] |= dy < -0.005;
+                        rose_near_surface[index] |= dy > 0.005;
+                        chicken_flapped_in_water |= index == 1 && e.pose.chicken_flap[1] > 0.9;
+                    }
+                    previous_y[index] = e.pose.position.y;
+                }
+            }
+            assert!(entries.into_iter().all(|count| count >= 2), "{entries:?}");
+            assert!(went_down_near_surface.into_iter().all(|v| v));
+            assert!(rose_near_surface.into_iter().all(|v| v));
+            assert!(chicken_flapped_in_water);
+            assert!(peak_chicken_descent < peak_sheep_descent);
+        }
     }
 }

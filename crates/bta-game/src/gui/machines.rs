@@ -220,38 +220,38 @@ mod tests {
     }
 
     #[test]
-    fn trommel_gauge_and_frame_follow_machine_progress() {
-        let mut t = Machine::new(MachineKind::Trommel);
-        assert_eq!(t.trommel_indicators(), (None, 0.));
-        t.burn_ticks = 25;
-        t.cook_ticks = 19;
-        assert_eq!(t.trommel_indicators(), (Some(6.), 3.));
-        t.max_burn_ticks = 1600;
-        t.cook_ticks = 25;
-        assert_eq!(t.trommel_indicators(), (Some(0.), 0.));
-    }
-
-    #[test]
-    fn machines_round_trip_through_sim_containers() {
-        for (block, kind) in [
-            (DISPENSER, MachineKind::Dispenser),
-            (BLAST_FURNACE_IDLE, MachineKind::BlastFurnace),
-            (TROMMEL_IDLE, MachineKind::Trommel),
-        ] {
-            let (mut s, p) = sim_with(block);
-            assert_eq!(open_machine(&s, p), Some(kind));
-            let m = machine(&s, p).expect("world created the tile entity");
-            assert_eq!(m.kind, kind);
-            assert_eq!(m.slots.len(), kind.slots());
-            assert!(set_machine_slot(&mut s, p, 1, Some(ItemStack::new(7, 3))));
-            assert_eq!(machine(&s, p).unwrap().slots[1], Some(ItemStack::new(7, 3)));
-            // Native NBT: the slot shows up in Sim::container_slots too.
-            assert_eq!(s.container_slots(p)[1], Some(ItemStack::new(7, 3)));
+    fn machine_gui_gauges_and_roundtrip() {
+        {
+            let mut t = Machine::new(MachineKind::Trommel);
+            assert_eq!(t.trommel_indicators(), (None, 0.));
+            t.burn_ticks = 25;
+            t.cook_ticks = 19;
+            assert_eq!(t.trommel_indicators(), (Some(6.), 3.));
+            t.max_burn_ticks = 1600;
+            t.cook_ticks = 25;
+            assert_eq!(t.trommel_indicators(), (Some(0.), 0.));
         }
-        assert!(MachineKind::BlastFurnace.is_output(3));
-        assert_eq!(
-            MachineKind::of_block(TROMMEL_ACTIVE),
-            Some(MachineKind::Trommel)
-        );
+        {
+            for (block, kind) in [
+                (DISPENSER, MachineKind::Dispenser),
+                (BLAST_FURNACE_IDLE, MachineKind::BlastFurnace),
+                (TROMMEL_IDLE, MachineKind::Trommel),
+            ] {
+                let (mut s, p) = sim_with(block);
+                assert_eq!(open_machine(&s, p), Some(kind));
+                let m = machine(&s, p).expect("world created the tile entity");
+                assert_eq!(m.kind, kind);
+                assert_eq!(m.slots.len(), kind.slots());
+                assert!(set_machine_slot(&mut s, p, 1, Some(ItemStack::new(7, 3))));
+                assert_eq!(machine(&s, p).unwrap().slots[1], Some(ItemStack::new(7, 3)));
+                // Native NBT: the slot shows up in Sim::container_slots too.
+                assert_eq!(s.container_slots(p)[1], Some(ItemStack::new(7, 3)));
+            }
+            assert!(MachineKind::BlastFurnace.is_output(3));
+            assert_eq!(
+                MachineKind::of_block(TROMMEL_ACTIVE),
+                Some(MachineKind::Trommel)
+            );
+        }
     }
 }

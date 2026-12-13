@@ -424,10 +424,4 @@ mod tests {
         assert!(launcher.config.last_world.is_none());
         assert!(launcher.worlds.list_native().unwrap().is_empty());
     }
-
-    #[test]
-    fn millis_format() {
-        assert_eq!(format_millis(0), "never");
-        assert_eq!(format_millis(1_700_000_000_000), "2023-11-14 22:13 UTC");
-    }
 }

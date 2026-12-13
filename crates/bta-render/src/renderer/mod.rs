@@ -112,11 +112,38 @@ fn linear_display_filter(render_scale: f32) -> bool {
 
 #[cfg(test)]
 #[test]
-fn display_filter_matches_the_seven_java_render_scale_options() {
-    assert_eq!(
-        [0.0625, 0.125, 0.25, 0.5, 1., 2., 4.].map(linear_display_filter),
-        [false, false, false, false, true, true, true]
-    );
+fn renderer_scale_filter_and_entity_outlines() {
+    {
+        assert_eq!(
+            [0.0625, 0.125, 0.25, 0.5, 1., 2., 4.].map(linear_display_filter),
+            [false, false, false, false, true, true, true]
+        );
+    }
+    {
+        use bta_world::{ChunkPos, Sim, WorldType, entities::WorldEntityKind};
+        for (kind, thickness) in [
+            (
+                WorldEntityKind::Painting,
+                2. * (0.5 / 32. + f64::from(0.01f32)),
+            ),
+            (WorldEntityKind::FallingBlock, 1.),
+        ] {
+            let mut world = World::new(0, WorldType::Empty);
+            world.ensure_chunk(ChunkPos::default()).unwrap();
+            let mut sim = Sim::new(world).unwrap();
+            sim.world
+                .set_block(bta_world::BlockPos { x: 8, y: 11, z: 11 }, 1, 0);
+            sim.player.position = DVec3::new(8.5, 10., 8.5);
+            assert!(sim.target().is_some());
+            sim.entities
+                .spawn_extended(kind, DVec3::new(8.5, 11.5, 10.), DVec3::ZERO);
+            let frame = FrameWorld::from_sim(&sim, 4, 1.);
+            assert!(frame.selection.is_none());
+            let bounds = frame.selected_entity_bounds.unwrap();
+            assert_eq!(bounds.max_x - bounds.min_x, 1.);
+            assert!((bounds.max_z - bounds.min_z - thickness).abs() < 1e-12);
+        }
+    }
 }
 
 #[derive(Default)]
@@ -360,38 +387,6 @@ impl<'a> FrameWorld<'a> {
                 ),
             )),
             show_hand: true,
-        }
-    }
-}
-
-#[cfg(test)]
-mod selection_tests {
-    use super::*;
-    use bta_world::{ChunkPos, Sim, WorldType, entities::WorldEntityKind};
-
-    #[test]
-    fn painting_and_falling_block_replace_the_block_outline_in_front_of_it() {
-        for (kind, thickness) in [
-            (
-                WorldEntityKind::Painting,
-                2. * (0.5 / 32. + f64::from(0.01f32)),
-            ),
-            (WorldEntityKind::FallingBlock, 1.),
-        ] {
-            let mut world = World::new(0, WorldType::Empty);
-            world.ensure_chunk(ChunkPos::default()).unwrap();
-            let mut sim = Sim::new(world).unwrap();
-            sim.world
-                .set_block(bta_world::BlockPos { x: 8, y: 11, z: 11 }, 1, 0);
-            sim.player.position = DVec3::new(8.5, 10., 8.5);
-            assert!(sim.target().is_some());
-            sim.entities
-                .spawn_extended(kind, DVec3::new(8.5, 11.5, 10.), DVec3::ZERO);
-            let frame = FrameWorld::from_sim(&sim, 4, 1.);
-            assert!(frame.selection.is_none());
-            let bounds = frame.selected_entity_bounds.unwrap();
-            assert_eq!(bounds.max_x - bounds.min_x, 1.);
-            assert!((bounds.max_z - bounds.min_z - thickness).abs() < 1e-12);
         }
     }
 }

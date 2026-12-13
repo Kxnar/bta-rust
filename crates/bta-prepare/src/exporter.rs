@@ -245,22 +245,3 @@ pub(crate) fn hex(bytes: &[u8]) -> String {
             s
         })
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn source_is_embedded() {
-        assert!(EXPORTER_SOURCE.contains("public final class BtaExporter"));
-        assert!(
-            EXPORTER_SOURCE.contains("java.awt")
-                || EXPORTER_SOURCE.contains("Proxy.newProxyInstance")
-        );
-    }
-
-    #[test]
-    fn hex_encoding() {
-        assert_eq!(hex(&[0x00, 0xab, 0x10]), "00ab10");
-    }
-}

@@ -364,36 +364,36 @@ mod tests {
     use super::*;
 
     #[test]
-    fn arrow_mesh_has_one_quad_per_surface() {
-        let layer = SkinSet::layer("arrows").unwrap() as usize;
-        let mut images = vec![RgbaImage::default(); layer + 1];
-        images[layer] = RgbaImage {
-            width: 16,
-            height: 32,
-            rgba: vec![255; 16 * 32 * 4],
-        };
-        let skins = SkinSet {
-            images,
-            sheep_colors: [[255; 4]; 16],
-            width: 16,
-            height: 32,
-        };
-        let mut vertices = Vec::new();
-        arrow_mesh(&mut vertices, &skins);
-        assert_eq!(vertices.len(), 3 * crate::mesh::TRI.len());
-    }
-
-    #[test]
-    fn every_mesh_def_has_a_skin() {
-        for def in mesh_defs() {
-            assert!(SkinSet::layer(&def.skin).is_some(), "{} skin", def.key);
+    fn entity_mesh_defs_and_arrows() {
+        {
+            let layer = SkinSet::layer("arrows").unwrap() as usize;
+            let mut images = vec![RgbaImage::default(); layer + 1];
+            images[layer] = RgbaImage {
+                width: 16,
+                height: 32,
+                rgba: vec![255; 16 * 32 * 4],
+            };
+            let skins = SkinSet {
+                images,
+                sheep_colors: [[255; 4]; 16],
+                width: 16,
+                height: 32,
+            };
+            let mut vertices = Vec::new();
+            arrow_mesh(&mut vertices, &skins);
+            assert_eq!(vertices.len(), 3 * crate::mesh::TRI.len());
         }
-        assert_eq!(SkinSet::layer("player"), Some(0));
-        assert_eq!(SkinSet::layer("pig_1"), Some(SKINS.len() as u32));
-        assert_eq!(
-            SkinSet::layer("chicken_3").map(|l| l as usize),
-            Some(SKINS.len() + 4 + 3 + 2)
-        );
-        assert_eq!(SkinSet::layer("chicken_4"), None);
+        {
+            for def in mesh_defs() {
+                assert!(SkinSet::layer(&def.skin).is_some(), "{} skin", def.key);
+            }
+            assert_eq!(SkinSet::layer("player"), Some(0));
+            assert_eq!(SkinSet::layer("pig_1"), Some(SKINS.len() as u32));
+            assert_eq!(
+                SkinSet::layer("chicken_3").map(|l| l as usize),
+                Some(SKINS.len() + 4 + 3 + 2)
+            );
+            assert_eq!(SkinSet::layer("chicken_4"), None);
+        }
     }
 }

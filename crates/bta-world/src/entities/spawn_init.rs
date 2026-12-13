@@ -193,146 +193,138 @@ mod tests {
     }
 
     #[test]
-    fn skeleton_riders_match_difficulty_rolls_and_follow_their_mount() {
-        let mut world = flat();
-        for (kind, height) in [
-            (MobSpecies::Spider, 25.174999982118607),
-            (MobSpecies::Scorpion, 24.650000002235174),
-        ] {
-            for (difficulty, seeds, expected) in [
-                (0, 64, &[][..]),
-                (1, 64, &[18, 61]),
-                (2, 64, &[18, 61]),
-                (
-                    3,
-                    512,
-                    &[
-                        0, 38, 49, 104, 169, 207, 222, 268, 287, 359, 374, 420, 439, 469, 494,
-                    ],
-                ),
+    fn mob_spawn_equipment_riders_and_biome_init() {
+        {
+            let mut world = flat();
+            for (kind, height) in [
+                (MobSpecies::Spider, 25.174999982118607),
+                (MobSpecies::Scorpion, 24.650000002235174),
             ] {
-                world.difficulty = difficulty;
-                for seed in 0..seeds {
-                    let mut mobs = Entities::default();
-                    let pos = DVec3::new(8.5, 25., 8.5);
-                    let id = mobs.spawn_extended(WorldEntityKind::Mob(kind), pos, DVec3::ZERO);
-                    mobs.extra[0].rng = JavaRandom::new(seed);
-                    mobs.spawn_init(&world, id);
-                    assert_eq!(
-                        !mobs.hostiles.is_empty(),
-                        expected.contains(&seed),
-                        "{kind:?} {difficulty} {seed}"
-                    );
-                    if !mobs.hostiles.is_empty() {
-                        mobs.begin_tick();
-                        mobs.extra[0].state.position.x += 1.;
-                        mobs.extra[0].state.yaw = 50.;
-                        let rider = &mut mobs.hostiles[0];
-                        assert_eq!(rider.state.kind, HostileKind::Skeleton);
-                        rider.position_jockey(&mobs.extra);
-                        assert_eq!(rider.state.position, DVec3::new(9.5, height, 8.5));
-                        assert_eq!(rider.state.yaw, 10.);
-                        rider.position_jockey(&[]);
-                        assert!(rider.jockey.is_none());
+                for (difficulty, seeds, expected) in [
+                    (0, 64, &[][..]),
+                    (1, 64, &[18, 61]),
+                    (2, 64, &[18, 61]),
+                    (
+                        3,
+                        512,
+                        &[
+                            0, 38, 49, 104, 169, 207, 222, 268, 287, 359, 374, 420, 439, 469, 494,
+                        ],
+                    ),
+                ] {
+                    world.difficulty = difficulty;
+                    for seed in 0..seeds {
+                        let mut mobs = Entities::default();
+                        let pos = DVec3::new(8.5, 25., 8.5);
+                        let id = mobs.spawn_extended(WorldEntityKind::Mob(kind), pos, DVec3::ZERO);
+                        mobs.extra[0].rng = JavaRandom::new(seed);
+                        mobs.spawn_init(&world, id);
+                        assert_eq!(
+                            !mobs.hostiles.is_empty(),
+                            expected.contains(&seed),
+                            "{kind:?} {difficulty} {seed}"
+                        );
+                        if !mobs.hostiles.is_empty() {
+                            mobs.begin_tick();
+                            mobs.extra[0].state.position.x += 1.;
+                            mobs.extra[0].state.yaw = 50.;
+                            let rider = &mut mobs.hostiles[0];
+                            assert_eq!(rider.state.kind, HostileKind::Skeleton);
+                            rider.position_jockey(&mobs.extra);
+                            assert_eq!(rider.state.position, DVec3::new(9.5, height, 8.5));
+                            assert_eq!(rider.state.yaw, 10.);
+                            rider.position_jockey(&[]);
+                            assert!(rider.jockey.is_none());
+                        }
                     }
                 }
             }
         }
-    }
-
-    /// SIM-37: one wolf in 25 spawns carrying the dog disc, rolled from its random.
-    #[test]
-    fn some_wild_wolves_carry_the_dog_disc() {
-        let world = flat();
-        let mut mobs = Entities::default();
-        let mut carrying = 0;
-        for _ in 0..500 {
-            let id = mobs.spawn_extended(
-                WorldEntityKind::Mob(MobSpecies::Wolf),
-                DVec3::new(3.5, 7., 3.5),
-                DVec3::ZERO,
-            );
-            let mut rng = mobs.extra.last().unwrap().rng.clone();
-            let expect = rng.next_int_bounded(25) == 0;
-            mobs.spawn_init(&world, id);
-            let held = mobs.extra.last().unwrap().original.get("HeldItem");
-            assert_eq!(
-                held.and_then(save_state::stack),
-                expect.then(|| ItemStack::new(18395, 1))
-            );
-            carrying += usize::from(expect);
-        }
-        assert!((5..40).contains(&carrying), "{carrying}");
-    }
-
-    /// SIM-35: firefly clusters take their colour from the biome, saved as `colour`.
-    #[test]
-    fn firefly_clusters_take_the_biome_colour() {
-        assert_eq!(firefly_colour(Some("minecraft:overworld.taiga")), 2);
-        assert_eq!(firefly_colour(Some("minecraft:overworld.desert")), 1);
-        assert_eq!(firefly_colour(Some("minecraft:nether.crag")), 3);
-        assert_eq!(firefly_colour(Some("minecraft:overworld.swampland")), 0);
-        assert_eq!(firefly_colour(Some("minecraft:overworld.plains")), 0);
-        let world = flat();
-        let mut mobs = Entities::default();
-        spawn(&mut mobs, &world, MobSpecies::FireflyCluster);
-        let biome = world.biome_at(crate::BlockPos { x: 3, y: 7, z: 3 });
-        assert_eq!(
-            mobs.extra[0].original.get("colour"),
-            Some(&Tag::Byte(firefly_colour(biome)))
-        );
-    }
-
-    /// SIM-30: armored zombies roll a sword, a break order and breakpoints, and
-    /// crossing a breakpoint can shed chainlinks.
-    #[test]
-    fn armored_zombies_roll_equipment_and_shed_chainlinks() {
-        let world = flat();
-        let mut mobs = Entities::default();
-        let mut swords = 0;
-        for _ in 0..200 {
-            spawn(&mut mobs, &world, MobSpecies::ArmoredZombie);
-            let d = &mobs.extra.last().unwrap().original;
-            let Some(Tag::Int(points)) = d.get("breakpoints") else {
-                panic!("no breakpoints")
-            };
-            for i in 0..4 {
-                let point = (points >> (6 * i)) & 0x3F;
-                assert!((30 - 10 * i..40 - 10 * i).contains(&point));
+        {
+            let world = flat();
+            let mut mobs = Entities::default();
+            let mut carrying = 0;
+            for _ in 0..500 {
+                let id = mobs.spawn_extended(
+                    WorldEntityKind::Mob(MobSpecies::Wolf),
+                    DVec3::new(3.5, 7., 3.5),
+                    DVec3::ZERO,
+                );
+                let mut rng = mobs.extra.last().unwrap().rng.clone();
+                let expect = rng.next_int_bounded(25) == 0;
+                mobs.spawn_init(&world, id);
+                let held = mobs.extra.last().unwrap().original.get("HeldItem");
+                assert_eq!(
+                    held.and_then(save_state::stack),
+                    expect.then(|| ItemStack::new(18395, 1))
+                );
+                carrying += usize::from(expect);
             }
-            let Some(Tag::Short(order)) = d.get("breakorder") else {
-                panic!("no break order")
-            };
-            let mut seen: Vec<_> = (0..4).map(|i| (order >> (2 * i)) & 3).collect();
-            seen.sort();
-            assert_eq!(seen, [0, 1, 2, 3]);
-            swords += usize::from(d.get("hasSword") == Some(&Tag::Byte(1)));
+            assert!((5..40).contains(&carrying), "{carrying}");
         }
-        assert!((15..70).contains(&swords), "{swords}");
+        {
+            assert_eq!(firefly_colour(Some("minecraft:overworld.taiga")), 2);
+            assert_eq!(firefly_colour(Some("minecraft:overworld.desert")), 1);
+            assert_eq!(firefly_colour(Some("minecraft:nether.crag")), 3);
+            assert_eq!(firefly_colour(Some("minecraft:overworld.swampland")), 0);
+            assert_eq!(firefly_colour(Some("minecraft:overworld.plains")), 0);
+            let world = flat();
+            let mut mobs = Entities::default();
+            spawn(&mut mobs, &world, MobSpecies::FireflyCluster);
+            let biome = world.biome_at(crate::BlockPos { x: 3, y: 7, z: 3 });
+            assert_eq!(
+                mobs.extra[0].original.get("colour"),
+                Some(&Tag::Byte(firefly_colour(biome)))
+            );
+        }
+        {
+            let world = flat();
+            let mut mobs = Entities::default();
+            let mut swords = 0;
+            for _ in 0..200 {
+                spawn(&mut mobs, &world, MobSpecies::ArmoredZombie);
+                let d = &mobs.extra.last().unwrap().original;
+                let Some(Tag::Int(points)) = d.get("breakpoints") else {
+                    panic!("no breakpoints")
+                };
+                for i in 0..4 {
+                    let point = (points >> (6 * i)) & 0x3F;
+                    assert!((30 - 10 * i..40 - 10 * i).contains(&point));
+                }
+                let Some(Tag::Short(order)) = d.get("breakorder") else {
+                    panic!("no break order")
+                };
+                let mut seen: Vec<_> = (0..4).map(|i| (order >> (2 * i)) & 3).collect();
+                seen.sort();
+                assert_eq!(seen, [0, 1, 2, 3]);
+                swords += usize::from(d.get("hasSword") == Some(&Tag::Byte(1)));
+            }
+            assert!((15..70).contains(&swords), "{swords}");
 
-        // Bring one from 40 health to 1: every breakpoint is crossed.
-        let id = mobs.extra[0].state.id;
-        let mut links = 0;
-        for _ in 0..20 {
-            mobs.extra[0]
-                .original
-                .insert("Health".into(), Tag::Short(40));
-            mobs.extra[0].hearts_flash = 0;
-            let before = mobs.list.len();
-            mobs.hurt_actor_with(
-                id,
-                MobSpecies::ArmoredZombie,
-                Hurt::environment(39, Some(DamageType::Drown)),
-            );
-            let dropped = &mobs.list[before..];
-            assert!(dropped.len() <= 4);
-            assert!(
-                dropped
-                    .iter()
-                    .all(|e| e.state.kind == EntityKind::Dropped(ItemStack::new(16503, 1)))
-            );
-            links += dropped.len();
+            // Bring one from 40 health to 1: every breakpoint is crossed.
+            let id = mobs.extra[0].state.id;
+            let mut links = 0;
+            for _ in 0..20 {
+                mobs.extra[0]
+                    .original
+                    .insert("Health".into(), Tag::Short(40));
+                mobs.extra[0].hearts_flash = 0;
+                let before = mobs.list.len();
+                mobs.hurt_actor_with(
+                    id,
+                    MobSpecies::ArmoredZombie,
+                    Hurt::environment(39, Some(DamageType::Drown)),
+                );
+                let dropped = &mobs.list[before..];
+                assert!(dropped.len() <= 4);
+                assert!(
+                    dropped
+                        .iter()
+                        .all(|e| e.state.kind == EntityKind::Dropped(ItemStack::new(16503, 1)))
+                );
+                links += dropped.len();
+            }
+            assert!(links > 0);
         }
-        assert!(links > 0);
     }
 }

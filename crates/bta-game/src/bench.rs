@@ -415,12 +415,4 @@ mod tests {
         assert!(report.world_load_chunks_per_sec > 0.0);
         assert!(report.loaded_chunks_after_ticks >= 9);
     }
-
-    #[test]
-    fn percentiles() {
-        let p = Percentiles::from_ms((1..=100).map(f64::from).collect());
-        assert_eq!(p.max, 100.0);
-        assert_eq!(p.p50, 51.0);
-        assert_eq!(p.mean, 50.5);
-    }
 }

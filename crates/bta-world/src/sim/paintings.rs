@@ -264,68 +264,70 @@ mod tests {
     }
 
     #[test]
-    fn painting_loses_wall_support_on_its_one_hundred_and_first_tick() {
-        let (mut sim, wall, _) = fixture();
-        sim.world.set_block(wall, AIR, 0);
-        for _ in 0..100 {
+    fn painting_support_and_border_replacement() {
+        {
+            let (mut sim, wall, _) = fixture();
+            sim.world.set_block(wall, AIR, 0);
+            for _ in 0..100 {
+                sim.entities.tick_extra(
+                    &mut sim.world,
+                    &mut sim.player,
+                    &Default::default(),
+                    false,
+                );
+            }
+            assert!(
+                sim.extended_entities()
+                    .any(|entity| entity.pose.kind == WorldEntityKind::Painting)
+            );
             sim.entities
                 .tick_extra(&mut sim.world, &mut sim.player, &Default::default(), false);
+            assert!(
+                !sim.extended_entities()
+                    .any(|entity| entity.pose.kind == WorldEntityKind::Painting)
+            );
+            assert_eq!(painting_drops(&sim), [ItemStack::new(PAINTING_ITEM, 1)]);
         }
-        assert!(
-            sim.extended_entities()
-                .any(|entity| entity.pose.kind == WorldEntityKind::Painting)
-        );
-        sim.entities
-            .tick_extra(&mut sim.world, &mut sim.player, &Default::default(), false);
-        assert!(
-            !sim.extended_entities()
-                .any(|entity| entity.pose.kind == WorldEntityKind::Painting)
-        );
-        assert_eq!(painting_drops(&sim), [ItemStack::new(PAINTING_ITEM, 1)]);
-    }
-
-    #[test]
-    fn painting_border_replacement_returns_the_old_item_and_attack_drops_both() {
-        let (mut sim, _, id) = fixture();
-        let kind = WorldEntityKind::Painting;
-        sim.inventory.slots[0] = Some(ItemStack::new(STONE, 1));
-        assert!(!sim.use_actor(id, kind));
-        let iron = ItemStack::new(16393, 1);
-        let gold = ItemStack::new(16394, 1);
-        sim.inventory.slots[0] = Some(iron);
-        assert!(sim.use_actor(id, kind));
-        assert!(sim.inventory.held().is_none());
-        sim.inventory.slots[0] = Some(gold);
-        assert!(sim.use_actor(id, kind));
-        assert_eq!(sim.inventory.held(), Some(iron));
-        sim.inventory.slots[0] = None;
-        assert!(sim.use_actor(id, kind));
-        assert_eq!(sim.inventory.held(), Some(gold));
-        assert!(sim.use_actor(id, kind));
-        sim.attack_actor(id, kind);
-        assert_eq!(
-            painting_drops(&sim),
-            [ItemStack::new(PAINTING_ITEM, 1), gold]
-        );
-        let (mut sim, _, id) = fixture();
-        sim.player.gamemode = crate::player::Gamemode::Creative;
-        sim.inventory.slots[0] = Some(gold);
-        assert!(sim.use_actor(id, kind));
-        assert_eq!(sim.inventory.held(), Some(gold));
-        sim.attack_actor(id, kind);
-        assert!(painting_drops(&sim).is_empty());
-    }
-
-    #[test]
-    fn replacing_a_painting_border_throws_the_old_item_when_the_inventory_is_full() {
-        let (mut sim, _, id) = fixture();
-        let kind = WorldEntityKind::Painting;
-        sim.inventory.slots[0] = Some(ItemStack::new(16393, 1));
-        assert!(sim.use_actor(id, kind));
-        sim.inventory.slots.fill(Some(ItemStack::new(STONE, 64)));
-        sim.inventory.slots[0] = Some(ItemStack::new(16394, 2));
-        assert!(sim.use_actor(id, kind));
-        assert_eq!(sim.inventory.held(), Some(ItemStack::new(16394, 1)));
-        assert_eq!(painting_drops(&sim), [ItemStack::new(16393, 1)]);
+        {
+            let (mut sim, _, id) = fixture();
+            let kind = WorldEntityKind::Painting;
+            sim.inventory.slots[0] = Some(ItemStack::new(STONE, 1));
+            assert!(!sim.use_actor(id, kind));
+            let iron = ItemStack::new(16393, 1);
+            let gold = ItemStack::new(16394, 1);
+            sim.inventory.slots[0] = Some(iron);
+            assert!(sim.use_actor(id, kind));
+            assert!(sim.inventory.held().is_none());
+            sim.inventory.slots[0] = Some(gold);
+            assert!(sim.use_actor(id, kind));
+            assert_eq!(sim.inventory.held(), Some(iron));
+            sim.inventory.slots[0] = None;
+            assert!(sim.use_actor(id, kind));
+            assert_eq!(sim.inventory.held(), Some(gold));
+            assert!(sim.use_actor(id, kind));
+            sim.attack_actor(id, kind);
+            assert_eq!(
+                painting_drops(&sim),
+                [ItemStack::new(PAINTING_ITEM, 1), gold]
+            );
+            let (mut sim, _, id) = fixture();
+            sim.player.gamemode = crate::player::Gamemode::Creative;
+            sim.inventory.slots[0] = Some(gold);
+            assert!(sim.use_actor(id, kind));
+            assert_eq!(sim.inventory.held(), Some(gold));
+            sim.attack_actor(id, kind);
+            assert!(painting_drops(&sim).is_empty());
+        }
+        {
+            let (mut sim, _, id) = fixture();
+            let kind = WorldEntityKind::Painting;
+            sim.inventory.slots[0] = Some(ItemStack::new(16393, 1));
+            assert!(sim.use_actor(id, kind));
+            sim.inventory.slots.fill(Some(ItemStack::new(STONE, 64)));
+            sim.inventory.slots[0] = Some(ItemStack::new(16394, 2));
+            assert!(sim.use_actor(id, kind));
+            assert_eq!(sim.inventory.held(), Some(ItemStack::new(16394, 1)));
+            assert_eq!(painting_drops(&sim), [ItemStack::new(16393, 1)]);
+        }
     }
 }

@@ -479,90 +479,88 @@ mod tests {
     }
 
     #[test]
-    fn layout_matches_screen_flag_editor() {
-        assert_eq!(PANEL, [176.0, 195.0]);
-        assert_eq!(tool_rect(0), [12.0, 76.0, 20.0, 20.0]);
-        assert_eq!(tool_rect(6), [144.0, 76.0, 20.0, 20.0]);
-        assert_eq!(dye_slot(2), [129.0, 54.0]);
-        assert_eq!(dye_border(1), [127.0, 30.0]);
-        assert_eq!(label_rect(2, 5.0), [150.0, 56.0, 9.0, 12.0]);
-        assert_eq!(FLIP_RECT, [12.0, 61.0, 12.0, 12.0]);
-        // Truncating cell division: 1-3 px left of the canvas is still cell 0.
-        assert_eq!(flag_cell([25.0, 9.0], CANVAS), (0, 0));
-        assert_eq!(flag_cell([27.0 + 95.0, 8.0 + 63.0], CANVAS), (23, 15));
-        assert_eq!(flag_cell([27.0 + 8.5, 8.0 + 4.0], CANVAS), (2, 1));
-    }
-
-    #[test]
-    fn seven_tools_one_two_three_and_erase() {
-        let grid = [0u8; 384];
-        let mut ed = FlagEditor::default();
-        assert_eq!((ed.tool, ed.color), (0, 0));
-        // 1/2/3 select the dye slot; left writes slot + 1.
-        ed.select_color(2);
-        assert_eq!(ed.color, 2);
-        ed.select_color(7);
-        assert_eq!(ed.color, 2);
-        let (c, v) = ed.press((3, 3), true, &grid).unwrap();
-        assert_eq!((xy(&c), v), (vec![(3, 3)], 3));
-        // Dragging two cells away joins the stamps with a line.
-        let (c, _) = ed.drag_to((6, 3)).unwrap();
-        assert_eq!(xy(&c), vec![(3, 3), (4, 3), (5, 3), (6, 3)]);
-        let (c, _) = ed.drag_to((7, 4)).unwrap();
-        assert_eq!(xy(&c), vec![(7, 4)]);
-        assert!(ed.release((7, 4)).is_none(), "brushes paint while dragging");
-        // Brush 2 stamps [0, 1]; brush 3 stamps [-1, 1]; right button erases (0).
-        ed.select_tool(tool::BRUSH_2);
-        let (c, v) = ed.press((0, 0), false, &grid).unwrap();
-        assert_eq!((xy(&c), v), (vec![(0, 0), (0, 1), (1, 0), (1, 1)], 0));
-        ed.select_tool(tool::BRUSH_3);
-        let (c, _) = ed.press((5, 5), true, &grid).unwrap();
-        assert_eq!(c.len(), 9);
-        let (c, _) = ed.press((0, 0), true, &grid).unwrap();
-        assert_eq!(c.len(), 4, "clipped at the corner");
-        // Fill: 4-connected region of the start pixel, nothing when already that value.
-        ed.select_tool(tool::FILL);
-        let mut walled = [0u8; 384];
-        for y in 0..FLAG_H {
-            walled[idx(5, y)] = 1;
+    fn flag_editor_layout_tools_and_lines() {
+        {
+            assert_eq!(PANEL, [176.0, 195.0]);
+            assert_eq!(tool_rect(0), [12.0, 76.0, 20.0, 20.0]);
+            assert_eq!(tool_rect(6), [144.0, 76.0, 20.0, 20.0]);
+            assert_eq!(dye_slot(2), [129.0, 54.0]);
+            assert_eq!(dye_border(1), [127.0, 30.0]);
+            assert_eq!(label_rect(2, 5.0), [150.0, 56.0, 9.0, 12.0]);
+            assert_eq!(FLIP_RECT, [12.0, 61.0, 12.0, 12.0]);
+            // Truncating cell division: 1-3 px left of the canvas is still cell 0.
+            assert_eq!(flag_cell([25.0, 9.0], CANVAS), (0, 0));
+            assert_eq!(flag_cell([27.0 + 95.0, 8.0 + 63.0], CANVAS), (23, 15));
+            assert_eq!(flag_cell([27.0 + 8.5, 8.0 + 4.0], CANVAS), (2, 1));
         }
-        let (c, v) = ed.press((0, 0), true, &walled).unwrap();
-        assert_eq!((c.len(), v), (5 * 16, 3));
-        assert!(!ed.dragging());
-        let (c, _) = ed.press((5, 2), false, &walled).unwrap();
-        assert_eq!(c.len(), 16);
-        assert!(ed.press((5, 2), true, &[3; 384]).unwrap().0.is_empty());
-        // Shapes preview while dragging and commit on release.
-        ed.select_tool(tool::RECTANGLE);
-        assert!(ed.press((2, 2), true, &grid).is_none());
-        assert_eq!(ed.preview((5, 4)).len(), 10);
-        let (c, _) = ed.release((5, 4)).unwrap();
-        assert_eq!(c.len(), 2 * 4 + 2);
-        assert!(ed.preview((5, 4)).is_empty());
-        ed.select_tool(tool::ELLIPSE);
-        ed.press((0, 0), true, &grid);
-        let (c, _) = ed.release((8, 6)).unwrap();
-        let pts = xy(&c);
-        assert!(pts.contains(&(0, 3)) && pts.contains(&(8, 3)) && pts.contains(&(4, 0)));
-        assert!(!pts.contains(&(4, 3)), "outline only");
-        ed.select_tool(tool::LINE);
-        ed.press((0, 0), true, &grid);
-        let (c, _) = ed.release((23, 0)).unwrap();
-        assert_eq!(c.len(), 24);
-        ed.select_tool(9);
-        assert_eq!(ed.tool, tool::LINE);
-    }
-
-    #[test]
-    fn bresenham_follows_the_dominant_axis() {
-        assert_eq!(
-            bresenham((0, 0), (4, 2)),
-            vec![(0, 0), (1, 0), (2, 1), (3, 1), (4, 2)]
-        );
-        assert_eq!(bresenham((0, 0), (0, -3)).len(), 4);
-        assert_eq!(bresenham((2, 5), (2, 5)), vec![(2, 5)]);
-        let steep = bresenham((0, 0), (2, 6));
-        assert_eq!(steep.len(), 7);
-        assert_eq!(*steep.last().unwrap(), (2, 6));
+        {
+            let grid = [0u8; 384];
+            let mut ed = FlagEditor::default();
+            assert_eq!((ed.tool, ed.color), (0, 0));
+            // 1/2/3 select the dye slot; left writes slot + 1.
+            ed.select_color(2);
+            assert_eq!(ed.color, 2);
+            ed.select_color(7);
+            assert_eq!(ed.color, 2);
+            let (c, v) = ed.press((3, 3), true, &grid).unwrap();
+            assert_eq!((xy(&c), v), (vec![(3, 3)], 3));
+            // Dragging two cells away joins the stamps with a line.
+            let (c, _) = ed.drag_to((6, 3)).unwrap();
+            assert_eq!(xy(&c), vec![(3, 3), (4, 3), (5, 3), (6, 3)]);
+            let (c, _) = ed.drag_to((7, 4)).unwrap();
+            assert_eq!(xy(&c), vec![(7, 4)]);
+            assert!(ed.release((7, 4)).is_none(), "brushes paint while dragging");
+            // Brush 2 stamps [0, 1]; brush 3 stamps [-1, 1]; right button erases (0).
+            ed.select_tool(tool::BRUSH_2);
+            let (c, v) = ed.press((0, 0), false, &grid).unwrap();
+            assert_eq!((xy(&c), v), (vec![(0, 0), (0, 1), (1, 0), (1, 1)], 0));
+            ed.select_tool(tool::BRUSH_3);
+            let (c, _) = ed.press((5, 5), true, &grid).unwrap();
+            assert_eq!(c.len(), 9);
+            let (c, _) = ed.press((0, 0), true, &grid).unwrap();
+            assert_eq!(c.len(), 4, "clipped at the corner");
+            // Fill: 4-connected region of the start pixel, nothing when already that value.
+            ed.select_tool(tool::FILL);
+            let mut walled = [0u8; 384];
+            for y in 0..FLAG_H {
+                walled[idx(5, y)] = 1;
+            }
+            let (c, v) = ed.press((0, 0), true, &walled).unwrap();
+            assert_eq!((c.len(), v), (5 * 16, 3));
+            assert!(!ed.dragging());
+            let (c, _) = ed.press((5, 2), false, &walled).unwrap();
+            assert_eq!(c.len(), 16);
+            assert!(ed.press((5, 2), true, &[3; 384]).unwrap().0.is_empty());
+            // Shapes preview while dragging and commit on release.
+            ed.select_tool(tool::RECTANGLE);
+            assert!(ed.press((2, 2), true, &grid).is_none());
+            assert_eq!(ed.preview((5, 4)).len(), 10);
+            let (c, _) = ed.release((5, 4)).unwrap();
+            assert_eq!(c.len(), 2 * 4 + 2);
+            assert!(ed.preview((5, 4)).is_empty());
+            ed.select_tool(tool::ELLIPSE);
+            ed.press((0, 0), true, &grid);
+            let (c, _) = ed.release((8, 6)).unwrap();
+            let pts = xy(&c);
+            assert!(pts.contains(&(0, 3)) && pts.contains(&(8, 3)) && pts.contains(&(4, 0)));
+            assert!(!pts.contains(&(4, 3)), "outline only");
+            ed.select_tool(tool::LINE);
+            ed.press((0, 0), true, &grid);
+            let (c, _) = ed.release((23, 0)).unwrap();
+            assert_eq!(c.len(), 24);
+            ed.select_tool(9);
+            assert_eq!(ed.tool, tool::LINE);
+        }
+        {
+            assert_eq!(
+                bresenham((0, 0), (4, 2)),
+                vec![(0, 0), (1, 0), (2, 1), (3, 1), (4, 2)]
+            );
+            assert_eq!(bresenham((0, 0), (0, -3)).len(), 4);
+            assert_eq!(bresenham((2, 5), (2, 5)), vec![(2, 5)]);
+            let steep = bresenham((0, 0), (2, 6));
+            assert_eq!(steep.len(), 7);
+            assert_eq!(*steep.last().unwrap(), (2, 6));
+        }
     }
 }

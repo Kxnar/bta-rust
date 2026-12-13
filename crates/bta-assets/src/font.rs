@@ -350,45 +350,37 @@ mod tests {
     }
 
     #[test]
-    fn indices_skip_comments() {
+    fn glyph_metrics_measure_and_pages() {
         let f = metrics();
-        assert_eq!(f.glyph_index('0'), Some(0));
-        assert_eq!(f.glyph_index('i'), Some(18));
-        assert_eq!(f.glyph_index('Z'), None);
-        assert!(!f.can_render('Z'));
-    }
-
-    #[test]
-    fn glyph_formula() {
-        let f = metrics();
+        assert_eq!(
+            (
+                f.glyph_index('0'),
+                f.glyph_index('i'),
+                f.glyph_index('Z'),
+                f.can_render('Z')
+            ),
+            (Some(0), Some(18), None, false)
+        );
         let i = f.glyph('i').unwrap();
-        assert_eq!(i.width_px, 1.5);
-        assert_eq!(i.advance_px, 2.5);
-        assert_eq!(i.height_px, 8.0);
-        // index 18 -> cell (2, 1): x = 32 + 2, y = 16.
-        assert_eq!(i.u0, 34.0 / 256.0);
-        assert_eq!(i.v0, 16.0 / 256.0);
-        assert_eq!(i.u1, 37.0 / 256.0);
-        assert_eq!(i.v1, 32.0 / 256.0);
-        let w = f.glyph('W').unwrap();
-        assert!(i.advance_px < w.advance_px);
+        assert_eq!((i.width_px, i.advance_px, i.height_px), (1.5, 2.5, 8.0));
+        assert_eq!(
+            (i.u0, i.v0, i.u1, i.v1),
+            (34.0 / 256.0, 16.0 / 256.0, 37.0 / 256.0, 32.0 / 256.0)
+        );
+        assert!(i.advance_px < f.glyph('W').unwrap().advance_px);
         let s = f.glyph(' ').unwrap();
         assert_eq!((s.advance_px, s.width_px), (4.0, 0.0));
-    }
-
-    #[test]
-    fn measure_skips_format_codes() {
-        let f = metrics();
         assert_eq!(f.measure_width("iW", 1.0), 2.5 + 8.5);
         assert_eq!(f.measure_width("§ci §<tag>W", 2.0), (2.5 + 4.0 + 8.5) * 2.0);
         assert_eq!(f.measure_width("Z", 1.0), 0.0);
-    }
-
-    #[test]
-    fn excluded_chars_and_pages() {
-        let f = FontMetrics::from_parts("·a", vec![0x11; 300], 1);
-        assert_eq!(f.glyph_index('·'), None);
-        assert_eq!(f.glyph_index('a'), Some(1));
-        assert_eq!(page_file_name(11), "font_0B.png");
+        let f2 = FontMetrics::from_parts("·a", vec![0x11; 300], 1);
+        assert_eq!(
+            (
+                f2.glyph_index('·'),
+                f2.glyph_index('a'),
+                page_file_name(11).as_str()
+            ),
+            (None, Some(1), "font_0B.png")
+        );
     }
 }

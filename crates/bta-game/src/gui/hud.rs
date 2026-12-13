@@ -1200,120 +1200,93 @@ mod tests {
     use super::*;
 
     #[test]
-    fn health_bar_blinks_previous_hearts_and_previews_healing() {
-        // HUD-03: `heartsFlashTime / 3 % 2 == 1` from ten ticks up.
-        let flashing: Vec<u32> = (0..=20).filter(|t| heart_flash(*t)).collect();
-        assert_eq!(flashing, vec![10, 11, 15, 16, 17]);
-        // Healing 3 at health 5 (hearts n = 1, 3, 5, ...): n=5 is `half_right`.
-        let names: Vec<_> = (0..5).map(|i| healing_preview(i * 2 + 1, 5, 3)).collect();
-        assert_eq!(names, [None, None, Some("half_right"), Some("full"), None]);
-        assert_eq!(healing_preview(9, 5, 4), Some("half"));
-        assert_eq!(healing_preview(5, 5, 0), None);
-    }
-
-    #[test]
-    fn dynamic_tooltip_pauses_overrides_and_fades() {
-        // HUD-05: `HudComponentDynamicTooltip.render`.
-        let mut tip = Tooltip::default();
-        let pick = |id, slot| Some((id, slot, Some(("Pickaxe".to_string(), [255; 3], true))));
-        let shown = tip.update(pick(5, 0), 0.0, false).unwrap();
-        assert_eq!((shown.alpha, shown.bullet), (255, true));
-        // Paused frames keep the timer, even for a long time.
-        assert!(tip.update(pick(5, 0), 100.0, true).is_some());
-        assert_eq!(tip.item_time, TOOLTIP_DISPLAY);
-        // Half way through the 0.5 s fade the label is half transparent.
-        let fading = tip.update(pick(5, 0), 2.25, false).unwrap();
-        assert_eq!(fading.alpha, 127);
-        assert!(tip.update(pick(5, 0), 0.5, false).is_none());
-        // Selecting another slot with the same item id restarts it.
-        assert!(tip.update(pick(5, 1), 0.0, false).is_some());
-        // A system string overrides the item name until the slot changes.
-        tip.system = Some(("Fullbright: ON".into(), [255; 3]));
-        tip.system_time = TOOLTIP_DISPLAY;
-        let sys = tip.update(pick(5, 1), 0.1, false).unwrap();
-        assert_eq!((sys.text.as_str(), sys.bullet), ("Fullbright: ON", false));
-        let back = tip.update(pick(5, 2), 0.0, false).unwrap();
-        assert_eq!(back.text, "Pickaxe");
-    }
-
-    #[test]
-    fn armor_widget_states_and_colors_follow_java() {
-        // HUD-01: `ArmorState.calculate` and `HSBtoRGB` for the durability strip.
-        assert_eq!(armor_state(0, 0), Some(ArmorState::Infinite));
-        assert_eq!(armor_state(100, 100), None);
-        assert_eq!(armor_state(100, 50), Some(ArmorState::Half));
-        assert_eq!(armor_state(100, 49), Some(ArmorState::Full));
-        assert_eq!(hsb_to_rgb(0.0, 1.0, 1.0), [255, 0, 0]);
-        assert_eq!(hsb_to_rgb(1.0 / 3.0, 1.0, 1.0), [0, 255, 0]);
-        assert_eq!(
-            armor_item_folder(16426, 0).as_deref(),
-            Some("armor_helmet_leather")
-        );
-        assert_eq!(
-            armor_item_folder(16441, 3).as_deref(),
-            Some("armor_boots_diamond")
-        );
-    }
-
-    #[test]
-    fn weather_overlay_uses_localization_and_skips_the_world_default() {
-        assert_eq!(weather_label_key(Weather::Nether), None);
-        assert_eq!(
-            weather_label_key(Weather::HellClear),
-            Some("weather.overworld.hell.clear.name")
-        );
-        assert_eq!(
-            weather_label_key(Weather::BloodRain),
-            Some("weather.overworld.rain.blood.name")
-        );
-    }
-
-    #[test]
-    fn crosshair_follows_camera_and_immersive_mode() {
-        assert!(crosshair_is_visible(0, false));
-        assert!(crosshair_is_visible(1, false));
-        assert!(!crosshair_is_visible(2, false));
-        for immersive in 0..3 {
-            assert!(!crosshair_is_visible(immersive, true));
+    fn hud_hearts_armor_tooltips_and_overlays() {
+        {
+            // HUD-03: `heartsFlashTime / 3 % 2 == 1` from ten ticks up.
+            let flashing: Vec<u32> = (0..=20).filter(|t| heart_flash(*t)).collect();
+            assert_eq!(flashing, vec![10, 11, 15, 16, 17]);
+            // Healing 3 at health 5 (hearts n = 1, 3, 5, ...): n=5 is `half_right`.
+            let names: Vec<_> = (0..5).map(|i| healing_preview(i * 2 + 1, 5, 3)).collect();
+            assert_eq!(names, [None, None, Some("half_right"), Some("full"), None]);
+            assert_eq!(healing_preview(9, 5, 4), Some("half"));
+            assert_eq!(healing_preview(5, 5, 0), None);
         }
-    }
-
-    #[test]
-    fn air_bubble_counts() {
-        assert_eq!(air_bubbles(300), (10, 0));
-        assert_eq!(air_bubbles(299), (10, 0));
-        assert_eq!(air_bubbles(150), (5, 0));
-        assert_eq!(air_bubbles(152), (5, 1));
-        assert_eq!(air_bubbles(0), (0, 0));
-        assert_eq!(air_bubbles(-10), (0, 0));
-    }
-
-    #[test]
-    fn facing_names() {
-        assert_eq!(facing_key(0.0), "direction.south");
-        assert_eq!(facing_key(90.0), "direction.west");
-        assert_eq!(facing_key(180.0), "direction.north");
-        assert_eq!(facing_key(270.0), "direction.east");
-        assert_eq!(facing_key(359.0), "direction.south");
-    }
-
-    #[test]
-    fn hud_anchors_match_java_layouts() {
-        assert_eq!(hotbar_selector_index(0), 3);
-        assert_eq!(hotbar_selector_index(9), 0);
-        assert_eq!(hotbar_selector_index(27), 2);
-        // Measured from the Java BTA 8.0.1 flat_hud capture: component at (120, 216).
-        assert_eq!(hotbar_origin(427.0, 240.0, 2.0), [120.0, 216.0]);
-        assert_eq!(hotbar_origin(427.0, 240.0, 15.0), [120.0, 203.0]);
-        // 1280x720 at GUI scale 3: the 15x15 crosshair at int(0.5 * w) - 7.
-        assert_eq!(crosshair_origin(427.0, 240.0, 2.0), [206.0, 113.0]);
-        assert_eq!(crosshair_origin(426.0, 240.0, 15.0), [206.0, 113.0]);
-        // The held-item tooltip snaps 29 px above the hotbar top (h - 22 - 29 - 8).
-        assert_eq!(held_tooltip_y(240.0, 2.0), 181.0);
-        // `drawStringCentered`: `x - width / 2` in ints (floors both parts).
-        use super::super::centered_left;
-        assert_eq!(centered_left(213.5, 41.0), 193.0);
-        assert_eq!(centered_left(213.0, 40.0), 193.0);
-        assert_eq!(centered_left(10.9, 3.0), 9.0);
+        {
+            // HUD-05: `HudComponentDynamicTooltip.render`.
+            let mut tip = Tooltip::default();
+            let pick = |id, slot| Some((id, slot, Some(("Pickaxe".to_string(), [255; 3], true))));
+            let shown = tip.update(pick(5, 0), 0.0, false).unwrap();
+            assert_eq!((shown.alpha, shown.bullet), (255, true));
+            // Paused frames keep the timer, even for a long time.
+            assert!(tip.update(pick(5, 0), 100.0, true).is_some());
+            assert_eq!(tip.item_time, TOOLTIP_DISPLAY);
+            // Half way through the 0.5 s fade the label is half transparent.
+            let fading = tip.update(pick(5, 0), 2.25, false).unwrap();
+            assert_eq!(fading.alpha, 127);
+            assert!(tip.update(pick(5, 0), 0.5, false).is_none());
+            // Selecting another slot with the same item id restarts it.
+            assert!(tip.update(pick(5, 1), 0.0, false).is_some());
+            // A system string overrides the item name until the slot changes.
+            tip.system = Some(("Fullbright: ON".into(), [255; 3]));
+            tip.system_time = TOOLTIP_DISPLAY;
+            let sys = tip.update(pick(5, 1), 0.1, false).unwrap();
+            assert_eq!((sys.text.as_str(), sys.bullet), ("Fullbright: ON", false));
+            let back = tip.update(pick(5, 2), 0.0, false).unwrap();
+            assert_eq!(back.text, "Pickaxe");
+        }
+        {
+            // HUD-01: `ArmorState.calculate` and `HSBtoRGB` for the durability strip.
+            assert_eq!(armor_state(0, 0), Some(ArmorState::Infinite));
+            assert_eq!(armor_state(100, 100), None);
+            assert_eq!(armor_state(100, 50), Some(ArmorState::Half));
+            assert_eq!(armor_state(100, 49), Some(ArmorState::Full));
+            assert_eq!(hsb_to_rgb(0.0, 1.0, 1.0), [255, 0, 0]);
+            assert_eq!(hsb_to_rgb(1.0 / 3.0, 1.0, 1.0), [0, 255, 0]);
+            assert_eq!(
+                armor_item_folder(16426, 0).as_deref(),
+                Some("armor_helmet_leather")
+            );
+            assert_eq!(
+                armor_item_folder(16441, 3).as_deref(),
+                Some("armor_boots_diamond")
+            );
+        }
+        {
+            assert_eq!(weather_label_key(Weather::Nether), None);
+            assert_eq!(
+                weather_label_key(Weather::HellClear),
+                Some("weather.overworld.hell.clear.name")
+            );
+            assert_eq!(
+                weather_label_key(Weather::BloodRain),
+                Some("weather.overworld.rain.blood.name")
+            );
+        }
+        {
+            assert!(crosshair_is_visible(0, false));
+            assert!(crosshair_is_visible(1, false));
+            assert!(!crosshair_is_visible(2, false));
+            for immersive in 0..3 {
+                assert!(!crosshair_is_visible(immersive, true));
+            }
+        }
+        {
+            assert_eq!(hotbar_selector_index(0), 3);
+            assert_eq!(hotbar_selector_index(9), 0);
+            assert_eq!(hotbar_selector_index(27), 2);
+            // Measured from the Java BTA 8.0.1 flat_hud capture: component at (120, 216).
+            assert_eq!(hotbar_origin(427.0, 240.0, 2.0), [120.0, 216.0]);
+            assert_eq!(hotbar_origin(427.0, 240.0, 15.0), [120.0, 203.0]);
+            // 1280x720 at GUI scale 3: the 15x15 crosshair at int(0.5 * w) - 7.
+            assert_eq!(crosshair_origin(427.0, 240.0, 2.0), [206.0, 113.0]);
+            assert_eq!(crosshair_origin(426.0, 240.0, 15.0), [206.0, 113.0]);
+            // The held-item tooltip snaps 29 px above the hotbar top (h - 22 - 29 - 8).
+            assert_eq!(held_tooltip_y(240.0, 2.0), 181.0);
+            // `drawStringCentered`: `x - width / 2` in ints (floors both parts).
+            use super::super::centered_left;
+            assert_eq!(centered_left(213.5, 41.0), 193.0);
+            assert_eq!(centered_left(213.0, 40.0), 193.0);
+            assert_eq!(centered_left(10.9, 3.0), 9.0);
+        }
     }
 }

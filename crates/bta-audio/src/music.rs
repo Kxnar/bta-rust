@@ -323,7 +323,7 @@ mod tests {
     }
 
     #[test]
-    fn world_music_waits_between_tracks_per_frequency() {
+    fn world_title_and_countdown_scheduling() {
         let s = MusicSettings::default();
         let mut d = MusicDirector::new(1);
         assert!(d.countdown < 6000);
@@ -339,10 +339,6 @@ mod tests {
         assert!(world(&mut d, MusicContext::Overworld, c).unwrap() <= 10);
         assert!((10..20).contains(&d.countdown));
         assert!(world(&mut d, MusicContext::Overworld, c).unwrap() <= 20);
-    }
-
-    #[test]
-    fn title_music_is_opt_in_and_immediate() {
         let mut d = MusicDirector::new(2);
         let s = MusicSettings::default();
         for _ in 0..100 {
@@ -361,11 +357,6 @@ mod tests {
             d.tick(MusicContext::Overworld, true, true, false, on),
             Some(MusicAction::Stop)
         );
-    }
-
-    #[test]
-    fn pause_mute_and_unmatched_hold_the_countdown() {
-        let s = MusicSettings::default();
         let mut d = MusicDirector::new(3);
         d.tick(MusicContext::Overworld, true, false, false, s);
         let before = d.countdown;

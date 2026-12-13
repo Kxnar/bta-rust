@@ -507,66 +507,62 @@ mod tests {
     use super::*;
 
     #[test]
-    fn dpad_moves_to_adjacent_inventory_slots() {
-        let slots = [[10.0, 10.0], [30.0, 10.0], [10.0, 30.0], [30.0, 30.0]]
-            .map(|pos| (pos, SlotRef::CraftOut));
-        assert_eq!(move_slot(&slots, slots[0].0, 3, 1.0), Some(slots[1].0));
-        assert_eq!(move_slot(&slots, slots[1].0, 1, 1.0), Some(slots[3].0));
-        assert_eq!(move_slot(&slots, slots[0].0, 0, 1.0), Some(slots[2].0));
-        assert_eq!(slot_at(&slots, [50.0, 10.0], 1.0), None);
-    }
-
-    #[test]
-    fn triggers_return_from_craft_and_result_to_last_inventory_slot() {
-        let mut last = None;
-        let select = |current, result, last: &mut Option<SlotRef>| {
-            crafting_group_slot(MenuKind::Player, current, result, last)
-        };
-        assert_eq!(select(None, false, &mut last), Some(SlotRef::Inv(22)));
-        assert_eq!(select(None, true, &mut last), Some(SlotRef::CraftOut));
-        assert_eq!(
-            select(Some(SlotRef::Inv(20)), false, &mut last),
-            Some(SlotRef::Craft(0))
-        );
-        assert_eq!(
-            select(Some(SlotRef::Craft(4)), false, &mut last),
-            Some(SlotRef::Inv(20))
-        );
-        assert_eq!(
-            select(Some(SlotRef::Inv(6)), true, &mut last),
-            Some(SlotRef::CraftOut)
-        );
-        assert_eq!(
-            select(Some(SlotRef::CraftOut), true, &mut last),
-            Some(SlotRef::Inv(6))
-        );
-    }
-
-    #[test]
-    fn craft_button_repeats_on_odd_ticks_after_ten() {
-        let mut ticks = 0.0;
-        assert_eq!(held_craft_repeats(&mut ticks, true, true, 0.05), 0);
-        assert_eq!(held_craft_repeats(&mut ticks, false, true, 0.45), 0);
-        assert_eq!(held_craft_repeats(&mut ticks, false, true, 0.05), 1);
-        assert_eq!(held_craft_repeats(&mut ticks, false, true, 0.20), 2);
-        assert_eq!(held_craft_repeats(&mut ticks, false, false, 1.00), 0);
-        assert_eq!(ticks, 0.0);
-    }
-
-    #[test]
-    fn device_independent_radial_deadzone_and_button_mapping() {
-        assert_eq!(stick([0.1, 0.1], 0.25), [0.0, 0.0]);
-        assert_eq!(stick([1.0, 0.0], 0.25), [1.0, 0.0]);
-        let mut config = GameConfig::default();
-        let mut pad = PadSnapshot {
-            axes: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
-            ..Default::default()
-        };
-        pad.buttons[1] = true;
-        assert!(ControllerState::from_pad(Some(&pad), &config).interact);
-        config.extra.insert("controller_swap_triggers".into(), 1.0);
-        config.extra.insert("controller_swap_ab".into(), 1.0);
-        let state = ControllerState::from_pad(Some(&pad), &config);
-        assert!(state.attack && !state.interact && state.buttons[0] && !state.buttons[1]);
+    fn controller_navigation_deadzone_and_craft_repeat() {
+        {
+            let slots = [[10.0, 10.0], [30.0, 10.0], [10.0, 30.0], [30.0, 30.0]]
+                .map(|pos| (pos, SlotRef::CraftOut));
+            assert_eq!(move_slot(&slots, slots[0].0, 3, 1.0), Some(slots[1].0));
+            assert_eq!(move_slot(&slots, slots[1].0, 1, 1.0), Some(slots[3].0));
+            assert_eq!(move_slot(&slots, slots[0].0, 0, 1.0), Some(slots[2].0));
+            assert_eq!(slot_at(&slots, [50.0, 10.0], 1.0), None);
+        }
+        {
+            let mut last = None;
+            let select = |current, result, last: &mut Option<SlotRef>| {
+                crafting_group_slot(MenuKind::Player, current, result, last)
+            };
+            assert_eq!(select(None, false, &mut last), Some(SlotRef::Inv(22)));
+            assert_eq!(select(None, true, &mut last), Some(SlotRef::CraftOut));
+            assert_eq!(
+                select(Some(SlotRef::Inv(20)), false, &mut last),
+                Some(SlotRef::Craft(0))
+            );
+            assert_eq!(
+                select(Some(SlotRef::Craft(4)), false, &mut last),
+                Some(SlotRef::Inv(20))
+            );
+            assert_eq!(
+                select(Some(SlotRef::Inv(6)), true, &mut last),
+                Some(SlotRef::CraftOut)
+            );
+            assert_eq!(
+                select(Some(SlotRef::CraftOut), true, &mut last),
+                Some(SlotRef::Inv(6))
+            );
+        }
+        {
+            let mut ticks = 0.0;
+            assert_eq!(held_craft_repeats(&mut ticks, true, true, 0.05), 0);
+            assert_eq!(held_craft_repeats(&mut ticks, false, true, 0.45), 0);
+            assert_eq!(held_craft_repeats(&mut ticks, false, true, 0.05), 1);
+            assert_eq!(held_craft_repeats(&mut ticks, false, true, 0.20), 2);
+            assert_eq!(held_craft_repeats(&mut ticks, false, false, 1.00), 0);
+            assert_eq!(ticks, 0.0);
+        }
+        {
+            assert_eq!(stick([0.1, 0.1], 0.25), [0.0, 0.0]);
+            assert_eq!(stick([1.0, 0.0], 0.25), [1.0, 0.0]);
+            let mut config = GameConfig::default();
+            let mut pad = PadSnapshot {
+                axes: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0],
+                ..Default::default()
+            };
+            pad.buttons[1] = true;
+            assert!(ControllerState::from_pad(Some(&pad), &config).interact);
+            config.extra.insert("controller_swap_triggers".into(), 1.0);
+            config.extra.insert("controller_swap_ab".into(), 1.0);
+            let state = ControllerState::from_pad(Some(&pad), &config);
+            assert!(state.attack && !state.interact && state.buttons[0] && !state.buttons[1]);
+        }
     }
 }

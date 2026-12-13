@@ -428,28 +428,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn shared_clock_advances_only_the_page_that_crosses_twenty() {
-        let mut cycles = Cycles::default();
-        let mut spread = |tick| {
-            cycles.begin_frame(tick);
-            [1, 2].map(|id| cycles.page(Category::Crafting, id, "").frame)
-        };
-        assert_eq!(spread(0), [0, 0]);
-        assert_eq!(spread(10), [0, 0]);
-        assert_eq!(spread(11), [1, 0]);
-        assert_eq!(spread(21), [1, 1]);
-    }
-
-    #[test]
-    fn trommel_bags_use_a_separate_twenty_six_tick_clock() {
-        let mut cycles = Cycles::default();
-        let mut page = |tick| {
-            cycles.begin_frame(tick);
-            let page = cycles.page(Category::Trommel, 1, "");
-            (page.frame, page.loot)
-        };
-        assert_eq!(page(0), (0, 0));
-        assert_eq!(page(25), (1, 0));
-        assert_eq!(page(26), (1, 1));
+    fn guidebook_page_and_trommel_clocks() {
+        {
+            let mut cycles = Cycles::default();
+            let mut spread = |tick| {
+                cycles.begin_frame(tick);
+                [1, 2].map(|id| cycles.page(Category::Crafting, id, "").frame)
+            };
+            assert_eq!(spread(0), [0, 0]);
+            assert_eq!(spread(10), [0, 0]);
+            assert_eq!(spread(11), [1, 0]);
+            assert_eq!(spread(21), [1, 1]);
+        }
+        {
+            let mut cycles = Cycles::default();
+            let mut page = |tick| {
+                cycles.begin_frame(tick);
+                let page = cycles.page(Category::Trommel, 1, "");
+                (page.frame, page.loot)
+            };
+            assert_eq!(page(0), (0, 0));
+            assert_eq!(page(25), (1, 0));
+            assert_eq!(page(26), (1, 1));
+        }
     }
 }

@@ -18,64 +18,58 @@ fn kind(sim: &Sim, at: BlockPos) -> u8 {
 }
 
 #[test]
-fn inv08_middle_chest_between_two_singles_stays_single() {
-    let mut sim = sim();
-    // North-facing chests join along the x axis.
-    place(&mut sim, p(2, 8, 5), 682, 0, None);
-    place(&mut sim, p(4, 8, 5), 682, 0, None);
-    place(&mut sim, p(3, 8, 5), 682, 0, None);
-    assert_eq!(kind(&sim, p(3, 8, 5)), 0);
-    assert_eq!(kind(&sim, p(2, 8, 5)), 0);
-    assert_eq!(kind(&sim, p(4, 8, 5)), 0);
-}
-
-#[test]
-fn inv08_one_eligible_neighbor_pairs_with_java_types() {
-    let mut sim = sim();
-    place(&mut sim, p(2, 8, 5), 682, 0, None);
-    place(&mut sim, p(3, 8, 5), 682, 0, None);
-    // Java: facing north, a chest to the west makes the new one LEFT.
-    assert_eq!(kind(&sim, p(3, 8, 5)), 1);
-    assert_eq!(kind(&sim, p(2, 8, 5)), 2);
-    assert_eq!(sim.chest_pair(p(3, 8, 5)), Some([p(3, 8, 5), p(2, 8, 5)]));
-}
-
-#[test]
-fn inv08_crouched_side_click_adopts_the_single_chests_facing() {
-    let mut sim = sim();
-    place(&mut sim, p(2, 8, 5), 682, 0, None);
-    // The new chest would face south (2) but crouching against the east
-    // face of a north-facing chest joins it as LEFT/RIGHT with its facing.
-    place(&mut sim, p(3, 8, 5), 682, 2, Some(Direction::East));
-    assert_eq!(sim.world.meta(p(3, 8, 5)) & 3, 0);
-    assert_eq!(kind(&sim, p(3, 8, 5)), 1);
-    assert_eq!(kind(&sim, p(2, 8, 5)), 2);
-    // A vertical face does not pair when crouching.
-    place(&mut sim, p(2, 9, 5), 682, 0, Some(Direction::Up));
-    assert_eq!(kind(&sim, p(2, 9, 5)), 0);
-}
-
-#[test]
-fn inv20_plain_and_painted_chests_join() {
-    let mut sim = sim();
-    place(&mut sim, p(2, 8, 5), 682, 0, None);
-    place(&mut sim, p(3, 8, 5), 683, 0x30, None);
-    assert_eq!(kind(&sim, p(3, 8, 5)), 1);
-    assert_eq!(kind(&sim, p(2, 8, 5)), 2);
-    assert_eq!(sim.world.meta(p(3, 8, 5)) & 0xf0, 0x30);
-    assert!(sim.chest_pair(p(2, 8, 5)).is_some());
-}
-
-#[test]
-fn inv21_direct_replacement_clears_the_remaining_halfs_pairing() {
-    let mut sim = sim();
-    place(&mut sim, p(2, 8, 5), 682, 0, None);
-    place(&mut sim, p(3, 8, 5), 683, 0, None);
-    sim.world.set_block(p(3, 8, 5), AIR, 0);
-    sim.react_to_changes(0);
-    assert_eq!(sim.world.block(p(2, 8, 5)), 682);
-    assert_eq!(kind(&sim, p(2, 8, 5)), 0);
-    assert_eq!(sim.chest_pair(p(2, 8, 5)), None);
+fn chest_pairing_and_replacement_rules() {
+    {
+        let mut sim = sim();
+        // North-facing chests join along the x axis.
+        place(&mut sim, p(2, 8, 5), 682, 0, None);
+        place(&mut sim, p(4, 8, 5), 682, 0, None);
+        place(&mut sim, p(3, 8, 5), 682, 0, None);
+        assert_eq!(kind(&sim, p(3, 8, 5)), 0);
+        assert_eq!(kind(&sim, p(2, 8, 5)), 0);
+        assert_eq!(kind(&sim, p(4, 8, 5)), 0);
+    }
+    {
+        let mut sim = sim();
+        place(&mut sim, p(2, 8, 5), 682, 0, None);
+        place(&mut sim, p(3, 8, 5), 682, 0, None);
+        // Java: facing north, a chest to the west makes the new one LEFT.
+        assert_eq!(kind(&sim, p(3, 8, 5)), 1);
+        assert_eq!(kind(&sim, p(2, 8, 5)), 2);
+        assert_eq!(sim.chest_pair(p(3, 8, 5)), Some([p(3, 8, 5), p(2, 8, 5)]));
+    }
+    {
+        let mut sim = sim();
+        place(&mut sim, p(2, 8, 5), 682, 0, None);
+        // The new chest would face south (2) but crouching against the east
+        // face of a north-facing chest joins it as LEFT/RIGHT with its facing.
+        place(&mut sim, p(3, 8, 5), 682, 2, Some(Direction::East));
+        assert_eq!(sim.world.meta(p(3, 8, 5)) & 3, 0);
+        assert_eq!(kind(&sim, p(3, 8, 5)), 1);
+        assert_eq!(kind(&sim, p(2, 8, 5)), 2);
+        // A vertical face does not pair when crouching.
+        place(&mut sim, p(2, 9, 5), 682, 0, Some(Direction::Up));
+        assert_eq!(kind(&sim, p(2, 9, 5)), 0);
+    }
+    {
+        let mut sim = sim();
+        place(&mut sim, p(2, 8, 5), 682, 0, None);
+        place(&mut sim, p(3, 8, 5), 683, 0x30, None);
+        assert_eq!(kind(&sim, p(3, 8, 5)), 1);
+        assert_eq!(kind(&sim, p(2, 8, 5)), 2);
+        assert_eq!(sim.world.meta(p(3, 8, 5)) & 0xf0, 0x30);
+        assert!(sim.chest_pair(p(2, 8, 5)).is_some());
+    }
+    {
+        let mut sim = sim();
+        place(&mut sim, p(2, 8, 5), 682, 0, None);
+        place(&mut sim, p(3, 8, 5), 683, 0, None);
+        sim.world.set_block(p(3, 8, 5), AIR, 0);
+        sim.react_to_changes(0);
+        assert_eq!(sim.world.block(p(2, 8, 5)), 682);
+        assert_eq!(kind(&sim, p(2, 8, 5)), 0);
+        assert_eq!(sim.chest_pair(p(2, 8, 5)), None);
+    }
 }
 
 /// ITEM-10: the spawner wand spawns a mob on a block face in Creative only.

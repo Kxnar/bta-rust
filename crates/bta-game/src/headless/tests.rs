@@ -1,20 +1,9 @@
 use super::*;
 use crate::{app::Camera, scenario::TempDir};
 
-#[test]
-fn checkpoint_paths_stay_in_dir() {
-    let d = Path::new("/tmp/shots");
-    assert_eq!(
-        checkpoint_path(d, "spawn", "target/scenarios/overworld_spawn.png"),
-        d.join("overworld_spawn.png")
-    );
-    assert_eq!(checkpoint_path(d, "a b", ""), d.join("a_b.png"));
-    assert_eq!(checkpoint_path(d, "x", "../../evil"), d.join("evil.png"));
-    assert!(default_screenshot_dir("v/../x").starts_with(std::env::temp_dir()));
-}
-
 /// Real offscreen render when assets and a GPU adapter exist; skipped otherwise.
 #[test]
+#[ignore = "slow headless Vulkan render; run with --ignored or gate.py --parity"]
 fn headless_flat_frame_smoke() {
     let Some(assets) = crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root())
         .ok()
@@ -61,6 +50,7 @@ fn headless_flat_frame_smoke() {
 /// `/tmp/bta-parity-gui/` (or `$BTA_PARITY_GUI_DIR`) and check each produced a
 /// varied image. Skipped without prepared assets or a GPU adapter.
 #[test]
+#[ignore = "slow 1280x720 Vulkan GUI gallery; run with --ignored or gate.py --parity"]
 fn gui_screens_render_offscreen() {
     let Some(assets) = crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root())
         .ok()

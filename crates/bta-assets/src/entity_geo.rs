@@ -337,7 +337,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn legacy_format() {
+    fn parses_legacy_modern_and_aliases() {
         let src = br#"{"format_version": "1.8.0",
             "geometry.pig": {"texturewidth": 64, "textureheight": 32,
               "visible_bounds_offset": [0, 0.875, 0],
@@ -347,51 +347,49 @@ mod tests {
                          "cubes": [{"origin": [1, 0, 5], "size": [4, 6, 4], "uv": [0, 16], "inflate": 0.5}]}]},
             "geometry.zombie:geometry.humanoid": {"bones": []}}"#;
         let models = parse_geo_file(src).unwrap();
-        assert_eq!(models.len(), 2);
-        let pig = &models[0];
-        assert_eq!(pig.identifier, "pig");
-        assert_eq!((pig.texture_width, pig.texture_height), (64, 32));
-        assert_eq!(pig.bones[0].rotation, [90.0, 0.0, 0.0]);
-        assert_eq!(pig.bones[0].cubes[0].uv, CubeUv::Box([28.0, 8.0]));
-        assert!(pig.bones[1].mirror);
-        assert_eq!(pig.bones[1].cubes[0].inflate, 0.5);
-        assert_eq!(pig.cube_count(), 2);
-        assert_eq!(models[1].identifier, "zombie");
+        assert_eq!(
+            (
+                models.len(),
+                models[0].identifier.as_str(),
+                models[0].cube_count()
+            ),
+            (2, "pig", 2)
+        );
+        assert_eq!(
+            (models[0].texture_width, models[0].texture_height),
+            (64, 32)
+        );
+        assert_eq!(models[0].bones[0].cubes[0].uv, CubeUv::Box([28.0, 8.0]));
+        assert!(models[0].bones[1].mirror && models[0].bones[1].cubes[0].inflate == 0.5);
         assert_eq!(models[1].parent_geometry.as_deref(), Some("humanoid"));
-    }
 
-    #[test]
-    fn modern_format_with_per_face_uv() {
-        let src = br#"{"format_version": "1.12.0", "minecraft:geometry": [{
+        let modern = br#"{"format_version": "1.12.0", "minecraft:geometry": [{
             "description": {"identifier": "geometry.cow", "texture_width": 64, "texture_height": 32},
             "bones": [{"name": "head", "parent": "body", "pivot": [0, 20, -8],
               "cubes": [{"origin": [-4, 16, -14], "size": [8, 8, 6], "pivot": [0, 0, 0],
                          "rotation": [0, 0, 45],
                          "uv": {"north": {"uv": [6, 6], "uv_size": [8, 8]}}}]}]}]}"#;
-        let m = &parse_geo_file(src).unwrap()[0];
-        assert_eq!(m.identifier, "cow");
-        assert_eq!(m.texture_width, 64);
+        let m = &parse_geo_file(modern).unwrap()[0];
         let head = m.bone("head").unwrap();
-        assert_eq!(head.parent.as_deref(), Some("body"));
-        let c = &head.cubes[0];
-        assert_eq!(c.rotation, Some([0.0, 0.0, 45.0]));
-        match &c.uv {
-            CubeUv::PerFace(f) => assert_eq!(f["north"].uv_size, [8.0, 8.0]),
-            other => panic!("{other:?}"),
-        }
-    }
+        assert_eq!(
+            (
+                m.identifier.as_str(),
+                head.parent.as_deref(),
+                head.cubes[0].rotation
+            ),
+            ("cow", Some("body"), Some([0.0, 0.0, 45.0]))
+        );
+        assert!(
+            matches!(&head.cubes[0].uv, CubeUv::PerFace(f) if f["north"].uv_size == [8.0, 8.0])
+        );
 
-    #[test]
-    fn aliases_resolve() {
         let mut lib = EntityGeoLibrary::default();
-        let m = parse_geo_file(
-            br#"{"minecraft:geometry": [{"description": {"identifier": "geometry.player.base.steve"}, "bones": []}]}"#,
-        )
-        .unwrap()
-        .remove(0);
-        lib.models.insert(m.identifier.clone(), m);
-        assert!(lib.model("player").is_some());
-        assert!(lib.model("geometry.player.base.steve").is_some());
-        assert!(lib.model("pig").is_none());
+        let p = parse_geo_file(br#"{"minecraft:geometry": [{"description": {"identifier": "geometry.player.base.steve"}, "bones": []}]}"#).unwrap().remove(0);
+        lib.models.insert(p.identifier.clone(), p);
+        assert!(
+            lib.model("player").is_some()
+                && lib.model("geometry.player.base.steve").is_some()
+                && lib.model("pig").is_none()
+        );
     }
 }

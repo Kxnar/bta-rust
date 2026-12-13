@@ -665,97 +665,96 @@ mod tests {
     use super::*;
 
     #[test]
-    fn general_user_interface_opens_with_hud_editor_shortcut() {
-        let rows = rows(&OptionsState::default());
-        let ui = rows
-            .iter()
-            .position(|row| matches!(row, Row::Header(title, _) if title == "User Interface"))
-            .unwrap();
-        assert!(matches!(rows[ui + 1], Row::Shortcut(Opt::EditHud)));
-        assert!(matches!(rows[ui + 2], Row::Opt(Opt::GuiScale)));
-    }
-
-    #[test]
-    fn tooltip_style_picker_updates_and_resets_the_saved_style() {
-        use crate::gui::{SystemInfo, UiInput};
-        let Some(assets) =
-            crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root()).unwrap()
-        else {
-            return;
-        };
-        let mut state = GuiState::default();
-        state.open_options(Page::General);
-        let rows = rows(&state.options);
-        let row = rows
-            .iter()
-            .position(|row| matches!(row, Row::Opt(Opt::TooltipStyle)))
-            .unwrap();
-        let y = TOP + PAD + rows[..row].iter().map(row_height).sum::<f32>() + 10.;
-        let geometry = OptionsLayout::new(800.);
-        let mut config = crate::config::GameConfig {
-            gui_scale: 1,
-            ..Default::default()
-        };
-        let mut ctx = GuiContext {
-            config: &mut config,
-            sim: None,
-            third_person: false,
-            assets: &assets,
-            subtitles: &[],
-            controllers: &[],
-            icon: &|_, _| 0,
-            measure: &|s| s.len() as f32 * 6.,
-            info: &SystemInfo::default(),
-            debug: None,
-            preparing: false,
-        };
-        let mut list = bta_render::UiDrawList::new();
-        let mut input = UiInput {
-            mouse: [geometry.control_x + CONTROL_W - 1., y],
-            pressed: true,
-            down: true,
-            ..Default::default()
-        };
-        state.draw(&mut list, 800., 720., &input, &mut ctx);
-        assert_eq!(ctx.config.tooltip_style, "stone");
-        input.pressed = false;
-        input.down = false;
-        input.released = true;
-        assert!(
-            state
-                .draw(&mut list, 800., 720., &input, &mut ctx)
+    fn options_screen_shortcuts_tooltips_and_search() {
+        {
+            let rows = rows(&OptionsState::default());
+            let ui = rows
                 .iter()
-                .any(|a| matches!(a, Action::ConfigChanged { rebuild: false }))
-        );
-        input = UiInput {
-            mouse: [geometry.reset_x + 10., y],
-            pressed: true,
-            down: true,
-            ..Default::default()
-        };
-        state.draw(&mut list, 800., 720., &input, &mut ctx);
-        assert_eq!(ctx.config.tooltip_style, "default");
-    }
-
-    #[test]
-    fn search_filters_across_pages() {
-        let mut st = OptionsState {
-            page: Page::Search,
-            ..Default::default()
-        };
-        assert!(matches!(rows(&st).as_slice(), [Row::Note(_)]));
-        st.search = "bright".into();
-        let r = rows(&st);
-        let opts: Vec<Opt> = r
-            .iter()
-            .filter_map(|r| match r {
-                Row::Opt(o) => Some(*o),
-                _ => None,
-            })
-            .collect();
-        assert_eq!(opts, vec![Opt::Brightness]);
-        st.page = Page::General;
-        st.collapsed.insert("General/Gameplay".into());
-        assert!(rows(&st).iter().all(|r| !matches!(r, Row::Opt(Opt::Fov))));
+                .position(|row| matches!(row, Row::Header(title, _) if title == "User Interface"))
+                .unwrap();
+            assert!(matches!(rows[ui + 1], Row::Shortcut(Opt::EditHud)));
+            assert!(matches!(rows[ui + 2], Row::Opt(Opt::GuiScale)));
+        }
+        {
+            use crate::gui::{SystemInfo, UiInput};
+            let Some(assets) =
+                crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root())
+                    .unwrap()
+            else {
+                return;
+            };
+            let mut state = GuiState::default();
+            state.open_options(Page::General);
+            let rows = rows(&state.options);
+            let row = rows
+                .iter()
+                .position(|row| matches!(row, Row::Opt(Opt::TooltipStyle)))
+                .unwrap();
+            let y = TOP + PAD + rows[..row].iter().map(row_height).sum::<f32>() + 10.;
+            let geometry = OptionsLayout::new(800.);
+            let mut config = crate::config::GameConfig {
+                gui_scale: 1,
+                ..Default::default()
+            };
+            let mut ctx = GuiContext {
+                config: &mut config,
+                sim: None,
+                third_person: false,
+                assets: &assets,
+                subtitles: &[],
+                controllers: &[],
+                icon: &|_, _| 0,
+                measure: &|s| s.len() as f32 * 6.,
+                info: &SystemInfo::default(),
+                debug: None,
+                preparing: false,
+            };
+            let mut list = bta_render::UiDrawList::new();
+            let mut input = UiInput {
+                mouse: [geometry.control_x + CONTROL_W - 1., y],
+                pressed: true,
+                down: true,
+                ..Default::default()
+            };
+            state.draw(&mut list, 800., 720., &input, &mut ctx);
+            assert_eq!(ctx.config.tooltip_style, "stone");
+            input.pressed = false;
+            input.down = false;
+            input.released = true;
+            assert!(
+                state
+                    .draw(&mut list, 800., 720., &input, &mut ctx)
+                    .iter()
+                    .any(|a| matches!(a, Action::ConfigChanged { rebuild: false }))
+            );
+            input = UiInput {
+                mouse: [geometry.reset_x + 10., y],
+                pressed: true,
+                down: true,
+                ..Default::default()
+            };
+            state.draw(&mut list, 800., 720., &input, &mut ctx);
+            assert_eq!(ctx.config.tooltip_style, "default");
+        }
+        {
+            let mut st = OptionsState {
+                page: Page::Search,
+                ..Default::default()
+            };
+            assert!(matches!(rows(&st).as_slice(), [Row::Note(_)]));
+            st.search = "bright".into();
+            let r = rows(&st);
+            let opts: Vec<Opt> = r
+                .iter()
+                .filter_map(|r| match r {
+                    Row::Opt(o) => Some(*o),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(opts, vec![Opt::Brightness]);
+            st.page = Page::General;
+            st.collapsed.insert("General/Gameplay".into());
+            assert!(rows(&st).iter().all(|r| !matches!(r, Row::Opt(Opt::Fov))));
+        }
     }
 }

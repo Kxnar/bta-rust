@@ -118,67 +118,67 @@ mod tests {
 
     // BLOCK-18: VentAudit, ten BlockLogicThermalVent.updateTick calls with seed 0.
     #[test]
-    fn vent_charge_launch_and_rng_match_java() {
-        for (below, roof, expected, next) in [
-            (AIR, AIR, [0; 10], 1360),
-            (801, AIR, [0; 10], 1360),
-            (AIR, STONE, [3; 10], 1360),
-            (THERMAL_VENT, STONE, [3; 10], 1360),
-            (THERMAL_VENT, AIR, [4, 0, 1, 2, 2, 2, 2, 2, 3, 4], 8098),
-        ] {
-            let mut sim = setup(below, roof);
-            sim.entities.spawn(
-                EntityKind::Passive(entities::MobKind::Cow),
-                DVec3::new(8.5, 41., 8.5),
-                DVec3::ZERO,
-            );
-            for charge in expected {
-                sim.tick_vent(TOP);
+    fn vent_launch_placement_and_push() {
+        {
+            for (below, roof, expected, next) in [
+                (AIR, AIR, [0; 10], 1360),
+                (801, AIR, [0; 10], 1360),
+                (AIR, STONE, [3; 10], 1360),
+                (THERMAL_VENT, STONE, [3; 10], 1360),
+                (THERMAL_VENT, AIR, [4, 0, 1, 2, 2, 2, 2, 2, 3, 4], 8098),
+            ] {
+                let mut sim = setup(below, roof);
+                sim.entities.spawn(
+                    EntityKind::Passive(entities::MobKind::Cow),
+                    DVec3::new(8.5, 41., 8.5),
+                    DVec3::ZERO,
+                );
+                for charge in expected {
+                    sim.tick_vent(TOP);
+                    assert_eq!(sim.world.meta(TOP), charge);
+                }
+                assert_eq!(sim.drop_rng.next_int_bounded(10000), next);
+                let erupted = next == 8098;
+                assert_eq!(
+                    sim.extended_entities().next().unwrap().velocity.y,
+                    if erupted { 2. } else { 0. }
+                );
+                let particles = sim.drain_particles();
+                assert_eq!(particles.len(), if erupted { 80 } else { 0 });
+                for pair in particles.as_chunks::<2>().0 {
+                    assert!(matches!(pair[0].kind, ParticleKind::VentSmoke { .. }));
+                    assert!(matches!(pair[1].kind, ParticleKind::VentFlame { .. }));
+                    assert_eq!(pair[0].position, DVec3::new(8.5, 41.125, 8.5));
+                }
+            }
+        }
+        {
+            let mut sim = setup(THERMAL_VENT, AIR);
+            for (seed, charge) in [2, 1, 2, 0, 1].into_iter().enumerate() {
+                sim.drop_rng = JavaRandom::new(seed as i64 * 12345);
+                sim.update_vent_stack(TOP, true);
                 assert_eq!(sim.world.meta(TOP), charge);
             }
-            assert_eq!(sim.drop_rng.next_int_bounded(10000), next);
-            let erupted = next == 8098;
-            assert_eq!(
-                sim.extended_entities().next().unwrap().velocity.y,
-                if erupted { 2. } else { 0. }
-            );
-            let particles = sim.drain_particles();
-            assert_eq!(particles.len(), if erupted { 80 } else { 0 });
-            for pair in particles.as_chunks::<2>().0 {
-                assert!(matches!(pair[0].kind, ParticleKind::VentSmoke { .. }));
-                assert!(matches!(pair[1].kind, ParticleKind::VentFlame { .. }));
-                assert_eq!(pair[0].position, DVec3::new(8.5, 41.125, 8.5));
+            sim.world.owned_vents.insert(TOP);
+            sim.player.position = DVec3::new(8.5, 41., 8.5);
+            sim.player.fall_distance = 10.;
+            sim.player.velocity = DVec3::ZERO;
+            for times in 1..=2 {
+                sim.world.set_metadata_without_neighbor_updates(TOP, 4);
+                sim.drop_rng = JavaRandom::new(0);
+                sim.tick_vent(TOP);
+                assert!((sim.player.velocity.y - 2. * f64::from(times).sqrt()).abs() < 1e-10);
+                assert_eq!(sim.player.fall_distance, 0.);
+                assert_eq!(sim.entities.sounds.last().unwrap().key, "tile.crumble");
+                assert!(!sim.world.owned_vents.contains(&TOP));
             }
-        }
-    }
-
-    #[test]
-    fn vent_placement_support_removal_and_player_push() {
-        let mut sim = setup(THERMAL_VENT, AIR);
-        for (seed, charge) in [2, 1, 2, 0, 1].into_iter().enumerate() {
-            sim.drop_rng = JavaRandom::new(seed as i64 * 12345);
-            sim.update_vent_stack(TOP, true);
-            assert_eq!(sim.world.meta(TOP), charge);
-        }
-        sim.world.owned_vents.insert(TOP);
-        sim.player.position = DVec3::new(8.5, 41., 8.5);
-        sim.player.fall_distance = 10.;
-        sim.player.velocity = DVec3::ZERO;
-        for times in 1..=2 {
-            sim.world.set_metadata_without_neighbor_updates(TOP, 4);
-            sim.drop_rng = JavaRandom::new(0);
-            sim.tick_vent(TOP);
-            assert!((sim.player.velocity.y - 2. * f64::from(times).sqrt()).abs() < 1e-10);
-            assert_eq!(sim.player.fall_distance, 0.);
-            assert_eq!(sim.entities.sounds.last().unwrap().key, "tile.crumble");
+            sim.world.set_metadata_without_neighbor_updates(TOP, 3);
+            sim.world.set_block(TOP.offset(Direction::Down), AIR, 0);
+            sim.react_to_changes(0);
+            assert_eq!(sim.world.meta(TOP), 0);
+            sim.world.owned_vents.insert(TOP);
+            sim.world.set_block(TOP, AIR, 0);
             assert!(!sim.world.owned_vents.contains(&TOP));
         }
-        sim.world.set_metadata_without_neighbor_updates(TOP, 3);
-        sim.world.set_block(TOP.offset(Direction::Down), AIR, 0);
-        sim.react_to_changes(0);
-        assert_eq!(sim.world.meta(TOP), 0);
-        sim.world.owned_vents.insert(TOP);
-        sim.world.set_block(TOP, AIR, 0);
-        assert!(!sim.world.owned_vents.contains(&TOP));
     }
 }

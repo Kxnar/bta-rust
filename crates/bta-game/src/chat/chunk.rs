@@ -95,55 +95,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn chunk_coordinates_use_floor_and_only_x_accepts_a_suffix() {
-        let parse = |args: &[&str]| parse(args, [-0.25, 32.], Messages(None));
-        assert_eq!(parse(&["reset", "~", "~"]), Ok((-1, 2)));
-        assert_eq!(parse(&["reset", "#1", "#-1"]), Ok((0, 1)));
-        assert_eq!(parse(&["reset", "1d", "~2"]), Ok((1, 4)));
-        assert_eq!(parse(&["reset", "0f", "2"]), Ok((0, 2)));
-        assert_eq!(
-            parse(&["reset", "1", "2d"]).unwrap_err(),
-            "Expected whitespace to end one argument, but found trailing data at position 15: ... reset 1 2<--[HERE]"
-        );
-    }
-
-    #[test]
-    fn chunk_syntax_errors_match_the_java_dispatcher() {
-        for (input, expected) in [
-            (
-                "reset",
-                "Unknown command at position 11: ...hunk reset<--[HERE]",
-            ),
-            (
-                "foo 1 2",
-                "Incorrect argument for command at position 6: chunk <--[HERE]",
-            ),
-            (
-                "reset 1",
-                "Could not parse command: String index out of range: 13 at position 13: ...nk reset 1<--[HERE]",
-            ),
-            (
-                "reset ~foo 0",
-                "Expected integer at position 13: ...nk reset ~<--[HERE]",
-            ),
-            (
-                "reset 1.0 2",
-                "Invalid integer '1.0' at position 12: ...unk reset <--[HERE]",
-            ),
-            (
-                "reset 1 2 3",
-                "Incorrect argument for command at position 16: ...reset 1 2 <--[HERE]",
-            ),
-            (
-                "reset 0 2147483648",
-                "Invalid integer '2147483648' at position 14: ...k reset 0 <--[HERE]",
-            ),
-        ] {
-            let args = input.split(' ').collect::<Vec<_>>();
+    fn chunk_command_coords_and_syntax() {
+        {
+            let parse = |args: &[&str]| parse(args, [-0.25, 32.], Messages(None));
+            assert_eq!(parse(&["reset", "~", "~"]), Ok((-1, 2)));
+            assert_eq!(parse(&["reset", "#1", "#-1"]), Ok((0, 1)));
+            assert_eq!(parse(&["reset", "1d", "~2"]), Ok((1, 4)));
+            assert_eq!(parse(&["reset", "0f", "2"]), Ok((0, 2)));
             assert_eq!(
-                parse(&args, [0., 0.], Messages(None)).unwrap_err(),
-                expected
+                parse(&["reset", "1", "2d"]).unwrap_err(),
+                "Expected whitespace to end one argument, but found trailing data at position 15: ... reset 1 2<--[HERE]"
             );
+        }
+        {
+            for (input, expected) in [
+                (
+                    "reset",
+                    "Unknown command at position 11: ...hunk reset<--[HERE]",
+                ),
+                (
+                    "foo 1 2",
+                    "Incorrect argument for command at position 6: chunk <--[HERE]",
+                ),
+                (
+                    "reset 1",
+                    "Could not parse command: String index out of range: 13 at position 13: ...nk reset 1<--[HERE]",
+                ),
+                (
+                    "reset ~foo 0",
+                    "Expected integer at position 13: ...nk reset ~<--[HERE]",
+                ),
+                (
+                    "reset 1.0 2",
+                    "Invalid integer '1.0' at position 12: ...unk reset <--[HERE]",
+                ),
+                (
+                    "reset 1 2 3",
+                    "Incorrect argument for command at position 16: ...reset 1 2 <--[HERE]",
+                ),
+                (
+                    "reset 0 2147483648",
+                    "Invalid integer '2147483648' at position 14: ...k reset 0 <--[HERE]",
+                ),
+            ] {
+                let args = input.split(' ').collect::<Vec<_>>();
+                assert_eq!(
+                    parse(&args, [0., 0.], Messages(None)).unwrap_err(),
+                    expected
+                );
+            }
         }
     }
 }

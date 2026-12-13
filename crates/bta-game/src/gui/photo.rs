@@ -397,145 +397,137 @@ mod tests {
     use super::*;
 
     #[test]
-    fn photo_labels_match_update_buttons_text() {
-        // PHOTO-08
-        assert_eq!(time_label(0.0), "Time of Day: DEFAULT");
-        assert_eq!(time_label(0.5), "Time of Day: 12000");
-        assert_eq!(time_label(0.99999), "Time of Day: 23999");
-        assert_eq!(fog_label(0.5), "Fog: 100%");
-        assert_eq!(fog_label(1.0), "Fog: 200%");
-        assert_eq!(fog_label(0.337), "Fog: 67%");
-        assert_eq!(tilt_label(1.0 / 3.0), "Tilt: DEFAULT");
-        assert_eq!(tilt_label(0.5), "Tilt: 45 degrees");
-        assert_eq!(intensity_label(0.999), "Intensity: 99%");
-        assert_eq!(intensity_label(1.0), "Intensity: 100%");
-    }
-
-    #[test]
-    fn photo_defaults_match_java() {
-        let p = PhotoState::default();
-        let camera = p.camera(1.0);
-        assert_eq!(camera.yaw(), 45.0);
-        assert_eq!(camera.tilt, 30.0);
-        assert_eq!(camera.fog, 1.0);
-        assert_eq!(p.time_override(), None);
-        let o = camera.ortho(720.0);
-        assert!((o.half_height - 180.0).abs() < 1e-4);
-        assert!((camera.ortho(1080.0).half_height - 270.0).abs() < 1e-4);
-    }
-
-    #[test]
-    fn eleven_shaders_wheel_zoom_and_disabled_controls() {
-        let mut p = PhotoState::default();
-        assert_eq!(SHADERS.len(), 11);
-        assert!(!p.center_enabled(), "Center Camera is disabled at zero pan");
-        assert!(!p.intensity_enabled(), "Intensity is disabled for NONE");
-        let mut seen = vec![p.shader_name()];
-        for _ in 0..10 {
+    fn photo_mode_defaults_shaders_clock_and_camera() {
+        {
+            // PHOTO-08
+            assert_eq!(time_label(0.0), "Time of Day: DEFAULT");
+            assert_eq!(time_label(0.5), "Time of Day: 12000");
+            assert_eq!(time_label(0.99999), "Time of Day: 23999");
+            assert_eq!(fog_label(0.5), "Fog: 100%");
+            assert_eq!(fog_label(1.0), "Fog: 200%");
+            assert_eq!(fog_label(0.337), "Fog: 67%");
+            assert_eq!(tilt_label(1.0 / 3.0), "Tilt: DEFAULT");
+            assert_eq!(tilt_label(0.5), "Tilt: 45 degrees");
+            assert_eq!(intensity_label(0.999), "Intensity: 99%");
+            assert_eq!(intensity_label(1.0), "Intensity: 100%");
+        }
+        {
+            let p = PhotoState::default();
+            let camera = p.camera(1.0);
+            assert_eq!(camera.yaw(), 45.0);
+            assert_eq!(camera.tilt, 30.0);
+            assert_eq!(camera.fog, 1.0);
+            assert_eq!(p.time_override(), None);
+            let o = camera.ortho(720.0);
+            assert!((o.half_height - 180.0).abs() < 1e-4);
+            assert!((camera.ortho(1080.0).half_height - 270.0).abs() < 1e-4);
+        }
+        {
+            let mut p = PhotoState::default();
+            assert_eq!(SHADERS.len(), 11);
+            assert!(!p.center_enabled(), "Center Camera is disabled at zero pan");
+            assert!(!p.intensity_enabled(), "Intensity is disabled for NONE");
+            let mut seen = vec![p.shader_name()];
+            for _ in 0..10 {
+                p.cycle_shader(false);
+                seen.push(p.shader_name());
+            }
+            assert_eq!(seen, SHADERS);
+            assert!(p.intensity_enabled());
             p.cycle_shader(false);
-            seen.push(p.shader_name());
-        }
-        assert_eq!(seen, SHADERS);
-        assert!(p.intensity_enabled());
-        p.cycle_shader(false);
-        assert_eq!(p.shader_name(), "NONE");
-        p.cycle_shader(false);
-        p.cycle_shader(false);
-        p.cycle_shader(true);
-        assert_eq!(p.shader, 0, "Ctrl+click resets");
-        // Wheel: ±0.25 per read; zoom 2 halves the ortho span.
-        p.wheel(1.0);
-        p.wheel(3.0);
-        p.wheel(0.0);
-        assert_eq!(p.goal.zoom, 1.5);
-        p.wheel(-1.0);
-        p.wheel(1.0);
-        p.wheel(1.0);
-        p.wheel(1.0);
-        assert_eq!(p.goal.zoom, 2.0);
-        assert_eq!(p.goal.ortho(720.0).half_height, 90.0);
-        for _ in 0..24 {
+            assert_eq!(p.shader_name(), "NONE");
+            p.cycle_shader(false);
+            p.cycle_shader(false);
+            p.cycle_shader(true);
+            assert_eq!(p.shader, 0, "Ctrl+click resets");
+            // Wheel: ±0.25 per read; zoom 2 halves the ortho span.
             p.wheel(1.0);
-        }
-        assert_eq!(p.goal.zoom, 8.0);
-        for _ in 0..56 {
+            p.wheel(3.0);
+            p.wheel(0.0);
+            assert_eq!(p.goal.zoom, 1.5);
             p.wheel(-1.0);
+            p.wheel(1.0);
+            p.wheel(1.0);
+            p.wheel(1.0);
+            assert_eq!(p.goal.zoom, 2.0);
+            assert_eq!(p.goal.ortho(720.0).half_height, 90.0);
+            for _ in 0..24 {
+                p.wheel(1.0);
+            }
+            assert_eq!(p.goal.zoom, 8.0);
+            for _ in 0..56 {
+                p.wheel(-1.0);
+            }
+            assert_eq!(p.goal.zoom, -6.0);
+            p.goal.pan = [3.0, 0.0];
+            assert!(!p.center_enabled());
+            p.advance_camera(Instant::now());
+            assert!(p.center_enabled());
         }
-        assert_eq!(p.goal.zoom, -6.0);
-        p.goal.pan = [3.0, 0.0];
-        assert!(!p.center_enabled());
-        p.advance_camera(Instant::now());
-        assert!(p.center_enabled());
-    }
+        {
+            use bta_world::seasons::{Season, SeasonConfig};
 
-    #[test]
-    fn photo_preview_clock_uses_java_day_offsets_without_mutating_the_live_state() {
-        use bta_world::seasons::{Season, SeasonConfig};
+            let original = SeasonState::new(345_000);
+            let mut p = PhotoState::default();
+            assert_eq!(p.render_season(original), original);
+            p.preview_clock = true;
+            p.time = 0.5;
+            assert_eq!(p.render_season(original).time, 12_014);
+            p.season = 4;
+            assert_eq!(p.render_season(original).time, 1_092_000);
+            assert_eq!(p.render_season(original).season(), Season::Winter);
+            p.time = 0.0;
+            assert_eq!(p.render_season(original).time, 1_089_000);
+            let fixed = SeasonConfig::Fixed(Season::Summer).state(original.time);
+            assert_eq!(p.render_season(fixed).season(), Season::Summer);
+            p.season = 0;
+            assert_eq!(p.render_season(original).time, 9_014);
+            assert_eq!(PhotoState::default().render_season(original), original);
+        }
+        {
+            use std::time::Duration;
 
-        let original = SeasonState::new(345_000);
-        let mut p = PhotoState::default();
-        assert_eq!(p.render_season(original), original);
-        p.preview_clock = true;
-        p.time = 0.5;
-        assert_eq!(p.render_season(original).time, 12_014);
-        p.season = 4;
-        assert_eq!(p.render_season(original).time, 1_092_000);
-        assert_eq!(p.render_season(original).season(), Season::Winter);
-        p.time = 0.0;
-        assert_eq!(p.render_season(original).time, 1_089_000);
-        let fixed = SeasonConfig::Fixed(Season::Summer).state(original.time);
-        assert_eq!(p.render_season(fixed).season(), Season::Summer);
-        p.season = 0;
-        assert_eq!(p.render_season(original).time, 9_014);
-        assert_eq!(PhotoState::default().render_season(original), original);
-    }
+            let now = Instant::now();
+            let mut p = PhotoState::default();
+            p.rotate(true);
+            p.wheel(1.0);
+            p.controller([-1.0, 0.0], true, true);
+            p.controller([0.0, -1.0], false, true);
+            p.goal.fog = 2.0;
+            p.advance_camera(now);
+            assert_eq!(p.camera(0.0).yaw(), 45.0);
+            assert!((p.camera(0.5).yaw() - 46.8).abs() < 1e-5);
+            assert!((p.current.zoom - 1.02).abs() < 1e-6);
+            assert!((p.current.tilt - 30.04).abs() < 1e-5);
+            assert!((p.current.fog - 1.08).abs() < 1e-6);
+            assert!((p.current.pan[0] - 0.6).abs() < 1e-6);
+            let current = p.current;
+            p.advance_camera(now + Duration::from_millis(5));
+            assert_eq!(p.current, current);
+            p.advance_camera(now + Duration::from_millis(6));
+            assert_eq!(p.previous, current);
+            assert!((p.current.rotation - 0.1536).abs() < 1e-6);
 
-    #[test]
-    fn photo_camera_eases_and_interpolates_with_java_controls() {
-        use std::time::Duration;
-
-        let now = Instant::now();
-        let mut p = PhotoState::default();
-        p.rotate(true);
-        p.wheel(1.0);
-        p.controller([-1.0, 0.0], true, true);
-        p.controller([0.0, -1.0], false, true);
-        p.goal.fog = 2.0;
-        p.advance_camera(now);
-        assert_eq!(p.camera(0.0).yaw(), 45.0);
-        assert!((p.camera(0.5).yaw() - 46.8).abs() < 1e-5);
-        assert!((p.current.zoom - 1.02).abs() < 1e-6);
-        assert!((p.current.tilt - 30.04).abs() < 1e-5);
-        assert!((p.current.fog - 1.08).abs() < 1e-6);
-        assert!((p.current.pan[0] - 0.6).abs() < 1e-6);
-        let current = p.current;
-        p.advance_camera(now + Duration::from_millis(5));
-        assert_eq!(p.current, current);
-        p.advance_camera(now + Duration::from_millis(6));
-        assert_eq!(p.previous, current);
-        assert!((p.current.rotation - 0.1536).abs() < 1e-6);
-
-        p.rotate(false);
-        p.rotate(false);
-        assert_eq!(p.goal.yaw(), 0.0);
-        p.controller([1.0, -1.0], false, false);
-        assert_eq!(p.goal.rotation, -1.0 - 1.0 / 64.0);
-        assert_eq!(p.goal.zoom, 1.25 + 1.0 / 128.0);
-    }
-
-    #[test]
-    fn p_opens_photo_mode_with_fresh_state() {
-        let mut g = GuiState::default();
-        g.photo.goal.zoom = 3.0;
-        g.photo.shader = 4;
-        g.stack = vec![Screen::Pause];
-        g.open_photo_mode();
-        assert!(g.photo_active());
-        assert_eq!(g.stack, vec![Screen::PhotoMode]);
-        assert_eq!(g.photo, crate::gui::photo::PhotoState::default());
-        let c = crate::config::GameConfig::default();
-        assert_eq!(c.key_for("photo_mode"), "KeyP");
-        assert_eq!(c.key_for("guidebook"), "KeyR");
-        assert_eq!(c.key_for("show_usage"), "KeyU");
+            p.rotate(false);
+            p.rotate(false);
+            assert_eq!(p.goal.yaw(), 0.0);
+            p.controller([1.0, -1.0], false, false);
+            assert_eq!(p.goal.rotation, -1.0 - 1.0 / 64.0);
+            assert_eq!(p.goal.zoom, 1.25 + 1.0 / 128.0);
+        }
+        {
+            let mut g = GuiState::default();
+            g.photo.goal.zoom = 3.0;
+            g.photo.shader = 4;
+            g.stack = vec![Screen::Pause];
+            g.open_photo_mode();
+            assert!(g.photo_active());
+            assert_eq!(g.stack, vec![Screen::PhotoMode]);
+            assert_eq!(g.photo, crate::gui::photo::PhotoState::default());
+            let c = crate::config::GameConfig::default();
+            assert_eq!(c.key_for("photo_mode"), "KeyP");
+            assert_eq!(c.key_for("guidebook"), "KeyR");
+            assert_eq!(c.key_for("show_usage"), "KeyU");
+        }
     }
 }

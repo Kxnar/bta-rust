@@ -1498,180 +1498,182 @@ mod tests {
     use super::*;
 
     #[test]
-    fn activator_right_drag_matches_pinned_lock_masks_and_selector() {
-        use bta_world::{BlockPos, World, WorldType};
-        let mut sim = Sim::new(World::new(1, WorldType::Empty)).unwrap();
-        let pos = BlockPos { x: 1, y: 8, z: 1 };
-        sim.world.set_block(pos, bta_world::ids::ACTIVATOR, 0);
-        let mut slots = [None; 9];
-        slots[2] = Some(ItemStack::new(1, 1));
-        sim.world.set_container(
-            pos,
-            Container::Activator {
-                slots,
-                stack_selector: 0,
-                locked_slots: 2,
-            },
-        );
-        let mut menu_state = super::super::menu::MenuState::default();
-        menu_state.kind = MenuKind::Tile(pos, TileUi::Activator);
-        let book = RecipeBook::build(&sim.registry);
-        let mut drag = ActivatorDrag {
-            previous: [16., 43.],
-            lock: None,
-        };
-        let geometry = slots
-            .into_iter()
-            .enumerate()
-            .map(|(i, item)| SlotView {
-                slot: SlotRef::Tile(i),
-                x: 8. + 18. * i as f32,
-                y: 35.,
-                item,
-            })
-            .collect::<Vec<_>>();
-        for (pointer, expected) in [
-            ([16., 43.], 3),
-            ([88., 43.], 27),
-            ([52., 43.], 27),
-            ([90., 72.], 27),
-            ([91., 72.], 27),
-            ([88., 43.], 11),
-            ([88., 43.], 11),
-            ([16., 43.], 0),
-        ] {
-            let Some(Container::Activator { locked_slots, .. }) = sim.world.container(pos) else {
-                panic!("missing activator");
-            };
-            let mut mask = locked_slots;
-            let mut toggled = Vec::new();
-            drag.sweep(pointer, &geometry, &mut mask, &mut toggled);
-            super::super::menu::apply(
-                &mut menu_state,
-                MenuOp::ActivatorLocks(toggled),
-                &mut sim,
-                &book,
-            );
-            assert_eq!(
-                sim.world.container(pos),
-                Some(Container::Activator {
+    fn container_activator_drag_and_cart_shift_click() {
+        {
+            use bta_world::{BlockPos, World, WorldType};
+            let mut sim = Sim::new(World::new(1, WorldType::Empty)).unwrap();
+            let pos = BlockPos { x: 1, y: 8, z: 1 };
+            sim.world.set_block(pos, bta_world::ids::ACTIVATOR, 0);
+            let mut slots = [None; 9];
+            slots[2] = Some(ItemStack::new(1, 1));
+            sim.world.set_container(
+                pos,
+                Container::Activator {
                     slots,
-                    stack_selector: 2,
-                    locked_slots: expected,
-                }),
-                "pointer at {pointer:?}"
+                    stack_selector: 0,
+                    locked_slots: 2,
+                },
             );
-        }
-    }
-
-    #[test]
-    fn held_shift_click_moves_stacks_between_cart_and_inventory() {
-        let Some(assets) =
-            crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root()).unwrap()
-        else {
-            return;
-        };
-        let mut sim = Sim::new(bta_world::World::new(1, bta_world::WorldType::Empty)).unwrap();
-        sim.inventory.slots.fill(None);
-        let cart = sim.spawn_storage_minecart(glam::DVec3::ZERO);
-        let stack = Some(ItemStack::new(4, 5));
-        let mut contents = [None; 27];
-        contents[..3].fill(stack);
-        assert!(sim.set_cart_slots(cart, contents));
-        let book = RecipeBook::shared(&sim.registry);
-        let mut state = GuiState::default();
-        state.menu.kind = MenuKind::Cart(cart);
-        state.push(super::super::Screen::Inventory);
-        let mut config = crate::config::GameConfig {
-            gui_scale: 1,
-            ..Default::default()
-        };
-        let [gx, gy, _, _] = cart_window(320., 240.);
-        let mut frame = |input, sim: &mut Sim| {
-            let mut ctx = GuiContext {
-                config: &mut config,
-                sim: Some(sim),
-                third_person: false,
-                assets: &assets,
-                subtitles: &[],
-                controllers: &[],
-                icon: &|_, _| 0,
-                measure: &|_| 0.,
-                info: &super::super::SystemInfo::default(),
-                debug: None,
-                preparing: false,
+            let mut menu_state = super::super::menu::MenuState::default();
+            menu_state.kind = MenuKind::Tile(pos, TileUi::Activator);
+            let book = RecipeBook::build(&sim.registry);
+            let mut drag = ActivatorDrag {
+                previous: [16., 43.],
+                lock: None,
             };
-            let mut list = bta_render::UiDrawList::new();
-            for action in state.draw(&mut list, 320., 240., &input, &mut ctx) {
-                if let Action::Menu(op) = action {
-                    super::super::menu::apply(&mut state.menu, op, sim, &book);
-                }
+            let geometry = slots
+                .into_iter()
+                .enumerate()
+                .map(|(i, item)| SlotView {
+                    slot: SlotRef::Tile(i),
+                    x: 8. + 18. * i as f32,
+                    y: 35.,
+                    item,
+                })
+                .collect::<Vec<_>>();
+            for (pointer, expected) in [
+                ([16., 43.], 3),
+                ([88., 43.], 27),
+                ([52., 43.], 27),
+                ([90., 72.], 27),
+                ([91., 72.], 27),
+                ([88., 43.], 11),
+                ([88., 43.], 11),
+                ([16., 43.], 0),
+            ] {
+                let Some(Container::Activator { locked_slots, .. }) = sim.world.container(pos)
+                else {
+                    panic!("missing activator");
+                };
+                let mut mask = locked_slots;
+                let mut toggled = Vec::new();
+                drag.sweep(pointer, &geometry, &mut mask, &mut toggled);
+                super::super::menu::apply(
+                    &mut menu_state,
+                    MenuOp::ActivatorLocks(toggled),
+                    &mut sim,
+                    &book,
+                );
+                assert_eq!(
+                    sim.world.container(pos),
+                    Some(Container::Activator {
+                        slots,
+                        stack_selector: 2,
+                        locked_slots: expected,
+                    }),
+                    "pointer at {pointer:?}"
+                );
             }
-        };
-        let mut input = UiInput {
-            mouse: [gx + 16., gy + 26.],
-            pressed: true,
-            down: true,
-            shift: true,
-            ..Default::default()
-        };
-        frame(input.clone(), &mut sim);
-        assert_eq!(sim.cart_slots(cart).unwrap()[..3], [None, stack, stack]);
-        input.end_frame();
-        input.mouse[0] += 36.;
-        frame(input.clone(), &mut sim);
-        assert_eq!(sim.cart_slots(cart).unwrap()[..3], [None; 3]);
-        assert_eq!(sim.inventory.slots[8], Some(ItemStack::new(4, 15)));
-
-        // Re-entering a visited slot does not move a stack added during the hold.
-        contents[..3].fill(None);
-        contents[0] = stack;
-        assert!(sim.set_cart_slots(cart, contents));
-        input.mouse[0] -= 36.;
-        frame(input.clone(), &mut sim);
-        assert_eq!(sim.cart_slots(cart).unwrap()[0], stack);
-        input.down = false;
-        input.released = true;
-        frame(input.clone(), &mut sim);
-
-        // A fresh Shift-right drag transfers in the other direction.
-        sim.inventory.slots[0] = stack;
-        sim.inventory.slots[1] = stack;
-        input.end_frame();
-        input.mouse = [gx + 16., gy + 151.];
-        input.right_pressed = true;
-        input.right_down = true;
-        frame(input.clone(), &mut sim);
-        assert_eq!(sim.inventory.slots[0], None);
-        input.end_frame();
-        input.mouse[0] += 18.;
-        frame(input.clone(), &mut sim);
-        assert_eq!(sim.inventory.slots[1], None);
-        assert_eq!(
-            sim.cart_slots(cart).unwrap()[0],
-            Some(ItemStack::new(4, 15))
-        );
-
-        // A complete gesture can arrive between redraws. Preserve the initial
-        // click, the diagonal intermediate slot, and the turn before release.
-        contents.fill(None);
-        for i in [0, 10, 20, 21, 22] {
-            contents[i] = stack;
         }
-        assert!(sim.set_cart_slots(cart, contents));
-        input.end_frame();
-        input.right_down = false;
-        input.pressed = true;
-        input.released = true;
-        input.shift_drag_start = Some([gx + 16., gy + 26.]);
-        input.shift_drag_path = vec![[gx + 52., gy + 62.], [gx + 70., gy + 62.]];
-        input.mouse = [gx + 88., gy + 62.];
-        frame(input, &mut sim);
-        let remaining = sim.cart_slots(cart).unwrap();
-        for i in [0, 10, 20, 21] {
-            assert_eq!(remaining[i], None, "slot {i} was crossed before release");
+        {
+            let Some(assets) =
+                crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root())
+                    .unwrap()
+            else {
+                return;
+            };
+            let mut sim = Sim::new(bta_world::World::new(1, bta_world::WorldType::Empty)).unwrap();
+            sim.inventory.slots.fill(None);
+            let cart = sim.spawn_storage_minecart(glam::DVec3::ZERO);
+            let stack = Some(ItemStack::new(4, 5));
+            let mut contents = [None; 27];
+            contents[..3].fill(stack);
+            assert!(sim.set_cart_slots(cart, contents));
+            let book = RecipeBook::shared(&sim.registry);
+            let mut state = GuiState::default();
+            state.menu.kind = MenuKind::Cart(cart);
+            state.push(super::super::Screen::Inventory);
+            let mut config = crate::config::GameConfig {
+                gui_scale: 1,
+                ..Default::default()
+            };
+            let [gx, gy, _, _] = cart_window(320., 240.);
+            let mut frame = |input, sim: &mut Sim| {
+                let mut ctx = GuiContext {
+                    config: &mut config,
+                    sim: Some(sim),
+                    third_person: false,
+                    assets: &assets,
+                    subtitles: &[],
+                    controllers: &[],
+                    icon: &|_, _| 0,
+                    measure: &|_| 0.,
+                    info: &super::super::SystemInfo::default(),
+                    debug: None,
+                    preparing: false,
+                };
+                let mut list = bta_render::UiDrawList::new();
+                for action in state.draw(&mut list, 320., 240., &input, &mut ctx) {
+                    if let Action::Menu(op) = action {
+                        super::super::menu::apply(&mut state.menu, op, sim, &book);
+                    }
+                }
+            };
+            let mut input = UiInput {
+                mouse: [gx + 16., gy + 26.],
+                pressed: true,
+                down: true,
+                shift: true,
+                ..Default::default()
+            };
+            frame(input.clone(), &mut sim);
+            assert_eq!(sim.cart_slots(cart).unwrap()[..3], [None, stack, stack]);
+            input.end_frame();
+            input.mouse[0] += 36.;
+            frame(input.clone(), &mut sim);
+            assert_eq!(sim.cart_slots(cart).unwrap()[..3], [None; 3]);
+            assert_eq!(sim.inventory.slots[8], Some(ItemStack::new(4, 15)));
+
+            // Re-entering a visited slot does not move a stack added during the hold.
+            contents[..3].fill(None);
+            contents[0] = stack;
+            assert!(sim.set_cart_slots(cart, contents));
+            input.mouse[0] -= 36.;
+            frame(input.clone(), &mut sim);
+            assert_eq!(sim.cart_slots(cart).unwrap()[0], stack);
+            input.down = false;
+            input.released = true;
+            frame(input.clone(), &mut sim);
+
+            // A fresh Shift-right drag transfers in the other direction.
+            sim.inventory.slots[0] = stack;
+            sim.inventory.slots[1] = stack;
+            input.end_frame();
+            input.mouse = [gx + 16., gy + 151.];
+            input.right_pressed = true;
+            input.right_down = true;
+            frame(input.clone(), &mut sim);
+            assert_eq!(sim.inventory.slots[0], None);
+            input.end_frame();
+            input.mouse[0] += 18.;
+            frame(input.clone(), &mut sim);
+            assert_eq!(sim.inventory.slots[1], None);
+            assert_eq!(
+                sim.cart_slots(cart).unwrap()[0],
+                Some(ItemStack::new(4, 15))
+            );
+
+            // A complete gesture can arrive between redraws. Preserve the initial
+            // click, the diagonal intermediate slot, and the turn before release.
+            contents.fill(None);
+            for i in [0, 10, 20, 21, 22] {
+                contents[i] = stack;
+            }
+            assert!(sim.set_cart_slots(cart, contents));
+            input.end_frame();
+            input.right_down = false;
+            input.pressed = true;
+            input.released = true;
+            input.shift_drag_start = Some([gx + 16., gy + 26.]);
+            input.shift_drag_path = vec![[gx + 52., gy + 62.], [gx + 70., gy + 62.]];
+            input.mouse = [gx + 88., gy + 62.];
+            frame(input, &mut sim);
+            let remaining = sim.cart_slots(cart).unwrap();
+            for i in [0, 10, 20, 21] {
+                assert_eq!(remaining[i], None, "slot {i} was crossed before release");
+            }
+            assert_eq!(remaining[22], stack);
         }
-        assert_eq!(remaining[22], stack);
     }
 
     fn tooltip_lines(
@@ -1707,166 +1709,161 @@ mod tests {
     }
 
     #[test]
-    fn tooltips_follow_tooltip_element() {
-        assert_eq!(
-            tooltip_lines("Stone", "A block of solid stone.", false, false, false),
-            vec!["§0Stone§r", "\u{a7}8LCONTROL: Show more..."]
-        );
-        assert_eq!(
-            tooltip_lines("Stone", "A block of solid stone.", false, false, true),
-            vec!["§0Stone§r", "\u{a7}8A block of solid stone."]
-        );
-        assert_eq!(
-            format_description("aaaaaaaaaaaaaaaaa bb cc"),
-            "\u{a7}8aaaaaaaaaaaaaaaaa\n\u{a7}8bb cc"
-        );
-        assert_eq!(
-            tooltip_lines("Torch", "", true, false, false),
-            vec!["§0Torch§r"]
-        );
-        assert_eq!(
-            tooltip_lines("Torch", "", true, true, true),
-            vec!["§0Torch§r", "\u{a7}8Craft All"]
-        );
-    }
-
-    #[test]
-    fn tagged_creative_stacks_match_exported_data_and_tooltip() {
-        let Some(assets) =
-            crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root()).unwrap()
-        else {
-            return;
-        };
-        let settings = super::super::options::TooltipSettings {
-            descriptions: 0,
-            debug: true,
-            swap_crafting: false,
-            prompt: String::new(),
-        };
-        let mut tested = 0;
-        for entry in assets
-            .registry
-            .creative_catalog
-            .iter()
-            .flatten()
-            .filter(|e| !e.nbt.is_empty())
+    fn container_tooltips_and_creative_catalog() {
         {
-            let stack = ItemStack::from_creative_entry(entry);
-            let (_, exported) = bta_core::nbt::read_named_root(entry.nbt.as_slice()).unwrap();
-            let data = stack.item_data();
-            assert_eq!(exported.as_compound(), Some(&data));
-            assert_eq!(stack.native_damage(), entry.meta);
-            let name = assets
-                .lang
-                .translate(&format!("{}.name", entry.item_key))
-                .to_string();
-            let text = stack_tooltip(
-                &assets,
-                stack,
-                &data,
-                &settings,
-                false,
-                ModifierKeys::default(),
+            assert_eq!(
+                tooltip_lines("Stone", "A block of solid stone.", false, false, false),
+                vec!["§0Stone§r", "\u{a7}8LCONTROL: Show more..."]
             );
             assert_eq!(
-                text.lines().next().unwrap(),
-                format!("§0{name}§r #{}:{}", entry.id, entry.meta)
+                tooltip_lines("Stone", "A block of solid stone.", false, false, true),
+                vec!["§0Stone§r", "\u{a7}8A block of solid stone."]
             );
-            assert!(text.ends_with("§72 Tags <CTRL>"));
-            let expanded = stack_tooltip(
-                &assets,
-                stack,
-                &data,
-                &settings,
-                false,
-                ModifierKeys {
-                    ctrl: true,
-                    ..Default::default()
-                },
+            assert_eq!(
+                format_description("aaaaaaaaaaaaaaaaa bb cc"),
+                "\u{a7}8aaaaaaaaaaaaaaaaa\n\u{a7}8bb cc"
             );
-            let state = exported.get_string("State").unwrap();
-            let charges = exported.get_int("Charges").unwrap();
-            assert!(expanded.ends_with(&format!(
-                "§2Tag§7: §7{{ §2State§7: §8\"{state}\"§7; §2Charges§7: §8{charges}§7; §7}}"
-            )));
-            tested += 1;
+            assert_eq!(
+                tooltip_lines("Torch", "", true, false, false),
+                vec!["§0Torch§r"]
+            );
+            assert_eq!(
+                tooltip_lines("Torch", "", true, true, true),
+                vec!["§0Torch§r", "\u{a7}8Craft All"]
+            );
         }
-        assert_eq!(tested, 10);
-    }
-
-    /// Every creative palette entry gets the `TooltipElement` text from the JAR's
-    /// lang: the name and `<item key>.desc` (Java's `translateKey` falls back to the
-    /// raw key when a description is missing, and so does this port).
-    #[test]
-    fn creative_tooltips_cover_the_catalog() {
-        let Some(assets) =
-            crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root()).unwrap()
-        else {
-            return;
-        };
-        let reg = &assets.registry;
-        let settings = super::super::options::TooltipSettings {
-            descriptions: 2,
-            debug: false,
-            swap_crafting: false,
-            prompt: String::new(),
-        };
-        let palette = creative_palette(&assets, reg, "");
-        assert_eq!(palette.len(), reg.creative_catalog.len());
-        let mut tested = 0;
-        for (stack, entry) in palette.into_iter().zip(&reg.creative_catalog) {
-            let Some(entry) = entry else { continue };
-            let key = &entry.item_key;
-            // ItemMap.getTranslatedName checks the initialized flag. The
-            // creative inventory supplies a blank map regardless of metadata.
-            let name = if key == "item.map" {
-                assets.lang.translate("item.map.blank.name")
-            } else {
-                assets
-                    .lang
-                    .get(&format!("{key}.name"))
-                    .unwrap_or(&entry.display_name)
+        {
+            let Some(assets) =
+                crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root())
+                    .unwrap()
+            else {
+                return;
             };
-            let desc_key = format!("{key}.desc");
-            let desc = assets.lang.translate(&desc_key);
-            let tooltip = stack_tooltip(
-                &assets,
-                stack,
-                &stack.item_data(),
-                &settings,
-                false,
-                ModifierKeys::default(),
-            );
-            assert_eq!(
-                tooltip,
-                format!("§0{name}§r\n{}", format_description(desc)),
-                "{key}"
-            );
-            tested += 1;
+            let settings = super::super::options::TooltipSettings {
+                descriptions: 0,
+                debug: true,
+                swap_crafting: false,
+                prompt: String::new(),
+            };
+            let mut tested = 0;
+            for entry in assets
+                .registry
+                .creative_catalog
+                .iter()
+                .flatten()
+                .filter(|e| !e.nbt.is_empty())
+            {
+                let stack = ItemStack::from_creative_entry(entry);
+                let (_, exported) = bta_core::nbt::read_named_root(entry.nbt.as_slice()).unwrap();
+                let data = stack.item_data();
+                assert_eq!(exported.as_compound(), Some(&data));
+                assert_eq!(stack.native_damage(), entry.meta);
+                let name = assets
+                    .lang
+                    .translate(&format!("{}.name", entry.item_key))
+                    .to_string();
+                let text = stack_tooltip(
+                    &assets,
+                    stack,
+                    &data,
+                    &settings,
+                    false,
+                    ModifierKeys::default(),
+                );
+                assert_eq!(
+                    text.lines().next().unwrap(),
+                    format!("§0{name}§r #{}:{}", entry.id, entry.meta)
+                );
+                assert!(text.ends_with("§72 Tags <CTRL>"));
+                let expanded = stack_tooltip(
+                    &assets,
+                    stack,
+                    &data,
+                    &settings,
+                    false,
+                    ModifierKeys {
+                        ctrl: true,
+                        ..Default::default()
+                    },
+                );
+                let state = exported.get_string("State").unwrap();
+                let charges = exported.get_int("Charges").unwrap();
+                assert!(expanded.ends_with(&format!(
+                    "§2Tag§7: §7{{ §2State§7: §8\"{state}\"§7; §2Charges§7: §8{charges}§7; §7}}"
+                )));
+                tested += 1;
+            }
+            assert_eq!(tested, 10);
         }
-        assert_eq!(tested, 767);
-    }
-
-    #[test]
-    fn creative_catalog_has_1008_slots_and_no_mystery_names() {
-        let Ok(Some(assets)) =
-            crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root())
-        else {
-            return; // no prepared BTA cache on this machine
-        };
-        let reg = &assets.registry;
-        let all = creative_palette(&assets, reg, "");
-        assert_eq!(all.len(), 1008);
-        assert_eq!(all.len().div_ceil(36), 28);
-        for c in reg.creative_catalog.iter().flatten() {
-            let name = assets
-                .lang
-                .item_stack_name(reg, c.id, c.meta)
-                .unwrap_or(&c.display_name);
-            assert!(!name.contains("Mystery"), "{} {} -> {name}", c.id, c.meta);
+        {
+            let Some(assets) =
+                crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root())
+                    .unwrap()
+            else {
+                return;
+            };
+            let reg = &assets.registry;
+            let settings = super::super::options::TooltipSettings {
+                descriptions: 2,
+                debug: false,
+                swap_crafting: false,
+                prompt: String::new(),
+            };
+            let palette = creative_palette(&assets, reg, "");
+            assert_eq!(palette.len(), reg.creative_catalog.len());
+            let mut tested = 0;
+            for (stack, entry) in palette.into_iter().zip(&reg.creative_catalog) {
+                let Some(entry) = entry else { continue };
+                let key = &entry.item_key;
+                // ItemMap.getTranslatedName checks the initialized flag. The
+                // creative inventory supplies a blank map regardless of metadata.
+                let name = if key == "item.map" {
+                    assets.lang.translate("item.map.blank.name")
+                } else {
+                    assets
+                        .lang
+                        .get(&format!("{key}.name"))
+                        .unwrap_or(&entry.display_name)
+                };
+                let desc_key = format!("{key}.desc");
+                let desc = assets.lang.translate(&desc_key);
+                let tooltip = stack_tooltip(
+                    &assets,
+                    stack,
+                    &stack.item_data(),
+                    &settings,
+                    false,
+                    ModifierKeys::default(),
+                );
+                assert_eq!(
+                    tooltip,
+                    format!("§0{name}§r\n{}", format_description(desc)),
+                    "{key}"
+                );
+                tested += 1;
+            }
+            assert_eq!(tested, 767);
         }
-        // Searching packs matches without gaps and is case-insensitive.
-        let wool = creative_palette(&assets, reg, "wool");
-        assert!(wool.len() >= 16 && wool.iter().all(|s| s.id != 0));
+        {
+            let Ok(Some(assets)) =
+                crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root())
+            else {
+                return; // no prepared BTA cache on this machine
+            };
+            let reg = &assets.registry;
+            let all = creative_palette(&assets, reg, "");
+            assert_eq!(all.len(), 1008);
+            assert_eq!(all.len().div_ceil(36), 28);
+            for c in reg.creative_catalog.iter().flatten() {
+                let name = assets
+                    .lang
+                    .item_stack_name(reg, c.id, c.meta)
+                    .unwrap_or(&c.display_name);
+                assert!(!name.contains("Mystery"), "{} {} -> {name}", c.id, c.meta);
+            }
+            // Searching packs matches without gaps and is case-insensitive.
+            let wool = creative_palette(&assets, reg, "wool");
+            assert!(wool.len() >= 16 && wool.iter().all(|s| s.id != 0));
+        }
     }
 }

@@ -348,105 +348,103 @@ mod tests {
     use super::*;
 
     #[test]
-    fn creative_sign_copy_preserves_text_and_does_not_open_editor() {
-        let mut sim = Sim::new(World::new(5, crate::WorldType::Flat)).unwrap();
-        let base = BlockPos { x: 4, y: 100, z: 4 };
-        sim.world.ensure_chunk(base.chunk()).unwrap();
-        sim.player.set_creative(true);
-        let source = base.offset(Direction::East);
-        sim.world.set_block(base, STONE, 0);
-        sim.world.set_block(source, 713, 0xe3);
-        sim.set_sign_field(source, "Text1", Tag::String("Copied".into()));
-        sim.set_sign_field(source, "Glowing", Tag::Byte(1));
-        sim.pick_block(source, true);
-        let stack = sim.inventory.held().unwrap();
-        assert_eq!((stack.id, stack.meta), (16549, 1));
-        sim.place_sign(
-            RaycastHit {
-                pos: base,
-                face: Direction::Up,
-                distance: 1.,
-            },
-            stack,
-            &mut vec![],
-        );
-        let dest = base.offset(Direction::Up);
-        assert_eq!(sim.world.meta(dest) >> 4, 14);
-        assert_eq!(
-            sim.world.pick_tile_data(dest),
-            sim.world.pick_tile_data(source)
-        );
-        assert_eq!(sim.sign_editor, None);
-    }
-
-    #[test]
-    fn painted_sign_reopens_with_picture_and_supports_ink_glow_and_lock() {
-        let mut sim = Sim::new(World::new(5, crate::WorldType::Flat)).unwrap();
-        let base = BlockPos { x: 4, y: 100, z: 4 };
-        sim.world.ensure_chunk(base.chunk()).unwrap();
-        assert!(sim.world.set_block(base, STONE, 0));
-        let pos = base.offset(Direction::Up);
-        let hit = |pos, face| RaycastHit {
-            pos,
-            face,
-            distance: 1.,
-        };
-        let mut events = Vec::new();
-        sim.inventory.slots[0] = Some(ItemStack::with_meta(16549, 1, 1));
-        sim.use_block(hit(base, Direction::Up), &mut events);
-        assert_eq!((sim.world.block(pos), sim.world.meta(pos) >> 4), (713, 14));
-        assert_eq!(sim.take_sign_editor_request(), Some(pos));
-        assert!(sim.inventory.held().is_none());
-
-        let text = ["North".into(), String::new(), String::new(), String::new()];
-        let colored = [
-            "§cNorth".into(),
-            String::new(),
-            String::new(),
-            String::new(),
-        ];
-        assert!(sim.finish_sign_edit(pos, colored, 4));
-        sim.use_block(hit(pos, Direction::North), &mut events);
-        assert_eq!(sim.take_sign_editor_request(), Some(pos));
-        assert_eq!(sim.world.container(pos), Some(Container::Sign(text)));
-        // BLOCK-61: a single dust lights the sign and clears the slot.
-        for (item, meta, count) in [(16479, 1, 1), (16476, 0, 1), (16469, 0, 1)] {
-            sim.inventory.slots[0] = Some(ItemStack::with_meta(item, count, meta));
-            sim.use_block(hit(pos, Direction::North), &mut events);
-            assert!(sim.inventory.held().is_none());
-            assert_eq!(sim.take_sign_editor_request(), None);
-        }
-        assert_eq!(sim.sign_style(pos), (14, 4, true));
-        sim.use_block(hit(pos, Direction::North), &mut events);
-        assert_eq!(sim.take_sign_editor_request(), None);
-        assert!(!sim.finish_sign_edit(pos, Default::default(), 0));
-    }
-
-    #[test]
-    fn painted_block_placement_keeps_the_color_bits() {
-        let mut sim = Sim::new(World::new(5, crate::WorldType::Flat)).unwrap();
-        let base = BlockPos { x: 4, y: 100, z: 4 };
-        sim.world.ensure_chunk(base.chunk()).unwrap();
-        for (x, id) in [154, 171, 472, 493, 573, 683].into_iter().enumerate() {
-            let pos = BlockPos {
-                x: base.x + x as i32,
-                ..base
-            };
-            assert!(sim.world.set_block(pos, STONE, 0));
-            let stack = ItemStack::with_meta(id, 1, 0xe0);
-            sim.inventory.slots[0] = Some(stack);
-            let hit = RaycastHit {
-                pos,
-                face: Direction::Up,
-                distance: 1.,
-            };
-            sim.place_held_block(hit, stack, &mut Vec::new());
-            assert_eq!(sim.world.block(pos.offset(Direction::Up)), id);
-            assert_eq!(
-                sim.world.meta(pos.offset(Direction::Up)) >> 4,
-                14,
-                "block {id}"
+    fn sign_copy_painting_and_painted_block_bits() {
+        {
+            let mut sim = Sim::new(World::new(5, crate::WorldType::Flat)).unwrap();
+            let base = BlockPos { x: 4, y: 100, z: 4 };
+            sim.world.ensure_chunk(base.chunk()).unwrap();
+            sim.player.set_creative(true);
+            let source = base.offset(Direction::East);
+            sim.world.set_block(base, STONE, 0);
+            sim.world.set_block(source, 713, 0xe3);
+            sim.set_sign_field(source, "Text1", Tag::String("Copied".into()));
+            sim.set_sign_field(source, "Glowing", Tag::Byte(1));
+            sim.pick_block(source, true);
+            let stack = sim.inventory.held().unwrap();
+            assert_eq!((stack.id, stack.meta), (16549, 1));
+            sim.place_sign(
+                RaycastHit {
+                    pos: base,
+                    face: Direction::Up,
+                    distance: 1.,
+                },
+                stack,
+                &mut vec![],
             );
+            let dest = base.offset(Direction::Up);
+            assert_eq!(sim.world.meta(dest) >> 4, 14);
+            assert_eq!(
+                sim.world.pick_tile_data(dest),
+                sim.world.pick_tile_data(source)
+            );
+            assert_eq!(sim.sign_editor, None);
+        }
+        {
+            let mut sim = Sim::new(World::new(5, crate::WorldType::Flat)).unwrap();
+            let base = BlockPos { x: 4, y: 100, z: 4 };
+            sim.world.ensure_chunk(base.chunk()).unwrap();
+            assert!(sim.world.set_block(base, STONE, 0));
+            let pos = base.offset(Direction::Up);
+            let hit = |pos, face| RaycastHit {
+                pos,
+                face,
+                distance: 1.,
+            };
+            let mut events = Vec::new();
+            sim.inventory.slots[0] = Some(ItemStack::with_meta(16549, 1, 1));
+            sim.use_block(hit(base, Direction::Up), &mut events);
+            assert_eq!((sim.world.block(pos), sim.world.meta(pos) >> 4), (713, 14));
+            assert_eq!(sim.take_sign_editor_request(), Some(pos));
+            assert!(sim.inventory.held().is_none());
+
+            let text = ["North".into(), String::new(), String::new(), String::new()];
+            let colored = [
+                "§cNorth".into(),
+                String::new(),
+                String::new(),
+                String::new(),
+            ];
+            assert!(sim.finish_sign_edit(pos, colored, 4));
+            sim.use_block(hit(pos, Direction::North), &mut events);
+            assert_eq!(sim.take_sign_editor_request(), Some(pos));
+            assert_eq!(sim.world.container(pos), Some(Container::Sign(text)));
+            // BLOCK-61: a single dust lights the sign and clears the slot.
+            for (item, meta, count) in [(16479, 1, 1), (16476, 0, 1), (16469, 0, 1)] {
+                sim.inventory.slots[0] = Some(ItemStack::with_meta(item, count, meta));
+                sim.use_block(hit(pos, Direction::North), &mut events);
+                assert!(sim.inventory.held().is_none());
+                assert_eq!(sim.take_sign_editor_request(), None);
+            }
+            assert_eq!(sim.sign_style(pos), (14, 4, true));
+            sim.use_block(hit(pos, Direction::North), &mut events);
+            assert_eq!(sim.take_sign_editor_request(), None);
+            assert!(!sim.finish_sign_edit(pos, Default::default(), 0));
+        }
+        {
+            let mut sim = Sim::new(World::new(5, crate::WorldType::Flat)).unwrap();
+            let base = BlockPos { x: 4, y: 100, z: 4 };
+            sim.world.ensure_chunk(base.chunk()).unwrap();
+            for (x, id) in [154, 171, 472, 493, 573, 683].into_iter().enumerate() {
+                let pos = BlockPos {
+                    x: base.x + x as i32,
+                    ..base
+                };
+                assert!(sim.world.set_block(pos, STONE, 0));
+                let stack = ItemStack::with_meta(id, 1, 0xe0);
+                sim.inventory.slots[0] = Some(stack);
+                let hit = RaycastHit {
+                    pos,
+                    face: Direction::Up,
+                    distance: 1.,
+                };
+                sim.place_held_block(hit, stack, &mut Vec::new());
+                assert_eq!(sim.world.block(pos.offset(Direction::Up)), id);
+                assert_eq!(
+                    sim.world.meta(pos.offset(Direction::Up)) >> 4,
+                    14,
+                    "block {id}"
+                );
+            }
         }
     }
 }

@@ -1327,246 +1327,232 @@ mod tests {
     use super::*;
 
     #[test]
-    fn placement_mode_cycles_java_options_and_resets() {
-        let mut config = GameConfig::default();
-        let opt = Opt::PlacementMode;
-        for mode in ["default", "facing", "side", "default"] {
+    fn options_pages_defaults_and_controls() {
+        {
+            let mut config = GameConfig::default();
+            let opt = Opt::PlacementMode;
+            for mode in ["default", "facing", "side", "default"] {
+                assert_eq!(
+                    opt.widget(&config, 3),
+                    Widget::Button(format!("options.placementMode.{mode}"))
+                );
+                assert_eq!(opt.changed(&config, 3), mode != "default");
+                opt.toggle(&mut config);
+            }
+            opt.reset(&mut config);
+            assert_eq!(config.placement_mode, 0);
+        }
+        {
+            let mut config = GameConfig::default();
+            for (position, degrees) in [(0.0, 0.0096), (0.5, 0.15), (1.0, 0.6144)] {
+                Opt::Sensitivity.set_slider(&mut config, position, 3);
+                assert!((config.mouse_sensitivity - degrees).abs() < 0.000_001);
+                assert!((sensitivity_pos(&config) - position).abs() < 0.000_001);
+            }
+        }
+        {
+            let sections = page_sections(Page::Video);
+            let names: Vec<_> = sections.iter().map(|(n, _)| *n).collect();
             assert_eq!(
-                opt.widget(&config, 3),
-                Widget::Button(format!("options.placementMode.{mode}"))
+                names,
+                ["Display", "Visuals", "Post Processing", "Performance"]
             );
-            assert_eq!(opt.changed(&config, 3), mode != "default");
-            opt.toggle(&mut config);
-        }
-        opt.reset(&mut config);
-        assert_eq!(config.placement_mode, 0);
-    }
-
-    #[test]
-    fn mouse_sensitivity_slider_follows_java_cubic_curve() {
-        let mut config = GameConfig::default();
-        for (position, degrees) in [(0.0, 0.0096), (0.5, 0.15), (1.0, 0.6144)] {
-            Opt::Sensitivity.set_slider(&mut config, position, 3);
-            assert!((config.mouse_sensitivity - degrees).abs() < 0.000_001);
-            assert!((sensitivity_pos(&config) - position).abs() < 0.000_001);
-        }
-    }
-
-    #[test]
-    fn video_page_lists_every_java_option_with_java_defaults() {
-        let sections = page_sections(Page::Video);
-        let names: Vec<_> = sections.iter().map(|(n, _)| *n).collect();
-        assert_eq!(
-            names,
-            ["Display", "Visuals", "Post Processing", "Performance"]
-        );
-        let labels: Vec<_> = sections
-            .iter()
-            .flat_map(|(_, rows)| rows.iter().map(|o| o.label()))
-            .collect();
-        // `OptionsPages.VIDEO`, plus the port-only Greedy Meshing / GPU Culling.
-        assert_eq!(labels.len(), 7 + 15 + 5 + 14 + 2);
-        let c = GameConfig::default();
-        let row = |label: &str| {
-            *sections
+            let labels: Vec<_> = sections
                 .iter()
-                .flat_map(|(_, rows)| rows)
-                .find(|o| o.label() == label)
-                .unwrap_or_else(|| panic!("{label}"))
-        };
-        for (label, shown) in [
-            ("Cloud Render Distance", "Default"),
-            ("Entity Render Distance", "Default"),
-            ("Bloom", "Off"),
-            ("Leaves Quality", "Fancy"),
-            ("Particle Quality", "All"),
-            ("Max Particles", "4000"),
-            ("Particle Render Distance", "8"),
-            ("Chunk Rebuilds Per Frame", "6"),
-            ("Cloud Quality", "Fancy"),
-            ("Outline Visibility", "25%"),
-            ("Heat Haze", "50%"),
-        ] {
-            let Widget::Slider(_, text) = row(label).widget(&c, 3) else {
-                panic!("{label} is not a slider");
+                .flat_map(|(_, rows)| rows.iter().map(|o| o.label()))
+                .collect();
+            // `OptionsPages.VIDEO`, plus the port-only Greedy Meshing / GPU Culling.
+            assert_eq!(labels.len(), 7 + 15 + 5 + 14 + 2);
+            let c = GameConfig::default();
+            let row = |label: &str| {
+                *sections
+                    .iter()
+                    .flat_map(|(_, rows)| rows)
+                    .find(|o| o.label() == label)
+                    .unwrap_or_else(|| panic!("{label}"))
             };
-            assert_eq!(text, shown, "{label}");
+            for (label, shown) in [
+                ("Cloud Render Distance", "Default"),
+                ("Entity Render Distance", "Default"),
+                ("Bloom", "Off"),
+                ("Leaves Quality", "Fancy"),
+                ("Particle Quality", "All"),
+                ("Max Particles", "4000"),
+                ("Particle Render Distance", "8"),
+                ("Chunk Rebuilds Per Frame", "6"),
+                ("Cloud Quality", "Fancy"),
+                ("Outline Visibility", "25%"),
+                ("Heat Haze", "50%"),
+            ] {
+                let Widget::Slider(_, text) = row(label).widget(&c, 3) else {
+                    panic!("{label} is not a slider");
+                };
+                assert_eq!(text, shown, "{label}");
+            }
+            let mut c = c;
+            row("Entity Render Distance").set_slider(&mut c, 1.0, 3);
+            assert_eq!(
+                row("Entity Render Distance").widget(&c, 3),
+                Widget::Slider(1.0, "300%".into())
+            );
+            assert_eq!(particle_settings(&c), (4000, ParticleQuality::All));
+            row("Max Particles").set_slider(&mut c, 0.0, 3);
+            row("Particle Quality").set_slider(&mut c, 0.0, 3);
+            assert_eq!(particle_settings(&c), (500, ParticleQuality::None));
+            assert_eq!(
+                row("Particle Quality").widget(&c, 3),
+                Widget::Slider(0.0, "None".into())
+            );
         }
-        let mut c = c;
-        row("Entity Render Distance").set_slider(&mut c, 1.0, 3);
-        assert_eq!(
-            row("Entity Render Distance").widget(&c, 3),
-            Widget::Slider(1.0, "300%".into())
-        );
-        assert_eq!(particle_settings(&c), (4000, ParticleQuality::All));
-        row("Max Particles").set_slider(&mut c, 0.0, 3);
-        row("Particle Quality").set_slider(&mut c, 0.0, 3);
-        assert_eq!(particle_settings(&c), (500, ParticleQuality::None));
-        assert_eq!(
-            row("Particle Quality").widget(&c, 3),
-            Widget::Slider(0.0, "None".into())
-        );
-    }
-
-    #[test]
-    fn every_page_has_rows_and_labels_match_java() {
-        for p in &Page::ALL[..8] {
-            assert!(!page_sections(*p).is_empty(), "{p:?}");
+        {
+            for p in &Page::ALL[..8] {
+                assert!(!page_sections(*p).is_empty(), "{p:?}");
+            }
+            let c = GameConfig::default();
+            assert_eq!(Opt::Fov.widget(&c, 3), Widget::Slider(0.4, "70°".into()));
+            assert_eq!(Opt::Gamma.widget(&c, 3), Widget::Slider(0.5, "100%".into()));
+            assert_eq!(brightness_label(0.0), "Moody");
+            assert_eq!(brightness_label(0.5), "Default");
+            assert_eq!(brightness_label(1.0), "Bright");
+            assert_eq!(brightness_label(0.25), "50%");
+            assert_eq!(
+                Opt::Sensitivity.widget(&c, 3),
+                Widget::Slider(0.5, "100%".into())
+            );
+            assert_eq!(
+                Opt::FlightSmoothness.widget(&c, 3),
+                Widget::Slider(0.5, "50%".into())
+            );
+            assert_eq!(
+                Opt::Extra("fps_limit", "FPS Limit", ExtraKind::Fps).widget(&c, 3),
+                Widget::Slider(step(33, 61), "165".into())
+            );
         }
-        let c = GameConfig::default();
-        assert_eq!(Opt::Fov.widget(&c, 3), Widget::Slider(0.4, "70°".into()));
-        assert_eq!(Opt::Gamma.widget(&c, 3), Widget::Slider(0.5, "100%".into()));
-        assert_eq!(brightness_label(0.0), "Moody");
-        assert_eq!(brightness_label(0.5), "Default");
-        assert_eq!(brightness_label(1.0), "Bright");
-        assert_eq!(brightness_label(0.25), "50%");
-        assert_eq!(
-            Opt::Sensitivity.widget(&c, 3),
-            Widget::Slider(0.5, "100%".into())
-        );
-        assert_eq!(
-            Opt::FlightSmoothness.widget(&c, 3),
-            Widget::Slider(0.5, "50%".into())
-        );
-        assert_eq!(
-            Opt::Extra("fps_limit", "FPS Limit", ExtraKind::Fps).widget(&c, 3),
-            Widget::Slider(step(33, 61), "165".into())
-        );
-    }
-
-    #[test]
-    fn general_font_and_screen_padding_drive_runtime_options() {
-        use bta_assets::FontChoice;
-        let rows = page_sections(Page::General);
-        let ui = &rows[1].1;
-        let (padding, font) = (ui[2], ui[4]);
-        let mut config = GameConfig::default();
-        assert_eq!(
-            padding.widget(&config, 3),
-            Widget::Slider(0.02, "2px".into())
-        );
-        assert_eq!(
-            font.widget(&config, 3),
-            Widget::Slider(0.0, "Default".into())
-        );
-        padding.set_slider(&mut config, 0.37, 3);
-        font.set_slider(&mut config, 0.5, 3);
-        assert_eq!(config.screen_padding(), 37.0);
-        assert_eq!(config.font_choice(), FontChoice::Monospace);
-        font.set_slider(&mut config, 1.0, 3);
-        assert_eq!(config.font_choice(), FontChoice::Unicode);
-        font.reset(&mut config);
-        padding.reset(&mut config);
-        assert_eq!(config.font_choice(), FontChoice::Default);
-        assert_eq!(config.screen_padding(), 2.0);
-    }
-
-    #[test]
-    fn subtitles_share_a_setting_between_audio_and_accessibility() {
-        let audio = page_sections(Page::Audio)[0].1[0];
-        let accessibility = page_sections(Page::Accessibility)[0].1[0];
-        assert_eq!(audio.label(), "Subtitles");
-        assert_eq!(audio, accessibility);
-        let mut config = GameConfig::default();
-        assert!(!subtitles_enabled(&config));
-        audio.toggle(&mut config);
-        assert!(subtitles_enabled(&config));
-        accessibility.reset(&mut config);
-        assert!(!subtitles_enabled(&config));
-    }
-
-    #[test]
-    fn player_page_lists_the_nine_java_options_and_drives_player_config() {
-        let rows = &page_sections(Page::Player)[0].1;
-        let labels: Vec<_> = rows.iter().map(|o| o.label()).collect();
-        assert_eq!(
-            labels,
-            [
-                "Left Handed",
-                "Cape",
-                "Hat",
-                "Jacket",
-                "Left Sleeve",
-                "Right Sleeve",
-                "Left Pant Leg",
-                "Right Pant Leg",
-                "Hurt Sound",
-            ]
-        );
-        let mut c = GameConfig::default();
-        // GameSettings defaults: only left-handed is off; MASCULINE hurt sound.
-        assert_eq!(player_skin(&c), bta_render::PlayerSkin::default());
-        assert!(rows.iter().all(|o| !o.changed(&c, 3)));
-        assert_eq!(
-            rows[8].widget(&c, 3),
-            Widget::Slider(0.0, "Masculine".into())
-        );
-        assert_eq!(player_hurt_sounds(&c).0, "mob.player.masculine.hurt");
-        rows[0].toggle(&mut c);
-        rows[2].toggle(&mut c);
-        rows[7].toggle(&mut c);
-        let skin = player_skin(&c);
-        assert!(skin.left_handed && !skin.hat && !skin.pant_right && skin.jacket);
-        assert!(!skin.bone_visible("hat") && skin.bone_visible("head"));
-        rows[8].set_slider(&mut c, 1.0, 3);
-        assert_eq!(rows[8].widget(&c, 3), Widget::Slider(1.0, "Neutral".into()));
-        assert_eq!(
-            player_hurt_sounds(&c),
-            ("mob.player.neutral.hurt", "mob.player.neutral.death")
-        );
-        rows[8].set_slider(&mut c, 0.5, 3);
-        assert_eq!(player_hurt_sounds(&c).1, "mob.player.feminine.death");
-        for o in rows {
-            o.reset(&mut c);
+        {
+            use bta_assets::FontChoice;
+            let rows = page_sections(Page::General);
+            let ui = &rows[1].1;
+            let (padding, font) = (ui[2], ui[4]);
+            let mut config = GameConfig::default();
+            assert_eq!(
+                padding.widget(&config, 3),
+                Widget::Slider(0.02, "2px".into())
+            );
+            assert_eq!(
+                font.widget(&config, 3),
+                Widget::Slider(0.0, "Default".into())
+            );
+            padding.set_slider(&mut config, 0.37, 3);
+            font.set_slider(&mut config, 0.5, 3);
+            assert_eq!(config.screen_padding(), 37.0);
+            assert_eq!(config.font_choice(), FontChoice::Monospace);
+            font.set_slider(&mut config, 1.0, 3);
+            assert_eq!(config.font_choice(), FontChoice::Unicode);
+            font.reset(&mut config);
+            padding.reset(&mut config);
+            assert_eq!(config.font_choice(), FontChoice::Default);
+            assert_eq!(config.screen_padding(), 2.0);
         }
-        assert_eq!(player_skin(&c), bta_render::PlayerSkin::default());
-    }
-
-    #[test]
-    fn autosave_matches_get_autosave_timer() {
-        let opt = Opt::Extra("autosave", "Autosave", ExtraKind::Autosave);
-        let mut c = GameConfig::default();
-        assert_eq!(autosave_seconds(&c), 5);
-        assert_eq!(
-            opt.widget(&c, 3),
-            Widget::Slider(1.0 / 24.0, "5 seconds".into())
-        );
-        opt.set_slider(&mut c, 1.0, 3);
-        assert_eq!(autosave_seconds(&c), 120);
-        opt.set_slider(&mut c, 0.0, 3);
-        assert_eq!(autosave_seconds(&c), 0);
-        assert_eq!(opt.widget(&c, 3), Widget::Slider(0.0, "Off".into()));
-        opt.set_slider(&mut c, 0.5, 3);
-        assert_eq!(autosave_seconds(&c), 60);
-    }
-
-    #[test]
-    fn sliders_switches_and_reset_round_trip() {
-        let mut c = GameConfig::default();
-        Opt::Brightness.set_slider(&mut c, 0.0, 3);
-        assert_eq!(c.brightness, 0.0);
-        assert!(Opt::Brightness.changed(&c, 3));
-        Opt::Brightness.reset(&mut c);
-        assert_eq!(c.brightness, 0.5);
-        Opt::GuiScale.set_slider(&mut c, 0.0, 3);
-        assert_eq!(c.gui_scale, 0);
-        Opt::GuiScale.set_slider(&mut c, 1.0, 3);
-        assert_eq!(c.gui_scale, 1);
-        Opt::GuiScale.set_slider(&mut c, 1.0 / 3.0, 3);
-        assert_eq!(c.gui_scale, 3);
-        Opt::ViewBobbing.toggle(&mut c);
-        assert!(!c.view_bobbing && Opt::ViewBobbing.changed(&c, 3));
-        Opt::Key("guidebook").reset(&mut c);
-        assert_eq!(c.key_for("guidebook"), "KeyR");
-        Opt::Fov.set_slider(&mut c, 1.0, 3);
-        assert_eq!(c.fov, 130.0);
-        assert_eq!(
-            Opt::Fov.widget(&c, 3),
-            Widget::Slider(1.0, "Quake Pro".into())
-        );
-        Opt::Fov.set_slider(&mut c, 0.0, 3);
-        assert_eq!(c.fov, 30.0);
-        Opt::Fov.set_slider(&mut c, 0.406, 3);
-        assert_eq!(c.fov, 70.0);
+        {
+            let audio = page_sections(Page::Audio)[0].1[0];
+            let accessibility = page_sections(Page::Accessibility)[0].1[0];
+            assert_eq!(audio.label(), "Subtitles");
+            assert_eq!(audio, accessibility);
+            let mut config = GameConfig::default();
+            assert!(!subtitles_enabled(&config));
+            audio.toggle(&mut config);
+            assert!(subtitles_enabled(&config));
+            accessibility.reset(&mut config);
+            assert!(!subtitles_enabled(&config));
+        }
+        {
+            let rows = &page_sections(Page::Player)[0].1;
+            let labels: Vec<_> = rows.iter().map(|o| o.label()).collect();
+            assert_eq!(
+                labels,
+                [
+                    "Left Handed",
+                    "Cape",
+                    "Hat",
+                    "Jacket",
+                    "Left Sleeve",
+                    "Right Sleeve",
+                    "Left Pant Leg",
+                    "Right Pant Leg",
+                    "Hurt Sound",
+                ]
+            );
+            let mut c = GameConfig::default();
+            // GameSettings defaults: only left-handed is off; MASCULINE hurt sound.
+            assert_eq!(player_skin(&c), bta_render::PlayerSkin::default());
+            assert!(rows.iter().all(|o| !o.changed(&c, 3)));
+            assert_eq!(
+                rows[8].widget(&c, 3),
+                Widget::Slider(0.0, "Masculine".into())
+            );
+            assert_eq!(player_hurt_sounds(&c).0, "mob.player.masculine.hurt");
+            rows[0].toggle(&mut c);
+            rows[2].toggle(&mut c);
+            rows[7].toggle(&mut c);
+            let skin = player_skin(&c);
+            assert!(skin.left_handed && !skin.hat && !skin.pant_right && skin.jacket);
+            assert!(!skin.bone_visible("hat") && skin.bone_visible("head"));
+            rows[8].set_slider(&mut c, 1.0, 3);
+            assert_eq!(rows[8].widget(&c, 3), Widget::Slider(1.0, "Neutral".into()));
+            assert_eq!(
+                player_hurt_sounds(&c),
+                ("mob.player.neutral.hurt", "mob.player.neutral.death")
+            );
+            rows[8].set_slider(&mut c, 0.5, 3);
+            assert_eq!(player_hurt_sounds(&c).1, "mob.player.feminine.death");
+            for o in rows {
+                o.reset(&mut c);
+            }
+            assert_eq!(player_skin(&c), bta_render::PlayerSkin::default());
+        }
+        {
+            let opt = Opt::Extra("autosave", "Autosave", ExtraKind::Autosave);
+            let mut c = GameConfig::default();
+            assert_eq!(autosave_seconds(&c), 5);
+            assert_eq!(
+                opt.widget(&c, 3),
+                Widget::Slider(1.0 / 24.0, "5 seconds".into())
+            );
+            opt.set_slider(&mut c, 1.0, 3);
+            assert_eq!(autosave_seconds(&c), 120);
+            opt.set_slider(&mut c, 0.0, 3);
+            assert_eq!(autosave_seconds(&c), 0);
+            assert_eq!(opt.widget(&c, 3), Widget::Slider(0.0, "Off".into()));
+            opt.set_slider(&mut c, 0.5, 3);
+            assert_eq!(autosave_seconds(&c), 60);
+        }
+        {
+            let mut c = GameConfig::default();
+            Opt::Brightness.set_slider(&mut c, 0.0, 3);
+            assert_eq!(c.brightness, 0.0);
+            assert!(Opt::Brightness.changed(&c, 3));
+            Opt::Brightness.reset(&mut c);
+            assert_eq!(c.brightness, 0.5);
+            Opt::GuiScale.set_slider(&mut c, 0.0, 3);
+            assert_eq!(c.gui_scale, 0);
+            Opt::GuiScale.set_slider(&mut c, 1.0, 3);
+            assert_eq!(c.gui_scale, 1);
+            Opt::GuiScale.set_slider(&mut c, 1.0 / 3.0, 3);
+            assert_eq!(c.gui_scale, 3);
+            Opt::ViewBobbing.toggle(&mut c);
+            assert!(!c.view_bobbing && Opt::ViewBobbing.changed(&c, 3));
+            Opt::Key("guidebook").reset(&mut c);
+            assert_eq!(c.key_for("guidebook"), "KeyR");
+            Opt::Fov.set_slider(&mut c, 1.0, 3);
+            assert_eq!(c.fov, 130.0);
+            assert_eq!(
+                Opt::Fov.widget(&c, 3),
+                Widget::Slider(1.0, "Quake Pro".into())
+            );
+            Opt::Fov.set_slider(&mut c, 0.0, 3);
+            assert_eq!(c.fov, 30.0);
+            Opt::Fov.set_slider(&mut c, 0.406, 3);
+            assert_eq!(c.fov, 70.0);
+        }
     }
 }

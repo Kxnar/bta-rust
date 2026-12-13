@@ -692,126 +692,90 @@ mod tests {
     }
 
     #[test]
-    fn flat_build_and_reopen() {
-        let report = run_file("flat_build_and_reopen.json");
-        assert!(report.passed, "assertions failed");
-        assert_eq!(report.reopen_count, 1);
-        assert!(report.assertions_passed >= 6);
-    }
-
-    #[test]
-    fn overworld_explore() {
-        let report = run_file("overworld_explore.json");
-        assert!(report.passed, "assertions failed");
-        assert!(report.total_ticks >= 200);
-        assert!(report.steps.iter().any(|s| s.checkpoint.is_some()));
-    }
-
-    #[test]
-    fn visual_overworld_play_sim_only() {
-        // The prepared registry is needed for real block ids/items; skip without it.
-        let Some(assets) =
-            crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root())
-                .ok()
-                .flatten()
-        else {
-            eprintln!("skipping: no prepared BTA assets");
-            return;
-        };
-        let scenario = Scenario::load(&scenario_path("visual_overworld_play.json")).unwrap();
-        validate(&scenario).unwrap();
-        let report = run_scenario(&scenario, Some(&assets), &mut no_renderer).unwrap();
-        println!("{}", format_report(&report));
-        assert!(report.passed, "assertions failed");
-        assert_eq!(report.reopen_count, 1);
-        assert!(report.assertions_passed >= 15);
-    }
-
-    #[test]
-    fn replay_is_deterministic() {
-        let scenario = Scenario::load(&scenario_path("flat_build_and_reopen.json")).unwrap();
-        let a = run_scenario(&scenario, None, &mut no_renderer).unwrap();
-        let b = run_scenario(&scenario, None, &mut no_renderer).unwrap();
-        assert_eq!(a.final_state, b.final_state);
-        let checkpoints = |r: &ScenarioReport| {
-            r.steps
-                .iter()
-                .map(|s| (s.checkpoint.clone(), s.assertion.clone()))
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(checkpoints(&a), checkpoints(&b));
-    }
-
-    #[test]
-    fn copy_save_never_mutates_the_source() {
-        let dir = TempDir::new("copy-source").unwrap();
-        let source = dir.path().join("Original");
-        World::create_new(&source, "Original", 3, WorldType::Flat).unwrap();
-        let snapshot = |p: &Path| {
-            let mut files = Vec::new();
-            let mut stack = vec![p.to_owned()];
-            while let Some(d) = stack.pop() {
-                for e in std::fs::read_dir(d).unwrap().flatten() {
-                    if e.file_type().unwrap().is_dir() {
-                        stack.push(e.path());
-                    } else {
-                        files.push((e.path(), std::fs::read(e.path()).unwrap()));
+    fn flat_scenario_and_copy_save_isolation() {
+        {
+            let report = run_file("flat_build_and_reopen.json");
+            assert!(report.passed, "assertions failed");
+            assert_eq!(report.reopen_count, 1);
+            assert!(report.assertions_passed >= 6);
+        }
+        {
+            let dir = TempDir::new("copy-source").unwrap();
+            let source = dir.path().join("Original");
+            World::create_new(&source, "Original", 3, WorldType::Flat).unwrap();
+            let snapshot = |p: &Path| {
+                let mut files = Vec::new();
+                let mut stack = vec![p.to_owned()];
+                while let Some(d) = stack.pop() {
+                    for e in std::fs::read_dir(d).unwrap().flatten() {
+                        if e.file_type().unwrap().is_dir() {
+                            stack.push(e.path());
+                        } else {
+                            files.push((e.path(), std::fs::read(e.path()).unwrap()));
+                        }
                     }
                 }
-            }
-            files.sort();
-            files
-        };
-        let before = snapshot(&source);
-        let scenario = Scenario {
-            name: "copy".into(),
-            world: ScenarioWorld::CopySave {
-                path: source.clone(),
-            },
-            initial_player: Some(InitialPlayer {
-                pos: [0.5, 7.0, 0.5],
-                yaw: 0.0,
-                pitch: 40.0,
-                creative: true,
-                flying: false,
-            }),
-            steps: vec![
-                ScenarioStep::Command(InputCommand::PickCreative(10)),
-                ScenarioStep::Tick {
-                    count: 1,
-                    input: InputFrame {
-                        pitch: Some(40.0),
-                        use_pressed: true,
-                        ..Default::default()
-                    },
+                files.sort();
+                files
+            };
+            let before = snapshot(&source);
+            let scenario = Scenario {
+                name: "copy".into(),
+                world: ScenarioWorld::CopySave {
+                    path: source.clone(),
                 },
-                ScenarioStep::SaveAndReopen,
-            ],
-        };
-        let report = run_scenario(&scenario, None, &mut no_renderer).unwrap();
-        assert_eq!(report.reopen_count, 1);
-        assert_eq!(snapshot(&source), before);
+                initial_player: Some(InitialPlayer {
+                    pos: [0.5, 7.0, 0.5],
+                    yaw: 0.0,
+                    pitch: 40.0,
+                    creative: true,
+                    flying: false,
+                }),
+                steps: vec![
+                    ScenarioStep::Command(InputCommand::PickCreative(10)),
+                    ScenarioStep::Tick {
+                        count: 1,
+                        input: InputFrame {
+                            pitch: Some(40.0),
+                            use_pressed: true,
+                            ..Default::default()
+                        },
+                    },
+                    ScenarioStep::SaveAndReopen,
+                ],
+            };
+            let report = run_scenario(&scenario, None, &mut no_renderer).unwrap();
+            assert_eq!(report.reopen_count, 1);
+            assert_eq!(snapshot(&source), before);
+        }
     }
 
     #[test]
-    fn json_shape_roundtrips() {
-        let text = r#"{
-            "name": "shape",
-            "world": { "kind": "copy_save", "path": "saves/x" },
-            "steps": [
-                { "tick": { "count": 2 } },
-                { "command": "toggle_fly" },
-                { "command": { "teleport": [1.0, 2.0, 3.0] } },
-                { "screenshot": { "name": "a", "path": "a.png" } },
-                { "assert": { "loaded_chunks_at_least": 9 } },
-                { "assert": { "light_at": { "pos": [0, 64, 0], "min_sky": 15 } } },
-                "save_and_reopen"
-            ]
-        }"#;
-        let s = Scenario::from_json(text).unwrap();
-        assert_eq!(s.steps.len(), 7);
-        assert_eq!(s.steps[1], ScenarioStep::Command(InputCommand::ToggleFly));
-        let again = Scenario::from_json(&serde_json::to_string(&s).unwrap()).unwrap();
-        assert_eq!(again, s);
+    #[ignore = "slow multi-chunk scenario; run with --ignored or gate.py --parity"]
+    fn overworld_scenarios() {
+        {
+            let report = run_file("overworld_explore.json");
+            assert!(report.passed, "assertions failed");
+            assert!(report.total_ticks >= 200);
+            assert!(report.steps.iter().any(|s| s.checkpoint.is_some()));
+        }
+        {
+            // The prepared registry is needed for real block ids/items; skip without it.
+            let Some(assets) =
+                crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root())
+                    .ok()
+                    .flatten()
+            else {
+                eprintln!("skipping: no prepared BTA assets");
+                return;
+            };
+            let scenario = Scenario::load(&scenario_path("visual_overworld_play.json")).unwrap();
+            validate(&scenario).unwrap();
+            let report = run_scenario(&scenario, Some(&assets), &mut no_renderer).unwrap();
+            println!("{}", format_report(&report));
+            assert!(report.passed, "assertions failed");
+            assert_eq!(report.reopen_count, 1);
+            assert!(report.assertions_passed >= 15);
+        }
     }
 }

@@ -849,137 +849,120 @@ mod tests {
     use super::*;
 
     #[test]
-    fn visibility_settings_apply_native_entity_particle_and_tile_distance_units() {
-        use bta_render::{Frame, Particle, ParticleKind, TileEntityKind, TileEntityRender};
-        use bta_world::entities::{EntityKind, MobKind};
-        let mut sim = Sim::new(World::new(1, WorldType::Flat)).unwrap();
-        for x in [3., 30.] {
-            sim.entities.spawn(
-                EntityKind::Passive(MobKind::Pig),
-                DVec3::new(x, 0., 0.),
-                DVec3::ZERO,
-            );
+    fn app_visibility_hand_and_saved_player() {
+        {
+            use bta_render::{Frame, Particle, ParticleKind, TileEntityKind, TileEntityRender};
+            use bta_world::entities::{EntityKind, MobKind};
+            let mut sim = Sim::new(World::new(1, WorldType::Flat)).unwrap();
+            for x in [3., 30.] {
+                sim.entities.spawn(
+                    EntityKind::Passive(MobKind::Pig),
+                    DVec3::new(x, 0., 0.),
+                    DVec3::ZERO,
+                );
+            }
+            let mut frame = Frame {
+                world: FrameWorld::from_sim(&sim, 8, 0.),
+                ..Default::default()
+            };
+            frame.camera.camera_pos = DVec3::ZERO;
+            for x in [16., 17.] {
+                frame.effects.particles.push(Particle {
+                    kind: ParticleKind::Smoke,
+                    pos: DVec3::X * x,
+                    age: 0.,
+                    size: 0.1,
+                    color: [1.; 4],
+                });
+            }
+            for x in [18, 23] {
+                frame.effects.tile_entities.push(TileEntityRender {
+                    pos: BlockPos { x, y: 0, z: 0 },
+                    kind: TileEntityKind::Chest {
+                        lid_angle: 0.,
+                        facing: 2,
+                        double: false,
+                    },
+                });
+            }
+            let mut cfg = crate::config::GameConfig::default();
+            cfg.extra.insert("entity_render_distance".into(), 0.);
+            cfg.extra.insert("particle_render_distance".into(), 0.);
+            apply_visibility_settings(&mut frame, &cfg, Some(&sim));
+            assert_eq!(frame.world.entities.len(), 1);
+            assert_eq!(frame.effects.particles.len(), 1);
+            assert_eq!(frame.effects.tile_entities.len(), 1);
+            assert_eq!(frame.effects.particles[0].pos.x, 16.);
+            assert_eq!(frame.effects.tile_entities[0].pos.x, 18);
         }
-        let mut frame = Frame {
-            world: FrameWorld::from_sim(&sim, 8, 0.),
-            ..Default::default()
-        };
-        frame.camera.camera_pos = DVec3::ZERO;
-        for x in [16., 17.] {
-            frame.effects.particles.push(Particle {
-                kind: ParticleKind::Smoke,
-                pos: DVec3::X * x,
-                age: 0.,
-                size: 0.1,
-                color: [1.; 4],
+        {
+            let mut sim = Sim::new(World::new(0, WorldType::Empty)).unwrap();
+            sim.inventory.slots[0] = Some(bta_world::ItemStack::new(ids::STONE, 16));
+            sim.player.held_object = Some(bta_world::HeldObject {
+                block: ids::BASKET,
+                meta: 0,
+                entity: None,
             });
+            let frame =
+                |show_hand| sample_view(&sim, View::of_player(&sim), 70., 0., |id| id, show_hand);
+            assert_eq!(frame(true).held_layer, Some(ids::BASKET));
+            assert_eq!(frame(false).held_layer, None);
+            let details = frame_world(&sim, 4, 0., true);
+            assert_eq!(details.held_item_id, Some(ids::BASKET));
         }
-        for x in [18, 23] {
-            frame.effects.tile_entities.push(TileEntityRender {
-                pos: BlockPos { x, y: 0, z: 0 },
-                kind: TileEntityKind::Chest {
-                    lid_angle: 0.,
-                    facing: 2,
-                    double: false,
-                },
-            });
+        {
+            use bta_core::nbt::{NbtTag, write_gzip_file};
+            let compound = |pairs: Vec<(&str, NbtTag)>| {
+                NbtTag::Compound(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
+            };
+            let dir = TempDir::new("saved-player").unwrap();
+            let root = dir.path();
+            assert_eq!(saved_player_info(root), SavedPlayerInfo::default());
+
+            let embedded = compound(vec![
+                ("Score", NbtTag::Int(7)),
+                ("HotbarOffset", NbtTag::Int(20)),
+            ]);
+            let level = compound(vec![("Data", compound(vec![("Player", embedded)]))]);
+            write_gzip_file(root.join("level.dat"), "", &level).unwrap();
+            let info = saved_player_info(root);
+            assert_eq!(info.score, 7);
+
+            let uuid = "ed0f6908-5beb-4eb2-aa18-ae2afbc984d5";
+            let level = compound(vec![(
+                "Data",
+                compound(vec![("LastPlayerUUID", NbtTag::String(uuid.into()))]),
+            )]);
+            write_gzip_file(root.join("level.dat"), "", &level).unwrap();
+            std::fs::create_dir_all(root.join("players")).unwrap();
+            let player = compound(vec![
+                ("Score", NbtTag::Int(120)),
+                ("HotbarOffset", NbtTag::Int(9)),
+            ]);
+            write_gzip_file(
+                root.join("players").join(format!("{uuid}.dat")),
+                "",
+                &player,
+            )
+            .unwrap();
+            let info = saved_player_info(root);
+            assert_eq!(info.score, 120);
         }
-        let mut cfg = crate::config::GameConfig::default();
-        cfg.extra.insert("entity_render_distance".into(), 0.);
-        cfg.extra.insert("particle_render_distance".into(), 0.);
-        apply_visibility_settings(&mut frame, &cfg, Some(&sim));
-        assert_eq!(frame.world.entities.len(), 1);
-        assert_eq!(frame.effects.particles.len(), 1);
-        assert_eq!(frame.effects.tile_entities.len(), 1);
-        assert_eq!(frame.effects.particles[0].pos.x, 16.);
-        assert_eq!(frame.effects.tile_entities[0].pos.x, 18);
-    }
-    #[test]
-    fn carried_block_replaces_selected_hotbar_item_in_hand() {
-        let mut sim = Sim::new(World::new(0, WorldType::Empty)).unwrap();
-        sim.inventory.slots[0] = Some(bta_world::ItemStack::new(ids::STONE, 16));
-        sim.player.held_object = Some(bta_world::HeldObject {
-            block: ids::BASKET,
-            meta: 0,
-            entity: None,
-        });
-        let frame =
-            |show_hand| sample_view(&sim, View::of_player(&sim), 70., 0., |id| id, show_hand);
-        assert_eq!(frame(true).held_layer, Some(ids::BASKET));
-        assert_eq!(frame(false).held_layer, None);
-        let details = frame_world(&sim, 4, 0., true);
-        assert_eq!(details.held_item_id, Some(ids::BASKET));
-    }
-
-    #[test]
-    fn saved_player_info_reads_player_file_then_level_dat() {
-        use bta_core::nbt::{NbtTag, write_gzip_file};
-        let compound = |pairs: Vec<(&str, NbtTag)>| {
-            NbtTag::Compound(pairs.into_iter().map(|(k, v)| (k.to_string(), v)).collect())
-        };
-        let dir = TempDir::new("saved-player").unwrap();
-        let root = dir.path();
-        assert_eq!(saved_player_info(root), SavedPlayerInfo::default());
-
-        let embedded = compound(vec![
-            ("Score", NbtTag::Int(7)),
-            ("HotbarOffset", NbtTag::Int(20)),
-        ]);
-        let level = compound(vec![("Data", compound(vec![("Player", embedded)]))]);
-        write_gzip_file(root.join("level.dat"), "", &level).unwrap();
-        let info = saved_player_info(root);
-        assert_eq!(info.score, 7);
-
-        let uuid = "ed0f6908-5beb-4eb2-aa18-ae2afbc984d5";
-        let level = compound(vec![(
-            "Data",
-            compound(vec![("LastPlayerUUID", NbtTag::String(uuid.into()))]),
-        )]);
-        write_gzip_file(root.join("level.dat"), "", &level).unwrap();
-        std::fs::create_dir_all(root.join("players")).unwrap();
-        let player = compound(vec![
-            ("Score", NbtTag::Int(120)),
-            ("HotbarOffset", NbtTag::Int(9)),
-        ]);
-        write_gzip_file(
-            root.join("players").join(format!("{uuid}.dat")),
-            "",
-            &player,
-        )
-        .unwrap();
-        let info = saved_player_info(root);
-        assert_eq!(info.score, 120);
-    }
-
-    #[test]
-    fn parse_camera_and_resolution() {
-        let c: Camera = "1.5,70,-3,90,-15.5".parse().unwrap();
-        assert_eq!(c.pos, [1.5, 70.0, -3.0]);
-        assert_eq!((c.yaw, c.pitch), (90.0, -15.5));
-        assert!("1,2,3".parse::<Camera>().is_err());
-        assert!("1,2,3,nan,0".parse::<Camera>().is_err());
-        let r: Resolution = "1920x1080".parse().unwrap();
-        assert_eq!((r.width, r.height), (1920, 1080));
-        assert_eq!(r.to_string(), "1920x1080");
-        assert!("1920".parse::<Resolution>().is_err());
-        assert!("0x0".parse::<Resolution>().is_err());
-    }
-
-    #[test]
-    fn frame_summary_and_look() {
-        let samples: Vec<f64> = (1..=200).map(f64::from).collect();
-        let s = FrameSummary::from_ms(&samples);
-        assert_eq!(s.frames, 200);
-        assert_eq!(s.min_ms, 1.0);
-        assert_eq!(s.max_ms, 200.0);
-        assert!((s.median_ms - 100.0).abs() <= 1.0);
-        // Slowest 1% = the two 199/200 ms frames.
-        assert!((s.low_1pct_fps - 1000.0 / 199.5).abs() < 1e-9);
-        let f = look_vector(0.0, 0.0);
-        assert!((f - Vec3::Z).length() < 1e-6);
-        let f = look_vector(90.0, 0.0);
-        assert!((f - Vec3::NEG_X).length() < 1e-6);
-        assert!(look_vector(0.0, 90.0).y < -0.99);
-        assert!(rss_mib() > 0.0 && peak_rss_mib() >= rss_mib() * 0.5);
+        {
+            let samples: Vec<f64> = (1..=200).map(f64::from).collect();
+            let s = FrameSummary::from_ms(&samples);
+            assert_eq!(s.frames, 200);
+            assert_eq!(s.min_ms, 1.0);
+            assert_eq!(s.max_ms, 200.0);
+            assert!((s.median_ms - 100.0).abs() <= 1.0);
+            // Slowest 1% = the two 199/200 ms frames.
+            assert!((s.low_1pct_fps - 1000.0 / 199.5).abs() < 1e-9);
+            let f = look_vector(0.0, 0.0);
+            assert!((f - Vec3::Z).length() < 1e-6);
+            let f = look_vector(90.0, 0.0);
+            assert!((f - Vec3::NEG_X).length() < 1e-6);
+            assert!(look_vector(0.0, 90.0).y < -0.99);
+            assert!(rss_mib() > 0.0 && peak_rss_mib() >= rss_mib() * 0.5);
+        }
     }
 }

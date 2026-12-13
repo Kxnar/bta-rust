@@ -111,21 +111,80 @@ impl ChatState {
 }
 
 #[test]
-fn chat_emote_grid_keeps_shift_selection_open_and_respects_scroll() {
-    let mut chat = ChatState {
-        picker: true,
-        ..Default::default()
-    };
-    chat.append_input("a");
-    chat.select_emote(0, 0, true);
-    assert_eq!(chat.input, "a←");
-    assert!(chat.picker);
-    chat.emote_scroll = 32;
-    chat.select_emote(80, 63, false);
-    assert!(chat.picker);
-    chat.select_emote(79, 63, false);
-    assert_eq!(chat.input, "a←♦");
-    assert!(!chat.picker);
+fn chat_input_completion_editing_and_limits() {
+    {
+        let mut chat = ChatState {
+            picker: true,
+            ..Default::default()
+        };
+        chat.append_input("a");
+        chat.select_emote(0, 0, true);
+        assert_eq!(chat.input, "a←");
+        assert!(chat.picker);
+        chat.emote_scroll = 32;
+        chat.select_emote(80, 63, false);
+        assert!(chat.picker);
+        chat.select_emote(79, 63, false);
+        assert_eq!(chat.input, "a←♦");
+        assert!(!chat.picker);
+    }
+    {
+        let mut chat = ChatState {
+            input: "/time se night".into(),
+            cursor: "/time se".len(),
+            ..Default::default()
+        };
+        chat.select_completion(None, 0);
+        assert_eq!(chat.input, "/time set night");
+        assert_eq!(chat.cursor, "/time set".len());
+    }
+    {
+        let mut chat = ChatState::default();
+        chat.append_input(&"a".repeat(255));
+        chat.append_input("éb");
+        assert_eq!(chat.input.encode_utf16().count(), 256);
+        assert!(chat.input.ends_with('é'));
+    }
+    {
+        let mut chat = ChatState {
+            history: vec!["abcd".into(), "newer".into()],
+            ..Default::default()
+        };
+        assert!(chat.apply_edits(
+            &[
+                TextEdit::Older,
+                TextEdit::Older,
+                TextEdit::Backspace { word: false },
+                TextEdit::Backspace { word: false },
+                TextEdit::Text("EF".into()),
+                TextEdit::Submit,
+                TextEdit::Backspace { word: false },
+            ],
+            None,
+        ));
+        assert_eq!(chat.submit().as_deref(), Some("abEF"));
+    }
+    {
+        let mut chat = ChatState::default();
+        chat.append_input("one café three");
+        chat.apply_edits(
+            &[
+                TextEdit::Move {
+                    forward: false,
+                    word: true,
+                },
+                TextEdit::Backspace { word: true },
+                TextEdit::Text("deux ".into()),
+                TextEdit::Delete { word: false },
+            ],
+            None,
+        );
+        assert_eq!(chat.input, "one deux hree");
+        let starts = wrap_starts(&chat.input, 6.0, |text| text.chars().count() as f32);
+        assert_eq!(starts, [0, 4, 9]);
+        chat.append_input("\u{200b}\u{e000}é");
+        assert_eq!(chat.input, "one deux éhree");
+    }
 }
 
 impl ChatState {
@@ -551,134 +610,65 @@ mod tests {
     use crate::gui::Screen;
 
     #[test]
-    fn completion_at_the_caret_preserves_following_arguments() {
-        let mut chat = ChatState {
-            input: "/time se night".into(),
-            cursor: "/time se".len(),
-            ..Default::default()
-        };
-        chat.select_completion(None, 0);
-        assert_eq!(chat.input, "/time set night");
-        assert_eq!(chat.cursor, "/time set".len());
-    }
-
-    #[test]
-    fn chat_scroll_clamps_to_history_and_reopening_resets_it() {
-        let mut gui = GuiState::default();
-        for i in 0..30 {
-            gui.chat.push(i.to_string());
+    fn chat_history_scroll_and_draft_restore() {
+        {
+            let mut gui = GuiState::default();
+            for i in 0..30 {
+                gui.chat.push(i.to_string());
+            }
+            gui.push(Screen::Chat);
+            assert_eq!(gui.chat.scroll_log(1.0, 20), 1);
+            assert_eq!(gui.chat.scroll_log(100.0, 20), 10);
+            assert_eq!(gui.chat.scroll_log(-1.0, 20), 9);
+            gui.pop();
+            gui.push(Screen::Chat);
+            assert_eq!(gui.chat.scroll_log(0.0, 20), 0);
         }
-        gui.push(Screen::Chat);
-        assert_eq!(gui.chat.scroll_log(1.0, 20), 1);
-        assert_eq!(gui.chat.scroll_log(100.0, 20), 10);
-        assert_eq!(gui.chat.scroll_log(-1.0, 20), 9);
-        gui.pop();
-        gui.push(Screen::Chat);
-        assert_eq!(gui.chat.scroll_log(0.0, 20), 0);
-    }
-
-    #[test]
-    fn chat_accepts_up_to_256_utf16_units() {
-        let mut chat = ChatState::default();
-        chat.append_input(&"a".repeat(255));
-        chat.append_input("éb");
-        assert_eq!(chat.input.encode_utf16().count(), 256);
-        assert!(chat.input.ends_with('é'));
-    }
-
-    #[test]
-    fn chat_restores_draft_after_browsing_sent_messages() {
-        let mut chat = ChatState {
-            history: vec!["old".into(), "new".into()],
-            input: "/draft".into(),
-            ..Default::default()
-        };
-        chat.older();
-        assert_eq!(chat.input, "new");
-        chat.older();
-        assert_eq!(chat.input, "old");
-        chat.append_input(" edited");
-        chat.older();
-        assert_eq!(chat.input, "old edited");
-        chat.newer();
-        assert_eq!(chat.input, "new");
-        chat.newer();
-        assert_eq!(chat.input, "/draft");
-    }
-
-    #[test]
-    fn chat_send_history_keeps_the_newest_occurrence_and_at_most_100_entries() {
-        let mut chat = ChatState::default();
-        for i in 0..101 {
-            chat.input = i.to_string();
-            chat.submit();
+        {
+            let mut chat = ChatState {
+                history: vec!["old".into(), "new".into()],
+                input: "/draft".into(),
+                ..Default::default()
+            };
+            chat.older();
+            assert_eq!(chat.input, "new");
+            chat.older();
+            assert_eq!(chat.input, "old");
+            chat.append_input(" edited");
+            chat.older();
+            assert_eq!(chat.input, "old edited");
+            chat.newer();
+            assert_eq!(chat.input, "new");
+            chat.newer();
+            assert_eq!(chat.input, "/draft");
         }
-        assert_eq!(chat.history.len(), 100);
-        assert_eq!(chat.history[0], "1");
-        chat.input = " 1 ".into();
-        assert_eq!(chat.submit().as_deref(), Some("1"));
-        assert_eq!(chat.history.len(), 100);
-        assert_eq!(chat.history[0], "2");
-        assert_eq!(chat.history[99], "1");
-    }
-
-    #[test]
-    fn chat_reopen_starts_at_the_newest_message() {
-        let mut gui = GuiState::default();
-        gui.chat.history = vec!["old".into(), "new".into()];
-        gui.push(Screen::Chat);
-        gui.chat.older();
-        assert_eq!(gui.chat.input, "new");
-        gui.pop();
-        gui.chat.input = "/".into();
-        gui.push(Screen::Chat);
-        gui.chat.older();
-        assert_eq!(gui.chat.input, "new");
-        gui.chat.newer();
-        assert_eq!(gui.chat.input, "/");
-    }
-
-    #[test]
-    fn chat_applies_queued_keys_in_order_without_collapsing_repeats() {
-        let mut chat = ChatState {
-            history: vec!["abcd".into(), "newer".into()],
-            ..Default::default()
-        };
-        assert!(chat.apply_edits(
-            &[
-                TextEdit::Older,
-                TextEdit::Older,
-                TextEdit::Backspace { word: false },
-                TextEdit::Backspace { word: false },
-                TextEdit::Text("EF".into()),
-                TextEdit::Submit,
-                TextEdit::Backspace { word: false },
-            ],
-            None,
-        ));
-        assert_eq!(chat.submit().as_deref(), Some("abEF"));
-    }
-
-    #[test]
-    fn cursor_edits_and_wrapping_preserve_text() {
-        let mut chat = ChatState::default();
-        chat.append_input("one café three");
-        chat.apply_edits(
-            &[
-                TextEdit::Move {
-                    forward: false,
-                    word: true,
-                },
-                TextEdit::Backspace { word: true },
-                TextEdit::Text("deux ".into()),
-                TextEdit::Delete { word: false },
-            ],
-            None,
-        );
-        assert_eq!(chat.input, "one deux hree");
-        let starts = wrap_starts(&chat.input, 6.0, |text| text.chars().count() as f32);
-        assert_eq!(starts, [0, 4, 9]);
-        chat.append_input("\u{200b}\u{e000}é");
-        assert_eq!(chat.input, "one deux éhree");
+        {
+            let mut chat = ChatState::default();
+            for i in 0..101 {
+                chat.input = i.to_string();
+                chat.submit();
+            }
+            assert_eq!(chat.history.len(), 100);
+            assert_eq!(chat.history[0], "1");
+            chat.input = " 1 ".into();
+            assert_eq!(chat.submit().as_deref(), Some("1"));
+            assert_eq!(chat.history.len(), 100);
+            assert_eq!(chat.history[0], "2");
+            assert_eq!(chat.history[99], "1");
+        }
+        {
+            let mut gui = GuiState::default();
+            gui.chat.history = vec!["old".into(), "new".into()];
+            gui.push(Screen::Chat);
+            gui.chat.older();
+            assert_eq!(gui.chat.input, "new");
+            gui.pop();
+            gui.chat.input = "/".into();
+            gui.push(Screen::Chat);
+            gui.chat.older();
+            assert_eq!(gui.chat.input, "new");
+            gui.chat.newer();
+            assert_eq!(gui.chat.input, "/");
+        }
     }
 }

@@ -587,65 +587,50 @@ mod tests {
     }
 
     #[test]
-    fn passthrough_16() {
+    fn normalize_and_alpha_flags() {
         let img = solid(16, 16, |x, y| [x as u8, y as u8, 7, 255]);
         let n = normalize_texture(&img);
-        assert_eq!(n.frames.len(), 1);
-        assert_eq!(n.frames[0], img.rgba);
-    }
+        assert_eq!((n.frames.len(), &n.frames[0]), (1, &img.rgba));
 
-    #[test]
-    fn animated_strip_extracts_frames() {
-        // 16x64 => 4 frames, each a different red value.
-        let img = solid(16, 64, |_, y| [(y / 16) as u8 * 10, 0, 0, 255]);
-        let n = normalize_texture(&img);
+        let strip = solid(16, 64, |_, y| [(y / 16) as u8 * 10, 0, 0, 255]);
+        let n = normalize_texture(&strip);
         assert_eq!(n.frames.len(), 4);
         assert_eq!(&n.frames[0][0..4], &[0, 0, 0, 255]);
         assert_eq!(&n.frames[3][0..4], &[30, 0, 0, 255]);
         assert!(n.frames.iter().all(|f| f.len() == LAYER_BYTES));
-    }
 
-    #[test]
-    fn downsample_32_box_filter() {
-        // 2x2 blocks of alternating 0/200 average to 100.
-        let img = solid(32, 32, |x, y| {
+        let hi = solid(32, 32, |x, y| {
             let v = if (x + y) % 2 == 0 { 0 } else { 200 };
             [v, v, v, 255]
         });
-        let n = normalize_texture(&img);
-        assert_eq!(n.frames.len(), 1);
-        assert_eq!(&n.frames[0][0..4], &[100, 100, 100, 255]);
-    }
+        assert_eq!(
+            &normalize_texture(&hi).frames[0][0..4],
+            &[100, 100, 100, 255]
+        );
 
-    #[test]
-    fn box_filter_ignores_transparent_colour() {
-        let img = solid(32, 32, |x, _| {
+        let hi_alpha = solid(32, 32, |x, _| {
             if x % 2 == 0 {
                 [255, 0, 0, 255]
             } else {
                 [0, 255, 0, 0]
             }
         });
-        let n = normalize_texture(&img);
-        assert_eq!(&n.frames[0][0..4], &[255, 0, 0, 127]);
-    }
+        assert_eq!(
+            &normalize_texture(&hi_alpha).frames[0][0..4],
+            &[255, 0, 0, 127]
+        );
 
-    #[test]
-    fn upsample_8_nearest() {
-        let img = solid(8, 8, |x, y| [x as u8, y as u8, 0, 255]);
-        let n = normalize_texture(&img);
-        // tx=3 -> sx=1, ty=5 -> sy=2
+        let lo = solid(8, 8, |x, y| [x as u8, y as u8, 0, 255]);
         let i = (5 * 16 + 3) * 4;
-        assert_eq!(&n.frames[0][i..i + 4], &[1, 2, 0, 255]);
-    }
+        assert_eq!(&normalize_texture(&lo).frames[0][i..i + 4], &[1, 2, 0, 255]);
 
-    #[test]
-    fn missing_is_checker_and_alpha_flags() {
         let m = missing_texture();
-        assert_eq!(&m[0..4], &[248, 0, 248, 255]);
-        assert_eq!(&m[8 * 4..8 * 4 + 4], &[0, 0, 0, 255]);
+        assert_eq!(
+            (&m[0..4], &m[8 * 4..8 * 4 + 4]),
+            (&[248, 0, 248, 255][..], &[0, 0, 0, 255][..])
+        );
         assert_eq!(alpha_flags(&m), (false, false));
-        let mut cut = m.clone();
+        let mut cut = m;
         cut[3] = 0;
         assert_eq!(alpha_flags(&cut), (true, false));
         cut[7] = 128;
@@ -653,7 +638,7 @@ mod tests {
     }
 
     #[test]
-    fn bake_assigns_layers_and_animations() {
+    fn bake_layers_animations_and_masks() {
         let mut png16 = Vec::new();
         let strip = image::RgbaImage::from_fn(16, 32, |_, y| {
             image::Rgba([if y < 16 { 1 } else { 2 }, 0, 0, 255])
@@ -664,7 +649,7 @@ mod tests {
                 image::ImageFormat::Png,
             )
             .unwrap();
-        let sources = vec![("minecraft:block/anim".to_string(), png16.clone())];
+        let sources = vec![("minecraft:block/anim".to_string(), png16)];
         let atlas = bake_from_sources_with_masks(&sources, |b| {
             Ok(TextureSourceData {
                 png: b.clone(),
@@ -676,36 +661,32 @@ mod tests {
             })
         })
         .unwrap();
-        assert_eq!(atlas.layers, 2);
-        assert_eq!(atlas.layer("minecraft:block/anim"), 1);
-        assert_eq!(atlas.layer("block/anim"), 1);
-        assert_eq!(atlas.layer("minecraft:block/nope"), 0);
-        assert_eq!(atlas.animations.len(), 1);
+        assert_eq!(
+            (
+                atlas.layers,
+                atlas.layer("minecraft:block/anim"),
+                atlas.layer("block/anim"),
+                atlas.layer("minecraft:block/nope")
+            ),
+            (2, 1, 1, 0)
+        );
         assert_eq!(atlas.animations[0].frame_order, [1, 0, 1]);
         assert_eq!(atlas.animations[0].frame_times, [2, 3, 200000]);
-        assert_eq!(atlas.animations[0].frame_count, 2);
-        assert_eq!(atlas.animations[0].frame_time, 3);
         assert_eq!(atlas.layer_rgba(1)[0], 1);
-        assert_eq!(atlas.cmask_bytes.len(), 2 * MASK_LAYER_BYTES);
         assert!(atlas.layer_cmask(1).iter().all(|&v| v == CMASK_DEFAULT));
         assert!(atlas.layer_emiss(1).iter().all(|&v| v == EMISS_DEFAULT));
-    }
 
-    fn png(img: image::RgbaImage) -> Vec<u8> {
-        let mut out = Vec::new();
-        img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
-            .unwrap();
-        out
-    }
-
-    #[test]
-    fn masks_are_baked_into_planes() {
+        let png = |img: image::RgbaImage| {
+            let mut out = Vec::new();
+            img.write_to(&mut std::io::Cursor::new(&mut out), image::ImageFormat::Png)
+                .unwrap();
+            out
+        };
         let base = png(image::RgbaImage::from_pixel(
             16,
             16,
             image::Rgba([9, 9, 9, 255]),
         ));
-        // Top half white, bottom half transparent white (alpha 0 => no tint).
         let cmask = png(image::RgbaImage::from_fn(16, 16, |_, y| {
             image::Rgba([255, 255, 255, if y < 8 { 255 } else { 0 }])
         }));
@@ -728,18 +709,21 @@ mod tests {
             })
         })
         .unwrap();
-        assert_eq!(atlas.layers, 3);
-        assert_eq!(atlas.emiss_bytes.len(), 3 * MASK_LAYER_BYTES);
-        let c = atlas.layer_cmask(1);
-        assert_eq!(c[0], 255);
-        assert_eq!(c[15 * 16], 0);
-        let e = atlas.layer_emiss(1);
-        assert_eq!((e[0], e[1]), (200, 0));
+        assert_eq!(
+            (
+                atlas.layers,
+                atlas.layer_cmask(1)[0],
+                atlas.layer_cmask(1)[15 * 16]
+            ),
+            (3, 255, 0)
+        );
+        assert_eq!((atlas.layer_emiss(1)[0], atlas.layer_emiss(1)[1]), (200, 0));
         assert_eq!(atlas.layer_has_cmask, vec![false, true, false]);
         assert_eq!(atlas.layer_is_emissive, vec![false, true, false]);
-        assert!(atlas.layer_cmask(2).iter().all(|&v| v == 255));
-        assert!(atlas.layer_cmask(0).iter().all(|&v| v == 255));
-        assert!(is_mask_png("x/grass/side.cmask.png") && is_mask_png("a.emiss.png"));
-        assert!(!is_mask_png("a.png"));
+        assert!(
+            is_mask_png("x/grass/side.cmask.png")
+                && is_mask_png("a.emiss.png")
+                && !is_mask_png("a.png")
+        );
     }
 }

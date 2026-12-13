@@ -418,7 +418,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn scaling_forms() {
+    fn scaling_backgrounds_and_sprite_slots() {
         let n = br#"{"gui":{"scaling":{"type":"nine_slice","width":200,"height":20,
             "border":{"top":2,"left":2,"right":2,"bottom":3}}}}"#;
         assert_eq!(
@@ -450,10 +450,7 @@ mod tests {
             })
         );
         assert_eq!(parse_scaling(b"{}").unwrap(), None);
-    }
 
-    #[test]
-    fn background_index_is_lenient_and_filtered() {
         let dir = std::env::temp_dir().join(format!("bta-assets-bg-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -466,20 +463,19 @@ mod tests {
         std::fs::write(dir.join("b_1.png"), b"x").unwrap();
         let p = title_background_paths(&dir).unwrap();
         assert_eq!(p, vec![dir.join("a_0.png"), dir.join("b_1.png")]);
-        let sprites = GuiSprites {
-            title_backgrounds: p,
-            ..Default::default()
-        };
-        assert!(sprites.load_title_background(5).is_err());
+        assert!(
+            GuiSprites {
+                title_backgrounds: p,
+                ..Default::default()
+            }
+            .load_title_background(5)
+            .is_err()
+        );
         let _ = std::fs::remove_dir_all(&dir);
-    }
 
-    #[test]
-    fn every_sprite_path_has_a_field() {
         let mut s = GuiSprites::default();
         for (k, _) in SPRITE_PATHS {
-            assert!(s.slot_mut(k).is_some(), "{k}");
-            assert!(s.get(k).is_some(), "{k}");
+            assert!(s.slot_mut(k).is_some() && s.get(k).is_some(), "{k}");
         }
         assert!(s.get("nope").is_none());
     }

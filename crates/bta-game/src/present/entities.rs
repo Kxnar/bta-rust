@@ -250,100 +250,95 @@ mod tests {
     }
 
     #[test]
-    fn every_extended_kind_maps_to_a_renderable() {
-        let mut s = sim();
-        let at = DVec3::new(4.5, 12.0, 4.5);
-        let spawn = [
-            WorldEntityKind::Mob(MobSpecies::Slime),
-            WorldEntityKind::Mob(MobSpecies::Spider),
-            WorldEntityKind::Mob(MobSpecies::Squid),
-            WorldEntityKind::Mob(MobSpecies::Ghast),
-            WorldEntityKind::Mob(MobSpecies::ZombiePigman),
-            WorldEntityKind::Mob(MobSpecies::ArmoredZombie),
-            WorldEntityKind::Mob(MobSpecies::Scorpion),
-            WorldEntityKind::Mob(MobSpecies::Snowman),
-            WorldEntityKind::Mob(MobSpecies::Deer),
-            WorldEntityKind::Mob(MobSpecies::Wolf),
-            WorldEntityKind::Mob(MobSpecies::FireflyCluster),
-            WorldEntityKind::Boat,
-            WorldEntityKind::Minecart,
-            WorldEntityKind::Arrow,
-            WorldEntityKind::Fireball,
-            WorldEntityKind::Snowball,
-            WorldEntityKind::Egg,
-            WorldEntityKind::Pebble,
-            WorldEntityKind::PrimedTnt,
-            WorldEntityKind::Painting,
-        ];
-        for k in spawn {
-            s.entities.spawn_extended(k, at, DVec3::ZERO);
+    fn present_entities_motives_fireflies_and_wolves() {
+        {
+            let mut s = sim();
+            let at = DVec3::new(4.5, 12.0, 4.5);
+            let spawn = [
+                WorldEntityKind::Mob(MobSpecies::Slime),
+                WorldEntityKind::Mob(MobSpecies::Spider),
+                WorldEntityKind::Mob(MobSpecies::Squid),
+                WorldEntityKind::Mob(MobSpecies::Ghast),
+                WorldEntityKind::Mob(MobSpecies::ZombiePigman),
+                WorldEntityKind::Mob(MobSpecies::ArmoredZombie),
+                WorldEntityKind::Mob(MobSpecies::Scorpion),
+                WorldEntityKind::Mob(MobSpecies::Snowman),
+                WorldEntityKind::Mob(MobSpecies::Deer),
+                WorldEntityKind::Mob(MobSpecies::Wolf),
+                WorldEntityKind::Mob(MobSpecies::FireflyCluster),
+                WorldEntityKind::Boat,
+                WorldEntityKind::Minecart,
+                WorldEntityKind::Arrow,
+                WorldEntityKind::Fireball,
+                WorldEntityKind::Snowball,
+                WorldEntityKind::Egg,
+                WorldEntityKind::Pebble,
+                WorldEntityKind::PrimedTnt,
+                WorldEntityKind::Painting,
+            ];
+            for k in spawn {
+                s.entities.spawn_extended(k, at, DVec3::ZERO);
+            }
+            // Passive mobs are drawn through FrameWorld, never twice.
+            s.entities
+                .spawn_extended(WorldEntityKind::Mob(MobSpecies::Pig), at, DVec3::ZERO);
+            let states = render_states(&s, 0.5);
+            assert_eq!(states.len(), spawn.len(), "{states:#?}");
+            let has = |f: fn(&EntityAppearance) -> bool| states.iter().any(|e| f(&e.kind));
+            assert!(has(|k| matches!(k, EntityAppearance::Slime { .. })));
+            assert!(has(|k| matches!(k, EntityAppearance::Wolf { .. })));
+            assert!(has(|k| matches!(k, EntityAppearance::PrimedTnt { .. })));
+            assert!(has(|k| matches!(k, EntityAppearance::Painting { .. })));
+            assert!(has(|k| matches!(
+                k,
+                EntityAppearance::Projectile { item: FIREBALL, .. }
+            )));
+            assert!(has(|k| matches!(k, EntityAppearance::Boat)));
         }
-        // Passive mobs are drawn through FrameWorld, never twice.
-        s.entities
-            .spawn_extended(WorldEntityKind::Mob(MobSpecies::Pig), at, DVec3::ZERO);
-        let states = render_states(&s, 0.5);
-        assert_eq!(states.len(), spawn.len(), "{states:#?}");
-        let has = |f: fn(&EntityAppearance) -> bool| states.iter().any(|e| f(&e.kind));
-        assert!(has(|k| matches!(k, EntityAppearance::Slime { .. })));
-        assert!(has(|k| matches!(k, EntityAppearance::Wolf { .. })));
-        assert!(has(|k| matches!(k, EntityAppearance::PrimedTnt { .. })));
-        assert!(has(|k| matches!(k, EntityAppearance::Painting { .. })));
-        assert!(has(|k| matches!(
-            k,
-            EntityAppearance::Projectile { item: FIREBALL, .. }
-        )));
-        assert!(has(|k| matches!(k, EntityAppearance::Boat)));
-    }
-
-    #[test]
-    fn painting_motives_and_sizes() {
-        assert_eq!(motive_key("SkullAndRoses"), "skull_and_roses");
-        assert_eq!(motive_key("minecraft:donkey_kong"), "donkey_kong");
-        assert_eq!(painting_size("skull_and_roses"), (2, 2));
-        assert_eq!(painting_size("pointer"), (4, 4));
-        assert_eq!(painting_size("kebab"), (1, 1));
-    }
-
-    #[test]
-    fn released_fireflies_render_the_saved_count_and_java_colour() {
-        let mut s = sim();
-        let kind = WorldEntityKind::Mob(MobSpecies::FireflyCluster);
-        s.entities
-            .spawn_extended(kind, DVec3::new(4.5, 12.0, 4.5), DVec3::ZERO);
-        let mut entity = s.extended_entities().find(|e| e.pose.kind == kind).unwrap();
-        entity.data.insert("FireflyCount".into(), Tag::Int(1));
-        entity.data.insert("ClusterSize".into(), Tag::Int(0));
-        for (id, rgb) in [
-            (0, [0.7, 0.95, 0.35]),
-            (1, [1.0, 0.9, 0.58]),
-            (2, [0.67, 1.0, 0.99]),
-            (3, [1.0, 0.25, 0.25]),
-        ] {
-            entity.data.insert("colour".into(), Tag::Byte(id));
-            let Some(EntityAppearance::FireflyCluster { count, color }) =
-                appearance(&entity, 0., DVec3::ZERO)
-            else {
-                panic!("firefly cluster has no render appearance");
-            };
-            assert_eq!(count, 1);
-            assert_eq!(color, rgb);
+        {
+            assert_eq!(motive_key("SkullAndRoses"), "skull_and_roses");
+            assert_eq!(motive_key("minecraft:donkey_kong"), "donkey_kong");
+            assert_eq!(painting_size("skull_and_roses"), (2, 2));
+            assert_eq!(painting_size("pointer"), (4, 4));
+            assert_eq!(painting_size("kebab"), (1, 1));
         }
-    }
-
-    /// MODEL-15: a wolf owned through Java's `OwnerUUID` pair renders tame.
-    #[test]
-    fn uuid_owned_wolves_use_the_tame_texture_and_tail() {
-        let mut d = Compound::new();
-        assert!(!wolf_tamed(&d));
-        let wild_tail = wolf_tail(&d, 20);
-        d.insert("OwnerUUID_msb".into(), Tag::Long(1));
-        assert!(!wolf_tamed(&d), "both halves are needed");
-        d.insert("OwnerUUID_lsb".into(), Tag::Long(2));
-        assert!(wolf_tamed(&d));
-        assert_ne!(wolf_tail(&d, 20), wild_tail);
-        assert!(wolf_tamed(&Compound::from_iter([(
-            "BtaRustTamed".to_string(),
-            Tag::Byte(1)
-        )])));
+        {
+            let mut s = sim();
+            let kind = WorldEntityKind::Mob(MobSpecies::FireflyCluster);
+            s.entities
+                .spawn_extended(kind, DVec3::new(4.5, 12.0, 4.5), DVec3::ZERO);
+            let mut entity = s.extended_entities().find(|e| e.pose.kind == kind).unwrap();
+            entity.data.insert("FireflyCount".into(), Tag::Int(1));
+            entity.data.insert("ClusterSize".into(), Tag::Int(0));
+            for (id, rgb) in [
+                (0, [0.7, 0.95, 0.35]),
+                (1, [1.0, 0.9, 0.58]),
+                (2, [0.67, 1.0, 0.99]),
+                (3, [1.0, 0.25, 0.25]),
+            ] {
+                entity.data.insert("colour".into(), Tag::Byte(id));
+                let Some(EntityAppearance::FireflyCluster { count, color }) =
+                    appearance(&entity, 0., DVec3::ZERO)
+                else {
+                    panic!("firefly cluster has no render appearance");
+                };
+                assert_eq!(count, 1);
+                assert_eq!(color, rgb);
+            }
+        }
+        {
+            let mut d = Compound::new();
+            assert!(!wolf_tamed(&d));
+            let wild_tail = wolf_tail(&d, 20);
+            d.insert("OwnerUUID_msb".into(), Tag::Long(1));
+            assert!(!wolf_tamed(&d), "both halves are needed");
+            d.insert("OwnerUUID_lsb".into(), Tag::Long(2));
+            assert!(wolf_tamed(&d));
+            assert_ne!(wolf_tail(&d, 20), wild_tail);
+            assert!(wolf_tamed(&Compound::from_iter([(
+                "BtaRustTamed".to_string(),
+                Tag::Byte(1)
+            )])));
+        }
     }
 }

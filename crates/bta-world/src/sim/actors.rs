@@ -694,97 +694,137 @@ mod targeting_tests {
     }
 
     #[test]
-    fn fishing_reel_wears_rod_and_switching_items_removes_the_hook() {
-        let mut sim = at_eye();
-        crate::tests::load_rings(&mut sim.world);
-        sim.inventory.slots[0] = Some(ItemStack::new(FISHING_ROD, 1));
-        assert!(sim.launch_held());
-        let hook = sim
-            .extended_entities()
-            .find(|e| e.pose.kind == WorldEntityKind::FishingBobber)
-            .unwrap()
-            .pose
-            .id;
-        sim.entities
-            .data_mut(hook)
-            .unwrap()
-            .insert("Catchable".into(), Tag::Short(5));
-        assert!(sim.launch_held());
-        assert_eq!(sim.inventory.held().unwrap().meta, 1);
-        assert!(sim.launch_held());
-        sim.inventory.select(1);
-        sim.step(Default::default()).unwrap();
-        assert!(
-            sim.extended_entities()
-                .all(|e| e.pose.kind != WorldEntityKind::FishingBobber)
-        );
-    }
+    fn player_entity_targeting_reach_and_interactions() {
+        {
+            let mut sim = at_eye();
+            crate::tests::load_rings(&mut sim.world);
+            sim.inventory.slots[0] = Some(ItemStack::new(FISHING_ROD, 1));
+            assert!(sim.launch_held());
+            let hook = sim
+                .extended_entities()
+                .find(|e| e.pose.kind == WorldEntityKind::FishingBobber)
+                .unwrap()
+                .pose
+                .id;
+            sim.entities
+                .data_mut(hook)
+                .unwrap()
+                .insert("Catchable".into(), Tag::Short(5));
+            assert!(sim.launch_held());
+            assert_eq!(sim.inventory.held().unwrap().meta, 1);
+            assert!(sim.launch_held());
+            sim.inventory.select(1);
+            sim.step(Default::default()).unwrap();
+            assert!(
+                sim.extended_entities()
+                    .all(|e| e.pose.kind != WorldEntityKind::FishingBobber)
+            );
+        }
+        {
+            let mut sim = at_eye();
+            sim.player.grounded = true;
+            sim.placement_rotation = Some([0., 60.]);
+            sim.inventory.slots[0] = Some(ItemStack::new(STONE, 2));
+            assert!(sim.easy_bridge_target().is_some());
+            sim.entities.spawn_extended(
+                WorldEntityKind::Mob(MobSpecies::Cow),
+                DVec3::new(8.5, 11., 10.),
+                DVec3::ZERO,
+            );
+            assert!(sim.actor_target(None).is_some());
+            assert_eq!(sim.easy_bridge_target(), None);
+        }
+        {
+            let mut sim = at_eye();
+            let kind = WorldEntityKind::Mob(MobSpecies::Cow);
+            let cow = sim
+                .entities
+                .spawn_extended(kind, DVec3::new(7.97, 11., 12.2), DVec3::ZERO);
+            assert_eq!(sim.actor_target(None), None);
+            sim.player.gamemode = crate::player::Gamemode::Creative;
+            assert_eq!(sim.actor_target(None), Some((cow, kind)));
+            sim.world
+                .set_block(BlockPos { x: 8, y: 11, z: 11 }, STONE, 0);
+            assert_eq!(sim.actor_target(sim.target()), None);
+        }
+        {
+            let mut sim = at_eye();
+            let kind = WorldEntityKind::Mob(MobSpecies::Butterfly);
+            let butterfly =
+                sim.entities
+                    .spawn_extended(kind, DVec3::new(8.5, 11.4, 10.), DVec3::ZERO);
+            assert_eq!(sim.actor_target(None), None);
+            sim.inventory.slots[0] = Some(ItemStack::new(16519, 1));
+            assert_eq!(sim.actor_target(None), Some((butterfly, kind)));
 
-    #[test]
-    fn projectile_audio_release_cues() {
-        let feet = DVec3::new(6.375, 10.25, 7.625);
-        let cases = [
-            (16389, None, None),
-            (16389, Some(16390), None),
-            (16389, Some(16507), None),
-            (16389, Some(16568), None),
-            (16389, None, Some((QUIVER, 0))),
-            (16389, None, Some((QUIVER_GOLD, 0))),
-            (16389, None, Some((QUIVER, 192))),
-            (16472, None, None),
-            (HANDCANNON_LOADED, None, None),
-        ];
-        for seed in [1, 887, 34419] {
+            let mut sim = at_eye();
+            let kind = WorldEntityKind::Mob(MobSpecies::Pig);
+            let pig = sim
+                .entities
+                .spawn_extended(kind, DVec3::new(8.5, 11., 10.), DVec3::ZERO);
+            sim.mounted = Some(pig);
+            for health in [10, 1] {
+                sim.entities
+                    .data_mut(pig)
+                    .unwrap()
+                    .insert("Health".into(), Tag::Short(health));
+                for held in [None, Some(MUSHROOM_BROWN), Some(MUSHROOM_RED), Some(16400)] {
+                    sim.inventory.slots[0] = held.map(|id| ItemStack::new(id, 1));
+                    let feeds = health < 10 && matches!(held, Some(MUSHROOM_BROWN | MUSHROOM_RED));
+                    assert_eq!(sim.actor_target(None), feeds.then_some((pig, kind)));
+                }
+            }
+
+            let mut sim = at_eye();
+            let kind = WorldEntityKind::Boat;
+            let boat = sim
+                .entities
+                .spawn_extended(kind, DVec3::new(8.5, 11.5, 9.5), DVec3::ZERO);
+            sim.mounted = Some(boat);
+            assert_eq!(sim.actor_target(None), Some((boat, kind)));
+        }
+        {
+            let mut sim = at_eye();
+            let kind = WorldEntityKind::Mob(MobSpecies::Sheep);
+            let sheep = sim.entities.spawn_extended(kind, DVec3::ZERO, DVec3::ZERO);
             for creative in [false, true] {
-                for (i, (item, ammo, quiver)) in cases.into_iter().enumerate() {
-                    let mut sim = at_eye();
-                    sim.player.position = feet;
-                    sim.player.set_creative(creative);
-                    sim.projectile_sound_rng = bta_core::rng::JavaRandom::new(seed);
-                    sim.inventory.slots[0] = Some(ItemStack::new(item, 1));
-                    sim.inventory.slots[1] = ammo.map(|id| ItemStack::new(id, 3));
-                    sim.player.armor[1] = quiver.map(|(id, meta)| ItemStack {
-                        meta,
-                        ..ItemStack::new(id, 1)
-                    });
-                    let events = sim
-                        .step(InputFrame {
-                            use_pressed: true,
-                            ..Default::default()
-                        })
-                        .unwrap();
-                    assert!(sim.sounds.is_empty());
-                    assert!(!events.iter().any(|event| matches!(
-                        event,
-                        SimEvent::WorldSound {
-                            key: "random.bow",
-                            ..
+                sim.player.set_creative(creative);
+                for color in -1_i16..16 {
+                    for old in [0, 15 - color.max(0)] {
+                        for wear in [0, 63, 64] {
+                            for sheared in [false, true] {
+                                let data = sim.entities.data_mut(sheep).unwrap();
+                                data.insert("Color".into(), Tag::Byte(old as i8));
+                                data.insert("Sheared".into(), Tag::Byte(i8::from(sheared)));
+                                let mut brush = ItemStack::new(PAINTBRUSH, 1);
+                                brush.meta = wear;
+                                brush.set_brush_color(u8::try_from(color).ok());
+                                sim.inventory.slots[0] = Some(brush);
+                                let handled = sim.use_actor(sheep, kind);
+                                let brush = sim.inventory.held().unwrap();
+                                let data = sim.entities.data_mut(sheep).unwrap();
+                                let next = data["Color"].clone();
+                                let Tag::Byte(next) = next else {
+                                    unreachable!()
+                                };
+                                let next_wear = brush.meta & 127;
+                                let next_color = brush.brush_color().map_or(-1, i16::from);
+                                println!(
+                                    "brush-case {creative} {color} {old} {wear} {sheared} {handled} {next} {next_wear} {next_color}"
+                                );
+                                assert_eq!(data["Sheared"], Tag::Byte(i8::from(sheared)));
+                                assert_eq!(handled, color >= 0 && old != 15 - color);
+                                assert_eq!(i16::from(next), if handled { 15 - color } else { old });
+                                assert_eq!(
+                                    next_wear,
+                                    wear + i16::from(handled && !creative && wear < 64)
+                                );
+                                assert_eq!(
+                                    next_color,
+                                    if handled && wear == 64 { -1 } else { color }
+                                );
+                            }
                         }
-                    )));
-                    let sounds: Vec<_> = sim
-                        .entity_sounds()
-                        .iter()
-                        .filter(|sound| sound.key == "random.bow")
-                        .collect();
-                    let label = format!("launch.{seed}.{creative}.{i}");
-                    if matches!(i, 0 | 6) {
-                        assert!(sounds.is_empty());
-                        println!("cue {label} silent");
-                    } else {
-                        let [sound] = sounds.as_slice() else {
-                            panic!("expected one release cue, got {sounds:?}");
-                        };
-                        assert_eq!(sound.key, "random.bow");
-                        assert_eq!(sound.volume, if i == 7 { 0.5 } else { 0.3 });
-                        assert_eq!(sound.pitch.is_sign_negative(), i == 8);
-                        assert_eq!(sound.position, sim.player.position);
-                        let DVec3 { x, y, z } = sound.position;
-                        println!(
-                            "cue {label} entity {} {} {} {x:.6} {y:.6} {z:.6}",
-                            sound.key,
-                            sound.volume.to_bits(),
-                            sound.pitch.to_bits(),
-                        );
                     }
                 }
             }
@@ -792,258 +832,213 @@ mod targeting_tests {
     }
 
     #[test]
-    fn projectile_audio_reflection_cues() {
-        let kind = WorldEntityKind::Fireball;
-        for seed in [1, 2, 3] {
-            for ahead in [false, true] {
-                for hit in [false, true] {
-                    let mut sim = at_eye();
-                    let at = DVec3::new(6.375, 10.25, if ahead { 8.875 } else { 6.375 });
-                    for _ in 1..seed {
-                        sim.entities.spawn_extended(kind, DVec3::ZERO, DVec3::ZERO);
-                    }
-                    let id = sim.entities.spawn_extended(kind, at, DVec3::Z);
-                    assert_eq!(id, seed);
-                    for attack in 0..2 {
-                        if hit {
-                            sim.attack_actor(id, kind);
-                        }
-                        let label = format!("reflect.{seed}.{ahead}.{hit}.{attack}");
-                        assert!(sim.entity_sounds().is_empty());
-                        let events = std::mem::take(&mut sim.pending_world_sounds);
-                        assert_eq!(events.len(), if hit { 2 } else { 0 });
-                        if events.is_empty() {
+    fn projectile_release_reflection_and_swat_audio() {
+        {
+            let feet = DVec3::new(6.375, 10.25, 7.625);
+            let cases = [
+                (16389, None, None),
+                (16389, Some(16390), None),
+                (16389, Some(16507), None),
+                (16389, Some(16568), None),
+                (16389, None, Some((QUIVER, 0))),
+                (16389, None, Some((QUIVER_GOLD, 0))),
+                (16389, None, Some((QUIVER, 192))),
+                (16472, None, None),
+                (HANDCANNON_LOADED, None, None),
+            ];
+            for seed in [1, 887, 34419] {
+                for creative in [false, true] {
+                    for (i, (item, ammo, quiver)) in cases.into_iter().enumerate() {
+                        let mut sim = at_eye();
+                        sim.player.position = feet;
+                        sim.player.set_creative(creative);
+                        sim.projectile_sound_rng = bta_core::rng::JavaRandom::new(seed);
+                        sim.inventory.slots[0] = Some(ItemStack::new(item, 1));
+                        sim.inventory.slots[1] = ammo.map(|id| ItemStack::new(id, 3));
+                        sim.player.armor[1] = quiver.map(|(id, meta)| ItemStack {
+                            meta,
+                            ..ItemStack::new(id, 1)
+                        });
+                        let events = sim
+                            .step(InputFrame {
+                                use_pressed: true,
+                                ..Default::default()
+                            })
+                            .unwrap();
+                        assert!(sim.sounds.is_empty());
+                        assert!(!events.iter().any(|event| matches!(
+                            event,
+                            SimEvent::WorldSound {
+                                key: "random.bow",
+                                ..
+                            }
+                        )));
+                        let sounds: Vec<_> = sim
+                            .entity_sounds()
+                            .iter()
+                            .filter(|sound| sound.key == "random.bow")
+                            .collect();
+                        let label = format!("launch.{seed}.{creative}.{i}");
+                        if matches!(i, 0 | 6) {
+                            assert!(sounds.is_empty());
                             println!("cue {label} silent");
-                        }
-                        for event in events {
-                            let SimEvent::WorldSound {
-                                key,
-                                at: DVec3 { x, y, z },
-                                volume,
-                                pitch,
-                            } = event
-                            else {
-                                panic!("unexpected reflection event: {event:?}");
+                        } else {
+                            let [sound] = sounds.as_slice() else {
+                                panic!("expected one release cue, got {sounds:?}");
                             };
+                            assert_eq!(sound.key, "random.bow");
+                            assert_eq!(sound.volume, if i == 7 { 0.5 } else { 0.3 });
+                            assert_eq!(sound.pitch.is_sign_negative(), i == 8);
+                            assert_eq!(sound.position, sim.player.position);
+                            let DVec3 { x, y, z } = sound.position;
                             println!(
-                                "cue {label} world {key} {} {} {x:.6} {y:.6} {z:.6}",
-                                volume.to_bits(),
-                                pitch.to_bits(),
+                                "cue {label} entity {} {} {} {x:.6} {y:.6} {z:.6}",
+                                sound.key,
+                                sound.volume.to_bits(),
+                                sound.pitch.to_bits(),
                             );
                         }
                     }
                 }
             }
         }
+        {
+            let kind = WorldEntityKind::Fireball;
+            for seed in [1, 2, 3] {
+                for ahead in [false, true] {
+                    for hit in [false, true] {
+                        let mut sim = at_eye();
+                        let at = DVec3::new(6.375, 10.25, if ahead { 8.875 } else { 6.375 });
+                        for _ in 1..seed {
+                            sim.entities.spawn_extended(kind, DVec3::ZERO, DVec3::ZERO);
+                        }
+                        let id = sim.entities.spawn_extended(kind, at, DVec3::Z);
+                        assert_eq!(id, seed);
+                        for attack in 0..2 {
+                            if hit {
+                                sim.attack_actor(id, kind);
+                            }
+                            let label = format!("reflect.{seed}.{ahead}.{hit}.{attack}");
+                            assert!(sim.entity_sounds().is_empty());
+                            let events = std::mem::take(&mut sim.pending_world_sounds);
+                            assert_eq!(events.len(), if hit { 2 } else { 0 });
+                            if events.is_empty() {
+                                println!("cue {label} silent");
+                            }
+                            for event in events {
+                                let SimEvent::WorldSound {
+                                    key,
+                                    at: DVec3 { x, y, z },
+                                    volume,
+                                    pitch,
+                                } = event
+                                else {
+                                    panic!("unexpected reflection event: {event:?}");
+                                };
+                                println!(
+                                    "cue {label} world {key} {} {} {x:.6} {y:.6} {z:.6}",
+                                    volume.to_bits(),
+                                    pitch.to_bits(),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        {
+            for ahead in [false, true] {
+                let mut sim = at_eye();
+                let at = sim.player.eye() + DVec3::Z * if ahead { 1.25 } else { -2.0 };
+                sim.entities
+                    .spawn_extended(WorldEntityKind::Fireball, at, DVec3::ZERO);
+                let events = sim
+                    .step(InputFrame {
+                        attack_held: true,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                let keys: Vec<_> = events
+                    .into_iter()
+                    .filter_map(|event| match event {
+                        SimEvent::WorldSound {
+                            key,
+                            at: origin,
+                            volume: 1.0,
+                            pitch,
+                        } => {
+                            assert_eq!(origin, at);
+                            assert!((1.3..=1.7).contains(&pitch));
+                            Some(key)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    keys.as_slice(),
+                    if ahead {
+                        &["random.drr", "random.bow"][..]
+                    } else {
+                        &[]
+                    }
+                );
+            }
+        }
     }
 
     #[test]
-    fn projectile_audio_live_swat() {
-        for ahead in [false, true] {
+    fn melee_wear_crit_and_creative_vehicle_break() {
+        {
             let mut sim = at_eye();
-            let at = sim.player.eye() + DVec3::Z * if ahead { 1.25 } else { -2.0 };
-            sim.entities
-                .spawn_extended(WorldEntityKind::Fireball, at, DVec3::ZERO);
-            let events = sim
-                .step(InputFrame {
+            let kind = WorldEntityKind::Mob(MobSpecies::Cow);
+            let cow = sim
+                .entities
+                .spawn_extended(kind, DVec3::new(8.5, 11., 10.), DVec3::ZERO);
+            let sword = 16396;
+            let mut sword_props = bta_core::registry::ItemProperties::default();
+            sword_props.attack_damage = 4;
+            sword_props.max_damage = 64;
+            Arc::make_mut(&mut sim.registry)
+                .item_properties
+                .insert(sword, sword_props);
+            let zero_damage = 16666;
+            Arc::make_mut(&mut sim.registry)
+                .item_properties
+                .insert(zero_damage, Default::default());
+            sim.player.velocity.y = -0.08;
+            sim.inventory.slots[0] = Some(ItemStack::new(zero_damage, 1));
+            sim.attack_actor(cow, kind);
+            assert_eq!(
+                sim.entities.data_mut(cow).unwrap().get("Health"),
+                Some(&Tag::Short(10))
+            );
+
+            sim.inventory.slots[0] = Some(ItemStack::new(sword, 1));
+            sim.attack_actor(cow, kind);
+            assert_eq!(sim.inventory.held().unwrap().meta, 1);
+            assert_eq!(
+                sim.entities.data_mut(cow).unwrap().get("Health"),
+                Some(&Tag::Short(5))
+            );
+            sim.attack_actor(cow, kind);
+            assert_eq!(sim.inventory.held().unwrap().meta, 1);
+        }
+        {
+            for kind in [WorldEntityKind::Boat, WorldEntityKind::Minecart] {
+                let mut sim = at_eye();
+                sim.player.gamemode = crate::player::Gamemode::Creative;
+                let id = sim
+                    .entities
+                    .spawn_extended(kind, DVec3::new(8.5, 11.6, 10.), DVec3::ZERO);
+                let target = sim.actor_target(sim.target());
+                assert_eq!(target, Some((id, kind)));
+                sim.step(InputFrame {
                     attack_held: true,
                     ..Default::default()
                 })
                 .unwrap();
-            let keys: Vec<_> = events
-                .into_iter()
-                .filter_map(|event| match event {
-                    SimEvent::WorldSound {
-                        key,
-                        at: origin,
-                        volume: 1.0,
-                        pitch,
-                    } => {
-                        assert_eq!(origin, at);
-                        assert!((1.3..=1.7).contains(&pitch));
-                        Some(key)
-                    }
-                    _ => None,
-                })
-                .collect();
-            assert_eq!(
-                keys.as_slice(),
-                if ahead {
-                    &["random.drr", "random.bow"][..]
-                } else {
-                    &[]
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn entity_under_crosshair_suppresses_bridge_preview() {
-        let mut sim = at_eye();
-        sim.player.grounded = true;
-        sim.placement_rotation = Some([0., 60.]);
-        sim.inventory.slots[0] = Some(ItemStack::new(STONE, 2));
-        assert!(sim.easy_bridge_target().is_some());
-        sim.entities.spawn_extended(
-            WorldEntityKind::Mob(MobSpecies::Cow),
-            DVec3::new(8.5, 11., 10.),
-            DVec3::ZERO,
-        );
-        assert!(sim.actor_target(None).is_some());
-        assert_eq!(sim.easy_bridge_target(), None);
-    }
-
-    #[test]
-    fn entity_reach_and_margin_allow_nearby_edges_but_not_targets_behind_a_block() {
-        let mut sim = at_eye();
-        let kind = WorldEntityKind::Mob(MobSpecies::Cow);
-        let cow = sim
-            .entities
-            .spawn_extended(kind, DVec3::new(7.97, 11., 12.2), DVec3::ZERO);
-        assert_eq!(sim.actor_target(None), None);
-        sim.player.gamemode = crate::player::Gamemode::Creative;
-        assert_eq!(sim.actor_target(None), Some((cow, kind)));
-        sim.world
-            .set_block(BlockPos { x: 8, y: 11, z: 11 }, STONE, 0);
-        assert_eq!(sim.actor_target(sim.target()), None);
-    }
-
-    #[test]
-    fn butterflies_require_an_eligible_item_and_mounted_pigs_require_food() {
-        let mut sim = at_eye();
-        let kind = WorldEntityKind::Mob(MobSpecies::Butterfly);
-        let butterfly = sim
-            .entities
-            .spawn_extended(kind, DVec3::new(8.5, 11.4, 10.), DVec3::ZERO);
-        assert_eq!(sim.actor_target(None), None);
-        sim.inventory.slots[0] = Some(ItemStack::new(16519, 1));
-        assert_eq!(sim.actor_target(None), Some((butterfly, kind)));
-
-        let mut sim = at_eye();
-        let kind = WorldEntityKind::Mob(MobSpecies::Pig);
-        let pig = sim
-            .entities
-            .spawn_extended(kind, DVec3::new(8.5, 11., 10.), DVec3::ZERO);
-        sim.mounted = Some(pig);
-        for health in [10, 1] {
-            sim.entities
-                .data_mut(pig)
-                .unwrap()
-                .insert("Health".into(), Tag::Short(health));
-            for held in [None, Some(MUSHROOM_BROWN), Some(MUSHROOM_RED), Some(16400)] {
-                sim.inventory.slots[0] = held.map(|id| ItemStack::new(id, 1));
-                let feeds = health < 10 && matches!(held, Some(MUSHROOM_BROWN | MUSHROOM_RED));
-                assert_eq!(sim.actor_target(None), feeds.then_some((pig, kind)));
+                assert!(sim.entities.entity_position(id).is_none());
             }
-        }
-
-        let mut sim = at_eye();
-        let kind = WorldEntityKind::Boat;
-        let boat = sim
-            .entities
-            .spawn_extended(kind, DVec3::new(8.5, 11.5, 9.5), DVec3::ZERO);
-        sim.mounted = Some(boat);
-        assert_eq!(sim.actor_target(None), Some((boat, kind)));
-    }
-
-    #[test]
-    fn sword_wears_on_a_landed_hit_and_zero_damage_items_cannot_crit() {
-        let mut sim = at_eye();
-        let kind = WorldEntityKind::Mob(MobSpecies::Cow);
-        let cow = sim
-            .entities
-            .spawn_extended(kind, DVec3::new(8.5, 11., 10.), DVec3::ZERO);
-        let sword = 16396;
-        let mut sword_props = bta_core::registry::ItemProperties::default();
-        sword_props.attack_damage = 4;
-        sword_props.max_damage = 64;
-        Arc::make_mut(&mut sim.registry)
-            .item_properties
-            .insert(sword, sword_props);
-        let zero_damage = 16666;
-        Arc::make_mut(&mut sim.registry)
-            .item_properties
-            .insert(zero_damage, Default::default());
-        sim.player.velocity.y = -0.08;
-        sim.inventory.slots[0] = Some(ItemStack::new(zero_damage, 1));
-        sim.attack_actor(cow, kind);
-        assert_eq!(
-            sim.entities.data_mut(cow).unwrap().get("Health"),
-            Some(&Tag::Short(10))
-        );
-
-        sim.inventory.slots[0] = Some(ItemStack::new(sword, 1));
-        sim.attack_actor(cow, kind);
-        assert_eq!(sim.inventory.held().unwrap().meta, 1);
-        assert_eq!(
-            sim.entities.data_mut(cow).unwrap().get("Health"),
-            Some(&Tag::Short(5))
-        );
-        sim.attack_actor(cow, kind);
-        assert_eq!(sim.inventory.held().unwrap().meta, 1);
-    }
-
-    #[test]
-    fn painted_sheep_use_the_brush_color_and_charge_only_for_a_change() {
-        let mut sim = at_eye();
-        let kind = WorldEntityKind::Mob(MobSpecies::Sheep);
-        let sheep = sim.entities.spawn_extended(kind, DVec3::ZERO, DVec3::ZERO);
-        for creative in [false, true] {
-            sim.player.set_creative(creative);
-            for color in -1_i16..16 {
-                for old in [0, 15 - color.max(0)] {
-                    for wear in [0, 63, 64] {
-                        for sheared in [false, true] {
-                            let data = sim.entities.data_mut(sheep).unwrap();
-                            data.insert("Color".into(), Tag::Byte(old as i8));
-                            data.insert("Sheared".into(), Tag::Byte(i8::from(sheared)));
-                            let mut brush = ItemStack::new(PAINTBRUSH, 1);
-                            brush.meta = wear;
-                            brush.set_brush_color(u8::try_from(color).ok());
-                            sim.inventory.slots[0] = Some(brush);
-                            let handled = sim.use_actor(sheep, kind);
-                            let brush = sim.inventory.held().unwrap();
-                            let data = sim.entities.data_mut(sheep).unwrap();
-                            let next = data["Color"].clone();
-                            let Tag::Byte(next) = next else {
-                                unreachable!()
-                            };
-                            let next_wear = brush.meta & 127;
-                            let next_color = brush.brush_color().map_or(-1, i16::from);
-                            println!(
-                                "brush-case {creative} {color} {old} {wear} {sheared} {handled} {next} {next_wear} {next_color}"
-                            );
-                            assert_eq!(data["Sheared"], Tag::Byte(i8::from(sheared)));
-                            assert_eq!(handled, color >= 0 && old != 15 - color);
-                            assert_eq!(i16::from(next), if handled { 15 - color } else { old });
-                            assert_eq!(
-                                next_wear,
-                                wear + i16::from(handled && !creative && wear < 64)
-                            );
-                            assert_eq!(next_color, if handled && wear == 64 { -1 } else { color });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn a_creative_attack_reaches_and_breaks_a_vehicle() {
-        for kind in [WorldEntityKind::Boat, WorldEntityKind::Minecart] {
-            let mut sim = at_eye();
-            sim.player.gamemode = crate::player::Gamemode::Creative;
-            let id = sim
-                .entities
-                .spawn_extended(kind, DVec3::new(8.5, 11.6, 10.), DVec3::ZERO);
-            let target = sim.actor_target(sim.target());
-            assert_eq!(target, Some((id, kind)));
-            sim.step(InputFrame {
-                attack_held: true,
-                ..Default::default()
-            })
-            .unwrap();
-            assert!(sim.entities.entity_position(id).is_none());
         }
     }
 }

@@ -208,101 +208,99 @@ mod tests {
     use super::*;
 
     #[test]
-    fn blood_rain_selects_its_texture_and_reverses_scroll_at_the_same_tick() {
-        let mut frame = crate::Frame {
-            camera: crate::FrameCamera {
-                camera_pos: glam::DVec3::new(0.5, 64., 0.5),
-                ..Default::default()
-            },
-            world: crate::FrameWorld {
-                season: bta_world::SeasonState::new(6000),
-                partial_tick: 0.5,
-                ..Default::default()
-            },
-            effects: crate::FrameEffects {
-                animation_tick: Some(8),
-                weather: crate::WeatherState {
-                    precipitation: 1.,
-                    rain_curtain_strength: Some(0.6),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-        };
-        let height = |x, z| ((x, z) == (0, 0)).then_some(60);
-        let mut ordinary = vec![];
-        rain_columns(&mut ordinary, &frame, &height, &|_| 0xf0, &|_, _| false);
-        frame.effects.weather.blood_rain = true;
-        let mut blood = vec![];
-        rain_columns(&mut blood, &frame, &height, &|_| 0xf0, &|_, _| true);
-        assert_eq!(ordinary.len(), 12);
-        assert_eq!(blood.len(), 12);
-        let scroll = (8.5 / 32.) * (3. + 0.730_967_76);
-        for (normal, inverted) in ordinary.iter().zip(&blood) {
-            assert_eq!(normal.layer, misc::RAIN);
-            assert_eq!(inverted.layer, misc::BLOOD_RAIN);
-            assert_eq!(normal.color[3], 153);
-            assert_eq!(normal.color, inverted.color);
-            let base = normal.p[1] * 0.25;
-            assert!((normal.uv[1] - (base + scroll)).abs() < 1e-6);
-            assert!((inverted.uv[1] - (base - scroll)).abs() < 1e-6);
-        }
-    }
-
-    #[test]
-    fn rain_stops_at_the_column_height() {
-        let mut out = vec![];
-        let weather = crate::WeatherState {
-            precipitation: 1.,
-            ..Default::default()
-        };
-        // A roof at y = 100 over the camera column, open sky elsewhere.
-        let height = |x: i32, z: i32| Some(if (x, z) == (0, 0) { 100 } else { 60 });
-        rain_columns(
-            &mut out,
-            &crate::Frame {
+    fn weather_rain_and_lightning_geometry() {
+        {
+            let mut frame = crate::Frame {
                 camera: crate::FrameCamera {
                     camera_pos: glam::DVec3::new(0.5, 64., 0.5),
                     ..Default::default()
                 },
                 world: crate::FrameWorld {
-                    season: bta_world::SeasonState::new(0),
+                    season: bta_world::SeasonState::new(6000),
+                    partial_tick: 0.5,
                     ..Default::default()
                 },
                 effects: crate::FrameEffects {
-                    weather,
+                    animation_tick: Some(8),
+                    weather: crate::WeatherState {
+                        precipitation: 1.,
+                        rain_curtain_strength: Some(0.6),
+                        ..Default::default()
+                    },
                     ..Default::default()
                 },
-            },
-            &height,
-            &|_| 0xf0,
-            &|_, _| false,
-        );
-        assert!(!out.is_empty());
-        for quad in out.as_chunks::<6>().0 {
-            let c = quad
-                .iter()
-                .fold(Vec3::ZERO, |a, v| a + Vec3::from(v.p) / 6.);
-            if (0. ..1.).contains(&c.x) && (0. ..1.).contains(&c.z) {
-                let low = quad.iter().map(|v| v.p[1]).fold(f32::MAX, f32::min);
-                assert!(low >= 100., "rain inside the roofed column at {c:?}");
+            };
+            let height = |x, z| ((x, z) == (0, 0)).then_some(60);
+            let mut ordinary = vec![];
+            rain_columns(&mut ordinary, &frame, &height, &|_| 0xf0, &|_, _| false);
+            frame.effects.weather.blood_rain = true;
+            let mut blood = vec![];
+            rain_columns(&mut blood, &frame, &height, &|_| 0xf0, &|_, _| true);
+            assert_eq!(ordinary.len(), 12);
+            assert_eq!(blood.len(), 12);
+            let scroll = (8.5 / 32.) * (3. + 0.730_967_76);
+            for (normal, inverted) in ordinary.iter().zip(&blood) {
+                assert_eq!(normal.layer, misc::RAIN);
+                assert_eq!(inverted.layer, misc::BLOOD_RAIN);
+                assert_eq!(normal.color[3], 153);
+                assert_eq!(normal.color, inverted.color);
+                let base = normal.p[1] * 0.25;
+                assert!((normal.uv[1] - (base + scroll)).abs() < 1e-6);
+                assert!((inverted.uv[1] - (base - scroll)).abs() < 1e-6);
             }
         }
-    }
-
-    #[test]
-    fn lightning_is_deterministic() {
-        let bolt = LightningBolt {
-            pos: glam::DVec3::new(10., 64., 10.),
-            seed: 42,
-        };
-        let (mut a, mut b) = (vec![], vec![]);
-        lightning(&mut a, &bolt);
-        lightning(&mut b, &bolt);
-        assert!(!a.is_empty());
-        assert_eq!(
-            bytemuck::cast_slice::<_, u8>(&a),
-            bytemuck::cast_slice::<_, u8>(&b)
-        );
+        {
+            let mut out = vec![];
+            let weather = crate::WeatherState {
+                precipitation: 1.,
+                ..Default::default()
+            };
+            // A roof at y = 100 over the camera column, open sky elsewhere.
+            let height = |x: i32, z: i32| Some(if (x, z) == (0, 0) { 100 } else { 60 });
+            rain_columns(
+                &mut out,
+                &crate::Frame {
+                    camera: crate::FrameCamera {
+                        camera_pos: glam::DVec3::new(0.5, 64., 0.5),
+                        ..Default::default()
+                    },
+                    world: crate::FrameWorld {
+                        season: bta_world::SeasonState::new(0),
+                        ..Default::default()
+                    },
+                    effects: crate::FrameEffects {
+                        weather,
+                        ..Default::default()
+                    },
+                },
+                &height,
+                &|_| 0xf0,
+                &|_, _| false,
+            );
+            assert!(!out.is_empty());
+            for quad in out.as_chunks::<6>().0 {
+                let c = quad
+                    .iter()
+                    .fold(Vec3::ZERO, |a, v| a + Vec3::from(v.p) / 6.);
+                if (0. ..1.).contains(&c.x) && (0. ..1.).contains(&c.z) {
+                    let low = quad.iter().map(|v| v.p[1]).fold(f32::MAX, f32::min);
+                    assert!(low >= 100., "rain inside the roofed column at {c:?}");
+                }
+            }
+        }
+        {
+            let bolt = LightningBolt {
+                pos: glam::DVec3::new(10., 64., 10.),
+                seed: 42,
+            };
+            let (mut a, mut b) = (vec![], vec![]);
+            lightning(&mut a, &bolt);
+            lightning(&mut b, &bolt);
+            assert!(!a.is_empty());
+            assert_eq!(
+                bytemuck::cast_slice::<_, u8>(&a),
+                bytemuck::cast_slice::<_, u8>(&b)
+            );
+        }
     }
 }

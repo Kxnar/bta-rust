@@ -188,69 +188,67 @@ mod tests {
     use super::*;
 
     #[test]
-    fn carousel_geometry_at_1280x720_gui_scale_3() {
-        // 426x240 scaled: s = min(int(240 * 0.9 / 64), 3) = 3.
-        let l = picker_layout(426, 240, 3, 0);
-        assert_eq!(l.scale, 3);
-        let main = l.slots[0];
-        assert_eq!(
-            (main.index, main.rect, main.alpha),
-            (0, [117, 96, 48, 48], 1.0)
-        );
-        assert_eq!(l.title, [117, 148]);
-        assert_eq!(l.artist, [117, 160]);
-        // Next (Aztec) 30 px below the centre art, fading with distance.
-        let next = l.slots[1];
-        assert_eq!((next.index, next.rect), (1, [117, 174, 48, 48]));
-        assert!((next.alpha - 0.4125).abs() < 1e-6);
-        assert_eq!(l.slots[2].rect[1], 224);
-        assert!((l.slots[2].alpha - 0.1).abs() < 1e-6);
-        // Previous (wrapping to BurningSkull, 64x64 -> 192x192) above it.
-        let prev = l.slots.iter().find(|a| a.index == 35).unwrap();
-        assert_eq!(prev.rect, [117, 120 - 24 - 194, 192, 192]);
-        assert!(l.slots.iter().all(|a| a.alpha > 0.0 && a.alpha <= 1.0));
-        // Small windows clamp the scale by height.
-        assert_eq!(picker_layout(320, 120, 4, 0).scale, 1);
-        assert_eq!(picker_layout(1000, 1000, 2, 0).scale, 2);
-    }
-
-    #[test]
-    fn art_sheets_cover_every_art_type() {
-        let sheets = crate::gui::sheets::ART_SHEETS;
-        assert_eq!(sheets.len(), ART.len());
-        for (a, (name, rel, crop)) in ART.iter().zip(sheets) {
-            assert_eq!(*name, format!("art_{}", a.suffix));
-            assert_eq!(*rel, format!("art/{}.png", a.suffix));
-            assert_eq!(*crop, Some([0, 0, u32::from(a.width), u32::from(a.height)]));
+    fn painting_picker_geometry_sheets_and_input() {
+        {
+            // 426x240 scaled: s = min(int(240 * 0.9 / 64), 3) = 3.
+            let l = picker_layout(426, 240, 3, 0);
+            assert_eq!(l.scale, 3);
+            let main = l.slots[0];
+            assert_eq!(
+                (main.index, main.rect, main.alpha),
+                (0, [117, 96, 48, 48], 1.0)
+            );
+            assert_eq!(l.title, [117, 148]);
+            assert_eq!(l.artist, [117, 160]);
+            // Next (Aztec) 30 px below the centre art, fading with distance.
+            let next = l.slots[1];
+            assert_eq!((next.index, next.rect), (1, [117, 174, 48, 48]));
+            assert!((next.alpha - 0.4125).abs() < 1e-6);
+            assert_eq!(l.slots[2].rect[1], 224);
+            assert!((l.slots[2].alpha - 0.1).abs() < 1e-6);
+            // Previous (wrapping to BurningSkull, 64x64 -> 192x192) above it.
+            let prev = l.slots.iter().find(|a| a.index == 35).unwrap();
+            assert_eq!(prev.rect, [117, 120 - 24 - 194, 192, 192]);
+            assert!(l.slots.iter().all(|a| a.alpha > 0.0 && a.alpha <= 1.0));
+            // Small windows clamp the scale by height.
+            assert_eq!(picker_layout(320, 120, 4, 0).scale, 1);
+            assert_eq!(picker_layout(1000, 1000, 2, 0).scale, 2);
         }
-    }
-
-    #[test]
-    fn wheel_hover_and_click_select() {
-        let mut p = PaintingPicker { center: 0 };
-        p.wheel(-1.0);
-        assert_eq!(p.center, 1);
-        p.wheel(1.0);
-        p.wheel(1.0);
-        assert_eq!(p.center, 35);
-        p.wheel(0.0);
-        assert_eq!(p.center, 35);
-        for _ in 0..36 {
+        {
+            let sheets = crate::gui::sheets::ART_SHEETS;
+            assert_eq!(sheets.len(), ART.len());
+            for (a, (name, rel, crop)) in ART.iter().zip(sheets) {
+                assert_eq!(*name, format!("art_{}", a.suffix));
+                assert_eq!(*rel, format!("art/{}.png", a.suffix));
+                assert_eq!(*crop, Some([0, 0, u32::from(a.width), u32::from(a.height)]));
+            }
+        }
+        {
+            let mut p = PaintingPicker { center: 0 };
             p.wheel(-1.0);
-        }
-        assert_eq!(p.center, 35);
-        let l = picker_layout(426, 240, 3, 0);
-        // Strict interior for hover, inclusive edges for clicks.
-        assert_eq!(l.hovered([117.0, 100.0]), None);
-        assert_eq!(l.clicked([117.0, 100.0]), Some(0));
-        assert_eq!(l.hovered([140.0, 120.0]), Some(0));
-        assert_eq!(l.clicked([140.0, 200.0]), Some(1));
-        assert_eq!(l.clicked([10.0, 10.0]), None);
-        // Every art is reachable and centred with its own title.
-        for i in 0..36 {
-            let l = picker_layout(426, 240, 3, i);
-            assert_eq!(l.slots[0].index, i);
-            assert_eq!(l.clicked([140.0, 120.0]), Some(i));
+            assert_eq!(p.center, 1);
+            p.wheel(1.0);
+            p.wheel(1.0);
+            assert_eq!(p.center, 35);
+            p.wheel(0.0);
+            assert_eq!(p.center, 35);
+            for _ in 0..36 {
+                p.wheel(-1.0);
+            }
+            assert_eq!(p.center, 35);
+            let l = picker_layout(426, 240, 3, 0);
+            // Strict interior for hover, inclusive edges for clicks.
+            assert_eq!(l.hovered([117.0, 100.0]), None);
+            assert_eq!(l.clicked([117.0, 100.0]), Some(0));
+            assert_eq!(l.hovered([140.0, 120.0]), Some(0));
+            assert_eq!(l.clicked([140.0, 200.0]), Some(1));
+            assert_eq!(l.clicked([10.0, 10.0]), None);
+            // Every art is reachable and centred with its own title.
+            for i in 0..36 {
+                let l = picker_layout(426, 240, 3, i);
+                assert_eq!(l.slots[0].index, i);
+                assert_eq!(l.clicked([140.0, 120.0]), Some(i));
+            }
         }
     }
 }

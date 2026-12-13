@@ -239,62 +239,62 @@ mod tests {
 
     // MINE-06: unlike logs, disconnected leaves can be reached downhill.
     #[test]
-    fn treecapitator_descends_through_leaves_only_to_the_cut_height() {
-        let mut sim = Sim::new(World::new(887, WorldType::Empty)).unwrap();
-        sim.execute_command("/gamerule treecapitator true");
-        let base = BlockPos { x: 8, y: 11, z: 8 };
-        let leaf = |dx| BlockPos {
-            x: base.x + dx,
-            y: base.y + 3 - dx,
-            z: base.z,
-        };
-        for dy in 0..=2 {
-            sim.world.set_block(
-                BlockPos {
-                    y: base.y + dy,
-                    ..base
-                },
-                LOG_OAK,
-                0,
+    fn treecapitator_traversal_and_axe_break_order() {
+        {
+            let mut sim = Sim::new(World::new(887, WorldType::Empty)).unwrap();
+            sim.execute_command("/gamerule treecapitator true");
+            let base = BlockPos { x: 8, y: 11, z: 8 };
+            let leaf = |dx| BlockPos {
+                x: base.x + dx,
+                y: base.y + 3 - dx,
+                z: base.z,
+            };
+            for dy in 0..=2 {
+                sim.world.set_block(
+                    BlockPos {
+                        y: base.y + dy,
+                        ..base
+                    },
+                    LOG_OAK,
+                    0,
+                );
+            }
+            for dx in 1..=4 {
+                sim.world.set_block(leaf(dx), 290, 0);
+            }
+            sim.inventory.slots[0] = Some(ItemStack::new(TOOL_AXE_WOOD, 1));
+            assert!(sim.chop_tree(base, LOG_OAK, &mut Vec::new()));
+            assert_eq!(sim.inventory.held().unwrap().meta, 3);
+            for dx in 1..=3 {
+                assert_eq!(sim.world.block(leaf(dx)), AIR);
+            }
+            assert_eq!(sim.world.block(leaf(4)), 290);
+        }
+        {
+            let mut sim = Sim::new(World::new(887, WorldType::Empty)).unwrap();
+            sim.execute_command("/gamerule treecapitator true");
+            let base = BlockPos { x: 8, y: 11, z: 8 };
+            let upper = base.offset(Direction::Up);
+            let branch = upper.offset(Direction::East);
+            let farthest = branch.offset(Direction::East).offset(Direction::South);
+            for pos in [base, upper, branch, farthest] {
+                sim.world.set_block(pos, LOG_OAK, 4);
+            }
+            let mut axe = ItemStack::new(TOOL_AXE_WOOD, 1);
+            axe.meta = 64;
+            sim.inventory.slots[0] = Some(axe);
+            let mut events = Vec::new();
+            assert!(sim.chop_tree(base, LOG_OAK, &mut events));
+            assert_eq!(
+                events,
+                [SimEvent::BlockBroken {
+                    pos: farthest,
+                    id: LOG_OAK
+                }]
             );
+            assert_eq!(sim.world.block(farthest), AIR);
+            assert_eq!(sim.world.block(base), LOG_OAK);
+            assert!(sim.inventory.held().is_none());
         }
-        for dx in 1..=4 {
-            sim.world.set_block(leaf(dx), 290, 0);
-        }
-        sim.inventory.slots[0] = Some(ItemStack::new(TOOL_AXE_WOOD, 1));
-        assert!(sim.chop_tree(base, LOG_OAK, &mut Vec::new()));
-        assert_eq!(sim.inventory.held().unwrap().meta, 3);
-        for dx in 1..=3 {
-            assert_eq!(sim.world.block(leaf(dx)), AIR);
-        }
-        assert_eq!(sim.world.block(leaf(4)), 290);
-    }
-
-    #[test]
-    fn axe_breaks_on_the_farthest_branch_before_chopping_the_trunk() {
-        let mut sim = Sim::new(World::new(887, WorldType::Empty)).unwrap();
-        sim.execute_command("/gamerule treecapitator true");
-        let base = BlockPos { x: 8, y: 11, z: 8 };
-        let upper = base.offset(Direction::Up);
-        let branch = upper.offset(Direction::East);
-        let farthest = branch.offset(Direction::East).offset(Direction::South);
-        for pos in [base, upper, branch, farthest] {
-            sim.world.set_block(pos, LOG_OAK, 4);
-        }
-        let mut axe = ItemStack::new(TOOL_AXE_WOOD, 1);
-        axe.meta = 64;
-        sim.inventory.slots[0] = Some(axe);
-        let mut events = Vec::new();
-        assert!(sim.chop_tree(base, LOG_OAK, &mut events));
-        assert_eq!(
-            events,
-            [SimEvent::BlockBroken {
-                pos: farthest,
-                id: LOG_OAK
-            }]
-        );
-        assert_eq!(sim.world.block(farthest), AIR);
-        assert_eq!(sim.world.block(base), LOG_OAK);
-        assert!(sim.inventory.held().is_none());
     }
 }

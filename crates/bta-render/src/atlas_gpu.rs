@@ -1004,238 +1004,235 @@ mod tests {
     }
 
     #[test]
-    fn lightmap_weather_and_world_ramps_match_the_pinned_client() {
-        use super::{LightmapMode, WorldType, lightmap_mode};
-        use bta_world::{Sim, Weather, World};
+    fn lightmap_ramps_interpolation_and_brightness() {
+        {
+            use super::{LightmapMode, WorldType, lightmap_mode};
+            use bta_world::{Sim, Weather, World};
 
-        let config = crate::RendererConfig {
-            colorized_lightmap: true,
-            custom_lightmap: true,
-            ..Default::default()
-        };
-        for (kind, weather, ambient, min_light, expected) in [
-            (
-                WorldType::OverworldDefault,
-                Weather::Clear,
-                1.,
-                0.05,
-                0x97d3_38d7_4c22_3730,
-            ),
-            (
-                WorldType::OverworldDefault,
-                Weather::Rain,
-                0.75,
-                0.05,
-                0xfca3_a0e1_dc9e_00f8,
-            ),
-            (
-                WorldType::OverworldDefault,
-                Weather::Storm,
-                0.578125,
-                0.05,
-                0xca61_03dc_266e_b581,
-            ),
-            (
-                WorldType::OverworldHell,
-                Weather::Clear,
-                0.2,
-                0.05,
-                0xcec8_5045_166e_5bf2,
-            ),
-            (
-                WorldType::Nether,
-                Weather::Clear,
-                0.2,
-                0.15,
-                0x0d07_86f3_c62f_5fd1,
-            ),
-        ] {
-            let mut sim = Sim::new(World::new(77, kind)).unwrap();
-            sim.seasons.time = 6000;
-            sim.weather_manager.override_weather(weather, 1000, 1.);
+            let config = crate::RendererConfig {
+                colorized_lightmap: true,
+                custom_lightmap: true,
+                ..Default::default()
+            };
+            for (kind, weather, ambient, min_light, expected) in [
+                (
+                    WorldType::OverworldDefault,
+                    Weather::Clear,
+                    1.,
+                    0.05,
+                    0x97d3_38d7_4c22_3730,
+                ),
+                (
+                    WorldType::OverworldDefault,
+                    Weather::Rain,
+                    0.75,
+                    0.05,
+                    0xfca3_a0e1_dc9e_00f8,
+                ),
+                (
+                    WorldType::OverworldDefault,
+                    Weather::Storm,
+                    0.578125,
+                    0.05,
+                    0xca61_03dc_266e_b581,
+                ),
+                (
+                    WorldType::OverworldHell,
+                    Weather::Clear,
+                    0.2,
+                    0.05,
+                    0xcec8_5045_166e_5bf2,
+                ),
+                (
+                    WorldType::Nether,
+                    Weather::Clear,
+                    0.2,
+                    0.15,
+                    0x0d07_86f3_c62f_5fd1,
+                ),
+            ] {
+                let mut sim = Sim::new(World::new(77, kind)).unwrap();
+                sim.seasons.time = 6000;
+                sim.weather_manager.override_weather(weather, 1000, 1.);
+                let world = crate::FrameWorld::from_sim(&sim, 6, 0.5);
+                let effects = crate::FrameEffects::default();
+                assert_eq!(
+                    lightmap_mode(&world, &effects, &config, false),
+                    LightmapMode::Color { ambient, min_light }
+                );
+                assert_eq!(
+                    rgb_digest(&world_lightmap(None, ambient, 0.5, min_light)),
+                    expected,
+                    "{kind:?} {weather:?}",
+                );
+                if weather == Weather::Storm {
+                    let img = bta_assets::RgbaImage {
+                        width: 34,
+                        height: 32,
+                        rgba: (0..32)
+                            .flat_map(|y| {
+                                (0..34).flat_map(move |x| {
+                                    [
+                                        (x * 3 + y * 2) as u8,
+                                        (x + y * 5) as u8,
+                                        (x * 4 + y) as u8,
+                                        255,
+                                    ]
+                                })
+                            })
+                            .collect(),
+                    };
+                    assert_eq!(
+                        lightmap_mode(&world, &effects, &config, true),
+                        LightmapMode::Custom {
+                            ambient,
+                            dimension: 0
+                        }
+                    );
+                    assert_eq!(
+                        rgb_digest(&super::custom_lightmap(&img, ambient, 0.5)),
+                        0x3366_dc66_8277_1aa5
+                    );
+                }
+            }
+            for (brightness, expected) in [(0., 0xe691_4ed0_a600_733e), (1., 0xecd7_d2fa_b2e3_f252)]
+            {
+                assert_eq!(
+                    rgb_digest(&world_lightmap(None, 0.2, brightness, 0.15)),
+                    expected
+                );
+            }
+            let source = World::new(77, WorldType::Debug);
+            let world = crate::FrameWorld {
+                source: Some(&source),
+                ..Default::default()
+            };
+            assert_eq!(
+                lightmap_mode(
+                    &world,
+                    &crate::FrameEffects::default(),
+                    &crate::RendererConfig::default(),
+                    false
+                ),
+                LightmapMode::Gray {
+                    darkness: 0.,
+                    min_light: 1.
+                }
+            );
+            assert_eq!(world_lightmap(Some(0.), 1., 0., 1.), [[255; 4]; 256]);
+        }
+        {
+            use super::{LightmapMode, WorldType, lightmap_mode};
+            use bta_world::{InputFrame, Sim, Weather, World};
+
+            let mut sim = Sim::new(World::new(77, WorldType::OverworldDefault)).unwrap();
+            sim.weather_manager
+                .override_weather(Weather::Clear, 1000, 1.);
+            let darkness_at = |time| sim.sky_darkness_at(bta_world::SeasonState::new(time), 1.);
+            sim.seasons.time = (10000..10700)
+                .find(|&time| darkness_at(time) == 3 && darkness_at(time + 1) == 4)
+                .unwrap();
+            sim.step(InputFrame::default()).unwrap();
+            assert_eq!(sim.smoothed_sky_darkness(0.), 3.);
+            assert_eq!(sim.smoothed_sky_darkness(1.), 3.);
+            assert_eq!(sim.sky_darkness(1.), 4);
+            sim.step(InputFrame::default()).unwrap();
             let world = crate::FrameWorld::from_sim(&sim, 6, 0.5);
-            let effects = crate::FrameEffects::default();
+            let mut effects = crate::FrameEffects::default();
+            let config = crate::RendererConfig::default();
+            let mode = lightmap_mode(&world, &effects, &config, false);
+            let LightmapMode::Gray {
+                darkness,
+                min_light,
+            } = mode
+            else {
+                panic!("expected gray lightmap")
+            };
+            assert_eq!(darkness, 3.005);
+            assert_eq!(
+                rgb_digest(&world_lightmap(Some(darkness), 0., 0.5, min_light)),
+                0x4e9b_d893_9cd8_bb15
+            );
+            effects.photo_ortho = Some(crate::OrthoCamera::default());
             assert_eq!(
                 lightmap_mode(&world, &effects, &config, false),
-                LightmapMode::Color { ambient, min_light }
+                LightmapMode::Gray {
+                    darkness: 4.,
+                    min_light: 0.05
+                }
             );
             assert_eq!(
-                rgb_digest(&world_lightmap(None, ambient, 0.5, min_light)),
-                expected,
-                "{kind:?} {weather:?}",
+                rgb_digest(&world_lightmap(Some(4.), 0., 0.5, 0.05)),
+                0xe807_8c2d_7b25_3afa
             );
-            if weather == Weather::Storm {
-                let img = bta_assets::RgbaImage {
-                    width: 34,
-                    height: 32,
-                    rgba: (0..32)
-                        .flat_map(|y| {
-                            (0..34).flat_map(move |x| {
-                                [
-                                    (x * 3 + y * 2) as u8,
-                                    (x + y * 5) as u8,
-                                    (x * 4 + y) as u8,
-                                    255,
-                                ]
-                            })
-                        })
-                        .collect(),
-                };
-                assert_eq!(
-                    lightmap_mode(&world, &effects, &config, true),
-                    LightmapMode::Custom {
-                        ambient,
-                        dimension: 0
-                    }
-                );
-                assert_eq!(
-                    rgb_digest(&super::custom_lightmap(&img, ambient, 0.5)),
-                    0x3366_dc66_8277_1aa5
-                );
-            }
-        }
-        for (brightness, expected) in [(0., 0xe691_4ed0_a600_733e), (1., 0xecd7_d2fa_b2e3_f252)] {
+            effects.fullbright = true;
             assert_eq!(
-                rgb_digest(&world_lightmap(None, 0.2, brightness, 0.15)),
-                expected
+                lightmap_mode(&world, &effects, &config, true),
+                LightmapMode::Fullbright
             );
         }
-        let source = World::new(77, WorldType::Debug);
-        let world = crate::FrameWorld {
-            source: Some(&source),
-            ..Default::default()
-        };
-        assert_eq!(
-            lightmap_mode(
-                &world,
-                &crate::FrameEffects::default(),
-                &crate::RendererConfig::default(),
-                false
-            ),
-            LightmapMode::Gray {
-                darkness: 0.,
-                min_light: 1.
-            }
-        );
-        assert_eq!(world_lightmap(Some(0.), 1., 0., 1.), [[255; 4]; 256]);
+        {
+            let mut image = bta_assets::RgbaImage {
+                width: 4,
+                height: 32,
+                rgba: vec![0; 4 * 32 * 4],
+            };
+            image.rgba[4 * (4 * 7 + 2)] = 80;
+            image.rgba[4 * (4 * (16 + 5)) + 1] = 120;
+            let day = super::custom_lightmap(&image, 1., 0.);
+            assert_eq!(day[7 * 16 + 5], [80, 120, 0, 255]);
+            let night = super::custom_lightmap(&image, 0.2, 0.);
+            assert_eq!(night[7 * 16 + 5], [0, 120, 0, 255]);
+        }
+        {
+            let moody = world_lightmap(Some(0.), 1., 0., 0.05);
+            let default = world_lightmap(Some(0.), 1., 0.5, 0.05);
+            let bright = world_lightmap(Some(0.), 1., 1., 0.05);
+            // Mid-level block light (sky=0, block=8) shows clear Moody < Default < Bright ordering.
+            assert!(
+                moody[8][0] < default[8][0],
+                "{:?} vs {:?}",
+                moody[8],
+                default[8]
+            );
+            assert!(
+                default[8][0] < bright[8][0],
+                "{:?} vs {:?}",
+                default[8],
+                bright[8]
+            );
+            // Nether min_light=0.15 lifts dark cells above Overworld min_light=0.05.
+            let nether = world_lightmap(Some(0.), 1., 0.5, 0.15);
+            assert!(nether[0][0] > default[0][0]);
+        }
     }
 
     #[test]
-    fn lightmap_interpolates_the_previous_tick_and_photo_uses_the_discrete_value() {
-        use super::{LightmapMode, WorldType, lightmap_mode};
-        use bta_world::{InputFrame, Sim, Weather, World};
-
-        let mut sim = Sim::new(World::new(77, WorldType::OverworldDefault)).unwrap();
-        sim.weather_manager
-            .override_weather(Weather::Clear, 1000, 1.);
-        let darkness_at = |time| sim.sky_darkness_at(bta_world::SeasonState::new(time), 1.);
-        sim.seasons.time = (10000..10700)
-            .find(|&time| darkness_at(time) == 3 && darkness_at(time + 1) == 4)
-            .unwrap();
-        sim.step(InputFrame::default()).unwrap();
-        assert_eq!(sim.smoothed_sky_darkness(0.), 3.);
-        assert_eq!(sim.smoothed_sky_darkness(1.), 3.);
-        assert_eq!(sim.sky_darkness(1.), 4);
-        sim.step(InputFrame::default()).unwrap();
-        let world = crate::FrameWorld::from_sim(&sim, 6, 0.5);
-        let mut effects = crate::FrameEffects::default();
-        let config = crate::RendererConfig::default();
-        let mode = lightmap_mode(&world, &effects, &config, false);
-        let LightmapMode::Gray {
-            darkness,
-            min_light,
-        } = mode
-        else {
-            panic!("expected gray lightmap")
-        };
-        assert_eq!(darkness, 3.005);
-        assert_eq!(
-            rgb_digest(&world_lightmap(Some(darkness), 0., 0.5, min_light)),
-            0x4e9b_d893_9cd8_bb15
-        );
-        effects.photo_ortho = Some(crate::OrthoCamera::default());
-        assert_eq!(
-            lightmap_mode(&world, &effects, &config, false),
-            LightmapMode::Gray {
-                darkness: 4.,
-                min_light: 0.05
-            }
-        );
-        assert_eq!(
-            rgb_digest(&world_lightmap(Some(4.), 0., 0.5, 0.05)),
-            0xe807_8c2d_7b25_3afa
-        );
-        effects.fullbright = true;
-        assert_eq!(
-            lightmap_mode(&world, &effects, &config, true),
-            LightmapMode::Fullbright
-        );
-    }
-
-    #[test]
-    fn pack_lightmap_uses_separate_block_and_sky_rows() {
-        let mut image = bta_assets::RgbaImage {
-            width: 4,
-            height: 32,
-            rgba: vec![0; 4 * 32 * 4],
-        };
-        image.rgba[4 * (4 * 7 + 2)] = 80;
-        image.rgba[4 * (4 * (16 + 5)) + 1] = 120;
-        let day = super::custom_lightmap(&image, 1., 0.);
-        assert_eq!(day[7 * 16 + 5], [80, 120, 0, 255]);
-        let night = super::custom_lightmap(&image, 0.2, 0.);
-        assert_eq!(night[7 * 16 + 5], [0, 120, 0, 255]);
-    }
-
-    #[test]
-    fn moody_is_darker_than_default_and_bright_is_brighter() {
-        let moody = world_lightmap(Some(0.), 1., 0., 0.05);
-        let default = world_lightmap(Some(0.), 1., 0.5, 0.05);
-        let bright = world_lightmap(Some(0.), 1., 1., 0.05);
-        // Mid-level block light (sky=0, block=8) shows clear Moody < Default < Bright ordering.
-        assert!(
-            moody[8][0] < default[8][0],
-            "{:?} vs {:?}",
-            moody[8],
-            default[8]
-        );
-        assert!(
-            default[8][0] < bright[8][0],
-            "{:?} vs {:?}",
-            default[8],
-            bright[8]
-        );
-        // Nether min_light=0.15 lifts dark cells above Overworld min_light=0.05.
-        let nether = world_lightmap(Some(0.), 1., 0.5, 0.15);
-        assert!(nether[0][0] > default[0][0]);
-    }
-
-    #[test]
-    fn terrain_mip_generation_matches_java_pair_blends() {
-        let tile = [
-            [255, 0, 0, 255],
-            [0, 255, 0, 0],
-            [0, 0, 255, 255],
-            [0, 0, 255, 255],
-        ];
-        assert_eq!(
-            downsample(tile.as_flattened(), 2, false, blend_texels),
-            tile[0]
-        );
-        assert_eq!(
-            downsample(tile.as_flattened(), 2, true, blend_texels),
-            [50, 0, 204, 159],
-        );
-    }
-
-    #[test]
-    fn transparent_rgb_fill_stays_within_each_tile() {
-        let mut tiles = [[0; 1024]; 2];
-        tiles[0][4..8].copy_from_slice(&[0, 255, 0, 255]);
-        tiles[0][64..68].copy_from_slice(&[255, 0, 0, 255]);
-        fill_transparent_rgb(tiles.as_flattened_mut(), 1);
-        assert_eq!(&tiles[0][..4], &[255, 0, 0, 0]);
-        assert_eq!(&tiles[0][8..12], &[0; 4]);
-        assert_eq!(tiles[1], [0; 1024]);
+    fn terrain_mip_and_transparent_bleed() {
+        {
+            let tile = [
+                [255, 0, 0, 255],
+                [0, 255, 0, 0],
+                [0, 0, 255, 255],
+                [0, 0, 255, 255],
+            ];
+            assert_eq!(
+                downsample(tile.as_flattened(), 2, false, blend_texels),
+                tile[0]
+            );
+            assert_eq!(
+                downsample(tile.as_flattened(), 2, true, blend_texels),
+                [50, 0, 204, 159],
+            );
+        }
+        {
+            let mut tiles = [[0; 1024]; 2];
+            tiles[0][4..8].copy_from_slice(&[0, 255, 0, 255]);
+            tiles[0][64..68].copy_from_slice(&[255, 0, 0, 255]);
+            fill_transparent_rgb(tiles.as_flattened_mut(), 1);
+            assert_eq!(&tiles[0][..4], &[255, 0, 0, 0]);
+            assert_eq!(&tiles[0][8..12], &[0; 4]);
+            assert_eq!(tiles[1], [0; 1024]);
+        }
     }
 }

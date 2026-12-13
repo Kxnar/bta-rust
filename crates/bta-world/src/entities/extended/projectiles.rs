@@ -295,213 +295,211 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fireball_trail_straddles_each_projectile_step() {
-        use crate::sim::ParticleKind;
-        let mut world = World::new(17, crate::WorldType::Empty);
-        world.ensure_chunk(ChunkPos::default()).unwrap();
-        let mut player = crate::Player::new(DVec3::ZERO);
-        for speed in [1., 2.] {
-            let start = DVec3::new(1., 9., 5.);
-            let velocity = DVec3::X * speed;
-            let mut ball = Entity::new(2, WorldEntityKind::Fireball, start, velocity);
-            let mut effects = TickEffects::default();
-            for i in 0..5 {
-                assert!(tick_projectile(
-                    &mut ball,
-                    &world,
-                    &mut player,
-                    &[],
-                    &mut effects
-                ));
-                assert_eq!(effects.particles.len(), 3 * (i + 1));
-                let frame = &effects.particles[i * 3..];
-                for (j, flame) in frame[..2].iter().enumerate() {
-                    assert_eq!(
-                        flame.kind,
-                        ParticleKind::VentFlame {
-                            velocity: velocity * 0.05 - DVec3::Y * 0.1
-                        }
-                    );
-                    assert_eq!(
-                        flame.position,
-                        start + velocity * (i as f64 + j as f64 * 0.5)
-                    );
-                }
-                assert_eq!(frame[2].kind, ParticleKind::LargeSmoke);
-                assert_eq!(frame[2].position, ball.state.position);
-            }
-        }
-    }
-
-    #[test]
-    fn hostile_skeleton_arrow_uses_drag_gravity_and_hit_margin() {
-        let mut world = World::new(17, crate::WorldType::Flat);
-        world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
-        world.set_block(BlockPos { x: 5, y: 9, z: 5 }, crate::ids::TALLGRASS, 0);
-        let start = DVec3::new(5., 9., 5.95);
-        let motion = DVec3::new(0.6, 0., 0.);
-        let mut arrow = Entity::new(2, WorldEntityKind::Arrow, start, motion);
-        arrow.init_arrow_rotation();
-        arrow.original.insert("BtaRustOwner".into(), Tag::Long(1));
-        let mut player = crate::Player::new(DVec3::new(6.5, 7.7, 5.5));
-        let mut effects = TickEffects::default();
-        assert!(tick_projectile(
-            &mut arrow,
-            &world,
-            &mut player,
-            &[],
-            &mut effects
-        ));
-        assert_eq!(arrow.state.position, start + motion);
-        assert_eq!(arrow.state.yaw, 90.);
-        assert_eq!(
-            arrow.velocity,
-            motion * f64::from(0.99f32) - DVec3::Y * f64::from(0.03f32),
-        );
-        let before = player.health;
-        assert!(!tick_projectile(
-            &mut arrow,
-            &world,
-            &mut player,
-            &[],
-            &mut effects
-        ));
-        assert_eq!(player.health, before - 5);
-    }
-
-    #[test]
-    fn hostile_arrow_stops_at_wall_ahead_of_player() {
-        let mut world = World::new(17, crate::WorldType::Flat);
-        world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
-        world.set_block(BlockPos { x: 6, y: 9, z: 5 }, crate::ids::STONE, 0);
-        let mut arrow = Entity::new(
-            2,
-            WorldEntityKind::Arrow,
-            DVec3::new(5.7, 9.1, 5.5),
-            DVec3::X * 0.6,
-        );
-        arrow.original.insert("BtaRustOwner".into(), Tag::Long(1));
-        let mut player = crate::Player::new(DVec3::new(7., 7.7, 5.5));
-        let before = player.health;
-        assert!(!tick_projectile(
-            &mut arrow,
-            &world,
-            &mut player,
-            &[],
-            &mut TickEffects::default()
-        ));
-        assert_eq!(player.health, before);
-    }
-}
-
-#[cfg(test)]
-mod impact_audio_tests {
-    use super::*;
-
-    #[test]
-    fn impact_audio_against_the_player_requires_an_accepted_hit() {
-        let mut world = World::new(887, crate::WorldType::Empty);
-        world.ensure_chunk(ChunkPos::default()).unwrap();
-        let origin = DVec3::new(5.5, 10.25, 5.25);
-        for protected in [false, true] {
-            let mut player = crate::Player::new(DVec3::new(6.5, 10.0, origin.z));
-            if protected {
-                assert!(player.damage(5));
-            }
-            let mut arrow = Entity::new(2, WorldEntityKind::Arrow, origin, DVec3::X);
-            arrow.original.insert("BtaRustOwner".into(), Tag::Long(99));
-            let mut effects = TickEffects::default();
-            tick_projectile(&mut arrow, &world, &mut player, &[], &mut effects);
-            assert_eq!(effects.sounds.len(), usize::from(!protected));
-            if let Some(cue) = effects.sounds.first() {
-                assert_eq!(cue.key, "random.drr");
-                assert_eq!(cue.position, origin);
-            }
-        }
-    }
-
-    #[test]
-    fn impact_audio_follows_the_arrow_callback() {
-        for (name, kind) in [
-            ("normal", WorldEntityKind::Arrow),
-            ("gold", WorldEntityKind::GoldenArrow),
-            ("purple", WorldEntityKind::PurpleArrow),
-            ("flaming", WorldEntityKind::FlamingArrow),
-        ] {
-            for player_owned in [false, true] {
-                for diagonal in [false, true] {
-                    for outcome in ["wall", "accepted", "rejected"] {
-                        let mut world = World::new(887, crate::WorldType::Empty);
-                        world.ensure_chunk(ChunkPos::default()).unwrap();
-                        let mut entities = Entities::default();
-                        if outcome == "wall" {
-                            world.set_block(BlockPos { x: 6, y: 10, z: 5 }, crate::ids::STONE, 0);
-                        } else {
-                            entities.spawn(
-                                EntityKind::Passive(MobKind::Cow),
-                                DVec3::new(6.45, 9.8, 5.4),
-                                DVec3::ZERO,
-                            );
-                            if outcome == "rejected" {
-                                entities.list[0].hearts_flash = 20;
-                                entities.list[0].last_damage = i32::MAX;
-                            }
-                        }
-                        let pos = DVec3::new(5.5, 10.25, 5.25);
-                        let motion = if diagonal {
-                            DVec3::new(1., 0.25, 0.5)
-                        } else {
-                            DVec3::X
-                        };
-                        let arrow = entities.spawn_extended(kind, pos, motion);
-                        let e = entities.extra.last_mut().unwrap();
-                        e.rng = JavaRandom::new(887);
-                        e.original.insert(
-                            "BtaRustOwner".into(),
-                            Tag::Long(if player_owned { 0 } else { 99 }),
-                        );
-                        let mut player = crate::Player::new(DVec3::new(12., 10., 12.));
-                        entities.tick_extra(&mut world, &mut player, &Default::default(), false);
-                        let cues: Vec<_> = entities
-                            .sounds
-                            .iter()
-                            .filter(|sound| matches!(sound.key, "random.drr" | "random.fizz"))
-                            .collect();
-                        let label = format!("{name}.{player_owned}.{diagonal}.{outcome}");
-                        if cues.is_empty() {
-                            println!("arrow {label} silent");
-                        }
-                        for cue in &cues {
-                            println!(
-                                "arrow {label} {} {} {} {:.9} {:.9} {:.9}",
-                                cue.key,
-                                cue.volume.to_bits(),
-                                cue.pitch.to_bits(),
-                                cue.position.x,
-                                cue.position.y,
-                                cue.position.z
-                            );
-                        }
+    fn projectile_flight_collision_and_impact_audio() {
+        {
+            use crate::sim::ParticleKind;
+            let mut world = World::new(17, crate::WorldType::Empty);
+            world.ensure_chunk(ChunkPos::default()).unwrap();
+            let mut player = crate::Player::new(DVec3::ZERO);
+            for speed in [1., 2.] {
+                let start = DVec3::new(1., 9., 5.);
+                let velocity = DVec3::X * speed;
+                let mut ball = Entity::new(2, WorldEntityKind::Fireball, start, velocity);
+                let mut effects = TickEffects::default();
+                for i in 0..5 {
+                    assert!(tick_projectile(
+                        &mut ball,
+                        &world,
+                        &mut player,
+                        &[],
+                        &mut effects
+                    ));
+                    assert_eq!(effects.particles.len(), 3 * (i + 1));
+                    let frame = &effects.particles[i * 3..];
+                    for (j, flame) in frame[..2].iter().enumerate() {
                         assert_eq!(
-                            cues.iter()
-                                .filter(|sound| sound.key == "random.drr")
-                                .count(),
-                            usize::from(outcome != "rejected")
+                            flame.kind,
+                            ParticleKind::VentFlame {
+                                velocity: velocity * 0.05 - DVec3::Y * 0.1
+                            }
                         );
-                        entities.begin_tick();
-                        if entities.entity_position(arrow).is_some() {
+                        assert_eq!(
+                            flame.position,
+                            start + velocity * (i as f64 + j as f64 * 0.5)
+                        );
+                    }
+                    assert_eq!(frame[2].kind, ParticleKind::LargeSmoke);
+                    assert_eq!(frame[2].position, ball.state.position);
+                }
+            }
+        }
+        {
+            let mut world = World::new(17, crate::WorldType::Flat);
+            world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+            world.set_block(BlockPos { x: 5, y: 9, z: 5 }, crate::ids::TALLGRASS, 0);
+            let start = DVec3::new(5., 9., 5.95);
+            let motion = DVec3::new(0.6, 0., 0.);
+            let mut arrow = Entity::new(2, WorldEntityKind::Arrow, start, motion);
+            arrow.init_arrow_rotation();
+            arrow.original.insert("BtaRustOwner".into(), Tag::Long(1));
+            let mut player = crate::Player::new(DVec3::new(6.5, 7.7, 5.5));
+            let mut effects = TickEffects::default();
+            assert!(tick_projectile(
+                &mut arrow,
+                &world,
+                &mut player,
+                &[],
+                &mut effects
+            ));
+            assert_eq!(arrow.state.position, start + motion);
+            assert_eq!(arrow.state.yaw, 90.);
+            assert_eq!(
+                arrow.velocity,
+                motion * f64::from(0.99f32) - DVec3::Y * f64::from(0.03f32),
+            );
+            let before = player.health;
+            assert!(!tick_projectile(
+                &mut arrow,
+                &world,
+                &mut player,
+                &[],
+                &mut effects
+            ));
+            assert_eq!(player.health, before - 5);
+        }
+        {
+            let mut world = World::new(17, crate::WorldType::Flat);
+            world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+            world.set_block(BlockPos { x: 6, y: 9, z: 5 }, crate::ids::STONE, 0);
+            let mut arrow = Entity::new(
+                2,
+                WorldEntityKind::Arrow,
+                DVec3::new(5.7, 9.1, 5.5),
+                DVec3::X * 0.6,
+            );
+            arrow.original.insert("BtaRustOwner".into(), Tag::Long(1));
+            let mut player = crate::Player::new(DVec3::new(7., 7.7, 5.5));
+            let before = player.health;
+            assert!(!tick_projectile(
+                &mut arrow,
+                &world,
+                &mut player,
+                &[],
+                &mut TickEffects::default()
+            ));
+            assert_eq!(player.health, before);
+        }
+        {
+            let mut world = World::new(887, crate::WorldType::Empty);
+            world.ensure_chunk(ChunkPos::default()).unwrap();
+            let origin = DVec3::new(5.5, 10.25, 5.25);
+            for protected in [false, true] {
+                let mut player = crate::Player::new(DVec3::new(6.5, 10.0, origin.z));
+                if protected {
+                    assert!(player.damage(5));
+                }
+                let mut arrow = Entity::new(2, WorldEntityKind::Arrow, origin, DVec3::X);
+                arrow.original.insert("BtaRustOwner".into(), Tag::Long(99));
+                let mut effects = TickEffects::default();
+                tick_projectile(&mut arrow, &world, &mut player, &[], &mut effects);
+                assert_eq!(effects.sounds.len(), usize::from(!protected));
+                if let Some(cue) = effects.sounds.first() {
+                    assert_eq!(cue.key, "random.drr");
+                    assert_eq!(cue.position, origin);
+                }
+            }
+        }
+        {
+            for (name, kind) in [
+                ("normal", WorldEntityKind::Arrow),
+                ("gold", WorldEntityKind::GoldenArrow),
+                ("purple", WorldEntityKind::PurpleArrow),
+                ("flaming", WorldEntityKind::FlamingArrow),
+            ] {
+                for player_owned in [false, true] {
+                    for diagonal in [false, true] {
+                        for outcome in ["wall", "accepted", "rejected"] {
+                            let mut world = World::new(887, crate::WorldType::Empty);
+                            world.ensure_chunk(ChunkPos::default()).unwrap();
+                            let mut entities = Entities::default();
+                            if outcome == "wall" {
+                                world.set_block(
+                                    BlockPos { x: 6, y: 10, z: 5 },
+                                    crate::ids::STONE,
+                                    0,
+                                );
+                            } else {
+                                entities.spawn(
+                                    EntityKind::Passive(MobKind::Cow),
+                                    DVec3::new(6.45, 9.8, 5.4),
+                                    DVec3::ZERO,
+                                );
+                                if outcome == "rejected" {
+                                    entities.list[0].hearts_flash = 20;
+                                    entities.list[0].last_damage = i32::MAX;
+                                }
+                            }
+                            let pos = DVec3::new(5.5, 10.25, 5.25);
+                            let motion = if diagonal {
+                                DVec3::new(1., 0.25, 0.5)
+                            } else {
+                                DVec3::X
+                            };
+                            let arrow = entities.spawn_extended(kind, pos, motion);
+                            let e = entities.extra.last_mut().unwrap();
+                            e.rng = JavaRandom::new(887);
+                            e.original.insert(
+                                "BtaRustOwner".into(),
+                                Tag::Long(if player_owned { 0 } else { 99 }),
+                            );
+                            let mut player = crate::Player::new(DVec3::new(12., 10., 12.));
                             entities.tick_extra(
                                 &mut world,
                                 &mut player,
                                 &Default::default(),
                                 false,
                             );
-                            assert!(
-                                !entities
-                                    .sounds
-                                    .iter()
-                                    .any(|sound| sound.key == "random.drr")
+                            let cues: Vec<_> = entities
+                                .sounds
+                                .iter()
+                                .filter(|sound| matches!(sound.key, "random.drr" | "random.fizz"))
+                                .collect();
+                            let label = format!("{name}.{player_owned}.{diagonal}.{outcome}");
+                            if cues.is_empty() {
+                                println!("arrow {label} silent");
+                            }
+                            for cue in &cues {
+                                println!(
+                                    "arrow {label} {} {} {} {:.9} {:.9} {:.9}",
+                                    cue.key,
+                                    cue.volume.to_bits(),
+                                    cue.pitch.to_bits(),
+                                    cue.position.x,
+                                    cue.position.y,
+                                    cue.position.z
+                                );
+                            }
+                            assert_eq!(
+                                cues.iter()
+                                    .filter(|sound| sound.key == "random.drr")
+                                    .count(),
+                                usize::from(outcome != "rejected")
                             );
+                            entities.begin_tick();
+                            if entities.entity_position(arrow).is_some() {
+                                entities.tick_extra(
+                                    &mut world,
+                                    &mut player,
+                                    &Default::default(),
+                                    false,
+                                );
+                                assert!(
+                                    !entities
+                                        .sounds
+                                        .iter()
+                                        .any(|sound| sound.key == "random.drr")
+                                );
+                            }
                         }
                     }
                 }

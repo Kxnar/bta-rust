@@ -314,80 +314,76 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hotbar_edit_moves_dependent_hud_parts_until_independently_placed() {
-        let mut config = GameConfig::default();
-        let screen = [404.0, 244.0];
-        let before = Part::Hearts.bounds(&config, screen[0], screen[1]);
-        Part::Hotbar.nudge(&mut config, [12.0, -7.0]);
-        let moved = Part::Hearts.bounds(&config, screen[0], screen[1]);
-        assert_eq!(moved, [before[0] + 12.0, before[1] - 7.0, 81.0, 9.0]);
-        Part::Hearts.move_to(&mut config, screen, [2.0, 2.0]);
-        Part::Hotbar.nudge(&mut config, [10.0, 10.0]);
-        let restored = serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
-        assert_eq!(
-            Part::Hearts.bounds(&restored, 804.0, 484.0),
-            [2.0, 2.0, 81.0, 9.0]
-        );
-    }
-
-    #[test]
-    fn moved_chat_input_keeps_chat_attached_and_input_on_screen() {
-        let mut config = GameConfig::default();
-        Part::ChatInput.move_to(&mut config, [404.0, 244.0], [150.0, 140.0]);
-        let [x, y, width, _] = Part::ChatInput.bounds(&config, 404.0, 244.0);
-        assert!((x - 150.0).abs() < 0.01);
-        assert!((y - 140.0).abs() < 0.01);
-        assert_eq!(x + width, 402.0);
-        let [chat_x, chat_y, _, _] = Part::Chat.bounds(&config, 404.0, 244.0);
-        assert_eq!([chat_x, chat_y], [x, y - 124.0]);
-    }
-
-    #[test]
-    fn snapped_bars_stack_above_health_and_collapse_when_hidden() {
-        // HUD-04 / HUD-02: health -> vehicle -> oxygen -> fire -> acid chain.
-        let config = GameConfig::default();
-        let (w, h) = (404.0, 244.0);
-        let hearts = Part::Hearts.bounds(&config, w, h);
-        let mut live = Live::EDITOR;
-        assert_eq!(
-            Part::Vehicle.bounds_live(&config, w, h, &live)[1],
-            hearts[1] - 10.0
-        );
-        assert_eq!(
-            Part::Oxygen.bounds_live(&config, w, h, &live)[1],
-            hearts[1] - 20.0
-        );
-        // Oxygen sits above the left health bar, not at the right of the hotbar.
-        assert_eq!(Part::Oxygen.bounds_live(&config, w, h, &live)[0], hearts[0]);
-        // Without a vehicle the oxygen bar drops into its slot; without health too.
-        live.vehicle = false;
-        assert_eq!(
-            Part::Oxygen.bounds_live(&config, w, h, &live)[1],
-            hearts[1] - 10.0
-        );
-        live.hearts = false;
-        assert_eq!(Part::Oxygen.bounds_live(&config, w, h, &live)[1], hearts[1]);
-        live.oxygen = false;
-        assert_eq!(Part::Fire.bounds_live(&config, w, h, &live)[1], hearts[1]);
-    }
-
-    #[test]
-    fn armor_widgets_chain_leftwards_from_the_hotbar_corner() {
-        // HUD-01: boots at the hotbar's top-right, each next piece 12px left.
-        let config = GameConfig::default();
-        let (w, h) = (404.0, 244.0);
-        let [hx, hy, hw, _] = Part::Hotbar.bounds(&config, w, h);
-        let live = Live::EDITOR;
-        let at = |part: Part| part.bounds_live(&config, w, h, &live);
-        assert_eq!(at(Part::Boots), [hx + hw - 9.0, hy - 13.0, 9.0, 12.0]);
-        assert_eq!(at(Part::Leggings)[0], hx + hw - 21.0);
-        assert_eq!(at(Part::Chestplate)[0], hx + hw - 33.0);
-        assert_eq!(at(Part::Helmet)[0], hx + hw - 45.0);
-        let mut live = Live::EDITOR;
-        live.armor = [false, true, true, true];
-        assert_eq!(
-            Part::Leggings.bounds_live(&config, w, h, &live)[0],
-            hx + hw - 9.0
-        );
+    fn hud_layout_snapping_and_dependent_parts() {
+        {
+            let mut config = GameConfig::default();
+            let screen = [404.0, 244.0];
+            let before = Part::Hearts.bounds(&config, screen[0], screen[1]);
+            Part::Hotbar.nudge(&mut config, [12.0, -7.0]);
+            let moved = Part::Hearts.bounds(&config, screen[0], screen[1]);
+            assert_eq!(moved, [before[0] + 12.0, before[1] - 7.0, 81.0, 9.0]);
+            Part::Hearts.move_to(&mut config, screen, [2.0, 2.0]);
+            Part::Hotbar.nudge(&mut config, [10.0, 10.0]);
+            let restored = serde_json::from_slice(&serde_json::to_vec(&config).unwrap()).unwrap();
+            assert_eq!(
+                Part::Hearts.bounds(&restored, 804.0, 484.0),
+                [2.0, 2.0, 81.0, 9.0]
+            );
+        }
+        {
+            let mut config = GameConfig::default();
+            Part::ChatInput.move_to(&mut config, [404.0, 244.0], [150.0, 140.0]);
+            let [x, y, width, _] = Part::ChatInput.bounds(&config, 404.0, 244.0);
+            assert!((x - 150.0).abs() < 0.01);
+            assert!((y - 140.0).abs() < 0.01);
+            assert_eq!(x + width, 402.0);
+            let [chat_x, chat_y, _, _] = Part::Chat.bounds(&config, 404.0, 244.0);
+            assert_eq!([chat_x, chat_y], [x, y - 124.0]);
+        }
+        {
+            // HUD-04 / HUD-02: health -> vehicle -> oxygen -> fire -> acid chain.
+            let config = GameConfig::default();
+            let (w, h) = (404.0, 244.0);
+            let hearts = Part::Hearts.bounds(&config, w, h);
+            let mut live = Live::EDITOR;
+            assert_eq!(
+                Part::Vehicle.bounds_live(&config, w, h, &live)[1],
+                hearts[1] - 10.0
+            );
+            assert_eq!(
+                Part::Oxygen.bounds_live(&config, w, h, &live)[1],
+                hearts[1] - 20.0
+            );
+            // Oxygen sits above the left health bar, not at the right of the hotbar.
+            assert_eq!(Part::Oxygen.bounds_live(&config, w, h, &live)[0], hearts[0]);
+            // Without a vehicle the oxygen bar drops into its slot; without health too.
+            live.vehicle = false;
+            assert_eq!(
+                Part::Oxygen.bounds_live(&config, w, h, &live)[1],
+                hearts[1] - 10.0
+            );
+            live.hearts = false;
+            assert_eq!(Part::Oxygen.bounds_live(&config, w, h, &live)[1], hearts[1]);
+            live.oxygen = false;
+            assert_eq!(Part::Fire.bounds_live(&config, w, h, &live)[1], hearts[1]);
+        }
+        {
+            // HUD-01: boots at the hotbar's top-right, each next piece 12px left.
+            let config = GameConfig::default();
+            let (w, h) = (404.0, 244.0);
+            let [hx, hy, hw, _] = Part::Hotbar.bounds(&config, w, h);
+            let live = Live::EDITOR;
+            let at = |part: Part| part.bounds_live(&config, w, h, &live);
+            assert_eq!(at(Part::Boots), [hx + hw - 9.0, hy - 13.0, 9.0, 12.0]);
+            assert_eq!(at(Part::Leggings)[0], hx + hw - 21.0);
+            assert_eq!(at(Part::Chestplate)[0], hx + hw - 33.0);
+            assert_eq!(at(Part::Helmet)[0], hx + hw - 45.0);
+            let mut live = Live::EDITOR;
+            live.armor = [false, true, true, true];
+            assert_eq!(
+                Part::Leggings.bounds_live(&config, w, h, &live)[0],
+                hx + hw - 9.0
+            );
+        }
     }
 }

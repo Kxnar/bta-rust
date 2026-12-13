@@ -624,46 +624,45 @@ mod click_tests {
     use super::*;
 
     #[test]
-    fn fresh_clicks_share_the_repeat_clock_and_held_attack_wins() {
-        let mut clock = 10_004;
-        assert_eq!(
-            click_actions(&mut clock, false, false, true, true, true),
-            (AttackClick::Inactive, false)
-        );
-        assert_eq!(
-            click_actions(&mut clock, true, false, true, true, true),
-            (AttackClick::Any, false)
-        );
-        for _ in 0..3 {
+    fn session_click_repeat_and_initial_autosave() {
+        {
+            let mut clock = 10_004;
             assert_eq!(
                 click_actions(&mut clock, false, false, true, true, true),
                 (AttackClick::Inactive, false)
             );
+            assert_eq!(
+                click_actions(&mut clock, true, false, true, true, true),
+                (AttackClick::Any, false)
+            );
+            for _ in 0..3 {
+                assert_eq!(
+                    click_actions(&mut clock, false, false, true, true, true),
+                    (AttackClick::Inactive, false)
+                );
+            }
+            assert_eq!(
+                click_actions(&mut clock, false, false, true, true, false),
+                (AttackClick::Tile, false)
+            );
+            assert_eq!(
+                click_actions(&mut clock, false, true, true, true, true),
+                (AttackClick::Inactive, true)
+            );
+            assert_eq!(
+                click_actions(&mut clock, false, false, true, false, true),
+                (AttackClick::Inactive, false)
+            );
         }
-        assert_eq!(
-            click_actions(&mut clock, false, false, true, true, false),
-            (AttackClick::Tile, false)
-        );
-        assert_eq!(
-            click_actions(&mut clock, false, true, true, true, true),
-            (AttackClick::Inactive, true)
-        );
-        assert_eq!(
-            click_actions(&mut clock, false, false, true, false, true),
-            (AttackClick::Inactive, false)
-        );
+        {
+            use super::autosave_due;
+            assert!(autosave_due(0, 100));
+            assert!(!autosave_due(1, 100) && !autosave_due(99, 100));
+            assert!(autosave_due(100, 100));
+            assert!(!autosave_due(0, 0), "the timer is off");
+        }
     }
 }
 
 #[cfg(test)]
-mod tests {
-    /// SAVE-10: `World.tick` tests the runtime before advancing it.
-    #[test]
-    fn the_first_tick_autosaves() {
-        use super::autosave_due;
-        assert!(autosave_due(0, 100));
-        assert!(!autosave_due(1, 100) && !autosave_due(99, 100));
-        assert!(autosave_due(100, 100));
-        assert!(!autosave_due(0, 0), "the timer is off");
-    }
-}
+mod tests {}

@@ -683,89 +683,91 @@ mod tests {
     }
 
     #[test]
-    fn shaped_and_shapeless_grids_match_anywhere() {
-        let reg = registry();
-        let book = RecipeBook::build(&reg);
-        assert_eq!(book.category(Category::Crafting).len(), 2);
-        assert_eq!(book.category(Category::Furnace).len(), 1);
-        let mut grid = [None; 9];
-        grid[2] = Some(ItemStack::new(1, 3));
-        grid[5] = Some(ItemStack::new(1, 1));
-        let (i, out) = book.match_grid(&grid).expect("sticks");
-        assert_eq!((out.id, out.count), (2, 4));
-        assert_eq!(book.craft(i, &mut grid), Some(ItemStack::new(2, 4)));
-        assert_eq!(grid[2], Some(ItemStack::new(1, 2)));
-        assert_eq!(grid[5], None);
-        // A stray item breaks the shape.
-        let mut grid = [None; 9];
-        grid[0] = Some(ItemStack::new(1, 1));
-        grid[3] = Some(ItemStack::new(1, 1));
-        grid[8] = Some(ItemStack::new(5, 1));
-        assert!(book.match_grid(&grid).is_none());
-        // Shapeless in any order.
-        let mut grid = [None; 9];
-        grid[7] = Some(ItemStack::new(2, 1));
-        grid[1] = Some(ItemStack::new(5, 1));
-        assert_eq!(book.match_grid(&grid).map(|m| m.1.id), Some(3));
-        assert_eq!(
-            book.smelt(Category::Furnace, ItemStack::new(3, 1))
-                .map(|s| s.1.id),
-            Some(4)
-        );
-        assert_eq!(
-            book.entries
-                .iter()
-                .filter(|e| e.output.is_some_and(|s| s.id == 4))
-                .count(),
-            1
-        );
-        assert_eq!(
-            book.entries.iter().filter(|e| e.ids.contains(&1)).count(),
-            1
-        );
-        assert_eq!(
-            bta_world::inventory::Furnace::fuel_ticks(&reg, ItemStack::new(5, 1)),
-            1600
-        );
-    }
-
-    /// Against the prepared BTA 8.0.1 registry when a local cache exists.
-    #[test]
-    fn real_registry_categories_and_matching() {
-        let Some(dir) = bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
-        else {
-            return;
-        };
-        let Ok(text) = std::fs::read_to_string(dir.join("registry.json")) else {
-            return;
-        };
-        let reg: RegistryBundle = serde_json::from_str(&text).unwrap();
-        let book = RecipeBook::build(&reg);
-        let counts: Vec<usize> = [
-            Category::Crafting,
-            Category::Furnace,
-            Category::Blast,
-            Category::Trommel,
-        ]
-        .iter()
-        .map(|&c| book.category(c).len())
-        .collect();
-        assert_eq!(counts, [594, 27, 60, 9]);
-        assert_eq!(book.entries.len(), 690);
-        // One oak log anywhere in a 2x2 grid makes planks.
-        let log = reg
-            .blocks
+    fn recipe_matching_and_registry_categories() {
+        {
+            let reg = registry();
+            let book = RecipeBook::build(&reg);
+            assert_eq!(book.category(Category::Crafting).len(), 2);
+            assert_eq!(book.category(Category::Furnace).len(), 1);
+            let mut grid = [None; 9];
+            grid[2] = Some(ItemStack::new(1, 3));
+            grid[5] = Some(ItemStack::new(1, 1));
+            let (i, out) = book.match_grid(&grid).expect("sticks");
+            assert_eq!((out.id, out.count), (2, 4));
+            assert_eq!(book.craft(i, &mut grid), Some(ItemStack::new(2, 4)));
+            assert_eq!(grid[2], Some(ItemStack::new(1, 2)));
+            assert_eq!(grid[5], None);
+            // A stray item breaks the shape.
+            let mut grid = [None; 9];
+            grid[0] = Some(ItemStack::new(1, 1));
+            grid[3] = Some(ItemStack::new(1, 1));
+            grid[8] = Some(ItemStack::new(5, 1));
+            assert!(book.match_grid(&grid).is_none());
+            // Shapeless in any order.
+            let mut grid = [None; 9];
+            grid[7] = Some(ItemStack::new(2, 1));
+            grid[1] = Some(ItemStack::new(5, 1));
+            assert_eq!(book.match_grid(&grid).map(|m| m.1.id), Some(3));
+            assert_eq!(
+                book.smelt(Category::Furnace, ItemStack::new(3, 1))
+                    .map(|s| s.1.id),
+                Some(4)
+            );
+            assert_eq!(
+                book.entries
+                    .iter()
+                    .filter(|e| e.output.is_some_and(|s| s.id == 4))
+                    .count(),
+                1
+            );
+            assert_eq!(
+                book.entries.iter().filter(|e| e.ids.contains(&1)).count(),
+                1
+            );
+            assert_eq!(
+                bta_world::inventory::Furnace::fuel_ticks(&reg, ItemStack::new(5, 1)),
+                1600
+            );
+        }
+        {
+            let Some(dir) =
+                bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
+            else {
+                return;
+            };
+            let Ok(text) = std::fs::read_to_string(dir.join("registry.json")) else {
+                return;
+            };
+            let reg: RegistryBundle = serde_json::from_str(&text).unwrap();
+            let book = RecipeBook::build(&reg);
+            let counts: Vec<usize> = [
+                Category::Crafting,
+                Category::Furnace,
+                Category::Blast,
+                Category::Trommel,
+            ]
             .iter()
-            .find(|b| b.namespace_id == "minecraft:block/log_oak")
-            .map(|b| block_item(&reg, b.id))
-            .unwrap();
-        let mut grid = [None; 9];
-        grid[4] = Some(ItemStack::new(log, 1));
-        let (_, out) = book.match_grid(&grid).expect("planks");
-        assert_eq!(out.count, 4);
-        assert!(
-            book.trommel(book.entries[book.category(Category::Trommel)[0]].inputs[0].options[0])
+            .map(|&c| book.category(c).len())
+            .collect();
+            assert_eq!(counts, [594, 27, 60, 9]);
+            assert_eq!(book.entries.len(), 690);
+            // One oak log anywhere in a 2x2 grid makes planks.
+            let log = reg
+                .blocks
+                .iter()
+                .find(|b| b.namespace_id == "minecraft:block/log_oak")
+                .map(|b| block_item(&reg, b.id))
+                .unwrap();
+            let mut grid = [None; 9];
+            grid[4] = Some(ItemStack::new(log, 1));
+            let (_, out) = book.match_grid(&grid).expect("planks");
+            assert_eq!(out.count, 4);
+            assert!(
+                book.trommel(
+                    book.entries[book.category(Category::Trommel)[0]].inputs[0].options[0]
+                )
                 .is_some()
-        );
+            );
+        }
     }
 }

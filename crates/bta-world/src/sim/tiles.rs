@@ -945,61 +945,61 @@ mod trommel_tests {
     use super::*;
 
     #[test]
-    fn seeded_trommel_slime_and_item_exit_or_fall_back_at_a_wall() {
-        for blocked in [false, true] {
+    fn trommel_output_merging_and_slime_rolls() {
+        {
+            for blocked in [false, true] {
+                let mut sim = Sim::new(World::new(845231, WorldType::Empty)).unwrap();
+                let pos = BlockPos { x: 8, y: 11, z: 8 };
+                sim.world.ensure_chunk(pos.chunk()).unwrap();
+                sim.world.set_block(pos, TROMMEL_IDLE, 2);
+                if blocked {
+                    sim.world.set_block(pos.offset(Direction::West), STONE, 0);
+                }
+                sim.machine_rng
+                    .tile(Some((sim.dimension, pos)))
+                    .set_seed(2817);
+                sim.eject_trommel(Some(pos), Some(ItemStack::new(16514, 3)));
+                let item = sim
+                    .entities
+                    .render_states()
+                    .find(|s| matches!(s.kind, EntityKind::Dropped(_)))
+                    .unwrap();
+                let slime = sim
+                    .extended_entities()
+                    .find(|s| {
+                        s.pose.kind == entities::WorldEntityKind::Mob(entities::MobSpecies::Slime)
+                    })
+                    .unwrap();
+                assert_eq!(slime.health, Some(1));
+                if blocked {
+                    assert!((item.position.x - 8.5).abs() <= 0.35);
+                    assert_eq!(slime.pose.position, DVec3::new(8.125, 12., 8.125));
+                } else {
+                    assert_eq!(item.position, DVec3::new(8., 11.5, 8.5));
+                    assert_eq!(slime.pose.position, DVec3::new(7.5, 11.5, 8.5));
+                }
+                let expected = DVec3::new(if blocked { 0.0322 } else { -0.7178 }, 0.2111, 0.0877);
+                assert!((slime.velocity - expected).abs().max_element() < 0.00005);
+            }
+        }
+        {
             let mut sim = Sim::new(World::new(845231, WorldType::Empty)).unwrap();
             let pos = BlockPos { x: 8, y: 11, z: 8 };
             sim.world.ensure_chunk(pos.chunk()).unwrap();
             sim.world.set_block(pos, TROMMEL_IDLE, 2);
-            if blocked {
-                sim.world.set_block(pos.offset(Direction::West), STONE, 0);
-            }
+            let chest = pos.offset(Direction::West);
+            sim.world.set_block(chest, CHEST_PLANKS_OAK, 2);
+            let mut slots = [None; 27];
+            slots[5] = Some(ItemStack::new(16514, 5));
+            sim.world.set_container(chest, Container::Chest(slots));
             sim.machine_rng
                 .tile(Some((sim.dimension, pos)))
                 .set_seed(2817);
             sim.eject_trommel(Some(pos), Some(ItemStack::new(16514, 3)));
-            let item = sim
-                .entities
-                .render_states()
-                .find(|s| matches!(s.kind, EntityKind::Dropped(_)))
-                .unwrap();
-            let slime = sim
-                .extended_entities()
-                .find(|s| {
-                    s.pose.kind == entities::WorldEntityKind::Mob(entities::MobSpecies::Slime)
-                })
-                .unwrap();
-            assert_eq!(slime.health, Some(1));
-            if blocked {
-                assert!((item.position.x - 8.5).abs() <= 0.35);
-                assert_eq!(slime.pose.position, DVec3::new(8.125, 12., 8.125));
-            } else {
-                assert_eq!(item.position, DVec3::new(8., 11.5, 8.5));
-                assert_eq!(slime.pose.position, DVec3::new(7.5, 11.5, 8.5));
-            }
-            let expected = DVec3::new(if blocked { 0.0322 } else { -0.7178 }, 0.2111, 0.0877);
-            assert!((slime.velocity - expected).abs().max_element() < 0.00005);
+            slots[5] = Some(ItemStack::new(16514, 9));
+            assert_eq!(sim.world.container(chest), Some(Container::Chest(slots)));
+            assert!(sim.extended_entities().next().is_none());
         }
-    }
-
-    #[test]
-    fn trommel_merges_before_empty_slots_and_returns_before_slime_roll() {
-        let mut sim = Sim::new(World::new(845231, WorldType::Empty)).unwrap();
-        let pos = BlockPos { x: 8, y: 11, z: 8 };
-        sim.world.ensure_chunk(pos.chunk()).unwrap();
-        sim.world.set_block(pos, TROMMEL_IDLE, 2);
-        let chest = pos.offset(Direction::West);
-        sim.world.set_block(chest, CHEST_PLANKS_OAK, 2);
-        let mut slots = [None; 27];
-        slots[5] = Some(ItemStack::new(16514, 5));
-        sim.world.set_container(chest, Container::Chest(slots));
-        sim.machine_rng
-            .tile(Some((sim.dimension, pos)))
-            .set_seed(2817);
-        sim.eject_trommel(Some(pos), Some(ItemStack::new(16514, 3)));
-        slots[5] = Some(ItemStack::new(16514, 9));
-        assert_eq!(sim.world.container(chest), Some(Container::Chest(slots)));
-        assert!(sim.extended_entities().next().is_none());
     }
 }
 

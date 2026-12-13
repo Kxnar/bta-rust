@@ -140,22 +140,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sign_picture_cards_match_java_mouse_edges_and_wrap() {
-        for (wall, y) in [(false, 75.), (true, 102.)] {
-            let [(x, top, previous), (right, _, next)] = cards(213., wall, 0);
-            assert_eq!((x, top, previous, right, next), (69., y, 44, 285., 1));
-            assert!(!over_card([69., y + 73.], x, y, 72.));
-            assert!(over_card([69., y + 72.], x, y, 72.));
-            assert!(!over_card([69., y + 72.], x, y, 36.));
-            assert!(over_card([357., y], right, y, 72.));
-            assert_eq!(cards(213., wall, 44)[1].2, 0);
+    fn sign_edit_cards_and_character_filtering() {
+        {
+            for (wall, y) in [(false, 75.), (true, 102.)] {
+                let [(x, top, previous), (right, _, next)] = cards(213., wall, 0);
+                assert_eq!((x, top, previous, right, next), (69., y, 44, 285., 1));
+                assert!(!over_card([69., y + 73.], x, y, 72.));
+                assert!(over_card([69., y + 72.], x, y, 72.));
+                assert!(!over_card([69., y + 72.], x, y, 36.));
+                assert!(over_card([357., y], right, y, 72.));
+                assert_eq!(cards(213., wall, 44)[1].2, 0);
+            }
         }
-    }
-
-    #[test]
-    fn sign_filters_net_characters_before_applying_line_limit() {
-        let mut line = String::from("123456789012");
-        append_sign_text(&mut line, "\t\u{7f}\u{80}\u{200b}\u{e000}\u{378}😀é中!x");
-        assert_eq!(line, "123456789012é中!");
+        {
+            let mut line = String::from("123456789012");
+            append_sign_text(&mut line, "\t\u{7f}\u{80}\u{200b}\u{e000}\u{378}😀é中!x");
+            assert_eq!(line, "123456789012é中!");
+        }
     }
 }

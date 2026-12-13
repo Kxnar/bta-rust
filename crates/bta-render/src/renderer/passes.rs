@@ -426,21 +426,21 @@ mod overlay_tests {
     use super::*;
 
     #[test]
-    fn water_overlay_uses_native_uv_order_and_darkened_sky() {
-        assert_eq!(underwater_uv([0., 0.]), [4., 0., 0., 4.]);
-        assert_eq!(underwater_uv([64., 32.]), [3., 0.5, -1., 4.5]);
-        assert_eq!(underwater_uv([-64., -32.]), [5., -0.5, 1., 3.5]);
-        // Java ChunkSection gets level 4 from sky 15 minus skylightSubtracted 11.
-        assert_eq!(underwater_tint(0xf0, 11, true, false, false), 32);
-        assert_eq!(underwater_tint(0xf0, 0, true, false, false), 255);
-        assert_eq!(underwater_tint(0xf8, 11, true, false, false), 66);
-        assert_eq!(underwater_tint(0xf0, 0, false, true, false), 38);
-        assert_eq!(underwater_tint(0, 15, true, false, true), 255);
-    }
-
-    #[test]
-    fn partial_portal_intensity_is_fourth_power() {
-        assert_eq!(portal_opacity(0.5), 0.25);
-        assert_eq!(portal_opacity(1.), 1.);
+    fn water_and_portal_screen_overlays() {
+        {
+            assert_eq!(underwater_uv([0., 0.]), [4., 0., 0., 4.]);
+            assert_eq!(underwater_uv([64., 32.]), [3., 0.5, -1., 4.5]);
+            assert_eq!(underwater_uv([-64., -32.]), [5., -0.5, 1., 3.5]);
+            // Java ChunkSection gets level 4 from sky 15 minus skylightSubtracted 11.
+            assert_eq!(underwater_tint(0xf0, 11, true, false, false), 32);
+            assert_eq!(underwater_tint(0xf0, 0, true, false, false), 255);
+            assert_eq!(underwater_tint(0xf8, 11, true, false, false), 66);
+            assert_eq!(underwater_tint(0xf0, 0, false, true, false), 38);
+            assert_eq!(underwater_tint(0, 15, true, false, true), 255);
+        }
+        {
+            assert_eq!(portal_opacity(0.5), 0.25);
+            assert_eq!(portal_opacity(1.), 1.);
+        }
     }
 }

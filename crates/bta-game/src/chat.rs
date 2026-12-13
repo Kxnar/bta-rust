@@ -1384,296 +1384,595 @@ mod tests {
 
     // CMD-04 and CMD-07: singleplayer selectors resolve before mutating the world.
     #[test]
-    fn teleport_and_kill_local_targets() {
-        let mut sim = Sim::new(World::new(77, WorldType::Empty)).unwrap();
-        let p = sim.player.position;
-        assert_eq!(
-            execute("/tp @a #1d 80f ~", "Steve", &mut sim).commands,
-            [InputCommand::Teleport([p.x + 1., 80., p.z])]
-        );
-        assert_eq!(
-            execute("/teleport Steve @s", "Steve", &mut sim).commands,
-            [InputCommand::Teleport(p.to_array())]
-        );
-        for bad in [
-            "/tp Alex ~ ~ ~",
-            "/tp @s @a",
-            "/tp @s NaN 1 2",
-            "/kill Alex",
-            "/kill @s extra",
-        ] {
-            let out = execute(bad, "Steve", &mut sim);
-            assert!(out.commands.is_empty());
-            assert!(out.lines[0].starts_with("§e"));
-            assert!(!sim.player.dead);
-        }
-        assert_eq!(
-            execute("/kill @p", "Steve", &mut sim).lines,
-            ["Killed §+Steve§-"]
-        );
-        assert!(sim.player.dead);
-    }
-
-    #[test]
-    fn pinned_game_mode_arguments_and_feedback() {
-        use bta_world::Gamemode::*;
-        let mut sim = Sim::new(World::new(77, WorldType::Empty)).unwrap();
-        for (legacy, mode) in [Survival, Creative, Hardcore, Adventure, Spectator]
-            .into_iter()
-            .enumerate()
+    fn commands_player_mode_time_weather_and_items() {
         {
-            let path = mode.id().trim_start_matches("minecraft:");
-            let short = path.trim_start_matches("gamemode/");
-            for spelling in [
-                legacy.to_string(),
-                short.into(),
-                path.into(),
-                format!("minecraft:{short}"),
-                mode.id().into(),
+            let mut sim = Sim::new(World::new(77, WorldType::Empty)).unwrap();
+            let p = sim.player.position;
+            assert_eq!(
+                execute("/tp @a #1d 80f ~", "Steve", &mut sim).commands,
+                [InputCommand::Teleport([p.x + 1., 80., p.z])]
+            );
+            assert_eq!(
+                execute("/teleport Steve @s", "Steve", &mut sim).commands,
+                [InputCommand::Teleport(p.to_array())]
+            );
+            for bad in [
+                "/tp Alex ~ ~ ~",
+                "/tp @s @a",
+                "/tp @s NaN 1 2",
+                "/kill Alex",
+                "/kill @s extra",
             ] {
-                let out = execute(&format!("/gamemode {spelling}"), "Steve", &mut sim);
-                assert_eq!(out.commands, [InputCommand::SetGamemode(mode)]);
-                assert_eq!(out.lines, [format!("Set own game mode to {mode:?}")]);
+                let out = execute(bad, "Steve", &mut sim);
+                assert!(out.commands.is_empty());
+                assert!(out.lines[0].starts_with("§e"));
+                assert!(!sim.player.dead);
+            }
+            assert_eq!(
+                execute("/kill @p", "Steve", &mut sim).lines,
+                ["Killed §+Steve§-"]
+            );
+            assert!(sim.player.dead);
+        }
+        {
+            use bta_world::Gamemode::*;
+            let mut sim = Sim::new(World::new(77, WorldType::Empty)).unwrap();
+            for (legacy, mode) in [Survival, Creative, Hardcore, Adventure, Spectator]
+                .into_iter()
+                .enumerate()
+            {
+                let path = mode.id().trim_start_matches("minecraft:");
+                let short = path.trim_start_matches("gamemode/");
+                for spelling in [
+                    legacy.to_string(),
+                    short.into(),
+                    path.into(),
+                    format!("minecraft:{short}"),
+                    mode.id().into(),
+                ] {
+                    let out = execute(&format!("/gamemode {spelling}"), "Steve", &mut sim);
+                    assert_eq!(out.commands, [InputCommand::SetGamemode(mode)]);
+                    assert_eq!(out.lines, [format!("Set own game mode to {mode:?}")]);
+                }
+            }
+            for bad in ["-1", "5", "Creative", "other:creative"] {
+                assert!(
+                    execute(&format!("/gamemode {bad}"), "Steve", &mut sim)
+                        .commands
+                        .is_empty()
+                );
             }
         }
-        for bad in ["-1", "5", "Creative", "other:creative"] {
-            assert!(
-                execute(&format!("/gamemode {bad}"), "Steve", &mut sim)
-                    .commands
-                    .is_empty()
-            );
-        }
-    }
-
-    #[test]
-    fn translated_command_messages_bind_arguments_once_and_preserve_seed() {
-        assert_eq!(
-            substitute("%2$s %% %1$s %s", &[&"name%s", &"2"]),
-            "2 % name%s name%s"
-        );
-        let Some(mut assets) =
-            crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root()).unwrap()
-        else {
-            return;
-        };
-        let dir = crate::scenario::TempDir::new("command-lang").unwrap();
-        std::fs::write(dir.path().join("test.lang"),"command.commands.seed.success=Semilla %s\ncommand.commands.gamerule.set=%2$s → %1$s\ncommand.commands.clear.exception_failure=Nada\ngamemode.adventure.name=Aventura\ncommand.commands.gamemode.success_self=Modo %s\n").unwrap();
-        assets.lang = bta_assets::Lang::load_dir(dir.path()).unwrap();
-        let mut sim = Sim::new(World::new(-77, WorldType::Empty)).unwrap();
-        let mut call = |cmd: &str, admin| execute_in_world(cmd, "Steve", &mut sim, admin, &assets);
-        assert_eq!(call("/seed", false).effect, None);
-        let out = call("/seed", true);
-        assert_eq!(out.lines, ["Semilla -77"]);
-        assert_eq!(out.effect, Some(CommandEffect::CopySeed(-77)));
-        assert_eq!(
-            call("/gamerule keepInventory true", true).lines,
-            ["true → keepInventory"]
-        );
-        assert_eq!(call("/gamemode 3", true).lines, ["Modo Aventura"]);
-        call("/clear", true);
-        assert_eq!(call("/clear", true).lines, ["§eNada"]);
-    }
-
-    #[test]
-    fn commands_queue_inputs_and_report() {
-        let mut sim = Sim::new(World::new(77, WorldType::Empty)).unwrap();
-        sim.seasons.time = 24000 * 3 + 500;
-        let out = execute("/time set night", "Steve", &mut sim);
-        assert_eq!(out.commands, vec![InputCommand::SetTime(24000 * 3 + 13000)]);
-        let out = execute("/tp ~ 100 ~5", "Steve", &mut sim);
-        let p = sim.player.position;
-        assert_eq!(
-            out.commands,
-            vec![InputCommand::Teleport([p.x, 100.0, p.z + 5.0])]
-        );
-        assert_eq!(
-            execute("/seed", "Steve", &mut sim).lines,
-            vec!["Seed: §5[77]§r"]
-        );
-        assert_eq!(
-            execute("hello", "Steve", &mut sim).lines,
-            vec!["<Steve> hello"]
-        );
-        assert!(execute("/nope", "Steve", &mut sim).lines[0].starts_with("§e"));
-        let out = execute("/gamemode creative", "Steve", &mut sim);
-        assert_eq!(
-            out.commands,
-            [InputCommand::SetGamemode(bta_world::Gamemode::Creative)]
-        );
-        execute("/weather weather.overworld.rain 10s", "Steve", &mut sim);
-        assert_eq!(sim.weather().current, Weather::Rain);
-        assert_eq!(complete("/we", 0, None).as_deref(), Some("/weather"));
-        assert_eq!(complete("/time s", 0, None).as_deref(), Some("/time set"));
-        assert_eq!(
-            complete("/time set mi", 0, None).as_deref(),
-            Some("/time set midnight")
-        );
-    }
-
-    #[test]
-    fn say_consumes_greedy_text_and_heal_updates_raw_health() {
-        let mut sim = Sim::new(World::new(77, WorldType::Empty)).unwrap();
-        assert_eq!(
-            execute("/say hello  [world", "Steve", &mut sim).lines,
-            ["[Steve§r] hello  [world"]
-        );
-        sim.player.health = 0;
-        sim.player.dead = true;
-        assert_eq!(
-            execute("/heal @s 3", "Steve", &mut sim).lines,
-            ["Healed 1 entity"]
-        );
-        assert_eq!(sim.player.health, 3);
-        assert!(!sim.player.dead);
-        assert!(execute("/gamemode", "Steve", &mut sim).commands.is_empty());
-        assert_eq!(
-            execute("/gamemode minecraft:creative @s", "Steve", &mut sim).commands,
-            [InputCommand::SetGamemode(bta_world::Gamemode::Creative)]
-        );
-    }
-
-    #[test]
-    fn time_commands_match_pinned_tick_arithmetic_and_suggestions() {
-        let mut sim = Sim::new(World::new(77, WorldType::OverworldDefault)).unwrap();
-        sim.seasons.time = 72_500;
-        for (command, expected) in [
-            ("/time set 1", 1),
-            ("/time set -1.5", -1),
-            ("/time set 1.25d", 30_000),
-            ("/time set 2147483648", 2_147_483_647),
-            ("/time set night", 85_000),
-            ("/time set overworld.winter 3", 1_080_000),
-            ("/time add 2s", 72_540),
-        ] {
-            let output = execute(command, "Steve", &mut sim);
+        {
             assert_eq!(
-                output.commands,
-                [InputCommand::SetTime(expected)],
-                "{command}"
+                substitute("%2$s %% %1$s %s", &[&"name%s", &"2"]),
+                "2 % name%s name%s"
             );
-            assert_eq!(output.lines, [format!("Set the time to {expected}")]);
+            let Some(mut assets) =
+                crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root())
+                    .unwrap()
+            else {
+                return;
+            };
+            let dir = crate::scenario::TempDir::new("command-lang").unwrap();
+            std::fs::write(dir.path().join("test.lang"),"command.commands.seed.success=Semilla %s\ncommand.commands.gamerule.set=%2$s → %1$s\ncommand.commands.clear.exception_failure=Nada\ngamemode.adventure.name=Aventura\ncommand.commands.gamemode.success_self=Modo %s\n").unwrap();
+            assets.lang = bta_assets::Lang::load_dir(dir.path()).unwrap();
+            let mut sim = Sim::new(World::new(-77, WorldType::Empty)).unwrap();
+            let mut call =
+                |cmd: &str, admin| execute_in_world(cmd, "Steve", &mut sim, admin, &assets);
+            assert_eq!(call("/seed", false).effect, None);
+            let out = call("/seed", true);
+            assert_eq!(out.lines, ["Semilla -77"]);
+            assert_eq!(out.effect, Some(CommandEffect::CopySeed(-77)));
+            assert_eq!(
+                call("/gamerule keepInventory true", true).lines,
+                ["true → keepInventory"]
+            );
+            assert_eq!(call("/gamemode 3", true).lines, ["Modo Aventura"]);
+            call("/clear", true);
+            assert_eq!(call("/clear", true).lines, ["§eNada"]);
         }
-        for (kind, expected) in [("daytime", 500), ("day", 3), ("gametime", 72_500)] {
-            let output = execute(&format!("/time query {kind}"), "Steve", &mut sim);
-            assert_eq!(output.lines, [format!("The time is {expected}")]);
+        {
+            let mut sim = Sim::new(World::new(77, WorldType::Empty)).unwrap();
+            sim.seasons.time = 24000 * 3 + 500;
+            let out = execute("/time set night", "Steve", &mut sim);
+            assert_eq!(out.commands, vec![InputCommand::SetTime(24000 * 3 + 13000)]);
+            let out = execute("/tp ~ 100 ~5", "Steve", &mut sim);
+            let p = sim.player.position;
+            assert_eq!(
+                out.commands,
+                vec![InputCommand::Teleport([p.x, 100.0, p.z + 5.0])]
+            );
+            assert_eq!(
+                execute("/seed", "Steve", &mut sim).lines,
+                vec!["Seed: §5[77]§r"]
+            );
+            assert_eq!(
+                execute("hello", "Steve", &mut sim).lines,
+                vec!["<Steve> hello"]
+            );
+            assert!(execute("/nope", "Steve", &mut sim).lines[0].starts_with("§e"));
+            let out = execute("/gamemode creative", "Steve", &mut sim);
+            assert_eq!(
+                out.commands,
+                [InputCommand::SetGamemode(bta_world::Gamemode::Creative)]
+            );
+            execute("/weather weather.overworld.rain 10s", "Steve", &mut sim);
+            assert_eq!(sim.weather().current, Weather::Rain);
+            assert_eq!(complete("/we", 0, None).as_deref(), Some("/weather"));
+            assert_eq!(complete("/time s", 0, None).as_deref(), Some("/time set"));
+            assert_eq!(
+                complete("/time set mi", 0, None).as_deref(),
+                Some("/time set midnight")
+            );
         }
-        for command in [
-            "/time query",
-            "/time set sunset",
-            "/time add night",
-            "/time set 1x",
-            "/time set  100",
-            "/time\tset\tnight",
-            "/TIME set 1",
-            "/seed extra",
-            "/SEED",
-        ] {
-            let output = execute(command, "Steve", &mut sim);
-            assert!(output.commands.is_empty());
-            assert!(output.lines[0].starts_with("§e"), "{command}");
+        {
+            let mut sim = Sim::new(World::new(77, WorldType::Empty)).unwrap();
+            assert_eq!(
+                execute("/say hello  [world", "Steve", &mut sim).lines,
+                ["[Steve§r] hello  [world"]
+            );
+            sim.player.health = 0;
+            sim.player.dead = true;
+            assert_eq!(
+                execute("/heal @s 3", "Steve", &mut sim).lines,
+                ["Healed 1 entity"]
+            );
+            assert_eq!(sim.player.health, 3);
+            assert!(!sim.player.dead);
+            assert!(execute("/gamemode", "Steve", &mut sim).commands.is_empty());
+            assert_eq!(
+                execute("/gamemode minecraft:creative @s", "Steve", &mut sim).commands,
+                [InputCommand::SetGamemode(bta_world::Gamemode::Creative)]
+            );
         }
-        assert_eq!(
-            complete("/time set 1.", 0, Some(&sim)).as_deref(),
-            Some("/time set 1.d")
-        );
-        assert_eq!(
-            complete("/time query ", 0, Some(&sim)).as_deref(),
-            Some("/time query day")
-        );
+        {
+            let mut sim = Sim::new(World::new(77, WorldType::OverworldDefault)).unwrap();
+            sim.seasons.time = 72_500;
+            for (command, expected) in [
+                ("/time set 1", 1),
+                ("/time set -1.5", -1),
+                ("/time set 1.25d", 30_000),
+                ("/time set 2147483648", 2_147_483_647),
+                ("/time set night", 85_000),
+                ("/time set overworld.winter 3", 1_080_000),
+                ("/time add 2s", 72_540),
+            ] {
+                let output = execute(command, "Steve", &mut sim);
+                assert_eq!(
+                    output.commands,
+                    [InputCommand::SetTime(expected)],
+                    "{command}"
+                );
+                assert_eq!(output.lines, [format!("Set the time to {expected}")]);
+            }
+            for (kind, expected) in [("daytime", 500), ("day", 3), ("gametime", 72_500)] {
+                let output = execute(&format!("/time query {kind}"), "Steve", &mut sim);
+                assert_eq!(output.lines, [format!("The time is {expected}")]);
+            }
+            for command in [
+                "/time query",
+                "/time set sunset",
+                "/time add night",
+                "/time set 1x",
+                "/time set  100",
+                "/time\tset\tnight",
+                "/TIME set 1",
+                "/seed extra",
+                "/SEED",
+            ] {
+                let output = execute(command, "Steve", &mut sim);
+                assert!(output.commands.is_empty());
+                assert!(output.lines[0].starts_with("§e"), "{command}");
+            }
+            assert_eq!(
+                complete("/time set 1.", 0, Some(&sim)).as_deref(),
+                Some("/time set 1.d")
+            );
+            assert_eq!(
+                complete("/time query ", 0, Some(&sim)).as_deref(),
+                Some("/time query day")
+            );
+        }
+        {
+            let mut sim = Sim::new(World::new(77, WorldType::OverworldDefault)).unwrap();
+            let output = execute("/weather weather.overworld.rain 1s 0.5", "Steve", &mut sim);
+            assert_eq!(
+                output.lines,
+                ["Set the weather to weather.overworld.rain.name"]
+            );
+            let weather = sim.weather();
+            assert_eq!(weather.current, Weather::Rain);
+            assert_eq!(weather.duration, 20);
+            assert_eq!(weather.power, 0.5);
+            execute("/w overworld.rain.blood 12t 2", "Steve", &mut sim);
+            assert_eq!(sim.weather().current, Weather::BloodRain);
+            assert_eq!(sim.weather().duration, 12);
+            assert_eq!(sim.weather().power, 1.0);
+            assert!(execute("/weather rain 1", "Steve", &mut sim).lines[0].starts_with("§e"));
+            assert_eq!(sim.weather().current, Weather::BloodRain);
+            assert!(complete("/weather r", 0, Some(&sim)).is_none());
+        }
+        {
+            let mut sim = Sim::new(World::new(77, WorldType::Empty)).unwrap();
+            let mut registry = (*sim.registry).clone();
+            registry.items.push(bta_core::registry::ItemDef {
+                id: 24000,
+                namespace_id: "minecraft:item/test".into(),
+                translation_key: "item.test".into(),
+                max_stack_size: 64,
+                max_damage: 0,
+                has_subtypes: true,
+                is_block_item: false,
+                block_id: None,
+                icon_texture: None,
+            });
+            sim.registry = registry.into();
+            for invalid in [
+                "/give item/test 3",
+                "/give Alex item/test 3",
+                "/give Steve item/test[+] 3",
+                "/give Steve item/test 6401",
+            ] {
+                assert!(execute(invalid, "Steve", &mut sim).lines[0].starts_with("§e"));
+            }
+            assert!(sim.inventory.slots.iter().all(Option::is_none));
+            assert!(
+                !execute("/give @p item/test[ 2 ] 70", "Steve", &mut sim).lines[0]
+                    .starts_with("§e")
+            );
+            sim.player.armor[3] = Some(ItemStack::with_meta(24000, 1, 2));
+            sim.player.armor[0] = Some(ItemStack::with_meta(24000, 1, 1));
+            assert_eq!(
+                execute("/clear Alex", "Steve", &mut sim).lines,
+                ["§eNo matching player"]
+            );
+            assert_eq!(
+                execute("/clear @s minecraft:item/test[2]", "Steve", &mut sim).lines,
+                ["3 item slots cleared"]
+            );
+            assert!(sim.inventory.slots.iter().all(Option::is_none));
+            assert_eq!(sim.player.armor[3], None);
+            assert!(sim.player.armor[0].is_some());
+            assert_eq!(
+                execute("/clear", "Steve", &mut sim).lines,
+                ["1 item slot cleared"]
+            );
+            assert_eq!(
+                execute("/clear", "Steve", &mut sim).lines,
+                ["§eNo items were cleared"]
+            );
+        }
     }
 
     #[test]
-    fn registered_weather_and_typed_arguments_match_pinned_command() {
-        let mut sim = Sim::new(World::new(77, WorldType::OverworldDefault)).unwrap();
-        let output = execute("/weather weather.overworld.rain 1s 0.5", "Steve", &mut sim);
-        assert_eq!(
-            output.lines,
-            ["Set the weather to weather.overworld.rain.name"]
-        );
-        let weather = sim.weather();
-        assert_eq!(weather.current, Weather::Rain);
-        assert_eq!(weather.duration, 20);
-        assert_eq!(weather.power, 0.5);
-        execute("/w overworld.rain.blood 12t 2", "Steve", &mut sim);
-        assert_eq!(sim.weather().current, Weather::BloodRain);
-        assert_eq!(sim.weather().duration, 12);
-        assert_eq!(sim.weather().power, 1.0);
-        assert!(execute("/weather rain 1", "Steve", &mut sim).lines[0].starts_with("§e"));
-        assert_eq!(sim.weather().current, Weather::BloodRain);
-        assert!(complete("/weather r", 0, Some(&sim)).is_none());
-    }
-
-    #[test]
-    fn give_and_clear_use_named_targets_and_metadata_and_include_armor_slots() {
-        let mut sim = Sim::new(World::new(77, WorldType::Empty)).unwrap();
-        let mut registry = (*sim.registry).clone();
-        registry.items.push(bta_core::registry::ItemDef {
-            id: 24000,
-            namespace_id: "minecraft:item/test".into(),
-            translation_key: "item.test".into(),
-            max_stack_size: 64,
-            max_damage: 0,
-            has_subtypes: true,
-            is_block_item: false,
-            block_id: None,
-            icon_texture: None,
-        });
-        sim.registry = registry.into();
-        for invalid in [
-            "/give item/test 3",
-            "/give Alex item/test 3",
-            "/give Steve item/test[+] 3",
-            "/give Steve item/test 6401",
-        ] {
-            assert!(execute(invalid, "Steve", &mut sim).lines[0].starts_with("§e"));
+    fn commands_setblock_fill_and_testfor() {
+        {
+            let mut sim = Sim::new(World::new(77, WorldType::OverworldDefault)).unwrap();
+            let loaded = BlockPos { x: 8, y: 180, z: 8 };
+            sim.world.set_block(loaded, 1, 0);
+            assert_eq!(sim.world.block(loaded), 1);
+            assert_eq!(
+                execute("/setblock 8 180 8 minecraft:block/air", "Steve", &mut sim).lines,
+                ["Changed the block at 8, 180, 8"]
+            );
+            assert_eq!(sim.world.block(loaded), 0);
+            assert!(
+                execute("/setblock 80 64 80 block/air", "Steve", &mut sim).lines[0]
+                    .starts_with("§e")
+            );
+            let far = BlockPos {
+                x: 80,
+                y: 64,
+                z: 80,
+            };
+            assert!(!sim.world.has_chunk(far.chunk()));
         }
-        assert!(sim.inventory.slots.iter().all(Option::is_none));
-        assert!(
-            !execute("/give @p item/test[ 2 ] 70", "Steve", &mut sim).lines[0].starts_with("§e")
-        );
-        sim.player.armor[3] = Some(ItemStack::with_meta(24000, 1, 2));
-        sim.player.armor[0] = Some(ItemStack::with_meta(24000, 1, 1));
-        assert_eq!(
-            execute("/clear Alex", "Steve", &mut sim).lines,
-            ["§eNo matching player"]
-        );
-        assert_eq!(
-            execute("/clear @s minecraft:item/test[2]", "Steve", &mut sim).lines,
-            ["3 item slots cleared"]
-        );
-        assert!(sim.inventory.slots.iter().all(Option::is_none));
-        assert_eq!(sim.player.armor[3], None);
-        assert!(sim.player.armor[0].is_some());
-        assert_eq!(
-            execute("/clear", "Steve", &mut sim).lines,
-            ["1 item slot cleared"]
-        );
-        assert_eq!(
-            execute("/clear", "Steve", &mut sim).lines,
-            ["§eNo items were cleared"]
-        );
-    }
+        {
+            let mut sim = block_command_fixture();
+            let p = BlockPos { x: 8, y: 14, z: 8 };
+            let q = BlockPos { x: 9, ..p };
+            let sign = "block/sign_post_planks_oak";
+            let ink = "{Text1:'ink'}";
+            let full = "{id:'minecraft:sign',Text1:'ink',Text2:'',Text3:'',Text4:'',Color:15,Picture:0,Glowing:0b,Locked:0b,x:99}";
+            for (command, expected, id, meta) in [
+                (
+                    format!("/fill 8 14 8 9 14 8 {sign}{ink}"),
+                    "Filled 2 blocks",
+                    710,
+                    0,
+                ),
+                (
+                    "/testfor block 8 14 8 9 14 8".into(),
+                    "The two blocks are equal",
+                    710,
+                    0,
+                ),
+                (
+                    format!("/setblock 9 14 8 {sign}{{Text1:'ink',Glowing:true}}"),
+                    "Changed the block at 9, 14, 8",
+                    710,
+                    0,
+                ),
+                (
+                    "/testfor block 8 14 8 9 14 8".into(),
+                    "The two blocks are not equal",
+                    710,
+                    0,
+                ),
+                (
+                    format!("/testfor block {sign} 8 14 8"),
+                    "The two blocks are equal",
+                    710,
+                    0,
+                ),
+                (
+                    format!("/testfor block {sign}{{}} 8 14 8"),
+                    "The two blocks are equal",
+                    710,
+                    0,
+                ),
+                (
+                    format!("/testfor block {sign}{ink} 8 14 8"),
+                    "The two blocks are not equal",
+                    710,
+                    0,
+                ),
+                (
+                    format!("/testfor block {sign}{full} 8 14 8"),
+                    "The two blocks are not equal",
+                    710,
+                    0,
+                ),
+                (
+                    format!("/fill 8 14 8 8 14 8 {sign}{ink}"),
+                    "Filled 1 block",
+                    710,
+                    0,
+                ),
+                (
+                    format!("/fill 8 14 8 8 14 8 {sign}{full}"),
+                    "Filled 0 blocks",
+                    710,
+                    0,
+                ),
+                (
+                    format!("/fill 8 14 8 8 14 8 block/stone replace {sign}"),
+                    "Filled 1 block",
+                    710,
+                    0,
+                ),
+                (
+                    format!("/fill 8 14 8 8 14 8 block/stone replace {sign}{{Text1:'wrong'}}"),
+                    "Filled 0 blocks",
+                    1,
+                    0,
+                ),
+                (
+                    format!("/setblock 8 14 8 {sign}{ink}"),
+                    "Changed the block at 8, 14, 8",
+                    710,
+                    0,
+                ),
+                (
+                    format!("/fill 8 14 8 8 14 8 block/stone replace {sign}{full}"),
+                    "Filled 1 block",
+                    1,
+                    0,
+                ),
+                (
+                    "/fill 8 14 8 8 14 8 block/stone[256]".into(),
+                    "Filled 1 block",
+                    1,
+                    0,
+                ),
+                (
+                    "/testfor block block/stone[256] 8 14 8".into(),
+                    "The two blocks are not equal",
+                    1,
+                    0,
+                ),
+                (
+                    "/fill 8 14 8 8 14 8 block/log_oak replace block/stone[256]".into(),
+                    "Filled 0 blocks",
+                    1,
+                    0,
+                ),
+            ] {
+                assert_eq!(
+                    execute(&command, "Steve", &mut sim).lines,
+                    [expected],
+                    "{command}"
+                );
+                assert_eq!(
+                    (sim.world.block(p), sim.world.meta(p)),
+                    (id, meta),
+                    "{command}"
+                );
+            }
+            assert!(
+                matches!(sim.world.container(q), Some(bta_world::containers::Container::Sign(lines)) if lines[0] == "ink")
+            );
+            for (point, damage) in [(p, 2), (q, 2), (q, 5)] {
+                let out = execute(
+                    &format!(
+                        "/setblock {} 14 8 block/chest_planks_oak{{Items:[{{Slot:0b,id:1s,Count:3b,Damage:{damage}s}}]}}",
+                        point.x
+                    ),
+                    "Steve",
+                    &mut sim,
+                );
+                assert!(!out.lines[0].starts_with("§e"));
+                if point == q {
+                    let expected = if damage == 2 {
+                        "The two blocks are equal"
+                    } else {
+                        "The two blocks are not equal"
+                    };
+                    assert_eq!(
+                        execute("/testfor block 8 14 8 9 14 8", "Steve", &mut sim).lines,
+                        [expected]
+                    );
+                }
+            }
+            for (point, nested_x, other) in [(p, 1, 9), (q, 1, 10), (q, 2, 10)] {
+                let command = format!(
+                    "/setblock {} 14 8 block/chest_planks_oak{{Items:[{{Slot:0b,id:1s,Count:3b,Damage:2s,Data:{{x:{nested_x}}},Other:{other}}}]}}",
+                    point.x
+                );
+                assert!(!execute(&command, "Steve", &mut sim).lines[0].starts_with("§e"));
+                if point == q {
+                    assert_eq!(sim.world.command_blocks_equal(p, q), nested_x == 1);
+                }
+            }
+        }
+        {
+            let mut sim = block_command_fixture();
+            for (y, expected) in [(-1, 0), (179, 1), (255, 1), (256, 0)] {
+                let command = format!("/fill 8 {y} 8 9 {y} 8 block/stone");
+                assert_eq!(
+                    execute(&command, "Steve", &mut sim).lines,
+                    ["Filled 2 blocks"]
+                );
+                assert_eq!(sim.world.block(BlockPos { x: 9, y, z: 8 }), expected);
+            }
+            let outline = execute(
+                "/fill 20 253 20 22 257 22 block/stone outline",
+                "Steve",
+                &mut sim,
+            );
+            assert_eq!(outline.lines, ["Filled 42 blocks"]);
+            assert_eq!(
+                sim.world.block(BlockPos {
+                    x: 21,
+                    y: 255,
+                    z: 21
+                }),
+                0
+            );
+            assert_eq!(
+                sim.world.block(BlockPos {
+                    x: 22,
+                    y: 255,
+                    z: 21
+                }),
+                1
+            );
+        }
+        {
+            use bta_world::containers::Container;
+            let mut sim = block_command_fixture();
+            let pos = BlockPos { x: 8, y: 14, z: 8 };
+            for (suffix, expected) in [
+                ("minecraft:block/log_oak[1]", Some((280, 1))),
+                ("block/log_oak[ 256 ]", Some((280, 0))),
+                ("block/log_oak[2147483647]", Some((280, 255))),
+                ("block/log_oak[-1]", None),
+                ("block/log_oak[+1]", None),
+                ("1", None),
+                ("block/log_oak 1", None),
+                ("block/stone{x:[1,2b]}", Some((1, 0))),
+                ("block/stone{x:[B;]}", Some((1, 0))),
+                ("block/stone{x:[B]}", None),
+                ("block/stone{x:[D;1.5,2d]}", Some((1, 0))),
+                ("block/stone{x:[L;1l]}", None),
+                (r#"block/sign_post_planks_oak{Text1:'bad\q'}"#, None),
+                ("block/stone {}", None),
+                ("block/stone{} junk", None),
+            ] {
+                let before = (sim.world.block(pos), sim.world.meta(pos));
+                let result = execute(&format!("/setblock 8 14 8 {suffix}"), "Steve", &mut sim);
+                assert_eq!(
+                    !result.lines[0].starts_with("§e"),
+                    expected.is_some(),
+                    "{suffix}"
+                );
+                assert_eq!(
+                    (sim.world.block(pos), sim.world.meta(pos)),
+                    expected.unwrap_or(before)
+                );
+            }
+            let output = execute(
+                r#"/setblock 8 14 8 block/sign_post_planks_oak[3]{Text1:"hello  world",Text2:'quote\'s',Text3:'01234567890123456789',Text4:"123",Color:10,Picture:4,Glowing:true,Locked:1b,x:100,id:'minecraft:chest'}"#,
+                "Steve",
+                &mut sim,
+            );
+            assert_eq!(output.lines, ["Changed the block at 8, 14, 8"]);
+            assert_eq!(
+                sim.world.container(pos),
+                Some(Container::Sign(
+                    ["hello  world", "quote's", "012345678901234", ""].map(str::to_owned)
+                ))
+            );
+            assert_eq!(sim.sign_style(pos), (10, 4, true));
+            let (_, _, tile) = sim
+                .world
+                .tile_entities_with_data()
+                .find(|(p, _, _)| *p == pos)
+                .unwrap();
+            assert_eq!(tile.get_string("id"), Some("minecraft:sign"));
+            assert_eq!(tile.get_int("x"), Some(8));
+            assert_eq!(tile.get_byte("Locked"), Some(1));
 
-    #[test]
-    fn setblock_uses_build_bounds_and_does_not_load_remote_chunks() {
-        let mut sim = Sim::new(World::new(77, WorldType::OverworldDefault)).unwrap();
-        let loaded = BlockPos { x: 8, y: 180, z: 8 };
-        sim.world.set_block(loaded, 1, 0);
-        assert_eq!(sim.world.block(loaded), 1);
-        assert_eq!(
-            execute("/setblock 8 180 8 minecraft:block/air", "Steve", &mut sim).lines,
-            ["Changed the block at 8, 180, 8"]
-        );
-        assert_eq!(sim.world.block(loaded), 0);
-        assert!(
-            execute("/setblock 80 64 80 block/air", "Steve", &mut sim).lines[0].starts_with("§e")
-        );
-        let far = BlockPos {
-            x: 80,
-            y: 64,
-            z: 80,
-        };
-        assert!(!sim.world.has_chunk(far.chunk()));
+            execute(
+                "/setblock 8 14 8 block/sign_post_planks_oak[3]{Text1:'next',OwnerUUID_msb:123l,OwnerUUID_lsb:456l}",
+                "Steve",
+                &mut sim,
+            );
+            execute(
+                "/setblock 8 14 8 block/sign_post_planks_oak[3]",
+                "Steve",
+                &mut sim,
+            );
+            assert_eq!(
+                sim.world.container(pos),
+                Some(Container::Sign(Default::default()))
+            );
+            assert_eq!(sim.sign_style(pos), (15, 0, false));
+            let (_, _, tile) = sim
+                .world
+                .tile_entities_with_data()
+                .find(|(p, _, _)| *p == pos)
+                .unwrap();
+            assert_eq!(tile.get_long("OwnerUUID_msb"), None);
+
+            execute(
+                "/setblock 8 14 8 block/sign_post_planks_oak{OwnerUUID_msb:123l,OwnerUUID_lsb:456l}",
+                "Steve",
+                &mut sim,
+            );
+            execute(
+                "/setblock 8 14 8 block/sign_post_planks_oak{Text1:'same tile'}",
+                "Steve",
+                &mut sim,
+            );
+            let (_, _, tile) = sim
+                .world
+                .tile_entities_with_data()
+                .find(|(p, _, _)| *p == pos)
+                .unwrap();
+            assert_eq!(tile.get_long("OwnerUUID_msb"), Some(123));
+            assert_eq!(tile.get_string("Text1"), Some("same tile"));
+
+            execute(
+                "/setblock 8 14 8 block/chest_planks_oak{Items:[{Slot:0b,id:1s,Count:3b,Damage:2s}]}",
+                "Steve",
+                &mut sim,
+            );
+            assert_eq!(
+                sim.world.container(pos).unwrap().slots()[0],
+                Some(ItemStack::with_meta(1, 3, 2))
+            );
+            execute("/setblock 8 14 8 block/chest_planks_oak", "Steve", &mut sim);
+            assert!(
+                sim.world
+                    .container(pos)
+                    .unwrap()
+                    .slots()
+                    .iter()
+                    .all(Option::is_none)
+            );
+        }
     }
 
     pub(super) fn block_command_fixture() -> Sim {
@@ -1713,316 +2012,5 @@ mod tests {
             ..Default::default()
         });
         Sim::with_registry(World::new(555, WorldType::Empty), registry).unwrap()
-    }
-
-    #[test]
-    fn fill_and_testfor_follow_pinned_tile_comparison() {
-        let mut sim = block_command_fixture();
-        let p = BlockPos { x: 8, y: 14, z: 8 };
-        let q = BlockPos { x: 9, ..p };
-        let sign = "block/sign_post_planks_oak";
-        let ink = "{Text1:'ink'}";
-        let full = "{id:'minecraft:sign',Text1:'ink',Text2:'',Text3:'',Text4:'',Color:15,Picture:0,Glowing:0b,Locked:0b,x:99}";
-        for (command, expected, id, meta) in [
-            (
-                format!("/fill 8 14 8 9 14 8 {sign}{ink}"),
-                "Filled 2 blocks",
-                710,
-                0,
-            ),
-            (
-                "/testfor block 8 14 8 9 14 8".into(),
-                "The two blocks are equal",
-                710,
-                0,
-            ),
-            (
-                format!("/setblock 9 14 8 {sign}{{Text1:'ink',Glowing:true}}"),
-                "Changed the block at 9, 14, 8",
-                710,
-                0,
-            ),
-            (
-                "/testfor block 8 14 8 9 14 8".into(),
-                "The two blocks are not equal",
-                710,
-                0,
-            ),
-            (
-                format!("/testfor block {sign} 8 14 8"),
-                "The two blocks are equal",
-                710,
-                0,
-            ),
-            (
-                format!("/testfor block {sign}{{}} 8 14 8"),
-                "The two blocks are equal",
-                710,
-                0,
-            ),
-            (
-                format!("/testfor block {sign}{ink} 8 14 8"),
-                "The two blocks are not equal",
-                710,
-                0,
-            ),
-            (
-                format!("/testfor block {sign}{full} 8 14 8"),
-                "The two blocks are not equal",
-                710,
-                0,
-            ),
-            (
-                format!("/fill 8 14 8 8 14 8 {sign}{ink}"),
-                "Filled 1 block",
-                710,
-                0,
-            ),
-            (
-                format!("/fill 8 14 8 8 14 8 {sign}{full}"),
-                "Filled 0 blocks",
-                710,
-                0,
-            ),
-            (
-                format!("/fill 8 14 8 8 14 8 block/stone replace {sign}"),
-                "Filled 1 block",
-                710,
-                0,
-            ),
-            (
-                format!("/fill 8 14 8 8 14 8 block/stone replace {sign}{{Text1:'wrong'}}"),
-                "Filled 0 blocks",
-                1,
-                0,
-            ),
-            (
-                format!("/setblock 8 14 8 {sign}{ink}"),
-                "Changed the block at 8, 14, 8",
-                710,
-                0,
-            ),
-            (
-                format!("/fill 8 14 8 8 14 8 block/stone replace {sign}{full}"),
-                "Filled 1 block",
-                1,
-                0,
-            ),
-            (
-                "/fill 8 14 8 8 14 8 block/stone[256]".into(),
-                "Filled 1 block",
-                1,
-                0,
-            ),
-            (
-                "/testfor block block/stone[256] 8 14 8".into(),
-                "The two blocks are not equal",
-                1,
-                0,
-            ),
-            (
-                "/fill 8 14 8 8 14 8 block/log_oak replace block/stone[256]".into(),
-                "Filled 0 blocks",
-                1,
-                0,
-            ),
-        ] {
-            assert_eq!(
-                execute(&command, "Steve", &mut sim).lines,
-                [expected],
-                "{command}"
-            );
-            assert_eq!(
-                (sim.world.block(p), sim.world.meta(p)),
-                (id, meta),
-                "{command}"
-            );
-        }
-        assert!(
-            matches!(sim.world.container(q), Some(bta_world::containers::Container::Sign(lines)) if lines[0] == "ink")
-        );
-        for (point, damage) in [(p, 2), (q, 2), (q, 5)] {
-            let out = execute(
-                &format!(
-                    "/setblock {} 14 8 block/chest_planks_oak{{Items:[{{Slot:0b,id:1s,Count:3b,Damage:{damage}s}}]}}",
-                    point.x
-                ),
-                "Steve",
-                &mut sim,
-            );
-            assert!(!out.lines[0].starts_with("§e"));
-            if point == q {
-                let expected = if damage == 2 {
-                    "The two blocks are equal"
-                } else {
-                    "The two blocks are not equal"
-                };
-                assert_eq!(
-                    execute("/testfor block 8 14 8 9 14 8", "Steve", &mut sim).lines,
-                    [expected]
-                );
-            }
-        }
-        for (point, nested_x, other) in [(p, 1, 9), (q, 1, 10), (q, 2, 10)] {
-            let command = format!(
-                "/setblock {} 14 8 block/chest_planks_oak{{Items:[{{Slot:0b,id:1s,Count:3b,Damage:2s,Data:{{x:{nested_x}}},Other:{other}}}]}}",
-                point.x
-            );
-            assert!(!execute(&command, "Steve", &mut sim).lines[0].starts_with("§e"));
-            if point == q {
-                assert_eq!(sim.world.command_blocks_equal(p, q), nested_x == 1);
-            }
-        }
-    }
-
-    #[test]
-    fn fill_places_at_heights_above_terrain_generation() {
-        let mut sim = block_command_fixture();
-        for (y, expected) in [(-1, 0), (179, 1), (255, 1), (256, 0)] {
-            let command = format!("/fill 8 {y} 8 9 {y} 8 block/stone");
-            assert_eq!(
-                execute(&command, "Steve", &mut sim).lines,
-                ["Filled 2 blocks"]
-            );
-            assert_eq!(sim.world.block(BlockPos { x: 9, y, z: 8 }), expected);
-        }
-        let outline = execute(
-            "/fill 20 253 20 22 257 22 block/stone outline",
-            "Steve",
-            &mut sim,
-        );
-        assert_eq!(outline.lines, ["Filled 42 blocks"]);
-        assert_eq!(
-            sim.world.block(BlockPos {
-                x: 21,
-                y: 255,
-                z: 21
-            }),
-            0
-        );
-        assert_eq!(
-            sim.world.block(BlockPos {
-                x: 22,
-                y: 255,
-                z: 21
-            }),
-            1
-        );
-    }
-
-    #[test]
-    fn setblock_applies_pinned_metadata_and_tile_compounds() {
-        use bta_world::containers::Container;
-        let mut sim = block_command_fixture();
-        let pos = BlockPos { x: 8, y: 14, z: 8 };
-        for (suffix, expected) in [
-            ("minecraft:block/log_oak[1]", Some((280, 1))),
-            ("block/log_oak[ 256 ]", Some((280, 0))),
-            ("block/log_oak[2147483647]", Some((280, 255))),
-            ("block/log_oak[-1]", None),
-            ("block/log_oak[+1]", None),
-            ("1", None),
-            ("block/log_oak 1", None),
-            ("block/stone{x:[1,2b]}", Some((1, 0))),
-            ("block/stone{x:[B;]}", Some((1, 0))),
-            ("block/stone{x:[B]}", None),
-            ("block/stone{x:[D;1.5,2d]}", Some((1, 0))),
-            ("block/stone{x:[L;1l]}", None),
-            (r#"block/sign_post_planks_oak{Text1:'bad\q'}"#, None),
-            ("block/stone {}", None),
-            ("block/stone{} junk", None),
-        ] {
-            let before = (sim.world.block(pos), sim.world.meta(pos));
-            let result = execute(&format!("/setblock 8 14 8 {suffix}"), "Steve", &mut sim);
-            assert_eq!(
-                !result.lines[0].starts_with("§e"),
-                expected.is_some(),
-                "{suffix}"
-            );
-            assert_eq!(
-                (sim.world.block(pos), sim.world.meta(pos)),
-                expected.unwrap_or(before)
-            );
-        }
-        let output = execute(
-            r#"/setblock 8 14 8 block/sign_post_planks_oak[3]{Text1:"hello  world",Text2:'quote\'s',Text3:'01234567890123456789',Text4:"123",Color:10,Picture:4,Glowing:true,Locked:1b,x:100,id:'minecraft:chest'}"#,
-            "Steve",
-            &mut sim,
-        );
-        assert_eq!(output.lines, ["Changed the block at 8, 14, 8"]);
-        assert_eq!(
-            sim.world.container(pos),
-            Some(Container::Sign(
-                ["hello  world", "quote's", "012345678901234", ""].map(str::to_owned)
-            ))
-        );
-        assert_eq!(sim.sign_style(pos), (10, 4, true));
-        let (_, _, tile) = sim
-            .world
-            .tile_entities_with_data()
-            .find(|(p, _, _)| *p == pos)
-            .unwrap();
-        assert_eq!(tile.get_string("id"), Some("minecraft:sign"));
-        assert_eq!(tile.get_int("x"), Some(8));
-        assert_eq!(tile.get_byte("Locked"), Some(1));
-
-        execute(
-            "/setblock 8 14 8 block/sign_post_planks_oak[3]{Text1:'next',OwnerUUID_msb:123l,OwnerUUID_lsb:456l}",
-            "Steve",
-            &mut sim,
-        );
-        execute(
-            "/setblock 8 14 8 block/sign_post_planks_oak[3]",
-            "Steve",
-            &mut sim,
-        );
-        assert_eq!(
-            sim.world.container(pos),
-            Some(Container::Sign(Default::default()))
-        );
-        assert_eq!(sim.sign_style(pos), (15, 0, false));
-        let (_, _, tile) = sim
-            .world
-            .tile_entities_with_data()
-            .find(|(p, _, _)| *p == pos)
-            .unwrap();
-        assert_eq!(tile.get_long("OwnerUUID_msb"), None);
-
-        execute(
-            "/setblock 8 14 8 block/sign_post_planks_oak{OwnerUUID_msb:123l,OwnerUUID_lsb:456l}",
-            "Steve",
-            &mut sim,
-        );
-        execute(
-            "/setblock 8 14 8 block/sign_post_planks_oak{Text1:'same tile'}",
-            "Steve",
-            &mut sim,
-        );
-        let (_, _, tile) = sim
-            .world
-            .tile_entities_with_data()
-            .find(|(p, _, _)| *p == pos)
-            .unwrap();
-        assert_eq!(tile.get_long("OwnerUUID_msb"), Some(123));
-        assert_eq!(tile.get_string("Text1"), Some("same tile"));
-
-        execute(
-            "/setblock 8 14 8 block/chest_planks_oak{Items:[{Slot:0b,id:1s,Count:3b,Damage:2s}]}",
-            "Steve",
-            &mut sim,
-        );
-        assert_eq!(
-            sim.world.container(pos).unwrap().slots()[0],
-            Some(ItemStack::with_meta(1, 3, 2))
-        );
-        execute("/setblock 8 14 8 block/chest_planks_oak", "Steve", &mut sim);
-        assert!(
-            sim.world
-                .container(pos)
-                .unwrap()
-                .slots()
-                .iter()
-                .all(Option::is_none)
-        );
     }
 }

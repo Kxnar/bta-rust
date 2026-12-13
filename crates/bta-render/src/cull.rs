@@ -114,23 +114,24 @@ impl Culler {
 mod tests {
     use super::*;
     #[test]
-    fn reversed_frustum() {
-        let m = Mat4::perspective_infinite_reverse_rh(1., 1., 0.1);
-        let p = frustum_planes(m);
-        assert_eq!(m.project_point3(Vec3::new(0., 0., -0.1)).z, 1.);
-        assert!(m.project_point3(Vec3::new(0., 0., -1e7)).z < 1e-7);
-        assert!(visible(&p, Vec3::new(-8., -8., -32.), Vec3::ZERO, 64.));
-        assert!(!visible(&p, Vec3::splat(8.), Vec3::ZERO, 64.));
-        assert!(!visible(&p, Vec3::new(80., 0., -32.), Vec3::ZERO, 200.));
-        assert!(!visible(&p, Vec3::new(0., 0., -100.), Vec3::ZERO, 64.));
-    }
-    #[test]
-    fn bucket_signs() {
-        for (dir, [axis, _, _]) in crate::mesh::AXES.into_iter().enumerate() {
-            let mut p = Vec3::splat(8.);
-            p[axis] = if dir % 2 == 0 { -1. } else { 17. };
-            assert!(bucket_visible(dir, Vec3::ZERO, p));
-            assert!(!bucket_visible(dir ^ 1, Vec3::ZERO, p));
+    fn frustum_and_bucket_signs() {
+        {
+            let m = Mat4::perspective_infinite_reverse_rh(1., 1., 0.1);
+            let p = frustum_planes(m);
+            assert_eq!(m.project_point3(Vec3::new(0., 0., -0.1)).z, 1.);
+            assert!(m.project_point3(Vec3::new(0., 0., -1e7)).z < 1e-7);
+            assert!(visible(&p, Vec3::new(-8., -8., -32.), Vec3::ZERO, 64.));
+            assert!(!visible(&p, Vec3::splat(8.), Vec3::ZERO, 64.));
+            assert!(!visible(&p, Vec3::new(80., 0., -32.), Vec3::ZERO, 200.));
+            assert!(!visible(&p, Vec3::new(0., 0., -100.), Vec3::ZERO, 64.));
+        }
+        {
+            for (dir, [axis, _, _]) in crate::mesh::AXES.into_iter().enumerate() {
+                let mut p = Vec3::splat(8.);
+                p[axis] = if dir % 2 == 0 { -1. } else { 17. };
+                assert!(bucket_visible(dir, Vec3::ZERO, p));
+                assert!(!bucket_visible(dir ^ 1, Vec3::ZERO, p));
+            }
         }
     }
 }

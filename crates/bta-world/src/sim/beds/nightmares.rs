@@ -146,93 +146,91 @@ mod tests {
     }
 
     #[test]
-    fn java_nightmare_entry_and_interruption() {
-        // BTA 8.0.1, world.rand seed 51. First draw selects a zombie at (4,4,7).
-        let mut s = room();
-        s.sleep_at(HEAD);
-        assert!(!s.player.sleeping);
-        assert_eq!(
-            s.drain_feedback(),
-            ["Respawn point set.", "It's not safe to sleep here."]
-        );
-        assert_eq!(s.entities.capped_mobs().count(), 0);
-        assert_eq!(s.bed_spawn, Some(HEAD));
-
-        s.execute_command("/gamerule doNightmares false");
-        s.sleep_at(HEAD);
-        assert!(s.player.sleeping);
-        assert_eq!(s.player.position, DVec3::new(8.5, 4.9375, 8.9));
-        s.execute_command("/gamerule doNightmares true");
-        s.spawn_rng = bta_core::rng::JavaRandom::new(51);
-        s.player.sleep_ticks = 99;
-        let mut events = Vec::new();
-        s.tick_sleep_with_events(&mut events);
-        assert!(matches!(
-            events.as_slice(),
-            [
-                SimEvent::BlockBroken { id: STONE, .. },
-                SimEvent::WorldSound {
-                    key: "mob.zombie",
-                    ..
-                }
-            ]
-        ));
-        assert!(!s.player.sleeping);
-        assert_eq!(s.seasons.time, 18000);
-        assert_eq!(s.world.meta(HEAD), 8);
-        assert_eq!(s.player.position, DVec3::new(7.5, 4.1, 7.5));
-        let mob = s.entities.hostile_render_states().next().unwrap();
-        assert_eq!(mob.kind, crate::entities::HostileKind::Zombie);
-        assert_eq!(mob.position, DVec3::new(7.5, 4., 8.5));
-    }
-
-    #[test]
-    fn peaceful_only_disables_the_late_encounter() {
-        let mut s = room();
-        s.world.difficulty = 0;
-        s.sleep_at(HEAD);
-        assert!(!s.player.sleeping);
-        assert_eq!(
-            s.drain_feedback(),
-            ["Respawn point set.", "It's not safe to sleep here."]
-        );
-        s.execute_command("/gamerule doNightmares false");
-        s.sleep_at(HEAD);
-        s.execute_command("/gamerule doNightmares true");
-        s.spawn_rng.set_seed(51);
-        s.player.sleep_ticks = 99;
-        s.tick_sleep();
-        assert!(s.seasons.time >= 24000);
-        assert_eq!(s.entities.capped_mobs().count(), 0);
-    }
-
-    #[test]
-    fn nightmare_exemptions_and_lit_room_with_monster() {
-        for mode in [
-            crate::Gamemode::Creative,
-            crate::Gamemode::Spectator,
-            crate::Gamemode::Survival,
-        ] {
+    fn bed_nightmare_rules_and_exemptions() {
+        {
+            // BTA 8.0.1, world.rand seed 51. First draw selects a zombie at (4,4,7).
             let mut s = room();
-            s.player.gamemode = mode;
-            if mode == crate::Gamemode::Survival {
-                for x in 0..16 {
-                    for z in 0..16 {
-                        s.world.write_light(BlockPos { x, y: 4, z }, 0, 1);
-                    }
-                }
-                s.entities.spawn_extended(
-                    WorldEntityKind::Mob(MobSpecies::Spider),
-                    DVec3::new(6., 4., 6.),
-                    DVec3::ZERO,
-                );
-            }
+            s.sleep_at(HEAD);
+            assert!(!s.player.sleeping);
+            assert_eq!(
+                s.drain_feedback(),
+                ["Respawn point set.", "It's not safe to sleep here."]
+            );
+            assert_eq!(s.entities.capped_mobs().count(), 0);
+            assert_eq!(s.bed_spawn, Some(HEAD));
+
+            s.execute_command("/gamerule doNightmares false");
             s.sleep_at(HEAD);
             assert!(s.player.sleeping);
+            assert_eq!(s.player.position, DVec3::new(8.5, 4.9375, 8.9));
+            s.execute_command("/gamerule doNightmares true");
+            s.spawn_rng = bta_core::rng::JavaRandom::new(51);
+            s.player.sleep_ticks = 99;
+            let mut events = Vec::new();
+            s.tick_sleep_with_events(&mut events);
+            assert!(matches!(
+                events.as_slice(),
+                [
+                    SimEvent::BlockBroken { id: STONE, .. },
+                    SimEvent::WorldSound {
+                        key: "mob.zombie",
+                        ..
+                    }
+                ]
+            ));
+            assert!(!s.player.sleeping);
+            assert_eq!(s.seasons.time, 18000);
+            assert_eq!(s.world.meta(HEAD), 8);
+            assert_eq!(s.player.position, DVec3::new(7.5, 4.1, 7.5));
+            let mob = s.entities.hostile_render_states().next().unwrap();
+            assert_eq!(mob.kind, crate::entities::HostileKind::Zombie);
+            assert_eq!(mob.position, DVec3::new(7.5, 4., 8.5));
+        }
+        {
+            let mut s = room();
+            s.world.difficulty = 0;
+            s.sleep_at(HEAD);
+            assert!(!s.player.sleeping);
+            assert_eq!(
+                s.drain_feedback(),
+                ["Respawn point set.", "It's not safe to sleep here."]
+            );
+            s.execute_command("/gamerule doNightmares false");
+            s.sleep_at(HEAD);
+            s.execute_command("/gamerule doNightmares true");
+            s.spawn_rng.set_seed(51);
             s.player.sleep_ticks = 99;
             s.tick_sleep();
-            assert!(!s.player.sleeping);
             assert!(s.seasons.time >= 24000);
+            assert_eq!(s.entities.capped_mobs().count(), 0);
+        }
+        {
+            for mode in [
+                crate::Gamemode::Creative,
+                crate::Gamemode::Spectator,
+                crate::Gamemode::Survival,
+            ] {
+                let mut s = room();
+                s.player.gamemode = mode;
+                if mode == crate::Gamemode::Survival {
+                    for x in 0..16 {
+                        for z in 0..16 {
+                            s.world.write_light(BlockPos { x, y: 4, z }, 0, 1);
+                        }
+                    }
+                    s.entities.spawn_extended(
+                        WorldEntityKind::Mob(MobSpecies::Spider),
+                        DVec3::new(6., 4., 6.),
+                        DVec3::ZERO,
+                    );
+                }
+                s.sleep_at(HEAD);
+                assert!(s.player.sleeping);
+                s.player.sleep_ticks = 99;
+                s.tick_sleep();
+                assert!(!s.player.sleeping);
+                assert!(s.seasons.time >= 24000);
+            }
         }
     }
 }

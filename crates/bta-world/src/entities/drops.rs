@@ -284,102 +284,100 @@ mod tests {
 
     // HAZ-07: DroppedAudit uses a zero-velocity drop with its bottom 0.15 above the floor.
     #[test]
-    fn dropped_item_damage_and_buoyancy() {
-        for (fluid, id, ticks, removed) in [
-            (FLUID_LAVA_STILL, STONE, 2, true),
-            (FLUID_LAVA_STILL, 16392, 140, false),
-            (FLUID_ACID_STILL, STONE, 40, true),
-            (FLUID_ACID_STILL, 16392, 40, true),
-            (FLUID_WATER_STILL, STONE, 50, false),
-        ] {
-            let w = pool(fluid);
+    fn dropped_item_damage_buoyancy_and_currents() {
+        {
+            for (fluid, id, ticks, removed) in [
+                (FLUID_LAVA_STILL, STONE, 2, true),
+                (FLUID_LAVA_STILL, 16392, 140, false),
+                (FLUID_ACID_STILL, STONE, 40, true),
+                (FLUID_ACID_STILL, 16392, 40, true),
+                (FLUID_WATER_STILL, STONE, 50, false),
+            ] {
+                let w = pool(fluid);
+                let mut entities = Entities::default();
+                entities.spawn(
+                    EntityKind::Dropped(ItemStack::new(id, 1)),
+                    DVec3::new(8.5, 11.275, 8.5),
+                    DVec3::ZERO,
+                );
+                let mut inv = Inventory::default();
+                let reg = crate::inventory::fallback_registry();
+                for t in 1..=ticks {
+                    entities.tick(&w, DVec3::ZERO, &mut inv, &reg);
+                    if t == 1 {
+                        let e = &entities.list[0];
+                        assert!((e.state.position.y - 11.276).abs() < 1e-9);
+                        assert_eq!(
+                            e.drop_health,
+                            if fluid == FLUID_LAVA_STILL && id == STONE {
+                                3
+                            } else {
+                                8
+                            }
+                        );
+                    }
+                    assert_eq!(
+                        entities.list.is_empty(),
+                        t == ticks && removed,
+                        "fluid {fluid}, item {id}, tick {t}"
+                    );
+                }
+            }
+        }
+        {
+            let w = pool(FLUID_ACID_STILL);
             let mut entities = Entities::default();
             entities.spawn(
-                EntityKind::Dropped(ItemStack::new(id, 1)),
+                EntityKind::Dropped(ItemStack::new(STONE, 1)),
                 DVec3::new(8.5, 11.275, 8.5),
                 DVec3::ZERO,
             );
+            entities.list[0].age = 19;
+            entities.list[0].drop_health = 4;
+            let nbt = entities.list[0].save();
+            let mut restored = Entities::default();
+            assert!(restored.load(&nbt));
             let mut inv = Inventory::default();
             let reg = crate::inventory::fallback_registry();
-            for t in 1..=ticks {
-                entities.tick(&w, DVec3::ZERO, &mut inv, &reg);
-                if t == 1 {
-                    let e = &entities.list[0];
-                    assert!((e.state.position.y - 11.276).abs() < 1e-9);
-                    assert_eq!(
-                        e.drop_health,
-                        if fluid == FLUID_LAVA_STILL && id == STONE {
-                            3
-                        } else {
-                            8
-                        }
-                    );
+            for t in 1..=20 {
+                restored.tick(&w, DVec3::ZERO, &mut inv, &reg);
+                assert_eq!(restored.list.is_empty(), t == 20);
+            }
+        }
+        {
+            // DroppedAudit, arrangement 0 (level pool) and 1 (eastward current).
+            for (altitude, flowing, ticks, x, y) in [
+                (0.15, false, 10, 8.5, 11.2018284),
+                (0.15, true, 10, 8.9871076, 11.0),
+                (0.75, true, 1, 8.5126, 11.71),
+            ] {
+                let mut w = pool(AIR);
+                for x in 6..=10 {
+                    for z in 6..=10 {
+                        w.set_block(
+                            BlockPos { x, y: 11, z },
+                            FLUID_WATER_STILL,
+                            u8::from(flowing && x > 8),
+                        );
+                    }
                 }
-                assert_eq!(
-                    entities.list.is_empty(),
-                    t == ticks && removed,
-                    "fluid {fluid}, item {id}, tick {t}"
+                let mut drops = Entities::default();
+                drops.spawn(
+                    EntityKind::Dropped(ItemStack::new(STONE, 1)),
+                    DVec3::new(8.5, 11.125 + altitude, 8.5),
+                    DVec3::ZERO,
+                );
+                for _ in 0..ticks {
+                    drops.tick_actors(&w, DVec3::ZERO, true);
+                }
+                assert!(
+                    drops.list[0]
+                        .state
+                        .position
+                        .distance(DVec3::new(x, y + 0.125, 8.5))
+                        < 1e-6
                 );
             }
-        }
-    }
-
-    #[test]
-    fn dropped_item_health_survives_nbt_and_age_does_not_control_acid() {
-        let w = pool(FLUID_ACID_STILL);
-        let mut entities = Entities::default();
-        entities.spawn(
-            EntityKind::Dropped(ItemStack::new(STONE, 1)),
-            DVec3::new(8.5, 11.275, 8.5),
-            DVec3::ZERO,
-        );
-        entities.list[0].age = 19;
-        entities.list[0].drop_health = 4;
-        let nbt = entities.list[0].save();
-        let mut restored = Entities::default();
-        assert!(restored.load(&nbt));
-        let mut inv = Inventory::default();
-        let reg = crate::inventory::fallback_registry();
-        for t in 1..=20 {
-            restored.tick(&w, DVec3::ZERO, &mut inv, &reg);
-            assert_eq!(restored.list.is_empty(), t == 20);
-        }
-    }
-
-    #[test]
-    fn item_water_surface_and_current() {
-        // DroppedAudit, arrangement 0 (level pool) and 1 (eastward current).
-        for (altitude, flowing, ticks, x, y) in [
-            (0.15, false, 10, 8.5, 11.2018284),
-            (0.15, true, 10, 8.9871076, 11.0),
-            (0.75, true, 1, 8.5126, 11.71),
-        ] {
-            let mut w = pool(AIR);
-            for x in 6..=10 {
-                for z in 6..=10 {
-                    w.set_block(
-                        BlockPos { x, y: 11, z },
-                        FLUID_WATER_STILL,
-                        u8::from(flowing && x > 8),
-                    );
-                }
-            }
-            let mut drops = Entities::default();
-            drops.spawn(
-                EntityKind::Dropped(ItemStack::new(STONE, 1)),
-                DVec3::new(8.5, 11.125 + altitude, 8.5),
-                DVec3::ZERO,
-            );
-            for _ in 0..ticks {
-                drops.tick_actors(&w, DVec3::ZERO, true);
-            }
-            assert!(
-                drops.list[0]
-                    .state
-                    .position
-                    .distance(DVec3::new(x, y + 0.125, 8.5))
-                    < 1e-6
-            );
         }
     }
 
@@ -393,64 +391,62 @@ mod tests {
     }
 
     #[test]
-    fn pickup_box_and_delay_before_item_tick() {
-        let w = pool(AIR);
-        let player = DVec3::new(8.5, 11., 8.5);
-        let reg = crate::inventory::fallback_registry();
-        let mut inv = Inventory::default();
-        let mut drops = Entities::default();
-        drop_at(&mut drops, DVec3::new(1.2, 0., 1.2), 1, 0);
-        drop_at(&mut drops, DVec3::X * 1.45, 2, 0);
-        drop_at(&mut drops, DVec3::Y * 2.4, 3, 0);
-        let got = drops.tick(&w, player, &mut inv, &reg);
-        assert_eq!(got, [(ItemStack::new(STONE, 1), true)]);
-        let mut drops = Entities::default();
-        drop_at(&mut drops, DVec3::X * 0.1, 20, 0);
-        drop_at(&mut drops, DVec3::ZERO, 5, 40);
-        assert_eq!(
-            drops.tick(&w, player, &mut inv, &reg),
-            [(ItemStack::new(STONE, 20), true)]
-        );
-        for _ in 1..40 {
-            assert!(drops.tick(&w, player, &mut inv, &reg).is_empty());
-        }
-        assert_eq!(
-            drops.tick(&w, player, &mut inv, &reg),
-            [(ItemStack::new(STONE, 5), true)]
-        );
-    }
-
-    #[test]
-    fn clump_whole_stacks_into_larger_drop_only() {
-        let w = pool(AIR);
-        for (offset, first, second) in [
-            (DVec3::X * 0.1, 40, 40),
-            (DVec3::X * 0.8, 15, 40),
-            (DVec3::Y * 0.4, 15, 40),
-        ] {
+    fn dropped_item_pickup_clumping_and_expiry() {
+        {
+            let w = pool(AIR);
+            let player = DVec3::new(8.5, 11., 8.5);
+            let reg = crate::inventory::fallback_registry();
+            let mut inv = Inventory::default();
             let mut drops = Entities::default();
-            drop_at(&mut drops, offset, first, 0);
-            drop_at(&mut drops, DVec3::ZERO, second, 0);
-            drops.tick_actors(&w, DVec3::ZERO, true);
-            assert_eq!(drops.list.len(), 2);
+            drop_at(&mut drops, DVec3::new(1.2, 0., 1.2), 1, 0);
+            drop_at(&mut drops, DVec3::X * 1.45, 2, 0);
+            drop_at(&mut drops, DVec3::Y * 2.4, 3, 0);
+            let got = drops.tick(&w, player, &mut inv, &reg);
+            assert_eq!(got, [(ItemStack::new(STONE, 1), true)]);
+            let mut drops = Entities::default();
+            drop_at(&mut drops, DVec3::X * 0.1, 20, 0);
+            drop_at(&mut drops, DVec3::ZERO, 5, 40);
+            assert_eq!(
+                drops.tick(&w, player, &mut inv, &reg),
+                [(ItemStack::new(STONE, 20), true)]
+            );
+            for _ in 1..40 {
+                assert!(drops.tick(&w, player, &mut inv, &reg).is_empty());
+            }
+            assert_eq!(
+                drops.tick(&w, player, &mut inv, &reg),
+                [(ItemStack::new(STONE, 5), true)]
+            );
         }
-        let mut drops = Entities::default();
-        drop_at(&mut drops, DVec3::X * 0.6, 31, 40);
-        drop_at(&mut drops, DVec3::ZERO, 33, 0);
-        drops.list[1].age = 15;
-        drops.tick_actors(&w, DVec3::ZERO, true);
-        assert_eq!(drops.list.len(), 1);
-        let e = &drops.list[0];
-        assert_eq!(e.state.kind, EntityKind::Dropped(ItemStack::new(STONE, 64)));
-        assert_eq!(e.state.position.x, 8.5);
-        assert_eq!(e.age, 1);
-        assert_eq!(e.pickup_delay, 38);
-    }
-
-    #[test]
-    fn zero_lifetime_expires_at_twenty_ticks() {
-        assert!(!item_expired(1, 0));
-        assert!(!item_expired(19, 0));
-        assert!(item_expired(20, 0));
+        {
+            let w = pool(AIR);
+            for (offset, first, second) in [
+                (DVec3::X * 0.1, 40, 40),
+                (DVec3::X * 0.8, 15, 40),
+                (DVec3::Y * 0.4, 15, 40),
+            ] {
+                let mut drops = Entities::default();
+                drop_at(&mut drops, offset, first, 0);
+                drop_at(&mut drops, DVec3::ZERO, second, 0);
+                drops.tick_actors(&w, DVec3::ZERO, true);
+                assert_eq!(drops.list.len(), 2);
+            }
+            let mut drops = Entities::default();
+            drop_at(&mut drops, DVec3::X * 0.6, 31, 40);
+            drop_at(&mut drops, DVec3::ZERO, 33, 0);
+            drops.list[1].age = 15;
+            drops.tick_actors(&w, DVec3::ZERO, true);
+            assert_eq!(drops.list.len(), 1);
+            let e = &drops.list[0];
+            assert_eq!(e.state.kind, EntityKind::Dropped(ItemStack::new(STONE, 64)));
+            assert_eq!(e.state.position.x, 8.5);
+            assert_eq!(e.age, 1);
+            assert_eq!(e.pickup_delay, 38);
+        }
+        {
+            assert!(!item_expired(1, 0));
+            assert!(!item_expired(19, 0));
+            assert!(item_expired(20, 0));
+        }
     }
 }

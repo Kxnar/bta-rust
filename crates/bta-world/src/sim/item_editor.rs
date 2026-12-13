@@ -93,75 +93,74 @@ impl Sim {
 mod tests {
     use super::*;
     #[test]
-    fn air_use_opens_only_unnamed_labels_and_preserves_color() {
-        let mut s = Sim::new(World::new(13, WorldType::Empty)).unwrap();
-        let mut label = ItemStack::new(LABEL, 1);
-        label.data = ItemData::intern(
-            [
-                ("overrideColor".into(), Tag::Byte(1)),
-                ("color".into(), Tag::Byte(7)),
-            ]
-            .into(),
-        );
-        s.inventory.slots[0] = Some(label);
-        assert!(s.use_held_item());
-        assert_eq!(
-            s.take_item_editor(),
-            Some(ItemEditor::Label { slot: 0, color: 7 })
-        );
-        assert_eq!(s.take_item_editor(), None);
-        s.finish_label(0, "§aBlue sheep");
-        let tags = s.inventory.held().unwrap().data.get();
-        assert_eq!(tags.get("name"), Some(&Tag::String("Blue sheep".into())));
-        assert_eq!(tags.get("color"), Some(&Tag::Byte(7)));
-        assert!(!s.request_item_editor());
-    }
-
-    #[test]
-    fn wand_requires_creative_and_writes_namespaced_monster() {
-        let mut s = Sim::new(World::new(13, WorldType::Empty)).unwrap();
-        s.inventory.slots[0] = Some(ItemStack::new(SPAWNER_WAND, 1));
-        assert!(s.use_held_item());
-        assert_eq!(s.take_item_editor(), Some(ItemEditor::WrongMode));
-        s.player.gamemode = Gamemode::Creative;
-        assert!(s.use_held_item());
-        assert_eq!(s.take_item_editor(), Some(ItemEditor::Wand { slot: 0 }));
-        s.set_wand_mob(0, "minecraft:deer".into());
-        assert_eq!(
-            s.inventory.held().unwrap().data.get().get("monster"),
-            Some(&Tag::String("minecraft:deer".into()))
-        );
-    }
-    #[test]
-    fn wand_uses_the_chosen_mob_on_each_face() {
-        let mut sim = Sim::new(World::new(112, WorldType::Empty)).unwrap();
-        let p = BlockPos { x: 8, y: 10, z: 8 };
-        sim.world.ensure_chunk(p.chunk()).unwrap();
-        sim.world.set_block(p, STONE, 0);
-        sim.player.gamemode = Gamemode::Creative;
-        sim.inventory.slots[0] = Some(ItemStack::new(SPAWNER_WAND, 1));
-        sim.set_wand_mob(0, "minecraft:deer".into());
-        for (face, at) in [
-            (Direction::Down, [8.5, 10., 8.5]),
-            (Direction::Up, [8.5, 11., 8.5]),
-            (Direction::North, [8.5, 10.5, 8.]),
-            (Direction::South, [8.5, 10.5, 9.]),
-            (Direction::West, [8., 10.5, 8.5]),
-            (Direction::East, [9., 10.5, 8.5]),
-        ] {
-            let hit = RaycastHit {
-                pos: p,
-                face,
-                distance: 1.,
-            };
-            assert!(sim.use_block(hit, &mut vec![]));
-            assert_eq!(sim.take_item_editor(), None);
-            let actor = sim.extended_entities().last().unwrap();
-            assert_eq!(
-                actor.pose.kind,
-                entities::WorldEntityKind::Mob(entities::MobSpecies::Deer)
+    fn label_and_spawner_wand_editors() {
+        {
+            let mut s = Sim::new(World::new(13, WorldType::Empty)).unwrap();
+            let mut label = ItemStack::new(LABEL, 1);
+            label.data = ItemData::intern(
+                [
+                    ("overrideColor".into(), Tag::Byte(1)),
+                    ("color".into(), Tag::Byte(7)),
+                ]
+                .into(),
             );
-            assert_eq!(actor.pose.position, DVec3::from_array(at));
+            s.inventory.slots[0] = Some(label);
+            assert!(s.use_held_item());
+            assert_eq!(
+                s.take_item_editor(),
+                Some(ItemEditor::Label { slot: 0, color: 7 })
+            );
+            assert_eq!(s.take_item_editor(), None);
+            s.finish_label(0, "§aBlue sheep");
+            let tags = s.inventory.held().unwrap().data.get();
+            assert_eq!(tags.get("name"), Some(&Tag::String("Blue sheep".into())));
+            assert_eq!(tags.get("color"), Some(&Tag::Byte(7)));
+            assert!(!s.request_item_editor());
+        }
+        {
+            let mut s = Sim::new(World::new(13, WorldType::Empty)).unwrap();
+            s.inventory.slots[0] = Some(ItemStack::new(SPAWNER_WAND, 1));
+            assert!(s.use_held_item());
+            assert_eq!(s.take_item_editor(), Some(ItemEditor::WrongMode));
+            s.player.gamemode = Gamemode::Creative;
+            assert!(s.use_held_item());
+            assert_eq!(s.take_item_editor(), Some(ItemEditor::Wand { slot: 0 }));
+            s.set_wand_mob(0, "minecraft:deer".into());
+            assert_eq!(
+                s.inventory.held().unwrap().data.get().get("monster"),
+                Some(&Tag::String("minecraft:deer".into()))
+            );
+        }
+        {
+            let mut sim = Sim::new(World::new(112, WorldType::Empty)).unwrap();
+            let p = BlockPos { x: 8, y: 10, z: 8 };
+            sim.world.ensure_chunk(p.chunk()).unwrap();
+            sim.world.set_block(p, STONE, 0);
+            sim.player.gamemode = Gamemode::Creative;
+            sim.inventory.slots[0] = Some(ItemStack::new(SPAWNER_WAND, 1));
+            sim.set_wand_mob(0, "minecraft:deer".into());
+            for (face, at) in [
+                (Direction::Down, [8.5, 10., 8.5]),
+                (Direction::Up, [8.5, 11., 8.5]),
+                (Direction::North, [8.5, 10.5, 8.]),
+                (Direction::South, [8.5, 10.5, 9.]),
+                (Direction::West, [8., 10.5, 8.5]),
+                (Direction::East, [9., 10.5, 8.5]),
+            ] {
+                let hit = RaycastHit {
+                    pos: p,
+                    face,
+                    distance: 1.,
+                };
+                assert!(sim.use_block(hit, &mut vec![]));
+                assert_eq!(sim.take_item_editor(), None);
+                let actor = sim.extended_entities().last().unwrap();
+                assert_eq!(
+                    actor.pose.kind,
+                    entities::WorldEntityKind::Mob(entities::MobSpecies::Deer)
+                );
+                assert_eq!(actor.pose.position, DVec3::from_array(at));
+            }
         }
     }
 }

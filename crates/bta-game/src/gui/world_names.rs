@@ -72,28 +72,29 @@ mod tests {
     use super::*;
 
     #[test]
-    fn seeded_english_sequence_from_java() {
-        let Some(cache) = bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
-        else {
-            return;
-        };
-        let text = std::fs::read_to_string(cache.join(DEFAULT)).unwrap();
-        let mut rng = JavaRandom::new(0);
-        for expected in [
-            "Big Park",
-            "The Impartial Canyon",
-            "The Hamlet of Piano",
-            "Creek of the Glad",
-        ] {
-            assert_eq!(name(&text, &mut rng).as_deref(), Some(expected));
+    fn world_name_generation_and_translation() {
+        {
+            let Some(cache) =
+                bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
+            else {
+                return;
+            };
+            let text = std::fs::read_to_string(cache.join(DEFAULT)).unwrap();
+            let mut rng = JavaRandom::new(0);
+            for expected in [
+                "Big Park",
+                "The Impartial Canyon",
+                "The Hamlet of Piano",
+                "Creek of the Glad",
+            ] {
+                assert_eq!(name(&text, &mut rng).as_deref(), Some(expected));
+            }
         }
-    }
-
-    #[test]
-    fn translated_sections_reset_and_preserve_whitespace() {
-        let data = "[formats]\r%a %p %n %n\r[nouns]\nmar\n[adjectives]\r\n# skip\nélevé\n[place-nouns]\nold\n[place-nouns]\nîle ";
-        let mut rng = JavaRandom::new(1);
-        assert_eq!(name(data, &mut rng).as_deref(), Some("Élevé Île  Mar Mar"));
-        assert_eq!(name("[formats]\n%p", &mut rng), None);
+        {
+            let data = "[formats]\r%a %p %n %n\r[nouns]\nmar\n[adjectives]\r\n# skip\nélevé\n[place-nouns]\nold\n[place-nouns]\nîle ";
+            let mut rng = JavaRandom::new(1);
+            assert_eq!(name(data, &mut rng).as_deref(), Some("Élevé Île  Mar Mar"));
+            assert_eq!(name("[formats]\n%p", &mut rng), None);
+        }
     }
 }

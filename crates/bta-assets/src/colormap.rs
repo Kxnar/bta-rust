@@ -151,34 +151,16 @@ mod tests {
     }
 
     #[test]
-    fn bta_formula_coordinates() {
+    fn bta_colormap_coords_sampling_and_fallback() {
         assert_eq!(Colormap::grid_coords(1.0, 1.0), (0, 0));
         assert_eq!(Colormap::grid_coords(0.0, 0.0), (255, 255));
         assert_eq!(Colormap::grid_coords(0.5, 1.0), (127, 127));
-        // H is multiplied by T before inverting.
-        let (t, h) = (0.8f64, 0.4f64);
-        assert_eq!(
-            Colormap::grid_coords(t, h),
-            (
-                (255.0 * (1.0 - t)) as usize,
-                (255.0 * (1.0 - h * t)) as usize
-            )
-        );
-        assert_eq!(Colormap::grid_coords(t, h), (50, 173));
-        // Clamping.
+        assert_eq!(Colormap::grid_coords(0.8, 0.4), (50, 173));
         assert_eq!(Colormap::grid_coords(2.0, -1.0), (0, 255));
-    }
-
-    #[test]
-    fn sample_reads_row_major() {
         let m = gradient();
         let (x, y) = Colormap::grid_coords(0.7, 0.6);
         assert_eq!(m.sample(0.7, 0.6), ((x as u32) << 8) | y as u32);
         assert_eq!(m.sample(1.0, 1.0), 0);
-    }
-
-    #[test]
-    fn small_maps_scale_and_variant_fallback() {
         let one = Colormap {
             width: 1,
             height: 1,
@@ -188,7 +170,6 @@ mod tests {
         let mut cm = Colormaps::default();
         cm.maps.insert("oak/default".into(), one.clone());
         assert_eq!(cm.get("oak", "overworld_fall").unwrap().pixels, one.pixels);
-        assert!(cm.foliage().is_some());
-        assert!(cm.grass().is_none());
+        assert!(cm.foliage().is_some() && cm.grass().is_none());
     }
 }

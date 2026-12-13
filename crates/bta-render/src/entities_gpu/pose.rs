@@ -274,36 +274,89 @@ fn item_bone_scale(left_handed: bool) -> Mat4 {
 
 #[cfg(test)]
 #[test]
-fn pack_third_person_display_matches_pinned_item_bone_matrices() {
-    use bta_assets::models::ModelDisplayPos;
+fn entity_pose_transforms_and_limbs() {
+    {
+        use bta_assets::models::ModelDisplayPos;
 
-    let sample = Vec3::new(0.5, -0.5, 0.5);
-    for (left, pose, expected) in [
-        (
-            false,
-            ModelDisplayPos {
-                translation: [-3., 7., 5.],
-                rotation: [31., -46., 67.],
-                scale: [1.1, 0.7, 0.3],
+        let sample = Vec3::new(0.5, -0.5, 0.5);
+        for (left, pose, expected) in [
+            (
+                false,
+                ModelDisplayPos {
+                    translation: [-3., 7., 5.],
+                    rotation: [31., -46., 67.],
+                    scale: [1.1, 0.7, 0.3],
+                },
+                Vec3::new(-1.242_188_2, 8.020_5, 14.763_462),
+            ),
+            (
+                true,
+                ModelDisplayPos {
+                    translation: [5., 2., -4.],
+                    rotation: [-19., 55., 24.],
+                    scale: [0.8, 1.35, 0.6],
+                },
+                Vec3::new(-8.092_926, -8.500_645, -3.786_551),
+            ),
+        ] {
+            let matrix = item_bone_scale(left) * crate::overlay::block_display_matrix(pose, left);
+            let actual = matrix.transform_point3(sample);
+            assert!(
+                actual.abs_diff_eq(expected, 1e-5),
+                "{actual:?} != {expected:?}"
+            );
+        }
+    }
+    {
+        let anim = Anim {
+            kind: AnimKind::Wolf {
+                sitting: false,
+                tail: 0.,
+                shake: Some(bta_world::entities::WolfShakePose {
+                    roll: [0.1, 0.2, 0.3, 0.4],
+                    shading: 0.75,
+                }),
             },
-            Vec3::new(-1.242_188_2, 8.020_5, 14.763_462),
-        ),
-        (
-            true,
-            ModelDisplayPos {
-                translation: [5., 2., -4.],
-                rotation: [-19., 55., 24.],
-                scale: [0.8, 1.35, 0.6],
+            ..Default::default()
+        };
+        let bones = ["head", "upperBody", "body", "tail", "leg0"];
+        let rolls = bones.map(|bone| bone_angles(bone, Vec3::ZERO, &anim).0.z);
+        assert_eq!(rolls, [-0.1, -0.2, -0.3, -0.4, 0.]);
+    }
+    {
+        let anim = Anim {
+            kind: AnimKind::Spider,
+            ..Default::default()
+        };
+        let (front, _) = bone_angles("leg0", Vec3::ZERO, &anim);
+        let (mirror, _) = bone_angles("leg1", Vec3::ZERO, &anim);
+        let (rear, _) = bone_angles("leg6", Vec3::ZERO, &anim);
+        assert_eq!(front, Vec3::new(0., PI / 4., PI / 4.));
+        assert!((Mat4::from_rotation_z(front.z) * Vec3::NEG_X.extend(0.)).y < 0.);
+        assert_eq!(mirror, -front);
+        assert_eq!(rear, Vec3::new(0., -PI / 4., PI / 4.));
+    }
+    {
+        // MODEL-07: MobRendererGiant(0.5, 6).
+        assert_eq!(model_scale(&EntityAppearance::Giant), 6.);
+        assert_eq!(model_scale(&EntityAppearance::ArmoredZombie), 1.);
+        assert_eq!(model_scale(&EntityAppearance::Spider), 1.);
+    }
+    {
+        let a = Anim {
+            limb_swing: 1.,
+            limb_amount: 1.,
+            kind: AnimKind::Biped {
+                zombie: false,
+                sneaking: false,
             },
-            Vec3::new(-8.092_926, -8.500_645, -3.786_551),
-        ),
-    ] {
-        let matrix = item_bone_scale(left) * crate::overlay::block_display_matrix(pose, left);
-        let actual = matrix.transform_point3(sample);
-        assert!(
-            actual.abs_diff_eq(expected, 1e-5),
-            "{actual:?} != {expected:?}"
-        );
+            ..Default::default()
+        };
+        let (r, _) = bone_angles("rightLeg", Vec3::ZERO, &a);
+        let (l, _) = bone_angles("leftLeg", Vec3::ZERO, &a);
+        assert!((r.x + l.x).abs() < 1e-6 && r.x.abs() > 0.1);
+        let (arm, _) = bone_angles("rightArm", Vec3::ZERO, &a);
+        assert!(arm.x * r.x < 0., "arms swing against the same-side leg");
     }
 }
 
@@ -536,68 +589,5 @@ impl Models {
                 self.pose(ctx, &armor_key(m, piece), root, Some(&anim), material);
             }
         }
-    }
-}
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn wolf_shake_rolls_only_the_four_java_bones() {
-        let anim = Anim {
-            kind: AnimKind::Wolf {
-                sitting: false,
-                tail: 0.,
-                shake: Some(bta_world::entities::WolfShakePose {
-                    roll: [0.1, 0.2, 0.3, 0.4],
-                    shading: 0.75,
-                }),
-            },
-            ..Default::default()
-        };
-        let bones = ["head", "upperBody", "body", "tail", "leg0"];
-        let rolls = bones.map(|bone| bone_angles(bone, Vec3::ZERO, &anim).0.z);
-        assert_eq!(rolls, [-0.1, -0.2, -0.3, -0.4, 0.]);
-    }
-
-    #[test]
-    fn spider_legs_fan_out_and_angle_down_at_rest() {
-        let anim = Anim {
-            kind: AnimKind::Spider,
-            ..Default::default()
-        };
-        let (front, _) = bone_angles("leg0", Vec3::ZERO, &anim);
-        let (mirror, _) = bone_angles("leg1", Vec3::ZERO, &anim);
-        let (rear, _) = bone_angles("leg6", Vec3::ZERO, &anim);
-        assert_eq!(front, Vec3::new(0., PI / 4., PI / 4.));
-        assert!((Mat4::from_rotation_z(front.z) * Vec3::NEG_X.extend(0.)).y < 0.);
-        assert_eq!(mirror, -front);
-        assert_eq!(rear, Vec3::new(0., -PI / 4., PI / 4.));
-    }
-
-    #[test]
-    fn giants_scale_the_zombie_model_by_six() {
-        // MODEL-07: MobRendererGiant(0.5, 6).
-        assert_eq!(model_scale(&EntityAppearance::Giant), 6.);
-        assert_eq!(model_scale(&EntityAppearance::ArmoredZombie), 1.);
-        assert_eq!(model_scale(&EntityAppearance::Spider), 1.);
-    }
-
-    #[test]
-    fn biped_limbs_swing_in_opposition() {
-        let a = Anim {
-            limb_swing: 1.,
-            limb_amount: 1.,
-            kind: AnimKind::Biped {
-                zombie: false,
-                sneaking: false,
-            },
-            ..Default::default()
-        };
-        let (r, _) = bone_angles("rightLeg", Vec3::ZERO, &a);
-        let (l, _) = bone_angles("leftLeg", Vec3::ZERO, &a);
-        assert!((r.x + l.x).abs() < 1e-6 && r.x.abs() > 0.1);
-        let (arm, _) = bone_angles("rightArm", Vec3::ZERO, &a);
-        assert!(arm.x * r.x < 0., "arms swing against the same-side leg");
     }
 }

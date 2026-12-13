@@ -669,24 +669,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn screens_pause_and_hand() {
-        let mut g = GuiState::default();
-        assert!(!g.sim_paused() && g.shows_hand());
-        g.push(Screen::Death);
-        assert!(!g.sim_paused() && !g.shows_hand());
-        g.stack = vec![Screen::Pause];
-        assert!(g.sim_paused() && g.shows_hand());
-    }
-
-    #[test]
-    fn chat_and_sign_editing_pause_the_local_simulation() {
-        let mut gui = GuiState::default();
-        for screen in [Screen::Chat, Screen::SignEdit] {
-            gui.push(screen);
-            assert!(gui.sim_paused());
-            assert!(gui.shows_hand());
-            gui.pop();
-            assert!(!gui.sim_paused());
+    fn screen_pause_and_hand_visibility() {
+        {
+            let mut g = GuiState::default();
+            assert!(!g.sim_paused() && g.shows_hand());
+            g.push(Screen::Death);
+            assert!(!g.sim_paused() && !g.shows_hand());
+            g.stack = vec![Screen::Pause];
+            assert!(g.sim_paused() && g.shows_hand());
+        }
+        {
+            let mut gui = GuiState::default();
+            for screen in [Screen::Chat, Screen::SignEdit] {
+                gui.push(screen);
+                assert!(gui.sim_paused());
+                assert!(gui.shows_hand());
+                gui.pop();
+                assert!(!gui.sim_paused());
+            }
         }
     }
 }

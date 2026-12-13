@@ -303,172 +303,160 @@ mod tests {
     /// WORLD-25: past 128 blocks unnamed mobs go at once, also passive ones, while
     /// named mobs, saddled pigs and tamed wolves stay.
     #[test]
-    fn far_mobs_despawn_unless_kept() {
-        let w = world(2);
-        let at = DVec3::new(0.5, 4., 0.5);
-        let mut e = Entities::default();
-        let cow = spawn(&mut e, MobSpecies::Cow, at);
-        let pig = spawn(&mut e, MobSpecies::Pig, at);
-        spawn(&mut e, MobSpecies::Zombie, at);
-        let wolf = spawn(&mut e, MobSpecies::Wolf, at);
-        spawn(&mut e, MobSpecies::Squid, at);
-        e.tick_residency(&w, &env(11), at + DVec3::X * 127., None);
-        assert_eq!(alive(&e), 5);
-        set(&mut e, cow, "Nickname", Tag::String("Bess".into()));
-        set(&mut e, pig, "Saddle", Tag::Byte(1));
-        set(&mut e, wolf, "BtaRustTamed", Tag::Byte(1));
-        e.tick_residency(&w, &env(11), at + DVec3::X * 129., None);
-        assert_eq!(alive(&e), 3);
-        assert!(e.hostiles.is_empty());
-    }
-
-    /// WORLD-25: after 600 idle ticks a mob outside 32 blocks rolls one in 800, and
-    /// one inside 32 blocks starts over. A hurt also starts the count again.
-    #[test]
-    fn idle_mobs_roll_to_despawn() {
-        let w = world(2);
-        let at = DVec3::new(0.5, 4., 0.5);
-        let run = |distance: f64| {
+    fn mob_despawn_unloaded_wait_and_void_damage() {
+        {
+            let w = world(2);
+            let at = DVec3::new(0.5, 4., 0.5);
             let mut e = Entities::default();
-            for _ in 0..200 {
-                spawn(&mut e, MobSpecies::Butterfly, at);
-            }
-            for _ in 0..600 {
-                e.tick_residency(&w, &env(11), at + DVec3::X * distance, None);
-            }
-            assert_eq!(e.extra.len(), 200);
-            for _ in 0..400 {
-                e.tick_residency(&w, &env(11), at + DVec3::X * distance, None);
-            }
-            e
-        };
-        // 200 * (1 - (799/800)^400) is about 79.
-        let far = run(40.).extra.len();
-        assert!((90..155).contains(&far), "{far}");
-        let near = run(20.);
-        assert_eq!(near.extra.len(), 200);
-        assert!(near.extra.iter().any(|e| e.idle < 400));
-
-        let mut e = Entities::default();
-        let id = spawn(&mut e, MobSpecies::Cow, at);
-        e.list[0].idle = 500;
-        e.hurt_actor_with(id, MobSpecies::Cow, Hurt::environment(1, None));
-        assert_eq!(e.list[0].idle, 0);
-    }
-
-    /// WORLD-24: without every chunk within 32 blocks, nothing ticks, but mobs
-    /// still despawn.
-    #[test]
-    fn entities_near_unloaded_chunks_wait() {
-        let w = world(2);
-        let reg = crate::inventory::fallback_registry();
-        // Chunks -2..=2 cover columns -32..=47, so 15.5 + 32 fits and 16.5 + 32 does not.
-        for (x, asleep) in [(0.5, false), (15.5, false), (16.5, true), (-0.5, true)] {
-            let at = DVec3::new(x, 60., 8.5);
-            let mut e = Entities::default();
-            spawn(&mut e, MobSpecies::Cow, at);
+            let cow = spawn(&mut e, MobSpecies::Cow, at);
+            let pig = spawn(&mut e, MobSpecies::Pig, at);
             spawn(&mut e, MobSpecies::Zombie, at);
-            e.spawn(EntityKind::Dropped(ItemStack::new(1, 1)), at, DVec3::ZERO);
-            e.tick_residency(&w, &env(11), at, None);
-            for _ in 0..2 {
-                e.living_tick(&w, &env(11));
-                e.tick(&w, DVec3::splat(1e6), &mut Inventory::default(), &reg);
-            }
-            for y in e
-                .list
-                .iter()
-                .map(|e| e.state.position.y)
-                .chain(e.hostiles.iter().map(|e| e.state.position.y))
-            {
-                assert_eq!(y == 60., asleep, "{x}");
-            }
-            assert_eq!(e.list[1].age, if asleep { 0 } else { 2 });
-            e.tick_residency(&w, &env(11), at + DVec3::X * 200., None);
-            // Walking mobs may put it off, as Mob.updateAI does not run on a path.
-            assert!(!asleep || alive(&e) == 1, "only the item stays");
+            let wolf = spawn(&mut e, MobSpecies::Wolf, at);
+            spawn(&mut e, MobSpecies::Squid, at);
+            e.tick_residency(&w, &env(11), at + DVec3::X * 127., None);
+            assert_eq!(alive(&e), 5);
+            set(&mut e, cow, "Nickname", Tag::String("Bess".into()));
+            set(&mut e, pig, "Saddle", Tag::Byte(1));
+            set(&mut e, wolf, "BtaRustTamed", Tag::Byte(1));
+            e.tick_residency(&w, &env(11), at + DVec3::X * 129., None);
+            assert_eq!(alive(&e), 3);
+            assert!(e.hostiles.is_empty());
         }
-    }
+        {
+            let w = world(2);
+            let at = DVec3::new(0.5, 4., 0.5);
+            let run = |distance: f64| {
+                let mut e = Entities::default();
+                for _ in 0..200 {
+                    spawn(&mut e, MobSpecies::Butterfly, at);
+                }
+                for _ in 0..600 {
+                    e.tick_residency(&w, &env(11), at + DVec3::X * distance, None);
+                }
+                assert_eq!(e.extra.len(), 200);
+                for _ in 0..400 {
+                    e.tick_residency(&w, &env(11), at + DVec3::X * distance, None);
+                }
+                e
+            };
+            // 200 * (1 - (799/800)^400) is about 79.
+            let far = run(40.).extra.len();
+            assert!((90..155).contains(&far), "{far}");
+            let near = run(20.);
+            assert_eq!(near.extra.len(), 200);
+            assert!(near.extra.iter().any(|e| e.idle < 400));
 
-    /// WORLD-23: below y -64 a mob takes four damage through the hurt window, while
-    /// other entities are removed at once.
-    #[test]
-    fn the_void_hurts_mobs_over_time() {
-        let w = world(2);
-        let at = DVec3::new(8.5, -65., 8.5);
-        let mut e = Entities::default();
-        let id = spawn(&mut e, MobSpecies::Cow, at);
-        let health = |e: &Entities| e.list[0].original.get("Health").cloned();
-        let mut seen = Vec::new();
-        for _ in 0..21 {
-            e.living_tick(&w, &env(11));
-            seen.push(health(&e).unwrap());
+            let mut e = Entities::default();
+            let id = spawn(&mut e, MobSpecies::Cow, at);
+            e.list[0].idle = 500;
+            e.hurt_actor_with(id, MobSpecies::Cow, Hurt::environment(1, None));
+            assert_eq!(e.list[0].idle, 0);
         }
-        // 10 hearts-points: 4 at once, then 4 each time the window half closes.
-        assert_eq!(seen[0], Tag::Short(6));
-        assert_eq!(seen[9], Tag::Short(6));
-        assert_eq!(seen[10], Tag::Short(2));
-        assert_eq!(seen[20], Tag::Short(-2));
-        assert!(e.list[0].state.id == id && e.list[0].dying());
+        {
+            let w = world(2);
+            let reg = crate::inventory::fallback_registry();
+            // Chunks -2..=2 cover columns -32..=47, so 15.5 + 32 fits and 16.5 + 32 does not.
+            for (x, asleep) in [(0.5, false), (15.5, false), (16.5, true), (-0.5, true)] {
+                let at = DVec3::new(x, 60., 8.5);
+                let mut e = Entities::default();
+                spawn(&mut e, MobSpecies::Cow, at);
+                spawn(&mut e, MobSpecies::Zombie, at);
+                e.spawn(EntityKind::Dropped(ItemStack::new(1, 1)), at, DVec3::ZERO);
+                e.tick_residency(&w, &env(11), at, None);
+                for _ in 0..2 {
+                    e.living_tick(&w, &env(11));
+                    e.tick(&w, DVec3::splat(1e6), &mut Inventory::default(), &reg);
+                }
+                for y in e
+                    .list
+                    .iter()
+                    .map(|e| e.state.position.y)
+                    .chain(e.hostiles.iter().map(|e| e.state.position.y))
+                {
+                    assert_eq!(y == 60., asleep, "{x}");
+                }
+                assert_eq!(e.list[1].age, if asleep { 0 } else { 2 });
+                e.tick_residency(&w, &env(11), at + DVec3::X * 200., None);
+                // Walking mobs may put it off, as Mob.updateAI does not run on a path.
+                assert!(!asleep || alive(&e) == 1, "only the item stays");
+            }
+        }
+        {
+            let w = world(2);
+            let at = DVec3::new(8.5, -65., 8.5);
+            let mut e = Entities::default();
+            let id = spawn(&mut e, MobSpecies::Cow, at);
+            let health = |e: &Entities| e.list[0].original.get("Health").cloned();
+            let mut seen = Vec::new();
+            for _ in 0..21 {
+                e.living_tick(&w, &env(11));
+                seen.push(health(&e).unwrap());
+            }
+            // 10 hearts-points: 4 at once, then 4 each time the window half closes.
+            assert_eq!(seen[0], Tag::Short(6));
+            assert_eq!(seen[9], Tag::Short(6));
+            assert_eq!(seen[10], Tag::Short(2));
+            assert_eq!(seen[20], Tag::Short(-2));
+            assert!(e.list[0].state.id == id && e.list[0].dying());
+        }
     }
 
     /// SPAWN-08: clusters leave by day, when empty and past 12,000 ticks.
     #[test]
-    fn firefly_clusters_expire() {
-        let w = world(2);
-        let at = DVec3::new(8.5, 20., 8.5);
-        let mut rng = JavaRandom::new(1);
-        let left = |darkness, key: &str, value| {
-            let mut e = Entities::default();
-            let id = spawn(&mut e, MobSpecies::FireflyCluster, at);
-            if !key.is_empty() {
-                set(&mut e, id, key, Tag::Int(value));
-            }
-            e.tick_fireflies(&w, &env(darkness), &mut rng);
-            e.extra.len()
-        };
-        let mut left = left;
-        assert_eq!(left(11, "", 0), 1);
-        assert_eq!(left(4, "", 0), 1);
-        assert_eq!(left(3, "", 0), 0);
-        assert_eq!(left(11, "FireflyCount", 0), 0);
-        assert_eq!(left(11, "FireflyAge", 11999), 1);
-        assert_eq!(left(11, "FireflyAge", 12000), 0);
-    }
-
-    /// SPAWN-08: the slow update merges same-coloured neighbours whose sum stays
-    /// under 64, grows the cluster and takes the biome's colour.
-    #[test]
-    fn firefly_clusters_merge_and_grow() {
-        let w = world(2);
-        let at = DVec3::new(8.5, 20., 8.5);
-        let mut rng = JavaRandom::new(1);
-        let mut run = |counts: [i32; 2], colours: [i8; 2], gap: f64| {
-            let mut e = Entities::default();
-            for i in 0..2 {
-                let p = at + DVec3::X * (gap * i as f64);
-                let id = spawn(&mut e, MobSpecies::FireflyCluster, p);
-                set(&mut e, id, "FireflyCount", Tag::Int(counts[i]));
-                set(&mut e, id, "ClusterSize", Tag::Int(0));
-                set(&mut e, id, "colour", Tag::Byte(colours[i]));
-                e.extra[i].slow_update = Some(if i == 0 { 1 } else { 400 });
-            }
-            e.tick_fireflies(&w, &env(11), &mut rng);
-            e
-        };
-        let data = |e: &Entities, i: usize, k| int(&e.extra[i].original, k);
-        // The larger cluster wins, whichever one runs the update.
-        let e = run([10, 5], [0, 0], 1.5);
-        assert_eq!((e.extra.len(), data(&e, 0, "FireflyCount")), (1, 15));
-        assert_eq!(data(&e, 0, "ClusterSize"), 1);
-        assert_eq!(e.extra[0].slow_update, Some(500));
-        let e = run([5, 10], [0, 0], 1.5);
-        assert_eq!((e.extra.len(), data(&e, 0, "FireflyCount")), (1, 15));
-        assert_eq!(e.extra[0].slow_update, Some(399));
-        assert_eq!(run([32, 32], [0, 0], 1.5).extra.len(), 2);
-        assert_eq!(run([5, 10], [0, 1], 1.5).extra.len(), 2);
-        assert_eq!(run([5, 10], [0, 0], 3.).extra.len(), 2);
-        // Flat worlds have no firefly biome, so clusters turn green.
-        let e = run([5, 10], [2, 1], 1.5);
-        assert_eq!(e.extra[0].original.get("colour"), Some(&Tag::Byte(0)));
+    fn firefly_cluster_lifecycle() {
+        {
+            let w = world(2);
+            let at = DVec3::new(8.5, 20., 8.5);
+            let mut rng = JavaRandom::new(1);
+            let left = |darkness, key: &str, value| {
+                let mut e = Entities::default();
+                let id = spawn(&mut e, MobSpecies::FireflyCluster, at);
+                if !key.is_empty() {
+                    set(&mut e, id, key, Tag::Int(value));
+                }
+                e.tick_fireflies(&w, &env(darkness), &mut rng);
+                e.extra.len()
+            };
+            let mut left = left;
+            assert_eq!(left(11, "", 0), 1);
+            assert_eq!(left(4, "", 0), 1);
+            assert_eq!(left(3, "", 0), 0);
+            assert_eq!(left(11, "FireflyCount", 0), 0);
+            assert_eq!(left(11, "FireflyAge", 11999), 1);
+            assert_eq!(left(11, "FireflyAge", 12000), 0);
+        }
+        {
+            let w = world(2);
+            let at = DVec3::new(8.5, 20., 8.5);
+            let mut rng = JavaRandom::new(1);
+            let mut run = |counts: [i32; 2], colours: [i8; 2], gap: f64| {
+                let mut e = Entities::default();
+                for i in 0..2 {
+                    let p = at + DVec3::X * (gap * i as f64);
+                    let id = spawn(&mut e, MobSpecies::FireflyCluster, p);
+                    set(&mut e, id, "FireflyCount", Tag::Int(counts[i]));
+                    set(&mut e, id, "ClusterSize", Tag::Int(0));
+                    set(&mut e, id, "colour", Tag::Byte(colours[i]));
+                    e.extra[i].slow_update = Some(if i == 0 { 1 } else { 400 });
+                }
+                e.tick_fireflies(&w, &env(11), &mut rng);
+                e
+            };
+            let data = |e: &Entities, i: usize, k| int(&e.extra[i].original, k);
+            // The larger cluster wins, whichever one runs the update.
+            let e = run([10, 5], [0, 0], 1.5);
+            assert_eq!((e.extra.len(), data(&e, 0, "FireflyCount")), (1, 15));
+            assert_eq!(data(&e, 0, "ClusterSize"), 1);
+            assert_eq!(e.extra[0].slow_update, Some(500));
+            let e = run([5, 10], [0, 0], 1.5);
+            assert_eq!((e.extra.len(), data(&e, 0, "FireflyCount")), (1, 15));
+            assert_eq!(e.extra[0].slow_update, Some(399));
+            assert_eq!(run([32, 32], [0, 0], 1.5).extra.len(), 2);
+            assert_eq!(run([5, 10], [0, 1], 1.5).extra.len(), 2);
+            assert_eq!(run([5, 10], [0, 0], 3.).extra.len(), 2);
+            // Flat worlds have no firefly biome, so clusters turn green.
+            let e = run([5, 10], [2, 1], 1.5);
+            assert_eq!(e.extra[0].original.get("colour"), Some(&Tag::Byte(0)));
+        }
     }
 }

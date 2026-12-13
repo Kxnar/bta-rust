@@ -526,34 +526,34 @@ mod tests {
     }
 
     #[test]
-    fn shifting_keeps_missing_slots_and_clamps() {
-        let sel = [pack("a"), pack("b"), pack("c")];
-        let mut v: Vec<String> = ["a", "gone", "b", "c"].map(String::from).to_vec();
-        shift_pack(&mut v, &sel, "a", 1);
-        assert_eq!(v, ["b", "gone", "a", "c"]);
-        shift_pack(&mut v, &sel, "a", 9);
-        assert_eq!(v, ["b", "gone", "c", "a"]);
-        shift_pack(&mut v, &sel, "a", -9);
-        assert_eq!(v, ["a", "gone", "b", "c"]);
-        shift_pack(&mut v, &sel, "x", 1);
-        assert_eq!(v, ["a", "gone", "b", "c"]);
-    }
-
-    #[test]
-    fn rows_and_heights() {
-        let mut st = PacksState {
-            assets: vec![pack("a.zip"), pack("b")],
-            ..Default::default()
-        };
-        let mut c = GameConfig::default();
-        assert_eq!(st.height(PackRow::SelectedAssets, &c), 38.0);
-        assert_eq!(st.height(PackRow::AvailableAssets, &c), 73.0);
-        c.asset_packs = vec!["b".into(), "a.zip".into(), "missing".into()];
-        assert_eq!(st.height(PackRow::SelectedAssets, &c), 108.0);
-        assert_eq!(st.height(PackRow::AvailableAssets, &c), 20.0);
-        st.languages = vec![LanguagePack::default_language()];
-        assert_eq!(st.height(PackRow::Languages, &c), 38.0);
-        assert_eq!(st.height(PackRow::ApplyAssetPacks, &c), 24.0);
-        assert!(PackRow::ApplyAssetPacks.is_shortcut() && !PackRow::Languages.is_shortcut());
+    fn options_packs_rows_and_shifting() {
+        {
+            let sel = [pack("a"), pack("b"), pack("c")];
+            let mut v: Vec<String> = ["a", "gone", "b", "c"].map(String::from).to_vec();
+            shift_pack(&mut v, &sel, "a", 1);
+            assert_eq!(v, ["b", "gone", "a", "c"]);
+            shift_pack(&mut v, &sel, "a", 9);
+            assert_eq!(v, ["b", "gone", "c", "a"]);
+            shift_pack(&mut v, &sel, "a", -9);
+            assert_eq!(v, ["a", "gone", "b", "c"]);
+            shift_pack(&mut v, &sel, "x", 1);
+            assert_eq!(v, ["a", "gone", "b", "c"]);
+        }
+        {
+            let mut st = PacksState {
+                assets: vec![pack("a.zip"), pack("b")],
+                ..Default::default()
+            };
+            let mut c = GameConfig::default();
+            assert_eq!(st.height(PackRow::SelectedAssets, &c), 38.0);
+            assert_eq!(st.height(PackRow::AvailableAssets, &c), 73.0);
+            c.asset_packs = vec!["b".into(), "a.zip".into(), "missing".into()];
+            assert_eq!(st.height(PackRow::SelectedAssets, &c), 108.0);
+            assert_eq!(st.height(PackRow::AvailableAssets, &c), 20.0);
+            st.languages = vec![LanguagePack::default_language()];
+            assert_eq!(st.height(PackRow::Languages, &c), 38.0);
+            assert_eq!(st.height(PackRow::ApplyAssetPacks, &c), 24.0);
+            assert!(PackRow::ApplyAssetPacks.is_shortcut() && !PackRow::Languages.is_shortcut());
+        }
     }
 }

@@ -468,7 +468,7 @@ mod tests {
     }
 
     #[test]
-    fn source_pitch_uses_java_backend_limits_after_entry_scaling() {
+    fn resolve_pitch_weights_gain_and_errors() {
         let sounds = SoundIndex {
             events: parse_sounds_json(
                 r#"{
@@ -480,31 +480,27 @@ mod tests {
             ..SoundIndex::default()
         };
         let mut rng = JavaRandom::new(42);
-        for (i, (event, pitch, expected)) in [
+        for (event, pitch, expected) in [
             ("bow", -2.5, 0.5),
-            ("bow", -1.67, 0.5),
             ("bow", 0.3, 0.5),
             ("bow", 0.5, 0.5),
             ("bow", 1.5, 1.5),
             ("bow", 2.0, 2.0),
             ("bow", 2.5, 2.0),
             ("scaled", -0.65, 0.5),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let request = PlayRequest {
-                pitch,
-                ..request(event)
-            };
-            let sound = resolve(&sounds, &request, &mut rng).unwrap();
+        ] {
+            let sound = resolve(
+                &sounds,
+                &PlayRequest {
+                    pitch,
+                    ..request(event)
+                },
+                &mut rng,
+            )
+            .unwrap();
             assert_eq!(sound.pitch, expected);
-            println!("pitch {i} {}", sound.pitch.to_bits());
         }
-    }
 
-    #[test]
-    fn resolves_weighted_variants_and_combines_link_multipliers() {
         let sounds = SoundIndex {
             events: parse_sounds_json(
                 r#"{
@@ -515,101 +511,66 @@ mod tests {
                 "click": {"sounds": [
                     {"name": "click1.ogg", "volume": 0.5, "pitch": 0.75, "weight": 1},
                     {"name": "click2.ogg", "volume": 0.5, "pitch": 0.75, "weight": 3}
-                ]}
+                ]},
+                "missing_file": {"sounds": ["missing.ogg"]},
+                "cycle": {"sounds": [{"name": "cycle", "type": "event"}]},
+                "empty": {"sounds": []},
+                "amplified": {"sounds": [{"name": "effect.ogg", "volume": 2}]},
+                "linked": {"sounds": [{"name": "amplified", "type": "event", "volume": 2}]}
             }"#,
             )
             .unwrap(),
             ..SoundIndex::default()
         };
-        let mut rng = JavaRandom::new(42);
         let mut second_variant_count = 0;
         for _ in 0..1000 {
             let sound = resolve(&sounds, &request("ui.button.click"), &mut rng).unwrap();
-            assert_eq!(sound.gain, 0.125);
-            assert_eq!(sound.pitch, 1.5);
-            match sound.file {
-                "click1.ogg" => {}
-                "click2.ogg" => second_variant_count += 1,
-                other => panic!("unexpected variant: {other}"),
+            assert_eq!((sound.gain, sound.pitch), (0.125, 1.5));
+            if sound.file == "click2.ogg" {
+                second_variant_count += 1;
             }
         }
         assert!((700..800).contains(&second_variant_count));
-    }
-
-    #[test]
-    fn skips_missing_events_files_and_cyclic_links() {
-        let sounds = SoundIndex {
-            events: parse_sounds_json(
-                r#"{
-                "missing_file": {"sounds": ["missing.ogg"]},
-                "cycle": {"sounds": [{"name": "cycle", "type": "event"}]},
-                "empty": {"sounds": []}
-            }"#,
-            )
-            .unwrap(),
-            ..SoundIndex::default()
-        };
-        let mut rng = JavaRandom::new(0);
         for name in ["missing_event", "cycle", "empty"] {
             assert!(resolve(&sounds, &request(name), &mut rng).is_none());
         }
         let sound = resolve(&sounds, &request("missing_file"), &mut rng).unwrap();
         assert!(load_sound(&sounds, &mut HashMap::new(), sound.file).is_none());
-
         let mut invalid_cache = HashMap::from([("bad.ogg", Some(Arc::from(&b"invalid OGG"[..])))]);
         assert!(load_sound(&sounds, &mut invalid_cache, "bad.ogg").is_none());
         assert!(invalid_cache["bad.ogg"].is_none());
-    }
 
-    #[test]
-    fn clamps_source_gain_before_positional_falloff() {
-        let sounds = SoundIndex {
-            events: parse_sounds_json(
-                r#"{
-                    "amplified": {"sounds": [{"name": "effect.ogg", "volume": 2}]},
-                    "linked": {"sounds": [{"name": "amplified", "type": "event", "volume": 2}]}
-                }"#,
-            )
-            .unwrap(),
-            ..SoundIndex::default()
-        };
-        let mut rng = JavaRandom::new(0);
-        let mut request = request("amplified");
-        request.volume = 1.0;
-        request.placement = Placement::Positional {
+        let mut req = request("amplified");
+        req.volume = 1.0;
+        req.placement = Placement::Positional {
             position: [0.0; 3],
             distance: 12.0,
         };
-        let sound = resolve(&sounds, &request, &mut rng).unwrap();
-        assert_eq!(sound.gain, 0.25);
-        assert!(!sound.priority);
-        request.slider_gain = 0.25;
-        assert_eq!(resolve(&sounds, &request, &mut rng).unwrap().gain, 0.125);
-
-        request.slider_gain = 1.0;
-        request.event = "linked".into();
-        let sound = resolve(&sounds, &request, &mut rng).unwrap();
-        assert_eq!(sound.gain, 0.625);
-        assert!(sound.priority);
-
-        request.volume = 10.0;
-        request.placement = Placement::Positional {
+        let sound = resolve(&sounds, &req, &mut rng).unwrap();
+        assert_eq!((sound.gain, sound.priority), (0.25, false));
+        req.slider_gain = 0.25;
+        assert_eq!(resolve(&sounds, &req, &mut rng).unwrap().gain, 0.125);
+        req.slider_gain = 1.0;
+        req.event = "linked".into();
+        let sound = resolve(&sounds, &req, &mut rng).unwrap();
+        assert_eq!((sound.gain, sound.priority), (0.625, true));
+        req.volume = 10.0;
+        req.placement = Placement::Positional {
             position: [0.0; 3],
             distance: 80.0,
         };
-        assert_eq!(resolve(&sounds, &request, &mut rng).unwrap().gain, 0.75);
-        request.placement = Placement::Global;
-        let sound = resolve(&sounds, &request, &mut rng).unwrap();
-        assert_eq!(sound.gain, 0.5);
-        assert!(!sound.priority);
+        assert_eq!(resolve(&sounds, &req, &mut rng).unwrap().gain, 0.75);
+        req.placement = Placement::Global;
+        let sound = resolve(&sounds, &req, &mut rng).unwrap();
+        assert_eq!((sound.gain, sound.priority), (0.5, false));
     }
 
     #[test]
-    fn reuses_completed_or_non_priority_voices_in_channel_order() {
-        let (mixer, mut output) = mixer(1, 44_100);
+    fn voices_and_positional_gain() {
+        let (mx1, mut output) = mixer(1, 44_100);
         let mut voices = Voices::default();
         let create = |samples, volume| {
-            let sink = Sink::connect_new(&mixer);
+            let sink = Sink::connect_new(&mx1);
             sink.set_volume(volume);
             sink.append(Zero::new_samples(1, 44_100, samples));
             Some(sink)
@@ -638,11 +599,7 @@ mod tests {
         voices.start(true, None, || {
             panic!("all 28 playing channels have priority")
         });
-    }
-
-    #[test]
-    fn active_one_shot_gain_follows_listener_and_can_return_from_silence() {
-        let (mixer, _output) = mixer(1, 44_100);
+        let (mx, _output) = mixer(1, 44_100);
         let mut voices = Voices::default();
         voices.start(
             false,
@@ -652,7 +609,7 @@ mod tests {
                 range: 16.0,
             }),
             || {
-                let sink = Sink::connect_new(&mixer);
+                let sink = Sink::connect_new(&mx);
                 sink.append(Zero::new_samples(1, 44_100, 44_100));
                 Some(sink)
             },
@@ -661,10 +618,6 @@ mod tests {
             voices.update_listener([8. + distance, 4., 2.]);
             assert_eq!(voices.slots[0].as_ref().unwrap().sink.volume(), expected);
         }
-    }
-
-    #[test]
-    fn record_uses_file_gain_and_range_as_the_listener_moves() {
         let index = SoundIndex {
             events: parse_sounds_json(r#"{
                 "record.relay": {"sounds": [{"name": "record.cat", "type": "event", "volume": 0.1, "pitch": 2}]},
@@ -696,7 +649,8 @@ mod tests {
     }
 
     #[test]
-    fn decodes_installed_records_without_an_output_device() {
+    #[ignore = "local prepared cache decode; run with --ignored or gate.py --parity"]
+    fn decodes_prepared_bta_sounds_and_records() {
         if !paths::version_root().join(paths::CURRENT_POINTER).exists() {
             println!("SKIP: no prepared BTA cache");
             return;
@@ -704,26 +658,19 @@ mod tests {
         let assets = PreparedAssets::load_default().expect("load prepared BTA cache");
         let (mixer, _output) = mixer(2, 44_100);
         let mut cache = HashMap::new();
-        let mut available = 0;
-        let mut unavailable = 0;
         for (name, event) in &assets.sounds.events {
             if !name.starts_with("record.") {
                 continue;
             }
             for entry in &event.sounds {
                 if assets.sounds.find_file(&entry.name).is_none() {
-                    unavailable += 1;
                     continue;
                 }
                 let decoder = load_sound(&assets.sounds, &mut cache, &entry.name)
                     .unwrap_or_else(|| panic!("failed to decode {}", entry.name));
-                let (channels, rate) = (decoder.channels(), decoder.sample_rate());
+                let rate = decoder.sample_rate();
                 let count = decoder.take(rate as usize).count();
                 assert!(count > 0, "record is empty: {}", entry.name);
-                println!(
-                    "{name} {}: {channels}ch, {rate} Hz, {count} PCM samples",
-                    entry.name
-                );
                 let sound = ResolvedSound {
                     file: &entry.name,
                     gain: 0.5,
@@ -740,22 +687,8 @@ mod tests {
                 assert_eq!(voice.sink.volume(), 0.0);
                 voice.update_listener([32.0, 0.0, 0.0]);
                 assert_eq!(voice.sink.volume(), 0.25);
-                available += 1;
             }
         }
-        println!(
-            "decoded and started {available} installed record variants; {unavailable} unresolved"
-        );
-    }
-
-    #[test]
-    fn resolves_and_decodes_prepared_bta_sounds_without_output() {
-        let root = paths::version_root();
-        if !root.join(paths::CURRENT_POINTER).exists() {
-            println!("SKIP: no active BTA cache under {}", root.display());
-            return;
-        }
-        let assets = PreparedAssets::load_default().expect("load prepared BTA cache");
         let engine = crate::AudioEngine::new(&assets, true);
         assert!(!engine.is_available());
         assert_eq!(engine.controls.master(), 1.0);

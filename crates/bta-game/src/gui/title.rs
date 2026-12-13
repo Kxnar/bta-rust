@@ -1140,107 +1140,104 @@ mod tests {
 
     /// WORLD-28: Extended is the default and Debug ends the list.
     #[test]
-    fn world_settings_survive_creation_and_reopening() {
-        use bta_core::nbt::NbtTag;
-        let mut form = CreateForm {
-            cheats: true,
-            ..Default::default()
-        };
-        assert!(form.creation_settings().overworld_settings.is_empty());
-        form.settings.open();
-        form.settings.allow_hostile = false;
-        form.settings
-            .mob_overrides
-            .insert("minecraft:pig".into(), false);
-        form.settings
-            .mob_overrides
-            .insert("minecraft:cow".into(), true);
-        form.settings
-            .rules
-            .insert("fireSpread".into(), NbtTag::String("foliage".into()));
-        form.settings
-            .rules
-            .insert("keepInventory".into(), NbtTag::Byte(1));
-        let settings = form.creation_settings();
-        assert_eq!(settings.game_rules.len(), 18);
-        assert_eq!(settings.spawn_config["hostile"], NbtTag::Byte(0));
-        assert_eq!(settings.spawn_config["passive"], NbtTag::Byte(1));
-        assert_eq!(
-            settings.spawn_config["overrides"].get_byte("minecraft:pig"),
-            Some(0)
-        );
-        assert_eq!(
-            settings.spawn_config["overrides"].get_byte("minecraft:cow"),
-            Some(1)
-        );
-        let tmp = crate::scenario::TempDir::new("world-rules").unwrap();
-        let manager = crate::config::WorldManager::new(tmp.path().join("saves"));
-        let summary = manager
-            .create_from_menu(
-                "Settings",
-                "New World",
-                1,
-                WorldType::Flat,
-                settings.clone(),
-            )
-            .unwrap();
-        for (dim, expected) in [
-            (0, &settings.overworld_settings),
-            (1, &settings.nether_settings),
-        ] {
-            let data = bta_core::level::DimensionData::from_world_dir(&summary.path, dim).unwrap();
-            assert_eq!(&data.dimension_settings, expected);
+    fn title_create_world_defaults_and_settings() {
+        {
+            use bta_core::nbt::NbtTag;
+            let mut form = CreateForm {
+                cheats: true,
+                ..Default::default()
+            };
+            assert!(form.creation_settings().overworld_settings.is_empty());
+            form.settings.open();
+            form.settings.allow_hostile = false;
+            form.settings
+                .mob_overrides
+                .insert("minecraft:pig".into(), false);
+            form.settings
+                .mob_overrides
+                .insert("minecraft:cow".into(), true);
+            form.settings
+                .rules
+                .insert("fireSpread".into(), NbtTag::String("foliage".into()));
+            form.settings
+                .rules
+                .insert("keepInventory".into(), NbtTag::Byte(1));
+            let settings = form.creation_settings();
+            assert_eq!(settings.game_rules.len(), 18);
+            assert_eq!(settings.spawn_config["hostile"], NbtTag::Byte(0));
+            assert_eq!(settings.spawn_config["passive"], NbtTag::Byte(1));
             assert_eq!(
-                expected["minecraft:world_settings/starting_biome/enabled"],
-                NbtTag::Byte(0)
+                settings.spawn_config["overrides"].get_byte("minecraft:pig"),
+                Some(0)
+            );
+            assert_eq!(
+                settings.spawn_config["overrides"].get_byte("minecraft:cow"),
+                Some(1)
+            );
+            let tmp = crate::scenario::TempDir::new("world-rules").unwrap();
+            let manager = crate::config::WorldManager::new(tmp.path().join("saves"));
+            let summary = manager
+                .create_from_menu(
+                    "Settings",
+                    "New World",
+                    1,
+                    WorldType::Flat,
+                    settings.clone(),
+                )
+                .unwrap();
+            for (dim, expected) in [
+                (0, &settings.overworld_settings),
+                (1, &settings.nether_settings),
+            ] {
+                let data =
+                    bta_core::level::DimensionData::from_world_dir(&summary.path, dim).unwrap();
+                assert_eq!(&data.dimension_settings, expected);
+                assert_eq!(
+                    expected["minecraft:world_settings/starting_biome/enabled"],
+                    NbtTag::Byte(0)
+                );
+            }
+            let level = bta_world::WorldStorage::open(summary.path).unwrap().level;
+            assert!(level.cheats_enabled);
+            assert_eq!(level.game_rules, settings.game_rules);
+            assert_eq!(level.spawn_config, settings.spawn_config);
+        }
+        {
+            assert_eq!(
+                CreateForm::default().world_type,
+                WorldType::OverworldExtended
+            );
+            assert_eq!(
+                crate::gui::world_settings::TYPES[..2],
+                [WorldType::OverworldExtended, WorldType::OverworldDefault]
             );
         }
-        let level = bta_world::WorldStorage::open(summary.path).unwrap().level;
-        assert!(level.cheats_enabled);
-        assert_eq!(level.game_rules, settings.game_rules);
-        assert_eq!(level.spawn_config, settings.spawn_config);
-    }
-
-    #[test]
-    fn new_world_starts_with_overworld_extended() {
-        assert_eq!(
-            CreateForm::default().world_type,
-            WorldType::OverworldExtended
-        );
-        assert_eq!(
-            crate::gui::world_settings::TYPES[..2],
-            [WorldType::OverworldExtended, WorldType::OverworldDefault]
-        );
-    }
-
-    #[test]
-    fn seeds_and_world_type_names() {
-        assert_eq!(parse_seed("12345"), Some(12345));
-        assert_eq!(parse_seed("-7"), Some(-7));
-        assert_eq!(parse_seed(""), None);
-        assert_eq!(parse_seed("0"), None);
-        assert_eq!(parse_seed("-٠"), None);
-        assert_eq!(parse_seed("+１２"), Some(12));
-        assert_eq!(parse_seed("  "), Some(1024));
-        assert_eq!(parse_seed(" 1 "), Some(32_303));
-        // Java "hello".hashCode() == 99162322
-        assert_eq!(parse_seed("hello"), Some(99_162_322));
-        assert_eq!(
-            short_world_type("minecraft:overworld.default"),
-            "overworld.default"
-        );
-    }
-
-    #[test]
-    fn reroll_seed_clears_the_manual_seed() {
-        let mut form = CreateForm {
-            seed_hint: Some(77),
-            ..CreateForm::default()
-        };
-        form.fields[1].set("manual seed".to_owned());
-        form.reroll_seed(0);
-        assert!(form.fields[1].value.is_empty());
-        assert_eq!(form.seed_hint, Some(0));
+        {
+            assert_eq!(parse_seed("12345"), Some(12345));
+            assert_eq!(parse_seed("-7"), Some(-7));
+            assert_eq!(parse_seed(""), None);
+            assert_eq!(parse_seed("0"), None);
+            assert_eq!(parse_seed("-٠"), None);
+            assert_eq!(parse_seed("+１２"), Some(12));
+            assert_eq!(parse_seed("  "), Some(1024));
+            assert_eq!(parse_seed(" 1 "), Some(32_303));
+            // Java "hello".hashCode() == 99162322
+            assert_eq!(parse_seed("hello"), Some(99_162_322));
+            assert_eq!(
+                short_world_type("minecraft:overworld.default"),
+                "overworld.default"
+            );
+        }
+        {
+            let mut form = CreateForm {
+                seed_hint: Some(77),
+                ..CreateForm::default()
+            };
+            form.fields[1].set("manual seed".to_owned());
+            form.reroll_seed(0);
+            assert!(form.fields[1].value.is_empty());
+            assert_eq!(form.seed_hint, Some(0));
+        }
     }
 
     #[test]

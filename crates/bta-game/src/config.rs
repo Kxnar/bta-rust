@@ -961,243 +961,234 @@ pub(crate) mod tests {
     use crate::scenario::TempDir;
 
     #[test]
-    fn config_roundtrip_and_defaults() {
-        let dir = TempDir::new("config").unwrap();
-        let path = dir.path().join("nested/config.json");
-        // Missing file yields defaults.
-        let defaults = GameConfig::load_from(&path).unwrap();
-        assert_eq!(defaults, GameConfig::default());
-        assert_eq!(defaults.render_distance, 12);
-        assert_eq!(defaults.fov, 70.0);
-        assert_eq!(
-            defaults.window_resolution(),
-            crate::app::Resolution {
-                width: 854,
-                height: 480
-            }
-        );
-        assert_eq!(defaults.flight_speed, 0.5);
-        let wide = GameConfig {
-            fov: 125.0,
-            ..GameConfig::default()
-        };
-        assert_eq!(wide.sanitized().fov, 125.0);
-        let wider = GameConfig {
-            fov: 170.0,
-            ..GameConfig::default()
-        };
-        assert_eq!(wider.sanitized().fov, 130.0);
-        assert!(!defaults.vsync && defaults.smooth_lighting && defaults.greedy_meshing);
-        assert!(defaults.gpu_culling && !defaults.colorized_lightmap);
-        assert_eq!(defaults.master_volume, 1.0);
-        assert_eq!(defaults.mouse_sensitivity, 0.15);
-        assert!(!defaults.force_software_gpu && defaults.selected_bta_source.is_none());
-
-        let custom = GameConfig {
-            render_distance: 20,
-            fov: 90.0,
-            window_width: 1024,
-            window_height: 768,
-            flight_speed: 2.25,
-            vsync: true,
-            master_volume: 0.25,
-            selected_bta_source: Some("/opt/bta/client.jar".into()),
-            last_world: Some("Test".into()),
-            ..GameConfig::default()
-        };
-        custom.save_to(&path).unwrap();
-        assert_eq!(GameConfig::load_from(&path).unwrap(), custom);
-
-        // Partial and out-of-range files load with defaults and clamping.
-        fs::write(
-            &path,
-            r#"{"render_distance": 99, "fov": 75.5, "unknown": 1}"#,
-        )
-        .unwrap();
-        let partial = GameConfig::load_from(&path).unwrap();
-        assert_eq!(partial.render_distance, 32);
-        assert_eq!(partial.fov, 75.5);
-        assert_eq!(partial.master_volume, 1.0);
-    }
-
-    #[test]
-    fn new_defaults_match_java() {
-        let d = GameConfig::default();
-        assert_eq!((d.brightness, d.gamma, d.gui_scale), (0.5, 0.5, 0));
-        assert_eq!(d.key_for("guidebook"), "KeyR");
-        assert_eq!(d.key_for("show_usage"), "KeyU");
-        assert_eq!(d.key_for("hotbar_switch"), "Tab");
-        assert_eq!(d.key_for("fly"), "ControlLeft");
-        assert_eq!(d.key_for("photo_mode"), "KeyP");
-        assert_eq!(d.key_for("zoom"), "KeyC");
-        let new: GameConfig =
-            serde_json::from_str(r#"{"brightness": 0.0, "config_version": 2}"#).unwrap();
-        assert_eq!(new.sanitized().brightness, 0.0, "v2 0.0 stays Moody");
-        let unversioned: GameConfig = serde_json::from_str(r#"{"brightness": 0.0}"#).unwrap();
-        assert_eq!(unversioned.config_version, CONFIG_VERSION);
-        assert_eq!(unversioned.sanitized().brightness, 0.0);
-    }
-
-    #[test]
-    fn legacy_guidebook_rebind_carries_into_recipe_lookup() {
-        let mut config: GameConfig =
-            serde_json::from_str(r#"{"keybinds":{"guidebook":"KeyJ"}}"#).unwrap();
-        assert_eq!(config.clone().sanitized().key_for("show_recipe"), "KeyJ");
-        config.keybinds.insert("show_recipe".into(), "KeyK".into());
-        let config = config.sanitized();
-        assert_eq!(config.key_for("guidebook"), "KeyJ");
-        assert_eq!(config.key_for("show_recipe"), "KeyK");
-    }
-
-    #[test]
-    fn menu_world_names_keep_display_text_but_use_unique_safe_folders() {
-        let tmp = TempDir::new("menu-worlds").unwrap();
-        let manager = WorldManager::new(tmp.path().join("saves"));
-        for (raw, display, folder) in [
-            ("Test", "Test", "Test"),
-            ("Test", "Test", "Test (1)"),
-            ("  Test ", "  Test ", "Test (2)"),
-            ("A:B/C?D", "A:B/C?D", "A_B_C_D"),
-            ("", "New World", "New World"),
-            (" ", " ", "New World (1)"),
-        ] {
-            let world = manager
-                .create_from_menu(raw, "New World", 42, WorldType::Flat, Default::default())
-                .unwrap();
-            assert_eq!(world.dir_name, folder);
+    fn config_defaults_roundtrip_and_legacy_rebind() {
+        {
+            let dir = TempDir::new("config").unwrap();
+            let path = dir.path().join("nested/config.json");
+            // Missing file yields defaults.
+            let defaults = GameConfig::load_from(&path).unwrap();
+            assert_eq!(defaults, GameConfig::default());
+            assert_eq!(defaults.render_distance, 12);
+            assert_eq!(defaults.fov, 70.0);
             assert_eq!(
-                LevelData::from_world_dir(world.path).unwrap().level_name,
-                display
+                defaults.window_resolution(),
+                crate::app::Resolution {
+                    width: 854,
+                    height: 480
+                }
             );
-        }
-    }
+            assert_eq!(defaults.flight_speed, 0.5);
+            let wide = GameConfig {
+                fov: 125.0,
+                ..GameConfig::default()
+            };
+            assert_eq!(wide.sanitized().fov, 125.0);
+            let wider = GameConfig {
+                fov: 170.0,
+                ..GameConfig::default()
+            };
+            assert_eq!(wider.sanitized().fov, 130.0);
+            assert!(!defaults.vsync && defaults.smooth_lighting && defaults.greedy_meshing);
+            assert!(defaults.gpu_culling && !defaults.colorized_lightmap);
+            assert_eq!(defaults.master_volume, 1.0);
+            assert_eq!(defaults.mouse_sensitivity, 0.15);
+            assert!(!defaults.force_software_gpu && defaults.selected_bta_source.is_none());
 
-    #[test]
-    fn world_rename_preserves_directory_and_all_other_metadata() {
-        use bta_core::nbt::{NbtTag, read_gzip_file};
-        let tmp = TempDir::new("rename").unwrap();
-        let manager = WorldManager::new(tmp.path().join("saves"));
-        let world = manager
-            .create_world("Original", 42, WorldType::Flat)
+            let custom = GameConfig {
+                render_distance: 20,
+                fov: 90.0,
+                window_width: 1024,
+                window_height: 768,
+                flight_speed: 2.25,
+                vsync: true,
+                master_volume: 0.25,
+                selected_bta_source: Some("/opt/bta/client.jar".into()),
+                last_world: Some("Test".into()),
+                ..GameConfig::default()
+            };
+            custom.save_to(&path).unwrap();
+            assert_eq!(GameConfig::load_from(&path).unwrap(), custom);
+
+            // Partial and out-of-range files load with defaults and clamping.
+            fs::write(
+                &path,
+                r#"{"render_distance": 99, "fov": 75.5, "unknown": 1}"#,
+            )
             .unwrap();
-        let level = world.path.join("level.dat");
-        let (_, mut expected) = read_gzip_file(&level).unwrap();
-        let NbtTag::Compound(root) = &mut expected else {
-            panic!()
-        };
-        let Some(NbtTag::Compound(data)) = root.get_mut("Data") else {
-            panic!()
-        };
-        data.insert("LevelName".into(), NbtTag::String("Renamed".into()));
-        manager.rename_world(&world.dir_name, "Renamed").unwrap();
-        assert_eq!(read_gzip_file(level).unwrap().1, expected);
-        assert_eq!(manager.list_native().unwrap()[0].name, "Renamed");
+            let partial = GameConfig::load_from(&path).unwrap();
+            assert_eq!(partial.render_distance, 32);
+            assert_eq!(partial.fov, 75.5);
+            assert_eq!(partial.master_volume, 1.0);
+        }
+        {
+            let d = GameConfig::default();
+            assert_eq!((d.brightness, d.gamma, d.gui_scale), (0.5, 0.5, 0));
+            assert_eq!(d.key_for("guidebook"), "KeyR");
+            assert_eq!(d.key_for("show_usage"), "KeyU");
+            assert_eq!(d.key_for("hotbar_switch"), "Tab");
+            assert_eq!(d.key_for("fly"), "ControlLeft");
+            assert_eq!(d.key_for("photo_mode"), "KeyP");
+            assert_eq!(d.key_for("zoom"), "KeyC");
+            let new: GameConfig =
+                serde_json::from_str(r#"{"brightness": 0.0, "config_version": 2}"#).unwrap();
+            assert_eq!(new.sanitized().brightness, 0.0, "v2 0.0 stays Moody");
+            let unversioned: GameConfig = serde_json::from_str(r#"{"brightness": 0.0}"#).unwrap();
+            assert_eq!(unversioned.config_version, CONFIG_VERSION);
+            assert_eq!(unversioned.sanitized().brightness, 0.0);
+        }
+        {
+            let mut config: GameConfig =
+                serde_json::from_str(r#"{"keybinds":{"guidebook":"KeyJ"}}"#).unwrap();
+            assert_eq!(config.clone().sanitized().key_for("show_recipe"), "KeyJ");
+            config.keybinds.insert("show_recipe".into(), "KeyK".into());
+            let config = config.sanitized();
+            assert_eq!(config.key_for("guidebook"), "KeyJ");
+            assert_eq!(config.key_for("show_recipe"), "KeyK");
+        }
     }
 
     #[test]
-    fn world_manager_create_list_import_delete() {
-        let dir = TempDir::new("worlds").unwrap();
-        let manager = WorldManager::new(dir.path().join("saves"));
-        assert!(manager.list_native().unwrap().is_empty());
-
-        let created = manager
-            .create_world("Flat Test", 42, WorldType::Flat)
-            .unwrap();
-        assert_eq!(created.name, "Flat Test");
-        assert_eq!(created.seed, 42);
-        assert_eq!(created.world_type, "minecraft:flat");
-        assert!(
-            manager
-                .create_world("Flat Test", 1, WorldType::Flat)
-                .is_err()
-        );
-        assert!(
-            manager
-                .create_world("../escape", 1, WorldType::Flat)
-                .is_err()
-        );
-
-        // A fake Prism instance holding one world.
-        let prism = dir.path().join("prism");
-        let source = prism.join("instances/bta.v8.0.1.mmc/minecraft/saves/New World");
-        World::create_new(&source, "New World", 7, WorldType::OverworldDefault).unwrap();
-        fs::write(source.join("session.lock"), b"lock").unwrap();
-        let before = fs::read(source.join("level.dat")).unwrap();
-
-        let discovered = discover_prism_worlds(Some(&prism));
-        assert_eq!(discovered.len(), 1);
-        assert_eq!(discovered[0].reference(), "bta.v8.0.1.mmc/New World");
-        assert_eq!(discovered[0].summary.as_ref().unwrap().seed, 7);
-        let world = find_prism_world(&discovered, "bta.v8.0.1.mmc/New World").unwrap();
-        assert!(find_prism_world(&discovered, "other/New World").is_err());
-
-        let imported = manager.import_prism(world, "Imported").unwrap();
-        assert_eq!(imported.seed, 7);
-        assert_eq!(imported.world_type, "minecraft:overworld.default");
-        assert!(!imported.path.join("session.lock").exists());
-        assert!(imported.path.join("dimensions/0/region").is_dir());
-        // Never overwrite, and never touch the source.
-        assert!(manager.import_prism(world, "Imported").is_err());
-        assert!(manager.import_prism(world, "Flat Test").is_err());
-        assert_eq!(fs::read(source.join("level.dat")).unwrap(), before);
-        assert!(source.join("session.lock").exists());
-
-        let names: Vec<_> = manager
-            .list_native()
-            .unwrap()
-            .into_iter()
-            .map(|w| w.dir_name)
-            .collect();
-        assert_eq!(names.len(), 2);
-        assert!(names.contains(&"Imported".into()) && names.contains(&"Flat Test".into()));
-        assert_eq!(manager.resolve("Imported").unwrap(), imported.path);
-        // The imported world opens as a playable save.
-        World::open_save_dir(&imported.path).unwrap();
-
-        manager.delete_world("Imported").unwrap();
-        assert!(manager.delete_world("Imported").is_err());
-        assert_eq!(manager.list_native().unwrap().len(), 1);
-    }
-
-    /// SAVE-18, SAVE-19, SAVE-20, SAVE-22: Java lists every save directory,
-    /// reads `level.dat_old`, marks unreadable metadata as corrupted and
-    /// shows the directory name for a blank world name.
-    #[test]
-    fn native_discovery_matches_java_save_list() {
-        let dir = TempDir::new("discovery").unwrap();
-        let saves = dir.path().join("saves");
-        let manager = WorldManager::new(&saves);
-        for name in ["ok", "backup", "bad-metadata", "no-dimension", "blank-name"] {
-            World::create_new(saves.join(name), name, 1, WorldType::Flat).unwrap();
+    fn world_manager_names_rename_and_discovery() {
+        {
+            let tmp = TempDir::new("menu-worlds").unwrap();
+            let manager = WorldManager::new(tmp.path().join("saves"));
+            for (raw, display, folder) in [
+                ("Test", "Test", "Test"),
+                ("Test", "Test", "Test (1)"),
+                ("  Test ", "  Test ", "Test (2)"),
+                ("A:B/C?D", "A:B/C?D", "A_B_C_D"),
+                ("", "New World", "New World"),
+                (" ", " ", "New World (1)"),
+            ] {
+                let world = manager
+                    .create_from_menu(raw, "New World", 42, WorldType::Flat, Default::default())
+                    .unwrap();
+                assert_eq!(world.dir_name, folder);
+                assert_eq!(
+                    LevelData::from_world_dir(world.path).unwrap().level_name,
+                    display
+                );
+            }
         }
-        let backup = saves.join("backup");
-        let _ = fs::remove_file(backup.join("level.dat_old"));
-        fs::rename(backup.join("level.dat"), backup.join("level.dat_old")).unwrap();
-        fs::write(saves.join("bad-metadata/level.dat"), b"garbage").unwrap();
-        let _ = fs::remove_file(saves.join("bad-metadata/level.dat_old"));
-        for f in ["dimension.dat", "dimension.dat_old"] {
-            let _ = fs::remove_file(saves.join("no-dimension/dimensions/0").join(f));
+        {
+            use bta_core::nbt::{NbtTag, read_gzip_file};
+            let tmp = TempDir::new("rename").unwrap();
+            let manager = WorldManager::new(tmp.path().join("saves"));
+            let world = manager
+                .create_world("Original", 42, WorldType::Flat)
+                .unwrap();
+            let level = world.path.join("level.dat");
+            let (_, mut expected) = read_gzip_file(&level).unwrap();
+            let NbtTag::Compound(root) = &mut expected else {
+                panic!()
+            };
+            let Some(NbtTag::Compound(data)) = root.get_mut("Data") else {
+                panic!()
+            };
+            data.insert("LevelName".into(), NbtTag::String("Renamed".into()));
+            manager.rename_world(&world.dir_name, "Renamed").unwrap();
+            assert_eq!(read_gzip_file(level).unwrap().1, expected);
+            assert_eq!(manager.list_native().unwrap()[0].name, "Renamed");
         }
-        let blank = saves.join("blank-name/level.dat");
-        let mut level = LevelData::from_world_dir(saves.join("blank-name")).unwrap();
-        level.level_name.clear();
-        bta_core::nbt::write_gzip_file(&blank, "", &level.to_nbt()).unwrap();
-        fs::create_dir_all(saves.join("empty")).unwrap();
-        let rows: std::collections::BTreeMap<_, _> = manager
-            .list_native()
-            .unwrap()
-            .into_iter()
-            .map(|w| (w.dir_name.clone(), (w.name, w.corrupted)))
-            .collect();
-        let row = |d: &str| rows[d].clone();
-        assert_eq!(row("ok"), ("ok".into(), false));
-        assert_eq!(row("backup"), ("backup".into(), false));
-        assert_eq!(
-            row("bad-metadata"),
-            ("Level Metadata Missing!".into(), true)
-        );
-        assert_eq!(row("empty"), ("Level Metadata Missing!".into(), true));
-        assert_eq!(row("no-dimension"), ("no-dimension".into(), true));
-        assert_eq!(row("blank-name"), ("blank-name".into(), false));
+        {
+            let dir = TempDir::new("worlds").unwrap();
+            let manager = WorldManager::new(dir.path().join("saves"));
+            assert!(manager.list_native().unwrap().is_empty());
+
+            let created = manager
+                .create_world("Flat Test", 42, WorldType::Flat)
+                .unwrap();
+            assert_eq!(created.name, "Flat Test");
+            assert_eq!(created.seed, 42);
+            assert_eq!(created.world_type, "minecraft:flat");
+            assert!(
+                manager
+                    .create_world("Flat Test", 1, WorldType::Flat)
+                    .is_err()
+            );
+            assert!(
+                manager
+                    .create_world("../escape", 1, WorldType::Flat)
+                    .is_err()
+            );
+
+            // A fake Prism instance holding one world.
+            let prism = dir.path().join("prism");
+            let source = prism.join("instances/bta.v8.0.1.mmc/minecraft/saves/New World");
+            World::create_new(&source, "New World", 7, WorldType::OverworldDefault).unwrap();
+            fs::write(source.join("session.lock"), b"lock").unwrap();
+            let before = fs::read(source.join("level.dat")).unwrap();
+
+            let discovered = discover_prism_worlds(Some(&prism));
+            assert_eq!(discovered.len(), 1);
+            assert_eq!(discovered[0].reference(), "bta.v8.0.1.mmc/New World");
+            assert_eq!(discovered[0].summary.as_ref().unwrap().seed, 7);
+            let world = find_prism_world(&discovered, "bta.v8.0.1.mmc/New World").unwrap();
+            assert!(find_prism_world(&discovered, "other/New World").is_err());
+
+            let imported = manager.import_prism(world, "Imported").unwrap();
+            assert_eq!(imported.seed, 7);
+            assert_eq!(imported.world_type, "minecraft:overworld.default");
+            assert!(!imported.path.join("session.lock").exists());
+            assert!(imported.path.join("dimensions/0/region").is_dir());
+            // Never overwrite, and never touch the source.
+            assert!(manager.import_prism(world, "Imported").is_err());
+            assert!(manager.import_prism(world, "Flat Test").is_err());
+            assert_eq!(fs::read(source.join("level.dat")).unwrap(), before);
+            assert!(source.join("session.lock").exists());
+
+            let names: Vec<_> = manager
+                .list_native()
+                .unwrap()
+                .into_iter()
+                .map(|w| w.dir_name)
+                .collect();
+            assert_eq!(names.len(), 2);
+            assert!(names.contains(&"Imported".into()) && names.contains(&"Flat Test".into()));
+            assert_eq!(manager.resolve("Imported").unwrap(), imported.path);
+            // The imported world opens as a playable save.
+            World::open_save_dir(&imported.path).unwrap();
+
+            manager.delete_world("Imported").unwrap();
+            assert!(manager.delete_world("Imported").is_err());
+            assert_eq!(manager.list_native().unwrap().len(), 1);
+        }
+        {
+            let dir = TempDir::new("discovery").unwrap();
+            let saves = dir.path().join("saves");
+            let manager = WorldManager::new(&saves);
+            for name in ["ok", "backup", "bad-metadata", "no-dimension", "blank-name"] {
+                World::create_new(saves.join(name), name, 1, WorldType::Flat).unwrap();
+            }
+            let backup = saves.join("backup");
+            let _ = fs::remove_file(backup.join("level.dat_old"));
+            fs::rename(backup.join("level.dat"), backup.join("level.dat_old")).unwrap();
+            fs::write(saves.join("bad-metadata/level.dat"), b"garbage").unwrap();
+            let _ = fs::remove_file(saves.join("bad-metadata/level.dat_old"));
+            for f in ["dimension.dat", "dimension.dat_old"] {
+                let _ = fs::remove_file(saves.join("no-dimension/dimensions/0").join(f));
+            }
+            let blank = saves.join("blank-name/level.dat");
+            let mut level = LevelData::from_world_dir(saves.join("blank-name")).unwrap();
+            level.level_name.clear();
+            bta_core::nbt::write_gzip_file(&blank, "", &level.to_nbt()).unwrap();
+            fs::create_dir_all(saves.join("empty")).unwrap();
+            let rows: std::collections::BTreeMap<_, _> = manager
+                .list_native()
+                .unwrap()
+                .into_iter()
+                .map(|w| (w.dir_name.clone(), (w.name, w.corrupted)))
+                .collect();
+            let row = |d: &str| rows[d].clone();
+            assert_eq!(row("ok"), ("ok".into(), false));
+            assert_eq!(row("backup"), ("backup".into(), false));
+            assert_eq!(
+                row("bad-metadata"),
+                ("Level Metadata Missing!".into(), true)
+            );
+            assert_eq!(row("empty"), ("Level Metadata Missing!".into(), true));
+            assert_eq!(row("no-dimension"), ("no-dimension".into(), true));
+            assert_eq!(row("blank-name"), ("blank-name".into(), false));
+        }
     }
 }

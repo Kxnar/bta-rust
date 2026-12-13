@@ -102,21 +102,16 @@ mod tests {
         assert_eq!(live[0].alpha(ms(8000)), 0);
         assert_eq!(tracker.tick(ms(5101)).len(), 1);
         assert!(tracker.tick(ms(8001)).is_empty());
-    }
 
-    #[test]
-    fn arrows_follow_the_listeners_yaw() {
         let s = |pos| Subtitle {
             event: String::new(),
             key: String::new(),
             pos,
             heard: Instant::now(),
         };
-        // Yaw 0 faces south (+Z), so east (+X) is on the player's left.
         assert_eq!(s([5.0, 0.0, 0.0]).arrow(0.0, 0.0, 0.0), Some("<"));
         assert_eq!(s([-5.0, 0.0, 0.0]).arrow(0.0, 0.0, 0.0), Some(">"));
         assert_eq!(s([0.0, 0.0, 5.0]).arrow(0.0, 0.0, 0.0), None);
-        // Facing west (yaw 90), south is on the left.
         assert_eq!(s([0.0, 0.0, 5.0]).arrow(0.0, 0.0, 90.0), Some("<"));
     }
 }

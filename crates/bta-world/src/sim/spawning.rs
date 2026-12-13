@@ -758,94 +758,202 @@ mod tests {
     /// WORLD-31, WORLD-33 to WORLD-38, WORLD-41, SPAWN-07 and SPAWN-09: candidates
     /// that the pinned client accepted or refused in the same fixture.
     #[test]
-    fn candidates_match_java() {
-        let case = |mob, shape, support| Case {
-            world: if matches!(mob, M::Ghast | M::ZombiePigman) {
-                WorldType::Nether
-            } else {
-                WorldType::OverworldDefault
-            },
-            mob,
-            shape,
-            y: 25,
-            support,
-            noon: false,
-            weather: Weather::Clear,
-            light: (0, 0),
-            seed: 0,
-        };
-        let mut over = fixture(WorldType::OverworldDefault);
-        let mut nether = fixture(WorldType::Nether);
-        let mut winter = fixture(WorldType::OverworldWinter);
-        let lit = |mut c: Case<'static>, sky, block| {
-            c.light = (sky, block);
-            c
-        };
-        let noon = |mut c: Case<'static>| {
-            c.noon = true;
-            c
-        };
-        for (expected, c) in [
-            // Animals read undarkened light, so grass under open sky works at night.
-            (true, lit(case(M::Cow, "open", 200), 15, 0)),
-            // Scorched and retro grass are eligible, but not GRASS, so need light.
-            (true, noon(lit(case(M::Pig, "open", 202), 15, 0))),
-            (false, lit(case(M::Pig, "open", 202), 15, 0)),
-            (false, lit(case(M::Cow, "open", 200), 8, 0)),
-            (false, lit(case(M::Cow, "open", 1), 15, 0)),
-            (true, lit(case(M::Cow, "side", 200), 15, 0)),
-            // A spider is wider than its cell.
-            (false, case(M::Spider, "side", 1)),
-            (true, case(M::Spider, "open", 1)),
-            (true, case(M::Zombie, "open", 1)),
-            (false, lit(case(M::Zombie, "open", 1), 0, 1)),
-            (true, noon(lit(case(M::Butterfly, "open", 200), 15, 0))),
-            (false, lit(case(M::Butterfly, "open", 200), 15, 0)),
-            (false, noon(lit(case(M::Butterfly, "open", 1), 15, 0))),
-            (true, case(M::FireflyCluster, "open", 200)),
-            (false, case(M::FireflyCluster, "open", 1)),
-            (false, noon(case(M::FireflyCluster, "open", 200))),
-            (true, lit(case(M::Squid, "lava", 1), 15, 0)),
-            (true, lit(case(M::Squid, "water", 1), 15, 0)),
-            (false, lit(case(M::Squid, "shallow", 1), 15, 0)),
-        ] {
-            assert_eq!(
-                run(&mut over, &c),
-                expected,
-                "{:?} {} {}",
-                c.mob,
-                c.shape,
-                c.support
-            );
+    fn natural_spawn_eligibility_seasons_and_slimes() {
+        {
+            let case = |mob, shape, support| Case {
+                world: if matches!(mob, M::Ghast | M::ZombiePigman) {
+                    WorldType::Nether
+                } else {
+                    WorldType::OverworldDefault
+                },
+                mob,
+                shape,
+                y: 25,
+                support,
+                noon: false,
+                weather: Weather::Clear,
+                light: (0, 0),
+                seed: 0,
+            };
+            let mut over = fixture(WorldType::OverworldDefault);
+            let mut nether = fixture(WorldType::Nether);
+            let mut winter = fixture(WorldType::OverworldWinter);
+            let lit = |mut c: Case<'static>, sky, block| {
+                c.light = (sky, block);
+                c
+            };
+            let noon = |mut c: Case<'static>| {
+                c.noon = true;
+                c
+            };
+            for (expected, c) in [
+                // Animals read undarkened light, so grass under open sky works at night.
+                (true, lit(case(M::Cow, "open", 200), 15, 0)),
+                // Scorched and retro grass are eligible, but not GRASS, so need light.
+                (true, noon(lit(case(M::Pig, "open", 202), 15, 0))),
+                (false, lit(case(M::Pig, "open", 202), 15, 0)),
+                (false, lit(case(M::Cow, "open", 200), 8, 0)),
+                (false, lit(case(M::Cow, "open", 1), 15, 0)),
+                (true, lit(case(M::Cow, "side", 200), 15, 0)),
+                // A spider is wider than its cell.
+                (false, case(M::Spider, "side", 1)),
+                (true, case(M::Spider, "open", 1)),
+                (true, case(M::Zombie, "open", 1)),
+                (false, lit(case(M::Zombie, "open", 1), 0, 1)),
+                (true, noon(lit(case(M::Butterfly, "open", 200), 15, 0))),
+                (false, lit(case(M::Butterfly, "open", 200), 15, 0)),
+                (false, noon(lit(case(M::Butterfly, "open", 1), 15, 0))),
+                (true, case(M::FireflyCluster, "open", 200)),
+                (false, case(M::FireflyCluster, "open", 1)),
+                (false, noon(case(M::FireflyCluster, "open", 200))),
+                (true, lit(case(M::Squid, "lava", 1), 15, 0)),
+                (true, lit(case(M::Squid, "water", 1), 15, 0)),
+                (false, lit(case(M::Squid, "shallow", 1), 15, 0)),
+            ] {
+                assert_eq!(
+                    run(&mut over, &c),
+                    expected,
+                    "{:?} {} {}",
+                    c.mob,
+                    c.shape,
+                    c.support
+                );
+            }
+            // Pigmen need tagged ground and block light of at most seven.
+            for (support, block, expected) in [(800, 7, true), (800, 8, false), (1, 0, false)] {
+                let c = lit(case(M::ZombiePigman, "open", support), 0, block);
+                assert_eq!(run(&mut nether, &c), expected, "{support} {block}");
+            }
+            // Ghasts also roll one in thirty.
+            let mut passed = 0;
+            for seed in 0..128 {
+                let mut c = case(M::Ghast, "open", 800);
+                c.seed = seed;
+                let roll = JavaRandom::new(seed).next_int_bounded(30) == 0;
+                assert_eq!(run(&mut nether, &c), roll);
+                passed += u32::from(roll);
+                c.support = 1;
+                assert!(!run(&mut nether, &c));
+            }
+            assert!(passed > 0);
+            // Snowmen need open sky and falling snow.
+            for (shape, weather, expected) in [
+                ("open", Weather::Snow, true),
+                ("open", Weather::Clear, false),
+                ("roof", Weather::Snow, false),
+            ] {
+                let mut c = case(M::Snowman, shape, 1);
+                c.world = WorldType::OverworldWinter;
+                c.y = 70;
+                c.weather = weather;
+                assert_eq!(run(&mut winter, &c), expected, "{shape} {weather:?}");
+            }
         }
-        // Pigmen need tagged ground and block light of at most seven.
-        for (support, block, expected) in [(800, 7, true), (800, 8, false), (1, 0, false)] {
-            let c = lit(case(M::ZombiePigman, "open", support), 0, block);
-            assert_eq!(run(&mut nether, &c), expected, "{support} {block}");
+        {
+            let world = fixture(WorldType::OverworldExtended);
+            let entities = Entities::default();
+            for (weather, limit) in [
+                (Weather::Clear, 4),
+                (Weather::Rain, 4),
+                (Weather::Storm, 9),
+                (Weather::BloodRain, 9),
+            ] {
+                for sky_darkness in 0..=15 {
+                    let spot = Spot {
+                        world: &world,
+                        entities: &entities,
+                        player: Player::new(DVec3::ZERO).bounds(),
+                        env: MobEnv {
+                            sky_darkness,
+                            weather,
+                            weather_power: 1.,
+                            has_sky: true,
+                            nether: false,
+                        },
+                        season: SpawnSeason::Other,
+                    };
+                    assert_eq!(world.packed_light(AT), 15 << 4);
+                    let roll = JavaRandom::new(11).next_int_bounded(32);
+                    assert!(roll >= 15, "seed must pass the sky roll");
+                    assert_eq!(
+                        spot.dark(AT, &mut JavaRandom::new(11)),
+                        15 - sky_darkness <= limit,
+                        "{weather:?} {sky_darkness}"
+                    );
+                }
+            }
         }
-        // Ghasts also roll one in thirty.
-        let mut passed = 0;
-        for seed in 0..128 {
-            let mut c = case(M::Ghast, "open", 800);
-            c.seed = seed;
-            let roll = JavaRandom::new(seed).next_int_bounded(30) == 0;
-            assert_eq!(run(&mut nether, &c), roll);
-            passed += u32::from(roll);
-            c.support = 1;
-            assert!(!run(&mut nether, &c));
+        {
+            use SpawnSeason::*;
+            let limits = |k| [Spring, Winter, EndlessWinter, Other].map(|s| group_limit(k, s));
+            assert_eq!(limits(M::Sheep), [8, 0, 1, 4]);
+            assert_eq!(limits(M::Deer), [0, 4, 4, 0]);
+            assert_eq!(limits(M::Zombie), [2, 8, 4, 4]);
+            assert_eq!(limits(M::Ghast), [1; 4]);
+            assert_eq!(limits(M::FireflyCluster), [1; 4]);
+            assert_eq!(limits(M::Slime), [4; 4]);
         }
-        assert!(passed > 0);
-        // Snowmen need open sky and falling snow.
-        for (shape, weather, expected) in [
-            ("open", Weather::Snow, true),
-            ("open", Weather::Clear, false),
-            ("roof", Weather::Snow, false),
-        ] {
-            let mut c = case(M::Snowman, shape, 1);
-            c.world = WorldType::OverworldWinter;
-            c.y = 70;
-            c.weather = weather;
-            assert_eq!(run(&mut winter, &c), expected, "{shape} {weather:?}");
+        {
+            let feet = DVec3::new(8.5, 25., 8.5);
+            let sheep = body(M::Sheep, feet, 0);
+            for (kind, blocked) in [
+                (WorldEntityKind::Mob(M::Cow), true),
+                (WorldEntityKind::PrimedTnt, true),
+                (WorldEntityKind::Minecart, true),
+                (WorldEntityKind::Mob(M::FireflyCluster), false),
+                (WorldEntityKind::Arrow, false),
+            ] {
+                let mut entities = Entities::default();
+                entities.spawn_extended(kind, feet + DVec3::X * 0.7, DVec3::ZERO);
+                assert_eq!(entities.blocks_building(&sheep), blocked, "{kind:?}");
+            }
+        }
+        {
+            for (x, expected) in [
+                (-100000, &[-3, 6][..]),
+                (-46341, &[-16, 0, 2, 4, 20]),
+                (-6, &[-18, -15, -7, -2, 14]),
+                (-1, &[-6, -2, 9, 18, 20]),
+                (0, &[-19, -18, -11, -8, -7, 8, 20]),
+                (1, &[-18, -16, -10, -6, 0, 3, 16]),
+                (6, &[-20, -14, -1, 16, 17]),
+                (46341, &[-20, -14, -11, -6, 2, 10, 12]),
+                (100000, &[-15, -11, -3, -1, 7, 12]),
+            ] {
+                let actual: Vec<_> = (-20..=20)
+                    .filter(|&z| slime_chunk(112, ChunkPos { x, z }))
+                    .collect();
+                assert_eq!(actual, expected, "chunk x {x}");
+            }
+        }
+        {
+            let (mut sim, p) = spawner_fixture();
+            let pos = DVec3::new(8.5, 40., 8.5);
+            for (floor, light, expected) in [
+                (1, 0, false),
+                (261, 7, true),
+                (261, 8, false),
+                (1098, 0, true),
+            ] {
+                sim.world.set_block(p.offset(Direction::Down), floor, 0);
+                sim.world.write_light(p, 0, light);
+                assert_eq!(sim.can_spawn_mob(M::ZombiePigman, pos), expected);
+            }
+            sim.world.set_block(p.offset(Direction::Down), 202, 0);
+            sim.world.write_light(p, 8, 0);
+            assert!(!sim.can_spawn_mob(M::Cow, pos));
+            sim.world.write_light(p, 9, 0);
+            assert!(!sim.can_spawn_mob(M::Cow, pos));
+            sim.world.set_block(p.offset(Direction::Down), GRASS, 0);
+            sim.world.write_light(p, 9, 0);
+            assert!(sim.can_spawn_mob(M::Cow, pos));
+            sim.world.set_block(p.offset(Direction::Up), 1, 0);
+            assert!(!sim.can_spawn_mob(M::Cow, pos));
+            sim.world.set_block(p.offset(Direction::Up), 0, 0);
+            sim.world.write_light(p, 0, 1);
+            assert!(!sim.can_spawn_mob(M::Zombie, pos));
+            sim.world.write_light(p, 0, 0);
+            assert!(sim.can_spawn_mob(M::Zombie, pos));
         }
     }
 
@@ -896,74 +1004,6 @@ mod tests {
             }
         }
         assert_eq!((rows > 28_000, wrong), (true, 0), "{rows} rows");
-    }
-
-    /// WORLD-32: `getMaxSpawnedInChunk` by season.
-    /// WEATHER-09: storms and blood rain halve the light that monsters check.
-    #[test]
-    fn storms_halve_the_light_monsters_accept() {
-        let world = fixture(WorldType::OverworldExtended);
-        let entities = Entities::default();
-        for (weather, limit) in [
-            (Weather::Clear, 4),
-            (Weather::Rain, 4),
-            (Weather::Storm, 9),
-            (Weather::BloodRain, 9),
-        ] {
-            for sky_darkness in 0..=15 {
-                let spot = Spot {
-                    world: &world,
-                    entities: &entities,
-                    player: Player::new(DVec3::ZERO).bounds(),
-                    env: MobEnv {
-                        sky_darkness,
-                        weather,
-                        weather_power: 1.,
-                        has_sky: true,
-                        nether: false,
-                    },
-                    season: SpawnSeason::Other,
-                };
-                assert_eq!(world.packed_light(AT), 15 << 4);
-                let roll = JavaRandom::new(11).next_int_bounded(32);
-                assert!(roll >= 15, "seed must pass the sky roll");
-                assert_eq!(
-                    spot.dark(AT, &mut JavaRandom::new(11)),
-                    15 - sky_darkness <= limit,
-                    "{weather:?} {sky_darkness}"
-                );
-            }
-        }
-    }
-    #[test]
-    fn group_limits_follow_the_season() {
-        use SpawnSeason::*;
-        let limits = |k| [Spring, Winter, EndlessWinter, Other].map(|s| group_limit(k, s));
-        assert_eq!(limits(M::Sheep), [8, 0, 1, 4]);
-        assert_eq!(limits(M::Deer), [0, 4, 4, 0]);
-        assert_eq!(limits(M::Zombie), [2, 8, 4, 4]);
-        assert_eq!(limits(M::Ghast), [1; 4]);
-        assert_eq!(limits(M::FireflyCluster), [1; 4]);
-        assert_eq!(limits(M::Slime), [4; 4]);
-    }
-
-    /// WORLD-31: a candidate may not overlap another mob, TNT or a vehicle, but
-    /// firefly clusters do not count.
-    #[test]
-    fn occupied_space_blocks_a_candidate() {
-        let feet = DVec3::new(8.5, 25., 8.5);
-        let sheep = body(M::Sheep, feet, 0);
-        for (kind, blocked) in [
-            (WorldEntityKind::Mob(M::Cow), true),
-            (WorldEntityKind::PrimedTnt, true),
-            (WorldEntityKind::Minecart, true),
-            (WorldEntityKind::Mob(M::FireflyCluster), false),
-            (WorldEntityKind::Arrow, false),
-        ] {
-            let mut entities = Entities::default();
-            entities.spawn_extended(kind, feet + DVec3::X * 0.7, DVec3::ZERO);
-            assert_eq!(entities.blocks_building(&sheep), blocked, "{kind:?}");
-        }
     }
 
     /// WORLD-17 and WORLD-26: the saved category and per-mob flags decide what
@@ -1046,26 +1086,6 @@ mod tests {
         std::fs::remove_dir_all(&dir)
     }
 
-    #[test]
-    fn slime_chunk_rolls_match_java_including_int_overflow() {
-        for (x, expected) in [
-            (-100000, &[-3, 6][..]),
-            (-46341, &[-16, 0, 2, 4, 20]),
-            (-6, &[-18, -15, -7, -2, 14]),
-            (-1, &[-6, -2, 9, 18, 20]),
-            (0, &[-19, -18, -11, -8, -7, 8, 20]),
-            (1, &[-18, -16, -10, -6, 0, 3, 16]),
-            (6, &[-20, -14, -1, 16, 17]),
-            (46341, &[-20, -14, -11, -6, 2, 10, 12]),
-            (100000, &[-15, -11, -3, -1, 7, 12]),
-        ] {
-            let actual: Vec<_> = (-20..=20)
-                .filter(|&z| slime_chunk(112, ChunkPos { x, z }))
-                .collect();
-            assert_eq!(actual, expected, "chunk x {x}");
-        }
-    }
-
     fn spawner_fixture() -> (Sim, BlockPos) {
         let mut sim = Sim::new(World::new(0, WorldType::Empty)).unwrap();
         let p = BlockPos { x: 8, y: 40, z: 8 };
@@ -1098,89 +1118,58 @@ mod tests {
     }
 
     #[test]
-    fn spawner_runs_after_the_entity_pass() {
-        let (mut sim, _) = pig_spawner();
-        sim.step(InputFrame::default()).unwrap();
-        let joined: Vec<_> = sim
-            .extended_entities()
-            .filter(|e| e.pose.kind == WorldEntityKind::Mob(M::Pig))
-            .collect();
-        assert!(!joined.is_empty());
-        assert!(
-            joined
-                .iter()
-                .all(|e| e.pose.age_ticks == 0. && e.velocity == DVec3::ZERO)
-        );
-    }
-
-    #[test]
-    fn spawner_defers_first_living_tick_and_freezes_on_peaceful() {
-        let (mut sim, p) = pig_spawner();
-        sim.world.difficulty = 0;
-        let mut delay = 14;
-        sim.spawner_tick(p, "minecraft:pig", &mut delay);
-        assert_eq!(delay, 14);
-        sim.world.difficulty = 2;
-        // The Java oracle seeds World.rand immediately before the tile pass.
-        sim.drop_rng = JavaRandom::new(0);
-        sim.tick_spawners(vec![p]);
-        let pigs = |s: &Sim| {
-            s.extended_entities()
+    fn mob_spawner_tick_order_and_peaceful_freeze() {
+        {
+            let (mut sim, _) = pig_spawner();
+            sim.step(InputFrame::default()).unwrap();
+            let joined: Vec<_> = sim
+                .extended_entities()
                 .filter(|e| e.pose.kind == WorldEntityKind::Mob(M::Pig))
-                .collect::<Vec<_>>()
-        };
-        let joined = pigs(&sim);
-        assert_eq!(
-            joined.len(),
-            1,
-            "{:?}",
-            joined.iter().map(|e| e.pose.position).collect::<Vec<_>>()
-        );
-        assert_eq!(joined[0].pose.age_ticks, 0.);
-        assert_eq!(joined[0].velocity, DVec3::ZERO);
-        assert!(
-            joined[0]
-                .pose
-                .position
-                .distance(DVec3::new(8.4226, 41., 7.4522))
-                < 0.0001,
-            "{:?}",
-            joined[0].pose.position
-        );
-        sim.step(InputFrame::default()).unwrap();
-        let next = pigs(&sim);
-        assert_eq!(next[0].pose.age_ticks, 1.);
-        assert!((next[0].velocity.y + 0.0784).abs() < 1e-6);
-    }
-
-    #[test]
-    fn spawn_light_floor_and_volume_checks() {
-        let (mut sim, p) = spawner_fixture();
-        let pos = DVec3::new(8.5, 40., 8.5);
-        for (floor, light, expected) in [
-            (1, 0, false),
-            (261, 7, true),
-            (261, 8, false),
-            (1098, 0, true),
-        ] {
-            sim.world.set_block(p.offset(Direction::Down), floor, 0);
-            sim.world.write_light(p, 0, light);
-            assert_eq!(sim.can_spawn_mob(M::ZombiePigman, pos), expected);
+                .collect();
+            assert!(!joined.is_empty());
+            assert!(
+                joined
+                    .iter()
+                    .all(|e| e.pose.age_ticks == 0. && e.velocity == DVec3::ZERO)
+            );
         }
-        sim.world.set_block(p.offset(Direction::Down), 202, 0);
-        sim.world.write_light(p, 8, 0);
-        assert!(!sim.can_spawn_mob(M::Cow, pos));
-        sim.world.write_light(p, 9, 0);
-        assert!(!sim.can_spawn_mob(M::Cow, pos));
-        sim.world.set_block(p.offset(Direction::Down), GRASS, 0);
-        sim.world.write_light(p, 9, 0);
-        assert!(sim.can_spawn_mob(M::Cow, pos));
-        sim.world.set_block(p.offset(Direction::Up), 1, 0);
-        assert!(!sim.can_spawn_mob(M::Cow, pos));
-        sim.world.set_block(p.offset(Direction::Up), 0, 0);
-        sim.world.write_light(p, 0, 1);
-        assert!(!sim.can_spawn_mob(M::Zombie, pos));
-        sim.world.write_light(p, 0, 0);
-        assert!(sim.can_spawn_mob(M::Zombie, pos));
+        {
+            let (mut sim, p) = pig_spawner();
+            sim.world.difficulty = 0;
+            let mut delay = 14;
+            sim.spawner_tick(p, "minecraft:pig", &mut delay);
+            assert_eq!(delay, 14);
+            sim.world.difficulty = 2;
+            // The Java oracle seeds World.rand immediately before the tile pass.
+            sim.drop_rng = JavaRandom::new(0);
+            sim.tick_spawners(vec![p]);
+            let pigs = |s: &Sim| {
+                s.extended_entities()
+                    .filter(|e| e.pose.kind == WorldEntityKind::Mob(M::Pig))
+                    .collect::<Vec<_>>()
+            };
+            let joined = pigs(&sim);
+            assert_eq!(
+                joined.len(),
+                1,
+                "{:?}",
+                joined.iter().map(|e| e.pose.position).collect::<Vec<_>>()
+            );
+            assert_eq!(joined[0].pose.age_ticks, 0.);
+            assert_eq!(joined[0].velocity, DVec3::ZERO);
+            assert!(
+                joined[0]
+                    .pose
+                    .position
+                    .distance(DVec3::new(8.4226, 41., 7.4522))
+                    < 0.0001,
+                "{:?}",
+                joined[0].pose.position
+            );
+            sim.step(InputFrame::default()).unwrap();
+            let next = pigs(&sim);
+            assert_eq!(next[0].pose.age_ticks, 1.);
+            assert!((next[0].velocity.y + 0.0784).abs() < 1e-6);
+        }
     }
 }

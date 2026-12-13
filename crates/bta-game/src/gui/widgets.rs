@@ -976,150 +976,144 @@ mod tests {
     }
 
     #[test]
-    fn durability_overlay_handles_damaged_tools_and_full_quivers() {
-        let mut tool = ItemStack::new(16_386, 1);
-        assert_eq!(durability_bar(tool, 384), None);
-        tool.meta = 192;
-        assert_eq!(
-            durability_bar(tool, 384),
-            Some((7.0, [254, 255, 0, 255], [31, 63, 0, 255]))
-        );
-        let quiver = ItemStack::new(bta_world::ids::QUIVER, 1);
-        assert_eq!(
-            durability_bar(quiver, 192),
-            Some((13.0, [0, 255, 0, 255], [0, 63, 0, 255]))
-        );
-    }
-
-    // UI-45: ItemPaintBrush and ItemFlag choose names from stack data.
-    #[test]
-    fn java_map_display_names() {
-        use bta_core::nbt::NbtTag as Tag;
-        let Some(assets) =
-            crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root()).unwrap()
-        else {
-            return;
-        };
-        let mut stack = ItemStack::with_meta(16486, 1, 42);
-        assert_eq!(stack_name(&assets, stack), "Blank Map");
-        stack.data = bta_world::ItemData::intern([("initialized".into(), Tag::Byte(1))].into());
-        assert_eq!(stack_name(&assets, stack), "Map #42");
-        stack.data = bta_world::ItemData::intern(
-            [
-                ("overrideName".into(), Tag::Byte(1)),
-                ("name".into(), Tag::String("Cliffs".into())),
-            ]
-            .into(),
-        );
-        assert_eq!(stack_name(&assets, stack), "§oCliffs");
-    }
-
-    #[test]
-    fn brush_and_flag_names_use_the_prepared_translations() {
-        use bta_core::nbt::NbtTag as Tag;
-        let Some(assets) =
-            crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root()).unwrap()
-        else {
-            return;
-        };
-        let mut brush = ItemStack::new(bta_world::ids::PAINTBRUSH, 1);
-        brush.meta = 17;
-        for (dye, name) in [
-            (None, "Paintbrush"),
-            (Some(0), "Black Paintbrush"),
-            (Some(12), "Light Blue Paintbrush"),
-            (Some(15), "White Paintbrush"),
-        ] {
-            brush.set_brush_color(dye);
-            assert_eq!(stack_name(&assets, brush), name);
+    fn widgets_durability_names_scale_and_controls() {
+        {
+            let mut tool = ItemStack::new(16_386, 1);
+            assert_eq!(durability_bar(tool, 384), None);
+            tool.meta = 192;
+            assert_eq!(
+                durability_bar(tool, 384),
+                Some((7.0, [254, 255, 0, 255], [31, 63, 0, 255]))
+            );
+            let quiver = ItemStack::new(bta_world::ids::QUIVER, 1);
+            assert_eq!(
+                durability_bar(quiver, 192),
+                Some((13.0, [0, 255, 0, 255], [0, 63, 0, 255]))
+            );
         }
-        for (drawn, dyed, name) in [
-            (false, false, "Flag"),
-            (true, false, "Flag (Edited)"),
-            (false, true, "Flag (Edited)"),
-        ] {
-            let mut flag = ItemStack::new(16526, 1);
-            let items = if dyed {
-                vec![Tag::Compound(Default::default())]
-            } else {
-                vec![]
+        {
+            use bta_core::nbt::NbtTag as Tag;
+            let Some(assets) =
+                crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root())
+                    .unwrap()
+            else {
+                return;
             };
-            let fields = [
-                ("Colors".into(), Tag::ByteArray(vec![u8::from(drawn); 96])),
-                (
-                    "Items".into(),
-                    Tag::List {
-                        elem_tag: 10,
-                        items,
-                    },
-                ),
-            ]
-            .into();
-            flag.data =
-                bta_world::ItemData::intern([("FlagData".into(), Tag::Compound(fields))].into());
-            assert_eq!(stack_name(&assets, flag), name);
+            let mut stack = ItemStack::with_meta(16486, 1, 42);
+            assert_eq!(stack_name(&assets, stack), "Blank Map");
+            stack.data = bta_world::ItemData::intern([("initialized".into(), Tag::Byte(1))].into());
+            assert_eq!(stack_name(&assets, stack), "Map #42");
+            stack.data = bta_world::ItemData::intern(
+                [
+                    ("overrideName".into(), Tag::Byte(1)),
+                    ("name".into(), Tag::String("Cliffs".into())),
+                ]
+                .into(),
+            );
+            assert_eq!(stack_name(&assets, stack), "§oCliffs");
         }
-    }
-
-    #[test]
-    fn brush_icon_uses_the_dye_independently_from_wear() {
-        let mut brush = ItemStack::new(bta_world::ids::PAINTBRUSH, 1);
-        brush.meta = 17;
-        assert_eq!(paintbrush_icon_path(brush), None);
-        brush.set_brush_color(Some(0));
-        assert_eq!(
-            paintbrush_icon_path(brush).as_deref(),
-            Some("item/paintbrush_black.png")
-        );
-        brush.set_brush_color(Some(15));
-        assert_eq!(
-            paintbrush_icon_path(brush).as_deref(),
-            Some("item/paintbrush_white.png")
-        );
-        assert_eq!(brush.meta & 127, 17);
-    }
-
-    #[test]
-    fn gui_scale_matches_scaled_resolution() {
-        assert_eq!(scaled_resolution(1280.0, 720.0, 0), 3);
-        assert_eq!(scaled_resolution(1920.0, 1080.0, 0), 4);
-        assert_eq!(scaled_resolution(854.0, 480.0, 0), 2);
-        assert_eq!(scaled_resolution(640.0, 480.0, 0), 2);
-        // Java ScaledResolution: max(1, min(w / 320, h / 240)), no upper cap.
-        assert_eq!(scaled_resolution(320.0, 240.0, 0), 1);
-        assert_eq!(scaled_resolution(3840.0, 2160.0, 0), 9);
-        assert_eq!(scaled_resolution(1280.0, 720.0, 2), 2);
-        assert_eq!(scaled_resolution(1280.0, 720.0, 5), 3);
-        let mut list = UiDrawList::new();
-        let mut drag = None;
-        let input = UiInput::default();
-        let ui = Ui::with_scale(&mut list, 1280.0, 720.0, 0, &input, &mut drag, &measure);
-        assert_eq!((ui.lw, ui.lh), (427.0, 240.0));
-    }
-
-    #[test]
-    fn buttons_click_and_sliders_drag() {
-        let mut list = UiDrawList::new();
-        let mut drag = None;
-        let input = UiInput {
-            mouse: [50.0, 15.0],
-            pressed: true,
-            down: true,
-            ..Default::default()
-        };
-        let mut ui = Ui::with_scale(&mut list, 640.0, 480.0, 0, &input, &mut drag, &measure);
-        assert_eq!(ui.mouse, [25.0, 7.5]);
-        assert!(ui.button([0.0, 0.0, 50.0, 20.0], "A", true));
-        // A click is consumed by the first widget only.
-        assert!(!ui.button([0.0, 0.0, 50.0, 20.0], "B", true));
-        let mut drag = None;
-        let mut list = UiDrawList::new();
-        let mut ui = Ui::with_scale(&mut list, 640.0, 480.0, 0, &input, &mut drag, &measure);
-        // The 8 px knob centres on the cursor: (25 - 4) / (58 - 8).
-        let v = ui.slider([0.0, 0.0, 58.0, 20.0], "S", 0.0).unwrap();
-        assert!((v - 0.42).abs() < 1e-4, "{v}");
-        assert!(ui.dragging());
-        assert_eq!(ui.ellipsize("abcdefghij", 30.0), "ab...");
-        assert_eq!(ui.ellipsize("abc", 30.0), "abc");
+        {
+            use bta_core::nbt::NbtTag as Tag;
+            let Some(assets) =
+                crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root())
+                    .unwrap()
+            else {
+                return;
+            };
+            let mut brush = ItemStack::new(bta_world::ids::PAINTBRUSH, 1);
+            brush.meta = 17;
+            for (dye, name) in [
+                (None, "Paintbrush"),
+                (Some(0), "Black Paintbrush"),
+                (Some(12), "Light Blue Paintbrush"),
+                (Some(15), "White Paintbrush"),
+            ] {
+                brush.set_brush_color(dye);
+                assert_eq!(stack_name(&assets, brush), name);
+            }
+            for (drawn, dyed, name) in [
+                (false, false, "Flag"),
+                (true, false, "Flag (Edited)"),
+                (false, true, "Flag (Edited)"),
+            ] {
+                let mut flag = ItemStack::new(16526, 1);
+                let items = if dyed {
+                    vec![Tag::Compound(Default::default())]
+                } else {
+                    vec![]
+                };
+                let fields = [
+                    ("Colors".into(), Tag::ByteArray(vec![u8::from(drawn); 96])),
+                    (
+                        "Items".into(),
+                        Tag::List {
+                            elem_tag: 10,
+                            items,
+                        },
+                    ),
+                ]
+                .into();
+                flag.data = bta_world::ItemData::intern(
+                    [("FlagData".into(), Tag::Compound(fields))].into(),
+                );
+                assert_eq!(stack_name(&assets, flag), name);
+            }
+        }
+        {
+            let mut brush = ItemStack::new(bta_world::ids::PAINTBRUSH, 1);
+            brush.meta = 17;
+            assert_eq!(paintbrush_icon_path(brush), None);
+            brush.set_brush_color(Some(0));
+            assert_eq!(
+                paintbrush_icon_path(brush).as_deref(),
+                Some("item/paintbrush_black.png")
+            );
+            brush.set_brush_color(Some(15));
+            assert_eq!(
+                paintbrush_icon_path(brush).as_deref(),
+                Some("item/paintbrush_white.png")
+            );
+            assert_eq!(brush.meta & 127, 17);
+        }
+        {
+            assert_eq!(scaled_resolution(1280.0, 720.0, 0), 3);
+            assert_eq!(scaled_resolution(1920.0, 1080.0, 0), 4);
+            assert_eq!(scaled_resolution(854.0, 480.0, 0), 2);
+            assert_eq!(scaled_resolution(640.0, 480.0, 0), 2);
+            // Java ScaledResolution: max(1, min(w / 320, h / 240)), no upper cap.
+            assert_eq!(scaled_resolution(320.0, 240.0, 0), 1);
+            assert_eq!(scaled_resolution(3840.0, 2160.0, 0), 9);
+            assert_eq!(scaled_resolution(1280.0, 720.0, 2), 2);
+            assert_eq!(scaled_resolution(1280.0, 720.0, 5), 3);
+            let mut list = UiDrawList::new();
+            let mut drag = None;
+            let input = UiInput::default();
+            let ui = Ui::with_scale(&mut list, 1280.0, 720.0, 0, &input, &mut drag, &measure);
+            assert_eq!((ui.lw, ui.lh), (427.0, 240.0));
+        }
+        {
+            let mut list = UiDrawList::new();
+            let mut drag = None;
+            let input = UiInput {
+                mouse: [50.0, 15.0],
+                pressed: true,
+                down: true,
+                ..Default::default()
+            };
+            let mut ui = Ui::with_scale(&mut list, 640.0, 480.0, 0, &input, &mut drag, &measure);
+            assert_eq!(ui.mouse, [25.0, 7.5]);
+            assert!(ui.button([0.0, 0.0, 50.0, 20.0], "A", true));
+            // A click is consumed by the first widget only.
+            assert!(!ui.button([0.0, 0.0, 50.0, 20.0], "B", true));
+            let mut drag = None;
+            let mut list = UiDrawList::new();
+            let mut ui = Ui::with_scale(&mut list, 640.0, 480.0, 0, &input, &mut drag, &measure);
+            // The 8 px knob centres on the cursor: (25 - 4) / (58 - 8).
+            let v = ui.slider([0.0, 0.0, 58.0, 20.0], "S", 0.0).unwrap();
+            assert!((v - 0.42).abs() < 1e-4, "{v}");
+            assert!(ui.dragging());
+            assert_eq!(ui.ellipsize("abcdefghij", 30.0), "ab...");
+            assert_eq!(ui.ellipsize("abc", 30.0), "abc");
+        }
     }
 }

@@ -693,40 +693,40 @@ mod tests {
 
     // CMD-07: CommandSummon only accepts amount after all three coordinates.
     #[test]
-    fn summon_amount_is_bounded_and_requires_a_position() {
-        let mut sim = Sim::new(World::new(17, WorldType::Empty)).unwrap();
-        for suffix in ["3", "1 8 2 0", "1 8 2 256", "1 8 2 +2", "1 8 2 3 extra"] {
-            let command = format!("summon pig {suffix}");
-            let words: Vec<_> = command.split_whitespace().collect();
-            assert!(sim.run_command(&words).is_err());
-        }
-        assert_eq!(sim.entities.positions().count(), 0);
-        for amount in [1, 3, 255] {
-            assert_eq!(
-                sim.execute_command(&format!("/summon Minecraft:Pig 1 8 2 {amount}")),
-                [format!("Summoned {amount} entities")]
+    fn summon_and_drop_stack_commands() {
+        {
+            let mut sim = Sim::new(World::new(17, WorldType::Empty)).unwrap();
+            for suffix in ["3", "1 8 2 0", "1 8 2 256", "1 8 2 +2", "1 8 2 3 extra"] {
+                let command = format!("summon pig {suffix}");
+                let words: Vec<_> = command.split_whitespace().collect();
+                assert!(sim.run_command(&words).is_err());
+            }
+            assert_eq!(sim.entities.positions().count(), 0);
+            for amount in [1, 3, 255] {
+                assert_eq!(
+                    sim.execute_command(&format!("/summon Minecraft:Pig 1 8 2 {amount}")),
+                    [format!("Summoned {amount} entities")]
+                );
+            }
+            assert_eq!(sim.entities.positions().count(), 259);
+            assert!(
+                sim.entities
+                    .positions()
+                    .all(|p| p == DVec3::new(1., 8., 2.))
             );
         }
-        assert_eq!(sim.entities.positions().count(), 259);
-        assert!(
-            sim.entities
-                .positions()
-                .all(|p| p == DVec3::new(1., 8., 2.))
-        );
-    }
-
-    #[test]
-    fn drop_stack_removes_the_complete_active_hotbar_stack() {
-        let mut sim = Sim::new(World::new(17, WorldType::Empty)).unwrap();
-        let index = sim.inventory.active_slot_index();
-        let item = ItemStack::new(1, 9);
-        sim.inventory.slots[index] = Some(item);
-        sim.command(InputCommand::DropStack).unwrap();
-        assert!(sim.inventory.slots[index].is_none());
-        assert!(
-            sim.entities
-                .render_states()
-                .any(|entity| entity.kind == crate::entities::EntityKind::Dropped(item))
-        );
+        {
+            let mut sim = Sim::new(World::new(17, WorldType::Empty)).unwrap();
+            let index = sim.inventory.active_slot_index();
+            let item = ItemStack::new(1, 9);
+            sim.inventory.slots[index] = Some(item);
+            sim.command(InputCommand::DropStack).unwrap();
+            assert!(sim.inventory.slots[index].is_none());
+            assert!(
+                sim.entities
+                    .render_states()
+                    .any(|entity| entity.kind == crate::entities::EntityKind::Dropped(item))
+            );
+        }
     }
 }

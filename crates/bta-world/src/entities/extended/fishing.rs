@@ -298,93 +298,91 @@ mod tests {
     }
 
     #[test]
-    fn buoyancy_samples_each_fifth_of_the_bobber_after_motion() {
-        let mut sim = fixture(DVec3::new(8.5, 10., 8.5), DVec3::ZERO);
-        let water = BlockPos { x: 8, y: 10, z: 8 };
-        for (level, y, expected) in [
-            (0, 9.75, -0.015897600173950),
-            (0, 9.9, 0.015897600173950),
-            (0, 10.0, 0.026496000289917),
-            (0, 10.9, -0.005299200057983),
-            (0, 11.0, -0.036800000667572),
-            (8, 10.0, 0.026496000289917),
-        ] {
-            sim.world.set_block(water, FLUID_WATER_STILL, level);
+    fn fishing_bobber_buoyancy_anchor_and_bites() {
+        {
+            let mut sim = fixture(DVec3::new(8.5, 10., 8.5), DVec3::ZERO);
+            let water = BlockPos { x: 8, y: 10, z: 8 };
+            for (level, y, expected) in [
+                (0, 9.75, -0.015897600173950),
+                (0, 9.9, 0.015897600173950),
+                (0, 10.0, 0.026496000289917),
+                (0, 10.9, -0.005299200057983),
+                (0, 11.0, -0.036800000667572),
+                (8, 10.0, 0.026496000289917),
+            ] {
+                sim.world.set_block(water, FLUID_WATER_STILL, level);
+                let env = sim.mob_env();
+                let e = &mut sim.entities.extra[0];
+                e.state.position.y = y;
+                e.velocity = DVec3::ZERO;
+                e.rng.set_seed(0);
+                sim.entities
+                    .tick_extra(&mut sim.world, &mut sim.player, &env, true);
+                assert!((sim.entities.extra[0].velocity.y - expected).abs() < 1e-12);
+            }
+        }
+        {
+            let mut sim = fixture(DVec3::new(8.5, 10.5, 7.8), DVec3::Z);
             let env = sim.mob_env();
-            let e = &mut sim.entities.extra[0];
-            e.state.position.y = y;
-            e.velocity = DVec3::ZERO;
-            e.rng.set_seed(0);
-            sim.entities
-                .tick_extra(&mut sim.world, &mut sim.player, &env, true);
-            assert!((sim.entities.extra[0].velocity.y - expected).abs() < 1e-12);
+            sim.world.set_block(BlockPos { x: 8, y: 10, z: 8 }, ROPE, 0);
+            for _ in 0..2 {
+                sim.entities
+                    .tick_extra(&mut sim.world, &mut sim.player, &env, true);
+            }
+            assert_eq!(
+                sim.entities.extra[0].state.position,
+                DVec3::new(8.5, 10.5, 8.5)
+            );
+            assert_eq!(sim.entities.reel_bobber(&mut sim.player), Some((2, false)));
+            assert!(
+                (sim.player.velocity - DVec3::new(0., 0.328797964453825, 1.2)).length() < 1e-12
+            );
         }
-    }
-
-    #[test]
-    fn fishing_line_anchors_on_rope_then_pulls_the_player() {
-        let mut sim = fixture(DVec3::new(8.5, 10.5, 7.8), DVec3::Z);
-        let env = sim.mob_env();
-        sim.world.set_block(BlockPos { x: 8, y: 10, z: 8 }, ROPE, 0);
-        for _ in 0..2 {
-            sim.entities
-                .tick_extra(&mut sim.world, &mut sim.player, &env, true);
+        {
+            let mut sim = fixture(DVec3::new(8.5, 10.5, 7.6), DVec3::Z);
+            let env = sim.mob_env();
+            sim.entities.spawn_extended(
+                WorldEntityKind::Mob(MobSpecies::Cow),
+                DVec3::new(8.5, 10., 8.8),
+                DVec3::ZERO,
+            );
+            for _ in 0..2 {
+                sim.entities
+                    .tick_extra(&mut sim.world, &mut sim.player, &env, true);
+            }
+            let pos = sim.entities.extra[0].state.position;
+            assert!(
+                (pos - DVec3::new(8.5, 11.039999961853027, 8.8)).length() < 1e-8,
+                "{pos:?}"
+            );
+            assert_eq!(sim.entities.list[0].velocity.y, f64::from(0.4f32));
+            assert_eq!(sim.entities.reel_bobber(&mut sim.player), Some((3, false)));
+            assert!((sim.entities.list[0].velocity.y - 0.4448086130619049).abs() < 1e-12);
         }
-        assert_eq!(
-            sim.entities.extra[0].state.position,
-            DVec3::new(8.5, 10.5, 8.5)
-        );
-        assert_eq!(sim.entities.reel_bobber(&mut sim.player), Some((2, false)));
-        assert!((sim.player.velocity - DVec3::new(0., 0.328797964453825, 1.2)).length() < 1e-12);
-    }
-
-    #[test]
-    fn hooked_cow_follows_body_height_and_takes_reel_impulse() {
-        let mut sim = fixture(DVec3::new(8.5, 10.5, 7.6), DVec3::Z);
-        let env = sim.mob_env();
-        sim.entities.spawn_extended(
-            WorldEntityKind::Mob(MobSpecies::Cow),
-            DVec3::new(8.5, 10., 8.8),
-            DVec3::ZERO,
-        );
-        for _ in 0..2 {
-            sim.entities
-                .tick_extra(&mut sim.world, &mut sim.player, &env, true);
-        }
-        let pos = sim.entities.extra[0].state.position;
-        assert!(
-            (pos - DVec3::new(8.5, 11.039999961853027, 8.8)).length() < 1e-8,
-            "{pos:?}"
-        );
-        assert_eq!(sim.entities.list[0].velocity.y, f64::from(0.4f32));
-        assert_eq!(sim.entities.reel_bobber(&mut sim.player), Some((3, false)));
-        assert!((sim.entities.list[0].velocity.y - 0.4448086130619049).abs() < 1e-12);
-    }
-
-    #[test]
-    fn bobber_bite_uses_rain_algae_and_java_particle_draws() {
-        for (weather, above, seed, remaining, vy) in [
-            (Weather::Clear, 0, 61, 25, -0.10619735974455878),
-            (Weather::Clear, ALGAE, 465, 35, -0.1272509270801588),
-            (Weather::Rain, 0, 180, 38, -0.12962062006110486),
-            (Weather::Rain, ALGAE, 180, 38, -0.12962062006110486),
-        ] {
-            let mut sim = fixture(DVec3::new(8.5, 10.25, 8.5), DVec3::ZERO);
-            let mut env = sim.mob_env();
-            env.weather = weather;
-            sim.world
-                .set_block(BlockPos { x: 8, y: 10, z: 8 }, FLUID_WATER_STILL, 0);
-            sim.world
-                .set_block(BlockPos { x: 8, y: 11, z: 8 }, above, 0);
-            sim.entities.extra[0].rng.set_seed(seed);
-            let events = sim
-                .entities
-                .tick_extra(&mut sim.world, &mut sim.player, &env, true);
-            let hook = &sim.entities.extra[0];
-            assert_eq!(hook.original.get("Catchable"), Some(&Tag::Short(remaining)));
-            assert!((hook.velocity.y - vy).abs() < 1e-12, "{}", hook.velocity.y);
-            assert_eq!(events.particles.len(), 12);
-            assert_eq!(sim.entities.reel_bobber(&mut sim.player), Some((1, true)));
+        {
+            for (weather, above, seed, remaining, vy) in [
+                (Weather::Clear, 0, 61, 25, -0.10619735974455878),
+                (Weather::Clear, ALGAE, 465, 35, -0.1272509270801588),
+                (Weather::Rain, 0, 180, 38, -0.12962062006110486),
+                (Weather::Rain, ALGAE, 180, 38, -0.12962062006110486),
+            ] {
+                let mut sim = fixture(DVec3::new(8.5, 10.25, 8.5), DVec3::ZERO);
+                let mut env = sim.mob_env();
+                env.weather = weather;
+                sim.world
+                    .set_block(BlockPos { x: 8, y: 10, z: 8 }, FLUID_WATER_STILL, 0);
+                sim.world
+                    .set_block(BlockPos { x: 8, y: 11, z: 8 }, above, 0);
+                sim.entities.extra[0].rng.set_seed(seed);
+                let events = sim
+                    .entities
+                    .tick_extra(&mut sim.world, &mut sim.player, &env, true);
+                let hook = &sim.entities.extra[0];
+                assert_eq!(hook.original.get("Catchable"), Some(&Tag::Short(remaining)));
+                assert!((hook.velocity.y - vy).abs() < 1e-12, "{}", hook.velocity.y);
+                assert_eq!(events.particles.len(), 12);
+                assert_eq!(sim.entities.reel_bobber(&mut sim.player), Some((1, true)));
+            }
         }
     }
 }

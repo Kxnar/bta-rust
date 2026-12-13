@@ -479,21 +479,61 @@ mod tests {
         found
     }
     #[test]
-    fn shaded_algae_survives_on_source_water() {
-        let base = std::sync::Arc::new(ChunkData::default());
-        let mut area = Area::new(std::array::from_fn(|_| base.clone()));
-        let algae = IVec3::new(8, 75, 8);
-        let water = algae - IVec3::Y;
-        set(&mut area, water, FLUID_WATER_STILL);
-        set(&mut area, algae, 324);
-        set(&mut area, algae + IVec3::Y, STONE);
-        area.set_notify(algae + IVec3::X, STONE);
-        assert_eq!(area.block(algae), 324);
-        assert_eq!(area.block(water), FLUID_WATER_STILL);
+    fn decorator_plant_light_and_substrate_rules() {
+        {
+            let base = std::sync::Arc::new(ChunkData::default());
+            let mut area = Area::new(std::array::from_fn(|_| base.clone()));
+            let algae = IVec3::new(8, 75, 8);
+            let water = algae - IVec3::Y;
+            set(&mut area, water, FLUID_WATER_STILL);
+            set(&mut area, algae, 324);
+            set(&mut area, algae + IVec3::Y, STONE);
+            area.set_notify(algae + IVec3::X, STONE);
+            assert_eq!(area.block(algae), 324);
+            assert_eq!(area.block(water), FLUID_WATER_STILL);
 
-        area.put(water, FLUID_WATER_FLOWING, 1);
-        area.set_notify(algae + IVec3::X, AIR);
-        assert_eq!(area.block(algae), AIR);
+            area.put(water, FLUID_WATER_FLOWING, 1);
+            area.set_notify(algae + IVec3::X, AIR);
+            assert_eq!(area.block(algae), AIR);
+        }
+        {
+            // GEN-23
+            let mut area = floor(SAND);
+            let bush = IVec3::new(24, 71, 24);
+            assert!(plants::can_stay(&area, bush, DEADBUSH));
+            for x in 8..40 {
+                for z in 8..40 {
+                    set(&mut area, IVec3::new(x, 74, z), STONE);
+                }
+            }
+            assert!(!plants::can_stay(&area, bush, DEADBUSH));
+        }
+        {
+            // GEN-24: at world X 2 the radius-two rows can lose a leaf outside the corners.
+            let full = |x: i32| {
+                (0..32).all(|seed| {
+                    let mut area = floor(GRASS);
+                    let p = IVec3::new(24, 71, 24);
+                    let p = p + IVec3::X * (x - area.world_pos(p).x);
+                    trees::sapling(&mut area, p, 316, &mut JavaRandom::new(seed));
+                    assert_eq!(area.block(p), LOG_OAK);
+                    area.block(p + IVec3::Z * 2) != AIR && area.block(p - IVec3::Z * 2) != AIR
+                })
+            };
+            assert!(full(9));
+            assert!(!full(2));
+        }
+        {
+            // GEN-25
+            let p = IVec3::new(24, 71, 24);
+            for (ground, grows) in [(GRASS, true), (DIRT_SCORCHED_RICH, false)] {
+                for sapling in [310, 316] {
+                    let mut area = floor(ground);
+                    trees::sapling(&mut area, p, sapling, &mut JavaRandom::new(4));
+                    assert_eq!(area.block(p) == LOG_OAK, grows, "{sapling} on {ground}");
+                }
+            }
+        }
     }
     /// A level floor of one block with open sky above it.
     fn floor(id: u16) -> Area<'static> {
@@ -508,66 +548,26 @@ mod tests {
         Area::new(std::array::from_fn(|_| base.clone()))
     }
     #[test]
-    fn dead_bushes_on_sand_need_flower_light() {
-        // GEN-23
-        let mut area = floor(SAND);
-        let bush = IVec3::new(24, 71, 24);
-        assert!(plants::can_stay(&area, bush, DEADBUSH));
-        for x in 8..40 {
-            for z in 8..40 {
-                set(&mut area, IVec3::new(x, 74, z), STONE);
+    fn biome_trees_cacti_and_flower_patches() {
+        {
+            let outback = features(OUTBACK);
+            for id in [SPINIFEX, LOG_EUCALYPTUS] {
+                assert!(outback.contains(&id), "missing {id}");
             }
+            assert!(!outback.contains(&CACTUS) && !outback.contains(&DEADBUSH));
+            let desert = features(DESERT);
+            assert!(desert.contains(&CACTUS) && desert.contains(&DEADBUSH));
         }
-        assert!(!plants::can_stay(&area, bush, DEADBUSH));
-    }
-    #[test]
-    fn shrub_crowns_roll_against_the_absolute_x() {
-        // GEN-24: at world X 2 the radius-two rows can lose a leaf outside the corners.
-        let full = |x: i32| {
-            (0..32).all(|seed| {
-                let mut area = floor(GRASS);
-                let p = IVec3::new(24, 71, 24);
-                let p = p + IVec3::X * (x - area.world_pos(p).x);
-                trees::sapling(&mut area, p, 316, &mut JavaRandom::new(seed));
-                assert_eq!(area.block(p), LOG_OAK);
-                area.block(p + IVec3::Z * 2) != AIR && area.block(p - IVec3::Z * 2) != AIR
-            })
-        };
-        assert!(full(9));
-        assert!(!full(2));
-    }
-    #[test]
-    fn rich_scorched_dirt_grows_no_trees() {
-        // GEN-25
-        let p = IVec3::new(24, 71, 24);
-        for (ground, grows) in [(GRASS, true), (DIRT_SCORCHED_RICH, false)] {
-            for sapling in [310, 316] {
-                let mut area = floor(ground);
-                trees::sapling(&mut area, p, sapling, &mut JavaRandom::new(4));
-                assert_eq!(area.block(p) == LOG_OAK, grows, "{sapling} on {ground}");
+        {
+            let forest = features(FOREST);
+            for id in [LOG_OAK, LOG_BIRCH, TALLGRASS, FLOWER_YELLOW] {
+                assert!(forest.contains(&id), "missing {id}");
             }
+            let birch = features(BIRCH_FOREST);
+            for id in [LOG_BIRCH, FLOWER_PINK, TALLGRASS] {
+                assert!(birch.contains(&id), "missing {id}");
+            }
+            assert!(!birch.contains(&LOG_OAK));
         }
-    }
-    #[test]
-    fn outback_spinifex_eucalyptus_and_desert_cacti() {
-        let outback = features(OUTBACK);
-        for id in [SPINIFEX, LOG_EUCALYPTUS] {
-            assert!(outback.contains(&id), "missing {id}");
-        }
-        assert!(!outback.contains(&CACTUS) && !outback.contains(&DEADBUSH));
-        let desert = features(DESERT);
-        assert!(desert.contains(&CACTUS) && desert.contains(&DEADBUSH));
-    }
-    #[test]
-    fn forest_trees_and_flower_patches() {
-        let forest = features(FOREST);
-        for id in [LOG_OAK, LOG_BIRCH, TALLGRASS, FLOWER_YELLOW] {
-            assert!(forest.contains(&id), "missing {id}");
-        }
-        let birch = features(BIRCH_FOREST);
-        for id in [LOG_BIRCH, FLOWER_PINK, TALLGRASS] {
-            assert!(birch.contains(&id), "missing {id}");
-        }
-        assert!(!birch.contains(&LOG_OAK));
     }
 }

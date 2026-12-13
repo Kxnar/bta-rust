@@ -105,13 +105,8 @@ mod tests {
         assert_eq!(l.len(), 3);
         assert_eq!(l.name_of("tile.stone"), "Stone");
         assert_eq!(l.translate("missing.key"), "missing.key");
-    }
-
-    #[test]
-    fn later_files_override() {
-        let mut l = parse("a=1\nb=2");
-        l.parse_into("a=3");
-        assert_eq!(l.get("a"), Some("3"));
-        assert_eq!(l.get("b"), Some("2"));
+        let mut l2 = parse("a=1\nb=2");
+        l2.parse_into("a=3");
+        assert_eq!((l2.get("a"), l2.get("b")), (Some("3"), Some("2")));
     }
 }

@@ -212,17 +212,12 @@ mod tests {
         assert_eq!(calm[1].volume, 0.5);
         assert_eq!(calm[1].pitch, 1.2);
         assert_eq!(calm[1].attenuation_distance, Some(32.0));
-    }
-
-    #[test]
-    fn resolves_event_links() {
         let idx = SoundIndex {
-            events: parse_sounds_json(JSON).unwrap(),
+            events: ev,
             ..Default::default()
         };
         let r = idx.resolve_event("mob.player.death");
-        assert_eq!(r.len(), 1);
-        assert_eq!(r[0].name, "mob/player/hurt.ogg");
+        assert_eq!((r.len(), r[0].name.as_str()), (1, "mob/player/hurt.ogg"));
         assert!(idx.resolve_event("nope").is_empty());
     }
 }

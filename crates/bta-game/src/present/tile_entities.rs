@@ -140,100 +140,100 @@ mod tests {
     use bta_world::{World, WorldType};
 
     #[test]
-    fn statue_lower_halves_render_their_material_and_saved_pose() {
-        let mut sim = Sim::new(World::new(5, WorldType::Flat)).unwrap();
-        sim.world
-            .ensure_chunk(bta_world::ChunkPos { x: 0, z: 0 })
+    fn present_statues_signs_and_spawners() {
+        {
+            let mut sim = Sim::new(World::new(5, WorldType::Flat)).unwrap();
+            sim.world
+                .ensure_chunk(bta_world::ChunkPos { x: 0, z: 0 })
+                .unwrap();
+            let statues = [
+                (1010, "stone"),
+                (1012, "basalt"),
+                (1014, "limestone"),
+                (1016, "granite"),
+                (1018, "marble"),
+                (1020, "pigman"),
+                (1075, "slate"),
+                (1077, "permafrost"),
+                (1079, "netherrack"),
+                (1081, "gloomstone"),
+            ];
+            for (i, &(id, _)) in statues.iter().enumerate() {
+                let pos = BlockPos {
+                    x: i as i32,
+                    y: 10,
+                    z: 3,
+                };
+                assert!(sim.world.set_block(pos, id, i as u8));
+                assert!(
+                    sim.world
+                        .set_block(BlockPos { y: 11, ..pos }, id + 1, i as u8)
+                );
+                assert!(sim.world.set_container(
+                    pos,
+                    Container::Statue {
+                        pose: (i % 9) as u8,
+                        armor: [None; 4],
+                        held: None,
+                    }
+                ));
+            }
+            let rendered = render(&sim, 0.0, None);
+            assert_eq!(rendered.len(), statues.len());
+            for te in rendered {
+                let i = te.pos.x as usize;
+                assert_eq!(te.pos.y, 10);
+                assert_eq!(
+                    te.kind,
+                    TileEntityKind::Statue {
+                        material: statues[i].1,
+                        facing: i as u8,
+                        pose: (i % 9) as u8,
+                        armor: [None; 4],
+                    }
+                );
+            }
+        }
+        {
+            let mut s = Sim::new(World::new(5, WorldType::Flat)).unwrap();
+            s.world
+                .ensure_chunk(bta_world::ChunkPos { x: 0, z: 0 })
+                .unwrap();
+            let p = BlockPos { x: 3, y: 20, z: 3 };
+            let floor = p.offset(bta_world::Direction::Down);
+            assert!(s.world.set_block(floor, bta_world::ids::STONE, 0));
+            s.player.position = glam::DVec3::new(3.5, 22.0, 3.5);
+            s.player.pitch = 90.;
+            s.inventory.slots[0] = Some(bta_world::ItemStack::new(16451, 1));
+            s.step(bta_world::InputFrame {
+                use_pressed: true,
+                ..Default::default()
+            })
             .unwrap();
-        let statues = [
-            (1010, "stone"),
-            (1012, "basalt"),
-            (1014, "limestone"),
-            (1016, "granite"),
-            (1018, "marble"),
-            (1020, "pigman"),
-            (1075, "slate"),
-            (1077, "permafrost"),
-            (1079, "netherrack"),
-            (1081, "gloomstone"),
-        ];
-        for (i, &(id, _)) in statues.iter().enumerate() {
-            let pos = BlockPos {
-                x: i as i32,
-                y: 10,
-                z: 3,
-            };
-            assert!(sim.world.set_block(pos, id, i as u8));
-            assert!(
-                sim.world
-                    .set_block(BlockPos { y: 11, ..pos }, id + 1, i as u8)
-            );
-            assert!(sim.world.set_container(
-                pos,
-                Container::Statue {
-                    pose: (i % 9) as u8,
-                    armor: [None; 4],
-                    held: None,
-                }
+            assert_eq!(s.world.block(p), SIGN_POST);
+            assert!(s.finish_sign_edit(
+                p,
+                [
+                    "hello".into(),
+                    "a very long sign line".into(),
+                    String::new(),
+                    "d".into()
+                ],
+                4
             ));
-        }
-        let rendered = render(&sim, 0.0, None);
-        assert_eq!(rendered.len(), statues.len());
-        for te in rendered {
-            let i = te.pos.x as usize;
-            assert_eq!(te.pos.y, 10);
-            assert_eq!(
-                te.kind,
-                TileEntityKind::Statue {
-                    material: statues[i].1,
-                    facing: i as u8,
-                    pose: (i % 9) as u8,
-                    armor: [None; 4],
-                }
-            );
-        }
-    }
-
-    #[test]
-    fn signs_and_spawners_render_from_sim() {
-        let mut s = Sim::new(World::new(5, WorldType::Flat)).unwrap();
-        s.world
-            .ensure_chunk(bta_world::ChunkPos { x: 0, z: 0 })
-            .unwrap();
-        let p = BlockPos { x: 3, y: 20, z: 3 };
-        let floor = p.offset(bta_world::Direction::Down);
-        assert!(s.world.set_block(floor, bta_world::ids::STONE, 0));
-        s.player.position = glam::DVec3::new(3.5, 22.0, 3.5);
-        s.player.pitch = 90.;
-        s.inventory.slots[0] = Some(bta_world::ItemStack::new(16451, 1));
-        s.step(bta_world::InputFrame {
-            use_pressed: true,
-            ..Default::default()
-        })
-        .unwrap();
-        assert_eq!(s.world.block(p), SIGN_POST);
-        assert!(s.finish_sign_edit(
-            p,
-            [
-                "hello".into(),
-                "a very long sign line".into(),
-                String::new(),
-                "d".into()
-            ],
-            4
-        ));
-        let Some(Container::Sign(lines)) = s.world.container(p) else {
-            panic!("missing sign");
-        };
-        assert_eq!(lines[0], "hello");
-        assert_eq!(lines[1].chars().count(), 15);
-        let q = BlockPos { x: 5, y: 10, z: 5 };
-        assert!(s.world.set_block(q, MOB_SPAWNER, 0));
-        let r = render(&s, 0.0, None);
-        assert!(r.iter().any(|t| t.pos == p
+            let Some(Container::Sign(lines)) = s.world.container(p) else {
+                panic!("missing sign");
+            };
+            assert_eq!(lines[0], "hello");
+            assert_eq!(lines[1].chars().count(), 15);
+            let q = BlockPos { x: 5, y: 10, z: 5 };
+            assert!(s.world.set_block(q, MOB_SPAWNER, 0));
+            let r = render(&s, 0.0, None);
+            assert!(r.iter().any(|t| t.pos == p
             && matches!(&t.kind, TileEntityKind::Sign { lines, wall: false, picture: 4, .. } if lines[0] == "hello")));
-        assert!(r.iter().any(|t| t.pos == q
-            && matches!(&t.kind, TileEntityKind::MobSpawner { mob, .. } if mob == "pig")));
-        assert_eq!(spawner_model("minecraft:zombie_pigman"), "zombie.pig");
+            assert!(r.iter().any(|t| t.pos == q
+                && matches!(&t.kind, TileEntityKind::MobSpawner { mob, .. } if mob == "pig")));
+            assert_eq!(spawner_model("minecraft:zombie_pigman"), "zombie.pig");
+        }
     }
 }

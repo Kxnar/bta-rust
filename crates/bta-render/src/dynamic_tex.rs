@@ -782,214 +782,209 @@ mod tests {
     }
 
     #[test]
-    fn simulations_are_deterministic_and_animate() {
-        let mut out = [0u8; AREA * 4];
-        let mut run = |mut sim: Sim| {
-            let mut rng = Random(7);
-            let mut sums = vec![];
-            for _ in 0..WARMUP_TICKS + 3 {
-                sim.step(&mut rng, DEFAULT_WATER, &mut out);
-                sums.push(checksum(&out));
-            }
-            sums
-        };
-        let water = || Sim::WaterStill {
-            cur: zeroed(),
-            next: zeroed(),
-            heat: zeroed(),
-            heata: zeroed(),
-        };
-        let a = run(water());
-        assert_eq!(a, run(water()));
-        assert_ne!(a[a.len() - 1], a[a.len() - 2], "water must move each tick");
-        let fire = run(Sim::Fire {
-            arr1: vec![0.; W * 20],
-            arr2: vec![0.; W * 20],
-            kind: FireKind::Normal,
-        });
-        assert_ne!(fire[fire.len() - 1], fire[fire.len() - 2]);
-    }
-
-    #[test]
-    fn custom_animation_settings_control_atlas_updates() {
-        let mut atlas = BlockTextureArray::default();
-        atlas.layers = 2;
-        atlas.animations.push(TextureAnimation {
-            layer: 1,
-            frame_count: 2,
-            frame_time: 1,
-            frames_rgba: [vec![17; AREA * 4], vec![29; AREA * 4]].concat(),
-            ..Default::default()
-        });
-        for (enabled, custom) in [(false, true), (true, false), (true, true)] {
-            let mut textures = DynamicTextures::new(&atlas, &[], enabled, custom);
-            for (tick, value) in [(0, 29), (1, 17)] {
-                textures.advance_to(tick);
-                let updates: Vec<_> = textures.take_dirty().collect();
-                if enabled && custom {
-                    assert_eq!(updates, [(1, [value; AREA * 4])]);
-                } else {
-                    assert!(updates.is_empty());
+    fn stock_and_procedural_animations() {
+        {
+            let mut out = [0u8; AREA * 4];
+            let mut run = |mut sim: Sim| {
+                let mut rng = Random(7);
+                let mut sums = vec![];
+                for _ in 0..WARMUP_TICKS + 3 {
+                    sim.step(&mut rng, DEFAULT_WATER, &mut out);
+                    sums.push(checksum(&out));
                 }
-            }
-        }
-    }
-
-    #[test]
-    fn stock_animation_pixels_match_pinned_java_traces() {
-        let Some(cache) = bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
-        else {
-            return;
-        };
-        let assets = bta_assets::PreparedAssets::load(&cache).unwrap();
-        let atlas = &assets.atlas;
-        let ruby_image = assets.load_texture("item/rubyglass_crystal.png").unwrap();
-        let ruby_metadata = std::fs::read(
-            cache
-                .join(bta_assets::paths::ASSETS_DIR)
-                .join("textures/item/rubyglass_crystal.png.mcmeta"),
-        )
-        .unwrap();
-        let mut ruby =
-            bta_assets::atlas::decode_item_animation(&ruby_image, &ruby_metadata).unwrap();
-        ruby.layer = u16::try_from(atlas.layers).unwrap();
-        assert_eq!(
-            (ruby.frame_count, ruby.frame_time, ruby.interpolate),
-            (8, 4, true)
-        );
-        let items = [ruby];
-
-        // FNV-1a accumulates all RGBA bytes over 128 consecutive pinned-client updates.
-        let mut expected = [
-            ("block/lantern_firefly/blue", 0x18defb99df199e59),
-            ("block/lantern_firefly/orange", 0x0c4f0844744ee87b),
-            ("block/lantern_firefly/green", 0x36390537aa3b2655),
-            ("block/lantern_firefly/red", 0x08c00bbfcfc4d0ad),
-            ("block/trommel/active_front", 0x23c717c382232165),
-            ("block/trommel/active_back", 0xf811e4d263cf332a),
-            ("block/portal_nether/purple", 0x181b91be4bc35ee5),
-            ("block/portal_drift/blue", 0xdb3864352291c91d),
-            ("item/rubyglass_crystal", 0xd4c8efa4aeb67cce),
-        ]
-        .map(|(name, hash)| {
-            let layer = if name.starts_with("item/") {
-                items[0].layer
-            } else {
-                atlas.layer(&format!("minecraft:{name}"))
+                sums
             };
-            assert_ne!(layer, 0, "{name}");
-            (name, layer, hash)
-        });
-        expected.sort_by_key(|(_, layer, _)| *layer);
-        for (enabled, custom) in [(false, true), (true, false), (true, true)] {
-            let mut textures = DynamicTextures::new(atlas, &items, enabled, custom);
-            let mut hashes = [0xcbf29ce484222325u64; 9];
-            let mut latest = [None; 9];
-            for tick in 0..128 {
-                textures.advance_to(tick);
-                for (layer, pixels) in textures.take_dirty() {
-                    if let Ok(index) = expected.binary_search_by_key(&layer, |entry| entry.1) {
-                        latest[index] = Some(pixels);
+            let water = || Sim::WaterStill {
+                cur: zeroed(),
+                next: zeroed(),
+                heat: zeroed(),
+                heata: zeroed(),
+            };
+            let a = run(water());
+            assert_eq!(a, run(water()));
+            assert_ne!(a[a.len() - 1], a[a.len() - 2], "water must move each tick");
+            let fire = run(Sim::Fire {
+                arr1: vec![0.; W * 20],
+                arr2: vec![0.; W * 20],
+                kind: FireKind::Normal,
+            });
+            assert_ne!(fire[fire.len() - 1], fire[fire.len() - 2]);
+        }
+        {
+            let Some(cache) =
+                bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
+            else {
+                return;
+            };
+            let assets = bta_assets::PreparedAssets::load(&cache).unwrap();
+            let atlas = &assets.atlas;
+            let ruby_image = assets.load_texture("item/rubyglass_crystal.png").unwrap();
+            let ruby_metadata = std::fs::read(
+                cache
+                    .join(bta_assets::paths::ASSETS_DIR)
+                    .join("textures/item/rubyglass_crystal.png.mcmeta"),
+            )
+            .unwrap();
+            let mut ruby =
+                bta_assets::atlas::decode_item_animation(&ruby_image, &ruby_metadata).unwrap();
+            ruby.layer = u16::try_from(atlas.layers).unwrap();
+            assert_eq!(
+                (ruby.frame_count, ruby.frame_time, ruby.interpolate),
+                (8, 4, true)
+            );
+            let items = [ruby];
+
+            // FNV-1a accumulates all RGBA bytes over 128 consecutive pinned-client updates.
+            let mut expected = [
+                ("block/lantern_firefly/blue", 0x18defb99df199e59),
+                ("block/lantern_firefly/orange", 0x0c4f0844744ee87b),
+                ("block/lantern_firefly/green", 0x36390537aa3b2655),
+                ("block/lantern_firefly/red", 0x08c00bbfcfc4d0ad),
+                ("block/trommel/active_front", 0x23c717c382232165),
+                ("block/trommel/active_back", 0xf811e4d263cf332a),
+                ("block/portal_nether/purple", 0x181b91be4bc35ee5),
+                ("block/portal_drift/blue", 0xdb3864352291c91d),
+                ("item/rubyglass_crystal", 0xd4c8efa4aeb67cce),
+            ]
+            .map(|(name, hash)| {
+                let layer = if name.starts_with("item/") {
+                    items[0].layer
+                } else {
+                    atlas.layer(&format!("minecraft:{name}"))
+                };
+                assert_ne!(layer, 0, "{name}");
+                (name, layer, hash)
+            });
+            expected.sort_by_key(|(_, layer, _)| *layer);
+            for (enabled, custom) in [(false, true), (true, false), (true, true)] {
+                let mut textures = DynamicTextures::new(atlas, &items, enabled, custom);
+                let mut hashes = [0xcbf29ce484222325u64; 9];
+                let mut latest = [None; 9];
+                for tick in 0..128 {
+                    textures.advance_to(tick);
+                    for (layer, pixels) in textures.take_dirty() {
+                        if let Ok(index) = expected.binary_search_by_key(&layer, |entry| entry.1) {
+                            latest[index] = Some(pixels);
+                        }
                     }
-                }
-                for (hash, pixels) in hashes.iter_mut().zip(&latest) {
-                    if let Some(pixels) = pixels {
-                        for &byte in pixels {
-                            *hash = (*hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+                    for (hash, pixels) in hashes.iter_mut().zip(&latest) {
+                        if let Some(pixels) = pixels {
+                            for &byte in pixels {
+                                *hash = (*hash ^ u64::from(byte)).wrapping_mul(0x100000001b3);
+                            }
                         }
                     }
                 }
-            }
-            for ((name, layer, expected), actual) in expected.into_iter().zip(hashes) {
-                let animated = enabled && (custom || layer != items[0].layer);
-                assert_eq!(
-                    actual,
-                    if animated {
-                        expected
-                    } else {
-                        0xcbf29ce484222325
-                    },
-                    "{name}, enabled={enabled}, custom={custom}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn custom_animation_uses_each_timed_slot_and_interpolates_like_java() {
-        let mut atlas = BlockTextureArray::default();
-        atlas.layers = 2;
-        atlas.animations.push(TextureAnimation {
-            layer: 1,
-            frame_count: 3,
-            frame_time: 3,
-            frame_order: vec![2, 0, 1],
-            frame_times: vec![2, 20, 3],
-            frames_rgba: [vec![20; AREA * 4], vec![61; AREA * 4], vec![88; AREA * 4]].concat(),
-            ..Default::default()
-        });
-        for (interpolate, expected) in [
-            (false, [20, 20, 61, 61, 88, 88, 20, 61]),
-            (true, [20, 20, 20, 22, 61, 70, 88, 20]),
-        ] {
-            atlas.animations[0].interpolate = interpolate;
-            let mut textures = DynamicTextures::new(&atlas, &[], true, true);
-            let mut pixels = [0; AREA * 4];
-            for (tick, value) in [0, 1, 2, 3, 22, 23, 25, 2].into_iter().zip(expected) {
-                textures.advance_to(tick);
-                for (layer, rgba) in textures.take_dirty() {
-                    assert_eq!(layer, 1);
-                    pixels = rgba;
+                for ((name, layer, expected), actual) in expected.into_iter().zip(hashes) {
+                    let animated = enabled && (custom || layer != items[0].layer);
+                    assert_eq!(
+                        actual,
+                        if animated {
+                            expected
+                        } else {
+                            0xcbf29ce484222325
+                        },
+                        "{name}, enabled={enabled}, custom={custom}"
+                    );
                 }
-                assert_eq!(
-                    pixels,
-                    [value; AREA * 4],
-                    "tick {tick}, interpolate {interpolate}"
-                );
             }
+        }
+        {
+            let style = |nether, biome_water| WaterStyle {
+                nether,
+                biome_water,
+            };
+            let mut px = [0u8; 4];
+            water_rgba(1., style(false, true), &mut px);
+            // r=64 g=114 b=255 -> gray 144, alpha 146 + 50.
+            assert_eq!(px, [144, 144, 144, 196]);
+            water_rgba(0., style(true, true), &mut px);
+            assert_eq!(px[3], 225);
+            // Without BIOME_WATER the texture keeps its own colour.
+            water_rgba(1., style(false, false), &mut px);
+            assert_eq!(px, [64, 114, 255, 196]);
+            water_rgba(1., style(true, false), &mut px);
+            // Alpha 225 + 50 clamps to 255.
+            assert_eq!(px, [76, 34, 19, 255]);
+        }
+        {
+            let mut sim = Sim::Lava {
+                arr1: Box::new([0.5; AREA]),
+                arr2: zeroed(),
+                arr3: zeroed(),
+                arr4: Box::new([-10.; AREA]),
+                flowing: false,
+                ticks: 0,
+            };
+            let mut out = [0u8; AREA * 4];
+            sim.step(&mut Random(1), DEFAULT_WATER, &mut out);
+            // f = 9 * 0.5 / 10 * 2 = 0.9.
+            assert_eq!(&out[..4], &[245, 206, 83, 255]);
+        }
+        {
+            let frames = portal_frames();
+            assert_eq!(frames.len(), 32);
+            assert_ne!(frames[0], frames[8]);
         }
     }
 
     #[test]
-    fn water_matches_bta_alpha_and_grayscale() {
-        let style = |nether, biome_water| WaterStyle {
-            nether,
-            biome_water,
-        };
-        let mut px = [0u8; 4];
-        water_rgba(1., style(false, true), &mut px);
-        // r=64 g=114 b=255 -> gray 144, alpha 146 + 50.
-        assert_eq!(px, [144, 144, 144, 196]);
-        water_rgba(0., style(true, true), &mut px);
-        assert_eq!(px[3], 225);
-        // Without BIOME_WATER the texture keeps its own colour.
-        water_rgba(1., style(false, false), &mut px);
-        assert_eq!(px, [64, 114, 255, 196]);
-        water_rgba(1., style(true, false), &mut px);
-        // Alpha 225 + 50 clamps to 255.
-        assert_eq!(px, [76, 34, 19, 255]);
-    }
-
-    #[test]
-    fn lava_colors_follow_the_bta_ramp() {
-        let mut sim = Sim::Lava {
-            arr1: Box::new([0.5; AREA]),
-            arr2: zeroed(),
-            arr3: zeroed(),
-            arr4: Box::new([-10.; AREA]),
-            flowing: false,
-            ticks: 0,
-        };
-        let mut out = [0u8; AREA * 4];
-        sim.step(&mut Random(1), DEFAULT_WATER, &mut out);
-        // f = 9 * 0.5 / 10 * 2 = 0.9.
-        assert_eq!(&out[..4], &[245, 206, 83, 255]);
-    }
-
-    #[test]
-    fn portal_frames_cycle_every_32_ticks() {
-        let frames = portal_frames();
-        assert_eq!(frames.len(), 32);
-        assert_ne!(frames[0], frames[8]);
+    fn custom_animation_settings_and_interpolation() {
+        {
+            let mut atlas = BlockTextureArray::default();
+            atlas.layers = 2;
+            atlas.animations.push(TextureAnimation {
+                layer: 1,
+                frame_count: 2,
+                frame_time: 1,
+                frames_rgba: [vec![17; AREA * 4], vec![29; AREA * 4]].concat(),
+                ..Default::default()
+            });
+            for (enabled, custom) in [(false, true), (true, false), (true, true)] {
+                let mut textures = DynamicTextures::new(&atlas, &[], enabled, custom);
+                for (tick, value) in [(0, 29), (1, 17)] {
+                    textures.advance_to(tick);
+                    let updates: Vec<_> = textures.take_dirty().collect();
+                    if enabled && custom {
+                        assert_eq!(updates, [(1, [value; AREA * 4])]);
+                    } else {
+                        assert!(updates.is_empty());
+                    }
+                }
+            }
+        }
+        {
+            let mut atlas = BlockTextureArray::default();
+            atlas.layers = 2;
+            atlas.animations.push(TextureAnimation {
+                layer: 1,
+                frame_count: 3,
+                frame_time: 3,
+                frame_order: vec![2, 0, 1],
+                frame_times: vec![2, 20, 3],
+                frames_rgba: [vec![20; AREA * 4], vec![61; AREA * 4], vec![88; AREA * 4]].concat(),
+                ..Default::default()
+            });
+            for (interpolate, expected) in [
+                (false, [20, 20, 61, 61, 88, 88, 20, 61]),
+                (true, [20, 20, 20, 22, 61, 70, 88, 20]),
+            ] {
+                atlas.animations[0].interpolate = interpolate;
+                let mut textures = DynamicTextures::new(&atlas, &[], true, true);
+                let mut pixels = [0; AREA * 4];
+                for (tick, value) in [0, 1, 2, 3, 22, 23, 25, 2].into_iter().zip(expected) {
+                    textures.advance_to(tick);
+                    for (layer, rgba) in textures.take_dirty() {
+                        assert_eq!(layer, 1);
+                        pixels = rgba;
+                    }
+                    assert_eq!(
+                        pixels,
+                        [value; AREA * 4],
+                        "tick {tick}, interpolate {interpolate}"
+                    );
+                }
+            }
+        }
     }
 }

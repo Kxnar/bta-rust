@@ -180,73 +180,73 @@ impl Entity {
     }
 }
 #[test]
-fn wolf_path_turn_and_air_acceleration() {
-    // MobPathfinder.updateAI and Entity.moveRelative on a straight eastward route.
-    for (mut yaw, expected, x, z) in [
-        (0., -30., 0.009999445639550686, 0.017319869250059128),
-        (-80., -78.69006, 0.019611580297350883, 0.003920610528439283),
-        (170., 200., 0.006838801316916943, -0.018794434145092964),
-        (-270., -300., -0.017320826649665833, 0.009999445639550686),
-        (90., 60., -0.017319869250059128, 0.0100011071190238),
-    ] {
-        crate::pathfinding::turn_towards(&mut yaw, DVec3::new(2.5, 0., 0.5));
-        let acceleration = forward_motion(yaw, 1.1, 0.02);
-        assert_eq!(yaw, expected);
-        assert_eq!(acceleration, DVec3::new(x, 0., z));
-    }
-}
-
-#[test]
-fn java_food_and_roaming_positions_after_64_ticks() {
-    let mut world = World::new(112, crate::WorldType::Empty);
-    for x in -1..=1 {
-        for z in -1..=1 {
-            world.ensure_chunk(ChunkPos { x, z }).unwrap();
+fn passive_mob_pathing_and_food_roaming() {
+    {
+        // MobPathfinder.updateAI and Entity.moveRelative on a straight eastward route.
+        for (mut yaw, expected, x, z) in [
+            (0., -30., 0.009999445639550686, 0.017319869250059128),
+            (-80., -78.69006, 0.019611580297350883, 0.003920610528439283),
+            (170., 200., 0.006838801316916943, -0.018794434145092964),
+            (-270., -300., -0.017320826649665833, 0.009999445639550686),
+            (90., 60., -0.017319869250059128, 0.0100011071190238),
+        ] {
+            crate::pathfinding::turn_towards(&mut yaw, DVec3::new(2.5, 0., 0.5));
+            let acceleration = forward_motion(yaw, 1.1, 0.02);
+            assert_eq!(yaw, expected);
+            assert_eq!(acceleration, DVec3::new(x, 0., z));
         }
     }
-    for x in 0..16 {
-        for z in 0..16 {
-            world.set_block(BlockPos { x, y: 20, z }, crate::ids::GRASS, 0);
+    {
+        let mut world = World::new(112, crate::WorldType::Empty);
+        for x in -1..=1 {
+            for z in -1..=1 {
+                world.ensure_chunk(ChunkPos { x, z }).unwrap();
+            }
         }
-    }
-    for (distance, food, step, seed, x, z) in [
-        (2., None, false, 482, 9.238285818869983, 9.185324490256834),
-        (
-            8.,
-            Some(16424),
-            false,
-            0,
-            9.824227384638519,
-            8.507208932619736,
-        ),
-        (
-            8.,
-            Some(16424),
-            true,
-            0,
-            6.550000011920929,
-            8.505064125388994,
-        ),
-    ] {
-        let mut player = crate::Player::new(DVec3::new(4.5 + distance, 21., 8.5));
-        for z in 7..=9 {
-            world.set_block(BlockPos { x: 7, y: 21, z }, u16::from(step), 0);
+        for x in 0..16 {
+            for z in 0..16 {
+                world.set_block(BlockPos { x, y: 20, z }, crate::ids::GRASS, 0);
+            }
         }
-        let mut mobs = Entities::default();
-        mobs.spawn_extended(
-            WorldEntityKind::Mob(MobSpecies::Cow),
-            DVec3::new(4.5, 21., 8.5),
-            DVec3::ZERO,
-        );
-        mobs.list[0].rng = JavaRandom::new(seed);
-        for _ in 0..64 {
-            // Mob.baseTick rolls the living sound before any AI.
-            mobs.list[0].living_call(MobSpecies::Cow, &mut Vec::new());
-            mobs.tick_actors_with_player(&world, &mut player, false, food, 0);
-            assert_eq!(mobs.list[0].target.is_some(), food.is_some());
+        for (distance, food, step, seed, x, z) in [
+            (2., None, false, 482, 9.238285818869983, 9.185324490256834),
+            (
+                8.,
+                Some(16424),
+                false,
+                0,
+                9.824227384638519,
+                8.507208932619736,
+            ),
+            (
+                8.,
+                Some(16424),
+                true,
+                0,
+                6.550000011920929,
+                8.505064125388994,
+            ),
+        ] {
+            let mut player = crate::Player::new(DVec3::new(4.5 + distance, 21., 8.5));
+            for z in 7..=9 {
+                world.set_block(BlockPos { x: 7, y: 21, z }, u16::from(step), 0);
+            }
+            let mut mobs = Entities::default();
+            mobs.spawn_extended(
+                WorldEntityKind::Mob(MobSpecies::Cow),
+                DVec3::new(4.5, 21., 8.5),
+                DVec3::ZERO,
+            );
+            mobs.list[0].rng = JavaRandom::new(seed);
+            for _ in 0..64 {
+                // Mob.baseTick rolls the living sound before any AI.
+                mobs.list[0].living_call(MobSpecies::Cow, &mut Vec::new());
+                mobs.tick_actors_with_player(&world, &mut player, false, food, 0);
+                assert_eq!(mobs.list[0].target.is_some(), food.is_some());
+            }
+            assert!(mobs.list[0].state.position.distance(DVec3::new(x, 21., z)) < 1e-6);
+            mobs.tick_actors_with_player(&world, &mut player, false, None, 0);
+            assert_eq!(mobs.list[0].target, None);
         }
-        assert!(mobs.list[0].state.position.distance(DVec3::new(x, 21., z)) < 1e-6);
-        mobs.tick_actors_with_player(&world, &mut player, false, None, 0);
-        assert_eq!(mobs.list[0].target, None);
     }
 }

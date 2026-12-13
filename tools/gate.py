@@ -35,6 +35,13 @@ def parity_checks():
         print(f"FAIL parity prerequisites: {error}", file=sys.stderr)
         return [("Parity prerequisites", 1)]
     results = []
+    slow_tests = [
+        "cargo", "test", "--workspace", "--",
+        "--ignored", "--skip", "every_java_fixture_matches",
+        "--skip", "overlay_of_real_cache_loads",
+    ]
+    print(f"\n{shlex.join(slow_tests)}", flush=True)
+    results.append(("Slow Rust parity", subprocess.run(slow_tests, cwd=ROOT).returncode))
     for name, script, args in [
         ("Full Java parity", "run_parity.py", ["--suite", "full"]),
         ("Gameplay + HUD", "run_replay.py", []),
