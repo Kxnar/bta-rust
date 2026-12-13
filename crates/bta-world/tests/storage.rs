@@ -1211,6 +1211,8 @@ fn bed_world(root: &Path) -> anyhow::Result<(Sim, BlockPos)> {
         WorldType::Flat,
     )?)?;
     sim.execute_command("/gamerule doMobSpawning false");
+    // An open field at night is unsafe; nightmares have their own tests.
+    sim.execute_command("/gamerule doNightmares false");
     let head = BlockPos { x: 4, y: 7, z: 6 };
     sim.world.set_block(head.offset(Direction::North), 610, 0);
     sim.world.set_block(head, 610, 8);

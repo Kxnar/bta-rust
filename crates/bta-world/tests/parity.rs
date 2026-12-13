@@ -1552,7 +1552,7 @@ fn live_bed_and_bouncy_cannonball() {
 #[test]
 fn live_kill_scores_and_drop_clumping() {
     use bta_world::{
-        ItemStack, Sim, World,
+        ChunkPos, ItemStack, Sim, World,
         entities::{EntityKind, MobSpecies},
     };
     use glam::DVec3;
@@ -1569,7 +1569,14 @@ fn live_kill_scores_and_drop_clumping() {
             "{species:?}"
         );
     }
-    let mut sim = Sim::new(World::new(0, WorldType::Flat)).unwrap();
+    let mut world = World::new(0, WorldType::Flat);
+    // Entities only tick while every chunk within 32 blocks is loaded.
+    for x in -2..=2 {
+        for z in -2..=2 {
+            world.ensure_chunk(ChunkPos { x, z }).unwrap();
+        }
+    }
+    let mut sim = Sim::new(world).unwrap();
     for (x, n) in [(8., 3), (8.2, 2)] {
         sim.entities.spawn(
             EntityKind::Dropped(ItemStack::new(16388, n)),
