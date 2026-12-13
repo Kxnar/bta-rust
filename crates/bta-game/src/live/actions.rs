@@ -28,10 +28,17 @@ impl LiveApp {
                     seed,
                     world_type,
                     gamemode,
-                    cheats,
-                } => match self.launcher.create_world(&name, seed, world_type) {
+                    settings,
+                } => match self.launcher.worlds.create_from_menu(
+                    &name,
+                    self.assets
+                        .lang
+                        .translate("gui.create_world.label.new_world"),
+                    seed,
+                    world_type,
+                    settings,
+                ) {
                     Ok(w) => {
-                        self.pending_cheats = Some(cheats);
                         self.gui.stack = vec![Screen::Loading(format!("Creating {}...", w.name))];
                         self.pending_open =
                             Some((OpenRequest::Path(w.path, Some(gamemode)), false));
@@ -112,6 +119,18 @@ impl LiveApp {
                     self.gui.stack.clear();
                 }
                 Action::Respawn => self.queue(InputCommand::Respawn),
+                Action::RenameWorld(dir, name) => {
+                    if let Err(e) = self.launcher.worlds.rename_world(&dir, &name) {
+                        self.gui.set_status(format!("rename failed: {e:#}"));
+                    }
+                    self.refresh_worlds();
+                    self.gui.worlds.selected = self
+                        .gui
+                        .worlds
+                        .native
+                        .iter()
+                        .position(|world| world.dir_name == dir);
+                }
                 Action::DeleteWorld(dir) => {
                     match self.launcher.worlds.delete_world(&dir) {
                         Ok(()) => self.gui.set_status(format!("Deleted {dir}")),
@@ -144,7 +163,7 @@ impl LiveApp {
                         self.gui.achievements.stats.clone_from(s.sim.stats());
                     }
                 }
-                Action::Chat(line) => self.chat(&line),
+                Action::Chat(line) => self.chat(&line)?,
                 Action::SignDone(pos, lines, picture) => {
                     if let Some(s) = &mut self.session {
                         s.sim.finish_sign_edit(pos, lines, picture);
@@ -222,6 +241,43 @@ impl LiveApp {
                     }
                 }
                 Action::PhotoScreenshot => self.gui.photo.screenshot_pending = true,
+                Action::FinishLabel(name) => {
+                    if let Some(s) = &mut self.session {
+                        s.sim.finish_label(self.gui.item_slot, &name);
+                    }
+                }
+                Action::SetWandMob(key) => {
+                    if let Some(s) = &mut self.session {
+                        s.sim.set_wand_mob(self.gui.item_slot, key);
+                    }
+                }
+                Action::GuideSound(key) => {
+                    use bta_audio::SoundCategory;
+                    let mut rng = bta_core::rng::JavaRandom::new(
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .unwrap_or_default()
+                            .as_nanos() as i64,
+                    );
+                    let variation = rng.next_float() - rng.next_float();
+                    if key == "random.page" {
+                        self.audio
+                            .play_sound(key, SoundCategory::Gui, 0.8, 0.9 + variation * 0.1);
+                    } else {
+                        self.audio.play_sound(
+                            key,
+                            SoundCategory::Entity,
+                            0.25,
+                            1. + variation * 0.2,
+                        );
+                    }
+                }
+                Action::SaveCreativePage(page) => {
+                    self.launcher.config.last_creative_inventory_page = page;
+                    if let Err(e) = self.launcher.save_config() {
+                        self.gui.set_status(format!("saving options failed: {e:#}"));
+                    }
+                }
                 Action::SetPaintingArt(i) => {
                     if let Some(s) = &mut self.session {
                         s.sim.set_painting_art(i);
@@ -233,16 +289,66 @@ impl LiveApp {
     }
 
     /// Run a chat line: plain text is echoed, `/` commands go through [`crate::chat`].
-    fn chat(&mut self, line: &str) {
-        let Some(s) = &mut self.session else { return };
+    fn chat(&mut self, line: &str) -> Result<()> {
+        let Some(s) = &mut self.session else {
+            return Ok(());
+        };
         let name = self.launcher.config.profile_name.clone();
-        let out = crate::chat::execute_in_world(line, &name, &mut s.sim, s.cheats, |key| {
-            self.assets.lang.translate(key).to_owned()
-        });
+        let mut out =
+            crate::chat::execute_in_world(line, &name, &mut s.sim, s.cheats, &self.assets);
+        use crate::chat::CommandEffect;
+        match out.effect {
+            Some(CommandEffect::DimensionChanged) => {
+                super::session::reset_dimension(s)?;
+                if let Some(r) = &mut self.renderer {
+                    r.clear_world()?;
+                }
+                self.audio.stop_music();
+            }
+            Some(CommandEffect::KeepChatOpen) => {
+                self.gui.chat.input = line.to_owned();
+                self.gui.push(Screen::Chat);
+                return Ok(());
+            }
+            Some(CommandEffect::PlaySound {
+                event,
+                category,
+                position,
+                volume,
+                pitch,
+            }) => {
+                self.audio.play_sound_at(
+                    &event,
+                    category,
+                    position,
+                    s.sim.player.eye().as_vec3().to_array(),
+                    volume,
+                    pitch,
+                );
+            }
+            None => {}
+            Some(CommandEffect::CopySeed(seed)) => {
+                match self
+                    .gui
+                    .chat
+                    .clipboard()
+                    .and_then(|clipboard| clipboard.set_text(seed.to_string()))
+                {
+                    Ok(()) => out.lines.push(
+                        self.assets
+                            .lang
+                            .translate("command.commands.seed.copied_to_clipboard")
+                            .to_owned(),
+                    ),
+                    Err(error) => tracing::warn!("copying world seed: {error}"),
+                }
+            }
+        }
         s.commands.extend(out.commands);
         for l in out.lines {
             self.gui.chat_line(l);
         }
+        Ok(())
     }
 
     pub(super) fn poll_prepare(&mut self) {
@@ -291,6 +397,17 @@ impl LiveApp {
     pub(super) fn open_menu(&mut self, kind: MenuKind) {
         if self.gui.top() == Some(&Screen::Inventory) {
             return;
+        }
+        if kind == MenuKind::Creative {
+            self.gui.creative.focus = false;
+            self.gui.creative.page = self
+                .launcher
+                .config
+                .last_creative_inventory_page
+                .min(self.gui.creative.pages().max(1) - 1);
+            if self.gui.creative.items.is_empty() {
+                self.gui.creative.page = self.launcher.config.last_creative_inventory_page;
+            }
         }
         self.gui.menu.kind = kind;
         self.gui.push(Screen::Inventory);

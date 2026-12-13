@@ -46,7 +46,7 @@ pub use item_data::ItemData;
 pub use player::{Gamemode, HeldObject, Player};
 pub use seasons::SeasonState;
 pub use sim::{FillMode, PlacementMode, Sim, SimEvent};
-pub use storage::WorldStorage;
+pub use storage::{CreationSettings, WorldStorage};
 pub use world::{SectionNeighborhood, World};
 pub use worldgen::{WorldGenerator, WorldType};
 

@@ -1,12 +1,16 @@
 //! One call to step advances one authoritative 50 ms tick.
+mod activator;
 mod actors;
 mod blocks;
 mod carry;
+pub mod clone_blocks;
 mod commands;
 mod effects;
 mod farming;
 mod fluids;
 mod interaction;
+mod item_editor;
+pub use item_editor::ItemEditor;
 mod layers;
 mod matcher;
 mod mechanics;
@@ -19,6 +23,7 @@ mod signs;
 mod spawning;
 mod tiles;
 mod treecapitator;
+mod vents;
 #[cfg(test)]
 mod world_rule_tests;
 
@@ -82,6 +87,9 @@ pub enum SimEvent {
         pitch: f32,
         fatal: bool,
     },
+    StatusMessage {
+        key: &'static str,
+    },
     PlayerDeath {
         key: &'static str,
     },
@@ -107,9 +115,8 @@ pub struct Mining {
 pub enum PlacementMode {
     #[default]
     Default,
-    Auto,
-    Horizontal,
-    Vertical,
+    Facing,
+    Side,
 }
 pub struct Sim {
     pub world: World,
@@ -156,6 +163,8 @@ pub struct Sim {
     fog_brightness: atmosphere::FogBrightness,
     spawn_position: DVec3,
     death_processed: bool,
+    machine_rng: machines::MachineRandom,
+    item_rng: bta_core::rng::JavaRandom,
     drop_rng: bta_core::rng::JavaRandom,
     tnt_launch_rng: bta_core::rng::JavaRandom,
     sounds: Vec<(BlockPos, &'static str)>,
@@ -171,6 +180,7 @@ pub struct Sim {
     /// player data in BTA, not saved).
     pub selected_painting_art: u8,
     painting_picker: bool,
+    item_editor: Option<ItemEditor>,
     sign_editor: Option<BlockPos>,
     pub(crate) mounted: Option<u64>,
     rider_yaw_delta: f32,
@@ -234,6 +244,13 @@ impl Sim {
             .flatten()
             .unwrap_or_else(|| bta_core::nbt::NbtTag::Compound(Default::default()));
         crate::save_state::read_player(&original_player, &mut player, &mut inventory);
+        if let Some(tile) = player
+            .held_object
+            .as_mut()
+            .and_then(|held| held.entity.as_mut())
+        {
+            world.blocks.load_trommel(tile);
+        }
         world.ensure_chunk(column(player.position))?;
         let mut entities = Entities::default();
         world.load_entities(&mut entities);
@@ -247,12 +264,14 @@ impl Sim {
             .zip(original_player.get_int("SpawnY"))
             .zip(original_player.get_int("SpawnZ"))
             .map(|((x, y), z)| BlockPos { x, y, z });
-        let sim = Self {
+        let mut sim = Self {
             bed_spawn,
             fog_brightness: Default::default(),
             clouds: atmosphere::Clouds::new(world.generator.seed),
             spawn_position: p,
             death_processed: false,
+            machine_rng: machines::MachineRandom::new(world.generator.seed),
+            item_rng: bta_core::rng::JavaRandom::new(world.generator.seed),
             drop_rng: bta_core::rng::JavaRandom::new(world.generator.seed),
             tnt_launch_rng: bta_core::rng::JavaRandom::new(world.generator.seed),
             sounds: Vec::new(),
@@ -270,6 +289,7 @@ impl Sim {
             cart_screen: None,
             selected_painting_art: 0,
             painting_picker: false,
+            item_editor: None,
             sign_editor: None,
             mounted: None,
             rider_yaw_delta: 0.0,
@@ -316,6 +336,7 @@ impl Sim {
             falling_spawns: Vec::new(),
             destroy_delay: 0,
         };
+        sim.player.dwarf = sim.rule("dwarfMode");
         Ok(sim)
     }
     pub fn precipitation_at(&self, position: BlockPos) -> Option<crate::Weather> {
@@ -462,6 +483,7 @@ impl Sim {
                     // Minecraft.respawn carries the game mode over (WORLD-40).
                     let gamemode = self.player.gamemode;
                     self.player = Player::new(self.respawn_position());
+                    self.player.dwarf = self.rule("dwarfMode");
                     self.player.flight_speed = flight_speed;
                     self.player.gamemode = gamemode;
                     if self.rule("keepInventory") {
@@ -476,7 +498,12 @@ impl Sim {
             InputCommand::PickCreative(id) => {
                 self.select_creative(id);
             }
-            InputCommand::PickBlock { pos: [x, y, z] } => self.pick_block(BlockPos { x, y, z }),
+            InputCommand::PickBlock { pos: [x, y, z] } => {
+                self.pick_block(BlockPos { x, y, z }, false)
+            }
+            InputCommand::PickBlockWithData { pos: [x, y, z] } => {
+                self.pick_block(BlockPos { x, y, z }, true)
+            }
             InputCommand::StoreItem {
                 player_slot,
                 container_slot,
@@ -487,6 +514,12 @@ impl Sim {
             InputCommand::SelectHotbar(i) => {
                 if self.player.held_object.is_none() {
                     self.inventory.select(i);
+                }
+            }
+            InputCommand::SetGamemode(mode) => {
+                self.player.gamemode = mode;
+                if !mode.has_player_flight() {
+                    self.player.flying = false;
                 }
             }
             InputCommand::ToggleGamemode => {
@@ -594,6 +627,8 @@ impl Sim {
         if !self.player.dead || self.death_processed {
             return;
         }
+        // Commands can mark the player dead without going through hurt.
+        self.player.begin_death(None, false);
         // Player.onDeath: permanent death turns Hardcore into Spectator (WORLD-01).
         if self.player.gamemode.has_perma_death() {
             self.player.gamemode = crate::Gamemode::Spectator;
@@ -687,6 +722,7 @@ impl Sim {
     /// settles. Java runs these synchronously inside `setBlock`.
     fn react_to_changes(&mut self, base: u64) {
         for _ in 0..16 {
+            self.drop_removed_spawners();
             let mut changed = self.world.take_changes();
             if changed.is_empty() {
                 return;
@@ -710,6 +746,9 @@ impl Sim {
     /// `onNeighborChanged` of `q` after `p` changed (`onPlacedByWorld` when they
     /// are the same cell).
     fn neighbor_changed(&mut self, p: BlockPos, q: BlockPos, base: u64) {
+        if self.world.block(q) == THERMAL_VENT {
+            self.update_vent_stack(q, p == q);
+        }
         self.check_cane_support(q);
         if self.world.block(q) == PORTAL_NETHER {
             // PORTAL-03: BlockLogicPortal.onNeighborChanged.
@@ -733,6 +772,13 @@ impl Sim {
                         + self.drop_rng.next_int_bounded(10);
                     self.schedule_tick(q, 700, base + delay as u64);
                 }
+            }
+            MAGMA | BRIMTHAW => {
+                // Placement and neighbor callbacks both draw the delay, even
+                // when the scheduler already has an entry for this position.
+                let delay =
+                    20 + self.drop_rng.next_int_bounded(5) - self.drop_rng.next_int_bounded(5);
+                self.schedule_tick(q, id, base + delay as u64);
             }
             MUD | MUD_BAKED => self.schedule_tick(q, id, base + 5),
             // BlockLogicFallingBlock.tickDelay
@@ -823,6 +869,7 @@ impl Sim {
         {
             self.command(cmd)
         }
+        let dwarf = self.rule("dwarfMode");
         let was_sleeping = self.player.sleeping;
         let old = self.player.position;
         self.check_armor_sound(old);
@@ -834,10 +881,22 @@ impl Sim {
         }
         if !self.player.sleeping && self.seated.is_none() {
             self.player.allow_sprinting = self.allows_sprinting();
-            self.player.tick_in_weather(
+            let travel = if self.world.generator.world_type.is_hot()
+                && self
+                    .mounted
+                    .and_then(|id| self.entities.rider_stats(id))
+                    .is_some_and(|(kind, _, _)| kind == entities::WorldEntityKind::Boat)
+            {
+                crate::player::Travel::Boat
+            } else {
+                crate::player::Travel::Normal
+            };
+            self.player.tick_body(
                 &self.world,
                 &input,
                 self.weather_manager.snapshot().current,
+                travel,
+                dwarf,
             );
             self.player_block_contacts();
             self.emit_player_hurt_sound(&mut events);
@@ -851,7 +910,28 @@ impl Sim {
             }
             self.record_player_movement();
         } else {
-            self.player.advance_healing();
+            self.player.tick_body(
+                &self.world,
+                &InputFrame::default(),
+                self.weather_manager.snapshot().current,
+                crate::player::Travel::Stationary,
+                dwarf,
+            );
+            if was_sleeping && !self.player.sleeping {
+                self.wake_up();
+            }
+            self.emit_player_hurt_sound(&mut events);
+        }
+        if self.player.acid_wear != 0 {
+            for index in 0..self.inventory.slots.len() {
+                if let Some(id) = crate::inventory::corrode_tool(
+                    &mut self.inventory.slots[index],
+                    self.player.acid_wear,
+                    &self.registry,
+                ) {
+                    self.item_stat(id, "broken", 1);
+                }
+            }
         }
         self.on_death();
         self.emit_player_death(&mut events);
@@ -956,7 +1036,7 @@ impl Sim {
                         face,
                         distance: self.player.eye().distance(effects::center(pos)),
                     };
-                    self.place_held_block(hit, stack, &mut events);
+                    self.place_held_block_at(hit, stack, 0.5, &mut events);
                 } else {
                     self.use_held_item();
                 }
@@ -1031,7 +1111,7 @@ impl Sim {
             s.level.total_time = s.level.total_time.wrapping_add(1);
         }
         if was_sleeping {
-            self.tick_sleep();
+            self.tick_sleep_with_events(&mut events);
         }
         let cycling = self.rule_or("doWeatherCycle", true);
         self.weather_manager.tick(
@@ -1054,7 +1134,7 @@ impl Sim {
         let activators = self.scheduled_blocks();
         self.update_rubyglass_weight(&mut events);
         self.grow_random_blocks();
-        self.tick_machines();
+        let spawners = self.tick_machines();
         // Items emitted by a pulse enter the next basket collection pass.
         for p in activators {
             self.fire_activator(p);
@@ -1064,7 +1144,7 @@ impl Sim {
         }
         if let Some((seat, rotation)) = self.entities.tick_vehicles(
             &mut self.world,
-            self.mounted,
+            self.mounted.map(|id| (id, self.player.riding_height())),
             &input,
             self.player.velocity,
             &mut events,
@@ -1088,22 +1168,30 @@ impl Sim {
         }
         let env = self.mob_env();
         self.entities.living_tick(&self.world, &env);
-        for (pos, power) in self
-            .entities
-            .update_hostiles(&self.world, &mut self.player, self.ticks)
-        {
+        for (pos, power) in self.entities.update_hostiles(
+            &self.world,
+            &mut self.player,
+            self.ticks,
+            env.sky_darkness,
+        ) {
             let creeper = entities::Blast {
-                source: entities::BlastSource::Mob,
+                source: entities::BlastSource::Mob(Some(entities::MobSpecies::Creeper)),
                 flaming: false,
             };
             self.explode_from(pos, power, creeper);
         }
 
-        let mob_griefing = self.rule_or("doMobGriefing", true);
-        let sky_darkness = self.sky_darkness(0.);
-        let effects = self
-            .entities
-            .tick_extra(&mut self.world, &mut self.player, sky_darkness);
+        let fishing = self.inventory.held().is_some_and(|s| s.id == FISHING_ROD);
+        let effects = self.entities.tick_extra_with_rng(
+            &mut self.world,
+            &mut self.player,
+            &env,
+            fishing,
+            &mut self.drop_rng,
+        );
+        for event in effects.particles {
+            self.particle(event.kind, event.position);
+        }
         for species in effects.player_kills {
             self.record_mob_kill(species);
         }
@@ -1114,26 +1202,30 @@ impl Sim {
         for (kind, pos) in self.entities.ambient_particles() {
             self.particle(kind, pos);
         }
-        self.entities.animals(&mut self.world, mob_griefing);
+        self.entities.animals(&mut self.world, &mut events);
         self.natural_spawning();
-        let pickup_position = if self.player.dead {
-            DVec3::splat(f64::INFINITY)
-        } else {
-            self.player.position
-        };
-        if self.item_clumping {
-            self.entities.clump_drops(&self.registry);
+        self.record_contacts();
+        if !self.player.dead {
+            for (stack, fully_collected) in self.entities.pickup_drops(
+                self.player.bounds(),
+                &mut self.inventory,
+                &self.registry,
+            ) {
+                self.picked_up_item(stack, fully_collected);
+                events.push(SimEvent::Pickup(stack));
+            }
         }
-        for (stack, fully_collected) in self.entities.tick(
+        self.entities.tick_actors_with_player(
             &self.world,
-            pickup_position,
-            &mut self.inventory,
-            &self.registry,
-        ) {
-            self.picked_up_item(stack, fully_collected);
-            events.push(SimEvent::Pickup(stack));
-        }
+            &mut self.player,
+            self.item_clumping,
+            self.inventory.held().map(|s| s.id),
+            env.sky_darkness,
+        );
+        self.entities.cart_contacts(&mut self.player, self.mounted);
         self.entity_block_contacts();
+        // Java ticks spawners after all actors have finished moving.
+        self.tick_spawners(spawners);
         self.recolor_portals_with_dye();
         self.mob_feedback(&mut events);
         let water_entries: Vec<_> = self.entities.water_entries().collect();
@@ -1141,6 +1233,7 @@ impl Sim {
             self.particle(entry.kind, entry.position);
         }
         self.emit_player_hurt_sound(&mut events);
+        self.on_death();
         self.emit_player_death(&mut events);
         events.append(&mut self.pending_world_sounds);
         Ok(events)

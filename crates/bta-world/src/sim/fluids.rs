@@ -1,10 +1,8 @@
 use super::*;
 use std::collections::VecDeque;
 
-const MAGMA: u16 = 801;
 const NETHERRACK: u16 = 803;
 const BRIMSTONE: u16 = 1086;
-const BRIMTHAW: u16 = 1092;
 pub(super) const SULFUR: u16 = 1098;
 const GLOOMSTONE: u16 = 1032;
 const COBBLE_GLOOMSTONE: u16 = 1033;
@@ -105,9 +103,35 @@ impl Sim {
         true
     }
 
+    // BlockLogicMagma/Brimthaw.canMelt: an incompatible liquid vetoes a
+    // match on any other face, including the bottom face.
+    pub(super) fn melt_block(&mut self, p: BlockPos, id: u16) {
+        let product = match id {
+            MAGMA => FLUID_LAVA_FLOWING,
+            BRIMTHAW => FLUID_ACID_FLOWING,
+            _ => return,
+        };
+        let mut touching = false;
+        for face in Direction::ALL {
+            if let Some(fluid) = flowing_id(self.world.block(p.offset(face))) {
+                if fluid != product {
+                    return;
+                }
+                touching = true;
+            }
+        }
+        if touching && self.world.set_block(p, product, 0) {
+            // setBlockTypeNotify wakes still neighbors before updateTick returns.
+            self.schedule_fluid_from(p, self.ticks);
+            self.notify_fluid_neighbors(p);
+        }
+    }
+
     pub(super) fn neighborhood_fluids(&mut self, p: BlockPos, neighbor_changed: bool) {
         self.check_fluid_contact(p, neighbor_changed);
-        self.check_sponge(p);
+        if !neighbor_changed {
+            self.check_sponge(p);
+        }
     }
 
     fn check_fluid_contact(&mut self, p: BlockPos, neighbor_changed: bool) {

@@ -177,6 +177,7 @@ impl World {
         }
         self.triggers.retain(|p| !removed.contains(&p.chunk()));
         self.furnaces.retain(|p| !removed.contains(&p.chunk()));
+        self.vents.retain(|p| !removed.contains(&p.chunk()));
         self.changed.retain(|p| !removed.contains(&p.chunk()));
         for p in bordering {
             for y in 0..16 {
@@ -340,6 +341,10 @@ impl World {
                     self.triggers.remove(&pos);
                 }
                 self.furnaces.remove(&pos);
+                if old == crate::ids::THERMAL_VENT {
+                    self.vents.remove(&pos);
+                    self.owned_vents.remove(&pos);
+                }
                 remove_tiles.insert(pos);
             }
         }
@@ -360,6 +365,9 @@ impl World {
         for (p, id, tile) in updates.tiles {
             if self.contains(p) && self.block(p) == id {
                 self.restore_tile(p, tile);
+                if id == crate::ids::THERMAL_VENT {
+                    self.vents.insert(p);
+                }
                 if matches!(id, 640 | 660..=663 | 670..=671 | 900) {
                     self.furnaces.insert(p);
                 }
@@ -424,6 +432,9 @@ impl World {
             return;
         }
         dirty |= migrate_legacy_note_tiles(&mut c);
+        for tile in &mut c.tile_entities {
+            self.blocks.load_trommel(tile);
+        }
         for (y, sec) in c.sections.iter().enumerate() {
             let Some(sec) = sec else { continue };
             for (i, &id) in sec.blocks.iter().enumerate() {
@@ -502,6 +513,14 @@ impl World {
             }
         }
         let local = &self.chunks[&p];
+        self.vents.extend(
+            local
+                .meta
+                .tile_entities
+                .iter()
+                .filter(|t| t.get_string("id") == Some("minecraft:thermal_vent"))
+                .filter_map(containers::position),
+        );
         self.furnaces.extend(
             local
                 .meta

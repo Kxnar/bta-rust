@@ -126,7 +126,7 @@ pub struct Weather {
 #[derive(Clone, Debug, PartialEq)]
 pub struct DimensionData {
     pub world_type: String,
-    pub(crate) dimension_settings: Compound,
+    pub dimension_settings: Compound,
     pub weather: Weather,
     pub(crate) raw_extra_tags: Compound,
 }

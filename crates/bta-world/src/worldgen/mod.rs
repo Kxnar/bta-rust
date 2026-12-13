@@ -7,6 +7,7 @@ mod ice;
 mod nether;
 mod overworld;
 mod skyblock;
+mod starting_biome;
 use crate::{BlockTable, lighting::solve_chunk_lighting};
 use bta_core::chunk::{ChunkData, ChunkSection};
 use std::sync::Arc;

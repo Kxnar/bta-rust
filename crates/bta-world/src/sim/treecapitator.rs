@@ -56,6 +56,7 @@ fn gather(
     starting: &[BlockPos],
     min_y: i32,
     range: usize,
+    min_dy: i32,
     order: &mut FrontierOrder,
     mut accepts: impl FnMut(BlockPos) -> bool,
 ) -> Option<Vec<BlockPos>> {
@@ -66,7 +67,7 @@ fn gather(
     for _ in 0..range {
         for &from in &frontier {
             for dx in -1..=1 {
-                for dy in 0..=1 {
+                for dy in min_dy..=1 {
                     for dz in -1..=1 {
                         let pos = BlockPos {
                             x: from.x + dx,
@@ -140,7 +141,7 @@ impl Sim {
         }
 
         let mut order = FrontierOrder::default();
-        let Some(logs) = gather(&[p], p.y, 256, &mut order, |pos| {
+        let Some(logs) = gather(&[p], p.y, 256, 0, &mut order, |pos| {
             self.world.block(pos) == id
         }) else {
             return false;
@@ -166,7 +167,7 @@ impl Sim {
 
         // The helper reuses the previous connectivity result when chunks are missing.
         let mut supported = true;
-        if let Some(leaves) = gather(&chopped, p.y, 8, &mut order, |pos| {
+        if let Some(leaves) = gather(&chopped, p.y, 8, -1, &mut order, |pos| {
             if !is_leaf(self.world.block(pos)) || self.world.meta(pos) & 1 != 0 {
                 return false;
             }
@@ -235,6 +236,39 @@ impl Sim {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // MINE-06: unlike logs, disconnected leaves can be reached downhill.
+    #[test]
+    fn treecapitator_descends_through_leaves_only_to_the_cut_height() {
+        let mut sim = Sim::new(World::new(887, WorldType::Empty)).unwrap();
+        sim.execute_command("/gamerule treecapitator true");
+        let base = BlockPos { x: 8, y: 11, z: 8 };
+        let leaf = |dx| BlockPos {
+            x: base.x + dx,
+            y: base.y + 3 - dx,
+            z: base.z,
+        };
+        for dy in 0..=2 {
+            sim.world.set_block(
+                BlockPos {
+                    y: base.y + dy,
+                    ..base
+                },
+                LOG_OAK,
+                0,
+            );
+        }
+        for dx in 1..=4 {
+            sim.world.set_block(leaf(dx), 290, 0);
+        }
+        sim.inventory.slots[0] = Some(ItemStack::new(TOOL_AXE_WOOD, 1));
+        assert!(sim.chop_tree(base, LOG_OAK, &mut Vec::new()));
+        assert_eq!(sim.inventory.held().unwrap().meta, 3);
+        for dx in 1..=3 {
+            assert_eq!(sim.world.block(leaf(dx)), AIR);
+        }
+        assert_eq!(sim.world.block(leaf(4)), 290);
+    }
 
     #[test]
     fn axe_breaks_on_the_farthest_branch_before_chopping_the_trunk() {

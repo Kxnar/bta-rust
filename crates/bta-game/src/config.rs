@@ -71,6 +71,7 @@ pub(crate) struct GameConfig {
     /// Java `GameSettings.GUI_SCALE`: `0` = Auto (the largest that fits), else `n`x
     /// capped by the maximum (see [`crate::gui::scaled_resolution`]).
     pub(crate) gui_scale: u32,
+    pub(crate) last_creative_inventory_page: usize,
     /// Draw the BTA HUD vignette.
     pub(crate) vignette: bool,
     /// Action name -> winit `KeyCode` debug name (see [`KEYBINDS`]).
@@ -78,7 +79,7 @@ pub(crate) struct GameConfig {
     /// `GameSettings.FLIGHT_SMOOTHNESS` (`0..=1`, default `0.5`).
     pub(crate) flight_smoothness: f32,
     pub(crate) flight_speed: f32,
-    /// `GameSettings.PLACEMENT_MODE`: 0 Default, 1 Auto, 2 Horizontal, 3 Vertical.
+    /// `GameSettings.PLACEMENT_MODE`: 0 Default, 1 Facing, 2 Side.
     pub(crate) placement_mode: u8,
     /// `GameSettings.AUTO_HIT`: holding attack keeps swinging at entities.
     pub(crate) auto_hit: bool,
@@ -319,6 +320,7 @@ impl Default for GameConfig {
             gamma: 0.5,
             colorblind: 0,
             gui_scale: 0,
+            last_creative_inventory_page: 0,
             vignette: true,
             keybinds: default_keybinds(),
             flight_smoothness: 0.5,
@@ -456,7 +458,9 @@ impl GameConfig {
             0.5
         };
         self.colorblind = self.colorblind.min(4);
-        self.placement_mode = self.placement_mode.min(3);
+        if self.placement_mode > 2 {
+            self.placement_mode = 0;
+        }
         self.immersive_mode = self.immersive_mode.min(2);
         self.difficulty = self.difficulty.min(3);
         self.gui_scale = self.gui_scale.min(16);
@@ -682,6 +686,12 @@ impl WorldManager {
         Ok(self.root.join(dir_name))
     }
 
+    pub(crate) fn rename_world(&self, dir_name: &str, name: &str) -> Result<()> {
+        let dir = self.world_path(dir_name)?;
+        bta_world::WorldStorage::rename_world(&dir, name)?;
+        Ok(())
+    }
+
     /// Every native save directory, most recently played first.
     pub(crate) fn list_native(&self) -> Result<Vec<WorldSummary>> {
         let entries = match fs::read_dir(&self.root) {
@@ -738,6 +748,49 @@ impl WorldManager {
         seed: i64,
         kind: WorldType,
     ) -> Result<WorldSummary> {
+        self.create_configured(dir_name, dir_name, seed, kind, Default::default())
+    }
+
+    /// WorldConfiguration.getFinalWorldName and getFolderName are independent.
+    /// A duplicate menu name gets a fresh folder. Explicit CLI paths stay strict.
+    pub(crate) fn create_from_menu(
+        &self,
+        raw: &str,
+        default_name: &str,
+        seed: i64,
+        kind: WorldType,
+        settings: bta_world::CreationSettings,
+    ) -> Result<WorldSummary> {
+        let name = if raw.is_empty() { default_name } else { raw };
+        let trimmed = raw.trim_matches(|c: char| c <= ' ');
+        let base = if trimmed.is_empty() {
+            default_name
+        } else {
+            trimmed
+        };
+        let base = base.replace(
+            [
+                '/', '\n', '\r', '\t', '\0', '\x0c', '`', '?', '*', '\\', '<', '>', '|', '"', ':',
+            ],
+            "_",
+        );
+        let mut dir = base.clone();
+        let mut count = 1;
+        while self.world_path(&dir)?.try_exists()? {
+            dir = format!("{base} ({count})");
+            count += 1;
+        }
+        self.create_configured(&dir, name, seed, kind, settings)
+    }
+
+    fn create_configured(
+        &self,
+        dir_name: &str,
+        name: &str,
+        seed: i64,
+        kind: WorldType,
+        settings: bta_world::CreationSettings,
+    ) -> Result<WorldSummary> {
         let path = self.world_path(dir_name)?;
         ensure!(
             !path.exists(),
@@ -745,7 +798,7 @@ impl WorldManager {
             path.display()
         );
         fs::create_dir_all(&self.root)?;
-        World::create_new(&path, dir_name, seed, kind)
+        World::create_configured(&path, name, seed, kind, settings)
             .with_context(|| format!("creating world in {}", path.display()))?;
         WorldSummary::read(&path)
     }
@@ -994,6 +1047,51 @@ pub(crate) mod tests {
         let config = config.sanitized();
         assert_eq!(config.key_for("guidebook"), "KeyJ");
         assert_eq!(config.key_for("show_recipe"), "KeyK");
+    }
+
+    #[test]
+    fn menu_world_names_keep_display_text_but_use_unique_safe_folders() {
+        let tmp = TempDir::new("menu-worlds").unwrap();
+        let manager = WorldManager::new(tmp.path().join("saves"));
+        for (raw, display, folder) in [
+            ("Test", "Test", "Test"),
+            ("Test", "Test", "Test (1)"),
+            ("  Test ", "  Test ", "Test (2)"),
+            ("A:B/C?D", "A:B/C?D", "A_B_C_D"),
+            ("", "New World", "New World"),
+            (" ", " ", "New World (1)"),
+        ] {
+            let world = manager
+                .create_from_menu(raw, "New World", 42, WorldType::Flat, Default::default())
+                .unwrap();
+            assert_eq!(world.dir_name, folder);
+            assert_eq!(
+                LevelData::from_world_dir(world.path).unwrap().level_name,
+                display
+            );
+        }
+    }
+
+    #[test]
+    fn world_rename_preserves_directory_and_all_other_metadata() {
+        use bta_core::nbt::{NbtTag, read_gzip_file};
+        let tmp = TempDir::new("rename").unwrap();
+        let manager = WorldManager::new(tmp.path().join("saves"));
+        let world = manager
+            .create_world("Original", 42, WorldType::Flat)
+            .unwrap();
+        let level = world.path.join("level.dat");
+        let (_, mut expected) = read_gzip_file(&level).unwrap();
+        let NbtTag::Compound(root) = &mut expected else {
+            panic!()
+        };
+        let Some(NbtTag::Compound(data)) = root.get_mut("Data") else {
+            panic!()
+        };
+        data.insert("LevelName".into(), NbtTag::String("Renamed".into()));
+        manager.rename_world(&world.dir_name, "Renamed").unwrap();
+        assert_eq!(read_gzip_file(level).unwrap().1, expected);
+        assert_eq!(manager.list_native().unwrap()[0].name, "Renamed");
     }
 
     #[test]

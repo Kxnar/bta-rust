@@ -660,22 +660,49 @@ pub(crate) fn centered_left(cx: f32, width: f32) -> f32 {
 
 /// `Lang.item_stack_name`: the subtype-aware display name of a stack (wool
 /// colours, log species...), falling back to the base item's translation.
-pub(crate) fn stack_name(assets: &PreparedAssets, id: u16, meta: i16) -> String {
-    match stack_key(assets, id, meta) {
+pub(crate) fn stack_name(assets: &PreparedAssets, stack: ItemStack) -> String {
+    use bta_core::nbt::NbtTag as Tag;
+    if !stack.data.is_empty() || stack.id == 16486 {
+        let data = stack.data.get();
+        let flag = |key| matches!(data.get(key),Some(Tag::Byte(v)) if *v!=0);
+        if flag("overrideName") {
+            let name = match data.get("name") {
+                Some(Tag::String(name)) => name.as_str(),
+                _ => "",
+            };
+            return format!("§o{name}");
+        }
+        if stack.id == 16486 {
+            return if flag("initialized") {
+                format!("{} #{}", assets.lang.translate("item.map.name"), stack.meta)
+            } else {
+                assets.lang.translate("item.map.blank.name").to_owned()
+            };
+        }
+    }
+    match stack_key(assets, stack) {
         Some((key, fallback)) => assets
             .lang
             .get(&format!("{key}.name"))
             .map_or(fallback, str::to_string),
-        None => item_name(assets, id),
+        None => item_name(assets, stack.id),
     }
 }
 
-/// `ItemStack.getItemKey()` and the exported display name: the metadata subtype
-/// key, with `ItemBucket.getLanguageKey`'s `.<state>` suffix for a filled bucket
-/// (whose state the compact stack keeps in its metadata).
-pub(crate) fn stack_key(assets: &PreparedAssets, id: u16, meta: i16) -> Option<(String, String)> {
-    let stack = ItemStack::with_meta(id, 1, meta);
-    if let Some(suffix) = stack.language_key_suffix() {
+/// Java ItemStack.getItemKey includes item-specific state from Data.
+fn stack_suffix(stack: ItemStack) -> Option<&'static str> {
+    if let Some(color) = stack.brush_color() {
+        return Some(bta_assets::SIGN_BOARD_COLORS[15 - usize::from(color)]);
+    }
+    if stack.flag_contents() != (false, false) {
+        return Some("modified");
+    }
+    stack.language_key_suffix()
+}
+
+pub(crate) fn stack_key(assets: &PreparedAssets, stack: ItemStack) -> Option<(String, String)> {
+    let ItemStack { id, meta, .. } = stack;
+    if let Some(suffix) = stack_suffix(stack) {
         let base = assets.registry.subtype_name(id, 0)?;
         let key = format!("{}.{suffix}", base.item_key);
         let fallback = assets
@@ -886,25 +913,52 @@ pub(crate) fn icon_button(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, r: [f32; 4], ba
     hit
 }
 
-/// Wrap `text` to `width` logical pixels.
-pub(crate) fn wrap(ui: &Ui<'_>, text: &str, width: f32) -> Vec<String> {
-    let mut lines = vec![];
-    let mut cur = String::new();
-    for word in text.split_whitespace() {
-        let next = if cur.is_empty() {
-            word.to_string()
-        } else {
-            format!("{cur} {word}")
-        };
-        if ui.width(&next) > width && !cur.is_empty() {
-            lines.push(std::mem::take(&mut cur));
-            cur = word.to_string();
-        } else {
-            cur = next;
+// FontRendererDefault.splitLineIntoConstrainedLine preserves spaces at
+// explicit newlines and trims wrapped lines.
+pub(crate) fn wrap(ui: &Ui<'_>, text: &str, max: f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut word = String::new();
+    let mut width = 0.;
+    let mut word_width = 0.;
+    let dash = ui.width("-");
+    for c in text.chars() {
+        if c == '\n' {
+            line.push_str(&word);
+            lines.push(std::mem::take(&mut line));
+            word.clear();
+            width = 0.;
+            word_width = 0.;
+            continue;
         }
+        let advance = ui.width(c.encode_utf8(&mut [0; 4]));
+        if word_width + advance + dash > max {
+            line.push_str(&word);
+            line.push('-');
+            word.clear();
+            word_width = 0.;
+        } else if width + word_width + advance <= max {
+            if c == ' ' {
+                line.push_str(&word);
+                line.push(c);
+                width += word_width + advance;
+                word.clear();
+                word_width = 0.;
+            } else {
+                word.push(c);
+                word_width += advance;
+            }
+            continue;
+        }
+        lines.push(line.trim().into());
+        line.clear();
+        width = 0.;
+        word.push(c);
+        word_width += advance;
     }
-    if !cur.is_empty() {
-        lines.push(cur);
+    line.push_str(&word);
+    if !line.trim().is_empty() {
+        lines.push(line.trim().into());
     }
     lines
 }
@@ -931,6 +985,76 @@ mod tests {
             durability_bar(quiver, 192),
             Some((13.0, [0, 255, 0, 255], [0, 63, 0, 255]))
         );
+    }
+
+    // UI-45: ItemPaintBrush and ItemFlag choose names from stack data.
+    #[test]
+    fn java_map_display_names() {
+        use bta_core::nbt::NbtTag as Tag;
+        let Some(assets) =
+            crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root()).unwrap()
+        else {
+            return;
+        };
+        let mut stack = ItemStack::with_meta(16486, 1, 42);
+        assert_eq!(stack_name(&assets, stack), "Blank Map");
+        stack.data = bta_world::ItemData::intern([("initialized".into(), Tag::Byte(1))].into());
+        assert_eq!(stack_name(&assets, stack), "Map #42");
+        stack.data = bta_world::ItemData::intern(
+            [
+                ("overrideName".into(), Tag::Byte(1)),
+                ("name".into(), Tag::String("Cliffs".into())),
+            ]
+            .into(),
+        );
+        assert_eq!(stack_name(&assets, stack), "§oCliffs");
+    }
+
+    #[test]
+    fn brush_and_flag_names_use_the_prepared_translations() {
+        use bta_core::nbt::NbtTag as Tag;
+        let Some(assets) =
+            crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root()).unwrap()
+        else {
+            return;
+        };
+        let mut brush = ItemStack::new(bta_world::ids::PAINTBRUSH, 1);
+        brush.meta = 17;
+        for (dye, name) in [
+            (None, "Paintbrush"),
+            (Some(0), "Black Paintbrush"),
+            (Some(12), "Light Blue Paintbrush"),
+            (Some(15), "White Paintbrush"),
+        ] {
+            brush.set_brush_color(dye);
+            assert_eq!(stack_name(&assets, brush), name);
+        }
+        for (drawn, dyed, name) in [
+            (false, false, "Flag"),
+            (true, false, "Flag (Edited)"),
+            (false, true, "Flag (Edited)"),
+        ] {
+            let mut flag = ItemStack::new(16526, 1);
+            let items = if dyed {
+                vec![Tag::Compound(Default::default())]
+            } else {
+                vec![]
+            };
+            let fields = [
+                ("Colors".into(), Tag::ByteArray(vec![u8::from(drawn); 96])),
+                (
+                    "Items".into(),
+                    Tag::List {
+                        elem_tag: 10,
+                        items,
+                    },
+                ),
+            ]
+            .into();
+            flag.data =
+                bta_world::ItemData::intern([("FlagData".into(), Tag::Compound(fields))].into());
+            assert_eq!(stack_name(&assets, flag), name);
+        }
     }
 
     #[test]

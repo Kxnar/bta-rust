@@ -1,15 +1,22 @@
 use super::*;
 use crate::{BlockPos, physics};
+mod deer;
+pub(super) use deer::DeerBrain;
+mod fishing;
 mod mobs;
 mod nbt;
 mod projectiles;
 mod species;
+mod wolf_shake;
 mod wolves;
 pub use species::{MobProperties, MobSpecies, WorldEntityKind};
+pub(super) use wolf_shake::WolfShake;
+pub use wolf_shake::WolfShakePose;
 pub(in crate::entities) use wolves::wolf_armor_damage;
 pub(crate) use wolves::{local_owner, owned_wolf, tamed_wolf, wolf_armor_material};
 #[derive(Default)]
 struct TickEffects {
+    particles: Vec<crate::sim::ParticleEvent>,
     blasts: Vec<(DVec3, f32, Blast)>,
     hits: Vec<HitEffect>,
     sounds: Vec<EntitySound>,
@@ -26,12 +33,14 @@ struct HitEffect {
 }
 
 pub(crate) struct ExtraTickOutcome {
+    pub particles: Vec<crate::sim::ParticleEvent>,
     pub blasts: Vec<(DVec3, f32, Blast)>,
     pub player_kills: Vec<MobSpecies>,
 }
 
 #[derive(Clone, Debug)]
 pub struct WorldEntity {
+    pub wolf_shake: Option<WolfShakePose>,
     pub pose: EntityRenderState<WorldEntityKind>,
     pub velocity: DVec3,
     pub health: Option<i32>,
@@ -62,9 +71,13 @@ fn pose<K>(s: &EntityRenderState<K>, kind: WorldEntityKind) -> EntityRenderState
     }
 }
 impl<K> Entity<K> {
-    fn inspect(&self, kind: WorldEntityKind) -> WorldEntity {
+    fn inspect(&self, kind: WorldEntityKind, partial: f32) -> WorldEntity {
         WorldEntity {
-            pose: pose(&self.state, kind),
+            pose: EntityRenderState {
+                age_ticks: self.age as f32,
+                ..pose(&self.state, kind)
+            },
+            wolf_shake: self.wolf_shake.sample(partial),
             velocity: self.velocity,
             target: self.target,
             health: match kind {
@@ -136,21 +149,22 @@ impl Entities {
         self.list
             .iter()
             .map(|e| {
-                e.inspect(match e.state.kind {
+                let kind = match e.state.kind {
                     EntityKind::Passive(k) => WorldEntityKind::Mob(k.into()),
                     EntityKind::Dropped(s) => WorldEntityKind::Dropped(s),
-                })
+                };
+                e.inspect(kind, 1.)
             })
             .chain(
                 self.hostiles
                     .iter()
-                    .map(|e| e.inspect(WorldEntityKind::Mob(e.state.kind.into()))),
+                    .map(|e| e.inspect(WorldEntityKind::Mob(e.state.kind.into()), 1.)),
             )
-            .chain(self.extra.iter().map(|e| e.inspect(e.state.kind)))
+            .chain(self.extra.iter().map(|e| e.inspect(e.state.kind, 1.)))
     }
     pub fn interpolated_extras(&self, partial: f32) -> impl Iterator<Item = WorldEntity> + '_ {
         self.extra.iter().map(move |e| {
-            let mut actor = e.inspect(e.state.kind);
+            let mut actor = e.inspect(e.state.kind, partial);
             use WorldEntityKind::*;
             let view_scale = match e.state.kind {
                 FishingBobber | Arrow | FlamingArrow | GoldenArrow | PurpleArrow | Snowball
@@ -177,12 +191,27 @@ impl Entities {
             .original
             .insert("Fuse".into(), Tag::Byte(fuse));
     }
+    #[cfg(test)]
     pub(crate) fn tick_extra(
         &mut self,
         world: &mut World,
         player: &mut crate::Player,
-        sky_darkness: u8,
+        env: &MobEnv,
+        fishing: bool,
     ) -> ExtraTickOutcome {
+        let mut rng = JavaRandom::new(world.generator.seed);
+        self.tick_extra_with_rng(world, player, env, fishing, &mut rng)
+    }
+    pub(crate) fn tick_extra_with_rng(
+        &mut self,
+        world: &mut World,
+        player: &mut crate::Player,
+        env: &MobEnv,
+        fishing: bool,
+        world_rng: &mut JavaRandom,
+    ) -> ExtraTickOutcome {
+        let sky_darkness = env.sky_darkness;
+        let fishing = fishing.then_some(env);
         let mut effects = TickEffects::default();
         let owner_uuid = local_owner(world);
         let targets: Vec<_> =
@@ -206,9 +235,12 @@ impl Entities {
                     },
                 ))
                 .collect();
+        self.deer
+            .retain(|id, _| targets.iter().any(|(actor, _, _)| actor == id));
+        let mut pushes = PushPass::new(self);
+        let mut hooks = Vec::new();
         let mut paintings = self.painting_boxes();
         let mut painting_drops = Vec::new();
-        let mut cactus_hits = Vec::new();
         self.extra.retain_mut(|e| {
             use WorldEntityKind::*;
             let p = e.state.position;
@@ -216,6 +248,9 @@ impl Entities {
                 return true;
             }
             let kind = e.state.kind;
+            if matches!(kind, Mob(_)) {
+                pushes.receive(e);
+            }
             match kind {
                 Painting => {
                     e.age += 1;
@@ -237,7 +272,12 @@ impl Entities {
                         }
                     }
                 }
-                Mob(_) if e.dying() || e.no_ai() => return true,
+                Mob(k) if e.dying() || e.no_ai() => {
+                    if k == MobSpecies::Wolf {
+                        wolf_shake::tick(e, world, env, &mut effects);
+                    }
+                    return true;
+                }
                 PrimedTnt => {
                     e.velocity.y -= 0.04;
                     let m = move_body(world, e.ext_bounds(), e.velocity, e.grounded, 0.);
@@ -273,60 +313,21 @@ impl Entities {
                     }
                 }
                 FishingBobber => {
-                    let q = BlockPos::from_coords(p.to_array());
-                    if e.original.get("BtaRustOwner") == Some(&Tag::Long(0))
-                        && (player.dead || player.position.distance_squared(p) > 1024.)
-                    {
+                    if !fishing::tick(
+                        e,
+                        world,
+                        player,
+                        fishing,
+                        &targets,
+                        &mut hooks,
+                        &mut effects,
+                    ) {
                         return false;
                     }
-                    let wet = matches!(
-                        world.block(q),
-                        crate::ids::FLUID_WATER_STILL | crate::ids::FLUID_WATER_FLOWING
-                    );
-                    let m = move_body(world, e.ext_bounds(), e.velocity, e.grounded, 0.);
-                    e.state.position += m.delta;
-                    e.grounded = m.grounded;
-                    let catch = e
-                        .original
-                        .entry("Catchable".into())
-                        .or_insert(Tag::Short(0));
-                    if let Tag::Short(n) = catch
-                        && wet
-                    {
-                        if *n > 0 {
-                            *n -= 1;
-                        } else if e.rng.next_int_bounded(
-                            if world.block(q.offset(crate::Direction::Up)) == 324 {
-                                400
-                            } else {
-                                500
-                            },
-                        ) == 0
-                        {
-                            *n = 10 + e.rng.next_int_bounded(30) as i16;
-                            e.velocity.y -= 0.2;
-                        }
-                        if *n > 0 {
-                            e.velocity.y -= f64::from(
-                                e.rng.next_float() * e.rng.next_float() * e.rng.next_float(),
-                            ) * 0.2;
-                        }
-                    }
-                    e.velocity.y += if wet { 0.04 } else { -0.04 };
-                    if wet {
-                        e.velocity.y *= 0.8;
-                    }
-                    e.velocity *= if wet {
-                        0.92 * 0.9
-                    } else if e.grounded {
-                        0.5
-                    } else {
-                        0.92
-                    };
                 }
                 Mob(MobSpecies::Squid) => mobs::tick_squid(e, world),
                 Mob(MobSpecies::Ghast | MobSpecies::FireflyCluster | MobSpecies::Butterfly) => {
-                    mobs::tick_flying_mob(e, world)
+                    mobs::tick_flying_mob(e, world, player.position)
                 }
                 Mob(MobSpecies::Slime) => mobs::tick_slime(e, world, player, &mut effects),
                 Mob(MobSpecies::Wolf) => wolves::tick_wolf(
@@ -337,10 +338,14 @@ impl Entities {
                     &mut effects,
                     owner_uuid,
                     sky_darkness,
+                    &mut self.list,
+                    world_rng,
                 ),
-                Mob(species) => {
-                    if matches!(species, MobSpecies::Deer)
-                        || player.position.distance_squared(p) > 16. * 16.
+                Mob(MobSpecies::Deer) => {
+                    deer::tick(e, world, player, &targets, &mut self.deer, sky_darkness);
+                }
+                Mob(_) => {
+                    if player.position.distance_squared(p) > 16. * 16.
                         || player.creative()
                         || player.dead
                     {
@@ -351,17 +356,29 @@ impl Entities {
                 }
                 _ => {}
             }
-            // `entity_move_effects` covers the mobs that move through `advance`.
-            if let Mob(species @ (MobSpecies::Squid | MobSpecies::Ghast)) = kind
-                && crate::physics::touches_cactus(world, e.ext_bounds())
+            if let Mob(k) = kind
+                && !matches!(k, MobSpecies::FireflyCluster | MobSpecies::Butterfly)
             {
-                cactus_hits.push((e.state.id, species));
+                if k == MobSpecies::Wolf {
+                    wolf_shake::tick(e, world, env, &mut effects);
+                }
+                let b = e.ext_bounds();
+                pushes.moved(e, b);
+                if k != MobSpecies::Wolf
+                    || !wolves::owned_wolf(&e.original, owner_uuid)
+                    || e.original.get("Sitting") == Some(&Tag::Byte(1))
+                {
+                    e.push_player(player, b);
+                }
+            }
+            // `entity_move_effects` covers the mobs that move through `advance`.
+            if matches!(kind, Mob(MobSpecies::Squid | MobSpecies::Ghast)) {
+                e.block_effects(world, e.ext_bounds(), e.was_in_water == Some(true));
             }
             e.state.position.y >= -64.
         });
-        for (id, species) in cactus_hits {
-            self.hurt_actor_with(id, species, Hurt::environment(1, Some(DamageType::Combat)));
-        }
+        pushes.finish(self);
+        self.apply_hooks(hooks, player.position);
         self.spawn_painting_drops(painting_drops);
         self.sounds.extend(effects.sounds);
         for (id, species) in effects.attackers {
@@ -384,6 +401,7 @@ impl Entities {
             self.spawn(EntityKind::Dropped(stack), p, DVec3::ZERO);
         }
         ExtraTickOutcome {
+            particles: effects.particles,
             blasts: effects.blasts,
             player_kills,
         }

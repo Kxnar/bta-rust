@@ -547,3 +547,126 @@ fn legacy_note_tile_populates_block_data() {
     assert_eq!(w.meta(pos) & 63, 24);
     assert!(w.tile_tag(pos).is_none());
 }
+
+#[test]
+fn basket_withdrawal_preserves_tagged_variants_and_partial_counts() {
+    use bta_core::nbt::NbtTag as Tag;
+    let mut sim = Sim::new(flat()).unwrap();
+    let pos = p(4, 7, 6);
+    sim.world.set_block(pos, BASKET, 0);
+    let tagged = |count, charges| {
+        let mut stack = ItemStack::new(STONE, count);
+        stack.data = crate::ItemData::intern([("Charges".into(), Tag::Int(charges))].into());
+        stack
+    };
+    let mut entries = Vec::new();
+    for stack in [tagged(70, 1), tagged(4, 2)] {
+        crate::containers::add_basket_stack(&mut entries, stack);
+    }
+    let Tag::Compound(mut tile) = sim.world.tile_tag(pos).unwrap().clone() else {
+        panic!()
+    };
+    tile.insert(
+        "Items".into(),
+        Tag::List {
+            elem_tag: 10,
+            items: entries,
+        },
+    );
+    for (free, left) in [
+        (36, vec![]),
+        (2, vec![(4, 2)]),
+        (1, vec![(6, 1), (4, 2)]),
+        (0, vec![(70, 1), (4, 2)]),
+    ] {
+        sim.world.restore_tile(pos, Tag::Compound(tile.clone()));
+        sim.inventory.slots.fill(Some(ItemStack::new(DIRT, 64)));
+        sim.inventory.slots[..free].fill(None);
+        assert!(sim.withdraw_basket(pos));
+        let stacks = [tagged(64, 1), tagged(6, 1), tagged(4, 2)];
+        assert_eq!(
+            sim.inventory.slots[..free]
+                .iter()
+                .flatten()
+                .copied()
+                .collect::<Vec<_>>(),
+            stacks[..free.min(3)]
+        );
+        let mut expected = Vec::new();
+        for (count, charges) in left {
+            crate::containers::add_basket_stack(&mut expected, tagged(count, charges));
+        }
+        assert_eq!(
+            sim.world.tile_tag(pos).unwrap().get_list("Items").unwrap(),
+            expected.as_slice()
+        );
+    }
+}
+
+#[test]
+fn cobbled_netherrack_lights_idle_empty_machines_without_burn_time() {
+    for (block, slot) in [
+        (FURNACE_STONE_IDLE, 1),
+        (FURNACE_BLAST_IDLE, 2),
+        (TROMMEL_IDLE, 4),
+    ] {
+        for input in [false, true] {
+            let mut sim = Sim::new(flat()).unwrap();
+            let pos = p(5, 12, 5);
+            sim.world.set_block(pos, block, 2);
+            let mut machine = sim.world.container(pos).unwrap();
+            *machine.slot_mut(slot, true).unwrap() = Some(ItemStack::new(COBBLE_NETHERRACK, 2));
+            if input {
+                *machine.slot_mut(0, true).unwrap() = Some(ItemStack::new(STONE, 1));
+            }
+            sim.world.set_container(pos, machine);
+            for _ in 0..3 {
+                sim.step(Default::default()).unwrap();
+                assert_eq!(sim.world.block(pos), block + u16::from(!input));
+                assert_eq!(
+                    sim.world.container(pos).unwrap().slots()[slot]
+                        .unwrap()
+                        .count,
+                    1 + u16::from(input)
+                );
+                assert_eq!(
+                    sim.world.tile_tag(pos).unwrap().get_short("BurnTime"),
+                    Some(0)
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn trommel_save_resets_sieve_and_derives_gauge_from_remaining_fuel() {
+    use crate::machines::Trommel;
+    for (fuel, ticks) in [(Some(COAL), 1600), (None, 0), (Some(COBBLE_NETHERRACK), 0)] {
+        let mut s = Sim::new(flat()).unwrap();
+        let pos = p(5, 12, 5);
+        s.world.set_block(pos, TROMMEL_ACTIVE, 2);
+        let mut t = Trommel {
+            burn_ticks: 25,
+            cook_ticks: 9,
+            max_burn_ticks: 900,
+            next_input: 3,
+            ..Default::default()
+        };
+        t.slots[4] = fuel.map(|id| ItemStack::new(id, 3));
+        s.world.set_container(pos, Container::Trommel(t.clone()));
+        let saved = s.world.chunk_data(pos.chunk()).unwrap();
+        assert_eq!(s.world.container(pos), Some(Container::Trommel(t.clone())));
+        let tile = saved
+            .tile_entities
+            .iter()
+            .find(|tag| crate::containers::position(tag) == Some(pos))
+            .unwrap();
+        assert!(tile.get("MaxBurnTime").is_none() && tile.get("NextInput").is_none());
+        let mut w = World::new(12345, WorldType::Flat);
+        w.set_block_table(BlockTable::from_registry(&s.registry));
+        w.insert_chunk(saved, false);
+        t.max_burn_ticks = ticks;
+        t.next_input = 0;
+        assert_eq!(w.container(pos), Some(Container::Trommel(t)));
+    }
+}

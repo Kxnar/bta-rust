@@ -60,6 +60,7 @@ pub(super) struct Area<'w> {
     overlay: FxHashMap<u32, (u16, u8)>,
     pub(super) immediate_updates: bool,
     pub(super) disable_leaf_decay: bool,
+    pub(super) sapling_growth: bool,
     pub(super) callback_rng: JavaRandom,
     immediate_ticks: rustc_hash::FxHashSet<(crate::BlockPos, u16)>,
     /// Offset of the current decoration owner within the three-by-three view.
@@ -84,6 +85,7 @@ impl<'w> Area<'w> {
             generator: None,
             immediate_updates: true,
             disable_leaf_decay: false,
+            sapling_growth: false,
             callback_rng: JavaRandom::new(0),
             immediate_ticks: Default::default(),
             overlay: FxHashMap::with_capacity_and_hasher(512, Default::default()),
@@ -242,7 +244,8 @@ impl<'w> Area<'w> {
     }
     #[inline]
     pub(crate) fn put(&mut self, p: IVec3, id: u16, meta: u8) {
-        let modern = self.world_type.shared_overworld_population();
+        // Live saplings run removal callbacks even on empty and superflat worlds.
+        let modern = self.sapling_growth || self.world_type.shared_overworld_population();
         let decay = self.world_type.uses_retro_surface()
             || matches!(
                 self.world_type,
@@ -733,6 +736,7 @@ impl<'w> Area<'w> {
         }
         let mut area = Self::new(chunks.try_into().ok()?);
         area.world_type = world.generator.world_type;
+        area.sapling_growth = true;
         area.origin = IVec3::new(8, 0, 8);
         area.x_pos = owner.x;
         area.z_pos = owner.z;

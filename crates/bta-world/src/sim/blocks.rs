@@ -26,8 +26,9 @@ impl Sim {
                 RUBYGLASS_CRYSTAL => self.schedule_rubyglass_weight(pos),
                 EMBER => {
                     self.award("trigger_ember");
-                    self.player.blast_damage(8, DVec3::ZERO);
+                    self.player.blast_damage(8, DVec3::ZERO, None);
                     self.player.fire_ticks = 100;
+                    self.player.sulfuric_fire = false;
                     self.player.fall_distance = 0.;
                     self.player.velocity += ember_fling(self.player.velocity);
                     self.explode_ember(pos);
@@ -38,12 +39,18 @@ impl Sim {
     }
 
     pub(super) fn entity_block_contacts(&mut self) {
-        let observed: BTreeSet<_> = self
-            .entities
-            .block_contact_bounds()
-            .flat_map(|bounds| contact_blocks(&self.world, bounds))
-            .filter(|&pos| self.world.block(pos) == RUBYGLASS_CRYSTAL)
-            .collect();
+        let mut observed = BTreeSet::new();
+        for (bounds, fire) in self.entities.block_contacts() {
+            for pos in contact_blocks(&self.world, bounds) {
+                match self.world.block(pos) {
+                    BOULDER_MAGMATIC | BOULDER_SULFURIC => *fire = 100,
+                    RUBYGLASS_CRYSTAL => {
+                        observed.insert(pos);
+                    }
+                    _ => {}
+                }
+            }
+        }
         for pos in observed {
             self.schedule_rubyglass_weight(pos);
         }
@@ -592,6 +599,9 @@ impl Sim {
                             .set_block(pos, block, (meta & 8) | u8::from(shape <= 3));
                     }
                 }
+                if block != 541 && redstone::signal_source(changed_id) {
+                    redstone::switch_junction(&mut self.world, pos);
+                }
             }
             OVERLAY_PEBBLES if !self.full_support_below(pos) => {
                 self.drop_mined_item(pos, ItemStack::new(AMMO_PEBBLE, u16::from(meta) + 1));
@@ -716,6 +726,38 @@ impl Sim {
         }
     }
 
+    pub(super) fn drying_effects(&mut self, pos: BlockPos) {
+        // Sponge and pumice use world.rand for pitch but Math.random for smoke.
+        // Keep the 24 visual draws out of the simulation's random sequence.
+        static SMOKE: std::sync::LazyLock<parking_lot::Mutex<bta_core::rng::JavaRandom>> =
+            std::sync::LazyLock::new(|| {
+                let seed = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos() as i64;
+                parking_lot::Mutex::new(bta_core::rng::JavaRandom::new(seed))
+            });
+        let pitch = 2.6 + (self.drop_rng.next_float() - self.drop_rng.next_float()) * 0.8;
+        self.entities.sounds.push(entities::EntitySound {
+            position: effects::center(pos),
+            key: "random.fizz",
+            volume: 0.5,
+            pitch,
+        });
+        let mut smoke = SMOKE.lock();
+        for _ in 0..8 {
+            let offset = DVec3::new(
+                smoke.next_double(),
+                smoke.next_double(),
+                smoke.next_double(),
+            );
+            self.particle(
+                ParticleKind::LargeSmoke,
+                effects::center(pos) - DVec3::splat(0.5) + offset,
+            );
+        }
+    }
+
     pub(super) fn update_placed_pumice(&mut self, pos: BlockPos, id: u16) {
         let next_to = |a, b| {
             Direction::ALL.into_iter().any(|face| {
@@ -731,24 +773,7 @@ impl Sim {
                 if self.world.set_block(pos, PUMICE_DRY, 0) {
                     self.update_placed_pumice(pos, PUMICE_DRY);
                 }
-                let pitch = 2.6 + (self.drop_rng.next_float() - self.drop_rng.next_float()) * 0.8;
-                self.entities.sounds.push(entities::EntitySound {
-                    position: effects::center(pos),
-                    key: "random.fizz",
-                    volume: 0.5,
-                    pitch,
-                });
-                for _ in 0..8 {
-                    let offset = DVec3::new(
-                        self.drop_rng.next_double(),
-                        self.drop_rng.next_double(),
-                        self.drop_rng.next_double(),
-                    );
-                    self.particle(
-                        ParticleKind::LargeSmoke,
-                        effects::center(pos) - DVec3::splat(0.5) + offset,
-                    );
-                }
+                self.drying_effects(pos);
             }
             PUMICE_DRY if next_to(FLUID_LAVA_FLOWING, FLUID_LAVA_STILL) => {
                 for x in -2..=2 {

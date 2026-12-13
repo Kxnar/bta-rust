@@ -1,4 +1,5 @@
 //! Signal queries use the direction from the receiving block to its neighbor.
+pub(crate) mod conduit;
 use crate::{BlockPos, Direction, World, block_props, ids::*};
 use bta_core::rng::JavaRandom;
 use glam::DVec3;
@@ -380,26 +381,88 @@ pub(crate) fn propagate(w: &mut World, changed: &mut BTreeSet<BlockPos>) {
     }
 }
 
+pub(crate) fn piston_base_data(id: u16, meta: u8) -> u8 {
+    let kind = match id {
+        521 => 8,
+        524 => 16,
+        _ => 0,
+    };
+    let direction = if meta & 7 < 6 { meta & 7 } else { 0 };
+    let flags = if meta & 128 == 0 {
+        (meta & 8) << 3
+    } else {
+        meta & 96
+    };
+    128 | flags | kind | direction
+}
+
+/// The low five bits encode the common direction and type on both halves.
+pub(crate) fn piston_mate(w: &World, p: BlockPos) -> Option<BlockPos> {
+    let id = w.block(p);
+    let meta = w.meta(p);
+    let dir = Direction::ALL
+        .get(usize::from(meta & 7))
+        .copied()
+        .unwrap_or(Direction::Down);
+    let (base, head, other) = match id {
+        520 | 521 | 524 => (p, p.offset(dir), p.offset(dir)),
+        522 | 525 => (p.offset(dir.opposite()), p, p.offset(dir.opposite())),
+        _ => return None,
+    };
+    (matches!(w.block(base), 520 | 521 | 524)
+        && matches!(w.block(head), 522 | 525)
+        && (piston_base_data(w.block(base), w.meta(base)) ^ w.meta(head)) & 31 == 0)
+        .then_some(other)
+}
+
+pub(crate) fn make_sticky(w: &mut World, pos: BlockPos, face: Direction) -> bool {
+    let data = w.meta(pos);
+    if data & 24 != 0 {
+        return false;
+    }
+    match w.block(pos) {
+        520 if data & 64 == 0 && data & 7 == face as u8 => w.set_block(pos, 521, data | 8),
+        522 => {
+            if let Some(base) = piston_mate(w, pos) {
+                let validated = piston_base_data(w.block(base), w.meta(base));
+                if validated & 64 != 0 {
+                    // ItemSlimeball changes both halves without firing onRemoved.
+                    w.set_piston_part(base, 521, validated);
+                }
+            }
+            w.set_block(pos, 522, data | 8)
+        }
+        _ => false,
+    }
+}
+
 pub(crate) fn piston_movable(w: &World, p: BlockPos) -> bool {
     let id = w.block(p);
     w.contains(p)
         && p.y < w.generator.world_type.height() as i32
-        && !matches!(id, AIR | BEDROCK | OBSIDIAN | MOB_SPAWNER | 522 | 523)
+        && !matches!(
+            id,
+            AIR | BEDROCK | OBSIDIAN | MOB_SPAWNER | 522 | 523 | 525 | 710..=714
+        )
         && w.blocks.hardness(id) >= 0.
-        && !(matches!(id, 520 | 521 | 524) && w.meta(p) & 64 != 0)
+        && !(matches!(id, 520 | 521 | 524) && piston_base_data(id, w.meta(p)) & 64 != 0)
 }
 
-/// Length of the movable line ahead of a normal or sticky piston.
+/// Length of the movable line, excluding the breakable or crushed tail.
 pub fn piston_push_length(w: &World, base: BlockPos, dir: Direction) -> Option<usize> {
     let mut p = base;
-    for length in 0..=12 {
+    let limit = if w.block(base) == 524 { 24 } else { 12 };
+    for length in 0..=limit {
         p = p.offset(dir);
         if !w.contains(p) || p.y >= w.generator.world_type.height() as i32 {
             return None;
         }
         let id = w.block(p);
-        if id == AIR || w.blocks.is_replaceable(id) {
+        if matches!(id, AIR | 710..=714) || w.blocks.is_replaceable(id) {
             return Some(length);
+        }
+        if length == 1 && matches!(id, OBSIDIAN | BEDROCK) {
+            return Some(0);
         }
         if !piston_movable(w, p) {
             return None;
@@ -475,45 +538,164 @@ fn turn([n, e, s, w]: [bool; 4], powered: bool) -> u8 {
     }
 }
 
+fn rail_shape(w: &World, p: BlockPos) -> u8 {
+    if w.block(p) == 540 {
+        w.meta(p)
+    } else {
+        w.meta(p) & 7
+    }
+}
+
+/// RailDirection endpoints, in the order used by Rail.setConnections.
+fn track_ends(shape: u8) -> [Direction; 2] {
+    use Direction::*;
+    match shape {
+        1..=3 => [West, East],
+        6 => [South, East],
+        7 => [South, West],
+        8 => [North, West],
+        9 => [North, East],
+        _ => [South, North],
+    }
+}
+
+fn end_neighbor(w: &World, p: BlockPos, shape: u8, d: Direction) -> Option<BlockPos> {
+    let high = matches!(
+        (shape, d),
+        (2, Direction::East) | (3, Direction::West) | (4, Direction::North) | (5, Direction::South)
+    );
+    track_neighbor(w, if high { p.offset(Direction::Up) } else { p }, d)
+}
+
+/// Keep only reciprocal connections. A rail with both ends occupied cannot
+/// turn toward a third track unless it is already connected to that track.
+fn connect_track(w: &World, p: BlockPos, side: Direction) -> Option<[bool; 4]> {
+    let shape = rail_shape(w, p);
+    let ends = track_ends(shape);
+    let mut links = Direction::HORIZONTAL.map(|d| {
+        ends.contains(&d)
+            && end_neighbor(w, p, shape, d)
+                .is_some_and(|q| track_ends(rail_shape(w, q)).contains(&d.opposite()))
+    });
+    let index = Direction::HORIZONTAL.iter().position(|&d| d == side)?;
+    if !links[index] && links.iter().filter(|&&link| link).count() == 2 {
+        return None;
+    }
+    links[index] = true;
+    Some(links)
+}
+
+fn shape_for_links(w: &World, p: BlockPos, links: [bool; 4]) -> u8 {
+    let [n, e, s, west] = links;
+    let x = e || west;
+    let z = n || s;
+    if w.block(p) == 540 && x && z {
+        return turn(links, powered(w, p));
+    }
+    let mut shape = u8::from(!z || x);
+    let slopes = if shape == 0 {
+        [(Direction::North, 4), (Direction::South, 5)]
+    } else {
+        [(Direction::East, 2), (Direction::West, 3)]
+    };
+    for (side, slope) in slopes {
+        if matches!(w.block(p.offset(side).offset(Direction::Up)), 540..=542) {
+            shape = slope;
+        }
+    }
+    shape
+}
+
+fn set_track_shape(w: &mut World, p: BlockPos, shape: u8) -> bool {
+    let id = w.block(p);
+    let power = if id == 540 { 0 } else { w.meta(p) & 8 };
+    w.set_block(p, id, shape | power)
+}
+
 pub(crate) fn switch_junction(w: &mut World, p: BlockPos) {
-    let sides = Direction::HORIZONTAL.map(|d| track_neighbor(w, p, d).is_some());
-    if sides.iter().filter(|&&side| side).count() == 3 {
-        w.set_block(p, 540, turn(sides, powered(w, p)));
+    if Direction::HORIZONTAL
+        .into_iter()
+        .filter(|&d| track_neighbor(w, p, d).is_some())
+        .count()
+        == 3
+    {
+        turn_track(w, p, false);
     }
 }
 
 pub(crate) fn place_track(w: &mut World, p: BlockPos) {
-    let mut neighbors = vec![p];
-    for dir in Direction::HORIZONTAL {
-        if let Some(q) = track_neighbor(w, p, dir) {
-            neighbors.push(q)
-        }
+    turn_track(w, p, true);
+}
+
+fn turn_track(w: &mut World, p: BlockPos, force: bool) {
+    let links = Direction::HORIZONTAL.map(|d| {
+        track_neighbor(w, p, d).is_some_and(|q| connect_track(w, q, d.opposite()).is_some())
+    });
+    let shape = shape_for_links(w, p, links);
+    if !set_track_shape(w, p, shape) && !force {
+        return;
     }
-    for q in neighbors {
-        let [n, e, s, west] = Direction::HORIZONTAL.map(|d| track_neighbor(w, q, d));
-        let x = e.is_some() || west.is_some();
-        let z = n.is_some() || s.is_some();
-        let id = w.block(q);
-        let m = w.meta(q);
-        let mut shape = u8::from(!z || x);
-        if id == 540 && x && z {
-            shape = turn(
-                [n.is_some(), e.is_some(), s.is_some(), west.is_some()],
-                powered(w, q),
-            );
-        }
-        if shape <= 1 {
-            let slopes = if shape == 0 {
-                [(n, 4), (s, 5)]
-            } else {
-                [(e, 2), (west, 3)]
-            };
-            for (end, slope) in slopes {
-                if end.is_some_and(|a| a.y > q.y) {
-                    shape = slope;
-                }
+    // setBlockDataNotify runs the detector's signal-source notification
+    // before Rail.railTurn updates its two connected neighbors.
+    if w.block(p) == 542 {
+        for d in Direction::HORIZONTAL {
+            let q = p.offset(d);
+            if w.block(q) == 540 {
+                switch_junction(w, q);
             }
         }
-        w.set_block(q, id, shape | if id == 540 { 0 } else { m & 8 });
     }
+    for d in track_ends(shape) {
+        if let Some(q) = end_neighbor(w, p, shape, d)
+            && let Some(links) = connect_track(w, q, d.opposite())
+        {
+            set_track_shape(w, q, shape_for_links(w, q, links));
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn rail_turn_only_updates_connectable_endpoints() {
+    use Direction::*;
+    let mut world = World::new(12345, crate::WorldType::Empty);
+    world.ensure_chunk(crate::ChunkPos::default()).unwrap();
+    let p = BlockPos { x: 8, y: 10, z: 8 };
+    let north = p.offset(North);
+    for q in [
+        p,
+        north,
+        p.offset(East),
+        p.offset(South),
+        north.offset(East),
+        north.offset(West),
+    ] {
+        world.set_block(q.offset(Down), STONE, 0);
+    }
+    // With three options, a new unpowered curve connects south and east.
+    // Its northern neighbor keeps the existing east-west alignment.
+    for q in [north, p.offset(East), p.offset(South)] {
+        world.set_block(q, 540, 1);
+    }
+    world.set_block(p, 540, 0);
+    place_track(&mut world, p);
+    assert_eq!(world.meta(p), 6);
+    assert_eq!(world.meta(north), 1);
+    assert_eq!(world.meta(p.offset(South)), 0);
+
+    // A completed line cannot turn toward a new ordinary rail. A detector
+    // notifies the junction as a signal source before updating its neighbors.
+    for q in [p.offset(South), p.offset(East)] {
+        world.set_block(q, AIR, 0);
+    }
+    for q in [north.offset(East), north.offset(West)] {
+        world.set_block(q, 540, 1);
+    }
+    place_track(&mut world, p);
+    assert_eq!(world.meta(p), 1);
+    assert_eq!(world.meta(north), 1);
+    world.set_block(p, 542, 0);
+    place_track(&mut world, p);
+    assert_eq!(world.meta(p), 0);
+    assert_eq!(world.meta(north), 6);
 }

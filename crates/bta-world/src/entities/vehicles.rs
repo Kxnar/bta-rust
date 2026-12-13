@@ -231,6 +231,23 @@ impl Entity<WorldEntityKind> {
         }
     }
 
+    /// EntityMinecart.push is called by the moving actor, separately from
+    /// the cart-to-cart collisions in each rail iteration.
+    fn push_actor(&mut self, position: DVec3, velocity: &mut DVec3, can_mount: bool) -> bool {
+        let mount = can_mount
+            && !matches!(self.original.get("Type"),Some(Tag::Int(t)) if *t!=0)
+            && self.velocity.with_y(0.).length_squared() > 0.01;
+        let delta = (position - self.state.position).with_y(0.);
+        let distance_squared = delta.length_squared();
+        if distance_squared >= 1e-4 {
+            let distance = distance_squared.sqrt();
+            let force = delta / distance * (1. / distance).min(1.) * 0.05;
+            self.velocity -= force;
+            *velocity += force / 4.;
+        }
+        mount
+    }
+
     // EntityMinecart.motionIteration calls the neighboring cart's push method.
     fn push_cart(&mut self, other: &mut Self) {
         let offset = (self.state.position - other.state.position).with_y(0.);
@@ -431,24 +448,116 @@ fn rail_height(p: BlockPos, shape: u8, at: DVec3) -> f64 {
         }
 }
 impl Entities {
+    pub(crate) fn cart_occupied(&self, id: u64) -> bool {
+        self.cart_passengers.contains_key(&id)
+    }
+
+    pub(crate) fn cart_contacts(&mut self, player: &mut crate::Player, mount: Option<u64>) {
+        if !self
+            .extra
+            .iter()
+            .any(|e| e.state.kind == WorldEntityKind::Minecart)
+        {
+            self.cart_passengers.clear();
+            return;
+        }
+        // Entity IDs are local to the currently loaded world.
+        self.cart_passengers.retain(|cart, passenger| {
+            mount != Some(*cart)
+                && mount != Some(*passenger)
+                && self.extra.iter().any(|e| e.state.id == *cart)
+        });
+        for index in 0..self.extra.len() {
+            if self.extra[index].state.kind != WorldEntityKind::Minecart {
+                continue;
+            }
+            let (before, rest) = self.extra.split_at_mut(index);
+            let (cart, after) = rest.split_first_mut().unwrap();
+            let id = cart.state.id;
+            let passenger = self.cart_passengers.get(&id).copied();
+            let mut found = false;
+            let mut occupied = passenger.is_some() || mount == Some(id);
+            let area = cart
+                .ext_bounds()
+                .expand(-0.2, 0., -0.2)
+                .expand(0.2, 0., 0.2);
+            if !player.dead
+                && player.gamemode.can_interact()
+                && mount != Some(id)
+                && area.intersects(&player.bounds())
+            {
+                cart.push_actor(player.position, &mut player.velocity, false);
+            }
+            let mut contact = |actor: u64, bounds: Aabb, pos: &mut DVec3, velocity: &mut DVec3| {
+                if passenger == Some(actor) {
+                    found = true;
+                    *pos = cart.state.position - DVec3::Y * 0.3;
+                    *velocity = DVec3::ZERO;
+                    return;
+                }
+                if !area.intersects(&bounds) {
+                    return;
+                }
+                let free = !occupied
+                    && mount != Some(actor)
+                    && !self.cart_passengers.values().any(|&p| p == actor);
+                if cart.push_actor(*pos, velocity, free) {
+                    self.cart_passengers.insert(id, actor);
+                    occupied = true;
+                }
+            };
+            for e in &mut self.list {
+                if matches!(e.state.kind, EntityKind::Passive(_)) && !e.dying() {
+                    contact(
+                        e.state.id,
+                        e.bounds(),
+                        &mut e.state.position,
+                        &mut e.velocity,
+                    );
+                }
+            }
+            for e in &mut self.hostiles {
+                if !e.dying() && e.jockey.is_none() {
+                    contact(
+                        e.state.id,
+                        e.bounds(),
+                        &mut e.state.position,
+                        &mut e.velocity,
+                    );
+                }
+            }
+            for e in before.iter_mut().chain(after) {
+                if let WorldEntityKind::Mob(species) = e.state.kind
+                    && !matches!(species, MobSpecies::Butterfly | MobSpecies::FireflyCluster)
+                    && !e.dying()
+                {
+                    contact(
+                        e.state.id,
+                        e.ext_bounds(),
+                        &mut e.state.position,
+                        &mut e.velocity,
+                    );
+                }
+            }
+            if passenger.is_some() && !found {
+                self.cart_passengers.remove(&id);
+            }
+        }
+    }
+
     pub(crate) fn tick_vehicles(
         &mut self,
         w: &mut World,
-        rider: Option<u64>,
+        rider: Option<(u64, f64)>,
         input: &InputFrame,
         velocity: DVec3,
         events: &mut Vec<SimEvent>,
     ) -> Option<(DVec3, f32)> {
-        // Player uses feet coordinates and has a zero heightOffset in Java.
-        const PLAYER_RIDING_HEIGHT: f64 = -0.5;
+        let (rider, riding_height) = rider.unzip();
+        let riding_height = riding_height.unwrap_or_default();
         const VEHICLE_RIDE_HEIGHT: f64 = -0.3;
         const PIG_RIDE_HEIGHT: f64 = 0.9_f32 as f64 * 0.75;
-        let pig_seat = |position| {
-            (
-                position + DVec3::Y * (PIG_RIDE_HEIGHT + PLAYER_RIDING_HEIGHT),
-                0.0,
-            )
-        };
+        let pig_seat = |position| (position + DVec3::Y * (PIG_RIDE_HEIGHT + riding_height), 0.0);
         let mut seat = None;
         for index in 0..self.extra.len() {
             let (before, rest) = self.extra.split_at_mut(index);
@@ -484,7 +593,17 @@ impl Entities {
                         }
                     }
                 }
-                WorldEntityKind::Minecart => e.cart(w, mounted.then_some(velocity), before, after),
+                WorldEntityKind::Minecart => {
+                    let rider_velocity = if mounted {
+                        self.cart_passengers.remove(&e.state.id);
+                        Some(velocity)
+                    } else {
+                        self.cart_passengers
+                            .contains_key(&e.state.id)
+                            .then_some(DVec3::ZERO)
+                    };
+                    e.cart(w, rider_velocity, before, after)
+                }
                 WorldEntityKind::Mob(MobSpecies::Pig) if mounted => {
                     seat = Some(pig_seat(e.state.position));
                     continue;
@@ -493,7 +612,7 @@ impl Entities {
             }
             if mounted {
                 let mut position =
-                    e.state.position + DVec3::Y * (VEHICLE_RIDE_HEIGHT + PLAYER_RIDING_HEIGHT);
+                    e.state.position + DVec3::Y * (VEHICLE_RIDE_HEIGHT + riding_height);
                 if e.state.kind == WorldEntityKind::Boat {
                     let (sin, cos) = f64::from(e.state.yaw).to_radians().sin_cos();
                     position += DVec3::new(cos, 0.0, sin) * 0.4;
@@ -533,6 +652,7 @@ impl Entities {
             }
         }
 
+        self.cart_passengers.remove(&id);
         let mut vehicle = self.extra.remove(index);
         let pos = vehicle.state.position;
         let throw = |rng: &mut JavaRandom| {
@@ -722,6 +842,102 @@ impl Entities {
 mod damage_tests {
     use super::*;
     use crate::{ChunkPos, WorldType};
+
+    #[test]
+    fn minecart_push_and_pickup_match_java_across_cart_types_and_speeds() {
+        // Pinned EntityMinecart.push(cow): mount result and both X velocities.
+        let mut hash = 0xcbf29ce484222325u64;
+        for kind in 0..=2 {
+            for speed in [0., 0.099, 0.1, 0.101, 0.4] {
+                for offset in [0., 0.005, 0.25, -0.5, 1.1] {
+                    let mut cart =
+                        Entity::new(1, WorldEntityKind::Minecart, DVec3::ZERO, DVec3::X * speed);
+                    cart.original.insert("Type".into(), Tag::Int(kind));
+                    let mut velocity = DVec3::ZERO;
+                    let mounted = cart.push_actor(DVec3::X * offset, &mut velocity, true);
+                    for n in [
+                        i64::from(mounted),
+                        (cart.velocity.x * 1e10).round() as i64,
+                        (velocity.x * 1e10).round() as i64,
+                    ] {
+                        hash = (hash ^ n as u64).wrapping_mul(0x100000001b3);
+                    }
+                }
+            }
+        }
+        assert_eq!(hash, 0x7af6cdd6215cc7fd);
+    }
+
+    #[test]
+    fn cart_carries_one_cow_and_releases_it_when_broken() {
+        let mut world = World::new(845231, WorldType::Empty);
+        world.ensure_chunk(ChunkPos::default()).unwrap();
+        for x in 0..16 {
+            world.set_block(BlockPos { x, y: 9, z: 8 }, STONE, 0);
+            world.set_block(BlockPos { x, y: 10, z: 8 }, 540, 1);
+        }
+        let mut player = crate::Player::new(DVec3::new(4., 10., 4.));
+        let mut entities = Entities::default();
+        let cart = entities.spawn_extended(
+            WorldEntityKind::Minecart,
+            DVec3::new(8., 10.35, 8.5),
+            DVec3::X * 0.25,
+        );
+        let cow = entities.spawn_extended(
+            WorldEntityKind::Mob(MobSpecies::Cow),
+            DVec3::new(8.25, 10., 8.5),
+            DVec3::ZERO,
+        );
+        entities.cart_contacts(&mut player, None);
+        assert_eq!(entities.cart_passengers.get(&cart), Some(&cow));
+        for x in [
+            8.29955,
+            8.597305395950,
+            8.893276939323,
+            9.187475317179,
+            9.479911152554,
+        ] {
+            entities.tick_vehicles(
+                &mut world,
+                None,
+                &InputFrame::default(),
+                DVec3::ZERO,
+                &mut vec![],
+            );
+            entities.cart_contacts(&mut player, None);
+            let pos = entities.entity_position(cow).unwrap();
+            assert!((pos - DVec3::new(x, 10.2, 8.5)).length() < 1e-10, "{pos:?}");
+        }
+        entities.hurt_vehicle(&world, cart, 5, true, 600, &mut JavaRandom::new(0));
+        assert!(!entities.cart_occupied(cart));
+        assert!(entities.entity_position(cow).is_some());
+    }
+
+    #[test]
+    fn occupied_cart_pushes_instead_of_mounting_another_actor() {
+        let mut player = crate::Player::new(DVec3::new(8., 10., 8.));
+        let mut entities = Entities::default();
+        let cart = entities.spawn_extended(
+            WorldEntityKind::Minecart,
+            DVec3::new(8., 10.35, 8.),
+            DVec3::X * 0.4,
+        );
+        for offset in [-0.25, 0.25] {
+            entities.spawn_extended(
+                WorldEntityKind::Mob(MobSpecies::Pig),
+                DVec3::new(8. + offset, 10., 8.),
+                DVec3::ZERO,
+            );
+        }
+        entities.cart_contacts(&mut player, Some(cart));
+        assert!(!entities.cart_occupied(cart));
+        assert!(entities.list[0].velocity.x < 0. && entities.list[1].velocity.x > 0.);
+        entities.cart_contacts(&mut player, None);
+        assert_eq!(
+            entities.cart_passengers.get(&cart),
+            Some(&entities.list[0].state.id)
+        );
+    }
 
     #[test]
     fn cart_push_matches_java_for_each_furnace_pair() {

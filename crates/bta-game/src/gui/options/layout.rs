@@ -9,19 +9,19 @@
 use super::catalog::on_off;
 use crate::gui::{BUTTON_HOVER, BUTTON_TEXT, Rgba, Ui, WHITE};
 
-pub(super) const TOP: f32 = 24.0;
-pub(super) const SEPARATOR: f32 = 8.0;
-pub(super) const PAD: f32 = 8.0;
-pub(super) const PAGE_H: f32 = 20.0;
-pub(super) const ROW: f32 = 24.0;
-pub(super) const HEADER: f32 = 18.0;
-pub(super) const SCROLLBAR_W: f32 = 6.0;
+pub(in crate::gui) const TOP: f32 = 24.0;
+pub(in crate::gui) const SEPARATOR: f32 = 8.0;
+pub(in crate::gui) const PAD: f32 = 8.0;
+pub(in crate::gui) const PAGE_H: f32 = 20.0;
+pub(in crate::gui) const ROW: f32 = 24.0;
+pub(in crate::gui) const HEADER: f32 = 18.0;
+pub(in crate::gui) const SCROLLBAR_W: f32 = 6.0;
 /// Inactive page labels and section headers.
-pub(super) const DIM: Rgba = [0x80, 0x80, 0x80, 255];
+pub(in crate::gui) const DIM: Rgba = [0x80, 0x80, 0x80, 255];
 /// The hairline between a label and its widget.
-pub(super) const HAIRLINE: Rgba = [128, 128, 128, 90];
+pub(in crate::gui) const HAIRLINE: Rgba = [128, 128, 128, 90];
 /// The extra darkening of the title/bottom bands and the column separator.
-pub(super) const BAND: Rgba = [0, 0, 0, 0x60];
+pub(in crate::gui) const BAND: Rgba = [0, 0, 0, 0x60];
 
 /// `ScreenOptions.init` geometry for a `w`-wide scaled screen.
 #[derive(Clone, Copy, Debug, PartialEq)]

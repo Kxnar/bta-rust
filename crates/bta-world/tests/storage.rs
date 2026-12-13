@@ -621,6 +621,9 @@ fn native_hotbar_sleep_score_and_tile_checkpoint() -> io::Result<()> {
     sim.sleep_at(foot);
     assert!(!sim.player.sleeping);
     assert!(!sim.drain_feedback().is_empty());
+    // This checkpoint requires a sleeping player. Java checks nightmares
+    // independently of the natural mob spawning rule.
+    sim.execute_command("/gamerule doNightmares false");
     sim.seasons.time = 18000;
     sim.sleep_at(foot);
     assert!(sim.player.sleeping);

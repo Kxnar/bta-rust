@@ -37,11 +37,12 @@ impl Sim {
             return None;
         }
         let block = held.block;
-        let rotation = ((self.player.yaw / 90.).round() as i32).rem_euclid(4) as u8;
+        let dirs = self.placement_directions(face);
+        let rotation = interaction::PlacementDirections::rotation(dirs.horizontal);
         let meta = match block {
             680..=683 => held.meta & 0xf0 | rotation,
-            ACTIVATOR | DISPENSER => self.placement_face(face, rotation) as u8,
-            660..=663 | 670..=671 => [2, 5, 3, 4][usize::from(rotation)],
+            ACTIVATOR | DISPENSER => dirs.facing.opposite() as u8,
+            660..=663 | 670..=671 => dirs.horizontal.opposite() as u8,
             _ => held.meta,
         };
         if !self.world.set_block(p, block, meta) {
@@ -176,24 +177,7 @@ impl Sim {
                 }
                 660..=663 | 670..=671 => {
                     if let Some(mut machine) = Container::decode(tile) {
-                        let active = match &mut machine {
-                            Container::Furnace(f) => {
-                                f.tick(&self.registry);
-                                f.burn_ticks > 0
-                            }
-                            Container::BlastFurnace(f) => {
-                                f.tick(&self.registry);
-                                f.burn_ticks > 0
-                            }
-                            Container::Trommel(t) => {
-                                if let Some(out) = t.tick(&self.registry, &mut self.drop_rng) {
-                                    self.drop_stack(out, self.player.position, DVec3::ZERO);
-                                }
-                                t.burn_ticks > 0
-                            }
-                            _ => false,
-                        };
-                        held.block = held.block & !1 | u16::from(active);
+                        held.block = self.tick_machine(&mut machine, held.block, None);
                         *tile = machine
                             .encode(containers::position(tile).unwrap_or_default(), Some(tile));
                     }

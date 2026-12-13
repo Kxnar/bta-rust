@@ -143,7 +143,7 @@ impl Loaded {
         }
     }
     fn encode(&self, residents: &[Tag]) -> ChunkData {
-        ChunkData {
+        let mut chunk = ChunkData {
             height_map: *self.height,
             entities: self
                 .meta
@@ -157,11 +157,20 @@ impl Loaded {
                 .each_ref()
                 .map(|s| s.as_deref().cloned().map(Box::new)),
             ..self.meta.clone()
+        };
+        for tile in &mut chunk.tile_entities {
+            containers::strip_trommel_state(tile);
         }
+        chunk
     }
 }
 pub struct World {
     changed: BTreeSet<BlockPos>,
+    // Live ownership is local to a dimension and ends on removal.
+    pub(crate) owned_vents: BTreeSet<BlockPos>,
+    vents: BTreeSet<BlockPos>,
+    // Capture the outgoing tile before set_block replaces its NBT.
+    pub(crate) removed_spawners: Vec<(BlockPos, String)>,
     furnaces: BTreeSet<BlockPos>,
     pub(crate) triggers: BTreeSet<BlockPos>,
     chunks: FxHashMap<ChunkPos, Loaded>,
@@ -193,6 +202,9 @@ impl World {
             furnaces: Default::default(),
             triggers: Default::default(),
             changed: Default::default(),
+            owned_vents: Default::default(),
+            vents: Default::default(),
+            removed_spawners: Vec::new(),
             chunks: Default::default(),
             dirty: Default::default(),
             population_rng: bta_core::rng::JavaRandom::new(seed),
@@ -251,17 +263,36 @@ impl World {
         seed: i64,
         kind: WorldType,
     ) -> io::Result<Self> {
-        let mut world = Self::from_storage(WorldStorage::create(path, name, seed, kind)?)?;
+        Self::create_configured(path, name, seed, kind, crate::CreationSettings::default())
+    }
+    pub fn create_configured(
+        path: impl AsRef<Path>,
+        name: &str,
+        seed: i64,
+        kind: WorldType,
+        settings: crate::CreationSettings,
+    ) -> io::Result<Self> {
+        let mut world = Self::from_storage(WorldStorage::create_configured(
+            path, name, seed, kind, settings,
+        )?)?;
         // Fixed `getInitialSpawnLocation` overrides (WORLD-14, WORLD-16).
         let fixed = match kind {
             WorldType::OverworldSkyblock => Some(BlockPos { x: 0, y: 66, z: 0 }),
             WorldType::Empty | WorldType::Debug => Some(BlockPos { x: 0, y: 1, z: 0 }),
             _ => None,
         };
-        let spawn = if let Some(spawn) = fixed {
-            world.ensure_chunk(spawn.chunk())?;
-            spawn
-        } else if let Some(spawn) = world.generator.natural_spawn() {
+        let nodes = &world.storage.as_ref().unwrap().dimension.dimension_settings;
+        let requested = match (
+            nodes.get("minecraft:world_settings/starting_biome/enabled"),
+            nodes.get("minecraft:world_settings/starting_biome/value"),
+        ) {
+            (Some(Tag::Byte(1)), Some(Tag::String(id))) => Some(id),
+            _ => None,
+        };
+        let spawn = if let Some(spawn) = fixed
+            .or_else(|| requested.and_then(|id| world.generator.spawn_in_biome(id)))
+            .or_else(|| world.generator.natural_spawn())
+        {
             world.ensure_chunk(spawn.chunk())?;
             spawn
         } else {
@@ -309,7 +340,11 @@ impl World {
     ) -> Option<BlockPos> {
         let chunk = self.chunks.get(&c);
         while i64::from(*draw) < 16 * i64::from(per_section) {
-            let section = *draw / per_section;
+            let section = if per_section == 4 {
+                *draw >> 2
+            } else {
+                *draw / per_section
+            };
             *draw += 1;
             *lcg = lcg.wrapping_mul(3).wrapping_add(1013904223);
             let v = *lcg >> 2;
@@ -717,6 +752,62 @@ impl World {
         true
     }
 
+    /// Player.pickBlock calls writeAdditionalData on a fresh compound. Save-only
+    /// fields, including coordinates and Rust simulation state, must stay behind.
+    pub(crate) fn pick_tile_data(&self, pos: BlockPos) -> Option<Compound> {
+        use crate::ids::*;
+        let block = self.block(pos);
+        let keys: &[&str] = match block {
+            500 | 501 | 512 | 600 | 611 | THERMAL_VENT => return Some(Compound::new()),
+            DISPENSER | 680..=683 | 900 => &["Items"],
+            561 => &["Items", "LockedSlots", "Selector"],
+            601 => &["item", "hasItem"],
+            660..=663 => &["Items", "CookTime", "BurnTime", "MaxBurnTime"],
+            TROMMEL_IDLE | TROMMEL_ACTIVE => &["Items", "CookTime", "BurnTime"],
+            710..=711 | 713..=714 => &[
+                "Text1",
+                "Text2",
+                "Text3",
+                "Text4",
+                "Color",
+                "Picture",
+                "Locked",
+                "Glowing",
+                "OwnerUUID_msb",
+                "OwnerUUID_lsb",
+            ],
+            712 => &["Colors", "Flip", "Items", "OwnerUUID_msb", "OwnerUUID_lsb"],
+            JUKEBOX => &["Record", "Expanded"],
+            874 => &["PlantedId", "PlantedData"],
+            920..=923 => &["color"],
+            1010 | 1012 | 1014 | 1016 | 1018 | 1020 | 1075 | 1077 | 1079 | 1081 => {
+                &["Pose", "Armor", "HeldItem"]
+            }
+            _ => return None,
+        };
+        let mut data = self.command_tile_data(pos);
+        if (block == 601 && !data.contains_key("item"))
+            || (block == 874 && !matches!(data.get("PlantedId"), Some(Tag::Int(id)) if *id > 0))
+            || (block == JUKEBOX && !data.contains_key("Record"))
+        {
+            return Some(Compound::new());
+        }
+        data.retain(|key, _| keys.contains(&key.as_str()));
+        Some(data)
+    }
+
+    pub(crate) fn apply_item_tile_data(&mut self, pos: BlockPos, stack: crate::ItemStack) -> bool {
+        if stack.data.is_empty() || self.tile_tag(pos).is_none() {
+            return false;
+        }
+        let data = stack.data.get();
+        let Some(Tag::Compound(tile)) = data.get("tileEntityData") else {
+            return false;
+        };
+        self.set_command_tile_data(pos, tile.clone());
+        true
+    }
+
     fn set_command_tile_data(&mut self, pos: BlockPos, mut data: bta_core::nbt::Compound) {
         let Some(current) = self.tile_tag(pos) else {
             return;
@@ -801,6 +892,15 @@ impl World {
     }
 
     pub fn set_block(&mut self, p: BlockPos, id: u16, meta: u8) -> bool {
+        self.set_block_inner(p, id, meta, true)
+    }
+
+    /// Piston retraction and in-place type changes preserve the other half.
+    pub(crate) fn set_piston_part(&mut self, p: BlockPos, id: u16, meta: u8) -> bool {
+        self.set_block_inner(p, id, meta, false)
+    }
+
+    fn set_block_inner(&mut self, p: BlockPos, id: u16, meta: u8, remove_mate: bool) -> bool {
         if !self.contains(p) || id > 0x3fff {
             return false;
         }
@@ -812,11 +912,22 @@ impl World {
         if old == id && old_meta == meta {
             return false;
         }
-        let bed_mate = if old == 610 && id != old {
+        let paired_block = if remove_mate && old != id && matches!(old,520..=522 | 524..=525) {
+            crate::redstone::piston_mate(self, p)
+        } else if old == 610 && id != old {
             let Ok(mate) = self.bed_mate(p, old_meta) else {
                 return false;
             };
             mate
+        } else if old != id
+            && let Some(bottom) = crate::block_props::statue_bottom(old)
+        {
+            let other = p.offset(if bottom {
+                Direction::Up
+            } else {
+                Direction::Down
+            });
+            (crate::block_props::statue_bottom(self.block(other)) == Some(!bottom)).then_some(other)
         } else {
             None
         };
@@ -827,11 +938,24 @@ impl World {
         } else {
             None
         };
+        if old == crate::ids::MOB_SPAWNER
+            && old != id
+            && let Some(Container::MobSpawner { entity_id, .. }) = self.container(p)
+        {
+            self.removed_spawners.push((p, entity_id));
+        }
         let s = self.edit_section(p);
         s.set_block(x, y, z, id);
         s.set_meta(x, y, z, meta);
         if old != id {
             self.changed.insert(p);
+            if old == crate::ids::THERMAL_VENT {
+                self.owned_vents.remove(&p);
+                self.vents.remove(&p);
+            }
+            if id == crate::ids::THERMAL_VENT {
+                self.vents.insert(p);
+            }
             if crate::redstone::plate(id) || matches!(id, 500 | 501 | 512 | 542) {
                 self.triggers.insert(p);
             } else {
@@ -853,14 +977,21 @@ impl World {
                     .retain(|t| containers::position(t) != Some(p));
                 if let Some(v) = new {
                     c.meta.tile_entities.push(v.encode(p, None));
+                } else if id == crate::ids::THERMAL_VENT {
+                    c.meta
+                        .tile_entities
+                        .push(Tag::Compound(crate::worldgen::decorator::entity(
+                            "minecraft:thermal_vent",
+                            p,
+                        )));
                 }
             }
             lighting::update_light_at_with_old(self, p, old_col.unwrap());
         } else {
             self.changed.insert(p);
         }
-        if let Some(mate) = bed_mate {
-            self.set_block(mate, crate::ids::AIR, 0);
+        if let Some(mate) = paired_block {
+            self.set_block_inner(mate, crate::ids::AIR, 0, false);
         }
         if old != id && matches!(old, 280..=287 | 290..=300 | crate::ids::LOG_SCORCHED) {
             let radius = if matches!(old, 290..=300) { 1 } else { 4 };
@@ -1006,6 +1137,24 @@ impl World {
             biome_registry: c.biomes.clone(),
         })
     }
+    pub fn thermal_vents(&self) -> impl Iterator<Item = BlockPos> + '_ {
+        self.vents.iter().copied()
+    }
+
+    /// BlockLogicThermalVent.animationTick skips covered openings.
+    pub fn vent_smoke(&self, pos: BlockPos) -> Option<bool> {
+        if self
+            .blocks
+            .is_opaque(self.block(pos.offset(crate::Direction::Up)))
+        {
+            return None;
+        }
+        Some(
+            self.meta(pos) & 7 >= 3
+                && self.block(pos.offset(crate::Direction::Down)) == crate::ids::THERMAL_VENT,
+        )
+    }
+
     pub fn loaded_tile_entity_count(&self) -> usize {
         self.chunks
             .values()

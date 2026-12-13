@@ -159,3 +159,53 @@ fn water_routes_towards_a_fragile_drain_and_settles_without_notifying() {
     assert_eq!(block(&sim, ORIGIN), (FLUID_WATER_STILL, 0));
     assert!(sim.world.take_changes().is_empty());
 }
+
+// BLOCK-52: every side, both phases, and a competing material opposite.
+#[test]
+fn magma_and_brimthaw_require_exclusive_fluid_contact() {
+    let mut sim = scene(WorldType::Empty);
+    for (id, product, blocker) in [
+        (MAGMA, FLUID_LAVA_FLOWING, FLUID_ACID_STILL),
+        (BRIMTHAW, FLUID_ACID_FLOWING, FLUID_LAVA_STILL),
+    ] {
+        for face in Direction::ALL {
+            for adjacent in [product, product + 1] {
+                for opposite in [AIR, FLUID_WATER_STILL, blocker, product] {
+                    sim.world.set_block(ORIGIN, id, 0);
+                    sim.world.set_block(ORIGIN.offset(face), adjacent, 0);
+                    sim.world
+                        .set_block(ORIGIN.offset(face.opposite()), opposite, 0);
+                    sim.scheduled_update(ORIGIN, id, &mut Vec::new());
+                    let expected = if opposite == AIR || opposite == product {
+                        product
+                    } else {
+                        id
+                    };
+                    assert_eq!(block(&sim, ORIGIN), (expected, 0));
+                    if expected == product {
+                        assert_eq!(sim.world.block(ORIGIN.offset(face)), product);
+                        assert!(sim.scheduled_deadline(ORIGIN, product).is_some());
+                    }
+                    sim.world.set_block(ORIGIN.offset(face), AIR, 0);
+                    sim.world.set_block(ORIGIN.offset(face.opposite()), AIR, 0);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn magma_and_brimthaw_schedule_once_but_draw_both_delays() {
+    for id in [MAGMA, BRIMTHAW] {
+        let mut sim = scene(WorldType::Empty);
+        sim.world.set_block(ORIGIN, id, 0);
+        let mut rng = sim.drop_rng.clone();
+        let first = 20 + rng.next_int_bounded(5) - rng.next_int_bounded(5);
+        sim.neighbor_changed(ORIGIN, ORIGIN, 100);
+        sim.neighbor_changed(ORIGIN.offset(Direction::North), ORIGIN, 101);
+        rng.next_int_bounded(5);
+        rng.next_int_bounded(5);
+        assert_eq!(sim.scheduled_deadline(ORIGIN, id), Some(100 + first as u64));
+        assert_eq!(sim.drop_rng.next_int(), rng.next_int());
+    }
+}

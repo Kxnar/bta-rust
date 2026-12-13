@@ -193,6 +193,21 @@ impl Sim {
             self.progress.unlocked.remove(id);
         }
     }
+    pub(super) fn record_encounter(&mut self, dispatcher: &str) {
+        let key = format!("minecraft:encounter_{}", dispatcher.replace(':', "_"));
+        self.count_stat(&key, 1);
+    }
+
+    pub(super) fn record_contacts(&mut self) {
+        if self.player.health > 0 && !self.player.dead {
+            let contacts = self.entities.player_contacts(self.player.bounds());
+            self.player.encounters.extend(contacts);
+        }
+        while let Some(key) = self.player.encounters.pop() {
+            self.record_encounter(key);
+        }
+    }
+
     pub(super) fn count_stat(&mut self, key: &str, n: i64) {
         if n <= 0 {
             return;

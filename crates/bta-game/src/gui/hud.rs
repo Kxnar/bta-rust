@@ -244,7 +244,7 @@ pub(super) fn draw_hud(
     } else if alpha > 0.0
         && let Some(it) = sim.displayed_item()
     {
-        let name = stack_name(ctx.assets, it.id, it.meta);
+        let name = stack_name(ctx.assets, it);
         let [x, y, w, _] = bounds(Part::HeldName);
         let a = (alpha.clamp(0.0, 1.0) * 255.0) as u8;
         ui.centered(x + w / 2.0, y, &name, [255, 255, 255, a]);
@@ -542,9 +542,15 @@ pub(super) fn draw_f3(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
         let id = block.id;
         target.gap();
         target.line("Looking at:");
-        target.line(stack_name(ctx.assets, id, i16::from(meta)));
-        let key = super::stack_key(ctx.assets, id, i16::from(meta))
-            .map_or_else(|| block.translation_key.clone(), |(key, _)| key);
+        target.line(stack_name(
+            ctx.assets,
+            bta_world::ItemStack::with_meta(id, 1, i16::from(meta)),
+        ));
+        let key = super::stack_key(
+            ctx.assets,
+            bta_world::ItemStack::with_meta(id, 1, i16::from(meta)),
+        )
+        .map_or_else(|| block.translation_key.clone(), |(key, _)| key);
         target.line(key);
         target.line(format!("{} [{id}:{meta}]", block.namespace_id));
         if compass {

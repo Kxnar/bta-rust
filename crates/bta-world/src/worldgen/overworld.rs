@@ -37,7 +37,7 @@ pub(super) struct Overworld {
     scale: Stack,
     depth: Stack,
     rivers: [Stack; 2],
-    climate: Climate,
+    pub(super) climate: Climate,
     classic: Option<super::classic::Classic>,
     cave_surface_biomes: [i8; 256],
     floes: ice::Floes,

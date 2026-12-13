@@ -83,14 +83,14 @@ pub(crate) enum BlastSource {
     World,
     Player,
     /// A mob, or a projectile a mob fired (`doMobGriefing`).
-    Mob,
+    Mob(Option<MobSpecies>),
 }
 impl BlastSource {
-    pub(crate) fn of_owner(owner: Option<u64>) -> Self {
+    pub(crate) fn of_owner(owner: Option<u64>, species: Option<MobSpecies>) -> Self {
         match owner {
             None => Self::World,
             Some(0) => Self::Player,
-            Some(_) => Self::Mob,
+            Some(_) => Self::Mob(species),
         }
     }
 }
@@ -116,6 +116,18 @@ pub(crate) struct MobEnv {
     pub weather_power: f32,
     pub has_sky: bool,
     pub nether: bool,
+}
+#[cfg(test)]
+impl Default for MobEnv {
+    fn default() -> Self {
+        Self {
+            sky_darkness: 0,
+            weather: Weather::Clear,
+            weather_power: 0.,
+            has_sky: true,
+            nether: false,
+        }
+    }
 }
 impl MobEnv {
     /// `World.isDaytime`.
@@ -294,11 +306,7 @@ impl Entities {
                     if !world.has_chunk(crate::sim::column(e.state.position)) {
                         continue;
                     }
-                    let height = {
-                        let b = e.$bounds();
-                        b.max_y - b.min_y
-                    };
-                    if e.base_tick(world, env, mob, height, &mut self.sounds) {
+                    if e.base_tick(world, env, mob, e.$bounds(), &mut self.sounds) {
                         deaths.push((mob, e.death_drops(mob)));
                     }
                     shed.append(&mut e.shed);
@@ -350,9 +358,10 @@ impl<K> Entity<K> {
         world: &World,
         env: &MobEnv,
         mob: MobSpecies,
-        height: f64,
+        body: Aabb,
         sounds: &mut Vec<EntitySound>,
     ) -> bool {
+        let height = body.max_y - body.min_y;
         if mob == MobSpecies::ZombiePigman {
             self.pigman_grunt(sounds);
         }
@@ -372,7 +381,13 @@ impl<K> Entity<K> {
             }
         }
         // Entity.checkOnWater: water puts the mob out.
-        if self.was_in_water == Some(true) {
+        let hot = world.generator.world_type.is_hot();
+        let wet = if hot {
+            crate::player::liquid::water_contact(world, body, false).0
+        } else {
+            self.was_in_water == Some(true)
+        };
+        if wet {
             self.fire = 0;
             self.fall_distance = 0.;
         }
@@ -386,6 +401,24 @@ impl<K> Entity<K> {
                 }
                 self.fire -= 1;
             }
+        }
+        let (lava, acid) = crate::player::liquid::damaging_liquids(world, body);
+        if !mob.fire_immune() && lava {
+            died |=
+                self.hit(mob, Hurt::environment(4, Some(DamageType::Fire)), sounds) == Some(true);
+            self.fire = 600;
+        }
+        if hot && wet && !matches!(mob, MobSpecies::Ghast | MobSpecies::ZombiePigman) {
+            died |=
+                self.hit(mob, Hurt::environment(1, Some(DamageType::Fire)), sounds) == Some(true);
+        }
+        if self.exposure.tick(acid) && !self.dying() {
+            died |= self.hit(mob, Hurt::environment(4, None), sounds) == Some(true);
+        }
+        let head =
+            self.state.position + DVec3::Y * f64::from(height as f32 * mob.head_scale() as f32);
+        if !self.dying() && crate::player::head_in_wall(world, head, mob.properties().width) {
+            died |= self.hit(mob, Hurt::environment(1, None), sounds) == Some(true);
         }
         let under = !self.dying() && self.head_under_water(world, mob, height);
         if mob == MobSpecies::Squid {
@@ -513,15 +546,24 @@ impl<K> Entity<K> {
         } else if dy < 0. {
             self.fall_distance -= dy as f32;
         }
-        // Not in fire or lava: `remainingFireTicks = -fireImmuneTicks` once out. Rain is
-        // checked at the start of the next living tick, which has the weather.
-        if wet && self.fire > 0 {
-            self.put_out_fire();
+        self.block_effects(world, moved, wet);
+    }
+
+    pub(super) fn block_effects(&mut self, world: &World, moved: Aabb, wet: bool) {
+        self.contacts = crate::physics::mob_contacts(world, moved);
+        self.stuck_in_spikes |= self.contacts.spikes;
+        if self.contacts.burning {
+            if !wet {
+                self.fire += 1;
+                if self.fire == 0 {
+                    self.fire = 300;
+                }
+            }
         } else if self.fire <= 0 {
             self.fire = -1;
         }
-        if crate::physics::touches_cactus(world, moved) {
-            self.pending_cactus = true;
+        if wet && self.fire > 0 {
+            self.put_out_fire();
         }
     }
     /// `Entity.move`: water or rain puts a burning entity out with `random.fizz`.
@@ -530,7 +572,7 @@ impl<K> Entity<K> {
         self.pending_fizz = Some(pitch);
         self.fire = -1;
     }
-    /// Apply the fall and cactus hurts recorded during this tick's move.
+    /// Apply the fall and block contact damage recorded during this tick’s move.
     pub(super) fn apply_move_damage(
         &mut self,
         mob: MobSpecies,
@@ -551,9 +593,22 @@ impl<K> Entity<K> {
             died |= self.hit(mob, Hurt::environment(fall, Some(DamageType::Fall)), sounds)
                 == Some(true);
         }
-        if std::mem::take(&mut self.pending_cactus) {
+        let contacts = std::mem::take(&mut self.contacts);
+        if contacts.spikes && self.exposure.phase.is_multiple_of(10) {
+            died |= self.hit(mob, Hurt::environment(2, None), sounds) == Some(true);
+        }
+        if contacts.cactus {
             died |=
                 self.hit(mob, Hurt::environment(1, Some(DamageType::Combat)), sounds) == Some(true);
+        }
+        if contacts.hot_surface && !mob.fire_immune() {
+            died |=
+                self.hit(mob, Hurt::environment(1, Some(DamageType::Fire)), sounds) == Some(true);
+            self.fire = 300;
+        }
+        if contacts.burning && !mob.fire_immune() {
+            died |=
+                self.hit(mob, Hurt::environment(1, Some(DamageType::Fire)), sounds) == Some(true);
         }
         died
     }
@@ -674,6 +729,87 @@ mod tests {
         assert_eq!(health(&mobs, cow), 8);
         assert_eq!(health(&mobs, squid), 8);
         assert_eq!(health(&mobs, swimmer), 10);
+    }
+
+    // HAZ-02/03: hot water hurts ordinary mobs, lava also starts a fire timer.
+    #[test]
+    fn hazard_mob_water_and_lava() {
+        for (fluid, hp, fire) in [
+            (crate::ids::FLUID_WATER_STILL, 9, 0),
+            (crate::ids::FLUID_LAVA_STILL, 6, 600),
+        ] {
+            let mut world = flat();
+            world.generator.world_type = WorldType::OverworldHell;
+            world.set_block(BlockPos { x: 5, y: 7, z: 5 }, fluid, 0);
+            let mut mobs = Entities::default();
+            let pos = DVec3::new(5.5, 7., 5.5);
+            let cow = spawn(&mut mobs, MobSpecies::Cow, pos);
+            let ghast = spawn(&mut mobs, MobSpecies::Ghast, pos);
+            let before = health(&mobs, ghast);
+            mobs.living_tick(&world, &env(0, Weather::Clear));
+            assert_eq!(health(&mobs, cow), hp);
+            assert_eq!(mobs.list[0].fire, fire);
+            assert_eq!(health(&mobs, ghast), before);
+            assert_eq!(mobs.extra[0].fire, 0);
+        }
+    }
+
+    // HAZ-01: the center is clear but a corner of the head is in stone.
+    #[test]
+    fn hazard_cow_suffocates_at_wall_edge() {
+        let mut world = flat();
+        world.set_block(BlockPos { x: 6, y: 8, z: 5 }, crate::ids::STONE, 0);
+        let mut mobs = Entities::default();
+        let cow = spawn(&mut mobs, MobSpecies::Cow, DVec3::new(5.8, 7., 5.5));
+        let clear = spawn(&mut mobs, MobSpecies::Cow, DVec3::new(5.5, 7., 5.5));
+        mobs.living_tick(&world, &env(0, Weather::Clear));
+        assert_eq!(health(&mobs, cow), 9);
+        assert_eq!(health(&mobs, clear), 10);
+    }
+
+    // HAZ-03/04: pinned MobCow.baseTick followed by move(0, 0, 0).
+    #[test]
+    fn hazard_mob_contact_trace() {
+        for (id, meta, expected, fire, trapped) in [
+            (550, 0, [10, 10, 8, 8, 6], -1, true),
+            (550, 1, [10; 5], -1, false),
+            (630, 0, [9, 9, 9, 8, 8], 1, false),
+            (1063, 0, [10, 10, 10, 10, 6], -1, false),
+            (273, 0, [6, 6, 5, 2, 1], 601, false),
+        ] {
+            let mut world = flat();
+            for x in 6..=10 {
+                for z in 6..=10 {
+                    for y in 11..=12 {
+                        world.set_block(BlockPos { x, y, z }, id, meta);
+                    }
+                }
+            }
+            let mut mobs = Entities::default();
+            let cow = spawn(&mut mobs, MobSpecies::Cow, DVec3::new(8.5, 11.1, 8.5));
+            for t in 1..=20 {
+                mobs.living_tick(&world, &env(0, Weather::Clear));
+                let e = &mut mobs.list[0];
+                let _ = e.spike_motion();
+                e.entity_move_effects(&world, e.bounds(), 0.);
+                mobs.mob_feedback(&world, &RegistryBundle::default(), &mut Vec::new());
+                if let Some(index) = [1, 9, 10, 19, 20].iter().position(|&tick| tick == t) {
+                    assert_eq!(
+                        health(&mobs, cow),
+                        expected[index],
+                        "block {id}:{meta}, tick {t}"
+                    );
+                    assert_eq!(mobs.list[0].fire, fire, "block {id}:{meta}, tick {t}");
+                    assert_eq!(mobs.list[0].stuck_in_spikes, trapped);
+                }
+            }
+            if trapped {
+                let e = &mut mobs.list[0];
+                e.velocity = DVec3::new(0.4, 0.1, -0.4);
+                assert_eq!(e.spike_motion(), DVec3::new(0.1, 0.1, -0.1));
+                assert_eq!(e.velocity, DVec3::ZERO);
+            }
+        }
     }
 
     /// AI-06: cactus contact hurts mobs through Entity.move's collision callback.

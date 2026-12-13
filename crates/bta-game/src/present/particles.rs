@@ -44,7 +44,12 @@ pub(crate) enum ParticleQuality {
 
 /// Owns every live particle of a session.
 pub(crate) struct ParticleSystem {
+    // ParticleEngine.WORLD_TEXTURE. All currently represented ParticleKind
+    // variants use this layer, including block debris, smoke and flames.
+    // Java reserves its separate entity list for footsteps, pickup animations
+    // and rubyglass lightning.
     live: Vec<Live>,
+    eviction_rng: JavaRandom,
     rng: JavaRandom,
     /// `GameSettings.PARTICLES_CAP`.
     cap: usize,
@@ -61,6 +66,7 @@ impl ParticleSystem {
     pub(crate) fn new(seed: i64) -> Self {
         Self {
             live: Vec::with_capacity(512),
+            eviction_rng: JavaRandom::new(seed),
             rng: JavaRandom::new(seed),
             cap: MAX_PARTICLES,
             quality: ParticleQuality::All,
@@ -73,8 +79,6 @@ impl ParticleSystem {
         if quality == ParticleQuality::None {
             self.live.clear();
         }
-        let excess = self.live.len().saturating_sub(self.cap);
-        self.live.drain(..excess);
     }
 
     pub(crate) fn rain_splash_level(&self, level: f32) -> f32 {
@@ -129,8 +133,11 @@ impl ParticleSystem {
         if self.quality == ParticleQuality::None {
             return;
         }
+        // ParticleEngine.add evicts exactly one existing particle from this
+        // layer, even if the user just lowered the cap below the live count.
         if self.live.len() >= self.cap {
-            self.live.remove(0);
+            let victim = self.eviction_rng.next_int_bounded(self.live.len() as i32);
+            self.live.remove(victim as usize);
         }
         self.live.push(p);
     }
@@ -267,19 +274,54 @@ impl ParticleSystem {
 
     /// `ParticleSmoke` (`scale` 1 = small, 2.5 = large).
     pub(crate) fn smoke(&mut self, p: DVec3, scale: f32) {
+        self.spawn_smoke(p, DVec3::ZERO, scale, false, false);
+    }
+
+    fn vent_smoke(&mut self, p: DVec3, lift: f64, large: bool, bright: bool) {
+        self.spawn_smoke(
+            p,
+            DVec3::Y * lift,
+            if large { 2.5 } else { 1. },
+            large,
+            bright,
+        );
+    }
+
+    fn spawn_smoke(&mut self, p: DVec3, initial: DVec3, scale: f32, vent: bool, bright: bool) {
+        let velocity = self.jittered(DVec3::ZERO) * 0.1 + initial;
         let kind = if scale > 1.5 {
             ParticleKind::LargeSmoke
         } else {
             ParticleKind::Smoke
         };
-        let mut l = self.base(kind, p, DVec3::ZERO);
-        l.vel = DVec3::new(self.spread(0.01), self.rand() * 0.02, self.spread(0.01));
-        let gray = (self.rand() * 0.3) as f32;
-        l.color = [gray, gray, gray, 1.0];
-        l.size = l.size * 0.75 * scale;
-        l.max_age = ((8.0 / (self.rand() * 0.8 + 0.2)) * f64::from(scale)) as u32;
-        l.gravity = -0.004;
-        self.push(l);
+        let mut smoke = self.base(kind, p, velocity);
+        let gray = if bright {
+            1. - self.rand() * 0.2
+        } else {
+            self.rand() * 0.3
+        } as f32;
+        smoke.color = [gray, gray, gray, 1.];
+        smoke.size *= if vent { scale } else { 0.75 * scale };
+        // ParticleSmoke and ParticleVentSmoke truncate both factors separately.
+        let lifetime = if vent { 20. } else { 8. };
+        smoke.max_age = (lifetime / (self.rand() * 0.8 + 0.2)) as u32 * scale as u32;
+        smoke.gravity = -0.004;
+        self.push(smoke);
+    }
+
+    pub(crate) fn vent_plume(&mut self, p: DVec3, charged: bool) {
+        self.vent_smoke(p, 0.005, true, true);
+        if charged {
+            for _ in 0..4 {
+                self.vent_smoke(p, 0.005, true, false);
+                let offset = DVec3::new(
+                    f64::from(self.rng.next_float()) - 0.5,
+                    0.,
+                    f64::from(self.rng.next_float()) - 0.5,
+                );
+                self.vent_smoke(p + offset, 0.005, false, true);
+            }
+        }
     }
 
     pub(crate) fn redstone_dust(&mut self, pos: DVec3) {
@@ -322,13 +364,21 @@ impl ParticleSystem {
 
     /// `ParticleBubble`: rises and pops at the water surface.
     pub(crate) fn bubble(&mut self, p: DVec3) {
-        let mut l = self.base(ParticleKind::Bubble, p, DVec3::ZERO);
-        l.vel = DVec3::new(self.spread(0.02), self.rand() * 0.02, self.spread(0.02));
-        l.gravity = -0.002;
-        l.size = ((self.rand() * 0.6 + 0.2) * 0.1) as f32;
-        l.max_age = (8.0 / (self.rand() * 0.8 + 0.2)) as u32;
-        l.collide = false;
-        self.push(l);
+        self.bubble_with_velocity(p, DVec3::ZERO);
+    }
+
+    fn bubble_with_velocity(&mut self, p: DVec3, initial: DVec3) {
+        let mut bubble = self.base(ParticleKind::Bubble, p, DVec3::ZERO);
+        let spread = f64::from(0.02_f32);
+        bubble.vel = initial * 0.2
+            + DVec3::new(
+                self.spread(spread),
+                self.spread(spread),
+                self.spread(spread),
+            );
+        bubble.gravity = -0.002;
+        bubble.size *= self.rng.next_float() * 0.6 + 0.2;
+        self.push(bubble);
     }
 
     /// `ParticlePortal`: spirals from a random offset back into the portal block.
@@ -459,8 +509,21 @@ impl ParticleSystem {
         let p = e.position;
         match e.kind {
             K::BlockBreak { .. } => {}
+            K::VentSmoke { lift } => self.vent_smoke(p, lift, true, true),
+            K::VentFlame { velocity } => {
+                let vel = self.jittered(velocity) * 0.01 + velocity;
+                let mut flame = self.base(ParticleKind::Flame, p, vel);
+                for axis in 0..3 {
+                    flame.pos[axis] +=
+                        f64::from((self.rng.next_float() - self.rng.next_float()) * 0.05);
+                }
+                flame.max_age = (8.0 / (self.rand() * 0.8 + 0.2)) as u32 + 4;
+                flame.collide = false;
+                self.push(flame);
+            }
             K::Flame => self.flame(p),
             K::Smoke => self.smoke(p, 1.0),
+            K::DirectionalSmoke { velocity } => self.spawn_smoke(p, velocity, 1., false, false),
             K::LargeSmoke => self.smoke(p, 2.5),
             K::RedstoneDust => self.redstone_dust(p),
             K::AshMote => self.ash_mote(p, DVec3::ZERO),
@@ -474,6 +537,19 @@ impl ParticleSystem {
                 puff.max_age = (16. / (self.rand() * 0.8 + 0.2)) as u32 + 3;
                 puff.gravity = -0.004;
                 self.push(puff);
+            }
+            K::FishingBubble { velocity } => self.bubble_with_velocity(p, velocity),
+            K::FishingSplash { velocity } => {
+                let mut splash = self.base(ParticleKind::Splash, p, DVec3::ZERO);
+                if velocity.y == 0. && (velocity.x != 0. || velocity.z != 0.) {
+                    splash.vel = velocity + DVec3::Y * 0.1;
+                } else {
+                    splash.vel *= 0.3;
+                    splash.vel.y = self.rand() * 0.2 + 0.1;
+                }
+                splash.max_age = (8.0 / (self.rand() * 0.8 + 0.2)) as u32;
+                splash.gravity = 0.04;
+                self.push(splash);
             }
             K::Splash => {
                 for _ in 0..8 {
@@ -509,11 +585,6 @@ impl ParticleSystem {
             let id = world.block(BlockPos::from_coords(p.to_array()));
             id != 0 && world.blocks.is_collidable(id) && !world.blocks.is_liquid(id)
         };
-        let water = |p: DVec3| {
-            world
-                .blocks
-                .is_liquid(world.block(BlockPos::from_coords(p.to_array())))
-        };
         self.live.retain_mut(|l| {
             l.prev = l.pos;
             l.age += 1;
@@ -526,10 +597,25 @@ impl ParticleSystem {
                 l.vel.z *= 0.9;
                 return true;
             }
-            if matches!(l.kind, ParticleKind::RedstoneDust { .. }) {
+            if l.kind == ParticleKind::Bubble {
+                l.vel.y -= l.gravity;
+                move_particle(l, world);
+                l.vel *= 0.85;
+                let block = world.block(BlockPos::from_coords(l.pos.to_array()));
+                return l.age <= l.max_age
+                    && matches!(
+                        block,
+                        bta_world::ids::FLUID_WATER_FLOWING | bta_world::ids::FLUID_WATER_STILL
+                    );
+            }
+            if matches!(
+                l.kind,
+                ParticleKind::RedstoneDust { .. } | ParticleKind::Smoke | ParticleKind::LargeSmoke
+            ) {
                 if l.age > l.max_age {
                     return false;
                 }
+                l.vel.y -= l.gravity;
                 move_particle(l, world);
                 if l.pos.y == l.prev.y {
                     l.vel.x *= 1.1;
@@ -547,9 +633,6 @@ impl ParticleSystem {
                 let k = 1.0 - (-t + t * t * 2.0);
                 l.pos = origin + offset * k + DVec3::new(0.0, 1.0 - t, 0.0);
                 return true;
-            }
-            if l.kind == ParticleKind::Bubble && !water(l.pos) {
-                return false;
             }
             l.vel.y -= l.gravity;
             let next = l.pos + l.vel;
@@ -782,6 +865,106 @@ mod tests {
     }
 
     #[test]
+    fn bubble_checks_the_destination_material_after_moving() {
+        use bta_world::ids::{FLUID_LAVA_STILL, FLUID_WATER_FLOWING, FLUID_WATER_STILL};
+        let mut world = World::new(534, WorldType::Empty);
+        world
+            .ensure_chunk(bta_world::ChunkPos { x: 0, z: 0 })
+            .unwrap();
+        world.set_block(BlockPos { x: 8, y: 20, z: 8 }, FLUID_WATER_STILL, 0);
+        for (above, alive) in [
+            (0, false),
+            (FLUID_LAVA_STILL, false),
+            (1063, false),
+            (FLUID_WATER_FLOWING, true),
+            (FLUID_WATER_STILL, true),
+        ] {
+            world.set_block(BlockPos { x: 8, y: 21, z: 8 }, above, 0);
+            let mut ps = ParticleSystem::new(0);
+            ps.bubble(DVec3::new(8.5, 20.95, 8.5));
+            ps.live[0].vel = DVec3::Y * 0.05;
+            ps.tick(&world);
+            assert_eq!(ps.len(), usize::from(alive), "above={above}");
+            if alive {
+                assert!((ps.live[0].pos.y - 21.002).abs() < 1e-12);
+                assert!((ps.live[0].vel.y - 0.0442).abs() < 1e-12);
+            }
+        }
+    }
+
+    #[test]
+    fn java_smoke_and_bubble_last_tick() {
+        let mut world = World::new(534, WorldType::Empty);
+        world
+            .ensure_chunk(bta_world::ChunkPos { x: 0, z: 0 })
+            .unwrap();
+        world.set_block(
+            BlockPos { x: 8, y: 100, z: 8 },
+            bta_world::ids::FLUID_WATER_STILL,
+            0,
+        );
+        let mut ps = ParticleSystem::new(0);
+        let pos = DVec3::new(8.5, 100., 8.5);
+        ps.bubble(pos);
+        ps.smoke(pos, 1.);
+        ps.smoke(pos, 2.5);
+        for p in &mut ps.live {
+            p.max_age = 2;
+            p.vel = DVec3::Y * 0.05;
+        }
+        ps.tick(&world);
+        ps.tick(&world);
+        assert_eq!(ps.len(), 3);
+        for (p, (y, vy)) in ps.live.iter().zip([
+            (100.0982, 0.03927),
+            (100.10984, 0.0536064),
+            (100.10984, 0.0536064),
+        ]) {
+            assert!((p.pos.y - y).abs() < 1e-12);
+            assert!((p.vel.y - vy).abs() < 1e-12);
+        }
+        ps.tick(&world);
+        assert_eq!(ps.len(), 0);
+    }
+
+    #[test]
+    fn smoke_truncates_before_scaling_and_preserves_directed_velocity() {
+        use bta_world::sim::{ParticleEvent, ParticleKind as K};
+        let mut ps = ParticleSystem::new(0);
+        let mut large = ParticleSystem::new(0);
+        for _ in 0..1024 {
+            ps.smoke(DVec3::ZERO, 1.);
+            large.smoke(DVec3::ZERO, 2.5);
+            let small = ps.live.last().unwrap();
+            let big = large.live.last().unwrap();
+            assert_eq!(big.max_age, 2 * small.max_age);
+            assert!((16..=78).contains(&big.max_age));
+        }
+        let velocity = DVec3::new(-0.3, 0.05, 0.1);
+        ps.world_event(&ParticleEvent {
+            position: DVec3::ZERO,
+            kind: K::DirectionalSmoke { velocity },
+        });
+        large.smoke(DVec3::ZERO, 1.);
+        let directed = ps.live.last().unwrap();
+        let still = large.live.last().unwrap();
+        assert_eq!(directed.kind, ParticleKind::Smoke);
+        assert_eq!(directed.vel, still.vel + velocity);
+    }
+
+    #[test]
+    fn cap_uses_java_random_removal_and_preserves_survivor_order() {
+        let mut ps = ParticleSystem::new(1);
+        ps.set_options(5, ParticleQuality::All);
+        for i in 100..108 {
+            ps.smoke(DVec3::Y * f64::from(i), 1.);
+        }
+        // Random(1).nextInt(5) gives 0, 3 and 2.
+        let ys: Vec<_> = ps.live.iter().map(|p| p.pos.y as i32).collect();
+        assert_eq!(ys, [101, 102, 105, 106, 107]);
+    }
+
+    #[test]
     fn particle_cap_and_quality_none_limit_spawns() {
         let mut ps = ParticleSystem::new(1);
         ps.set_options(500, ParticleQuality::All);
@@ -790,7 +973,8 @@ mod tests {
         }
         assert_eq!(ps.len(), 500);
         ps.set_options(100, ParticleQuality::All);
-        assert_eq!(ps.len(), 100);
+        ps.flame(DVec3::ZERO);
+        assert_eq!(ps.len(), 500);
         ps.set_options(500, ParticleQuality::None);
         assert_eq!(ps.len(), 0);
         ps.flame(DVec3::new(0.5, 100.0, 0.5));
@@ -821,6 +1005,26 @@ mod tests {
             };
             assert_eq!(particle.color[0] == 0.6, face == Direction::Down);
         }
+    }
+
+    #[test]
+    fn vent_eruption_preserves_directed_motion_and_smoke_lifetime() {
+        use bta_world::sim::{ParticleEvent, ParticleKind as K};
+        let mut ps = ParticleSystem::new(5);
+        let velocity = DVec3::new(0.2, 0.5, -0.15);
+        for kind in [K::VentSmoke { lift: 0.75 }, K::VentFlame { velocity }] {
+            ps.world_event(&ParticleEvent {
+                kind,
+                position: DVec3::ZERO,
+            });
+        }
+        let smoke = &ps.live[0];
+        assert!(smoke.kind == ParticleKind::LargeSmoke && smoke.collide);
+        assert!((40..=200).contains(&smoke.max_age));
+        assert!((0.8..=1.).contains(&smoke.color[0]));
+        assert!((smoke.vel.y - 0.75).abs() < 0.03);
+        assert!(!ps.live[1].collide);
+        assert!(ps.live[1].vel.distance(velocity) < 0.004);
     }
 
     #[test]

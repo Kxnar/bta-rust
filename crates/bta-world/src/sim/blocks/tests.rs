@@ -1122,3 +1122,693 @@ fn right_click_places_then_mounts_a_cart_and_trips_the_detector() {
     sim.step(Default::default()).unwrap();
     assert_eq!(sim.world.meta(p), 1);
 }
+
+// HAZ-10: contact sets the timer without dealing immediate damage.
+#[test]
+fn hazard_magmatic_boulder_ignites_player_and_pig() {
+    let (mut sim, pos) = fixture();
+    sim.world.ensure_chunk(pos.chunk()).unwrap();
+    sim.player.position = effects::center(pos);
+    sim.entities.spawn(
+        EntityKind::Passive(crate::entities::MobKind::Pig),
+        sim.player.position,
+        DVec3::ZERO,
+    );
+    for (block, fire) in [(AIR, 0), (1060, 100)] {
+        sim.world.set_block(pos, block, 0);
+        sim.player.tick(&sim.world, &InputFrame::default());
+        sim.entity_block_contacts();
+        assert_eq!(sim.player.health, 20);
+        assert_eq!(sim.player.fire_ticks, fire);
+        assert!(
+            sim.entities
+                .records()
+                .values()
+                .flatten()
+                .any(|tag| tag.get_short("Fire") == Some(fire as i16))
+        );
+    }
+}
+
+// HAZ-09: the lava cell is above the feet.
+#[test]
+fn hazard_lava_at_torso() {
+    let (mut sim, pos) = fixture();
+    sim.world.ensure_chunk(pos.chunk()).unwrap();
+    sim.player.position = effects::center(pos) - DVec3::Y * 0.5;
+    assert!(sim.world.set_block(
+        BlockPos {
+            y: pos.y + 1,
+            ..pos
+        },
+        FLUID_LAVA_STILL,
+        0
+    ));
+    sim.player.tick(&sim.world, &InputFrame::default());
+    assert_eq!(sim.player.health, 16);
+    assert!(sim.player.fire_ticks > 0);
+}
+
+// DROP-19: the removal callback rolls independently of the tool. The Java
+// seed-zero trace consumes split and velocity rolls between skeleton items.
+#[test]
+fn spawner_removal_keeps_species_loot_separate_from_silk_touch() {
+    for (mob, expected) in [
+        (
+            "minecraft:skeleton",
+            vec![
+                16390, 16390, 16480, 16480, 16390, 16480, 16390, 16480, 16480, 16390,
+            ],
+        ),
+        ("minecraft:zombie", vec![16504; 10]),
+        ("minecraft:zombie_armored", vec![16503; 10]),
+        ("minecraft:spider", vec![16415; 10]),
+        ("minecraft:snowman", vec![16460; 10]),
+        ("minecraft:pig", vec![]),
+        ("none", vec![]),
+    ] {
+        let (mut sim, pos) = fixture();
+        sim.world.ensure_chunk(pos.chunk()).unwrap();
+        sim.world.set_block(pos, MOB_SPAWNER, 0);
+        sim.world.set_container(
+            pos,
+            Container::MobSpawner {
+                entity_id: mob.into(),
+                delay: 20,
+            },
+        );
+        sim.drop_rng = bta_core::rng::JavaRandom::new(0);
+        sim.world.set_block(pos, MOB_SPAWNER, 1);
+        sim.react_to_changes(0);
+        assert_eq!(sim.entities.loaded_count(), 0);
+        sim.world.set_block(pos, AIR, 0);
+        sim.react_to_changes(0);
+        sim.react_to_changes(0);
+        let drops = sim
+            .entities
+            .render_states()
+            .filter_map(|e| match e.kind {
+                EntityKind::Dropped(stack) => {
+                    assert_eq!(stack.count, 1);
+                    Some(stack.id)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(drops, expected, "{mob}");
+        for (tool, block) in [(16385, None), (16413, Some(641))] {
+            let drops = inventory::mined_drops(
+                &sim.registry,
+                MOB_SPAWNER,
+                0,
+                Some(ItemStack::new(tool, 1)),
+                &mut sim.drop_rng,
+            );
+            assert_eq!(drops[0].map(|item| item.id), block);
+        }
+    }
+}
+
+// DROP-06: FlagData travels on one item, including its dyes and owner.
+#[test]
+fn mined_flag_retains_pattern_dyes_and_owner_when_placed_again() {
+    use bta_core::nbt::NbtTag as Tag;
+    let (mut sim, pos) = fixture();
+    sim.world.ensure_chunk(pos.chunk()).unwrap();
+    sim.world.set_block(pos, 712, 0);
+    let mut pixels = [0; 384];
+    pixels[0..4].copy_from_slice(&[3, 1, 0, 2]);
+    let colors = [Some(ItemStack::new(16486, 1)), None, None];
+    sim.world.set_container(
+        pos,
+        Container::Flag {
+            pixels,
+            colors,
+            flipped: false,
+        },
+    );
+    let Some(Tag::Compound(mut tile)) = sim.world.tile_tag(pos).cloned() else {
+        panic!("missing flag")
+    };
+    tile.insert("OwnerUUID_msb".into(), Tag::Long(13));
+    tile.insert("OwnerUUID_lsb".into(), Tag::Long(17));
+    sim.world.restore_tile(pos, Tag::Compound(tile));
+    sim.inventory.slots[0] = Some(ItemStack::new(16387, 1));
+    let mut events = Vec::new();
+    for tick in 0..1800 {
+        sim.mine(
+            RaycastHit {
+                pos,
+                face: Direction::Up,
+                distance: 1.,
+            },
+            tick == 0,
+            &mut events,
+        );
+        if sim.world.block(pos) == AIR {
+            break;
+        }
+    }
+    assert_eq!(sim.world.block(pos), AIR);
+    let drops = sim
+        .entities
+        .render_states()
+        .filter_map(|e| match e.kind {
+            EntityKind::Dropped(stack) => Some(stack),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(drops.len(), 1);
+    let stack = drops[0];
+    assert_eq!(stack.id, 16526);
+    let data = stack.data.get();
+    let flag = data["FlagData"].as_compound().unwrap();
+    assert!(!flag.contains_key("x"));
+    assert_eq!(flag.get("OwnerUUID_msb"), Some(&Tag::Long(13)));
+    let floor = pos.offset(Direction::Down);
+    sim.world.set_block(floor, STONE, 0);
+    sim.inventory.slots[0] = Some(stack);
+    sim.place_held_block(
+        RaycastHit {
+            pos: floor,
+            face: Direction::Up,
+            distance: 1.,
+        },
+        stack,
+        &mut events,
+    );
+    assert!(sim.screen.is_none());
+    assert!(sim.inventory.held().is_none());
+    let Some(Container::Flag {
+        pixels: actual,
+        colors: items,
+        flipped,
+    }) = sim.world.container(pos)
+    else {
+        panic!("missing placed flag")
+    };
+    assert_eq!(actual, pixels);
+    assert_eq!(items, colors);
+    assert!(!flipped);
+    assert_eq!(
+        sim.world.tile_tag(pos).unwrap().get_long("OwnerUUID_lsb"),
+        Some(17)
+    );
+}
+
+// BLOCK-30: copying transfers the pattern, not the source's dye inventory.
+#[test]
+fn copy_flag_preserves_dyes_and_refuses_to_overwrite_a_dyed_pattern() {
+    let (mut sim, pos) = fixture();
+    sim.world.set_block(pos, 712, 0);
+    let colors = [Some(ItemStack::new(16486, 1)), None, None];
+    sim.world.set_container(
+        pos,
+        Container::Flag {
+            pixels: [0; 384],
+            colors,
+            flipped: true,
+        },
+    );
+    let mut flag = ItemStack::new(16526, 1);
+    flag.data = sim.flag_item_data(pos).unwrap();
+    sim.inventory.slots[0] = Some(flag);
+    sim.world.set_container(
+        pos,
+        Container::Flag {
+            pixels: [2; 384],
+            colors: [None; 3],
+            flipped: false,
+        },
+    );
+    let hit = RaycastHit {
+        pos,
+        face: Direction::North,
+        distance: 2.,
+    };
+    let mut events = Vec::new();
+    assert!(sim.use_block(hit, &mut events));
+    assert_eq!(
+        events.pop(),
+        Some(SimEvent::StatusMessage {
+            key: "messages.flag.copied"
+        })
+    );
+    let copied = sim.inventory.held().unwrap();
+    assert_eq!(copied.flag_contents(), (true, true));
+    assert_eq!(copied.data.get()["FlagData"].get_byte("Flip"), Some(0));
+    sim.world.set_container(
+        pos,
+        Container::Flag {
+            pixels: [1; 384],
+            colors: [None; 3],
+            flipped: true,
+        },
+    );
+    assert!(!sim.use_block(hit, &mut events));
+    assert_eq!(
+        events.pop(),
+        Some(SimEvent::StatusMessage {
+            key: "messages.flag.overwrite"
+        })
+    );
+    assert_eq!(sim.inventory.held(), Some(copied));
+}
+
+// BLOCK-37: BlockLogicSponge.onPlacedByWorld, including the HOT overworld.
+#[test]
+fn sponge_drying_uses_world_tags_and_only_checks_on_placement() {
+    for world_type in [
+        WorldType::Empty,
+        WorldType::OverworldHell,
+        WorldType::Nether,
+        WorldType::NetherSkyblock,
+        WorldType::NetherBeta173,
+    ] {
+        for distance in [0, 1, 2] {
+            let (mut sim, pos) = fixture();
+            sim.world.generator.world_type = world_type;
+            let dries = world_type != WorldType::Empty || distance == 1;
+            if distance != 0 {
+                sim.world.set_block(
+                    BlockPos {
+                        x: pos.x + distance,
+                        ..pos
+                    },
+                    801,
+                    0,
+                );
+            }
+            sim.world.set_block(pos, SPONGE_WET, 0);
+            let mut expected = sim.drop_rng.clone();
+            sim.neighborhood_fluids(pos, false);
+            assert_eq!(sim.world.block(pos), if dries { 230 } else { SPONGE_WET });
+            if dries {
+                let pitch = 2.6 + (expected.next_float() - expected.next_float()) * 0.8;
+                let sound = sim.entities.sounds.last().unwrap();
+                assert_eq!(
+                    (sound.key, sound.volume, sound.pitch),
+                    ("random.fizz", 0.5, pitch)
+                );
+                assert_eq!(
+                    sim.particles
+                        .iter()
+                        .filter(|p| p.kind == ParticleKind::LargeSmoke)
+                        .count(),
+                    8
+                );
+            }
+            assert_eq!(sim.drop_rng.next_int(), expected.next_int());
+        }
+    }
+    let (mut sim, pos) = fixture();
+    sim.world.set_block(pos, SPONGE_WET, 0);
+    sim.react_to_changes(0);
+    sim.world.set_block(pos.offset(Direction::East), 801, 0);
+    sim.react_to_changes(0);
+    assert_eq!(sim.world.block(pos), SPONGE_WET);
+}
+
+// BLOCK-39: ConduitPlacement.java, yaw zero, clicked on a top face.
+#[test]
+fn conduit_placement_priorities_and_sneak_extension() {
+    use crate::redstone::CONDUIT;
+    for (mode, expected, below) in [
+        (0, 0, 0),
+        (1, 4, 0),
+        (2, 7, 0),
+        (3, 5, 0),
+        (4, 5, 0),
+        (5, 4, 32),
+    ] {
+        let (mut sim, pos) = fixture();
+        let floor = pos.offset(Direction::Down);
+        sim.world.set_block(
+            floor,
+            match mode {
+                0 => STONE,
+                5 => CONDUIT,
+                _ => NOTE_BLOCK,
+            },
+            0,
+        );
+        if (2..=4).contains(&mode) {
+            sim.world
+                .set_block(pos.offset(Direction::East), NOTE_BLOCK, 0);
+        }
+        if mode == 3 || mode == 4 {
+            sim.world.set_block(
+                pos.offset(Direction::South),
+                if mode == 3 { NOTE_BLOCK } else { REDSTONE_WIRE },
+                0,
+            );
+        }
+        let stack = ItemStack::new(CONDUIT, 2);
+        sim.inventory.slots[0] = Some(stack);
+        sim.player.position = DVec3::new(8.5, 14., 5.5);
+        sim.player.yaw = 0.;
+        sim.player.pitch = 0.;
+        sim.player.crouched = mode == 5;
+        sim.place_held_block(
+            RaycastHit {
+                pos: floor,
+                face: Direction::Up,
+                distance: 3.,
+            },
+            stack,
+            &mut Vec::new(),
+        );
+        assert_eq!(sim.world.block(pos), CONDUIT, "mode {mode}");
+        assert_eq!(
+            (sim.world.meta(pos), sim.world.meta(floor)),
+            (expected, below),
+            "mode {mode}"
+        );
+    }
+}
+
+#[test]
+fn conduit_inert_toggle_and_cap_edits_route_through_block_use() {
+    let (mut sim, pos) = fixture();
+    sim.world.set_block(pos, crate::redstone::CONDUIT, 0);
+    sim.inventory.slots[0] = None;
+    for (sneak, expected, handled) in [
+        (true, 240, true),
+        (false, 240, false),
+        (true, 0, true),
+        (false, 32, true),
+        (false, 0, true),
+    ] {
+        sim.player.crouched = sneak;
+        let mut events = Vec::new();
+        assert_eq!(
+            sim.use_block(
+                RaycastHit {
+                    pos,
+                    face: Direction::Up,
+                    distance: 2.
+                },
+                &mut events
+            ),
+            handled
+        );
+        assert_eq!(sim.world.meta(pos), expected);
+        assert_eq!(
+            events.len(),
+            if !handled {
+                0
+            } else if expected == 240 {
+                3
+            } else {
+                2
+            }
+        );
+    }
+}
+
+// MOVE-03: HotContact.java moves a player at the collision surface, then
+// immediately above the full cell as a negative control.
+#[test]
+fn contact_fire_uses_the_block_source_and_excludes_dropped_stacks() {
+    for (id, hp, timer, sulfuric) in [
+        (MAGMA, 19, 300, false),
+        (BRIMTHAW, 19, 300, true),
+        (BOULDER_MAGMATIC, 20, 100, false),
+        (BOULDER_SULFURIC, 20, 100, true),
+    ] {
+        let (mut sim, p) = fixture();
+        sim.world.ensure_chunk(p.chunk()).unwrap();
+        sim.world.set_block(p, id, 0);
+        for (height, contact) in [(0.875, true), (1., false)] {
+            let position = effects::center(p) + DVec3::Y * (height - 0.5);
+            sim.player = crate::Player::new(position);
+            sim.player.grounded = true;
+            sim.player.tick(&sim.world, &InputFrame::default());
+            assert_eq!(
+                sim.player.health,
+                if contact { hp } else { 20 },
+                "id {id} y {height}"
+            );
+            assert_eq!(
+                sim.player.fire_ticks,
+                if contact { timer } else { 0 },
+                "id {id} y {height}"
+            );
+            assert_eq!(sim.player.uses_sulfuric_fire_overlay(), contact && sulfuric);
+        }
+        if matches!(id, MAGMA | BRIMTHAW) {
+            sim.entities.spawn(
+                EntityKind::Dropped(ItemStack::new(STONE, 1)),
+                effects::center(p) + DVec3::Y * 0.5,
+                DVec3::ZERO,
+            );
+            for _ in 0..12 {
+                sim.entities
+                    .tick(&sim.world, DVec3::ZERO, &mut sim.inventory, &sim.registry);
+            }
+            assert_eq!(sim.entities.loaded_count(), 1);
+        }
+    }
+}
+
+#[test]
+fn placement_modes_follow_java_block_defaults_and_rotation_locks() {
+    let (mut sim, base) = fixture();
+    sim.world
+        .blocks
+        .palette
+        .extend([524, redstone::MATCHER, 160, 570]);
+    sim.world.ensure_chunk(base.chunk()).unwrap();
+    sim.world.set_block(base, STONE, 0);
+    let dest = base.offset(Direction::East);
+    sim.player.position = DVec3::new(8.5, 14.75 - 1.62, 5.5);
+    let hit = RaycastHit {
+        pos: base,
+        face: Direction::East,
+        distance: 0.,
+    };
+    // East face, upper half. Lock captures yaw and pitch before looking up.
+    for (id, expected) in [
+        (DISPENSER, [2, 2, 4, 2]),
+        (520, [130, 130, 132, 130]),
+        (524, [146, 146, 148, 146]),
+        (redstone::MATCHER, [1, 1, 2, 1]),
+        (SLAB_COBBLE_STONE, [2, 0, 2, 0]),
+        (160, [10, 2, 9, 2]),
+        (570, [11, 0, 11, 0]),
+    ] {
+        for (index, mode) in [
+            PlacementMode::Default,
+            PlacementMode::Facing,
+            PlacementMode::Side,
+            PlacementMode::Side,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            sim.placement_mode = mode;
+            sim.placement_rotation = (index == 3).then_some([0., 0.]);
+            sim.player.yaw = if index == 3 { 90. } else { 0. };
+            sim.player.pitch = if index == 3 { -60. } else { 0. };
+            sim.world.set_block(dest, AIR, 0);
+            let item = ItemStack::new(id, 1);
+            sim.inventory.slots[0] = Some(item);
+            sim.place_held_block(hit, item, &mut Vec::new());
+            assert_eq!(
+                (sim.world.block(dest), sim.world.meta(dest)),
+                (id, expected[index]),
+                "block {id}, case {index}"
+            );
+        }
+    }
+}
+
+#[test]
+fn statues_place_and_remove_both_halves_and_respect_rotation_lock() {
+    let (mut sim, floor) = fixture();
+    sim.world.set_block(floor, STONE, 0);
+    let base = floor.offset(Direction::Up);
+    let top = base.offset(Direction::Up);
+    sim.player.yaw = 33.;
+    for (item, id) in [(16543, 1010), (16574, 1081)] {
+        sim.world.blocks.palette.extend([id, id + 1]);
+        sim.placement_rotation = None;
+        sim.inventory.slots[0] = Some(ItemStack::new(item, 2));
+        sim.world.set_block(top, STONE, 0);
+        use_on(&mut sim, floor, Direction::Up);
+        assert_eq!(sim.world.block(base), AIR);
+        sim.world.set_block(top, AIR, 0);
+        use_on(&mut sim, floor, Direction::Up);
+        assert_eq!((sim.world.block(base), sim.world.block(top)), (id, id + 1));
+        assert_eq!((sim.world.meta(base), sim.world.meta(top)), (9, 9));
+        sim.world.set_block(top, AIR, 0);
+        assert_eq!(sim.world.block(base), AIR);
+        sim.placement_rotation = Some([33., 0.]);
+        use_on(&mut sim, floor, Direction::Up);
+        assert_eq!((sim.world.meta(base), sim.world.meta(top)), (8, 8));
+        sim.world.set_block(base, AIR, 0);
+        assert_eq!(sim.world.block(top), AIR);
+        assert!(sim.inventory.held().is_none());
+    }
+}
+
+#[test]
+fn slimeball_converts_only_the_exposed_face_or_normal_head() {
+    let (mut sim, p) = fixture();
+    let head = p.offset(Direction::East);
+    sim.world.set_block(p, 520, 133);
+    sim.inventory.slots[0] = Some(ItemStack::new(SLIMEBALL, 3));
+    use_on(&mut sim, p, Direction::Up);
+    assert_eq!(sim.world.block(p), 520);
+    use_on(&mut sim, p, Direction::East);
+    assert_eq!((sim.world.block(p), sim.world.meta(p)), (521, 141));
+    assert_eq!(sim.inventory.held().unwrap().count, 2);
+    sim.world.set_block(p, 520, 197);
+    sim.world.set_block(head, 522, 5);
+    sim.world.set_block(p.offset(Direction::West), 434, 0);
+    use_on(&mut sim, p, Direction::East);
+    assert_eq!(sim.world.block(p), 520);
+    use_on(&mut sim, head, Direction::Down);
+    assert_eq!((sim.world.block(p), sim.world.meta(p)), (521, 197));
+    assert_eq!(sim.world.meta(head), 13);
+    assert_eq!(sim.inventory.held().unwrap().count, 1);
+    sim.world.set_block(head, AIR, 0);
+    assert_eq!(sim.world.block(p), AIR);
+}
+
+#[test]
+fn piston_removal_checks_type_direction_and_legacy_format() {
+    let (mut sim, p) = fixture();
+    let head = p.offset(Direction::East);
+    for (base, meta, part, data) in [(520, 197, 522, 5), (521, 13, 522, 13), (524, 213, 525, 21)] {
+        for removed in [p, head] {
+            sim.world.set_block(p, base, meta);
+            sim.world.set_block(head, part, data);
+            sim.world.set_block(removed, AIR, 0);
+            assert_eq!((sim.world.block(p), sim.world.block(head)), (AIR, AIR));
+        }
+    }
+    for meta in [4, 13] {
+        sim.world.set_block(p, 520, 197);
+        sim.world.set_block(head, 522, meta);
+        sim.world.set_block(p, AIR, 0);
+        assert_eq!(sim.world.block(head), 522);
+    }
+}
+
+#[test]
+fn pistons_break_signs_and_flags_and_crush_one_block_against_obsidian() {
+    for (block, meta, item) in [
+        (710, 0, 16451),
+        (714, 0xa3, 16549),
+        (712, 0, 16526),
+        (PLANKS_OAK, 0, PLANKS_OAK),
+    ] {
+        let (mut sim, p) = fixture();
+        let head = p.offset(Direction::East);
+        let wall = head.offset(Direction::East);
+        sim.world.set_block(p, 520, 133);
+        sim.world.set_block(p.offset(Direction::West), 434, 0);
+        sim.world.set_block(head, block, meta);
+        sim.world.set_block(wall, OBSIDIAN, 0);
+        sim.circuit_reactions(&mut [p].into(), 0);
+        assert_eq!(
+            (sim.world.block(head), sim.world.block(wall)),
+            (522, OBSIDIAN)
+        );
+        let stacks = drops(&sim);
+        assert_eq!(stacks.len(), 1);
+        assert_eq!(stacks[0].id, item);
+        assert_eq!(stacks[0].data.get().contains_key("FlagData"), block == 712);
+        if block == 714 {
+            assert_eq!(stacks[0].meta, 5);
+        }
+    }
+}
+
+#[test]
+fn steel_piston_flings_one_block_and_pushes_up_to_twenty_four() {
+    for n in [1, 24, 25] {
+        let (mut sim, p) = fixture();
+        let at = |i| BlockPos { x: p.x + i, ..p };
+        for i in 0..=n + 1 {
+            sim.world.ensure_chunk(at(i).chunk()).unwrap();
+        }
+        sim.world.set_block(p, 524, 149);
+        sim.world.set_block(at(-1), 434, 0);
+        for i in 1..=n {
+            sim.world.set_block(at(i), PLANKS_OAK, 0);
+        }
+        sim.circuit_reactions(&mut [p].into(), 0);
+        assert_eq!(
+            sim.world.block(at(1)),
+            if n <= 24 { 525 } else { PLANKS_OAK }
+        );
+        assert_eq!(
+            sim.world.block(at(n + 1)),
+            if n == 24 { PLANKS_OAK } else { AIR }
+        );
+        if n == 1 {
+            assert_eq!(
+                sim.extended_entities().next().unwrap().velocity,
+                DVec3::X * 2.
+            );
+        }
+    }
+}
+
+#[test]
+fn machine_breaks_rebuild_bucket_drops_but_chests_and_activators_keep_charges() {
+    for block in [
+        FURNACE_STONE_IDLE,
+        FURNACE_BLAST_IDLE,
+        TROMMEL_IDLE,
+        DISPENSER,
+        CHEST_PLANKS_OAK,
+        ACTIVATOR,
+    ] {
+        for charges in 1..=3 {
+            let (mut sim, pos) = fixture();
+            sim.player.set_creative(true);
+            sim.world.set_block(pos, block, 2);
+            let mut tile = sim.world.container(pos).unwrap();
+            let full = ItemStack::new(BUCKET_STEEL, 1)
+                .filled_bucket("minecraft:lava", charges)
+                .unwrap();
+            *tile.slot_mut(0, true).unwrap() = Some(full);
+            sim.world.set_container(pos, tile);
+            mine(&mut sim, pos);
+            let expected = if matches!(block, CHEST_PLANKS_OAK | ACTIVATOR) {
+                full
+            } else {
+                ItemStack::new(BUCKET_STEEL, 1)
+            };
+            assert_eq!(drops(&sim), [expected], "block {block} charges {charges}");
+        }
+    }
+}
+
+#[test]
+fn junction_retunes_only_on_a_signal_source_notification() {
+    let (mut sim, p) = fixture();
+    let south = p.offset(Direction::South);
+    for q in [
+        p,
+        p.offset(Direction::West),
+        p.offset(Direction::East),
+        south,
+    ] {
+        sim.world.set_block(q.offset(Direction::Down), STONE, 0);
+        sim.world.set_block(q, 540, 1);
+    }
+    sim.world.set_block(south, 540, 0);
+    sim.react_to_changes(0);
+    assert_eq!(sim.world.meta(p), 1);
+    sim.world.set_block(p.offset(Direction::Down), 434, 0);
+    sim.react_to_changes(1);
+    assert_eq!(sim.world.meta(p), 7);
+    sim.world.set_block(p.offset(Direction::Down), STONE, 0);
+    sim.world.set_block(south, 542, 0);
+    sim.react_to_changes(2);
+    assert_eq!(sim.world.meta(p), 6);
+}

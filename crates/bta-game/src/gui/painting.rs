@@ -141,7 +141,7 @@ impl GuiState {
         _ctx: &GuiContext<'_>,
         out: &mut Vec<Action>,
     ) {
-        ui.world_scrim();
+        // ScreenPaintingPicker renders directly over the world.
         self.painting.wheel(ui.input.scroll);
         let layout = picker_layout(
             ui.lw as i32,

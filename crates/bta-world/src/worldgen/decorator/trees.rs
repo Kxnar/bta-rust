@@ -149,7 +149,7 @@ fn branching(c: &mut Area, p: IVec3, t: &Tree, r: &mut JavaRandom) {
     };
     let trunk = (f64::from(h) * trunk_fraction) as i32;
     let count = (base + (f64::from(h) / density).powi(2)) as usize;
-    let layers = if c.world_type == crate::WorldType::OverworldBeta173 {
+    let layers = if !c.sapling_growth && c.world_type == crate::WorldType::OverworldBeta173 {
         4
     } else {
         5
@@ -284,12 +284,20 @@ fn grow(c: &mut Area, mut p: IVec3, mut t: Tree, r: &mut JavaRandom, height: i32
         None
     };
     let ground = get(c, p - IVec3::Y);
+    if c.sapling_growth
+        && ground == DIRT_SCORCHED_RICH
+        && matches!(t.crown, Pine | TallPine | Palm | Eucalyptus)
+    {
+        // This soil grows flowers but lacks BlockTags.GROWS_TREES.
+        return;
+    }
     if !(matches!(
         ground,
         GRASS | 201 | DIRT | GRASS_SCORCHED | DIRT_SCORCHED | DIRT_SCORCHED_RICH | MUD | MUD_BAKED
     ) || matches!(t.crown, Palm)
         && ground == SAND
-        && (-1..=1).any(|x| (-1..=1).any(|z| is_water(get(c, p + IVec3::new(x, -1, z))))))
+        && (c.sapling_growth
+            || (-1..=1).any(|x| (-1..=1).any(|z| is_water(get(c, p + IVec3::new(x, -1, z)))))))
     {
         return;
     }
@@ -661,19 +669,53 @@ pub(super) fn sapling(area: &mut Area, p: IVec3, id: u16, r: &mut JavaRandom, li
     let (log, leaf, h, crown) = match id {
         310 => (LOG_OAK, LEAVES_OAK, 4, Crown::Round),
         311 => (LOG_OAK, 291, 4, Crown::Round),
-        312 => (LOG_PINE, LEAVES_PINE, 6, Crown::Pine),
+        312 => {
+            // A planted pine tries the bushy feature, then the tall feature
+            // using the same Random if the first clearance check failed.
+            for crown in [Crown::Pine, Crown::TallPine] {
+                let height = if matches!(crown, Crown::Pine) {
+                    10 + r.next_int_bounded(2) + r.next_int_bounded(4)
+                } else {
+                    7 + r.next_int_bounded(5)
+                };
+                grow(
+                    area,
+                    p,
+                    Tree {
+                        log: LOG_PINE,
+                        leaf: LEAVES_PINE,
+                        height,
+                        crown,
+                        branch_rng: None,
+                    },
+                    r,
+                    limit,
+                );
+                if area.block(p) == LOG_PINE {
+                    break;
+                }
+            }
+            return;
+        }
         313 => (LOG_BIRCH, LEAVES_BIRCH, 5, Crown::Round),
         314 => (LOG_CHERRY, LEAVES_CHERRY, 4, Crown::Round),
-        315 => (LOG_EUCALYPTUS, LEAVES_EUCALYPTUS, 7, Crown::Eucalyptus),
+        315 => (LOG_EUCALYPTUS, LEAVES_EUCALYPTUS, 12, Crown::Eucalyptus),
         316 => (LOG_OAK, LEAVES_SHRUB, 1, Crown::Shrub),
         317 => (LOG_OAK_MOSSY, LEAVES_CACAO, 4, Crown::Round),
         318 => (LOG_THORN, LEAVES_THORN, 1, Crown::Thorn),
-        319 => (LOG_PALM, LEAVES_PALM, 5, Crown::Palm),
+        319 => {
+            // BlockLogicSaplingPalm disables the beach water check.
+            let height = if area.block(p - IVec3::Y) == SAND {
+                7
+            } else {
+                11
+            };
+            (LOG_PALM, LEAVES_PALM, height, Crown::Palm)
+        }
         _ => return,
     };
     let mut branch_rng = matches!(crown, Crown::Eucalyptus).then(|| JavaRandom::new(r.next_long()));
     let height = h + match crown {
-        Crown::Pine => r.next_int_bounded(2) + r.next_int_bounded(4),
         Crown::Eucalyptus => branch_rng.as_mut().unwrap().next_int_bounded(4),
         Crown::Round => r.next_int_bounded(3),
         _ => 0,

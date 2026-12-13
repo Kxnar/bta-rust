@@ -28,6 +28,38 @@ fn position(args: &[&str], base: DVec3) -> Option<DVec3> {
 }
 
 impl Sim {
+    // ArgumentTypeVector3d and DoubleCoordinate use the sender's feet as origin.
+    pub fn command_vector(&self, args: &[&str]) -> Option<[f64; 3]> {
+        Self::command_vector_from(args, self.player.position)
+    }
+
+    pub fn command_vector_from(args: &[&str], p: DVec3) -> Option<[f64; 3]> {
+        let [x, y, z] = args else { return None };
+        let coordinate = |token: &str, base: f64, suffix: bool| {
+            let delta = token.strip_prefix(['~', '#']);
+            if delta == Some("") {
+                return Some(base);
+            }
+            let mut number = delta.unwrap_or(token);
+            if suffix {
+                number = number.strip_suffix(['f', 'd']).unwrap_or(number);
+            }
+            if !number
+                .bytes()
+                .all(|c| c.is_ascii_digit() || matches!(c, b'.' | b'-'))
+            {
+                return None;
+            }
+            let value = number.parse::<f64>().ok()? + if delta.is_some() { base } else { 0. };
+            value.is_finite().then_some(value)
+        };
+        Some([
+            coordinate(x, p.x, true)?,
+            coordinate(y, p.y, true)?,
+            coordinate(z, p.z, false)?,
+        ])
+    }
+
     pub fn execute_command(&mut self, line: &str) -> Vec<String> {
         let words: Vec<_> = line
             .trim()
@@ -174,18 +206,14 @@ impl Sim {
                 Ok(format!("Filled {changed} blocks"))
             }
             ["gamemode", mode] => {
-                let creative = match *mode {
-                    "0" | "survival" | "s" => false,
-                    "1" | "creative" | "c" => true,
-                    _ => return Err("Expected survival or creative"),
-                };
-                self.player.set_creative(creative);
-                if !creative {
+                let mode = crate::Gamemode::from_argument(mode).ok_or("Invalid game mode")?;
+                self.player.gamemode = mode;
+                if !mode.has_player_flight() {
                     self.player.flying = false;
                 }
                 Ok(format!(
                     "Gamemode {}",
-                    if creative { "creative" } else { "survival" }
+                    mode.id().rsplit('/').next().unwrap()
                 ))
             }
             ["weather", name, rest @ ..] if rest.len() <= 1 => {
@@ -250,21 +278,47 @@ impl Sim {
                 self.world.set_block(p, id, m);
                 Ok(format!("Block {} at {} {} {}", id, p.x, p.y, p.z))
             }
-            ["summon", name, xyz @ ..] => {
-                let k = WorldEntityKind::from_key(name).ok_or("Unknown entity")?;
+            ["summon", name, args @ ..] => {
+                let k = WorldEntityKind::from_key(&name.to_ascii_lowercase())
+                    .ok_or("Unknown entity")?;
+                let (xyz, amount) = match args {
+                    [xyz @ .., count] if xyz.len() == 3 => {
+                        let count = count
+                            .parse::<u8>()
+                            .ok()
+                            .filter(|&n| n > 0 && !count.starts_with('+'))
+                            .ok_or("Expected an amount from 1 to 255")?;
+                        (xyz, Some(count))
+                    }
+                    _ => (args, None),
+                };
                 let p = if xyz.is_empty() {
                     self.player.position
                 } else {
-                    position(xyz, self.player.position).ok_or("Invalid position")?
+                    DVec3::from_array(self.command_vector(xyz).ok_or("Invalid position")?)
                 };
+                if p.abs().max_element() >= 30_000_000. {
+                    return Err("Invalid position");
+                }
                 self.world
                     .ensure_chunk(column(p))
                     .map_err(|_| "Could not load chunk")?;
-                let id = self.entities.spawn_extended(k, p, DVec3::ZERO);
-                self.entities.spawn_init(&self.world, id);
-                Ok(format!("Summoned {} ({id})", k.key()))
+                let mut spawn = || {
+                    let id = self.entities.spawn_extended(k, p, DVec3::ZERO);
+                    self.entities.spawn_init(&self.world, id);
+                    id
+                };
+                if let Some(amount) = amount {
+                    for _ in 0..amount {
+                        spawn();
+                    }
+                    Ok(format!("Summoned {amount} entities"))
+                } else {
+                    let id = spawn();
+                    Ok(format!("Summoned {} ({id})", k.key()))
+                }
             }
-            ["kill"] => {
+            ["kill"] | ["kill", "@s" | "@a" | "@p" | "@r"] => {
                 if !self.player.dead {
                     self.player.health = 0;
                     self.player.dead = true;
@@ -283,7 +337,12 @@ impl Sim {
                 } else {
                     name
                 };
-                self.command_game_rule(name, rest.first().copied())
+                let shown = self.command_game_rule_value(name, rest.first().copied())?;
+                Ok(if rest.is_empty() {
+                    format!("Game rule {name} is set to {shown}")
+                } else {
+                    format!("Set game rule {name} to {shown}")
+                })
             }
             _ => Err("Unknown command or invalid arguments. Use /help."),
         }
@@ -462,7 +521,7 @@ impl Sim {
         let before = self.player.health;
         self.player.health = before.wrapping_add(amount).clamp(0, 20);
         if self.player.health > 0 && self.player.dead {
-            self.player.dead = false;
+            self.player.revive();
             self.death_processed = false;
         }
         self.player.health != before
@@ -480,7 +539,7 @@ impl Sim {
             .map_or(-1, |y| y + 1);
         Some([f64::from(p.x) + 0.5, f64::from(y), f64::from(p.z) + 0.5])
     }
-    fn command_game_rule(
+    pub fn command_game_rule_value(
         &mut self,
         name: &str,
         value: Option<&str>,
@@ -545,11 +604,7 @@ impl Sim {
             Tag::String(v) => v.to_ascii_uppercase(),
             _ => unreachable!(),
         };
-        Ok(if value.is_some() {
-            format!("Set game rule {name} to {shown}")
-        } else {
-            format!("Game rule {name} is set to {shown}")
-        })
+        Ok(shown)
     }
 
     pub(super) fn rule_tag(&self, name: &str) -> Option<&Tag> {
@@ -628,6 +683,30 @@ impl Sim {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // CMD-07: CommandSummon only accepts amount after all three coordinates.
+    #[test]
+    fn summon_amount_is_bounded_and_requires_a_position() {
+        let mut sim = Sim::new(World::new(17, WorldType::Empty)).unwrap();
+        for suffix in ["3", "1 8 2 0", "1 8 2 256", "1 8 2 +2", "1 8 2 3 extra"] {
+            let command = format!("summon pig {suffix}");
+            let words: Vec<_> = command.split_whitespace().collect();
+            assert!(sim.run_command(&words).is_err());
+        }
+        assert_eq!(sim.entities.positions().count(), 0);
+        for amount in [1, 3, 255] {
+            assert_eq!(
+                sim.execute_command(&format!("/summon Minecraft:Pig 1 8 2 {amount}")),
+                [format!("Summoned {amount} entities")]
+            );
+        }
+        assert_eq!(sim.entities.positions().count(), 259);
+        assert!(
+            sim.entities
+                .positions()
+                .all(|p| p == DVec3::new(1., 8., 2.))
+        );
+    }
 
     #[test]
     fn drop_stack_removes_the_complete_active_hotbar_stack() {

@@ -137,15 +137,11 @@ impl LiveApp {
         )?;
         let mut fx = ClientEffects::new(&sim);
         fx.particle_assets = Some(self.assets.clone());
-        let cheats = match (&mut sim.world.storage, self.pending_cheats.take()) {
-            (Some(storage), Some(cheats)) => {
-                storage.level.cheats_enabled = cheats;
-                storage.save_metadata()?;
-                cheats
-            }
-            (Some(storage), None) => storage.level.cheats_enabled,
-            (None, cheats) => cheats.unwrap_or(true),
-        };
+        let cheats = sim
+            .world
+            .storage
+            .as_ref()
+            .is_none_or(|storage| storage.level.cheats_enabled);
         self.gui.menu = menu::MenuState::default();
         self.session = Some(Session {
             fx,
@@ -221,7 +217,8 @@ impl LiveApp {
             let _ = r.clear_world();
         }
         self.refresh_worlds();
-        self.gui.stack = vec![Screen::Title];
+        self.gui.stack.clear();
+        self.gui.push(Screen::Title);
     }
 
     pub(super) fn tick(&mut self) -> Result<()> {
@@ -370,6 +367,12 @@ impl LiveApp {
                     );
                     continue;
                 }
+                SimEvent::StatusMessage { key } => {
+                    self.gui
+                        .hud
+                        .show_option_feedback(self.assets.lang.translate(key).to_string());
+                    continue;
+                }
                 SimEvent::PlayerDeath { key } => {
                     let template = self.assets.lang.translate(key);
                     let name = &self.launcher.config.profile_name;
@@ -496,10 +499,27 @@ impl LiveApp {
         }
         // Using a workbench/chest/furnace/machine opens its container screen.
         let opened = s.sim.screen.map(|sc| menu_for(&s.sim, sc));
+        let item_editor = s.sim.take_item_editor();
         let picker = s.sim.take_painting_picker_request();
         let edit_sign = s.sim.take_sign_editor_request();
         if self.gui.in_game() {
-            if picker {
+            if let Some(request) = item_editor {
+                use bta_world::sim::ItemEditor;
+                match request {
+                    ItemEditor::Label { slot, color } => self.gui.open_label(slot, color),
+                    ItemEditor::Wand { slot } => {
+                        self.gui.item_slot = slot;
+                        self.gui.wand = Default::default();
+                        self.gui.push(Screen::WandMobPicker);
+                    }
+                    ItemEditor::WrongMode => self.gui.chat_line(
+                        self.assets
+                            .lang
+                            .translate("messages.wand.wrongmode")
+                            .to_string(),
+                    ),
+                }
+            } else if picker {
                 self.gui
                     .open_painting_picker(usize::from(s.sim.selected_painting_art));
             } else if let Some(kind) = opened {
@@ -519,7 +539,7 @@ impl LiveApp {
                     glowing,
                     paint: matches!(block, 713 | 714).then(|| s.sim.world.meta(pos) >> 4),
                     wall: matches!(block, 711 | 714),
-                    keyboard: false,
+                    keyboard: true,
                 });
                 self.gui.push(Screen::SignEdit);
             }
@@ -531,6 +551,11 @@ impl LiveApp {
 /// Move the session through the portal (`Minecraft.usePortal`) and restart streaming.
 fn travel(s: &mut Session) -> Result<()> {
     s.sim.use_portal()?;
+    reset_dimension(s)
+}
+
+pub(super) fn reset_dimension(s: &mut Session) -> Result<()> {
+    s.dimension = s.sim.dimension;
     s.prev_pos = s.sim.player.position;
     s.streamer.reset(&s.sim.world, Some(&s.save_root))?;
     s.fx.reset_world_state();

@@ -72,8 +72,13 @@ impl LiveApp {
     /// Whether a text field has keyboard focus (bindings are suspended).
     fn typing(&self) -> bool {
         match self.gui.top() {
+            Some(Screen::WorldSettings) => self.gui.world_type_search(),
+            Some(Screen::Guidebook) => self.gui.guide.search.focused,
             Some(
                 Screen::Chat
+                | Screen::RenameWorld(_)
+                | Screen::LabelEditor
+                | Screen::WandMobPicker
                 | Screen::SignEdit
                 | Screen::Create
                 | Screen::Console
@@ -140,6 +145,12 @@ impl LiveApp {
             }
             return;
         }
+        if self.gui.top() == Some(&Screen::Title) && self.gui.doom.press(code, self.gui.gui_tick())
+        {
+            self.audio
+                .play_sound("mob.pig", bta_audio::SoundCategory::Gui, 1., 1.);
+            return;
+        }
         if !matches!(self.gui.top(), Some(Screen::Chat | Screen::Create)) {
             match code {
                 KeyCode::Backspace => self.input.backspace = true,
@@ -149,6 +160,13 @@ impl LiveApp {
                 KeyCode::ArrowDown => self.input.key_down = true,
                 _ => {}
             }
+        }
+        if repeat
+            && self.gui.top() == Some(&Screen::Guidebook)
+            && matches!(code, KeyCode::ArrowLeft | KeyCode::ArrowRight)
+        {
+            self.input.key = Some(name);
+            return;
         }
         if repeat {
             if self.gui.top() == Some(&Screen::HudEditor)
@@ -172,6 +190,8 @@ impl LiveApp {
                 Some(
                     Screen::Title | Screen::Loading(_) | Screen::Death | Screen::ControllerSetup,
                 ) => {}
+                Some(Screen::WorldSettings) if self.gui.close_world_type_picker() => {}
+                Some(Screen::Credits) if self.gui.dismiss_credits_overlay() => {}
                 Some(Screen::Controls | Screen::Options)
                     if self.gui.options.rebinding.is_some() => {}
                 Some(Screen::Controls | Screen::Options) => {
@@ -192,7 +212,27 @@ impl LiveApp {
                     self.gui.pop();
                     self.close_inventory();
                 }
+                Some(Screen::LabelEditor) => {
+                    let name = self.gui.finish_label_input(&self.input);
+                    if let Some(s) = &mut self.session {
+                        s.sim.finish_label(self.gui.item_slot, &name);
+                    }
+                    self.gui.pop();
+                }
                 Some(Screen::SignEdit) => {
+                    let config = &self.launcher.config;
+                    let keyboard = config.option_switch("force_onscreen_keyboard", false)
+                        || self
+                            .gui
+                            .selected_controller(
+                                &self.controllers.snapshots,
+                                &config.selected_controller,
+                            )
+                            .is_some();
+                    if keyboard && self.gui.sign.as_ref().is_some_and(|s| s.keyboard) {
+                        self.input.enter = true;
+                        return;
+                    }
                     self.sign_done();
                     self.gui.pop();
                 }
@@ -232,7 +272,7 @@ impl LiveApp {
         }
         if self.typing() {
             if name == self.launcher.config.key_for("screenshot") {
-                self.screenshot = true;
+                self.screenshot = Some(super::panorama::Capture::from_keys(&self.keys));
             }
             return;
         }
@@ -493,7 +533,7 @@ impl LiveApp {
                     self.gui.set_status(format!("saving options failed: {e:#}"));
                 }
             }
-            "screenshot" => self.screenshot = true,
+            "screenshot" => self.screenshot = Some(super::panorama::Capture::from_keys(&self.keys)),
             // `KEY_IMMERSIVE_MODE`: off, hide the HUD, hide the HUD and the hand.
             "hide_hud" if self.session.is_some() => {
                 let c = &mut self.launcher.config;
@@ -536,15 +576,10 @@ impl LiveApp {
                     && self.gui.slots.hover_item.is_some() =>
             {
                 if let (Some(it), Some(s)) = (self.gui.slots.hover_item, &mut self.session) {
-                    let name = stack_name(&self.assets, it.id, it.meta);
-                    let reg = s.sim.registry.clone();
-                    if self
-                        .gui
-                        .guide_lookup(&reg, name, it.id, action == "show_usage")
-                    {
-                        s.sim.award("open_guidebook");
-                        self.gui.achievements.collect_sim_progress(&mut s.sim);
-                    }
+                    let name = stack_name(&self.assets, it);
+                    self.gui.guide_lookup(name, action == "show_usage");
+                    s.sim.award("open_guidebook");
+                    self.gui.achievements.collect_sim_progress(&mut s.sim);
                 }
             }
             "perspective" if in_game => {
@@ -633,12 +668,12 @@ impl LiveApp {
         {
             let control = self.keys.contains(&KeyCode::ControlLeft)
                 || self.keys.contains(&KeyCode::ControlRight);
-            if !control || !s.sim.player.creative() || s.sim.world.container(hit.pos).is_none() {
-                let pos = hit.pos;
-                s.commands.push(InputCommand::PickBlock {
-                    pos: [pos.x, pos.y, pos.z],
-                });
-            }
+            let pos = [hit.pos.x, hit.pos.y, hit.pos.z];
+            s.commands.push(if control {
+                InputCommand::PickBlockWithData { pos }
+            } else {
+                InputCommand::PickBlock { pos }
+            });
         }
     }
 
@@ -708,6 +743,13 @@ impl LiveApp {
     }
 
     pub(super) fn ui_mouse_button(&mut self, button: MouseButton, pressed: bool) {
+        if pressed
+            && self.gui.top() == Some(&Screen::Guidebook)
+            && matches!(button, MouseButton::Back | MouseButton::Forward)
+        {
+            self.gui.guide.history(button == MouseButton::Forward);
+            return;
+        }
         match button {
             MouseButton::Left => {
                 self.input.down = pressed;

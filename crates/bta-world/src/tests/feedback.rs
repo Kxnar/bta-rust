@@ -454,6 +454,9 @@ fn item_pickup_sounds_only_when_the_entity_is_collected() {
         for _ in 0..10 {
             sim.step(InputFrame::default()).unwrap();
         }
+        // The tenth item tick clears the delay after the player's pickup pass.
+        assert!(sim.entity_sounds().iter().all(|x| x.key != "item.pickup"));
+        sim.step(InputFrame::default()).unwrap();
         let cue = sim.entity_sounds().iter().find(|x| x.key == "item.pickup");
         assert_eq!(cue.is_some(), space == 7);
         print_entity_cue(&format!("pickup.{space}"), cue);

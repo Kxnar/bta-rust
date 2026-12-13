@@ -110,6 +110,7 @@ pub struct ScreenEffects {
     pub hurt_yaw: f32,
     /// Fire burning on the player.
     pub burning: bool,
+    pub sulfuric_fire: bool,
     /// `timeInPortal` 0..=1.
     pub portal: f32,
     /// Vignette strength 0..=1 (BTA draws it with `1 - brightness`).
@@ -245,6 +246,7 @@ pub enum EntityAppearance {
         angry: bool,
         sitting: bool,
         tail_angle: f32,
+        shake: Option<bta_world::entities::WolfShakePose>,
     },
     /// A firefly cluster; `count` glowing points around the position.
     FireflyCluster {
@@ -434,6 +436,10 @@ pub struct FrameEffects {
     pub post_processing: PostProcessing,
     /// Optional multiplier on the fixed 70° hand FOV (e.g. zoom key).
     pub hand_fov_scale: f32,
+    /// GameSettings.FOV_MODIFICATION also gates the hand's water adjustment.
+    pub contextual_fov: bool,
+    /// Local EntityCamera deathTime including the fractional tick.
+    pub camera_death_time: Option<f32>,
     /// Easy Bridge target block highlight box (`GameSettings.EASY_BRIDGE_OUTLINE`).
     pub easy_bridge_outline: Option<BlockPos>,
     /// Keep world outlines when first-person zoom hides the held item.
@@ -527,6 +533,48 @@ impl PlayerSkin {
     }
 }
 
+impl FrameEffects {
+    /// WorldRenderer.getFOVModifier applies death after the water adjustment.
+    pub fn death_fov(degrees: f32, death_time: Option<f32>) -> f32 {
+        match death_time {
+            None => degrees,
+            Some(t) => degrees / ((1. - 500. / (t + 500.)) * 2. + 1.),
+        }
+    }
+
+    pub(crate) fn hand_fov_degrees(&self, underwater: bool) -> f32 {
+        let base = if self.contextual_fov && underwater {
+            60.
+        } else {
+            70.
+        };
+        (Self::death_fov(base, self.camera_death_time) * self.hand_fov_scale.clamp(0.1, 2.))
+            .clamp(10., 110.)
+    }
+}
+
+#[test]
+fn java_hand_projection_underwater_and_during_death() {
+    let mut fx = FrameEffects::default();
+    assert_eq!(fx.hand_fov_degrees(false), 70.);
+    assert_eq!(fx.hand_fov_degrees(true), 60.);
+    fx.contextual_fov = false;
+    assert_eq!(fx.hand_fov_degrees(true), 70.);
+    for (time, air, water) in [
+        (10., 67.35849, 57.735847),
+        (10.5, 67.234245, 57.62935),
+        (11., 67.110695, 57.523453),
+        (20.5, 64.888695, 55.618877),
+    ] {
+        fx.camera_death_time = Some(time);
+        fx.contextual_fov = false;
+        assert_eq!(fx.hand_fov_degrees(true), air);
+        fx.contextual_fov = true;
+        assert_eq!(fx.hand_fov_degrees(false), air);
+        assert_eq!(fx.hand_fov_degrees(true), water);
+    }
+}
+
 impl Default for FrameEffects {
     fn default() -> Self {
         Self {
@@ -551,6 +599,8 @@ impl Default for FrameEffects {
             colorblind: ColorblindMode::None,
             post_processing: PostProcessing::default(),
             hand_fov_scale: 1.0,
+            contextual_fov: true,
+            camera_death_time: None,
             easy_bridge_outline: None,
             outline_during_zoom: false,
             fullbright: false,

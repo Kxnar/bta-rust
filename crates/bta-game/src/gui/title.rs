@@ -28,6 +28,9 @@ pub(crate) struct TitleState {
     backdrop_seed: usize,
     /// Splash shown under the logo (index into `PreparedAssets::splashes`).
     splash: Option<usize>,
+    link_widths: [f32; 4],
+    holiday: Option<&'static str>,
+    snow: super::title_holidays::Snow,
 }
 
 impl Default for TitleState {
@@ -39,6 +42,9 @@ impl Default for TitleState {
             since: Instant::now(),
             backdrop_seed: seed,
             splash: None,
+            link_widths: [0.; 4],
+            holiday: super::title_holidays::today(),
+            snow: Default::default(),
         }
     }
 }
@@ -48,6 +54,9 @@ impl TitleState {
     pub(super) fn reopen(&mut self) {
         self.since = Instant::now();
         self.splash = None;
+        self.link_widths.fill(0.);
+        self.holiday = super::title_holidays::today();
+        self.snow = Default::default();
     }
 }
 
@@ -58,6 +67,8 @@ pub(crate) struct WorldListState {
     pub(crate) prism: Vec<PrismWorldSummary>,
     pub(crate) selected: Option<usize>,
     selected_prism: Option<usize>,
+    rename: WorldText,
+    rename_focused: bool,
     /// List scroll, logical pixels.
     pub(super) scroll: f32,
     last_click: Option<(usize, Instant)>,
@@ -89,8 +100,7 @@ pub(crate) struct CreateForm {
     pub(crate) mode: u8,
     /// Placeholder seed shown in the empty Seed field (used when it stays empty).
     pub(crate) seed_hint: Option<i64>,
-    /// Game rules toggled on World Settings (`doDaylightCycle`, ...).
-    pub(crate) rules: [bool; 4],
+    pub(super) settings: super::world_settings::Settings,
 }
 
 impl Default for CreateForm {
@@ -102,12 +112,40 @@ impl Default for CreateForm {
             focus: None,
             mode: 0,
             seed_hint: None,
-            rules: [true, true, true, true],
+            settings: Default::default(),
         }
     }
 }
 
 impl CreateForm {
+    fn creation_settings(&self) -> bta_world::CreationSettings {
+        use bta_core::nbt::NbtTag;
+        let overrides = self
+            .settings
+            .mob_overrides
+            .iter()
+            .map(|(key, &allow)| (key.clone(), NbtTag::Byte(i8::from(allow))))
+            .collect();
+        bta_world::CreationSettings {
+            cheats_enabled: self.cheats,
+            game_rules: self.settings.rules.clone(),
+            overworld_settings: self.settings.dimension_settings(self.world_type, false),
+            nether_settings: self.settings.dimension_settings(self.world_type, true),
+            spawn_config: [
+                (
+                    "hostile".into(),
+                    NbtTag::Byte(i8::from(self.settings.allow_hostile)),
+                ),
+                (
+                    "passive".into(),
+                    NbtTag::Byte(i8::from(self.settings.allow_passive)),
+                ),
+                ("overrides".into(), NbtTag::Compound(overrides)),
+            ]
+            .into(),
+        }
+    }
+
     /// The selected `ScreenCreateWorld.GAMEMODES` entry.
     pub(crate) fn gamemode(&self) -> Gamemode {
         Gamemode::CREATABLE[usize::from(self.mode.min(3))]
@@ -198,21 +236,6 @@ pub(crate) fn world_type_label(t: WorldType) -> &'static str {
         WorldType::Flat => "Flat",
         preset => short_world_type(preset.key()),
     }
-}
-
-/// World types offered by Create World (every overworld preset, flat and empty).
-pub(crate) fn creatable_world_types() -> Vec<WorldType> {
-    let mut v: Vec<WorldType> = WorldType::ALL
-        .into_iter()
-        .filter(|t| !t.key().starts_with("minecraft:nether"))
-        .collect();
-    // BTA lists Extended first, followed by Default.
-    v.sort_by_key(|t| match t {
-        WorldType::OverworldExtended => 0,
-        WorldType::OverworldDefault => 1,
-        _ => 2,
-    });
-    v
 }
 
 fn world_type_def(assets: &PreparedAssets, t: WorldType) -> Option<&str> {
@@ -314,20 +337,44 @@ impl GuiState {
             .splash
             .and_then(|i| splashes.get(i))
             .map_or(FALLBACK_SPLASH, String::as_str);
-        self.draw_splash(ui, cx + 90.0, 70.0, splash);
+        let splash = if let Some(key) = self.title.holiday {
+            if key.ends_with(".xmas") {
+                self.title.snow.draw(ui, ctx.assets, self.gui_tick());
+            }
+            ctx.assets.lang.get(key).unwrap_or(splash)
+        } else {
+            splash
+        };
+        self.draw_splash(ui, cx + 140.0, 80.0, splash);
 
         let y = (lh / 4.0).floor() + 48.0;
         let ready = ctx.info.cache.is_some();
-        if ui.button([cx - 100.0, y, 200.0, 20.0], "Singleplayer", true) {
+        let tr = &ctx.assets.lang;
+        if ui.button(
+            [cx - 100.0, y, 200.0, 20.0],
+            tr.get("gui.main_menu.button.singleplayer")
+                .unwrap_or("Singleplayer"),
+            true,
+        ) {
             self.worlds.selected_prism = None;
             self.push(Screen::Worlds);
         }
         let mp = [cx - 100.0, y + 24.0, 200.0, 20.0];
-        ui.button(mp, "Multiplayer", false);
+        ui.button(
+            mp,
+            tr.get("gui.main_menu.button.multiplayer")
+                .unwrap_or("Multiplayer"),
+            false,
+        );
         let mp_hover = ui.hovered(mp);
         // `ScreenMainMenu` button 3 opens Options on `OptionsPages.ASSET_PACKS`; the
         // cache screen stays the way in while the assets are not prepared.
-        if ui.button([cx - 100.0, y + 48.0, 200.0, 20.0], "Asset Packs", true) {
+        if ui.button(
+            [cx - 100.0, y + 48.0, 200.0, 20.0],
+            tr.get("gui.main_menu.button.asset_packs")
+                .unwrap_or("Asset Packs"),
+            true,
+        ) {
             if ready {
                 self.open_options(super::options::Page::AssetPacks);
             } else {
@@ -353,28 +400,210 @@ impl GuiState {
         if lang_clicked {
             self.open_options(super::options::Page::LanguagePacks);
         }
-        if ui.button([cx - 100.0, y + 84.0, 98.0, 20.0], "Options...", true) {
+        if ui.button(
+            [cx - 100.0, y + 84.0, 98.0, 20.0],
+            tr.get("gui.main_menu.button.options")
+                .unwrap_or("Options..."),
+            true,
+        ) {
             self.push(Screen::Options);
         }
-        if ui.button([cx + 2.0, y + 84.0, 98.0, 20.0], "Quit Game", true) {
+        if ui.button(
+            [cx + 2.0, y + 84.0, 98.0, 20.0],
+            tr.get("gui.main_menu.button.quit_game")
+                .unwrap_or("Quit Game"),
+            true,
+        ) {
             out.push(Action::Quit);
         }
-        ui.text(2.0, lh - 10.0, "Better than Adventure! 8.0.1", WHITE);
-        let footer = if ready {
-            format!("{} - {}", ctx.info.backend, ctx.info.gpu_name)
+        if icon_button(
+            ui,
+            ctx,
+            [cx - 124., y + 84., 20., 20.],
+            "gui/sprites/misc/button_support",
+        ) {
+            out.push(Action::OpenUrl(
+                "https://bugs.betterthanadventure.net/".into(),
+            ));
+        }
+        ui.text(
+            2.,
+            2.,
+            "Better than Adventure! 8.0.1",
+            if n == 0 { [80, 80, 80, 255] } else { WHITE },
+        );
+        if ready {
+            for (key, offset) in [
+                ("gui.main_menu.label.disclaimer.1", 20.),
+                ("gui.main_menu.label.disclaimer.2", 10.),
+            ] {
+                let line = tr.translate(key);
+                ui.text(lw - ui.width(line).ceil() - 2., lh - offset, line, WHITE);
+            }
+            self.title_links(ui, ctx, out);
         } else {
-            "Assets not prepared - open Asset Packs".to_string()
-        };
-        let footer = ui.ellipsize(&footer, lw / 2.0 - 8.0);
-        let fx = lw - ui.width(&footer) - 2.0;
-        ui.text(fx, lh - 10.0, &footer, if ready { GRAY } else { RED });
+            ui.text(2., lh - 10., "Assets not prepared - open Asset Packs", RED);
+        }
         if mp_hover {
             ui.tooltip(&["Multiplayer".into(), "Not available in BTA-Rust yet".into()]);
         }
     }
 
+    fn title_links(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>, out: &mut Vec<Action>) {
+        // ClickableLabelElement hit-tests the width from the preceding frame.
+        for (i, (key, color, target)) in [
+            ("credits", [159, 159, 159], None),
+            (
+                "website",
+                [90, 169, 56],
+                Some("https://betterthanadventure.net"),
+            ),
+            (
+                "discord",
+                [88, 101, 242],
+                Some("https://betterthanadventure.net/discord"),
+            ),
+            (
+                "youtube",
+                [255, 0, 0],
+                Some("https://www.youtube.com/channel/UC_GT4t8Io87-UTzaGNnsuMg"),
+            ),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let Some(icon) = sheets::pixel_sprite(
+                ctx.assets,
+                &format!("gui/sprites/screen/main_menu/icon_{key}.png"),
+            ) else {
+                continue;
+            };
+            let y = ui.lh - 49. + i as f32 * 12.;
+            let old = [1., y, self.title.link_widths[i], 12.];
+            let hover = ui.hovered(old);
+            let width = icon.size[0] as f32;
+            let label_key = format!("gui.main_menu.button.{key}");
+            let label = ctx.assets.lang.translate(&label_key);
+            let w = width
+                + if hover {
+                    8. + ui.width(label).ceil()
+                } else {
+                    4.
+                };
+            self.title.link_widths[i] = w;
+            ui.fill(
+                [1., y, w, 12.],
+                if hover {
+                    [128, 128, 192, 127]
+                } else {
+                    [0, 0, 0, 127]
+                },
+            );
+            let tint: [u8; 3] = if hover { [255, 255, 160] } else { color };
+            for shift in [1, 0] {
+                for &(dx, dy, len, mut rgba) in &icon.runs {
+                    for c in 0..3 {
+                        rgba[c] =
+                            (u16::from(rgba[c]) * u16::from(tint[c] >> (shift * 2)) / 255) as u8;
+                    }
+                    ui.fill(
+                        [
+                            3. + f32::from(dx) + shift as f32,
+                            y + 1. + f32::from(dy) + shift as f32,
+                            f32::from(len),
+                            1.,
+                        ],
+                        rgba,
+                    );
+                }
+            }
+            if hover {
+                ui.cursor_icon = winit::window::CursorIcon::Pointer;
+                ui.text(7. + width, y + 2., label, [255, 255, 160, 255]);
+            }
+            if ui.clicked(old) {
+                ui.clicks += 1;
+                if let Some(url) = target {
+                    out.push(Action::OpenUrl(url.into()));
+                } else {
+                    self.push(Screen::Credits);
+                }
+            }
+        }
+    }
+
+    pub(super) fn rename_world_popup(
+        &mut self,
+        ui: &mut Ui<'_>,
+        lang: &bta_assets::Lang,
+        dir: String,
+        out: &mut Vec<Action>,
+    ) {
+        let tick = self.gui_tick();
+        let cx = (ui.lw / 2.).floor();
+        let (x, y) = (cx - 70., (ui.lh / 2.).floor() - 46.);
+        ui.fill([x - 1., y - 1., 142., 94.], GRAY);
+        ui.dirt([x, y, 140., 92.], [64, 64, 64, 255]);
+        ui.centered(
+            cx,
+            y + 8.,
+            lang.translate("gui.select_world.label.rename_title"),
+            WHITE,
+        );
+        ui.centered(
+            cx,
+            y + 24.,
+            lang.translate("gui.select_world.label.world_name"),
+            WHITE,
+        );
+        let field = [x + 8., y + 40., 124., 20.];
+        let state = &mut self.worlds;
+        if ui.input.pressed || ui.input.right_pressed {
+            let focused = ui.hovered(field);
+            if focused && !state.rename_focused {
+                state.rename.focus(tick);
+            }
+            state.rename_focused = focused;
+            if focused && ui.input.right_pressed {
+                state.rename.set(String::new());
+            }
+        }
+        if state.rename_focused {
+            for edit in &ui.input.text_edits {
+                state.rename.edit(edit, 1000, &mut self.chat);
+            }
+            if ui.input.text_edits.is_empty() {
+                state.rename.insert(&ui.input.text, 1000);
+                if ui.input.backspace {
+                    state.rename.erase(false, false);
+                }
+            }
+        }
+        state.rename.draw(ui, field, "", state.rename_focused, tick);
+        if ui.button(
+            [x + 8., y + 64., 61., 20.],
+            lang.translate("gui.select_world.button.rename"),
+            true,
+        ) || ui.input.enter
+        {
+            out.push(Action::RenameWorld(dir, state.rename.value.clone()));
+            self.pop();
+        } else if ui.button(
+            [x + 71., y + 64., 61., 20.],
+            lang.translate("gui.select_world.button.cancel"),
+            true,
+        ) {
+            self.pop();
+        }
+    }
+
     /// `ScreenSelectWorld`: native saves plus PrismLauncher BTA worlds to import.
-    pub(super) fn world_list(&mut self, ui: &mut Ui<'_>, out: &mut Vec<Action>) {
+    pub(super) fn world_list(
+        &mut self,
+        ui: &mut Ui<'_>,
+        lang: &bta_assets::Lang,
+        out: &mut Vec<Action>,
+    ) {
         self.worlds
             .move_selection(ui.input.key_up, ui.input.key_down);
         let (lw, lh) = (ui.lw, ui.lh);
@@ -508,7 +737,12 @@ impl GuiState {
         ui.dirt([0.0, bottom, lw, lh - bottom], [64, 64, 64, 255]);
         ui.gradient([0.0, top, lw, 4.0], [0, 0, 0, 255], [0, 0, 0, 0]);
         ui.gradient([0.0, bottom - 4.0, lw, 4.0], [0, 0, 0, 0], [0, 0, 0, 255]);
-        ui.centered(cx, 16.0, "Select World", WHITE);
+        ui.centered(
+            cx,
+            16.0,
+            lang.translate("gui.select_world.label.title"),
+            WHITE,
+        );
 
         let sel = self
             .worlds
@@ -530,25 +764,67 @@ impl GuiState {
         }
         if ui.button(
             [cx - 154.0, r1, 150.0, 20.0],
-            "Play Selected World",
+            lang.translate("gui.select_world.button.play_selected_world"),
             sel.as_ref().is_some_and(|s| !s.2),
         ) && let Some((path, _, false)) = &sel
         {
             open = Some(path.clone());
         }
-        if ui.button([cx + 4.0, r1, 150.0, 20.0], "Create New World", true) {
+        if ui.button(
+            [cx + 4.0, r1, 150.0, 20.0],
+            lang.translate("gui.select_world.button.create_new_world"),
+            true,
+        ) {
             self.form = CreateForm::default();
             self.push(Screen::Create);
         }
-        if ui.button(
-            [cx - 154.0, r2, 150.0, 20.0],
-            "Import Prism World",
-            prism_ok,
-        ) && let Some(i) = self.worlds.selected_prism
-        {
-            out.push(Action::ImportPrism(i));
+        if self.worlds.selected_prism.is_some() {
+            if ui.button([cx - 154., r2, 150., 20.], "Import Prism World", prism_ok)
+                && let Some(i) = self.worlds.selected_prism
+            {
+                out.push(Action::ImportPrism(i));
+            }
+        } else {
+            let folder = [cx - 154., r2, 20., 20.];
+            let hot = ui.hovered(folder);
+            ui.sheet(
+                if hot {
+                    "world_folder_hover"
+                } else {
+                    "world_folder"
+                },
+                [0., 0., 20., 20.],
+                folder[0],
+                folder[1],
+            );
+            if hot && ui.input.pressed && !ui.consumed {
+                ui.consumed = true;
+                ui.clicks += 1;
+                let path = sel
+                    .as_ref()
+                    .map_or_else(crate::config::WorldManager::default_root, |s| s.0.clone());
+                out.push(Action::OpenFolder(path));
+            }
+            if ui.button(
+                [cx - 126., r2, 57., 20.],
+                lang.translate("gui.select_world.button.rename"),
+                sel.as_ref().is_some_and(|s| !s.2),
+            ) && let Some(i) = self.worlds.selected
+            {
+                let world = &self.worlds.native[i];
+                let dir = world.dir_name.clone();
+                self.worlds.rename = Default::default();
+                self.worlds.rename.set(world.name.clone());
+                self.worlds.rename_focused = false;
+                self.push(Screen::RenameWorld(dir));
+            }
         }
-        let delete_button = ui.button([cx + 4.0, r2, 72.0, 20.0], "Delete", sel.is_some());
+        let delete_button = self.worlds.selected_prism.is_none()
+            && ui.button(
+                [cx - 61., r2, 57., 20.],
+                lang.translate("gui.select_world.button.delete"),
+                sel.is_some(),
+            );
         let delete_key = ui.input.key.as_deref() == Some("Delete");
         if (delete_button || delete_key)
             && let Some((_, dir, _)) = sel
@@ -562,7 +838,11 @@ impl GuiState {
             }
             return;
         }
-        if ui.button([cx + 80.0, r2, 74.0, 20.0], "Cancel", true) {
+        if ui.button(
+            [cx + 4., r2, 150., 20.],
+            lang.translate("gui.select_world.button.cancel"),
+            true,
+        ) {
             self.pop();
         }
         if let Some(p) = open {
@@ -611,7 +891,13 @@ impl GuiState {
         let lw = ui.lw;
         let cx = (lw / 2.0).floor();
         ui.dirt_background();
-        ui.centered(cx, 20.0, "Create New World", WHITE);
+        let tr = &ctx.assets.lang;
+        ui.centered(
+            cx,
+            20.0,
+            tr.translate("gui.create_world.label.title"),
+            WHITE,
+        );
         let x = cx - 100.0;
         let tick = self.gui_tick();
         let fields = [[x, 60.0, 176.0, 20.0], [x, 100.0, 176.0, 20.0]];
@@ -658,8 +944,18 @@ impl GuiState {
             .form
             .seed_hint
             .get_or_insert_with(crate::cli::random_seed);
-        let hints = ["New World".to_string(), seed_hint.to_string()];
-        for (i, (label, rect)) in ["World Name", "Seed"].into_iter().zip(fields).enumerate() {
+        let hints = [
+            tr.translate("gui.create_world.label.new_world").to_string(),
+            seed_hint.to_string(),
+        ];
+        for (i, (label, rect)) in [
+            tr.translate("gui.create_world.label.world_name"),
+            tr.translate("gui.create_world.label.seed"),
+        ]
+        .into_iter()
+        .zip(fields)
+        .enumerate()
+        {
             let y = rect[1];
             ui.text(x, y - 13.0, label, GRAY);
             self.form.fields[i].draw(ui, rect, &hints[i], self.form.focus == Some(i), tick);
@@ -667,125 +963,79 @@ impl GuiState {
             let rb = [x + 180.0, y, 20.0, 20.0];
             if icon_button(ui, ctx, rb, "gui/sprites/misc/button_random") {
                 if i == 0 {
-                    const NAMES: [&str; 8] = [
-                        "Adventure Land",
-                        "Better World",
-                        "Sunny Meadows",
-                        "Pine Ridge",
-                        "Outback",
-                        "Retro Valley",
-                        "Birch Shore",
-                        "Frozen Peaks",
-                    ];
-                    let k =
-                        (crate::cli::random_seed().unsigned_abs() % NAMES.len() as u64) as usize;
-                    self.form.fields[i].set(NAMES[k].to_string());
+                    if let Some(name) =
+                        super::world_names::generate(ctx.assets, &ctx.config.language)
+                    {
+                        self.form.fields[i].set(name);
+                    }
                 } else {
                     seed_hint = crate::cli::random_seed();
                     self.form.reroll_seed(seed_hint);
                 }
             }
         }
-        const MODES: [&str; 4] = ["Survival", "Creative", "Hardcore", "Adventure"];
+        const MODES: [&str; 4] = [
+            "gamemode.survival.name",
+            "gamemode.creative.name",
+            "gamemode.hardcore.name",
+            "gamemode.adventure.name",
+        ];
         let mode = MODES[usize::from(self.form.mode.min(3))];
-        if ui.button([x, 124.0, 98.0, 20.0], &format!("Mode: {mode}"), true) {
+        if ui.button(
+            [x, 124.0, 98.0, 20.0],
+            &tr.translate("gui.create_world.button.gamemode")
+                .replace("%s", tr.translate(mode)),
+            true,
+        ) {
             // ScreenCreateWorld.buttonClicked: the next mode, with cheats reset
             // to whether it is Creative (WORLD-08).
             self.form.mode = (self.form.mode + 1) % 4;
             self.form.cheats = self.form.gamemode() == Gamemode::Creative;
         }
-        let cheats = if self.form.cheats { "ON" } else { "OFF" };
+        let cheats = tr.translate(if self.form.cheats {
+            "gui.create_world.button.cheats.on"
+        } else {
+            "gui.create_world.button.cheats.off"
+        });
         if ui.button(
             [x + 102.0, 124.0, 98.0, 20.0],
-            &format!("Cheats: {cheats}"),
+            &tr.translate("gui.create_world.button.cheats")
+                .replace("%s", cheats),
             true,
         ) {
             self.form.cheats = !self.form.cheats;
         }
-        if ui.button([x, 148.0, 200.0, 20.0], "World Settings", true) {
+        if ui.button(
+            [x, 148.0, 200.0, 20.0],
+            tr.translate("gui.create_world.button.world_settings"),
+            true,
+        ) {
             self.push(Screen::WorldSettings);
         }
-        if ui.button([x, 176.0, 200.0, 20.0], "Create New World", true) || submit {
+        if ui.button(
+            [x, (ui.lh / 4.).floor() + 116., 200.0, 20.0],
+            ctx.assets
+                .lang
+                .translate("gui.create_world.button.create_new_world"),
+            true,
+        ) || submit
+        {
             let seed = parse_seed(&self.form.fields[1].value).unwrap_or(seed_hint);
-            let name = self.form.fields[0].value.trim();
-            let name = if name.is_empty() {
-                "New World".to_string()
-            } else {
-                name.to_string()
-            };
             out.push(Action::CreateWorld {
-                name,
+                name: self.form.fields[0].value.clone(),
                 seed,
                 world_type: self.form.world_type,
                 gamemode: self.form.gamemode(),
-                cheats: self.form.cheats,
+                settings: self.form.creation_settings(),
             });
             self.form.seed_hint = None;
         }
-        if ui.button([x, 200.0, 200.0, 20.0], "Cancel", true) {
+        if ui.button(
+            [x, (ui.lh / 4.).floor() + 140., 200., 20.],
+            ctx.assets.lang.translate("gui.create_world.button.cancel"),
+            true,
+        ) {
             self.pop();
-        }
-    }
-
-    /// `ScreenWorldSettings`: world type and game rules for the pending world.
-    pub(super) fn world_settings(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>) {
-        let (lw, lh) = (ui.lw, ui.lh);
-        let cx = (lw / 2.0).floor();
-        ui.dirt_background();
-        ui.centered(cx, 20.0, "World Settings", WHITE);
-        let x = cx - 100.0;
-        let types = creatable_world_types();
-        let label = format!(
-            "World Type: {}",
-            world_type_name(ctx.assets, self.form.world_type)
-        );
-        let wt = [x, 48.0, 200.0, 20.0];
-        if ui.button(wt, &label, true) {
-            let i = types
-                .iter()
-                .position(|t| *t == self.form.world_type)
-                .map_or(0, |i| (i + 1) % types.len());
-            self.form.world_type = types[i];
-        }
-        if ui.input.right_pressed && ui.hovered(wt) {
-            let i = types
-                .iter()
-                .position(|t| *t == self.form.world_type)
-                .map_or(0, |i| (i + types.len() - 1) % types.len());
-            self.form.world_type = types[i];
-        }
-        ui.text(x, 80.0, "Game Rules", GRAY);
-        const RULES: [&str; 4] = [
-            "Daylight Cycle",
-            "Mob Spawning",
-            "Keep Inventory Off",
-            "Fire Spread",
-        ];
-        for (i, rule) in RULES.iter().enumerate() {
-            let on = self.form.rules[i];
-            let r = [
-                x + (i % 2) as f32 * 102.0,
-                92.0 + (i / 2) as f32 * 24.0,
-                98.0,
-                20.0,
-            ];
-            if ui.button(
-                r,
-                &format!("{rule}: {}", if on { "ON" } else { "OFF" }),
-                true,
-            ) {
-                self.form.rules[i] = !on;
-            }
-        }
-        let tip = ui
-            .hovered(wt)
-            .then(|| world_type_description(ctx.assets, self.form.world_type))
-            .flatten();
-        if ui.button([x, lh - 28.0, 200.0, 20.0], "Done", true) {
-            self.pop();
-        }
-        if let Some(t) = tip {
-            ui.tooltip(&t);
         }
     }
 
@@ -889,13 +1139,75 @@ mod tests {
     use bta_render::UiDrawList;
 
     #[test]
+    fn world_settings_survive_creation_and_reopening() {
+        use bta_core::nbt::NbtTag;
+        let mut form = CreateForm {
+            cheats: true,
+            ..Default::default()
+        };
+        assert!(form.creation_settings().overworld_settings.is_empty());
+        form.settings.open();
+        form.settings.allow_hostile = false;
+        form.settings
+            .mob_overrides
+            .insert("minecraft:pig".into(), false);
+        form.settings
+            .mob_overrides
+            .insert("minecraft:cow".into(), true);
+        form.settings
+            .rules
+            .insert("fireSpread".into(), NbtTag::String("foliage".into()));
+        form.settings
+            .rules
+            .insert("keepInventory".into(), NbtTag::Byte(1));
+        let settings = form.creation_settings();
+        assert_eq!(settings.game_rules.len(), 18);
+        assert_eq!(settings.spawn_config["hostile"], NbtTag::Byte(0));
+        assert_eq!(settings.spawn_config["passive"], NbtTag::Byte(1));
+        assert_eq!(
+            settings.spawn_config["overrides"].get_byte("minecraft:pig"),
+            Some(0)
+        );
+        assert_eq!(
+            settings.spawn_config["overrides"].get_byte("minecraft:cow"),
+            Some(1)
+        );
+        let tmp = crate::scenario::TempDir::new("world-rules").unwrap();
+        let manager = crate::config::WorldManager::new(tmp.path().join("saves"));
+        let summary = manager
+            .create_from_menu(
+                "Settings",
+                "New World",
+                1,
+                WorldType::Flat,
+                settings.clone(),
+            )
+            .unwrap();
+        for (dim, expected) in [
+            (0, &settings.overworld_settings),
+            (1, &settings.nether_settings),
+        ] {
+            let data = bta_core::level::DimensionData::from_world_dir(&summary.path, dim).unwrap();
+            assert_eq!(&data.dimension_settings, expected);
+            assert_eq!(
+                expected["minecraft:world_settings/starting_biome/enabled"],
+                NbtTag::Byte(0)
+            );
+        }
+        let level = bta_world::WorldStorage::open(summary.path).unwrap().level;
+        assert!(level.cheats_enabled);
+        assert_eq!(level.game_rules, settings.game_rules);
+        assert_eq!(level.spawn_config, settings.spawn_config);
+    }
+
+    #[test]
     fn new_world_starts_with_overworld_extended() {
         assert_eq!(
             CreateForm::default().world_type,
             WorldType::OverworldExtended
         );
         assert_eq!(
-            creatable_world_types()[..2],
+            crate::gui::world_settings::TYPES[..2],
             [WorldType::OverworldExtended, WorldType::OverworldDefault]
         );
     }
@@ -937,7 +1249,7 @@ mod tests {
             let mut drag = None;
             let mut ui = Ui::with_scale(&mut list, 400.0, 300.0, 1, &input, &mut drag, &|_| 32.0);
             let mut actions = Vec::new();
-            gui.world_list(&mut ui, &mut actions);
+            gui.world_list(&mut ui, &Default::default(), &mut actions);
             actions
         }
 

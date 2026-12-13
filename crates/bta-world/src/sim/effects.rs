@@ -1,5 +1,5 @@
 use super::*;
-use crate::entities::{MobSpecies, WorldEntity, WorldEntityKind};
+use crate::entities::{WorldEntity, WorldEntityKind};
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -7,12 +7,17 @@ pub enum ParticleKind {
     BlockBreak { block: u16, meta: u8 },
     Flame,
     Smoke,
+    DirectionalSmoke { velocity: DVec3 },
     LargeSmoke,
+    VentSmoke { lift: f64 },
+    VentFlame { velocity: DVec3 },
     RedstoneDust,
     AshMote,
     Explosion,
     DeathPuff { velocity: DVec3 },
     Splash,
+    FishingBubble { velocity: DVec3 },
+    FishingSplash { velocity: DVec3 },
     WaterEntry { width: f32, impact: f32 },
     Portal,
     Heart,
@@ -120,11 +125,17 @@ impl Sim {
     /// from the exploder, and `addEffects` lights fires for a flaming blast.
     pub(super) fn explode_from(&mut self, pos: DVec3, size: f32, blast: crate::entities::Blast) {
         use crate::entities::BlastSource;
-        let mut terrain = blast.source != BlastSource::Mob || self.rule_or("doMobGriefing", true);
+        let mut terrain =
+            !matches!(blast.source, BlastSource::Mob(_)) || self.rule_or("doMobGriefing", true);
         if blast.source == BlastSource::World && !self.rule_or("doExplosionGriefing", true) {
             terrain = false;
         }
-        let points = self.explode_with_terrain(pos, size, terrain);
+        let attacker = match blast.source {
+            BlastSource::Mob(Some(species)) => Some(species.key()),
+            BlastSource::Player => Some("minecraft:player"),
+            _ => None,
+        };
+        let points = self.explode_with_terrain(pos, size, terrain, attacker);
         if terrain && blast.flaming {
             self.explosion_fire(&points);
         }
@@ -151,6 +162,7 @@ impl Sim {
         pos: DVec3,
         size: f32,
         terrain: bool,
+        attacker: Option<&'static str>,
     ) -> std::collections::BTreeSet<BlockPos> {
         let points = crate::explosion::affected_blocks(
             &self.world,
@@ -164,7 +176,16 @@ impl Sim {
         if let Some((damage, push)) =
             crate::explosion::impact(&self.world, pos, size, self.player.position, body)
         {
-            self.player.blast_damage(damage, push);
+            if let Some(key) = attacker {
+                self.player.note_attacker(key, damage);
+            }
+            // Creeper blasts originate at the attacker's horizontal position.
+            let source = match attacker {
+                Some("minecraft:creeper") => Some(pos),
+                Some("minecraft:player") => Some(self.player.position),
+                _ => None,
+            };
+            self.player.blast_damage(damage, push, source);
         }
         self.particle(ParticleKind::Explosion, pos);
         let pitch = (1.0 + (self.sound_rng.next_float() - self.sound_rng.next_float()) * 0.2) * 0.7;
@@ -190,14 +211,19 @@ impl Sim {
     }
     pub(super) fn spawner_tick(&mut self, p: BlockPos, id: &str, delay: &mut i16) {
         let origin = center(p);
-        if self.player.position.distance_squared(origin) > 256. {
+        if self.player.position.distance_squared(origin) >= 256. {
             return;
         }
-        self.particle(ParticleKind::Smoke, origin);
-        self.particle(ParticleKind::Flame, origin);
+        let mut point = || f64::from(self.drop_rng.next_float()) - 0.5;
+        let at = origin + DVec3::new(point(), point(), point());
+        self.particle(ParticleKind::Smoke, at);
+        self.particle(ParticleKind::Flame, at);
+        if self.world.difficulty == 0 || id.eq_ignore_ascii_case("none") {
+            return;
+        }
         let next_delay = |r: &mut bta_core::rng::JavaRandom| 200 + r.next_int_bounded(600) as i16;
-        if *delay < 0 {
-            *delay = next_delay(&mut self.drop_rng)
+        if *delay == -1 {
+            *delay = next_delay(&mut self.drop_rng);
         }
         if *delay > 0 {
             *delay -= 1;
@@ -206,20 +232,28 @@ impl Sim {
         let Some(kind @ WorldEntityKind::Mob(species)) = WorldEntityKind::from_key(id) else {
             return;
         };
+        let area = Aabb {
+            min_x: origin.x - 8.5,
+            max_x: origin.x + 8.5,
+            min_y: origin.y - 4.5,
+            max_y: origin.y + 4.5,
+            min_z: origin.z - 8.5,
+            max_z: origin.z + 8.5,
+        };
+        let mut near = self
+            .extended_entities()
+            .filter(|e| {
+                e.pose.kind == kind
+                    && self
+                        .entities
+                        .actor_bounds(e.pose.id)
+                        .is_some_and(|b| b.intersects(&area))
+            })
+            .count();
         for _ in 0..4 {
-            let near = self
-                .extended_entities()
-                .filter(|e| {
-                    e.pose.kind == kind
-                        && (e.pose.position - origin)
-                            .abs()
-                            .cmple(DVec3::new(8.5, 4.5, 8.5))
-                            .all()
-                })
-                .count();
-            *delay = next_delay(&mut self.drop_rng);
             if near >= 6 {
-                break;
+                *delay = next_delay(&mut self.drop_rng);
+                return;
             }
             let r = &mut self.drop_rng;
             let pos = DVec3::new(
@@ -227,20 +261,20 @@ impl Sim {
                 (p.y + r.next_int_bounded(3) - 1) as f64,
                 p.z as f64 + (r.next_double() - r.next_double()) * 4.,
             );
-            let tile = BlockPos::from_coords(pos.to_array());
-            if !self.world.contains(tile) || self.world.blocks.is_collidable(self.world.block(tile))
-            {
-                continue;
+            let yaw = r.next_float() * 360.;
+            if self.can_spawn_mob(species, pos) {
+                let id = self.entities.spawn_extended(kind, pos, DVec3::ZERO);
+                self.entities.set_spawn_yaw(id, yaw);
+                self.entities.spawn_init(&self.world, id);
+                near += 1;
+                for _ in 0..20 {
+                    let mut offset = || (f64::from(self.drop_rng.next_float()) - 0.5) * 2.;
+                    let at = origin + DVec3::new(offset(), offset(), offset());
+                    self.particle(ParticleKind::Smoke, at);
+                    self.particle(ParticleKind::Flame, at);
+                }
             }
-            if matches!(
-                species,
-                MobSpecies::Pig | MobSpecies::Cow | MobSpecies::Chicken | MobSpecies::Sheep
-            ) && self.world.block(tile.offset(Direction::Down)) != GRASS
-            {
-                continue;
-            }
-            let id = self.entities.spawn_extended(kind, pos, DVec3::ZERO);
-            self.entities.spawn_init(&self.world, id);
+            *delay = next_delay(&mut self.drop_rng);
         }
     }
 }
@@ -261,7 +295,7 @@ mod impact_audio_tests {
         {
             for terrain in [false, true] {
                 let mut sim = Sim::new(World::new(887, WorldType::Empty)).unwrap();
-                sim.explode_with_terrain(position, 4.0, terrain);
+                sim.explode_with_terrain(position, 4.0, terrain, None);
                 let events = sim.step(InputFrame::default()).unwrap();
                 let cues: Vec<_> = events
                     .iter()

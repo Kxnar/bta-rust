@@ -10,6 +10,10 @@ pub(super) struct WorldText {
 }
 
 impl WorldText {
+    pub(super) fn before_cursor(&self) -> &str {
+        &self.value[..self.cursor]
+    }
+
     pub(super) fn focus(&mut self, tick: u64) {
         self.cursor = self.value.len();
         self.focused_at = tick;
@@ -92,12 +96,25 @@ impl WorldText {
         focused: bool,
         tick: u64,
     ) {
+        self.draw_field(ui, rect, hint, focused, tick, true);
+    }
+    pub(super) fn draw_field(
+        &self,
+        ui: &mut Ui<'_>,
+        rect: [f32; 4],
+        hint: &str,
+        focused: bool,
+        tick: u64,
+        background: bool,
+    ) {
         let [x, y, w, h] = rect;
         if ui.hovered(rect) {
             ui.cursor_icon = winit::window::CursorIcon::Text;
         }
-        ui.fill([x - 1.0, y - 1.0, w + 2.0, h + 2.0], GRAY);
-        ui.fill(rect, [0, 0, 0, 255]);
+        if background {
+            ui.fill([x - 1.0, y - 1.0, w + 2.0, h + 2.0], GRAY);
+            ui.fill(rect, [0, 0, 0, 255]);
+        }
         let (x, y) = (x + 4.0, y + (h - 8.0) / 2.0);
         if self.value.is_empty() && !focused {
             ui.text(x, y, hint, [0x5F, 0x5F, 0x5F, 255]);

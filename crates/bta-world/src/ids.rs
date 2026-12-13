@@ -1,4 +1,5 @@
 //! Numeric block IDs in the BTA 8.0.1 save format.
+pub(crate) const COBBLE_NETHERRACK: u16 = 800;
 pub const AIR: u16 = 0;
 pub const STONE: u16 = 1;
 pub(crate) const BASALT: u16 = 2;
@@ -179,6 +180,9 @@ pub(crate) const TROMMEL_IDLE: u16 = 670;
 pub(crate) const TROMMEL_ACTIVE: u16 = 671;
 pub(crate) const BASKET_ITEM: u16 = 16525;
 pub const BASKET: u16 = 900;
+pub(crate) const FISHING_ROD: u16 = 16474;
+pub(crate) const SPAWNER_WAND: u16 = 16536;
+pub(crate) const SLIMEBALL: u16 = 16469;
 pub const ACTIVATOR: u16 = 561;
 pub const DISPENSER: u16 = 560;
 pub(crate) const JUKEBOX: u16 = 780;
@@ -189,3 +193,8 @@ pub(crate) const REDSTONE_TORCH_IDLE: u16 = 460;
 pub const REDSTONE_TORCH_ACTIVE: u16 = 461;
 pub const REPEATER_IDLE: u16 = 510;
 pub const REPEATER_ACTIVE: u16 = 511;
+pub(crate) const MAGMA: u16 = 801;
+pub(crate) const BRIMTHAW: u16 = 1092;
+pub const THERMAL_VENT: u16 = 1025;
+pub(crate) const BOULDER_MAGMATIC: u16 = 1060;
+pub(crate) const BOULDER_SULFURIC: u16 = 1061;

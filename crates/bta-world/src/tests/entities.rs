@@ -67,8 +67,8 @@ fn skeleton_launches_from_its_hand_toward_the_player_once_per_cooldown() {
         DVec3::ZERO,
     );
     let mut player = crate::Player::new(DVec3::new(5.5, 7., 10.5));
-    mobs.update_hostiles(&world, &mut player, 1);
-    mobs.update_hostiles(&world, &mut player, 2);
+    mobs.update_hostiles(&world, &mut player, 1, 0);
+    mobs.update_hostiles(&world, &mut player, 2, 0);
 
     let mut arrows = mobs
         .extended_entities()
@@ -109,7 +109,8 @@ fn swimming_squid_pulses_and_pitches_into_motion() {
     let mut saw_rest = false;
     let mut swam = false;
     for _ in 0..64 {
-        sim.entities.tick_extra(&mut sim.world, &mut sim.player, 0);
+        sim.entities
+            .tick_extra(&mut sim.world, &mut sim.player, &Default::default(), false);
         let squid = sim
             .entities
             .extended_entities()
@@ -185,7 +186,7 @@ fn passive_population_and_hostile_pose_roundtrip() {
 fn clumping_obeys_range_count_metadata_and_toggle() {
     let mut sim = Sim::new(flat()).unwrap();
     sim.player.position = DVec3::new(1., 12., 1.);
-    for (x, n, meta) in [(8., 6, 0), (9., 5, 0), (8., 2, 1), (12., 2, 0)] {
+    for (x, n, meta) in [(8., 6, 0), (8.5, 5, 0), (8., 2, 1), (12., 2, 0)] {
         sim.entities.spawn(
             EntityKind::Dropped(ItemStack::with_meta(FOOD_APPLE, n, meta)),
             DVec3::new(x, 12., 5.),
@@ -194,8 +195,11 @@ fn clumping_obeys_range_count_metadata_and_toggle() {
     }
     sim.item_clumping = false;
     sim.step(Default::default()).unwrap();
+    assert_eq!(sim.entities.render_states().count(), 4);
     sim.item_clumping = true;
-    sim.step(Default::default()).unwrap();
+    for _ in 0..25 {
+        sim.step(Default::default()).unwrap();
+    }
     let stacks: Vec<_> = sim
         .entities
         .render_states()
@@ -204,7 +208,7 @@ fn clumping_obeys_range_count_metadata_and_toggle() {
             _ => None,
         })
         .collect();
-    assert_eq!(stacks, [(8, 0), (3, 0), (2, 1), (2, 0)]);
+    assert_eq!(stacks, [(11, 0), (2, 1), (2, 0)]);
 }
 
 #[test]
@@ -274,7 +278,8 @@ fn player_bow_and_flying_butterflies_face_their_direction_of_travel() {
             DVec3::new(8., 19., 8.),
             facing,
         );
-        sim.entities.tick_extra(&mut sim.world, &mut sim.player, 0);
+        sim.entities
+            .tick_extra(&mut sim.world, &mut sim.player, &Default::default(), false);
         let insect = sim
             .extended_entities()
             .find(|e| e.pose.id == butterfly)
@@ -409,7 +414,7 @@ fn vehicle_seats_match_java_player_feet_positions() {
             .entities
             .tick_vehicles(
                 &mut sim.world,
-                Some(id),
+                Some((id, sim.player.riding_height())),
                 &InputFrame::default(),
                 DVec3::ZERO,
                 &mut Vec::new(),
@@ -425,7 +430,7 @@ fn vehicle_seats_match_java_player_feet_positions() {
         .entities
         .tick_vehicles(
             &mut sim.world,
-            Some(pig),
+            Some((pig, sim.player.riding_height())),
             &InputFrame::default(),
             DVec3::ZERO,
             &mut Vec::new(),
@@ -494,7 +499,7 @@ fn boat_motion_matches_java_in_air_at_the_waterline_and_in_a_current() {
         let id = sim
             .entities
             .spawn_extended(WorldEntityKind::Boat, start, velocity);
-        let rider = input.as_ref().map(|_| id);
+        let rider = input.as_ref().map(|_| (id, sim.player.riding_height()));
         sim.entities.tick_vehicles(
             &mut sim.world,
             rider,

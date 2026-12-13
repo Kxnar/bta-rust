@@ -963,10 +963,13 @@ impl Opt {
                 step(u32::from(c.difficulty), 4),
                 ["Peaceful", "Easy", "Normal", "Hard"][usize::from(c.difficulty.min(3))].into(),
             ),
-            Opt::PlacementMode => Widget::Slider(
-                step(u32::from(c.placement_mode), 4),
-                ["Default", "Auto", "Horizontal", "Vertical"][usize::from(c.placement_mode.min(3))]
-                    .into(),
+            Opt::PlacementMode => Widget::Button(
+                match c.placement_mode {
+                    1 => "options.placementMode.facing",
+                    2 => "options.placementMode.side",
+                    _ => "options.placementMode.default",
+                }
+                .into(),
             ),
             Opt::AutoHit => Widget::Switch(c.auto_hit),
             Opt::EasyBridge => Widget::Switch(c.easy_bridge),
@@ -1155,7 +1158,6 @@ impl Opt {
             // BTA `int(cameraFov * 100 + 30)`: 30..=130 degrees.
             Opt::Fov => c.fov = (30.0 + f64::from(v) * 100.0).trunc().clamp(30.0, 130.0) as f32,
             Opt::Difficulty => c.difficulty = from_step(v, 4) as u8,
-            Opt::PlacementMode => c.placement_mode = from_step(v, 4) as u8,
             Opt::GuiScale => {
                 let n = gui_max.max(1);
                 let idx = from_step(v, n + 1);
@@ -1199,6 +1201,7 @@ impl Opt {
     /// Flip a switch.
     pub(crate) fn toggle(self, c: &mut GameConfig) {
         match self {
+            Opt::PlacementMode => c.placement_mode = (c.placement_mode + 1) % 3,
             Opt::AutoHit => c.auto_hit = !c.auto_hit,
             Opt::EasyBridge => c.easy_bridge = !c.easy_bridge,
             Opt::EasyBridgeOutline => c.easy_bridge_outline = !c.easy_bridge_outline,
@@ -1322,6 +1325,22 @@ fn sensitivity_pos(c: &GameConfig) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn placement_mode_cycles_java_options_and_resets() {
+        let mut config = GameConfig::default();
+        let opt = Opt::PlacementMode;
+        for mode in ["default", "facing", "side", "default"] {
+            assert_eq!(
+                opt.widget(&config, 3),
+                Widget::Button(format!("options.placementMode.{mode}"))
+            );
+            assert_eq!(opt.changed(&config, 3), mode != "default");
+            opt.toggle(&mut config);
+        }
+        opt.reset(&mut config);
+        assert_eq!(config.placement_mode, 0);
+    }
 
     #[test]
     fn mouse_sensitivity_slider_follows_java_cubic_curve() {

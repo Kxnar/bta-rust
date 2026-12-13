@@ -148,66 +148,12 @@ impl Entities {
     }
 }
 impl Entity<WorldEntityKind> {
-    fn set_wolf_path(&mut self, world: &World, to: BlockPos, range: u16) {
-        let from = BlockPos::from_coords(self.state.position.to_array());
-        self.wolf_path = crate::pathfinding::ground_path(world, from, to, range).into();
-    }
-
-    fn roam(&mut self, world: &World, sky_darkness: u8) {
-        let origin = BlockPos::from_coords(self.state.position.to_array());
-        let mut best = origin;
-        let mut best_weight = f32::NEG_INFINITY;
-        for _ in 0..10 {
-            let candidate = BlockPos {
-                x: origin.x + self.rng.next_int_bounded(13) - 6,
-                y: origin.y + self.rng.next_int_bounded(7) - 3,
-                z: origin.z + self.rng.next_int_bounded(13) - 6,
-            };
-            let weight = if !world.contains(candidate) {
-                0.
-            } else if world.block(candidate.offset(crate::Direction::Down)) == crate::ids::GRASS {
-                10.
-            } else {
-                let light = world.packed_light(candidate);
-                let level = (light >> 4).saturating_sub(sky_darkness).max(light & 15);
-                crate::lighting::ramp(level) - 0.5
-            };
-            if weight > best_weight {
-                best = candidate;
-                best_weight = weight;
-            }
-        }
-        self.set_wolf_path(world, best, 10);
-    }
-
-    fn step_wolf_path(&mut self) {
-        let width = f64::from(MobSpecies::Wolf.properties().width);
-        while let Some(next) = self.wolf_path.front() {
-            let delta = DVec3::new(
-                f64::from(next.x) + 0.5 - self.state.position.x,
-                0.,
-                f64::from(next.z) + 0.5 - self.state.position.z,
-            );
-            if delta.length_squared() < (width * 2.).powi(2) {
-                self.wolf_path.pop_front();
-                continue;
-            }
-            let direction = delta.normalize_or_zero() * 0.1;
-            self.velocity.x = direction.x;
-            self.velocity.z = direction.z;
-            if self.grounded && f64::from(next.y) > (self.state.position.y + 0.5).floor() {
-                self.velocity.y = 0.42;
-            }
-            break;
-        }
-    }
-
     fn follow_owner(&mut self, world: &World, position: DVec3, distance: f32) {
         let to = BlockPos::from_coords(position.to_array());
         if distance < 17. {
-            self.set_wolf_path(world, to, 16);
+            self.set_path(world, position, 16, MobSpecies::Wolf);
         }
-        if !self.wolf_path.is_empty() || distance <= 12. {
+        if !self.ground_path.is_empty() || distance <= 12. {
             return;
         }
         let normal_cube =
@@ -243,6 +189,8 @@ pub(super) fn tick_wolf(
     effects: &mut TickEffects,
     owner_uuid: Option<u128>,
     sky_darkness: u8,
+    drops: &mut [Entity],
+    world_rng: &mut JavaRandom,
 ) {
     let p = e.state.position;
     let sitting = e.original.get("Sitting") == Some(&Tag::Byte(1));
@@ -252,7 +200,12 @@ pub(super) fn tick_wolf(
     let target = e
         .target
         .and_then(|id| targets.iter().find(|(i, _, _)| *i == id));
-    if target.is_none() {
+    let item = e.target.and_then(|id| {
+        drops
+            .iter()
+            .find(|d| d.state.id == id && retrievable(world, d))
+    });
+    if target.is_none() && item.is_none() {
         e.target = None;
     }
     let angry = e.original.get("Angry") == Some(&Tag::Byte(1));
@@ -264,36 +217,52 @@ pub(super) fn tick_wolf(
                 (bounds.min_z + bounds.max_z) * 0.5,
             )
         })
+        .or_else(|| item.map(|d| d.state.position.with_y(d.bounds().min_y)))
         .unwrap_or(player.position);
     let delta = dest - p;
-    let pursuing = target.is_some() || (angry && !player.dead && delta.length_squared() < 256.);
+    let pursuing = item.is_some()
+        || target.is_some()
+        || (angry && !player.dead && delta.length_squared() < 256.);
     let is_owner = owned_wolf(&e.original, owner_uuid);
     if !sitting {
-        if pursuing && (e.wolf_path.is_empty() || e.rng.next_int_bounded(20) == 0) {
-            e.set_wolf_path(world, BlockPos::from_coords(dest.to_array()), 16);
-        } else if (e.wolf_path.is_empty() && e.rng.next_int_bounded(80) == 0)
+        if pursuing && (e.ground_path.is_empty() || e.rng.next_int_bounded(20) == 0) {
+            e.set_path(world, dest, 16, MobSpecies::Wolf);
+        } else if (e.ground_path.is_empty() && e.rng.next_int_bounded(80) == 0)
             || e.rng.next_int_bounded(80) == 0
         {
             // MobPathfinder gets a second roll if the first fails with no active path.
-            e.roam(world, sky_darkness);
+            e.roam(world, sky_darkness, MobSpecies::Wolf);
         }
-        if !e.wolf_path.is_empty() && e.rng.next_int_bounded(100) == 0 {
-            e.wolf_path.clear();
+        if !e.ground_path.is_empty() && e.rng.next_int_bounded(100) == 0 {
+            e.ground_path.clear();
         }
-        e.step_wolf_path();
+        if e.ground_path.is_empty() {
+            e.forward = 0.;
+        } else {
+            e.follow_path(
+                world,
+                MobSpecies::Wolf,
+                1.1,
+                pursuing.then_some(dest),
+                false,
+            );
+        }
         let distance = p.distance(player.position) as f32;
-        if e.wolf_path.is_empty() && is_owner && distance > 5. {
+        if e.ground_path.is_empty() && is_owner && distance > 5. {
             e.follow_owner(world, player.position, distance);
         }
     }
+    if !pursuing {
+        choose_target(e, world, targets, drops, world_rng);
+    }
     e.wander = e.wander.saturating_sub(1);
-    if !sitting && delta.length_squared() < 1.5 * 1.5 && e.wander == 0 {
+    if !sitting && item.is_none() && delta.length_squared() < 1.5 * 1.5 && e.wander == 0 {
         if let Some(&(id, species, _)) = target {
             effects.hits.push(HitEffect {
                 id,
                 species,
                 hurt: Hurt {
-                    damage: 4,
+                    damage: if tamed_wolf(&e.original) { 4 } else { 2 },
                     kind: Some(DamageType::Combat),
                     attacker: Attacker::Mob(MobSpecies::Wolf),
                     push: delta.normalize_or_zero() * 0.2,
@@ -303,7 +272,8 @@ pub(super) fn tick_wolf(
             e.wander = 20;
         } else if pursuing && !is_owner {
             let before = player.health;
-            player.damage(2);
+            player.note_attacker(MobSpecies::Wolf.key(), 2);
+            player.damage_from(2, Some(e.state.position));
             if player.health < before {
                 effects.attackers.push((e.state.id, MobSpecies::Wolf));
             }
@@ -318,4 +288,154 @@ pub(super) fn tick_wolf(
         e.original.insert("Sitting".into(), Tag::Byte(0));
     }
     e.advance(world, player.position, e.ext_bounds(), true, false);
+    collect_stack(e, drops);
+}
+
+fn retrievable(world: &World, drop: &Entity) -> bool {
+    use crate::player::liquid;
+    if !matches!(drop.state.kind,EntityKind::Dropped(stack) if stack.count>0) || !drop.grounded {
+        return false;
+    }
+    let b = drop.bounds();
+    !liquid::water_contact(world, b, false).0
+        && !liquid::damaging_liquids(world, b).0
+        && !crate::player::head_in_wall(world, drop.state.position, 0.25)
+}
+
+fn choose_target(
+    wolf: &mut Entity<WorldEntityKind>,
+    world: &World,
+    actors: &[(u64, MobSpecies, Aabb)],
+    drops: &[Entity],
+    rng: &mut JavaRandom,
+) {
+    let area = wolf_alert_range(wolf.state.position);
+    if wolf.ground_path.is_empty() && !tamed_wolf(&wolf.original) && rng.next_int_bounded(50) == 0 {
+        let prey: Vec<_> = actors
+            .iter()
+            .filter(|(_, kind, b)| {
+                matches!(kind, MobSpecies::Sheep | MobSpecies::Deer) && area.intersects(b)
+            })
+            .collect();
+        if !prey.is_empty() {
+            wolf.target = Some(prey[rng.next_int_bounded(prey.len() as i32) as usize].0);
+            return;
+        }
+    }
+    if wolf
+        .original
+        .get("HeldItem")
+        .and_then(save_state::stack)
+        .is_some_and(|s| s.id > 0)
+    {
+        return;
+    }
+    let nearby: Vec<_> = drops
+        .iter()
+        .filter(|d| {
+            matches!(d.state.kind,EntityKind::Dropped(s) if s.count>0)
+                && area.intersects(&d.bounds())
+        })
+        .collect();
+    let mut tried = vec![false; nearby.len()];
+    let mut left = nearby.len();
+    while left > 0 {
+        let i = rng.next_int_bounded(nearby.len() as i32) as usize;
+        if tried[i] {
+            continue;
+        }
+        let drop = nearby[i];
+        if retrievable(world, drop) {
+            wolf.target = Some(drop.state.id);
+            return;
+        }
+        tried[i] = true;
+        left -= 1;
+    }
+}
+
+fn collect_stack(wolf: &mut Entity<WorldEntityKind>, drops: &mut [Entity]) {
+    if wolf
+        .original
+        .get("HeldItem")
+        .and_then(save_state::stack)
+        .is_some()
+    {
+        return;
+    }
+    let body = wolf.ext_bounds();
+    for drop in drops {
+        if let EntityKind::Dropped(stack) = drop.state.kind
+            && stack.count > 0
+            && drop.pickup_delay == 0
+            && body.intersects(&drop.bounds())
+        {
+            wolf.original.insert(
+                "HeldItem".into(),
+                Tag::Compound(save_state::write_stack(stack)),
+            );
+            drop.remove_drop();
+            break;
+        }
+    }
+}
+
+#[test]
+fn hunting_and_stack_retrieval_match_wolf_tick() {
+    let mut world = World::new(112, crate::WorldType::Empty);
+    world.ensure_chunk(crate::ChunkPos { x: 0, z: 0 }).unwrap();
+    let p = DVec3::new(5.5, 21., 8.5);
+    for kind in [MobSpecies::Sheep, MobSpecies::Deer, MobSpecies::Cow] {
+        let mut wolf = Entity::new(1, WorldEntityKind::Mob(MobSpecies::Wolf), p, DVec3::ZERO);
+        let actor = Entity::new(
+            2,
+            WorldEntityKind::Mob(kind),
+            DVec3::new(10., 21., 8.5),
+            DVec3::ZERO,
+        );
+        choose_target(
+            &mut wolf,
+            &world,
+            &[(2, kind, actor.ext_bounds())],
+            &[],
+            &mut JavaRandom::new(18),
+        );
+        assert_eq!(wolf.target, (kind != MobSpecies::Cow).then_some(2));
+    }
+    for (near, grounded, delay, occupied, expected) in [
+        (false, true, 0, false, 0),
+        (false, false, 0, false, 0),
+        (true, true, 0, false, 13),
+        (true, true, 2, false, 0),
+        (true, true, 0, true, 2),
+    ] {
+        let mut wolf = Entity::new(1, WorldEntityKind::Mob(MobSpecies::Wolf), p, DVec3::ZERO);
+        if occupied {
+            wolf.original.insert(
+                "HeldItem".into(),
+                Tag::Compound(save_state::write_stack(ItemStack::new(1, 2))),
+            );
+        }
+        let mut drops = [Entity::new(
+            2,
+            EntityKind::Dropped(ItemStack::new(1, 13)),
+            DVec3::new(if near { 5.5 } else { 10. }, 21.25, 8.5),
+            DVec3::ZERO,
+        )];
+        drops[0].grounded = grounded;
+        drops[0].pickup_delay = delay;
+        choose_target(&mut wolf, &world, &[], &drops, &mut JavaRandom::new(18));
+        assert_eq!(wolf.target, (grounded && !occupied).then_some(2));
+        collect_stack(&mut wolf, &mut drops);
+        assert_eq!(
+            wolf.original
+                .get("HeldItem")
+                .and_then(save_state::stack)
+                .map_or(0, |s| s.count),
+            expected
+        );
+        assert!(
+            matches!(drops[0].state.kind,EntityKind::Dropped(stack) if stack.count==if expected==13{0}else{13})
+        );
+    }
 }

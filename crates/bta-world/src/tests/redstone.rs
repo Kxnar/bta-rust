@@ -661,14 +661,14 @@ fn dispenser_sounds_and_smoke() {
     assert!(
         !sim.drain_particles()
             .iter()
-            .any(|e| e.kind == crate::sim::ParticleKind::Smoke)
+            .any(|e| matches!(e.kind, crate::sim::ParticleKind::DirectionalSmoke { .. }))
     );
     let (mut sim, d, sounds) = dispense_once(Some(ItemStack::new(DIRT, 1)));
     assert!(sounds.contains(&(d, "tile.dispenser.eject")));
     let smoke = sim
         .drain_particles()
         .iter()
-        .filter(|e| e.kind == crate::sim::ParticleKind::Smoke)
+        .filter(|e| matches!(e.kind, crate::sim::ParticleKind::DirectionalSmoke { .. }))
         .count();
     assert_eq!(smoke, 10);
     let (_, d, sounds) = dispense_once(Some(ItemStack::new(16390, 1)));
@@ -705,5 +705,31 @@ fn sneaking_with_an_item_skips_note_block_and_timer_use() {
         })
         .unwrap();
         assert_ne!(sim.world.meta(block) & mask, meta, "{id} empty-handed");
+    }
+}
+
+// BLOCK-19: isSolidRender() is true, isCubeShaped() is false.
+#[test]
+fn closed_conduit_insulates_a_strong_signal() {
+    let mut sim = loaded(0);
+    let pos = p(8, 9, 8);
+    sim.world
+        .set_block(pos.offset(Direction::Down), REDSTONE_TORCH_ACTIVE, 5);
+    sim.world.set_block(pos, STONE, 0);
+    assert!(crate::redstone::signal(
+        &sim.world,
+        pos,
+        Direction::West,
+        true
+    ));
+    for data in [0, 240] {
+        sim.world.set_block(pos, crate::redstone::CONDUIT, data);
+        assert!(sim.world.blocks.is_opaque(crate::redstone::CONDUIT));
+        assert!(!crate::redstone::signal(
+            &sim.world,
+            pos,
+            Direction::West,
+            true
+        ));
     }
 }

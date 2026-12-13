@@ -23,7 +23,13 @@ pub(crate) const EXTRACT_PREFIXES: &[&str] = &[
 ];
 /// Exact JAR entries copied into the cache (`pack.png` is the Default asset pack
 /// thumbnail, `bta_assets::packs::DEFAULT_THUMBNAIL`).
-pub(crate) const EXTRACT_FILES: &[&str] = &["terrain.tiles", "items.tiles", "font.txt", "pack.png"];
+pub(crate) const EXTRACT_FILES: &[&str] = &[
+    "terrain.tiles",
+    "items.tiles",
+    "font.txt",
+    "credits.txt",
+    "pack.png",
+];
 const MAX_ENTRY_BYTES: u64 = 64 << 20;
 
 #[derive(Debug, Clone, Default)]
@@ -218,6 +224,7 @@ mod tests {
         assert!(wanted("terrain.tiles"));
         for p in [
             "font.txt",
+            "credits.txt",
             "pack.png",
             "bg/backgrounds.json",
             "bg/wildedit_1.png",

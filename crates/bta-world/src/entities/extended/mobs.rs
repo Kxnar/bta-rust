@@ -63,7 +63,8 @@ pub(super) fn tick_squid(e: &mut Entity<WorldEntityKind>, world: &World) {
         t[2] = crate::math::trig(f, false) * 0.2;
     }
     // MobSquid.moveEntityWithHeading: a plain Entity.move.
-    let m = move_body(world, e.ext_bounds(), e.velocity, e.grounded, 0.5);
+    let velocity = e.spike_motion();
+    let m = move_body(world, e.ext_bounds(), velocity, e.grounded, 0.5);
     e.state.position += m.delta;
     e.grounded = m.grounded;
     if m.delta.x != e.velocity.x {
@@ -157,8 +158,112 @@ fn touching_non_water(world: &World, b: Aabb) -> bool {
     false
 }
 
-pub(super) fn tick_flying_mob(e: &mut Entity<WorldEntityKind>, world: &World) {
+impl Entity<WorldEntityKind> {
+    /// MobGhast.updateAI computes the impulse from the *previous* waypoint,
+    /// even when this tick selects a replacement for the traversal check.
+    pub(in crate::entities) fn ghast_course(&mut self, world: &World) {
+        let p = self.state.position;
+        let delta = self.flight_waypoint - p;
+        let squared = delta.length_squared();
+        if !(1.0..=3600.0).contains(&squared) {
+            let mut offset = || f64::from((self.rng.next_float() * 2. - 1.) * 16.);
+            self.flight_waypoint = p + DVec3::new(offset(), offset(), offset());
+        }
+        if self.wander > 0 {
+            self.wander -= 1;
+            return;
+        }
+        // courseChangeCooldown-- <= 0, then += nextInt(5) + 2.
+        self.wander = self.rng.next_int_bounded(5) as u32 + 1;
+        let distance = f64::from(squared.sqrt() as f32);
+        let step = (self.flight_waypoint - p) / distance;
+        let mut body = self.ext_bounds();
+        for _ in 1..distance.ceil() as usize {
+            body = body.offset(step.x, step.y, step.z);
+            let min = BlockPos::from_coords([body.min_x, body.min_y, body.min_z]).chunk();
+            let max = BlockPos::from_coords([body.max_x, body.max_y, body.max_z]).chunk();
+            // A ghast spans at most two chunks along each horizontal axis.
+            let loaded = [min.x, max.x].into_iter().all(|x| {
+                [min.z, max.z]
+                    .into_iter()
+                    .all(|z| world.has_chunk(crate::ChunkPos { x, z }))
+            });
+            if !loaded || !physics::obstacles(world, body).is_empty() {
+                self.flight_waypoint = p;
+                return;
+            }
+        }
+        self.velocity += delta / distance * 0.1;
+    }
+}
+
+// MobButterfly.updateAI accelerates before considering a new course.
+fn butterfly_course(e: &mut Entity<WorldEntityKind>, world: &World, player: DVec3) {
+    let p = e.state.position;
+    let toward = player - p;
+    if toward.length_squared() < 4. {
+        let horizontal = toward.x.hypot(toward.z);
+        e.flight_waypoint = p + DVec3::new(
+            toward.x / horizontal * (-5.),
+            4.,
+            toward.z / horizontal * (-5.),
+        );
+    }
+    let delta = e.flight_waypoint - p;
+    let distance = f64::from(delta.length() as f32);
+    if distance > 32. {
+        e.flight_waypoint = p;
+        return;
+    }
+    if distance > 1. {
+        e.velocity += delta / distance * 0.01;
+        e.state.yaw =
+            (e.velocity.x.atan2(e.velocity.z) * 180. / f64::from(std::f32::consts::PI)) as f32;
+    }
+    if e.wander > 0 {
+        e.wander -= 1;
+        return;
+    }
+    e.wander = e.rng.next_int_bounded(40) as u32 + 19;
+    if distance > 1. {
+        let step = delta / distance;
+        let mut body = e.ext_bounds();
+        if (0..distance.ceil() as usize).all(|_| {
+            body = body.offset(step.x, step.y, step.z);
+            physics::obstacles(world, body).is_empty()
+        }) {
+            return;
+        }
+    }
+    let mut offset = |scale| f64::from((e.rng.next_float() * 2. - 1.) * scale);
+    let next = p + DVec3::new(offset(16.), offset(5.), offset(16.));
+    let at = BlockPos::from_coords(next.to_array());
+    let supported = (0..3).any(|dy| world.block(BlockPos { y: at.y - dy, ..at }) != 0);
+    e.flight_waypoint = if next.y > p.y && !supported { p } else { next };
+}
+
+pub(super) fn tick_flying_mob(e: &mut Entity<WorldEntityKind>, world: &World, player: DVec3) {
     e.state.hurt_ticks = e.state.hurt_ticks.saturating_sub(1);
+    if e.state.kind == WorldEntityKind::Mob(MobSpecies::Butterfly) {
+        butterfly_course(e, world, player);
+    }
+    if matches!(
+        e.state.kind,
+        WorldEntityKind::Mob(MobSpecies::Ghast | MobSpecies::Butterfly)
+    ) {
+        let drag = f64::from(mob_movement_scale(world, e.state.position, e.grounded));
+        let velocity = e.spike_motion();
+        let movement = move_body(world, e.ext_bounds(), velocity, e.grounded, 0.5);
+        e.state.position += movement.delta;
+        e.grounded = movement.grounded;
+        for axis in 0..3 {
+            if movement.delta[axis] != velocity[axis] {
+                e.velocity[axis] = 0.;
+            }
+        }
+        e.velocity *= drag;
+        return;
+    }
     if e.wander == 0 {
         let v = DVec3::new(
             f64::from(e.rng.next_float() * 2. - 1.),
@@ -169,13 +274,8 @@ pub(super) fn tick_flying_mob(e: &mut Entity<WorldEntityKind>, world: &World) {
         e.wander = e.rng.next_int_bounded(5) as u32 + 2;
     }
     e.wander -= 1;
-    if e.state.kind == WorldEntityKind::Mob(MobSpecies::Butterfly)
-        && (e.velocity.x != 0. || e.velocity.z != 0.)
-    {
-        // MobButterfly.updateAI and MobRendererButterfly use positive yaw toward +X.
-        e.state.yaw = e.velocity.x.atan2(e.velocity.z).to_degrees() as f32;
-    }
-    e.state.position += move_body(world, e.ext_bounds(), e.velocity, false, 0.).delta;
+    let velocity = e.spike_motion();
+    e.state.position += move_body(world, e.ext_bounds(), velocity, false, 0.).delta;
     e.velocity *= 0.91;
 }
 
@@ -205,7 +305,8 @@ pub(super) fn tick_slime(
     }
     if size > 1 && delta.length() < 0.6 * f64::from(size) {
         let before = player.health;
-        player.damage(size);
+        player.note_attacker(MobSpecies::Slime.key(), size);
+        player.damage_from(size, Some(e.state.position));
         if player.health < before {
             effects.attackers.push((e.state.id, MobSpecies::Slime));
         }
@@ -248,10 +349,50 @@ impl Entities {
                 WorldEntityKind::PrimedTnt => {
                     out.push((ParticleKind::Smoke, e.state.position + DVec3::Y * 0.5))
                 }
-                WorldEntityKind::Fireball => out.push((ParticleKind::Flame, e.state.position)),
                 _ => {}
             }
         }
         out
+    }
+}
+
+#[test]
+fn butterfly_flight_matches_near_and_far_player_offsets() {
+    let mut world = World::new(123, crate::WorldType::Empty);
+    world.ensure_chunk(crate::ChunkPos { x: 0, z: 0 }).unwrap();
+    let p = DVec3::new(8.5, 21.5, 8.5);
+    for dx in [-3_f64, -1., -0.5, 0.5, 1., 3.] {
+        for seed in 0..24 {
+            let mut e = Entity::new(
+                1,
+                WorldEntityKind::Mob(MobSpecies::Butterfly),
+                p,
+                DVec3::ZERO,
+            );
+            e.wander = 10;
+            e.rng = JavaRandom::new(seed);
+            butterfly_course(&mut e, &world, p + DVec3::new(dx, -1.5, 0.));
+            if dx.abs() <= 1. {
+                assert_eq!(e.flight_waypoint, p + DVec3::new(-dx.signum() * 5., 4., 0.));
+                assert_eq!(
+                    e.velocity,
+                    DVec3::new(
+                        -dx.signum() * 0.0078086879785825855,
+                        0.006246950382866069,
+                        0.
+                    )
+                );
+            } else {
+                assert_eq!(e.flight_waypoint, DVec3::ZERO);
+                assert_eq!(
+                    e.velocity,
+                    DVec3::new(
+                        -0.0034507543004070568,
+                        -0.008728378524559027,
+                        -0.0034507543004070568
+                    )
+                );
+            }
+        }
     }
 }

@@ -1,7 +1,7 @@
 //! Client recipe book over the prepared registry: the 690 BTA 8.0.1 recipes split into
 //! the guidebook categories (Crafting 594 / Furnace 27 / Blast Furnace 60 / Trommel 9),
 //! grid matching for the 2x2 and 3x3 crafting screens, furnace/blast furnace smelting
-//! lookups, fuel values and "how is this made / what is this used for" indexes.
+//! lookups and fuel values. Guidebook searches use the grouped catalog.
 //!
 //! Matching is pre-filtered by each recipe's possible ingredient ids so a grid change
 //! costs a handful of exact checks instead of 594.
@@ -33,16 +33,6 @@ impl Category {
             }
             _ => return None,
         })
-    }
-
-    /// Guidebook tab label (`guidebook.section.*`).
-    pub(crate) fn label(self) -> &'static str {
-        match self {
-            Self::Crafting => "Crafting",
-            Self::Furnace => "Furnace",
-            Self::Blast => "Blast Furnace",
-            Self::Trommel => "Trommel",
-        }
     }
 }
 
@@ -78,7 +68,7 @@ impl Choice {
 #[derive(Clone, Debug)]
 pub(crate) struct WeightedOutput {
     pub(crate) stack: ItemStack,
-    pub(crate) weight: f64,
+    pub(crate) meta_range: Option<[i16; 2]>,
     pub(crate) min: u16,
     pub(crate) max: u16,
 }
@@ -136,6 +126,9 @@ impl DyeEncoding {
 }
 
 impl Entry {
+    pub(crate) fn guide_dye_meta(&self, meta: i16) -> i16 {
+        self.dye_encoding.encode(meta)
+    }
     /// Number of non-empty grid cells a match needs.
     pub(crate) fn cells(&self) -> usize {
         if self.shaped {
@@ -143,14 +136,6 @@ impl Entry {
         } else {
             self.inputs.len()
         }
-    }
-
-    /// Item ids this recipe can produce (output or any weighted output).
-    pub(crate) fn products(&self) -> impl Iterator<Item = u16> + '_ {
-        self.output
-            .iter()
-            .map(|s| s.id)
-            .chain(self.weighted.iter().map(|w| w.stack.id))
     }
 
     fn matches_cell_count(&self, filled: usize) -> bool {
@@ -166,8 +151,6 @@ impl Entry {
 pub(crate) struct RecipeBook {
     pub(crate) entries: Vec<Entry>,
     by_category: HashMap<Category, Vec<usize>>,
-    producing: HashMap<u16, Vec<usize>>,
-    using: HashMap<u16, Vec<usize>>,
     max_damage: HashMap<u16, u16>,
 }
 
@@ -216,22 +199,12 @@ impl RecipeBook {
             entries.push(Self::entry(reg, r, category, dye, wet_sponge));
         }
         let mut by_category: HashMap<Category, Vec<usize>> = HashMap::new();
-        let mut producing: HashMap<u16, Vec<usize>> = HashMap::new();
-        let mut using: HashMap<u16, Vec<usize>> = HashMap::new();
         for (i, e) in entries.iter().enumerate() {
             by_category.entry(e.category).or_default().push(i);
-            for p in e.products().collect::<HashSet<_>>() {
-                producing.entry(p).or_default().push(i);
-            }
-            for &id in &e.ids {
-                using.entry(id).or_default().push(i);
-            }
         }
         Self {
             entries,
             by_category,
-            producing,
-            using,
             max_damage: reg
                 .items
                 .iter()
@@ -340,7 +313,7 @@ impl RecipeBook {
                 .filter_map(|w| {
                     Some(WeightedOutput {
                         stack: resolve(reg, &w.stack)?,
-                        weight: w.weight,
+                        meta_range: w.meta_range,
                         min: w.min_yield,
                         max: w.max_yield,
                     })
@@ -370,14 +343,6 @@ impl RecipeBook {
 
     pub(crate) fn category(&self, c: Category) -> &[usize] {
         self.by_category.get(&c).map_or(&[], Vec::as_slice)
-    }
-
-    pub(crate) fn producing(&self, id: u16) -> &[usize] {
-        self.producing.get(&id).map_or(&[], Vec::as_slice)
-    }
-
-    pub(crate) fn using(&self, id: u16) -> &[usize] {
-        self.using.get(&id).map_or(&[], Vec::as_slice)
     }
 
     /// The crafting recipe a 3x3 grid (row-major; a 2x2 grid uses cells 0,1,3,4)
@@ -747,8 +712,17 @@ mod tests {
                 .map(|s| s.1.id),
             Some(4)
         );
-        assert_eq!(book.producing(4).len(), 1);
-        assert_eq!(book.using(1).len(), 1);
+        assert_eq!(
+            book.entries
+                .iter()
+                .filter(|e| e.output.is_some_and(|s| s.id == 4))
+                .count(),
+            1
+        );
+        assert_eq!(
+            book.entries.iter().filter(|e| e.ids.contains(&1)).count(),
+            1
+        );
         assert_eq!(
             bta_world::inventory::Furnace::fuel_ticks(&reg, ItemStack::new(5, 1)),
             1600

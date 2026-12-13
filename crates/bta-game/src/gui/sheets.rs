@@ -25,6 +25,13 @@ const PAD: u32 = 2;
 
 /// `(name, path relative to textures/, crop [x, y, w, h] or None for the opaque bbox)`.
 pub(crate) const SHEETS: &[(&str, &str, Option<[u32; 4]>)] = &[
+    ("world_folder", "gui/sprites/misc/button_folder.png", None),
+    (
+        "world_folder_hover",
+        "gui/sprites/misc/button_folder_highlighted.png",
+        None,
+    ),
+    ("label_scroll", "gui/scroll.png", Some([0, 0, 113, 34])),
     (
         "container",
         "gui/container/container.png",
@@ -70,6 +77,7 @@ pub(crate) const SHEETS: &[(&str, &str, Option<[u32; 4]>)] = &[
         "gui/container/guidebook/guidebook.png",
         Some([0, 0, 256, 256]),
     ),
+    ("doom", "gui/hud/doom.png", Some([0, 0, 256, 256])),
     ("sign", "entity/sign.png", Some([0, 0, 64, 32])),
     (
         "ach_normal",
@@ -264,6 +272,81 @@ pub(crate) fn pixel_sprite(assets: &PreparedAssets, rel: &str) -> Option<Arc<Pix
                 .load_texture(rel)
                 .ok()
                 .map(|img| Arc::new(PixelSprite::from_image(&img)))
+        })
+        .clone()
+}
+
+/// Compose the board with the picture using TileEntityRendererSign's
+/// ZERO/SRC_COLOR blend. The barricade replaces the wood entirely.
+pub(super) fn sign_face(
+    assets: &PreparedAssets,
+    paint: Option<&str>,
+    picture: &str,
+    dim: bool,
+) -> Option<Arc<PixelSprite>> {
+    let mut cache = pixel_cache().lock().ok()?;
+    cache
+        .entry(format!(
+            "sign-face/{}/{picture}/{dim}",
+            paint.unwrap_or("plain")
+        ))
+        .or_insert_with(|| {
+            let path = paint.map_or_else(
+                || "entity/sign.png".to_string(),
+                |s| format!("entity/sign/{s}.png"),
+            );
+            let wood = assets.load_texture(&path).ok()?;
+            let image = (picture != "none")
+                .then(|| assets.load_texture(&format!("gui/sign/{picture}.png")).ok())
+                .flatten();
+            let width = (wood.width * 24 / 64).max(image.as_ref().map_or(0, |i| i.width));
+            let height = (wood.height * 12 / 32).max(image.as_ref().map_or(0, |i| i.height));
+            if width == 0 || height == 0 {
+                return None;
+            }
+            let mut face = RgbaImage {
+                width,
+                height,
+                rgba: Vec::with_capacity((width * height * 4) as usize),
+            };
+            for y in 0..height {
+                for x in 0..width {
+                    let u = ((2 * width + 24 * x) * wood.width) / (64 * width);
+                    let v = ((2 * height + 12 * y) * wood.height) / (32 * height);
+                    let base = ((u + v * wood.width) * 4) as usize;
+                    let mut texel = [255; 4];
+                    let shade = |v: u8| {
+                        if dim {
+                            ((3 * u16::from(v) + 2) / 4) as u8
+                        } else {
+                            v
+                        }
+                    };
+                    for (v, &channel) in texel[..3].iter_mut().zip(&wood.rgba[base..base + 3]) {
+                        *v = shade(channel);
+                    }
+                    if let Some(img) = &image {
+                        let offset = ((x * img.width / width
+                            + (y * img.height / height) * img.width)
+                            * 4) as usize;
+                        // Discard transparent texels before multiplying. On the
+                        // unselected cards GL tints both draw calls separately.
+                        if img.rgba[offset + 3] != 0 {
+                            for (v, &pixel) in
+                                texel[..3].iter_mut().zip(&img.rgba[offset..offset + 3])
+                            {
+                                *v = if picture == "barricade" {
+                                    shade(pixel)
+                                } else {
+                                    ((u16::from(*v) * u16::from(shade(pixel)) + 127) / 255) as u8
+                                };
+                            }
+                        }
+                    }
+                    face.rgba.extend_from_slice(&texel);
+                }
+            }
+            Some(Arc::new(PixelSprite::from_image(&face)))
         })
         .clone()
 }

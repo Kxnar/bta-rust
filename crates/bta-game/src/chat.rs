@@ -6,17 +6,38 @@
 //! loop can replay/record them cleanly. Simulator commands dispatch through
 //! [`Sim::execute_command`].
 
+mod chunk;
+mod clone_blocks;
+mod dimension;
+mod mobspawning;
+mod sound;
+
 use bta_world::{
     BlockPos, FillMode, InputCommand, ItemStack, Sim, Weather,
     seasons::{SEASON_TICKS, SeasonConfig},
     world::CommandBlock,
 };
 
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum CommandEffect {
+    CopySeed(i64),
+    KeepChatOpen,
+    DimensionChanged,
+    PlaySound {
+        event: String,
+        category: bta_audio::SoundCategory,
+        position: [f32; 3],
+        volume: f32,
+        pitch: f32,
+    },
+}
+
 /// Result of running one chat line.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CommandOutput {
     /// Chat lines to print (`§` colour codes allowed).
     pub(crate) lines: Vec<String>,
+    pub(crate) effect: Option<CommandEffect>,
     /// Inputs queued for the next simulation tick.
     pub(crate) commands: Vec<InputCommand>,
 }
@@ -25,33 +46,94 @@ impl CommandOutput {
     fn say(line: impl Into<String>) -> Self {
         Self {
             lines: vec![line.into()],
+            effect: None,
             commands: vec![],
         }
     }
 
     fn error(line: impl Into<String>) -> Self {
-        Self::say(format!("§4{}", line.into()))
+        Self::say(format!("§e{}", line.into()))
+    }
+}
+
+/// Language.translateKeyAndFormat uses String.format. The command templates
+/// use string fields, including indexed fields for languages with reordered arguments.
+fn substitute(template: &str, args: &[&dyn std::fmt::Display]) -> String {
+    use std::fmt::Write;
+    let mut out = String::new();
+    let mut rest = template;
+    let mut next = 0;
+    while let Some((literal, field)) = rest.split_once('%') {
+        out.push_str(literal);
+        rest = field;
+        if let Some(tail) = field.strip_prefix('%') {
+            out.push('%');
+            rest = tail;
+            continue;
+        }
+        let mut directive = field;
+        let index = if let Some((digits, after)) = field.split_once('$')
+            && let Ok(n) = digits.parse::<usize>()
+            && n > 0
+        {
+            directive = after;
+            n - 1
+        } else {
+            next
+        };
+        if let Some(tail) = directive.strip_prefix('s')
+            && let Some(arg) = args.get(index)
+        {
+            let _ = write!(out, "{arg}");
+            if directive == field {
+                next += 1;
+            }
+            rest = tail;
+        } else {
+            out.push('%');
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+#[derive(Clone, Copy)]
+struct Messages<'a>(Option<&'a bta_assets::PreparedAssets>);
+impl Messages<'_> {
+    fn text(self, key: &str, fallback: &str, args: &[&dyn std::fmt::Display]) -> String {
+        let template = self.0.and_then(|a| a.lang.get(key)).unwrap_or(fallback);
+        substitute(template, args)
     }
 }
 
 pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("achievement", "/achievement <grant|revoke> <achievement|*>"),
     ("biome", "/biome get <x> <y> <z>"),
+    ("chunk", "/chunk reset <position>"),
     ("clear", "/clear [player] [item]"),
+    (
+        "clone",
+        "/clone <begin> <end> <destination> [filter] [mode]",
+    ),
     ("fill", "/fill <first> <second> <block> [mode]"),
-    ("gamemode", "/gamemode <survival|creative>"),
+    ("gamemode", "/gamemode <gamemode> [targets]"),
     ("gamerule", "/gamerule <rule> [value]"),
     ("give", "/give <player> <item> [amount]"),
     ("heal", "/heal <entity> <amount>"),
     ("help", "/help - lists commands"),
-    ("kill", "/kill - kills the player"),
+    ("kill", "/kill [<entities>]"),
     ("message", "/message <targets> <message>"),
     ("say", "/say <message>"),
+    ("mobspawning", "/mobspawning (list|set|passive|hostile)"),
+    (
+        "playsound",
+        "/playsound <soundId> <type> [<position>|<target>]",
+    ),
     ("seed", "/seed - shows the world seed"),
     ("setblock", "/setblock <x> <y> <z> <block>[metadata]"),
     ("setworldspawn", "/setworldspawn <x> <y> <z>"),
     ("spawn", "/spawn [get|player]"),
-    ("summon", "/summon <entity> [x y z]"),
+    ("summon", "/summon <entity> [<position> [<amount>]]"),
     ("tellraw", "/tellraw <targets> <message>"),
     ("testfor", "/testfor block <block|position> <position>"),
     ("time", "/time <set|add|query>"),
@@ -156,7 +238,7 @@ fn season_time(sim: &Sim, name: &str, day: Option<&str>) -> Option<i64> {
     Some(year_start.wrapping_add(i64::from(offset)))
 }
 
-fn time_command(args: &[&str], sim: &Sim) -> CommandOutput {
+fn time_command(args: &[&str], sim: &Sim, msg: Messages<'_>) -> CommandOutput {
     let now = sim.seasons.time;
     let modulo = i64::from(i32::MAX);
     let next = match args {
@@ -167,7 +249,11 @@ fn time_command(args: &[&str], sim: &Sim) -> CommandOutput {
                 "day" => (now / TICKS_PER_DAY) % modulo,
                 _ => return CommandOutput::error("Usage: /time query <daytime|gametime|day>"),
             };
-            return CommandOutput::say(format!("The time is {value}"));
+            return CommandOutput::say(msg.text(
+                "command.commands.time.query",
+                "The time is %s",
+                &[&value],
+            ));
         }
         ["set", value] => DAY_TIMES
             .iter()
@@ -183,12 +269,13 @@ fn time_command(args: &[&str], sim: &Sim) -> CommandOutput {
         return CommandOutput::error("Usage: /time <set|add|query>");
     };
     CommandOutput {
-        lines: vec![format!("Set the time to {time}")],
+        lines: vec![msg.text("command.commands.time.set", "Set the time to %s", &[&time])],
+        effect: None,
         commands: vec![InputCommand::SetTime(time)],
     }
 }
 
-fn weather_command(args: &[&str], sim: &mut Sim) -> CommandOutput {
+fn weather_command(args: &[&str], sim: &mut Sim, msg: Messages<'_>) -> CommandOutput {
     let [name, arguments @ ..] = args else {
         return CommandOutput::error("Usage: /weather <clear|weather> [duration] [power]");
     };
@@ -223,21 +310,15 @@ fn weather_command(args: &[&str], sim: &mut Sim) -> CommandOutput {
     };
     sim.weather_manager
         .override_from_command(weather, duration, power);
-    CommandOutput::say(format!("Set the weather to weather.{key}.name"))
-}
-
-fn coord(s: &str, base: f64) -> Option<f64> {
-    if let Some(rest) = s.strip_prefix('~') {
-        Some(
-            base + if rest.is_empty() {
-                0.0
-            } else {
-                rest.parse().ok()?
-            },
-        )
-    } else {
-        s.parse().ok()
-    }
+    CommandOutput::say(msg.text(
+        "command.commands.weather.success",
+        "Set the weather to %s",
+        &[&msg.text(
+            &format!("weather.{key}.name"),
+            &format!("weather.{key}.name"),
+            &[],
+        )],
+    ))
 }
 
 fn block_or_item_argument(value: &str) -> Option<(&str, i32)> {
@@ -305,7 +386,7 @@ fn integer_coordinate(value: &str, origin: f64, allow_type_suffix: bool) -> Opti
     }
 }
 
-fn setblock_command(args: &[&str], sim: &mut Sim) -> CommandOutput {
+fn setblock_command(args: &[&str], sim: &mut Sim, msg: Messages<'_>) -> CommandOutput {
     let [x, y, z, input] = args else {
         return CommandOutput::error("Usage: /setblock <x> <y> <z> <block>[metadata]");
     };
@@ -331,7 +412,11 @@ fn setblock_command(args: &[&str], sim: &mut Sim) -> CommandOutput {
     {
         return CommandOutput::error("Could not set the block");
     }
-    CommandOutput::say(format!("Changed the block at {x}, {y}, {z}"))
+    CommandOutput::say(msg.text(
+        "command.commands.setblock.success",
+        "Changed the block at %s, %s, %s",
+        &[&x, &y, &z],
+    ))
 }
 
 fn command_block_pos([x, y, z]: [&str; 3], sim: &Sim) -> Option<BlockPos> {
@@ -373,7 +458,7 @@ fn command_block_argument(input: &str, sim: &Sim) -> Option<CommandBlock> {
     })
 }
 
-fn set_world_spawn(args: &[&str], sim: &mut Sim) -> CommandOutput {
+fn set_world_spawn(args: &[&str], sim: &mut Sim, msg: Messages<'_>) -> CommandOutput {
     let [x, y, z] = args else {
         return CommandOutput::error("Usage: /setworldspawn <x> <y> <z>");
     };
@@ -381,10 +466,14 @@ fn set_world_spawn(args: &[&str], sim: &mut Sim) -> CommandOutput {
         return CommandOutput::error("Invalid block position");
     };
     sim.set_world_spawn_position(pos);
-    CommandOutput::say(format!("Set world spawn point to {x}, {y}, {z}"))
+    CommandOutput::say(msg.text(
+        "command.commands.setspawn.success",
+        "Set world spawn point to %s, %s, %s",
+        &[&x, &y, &z],
+    ))
 }
 
-fn fill_command(args: &[&str], sim: &mut Sim) -> CommandOutput {
+fn fill_command(args: &[&str], sim: &mut Sim, msg: Messages<'_>) -> CommandOutput {
     let [x, y, z, x2, y2, z2, input, rest @ ..] = args else {
         return CommandOutput::error("Usage: /fill <first> <second> <block> [mode]");
     };
@@ -416,13 +505,21 @@ fn fill_command(args: &[&str], sim: &mut Sim) -> CommandOutput {
         _ => return CommandOutput::error("Invalid fill mode"),
     };
     match sim.fill_blocks(from, to, block, mode) {
-        Ok(1) => CommandOutput::say("Filled 1 block"),
-        Ok(n) => CommandOutput::say(format!("Filled {n} blocks")),
+        Ok(1) => CommandOutput::say(msg.text(
+            "command.commands.fill.success_single",
+            "Filled %s block",
+            &[&1],
+        )),
+        Ok(n) => CommandOutput::say(msg.text(
+            "command.commands.fill.success_multiple",
+            "Filled %s blocks",
+            &[&n],
+        )),
         Err(e) => CommandOutput::error(e),
     }
 }
 
-fn testfor_block(args: &[&str], sim: &mut Sim) -> CommandOutput {
+fn testfor_block(args: &[&str], sim: &mut Sim, msg: Messages<'_>) -> CommandOutput {
     let matches = match args {
         [name, x, y, z] => {
             let (Some(block), Some(pos)) = (
@@ -452,13 +549,21 @@ fn testfor_block(args: &[&str], sim: &mut Sim) -> CommandOutput {
         _ => return CommandOutput::error("Usage: /testfor block <block|position> <position>"),
     };
     CommandOutput::say(if matches {
-        "The two blocks are equal"
+        msg.text(
+            "command.commands.testfor.block.success",
+            "The two blocks are equal",
+            &[],
+        )
     } else {
-        "The two blocks are not equal"
+        msg.text(
+            "command.commands.testfor.block.failure",
+            "The two blocks are not equal",
+            &[],
+        )
     })
 }
 
-fn biome_command(args: &[&str], sim: &mut Sim) -> CommandOutput {
+fn biome_command(args: &[&str], sim: &mut Sim, msg: Messages<'_>) -> CommandOutput {
     if let ["set", name] = args {
         let Some(biome) = sim
             .registry
@@ -484,7 +589,11 @@ fn biome_command(args: &[&str], sim: &mut Sim) -> CommandOutput {
         return CommandOutput::error("Invalid block position");
     };
     match sim.world.command_biome_at(pos) {
-        Some(key) => CommandOutput::say(format!("The biome at position {x}, {y}, {z} is {key}")),
+        Some(key) => CommandOutput::say(msg.text(
+            "command.commands.biome.get.success",
+            "The biome at position %s, %s, %s is %s",
+            &[&x, &y, &z, &key],
+        )),
         None => CommandOutput::error("No biome at this position"),
     }
 }
@@ -533,7 +642,7 @@ fn targets_local_player(target: &str, player: &str) -> bool {
     matches!(target, "@s" | "@p" | "@a" | "@r") || unquoted_token(target) == player
 }
 
-fn clear_command(args: &[&str], player: &str, sim: &mut Sim) -> CommandOutput {
+fn clear_command(args: &[&str], player: &str, sim: &mut Sim, msg: Messages<'_>) -> CommandOutput {
     let filter = match args {
         [] => None,
         [target] if targets_local_player(target, player) => None,
@@ -548,13 +657,25 @@ fn clear_command(args: &[&str], player: &str, sim: &mut Sim) -> CommandOutput {
     };
     let slots = sim.clear_inventory(filter);
     match slots {
-        0 => CommandOutput::error("No items were cleared"),
-        1 => CommandOutput::say("1 item slot cleared"),
-        _ => CommandOutput::say(format!("{slots} item slots cleared")),
+        0 => CommandOutput::error(msg.text(
+            "command.commands.clear.exception_failure",
+            "No items were cleared",
+            &[],
+        )),
+        1 => CommandOutput::say(msg.text(
+            "command.commands.clear.success_single_item_single_entity",
+            "%s item slot cleared",
+            &[&slots],
+        )),
+        _ => CommandOutput::say(msg.text(
+            "command.commands.clear.success_multiple_items_single_entity",
+            "%s item slots cleared",
+            &[&slots],
+        )),
     }
 }
 
-fn give_command(args: &[&str], player: &str, sim: &mut Sim) -> CommandOutput {
+fn give_command(args: &[&str], player: &str, sim: &mut Sim, msg: Messages<'_>) -> CommandOutput {
     let (target, item, amount) = match args {
         [target, item] => (*target, *item, 1),
         [target, item, count] => {
@@ -598,14 +719,27 @@ fn give_command(args: &[&str], player: &str, sim: &mut Sim) -> CommandOutput {
         .iter()
         .find(|def| def.id == item.id)
         .map_or("item", |def| def.namespace_id.as_str());
-    CommandOutput::say(format!("Gave {player} {amount} * [{name}]"))
+    CommandOutput::say(
+        msg.text(
+            "command.commands.give.success_single_entity",
+            "Gave %s %s * [%s§r]",
+            &[
+                &format!("§+{player}§-"),
+                &amount,
+                &msg.0
+                    .map_or_else(|| name.to_string(), |a| crate::gui::stack_name(a, item)),
+            ],
+        ),
+    )
 }
 
-fn spawn_command(args: &[&str], player: &str, sim: &mut Sim) -> CommandOutput {
+fn spawn_command(args: &[&str], player: &str, sim: &mut Sim, msg: Messages<'_>) -> CommandOutput {
     let BlockPos { x, y, z } = sim.world_spawn_position();
     if args == ["get"] {
-        return CommandOutput::say(format!(
-            "The world's spawn point is located at {x}, {y}, {z}"
+        return CommandOutput::say(msg.text(
+            "command.commands.spawn.get",
+            "The world's spawn point is located at %s, %s, %s",
+            &[&x, &y, &z],
         ));
     }
     if !args.is_empty() && !matches!(args, [target] if targets_local_player(target, player)) {
@@ -618,7 +752,12 @@ fn spawn_command(args: &[&str], player: &str, sim: &mut Sim) -> CommandOutput {
         return CommandOutput::error("Could not load world spawn");
     };
     CommandOutput {
-        lines: vec!["Teleported yourself to the world's spawn point".to_owned()],
+        lines: vec![msg.text(
+            "command.commands.spawn.success",
+            "Teleported yourself to the world's spawn point",
+            &[],
+        )],
+        effect: None,
         commands: vec![InputCommand::Teleport(position)],
     }
 }
@@ -728,6 +867,7 @@ fn help_command(query: &str, admin: bool) -> CommandOutput {
         };
         return CommandOutput {
             lines,
+            effect: None,
             commands: Vec::new(),
         };
     }
@@ -756,6 +896,7 @@ fn help_command(query: &str, admin: bool) -> CommandOutput {
                     .iter()
                     .map(|&(name, argument)| format!("/gamerule {name} [<{argument}>]"))
                     .collect(),
+                effect: None,
                 commands: Vec::new(),
             };
         }
@@ -777,6 +918,7 @@ fn help_command(query: &str, admin: bool) -> CommandOutput {
     };
     CommandOutput {
         lines: suggestions.iter().map(|s| (*s).to_owned()).collect(),
+        effect: None,
         commands: Vec::new(),
     }
 }
@@ -785,7 +927,7 @@ fn achievement_command(
     rest: &str,
     player: &str,
     sim: &mut Sim,
-    translate: impl Fn(&str) -> String,
+    msg: Messages<'_>,
 ) -> CommandOutput {
     let Some(args) = command_arguments(rest) else {
         return CommandOutput::error("Usage: /achievement <grant|revoke> <achievement|*>");
@@ -795,8 +937,7 @@ fn achievement_command(
         ["revoke", name, surplus @ ..] => (false, *name, surplus),
         _ => return CommandOutput::error("Usage: /achievement <grant|revoke> <achievement|*>"),
     };
-    let verb = if grant { "Granted" } else { "Revoked" };
-    let relation = if grant { "to" } else { "from" };
+    let target = format!("§+{player}§-");
     let bad_suffix = || {
         let at = rest.len() - surplus.join(" ").len();
         let cursor = "achievement ".len() + rest[..at].encode_utf16().count();
@@ -812,7 +953,19 @@ fn achievement_command(
             return bad_suffix();
         }
         sim.command_achievement(None, grant);
-        return CommandOutput::say(format!("{verb} all achievements {relation} §+{player}§-"));
+        return CommandOutput::say(if grant {
+            msg.text(
+                "command.commands.achievement.grant.all.success_single_entity",
+                "Granted all achievements to %s",
+                &[&target],
+            )
+        } else {
+            msg.text(
+                "command.commands.achievement.revoke.all.success_single_entity",
+                "Revoked all achievements from %s",
+                &[&target],
+            )
+        });
     }
     let Some(def) = sim
         .registry
@@ -826,14 +979,23 @@ fn achievement_command(
         return bad_suffix();
     }
     let key = def.key.clone();
-    let label = translate(&def.name_key);
+    let label = msg.text(&def.name_key, &def.name_key, &[]);
     if !sim.command_achievement(Some(&key), grant) {
         return CommandOutput::error("Player already has achievement");
     }
-    CommandOutput::say(format!(
-        "{verb} achievement §5[{}]§r {relation} §+{player}§-",
-        label.trim()
-    ))
+    CommandOutput::say(if grant {
+        msg.text(
+            "command.commands.achievement.grant.success_single_entity",
+            "Granted achievement §5[%s]§r to %s",
+            &[&label.trim(), &target],
+        )
+    } else {
+        msg.text(
+            "command.commands.achievement.revoke.success_single_entity",
+            "Revoked achievement §5[%s]§r from %s",
+            &[&label.trim(), &target],
+        )
+    })
 }
 
 pub(crate) fn execute_in_world(
@@ -841,8 +1003,9 @@ pub(crate) fn execute_in_world(
     player: &str,
     sim: &mut Sim,
     admin: bool,
-    translate: impl Fn(&str) -> String,
+    assets: &bta_assets::PreparedAssets,
 ) -> CommandOutput {
+    let msg = Messages(Some(assets));
     if let Some(cmd) = line.strip_prefix('/') {
         let (command, rest) = cmd.split_once(' ').unwrap_or((cmd, ""));
         if matches!(command, "help" | "?") {
@@ -852,14 +1015,19 @@ pub(crate) fn execute_in_world(
             return CommandOutput::error("Unknown command or insufficient permissions");
         }
         if command == "achievement" {
-            return achievement_command(rest, player, sim, translate);
+            return achievement_command(rest, player, sim, msg);
         }
     }
-    execute(line, player, sim)
+    run(line, player, sim, msg)
 }
 
 /// Run one chat line. Plain text (no `/`) is echoed as a `<player>` message.
-pub(crate) fn execute(line: &str, player: &str, sim: &mut Sim) -> CommandOutput {
+#[cfg(test)]
+fn execute(line: &str, player: &str, sim: &mut Sim) -> CommandOutput {
+    run(line, player, sim, Messages(None))
+}
+
+fn run(line: &str, player: &str, sim: &mut Sim, msg: Messages<'_>) -> CommandOutput {
     let Some(cmd) = line.strip_prefix('/') else {
         return CommandOutput::say(format!("<{player}> {}", line.trim()));
     };
@@ -882,28 +1050,100 @@ pub(crate) fn execute(line: &str, player: &str, sim: &mut Sim) -> CommandOutput 
         }
         return CommandOutput {
             lines: vec![
-                format!("§8§oYou whisper to {player}: {message}"),
-                format!("§8§o{player} whispers to you: {message}"),
+                format!(
+                    "§8§o{}",
+                    msg.text(
+                        "command.commands.message.outgoing",
+                        "You whisper to %s: %s",
+                        &[&player, &message]
+                    )
+                ),
+                format!(
+                    "§8§o{}",
+                    msg.text(
+                        "command.commands.message.incoming",
+                        "%s whispers to you: %s",
+                        &[&player, &message]
+                    )
+                ),
             ],
+            effect: None,
             commands: Vec::new(),
         };
+    }
+    if cmd == "chunk" || cmd.starts_with("chunk ") {
+        return chunk::execute(&cmd.split(' ').skip(1).collect::<Vec<_>>(), sim, msg);
     }
     let Some(args) = command_arguments(cmd) else {
         return CommandOutput::error("Invalid command arguments");
     };
     match args[0] {
-        "summon" | "kill" | "gamerule" | "gr" => CommandOutput {
+        "kill" => {
+            match &args[1..] {
+                [] => {}
+                [target] if targets_local_player(target, player) => {}
+                _ => {
+                    return CommandOutput::error(msg.text(
+                        "command.commands.kill.exception_failure",
+                        "No entity was killed",
+                        &[],
+                    ));
+                }
+            }
+            sim.execute_command("kill");
+            CommandOutput::say(msg.text(
+                "command.commands.kill.single_entity",
+                "Killed %s",
+                &[&format!("§+{player}§-")],
+            ))
+        }
+        "gamerule" | "gr" if matches!(args.len(), 2 | 3) => {
+            let name = args[1];
+            if !RULE_ARGUMENTS.iter().any(|&(key, _)| key == name) {
+                return CommandOutput::error("Unknown game rule");
+            }
+            let value = args.get(2).copied();
+            match sim.command_game_rule_value(name, value) {
+                Ok(shown) => CommandOutput::say(if value.is_some() {
+                    msg.text(
+                        "command.commands.gamerule.set",
+                        "Set game rule %s to %s",
+                        &[&name, &shown],
+                    )
+                } else {
+                    msg.text(
+                        "command.commands.gamerule.get",
+                        "Game rule %s is set to %s",
+                        &[&name, &shown],
+                    )
+                }),
+                Err(error) => CommandOutput::error(error),
+            }
+        }
+        "summon" | "gamerule" | "gr" => CommandOutput {
             lines: sim.execute_command(cmd),
+            effect: None,
             commands: vec![],
         },
         "help" | "?" => help_command(cmd.split_once(' ').map_or("", |(_, query)| query), true),
         "seed" if args.len() == 1 => {
-            CommandOutput::say(format!("Seed: {}", sim.world.generator.seed))
+            let seed = sim.world.generator.seed;
+            let mut out = CommandOutput::say(msg.text(
+                "command.commands.seed.success",
+                "Seed: §5[%s]§r",
+                &[&seed],
+            ));
+            out.effect = Some(CommandEffect::CopySeed(seed));
+            out
         }
-        "clear" => clear_command(&args[1..], player, sim),
-        "fill" => fill_command(&args[1..], sim),
-        "biome" => biome_command(&args[1..], sim),
-        "testfor" if args.get(1) == Some(&"block") => testfor_block(&args[2..], sim),
+
+        "clone" => clone_blocks::execute(&args[1..], sim, msg),
+        "mobspawning" => mobspawning::execute(&args[1..], sim, msg),
+        "playsound" => sound::execute(&args[1..], player, sim, msg),
+        "clear" => clear_command(&args[1..], player, sim, msg),
+        "fill" => fill_command(&args[1..], sim, msg),
+        "biome" => biome_command(&args[1..], sim, msg),
+        "testfor" if args.get(1) == Some(&"block") => testfor_block(&args[2..], sim, msg),
         "heal" => {
             let [_, target, amount] = args.as_slice() else {
                 return CommandOutput::error("Usage: /heal <entity> <amount>");
@@ -915,69 +1155,95 @@ pub(crate) fn execute(line: &str, player: &str, sim: &mut Sim) -> CommandOutput 
                 return CommandOutput::error("Usage: /heal <entity> <amount>");
             }
             CommandOutput::say(if sim.command_heal_local(amount) {
-                "Healed 1 entity"
+                msg.text(
+                    "command.commands.heal.success_single",
+                    "Healed %s entity",
+                    &[&1],
+                )
             } else {
-                "Healed 0 entities"
+                msg.text(
+                    "command.commands.heal.success_multiple",
+                    "Healed %s entities",
+                    &[&0],
+                )
             })
         }
         "say" => CommandOutput::error("Usage: /say <message>"),
-        "setblock" => setblock_command(&args[1..], sim),
-        "setworldspawn" | "setspawn" => set_world_spawn(&args[1..], sim),
-        "spawn" => spawn_command(&args[1..], player, sim),
-        "time" => time_command(&args[1..], sim),
+        "setblock" => setblock_command(&args[1..], sim, msg),
+        "setworldspawn" | "setspawn" => set_world_spawn(&args[1..], sim, msg),
+        "spawn" => spawn_command(&args[1..], player, sim, msg),
+        "time" => time_command(&args[1..], sim, msg),
         "gamemode" => {
             let mode = match args.as_slice() {
                 [_, mode] => *mode,
                 [_, mode, target] if targets_local_player(target, player) => *mode,
                 _ => return CommandOutput::error("Usage: /gamemode <mode> [players]"),
             };
-            let want = match mode {
-                "0"
-                | "survival"
-                | "gamemode/survival"
-                | "minecraft:survival"
-                | "minecraft:gamemode/survival" => false,
-                "1"
-                | "creative"
-                | "gamemode/creative"
-                | "minecraft:creative"
-                | "minecraft:gamemode/creative" => true,
-                _ => return CommandOutput::error("Usage: /gamemode <survival|creative>"),
+            let Some(mode) = bta_world::Gamemode::from_argument(mode) else {
+                return CommandOutput::error(msg.text(
+                    "command.argument_types.game_mode.invalid_game_mode",
+                    "Invalid game mode",
+                    &[],
+                ));
             };
-            let label = if want { "Creative" } else { "Survival" };
+            let label = msg.text(
+                &format!("{}.name", mode.language_key()),
+                &format!("{mode:?}"),
+                &[],
+            );
             CommandOutput {
-                lines: vec![format!("Set own game mode to {label} Mode")],
-                commands: if want != sim.player.creative() {
-                    vec![InputCommand::ToggleGamemode]
-                } else {
-                    vec![]
-                },
+                lines: vec![msg.text(
+                    "command.commands.gamemode.success_self",
+                    "Set own game mode to %s",
+                    &[&label],
+                )],
+                commands: vec![InputCommand::SetGamemode(mode)],
+                effect: None,
             }
         }
         "tp" | "teleport" => {
-            let p = sim.player.position;
-            let parsed = (args.len() == 4)
-                .then(|| {
-                    Some([
-                        coord(args[1], p.x)?,
-                        coord(args[2], p.y)?,
-                        coord(args[3], p.z)?,
-                    ])
-                })
-                .flatten();
-            match parsed {
-                Some(xyz) => CommandOutput {
-                    lines: vec![format!(
-                        "Teleported {player} to {:.1}, {:.1}, {:.1}",
-                        xyz[0], xyz[1], xyz[2]
-                    )],
-                    commands: vec![InputCommand::Teleport(xyz)],
-                },
-                None => CommandOutput::error("Usage: /tp <x> <y> <z>"),
+            if let Some(result) = dimension::execute(&args[1..], player, sim, msg) {
+                return result;
+            }
+            let position = match &args[1..] {
+                [source, target]
+                    if targets_local_player(source, player)
+                        && *target != "@a"
+                        && targets_local_player(target, player) =>
+                {
+                    return CommandOutput {
+                        lines: vec![msg.text(
+                            "command.commands.teleport.entity.success_single_entity",
+                            "Teleported %s to %s",
+                            &[&format!("§+{player}§-"), &format!("§+{player}§-")],
+                        )],
+                        effect: None,
+                        commands: vec![InputCommand::Teleport(sim.player.position.to_array())],
+                    };
+                }
+                [source, xyz @ ..] if xyz.len() == 3 && targets_local_player(source, player) => xyz,
+                xyz => xyz,
+            };
+            let Some(xyz) = sim.command_vector(position) else {
+                return CommandOutput::error("Usage: /tp [entity] <x> <y> <z>");
+            };
+            CommandOutput {
+                lines: vec![msg.text(
+                    "command.commands.teleport.location.success_single_entity",
+                    "Teleported %s to %s, %s, %s",
+                    &[
+                        &format!("§+{player}§-"),
+                        &format!("{:?}", xyz[0]),
+                        &format!("{:?}", xyz[1]),
+                        &format!("{:?}", xyz[2]),
+                    ],
+                )],
+                effect: None,
+                commands: vec![InputCommand::Teleport(xyz)],
             }
         }
-        "weather" | "w" => weather_command(&args[1..], sim),
-        "give" => give_command(&args[1..], player, sim),
+        "weather" | "w" => weather_command(&args[1..], sim, msg),
+        "give" => give_command(&args[1..], player, sim, msg),
         other => CommandOutput::error(format!("Unknown command '{other}'. Try /help")),
     }
 }
@@ -997,6 +1263,18 @@ pub(crate) fn completions(line: &str, sim: Option<&Sim>) -> Vec<String> {
     };
     let parts: Vec<&str> = cmd.split(' ').collect();
     match parts.as_slice() {
+        ["playsound", event, partial] => sound::CATEGORIES
+            .into_iter()
+            .filter(|(key, _)| key.starts_with(&partial.to_ascii_lowercase()))
+            .map(|(key, _)| format!("/playsound {event} {key}"))
+            .collect(),
+        ["mobspawning", "hostile" | "passive", partial] | ["mobspawning", "set", _, partial] => {
+            ["false", "true"]
+                .into_iter()
+                .filter(|s| s.starts_with(partial))
+                .map(|v| format!("{} {v}", line.rsplit_once(' ').unwrap().0))
+                .collect()
+        }
         [partial] => COMMANDS
             .iter()
             .filter(|(c, _)| c.starts_with(partial))
@@ -1005,7 +1283,13 @@ pub(crate) fn completions(line: &str, sim: Option<&Sim>) -> Vec<String> {
         [c, partial] => {
             let opts: Vec<String> = match *c {
                 "time" => ["set", "add", "query"].map(String::from).to_vec(),
-                "gamemode" => ["survival", "creative"].map(String::from).to_vec(),
+                "chunk" => vec!["reset".into()],
+                "mobspawning" => ["hostile", "list", "passive", "set"]
+                    .map(String::from)
+                    .to_vec(),
+                "gamemode" => ["survival", "creative", "hardcore", "adventure", "spectator"]
+                    .map(String::from)
+                    .to_vec(),
                 "weather" | "w" => {
                     let prefix = partial.to_ascii_lowercase();
                     let mut names: Vec<_> = WEATHER_NAMES
@@ -1026,7 +1310,7 @@ pub(crate) fn completions(line: &str, sim: Option<&Sim>) -> Vec<String> {
                     names.sort();
                     return names;
                 }
-                "give" | "clear" => ["@a", "@p", "@r", "@s"].map(String::from).to_vec(),
+                "give" | "clear" | "kill" => ["@a", "@p", "@r", "@s"].map(String::from).to_vec(),
                 "spawn" => ["@a", "@p", "@r", "@s", "get"].map(String::from).to_vec(),
                 "biome" => vec!["get".into()],
                 "testfor" => vec!["block".into()],
@@ -1099,6 +1383,98 @@ mod tests {
     use super::*;
     use bta_world::{World, WorldType};
 
+    // CMD-04 and CMD-07: singleplayer selectors resolve before mutating the world.
+    #[test]
+    fn teleport_and_kill_local_targets() {
+        let mut sim = Sim::new(World::new(77, WorldType::Empty)).unwrap();
+        let p = sim.player.position;
+        assert_eq!(
+            execute("/tp @a #1d 80f ~", "Steve", &mut sim).commands,
+            [InputCommand::Teleport([p.x + 1., 80., p.z])]
+        );
+        assert_eq!(
+            execute("/teleport Steve @s", "Steve", &mut sim).commands,
+            [InputCommand::Teleport(p.to_array())]
+        );
+        for bad in [
+            "/tp Alex ~ ~ ~",
+            "/tp @s @a",
+            "/tp @s NaN 1 2",
+            "/kill Alex",
+            "/kill @s extra",
+        ] {
+            let out = execute(bad, "Steve", &mut sim);
+            assert!(out.commands.is_empty());
+            assert!(out.lines[0].starts_with("§e"));
+            assert!(!sim.player.dead);
+        }
+        assert_eq!(
+            execute("/kill @p", "Steve", &mut sim).lines,
+            ["Killed §+Steve§-"]
+        );
+        assert!(sim.player.dead);
+    }
+
+    #[test]
+    fn pinned_game_mode_arguments_and_feedback() {
+        use bta_world::Gamemode::*;
+        let mut sim = Sim::new(World::new(77, WorldType::Empty)).unwrap();
+        for (legacy, mode) in [Survival, Creative, Hardcore, Adventure, Spectator]
+            .into_iter()
+            .enumerate()
+        {
+            let path = mode.id().trim_start_matches("minecraft:");
+            let short = path.trim_start_matches("gamemode/");
+            for spelling in [
+                legacy.to_string(),
+                short.into(),
+                path.into(),
+                format!("minecraft:{short}"),
+                mode.id().into(),
+            ] {
+                let out = execute(&format!("/gamemode {spelling}"), "Steve", &mut sim);
+                assert_eq!(out.commands, [InputCommand::SetGamemode(mode)]);
+                assert_eq!(out.lines, [format!("Set own game mode to {mode:?}")]);
+            }
+        }
+        for bad in ["-1", "5", "Creative", "other:creative"] {
+            assert!(
+                execute(&format!("/gamemode {bad}"), "Steve", &mut sim)
+                    .commands
+                    .is_empty()
+            );
+        }
+    }
+
+    #[test]
+    fn translated_command_messages_bind_arguments_once_and_preserve_seed() {
+        assert_eq!(
+            substitute("%2$s %% %1$s %s", &[&"name%s", &"2"]),
+            "2 % name%s name%s"
+        );
+        let Some(mut assets) =
+            crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root()).unwrap()
+        else {
+            return;
+        };
+        let dir = crate::scenario::TempDir::new("command-lang").unwrap();
+        std::fs::write(dir.path().join("test.lang"),"command.commands.seed.success=Semilla %s\ncommand.commands.gamerule.set=%2$s → %1$s\ncommand.commands.clear.exception_failure=Nada\ngamemode.adventure.name=Aventura\ncommand.commands.gamemode.success_self=Modo %s\n").unwrap();
+        assets.lang = bta_assets::Lang::load_dir(dir.path()).unwrap();
+        let mut sim = Sim::new(World::new(-77, WorldType::Empty)).unwrap();
+        let mut call = |cmd: &str, admin| execute_in_world(cmd, "Steve", &mut sim, admin, &assets);
+        assert_eq!(call("/seed", false).effect, None);
+        let out = call("/seed", true);
+        assert_eq!(out.lines, ["Semilla -77"]);
+        assert_eq!(out.effect, Some(CommandEffect::CopySeed(-77)));
+        assert_eq!(
+            call("/gamerule keepInventory true", true).lines,
+            ["true → keepInventory"]
+        );
+        assert_eq!(call("/gamemode 3", true).lines, ["Modo Aventura"]);
+        call("/clear", true);
+        assert_eq!(call("/clear", true).lines, ["§eNada"]);
+    }
+
     #[test]
     fn commands_queue_inputs_and_report() {
         let mut sim = Sim::new(World::new(77, WorldType::Empty)).unwrap();
@@ -1111,14 +1487,20 @@ mod tests {
             out.commands,
             vec![InputCommand::Teleport([p.x, 100.0, p.z + 5.0])]
         );
-        assert_eq!(execute("/seed", "Steve", &mut sim).lines, vec!["Seed: 77"]);
+        assert_eq!(
+            execute("/seed", "Steve", &mut sim).lines,
+            vec!["Seed: §5[77]§r"]
+        );
         assert_eq!(
             execute("hello", "Steve", &mut sim).lines,
             vec!["<Steve> hello"]
         );
-        assert!(execute("/nope", "Steve", &mut sim).lines[0].starts_with("§4"));
+        assert!(execute("/nope", "Steve", &mut sim).lines[0].starts_with("§e"));
         let out = execute("/gamemode creative", "Steve", &mut sim);
-        assert_eq!(out.commands.len(), usize::from(!sim.player.creative()));
+        assert_eq!(
+            out.commands,
+            [InputCommand::SetGamemode(bta_world::Gamemode::Creative)]
+        );
         execute("/weather weather.overworld.rain 10s", "Steve", &mut sim);
         assert_eq!(sim.weather().current, Weather::Rain);
         assert_eq!(complete("/we", 0, None).as_deref(), Some("/weather"));
@@ -1147,7 +1529,7 @@ mod tests {
         assert!(execute("/gamemode", "Steve", &mut sim).commands.is_empty());
         assert_eq!(
             execute("/gamemode minecraft:creative @s", "Steve", &mut sim).commands,
-            [InputCommand::ToggleGamemode]
+            [InputCommand::SetGamemode(bta_world::Gamemode::Creative)]
         );
     }
 
@@ -1189,7 +1571,7 @@ mod tests {
         ] {
             let output = execute(command, "Steve", &mut sim);
             assert!(output.commands.is_empty());
-            assert!(output.lines[0].starts_with("§4"), "{command}");
+            assert!(output.lines[0].starts_with("§e"), "{command}");
         }
         assert_eq!(
             complete("/time set 1.", 0, Some(&sim)).as_deref(),
@@ -1217,7 +1599,7 @@ mod tests {
         assert_eq!(sim.weather().current, Weather::BloodRain);
         assert_eq!(sim.weather().duration, 12);
         assert_eq!(sim.weather().power, 1.0);
-        assert!(execute("/weather rain 1", "Steve", &mut sim).lines[0].starts_with("§4"));
+        assert!(execute("/weather rain 1", "Steve", &mut sim).lines[0].starts_with("§e"));
         assert_eq!(sim.weather().current, Weather::BloodRain);
         assert!(complete("/weather r", 0, Some(&sim)).is_none());
     }
@@ -1244,17 +1626,17 @@ mod tests {
             "/give Steve item/test[+] 3",
             "/give Steve item/test 6401",
         ] {
-            assert!(execute(invalid, "Steve", &mut sim).lines[0].starts_with("§4"));
+            assert!(execute(invalid, "Steve", &mut sim).lines[0].starts_with("§e"));
         }
         assert!(sim.inventory.slots.iter().all(Option::is_none));
         assert!(
-            !execute("/give @p item/test[ 2 ] 70", "Steve", &mut sim).lines[0].starts_with("§4")
+            !execute("/give @p item/test[ 2 ] 70", "Steve", &mut sim).lines[0].starts_with("§e")
         );
         sim.player.armor[3] = Some(ItemStack::with_meta(24000, 1, 2));
         sim.player.armor[0] = Some(ItemStack::with_meta(24000, 1, 1));
         assert_eq!(
             execute("/clear Alex", "Steve", &mut sim).lines,
-            ["§4No matching player"]
+            ["§eNo matching player"]
         );
         assert_eq!(
             execute("/clear @s minecraft:item/test[2]", "Steve", &mut sim).lines,
@@ -1269,7 +1651,7 @@ mod tests {
         );
         assert_eq!(
             execute("/clear", "Steve", &mut sim).lines,
-            ["§4No items were cleared"]
+            ["§eNo items were cleared"]
         );
     }
 
@@ -1285,7 +1667,7 @@ mod tests {
         );
         assert_eq!(sim.world.block(loaded), 0);
         assert!(
-            execute("/setblock 80 64 80 block/air", "Steve", &mut sim).lines[0].starts_with("§4")
+            execute("/setblock 80 64 80 block/air", "Steve", &mut sim).lines[0].starts_with("§e")
         );
         let far = BlockPos {
             x: 80,
@@ -1295,7 +1677,7 @@ mod tests {
         assert!(!sim.world.has_chunk(far.chunk()));
     }
 
-    fn block_command_fixture() -> Sim {
+    pub(super) fn block_command_fixture() -> Sim {
         use bta_core::registry::{BlockDef, RegistryBundle};
         use std::sync::Arc;
 
@@ -1469,7 +1851,7 @@ mod tests {
                 "Steve",
                 &mut sim,
             );
-            assert!(!out.lines[0].starts_with("§4"));
+            assert!(!out.lines[0].starts_with("§e"));
             if point == q {
                 let expected = if damage == 2 {
                     "The two blocks are equal"
@@ -1487,7 +1869,7 @@ mod tests {
                 "/setblock {} 14 8 block/chest_planks_oak{{Items:[{{Slot:0b,id:1s,Count:3b,Damage:2s,Data:{{x:{nested_x}}},Other:{other}}}]}}",
                 point.x
             );
-            assert!(!execute(&command, "Steve", &mut sim).lines[0].starts_with("§4"));
+            assert!(!execute(&command, "Steve", &mut sim).lines[0].starts_with("§e"));
             if point == q {
                 assert_eq!(sim.world.command_blocks_equal(p, q), nested_x == 1);
             }
@@ -1554,7 +1936,7 @@ mod tests {
             let before = (sim.world.block(pos), sim.world.meta(pos));
             let result = execute(&format!("/setblock 8 14 8 {suffix}"), "Steve", &mut sim);
             assert_eq!(
-                !result.lines[0].starts_with("§4"),
+                !result.lines[0].starts_with("§e"),
                 expected.is_some(),
                 "{suffix}"
             );

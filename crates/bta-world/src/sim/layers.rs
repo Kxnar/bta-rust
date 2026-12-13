@@ -23,6 +23,7 @@ impl Sim {
         hit: RaycastHit,
         stack: ItemStack,
         id: u16,
+        mut y_hit: f64,
         events: &mut Vec<SimEvent>,
     ) -> bool {
         let (full, depth_mask, first_data) = match id {
@@ -37,8 +38,6 @@ impl Sim {
         }
 
         let mut pos = hit.pos;
-        let mut y_hit =
-            self.player.eye().y + self.player.look().y * hit.distance - f64::from(pos.y);
         let can_stack = |pos, y_hit: f64| {
             self.world.block(pos) == id
                 && y_hit - f64::from(u16::from(self.world.meta(pos) & depth_mask) + 1) * 0.125

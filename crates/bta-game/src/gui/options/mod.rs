@@ -8,7 +8,7 @@
 
 mod catalog;
 mod hud_editor;
-mod layout;
+pub(super) mod layout;
 mod packs;
 
 pub(super) use hud_editor::{HudEditor, subtitle_bounds};
@@ -404,7 +404,14 @@ impl GuiState {
                 }
                 Row::Opt(opt) if visible => {
                     let wy = y;
-                    let label = opt.label();
+                    let label = if *opt == Opt::PlacementMode {
+                        ctx.assets
+                            .lang
+                            .translate("options.placementMode")
+                            .to_owned()
+                    } else {
+                        opt.label()
+                    };
                     if wy + 6.0 >= clip[0] && wy + 14.0 <= clip[1] {
                         let l = ui.ellipsize(&label, wx - label_x - 40.0);
                         ui.text(label_x, wy + 6.0, &l, WHITE);
@@ -505,6 +512,14 @@ impl GuiState {
                                     let d = self.options.dirty.get_or_insert(false);
                                     *d |= opt.rebuild();
                                 }
+                            }
+                        }
+                        Widget::Button(key) if *opt == Opt::PlacementMode => {
+                            let label = ctx.assets.lang.translate(&key);
+                            if wy >= clip[0] && wy + 20.0 <= clip[1] && ui.button(wr, &label, true)
+                            {
+                                opt.toggle(ctx.config);
+                                committed.get_or_insert(false);
                             }
                         }
                         Widget::Button(label) => {

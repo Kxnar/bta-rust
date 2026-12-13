@@ -1,7 +1,7 @@
 //! Machine inventories use the native slot ordering used by BTA tile NBT.
 use crate::inventory::{ItemStack, consume, ignite_fuel, maximum, put, required, resolve};
 use bta_core::{
-    registry::{RecipeDef, RegistryBundle},
+    registry::{RecipeDef, RegistryBundle, WeightedOutputSpec},
     rng::JavaRandom,
 };
 
@@ -82,13 +82,19 @@ pub struct Trommel {
     pub next_input: u8,
 }
 impl Trommel {
-    fn recipe<'a>(&self, reg: &'a RegistryBundle) -> Option<&'a RecipeDef> {
+    fn recipe(&self, reg: &RegistryBundle) -> Option<usize> {
         let s = self.slots[usize::from(self.next_input)]?;
         reg.trommel_recipes
             .iter()
-            .find(|r| r.inputs.first().and_then(|i| required(reg, i, s)).is_some())
+            .position(|r| r.inputs.first().and_then(|i| required(reg, i, s)).is_some())
     }
     pub fn tick(&mut self, reg: &RegistryBundle, rng: &mut JavaRandom) -> Option<ItemStack> {
+        let recipe = &reg.trommel_recipes[self.advance(reg)?];
+        let index = select_loot(recipe, rng)?;
+        roll_loot(reg, &recipe.weighted_outputs[index], rng)
+    }
+
+    pub(crate) fn advance(&mut self, reg: &RegistryBundle) -> Option<usize> {
         self.burn_ticks = self.burn_ticks.saturating_sub(1);
         self.next_input %= 4;
         if self.recipe(reg).is_none() {
@@ -98,7 +104,7 @@ impl Trommel {
             self.cook_ticks = 0;
             return None;
         };
-        if self.burn_ticks == 0 && self.slots[4].is_some() {
+        if self.burn_ticks == 0 {
             self.burn_ticks = ignite_fuel(reg, &mut self.slots[4]);
             self.max_burn_ticks = self.burn_ticks;
         }
@@ -113,23 +119,72 @@ impl Trommel {
         self.cook_ticks = 0;
         consume(&mut self.slots[usize::from(self.next_input)], 1);
         self.next_input = (self.next_input + 1) % 4;
-        let total: f64 = r.weighted_outputs.iter().map(|e| e.weight).sum();
-        let threshold = rng.next_double() * total;
-        let mut cumulative = 0.;
-        let loot = r.weighted_outputs.iter().find(|e| {
-            cumulative += e.weight;
-            cumulative >= threshold
-        })?;
-        let mut out = resolve(reg, &loot.stack)?;
-        out.count = loot.min_yield;
-        if loot.max_yield > loot.min_yield {
-            out.count +=
-                rng.next_int_bounded(i32::from(loot.max_yield - loot.min_yield) + 1) as u16;
+        Some(r)
+    }
+}
+
+fn select_loot(r: &RecipeDef, rng: &mut JavaRandom) -> Option<usize> {
+    let total: f64 = r.weighted_outputs.iter().map(|e| e.weight).sum();
+    let threshold = rng.next_double() * total;
+    let mut cumulative = 0.;
+    r.weighted_outputs.iter().position(|e| {
+        cumulative += e.weight;
+        cumulative >= threshold
+    })
+}
+
+fn roll_loot(
+    reg: &RegistryBundle,
+    loot: &WeightedOutputSpec,
+    rng: &mut JavaRandom,
+) -> Option<ItemStack> {
+    let mut out = resolve(reg, &loot.stack)?;
+    out.count = loot.min_yield;
+    if loot.max_yield > loot.min_yield {
+        out.count += rng.next_int_bounded(i32::from(loot.max_yield - loot.min_yield) + 1) as u16;
+    }
+    if let Some([min, max]) = loot.meta_range.filter(|[min, max]| max >= min) {
+        out.meta =
+            (i32::from(min) + rng.next_int_bounded(i32::from(max) - i32::from(min) + 1)) as i16;
+    }
+    (out.count > 0).then_some(out)
+}
+
+/// A WeightedRandomBag shares one selector across machines and each entry
+/// owns a separate generator for yield and metadata.
+pub(crate) struct MachineRandom {
+    seeds: JavaRandom,
+    streams: std::collections::BTreeMap<(usize, Option<usize>), JavaRandom>,
+    tiles: std::collections::BTreeMap<Option<(i32, crate::BlockPos)>, JavaRandom>,
+}
+
+impl MachineRandom {
+    pub(crate) fn new(seed: i64) -> Self {
+        Self {
+            seeds: JavaRandom::new(seed),
+            streams: Default::default(),
+            tiles: Default::default(),
         }
-        if let Some([min, max]) = loot.meta_range.filter(|[min, max]| max >= min) {
-            out.meta =
-                (i32::from(min) + rng.next_int_bounded(i32::from(max) - i32::from(min) + 1)) as i16;
-        }
-        (out.count > 0).then_some(out)
+    }
+    pub(crate) fn roll(&mut self, reg: &RegistryBundle, index: usize) -> Option<ItemStack> {
+        let recipe = &reg.trommel_recipes[index];
+        let selector = self
+            .streams
+            .entry((index, None))
+            .or_insert_with(|| JavaRandom::new(self.seeds.next_long()));
+        let entry = select_loot(recipe, selector)?;
+        let yield_rng = self
+            .streams
+            .entry((index, Some(entry)))
+            .or_insert_with(|| JavaRandom::new(self.seeds.next_long()));
+        roll_loot(reg, &recipe.weighted_outputs[entry], yield_rng)
+    }
+    pub(crate) fn remove_tile(&mut self, key: (i32, crate::BlockPos)) {
+        self.tiles.remove(&Some(key));
+    }
+    pub(crate) fn tile(&mut self, key: Option<(i32, crate::BlockPos)>) -> &mut JavaRandom {
+        self.tiles
+            .entry(key)
+            .or_insert_with(|| JavaRandom::new(self.seeds.next_long()))
     }
 }

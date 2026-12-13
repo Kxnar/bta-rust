@@ -155,8 +155,17 @@ impl Machine {
         (f32::from(self.cook_ticks) / f32::from(total)).min(1.0)
     }
 
-    pub(crate) fn active(&self) -> bool {
-        self.burn_ticks > 0
+    /// ScreenTrommel uses integer division and a 50-tick fallback after loading.
+    pub(crate) fn trommel_indicators(&self) -> (Option<f32>, f32) {
+        let duration = if self.max_burn_ticks == 0 {
+            50
+        } else {
+            self.max_burn_ticks
+        };
+        let flame = (self.burn_ticks > 0)
+            .then(|| (u32::from(self.burn_ticks) * 12 / u32::from(duration)) as f32);
+        let frame = (self.cook_fraction() * 8.) as u8 % 4;
+        (flame, f32::from(frame))
     }
 }
 
@@ -208,6 +217,18 @@ mod tests {
         let p = BlockPos { x: 3, y: 10, z: 3 };
         assert!(s.world.set_block(p, block, 0));
         (s, p)
+    }
+
+    #[test]
+    fn trommel_gauge_and_frame_follow_machine_progress() {
+        let mut t = Machine::new(MachineKind::Trommel);
+        assert_eq!(t.trommel_indicators(), (None, 0.));
+        t.burn_ticks = 25;
+        t.cook_ticks = 19;
+        assert_eq!(t.trommel_indicators(), (Some(6.), 3.));
+        t.max_burn_ticks = 1600;
+        t.cook_ticks = 25;
+        assert_eq!(t.trommel_indicators(), (Some(0.), 0.));
     }
 
     #[test]

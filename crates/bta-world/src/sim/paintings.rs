@@ -268,13 +268,15 @@ mod tests {
         let (mut sim, wall, _) = fixture();
         sim.world.set_block(wall, AIR, 0);
         for _ in 0..100 {
-            sim.entities.tick_extra(&mut sim.world, &mut sim.player, 0);
+            sim.entities
+                .tick_extra(&mut sim.world, &mut sim.player, &Default::default(), false);
         }
         assert!(
             sim.extended_entities()
                 .any(|entity| entity.pose.kind == WorldEntityKind::Painting)
         );
-        sim.entities.tick_extra(&mut sim.world, &mut sim.player, 0);
+        sim.entities
+            .tick_extra(&mut sim.world, &mut sim.player, &Default::default(), false);
         assert!(
             !sim.extended_entities()
                 .any(|entity| entity.pose.kind == WorldEntityKind::Painting)

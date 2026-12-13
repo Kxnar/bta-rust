@@ -97,6 +97,9 @@ impl LiveApp {
             let (cap, quality) = crate::gui::options::particle_settings(cfg);
             s.fx.particles.set_options(cap, quality);
             s.fx.slime_particles = cfg.option_switch("slime_particles", true);
+            s.fx.particle_distance = f64::from(
+                16. * (1. + (cfg.option_value("particle_render_distance", 7. / 23.) * 23.).round()),
+            );
         }
         let mut alpha = 1.0;
         let mut evicted_sections = Vec::new();
@@ -159,9 +162,8 @@ impl LiveApp {
             let eye = head + entities::mounted_eye_offset(&s.sim);
             let cfg = &self.launcher.config;
             s.sim.placement_mode = match cfg.placement_mode {
-                1 => PlacementMode::Auto,
-                2 => PlacementMode::Horizontal,
-                3 => PlacementMode::Vertical,
+                1 => PlacementMode::Facing,
+                2 => PlacementMode::Side,
                 _ => PlacementMode::Default,
             };
             s.sim.easy_bridge = cfg.easy_bridge;
@@ -193,6 +195,13 @@ impl LiveApp {
             // `getFOVModifier`: speed/underwater FOV first, then `KEY_ZOOM`.
             let underwater = app::eye_underwater(&s.sim, view.eye);
             let base = s.fx.modified_fov(cfg.fov, underwater, alpha as f32);
+            let base = bta_render::FrameEffects::death_fov(
+                base,
+                s.sim
+                    .player
+                    .death_ticks()
+                    .map(|ticks| f32::from(ticks) + alpha as f32),
+            );
             input = app::sample_view(
                 &s.sim,
                 view,
@@ -289,6 +298,7 @@ impl LiveApp {
             !description.is_empty() && self.keys.iter().any(|k| format!("{k:?}") == description);
         self.input.hud_select_down = hud_select_down;
         self.input.hud_fast_down = hud_fast_down;
+        self.gui.doom.hurt = self.session.as_ref().is_some_and(|s| s.fx.hurt_active());
         let subtitles = self.audio.subtitles();
         let mut ctx = GuiContext {
             config: &mut config,
@@ -392,7 +402,16 @@ impl LiveApp {
             self.audio
                 .play_sound("random.click", bta_audio::SoundCategory::Gui, 1.0, 1.0);
         }
-        let screenshot = std::mem::take(&mut self.screenshot);
+        let capture = self.screenshot.take();
+        if capture == Some(super::panorama::Capture::Panorama) {
+            match self.take_panorama() {
+                Ok(()) => self.gui.chat_line("Saved panorama screenshot!"),
+                Err(e) => {
+                    tracing::error!("Exception occurred while taking panoramic screenshot: {e:#}")
+                }
+            }
+        }
+        let screenshot = capture == Some(super::panorama::Capture::Normal);
         if screenshot || photo_screenshot {
             match self.take_screenshot(input, show_hand, photo_season, photo_screenshot, screenshot)
             {
@@ -477,9 +496,36 @@ impl LiveApp {
             self.gui.show_music_toast(title, artist);
         }
         let settings = crate::gui::music_settings(&self.launcher.config);
+        let credits = self.gui.top() == Some(&Screen::Credits);
+        if self.credits_music && !credits {
+            self.audio.stop_music();
+            self.credits_music = false;
+        }
         self.music_acc += dt;
         while self.music_acc >= TICK {
             self.music_acc -= TICK;
+            if credits {
+                // ScreenCredits.tick owns the streaming channel until removed.
+                if !self.credits_music || !self.audio.is_music_playing() {
+                    const SONGS: [&str; 10] = [
+                        "record.cat",
+                        "record.blocks",
+                        "record.chirp",
+                        "record.far",
+                        "record.mall",
+                        "record.mellohi",
+                        "record.stal",
+                        "record.strad",
+                        "record.ward",
+                        "record.dog",
+                    ];
+                    let mut rng = bta_core::rng::JavaRandom::new(crate::cli::random_seed());
+                    self.audio
+                        .play_music(SONGS[(rng.next_double() * SONGS.len() as f64) as usize]);
+                    self.credits_music = true;
+                }
+                continue;
+            }
             let (ctx, sky) = match &self.session {
                 None => (MusicContext::Menu, true),
                 Some(s) => music_context(&s.sim),
@@ -620,7 +666,7 @@ fn apply_photo_season(
 
 /// Per-frame option state: `MIPMAP_LEVELS`/`MIPMAP_TYPE`, and `MOB_VARIANTS`
 /// (off, every mob draws its base skin).
-fn apply_frame_settings(
+pub(super) fn apply_frame_settings(
     frame: &mut bta_render::Frame<'_>,
     config: &crate::config::GameConfig,
     sim: Option<&bta_world::Sim>,

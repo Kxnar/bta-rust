@@ -69,11 +69,7 @@ impl CameraMatrices {
             }
             None => Mat4::perspective_infinite_reverse_rh(fov, aspect, camera.near),
         };
-        // Java WorldRenderer.renderHand(float): hand always renders with fixed 70° FOV
-        // (60° underwater, scaled only by zoom), independent of the world FOV setting.
-        let hand_fov_deg = ((70.0_f32 - if camera.underwater { 10.0 } else { 0.0 })
-            * effects.hand_fov_scale.clamp(0.1, 2.0))
-        .clamp(10.0, 110.0);
+        let hand_fov_deg = effects.hand_fov_degrees(camera.underwater);
         let hand_projection =
             Mat4::perspective_infinite_reverse_rh(hand_fov_deg.to_radians(), aspect, 0.05);
         let mut view_m = Mat4::look_to_rh(eye, forward, up);

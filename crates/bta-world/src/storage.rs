@@ -183,6 +183,16 @@ fn save_gate(path: &Path) -> io::Result<Arc<SaveGate>> {
     gates.insert(key, Arc::downgrade(&gate));
     Ok(gate)
 }
+/// Values supplied by the creation screen before the first level.dat is written.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CreationSettings {
+    pub cheats_enabled: bool,
+    pub game_rules: bta_core::nbt::Compound,
+    pub spawn_config: bta_core::nbt::Compound,
+    pub overworld_settings: bta_core::nbt::Compound,
+    pub nether_settings: bta_core::nbt::Compound,
+}
+
 pub struct WorldStorage {
     io_gate: Arc<SaveGate>,
     root: PathBuf,
@@ -242,16 +252,19 @@ impl WorldStorage {
                 && !dir.join("dimension.dat_old").try_exists()?
             {
                 fs::create_dir_all(dir.join("region"))?;
-                let kind = match self.dimension.world_type.parse::<WorldType>()? {
-                    WorldType::OverworldSkyblock => WorldType::NetherSkyblock,
-                    WorldType::OverworldBeta173 => WorldType::NetherBeta173,
-                    _ => WorldType::Nether,
-                };
+                let kind = Self::nether_kind(self.dimension.world_type.parse()?);
                 let record = Self::new_dimension(self.level.random_seed, kind)?;
                 write_metadata(&dir, "dimension.dat", &record.to_nbt())?;
             }
         }
         Self::open_dimension(&self.root, dim)
+    }
+    fn nether_kind(kind: WorldType) -> WorldType {
+        match kind {
+            WorldType::OverworldSkyblock => WorldType::NetherSkyblock,
+            WorldType::OverworldBeta173 => WorldType::NetherBeta173,
+            _ => WorldType::Nether,
+        }
     }
     fn new_dimension(seed: i64, kind: WorldType) -> io::Result<DimensionData> {
         let blank = NbtTag::compound([("Data", NbtTag::Compound(Default::default()))]);
@@ -266,6 +279,15 @@ impl WorldStorage {
         seed: i64,
         kind: WorldType,
     ) -> io::Result<Self> {
+        Self::create_configured(path, name, seed, kind, CreationSettings::default())
+    }
+    pub(crate) fn create_configured(
+        path: impl AsRef<Path>,
+        name: &str,
+        seed: i64,
+        kind: WorldType,
+        settings: CreationSettings,
+    ) -> io::Result<Self> {
         let root = path.as_ref().to_owned();
         fs::create_dir_all(&root)?;
         if fs::read_dir(&root)?.next().is_some() {
@@ -277,11 +299,24 @@ impl WorldStorage {
         fs::create_dir(root.join("dimensions"))?;
         let blank = NbtTag::compound([("Data", NbtTag::Compound(Default::default()))]);
         let mut level = LevelData::from_nbt(&blank)?;
+        level.cheats_enabled = settings.cheats_enabled;
+        level.game_rules = settings.game_rules;
+        level.spawn_config = settings.spawn_config;
         level.level_name = name.into();
         level.random_seed = seed;
         level.time = creation_time(kind);
-        let dimension = Self::new_dimension(seed, kind)?;
+        let mut dimension = Self::new_dimension(seed, kind)?;
         let dim = kind.dimension();
+        if dim == 0 {
+            dimension.dimension_settings = settings.overworld_settings;
+            if !settings.nether_settings.is_empty() {
+                let dir = root.join("dimensions/1");
+                fs::create_dir_all(dir.join("region"))?;
+                let mut nether = Self::new_dimension(seed, Self::nether_kind(kind))?;
+                nether.dimension_settings = settings.nether_settings;
+                write_metadata(&dir, "dimension.dat", &nether.to_nbt())?;
+            }
+        }
         if dim != 0 {
             let home = root.join("dimensions/0");
             fs::create_dir_all(home.join("region"))?;
@@ -443,6 +478,26 @@ impl WorldStorage {
             .inner
             .write_region_sync(&self.root, self.dim, region, chunks)
     }
+    /// SaveFormatBase.renameWorld edits only Data.LevelName. Retain unknown
+    /// tags and LastPlayed instead of serializing the in-game level model.
+    pub fn rename_world(dir: &Path, name: &str) -> io::Result<()> {
+        let gate = save_gate(dir)?;
+        gate.flush()?;
+        let _guard = gate.inner.io.write();
+        let (_, mut level) = bta_core::nbt::read_gzip_file(dir.join("level.dat"))?;
+        if let NbtTag::Compound(root) = &mut level
+            && let Some(NbtTag::Compound(data)) = root.get_mut("Data")
+        {
+            data.insert("LevelName".into(), NbtTag::String(name.into()));
+            write_metadata(dir, "level.dat", &level)
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "missing level Data compound",
+            ))
+        }
+    }
+
     pub fn save_metadata(&self) -> io::Result<()> {
         self.io_gate.flush()?;
         let _guard = self.io_gate.inner.io.write();

@@ -1,6 +1,45 @@
 use super::*;
 
 #[test]
+fn dwarf_mode_matches_java_scale_and_fits_under_one_block() {
+    let mut sim = Sim::new(flat()).unwrap();
+    let pos = DVec3::new(8.5, 7., 8.5);
+    sim.player.position = pos;
+    // 8.0.1 Player.setupScale, Entity.setBounds and Player.getHeadHeight at origin.
+    for (dwarf, sneak, height, eye, ride) in [
+        (true, false, 0.800000011920929, 0.6200000047683716, 0.05),
+        (true, true, 0.5, 0.3199999928474426, 0.05),
+        (false, false, 1.7999999523162842, 1.619999885559082, -0.5),
+        (false, true, 1.5, 1.3199999332427979, -0.5),
+    ] {
+        sim.execute_command(&format!("/gamerule dwarfMode {dwarf}"));
+        sim.step(InputFrame {
+            sneak,
+            ..Default::default()
+        })
+        .unwrap();
+        let b = sim.player.bounds();
+        assert_eq!(b.min_x, pos.x - 0.30000001192092896);
+        assert_eq!(b.max_y, pos.y + height);
+        assert_eq!(sim.player.eye().y, pos.y + eye);
+        assert_eq!(sim.player.riding_height(), ride);
+    }
+    sim.execute_command("/gamerule dwarfMode true");
+    sim.world.set_block(p(8, 8, 8), STONE, 0);
+    sim.step(InputFrame::default()).unwrap();
+    // Clearance runs before setupScale reads the changed rule.
+    assert!(sim.player.crouched);
+    assert_eq!(sim.player.bounds().max_y, pos.y + 0.5);
+    sim.step(InputFrame::default()).unwrap();
+    assert!(!sim.player.crouched);
+    assert_eq!(sim.player.position, pos);
+    sim.world.set_block(p(8, 7, 8), SLAB_COBBLE_STONE, 2);
+    sim.step(InputFrame::default()).unwrap();
+    assert!(sim.player.crouched);
+    assert_eq!(sim.player.position, pos);
+}
+
+#[test]
 fn low_ceiling_forces_crouch_and_embedded_glass_pushes_toward_air() {
     let mut world = flat();
     let pos = DVec3::new(8.5, 7., 8.5);

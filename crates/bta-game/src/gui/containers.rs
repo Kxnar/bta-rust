@@ -190,8 +190,6 @@ impl SlotView {
 
 const PALETTE_COLS: usize = 6;
 const PALETTE_ROWS: usize = 6;
-/// Placeholder colour of BTA text fields (`Search...`).
-const SEARCH_HINT: [u8; 4] = [95, 95, 95, 255];
 /// `TextFieldEditor` limit of the creative search box.
 pub(crate) const SEARCH_MAX: usize = 14;
 
@@ -200,7 +198,7 @@ const GAP: ItemStack = ItemStack::with_meta(0, 0, 0);
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CreativeState {
-    pub(crate) search: String,
+    search: super::world_text::WorldText,
     pub(crate) page: usize,
     pub(crate) focus: bool,
     key: Option<String>,
@@ -210,10 +208,25 @@ pub(crate) struct CreativeState {
 }
 
 impl CreativeState {
+    fn turn(&mut self, direction: isize, shift: bool, ctrl: bool) {
+        let last = self.pages() - 1;
+        let amount = if shift {
+            last
+        } else if ctrl {
+            10
+        } else {
+            1
+        };
+        self.page = self
+            .page
+            .saturating_add_signed(direction * amount as isize)
+            .min(last);
+    }
+
     /// Rebuild [`Self::items`] from `RegistryBundle::creative_catalog` when the
     /// search text changed.
     pub(crate) fn refresh(&mut self, assets: &bta_assets::PreparedAssets, sim: &Sim) {
-        let key = self.search.to_lowercase();
+        let key = self.search.value.to_lowercase();
         if self.key.as_ref() == Some(&key) && !self.items.is_empty() {
             return;
         }
@@ -682,24 +695,21 @@ impl GuiState {
                             [79.0, 34.0],
                         ),
                         MachineKind::Trommel => {
-                            let l = (m.burn_fraction() * 13.0).ceil();
-                            if l > 0.0 {
+                            let (flame, frame) = m.trommel_indicators();
+                            if let Some(l) = flame {
                                 ui.sheet(
                                     sheet,
-                                    [176.0, 13.0 - l, 14.0, l + 1.0],
-                                    gx + 34.0,
-                                    gy + 34.0 + 13.0 - l,
+                                    [176., 12. - l, 14., l + 2.],
+                                    gx + 33.,
+                                    gy + 45. - l,
                                 );
                             }
-                            if m.active() {
-                                let frame = (sim.ticks / 2 % 4) as f32;
-                                ui.sheet(
-                                    sheet,
-                                    [176.0 + frame * 16.0, 16.0, 16.0, 16.0],
-                                    gx + 105.0,
-                                    gy + 50.0,
-                                );
-                            }
+                            ui.sheet(
+                                sheet,
+                                [176. + frame * 16., 16., 16., 16.],
+                                gx + 105.,
+                                gy + 50.,
+                            );
                         }
                         MachineKind::Dispenser => {}
                     }
@@ -794,7 +804,7 @@ impl GuiState {
         ctx: &GuiContext<'_>,
         sim: &Sim,
         slots: &mut Vec<SlotView>,
-        _out: &mut Vec<Action>,
+        out: &mut Vec<Action>,
     ) -> [f32; 4] {
         let (lw, lh) = (ui.lw, ui.lh);
         let (w, h) = (298.0, 166.0);
@@ -810,36 +820,51 @@ impl GuiState {
 
         // Search box.
         let field = [gx + 183.0, gy + 7.0, 96.0, 18.0];
-        if ui.input.pressed && ui.hovered(field) {
-            self.creative.focus = true;
-            ui.consumed = true;
-        } else if ui.input.pressed && !ui.hovered(field) {
-            self.creative.focus = false;
-        }
+        let tick = self.gui_tick();
         let cs = &mut self.creative;
-        if cs.focus {
-            let before = cs.search.clone();
-            for c in ui.input.text.chars() {
-                if !c.is_control() && cs.search.chars().count() < SEARCH_MAX {
-                    cs.search.push(c);
+        if ui.input.pressed || ui.input.right_pressed || ui.input.middle_pressed {
+            let focus = ui.hovered(field);
+            if focus && !cs.focus {
+                cs.search.focus(tick);
+            }
+            cs.focus = focus;
+            if focus {
+                ui.consumed = true;
+                if ui.input.right_pressed {
+                    cs.search.set(String::new());
+                    cs.page = 0;
                 }
             }
-            if ui.input.backspace {
-                cs.search.pop();
-            }
-            if before != cs.search {
+        }
+        for edit in &ui.input.text_edits {
+            if cs.focus {
+                cs.search.edit(edit, SEARCH_MAX, &mut self.chat);
                 cs.page = 0;
+            } else if matches!(edit,super::TextEdit::Text(s) if s=="t") {
+                cs.focus = true;
+                cs.search.focus(tick);
             }
         }
-        let blink = (self.title.since.elapsed().as_millis() / 300).is_multiple_of(2);
-        let cs = &mut self.creative;
-        let (tx, ty) = (field[0] + 4.0, field[1] + 5.0);
-        if cs.search.is_empty() && !cs.focus {
-            ui.text(tx, ty, "Search...", SEARCH_HINT);
-        } else {
-            let caret = if cs.focus && blink { "_" } else { "" };
-            ui.text(tx, ty, &format!("{}{caret}", cs.search), super::BUTTON_TEXT);
+        if cs.focus
+            && ui.input.text_edits.is_empty()
+            && (!ui.input.text.is_empty() || ui.input.backspace)
+        {
+            cs.search.insert(&ui.input.text, SEARCH_MAX);
+            if ui.input.backspace {
+                cs.search.erase(false, false);
+            }
+            cs.page = 0;
         }
+        cs.search.draw_field(
+            ui,
+            field,
+            ctx.assets
+                .lang
+                .translate("gui.inventory.creative.label.search"),
+            cs.focus,
+            tick,
+            false,
+        );
         let clear = [gx + 280.0, gy + 6.0, 12.0, 20.0];
         let hot = ui.hovered(clear);
         let rel = if hot {
@@ -852,17 +877,23 @@ impl GuiState {
         }
         if hot && ui.input.pressed && !ui.consumed {
             ui.consumed = true;
-            cs.search.clear();
-            cs.page = 0;
+            if ui.input.shift {
+                out.push(Action::Menu(MenuOp::ClearCreative));
+            } else {
+                cs.search.set(String::new());
+                cs.page = 0;
+            }
             ui.clicks += 1;
         }
 
         cs.refresh(ctx.assets, sim);
         let pages = cs.pages();
-        let area = [gx + 183.0, gy + 29.0, 108.0, 108.0];
-        if ui.hovered(area) && ui.input.scroll != 0.0 {
-            let d = -ui.input.scroll.signum() as isize;
-            cs.page = (cs.page as isize + d).clamp(0, pages as isize - 1) as usize;
+        if ui.input.scroll != 0. {
+            cs.turn(
+                -ui.input.scroll.signum() as isize,
+                ui.input.shift,
+                ui.input.ctrl,
+            );
         }
         let per = PALETTE_COLS * PALETTE_ROWS;
         let first = cs.page * per;
@@ -881,10 +912,13 @@ impl GuiState {
         let (back, fwd) = if shift { ("|<", ">|") } else { ("<", ">") };
         let page = self.creative.page;
         if ui.button([gx + 182.0, gy + 140.0, 20.0, 20.0], back, page > 0) {
-            self.creative.page = if shift { 0 } else { page - 1 };
+            self.creative.turn(-1, shift, ui.input.ctrl);
         }
         if ui.button([gx + 272.0, gy + 140.0, 20.0, 20.0], fwd, page + 1 < pages) {
-            self.creative.page = if shift { pages - 1 } else { page + 1 };
+            self.creative.turn(1, shift, ui.input.ctrl);
+        }
+        if ctx.config.last_creative_inventory_page != self.creative.page {
+            out.push(Action::SaveCreativePage(self.creative.page));
         }
         let label = format!("{}/{}", self.creative.page + 1, pages);
         let tw = ui.width(&label);
@@ -1362,8 +1396,8 @@ pub(crate) fn stack_tooltip(
     result: bool,
     keys: ModifierKeys,
 ) -> String {
-    let name = stack_name(assets, it.id, it.meta);
-    let key = super::widgets::stack_key(assets, it.id, it.meta).map(|(k, _)| k);
+    let name = stack_name(assets, it);
+    let key = super::widgets::stack_key(assets, it).map(|(k, _)| k);
     let description = key
         .as_deref()
         .map(|k| assets.lang.translate(&format!("{k}.desc")).to_string())
@@ -1764,10 +1798,16 @@ mod tests {
         for (stack, entry) in palette.into_iter().zip(&reg.creative_catalog) {
             let Some(entry) = entry else { continue };
             let key = &entry.item_key;
-            let name = assets
-                .lang
-                .get(&format!("{key}.name"))
-                .unwrap_or(&entry.display_name);
+            // ItemMap.getTranslatedName checks the initialized flag. The
+            // creative inventory supplies a blank map regardless of metadata.
+            let name = if key == "item.map" {
+                assets.lang.translate("item.map.blank.name")
+            } else {
+                assets
+                    .lang
+                    .get(&format!("{key}.name"))
+                    .unwrap_or(&entry.display_name)
+            };
             let desc_key = format!("{key}.desc");
             let desc = assets.lang.translate(&desc_key);
             let tooltip = stack_tooltip(

@@ -456,6 +456,17 @@ pub(crate) fn position(t: &Tag) -> Option<BlockPos> {
     })
 }
 
+/// The live tile representation also holds transient sieve state. Java writes
+/// only BurnTime, CookTime and Items, and starts from the first input on load.
+pub(crate) fn strip_trommel_state(tile: &mut Tag) {
+    if matches!(tile.get_string("id"), Some("minecraft:trommel" | "Trommel"))
+        && let Tag::Compound(fields) = tile
+    {
+        fields.remove("NextInput");
+        fields.remove("MaxBurnTime");
+    }
+}
+
 pub(crate) fn decode_slots<const N: usize>(t: &Tag) -> [Option<ItemStack>; N] {
     decode_slot_list(t, "Items")
 }

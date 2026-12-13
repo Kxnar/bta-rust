@@ -1,13 +1,56 @@
-use crate::{Aabb, BlockPos, World, ids::ICE_SKATES, input::InputFrame, physics};
+use crate::{
+    Aabb, BlockPos, World,
+    ids::{BOULDER_MAGMATIC, BOULDER_SULFURIC, BRIMTHAW, ICE_SKATES, MAGMA},
+    input::InputFrame,
+    physics,
+};
 use bta_core::nbt::{Compound, NbtTag as Tag};
 use glam::DVec3;
 
-mod liquid;
+pub(crate) mod liquid;
 use liquid::Liquid;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Travel {
+    Normal,
+    Boat,
+    Stationary,
+}
 
 const SPIKES: u16 = 550;
 
-fn fire_touches(world: &World, p: BlockPos, body: Aabb) -> bool {
+// Entity.isInWall samples eight corners. Collapse duplicate block coordinates
+// when both ends of an axis fall in the same cell.
+pub(crate) fn head_in_wall(world: &World, head: DVec3, width: f32) -> bool {
+    let side = f64::from(width * 0.45);
+    let offset = DVec3::new(side, f64::from(0.05_f32), side);
+    let lo = BlockPos::from_coords((head - offset).to_array());
+    let hi = BlockPos::from_coords((head + offset).to_array());
+    let ends = |a, b| std::iter::once(a).chain((a != b).then_some(b));
+    for z in ends(lo.z, hi.z) {
+        for y in lo.y..=hi.y {
+            for x in ends(lo.x, hi.x) {
+                let pos = BlockPos { x, y, z };
+                let id = world.block(pos);
+                if id == 0 {
+                    continue;
+                }
+                // Dirt paths, farmland, permaice and conduits override BlockLogic.
+                let meta = if crate::block_props::is_slab(id) {
+                    world.meta(pos)
+                } else {
+                    0
+                };
+                if matches!(id, 210 | 700 | 731 | 824) || world.blocks.is_normal_cube(id, meta) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pub(crate) fn fire_touches(world: &World, p: BlockPos, body: Aabb) -> bool {
     let id = world.block(p);
     if !matches!(id, crate::ids::FIRE | 633 | 634) {
         return false;
@@ -50,7 +93,9 @@ impl HeldObject {
             ("meta".into(), Tag::Short(self.meta.into())),
         ]);
         if let Some(tile) = &self.entity {
-            fields.insert("entity".into(), tile.clone());
+            let mut tile = tile.clone();
+            crate::containers::strip_trommel_state(&mut tile);
+            fields.insert("entity".into(), tile);
         }
         Tag::Compound(fields)
     }
@@ -66,7 +111,8 @@ pub(crate) struct MovementStats {
 }
 
 /// `Gamemodes`: the five registered 8.0.1 game modes.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Gamemode {
     #[default]
     Survival,
@@ -104,6 +150,14 @@ impl Gamemode {
         .into_iter()
         .find(|m| m.id() == id)
     }
+    /// ArgumentTypeGameMode accepts both namespaced registry paths and legacy IDs.
+    pub fn from_argument(value: &str) -> Option<Self> {
+        let (namespace, path) = value.split_once(':').unwrap_or(("minecraft", value));
+        let short = path.strip_prefix("gamemode/").unwrap_or(path);
+        Self::from_id(&format!("{namespace}:gamemode/{short}"))
+            .or_else(|| value.parse().ok().and_then(Self::from_legacy))
+    }
+
     /// `Gamemodes.getGamemodeByLegacyId`.
     pub const fn from_legacy(id: i32) -> Option<Self> {
         match id {
@@ -148,6 +202,7 @@ impl Gamemode {
 }
 #[derive(Clone, Debug)]
 pub struct Player {
+    pub(crate) push: crate::entities::Push,
     pub held_object: Option<HeldObject>,
     pub position: DVec3,
     pub velocity: DVec3,
@@ -155,6 +210,7 @@ pub struct Player {
     pub pitch: f32,
     pub grounded: bool,
     pub crouched: bool,
+    pub(crate) dwarf: bool,
     /// `Player.gamemode` (WORLD-01..03).
     pub gamemode: Gamemode,
     pub flying: bool,
@@ -181,8 +237,12 @@ pub struct Player {
     pub air_supply: i32,
     pub armor_points: i32,
     pub(crate) fire_ticks: u16,
+    pub(crate) sulfuric_fire: bool,
     fire_contact_delay: u8,
     acid_exit_ticks: u8,
+    acid_intensity: u8,
+    acid_drain: u8,
+    pub(crate) acid_wear: u8,
     skating: bool,
     last_skate_strafe: f32,
     /// Native armor slots in head, chest, legs, boots order.
@@ -195,6 +255,9 @@ pub struct Player {
     pub stuck_in_spikes: bool,
     age: u64,
     pub dead: bool,
+    /// A lethal baseTick can advance deathTime before the next Player.setupScale.
+    death_time: u8,
+    death_size: bool,
     pub(crate) death_message: Option<&'static str>,
     pub(crate) pending_hurt_sound: Option<(DVec3, bool)>,
     pub walk_dist: f32,
@@ -213,8 +276,19 @@ pub struct Player {
     swing_tick: u8,
     equipped: Option<(u16, i16)>,
     last_damage: i32,
+    /// Entity dispatcher IDs received during entity ticks, before Sim updates stats.
+    pub(crate) encounters: Vec<&'static str>,
 }
 impl Player {
+    /// Entity.isOnFire for the local player overlay.
+    pub fn is_burning(&self) -> bool {
+        self.fire_ticks > 0 && !self.gamemode.invulnerable() && !self.dead
+    }
+
+    pub fn uses_sulfuric_fire_overlay(&self) -> bool {
+        self.is_burning() && self.sulfuric_fire
+    }
+
     /// `getGamemode() == Gamemodes.CREATIVE`.
     pub fn creative(&self) -> bool {
         self.gamemode == Gamemode::Creative
@@ -239,6 +313,7 @@ impl Player {
             pitch: 0.,
             grounded: false,
             crouched: false,
+            dwarf: false,
             gamemode: Gamemode::Survival,
             flying: false,
             flight_speed: 0.5,
@@ -250,6 +325,7 @@ impl Player {
             health: 20,
             invulnerable_ticks: 0,
             tick_count: 0,
+            push: Default::default(),
             sprinting: false,
             allow_sprinting: false,
             sprint_timer: 0,
@@ -259,8 +335,12 @@ impl Player {
             air_supply: 300,
             armor_points: 0,
             fire_ticks: 0,
+            sulfuric_fire: false,
             fire_contact_delay: 0,
             acid_exit_ticks: 0,
+            acid_intensity: 0,
+            acid_drain: 0,
+            acid_wear: 0,
             skating: false,
             last_skate_strafe: 0.,
             armor: [None; 4],
@@ -274,6 +354,8 @@ impl Player {
             stuck_in_spikes: false,
             age: 0,
             dead: false,
+            death_time: 0,
+            death_size: false,
             death_message: None,
             pending_hurt_sound: None,
             walk_dist: 0.,
@@ -291,21 +373,42 @@ impl Player {
             swing_tick: 0,
             equipped: None,
             last_damage: 0,
+            encounters: Vec::new(),
         }
+    }
+    // Player.setupScale stores dimensions as floats before Entity.setBounds.
+    pub(crate) fn height(&self) -> f32 {
+        if self.sleeping || self.death_size {
+            return 0.2;
+        }
+        match (self.dwarf, self.crouched) {
+            (true, true) => 0.5,
+            (true, false) => 0.8,
+            (false, true) => 1.5,
+            (false, false) => 1.8,
+        }
+    }
+    pub(crate) fn riding_height(&self) -> f64 {
+        if self.dwarf { 0.05 } else { -0.5 }
     }
     pub(crate) fn bounds(&self) -> Aabb {
         let p = self.position;
+        let radius = f64::from(if self.sleeping || self.death_size {
+            0.1f32
+        } else {
+            0.3f32
+        });
         Aabb {
-            min_x: p.x - 0.3,
-            max_x: p.x + 0.3,
+            min_x: p.x - radius,
+            max_x: p.x + radius,
             min_y: p.y,
-            max_y: p.y + if self.crouched { 1.5 } else { 1.8 },
-            min_z: p.z - 0.3,
-            max_z: p.z + 0.3,
+            max_y: p.y + f64::from(self.height()),
+            min_z: p.z - radius,
+            max_z: p.z + radius,
         }
     }
     pub fn eye(&self) -> DVec3 {
-        self.position + DVec3::Y * if self.crouched { 1.32 } else { 1.62 }
+        self.position + DVec3::Y * f64::from(self.height() - 0.18)
     }
     pub(crate) fn look(&self) -> DVec3 {
         let (sy, cy) = f64::from(self.yaw).to_radians().sin_cos();
@@ -332,14 +435,28 @@ impl Player {
     }
 
     fn head_liquid(&self, w: &World) -> Option<Liquid> {
-        let height = if self.crouched { 1.5f32 } else { 1.8f32 } - 0.18f32;
-        let eye = self.position + DVec3::Y * f64::from(height);
+        let eye = self.eye();
         let p = BlockPos::from_coords(eye.to_array());
         let surface = (p.y + 1) as f32 - (liquid::height_fraction(w.meta(p)) - 0.2);
         Liquid::of(w.block(p)).filter(|_| eye.y < f64::from(surface))
     }
-    /// Apply armor-reducible damage (for example a mob attack).
+    /// Player.hurt updates the encounter stat before Mob.hurt checks its cooldown.
+    pub(crate) fn note_attacker(&mut self, key: &'static str, damage: i32) {
+        if self.health > 0
+            && !self.dead
+            && !self.creative()
+            && (damage != 0 || key == "minecraft:snowman")
+        {
+            self.encounters.push(key);
+        }
+    }
+
+    #[cfg(test)]
     pub(crate) fn damage(&mut self, amount: i32) -> bool {
+        self.damage_from(amount, None)
+    }
+    /// Apply armor-reducible damage (for example a mob attack).
+    pub(crate) fn damage_from(&mut self, amount: i32, attacker: Option<DVec3>) -> bool {
         if self.dead
             || self.creative()
             || amount <= 0
@@ -347,15 +464,19 @@ impl Player {
         {
             return false;
         }
+        let fresh = self.invulnerable_ticks <= 10;
         if self.hurt_with_armor(amount, Some(0)) {
             self.death_message = Some("messages.death.player.generic");
+            self.begin_death(attacker, fresh);
         }
         true
     }
-    pub(crate) fn blast_damage(&mut self, damage: i32, knockback: DVec3) {
+    pub(crate) fn blast_damage(&mut self, damage: i32, knockback: DVec3, attacker: Option<DVec3>) {
         let protection = self.protection(3);
+        let fresh = self.invulnerable_ticks <= 10;
         if self.hurt_with_armor(damage, Some(3)) {
             self.death_message = Some("messages.death.player.generic");
+            self.begin_death(attacker, fresh);
         }
         if !self.creative() {
             self.velocity += knockback * (1. - f64::from(protection) * 0.5);
@@ -377,8 +498,14 @@ impl Player {
             .sum()
     }
     fn hurt_in_environment(&mut self, w: &World, amount: i32, armor_kind: Option<usize>) {
+        // Player.hurt wakes before armor and hurt cooldown are evaluated.
+        if self.sleeping && !self.gamemode.invulnerable() && !self.dead {
+            self.sleeping = false;
+        }
         if self.hurt_with_armor(amount, armor_kind) {
+            // Mob.onDeath chooses the message before Player.onDeath shrinks the body.
             self.death_message = Some(self.environment_death_key(w));
+            self.begin_death(None, false);
         }
     }
     fn environment_death_key(&self, w: &World) -> &'static str {
@@ -399,6 +526,42 @@ impl Player {
         } else {
             "messages.death.player.generic"
         }
+    }
+
+    pub fn death_ticks(&self) -> Option<u8> {
+        self.dead.then_some(self.death_time)
+    }
+
+    pub(crate) fn revive(&mut self) {
+        self.dead = false;
+        self.death_size = false;
+        self.death_time = 0;
+    }
+
+    /// Player.onDeath replaces the ordinary damage knockback before any
+    /// additional push from Explosion.doExplosionA is applied.
+    pub(crate) fn begin_death(&mut self, attacker: Option<DVec3>, fresh: bool) {
+        if self.death_size || self.death_time != 0 {
+            return;
+        }
+        self.death_size = true;
+        self.velocity = DVec3::new(0., 0.1, 0.);
+        let Some(source) = attacker else { return };
+        // Mob.hurt clears attackedAtYaw on stronger hits within the cooldown.
+        let attacked_yaw = if fresh {
+            let mut dx = source.x - self.position.x;
+            let mut dz = source.z - self.position.z;
+            while dx * dx + dz * dz < 1e-4 {
+                dx = (self.damage_rng.next_double() - self.damage_rng.next_double()) * 0.01;
+                dz = (self.damage_rng.next_double() - self.damage_rng.next_double()) * 0.01;
+            }
+            (dz.atan2(dx) * 180. / std::f64::consts::PI) as f32 - self.yaw
+        } else {
+            0.
+        };
+        let angle = (attacked_yaw + self.yaw) * std::f32::consts::PI / 180.;
+        self.velocity.x = f64::from(-crate::math::trig(angle, true) * 0.1);
+        self.velocity.z = f64::from(-crate::math::trig(angle, false) * 0.1);
     }
 
     /// Returns true on the transition to death.
@@ -547,6 +710,20 @@ impl Player {
         input: &InputFrame,
         weather: crate::Weather,
     ) {
+        self.tick_body(w, input, weather, Travel::Normal, self.dwarf);
+    }
+
+    pub(crate) fn tick_body(
+        &mut self,
+        w: &World,
+        input: &InputFrame,
+        weather: crate::Weather,
+        travel: Travel,
+        dwarf: bool,
+    ) {
+        self.push.begin_tick();
+        self.acid_wear = 0;
+        let moving = travel != Travel::Stationary;
         self.movement_stats = MovementStats::default();
         self.prev_walk_dist = self.walk_dist;
         self.prev_bob_velocity = self.bob_velocity;
@@ -555,6 +732,11 @@ impl Player {
         self.invulnerable_ticks = self.invulnerable_ticks.saturating_sub(1);
         if self.dead {
             self.advance_healing();
+            // Player.tick restores the current pose before Mob.onLivingUpdate.
+            self.death_size = false;
+            self.update_crouch(w, input.sneak);
+            self.dwarf = dwarf;
+            self.tick_death(w, moving);
             return;
         }
         self.tick_count = self.tick_count.wrapping_add(1);
@@ -577,15 +759,25 @@ impl Player {
         };
         self.age = self.age.wrapping_add(1);
         // PlayerLocal decides sprinting before Player.onLivingUpdate updates sneaking.
-        self.update_sprint(input);
-        self.update_crouch(w, input.sneak);
+        if moving {
+            self.update_sprint(input);
+            self.update_crouch(w, input.sneak);
+        }
+        // Player.tick checks clearance with the previous scale before setupScale.
+        self.dwarf = dwarf;
         let body = self.bounds();
-        let (water, current) = liquid::water_contact(w, body, !self.flying);
-        let lava = Liquid::Lava.touches(w, body);
-        let acid = Liquid::Acid.touches(w, body);
-        self.environment_before_move(w, water, lava, acid);
+        let (water, current) = liquid::water_contact(w, body, moving && !self.flying);
+        let (lava, acid) = liquid::damaging_liquids(w, body);
+        self.environment_before_move(w, water, lava, acid, travel);
         self.advance_healing();
         if self.dead {
+            // Fire and drowning can kill during baseTick, after setupScale.
+            self.tick_death(w, moving);
+            return;
+        }
+        if !moving {
+            let feet = BlockPos::from_coords(self.position.to_array());
+            self.fire_contact(w, body, water, weather.precipitation_at(w, feet).is_some());
             return;
         }
         let medium = if water {
@@ -632,10 +824,6 @@ impl Player {
                 self.fall_distance = f64::from(self.fall_distance as f32 - moved.y as f32);
             }
         }
-        if !self.flying {
-            let feet = BlockPos::from_coords(self.position.to_array());
-            self.fire_contact(w, body, wet, weather.precipitation_at(w, feet).is_some());
-        }
         let b = self.bounds();
         for x in b.min_x.floor() as i32..=b.max_x.floor() as i32 {
             for z in b.min_z.floor() as i32..=b.max_z.floor() as i32 {
@@ -654,6 +842,24 @@ impl Player {
                     for x in min.x.floor() as i32..=max.x.floor() as i32 {
                         let p = BlockPos { x, y, z };
                         match w.block(p) {
+                            id @ (BOULDER_MAGMATIC | BOULDER_SULFURIC) => {
+                                self.fire_ticks = 100;
+                                self.fire_contact_delay = 0;
+                                self.sulfuric_fire = id == BOULDER_SULFURIC;
+                            }
+                            id @ (MAGMA | BRIMTHAW) if !self.gamemode.invulnerable() => {
+                                // Magma dispatches Player.fireHurt(), while brimthaw
+                                // calls Entity.fireHurt(Block) with a fixed duration.
+                                let protection = (1. - self.protection(2)).max(0.01);
+                                self.hurt_in_environment(w, 1, Some(2));
+                                self.sulfuric_fire = id == BRIMTHAW;
+                                self.fire_ticks = if self.sulfuric_fire {
+                                    300
+                                } else {
+                                    (40. + 260. * protection) as u16
+                                };
+                                self.fire_contact_delay = 0;
+                            }
                             810 | 1031 => {
                                 self.velocity.x *= 0.4;
                                 self.velocity.z *= 0.4;
@@ -679,7 +885,33 @@ impl Player {
                     }
                 }
             }
+            let feet = BlockPos::from_coords(self.position.to_array());
+            self.fire_contact(w, b, wet, weather.precipitation_at(w, feet).is_some());
         }
+    }
+
+    fn tick_death(&mut self, w: &World, moving: bool) {
+        if self.death_time > 20 {
+            return; // Mob.baseTick marked the entity removed on tick 21.
+        }
+        self.death_time += 1;
+        if moving {
+            // Mob.isMovementBlocked clears movement input but still runs travel.
+            let body = self.bounds();
+            let (water, current) = liquid::water_contact(w, body, !self.flying);
+            let (lava, acid) = liquid::damaging_liquids(w, body);
+            let medium = if water {
+                Some(Liquid::Water)
+            } else if lava {
+                Some(Liquid::Lava)
+            } else {
+                acid.then_some(Liquid::Acid)
+            };
+            self.velocity += current;
+            self.move_player(w, &InputFrame::default(), medium);
+        }
+        self.bob_velocity += -self.bob_velocity * 0.4;
+        self.bob_pitch += -self.bob_pitch * 0.8;
     }
 
     pub(crate) fn advance_healing(&mut self) {
@@ -700,9 +932,60 @@ impl Player {
         self.heal(recovered);
     }
 
-    fn environment_before_move(&mut self, w: &World, water: bool, lava: bool, acid: bool) {
+    fn acid_tick(&mut self, w: &World, acid: bool) {
+        if self.gamemode.invulnerable() {
+            self.acid_exit_ticks = 0;
+            self.acid_intensity = 0;
+            self.acid_drain = 0;
+            return;
+        }
+        if acid {
+            self.acid_exit_ticks = 2;
+            self.acid_drain = 20;
+        } else if self.acid_exit_ticks > 0 {
+            self.acid_exit_ticks -= 1;
+        } else {
+            self.acid_drain = self.acid_drain.saturating_sub(1);
+            if self.acid_drain == 0 {
+                self.acid_intensity = 0;
+            }
+            return;
+        }
+        if !self.dead && self.age.is_multiple_of(20) {
+            self.acid_intensity = (self.acid_intensity + 1).min(10);
+            self.acid_wear = self.acid_intensity;
+            for slot in &mut self.armor {
+                if let Some(piece) =
+                    slot.and_then(|item| crate::inventory::armor_properties(item.id))
+                {
+                    crate::inventory::corrode(slot, self.acid_wear, i32::from(piece.durability));
+                }
+            }
+            self.refresh_armor();
+            let uncovered = self
+                .armor
+                .iter()
+                .filter(|slot| {
+                    !slot.is_some_and(|item| crate::inventory::armor_properties(item.id).is_some())
+                })
+                .count();
+            if uncovered > 1 {
+                self.hurt_in_environment(w, (uncovered - 1) as i32, None);
+            }
+        }
+    }
+
+    fn environment_before_move(
+        &mut self,
+        w: &World,
+        water: bool,
+        lava: bool,
+        acid: bool,
+        travel: Travel,
+    ) {
         if water {
             self.fire_ticks = 0;
+            self.sulfuric_fire = false;
             self.fire_contact_delay = 0;
         }
         if self.fire_ticks > 0 {
@@ -714,32 +997,18 @@ impl Player {
         if lava {
             let protection = (1. - self.protection(2)).max(0.01);
             self.hurt_in_environment(w, 4, Some(2));
+            self.sulfuric_fire = false;
             self.fire_ticks = (80. + 520. * protection) as u16;
             self.fire_contact_delay = 0;
         }
-        let acid_exposure = acid || self.acid_exit_ticks != 0;
-        self.acid_exit_ticks = if self.creative() {
-            0
-        } else if acid {
-            2
-        } else {
-            self.acid_exit_ticks.saturating_sub(1)
-        };
-        if acid_exposure && self.age.is_multiple_of(20) {
-            let uncovered = self
-                .armor
-                .iter()
-                .filter(|slot| {
-                    !slot.is_some_and(|item| crate::inventory::armor_properties(item.id).is_some())
-                })
-                .count();
-            self.hurt_in_environment(w, uncovered.saturating_sub(1) as i32, None);
+        if water && travel != Travel::Boat && w.generator.world_type.is_hot() {
+            self.hurt_in_environment(w, 1, Some(2));
         }
+        self.acid_tick(w, acid);
         if self.position.y < -64. {
             self.hurt_in_environment(w, 4, None);
         }
-        let eye = BlockPos::from_coords(self.eye().to_array());
-        if w.blocks.is_opaque(w.block(eye)) {
+        if !self.sleeping && head_in_wall(w, self.eye(), 0.6) {
             self.hurt_in_environment(w, 1, None);
         }
         if !self.dead && !self.creative() && self.head_in_water_or_acid(w) {
@@ -749,6 +1018,7 @@ impl Player {
                 self.hurt_in_environment(w, 2, None);
             }
             self.fire_ticks = 0;
+            self.sulfuric_fire = false;
             self.fire_contact_delay = 0;
         } else {
             self.air_supply = 300;
@@ -758,6 +1028,7 @@ impl Player {
     fn fire_contact(&mut self, w: &World, body: Aabb, wet: bool, rained_on: bool) {
         if wet {
             self.fire_ticks = 0;
+            self.sulfuric_fire = false;
             self.fire_contact_delay = 0;
         }
         let b = liquid::inset(body, 0.001);
@@ -775,6 +1046,7 @@ impl Player {
                 }
             }
         } else if self.fire_ticks == 0 {
+            self.sulfuric_fire = false;
             self.fire_contact_delay = 20;
         }
         if rained_on && self.fire_ticks > 0 {
@@ -794,13 +1066,13 @@ impl Player {
             min_y: b.min_y + 0.0125,
             min_z: b.min_z + 0.0125,
             max_x: b.max_x - 0.0125,
-            max_y: b.min_y + f64::from(1.8f32) - 0.0125,
+            max_y: b.min_y + if self.dwarf { 0.8 } else { f64::from(1.8f32) } - 0.0125,
             max_z: b.max_z - 0.0125,
         };
         if physics::obstacles(w, inset).is_empty() {
             self.crouched = false;
         } else {
-            inset.max_y = b.min_y + 1.5 - 0.0125;
+            inset.max_y = b.min_y + if self.dwarf { 0.5 } else { 1.5 } - 0.0125;
             if physics::obstacles(w, inset).is_empty() {
                 self.crouched = true;
             }
@@ -815,12 +1087,12 @@ impl Player {
             match id {
                 190..=192 | 210 | 700 | 730..=731 => true,
                 500..=501 | 580 => false,
-                520..=521 | 524 => w.meta(p) & 8 == 0,
+                520..=521 | 524 => crate::redstone::piston_base_data(id, w.meta(p)) & 64 == 0,
                 _ if crate::block_props::is_slab(id) => w.meta(p) & 3 == 1,
                 _ => w.blocks.is_opaque(id),
             }
         };
-        let blocked = |p| pushes(p) || !self.crouched && pushes(p.offset(Up));
+        let blocked = |p| pushes(p) || !self.dwarf && !self.crouched && pushes(p.offset(Up));
         let reach = f64::from(0.6f32) * 0.35;
         for (dx, dz) in [
             (-reach, reach),
@@ -985,6 +1257,7 @@ impl Player {
         } else if self.skating {
             self.finish_skate(strafe, sin, cos);
         } else {
+            let friction = self.push.drag(friction, self.grounded);
             self.velocity.x *= f64::from(friction);
             self.velocity.z *= f64::from(friction);
             self.velocity.y = (self.velocity.y - 0.08) * 0.98;
@@ -1064,6 +1337,87 @@ mod death_tests {
         sim.player.health = 1;
         sim.world.set_block(BlockPos { x: 8, y: 9, z: 8 }, STONE, 0);
         sim
+    }
+
+    #[test]
+    fn player_death_motion_and_bounds_match_pinned_hurt_and_tick() {
+        // Player.hurt, Normal difficulty, empty world, yRot = 37.25.
+        let world = World::new(12345, WorldType::Empty);
+        let start = DVec3::new(8.5, 43., 8.5);
+        let attacker = DVec3::new(11.5, 43., 4.5);
+        for (source, repeated, vx, vz) in [
+            (None, false, 0., 0.),
+            (Some(start + DVec3::X), false, -0.10000000149011612, 0.),
+            (
+                Some(attacker),
+                false,
+                -0.05999263748526573,
+                0.07999976724386215,
+            ),
+            (
+                Some(attacker),
+                true,
+                -0.07960110157728195,
+                -0.060528215020895004,
+            ),
+        ] {
+            let mut p = Player::new(start);
+            p.yaw = 37.25;
+            p.velocity = DVec3::new(2., -1., -3.);
+            if repeated {
+                assert!(p.damage_from(1, source));
+            }
+            assert!(p.damage_from(99, source));
+            assert!(p.dead);
+            assert_eq!(p.velocity, DVec3::new(vx, 0.1, vz));
+            assert_eq!(p.bounds().min_x, 8.399999998509884);
+            assert_eq!(p.bounds().max_y, 43.20000000298023);
+            assert_eq!(p.eye().y, start.y + f64::from(0.2_f32 - 0.18));
+            let input = InputFrame {
+                jump: true,
+                forward: 1.,
+                strafe: 1.,
+                ..Default::default()
+            };
+            p.tick(&world, &input);
+            assert_eq!(p.position, start + DVec3::new(vx, 0.1, vz));
+            assert_eq!(p.bounds().max_y, 44.899999952316286);
+            assert_eq!(p.velocity.y, 0.019600000000000003);
+            p.tick(&world, &input);
+            assert_eq!(p.position.y, 43.1196);
+            for _ in 2..21 {
+                p.tick(&world, &input);
+            }
+            assert_eq!(p.position.y, 30.17458172368149);
+            let removed = p.position;
+            p.tick(&world, &input);
+            assert_eq!(p.position, removed);
+        }
+    }
+
+    #[test]
+    fn player_death_in_base_tick_moves_before_scale_resets() {
+        let world = World::new(12345, WorldType::Empty);
+        let mut p = Player::new(DVec3::new(8.5, 43., 8.5));
+        p.health = 1;
+        p.fire_ticks = 20;
+        p.velocity = DVec3::new(2., -1., -3.);
+        p.tick(&world, &InputFrame::default());
+        assert_eq!(p.death_time, 1);
+        assert_eq!(p.position, DVec3::new(8.5, 43.1, 8.5));
+        assert_eq!(p.bounds().max_y, 43.300000002980234);
+        p.tick(&world, &InputFrame::default());
+        assert_eq!(p.bounds().max_y, 44.91959995231628);
+    }
+
+    #[test]
+    fn player_death_impulse_precedes_explosion_push() {
+        let mut p = Player::new(DVec3::ZERO);
+        let push = DVec3::new(-0.5, 0.2, 0.);
+        p.blast_damage(99, push, Some(DVec3::X));
+        assert_eq!(p.velocity, DVec3::new(-f64::from(0.1_f32), 0.1, 0.) + push);
+        p.begin_death(None, false);
+        assert_eq!(p.velocity, DVec3::new(-f64::from(0.1_f32), 0.1, 0.) + push);
     }
 
     #[test]

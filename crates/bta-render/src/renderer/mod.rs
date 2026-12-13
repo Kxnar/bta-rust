@@ -1051,8 +1051,8 @@ impl BtaRenderer {
             }
             self.draw_ui(&mut pass);
         }
-        if self.models.has(Group::Preview) {
-            self.draw_preview(&mut enc, game_view);
+        if !previews.is_empty() {
+            self.draw_preview(&mut enc, game_view, &previews);
         }
         if let Some((_, bind)) = final_color {
             let mut pass =

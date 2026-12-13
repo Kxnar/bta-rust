@@ -140,10 +140,10 @@ pub(crate) fn render(
         g.chat.input = "/time set no".into();
     }
     fn cover_prep(g: &mut GuiState) {
-        g.guide.cover = true;
+        g.guide.spread = 0;
     }
     fn pages_prep(g: &mut GuiState) {
-        g.guide.cover = false;
+        g.guide.spread = 3;
     }
     fn sign_prep(g: &mut GuiState) {
         g.sign = Some(SignEdit {
@@ -160,7 +160,7 @@ pub(crate) fn render(
             glowing: false,
             paint: None,
             wall: false,
-            keyboard: false,
+            keyboard: true,
         });
     }
     let shot = |name, stack, mouse, with_sim, setup| Shot {
@@ -174,6 +174,13 @@ pub(crate) fn render(
         setup,
     };
     let shots = vec![
+        shot(
+            "credits",
+            vec![Screen::Title, Screen::Credits],
+            [cx, q],
+            false,
+            none,
+        ),
         shot("title", vec![Screen::Title], [cx, q + 58.0], false, none),
         shot(
             "worlds",
@@ -282,6 +289,36 @@ pub(crate) fn render(
             )
         },
         Shot {
+            prep: |g| g.guide.spread = 1,
+            ..shot(
+                "guidebook_index",
+                vec![Screen::Guidebook],
+                [0., 0.],
+                true,
+                survival,
+            )
+        },
+        Shot {
+            prep: |g| g.guide.spread = 2,
+            ..shot(
+                "guidebook_search",
+                vec![Screen::Guidebook],
+                [0., 0.],
+                true,
+                survival,
+            )
+        },
+        Shot {
+            prep: |g| g.guide.spread = 46,
+            ..shot(
+                "guidebook_mobs",
+                vec![Screen::Guidebook],
+                [0., 0.],
+                true,
+                creative_arm,
+            )
+        },
+        Shot {
             prep: pages_prep,
             ..shot(
                 "guidebook",
@@ -299,8 +336,42 @@ pub(crate) fn render(
             survival,
         ),
         Shot {
+            prep: |g| g.chat.picker = true,
+            ..shot("chat_emotes", vec![Screen::Chat], [0., 0.], true, survival)
+        },
+        Shot {
             prep: chat_prep,
             ..shot("chat", vec![Screen::Chat], [0.0, 0.0], true, survival)
+        },
+        Shot {
+            prep: |gui| gui.open_label(0, 0),
+            ..shot("label", vec![], [0., 0.], true, survival)
+        },
+        shot(
+            "wand",
+            vec![Screen::WandMobPicker],
+            [0., 0.],
+            true,
+            creative_arm,
+        ),
+        Shot {
+            prep: |gui| gui.doom.enabled = true,
+            ..shot("doom", vec![], [0., 0.], true, survival)
+        },
+        Shot {
+            prep: |gui| {
+                sign_prep(gui);
+                let edit = gui.sign.as_mut().unwrap();
+                edit.wall = true;
+                edit.picture = 1;
+            },
+            ..shot(
+                "sign_wall",
+                vec![Screen::SignEdit],
+                [0., 0.],
+                true,
+                survival,
+            )
         },
         Shot {
             prep: sign_prep,
@@ -328,6 +399,26 @@ pub(crate) fn render(
             true,
             none,
         ),
+        Shot {
+            prep: |g| g.gallery_settings_page(1),
+            ..shot(
+                "game_rules",
+                vec![Screen::WorldSettings],
+                [cx, 60.],
+                false,
+                none,
+            )
+        },
+        Shot {
+            prep: |g| g.gallery_settings_page(2),
+            ..shot(
+                "mob_settings",
+                vec![Screen::WorldSettings],
+                [cx, 60.],
+                false,
+                none,
+            )
+        },
         shot(
             "world_settings",
             vec![

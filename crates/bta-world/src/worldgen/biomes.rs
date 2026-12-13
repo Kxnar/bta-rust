@@ -124,9 +124,26 @@ impl Climate {
     }
     pub(crate) fn fill(&self, c: &mut ChunkData) -> [i8; 256] {
         let origin = [c.x_pos, c.z_pos].map(|v| f64::from(v.wrapping_mul(16)));
+        let ids = self.sample(origin, [16; 2], &mut c.temperature_map, &mut c.humidity_map);
+        store(c, &ids);
+        ids
+    }
+
+    pub(super) fn biome_at(&self, x: i32, z: i32) -> &'static str {
+        let ids = self.sample([x as f64, z as f64], [1; 2], &mut [0.; 1], &mut [0.; 1]);
+        key(ids[0])
+    }
+
+    fn sample<const N: usize>(
+        &self,
+        origin: [f64; 2],
+        size: [usize; 2],
+        temperatures: &mut [f64; N],
+        humidity: &mut [f64; N],
+    ) -> [i8; N] {
         let sample = |index: usize, scale: f64| {
-            let mut out = [0.; 256];
-            self.fields[index].add_region_2d(&mut out, origin, [16; 2], [scale; 2], 1.);
+            let mut out = [0.; N];
+            self.fields[index].add_region_2d(&mut out, origin, size, [scale; 2], 1.);
             out
         };
         use super::WorldType::*;
@@ -134,14 +151,13 @@ impl Climate {
             self.kind,
             OverworldHell | OverworldRetro | OverworldIndev | OverworldClassic
         ) {
-            c.temperature_map.fill(1.);
-            c.humidity_map.fill(1.);
+            temperatures.fill(1.);
+            humidity.fill(1.);
             let ids = [if self.kind == OverworldHell {
                 HELL
             } else {
                 RETRO
-            }; 256];
-            store(c, &ids);
+            }; N];
             return ids;
         }
         if self.kind == OverworldBeta173 {
@@ -153,8 +169,8 @@ impl Climate {
                 let t =
                     (1. - (1. - ((t[i] * 0.15 + 0.7) * 0.99 + fuzz * 0.01)).powi(2)).clamp(0., 1.);
                 let h = ((h[i] * 0.15 + 0.5) * 0.998 + fuzz * 0.002).clamp(0., 1.);
-                c.temperature_map[i] = t;
-                c.humidity_map[i] = h;
+                temperatures[i] = t;
+                humidity[i] = h;
                 let wet = h * t;
                 if t < 0.1 {
                     LEGACY_TUNDRA
@@ -184,7 +200,6 @@ impl Climate {
                     LEGACY_RAINFOREST
                 }
             });
-            store(c, &ids);
             return ids;
         }
         let floating = self.kind == OverworldFloating;
@@ -196,11 +211,10 @@ impl Climate {
             let f = (fuzz[i] * 1.1 + 0.5) * 0.01;
             let temp = ((t[i] * 0.15 + 0.7) * 0.99 + f).clamp(0., 1.);
             let humid = ((h[i] * 0.15 + 0.5) * 0.99 + f).clamp(0., 1.);
-            c.temperature_map[i] = temp;
-            c.humidity_map[i] = humid;
+            temperatures[i] = temp;
+            humidity[i] = humid;
             lookup(temp, humid, v[i] * 0.15 + 0.5)
         });
-        store(c, &ids);
         ids
     }
 }

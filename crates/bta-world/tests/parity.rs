@@ -176,7 +176,8 @@ fn cactus_mob_contact_matches_java() {
         .extended_entities()
         .find(|mob| mob.pose.id == cow)
         .unwrap();
-    assert!((cow.pose.position.x - (8.0625 - 0.45)).abs() < 1e-9);
+    // MobCow sets width to 0.9f before widening the half-width to double.
+    assert_eq!(cow.pose.position.x, 7.612500011920929);
     assert_eq!(
         cow.health,
         Some(MobSpecies::Cow.properties().max_health - 1)

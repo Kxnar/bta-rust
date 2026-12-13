@@ -233,10 +233,15 @@ impl BtaRenderer {
             }
         }
     }
-    pub(super) fn draw_preview(&self, enc: &mut CommandEncoder, view: &TextureView) {
-        // GuiInventory's player model: its own depth range over the GUI.
+    pub(super) fn draw_preview(
+        &self,
+        enc: &mut CommandEncoder,
+        view: &TextureView,
+        previews: &[PreviewSpec],
+    ) {
+        // Inventory and guidebook models share a depth range over the GUI.
         let mut pass = enc.begin_render_pass(&RenderPassDescriptor {
-            label: Some("BTA GUI player preview"),
+            label: Some("BTA GUI entity preview"),
             color_attachments: &[Some(RenderPassColorAttachment {
                 view,
                 resolve_target: None,
@@ -257,8 +262,21 @@ impl BtaRenderer {
             ..Default::default()
         });
         pass.set_bind_group(0, &self.bind, &[]);
-        self.models
-            .draw(&mut pass, &self.pipes.entity, Group::Preview);
+        for (index, spec) in previews.iter().enumerate() {
+            let Some([x, y, width, height]) = spec.scissor(self.gpu.dimensions()) else {
+                continue;
+            };
+            pass.set_scissor_rect(x, y, width, height);
+            self.models
+                .draw(&mut pass, &self.pipes.entity, Group::Preview(index));
+            if self.models.has(Group::PreviewBlend(index)) {
+                self.models.draw(
+                    &mut pass,
+                    &self.pipes.entity_blend,
+                    Group::PreviewBlend(index),
+                );
+            }
+        }
     }
     /// `ItemRenderer.renderOverlays` and `GuiIngame` vignette, under the HUD.
     pub(super) fn screen_overlays(
@@ -338,7 +356,12 @@ impl BtaRenderer {
             ));
         }
         if fx.burning {
-            let layer = u32::from(assets.atlas.layer("minecraft:block/fire"));
+            let (texture, tint) = if fx.sulfuric_fire {
+                ("minecraft:block/fire_sulfuric", [255, 179, 61, 217])
+            } else {
+                ("minecraft:block/fire", [255, 255, 255, 217])
+            };
+            let layer = u32::from(assets.atlas.layer(texture));
             if layer != 0 {
                 // Two tilted fire sheets rising from the bottom corners.
                 for (x0, flip) in [(-0.1 * w, false), (0.5 * w, true)] {
@@ -350,7 +373,7 @@ impl BtaRenderer {
                     sprites.push(Sprite::new(
                         [x0, 0.45 * h, 0.6 * w, 0.6 * h],
                         uv,
-                        [255, 255, 255, 230],
+                        tint,
                         3,
                         layer,
                     ));

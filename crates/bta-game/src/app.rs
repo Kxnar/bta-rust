@@ -677,6 +677,7 @@ pub(crate) fn apply_visibility_settings(
         );
         pos.distance_squared(eye) <= 4096. * f64::from(entity_scale)
     });
+    frame.effects.contextual_fov = config.option_switch("fov_modification", true);
     frame.effects.fancy_sign_outlines = config.option_switch("text_outline_quality", true);
     frame.effects.outline_visibility = config.option_value("block_outline_width", 0.25);
     if !config.view_bobbing {

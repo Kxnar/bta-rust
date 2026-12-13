@@ -626,7 +626,10 @@ fn bridge_preview_places_the_highlighted_face_without_opening_support() {
     let support = p(8, 20, 8);
     sim.world.set_block(support, CHEST_PLANKS_OAK, 0);
     sim.inventory.slots[0] = Some(ItemStack::new(PLANKS_OAK, 2));
-    assert_eq!(sim.easy_bridge_target(), Some((support, Direction::South)));
+    assert_eq!(
+        sim.easy_bridge_target(),
+        Some((support.offset(Direction::South), Direction::Up))
+    );
     sim.step(InputFrame {
         use_pressed: true,
         ..Default::default()
@@ -959,4 +962,121 @@ fn flower_placement_sets_permanent_and_keeps_stem_count() {
         id: FLOWER_YELLOW
     }));
     assert_eq!(sim.world.meta(plant), 160);
+}
+
+// HAZ-06: PlayerController swings before testing PREVENT_CREATIVE_MINING.
+#[test]
+fn creative_swords_swing_without_mining_on_opening_or_repeat_clicks() {
+    for id in [16395, 16396, 16400, 16404, 16411, 16493, TOOL_PICKAXE_IRON] {
+        let mut sim = Sim::new(flat()).unwrap();
+        sim.player.set_creative(true);
+        sim.player.position = DVec3::new(3.5, 7., 3.5);
+        let target = p(3, 8, 5);
+        sim.world.set_block(target, STONE, 0);
+        sim.inventory.slots[0] = Some(ItemStack::new(id, 1));
+        for _ in 0..6 {
+            sim.step(InputFrame {
+                attack_held: true,
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(
+                sim.world.block(target),
+                if id == TOOL_PICKAXE_IRON { AIR } else { STONE },
+                "item {id}"
+            );
+            assert!(sim.mining.is_none());
+        }
+        assert!(sim.player.swing_progress > 0.);
+    }
+}
+
+#[test]
+fn pick_uses_java_break_results_instead_of_silk_touch() {
+    let sim = Sim::new(flat()).unwrap();
+    for (block, meta, item, damage) in [
+        (81, 0xab, 81, 11),
+        (91, 0xab, 91, 160),
+        (160, 0xab, 160, 160),
+        (330, 0xe0, 330, 0),
+        (404, 0, 394, 0),
+        (522, 11, 521, 0),
+        (525, 18, 524, 0),
+        (874, 0, 16519, 0),
+    ] {
+        assert_eq!(
+            inventory::pick_block_stack(&sim.registry, block, meta),
+            Some(ItemStack::with_meta(item, 1, damage))
+        );
+    }
+    for block in [270, 273, 523, FIRE, MOB_SPAWNER, PORTAL_NETHER, 1063] {
+        assert_eq!(inventory::pick_block_stack(&sim.registry, block, 0), None);
+    }
+}
+
+#[test]
+fn creative_control_pick_copies_chest_contents_only_to_a_matching_stack() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(3.5, 7., 3.5);
+    sim.player.set_creative(true);
+    let source = p(8, 8, 8);
+    let dest = p(3, 8, 4);
+    sim.world.set_block(p(3, 8, 5), STONE, 0);
+    sim.world.set_block(source, CHEST_PLANKS_OAK, 2);
+    let chest = Container::Chest(std::array::from_fn(|i| {
+        (i == 2).then_some(ItemStack::new(STONE, 7))
+    }));
+    sim.world.set_container(source, chest.clone());
+    let plain = ItemStack::new(CHEST_PLANKS_OAK, 3);
+    sim.inventory.slots[0] = Some(plain);
+    let pick = InputFrame {
+        commands: vec![InputCommand::PickBlockWithData { pos: [8, 8, 8] }],
+        ..Default::default()
+    };
+    sim.step(pick.clone()).unwrap();
+    assert_eq!(sim.inventory.selected, 1);
+    let copied = sim.inventory.held().unwrap();
+    let data = copied.data.get();
+    let tile = data["tileEntityData"].as_compound().unwrap();
+    assert_eq!(tile.keys().collect::<Vec<_>>(), ["Items"]);
+    sim.step(InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(sim.world.container(dest), Some(chest));
+    sim.inventory.select(0);
+    sim.step(pick.clone()).unwrap();
+    assert_eq!(sim.inventory.selected, 1);
+    assert_eq!(sim.inventory.slots[2], None);
+    sim.player.set_creative(false);
+    sim.step(pick).unwrap();
+    assert_eq!(sim.inventory.held(), Some(plain));
+}
+
+#[test]
+fn bridge_uses_locked_pitch_and_top_center_without_a_side_support() {
+    let mut sim = Sim::new(flat()).unwrap();
+    // Only the back corner of the player overlaps solid ground.
+    sim.world.set_block(p(7, 20, 7), STONE, 0);
+    sim.player.position = DVec3::new(8.1, 21., 8.1);
+    sim.player.velocity.y = -0.08;
+    sim.player.pitch = 60.;
+    sim.player.grounded = true;
+    sim.inventory.slots[0] = Some(ItemStack::new(SLAB_COBBLE_STONE, 2));
+    sim.placement_rotation = Some([180., 0.]);
+    assert_eq!(sim.easy_bridge_target(), None);
+    sim.placement_rotation = Some([180., 60.]);
+    sim.player.pitch = 0.;
+    let dest = p(8, 20, 8);
+    assert_eq!(sim.easy_bridge_target(), Some((dest, Direction::Up)));
+    sim.step(InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(
+        (sim.world.block(dest), sim.world.meta(dest)),
+        (SLAB_COBBLE_STONE, 0)
+    );
 }

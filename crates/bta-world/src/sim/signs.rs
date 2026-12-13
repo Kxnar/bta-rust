@@ -130,6 +130,111 @@ impl Sim {
         true
     }
 
+    pub(super) fn flag_item_data(&self, p: BlockPos) -> Option<crate::ItemData> {
+        let tile = self.world.container(p)?;
+        let Tag::Compound(mut fields) = tile.encode(p, self.world.tile_tag(p)) else {
+            return None;
+        };
+        fields.retain(|key, _| {
+            matches!(
+                key.as_str(),
+                "Colors" | "Flip" | "Items" | "OwnerUUID_msb" | "OwnerUUID_lsb"
+            )
+        });
+        Some(crate::ItemData::intern(
+            [("FlagData".into(), Tag::Compound(fields))].into(),
+        ))
+    }
+
+    pub(super) fn copy_flag(
+        &mut self,
+        pos: BlockPos,
+        mut stack: ItemStack,
+        events: &mut Vec<SimEvent>,
+    ) -> bool {
+        let data = stack.data.get();
+        let flag = data.get("FlagData").and_then(Tag::as_compound);
+        let Some(source) = self.flag_item_data(pos) else {
+            return false;
+        };
+        let mut fields = flag.cloned().unwrap_or_default();
+        if stack.flag_contents() == (true, true) {
+            events.push(SimEvent::StatusMessage {
+                key: "messages.flag.overwrite",
+            });
+            return false;
+        }
+        let source = source.get();
+        if let Some(Tag::Compound(pattern)) = source.get("FlagData") {
+            for key in ["Colors", "Flip"] {
+                if let Some(value) = pattern.get(key) {
+                    fields.insert(key.into(), value.clone());
+                }
+            }
+        }
+        let owner = self.sign_player_uuid();
+        fields.insert("OwnerUUID_msb".into(), Tag::Long((owner >> 64) as i64));
+        fields.insert("OwnerUUID_lsb".into(), Tag::Long(owner as i64));
+        let mut updated = (*data).clone();
+        updated.insert("FlagData".into(), Tag::Compound(fields));
+        stack.data = crate::ItemData::intern(updated);
+        let slot = self.inventory.active_slot_index();
+        self.inventory.slots[slot] = Some(stack);
+        events.push(SimEvent::StatusMessage {
+            key: "messages.flag.copied",
+        });
+        true
+    }
+
+    pub(super) fn place_flag(
+        &mut self,
+        hit: RaycastHit,
+        stack: ItemStack,
+        events: &mut Vec<SimEvent>,
+    ) {
+        let data = stack.data.get();
+        let flag = data.get("FlagData").and_then(Tag::as_compound);
+        if hit.face == Direction::Down
+            || !self
+                .world
+                .blocks
+                .material_is_solid(self.world.block(hit.pos))
+        {
+            return;
+        }
+        let pos = if self.can_place_inside(hit.pos) {
+            hit.pos
+        } else {
+            hit.pos.offset(hit.face)
+        };
+        if pos.y < 0
+            || pos.y >= self.world.generator.world_type.height() as i32
+            || !self.can_place_inside(pos)
+            || !self.world.set_block(pos, 712, 0)
+        {
+            return;
+        }
+        if let Some(flag) = flag
+            && let Some(Tag::Compound(mut tile)) = self.world.tile_tag(pos).cloned()
+        {
+            for key in ["Colors", "Flip", "Items", "OwnerUUID_msb", "OwnerUUID_lsb"] {
+                if let Some(value) = flag.get(key) {
+                    tile.insert(key.into(), value.clone());
+                }
+            }
+            self.world.restore_tile(pos, Tag::Compound(tile));
+        }
+        if !self.player.creative() {
+            self.inventory.take_one();
+        }
+        if flag.is_none_or(|tag| {
+            !tag.contains_key("OwnerUUID_msb") || !tag.contains_key("OwnerUUID_lsb")
+        }) {
+            self.screen = Some(Screen::Chest(pos));
+        }
+        events.push(SimEvent::BlockPlaced { pos, id: 712 });
+    }
+
     pub(super) fn place_sign(
         &mut self,
         hit: RaycastHit,
@@ -166,7 +271,10 @@ impl Sim {
             0
         };
         if self.world.set_block(pos, id, rotation | paint) {
-            if let Some(Tag::Compound(mut fields)) = self.world.tile_tag(pos).cloned() {
+            if !self.world.apply_item_tile_data(pos, stack)
+                && let Some(Tag::Compound(mut fields)) = self.world.tile_tag(pos).cloned()
+            {
+                self.sign_editor = Some(pos);
                 let owner = self.sign_player_uuid();
                 fields.insert("OwnerUUID_msb".into(), Tag::Long((owner >> 64) as i64));
                 fields.insert("OwnerUUID_lsb".into(), Tag::Long(owner as i64));
@@ -175,7 +283,6 @@ impl Sim {
             if !self.player.creative() {
                 self.inventory.take_one();
             }
-            self.sign_editor = Some(pos);
             events.push(SimEvent::BlockPlaced { pos, id });
         }
     }
@@ -239,6 +346,38 @@ fn strip_sign_colors(line: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn creative_sign_copy_preserves_text_and_does_not_open_editor() {
+        let mut sim = Sim::new(World::new(5, crate::WorldType::Flat)).unwrap();
+        let base = BlockPos { x: 4, y: 100, z: 4 };
+        sim.world.ensure_chunk(base.chunk()).unwrap();
+        sim.player.set_creative(true);
+        let source = base.offset(Direction::East);
+        sim.world.set_block(base, STONE, 0);
+        sim.world.set_block(source, 713, 0xe3);
+        sim.set_sign_field(source, "Text1", Tag::String("Copied".into()));
+        sim.set_sign_field(source, "Glowing", Tag::Byte(1));
+        sim.pick_block(source, true);
+        let stack = sim.inventory.held().unwrap();
+        assert_eq!((stack.id, stack.meta), (16549, 1));
+        sim.place_sign(
+            RaycastHit {
+                pos: base,
+                face: Direction::Up,
+                distance: 1.,
+            },
+            stack,
+            &mut vec![],
+        );
+        let dest = base.offset(Direction::Up);
+        assert_eq!(sim.world.meta(dest) >> 4, 14);
+        assert_eq!(
+            sim.world.pick_tile_data(dest),
+            sim.world.pick_tile_data(source)
+        );
+        assert_eq!(sim.sign_editor, None);
+    }
 
     #[test]
     fn painted_sign_reopens_with_picture_and_supports_ink_glow_and_lock() {

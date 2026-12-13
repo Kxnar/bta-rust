@@ -2,27 +2,48 @@ use crate::{Aabb, BlockPos, ChunkPos, Direction, World};
 use glam::DVec3;
 use std::sync::OnceLock;
 
-pub(crate) fn touches_cactus(world: &World, body: Aabb) -> bool {
+#[derive(Default, Clone, Copy)]
+pub(crate) struct MobContacts {
+    pub cactus: bool,
+    pub spikes: bool,
+    pub burning: bool,
+    pub hot_surface: bool,
+}
+
+pub(crate) fn mob_contacts(world: &World, body: Aabb) -> MobContacts {
+    let mut contacts = MobContacts::default();
+    let inset = crate::player::liquid::inset(body, 0.001);
     // Entity.move calls block contact handlers for cells inside the inset AABB.
     let [x0, y0, z0] = [body.min_x, body.min_y, body.min_z].map(|v| (v + 0.001).floor() as i32);
     let [x1, y1, z1] = [body.max_x, body.max_y, body.max_z].map(|v| (v - 0.001).floor() as i32);
     for x in (x0 >> 4)..=(x1 >> 4) {
         for z in (z0 >> 4)..=(z1 >> 4) {
             if !world.has_chunk(ChunkPos { x, z }) {
-                return false;
+                return contacts;
             }
         }
     }
     for x in x0..=x1 {
         for y in y0.max(0)..=y1.min(255) {
             for z in z0..=z1 {
-                if world.block(BlockPos { x, y, z }) == crate::ids::CACTUS {
-                    return true;
+                let pos = BlockPos { x, y, z };
+                match world.block(pos) {
+                    crate::ids::CACTUS => contacts.cactus = true,
+                    crate::ids::MAGMA | crate::ids::BRIMTHAW => contacts.hot_surface = true,
+                    550 if world.meta(pos) & 1 == 0 => contacts.spikes = true,
+                    crate::ids::FIRE | 633 | 634 => {
+                        contacts.burning |= crate::player::fire_touches(world, pos, inset)
+                    }
+                    crate::ids::FLUID_LAVA_STILL | crate::ids::FLUID_LAVA_FLOWING => {
+                        contacts.burning |=
+                            crate::player::liquid::Liquid::Lava.intersects_at(world, inset, pos);
+                    }
+                    _ => {}
                 }
             }
         }
     }
-    false
+    contacts
 }
 
 pub(crate) fn is_on_ladder(world: &World, feet: DVec3) -> bool {
@@ -42,6 +63,24 @@ pub fn bounds_at(world: &World, p: BlockPos, id: u16, meta: u8) -> Aabb {
     let mut b = world.blocks.bounds(id);
     use crate::ids::*;
     match id {
+        520 | 521 | 524 => {
+            // PistonCommon.validateBaseData accepts both save formats.
+            let extended = if meta & 128 != 0 {
+                meta & 64 != 0
+            } else {
+                meta & 8 != 0
+            };
+            if extended {
+                let (axis, negative) = piston_axis(meta);
+                let depth = if id == 524 { 0.375 } else { 0.25 };
+                if negative {
+                    b[axis] = depth;
+                } else {
+                    b[axis + 3] = 1. - depth;
+                }
+            }
+        }
+        522 | 525 => return local_bounds(p, piston_head_parts(id, meta)[0]),
         590..=599 => {
             b = [0., 0., 0., 1., 1., 1.];
             match (meta.wrapping_sub(u8::from(meta & 4 == 0))) & 3 {
@@ -185,7 +224,7 @@ pub fn selection_bounds_at(world: &World, p: BlockPos, id: u16, meta: u8) -> Aab
                 1.,
             ],
             5 | 6 => [0.25, 0., 0.25, 0.75, f64::from(0.6f32), 0.75],
-            _ => [0.25, f64::from(0.4f32), 0.25, 0.75, 1., 0.75],
+            _ => [0.25, 0.4, 0.25, 0.75, 1., 0.75],
         },
         TORCH_COAL | REDSTONE_TORCH_ACTIVE | REDSTONE_TORCH_IDLE => {
             return bounds_at(world, p, TORCH_COAL, meta);
@@ -454,6 +493,11 @@ fn visit_block_collision_boxes(world: &World, p: BlockPos, id: u16, mut visit: i
         // Dirt path and farmland have a recessed surface but support a body at full height.
         210 | 700 => emit([0., 0., 0., 1., 1., 1.]),
         80 | 81 | 890..=892 => fence_collision(world, p, id, emit),
+        522 | 525 => {
+            for part in piston_head_parts(id, meta) {
+                emit(part);
+            }
+        }
         90 | 91 => {
             if meta & 4 == 0 {
                 emit(if meta & 1 == 0 {
@@ -505,6 +549,35 @@ fn visit_block_collision_boxes(world: &World, p: BlockPos, id: u16, mut visit: i
         _ if id == 70 || world.blocks.is_collidable(id) => visit(bounds_at(world, p, id, meta)),
         _ => {}
     }
+}
+
+fn piston_axis(meta: u8) -> (usize, bool) {
+    // Invalid direction fields are reset to DOWN by PistonCommon.
+    match meta & 7 {
+        1 => (1, false),
+        2 | 3 => (2, meta & 1 == 0),
+        4 | 5 => (0, meta & 1 == 0),
+        _ => (1, true),
+    }
+}
+
+fn piston_head_parts(id: u16, meta: u8) -> [[f64; 6]; 2] {
+    let (axis, negative) = piston_axis(meta);
+    let (depth, inset) = if id == 525 {
+        (0.375, 0.25)
+    } else {
+        (0.25, 0.375)
+    };
+    let mut face = [0., 0., 0., 1., 1., 1.];
+    if negative {
+        face[axis + 3] = depth;
+    } else {
+        face[axis] = 1. - depth;
+    }
+    let mut rod = [inset, inset, inset, 1. - inset, 1. - inset, 1. - inset];
+    rod[axis] = if negative { depth } else { -depth };
+    rod[axis + 3] = rod[axis] + 1.;
+    [face, rod]
 }
 
 fn stair_parts(meta: u8) -> [[f64; 6]; 2] {
@@ -591,6 +664,83 @@ mod collision_tests {
         let mut world = World::new(0, WorldType::Empty);
         world.ensure_chunk(ChunkPos::default()).unwrap();
         (world, BlockPos { x: 8, y: 10, z: 8 })
+    }
+
+    // PICK-03: the ceiling lever uses a double lower bound in Java.
+    #[test]
+    fn ceiling_lever_and_rope_use_their_selector_bounds() {
+        let (mut world, p) = fixture();
+        world.set_block(p, 480, 7);
+        assert_eq!(
+            selection_bounds_at(&world, p, 480, 7).min_y,
+            f64::from(p.y) + 0.4
+        );
+        world.set_block(p, 111, 0);
+        let origin = DVec3::new(8.5, 10.5, 6.5);
+        let hit = raycast_selection(&world, origin, DVec3::Z, 3.).unwrap();
+        assert_eq!(hit.distance, 1.8125);
+    }
+
+    // COLL-04/06: selectable portals have no physical shape, while the
+    // decoration material on repeaters and timers still supports a step.
+    #[test]
+    fn collision_parity_portals_and_circuit_plates() {
+        let (mut world, p) = fixture();
+        for id in [830, 831] {
+            world.set_block(p, id, 0);
+            assert!(collision_boxes(&world, p).is_empty(), "{id}");
+        }
+        for id in [510, 511, 512] {
+            world.set_block(p, id, 8);
+            assert_eq!(
+                collision_boxes(&world, p),
+                [local_bounds(p, [0., 0., 0., 1., 0.125, 1.])],
+                "{id}"
+            );
+        }
+    }
+
+    // COLL-07: the rod overlaps the recessed side of the base. The selection
+    // shape is only the face, even when there are two physical boxes.
+    #[test]
+    fn collision_parity_piston_head_and_base() {
+        let (mut world, p) = fixture();
+        for (id, meta, end) in [
+            (520, 13, 0.75),
+            (521, 197, 0.75),
+            (524, 197, 0.625),
+            (524, 141, 1.),
+        ] {
+            world.set_block(p, id, meta);
+            assert_eq!(
+                collision_boxes(&world, p),
+                [local_bounds(p, [0., 0., 0., end, 1., 1.])]
+            );
+        }
+        for (id, meta, face, rod) in [
+            (
+                522,
+                2,
+                [0., 0., 0., 1., 1., 0.25],
+                [0.375, 0.375, 0.25, 0.625, 0.625, 1.25],
+            ),
+            (
+                525,
+                1,
+                [0., 0.625, 0., 1., 1., 1.],
+                [0.25, -0.375, 0.25, 0.75, 0.625, 0.75],
+            ),
+        ] {
+            world.set_block(p, id, meta);
+            assert_eq!(
+                collision_boxes(&world, p),
+                [local_bounds(p, face), local_bounds(p, rod)]
+            );
+            assert_eq!(
+                selection_bounds_at(&world, p, id, meta),
+                local_bounds(p, face)
+            );
+        }
     }
 
     #[test]

@@ -14,37 +14,73 @@ impl GuiState {
         let (lw, lh) = (ui.lw, ui.lh);
         let cx = (lw / 2.0).floor();
         let q = (lh / 4.0).floor() - 16.0;
+        let label =
+            |key: &'static str, default: &'static str| ctx.assets.lang.get(key).unwrap_or(default);
         ui.world_scrim();
         if let Some(start) = self.pause_saving_since {
             let phase = start.elapsed().as_secs_f32() * 2.0 * std::f32::consts::TAU;
             let gray = ((phase.sin() * 0.2 + 0.8) * 255.0) as u8;
-            let key = "gui.ingame_menu.label.saving";
-            let label = ctx.assets.lang.translate(key);
-            let label = if label == key { "Saving..." } else { label };
-            ui.text(8.0, lh - 16.0, label, [gray, gray, gray, 255]);
+            ui.text(
+                8.0,
+                lh - 16.0,
+                label("gui.ingame_menu.label.saving", "Saving..."),
+                [gray, gray, gray, 255],
+            );
         }
-        ui.centered(cx, 40.0, "Game Menu", WHITE);
-        let score = format!("Score: \u{a7}e{}", self.score);
+        ui.centered(
+            cx,
+            40.0,
+            label("gui.ingame_menu.label.title", "Game Menu"),
+            WHITE,
+        );
+        let points = ctx.sim.map_or(self.score, |sim| sim.player.score);
+        let yellow = format!("\u{a7}4{points}");
+        let score = label("gui.ingame_menu.label.score", "Score: %s")
+            .replace("%1$s", &yellow)
+            .replacen("%s", &yellow, 1);
         ui.centered(cx, 56.0, &score, [0xFE, 0xFE, 0xFE, 0xFF]);
-        if ui.button([cx - 100.0, q + 24.0, 200.0, 20.0], "Back to game", true) {
+        if ui.button(
+            [cx - 100.0, q + 24.0, 200.0, 20.0],
+            label("gui.ingame_menu.button.back_to_game", "Back to game"),
+            true,
+        ) {
             out.push(Action::Resume);
         }
-        if ui.button([cx - 100.0, q + 48.0, 98.0, 20.0], "Achievements", true) {
+        if ui.button(
+            [cx - 100.0, q + 48.0, 98.0, 20.0],
+            label("gui.ingame_menu.button.achievements", "Achievements"),
+            true,
+        ) {
             self.push(Screen::Achievements);
         }
-        if ui.button([cx + 2.0, q + 48.0, 98.0, 20.0], "Statistics", true) {
+        if ui.button(
+            [cx + 2.0, q + 48.0, 98.0, 20.0],
+            label("gui.ingame_menu.button.statistics", "Statistics"),
+            true,
+        ) {
             self.stats = overlays::StatsState::default();
             self.push(Screen::Stats);
         }
-        if ui.button([cx - 100.0, q + 96.0, 98.0, 20.0], "Options...", true) {
+        if ui.button(
+            [cx - 100.0, q + 96.0, 98.0, 20.0],
+            label("gui.ingame_menu.button.options", "Options..."),
+            true,
+        ) {
             self.open_options(options::Page::General);
         }
-        if ui.button([cx + 2.0, q + 96.0, 98.0, 20.0], "Photo Mode...", true) {
+        if ui.button(
+            [cx + 2.0, q + 96.0, 98.0, 20.0],
+            label("gui.ingame_menu.button.photo_mode", "Photo Mode..."),
+            true,
+        ) {
             self.open_photo_mode();
         }
         if ui.button(
             [cx - 100.0, q + 120.0, 200.0, 20.0],
-            "Save and quit to title",
+            label(
+                "gui.ingame_menu.button.save_and_quit",
+                "Save and quit to title",
+            ),
             true,
         ) {
             out.push(Action::SaveQuit);
@@ -78,7 +114,7 @@ impl GuiState {
 
     /// `ScreenGameOver`: red gradient, "Game Over!", the yellow score, Respawn and
     /// Title Screen.
-    pub(super) fn death(&mut self, ui: &mut Ui<'_>, out: &mut Vec<Action>) {
+    pub(super) fn death(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>, out: &mut Vec<Action>) {
         let (lw, lh) = (ui.lw, ui.lh);
         let cx = (lw / 2.0).floor();
         ui.gradient(
@@ -86,29 +122,45 @@ impl GuiState {
             [0x50, 0, 0, 0x60],
             [0x80, 0x30, 0x30, 0xA0],
         );
-        ui.text_zoom(cx, 30.0, "Game Over!", 2.0, WHITE);
-        let score = format!("Score: \u{a7}e{}", self.score);
+        let lang = &ctx.assets.lang;
+        ui.text_zoom(
+            (lw / 4.).floor() * 2.,
+            60.,
+            lang.translate("gui.game_over.label.title"),
+            2.,
+            WHITE,
+        );
+        let points = ctx.sim.map_or(self.score, |sim| sim.player.score);
+        let yellow = format!("§4{points}");
+        let score = lang
+            .translate("gui.game_over.label.score")
+            .replace("%1$s", &yellow)
+            .replacen("%s", &yellow, 1);
         ui.centered(cx, 100.0, &score, WHITE);
         let q = (lh / 4.0).floor();
         let respawn = if self.respawn_spectate {
-            "Spectate"
+            lang.translate("gui.game_over.button.respawn.spectator")
         } else {
-            "Respawn"
+            lang.translate("gui.game_over.button.respawn")
         };
         if ui.button([cx - 100.0, q + 72.0, 200.0, 20.0], respawn, true) {
             out.push(Action::Respawn);
         }
-        if ui.button([cx - 100.0, q + 96.0, 200.0, 20.0], "Title Screen", true) {
+        if ui.button(
+            [cx - 100.0, q + 96.0, 200.0, 20.0],
+            lang.translate("gui.game_over.button.title_screen"),
+            true,
+        ) {
             out.push(Action::SaveQuit);
         }
     }
 
     /// `ScreenSleepSP`: the darkened in-bed view with a Leave Bed button.
-    pub(super) fn sleep_screen(&mut self, ui: &mut Ui<'_>, out: &mut Vec<Action>) {
+    pub(super) fn sleep_screen(&mut self, ui: &mut Ui<'_>, leave: &str, out: &mut Vec<Action>) {
         let (lw, lh) = (ui.lw, ui.lh);
         let cx = (lw / 2.0).floor();
         ui.fill([0.0, 0.0, lw, lh], [0, 0, 0, 0x60]);
-        if ui.button([cx - 100.0, lh - 40.0, 200.0, 20.0], "Leave Bed", true) {
+        if ui.button([cx - 100.0, lh - 40.0, 200.0, 20.0], leave, true) {
             out.push(Action::WakeUp);
         }
     }
@@ -154,7 +206,7 @@ mod tests {
         };
         let mut ui = Ui::with_scale(&mut list, 640.0, 480.0, 0, &input, &mut drag, &measure);
         let mut out = vec![];
-        g.sleep_screen(&mut ui, &mut out);
+        g.sleep_screen(&mut ui, "Leave Bed", &mut out);
         assert!(matches!(out.as_slice(), [Action::WakeUp]));
         sim.wake_up();
         assert!(!sim.player.sleeping);

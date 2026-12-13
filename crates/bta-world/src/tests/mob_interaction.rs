@@ -37,6 +37,68 @@ fn drops(s: &Sim) -> Vec<ItemStack> {
         .collect()
 }
 
+// ANIMAL-22: InventoryEdges' four cow cases, including the color-only label.
+#[test]
+fn label_sets_mob_name_without_consuming_or_handling() {
+    let mut s = sim_with_shears();
+    let (id, k) = mob(&mut s, MobSpecies::Cow, DVec3::new(5.5, 4., 5.5));
+    for (named, colored) in [(0, 0), (0, 1), (1, 1), (1, 0)] {
+        let mut label = ItemStack::new(16518, 1);
+        label.data = crate::ItemData::intern(
+            [
+                ("overrideName".into(), Tag::Byte(named)),
+                (
+                    "name".into(),
+                    Tag::String("A name with more than thirty-two characters".into()),
+                ),
+                ("overrideColor".into(), Tag::Byte(colored)),
+                ("color".into(), Tag::Byte(12)),
+            ]
+            .into(),
+        );
+        s.inventory.slots[0] = Some(label);
+        assert!(!s.use_actor(id, k));
+        assert_eq!(s.inventory.held(), Some(label));
+        assert_eq!(
+            s.entities
+                .mob_kinds()
+                .filter(|k| *k == MobSpecies::Cow)
+                .count(),
+            usize::from(named == 0)
+        );
+        let visible = s.entities.named_mobs(1.).next().map(|(n, c, ..)| (n, c));
+        assert_eq!(
+            visible,
+            (named != 0).then_some(("A name with more than thirty-two", colored as u8 * 12))
+        );
+    }
+}
+
+#[test]
+fn label_limits_utf16_units_and_allows_saddled_pig_mount() {
+    let mut s = sim_with_shears();
+    let (id, k) = mob(&mut s, MobSpecies::Pig, DVec3::new(5.5, 4., 5.5));
+    s.entities
+        .data_mut(id)
+        .unwrap()
+        .insert("Saddle".into(), Tag::Byte(1));
+    let mut label = ItemStack::new(16518, 1);
+    label.data = crate::ItemData::intern(
+        [
+            ("overrideName".into(), Tag::Byte(1)),
+            ("name".into(), Tag::String("🐷".repeat(17))),
+        ]
+        .into(),
+    );
+    s.inventory.slots[0] = Some(label);
+    assert!(s.use_actor(id, k));
+    assert_eq!(s.mounted_entity(), Some(id));
+    assert_eq!(
+        data(&mut s, id, "Nickname"),
+        Some(Tag::String("🐷".repeat(16)))
+    );
+}
+
 // SIM-10: shears roll 2-4 wool from the sheep's random, spawn one stack per item
 // and wear the shears.
 #[test]

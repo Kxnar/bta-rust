@@ -3,9 +3,12 @@ use bta_core::registry::RegistryBundle;
 use std::sync::Arc;
 const CORE: &[(u16, f32)] = &[
     (STONE, 1.5),
+    (ALGAE, 0.),
     (70, 0.4),
     (111, 0.8),
     (550, 1.5),
+    (crate::redstone::CONDUIT, 1.5),
+    (THERMAL_VENT, 1.5),
     (COBWEB, 4.),
     (90, 2.00),
     (91, 2.00),
@@ -354,6 +357,7 @@ const CUBE: Properties = Properties {
 #[derive(Clone, Debug)]
 pub struct BlockTable {
     entries: Arc<[Properties]>,
+    fuels: Arc<rustc_hash::FxHashMap<u16, u16>>,
     item_limits: Arc<rustc_hash::FxHashMap<u16, u16>>,
     pub(crate) palette: Vec<u16>,
 }
@@ -410,7 +414,7 @@ impl BlockTable {
                 | MUSHROOM_BROWN
                 | OVERLAY_PEBBLES
                 | TORCH_COAL
-                | 310..=323
+                | 310..=324
                 | 330..=335
                 | LEVER_COBBLE_STONE
                 | SUGARCANE
@@ -418,7 +422,7 @@ impl BlockTable {
                 | 1120..=1129 => {
                     *p = Properties {
                         hardness,
-                        replace: matches!(id, 320..=323 | 330..=335|MUSHROOM_RED|MUSHROOM_BROWN),
+                        replace: matches!(id, 320..=324 | 330..=335|MUSHROOM_RED|MUSHROOM_BROWN),
                         ..air
                     };
                     if id == OVERLAY_PEBBLES {
@@ -518,8 +522,15 @@ impl BlockTable {
         entries[610].bounds[4] = 0.5625;
         entries[700].bounds[4] = 0.9375;
         entries[700].opaque = false;
+        // Materials.CACTUS is notSolidBlocking, even without a prepared registry.
+        entries[CACTUS as usize].opaque = false;
+        entries[550].opaque = false; // BlockLogicSpikes.isCubeShaped()
         for (id, p) in entries.iter_mut().enumerate() {
-            p.normal_cube = p.opaque && p.solid && !is_stairs(id as u16);
+            // BlockLogicConduit is solid-rendered but never a normal cube.
+            p.normal_cube = p.opaque
+                && p.solid
+                && !is_stairs(id as u16)
+                && id != usize::from(crate::redstone::CONDUIT);
             if crate::redstone::plate(id as u16) || is_button(id as u16) {
                 p.normal_cube = false;
                 p.opaque = false;
@@ -583,6 +594,17 @@ impl BlockTable {
                 lit_interior_surface: material.and_then(|p| p.lit_interior_surface),
             };
         }
+        // The prepared registry reports selection eligibility. Both portals
+        // return null collision boxes, while circuit plates support a body
+        // despite their decoration material.
+        for id in [830, 831] {
+            entries[id].collidable = false;
+            entries[id].solid = false;
+            entries[id].normal_cube = false;
+        }
+        for id in [510, 511, 512] {
+            entries[id].collidable = true;
+        }
         let mut palette: Vec<_> = CORE
             .iter()
             .map(|v| v.0)
@@ -593,8 +615,32 @@ impl BlockTable {
         palette.dedup();
         Self {
             entries: entries.into(),
+            fuels: Arc::new(
+                reg.items
+                    .iter()
+                    .filter_map(|item| {
+                        let ticks = crate::inventory::fuel_ticks(reg, item.id);
+                        (ticks > 0).then_some((item.id, ticks))
+                    })
+                    .collect(),
+            ),
             item_limits: Arc::new(reg.items.iter().map(|i| (i.id, i.max_stack_size)).collect()),
             palette,
+        }
+    }
+    pub(crate) fn load_trommel(&self, tile: &mut bta_core::nbt::NbtTag) {
+        use bta_core::nbt::NbtTag as Tag;
+        if !matches!(tile.get_string("id"), Some("minecraft:trommel" | "Trommel")) {
+            return;
+        }
+        crate::containers::strip_trommel_state(tile);
+        let slots = crate::containers::decode_slots::<5>(tile);
+        let ticks = slots[4].map_or(0, |s| match s.bucket_contents() {
+            Some((crate::bucket::BucketContent::Lava, _)) => 12800,
+            _ => self.fuels.get(&s.id).copied().unwrap_or(0),
+        });
+        if let Tag::Compound(fields) = tile {
+            fields.insert("MaxBurnTime".into(), Tag::Short(ticks as i16));
         }
     }
     pub(crate) fn basket_unit_cost(&self, id: u16) -> u16 {
@@ -703,6 +749,15 @@ impl BlockTable {
 pub(crate) fn is_slab(id: u16) -> bool {
     matches!(id,140..=159 | 805..=807 | 998..=1009 | 1035..=1037 | 1071 | 1087 | 1090)
 }
+/// The two statue ranges start on different parities.
+pub(crate) fn statue_bottom(id: u16) -> Option<bool> {
+    match id {
+        1010..=1021 => Some(id.is_multiple_of(2)),
+        1075..=1082 => Some(!id.is_multiple_of(2)),
+        _ => None,
+    }
+}
+
 pub(crate) fn is_stairs(id: u16) -> bool {
     matches!(id,160..=177 | 808..=809 | 1038..=1039 | 1048..=1055 | 1088 | 1091)
 }

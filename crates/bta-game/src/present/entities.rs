@@ -112,6 +112,7 @@ pub(crate) fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option
                 tamed: flag(d, "BtaRustTamed") || d.get("Owner").is_some(),
                 angry: flag(d, "Angry"),
                 sitting: flag(d, "Sitting"),
+                shake: e.wolf_shake,
                 tail_angle: wolf_tail(d, e.health.unwrap_or(8)),
             },
             MobSpecies::FireflyCluster => EntityAppearance::FireflyCluster {

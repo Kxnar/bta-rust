@@ -31,7 +31,57 @@ pub(crate) fn firefly_colour(biome: Option<&str>) -> i8 {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Jockey {
+    pub(super) mount: u64,
+    yaw_delta: f64,
+}
+
+impl Entity<HostileKind> {
+    pub(super) fn position_jockey(&mut self, extra: &[Entity<WorldEntityKind>]) {
+        let Some(ride) = self.jockey.as_mut() else {
+            return;
+        };
+        let Some(mount) = extra.iter().find(|e| e.state.id == ride.mount) else {
+            self.jockey = None;
+            return;
+        };
+        let WorldEntityKind::Mob(species) = mount.state.kind else {
+            return;
+        };
+        self.state.position = mount.state.position;
+        if mount.dying() {
+            self.jockey = None;
+            return;
+        }
+        self.state.position.y += f64::from(species.properties().height) * 0.75 - 0.5;
+        // Entity.rideTick carries unused mount rotation into the next tick.
+        if let Some(previous) = &mount.previous {
+            let yaw = f64::from(mount.state.yaw) - f64::from(previous.yaw);
+            ride.yaw_delta = (ride.yaw_delta + yaw + 180.).rem_euclid(360.) - 180.;
+            let turn = (ride.yaw_delta * 0.5).clamp(-10., 10.);
+            ride.yaw_delta -= turn;
+            self.state.yaw = (f64::from(self.state.yaw) + turn) as f32;
+        }
+    }
+}
+
 impl Entities {
+    pub(crate) fn set_spawn_yaw(&mut self, id: u64, yaw: f32) {
+        macro_rules! rotate {
+            ($group:expr) => {
+                if let Some(e) = $group.last_mut().filter(|e| e.state.id == id) {
+                    e.state.yaw = yaw;
+                    e.state.body_yaw = yaw;
+                    e.state.head_yaw = yaw;
+                    return;
+                }
+            };
+        }
+        rotate!(self.list);
+        rotate!(self.hostiles);
+        self.set_extra_yaw(id, yaw);
+    }
     /// `entity.spawnInit()` for a mob that was just spawned with `spawn_extended`.
     pub(crate) fn spawn_init(&mut self, world: &World, id: u64) {
         let Some(e) = self.extra.iter_mut().find(|e| e.state.id == id) else {
@@ -41,6 +91,21 @@ impl Entities {
             return;
         };
         match mob {
+            MobSpecies::Spider | MobSpecies::Scorpion => {
+                if world.difficulty > 0 && e.rng.next_int_bounded(100 / world.difficulty) == 0 {
+                    let (pos, yaw) = (e.state.position, e.state.yaw);
+                    let rider = self.spawn_extended(
+                        WorldEntityKind::Mob(MobSpecies::Skeleton),
+                        pos,
+                        DVec3::ZERO,
+                    );
+                    self.set_spawn_yaw(rider, yaw);
+                    self.hostiles.last_mut().unwrap().jockey = Some(Jockey {
+                        mount: id,
+                        yaw_delta: 0.,
+                    });
+                }
+            }
             MobSpecies::Wolf => {
                 // MobWolf.spawnInit: one wolf in 25 carries the dog disc.
                 if e.rng.next_int_bounded(25) == 0 {
@@ -57,13 +122,6 @@ impl Entities {
                 };
                 let colour = firefly_colour(world.biome_at(at));
                 e.original.insert("colour".into(), Tag::Byte(colour));
-            }
-            MobSpecies::Spider | MobSpecies::Scorpion => {
-                // MobSpider/MobScorpion.spawnInit roll for a skeleton rider. Mobs can't
-                // ride mobs here yet, so only the roll is kept for the random's order.
-                if world.difficulty > 0 {
-                    let _rider = e.rng.next_int_bounded(100 / world.difficulty) == 0;
-                }
             }
             MobSpecies::ArmoredZombie => {
                 // MobZombieArmored.spawnInit uses a fresh unseeded Random; this one is
@@ -132,6 +190,54 @@ mod tests {
         );
         mobs.spawn_init(world, id);
         id
+    }
+
+    #[test]
+    fn skeleton_riders_match_difficulty_rolls_and_follow_their_mount() {
+        let mut world = flat();
+        for (kind, height) in [
+            (MobSpecies::Spider, 25.174999982118607),
+            (MobSpecies::Scorpion, 24.650000002235174),
+        ] {
+            for (difficulty, seeds, expected) in [
+                (0, 64, &[][..]),
+                (1, 64, &[18, 61]),
+                (2, 64, &[18, 61]),
+                (
+                    3,
+                    512,
+                    &[
+                        0, 38, 49, 104, 169, 207, 222, 268, 287, 359, 374, 420, 439, 469, 494,
+                    ],
+                ),
+            ] {
+                world.difficulty = difficulty;
+                for seed in 0..seeds {
+                    let mut mobs = Entities::default();
+                    let pos = DVec3::new(8.5, 25., 8.5);
+                    let id = mobs.spawn_extended(WorldEntityKind::Mob(kind), pos, DVec3::ZERO);
+                    mobs.extra[0].rng = JavaRandom::new(seed);
+                    mobs.spawn_init(&world, id);
+                    assert_eq!(
+                        !mobs.hostiles.is_empty(),
+                        expected.contains(&seed),
+                        "{kind:?} {difficulty} {seed}"
+                    );
+                    if !mobs.hostiles.is_empty() {
+                        mobs.begin_tick();
+                        mobs.extra[0].state.position.x += 1.;
+                        mobs.extra[0].state.yaw = 50.;
+                        let rider = &mut mobs.hostiles[0];
+                        assert_eq!(rider.state.kind, HostileKind::Skeleton);
+                        rider.position_jockey(&mobs.extra);
+                        assert_eq!(rider.state.position, DVec3::new(9.5, height, 8.5));
+                        assert_eq!(rider.state.yaw, 10.);
+                        rider.position_jockey(&[]);
+                        assert!(rider.jockey.is_none());
+                    }
+                }
+            }
+        }
     }
 
     /// SIM-37: one wolf in 25 spawns carrying the dog disc, rolled from its random.

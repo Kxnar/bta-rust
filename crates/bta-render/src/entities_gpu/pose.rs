@@ -87,7 +87,19 @@ fn bone_angles(name: &str, base: Vec3, a: &Anim) -> (Vec3, Vec3) {
                 angles.x -= 0.2 * (a.age * 0.3 + i).sin() + 0.4;
             }
         }
-        AnimKind::Wolf { sitting, tail } => {
+        AnimKind::Wolf {
+            sitting,
+            tail,
+            shake,
+        } => {
+            let roll = shake.map_or([0.; 4], |pose| pose.roll);
+            angles.z -= match name {
+                "head" => roll[0],
+                "upperBody" => roll[1],
+                "body" => roll[2],
+                "tail" => roll[3],
+                _ => 0.,
+            };
             let leg = ls.cos() * 1.4 * amount;
             match name {
                 "leg0" | "leg3" if !sitting => angles.x += leg,
@@ -320,11 +332,19 @@ impl Models {
         };
         self.draws
             .push((range, self.transforms.len() as u32, group));
+        // MobWolf's last interpolated frame can exceed 1.0. Preserve the
+        // float multiplier separately from the normalized sheep tint.
+        let shading = match anim.map(|a| a.kind) {
+            Some(AnimKind::Wolf {
+                shake: Some(pose), ..
+            }) => pose.shading,
+            _ => 1.,
+        };
         let pose_flags = [
             FLAG_SKIN | flags | (u32::from(light) << 8),
             u32::from_le_bytes(overlay),
             u32::from_le_bytes(tint),
-            0,
+            shading.to_bits(),
         ];
         for bone in &model.bones {
             let transform = if visible(&bone.name) {
@@ -353,7 +373,12 @@ impl Models {
             .push((range, self.transforms.len() as u32, group));
         self.transforms.push(BonePose {
             transform: root,
-            flags: [FLAG_SKIN | flags | (u32::from(light) << 8), 0, u32::MAX, 0],
+            flags: [
+                FLAG_SKIN | flags | (u32::from(light) << 8),
+                0,
+                u32::MAX,
+                1_f32.to_bits(),
+            ],
         });
     }
     pub(super) fn anim_of<K>(e: &EntityRenderState<K>, kind: AnimKind, age: f32) -> Anim {
@@ -502,6 +527,24 @@ impl Models {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wolf_shake_rolls_only_the_four_java_bones() {
+        let anim = Anim {
+            kind: AnimKind::Wolf {
+                sitting: false,
+                tail: 0.,
+                shake: Some(bta_world::entities::WolfShakePose {
+                    roll: [0.1, 0.2, 0.3, 0.4],
+                    shading: 0.75,
+                }),
+            },
+            ..Default::default()
+        };
+        let bones = ["head", "upperBody", "body", "tail", "leg0"];
+        let rolls = bones.map(|bone| bone_angles(bone, Vec3::ZERO, &anim).0.z);
+        assert_eq!(rolls, [-0.1, -0.2, -0.3, -0.4, 0.]);
+    }
 
     #[test]
     fn spider_legs_fan_out_and_angle_down_at_rest() {

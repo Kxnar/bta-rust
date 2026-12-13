@@ -2,14 +2,14 @@ use crate::{Aabb, BlockPos, ChunkPos, Direction, World, ids::*};
 use glam::DVec3;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum Liquid {
+pub(crate) enum Liquid {
     Water,
     Lava,
     Acid,
 }
 
 impl Liquid {
-    pub(super) fn of(id: u16) -> Option<Self> {
+    pub(crate) fn of(id: u16) -> Option<Self> {
         match id {
             FLUID_WATER_FLOWING | FLUID_WATER_STILL => Some(Self::Water),
             FLUID_LAVA_FLOWING | FLUID_LAVA_STILL => Some(Self::Lava),
@@ -18,11 +18,11 @@ impl Liquid {
         }
     }
 
-    pub(super) fn touches(self, world: &World, body: Aabb) -> bool {
+    pub(crate) fn touches(self, world: &World, body: Aabb) -> bool {
         cells(body).any(|p| self.intersects_at(world, body, p))
     }
 
-    fn intersects_at(self, world: &World, body: Aabb, p: BlockPos) -> bool {
+    pub(crate) fn intersects_at(self, world: &World, body: Aabb, p: BlockPos) -> bool {
         Self::of(world.block(p)) == Some(self)
             && body.min_y <= f64::from(p.y) + self.surface(world, p)
     }
@@ -41,7 +41,7 @@ impl Liquid {
         f64::from((nw + sw + se + ne) / 4.).max(0.2)
     }
 
-    fn corner(self, world: &World, p: BlockPos) -> f32 {
+    pub(crate) fn corner(self, world: &World, p: BlockPos) -> f32 {
         let mut height = 0.;
         let mut count = 0;
         for (dx, dz) in [(0, 0), (-1, 0), (0, -1), (-1, -1)] {
@@ -77,7 +77,7 @@ pub(super) fn height_fraction(meta: u8) -> f32 {
     f32::from(if level >= 8 { 1 } else { level + 1 }) / 8.
 }
 
-pub(super) fn inset(b: Aabb, amount: f64) -> Aabb {
+pub(crate) fn inset(b: Aabb, amount: f64) -> Aabb {
     Aabb {
         min_x: b.min_x + amount,
         min_y: b.min_y + amount,
@@ -88,7 +88,7 @@ pub(super) fn inset(b: Aabb, amount: f64) -> Aabb {
     }
 }
 
-pub(super) fn cells(b: Aabb) -> impl Iterator<Item = BlockPos> {
+pub(crate) fn cells(b: Aabb) -> impl Iterator<Item = BlockPos> {
     let min = BlockPos::from_coords([b.min_x, b.min_y, b.min_z]);
     let max = BlockPos::from_coords([b.max_x, b.max_y, b.max_z]);
     (min.x..=max.x).flat_map(move |x| {
@@ -96,7 +96,27 @@ pub(super) fn cells(b: Aabb) -> impl Iterator<Item = BlockPos> {
     })
 }
 
-pub(super) fn water_contact(world: &World, body: Aabb, accelerate: bool) -> (bool, DVec3) {
+/// Check both damaging liquids in one pass over the body. Most cells are air.
+pub(crate) fn damaging_liquids(world: &World, body: Aabb) -> (bool, bool) {
+    let mut lava = false;
+    let mut acid = false;
+    for pos in cells(body) {
+        let Some(kind) = Liquid::of(world.block(pos)) else {
+            continue;
+        };
+        let hit = match kind {
+            Liquid::Water => continue,
+            Liquid::Lava => &mut lava,
+            Liquid::Acid => &mut acid,
+        };
+        if !*hit && body.min_y <= f64::from(pos.y) + kind.surface(world, pos) {
+            *hit = true;
+        }
+    }
+    (lava, acid)
+}
+
+pub(crate) fn water_contact(world: &World, body: Aabb, accelerate: bool) -> (bool, DVec3) {
     let b = inset(body, 0.001);
     let first = BlockPos::from_coords([b.min_x, b.min_y, b.min_z]).chunk();
     let last = BlockPos::from_coords([b.max_x + 1., b.max_y, b.max_z + 1.]).chunk();
@@ -110,14 +130,14 @@ pub(super) fn water_contact(world: &World, body: Aabb, accelerate: bool) -> (boo
         if !accelerate {
             return (wet, DVec3::ZERO);
         }
-        flow += water_flow(world, p);
+        flow += flow_at(world, p, Liquid::Water);
     }
     (wet, flow.normalize_or_zero() * 0.014)
 }
 
-fn water_flow(world: &World, p: BlockPos) -> DVec3 {
+pub(crate) fn flow_at(world: &World, p: BlockPos, liquid: Liquid) -> DVec3 {
     let depth = |q| {
-        (Liquid::of(world.block(q)) == Some(Liquid::Water)).then(|| {
+        (Liquid::of(world.block(q)) == Some(liquid)).then(|| {
             let meta = world.meta(q) & 15;
             if meta >= 8 { 0 } else { i32::from(meta) }
         })

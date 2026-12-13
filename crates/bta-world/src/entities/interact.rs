@@ -31,6 +31,38 @@ impl ActorHandle<'_> {
 }
 
 impl Entities {
+    pub(crate) fn first_passive_in(&self, pos: crate::BlockPos, kind: MobKind) -> Option<u64> {
+        let area = Aabb {
+            min_x: pos.x as f64,
+            min_y: pos.y as f64,
+            min_z: pos.z as f64,
+            max_x: pos.x as f64 + 1.,
+            max_y: pos.y as f64 + 1.,
+            max_z: pos.z as f64 + 1.,
+        };
+        self.list
+            .iter()
+            .find(|e| e.state.kind == EntityKind::Passive(kind) && e.bounds().intersects(&area))
+            .map(|e| e.state.id)
+    }
+
+    pub(crate) fn shear_sheep(&mut self, id: u64) -> bool {
+        let Some(actor) = self.actor(id) else {
+            return false;
+        };
+        if actor.data.get("Sheared") == Some(&Tag::Byte(1)) {
+            return false;
+        }
+        actor.data.insert("Sheared".into(), Tag::Byte(1));
+        let color = match actor.data.get("Color") {
+            Some(&Tag::Byte(n)) => i16::from(n & 15),
+            _ => 0,
+        };
+        let count = 2 + actor.rng.next_int_bounded(3);
+        self.shear_drops(id, ItemStack::with_meta(110, 1, color), count);
+        true
+    }
+
     pub(crate) fn actor(&mut self, id: u64) -> Option<ActorHandle<'_>> {
         macro_rules! find {
             ($group:expr) => {

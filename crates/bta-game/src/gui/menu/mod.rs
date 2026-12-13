@@ -137,6 +137,7 @@ impl CraftAmount {
 
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum MenuOp {
+    ClearCreative,
     Craft(CraftAmount),
     Click {
         slot: SlotRef,
@@ -1123,6 +1124,14 @@ pub(crate) fn apply(
         events: vec![],
     };
     match op {
+        MenuOp::ClearCreative => {
+            if m.st.kind == MenuKind::Creative && m.sim.player.creative() {
+                m.sim.inventory.slots.fill(None);
+                m.sim.player.armor.fill(None);
+                m.st.craft.fill(None);
+                m.st.refresh(book);
+            }
+        }
         MenuOp::Click {
             slot,
             button,

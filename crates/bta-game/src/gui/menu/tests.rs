@@ -647,3 +647,30 @@ fn drag_plan_matches_java_preview_and_commit() {
     assert_eq!(s.inventory.slots[12], Some(ItemStack::new(3, 64)));
     assert_eq!(s.inventory.slots[13], Some(ItemStack::new(3, 64)));
 }
+
+#[test]
+fn creative_delete_all_preserves_the_cursor() {
+    let mut s = sim();
+    s.player.set_creative(true);
+    let stack = Some(ItemStack::new(1, 4));
+    s.inventory.slots.fill(stack);
+    s.player.armor.fill(stack);
+    let mut state = MenuState {
+        kind: MenuKind::Creative,
+        cursor: stack,
+        craft: [stack; 9],
+        ..Default::default()
+    };
+    let book = RecipeBook::build(&s.registry);
+    apply(&mut state, MenuOp::ClearCreative, &mut s, &book);
+    assert!(
+        s.inventory
+            .slots
+            .iter()
+            .chain(&s.player.armor)
+            .chain(&state.craft)
+            .all(Option::is_none)
+    );
+    assert!(state.matched.is_none());
+    assert_eq!(state.cursor, stack);
+}

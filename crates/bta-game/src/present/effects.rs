@@ -234,6 +234,7 @@ pub(crate) fn weather_state(sim: &Sim) -> WeatherState {
 /// Client-side effect state for one play session.
 pub(crate) struct ClientEffects {
     pub(crate) slime_particles: bool,
+    pub(crate) particle_distance: f64,
     /// `HurtSound.hurtSound` / `deathSound` (`GameSettings.PLAYER_HURT_SOUND`).
     pub(crate) player_sounds: (&'static str, &'static str),
     /// `PlayerLocal.isSprinting()` for the tick being presented.
@@ -256,7 +257,6 @@ pub(crate) struct ClientEffects {
     last_health: i32,
     portal: f32,
     prev_portal: f32,
-    fire_ticks: u32,
     limb_swing: f32,
     prev_limb_swing: f32,
     limb_amount: f32,
@@ -286,11 +286,16 @@ pub(crate) struct ClientEffects {
 }
 
 impl ClientEffects {
+    pub(crate) fn hurt_active(&self) -> bool {
+        self.hurt_time > 0
+    }
+
     pub(crate) fn new(sim: &Sim) -> Self {
         let pos = sim.player.position;
         let seed = sim.world.generator.seed ^ 0x2545_f491;
         Self {
             slime_particles: true,
+            particle_distance: 128.,
             player_sounds: ("mob.player.masculine.hurt", "mob.player.masculine.death"),
             sprinting: false,
             fov_modification: true,
@@ -307,7 +312,6 @@ impl ClientEffects {
             last_health: sim.player.health,
             portal: 0.0,
             prev_portal: 0.0,
-            fire_ticks: 0,
             limb_swing: 0.0,
             prev_limb_swing: 0.0,
             limb_amount: 0.0,
@@ -516,21 +520,11 @@ impl ClientEffects {
         self.sim_breaks.clear();
         self.mining_effects(sim, events);
 
-        // Fire on the player, lava, portals and water entry.
+        // Portals and water entry.
         let feet = BlockPos::from_coords(p.position.to_array());
         let feet_id = sim.world.block(feet);
         let eye_id = sim.world.block(BlockPos::from_coords(eye.to_array()));
-        let lava = |id| matches!(id, ids::FLUID_LAVA_FLOWING | ids::FLUID_LAVA_STILL);
         let water = |id| matches!(id, ids::FLUID_WATER_FLOWING | ids::FLUID_WATER_STILL);
-        if lava(feet_id) || lava(eye_id) {
-            self.fire_ticks = 600;
-        } else if self.ids.fire.contains(&feet_id) {
-            self.fire_ticks = self.fire_ticks.max(160);
-        }
-        if water(feet_id) || water(eye_id) || p.creative() || p.dead {
-            self.fire_ticks = 0;
-        }
-        self.fire_ticks = self.fire_ticks.saturating_sub(1);
         // `timeInPortal` lives in the simulation (PORTAL-01); the trigger sound
         // plays when a charge starts from zero.
         self.portal = sim.time_in_portal;
@@ -584,6 +578,7 @@ impl ClientEffects {
         }
         self.rain_splashes(sim);
         self.snowfall(sim);
+        self.vent_plumes(sim);
         self.random_display_ticks(sim);
         self.particles.tick(&sim.world);
     }
@@ -694,6 +689,31 @@ impl ClientEffects {
         }
     }
 
+    /// TileEntityThermalVent.animationTick performs a second, distance-throttled pass.
+    fn vent_plumes(&mut self, sim: &Sim) {
+        let range = self.particle_distance * 0.75;
+        for pos in sim.world.thermal_vents() {
+            let base = DVec3::new(f64::from(pos.x), f64::from(pos.y), f64::from(pos.z));
+            let d = base.distance_squared(sim.player.position);
+            if d > range * range {
+                continue;
+            }
+            let throttle = if d > 4096. {
+                64
+            } else if d > 1024. {
+                16
+            } else {
+                4
+            };
+            if self.particles.rng().next_int_bounded(throttle) == 0
+                && let Some(charged) = sim.world.vent_smoke(pos)
+            {
+                self.particles
+                    .vent_plume(base + DVec3::new(0.5, 1.125, 0.5), charged);
+            }
+        }
+    }
+
     /// `Block.randomDisplayTick` for torches, burning furnaces, fire, lava, portals and
     /// firefly lanterns around the player.
     fn random_display_ticks(&mut self, sim: &Sim) {
@@ -714,6 +734,12 @@ impl ClientEffects {
                 continue;
             }
             let c = DVec3::new(pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5);
+            if id == ids::THERMAL_VENT {
+                if let Some(charged) = sim.world.vent_smoke(pos) {
+                    self.particles.vent_plume(c + DVec3::Y * 1.125, charged);
+                }
+                continue;
+            }
             // BlockLogicStone.animationTick on the seven registered stone types.
             if matches!(id, 1..=4 | 7 | 803 | 1032)
                 && pos.y <= 32
@@ -894,7 +920,8 @@ impl ClientEffects {
                 0.0
             },
             hurt_yaw: self.hurt_yaw,
-            burning: self.fire_ticks > 0 && !third,
+            burning: sim.player.is_burning() && !third,
+            sulfuric_fire: sim.player.uses_sulfuric_fire_overlay(),
             portal: self.prev_portal + (self.portal - self.prev_portal) * t,
             vignette: if opts.world_overlays && opts.vignette {
                 self.vignette.clamp(0.0, 1.0)
@@ -912,6 +939,8 @@ impl ClientEffects {
         };
         let model = self.player_model(sim, partial);
         FrameEffects {
+            contextual_fov: self.fov_modification,
+            camera_death_time: sim.player.death_ticks().map(|ticks| f32::from(ticks) + t),
             dimension: dimension_of(sim),
             breaking: sim.mining.map(|m| (m.pos, m.progress.clamp(0.0, 1.0))),
             weather: weather_state(sim),
@@ -1071,6 +1100,73 @@ mod tests {
         assert_eq!(splash.volume, 0.3577709);
         assert_eq!(splash.pos, Some(sim.player.position));
         assert_eq!(splash.pitch, 1.2691594);
+    }
+
+    // MOVE-03: ItemRenderer takes the overlay from the burning entity.
+    #[test]
+    fn sulfuric_fire_follows_the_player_after_leaving_brimthaw() {
+        let mut sim = sim();
+        let pos = BlockPos { x: 8, y: 46, z: 8 };
+        sim.world.set_block(pos, 1092, 0);
+        sim.player.position = DVec3::new(8.5, 46.875, 8.5);
+        sim.player.grounded = true;
+        let effects = ClientEffects::new(&sim);
+        sim.player.tick(&sim.world, &Default::default());
+        sim.player.position.x += 2.;
+        let screen = effects
+            .render_state(&sim, 0., FrameOptions::default())
+            .screen;
+        assert!(screen.burning && screen.sulfuric_fire);
+        sim.player.position.y = 46.25; // Below the fluid surface, including the contact inset.
+        sim.world
+            .set_block(BlockPos { x: 10, ..pos }, ids::FLUID_WATER_STILL, 0);
+        sim.player.tick(&sim.world, &Default::default());
+        let screen = effects
+            .render_state(&sim, 0., FrameOptions::default())
+            .screen;
+        assert!(!screen.burning && !screen.sulfuric_fire);
+    }
+
+    #[test]
+    fn charged_vent_smoke_obeys_cover_and_particle_range() {
+        let mut sim = sim();
+        let pos = BlockPos { x: 8, y: 40, z: 8 };
+        sim.world.ensure_chunk(pos.chunk()).unwrap();
+        sim.world.set_block(pos, ids::THERMAL_VENT, 3);
+        sim.world
+            .set_block(pos.offset(bta_world::Direction::Down), ids::THERMAL_VENT, 0);
+        let mut fx = ClientEffects::new(&sim);
+        fx.particle_distance = 16.;
+        sim.player.position = DVec3::new(20.01, 40., 8.);
+        for _ in 0..128 {
+            fx.vent_plumes(&sim);
+        }
+        assert!(fx.particles.render(0.).is_empty());
+        sim.player.position.x = 20.;
+        let roof = pos.offset(bta_world::Direction::Up);
+        sim.world.set_block(roof, ids::STONE, 0);
+        for _ in 0..128 {
+            fx.vent_plumes(&sim);
+        }
+        assert!(fx.particles.render(0.).is_empty());
+        sim.world.set_block(roof, 0, 0);
+        for _ in 0..128 {
+            fx.vent_plumes(&sim);
+            if !fx.particles.render(0.).is_empty() {
+                break;
+            }
+        }
+        let particles = fx.particles.render(0.);
+        assert_eq!(particles.len(), 9);
+        assert_eq!(
+            particles
+                .iter()
+                .filter(|p| p.kind == bta_render::ParticleKind::LargeSmoke)
+                .count(),
+            5
+        );
+        sim.world.set_block(pos, 0, 0);
+        assert_eq!(sim.world.thermal_vents().count(), 1);
     }
 
     #[test]

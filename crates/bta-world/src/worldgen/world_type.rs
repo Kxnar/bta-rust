@@ -172,6 +172,9 @@ impl WorldType {
     pub const fn has_clouds(self) -> bool {
         self.has_sky()
     }
+    pub(crate) const fn is_hot(self) -> bool {
+        self.is_nether() || matches!(self, Self::OverworldHell)
+    }
     pub const fn is_nether(self) -> bool {
         matches!(
             self,

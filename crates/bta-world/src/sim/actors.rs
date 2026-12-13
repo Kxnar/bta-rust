@@ -39,6 +39,8 @@ impl Sim {
         )
     }
     pub(crate) fn attack_actor(&mut self, id: u64, k: WorldEntityKind) {
+        // Player.attackTargetEntityWithCurrentItem counts even zero-damage attacks.
+        self.record_encounter(k.key());
         let mut damage = self
             .inventory
             .held()
@@ -115,7 +117,35 @@ impl Sim {
             return self.use_painting(id);
         }
         let held = self.inventory.held();
-        if k == WorldEntityKind::Minecart && self.player.crouched && self.transfer_cart_chest(id) {
+        // Mob.interact returns false after naming, so subclass interactions still run.
+        if matches!(k, WorldEntityKind::Mob(_))
+            && let Some(label) = held.filter(|s| s.id == 16518)
+        {
+            let tags = label.data.get();
+            if matches!(tags.get("overrideName"), Some(Tag::Byte(n)) if *n != 0)
+                && let Some(fields) = self.entities.data_mut(id)
+            {
+                let name = match tags.get("name") {
+                    Some(Tag::String(name)) => name.as_str(),
+                    _ => "",
+                };
+                let units: Vec<_> = name.encode_utf16().take(32).collect();
+                let color = match (tags.get("overrideColor"), tags.get("color")) {
+                    (Some(Tag::Byte(n)), Some(Tag::Byte(color))) if *n != 0 => *color,
+                    _ => 0,
+                };
+                fields.insert(
+                    "Nickname".into(),
+                    Tag::String(String::from_utf16_lossy(&units)),
+                );
+                fields.insert("ChatColor".into(), Tag::Byte(color));
+            }
+        }
+        if k == WorldEntityKind::Minecart
+            && self.player.crouched
+            && !self.entities.cart_occupied(id)
+            && self.transfer_cart_chest(id)
+        {
             return true;
         }
         let owner = local_owner(&self.world);
@@ -130,15 +160,7 @@ impl Sim {
                     return false;
                 };
                 if shears && actor.data.get("Sheared") != Some(&Tag::Byte(1)) {
-                    // MobSheep.interact.
-                    actor.data.insert("Sheared".into(), Tag::Byte(1));
-                    let meta = match actor.data.get("Color") {
-                        Some(&Tag::Byte(n)) => i16::from(n & 15),
-                        _ => 0,
-                    };
-                    let count = 2 + actor.rng.next_int_bounded(3);
-                    self.entities
-                        .shear_drops(id, ItemStack::with_meta(110, 1, meta), count);
+                    self.entities.shear_sheep(id);
                     self.damage_held(1);
                 } else if let Some(s) = held.filter(|s| s.id == DYE) {
                     // ItemDye.useOnEntity: only a colour change uses the dye.
@@ -549,9 +571,13 @@ impl Sim {
                     kind
                 }
             }
-            16474 => {
+            FISHING_ROD => {
                 self.player.swing_arm();
-                if self.entities.reel_bobber(self.player.position) {
+                if let Some((wear, caught)) = self.entities.reel_bobber(&mut self.player) {
+                    if caught {
+                        self.count_stat("minecraft:caught_fish", 1);
+                    }
+                    self.damage_held(wear);
                     return true;
                 }
                 FishingBobber
@@ -591,7 +617,7 @@ impl Sim {
         }
         let rng = &mut self.projectile_sound_rng;
         let mix = match kind {
-            Snowball | Egg => Some((0.5, 0.4 / (rng.next_float() * 0.4 + 0.8))),
+            FishingBobber | Snowball | Egg => Some((0.5, 0.4 / (rng.next_float() * 0.4 + 0.8))),
             Arrow | GoldenArrow | PurpleArrow | FlamingArrow => {
                 Some((0.3, 1.0 / (rng.next_float() * 0.4 + 0.8)))
             }
@@ -622,6 +648,7 @@ impl Sim {
                     .find(|i| i.id == id)
                     .map(|i| i32::from(i.max_damage))
             })
+            .or_else(|| (id == FISHING_ROD).then_some(196))
             .or_else(|| inventory::attack_tool_wear(id).map(|(_, durability)| durability))
             .unwrap_or(0)
     }
@@ -658,6 +685,32 @@ mod targeting_tests {
         let mut sim = Sim::new(world).unwrap();
         sim.player.position = DVec3::new(8.5, 10., 8.5);
         sim
+    }
+
+    #[test]
+    fn fishing_reel_wears_rod_and_switching_items_removes_the_hook() {
+        let mut sim = at_eye();
+        sim.inventory.slots[0] = Some(ItemStack::new(FISHING_ROD, 1));
+        assert!(sim.launch_held());
+        let hook = sim
+            .extended_entities()
+            .find(|e| e.pose.kind == WorldEntityKind::FishingBobber)
+            .unwrap()
+            .pose
+            .id;
+        sim.entities
+            .data_mut(hook)
+            .unwrap()
+            .insert("Catchable".into(), Tag::Short(5));
+        assert!(sim.launch_held());
+        assert_eq!(sim.inventory.held().unwrap().meta, 1);
+        assert!(sim.launch_held());
+        sim.inventory.select(1);
+        sim.step(Default::default()).unwrap();
+        assert!(
+            sim.extended_entities()
+                .all(|e| e.pose.kind != WorldEntityKind::FishingBobber)
+        );
     }
 
     #[test]
@@ -815,6 +868,22 @@ mod targeting_tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn entity_under_crosshair_suppresses_bridge_preview() {
+        let mut sim = at_eye();
+        sim.player.grounded = true;
+        sim.placement_rotation = Some([0., 60.]);
+        sim.inventory.slots[0] = Some(ItemStack::new(STONE, 2));
+        assert!(sim.easy_bridge_target().is_some());
+        sim.entities.spawn_extended(
+            WorldEntityKind::Mob(MobSpecies::Cow),
+            DVec3::new(8.5, 11., 10.),
+            DVec3::ZERO,
+        );
+        assert!(sim.actor_target(None).is_some());
+        assert_eq!(sim.easy_bridge_target(), None);
     }
 
     #[test]

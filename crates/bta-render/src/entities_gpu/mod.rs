@@ -5,6 +5,7 @@
 //! entity costs a single draw call regardless of its bone count.
 mod models;
 mod pose;
+mod preview;
 use crate::{
     effects::{ArmorMaterial, EntityAppearance, FrameEffects, PlayerModel, TileEntityKind},
     mesh::{AXES, CORNERS},
@@ -203,6 +204,7 @@ enum AnimKind {
     Wolf {
         sitting: bool,
         tail: f32,
+        shake: Option<bta_world::entities::WolfShakePose>,
     },
     Chicken {
         wing_angle: f32,
@@ -228,6 +230,7 @@ pub(crate) struct ModelVertex {
 struct BonePose {
     transform: Mat4,
     /// x: pose flags | light << 8; y: RGBA8 overlay colour (alpha = weight).
+    /// z: RGBA8 skin tint. w: raw f32 bits of the skin brightness multiplier.
     flags: [u32; 4],
 }
 
@@ -246,12 +249,14 @@ pub(crate) enum Group {
     Opaque,
     Translucent,
     Hand,
-    Preview,
+    Preview(usize),
+    PreviewBlend(usize),
 }
 
 /// Preview placement in GUI pixels (feet position and pixels per block).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct PreviewSpec {
+    pub(crate) mob: Option<(bta_world::entities::MobSpecies, u8)>,
     pub(crate) feet: [f32; 2],
     pub(crate) scale: f32,
     pub(crate) mouse: [f32; 2],
@@ -443,6 +448,7 @@ impl Models {
                 angry,
                 sitting,
                 tail_angle,
+                shake,
             } => {
                 let name = if *angry {
                     "wolf.angry"
@@ -457,6 +463,7 @@ impl Models {
                     AnimKind::Wolf {
                         sitting: *sitting,
                         tail: *tail_angle,
+                        shake: *shake,
                     },
                 );
             }
@@ -687,7 +694,11 @@ impl Models {
             );
         }
         let default_player = PlayerModel::default();
-        for spec in previews {
+        for (index, spec) in previews.iter().enumerate() {
+            if let Some((species, variant)) = spec.mob {
+                self.mob_preview(ctx, spec, index, species, variant);
+                continue;
+            }
             let p = effects.preview_player.as_ref().unwrap_or(&default_player);
             // ScreenInventory.drawPlayerModel: the whole model tilts by
             // `-atan(f6 / 40) * 20` about X, the body yaws by `atan(f5 / 40) * 20` and
@@ -712,7 +723,14 @@ impl Models {
                 * Mat4::from_rotation_x(tilt.to_radians())
                 * Mat4::from_rotation_y(-body_yaw.to_radians())
                 * Mat4::from_scale(Vec3::splat(1. / 16.));
-            self.player(ctx, &model, root, 0xf0, FLAG_SCREEN | 4, Group::Preview);
+            self.player(
+                ctx,
+                &model,
+                root,
+                0xf0,
+                FLAG_SCREEN | 4,
+                Group::Preview(index),
+            );
         }
         self.poses.write(device, queue, &self.transforms)
     }

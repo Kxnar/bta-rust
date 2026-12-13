@@ -76,6 +76,7 @@ enum Draw {
         color: [u8; 4],
         centered: bool,
         shadow: bool,
+        clip_y: Option<[f32; 2]>,
     },
     Preview(crate::entities_gpu::PreviewSpec),
     Nine {
@@ -252,6 +253,11 @@ impl UiDrawList {
     pub fn rect(&mut self, rect: [f32; 4], rgba: [u8; 4]) {
         self.quad(rect, FULL, rgba, 0, 0);
     }
+    /// Fade from the supplied color to transparent as u + v runs from 0 to 1.
+    /// Varying both axes produces the triangular corner fades in ScreenAchievements.
+    pub fn linear_fade(&mut self, rect: [f32; 4], uv: [f32; 4], color: [u8; 4]) {
+        self.quad(rect, uv, color, 20, 0);
+    }
     pub fn textured_rect(
         &mut self,
         rect: [f32; 4],
@@ -360,9 +366,31 @@ impl UiDrawList {
     pub fn player_preview(&mut self, x: f32, y: f32, scale: f32, mouse_dx: f32, mouse_dy: f32) {
         self.draws
             .push(Draw::Preview(crate::entities_gpu::PreviewSpec {
+                mob: None,
                 feet: [x, y],
                 scale,
                 mouse: [mouse_dx, mouse_dy],
+            }));
+    }
+    /// GuidebookPageMob uses logical GUI coordinates for both page and cursor.
+    pub fn mob_preview(
+        &mut self,
+        species: bta_world::entities::MobSpecies,
+        variant: u8,
+        [x, y]: [f32; 2],
+        [mx, my]: [f32; 2],
+        gui_scale: f32,
+    ) {
+        let feet = [x + 34., y + 76.];
+        self.draws
+            .push(Draw::Preview(crate::entities_gpu::PreviewSpec {
+                mob: Some((species, variant)),
+                feet: feet.map(|n| n * gui_scale),
+                scale: 30. * gui_scale,
+                mouse: [
+                    feet[0] - mx.trunc(),
+                    feet[1] - 27.777779 * species.properties().height - my.trunc(),
+                ],
             }));
     }
     pub(crate) fn previews(&self) -> impl Iterator<Item = crate::entities_gpu::PreviewSpec> + '_ {
@@ -704,6 +732,7 @@ impl UiDrawList {
             color,
             centered: false,
             shadow: false,
+            clip_y: None,
         });
     }
     pub fn text_shadow(&mut self, pos: [f32; 2], text: &str, scale: f32, color: [u8; 4]) {
@@ -714,6 +743,26 @@ impl UiDrawList {
             color,
             centered: false,
             shadow: true,
+            clip_y: None,
+        });
+    }
+    /// Vertical viewport in device pixels, for scrolling text grids.
+    pub fn text_shadow_clipped(
+        &mut self,
+        pos: [f32; 2],
+        text: &str,
+        scale: f32,
+        color: [u8; 4],
+        clip_y: [f32; 2],
+    ) {
+        self.draws.push(Draw::Text {
+            pos,
+            value: text.into(),
+            scale,
+            color,
+            centered: false,
+            shadow: true,
+            clip_y: Some(clip_y),
         });
     }
     pub fn text_centered(&mut self, pos: [f32; 2], text: &str, scale: f32, color: [u8; 4]) {
@@ -724,6 +773,7 @@ impl UiDrawList {
             color,
             centered: true,
             shadow: false,
+            clip_y: None,
         });
     }
     pub(crate) fn resolve(
@@ -755,6 +805,7 @@ impl UiDrawList {
                     color,
                     centered,
                     shadow,
+                    clip_y,
                 } => {
                     for (row, line) in value.split('\n').enumerate() {
                         let x = if *centered {
@@ -763,7 +814,25 @@ impl UiDrawList {
                             pos[0]
                         };
                         let y = pos[1] + row as f32 * 8. * scale;
+                        let first = out.len();
                         ui_text_run(out, (assets, font), line, [x, y], *scale, *color, *shadow);
+                        if let Some([top, bottom]) = *clip_y {
+                            for sprite in &mut out[first..] {
+                                let y = sprite.rect[1];
+                                let h = sprite.rect[3];
+                                let from = y.max(top);
+                                let to = (y + h).min(bottom);
+                                if to <= from {
+                                    sprite.rect[3] = 0.;
+                                    continue;
+                                }
+                                let dv = (sprite.uv[3] - sprite.uv[1]) / h;
+                                sprite.uv[3] = sprite.uv[1] + (to - y) * dv;
+                                sprite.uv[1] += (from - y) * dv;
+                                sprite.rect[1] = from;
+                                sprite.rect[3] = to - from;
+                            }
+                        }
                     }
                 }
                 Draw::Nine {

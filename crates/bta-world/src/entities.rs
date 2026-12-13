@@ -1,8 +1,12 @@
 mod combat;
+mod drops;
 pub use combat::{DebugOutline, EntitySound};
 mod extended;
 mod interact;
 mod living;
+mod passive;
+mod pushing;
+use pushing::PushPass;
 mod spawn_init;
 pub(crate) use extended::{local_owner, owned_wolf, tamed_wolf, wolf_armor_material};
 pub(crate) use living::{Attacker, Blast, BlastSource, DamageType, Hurt, MobEnv};
@@ -16,7 +20,7 @@ use crate::{
 use crate::{ChunkPos, save_state};
 use bta_core::nbt::{Compound, NbtTag as Tag};
 use bta_core::{registry::RegistryBundle, rng::JavaRandom};
-pub use extended::{MobProperties, MobSpecies, WorldEntity, WorldEntityKind};
+pub use extended::{MobProperties, MobSpecies, WolfShakePose, WorldEntity, WorldEntityKind};
 use glam::DVec3;
 use std::collections::BTreeMap;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -115,6 +119,41 @@ impl<K> EntityRenderState<K> {
         }
     }
 }
+/// Entity.fling combines repeated pushes in the same tick by square root.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct Push {
+    count: u32,
+    time: f32,
+}
+
+impl Push {
+    pub(crate) fn begin_tick(&mut self) {
+        self.count = 0;
+        self.time *= 0.98;
+        if self.time < 0.001 {
+            self.time = 0.;
+        }
+    }
+
+    pub(crate) fn fling(&mut self, velocity: &mut DVec3, impulse: DVec3) {
+        self.time = 1.;
+        self.impulse(velocity, impulse);
+    }
+
+    fn impulse(&mut self, velocity: &mut DVec3, impulse: DVec3) {
+        self.count += 1;
+        *velocity += impulse * (f64::from(self.count).sqrt() - f64::from(self.count - 1).sqrt());
+    }
+
+    pub(crate) fn drag(self, scale: f32, grounded: bool) -> f32 {
+        if grounded {
+            scale
+        } else {
+            scale + (1. - scale) * self.time
+        }
+    }
+}
+
 struct Entity<K = EntityKind> {
     original: Compound,
     /// `EntityItem.lifetime`; negative never despawns (SAVE-17).
@@ -124,22 +163,36 @@ struct Entity<K = EntityKind> {
     state: EntityRenderState<K>,
     previous: Option<EntityRenderState<K>>,
     velocity: DVec3,
+    push: Push,
     age: u32,
     grounded: bool,
+    horizontal_collision: bool,
+    path_controlled: bool,
     cart_flipped: bool,
     vehicle_damage: i32,
     walk_dist: f32,
     next_step: i32,
+    wolf_shake: extended::WolfShake,
     was_in_water: Option<bool>,
     water_entry: Option<crate::sim::ParticleEvent>,
     chicken_flapping: f32,
     wander: u32,
+    idle_turn: f32,
+    living_sound_time: i32,
+    forward: f32,
+    sheep_eating: u8,
+    // MobGhast's AI fields are transient and never written to NBT.
+    flight_waypoint: DVec3,
+    ghast_charge: i32,
     /// A live entity handle, valid only until the target unloads or dies.
     target: Option<u64>,
-    wolf_path: std::collections::VecDeque<crate::BlockPos>,
+    jockey: Option<spawn_init::Jockey>,
+    ground_path: std::collections::VecDeque<crate::BlockPos>,
     rng: JavaRandom,
     /// `Entity.remainingFireTicks`, saved as `Fire`.
     fire: i32,
+    drop_health: u8,
+    exposure: ExposureClock,
     /// `Entity.airSupply`, saved as `Air`.
     air: i32,
     /// `Entity.fallDistance`, saved as `FallDistance`.
@@ -147,9 +200,10 @@ struct Entity<K = EntityKind> {
     /// `Mob.heartsFlashTime` and `Mob.lastDamage` for the hurt-immunity window.
     hearts_flash: u8,
     last_damage: i32,
-    /// Damage `Entity.move` dealt this tick (fall, then cactus), applied by `mob_feedback`.
+    /// Damage from a fall and block contacts, applied by `mob_feedback`.
     pending_fall: i32,
-    pending_cactus: bool,
+    contacts: crate::physics::MobContacts,
+    stuck_in_spikes: bool,
     /// `random.fizz` from a burning mob that `Entity.move` put out this tick.
     pending_fizz: Option<f32>,
     /// `EntityItemHoming.homingTicks` for a drop flying to the player.
@@ -252,10 +306,13 @@ impl MobFeedback<'_> {
 }
 #[derive(Default)]
 pub struct Entities {
+    /// Loaded minecart IDs and their non-player passengers.
+    cart_passengers: std::collections::BTreeMap<u64, u64>,
     next: u64,
     list: Vec<Entity>,
     hostiles: Vec<Entity<HostileKind>>,
     extra: Vec<Entity<WorldEntityKind>>,
+    deer: BTreeMap<u64, extended::DeerBrain>,
     /// Hurt and death sounds made since `begin_tick`.
     pub(crate) sounds: Vec<EntitySound>,
 }
@@ -268,6 +325,36 @@ impl Entities {
         self.list.len() + self.hostiles.len() + self.extra.len()
     }
 
+    pub(crate) fn trommel_item(
+        &mut self,
+        stack: ItemStack,
+        pos: DVec3,
+        direction: DVec3,
+        lifetime: i32,
+    ) {
+        self.spawn_item(stack, pos, DVec3::ZERO, lifetime, false);
+        let item = self.list.last_mut().unwrap();
+        let mut scatter = || f64::from((item.rng.next_double() * 0.2 - 0.1) as f32);
+        item.velocity = DVec3::new(scatter(), 0.2, scatter());
+        item.push.fling(&mut item.velocity, direction * 0.3125);
+    }
+
+    pub(crate) fn trommel_slime(
+        &mut self,
+        pos: DVec3,
+        velocity: DVec3,
+        direction: DVec3,
+        yaw: f32,
+    ) {
+        self.spawn_extended(WorldEntityKind::Mob(MobSpecies::Slime), pos, velocity);
+        let slime = self.extra.last_mut().unwrap();
+        slime.original.insert("Size".into(), Tag::Int(0));
+        slime.original.insert("Health".into(), Tag::Short(1));
+        slime.state.yaw = yaw;
+        if direction != DVec3::ZERO {
+            slime.push.fling(&mut slime.velocity, direction * 0.75);
+        }
+    }
     pub(crate) fn spawn_item(
         &mut self,
         stack: ItemStack,
@@ -324,71 +411,21 @@ impl Entities {
                 .retain(|e| !matches!(e.state.kind, EntityKind::Dropped(item) if item.count == 0));
         }
     }
-    pub(crate) fn clump_drops(&mut self, reg: &RegistryBundle) {
-        let mut nearby = rustc_hash::FxHashMap::<(i32, i32, i32), Vec<usize>>::default();
-        for i in 0..self.list.len() {
-            let (previous, tail) = self.list.split_at_mut(i);
-            let e = &mut tail[0];
-            let EntityKind::Dropped(stack) = &mut e.state.kind else {
-                continue;
-            };
-            let limit = if stack.bucket_contents().is_some() {
-                1
-            } else {
-                crate::inventory::maximum(reg, stack.id)
-            };
-            if limit <= 1 {
-                continue;
-            }
-            let cell = (e.state.position / 1.5).floor().as_ivec3();
-            for x in cell.x - 1..=cell.x + 1 {
-                for y in cell.y - 1..=cell.y + 1 {
-                    for z in cell.z - 1..=cell.z + 1 {
-                        if let Some(group) = nearby.get(&(x, y, z)) {
-                            for &j in group {
-                                let other = &mut previous[j];
-                                let EntityKind::Dropped(target) = &mut other.state.kind else {
-                                    continue;
-                                };
-                                if target.can_stack_with(*stack)
-                                    && target.count < limit
-                                    && e.state.position.distance_squared(other.state.position)
-                                        <= 2.25
-                                {
-                                    let n = stack.count.min(limit - target.count);
-                                    target.count += n;
-                                    stack.count -= n;
-                                    other.age = other.age.min(e.age);
-                                    if stack.count == 0 {
-                                        break;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if stack.count > 0 && stack.count < limit {
-                nearby.entry((cell.x, cell.y, cell.z)).or_default().push(i);
-            }
-        }
-        self.list.retain(|e| {
-            !matches!(
-                e.state.kind,
-                EntityKind::Dropped(ItemStack { count: 0, .. })
-            )
-        });
-    }
-
     pub(crate) fn begin_tick(&mut self) {
         self.sounds.clear();
         for e in &mut self.list {
+            e.push.begin_tick();
             e.previous = Some(e.state.clone());
         }
         for e in &mut self.hostiles {
+            if e.jockey.is_some() {
+                e.velocity = DVec3::ZERO;
+            }
+            e.push.begin_tick();
             e.previous = Some(e.state.clone());
         }
         for e in &mut self.extra {
+            e.push.begin_tick();
             e.previous = Some(e.state.clone());
         }
     }
@@ -472,12 +509,34 @@ impl Entities {
             .map(|e| e.bounds())
             .chain(self.hostiles.iter().map(|e| e.bounds()))
     }
-    pub(crate) fn block_contact_bounds(&self) -> impl Iterator<Item = Aabb> + '_ {
+    pub(crate) fn fling_in(&mut self, area: Aabb, impulse: DVec3) {
+        fn fling<K>(e: &mut Entity<K>, impulse: DVec3) {
+            e.fall_distance = 0.;
+            e.push.fling(&mut e.velocity, impulse);
+        }
+        for e in &mut self.list {
+            if area.intersects(&e.bounds()) {
+                fling(e, impulse);
+            }
+        }
+        for e in &mut self.hostiles {
+            if area.intersects(&e.bounds()) {
+                fling(e, impulse);
+            }
+        }
+        for e in &mut self.extra {
+            if area.intersects(&e.ext_bounds()) {
+                fling(e, impulse);
+            }
+        }
+    }
+
+    pub(crate) fn block_contacts(&mut self) -> impl Iterator<Item = (Aabb, &mut i32)> {
         self.list
-            .iter()
-            .map(Entity::<EntityKind>::bounds)
-            .chain(self.hostiles.iter().map(Entity::<HostileKind>::bounds))
-            .chain(self.extra.iter().map(Entity::ext_bounds))
+            .iter_mut()
+            .map(|e| (e.bounds(), &mut e.fire))
+            .chain(self.hostiles.iter_mut().map(|e| (e.bounds(), &mut e.fire)))
+            .chain(self.extra.iter_mut().map(|e| (e.ext_bounds(), &mut e.fire)))
     }
     pub(crate) fn supports_rubyglass(&self, bounds: &Aabb) -> bool {
         self.mob_bounds().any(|other| bounds.intersects(&other))
@@ -502,6 +561,7 @@ impl Entities {
             .chain(self.hostile_render_states().map(|e| e.position))
             .chain(self.extra.iter().map(|e| e.state.position))
     }
+    #[cfg(test)]
     pub(crate) fn tick(
         &mut self,
         world: &World,
@@ -509,22 +569,56 @@ impl Entities {
         inv: &mut Inventory,
         reg: &RegistryBundle,
     ) -> Vec<(ItemStack, bool)> {
-        let mut pickups = Vec::new();
-        let sounds = &mut self.sounds;
-        self.list.retain_mut(|e| {
+        let pickups = self.pickup_drops(crate::Player::new(player).bounds(), inv, reg);
+        self.tick_actors(world, player, true);
+        pickups
+    }
+
+    #[cfg(test)]
+    pub(crate) fn tick_actors(&mut self, world: &World, player: DVec3, item_clumping: bool) {
+        self.tick_actors_with_player(
+            world,
+            &mut crate::Player::new(player),
+            item_clumping,
+            None,
+            0,
+        );
+    }
+    pub(crate) fn tick_actors_with_player(
+        &mut self,
+        world: &World,
+        actor: &mut crate::Player,
+        item_clumping: bool,
+        held: Option<u16>,
+        sky_darkness: u8,
+    ) {
+        let player = if actor.dead {
+            DVec3::splat(f64::INFINITY)
+        } else {
+            actor.position
+        };
+        let mut pushes = PushPass::new(self);
+        let mut nearby = None;
+        for i in 0..self.list.len() {
+            let e = &mut self.list[i];
+            if matches!(e.state.kind, EntityKind::Dropped(item) if item.count == 0) {
+                continue;
+            }
             e.basket_pickup_delay = e.basket_pickup_delay.saturating_sub(1);
             e.pickup_delay = e.pickup_delay.saturating_sub(1);
-            e.age = e.age.saturating_add(1);
+            let mob = matches!(e.state.kind, EntityKind::Passive(_));
+            if mob {
+                e.age = e.age.saturating_add(1);
+            }
             let p = e.state.position;
             if !world.contains(crate::BlockPos::from_coords([
                 p.x,
                 p.y.clamp(0., 255.),
                 p.z,
             ])) {
-                return true;
+                continue;
             }
             let mut body = e.bounds();
-            let mob = matches!(e.state.kind, EntityKind::Passive(_));
             let chicken = e.state.kind == EntityKind::Passive(MobKind::Chicken);
             // Older Rust saves and some emitters put an item's center at its feet.
             // Resolve the half-height overlap before sweeping against the floor.
@@ -543,49 +637,48 @@ impl Entities {
             }
             if mob {
                 if e.dying() || e.no_ai() {
-                    return true;
+                    continue;
                 }
-                if !chicken {
-                    e.wander_step(world);
+                pushes.receive(e);
+                if let EntityKind::Passive(k) = e.state.kind {
+                    e.passive_ai(world, k, player, held, sky_darkness, &mut self.sounds);
                 }
             }
+            if let EntityKind::Dropped(stack) = e.state.kind
+                && !e.tick_drop(world, body, stack)
+            {
+                e.remove_drop();
+                continue;
+            }
             e.advance(world, player, body, mob, chicken);
+            if mob {
+                let b = e.bounds();
+                pushes.moved(e, b);
+                e.push_player(actor, b);
+            }
+            if !mob && !e.drop_contact(world) {
+                e.remove_drop();
+                continue;
+            }
             if e.homing.is_some() {
                 e.home_toward(player);
             }
-            if let EntityKind::Dropped(item) = &mut e.state.kind {
-                let d = e.state.position - player;
-                if e.pickup_delay == 0
-                    && d.x * d.x + d.z * d.z < 1.5 * 1.5
-                    && (-0.5..2.).contains(&d.y)
-                {
-                    let old = item.count;
-                    item.count = inv.insert(*item, reg);
-                    if old != item.count {
-                        if item.count == 0 {
-                            let pitch =
-                                ((e.rng.next_float() - e.rng.next_float()) * 0.7 + 1.0) * 4.0;
-                            sounds.push(EntitySound {
-                                key: "item.pickup",
-                                position: e.state.position - DVec3::Y * 0.125,
-                                volume: 1.0,
-                                pitch,
-                            });
-                        }
-                        pickups.push((
-                            ItemStack {
-                                count: old - item.count,
-                                ..*item
-                            },
-                            item.count == 0,
-                        ));
-                    }
+            if !mob {
+                let crossed = p.floor() != e.state.position.floor();
+                if item_clumping && (crossed || e.age % 25 == 0) {
+                    let grid = nearby.get_or_insert_with(|| drops::DropGrid::new(&self.list));
+                    grid.clump(&mut self.list, i, p);
                 }
-                if item.count == 0 || item_expired(e.age, e.lifetime) {
-                    return false;
+                let e = &mut self.list[i];
+                e.age = e.age.saturating_add(1);
+                if item_expired(e.age, e.lifetime) || e.state.position.y < -64. {
+                    e.remove_drop();
                 }
             }
-            e.state.position.y >= -64.
+        }
+        self.list.retain(|e| match e.state.kind {
+            EntityKind::Dropped(stack) => stack.count > 0,
+            EntityKind::Passive(_) => e.state.position.y >= -64.,
         });
         self.hostiles.retain_mut(|e| {
             e.age = e.age.saturating_add(1);
@@ -601,10 +694,17 @@ impl Entities {
                 return true;
             }
             let body = e.bounds();
+            pushes.receive(e);
             e.advance(world, player, body, true, false);
+            if e.jockey.is_some() {
+                e.position_jockey(&self.extra);
+            }
+            let b = e.bounds();
+            pushes.moved(e, b);
+            e.push_player(actor, b);
             e.state.position.y >= -64.
         });
-        pickups
+        pushes.finish(self);
     }
 }
 
@@ -653,8 +753,12 @@ pub(crate) fn item_expired(age: u32, lifetime: i32) -> bool {
     if lifetime < 0 || i64::from(age) < i64::from(lifetime) {
         return false;
     }
-    if lifetime == 0 || i64::from(age) >= i64::from(lifetime) + 20 {
+    if i64::from(age) >= i64::from(lifetime) + 20 {
         return true;
+    }
+    // A zero fade window leaves Java's alpha at 1 until the hard cutoff.
+    if lifetime == 0 {
+        return false;
     }
     // EntityItem.getDespawnFadeAlpha at partial tick 0.
     let window = (lifetime.wrapping_mul(2400) / 12000).max(1);
@@ -664,7 +768,36 @@ pub(crate) fn item_expired(age: u32, lifetime: i32) -> bool {
     let alpha = (0.5 + 0.5 * (f64::from(elapsed) * std::f64::consts::PI / period).cos()) as f32;
     alpha <= 0.01
 }
+// Entity.tickCount restarts on load, unlike EntityItem.age.
+#[derive(Default, Clone, Copy)]
+struct ExposureClock {
+    phase: u8,
+    delay: u8,
+}
+
+impl ExposureClock {
+    fn tick(&mut self, exposed: bool) -> bool {
+        self.phase = (self.phase + 1) % 20;
+        let damage = (exposed || self.delay > 0) && self.phase == 0;
+        self.delay = if exposed {
+            2
+        } else {
+            self.delay.saturating_sub(1)
+        };
+        damage
+    }
+}
+
 impl<K> Entity<K> {
+    fn spike_motion(&mut self) -> DVec3 {
+        if std::mem::take(&mut self.stuck_in_spikes) {
+            // Entity.move scales horizontal displacement and clears stored velocity.
+            std::mem::take(&mut self.velocity) * DVec3::new(0.25, 1., 0.25)
+        } else {
+            self.velocity
+        }
+    }
+
     fn new(id: u64, kind: K, position: DVec3, velocity: DVec3) -> Self {
         Self {
             original: Compound::new(),
@@ -691,26 +824,40 @@ impl<K> Entity<K> {
             },
             previous: None,
             velocity,
+            push: Push::default(),
             age: 0,
             grounded: false,
+            horizontal_collision: false,
+            path_controlled: false,
             cart_flipped: false,
             vehicle_damage: 0,
             walk_dist: 0.,
             next_step: 1,
+            wolf_shake: Default::default(),
             was_in_water: None,
             water_entry: None,
             chicken_flapping: 1.,
             wander: 0,
+            idle_turn: 0.,
+            living_sound_time: 0,
+            forward: 0.,
+            sheep_eating: 0,
+            flight_waypoint: DVec3::ZERO,
+            ghast_charge: 0,
             target: None,
-            wolf_path: Default::default(),
+            jockey: None,
+            ground_path: Default::default(),
             rng: JavaRandom::new(id as i64),
             fire: 0,
+            drop_health: 8,
+            exposure: ExposureClock::default(),
             air: 300,
             fall_distance: 0.,
             hearts_flash: 0,
             last_damage: 0,
             pending_fall: 0,
-            pending_cactus: false,
+            contacts: Default::default(),
+            stuck_in_spikes: false,
             pending_fizz: None,
             homing: None,
             shed: Vec::new(),
@@ -764,7 +911,6 @@ impl<K> Entity<K> {
     }
     fn advance(&mut self, world: &World, player: DVec3, body: Aabb, mob: bool, chicken: bool) {
         let p = self.state.position;
-        let foot = crate::BlockPos::from_coords(p.to_array());
         let fluid_pos = crate::BlockPos::from_coords([p.x, p.y + 0.1, p.z]);
         let fluid = world.block(fluid_pos);
         let water = mob.then(|| swimming::water_contact(world, body)).flatten();
@@ -774,18 +920,6 @@ impl<K> Entity<K> {
                 crate::ids::FLUID_LAVA_STILL | crate::ids::FLUID_LAVA_FLOWING
             );
         let wet = water.is_some() || lava;
-        if chicken {
-            self.update_wander();
-            let speed = if self.grounded && !wet {
-                let below = crate::BlockPos::from_coords([p.x, p.y - 0.01, p.z]);
-                let friction = 0.91 * f64::from(world.blocks.friction(world.block(below)));
-                0.1 * (0.1627714 / friction.powi(3))
-            } else {
-                0.02
-            };
-            // MobPathfinder's forward input and Mob.onLivingUpdate's damping.
-            self.apply_wander(0.7 * 0.98 * speed);
-        }
         if let Some((surface, current)) = water {
             self.velocity += current;
             if self.was_in_water == Some(false) {
@@ -801,29 +935,15 @@ impl<K> Entity<K> {
                     },
                 });
             }
-        } else if !mob {
-            self.velocity += world.water_current(foot);
         }
-        self.was_in_water = Some(water.is_some());
+        if mob {
+            self.was_in_water = Some(water.is_some());
+        }
         if wet {
             // Java `Mob.onLivingUpdate`: land mobs swim upward in water instead of sinking.
             if self.rng.next_float() < 0.8 {
                 self.velocity.y += 0.04;
             }
-        } else if !mob {
-            let drag = if self.grounded {
-                let floor = world.block(foot.offset(crate::Direction::Down));
-                if floor == crate::ids::AIR {
-                    0.588
-                } else {
-                    f64::from(world.blocks.friction(floor))
-                }
-            } else {
-                0.98
-            };
-            self.velocity.x *= drag;
-            self.velocity.z *= drag;
-            self.velocity.y = self.velocity.y * 0.98 - 0.04;
         }
         let movement_scale = if mob && !wet {
             mob_movement_scale(world, p, self.grounded)
@@ -831,14 +951,24 @@ impl<K> Entity<K> {
             1.
         };
         // Mob.canClimb: a climbable block at the feet (Mob.moveEntityWithHeading).
-        let climbing = mob && !wet && crate::physics::is_on_ladder(world, p);
+        // MobSpider.canClimb reads the previous move before the sweep, then
+        // the current collision when deciding whether to climb upward.
+        let spider = matches!(self.original.get("id"), Some(Tag::String(id)) if id == "minecraft:spider" || id == "Spider");
+        let climbing = mob
+            && !wet
+            && if spider {
+                self.horizontal_collision
+            } else {
+                crate::physics::is_on_ladder(world, p)
+            };
         if climbing {
-            self.velocity.x = self.velocity.x.clamp(-0.15, 0.15);
-            self.velocity.z = self.velocity.z.clamp(-0.15, 0.15);
+            let limit = f64::from(0.15f32);
+            self.velocity.x = self.velocity.x.clamp(-limit, limit);
+            self.velocity.z = self.velocity.z.clamp(-limit, limit);
             self.fall_distance = 0.;
             self.velocity.y = self.velocity.y.max(-0.25);
         }
-        let pre_vel = self.velocity;
+        let pre_vel = self.spike_motion();
         let old_y = self.state.position.y;
         if self.homing.is_some_and(|t| t > 10) {
             // Entity.move with noPhysics.
@@ -846,11 +976,12 @@ impl<K> Entity<K> {
             return;
         }
         let m = if mob {
-            move_body(world, body, self.velocity, self.grounded && !wet, 0.5)
+            move_body(world, body, pre_vel, self.grounded && !wet, 0.5)
         } else {
             crate::physics::move_dropped_item(world, body, self.velocity, self.grounded && !wet)
         };
         let horiz_collided = m.delta.x != pre_vel.x || m.delta.z != pre_vel.z;
+        self.horizontal_collision = horiz_collided;
         let was_grounded = self.grounded;
         self.grounded = m.grounded;
         self.state.position += m.delta;
@@ -921,18 +1052,22 @@ impl<K> Entity<K> {
                     self.velocity.y = 0.3;
                 }
             } else {
-                if horiz_collided && crate::physics::is_on_ladder(world, self.state.position) {
+                if horiz_collided
+                    && (spider || crate::physics::is_on_ladder(world, self.state.position))
+                {
                     self.velocity.y = 0.25;
                 }
                 self.velocity.y = (self.velocity.y - 0.08) * 0.98;
                 // Jump over 1-block obstacles when actively moving horizontally.
-                if (was_grounded || self.grounded)
+                if !self.path_controlled
+                    && (was_grounded || self.grounded)
                     && horiz_collided
                     && pre_vel.x.hypot(pre_vel.z) > 0.02
                     && self.velocity.y <= 0.
                 {
                     self.velocity.y = 0.42;
                 }
+                let movement_scale = self.push.drag(movement_scale, self.grounded);
                 self.velocity.x *= f64::from(movement_scale);
                 self.velocity.z *= f64::from(movement_scale);
             }
@@ -1013,9 +1148,10 @@ impl Entity {
         let p = self.state.position;
         let (radius, height) = match self.state.kind {
             EntityKind::Dropped(_) => (0.125, 0.25),
-            EntityKind::Passive(MobKind::Chicken) => (0.2, 0.8),
-            EntityKind::Passive(MobKind::Pig) => (0.45, 0.9),
-            _ => (0.45, 1.3),
+            EntityKind::Passive(k) => {
+                let props = MobSpecies::from(k).properties();
+                (f64::from(props.width) * 0.5, f64::from(props.height))
+            }
         };
         let bottom = if matches!(self.state.kind, EntityKind::Dropped(_)) {
             p.y - 0.125
@@ -1044,6 +1180,8 @@ impl Entity {
             EntityKind::Dropped(s) => {
                 let item = save_state::write_stack(s);
                 t.insert("Item".into(), Tag::Compound(item));
+                t.insert("Health".into(), Tag::Short(i16::from(self.drop_health)));
+                t.insert("Fire".into(), Tag::Short(self.fire as i16));
                 t.insert("Age".into(), Tag::Short(self.age.min(32767) as i16));
                 t.insert("Lifetime".into(), Tag::Int(self.lifetime));
                 "item"
@@ -1109,7 +1247,10 @@ impl Entities {
         self.spawn(kind, pos, velocity);
         let e = self.list.last_mut().unwrap();
         e.age = t.get_short("Age").unwrap_or_default().max(0) as u32;
-        // EntityItem.readAdditionalSaveData restores age and lifetime only.
+        if matches!(kind, EntityKind::Dropped(_)) {
+            // EntityItem restores the low byte and restarts the base tick clock.
+            e.drop_health = t.get_short("Health").unwrap_or(0) as u8;
+        }
         e.pickup_delay = 0;
         e.lifetime = t.get_int("Lifetime").unwrap_or(12000);
         e.restore(t);
@@ -1262,10 +1403,7 @@ mod motion_tests {
             );
             let mut inv = Inventory::default();
             let reg = RegistryBundle::default();
-            entities.list[0].wander = 100;
-            entities.list[0]
-                .original
-                .insert("BtaRustMoving".into(), Tag::Byte(1));
+            entities.list[0].set_path(&world, DVec3::new(5.5, 8., 12.5), 16, species.into());
             for _ in 0..45 {
                 let old = entities.list[0].state.position;
                 entities.begin_tick();

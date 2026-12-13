@@ -1,3 +1,4 @@
+mod nightmares;
 use super::*;
 fn offset(p: BlockPos, x: i32, y: i32, z: i32) -> BlockPos {
     BlockPos {
@@ -99,13 +100,7 @@ impl Sim {
                 let suitable = if matches!(id, 690..=691) {
                     floor == 700
                 } else {
-                    self.registry.block_props(floor).map_or_else(
-                        || {
-                            matches!(floor, 11 | 16..=18 | 122 | 200..=202 | 220..=222
-                            | 225..=226 | 240..=243 | 285)
-                        },
-                        |props| props.tags.iter().any(|tag| tag == "GROWS_FLOWERS"),
-                    )
+                    self.grows_flowers(floor)
                 };
                 let sees_sky = self
                     .world
@@ -154,7 +149,6 @@ impl Sim {
 
     pub(super) fn check_sponge(&mut self, p: BlockPos) {
         let id = self.world.block(p);
-        let nether = self.world.generator.world_type.is_nether();
         let near = |test: fn(u16) -> bool| {
             Direction::ALL
                 .into_iter()
@@ -172,9 +166,11 @@ impl Sim {
                     }
                 }
             }
-        } else if id == SPONGE_WET && (nether || near(|b| lava(b) || b == 801)) {
+        } else if id == SPONGE_WET
+            && (self.world.generator.world_type.is_hot() || near(|b| lava(b) || b == 801))
+        {
             self.world.set_block(p, 230, 0);
-            self.sounds.push((p, "random.fizz"));
+            self.drying_effects(p);
         }
     }
     fn light(&self, p: BlockPos) -> u8 {
@@ -290,6 +286,16 @@ impl Sim {
             {
                 self.world.set_block(p, FLUID_WATER_FLOWING, 0);
             }
+            // BlockLogicLayerSnow.updateTick removes the entire natural layer.
+            // WORLD drops nothing, unlike mining snow with the proper tool.
+            LAYER_SNOW
+                if self.world.meta(p) & 128 == 0
+                    && (self.world.packed_light(p) & 15 > 11
+                        || self.seasons.season() != crate::seasons::Season::Winter
+                            && !crate::weather::has_surface_snow(&self.world, p)) =>
+            {
+                self.world.set_block(p, AIR, 0);
+            }
             BLOCK_SNOW if self.world.packed_light(p) & 15 > 11 => {
                 self.drop_mined_item(p, ItemStack::new(AMMO_SNOWBALL, 4));
                 self.world.set_block(p, AIR, 0);
@@ -300,6 +306,8 @@ impl Sim {
             690 | 691 if self.light(up) >= 9 => self.crop(p, id),
             700 => self.hydrate(p),
             FIRE | FIRE_COLD | FIRE_SULFURIC => self.fire_tick(p),
+            MAGMA | BRIMTHAW => self.melt_block(p, id),
+            THERMAL_VENT => self.tick_vent(p),
             FLUID_LAVA_STILL => self.still_lava_tick(p),
             825 => self.grow_rubyglass(p),
             240..=243 => self.spread_moss(p),
@@ -307,12 +315,22 @@ impl Sim {
                 if id != 319 && self.world.block(p.offset(Direction::Down)) == SAND {
                     self.world.set_block(p, DEADBUSH, 0);
                 }
-                if self.light(up) >= 9
-                    && self
-                        .drop_rng
-                        .next_int_bounded((30. / self.seasonal_growth()) as i32)
-                        == 0
-                {
+                // BlockLogicSaplingPine runs the base callback first, then rechecks
+                // light and metadata even when the first roll already grew a tree.
+                // Chunk.setBlockIDWithMetadata queues block light propagation. The
+                // second callback still sees the old emitted light under the trunk.
+                let block_light = if id == 312 {
+                    self.world.packed_light(up) & 15
+                } else {
+                    0
+                };
+                let seasonal = (30. / self.seasonal_growth()) as i32;
+                for bound in std::iter::once(seasonal).chain((id == 312).then_some(30)) {
+                    if (block_light < 9 && self.light(up) < 9)
+                        || self.drop_rng.next_int_bounded(bound) != 0
+                    {
+                        continue;
+                    }
                     let meta = self.world.meta(p);
                     if meta & 8 == 0 {
                         self.world
@@ -520,6 +538,81 @@ impl Sim {
             self.drop_stack(s, effects::center(p), DVec3::ZERO);
         }
     }
+    fn grows_flowers(&self, floor: u16) -> bool {
+        self.registry.block_props(floor).map_or_else(
+            || matches!(floor, 11 | 16..=18 | 122 | 200..=202 | 220..=222 | 225..=226 | 240..=243 | 285),
+            |props| props.tags.iter().any(|tag| tag == "GROWS_FLOWERS"),
+        )
+    }
+
+    // ItemDye and BlockLogicFlower use identical walks but independent random streams.
+    fn spread_bonemeal(&mut self, origin: BlockPos, flower: Option<u16>) {
+        'attempt: for i in 0..128 {
+            let mut p = origin;
+            for _ in 0..i / 16 {
+                let rng = if flower.is_some() {
+                    &mut self.drop_rng
+                } else {
+                    &mut self.item_rng
+                };
+                p.x += rng.next_int_bounded(3) - 1;
+                p.y += (rng.next_int_bounded(3) - 1) * rng.next_int_bounded(3) / 2;
+                p.z += rng.next_int_bounded(3) - 1;
+                if !self.grows_flowers(self.world.block(p.offset(Direction::Down))) {
+                    continue 'attempt;
+                }
+            }
+            let id = self.world.block(p);
+            if let Some(source) = flower {
+                if matches!(id, FLOWER_YELLOW..=FLOWER_ORANGE) {
+                    self.add_flower_stem(p, id);
+                } else if self.registry.block_props(id).map_or_else(
+                    || matches!(id, AIR | 270..=273 | 320..=324 | 630 | 633..=634 | 720..=721 | 723 | 1030..=1031 | 1062..=1063),
+                    |props| props.tags.iter().any(|tag| tag == "PLACE_OVERWRITES"),
+                ) && self.drop_rng.next_float() > 0.75 {
+                    self.world.set_block(p, source, 0);
+                }
+            } else if id == AIR {
+                let plant = if self.item_rng.next_int_bounded(10) != 0 {
+                    match self.world.block(p.offset(Direction::Down)) {
+                        DIRT_SCORCHED | DIRT_SCORCHED_RICH => SPINIFEX,
+                        _ => TALLGRASS,
+                    }
+                } else {
+                    let roll = self.item_rng.next_int_bounded(12);
+                    let biome = self.world.command_biome_at(p);
+                    let biome = biome
+                        .as_deref()
+                        .and_then(|b| b.strip_prefix("minecraft:overworld."))
+                        .unwrap_or_default();
+                    match biome {
+                        _ if roll == 0 => FLOWER_YELLOW,
+                        _ if roll == 1 => FLOWER_RED,
+                        "birch_forest" | "seasonal_forest" if roll < 4 => FLOWER_PINK,
+                        "meadow" | "boreal_forest" | "shrubland" if roll < 6 => FLOWER_PURPLE,
+                        "forest" | "swampland" | "rainforest" | "grasslands" | "caatinga"
+                            if roll < 8 =>
+                        {
+                            FLOWER_LIGHT_BLUE
+                        }
+                        "plains" | "grasslands" | "outback" | "outback.grassy" if roll < 10 => {
+                            FLOWER_ORANGE
+                        }
+                        _ => continue,
+                    }
+                };
+                self.world.set_block(p, plant, 0);
+            }
+        }
+    }
+
+    fn add_flower_stem(&mut self, p: BlockPos, id: u16) {
+        let meta = self.world.meta(p);
+        if meta & 0x60 != 0x60 {
+            self.world.set_block(p, id, meta + 0x20);
+        }
+    }
+
     pub(super) fn farm_use(
         &mut self,
         p: BlockPos,
@@ -621,6 +714,28 @@ impl Sim {
                 }
                 310..=319 => {
                     worldgen::decorator::grow_sapling(&mut self.world, p, &mut self.drop_rng);
+                    true
+                }
+                DIRT | DIRT_SCORCHED => {
+                    if self.world.blocks.light_block(self.world.block(up)) > 2 {
+                        return true;
+                    }
+                    let grass = match self.world.generator.world_type {
+                        _ if id == DIRT_SCORCHED => GRASS_SCORCHED,
+                        WorldType::OverworldRetro
+                        | WorldType::OverworldIndev
+                        | WorldType::OverworldClassic => 201,
+                        _ => GRASS,
+                    };
+                    self.world.set_block(p, grass, 0)
+                }
+                FLOWER_YELLOW..=FLOWER_ORANGE => {
+                    self.add_flower_stem(p, id);
+                    self.spread_bonemeal(p, Some(id));
+                    true
+                }
+                _ if self.grows_flowers(id) => {
+                    self.spread_bonemeal(up, None);
                     true
                 }
                 _ => false,
@@ -1049,21 +1164,15 @@ impl Sim {
             self.feedback.push("You can only sleep at night.".into());
             return;
         }
-        if self.entities.extended_entities().any(|e| {
-            matches!(e.pose.kind,entities::WorldEntityKind::Mob(k) if (k as u8)<30)
-                && (e.pose.position - center)
-                    .abs()
-                    .cmple(DVec3::new(8., 5., 8.))
-                    .all()
-        }) {
-            self.feedback
-                .push("You cannot sleep while monsters are nearby.".into());
+        if self.nightmare_candidate().is_some() {
+            self.feedback.push("It's not safe to sleep here.".into());
             return;
         }
         self.player.sleeping = true;
         self.player.sleep_ticks = 0;
         self.player.sleep_pos = Some(head);
-        self.player.position = center;
+        // Player.setPlayerSleeping positions the sleeper toward the head.
+        self.player.position = center + DVec3::Y * 0.4375 + (center - effects::center(foot)) * 0.4;
         self.player.velocity = DVec3::ZERO;
         self.world.set_block(head, 610, self.world.meta(head) | 4);
     }
@@ -1102,14 +1211,17 @@ impl Sim {
             if self.world.block(head) == 610 {
                 self.world.set_block(head, 610, self.world.meta(head) & !4);
             }
-            self.player.position = self
-                .safe_exit(head)
-                .unwrap_or(effects::center(head) + DVec3::Y * 0.5);
+            let exit = self.bed_exit(head, 0).unwrap_or(head.offset(Direction::Up));
+            self.player.position = effects::center(exit) - DVec3::Y * 0.4;
         }
         self.player.sleeping = false;
         self.player.sleep_ticks = 0;
     }
+    #[cfg(test)]
     pub(super) fn tick_sleep(&mut self) {
+        self.tick_sleep_with_events(&mut Vec::new());
+    }
+    pub(super) fn tick_sleep_with_events(&mut self, events: &mut Vec<SimEvent>) {
         let Some(head) = self.player.sleep_pos else {
             return;
         };
@@ -1124,6 +1236,9 @@ impl Sim {
             return;
         }
         if self.player.sleep_ticks < 100 {
+            return;
+        }
+        if self.category_enabled(true) && self.interrupt_sleep(events) {
             return;
         }
         let tomorrow = self.seasons.time.saturating_add(24000);
@@ -1146,6 +1261,20 @@ impl Sim {
 /// Whether [`Sim::random_block`] has a case for `id`; its match arms and this
 /// list must cover the same blocks.
 fn has_random_tick(id: u16) -> bool {
+    // The predicate runs for every draw, including air and inert stone.
+    const TICKS: [bool; 16384] = {
+        let mut ticks = [false; 16384];
+        let mut i = 0;
+        while i < ticks.len() {
+            ticks[i] = random_tick_block(i as u16);
+            i += 1;
+        }
+        ticks
+    };
+    TICKS[id as usize]
+}
+
+const fn random_tick_block(id: u16) -> bool {
     matches!(
         id,
         GRASS
@@ -1155,6 +1284,7 @@ fn has_random_tick(id: u16) -> bool {
             | SUGARCANE
             | ICE
             | BLOCK_SNOW
+            | LAYER_SNOW
             | 721
             | 690
             | 691
@@ -1163,6 +1293,8 @@ fn has_random_tick(id: u16) -> bool {
             | FIRE_COLD
             | FIRE_SULFURIC
             | FLUID_LAVA_STILL
+            | MAGMA | BRIMTHAW
+            | THERMAL_VENT
             | 825
             | 240..=243
             | 290..=300
@@ -1219,6 +1351,29 @@ mod plant_tests {
     }
 
     #[test]
+    fn snow_layer_random_ticks_respect_permanence_heat_and_season() {
+        use crate::seasons::{Season, SeasonState};
+        let mut sim = scene();
+        assert!(has_random_tick(LAYER_SNOW));
+        for season in [Season::Winter, Season::Summer] {
+            sim.seasons = SeasonState::fixed(6000, season);
+            for light in [0, 11, 12] {
+                for meta in [0, 5, 8, 128, 135] {
+                    sim.world.set_block(PLANT, LAYER_SNOW, meta);
+                    sim.world.write_light(PLANT, 0, light);
+                    sim.random_block(PLANT);
+                    let survives = meta & 128 != 0 || season == Season::Winter && light <= 11;
+                    assert_eq!(
+                        sim.world.block(PLANT),
+                        if survives { LAYER_SNOW } else { AIR }
+                    );
+                    assert_eq!(sim.entities.loaded_count(), 0);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn full_snow_melts_and_drops_four_snowballs_only_above_block_light_eleven() {
         let mut sim = scene();
         sim.world.set_block(PLANT, BLOCK_SNOW, 0);
@@ -1231,6 +1386,45 @@ mod plant_tests {
         assert!(sim.entities.render_states().any(
             |entity| matches!(entity.kind, EntityKind::Dropped(item) if item == ItemStack::new(AMMO_SNOWBALL, 4))
         ));
+    }
+
+    #[test]
+    fn random_tick_lookup_preserves_draw_order_and_java_section_mask() {
+        let mut sim = scene();
+        let chunk = PLANT.chunk();
+        for speed in [0, 1, 3, 4, 5, 40] {
+            let mut seed = -12345_i32;
+            let mut expected = Vec::new();
+            for section in 0..16 {
+                for draw in 0..speed {
+                    seed = seed.wrapping_mul(3).wrapping_add(1013904223);
+                    let v = seed >> 2;
+                    let p = BlockPos {
+                        x: v & 15,
+                        y: (v / 4096) & (15 + 16 * section),
+                        z: (v / 256) & 15,
+                    };
+                    if (draw + section) % 3 == 0 {
+                        sim.world.set_block(p, GRASS, 0);
+                    }
+                    expected.push(p);
+                }
+            }
+            expected.retain(|&p| random_tick_block(sim.world.block(p)));
+            let (mut draw, mut actual_seed) = (0, -12345);
+            let actual: Vec<_> = std::iter::from_fn(|| {
+                sim.world.next_random_tick(
+                    chunk,
+                    speed,
+                    &mut draw,
+                    &mut actual_seed,
+                    has_random_tick,
+                )
+            })
+            .collect();
+            assert_eq!(actual, expected, "speed {speed}");
+            assert_eq!((draw, actual_seed), (16 * speed, seed));
+        }
     }
 
     #[test]
@@ -1322,6 +1516,149 @@ mod plant_tests {
         assert_eq!(observed, [true, true]);
     }
 
+    // FARM-23/24: SaplingGrowth with seed zero, no water, two bone meal.
+    // Count the leaves marked by onRemoved when trunks replace foliage.
+    #[test]
+    fn planted_trees_use_sapling_features_and_mark_leaf_decay() {
+        for (sapling, soil, log, leaf, expected) in [
+            (310, GRASS, 280, 290, (4, 55, 26)),
+            (312, GRASS, 281, 292, (12, 239, 77)),
+            (315, GRASS, 284, 295, (35, 229, 97)),
+            (319, GRASS, 287, 300, (16, 65, 0)),
+            (319, SAND, 287, 300, (7, 49, 0)),
+        ] {
+            let mut sim = scene();
+            for x in -1..=1 {
+                for z in -1..=1 {
+                    sim.world.ensure_chunk(ChunkPos { x, z }).unwrap();
+                }
+            }
+            sim.world.set_block(SOIL, soil, 0);
+            sim.world.set_block(PLANT, sapling, 0);
+            sim.drop_rng = JavaRandom::new(0);
+            sim.inventory.slots[0] = Some(ItemStack::with_meta(DYE, 2, 15));
+            assert!(sim.farm_use(PLANT, Direction::Up, &mut Vec::new()));
+            assert_eq!(sim.inventory.held().unwrap().count, 1);
+            assert_eq!(
+                sim.world.block(SOIL),
+                if soil == GRASS { DIRT } else { SAND }
+            );
+            let mut counts = (0, 0, 0);
+            for x in 2..=14 {
+                for z in 2..=14 {
+                    for y in 40..59 {
+                        let pos = BlockPos { x, y, z };
+                        let id = sim.world.block(pos);
+                        counts.0 += i32::from(id == log);
+                        counts.1 += i32::from(id == leaf);
+                        counts.2 += i32::from(id == leaf && sim.world.meta(pos) & 8 != 0);
+                    }
+                }
+            }
+            assert_eq!(counts, expected, "sapling {sapling}, soil {soil}");
+        }
+    }
+
+    // WorldFeatureTreeTaigaBushy, tall fallback, then both attempts blocked.
+    #[test]
+    fn pine_crowns_and_next_random_draw_match_java() {
+        for (obstacle, logs, leaves, next) in [
+            (
+                0,
+                12,
+                [0, 4, 44, 20, 4, 44, 20, 4, 44, 20, 4, 20, 5, 1, 5, 0],
+                4491,
+            ),
+            (
+                9,
+                6,
+                [0, 0, 0, 0, 4, 20, 5, 1, 0, 0, 0, 0, 0, 0, 0, 0],
+                9761,
+            ),
+            (3, 0, [0; 16], 9761),
+        ] {
+            let mut sim = scene();
+            for x in -1..=1 {
+                for z in -1..=1 {
+                    sim.world.ensure_chunk(ChunkPos { x, z }).unwrap();
+                }
+            }
+            sim.world.set_block(SOIL, GRASS, 0);
+            sim.world.set_block(PLANT, 312, 8);
+            if obstacle > 0 {
+                sim.world.set_block(
+                    BlockPos {
+                        y: 40 + obstacle,
+                        ..PLANT
+                    },
+                    STONE,
+                    0,
+                );
+            }
+            let mut rng = JavaRandom::new(0);
+            let grew = worldgen::decorator::grow_sapling(&mut sim.world, PLANT, &mut rng);
+            assert_eq!(grew, logs > 0);
+            assert_eq!(sim.world.meta(PLANT), 0);
+            assert_eq!(rng.next_int_bounded(10000), next);
+            let mut layers = [0; 16];
+            let mut trunk = 0;
+            for x in 3..=13 {
+                for z in 3..=13 {
+                    for y in 40..56 {
+                        match sim.world.block(BlockPos { x, y, z }) {
+                            281 => trunk += 1,
+                            292 => layers[(y - 40) as usize] += 1,
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            assert_eq!((trunk, layers), (logs, leaves), "obstacle {obstacle}");
+        }
+    }
+
+    // FARM-19/21: placement-lifecycle Java traces on grass. The second roll
+    // can stage a sapling, grow it, or set bit 8 on an already grown log.
+    #[test]
+    fn pine_sapling_uses_both_rolls_and_taiga_height() {
+        let mut sim = scene();
+        for x in -1..=1 {
+            for z in -1..=1 {
+                sim.world.ensure_chunk(ChunkPos { x, z }).unwrap();
+            }
+        }
+        for (seed, initial, expected, meta, logs) in [
+            (12697, 0, 312, 0, 0),
+            (101576, 0, 312, 8, 0),
+            (12265302, 0, 281, 0, 10),
+            (0, 8, 281, 0, 9),
+            (101576, 8, 281, 0, 11),
+            (19401016, 8, 281, 8, 10),
+        ] {
+            for x in 5..=11 {
+                for z in 5..=11 {
+                    for y in 40..=56 {
+                        sim.world.set_block(BlockPos { x, y, z }, AIR, 0);
+                    }
+                }
+            }
+            sim.world.set_block(SOIL, GRASS, 0);
+            sim.world.set_block(PLANT, 312, initial);
+            sim.world.write_light(PLANT.offset(Direction::Up), 15, 15);
+            sim.drop_rng = JavaRandom::new(seed);
+            sim.random_block(PLANT);
+            assert_eq!(
+                (sim.world.block(PLANT), sim.world.meta(PLANT)),
+                (expected, meta),
+                "seed {seed}"
+            );
+            let trunk = (40..=56)
+                .filter(|&y| sim.world.block(BlockPos { y, ..PLANT }) == 281)
+                .count();
+            assert_eq!(trunk, logs, "seed {seed}");
+        }
+    }
+
     #[test]
     fn sand_saplings_turn_into_deadbush_except_palms() {
         let mut sim = scene();
@@ -1336,6 +1673,78 @@ mod plant_tests {
             );
             // The inherited tick still stages the metadata after the conversion.
             assert_eq!(sim.world.meta(PLANT), 8);
+        }
+    }
+
+    #[test]
+    fn bonemeal_dirt_accepts_covered_blocks_without_consuming() {
+        let mut sim = scene();
+        for (kind, soil, cover, expected, count) in [
+            (WorldType::Empty, DIRT, STONE, DIRT, 2),
+            (WorldType::Empty, DIRT_SCORCHED, STONE, DIRT_SCORCHED, 2),
+            (WorldType::Empty, DIRT, AIR, GRASS, 1),
+            (WorldType::Empty, DIRT_SCORCHED, AIR, GRASS_SCORCHED, 1),
+            (WorldType::OverworldRetro, DIRT, AIR, 201, 1),
+        ] {
+            sim.world.generator.world_type = kind;
+            sim.world.set_block(SOIL, soil, 0);
+            sim.world.set_block(PLANT, cover, 0);
+            sim.inventory.slots[0] = Some(ItemStack::with_meta(DYE, 2, 15));
+            assert!(sim.farm_use(SOIL, Direction::West, &mut Vec::new()));
+            assert_eq!(sim.world.block(SOIL), expected);
+            assert_eq!(sim.inventory.held().unwrap().count, count);
+        }
+    }
+
+    #[test]
+    fn bonemeal_matches_seeded_java_plains_patches() {
+        // FlowerStacks, 5x5 floor, x outermost. Grass and flower uses seed
+        // Item.itemRand and World.rand respectively.
+        let patch = || (6..=10).flat_map(|x| (6..=10).map(move |z| BlockPos { x, y: 40, z }));
+        for (soil, flower, grass) in [
+            (GRASS, AIR, TALLGRASS),
+            (DIRT_SCORCHED_RICH, AIR, SPINIFEX),
+            (GRASS, FLOWER_YELLOW, AIR),
+            (GRASS, FLOWER_RED, AIR),
+        ] {
+            let mut sim = scene();
+            for p in patch() {
+                sim.world.set_block(p.offset(Direction::Down), soil, 0);
+            }
+            let target = if flower == AIR { SOIL } else { PLANT };
+            let creative = flower == FLOWER_RED;
+            if creative {
+                sim.player.gamemode = crate::player::Gamemode::Creative;
+            }
+            let flags = if creative { 0x80 } else { 0 };
+            sim.world.set_block(PLANT, flower, flags);
+            sim.inventory.slots[0] = Some(ItemStack::with_meta(DYE, 2, 15));
+            sim.drop_rng.set_seed(96317);
+            sim.item_rng.set_seed(96317);
+            assert!(sim.farm_use(target, Direction::Up, &mut Vec::new()));
+            assert_eq!(
+                sim.inventory.held().unwrap().count,
+                if creative { 2 } else { 1 }
+            );
+            let expected = if flower != AIR {
+                assert_eq!(sim.world.meta(PLANT), flags | 0x60);
+                "..... .fff. ..ff. .f.f. ....."
+            } else {
+                "...gg .gogg .gggg gogog ....."
+            };
+            for (p, cell) in patch().zip(expected.bytes().filter(|b| *b != b' ')) {
+                let id = match cell {
+                    b'f' => flower,
+                    b'g' => grass,
+                    b'o' => FLOWER_ORANGE,
+                    _ => AIR,
+                };
+                assert_eq!(
+                    sim.world.block(p),
+                    id,
+                    "{p:?} floor {soil}, flower {flower}"
+                );
+            }
         }
     }
 

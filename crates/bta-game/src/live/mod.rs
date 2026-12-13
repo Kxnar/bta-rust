@@ -15,6 +15,7 @@ mod controllers;
 mod frame;
 mod input;
 mod packs;
+mod panorama;
 mod presence;
 mod session;
 
@@ -97,9 +98,8 @@ struct LiveApp {
     step_sounds: HashMap<u16, bta_audio::BlockSound>,
     music: MusicDirector,
     music_acc: f64,
+    credits_music: bool,
     pause_save: Option<(Instant, u32)>,
-    /// Cheats flag chosen on Create World, applied to the next session.
-    pending_cheats: Option<bool>,
     last_extra: Option<app::SampledEffects>,
     start: Option<StartMode>,
     session: Option<Session>,
@@ -118,7 +118,7 @@ struct LiveApp {
     zoom: Zoom,
     focused: bool,
     last_focused_frame: Instant,
-    screenshot: bool,
+    screenshot: Option<panorama::Capture>,
     frames: FrameWindow,
     frame_times: crate::present::debug::FrameTimes,
     last_stats: Option<FrameStats>,
@@ -186,8 +186,8 @@ impl LiveApp {
             step_sounds,
             music,
             music_acc: 0.0,
+            credits_music: false,
             pause_save: None,
-            pending_cheats: None,
             last_extra: None,
             start: Some(start),
             session: None,
@@ -205,7 +205,7 @@ impl LiveApp {
             zoom: Default::default(),
             focused: true,
             last_focused_frame: Instant::now(),
-            screenshot: false,
+            screenshot: None,
             frames: FrameWindow::new(240),
             frame_times: Default::default(),
             last_stats: None,
@@ -390,10 +390,23 @@ impl ApplicationHandler for LiveApp {
             WindowEvent::KeyboardInput { event, .. } => {
                 let pressed = event.state == ElementState::Pressed;
                 if pressed {
-                    if matches!(self.gui.top(), Some(Screen::Chat | Screen::Create)) {
+                    if matches!(
+                        self.gui.top(),
+                        Some(
+                            Screen::Chat
+                                | Screen::Create
+                                | Screen::RenameWorld(_)
+                                | Screen::LabelEditor
+                                | Screen::Guidebook
+                                | Screen::WandMobPicker
+                        )
+                    ) || self.gui.world_type_search()
+                        || (self.gui.top() == Some(&Screen::Inventory)
+                            && self.gui.menu.kind == crate::gui::menu::MenuKind::Creative)
+                    {
                         let word = self.keys.contains(&KeyCode::ControlLeft)
                             || self.keys.contains(&KeyCode::ControlRight);
-                        let create = self.gui.top() == Some(&Screen::Create);
+                        let field = self.gui.top() != Some(&Screen::Chat);
                         let reverse = self.keys.contains(&KeyCode::ShiftLeft)
                             || self.keys.contains(&KeyCode::ShiftRight);
                         let edit = match event.physical_key {
@@ -419,7 +432,7 @@ impl ApplicationHandler for LiveApp {
                             PhysicalKey::Code(KeyCode::Enter | KeyCode::NumpadEnter) => {
                                 Some(TextEdit::Submit)
                             }
-                            _ if create && word => None,
+                            _ if field && word => None,
                             _ => event
                                 .text
                                 .as_ref()

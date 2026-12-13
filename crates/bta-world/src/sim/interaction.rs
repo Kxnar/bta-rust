@@ -2,6 +2,40 @@
 
 use super::*;
 
+fn is_sword(id: u16) -> bool {
+    matches!(id, 16395 | 16396 | 16400 | 16404 | 16411 | 16493)
+}
+
+pub(super) struct PlacementDirections {
+    heading: Direction,
+    look: Direction,
+    pub(super) facing: Direction,
+    axis: Direction,
+    pub(super) horizontal: Direction,
+    trapdoor: Direction,
+    upper: Option<bool>,
+}
+
+impl PlacementDirections {
+    pub(super) fn rotation(dir: Direction) -> u8 {
+        match dir {
+            Direction::South => 0,
+            Direction::West => 1,
+            Direction::North => 2,
+            Direction::East => 3,
+            _ => unreachable!("horizontal placement direction"),
+        }
+    }
+}
+
+pub(super) fn axis_meta(dir: Direction) -> u8 {
+    match dir {
+        Direction::North | Direction::South => 1,
+        Direction::East | Direction::West => 2,
+        _ => 0,
+    }
+}
+
 impl Sim {
     /// Interaction sound keys for this simulation tick.
     pub fn interaction_sounds(&self) -> &[(BlockPos, &'static str)] {
@@ -13,43 +47,38 @@ impl Sim {
         &self.switch_sounds
     }
 
-    /// Supporting block and outward face for the bridge placement preview.
+    /// WorldRenderer previews the destination itself and clicks its top at (0.5, 0.5).
     pub fn easy_bridge_target(&self) -> Option<(BlockPos, Direction)> {
-        if !self.inventory.held().is_some_and(|s| {
-            placed_block(&self.registry, s.id)
-                .is_some_and(|id| self.world.blocks.palette.contains(&id))
-        }) || self.player.held_object.is_some()
-            || !self.easy_bridge
+        let stack = self.inventory.held()?;
+        if !self.easy_bridge
             || !self.player.grounded
-            || self.player.pitch <= 45.
+            || self.player.held_object.is_some()
+            || self
+                .placement_rotation
+                .map_or(self.player.pitch, |lock| lock[1])
+                <= 45.
+            || matches!(stack.id, 16451 | 16549 | 16526)
             || self.target().is_some()
+            || self.actor_target(None).is_some()
         {
             return None;
         }
-        let look = self.player.look();
-        let face = if look.x.abs() > look.z.abs() {
-            if look.x > 0. {
-                Direction::East
-            } else {
-                Direction::West
-            }
-        } else if look.z > 0. {
-            Direction::South
-        } else {
-            Direction::North
-        };
-        let feet = self.player.position;
-        let below = BlockPos::from_coords((feet - DVec3::Y * 0.25).to_array());
+        let id =
+            Self::attachment_block(stack.id).or_else(|| placed_block(&self.registry, stack.id))?;
+        let below = BlockPos::from_coords((self.player.position - DVec3::Y * 0.25).to_array());
         let target = if self.world.block(below) == AIR {
             below
         } else {
-            below.offset(face)
+            // HudIngame.getFacingDirection uses live yaw even with rotation lock.
+            let turn = (f64::from(self.player.yaw * 4. / 360.) + 0.5).floor() as i32;
+            below.offset(Direction::HORIZONTAL[((turn + 2) & 3) as usize])
         };
-        let support = target.offset(face.opposite());
-        (self.world.contains(target)
-            && self.world.blocks.is_solid(self.world.block(support))
-            && self.world.blocks.is_replaceable(self.world.block(target)))
-        .then_some((support, face))
+        (id != AIR
+            && self.world.blocks.palette.contains(&id)
+            && self.can_place_at(target, id, Direction::Up)
+            && (id != TORCH_COAL || self.coal_torch_placement(target, Direction::Up).is_some())
+            && !self.placement_blocked(target, id, 0))
+        .then_some((target, Direction::Up))
     }
     pub fn target(&self) -> Option<RaycastHit> {
         physics::raycast_selection(
@@ -64,17 +93,32 @@ impl Sim {
         physics::raycast_selection(&self.world, self.player.eye(), self.player.look(), 256.0)
     }
 
-    pub(super) fn pick_block(&mut self, pos: BlockPos) {
-        let Some(wanted) = inventory::pick_block_stack(
+    pub(super) fn pick_block(&mut self, pos: BlockPos, full: bool) {
+        let Some(mut wanted) = inventory::pick_block_stack(
             &self.registry,
             self.world.block(pos),
             self.world.meta(pos),
         ) else {
             return;
         };
-        let matches = |slot: Option<ItemStack>| {
-            slot.is_some_and(|stack| stack.id == wanted.id && stack.meta == wanted.meta)
-        };
+        if self.world.block(pos) == 712
+            && let Some(data) = self.flag_item_data(pos)
+        {
+            wanted.data = data;
+        }
+        if full
+            && self.player.creative()
+            && let Some(tile) = self.world.pick_tile_data(pos)
+        {
+            let mut data = (*wanted.data.get()).clone();
+            data.insert(
+                "tileEntityData".into(),
+                bta_core::nbt::NbtTag::Compound(tile),
+            );
+            wanted.data = crate::ItemData::intern(data);
+        }
+        let matches =
+            |slot: Option<ItemStack>| slot.is_some_and(|stack| stack.can_stack_with(wanted));
         if let Some(index) = self.inventory.hotbar().iter().position(|&s| matches(s)) {
             self.inventory.select(index as u8);
             return;
@@ -136,6 +180,60 @@ impl Sim {
         let lifetime = self.rule_integer("itemDespawnDelay", 600);
         self.entities
             .spawn_item(stack, pos, velocity, lifetime, false);
+    }
+    // BlockLogicMobSpawner.onRemoved runs independently of the silk-touch drop.
+    pub(super) fn drop_removed_spawners(&mut self) {
+        for (p, mob) in std::mem::take(&mut self.world.removed_spawners) {
+            let count = self.drop_rng.next_int_bounded(10) + 10;
+            for _ in 0..count {
+                let rng = &mut self.drop_rng;
+                let id = match mob.as_str() {
+                    "minecraft:zombie" => 16504,
+                    "minecraft:zombie_armored" => 16503,
+                    "minecraft:skeleton" => {
+                        if rng.next_int_bounded(2) == 0 {
+                            16480
+                        } else {
+                            16390
+                        }
+                    }
+                    "minecraft:spider" => 16415,
+                    "minecraft:snowman" => AMMO_SNOWBALL,
+                    _ => break,
+                };
+                let [x, y, z] =
+                    [p.x, p.y, p.z].map(|v| f64::from(v as f32 + (rng.next_float() * 0.8 + 0.1)));
+                // The stack contains one item, but Java still rolls a split size.
+                rng.next_int_bounded(21);
+                let [dx, dy, dz] = [(); 3].map(|_| rng.next_gaussian() as f32 * 0.05);
+                let velocity = DVec3::new(f64::from(dx), f64::from(dy + 0.2), f64::from(dz));
+                self.drop_stack(ItemStack::new(id, 1), DVec3::new(x, y, z), velocity);
+            }
+        }
+    }
+    /// The four machine dropContents implementations rebuild each split
+    /// from native ID and damage. Chest and activator drops keep the full Data.
+    fn spill_machine(&mut self, p: BlockPos, items: Vec<Option<ItemStack>>) {
+        let lifetime = self.rule_integer("itemDespawnDelay", 600);
+        let rng = self.machine_rng.tile(Some((self.dimension, p)));
+        for stack in items.into_iter().flatten() {
+            let [x, y, z] =
+                [p.x, p.y, p.z].map(|v| f64::from(v as f32 + (rng.next_float() * 0.8 + 0.1)));
+            let mut left = stack.count;
+            while left > 0 {
+                let count = left.min(10 + rng.next_int_bounded(21) as u16);
+                left -= count;
+                let [vx, vy, vz] = [(); 3].map(|_| rng.next_gaussian() as f32 * 0.05);
+                self.entities.spawn_item(
+                    ItemStack::with_meta(stack.id, count, stack.native_damage()),
+                    DVec3::new(x, y, z),
+                    DVec3::new(vx.into(), (vy + 0.2).into(), vz.into()),
+                    lifetime,
+                    false,
+                );
+            }
+        }
+        self.machine_rng.remove_tile((self.dimension, p));
     }
     pub(super) fn drop_mined_item(&mut self, p: BlockPos, stack: ItemStack) {
         // World.dropItem(TilePosc, ItemStack) and EntityItem's initial throw.
@@ -227,8 +325,7 @@ impl Sim {
         if !crate::inventory::MiningProperties::for_block(&self.registry, block, held).harvestable {
             return false;
         }
-        let sword =
-            held.is_some_and(|s| matches!(s.id, 16395 | 16396 | 16400 | 16404 | 16411 | 16493));
+        let sword = held.is_some_and(|s| is_sword(s.id));
         let (strength, default) = if sword {
             (if block == 620 { 15. } else { 1.5 }, 1.51) // 620: cobweb
         } else {
@@ -238,6 +335,11 @@ impl Sim {
         strength <= default
     }
     pub(super) fn mine(&mut self, hit: RaycastHit, opening_hit: bool, events: &mut Vec<SimEvent>) {
+        // PlayerController.startDestroyBlock checks PREVENT_CREATIVE_MINING
+        // before any block callback. The player still swings.
+        if self.player.creative() && self.inventory.held().is_some_and(|s| is_sword(s.id)) {
+            return;
+        }
         let p = hit.pos;
         let mut id = self.world.block(p);
         if opening_hit
@@ -297,7 +399,7 @@ impl Sim {
                 .held()
                 .is_some_and(|item| crate::inventory::prevents_attack_interaction(item.id))
             {
-                self.operate_toggle(p, id, data);
+                self.operate_toggle(p, id, data, self.player.yaw);
             }
             if crate::redstone::REDSTONE_ORE.contains(&id) {
                 id = self.world.block(p);
@@ -328,7 +430,18 @@ impl Sim {
             return;
         }
         let center = DVec3::new(p.x as f64 + 0.5, p.y as f64 + 0.25, p.z as f64 + 0.5);
-        if let Some(container) = self.world.container(p) {
+        // BlockLogicFlag embeds the dyes in the item instead of scattering them.
+        let mut flag_data = None;
+        if let Some(bottom) = block_props::statue_bottom(id) {
+            let base = if bottom { p } else { p.offset(Direction::Down) };
+            if let Some(Container::Statue { armor, held, .. }) = self.world.container(base) {
+                for item in armor.into_iter().chain([held]).flatten() {
+                    self.drop_stack(item, effects::center(base), DVec3::Y * 0.1);
+                }
+            }
+        } else if id == 712 {
+            flag_data = self.flag_item_data(p);
+        } else if let Some(container) = self.world.container(p) {
             let mut items = container.slots();
             if let Container::MeshGold { filter } = &container {
                 items.push(*filter);
@@ -340,8 +453,18 @@ impl Sim {
                     event: None,
                 });
             }
-            for s in items.into_iter().flatten() {
-                self.drop_stack(s, center, DVec3::Y * 0.1);
+            if matches!(
+                container,
+                Container::Furnace(_)
+                    | Container::BlastFurnace(_)
+                    | Container::Trommel(_)
+                    | Container::Dispenser(_)
+            ) {
+                self.spill_machine(p, items);
+            } else {
+                for s in items.into_iter().flatten() {
+                    self.drop_stack(s, center, DVec3::Y * 0.1);
+                }
             }
         }
         if (590..=599).contains(&id) {
@@ -359,6 +482,9 @@ impl Sim {
             self.split_chest(p);
         }
         if self.world.set_block(p, AIR, 0) {
+            if id == MOB_SPAWNER {
+                self.drop_removed_spawners();
+            }
             self.release_specimen(p, id);
             if id == 690 {
                 self.harvested_wheat(p);
@@ -380,7 +506,7 @@ impl Sim {
                 if hoe_seed {
                     self.drop_mined_item(p, ItemStack::new(SEEDS_WHEAT, 1));
                 }
-                for stack in inventory::mined_drops(
+                for mut stack in inventory::mined_drops(
                     &self.registry,
                     id,
                     data,
@@ -390,6 +516,9 @@ impl Sim {
                 .into_iter()
                 .flatten()
                 {
+                    if let Some(data) = flag_data {
+                        stack.data = data;
+                    }
                     self.drop_mined_item(p, stack);
                 }
                 if id == 690 && data == 7 {
@@ -400,7 +529,7 @@ impl Sim {
         }
     }
     pub(super) fn use_held_item(&mut self) -> bool {
-        if self.painting_picker_use() {
+        if self.painting_picker_use() || self.request_item_editor() {
             return true;
         }
         if let Some(held) = self.inventory.held()
@@ -472,7 +601,7 @@ impl Sim {
             });
         }
     }
-    fn operate_toggle(&mut self, p: BlockPos, id: u16, meta: u8) -> bool {
+    pub(super) fn operate_toggle(&mut self, p: BlockPos, id: u16, meta: u8, yaw: f32) -> bool {
         let opened = match id {
             LEVER_COBBLE_STONE => {
                 self.world.set_block(p, id, meta ^ 16);
@@ -492,7 +621,7 @@ impl Sim {
                 return false;
             }
             90 | 91 => {
-                let direction = ((self.player.yaw * 4.0 / 360.0 + 0.5).floor() as i32 & 3) as u8;
+                let direction = ((yaw * 4.0 / 360.0 + 0.5).floor() as i32 & 3) as u8;
                 let state = if meta & 4 == 0 && meta & 3 == (direction + 2) % 4 {
                     meta & 0xf0 | direction
                 } else {
@@ -543,11 +672,45 @@ impl Sim {
         true
     }
 
+    pub(super) fn apply_conduit_edit(&mut self, p: BlockPos, next: u8, events: &mut Vec<SimEvent>) {
+        self.world.set_block(p, redstone::CONDUIT, next);
+        let at = DVec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z));
+        if next == 240 {
+            let pitch = 2.6 + (self.drop_rng.next_float() - self.drop_rng.next_float()) * 0.8;
+            events.push(SimEvent::WorldSound {
+                key: "random.fizz",
+                at,
+                volume: 0.5,
+                pitch,
+            });
+        }
+        for (key, volume, pitch) in [("tile.activator.use", 1., 1.2), ("note.hat", 0.7, 0.4)] {
+            events.push(SimEvent::WorldSound {
+                key,
+                at,
+                volume,
+                pitch,
+            });
+        }
+    }
+
     pub(super) fn use_block(&mut self, hit: RaycastHit, events: &mut Vec<SimEvent>) -> bool {
         let p = hit.pos;
         let id = self.world.block(p);
         let meta = self.world.meta(p);
         let carrying = self.player.held_object.is_some();
+        if !carrying
+            && self
+                .inventory
+                .held()
+                .is_some_and(|s| s.id == SLIMEBALL && s.count > 0)
+            && redstone::make_sticky(&mut self.world, p, hit.face)
+        {
+            if !self.player.creative() {
+                self.inventory.take_one();
+            }
+            return true;
+        }
         // PlayerController.useOrPlaceItemStackOnTile: Block.onInteracted runs
         // unless sneaking with an item (or while carrying a held object).
         let can_use_tile = !self.player.crouched || !carrying && self.inventory.held().is_none();
@@ -588,6 +751,24 @@ impl Sim {
                 }
             }
             self.activate_redstone_ore(p, id);
+        }
+        if id == redstone::CONDUIT
+            && can_use_tile
+            && !carrying
+            && self
+                .inventory
+                .held()
+                .is_none_or(|s| s.id == redstone::CONDUIT)
+            && let Some(next) = redstone::conduit::edit(
+                &self.world,
+                p,
+                hit.face,
+                self.player.crouched,
+                self.inventory.held().is_some(),
+            )
+        {
+            self.apply_conduit_edit(p, next, events);
+            return true;
         }
         if can_use_tile && self.use_block_attachment(p, id, meta) {
             return true;
@@ -696,7 +877,7 @@ impl Sim {
                         .set_block(p, id, meta & 3 | meta.wrapping_add(4) & 12);
                     return true;
                 }
-                _ if self.operate_toggle(p, id, meta) => return true,
+                _ if self.operate_toggle(p, id, meta, self.player.yaw) => return true,
                 _ => {}
             }
         }
@@ -717,6 +898,15 @@ impl Sim {
         let Some(stack) = self.inventory.held() else {
             return false;
         };
+        if stack.id == SPAWNER_WAND && self.player.creative() && !self.player.crouched {
+            // ItemWandSpawner centers the spawn on the clicked face.
+            let center = effects::center(p);
+            self.spawn_from_wand(stack, center.lerp(effects::center(p.offset(hit.face)), 0.5));
+            return true;
+        }
+        if stack.id == 16526 && id == 712 && !self.player.crouched {
+            return self.copy_flag(p, stack, events);
+        }
         if stack.id == AMMO_PEBBLE {
             if !self.place_pebbles(hit, events) {
                 self.launch_held();
@@ -791,36 +981,68 @@ impl Sim {
         true
     }
 
-    pub(super) fn placement_face(&self, face: Direction, rotation: u8) -> Direction {
-        let pitch = self
+    /// Java Mob resolves each block's preferred mode after checking rotation lock.
+    pub(super) fn placement_directions(&self, face: Direction) -> PlacementDirections {
+        let [yaw, pitch] = self
             .placement_rotation
-            .map_or(self.player.pitch, |lock| lock[1]);
-        match self.placement_mode {
-            PlacementMode::Default => face,
-            PlacementMode::Auto if pitch.abs() > 45. => {
-                if pitch > 0. {
-                    Direction::Up
-                } else {
-                    Direction::Down
-                }
-            }
-            PlacementMode::Horizontal | PlacementMode::Auto => [
-                Direction::North,
-                Direction::East,
-                Direction::South,
-                Direction::West,
-            ][rotation as usize],
-            PlacementMode::Vertical => {
-                if pitch >= 0. {
-                    Direction::Up
-                } else {
-                    Direction::Down
-                }
-            }
+            .unwrap_or([self.player.yaw, self.player.pitch]);
+        let turns = (-f64::from(yaw) / 90. + 0.5).floor() as i32;
+        let heading = [
+            Direction::South,
+            Direction::East,
+            Direction::North,
+            Direction::West,
+        ][turns.rem_euclid(4) as usize];
+        let look = if pitch < -45. {
+            Direction::Up
+        } else if pitch > 45. {
+            Direction::Down
+        } else {
+            heading
+        };
+        let locked = self.placement_rotation.is_some();
+        let side = !locked && self.placement_mode == PlacementMode::Side;
+        let facing = locked || self.placement_mode == PlacementMode::Facing;
+        let from_side = if Direction::HORIZONTAL.contains(&face) {
+            face.opposite()
+        } else {
+            heading
+        };
+        PlacementDirections {
+            heading,
+            look,
+            facing: if side { face } else { look },
+            axis: if facing { look } else { face },
+            horizontal: if side { from_side } else { heading },
+            trapdoor: if facing { heading } else { from_side },
+            upper: if locked {
+                Some(pitch.is_sign_negative())
+            } else if facing {
+                Some(pitch < 0.)
+            } else {
+                None
+            },
         }
     }
 
-    fn placement_blocked(&self, pos: BlockPos, id: u16, meta: u8) -> bool {
+    pub(super) fn can_place_at(&self, q: BlockPos, id: u16, face: Direction) -> bool {
+        self.can_place_inside(q)
+            && match id {
+                510..=512 | 540..=542 | OVERLAY_PEBBLES => self.full_support_below(q),
+                REDSTONE_WIRE => self.center_supported(q, Direction::Down),
+                id if redstone::plate(id) => self.center_supported(q, face.opposite()),
+                SUGARCANE => self.cane_can_stay(q),
+                CACTUS => self.cactus_can_stay(q),
+                874 => self.jar_has_support(q),
+                id if block_props::statue_bottom(id) == Some(true) => {
+                    self.can_place_inside(q.offset(Direction::Up))
+                }
+                CAKE | PUMPKIN_PIE => self.edible_has_support(q),
+                _ => true,
+            }
+    }
+
+    pub(super) fn placement_blocked(&self, pos: BlockPos, id: u16, meta: u8) -> bool {
         if !self.world.blocks.is_collidable(id) {
             return false;
         }
@@ -834,7 +1056,23 @@ impl Sim {
         stack: ItemStack,
         events: &mut Vec<SimEvent>,
     ) {
+        let hit_y =
+            self.player.eye().y + self.player.look().y * hit.distance - f64::from(hit.pos.y);
+        self.place_held_block_at(hit, stack, hit_y, events);
+    }
+
+    pub(super) fn place_held_block_at(
+        &mut self,
+        hit: RaycastHit,
+        stack: ItemStack,
+        hit_y: f64,
+        events: &mut Vec<SimEvent>,
+    ) {
         let p = hit.pos;
+        if stack.id == 16526 {
+            self.place_flag(hit, stack, events);
+            return;
+        }
         if matches!(stack.id, 16451 | 16549) {
             self.place_sign(hit, stack, events);
             return;
@@ -847,13 +1085,12 @@ impl Sim {
         if id == AIR || !self.world.blocks.palette.contains(&id) {
             return;
         }
-        if self.place_layer_item(hit, stack, id, events) {
+        if self.place_layer_item(hit, stack, id, hit_y, events) {
             return;
         }
         if (590..=599).contains(&id) {
             id &= !1;
         }
-        let hit_y = self.player.eye().y + self.player.look().y * hit.distance - f64::from(p.y);
         let data = stack.meta as u8;
         let q = if self.world.block(p) != id && self.can_place_inside(p) {
             p
@@ -901,57 +1138,41 @@ impl Sim {
             }
             return;
         }
-        if !self.can_place_inside(q)
-            || (matches!(id, 510..=512 | 540..=542 | OVERLAY_PEBBLES)
-                && !self.full_support_below(q))
-            || (id == REDSTONE_WIRE && !self.center_supported(q, Direction::Down))
-            || (redstone::plate(id) && !self.center_supported(q, hit.face.opposite()))
-            || (id == SUGARCANE && !self.cane_can_stay(q))
-            || (id == CACTUS && !self.cactus_can_stay(q))
-            || (id == 874 && !self.jar_has_support(q))
-            || (matches!(id, CAKE | PUMPKIN_PIE) && !self.edible_has_support(q))
-        {
+        if !self.can_place_at(q, id, hit.face) {
             return;
         }
-        let [yaw, pitch] = self
-            .placement_rotation
-            .unwrap_or([self.player.yaw, self.player.pitch]);
-        let rotation = ((yaw / 90.).round() as i32).rem_euclid(4) as u8;
-        let heading = (-f64::from(yaw) / 90. + 0.5).floor() as i32;
-        let horizontal = [
-            Direction::South,
-            Direction::East,
-            Direction::North,
-            Direction::West,
-        ][heading.rem_euclid(4) as usize];
-        let upper = hit.face == Direction::Down
-            || (Direction::HORIZONTAL.contains(&hit.face) && hit_y > 0.5);
-        let place_face = self.placement_face(hit.face, rotation);
+        let dirs = self.placement_directions(hit.face);
+        let rotation = PlacementDirections::rotation(dirs.horizontal);
+        let upper = dirs.upper.unwrap_or_else(|| {
+            hit.face == Direction::Down
+                || (Direction::HORIZONTAL.contains(&hit.face) && hit_y > 0.5)
+        });
         let meta = match id {
-            20 | 280..=287 | 771 | 772 | 1072 => match place_face {
-                Direction::North | Direction::South => 1,
-                Direction::East | Direction::West => 2,
-                _ => 0,
-            },
-            90 | 91 => (data & !3) | [2, 1, 0, 3][heading.rem_euclid(4) as usize],
-            WORKBENCH => horizontal.opposite() as u8,
-            261 => match pitch {
-                p if p < -45.0 => Direction::Down as u8,
-                p if p > 45.0 => Direction::Up as u8,
-                _ => horizontal.opposite() as u8,
-            },
+            20 | 280..=287 | 771 | 772 | 1072 => axis_meta(dirs.axis),
+            redstone::MATCHER | redstone::MATCHER_ACTIVE => axis_meta(dirs.facing),
+            90 | 91 => (data & !3) | ((rotation + 2) & 3),
+            WORKBENCH => dirs.horizontal.opposite() as u8,
+            261 | 500 | ACTIVATOR | DISPENSER | 790..=793 => dirs.facing.opposite() as u8,
+            520 | 521 | 524 => {
+                dirs.facing.opposite() as u8
+                    | match id {
+                        520 => 128,
+                        521 => 136,
+                        _ => 144,
+                    }
+            }
             id if block_props::is_slab(id) => data & !3 | if upper { 2 } else { 0 },
             id if block_props::is_stairs(id) => {
                 (data & 0xf0) | [2, 1, 3, 0][rotation as usize] | if upper { 8 } else { 0 }
             }
             570..=574 => {
                 (data & 0xf0)
-                    | (match hit.face {
-                        Direction::South => 1,
-                        Direction::North => 0,
-                        Direction::East => 3,
-                        Direction::West => 2,
-                        _ => [0, 3, 1, 2][rotation as usize],
+                    | (match dirs.trapdoor {
+                        Direction::South => 0,
+                        Direction::North => 1,
+                        Direction::East => 2,
+                        Direction::West => 3,
+                        _ => unreachable!(),
                     })
                     | if upper { 8 } else { 0 }
             }
@@ -1020,22 +1241,21 @@ impl Sim {
                         0
                     }
             }
-            610 => rotation,
+            id if block_props::statue_bottom(id) == Some(true) => {
+                if self.placement_rotation.is_some() {
+                    (PlacementDirections::rotation(dirs.heading) * 4 + 8) & 15
+                } else {
+                    (((f64::from(self.player.yaw) + 180.) * (16. / 360.) + 0.5).floor() as i32 & 15)
+                        as u8
+                }
+            }
+            610 => PlacementDirections::rotation(dirs.heading),
             512 => rotation & 1,
             550 => {
-                let direction = match self.placement_rotation {
-                    Some([_, pitch]) if pitch < -45. => Direction::Up,
-                    Some([_, pitch]) if pitch > 45. => Direction::Down,
-                    Some([yaw, _]) => {
-                        let turns = (-f64::from(yaw) / 90. + 0.5).floor() as i32;
-                        [
-                            Direction::South,
-                            Direction::East,
-                            Direction::North,
-                            Direction::West,
-                        ][turns.rem_euclid(4) as usize]
-                    }
-                    None => hit.face.opposite(),
+                let direction = if self.placement_rotation.is_some() {
+                    dirs.look
+                } else {
+                    hit.face.opposite()
                 };
                 ((direction as u8) << 1) | u8::from(redstone::powered(&self.world, q))
             }
@@ -1044,20 +1264,8 @@ impl Sim {
             310..=323 | MUSHROOM_BROWN | MUSHROOM_RED => 128,
             330..=335 => data | 128,
             id if redstone::plate(id) => (hit.face.opposite() as u8) << 1 | data & 0xf0,
-            500 | 520 | 521 | 561 | DISPENSER => {
-                place_face as u8
-                    | if id == 521 {
-                        136
-                    } else if id == 520 {
-                        128
-                    } else {
-                        0
-                    }
-            }
             680..=683 => rotation | (data & 0xf0),
-            790..=793 if self.player.pitch < -45. => Direction::Down as u8,
-            790..=793 if self.player.pitch > 45. => Direction::Up as u8,
-            790..=793 | 660..=663 | 670..=671 => [2, 5, 3, 4][rotation as usize],
+            660..=663 | 670..=671 => dirs.horizontal.opposite() as u8,
             _ => stack.meta as u8,
         };
         if matches!(id, CAKE | PUMPKIN_PIE)
@@ -1096,6 +1304,25 @@ impl Sim {
             self.world.set_block(h, id, meta | 8);
         }
         if self.world.set_block(q, id, meta) {
+            if block_props::statue_bottom(id) == Some(true) {
+                self.world.set_block(q.offset(Direction::Up), id + 1, meta);
+            }
+            self.world.apply_item_tile_data(q, stack);
+            if id == THERMAL_VENT
+                && self.dimension == 0
+                && self.world.block(q.offset(Direction::Down)) == THERMAL_VENT
+            {
+                self.world.owned_vents.insert(q);
+            }
+            if id == redstone::CONDUIT {
+                redstone::conduit::placed(
+                    &mut self.world,
+                    q,
+                    hit.face.opposite(),
+                    dirs.look.opposite(),
+                    self.player.crouched,
+                );
+            }
             self.update_placed_pumice(q, id);
             if (540..=542).contains(&id) {
                 redstone::place_track(&mut self.world, q);

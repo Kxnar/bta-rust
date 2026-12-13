@@ -347,23 +347,30 @@ impl WeatherManager {
     }
 }
 
+/// BiomeTags.HAS_SURFACE_SNOW, including the legacy biome registrations.
+pub(crate) fn has_surface_snow(world: &World, p: BlockPos) -> bool {
+    matches!(
+        world.biome_at(p),
+        Some(
+            "minecraft:overworld.taiga"
+                | "minecraft:overworld.tundra"
+                | "minecraft:overworld.glacier"
+                | "minecraft:overworld.legacy.taiga"
+                | "minecraft:overworld.legacy.tundra"
+        )
+    )
+}
+
 fn clear_snow_column(world: &mut crate::World, x: i32, z: i32) {
     use crate::{Direction, ids::*};
     let Some(y) = world.height(x, z) else {
         return;
     };
     let p = BlockPos { x, y, z };
-    let snowy = matches!(
-        world.biome_at(p),
-        Some(
-            "minecraft:overworld.taiga"
-                | "minecraft:overworld.tundra"
-                | "minecraft:overworld.glacier"
-        )
-    );
+    let snowy = has_surface_snow(world, p);
     if world.block(p) == LAYER_SNOW {
         let depth = world.meta(p);
-        if depth & 8 != 0 {
+        if depth & 128 != 0 {
             return;
         }
         if depth > 0 {

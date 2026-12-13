@@ -122,6 +122,7 @@ fn styled_glyph(i: UiVertex) -> vec4f {
         case 1u: { color *= textureSampleLevel(bg, samp, i.uv, 0.); }
         case 2u: { color *= textureSampleLevel(font, samp, i.uv, i32(i.layer), 0.); }
         case 19u: { color = styled_glyph(i); }
+        case 20u: { color.a *= max(0., 1. - i.uv.x - i.uv.y); }
         case 4u: {color *= textureSampleLevel(sprites,samp,i.uv,i32(i.layer),0.);}
         case 5u: {
             // MainMenuBackground.drawImage multiplies the renderer's 0.6 tint

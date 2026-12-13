@@ -73,7 +73,8 @@ impl Sim {
         }
         (p, i)
     }
-    pub(super) fn tick_machines(&mut self) {
+    pub(super) fn tick_machines(&mut self) -> Vec<BlockPos> {
+        let mut spawners = Vec::new();
         for p in self.world.furnaces() {
             if self.world.block(p) == BASKET {
                 self.basket_tick(p);
@@ -82,72 +83,186 @@ impl Sim {
             let Some(mut machine) = self.world.container(p) else {
                 continue;
             };
+            if matches!(machine, Container::MobSpawner { .. }) {
+                spawners.push(p);
+                continue;
+            }
             let old = machine.clone();
-            let active = match &mut machine {
-                Container::Furnace(f) => {
-                    f.tick(&self.registry);
-                    f.burn_ticks > 0
-                }
-                Container::BlastFurnace(f) => {
-                    f.tick(&self.registry);
-                    f.burn_ticks > 0
-                }
-                Container::Trommel(t) => {
-                    if let Some(out) = t.tick(&self.registry, &mut self.drop_rng) {
-                        self.eject_trommel(p, out);
-                    }
-                    t.burn_ticks > 0
-                }
-                Container::MobSpawner { entity_id, delay } => {
-                    self.spawner_tick(p, entity_id, delay);
-                    if old != machine {
-                        self.world.set_container(p, machine);
-                    }
-                    continue;
-                }
-                _ => continue,
-            };
-            if old != machine {
-                let id = self.world.block(p) & !1 | u16::from(active);
-                self.world.set_block(p, id, self.world.meta(p));
+            let block = self.world.block(p);
+            let next = self.tick_machine(&mut machine, block, Some(p));
+            if next != block || old != machine {
+                self.world.set_block(p, next, self.world.meta(p));
                 self.world.set_container(p, machine);
             }
         }
+        spawners
     }
-    fn eject_trommel(&mut self, p: BlockPos, mut item: ItemStack) {
-        let dir = match self.world.meta(p) & 7 {
-            2 => Direction::West,
-            3 => Direction::East,
-            4 => Direction::South,
-            5 => Direction::North,
-            _ => Direction::Up,
+
+    pub(super) fn tick_spawners(&mut self, spawners: Vec<BlockPos>) {
+        for p in spawners {
+            if self.world.block(p) != MOB_SPAWNER {
+                continue;
+            }
+            if let Some(Container::MobSpawner {
+                entity_id,
+                mut delay,
+            }) = self.world.container(p)
+            {
+                let old = delay;
+                self.spawner_tick(p, &entity_id, &mut delay);
+                if delay != old {
+                    self.world
+                        .set_container(p, Container::MobSpawner { entity_id, delay });
+                }
+            }
+        }
+    }
+
+    pub(super) fn tick_machine(
+        &mut self,
+        machine: &mut Container,
+        block: u16,
+        pos: Option<BlockPos>,
+    ) -> u16 {
+        // Java tests the decremented burn timer on furnaces, but the fuel
+        // duration on trommels. Cobble netherrack lights the block without heat.
+        let light_empty = |fuel: &mut Option<ItemStack>, eligible: bool| {
+            if eligible
+                && (pos.is_none() || block & 1 == 0)
+                && fuel.is_some_and(|s| s.id == COBBLE_NETHERRACK)
+            {
+                inventory::consume(fuel, 1);
+                true
+            } else {
+                false
+            }
         };
-        let q = p.offset(dir);
-        let limit = inventory::maximum(&self.registry, item.id);
+        let (was_burning, burning, light) = match machine {
+            Container::Furnace(f) => {
+                let before = f.burn_ticks;
+                let light = light_empty(&mut f.fuel, before <= 1 && f.input.is_none());
+                f.tick(&self.registry);
+                (before > 0, f.burn_ticks > 0, light)
+            }
+            Container::BlastFurnace(f) => {
+                let before = f.burn_ticks;
+                let empty = f.slots[..2].iter().all(Option::is_none);
+                let light = light_empty(&mut f.slots[2], before <= 1 && empty);
+                f.tick(&self.registry);
+                (before > 0, f.burn_ticks > 0, light)
+            }
+            Container::Trommel(t) => {
+                let before = t.burn_ticks;
+                let empty = t.slots[..4].iter().all(Option::is_none);
+                let light = light_empty(&mut t.slots[4], t.max_burn_ticks == 0 && empty);
+                if let Some(recipe) = t.advance(&self.registry) {
+                    let item = self.machine_rng.roll(&self.registry, recipe);
+                    self.eject_trommel(pos, item);
+                }
+                (before > 0, t.burn_ticks > 0, light)
+            }
+            _ => return block,
+        };
+        if was_burning != burning {
+            block & !1 | u16::from(burning)
+        } else if light {
+            block | 1
+        } else {
+            block
+        }
+    }
+
+    fn fill_trommel_chest(&mut self, q: BlockPos, item: &mut ItemStack) -> bool {
         let pair = self.chest_pair(q);
+        let mut empty = None;
         for dest in pair
             .into_iter()
             .flatten()
             .chain(pair.is_none().then_some(q))
         {
-            if let Some(Container::Chest(mut slots)) = self.world.container(dest) {
-                for slot in &mut slots {
-                    inventory::put(slot, &mut item, limit);
+            let Some(Container::Chest(mut slots)) = self.world.container(dest) else {
+                continue;
+            };
+            let mut changed = false;
+            for (index, slot) in slots.iter_mut().enumerate() {
+                let Some(current) = slot else {
+                    empty.get_or_insert((dest, index));
+                    continue;
+                };
+                if current.id != item.id || current.meta != item.meta {
+                    continue;
+                }
+                let limit = current.max_stack_size(&self.registry);
+                // TileEntityTrommel increments the destination before testing the remainder.
+                while current.count < limit {
+                    current.count += 1;
+                    changed = true;
                     if item.count == 0 {
                         break;
                     }
+                    item.count -= 1;
                 }
+                if item.count == 0 {
+                    break;
+                }
+            }
+            if changed {
                 self.world.set_container(dest, Container::Chest(slots));
             }
             if item.count == 0 {
-                return;
+                return true;
             }
         }
-        self.drop_stack(
-            item,
-            DVec3::new(q.x as f64 + 0.5, q.y as f64 + 0.5, q.z as f64 + 0.5),
-            DVec3::ZERO,
-        );
+        if let Some((dest, index)) = empty
+            && let Some(Container::Chest(mut slots)) = self.world.container(dest)
+        {
+            slots[index] = Some(*item);
+            self.world.set_container(dest, Container::Chest(slots));
+            return true;
+        }
+        false
+    }
+
+    fn eject_trommel(&mut self, pos: Option<BlockPos>, item: Option<ItemStack>) {
+        let outlet = pos.map(|p| match self.world.meta(p) & 7 {
+            2 => p.offset(Direction::West),
+            3 => p.offset(Direction::East),
+            4 => p.offset(Direction::South),
+            5 => p.offset(Direction::North),
+            _ => p,
+        });
+        let air = outlet.filter(|&q| self.world.block(q) == AIR);
+        let p = pos.unwrap_or_else(|| BlockPos::from_coords(self.player.position.to_array()));
+        let center = effects::center(p);
+        let direction = air.map_or(DVec3::ZERO, |q| effects::center(q) - center);
+        if let Some(mut out) = item {
+            if let Some(q) = outlet
+                && self.fill_trommel_chest(q, &mut out)
+            {
+                return;
+            }
+            if air.is_some() {
+                let lifetime = self.rule_integer("itemDespawnDelay", 600);
+                self.entities
+                    .trommel_item(out, center + direction * 0.5, direction, lifetime);
+            } else {
+                self.drop_mined_item(p, out);
+            }
+        }
+        let random = self.machine_rng.tile(pos.map(|p| (self.dimension, p)));
+        if random.next_int_bounded(4000) == 0 {
+            let [x, y, z] = [(); 3].map(|_| random.next_gaussian() as f32 * 0.05);
+            let velocity = DVec3::new(x.into(), (y + 0.2).into(), z.into());
+            let origin = if let Some(q) = air {
+                effects::center(q)
+            } else if pos.is_some() {
+                center + DVec3::new(-0.375, 0.5, -0.375)
+            } else {
+                self.player.position + DVec3::new(0.125, 1.62, 0.125)
+            };
+            self.entities
+                .trommel_slime(origin, velocity, direction, random.next_float() * 360.);
+        }
     }
 }
 impl Sim {
@@ -298,31 +413,50 @@ impl Sim {
     /// `BlockLogicBasket.onInteracted`: move everything into the player inventory,
     /// keeping leftovers. True if the basket had contents (even if none fit).
     pub(crate) fn withdraw_basket(&mut self, p: BlockPos) -> bool {
-        let Some(items) = self.basket(p) else {
+        if self.world.block(p) != BASKET {
+            return false;
+        }
+        let Some(Tag::Compound(mut tile)) = self.world.tile_tag(p).cloned() else {
+            return false;
+        };
+        let Some(Tag::List { items, .. }) = tile.get_mut("Items") else {
             return false;
         };
         if items.is_empty() {
             return false;
         }
-        let mut left = BasketItems::new();
-        for (&(id, meta), &count) in &items {
-            let limit = u32::from(inventory::maximum(&self.registry, id).max(1));
-            let mut remaining = count;
-            while remaining > 0 {
-                let n = remaining.min(limit) as u16;
-                let rest = self
-                    .inventory
-                    .insert(ItemStack::with_meta(id, n, meta), &self.registry);
-                remaining -= u32::from(n - rest);
-                if rest > 0 {
-                    break;
-                }
+        // The aggregate basket view merges entries with equal id and damage.
+        // Insert each native stack in order so partial withdrawals retain its Data.
+        let mut changed = false;
+        items.retain_mut(|entry| {
+            let (Some(id), Some(count)) = (entry.get_short("id"), entry.get_short("Count")) else {
+                return true;
+            };
+            if count <= 0 {
+                return true;
             }
-            if remaining > 0 {
-                left.insert((id, meta), remaining);
+            let stack = ItemStack::from_item_data(
+                id as u16,
+                count as u16,
+                entry.get_short("Damage").unwrap_or(0),
+                entry.get("Data"),
+            );
+            let left = self.inventory.insert(stack, &self.registry);
+            if left == stack.count {
+                return true;
             }
+            changed = true;
+            if left == 0 {
+                return false;
+            }
+            if let Tag::Compound(fields) = entry {
+                fields.insert("Count".into(), Tag::Short(left as i16));
+            }
+            true
+        });
+        if changed {
+            self.world.restore_tile(p, Tag::Compound(tile));
         }
-        self.set_basket(p, left);
         true
     }
     /// `TileEntityBasket.dropContents`: split by max stack size, spawn at random
@@ -453,45 +587,6 @@ impl Sim {
                 locked_slots,
             },
         )
-    }
-    pub(super) fn fire_activator(&mut self, p: BlockPos) {
-        let Some(Container::Activator {
-            slots,
-            stack_selector,
-            locked_slots,
-        }) = self.world.container(p)
-        else {
-            return;
-        };
-        let next = next_activator_slot(stack_selector, locked_slots);
-        self.world.set_container(
-            p,
-            Container::Activator {
-                slots,
-                stack_selector: next,
-                locked_slots,
-            },
-        );
-        if locked_slots & (1 << stack_selector) != 0 {
-            return;
-        }
-        let Some(&dir) = Direction::ALL.get(usize::from(self.world.meta(p) & 7)) else {
-            return;
-        };
-        let target = p.offset(dir);
-        if slots[usize::from(stack_selector)].is_none() {
-            self.activate_redstone_ore(target, self.world.block(target));
-            match self.world.block(target) {
-                BASKET if self.basket(target).is_some_and(|items| !items.is_empty()) => {
-                    self.basket_drop_contents(target);
-                }
-                AIR => self.sounds.push((p, "tile.activator.click")),
-                _ => {}
-            }
-        } else {
-            // The base Item.onUseByActivator leaves its stack intact.
-            self.sounds.push((p, "tile.activator.use"));
-        }
     }
     pub(crate) fn seat(&self, p: BlockPos) -> Option<bool> {
         if let Container::Seat { occupied } = self.world.container(p)? {
@@ -647,9 +742,72 @@ impl Sim {
     }
 }
 
-fn next_activator_slot(current: u8, locked: u16) -> u8 {
+pub(super) fn next_activator_slot(current: u8, locked: u16) -> u8 {
     (1..=9)
         .map(|n| (current + n) % 9)
         .find(|n| locked & (1 << n) == 0)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod trommel_tests {
+    use super::*;
+
+    #[test]
+    fn seeded_trommel_slime_and_item_exit_or_fall_back_at_a_wall() {
+        for blocked in [false, true] {
+            let mut sim = Sim::new(World::new(845231, WorldType::Empty)).unwrap();
+            let pos = BlockPos { x: 8, y: 11, z: 8 };
+            sim.world.ensure_chunk(pos.chunk()).unwrap();
+            sim.world.set_block(pos, TROMMEL_IDLE, 2);
+            if blocked {
+                sim.world.set_block(pos.offset(Direction::West), STONE, 0);
+            }
+            sim.machine_rng
+                .tile(Some((sim.dimension, pos)))
+                .set_seed(2817);
+            sim.eject_trommel(Some(pos), Some(ItemStack::new(16514, 3)));
+            let item = sim
+                .entities
+                .render_states()
+                .find(|s| matches!(s.kind, EntityKind::Dropped(_)))
+                .unwrap();
+            let slime = sim
+                .extended_entities()
+                .find(|s| {
+                    s.pose.kind == entities::WorldEntityKind::Mob(entities::MobSpecies::Slime)
+                })
+                .unwrap();
+            assert_eq!(slime.health, Some(1));
+            if blocked {
+                assert!((item.position.x - 8.5).abs() <= 0.35);
+                assert_eq!(slime.pose.position, DVec3::new(8.125, 12., 8.125));
+            } else {
+                assert_eq!(item.position, DVec3::new(8., 11.5, 8.5));
+                assert_eq!(slime.pose.position, DVec3::new(7.5, 11.5, 8.5));
+            }
+            let expected = DVec3::new(if blocked { 0.0322 } else { -0.7178 }, 0.2111, 0.0877);
+            assert!((slime.velocity - expected).abs().max_element() < 0.00005);
+        }
+    }
+
+    #[test]
+    fn trommel_merges_before_empty_slots_and_returns_before_slime_roll() {
+        let mut sim = Sim::new(World::new(845231, WorldType::Empty)).unwrap();
+        let pos = BlockPos { x: 8, y: 11, z: 8 };
+        sim.world.ensure_chunk(pos.chunk()).unwrap();
+        sim.world.set_block(pos, TROMMEL_IDLE, 2);
+        let chest = pos.offset(Direction::West);
+        sim.world.set_block(chest, CHEST_PLANKS_OAK, 2);
+        let mut slots = [None; 27];
+        slots[5] = Some(ItemStack::new(16514, 5));
+        sim.world.set_container(chest, Container::Chest(slots));
+        sim.machine_rng
+            .tile(Some((sim.dimension, pos)))
+            .set_seed(2817);
+        sim.eject_trommel(Some(pos), Some(ItemStack::new(16514, 3)));
+        slots[5] = Some(ItemStack::new(16514, 9));
+        assert_eq!(sim.world.container(chest), Some(Container::Chest(slots)));
+        assert!(sim.extended_entities().next().is_none());
+    }
 }

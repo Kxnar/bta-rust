@@ -16,14 +16,18 @@ mod sound_test;
 pub(crate) use console::ConsoleWriter;
 pub(crate) use controller::PadSnapshot;
 pub(crate) mod containers;
+mod credits;
+mod doom;
 pub(crate) mod flag;
 mod guidebook;
 pub(crate) mod hud;
 mod hud_layout;
 mod ingame;
 mod keyboard;
+mod label;
 pub(crate) mod machines;
 pub(crate) mod menu;
+mod mob_settings;
 pub(crate) mod options;
 pub(crate) mod overlays;
 pub(crate) mod painting;
@@ -31,8 +35,13 @@ pub(crate) mod photo;
 pub(crate) mod recipes;
 pub(crate) mod sheets;
 mod sign_edit;
+mod sign_preview;
 mod title;
+mod title_holidays;
+mod wand;
 mod widgets;
+mod world_names;
+mod world_settings;
 mod world_text;
 
 pub(crate) use options::{
@@ -82,6 +91,7 @@ pub(crate) struct DebugInfo {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Screen {
     Title,
+    Credits,
     Worlds,
     Create,
     AssetPacks,
@@ -98,6 +108,7 @@ pub(crate) enum Screen {
     Death,
     /// Confirm deleting the native world with this directory name.
     ConfirmDelete(String),
+    RenameWorld(String),
     Loading(String),
     Chat,
     Guidebook,
@@ -115,6 +126,8 @@ pub(crate) enum Screen {
     Sleep,
     /// `ScreenPaintingPicker` (using a painting in the air).
     PaintingPicker,
+    LabelEditor,
+    WandMobPicker,
 }
 
 /// Things the GUI asks the app to do.
@@ -125,12 +138,13 @@ pub(crate) enum Action {
     ImportPrism(usize),
     CreateDebugGallery,
     DeleteWorld(String),
+    RenameWorld(String, String),
     CreateWorld {
         name: String,
         seed: i64,
         world_type: WorldType,
         gamemode: bta_world::Gamemode,
-        cheats: bool,
+        settings: bta_world::CreationSettings,
     },
     Resume,
     SaveQuit,
@@ -165,6 +179,10 @@ pub(crate) enum Action {
     UnlockStats,
     /// `ScreenPaintingPicker` choice: index into `bta_world::art::ART`.
     SetPaintingArt(usize),
+    SaveCreativePage(usize),
+    GuideSound(&'static str),
+    FinishLabel(String),
+    SetWandMob(String),
     /// "Apply Asset Packs": reload when `config.asset_packs` changed.
     ApplyAssetPacks,
     ApplyPendingAssetPacks,
@@ -181,9 +199,11 @@ pub(crate) struct GuiState {
     /// Title backdrop the screen wants displayed (`BtaRenderer::set_title_backdrop`).
     pub(crate) backdrop: Option<usize>,
     title: title::TitleState,
+    credits: credits::CreditsState,
     pub(crate) worlds: title::WorldListState,
     pub(crate) form: title::CreateForm,
     pub(crate) hud: hud::HudState,
+    pub(crate) doom: doom::Doom,
     hud_editor: options::HudEditor,
     console: console::ConsoleState,
     sound_test: sound_test::SoundTest,
@@ -200,6 +220,9 @@ pub(crate) struct GuiState {
     pub(crate) stats: overlays::StatsState,
     pub(crate) photo: photo::PhotoState,
     pub(crate) painting: painting::PaintingPicker,
+    pub(crate) item_slot: usize,
+    label: label::LabelEditor,
+    pub(crate) wand: wand::WandPicker,
     pub(crate) flag: flag::FlagEditor,
     pub(crate) ach_view: achievements::AchievementView,
     pub(crate) achievements: achievements::Achievements,
@@ -224,9 +247,11 @@ impl Default for GuiState {
             status: None,
             backdrop: None,
             title: title::TitleState::default(),
+            credits: Default::default(),
             worlds: title::WorldListState::default(),
             form: title::CreateForm::default(),
             hud: hud::HudState::default(),
+            doom: Default::default(),
             hud_editor: options::HudEditor::default(),
             console: console::ConsoleState::default(),
             sound_test: sound_test::SoundTest::default(),
@@ -242,6 +267,9 @@ impl Default for GuiState {
             stats: overlays::StatsState::default(),
             photo: photo::PhotoState::default(),
             painting: painting::PaintingPicker::default(),
+            item_slot: 0,
+            label: Default::default(),
+            wand: Default::default(),
             flag: flag::FlagEditor::default(),
             ach_view: achievements::AchievementView::default(),
             achievements: achievements::Achievements::default(),
@@ -335,14 +363,31 @@ impl GuiState {
         }
         self.worlds.scroll = 0.0;
         self.slots.cancel_drag();
+        if s == Screen::Achievements {
+            self.ach_view = Default::default();
+        }
+        if s == Screen::WorldSettings {
+            self.form.settings.open();
+        }
+        if s == Screen::Credits {
+            self.credits = Default::default();
+        }
         if s == Screen::Title {
             self.title.reopen();
+            self.doom.reset_sequence();
         }
         if s == Screen::Chat {
             self.chat.reset_navigation();
             self.chat.reset_scroll();
         }
         self.stack.push(s);
+    }
+
+    pub(crate) fn world_type_search(&self) -> bool {
+        self.top() == Some(&Screen::WorldSettings) && self.form.settings.typing()
+    }
+    pub(crate) fn close_world_type_picker(&mut self) -> bool {
+        self.form.settings.close_popup()
     }
 
     pub(crate) fn pop(&mut self) {
@@ -366,7 +411,7 @@ impl GuiState {
     }
 
     /// Wall-clock 20 Hz tick for GUI animations (the sim pauses under menus).
-    fn gui_tick(&self) -> u64 {
+    pub(crate) fn gui_tick(&self) -> u64 {
         (self.epoch.elapsed().as_millis() / 50) as u64
     }
 
@@ -386,12 +431,16 @@ impl GuiState {
         let typing = match screen {
             Some(
                 Screen::Chat
+                | Screen::RenameWorld(_)
+                | Screen::LabelEditor
                 | Screen::Create
                 | Screen::Console
                 | Screen::TextureViewer
                 | Screen::FontViewer
                 | Screen::ModelViewer,
             ) => true,
+            Some(Screen::WorldSettings) => self.form.settings.typing(),
+            Some(Screen::Guidebook) => self.guide.search.focused,
             Some(Screen::SignEdit) => self.sign.as_ref().is_some_and(|s| s.keyboard),
             Some(Screen::Options | Screen::Controls) => self.options.search_focus,
             Some(Screen::Inventory) => {
@@ -431,15 +480,25 @@ impl GuiState {
             ui.tooltip_style = index;
             let covered = matches!(
                 screen,
-                Some(Screen::Loading(_) | Screen::Title | Screen::Worlds | Screen::Create)
-                    | Some(Screen::AssetPacks | Screen::ConfirmDelete(_) | Screen::WorldSettings)
+                Some(
+                    Screen::Loading(_)
+                        | Screen::Title
+                        | Screen::Credits
+                        | Screen::Worlds
+                        | Screen::RenameWorld(_)
+                        | Screen::Create
+                ) | Some(Screen::AssetPacks | Screen::ConfirmDelete(_) | Screen::WorldSettings)
                     | Some(Screen::PhotoMode | Screen::HudEditor | Screen::ControllerSetup)
                     | Some(Screen::TextureViewer | Screen::FontViewer | Screen::ModelViewer)
             );
+            let doom = self.doom.enabled && !covered && ctx.sim.is_some();
+            if doom {
+                self.doom.draw(&mut ui, ctx, self.gui_tick());
+            }
             if !covered {
                 hud::draw_crosshair(&mut ui, ctx);
             }
-            let hud = ctx.sim.is_some() && !covered && ctx.config.immersive_mode == 0;
+            let hud = ctx.sim.is_some() && !covered && !doom && ctx.config.immersive_mode == 0;
             let show_f3 = self.hud.show_f3 || ctx.config.option_switch("show_debug_screen", false);
             if hud {
                 // The HUD (with the held-item tooltip) keeps rendering behind
@@ -456,6 +515,7 @@ impl GuiState {
             let visibility = (ctx.config.option_value("chat_visibility", 0.0) * 2.0).round() as u8;
             if ctx.sim.is_some()
                 && !covered
+                && !doom
                 && ctx.config.immersive_mode < 2
                 && (visibility == 0 || (chat_open && visibility == 1))
             {
@@ -469,8 +529,27 @@ impl GuiState {
             }
             match screen {
                 None => {}
+                Some(Screen::Credits) => self.credits_screen(&mut ui, ctx, &mut actions),
                 Some(Screen::Title) => self.title_screen(&mut ui, ctx, &mut actions),
-                Some(Screen::Worlds) => self.world_list(&mut ui, &mut actions),
+                Some(Screen::Worlds) => self.world_list(&mut ui, &ctx.assets.lang, &mut actions),
+                Some(Screen::RenameWorld(dir)) => {
+                    let frozen = UiInput {
+                        mouse: [-1., -1.],
+                        ..Default::default()
+                    };
+                    let mut ignored = None;
+                    let mut parent = Ui::with_scale(
+                        ui.list,
+                        w,
+                        h,
+                        ctx.config.gui_scale,
+                        &frozen,
+                        &mut ignored,
+                        measure,
+                    );
+                    self.world_list(&mut parent, &ctx.assets.lang, &mut Vec::new());
+                    self.rename_world_popup(&mut ui, &ctx.assets.lang, dir, &mut actions);
+                }
                 Some(Screen::Create) => self.create(&mut ui, ctx, &mut actions),
                 Some(Screen::AssetPacks) => self.asset_packs(&mut ui, ctx, &mut actions),
                 Some(Screen::Options | Screen::Controls) => {
@@ -498,7 +577,13 @@ impl GuiState {
                 Some(Screen::Stats) => self.stats_screen(&mut ui, ctx, &mut actions),
                 Some(Screen::PhotoMode) => self.photo_screen(&mut ui, ctx, &mut actions),
                 Some(Screen::WorldSettings) => self.world_settings(&mut ui, ctx),
-                Some(Screen::Sleep) => self.sleep_screen(&mut ui, &mut actions),
+                Some(Screen::Sleep) => self.sleep_screen(
+                    &mut ui,
+                    ctx.assets.lang.translate("gui.sleeping.leave_bed"),
+                    &mut actions,
+                ),
+                Some(Screen::LabelEditor) => self.label_editor(&mut ui, ctx, &mut actions),
+                Some(Screen::WandMobPicker) => self.wand_picker_screen(&mut ui, ctx, &mut actions),
                 Some(Screen::PaintingPicker) => {
                     self.painting_picker_screen(&mut ui, ctx, &mut actions)
                 }
@@ -511,12 +596,16 @@ impl GuiState {
                     }
                 }
                 Some(Screen::Chat) => self.chat(&mut ui, ctx, &mut actions),
-                Some(Screen::Guidebook) => self.guidebook(&mut ui, ctx),
+                Some(Screen::Guidebook) => self.guidebook(&mut ui, ctx, &mut actions),
                 Some(Screen::Achievements) => self.achievements_screen(&mut ui, ctx),
-                Some(Screen::SignEdit) => {
-                    self.sign_editor(&mut ui, ctx.assets, keyboard.is_some(), &mut actions)
-                }
-                Some(Screen::Death) => self.death(&mut ui, &mut actions),
+                Some(Screen::SignEdit) => self.sign_editor(
+                    &mut ui,
+                    ctx.assets,
+                    keyboard.is_some(),
+                    ctx.config.option_switch("text_outline_quality", true),
+                    &mut actions,
+                ),
+                Some(Screen::Death) => self.death(&mut ui, ctx, &mut actions),
                 Some(Screen::ConfirmDelete(dir)) => {
                     self.confirm_delete(&mut ui, &dir, &mut actions)
                 }

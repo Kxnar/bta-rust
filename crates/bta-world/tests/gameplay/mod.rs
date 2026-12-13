@@ -581,6 +581,14 @@ fn test_wolf(row: &[&str], reg: &RegistryBundle) {
                     .unwrap()
             };
             let original = health(&sim);
+            if !attacking {
+                // The oracle calls player.alert directly. A live zombie first
+                // acquires the player, then attacks on its next AI tick.
+                let before = sim.player.health;
+                sim.step(InputFrame::default()).unwrap();
+                assert_eq!(sim.player.health, before);
+                assert_ne!(wolf(&sim).target, Some(id));
+            }
             sim.step(InputFrame {
                 attack_held: attacking,
                 pitch: Some(20.),

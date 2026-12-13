@@ -3,39 +3,66 @@
 
 use super::recipes::{Category, Choice, RecipeBook};
 use super::{
-    CONTAINER_TEXT, GRAY, GuiContext, GuiState, Screen, Ui, WHITE, draw_item_icon, draw_stack,
-    stack_name,
+    CONTAINER_TEXT, GuiContext, GuiState, Screen, Ui, WHITE, draw_item_icon, draw_stack, stack_name,
 };
 use bta_world::ItemStack;
 
-/// A guidebook lookup: label and recipe indexes.
-pub(crate) type GuideFilter = (String, Vec<usize>);
-/// Where the guidebook was (for Back).
-type GuidePlace = (Category, usize, Option<GuideFilter>);
+mod catalog;
+mod mobs;
+mod pages;
+mod search;
+use super::Action;
+use catalog::{Catalog, Page, SECTIONS};
+use std::sync::Arc;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct GuideState {
-    /// Showing the closed front cover (`GuidebookPageCover`).
-    pub(crate) cover: bool,
-    pub(crate) category: Category,
     pub(crate) spread: usize,
-    /// "Recipes for X" / "Uses of X" lookups.
-    pub(crate) filter: Option<GuideFilter>,
-    history: Vec<GuidePlace>,
-    /// Hovered ribbon label (its tooltip is drawn last).
+    history: Vec<usize>,
+    forward: Vec<usize>,
+    pub(crate) search: search::Search,
+    cycles: pages::Cycles,
+    all: Option<Arc<Catalog>>,
+    filtered: Option<Arc<Catalog>>,
+    cache_dir: std::path::PathBuf,
+    pending_query: Option<String>,
+    variants: [u8; 18],
     tip: Option<String>,
 }
 
-impl Default for GuideState {
-    fn default() -> Self {
-        Self {
-            cover: true,
-            category: Category::Crafting,
-            spread: 0,
-            filter: None,
-            history: vec![],
-            tip: None,
+impl GuideState {
+    fn go(&mut self, spread: usize) {
+        if self.spread != spread {
+            self.history.push(self.spread);
+            self.forward.clear();
+            self.spread = spread;
         }
+    }
+
+    pub(crate) fn history(&mut self, forward: bool) {
+        let (from, to) = if forward {
+            (&mut self.forward, &mut self.history)
+        } else {
+            (&mut self.history, &mut self.forward)
+        };
+        if let Some(dest) = from.pop() {
+            to.push(self.spread);
+            self.spread = dest;
+        }
+    }
+
+    fn rebuild(&mut self, book: &RecipeBook, ctx: &GuiContext<'_>) {
+        let raw = self.search.query();
+        self.filtered = (!raw.is_empty())
+            .then(|| Arc::new(Catalog::build(book, ctx.assets, raw, self.all.as_deref())));
+    }
+
+    fn view(&self) -> Arc<Catalog> {
+        self.filtered
+            .as_ref()
+            .or(self.all.as_ref())
+            .unwrap()
+            .clone()
     }
 }
 
@@ -74,14 +101,6 @@ pub(crate) const GUIDE_TABS: [(&str, &str, u32, u32); 8] = [
 ];
 const PAGE_H: f32 = 220.0;
 
-fn per_page(c: Category) -> usize {
-    match c {
-        Category::Crafting => 3,
-        Category::Furnace | Category::Blast => 8,
-        Category::Trommel => 1,
-    }
-}
-
 fn ns_item(ctx: &GuiContext<'_>, ns: &str) -> Option<u16> {
     let reg = &ctx.assets.registry;
     reg.items
@@ -97,53 +116,16 @@ fn ns_item(ctx: &GuiContext<'_>, ns: &str) -> Option<u16> {
 }
 
 impl GuiState {
-    fn guide_entries(&self, book: &RecipeBook) -> Vec<usize> {
-        match &self.guide.filter {
-            Some((_, v)) => v
-                .iter()
-                .copied()
-                .filter(|&i| i < book.entries.len())
-                .collect(),
-            None => book.category(self.guide.category).to_vec(),
-        }
-    }
-
-    fn guide_jump(&mut self, book: &RecipeBook, label: String, list: Vec<usize>) {
-        if list.is_empty() {
-            return;
-        }
-        self.guide.history.push((
-            self.guide.category,
-            self.guide.spread,
-            self.guide.filter.take(),
-        ));
-        if let Some(c) = list.first().map(|&i| book.entries[i].category)
-            && list.iter().all(|&i| book.entries[i].category == c)
-        {
-            self.guide.category = c;
-        }
-        self.guide.filter = Some((label, list));
-        self.guide.spread = 0;
-    }
-
-    /// Open the guidebook on its front cover (first open, `R` with no slot).
     pub(crate) fn open_guidebook_cover(&mut self) {
-        self.guide.cover = true;
+        self.guide = Default::default();
         self.push(Screen::Guidebook);
     }
 
-    /// Jump to ribbon `i` (`GUIDE_TABS`).
-    fn guide_select(&mut self, i: usize) {
-        self.guide.cover = i == 0 || i == 7;
-        self.guide.filter = None;
-        self.guide.spread = 0;
-        self.guide.history.clear();
-        self.guide.category = match i {
-            4 => Category::Furnace,
-            5 => Category::Blast,
-            6 => Category::Trommel,
-            _ => Category::Crafting,
-        };
+    pub(crate) fn guide_lookup(&mut self, name: String, usage: bool) {
+        self.guide.pending_query = Some(format!("{}:{name}!", if usage { "u" } else { "r" }));
+        if self.top() != Some(&Screen::Guidebook) {
+            self.push(Screen::Guidebook);
+        }
     }
 
     /// `ScreenGuidebook$Tab`: eight `36x24` ribbons at `bookX - 36, bookY + 7 + 26 i`
@@ -155,14 +137,20 @@ impl GuiState {
         ctx: &GuiContext<'_>,
         book_x: f32,
         book_y: f32,
-        selected: usize,
+        view: &Catalog,
     ) -> Option<usize> {
         let rgb = |c: u32| [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255];
         let mut clicked = None;
         let mut tip = None;
-        for (i, (label, icon, fill, line)) in GUIDE_TABS.iter().enumerate() {
-            let y = book_y + 7.0 + 26.0 * i as f32;
-            let x = book_x - 36.0 + if i == selected { 0.0 } else { 16.0 };
+        let mut row = 0;
+        for (i, (_, icon, fill, line)) in GUIDE_TABS.iter().enumerate() {
+            let Some(first) = view.starts[i] else {
+                continue;
+            };
+            let selected = view.spread(first) == self.guide.spread;
+            let y = book_y + 7.0 + 26.0 * row as f32;
+            row += 1;
+            let x = book_x - 36.0 + if selected { 0.0 } else { 16.0 };
             let fill_r = [x, y, 98.0, 24.0];
             if super::sheets::atlas().is_some() {
                 ui.sheet_tinted("guidebook", [158.0, 0.0, 98.0, 24.0], fill_r, rgb(*fill));
@@ -175,10 +163,14 @@ impl GuiState {
             }
             let hit = [x, y, book_x - x, 24.0];
             if ui.hovered(hit) {
-                tip = Some(label.to_string());
+                tip = Some(
+                    ctx.assets
+                        .lang
+                        .translate(&format!("guidebook.section.{}", SECTIONS[i]))
+                        .to_owned(),
+                );
                 if ui.input.pressed && !ui.consumed {
                     ui.consumed = true;
-                    ui.clicks += 1;
                     clicked = Some(i);
                 }
             }
@@ -189,304 +181,239 @@ impl GuiState {
         clicked
     }
 
-    /// `GuidebookPageCover`: the closed red and gold book with the version.
-    fn guidebook_cover(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>) {
-        let (lw, lh) = (ui.lw, ui.lh);
-        let bx = ((lw - PAGE_W) / 2.0).floor();
-        let by = ((lh - PAGE_H) / 2.0).floor().max(0.0);
-        if let Some(i) = self.guide_ribbons(ui, ctx, bx, by, 0) {
-            self.guide_select(i);
-        }
-        let r = [bx, by, PAGE_W, PAGE_H];
-        if !ui.sheet("guide_cover", [0.0, 0.0, PAGE_W, PAGE_H], bx, by) {
-            ui.fill(r, [0xA4, 0x10, 0x04, 255]);
-            ui.centered(
-                bx + PAGE_W / 2.0,
-                by + 60.0,
-                "BTA! GUIDEBOOK",
-                [0xF0, 0xC8, 0x20, 255],
+    fn guide_index(
+        &mut self,
+        ui: &mut Ui<'_>,
+        ctx: &GuiContext<'_>,
+        [x, y]: [f32; 2],
+        start: usize,
+    ) {
+        let all = self.guide.all.as_ref().unwrap().clone();
+        for line in start..(start + 14).min(7 + mobs::MOBS.len()) {
+            let yy = y + 20. + (line - start) as f32 * 12.;
+            let (name, indent, dest) = if line < 7 {
+                let section = line + 1;
+                let Some(page) = all.starts[section] else {
+                    continue;
+                };
+                (
+                    ctx.assets
+                        .lang
+                        .translate(&format!("guidebook.section.{}", SECTIONS[section]))
+                        .to_owned(),
+                    0.,
+                    page,
+                )
+            } else {
+                let i = line - 7;
+                (
+                    mobs::name(ctx, mobs::MOBS[i], true),
+                    16.,
+                    all.starts[7].unwrap() + i,
+                )
+            };
+            let rect = [x + 8., yy - 2., 142., 12.];
+            let over = ui.hovered(rect);
+            if over {
+                ui.fill(rect, [0, 0, 0, 128]);
+                if !ui.consumed
+                    && (ui.input.pressed || ui.input.right_pressed || ui.input.middle_pressed)
+                {
+                    ui.consumed = true;
+                    self.guide.filtered = None;
+                    self.guide.go(all.spread(dest));
+                }
+            }
+            let ink = if over { WHITE } else { CONTAINER_TEXT };
+            ui.text_flat(
+                x + 10. + indent,
+                yy,
+                &name,
+                if !over && line >= 7 {
+                    [96, 96, 96, 255]
+                } else {
+                    ink
+                },
             );
-        }
-        // Aligned to the Java `guidebook_cover` capture (text box at bx + 74, by + 150).
-        let v = "8.0.1";
-        ui.centered(
-            bx + PAGE_W / 2.0 + 5.0,
-            by + 150.0,
-            v,
-            [0xC2, 0x9B, 0x1C, 255],
-        );
-        if ui.hovered(r) && ui.input.pressed && !ui.consumed {
-            ui.consumed = true;
-            ui.clicks += 1;
-            self.guide.cover = false;
-            self.guide.category = Category::Crafting;
-            self.guide.spread = 0;
+            let number = dest.to_string();
+            let right = x + 148. - ui.width(&number).ceil();
+            ui.text_flat(right, yy, &number, ink);
+            let left = x + 14. + indent + ui.width(&name).ceil();
+            ui.fill(
+                [left, yy + 6., (right - left - 4.).max(0.), 1.],
+                [160, 160, 160, 255],
+            );
         }
     }
 
-    /// `ScreenGuidebook`: two pages of recipes with bookmark ribbons per section.
-    pub(super) fn guidebook(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>) {
+    pub(super) fn guidebook(
+        &mut self,
+        ui: &mut Ui<'_>,
+        ctx: &GuiContext<'_>,
+        out: &mut Vec<Action>,
+    ) {
         ui.world_scrim();
-        self.guide.tip = None;
-        if self.guide.cover {
-            self.guidebook_cover(ui, ctx);
-            if let Some(t) = self.guide.tip.take() {
-                ui.tooltip(&t.lines().map(str::to_owned).collect::<Vec<_>>());
-            }
-            return;
-        }
-        let book = RecipeBook::shared(&ctx.assets.registry);
-        let (lw, lh) = (ui.lw, ui.lh);
-        let cx = (lw / 2.0).floor();
-        let py = ((lh - PAGE_H) / 2.0).floor().max(0.0);
-        let left = [cx - PAGE_W, py];
-        let right = [cx, py];
-        // Bookmark ribbons on the left edge, tucked under the pages.
-        let selected = match (&self.guide.filter, self.guide.category) {
-            (Some(_), _) => 1,
-            (None, Category::Crafting) => 3,
-            (None, Category::Furnace) => 4,
-            (None, Category::Blast) => 5,
-            (None, Category::Trommel) => 6,
-        };
-        if let Some(i) = self.guide_ribbons(ui, ctx, left[0], py, selected) {
-            self.guide_select(i);
-        }
-        // Left page mirrored, right page as drawn in the sheet.
-        if let Some(uv) =
-            super::sheets::atlas().and_then(|a| a.uv("guidebook", [0.0, 0.0, PAGE_W, PAGE_H]))
-        {
-            ui.sprite_uv(
-                bta_render::UiSprite::TitleBackdrop,
-                [left[0], left[1], PAGE_W, PAGE_H],
-                [uv[2], uv[1], uv[0], uv[3]],
-                WHITE,
-            );
-            ui.sprite_uv(
-                bta_render::UiSprite::TitleBackdrop,
-                [right[0], right[1], PAGE_W, PAGE_H],
-                uv,
-                WHITE,
-            );
-        } else {
-            ui.panel([left[0], left[1], PAGE_W * 2.0, PAGE_H]);
-        }
-        let entries = self.guide_entries(&book);
-        let per = per_page(self.guide.category);
-        let pages = entries.len().div_ceil(per).max(1);
-        let spreads = pages.div_ceil(2);
-        if ui.input.scroll != 0.0 {
-            let d = -ui.input.scroll.signum() as isize;
-            self.guide.spread =
-                (self.guide.spread as isize + d).clamp(0, spreads as isize - 1) as usize;
-        }
-        self.guide.spread = self.guide.spread.min(spreads - 1);
-        let title = match &self.guide.filter {
-            Some((label, _)) => label.clone(),
-            None => self.guide.category.label().to_string(),
-        };
-        let title = ui.ellipsize(&title, PAGE_W - 24.0);
-        let tw = ui.width(&title);
-        ui.text_flat(
-            left[0] + (PAGE_W - tw) / 2.0,
-            py + 8.0,
-            &title,
-            CONTAINER_TEXT,
-        );
         let tick = self.gui_tick();
-        let mut hover: Option<(ItemStack, Option<String>)> = None;
-        for (side, origin) in [left, right].into_iter().enumerate() {
-            let page = self.guide.spread * 2 + side;
-            let label = format!("{}/{}", page + 1, pages);
-            let w = ui.width(&label);
-            ui.text_flat(
-                origin[0] + (PAGE_W - w) / 2.0,
-                origin[1] + PAGE_H - 14.0,
-                &label,
-                GRAY,
-            );
-            for k in 0..per {
-                let Some(&idx) = entries.get(page * per + k) else {
-                    break;
+        let book = RecipeBook::shared(&ctx.assets.registry);
+        self.guide.cycles.begin_frame(tick);
+        self.guide.tip = None;
+        if self.guide.all.is_none() || self.guide.cache_dir != ctx.assets.cache_dir {
+            self.guide.cache_dir = ctx.assets.cache_dir.clone();
+            self.guide.all = Some(Arc::new(Catalog::build(&book, ctx.assets, "", None)));
+            self.guide.rebuild(&book, ctx);
+        }
+        if let Some(query) = self.guide.pending_query.take() {
+            self.guide.search.set(query);
+            self.guide.rebuild(&book, ctx);
+            let view = self.guide.view();
+            if let Some(page) = view.starts[3..7].iter().flatten().next() {
+                self.guide.go(view.spread(*page));
+            }
+        }
+        let view = self.guide.view();
+        let last = view.spread(usize::MAX);
+        self.guide.spread = self.guide.spread.min(last);
+        let previous = self.guide.spread;
+        let arrows = !self.guide.search.focused || self.guide.search.query().is_empty();
+        let turn = if ui.input.scroll != 0. {
+            let count = match (ui.input.ctrl, ui.input.shift) {
+                (true, true) => 100,
+                (true, false) => 10,
+                _ => 1,
+            };
+            -ui.input.scroll.signum() as isize * count
+        } else if arrows {
+            match ui.input.key.as_deref() {
+                Some("ArrowLeft") => -1,
+                Some("ArrowRight") => 1,
+                _ => 0,
+            }
+        } else {
+            0
+        };
+        if turn != 0 {
+            self.guide
+                .go(previous.saturating_add_signed(turn).min(last));
+        }
+        let spread = self.guide.spread;
+        let right = spread * 2;
+        let left = right.checked_sub(1);
+        if right != 4 {
+            self.guide.search.focused = false;
+        }
+        let top = (ui.lh / 2.).floor() - 110.;
+        let center = (ui.lw / 2.).floor();
+        let x = center
+            - if spread == 0 || right >= view.pages.len() {
+                79.
+            } else {
+                158.
+            };
+        if let Some(section) = self.guide_ribbons(ui, ctx, x, top, &view)
+            && let Some(first) = view.starts[section]
+        {
+            self.guide.go(view.spread(first));
+        }
+        let mut hover = None;
+        for (side, idx) in [left, Some(right)].into_iter().enumerate() {
+            let Some(i) = idx else { continue };
+            let Some(page) = view.pages.get(i) else {
+                continue;
+            };
+            let px = x + if side == 1 && spread != 0 { PAGE_W } else { 0. };
+            let origin = [px, top];
+            let sprite = match page {
+                Page::Cover => "guide_cover",
+                Page::Mob(_) => "guide_mob",
+                _ => "guidebook",
+            };
+            ui.sheet(sprite, [0., 0., PAGE_W, PAGE_H], px, top);
+            match page {
+                Page::Cover => {
+                    let vx = px + 84. - (ui.width("8.0.1") / 2.).ceil();
+                    ui.text_flat(vx, top + 151., "8.0.1", [48, 38, 7, 255]);
+                    ui.text_flat(vx, top + 150., "8.0.1", [194, 155, 28, 255]);
+                }
+                Page::Index(start) => self.guide_index(ui, ctx, origin, *start),
+                Page::Search => {
+                    if self
+                        .guide
+                        .search
+                        .render(ui, ctx, origin, view.results, tick, &mut self.chat)
+                    {
+                        self.guide.rebuild(&book, ctx);
+                    }
+                }
+                Page::Recipes(_, rows) => {
+                    self.recipe_page(ui, ctx, origin, &book, rows, tick, &mut hover)
+                }
+                Page::Mob(m) => {
+                    if let Some(key) = mobs::draw(
+                        ui,
+                        ctx,
+                        origin,
+                        mobs::MOBS[*m],
+                        &mut self.guide.variants[*m],
+                    ) {
+                        out.push(Action::GuideSound(key));
+                    }
+                }
+            }
+            if i != 0 {
+                let number = i.to_string();
+                let xx = if side == 0 {
+                    px + 12.
+                } else {
+                    px + 146. - ui.width(&number).ceil()
                 };
-                let e = &book.entries[idx];
-                let x0 = origin[0] + 14.0;
-                let y0 = origin[1] + 22.0;
-                match e.category {
-                    Category::Crafting => {
-                        let y = y0 + k as f32 * 62.0;
-                        for (cell, choice) in e.grid.iter().enumerate() {
-                            let (sx, sy) =
-                                (x0 + (cell % 3) as f32 * 18.0, y + (cell / 3) as f32 * 18.0);
-                            let shown = choice.as_ref().and_then(|c| c.shown(tick));
-                            self.guide_slot(ui, ctx, [sx, sy], shown, &mut hover, choice.as_ref());
-                        }
-                        ui.sheet("guidebook", [234.0, 0.0, 22.0, 15.0], x0 + 60.0, y + 19.0);
-                        self.guide_slot(ui, ctx, [x0 + 92.0, y + 18.0], e.output, &mut hover, None);
-                        if !e.shaped {
-                            ui.text_flat(x0 + 58.0, y + 40.0, "Shapeless", GRAY);
-                        }
-                    }
-                    Category::Furnace | Category::Blast => {
-                        let y = y0 + k as f32 * 23.0;
-                        let input = e.inputs.first();
-                        self.guide_slot(
-                            ui,
-                            ctx,
-                            [x0, y],
-                            input.and_then(|c| c.shown(tick)),
-                            &mut hover,
-                            input,
-                        );
-                        ui.sheet("guidebook", [234.0, 0.0, 22.0, 15.0], x0 + 22.0, y + 1.0);
-                        self.guide_slot(ui, ctx, [x0 + 48.0, y], e.output, &mut hover, None);
-                        if let Some(o) = e.output {
-                            let name =
-                                ui.ellipsize(&stack_name(ctx.assets, o.id, o.meta), PAGE_W - 92.0);
-                            ui.text_flat(x0 + 68.0, y + 4.0, &name, CONTAINER_TEXT);
-                        }
-                    }
-                    Category::Trommel => {
-                        let input = e.inputs.first();
-                        self.guide_slot(
-                            ui,
-                            ctx,
-                            [x0, y0],
-                            input.and_then(|c| c.shown(tick)),
-                            &mut hover,
-                            input,
-                        );
-                        if let Some(s) = input.and_then(|c| c.shown(tick)) {
-                            let name =
-                                ui.ellipsize(&stack_name(ctx.assets, s.id, s.meta), PAGE_W - 50.0);
-                            ui.text_flat(x0 + 22.0, y0 + 4.0, &name, CONTAINER_TEXT);
-                        }
-                        let total: f64 = e.weighted.iter().map(|w| w.weight).sum();
-                        for (j, w) in e.weighted.iter().enumerate().take(9) {
-                            let y = y0 + 24.0 + j as f32 * 19.0;
-                            self.guide_slot(ui, ctx, [x0, y], Some(w.stack), &mut hover, None);
-                            let pct = if total > 0.0 {
-                                w.weight / total * 100.0
-                            } else {
-                                0.0
-                            };
-                            let n = if w.min == w.max {
-                                format!("x{}", w.min)
-                            } else {
-                                format!("x{}-{}", w.min, w.max)
-                            };
-                            ui.text_flat(
-                                x0 + 22.0,
-                                y + 4.0,
-                                &format!("{pct:.1}% {n}"),
-                                CONTAINER_TEXT,
-                            );
+                ui.text_flat(xx, top + 200., &number, [0, 0, 0, 255]);
+                let key = format!("guidebook.section.{}", SECTIONS[page.section()]);
+                let title = ctx.assets.lang.translate(&key);
+                ui.text_flat(
+                    super::widgets::centered_left(px + 79., ui.width(title)),
+                    top + 200.,
+                    title,
+                    [128, 128, 128, 255],
+                );
+            }
+            if (side == 0 && spread > 0) || (side == 1 && spread < last) {
+                let xx = if side == 0 { px } else { px + 134. };
+                for (yy, u) in [(top, 0.), (top + 196., 48.)] {
+                    if ui.hovered([xx, yy, 24., 24.]) {
+                        ui.sheet("guidebook", [u + side as f32 * 24., 220., 24., 24.], xx, yy);
+                        if !ui.consumed
+                            && (ui.input.pressed
+                                || ui.input.right_pressed
+                                || ui.input.middle_pressed)
+                        {
+                            ui.consumed = true;
+                            self.guide
+                                .go(if side == 0 { spread - 1 } else { spread + 1 });
                         }
                     }
                 }
             }
         }
-        // Page turns and back.
-        let prev = [left[0] + 8.0, py + PAGE_H - 26.0, 20.0, 20.0];
-        let next = [right[0] + PAGE_W - 28.0, py + PAGE_H - 26.0, 20.0, 20.0];
-        if self.guide.spread > 0 {
-            let src = if ui.hovered(prev) {
-                [76.0, 224.0, 20.0, 20.0]
-            } else {
-                [0.0, 220.0, 20.0, 20.0]
-            };
-            if !ui.sheet("guidebook", src, prev[0], prev[1]) {
-                ui.centered(prev[0] + 10.0, prev[1] + 6.0, "<", CONTAINER_TEXT);
-            }
-            if ui.input.pressed && ui.hovered(prev) {
-                ui.consumed = true;
-                self.guide.spread -= 1;
-            }
+        if previous != self.guide.spread
+            && (ui.input.scroll != 0.
+                || ui.input.pressed
+                || ui.input.right_pressed
+                || ui.input.middle_pressed)
+        {
+            out.push(Action::GuideSound("random.page"));
         }
-        if self.guide.spread + 1 < spreads {
-            let src = if ui.hovered(next) {
-                [48.0, 224.0, 20.0, 20.0]
-            } else {
-                [28.0, 220.0, 20.0, 20.0]
-            };
-            if !ui.sheet("guidebook", src, next[0], next[1]) {
-                ui.centered(next[0] + 10.0, next[1] + 6.0, ">", CONTAINER_TEXT);
-            }
-            if ui.input.pressed && ui.hovered(next) {
-                ui.consumed = true;
-                self.guide.spread += 1;
-            }
-        }
-        if !self.guide.history.is_empty() {
-            let back = [left[0] + 34.0, py + PAGE_H - 24.0, 40.0, 14.0];
-            if (ui.button(back, "Back", true) || ui.input.backspace)
-                && let Some((c, s, f)) = self.guide.history.pop()
-            {
-                {
-                    self.guide.category = c;
-                    self.guide.spread = s;
-                    self.guide.filter = f;
-                }
-            }
-        }
-        // Click-to-jump: left = how to make it, right = what it is used in.
         if let Some((stack, extra)) = hover {
-            let name = stack_name(ctx.assets, stack.id, stack.meta);
-            let made = book.producing(stack.id).to_vec();
-            let used = book.using(stack.id).to_vec();
+            let name = stack_name(ctx.assets, stack);
             let mut lines = vec![name.clone()];
-            if let Some(e) = extra {
-                lines.push(e);
-            }
-            if !made.is_empty() {
-                lines.push(format!("Click: {} recipe(s)", made.len()));
-            }
-            if !used.is_empty() {
-                lines.push(format!("Right-click: {} use(s)", used.len()));
-            }
+            lines.extend(extra);
             ui.tooltip(&lines);
-            if ui.input.pressed && !ui.consumed && !made.is_empty() {
+            if !ui.consumed && (ui.input.pressed || ui.input.right_pressed) {
+                self.guide_lookup(name, ui.input.right_pressed);
                 ui.consumed = true;
-                self.guide_jump(&book, format!("Recipes for {name}"), made);
-            } else if ui.input.right_pressed && !used.is_empty() {
-                self.guide_jump(&book, format!("Uses of {name}"), used);
             }
         } else if let Some(t) = self.guide.tip.take() {
-            ui.tooltip(&t.lines().map(str::to_owned).collect::<Vec<_>>());
+            ui.tooltip(&[t]);
         }
-    }
-
-    /// `KEY_SHOW_RECIPE` (`R`) / `KEY_SHOW_USAGE` (`U`) on an item: open the
-    /// guidebook on its recipes or uses. Returns false when there are none.
-    pub(crate) fn guide_lookup(
-        &mut self,
-        ctx_reg: &bta_core::registry::RegistryBundle,
-        name: String,
-        id: u16,
-        usage: bool,
-    ) -> bool {
-        let book = RecipeBook::shared(ctx_reg);
-        let list = if usage {
-            book.using(id).to_vec()
-        } else {
-            book.producing(id).to_vec()
-        };
-        if list.is_empty() {
-            return false;
-        }
-        self.guide.cover = false;
-        self.guide.filter = None;
-        self.guide.history.clear();
-        let label = if usage {
-            format!("Uses of {name}")
-        } else {
-            format!("Recipes for {name}")
-        };
-        self.guide_jump(&book, label, list);
-        if self.top() != Some(&Screen::Guidebook) {
-            self.push(Screen::Guidebook);
-        }
-        true
     }
 
     fn guide_slot(
@@ -519,7 +446,7 @@ impl GuiState {
                 ui.text(x + 17.0 - ui.width(&count), y + 9.0, &count, WHITE);
             }
             if ui.hovered([x - 1.0, y - 1.0, 18.0, 18.0]) {
-                let name = stack_name(ctx.assets, it.id, it.meta);
+                let name = stack_name(ctx.assets, it);
                 let masked: String = name
                     .chars()
                     .map(|c| if c.is_alphanumeric() { '?' } else { c })
@@ -547,41 +474,29 @@ impl GuiState {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use bta_world::{Sim, World, WorldType};
-
     #[test]
-    fn r_and_u_open_the_guidebook_on_recipes_and_uses() {
-        let sim = Sim::new(World::new(1, WorldType::Empty)).unwrap();
-        let reg = &sim.registry;
-        let book = RecipeBook::shared(reg);
-        // `R` with no hovered item: the front cover.
-        let mut g = GuiState::default();
-        g.open_guidebook_cover();
-        assert_eq!(g.top(), Some(&Screen::Guidebook));
-        assert!(g.guide.cover && g.guide.filter.is_none());
-        // Items with no recipe / no use: nothing opens.
-        let mut g = GuiState::default();
-        assert!(!g.guide_lookup(reg, "Nothing".into(), u16::MAX, false));
-        assert!(!g.guide_lookup(reg, "Nothing".into(), u16::MAX, true));
-        assert!(g.in_game());
-        let Some(made) = (1..u16::MAX).find(|&id| !book.producing(id).is_empty()) else {
-            return; // registry without recipes
-        };
-        let used = (1..u16::MAX)
-            .find(|&id| !book.using(id).is_empty())
-            .unwrap();
-        // `R` on an item: "Recipes for X".
-        assert!(g.guide_lookup(reg, "Made".into(), made, false));
-        assert_eq!(g.top(), Some(&Screen::Guidebook));
-        assert!(!g.guide.cover);
-        let (label, list) = g.guide.filter.clone().unwrap();
-        assert_eq!(label, "Recipes for Made");
-        assert_eq!(list, book.producing(made));
-        // `U` from inside the open book: "Uses of X", without stacking a second book.
-        assert!(g.guide_lookup(reg, "Used".into(), used, true));
-        assert_eq!(g.stack, vec![Screen::Guidebook]);
-        let (label, list) = g.guide.filter.clone().unwrap();
-        assert_eq!(label, "Uses of Used");
-        assert_eq!(list, book.using(used));
+    fn lookup_keeps_exact_item_names_even_when_no_recipe_matches() {
+        let mut gui = GuiState::default();
+        gui.open_guidebook_cover();
+        assert_eq!(gui.guide.spread, 0);
+        gui.guide_lookup("Red Wool".into(), false);
+        assert_eq!(gui.guide.pending_query.as_deref(), Some("r:Red Wool!"));
+        gui.guide_lookup("Nothing".into(), true);
+        assert_eq!(gui.guide.pending_query.as_deref(), Some("u:Nothing!"));
+        assert_eq!(gui.stack, vec![Screen::Guidebook]);
+    }
+    #[test]
+    fn page_history_tracks_both_directions_and_discards_the_forward_branch() {
+        let mut g = GuideState::default();
+        g.go(2);
+        g.go(13);
+        g.history(false);
+        assert_eq!(g.spread, 2);
+        g.history(true);
+        assert_eq!(g.spread, 13);
+        g.history(false);
+        g.go(4);
+        g.history(true);
+        assert_eq!(g.spread, 4);
     }
 }

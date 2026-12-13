@@ -61,12 +61,17 @@ struct BonePose {
     if (pose.flags.x & SCREEN) != 0u {
         n.y = -n.y;
     }
+    // Guidebook depth is reflected for SCREEN. Keep Java's normal for lighting.
+    if (pose.flags.x & 0x10000u) != 0u {
+        n.z = -n.z;
+    }
     let key = normalize(vec3f(0.2, 1., -0.7));
     let fill = normalize(vec3f(-0.2, 1., 0.7));
     let shade = min(1., 0.5 + 0.5 * (max(0., dot(n, key)) + max(0., dot(n, fill))));
     let flags = (pose.flags.x & 0xffffu) | (u32(round(255. * shade)) << 16u);
     let tint = unpack4x8unorm(pose.flags.y);
-    return Overlay(overlay_position(world, flags), tint, uv, layer, flags, world.xyz - g.camera_distance.xyz, unpack4x8unorm(pose.flags.z).rgb);
+    let skin_tint = unpack4x8unorm(pose.flags.z).rgb * bitcast<f32>(pose.flags.w);
+    return Overlay(overlay_position(world, flags), tint, uv, layer, flags, world.xyz - g.camera_distance.xyz, skin_tint);
 }
 
 fn shade_overlay(i: Overlay, blend: bool) -> vec4f {

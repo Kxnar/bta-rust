@@ -18,11 +18,26 @@ impl ItemStack {
             self.meta = (self.meta & 127) | item_color.map_or(0, |v| (i16::from(v & 15) + 1) << 7);
         }
     }
-    pub(crate) fn brush_color(self) -> Option<u8> {
+    pub fn brush_color(self) -> Option<u8> {
         let encoded = self.meta >> 7;
         (self.id == crate::ids::PAINTBRUSH && (1..=16).contains(&encoded))
             .then(|| (encoded - 1) as u8)
     }
+    /// ItemFlag checks for painted pixels and inserted dyes separately.
+    pub fn flag_contents(self) -> (bool, bool) {
+        use bta_core::nbt::NbtTag as Tag;
+        if self.id != 16526 {
+            return (false, false);
+        }
+        let data = self.data.get();
+        let Some(Tag::Compound(flag)) = data.get("FlagData") else {
+            return (false, false);
+        };
+        let drawn = matches!(flag.get("Colors"), Some(Tag::ByteArray(bytes)) if bytes.iter().any(|&v| v != 0));
+        let dyes = matches!(flag.get("Items"), Some(Tag::List {items,..}) if !items.is_empty());
+        (drawn, dyes)
+    }
+
     /// Native item stack limit, including ItemBucket's single filled bucket limit.
     pub fn max_stack_size(self, reg: &RegistryBundle) -> u16 {
         if self.bucket_contents().is_some() {
@@ -67,6 +82,8 @@ pub(crate) fn placed_block(reg: &RegistryBundle, id: u16) -> Option<u16> {
         crate::ids::BASKET_ITEM => Some(crate::ids::BASKET),
         crate::ids::DUST_REDSTONE => Some(crate::ids::REDSTONE_WIRE),
         16451 => Some(710),
+        16543..=16548 => Some(1010 + (id - 16543) * 2),
+        16571..=16574 => Some(1075 + (id - 16571) * 2),
         16483 => Some(610),
         16531 => Some(611),
         16484 => Some(crate::ids::REPEATER_IDLE),
@@ -636,6 +653,40 @@ pub(crate) fn attack_tool_wear(id: u16) -> Option<(i16, i32)> {
     Some((wear, i32::from(tool.durability)))
 }
 
+/// Player.getAcidMeltDamage and ItemStack.damageItem. Return a broken item ID.
+pub(crate) fn corrode(slot: &mut Option<ItemStack>, tier: u8, durability: i32) -> Option<u16> {
+    let stack = slot.as_mut()?;
+    if durability <= 0 {
+        return None;
+    }
+    let base = (f64::from(durability).sqrt() / 10.).ceil() as f32;
+    let progress = f32::from(tier - 1) / 9.;
+    let curve = (f64::from(progress) * f64::from(progress)) as f32;
+    let wear = (base * (1. + curve * 5.)).ceil() as i32;
+    let damage = i32::from(stack.meta) + wear;
+    if damage <= durability {
+        stack.meta = damage as i16;
+        return None;
+    }
+    let id = stack.id;
+    stack.meta = 0;
+    consume(slot, 1);
+    Some(id)
+}
+
+pub(crate) fn corrode_tool(
+    slot: &mut Option<ItemStack>,
+    tier: u8,
+    reg: &RegistryBundle,
+) -> Option<u16> {
+    let id = slot.as_ref()?.id;
+    let tool = mining_tool(id)?;
+    let durability = reg
+        .item_props(id)
+        .map_or(i32::from(tool.durability), |p| p.max_damage);
+    corrode(slot, tier, durability)
+}
+
 fn can_shear(reg: &RegistryBundle, block: u16) -> bool {
     reg.block_props(block).map_or(
         matches!(block, 110 | 230..=231 | 290..=300 | 320..=324 | 330..=335 | COBWEB | 721 | 750 | 825 | 891 | 910 | 1030..=1031),
@@ -923,7 +974,7 @@ fn boulder_drops(block: u16, rng: &mut bta_core::rng::JavaRandom) -> [Option<Ite
     ]
 }
 
-fn block_drop(
+pub(crate) fn block_drop(
     reg: &RegistryBundle,
     block: u16,
     data: u8,
@@ -941,10 +992,19 @@ fn block_drop(
             }
             block
         }
-        51 | 81 | 110 | MUD | MUD_BAKED => {
+        81 => {
+            meta = i16::from(data & 15);
+            block
+        }
+        91 | 472 | 493 | 573 | 683 => {
+            meta = i16::from(data & 0xf0);
+            block
+        }
+        51 | 110 | MUD | MUD_BAKED => {
             meta = i16::from(data);
             block
         }
+        522 | 525 => *[520, 521, 524].get(usize::from((data >> 3) & 3))?,
         111 => 16534,
         REDSTONE_WIRE => DUST_REDSTONE,
         REDSTONE_TORCH_IDLE => REDSTONE_TORCH_ACTIVE,
@@ -981,6 +1041,7 @@ fn block_drop(
         }
         691 => 16530,
         710..=711 => 16451,
+        712 => 16526,
         713..=714 => {
             meta = 15 - i16::from(data >> 4);
             16549
@@ -1042,6 +1103,11 @@ fn block_drop(
             meta = i16::from(data & 0xf0);
             block
         }
+        _ if crate::block_props::is_stairs(block) => {
+            meta = i16::from(data & 0xf0);
+            block
+        }
+        390..=394 | 400..=404 if silk_touch => crate::redstone::unlit_ore_id(block),
         _ if silk_touch => block,
         700 if data & 15 != 0 => MUD,
         700 => DIRT,
@@ -1078,7 +1144,6 @@ fn block_drop(
             meta = 4;
             DYE
         }
-        390..=394 | 400..=404 if silk_touch => crate::redstone::unlit_ore_id(block),
         390..=394 | 400..=404 => {
             count = 4 + rng.next_int_bounded(2) as u16;
             DUST_REDSTONE
@@ -1109,10 +1174,12 @@ fn block_drop(
 
 pub(crate) fn pick_block_stack(registry: &RegistryBundle, id: u16, meta: u8) -> Option<ItemStack> {
     use crate::ids::*;
-    if id == AIR {
-        return None;
-    }
     let item = match id {
+        AIR | FLUID_WATER_FLOWING | FLUID_WATER_STILL | FLUID_LAVA_FLOWING | FLUID_LAVA_STILL
+        | FLUID_ACID_FLOWING | FLUID_ACID_STILL | FIRE | FIRE_COLD | FIRE_SULFURIC
+        | PORTAL_NETHER | 831 | MOB_SPAWNER | 523 => return None,
+        330..=335 => ItemStack::new(id, 1),
+        874 => ItemStack::new(16519, 1),
         CAKE => ItemStack::new(FOOD_CAKE, 1),
         PUMPKIN_PIE => ItemStack::new(FOOD_PUMPKIN_PIE, 1),
         _ => block_drop(

@@ -20,9 +20,47 @@ pub(crate) enum StatsTab {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct StatsState {
     pub(crate) tab: StatsTab,
-    pub(crate) scroll: f32,
-    /// Sort column (0..3) and descending flag for the item lists.
-    pub(crate) sort: Option<(usize, bool)>,
+    scroll: [f32; 3],
+    blocks: ListSort,
+    items: ListSort,
+}
+
+type StatRow = (u16, [Option<i64>; 3]);
+
+#[derive(Clone, Debug, Default)]
+struct ListSort {
+    column: Option<usize>,
+    ascending: bool,
+    pressed: Option<usize>,
+}
+
+impl ListSort {
+    fn click(&mut self, column: usize) {
+        self.pressed = Some(column);
+        if self.column != Some(column) {
+            self.column = Some(column);
+            self.ascending = false;
+        } else if !self.ascending {
+            self.ascending = true;
+        } else {
+            self.column = None;
+        }
+    }
+
+    fn apply(&self, rows: &mut [StatRow]) {
+        // Missing StatItem definitions come last in both directions. Ties
+        // and the third (unsorted) mode use ascending numeric item ID.
+        rows.sort_unstable_by(|(a, left), (b, right)| {
+            let Some(c) = self.column else {
+                return a.cmp(b);
+            };
+            match (left[c], right[c]) {
+                (Some(x), Some(y)) if self.ascending => x.cmp(&y),
+                _ => right[c].cmp(&left[c]),
+            }
+            .then_with(|| a.cmp(b))
+        });
+    }
 }
 
 /// `StatList.generalStats` order: `(lang key, unit)`.
@@ -64,7 +102,16 @@ pub(crate) enum Unit {
 /// Format a stat value like the Java stat types.
 pub(crate) fn format_stat(v: i64, unit: Unit) -> String {
     match unit {
-        Unit::Count => v.to_string(),
+        Unit::Count => {
+            // Stat.numberFormat is NumberFormat.getIntegerInstance(Locale.US).
+            let mut digits = v.to_string();
+            let mut at = digits.len();
+            while at > 3 + usize::from(v < 0) {
+                at -= 3;
+                digits.insert(at, ',');
+            }
+            digits
+        }
         Unit::Time => {
             let s = v as f64 / 20.0;
             let m = s / 60.0;
@@ -112,19 +159,17 @@ fn general_value(
         .sum()
 }
 
-/// Item ids with any `(crafted, used, mined/depleted)` counts for a tab.
+/// A registered stat with no counter reads as zero. Only a missing
+/// stat definition produces a dash. Each list needs its primary stat.
 fn item_rows(
     ctx: &GuiContext<'_>,
     stats: &std::collections::BTreeMap<String, i64>,
     blocks: bool,
-) -> Vec<(u16, [i64; 3])> {
-    let mut rows: std::collections::BTreeMap<u16, [i64; 3]> = Default::default();
+) -> Vec<StatRow> {
+    let mut rows = std::collections::BTreeMap::new();
     for s in &ctx.assets.registry.stats {
         let Some(id) = s.item_id else { continue };
-        let Some(&v) = stats.get(&s.key) else {
-            continue;
-        };
-        if v == 0 || (id < 16384) != blocks {
+        if (id < 16384) != blocks {
             continue;
         }
         let col = match (blocks, s.name_key.as_str()) {
@@ -133,9 +178,15 @@ fn item_rows(
             (true, "stat.mineBlock") | (false, "stat.useItem") => 2,
             _ => continue,
         };
-        rows.entry(id).or_default()[col] += v;
+        rows.entry(id).or_insert([None; 3])[col] = Some(stats.get(&s.key).copied().unwrap_or(0));
     }
-    rows.into_iter().collect()
+    rows.into_iter()
+        .filter(|(_, v)| v[2].is_some() && v.iter().flatten().any(|&n| n > 0))
+        .collect()
+}
+
+fn stat_value(value: Option<i64>) -> String {
+    value.map_or_else(|| "-".into(), |n| format_stat(n, Unit::Count))
 }
 
 impl GuiState {
@@ -157,25 +208,32 @@ impl GuiState {
         ui.gradient([0.0, bottom - 4.0, lw, 4.0], [0, 0, 0, 0], [0, 0, 0, 255]);
         ui.centered(cx, 20.0, "Statistics", WHITE);
         let stats = self.achievements.stats.clone();
-        let blocks = item_rows(ctx, &stats, true);
-        let items = item_rows(ctx, &stats, false);
-        let (rows_h, content) = match self.stats.tab {
-            StatsTab::General => (10.0, GENERAL_STATS.len() as f32 * 10.0 + 4.0),
-            StatsTab::Blocks => (20.0, 20.0 + blocks.len() as f32 * 20.0 + 4.0),
-            StatsTab::Items => (20.0, 20.0 + items.len() as f32 * 20.0 + 4.0),
+        let mut blocks = item_rows(ctx, &stats, true);
+        let mut items = item_rows(ctx, &stats, false);
+        let content = match self.stats.tab {
+            StatsTab::General => GENERAL_STATS.len() as f32 * 10.,
+            StatsTab::Blocks => 20. + blocks.len() as f32 * 20.,
+            StatsTab::Items => 20. + items.len() as f32 * 20.,
         };
         let view = bottom - top;
-        let max = (content + 1.0 - view).max(0.0);
-        let area = [0.0, top, lw, view];
-        if ui.hovered(area) && ui.input.scroll != 0.0 {
-            self.stats.scroll = (self.stats.scroll - ui.input.scroll * rows_h).clamp(0.0, max);
+        let max = content - (view - 4.);
+        let scroll = &mut self.stats.scroll[self.stats.tab as usize];
+        if ui.hovered([0., top, lw, view]) {
+            *scroll -= ui.input.scroll * 20.;
         }
-        self.stats.scroll = self.stats.scroll.clamp(0.0, max);
+        // ScrolledSelectionList.capYPosition centers short lists.
+        *scroll = if max < 0. {
+            (max / 2.).trunc()
+        } else {
+            scroll.clamp(0., max)
+        };
+        let scroll = scroll.trunc();
+        let mut tooltip = None;
         // Measured on the Java `stats_screen` capture: labels at `cx - 106`, values
         // right-aligned to `cx + 107`, 10 px General rows from `top + 5`.
         let x0 = cx - 106.0;
         let right = cx + 107.0;
-        let y0 = top + 5.0 - self.stats.scroll;
+        let y0 = top + 5.0 - scroll;
         match self.stats.tab {
             StatsTab::General => {
                 for (i, (key, unit)) in GENERAL_STATS.iter().enumerate() {
@@ -192,69 +250,102 @@ impl GuiState {
                 }
             }
             StatsTab::Blocks | StatsTab::Items => {
-                let list = if self.stats.tab == StatsTab::Blocks {
-                    &blocks
+                let (list, sort, icons) = if self.stats.tab == StatsTab::Blocks {
+                    (
+                        &mut blocks,
+                        &mut self.stats.blocks,
+                        ["crafted", "used", "mined"],
+                    )
                 } else {
-                    &items
+                    (
+                        &mut items,
+                        &mut self.stats.items,
+                        ["depleted", "crafted", "used"],
+                    )
                 };
-                let icons: [&str; 3] = if self.stats.tab == StatsTab::Blocks {
-                    ["crafted", "used", "mined"]
-                } else {
-                    ["depleted", "crafted", "used"]
-                };
-                let cols = [x0 + 115.0, x0 + 165.0, x0 + 215.0];
-                let hy = y0 - 4.0;
-                for (k, name) in icons.iter().enumerate() {
-                    let hx = cols[k] - 36.0;
-                    if hy >= top - 2.0 {
-                        let slot = if self.stats.sort.is_some_and(|(c, _)| c == k) {
-                            "gui/sprites/screen/stats/slot_raised.png"
-                        } else {
-                            "gui/sprites/screen/stats/slot.png"
-                        };
-                        for rel in [
-                            slot.to_string(),
-                            format!("gui/sprites/screen/stats/{name}.png"),
-                        ] {
-                            if let Some(s) = sheets::pixel_sprite(ctx.assets, &rel) {
-                                ui.pixel_sprite(&s, hx, hy, 1.0);
-                            }
-                        }
-                        let r = [hx, hy, 18.0, 18.0];
-                        if ui.hovered(r) && ui.input.pressed && !ui.consumed {
-                            ui.consumed = true;
-                            ui.clicks += 1;
-                            self.stats.sort = match self.stats.sort {
-                                Some((c, desc)) if c == k => Some((k, !desc)),
-                                _ => Some((k, true)),
-                            };
-                        }
+                let left = cx - 108.;
+                let cols = [left + 115., left + 165., left + 215.];
+                let header = top + 4. - scroll;
+                let first_row = header + 20.;
+                let [mx, my] = ui.mouse;
+                let inside = (top..=bottom).contains(&my);
+                if !ui.input.down {
+                    sort.pressed = None;
+                }
+                if inside && my < first_row && ui.input.pressed && !ui.consumed {
+                    // clickedHeader uses the list hitbox, two pixels left of the drawing origin.
+                    if let Some(k) = cols
+                        .iter()
+                        .position(|&end| (end - 38. ..end - 2.).contains(&mx))
+                    {
+                        sort.click(k);
+                        ui.consumed = true;
+                        ui.clicks += 1;
                     }
                 }
-                let mut list = list.clone();
-                if let Some((c, desc)) = self.stats.sort {
-                    list.sort_by_key(|(_, v)| if desc { -v[c] } else { v[c] });
+                sort.apply(list);
+                let hovered_row = (inside && my >= first_row)
+                    .then(|| ((my - first_row) / 20.) as usize)
+                    .filter(|&i| i < list.len());
+                for (k, name) in icons.iter().enumerate() {
+                    let end = cols[k];
+                    let pressed = sort.pressed == Some(k);
+                    let offset = if pressed { 1. } else { 0. };
+                    let slot = if pressed { "slot" } else { "slot_raised" };
+                    let arrow = if sort.ascending {
+                        "arrow_up"
+                    } else {
+                        "arrow_down"
+                    };
+                    for (sprite, x, y) in [
+                        (slot, end - 18. + offset, header + 1. + offset),
+                        (*name, end - 18. + offset, header + 1. + offset),
+                        (arrow, end - 36., header + 1.),
+                    ] {
+                        if sprite == arrow && sort.column != Some(k) {
+                            continue;
+                        }
+                        if let Some(s) = sheets::pixel_sprite(
+                            ctx.assets,
+                            &format!("gui/sprites/screen/stats/{sprite}.png"),
+                        ) {
+                            for &(rx, ry, len, color) in &s.runs {
+                                ui.fill_clipped(
+                                    [x + f32::from(rx), y + f32::from(ry), f32::from(len), 1.],
+                                    color,
+                                    [top, bottom],
+                                );
+                            }
+                        }
+                    }
+                    if inside && hovered_row.is_none() && (end - 18. ..=end).contains(&mx) {
+                        tooltip = Some(format!("stat.{name}"));
+                    }
                 }
                 for (i, (id, vals)) in list.iter().enumerate() {
-                    let y = y0 + 20.0 + i as f32 * 20.0;
-                    if y < top || y + 18.0 > bottom {
+                    let y = first_row + i as f32 * 20.;
+                    if hovered_row == Some(i) && (left + 40. ..=left + 60.).contains(&mx) {
+                        tooltip = ctx
+                            .assets
+                            .registry
+                            .items
+                            .iter()
+                            .find(|item| item.id == *id)
+                            .map(|item| format!("{}.name", item.translation_key));
+                    }
+                    if y + 1. < top || y + 19. > bottom {
                         continue;
                     }
                     if let Some(s) =
                         sheets::pixel_sprite(ctx.assets, "gui/sprites/screen/stats/slot.png")
                     {
-                        ui.pixel_sprite(&s, x0, y, 1.0);
+                        ui.pixel_sprite(&s, left + 41., y + 1., 1.);
                     }
-                    draw_item_icon(ui, ctx, ItemStack::new(*id, 1), x0 + 1.0, y + 1.0, 16.0);
+                    draw_item_icon(ui, ctx, ItemStack::new(*id, 1), left + 42., y + 2., 16.);
                     let c = if i % 2 == 0 { WHITE } else { ROW_GRAY };
                     for (k, v) in vals.iter().enumerate() {
-                        let t = if *v == 0 {
-                            "-".to_string()
-                        } else {
-                            v.to_string()
-                        };
-                        let w = ui.width(&t);
-                        ui.text(cols[k] - w, y + 5.0, &t, c);
+                        let t = stat_value(*v);
+                        ui.text(cols[k] - ui.width(&t).ceil(), y + 5., &t, c);
                     }
                 }
             }
@@ -268,13 +359,16 @@ impl GuiState {
             view
         };
         let ty = if max > 0.0 {
-            top + (view - th) * self.stats.scroll / max
+            top + (view - th) * scroll / max
         } else {
             top
         };
         ui.fill([sx, ty, 6.0, th], [128, 128, 128, 255]);
         ui.fill([sx, ty, 5.0, th - 1.0], [192, 192, 192, 255]);
 
+        if let Some(key) = tooltip {
+            ui.item_tooltip(ctx.assets.lang.translate(&key).trim(), 8., -8.);
+        }
         let by = lh - 52.0;
         let tabs = [
             (StatsTab::General, "General", true),
@@ -285,7 +379,6 @@ impl GuiState {
             let r = [cx - 154.0 + 108.0 * i as f32, by, 100.0, 20.0];
             if ui.button(r, label, enabled) && self.stats.tab != tab {
                 self.stats.tab = tab;
-                self.stats.scroll = 0.0;
             }
         }
         if ui.button([cx + 4.0, lh - 28.0, 150.0, 20.0], "Done", true) {
@@ -374,6 +467,34 @@ mod tests {
         let leaving = music_toast_slide(5.8).unwrap();
         assert!(0.0 < leaving && leaving < 1.0);
         assert_eq!(music_toast_slide(MUSIC_TOAST_SECONDS + 1.01), None);
+    }
+
+    #[test]
+    fn item_sort_matches_screen_stats_and_leaves_blocks_independent() {
+        let mut state = StatsState::default();
+        let mut rows = [
+            (16384, [Some(0), Some(0), Some(2)]),
+            (16385, [Some(3), Some(0), Some(5)]),
+            (16479, [None, Some(0), Some(2)]),
+        ];
+        state.blocks.click(1);
+        for (column, expected) in [
+            (0, [16385, 16384, 16479]),
+            (0, [16384, 16385, 16479]),
+            (0, [16384, 16385, 16479]),
+            (2, [16385, 16384, 16479]),
+            (2, [16384, 16479, 16385]),
+            (2, [16384, 16385, 16479]),
+        ] {
+            state.items.click(column);
+            state.items.apply(&mut rows);
+            assert_eq!(rows.map(|r| r.0), expected);
+        }
+        assert_eq!(state.items.column, None);
+        assert_eq!(state.blocks.column, Some(1));
+        assert_eq!(stat_value(None), "-");
+        assert_eq!(stat_value(Some(0)), "0");
+        assert_eq!(stat_value(Some(1111)), "1,111");
     }
 
     #[test]

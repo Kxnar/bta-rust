@@ -10,26 +10,12 @@ impl Entities {
             .insert("BtaRustBounceFuse".into(), Tag::Byte(50));
         id
     }
-    pub(crate) fn reel_bobber(&mut self, player: DVec3) -> bool {
-        let Some(i) = self.extra.iter().position(|e| {
-            e.state.kind == WorldEntityKind::FishingBobber
-                && e.original.get("BtaRustOwner") == Some(&Tag::Long(0))
-        }) else {
-            return false;
-        };
-        let e = self.extra.remove(i);
-        if matches!(e.original.get("Catchable"),Some(Tag::Short(n)) if *n>0) {
-            let d = player - e.state.position;
-            self.spawn(
-                EntityKind::Dropped(ItemStack::new(crate::ids::FOOD_FISH_RAW, 1)),
-                e.state.position,
-                d * 0.1 + DVec3::Y * d.length().sqrt() * 0.08,
-            );
-        }
-        true
-    }
 }
 impl Entity<WorldEntityKind> {
+    pub(in crate::entities) fn snowball_damage(&self) -> i32 {
+        i32::from(self.original.get("BtaRustGravel") == Some(&Tag::Byte(1)))
+    }
+
     fn arrow_impact_sound(&mut self, position: DVec3) -> EntitySound {
         EntitySound {
             key: "random.drr",
@@ -65,6 +51,22 @@ pub(super) fn tick_projectile(
     use WorldEntityKind::*;
     let kind = e.state.kind;
     let p = e.state.position;
+    if kind == Fireball {
+        use crate::sim::{ParticleEvent, ParticleKind};
+        // ProjectileFireball.tick emits twice before Projectile.tick. Its
+        // afterTick callback still runs when onHit has removed the entity.
+        let velocity = e.velocity * 0.05 - DVec3::Y * 0.1;
+        for position in [p, p + e.velocity * 0.5] {
+            effects.particles.push(ParticleEvent {
+                position,
+                kind: ParticleKind::VentFlame { velocity },
+            });
+        }
+        effects.particles.push(ParticleEvent {
+            position: p + e.velocity,
+            kind: ParticleKind::LargeSmoke,
+        });
+    }
     let arrow = matches!(kind, Arrow | FlamingArrow | GoldenArrow | PurpleArrow);
     if arrow {
         if let Some(Tag::Byte(shake)) = e.original.get_mut("shake") {
@@ -75,6 +77,13 @@ pub(super) fn tick_projectile(
             return e.age < 1200;
         }
     }
+    let owner_species = |owner: Option<u64>| {
+        let id = owner?;
+        targets
+            .iter()
+            .find(|(i, _, _)| *i == id)
+            .map(|(_, species, _)| *species)
+    };
     let bouncy = kind == Cannonball && e.original.contains_key("BtaRustBounceFuse");
     if bouncy && let Some(Tag::Byte(fuse)) = e.original.get_mut("BtaRustBounceFuse") {
         if *fuse <= 0 {
@@ -83,7 +92,7 @@ pub(super) fn tick_projectile(
                 _ => None,
             };
             let blast = crate::entities::Blast {
-                source: crate::entities::BlastSource::of_owner(owner),
+                source: crate::entities::BlastSource::of_owner(owner, owner_species(owner)),
                 flaming: false,
             };
             effects.blasts.push((p + DVec3::Y * 0.25, 1.5, blast));
@@ -129,12 +138,34 @@ pub(super) fn tick_projectile(
         FlamingArrow => 6,
         GoldenArrow | PurpleArrow => 2,
         Pebble => 1,
+        Snowball => e.snowball_damage(),
         _ => 0,
     };
     let strike =
         if let Some(distance) = player_hit.filter(|d| actor.is_none_or(|(a, _, _)| *d <= a)) {
             let before = player.health;
-            let accepted = player.damage(damage);
+            // ProjectileArrow passes the owner to hurt, or itself if ownerless.
+            let attacker = match owner {
+                Some(0) => Some("minecraft:player"),
+                Some(_) => owner_species(owner).map(MobSpecies::key),
+                None if arrow => Some(kind.key()),
+                None => None,
+            };
+            if let Some(key) = attacker {
+                player.note_attacker(key, damage);
+            }
+            let source = match owner {
+                Some(0) => Some(player.position),
+                Some(id) => targets.iter().find(|(i, _, _)| *i == id).map(|(_, _, b)| {
+                    DVec3::new(
+                        (b.min_x + b.max_x) * 0.5,
+                        b.min_y,
+                        (b.min_z + b.max_z) * 0.5,
+                    )
+                }),
+                None => arrow.then_some(p),
+            };
+            let accepted = player.damage_from(damage, source);
             if arrow && accepted {
                 effects.sounds.push(e.arrow_impact_sound(p));
             }
@@ -220,7 +251,7 @@ pub(super) fn tick_projectile(
         if kind == Fireball || kind == Cannonball && (block.is_some() || bouncy) {
             // ProjectileFireball explodes flaming; both blame their owner.
             let blast = crate::entities::Blast {
-                source: crate::entities::BlastSource::of_owner(owner),
+                source: crate::entities::BlastSource::of_owner(owner, owner_species(owner)),
                 flaming: kind == Fireball,
             };
             effects
@@ -268,6 +299,45 @@ pub(super) fn tick_projectile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fireball_trail_straddles_each_projectile_step() {
+        use crate::sim::ParticleKind;
+        let mut world = World::new(17, crate::WorldType::Empty);
+        world.ensure_chunk(ChunkPos::default()).unwrap();
+        let mut player = crate::Player::new(DVec3::ZERO);
+        for speed in [1., 2.] {
+            let start = DVec3::new(1., 9., 5.);
+            let velocity = DVec3::X * speed;
+            let mut ball = Entity::new(2, WorldEntityKind::Fireball, start, velocity);
+            let mut effects = TickEffects::default();
+            for i in 0..5 {
+                assert!(tick_projectile(
+                    &mut ball,
+                    &world,
+                    &mut player,
+                    &[],
+                    &mut effects
+                ));
+                assert_eq!(effects.particles.len(), 3 * (i + 1));
+                let frame = &effects.particles[i * 3..];
+                for j in 0..2 {
+                    assert_eq!(
+                        frame[j].kind,
+                        ParticleKind::VentFlame {
+                            velocity: velocity * 0.05 - DVec3::Y * 0.1
+                        }
+                    );
+                    assert_eq!(
+                        frame[j].position,
+                        start + velocity * (i as f64 + j as f64 * 0.5)
+                    );
+                }
+                assert_eq!(frame[2].kind, ParticleKind::LargeSmoke);
+                assert_eq!(frame[2].position, ball.state.position);
+            }
+        }
+    }
 
     #[test]
     fn hostile_skeleton_arrow_uses_drag_gravity_and_hit_margin() {
@@ -397,7 +467,7 @@ mod impact_audio_tests {
                             Tag::Long(if player_owned { 0 } else { 99 }),
                         );
                         let mut player = crate::Player::new(DVec3::new(12., 10., 12.));
-                        entities.tick_extra(&mut world, &mut player, 0);
+                        entities.tick_extra(&mut world, &mut player, &Default::default(), false);
                         let cues: Vec<_> = entities
                             .sounds
                             .iter()
@@ -426,7 +496,12 @@ mod impact_audio_tests {
                         );
                         entities.begin_tick();
                         if entities.entity_position(arrow).is_some() {
-                            entities.tick_extra(&mut world, &mut player, 0);
+                            entities.tick_extra(
+                                &mut world,
+                                &mut player,
+                                &Default::default(),
+                                false,
+                            );
                             assert!(
                                 !entities
                                     .sounds

@@ -28,7 +28,104 @@ pub(crate) struct ChatState {
     suggestion_scroll: usize,
     suggestion_area: Option<[f32; 4]>,
     scroll: f32,
+    pub(crate) picker: bool,
+    emote_scroll: i32,
     clipboard: Option<arboard::Clipboard>,
+}
+
+// ChatEmotes.getEmotes() iteration order from the pinned client.
+const EMOTES: &str = "←♫☂✉☀✔♠♣↑⚐⌚☁⛄❌❄⭐❤↓→♀☽⛏☺♂♪☠⌛⚡☻♦";
+
+impl ChatState {
+    fn select_emote(&mut self, x: i32, y: i32, shift: bool) {
+        if !(0..80).contains(&x) || !(0..64).contains(&y) {
+            return;
+        }
+        let cell = (y + self.emote_scroll) / 16 * 5 + x / 16;
+        if let Some(c) = EMOTES.chars().nth(cell as usize) {
+            self.append_input(&c.to_string());
+            self.picker = shift;
+        }
+    }
+
+    fn emote_picker(&mut self, ui: &mut Ui<'_>, x: f32, button_y: f32, top: f32) {
+        let button = [x, button_y, 12., 12.];
+        let over = ui.hovered(button);
+        let highlight = [255, 255, 255, 128];
+        let yellow = [255, 255, 160, 255];
+        ui.fill(button, if over { highlight } else { [0, 0, 0, 128] });
+        ui.centered(
+            x + 6.,
+            button_y + 2.,
+            "☺",
+            if over { yellow } else { BUTTON_TEXT },
+        );
+        if over && ui.input.pressed {
+            self.picker = !self.picker;
+            ui.consumed = true;
+        }
+        if !self.picker {
+            return;
+        }
+        self.emote_scroll = (self.emote_scroll - (ui.input.scroll / 0.1) as i32).clamp(0, 32);
+        if !ui.consumed && ui.input.pressed && ui.hovered([x, top, 80., 64.]) {
+            self.select_emote(
+                (ui.mouse[0] - x) as i32,
+                (ui.mouse[1] - top) as i32,
+                ui.input.shift,
+            );
+            ui.consumed = true;
+            if !self.picker {
+                return;
+            }
+        }
+        ui.fill([x, top, 82., 64.], [0, 0, 0, 192]);
+        ui.fill(
+            [x + 80., top + (self.emote_scroll * 22 / 32) as f32, 2., 42.],
+            [128, 128, 128, 255],
+        );
+        for (i, c) in EMOTES.chars().enumerate() {
+            let xx = x + (i % 5 * 16) as f32;
+            let yy = top + (i / 5 * 16) as f32 - self.emote_scroll as f32;
+            let from = yy.max(top);
+            let to = (yy + 16.).min(top + 64.);
+            if from >= to {
+                continue;
+            }
+            let rect = [xx, from, 16., to - from];
+            let hover = ui.hovered(rect);
+            if hover {
+                ui.fill(rect, highlight);
+            }
+            let text = c.to_string();
+            let left = super::widgets::centered_left(xx + 8., ui.width(&text));
+            ui.list.text_shadow_clipped(
+                [left * ui.s, (yy + 4.) * ui.s],
+                &text,
+                ui.s,
+                if hover { yellow } else { [255; 4] },
+                [top * ui.s, (top + 64.) * ui.s],
+            );
+        }
+    }
+}
+
+#[test]
+fn chat_emote_grid_keeps_shift_selection_open_and_respects_scroll() {
+    let mut chat = ChatState {
+        picker: true,
+        ..Default::default()
+    };
+    chat.append_input("a");
+    chat.select_emote(0, 0, true);
+    assert_eq!(chat.input, "a←");
+    assert!(chat.picker);
+    chat.emote_scroll = 32;
+    chat.select_emote(80, 63, false);
+    assert!(chat.picker);
+    chat.select_emote(79, 63, false);
+    assert_eq!(chat.input, "a←♦");
+    assert!(!chat.picker);
 }
 
 impl ChatState {
@@ -47,6 +144,8 @@ impl ChatState {
     }
 
     pub(super) fn reset_scroll(&mut self) {
+        self.picker = false;
+        self.emote_scroll = 0;
         self.scroll = 0.0;
         self.suggestion_area = None;
     }
@@ -364,14 +463,16 @@ impl GuiState {
             return;
         }
         let [x, y, width, h] = Part::ChatInput.bounds(ctx.config, ui.lw, ui.lh);
+        let width_px = (width - 18.).max(1.);
+        let rows = wrap_starts(&self.chat.input, width_px, |text| ui.width(text)).len();
+        self.chat
+            .emote_picker(ui, x, y + h - 12., y - (rows - 1) as f32 * 10. - 66.);
         let input = &self.chat.input;
-        let text_x = x + 2.0 + ui.width("> ");
-        let width_px = (x + width - text_x - 4.0).max(1.0);
+        let text_x = x + 16.;
         let starts = wrap_starts(input, width_px, |text| ui.width(text));
         let extension = (starts.len() - 1) as f32 * 10.0;
         let top = y - extension;
-        ui.fill([x, top, width, h + extension], [0, 0, 0, 0x80]);
-        ui.text(x + 2.0, top + 2.0, "> ", BUTTON_TEXT);
+        ui.fill([x + 14., top, width - 14., h + extension], [0, 0, 0, 0x80]);
         for (row, &start) in starts.iter().enumerate() {
             let end = starts.get(row + 1).copied().unwrap_or(input.len());
             ui.text(
@@ -389,7 +490,9 @@ impl GuiState {
             let caret = text_x + ui.width(&input[starts[row]..cursor]);
             ui.text(caret, top + 2.0 + row as f32 * 10.0, "_", BUTTON_TEXT);
         }
-        self.chat.draw_suggestions(ui, ctx.sim, text_x, top);
+        if !self.chat.picker {
+            self.chat.draw_suggestions(ui, ctx.sim, text_x, top);
+        }
     }
 
     /// Chat log above the hotbar: recent lines fade out, all recent lines while typing.
@@ -406,7 +509,7 @@ impl GuiState {
                 .suggestion_area
                 .is_some_and(|area| ui.hovered(area));
             self.chat.scroll_log(
-                if hovering_suggestion {
+                if hovering_suggestion || self.chat.picker {
                     0.0
                 } else {
                     ui.input.scroll

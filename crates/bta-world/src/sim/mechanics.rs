@@ -72,6 +72,10 @@ impl Sim {
                 self.tick_leaves(p, id);
                 return;
             }
+            MAGMA | BRIMTHAW => {
+                self.melt_block(p, id);
+                return;
+            }
             MUD | MUD_BAKED => {
                 self.update_mud(p, id);
                 return;
@@ -117,7 +121,7 @@ impl Sim {
         for &p in changed.iter() {
             for q in std::iter::once(p).chain(Direction::ALL.map(|d| p.offset(d))) {
                 for n in std::iter::once(q).chain(Direction::ALL.map(|d| q.offset(d))) {
-                    if matches!(self.world.block(n),90|91|460|461|510|511|530|540|541|560|561|570..=574|590..=599|520|521|580)
+                    if matches!(self.world.block(n),90|91|460|461|510|511|530|541|560|561|570..=574|590..=599|520|521|524|580)
                     {
                         devices.insert(n);
                     }
@@ -139,7 +143,6 @@ impl Sim {
                         self.schedule_tick(p, id, base + 2 * u64::from(1 + ((m >> 2) & 3)));
                     }
                 }
-                540 => redstone::switch_junction(&mut self.world, p),
                 541 => {
                     let powered = crate::redstone::rail_powered(&self.world, p);
                     if powered != (m & 8 != 0) {
@@ -155,7 +158,7 @@ impl Sim {
                         }
                     }
                 }
-                520 | 521 => self.piston(p, id, m),
+                520 | 521 | 524 => self.piston(p, id, m),
                 NOTE_BLOCK => {
                     let on = powered(&self.world, p);
                     if (m & 128 != 0) != on {
@@ -166,23 +169,7 @@ impl Sim {
                     }
                 }
                 580 if powered(&self.world, p) => self.ignite_tnt(p, false),
-                ACTIVATOR | DISPENSER => {
-                    let on = if id == ACTIVATOR {
-                        Direction::ALL
-                            .into_iter()
-                            .any(|d| d as u8 != m & 7 && signal(&self.world, p.offset(d), d, true))
-                            || signal(&self.world, p, Direction::Down, true)
-                    } else {
-                        powered(&self.world, p)
-                    };
-                    if (m & 8 != 0) != on {
-                        self.world.set_block(p, id, m ^ 8);
-                        if on {
-                            let delay = if id == ACTIVATOR { 2 } else { 4 };
-                            self.schedule_tick(p, id, base + delay);
-                        }
-                    }
-                }
+                ACTIVATOR | DISPENSER => self.update_device_signal(p, id, m, base),
                 90 | 91 => {
                     let on = powered(&self.world, p);
                     if (m & 8 != 0) != on {
@@ -245,6 +232,24 @@ impl Sim {
         signal(&self.world, input, d, true)
             || self.world.block(input) == REDSTONE_WIRE && self.world.meta(input) & 15 != 0
     }
+    pub(super) fn update_device_signal(&mut self, p: BlockPos, id: u16, m: u8, base: u64) {
+        let on = if id == ACTIVATOR {
+            Direction::ALL
+                .into_iter()
+                .any(|d| d as u8 != m & 7 && signal(&self.world, p.offset(d), d, true))
+                || signal(&self.world, p, Direction::Down, true)
+        } else {
+            powered(&self.world, p)
+        };
+        if (m & 8 != 0) != on {
+            self.world.set_block(p, id, m ^ 8);
+            if on {
+                let delay = if id == ACTIVATOR { 2 } else { 4 };
+                self.schedule_tick(p, id, base + delay);
+            }
+        }
+    }
+
     fn dispense(&mut self, p: BlockPos, m: u8) {
         let Some(Container::Dispenser(mut slots)) = self.world.container(p) else {
             return;
@@ -321,15 +326,8 @@ impl Sim {
                 }
                 (true, false)
             }
-            // ItemWandSpawner: spawns its mob half a block further out and
-            // stays. Rust stacks carry no entity selection, so this is the
-            // default pig.
-            16536 => {
-                self.entities.spawn(
-                    crate::entities::EntityKind::Passive(crate::entities::MobKind::Pig),
-                    origin + axis * 0.5,
-                    DVec3::ZERO,
-                );
+            SPAWNER_WAND => {
+                self.spawn_from_wand(item, origin + axis * 0.5);
                 (true, false)
             }
             _ => {
@@ -362,27 +360,101 @@ impl Sim {
                 "tile.dispenser.eject"
             },
         ));
-        // Level event 2000: ten smoke puffs drawn from the world random.
-        let center = super::effects::center(p) + axis * 0.6;
+        self.directional_smoke(p, dir);
+    }
+
+    /// RenderGlobal.levelEvent(2000), shared by dispensers and activators.
+    pub(super) fn directional_smoke(&mut self, p: BlockPos, dir: Direction) {
+        let (x, y, z) = dir.normal();
+        let axis = DVec3::new(x.into(), y.into(), z.into());
+        let origin =
+            DVec3::new(p.x.into(), p.y.into(), p.z.into()) + axis * 0.6 + DVec3::splat(0.5);
         for _ in 0..10 {
-            // The puff speed draw comes first.
-            self.drop_rng.next_double();
-            let fx = center.x + axis.x * 0.01 + (self.drop_rng.next_double() - 0.5) * axis.z * 0.5;
-            let fy = center.y + axis.y * 0.01 + (self.drop_rng.next_double() - 0.5) * axis.y * 0.5;
-            let fz = center.z + axis.z * 0.01 + (self.drop_rng.next_double() - 0.5) * axis.x * 0.5;
-            for _ in 0..3 {
-                self.drop_rng.next_gaussian();
-            }
-            self.particle(ParticleKind::Smoke, DVec3::new(fx, fy, fz));
+            let speed = self.drop_rng.next_double() * 0.2 + 0.01;
+            let position = DVec3::new(
+                origin.x + axis.x * 0.01 + (self.drop_rng.next_double() - 0.5) * axis.z * 0.5,
+                origin.y + axis.y * 0.01 + (self.drop_rng.next_double() - 0.5) * axis.y * 0.5,
+                origin.z + axis.z * 0.01 + (self.drop_rng.next_double() - 0.5) * axis.x * 0.5,
+            );
+            let velocity = axis * speed
+                + DVec3::new(
+                    self.drop_rng.next_gaussian(),
+                    self.drop_rng.next_gaussian(),
+                    self.drop_rng.next_gaussian(),
+                ) * 0.01;
+            self.particle(ParticleKind::DirectionalSmoke { velocity }, position);
         }
     }
 }
 
 impl Sim {
-    fn piston(&mut self, p: BlockPos, id: u16, meta: u8) {
-        let Some(&dir) = Direction::ALL.get(usize::from(meta & 7)) else {
-            return;
+    fn steel_piston_fling(&mut self, head: BlockPos, direction: Direction, fling_block: bool) {
+        use bta_core::nbt::NbtTag as Tag;
+        let center = effects::center(head);
+        let impulse = (effects::center(head.offset(direction)) - center) * 2.;
+        let area = Aabb {
+            min_x: center.x - 0.5,
+            min_y: center.y - 0.5,
+            min_z: center.z - 0.5,
+            max_x: center.x + 0.5,
+            max_y: center.y + 0.5,
+            max_z: center.z + 0.5,
         };
+        self.entities.fling_in(area, impulse);
+        if area.intersects(&self.player.bounds()) && !self.player.flying {
+            self.player.fall_distance = 0.;
+            self.player.push.fling(&mut self.player.velocity, impulse);
+        }
+        if fling_block {
+            let handle = self.entities.spawn_extended(
+                entities::WorldEntityKind::FallingBlock,
+                center,
+                impulse,
+            );
+            let data = self.entities.data_mut(handle).unwrap();
+            data.insert("Tile".into(), Tag::Short(self.world.block(head) as i16));
+            data.insert(
+                "TileData".into(),
+                Tag::Short(i16::from(self.world.meta(head))),
+            );
+            data.insert("hasRemovedBlock".into(), Tag::Byte(1));
+            if let Some(tile) = self.world.tile_tag(head) {
+                data.insert("TileEntity".into(), tile.clone());
+            }
+            self.world.set_block(head, AIR, 0);
+        }
+    }
+
+    fn break_piston_tail(&mut self, pos: BlockPos, piston: u16) {
+        let id = self.world.block(pos);
+        if id == AIR || self.world.blocks.is_liquid(id) {
+            return;
+        }
+        let meta = self.world.meta(pos);
+        // A solid tail is the single block trapped against a crushing surface.
+        let crushed = !matches!(id, 710..=714) && !self.world.blocks.is_replaceable(id);
+        let drops = if crushed && piston != 524 {
+            [
+                inventory::block_drop(&self.registry, id, meta, true, &mut self.drop_rng),
+                None,
+            ]
+        } else {
+            inventory::world_break_drops(&self.registry, id, meta, &mut self.drop_rng)
+        };
+        for mut stack in drops.into_iter().flatten() {
+            if id == 712
+                && let Some(data) = self.flag_item_data(pos)
+            {
+                stack.data = data;
+            }
+            self.drop_mined_item(pos, stack);
+        }
+        self.world.set_block(pos, AIR, 0);
+    }
+
+    fn piston(&mut self, p: BlockPos, id: u16, meta: u8) {
+        let data = redstone::piston_base_data(id, meta);
+        let dir = Direction::ALL[usize::from(data & 7)];
         // RED-06: BlockLogicPistonBase.hasNeighborSignal also reads the
         // cell above each neighbor (except below, and above for an upward
         // piston), with the same side as the neighbor itself.
@@ -393,35 +465,41 @@ impl Sim {
                     && !(dir == Direction::Up && d == Direction::Up)
                     && signal(&self.world, q.offset(Direction::Up), d, true))
         });
-        let extended = if meta & 128 != 0 {
-            meta & 64 != 0
-        } else {
-            meta & 8 != 0
-        };
-        if extended == power {
+        if data != meta {
+            self.world.set_block(p, id, data);
+        }
+        if (data & 64 != 0) == power {
             return;
         }
-        let base = 128 | (meta & 7) | if id == 521 { 8 } else { 0 };
+        let base = data & !64;
         let head = p.offset(dir);
+        let head_id = if id == 524 { 525 } else { 522 };
         if power {
-            let Some(length) = crate::redstone::piston_push_length(&self.world, p, dir) else {
+            let Some(length) = redstone::piston_push_length(&self.world, p, dir) else {
                 return;
             };
             let mut far = head;
             for _ in 0..length {
                 far = far.offset(dir);
             }
-            for _ in 0..length {
-                let from = far.offset(dir.opposite());
-                self.world.move_block(from, far);
-                far = from;
+            let fling_block = id == 524 && length == 1;
+            if id == 524 {
+                self.steel_piston_fling(head, dir, fling_block);
             }
-            self.world.set_block(head, 522, base & 31);
+            if !fling_block {
+                self.break_piston_tail(far, id);
+                for _ in 0..length {
+                    let from = far.offset(dir.opposite());
+                    self.world.move_block(from, far);
+                    far = from;
+                }
+            }
+            self.world.set_block(head, head_id, base & 31);
             self.world.set_block(p, id, base | 64);
             self.sounds.push((p, "tile.piston.out"));
         } else {
-            if self.world.block(head) == 522 {
-                self.world.set_block(head, AIR, 0);
+            if self.world.block(head) == head_id {
+                self.world.set_piston_part(head, AIR, 0);
                 let q = head.offset(dir);
                 if id == 521
                     && crate::redstone::piston_movable(&self.world, q)

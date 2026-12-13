@@ -30,8 +30,8 @@ fn broken(s: &Sim) -> bool {
 fn explosion_griefing_rules_follow_the_exploder() {
     let center = DVec3::new(8.5, 4., 8.5);
     let cases = [
-        (BlastSource::Mob, "doMobGriefing", false),
-        (BlastSource::Mob, "doExplosionGriefing", true),
+        (BlastSource::Mob(None), "doMobGriefing", false),
+        (BlastSource::Mob(None), "doExplosionGriefing", true),
         (BlastSource::World, "doExplosionGriefing", false),
         (BlastSource::World, "doMobGriefing", true),
         (BlastSource::Player, "doMobGriefing", true),
@@ -266,4 +266,100 @@ fn sprinting_follows_the_game_rule_and_double_tap() {
     }
     walk(&mut s, 1., false);
     assert!(!s.player.sprinting);
+}
+
+// HAZ-11: sleeping and riding a seat still run living-entity base ticks.
+#[test]
+fn hazard_fire_wakes_sleeper() {
+    let mut s = asleep_at(18000, Weather::Clear, 0, 0.);
+    s.player.fire_ticks = 20;
+    s.step(InputFrame::default()).unwrap();
+    assert_eq!((s.player.health, s.player.fire_ticks), (19, 19));
+    assert!(!s.player.sleeping);
+    assert_eq!(s.world.meta(BlockPos { x: 8, y: 4, z: 8 }) & 4, 0);
+}
+
+#[test]
+fn hazard_submerged_seat_rider_drowns() {
+    let mut s = flat();
+    let seat = BlockPos { x: 8, y: 4, z: 8 };
+    s.world.set_block(seat, 611, 0);
+    s.seated = Some(seat);
+    s.player.position = effects::center(seat);
+    let eye = BlockPos::from_coords(s.player.eye().to_array());
+    s.world.set_block(eye, FLUID_WATER_STILL, 0);
+    s.player.air_supply = 1;
+    for _ in 0..21 {
+        s.step(InputFrame::default()).unwrap();
+    }
+    assert_eq!(s.player.health, 18);
+    assert_eq!(s.player.air_supply, 0);
+    assert_eq!(s.player.position, effects::center(seat));
+}
+
+// HAZ-01: corner samples span both the adjacent column and the next layer.
+#[test]
+fn hazard_player_head_corner() {
+    let mut s = flat();
+    s.player.position = DVec3::new(8.8, 7.36, 8.8);
+    s.world.set_block(BlockPos { x: 9, y: 9, z: 9 }, STONE, 0);
+    s.player.tick_body(
+        &s.world,
+        &InputFrame::default(),
+        Weather::Clear,
+        crate::player::Travel::Stationary,
+        false,
+    );
+    assert_eq!(s.player.health, 19);
+}
+
+// HAZ-02: HOT includes Overworld Hell. Only a boat protects its rider.
+#[test]
+fn hazard_water_in_hot_worlds() {
+    use crate::player::Travel;
+    for (kind, travel, health) in [
+        (WorldType::Flat, Travel::Normal, 20),
+        (WorldType::OverworldHell, Travel::Normal, 19),
+        (WorldType::Nether, Travel::Boat, 20),
+        (WorldType::NetherSkyblock, Travel::Normal, 19),
+        (WorldType::NetherBeta173, Travel::Normal, 19),
+    ] {
+        let mut s = flat();
+        s.world.generator.world_type = kind;
+        s.player.position = DVec3::new(8.5, 7., 8.5);
+        s.world
+            .set_block(BlockPos { x: 8, y: 7, z: 8 }, FLUID_WATER_STILL, 0);
+        s.player.tick_body(
+            &s.world,
+            &InputFrame::default(),
+            Weather::Clear,
+            travel,
+            false,
+        );
+        assert_eq!(s.player.health, health);
+    }
+}
+
+// HAZ-08: paired AcidGear fixture, four armor slots and two carried tools.
+#[test]
+fn hazard_acid_wears_full_armor_and_inactive_tools() {
+    let mut s = flat();
+    let seat = BlockPos { x: 8, y: 7, z: 8 };
+    s.world.set_block(seat, 611, 0);
+    s.seated = Some(seat);
+    s.player.position = effects::center(seat);
+    s.world
+        .set_block(BlockPos { y: 8, ..seat }, FLUID_ACID_STILL, 0);
+    s.player.armor = [16438, 16439, 16440, 16441].map(|id| Some(ItemStack::new(id, 1)));
+    s.inventory.slots[10] = Some(ItemStack::new(16385, 1));
+    s.inventory.slots[35] = Some(ItemStack::new(16404, 1));
+    for (pick, sword, armor) in [(2, 4, 3), (5, 9, 7), (8, 14, 11), (12, 21, 16)] {
+        for _ in 0..20 {
+            s.step(InputFrame::default()).unwrap();
+        }
+        assert_eq!(s.player.health, 20);
+        assert_eq!(s.inventory.slots[10].unwrap().meta, pick);
+        assert_eq!(s.inventory.slots[35].unwrap().meta, sword);
+        assert_eq!(s.player.armor.map(|a| a.unwrap().meta), [armor; 4]);
+    }
 }

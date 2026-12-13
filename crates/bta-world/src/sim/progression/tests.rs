@@ -400,3 +400,50 @@ fn acid_hardening_credits_only_a_recent_nearby_placement_in_this_dimension() {
     sim.record_acid_hardening(conversion, STONE);
     assert_eq!(count(&sim, "acid_stone_generation"), 1);
 }
+
+#[test]
+fn encounters_count_each_player_contact_and_attack_before_hurt_cooldown() {
+    use crate::entities::MobSpecies::{Cow, Deer, Zombie};
+    let mut sim = setup(&[]);
+    sim.player.set_creative(false);
+    let cow = "minecraft:encounter_minecraft_cow";
+    let deer = "minecraft:encounter_minecraft_deer";
+    let zombie = "minecraft:encounter_minecraft_zombie";
+    let snowman = "minecraft:encounter_minecraft_snowman";
+    for key in [cow, deer, zombie, snowman] {
+        sim.progress.stats.insert(key.into(), 0);
+    }
+
+    let pos = sim.player.position;
+    let target = WorldEntityKind::Mob(Cow);
+    let id = sim
+        .entities
+        .spawn_extended(target, pos + DVec3::X, DVec3::ZERO);
+    sim.entities
+        .spawn_extended(WorldEntityKind::Mob(Deer), pos + DVec3::Y * 3., DVec3::ZERO);
+    sim.entities
+        .spawn_extended(WorldEntityKind::Mob(Zombie), pos - DVec3::Z, DVec3::ZERO);
+    sim.record_contacts();
+    sim.record_contacts();
+    assert_eq!(sim.stats()[cow], 2);
+    assert_eq!(sim.stats()[deer], 0);
+    assert_eq!(sim.stats()[zombie], 2);
+    sim.attack_actor(id, target);
+    sim.attack_actor(id, target);
+    assert_eq!(sim.stats()[cow], 4);
+
+    sim.player.position += DVec3::X * 10.;
+    for i in 0..2 {
+        sim.player.note_attacker(Zombie.key(), 2);
+        assert_eq!(sim.player.damage(2), i == 0);
+    }
+    sim.player.note_attacker(Zombie.key(), 0);
+    sim.player.note_attacker("minecraft:snowman", 0);
+    sim.record_contacts();
+    assert_eq!(sim.stats()[zombie], 4);
+    assert_eq!(sim.stats()[snowman], 1);
+    sim.player.set_creative(true);
+    sim.player.note_attacker(Zombie.key(), 2);
+    sim.record_contacts();
+    assert_eq!(sim.stats()[zombie], 4);
+}

@@ -410,13 +410,17 @@ pub(crate) fn grow_sapling(
         world.generator.world_type.height() as i32,
     );
     if matches!(area.block(at), AIR | 310..=319) {
+        if matches!(id, 312 | 315) {
+            // Both saplings are removed before testing clearance and reset on failure.
+            world.set_block(p, id, 0);
+        }
         return false;
     }
     area.apply_growth(world);
     true
 }
 
-fn entity(key: &str, p: crate::BlockPos) -> bta_core::nbt::Compound {
+pub(crate) fn entity(key: &str, p: crate::BlockPos) -> bta_core::nbt::Compound {
     use bta_core::nbt::NbtTag as Tag;
     [
         ("id".into(), Tag::String(key.into())),
