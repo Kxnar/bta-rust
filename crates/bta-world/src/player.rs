@@ -1,5 +1,6 @@
 use crate::{
     Aabb, BlockPos, World,
+    entities::{DamageType, MobSpecies},
     ids::{BOULDER_MAGMATIC, BOULDER_SULFURIC, BRIMTHAW, ICE_SKATES, MAGMA},
     input::InputFrame,
     physics,
@@ -104,6 +105,33 @@ impl HeldObject {
         Tag::Compound(fields)
     }
 }
+/// The attacker that `Player.hurt` receives.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct Assailant {
+    /// Dispatcher key, for the encounter statistics.
+    pub key: &'static str,
+    pub at: DVec3,
+    /// A `MobMonster` or `ProjectileArrow`, whose damage follows the difficulty.
+    pub scaled: bool,
+}
+
+impl Assailant {
+    pub(crate) fn mob(species: MobSpecies, at: DVec3) -> Self {
+        Self {
+            key: species.key(),
+            at,
+            scaled: species.is_monster(),
+        }
+    }
+    pub(crate) fn player(at: DVec3) -> Self {
+        Self {
+            key: "minecraft:player",
+            at,
+            scaled: false,
+        }
+    }
+}
+
 /// Statistic callbacks `Player` raises that only the owning `Sim` can store
 /// (STAT-20, STAT-15). The `Sim` drains them each tick.
 #[derive(Clone, Debug, Default)]
@@ -473,50 +501,87 @@ impl Player {
         let surface = (p.y + 1) as f32 - (liquid::height_fraction(w.meta(p)) - 0.2);
         Liquid::of(w.block(p)).filter(|_| eye.y < f64::from(surface))
     }
-    /// Player.hurt updates the encounter stat before Mob.hurt checks its cooldown.
-    pub(crate) fn note_attacker(&mut self, key: &'static str, damage: i32) {
-        if self.health > 0
-            && !self.dead
-            && !self.creative()
-            && (damage != 0 || key == "minecraft:snowman")
-        {
-            self.encounters.push(key);
-        }
-    }
-
     #[cfg(test)]
     pub(crate) fn damage(&mut self, amount: i32) -> bool {
-        self.damage_from(amount, None)
+        self.hurt(2, amount, DamageType::Combat, None)
     }
-    /// Apply armor-reducible damage (for example a mob attack).
-    pub(crate) fn damage_from(&mut self, amount: i32, attacker: Option<DVec3>) -> bool {
-        if self.dead || self.creative() || amount <= 0 {
+    /// `Player.hurt(attacker, damage, type)`. Returns whether the hit was accepted.
+    pub(crate) fn hurt(
+        &mut self,
+        difficulty: i32,
+        mut amount: i32,
+        kind: DamageType,
+        by: Option<Assailant>,
+    ) -> bool {
+        if self.health <= 0 || self.dead || self.gamemode.invulnerable() {
             return false;
         }
-        // STAT-20: Player.hurt counts the damage before the invulnerability window.
+        self.startled |= self.sleeping;
+        if by.is_some_and(|by| by.scaled) {
+            amount = match difficulty {
+                0 => 0,
+                1 => amount / 3 + 1,
+                3 => amount * 3 / 2,
+                _ => amount,
+            };
+        }
+        // Snowmen throw harmless snowballs that still count and push.
+        if amount == 0 && by.is_none_or(|by| by.key != MobSpecies::Snowman.key()) {
+            return false;
+        }
+        // Both statistics count before Mob.hurt looks at the flash window.
         self.stat_events.damage_taken += i64::from(amount);
-        if self.invulnerable_ticks > 10 && amount <= self.last_damage {
+        self.encounters.extend(by.map(|by| by.key));
+        let fresh = self.invulnerable_ticks <= 10;
+        if !fresh && amount <= self.last_damage {
             return false;
         }
-        let fresh = self.invulnerable_ticks <= 10;
-        if self.hurt_with_armor(amount, Some(0)) {
+        let died = if amount == 0 {
+            self.invulnerable_ticks = 20;
+            self.prev_health = self.health;
+            self.last_damage = 0;
+            false
+        } else {
+            self.hurt_with_armor(amount, kind.resist_index())
+        };
+        if fresh && let Some(by) = by {
+            self.knock_back(by.at);
+        }
+        if died {
             self.death_message = Some("messages.death.player.generic");
-            self.begin_death(attacker, fresh);
+            self.begin_death(by.map(|by| by.at), fresh);
         }
         true
     }
-    pub(crate) fn blast_damage(&mut self, damage: i32, knockback: DVec3, attacker: Option<DVec3>) {
-        if !self.dead && !self.gamemode.invulnerable() && damage > 0 {
-            self.stat_events.damage_taken += i64::from(damage);
+    /// `Mob.knockBack`: half the old motion, plus 0.4 away from and above `from`.
+    fn knock_back(&mut self, from: DVec3) {
+        let (mut dx, mut dz) = (from.x - self.position.x, from.z - self.position.z);
+        while dx * dx + dz * dz < 1e-4 {
+            dx = (self.damage_rng.next_double() - self.damage_rng.next_double()) * 0.01;
+            dz = (self.damage_rng.next_double() - self.damage_rng.next_double()) * 0.01;
         }
-        let protection = self.protection(3);
-        let fresh = self.invulnerable_ticks <= 10;
-        if self.hurt_with_armor(damage, Some(3)) {
-            self.death_message = Some("messages.death.player.generic");
-            self.begin_death(attacker, fresh);
-        }
-        if !self.creative() {
-            self.velocity += knockback * (1. - f64::from(protection) * 0.5);
+        const FORCE: f64 = 0.4f32 as f64;
+        let length = f64::from((dx * dx + dz * dz).sqrt() as f32);
+        self.velocity *= 0.5;
+        self.velocity.x -= dx / length * FORCE;
+        self.velocity.y = (self.velocity.y + FORCE).min(FORCE);
+        self.velocity.z -= dz / length * FORCE;
+    }
+    /// The player's share of `Explosion.damageEntities`: the hit, then a fling that
+    /// also moves players who take no damage.
+    pub(crate) fn blast(
+        &mut self,
+        difficulty: i32,
+        damage: i32,
+        push: DVec3,
+        by: Option<Assailant>,
+    ) {
+        self.hurt(difficulty, damage, DamageType::Blast, by);
+        if self.gamemode != crate::Gamemode::Spectator {
+            let reduced = 1. - self.protection(3) / 2.;
+            self.fall_distance = 0.;
+            self.push
+                .fling(&mut self.velocity, push * f64::from(reduced));
         }
     }
     pub(crate) fn refresh_armor(&mut self) {
@@ -1436,6 +1501,102 @@ impl Player {
 }
 
 #[cfg(test)]
+mod hurt_tests {
+    use super::*;
+
+    fn zombie(at: DVec3) -> Option<Assailant> {
+        Some(Assailant::mob(MobSpecies::Zombie, at))
+    }
+
+    /// PLAYER-09: only `MobMonster` and arrow damage follows the difficulty.
+    #[test]
+    fn difficulty_scales_monster_damage() {
+        for (species, damage) in [
+            (MobSpecies::Zombie, [0, 2, 5, 7]),
+            (MobSpecies::Creeper, [0, 2, 5, 7]),
+            (MobSpecies::Ghast, [5; 4]),
+            (MobSpecies::Slime, [5; 4]),
+            (MobSpecies::Wolf, [5; 4]),
+        ] {
+            for (difficulty, expected) in (0..).zip(damage) {
+                let mut p = Player::new(DVec3::ZERO);
+                let by = Some(Assailant::mob(species, DVec3::X));
+                let hit = p.hurt(difficulty, 5, DamageType::Combat, by);
+                assert_eq!(hit, expected > 0, "{species:?} {difficulty}");
+                assert_eq!(20 - p.health, expected, "{species:?} {difficulty}");
+            }
+        }
+        let mut p = Player::new(DVec3::ZERO);
+        assert!(p.hurt(3, 5, DamageType::Blast, None));
+        assert_eq!(p.health, 15);
+    }
+
+    /// PLAYER-08: `Mob.knockBack` halves the motion, then pushes 0.4 away and up. A
+    /// stronger hit inside the flash window hurts without pushing again.
+    #[test]
+    fn hits_knock_the_player_back() {
+        const FORCE: f64 = 0.4f32 as f64;
+        let mut p = Player::new(DVec3::ZERO);
+        p.velocity = DVec3::new(0.2, -1., 0.6);
+        assert!(p.hurt(2, 2, DamageType::Combat, zombie(DVec3::new(3., 0., 4.))));
+        let pushed = DVec3::new(0.1 - 0.6 * FORCE, -0.5 + FORCE, 0.3 - 0.8 * FORCE);
+        assert!(p.velocity.distance(pushed) < 1e-12, "{}", p.velocity);
+        assert!(p.hurt(2, 5, DamageType::Combat, zombie(DVec3::X)));
+        assert!(p.velocity.distance(pushed) < 1e-12);
+        assert!(!p.hurt(2, 5, DamageType::Combat, zombie(DVec3::X)));
+
+        // The lift never exceeds 0.4, and damage without an attacker does not push.
+        let mut p = Player::new(DVec3::ZERO);
+        p.velocity.y = 0.5;
+        p.hurt(2, 1, DamageType::Combat, zombie(DVec3::X));
+        assert_eq!(p.velocity.y, FORCE);
+        let mut p = Player::new(DVec3::ZERO);
+        p.hurt(2, 1, DamageType::Combat, None);
+        assert_eq!(p.velocity, DVec3::ZERO);
+    }
+
+    /// A snowman's harmless snowball still pushes and opens the flash window.
+    #[test]
+    fn snowballs_push_without_hurting() {
+        let mut p = Player::new(DVec3::ZERO);
+        let by = Some(Assailant::mob(MobSpecies::Snowman, DVec3::X));
+        assert!(p.hurt(2, 0, DamageType::Combat, by));
+        assert_eq!((p.health, p.invulnerable_ticks), (20, 20));
+        assert!(p.velocity.x < -0.39);
+        assert!(p.pending_hurt_sound.is_none());
+    }
+
+    /// BLAST-02: a blast clears the fall, also pushes Creative players, and several
+    /// in one tick stack by the square root of their count.
+    #[test]
+    fn blasts_fling_the_player() {
+        let push = DVec3::new(0.5, 0.25, 0.);
+        let mut p = Player::new(DVec3::ZERO);
+        p.set_creative(true);
+        p.fall_distance = 12.;
+        p.blast(2, 4, push, None);
+        assert_eq!((p.health, p.fall_distance), (20, 0.));
+        assert_eq!(p.velocity, push);
+        p.blast(2, 4, push, None);
+        assert!(p.velocity.distance(push * 2f64.sqrt()) < 1e-12);
+
+        let mut p = Player::new(DVec3::ZERO);
+        p.gamemode = crate::Gamemode::Spectator;
+        p.blast(2, 4, push, None);
+        assert_eq!(p.velocity, DVec3::ZERO);
+    }
+
+    /// `Player.hurt` wakes a sleeper through `wakeUpPlayer`.
+    #[test]
+    fn hits_startle_sleepers() {
+        let mut p = Player::new(DVec3::ZERO);
+        p.sleeping = true;
+        p.hurt(0, 5, DamageType::Combat, zombie(DVec3::X));
+        assert!(p.startled, "even a hit that Peaceful cancels");
+    }
+}
+
+#[cfg(test)]
 mod death_tests {
     use super::*;
     use crate::{Sim, SimEvent, WorldType, ids::*};
@@ -1470,13 +1631,14 @@ mod death_tests {
                 -0.060528215020895004,
             ),
         ] {
+            let by = source.map(Assailant::player);
             let mut p = Player::new(start);
             p.yaw = 37.25;
             p.velocity = DVec3::new(2., -1., -3.);
             if repeated {
-                assert!(p.damage_from(1, source));
+                assert!(p.hurt(2, 1, DamageType::Combat, by));
             }
-            assert!(p.damage_from(99, source));
+            assert!(p.hurt(2, 99, DamageType::Combat, by));
             assert!(p.dead);
             assert_eq!(p.velocity, DVec3::new(vx, 0.1, vz));
             assert_eq!(p.bounds().min_x, 8.399999998509884);
@@ -1523,7 +1685,7 @@ mod death_tests {
     fn player_death_impulse_precedes_explosion_push() {
         let mut p = Player::new(DVec3::ZERO);
         let push = DVec3::new(-0.5, 0.2, 0.);
-        p.blast_damage(99, push, Some(DVec3::X));
+        p.blast(2, 99, push, Some(Assailant::player(DVec3::X)));
         assert_eq!(p.velocity, DVec3::new(-f64::from(0.1_f32), 0.1, 0.) + push);
         p.begin_death(None, false);
         assert_eq!(p.velocity, DVec3::new(-f64::from(0.1_f32), 0.1, 0.) + push);

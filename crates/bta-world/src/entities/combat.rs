@@ -624,8 +624,8 @@ impl Entities {
                 } else {
                     a.attack_strength
                 };
-                player.note_attacker(species.key(), strength);
-                player.damage_from(strength, Some(pose_pos));
+                let by = Assailant::mob(species, pose_pos);
+                player.hurt(w.difficulty, strength, DamageType::Combat, Some(by));
                 if player.health < before {
                     attackers.push((id, species));
                 }

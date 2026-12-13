@@ -1227,7 +1227,10 @@ impl Sim {
             env.sky_darkness,
         ) {
             let creeper = entities::Blast {
-                source: entities::BlastSource::Mob(Some(entities::MobSpecies::Creeper)),
+                source: entities::BlastSource::Mob(Some(crate::player::Assailant::mob(
+                    entities::MobSpecies::Creeper,
+                    pos,
+                ))),
                 flaming: false,
             };
             self.explode_from(pos, power, creeper);
@@ -1282,6 +1285,9 @@ impl Sim {
         self.tick_spawners(spawners);
         self.recolor_portals_with_dye();
         self.mob_feedback(&mut events);
+        if std::mem::take(&mut self.player.startled) {
+            self.wake_up();
+        }
         let water_entries: Vec<_> = self.entities.water_entries().collect();
         for entry in water_entries {
             self.particle(entry.kind, entry.position);

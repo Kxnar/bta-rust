@@ -1,5 +1,5 @@
 use super::*;
-use crate::entities::WorldEntityKind;
+use crate::entities::{MobSpecies, WorldEntityKind};
 use bta_core::registry::{AchievementDef, BlockDef, ItemDef};
 
 fn achievement(key: &str, parent: Option<&str>) -> AchievementDef {
@@ -401,6 +401,12 @@ fn acid_hardening_credits_only_a_recent_nearby_placement_in_this_dimension() {
     assert_eq!(count(&sim, "acid_stone_generation"), 1);
 }
 
+fn hurt(sim: &mut Sim, mob: MobSpecies, amount: i32) -> bool {
+    let by = crate::player::Assailant::mob(mob, sim.player.position);
+    sim.player
+        .hurt(2, amount, entities::DamageType::Combat, Some(by))
+}
+
 #[test]
 fn encounters_count_each_player_contact_and_attack_before_hurt_cooldown() {
     use crate::entities::MobSpecies::{Cow, Deer, Zombie};
@@ -434,16 +440,15 @@ fn encounters_count_each_player_contact_and_attack_before_hurt_cooldown() {
 
     sim.player.position += DVec3::X * 10.;
     for i in 0..2 {
-        sim.player.note_attacker(Zombie.key(), 2);
-        assert_eq!(sim.player.damage(2), i == 0);
+        assert_eq!(hurt(&mut sim, Zombie, 2), i == 0);
     }
-    sim.player.note_attacker(Zombie.key(), 0);
-    sim.player.note_attacker("minecraft:snowman", 0);
+    hurt(&mut sim, Zombie, 0);
+    hurt(&mut sim, MobSpecies::Snowman, 0);
     sim.record_contacts();
     assert_eq!(sim.stats()[zombie], 4);
     assert_eq!(sim.stats()[snowman], 1);
     sim.player.set_creative(true);
-    sim.player.note_attacker(Zombie.key(), 2);
+    hurt(&mut sim, Zombie, 2);
     sim.record_contacts();
     assert_eq!(sim.stats()[zombie], 4);
 }

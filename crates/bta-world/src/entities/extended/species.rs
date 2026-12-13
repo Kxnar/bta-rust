@@ -105,6 +105,22 @@ impl MobSpecies {
     pub(crate) fn head_scale(self) -> f64 {
         if self == Self::Wolf { 0.8 } else { 0.85 }
     }
+    /// Subclasses of `MobMonster`. Ghasts and slimes are not.
+    pub(crate) fn is_monster(self) -> bool {
+        use MobSpecies::*;
+        matches!(
+            self,
+            Zombie
+                | ArmoredZombie
+                | ZombiePigman
+                | Creeper
+                | Skeleton
+                | Spider
+                | Giant
+                | Snowman
+                | Scorpion
+        )
+    }
     pub fn properties(self) -> MobProperties {
         let (max_health, width, height, attack_strength) = match self {
             Self::Zombie => (20, 0.6, 1.825, 5),

@@ -43,19 +43,7 @@ impl<K> Entity<K> {
     /// The despawn part of each species' `updateAI`: whether the mob stays.
     fn age_mob(&mut self, world: &World, env: &MobEnv, mob: MobSpecies, player: DVec3) -> bool {
         use MobSpecies::*;
-        let monster = matches!(
-            mob,
-            Zombie
-                | ArmoredZombie
-                | ZombiePigman
-                | Creeper
-                | Skeleton
-                | Spider
-                | Giant
-                | Snowman
-                | Scorpion
-        );
-        if monster
+        if mob.is_monster()
             && env.brightness(world, BlockPos::from_coords(self.state.position.to_array())) > 0.5
         {
             // MobMonster.onLivingUpdate.

@@ -26,7 +26,8 @@ impl Sim {
                 RUBYGLASS_CRYSTAL => self.schedule_rubyglass_weight(pos),
                 EMBER => {
                     self.award("trigger_ember");
-                    self.player.blast_damage(8, DVec3::ZERO, None);
+                    self.player
+                        .hurt(self.world.difficulty, 8, entities::DamageType::Blast, None);
                     self.player.fire_ticks = 100;
                     self.player.sulfuric_fire = false;
                     self.player.fall_distance = 0.;

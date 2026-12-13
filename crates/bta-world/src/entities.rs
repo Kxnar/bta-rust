@@ -20,7 +20,7 @@ use crate::{
     inventory::{Inventory, ItemStack},
     physics::move_body,
 };
-use crate::{ChunkPos, save_state};
+use crate::{ChunkPos, player::Assailant, save_state};
 use bta_core::nbt::{Compound, NbtTag as Tag};
 use bta_core::{registry::RegistryBundle, rng::JavaRandom};
 pub use extended::{MobProperties, MobSpecies, WolfShakePose, WorldEntity, WorldEntityKind};

@@ -77,12 +77,15 @@ pub(super) fn tick_projectile(
             return e.age < 1200;
         }
     }
-    let owner_species = |owner: Option<u64>| {
+    let owner_mob = |owner: Option<u64>| {
         let id = owner?;
-        targets
-            .iter()
-            .find(|(i, _, _)| *i == id)
-            .map(|(_, species, _)| *species)
+        let (_, species, b) = targets.iter().find(|(i, _, _)| *i == id)?;
+        let feet = DVec3::new(
+            (b.min_x + b.max_x) * 0.5,
+            b.min_y,
+            (b.min_z + b.max_z) * 0.5,
+        );
+        Some(Assailant::mob(*species, feet))
     };
     let bouncy = kind == Cannonball && e.original.contains_key("BtaRustBounceFuse");
     if bouncy && let Some(Tag::Byte(fuse)) = e.original.get_mut("BtaRustBounceFuse") {
@@ -92,7 +95,7 @@ pub(super) fn tick_projectile(
                 _ => None,
             };
             let blast = crate::entities::Blast {
-                source: crate::entities::BlastSource::of_owner(owner, owner_species(owner)),
+                source: crate::entities::BlastSource::of_owner(owner, owner_mob(owner)),
                 flaming: false,
             };
             effects.blasts.push((p + DVec3::Y * 0.25, 1.5, blast));
@@ -145,27 +148,18 @@ pub(super) fn tick_projectile(
         if let Some(distance) = player_hit.filter(|d| actor.is_none_or(|(a, _, _)| *d <= a)) {
             let before = player.health;
             // ProjectileArrow passes the owner to hurt, or itself if ownerless.
-            let attacker = match owner {
-                Some(0) => Some("minecraft:player"),
-                Some(_) => owner_species(owner).map(MobSpecies::key),
-                None if arrow => Some(kind.key()),
-                None => None,
-            };
-            if let Some(key) = attacker {
-                player.note_attacker(key, damage);
-            }
-            let source = match owner {
-                Some(0) => Some(player.position),
-                Some(id) => targets.iter().find(|(i, _, _)| *i == id).map(|(_, _, b)| {
-                    DVec3::new(
-                        (b.min_x + b.max_x) * 0.5,
-                        b.min_y,
-                        (b.min_z + b.max_z) * 0.5,
-                    )
+            let by = match owner {
+                Some(0) => Some(Assailant::player(player.position)),
+                // Java keeps the reference to a shooter that has left the world.
+                Some(_) => owner_mob(owner)
+                    .or_else(|| arrow.then(|| Assailant::mob(MobSpecies::Skeleton, p))),
+                None => arrow.then(|| Assailant {
+                    key: kind.key(),
+                    at: p,
+                    scaled: true,
                 }),
-                None => arrow.then_some(p),
             };
-            let accepted = player.damage_from(damage, source);
+            let accepted = player.hurt(world.difficulty, damage, DamageType::Combat, by);
             if arrow && accepted {
                 effects.sounds.push(e.arrow_impact_sound(p));
             }
@@ -251,7 +245,7 @@ pub(super) fn tick_projectile(
         if kind == Fireball || kind == Cannonball && (block.is_some() || bouncy) {
             // ProjectileFireball explodes flaming; both blame their owner.
             let blast = crate::entities::Blast {
-                source: crate::entities::BlastSource::of_owner(owner, owner_species(owner)),
+                source: crate::entities::BlastSource::of_owner(owner, owner_mob(owner)),
                 flaming: kind == Fireball,
             };
             effects

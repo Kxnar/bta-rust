@@ -1,5 +1,6 @@
 use super::*;
 use crate::entities::{WorldEntity, WorldEntityKind};
+use crate::player::Assailant;
 use std::collections::VecDeque;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -153,12 +154,12 @@ impl Sim {
         if blast.source == BlastSource::World && !self.rule_or("doExplosionGriefing", true) {
             terrain = false;
         }
-        let attacker = match blast.source {
-            BlastSource::Mob(Some(species)) => Some(species.key()),
-            BlastSource::Player => Some("minecraft:player"),
-            _ => None,
+        let by = match blast.source {
+            BlastSource::Mob(mob) => mob,
+            BlastSource::Player => Some(Assailant::player(self.player.position)),
+            BlastSource::World => None,
         };
-        let points = self.explode_with_terrain(pos, size, terrain, attacker);
+        let points = self.explode_with_terrain(pos, size, terrain, by);
         if terrain && blast.flaming {
             self.explosion_fire(&points);
         }
@@ -185,7 +186,7 @@ impl Sim {
         pos: DVec3,
         size: f32,
         terrain: bool,
-        attacker: Option<&'static str>,
+        by: Option<Assailant>,
     ) -> std::collections::BTreeSet<BlockPos> {
         let points = crate::explosion::affected_blocks(
             &self.world,
@@ -199,16 +200,7 @@ impl Sim {
         if let Some((damage, push)) =
             crate::explosion::impact(&self.world, pos, size, self.player.position, body)
         {
-            if let Some(key) = attacker {
-                self.player.note_attacker(key, damage);
-            }
-            // Creeper blasts originate at the attacker's horizontal position.
-            let source = match attacker {
-                Some("minecraft:creeper") => Some(pos),
-                Some("minecraft:player") => Some(self.player.position),
-                _ => None,
-            };
-            self.player.blast_damage(damage, push, source);
+            self.player.blast(self.world.difficulty, damage, push, by);
         }
         self.particle(ParticleKind::Explosion, pos);
         let pitch = (1.0 + (self.sound_rng.next_float() - self.sound_rng.next_float()) * 0.2) * 0.7;

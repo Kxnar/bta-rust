@@ -72,25 +72,25 @@ impl Hurt {
 }
 
 /// `Explosion.exploder`, which decides the griefing rule, and `isFlaming`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Blast {
     pub source: BlastSource,
     pub flaming: bool,
 }
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum BlastSource {
     /// No exploder: primed TNT, beds and ownerless projectiles (`doExplosionGriefing`).
     World,
     Player,
     /// A mob, or a projectile a mob fired (`doMobGriefing`).
-    Mob(Option<MobSpecies>),
+    Mob(Option<Assailant>),
 }
 impl BlastSource {
-    pub(crate) fn of_owner(owner: Option<u64>, species: Option<MobSpecies>) -> Self {
+    pub(crate) fn of_owner(owner: Option<u64>, mob: Option<Assailant>) -> Self {
         match owner {
             None => Self::World,
             Some(0) => Self::Player,
-            Some(_) => Self::Mob(species),
+            Some(_) => Self::Mob(mob),
         }
     }
 }
