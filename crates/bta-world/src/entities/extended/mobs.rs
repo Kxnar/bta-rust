@@ -187,6 +187,7 @@ pub(super) fn tick_slime(
 ) {
     let p = e.state.position;
     let delta = player.position - p;
+    let was_grounded = e.grounded;
     let size = match e.original.get("Size") {
         Some(Tag::Int(n)) => n.saturating_add(1).clamp(1, 4),
         _ => 1,
@@ -196,6 +197,16 @@ pub(super) fn tick_slime(
             e.wander = (e.rng.next_int_bounded(20) + 10) as u32;
             if delta.length() < 16. {
                 e.wander /= 3;
+            }
+            if size > 1 {
+                // AUDIO-25: `MobSlime.updateAI`'s jump cue, pitch scaled by 0.8.
+                let pitch = ((e.rng.next_float() - e.rng.next_float()) * 0.2 + 1.) * 0.8;
+                effects.sounds.push(EntitySound {
+                    key: "mob.slime",
+                    position: p,
+                    volume: 0.6,
+                    pitch,
+                });
             }
             let dir = (delta * DVec3::new(1., 0., 1.)).normalize_or_zero();
             e.velocity = dir * 0.1 * f64::from(size) + DVec3::Y * 0.42;
@@ -211,6 +222,22 @@ pub(super) fn tick_slime(
         }
     }
     e.advance(world, player.position, e.ext_bounds(), true, false);
+    if e.grounded && !was_grounded {
+        // `MobSlime.tick` landing: the item-particle rolls come first, then the
+        // landing cue (AUDIO-25) for slimes above size 2, pitch divided by 0.8.
+        for _ in 0..size * 8 {
+            let _ = (e.rng.next_float(), e.rng.next_float());
+        }
+        if size > 2 {
+            let pitch = ((e.rng.next_float() - e.rng.next_float()) * 0.2 + 1.) / 0.8;
+            effects.sounds.push(EntitySound {
+                key: "mob.slime",
+                position: e.state.position,
+                volume: 0.6,
+                pitch,
+            });
+        }
+    }
 }
 impl Entities {
     pub(crate) fn water_entries(&mut self) -> impl Iterator<Item = crate::sim::ParticleEvent> + '_ {

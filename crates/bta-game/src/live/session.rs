@@ -225,6 +225,7 @@ impl LiveApp {
     }
 
     pub(super) fn tick(&mut self) -> Result<()> {
+        self.gui.tick_guidebook();
         let in_game = self.gui.in_game();
         let axis = |a: bool, b: bool| f32::from(u8::from(a)) - f32::from(u8::from(b));
         let pad = self.controllers.state;

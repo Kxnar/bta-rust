@@ -1,4 +1,6 @@
 mod combat;
+#[cfg(test)]
+pub(crate) use combat::WolfVoice;
 pub use combat::{DebugOutline, EntitySound};
 mod extended;
 mod interact;
@@ -156,6 +158,8 @@ struct Entity<K = EntityKind> {
     homing: Option<u16>,
     /// Chainlinks an armored zombie's hurt dropped: position and velocity.
     shed: Vec<(DVec3, DVec3)>,
+    /// `Mob.livingSoundTime`.
+    living_sound_time: i32,
 }
 struct MobFeedback<'a> {
     world: &'a World,
@@ -744,6 +748,7 @@ impl<K> Entity<K> {
             pending_fizz: None,
             homing: None,
             shed: Vec::new(),
+            living_sound_time: 0,
         }
     }
     /// `Mob(World)`: every new mob rolls `random.nextInt(255)` as its skin variant.

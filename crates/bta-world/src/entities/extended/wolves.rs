@@ -95,6 +95,24 @@ pub(crate) fn owned_wolf(data: &Compound, owner: Option<u128>) -> bool {
     }
 }
 impl Entities {
+    /// `EntityLightning.tick` at life 2 calls `MobWolf.whine` on every wolf:
+    /// the ambient countdown restarts and the whine plays at the wolf's feet.
+    pub(crate) fn whine_wolves(&mut self) {
+        for wolf in &mut self.extra {
+            if wolf.state.kind != WorldEntityKind::Mob(MobSpecies::Wolf) {
+                continue;
+            }
+            wolf.living_sound_time =
+                -super::super::combat::ambient_sound_interval(MobSpecies::Wolf);
+            let pitch = (wolf.rng.next_float() - wolf.rng.next_float()) * 0.2 + 1.;
+            self.sounds.push(EntitySound {
+                key: "mob.wolf.whine",
+                position: wolf.state.position,
+                volume: 0.4,
+                pitch,
+            });
+        }
+    }
     pub(crate) fn anger_wolves(&mut self, struck: u64) {
         let Some(wolf) = self.extra.iter_mut().find(|e| e.state.id == struck) else {
             return;

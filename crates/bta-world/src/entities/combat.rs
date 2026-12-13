@@ -412,6 +412,7 @@ impl Entities {
         let mut blasts = Vec::new();
         let mut shots = Vec::new();
         let mut attackers = Vec::new();
+        let mut cues: Vec<EntitySound> = Vec::new();
         let mut ai = |player: &mut Player,
                       id: u64,
                       motion: &mut DVec3,
@@ -419,7 +420,8 @@ impl Entities {
                       pose_pos: DVec3,
                       data: &mut Compound,
                       species: MobSpecies,
-                      grounded: bool| {
+                      grounded: bool,
+                      rng: &mut JavaRandom| {
             let delta = player.position - pose_pos;
             let range = delta.length();
             if peaceful || range > 128. {
@@ -483,6 +485,16 @@ impl Entities {
                     _ => 0,
                 };
                 let fuse = if visible && range < if elapsed > 0 { 7. } else { 3. } {
+                    if elapsed == 0 {
+                        // AUDIO-17: `MobCreeper.attackEntity` plays the fuse cue when
+                        // the swell starts.
+                        cues.push(EntitySound {
+                            key: "mob.creeper.fuse",
+                            position: pose_pos,
+                            volume: 1.,
+                            pitch: 1.,
+                        });
+                    }
                     elapsed.saturating_add(1)
                 } else {
                     elapsed.saturating_sub(1).max(0)
@@ -508,6 +520,14 @@ impl Entities {
                     let lift = f64::from(delta.x.hypot(delta.z) as f32 * 0.2);
                     let vertical = player.eye().y - 0.2 - origin.y + lift;
                     let aim = DVec3::new(delta.x, vertical, delta.z);
+                    // AUDIO-26: `MobSkeleton.attackEntity`'s bow cue, drawn from the mob's
+                    // own random before the arrow's spread.
+                    cues.push(EntitySound {
+                        key: "random.bow",
+                        position: pose_pos,
+                        volume: 1.,
+                        pitch: 1. / (rng.next_float() * 0.4 + 0.8),
+                    });
                     shots.push((id, WorldEntityKind::Arrow, origin, aim));
                     data.insert(key.into(), Tag::Short(30));
                 }
@@ -521,6 +541,23 @@ impl Entities {
                     _ => None,
                 };
                 if let Some((kind, delay)) = projectile {
+                    // AUDIO-26 (`MobSnowman.attackEntity`: half volume, 0.4 numerator)
+                    // and AUDIO-09 (`MobGhast.updateAI` on release).
+                    match species {
+                        MobSpecies::Snowman => cues.push(EntitySound {
+                            key: "random.bow",
+                            position: pose_pos,
+                            volume: 0.5,
+                            pitch: 0.4 / (rng.next_float() * 0.4 + 0.8),
+                        }),
+                        MobSpecies::Ghast => cues.push(EntitySound {
+                            key: "mob.ghast.fireball",
+                            position: pose_pos,
+                            volume: 10.,
+                            pitch: (rng.next_float() - rng.next_float()) * 0.2 + 1.,
+                        }),
+                        _ => {}
+                    }
                     let aim = (to + DVec3::Y * (to.x.hypot(to.z) * 0.2)).normalize_or_zero();
                     shots.push((id, kind, head + aim * 0.6, aim * 0.6));
                     data.insert(key.into(), Tag::Short(delay));
@@ -559,6 +596,7 @@ impl Entities {
                 &mut e.original,
                 e.state.kind.into(),
                 e.grounded,
+                &mut e.rng,
             );
             if retained
                 && (player.position.distance_squared(e.state.position) > 16. * 16.
@@ -618,6 +656,7 @@ impl Entities {
                         &mut e.original,
                         k,
                         e.grounded,
+                        &mut e.rng,
                     );
                 }
                 if k == MobSpecies::Slime && peaceful {
@@ -631,6 +670,7 @@ impl Entities {
         {
             player.stat_events.most_wanted = true;
         }
+        self.sounds.append(&mut cues);
         for (id, species) in attackers {
             self.alert_wolves(w, player.position, id, species, false);
         }
@@ -932,6 +972,73 @@ impl EntitySound {
         };
         Some(Self {
             key: if dead { death } else { hurt },
+            position,
+            volume,
+            pitch,
+        })
+    }
+}
+
+/// `Mob.getAmbientSoundInterval`: 80 ticks, or 120 for `MobAnimal` and `MobWaterAnimal`.
+pub(crate) fn ambient_sound_interval(mob: MobSpecies) -> i32 {
+    use MobSpecies::*;
+    match mob {
+        Pig | Sheep | Cow | Chicken | Wolf | Deer | Squid => 120,
+        _ => 80,
+    }
+}
+
+/// The parts of a wolf that `MobWolf.getLivingSound` reads.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct WolfVoice {
+    pub angry: bool,
+    pub tamed: bool,
+    pub health: i32,
+}
+
+impl EntitySound {
+    /// `Mob.playLivingSound`: the species' `getLivingSound` at `getSoundVolume`.
+    /// Creepers, slimes and squid have no living sound and draw nothing. Deer,
+    /// butterflies and fireflies return an empty name: silent, but the pitch is
+    /// still drawn. `getLivingSound` runs before the pitch (the wolf rolls its
+    /// own bark choice first).
+    pub(crate) fn living(
+        mob: MobSpecies,
+        wolf: WolfVoice,
+        position: DVec3,
+        rng: &mut JavaRandom,
+    ) -> Option<Self> {
+        use MobSpecies::*;
+        let (key, volume): (&'static str, f32) = match mob {
+            Zombie | ArmoredZombie | Giant | Snowman => ("mob.zombie", 1.),
+            ZombiePigman => ("mob.zombiepig.zpig", 1.),
+            Skeleton => ("mob.skeleton", 1.),
+            Spider | Scorpion => ("mob.spider", 1.),
+            Ghast => ("mob.ghast.moan", 10.),
+            Pig => ("mob.pig", 1.),
+            Sheep => ("mob.sheep", 1.),
+            Cow => ("mob.cow", 0.4),
+            Chicken => ("mob.chicken", 1.),
+            Wolf => (
+                if wolf.angry {
+                    "mob.wolf.growl"
+                } else if rng.next_int_bounded(3) == 0 {
+                    if wolf.tamed && wolf.health < 20 / 2 {
+                        "mob.wolf.whine"
+                    } else {
+                        "mob.wolf.panting"
+                    }
+                } else {
+                    "mob.wolf.bark"
+                },
+                0.4,
+            ),
+            Deer | Butterfly | FireflyCluster => ("", if mob == Deer { 0.4 } else { 1. }),
+            Creeper | Slime | Squid => return None,
+        };
+        let pitch = (rng.next_float() - rng.next_float()) * 0.2 + 1.;
+        (!key.is_empty()).then_some(Self {
+            key,
             position,
             volume,
             pitch,

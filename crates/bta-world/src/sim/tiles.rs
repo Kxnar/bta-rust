@@ -561,15 +561,35 @@ impl Sim {
         if slots[usize::from(stack_selector)].is_none() {
             self.activate_redstone_ore(target, self.world.block(target));
             match self.world.block(target) {
+                // `BlockLogicNote.onActivatorInteracted` (AUDIO-20): raise the note by
+                // one, play it, and notify the neighbors.
+                NOTE_BLOCK => {
+                    let meta = self.world.meta(target);
+                    let note = (meta & 63) % 25;
+                    let raised = meta & !63 | ((note + 1) % 25);
+                    self.world.set_block(target, NOTE_BLOCK, raised);
+                    self.play_note(target, raised);
+                }
                 BASKET if self.basket(target).is_some_and(|items| !items.is_empty()) => {
                     self.basket_drop_contents(target);
                 }
-                AIR => self.sounds.push((p, "tile.activator.click")),
+                // `BlockLogicActivator.useItem` plays at the integer block coordinates.
+                AIR => self.world_sound(
+                    "tile.activator.click",
+                    DVec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z)),
+                    1.0,
+                    1.0,
+                ),
                 _ => {}
             }
         } else {
             // The base Item.onUseByActivator leaves its stack intact.
-            self.sounds.push((p, "tile.activator.use"));
+            self.world_sound(
+                "tile.activator.use",
+                DVec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z)),
+                1.0,
+                1.0,
+            );
         }
     }
     pub(crate) fn seat(&self, p: BlockPos) -> Option<bool> {

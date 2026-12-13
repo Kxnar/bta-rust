@@ -267,3 +267,18 @@ fn sprinting_follows_the_game_rule_and_double_tap() {
     walk(&mut s, 1., false);
     assert!(!s.player.sprinting);
 }
+
+/// AUDIO-42: the cave ambience range is measured from the feet.
+#[test]
+fn cave_ambience_measures_from_the_feet() {
+    use super::farming::cave_cue_in_range;
+    let feet = DVec3::new(0.5, 10., 0.5);
+    // A cell three blocks above the feet: Java plays it, the eye (1.62 up) is too close.
+    let cell = DVec3::new(0.5, 13.0, 0.5);
+    assert!(cave_cue_in_range(cell, feet));
+    assert!(!cave_cue_in_range(cell, feet + DVec3::Y * 1.62));
+    assert!(!cave_cue_in_range(feet + DVec3::new(2., 0., 0.), feet));
+    assert!(cave_cue_in_range(feet + DVec3::new(2.01, 0., 0.), feet));
+    assert!(cave_cue_in_range(feet + DVec3::new(7.99, 0., 0.), feet));
+    assert!(!cave_cue_in_range(feet + DVec3::new(8., 0., 0.), feet));
+}

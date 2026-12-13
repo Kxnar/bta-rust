@@ -566,6 +566,16 @@ impl GuiState {
     pub(crate) fn take_button_click(&mut self) -> bool {
         std::mem::take(&mut self.button_clicked)
     }
+
+    /// `ScreenGuidebook.tick`: the page cue may play again.
+    pub(crate) fn tick_guidebook(&mut self) {
+        self.guide.can_play_sound = true;
+    }
+
+    /// The pitch of a `random.page` cue the guidebook raised this frame.
+    pub(crate) fn take_page_sound(&mut self) -> Option<f32> {
+        self.guide.page_sound.take()
+    }
 }
 
 #[cfg(test)]

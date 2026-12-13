@@ -229,15 +229,9 @@ impl Sim {
             }
         }
     }
-    fn door_sound(&mut self, p: BlockPos, open: bool) {
-        self.sounds.push((
-            p,
-            if open {
-                "random.door_open"
-            } else {
-                "random.door_close"
-            },
-        ));
+    /// Powered doors, gates and trapdoors share `RenderGlobal.levelEvent` 1003.
+    fn door_sound(&mut self, p: BlockPos, _open: bool) {
+        self.door_event(p);
     }
     fn repeater_power(&self, p: BlockPos, m: u8) -> bool {
         let d = repeater_input(m);
@@ -379,6 +373,12 @@ impl Sim {
 }
 
 impl Sim {
+    /// `BlockLogicPistonBase.triggerEvent` (AUDIO-23): volume 0.5, pitch
+    /// `rand * 0.25 + 0.6` from the world random.
+    fn piston_sound(&mut self, p: BlockPos, key: &'static str) {
+        let pitch = self.drop_rng.next_float() * 0.25 + 0.6;
+        self.world_sound(key, super::effects::center(p), 0.5, pitch);
+    }
     fn piston(&mut self, p: BlockPos, id: u16, meta: u8) {
         let Some(&dir) = Direction::ALL.get(usize::from(meta & 7)) else {
             return;
@@ -418,7 +418,7 @@ impl Sim {
             }
             self.world.set_block(head, 522, base & 31);
             self.world.set_block(p, id, base | 64);
-            self.sounds.push((p, "tile.piston.out"));
+            self.piston_sound(p, "tile.piston.out");
         } else {
             if self.world.block(head) == 522 {
                 self.world.set_block(head, AIR, 0);
@@ -431,7 +431,7 @@ impl Sim {
                 }
             }
             self.world.set_block(p, id, base);
-            self.sounds.push((p, "tile.piston.in"));
+            self.piston_sound(p, "tile.piston.in");
         }
     }
 }
@@ -492,7 +492,14 @@ impl Sim {
                     .is_some_and(|b| b.intersects(&area));
         if on != was {
             self.world.set_block(p, id, m ^ 1);
-            self.sounds.push((p, "random.click"));
+            // `BlockLogicPressurePlate.updateState` (AUDIO-21): 0.3 volume, pitch 0.6 on
+            // press and 0.5 on release, 0.1 above the plate's cell floor.
+            self.world_sound(
+                "random.click",
+                DVec3::new(p.x as f64 + 0.5, p.y as f64 + 0.1, p.z as f64 + 0.5),
+                0.3,
+                if on { 0.6 } else { 0.5 },
+            );
         }
         if on {
             self.schedule_tick(p, id, base + 20);
@@ -588,7 +595,14 @@ impl Sim {
                 if on != (id == 501) {
                     self.world.set_block(p, if on { 501 } else { 500 }, m);
                     if on {
-                        self.sounds.push((p, "tile.sensor_block.sense"));
+                        // `TileEntitySensor.tick` (AUDIO-23): pitch is `world.rand.nextFloat()`.
+                        let pitch = self.drop_rng.next_float();
+                        self.world_sound(
+                            "tile.sensor_block.sense",
+                            super::effects::center(p),
+                            1.0,
+                            pitch,
+                        );
                     }
                 }
                 if self.world.container(p).as_ref() != Some(&sensor) {

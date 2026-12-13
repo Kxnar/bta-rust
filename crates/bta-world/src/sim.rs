@@ -1055,6 +1055,10 @@ impl Sim {
             &self.entities,
             self.player.bounds(),
         );
+        // AUDIO-18: `EntityLightning.tick` at life 2 makes every wolf whine.
+        if self.weather_manager.snapshot().lightning_strike.is_some() {
+            self.entities.whine_wolves();
+        }
         self.weather_manager.update_day(self.seasons.time);
         self.update_camera_fog();
         self.tick_portal();

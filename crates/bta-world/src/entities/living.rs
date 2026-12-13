@@ -356,6 +356,7 @@ impl<K> Entity<K> {
         if mob == MobSpecies::ZombiePigman {
             self.pigman_grunt(sounds);
         }
+        self.living_call(mob, sounds);
         let mut died = false;
         // The end of the previous Entity.move: rain puts a burning mob out.
         if self.fire > 0
@@ -434,6 +435,29 @@ impl<K> Entity<K> {
             .insert("Anger".into(), Tag::Short(anger as i16));
         self.original
             .insert("BtaRustSoundDelay".into(), Tag::Int(delay));
+    }
+    /// `Mob.baseTick`'s ambient roll (AUDIO-08): `nextInt(1000) < livingSoundTime++`
+    /// plays the living call and restarts the countdown at the species interval.
+    fn living_call(&mut self, mob: MobSpecies, sounds: &mut Vec<EntitySound>) {
+        let roll = self.rng.next_int_bounded(1000);
+        let time = self.living_sound_time;
+        self.living_sound_time = time.saturating_add(1);
+        if roll >= time {
+            return;
+        }
+        self.living_sound_time = -combat::ambient_sound_interval(mob);
+        let wolf = if mob == MobSpecies::Wolf {
+            combat::WolfVoice {
+                angry: self.original.get("Angry") == Some(&Tag::Byte(1)),
+                tamed: extended::tamed_wolf(&self.original),
+                health: i32::from(*self.health(mob)),
+            }
+        } else {
+            combat::WolfVoice::default()
+        };
+        if let Some(sound) = EntitySound::living(mob, wolf, self.state.position, &mut self.rng) {
+            sounds.push(sound);
+        }
     }
     /// The start of `MobZombiePig.tick`: the delayed angry grunt.
     fn pigman_grunt(&mut self, sounds: &mut Vec<EntitySound>) {
