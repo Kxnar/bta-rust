@@ -173,7 +173,7 @@ fn passive_population_and_hostile_pose_roundtrip() {
     assert!(state.limb_swing_amount > 0.);
     assert_eq!(state.limb_swing, state.limb_swing_amount);
     assert!(
-        mobs.records()
+        mobs.records(None)
             .values()
             .flatten()
             .any(|t| t.get_string("id") == Some("minecraft:skeleton")
@@ -538,7 +538,7 @@ fn imported_item_with_negative_lifetime_stays() {
     for _ in 0..3 {
         sim.step(InputFrame::default()).unwrap();
     }
-    let lifetimes: Vec<_> = sim.entities.records()[&ChunkPos::default()]
+    let lifetimes: Vec<_> = sim.entities.records(None)[&ChunkPos::default()]
         .iter()
         .map(|t| t.get_int("Lifetime"))
         .collect();

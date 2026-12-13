@@ -295,15 +295,27 @@ impl LiveApp {
         s.fx.player_sounds = crate::gui::player_hurt_sounds(cfg);
         let autosave_ticks = u64::from(crate::gui::autosave_seconds(cfg)) * 20;
         s.sim.turn_with_vehicle = cfg.option_switch("turn_with_vehicle", true);
-        let events = s.sim.step(input).context("simulation tick")?;
-        s.yaw = s.sim.player.yaw;
         // World.tick: `AUTOSAVE` when the timer is non-zero, saving whenever
-        // `runtime % (seconds * 20) == 0`.
-        if autosave_ticks > 0
-            && s.sim.ticks.is_multiple_of(autosave_ticks)
+        // `runtime % (seconds * 20) == 0`, tested before the runtime advances:
+        // the first tick of a session saves (SAVE-10).
+        if autosave_due(s.sim.ticks, autosave_ticks)
             && let Err(e) = s.sim.save_dirty_chunks()
         {
             tracing::warn!("autosave failed: {e:#}");
+        }
+        let was_dead = s.sim.player.dead;
+        let events = s.sim.step(input).context("simulation tick")?;
+        s.yaw = s.sim.player.yaw;
+        if was_dead && !s.sim.player.dead {
+            s.pitch = s.sim.player.pitch;
+            // Respawning from the Nether changes dimension (WORLD-39).
+            if s.sim.dimension != s.dimension {
+                enter_dimension(s)?;
+                if let Some(r) = &mut self.renderer {
+                    r.clear_world()?;
+                }
+                self.audio.stop_music();
+            }
         }
         s.hotbar = None;
         s.fx.absorb_world(&mut s.sim);
@@ -531,10 +543,18 @@ impl LiveApp {
 /// Move the session through the portal (`Minecraft.usePortal`) and restart streaming.
 fn travel(s: &mut Session) -> Result<()> {
     s.sim.use_portal()?;
+    enter_dimension(s)
+}
+
+fn enter_dimension(s: &mut Session) -> Result<()> {
     s.prev_pos = s.sim.player.position;
     s.streamer.reset(&s.sim.world, Some(&s.save_root))?;
     s.fx.reset_world_state();
     Ok(())
+}
+
+fn autosave_due(runtime: u64, interval: u64) -> bool {
+    interval > 0 && runtime.is_multiple_of(interval)
 }
 
 /// The container screen for a `bta_world` screen request. Blast furnaces, trommels
@@ -610,5 +630,18 @@ mod click_tests {
             click_actions(&mut clock, false, false, true, false, true),
             (AttackClick::Inactive, false)
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// SAVE-10: `World.tick` tests the runtime before advancing it.
+    #[test]
+    fn the_first_tick_autosaves() {
+        use super::autosave_due;
+        assert!(autosave_due(0, 100));
+        assert!(!autosave_due(1, 100) && !autosave_due(99, 100));
+        assert!(autosave_due(100, 100));
+        assert!(!autosave_due(0, 0), "the timer is off");
     }
 }

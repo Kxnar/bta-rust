@@ -133,6 +133,14 @@ impl Entities {
             .iter()
             .any(|e| e.state.id == id && e.state.kind == EntityKind::Passive(MobKind::Pig))
     }
+    /// The handle of the entity loaded or spawned last.
+    pub(crate) fn last_id(&self) -> u64 {
+        self.next
+    }
+    /// A passive mob's save record.
+    pub(crate) fn record(&self, id: u64) -> Option<Tag> {
+        Some(self.list.iter().find(|e| e.state.id == id)?.save())
+    }
     /// Remove an entity and return its save record (`World.setEntityDead`
     /// before `Minecraft.usePortal` carries a mount to the other dimension).
     pub(crate) fn take_record(&mut self, id: u64) -> Option<Tag> {

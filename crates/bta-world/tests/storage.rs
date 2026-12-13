@@ -646,11 +646,14 @@ fn native_hotbar_sleep_score_and_tile_checkpoint() -> io::Result<()> {
         (27, 29)
     );
     assert_eq!(sim.player.score, 73);
-    assert_eq!(
-        (sim.player.sleep_pos, sim.player.sleep_ticks),
-        (Some(head), 15)
-    );
-    for _ in 15..99 {
+    // SAVE-03: Player.readAdditionalSaveData wakes a player saved in bed and
+    // stands them in the first free cell around the head.
+    assert!(!sim.player.sleeping);
+    assert_eq!(sim.player.sleep_pos, Some(head));
+    assert_eq!(sim.world.meta(head) & 4, 0);
+    assert_eq!(sim.player.position, glam::DVec3::new(3.5, 7.1, 6.5));
+    sim.sleep_at(head);
+    for _ in 0..99 {
         sim.step(InputFrame::default())?;
     }
     assert!(sim.player.sleeping);
@@ -1182,5 +1185,206 @@ fn unconverted_saves_are_refused() -> anyhow::Result<()> {
     bta_core::nbt::write_gzip_file(&path, &name, &level)?;
     let error = WorldStorage::open(&tmp.0).err().unwrap();
     assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    Ok(())
+}
+
+fn player_fields(sim: &Sim) -> bta_core::nbt::Compound {
+    let storage = sim.world.storage.as_ref().unwrap();
+    storage.level.player.clone().unwrap()
+}
+
+/// A flat save with a bed whose head is at (4, 7, 6), facing south.
+fn bed_world(root: &Path) -> anyhow::Result<(Sim, BlockPos)> {
+    let mut sim = Sim::new(World::create_new(
+        root,
+        "Bed",
+        FLAT_ORIGIN_SEED,
+        WorldType::Flat,
+    )?)?;
+    sim.execute_command("/gamerule doMobSpawning false");
+    let head = BlockPos { x: 4, y: 7, z: 6 };
+    sim.world.set_block(head.offset(Direction::North), 610, 0);
+    sim.world.set_block(head, 610, 8);
+    sim.player.position = glam::DVec3::new(4.5, 7., 3.5);
+    sim.seasons.time = 18000;
+    Ok((sim, head))
+}
+
+fn die_and_respawn(sim: &mut Sim) -> io::Result<()> {
+    sim.player.health = 0;
+    sim.player.dead = true;
+    sim.step(InputFrame::default())?;
+    sim.step(InputFrame {
+        commands: vec![InputCommand::Respawn],
+        ..Default::default()
+    })?;
+    Ok(())
+}
+
+/// WORLD-22: reach is three blocks per axis from the head's corner, and the
+/// sleeper lies towards the head in a 0.2 block box. WORLD-42: an occupied bit
+/// nobody sleeps behind does not block the bed, but is cleared by day.
+#[test]
+fn sleeping_follows_the_bed() -> anyhow::Result<()> {
+    let tmp = Temp::new()?;
+    let (mut sim, head) = bed_world(&tmp.0)?;
+    sim.player.position.z = 2.9;
+    sim.sleep_at(head);
+    assert!(!sim.player.sleeping && sim.drain_feedback().is_empty());
+    sim.player.position.z = 3.5;
+    sim.world.set_block(head, 610, 8 | 4);
+    sim.seasons.time = 6000;
+    sim.sleep_at(head);
+    assert!(!sim.player.sleeping);
+    assert_eq!(sim.world.meta(head), 8);
+    assert_eq!(
+        sim.drain_feedback(),
+        [
+            "Respawn point set.",
+            "You can only sleep at night or during thunderstorms."
+        ]
+    );
+    sim.world.set_block(head, 610, 8 | 4);
+    sim.seasons.time = 18000;
+    sim.sleep_at(head);
+    assert!(sim.player.sleeping);
+    assert!(sim.drain_feedback().is_empty(), "the spawn was already set");
+    assert_eq!(sim.player.position, glam::DVec3::new(4.5, 7.9375, 6. + 0.9));
+    sim.wake_up();
+    assert_eq!(sim.player.position, glam::DVec3::new(3.5, 7.1, 5.5));
+    Ok(())
+}
+
+/// WORLD-21: a destroyed or walled-in bed falls back to the world spawn and is
+/// forgotten; an intact one offers the first free cell beside it.
+/// SAVE-12: the death point is saved until the player returns to it.
+#[test]
+fn respawning_needs_a_usable_bed() -> anyhow::Result<()> {
+    let tmp = Temp::new()?;
+    let (mut sim, head) = bed_world(&tmp.0)?;
+    sim.sleep_at(head);
+    sim.wake_up();
+    sim.drain_feedback();
+    sim.player.position = glam::DVec3::new(30.5, 7., 3.5);
+    die_and_respawn(&mut sim)?;
+    assert_eq!(sim.player.position.x, 3.5);
+    assert_eq!(sim.player.position.z, 5.5);
+    sim.save_dirty_chunks()?;
+    assert_eq!(
+        player_fields(&sim)["LastDeathX"],
+        bta_core::nbt::NbtTag::Int(30)
+    );
+    sim.player.position = glam::DVec3::new(26.5, 7., 3.5);
+    sim.world.set_block(head, AIR, 0);
+    sim.step(InputFrame::default())?;
+    sim.save_dirty_chunks()?;
+    assert!(!player_fields(&sim).contains_key("LastDeathX"));
+    assert!(player_fields(&sim).contains_key("SpawnX"));
+    die_and_respawn(&mut sim)?;
+    assert_eq!(
+        sim.drain_feedback(),
+        ["Your home bed was missing or obstructed."]
+    );
+    let spawn = sim.world_spawn_position();
+    assert_eq!(sim.player.position.x, f64::from(spawn.x) + 0.5);
+    assert_eq!(sim.player.position.y, f64::from(spawn.y) + 1.);
+    sim.save_dirty_chunks()?;
+    assert!(!player_fields(&sim).contains_key("SpawnX"));
+    Ok(())
+}
+
+/// WORLD-20: an empty spawn column sends the respawn search to one with ground
+/// and saves that column.
+#[test]
+fn respawning_moves_an_empty_world_spawn() -> anyhow::Result<()> {
+    let tmp = Temp::new()?;
+    let kind = WorldType::OverworldDefault;
+    let mut sim = Sim::new(World::create_new(&tmp.0, "Spawn", 12345, kind)?)?;
+    let old = sim.world_spawn_position();
+    for y in 0..128 {
+        sim.world.set_block(BlockPos { y, ..old }, AIR, 0);
+    }
+    die_and_respawn(&mut sim)?;
+    let new = sim.world_spawn_position();
+    assert_ne!((new.x, new.z), (old.x, old.z));
+    assert_eq!(new.y, old.y);
+    let below = BlockPos {
+        y: new.y - 1,
+        ..new
+    };
+    assert!(sim.world.block(new) != AIR || sim.world.block(below) != AIR);
+    Ok(())
+}
+
+/// WORLD-39: dying in the Nether respawns in the Overworld.
+#[test]
+fn nether_deaths_respawn_in_the_overworld() -> anyhow::Result<()> {
+    let tmp = Temp::new()?;
+    let (mut sim, _) = bed_world(&tmp.0)?;
+    sim.travel_to(portal::destination(0, sim.player.position).unwrap())?;
+    assert_eq!(sim.dimension, 1);
+    die_and_respawn(&mut sim)?;
+    assert_eq!(sim.dimension, 0);
+    assert_eq!(sim.world.generator.world_type, WorldType::Flat);
+    let spawn = sim.world_spawn_position();
+    assert_eq!(sim.player.position.x, f64::from(spawn.x) + 0.5);
+    Ok(())
+}
+
+/// SAVE-04: a ridden pig is saved in the player's `Vehicle`, not in its chunk,
+/// and is mounted again on load. Dismounting drops the tag.
+#[test]
+fn a_ridden_pig_travels_in_the_player_file() -> anyhow::Result<()> {
+    use bta_core::nbt::NbtTag as Tag;
+    let tmp = Temp::new()?;
+    let (mut sim, _) = bed_world(&tmp.0)?;
+    sim.save_dirty_chunks()?;
+    drop(sim);
+    let path = tmp.0.join("level.dat");
+    let (name, mut level) = bta_core::nbt::read_gzip_file(&path)?;
+    let doubles = |v: [f64; 3]| Tag::List {
+        elem_tag: 6,
+        items: v.map(Tag::Double).to_vec(),
+    };
+    if let Tag::Compound(root) = &mut level
+        && let Some(Tag::Compound(data)) = root.get_mut("Data")
+        && let Some(Tag::Compound(player)) = data.get_mut("Player")
+    {
+        player.insert(
+            "Vehicle".into(),
+            Tag::compound([
+                ("id", Tag::String("minecraft:pig".into())),
+                ("Pos", doubles([4.5, 7., 3.5])),
+                ("Motion", doubles([0.; 3])),
+                ("Saddle", Tag::Byte(1)),
+                ("Health", Tag::Short(7)),
+            ]),
+        );
+    }
+    bta_core::nbt::write_gzip_file(&path, &name, &level)?;
+    let pigs = |sim: &Sim| {
+        sim.world
+            .loaded_chunks()
+            .flat_map(|p| sim.world.chunk_data(p).unwrap().entities)
+            .filter(|t| t.get_string("id") == Some("minecraft:pig"))
+            .count()
+    };
+    for _ in 0..2 {
+        let mut sim = Sim::new(World::open_save_dir(&tmp.0)?)?;
+        assert!(sim.mounted_entity().is_some());
+        sim.save_dirty_chunks()?;
+        let vehicle = &player_fields(&sim)["Vehicle"];
+        assert_eq!(vehicle.get_short("Health"), Some(7));
+        assert_eq!(pigs(&sim), 0);
+    }
+    let mut sim = Sim::new(World::open_save_dir(&tmp.0)?)?;
+    sim.step(InputFrame {
+        sneak: true,
+        ..Default::default()
+    })?;
+    assert_eq!(sim.mounted_entity(), None);
+    sim.save_dirty_chunks()?;
+    assert!(!player_fields(&sim).contains_key("Vehicle"));
+    assert_eq!(pigs(&sim), 1);
     Ok(())
 }

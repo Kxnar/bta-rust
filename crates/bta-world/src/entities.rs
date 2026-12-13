@@ -1115,9 +1115,10 @@ impl Entities {
         e.restore(t);
         true
     }
-    pub(crate) fn records(&self) -> BTreeMap<ChunkPos, Vec<Tag>> {
+    /// Every save record by chunk, leaving out one passive mob.
+    pub(crate) fn records(&self, skip: Option<u64>) -> BTreeMap<ChunkPos, Vec<Tag>> {
         let mut map = BTreeMap::<_, Vec<_>>::new();
-        for e in &self.list {
+        for e in self.list.iter().filter(|e| Some(e.state.id) != skip) {
             let chunk = crate::sim::column(e.state.position);
             map.entry(chunk).or_default().push(e.save());
         }

@@ -300,7 +300,7 @@ fn basket_discharge_positions_and_velocities_follow_java_float_arithmetic() {
     s.set_basket(p, [((COBBLE_STONE, 6), 100)].into());
     assert!(s.basket_drop_contents(p));
     let mut random = bta_core::rng::JavaRandom::new(s.world.generator.seed);
-    let entities = s.entities.records();
+    let entities = s.entities.records(None);
     let drops = &entities[&p.chunk()];
     assert_eq!(drops.len(), 2);
     for (record, size) in drops.iter().zip([64, 36]) {

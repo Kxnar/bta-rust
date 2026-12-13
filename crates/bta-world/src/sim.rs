@@ -1,5 +1,6 @@
 //! One call to step advances one authoritative 50 ms tick.
 mod actors;
+mod beds;
 mod blocks;
 mod carry;
 mod commands;
@@ -165,6 +166,8 @@ pub struct Sim {
     projectile_sound_rng: bta_core::rng::JavaRandom,
     progress: progression::Progress,
     bed_spawn: Option<BlockPos>,
+    /// `Player.lastDeathPoint` (SAVE-12).
+    last_death: Option<BlockPos>,
     seated: Option<BlockPos>,
     cart_screen: Option<u64>,
     /// Index into [`crate::art::ART`] used by the next placed painting (synched
@@ -212,16 +215,10 @@ impl Sim {
             )
         });
         let seed = world.generator.seed;
-        let mut p = DVec3::new(x as f64 + 0.5, y as f64, z as f64 + 0.5);
+        // The Player constructor stands on the saved supporting block.
+        let mut p = DVec3::new(x as f64 + 0.5, (y + 1) as f64, z as f64 + 0.5);
         world.ensure_chunk(column(p))?;
-        if world.storage.is_some()
-            && world
-                .blocks
-                .is_collidable(world.block(BlockPos { x, y, z }))
-        {
-            // Java saves the supporting block. Older native saves stored feet Y.
-            p.y += 1.;
-        } else if y <= 0 {
+        if y <= 0 {
             p.y = world.height(x, z).unwrap_or(1) as f64;
         }
         let mut player = Player::new(p);
@@ -242,13 +239,24 @@ impl Sim {
         if let Some(storage) = &world.storage {
             weather_manager.restore(&storage.dimension.weather);
         }
-        let bed_spawn = original_player
-            .get_int("SpawnX")
-            .zip(original_player.get_int("SpawnY"))
-            .zip(original_player.get_int("SpawnZ"))
-            .map(|((x, y), z)| BlockPos { x, y, z });
-        let sim = Self {
+        let point = |[x, y, z]: [&str; 3]| {
+            Some(BlockPos {
+                x: original_player.get_int(x)?,
+                y: original_player.get_int(y)?,
+                z: original_player.get_int(z)?,
+            })
+        };
+        let bed_spawn = point(["SpawnX", "SpawnY", "SpawnZ"]);
+        let last_death = point(["LastDeathX", "LastDeathY", "LastDeathZ"]);
+        // Player.tick spawns the pig saved with its rider and mounts it (SAVE-04).
+        let mounted = original_player
+            .get("Vehicle")
+            .filter(|t| matches!(t.get_string("id"), Some("minecraft:pig" | "Pig")))
+            .filter(|t| entities.load(t))
+            .map(|_| entities.last_id());
+        let mut sim = Self {
             bed_spawn,
+            last_death,
             fog_brightness: Default::default(),
             clouds: atmosphere::Clouds::new(world.generator.seed),
             spawn_position: p,
@@ -271,7 +279,7 @@ impl Sim {
             selected_painting_art: 0,
             painting_picker: false,
             sign_editor: None,
-            mounted: None,
+            mounted,
             rider_yaw_delta: 0.0,
             turn_with_vehicle: true,
             spawn_rng: bta_core::rng::JavaRandom::new(world.generator.seed),
@@ -316,6 +324,11 @@ impl Sim {
             falling_spawns: Vec::new(),
             destroy_delay: 0,
         };
+        if sim.original_player.get("Pos").is_none() {
+            // Minecraft.changeWorld: a new player starts clear of any block.
+            sim.raise_player();
+        }
+        sim.wake_loaded_player()?;
         Ok(sim)
     }
     pub fn precipitation_at(&self, position: BlockPos) -> Option<crate::Weather> {
@@ -450,27 +463,14 @@ impl Sim {
             cloud_height: kind.cloud_height(),
         }
     }
-    fn command(&mut self, cmd: InputCommand) {
+    fn command(&mut self, cmd: InputCommand) -> io::Result<()> {
         if self.player.dead && !matches!(cmd, InputCommand::Respawn | InputCommand::SetTime(_)) {
-            return;
+            return Ok(());
         }
         match cmd {
             InputCommand::Respawn => {
                 if self.player.dead {
-                    let armor = self.player.armor;
-                    let flight_speed = self.player.flight_speed;
-                    // Minecraft.respawn carries the game mode over (WORLD-40).
-                    let gamemode = self.player.gamemode;
-                    self.player = Player::new(self.respawn_position());
-                    self.player.flight_speed = flight_speed;
-                    self.player.gamemode = gamemode;
-                    if self.rule("keepInventory") {
-                        self.player.armor = armor;
-                        self.player.refresh_armor();
-                    }
-                    self.death_processed = false;
-                    self.screen = None;
-                    self.mining = None;
+                    self.respawn()?;
                 }
             }
             InputCommand::PickCreative(id) => {
@@ -572,6 +572,7 @@ impl Sim {
                 }
             }
         }
+        Ok(())
     }
     fn rule(&self, name: &str) -> bool {
         self.rule_or(name, false)
@@ -600,6 +601,7 @@ impl Sim {
         }
         self.wake_up();
         self.dismount();
+        self.last_death = Some(BlockPos::from_coords(self.player.position.to_array()));
         self.drop_held_object();
         self.death_processed = true;
         self.screen = None;
@@ -785,14 +787,11 @@ impl Sim {
             data.insert("hasRemovedBlock".into(), bta_core::nbt::NbtTag::Byte(0));
         }
     }
-    pub fn step(&mut self, input: InputFrame) -> io::Result<Vec<SimEvent>> {
+    pub fn step(&mut self, mut input: InputFrame) -> io::Result<Vec<SimEvent>> {
         self.world.begin_population_tick();
         // Load all chunks needed by this input before mutating player or clock state.
         let mut dest = self.player.position;
         for cmd in &input.commands {
-            if matches!(cmd, InputCommand::Respawn) && self.player.dead {
-                dest = self.bed_spawn.map_or(self.spawn_position, effects::center);
-            }
             if let InputCommand::Teleport(p) = cmd {
                 let v = DVec3::from(*p);
                 if v.is_finite() && v.abs().max_element() < 30_000_000. {
@@ -815,13 +814,19 @@ impl Sim {
         self.emit_player_death(&mut events);
         self.sounds.clear();
         self.switch_sounds.clear();
+        let deferred = input.defer_hotbar_controls;
         for cmd in input
             .commands
-            .iter()
-            .filter(|cmd| !input.defer_hotbar_controls || !cmd.selects_hotbar())
-            .cloned()
+            .clone()
+            .into_iter()
+            .filter(|cmd| !deferred || !cmd.selects_hotbar())
         {
-            self.command(cmd)
+            let respawned = self.player.dead && matches!(cmd, InputCommand::Respawn);
+            self.command(cmd)?;
+            if respawned {
+                // The new player's view replaces the one this frame captured.
+                (input.yaw, input.pitch) = (None, None);
+            }
         }
         let was_sleeping = self.player.sleeping;
         let old = self.player.position;
@@ -850,6 +855,7 @@ impl Sim {
                 }
             }
             self.record_player_movement();
+            self.tick_last_death();
         } else {
             self.player.advance_healing();
         }
@@ -975,7 +981,7 @@ impl Sim {
                 .filter(|cmd| cmd.selects_hotbar())
                 .cloned()
             {
-                self.command(cmd);
+                self.command(cmd)?;
             }
         }
         self.player.update_equip(self.displayed_item());

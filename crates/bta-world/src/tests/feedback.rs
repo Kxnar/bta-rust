@@ -232,7 +232,7 @@ fn mob_death_countdown_survives_native_reload_without_respending_loot() {
         mobs.begin_tick();
         assert!(mobs.mob_feedback(&world, &reg, &mut Vec::new()).is_empty());
     }
-    let saved = mobs.records();
+    let saved = mobs.records(None);
     assert!(
         saved
             .values()
