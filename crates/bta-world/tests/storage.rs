@@ -973,3 +973,214 @@ fn unknown_world_type_opens_as_the_default() -> anyhow::Result<()> {
     assert_eq!(w.generator.world_type, WorldType::OverworldExtended);
     Ok(())
 }
+
+/// Write one version 3 chunk of stone at section 4 into the Overworld.
+fn write_chunk(
+    root: &Path,
+    pos: ChunkPos,
+    extra: Vec<(&str, bta_core::nbt::NbtTag)>,
+) -> io::Result<()> {
+    use bta_core::nbt::NbtTag as Tag;
+    let mut blocks = vec![STONE as i16; 4096];
+    // A basket at chunk-local (3, 69, 5), in Y, Z, X section order.
+    blocks[5 << 8 | 5 << 4 | 3] = BASKET as i16;
+    let mut fields = vec![
+        ("Version", Tag::Int(3)),
+        ("xPos", Tag::Int(pos.x)),
+        ("zPos", Tag::Int(pos.z)),
+        ("TerrainPopulated", Tag::Byte(1)),
+        (
+            "Sections",
+            Tag::List {
+                elem_tag: 10,
+                items: vec![Tag::compound([
+                    ("yPos", Tag::Int(4)),
+                    ("Blocks", Tag::ShortArray(blocks)),
+                    ("BiomeMap", Tag::ByteArray(vec![5; 512])),
+                ])],
+            },
+        ),
+    ];
+    fields.extend(extra);
+    let fields = fields.into_iter().map(|(k, v)| (k.into(), v)).collect();
+    let level = Tag::compound([("Level", Tag::Compound(fields))]);
+    bta_core::region::RegionFile::open_or_create(root.join("dimensions/0/region/r.0.0.mcr"))?
+        .write_chunk_nbt(pos.x, pos.z, "", &level)
+}
+
+/// SAVE-30: a tile entity binds to the cell its coordinates wrap into, and is
+/// dropped where no tile block stands. SAVE-48: an entity positioned in another
+/// chunk is refused.
+#[test]
+fn misplaced_tiles_and_entities_load_like_java() -> io::Result<()> {
+    use bta_core::nbt::NbtTag as Tag;
+    let tmp = Temp::new()?;
+    World::create_new(&tmp.0, "Tiles", FLAT_ORIGIN_SEED, WorldType::Flat)?;
+    let pos = ChunkPos { x: 5, z: 2 };
+    let tile = |x, y, z, count| {
+        Tag::compound([
+            ("id", Tag::String("minecraft:basket".into())),
+            ("x", Tag::Int(x)),
+            ("y", Tag::Int(y)),
+            ("z", Tag::Int(z)),
+            (
+                "Items",
+                Tag::List {
+                    elem_tag: 10,
+                    items: vec![Tag::compound([
+                        ("id", Tag::Short(STONE as i16)),
+                        ("Damage", Tag::Short(0)),
+                        ("Count", Tag::Short(count)),
+                    ])],
+                },
+            ),
+        ])
+    };
+    let entity = |x: f64| {
+        Tag::compound([
+            ("id", Tag::String("minecraft:pig".into())),
+            (
+                "Pos",
+                Tag::List {
+                    elem_tag: 6,
+                    items: [x, 81., 40.].map(Tag::Double).to_vec(),
+                },
+            ),
+        ])
+    };
+    let list = |items| Tag::List {
+        elem_tag: 10,
+        items,
+    };
+    write_chunk(
+        &tmp.0,
+        pos,
+        vec![
+            (
+                "TileEntities",
+                // Wrong chunk but the right cell, then a stone cell.
+                list(vec![tile(3, 69, 5, 9), tile(84, 69, 37, 1)]),
+            ),
+            ("Entities", list(vec![entity(85.), entity(200.)])),
+        ],
+    )?;
+    let mut w = World::open_save_dir(&tmp.0)?;
+    w.ensure_chunk(pos)?;
+    let basket = BlockPos {
+        x: 83,
+        y: 69,
+        z: 37,
+    };
+    assert_eq!(w.block(basket), BASKET);
+    let Some(Container::Basket { items }) = w.container(basket) else {
+        panic!("the basket lost its tile");
+    };
+    assert_eq!(items[&(STONE, 0)], 9);
+    let data = w.chunk_data(pos).unwrap();
+    assert_eq!(data.tile_entities.len(), 1);
+    assert_eq!(data.tile_entities[0].get_int("x"), Some(83));
+    assert_eq!(data.entities.len(), 1);
+    Ok(())
+}
+
+/// SAVE-09: unset climate cells ask the world's biome provider. SAVE-37: an
+/// unregistered biome name reads as unset, so the provider answers for it too.
+#[test]
+fn missing_climate_comes_from_the_provider() -> io::Result<()> {
+    use bta_core::nbt::NbtTag as Tag;
+    let tmp = Temp::new()?;
+    let kind = WorldType::OverworldDefault;
+    World::create_new(&tmp.0, "Climate", 12345, kind)?;
+    let expected = World::new(12345, kind).generator.generate(5, 2);
+    for (z, name) in [(2, "example:removed"), (3, "minecraft:overworld.desert")] {
+        let pos = ChunkPos { x: 5, z };
+        write_chunk(
+            &tmp.0,
+            pos,
+            vec![(
+                "Registries",
+                Tag::compound([("Biomes", Tag::compound([(name, Tag::Int(5))]))]),
+            )],
+        )?;
+        let mut w = World::open_save_dir(&tmp.0)?;
+        w.ensure_chunk(pos)?;
+        let at = BlockPos {
+            x: 84,
+            y: 70,
+            z: z * 16 + 6,
+        };
+        if z == 2 {
+            assert_eq!(
+                w.temperature_at(at.x, at.z),
+                Some(expected.temperature_map[4 << 4 | 6])
+            );
+            let id = expected.sections[4].as_ref().unwrap().get_biome(4, 6, 6);
+            let native = expected
+                .biome_registry
+                .iter()
+                .find(|(_, v)| **v == i32::from(id))
+                .unwrap()
+                .0;
+            assert_eq!(w.biome_at(at), Some(native.as_str()));
+            assert!(!w.chunk_data(pos).unwrap().biome_registry.contains_key(name));
+        } else {
+            // A registered saved biome is kept.
+            assert_eq!(w.biome_at(at), Some(name));
+        }
+    }
+    Ok(())
+}
+
+/// SAVE-38: a new save holds the Nether and drift headers at once.
+#[test]
+fn new_worlds_write_every_dimension_header() -> io::Result<()> {
+    let tmp = Temp::new()?;
+    World::create_new(&tmp.0, "Headers", 1, WorldType::OverworldSkyblock)?;
+    let kind =
+        |dim| bta_core::level::DimensionData::from_world_dir(&tmp.0, dim).map(|d| d.world_type);
+    assert_eq!(kind(1)?, WorldType::NetherSkyblock.key());
+    assert_eq!(kind(2)?, "minecraft:drift.default");
+    Ok(())
+}
+
+/// SAVE-39: once another program stamps session.lock, this session's writes
+/// fail and leave the other program's files alone.
+#[test]
+fn a_stolen_session_lock_stops_every_write() -> io::Result<()> {
+    let tmp = Temp::new()?;
+    World::create_new(&tmp.0, "Lock", FLAT_ORIGIN_SEED, WorldType::Flat)?;
+    let mut w = World::open_save_dir(&tmp.0)?;
+    let pos = ChunkPos { x: 0, z: 0 };
+    w.ensure_chunk(pos)?;
+    let lock = tmp.0.join("session.lock");
+    assert_eq!(fs::read(&lock)?.len(), 8);
+    w.storage.as_ref().unwrap().save_metadata()?;
+    fs::write(&lock, 1i64.to_be_bytes())?;
+    let before = fs::read(tmp.0.join("level.dat"))?;
+    let error = w.storage.as_ref().unwrap().save_metadata().unwrap_err();
+    assert!(error.to_string().contains("accessed from another location"));
+    assert_eq!(fs::read(tmp.0.join("level.dat"))?, before);
+    fs::remove_file(&lock)?;
+    let error = w.storage.as_ref().unwrap().save_metadata().unwrap_err();
+    assert!(error.to_string().contains("Failed to check session lock"));
+    Ok(())
+}
+
+/// SAVE-35: a save older than the short block palette is refused, not emptied.
+#[test]
+fn unconverted_saves_are_refused() -> anyhow::Result<()> {
+    use bta_core::nbt::NbtTag as Tag;
+    let tmp = Temp::new()?;
+    World::create_new(&tmp.0, "Old", FLAT_ORIGIN_SEED, WorldType::Flat)?;
+    let path = tmp.0.join("level.dat");
+    let (name, mut level) = bta_core::nbt::read_gzip_file(&path)?;
+    if let Tag::Compound(root) = &mut level
+        && let Some(Tag::Compound(data)) = root.get_mut("Data")
+    {
+        data.insert("version".into(), Tag::Int(19132));
+    }
+    bta_core::nbt::write_gzip_file(&path, &name, &level)?;
+    let error = WorldStorage::open(&tmp.0).err().unwrap();
+    assert_eq!(error.kind(), io::ErrorKind::Unsupported);
+    Ok(())
+}

@@ -68,6 +68,27 @@ fn key(id: i8) -> &'static str {
         _ => unreachable!("provider returned an unregistered biome"),
     }
 }
+/// Whether `Registries.BIOMES` of the pinned client holds this key.
+pub(crate) fn is_registered(name: &str) -> bool {
+    const NETHER: [&str; 9] = [
+        "crag",
+        "volcanic_islands",
+        "sulfur_pools",
+        "crystal_plains",
+        "crystal_forest",
+        "old_world",
+        "old_world.desert",
+        "shelf",
+        "legacy.hell",
+    ];
+    if name == "minecraft:drift.drift" {
+        return true;
+    }
+    if let Some(nether) = name.strip_prefix("minecraft:nether.") {
+        return NETHER.contains(&nether);
+    }
+    (BIRCH_FOREST..=TUNDRA).any(|id| key(id) == name)
+}
 const RANGES: &[(i8, [f64; 6])] = &[
     (GLACIER, [0.0, 0.3, 0.0, 0.01, 0.0, 1.0]),
     (TUNDRA, [0.0, 0.3, 0.01, 0.1, 0.0, 1.0]),

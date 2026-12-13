@@ -1,3 +1,4 @@
+mod import;
 mod residency;
 
 use crate::{
@@ -464,6 +465,10 @@ impl World {
                     return false;
                 };
                 biomes.insert(key.to_owned(), i32::from(id));
+                chunk
+                    .meta
+                    .biome_registry
+                    .insert(key.to_owned(), i32::from(id));
                 id
             }
         };

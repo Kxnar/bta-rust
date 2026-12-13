@@ -100,6 +100,8 @@ fn directional_axis_clipping() {
     let expanded = b.expand(-1., 2., 0.);
     assert_eq!((expanded.min_x, expanded.max_y), (-1., 3.));
 }
+/// SAVE-32 and SAVE-35: both dense readers take a short palette, masked to 14
+/// bits; only version 1 reads biomes.
 #[test]
 fn sectioned_and_dense_layouts() {
     for version in [-1, 1] {
@@ -107,11 +109,7 @@ fn sectioned_and_dense_layouts() {
         let i = y + z * 256 + x * 4096;
         let mut b = vec![0i16; 65536];
         b[i] = if version == 1 { -1 } else { 212 };
-        let blocks = if version == 1 {
-            T::ShortArray(b)
-        } else {
-            T::ByteArray(b.into_iter().map(|v| v as u8).collect())
-        };
+        let blocks = T::ShortArray(b);
         let mut meta = vec![0; 65536];
         meta[i] = 232;
         let mut sky = vec![0; 32768];
@@ -132,12 +130,12 @@ fn sectioned_and_dense_layouts() {
         let s = c.sections[15].as_ref().unwrap();
         assert_eq!(
             s.get_block(x, y & 15, z),
-            if version == 1 { 0x3fff } else { 212 } // SAVE-32: Java masks ids to 14 bits
+            if version == 1 { 0x3fff } else { 212 }
         );
         assert_eq!(s.get_meta(x, 9, z), 232);
         assert_eq!(s.get_sky_light(x, 9, z), 11);
         assert_eq!(s.get_sky_light(x, 8, z), 4);
-        assert_eq!(s.get_biome(x, 9, z), -32);
+        assert_eq!(s.get_biome(x, 9, z), if version == 1 { -32 } else { -1 });
         let canonical = c.to_nbt();
         c.version = 3;
         assert_eq!(ChunkData::from_nbt(&canonical).unwrap(), c);
@@ -173,6 +171,68 @@ fn sectioned_and_dense_layouts() {
             })
         );
     }
+}
+/// SAVE-34, SAVE-35: the tolerant parts of Java's three chunk readers.
+#[test]
+fn malformed_chunk_arrays_read_like_java() {
+    let compound = |fields: Vec<(&str, T)>| {
+        T::Compound(fields.into_iter().map(|(k, v)| (k.into(), v)).collect())
+    };
+    let read =
+        |fields: Vec<(&str, T)>| ChunkData::from_nbt(&T::compound([("Level", compound(fields))]));
+    let section = |fields: Vec<(&str, T)>| {
+        read(vec![
+            ("Version", T::Int(3)),
+            (
+                "Sections",
+                T::List {
+                    elem_tag: 10,
+                    items: vec![compound(fields)],
+                },
+            ),
+        ])
+    };
+    // Wrong-length metadata and biomes are replaced; a long palette is cut.
+    let c = section(vec![
+        ("yPos", T::Int(2)),
+        ("Blocks", T::ShortArray(vec![1; 5000])),
+        ("Data", T::ByteArray(vec![3; 7])),
+        ("BiomeMap", T::ByteArray(vec![3; 7])),
+    ])
+    .unwrap();
+    let s = c.sections[2].as_ref().unwrap();
+    assert_eq!((s.get_block(15, 15, 15), s.get_meta(0, 0, 0)), (1, 0));
+    assert_eq!(s.get_biome(0, 0, 0), -1);
+    // A short palette still fails the chunk.
+    assert!(section(vec![("Blocks", T::ShortArray(vec![1; 9]))]).is_err());
+    // A missing yPos is section 0, one outside the world is never read.
+    let c = section(vec![("Blocks", T::ShortArray(vec![1; 4096]))]).unwrap();
+    assert_eq!(c.get_block(0, 0, 0), 1);
+    let c = section(vec![
+        ("yPos", T::Int(16)),
+        ("Blocks", T::ShortArray(vec![1; 9])),
+    ])
+    .unwrap();
+    assert!(c.sections.iter().all(Option::is_none));
+    // An unknown version uses the dense reader; its arrays are tested per
+    // section, so the complete lower sections of a truncated one survive.
+    let mut blocks = vec![1i16; 65536];
+    blocks.truncate(65536 - 100);
+    let c = read(vec![
+        ("Version", T::Int(9)),
+        ("Blocks", T::ShortArray(blocks)),
+    ])
+    .unwrap();
+    assert_eq!((c.get_block(15, 0, 15), c.get_block(0, 255, 0)), (1, 0));
+    // A byte palette needs world conversion and reads as absent.
+    let c = read(vec![
+        ("Version", T::Int(1)),
+        ("Blocks", T::ByteArray(vec![1; 65536])),
+    ])
+    .unwrap();
+    assert_eq!(c.get_block(0, 0, 0), 0);
+    // SAVE-09: absent climate maps stay marked until the provider fills them.
+    assert!(c.temperature_map.iter().all(|&v| v == f64::NEG_INFINITY));
 }
 #[test]
 fn region_allocation_and_compression() {

@@ -57,15 +57,9 @@ impl World {
             ));
         }
         if let Some(storage) = storage
-            && let Some((mut c, no_height_map)) = storage.load_chunk_checked(pos)?
+            && let Some((mut c, no_height_map)) =
+                Self::load_saved(storage, generator, block_table, pos)?
         {
-            if no_height_map {
-                recalc_height_and_sky_light(
-                    &mut c,
-                    block_table,
-                    generator.world_type.has_ceiling(),
-                );
-            }
             if generator.world_type.shared_overworld_population() {
                 return Ok((c, no_height_map));
             }
@@ -79,6 +73,23 @@ impl World {
         let mut c = generator.generate_unlit(pos.x, pos.z);
         generator.decorate_with_table(&mut c, block_table);
         Ok((c, true))
+    }
+    /// Read a saved chunk as `ChunkLoaderRegion` does, also reporting whether
+    /// its height and sky light had to be recalculated (SAVE-07).
+    fn load_saved(
+        storage: &WorldStorage,
+        generator: &WorldGenerator,
+        block_table: &BlockTable,
+        pos: ChunkPos,
+    ) -> io::Result<Option<(ChunkData, bool)>> {
+        let Some((mut c, no_height_map)) = storage.load_chunk_checked(pos)? else {
+            return Ok(None);
+        };
+        if no_height_map {
+            recalc_height_and_sky_light(&mut c, block_table, generator.world_type.has_ceiling());
+        }
+        import::repair_chunk(&mut c, generator);
+        Ok(Some((c, no_height_map)))
     }
     pub(crate) fn load_entities(&mut self, entities: &mut crate::entities::Entities) {
         for c in self.chunks.values_mut().filter(|c| !c.entities_loaded) {
@@ -228,12 +239,13 @@ impl World {
                 let Some(storage) = self.storage.as_ref() else {
                     continue;
                 };
-                let Some(mut c) = storage.load_chunk(p)? else {
+                let Some((mut c, mut dirty)) =
+                    Self::load_saved(storage, &self.generator, &self.blocks, p)?
+                else {
                     continue;
                 };
-                let mut dirty = false;
                 if !self.generator.world_type.shared_overworld_population() {
-                    dirty = !c.terrain_populated;
+                    dirty |= !c.terrain_populated;
                     self.generator.decorate_with_table(&mut c, &self.blocks);
                 }
                 self.insert_chunk(c, dirty);
