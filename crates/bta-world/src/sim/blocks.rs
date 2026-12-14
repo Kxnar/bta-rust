@@ -593,54 +593,88 @@ impl Sim {
 
     pub(super) fn check_block_support(&mut self, pos: BlockPos, changed_id: u16) {
         let block = self.world.block(pos);
-        let meta = self.world.meta(pos);
+        self.check_block_support_at(pos, block, |_| changed_id);
+    }
+
+    pub(super) fn check_block_support_at(
+        &mut self,
+        pos: BlockPos,
+        block: u16,
+        changed_id: impl FnOnce(&World) -> u16,
+    ) {
+        let meta = || self.world.meta(pos);
         match block {
-            LADDER if !ladder_has_support(&self.world, pos, meta) => {
-                self.world.set_block(pos, AIR, 0);
-                let item = block_item(&self.registry, block);
-                self.drop_mined_item(pos, ItemStack::new(item, 1));
-            }
-            TORCH_COAL if !self.torch_has_support(pos, meta) => {
-                self.world.set_block(pos, AIR, 0);
-                self.drop_mined_item(pos, ItemStack::new(block_item(&self.registry, block), 1));
-            }
-            id if self.lost_circuit_support(pos, id, meta) => {
-                self.world.set_block(pos, AIR, 0);
-                for stack in
-                    inventory::world_break_drops(&self.registry, id, meta, &mut self.drop_rng)
-                        .into_iter()
-                        .flatten()
-                {
-                    self.drop_mined_item(pos, stack);
+            LADDER => {
+                let meta = meta();
+                if !ladder_has_support(&self.world, pos, meta) {
+                    self.world.set_block(pos, AIR, 0);
+                    let item = block_item(&self.registry, block);
+                    self.drop_mined_item(pos, ItemStack::new(item, 1));
                 }
             }
-            540..=542 => {
-                let shape = if block == 540 { meta } else { meta & 7 };
-                if let 2..=5 = shape {
-                    let high = [
-                        Direction::East,
-                        Direction::West,
-                        Direction::North,
-                        Direction::South,
-                    ][usize::from(shape - 2)];
-                    if !self.full_support_below(pos.offset(high).offset(Direction::Up)) {
-                        self.world.set_block(pos, block, u8::from(shape <= 3));
+            TORCH_COAL => {
+                let meta = meta();
+                if !self.torch_has_support(pos, meta) {
+                    self.world.set_block(pos, AIR, 0);
+                    self.drop_mined_item(pos, ItemStack::new(block_item(&self.registry, block), 1));
+                }
+            }
+            id if matches!(
+                id,
+                510..=512
+                    | 540..=542
+                    | REDSTONE_WIRE
+                    | LEVER_COBBLE_STONE
+                    | REDSTONE_TORCH_IDLE
+                    | REDSTONE_TORCH_ACTIVE
+            ) || block_props::is_button(id)
+                || redstone::plate(id) =>
+            {
+                let meta = meta();
+                if self.lost_circuit_support(pos, id, meta) {
+                    self.world.set_block(pos, AIR, 0);
+                    for stack in
+                        inventory::world_break_drops(&self.registry, id, meta, &mut self.drop_rng)
+                            .into_iter()
+                            .flatten()
+                    {
+                        self.drop_mined_item(pos, stack);
                     }
-                }
-                if block != 541 && redstone::signal_source(changed_id) {
-                    redstone::switch_junction(&mut self.world, pos);
+                } else if matches!(id, 540..=542) {
+                    let shape = if block == 540 { meta } else { meta & 7 };
+                    if let 2..=5 = shape {
+                        let high = [
+                            Direction::East,
+                            Direction::West,
+                            Direction::North,
+                            Direction::South,
+                        ][usize::from(shape - 2)];
+                        if !self.full_support_below(pos.offset(high).offset(Direction::Up)) {
+                            self.world.set_block(pos, block, u8::from(shape <= 3));
+                        }
+                    }
+                    if block != 541 && redstone::signal_source(changed_id(&self.world)) {
+                        redstone::switch_junction(&mut self.world, pos);
+                    }
                 }
             }
             OVERLAY_PEBBLES if !self.full_support_below(pos) => {
+                let meta = meta();
                 self.drop_mined_item(pos, ItemStack::new(AMMO_PEBBLE, u16::from(meta) + 1));
                 self.world.set_block(pos, AIR, 0);
             }
             CAKE | PUMPKIN_PIE if !self.edible_has_support(pos) => {
                 self.world.set_block(pos, AIR, 0);
             }
-            710 | 711 | 713 | 714 => self.check_sign_support(pos, block, meta),
-            610 if matches!(self.world.bed_mate(pos, meta), Ok(None)) => {
-                self.world.set_block(pos, AIR, 0);
+            710 | 711 | 713 | 714 => {
+                let meta = meta();
+                self.check_sign_support(pos, block, meta);
+            }
+            610 => {
+                let meta = meta();
+                if matches!(self.world.bed_mate(pos, meta), Ok(None)) {
+                    self.world.set_block(pos, AIR, 0);
+                }
             }
             1030 | 1031 | 1060 | 1061
                 if !self
@@ -648,6 +682,7 @@ impl Sim {
                     .blocks
                     .is_opaque(self.world.block(pos.offset(Direction::Down))) =>
             {
+                let meta = meta();
                 let stacks =
                     inventory::world_break_drops(&self.registry, block, meta, &mut self.drop_rng);
                 for stack in stacks.into_iter().flatten() {
@@ -655,11 +690,20 @@ impl Sim {
                 }
                 self.world.set_block(pos, AIR, 0);
             }
-            870..=873 | 920..=923 if !self.specimen_has_support(pos, meta & 1 != 0) => {
-                self.drop_mined_item(pos, ItemStack::new(Self::specimen_item(block).unwrap(), 1));
-                self.world.set_block(pos, AIR, 0);
+            870..=873 | 920..=923 => {
+                let meta = meta();
+                if !self.specimen_has_support(pos, meta & 1 != 0) {
+                    self.drop_mined_item(
+                        pos,
+                        ItemStack::new(Self::specimen_item(block).unwrap(), 1),
+                    );
+                    self.world.set_block(pos, AIR, 0);
+                }
             }
-            825 => self.check_rubyglass_support(pos, meta),
+            825 => {
+                let meta = meta();
+                self.check_rubyglass_support(pos, meta);
+            }
             590..=599 => {
                 let lower = if block & 1 == 0 {
                     pos
@@ -691,7 +735,7 @@ impl Sim {
                     }
                 }
             }
-            BRAZIER_LIT if self.world.blocks.is_liquid(changed_id) => {
+            BRAZIER_LIT if self.world.blocks.is_liquid(changed_id(&self.world)) => {
                 self.world.set_block(pos, BRAZIER, 0);
             }
             LAYER_SNOW | 721 | 723

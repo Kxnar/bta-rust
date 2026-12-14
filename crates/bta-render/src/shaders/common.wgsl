@@ -22,10 +22,18 @@ struct Globals {
 
 struct Section {
     origin: vec4f,
+    aabb_min: vec4f,
+    aabb_max: vec4f,
     offsets: array<u32, 7>,
+    pad0: u32,
     counts: array<u32, 7>,
-    total: u32,
-    pad: u32,
+    pad1: u32,
+    cutout_offsets: array<u32, 7>,
+    pad2: u32,
+    cutout_counts: array<u32, 7>,
+    pad3: u32,
+    extra_offsets: vec4u,
+    extra_counts: vec4u,
 }
 
 @group(0) @binding(0) var<uniform> g: Globals;

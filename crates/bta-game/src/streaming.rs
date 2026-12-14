@@ -12,7 +12,7 @@ use bta_world::{
 };
 use crossbeam_channel::{Receiver, Sender};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
@@ -53,6 +53,7 @@ pub(crate) struct ChunkStreamer {
     storage: Arc<Option<WorldStorage>>,
     pending: HashMap<ChunkPos, u64>,
     ready: Vec<(ChunkPos, ChunkData)>,
+    ready_set: HashSet<ChunkPos>,
     next_ticket: u64,
     radius: u32,
     offsets: Vec<(i32, i32)>,
@@ -91,6 +92,7 @@ impl ChunkStreamer {
             storage: Arc::new(storage),
             pending: HashMap::new(),
             ready: Vec::new(),
+            ready_set: HashSet::new(),
             next_ticket: 0,
             radius: 0,
             offsets: Vec::new(),
@@ -109,6 +111,7 @@ impl ChunkStreamer {
     pub(crate) fn reset(&mut self, world: &World, save_root: Option<&PathBuf>) -> Result<()> {
         self.pending.clear();
         self.ready.clear();
+        self.ready_set.clear();
         self.last_center = None;
         self.generator = Arc::new(world.generator.clone());
         self.table = Arc::new(world.blocks.clone());
@@ -148,7 +151,7 @@ impl ChunkStreamer {
         }
         self.pending.remove(&p);
         let data = r.with_context(|| format!("preparing chunk {}, {}", p.x, p.z))?;
-        if !chunk_loaded(world, p) {
+        if !chunk_loaded(world, p) && self.ready_set.insert(p) {
             self.ready.push((p, data));
         }
         Ok(())
@@ -179,8 +182,13 @@ impl ChunkStreamer {
             return 0;
         }
         let r = self.radius as i32 + UNLOAD_MARGIN as i32;
-        self.ready
-            .retain(|(p, _)| (p.x - center.x).abs().max((p.z - center.z).abs()) <= r);
+        self.ready.retain(|(p, _)| {
+            let keep = (p.x - center.x).abs().max((p.z - center.z).abs()) <= r;
+            if !keep {
+                self.ready_set.remove(p);
+            }
+            keep
+        });
         // Nearest last so `pop` yields nearest first.
         self.ready.sort_by_key(|(p, _)| {
             std::cmp::Reverse((p.x - center.x).pow(2) + (p.z - center.z).pow(2))
@@ -195,6 +203,7 @@ impl ChunkStreamer {
             let Some((pos, data)) = self.ready.pop() else {
                 break;
             };
+            self.ready_set.remove(&pos);
             // Storage-less worlds never save, so their chunks must not be dirty.
             sim.world.insert_chunk(data, self.storage.is_some());
             on_insert(pos);
@@ -234,13 +243,12 @@ impl ChunkStreamer {
             self.accept(r, &sim.world)?;
         }
         self.insert_ready(sim, center, budget, |_| {});
-        let free = self.max_in_flight.saturating_sub(self.pending.len());
+        let live_limit = self.max_in_flight.min(4);
+        let free = live_limit.saturating_sub(self.pending.len());
         if free > 0 {
             let wanted: Vec<ChunkPos> = self
                 .missing(&sim.world, center)
-                .filter(|p| {
-                    !self.pending.contains_key(p) && !self.ready.iter().any(|(q, _)| q == p)
-                })
+                .filter(|p| !self.pending.contains_key(p) && !self.ready_set.contains(p))
                 .take(free)
                 .collect();
             for p in wanted {

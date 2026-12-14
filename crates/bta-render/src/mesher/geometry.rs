@@ -249,7 +249,6 @@ impl BlockMesh<'_> {
                 [0.; 4],
             )
         };
-        let ao = occlusion.map(|a| a.round() as u8);
         let tint = if face.tint_index >= 0 {
             self.tint
         } else {
@@ -257,10 +256,7 @@ impl BlockMesh<'_> {
         };
         let start = Vec3::from_array(self.p.map(|x| (x * 16) as f32)) + anchor;
         let def = default_uv(dir as u8, lo.to_array(), hi.to_array());
-        if !self.item
-            && occlusion
-                .iter()
-                .all(|&a| (0.0..=3.0).contains(&a) && a.fract() == 0.)
+        let ao_codes = if !self.item
             && rotation.is_none()
             && uv_override.is_none()
             && face.rotation == 0
@@ -274,17 +270,37 @@ impl BlockMesh<'_> {
             && start[u] + delta[u] <= 256.
             && start[v] + delta[v] <= 256.
         {
+            let origin = start.to_array().map(|x| x as u16);
+            let block_aligned = origin.into_iter().all(|c| (c & 15) == 0);
+            let mut codes = [0u8; 4];
+            let mut ok = true;
+            for (i, &a) in occlusion.iter().enumerate() {
+                if let Some(code) = encode_ao(a)
+                    && (block_aligned || code < 4)
+                {
+                    codes[i] = code;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            ok.then_some((origin, codes))
+        } else {
+            None
+        };
+        if let Some((origin, ao)) = ao_codes {
+            let cutout =
+                self.assets.atlas.layer_has_alpha[face.layer as usize] && !self.transparent();
+            let all_integer_ao = ao.iter().all(|&c| c < 4);
             let packed = PackedQuad::pack(QuadFace {
-                origin: start.to_array().map(|x| x as u16),
+                origin,
                 size: [delta[u] as u16, delta[v] as u16],
                 direction: dir as u8,
                 layer: face.layer,
                 light: lights,
                 ao,
                 tint,
-                flip: ao[0] + ao[2] > ao[1] + ao[3],
-                cutout: self.assets.atlas.layer_has_alpha[face.layer as usize]
-                    && !self.transparent(),
+                flip: all_integer_ao && occlusion[0] + occlusion[2] > occlusion[1] + occlusion[3],
             });
             if self.transparent() {
                 self.mesh.translucent_quads.push(packed);
@@ -292,6 +308,9 @@ impl BlockMesh<'_> {
                 let i = dir * 4096 + self.p[axis] * 256 + self.p[v] * 16 + self.p[u];
                 self.scratch.mask[i] = packed;
                 self.scratch.plane_dirty[dir] |= 1u16 << self.p[axis];
+            } else if cutout {
+                let bucket = if face.cull_face.is_none() { 6 } else { dir };
+                self.scratch.cutout_buckets[bucket].push(packed);
             } else {
                 let bucket = if face.cull_face.is_none() { 6 } else { dir };
                 self.scratch.buckets[bucket].push(packed);

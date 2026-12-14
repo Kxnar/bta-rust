@@ -137,11 +137,15 @@ impl Sim {
     }
 
     pub(super) fn check_farmland_cover(&mut self, p: BlockPos) {
+        let id = self.world.block(p);
+        if !matches!(id, 210 | 700) {
+            return;
+        }
         let cover = self.world.block(p.offset(Direction::Up));
         if !self.world.blocks.material_is_solid(cover) {
             return;
         }
-        let soil = match self.world.block(p) {
+        let soil = match id {
             210 if !matches!(cover, 90 | 91 | 711) => DIRT,
             // Pumpkins use the solid vegetable material, which does not spoil farmland.
             700 if !matches!(cover, 790..=793) => {
@@ -291,57 +295,59 @@ impl Sim {
             .weather_manager
             .active_weather()
             .map(|_| self.weather_manager.snapshot());
-        let mut chunks: Vec<_> = self
-            .world
-            .loaded_chunks()
-            .filter(|c| c.x.abs_diff(active.x) <= 9 && c.z.abs_diff(active.z) <= 9)
-            .collect();
-        chunks.sort_unstable();
-        for c in chunks {
-            self.random_lcg = self.random_lcg.wrapping_mul(3).wrapping_add(1013904223);
-            if self.cave_sound_counter == 0 {
-                let v = self.random_lcg >> 2;
-                let p = BlockPos {
-                    x: c.x * 16 + (v & 15),
-                    y: (v / 65536) & 255,
-                    z: c.z * 16 + ((v / 256) & 15),
-                };
-                if self.world.block(p) == AIR {
-                    let light = self.world.packed_light(p);
-                    let threshold = self.drop_rng.next_int_bounded(8) as u8;
-                    if light >> 4 == 0
-                        && (light & 15) <= threshold
-                        && cave_cue_in_range(effects::center(p), self.player.position)
-                    {
-                        self.cave_sound = Some((p, 0.8 + self.drop_rng.next_float() * 0.2));
-                        self.cave_sound_counter =
-                            6000 + self.drop_rng.next_int_bounded(12000) as u16;
+        let (x0, x1) = (active.x.saturating_sub(9), active.x.saturating_add(9));
+        let (z0, z1) = (active.z.saturating_sub(9), active.z.saturating_add(9));
+        for cx in x0..=x1 {
+            for cz in z0..=z1 {
+                let c = ChunkPos { x: cx, z: cz };
+                if !self.world.has_chunk(c) {
+                    continue;
+                }
+                self.random_lcg = self.random_lcg.wrapping_mul(3).wrapping_add(1013904223);
+                if self.cave_sound_counter == 0 {
+                    let v = self.random_lcg >> 2;
+                    let p = BlockPos {
+                        x: c.x * 16 + (v & 15),
+                        y: (v / 65536) & 255,
+                        z: c.z * 16 + ((v / 256) & 15),
+                    };
+                    if self.world.block(p) == AIR {
+                        let light = self.world.packed_light(p);
+                        let threshold = self.drop_rng.next_int_bounded(8) as u8;
+                        if light >> 4 == 0
+                            && (light & 15) <= threshold
+                            && cave_cue_in_range(effects::center(p), self.player.position)
+                        {
+                            self.cave_sound = Some((p, 0.8 + self.drop_rng.next_float() * 0.2));
+                            self.cave_sound_counter =
+                                6000 + self.drop_rng.next_int_bounded(12000) as u16;
+                        }
                     }
                 }
-            }
-            // WEATHER-01: the weather column is the same generator's next sample.
-            if let Some(weather) = weather {
-                self.random_lcg = self.random_lcg.wrapping_mul(3).wrapping_add(1013904223);
-                let v = self.random_lcg >> 2;
-                let column = (c.x * 16 + (v & 15), c.z * 16 + ((v / 256) & 15));
-                let (entities, player) = (&self.entities, self.player.bounds());
-                if let Some(strike) = weather::environment_update(
-                    &mut self.world,
-                    weather,
-                    season,
-                    &mut self.drop_rng,
-                    column,
-                    || entities.living_bounds().chain([player]).collect(),
-                ) {
-                    self.lightning.strike(strike);
+                // WEATHER-01: the weather column is the same generator's next sample.
+                if let Some(weather) = weather {
+                    self.random_lcg = self.random_lcg.wrapping_mul(3).wrapping_add(1013904223);
+                    let v = self.random_lcg >> 2;
+                    let column = (c.x * 16 + (v & 15), c.z * 16 + ((v / 256) & 15));
+                    let (entities, player) = (&self.entities, self.player.bounds());
+                    if let Some(strike) = weather::environment_update(
+                        &mut self.world,
+                        weather,
+                        season,
+                        &mut self.drop_rng,
+                        column,
+                        || entities.living_bounds().chain([player]).collect(),
+                    ) {
+                        self.lightning.strike(strike);
+                    }
                 }
-            }
-            let mut draw = 0;
-            while let Some(p) =
-                self.world
-                    .next_random_tick(c, random_ticks, &mut draw, &mut self.random_lcg)
-            {
-                self.random_block(p);
+                let mut draw = 0;
+                while let Some(p) =
+                    self.world
+                        .next_random_tick(c, random_ticks, &mut draw, &mut self.random_lcg)
+                {
+                    self.random_block(p);
+                }
             }
         }
     }

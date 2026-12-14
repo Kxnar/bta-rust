@@ -40,7 +40,15 @@ impl Ranges {
             as u32
     }
 }
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum SceneUpdate {
+    Unchanged,
+    Incremental(Vec<u32>),
+    Full,
+}
+
 struct Resident {
+    slot: u32,
     packed: Range<u32>,
     vertices: Range<u32>,
     record: SectionGpuRecord,
@@ -67,6 +75,8 @@ pub(crate) struct Scene {
     light: FxHashMap<SectionPos, SectionLight>,
     pub(crate) quads: QuadArena,
     pub(crate) custom: QuadArena,
+    pub(crate) quad_indices: wgpu::Buffer,
+    quad_index_cap: u32,
     mesh_pool: MeshWorkerPool,
     table: Option<Arc<BlockTable>>,
     resident: FxHashMap<SectionPos, Resident>,
@@ -78,17 +88,20 @@ pub(crate) struct Scene {
     dirty_sorted: bool,
     region: Option<SceneRegion>,
     last_sort_eye: Option<Vec3>,
-    pub(crate) changed: bool,
+    free_slots: Vec<u32>,
+    dirty_slots: Vec<u32>,
+    needs_full_rebuild: bool,
     pub(crate) records: Vec<SectionGpuRecord>,
     pub(crate) ranges: Vec<Ranges>,
-    /// Indices into `records`/`ranges` that have custom or translucent geometry.
-    pub(crate) extra_slots: Vec<u32>,
 }
 impl Scene {
     pub(crate) fn new(g: &GpuContext, c: &RendererConfig) -> Result<Self> {
+        let initial_index_quads = 8192u32;
         Ok(Self {
             quads: QuadArena::new(&g.device, 64 << 20, 16, BufferUsages::STORAGE),
-            custom: QuadArena::new(&g.device, 1 << 20, 32, BufferUsages::VERTEX),
+            custom: QuadArena::new(&g.device, 8 << 20, 32, BufferUsages::VERTEX),
+            quad_indices: build_quad_indices(&g.device, &g.queue, initial_index_quads),
+            quad_index_cap: initial_index_quads,
             mesh_pool: MeshWorkerPool::new(c.mesh_threads)?,
             table: None,
             resident: Default::default(),
@@ -101,11 +114,15 @@ impl Scene {
             dirty_sorted: true,
             region: None,
             last_sort_eye: None,
-            changed: true,
+            free_slots: vec![],
+            dirty_slots: vec![],
+            needs_full_rebuild: true,
             records: vec![],
             ranges: vec![],
-            extra_slots: vec![],
         })
+    }
+    pub(crate) fn resident_count(&self) -> usize {
+        self.resident.len()
     }
     /// Column heightmap of any resident section in the column (rain fallback).
     pub(crate) fn height_at(&self, x: i32, z: i32) -> Option<i32> {
@@ -155,7 +172,15 @@ impl Scene {
         if let Some(old) = self.resident.remove(&p) {
             self.quads.release(old.packed);
             self.custom.release(old.vertices);
-            self.changed = true;
+            let slot = old.slot as usize;
+            if !self.needs_full_rebuild && slot < self.records.len() {
+                self.records[slot] = SectionGpuRecord::default();
+                self.ranges[slot] = Ranges::default();
+                self.free_slots.push(old.slot);
+                self.dirty_slots.push(old.slot);
+            } else {
+                self.needs_full_rebuild = true;
+            }
         }
     }
     pub(crate) fn evict_sections(&mut self, sections: &[SectionPos]) {
@@ -203,6 +228,11 @@ impl Scene {
         self.table = None;
         self.region = None;
         self.last_sort_eye = None;
+        self.records.clear();
+        self.ranges.clear();
+        self.free_slots.clear();
+        self.dirty_slots.clear();
+        self.needs_full_rebuild = true;
         Ok(())
     }
     fn in_range(region: SceneRegion, p: SectionPos) -> bool {
@@ -220,7 +250,8 @@ impl Scene {
             default_colormap: season.default_colormap,
         };
         if self.region != Some(reg) {
-            let season_changed = self.region.is_some_and(|r| {
+            let prev = self.region;
+            let season_changed = prev.is_some_and(|r| {
                 r.day != reg.day
                     || r.season != reg.season
                     || r.default_colormap != reg.default_colormap
@@ -238,10 +269,19 @@ impl Scene {
                 self.ready.remove(&p);
             }
             self.dirty.retain(|p| Self::in_range(reg, *p));
+            let chunk_in_range = |r: SceneRegion, cx: i32, cz: i32| {
+                (cx - r.center.0).abs().max((cz - r.center.1).abs()) <= r.radius
+            };
             for c in world.loaded_chunks() {
+                if !chunk_in_range(reg, c.x, c.z) {
+                    continue;
+                }
+                if !season_changed && prev.is_some_and(|r| chunk_in_range(r, c.x, c.z)) {
+                    continue;
+                }
                 for y in 0..16 {
                     let p = SectionPos { x: c.x, y, z: c.z };
-                    if Self::in_range(reg, p) && (season_changed || !self.ready.contains(&p)) {
+                    if season_changed || !self.ready.contains(&p) {
                         self.dirty.insert(p);
                     }
                 }
@@ -268,8 +308,14 @@ impl Scene {
         assets: &Arc<PreparedAssets>,
         season: SeasonState,
         c: &RendererConfig,
+        interactive: bool,
     ) {
-        let limit = (self.mesh_pool.threads() * 3).max(1);
+        let limit = if interactive {
+            // Keep interactive background meshing bounded so hybrid APUs don't throttle GPU clocks.
+            self.mesh_pool.threads().clamp(1, 4)
+        } else {
+            (self.mesh_pool.threads() * 3).max(1)
+        };
         if self.jobs.len() >= limit || self.dirty.is_empty() {
             return;
         }
@@ -326,14 +372,44 @@ impl Scene {
             });
         }
     }
+    fn ensure_quad_indices(&mut self, g: &GpuContext, quads: u32) {
+        if quads <= self.quad_index_cap {
+            return;
+        }
+        let next = quads.next_power_of_two();
+        self.quad_indices = build_quad_indices(&g.device, &g.queue, next);
+        self.quad_index_cap = next;
+    }
     fn upload(&mut self, g: &GpuContext, p: SectionPos, mut mesh: SectionMesh) -> Result<()> {
         if mesh.bytes() == 0 {
             self.remove(p);
             return Ok(());
         }
-        let solid = mesh.quads.len() as u32;
+        let opaque_len = mesh.quads.len() as u32;
+        let cutout_len = mesh.cutout_quads.len() as u32;
+        let water_len = mesh.translucent_quads.len() as u32;
+        let max_draw_quads = mesh
+            .buckets
+            .iter()
+            .chain(&mesh.cutout_buckets)
+            .map(|r| r.end - r.start)
+            .chain([water_len])
+            .max()
+            .unwrap_or(0);
+        self.ensure_quad_indices(g, max_draw_quads);
         let custom_len = mesh.custom_opaque.len() as u32;
-        let leaf_end = custom_len + mesh.leaf_faces.len() as u32;
+        let leaf_len = mesh.leaf_faces.len() as u32;
+        let custom_water_len = mesh.custom_translucent.len() as u32;
+        let leaf_end = custom_len + leaf_len;
+        let has_valid_aabb = mesh.aabb_max[0] > mesh.aabb_min[0]
+            && mesh.aabb_max[1] > mesh.aabb_min[1]
+            && mesh.aabb_max[2] > mesh.aabb_min[2];
+        let (local_min, local_max) = if has_valid_aabb {
+            (mesh.aabb_min, mesh.aabb_max)
+        } else {
+            ([0.0; 3], [16.0; 3])
+        };
+        mesh.quads.append(&mut mesh.cutout_quads);
         mesh.quads.append(&mut mesh.translucent_quads);
         mesh.custom_opaque.append(&mut mesh.leaf_faces);
         mesh.custom_opaque.append(&mut mesh.custom_translucent);
@@ -345,30 +421,103 @@ impl Scene {
                 return Err(e);
             }
         };
+        let ox = (p.x * 16) as f32;
+        let oy = (p.y * 16) as f32;
+        let oz = (p.z * 16) as f32;
+        let cutout_start = packed.start + opaque_len;
+        let water_start = cutout_start + cutout_len;
+        let bucket_offsets = std::array::from_fn(|i| packed.start + mesh.buckets[i].start);
+        let bucket_counts = std::array::from_fn(|i| mesh.buckets[i].end - mesh.buckets[i].start);
+        let cutout_offsets = std::array::from_fn(|i| cutout_start + mesh.cutout_buckets[i].start);
+        let cutout_counts =
+            std::array::from_fn(|i| mesh.cutout_buckets[i].end - mesh.cutout_buckets[i].start);
         let record = SectionGpuRecord {
-            origin_blocks: [(p.x * 16) as f32, (p.y * 16) as f32, (p.z * 16) as f32, 0.],
-            bucket_offsets: std::array::from_fn(|i| packed.start + mesh.buckets[i].start),
-            bucket_counts: std::array::from_fn(|i| mesh.buckets[i].end - mesh.buckets[i].start),
-            total_quads: solid,
-            pad: 0,
+            // `origin_blocks[3] = 1.0` marks an occupied slot (`0.0` for evicted holes).
+            origin_blocks: [ox, oy, oz, 1.],
+            aabb_min: [
+                (ox + local_min[0]).next_down(),
+                (oy + local_min[1]).next_down(),
+                (oz + local_min[2]).next_down(),
+                0.,
+            ],
+            aabb_max: [
+                (ox + local_max[0]).next_up(),
+                (oy + local_max[1]).next_up(),
+                (oz + local_max[2]).next_up(),
+                0.,
+            ],
+            bucket_offsets,
+            pad0: 0,
+            bucket_counts,
+            pad1: 0,
+            cutout_offsets,
+            pad2: 0,
+            cutout_counts,
+            pad3: 0,
+            extra_offsets: [
+                vertices.start,
+                vertices.start + custom_len,
+                water_start,
+                vertices.start + leaf_end,
+            ],
+            extra_counts: [custom_len, leaf_len, water_len, custom_water_len],
         };
         let ranges = Ranges {
-            water: packed.start + solid..packed.end,
+            water: water_start..packed.end,
             custom: vertices.start..vertices.start + custom_len,
             leaves: vertices.start + custom_len..vertices.start + leaf_end,
             custom_water: vertices.start + leaf_end..vertices.end,
         };
-        self.remove(p);
-        self.resident.insert(
-            p,
-            Resident {
-                packed,
-                vertices,
-                record,
-                ranges,
-            },
-        );
-        self.changed = true;
+        if let Some(old) = self.resident.get_mut(&p) {
+            self.quads.release(old.packed.clone());
+            self.custom.release(old.vertices.clone());
+            let slot = old.slot;
+            old.packed = packed;
+            old.vertices = vertices;
+            old.record = record;
+            old.ranges = ranges.clone();
+            if !self.needs_full_rebuild && (slot as usize) < self.records.len() {
+                self.records[slot as usize] = record;
+                self.ranges[slot as usize] = ranges;
+                self.dirty_slots.push(slot);
+            } else {
+                self.needs_full_rebuild = true;
+            }
+        } else if !self.needs_full_rebuild && !self.records.is_empty() {
+            let slot = if let Some(slot) = self.free_slots.pop() {
+                self.records[slot as usize] = record;
+                self.ranges[slot as usize] = ranges.clone();
+                slot
+            } else {
+                let slot = self.records.len() as u32;
+                self.records.push(record);
+                self.ranges.push(ranges.clone());
+                slot
+            };
+            self.resident.insert(
+                p,
+                Resident {
+                    slot,
+                    packed,
+                    vertices,
+                    record,
+                    ranges,
+                },
+            );
+            self.dirty_slots.push(slot);
+        } else {
+            self.resident.insert(
+                p,
+                Resident {
+                    slot: 0,
+                    packed,
+                    vertices,
+                    record,
+                    ranges,
+                },
+            );
+            self.needs_full_rebuild = true;
+        }
         Ok(())
     }
     fn finish(&mut self, g: &GpuContext, world: &World, r: MeshResult) -> Result<usize> {
@@ -408,7 +557,13 @@ impl Scene {
         let mut budget = limit;
         let mut rebuilds = 0;
         loop {
-            self.dispatch(world, assets, season, config);
+            self.dispatch(
+                world,
+                assets,
+                season,
+                config,
+                mode == SceneSync::Interactive,
+            );
             let r = if let Some(r) = self.deferred.take() {
                 r
             } else if mode != SceneSync::Interactive && !self.jobs.is_empty() {
@@ -442,36 +597,68 @@ impl Scene {
         }
         Ok(())
     }
-    pub(crate) fn rebuild(&mut self, eye: Vec3) -> bool {
+    pub(crate) fn sync_records(&mut self, eye: Vec3) -> SceneUpdate {
         let moved_far = self
             .last_sort_eye
-            .is_none_or(|prev| prev.distance_squared(eye) > 32.0 * 32.0);
-        if !std::mem::take(&mut self.changed) && !(moved_far && !self.resident.is_empty()) {
-            return false;
-        }
-        self.last_sort_eye = Some(eye);
-        let mut ordered: Vec<(f32, &Resident)> = self
-            .resident
-            .values()
-            .map(|r| {
-                let c = Vec3::from_slice(&r.record.origin_blocks) + 8.0;
-                (c.distance_squared(eye), r)
-            })
-            .collect();
-        // Front-to-back section ordering improves GPU Early-Z rejection under MDI.
-        ordered.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        self.records.clear();
-        self.ranges.clear();
-        self.extra_slots.clear();
-        for (slot, (_, r)) in ordered.into_iter().enumerate() {
-            if r.ranges.extra_quads() > 0 {
-                self.extra_slots.push(slot as u32);
+            .is_none_or(|prev| prev.distance_squared(eye) > 96.0 * 96.0);
+        let too_fragmented = !self.free_slots.is_empty()
+            && (self.resident.is_empty() || self.free_slots.len() * 4 > self.records.len().max(64));
+        let bulk_dirty = self.dirty_slots.len() > 256;
+        if self.needs_full_rebuild
+            || too_fragmented
+            || bulk_dirty
+            || (moved_far && !self.resident.is_empty())
+        {
+            self.needs_full_rebuild = false;
+            self.free_slots.clear();
+            self.dirty_slots.clear();
+            self.last_sort_eye = Some(eye);
+            let mut ordered: Vec<(f32, SectionPos)> = self
+                .resident
+                .iter()
+                .map(|(&pos, r)| {
+                    let c = Vec3::from_slice(&r.record.origin_blocks) + 8.0;
+                    (c.distance_squared(eye), pos)
+                })
+                .collect();
+            // Front-to-back section ordering improves GPU Early-Z rejection under MDI.
+            ordered.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+            self.records.clear();
+            self.ranges.clear();
+            self.records.reserve(ordered.len());
+            self.ranges.reserve(ordered.len());
+            for (slot, (_, pos)) in ordered.into_iter().enumerate() {
+                let r = self.resident.get_mut(&pos).unwrap();
+                r.slot = slot as u32;
+                self.records.push(r.record);
+                self.ranges.push(r.ranges.clone());
             }
-            self.records.push(r.record);
-            self.ranges.push(r.ranges.clone());
+            return SceneUpdate::Full;
         }
-        true
+        if !self.dirty_slots.is_empty() {
+            let mut slots = std::mem::take(&mut self.dirty_slots);
+            slots.sort_unstable();
+            slots.dedup();
+            return SceneUpdate::Incremental(slots);
+        }
+        SceneUpdate::Unchanged
     }
+}
+
+fn build_quad_indices(d: &wgpu::Device, q: &wgpu::Queue, quads: u32) -> wgpu::Buffer {
+    let mut indices = Vec::with_capacity(quads as usize * 6);
+    for i in 0..quads {
+        let b = i * 4;
+        indices.extend_from_slice(&[b, b + 1, b + 2, b + 2, b + 3, b]);
+    }
+    let buf = crate::gpu::buffer(
+        d,
+        "packed quad indices",
+        (indices.len() * 4) as u64,
+        BufferUsages::INDEX | BufferUsages::COPY_DST,
+    );
+    q.write_buffer(&buf, 0, bytemuck::cast_slice(&indices));
+    buf
 }
 
 #[cfg(test)]
@@ -504,14 +691,15 @@ mod tests {
         scene.dirty.insert(p);
         let cancelled = Arc::new(AtomicBool::new(false));
         scene.jobs.insert(p, cancelled.clone());
-        assert!(scene.rebuild(Vec3::ZERO));
+        assert_eq!(scene.sync_records(Vec3::ZERO), SceneUpdate::Full);
         assert_eq!(scene.records.len(), 1);
+        assert_eq!(scene.sync_records(Vec3::ZERO), SceneUpdate::Unchanged);
 
         scene.evict_sections(&[p, p]);
         assert_eq!(scene.active(), 0);
         assert!(cancelled.load(Ordering::Relaxed));
         assert!(!scene.ready.contains(&p));
-        assert!(scene.rebuild(Vec3::ZERO));
+        assert_eq!(scene.sync_records(Vec3::ZERO), SceneUpdate::Full);
         assert!(scene.records.is_empty());
         assert!(scene.ranges.is_empty());
 

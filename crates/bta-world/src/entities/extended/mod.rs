@@ -61,6 +61,16 @@ pub struct WorldEntity {
     /// Native mob, vehicle, or projectile-specific fields (wool color, cart type, etc.).
     pub data: Compound,
 }
+
+#[derive(Clone, Debug)]
+pub struct WorldEntityRef<'a> {
+    pub wolf_shake: Option<WolfShakePose>,
+    pub pose: EntityRenderState<WorldEntityKind>,
+    pub velocity: DVec3,
+    pub health: Option<i32>,
+    pub fuse: Option<i16>,
+    pub data: &'a Compound,
+}
 fn pose<K>(s: &EntityRenderState<K>, kind: WorldEntityKind) -> EntityRenderState<WorldEntityKind> {
     EntityRenderState {
         id: s.id,
@@ -191,6 +201,51 @@ impl Entities {
                 actor.pose.render_radius = 16.;
             }
             actor
+        })
+    }
+    /// Borrowed variant of [`Self::interpolated_extras`] that avoids cloning each
+    /// entity's NBT compound on every rendered frame.
+    pub fn interpolated_extras_ref<'a>(
+        &'a self,
+        world: &'a World,
+        partial: f32,
+    ) -> impl Iterator<Item = (WorldEntityRef<'a>, Option<VehiclePose>)> + 'a {
+        self.extra.iter().map(move |e| {
+            use WorldEntityKind::*;
+            let view_scale = match e.state.kind {
+                FishingBobber | Arrow | FlamingArrow | GoldenArrow | PurpleArrow | Snowball
+                | Egg | Pebble | Cannonball | Fireball => 4.,
+                _ => 1.,
+            };
+            let mut pose = e.sample_with_radius(partial, e.ext_bounds(), view_scale);
+            if e.state.kind == Painting {
+                pose.render_radius = 16.;
+            }
+            let health = match e.state.kind {
+                Mob(k) => Some(i32::from(
+                    if let Some(Tag::Short(h)) = e.original.get("Health") {
+                        *h
+                    } else {
+                        k.properties().max_health as i16
+                    },
+                )),
+                _ => None,
+            };
+            let fuse = match e.original.get("Fuse").or_else(|| e.original.get("Swell")) {
+                Some(Tag::Byte(n)) => Some(i16::from(*n)),
+                _ => None,
+            };
+            (
+                WorldEntityRef {
+                    pose,
+                    wolf_shake: e.wolf_pose(partial),
+                    velocity: e.velocity,
+                    health,
+                    fuse,
+                    data: &e.original,
+                },
+                e.vehicle_pose(world, partial),
+            )
         })
     }
     pub(crate) fn spawn_tnt(&mut self, pos: DVec3, fuse: i8, rng: &mut JavaRandom) {

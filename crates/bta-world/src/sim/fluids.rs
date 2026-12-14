@@ -1,5 +1,4 @@
 use super::*;
-use std::collections::VecDeque;
 
 const NETHERRACK: u16 = 803;
 const BRIMSTONE: u16 = 1086;
@@ -174,7 +173,7 @@ impl Sim {
             self.check_fluid_contact(q, true);
             self.schedule_fluid_from(q, self.ticks);
             let id = self.world.block(q);
-            self.check_block_support(q, self.world.block(p));
+            self.check_block_support_at(q, id, |w| w.block(p));
             self.check_plant_support(q);
             if id == TORCH_COAL && !self.torch_has_support(q, self.world.meta(q)) {
                 self.drop_world_block_items(q);
@@ -187,28 +186,7 @@ impl Sim {
     }
 
     fn fluid_blocks(&self, p: BlockPos) -> bool {
-        if !self.world.contains(p) {
-            return true;
-        }
-        let id = self.world.block(p);
-        id != AIR
-            && flowing_id(id).is_none()
-            && !self.registry.block_props(id).map_or_else(
-                || {
-                    // The built-in test registry has no exported block tags.
-                    matches!(id, 60 | 111 | 310..=324 | 330..=335 | 340..=341
-                        | 450 | 460..=461 | 470..=472 | 480 | 510..=512 | 540..=542
-                        | 630 | 633..=634 | 690..=691 | 720..=721 | 723 | 750 | 770
-                        | 830..=831 | 840..=841 | 870..=874 | 880 | 920..=923 | 1030..=1031
-                        | 1060..=1061 | 1120..=1129)
-                },
-                |props| {
-                    props
-                        .tags
-                        .iter()
-                        .any(|tag| matches!(tag.as_str(), "BROKEN_BY_FLUIDS" | "PLACE_OVERWRITES"))
-                },
-            )
+        !self.world.contains(p) || self.world.blocks.fluid_blocks(self.world.block(p))
     }
 
     fn can_flow_into(&self, p: BlockPos) -> bool {
@@ -312,9 +290,9 @@ impl Sim {
                 return;
             }
             let radius = (8 - next) / step;
-            let directions = self.fluid_directions(p, fluid, radius);
-            for dir in directions {
-                let q = p.offset(dir);
+            let (directions, count) = self.fluid_directions(p, fluid, radius);
+            for dir in &directions[..count] {
+                let q = p.offset(*dir);
                 if self.can_flow_into(q) {
                     self.displace_with_fluid(q, fluid, next, false);
                 }
@@ -322,14 +300,25 @@ impl Sim {
         }
     }
 
-    fn fluid_directions(&self, p: BlockPos, fluid: u16, radius: u8) -> Vec<Direction> {
+    fn fluid_directions(&self, p: BlockPos, fluid: u16, radius: u8) -> ([Direction; 4], usize) {
         // Search inward from the outlets. Detours can make a hole on a farther
         // ring closer by path length than one on a nearer ring.
-        let mut distances = BTreeMap::new();
-        let mut outlets = VecDeque::new();
+        const UNSET: u8 = u8::MAX;
+        const REACHABLE: u8 = u8::MAX - 1;
+        #[inline]
+        fn idx(dx: i32, dz: i32) -> usize {
+            ((dx + 7) * 15 + (dz + 7)) as usize
+        }
+        debug_assert!(radius <= 7);
+        let mut distances = [UNSET; 225];
+        let mut outlets = [(0i8, 0i8); 225];
+        let mut head = 0usize;
+        let mut tail = 0usize;
         let mut has_obstacles = false;
+        let blocks = &self.world.blocks;
+        let mut cursor = self.world.cursor();
         for layer in 1..=i32::from(radius) {
-            let outlets_before = outlets.len();
+            let outlets_before = tail;
             let mut blocked = 0;
             for dx in -layer..=layer {
                 let z = layer - dx.abs();
@@ -339,59 +328,86 @@ impl Sim {
                         y: p.y,
                         z: p.z + dz,
                     };
-                    if self.fluid_blocks(q)
-                        || (flowing_id(self.world.block(q)) == Some(fluid)
-                            && self.world.meta(q) == 0)
+                    let q_id = cursor.contains_and_block(q);
+                    let q_blocked = q_id.is_none_or(|id| blocks.fluid_blocks(id));
+                    if q_blocked
+                        || (flowing_id(q_id.unwrap_or(0)) == Some(fluid) && cursor.meta(q) == 0)
                     {
                         blocked += 1;
-                    } else if self.fluid_blocks(q.offset(Direction::Down)) {
-                        distances.insert(q, u16::MAX);
+                    } else if cursor
+                        .contains_and_block(q.offset(Direction::Down))
+                        .is_none_or(|id| blocks.fluid_blocks(id))
+                    {
+                        distances[idx(dx, dz)] = REACHABLE;
                     } else {
-                        distances.insert(q, 0);
-                        outlets.push_back(q);
+                        distances[idx(dx, dz)] = 0;
+                        outlets[tail] = (dx as i8, dz as i8);
+                        tail += 1;
                     }
                 }
             }
-            if !has_obstacles && outlets.len() > outlets_before {
-                return SPREAD_ORDER
-                    .into_iter()
-                    .filter(|dir| {
-                        outlets.iter().any(|q| match dir {
-                            Direction::West => q.x < p.x,
-                            Direction::East => q.x > p.x,
-                            Direction::North => q.z < p.z,
-                            Direction::South => q.z > p.z,
-                            _ => unreachable!(),
-                        })
-                    })
-                    .collect();
+            if !has_obstacles && tail > outlets_before {
+                let mut out = [Direction::West; 4];
+                let mut n = 0;
+                for dir in SPREAD_ORDER {
+                    let hit = outlets[..tail].iter().any(|&(dx, dz)| match dir {
+                        Direction::West => dx < 0,
+                        Direction::East => dx > 0,
+                        Direction::North => dz < 0,
+                        Direction::South => dz > 0,
+                        _ => unreachable!(),
+                    });
+                    if hit {
+                        out[n] = dir;
+                        n += 1;
+                    }
+                }
+                return (out, n);
             }
             if blocked == 4 * layer {
                 break;
             }
             has_obstacles |= blocked != 0;
         }
-        while let Some(q) = outlets.pop_front() {
-            let distance = distances[&q] + 1;
-            for dir in SPREAD_ORDER {
-                let next = q.offset(dir);
-                if let Some(cost) = distances.get_mut(&next)
-                    && distance < *cost
-                {
-                    *cost = distance;
-                    outlets.push_back(next);
+        while head < tail {
+            let (dx, dz) = outlets[head];
+            head += 1;
+            let distance = distances[idx(i32::from(dx), i32::from(dz))] + 1;
+            for (ox, oz) in [(-1i8, 0i8), (1, 0), (0, -1), (0, 1)] {
+                let nx = dx + ox;
+                let nz = dz + oz;
+                if nx.abs() > 7 || nz.abs() > 7 {
+                    continue;
+                }
+                let cell = &mut distances[idx(i32::from(nx), i32::from(nz))];
+                if *cell != UNSET && distance < *cell {
+                    *cell = distance;
+                    outlets[tail] = (nx, nz);
+                    tail += 1;
                 }
             }
         }
-        let candidates = SPREAD_ORDER.into_iter().filter_map(|dir| {
-            distances
-                .get(&p.offset(dir))
-                .map(|&distance| (dir, distance))
-        });
-        let best = candidates.clone().map(|(_, distance)| distance).min();
-        candidates
-            .filter_map(|(dir, distance)| (Some(distance) == best).then_some(dir))
-            .collect()
+        let offsets = [(-1i32, 0i32), (1, 0), (0, -1), (0, 1)];
+        let mut best = UNSET;
+        let mut d_vals = [UNSET; 4];
+        for (i, &(ox, oz)) in offsets.iter().enumerate() {
+            let d = distances[idx(ox, oz)];
+            d_vals[i] = d;
+            if d < best {
+                best = d;
+            }
+        }
+        let mut out = [Direction::West; 4];
+        let mut n = 0;
+        if best != UNSET {
+            for (i, dir) in SPREAD_ORDER.into_iter().enumerate() {
+                if d_vals[i] == best {
+                    out[n] = dir;
+                    n += 1;
+                }
+            }
+        }
+        (out, n)
     }
 }
 

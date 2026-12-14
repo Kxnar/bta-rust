@@ -72,6 +72,7 @@ struct Scratch {
     mask: Vec<PackedQuad>,
     plane_dirty: [u16; 6],
     buckets: [Vec<PackedQuad>; 7],
+    cutout_buckets: [Vec<PackedQuad>; 7],
 }
 thread_local! { static SCRATCH:RefCell<Scratch>=RefCell::default(); }
 impl Scratch {
@@ -156,6 +157,9 @@ impl Scratch {
         for bucket in &mut self.buckets {
             bucket.clear();
         }
+        for bucket in &mut self.cutout_buckets {
+            bucket.clear();
+        }
     }
 }
 struct BlockMesh<'a> {
@@ -228,8 +232,14 @@ impl BlockMesh<'_> {
         self.scratch.cells[self.index.wrapping_add_signed(offset)]
     }
 }
-fn greedy_plane(mask: &mut [PackedQuad], out: &mut Vec<PackedQuad>) {
-    let same = |a: PackedQuad, b: PackedQuad| a.0[1..] == b.0[1..] && a.0[0] >> 27 == b.0[0] >> 27;
+fn greedy_plane(
+    mask: &mut [PackedQuad],
+    opaque_out: &mut Vec<PackedQuad>,
+    cutout_out: &mut Vec<PackedQuad>,
+    layer_has_alpha: &[bool],
+) {
+    // All quads in the greedy mask are block-aligned, so bits 15..32 hold extra AO + dir + flip + flag.
+    let same = |a: PackedQuad, b: PackedQuad| a.0[1..] == b.0[1..] && a.0[0] >> 15 == b.0[0] >> 15;
     for i in 0..256 {
         let q = mask[i];
         if q.0[1] == 0 {
@@ -250,9 +260,18 @@ fn greedy_plane(mask: &mut [PackedQuad], out: &mut Vec<PackedQuad>) {
         for y in 0..h {
             mask[i + y * 16..i + y * 16 + w].fill(PackedQuad::default());
         }
-        let mut q = q.unpack();
+        let mut q = f;
         q.size = [(w * 16) as u16, (h * 16) as u16];
-        out.push(PackedQuad::pack(q));
+        let packed = PackedQuad::pack(q);
+        if layer_has_alpha
+            .get(q.layer as usize)
+            .copied()
+            .unwrap_or(false)
+        {
+            cutout_out.push(packed);
+        } else {
+            opaque_out.push(packed);
+        }
     }
 }
 pub fn mesh_section(
@@ -297,7 +316,9 @@ fn mesh_section_lit(
             {
                 continue;
             }
-            let tint = if visual.tint == TintSource::Water && !options.biome_water {
+            let tint = if visual.tint == TintSource::None
+                || (visual.tint == TintSource::Water && !options.biome_water)
+            {
                 0xffffff
             } else {
                 palettes[visual.tint as usize]
@@ -328,21 +349,30 @@ fn mesh_section_lit(
             }
             .emit();
         }
-        for (dir, bucket) in scratch.buckets.iter_mut().enumerate() {
+        for dir in 0..7 {
             if options.greedy_meshing && dir < 6 {
                 let mut dirty = scratch.plane_dirty[dir];
                 while dirty != 0 {
                     let slice = dirty.trailing_zeros() as usize;
                     dirty &= dirty - 1;
                     let base = dir * 4096 + slice * 256;
-                    greedy_plane(&mut scratch.mask[base..base + 256], bucket);
+                    greedy_plane(
+                        &mut scratch.mask[base..base + 256],
+                        &mut scratch.buckets[dir],
+                        &mut scratch.cutout_buckets[dir],
+                        &assets.atlas.layer_has_alpha,
+                    );
                 }
             }
             let start = mesh.quads.len() as u32;
-            mesh.quads.append(bucket);
+            mesh.quads.append(&mut scratch.buckets[dir]);
             mesh.buckets[dir] = start..mesh.quads.len() as u32;
+            let cstart = mesh.cutout_quads.len() as u32;
+            mesh.cutout_quads.append(&mut scratch.cutout_buckets[dir]);
+            mesh.cutout_buckets[dir] = cstart..mesh.cutout_quads.len() as u32;
         }
     });
+    mesh.compute_aabb();
     mesh
 }
 /// Reuse the terrain model/archetype implementation for the standalone item.
@@ -530,6 +560,12 @@ mod tests {
                     true,
                 );
                 let mut normals = Vec::new();
+                for q in &mesh.cutout_quads {
+                    let f = q.unpack();
+                    if f.direction == 1 && f.origin[1] == 9 * 16 && f.origin[0] < 9 * 16 {
+                        normals.push(1.0f32);
+                    }
+                }
                 for tri in mesh.leaf_faces.as_chunks::<3>().0 {
                     let [a, b, c] = std::array::from_fn(|i| Vec3::from(tri[i].pos));
                     if a.y == 9. && b.y == 9. && c.y == 9. && (a.x + b.x + c.x) < 27. {
@@ -595,7 +631,9 @@ mod tests {
                                     },
                                     true,
                                 );
-                                mesh.quads.len() + mesh.leaf_faces.len() / 6
+                                mesh.quads.len()
+                                    + mesh.cutout_quads.len()
+                                    + mesh.leaf_faces.len() / 6
                             })
                             .sum();
                         assert_eq!(
@@ -638,7 +676,7 @@ mod tests {
                     true,
                 );
                 assert_eq!(
-                    mesh.quads.len() * 6 + mesh.custom_opaque.len(),
+                    (mesh.quads.len() + mesh.cutout_quads.len()) * 6 + mesh.custom_opaque.len(),
                     60,
                     "glass {glass}"
                 );
@@ -680,6 +718,7 @@ mod tests {
             let faces: Vec<_> = mesh
                 .quads
                 .iter()
+                .chain(&mesh.cutout_quads)
                 .chain(&mesh.translucent_quads)
                 .map(|q| q.unpack())
                 .filter(|q| q.direction == 1 && q.origin == [128, 144, 128])
@@ -929,13 +968,14 @@ mod tests {
                         ao: [0; 4],
                         tint: if x == 4 { 0 } else { 0xffffff },
                         flip: false,
-                        cutout: false,
                     });
                 }
             }
             let mut out = vec![];
-            greedy_plane(&mut mask, &mut out);
+            let mut cutout = vec![];
+            greedy_plane(&mut mask, &mut out, &mut cutout, &[]);
             assert_eq!(out.len(), 2);
+            assert!(cutout.is_empty());
             assert_eq!(out[0].unpack().size, [64, 48]);
             assert_eq!(out[1].unpack().size, [16, 48]);
         }

@@ -70,11 +70,68 @@ impl SavedSky {
 
 const UNCHANGED: i16 = i16::MIN;
 
+enum TileRef<'w> {
+    Loaded(&'w crate::world::Loaded),
+    Owned(Arc<ChunkData>),
+}
+
+impl<'w> TileRef<'w> {
+    #[inline]
+    fn x_pos(&self) -> i32 {
+        match self {
+            Self::Loaded(c) => c.x_pos(),
+            Self::Owned(c) => c.x_pos,
+        }
+    }
+    #[inline]
+    fn z_pos(&self) -> i32 {
+        match self {
+            Self::Loaded(c) => c.z_pos(),
+            Self::Owned(c) => c.z_pos,
+        }
+    }
+    #[inline]
+    fn terrain_populated(&self) -> bool {
+        match self {
+            Self::Loaded(c) => c.terrain_populated(),
+            Self::Owned(c) => c.terrain_populated,
+        }
+    }
+    #[inline]
+    fn height_map(&self) -> &[i16; 256] {
+        match self {
+            Self::Loaded(c) => c.height_map(),
+            Self::Owned(c) => &c.height_map,
+        }
+    }
+    #[inline]
+    fn height_at(&self, x: usize, z: usize) -> i16 {
+        match self {
+            Self::Loaded(c) => c.height_at(x, z),
+            Self::Owned(c) => c.height_at(x, z),
+        }
+    }
+    #[inline]
+    fn get_block(&self, x: usize, y: usize, z: usize) -> u16 {
+        match self {
+            Self::Loaded(c) => c.get_block(x, y, z),
+            Self::Owned(c) => c.get_block(x, y, z),
+        }
+    }
+    #[inline]
+    fn section(&self, sy: usize) -> Option<&bta_core::chunk::ChunkSection> {
+        match self {
+            Self::Loaded(c) => c.section(sy),
+            Self::Owned(c) => c.sections[sy].as_deref(),
+        }
+    }
+}
+
 pub(super) struct Area<'w> {
     pub(super) swamp_seeds: VecDeque<i64>,
     pub(super) world_type: crate::WorldType,
     /// Outer tiles are read on first use, since few features reach them.
-    tiles: Vec<OnceCell<Arc<ChunkData>>>,
+    tiles: Vec<OnceCell<TileRef<'w>>>,
     center: ChunkPos,
     side: i32,
     pub(super) generator: Option<WorldGenerator>,
@@ -104,6 +161,9 @@ impl<'w> Area<'w> {
             x: tiles[4].x_pos,
             z: tiles[4].z_pos,
         };
+        Self::from_tile_refs(center, tiles.map(TileRef::Owned))
+    }
+    fn from_tile_refs(center: ChunkPos, tiles: [TileRef<'w>; 9]) -> Self {
         Self {
             swamp_seeds: VecDeque::new(),
             world_type: crate::WorldType::OverworldDefault,
@@ -198,20 +258,25 @@ impl<'w> Area<'w> {
         }
     }
     #[inline]
-    fn tile(&self, i: usize) -> &ChunkData {
+    fn tile(&self, i: usize) -> &TileRef<'w> {
         self.tiles[i].get_or_init(|| {
             let pos = self.tile_pos(i);
-            // Do not replace an already populated neighbor with pristine terrain.
-            if let Some(chunk) = self.live_world.and_then(|w| w.population_snapshot(pos)) {
-                return Arc::new(chunk);
+            // Borrow already-loaded chunks directly with zero section copies.
+            if let Some(world) = self.live_world {
+                if let Some(loaded) = world.loaded_chunk(pos) {
+                    return TileRef::Loaded(loaded);
+                }
+                if let Some(chunk) = world.population_snapshot(pos) {
+                    return TileRef::Owned(Arc::new(chunk));
+                }
             }
             let generator = self.generator.as_ref().unwrap();
-            generator.base_cache.sample(generator, pos)
+            TileRef::Owned(generator.base_cache.sample(generator, pos))
         })
     }
     fn column_height(&self, column: usize) -> i32 {
         i32::from(match self.heights[column] {
-            UNCHANGED => self.tile(column / 256).height_map[column & 255],
+            UNCHANGED => self.tile(column / 256).height_map()[column & 255],
             height => height,
         })
     }
@@ -253,7 +318,7 @@ impl<'w> Area<'w> {
 
     pub(super) fn already_populated(&self, dx: i32, dz: i32) -> bool {
         let tile = self.side / 2 + dx + (self.side / 2 + dz) * self.side;
-        self.tile(tile as usize).terrain_populated
+        self.tile(tile as usize).terrain_populated()
     }
 
     #[inline]
@@ -292,8 +357,8 @@ impl<'w> Area<'w> {
         self.locate(p).map_or(0, |(i, x, y, z)| {
             self.overlay.get(&overlay_key(i, x, y, z)).map_or_else(
                 || {
-                    self.tile(i).sections[y / 16]
-                        .as_ref()
+                    self.tile(i)
+                        .section(y / 16)
                         .map_or(0, |s| s.get_meta(x, y % 16, z))
                 },
                 |&(_, meta)| meta,
@@ -407,8 +472,8 @@ impl<'w> Area<'w> {
             }
         } else {
             for (y, light) in saved.iter_mut().enumerate() {
-                *light = tile.sections[y / 16]
-                    .as_ref()
+                *light = tile
+                    .section(y / 16)
                     .map_or(15, |s| s.get_sky_light(x, y % 16, z));
             }
         }
@@ -418,8 +483,8 @@ impl<'w> Area<'w> {
         at
     }
     /// Chunks from earlier ticks have finished their queued light updates.
-    fn generated_light(&self, tile: &ChunkData) -> bool {
-        self.live_world.is_none() || self.sky.fresh.contains(&(tile.x_pos, tile.z_pos))
+    fn generated_light(&self, tile: &TileRef<'w>) -> bool {
+        self.live_world.is_none() || self.sky.fresh.contains(&(tile.x_pos(), tile.z_pos()))
     }
     /// `World.getHeightValue`.
     pub(super) fn height(&self, x: i32, z: i32) -> i32 {
@@ -447,8 +512,8 @@ impl<'w> Area<'w> {
         }
         let tile = self.tile(i);
         if !self.generated_light(tile) {
-            return tile.sections[y / 16]
-                .as_ref()
+            return tile
+                .section(y / 16)
                 .map_or(15, |s| s.get_sky_light(x, y % 16, z));
         }
         // `Chunk.recalcHeightmapAndLightmap` charges nothing for transparent blocks.
@@ -488,11 +553,11 @@ impl<'w> Area<'w> {
     pub(crate) fn biome_at(&self, p: IVec3) -> i8 {
         self.locate(p)
             .and_then(|(i, x, y, z)| {
-                let sections = &self.tile(i).sections;
-                match &sections[y / 16] {
+                let tile = self.tile(i);
+                match tile.section(y / 16) {
                     Some(s) => Some(s.get_biome(x, y % 16, z)),
                     // Air-only sections are omitted; generated columns repeat one biome map.
-                    None => sections[0].as_ref().map(|s| s.get_biome(x, 0, z)),
+                    None => tile.section(0).map(|s| s.get_biome(x, 0, z)),
                 }
             })
             .unwrap_or(PLAINS)
@@ -550,13 +615,24 @@ impl<'w> Area<'w> {
     /// arrive. Keep the whole overlay so a feature crossing a seam has one RNG
     /// stream and one view of earlier owners' edits.
     pub(super) fn loaded_owner(
-        tiles: [Arc<ChunkData>; 9],
+        owner: ChunkPos,
         world: &'w crate::World,
         random: &mut JavaRandom,
         immediate_ticks: &mut rustc_hash::FxHashSet<(crate::BlockPos, u16)>,
         sky: &mut SavedSky,
     ) -> Population {
-        let mut area = Self::new(tiles);
+        let tiles: [TileRef<'w>; 9] = std::array::from_fn(|i| {
+            let p = ChunkPos {
+                x: owner.x + i as i32 % 3 - 1,
+                z: owner.z + i as i32 / 3 - 1,
+            };
+            TileRef::Loaded(
+                world
+                    .loaded_chunk(p)
+                    .expect("3x3 loaded owner neighborhood"),
+            )
+        });
+        let mut area = Self::from_tile_refs(owner, tiles);
         let generator = &world.generator;
         area.live_world = Some(world);
         area.world_type = generator.world_type;
@@ -606,18 +682,18 @@ impl<'w> Area<'w> {
         Population { blocks, tiles }
     }
     // Gameplay growth commits every touched chunk, including branches spanning a seam.
-    pub(super) fn for_growth(world: &crate::World, p: crate::BlockPos) -> Option<(Self, IVec3)> {
+    pub(super) fn for_growth(world: &'w crate::World, p: crate::BlockPos) -> Option<(Self, IVec3)> {
         let owner = p.chunk();
         let mut chunks = Vec::with_capacity(9);
         for z in -1..=1 {
             for x in -1..=1 {
-                chunks.push(Arc::new(world.chunk_data(ChunkPos {
+                chunks.push(TileRef::Loaded(world.loaded_chunk(ChunkPos {
                     x: owner.x + x,
                     z: owner.z + z,
                 })?));
             }
         }
-        let mut area = Self::new(chunks.try_into().ok()?);
+        let mut area = Self::from_tile_refs(owner, chunks.try_into().ok()?);
         area.world_type = world.generator.world_type;
         area.sapling_growth = true;
         area.origin = IVec3::new(8, 0, 8);
@@ -625,21 +701,24 @@ impl<'w> Area<'w> {
         area.z_pos = owner.z;
         Some((area, IVec3::new(8 + (p.x & 15), p.y, 8 + (p.z & 15))))
     }
-    pub(super) fn apply_growth(self, w: &mut crate::World) {
+    pub(super) fn into_growth_changes(self) -> Vec<(crate::BlockPos, u16, u8)> {
         let positions: Vec<_> = (0..self.tiles.len()).map(|i| self.tile_pos(i)).collect();
         let mut changes: Vec<_> = self.overlay.into_iter().collect();
         changes.sort_unstable();
-        for (key, (id, meta)) in changes {
-            let chunk = positions[(key >> 16) as usize];
-            w.set_block(
-                crate::BlockPos {
-                    x: chunk.x * 16 + (key as i32 & 15),
-                    y: (key >> 8 & 255) as i32,
-                    z: chunk.z * 16 + (key as i32 >> 4 & 15),
-                },
-                id,
-                meta,
-            );
-        }
+        changes
+            .into_iter()
+            .map(|(key, (id, meta))| {
+                let chunk = positions[(key >> 16) as usize];
+                (
+                    crate::BlockPos {
+                        x: chunk.x * 16 + (key as i32 & 15),
+                        y: (key >> 8 & 255) as i32,
+                        z: chunk.z * 16 + (key as i32 >> 4 & 15),
+                    },
+                    id,
+                    meta,
+                )
+            })
+            .collect()
     }
 }

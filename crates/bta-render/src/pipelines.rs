@@ -12,6 +12,7 @@ pub(crate) struct Pipelines {
     pub(crate) cloud: RenderPipeline,
     pub(crate) cloud_depth: RenderPipeline,
     pub(crate) solid: RenderPipeline,
+    pub(crate) solid_cutout: RenderPipeline,
     pub(crate) water: RenderPipeline,
     pub(crate) water_depth: RenderPipeline,
     pub(crate) custom_water_depth: RenderPipeline,
@@ -41,6 +42,7 @@ struct PipelineSpec<'a> {
     cull: Option<Face>,
     depth: CompareFunction,
     depth_write: bool,
+    has_depth: bool,
     writes: ColorWrites,
     layout: Option<&'a PipelineLayout>,
 }
@@ -84,8 +86,8 @@ impl Pipelines {
         .map(|(i, ty)| BindGroupLayoutEntry {
             binding: i as u32,
             visibility: match i {
-                0 | 12 | 13 | 16 => ShaderStages::VERTEX_FRAGMENT,
-                1 | 2 | 15 => ShaderStages::VERTEX,
+                0 | 12 | 13 => ShaderStages::VERTEX_FRAGMENT,
+                1 | 2 | 15 | 16 => ShaderStages::VERTEX,
                 _ => ShaderStages::FRAGMENT,
             },
             ty,
@@ -107,6 +109,7 @@ impl Pipelines {
             cull: None,
             depth: CompareFunction::GreaterEqual,
             depth_write: false,
+            has_depth: true,
             writes: ColorWrites::ALL,
         };
         let opaque = PipelineSpec {
@@ -170,7 +173,7 @@ impl Pipelines {
                     cull_mode: spec.cull,
                     ..Default::default()
                 },
-                depth_stencil: Some(DepthStencilState {
+                depth_stencil: spec.has_depth.then_some(DepthStencilState {
                     format: TextureFormat::Depth32Float,
                     depth_write_enabled: Some(spec.depth_write),
                     depth_compare: Some(spec.depth),
@@ -242,6 +245,7 @@ impl Pipelines {
                 "final_color_fs",
                 PipelineSpec {
                     layout: None,
+                    has_depth: false,
                     ..screen
                 },
                 tri,
@@ -311,7 +315,18 @@ impl Pipelines {
             solid: make(
                 &terrain,
                 "packed",
-                "solid",
+                "solid_opaque",
+                PipelineSpec {
+                    cull: Some(Face::Back),
+                    ..opaque
+                },
+                tri,
+                None,
+            ),
+            solid_cutout: make(
+                &terrain,
+                "packed",
+                "solid_cutout",
                 PipelineSpec {
                     cull: Some(Face::Back),
                     ..opaque
@@ -339,7 +354,7 @@ impl Pipelines {
             custom: make(
                 &terrain,
                 "custom",
-                "solid",
+                "solid_cutout",
                 opaque,
                 tri,
                 custom_layout.clone(),
@@ -347,7 +362,7 @@ impl Pipelines {
             leaves: make(
                 &terrain,
                 "custom",
-                "solid",
+                "solid_cutout",
                 PipelineSpec {
                     cull: Some(Face::Back),
                     ..opaque

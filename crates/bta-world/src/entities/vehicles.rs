@@ -488,7 +488,7 @@ pub struct VehiclePose {
 }
 
 impl Entity<WorldEntityKind> {
-    fn vehicle_pose(&self, w: &World, partial: f32) -> Option<VehiclePose> {
+    pub(super) fn vehicle_pose(&self, w: &World, partial: f32) -> Option<VehiclePose> {
         let cart = self.state.kind == WorldEntityKind::Minecart;
         if !cart && self.state.kind != WorldEntityKind::Boat {
             return None;

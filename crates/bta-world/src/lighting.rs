@@ -141,160 +141,174 @@ pub(crate) fn direct_sky_at(
     15
 }
 
-pub(crate) fn solve_chunk_lighting(c: &mut ChunkData, table: &BlockTable, has_sky: bool) {
+fn solve_into_scratch(
+    scratch: &mut LightScratch,
+    sections: [Option<&ChunkSection>; 16],
+    height_map: &mut [i16; 256],
+    table: &BlockTable,
+    has_sky: bool,
+) -> ([bool; 16], usize, u8) {
     let full_sky = if has_sky { 15 } else { 0 };
-    LIGHT_SCRATCH.with(|cell| {
-        let mut scratch = cell.borrow_mut();
-        let LightScratch {
-            light,
-            opacity,
-            queue,
-        } = &mut *scratch;
-        queue.clear();
-        let air_emit = table.light_emission(0);
-        let air_op = table.light_block(0).max(1);
-        let top_section = (0..16)
-            .rev()
-            .find(|&s| c.sections[s].is_some())
-            .map_or(0, |s| s + 1);
-        let max_y = (top_section * 16).min(256);
-        let upper_start = max_y * 256;
-        if upper_start < 65536 {
-            light[upper_start..].fill((full_sky << 4) | air_emit);
-            opacity[upper_start..].fill(air_op);
-        }
-        let mut max_h: usize = 0;
-        let mut any_emissive = air_emit > 0;
-        for z in 0..16 {
-            for x in 0..16 {
-                let mut sky = full_sky;
-                let mut height: i16 = 0;
-                let xz = x + 16 * z;
-                for sy in (0..top_section).rev() {
-                    let base_y = sy * 16;
-                    if let Some(sec) = c.sections[sy].as_deref() {
-                        for ly in (0..16).rev() {
-                            let y = base_y + ly;
-                            let id = sec.blocks[x + 16 * z + 256 * ly] & 0x3fff;
-                            let op = table.light_block(id);
-                            if op > 0 {
-                                if y < 255 && height == 0 {
-                                    height = y as i16 + 1;
-                                }
-                                sky = 0;
+    let LightScratch {
+        light,
+        opacity,
+        queue,
+    } = scratch;
+    queue.clear();
+    let air_emit = table.light_emission(0);
+    let air_op = table.light_block(0).max(1);
+    let top_section = (0..16)
+        .rev()
+        .find(|&s| sections[s].is_some())
+        .map_or(0, |s| s + 1);
+    let max_y = (top_section * 16).min(256);
+    let upper_start = max_y * 256;
+    if upper_start < 65536 {
+        light[upper_start..].fill((full_sky << 4) | air_emit);
+        opacity[upper_start..].fill(air_op);
+    }
+    let mut max_h: usize = 0;
+    let mut any_emissive = air_emit > 0;
+    for z in 0..16 {
+        for x in 0..16 {
+            let mut sky = full_sky;
+            let mut height: i16 = 0;
+            let xz = x + 16 * z;
+            for sy in (0..top_section).rev() {
+                let base_y = sy * 16;
+                if let Some(sec) = sections[sy] {
+                    for ly in (0..16).rev() {
+                        let y = base_y + ly;
+                        let id = sec.blocks[x + 16 * z + 256 * ly] & 0x3fff;
+                        let op = table.light_block(id);
+                        if op > 0 {
+                            if y < 255 && height == 0 {
+                                height = y as i16 + 1;
                             }
-                            let emit = table.light_emission(id);
-                            if emit > 0 {
-                                any_emissive = true;
-                            }
-                            let i = xz + 256 * y;
-                            light[i] = (sky << 4) | emit;
-                            opacity[i] = op.max(1);
+                            sky = 0;
                         }
-                    } else {
-                        for ly in (0..16).rev() {
-                            let y = base_y + ly;
-                            let i = xz + 256 * y;
-                            light[i] = (sky << 4) | air_emit;
-                            opacity[i] = air_op;
+                        let emit = table.light_emission(id);
+                        if emit > 0 {
+                            any_emissive = true;
                         }
+                        let i = xz + 256 * y;
+                        light[i] = (sky << 4) | emit;
+                        opacity[i] = op.max(1);
+                    }
+                } else {
+                    for ly in (0..16).rev() {
+                        let y = base_y + ly;
+                        let i = xz + 256 * y;
+                        light[i] = (sky << 4) | air_emit;
+                        opacity[i] = air_op;
                     }
                 }
-                c.height_map[xz] = height;
-                if height as usize > max_h {
-                    max_h = height as usize;
-                }
+            }
+            height_map[xz] = height;
+            if height as usize > max_h {
+                max_h = height as usize;
             }
         }
-        let mut spread = [false; 16];
-        // Include the sunlit air layer immediately above `max_h` so direct skylight (15)
-        // seeds downward into translucent canopy blocks (e.g. leaves with opacity 1).
-        let seed_limit = if any_emissive {
-            if air_emit > 0 {
-                65536
-            } else {
-                ((max_h + 1).min(256) * 256).max(upper_start)
-            }
+    }
+    let mut spread = [false; 16];
+    // Include the sunlit air layer immediately above `max_h` so direct skylight (15)
+    // seeds downward into translucent canopy blocks (e.g. leaves with opacity 1).
+    let seed_limit = if any_emissive {
+        if air_emit > 0 {
+            65536
         } else {
-            (max_h + 1).min(256) * 256
-        };
-        #[inline(always)]
-        fn relax_neighbor(
-            light: &mut [u8; 65536],
-            opacity: &[u8; 65536],
-            spread: &mut [bool; 16],
-            queue: &mut VecDeque<usize>,
-            sky: u8,
-            block: u8,
-            j: usize,
-        ) {
-            let old = light[j];
-            let op = opacity[j];
-            let s = (old >> 4).max(sky.saturating_sub(op));
-            let b = (old & 15).max(block.saturating_sub(op));
-            let v = (s << 4) | b;
-            if old != v {
-                spread[j >> 12] = true;
-                light[j] = v;
-                queue.push_back(j);
-            }
+            ((max_h + 1).min(256) * 256).max(upper_start)
         }
-        for i in 0..seed_limit {
-            let lv = light[i];
-            let sky = lv >> 4;
-            let block = lv & 15;
-            if sky <= 1 && block <= 1 {
-                continue;
-            }
-            let x = i & 15;
-            let z = (i >> 4) & 15;
-            if x > 0 {
-                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i - 1);
-            }
-            if x < 15 {
-                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i + 1);
-            }
-            if z > 0 {
-                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i - 16);
-            }
-            if z < 15 {
-                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i + 16);
-            }
-            if i >= 256 {
-                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i - 256);
-            }
-            if (i < 65280 && (any_emissive || block > 1)) || i + 256 < seed_limit {
-                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i + 256);
-            }
+    } else {
+        (max_h + 1).min(256) * 256
+    };
+    #[inline(always)]
+    fn relax_neighbor(
+        light: &mut [u8; 65536],
+        opacity: &[u8; 65536],
+        spread: &mut [bool; 16],
+        queue: &mut VecDeque<usize>,
+        sky: u8,
+        block: u8,
+        j: usize,
+    ) {
+        let old = light[j];
+        let op = opacity[j];
+        let s = (old >> 4).max(sky.saturating_sub(op));
+        let b = (old & 15).max(block.saturating_sub(op));
+        let v = (s << 4) | b;
+        if old != v {
+            spread[j >> 12] = true;
+            light[j] = v;
+            queue.push_back(j);
         }
-        while let Some(i) = queue.pop_front() {
-            let lv = light[i];
-            let sky = lv >> 4;
-            let block = lv & 15;
-            if sky <= 1 && block <= 1 {
-                continue;
-            }
-            let x = i & 15;
-            let z = (i >> 4) & 15;
-            if x > 0 {
-                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i - 1);
-            }
-            if x < 15 {
-                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i + 1);
-            }
-            if z > 0 {
-                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i - 16);
-            }
-            if z < 15 {
-                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i + 16);
-            }
-            if i >= 256 {
-                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i - 256);
-            }
-            if i < 65280 {
-                relax_neighbor(light, opacity, &mut spread, queue, sky, block, i + 256);
-            }
+    }
+    for i in 0..seed_limit {
+        let lv = light[i];
+        let sky = lv >> 4;
+        let block = lv & 15;
+        if sky <= 1 && block <= 1 {
+            continue;
         }
+        let x = i & 15;
+        let z = (i >> 4) & 15;
+        if x > 0 {
+            relax_neighbor(light, opacity, &mut spread, queue, sky, block, i - 1);
+        }
+        if x < 15 {
+            relax_neighbor(light, opacity, &mut spread, queue, sky, block, i + 1);
+        }
+        if z > 0 {
+            relax_neighbor(light, opacity, &mut spread, queue, sky, block, i - 16);
+        }
+        if z < 15 {
+            relax_neighbor(light, opacity, &mut spread, queue, sky, block, i + 16);
+        }
+        if i >= 256 {
+            relax_neighbor(light, opacity, &mut spread, queue, sky, block, i - 256);
+        }
+        if (i < 65280 && (any_emissive || block > 1)) || i + 256 < seed_limit {
+            relax_neighbor(light, opacity, &mut spread, queue, sky, block, i + 256);
+        }
+    }
+    while let Some(i) = queue.pop_front() {
+        let lv = light[i];
+        let sky = lv >> 4;
+        let block = lv & 15;
+        if sky <= 1 && block <= 1 {
+            continue;
+        }
+        let x = i & 15;
+        let z = (i >> 4) & 15;
+        if x > 0 {
+            relax_neighbor(light, opacity, &mut spread, queue, sky, block, i - 1);
+        }
+        if x < 15 {
+            relax_neighbor(light, opacity, &mut spread, queue, sky, block, i + 1);
+        }
+        if z > 0 {
+            relax_neighbor(light, opacity, &mut spread, queue, sky, block, i - 16);
+        }
+        if z < 15 {
+            relax_neighbor(light, opacity, &mut spread, queue, sky, block, i + 16);
+        }
+        if i >= 256 {
+            relax_neighbor(light, opacity, &mut spread, queue, sky, block, i - 256);
+        }
+        if i < 65280 {
+            relax_neighbor(light, opacity, &mut spread, queue, sky, block, i + 256);
+        }
+    }
+    (spread, max_h, air_emit)
+}
+
+pub(crate) fn solve_chunk_lighting(c: &mut ChunkData, table: &BlockTable, has_sky: bool) {
+    LIGHT_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let refs = c.sections.each_ref().map(|s| s.as_deref());
+        let (spread, max_h, air_emit) =
+            solve_into_scratch(&mut scratch, refs, &mut c.height_map, table, has_sky);
+        let light = &scratch.light;
         for (i, section) in c.sections.iter_mut().enumerate() {
             if section.is_none() && !spread[i] && air_emit == 0 {
                 // With no spread this section still contains only implicit direct sky.
@@ -325,6 +339,61 @@ pub(crate) fn solve_chunk_lighting(c: &mut ChunkData, table: &BlockTable, has_sk
         }
         c.average_block_height = c.height_map.iter().map(|&v| i32::from(v)).sum::<i32>() / 256;
     });
+}
+
+/// Solve lighting directly on `Loaded` sections without deep-cloning a `ChunkData`.
+/// Returns `(height_map, average_block_height, changed_section_mask)`.
+pub(crate) fn solve_loaded_lighting(
+    sections: &mut [Option<std::sync::Arc<ChunkSection>>; 16],
+    table: &BlockTable,
+    has_sky: bool,
+) -> ([i16; 256], i32, u16) {
+    let mut height_map = [0i16; 256];
+    let mut changed_mask = 0u16;
+    LIGHT_SCRATCH.with(|cell| {
+        let mut scratch = cell.borrow_mut();
+        let refs = sections.each_ref().map(|s| s.as_deref());
+        let (spread, max_h, air_emit) =
+            solve_into_scratch(&mut scratch, refs, &mut height_map, table, has_sky);
+        let light = &scratch.light;
+        for (i, section) in sections.iter_mut().enumerate() {
+            if section.is_none() && !spread[i] && air_emit == 0 {
+                continue;
+            }
+            if i > 0
+                && !spread[i]
+                && air_emit == 0
+                && max_h <= i * 16
+                && section
+                    .as_deref()
+                    .is_some_and(|s| s.blocks.iter().all(|&b| b == 0))
+            {
+                *section = None;
+                changed_mask |= 1 << i;
+                continue;
+            }
+            let pairs = light[i * 4096..(i + 1) * 4096].as_chunks::<2>().0;
+            if let Some(existing) = section.as_deref() {
+                let differs = pairs.iter().enumerate().any(|(j, pair)| {
+                    existing.sky_light[j] != (pair[0] >> 4 | (pair[1] & 0xf0))
+                        || existing.block_light[j] != ((pair[0] & 15) | (pair[1] << 4))
+                });
+                if !differs {
+                    continue;
+                }
+            }
+            let arc =
+                section.get_or_insert_with(|| std::sync::Arc::new(ChunkSection::new(i as u8)));
+            let s = std::sync::Arc::make_mut(arc);
+            for (j, pair) in pairs.iter().enumerate() {
+                s.sky_light[j] = pair[0] >> 4 | (pair[1] & 0xf0);
+                s.block_light[j] = (pair[0] & 15) | (pair[1] << 4);
+            }
+            changed_mask |= 1 << i;
+        }
+    });
+    let average_block_height = height_map.iter().map(|&v| i32::from(v)).sum::<i32>() / 256;
+    (height_map, average_block_height, changed_mask)
 }
 use crate::world::World;
 use bta_core::pos::{BlockPos, Direction};

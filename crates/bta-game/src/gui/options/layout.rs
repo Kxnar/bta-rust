@@ -14,12 +14,12 @@ pub(in crate::gui) const SEPARATOR: f32 = 8.0;
 pub(in crate::gui) const PAD: f32 = 8.0;
 pub(in crate::gui) const PAGE_H: f32 = 20.0;
 pub(in crate::gui) const ROW: f32 = 24.0;
-pub(in crate::gui) const HEADER: f32 = 18.0;
+pub(in crate::gui) const HEADER: f32 = 24.0;
 pub(in crate::gui) const SCROLLBAR_W: f32 = 6.0;
 /// Inactive page labels and section headers.
-pub(in crate::gui) const DIM: Rgba = [0x80, 0x80, 0x80, 255];
+pub(in crate::gui) const DIM: Rgba = [127, 127, 127, 255];
 /// The hairline between a label and its widget.
-pub(in crate::gui) const HAIRLINE: Rgba = [128, 128, 128, 90];
+pub(in crate::gui) const HAIRLINE: Rgba = [127, 127, 127, 95];
 /// The extra darkening of the title/bottom bands and the column separator.
 pub(in crate::gui) const BAND: Rgba = [0, 0, 0, 0x60];
 
@@ -139,6 +139,22 @@ impl Ui<'_> {
         }
     }
 
+    pub(super) fn options_dirt(&mut self, sidebar: f32, scroll: f32) {
+        let bottom = self.lh - 28.;
+        self.dirt_background();
+        for (x, right, offset) in [
+            (0., sidebar, 0.),
+            (sidebar + SEPARATOR, self.lw, scroll.trunc()),
+        ] {
+            self.list.textured_rect(
+                self.px([x, TOP, right - x, bottom - TOP]),
+                bta_render::UiTexture::Background,
+                [x, TOP + offset, right, bottom + offset].map(|v| v / 32.),
+                [32, 32, 32, 255],
+            );
+        }
+    }
+
     /// BTA `SwitchElement`: background plus a `2w/3` handle on the left (OFF) or
     /// right (ON) with the state centered on the handle. Returns true on click.
     pub(crate) fn switch(&mut self, r: [f32; 4], on: bool, clip: [f32; 2]) -> bool {
@@ -149,10 +165,9 @@ impl Ui<'_> {
         let hx = if on { x + (w / 3.0).floor() + 1.0 } else { x };
         let handle = if hover { "switch_hl" } else { "switch" };
         self.sheet_split(handle, 200.0, [hx, y, hw, h], clip);
-        if y + (h - 8.0) / 2.0 + 8.0 <= clip[1] && y >= clip[0] - 6.0 {
-            let c = if hover { BUTTON_HOVER } else { BUTTON_TEXT };
-            self.centered(hx + hw / 2.0, y + (h - 8.0) / 2.0, on_off(on), c);
-        }
+        // The pane scissor also clips partially visible text at the scroll edges.
+        let c = if hover { BUTTON_HOVER } else { BUTTON_TEXT };
+        self.centered(hx + hw / 2.0, y + (h - 8.0) / 2.0, on_off(on), c);
         let hit = hover && self.input.pressed && !self.consumed;
         if hit {
             self.consumed = true;
@@ -170,14 +185,26 @@ impl Ui<'_> {
         value: f32,
         clip: [f32; 2],
     ) -> Option<f32> {
+        self.options_slider(r, label, value, clip, true)
+    }
+
+    pub(super) fn options_slider(
+        &mut self,
+        r: [f32; 4],
+        label: &str,
+        value: f32,
+        clip: [f32; 2],
+        enabled: bool,
+    ) -> Option<f32> {
         let [x, y, w, h] = r;
         let id = self.next_widget_id();
-        let inside = self.hovered(r) && self.mouse[1] >= clip[0] && self.mouse[1] < clip[1];
+        let inside =
+            enabled && self.hovered(r) && self.mouse[1] >= clip[0] && self.mouse[1] < clip[1];
         if self.input.pressed && !self.consumed && inside {
             self.set_drag(id);
             self.consumed = true;
         }
-        let active = self.is_dragging(id);
+        let active = enabled && self.is_dragging(id);
         let mut v = value.clamp(0.0, 1.0);
         if active {
             v = ((self.mouse[0] - x - 4.0) / (w - 8.0)).clamp(0.0, 1.0);
@@ -185,13 +212,23 @@ impl Ui<'_> {
         let hover = active || inside;
         self.sheet_split("slider_bg", 200.0, r, clip);
         let hx = (x + v * (w - 8.0)).floor();
-        let handle = if hover { "slider_hl" } else { "slider" };
+        let handle = if !enabled {
+            "slider_disabled"
+        } else if hover {
+            "slider_hl"
+        } else {
+            "slider"
+        };
         self.sheet_clipped(handle, [0.0, 0.0, 8.0, 20.0], [hx, y, 8.0, h], clip);
-        if y + (h - 8.0) / 2.0 + 8.0 <= clip[1] && y >= clip[0] - 6.0 {
-            let c = if hover { BUTTON_HOVER } else { BUTTON_TEXT };
-            let t = self.ellipsize(label, w - 4.0);
-            self.centered(x + w / 2.0, y + (h - 8.0) / 2.0, &t, c);
-        }
+        let c = if !enabled {
+            [160, 160, 160, 255]
+        } else if hover {
+            BUTTON_HOVER
+        } else {
+            BUTTON_TEXT
+        };
+        let t = self.ellipsize(label, w - 4.0);
+        self.centered(x + w / 2.0, y + (h - 8.0) / 2.0, &t, c);
         active.then_some(v)
     }
 }

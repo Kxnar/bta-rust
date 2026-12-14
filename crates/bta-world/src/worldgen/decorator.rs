@@ -11,13 +11,13 @@ pub(crate) struct Population {
     pub(crate) tiles: Vec<(crate::BlockPos, u16, bta_core::nbt::NbtTag)>,
 }
 pub(crate) fn loaded_owner(
-    tiles: [std::sync::Arc<ChunkData>; 9],
+    owner: crate::ChunkPos,
     world: &crate::World,
     rng: &mut JavaRandom,
     immediate_ticks: &mut rustc_hash::FxHashSet<(crate::BlockPos, u16)>,
     sky: &mut SavedSky,
 ) -> Population {
-    Area::loaded_owner(tiles, world, rng, immediate_ticks, sky)
+    Area::loaded_owner(owner, world, rng, immediate_ticks, sky)
 }
 pub(crate) use area::SavedSky;
 pub(super) use area::TerrainCache;
@@ -407,20 +407,26 @@ pub(crate) fn grow_sapling(
     p: crate::BlockPos,
     r: &mut bta_core::rng::JavaRandom,
 ) -> bool {
-    let Some((mut area, at)) = Area::for_growth(world, p) else {
-        return false;
-    };
-    let id = area.block(at);
-    area.put(at, AIR, 0);
-    trees::sapling(&mut area, at, id, r);
-    if matches!(area.block(at), AIR | 310..=319) {
-        if matches!(id, 312 | 315) {
-            // Both saplings are removed before testing clearance and reset on failure.
-            world.set_block(p, id, 0);
+    let changes = {
+        let Some((mut area, at)) = Area::for_growth(world, p) else {
+            return false;
+        };
+        let id = area.block(at);
+        area.put(at, AIR, 0);
+        trees::sapling(&mut area, at, id, r);
+        if matches!(area.block(at), AIR | 310..=319) {
+            drop(area);
+            if matches!(id, 312 | 315) {
+                // Both saplings are removed before testing clearance and reset on failure.
+                world.set_block(p, id, 0);
+            }
+            return false;
         }
-        return false;
+        area.into_growth_changes()
+    };
+    for (pos, id, meta) in changes {
+        world.set_block(pos, id, meta);
     }
-    area.apply_growth(world);
     true
 }
 

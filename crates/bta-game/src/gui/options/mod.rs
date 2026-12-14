@@ -195,7 +195,11 @@ impl GuiState {
         let in_world = ctx.sim.is_some();
         let geo = OptionsLayout::new(lw);
         let pane_x = geo.sidebar + SEPARATOR;
-        ui.options_frame(in_world, Some(geo.sidebar));
+        if in_world {
+            ui.options_frame(true, Some(geo.sidebar));
+        } else {
+            ui.options_dirt(geo.sidebar, self.options.scroll);
+        }
         let cx = (lw / 2.0).floor();
         ui.centered(cx, 5.0, "Options", WHITE);
         let gui_max = super::max_gui_scale(ui.w, ui.h);
@@ -213,6 +217,7 @@ impl GuiState {
             self.options.rebinding = None;
         }
 
+        ui.list.scissor(Some(ui.px([0., TOP, lw, bottom - TOP])));
         // Page list.
         let page_area = [0.0, TOP, geo.sidebar, bottom - TOP];
         // `OptionsPage.isVisible`: Debug only with Developer Mode.
@@ -241,7 +246,7 @@ impl GuiState {
             let ty = TOP + (track[3] - th) * self.options.page_scroll / page_max;
             ui.fill([track[0], ty, SCROLLBAR_W, th], [128, 128, 128, 255]);
             ui.fill(
-                [track[0], ty, SCROLLBAR_W - 1.0, th - 1.0],
+                [track[0] + 1., ty, SCROLLBAR_W - 1.0, th - 1.0],
                 [192, 192, 192, 255],
             );
         }
@@ -282,7 +287,7 @@ impl GuiState {
 
         // Option pane.
         let pane_r = geo.scrollbar_x;
-        let mut y0 = TOP + PAD;
+        let mut y0 = TOP;
         if self.options.page == Page::Search {
             let field = [
                 pane_x + PAD,
@@ -305,7 +310,7 @@ impl GuiState {
             if ui.button(clear, "X", !self.options.search.is_empty()) {
                 self.options.search.clear();
             }
-            y0 += 28.0;
+            y0 += PAD + 28.0;
         }
         self.options.packs.refresh(self.options.page);
         let rows: Vec<Row> = rows(&self.options)
@@ -318,7 +323,7 @@ impl GuiState {
             })
             .collect();
         let mut pack_event = None;
-        let content: f32 = rows.iter().map(row_height).sum::<f32>() + PAD;
+        let content: f32 = rows.iter().map(row_height).sum::<f32>();
         let view = bottom - y0;
         let max_scroll = (content - view).max(0.0);
         let pane = [pane_x, TOP, pane_r - pane_x, bottom - TOP];
@@ -331,7 +336,9 @@ impl GuiState {
         let wx = geo.control_x;
         let label_x = geo.child_x;
         let clip = [clip[0].max(y0 - PAD), clip[1]];
-        let mut y = y0 - self.options.scroll;
+        ui.list
+            .scissor(Some(ui.px([0., clip[0], lw, bottom - clip[0]])));
+        let mut y = y0 - self.options.scroll.trunc();
         let mut toggle_section = None;
         let mut committed: Option<bool> = None;
         let mut request = None;
@@ -343,12 +350,10 @@ impl GuiState {
                     let collapsed = self.options.collapsed.contains(key);
                     let mark = if collapsed { "\u{25b7}" } else { "\u{25bd}" };
                     let t = format!("{mark} {title}");
-                    let r = [pane_x + PAD, y, ui.width(&t) + 4.0, 12.0];
+                    let r = [geo.row_x, y, geo.row_w, HEADER];
                     let hover = ui.hovered(r);
-                    if y + 4.0 >= clip[0] && y + 12.0 <= clip[1] {
-                        let c = if hover { BUTTON_HOVER } else { DIM };
-                        ui.text(pane_x + PAD, y + 4.0, &t, c);
-                    }
+                    let c = if hover { BUTTON_HOVER } else { DIM };
+                    ui.text(geo.row_x, y + 12.0, &t, c);
                     if hover && ui.input.pressed && !ui.consumed && ui.mouse[1] >= clip[0] {
                         ui.consumed = true;
                         ui.clicks += 1;
@@ -403,7 +408,7 @@ impl GuiState {
                     }
                 }
                 Row::Opt(opt) if visible => {
-                    let wy = y;
+                    let wy = y + 2.;
                     let label = if *opt == Opt::PlacementMode {
                         ctx.assets
                             .lang
@@ -412,13 +417,18 @@ impl GuiState {
                     } else {
                         opt.label()
                     };
-                    if wy + 6.0 >= clip[0] && wy + 14.0 <= clip[1] {
-                        let l = ui.ellipsize(&label, wx - label_x - 40.0);
-                        ui.text(label_x, wy + 6.0, &l, WHITE);
-                    }
-                    let changed = opt.changed(ctx.config, gui_max);
+                    let l = ui.ellipsize(&label, wx - label_x - 40.0);
+                    ui.text(label_x, wy + 6.0, &l, WHITE);
+                    let enabled = *opt != Opt::Difficulty
+                        || ctx.sim.is_some_and(|sim| {
+                            !sim.world
+                                .storage
+                                .as_ref()
+                                .is_some_and(|save| save.level.difficulty_lock)
+                        });
+                    let changed = enabled && opt.changed(ctx.config, gui_max);
                     let reset_x = geo.reset_x;
-                    let line_from = label_x + ui.width(&label).min(wx - label_x - 40.0) + 9.0;
+                    let line_from = label_x + ui.width(&label).min(wx - label_x - 40.0) + 8.0;
                     let line_to = if changed { reset_x - 8.0 } else { wx - 8.0 };
                     if line_to > line_from {
                         ui.fill_clipped(
@@ -451,19 +461,26 @@ impl GuiState {
                     let mut wr = [wx, wy, ww, 20.0];
                     if *opt == Opt::Difficulty {
                         // Difficulty lock button beside a narrower slider.
-                        wr[2] = ww - 24.0;
+                        wr[2] = ww - 22.0;
                         let lock = [wx + ww - 20.0, wy, 20.0, 20.0];
-                        ui.sheet_split("button", 200.0, lock, clip);
+
                         if let Some(s) = sheets::pixel_sprite(
                             ctx.assets,
-                            "gui/sprites/widgets/button/button_locked.png",
+                            if !enabled {
+                                "gui/sprites/widgets/button/button_locked_disabled.png"
+                            } else if ui.hovered(lock) {
+                                "gui/sprites/widgets/button/button_locked_highlighted.png"
+                            } else {
+                                "gui/sprites/widgets/button/button_locked.png"
+                            },
                         ) && wy >= clip[0]
                             && wy + 20.0 <= clip[1] + 2.0
                         {
                             ui.pixel_sprite(&s, lock[0], lock[1], 1.0);
                         }
                     }
-                    if ui.hovered(wr) && ui.mouse[1] >= clip[0] && ui.mouse[1] < clip[1] {
+                    if enabled && ui.hovered(wr) && ui.mouse[1] >= clip[0] && ui.mouse[1] < clip[1]
+                    {
                         ui.cursor_icon = winit::window::CursorIcon::Pointer;
                     }
                     match opt.widget(ctx.config, gui_max) {
@@ -495,7 +512,7 @@ impl GuiState {
                                 let x = wr[0] + (wr[2] / 2.).floor() - (w / 2.).floor();
                                 let y = wy + 6.;
                                 ui.tooltip_background([x - 2., y - 2., w + 3., 12.]);
-                                ui.text(x, y, label, WHITE);
+                                ui.text_flat(x, y, label, WHITE);
                             }
                         }
                         Widget::Switch(on) => {
@@ -505,20 +522,20 @@ impl GuiState {
                             }
                         }
                         Widget::Slider(v, label) => {
-                            if let Some(nv) = ui.bta_slider(wr, &label, v, clip) {
+                            let label = if !enabled {
+                                ctx.assets.lang.translate("options.difficulty.locked")
+                            } else if *opt == Opt::PlacementMode {
+                                ctx.assets.lang.translate(&label)
+                            } else {
+                                &label
+                            };
+                            if let Some(nv) = ui.options_slider(wr, label, v, clip, enabled) {
                                 let before = ctx.config.clone();
                                 opt.set_slider(ctx.config, nv, gui_max);
                                 if *ctx.config != before {
                                     let d = self.options.dirty.get_or_insert(false);
                                     *d |= opt.rebuild();
                                 }
-                            }
-                        }
-                        Widget::Button(key) if *opt == Opt::PlacementMode => {
-                            let label = ctx.assets.lang.translate(&key);
-                            if wy >= clip[0] && wy + 20.0 <= clip[1] && ui.button(wr, label, true) {
-                                opt.toggle(ctx.config);
-                                committed.get_or_insert(false);
                             }
                         }
                         Widget::Button(label) => {
@@ -584,25 +601,38 @@ impl GuiState {
         {
             self.options.collapsed.insert(key);
         }
-        // Scrollbar: black track, `#C0C0C0` thumb with a `#808080` edge.
-        let track = [pane_r, TOP, SCROLLBAR_W, bottom - TOP];
-        ui.fill(track, [0, 0, 0, 255]);
-        let th = if content > view {
-            ((view / content) * track[3]).clamp(32.0, track[3])
-        } else {
-            track[3]
-        };
-        let ty = if max_scroll > 0.0 {
-            TOP + (track[3] - th) * self.options.scroll / max_scroll
-        } else {
-            TOP
-        };
-        ui.fill([pane_r, ty, SCROLLBAR_W, th], [128, 128, 128, 255]);
-        ui.fill(
-            [pane_r, ty, SCROLLBAR_W - 1.0, th - 1.0],
-            [192, 192, 192, 255],
-        );
-
+        ui.list.scissor(None);
+        if !in_world {
+            for (x, width) in [(0., geo.sidebar), (pane_x, lw - pane_x)] {
+                ui.list
+                    .linear_fade(ui.px([x, TOP, width, 4.]), [0., 0., 0., 1.], [0, 0, 0, 255]);
+                ui.list.linear_fade(
+                    ui.px([x, bottom - 4., width, 4.]),
+                    [0., 1., 0., 0.],
+                    [0, 0, 0, 255],
+                );
+            }
+        }
+        if content >= view {
+            // Scrollbar: black track, `#C0C0C0` thumb with a `#808080` edge.
+            let track = [pane_r, TOP, SCROLLBAR_W, bottom - TOP];
+            ui.fill(track, [0, 0, 0, 255]);
+            let th = if content > view {
+                ((view / content) * track[3]).floor().clamp(32.0, track[3])
+            } else {
+                track[3]
+            };
+            let ty = if max_scroll > 0.0 {
+                TOP + ((track[3] - th) * self.options.scroll / max_scroll).floor()
+            } else {
+                TOP
+            };
+            ui.fill([pane_r, ty, SCROLLBAR_W, th], [128, 128, 128, 255]);
+            ui.fill(
+                [pane_r + 1., ty, SCROLLBAR_W - 1.0, th - 1.0],
+                [192, 192, 192, 255],
+            );
+        }
         if !ui.dragging()
             && let Some(rebuild) = self.options.dirty.take()
         {
@@ -672,6 +702,8 @@ mod tests {
                 .iter()
                 .position(|row| matches!(row, Row::Header(title, _) if title == "User Interface"))
                 .unwrap();
+            assert_eq!(rows.iter().map(row_height).sum::<f32>(), 672.);
+            assert_eq!(TOP + rows[..ui].iter().map(row_height).sum::<f32>(), 216.);
             assert!(matches!(rows[ui + 1], Row::Shortcut(Opt::EditHud)));
             assert!(matches!(rows[ui + 2], Row::Opt(Opt::GuiScale)));
         }
@@ -690,7 +722,7 @@ mod tests {
                 .iter()
                 .position(|row| matches!(row, Row::Opt(Opt::TooltipStyle)))
                 .unwrap();
-            let y = TOP + PAD + rows[..row].iter().map(row_height).sum::<f32>() + 10.;
+            let y = TOP + rows[..row].iter().map(row_height).sum::<f32>() + 12.;
             let geometry = OptionsLayout::new(800.);
             let mut config = crate::config::GameConfig {
                 gui_scale: 1,
@@ -716,6 +748,10 @@ mod tests {
                 down: true,
                 ..Default::default()
             };
+            let mut click = input.clone();
+            click.mouse = [geometry.control_x + 5., TOP + 2. * ROW + 12.];
+            state.draw(&mut list, 800., 720., &click, &mut ctx);
+            assert_eq!(ctx.config.difficulty, 2);
             state.draw(&mut list, 800., 720., &input, &mut ctx);
             assert_eq!(ctx.config.tooltip_style, "stone");
             input.pressed = false;

@@ -22,6 +22,20 @@ impl Sim {
         self.save_world_data()?;
         self.world.save_dirty_chunks()
     }
+    /// `World.tick` periodic autosave (`saveWorld(false, null, true)`): checkpoints
+    /// world data and at most `PAUSE_SAVE_BATCH` (7) dirty chunks. When async eviction
+    /// is enabled (live play), hands disk compression and `fsync` to `bta-save`.
+    pub fn autosave_tick(&mut self) -> io::Result<()> {
+        if self.world.storage.is_none() {
+            return Ok(());
+        }
+        let async_write = self.world.async_eviction;
+        self.save_world_data_and_metadata(async_write)?;
+        let _ = self
+            .world
+            .save_dirty_chunk_batch_mode(PAUSE_SAVE_BATCH, async_write)?;
+        Ok(())
+    }
     /// `World.pauseScreenSave(tickCount)`, called by `ScreenPause` on open (tick 0)
     /// and every screen tick: the first call writes the world data, then each call
     /// writes one `ChunkProviderThreaded.saveChunks(false)` batch. `false` while
@@ -31,13 +45,26 @@ impl Sim {
         if self.world.storage.is_none() {
             return Ok(true);
         }
+        let async_write = self.world.async_eviction;
         if tick == 0 {
-            self.save_world_data()?;
-            if let Some(storage) = &self.world.storage {
-                storage.save_metadata()?;
+            self.save_world_data_and_metadata(async_write)?;
+        }
+        let done = self
+            .world
+            .save_dirty_chunk_batch_mode(PAUSE_SAVE_BATCH, async_write)?;
+        if async_write && done {
+            let Some(storage) = self.world.storage.as_ref() else {
+                return Ok(true);
+            };
+            if !storage.is_async_idle() {
+                return Ok(false);
+            }
+            if let Err(e) = storage.flush_async() {
+                self.world.requeue_failed_saves();
+                return Err(e);
             }
         }
-        self.world.save_dirty_chunk_batch(PAUSE_SAVE_BATCH)
+        Ok(done)
     }
     /// `SHOW_COLLISION_BOXES` input: the local player first (at its current
     /// position, head height at its eye), then every loaded entity at `partial`.
@@ -83,6 +110,12 @@ impl Sim {
         self.entities.records(self.ridden_pig())
     }
     fn save_world_data(&mut self) -> io::Result<()> {
+        self.save_world_data_inner(false, false)
+    }
+    fn save_world_data_and_metadata(&mut self, async_write: bool) -> io::Result<()> {
+        self.save_world_data_inner(true, async_write)
+    }
+    fn save_world_data_inner(&mut self, with_metadata: bool, async_write: bool) -> io::Result<()> {
         let destinations = self.entities.positions().map(column);
         self.world.ensure_chunks(destinations)?;
         self.sync_chunk_entities();
@@ -132,7 +165,14 @@ impl Sim {
         })?;
         storage.dimension.weather = self.weather_manager.saved();
         storage.level.time = self.seasons.time;
-        storage.save_player(tag.clone())?;
+        if async_write && with_metadata {
+            storage.enqueue_metadata_and_player(tag.clone())?;
+        } else {
+            storage.save_player(tag.clone())?;
+            if with_metadata {
+                storage.save_metadata()?;
+            }
+        }
         self.original_player = tag;
         Ok(())
     }
@@ -180,6 +220,7 @@ impl Sim {
             .unwrap()
             .linked_dimension(dimension)?;
         let mut world = World::from_storage(storage)?;
+        world.async_eviction = self.world.async_eviction;
         world.set_block_table(self.world.blocks.clone());
         world.ensure_chunk(column(destination.position))?;
         let kind = world.generator.world_type;

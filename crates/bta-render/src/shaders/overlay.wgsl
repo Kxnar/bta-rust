@@ -37,10 +37,7 @@ fn overlay_position(p: vec4f, flags: u32) -> vec4f {
     if (flags & HAND) == 0u {
         return g.vp * p;
     }
-    var clip = g.projection * p;
-    // Reserve the near end of reversed Z for the hand while preserving its own depth.
-    clip.z = 0.99 * clip.w + 0.01 * clip.z;
-    return clip;
+    return g.projection * p;
 }
 
 @vertex fn overlay_vs(@location(0) p: vec3f, @location(1) color: vec4f, @location(2) uv: vec2f,

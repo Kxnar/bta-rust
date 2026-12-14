@@ -101,8 +101,6 @@ pub(crate) enum Opt {
     ViewBobbing,
     GuiScale,
     TooltipStyle,
-    ImmersiveMode,
-    Overlay(usize),
     ItemClumping,
     OpenWorlds,
     OpenScreenshots,
@@ -259,15 +257,6 @@ fn autosave_steps(v: f32) -> u32 {
     (v.clamp(0.0, 1.0) * 24.0 + 1e-4) as u32
 }
 
-const OVERLAY_LABELS: [&str; 6] = [
-    "Coordinates Overlay",
-    "Facing Overlay",
-    "Clock Overlay",
-    "Season Overlay",
-    "Biome Overlay",
-    "Weather Overlay",
-];
-
 /// `(page, [(section, options)])`.
 pub(crate) fn page_sections(page: Page) -> Vec<(&'static str, Vec<Opt>)> {
     use ExtraKind as E;
@@ -288,7 +277,7 @@ pub(crate) fn page_sections(page: Page) -> Vec<(&'static str, Vec<Opt>)> {
             ),
             (
                 "User Interface",
-                [
+                vec![
                     EditHud,
                     GuiScale,
                     Extra("screen_padding", "Screen Padding", E::ScreenPadding),
@@ -298,11 +287,6 @@ pub(crate) fn page_sections(page: Page) -> Vec<(&'static str, Vec<Opt>)> {
                         "Font",
                         E::Choice(&["Default", "Monospace", "Unicode"], 0),
                     ),
-                ]
-                .into_iter()
-                .chain(std::iter::once(ImmersiveMode))
-                .chain((0..6).map(Overlay))
-                .chain([
                     Extra(
                         "chat_visibility",
                         "Chat Visibility",
@@ -327,8 +311,7 @@ pub(crate) fn page_sections(page: Page) -> Vec<(&'static str, Vec<Opt>)> {
                     ),
                     Extra("dynamic_cursor", "Dynamic Cursor", E::Switch(true)),
                     Extra("music_toast", "Music Toasts", E::Switch(true)),
-                ])
-                .collect(),
+                ],
             ),
             (
                 "Miscellaneous",
@@ -901,8 +884,6 @@ impl Opt {
             Opt::ViewBobbing => "View Bobbing".into(),
             Opt::GuiScale => "Global GUI Scale".into(),
             Opt::TooltipStyle => "Tooltip Style".into(),
-            Opt::ImmersiveMode => "Immersive Mode".into(),
-            Opt::Overlay(i) => OVERLAY_LABELS[i].into(),
             Opt::ItemClumping => "Enable Item Clumping".into(),
             Opt::OpenWorlds => "Worlds Folder".into(),
             Opt::OpenScreenshots => "Screenshots Folder".into(),
@@ -964,7 +945,8 @@ impl Opt {
                 step(u32::from(c.difficulty), 4),
                 ["Peaceful", "Easy", "Normal", "Hard"][usize::from(c.difficulty.min(3))].into(),
             ),
-            Opt::PlacementMode => Widget::Button(
+            Opt::PlacementMode => Widget::Slider(
+                step(c.placement_mode.into(), 3),
                 match c.placement_mode {
                     1 => "options.placementMode.facing",
                     2 => "options.placementMode.side",
@@ -987,15 +969,10 @@ impl Opt {
                 let idx = if c.gui_scale == 0 {
                     0
                 } else {
-                    n.saturating_sub(c.gui_scale.min(n)) + 1
+                    n.saturating_sub(c.gui_scale)
                 };
-                Widget::Slider(step(idx.min(n), n + 1), label)
+                Widget::Slider(step(idx, n), label)
             }
-            Opt::ImmersiveMode => Widget::Slider(
-                step(u32::from(c.immersive_mode), 3),
-                ["Off", "Hide HUD", "Hide All"][usize::from(c.immersive_mode.min(2))].into(),
-            ),
-            Opt::Overlay(i) => Widget::Switch(c.overlays[i]),
             Opt::ItemClumping => Widget::Switch(c.item_clumping),
             Opt::OpenWorlds | Opt::OpenScreenshots => Widget::Button("Open".into()),
             Opt::MasterVolume => Widget::Slider(c.master_volume, pct(c.master_volume)),
@@ -1158,13 +1135,13 @@ impl Opt {
         match self {
             // BTA `int(cameraFov * 100 + 30)`: 30..=130 degrees.
             Opt::Fov => c.fov = (30.0 + f64::from(v) * 100.0).trunc().clamp(30.0, 130.0) as f32,
+            Opt::PlacementMode => c.placement_mode = from_step(v, 3) as u8,
             Opt::Difficulty => c.difficulty = from_step(v, 4) as u8,
             Opt::GuiScale => {
                 let n = gui_max.max(1);
-                let idx = from_step(v, n + 1);
-                c.gui_scale = if idx == 0 { 0 } else { n + 1 - idx };
+                let idx = from_step(v, n).min(n - 1);
+                c.gui_scale = if idx == 0 { 0 } else { n - idx };
             }
-            Opt::ImmersiveMode => c.immersive_mode = from_step(v, 3) as u8,
             Opt::MasterVolume => c.master_volume = (v * 100.0).round() / 100.0,
             Opt::Music => c.music_volume = (v * 100.0).round() / 100.0,
             Opt::Gamma => c.gamma = (v * 200.0).round() / 200.0,
@@ -1202,12 +1179,10 @@ impl Opt {
     /// Flip a switch.
     pub(crate) fn toggle(self, c: &mut GameConfig) {
         match self {
-            Opt::PlacementMode => c.placement_mode = (c.placement_mode + 1) % 3,
             Opt::AutoHit => c.auto_hit = !c.auto_hit,
             Opt::EasyBridge => c.easy_bridge = !c.easy_bridge,
             Opt::EasyBridgeOutline => c.easy_bridge_outline = !c.easy_bridge_outline,
             Opt::ViewBobbing => c.view_bobbing = !c.view_bobbing,
-            Opt::Overlay(i) => c.overlays[i] = !c.overlays[i],
             Opt::ItemClumping => c.item_clumping = !c.item_clumping,
             Opt::VSync => c.vsync = !c.vsync,
             Opt::SmoothLighting => c.smooth_lighting = !c.smooth_lighting,
@@ -1274,8 +1249,6 @@ impl Opt {
             Opt::ViewBobbing => c.view_bobbing = d.view_bobbing,
             Opt::GuiScale => c.gui_scale = d.gui_scale,
             Opt::TooltipStyle => c.tooltip_style = d.tooltip_style,
-            Opt::ImmersiveMode => c.immersive_mode = d.immersive_mode,
-            Opt::Overlay(i) => c.overlays[i] = d.overlays[i],
             Opt::ItemClumping => c.item_clumping = d.item_clumping,
             Opt::MasterVolume => c.master_volume = d.master_volume,
             Opt::Music => c.music_volume = d.music_volume,
@@ -1345,13 +1318,13 @@ mod tests {
         {
             let mut config = GameConfig::default();
             let opt = Opt::PlacementMode;
-            for mode in ["default", "facing", "side", "default"] {
+            for (pos, mode) in [(0., "default"), (0.5, "facing"), (1., "side")] {
+                opt.set_slider(&mut config, pos, 3);
                 assert_eq!(
                     opt.widget(&config, 3),
-                    Widget::Button(format!("options.placementMode.{mode}"))
+                    Widget::Slider(pos, format!("options.placementMode.{mode}"))
                 );
                 assert_eq!(opt.changed(&config, 3), mode != "default");
-                opt.toggle(&mut config);
             }
             opt.reset(&mut config);
             assert_eq!(config.placement_mode, 0);
@@ -1446,6 +1419,8 @@ mod tests {
             use bta_assets::FontChoice;
             let rows = page_sections(Page::General);
             let ui = &rows[1].1;
+            assert_eq!(ui.len(), 13);
+            assert_eq!(ui[5].label(), "Chat Visibility");
             let (padding, font) = (ui[2], ui[4]);
             let mut config = GameConfig::default();
             assert_eq!(
@@ -1552,7 +1527,11 @@ mod tests {
             Opt::GuiScale.set_slider(&mut c, 1.0, 3);
             assert_eq!(c.gui_scale, 1);
             Opt::GuiScale.set_slider(&mut c, 1.0 / 3.0, 3);
-            assert_eq!(c.gui_scale, 3);
+            assert_eq!(c.gui_scale, 2);
+            assert_eq!(
+                Opt::GuiScale.widget(&c, 4),
+                Widget::Slider(2. / 3., "2x".into())
+            );
             Opt::ViewBobbing.toggle(&mut c);
             assert!(!c.view_bobbing && Opt::ViewBobbing.changed(&c, 3));
             Opt::Key("guidebook").reset(&mut c);

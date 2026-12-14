@@ -147,6 +147,11 @@ pub(crate) const SHEETS: &[(&str, &str, Option<[u32; 4]>)] = &[
         Some([0, 0, 8, 20]),
     ),
     (
+        "slider_disabled",
+        "gui/sprites/widgets/slider/slider_disabled.png",
+        Some([0, 0, 8, 20]),
+    ),
+    (
         "slider_hl",
         "gui/sprites/widgets/slider/slider_highlighted.png",
         Some([0, 0, 8, 20]),

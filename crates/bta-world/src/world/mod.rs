@@ -98,7 +98,7 @@ impl SectionNeighborhood {
         center[(z.clamp(0, 15) + 16 * x.clamp(0, 15)) as usize]
     }
 }
-struct Loaded {
+pub(crate) struct Loaded {
     /// Loaded columns in the 5x5 around this one, itself included.
     near: u8,
     /// Sections that may hold a block with a random tick. Writes only ever set a
@@ -118,6 +118,37 @@ struct Loaded {
     dirty: bool,
 }
 impl Loaded {
+    #[inline]
+    pub(crate) fn x_pos(&self) -> i32 {
+        self.meta.x_pos
+    }
+    #[inline]
+    pub(crate) fn z_pos(&self) -> i32 {
+        self.meta.z_pos
+    }
+    #[inline]
+    pub(crate) fn terrain_populated(&self) -> bool {
+        self.meta.terrain_populated
+    }
+    #[inline]
+    pub(crate) fn height_map(&self) -> &[i16; 256] {
+        &self.height
+    }
+    #[inline]
+    pub(crate) fn height_at(&self, x: usize, z: usize) -> i16 {
+        self.height[x + 16 * z]
+    }
+    #[inline]
+    pub(crate) fn section(&self, sy: usize) -> Option<&ChunkSection> {
+        self.sections[sy].as_deref()
+    }
+    #[inline]
+    pub(crate) fn get_block(&self, x: usize, y: usize, z: usize) -> u16 {
+        self.sections
+            .get(y >> 4)
+            .and_then(Option::as_ref)
+            .map_or(0, |s| s.get_block(x, y & 15, z))
+    }
     fn biome_id(&self, p: BlockPos) -> Option<i8> {
         let y = p.y.clamp(0, 255) as usize;
         let (below, above) = self.sections.split_at(y / 16 + 1);
@@ -200,14 +231,42 @@ pub(crate) struct BlockCursor<'a> {
 impl BlockCursor<'_> {
     /// `World::block`.
     pub(crate) fn block(&mut self, p: BlockPos) -> u16 {
+        self.contains_and_block(p).unwrap_or(0)
+    }
+    #[inline]
+    pub(crate) fn contains_and_block(&mut self, p: BlockPos) -> Option<u16> {
+        if !(0..256).contains(&p.y)
+            || p.x.unsigned_abs() > MAX_BLOCK.unsigned_abs()
+            || p.z.unsigned_abs() > MAX_BLOCK.unsigned_abs()
+        {
+            return None;
+        }
         let at = p.chunk();
         if at != self.at {
             (self.at, self.chunk) = (at, self.world.chunks.get(&at));
         }
-        let Some(chunk) = self.chunk.filter(|_| (0..256).contains(&p.y)) else {
+        let chunk = self.chunk?;
+        Some(chunk.block((p.x & 15) as usize, p.y as usize, (p.z & 15) as usize))
+    }
+    #[inline]
+    pub(crate) fn meta(&mut self, p: BlockPos) -> u8 {
+        if !(0..256).contains(&p.y) {
+            return 0;
+        }
+        let at = p.chunk();
+        if at != self.at {
+            (self.at, self.chunk) = (at, self.world.chunks.get(&at));
+        }
+        let Some(chunk) = self.chunk else {
             return 0;
         };
-        chunk.block((p.x & 15) as usize, p.y as usize, (p.z & 15) as usize)
+        chunk.sections[(p.y >> 4) as usize].as_ref().map_or(0, |s| {
+            s.get_meta(
+                (p.x & 15) as usize,
+                (p.y & 15) as usize,
+                (p.z & 15) as usize,
+            )
+        })
     }
 }
 /// `World.MAX_BLOCK_X` and `MAX_BLOCK_Z`, the last block on either axis.
@@ -222,7 +281,13 @@ pub struct World {
     furnaces: BTreeSet<BlockPos>,
     pub(crate) triggers: BTreeSet<BlockPos>,
     chunks: FxHashMap<ChunkPos, Loaded>,
+    tile_entity_chunks: FxHashSet<ChunkPos>,
+    unloaded_entity_chunks: Vec<ChunkPos>,
     dirty: FxHashSet<SectionPos>,
+    wind_noise: std::sync::OnceLock<(
+        bta_core::noise::ImprovedPerlinNoise,
+        bta_core::noise::ImprovedPerlinNoise,
+    )>,
     population_rng: bta_core::rng::JavaRandom,
     /// World.immediatelyUpdatedPositions: shared by every owner decorated in one tick.
     population_ticks: FxHashSet<(BlockPos, u16)>,
@@ -230,7 +295,8 @@ pub struct World {
     /// Blocks that far-reaching features left in chunks which have not arrived yet.
     population_spill: FxHashMap<ChunkPos, crate::worldgen::decorator::Population>,
     clock: u64,
-    async_eviction: bool,
+    save_cursor: Option<ChunkPos>,
+    pub(crate) async_eviction: bool,
     pub blocks: BlockTable,
     pub generator: WorldGenerator,
     pub storage: Option<WorldStorage>,
@@ -259,12 +325,16 @@ impl World {
             vents: Default::default(),
             removed_spawners: Vec::new(),
             chunks: Default::default(),
+            tile_entity_chunks: Default::default(),
+            unloaded_entity_chunks: Vec::new(),
             dirty: Default::default(),
+            wind_noise: std::sync::OnceLock::new(),
             population_rng: bta_core::rng::JavaRandom::new(seed),
             population_ticks: Default::default(),
             population_sky: Default::default(),
             population_spill: Default::default(),
             clock: 0,
+            save_cursor: None,
             async_eviction: false,
             generator: WorldGenerator::with_table(seed, world_type, blocks.clone()),
             blocks,
@@ -698,16 +768,25 @@ impl World {
     /// WindProviderGeneric sampled at the F3 overlay's (0, 500, 0).
     pub fn wind_at_debug_height(&self, time: i64) -> [f32; 2] {
         use bta_core::{noise::ImprovedPerlinNoise, rng::JavaRandom};
-        let sample = |factor, period| {
-            let mut rng = JavaRandom::new(self.generator.seed.wrapping_mul(factor));
-            ImprovedPerlinNoise::new(&mut rng).get_value_2d(f64::from(time as f32 / period), 0.0)
-        };
+        let (dir_noise, power_noise) = self.wind_noise.get_or_init(|| {
+            let mut r1 = JavaRandom::new(self.generator.seed.wrapping_mul(16237));
+            let mut r2 = JavaRandom::new(self.generator.seed.wrapping_mul(3183));
+            (
+                ImprovedPerlinNoise::new(&mut r1),
+                ImprovedPerlinNoise::new(&mut r2),
+            )
+        });
         let limit = 0.75_f64.sqrt();
         // The sample is above all supported world heights, so altitude has full intensity.
         [
-            (sample(16237, 2500.0) / limit) as f32,
-            ((sample(3183, 150.0) + limit) / (2.0 * limit)) as f32,
+            (dir_noise.get_value_2d(f64::from(time as f32 / 2500.0), 0.0) / limit) as f32,
+            ((power_noise.get_value_2d(f64::from(time as f32 / 150.0), 0.0) + limit)
+                / (2.0 * limit)) as f32,
         ]
+    }
+    #[inline]
+    pub(crate) fn loaded_chunk(&self, p: ChunkPos) -> Option<&Loaded> {
+        self.chunks.get(&p)
     }
 
     pub fn height(&self, x: i32, z: i32) -> Option<i32> {
@@ -758,13 +837,18 @@ impl World {
     }
     /// Move the tile out of the chunk without copying its inventory or custom tags.
     pub(crate) fn take_tile(&mut self, p: BlockPos) -> Option<Tag> {
-        let chunk = self.chunks.get_mut(&p.chunk())?;
+        let cp = p.chunk();
+        let chunk = self.chunks.get_mut(&cp)?;
         let tiles = &mut chunk.meta.tile_entities;
         let i = tiles
             .iter()
             .position(|t| containers::position(t) == Some(p))?;
         chunk.dirty = true;
-        Some(tiles.swap_remove(i))
+        let removed = tiles.swap_remove(i);
+        if tiles.is_empty() {
+            self.tile_entity_chunks.remove(&cp);
+        }
+        Some(removed)
     }
 
     pub(crate) fn advance_piston(&mut self, p: BlockPos, lifetime: i32) {
@@ -891,11 +975,13 @@ impl World {
             for (key, coord) in [("x", to.x), ("y", to.y), ("z", to.z)] {
                 fields.insert(key.into(), Tag::Int(coord));
             }
-            let chunk = self.chunks.get_mut(&to.chunk()).unwrap();
+            let cp = to.chunk();
+            let chunk = self.chunks.get_mut(&cp).unwrap();
             chunk.dirty = true;
             let tiles = &mut chunk.meta.tile_entities;
             tiles.retain(|t| containers::position(t) != Some(to));
             tiles.push(Tag::Compound(fields));
+            self.tile_entity_chunks.insert(cp);
             if self.block(to) == crate::ids::BASKET {
                 self.changed.insert(to);
                 self.invalidate_block_neighbors(to);
@@ -1154,7 +1240,8 @@ impl World {
                 && matches!(id,500..=501 | 660..=663 | 670..=671 | 680..=683))
                 || matches!((old, id), (710, 713) | (711, 714));
             if !preserve {
-                let c = self.chunks.get_mut(&p.chunk()).unwrap();
+                let cp = p.chunk();
+                let c = self.chunks.get_mut(&cp).unwrap();
                 c.meta
                     .tile_entities
                     .retain(|t| containers::position(t) != Some(p));
@@ -1167,6 +1254,11 @@ impl World {
                             "minecraft:thermal_vent",
                             p,
                         )));
+                }
+                if c.meta.tile_entities.is_empty() {
+                    self.tile_entity_chunks.remove(&cp);
+                } else {
+                    self.tile_entity_chunks.insert(cp);
                 }
             }
             lighting::update_light_at_with_old(self, p, old_col.unwrap());
@@ -1350,19 +1442,28 @@ impl World {
     }
 
     pub fn loaded_tile_entity_count(&self) -> usize {
-        self.chunks
-            .values()
+        self.tile_entity_chunks
+            .iter()
+            .filter_map(|cp| self.chunks.get(cp))
             .map(|chunk| chunk.meta.tile_entities.len())
             .sum()
+    }
+
+    pub fn tile_entity_tags(
+        &self,
+    ) -> impl Iterator<Item = (BlockPos, &bta_core::nbt::NbtTag)> + '_ {
+        self.tile_entity_chunks
+            .iter()
+            .filter_map(|cp| self.chunks.get(cp))
+            .flat_map(|c| c.meta.tile_entities.iter())
+            .filter_map(|t| Some((containers::position(t)?, t)))
     }
 
     pub fn tile_entities_with_data(
         &self,
     ) -> impl Iterator<Item = (BlockPos, Container, &bta_core::nbt::NbtTag)> + '_ {
-        self.chunks
-            .values()
-            .flat_map(|c| c.meta.tile_entities.iter())
-            .filter_map(|t| Some((containers::position(t)?, Container::decode(t)?, t)))
+        self.tile_entity_tags()
+            .filter_map(|(pos, t)| Some((pos, Container::decode(t)?, t)))
     }
     pub fn container(&self, p: BlockPos) -> Option<Container> {
         let c = self.chunks.get(&p.chunk())?;
@@ -1388,7 +1489,8 @@ impl World {
         }) {
             return false;
         }
-        let c = self.chunks.get_mut(&p.chunk()).unwrap();
+        let cp = p.chunk();
+        let c = self.chunks.get_mut(&cp).unwrap();
         if let Some(old) = c
             .meta
             .tile_entities
@@ -1401,6 +1503,7 @@ impl World {
             *old = value.encode(p, Some(old));
         } else {
             c.meta.tile_entities.push(value.encode(p, None));
+            self.tile_entity_chunks.insert(cp);
         }
         c.dirty = true;
         if matches!(value, Container::Basket { .. }) {

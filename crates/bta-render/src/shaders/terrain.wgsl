@@ -7,37 +7,63 @@
 @group(0) @binding(9) var cmasks: texture_2d_array<f32>;
 @group(0) @binding(10) var emiss_masks: texture_2d_array<f32>;
 @group(0) @binding(16) var<storage, read> layer_flags: array<u32>;
+
+const AO_TABLE = array<f32, 16>(
+    1.0, 0.75, 0.5, 0.25, 0.0,
+    0.8, 0.6, 0.55, 0.4, 0.35, 0.3, 0.2, 0.15, 0.1, 0.05, 0.0,
+);
+
 struct Vertex {
     @builtin(position) clip: vec4f,
     @location(0) uv: vec2f,
     @location(1) light: vec2f,
-    @location(2) color: vec3f,
+    @location(2) @interpolate(flat) color: vec3f,
     @location(6) shade: f32,
     @location(3) rel: vec3f,
     @location(4) @interpolate(flat) layer: u32,
-    @location(5) @interpolate(flat) cutout: u32,
+    /// Bits 0..2: cmode, bits 2..4: emode, bit 4: reverse_uv (crossed squares).
+    @location(5) @interpolate(flat) flags: u32,
 }
 
 fn vertex(local: vec3f, section: u32, uv: vec2f, layer: u32, light: u32,
-          tint: u32, shade: f32, cutout: u32) -> Vertex {
+          tint: u32, shade: f32, reverse_uv: u32) -> Vertex {
     let world = sections[section].origin.xyz + local;
     let light_uv = (vec2f(f32(light & 15u), f32((light >> 4u) & 15u)) + 0.5) / 16.;
-    let rgb = vec3f(vec3u(tint >> 16u, tint >> 8u, tint) & vec3u(255u)) / 255.;
+    let lf = layer_flags[layer];
+    let cmode = lf & 3u;
+    let rgb = select(
+        vec3f(1.0),
+        vec3f(vec3u(tint >> 16u, tint >> 8u, tint) & vec3u(255u)) / 255.,
+        cmode != 0u,
+    );
+    let flags = (lf & 15u) | ((reverse_uv & 1u) << 4u);
     return Vertex(g.vp * vec4f(world, 1.), uv, light_uv, rgb, shade,
-                  world - g.camera_distance.xyz, layer, cutout);
+                  world - g.camera_distance.xyz, layer, flags);
 }
 
 @vertex
 fn packed(@builtin(vertex_index) vi: u32, @builtin(instance_index) section: u32) -> Vertex {
-    let q = quads[vi / 6u];
+    let q = quads[vi >> 2u];
     let dir = (q.x >> 27u) & 7u;
-    let pattern = array(0u, 1u, 2u, 2u, 3u, 0u);
-    let index = select(vi % 6u, 5u - vi % 6u, dir == 1u || dir == 2u || dir == 5u);
-    let corner = (pattern[index] + ((q.x >> 30u) & 1u)) % 4u;
+    let raw = vi & 3u;
+    let flip_winding = dir == 1u || dir == 2u || dir == 5u;
+    let c = select(raw, (4u - raw) & 3u, flip_winding);
+    let corner = (c + ((q.x >> 30u) & 1u)) & 3u;
     let corners = array(vec2f(0,0), vec2f(1,0), vec2f(1,1), vec2f(0,1));
     let size = vec2f(vec2u(q.y, q.y >> 9u) & vec2u(511u)) / 16.;
     let offset = corners[corner] * size;
-    var p = vec3f(vec3u(q.x, q.x >> 9u, q.x >> 18u) & vec3u(511u)) / 16.;
+    let block_aligned = (q.x >> 31u) != 0u;
+    var p: vec3f;
+    var ao_idx: u32;
+    if block_aligned {
+        p = vec3f(vec3u(q.x, q.x >> 5u, q.x >> 10u) & vec3u(31u));
+        let hi = (q.x >> (15u + 2u * corner)) & 3u;
+        let lo = (q.w >> (2u * corner)) & 3u;
+        ao_idx = (hi << 2u) | lo;
+    } else {
+        p = vec3f(vec3u(q.x, q.x >> 9u, q.x >> 18u) & vec3u(511u)) / 16.;
+        ao_idx = (q.w >> (2u * corner)) & 3u;
+    }
     var uv: vec2f;
     if dir < 2u {
         p += vec3f(offset.x, 0, offset.y);
@@ -49,13 +75,14 @@ fn packed(@builtin(vertex_index) vi: u32, @builtin(instance_index) section: u32)
         p += vec3f(0, offset.y, offset.x);
         uv = vec2f(select(p.z, -p.z, dir == 5u), -p.y);
     }
-    if dir == 1u && (layer_flags[q.y >> 18u] & 16u) != 0u {
+    let layer = q.y >> 18u;
+    if dir == 1u && (layer_flags[layer] & 16u) != 0u {
         uv = vec2f(p.z, -p.x);
     }
     let directional = array(0.5, 1., 0.782958, 0.782958, 0.580845, 0.580845)[dir];
-    let ao = array(1., 0.75, 0.5, 0.25)[(q.w >> (2u * corner)) & 3u];
-    return vertex(p, section, uv, q.y >> 18u, q.z >> (8u * corner),
-                  q.w >> 8u, directional * ao, q.x >> 31u);
+    let ao = AO_TABLE[ao_idx];
+    return vertex(p, section, uv, layer, q.z >> (8u * corner),
+                  q.w >> 8u, directional * ao, 0u);
 }
 
 @vertex
@@ -63,56 +90,70 @@ fn custom(@location(0) pos: vec3f, @location(1) uv: vec2f, @location(2) layer: u
           @location(3) light_shade: u32, @location(4) tint: u32,
           @builtin(instance_index) section: u32) -> Vertex {
     let shade = f32((light_shade >> 8u) & 255u) / 255.;
-    return vertex(pos, section, uv, layer, light_shade, tint, shade, 1u | ((light_shade >> 16u) << 1u));
+    return vertex(pos, section, uv, layer, light_shade, tint, shade, light_shade >> 16u);
 }
 
 fn terrain_lod(uv: vec2f) -> f32 {
-    var lod = 0.;
     if g.terrain.x > 0. {
         // Derivatives must see the continuous coordinates across greedy-quad tile seams.
-        let dx = dpdx(uv * 16.);
-        let dy = dpdy(uv * 16.);
-        lod = clamp(0.5 * log2(max(dot(dx, dx), dot(dy, dy))), 0., g.terrain.x);
+        let dx = dpdx(uv);
+        let dy = dpdy(uv);
+        return clamp(0.5 * log2(max(dot(dx, dx), dot(dy, dy))) + 4.0, 0., g.terrain.x);
     }
-    return lod;
+    return 0.;
 }
 
 // BlockModelCrossedSquares supplies fresh left-to-right UVs on the reverse face.
 fn terrain_uv(i: Vertex, front: bool) -> vec2f {
-    return fract(vec2f(select(-i.uv.x, i.uv.x, front || (i.cutout & 2u) == 0u), i.uv.y));
+    return vec2f(select(-i.uv.x, i.uv.x, front || (i.flags & 16u) == 0u), i.uv.y);
 }
 
-fn terrain(i: Vertex, blend: bool, front: bool) -> vec4f {
-    let fuv = terrain_uv(i, front);
-    let lod = terrain_lod(i.uv);
-    let tex = textureSampleLevel(atlas, pixel_sampler, fuv, i32(i.layer), lod);
-    if blend && tex.a <= 0.004 { discard; }
-    if !blend && i.cutout != 0u && tex.a < 0.5 { discard; }
-    let light = textureSample(lightmap, light_sampler, i.light).rgb;
-    let lf = layer_flags[i.layer];
-    let cmode = lf & 3u;
+fn shade_terrain(i: Vertex, fuv: vec2f, lod: f32, tex: vec4f, blend: bool) -> vec4f {
+    let light = textureSampleLevel(lightmap, light_sampler, i.light, 0.0).rgb;
     var tinted = tex.rgb;
-    if cmode == 1u {
-        tinted *= i.color;
-    } else if cmode == 2u {
+    if (i.flags & 3u) == 2u {
         let mask = textureSampleLevel(cmasks, pixel_sampler, fuv, i32(i.layer), lod).r;
         tinted *= mix(vec3f(1.), i.color, mask);
+    } else {
+        tinted *= i.color;
     }
-    let emode = (lf >> 2u) & 3u;
     var lit = light * i.shade;
-    if emode == 1u {
-        lit = vec3f(1.);
-    } else if emode == 2u {
-        let emiss = textureSampleLevel(emiss_masks, pixel_sampler, fuv, i32(i.layer), lod).r;
-        lit = mix(lit, vec3f(1.), emiss);
+    let emode = (i.flags >> 2u) & 3u;
+    if emode != 0u {
+        if emode == 1u {
+            lit = vec3f(1.);
+        } else {
+            let emiss = textureSampleLevel(emiss_masks, pixel_sampler, fuv, i32(i.layer), lod).r;
+            lit = mix(lit, vec3f(1.), emiss);
+        }
     }
     let fog = radial_fog(length(i.rel));
     let rgb = mix(tinted * lit, g.fog.rgb, fog);
     return vec4f(rgb, select(1., tex.a, blend));
 }
 
-@fragment fn solid(i: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f { return terrain(i, false, front); }
-@fragment fn transparent(i: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f { return terrain(i, true, front); }
+// Pure opaque terrain: NO `discard`, unlocking full hardware Early-Z and Hi-Z on RADV.
+@fragment fn solid_opaque(i: Vertex) -> @location(0) vec4f {
+    let lod = terrain_lod(i.uv);
+    let tex = textureSampleLevel(atlas, pixel_sampler, i.uv, i32(i.layer), lod);
+    return shade_terrain(i, i.uv, lod, tex, false);
+}
+
+@fragment fn solid_cutout(i: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    let fuv = terrain_uv(i, front);
+    let lod = terrain_lod(i.uv);
+    let tex = textureSampleLevel(atlas, pixel_sampler, fuv, i32(i.layer), lod);
+    if tex.a < 0.5 { discard; }
+    return shade_terrain(i, fuv, lod, tex, false);
+}
+
+@fragment fn transparent(i: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    let fuv = terrain_uv(i, front);
+    let lod = terrain_lod(i.uv);
+    let tex = textureSampleLevel(atlas, pixel_sampler, fuv, i32(i.layer), lod);
+    if tex.a <= 0.004 { discard; }
+    return shade_terrain(i, fuv, lod, tex, true);
+}
 
 // BTA transparencyDepthCheck establishes the nearest visible translucent surface.
 @fragment fn transparent_depth(i: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {

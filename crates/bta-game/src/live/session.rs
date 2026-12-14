@@ -303,7 +303,7 @@ impl LiveApp {
         // `runtime % (seconds * 20) == 0`, tested before the runtime advances:
         // the first tick of a session saves (SAVE-10).
         if autosave_due(s.sim.ticks, autosave_ticks)
-            && let Err(e) = s.sim.save_dirty_chunks()
+            && let Err(e) = s.sim.autosave_tick()
         {
             tracing::warn!("autosave failed: {e:#}");
         }

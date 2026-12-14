@@ -152,7 +152,7 @@ impl Container {
             _ => None,
         }
     }
-    pub(crate) fn decode(t: &Tag) -> Option<Self> {
+    pub fn decode(t: &Tag) -> Option<Self> {
         let ticks = |k| t.get_short(k).unwrap_or(0);
         match t.get_string("id")? {
             "minecraft:basket" | "Basket" => {

@@ -20,16 +20,30 @@ use std::{
     path::{Path, PathBuf},
 };
 
-struct SaveJob {
+struct ChunkSaveJob {
     root: PathBuf,
     dim: i32,
     region: (i32, i32),
     chunks: Vec<Arc<ChunkData>>,
 }
 
+struct MetadataSaveJob {
+    root: PathBuf,
+    dim: i32,
+    player_file: Option<(String, NbtTag)>,
+    dimension_nbt: NbtTag,
+    level_nbt: NbtTag,
+}
+
+enum SaveJob {
+    Chunks(ChunkSaveJob),
+    Metadata(MetadataSaveJob),
+}
+
 #[derive(Default)]
 struct AsyncQueue {
     pending: FxHashMap<(i32, ChunkPos), Arc<ChunkData>>,
+    failed_chunks: Vec<(i32, ChunkPos)>,
     queue: VecDeque<SaveJob>,
     in_flight: usize,
     last_err: Option<io::Error>,
@@ -158,33 +172,73 @@ impl SaveGate {
                             break;
                         }
                     };
-                    let res = inner.write_region_sync(
-                        &job.root,
-                        job.dim,
-                        job.region,
-                        job.chunks.iter().map(Arc::as_ref),
-                    );
-                    let mut q = inner.async_q.lock();
-                    for c in &job.chunks {
-                        let key = (
-                            job.dim,
-                            ChunkPos {
-                                x: c.x_pos,
-                                z: c.z_pos,
-                            },
-                        );
-                        if q.pending.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, c)) {
-                            q.pending.remove(&key);
+                    match job {
+                        SaveJob::Chunks(job) => {
+                            let res = inner.write_region_sync(
+                                &job.root,
+                                job.dim,
+                                job.region,
+                                job.chunks.iter().map(Arc::as_ref),
+                            );
+                            let mut q = inner.async_q.lock();
+                            if let Err(e) = res {
+                                // Keep failed snapshots in `pending` so reads see the
+                                // latest state and a later save can retry them.
+                                for c in &job.chunks {
+                                    q.failed_chunks.push((
+                                        job.dim,
+                                        ChunkPos {
+                                            x: c.x_pos,
+                                            z: c.z_pos,
+                                        },
+                                    ));
+                                }
+                                if q.last_err.is_none() {
+                                    q.last_err = Some(e);
+                                }
+                            } else {
+                                for c in &job.chunks {
+                                    let key = (
+                                        job.dim,
+                                        ChunkPos {
+                                            x: c.x_pos,
+                                            z: c.z_pos,
+                                        },
+                                    );
+                                    if q.pending.get(&key).is_some_and(|cur| Arc::ptr_eq(cur, c)) {
+                                        q.pending.remove(&key);
+                                    }
+                                }
+                            }
+                            q.in_flight -= 1;
+                            if q.queue.is_empty() && q.in_flight == 0 {
+                                inner.cv.notify_all();
+                            }
                         }
-                    }
-                    if let Err(e) = res
-                        && q.last_err.is_none()
-                    {
-                        q.last_err = Some(e);
-                    }
-                    q.in_flight -= 1;
-                    if q.queue.is_empty() && q.in_flight == 0 {
-                        inner.cv.notify_all();
+                        SaveJob::Metadata(job) => {
+                            let res = (|| -> io::Result<()> {
+                                let _guard = inner.io.write();
+                                inner.session.check()?;
+                                if let Some((name, tag)) = &job.player_file {
+                                    let dir = job.root.join("players");
+                                    fs::create_dir_all(&dir)?;
+                                    write_metadata(&dir, name, tag)?;
+                                }
+                                let dim_dir = job.root.join("dimensions").join(job.dim.to_string());
+                                write_metadata(&dim_dir, "dimension.dat", &job.dimension_nbt)?;
+                                write_metadata(&job.root, "level.dat", &job.level_nbt)
+                            })();
+                            let mut q = inner.async_q.lock();
+                            if let Err(e) = res
+                                && q.last_err.is_none()
+                            {
+                                q.last_err = Some(e);
+                            }
+                            q.in_flight -= 1;
+                            if q.queue.is_empty() && q.in_flight == 0 {
+                                inner.cv.notify_all();
+                            }
+                        }
                     }
                 }
             })
@@ -192,6 +246,10 @@ impl SaveGate {
         *slot = Some(handle);
     }
 
+    fn is_idle(&self) -> bool {
+        let q = self.inner.async_q.lock();
+        q.queue.is_empty() && q.in_flight == 0
+    }
     fn flush(&self) -> io::Result<()> {
         let mut q = self.inner.async_q.lock();
         while !q.queue.is_empty() || q.in_flight > 0 {
@@ -216,12 +274,25 @@ impl Drop for SaveGate {
         }
     }
 }
+static SAVE_GATES: LazyLock<Mutex<BTreeMap<PathBuf, Weak<SaveGate>>>> =
+    LazyLock::new(Default::default);
+
+/// Flush any already-open in-process save gate for `path` without touching `session.lock`.
+fn flush_existing_gate(path: &Path) -> io::Result<()> {
+    let Ok(key) = path.canonicalize() else {
+        return Ok(());
+    };
+    let existing = SAVE_GATES.lock().get(&key).and_then(Weak::upgrade);
+    if let Some(gate) = existing {
+        gate.flush()?;
+    }
+    Ok(())
+}
+
 /// Independent storage handles to the same save must also serialize region allocation.
 fn save_gate(path: &Path) -> io::Result<Arc<SaveGate>> {
-    static GATES: LazyLock<Mutex<BTreeMap<PathBuf, Weak<SaveGate>>>> =
-        LazyLock::new(Default::default);
     let key = path.canonicalize()?;
-    let mut gates = GATES.lock();
+    let mut gates = SAVE_GATES.lock();
     if let Some(gate) = gates.get(&key).and_then(Weak::upgrade) {
         return Ok(gate);
     }
@@ -253,6 +324,7 @@ impl WorldStorage {
     }
     pub fn open_dimension(path: impl AsRef<Path>, dim: i32) -> io::Result<Self> {
         let root = path.as_ref().to_owned();
+        flush_existing_gate(&root)?;
         let level = LevelData::from_world_dir(&root)?;
         // Chunks older than this hold byte block IDs, which Java converts
         // before loading. Reading them unconverted would erase the terrain.
@@ -414,6 +486,7 @@ impl WorldStorage {
         Ok(Some(format!("{uuid}.dat")))
     }
     pub(crate) fn read_player(&self) -> io::Result<Option<NbtTag>> {
+        self.io_gate.flush()?;
         if let Some(name) = self.player_name()? {
             let path = self.root.join("players").join(name);
             // Java `LevelStorageBase.getPlayerData` logs any read failure and
@@ -425,6 +498,7 @@ impl WorldStorage {
         Ok(self.level.player.clone().map(NbtTag::Compound))
     }
     pub(crate) fn save_player(&mut self, tag: NbtTag) -> io::Result<()> {
+        self.io_gate.flush()?;
         let _guard = self.io_gate.inner.io.write();
         self.io_gate.inner.session.check()?;
         if let Some(name) = self.player_name()? {
@@ -434,6 +508,41 @@ impl WorldStorage {
         } else {
             self.level.player = tag.as_compound().cloned();
         }
+        Ok(())
+    }
+    /// Non-blocking metadata + player checkpoint for live autosave / pause saves.
+    /// Keeps in-memory `level.player` immediately up to date and runs fsyncs on `bta-save`.
+    pub(crate) fn enqueue_metadata_and_player(&mut self, tag: NbtTag) -> io::Result<()> {
+        let player_file = if let Some(name) = self.player_name()? {
+            Some((name, tag))
+        } else {
+            self.level.player = tag.as_compound().cloned();
+            None
+        };
+        let dimension_nbt = self.dimension.to_nbt();
+        let mut level_nbt = self.level.to_nbt();
+        if let NbtTag::Compound(root) = &mut level_nbt
+            && let Some(NbtTag::Compound(data)) = root.get_mut("Data")
+        {
+            data.insert("LastPlayed".into(), NbtTag::Long(unix_millis()));
+        }
+        self.io_gate.ensure_worker();
+        let mut q = self.io_gate.inner.async_q.lock();
+        if let Some(err) = q.last_err.take() {
+            return Err(err);
+        }
+        // Coalesce any older queued metadata snapshot for this dimension.
+        let dim = self.dim;
+        q.queue
+            .retain(|job| !matches!(job, SaveJob::Metadata(m) if m.dim == dim));
+        q.queue.push_back(SaveJob::Metadata(MetadataSaveJob {
+            root: self.root.clone(),
+            dim: self.dim,
+            player_file,
+            dimension_nbt,
+            level_nbt,
+        }));
+        self.io_gate.inner.cv.notify_one();
         Ok(())
     }
     fn dim_dir(&self) -> PathBuf {
@@ -517,13 +626,75 @@ impl WorldStorage {
                 Arc::clone(c),
             );
         }
-        q.queue.push_back(SaveJob {
+        q.queue.push_back(SaveJob::Chunks(ChunkSaveJob {
             root: self.root.clone(),
             dim: self.dim,
             region,
             chunks: wrapped,
-        });
+        }));
         self.io_gate.inner.cv.notify_one();
+        Ok(())
+    }
+    pub(crate) fn is_async_idle(&self) -> bool {
+        self.io_gate.is_idle()
+    }
+    pub(crate) fn flush_async(&self) -> io::Result<()> {
+        self.io_gate.flush()
+    }
+    pub(crate) fn take_failed_chunks(&self) -> Vec<ChunkPos> {
+        let mut q = self.io_gate.inner.async_q.lock();
+        let dim = self.dim;
+        let mut out = Vec::new();
+        q.failed_chunks.retain(|&(d, p)| {
+            if d == dim {
+                out.push(p);
+                false
+            } else {
+                true
+            }
+        });
+        out
+    }
+    /// Retry writing any evicted chunks whose previous async write failed.
+    pub(crate) fn flush_pending_chunks(&self) -> io::Result<()> {
+        self.io_gate.flush()?;
+        let dim = self.dim;
+        let pending: Vec<(ChunkPos, Arc<ChunkData>)> = {
+            let q = self.io_gate.inner.async_q.lock();
+            q.pending
+                .iter()
+                .filter(|&(&(d, _), _)| d == dim)
+                .map(|(&(_, p), c)| (p, Arc::clone(c)))
+                .collect()
+        };
+        if pending.is_empty() {
+            return Ok(());
+        }
+        type RegionPending = Vec<(ChunkPos, Arc<ChunkData>)>;
+        let mut by_region: BTreeMap<(i32, i32), RegionPending> = BTreeMap::new();
+        for (p, c) in pending {
+            by_region
+                .entry((p.x >> 5, p.z >> 5))
+                .or_default()
+                .push((p, c));
+        }
+        for (region, entries) in by_region {
+            self.io_gate.inner.write_region_sync(
+                &self.root,
+                dim,
+                region,
+                entries.iter().map(|(_, c)| c.as_ref()),
+            )?;
+            let mut q = self.io_gate.inner.async_q.lock();
+            for (p, c) in entries {
+                if q.pending
+                    .get(&(dim, p))
+                    .is_some_and(|cur| Arc::ptr_eq(cur, &c))
+                {
+                    q.pending.remove(&(dim, p));
+                }
+            }
+        }
         Ok(())
     }
     pub(crate) fn save_region_chunks(
@@ -532,9 +703,26 @@ impl WorldStorage {
         chunks: impl IntoIterator<Item = impl Borrow<ChunkData>>,
     ) -> io::Result<()> {
         self.io_gate.flush()?;
-        self.io_gate
-            .inner
-            .write_region_sync(&self.root, self.dim, region, chunks)
+        let mut saved = Vec::new();
+        self.io_gate.inner.write_region_sync(
+            &self.root,
+            self.dim,
+            region,
+            chunks.into_iter().inspect(|c| {
+                let b = c.borrow();
+                saved.push(ChunkPos {
+                    x: b.x_pos,
+                    z: b.z_pos,
+                });
+            }),
+        )?;
+        if !saved.is_empty() {
+            let mut q = self.io_gate.inner.async_q.lock();
+            for p in saved {
+                q.pending.remove(&(self.dim, p));
+            }
+        }
+        Ok(())
     }
     /// SaveFormatBase.renameWorld edits only Data.LevelName. Retain unknown
     /// tags and LastPlayed instead of serializing the in-game level model.

@@ -4,7 +4,7 @@ use bta_core::nbt::{Compound, NbtTag as Tag};
 use bta_render::EntityAppearance;
 use bta_world::{
     Sim,
-    entities::{EntityRenderState, MobSpecies, VehiclePose, WorldEntity, WorldEntityKind},
+    entities::{EntityRenderState, MobSpecies, VehiclePose, WorldEntityKind, WorldEntityRef},
 };
 use glam::DVec3;
 
@@ -105,12 +105,12 @@ fn cart_cargo(d: &Compound) -> Option<(u16, u8)> {
 /// The renderer appearance of one simulated entity, or `None` when `FrameWorld`
 /// already draws it (or BTA draws nothing for it).
 pub(crate) fn appearance(
-    e: &WorldEntity,
+    e: &WorldEntityRef<'_>,
     vehicle: Option<VehiclePose>,
     time: f32,
     owner_eye: DVec3,
 ) -> Option<EntityAppearance> {
-    let d = &e.data;
+    let d = e.data;
     let id = e.pose.id as f32;
     Some(match e.pose.kind {
         WorldEntityKind::Mob(species) => match species {
@@ -242,11 +242,11 @@ pub(crate) fn appearance(
 /// Every simulated entity `FrameWorld` does not draw, interpolated to `partial`.
 pub(crate) fn render_states(sim: &Sim, partial: f32) -> Vec<EntityRenderState<EntityAppearance>> {
     let time = sim.ticks as f32 + partial;
+    let eye = sim.player.eye();
     sim.entities
-        .interpolated_extras(partial)
-        .zip(sim.entities.vehicle_poses(&sim.world, partial))
+        .interpolated_extras_ref(&sim.world, partial)
         .filter_map(|(e, vehicle)| {
-            let kind = appearance(&e, vehicle, time, sim.player.eye())?;
+            let kind = appearance(&e, vehicle, time, eye)?;
             Some(e.pose.map_kind(|_| kind))
         })
         .collect()
@@ -333,8 +333,16 @@ mod tests {
                 (3, [1.0, 0.25, 0.25]),
             ] {
                 entity.data.insert("colour".into(), Tag::Byte(id));
+                let entity_ref = WorldEntityRef {
+                    wolf_shake: entity.wolf_shake,
+                    pose: entity.pose.clone(),
+                    velocity: entity.velocity,
+                    health: entity.health,
+                    fuse: entity.fuse,
+                    data: &entity.data,
+                };
                 let Some(EntityAppearance::FireflyCluster { count, color }) =
-                    appearance(&entity, None, 0., DVec3::ZERO)
+                    appearance(&entity_ref, None, 0., DVec3::ZERO)
                 else {
                     panic!("firefly cluster has no render appearance");
                 };

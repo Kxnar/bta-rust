@@ -323,6 +323,7 @@ struct Properties {
     opaque: bool,
     collidable: bool,
     liquid: bool,
+    fluid_blocks: bool,
     replace: bool,
     absorption: u8,
     emission: u8,
@@ -344,6 +345,7 @@ const CUBE: Properties = Properties {
     opaque: true,
     collidable: true,
     liquid: false,
+    fluid_blocks: true,
     replace: false,
     absorption: 255,
     emission: 0,
@@ -382,6 +384,7 @@ impl BlockTable {
             material_blocks_motion: false,
             opaque: false,
             collidable: false,
+            fluid_blocks: false,
             replace: true,
             normal_cube: false,
             absorption: 0,
@@ -531,18 +534,55 @@ impl BlockTable {
         entries[550].opaque = false; // BlockLogicSpikes.isCubeShaped()
         for (id, p) in entries.iter_mut().enumerate() {
             // BlockLogicConduit is solid-rendered but never a normal cube.
+            let id_u16 = id as u16;
             p.normal_cube = p.opaque
                 && p.solid
-                && !is_stairs(id as u16)
+                && !is_stairs(id_u16)
                 && !matches!(id, 80 | 81 | 890..=892)
                 && id != usize::from(crate::redstone::CONDUIT);
-            if crate::redstone::plate(id as u16) || is_button(id as u16) {
+            if crate::redstone::plate(id_u16) || is_button(id_u16) {
                 p.normal_cube = false;
                 p.opaque = false;
                 p.collidable = false;
                 p.solid = false;
                 p.absorption = 0;
             }
+            p.fluid_blocks = id_u16 != AIR
+                && !matches!(
+                    id_u16,
+                    FLUID_WATER_FLOWING
+                        | FLUID_WATER_STILL
+                        | FLUID_LAVA_FLOWING
+                        | FLUID_LAVA_STILL
+                        | FLUID_ACID_FLOWING
+                        | FLUID_ACID_STILL
+                        | 60
+                        | 111
+                        | 310..=324
+                        | 330..=335
+                        | 340..=341
+                        | 450
+                        | 460..=461
+                        | 470..=472
+                        | 480
+                        | 510..=512
+                        | 540..=542
+                        | 630
+                        | 633..=634
+                        | 690..=691
+                        | 720..=721
+                        | 723
+                        | 750
+                        | 770
+                        | 830..=831
+                        | 840..=841
+                        | 870..=874
+                        | 880
+                        | 920..=923
+                        | 1030..=1031
+                        | 1060..=1061
+                        | 1120..=1129
+                );
         }
         for b in &reg.blocks {
             // BTA isCollidable includes selectable fluids and nonblocking decorations.
@@ -580,6 +620,53 @@ impl BlockTable {
                 opaque: b.is_solid_render,
                 collidable,
                 liquid: b.is_liquid,
+                fluid_blocks: b.id != AIR
+                    && !matches!(
+                        b.id,
+                        FLUID_WATER_FLOWING
+                            | FLUID_WATER_STILL
+                            | FLUID_LAVA_FLOWING
+                            | FLUID_LAVA_STILL
+                            | FLUID_ACID_FLOWING
+                            | FLUID_ACID_STILL
+                    )
+                    && !material.map_or_else(
+                        || {
+                            matches!(
+                                b.id,
+                                60 | 111
+                                    | 310..=324
+                                    | 330..=335
+                                    | 340..=341
+                                    | 450
+                                    | 460..=461
+                                    | 470..=472
+                                    | 480
+                                    | 510..=512
+                                    | 540..=542
+                                    | 630
+                                    | 633..=634
+                                    | 690..=691
+                                    | 720..=721
+                                    | 723
+                                    | 750
+                                    | 770
+                                    | 830..=831
+                                    | 840..=841
+                                    | 870..=874
+                                    | 880
+                                    | 920..=923
+                                    | 1030..=1031
+                                    | 1060..=1061
+                                    | 1120..=1129
+                            )
+                        },
+                        |props| {
+                            props.tags.iter().any(|tag| {
+                                matches!(tag.as_str(), "BROKEN_BY_FLUIDS" | "PLACE_OVERWRITES")
+                            })
+                        },
+                    ),
                 replace: b.is_replaceable,
                 absorption: b.light_block,
                 emission: b.light_emission.min(15),
@@ -691,6 +778,10 @@ impl BlockTable {
     }
     pub fn is_opaque(&self, id: u16) -> bool {
         self.props(id).opaque
+    }
+    #[inline]
+    pub(crate) fn fluid_blocks(&self, id: u16) -> bool {
+        self.props(id).fluid_blocks
     }
     pub(crate) fn is_lit_interior_surface(&self, id: u16) -> bool {
         // Pinned block flags for callers with an older or built-in registry.

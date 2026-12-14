@@ -39,6 +39,61 @@ pub(super) fn scene_pass<'a>(
     })
 }
 
+pub(super) fn scene_pass_continue<'a>(
+    enc: &'a mut CommandEncoder,
+    target: &TextureView,
+    depth: &TextureView,
+    store_depth: bool,
+    label: &str,
+) -> RenderPass<'a> {
+    enc.begin_render_pass(&RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view: target,
+            resolve_target: None,
+            depth_slice: None,
+            ops: Operations {
+                load: LoadOp::Load,
+                store: StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: Some(RenderPassDepthStencilAttachment {
+            view: depth,
+            depth_ops: Some(Operations {
+                load: LoadOp::Load,
+                store: if store_depth {
+                    StoreOp::Store
+                } else {
+                    StoreOp::Discard
+                },
+            }),
+            stencil_ops: None,
+        }),
+        ..Default::default()
+    })
+}
+
+pub(super) fn fullscreen_pass<'a>(
+    enc: &'a mut CommandEncoder,
+    target: &TextureView,
+    label: &str,
+) -> RenderPass<'a> {
+    enc.begin_render_pass(&RenderPassDescriptor {
+        label: Some(label),
+        color_attachments: &[Some(RenderPassColorAttachment {
+            view: target,
+            resolve_target: None,
+            depth_slice: None,
+            ops: Operations {
+                load: LoadOp::Clear(Color::BLACK),
+                store: StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        ..Default::default()
+    })
+}
+
 pub(super) fn model_ui_pass<'a>(
     enc: &'a mut CommandEncoder,
     target: &TextureView,
@@ -67,40 +122,188 @@ pub(super) fn model_ui_pass<'a>(
     })
 }
 impl BtaRenderer {
-    pub(super) fn draw_opaque(&self, pass: &mut RenderPass, culler: Option<&Culler>, n: u32) {
-        // Draw opaque terrain and opaque entities BEFORE sky so RADV Early-Z
-        // rejects all sky/celestial fragments occluded by solid geometry.
+    pub(super) fn draw_opaque_phase1(&self, pass: &mut RenderPass, culler: &Culler, n: u32) {
+        pass.set_index_buffer(self.scene.quad_indices.slice(..), IndexFormat::Uint32);
         pass.set_pipeline(&self.pipes.solid);
+        // Near 25% of sections first, then far 75%, for maximum RADV Early-Z rejection.
+        pass.multi_draw_indexed_indirect_count(
+            &culler.indexed_args.buf,
+            culler.opaque_near_offset(),
+            &culler.counts,
+            0,
+            n * 7,
+        );
+        pass.multi_draw_indexed_indirect_count(
+            &culler.indexed_args.buf,
+            culler.opaque_far_offset(),
+            &culler.counts,
+            28,
+            n * 7,
+        );
+    }
+    pub(super) fn draw_opaque_phase2(&self, pass: &mut RenderPass, culler: &Culler, n: u32) {
+        pass.set_index_buffer(self.scene.quad_indices.slice(..), IndexFormat::Uint32);
+        pass.set_pipeline(&self.pipes.solid);
+        pass.multi_draw_indexed_indirect_count(
+            &culler.indexed_args.buf,
+            culler.p2_opaque_offset(),
+            &culler.counts,
+            24,
+            n * 7,
+        );
+        pass.set_pipeline(&self.pipes.solid_cutout);
+        pass.multi_draw_indexed_indirect_count(
+            &culler.indexed_args.buf,
+            culler.cutout_near_offset(),
+            &culler.counts,
+            4,
+            n * 7,
+        );
+        pass.multi_draw_indexed_indirect_count(
+            &culler.indexed_args.buf,
+            culler.cutout_far_offset(),
+            &culler.counts,
+            32,
+            n * 7,
+        );
+        pass.set_pipeline(&self.pipes.custom);
+        pass.set_vertex_buffer(0, self.scene.custom.buffer.slice(..));
+        pass.multi_draw_indirect_count(
+            &culler.direct_args.buf,
+            culler.custom_offset(),
+            &culler.counts,
+            8,
+            n,
+        );
+        pass.set_pipeline(&self.pipes.leaves);
+        pass.multi_draw_indirect_count(
+            &culler.direct_args.buf,
+            culler.leaves_offset(),
+            &culler.counts,
+            12,
+            n,
+        );
+        self.models.draw(pass, &self.pipes.entity, Group::Opaque);
+    }
+    pub(super) fn draw_opaque(&self, pass: &mut RenderPass, culler: Option<&Culler>, n: u32) {
+        // Draw opaque terrain (no `discard` -> full Early-Z/Hi-Z) before cutout & sky.
+        pass.set_index_buffer(self.scene.quad_indices.slice(..), IndexFormat::Uint32);
         if let Some(culler) = culler.filter(|_| n > 0) {
+            pass.set_pipeline(&self.pipes.solid);
             if self.gpu.supports_mdi_count {
-                pass.multi_draw_indirect_count(&culler.args.buf, 0, &culler.count, 0, n * 7);
+                pass.multi_draw_indexed_indirect_count(
+                    &culler.indexed_args.buf,
+                    culler.opaque_near_offset(),
+                    &culler.counts,
+                    0,
+                    n * 7,
+                );
+                pass.multi_draw_indexed_indirect_count(
+                    &culler.indexed_args.buf,
+                    culler.opaque_far_offset(),
+                    &culler.counts,
+                    28,
+                    n * 7,
+                );
+                pass.multi_draw_indexed_indirect_count(
+                    &culler.indexed_args.buf,
+                    culler.p2_opaque_offset(),
+                    &culler.counts,
+                    24,
+                    n * 7,
+                );
             } else {
-                pass.multi_draw_indirect(&culler.args.buf, 0, n * 7);
+                pass.multi_draw_indexed_indirect(
+                    &culler.indexed_args.buf,
+                    culler.opaque_near_offset(),
+                    n * 7,
+                );
+            }
+            pass.set_pipeline(&self.pipes.solid_cutout);
+            if self.gpu.supports_mdi_count {
+                pass.multi_draw_indexed_indirect_count(
+                    &culler.indexed_args.buf,
+                    culler.cutout_near_offset(),
+                    &culler.counts,
+                    4,
+                    n * 7,
+                );
+                pass.multi_draw_indexed_indirect_count(
+                    &culler.indexed_args.buf,
+                    culler.cutout_far_offset(),
+                    &culler.counts,
+                    32,
+                    n * 7,
+                );
+            } else {
+                pass.multi_draw_indexed_indirect(
+                    &culler.indexed_args.buf,
+                    culler.cutout_near_offset(),
+                    n * 7,
+                );
+            }
+            pass.set_pipeline(&self.pipes.custom);
+            pass.set_vertex_buffer(0, self.scene.custom.buffer.slice(..));
+            if self.gpu.supports_mdi_count {
+                pass.multi_draw_indirect_count(
+                    &culler.direct_args.buf,
+                    culler.custom_offset(),
+                    &culler.counts,
+                    8,
+                    n,
+                );
+            } else {
+                pass.multi_draw_indirect(&culler.direct_args.buf, culler.custom_offset(), n);
+            }
+            pass.set_pipeline(&self.pipes.leaves);
+            if self.gpu.supports_mdi_count {
+                pass.multi_draw_indirect_count(
+                    &culler.direct_args.buf,
+                    culler.leaves_offset(),
+                    &culler.counts,
+                    12,
+                    n,
+                );
+            } else {
+                pass.multi_draw_indirect(&culler.direct_args.buf, culler.leaves_offset(), n);
             }
         } else {
+            pass.set_pipeline(&self.pipes.solid);
             for v in &self.visible {
                 let r = &self.scene.records[v.slot as usize];
                 for dir in 0..7 {
                     if v.faces & (1 << dir) != 0 {
-                        let first = r.bucket_offsets[dir] * 6;
-                        pass.draw(first..first + r.bucket_counts[dir] * 6, v.slot..v.slot + 1);
+                        let count = r.bucket_counts[dir];
+                        let base = (r.bucket_offsets[dir] * 4) as i32;
+                        pass.draw_indexed(0..count * 6, base, v.slot..v.slot + 1);
                     }
                 }
             }
-        }
-        pass.set_pipeline(&self.pipes.custom);
-        pass.set_vertex_buffer(0, self.scene.custom.buffer.slice(..));
-        for v in self.visible_extra.iter().rev() {
-            let range = &self.scene.ranges[v.slot as usize].custom;
-            if !range.is_empty() {
-                pass.draw(range.clone(), v.slot..v.slot + 1);
+            pass.set_pipeline(&self.pipes.solid_cutout);
+            for v in &self.visible {
+                let r = &self.scene.records[v.slot as usize];
+                for dir in 0..7 {
+                    let count = r.cutout_counts[dir];
+                    if count > 0 && v.faces & (1 << dir) != 0 {
+                        let base = (r.cutout_offsets[dir] * 4) as i32;
+                        pass.draw_indexed(0..count * 6, base, v.slot..v.slot + 1);
+                    }
+                }
             }
-        }
-        pass.set_pipeline(&self.pipes.leaves);
-        for v in self.visible_extra.iter().rev() {
-            let range = &self.scene.ranges[v.slot as usize].leaves;
-            if !range.is_empty() {
-                pass.draw(range.clone(), v.slot..v.slot + 1);
+            pass.set_pipeline(&self.pipes.custom);
+            pass.set_vertex_buffer(0, self.scene.custom.buffer.slice(..));
+            for v in self.visible_extra.iter().rev() {
+                let range = &self.scene.ranges[v.slot as usize].custom;
+                if !range.is_empty() {
+                    pass.draw(range.clone(), v.slot..v.slot + 1);
+                }
+            }
+            pass.set_pipeline(&self.pipes.leaves);
+            for v in self.visible_extra.iter().rev() {
+                let range = &self.scene.ranges[v.slot as usize].leaves;
+                if !range.is_empty() {
+                    pass.draw(range.clone(), v.slot..v.slot + 1);
+                }
             }
         }
         self.models.draw(pass, &self.pipes.entity, Group::Opaque);
@@ -163,8 +366,51 @@ impl BtaRenderer {
             pass.draw(ranges.mul.clone(), 0..1);
         }
     }
-    pub(super) fn draw_water(&self, pass: &mut RenderPass) {
+    pub(super) fn draw_water(&self, pass: &mut RenderPass, culler: Option<&Culler>, n: u32) {
+        pass.set_index_buffer(self.scene.quad_indices.slice(..), IndexFormat::Uint32);
         pass.set_vertex_buffer(0, self.scene.custom.buffer.slice(..));
+        if let Some(culler) = culler.filter(|_| n > 0 && self.config.transparency_depth_check) {
+            // Depth prepass establishes the nearest translucent surface; only fragments at
+            // that exact depth pass the subsequent GreaterEqual color pass.
+            for (packed, custom) in [
+                (&self.pipes.water_depth, &self.pipes.custom_water_depth),
+                (&self.pipes.water, &self.pipes.custom_water),
+            ] {
+                pass.set_pipeline(packed);
+                if self.gpu.supports_mdi_count {
+                    pass.multi_draw_indexed_indirect_count(
+                        &culler.indexed_args.buf,
+                        culler.water_offset(),
+                        &culler.counts,
+                        16,
+                        n,
+                    );
+                } else {
+                    pass.multi_draw_indexed_indirect(
+                        &culler.indexed_args.buf,
+                        culler.water_offset(),
+                        n,
+                    );
+                }
+                pass.set_pipeline(custom);
+                if self.gpu.supports_mdi_count {
+                    pass.multi_draw_indirect_count(
+                        &culler.direct_args.buf,
+                        culler.custom_water_offset(),
+                        &culler.counts,
+                        20,
+                        n,
+                    );
+                } else {
+                    pass.multi_draw_indirect(
+                        &culler.direct_args.buf,
+                        culler.custom_water_offset(),
+                        n,
+                    );
+                }
+            }
+            return;
+        }
         for (packed, custom) in [
             (&self.pipes.water_depth, &self.pipes.custom_water_depth),
             (&self.pipes.water, &self.pipes.custom_water),
@@ -180,8 +426,10 @@ impl BtaRenderer {
                         pass.set_pipeline(packed);
                         water_pipe = 1;
                     }
-                    pass.draw(
-                        ranges.water.start * 6..ranges.water.end * 6,
+                    let count = ranges.water.end - ranges.water.start;
+                    pass.draw_indexed(
+                        0..count * 6,
+                        (ranges.water.start * 4) as i32,
                         v.slot..v.slot + 1,
                     );
                 }

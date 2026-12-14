@@ -770,24 +770,56 @@ impl Sim {
     /// `onNeighborChanged` of `q` after `p` changed (`onPlacedByWorld` when they
     /// are the same cell).
     fn neighbor_changed(&mut self, p: BlockPos, q: BlockPos, base: u64) {
-        if self.world.block(q) == THERMAL_VENT {
-            self.update_vent_stack(q, p == q);
+        let id = self.world.block(q);
+        if id == AIR {
+            return;
         }
-        self.check_cane_support(q);
-        if self.world.block(q) == PORTAL_NETHER {
+        if id == THERMAL_VENT {
+            self.update_vent_stack(q, p == q);
+        } else if id == SUGARCANE {
+            self.check_cane_support(q);
+        } else if id == PORTAL_NETHER {
             // PORTAL-03: BlockLogicPortal.onNeighborChanged.
             self.world.portal_neighbor_changed(q);
         }
         if q != p {
-            self.check_block_support(q, self.world.block(p));
-            self.check_plant_support(q);
-            self.check_farmland_cover(q);
+            self.check_block_support_at(q, id, |w| w.block(p));
+            if matches!(
+                id,
+                CACTUS | ALGAE | MUSHROOM_BROWN | MUSHROOM_RED | 310..=323 | 330..=335 | 690..=691
+            ) {
+                self.check_plant_support(q);
+            }
+            if matches!(id, 210 | 700) {
+                self.check_farmland_cover(q);
+            }
         }
-        self.neighborhood_fluids(q, q != p);
-        if self.schedule_fluid_from(q, base) {
-            return;
+        if matches!(
+            id,
+            FLUID_WATER_FLOWING
+                | FLUID_WATER_STILL
+                | FLUID_LAVA_FLOWING
+                | FLUID_LAVA_STILL
+                | FLUID_ACID_FLOWING
+                | FLUID_ACID_STILL
+                | 230
+                | SPONGE_WET
+        ) {
+            self.neighborhood_fluids(q, q != p);
         }
         let id = self.world.block(q);
+        if matches!(
+            id,
+            FLUID_WATER_FLOWING
+                | FLUID_WATER_STILL
+                | FLUID_LAVA_FLOWING
+                | FLUID_LAVA_STILL
+                | FLUID_ACID_FLOWING
+                | FLUID_ACID_STILL
+        ) && self.schedule_fluid_from(q, base)
+        {
+            return;
+        }
         match id {
             FIRE | FIRE_COLD | FIRE_SULFURIC => self.schedule_tick(q, id, base + 40),
             700 => {

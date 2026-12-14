@@ -1020,6 +1020,21 @@ pub(super) fn draw_f3(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
 }
 
 fn video_memory(device: &std::path::Path) -> Option<(u64, u64)> {
+    use std::{
+        path::PathBuf,
+        sync::{LazyLock, Mutex},
+        time::{Duration, Instant},
+    };
+    type VramSample = (PathBuf, Instant, Option<(u64, u64)>);
+    static CACHE: LazyLock<Mutex<Option<VramSample>>> = LazyLock::new(Default::default);
+    let now = Instant::now();
+    if let Ok(guard) = CACHE.lock()
+        && let Some((path, stamp, value)) = guard.as_ref()
+        && path == device
+        && now.duration_since(*stamp) < Duration::from_millis(250)
+    {
+        return *value;
+    }
     let read = |name| {
         std::fs::read_to_string(device.join(name))
             .ok()?
@@ -1027,10 +1042,16 @@ fn video_memory(device: &std::path::Path) -> Option<(u64, u64)> {
             .parse::<u64>()
             .ok()
     };
-    let total = read("mem_info_vram_total")?;
-    let used = read("mem_info_vram_used")?;
-    let mib = 1024 * 1024;
-    Some((total.saturating_sub(used) / mib, total / mib))
+    let result = (|| {
+        let total = read("mem_info_vram_total")?;
+        let used = read("mem_info_vram_used")?;
+        let mib = 1024 * 1024;
+        Some((total.saturating_sub(used) / mib, total / mib))
+    })();
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((device.to_path_buf(), now, result));
+    }
+    result
 }
 
 struct DebugColumn {

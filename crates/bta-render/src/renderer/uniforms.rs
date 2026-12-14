@@ -2,6 +2,16 @@
 
 use super::*;
 
+// WorldRenderer.renderHand translates OpenGL clip Z by -W after scaling it by
+// 0.1. Converting to reversed [0, 1] gives W - 0.05 Z. The full scale
+// matters for the tiny separation between the bow and its nocked arrow.
+pub(super) fn hand_projection(fov: f32, aspect: f32, distance: f32) -> Mat4 {
+    let mut projection = Mat4::perspective_rh_gl(fov, aspect, 0.05, (distance * 2.).max(0.1));
+    projection.z_axis.z = -1.0 - 0.05 * projection.z_axis.z;
+    projection.w_axis.z *= -0.05;
+    projection
+}
+
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub(super) struct Globals {
@@ -71,7 +81,7 @@ impl CameraMatrices {
         };
         let hand_fov_deg = effects.hand_fov_degrees(camera.underwater);
         let hand_projection =
-            Mat4::perspective_infinite_reverse_rh(hand_fov_deg.to_radians(), aspect, 0.05);
+            hand_projection(hand_fov_deg.to_radians(), aspect, config.view_distance);
         let mut view_m = Mat4::look_to_rh(eye, forward, up);
         if let Some(warp) = effects.screen.portal_warp_matrix() {
             view_m = warp * view_m;
@@ -279,6 +289,10 @@ impl Environment {
     }
     pub(super) fn needs_world_post(&self) -> bool {
         self.globals.flags[2] & (1 << 5) != 0
+    }
+
+    pub(super) fn needs_world_depth(&self) -> bool {
+        self.globals.grade_channels[3] > 0.0
     }
 
     pub(super) fn needs_final_color(&self) -> bool {

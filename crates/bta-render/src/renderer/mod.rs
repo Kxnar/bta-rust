@@ -114,6 +114,14 @@ fn linear_display_filter(render_scale: f32) -> bool {
 #[test]
 fn renderer_scale_filter_and_entity_outlines() {
     {
+        let projection = uniforms::hand_projection(70_f32.to_radians(), 16. / 9., 192.);
+        let depth = |distance| projection.project_point3(Vec3::NEG_Z * distance).z;
+        assert!((depth(384.) - 0.95).abs() < 1e-6);
+        // The nocked arrow is scaled to 0.999 of the bow's thickness.
+        let half = 0.68 / 32.;
+        assert!(depth(0.725 - half) > depth(0.725 - half * 0.999));
+    }
+    {
         assert_eq!(
             [0.0625, 0.125, 0.25, 0.5, 1., 2., 4.].map(linear_display_filter),
             [false, false, false, false, true, true, true]
@@ -431,6 +439,9 @@ pub struct BtaRenderer {
     models: crate::entities_gpu::Models,
     culler: Option<Culler>,
     depth: TextureView,
+    depth_gen: u64,
+    hiz_settled: bool,
+    hiz_bootstrap: bool,
     display_target: Option<(TextureView, BindGroup, TextureView)>,
     final_color_target: Option<(TextureView, BindGroup)>,
     display_transition: DisplayTransition,
@@ -447,6 +458,7 @@ pub struct BtaRenderer {
     visible_extra: Vec<Visible>,
     visibility_camera: Option<Mat4>,
     visibility_gpu_cull: bool,
+    visibility_mdi_count: bool,
     drawn_sections: usize,
     drawn_quads: u32,
     season: SeasonState,
@@ -490,7 +502,7 @@ impl BtaRenderer {
             config.use_custom_animations,
         );
         let pipes = Pipelines::new(d, gpu.format());
-        let culler = (gpu.supports_mdi && config.gpu_culling).then(|| Culler::new(d));
+        let mut culler = (gpu.supports_mdi && config.gpu_culling).then(|| Culler::new(d));
         let globals = gpu::buffer(
             d,
             "frame uniforms",
@@ -508,6 +520,20 @@ impl BtaRenderer {
             &models.poses.buf,
         );
         let depth = Self::depth_buffer(&gpu);
+        if let Some(c) = culler.as_mut() {
+            let (w, h) = gpu.dimensions();
+            c.prepare(
+                d,
+                &globals,
+                &records.buf,
+                &depth,
+                w,
+                h,
+                (0, false),
+                1,
+                false,
+            );
+        }
         let ui = Stream::new(d, "UI sprites", BufferUsages::VERTEX);
         let overlay = Stream::new(d, "selection entities and hand", BufferUsages::VERTEX);
         let sky = sky::SkyGeometry::new(d, &gpu.queue, &assets);
@@ -526,6 +552,9 @@ impl BtaRenderer {
             pipes,
             culler,
             depth,
+            depth_gen: 0,
+            hiz_settled: false,
+            hiz_bootstrap: true,
             display_target: None,
             final_color_target: None,
             display_transition: DisplayTransition::default(),
@@ -541,6 +570,7 @@ impl BtaRenderer {
             visible_extra: vec![],
             visibility_camera: None,
             visibility_gpu_cull: false,
+            visibility_mdi_count: false,
             drawn_sections: 0,
             drawn_quads: 0,
             season: SeasonState::new(6000),
@@ -597,11 +627,17 @@ impl BtaRenderer {
         if cfg.gpu_culling != self.config.gpu_culling {
             self.culler =
                 (self.gpu.supports_mdi && cfg.gpu_culling).then(|| Culler::new(&self.gpu.device));
+            self.hiz_settled = false;
+            self.hiz_bootstrap = true;
         }
         if cfg.render_scale != self.config.render_scale {
             self.display_target = None;
+            self.depth_gen = self.depth_gen.wrapping_add(1);
+            self.hiz_settled = false;
+            self.hiz_bootstrap = true;
         }
         self.visibility_camera = None;
+        self.hiz_settled = false;
         if self.items.leaves_quality != cfg.mesh_options.leaves_quality {
             self.items.leaves_quality = cfg.mesh_options.leaves_quality;
             self.items.geometry.clear();
@@ -639,6 +675,9 @@ impl BtaRenderer {
         if width > 0 && height > 0 && (width, height) != self.gpu.dimensions() {
             self.gpu.resize(width, height);
             self.depth = Self::depth_buffer(&self.gpu);
+            self.depth_gen = self.depth_gen.wrapping_add(1);
+            self.hiz_settled = false;
+            self.hiz_bootstrap = true;
             self.display_target = None;
             self.final_color_target = None;
         }
@@ -651,6 +690,8 @@ impl BtaRenderer {
     pub fn clear_world(&mut self) -> Result<()> {
         self.aurora.clear();
         self.display_transition = DisplayTransition::default();
+        self.hiz_settled = false;
+        self.hiz_bootstrap = true;
         self.scene.reset()
     }
     /// Release geometry and cancel mesh jobs for sections returned by world unloading.
@@ -744,8 +785,47 @@ impl BtaRenderer {
         let d = &g.device;
         let q = &g.queue;
         let previews: Vec<PreviewSpec> = ui.previews().collect();
-        let scene_changed = self.scene.rebuild(eye);
-        let changed = scene_changed && self.records.write(d, q, &self.scene.records);
+        let scene_update = self.scene.sync_records(eye);
+        let (scene_changed, hiz_full_reset, changed, dirty_slots) = match scene_update {
+            crate::scene::SceneUpdate::Unchanged => (false, false, false, Vec::new()),
+            crate::scene::SceneUpdate::Full => (
+                true,
+                true,
+                self.records.write(d, q, &self.scene.records),
+                Vec::new(),
+            ),
+            crate::scene::SceneUpdate::Incremental(slots) => {
+                let stride = size_of::<cull::SectionGpuRecord>() as u64;
+                let needed = self.scene.records.len() as u64 * stride;
+                let reallocated = self.records.reserve(d, needed);
+                if reallocated {
+                    q.write_buffer(
+                        &self.records.buf,
+                        0,
+                        bytemuck::cast_slice(&self.scene.records),
+                    );
+                } else {
+                    let mut i = 0;
+                    while i < slots.len() {
+                        let start = slots[i];
+                        let mut end = start;
+                        while i + 1 < slots.len() && slots[i + 1] == end + 1 {
+                            i += 1;
+                            end = slots[i];
+                        }
+                        q.write_buffer(
+                            &self.records.buf,
+                            u64::from(start) * stride,
+                            bytemuck::cast_slice(
+                                &self.scene.records[start as usize..=end as usize],
+                            ),
+                        );
+                        i += 1;
+                    }
+                }
+                (true, false, reallocated, slots)
+            }
+        };
         let covered = ui.opaque_background(width, height, self.atlas.background_opaque);
         let sample_light = |p: Vec3| {
             let [x, y, z] = p.floor().as_ivec3().to_array();
@@ -769,12 +849,6 @@ impl BtaRenderer {
             self.arena_generation = self.scene.quads.generation;
         }
         let n = self.scene.records.len() as u32;
-
-        let culler_rebuilt = self
-            .culler
-            .as_mut()
-            .is_some_and(|c| c.prepare(d, &self.globals, &self.records.buf, n, changed));
-        let culler = self.culler.as_ref().filter(|_| g.supports_mdi && !covered);
         self.atlas.update(q, world, effects, &self.config);
         let filters = self.display_transition.sample(
             effects.post_processing,
@@ -810,7 +884,9 @@ impl BtaRenderer {
         let scaled_height = ((height as f32 * scale) as u32).max(1);
         let scaled = (width, height) != (scaled_width, scaled_height);
         let post = if (env.needs_world_post() || scaled) && !covered {
+            let depth_gen = &mut self.depth_gen;
             self.display_target.get_or_insert_with(|| {
+                *depth_gen = depth_gen.wrapping_add(1);
                 let view = gpu::texture(
                     d,
                     "unadjusted world color",
@@ -855,6 +931,25 @@ impl BtaRenderer {
         } else {
             None
         };
+        let (scene_depth, scene_depth_w, scene_depth_h) = post
+            .map_or((&self.depth, width, height), |p| {
+                (&p.2, scaled_width, scaled_height)
+            });
+        let depth_key = (self.depth_gen, post.is_some());
+        let (culler_rebuilt, hiz_rebuilt) = self.culler.as_mut().map_or((false, false), |c| {
+            c.prepare(
+                d,
+                &self.globals,
+                &self.records.buf,
+                scene_depth,
+                scene_depth_w,
+                scene_depth_h,
+                depth_key,
+                n,
+                changed,
+            )
+        });
+        let use_gpu_cull = self.culler.is_some() && g.supports_mdi && !covered;
         let needs_final_color = env.needs_final_color();
         if needs_final_color {
             self.final_color_target.get_or_insert_with(|| {
@@ -918,9 +1013,11 @@ impl BtaRenderer {
         );
         self.overlay.write(d, q, &self.overlay_vertices);
 
+        let camera_moved = self.visibility_camera != Some(vp);
         let vis_dirty = scene_changed
-            || self.visibility_camera != Some(vp)
-            || self.visibility_gpu_cull != culler.is_some();
+            || camera_moved
+            || self.visibility_gpu_cull != use_gpu_cull
+            || self.visibility_mdi_count != g.supports_mdi_count;
         if vis_dirty {
             let planes = if self.config.frustum_culling {
                 cull::frustum_planes(vp)
@@ -931,7 +1028,8 @@ impl BtaRenderer {
             let mut sections_drawn = 0;
             self.visible.clear();
             self.visible_extra.clear();
-            if culler.is_some() {
+            if use_gpu_cull {
+                let need_extra_sort = !self.config.transparency_depth_check;
                 for (i, (r, ranges)) in self
                     .scene
                     .records
@@ -939,12 +1037,18 @@ impl BtaRenderer {
                     .zip(&self.scene.ranges)
                     .enumerate()
                 {
+                    if r.origin_blocks[3] < 0.5 {
+                        continue;
+                    }
                     let o = Vec3::from_slice(&r.origin_blocks);
-                    if ortho.is_none() && !cull::visible(&planes, o, eye, dist) {
+                    let bmin = Vec3::from_slice(&r.aabb_min);
+                    let bmax = Vec3::from_slice(&r.aabb_max);
+                    if ortho.is_none() && !cull::visible_aabb(&planes, o, bmin, bmax, eye, dist) {
                         continue;
                     }
                     let mut count = 0;
-                    for (dir, &len) in r.bucket_counts.iter().enumerate() {
+                    for dir in 0..7 {
+                        let len = r.bucket_counts[dir] + r.cutout_counts[dir];
                         if len > 0 && (ortho.is_some() || cull::bucket_visible(dir, o, eye)) {
                             count += len;
                         }
@@ -955,7 +1059,9 @@ impl BtaRenderer {
                         quads += count;
                         sections_drawn += 1;
                     }
-                    if extra_quads > 0 {
+                    if need_extra_sort
+                        && (!ranges.water.is_empty() || !ranges.custom_water.is_empty())
+                    {
                         self.visible_extra.push(Visible {
                             slot: i as u32,
                             distance: (o + 8.).distance_squared(eye),
@@ -963,9 +1069,11 @@ impl BtaRenderer {
                         });
                     }
                 }
-                self.visible_extra.sort_unstable_by(|a, b| {
-                    b.distance.total_cmp(&a.distance).then(a.slot.cmp(&b.slot))
-                });
+                if need_extra_sort {
+                    self.visible_extra.sort_unstable_by(|a, b| {
+                        b.distance.total_cmp(&a.distance).then(a.slot.cmp(&b.slot))
+                    });
+                }
             } else {
                 for (i, (r, ranges)) in self
                     .scene
@@ -974,13 +1082,19 @@ impl BtaRenderer {
                     .zip(&self.scene.ranges)
                     .enumerate()
                 {
+                    if r.origin_blocks[3] < 0.5 {
+                        continue;
+                    }
                     let o = Vec3::from_slice(&r.origin_blocks);
-                    if ortho.is_none() && !cull::visible(&planes, o, eye, dist) {
+                    let bmin = Vec3::from_slice(&r.aabb_min);
+                    let bmax = Vec3::from_slice(&r.aabb_max);
+                    if ortho.is_none() && !cull::visible_aabb(&planes, o, bmin, bmax, eye, dist) {
                         continue;
                     }
                     let mut mask = 0;
                     let mut count = 0;
-                    for (dir, &len) in r.bucket_counts.iter().enumerate() {
+                    for dir in 0..7 {
+                        let len = r.bucket_counts[dir] + r.cutout_counts[dir];
                         if len > 0 && (ortho.is_some() || cull::bucket_visible(dir, o, eye)) {
                             mask |= 1 << dir;
                             count += len;
@@ -1010,22 +1124,107 @@ impl BtaRenderer {
                 });
             }
             self.visibility_camera = Some(vp);
-            self.visibility_gpu_cull = culler.is_some();
+            self.visibility_gpu_cull = use_gpu_cull;
+            self.visibility_mdi_count = g.supports_mdi_count;
             self.drawn_sections = sections_drawn;
             self.drawn_quads = quads;
         }
-        let mut enc = d.create_command_encoder(&Default::default());
-        if let Some(culler) = culler
-            && (vis_dirty || culler_rebuilt)
-        {
-            culler.encode(&mut enc, n);
+        let can_hiz = use_gpu_cull
+            && g.supports_mdi_count
+            && self.config.frustum_culling
+            && ortho.is_none()
+            && n > 0;
+        // Moving frames use 1-pass GPU culling (1 compute + 1 render pass, no depth
+        // store/reload). Stationary frames settle with exact 2-phase Hi-Z, then reuse
+        // the occluded indirect draw buffers with zero compute passes.
+        let use_hiz = can_hiz && !camera_moved;
+        let hiz_bootstrap = hiz_full_reset || culler_rebuilt || hiz_rebuilt || self.hiz_bootstrap;
+        let hiz_settled = use_hiz && !vis_dirty && !hiz_bootstrap && self.hiz_settled;
+        if let Some(c) = self.culler.as_mut().filter(|_| use_gpu_cull) {
+            c.update_params(q, hiz_bootstrap);
+            if use_hiz && !hiz_bootstrap && !dirty_slots.is_empty() {
+                for &slot in &dirty_slots {
+                    if slot < c.cap {
+                        q.write_buffer(&c.visibility.buf, u64::from(slot) * 4, &[0u8; 4]);
+                    }
+                }
+            }
         }
-        {
+        if use_hiz {
+            if !hiz_settled {
+                self.hiz_settled = !hiz_bootstrap;
+                self.hiz_bootstrap = false;
+            }
+        } else {
+            self.hiz_settled = false;
+            self.hiz_bootstrap = true;
+        }
+        let culler = self.culler.as_ref().filter(|_| use_gpu_cull);
+        let mut enc = d.create_command_encoder(&Default::default());
+        let need_post_depth = post.is_some() && env.needs_world_depth();
+        let scene_target = post.map_or(game_view, |p| &p.0);
+        if let Some(culler) = culler.filter(|_| use_hiz && !hiz_settled) {
+            // Exact 2-phase same-frame Hi-Z occlusion culling: zero 1-frame lag/popping.
+            culler.encode_phase1(&mut enc, n, hiz_bootstrap);
+            {
+                let mut p1 = passes::scene_pass(
+                    &mut enc,
+                    scene_target,
+                    scene_depth,
+                    true,
+                    "BTA Hi-Z phase 1 occluders",
+                );
+                p1.set_bind_group(0, &self.bind, &[]);
+                self.draw_opaque_phase1(&mut p1, culler, n);
+            }
+            culler.encode_hiz(&mut enc);
+            culler.encode_phase2(&mut enc, n);
+            let mut pass = passes::scene_pass_continue(
+                &mut enc,
+                scene_target,
+                scene_depth,
+                need_post_depth,
+                "BTA Hi-Z phase 2 scene and UI",
+            );
+            pass.set_bind_group(0, &self.bind, &[]);
+            self.draw_opaque_phase2(&mut pass, culler, n);
+            self.draw_sky(&mut pass, &env, false);
+            self.draw_charged(&mut pass);
+            self.draw_block_overlays(&mut pass, &ranges);
+            self.draw_water(&mut pass, Some(culler), n);
+            self.draw_translucent_and_hand(&mut pass, &ranges);
+            if let Some((_, bind, _)) = post {
+                drop(pass);
+                pass = passes::scene_pass(
+                    &mut enc,
+                    game_view,
+                    &self.depth,
+                    false,
+                    "BTA world post-processing and HUD",
+                );
+                pass.set_pipeline(&self.pipes.display);
+                pass.set_bind_group(0, bind, &[]);
+                pass.draw(0..3, 0..1);
+                pass.set_bind_group(0, &self.bind, &[]);
+            }
+            if self.sprites.iter().any(|sprite| sprite.posed_block()) {
+                drop(pass);
+                pass = passes::model_ui_pass(&mut enc, game_view, &self.depth);
+                pass.set_bind_group(0, &self.bind, &[]);
+            }
+            self.draw_ui(&mut pass);
+        } else {
+            if let Some(culler) = culler
+                && !hiz_settled
+                && (vis_dirty || culler_rebuilt)
+            {
+                culler.encode_single(&mut enc, n);
+            }
             let mut pass = passes::scene_pass(
                 &mut enc,
-                post.map_or(game_view, |p| &p.0),
-                post.map_or(&self.depth, |p| &p.2),
-                post.is_some(),
+                scene_target,
+                scene_depth,
+                need_post_depth,
                 "BTA scene and UI",
             );
             pass.set_bind_group(0, &self.bind, &[]);
@@ -1034,7 +1233,7 @@ impl BtaRenderer {
                 self.draw_sky(&mut pass, &env, ortho.is_some());
                 self.draw_charged(&mut pass);
                 self.draw_block_overlays(&mut pass, &ranges);
-                self.draw_water(&mut pass);
+                self.draw_water(&mut pass, culler, n);
                 self.draw_translucent_and_hand(&mut pass, &ranges);
             }
             if let Some((_, bind, _)) = post {
@@ -1062,8 +1261,7 @@ impl BtaRenderer {
             self.draw_preview(&mut enc, game_view, &previews);
         }
         if let Some((_, bind)) = final_color {
-            let mut pass =
-                passes::scene_pass(&mut enc, &view, &self.depth, false, "BTA final color");
+            let mut pass = passes::fullscreen_pass(&mut enc, &view, "BTA final color");
             pass.set_pipeline(&self.pipes.final_color);
             pass.set_bind_group(0, bind, &[]);
             pass.draw(0..3, 0..1);
@@ -1078,7 +1276,7 @@ impl BtaRenderer {
         Ok(FrameStats {
             frame_time_ms: start.elapsed().as_secs_f64() * 1e3,
             cpu_submit_ms: submit,
-            resident_sections: n as usize,
+            resident_sections: self.scene.resident_count(),
             drawn_sections: if covered { 0 } else { self.drawn_sections },
             drawn_quads: if covered { 0 } else { self.drawn_quads },
             active_mesh_jobs: self.scene.active(),

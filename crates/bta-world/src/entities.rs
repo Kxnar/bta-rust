@@ -23,7 +23,9 @@ use crate::{
 use crate::{ChunkPos, player::Assailant, save_state};
 use bta_core::nbt::{Compound, NbtTag as Tag};
 use bta_core::{registry::RegistryBundle, rng::JavaRandom};
-pub use extended::{MobProperties, MobSpecies, WolfShakePose, WorldEntity, WorldEntityKind};
+pub use extended::{
+    MobProperties, MobSpecies, WolfShakePose, WorldEntity, WorldEntityKind, WorldEntityRef,
+};
 use glam::DVec3;
 use std::collections::BTreeMap;
 pub use vehicles::VehiclePose;
@@ -1389,10 +1391,50 @@ impl Entities {
 /// Record passive residents as part of the population transaction. Preparing a
 /// chunk off-thread and reloading it later both take the same entity NBT path.
 pub(crate) fn populate_animals(c: &mut crate::ChunkData, seed: i64) {
+    let spawned = populate_animals_from(
+        c.x_pos,
+        c.z_pos,
+        |x, z| c.height_at(x, z),
+        |x, y, z| c.get_block(x, y, z),
+        |x, y, z| {
+            c.sections[y / 16]
+                .as_ref()
+                .map_or(15, |s| s.get_sky_light(x, y % 16, z))
+        },
+        seed,
+    );
+    c.entities.extend(spawned);
+}
+
+pub(crate) fn populate_animals_loaded(
+    c: &crate::world::Loaded,
+    seed: i64,
+) -> Vec<bta_core::nbt::NbtTag> {
+    populate_animals_from(
+        c.x_pos(),
+        c.z_pos(),
+        |x, z| c.height_at(x, z),
+        |x, y, z| c.get_block(x, y, z),
+        |x, y, z| {
+            c.section(y / 16)
+                .map_or(15, |s| s.get_sky_light(x, y % 16, z))
+        },
+        seed,
+    )
+}
+
+fn populate_animals_from(
+    x_pos: i32,
+    z_pos: i32,
+    height_at: impl Fn(usize, usize) -> i16,
+    get_block: impl Fn(usize, usize, usize) -> u16,
+    sky_light: impl Fn(usize, usize, usize) -> u8,
+    seed: i64,
+) -> Vec<bta_core::nbt::NbtTag> {
     use crate::ids::*;
     let mut rng = JavaRandom::new(seed);
     if rng.next_int_bounded(10) != 0 {
-        return;
+        return Vec::new();
     }
     let kind = [MobKind::Pig, MobKind::Sheep, MobKind::Cow, MobKind::Chicken]
         [rng.next_int_bounded(4) as usize];
@@ -1402,30 +1444,28 @@ pub(crate) fn populate_animals(c: &mut crate::ChunkData, seed: i64) {
     for _ in 0..4 {
         let x = (x0 + rng.next_int_bounded(5) - rng.next_int_bounded(5)).clamp(0, 15) as usize;
         let z = (z0 + rng.next_int_bounded(5) - rng.next_int_bounded(5)).clamp(0, 15) as usize;
-        let y = c.height_at(x, z).max(0) as usize;
+        let y = height_at(x, z).max(0) as usize;
         if !(1..255).contains(&y)
-            || !matches!(c.get_block(x, y - 1, z), GRASS | 201 | GRASS_SCORCHED)
-            || c.sections[y / 16]
-                .as_ref()
-                .is_some_and(|s| s.get_sky_light(x, y % 16, z) < 9)
+            || !matches!(get_block(x, y - 1, z), GRASS | 201 | GRASS_SCORCHED)
+            || sky_light(x, y, z) < 9
             || !matches!(
-                c.get_block(x, y, z),
+                get_block(x, y, z),
                 AIR | TALLGRASS | TALLGRASS_FERN | 330..=335
             )
-            || c.get_block(x, y + 1, z) != AIR
+            || get_block(x, y + 1, z) != AIR
         {
             continue;
         }
         let p = DVec3::new(
-            f64::from(c.x_pos) * 16. + x as f64 + 0.5,
+            f64::from(x_pos) * 16. + x as f64 + 0.5,
             y as f64,
-            f64::from(c.z_pos) * 16. + z as f64 + 0.5,
+            f64::from(z_pos) * 16. + z as f64 + 0.5,
         );
         if herd.render_states().all(|e| e.position != p) {
             herd.spawn(EntityKind::Passive(kind), p, DVec3::ZERO);
         }
     }
-    c.entities.extend(herd.list.iter().map(|e| e.save()));
+    herd.list.iter().map(|e| e.save()).collect()
 }
 
 #[cfg(test)]

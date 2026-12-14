@@ -60,6 +60,13 @@ fn spawner_model(entity_id: &str) -> &'static str {
     }
 }
 
+fn is_statue(id: u16) -> bool {
+    matches!(
+        id,
+        1010 | 1012 | 1014 | 1016 | 1018 | 1020 | 1075 | 1077 | 1079 | 1081
+    )
+}
+
 /// Every renderable tile entity; the chest at `open_chest` lifts its lid.
 pub(crate) fn render(
     sim: &Sim,
@@ -68,9 +75,18 @@ pub(crate) fn render(
 ) -> Vec<TileEntityRender> {
     let t = sim.ticks as f32 + partial;
     sim.world
-        .tile_entities_with_data()
-        .filter_map(|(pos, c, tag)| {
+        .tile_entity_tags()
+        .filter_map(|(pos, tag)| {
             let id = sim.world.block(pos);
+            if !is_sign(id)
+                && id != MOB_SPAWNER
+                && !CHEST_IDS.contains(&id)
+                && !is_statue(id)
+                && id != FLAG
+            {
+                return None;
+            }
+            let c = Container::decode(tag)?;
             let meta = sim.world.meta(pos);
             let kind = match c {
                 Container::Sign(lines) if is_sign(id) => TileEntityKind::Sign {

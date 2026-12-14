@@ -95,7 +95,18 @@ impl World {
         Ok(Some((c, no_height_map)))
     }
     pub(crate) fn load_entities(&mut self, entities: &mut crate::entities::Entities) {
-        for c in self.chunks.values_mut().filter(|c| !c.entities_loaded) {
+        if self.unloaded_entity_chunks.is_empty() {
+            return;
+        }
+        let mut pending = std::mem::take(&mut self.unloaded_entity_chunks);
+        pending.sort_unstable();
+        for p in pending {
+            let Some(c) = self.chunks.get_mut(&p) else {
+                continue;
+            };
+            if c.entities_loaded {
+                continue;
+            }
             let mut resident = Vec::new();
             c.meta.entities.retain(|t| {
                 if entities.load(t) {
@@ -163,6 +174,7 @@ impl World {
         let mut unloaded = Vec::with_capacity(removed.len() * 16);
         for p in &removed {
             self.chunks.remove(p);
+            self.tile_entity_chunks.remove(p);
             self.count_near(*p, -1);
             for y in 0..16 {
                 let section = SectionPos { x: p.x, y, z: p.z };
@@ -370,19 +382,22 @@ impl World {
     }
 
     fn try_populate_owner(&mut self, owner: ChunkPos) {
-        let positions: [ChunkPos; 9] = std::array::from_fn(|i| ChunkPos {
-            x: owner.x + i as i32 % 3 - 1,
-            z: owner.z + i as i32 / 3 - 1,
-        });
-        if !positions.iter().all(|p| self.chunks.contains_key(p)) {
-            return;
+        for dz in -1..=1 {
+            for dx in -1..=1 {
+                let p = ChunkPos {
+                    x: owner.x + dx,
+                    z: owner.z + dz,
+                };
+                if !self.chunks.contains_key(&p) {
+                    return;
+                }
+            }
         }
-        let tiles = positions.map(|p| Arc::new(self.chunks[&p].encode(&[])));
         let mut rng = self.population_rng.clone();
         let mut ticks = std::mem::take(&mut self.population_ticks);
         let mut sky = std::mem::take(&mut self.population_sky);
         let updated =
-            crate::worldgen::decorator::loaded_owner(tiles, self, &mut rng, &mut ticks, &mut sky);
+            crate::worldgen::decorator::loaded_owner(owner, self, &mut rng, &mut ticks, &mut sky);
         self.population_sky = sky;
         self.population_rng = rng;
         self.population_ticks = ticks;
@@ -438,14 +453,13 @@ impl World {
             .map(|p| p.chunk())
             .collect::<BTreeSet<_>>()
         {
-            self.chunks
-                .get_mut(&p)
-                .unwrap()
-                .meta
-                .tile_entities
-                .retain(|tag| {
-                    !containers::position(tag).is_some_and(|p| remove_tiles.contains(&p))
-                });
+            let tiles = &mut self.chunks.get_mut(&p).unwrap().meta.tile_entities;
+            tiles.retain(|tag| {
+                !containers::position(tag).is_some_and(|p| remove_tiles.contains(&p))
+            });
+            if tiles.is_empty() {
+                self.tile_entity_chunks.remove(&p);
+            }
         }
         for (p, id, tile) in updates.tiles {
             if !self.contains(p) {
@@ -466,26 +480,21 @@ impl World {
         }
         for &p in &relight {
             let loaded = self.chunks.get_mut(&p).unwrap();
-            let mut c = loaded.encode(&[]);
-            lighting::solve_chunk_lighting(&mut c, &self.blocks, loaded.has_sky);
-            loaded.height = Arc::new(c.height_map);
-            loaded.meta.average_block_height = c.average_block_height;
-            let mut changed = Vec::new();
-            for (y, s) in c.sections.into_iter().enumerate() {
-                if loaded.sections[y].as_deref() != s.as_deref() {
-                    loaded.sections[y] = s.map(Arc::from);
-                    changed.push(y as i32);
-                }
-            }
-            for y in changed {
-                for dz in -1..=1 {
-                    for dx in -1..=1 {
-                        for dy in -1..=1 {
-                            self.invalidate(SectionPos {
-                                x: p.x + dx,
-                                y: y + dy,
-                                z: p.z + dz,
-                            });
+            let (height_map, average_block_height, changed_mask) =
+                lighting::solve_loaded_lighting(&mut loaded.sections, &self.blocks, loaded.has_sky);
+            loaded.height = Arc::new(height_map);
+            loaded.meta.average_block_height = average_block_height;
+            for y in 0..16i32 {
+                if changed_mask & (1 << y) != 0 {
+                    for dz in -1..=1 {
+                        for dx in -1..=1 {
+                            for dy in -1..=1 {
+                                self.invalidate(SectionPos {
+                                    x: p.x + dx,
+                                    y: y + dy,
+                                    z: p.z + dz,
+                                });
+                            }
                         }
                     }
                 }
@@ -496,19 +505,20 @@ impl World {
             .flat_map(|p| self.seam_seeds(p))
             .collect();
         lighting::relax(self, seeds);
-        let loaded = self.chunks.get_mut(&owner).unwrap();
-        let mut residents = loaded.encode(&[]);
-        residents.entities.clear();
         let kind = self.generator.world_type;
-        if !kind.is_nether() && !kind.is_skyblock() {
-            crate::entities::populate_animals(
-                &mut residents,
+        let spawned = if !kind.is_nether() && !kind.is_skyblock() {
+            crate::entities::populate_animals_loaded(
+                &self.chunks[&owner],
                 crate::worldgen::feature_seed(self.generator.seed, owner.x, owner.z),
-            );
-        }
-        if !residents.entities.is_empty() {
-            loaded.meta.entities.extend(residents.entities);
+            )
+        } else {
+            Vec::new()
+        };
+        let loaded = self.chunks.get_mut(&owner).unwrap();
+        if !spawned.is_empty() {
+            loaded.meta.entities.extend(spawned);
             loaded.entities_loaded = false;
+            self.unloaded_entity_chunks.push(owner);
         }
         loaded.meta.terrain_populated = true;
         loaded.dirty = true;
@@ -537,33 +547,44 @@ impl World {
         for tile in &mut c.tile_entities {
             self.blocks.load_trommel(tile);
         }
-        for (y, sec) in c.sections.iter().enumerate() {
+        let mut ticking = 0u16;
+        for (section_y, sec) in c.sections.iter().enumerate() {
             let Some(sec) = sec else { continue };
-            for (i, &id) in sec.blocks.iter().enumerate() {
-                if crate::redstone::plate(id) || matches!(id, 500 | 501 | 512 | 542) {
+            for (i, &block) in sec.blocks.iter().enumerate() {
+                let id = block & 0x3fff;
+                ticking |= u16::from(crate::sim::farming::has_random_tick(id)) << section_y;
+                if crate::redstone::plate(block) || matches!(block, 500 | 501 | 512 | 542) {
                     self.triggers.insert(BlockPos {
                         x: p.x * 16 + (i as i32 & 15),
-                        y: y as i32 * 16 + (i as i32 >> 8),
+                        y: section_y as i32 * 16 + (i as i32 >> 8),
                         z: p.z * 16 + (i as i32 >> 4 & 15),
                     });
                 }
-                if matches!(id, 460 | 461 | 510 | 511 | 630 | 700) {
+                if matches!(block, 460 | 461 | 510 | 511 | 630 | 700)
+                    || matches!(
+                        id,
+                        crate::ids::FLUID_WATER_FLOWING | crate::ids::FLUID_LAVA_FLOWING
+                    )
+                    || (crate::block_props::is_button(id) && sec.data[i] & 8 != 0)
+                {
                     self.changed.insert(BlockPos {
                         x: p.x * 16 + (i as i32 & 15),
-                        y: y as i32 * 16 + (i as i32 >> 8),
+                        y: section_y as i32 * 16 + (i as i32 >> 8),
                         z: p.z * 16 + (i as i32 >> 4 & 15),
                     });
                 }
             }
         }
         let sections = std::mem::take(&mut c.sections).map(|s| s.map(Arc::from));
-        let mut loaded = Loaded {
+        let has_unloaded_entities = !c.entities.is_empty();
+        let has_tile_entities = !c.tile_entities.is_empty();
+        let loaded = Loaded {
             near: 0,
-            ticking: 0,
+            ticking,
             spawn_biome: None,
             has_sky: self.generator.world_type.has_sky(),
             resident_entities: vec![],
-            entities_loaded: false,
+            entities_loaded: !has_unloaded_entities,
             height: Arc::new(c.height_map),
             temperature: Arc::new(c.temperature_map),
             humidity: Arc::new(c.humidity_map),
@@ -573,25 +594,13 @@ impl World {
             dirty,
             revision: [0; 16],
         };
-        for (section_y, section) in loaded.sections.iter().enumerate() {
-            let Some(section) = section else {
-                continue;
-            };
-            for (i, &block) in section.blocks.iter().enumerate() {
-                let id = block & 0x3fff;
-                loaded.ticking |= u16::from(crate::sim::farming::has_random_tick(id)) << section_y;
-                if matches!(
-                    id,
-                    crate::ids::FLUID_WATER_FLOWING | crate::ids::FLUID_LAVA_FLOWING
-                ) || (crate::block_props::is_button(id) && section.data[i] & 8 != 0)
-                {
-                    self.changed.insert(BlockPos {
-                        x: p.x * 16 + (i & 15) as i32,
-                        y: (section_y * 16 + i / 256) as i32,
-                        z: p.z * 16 + ((i / 16) & 15) as i32,
-                    });
-                }
-            }
+        if has_unloaded_entities {
+            self.unloaded_entity_chunks.push(p);
+        }
+        if has_tile_entities {
+            self.tile_entity_chunks.insert(p);
+        } else {
+            self.tile_entity_chunks.remove(&p);
         }
         match self.chunks.insert(p, loaded) {
             Some(old) => self.chunks.get_mut(&p).unwrap().near = old.near,
@@ -754,10 +763,28 @@ impl World {
             io::Error::new(io::ErrorKind::NotConnected, "world has no save directory")
         })
     }
+    pub(crate) fn requeue_failed_saves(&mut self) {
+        let Some(storage) = self.storage.as_ref() else {
+            return;
+        };
+        for p in storage.take_failed_chunks() {
+            if let Some(c) = self.chunks.get_mut(&p) {
+                c.dirty = true;
+            }
+        }
+    }
     /// `saveChunks(false)`: write at most `limit` dirty chunks. Like Java it reports
     /// unfinished (`false`) whenever it wrote a full batch, so exactly `limit` dirty
     /// chunks take a second, empty call to finish.
     pub fn save_dirty_chunk_batch(&mut self, limit: usize) -> io::Result<bool> {
+        self.save_dirty_chunk_batch_mode(limit, false)
+    }
+    pub(crate) fn save_dirty_chunk_batch_mode(
+        &mut self,
+        limit: usize,
+        async_write: bool,
+    ) -> io::Result<bool> {
+        self.requeue_failed_saves();
         self.storage()?;
         let mut batch: Vec<ChunkPos> = self
             .chunks
@@ -765,26 +792,47 @@ impl World {
             .filter(|(_, c)| c.dirty)
             .map(|(&p, _)| p)
             .collect();
-        batch.sort_unstable_by_key(|p| (p.x, p.z));
+        batch.sort_unstable();
+        if let Some(cursor) = self.save_cursor {
+            let split = batch.partition_point(|&p| p <= cursor);
+            batch.rotate_left(split);
+        }
         batch.truncate(limit);
         if batch.is_empty() {
+            if !async_write {
+                self.storage()?.flush_async()?;
+            }
             return Ok(true);
         }
-        self.save_chunk_set(batch.iter().map(|p| &self.chunks[p]), None, |_| true, false)?;
+        if let Err(e) = self.save_chunk_set(
+            batch.iter().map(|p| &self.chunks[p]),
+            None,
+            |_| true,
+            async_write,
+        ) {
+            self.requeue_failed_saves();
+            return Err(e);
+        }
         for p in &batch {
             if let Some(c) = self.chunks.get_mut(p) {
                 c.dirty = false;
             }
         }
+        self.save_cursor = batch.last().copied();
         Ok(batch.len() < limit)
     }
     pub fn save_dirty_chunks(&mut self) -> io::Result<()> {
+        self.requeue_failed_saves();
         while !self.population_spill.is_empty() {
             let waiting: Vec<_> = self.population_spill.keys().copied().collect();
             self.ensure_chunks(waiting)?;
         }
+        if let Err(e) = self.save_chunk_set(self.chunks.values(), None, |_| true, false) {
+            self.requeue_failed_saves();
+            return Err(e);
+        }
         let storage = self.storage()?;
-        self.save_chunk_set(self.chunks.values(), None, |_| true, false)?;
+        storage.flush_pending_chunks()?;
         storage.save_metadata()?;
         for c in self.chunks.values_mut() {
             c.dirty = false;

@@ -267,12 +267,20 @@ impl LiveApp {
                     .launcher
                     .config
                     .option_switch("show_debug_screen", false);
+            if show_f3
+                && self
+                    .cached_mem
+                    .0
+                    .is_none_or(|t| now.duration_since(t) >= std::time::Duration::from_millis(250))
+            {
+                self.cached_mem = (Some(now), app::rss_mib(), app::peak_rss_mib());
+            }
             let f = self.frames.summary();
             let st = self.last_stats.as_ref();
             DebugInfo {
                 fps: f.mean_fps,
-                rss_mib: if show_f3 { app::rss_mib() } else { 0.0 },
-                peak_rss_mib: if show_f3 { app::peak_rss_mib() } else { 0.0 },
+                rss_mib: if show_f3 { self.cached_mem.1 } else { 0.0 },
+                peak_rss_mib: if show_f3 { self.cached_mem.2 } else { 0.0 },
                 particles: self.session.as_ref().map_or(0, |s| s.fx.particles.len()),
                 resident_sections: st.map_or(0, |s| s.resident_sections),
                 drawn_sections: st.map_or(0, |s| s.drawn_sections),
@@ -287,6 +295,7 @@ impl LiveApp {
         };
         let hud_select_down = self.held("hud_select");
         let hud_fast_down = self.held("hud_nudge_fast");
+        let description_down = self.held("description");
         let Some(renderer) = &mut self.renderer else {
             return Ok(());
         };
@@ -297,7 +306,6 @@ impl LiveApp {
         });
         let icon = |id, meta| renderer.item_stack_icon_layer(id, meta);
         let measure = |t: &str| renderer.measure_text(t, 1.0);
-        let mut config = self.launcher.config.clone();
         let shift =
             self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);
         let ctrl =
@@ -307,15 +315,13 @@ impl LiveApp {
         self.input.alt =
             self.keys.contains(&KeyCode::AltLeft) || self.keys.contains(&KeyCode::AltRight);
         self.input.space = self.keys.contains(&KeyCode::Space);
-        let description = self.launcher.config.key_for("description");
-        self.input.description =
-            !description.is_empty() && self.keys.iter().any(|k| format!("{k:?}") == description);
+        self.input.description = description_down;
         self.input.hud_select_down = hud_select_down;
         self.input.hud_fast_down = hud_fast_down;
         self.gui.doom.hurt = self.session.as_ref().is_some_and(|s| s.fx.hurt_active());
         let subtitles = self.audio.subtitles();
         let mut ctx = GuiContext {
-            config: &mut config,
+            config: &mut self.launcher.config,
             sim: self.session.as_ref().map(|s| &s.sim),
             third_person: self
                 .session
@@ -341,7 +347,6 @@ impl LiveApp {
         {
             window.set_cursor(self.gui.cursor_icon);
         }
-        self.launcher.config = config;
         if self
             .launcher
             .config
@@ -374,9 +379,15 @@ impl LiveApp {
             }
             self.backdrop = Some(i);
         }
+        let need_screenshot_sample =
+            self.screenshot == Some(super::panorama::Capture::Normal) || photo_screenshot;
         let sample = match extra {
             Some(sample) => {
-                self.last_extra = Some(sample.clone());
+                if need_screenshot_sample {
+                    self.last_extra = Some(sample.clone());
+                } else {
+                    self.last_extra = None;
+                }
                 sample
             }
             None => self.last_extra.clone().unwrap_or_default(),
