@@ -1778,6 +1778,9 @@ fn pistons_statues_and_placement_modes() {
             sim.world.set_block(head, block, meta);
             sim.world.set_block(wall, OBSIDIAN, 0);
             sim.circuit_reactions(&mut [p].into(), 0);
+            for _ in 0..3 {
+                sim.tick_machines();
+            }
             assert_eq!(
                 (sim.world.block(head), sim.world.block(wall)),
                 (522, OBSIDIAN)
@@ -1792,6 +1795,42 @@ fn pistons_statues_and_placement_modes() {
         }
     }
     {
+        // RED-03: a short pulse finalizes an extending payload without
+        // pulling it back. The tile and its inventory must survive both phases.
+        let (mut sim, base) = fixture();
+        let power = base.offset(Direction::West);
+        let head = base.offset(Direction::East);
+        let dest = head.offset(Direction::East);
+        sim.world.set_block(base, 521, 141);
+        sim.world.set_block(head, CHEST_PLANKS_OAK, 3);
+        let mut chest = sim.world.container(head).unwrap();
+        *chest.slot_mut(1, true).unwrap() = Some(ItemStack::new(STONE, 37));
+        sim.world.set_container(head, chest.clone());
+        sim.world.set_block(power, 434, 0);
+        sim.circuit_reactions(&mut [base].into(), 0);
+        assert_eq!(sim.world.block(dest), 523);
+        assert!(
+            sim.world
+                .tile_tag(dest)
+                .unwrap()
+                .get("tileEntity")
+                .is_some()
+        );
+        sim.player.position = effects::center(dest) - DVec3::Y * 0.5;
+        sim.tick_machines();
+        assert_eq!(sim.player.position.x, f64::from(dest.x) + 1.);
+        sim.world.set_block(power, AIR, 0);
+        sim.circuit_reactions(&mut [base].into(), 1);
+        assert_eq!(sim.world.block(head), AIR);
+        assert_eq!(sim.world.meta(head), 13);
+        assert_eq!(sim.world.block(base), 523);
+        assert_eq!(sim.world.container(dest), Some(chest));
+        for _ in 0..3 {
+            sim.tick_machines();
+        }
+        assert_eq!(sim.world.block(base), 521);
+    }
+    {
         for n in [1, 24, 25] {
             let (mut sim, p) = fixture();
             let at = |i| BlockPos { x: p.x + i, ..p };
@@ -1804,6 +1843,9 @@ fn pistons_statues_and_placement_modes() {
                 sim.world.set_block(at(i), PLANKS_OAK, 0);
             }
             sim.circuit_reactions(&mut [p].into(), 0);
+            for _ in 0..3 {
+                sim.tick_machines();
+            }
             assert_eq!(
                 sim.world.block(at(1)),
                 if n <= 24 { 525 } else { PLANKS_OAK }

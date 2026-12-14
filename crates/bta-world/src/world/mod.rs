@@ -730,23 +730,31 @@ impl World {
         }
         seeds
     }
-    /// Transfer a piston-carried block with its complete tile NBT, including unknown fields.
-    pub(crate) fn move_block(&mut self, from: BlockPos, to: BlockPos) {
-        let (id, meta) = (self.block(from), self.meta(from));
-        let tiles = &mut self
-            .chunks
-            .get_mut(&from.chunk())
-            .unwrap()
-            .meta
-            .tile_entities;
-        let tile = tiles
+    /// Move the tile out of the chunk without copying its inventory or custom tags.
+    pub(crate) fn take_tile(&mut self, p: BlockPos) -> Option<Tag> {
+        let chunk = self.chunks.get_mut(&p.chunk())?;
+        let tiles = &mut chunk.meta.tile_entities;
+        let i = tiles
             .iter()
-            .position(|t| containers::position(t) == Some(from))
-            .map(|i| tiles.swap_remove(i));
-        self.set_block(from, crate::ids::AIR, 0);
-        self.set_block(to, id, meta);
-        if let Some(tile) = tile {
-            self.restore_tile(to, tile);
+            .position(|t| containers::position(t) == Some(p))?;
+        chunk.dirty = true;
+        Some(tiles.swap_remove(i))
+    }
+
+    pub(crate) fn advance_piston(&mut self, p: BlockPos, lifetime: i32) {
+        let chunk = self.chunks.get_mut(&p.chunk()).unwrap();
+        if let Some(Tag::Compound(fields)) = chunk
+            .meta
+            .tile_entities
+            .iter_mut()
+            .find(|t| containers::position(t) == Some(p))
+        {
+            if let Some(age) = fields.get_mut("lifetime") {
+                *age = Tag::Int(lifetime);
+            } else {
+                fields.insert("lifetime".into(), Tag::Int(lifetime));
+            }
+            chunk.dirty = true;
         }
     }
     pub(crate) fn tile_tag(&self, p: BlockPos) -> Option<&Tag> {
@@ -1100,7 +1108,7 @@ impl World {
                 self.triggers.remove(&p);
             }
             let new = Container::empty(id);
-            if matches!(id, 660..=663 | 670..=671 | 640 | 900) {
+            if matches!(id, 523 | 660..=663 | 670..=671 | 640 | 900) {
                 self.furnaces.insert(p);
             } else {
                 self.furnaces.remove(&p);

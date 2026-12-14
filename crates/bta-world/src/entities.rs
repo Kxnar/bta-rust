@@ -536,6 +536,23 @@ impl Entities {
                 .map(Entity::ext_bounds),
         )
     }
+    pub(crate) fn piston_move(&mut self, world: &World, swept: Aabb, delta: DVec3) {
+        let move_actor = |bounds: Aabb, pos: &mut DVec3, grounded| {
+            if swept.intersects(&bounds) {
+                *pos += move_body(world, bounds, delta, grounded, 0.).delta;
+            }
+        };
+        for e in &mut self.list {
+            move_actor(e.bounds(), &mut e.state.position, e.grounded);
+        }
+        for e in &mut self.hostiles {
+            move_actor(e.bounds(), &mut e.state.position, e.grounded);
+        }
+        for e in &mut self.extra {
+            move_actor(e.ext_bounds(), &mut e.state.position, e.grounded);
+        }
+    }
+
     pub(crate) fn fling_in(&mut self, area: Aabb, impulse: DVec3) {
         fn fling<K>(e: &mut Entity<K>, impulse: DVec3) {
             e.fall_distance = 0.;

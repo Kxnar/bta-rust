@@ -86,11 +86,34 @@ fn simulation_fluids_falling_and_pistons() {
         sim.world.set_block(p(4, 12, 3), PLANKS_OAK, 3);
         sim.world.set_block(p(2, 11, 3), STONE, 0);
         sim.world.set_block(p(2, 12, 3), LEVER_COBBLE_STONE, 21);
+        // RED-03: both the head and payload remain moving for two half steps.
+        for age in 1..=2 {
+            sim.step(Default::default()).unwrap();
+            for x in [4, 5] {
+                let q = p(x, 12, 3);
+                assert_eq!(sim.world.block(q), 523);
+                assert_eq!(
+                    sim.world.tile_tag(q).unwrap().get_int("lifetime"),
+                    Some(age)
+                );
+            }
+            let boxes = crate::physics::collision_boxes(&sim.world, p(5, 12, 3));
+            assert_eq!(boxes[0].min_x, 4. + 0.5 * f64::from(age));
+        }
         sim.step(Default::default()).unwrap();
         assert_eq!(sim.world.block(p(4, 12, 3)), 522);
         assert_eq!(sim.world.meta(p(5, 12, 3)), 3);
+        // RED-02: ordinary PUSHES terminates testPullLine after one block.
+        sim.world.set_block(p(6, 12, 3), STONE, 0);
         sim.world.set_block(p(2, 12, 3), LEVER_COBBLE_STONE, 5);
+        for _ in 0..2 {
+            sim.step(Default::default()).unwrap();
+            assert_eq!(sim.world.block(pos), 523);
+            assert_eq!(sim.world.block(p(4, 12, 3)), 523);
+        }
         sim.step(Default::default()).unwrap();
+        assert_eq!(sim.world.block(pos), 521);
+        assert_eq!(sim.world.block(p(6, 12, 3)), STONE);
         assert_eq!(sim.world.block(p(4, 12, 3)), PLANKS_OAK);
         assert_eq!(sim.world.block(p(5, 12, 3)), AIR);
         sim.world.set_block(p(2, 7, 2), 490, 0);
