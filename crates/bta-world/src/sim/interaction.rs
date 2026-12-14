@@ -240,6 +240,64 @@ impl Sim {
             }
         }
     }
+    /// Block.onRemoved runs for both player breaks and explosion destruction.
+    pub(super) fn spill_removed_block(&mut self, p: BlockPos, id: u16) -> Option<SimEvent> {
+        let center = DVec3::new(p.x as f64 + 0.5, p.y as f64 + 0.25, p.z as f64 + 0.5);
+        let mut stop_record = None;
+        if let Some(bottom) = block_props::statue_bottom(id) {
+            let base = if bottom { p } else { p.offset(Direction::Down) };
+            if let Some(Container::Statue { armor, held, .. }) = self.world.container(base) {
+                for item in armor.into_iter().chain([held]).flatten() {
+                    self.drop_stack(item, effects::center(base), DVec3::Y * 0.1);
+                }
+            }
+        } else if id == BASKET {
+            self.basket_drop_contents(p);
+        } else if id != 712
+            && let Some(container) = self.world.container(p)
+        {
+            let mut items = container.slots();
+            if let Container::MeshGold { filter } = &container {
+                items.push(*filter);
+            }
+            if let Container::Jukebox(Some(record)) = container {
+                items.push(Some(ItemStack::new(record, 1)));
+                stop_record = Some(SimEvent::Record {
+                    pos: p,
+                    event: None,
+                });
+            }
+            if matches!(
+                container,
+                Container::Furnace(_)
+                    | Container::BlastFurnace(_)
+                    | Container::Trommel(_)
+                    | Container::Dispenser(_)
+            ) {
+                self.spill_machine(p, items);
+            } else {
+                for s in items.into_iter().flatten() {
+                    self.drop_stack(s, center, DVec3::Y * 0.1);
+                }
+            }
+        }
+        if (590..=599).contains(&id) {
+            let other = if id.is_multiple_of(2) {
+                Direction::Up
+            } else {
+                Direction::Down
+            };
+            let q = p.offset(other);
+            if self.world.block(q) == (id ^ 1) {
+                self.world.set_block(q, AIR, 0);
+            }
+        }
+        if (680..=683).contains(&id) {
+            self.split_chest(p);
+        }
+        stop_record
+    }
+
     /// The four machine dropContents implementations rebuild each split
     /// from native ID and damage. Chest and activator drops keep the full Data.
     fn spill_machine(&mut self, p: BlockPos, items: Vec<Option<ItemStack>>) {
@@ -487,57 +545,12 @@ impl Sim {
             return;
         }
         let center = DVec3::new(p.x as f64 + 0.5, p.y as f64 + 0.25, p.z as f64 + 0.5);
-        // BlockLogicFlag embeds the dyes in the item instead of scattering them.
-        let mut flag_data = None;
-        if let Some(bottom) = block_props::statue_bottom(id) {
-            let base = if bottom { p } else { p.offset(Direction::Down) };
-            if let Some(Container::Statue { armor, held, .. }) = self.world.container(base) {
-                for item in armor.into_iter().chain([held]).flatten() {
-                    self.drop_stack(item, effects::center(base), DVec3::Y * 0.1);
-                }
-            }
-        } else if id == 712 {
-            flag_data = self.flag_item_data(p);
-        } else if let Some(container) = self.world.container(p) {
-            let mut items = container.slots();
-            if let Container::MeshGold { filter } = &container {
-                items.push(*filter);
-            }
-            if let Container::Jukebox(Some(record)) = container {
-                items.push(Some(ItemStack::new(record, 1)));
-                events.push(SimEvent::Record {
-                    pos: p,
-                    event: None,
-                });
-            }
-            if matches!(
-                container,
-                Container::Furnace(_)
-                    | Container::BlastFurnace(_)
-                    | Container::Trommel(_)
-                    | Container::Dispenser(_)
-            ) {
-                self.spill_machine(p, items);
-            } else {
-                for s in items.into_iter().flatten() {
-                    self.drop_stack(s, center, DVec3::Y * 0.1);
-                }
-            }
-        }
-        if (590..=599).contains(&id) {
-            let other = if id.is_multiple_of(2) {
-                Direction::Up
-            } else {
-                Direction::Down
-            };
-            let q = p.offset(other);
-            if self.world.block(q) == (id ^ 1) {
-                self.world.set_block(q, AIR, 0);
-            }
-        }
-        if (680..=683).contains(&id) {
-            self.split_chest(p);
-        }
+        let flag_data = if id == 712 {
+            self.flag_item_data(p)
+        } else {
+            None
+        };
+        events.extend(self.spill_removed_block(p, id));
         if self.world.set_block(p, AIR, 0) {
             if id == MOB_SPAWNER {
                 self.drop_removed_spawners();

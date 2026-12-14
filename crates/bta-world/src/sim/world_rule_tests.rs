@@ -28,6 +28,44 @@ fn broken(s: &Sim) -> bool {
 /// `doExplosionGriefing` and player blasts always break blocks.
 #[test]
 fn explosions_random_ticks_and_drop_lifetimes() {
+    // SIM-20: drops use the explosion cause even with no player tool.
+    {
+        let mut s = flat();
+        let p = BlockPos { x: 8, y: 8, z: 8 };
+        let item = ItemStack::new(PLANKS_OAK, 5);
+        s.world.set_block(p, DISPENSER, 2);
+        let mut dispenser = s.world.container(p).unwrap();
+        *dispenser.slot_mut(0, true).unwrap() = Some(item);
+        s.world.set_container(p, dispenser);
+        s.world.set_block(p.offset(Direction::East), LAYER_SNOW, 3);
+        s.explode_from(
+            effects::center(p),
+            5.,
+            Blast {
+                source: BlastSource::World,
+                flaming: false,
+            },
+        );
+        let drops: Vec<_> = s
+            .entities
+            .render_states()
+            .filter_map(|e| match e.kind {
+                EntityKind::Dropped(stack) => Some(stack),
+                _ => None,
+            })
+            .collect();
+        for expected in [
+            item,
+            ItemStack::new(DISPENSER, 1),
+            ItemStack::new(AMMO_SNOWBALL, 4),
+        ] {
+            assert!(
+                drops.contains(&expected),
+                "{expected:?} absent from {drops:?}"
+            );
+        }
+    }
+
     {
         let center = DVec3::new(8.5, 4., 8.5);
         let cases = [
