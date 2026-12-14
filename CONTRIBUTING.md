@@ -10,7 +10,7 @@ doing when it happened. You don't need to figure out the cause.
 
 ## Playtest and report a bug
 
-Follow the [Windows download and setup instructions](README.md#windows).
+Follow the setup instructions for [Windows](README.md#windows) or [Linux](README.md#linux).
 Start a fresh world or use a disposable copy of a save. To be safe, keep a separate backup
 of any world you care about. However, it should not be possible for any of your worlds to be affected in the first place.
 

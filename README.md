@@ -14,7 +14,7 @@ Better than Adventure! 8.0.1 rewritten in Rust.
 ## Linux
 
 1. Run your own copy of [Better than Adventure! 8.0.1](https://www.betterthanadventure.net/installation-guide/) once in Prism Launcher. Native and Flatpak installations are detected automatically.
-2. Download **BTA-Rust-Launcher.AppImage** from [Releases](https://github.com/Kxnar/bta-rust/releases) for x86-64 Linux. Save it somewhere you can keep it, such as **Home → Applications**.
+2. Download **[BTA-Rust-Launcher.AppImage](https://github.com/Kxnar/bta-rust/releases/latest/download/BTA-Rust-Launcher.AppImage)** for x86-64 Linux. Save it somewhere you can keep it, such as **Home → Applications**.
 3. Right-click the file, open **Properties → Permissions** and allow it to run as a program. Double-click it and select **Play**. Java is included.
 
 For a shortcut, open **Help → Add to applications menu**. If you move the AppImage, repeat that step from its new location.
