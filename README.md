@@ -6,18 +6,11 @@ Better than Adventure! 8.0.1 rewritten in Rust.
 
 ## Windows
 
-[Download BTA Rust for Windows (64-bit)](https://github.com/Kxnar/bta-rust/releases/latest/download/BTA-Rust.exe)
+**[Download BTA-Rust-Launcher.exe for Windows (64-bit)](https://github.com/Kxnar/bta-rust/releases/latest/download/BTA-Rust-Launcher.exe)**
 
-Open **BTA-Rust.exe** and click **Play**.
-The first launch will take a bit longer.
+1. Run your own copy of [Better than Adventure! 8.0.1](https://www.betterthanadventure.net/installation-guide/) once in Prism Launcher.
+2. Open **BTA-Rust-Launcher.exe** and click **Play**. The first launch takes a little longer.
 
-For this to work, you'll need your own copy of [Better than Adventure! 8.0.1](https://www.betterthanadventure.net/installation-guide/).
+If the launcher can't find Prism, open **Help → Choose Prism folder** and select the folder containing your instances.
 
-If you've already played before, ignore this.
-Once downloaded, run BTA! once in Prism Launcher. 
-BTA Rust Launcher should automatically find your instance, but if it can't, manually do it by clicking **Help → Choose Prism folder**
-and select the folder containing your Prism instances.
-
-Click **Update now** when a new version is available. 
-
-None of this will affect your existing saves or settings.
+Already have the launcher? Click **Check for updates**, then **Update now**.

@@ -10,7 +10,7 @@ use std::{
 };
 
 pub(super) const DOWNLOAD: &str =
-    "https://github.com/Kxnar/bta-rust/releases/latest/download/BTA-Rust.exe";
+    "https://github.com/Kxnar/bta-rust/releases/latest/download/BTA-Rust-Launcher.exe";
 const API: &str = "https://api.github.com/repos/Kxnar/bta-rust/releases/latest";
 const MAX: u64 = 256 * 1024 * 1024;
 
@@ -41,7 +41,7 @@ fn parse(data: &Value, installed: u64) -> Result<Option<Release>> {
         .as_array()
         .context("missing assets")?
         .iter()
-        .find(|a| a["name"] == "BTA-Rust.exe")
+        .find(|a| a["name"] == "BTA-Rust-Launcher.exe")
         .context("missing Windows build")?;
     let bytes = asset["size"]
         .as_u64()
@@ -115,7 +115,7 @@ fn receive(
 pub(super) fn install(release: Release, events: &Sender<Event>) -> Result<()> {
     // Pin the version as well as the digest. "Latest" may change mid-download.
     let url = format!(
-        "https://github.com/Kxnar/bta-rust/releases/download/windows-{}/BTA-Rust.exe",
+        "https://github.com/Kxnar/bta-rust/releases/download/windows-{}/BTA-Rust-Launcher.exe",
         release.number
     );
     let mut response = agent(300).get(url).call()?;
@@ -142,7 +142,7 @@ mod tests {
     #[test]
     fn only_take_newer_complete_windows_releases() {
         let mut data = serde_json::json!({"tag_name":"windows-10","assets":[{
-            "name":"BTA-Rust.exe","size":3,"digest":format!("sha256:{:x}",Sha256::digest(b"abc"))
+            "name":"BTA-Rust-Launcher.exe","size":3,"digest":format!("sha256:{:x}",Sha256::digest(b"abc"))
         }]});
         for n in [10, 11] {
             assert!(parse(&data, n).unwrap().is_none());

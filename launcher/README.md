@@ -11,7 +11,7 @@ cargo test --manifest-path launcher/Cargo.toml --release --locked
 python launcher/package.py
 ```
 
-Give players only `target/windows/BTA-Rust.exe`. A plain Cargo launcher build
+Give players only `target/windows/BTA-Rust-Launcher.exe`. A plain Cargo launcher build
 is for UI work and tests and has no game embedded. The package script uses jlink
 to include the Java tools, modules and legal notices. It packages only that runtime,
 the Rust client and the repository licenses. The launcher embeds the same three
@@ -44,11 +44,14 @@ for smoke tests.
 
 ## Releases
 
-The Windows download workflow runs after CI succeeds for a push to main. A manual
-run on main also builds a release. A job skips publication if main has moved on.
-The Windows job has read-only permissions. A separate release job publishes
-the executable under windows-<run number>. Keep the workflow identity, tag
-format, repository and asset name stable. Local packages use build zero.
+In GitHub Actions, open **Windows download → Run workflow** on main. Enter a short
+release title and player-facing changes in Markdown. Pushes run CI only. The
+read-only Windows job builds and tests the package. The publish job requires
+successful push CI for the selected commit and skips it if main has moved on.
+
+Keep the workflow identity and `windows-<run number>` tags stable. Local packages
+use build zero. Link to `BTA-Rust-Launcher.exe`. Builds through 7 require the
+identical `BTA-Rust.exe` asset to update in place under their existing filename.
 
 The launcher checks the public GitHub latest release when opened. Play works
 offline. Only a newer numbered build with the expected asset, byte count and

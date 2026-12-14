@@ -1,11 +1,16 @@
 name: Windows download
 
 on:
-  workflow_run:
-    workflows: [CI]
-    types: [completed]
-    branches: [main]
   workflow_dispatch:
+    inputs:
+      title:
+        description: Short release title
+        required: true
+        type: string
+      changes:
+        description: Player-facing changes (Markdown)
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -16,19 +21,14 @@ concurrency:
 
 jobs:
   build:
-    if: >-
-      github.repository == 'Kxnar/bta-rust' &&
-      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
-       (github.event.workflow_run.conclusion == 'success' &&
-        github.event.workflow_run.event == 'push' &&
-        github.event.workflow_run.head_repository.full_name == github.repository))
+    if: github.repository == 'Kxnar/bta-rust' && github.ref == 'refs/heads/main'
     runs-on: windows-latest
     env:
       BTA_BUILD: ${{ github.run_number }}
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.sha }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-java@v4
@@ -52,7 +52,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: Windows
-          path: target/windows/BTA-Rust.exe
+          path: target/windows/BTA-Rust-Launcher.exe
           if-no-files-found: error
           retention-days: 7
 
@@ -61,6 +61,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      actions: read
     steps:
       - uses: actions/download-artifact@v4
         with:
@@ -69,7 +70,9 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
+          TITLE: ${{ inputs.title }}
+          CHANGES: ${{ inputs.changes }}
+          COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
           if gh release view "windows-$GITHUB_RUN_NUMBER" >/dev/null 2>&1; then
@@ -84,6 +87,25 @@ jobs:
             echo "A newer commit is on main. Skipping release."
             exit 0
           fi
-          gh release create "windows-$GITHUB_RUN_NUMBER" BTA-Rust.exe \
-            --target "$COMMIT" --title "BTA Rust for Windows · $GITHUB_RUN_NUMBER" \
-            --notes "Open BTA-Rust.exe and click Play. Requires your own BTA 8.0.1 installation." --latest
+          ci=$(gh api "repos/$GH_REPO/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$COMMIT" --jq '.workflow_runs[0].conclusion')
+          if [ "$ci" != success ]; then
+            echo "::error::CI must pass on this commit before publishing."
+            exit 1
+          fi
+          tag="windows-$GITHUB_RUN_NUMBER"
+          # Launchers through build 7 request the original filename directly.
+          cp BTA-Rust-Launcher.exe BTA-Rust.exe
+          cat > notes.md <<EOF
+          **[Download BTA-Rust-Launcher.exe for Windows (64-bit)](https://github.com/$GH_REPO/releases/download/$tag/BTA-Rust-Launcher.exe)**
+
+          $CHANGES
+
+          **Already installed?** Click **Check for updates**, then **Update now**.
+
+          **First time?** Run your own copy of [Better than Adventure! 8.0.1](https://www.betterthanadventure.net/installation-guide/) once in Prism Launcher. Open **BTA-Rust-Launcher.exe** and click **Play**.
+
+          This unofficial build is unsigned. Windows may show an unknown publisher warning.
+          EOF
+          gh release create "$tag" BTA-Rust-Launcher.exe 'BTA-Rust.exe#Compatibility download for older launchers' \
+            --target "$COMMIT" --title "BTA Rust for Windows - $TITLE" \
+            --notes-file notes.md --latest

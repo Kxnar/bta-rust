@@ -44,7 +44,7 @@ def main():
     env = dict(os.environ, BTA_PAYLOAD=str(payload))
     run("cargo", "build", "--manifest-path", LAUNCHER / "Cargo.toml", "--release",
         "--locked", env=env)
-    exe = OUT / "BTA-Rust.exe"
+    exe = OUT / "BTA-Rust-Launcher.exe"
     shutil.copyfile(LAUNCHER / "target/release/bta-launcher.exe", exe)
     print(f"{exe} ({exe.stat().st_size / 1024 ** 2:.1f} MiB)")
 
