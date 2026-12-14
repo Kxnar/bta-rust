@@ -7,7 +7,6 @@ use crate::{
     app,
     gui::{DebugInfo, GuiContext, Screen, menu::MenuKind},
     present::{
-        camera,
         effects::{self, FrameOptions},
         tile_entities,
     },
@@ -186,7 +185,7 @@ impl LiveApp {
                 p.eye = eye + (p.eye - s.sim.player.eye());
                 p
             } else {
-                camera::camera_view(&s.sim.world, view, s.fx.camera)
+                s.boom.view(&s.sim.world, view, s.fx.camera, alpha as f32)
             };
             // `SoundEngine.playSoundWithIdAtPos` admits new sounds against the active
             // camera, not the head (AUDIO-34).

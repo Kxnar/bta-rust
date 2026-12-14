@@ -1,12 +1,8 @@
 //! F5 perspective cycling (`GameSettings.THIRD_PERSON_VIEW`) and the third-person
-//! camera boom from `WorldRenderer.orientCamera`.
+//! camera boom from `EntityCameraThirdPersonRear`.
 
-use crate::app::{View, look_vector};
+use crate::app::View;
 use bta_world::{World, physics};
-use glam::DVec3;
-
-/// BTA's `thirdPersonDistance` (4 blocks behind or in front of the eye).
-pub(crate) const BOOM_DISTANCE: f64 = 4.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum CameraMode {
@@ -33,50 +29,58 @@ impl CameraMode {
     }
 }
 
-/// How far the boom can extend before hitting a block: like `orientCamera`, eight
-/// rays from the eye offset by +-0.1 on each axis, keeping the shortest hit.
-pub(crate) fn boom_length(world: &World, eye: DVec3, dir: DVec3, max: f64) -> f64 {
-    let mut best = max;
-    for i in 0..8 {
-        let off = DVec3::new(
-            if i & 1 == 0 { -0.1 } else { 0.1 },
-            if i & 2 == 0 { -0.1 } else { 0.1 },
-            if i & 4 == 0 { -0.1 } else { 0.1 },
-        );
-        if let Some(hit) = physics::raycast_block(world, eye + off, dir, max) {
-            best = best.min(hit.distance);
-        }
-    }
-    best.max(0.0)
+/// The client caches distance by partial tick for the lifetime of each camera.
+#[derive(Default)]
+pub(crate) struct CameraBoom {
+    mode: CameraMode,
+    partial: f32,
+    distance: f64,
 }
 
-/// The rendered camera for `mode`, given the first-person eye view.
-pub(crate) fn camera_view(world: &World, first_person: View, mode: CameraMode) -> View {
-    let look = look_vector(first_person.yaw, first_person.pitch).as_dvec3();
-    match mode {
-        CameraMode::FirstPerson => first_person,
-        CameraMode::ThirdPersonBack => {
-            let d = boom_length(world, first_person.eye, -look, BOOM_DISTANCE);
-            View {
-                eye: first_person.eye - look * d,
-                ..first_person
+impl CameraBoom {
+    pub(crate) fn view(
+        &mut self,
+        world: &World,
+        mut view: View,
+        mode: CameraMode,
+        partial: f32,
+    ) -> View {
+        if self.mode != mode {
+            *self = Self {
+                mode,
+                ..Default::default()
+            };
+        }
+        match mode {
+            CameraMode::FirstPerson => return view,
+            CameraMode::ThirdPersonBack => {}
+            CameraMode::ThirdPersonFront => {
+                view.yaw += 180.;
+                view.pitch = -view.pitch;
             }
         }
-        CameraMode::ThirdPersonFront => {
-            let d = boom_length(world, first_person.eye, look, BOOM_DISTANCE);
-            View {
-                eye: first_person.eye + look * d,
-                yaw: (first_person.yaw + 180.0).rem_euclid(360.0),
-                pitch: -first_person.pitch,
-            }
+        let dir = physics::camera_direction(view.yaw, view.pitch);
+        if partial != self.partial {
+            self.partial = partial;
+            let reach = 5. * dir.length();
+            let hit = physics::raycast_colliders(world, view.eye, -dir, reach);
+            self.distance = (hit.map_or(reach, |h| h.distance) - 0.5).max(0.);
         }
+        view.eye -= dir * self.distance;
+        view
     }
+}
+
+/// Standalone captures sample a new camera at the end of the tick.
+pub(crate) fn camera_view(world: &World, view: View, mode: CameraMode) -> View {
+    CameraBoom::default().view(world, view, mode, 1.)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use bta_world::{BlockPos, WorldType, ids};
+    use glam::DVec3;
 
     #[test]
     fn f5_cycles_and_boom_clips_into_walls() {
@@ -98,11 +102,16 @@ mod tests {
             yaw: 0.0,
             pitch: 0.0,
         };
-        // Open air: the full 4-block boom, behind (-Z when facing +Z).
+        let mut boom = CameraBoom::default();
+        let back = CameraMode::ThirdPersonBack;
+        assert_eq!(boom.view(&world, fp, back, 0.).eye, eye);
+        // A flower has selection bounds but no camera collision.
+        world.set_block(BlockPos { x: 8, y: 100, z: 6 }, 330, 0);
+        assert_eq!(boom.view(&world, fp, back, 0.5).eye.z, 4.0);
         let v = camera_view(&world, fp, CameraMode::ThirdPersonBack);
-        assert!((v.eye.z - (eye.z - BOOM_DISTANCE)).abs() < 1e-6, "{v:?}");
+        assert!((v.eye.z - (eye.z - 4.5)).abs() < 1e-6, "{v:?}");
         let f = camera_view(&world, fp, CameraMode::ThirdPersonFront);
-        assert!((f.eye.z - (eye.z + BOOM_DISTANCE)).abs() < 1e-6);
+        assert!((f.eye.z - (eye.z + 4.5)).abs() < 1e-6);
         assert_eq!(f.yaw, 180.0);
         // A wall two blocks behind the eye shortens the boom.
         for y in 98..103 {
@@ -111,6 +120,8 @@ mod tests {
             }
         }
         let v = camera_view(&world, fp, CameraMode::ThirdPersonBack);
-        assert!(v.eye.z > 7.0 && v.eye.z < eye.z, "{v:?}");
+        assert_eq!(v.eye.z, 7.5);
+        assert_eq!(boom.view(&world, fp, back, 0.5).eye.z, 4.0);
+        assert_eq!(boom.view(&world, fp, back, 1.).eye.z, 7.5);
     }
 }

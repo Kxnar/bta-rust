@@ -1287,7 +1287,20 @@ pub(crate) fn raycast(
     })
 }
 
-pub(crate) fn raycast_colliders(
+/// Direction used by EntityCameraThirdPersonRear, including MathHelper rounding.
+pub fn camera_direction(yaw: f32, pitch: f32) -> DVec3 {
+    use crate::math::trig;
+    let yaw = yaw / 180. * std::f32::consts::PI;
+    let pitch = pitch / 180. * std::f32::consts::PI;
+    let horizontal = trig(pitch, true);
+    DVec3::new(
+        f64::from(-trig(yaw, false) * horizontal),
+        f64::from(-trig(pitch, false)),
+        f64::from(trig(yaw, true) * horizontal),
+    )
+}
+
+pub fn raycast_colliders(
     world: &World,
     origin: DVec3,
     direction: DVec3,
