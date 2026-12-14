@@ -44,10 +44,12 @@ for smoke tests.
 
 ## Releases
 
-Before a release, bump the workspace and launcher versions together in both
-Cargo manifests and lockfiles. Advance betas from `0.1.0-beta.1` to `0.1.0-beta.2`
-and so on. The workflow puts the version in the title and tags the same commit
-as `v<version>`. Keep the beta on GitHub Latest so existing launchers can see it.
+Public releases use **BTA Rust Beta 1 for BTA 8.0.1** and the Git tag
+`bta-8.0.1-beta.1`. The target comes from `BTA_TARGET_VERSION` in bta-core.
+The beta number comes from the Cargo prerelease suffix. The Cargo package
+version prefix is internal. For Beta 2, change `-beta.1` to `-beta.2` in both
+Cargo manifests and lockfiles. Keep the beta on GitHub Latest so existing
+launchers can see it.
 
 In GitHub Actions, open **Windows download → Run workflow** on main. Enter a short
 release title and player-facing changes in Markdown. Pushes run CI only. The

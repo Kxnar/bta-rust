@@ -24,7 +24,8 @@ jobs:
     if: github.repository == 'Kxnar/bta-rust' && github.ref == 'refs/heads/main'
     runs-on: windows-latest
     outputs:
-      version: ${{ steps.version.outputs.version }}
+      target: ${{ steps.version.outputs.target }}
+      beta: ${{ steps.version.outputs.beta }}
     env:
       BTA_BUILD: ${{ github.run_number }}
     steps:
@@ -36,14 +37,20 @@ jobs:
         id: version
         shell: python
         run: |
-          import os, tomllib
+          import os, re, tomllib
           from pathlib import Path
           version = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf8"))["workspace"]["package"]["version"]
           launcher = tomllib.loads(Path("launcher/Cargo.toml").read_text(encoding="utf8"))["package"]["version"]
           if launcher != version:
               raise SystemExit("Game and launcher versions must match")
+          core = Path("crates/bta-core/src/lib.rs").read_text(encoding="utf8")
+          target = re.search(r'(?m)^pub const BTA_TARGET_VERSION: &str = "(\d+\.\d+\.\d+)";', core)
+          beta = re.search(r'-beta\.([1-9]\d*)$', version)
+          if not target or not beta:
+              raise SystemExit("Expected a pinned BTA target and a -beta.N package version")
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
-              print(f"version=v{version}", file=output)
+              print(f"target={target[1]}", file=output)
+              print(f"beta={beta[1]}", file=output)
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-java@v4
         with:
@@ -84,7 +91,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          VERSION: ${{ needs.build.outputs.version }}
+          TARGET: ${{ needs.build.outputs.target }}
+          BETA: ${{ needs.build.outputs.beta }}
           TITLE: ${{ inputs.title }}
           CHANGES: ${{ inputs.changes }}
           COMMIT: ${{ github.sha }}
@@ -107,7 +115,8 @@ jobs:
             echo "::error::CI must pass on this commit before publishing."
             exit 1
           fi
-          # Reserve the semantic version. A retry may reuse it only for the same commit.
+          VERSION="bta-$TARGET-beta.$BETA"
+          # Reserve the public version. A retry may reuse it only for the same commit.
           if ! gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$VERSION" -f sha="$COMMIT" --silent; then
             test "$(gh api "repos/$GH_REPO/git/ref/tags/$VERSION" --jq .object.sha)" = "$COMMIT"
           fi
@@ -121,10 +130,10 @@ jobs:
 
           **Already installed?** Click **Check for updates**, then **Update now**.
 
-          **First time?** Run your own copy of [Better than Adventure! 8.0.1](https://www.betterthanadventure.net/installation-guide/) once in Prism Launcher. Open **BTA-Rust-Launcher.exe** and click **Play**.
+          **First time?** Run your own copy of [Better than Adventure! $TARGET](https://www.betterthanadventure.net/installation-guide/) once in Prism Launcher. Open **BTA-Rust-Launcher.exe** and click **Play**.
 
           This unofficial build is unsigned. Windows may show an unknown publisher warning.
           EOF
           gh release create "$tag" BTA-Rust-Launcher.exe 'BTA-Rust.exe#Compatibility download for older launchers' \
-            --target "$COMMIT" --title "BTA Rust $VERSION for Windows - $TITLE" \
+            --target "$COMMIT" --title "BTA Rust Beta $BETA for BTA $TARGET - $TITLE" \
             --notes-file notes.md --latest
