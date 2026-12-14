@@ -8,11 +8,17 @@ FORBIDDEN_EXTS = {
     ".jar", ".mcr", ".mca", ".dat", ".dat_old", ".ogg", ".wav", ".mus",
     ".zip", ".class", ".png", ".jpg", ".jpeg", ".tga",
 }
-# Rendered screenshots in the README.
+# Rendered screenshots in the README and launcher gallery.
 ALLOWED_PATHS = {
     "previews/forest.png",
     "previews/outback.png",
     "previews/winter.png",
+    "previews/sunset.png",
+    "previews/taiga.png",
+    "previews/desert.png",
+    "previews/marsh.png",
+    "previews/highlands.png",
+    "previews/canopy.png",
 }
 
 def main() -> int:

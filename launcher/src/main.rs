@@ -1,4 +1,7 @@
-#![windows_subsystem = "windows"]
+#![cfg_attr(windows, windows_subsystem = "windows")]
+
+#[cfg(target_os = "linux")]
+mod linux;
 
 mod game;
 mod prism;
@@ -18,7 +21,7 @@ use std::{
 
 const SITE: &str = "https://www.betterthanadventure.net/";
 const GUIDE: &str = "https://www.betterthanadventure.net/installation-guide/";
-const HELP: &str = "Run BTA 8.0.1 once in Prism Launcher, then click Play. To use a different copy, choose the Prism folder that contains your instances.";
+const HELP: &str = "Run BTA 8.0.1 once in Prism Launcher, then click Play. To find your Prism folder, open Folders → Launcher Root in Prism.";
 const GREEN: u32 = 0x5aa938;
 const LIGHT: u32 = 0x86c553;
 const DARK: u32 = 0x376921;
@@ -44,7 +47,7 @@ enum Panel {
 
 struct Launcher {
     focus: FocusHandle,
-    art: [Arc<Image>; 3],
+    art: Vec<Arc<Image>>,
     title: Option<Arc<Image>>,
     flower: Arc<Image>,
     slide: usize,
@@ -89,12 +92,33 @@ impl Launcher {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         window.focus(&focus);
+        // The game and Java run from the AppImage mount. Keep it alive while in use.
+        #[cfg(target_os = "linux")]
+        {
+            let launcher = cx.weak_entity();
+            window.on_window_should_close(cx, move |window, cx| {
+                if launcher
+                    .upgrade()
+                    .is_some_and(|ui| ui.read(cx).status.is_some())
+                {
+                    window.minimize_window();
+                    return false;
+                }
+                true
+            });
+        }
         let mut ui = Self {
             focus,
-            art: [
+            art: vec![
                 png(include_bytes!("../../previews/forest.png")),
+                png(include_bytes!("../../previews/taiga.png")),
+                png(include_bytes!("../../previews/desert.png")),
+                png(include_bytes!("../../previews/marsh.png")),
                 png(include_bytes!("../../previews/outback.png")),
+                png(include_bytes!("../../previews/highlands.png")),
                 png(include_bytes!("../../previews/winter.png")),
+                png(include_bytes!("../../previews/canopy.png")),
+                png(include_bytes!("../../previews/sunset.png")),
             ],
             title: None,
             flower: png(include_bytes!(concat!(env!("OUT_DIR"), "/flower.png"))),
@@ -212,12 +236,55 @@ impl Launcher {
         cx.notify();
     }
 
+    fn step(&mut self, forward: bool, cx: &mut Context<Self>) {
+        if self.panel.is_none() {
+            let count = self.art.len();
+            self.slide = (self.slide + if forward { 1 } else { count - 1 }) % count;
+            cx.notify();
+        }
+    }
+
+    fn side(&self, forward: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        // A large click target with a small pixel chevron at the outer edge.
+        div()
+            .id(if forward { "next" } else { "previous" })
+            .h_full()
+            .flex_1()
+            .flex()
+            .items_center()
+            .when(forward, |d| d.justify_end())
+            .px_4()
+            .cursor_pointer()
+            .opacity(0.72)
+            .hover(|s| s.opacity(1.0))
+            .on_click(cx.listener(move |ui, _, _, cx| ui.step(forward, cx)))
+            .child(
+                div()
+                    .bg(rgba(0x171419a8))
+                    .px_3()
+                    .py_4()
+                    .flex()
+                    .flex_col()
+                    .children((0_i32..7).map(|row| {
+                        let offset = (row - 3).abs();
+                        let x = if forward { 3 - offset } else { offset };
+                        div().w(px(15.)).h(px(3.)).child(
+                            div()
+                                .ml(px((x * 3) as f32))
+                                .w(px(6.))
+                                .h_full()
+                                .bg(rgb(0xffffff)),
+                        )
+                    })),
+            )
+    }
+
     fn key(&mut self, key: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
         match key.keystroke.key.as_str() {
             "escape" => self.panel = None,
             "enter" if self.panel.is_none() => self.play(None, cx),
-            "left" => self.slide = (self.slide + 2) % 3,
-            "right" => self.slide = (self.slide + 1) % 3,
+            "left" => return self.step(false, cx),
+            "right" => return self.step(true, cx),
             _ => return,
         }
         cx.notify();
@@ -226,6 +293,9 @@ impl Launcher {
     fn panel(&self, panel: Panel, cx: &mut Context<Self>) -> impl IntoElement {
         let message = match panel {
             Panel::Setup(s) | Panel::Error(s) => s,
+            Panel::Update if self.available.is_some() => {
+                "Couldn’t install the update. Keep the launcher in a folder you can write to, or download the new version."
+            }
             Panel::Update => {
                 "Couldn’t reach the latest version. Try again later or download it directly."
             }
@@ -233,7 +303,8 @@ impl Launcher {
         let actions = div()
             .flex()
             .items_center()
-            .gap_5()
+            .gap_x_4()
+            .flex_wrap()
             .when(matches!(panel, Panel::Setup(_)), |d| {
                 d.child(
                     link("Choose Prism folder…").on_click(cx.listener(|ui, _, _, cx| {
@@ -257,12 +328,12 @@ impl Launcher {
                 .child(link("Installation guide").on_click(|_, _, cx| cx.open_url(GUIDE)))
             })
             .when(matches!(panel, Panel::Update), |d| {
-                d.child(link("Download").on_click(|_, _, cx| cx.open_url(update::DOWNLOAD)))
+                d.child(link("Download").on_click(|_, _, cx| cx.open_url(&update::download())))
             })
             .when(matches!(panel, Panel::Error(_)), |d| {
                 d.child(link("Open logs").on_click(|_, _, cx| {
                     if let Ok(dir) = game::home() {
-                        cx.reveal_path(&dir.join("game.log"));
+                        cx.reveal_path(&dir);
                     }
                 }))
             })
@@ -270,6 +341,29 @@ impl Launcher {
                 ui.panel = None;
                 cx.notify();
             })));
+        let content = div()
+            .w(px(590.))
+            .p_5()
+            .bg(rgb(0x29282a))
+            .border_t_4()
+            .border_color(rgb(GREEN))
+            .flex()
+            .flex_col()
+            .gap_3()
+            .text_size(px(16.))
+            .child(message)
+            .child(actions);
+        #[cfg(target_os = "linux")]
+        let content = content.when(matches!(panel, Panel::Setup(_)) && linux::appimage().is_ok(), |d| {
+            d.child(link("Add to applications menu").on_click(cx.listener(|ui, _, _, cx| {
+                let message = match linux::add_shortcut() {
+                    Ok(()) => "Added BTA Rust to Applications. Keep this AppImage here so the shortcut keeps working.",
+                    Err(_) => "Couldn’t add the shortcut. Check that your applications folder is writable and try again.",
+                };
+                ui.panel = Some(Panel::Setup(message));
+                cx.notify();
+            })))
+        });
         div()
             .absolute()
             .inset_0()
@@ -277,20 +371,7 @@ impl Launcher {
             .items_center()
             .justify_center()
             .bg(rgba(0x12101699))
-            .child(
-                div()
-                    .w(px(570.))
-                    .p_6()
-                    .bg(rgb(0x29282a))
-                    .border_t_4()
-                    .border_color(rgb(GREEN))
-                    .flex()
-                    .flex_col()
-                    .gap_4()
-                    .text_size(px(17.))
-                    .child(message)
-                    .child(actions),
-            )
+            .child(content)
     }
 }
 
@@ -389,19 +470,26 @@ impl Render for Launcher {
                     })
                     .child(div().h(relative(0.12))),
             )
-            .child(
-                div()
-                    .absolute()
-                    .bottom_4()
-                    .w_full()
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .flex()
-                            .bg(rgba(0x171419a8))
-                            .px_1()
-                            .children((0..3).map(|i| {
+            .when(self.panel.is_none(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .inset_0()
+                        .flex()
+                        .child(self.side(false, cx))
+                        .child(self.side(true, cx)),
+                )
+            })
+            .when(self.panel.is_none(), |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .bottom_4()
+                        .w_full()
+                        .flex()
+                        .justify_center()
+                        .child(div().flex().bg(rgba(0x171419a8)).px_1().children(
+                            (0..self.art.len()).map(|i| {
                                 div()
                                     .id(("scene", i))
                                     .p_2()
@@ -416,9 +504,10 @@ impl Render for Launcher {
                                         ui.slide = i;
                                         cx.notify();
                                     }))
-                            })),
-                    ),
-            )
+                            }),
+                        )),
+                )
+            })
             .when_some(self.panel, |d, p| d.child(self.panel(p, cx)));
         let busy = self.status.is_some();
         let play = bevel()
@@ -464,8 +553,16 @@ impl Render for Launcher {
             .child(
                 div()
                     .flex_1()
-                    .font_weight(FontWeight::BOLD)
-                    .child("BTA 8.0.1"),
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(div().font_weight(FontWeight::BOLD).child("BTA Rust"))
+                    .child(
+                        div()
+                            .text_size(px(14.))
+                            .text_color(rgb(0xc5c2c8))
+                            .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+                    ),
             )
             .child(play)
             .child(
@@ -481,7 +578,11 @@ impl Render for Launcher {
             .size_full()
             .flex()
             .flex_col()
-            .font_family("Segoe UI")
+            .font_family(if cfg!(windows) {
+                "Segoe UI"
+            } else {
+                "Noto Sans"
+            })
             .text_size(px(16.))
             .text_color(rgb(0xffffff))
             .bg(rgb(0x29282a))
@@ -492,6 +593,14 @@ impl Render for Launcher {
 }
 
 fn main() {
+    #[cfg(target_os = "linux")]
+    if std::env::args_os()
+        .nth(1)
+        .is_some_and(|arg| arg == "--version")
+    {
+        println!("BTA Rust v{}", env!("CARGO_PKG_VERSION"));
+        return;
+    }
     Application::new().run(|cx: &mut App| {
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {
@@ -501,6 +610,8 @@ fn main() {
         .detach();
         let bounds = Bounds::centered(None, size(px(900.), px(575.)), cx);
         let options = WindowOptions {
+            #[cfg(target_os = "linux")]
+            app_id: Some("bta-rust".into()),
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(680.), px(460.))),
             titlebar: Some(TitlebarOptions {

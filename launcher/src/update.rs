@@ -9,8 +9,13 @@ use std::{
     time::Duration,
 };
 
-pub(super) const DOWNLOAD: &str =
-    "https://github.com/Kxnar/bta-rust/releases/latest/download/BTA-Rust-Launcher.exe";
+#[cfg(windows)]
+const ASSET: &str = "BTA-Rust-Launcher.exe";
+#[cfg(target_os = "linux")]
+const ASSET: &str = "BTA-Rust-Launcher.AppImage";
+pub(super) fn download() -> String {
+    format!("https://github.com/Kxnar/bta-rust/releases/latest/download/{ASSET}")
+}
 const API: &str = "https://api.github.com/repos/Kxnar/bta-rust/releases/latest";
 const MAX: u64 = 256 * 1024 * 1024;
 
@@ -82,8 +87,8 @@ fn parse(data: &Value, installed: Version) -> Result<Option<Release>> {
         .as_array()
         .context("missing assets")?
         .iter()
-        .find(|a| a["name"] == "BTA-Rust-Launcher.exe")
-        .context("missing Windows build")?;
+        .find(|a| a["name"] == ASSET)
+        .context("missing platform build")?;
     let bytes = asset["size"]
         .as_u64()
         .filter(|s| (1..=MAX).contains(s))
@@ -156,11 +161,14 @@ fn receive(
 pub(super) fn install(release: Release, events: &Sender<Event>) -> Result<()> {
     // Pin the version as well as the digest. "Latest" may change mid-download.
     let url = format!(
-        "https://github.com/Kxnar/bta-rust/releases/download/{}/BTA-Rust-Launcher.exe",
+        "https://github.com/Kxnar/bta-rust/releases/download/{}/{ASSET}",
         release.tag
     );
     let mut response = agent(300).get(url).call()?;
+    #[cfg(windows)]
     let exe = std::env::current_exe()?;
+    #[cfg(target_os = "linux")]
+    let exe = super::linux::appimage()?;
     let mut staged = tempfile::NamedTempFile::new_in(exe.parent().context("executable folder")?)?;
     receive(
         response.body_mut().as_reader(),
@@ -170,9 +178,20 @@ pub(super) fn install(release: Release, events: &Sender<Event>) -> Result<()> {
             let _ = events.send(Event::Progress(n));
         },
     )?;
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        staged
+            .as_file()
+            .set_permissions(std::fs::Permissions::from_mode(0o755))?;
+    }
     staged.as_file().sync_all()?;
     let staged = staged.into_temp_path();
+    #[cfg(windows)]
     self_replace::self_replace(&staged)?;
+    // Replace the outer AppImage atomically, never its read-only mounted AppRun.
+    #[cfg(target_os = "linux")]
+    staged.persist(&exe)?;
     Command::new(exe).spawn()?;
     Ok(())
 }
@@ -181,9 +200,9 @@ pub(super) fn install(release: Release, events: &Sender<Event>) -> Result<()> {
 mod tests {
     use super::*;
     #[test]
-    fn only_take_newer_complete_windows_releases() {
+    fn only_take_newer_complete_platform_releases() {
         let mut data = serde_json::json!({"tag_name":"v8.0.1-b3","assets":[{
-            "name":"BTA-Rust-Launcher.exe","size":3,"digest":format!("sha256:{:x}",Sha256::digest(b"abc"))
+            "name":ASSET,"size":3,"digest":format!("sha256:{:x}",Sha256::digest(b"abc"))
         }]});
         for v in ["8.0.1-b3", "8.0.1-b4", "8.0.2-b1"] {
             assert!(
@@ -202,6 +221,9 @@ mod tests {
         let mut dst = Vec::new();
         receive(&b"abc"[..], &mut dst, &rel, |_| {}).unwrap();
         assert_eq!(dst, b"abc");
+        data["assets"][0]["name"] = "other-platform".into();
+        assert!(parse(&data, Version::parse_str("8.0.1-b1").unwrap()).is_err());
+        data["assets"][0]["name"] = ASSET.into();
         data["assets"][0]["digest"] = Value::Null;
         assert!(parse(&data, Version::parse_str("8.0.1-b1").unwrap()).is_err());
         for bad in ["v8.0.1-b0", "v8.0.1-b../", "windows-10", "8.0.1-b3"] {

@@ -1,5 +1,5 @@
 use image::{Rgba, RgbaImage, imageops::FilterType};
-use std::{env, fs, path::PathBuf};
+use std::{env, path::PathBuf};
 
 fn blossom() -> RgbaImage {
     let mut art = RgbaImage::new(16, 16);
@@ -40,10 +40,30 @@ fn blossom() -> RgbaImage {
 }
 
 fn main() {
-    static_vcruntime::metabuild();
     println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-env-changed=BTA_PAYLOAD");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
+    let icon = blossom();
+    icon.save(out.join("flower.png")).unwrap();
+    println!("cargo:rerun-if-env-changed=BTA_LINUX_ICON");
+    if let Some(path) = env::var_os("BTA_LINUX_ICON") {
+        icon.save(path).unwrap();
+    }
+    if env::var("CARGO_CFG_TARGET_OS").unwrap() == "linux" {
+        // Include the X11 keyboard bridge and its transitive dependency without
+        // setting LD_LIBRARY_PATH for the game, Java or the player's browser.
+        println!("cargo:rustc-link-arg=-Wl,--disable-new-dtags,-rpath,$ORIGIN/lib");
+    }
+    #[cfg(windows)]
+    if env::var("CARGO_CFG_TARGET_OS").unwrap() == "windows" {
+        windows_resources(out, icon);
+    }
+}
+
+#[cfg(windows)]
+fn windows_resources(out: PathBuf, icon: RgbaImage) {
+    use std::fs;
+    static_vcruntime::metabuild();
+    println!("cargo:rerun-if-env-changed=BTA_PAYLOAD");
     let payload = match env::var_os("BTA_PAYLOAD") {
         Some(p) => {
             let file = PathBuf::from(p);
@@ -58,8 +78,6 @@ fn main() {
     };
     println!("cargo:rustc-env=GAME_ZIP={}", payload.display());
 
-    let icon = blossom();
-    icon.save(out.join("flower.png")).unwrap();
     icon.save(out.join("flower.ico")).unwrap();
     let rc = out.join("app.rc");
     fs::write(

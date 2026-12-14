@@ -1,8 +1,9 @@
-# Building the Windows launcher
+# Building the Windows and Linux launchers
 
-The Windows x64 launcher is a separate GPUI workspace. The main game workspace and
-its Linux builds don't need GPUI. Build on Windows with stable Rust (MSVC), the
-Windows SDK including fxc.exe, Python 3 and a JDK 21 with JAVA_HOME set.
+The launcher has its own GPUI workspace. Build on the target OS with stable
+Rust, Python 3 and a JDK 21 with JAVA_HOME set. Windows x64 requires MSVC and
+the Windows SDK with fxc.exe. On Ubuntu x86-64 install the build dependencies
+listed in the [Linux job](../.github/workflows/windows.yml).
 
 From the repository root, run
 
@@ -11,18 +12,20 @@ cargo test --manifest-path launcher/Cargo.toml --release --locked
 python launcher/package.py
 ```
 
-Give players only `target/windows/BTA-Rust-Launcher.exe`. A plain Cargo launcher build
-is for UI work and tests and has no game embedded. The package script uses jlink
-to include the Java tools, modules and legal notices. It packages only that runtime,
-the Rust client and the repository licenses. The launcher embeds the same three
-screenshots as the project README. On first use it loads the original header logo
+Use `python3` on Linux. Give players only `target/windows/BTA-Rust-Launcher.exe`
+or `target/linux/BTA-Rust-Launcher.AppImage`. A plain Cargo build is for UI work
+and tests. The package script includes the game and uses jlink to bundle the Java
+tools, modules and legal notices. The Linux build verifies the pinned AppImage
+runtime and includes the X11 keyboard bridge. Both launchers embed nine landscapes.
+On first use the launcher loads the original header logo
 from the BTA website and caches it locally after checking the file's SHA-256.
 If unavailable, the landscape alone is displayed.
 
 ## Player files
 
-The launcher checks the saved location, Prism's usual data folder, nearby portable
-copies, common installation paths and Windows registry entries. If those fail,
+The launcher checks the saved location, Prism's usual data folder and nearby portable
+copies. Linux also checks the [Flatpak data folder](https://prismlauncher.org/wiki/getting-started/data-location/).
+Windows checks common installation paths and registry entries. If those fail,
 it checks Prism shortcuts on the desktop and Start menu, running Prism processes
 (including `-d` and `--dir`), then the client file in Downloads. It skips whole-drive
 searches and never reads Prism account files. Only the pinned 8.0.1 SHA-256 is accepted.
@@ -34,8 +37,14 @@ choice triggers discovery again. The launcher passes the selected data directory
 to both child processes through `BTA_PRISM_ROOT` so sounds and worlds come from
 the same installation. Each nonstandard root gets a separate prepared cache.
 
-Extracted binaries, preparation cache and logs live under %LOCALAPPDATA%\BTA Rust.
-The client continues to use %APPDATA%\bta-rust for saves and configuration.
+On Windows, extracted binaries, preparation cache and logs live under %LOCALAPPDATA%\BTA Rust.
+The Windows client continues to use %APPDATA%\bta-rust for saves and configuration.
+On Linux the launcher stores logs, cache and the saved choice under
+`$XDG_DATA_HOME/BTA Rust` (normally `~/.local/share/BTA Rust`). The game and
+Java run from the AppImage. Closing the launcher during play minimises it so the
+mount stays available. The optional applications menu entry points to the current
+AppImage. Run **Help → Add to applications menu** again after moving it.
+
 When testing, start the packaged executable from a writable folder with spaces,
 check Help, switch backgrounds, check updates and use Play twice. On a clean
 profile check the missing installation prompt before adding Prism. Verify the
@@ -51,14 +60,14 @@ and lockfiles use the matching SemVer version (`8.0.1-b2`). For the next beta,
 bump `-b2` to `-b3` in both manifests and lockfiles. Keep the newest beta on
 GitHub Latest so existing launchers can see it.
 
-In GitHub Actions, open **Windows download → Run workflow** on main. Enter a short
+In GitHub Actions, open **Windows and Linux downloads → Run workflow** on main. Enter a short
 release title and player-facing changes in Markdown. Pushes run CI only. The
-read-only Windows job builds and tests the package. The publish job requires
+read-only Windows and Linux jobs build and test both packages. The publish job requires
 successful push CI for the selected commit and skips it if main has moved on.
 
 The launcher checks the public GitHub latest release when opened. Play works
-offline. Only a newer `vX.Y.Z-bN` tag with the expected `BTA-Rust-Launcher.exe`
-asset, byte count and GitHub SHA-256 digest can be installed. The download uses
+offline. Only a newer `vX.Y.Z-bN` tag with the matching platform asset,
+byte count and GitHub SHA-256 digest can be installed. The download uses
 that exact tag, even if a later version ships during the download. GitHub and
 the release workflow are trusted. A checksum isn't an independent publisher
 signature. The current build is unsigned. To roll back a bad release, revert the

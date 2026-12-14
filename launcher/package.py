@@ -1,5 +1,9 @@
-"""Build the single Windows download from locked Rust sources and a JDK 21."""
+"""Build the Windows executable or Linux AppImage from locked Rust sources and a JDK 21."""
+import hashlib
 import os
+import platform
+import sys
+import urllib.request
 from pathlib import Path
 import shutil
 import subprocess
@@ -7,7 +11,8 @@ import tempfile
 import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
-OUT = ROOT / "target" / "windows"
+LINUX = sys.platform == "linux"
+OUT = ROOT / "target" / ("linux" if LINUX else "windows")
 LAUNCHER = ROOT / "launcher"
 
 
@@ -15,7 +20,50 @@ def run(*args, **kwargs):
     subprocess.run(args, cwd=ROOT, check=True, **kwargs)
 
 
+def build_launcher(**env):
+    run("cargo", "build", "--manifest-path", LAUNCHER / "Cargo.toml", "--release",
+        "--locked", env=dict(os.environ, **env))
+
+
+def appimage(app):
+    # A type 2 AppImage is the runtime followed by a SquashFS filesystem.
+    # Pin the static runtime so users don't need a separate libfuse2 install.
+    url = "https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64"
+    digest = "2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
+    with urllib.request.urlopen(url, timeout=60) as response:
+        runtime = response.read()
+    if hashlib.sha256(runtime).hexdigest() != digest:
+        raise RuntimeError("Unexpected AppImage runtime checksum")
+    build_launcher(BTA_LINUX_ICON=str(app / "bta-rust.png"))
+    shutil.copy2(LAUNCHER / "target/release/bta-launcher", app / "AppRun")
+    shutil.copy2(ROOT / "target/release/bta-rust", app / "bta-rust")
+    shutil.copy2(LAUNCHER / "bta-rust.desktop", app)
+    (app / ".DirIcon").symlink_to("bta-rust.png")
+    for name in ("LICENSE-MIT", "LICENSE-APACHE"):
+        shutil.copy2(ROOT / name, app)
+    run("desktop-file-validate", app / "bta-rust.desktop")
+    # The keyboard bridge isn't installed on every Wayland desktop.
+    lib = app / "lib"
+    lib.mkdir()
+    for soname, package in [("libxkbcommon-x11.so.0", "libxkbcommon-x11-0"),
+                            ("libxcb-xkb.so.1", "libxcb-xkb1")]:
+        shutil.copy2(Path("/usr/lib/x86_64-linux-gnu") / soname, lib)
+        shutil.copy2(Path("/usr/share/doc") / package / "copyright", lib / (package + ".copyright"))
+    output = OUT / "BTA-Rust-Launcher.AppImage"
+    with tempfile.TemporaryDirectory(dir=OUT) as work:
+        image = Path(work) / output.name
+        run("mksquashfs", app, image, "-noappend", "-all-root", "-comp", "zstd",
+            "-offset", str(len(runtime)), "-no-progress")
+        with image.open("r+b") as stream:
+            stream.write(runtime)
+        image.chmod(0o755)
+        image.replace(output)
+    return output
+
+
 def main():
+    if sys.platform not in ("linux", "win32") or platform.machine().lower() not in ("amd64", "x86_64"):
+        raise SystemExit("Build on x86-64 Linux or Windows")
     OUT.mkdir(parents=True, exist_ok=True)
     jdk = Path(os.environ["JAVA_HOME"])
     # Rust embeds paths in diagnostic strings, including the builder's username.
@@ -28,10 +76,14 @@ def main():
     payload = OUT / "game.zip"
     with tempfile.TemporaryDirectory(dir=OUT) as work:
         java = Path(work) / "runtime"
-        run(jdk / "bin/jlink.exe", "--add-modules",
+        run(jdk / ("bin/jlink" if LINUX else "bin/jlink.exe"), "--add-modules",
             "jdk.compiler,jdk.zipfs,jdk.unsupported,java.desktop,java.management,"
             "java.naming,java.sql,java.instrument,jdk.crypto.ec,jdk.management",
             "--strip-debug", "--no-header-files", "--no-man-pages", "--output", java)
+        if LINUX:
+            image = appimage(Path(work))
+            print(f"{image} ({image.stat().st_size / 1024 ** 2:.1f} MiB)")
+            return
         with zipfile.ZipFile(payload, "w", zipfile.ZIP_DEFLATED) as archive:
             archive.write(ROOT / "target/release/bta-rust.exe", "bta-rust.exe")
             # The client also needs the VC runtime on a clean Windows installation.
@@ -41,9 +93,7 @@ def main():
             for path in sorted(java.rglob("*")):
                 if path.is_file():
                     archive.write(path, path.relative_to(work))
-    env = dict(os.environ, BTA_PAYLOAD=str(payload))
-    run("cargo", "build", "--manifest-path", LAUNCHER / "Cargo.toml", "--release",
-        "--locked", env=env)
+    build_launcher(BTA_PAYLOAD=str(payload))
     exe = OUT / "BTA-Rust-Launcher.exe"
     shutil.copyfile(LAUNCHER / "target/release/bta-launcher.exe", exe)
     print(f"{exe} ({exe.stat().st_size / 1024 ** 2:.1f} MiB)")

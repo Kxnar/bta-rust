@@ -101,9 +101,8 @@ impl Default for DiscoveryConfig {
 }
 
 pub fn default_prism_root() -> Option<PathBuf> {
-    // The Windows launcher may have found a portable installation. Both the
+    // The launcher may have found a portable or Flatpak installation. Both the
     // preparer and the in-game world picker must use that same data directory.
-    #[cfg(windows)]
     if let Some(root) = std::env::var_os("BTA_PRISM_ROOT").map(PathBuf::from)
         && root.is_absolute()
         && root.is_dir()

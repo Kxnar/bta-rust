@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=BTA Rust
+Exec=AppRun
+Icon=bta-rust
+Terminal=false
+Categories=Game;

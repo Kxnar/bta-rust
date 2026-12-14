@@ -7,24 +7,31 @@ license = "MIT OR Apache-2.0"
 [workspace]
 
 [dependencies]
-gpui = { version = "0.2.2", default-features = false, features = ["windows-manifest"] }
 anyhow = "1"
 sha2 = "0.10"
 serde_json = "1"
 dirs = "6"
+ureq = "3"
+rfd = "0.15"
+tempfile = "3"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["wayland", "x11"] }
+
+[target.'cfg(windows)'.dependencies]
+gpui = { version = "0.2.2", default-features = false, features = ["windows-manifest"] }
 serde = { version = "1", features = ["derive"] }
 windows = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Com", "Win32_UI_Shell", "Win32_Storage_FileSystem"] }
 windows-registry = "0.5"
 wmi = { version = "0.16", default-features = false }
-ureq = "3"
-rfd = "0.15"
 self-replace = "1"
-tempfile = "3"
 zip = { version = "4", default-features = false, features = ["deflate"] }
 
 [build-dependencies]
-static_vcruntime = "3"
 image = { version = "0.25", default-features = false, features = ["png", "ico"] }
+
+[target.'cfg(windows)'.build-dependencies]
+static_vcruntime = "3"
 embed-resource = "3"
 
 [profile.release]

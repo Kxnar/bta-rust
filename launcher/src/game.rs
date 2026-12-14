@@ -2,8 +2,7 @@ use anyhow::{Context, Result, ensure};
 use sha2::{Digest, Sha256};
 use std::{
     fs::{self, File},
-    io::{self, Cursor},
-    os::windows::process::CommandExt,
+    io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::mpsc::Sender,
@@ -11,12 +10,16 @@ use std::{
 
 use super::{Event, prism};
 
+#[cfg(windows)]
+use std::{io::Cursor, os::windows::process::CommandExt};
+
 const SHA: &str = "389f042bfd5c02f2bb282303a679a2371e6d6d8c80c6d7afec0a9f48c749b982";
+#[cfg(windows)]
 const GAME: &[u8] = include_bytes!(env!("GAME_ZIP"));
 
 pub(super) fn home() -> Result<PathBuf> {
     let dir = dirs::data_local_dir()
-        .context("LocalAppData")?
+        .context("user data folder")?
         .join("BTA Rust");
     fs::create_dir_all(&dir)?;
     Ok(dir)
@@ -30,6 +33,7 @@ fn valid(path: &Path) -> bool {
     io::copy(&mut file, &mut hash).is_ok() && format!("{:x}", hash.finalize()) == SHA
 }
 
+#[cfg(windows)]
 fn unpack(home: &Path, payload: &[u8]) -> Result<PathBuf> {
     let key = format!("{:x}", Sha256::digest(payload));
     let builds = home.join("versions");
@@ -66,7 +70,9 @@ fn unpack(home: &Path, payload: &[u8]) -> Result<PathBuf> {
 }
 
 fn game(dir: &Path, home: &Path, source: &prism::Client) -> Result<Command> {
-    let mut command = Command::new(dir.join("bta-rust.exe"));
+    let mut command = Command::new(dir.join(format!("bta-rust{}", std::env::consts::EXE_SUFFIX)));
+    #[cfg(windows)]
+    command.creation_flags(0x0800_0000);
     let mut cache = home.join("cache");
     if let Some(root) = &source.root {
         command.env("BTA_PRISM_ROOT", root);
@@ -80,7 +86,6 @@ fn game(dir: &Path, home: &Path, source: &prism::Client) -> Result<Command> {
     let log = File::create(home.join("game.log"))?;
     command
         .current_dir(home)
-        .creation_flags(0x0800_0000)
         .env("JAVA_HOME", dir.join("runtime"))
         .env("XDG_CACHE_HOME", cache)
         .stdin(Stdio::null())
@@ -108,7 +113,18 @@ pub(super) fn play(selected: Option<PathBuf>, events: &Sender<Event>) -> Result<
         }))?;
         return Ok(());
     };
+    #[cfg(windows)]
     let dir = unpack(&root, GAME)?;
+    // AppRun, the game and jlink runtime live together in the mounted AppImage.
+    #[cfg(target_os = "linux")]
+    let dir = {
+        let exe = std::env::current_exe()?;
+        let dir = exe.parent().context("AppImage directory")?;
+        for file in ["bta-rust", "runtime/bin/java", "runtime/bin/javac"] {
+            ensure!(dir.join(file).is_file(), "missing {file}");
+        }
+        dir.to_owned()
+    };
     events.send(Event::Status("Getting ready…"))?;
     let prepared = game(&dir, &root, &source)?
         .arg("prepare")
@@ -144,6 +160,7 @@ mod tests {
         let file = root.path().join("bta.jar");
         fs::write(&file, b"untrusted").unwrap();
         assert!(!valid(&file));
+        #[cfg(windows)]
         assert!(unpack(root.path(), b"broken").is_err());
         assert!(!root.path().join("last-build").exists());
     }
