@@ -2,6 +2,43 @@ use super::*;
 
 #[test]
 fn player_bounds_movement_and_climbing() {
+    // PLAYER-14: Mob.moveEntityWithHeading on every SKATEABLE floor.
+    for floor in [ICE, PERMAICE, 823] {
+        let mut w = flat();
+        w.set_block(p(8, 6, 8), floor, 0);
+        let mut skater = Player::new(DVec3::new(8.5, 7., 8.5));
+        skater.armor[3] = Some(ItemStack::new(ICE_SKATES, 1));
+        skater.velocity.z = 0.1;
+        skater.tick(
+            &w,
+            &InputFrame {
+                strafe: 1.,
+                ..Default::default()
+            },
+        );
+        assert!(skater.is_skating());
+        assert_eq!(skater.velocity.z, 0.1 * 0.99);
+        skater.tick(
+            &w,
+            &InputFrame {
+                strafe: -1.,
+                ..Default::default()
+            },
+        );
+        assert_eq!(skater.velocity.z, 0.1 * 0.99 * 0.99 + f64::from(0.025f32));
+        let speed = skater.velocity.z;
+        // Rubyglass is 1/64 below the cell top. Start the braking sample
+        // above it so floor(minY) - 1 still selects the tagged block.
+        skater.position.y = 7.;
+        skater.tick(
+            &w,
+            &InputFrame {
+                sneak: true,
+                ..Default::default()
+            },
+        );
+        assert_eq!(skater.velocity.z, speed * 0.99 * 0.8);
+    }
     {
         let mut sim = Sim::new(flat()).unwrap();
         let pos = DVec3::new(8.5, 7., 8.5);
