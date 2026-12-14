@@ -143,6 +143,30 @@ impl Sim {
         }
     }
 
+    pub(super) fn flaming_arrow_hit(&mut self, hit: RaycastHit) {
+        let p = hit.pos;
+        match self.world.block(p) {
+            BRAZIER => {
+                self.world.set_block(p, BRAZIER_LIT, 0);
+            }
+            580 => self.ignite_tnt(p, false),
+            EMBER => self.explode_ember(p),
+            ICE => {
+                self.world.set_block(p, FLUID_WATER_STILL, 0);
+            }
+            id => {
+                let adj = p.offset(hit.face);
+                if self.world.block(adj) == AIR {
+                    let fire = if self.infinite_fire_fuel(id, FIRE_SULFURIC) {
+                        FIRE_SULFURIC
+                    } else {
+                        FIRE
+                    };
+                    self.world.set_block(adj, fire, 0);
+                }
+            }
+        }
+    }
     fn explode_ember(&mut self, pos: BlockPos) {
         self.world.set_block(pos, AIR, 0);
         // BlockLogicEmber: no exploder, flaming.

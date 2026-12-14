@@ -16,6 +16,39 @@ impl Entity<WorldEntityKind> {
         i32::from(self.original.get("BtaRustGravel") == Some(&Tag::Byte(1)))
     }
 
+    pub(super) fn recover_arrow(
+        &mut self,
+        reach: Aabb,
+        inv: &mut crate::Inventory,
+        reg: &RegistryBundle,
+        effects: &mut TickEffects,
+    ) -> bool {
+        let ammo = match self.state.kind {
+            WorldEntityKind::Arrow => 16390,
+            WorldEntityKind::GoldenArrow => 16507,
+            _ => return false,
+        };
+        if self.original.get("inGround") != Some(&Tag::Byte(1))
+            || self.original.get("player") != Some(&Tag::Byte(1))
+            || matches!(self.original.get("shake"),Some(Tag::Byte(n)) if *n!=0)
+            || !reach.intersects(&self.ext_bounds())
+        {
+            return false;
+        }
+        let stack = crate::ItemStack::new(ammo, 1);
+        if inv.insert(stack, reg) != 0 {
+            return false;
+        }
+        effects.pickups.push(stack);
+        effects.sounds.push(EntitySound {
+            key: "item.pickup",
+            position: self.state.position,
+            volume: 1.,
+            pitch: ((self.rng.next_float() - self.rng.next_float()) * 0.7 + 1.) * 4.,
+        });
+        true
+    }
+
     fn arrow_impact_sound(&mut self, position: DVec3) -> EntitySound {
         EntitySound {
             key: "random.drr",
@@ -73,9 +106,38 @@ pub(super) fn tick_projectile(
             *shake = shake.saturating_sub(1).max(0);
         }
         if e.original.get("inGround") == Some(&Tag::Byte(1)) {
-            e.age = e.age.saturating_add(1);
-            return e.age < 1200;
+            let coord = |old: &str, new: &str| match (e.original.get(old), e.original.get(new)) {
+                (Some(Tag::Short(v)), _) => Some(i32::from(*v)),
+                (_, Some(Tag::Int(v))) => Some(*v),
+                _ => None,
+            };
+            if let (Some(x), Some(y), Some(z)) = (
+                coord("xTile", "tilePosX"),
+                coord("yTile", "tilePosY"),
+                coord("zTile", "tilePosZ"),
+            ) {
+                let tile = BlockPos { x, y, z };
+                let unchanged = matches!(e.original.get("inTile"),Some(Tag::Short(v)) if *v as u16 & 0x3fff == world.block(tile))
+                    && matches!(e.original.get("inData"),Some(Tag::Byte(v)) if *v as u8 == world.meta(tile));
+                if !unchanged {
+                    e.original.insert("inGround".into(), Tag::Byte(0));
+                    for axis in 0..3 {
+                        e.velocity[axis] *= f64::from(e.rng.next_float()) * 0.2;
+                    }
+                    e.age = 0;
+                    return true;
+                }
+                e.age = e.age.saturating_add(1);
+                return e.age < 1200;
+            }
         }
+    }
+    // Entity.baseTick checks the inset body before tracing this tick's path.
+    let (wet, current) = crate::player::liquid::water_contact(world, e.ext_bounds(), true);
+    e.velocity += current;
+    if wet {
+        e.fall_distance = 0.;
+        e.fire = 0;
     }
     let owner_mob = |owner: Option<u64>| {
         let id = owner?;
@@ -104,7 +166,7 @@ pub(super) fn tick_projectile(
         *fuse -= 1;
     }
     let speed = e.velocity.length();
-    let block = if arrow {
+    let mut block = if arrow {
         physics::raycast_colliders(world, p, e.velocity, speed)
     } else {
         physics::raycast_block(world, p, e.velocity, speed)
@@ -117,23 +179,28 @@ pub(super) fn tick_projectile(
     };
     e.age = e.age.saturating_add(1);
     let clip = |mut bounds: Aabb| {
-        if arrow {
-            let margin = f64::from(0.3f32);
-            bounds.min_x -= margin;
-            bounds.min_y -= margin;
-            bounds.min_z -= margin;
-            bounds.max_x += margin;
-            bounds.max_y += margin;
-            bounds.max_z += margin;
-        }
+        let margin = f64::from(0.3f32);
+        bounds.min_x -= margin;
+        bounds.min_y -= margin;
+        bounds.min_z -= margin;
+        bounds.max_x += margin;
+        bounds.max_y += margin;
+        bounds.max_z += margin;
         physics::ray_box(p, dir, bounds, reach).map(|hit| hit.0)
     };
+    let grace = kind == Fireball && e.age <= 5;
+    if grace {
+        block = None;
+    }
     let actor = targets
         .iter()
-        .filter(|(id, _, _)| Some(*id) != owner || e.age >= 5)
+        .filter(|(id, _, _)| !grace && (Some(*id) != owner || e.age >= 5))
         .filter_map(|(id, k, b)| Some((clip(*b)?, *id, *k)))
         .min_by(|a, b| a.0.total_cmp(&b.0));
-    let player_hit = (!player.creative() && !player.dead && (owner != Some(0) || e.age >= 5))
+    let player_hit = (!grace
+        && player.gamemode.can_interact()
+        && !player.dead
+        && (owner != Some(0) || e.age >= 5))
         .then(|| clip(player.bounds()))
         .flatten();
     let damage = match kind {
@@ -144,59 +211,88 @@ pub(super) fn tick_projectile(
         Snowball => e.snowball_damage(),
         _ => 0,
     };
-    let strike =
-        if let Some(distance) = player_hit.filter(|d| actor.is_none_or(|(a, _, _)| *d <= a)) {
-            let before = player.health;
-            // ProjectileArrow passes the owner to hurt, or itself if ownerless.
-            let by = match owner {
-                Some(0) => Some(Assailant::player(player.position)),
-                // Java keeps the reference to a shooter that has left the world.
-                Some(_) => owner_mob(owner)
-                    .or_else(|| arrow.then(|| Assailant::mob(MobSpecies::Skeleton, p))),
-                None => arrow.then(|| Assailant {
-                    key: kind.key(),
-                    at: p,
-                    scaled: true,
-                }),
-            };
-            let accepted = player.hurt(world.difficulty, damage, DamageType::Combat, by);
-            if arrow && accepted {
-                effects.sounds.push(e.arrow_impact_sound(p));
+    // ProjectileCannonball.onHit only responds to a tile. An entity
+    // intercepting the segment supersedes the tile for this tick.
+    let strike = if kind == Cannonball && !bouncy && (actor.is_some() || player_hit.is_some()) {
+        block = None;
+        None
+    } else if let Some(distance) = player_hit.filter(|d| actor.is_none_or(|(a, _, _)| *d <= a)) {
+        let before = player.health;
+        // ProjectileArrow passes the owner to hurt, or itself if ownerless.
+        let by = match owner {
+            Some(0) => Some(Assailant::player(player.position)),
+            // Java keeps the reference to a shooter that has left the world.
+            Some(_) => {
+                owner_mob(owner).or_else(|| arrow.then(|| Assailant::mob(MobSpecies::Skeleton, p)))
             }
-            if player.health < before
-                && let Some(id) = owner
-                && let Some((_, species, _)) = targets.iter().find(|(i, _, _)| *i == id)
-            {
-                effects.attackers.push((id, *species));
-            }
-            Some(distance)
-        } else if let Some((distance, id, k)) = actor {
-            // Projectiles hurt with their owner as the attacker.
-            let attacker = match owner {
-                Some(0) => Attacker::Player,
-                Some(owner) => targets
-                    .iter()
-                    .find(|(i, _, _)| *i == owner)
-                    .map_or(Attacker::None, |(_, s, _)| Attacker::Mob(*s)),
-                None if arrow => Attacker::Arrow,
-                None => Attacker::None,
-            };
-            effects.hits.push(HitEffect {
-                id,
-                species: k,
-                hurt: Hurt {
-                    damage,
-                    kind: Some(DamageType::Combat),
-                    attacker,
-                    push: dir * 0.4,
-                },
-                sound: (arrow && (kind != FlamingArrow || k != MobSpecies::ZombiePigman))
-                    .then(|| e.arrow_impact_sound(p)),
-            });
-            Some(distance)
-        } else {
-            None
+            None => arrow.then(|| Assailant {
+                key: kind.key(),
+                at: p,
+                scaled: true,
+            }),
         };
+        let accepted = if kind == FlamingArrow {
+            let accepted = player.hurt(world.difficulty, damage, DamageType::Fire, by);
+            if accepted {
+                player.fire_hurt(world);
+            }
+            // ProjectileArrowFlaming calls super.onHit after its fire pass.
+            player.hurt(world.difficulty, damage, DamageType::Combat, by);
+            accepted
+        } else {
+            player.hurt(world.difficulty, damage, DamageType::Combat, by)
+        };
+        if arrow && accepted {
+            effects.sounds.push(e.arrow_impact_sound(p));
+        }
+        if player.health < before
+            && let Some(id) = owner
+            && let Some((_, species, _)) = targets.iter().find(|(i, _, _)| *i == id)
+        {
+            effects.attackers.push((id, *species));
+        }
+        Some(distance)
+    } else if let Some((distance, id, k)) = actor {
+        // Projectiles hurt with their owner as the attacker.
+        let attacker = match owner {
+            Some(0) => Attacker::Player,
+            Some(owner) => targets
+                .iter()
+                .find(|(i, _, _)| *i == owner)
+                .map_or(Attacker::None, |(_, s, _)| Attacker::Mob(*s)),
+            None if arrow => Attacker::Arrow,
+            None => Attacker::None,
+        };
+        if kind == Fireball && owner == Some(0) {
+            effects.hit_fireball = true;
+        }
+        let flaming = kind == FlamingArrow && k != MobSpecies::ZombiePigman;
+        effects.hits.push(HitEffect {
+            golden: (kind == GoldenArrow && owner == Some(0)).then_some(effects.shot_index),
+            flaming,
+            id,
+            species: k,
+            hurt: Hurt {
+                damage: if kind == Fireball && k == MobSpecies::Ghast {
+                    20
+                } else {
+                    damage
+                },
+                kind: Some(if flaming {
+                    DamageType::Fire
+                } else {
+                    DamageType::Combat
+                }),
+                attacker,
+                push: dir * 0.4,
+            },
+            sound: (arrow && (kind != FlamingArrow || k != MobSpecies::ZombiePigman))
+                .then(|| e.arrow_impact_sound(p)),
+        });
+        Some(distance)
+    } else {
+        None
+    };
     if bouncy
         && strike.is_none()
         && let Some(hit) = block
@@ -211,7 +307,7 @@ pub(super) fn tick_projectile(
         }
         return true;
     }
-    if strike.is_some() || block.is_some() {
+    if (strike.is_some() || block.is_some()) && !(kind == GoldenArrow && strike.is_some()) {
         if arrow && strike.is_none() {
             // The callback sounds before the grounded arrow advances to the hit.
             let motion = (dir * reach).as_vec3().as_dvec3();
@@ -222,6 +318,7 @@ pub(super) fn tick_projectile(
                 p - motion / speed * 0.05
             };
             if kind == FlamingArrow {
+                effects.ignitions.push(block.unwrap());
                 effects.sounds.push(EntitySound {
                     key: "random.fizz",
                     position: origin,
@@ -230,49 +327,91 @@ pub(super) fn tick_projectile(
                 });
             }
             effects.sounds.push(e.arrow_impact_sound(origin));
+            if matches!(kind, FlamingArrow | PurpleArrow)
+                || !(owner == Some(0) || e.original.get("player") == Some(&Tag::Byte(1)))
+            {
+                return false;
+            }
+            let tile = block.unwrap().pos;
+            for (key, value) in [
+                ("tilePosX", tile.x),
+                ("tilePosY", tile.y),
+                ("tilePosZ", tile.z),
+            ] {
+                e.original.insert(key.into(), Tag::Int(value));
+            }
+            e.original
+                .insert("inTile".into(), Tag::Short(world.block(tile) as i16));
+            e.original
+                .insert("inData".into(), Tag::Byte(world.meta(tile) as i8));
+            e.original.insert("player".into(), Tag::Byte(1));
+            e.original.insert("inGround".into(), Tag::Byte(1));
+            e.original.insert("shake".into(), Tag::Byte(7));
+            e.state.position = origin;
+            e.velocity = motion;
+            e.age = 0;
         }
-        e.state.position += dir * strike.unwrap_or(reach);
-        if kind == Egg && e.rng.next_int_bounded(8) == 0 {
-            let count = if e.rng.next_int_bounded(32) == 0 {
-                4
-            } else {
-                1
-            };
-            effects
-                .hatch
-                .extend(std::iter::repeat_n(e.state.position, count));
-        }
-        if kind == Fireball || kind == Cannonball && (block.is_some() || bouncy) {
-            // ProjectileFireball explodes flaming; both blame their owner.
-            let blast = crate::entities::Blast {
-                source: crate::entities::BlastSource::of_owner(owner, owner_mob(owner)),
-                flaming: kind == Fireball,
-            };
-            effects
-                .blasts
-                .push((e.state.position + DVec3::Y * 0.5, 1.5, blast));
-        }
-        if !arrow || strike.is_some() || owner.is_some_and(|id| id != 0) {
+        if !arrow || strike.is_some() {
+            if kind == Pebble {
+                // ProjectilePebble.onHit runs before Projectile.afterTick moves.
+                effects
+                    .drops
+                    .push((crate::ItemStack::new(crate::ids::AMMO_PEBBLE, 1), p));
+            }
+            e.state.position += dir * strike.unwrap_or(reach);
+            if kind == Egg && e.rng.next_int_bounded(8) == 0 {
+                let count = if e.rng.next_int_bounded(32) == 0 {
+                    4
+                } else {
+                    1
+                };
+                effects
+                    .hatch
+                    .extend(std::iter::repeat_n(e.state.position, count));
+            }
+            if kind == Fireball || kind == Cannonball && (block.is_some() || bouncy) {
+                // ProjectileFireball explodes flaming; both blame their owner.
+                let blast = crate::entities::Blast {
+                    source: if kind == Cannonball && !bouncy {
+                        BlastSource::Cannonball {
+                            player: owner == Some(0),
+                            mob: owner_mob(owner),
+                        }
+                    } else {
+                        BlastSource::of_owner(owner, owner_mob(owner))
+                    },
+                    flaming: kind == Fireball,
+                };
+                effects.blasts.push((
+                    p + DVec3::Y * if kind == Fireball { 0.5 } else { 0.125 },
+                    1.5,
+                    blast,
+                ));
+            }
             return false;
         }
-        e.state.position -= dir * 0.05;
-        e.update_arrow_rotation();
-        e.original.insert("inGround".into(), Tag::Byte(1));
-        e.original.insert("shake".into(), Tag::Byte(7));
-        e.age = 0;
-        e.velocity = DVec3::ZERO;
-    } else {
+    }
+    {
+        if kind == Pebble && wet {
+            let horizontal = e.velocity.x.abs() + e.velocity.z.abs();
+            if horizontal > 0.5 {
+                let modifier = if e.projectile_hits == 0 {
+                    e.projectile_hits = 1;
+                    1. + e.rng.next_float() * 0.75
+                } else {
+                    1.
+                };
+                e.velocity.y = horizontal / 8. * f64::from(modifier);
+            }
+        }
         e.state.position += e.velocity;
         if arrow {
             e.update_arrow_rotation();
         }
-        let pos = BlockPos::from_coords(e.state.position.to_array());
-        let id = world.block(pos);
-        let drag = if matches!(
-            id,
-            crate::ids::FLUID_WATER_FLOWING | crate::ids::FLUID_WATER_STILL
-        ) {
+        let drag = if wet {
             0.8f32
+        } else if kind == Cannonball && !bouncy {
+            0.88
         } else if matches!(kind, GoldenArrow | Fireball) {
             1.
         } else {
@@ -296,6 +435,170 @@ mod tests {
 
     #[test]
     fn projectile_flight_collision_and_impact_audio() {
+        use crate::ids::*;
+        use WorldEntityKind::*;
+        // PROJ-01: accepted strikes count per golden arrow, including
+        // when a removed projectile changes its index in the retained list.
+        {
+            let mut w = World::new(17, crate::WorldType::Empty);
+            w.ensure_chunk(ChunkPos::default()).unwrap();
+            let mut es = Entities::default();
+            let mut player = crate::Player::new(DVec3::ZERO);
+            for x in [4.5, 6.5, 8.5] {
+                es.spawn(
+                    EntityKind::Passive(MobKind::Pig),
+                    DVec3::new(x, 11., 6.),
+                    DVec3::ZERO,
+                );
+            }
+            es.spawn_extended(Snowball, DVec3::new(3.5, 9., 6.), DVec3::X);
+            w.set_block(BlockPos { x: 4, y: 9, z: 6 }, STONE, 0);
+            let id = es.spawn_extended(GoldenArrow, DVec3::new(3.5, 11.3, 6.), DVec3::X * 2.);
+            es.data_mut(id)
+                .unwrap()
+                .insert("BtaRustOwner".into(), Tag::Long(0));
+            for t in 1..=3 {
+                let fx = es.tick_extra(&mut w, &mut player, &Default::default(), false);
+                assert_eq!(fx.triple_hit, t == 3);
+                assert_eq!(es.extra[0].projectile_hits, t);
+            }
+        }
+        // PROJ-04/17: an old reflected shot can hit immediately. Young
+        // fireballs pass through the same target without a blast.
+        for age in [4, 5, 21] {
+            let mut w = World::new(17, crate::WorldType::Empty);
+            w.ensure_chunk(ChunkPos::default()).unwrap();
+            let mut es = Entities::default();
+            let p = DVec3::new(6., 11., 6.);
+            let id = es.spawn_extended(Fireball, p, DVec3::ZERO);
+            es.extra[0].age = age;
+            es.deflect(id, DVec3::X).unwrap();
+            assert_eq!(es.extra[0].age, age);
+            let target = crate::Player::new(p + DVec3::X).bounds();
+            let mut fx = TickEffects::default();
+            let kept = tick_projectile(
+                &mut es.extra[0],
+                &w,
+                &mut crate::Player::new(DVec3::ZERO),
+                &[(2, MobSpecies::Ghast, target)],
+                &mut fx,
+            );
+            assert_eq!(kept, age < 5);
+            assert_eq!(fx.hit_fireball, !kept);
+            assert_eq!(fx.blasts.len(), usize::from(!kept));
+            if !kept {
+                assert_eq!(fx.hits[0].hurt.damage, 20);
+            }
+        }
+        // PROJ-03/06/07: shake, full inventory, metadata and support loss.
+        for change in [None, Some(AIR), Some(STONE)] {
+            let mut w = World::new(17, crate::WorldType::Empty);
+            let tile = BlockPos { x: 6, y: 10, z: 5 };
+            w.ensure_chunk(ChunkPos::default()).unwrap();
+            w.set_block(tile, STONE, 0);
+            let mut player = crate::Player::new(DVec3::ZERO);
+            let mut fx = TickEffects::default();
+            let mut arrow = Entity::new(1, Arrow, DVec3::new(5.5, 10.25, 5.5), DVec3::X);
+            arrow.original.insert("BtaRustOwner".into(), Tag::Long(0));
+            assert!(tick_projectile(&mut arrow, &w, &mut player, &[], &mut fx));
+            let reach = arrow.ext_bounds();
+            let mut inv = Inventory::default();
+            let reg = RegistryBundle::default();
+            assert!(!arrow.recover_arrow(reach, &mut inv, &reg, &mut fx));
+            if let Some(block) = change {
+                w.set_block(tile, block, 1);
+                let pos = arrow.state.position;
+                assert!(tick_projectile(&mut arrow, &w, &mut player, &[], &mut fx));
+                assert_eq!(arrow.state.position, pos);
+                assert_eq!(arrow.original.get("inGround"), Some(&Tag::Byte(0)));
+                assert!(arrow.velocity.x > 0. && arrow.velocity.x < 0.1);
+            } else {
+                for _ in 0..7 {
+                    assert!(tick_projectile(&mut arrow, &w, &mut player, &[], &mut fx));
+                }
+                inv.slots.fill(Some(crate::ItemStack::new(STONE, 64)));
+                assert!(!arrow.recover_arrow(reach, &mut inv, &reg, &mut fx));
+                inv.slots[0] = None;
+                assert!(arrow.recover_arrow(reach, &mut inv, &reg, &mut fx));
+                assert_eq!(inv.held().unwrap().id, 16390);
+            }
+        }
+        // PROJ-11/13: the 0.3 margin also applies to thrown items.
+        for kind in [Pebble, Egg, Snowball] {
+            for wall in [true, false] {
+                let mut w = World::new(17, crate::WorldType::Empty);
+                w.ensure_chunk(ChunkPos::default()).unwrap();
+                let mut es = Entities::default();
+                if wall {
+                    w.set_block(BlockPos { x: 8, y: 11, z: 9 }, STONE, 0);
+                } else {
+                    es.spawn(
+                        EntityKind::Passive(MobKind::Pig),
+                        DVec3::new(8.5, 11., 8.5),
+                        DVec3::ZERO,
+                    );
+                }
+                let start = DVec3::new(7., 11.4, 9.15);
+                let id = es.spawn_extended(kind, start, DVec3::X * 1.5);
+                es.tick_extra(
+                    &mut w,
+                    &mut crate::Player::new(DVec3::ZERO),
+                    &Default::default(),
+                    false,
+                );
+                assert!(es.entity_position(id).is_none());
+                assert_eq!(
+                    es.list.iter().any(|e| e.state.kind
+                        == EntityKind::Dropped(crate::ItemStack::new(AMMO_PEBBLE, 1))
+                        && e.state.position == start),
+                    kind == Pebble
+                );
+            }
+        }
+        // PROJ-12/14, BLAST-06: pre-move immersion, first skip and double flow.
+        {
+            let mut w = World::new(17, crate::WorldType::Empty);
+            w.ensure_chunk(ChunkPos::default()).unwrap();
+            for x in 3..12 {
+                for z in 3..12 {
+                    w.set_block(BlockPos { x, y: 11, z }, FLUID_WATER_STILL, 0);
+                }
+            }
+            let mut player = crate::Player::new(DVec3::ZERO);
+            for (y, drag) in [(11.95, 0.99f32), (11.2, 0.8)] {
+                let mut egg = Entity::new(2, Egg, DVec3::new(5.5, y, 5.5), DVec3::X * 1.5);
+                assert!(tick_projectile(
+                    &mut egg,
+                    &w,
+                    &mut player,
+                    &[],
+                    &mut TickEffects::default()
+                ));
+                assert_eq!(egg.velocity.x, 1.5 * f64::from(drag));
+            }
+            let start = DVec3::new(5.5, 11.2, 5.5);
+            let mut shot = Entity::new(2, Pebble, start, DVec3::X);
+            let mut rng = shot.rng.clone();
+            let boost = f64::from(1. + rng.next_float() * 0.75);
+            for factor in [boost, 1.] {
+                let y = shot.state.position.y + shot.velocity.x / 8. * factor;
+                assert!(tick_projectile(
+                    &mut shot,
+                    &w,
+                    &mut player,
+                    &[],
+                    &mut TickEffects::default()
+                ));
+                assert_eq!(shot.state.position.y, y);
+            }
+            w.set_block(BlockPos { x: 6, y: 11, z: 5 }, FLUID_WATER_FLOWING, 4);
+            let mut es = Entities::default();
+            es.spawn_extended(PrimedTnt, start, DVec3::ZERO);
+            es.extra[0].fall_distance = 5.;
+            es.tick_extra(&mut w, &mut player, &Default::default(), false);
+            assert_eq!(es.extra[0].fall_distance, 0.);
+            assert_eq!(es.extra[0].state.position.x, start.x + 0.028);
+        }
         {
             use crate::sim::ParticleKind;
             let mut world = World::new(17, crate::WorldType::Empty);
@@ -459,6 +762,16 @@ mod tests {
                                 &Default::default(),
                                 false,
                             );
+                            if outcome == "wall" {
+                                // PROJ-02/07: these variants never remain embedded.
+                                assert_eq!(
+                                    entities.entity_position(arrow).is_some(),
+                                    player_owned && matches!(kind, Arrow | GoldenArrow)
+                                );
+                            }
+                            if outcome == "accepted" && kind == FlamingArrow {
+                                assert_eq!(entities.list[0].fire, 300);
+                            }
                             let cues: Vec<_> = entities
                                 .sounds
                                 .iter()

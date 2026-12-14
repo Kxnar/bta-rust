@@ -1261,7 +1261,21 @@ impl Sim {
             &env,
             fishing,
             &mut self.drop_rng,
+            Some((&mut self.inventory, &self.registry)),
         );
+        if effects.hit_fireball {
+            self.award("hit_fireball");
+        }
+        if effects.triple_hit {
+            self.award("triple_hit");
+        }
+        for stack in effects.pickups {
+            self.picked_up_item(stack, true);
+            events.push(SimEvent::Pickup(stack));
+        }
+        for hit in effects.ignitions {
+            self.flaming_arrow_hit(hit);
+        }
         for event in effects.particles {
             self.particle(event.kind, event.position);
         }

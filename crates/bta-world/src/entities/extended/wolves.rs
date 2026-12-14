@@ -312,6 +312,8 @@ pub(super) fn tick_wolf(
     if !sitting && item.is_none() && delta.length_squared() < 1.5 * 1.5 && e.wander == 0 {
         if let Some(&(id, species, _)) = target {
             effects.hits.push(HitEffect {
+                golden: None,
+                flaming: false,
                 id,
                 species,
                 hurt: Hurt {

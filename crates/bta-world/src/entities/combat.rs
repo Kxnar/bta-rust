@@ -213,6 +213,15 @@ impl Entities {
     /// `Mob.hurt` with the species overrides: `None` when the damage was refused,
     /// else whether it killed the actor. Death drops are spawned here.
     pub(crate) fn hurt_actor_outcome(&mut self, id: u64, mob: MobSpecies, h: Hurt) -> Option<bool> {
+        self.projectile_outcome(id, mob, h, false)
+    }
+    pub(super) fn projectile_outcome(
+        &mut self,
+        id: u64,
+        mob: MobSpecies,
+        h: Hurt,
+        flaming: bool,
+    ) -> Option<bool> {
         if mob == MobSpecies::FireflyCluster {
             return None;
         }
@@ -244,6 +253,14 @@ impl Entities {
                         )
                     {
                         e.target = Some(0);
+                    }
+                    if flaming {
+                        if !mob.fire_immune() {
+                            e.fire = 300;
+                        }
+                        if mob == MobSpecies::Creeper {
+                            e.target = Some(id);
+                        }
                     }
                     if dead {
                         death = Some(e.death_drops(mob));
@@ -421,7 +438,6 @@ impl Entities {
             .find(|e| e.state.id == id && e.state.kind == WorldEntityKind::Fireball)?;
         e.velocity = dir * 2.;
         e.original.insert("BtaRustOwner".into(), Tag::Long(0));
-        e.age = 0;
         let pitches = std::array::from_fn(|_| 1.3 + e.rng.next_float() * 0.4);
         Some((e.state.position, pitches))
     }
@@ -1136,40 +1152,46 @@ impl Entities {
         }
     }
 
-    pub(crate) fn blast_mobs(&mut self, w: &World, pos: DVec3, size: f32) {
+    pub(crate) fn blast_entities(&mut self, w: &World, pos: DVec3, size: f32, cannon: bool) {
+        // Apply fling independently of damage acceptance. No new search is
+        // needed for nonliving targets, including drops and airborne TNT.
         let mut hits = Vec::new();
-        for e in &self.list {
-            if let EntityKind::Passive(k) = e.state.kind
-                && let Some((d, v)) =
-                    crate::explosion::impact(w, pos, size, e.state.position, e.bounds())
-            {
-                hits.push((e.state.id, k.into(), d, v));
+        macro_rules! affect {
+            ($e:ident,$bounds:expr,$mob:expr) => {
+                if let Some((damage,push))=crate::explosion::impact(w,pos,size,$e.state.position,$bounds,cannon) {
+                    if let Some(k)=$mob {hits.push(($e.state.id,k,damage));}
+                    $e.fall_distance=0.;
+                    $e.push.fling(&mut $e.velocity,push);
+                }
             }
         }
-        for e in &self.hostiles {
-            if let Some((d, v)) =
-                crate::explosion::impact(w, pos, size, e.state.position, e.bounds())
-            {
-                hits.push((e.state.id, e.state.kind.into(), d, v));
-            }
+        for e in &mut self.list {
+            let mob = match e.state.kind {
+                EntityKind::Passive(k) => Some(MobSpecies::from(k)),
+                EntityKind::Dropped(_) => None,
+            };
+            affect!(e, e.bounds(), mob);
         }
-        for e in &self.extra {
-            if let WorldEntityKind::Mob(k) = e.state.kind
-                && let Some((d, v)) =
-                    crate::explosion::impact(w, pos, size, e.state.position, e.ext_bounds())
-            {
-                hits.push((e.state.id, k, d, v));
-            }
+        for e in &mut self.hostiles {
+            affect!(e, e.bounds(), Some(e.state.kind.into()));
         }
-        for (id, k, d, v) in hits {
+        for e in &mut self.extra {
+            let mob = match e.state.kind {
+                WorldEntityKind::Mob(k) => Some(k),
+                WorldEntityKind::GoldenArrow => continue,
+                _ => None,
+            };
+            affect!(e, e.ext_bounds(), mob);
+        }
+        for (id, k, damage) in hits {
             self.hurt_actor_with(
                 id,
                 k,
                 Hurt {
-                    damage: d,
+                    damage,
                     kind: Some(DamageType::Blast),
                     attacker: Attacker::Other,
-                    push: v,
+                    push: DVec3::ZERO,
                 },
             );
         }

@@ -620,7 +620,12 @@ impl Player {
     ) {
         self.hurt(difficulty, damage, DamageType::Blast, by);
         if self.gamemode != crate::Gamemode::Spectator {
-            let reduced = 1. - self.protection(3) / 2.;
+            // Only cannonballs include their own shooter in the query.
+            let reduced = if by.is_some_and(|a| a.key == "minecraft:player") {
+                1.
+            } else {
+                1. - self.protection(3) / 2.
+            };
             self.fall_distance = 0.;
             self.push
                 .fling(&mut self.velocity, push * f64::from(reduced));
@@ -1246,6 +1251,14 @@ impl Player {
         (f32::from(self.fire_ticks) / f32::from(self.max_fire_ticks) * 20.).min(20.) as i32
     }
 
+    pub(crate) fn fire_hurt(&mut self, w: &World) {
+        let protection = (1. - self.protection(2)).max(0.01);
+        self.hurt_in_environment(w, 1, Some(2));
+        self.fire_ticks = (40. + 260. * protection) as u16;
+        self.fire_contact_delay = 0;
+        self.sulfuric_fire = false;
+        self.track_fire();
+    }
     fn fire_contact(&mut self, w: &World, body: Aabb, wet: bool, rained_on: bool) {
         if wet {
             self.fire_ticks = 0;

@@ -36,6 +36,24 @@ fn use_on(sim: &mut Sim, pos: BlockPos, face: Direction) {
 
 #[test]
 fn rubyglass_and_ember_mechanics() {
+    // PROJ-02: tile-specific fire callbacks take priority over adjacent fire.
+    for (id, result, adjacent) in [
+        (BRAZIER, BRAZIER_LIT, AIR),
+        (580, AIR, AIR),
+        (ICE, FLUID_WATER_STILL, AIR),
+        (STONE, STONE, FIRE),
+        (820, 820, FIRE_SULFURIC),
+    ] {
+        let (mut sim, pos) = fixture();
+        sim.world.set_block(pos, id, 0);
+        sim.flaming_arrow_hit(RaycastHit {
+            pos,
+            face: Direction::Up,
+            distance: 1.,
+        });
+        assert_eq!(sim.world.block(pos), result);
+        assert_eq!(sim.world.block(pos.offset(Direction::Up)), adjacent);
+    }
     // HAZ-05: standing on ash is safe until a step callback fires.
     for (distance, trigger) in [(0., false), (2., true)] {
         let (mut sim, pos) = fixture();

@@ -84,7 +84,6 @@ impl Sim {
                     });
                 }
             }
-            self.award("hit_fireball");
             return;
         }
         let WorldEntityKind::Mob(species) = k else {

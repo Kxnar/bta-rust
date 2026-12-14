@@ -67,9 +67,10 @@ pub(crate) fn impact(
     size: f32,
     position: DVec3,
     body: crate::Aabb,
+    cannon: bool,
 ) -> Option<(i32, DVec3)> {
     let delta = position - center;
-    let radius = f64::from(size) * 2.;
+    let radius = f64::from(size) * if cannon { 3. } else { 2. };
     let distance = delta.length() / radius;
     if distance > 1. {
         return None;
@@ -95,8 +96,23 @@ pub(crate) fn impact(
         }
     }
     let strength = (1. - distance) * f64::from(seen as f32 / total as f32);
-    Some((
-        ((strength * strength + strength) * 0.5 * 8. * radius + 1.) as i32,
-        delta.normalize_or_zero() * strength * 2.,
-    ))
+    let damage = ((strength * strength + strength) * 0.5 * 8. * f64::from(size) * 2. + 1.) as i32;
+    // ExplosionCannonball normalizes only the vertical component, measured
+    // from mid-body. Explosion uses the feet for all three components.
+    let mut direction = delta;
+    if cannon {
+        direction.y += span.y / 2.;
+    }
+    let length = f64::from(direction.length() as f32);
+    let unit = if length > 0. {
+        direction / length
+    } else {
+        DVec3::ZERO
+    };
+    let push = if cannon {
+        DVec3::new(delta.x * 2.5, unit.y + 0.5, delta.z * 2.5) * strength
+    } else {
+        unit * (strength * 2.)
+    };
+    Some((damage, push))
 }

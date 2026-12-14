@@ -79,6 +79,10 @@ pub(crate) struct Blast {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum BlastSource {
+    Cannonball {
+        player: bool,
+        mob: Option<Assailant>,
+    },
     /// No exploder: primed TNT, beds and ownerless projectiles (`doExplosionGriefing`).
     World,
     Player,
