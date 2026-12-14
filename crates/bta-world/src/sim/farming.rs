@@ -1330,6 +1330,19 @@ mod plant_tests {
     /// SEASON-01: grass grows plants in Spring and Winter kills natural ones.
     #[test]
     fn seasonal_layers_grass_leaves_and_snow() {
+        // FARM-20: a scorched log supports leaves and marks them when removed.
+        {
+            let mut sim = scene();
+            sim.world.set_block(SOIL, LOG_SCORCHED, 0);
+            sim.world.set_block(PLANT, LEAVES_PINE, 8);
+            sim.tick_leaves(PLANT, LEAVES_PINE);
+            assert_eq!(
+                (sim.world.block(PLANT), sim.world.meta(PLANT)),
+                (LEAVES_PINE, 0)
+            );
+            sim.world.set_block(SOIL, AIR, 0);
+            assert_eq!(sim.world.meta(PLANT), 8);
+        }
         {
             use crate::seasons::Season;
             let mut sim = seasonal_scene();
@@ -1725,6 +1738,33 @@ mod plant_tests {
 
     #[test]
     fn bonemeal_mushrooms_and_fire_spread_rules() {
+        // FIRE-03: moss burns off and six motes precede the ash roll.
+        for (burnt, bare) in [
+            (240, 1),
+            (243, 4),
+            (11, 10),
+            (122, 121),
+            (285, LOG_SCORCHED),
+        ] {
+            assert_eq!(fire_burn_result(burnt), bare);
+        }
+        for (layer, height, expected) in
+            [(AIR, 0, (723, 0)), (723, 2, (723, 3)), (723, 6, (741, 0))]
+        {
+            let mut sim = scene();
+            sim.world.set_block(SOIL, STONE, 0);
+            sim.world.set_block(PLANT, layer, height);
+            sim.drop_rng = JavaRandom::new(16);
+            sim.fire_ash(PLANT);
+            assert_eq!(
+                sim.drain_particles()
+                    .iter()
+                    .filter(|p| p.kind == ParticleKind::AshMote)
+                    .count(),
+                6
+            );
+            assert_eq!((sim.world.block(PLANT), sim.world.meta(PLANT)), expected);
+        }
         {
             let mut sim = scene();
             for (kind, soil, cover, expected, count) in [

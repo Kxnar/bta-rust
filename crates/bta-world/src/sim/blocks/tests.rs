@@ -731,6 +731,22 @@ fn mine(sim: &mut Sim, pos: BlockPos) {
 
 #[test]
 fn mud_pumice_sponge_brazier_and_gold_mesh() {
+    // BLOCK-59: only placing the sponge runs absorption.
+    for water in [FLUID_WATER_FLOWING, FLUID_WATER_STILL] {
+        let (mut sim, pos) = fixture();
+        sim.world.set_block(pos, 230, 0);
+        sim.react_to_changes(0);
+        for side in Direction::ALL {
+            sim.world.set_block(pos.offset(side), water, 0);
+            sim.react_to_changes(0);
+            assert_eq!(sim.world.block(pos), 230);
+        }
+        sim.world.set_block(pos, AIR, 0);
+        sim.react_to_changes(0);
+        sim.world.set_block(pos, 230, 0);
+        sim.react_to_changes(0);
+        assert_eq!(sim.world.block(pos), SPONGE_WET);
+    }
     {
         let (mut sim, pos) = fixture();
         let floor = pos.offset(Direction::Down);
@@ -962,6 +978,33 @@ fn mud_pumice_sponge_brazier_and_gold_mesh() {
 
 #[test]
 fn layers_moss_ladders_ropes_doors_and_gates() {
+    // PLACE-07: neither attachment can hang from the clicked ceiling.
+    for (id, side, meta) in [
+        (TORCH_COAL, Direction::Down, 5),
+        (LADDER, Direction::South, 2),
+    ] {
+        let (mut sim, pos) = fixture();
+        let ceiling = pos.offset(Direction::Up);
+        sim.world.set_block(ceiling, STONE, 0);
+        sim.world.set_block(pos.offset(side), STONE, 0);
+        sim.inventory.slots[0] = Some(ItemStack::new(id, 1));
+        use_on(&mut sim, ceiling, Direction::Down);
+        assert_eq!((sim.world.block(pos), sim.world.meta(pos)), (id, meta));
+        assert!(sim.inventory.held().is_none());
+    }
+    // BLOCK-22: dust loses support when an upper slab becomes a lower slab.
+    {
+        let (mut sim, pos) = fixture();
+        let floor = pos.offset(Direction::Down);
+        sim.world.set_block(floor, 140, 2);
+        sim.world.set_block(pos, REDSTONE_WIRE, 0);
+        sim.react_to_changes(0);
+        assert_eq!(sim.world.block(pos), REDSTONE_WIRE);
+        sim.world.set_block(floor, 140, 0);
+        sim.react_to_changes(0);
+        assert_eq!(sim.world.block(pos), AIR);
+        assert!(!sim.can_place_at(pos, REDSTONE_WIRE, Direction::Up));
+    }
     {
         let (mut sim, pos) = fixture();
         let floor = pos.offset(Direction::Down);
@@ -1586,6 +1629,31 @@ fn block_hazards_spawners_and_machine_breaks() {
 
 #[test]
 fn pistons_statues_and_placement_modes() {
+    // PLACE-13/14: accumulate in the second cell only if the full cube is clear.
+    for blocked in [false, true] {
+        use crate::entities::{MobSpecies, WorldEntityKind};
+        let (mut sim, base) = fixture();
+        let dest = base.offset(Direction::East);
+        sim.world.set_block(base, STONE, 0);
+        sim.world.set_block(dest, SLAB_COBBLE_STONE, 0);
+        if blocked {
+            sim.entities.spawn_extended(
+                WorldEntityKind::Mob(MobSpecies::Cow),
+                effects::center(dest),
+                DVec3::ZERO,
+            );
+        }
+        let item = ItemStack::new(SLAB_COBBLE_STONE, 1);
+        sim.inventory.slots[0] = Some(item);
+        let hit = RaycastHit {
+            pos: base,
+            face: Direction::East,
+            distance: 0.,
+        };
+        sim.place_held_block_at(hit, item, 0.75, &mut Vec::new());
+        assert_eq!(sim.world.meta(dest), u8::from(!blocked));
+        assert_eq!(sim.inventory.held(), blocked.then_some(item));
+    }
     {
         let (mut sim, base) = fixture();
         sim.world
