@@ -76,6 +76,10 @@ jobs:
             echo "This build has already been published."
             exit 0
           fi
+          if [ "$(gh release view --json targetCommitish --jq .targetCommitish 2>/dev/null || true)" = "$COMMIT" ]; then
+            echo "This commit already has a Windows download."
+            exit 0
+          fi
           if [ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" != "$COMMIT" ]; then
             echo "A newer commit is on main. Skipping release."
             exit 0
