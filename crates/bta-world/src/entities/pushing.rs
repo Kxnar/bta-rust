@@ -16,7 +16,7 @@ pub(super) struct PushPass {
     pending: FxHashMap<u64, DVec3>,
 }
 
-fn impulse(a: Aabb, b: Aabb, delta: DVec3) -> DVec3 {
+pub(super) fn impulse(a: Aabb, b: Aabb, delta: DVec3) -> DVec3 {
     if a.min_y >= b.max_y - 0.25
         || b.min_y >= a.max_y - 0.25
         || a.min_x - 0.2 >= b.max_x

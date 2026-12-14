@@ -124,15 +124,21 @@ impl Sim {
                 });
                 Ok(format!("Spawn point {} {} {}", v.x, v.y, v.z))
             }
+            ["heal", target, amount] => {
+                let n = self
+                    .command_heal(target, amount.parse().map_err(|_| "Invalid health")?)
+                    .ok_or("Invalid heal target or amount")?;
+                Ok(format!("Healed {n} entities"))
+            }
             ["heal", rest @ ..] if rest.len() <= 1 => {
                 let hp = rest
                     .first()
                     .map_or(Ok(20), |s| s.parse::<i32>())
                     .map_err(|_| "Invalid health")?;
-                if hp <= 0 {
+                if !(0..=32768).contains(&hp) {
                     return Err("Expected a positive health amount");
                 }
-                self.player.heal(hp);
+                self.command_heal_local(hp);
                 Ok(format!("Health {}", self.player.health))
             }
             ["score"] => Ok(self.player.score.to_string()),
@@ -522,8 +528,26 @@ impl Sim {
         Ok(changed)
     }
 
+    pub fn command_heal(&mut self, target: &str, amount: i32) -> Option<usize> {
+        if !(0..=32768).contains(&amount) {
+            return None;
+        }
+        match target {
+            "@a" | "@s" | "@p" | "@r" => Some(usize::from(self.command_heal_local(amount))),
+            "@e" => Some(
+                usize::from(self.command_heal_local(amount))
+                    + self.entities.heal_mobs(None, amount)?,
+            ),
+            _ => self
+                .entities
+                .heal_mobs(Some(target.strip_prefix("entity.")?.parse().ok()?), amount),
+        }
+    }
     /// `/heal` sets health directly and does not start the ordinary healing flash.
     pub fn command_heal_local(&mut self, amount: i32) -> bool {
+        if !(0..=32768).contains(&amount) || self.player.death_ticks().is_some_and(|n| n > 20) {
+            return false;
+        }
         let before = self.player.health;
         self.player.health = before.wrapping_add(amount).clamp(0, 20);
         if self.player.health > 0 && self.player.dead {

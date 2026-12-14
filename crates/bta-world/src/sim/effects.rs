@@ -154,12 +154,20 @@ impl Sim {
         if blast.source == BlastSource::World && !self.rule_or("doExplosionGriefing", true) {
             terrain = false;
         }
+        let cannon = matches!(blast.source, BlastSource::Cannonball { .. });
         let by = match blast.source {
+            BlastSource::Cannonball { player, mob } => {
+                if player {
+                    Some(Assailant::player(self.player.position))
+                } else {
+                    mob
+                }
+            }
             BlastSource::Mob(mob) => mob,
             BlastSource::Player => Some(Assailant::player(self.player.position)),
             BlastSource::World => None,
         };
-        let points = self.explode_with_terrain(pos, size, terrain, by);
+        let points = self.explode_with_terrain(pos, size, terrain && !cannon, by, cannon);
         if terrain && blast.flaming {
             self.explosion_fire(&points);
         }
@@ -187,18 +195,24 @@ impl Sim {
         size: f32,
         terrain: bool,
         by: Option<Assailant>,
+        cannon: bool,
     ) -> std::collections::BTreeSet<BlockPos> {
-        let points = crate::explosion::affected_blocks(
-            &self.world,
-            &self.registry,
-            pos,
-            size,
-            &mut self.drop_rng,
-        );
-        self.entities.blast_mobs(&self.world, pos, size);
+        let points = if cannon {
+            Default::default()
+        } else {
+            crate::explosion::affected_blocks(
+                &self.world,
+                &self.registry,
+                pos,
+                size,
+                &mut self.drop_rng,
+            )
+        };
+        self.entities.blast_entities(&self.world, pos, size, cannon);
         let body = self.player.bounds();
-        if let Some((damage, push)) =
-            crate::explosion::impact(&self.world, pos, size, self.player.position, body)
+        if (cannon || by.is_none_or(|a| a.key != "minecraft:player"))
+            && let Some((damage, push)) =
+                crate::explosion::impact(&self.world, pos, size, self.player.position, body, cannon)
         {
             self.player.blast(self.world.difficulty, damage, push, by);
         }
@@ -310,7 +324,7 @@ mod impact_audio_tests {
         {
             for terrain in [false, true] {
                 let mut sim = Sim::new(World::new(887, WorldType::Empty)).unwrap();
-                sim.explode_with_terrain(position, 4.0, terrain, None);
+                sim.explode_with_terrain(position, 4.0, terrain, None, false);
                 let events = sim.step(InputFrame::default()).unwrap();
                 let cues: Vec<_> = events
                     .iter()

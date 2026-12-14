@@ -17,6 +17,7 @@ pub struct InputFrame {
     /// The client skipped mining input for this tick, including the stop callback.
     pub attack_suppressed: bool,
     pub use_pressed: bool,
+    pub left_handed: bool,
     /// Apply same-tick slot keybinds after a fresh mouse or trigger click.
     pub defer_hotbar_controls: bool,
     pub commands: Vec<InputCommand>,

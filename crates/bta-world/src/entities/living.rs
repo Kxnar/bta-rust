@@ -79,6 +79,10 @@ pub(crate) struct Blast {
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) enum BlastSource {
+    Cannonball {
+        player: bool,
+        mob: Option<Assailant>,
+    },
     /// No exploder: primed TNT, beds and ownerless projectiles (`doExplosionGriefing`).
     World,
     Player,
@@ -182,6 +186,23 @@ impl<K> Entity<K> {
             seed: self.rng.next_long(),
             burning: self.burning(mob),
         }
+    }
+    fn heal_raw(&mut self, mob: MobSpecies, amount: i32) -> bool {
+        let max = match mob {
+            MobSpecies::Wolf if super::tamed_wolf(&self.original) => 20,
+            MobSpecies::Slime => match self.original.get("Size") {
+                Some(Tag::Int(size)) => size
+                    .saturating_add(1)
+                    .saturating_pow(2)
+                    .min(i32::from(i16::MAX)),
+                _ => 1,
+            },
+            _ => mob.properties().max_health,
+        };
+        let health = self.health(mob);
+        let before = *health;
+        *health = (i32::from(before) + amount).clamp(0, max) as i16;
+        *health != before
     }
     fn health(&mut self, mob: MobSpecies) -> &mut i16 {
         let hp = self
@@ -294,6 +315,42 @@ impl<K> Entity<K> {
 }
 
 impl Entities {
+    pub(crate) fn heal_mobs(&mut self, id: Option<u64>, amount: i32) -> Option<usize> {
+        let mut found = id.is_none();
+        let mut changed = 0;
+        macro_rules! heal {
+            ($e:ident,$species:expr)=> {
+                if id.is_none_or(|id|id==$e.state.id){
+                    found=true;
+                    if let Some(mob)=$species {
+                        changed+=usize::from($e.heal_raw(mob,amount));
+                    }
+                }
+            }
+        }
+        for e in &mut self.list {
+            heal!(
+                e,
+                match e.state.kind {
+                    EntityKind::Passive(k) => Some(k.into()),
+                    _ => None,
+                }
+            );
+        }
+        for e in &mut self.hostiles {
+            heal!(e, Some(e.state.kind.into()));
+        }
+        for e in &mut self.extra {
+            heal!(
+                e,
+                match e.state.kind {
+                    WorldEntityKind::Mob(k) => Some(k),
+                    _ => None,
+                }
+            );
+        }
+        found.then_some(changed)
+    }
     /// `Entity.baseTick` and `Mob.baseTick` before the AI step: fire damage,
     /// drowning and the hurt and hearts-flash timers. Daylight ignition from
     /// `MobZombie`, `MobSkeleton` and `MobSnowman.onLivingUpdate` follows.

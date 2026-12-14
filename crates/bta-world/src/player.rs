@@ -309,7 +309,8 @@ pub struct Player {
     age: u64,
     pub dead: bool,
     /// A lethal baseTick can advance deathTime before the next Player.setupScale.
-    death_time: u8,
+    pub(crate) death_time: u8,
+    pub(crate) hurt_time: u8,
     death_size: bool,
     pub(crate) death_message: Option<&'static str>,
     pub(crate) pending_hurt_sound: Option<(DVec3, bool)>,
@@ -335,6 +336,46 @@ pub struct Player {
     pub(crate) encounters: Vec<&'static str>,
 }
 impl Player {
+    pub(crate) fn death_puffs(&mut self) -> impl Iterator<Item = crate::sim::ParticleEvent> + '_ {
+        let pos = self.position;
+        let height = self.height();
+        let width = if self.sleeping || self.death_size {
+            0.2f32
+        } else {
+            0.6
+        };
+        let rng = &mut self.damage_rng;
+        (0..20).map(move |_| {
+            let velocity = DVec3::new(
+                rng.next_gaussian(),
+                rng.next_gaussian(),
+                rng.next_gaussian(),
+            ) * 0.02;
+            let position = pos
+                + DVec3::new(
+                    f64::from(rng.next_float() * width * 2. - width),
+                    f64::from(rng.next_float() * height),
+                    f64::from(rng.next_float() * width * 2. - width),
+                );
+            crate::sim::ParticleEvent {
+                position,
+                kind: crate::sim::ParticleKind::DeathPuff { velocity },
+            }
+        })
+    }
+    pub(crate) fn saved_fire(&self) -> i16 {
+        if self.fire_ticks > 0 {
+            self.fire_ticks.min(i16::MAX as u16) as i16
+        } else {
+            -i16::from(self.fire_contact_delay)
+        }
+    }
+    pub(crate) fn restore_fire(&mut self, ticks: i16) {
+        self.fire_ticks = ticks.max(0) as u16;
+        self.fire_contact_delay = ticks.saturating_neg().clamp(0, 20) as u8;
+        self.max_fire_ticks = self.fire_ticks;
+        self.fire_seen = self.fire_ticks;
+    }
     /// Entity.isOnFire for the local player overlay.
     pub fn is_burning(&self) -> bool {
         self.fire_ticks > 0 && !self.gamemode.invulnerable() && !self.dead
@@ -415,6 +456,7 @@ impl Player {
             age: 0,
             dead: false,
             death_time: 0,
+            hurt_time: 0,
             death_size: false,
             death_message: None,
             pending_hurt_sound: None,
@@ -548,7 +590,27 @@ impl Player {
             self.knock_back(by.at);
         }
         if died {
-            self.death_message = Some("messages.death.player.generic");
+            // Player.getDeathMessageKey tests MobZombie before its subclasses.
+            self.death_message = Some(match by.map(|a| a.key) {
+                Some("minecraft:zombie" | "minecraft:zombie_armored" | "minecraft:giant") => {
+                    "messages.death.player.killed_by.zombie"
+                }
+                Some("minecraft:zombie_pigman") => "messages.death.player.killed_by.zombie_pig",
+                Some("minecraft:creeper") => "messages.death.player.killed_by.creeper",
+                Some("minecraft:skeleton") => "messages.death.player.killed_by.skeleton",
+                Some("minecraft:spider") => "messages.death.player.killed_by.spider",
+                Some("minecraft:ghast" | "minecraft:fireball") => {
+                    "messages.death.player.killed_by.ghast"
+                }
+                Some("minecraft:slime") => "messages.death.player.killed_by.slime",
+                Some("minecraft:wolf") => "messages.death.player.killed_by.wolf",
+                Some("minecraft:pig") => "messages.death.player.killed_by.pig",
+                Some("minecraft:arrow_golden") => "messages.death.player.killed_by.arrow_golden",
+                Some("minecraft:arrow" | "minecraft:arrow_purple" | "minecraft:arrow_flaming") => {
+                    "messages.death.player.killed_by.arrow"
+                }
+                _ => "messages.death.player.generic",
+            });
             self.begin_death(by.map(|by| by.at), fresh);
         }
         true
@@ -578,7 +640,12 @@ impl Player {
     ) {
         self.hurt(difficulty, damage, DamageType::Blast, by);
         if self.gamemode != crate::Gamemode::Spectator {
-            let reduced = 1. - self.protection(3) / 2.;
+            // Only cannonballs include their own shooter in the query.
+            let reduced = if by.is_some_and(|a| a.key == "minecraft:player") {
+                1.
+            } else {
+                1. - self.protection(3) / 2.
+            };
             self.fall_distance = 0.;
             self.push
                 .fling(&mut self.velocity, push * f64::from(reduced));
@@ -722,6 +789,7 @@ impl Player {
             self.health = self.health.saturating_sub(reduced).max(0);
             self.dead = self.health == 0;
             if fresh_hit {
+                self.hurt_time = 10;
                 self.pending_hurt_sound = Some((self.position, self.dead));
             }
         }
@@ -883,8 +951,11 @@ impl Player {
         self.prev_bob_velocity = self.bob_velocity;
         self.prev_bob_pitch = self.bob_pitch;
         self.prev_swing_progress = self.swing_progress;
-        self.invulnerable_ticks = self.invulnerable_ticks.saturating_sub(1);
         if self.dead {
+            if self.death_time > 20 {
+                return;
+            }
+            self.advance_hurt_timers();
             self.advance_healing();
             // Player.tick restores the current pose before Mob.onLivingUpdate.
             self.death_size = false;
@@ -894,10 +965,6 @@ impl Player {
             return;
         }
         self.tick_count = self.tick_count.wrapping_add(1);
-        // Player.onLivingUpdate: Peaceful heals a point every 20 ticks.
-        if w.difficulty == 0 && self.health < 20 && self.tick_count.is_multiple_of(20) {
-            self.heal(1);
-        }
         if input.attack_held
             && !input.attack_suppressed
             && self.held_object.is_none()
@@ -923,7 +990,13 @@ impl Player {
         let (water, current) = liquid::water_contact(w, body, moving && !self.flying);
         let (lava, acid) = liquid::damaging_liquids(w, body);
         self.environment_before_move(w, water, lava, acid, travel);
+        // Mob.baseTick decrements both timers after suffocation and before food.
+        self.advance_hurt_timers();
         self.advance_healing();
+        // Player.onLivingUpdate: Peaceful heals a point every 20 ticks.
+        if w.difficulty == 0 && self.health < 20 && self.tick_count.is_multiple_of(20) {
+            self.heal(1);
+        }
         if self.dead {
             // Fire and drowning can kill during baseTick, after setupScale.
             self.tick_death(w, moving);
@@ -1044,10 +1117,12 @@ impl Player {
         }
     }
 
+    fn advance_hurt_timers(&mut self) {
+        self.invulnerable_ticks = self.invulnerable_ticks.saturating_sub(1);
+        self.hurt_time = self.hurt_time.saturating_sub(1);
+    }
+
     fn tick_death(&mut self, w: &World, moving: bool) {
-        if self.death_time > 20 {
-            return; // Mob.baseTick marked the entity removed on tick 21.
-        }
         self.death_time += 1;
         if moving {
             // Mob.isMovementBlocked clears movement input but still runs travel.
@@ -1196,6 +1271,14 @@ impl Player {
         (f32::from(self.fire_ticks) / f32::from(self.max_fire_ticks) * 20.).min(20.) as i32
     }
 
+    pub(crate) fn fire_hurt(&mut self, w: &World) {
+        let protection = (1. - self.protection(2)).max(0.01);
+        self.hurt_in_environment(w, 1, Some(2));
+        self.fire_ticks = (40. + 260. * protection) as u16;
+        self.fire_contact_delay = 0;
+        self.sulfuric_fire = false;
+        self.track_fire();
+    }
     fn fire_contact(&mut self, w: &World, body: Aabb, wet: bool, rained_on: bool) {
         if wet {
             self.fire_ticks = 0;
@@ -1209,8 +1292,8 @@ impl Player {
                 if self.fire_contact_delay != 0 {
                     self.fire_contact_delay -= 1;
                     if self.fire_contact_delay == 0 {
-                        let protection = (1. - self.protection(2)).max(0.01);
-                        self.fire_ticks = (40. + 260. * protection) as u16;
+                        // Entity.move sets a fixed timer, unlike Player.fireHurt.
+                        self.fire_ticks = 300;
                     }
                 } else {
                     self.fire_ticks = self.fire_ticks.saturating_add(1);
@@ -1291,9 +1374,12 @@ impl Player {
         }
     }
 
-    fn move_player(&mut self, w: &World, input: &InputFrame, medium: Option<Liquid>) {
+    pub(crate) fn apply_look(&mut self, input: &InputFrame) {
         self.yaw = (input.yaw.unwrap_or(self.yaw) + input.look_delta[0]).rem_euclid(360.);
         self.pitch = (input.pitch.unwrap_or(self.pitch) + input.look_delta[1]).clamp(-90., 90.);
+    }
+    fn move_player(&mut self, w: &World, input: &InputFrame, medium: Option<Liquid>) {
+        self.apply_look(input);
         if !self.flying {
             self.push_out_of_blocks(w);
         }
@@ -1680,6 +1766,111 @@ mod death_tests {
 
     #[test]
     fn player_environmental_deaths_and_rain_extinguish() {
+        // HEAL-06: the actual attacker selects the localized chat key.
+        for (mob, cause) in [
+            (MobSpecies::Skeleton, "skeleton"),
+            (MobSpecies::ZombiePigman, "zombie_pig"),
+            (MobSpecies::Giant, "zombie"),
+            (MobSpecies::Wolf, "wolf"),
+        ] {
+            let mut sim = fixture();
+            sim.player.hurt(
+                2,
+                2,
+                DamageType::Combat,
+                Some(Assailant::mob(mob, DVec3::ZERO)),
+            );
+            let key = format!("messages.death.player.killed_by.{cause}");
+            assert!(
+                sim.step(Default::default())
+                    .unwrap()
+                    .iter()
+                    .any(|e| matches!(e,SimEvent::PlayerDeath{key:k} if *k==key))
+            );
+        }
+        // HEAL-05, PLAYER-20: save the actual timers, including negative fire.
+        {
+            let mut sim = fixture();
+            sim.player.restore_fire(-12);
+            sim.player.damage(2);
+            sim.step(InputFrame::default()).unwrap();
+            let blank = Tag::Compound(Default::default());
+            let saved = crate::save_state::write_player(&blank, &sim.player, &sim.inventory);
+            assert_eq!(saved.get_short("Fire"), Some(-12));
+            assert_eq!(saved.get_short("HurtTime"), Some(9));
+            assert_eq!(saved.get_short("DeathTime"), Some(1));
+            let mut restored = Player::new(DVec3::ZERO);
+            crate::save_state::read_player(&saved, &mut restored, &mut sim.inventory);
+            assert_eq!(
+                (
+                    restored.saved_fire(),
+                    restored.hurt_time,
+                    restored.death_time
+                ),
+                (-12, 9, 1)
+            );
+            for t in 2..=22 {
+                sim.step(InputFrame::default()).unwrap();
+                let count = sim
+                    .drain_particles()
+                    .into_iter()
+                    .filter(|p| matches!(p.kind, crate::sim::ParticleKind::DeathPuff { .. }))
+                    .count();
+                assert_eq!(count, if t == 21 { 20 } else { 0 });
+            }
+        }
+        // HEAL-03/04/05: flash protection runs through the hazard pass, then
+        // queued food advances even for a sleeping or freshly killed player.
+        for sleeping in [false, true] {
+            for protected in [false, true] {
+                let mut sim = fixture();
+                let p = &mut sim.player;
+                p.sleeping = sleeping;
+                p.fire_ticks = 20;
+                p.invulnerable_ticks = if protected { 11 } else { 0 };
+                p.last_damage = 1;
+                p.healing.insert(BUCKET_IRON, (2, 3));
+                p.tick_body(
+                    &sim.world,
+                    &InputFrame::default(),
+                    Weather::Clear,
+                    Travel::Stationary,
+                    false,
+                );
+                assert_eq!(p.health, if protected { 2 } else { 0 });
+                assert_eq!(p.queued_healing(), 1);
+                assert_eq!(p.hearts_flash_time(), if protected { 10 } else { 19 });
+                for _ in 0..4 {
+                    p.tick(&sim.world, &InputFrame::default());
+                }
+                assert_eq!(p.queued_healing(), 0);
+                assert_eq!(p.health, if protected { 3 } else { 0 });
+            }
+        }
+        // PLAYER-20/21, HAZ-09: dry contact and Player.lavaHurt use
+        // distinct timers, even with a full set of diamond armor.
+        {
+            let mut sim = fixture();
+            let p = &mut sim.player;
+            p.health = 20;
+            p.armor = [16438, 16439, 16440, 16441].map(|id| Some(crate::ItemStack::new(id, 1)));
+            p.refresh_armor();
+            let body = p.bounds();
+            p.fire_contact(&sim.world, body, false, false);
+            let head = BlockPos { x: 8, y: 11, z: 8 };
+            sim.world.set_block(head, FIRE, 0);
+            for _ in 0..19 {
+                p.fire_contact(&sim.world, body, false, false);
+                assert!(!p.is_burning());
+            }
+            p.fire_contact(&sim.world, body, false, false);
+            assert_eq!(p.fire_ticks, 300);
+            sim.world.set_block(head, FLUID_LAVA_STILL, 0);
+            let (lava, acid) = liquid::damaging_liquids(&sim.world, body);
+            assert!(lava);
+            p.environment_before_move(&sim.world, false, lava, acid, Travel::Normal);
+            assert_eq!(p.fire_ticks, 85);
+        }
         {
             for cause in [
                 "lava", "acid", "spikes", "fall", "drowned", "fire", "generic",

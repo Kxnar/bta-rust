@@ -28,6 +28,77 @@ fn broken(s: &Sim) -> bool {
 /// `doExplosionGriefing` and player blasts always break blocks.
 #[test]
 fn explosions_random_ticks_and_drop_lifetimes() {
+    // BLAST-04: pinned World.getSeenPercent returns 0 for the two
+    // non-solid blocks as well as stone, and 1 for the air control.
+    {
+        let mut s = flat();
+        let eye = DVec3::new(7.5, 10.25, 8.5);
+        let pos = DVec3::new(9.5, 10.25, 8.5);
+        let b = crate::Aabb {
+            min_x: 9.4,
+            min_y: 10.2,
+            min_z: 8.45,
+            max_x: 9.6,
+            max_y: 10.3,
+            max_z: 8.55,
+        };
+        for id in [AIR, TORCH_COAL, FLOWER_YELLOW, STONE] {
+            s.world.set_block(BlockPos { x: 8, y: 10, z: 8 }, id, 0);
+            let (_, v) = crate::explosion::impact(&s.world, eye, 2., pos, b, false).unwrap();
+            assert_eq!(v, if id == AIR { DVec3::X } else { DVec3::ZERO }, "{id}");
+        }
+    }
+    // BLAST-01/02/03: ordinary blasts exclude the shooter, cannonballs
+    // include it, reach 4.5 blocks, and leave terrain intact.
+    {
+        use crate::entities::WorldEntityKind::*;
+        let mut s = flat();
+        let center = DVec3::new(6.5, 11., 6.5);
+        let block = BlockPos { x: 5, y: 11, z: 6 };
+        s.world.set_block(block, STONE, 0);
+        s.player.position = center + DVec3::X * 4.;
+        s.player.set_creative(true);
+        for kind in [
+            PrimedTnt,
+            FallingBlock,
+            Arrow,
+            Egg,
+            Dropped(ItemStack::new(STONE, 1)),
+        ] {
+            s.entities
+                .spawn_extended(kind, s.player.position, DVec3::ZERO);
+        }
+        s.explode_from(
+            center,
+            1.5,
+            Blast {
+                source: BlastSource::Cannonball {
+                    player: true,
+                    mob: None,
+                },
+                flaming: false,
+            },
+        );
+        assert_eq!(s.world.block(block), STONE);
+        assert!((s.player.velocity.x - 10. / 9.).abs() < 1e-10);
+        assert!(s.player.velocity.y > 0.);
+        let mut count = 0;
+        for e in s.extended_entities() {
+            assert!((e.velocity.x - 10. / 9.).abs() < 1e-10);
+            count += 1;
+        }
+        assert_eq!(count, 5);
+        s.player.velocity = DVec3::ZERO;
+        s.explode_from(
+            center,
+            3.,
+            Blast {
+                source: BlastSource::Player,
+                flaming: false,
+            },
+        );
+        assert_eq!(s.player.velocity, DVec3::ZERO);
+    }
     {
         let center = DVec3::new(8.5, 4., 8.5);
         let cases = [

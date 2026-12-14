@@ -255,6 +255,7 @@ impl LiveApp {
             yaw: Some(s.yaw),
             pitch: Some(s.pitch),
             commands: std::mem::take(&mut s.commands),
+            left_handed: self.launcher.config.option_switch("left_handed", false),
             attack_suppressed: self.gui.top() == Some(&Screen::Guidebook),
             ..Default::default()
         };

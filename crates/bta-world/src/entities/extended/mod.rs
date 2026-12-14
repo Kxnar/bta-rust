@@ -16,6 +16,11 @@ pub(in crate::entities) use wolves::wolf_armor_damage;
 pub(crate) use wolves::{local_owner, owned_wolf, tamed_wolf, wolf_armor_material};
 #[derive(Default)]
 struct TickEffects {
+    shot_index: usize,
+    hit_fireball: bool,
+    triple_hit: bool,
+    pickups: Vec<crate::ItemStack>,
+    ignitions: Vec<physics::RaycastHit>,
     particles: Vec<crate::sim::ParticleEvent>,
     blasts: Vec<(DVec3, f32, Blast)>,
     hits: Vec<HitEffect>,
@@ -26,6 +31,8 @@ struct TickEffects {
 }
 
 struct HitEffect {
+    golden: Option<usize>,
+    flaming: bool,
     id: u64,
     species: MobSpecies,
     hurt: Hurt,
@@ -33,6 +40,10 @@ struct HitEffect {
 }
 
 pub(crate) struct ExtraTickOutcome {
+    pub hit_fireball: bool,
+    pub triple_hit: bool,
+    pub pickups: Vec<crate::ItemStack>,
+    pub ignitions: Vec<physics::RaycastHit>,
     pub particles: Vec<crate::sim::ParticleEvent>,
     pub blasts: Vec<(DVec3, f32, Blast)>,
     pub player_kills: Vec<MobSpecies>,
@@ -81,7 +92,7 @@ impl<K> Entity<K> {
                 age_ticks: self.age as f32,
                 ..pose(&self.state, kind)
             },
-            wolf_shake: self.wolf_shake.sample(partial),
+            wolf_shake: self.wolf_pose(partial),
             velocity: self.velocity,
             target: self.target,
             health: match kind {
@@ -204,7 +215,7 @@ impl Entities {
         fishing: bool,
     ) -> ExtraTickOutcome {
         let mut rng = JavaRandom::new(world.generator.seed);
-        self.tick_extra_with_rng(world, player, env, fishing, &mut rng)
+        self.tick_extra_with_rng(world, player, env, fishing, &mut rng, None)
     }
     pub(crate) fn tick_extra_with_rng(
         &mut self,
@@ -213,6 +224,7 @@ impl Entities {
         env: &MobEnv,
         fishing: bool,
         world_rng: &mut JavaRandom,
+        mut pickup: Option<(&mut Inventory, &RegistryBundle)>,
     ) -> ExtraTickOutcome {
         let sky_darkness = env.sky_darkness;
         let fishing = fishing.then_some(env);
@@ -245,7 +257,8 @@ impl Entities {
         let mut hooks = Vec::new();
         let mut paintings = self.painting_boxes();
         let mut painting_drops = Vec::new();
-        self.extra.retain_mut(|e| {
+        let reach = player.bounds().expand(-1., -0.5, -1.).expand(1., 0.5, 1.);
+        let mut tick = |e: &mut Entity<WorldEntityKind>, index: usize| {
             use WorldEntityKind::*;
             let p = e.state.position;
             if e.asleep || !world.has_chunk(crate::sim::column(p)) {
@@ -283,6 +296,15 @@ impl Entities {
                     return true;
                 }
                 PrimedTnt => {
+                    // EntityPrimedTNT.tick calls checkOnWater twice at the same pose.
+                    let (wet, current) =
+                        crate::player::liquid::water_contact(world, e.ext_bounds(), true);
+                    if wet {
+                        e.fall_distance = 0.;
+                        e.fire = 0;
+                        e.velocity += current;
+                        e.velocity += current;
+                    }
                     e.velocity.y -= 0.04;
                     let m = move_body(world, e.ext_bounds(), e.velocity, e.grounded, 0.);
                     e.state.position += m.delta;
@@ -309,6 +331,13 @@ impl Entities {
                 }
                 Arrow | FlamingArrow | GoldenArrow | PurpleArrow | Snowball | Egg | Pebble
                 | Cannonball | Fireball => {
+                    if !player.dead
+                        && let Some((inv, reg)) = &mut pickup
+                        && e.recover_arrow(reach, inv, reg, &mut effects)
+                    {
+                        return false;
+                    }
+                    effects.shot_index = index;
                     return projectiles::tick_projectile(e, world, player, &targets, &mut effects);
                 }
                 FallingBlock => {
@@ -364,6 +393,11 @@ impl Entities {
                 && !matches!(k, MobSpecies::FireflyCluster | MobSpecies::Butterfly)
             {
                 if k == MobSpecies::Wolf {
+                    let held = pickup
+                        .as_ref()
+                        .and_then(|(inv, _)| inv.held())
+                        .map(|s| s.id);
+                    e.update_interest(held);
                     wolf_shake::tick(e, world, env, &mut effects);
                 }
                 let b = e.ext_bounds();
@@ -380,6 +414,13 @@ impl Entities {
                 e.block_effects(world, e.ext_bounds(), e.was_in_water == Some(true));
             }
             matches!(kind, Mob(_)) || e.state.position.y >= -64.
+        };
+        // Use the post-retain index for accepted golden hits, without a second search.
+        let mut retained = 0;
+        self.extra.retain_mut(|e| {
+            let keep = tick(e, retained);
+            retained += usize::from(keep);
+            keep
         });
         pushes.finish(self);
         self.apply_hooks(hooks, player.position);
@@ -391,7 +432,14 @@ impl Entities {
         let mut player_kills = Vec::new();
         for hit in effects.hits {
             let by_player = hit.hurt.attacker == Attacker::Player;
-            if let Some(killed) = self.hurt_actor_outcome(hit.id, hit.species, hit.hurt) {
+            if let Some(killed) =
+                self.projectile_outcome(hit.id, hit.species, hit.hurt, hit.flaming)
+            {
+                if let Some(index) = hit.golden {
+                    let arrow = &mut self.extra[index];
+                    arrow.projectile_hits = arrow.projectile_hits.saturating_add(1);
+                    effects.triple_hit |= arrow.projectile_hits >= 3;
+                }
                 self.sounds.extend(hit.sound);
                 if killed && by_player {
                     player_kills.push(hit.species);
@@ -403,8 +451,18 @@ impl Entities {
         }
         for (stack, p) in effects.drops {
             self.spawn(EntityKind::Dropped(stack), p, DVec3::ZERO);
+            if stack.id == crate::ids::AMMO_PEBBLE {
+                let drop = self.list.last_mut().unwrap();
+                let mut spread = || f64::from((drop.rng.next_double() * 0.2 - 0.1) as f32);
+                drop.velocity = DVec3::new(spread(), 0.2, spread());
+                drop.pickup_delay = 0;
+            }
         }
         ExtraTickOutcome {
+            pickups: effects.pickups,
+            ignitions: effects.ignitions,
+            hit_fireball: effects.hit_fireball,
+            triple_hit: effects.triple_hit,
             particles: effects.particles,
             blasts: effects.blasts,
             player_kills,
@@ -500,6 +558,7 @@ impl Entity<WorldEntityKind> {
                 (a.width, a.height)
             }
             WorldEntityKind::PrimedTnt | WorldEntityKind::FallingBlock => (0.98, 0.98),
+            WorldEntityKind::Fireball => (1., 1.),
             WorldEntityKind::Boat => (1.5, 0.6),
             WorldEntityKind::Minecart => (0.98, 0.7),
             _ => (0.25, 0.25),

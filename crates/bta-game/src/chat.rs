@@ -1150,10 +1150,15 @@ fn run(line: &str, player: &str, sim: &mut Sim, msg: Messages<'_>) -> CommandOut
             let Ok(amount) = amount.parse::<i32>() else {
                 return CommandOutput::error("Invalid amount");
             };
-            if amount < 0 || !targets_local_player(target, player) {
+            let selector = if targets_local_player(target, player) {
+                "@s"
+            } else {
+                target
+            };
+            let Some(count) = sim.command_heal(selector, amount) else {
                 return CommandOutput::error("Usage: /heal <entity> <amount>");
-            }
-            CommandOutput::say(if sim.command_heal_local(amount) {
+            };
+            CommandOutput::say(if count == 1 {
                 msg.text(
                     "command.commands.heal.success_single",
                     "Healed %s entity",
@@ -1163,7 +1168,7 @@ fn run(line: &str, player: &str, sim: &mut Sim, msg: Messages<'_>) -> CommandOut
                 msg.text(
                     "command.commands.heal.success_multiple",
                     "Healed %s entities",
-                    &[&0],
+                    &[&count],
                 )
             })
         }

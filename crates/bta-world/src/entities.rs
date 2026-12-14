@@ -181,6 +181,7 @@ struct Entity<K = EntityKind> {
     velocity: DVec3,
     push: Push,
     age: u32,
+    projectile_hits: u8,
     grounded: bool,
     horizontal_collision: bool,
     path_controlled: bool,
@@ -192,6 +193,8 @@ struct Entity<K = EntityKind> {
     walk_dist: f32,
     next_step: i32,
     wolf_shake: extended::WolfShake,
+    wolf_interest: [f32; 2],
+    wolf_attack: u8,
     was_in_water: Option<bool>,
     water_entry: Option<crate::sim::ParticleEvent>,
     chicken_flapping: f32,
@@ -335,6 +338,8 @@ impl MobFeedback<'_> {
 pub struct Entities {
     /// Loaded minecart IDs and their non-player passengers.
     cart_passengers: std::collections::BTreeMap<u64, u64>,
+    /// Boat indices rebuilt once per vehicle pass, reusing the backing storage.
+    boat_indices: Vec<usize>,
     next: u64,
     list: Vec<Entity>,
     hostiles: Vec<Entity<HostileKind>>,
@@ -893,6 +898,7 @@ impl<K> Entity<K> {
             velocity,
             push: Push::default(),
             age: 0,
+            projectile_hits: 0,
             grounded: false,
             horizontal_collision: false,
             path_controlled: false,
@@ -903,6 +909,8 @@ impl<K> Entity<K> {
             walk_dist: 0.,
             next_step: 1,
             wolf_shake: Default::default(),
+            wolf_interest: [0.; 2],
+            wolf_attack: 0,
             was_in_water: None,
             water_entry: None,
             chicken_flapping: 1.,

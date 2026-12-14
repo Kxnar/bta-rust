@@ -81,12 +81,10 @@ impl Sim {
         .then_some((target, Direction::Up))
     }
     pub fn target(&self) -> Option<RaycastHit> {
-        physics::raycast_selection(
-            &self.world,
-            self.player.eye(),
-            self.player.look(),
-            self.player.reach(),
-        )
+        self.target_from(self.player.eye(), self.player.look())
+    }
+    pub fn target_from(&self, eye: DVec3, look: DVec3) -> Option<RaycastHit> {
+        physics::raycast_selection(&self.world, eye, look, self.player.reach())
     }
 
     pub fn pick_target(&self) -> Option<RaycastHit> {
@@ -774,7 +772,16 @@ impl Sim {
         }
     }
 
+    #[cfg(test)]
     pub(super) fn use_block(&mut self, hit: RaycastHit, events: &mut Vec<SimEvent>) -> bool {
+        self.use_block_from(hit, events, (self.player.eye(), false))
+    }
+    pub(super) fn use_block_from(
+        &mut self,
+        hit: RaycastHit,
+        events: &mut Vec<SimEvent>,
+        launch: (DVec3, bool),
+    ) -> bool {
         let p = hit.pos;
         let id = self.world.block(p);
         let meta = self.world.meta(p);
@@ -990,12 +997,12 @@ impl Sim {
         }
         if stack.id == AMMO_PEBBLE {
             if !self.place_pebbles(hit, events) {
-                self.launch_held();
+                self.launch_held(launch);
             }
             return false;
         }
         // These are Java's item-on-air fallback, even if the ray hit a tile.
-        if self.launch_held() || self.use_bucket(events) || self.use_held_item() {
+        if self.launch_held(launch) || self.use_bucket(events) || self.use_held_item() {
             return false;
         }
         if matches!(stack.id, 16387 | 16529) {
