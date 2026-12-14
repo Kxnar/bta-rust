@@ -4,6 +4,34 @@ use crate::{entities, inventory};
 #[test]
 fn mob_lighting_projectiles_and_poses() {
     {
+        use bta_core::nbt::NbtTag as Tag;
+        use entities::{Entities, MobSpecies, WorldEntityKind};
+        // MODEL-01 and MODEL-02: `MobCreeper.getSwelling` and `getPowered`.
+        let world = flat_area();
+        let mut mobs = Entities::default();
+        let creeper = WorldEntityKind::Mob(MobSpecies::Creeper);
+        let id = mobs.spawn_extended(creeper, DVec3::new(5.5, 7., 5.5), DVec3::ZERO);
+        let fields = mobs.data_mut(id).unwrap();
+        fields.insert("powered".into(), Tag::Byte(1));
+        let saved = mobs.records(None).into_values().flatten().next().unwrap();
+        let mut mobs = Entities::default();
+        assert!(mobs.load(&saved));
+        assert!(mobs.interpolated_hostiles(0.).next().unwrap().charged);
+        let mut player = crate::Player::new(DVec3::new(5.5, 7., 7.5));
+        // One tick to acquire the target, then four fuse ticks.
+        for tick in 1..=5 {
+            mobs.begin_tick();
+            mobs.update_hostiles(&world, &mut player, tick, 0);
+        }
+        let pose = mobs.interpolated_hostiles(0.25).next().unwrap();
+        assert!(
+            (pose.swelling - 3.25 / 28.).abs() < 1e-6,
+            "{}",
+            pose.swelling
+        );
+        assert!(pose.charged);
+    }
+    {
         use entities::{MobSpecies, WorldEntityKind};
 
         let mut world = flat();
@@ -57,7 +85,7 @@ fn mob_lighting_projectiles_and_poses() {
     {
         use bta_core::nbt::NbtTag as Tag;
         use entities::{MobSpecies, WorldEntityKind};
-        let world = flat();
+        let world = flat_area();
         let mut mobs = entities::Entities::default();
         let skeleton = DVec3::new(5.5, 7., 5.5);
         let owner = mobs.spawn_extended(
@@ -69,23 +97,33 @@ fn mob_lighting_projectiles_and_poses() {
         mobs.update_hostiles(&world, &mut player, 1, 0);
         mobs.update_hostiles(&world, &mut player, 2, 0);
 
-        let mut arrows = mobs
-            .extended_entities()
-            .filter(|e| e.pose.kind == WorldEntityKind::Arrow);
-        let arrow = arrows.next().expect("skeleton fired at visible player");
-        assert!(arrows.next().is_none());
-        let head = f64::from(MobSpecies::Skeleton.properties().height * 0.85);
-        let expected = skeleton + DVec3::new(-0.16, head - 0.1, 0.);
-        assert!(arrow.pose.position.distance(expected) < 1e-6);
-        assert_eq!(
-            arrow.data.get("BtaRustOwner"),
-            Some(&Tag::Long(owner as i64))
-        );
-        assert!(arrow.velocity.z > 0.4 && arrow.velocity.y > 0.);
-        assert!(
-            (arrow.pose.yaw - arrow.velocity.x.atan2(arrow.velocity.z).to_degrees() as f32).abs()
-                < 1e-5
-        );
+        {
+            let mut arrows = mobs
+                .extended_entities()
+                .filter(|e| e.pose.kind == WorldEntityKind::Arrow);
+            let arrow = arrows.next().expect("skeleton fired at visible player");
+            assert!(arrows.next().is_none());
+            let head = f64::from(MobSpecies::Skeleton.properties().height * 0.85);
+            let expected = skeleton + DVec3::new(-0.16, head - 0.1, 0.);
+            assert!(arrow.pose.position.distance(expected) < 1e-6);
+            assert_eq!(
+                arrow.data.get("BtaRustOwner"),
+                Some(&Tag::Long(owner as i64))
+            );
+            assert!(arrow.velocity.z > 0.4 && arrow.velocity.y > 0.);
+            assert!(
+                (arrow.pose.yaw - arrow.velocity.x.atan2(arrow.velocity.z).to_degrees() as f32)
+                    .abs()
+                    < 1e-5
+            );
+        }
+        // MODEL-14: tick 2 fires and resets attackTime to 30. A skeleton
+        // shows the arrow only when the remaining cooldown is below five.
+        for tick in 3..=32 {
+            mobs.update_hostiles(&world, &mut player, tick, 0);
+            let pose = mobs.interpolated_hostiles(1.).next().unwrap();
+            assert_eq!(pose.nocked, (28..32).contains(&tick), "tick {tick}");
+        }
     }
     {
         use crate::entities::{MobSpecies, WorldEntityKind};

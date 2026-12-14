@@ -1,7 +1,7 @@
 //! Entity appearances, weather, screen and lighting effects for one rendered frame.
 use bta_world::{
     BlockPos, ItemStack,
-    entities::{EntityKind, HostileKind, MobKind},
+    entities::{EntityKind, HostileKind, MobKind, VehiclePose},
 };
 use glam::DVec3;
 
@@ -117,6 +117,8 @@ pub struct ScreenEffects {
     pub vignette: f32,
     /// Camera inside lava (red EXP fog).
     pub in_lava: bool,
+    /// The block whose texture covers the view of a player stuck inside it.
+    pub in_wall: Option<(u16, u8)>,
     /// Carved pumpkin helmet: `misc/pumpkinblur.png` over the screen.
     pub pumpkin: bool,
     /// `WorldRenderer.getViewMatrix` nausea warp: the lerped `timeInPortal`, or 0
@@ -187,7 +189,16 @@ pub struct PlayerModel {
     pub limb_swing: f32,
     pub limb_swing_amount: f32,
     pub swing_progress: f32,
+    /// `tickCount + partialTick`, the idle arm sway's phase.
+    pub age_ticks: f32,
     pub sneaking: bool,
+    /// Riding a vehicle or sitting in a seat (MODEL-08).
+    pub mounted: bool,
+    /// Carrying a block in both arms (`Player.getHeldObject`).
+    pub carrying: bool,
+    pub holding_item: bool,
+    /// `BlockLogicBed.DIRECTION` of the bed slept in (MODEL-03).
+    pub sleeping: Option<u8>,
     pub hurt_ticks: u8,
     /// Helmet, chestplate, leggings, boots.
     pub armor: [Option<ArmorMaterial>; 4],
@@ -202,7 +213,12 @@ impl Default for PlayerModel {
             limb_swing: 0.,
             limb_swing_amount: 0.,
             swing_progress: 0.,
+            age_ticks: 0.,
             sneaking: false,
+            mounted: false,
+            carrying: false,
+            holding_item: false,
+            sleeping: None,
             hurt_ticks: 0,
             armor: [None; 4],
         }
@@ -255,8 +271,14 @@ pub enum EntityAppearance {
         count: u8,
         color: [f32; 3],
     },
-    Boat,
-    Minecart,
+    Boat {
+        pose: VehiclePose,
+    },
+    Minecart {
+        pose: VehiclePose,
+        /// The chest or furnace the cart carries, as block and metadata.
+        cargo: Option<(u16, u8)>,
+    },
     /// Pitch in degrees; `shake` is the arrow wobble after impact.
     Arrow {
         pitch: f32,

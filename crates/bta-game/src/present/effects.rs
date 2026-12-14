@@ -921,8 +921,18 @@ impl ClientEffects {
         let armor = p.armor;
         let mat = |i: usize| armor[i].and_then(|s| armor_material(&sim.registry, s.id));
         let swing = (p.swing_progress - p.prev_swing_progress).rem_euclid(1.0);
+        // MODEL-03: `Player.sleepInBedAt` puts the sleeper beside the pillow.
+        let bed = p.sleep_pos.filter(|_| p.sleeping).map(|head| {
+            let dir = sim.world.meta(head) & 3;
+            let (x, z) = [(0.5, 0.9), (0.1, 0.5), (0.5, 0.1), (0.9, 0.5)][usize::from(dir)];
+            let corner = DVec3::new(f64::from(head.x), f64::from(head.y), f64::from(head.z));
+            (dir, corner + DVec3::new(x, 0.9375, z))
+        });
         PlayerModel {
-            position: self.prev_pos.lerp(self.pos, f64::from(t)),
+            position: bed.map_or_else(
+                || self.prev_pos.lerp(self.pos, f64::from(t)),
+                |(_, position)| position,
+            ),
             body_yaw: self.prev_body_yaw + wrap_degrees(self.body_yaw - self.prev_body_yaw) * t,
             head_yaw: p.yaw,
             head_pitch: p.pitch,
@@ -931,7 +941,12 @@ impl ClientEffects {
                 + (self.limb_amount - self.prev_limb_amount) * t)
                 .min(1.0),
             swing_progress: (p.prev_swing_progress + t * swing).fract(),
+            age_ticks: sim.ticks as f32 + t,
             sneaking: p.crouched,
+            mounted: sim.is_riding(),
+            carrying: p.held_object.is_some(),
+            holding_item: sim.inventory.held().is_some(),
+            sleeping: bed.map(|(dir, _)| dir),
             hurt_ticks: self.hurt_time,
             armor: [mat(3), mat(2), mat(1), mat(0)],
         }
@@ -976,6 +991,12 @@ impl ClientEffects {
                 0.0
             },
             in_lava: matches!(eye_id, ids::FLUID_LAVA_FLOWING | ids::FLUID_LAVA_STILL),
+            in_wall: if third {
+                None
+            } else {
+                let camera = self.prev_pos.lerp(self.pos, f64::from(t)) + eye - sim.player.position;
+                sim.view_obstruction(camera)
+            },
             pumpkin: !third && opts.world_overlays && self.wearing_pumpkin(sim),
             portal_warp: if self.screen_motion {
                 self.prev_portal + (self.portal - self.prev_portal) * t

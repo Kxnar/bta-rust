@@ -62,6 +62,19 @@ pub(super) fn held_item(
     }
     let eye = camera.camera_pos.as_vec3();
     let lit = sample_light(eye);
+    // Java only looks at the carried block when the selected slot is empty.
+    if let Some(block) = world.carried.filter(|_| world.held_item_id.is_none()) {
+        // MODEL-04: `ItemRenderer.renderItemInFirstPerson` with both arms full.
+        let turn = world.swing_progress.clamp(0., 1.) * PI * 2.;
+        let basis = world.view_bob(true)
+            * t(0., (turn - PI / 2.).sin() / 33., 0.)
+            * Mat4::from_scale(Vec3::new(1., -1., 1.))
+            * rx(-turn.sin() * 5.)
+            * carried_block();
+        let flags = 1 | (u32::from(lit) << 8);
+        push_block(cache, out, assets, block, basis, flags, [255; 4]);
+        return;
+    }
     let layer = world
         .held_item_id
         .and_then(|id| {
@@ -126,6 +139,7 @@ pub(super) fn held_item(
             hand: true,
             tint,
             normal_xform,
+            nocked: world.nocked_arrow,
         },
     );
 }

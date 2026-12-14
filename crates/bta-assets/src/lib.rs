@@ -171,6 +171,8 @@ pub struct PreparedAssets {
     /// `ItemModelDispatcher` render hints.
     pub item_hints: ItemRenderHints,
     model_display_overrides: models::ModelDisplayOverrides,
+    /// Filled by its own thread, so that no frame and no load waits for the JSON files.
+    model_extras: std::sync::Arc<std::sync::OnceLock<models::BlockModelExtras>>,
     /// Title splash lines in JAR order.
     pub splashes: Vec<String>,
     /// Paths relative to `textures/`. Decode one with [`Self::load_texture`].
@@ -331,6 +333,20 @@ impl PreparedAssets {
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
                 Err(error) => return Err(error).context("reading pack model display poses"),
             };
+        let model_extras = std::sync::Arc::<std::sync::OnceLock<_>>::default();
+        {
+            let (cell, dir) = (model_extras.clone(), assets.join("models"));
+            let bindings = registry.block_models.clone();
+            std::thread::spawn(move || {
+                cell.get_or_init(|| match ModelLibrary::load_dir(&dir) {
+                    Ok(library) => library.extras(&bindings),
+                    Err(error) => {
+                        tracing::warn!("block model overlays and poses: {error:#}");
+                        models::BlockModelExtras::default()
+                    }
+                });
+            });
+        }
         timings.visuals = tv.elapsed();
         timings.total = t0.elapsed();
         tracing::info!(
@@ -358,6 +374,7 @@ impl PreparedAssets {
             entity_geo,
             item_hints,
             model_display_overrides,
+            model_extras,
             splashes: gameplay.splashes,
             gameplay_sprites: gameplay.sprites,
             timings,
@@ -413,6 +430,34 @@ impl PreparedAssets {
         let model = self.visuals.model(visual)?;
         let display = self.model_display_overrides.get(&model.id)?;
         Some(display.get(context).copied().unwrap_or_default())
+    }
+
+    fn model_extras(&self) -> &models::BlockModelExtras {
+        self.model_extras.wait()
+    }
+
+    /// MODEL-14: how `ItemModelBlock` holds a 3D block in the right or left hand.
+    pub fn third_person_block(&self, block: u16, left_handed: bool) -> models::ModelDisplayPos {
+        self.model_extras()
+            .third_person
+            .get(&block)
+            .map_or(models::THIRD_PERSON_BLOCK, |poses| {
+                poses[usize::from(left_handed)]
+            })
+    }
+
+    /// MODEL-10: `BlockModel.getOverlayTexture`, the north side or a JSON model's
+    /// `overlay` texture, as an atlas layer.
+    pub fn block_overlay_layer(&self, block: u16, meta: u8) -> Option<u16> {
+        let visual = self.visuals.get(block.into(), meta);
+        let layer = match self.visuals.model(visual) {
+            None => visual.side_layers[2],
+            Some(model) => {
+                let name = self.model_extras().overlays.get(&model.id)?;
+                self.atlas.layer(name)
+            }
+        };
+        (layer != atlas::MISSING_LAYER).then_some(layer)
     }
 
     /// Item renders full-bright (`ItemModelStandard.itemfullBright`).

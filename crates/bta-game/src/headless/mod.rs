@@ -111,12 +111,9 @@ fn hud_list(
         debug: Some(hud.debug),
         preparing: false,
     };
-    // The oracle never moves the cursor: LWJGL's (0, 0) is the bottom-left corner,
-    // which is where `ScreenInventory` aims the player preview.
-    let input = UiInput {
-        mouse: [0.0, h as f32],
-        ..UiInput::default()
-    };
+    // `ScreenInventory` stores the cursor after drawing, so the oracle's only frame
+    // aims the player preview at the initial (0, 0), the top-left corner.
+    let input = UiInput::default();
     gui.draw(&mut list, w as f32, h as f32, &input, &mut ctx);
     (list, gui.backdrop)
 }

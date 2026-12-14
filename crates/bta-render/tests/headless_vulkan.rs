@@ -717,6 +717,9 @@ fn capture_parity(
         skin_variant: 0,
         chicken_flap: [0.; 2],
         fade_alpha: 1.,
+        swelling: 0.,
+        charged: false,
+        nocked: false,
     };
     for kind in [
         HostileKind::Zombie,
@@ -763,6 +766,9 @@ fn capture_parity(
         skin_variant: 0,
         chicken_flap: [0.; 2],
         fade_alpha: 1.,
+        swelling: 0.,
+        charged: false,
+        nocked: false,
     });
     renderer.render_frame(&frame, &empty)?;
     assert!(differing_pixels(&terrain, &renderer.capture_offscreen_rgba()?.2) > 300);

@@ -134,6 +134,12 @@ impl BtaRenderer {
             }
         }
     }
+    /// Charged creepers add light to whatever is behind them, so they follow the sky.
+    pub(super) fn draw_charged(&self, pass: &mut RenderPass) {
+        self.models
+            .draw(pass, &self.pipes.entity_charged, Group::Charged);
+        self.models.draw(pass, &self.pipes.entity_tint, Group::Tint);
+    }
     pub(super) fn draw_block_overlays(
         &self,
         pass: &mut RenderPass,
@@ -314,6 +320,40 @@ impl BtaRenderer {
                 misc::VIGNETTE,
             ));
         }
+        if fx.burning {
+            let (texture, tint) = if fx.sulfuric_fire {
+                ("minecraft:block/fire_sulfuric", [255, 179, 61, 217])
+            } else {
+                ("minecraft:block/fire", [255, 255, 255, 217])
+            };
+            let layer = u32::from(assets.atlas.layer(texture));
+            if layer != 0 {
+                // Two tilted fire sheets rising from the bottom corners.
+                for (x0, flip) in [(-0.1 * w, false), (0.5 * w, true)] {
+                    let uv = if flip {
+                        [1., 0., 0., 1.]
+                    } else {
+                        [0., 0., 1., 1.]
+                    };
+                    sprites.push(Sprite::new(
+                        [x0, 0.45 * h, 0.6 * w, 0.6 * h],
+                        uv,
+                        tint,
+                        3,
+                        layer,
+                    ));
+                }
+            }
+        }
+        if let Some((block, meta)) = fx.in_wall
+            && let Some(layer) = assets.block_overlay_layer(block, meta)
+        {
+            // MODEL-10: `ItemRenderer.renderInsideOfBlock`, mirrored. Java leaves blending off
+            // here, so its half alpha has no effect.
+            let c = if effects.fullbright { 255 } else { 26 };
+            let uv = [1., 0., 0., 1.];
+            sprites.push(Sprite::new(full, uv, [c, c, c, 255], 3, layer.into()));
+        }
         if camera.underwater {
             let frame = ctx.frame;
             let source = frame.world.source;
@@ -354,31 +394,6 @@ impl BtaRenderer {
                 12,
                 misc::WATER,
             ));
-        }
-        if fx.burning {
-            let (texture, tint) = if fx.sulfuric_fire {
-                ("minecraft:block/fire_sulfuric", [255, 179, 61, 217])
-            } else {
-                ("minecraft:block/fire", [255, 255, 255, 217])
-            };
-            let layer = u32::from(assets.atlas.layer(texture));
-            if layer != 0 {
-                // Two tilted fire sheets rising from the bottom corners.
-                for (x0, flip) in [(-0.1 * w, false), (0.5 * w, true)] {
-                    let uv = if flip {
-                        [1., 0., 0., 1.]
-                    } else {
-                        [0., 0., 1., 1.]
-                    };
-                    sprites.push(Sprite::new(
-                        [x0, 0.45 * h, 0.6 * w, 0.6 * h],
-                        uv,
-                        tint,
-                        3,
-                        layer,
-                    ));
-                }
-            }
         }
         if fx.portal > 0. {
             let layer = u32::from(assets.atlas.layer("minecraft:block/portal_nether"));

@@ -26,6 +26,7 @@ use bta_core::{registry::RegistryBundle, rng::JavaRandom};
 pub use extended::{MobProperties, MobSpecies, WolfShakePose, WorldEntity, WorldEntityKind};
 use glam::DVec3;
 use std::collections::BTreeMap;
+pub use vehicles::VehiclePose;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MobKind {
     Pig,
@@ -72,6 +73,12 @@ pub struct EntityRenderState<K = EntityKind> {
     pub chicken_flap: [f32; 2],
     /// `EntityItem.getDespawnFadeAlpha` (MODEL-06); 1 for everything else.
     pub fade_alpha: f32,
+    /// `MobCreeper.getSwelling` (MODEL-01); 0 for everything else.
+    pub swelling: f32,
+    /// `MobCreeper.getPowered` (MODEL-02).
+    pub charged: bool,
+    /// A skeleton's bow shows an arrow: `attackTime < 5` (MODEL-14).
+    pub nocked: bool,
 }
 fn mob_movement_scale(world: &World, position: DVec3, grounded: bool) -> f32 {
     if grounded {
@@ -122,6 +129,9 @@ impl<K> EntityRenderState<K> {
             skin_variant: self.skin_variant,
             chicken_flap: self.chicken_flap,
             fade_alpha: self.fade_alpha,
+            swelling: self.swelling,
+            charged: self.charged,
+            nocked: self.nocked,
         }
     }
 }
@@ -176,6 +186,9 @@ struct Entity<K = EntityKind> {
     path_controlled: bool,
     cart_flipped: bool,
     vehicle_damage: i32,
+    /// `timeSinceHit` and whether `hurtDirection` is negative (MODEL-05).
+    vehicle_hit: u8,
+    vehicle_rock: bool,
     walk_dist: f32,
     next_step: i32,
     wolf_shake: extended::WolfShake,
@@ -769,6 +782,7 @@ impl<K: Clone> Entity<K> {
             p.head_yaw = angle(prev.head_yaw, p.head_yaw);
             p.yaw = angle(prev.yaw, p.yaw);
             p.head_pitch = prev.head_pitch + (p.head_pitch - prev.head_pitch) * t;
+            p.swelling = prev.swelling + (p.swelling - prev.swelling) * t;
             p.limb_swing = prev.limb_swing + (p.limb_swing - prev.limb_swing) * t;
             p.limb_swing_amount =
                 prev.limb_swing_amount + (p.limb_swing_amount - prev.limb_swing_amount) * t;
@@ -871,6 +885,9 @@ impl<K> Entity<K> {
                 skin_variant: 0,
                 chicken_flap: [0.; 2],
                 fade_alpha: 1.,
+                swelling: 0.,
+                charged: false,
+                nocked: true,
             },
             previous: None,
             velocity,
@@ -881,6 +898,8 @@ impl<K> Entity<K> {
             path_controlled: false,
             cart_flipped: false,
             vehicle_damage: 0,
+            vehicle_hit: 0,
+            vehicle_rock: false,
             walk_dist: 0.,
             next_step: 1,
             wolf_shake: Default::default(),
@@ -1284,6 +1303,7 @@ impl Entities {
             self.next += 1;
             let mut e = Entity::new(self.next, kind, pos, velocity);
             e.restore(t);
+            e.state.charged = kind == HostileKind::Creeper && t.get_byte("powered") == Some(1);
             self.hostiles.push(e);
             return true;
         }

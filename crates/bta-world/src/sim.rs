@@ -1111,7 +1111,7 @@ impl Sim {
                 self.command(cmd)?;
             }
         }
-        let displayed = self.displayed_item();
+        let displayed = self.inventory.held();
         // The registry lookup runs only when the held stack's damage changed.
         let slot = self.inventory.active_slot_index();
         let damageable = displayed.is_some_and(|d| {

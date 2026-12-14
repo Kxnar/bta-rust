@@ -32,6 +32,8 @@ pub(crate) struct Pipelines {
     pub(crate) overlay_mul: RenderPipeline,
     /// Translucent entity parts (slime jelly).
     pub(crate) entity_blend: RenderPipeline,
+    pub(crate) entity_charged: RenderPipeline,
+    pub(crate) entity_tint: RenderPipeline,
 }
 #[derive(Clone, Copy)]
 struct PipelineSpec<'a> {
@@ -82,7 +84,7 @@ impl Pipelines {
         .map(|(i, ty)| BindGroupLayoutEntry {
             binding: i as u32,
             visibility: match i {
-                0 | 12 | 16 => ShaderStages::VERTEX_FRAGMENT,
+                0 | 12 | 13 | 16 => ShaderStages::VERTEX_FRAGMENT,
                 1 | 2 | 15 => ShaderStages::VERTEX,
                 _ => ShaderStages::FRAGMENT,
             },
@@ -400,6 +402,28 @@ impl Pipelines {
                 "entity_vs",
                 "overlay_fs",
                 opaque,
+                tri,
+                model_layout.clone(),
+            ),
+            entity_charged: make(
+                &overlay,
+                "charged_vs",
+                "charged_fs",
+                PipelineSpec {
+                    blend: blend(BlendFactor::One, BlendFactor::One),
+                    ..opaque
+                },
+                tri,
+                model_layout.clone(),
+            ),
+            entity_tint: make(
+                &overlay,
+                "entity_vs",
+                "tint_fs",
+                PipelineSpec {
+                    depth: CompareFunction::Equal,
+                    ..alpha
+                },
                 tri,
                 model_layout.clone(),
             ),

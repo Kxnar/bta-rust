@@ -3,8 +3,8 @@
 use crate::{atlas::MISSING_NAME, paths::namespaced};
 use anyhow::{Context, Result};
 use bta_core::registry::{
-    ModelElementRotation, RegistryBundle, ResolvedBlockModel, ResolvedModelElement,
-    ResolvedModelFace,
+    BlockModelBinding, ModelElementRotation, RegistryBundle, ResolvedBlockModel,
+    ResolvedModelElement, ResolvedModelFace,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -59,6 +59,23 @@ impl Default for ModelDisplayPos {
 
 fn unit_scale() -> [f32; 3] {
     [1.; 3]
+}
+
+/// `BlockModelStandard.DEFAULT_BLOCK_THIRD_PERSON_RIGHT_HAND` and its left-hand twin.
+pub(crate) const THIRD_PERSON_BLOCK: ModelDisplayPos = ModelDisplayPos {
+    translation: [0., 2.5, 0.],
+    rotation: [75., 45., 0.],
+    scale: [0.375; 3],
+};
+
+/// JSON model fields that the prepared model binary leaves out.
+#[derive(Debug, Default)]
+pub(crate) struct BlockModelExtras {
+    /// `StaticBlockModelMojang.getOverlay` texture names by model id.
+    pub(crate) overlays: BTreeMap<String, String>,
+    /// Right and left third-person poses of the blocks that do not use
+    /// [`THIRD_PERSON_BLOCK`]: `BlockModelStairs` and the JSON block models.
+    pub(crate) third_person: BTreeMap<u16, [ModelDisplayPos; 2]>,
 }
 
 pub(crate) type ModelDisplayOverrides = BTreeMap<String, BTreeMap<String, ModelDisplayPos>>;
@@ -180,14 +197,7 @@ impl ModelLibrary {
         if chain.is_empty() {
             return None;
         }
-        let mut textures: BTreeMap<String, String> = BTreeMap::new();
-        for (_, m) in chain.iter().rev() {
-            for (k, v) in &m.textures {
-                if let Some(s) = texture_value(v) {
-                    textures.insert(k.clone(), s);
-                }
-            }
-        }
+        let textures = merged_textures(&chain);
         let ambient_occlusion = chain
             .iter()
             .find_map(|(_, m)| m.ambientocclusion)
@@ -236,6 +246,42 @@ impl ModelLibrary {
         ids.into_iter()
             .filter_map(|id| self.resolve(id).map(|m| (id.clone(), m)))
             .collect()
+    }
+
+    /// [`BlockModelExtras`] of the library's own files and `bindings`.
+    pub(crate) fn extras(&self, bindings: &[BlockModelBinding]) -> BlockModelExtras {
+        let overlays = self.raw.keys().filter_map(|id| {
+            let textures = merged_textures(&self.chain(id));
+            Some((id.clone(), resolve_texture_ref("#overlay", &textures)?))
+        });
+        let overlays = overlays.collect();
+        let ids = bindings.iter().filter_map(|b| b.json_model.clone());
+        let displays = self.display_overrides(&ids.collect());
+        let mut third_person = BTreeMap::new();
+        for binding in bindings {
+            let poses = if let Some(model) = &binding.json_model {
+                let display = displays.get(model);
+                ["thirdperson_righthand", "thirdperson_lefthand"].map(|hand| {
+                    display
+                        .and_then(|d| d.get(hand))
+                        .copied()
+                        .unwrap_or_default()
+                })
+            } else if binding.model_class.ends_with("BlockModelStairs") {
+                let left = ModelDisplayPos {
+                    rotation: [75., -135., 0.],
+                    ..THIRD_PERSON_BLOCK
+                };
+                [THIRD_PERSON_BLOCK, left]
+            } else {
+                continue;
+            };
+            third_person.insert(binding.block_id, poses);
+        }
+        BlockModelExtras {
+            overlays,
+            third_person,
+        }
     }
 
     pub(crate) fn display_overrides(&self, changed: &BTreeSet<String>) -> ModelDisplayOverrides {
@@ -297,6 +343,19 @@ impl ModelLibrary {
         }
         Ok(())
     }
+}
+
+/// A model chain's textures, with each child over its parents.
+fn merged_textures(chain: &[(&str, &RawModel)]) -> BTreeMap<String, String> {
+    let mut textures: BTreeMap<String, String> = BTreeMap::new();
+    for (_, m) in chain.iter().rev() {
+        for (k, v) in &m.textures {
+            if let Some(s) = texture_value(v) {
+                textures.insert(k.clone(), s);
+            }
+        }
+    }
+    textures
 }
 
 fn missing_model() -> ResolvedBlockModel {

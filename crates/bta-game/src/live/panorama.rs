@@ -3,7 +3,7 @@
 use super::{LiveApp, frame::apply_frame_settings, screenshot_dir};
 use crate::{
     app,
-    present::{camera, effects::FrameOptions, entities, tile_entities},
+    present::{camera, effects::FrameOptions, tile_entities},
 };
 use anyhow::{Context, Result};
 use bta_render::{BtaRenderer, UiDrawList};
@@ -46,7 +46,7 @@ impl LiveApp {
         } else {
             s.prev_pos
         };
-        let eye = feet + (s.sim.player.eye() - p) + entities::mounted_eye_offset(&s.sim);
+        let eye = feet + (s.sim.player.eye() - p);
         renderer.flush_all_meshes(&mut s.sim.world, eye)?;
         let cfg = &self.launcher.config;
         let mut extra = app::SampledEffects::sample(

@@ -3,6 +3,40 @@ use super::*;
 #[test]
 fn player_bounds_movement_and_climbing() {
     {
+        // MODEL-10: `ItemRenderer.renderOverlays` with the head in a wall.
+        let mut sim = Sim::new(flat()).unwrap();
+        sim.player.position = DVec3::new(8.5, 20., 8.5);
+        let eye = sim.player.eye();
+        let at = BlockPos::from_coords(eye.to_array());
+        assert_eq!(sim.view_obstruction(eye), None);
+        sim.world.set_block(at, STONE, 0);
+        assert_eq!(sim.view_obstruction(eye), Some((STONE, 0)));
+        sim.player.sleeping = true;
+        assert_eq!(sim.view_obstruction(eye), None);
+        sim.player.sleeping = false;
+        sim.player.flying = true;
+        assert_eq!(sim.view_obstruction(eye), None, "hasNoPhysics");
+        sim.player.flying = false;
+
+        // With only the hitbox's edge in the wall, Java looks at the lower neighbors.
+        sim.world.set_block(at, AIR, 0);
+        sim.world
+            .set_block(BlockPos { x: at.x - 1, ..at }, STONE, 0);
+        sim.player.position.x = 8.2;
+        let eye = sim.player.eye();
+        assert_eq!(sim.view_obstruction(eye), Some((STONE, 0)));
+        sim.world.set_block(BlockPos { x: at.x - 1, ..at }, AIR, 0);
+        sim.world
+            .set_block(BlockPos { x: at.x + 1, ..at }, STONE, 0);
+        sim.player.position.x = 8.8;
+        let eye = sim.player.eye();
+        assert_eq!(
+            sim.view_obstruction(eye),
+            None,
+            "the upper side has no texture"
+        );
+    }
+    {
         let mut sim = Sim::new(flat()).unwrap();
         let pos = DVec3::new(8.5, 7., 8.5);
         sim.player.position = pos;
@@ -188,6 +222,24 @@ fn player_bounds_movement_and_climbing() {
 
 #[test]
 fn player_combat_food_equipment_and_modes() {
+    {
+        // MODEL-14: `Player.getNextArrow`.
+        let mut sim = Sim::new(flat()).unwrap();
+        sim.inventory.slots = [const { None }; 36];
+        assert_eq!(sim.next_arrow(), None);
+        for (slot, id) in [(3, 16390), (2, 16507), (9, 16568)] {
+            sim.inventory.slots[slot] = Some(ItemStack::new(id, 1));
+            assert_eq!(sim.next_arrow(), Some(id));
+        }
+        for (quiver, meta, arrow) in [
+            (QUIVER, 191, 16390),
+            (QUIVER, 192, 16568),
+            (QUIVER_GOLD, 0, 16517),
+        ] {
+            sim.player.armor[1] = Some(ItemStack::with_meta(quiver, 1, meta));
+            assert_eq!(sim.next_arrow(), Some(arrow));
+        }
+    }
     {
         let mut sim = Sim::new(flat()).unwrap();
         sim.player.position = DVec3::new(3.5, 7., 3.5);

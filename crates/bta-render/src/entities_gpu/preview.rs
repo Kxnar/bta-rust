@@ -2,9 +2,6 @@
 use super::*;
 use bta_world::entities::MobSpecies;
 
-// Consumed by entity_vs before the high bits are reused for brightness.
-const FLAG_REFLECTED_DEPTH: u32 = 1 << 16;
-
 impl PreviewSpec {
     pub(crate) fn scissor(&self, (width, height): (u32, u32)) -> Option<[u32; 4]> {
         if self.mob.is_none() {
@@ -43,7 +40,7 @@ impl Models {
         let material = PoseMaterial {
             tint: [255; 4],
             light: 0xf0,
-            flags: FLAG_SCREEN | FLAG_REFLECTED_DEPTH | 4,
+            flags: FLAG_SCREEN | 4,
             overlay: [0; 4],
             group: Group::Preview(index),
         };
@@ -51,7 +48,10 @@ impl Models {
             Pig => ("pig", AnimKind::Generic),
             Cow => ("cow", AnimKind::Generic),
             Sheep => ("sheep", AnimKind::Generic),
-            Deer => ("deer", AnimKind::Generic),
+            Deer => {
+                root *= Mat4::from_scale(Vec3::splat(pose::model_scale(&EntityAppearance::Deer)));
+                ("deer", AnimKind::Deer)
+            }
             Chicken => {
                 root *= Mat4::from_translation(Vec3::Y * 0.3);
                 ("chicken", AnimKind::Chicken { wing_angle: 0. })
@@ -71,7 +71,7 @@ impl Models {
             ZombiePigman => ("zombie.pig", AnimKind::Skeleton),
             Snowman => ("snowman", AnimKind::Skeleton),
             Skeleton => ("skeleton", AnimKind::Skeleton),
-            Creeper => ("creeper", AnimKind::Generic),
+            Creeper => ("creeper", AnimKind::Creeper { swelling: 0. }),
             Spider => ("spider", AnimKind::Spider),
             Slime => ("slime.inner", AnimKind::Static),
             Squid => {

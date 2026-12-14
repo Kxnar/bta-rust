@@ -634,6 +634,7 @@ impl Entities {
             true
         };
         self.hostiles.retain_mut(|e| {
+            let creeper = e.state.kind == HostileKind::Creeper;
             if e.asleep || e.dying() || e.no_ai() {
                 return true;
             }
@@ -650,6 +651,13 @@ impl Entities {
                 e.grounded,
                 &mut shots,
             );
+            if creeper && let Some(Tag::Byte(fuse)) = e.original.get("Swell") {
+                // MobCreeper.getSwelling: timeSinceIgnited / 28.
+                e.state.swelling = f32::from(*fuse) / 28.;
+            } else if e.state.kind == HostileKind::Skeleton {
+                e.state.nocked =
+                    !matches!(e.original.get("AttackTime"), Some(Tag::Short(n)) if *n >= 5);
+            }
             if retained && (e.target.is_none() || player.creative() || player.dead) {
                 e.wander_step(w);
             }

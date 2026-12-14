@@ -217,6 +217,48 @@ struct ItemDraw {
     hand: bool,
     tint: [u8; 4],
     normal_xform: Option<Mat4>,
+    /// The arrow item drawn over a bow.
+    nocked: Option<u16>,
+}
+
+fn block_of(assets: &PreparedAssets, item: u16) -> u16 {
+    let items = &assets.registry.items;
+    items
+        .binary_search_by_key(&item, |i| i.id)
+        .ok()
+        .and_then(|i| items[i].block_id)
+        .unwrap_or(item)
+}
+
+/// `drawHeldObject`'s placement of a carried block, before its half-block centring.
+fn carried_block() -> Mat4 {
+    Mat4::from_scale(Vec3::new(0.55, -0.55, 0.55)) * t(0., -0.75, -0.75)
+}
+
+/// A block's standalone model centred on `basis`; `flags` holds its light and pass bits.
+fn push_block(
+    cache: &mut ItemMeshes,
+    out: &mut Vec<OverlayVertex>,
+    assets: &PreparedAssets,
+    (block, meta): (u16, u8),
+    basis: Mat4,
+    flags: u32,
+    tint: [u8; 4],
+) {
+    let geometry = cache.geometry.entry((block, meta)).or_insert_with(|| {
+        crate::mesher::item_vertices(assets, &cache.table, block, meta, cache.leaves_quality)
+    });
+    out.extend(geometry.iter().map(|v| OverlayVertex {
+        p: basis.transform_point3(Vec3::from(v.pos) - 0.5).to_array(),
+        uv: v.uv,
+        layer: v.tex_layer,
+        color: if v.tint_rgba & 0xffffff == 0 {
+            tint
+        } else {
+            [255; 4]
+        },
+        flags: flags | ((v.light_and_shade & 0xff00) << 8),
+    }));
 }
 
 fn item(
@@ -236,15 +278,10 @@ fn item(
         hand,
         tint,
         normal_xform,
+        nocked,
     } = draw;
     if let Some(id) = id.filter(|id| assets.item_is_render_3d(*id)) {
-        let block = assets
-            .registry
-            .items
-            .iter()
-            .find(|i| i.id == id)
-            .and_then(|i| i.block_id)
-            .unwrap_or(id);
+        let block = block_of(assets, id);
         let basis = if hand {
             let left_handed = ctx.frame.effects.player_skin.left_handed;
             let context = if left_handed {
@@ -263,20 +300,8 @@ fn item(
         } else {
             base
         };
-        let geometry = cache.geometry.entry((block, meta)).or_insert_with(|| {
-            crate::mesher::item_vertices(assets, &cache.table, block, meta, cache.leaves_quality)
-        });
-        out.extend(geometry.iter().map(|v| OverlayVertex {
-            p: basis.transform_point3(Vec3::from(v.pos) - 0.5).to_array(),
-            uv: v.uv,
-            layer: v.tex_layer,
-            color: if v.tint_rgba & 0xffffff == 0 {
-                tint
-            } else {
-                [255; 4]
-            },
-            flags: u32::from(hand) | (u32::from(light) << 8) | ((v.light_and_shade & 0xff00) << 8),
-        }));
+        let flags = u32::from(hand) | (u32::from(light) << 8);
+        push_block(cache, out, assets, (block, meta), basis, flags, tint);
     } else if let Some(bits) = atlas.icon_pixels.get(layer as usize) {
         let basis = if hand {
             // ItemModelStandard.DEFAULT_ITEM_FIRST_PERSON_RIGHT_HAND &
@@ -305,9 +330,141 @@ fn item(
         if id.is_some_and(|id| assets.item_is_fullbright(id)) {
             m.flags |= 4;
         }
+        // MODEL-14: `ItemModelBow.renderSingle` adds the next arrow, mirrored, inside the
+        // bow's thickness. Drawn first, so the bow wins where both round to one depth.
+        if let Some(arrow) = nocked
+            && let Some(&layer) = atlas.item_layers.get(&arrow)
+            && let Some(bits) = atlas.icon_pixels.get(usize::from(layer))
+        {
+            let basis = basis * t(1e-4, 1e-4, 0.) * Mat4::from_scale(Vec3::new(-1., 1., 0.999));
+            let m = Material::block(layer, light, hand);
+            extrude(out, basis, bits, m, normal_xform);
+        }
         extrude(out, basis, bits, m, normal_xform);
     }
 }
+/// `Items.AMMO_ARROW`.
+const ARROW: u16 = 16390;
+
+/// MODEL-14: an item's `thirdperson_righthand` or `thirdperson_lefthand` `DisplayPos`
+/// from `ItemModelDispatcher`.
+fn third_person_item(id: u16, left_handed: bool) -> Mat4 {
+    let pose = |translation: [f32; 3], [x, y, z]: [f32; 3], scale: f32| {
+        let side = if left_handed { -1. } else { 1. };
+        // `ItemModelStandard.render` mirrors the left-hand pose again.
+        t(side * translation[0], translation[1], translation[2])
+            * rx(x)
+            * ry(side * y)
+            * rz(side * z)
+            * Mat4::from_scale(Vec3::splat(scale))
+    };
+    let turned = |right: [f32; 3], left: [f32; 3]| if left_handed { left } else { right };
+    match id {
+        bta_world::ids::TOOL_BOW => pose(
+            [-0.0625, -0.125, 0.15625],
+            turned([-80., 260., -40.], [-80., -280., 40.]),
+            0.9,
+        ),
+        // The fishing rod.
+        16474 => pose(
+            [0., 0.25, 0.15625],
+            turned([0., 90., 55.], [0., -90., -55.]),
+            0.85,
+        ),
+        // The paintbrush.
+        16538 => pose(
+            [0., 0.25, 0.03125],
+            turned([90., -90., 55.], [90., 90., -55.]),
+            0.85,
+        ),
+        // Shovels, pickaxes, axes, swords, hoes, sticks, bones, handcannons, flags and wands.
+        16384..=16386
+        | 16395..=16408
+        | 16411..=16414
+        | 16418..=16422
+        | 16480
+        | 16493..=16497
+        | 16502
+        | 16506
+        | 16526
+        | 16536
+        | 16553 => pose(
+            [0., 0.25, 0.03125],
+            turned([0., -90., 55.], [0., 90., -55.]),
+            0.85,
+        ),
+        _ => pose([0., 0.1875, 0.0625], [0.; 3], 0.55),
+    }
+}
+
+/// `MobRendererBiped.renderAdditional` and `MobRendererPlayer.drawHeldObject`.
+fn held_in_third_person(
+    cache: &mut ItemMeshes,
+    out: &mut Vec<OverlayVertex>,
+    ctx: &FrameCtx<'_>,
+    atlas: &AtlasGpu,
+    player: &crate::PlayerModel,
+    sample_light: &impl Fn(Vec3) -> u8,
+) {
+    let (world, assets) = (&ctx.frame.world, ctx.assets);
+    let light = sample_light(player.position.as_vec3() + Vec3::Y * 0.5);
+    if let Some((block, meta)) = world.carried {
+        let basis = crate::entities_gpu::carried_block_root(player) * carried_block();
+        push_block(
+            cache,
+            out,
+            assets,
+            (block, meta),
+            basis,
+            u32::from(light) << 8,
+            [255; 4],
+        );
+    }
+    let Some(id) = world.held_item_id else {
+        return;
+    };
+    let left_handed = ctx.frame.effects.player_skin.left_handed;
+    let Some(hand) = crate::entities_gpu::player_item_attachment(assets, player, left_handed)
+    else {
+        return;
+    };
+    let display =
+        if let Some(visual) = assets.item_block_visual(id, i16::from(world.held_item_meta)) {
+            let context = if left_handed {
+                "thirdperson_lefthand"
+            } else {
+                "thirdperson_righthand"
+            };
+            let pose = assets
+                .pack_block_display(visual, context)
+                .unwrap_or_else(|| assets.third_person_block(block_of(assets, id), left_handed));
+            block_display_matrix(pose, left_handed)
+        } else {
+            third_person_item(id, left_handed)
+        };
+    let layer = atlas
+        .stack_layers
+        .get(&(id, i16::from(world.held_item_meta)))
+        .or_else(|| atlas.item_layers.get(&id));
+    item(
+        cache,
+        out,
+        ctx,
+        atlas,
+        ItemDraw {
+            id: Some(id),
+            layer: layer.copied().unwrap_or(0),
+            meta: world.held_item_meta,
+            base: hand * display,
+            light,
+            hand: false,
+            tint: [255; 4],
+            normal_xform: None,
+            nocked: world.nocked_arrow,
+        },
+    );
+}
+
 /// Vertex ranges of the overlay buffer, in draw order.
 #[derive(Clone, Default, Debug)]
 pub(crate) struct OverlayRanges {
@@ -501,6 +658,7 @@ pub(crate) fn build(
                             hand: false,
                             tint: [255; 4],
                             normal_xform: None,
+                            nocked: None,
                         },
                     );
                 }
@@ -540,6 +698,7 @@ pub(crate) fn build(
                 hand: false,
                 tint: [255; 4],
                 normal_xform: None,
+                nocked: None,
             },
         );
     }
@@ -548,7 +707,7 @@ pub(crate) fn build(
         if !matches!(e.kind, EntityAppearance::Hostile(HostileKind::Skeleton)) {
             continue;
         }
-        let Some(base) = crate::entities_gpu::skeleton_bow_pose(ctx, e) else {
+        let Some(hand) = crate::entities_gpu::skeleton_item_pose(ctx, e) else {
             continue;
         };
         let id = bta_world::ids::TOOL_BOW;
@@ -562,46 +721,18 @@ pub(crate) fn build(
                     id: Some(id),
                     layer,
                     meta: 0,
-                    base,
+                    base: hand * third_person_item(id, false),
                     light: sample_light(e.position.as_vec3() + Vec3::Y * 0.5),
                     hand: false,
                     tint: [255; 4],
                     normal_xform: None,
+                    nocked: e.nocked.then_some(ARROW),
                 },
             );
         }
     }
-    if let Some(player) = &effects.third_person_player
-        && let Some(id) = world.held_item_id
-        && let Some(visual) = assets.item_block_visual(id, i16::from(world.held_item_meta))
-    {
-        let left_handed = effects.player_skin.left_handed;
-        let context = if left_handed {
-            "thirdperson_lefthand"
-        } else {
-            "thirdperson_righthand"
-        };
-        if let Some(pose) = assets.pack_block_display(visual, context)
-            && let Some(attachment) =
-                crate::entities_gpu::player_item_attachment(assets, player, left_handed)
-        {
-            item(
-                cache,
-                out,
-                ctx,
-                atlas,
-                ItemDraw {
-                    id: Some(id),
-                    layer: atlas.item_layers.get(&id).copied().unwrap_or(0),
-                    meta: world.held_item_meta,
-                    base: attachment * block_display_matrix(pose, left_handed),
-                    light: sample_light(player.position.as_vec3() + Vec3::Y * 0.5),
-                    hand: false,
-                    tint: [255; 4],
-                    normal_xform: None,
-                },
-            );
-        }
+    if let Some(player) = &effects.third_person_player {
+        held_in_third_person(cache, out, ctx, atlas, player, sample_light);
     }
     let mut flashes = Vec::new();
     block_entities(cache, out, &mut flashes, ctx, sample_light);

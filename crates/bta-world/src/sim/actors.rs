@@ -10,6 +10,57 @@ impl Sim {
     pub fn mounted_entity(&self) -> Option<u64> {
         self.mounted
     }
+    /// The player sits on a mob, a vehicle or a seat block.
+    pub fn is_riding(&self) -> bool {
+        self.mounted.is_some() || self.seated.is_some()
+    }
+    /// MODEL-10: the block and metadata `ItemRenderer.renderOverlays` fills the view
+    /// with while the player's head is in a wall.
+    pub fn view_obstruction(&self, camera: DVec3) -> Option<(u16, u8)> {
+        let p = &self.player;
+        let cell = |pos: BlockPos| (self.world.block(pos), self.world.meta(pos));
+        let cube = |(id, meta): (u16, u8)| id != 0 && self.world.blocks.is_normal_cube(id, meta);
+        // BlockLogic.suffocatesEntities, overridden by dirt paths, farmland, permaice
+        // and conduits.
+        let suffocates = |(id, meta)| matches!(id, 210 | 700 | 731 | 824) || cube((id, meta));
+        let corners = |at: DVec3, spread: DVec3| {
+            (0..8).map(move |i| {
+                let sign = |bit: i32| f64::from((i >> bit & 1) * 2 - 1);
+                let corner = at + spread * DVec3::new(sign(0), sign(1), sign(2));
+                BlockPos::from_coords(corner.to_array())
+            })
+        };
+        let side = f64::from(0.6_f32 * 0.45);
+        // Flying is Java's noclip, whose `hasNoPhysics` skips the overlay.
+        if p.sleeping || p.flying || p.gamemode == crate::Gamemode::Spectator {
+            return None;
+        }
+        if !crate::player::head_in_wall(&self.world, p.eye(), 0.6) {
+            return None;
+        }
+        let tile = BlockPos::from_coords(camera.to_array());
+        let inside = cell(tile);
+        if suffocates(inside) {
+            return Some(inside);
+        }
+        // Java offsets the whole block coordinate, so only each lower neighbor counts.
+        let corner = DVec3::new(f64::from(tile.x), f64::from(tile.y), f64::from(tile.z));
+        corners(corner, DVec3::new(side, 0.18, side))
+            .map(cell)
+            .find(|&block| cube(block))
+    }
+    /// `Player.getNextArrow` (MODEL-14): the arrow a held bow shows and shoots.
+    pub fn next_arrow(&self) -> Option<u16> {
+        match self.player.armor[1] {
+            Some(q) if q.id == QUIVER && q.meta < 192 => return Some(16390),
+            Some(q) if q.id == QUIVER_GOLD => return Some(16517),
+            _ => {}
+        }
+        let slots = &self.inventory.slots;
+        [16568, 16507, 16390]
+            .into_iter()
+            .find(|&id| slots.iter().flatten().any(|s| s.id == id))
+    }
     pub(crate) fn dismount(&mut self) {
         self.mounted = None;
         if let Some(pos) = self.seated.take() {

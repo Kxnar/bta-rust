@@ -96,7 +96,7 @@ pub(super) fn shadows(
             EntityAppearance::Butterfly { .. } => 0.,
             // MobRendererGiant(0.5, 6): shadow size scales with the model.
             EntityAppearance::Giant => 0.5 * crate::entities_gpu::GIANT_SCALE,
-            EntityAppearance::Boat | EntityAppearance::Minecart => 0.5,
+            EntityAppearance::Boat { .. } | EntityAppearance::Minecart { .. } => 0.5,
             EntityAppearance::Arrow { .. }
             | EntityAppearance::Painting { .. }
             | EntityAppearance::Projectile { .. } => 0.,

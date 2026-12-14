@@ -9,7 +9,7 @@ use crate::{
     present::{
         camera,
         effects::{self, FrameOptions},
-        entities, tile_entities,
+        tile_entities,
     },
     streaming,
 };
@@ -159,7 +159,8 @@ impl LiveApp {
             };
             let head = interp + (s.sim.player.eye() - p);
             self.audio.set_listener_position(head.as_vec3().to_array());
-            let eye = head + entities::mounted_eye_offset(&s.sim);
+            // `Sim` already seats the player at Java's riding height.
+            let eye = head;
             let cfg = &self.launcher.config;
             s.sim.placement_mode = match cfg.placement_mode {
                 1 => PlacementMode::Facing,

@@ -61,6 +61,7 @@ fn mesh_defs() -> Vec<MeshDef> {
         def("zombie", "zombie", "zombie"),
         def("skeleton", "skeleton", "skeleton"),
         def("creeper", "creeper", "creeper"),
+        def("creeper.charged", "creeper.charged", "creeper_charged"),
         def("spider", "spider", "spider"),
         MeshDef {
             bones: Some(&["rightArm", "rightSleeve"]),
@@ -349,6 +350,10 @@ impl Models {
         vertices.write(d, q, &data);
         Self {
             sheep_colors: skins.sheep_colors,
+            power_size: SkinSet::layer("creeper_charged").map_or(0, |layer| {
+                let image = &skins.images[layer as usize];
+                image.width | image.height << 16
+            }),
             meshes,
             vertices,
             poses: crate::arena::Stream::new(d, "entity bone poses", wgpu::BufferUsages::STORAGE),

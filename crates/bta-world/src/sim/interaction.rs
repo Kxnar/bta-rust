@@ -175,20 +175,6 @@ impl Sim {
         }
         healing
     }
-    /// Item shown in first person and above the hotbar.
-    pub fn displayed_item(&self) -> Option<ItemStack> {
-        self.player
-            .held_object
-            .as_ref()
-            .map(|held| {
-                ItemStack::with_meta(
-                    block_item(&self.registry, held.block),
-                    1,
-                    i16::from(held.meta),
-                )
-            })
-            .or_else(|| self.inventory.held())
-    }
 
     pub(crate) fn select_creative(&mut self, id: u16) -> bool {
         if !self.player.creative()

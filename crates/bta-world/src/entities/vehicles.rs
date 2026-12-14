@@ -434,6 +434,90 @@ fn rail_at(w: &World, position: DVec3) -> Option<(BlockPos, u8)> {
     (shape < 10).then_some((rail, shape))
 }
 
+/// `EntityMinecart.getPos`: the point of the rail under `at` that a cart is drawn on.
+fn rail_point(w: &World, at: DVec3) -> Option<DVec3> {
+    let (p, shape) = rail_at(w, at)?;
+    let cell = DVec3::new(f64::from(p.x), f64::from(p.y), f64::from(p.z));
+    let [a, b] = TRACKS[usize::from(shape)]
+        .map(|(x, y, z)| cell + 0.5 + DVec3::new(x.into(), y.into(), z.into()) * 0.5);
+    let mut line = b - a;
+    line.y *= 2.;
+    let along = if line.x == 0. {
+        at.z - cell.z
+    } else if line.z == 0. {
+        at.x - cell.x
+    } else {
+        ((at.x - a.x) * line.x + (at.z - a.z) * line.z) * 2.
+    };
+    let mut point = a + line * along;
+    if line.y < 0. {
+        point.y += 1.;
+    } else if line.y > 0. {
+        point.y += 0.5;
+    }
+    Some(point)
+}
+
+/// `EntityMinecart.getPosOffs`: [`rail_point`] a step along the rail's direction.
+fn rail_point_ahead(w: &World, at: DVec3, step: f64) -> Option<DVec3> {
+    let (p, shape) = rail_at(w, at)?;
+    let [a, b] = TRACKS[usize::from(shape)];
+    let direction = DVec3::new(f64::from(b.0 - a.0), 0., f64::from(b.2 - a.2)).normalize();
+    let mut ahead = at + direction * step;
+    ahead.y = f64::from(p.y) + f64::from((2..=5).contains(&shape));
+    rail_point(w, ahead)
+}
+
+/// MODEL-05: where and how `EntityRendererMinecart` and `EntityRendererBoat` draw a vehicle.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VehiclePose {
+    pub position: DVec3,
+    /// Degrees.
+    pub yaw: f32,
+    /// Degrees of climb along the rail.
+    pub pitch: f32,
+    /// Degrees of sideways rocking after a hit.
+    pub rock: f32,
+    /// The cart moves against its drawn direction, which turns its cargo around.
+    pub flipped: bool,
+}
+
+impl Entity<WorldEntityKind> {
+    fn vehicle_pose(&self, w: &World, partial: f32) -> Option<VehiclePose> {
+        let cart = self.state.kind == WorldEntityKind::Minecart;
+        if !cart && self.state.kind != WorldEntityKind::Boat {
+            return None;
+        }
+        let state = self.interpolated(partial);
+        let hit = f32::from(self.vehicle_hit) - partial;
+        let damage = (self.vehicle_damage as f32 - partial).max(0.);
+        let mut pose = VehiclePose {
+            position: state.position,
+            yaw: state.yaw,
+            pitch: 0.,
+            rock: if hit > 0. {
+                let direction = if self.vehicle_rock { -1. } else { 1. };
+                hit.sin() * hit * damage / 10. * direction
+            } else {
+                0.
+            },
+            flipped: false,
+        };
+        if cart && let Some(rail) = rail_point(w, state.position) {
+            let ahead = rail_point_ahead(w, state.position, 0.3).unwrap_or(rail);
+            let behind = rail_point_ahead(w, state.position, -0.3).unwrap_or(rail);
+            pose.position = rail.with_y((ahead.y + behind.y) / 2.);
+            let back = (behind - ahead).normalize_or_zero();
+            if back != DVec3::ZERO {
+                pose.yaw = back.z.atan2(back.x).to_degrees() as f32;
+                pose.pitch = (back.y.atan() * 73.) as f32;
+            }
+            pose.flipped = back.dot(self.velocity) < 0.;
+        }
+        Some(pose)
+    }
+}
+
 fn rail_height(p: BlockPos, shape: u8, at: DVec3) -> f64 {
     let x = at.x - f64::from(p.x);
     let z = at.z - f64::from(p.z);
@@ -545,6 +629,17 @@ impl Entities {
         }
     }
 
+    /// The vehicle pose of each [`Entities::interpolated_extras`] entry, in its order.
+    pub fn vehicle_poses<'a>(
+        &'a self,
+        world: &'a World,
+        partial: f32,
+    ) -> impl Iterator<Item = Option<VehiclePose>> + 'a {
+        self.extra
+            .iter()
+            .map(move |e| e.vehicle_pose(world, partial))
+    }
+
     pub(crate) fn tick_vehicles(
         &mut self,
         w: &mut World,
@@ -572,6 +667,7 @@ impl Entities {
                 WorldEntityKind::Boat | WorldEntityKind::Minecart
             ) {
                 e.vehicle_damage = (e.vehicle_damage - 1).max(0);
+                e.vehicle_hit = e.vehicle_hit.saturating_sub(1);
             }
             match e.state.kind {
                 WorldEntityKind::Boat => {
@@ -643,6 +739,8 @@ impl Entities {
             .iter()
             .position(|e| e.state.id == id && matches!(e.state.kind, Boat | Minecart))?;
         let vehicle = &mut self.extra[index];
+        vehicle.vehicle_rock = !vehicle.vehicle_rock;
+        vehicle.vehicle_hit = 10;
         if !creative {
             vehicle.vehicle_damage = vehicle
                 .vehicle_damage
@@ -968,6 +1066,47 @@ mod damage_tests {
 
     #[test]
     fn minecart_rail_physics_and_vehicle_damage() {
+        // MODEL-05: `EntityMinecart.getPos`/`getPosOffs` and the hit rocking of both vehicles.
+        {
+            let mut world = World::new(1, WorldType::Empty);
+            world.ensure_chunk(ChunkPos::default()).unwrap();
+            for (x, shape) in [(4, 1), (8, 2)] {
+                world.set_block(BlockPos { x, y: 10, z: 8 }, 540, shape);
+            }
+            let mut entities = Entities::default();
+            let mut cart = |x, velocity| {
+                let at = DVec3::new(x, 10.35, 8.7);
+                entities.spawn_extended(WorldEntityKind::Minecart, at, velocity)
+            };
+            cart(4.5, DVec3::X * 0.1);
+            cart(8.5, DVec3::X * -0.1);
+            let hit = cart(12.5, DVec3::ZERO);
+            let poses = |entities: &Entities| -> Vec<VehiclePose> {
+                entities.vehicle_poses(&world, 0.25).flatten().collect()
+            };
+            let [flat, slope, loose] = poses(&entities)[..] else {
+                panic!("three vehicles");
+            };
+            assert!(flat.position.abs_diff_eq(DVec3::new(4.5, 10.5, 8.5), 1e-9));
+            assert_eq!((flat.yaw.abs(), flat.pitch, flat.flipped), (180., 0., true));
+            assert!(slope.position.abs_diff_eq(DVec3::new(8.5, 11., 8.5), 1e-9));
+            assert!((slope.pitch + 44.93).abs() < 0.01, "{slope:?}");
+            assert!(!slope.flipped);
+            // Without a rail the cart keeps its own position and yaw.
+            assert_eq!(loose.position, DVec3::new(12.5, 10.35, 8.7));
+            assert_eq!((loose.pitch, loose.rock), (0., 0.));
+
+            let mut rng = JavaRandom::new(0);
+            entities.hurt_vehicle(&world, hit, 1, false, 600, &mut rng);
+            let rock = 9.75_f32.sin() * 9.75 * 9.75 / 10.;
+            assert_eq!(poses(&entities)[2].rock, -rock);
+            entities.hurt_vehicle(&world, hit, 1, false, 600, &mut rng);
+            assert!(
+                poses(&entities)[2].rock * rock > 0.,
+                "each hit flips the direction"
+            );
+        }
+
         {
             let mut world = World::new(845231, WorldType::Empty);
             world.ensure_chunk(ChunkPos::default()).unwrap();

@@ -4,7 +4,7 @@ use bta_core::nbt::{Compound, NbtTag as Tag};
 use bta_render::EntityAppearance;
 use bta_world::{
     Sim,
-    entities::{EntityRenderState, MobSpecies, WorldEntity, WorldEntityKind},
+    entities::{EntityRenderState, MobSpecies, VehiclePose, WorldEntity, WorldEntityKind},
 };
 use glam::DVec3;
 
@@ -70,7 +70,8 @@ fn wolf_tamed(d: &Compound) -> bool {
 fn wolf_tail(d: &Compound, health: i32) -> f32 {
     use std::f32::consts::PI;
     if flag(d, "Angry") {
-        1.539_380_4
+        // MobWolf.getLimbPitch: 88 degrees.
+        88_f32.to_radians()
     } else if wolf_tamed(d) {
         (0.55 - (20 - health) as f32 * 0.02) * PI
     } else {
@@ -78,9 +79,37 @@ fn wolf_tail(d: &Compound, health: i32) -> f32 {
     }
 }
 
+/// MODEL-05: the block `EntityRendererMinecart` puts in a chest or furnace cart.
+fn cart_cargo(d: &Compound) -> Option<(u16, u8)> {
+    use bta_world::ids::{CHEST_PLANKS_OAK, FURNACE_STONE_ACTIVE, FURNACE_STONE_IDLE};
+    const CHEST_PLANKS_OAK_PAINTED: u16 = 683;
+    match int(d, "Type")? {
+        1 => {
+            let meta = int(d, "TypeMeta").unwrap_or(0) as u8;
+            let painted = meta & 1 != 0;
+            Some((
+                if painted {
+                    CHEST_PLANKS_OAK_PAINTED
+                } else {
+                    CHEST_PLANKS_OAK
+                },
+                meta,
+            ))
+        }
+        2 if int(d, "Fuel").is_some_and(|fuel| fuel > 0) => Some((FURNACE_STONE_ACTIVE, 0)),
+        2 => Some((FURNACE_STONE_IDLE, 0)),
+        _ => None,
+    }
+}
+
 /// The renderer appearance of one simulated entity, or `None` when `FrameWorld`
 /// already draws it (or BTA draws nothing for it).
-pub(crate) fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option<EntityAppearance> {
+pub(crate) fn appearance(
+    e: &WorldEntity,
+    vehicle: Option<VehiclePose>,
+    time: f32,
+    owner_eye: DVec3,
+) -> Option<EntityAppearance> {
     let d = &e.data;
     let id = e.pose.id as f32;
     Some(match e.pose.kind {
@@ -160,8 +189,11 @@ pub(crate) fn appearance(e: &WorldEntity, time: f32, owner_eye: DVec3) -> Option
         WorldEntityKind::PrimedTnt => EntityAppearance::PrimedTnt {
             fuse: f32::from(e.fuse.unwrap_or(80).max(0)),
         },
-        WorldEntityKind::Boat => EntityAppearance::Boat,
-        WorldEntityKind::Minecart => EntityAppearance::Minecart,
+        WorldEntityKind::Boat => EntityAppearance::Boat { pose: vehicle? },
+        WorldEntityKind::Minecart => EntityAppearance::Minecart {
+            pose: vehicle?,
+            cargo: cart_cargo(d),
+        },
         WorldEntityKind::Painting => {
             let key = motive_key(match d.get("Motive") {
                 Some(Tag::String(m)) => m,
@@ -212,28 +244,12 @@ pub(crate) fn render_states(sim: &Sim, partial: f32) -> Vec<EntityRenderState<En
     let time = sim.ticks as f32 + partial;
     sim.entities
         .interpolated_extras(partial)
-        .filter_map(|e| {
-            let kind = appearance(&e, time, sim.player.eye())?;
+        .zip(sim.entities.vehicle_poses(&sim.world, partial))
+        .filter_map(|(e, vehicle)| {
+            let kind = appearance(&e, vehicle, time, sim.player.eye())?;
             Some(e.pose.map_kind(|_| kind))
         })
         .collect()
-}
-
-/// Eye correction while riding. `Sim` puts the player's feet at the vehicle seat
-/// (cart/boat origin, pig back + 0.675) and the camera adds the standing eye height.
-/// BTA places a rider at `vehicle.y + getMountedYOffset() + (yOffset - 0.5)`: carts
-/// and boats mount at -0.3, so the eye sits 0.82 above the vehicle (0.8 lower than
-/// standing); on a pig the 0.5 riding crouch lowers it by 0.5.
-pub(crate) fn mounted_eye_offset(sim: &Sim) -> DVec3 {
-    match sim.mounted_entity().and_then(|id| {
-        sim.extended_entities()
-            .find(|e| e.pose.id == id)
-            .map(|e| e.pose.kind)
-    }) {
-        Some(WorldEntityKind::Minecart | WorldEntityKind::Boat) => DVec3::new(0.0, -0.8, 0.0),
-        Some(WorldEntityKind::Mob(_)) => DVec3::new(0.0, -0.5, 0.0),
-        _ => DVec3::ZERO,
-    }
 }
 
 #[cfg(test)]
@@ -293,7 +309,7 @@ mod tests {
                 k,
                 EntityAppearance::Projectile { item: FIREBALL, .. }
             )));
-            assert!(has(|k| matches!(k, EntityAppearance::Boat)));
+            assert!(has(|k| matches!(k, EntityAppearance::Boat { .. })));
         }
         {
             assert_eq!(motive_key("SkullAndRoses"), "skull_and_roses");
@@ -318,7 +334,7 @@ mod tests {
             ] {
                 entity.data.insert("colour".into(), Tag::Byte(id));
                 let Some(EntityAppearance::FireflyCluster { count, color }) =
-                    appearance(&entity, 0., DVec3::ZERO)
+                    appearance(&entity, None, 0., DVec3::ZERO)
                 else {
                     panic!("firefly cluster has no render appearance");
                 };

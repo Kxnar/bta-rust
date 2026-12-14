@@ -35,7 +35,7 @@ pub(super) fn cracks(out: &mut Vec<OverlayVertex>, pos: BlockPos, progress: f32,
     }
 }
 
-/// Falling sand and primed TNT reuse the block item geometry.
+/// Falling sand, primed TNT and minecart cargo reuse the block item geometry.
 pub(super) fn block_entities(
     cache: &mut ItemMeshes,
     out: &mut Vec<OverlayVertex>,
@@ -45,8 +45,21 @@ pub(super) fn block_entities(
 ) {
     let assets = ctx.assets;
     for e in &ctx.frame.world.entities {
-        let (block, meta, scale, flash) = match &e.kind {
-            EntityAppearance::FallingBlock { block, meta } => (*block, *meta, 1., None),
+        let p = e.position.as_vec3();
+        let centred = |scale| {
+            Mat4::from_translation(p + Vec3::Y * 0.5) * Mat4::from_scale(Vec3::splat(scale))
+        };
+        let (block, meta, basis, flash) = match &e.kind {
+            EntityAppearance::FallingBlock { block, meta } => (*block, *meta, centred(1.), None),
+            EntityAppearance::Minecart {
+                pose,
+                cargo: Some((block, meta)),
+            } => (
+                *block,
+                *meta,
+                crate::entities_gpu::cart_cargo_root(pose),
+                None,
+            ),
             EntityAppearance::PrimedTnt { fuse } => {
                 // EntityRendererTNT: swell during the last 10 ticks, flash every 5.
                 let t = fuse - ctx.frame.world.partial_tick + 1.;
@@ -57,26 +70,26 @@ pub(super) fn block_entities(
                 }
                 let flash =
                     ((*fuse as i32) / 5 % 2 == 0).then(|| (1. - t / 100.).clamp(0., 1.) * 0.8);
-                (TNT_BLOCK, 0, s, flash)
+                (TNT_BLOCK, 0, centred(s), flash)
             }
             _ => continue,
         };
-        let p = e.position.as_vec3();
-        let lit = sample_light(p + Vec3::Y * 0.5);
+        let lit = if matches!(e.kind, EntityAppearance::Minecart { .. }) {
+            crate::entities_gpu::entity_light(ctx, e, sample_light)
+        } else {
+            sample_light(p + Vec3::Y * 0.5)
+        };
         let start = out.len();
-        let basis =
-            Mat4::from_translation(p + Vec3::Y * 0.5) * Mat4::from_scale(Vec3::splat(scale));
         // EntityRendererFallingSand / TNT draw the block model, centred on the entity.
-        let geometry = cache.geometry.entry((block, meta)).or_insert_with(|| {
-            crate::mesher::item_vertices(assets, &cache.table, block, meta, cache.leaves_quality)
-        });
-        out.extend(geometry.iter().map(|v| OverlayVertex {
-            p: basis.transform_point3(Vec3::from(v.pos) - 0.5).to_array(),
-            uv: v.uv,
-            layer: v.tex_layer,
-            color: [255; 4],
-            flags: (u32::from(lit) << 8) | ((v.light_and_shade & 0xff00) << 8),
-        }));
+        push_block(
+            cache,
+            out,
+            assets,
+            (block, meta),
+            basis,
+            u32::from(lit) << 8,
+            [255; 4],
+        );
         if let Some(alpha) = flash {
             let a = (alpha * 255.) as u8;
             flashes.extend(out[start..].iter().map(|v| OverlayVertex {

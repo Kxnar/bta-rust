@@ -385,10 +385,7 @@ fn frame_world(
     partial_tick: f32,
     show_hand: bool,
 ) -> FrameWorld<'_> {
-    let held = sim.displayed_item();
     FrameWorld {
-        held_item_id: held.map(|s| s.id),
-        held_item_meta: held.map_or(0, |s| s.meta as u8),
         show_hand: show_hand && !sim.player.dead,
         ..FrameWorld::from_sim(sim, render_distance, partial_tick)
     }
@@ -717,7 +714,7 @@ pub(crate) fn sample_view(
         partial_tick,
         selection: sim.target(),
         held_layer: show_hand
-            .then(|| sim.displayed_item().map(|s| icon(s.id)))
+            .then(|| sim.inventory.held().map(|s| icon(s.id)))
             .flatten(),
     }
 }
@@ -897,7 +894,6 @@ mod tests {
         }
         {
             let mut sim = Sim::new(World::new(0, WorldType::Empty)).unwrap();
-            sim.inventory.slots[0] = Some(bta_world::ItemStack::new(ids::STONE, 16));
             sim.player.held_object = Some(bta_world::HeldObject {
                 block: ids::BASKET,
                 meta: 0,
@@ -905,10 +901,15 @@ mod tests {
             });
             let frame =
                 |show_hand| sample_view(&sim, View::of_player(&sim), 70., 0., |id| id, show_hand);
-            assert_eq!(frame(true).held_layer, Some(ids::BASKET));
+            assert_eq!(frame(true).held_layer, None);
             assert_eq!(frame(false).held_layer, None);
             let details = frame_world(&sim, 4, 0., true);
-            assert_eq!(details.held_item_id, Some(ids::BASKET));
+            // MODEL-04: a selected item hides the carried block in first person.
+            assert_eq!(details.carried, Some((ids::BASKET, 0)));
+            assert_eq!(details.held_item_id, None);
+            sim.inventory.slots[0] = Some(bta_world::ItemStack::new(ids::STONE, 16));
+            let details = frame_world(&sim, 4, 0., true);
+            assert_eq!(details.held_item_id, Some(ids::STONE));
         }
         {
             use bta_core::nbt::{NbtTag, write_gzip_file};

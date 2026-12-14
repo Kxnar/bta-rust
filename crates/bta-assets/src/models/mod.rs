@@ -8,6 +8,7 @@ pub use bake::{
     NO_MODEL, TintSource,
 };
 pub(crate) use raw::ModelDisplayOverrides;
+pub(crate) use raw::{BlockModelExtras, THIRD_PERSON_BLOCK};
 pub use raw::{ModelDisplayPos, ModelLibrary, default_uv};
 #[cfg(test)]
 mod tests {

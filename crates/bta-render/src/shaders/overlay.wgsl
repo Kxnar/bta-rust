@@ -18,7 +18,8 @@ const SOLID: u32 = 64u;
 const NO_FOG: u32 = 128u;
 
 struct Overlay {
-    @builtin(position) pos: vec4f,
+    // Invariant, so the equal-depth tint pass meets the surface it covers.
+    @builtin(position) @invariant pos: vec4f,
     @location(0) color: vec4f,
     @location(1) uv: vec2f,
     @location(2) @interpolate(flat) layer: u32,
@@ -59,11 +60,8 @@ struct BonePose {
     let world = pose.transform * vec4f(local, 1.);
     var n = normalize((pose.transform * vec4f(normal, 0.)).xyz);
     if (pose.flags.x & SCREEN) != 0u {
-        n.y = -n.y;
-    }
-    // Guidebook depth is reflected for SCREEN. Keep Java's normal for lighting.
-    if (pose.flags.x & 0x10000u) != 0u {
-        n.z = -n.z;
+        // Undo the preview root's GUI mirroring of Y and depth.
+        n = vec3f(n.x, -n.yz);
     }
     let key = normalize(vec3f(0.2, 1., -0.7));
     let fill = normalize(vec3f(-0.2, 1., 0.7));
@@ -72,6 +70,31 @@ struct BonePose {
     let tint = unpack4x8unorm(pose.flags.y);
     let skin_tint = unpack4x8unorm(pose.flags.z).rgb * bitcast<f32>(pose.flags.w);
     return Overlay(overlay_position(world, flags), tint, uv, layer, flags, world.xyz - g.camera_distance.xyz, skin_tint);
+}
+
+// `MobRendererCreeper` layer 1: no directional light, half brightness, UVs scrolled by
+// `flags.y` and wrapped inside the skin's own area (`flags.z` packs its size).
+@vertex fn charged_vs(@location(0) local: vec3f, @location(1) normal: vec3f, @location(2) uv: vec2f,
+                      @location(3) layer: u32, @location(4) bone: u32, @builtin(instance_index) base: u32) -> Overlay {
+    let pose = poses[base + bone];
+    let world = pose.transform * vec4f(local, 1.);
+    let size = vec2f(vec2u(pose.flags.z & 0xffffu, pose.flags.z >> 16u)) / vec2f(textureDimensions(skins));
+    let flags = (pose.flags.x & 0xffffu) | 0xff0000u;
+    return Overlay(overlay_position(world, flags), vec4f(0.), uv / size + bitcast<f32>(pose.flags.y), layer, flags,
+                   world.xyz - g.camera_distance.xyz, vec3f(size, 0.));
+}
+
+@fragment fn charged_fs(i: Overlay) -> @location(0) vec4f {
+    let tex = textureSampleLevel(skins, samp, fract(i.uv) * i.skin_tint.xy, i32(i.layer), 0.);
+    if tex.a < 0.1 { discard; }
+    let uv = (vec2f(vec2u(i.flags >> 8u, i.flags >> 12u) & vec2u(15u)) + 0.5) / 16.;
+    let rgb = tex.rgb * 0.5 * textureSampleLevel(lightmap, linear_samp, uv, 0.).rgb;
+    return vec4f(mix(rgb, g.fog.rgb, radial_fog(length(i.rel))), 1.);
+}
+
+// `Shaders.COLOR_WORLD` in `MobRenderer`'s hurt and overlay-color passes.
+@fragment fn tint_fs(i: Overlay) -> @location(0) vec4f {
+    return vec4f(mix(i.color.rgb, g.fog.rgb, radial_fog(length(i.rel))), i.color.a);
 }
 
 fn shade_overlay(i: Overlay, blend: bool) -> vec4f {

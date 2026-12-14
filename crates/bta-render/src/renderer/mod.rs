@@ -246,6 +246,10 @@ pub struct FrameWorld<'a> {
     pub bob_riding_pig: bool,
     pub held_item_id: Option<u16>,
     pub held_item_meta: u8,
+    /// The arrow on a held bow (`Player.getNextArrow`).
+    pub nocked_arrow: Option<u16>,
+    /// The block and metadata the player carries in both arms.
+    pub carried: Option<(u16, u8)>,
     pub selected_bounds: Option<[f32; 6]>,
     pub selected_entity_bounds: Option<bta_world::Aabb>,
     pub entities: Vec<EntityRenderState<crate::EntityAppearance>>,
@@ -275,6 +279,8 @@ impl Default for FrameWorld<'_> {
             bob_riding_pig: false,
             held_item_id: None,
             held_item_meta: 0,
+            nocked_arrow: None,
+            carried: None,
             selected_bounds: None,
             selected_entity_bounds: None,
             entities: Vec::new(),
@@ -316,6 +322,7 @@ impl<'a> FrameWorld<'a> {
         let t = partial_tick.clamp(0., 1.);
         let lerp = |a: f32, b: f32| a + (b - a) * t;
         let swing = (p.swing_progress - p.prev_swing_progress).rem_euclid(1.);
+        let carried = p.held_object.as_ref().map(|held| (held.block, held.meta));
         let held = sim.inventory.held();
         let block = sim.target();
         let entity = sim.hovered_entity(block, t);
@@ -364,6 +371,10 @@ impl<'a> FrameWorld<'a> {
             equip_progress: lerp(p.prev_equip_progress, p.equip_progress),
             held_item_id: held.map(|s| s.id),
             held_item_meta: held.map_or(0, |s| s.meta as u8),
+            nocked_arrow: held
+                .filter(|s| s.id == bta_world::ids::TOOL_BOW)
+                .and_then(|_| sim.next_arrow()),
+            carried,
             selected_bounds,
             selected_entity_bounds,
             entities: sim
@@ -1021,6 +1032,7 @@ impl BtaRenderer {
             if !covered {
                 self.draw_opaque(&mut pass, culler, n);
                 self.draw_sky(&mut pass, &env, ortho.is_some());
+                self.draw_charged(&mut pass);
                 self.draw_block_overlays(&mut pass, &ranges);
                 self.draw_water(&mut pass);
                 self.draw_translucent_and_hand(&mut pass, &ranges);

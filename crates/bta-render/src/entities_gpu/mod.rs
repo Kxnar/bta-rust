@@ -13,7 +13,10 @@ use crate::{
 use bta_assets::{CubeUv, EntityGeoLibrary, PreparedAssets, RgbaImage};
 use bta_world::entities::EntityRenderState;
 use glam::{Mat4, Vec3};
-pub(crate) use pose::{GIANT_SCALE, player_item_attachment, skeleton_bow_pose};
+pub(crate) use pose::{
+    GIANT_SCALE, carried_block_root, cart_cargo_root, player_item_attachment, skeleton_item_pose,
+};
+use pose::{VEHICLE_MODEL, vehicle_root};
 use std::{collections::BTreeMap, f32::consts::PI, ops::Range};
 
 pub(crate) fn pivot_rotation(p: Vec3, angles: Vec3) -> Mat4 {
@@ -21,9 +24,10 @@ pub(crate) fn pivot_rotation(p: Vec3, angles: Vec3) -> Mat4 {
         * Mat4::from_euler(glam::EulerRot::ZYX, angles.z, angles.y, angles.x)
         * Mat4::from_translation(-p)
 }
-// Bedrock authors rotations in a left-handed coordinate system.
+// Bedrock authors rotations in a left-handed coordinate system; `boneTransform` and
+// `addRotatedVertex` negate X and Z.
 fn bedrock_angles(r: [f32; 3]) -> Vec3 {
-    Vec3::new(-r[0].to_radians(), -r[1].to_radians(), r[2].to_radians())
+    Vec3::new(-r[0].to_radians(), r[1].to_radians(), -r[2].to_radians())
 }
 
 /// Skin key and texture path below `textures/`. The order is the skin layer index.
@@ -88,6 +92,7 @@ pub(crate) const SKINS: &[(&str, &str)] = &[
     // Local/asset-pack equivalent of the separate cape image used by the Java
     // player renderer. No cape layer is built when the source is absent.
     ("player_cape", "entity/char/cape.png"),
+    ("creeper_charged", "armor/power.png"),
 ];
 
 /// Mob skins with extra `variants.json` textures: mesh/skin key, texture folder below
@@ -184,18 +189,24 @@ struct Anim {
     limb_amount: f32,
     age: f32,
     swing: f32,
+    /// Angry wolves hold their tail still.
+    rigid_tail: bool,
     kind: AnimKind,
 }
 #[derive(Clone, Copy, Default, PartialEq)]
 enum AnimKind {
     #[default]
     Generic,
-    /// Biped arms swing with amplitude 1, `zombie` holds them forward.
-    Biped {
-        zombie: bool,
-        sneaking: bool,
-    },
+    /// `MobRendererBiped`: players and humans.
+    Biped(BipedPose),
+    /// The arms-forward bipeds: zombies, skeletons and snowmen.
     Skeleton,
+    /// `MobCreeper.getSwelling`.
+    Creeper {
+        swelling: f32,
+    },
+    Deer,
+    Scorpion,
     Spider,
     Squid {
         tentacle: f32,
@@ -213,6 +224,16 @@ enum AnimKind {
         angles: [f32; 6],
     },
     Static,
+}
+
+/// The conditions `MobRendererBiped.setupAnimations` branches on.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct BipedPose {
+    sneaking: bool,
+    mounted: bool,
+    carrying: bool,
+    holding: bool,
+    left_handed: bool,
 }
 
 #[repr(C)]
@@ -247,6 +268,10 @@ struct PoseMaterial {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Group {
     Opaque,
+    /// `MobRendererCreeper`'s additive power layer.
+    Charged,
+    /// `MobRenderer`'s tint over layered models, at equal depth.
+    Tint,
     Translucent,
     Hand,
     Preview(usize),
@@ -267,6 +292,18 @@ const FLAG_HAND: u32 = 1;
 /// Pose transforms map straight to GUI pixels (inventory preview).
 const FLAG_SCREEN: u32 = 32;
 
+/// `Entity.getLightIndex`.
+pub(crate) fn entity_light(
+    ctx: &crate::FrameCtx<'_>,
+    e: &EntityRenderState<EntityAppearance>,
+    sample_light: &impl Fn(Vec3) -> u8,
+) -> u8 {
+    ctx.frame.world.source.map_or_else(
+        || sample_light(e.light_sample.as_vec3()),
+        |world| world.entity_light(bta_world::BlockPos::from_coords(e.light_sample.to_array())),
+    )
+}
+
 fn armor_key(m: ArmorMaterial, piece: &str) -> String {
     format!("armor.{}.{piece}", m.texture_stem())
 }
@@ -278,6 +315,8 @@ pub(crate) struct Models {
     pub(crate) poses: crate::arena::Stream,
     transforms: Vec<BonePose>,
     draws: Vec<(Range<u32>, u32, Group)>,
+    /// `armor/power.png` size, packed as `width | height << 16`.
+    power_size: u32,
     arrow: Range<u32>,
     butterfly_wings: [[Range<u32>; 2]; 8],
 }
@@ -301,10 +340,7 @@ impl Models {
         sample_light: &impl Fn(Vec3) -> u8,
     ) {
         let p = e.position.as_vec3();
-        let light = ctx.frame.world.source.map_or_else(
-            || sample_light(e.light_sample.as_vec3()),
-            |world| world.entity_light(bta_world::BlockPos::from_coords(e.light_sample.to_array())),
-        );
+        let light = entity_light(ctx, e, sample_light);
         let material = PoseMaterial {
             tint: [255; 4],
             light,
@@ -313,10 +349,7 @@ impl Models {
             group: Group::Opaque,
         };
         let age = e.limb_swing;
-        let biped = AnimKind::Biped {
-            zombie: false,
-            sneaking: false,
-        };
+        let biped = AnimKind::Biped(BipedPose::default());
         let simple = |s: &mut Self, name: &str, kind| {
             let name = s.skin_mesh(name, e.skin_variant);
             s.mob(ctx, &name, e, kind, material);
@@ -350,15 +383,12 @@ impl Models {
             }
             EntityAppearance::Hostile(kind) => {
                 let (name, anim) = match kind {
-                    HostileKind::Zombie => (
-                        "zombie",
-                        AnimKind::Biped {
-                            zombie: true,
-                            sneaking: false,
-                        },
-                    ),
+                    HostileKind::Zombie => ("zombie", AnimKind::Skeleton),
                     HostileKind::Skeleton => ("skeleton", AnimKind::Skeleton),
-                    HostileKind::Creeper => ("creeper", AnimKind::Generic),
+                    HostileKind::Creeper => {
+                        self.creeper(ctx, e, material);
+                        return;
+                    }
                 };
                 simple(self, name, anim);
             }
@@ -423,34 +453,13 @@ impl Models {
                 let name = if *attacking { "ghast.fire" } else { "ghast" };
                 self.pose(ctx, name, root, Some(&anim), material);
             }
-            EntityAppearance::ZombiePigman => simple(
-                self,
-                "zombie.pig",
-                AnimKind::Biped {
-                    zombie: true,
-                    sneaking: false,
-                },
-            ),
-            EntityAppearance::ArmoredZombie => simple(
-                self,
-                "zombie.armored",
-                AnimKind::Biped {
-                    zombie: true,
-                    sneaking: false,
-                },
-            ),
-            EntityAppearance::Giant => simple(
-                self,
-                "zombie",
-                AnimKind::Biped {
-                    zombie: true,
-                    sneaking: false,
-                },
-            ),
+            EntityAppearance::ZombiePigman => simple(self, "zombie.pig", AnimKind::Skeleton),
+            EntityAppearance::ArmoredZombie => simple(self, "zombie.armored", AnimKind::Skeleton),
+            EntityAppearance::Giant => simple(self, "zombie", AnimKind::Skeleton),
             EntityAppearance::Pigman => simple(self, "pigman", biped),
-            EntityAppearance::Scorpion => simple(self, "scorpion", AnimKind::Generic),
-            EntityAppearance::Snowman => simple(self, "snowman", biped),
-            EntityAppearance::Deer => simple(self, "deer", AnimKind::Generic),
+            EntityAppearance::Scorpion => simple(self, "scorpion", AnimKind::Scorpion),
+            EntityAppearance::Snowman => simple(self, "snowman", AnimKind::Skeleton),
+            EntityAppearance::Deer => simple(self, "deer", AnimKind::Deer),
             EntityAppearance::Wolf {
                 tamed,
                 angry,
@@ -475,12 +484,12 @@ impl Models {
                     },
                 );
             }
-            EntityAppearance::Boat => {
-                let root = Self::root(p, e.yaw + 90., 1.);
+            EntityAppearance::Boat { pose } => {
+                let root = vehicle_root(pose) * VEHICLE_MODEL;
                 self.pose(ctx, "boat", root, None, material);
             }
-            EntityAppearance::Minecart => {
-                let root = Self::root(p + Vec3::Y * 0.375, e.yaw + 90., 1.);
+            EntityAppearance::Minecart { pose, .. } => {
+                let root = vehicle_root(pose) * VEHICLE_MODEL;
                 self.pose(ctx, "minecart", root, None, material);
             }
             EntityAppearance::Butterfly {
@@ -520,8 +529,7 @@ impl Models {
                 self.single(self.arrow.clone(), root, light, 0, Group::Opaque);
             }
             EntityAppearance::Player(model) => {
-                // EntityRendererPlayer scales the model by 15/16.
-                let root = Self::root(p, model.body_yaw, 0.9375);
+                let root = Self::player_root(p, model);
                 self.player(ctx, model, root, light, 0, Group::Opaque);
             }
             // Block-based and billboard entities are emitted by the overlay builder.
@@ -668,7 +676,7 @@ impl Models {
         if let Some(p) = &effects.third_person_player {
             let pos = p.position.as_vec3();
             let light = sample_light(pos + Vec3::Y * 0.5);
-            self.player(ctx, p, Self::player_root(p), light, 0, Group::Opaque);
+            self.player(ctx, p, Self::player_root(pos, p), light, 0, Group::Opaque);
         }
         let spin = (world.season.time.rem_euclid(360 * 20) as f32 + world.partial_tick) % 3600.;
         self.tile_entities(ctx, effects, sample_light, spin);
@@ -676,6 +684,7 @@ impl Models {
             && effects.photo_ortho.is_none()
             && world.held_item_id.is_none()
             && world.held_layer.is_none()
+            && world.carried.is_none()
         {
             let light = sample_light(camera.camera_pos.as_vec3());
             // `drawFirstPersonHand`: the drawn arm's sleeve follows its toggle; a
@@ -710,15 +719,11 @@ impl Models {
             let p = effects.preview_player.as_ref().unwrap_or(&default_player);
             // ScreenInventory.drawPlayerModel: the whole model tilts by
             // `-atan(f6 / 40) * 20` about X, the body yaws by `atan(f5 / 40) * 20` and
-            // the head by twice that (Java's radians-times-20 read as degrees). This
-            // frame's yaw and head-pitch axes run opposite to GL's, so those signs are
-            // flipped (checked against the BtaVisualOracle `flat_inventory` capture).
-            let yaw = -(spec.mouse[0] / 40.).atan() * 20.;
-            let pitch = (spec.mouse[1] / 40.).atan() * 20.;
-            let body_yaw = yaw;
-            let tilt = -pitch;
+            // the head by twice that (Java's radians-times-20 read as degrees).
+            let yaw = (spec.mouse[0] / 40.).atan() * 20.;
+            let pitch = -(spec.mouse[1] / 40.).atan() * 20.;
             let model = PlayerModel {
-                body_yaw,
+                body_yaw: yaw,
                 head_yaw: 2. * yaw,
                 head_pitch: pitch,
                 limb_swing: 0.,
@@ -726,11 +731,19 @@ impl Models {
                 swing_progress: 0.,
                 ..p.clone()
             };
+            // MobRendererBiped.renderPreview.
+            let sneak = if model.sneaking {
+                Vec3::new(0., 0.125, 0.25)
+            } else {
+                Vec3::ZERO
+            };
             let root = Mat4::from_translation(Vec3::new(spec.feet[0], spec.feet[1], 0.))
-                * Mat4::from_scale(Vec3::new(spec.scale, -spec.scale, spec.scale))
-                * Mat4::from_rotation_x(tilt.to_radians())
-                * Mat4::from_rotation_y(-body_yaw.to_radians())
-                * Mat4::from_scale(Vec3::splat(1. / 16.));
+                // SCREEN's negative Z faces the viewer, unlike Java's GUI projection.
+                * Mat4::from_scale(Vec3::new(spec.scale, -spec.scale, -spec.scale))
+                * Mat4::from_rotation_x(pitch.to_radians())
+                * Mat4::from_translation(sneak)
+                * Mat4::from_rotation_y(-yaw.to_radians())
+                * Mat4::from_scale(Vec3::new(1., 1., -1.) * (0.9375 / 15.99));
             self.player(
                 ctx,
                 &model,
