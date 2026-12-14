@@ -81,12 +81,10 @@ impl Sim {
         .then_some((target, Direction::Up))
     }
     pub fn target(&self) -> Option<RaycastHit> {
-        physics::raycast_selection(
-            &self.world,
-            self.player.eye(),
-            self.player.look(),
-            self.player.reach(),
-        )
+        self.target_from(self.player.eye(), self.player.look())
+    }
+    pub fn target_from(&self, eye: DVec3, look: DVec3) -> Option<RaycastHit> {
+        physics::raycast_selection(&self.world, eye, look, self.player.reach())
     }
 
     pub fn pick_target(&self) -> Option<RaycastHit> {

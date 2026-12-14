@@ -206,9 +206,14 @@ impl LiveApp {
                     .death_ticks()
                     .map(|ticks| f32::from(ticks) + alpha as f32),
             );
-            input = app::sample_view(
+            input = app::sample_view_from(
                 &s.sim,
                 view,
+                app::View {
+                    eye: head,
+                    yaw: s.yaw,
+                    pitch: s.pitch,
+                },
                 zoom.fov(base, 1.0),
                 alpha as f32,
                 |id| renderer.item_icon_layer(id),

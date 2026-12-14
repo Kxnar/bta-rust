@@ -704,6 +704,28 @@ pub(crate) fn sample_view(
     icon: impl Fn(u16) -> u16,
     show_hand: bool,
 ) -> SampledView {
+    sample_view_from(
+        sim,
+        view,
+        View::of_player(sim),
+        fov_degrees,
+        partial_tick,
+        icon,
+        show_hand,
+    )
+}
+
+/// WorldRenderer.getMouseOver casts from the interpolated player even
+/// when a third-person camera has been displaced or rotated.
+pub(crate) fn sample_view_from(
+    sim: &Sim,
+    view: View,
+    player: View,
+    fov_degrees: f32,
+    partial_tick: f32,
+    icon: impl Fn(u16) -> u16,
+    show_hand: bool,
+) -> SampledView {
     let eye = view.eye;
     SampledView {
         camera: FrameCamera {
@@ -715,7 +737,7 @@ pub(crate) fn sample_view(
             underwater: eye_underwater(sim, eye),
         },
         partial_tick,
-        selection: sim.target(),
+        selection: sim.target_from(player.eye, look_vector(player.yaw, player.pitch).as_dvec3()),
         held_layer: show_hand
             .then(|| sim.displayed_item().map(|s| icon(s.id)))
             .flatten(),
@@ -850,6 +872,23 @@ mod tests {
 
     #[test]
     fn app_visibility_hand_and_saved_player() {
+        // MOVE-06: the camera and current tick pose are both in other columns.
+        {
+            let mut sim = Sim::new(World::new(0, WorldType::Empty)).unwrap();
+            sim.player.position = DVec3::new(9.5, 10., 7.5);
+            let pos = bta_world::BlockPos { x: 8, y: 11, z: 9 };
+            sim.world.ensure_chunk(pos.chunk()).unwrap();
+            sim.world.set_block(pos, ids::STONE, 0);
+            let camera = View::of_player(&sim);
+            let head = View {
+                eye: camera.eye - DVec3::X,
+                yaw: 0.,
+                pitch: 0.,
+            };
+            let sample = sample_view_from(&sim, camera, head, 70., 0.5, |id| id, true);
+            assert_eq!(sample.selection.unwrap().pos, pos);
+            assert!(sim.target().is_none());
+        }
         {
             use bta_render::{Frame, Particle, ParticleKind, TileEntityKind, TileEntityRender};
             use bta_world::entities::{EntityKind, MobKind};
