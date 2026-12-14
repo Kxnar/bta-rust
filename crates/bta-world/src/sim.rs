@@ -24,6 +24,7 @@ mod progression;
 mod scheduler;
 mod signs;
 mod spawning;
+pub(crate) use spawning::SpawnBiome;
 mod tiles;
 mod treecapitator;
 mod vents;

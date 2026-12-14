@@ -560,6 +560,7 @@ impl World {
         let mut loaded = Loaded {
             near: 0,
             ticking: 0,
+            spawn_biome: None,
             has_sky: self.generator.world_type.has_sky(),
             resident_entities: vec![],
             entities_loaded: false,

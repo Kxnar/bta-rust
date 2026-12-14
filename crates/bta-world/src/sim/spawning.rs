@@ -31,7 +31,7 @@ impl Category {
 }
 /// What `Biome.getSpawnableList` depends on.
 #[derive(Clone, Copy)]
-struct SpawnBiome {
+pub(crate) struct SpawnBiome {
     nether: bool,
     drift: bool,
     retro: bool,
@@ -40,7 +40,7 @@ struct SpawnBiome {
     wolf: i32,
 }
 impl SpawnBiome {
-    fn of(b: &str) -> Self {
+    pub(crate) fn of(b: &str) -> Self {
         const WOLVES: [&str; 6] = [
             "minecraft:overworld.forest",
             "minecraft:overworld.taiga",
@@ -528,16 +528,7 @@ impl Sim {
                     z: center.z + z,
                 })
             })
-            .filter_map(|c| {
-                let corner = BlockPos {
-                    x: c.x * 16,
-                    y: 255,
-                    z: c.z * 16,
-                };
-                self.world
-                    .has_chunk(c)
-                    .then(|| (c, self.world.biome_at(corner).map(SpawnBiome::of)))
-            })
+            .filter_map(|c| self.world.spawn_biome(c).map(|biome| (c, biome)))
             .collect();
         let overrides = self.world.storage.as_ref().is_some_and(|s| {
             matches!(
@@ -759,6 +750,20 @@ mod tests {
     /// that the pinned client accepted or refused in the same fixture.
     #[test]
     fn natural_spawn_eligibility_seasons_and_slimes() {
+        {
+            let mut world = World::new(0, WorldType::Flat);
+            let c = ChunkPos::default();
+            assert!(world.spawn_biome(c).is_none());
+            for (key, wolf) in [
+                ("minecraft:overworld.forest", 25),
+                ("minecraft:overworld.plains", 0),
+            ] {
+                assert!(world.set_command_chunk_biome(c, key));
+                for _ in 0..2 {
+                    assert_eq!(world.spawn_biome(c).flatten().unwrap().wolf, wolf);
+                }
+            }
+        }
         {
             let case = |mob, shape, support| Case {
                 world: if matches!(mob, M::Ghast | M::ZombiePigman) {

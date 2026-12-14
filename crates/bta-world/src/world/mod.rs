@@ -104,6 +104,7 @@ struct Loaded {
     /// Sections that may hold a block with a random tick. Writes only ever set a
     /// bit, so a clear one proves that no draw there can find such a block.
     ticking: u16,
+    spawn_biome: Option<(i8, crate::sim::SpawnBiome)>,
     has_sky: bool,
     resident_entities: Vec<Tag>,
     entities_loaded: bool,
@@ -117,6 +118,25 @@ struct Loaded {
     dirty: bool,
 }
 impl Loaded {
+    fn biome_id(&self, p: BlockPos) -> Option<i8> {
+        let y = p.y.clamp(0, 255) as usize;
+        let (below, above) = self.sections.split_at(y / 16 + 1);
+        let slot = below
+            .iter()
+            .rev()
+            .flatten()
+            .next()
+            .or_else(|| above.iter().flatten().next())?;
+        Some(slot.get_biome((p.x & 15) as usize, y % 16, (p.z & 15) as usize))
+    }
+
+    fn biome_key(&self, id: i8) -> Option<&str> {
+        self.biomes
+            .iter()
+            .find(|(_, value)| **value == i32::from(id))
+            .map(|(key, _)| key.as_str())
+    }
+
     fn direct_sky(&self, x: usize, y: usize, z: usize, blocks: &BlockTable) -> u8 {
         if !self.has_sky {
             return 0;
@@ -576,20 +596,25 @@ impl World {
     /// Registry key stored in the chunk, including imported saves with remapped biome IDs.
     pub fn biome_at(&self, p: BlockPos) -> Option<&str> {
         let chunk = self.chunks.get(&p.chunk())?;
-        let y = p.y.clamp(0, 255) as usize;
-        let (below, above) = chunk.sections.split_at(y / 16 + 1);
-        let slot = below
-            .iter()
-            .rev()
-            .flatten()
-            .next()
-            .or_else(|| above.iter().flatten().next())?;
-        let id = i32::from(slot.get_biome((p.x & 15) as usize, y % 16, (p.z & 15) as usize));
-        chunk
-            .biomes
-            .iter()
-            .find(|(_, value)| **value == id)
-            .map(|(key, _)| key.as_str())
+        chunk.biome_key(chunk.biome_id(p)?)
+    }
+
+    /// Loaded chunks without biome data still count towards the mob cap.
+    /// Read the corner ID each time, but resolve its chunk-local registry key
+    /// and spawn rules only when the ID changes.
+    pub(crate) fn spawn_biome(&mut self, c: ChunkPos) -> Option<Option<crate::sim::SpawnBiome>> {
+        let chunk = self.chunks.get_mut(&c)?;
+        let corner = BlockPos { x: 0, y: 255, z: 0 };
+        Some(chunk.biome_id(corner).and_then(|id| {
+            if let Some((cached, biome)) = chunk.spawn_biome
+                && cached == id
+            {
+                return Some(biome);
+            }
+            let biome = crate::sim::SpawnBiome::of(chunk.biome_key(id)?);
+            chunk.spawn_biome = Some((id, biome));
+            Some(biome)
+        }))
     }
 
     /// A command query can sample an unloaded column without loading or populating it.
@@ -625,6 +650,7 @@ impl World {
         let Some(chunk) = self.chunks.get_mut(&pos) else {
             return false;
         };
+        chunk.spawn_biome = None;
         let biomes = Arc::make_mut(&mut chunk.biomes);
         let id = match biomes.get(key).and_then(|&id| i8::try_from(id).ok()) {
             Some(id) => id,
