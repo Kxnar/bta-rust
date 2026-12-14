@@ -268,7 +268,20 @@ impl Sim {
                     _ => self.mounted = Some(id),
                 }
             }
-            WorldEntityKind::Boat => self.mounted = Some(id),
+            WorldEntityKind::Boat => {
+                if let Some(flag) = held.filter(|s| s.id == 16526)
+                    && let Some(data) = self.entities.data_mut(id)
+                    && !data.contains_key("Flag")
+                {
+                    data.insert(
+                        "Flag".into(),
+                        Tag::Compound(crate::save_state::write_stack(flag)),
+                    );
+                    self.inventory.slots[self.inventory.active_slot_index()] = None;
+                } else {
+                    self.mounted = Some(id);
+                }
+            }
             _ => return false,
         }
         true
@@ -789,7 +802,17 @@ mod targeting_tests {
             let boat = sim
                 .entities
                 .spawn_extended(kind, DVec3::new(8.5, 11.5, 9.5), DVec3::ZERO);
-            sim.mounted = Some(boat);
+            // VEH-02: preserve the entire held stack on first use, then mount.
+            let flag = ItemStack::with_meta(16526, 2, 7);
+            sim.inventory.slots[0] = Some(flag);
+            assert!(sim.use_actor(boat, kind));
+            assert!(sim.mounted.is_none() && sim.inventory.held().is_none());
+            let data = sim.entities.data_mut(boat).unwrap();
+            assert_eq!(crate::save_state::stack(&data["Flag"]), Some(flag));
+            sim.inventory.slots[0] = Some(flag);
+            assert!(sim.use_actor(boat, kind));
+            assert_eq!(sim.mounted, Some(boat));
+            assert_eq!(sim.inventory.held(), Some(flag));
             assert_eq!(sim.actor_target(None), Some((boat, kind)));
         }
         {

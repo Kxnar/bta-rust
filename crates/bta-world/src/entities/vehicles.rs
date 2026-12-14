@@ -559,7 +559,15 @@ impl Entities {
         const PIG_RIDE_HEIGHT: f64 = 0.9_f32 as f64 * 0.75;
         let pig_seat = |position| (position + DVec3::Y * (PIG_RIDE_HEIGHT + riding_height), 0.0);
         let mut seat = None;
+        self.boat_indices.clear();
         for index in 0..self.extra.len() {
+            if self.extra[index].state.kind == WorldEntityKind::Boat && self.boat_indices.is_empty()
+            {
+                self.boat_indices.extend(
+                    (index..self.extra.len())
+                        .filter(|&i| self.extra[i].state.kind == WorldEntityKind::Boat),
+                );
+            }
             let (before, rest) = self.extra.split_at_mut(index);
             let (e, after) = rest.split_first_mut().unwrap();
             if e.asleep || !w.has_chunk(crate::sim::column(e.state.position)) {
@@ -577,6 +585,25 @@ impl Entities {
                 WorldEntityKind::Boat => {
                     e.boat(w, mounted.then_some(input));
                     let hull = e.ext_bounds();
+                    // EntityBoat.tick pushes each overlapping neighbour after
+                    // drag. The later boat receives the impulse before travel.
+                    for &other in &self.boat_indices {
+                        if index == other {
+                            continue;
+                        }
+                        let boat = if other < index {
+                            &mut before[other]
+                        } else {
+                            &mut after[other - index - 1]
+                        };
+                        let push = super::pushing::impulse(
+                            hull,
+                            boat.ext_bounds(),
+                            boat.state.position - e.state.position,
+                        );
+                        e.velocity -= push;
+                        boat.velocity += push;
+                    }
                     let collision = Aabb {
                         min_x: hull.min_x + 0.001,
                         min_y: hull.min_y + 0.001,

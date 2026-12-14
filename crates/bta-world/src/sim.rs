@@ -920,6 +920,10 @@ impl Sim {
             self.seated = None;
         }
         if !self.player.sleeping && self.seated.is_none() {
+            // Entity.rideTick clears the previous motion before Player.tick.
+            if self.mounted.is_some() {
+                self.player.velocity = DVec3::ZERO;
+            }
             self.player.allow_sprinting = self.allows_sprinting();
             let travel = if self.world.generator.world_type.is_hot()
                 && self

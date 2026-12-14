@@ -322,6 +322,8 @@ impl MobFeedback<'_> {
 pub struct Entities {
     /// Loaded minecart IDs and their non-player passengers.
     cart_passengers: std::collections::BTreeMap<u64, u64>,
+    /// Boat indices rebuilt once per vehicle pass, reusing the backing storage.
+    boat_indices: Vec<usize>,
     next: u64,
     list: Vec<Entity>,
     hostiles: Vec<Entity<HostileKind>>,

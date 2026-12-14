@@ -414,6 +414,29 @@ fn dropped_items_and_falling_blocks() {
 
 #[test]
 fn boat_and_vehicle_seat_physics() {
+    // VEH-01: the second boat moves under the first boat's push, then
+    // pushes both again. PLAYER-06: inherited velocity cannot move a rider.
+    {
+        use crate::entities::WorldEntityKind::Boat;
+        let mut sim = Sim::new(flat()).unwrap();
+        load_rings(&mut sim.world);
+        let start = DVec3::new(5., 12., 5.);
+        let first = sim.entities.spawn_extended(Boat, start, DVec3::ZERO);
+        sim.entities
+            .spawn_extended(Boat, start + DVec3::X, DVec3::ZERO);
+        sim.mounted = Some(first);
+        sim.player.position = start;
+        sim.player.velocity = DVec3::X * 4.;
+        sim.world.set_block(p(9, 12, 5), FIRE, 0);
+        sim.step(Default::default()).unwrap();
+        let boats: Vec<_> = sim
+            .extended_entities()
+            .filter(|e| e.pose.kind == Boat)
+            .collect();
+        assert!(boats[0].velocity.x < -0.05 && boats[1].velocity.x > 0.05);
+        assert_eq!(boats[1].pose.position.x, 6.05);
+        assert_eq!(sim.player.health, 20);
+    }
     {
         use crate::entities::WorldEntityKind;
         for enabled in [false, true] {
