@@ -1570,6 +1570,35 @@ fn switches_rails_conduits_and_junctions() {
 // HAZ-10: contact sets the timer without dealing immediate damage.
 #[test]
 fn block_hazards_spawners_and_machine_breaks() {
+    // BLOCK-51: onPlacedOnSide clears the tile constructor's default pig.
+    {
+        let (mut sim, floor) = fixture();
+        sim.world.blocks.palette.extend([MOB_SPAWNER]);
+        sim.world.set_block(floor, STONE, 0);
+        sim.inventory.slots[0] = Some(ItemStack::new(MOB_SPAWNER, 1));
+        use_on(&mut sim, floor, Direction::Up);
+        assert_eq!(
+            sim.world.container(floor.offset(Direction::Up)),
+            Some(Container::MobSpawner {
+                entity_id: "none".into(),
+                delay: 20
+            })
+        );
+        let pos = floor.offset(Direction::Up);
+        use_on(&mut sim, pos, Direction::North);
+        assert_eq!(sim.take_item_editor(), None);
+        sim.player.set_creative(true);
+        use_on(&mut sim, pos, Direction::North);
+        assert_eq!(sim.take_item_editor(), Some(ItemEditor::Spawner { pos }));
+        sim.set_spawner_mob(pos, "minecraft:cow".into());
+        assert_eq!(
+            sim.world.container(pos),
+            Some(Container::MobSpawner {
+                entity_id: "minecraft:cow".into(),
+                delay: 20
+            })
+        );
+    }
     {
         let (mut sim, pos) = fixture();
         sim.world.ensure_chunk(pos.chunk()).unwrap();

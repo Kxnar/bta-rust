@@ -946,6 +946,10 @@ impl Sim {
         {
             return true;
         }
+        if can_use_tile && id == MOB_SPAWNER && self.player.creative() {
+            self.item_editor = Some(ItemEditor::Spawner { pos: p });
+            return true;
+        }
         if can_use_tile && self.use_block_attachment(p, id, meta) {
             return true;
         }

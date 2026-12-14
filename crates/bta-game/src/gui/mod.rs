@@ -183,6 +183,7 @@ pub(crate) enum Action {
     GuideSound(&'static str),
     FinishLabel(String),
     SetWandMob(String),
+    SetSpawnerMob(BlockPos, String),
     /// "Apply Asset Packs": reload when `config.asset_packs` changed.
     ApplyAssetPacks,
     ApplyPendingAssetPacks,
