@@ -479,28 +479,53 @@ fn scrollbar(
     }
 }
 
+/// The gallery is a prebuilt Debug save, not a separate Java registry entry.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorldChoice {
+    Standard(WorldType),
+    Gallery,
+}
+
+impl WorldChoice {
+    pub(super) fn generator(self) -> WorldType {
+        match self {
+            Self::Standard(kind) => kind,
+            Self::Gallery => WorldType::Debug,
+        }
+    }
+
+    fn name(self, assets: &bta_assets::PreparedAssets) -> String {
+        match self {
+            Self::Standard(kind) => world_type_name(assets, kind),
+            Self::Gallery => "Debug Gallery".into(),
+        }
+    }
+}
+
 // WorldTypeGroups.GROUPS is independent of WorldType's numeric registry order.
-pub(super) const TYPES: [WorldType; 18] = {
+pub(super) const TYPES: [WorldChoice; 19] = {
+    use WorldChoice::Standard;
     use WorldType::*;
     [
-        OverworldExtended,
-        OverworldDefault,
-        OverworldWinter,
-        OverworldFloating,
-        OverworldAmplified,
-        OverworldIslands,
-        OverworldInland,
-        Flat,
-        OverworldHell,
-        OverworldWoods,
-        OverworldParadise,
-        OverworldBeta173,
-        OverworldClassic,
-        OverworldIndev,
-        OverworldRetro,
-        OverworldSkyblock,
-        Empty,
-        Debug,
+        Standard(OverworldExtended),
+        Standard(OverworldDefault),
+        Standard(OverworldWinter),
+        Standard(OverworldFloating),
+        Standard(OverworldAmplified),
+        Standard(OverworldIslands),
+        Standard(OverworldInland),
+        Standard(Flat),
+        Standard(OverworldHell),
+        Standard(OverworldWoods),
+        Standard(OverworldParadise),
+        Standard(OverworldBeta173),
+        Standard(OverworldClassic),
+        Standard(OverworldIndev),
+        Standard(OverworldRetro),
+        Standard(OverworldSkyblock),
+        Standard(Empty),
+        Standard(Debug),
+        WorldChoice::Gallery,
     ]
 };
 
@@ -584,14 +609,11 @@ impl GuiState {
         let mut old_count = 0;
         let previous = old.to_lowercase();
         let choices: Vec<_> = match dimension {
-            Some(i) => biomes(self.form.world_type, i)
+            Some(i) => biomes(self.form.world_type.generator(), i)
                 .iter()
                 .map(|key| biome_label(ctx, key).to_owned())
                 .collect(),
-            None => TYPES
-                .iter()
-                .map(|t| world_type_name(ctx.assets, *t))
-                .collect(),
+            None => TYPES.iter().map(|t| t.name(ctx.assets)).collect(),
         };
         let filtered: Vec<_> = choices
             .into_iter()
@@ -666,7 +688,10 @@ impl GuiState {
                 }
             }
             if hover && dimension.is_none() {
-                let kind = TYPES[index];
+                let WorldChoice::Standard(kind) = TYPES[index] else {
+                    tip = Some("Block and mob exhibits with fixed gallery rules.".to_owned());
+                    continue;
+                };
                 let mut lines = world_type_description(ctx.assets, kind).unwrap_or_default();
                 if !lines.is_empty() {
                     lines.remove(0);
@@ -677,10 +702,13 @@ impl GuiState {
         }
         if let Some(index) = selected {
             if let Some(i) = dimension {
-                self.form.settings.biome[i] = Some(biomes(self.form.world_type, i)[index]);
+                self.form.settings.biome[i] =
+                    Some(biomes(self.form.world_type.generator(), i)[index]);
             } else {
                 self.form.world_type = TYPES[index];
-                self.form.settings.validate(self.form.world_type);
+                self.form
+                    .settings
+                    .validate(self.form.world_type.generator());
             }
             self.form.settings.close_popup();
         } else if let Some(text) = tip {
@@ -756,7 +784,7 @@ fn dimensions(
     ui: &mut Ui<'_>,
     ctx: &GuiContext<'_>,
     settings: &mut Settings,
-    kind: &mut WorldType,
+    kind: &mut WorldChoice,
     layout: &OptionsLayout,
     bottom: f32,
 ) {
@@ -780,12 +808,12 @@ fn dimensions(
         layout,
         y + 2.,
         lang.translate("gui.world_settings.label.world_type"),
-        *kind != WorldType::OverworldExtended,
-        Control::Button(&world_type_name(ctx.assets, *kind)),
+        *kind != WorldChoice::Standard(WorldType::OverworldExtended),
+        Control::Button(&kind.name(ctx.assets)),
     ) {
         Hit::Reset => {
-            *kind = WorldType::OverworldExtended;
-            settings.validate(*kind);
+            *kind = WorldChoice::Standard(WorldType::OverworldExtended);
+            settings.validate(kind.generator());
         }
         Hit::Change => {
             let index = TYPES.iter().position(|t| *t == *kind).unwrap_or(0);
@@ -842,7 +870,7 @@ fn dimensions(
         ) {
             Hit::Reset | Hit::Change => {
                 settings.enabled[i] = !on;
-                settings.validate(*kind);
+                settings.validate(kind.generator());
             }
             Hit::None => {}
         }
@@ -856,7 +884,7 @@ fn dimensions(
             clip,
         );
         child.row_x += 16.;
-        let choices = biomes(*kind, i);
+        let choices = biomes(kind.generator(), i);
         let key = settings.biome[i].unwrap_or(choices[0]);
         match control(
             ui,

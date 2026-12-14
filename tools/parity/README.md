@@ -88,7 +88,8 @@ A missing oracle, invalid fixture, mismatched state or failed crop exits nonzero
 
 ## BTA Debug Gallery
 
-In Rust, choose **Singleplayer → Create Debug Gallery** to create and open a
+In Rust, choose **Create New World → World Settings → World Type → Debug Gallery**,
+then return to **Create New World** to open a
 fresh save from the prepared BTA 8.0.1 JAR. The terminal equivalent for creating
 the save is `bta-rust launcher --create-debug-gallery`. Each run creates a
 separate native save, adding a number if the default name is taken.

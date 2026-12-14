@@ -3,7 +3,7 @@
 
 use super::{
     Action, DARK_GRAY, GRAY, GuiContext, GuiState, RED, Rgba, Screen, TextEdit, Ui, WHITE, YELLOW,
-    icon_button, sheets, world_text::WorldText,
+    icon_button, sheets, world_settings::WorldChoice, world_text::WorldText,
 };
 use crate::config::{PrismWorldSummary, WorldSummary};
 use bta_assets::PreparedAssets;
@@ -93,7 +93,7 @@ impl WorldListState {
 #[derive(Clone, Debug)]
 pub(crate) struct CreateForm {
     fields: [WorldText; 2],
-    pub(crate) world_type: WorldType,
+    pub(crate) world_type: WorldChoice,
     pub(crate) cheats: bool,
     focus: Option<usize>,
     /// `Survival`, `Creative`, `Hardcore`, `Adventure`.
@@ -107,7 +107,7 @@ impl Default for CreateForm {
     fn default() -> Self {
         Self {
             fields: Default::default(),
-            world_type: WorldType::OverworldExtended,
+            world_type: WorldChoice::Standard(WorldType::OverworldExtended),
             cheats: false,
             focus: None,
             mode: 0,
@@ -118,6 +118,26 @@ impl Default for CreateForm {
 }
 
 impl CreateForm {
+    fn create_action(&self, seed: i64) -> Action {
+        let name = self.fields[0].value.clone();
+        let gamemode = self.gamemode();
+        match self.world_type {
+            WorldChoice::Gallery => Action::CreateDebugGallery {
+                name,
+                seed,
+                gamemode,
+                cheats: self.cheats,
+            },
+            WorldChoice::Standard(world_type) => Action::CreateWorld {
+                name,
+                seed,
+                world_type,
+                gamemode,
+                settings: self.creation_settings(),
+            },
+        }
+    }
+
     fn creation_settings(&self) -> bta_world::CreationSettings {
         use bta_core::nbt::NbtTag;
         let overrides = self
@@ -129,8 +149,12 @@ impl CreateForm {
         bta_world::CreationSettings {
             cheats_enabled: self.cheats,
             game_rules: self.settings.rules.clone(),
-            overworld_settings: self.settings.dimension_settings(self.world_type, false),
-            nether_settings: self.settings.dimension_settings(self.world_type, true),
+            overworld_settings: self
+                .settings
+                .dimension_settings(self.world_type.generator(), false),
+            nether_settings: self
+                .settings
+                .dimension_settings(self.world_type.generator(), true),
             spawn_config: [
                 (
                     "hostile".into(),
@@ -610,7 +634,7 @@ impl GuiState {
         let cx = (lw / 2.0).floor();
         ui.dirt_background();
         let top = 32.0;
-        let bottom = (lh - 88.0).max(top + 36.0);
+        let bottom = (lh - 64.0).max(top + 36.0);
         ui.dirt([0.0, top, lw, bottom - top], [32, 32, 32, 255]);
         enum Row {
             Native(usize),
@@ -755,13 +779,6 @@ impl GuiState {
             .and_then(|i| self.worlds.prism.get(i))
             .is_some_and(|p| p.summary.is_some());
         let (r1, r2) = (lh - 52.0, lh - 28.0);
-        if ui.button(
-            [cx - 100.0, lh - 76.0, 200.0, 20.0],
-            "Create Debug Gallery",
-            true,
-        ) {
-            out.push(Action::CreateDebugGallery);
-        }
         if ui.button(
             [cx - 154.0, r1, 150.0, 20.0],
             lang.translate("gui.select_world.button.play_selected_world"),
@@ -945,7 +962,11 @@ impl GuiState {
             .seed_hint
             .get_or_insert_with(crate::cli::random_seed);
         let hints = [
-            tr.translate("gui.create_world.label.new_world").to_string(),
+            if self.form.world_type == WorldChoice::Gallery {
+                "BTA Debug Gallery".to_owned()
+            } else {
+                tr.translate("gui.create_world.label.new_world").to_owned()
+            },
             seed_hint.to_string(),
         ];
         for (i, (label, rect)) in [
@@ -1021,13 +1042,7 @@ impl GuiState {
         ) || submit
         {
             let seed = parse_seed(&self.form.fields[1].value).unwrap_or(seed_hint);
-            out.push(Action::CreateWorld {
-                name: self.form.fields[0].value.clone(),
-                seed,
-                world_type: self.form.world_type,
-                gamemode: self.form.gamemode(),
-                settings: self.form.creation_settings(),
-            });
+            out.push(self.form.create_action(seed));
             self.form.seed_hint = None;
         }
         if ui.button(
@@ -1138,7 +1153,7 @@ mod tests {
     use crate::gui::UiInput;
     use bta_render::UiDrawList;
 
-    /// WORLD-28: Extended is the default and Debug ends the list.
+    /// WORLD-28: Extended is the default. The gallery follows Java’s Debug preset.
     #[test]
     fn title_create_world_defaults_and_settings() {
         {
@@ -1204,13 +1219,29 @@ mod tests {
         }
         {
             assert_eq!(
-                CreateForm::default().world_type,
+                CreateForm::default().world_type.generator(),
                 WorldType::OverworldExtended
             );
             assert_eq!(
                 crate::gui::world_settings::TYPES[..2],
                 [WorldType::OverworldExtended, WorldType::OverworldDefault]
+                    .map(WorldChoice::Standard)
             );
+            let mut form = CreateForm::default();
+            let types = crate::gui::world_settings::TYPES;
+            form.world_type = types[types.len() - 1];
+            form.fields[0].set("Exhibits".into());
+            assert!(
+                matches!(form.create_action(42), Action::CreateDebugGallery { name, seed: 42, .. } if name == "Exhibits")
+            );
+            form.world_type = types[types.len() - 2];
+            assert!(matches!(
+                form.create_action(42),
+                Action::CreateWorld {
+                    world_type: WorldType::Debug,
+                    ..
+                }
+            ));
         }
         {
             assert_eq!(parse_seed("12345"), Some(12345));
