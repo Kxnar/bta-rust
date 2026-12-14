@@ -887,6 +887,7 @@ fn vulkan_world_quality_filters_and_tint() -> Result<()> {
         let mut frame = Frame::default();
         frame.camera.camera_pos = DVec3::new(0.5, 10.5, 3.);
         frame.world.show_hand = true;
+        frame.world.selected_bounds = Some([0., 0., 0., 1., 1., 1.]);
         frame.world.selection = Some(bta_world::physics::RaycastHit {
             pos: bta_world::BlockPos { x: 0, y: 10, z: 0 },
             face: bta_world::Direction::South,
@@ -905,6 +906,14 @@ fn vulkan_world_quality_filters_and_tint() -> Result<()> {
             thin > 0 && thick > thin * 2,
             "outline pixels {thin}/{thick}"
         );
+        // An incomplete sample must never produce a one-frame full cube.
+        frame.world.selected_bounds = None;
+        renderer.render_frame(&frame, &ui)?;
+        assert_eq!(
+            differing_pixels(&renders[0], &renderer.capture_offscreen_rgba()?.2),
+            0
+        );
+        frame.world.selected_bounds = Some([0., 0., 0., 1., 1., 1.]);
         let mut world = World::new(0, WorldType::Flat);
         world.ensure_chunks([
             ChunkPos { x: 0, z: 0 },

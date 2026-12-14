@@ -726,6 +726,44 @@ mod collision_tests {
     fn block_selection_ray_and_outline_bounds() {
         {
             let (mut world, p) = fixture();
+            // BlockLogic.collisionRayTrace uses the state selector, including non-solid blocks.
+            for (id, meta, near) in [
+                (470, 4, 0.875),
+                (1120, 12, 0.9375),
+                (570, 4, 0.8125),
+                (574, 5, 0.),
+                (60, 4, f64::from(0.7f32)),
+                (460, 4, f64::from(0.7f32)),
+                (461, 4, f64::from(0.7f32)),
+                (480, 4, 0.625),
+                (490, 7, 0.96875),
+                (80, 0, 0.375),
+            ] {
+                world.set_block(p, id, meta);
+                let origin = DVec3::new(8.5, 10.5, 6.5);
+                let hit = raycast_block(&world, origin, DVec3::Z, 3.).unwrap();
+                assert_eq!(hit.distance, 1.5 + near, "id={id} meta={meta}");
+                assert_eq!(
+                    raycast_selection(&world, origin, DVec3::Z, 3.)
+                        .unwrap()
+                        .distance,
+                    hit.distance
+                );
+                if id != 570 && id != 574 {
+                    assert!(
+                        raycast_selection(&world, origin - 0.49 * DVec3::X, DVec3::Z, 3.).is_none()
+                    );
+                }
+            }
+            for (id, meta, top) in [(570, 0, 0.1875), (574, 8, 1.), (140, 0, 0.5)] {
+                world.set_block(p, id, meta);
+                let hit =
+                    raycast_selection(&world, DVec3::new(8.5, 12., 8.5), -DVec3::Y, 3.).unwrap();
+                assert_eq!(hit.distance, 2. - top);
+                assert!(
+                    raycast_selection(&world, DVec3::new(8.5, 10.75, 6.5), DVec3::Z, 3.).is_none()
+                );
+            }
             world.set_block(p, 480, 7);
             assert_eq!(
                 selection_bounds_at(&world, p, 480, 7).min_y,
@@ -1282,8 +1320,9 @@ pub(crate) fn raycast(
     reach: f64,
     fluids: bool,
 ) -> Option<RaycastHit> {
-    raycast_matching(world, origin, direction, reach, |id| {
-        id != 0 && (fluids || !world.blocks.is_liquid(id))
+    raycast_matching(world, origin, direction, reach, |p, id| {
+        (id != 0 && (fluids || !world.blocks.is_liquid(id)))
+            .then(|| selection_bounds_at(world, p, id, world.meta(p)))
     })
 }
 
@@ -1306,8 +1345,9 @@ pub fn raycast_colliders(
     direction: DVec3,
     reach: f64,
 ) -> Option<RaycastHit> {
-    raycast_matching(world, origin, direction, reach, |id| {
-        id != 0 && world.blocks.is_collidable(id) && !world.blocks.is_liquid(id)
+    raycast_matching(world, origin, direction, reach, |p, id| {
+        (id != 0 && world.blocks.is_collidable(id) && !world.blocks.is_liquid(id))
+            .then(|| bounds_at(world, p, id, world.meta(p)))
     })
 }
 
@@ -1316,7 +1356,7 @@ fn raycast_matching(
     origin: DVec3,
     direction: DVec3,
     reach: f64,
-    can_hit: impl Fn(u16) -> bool,
+    hit_bounds: impl Fn(BlockPos, u16) -> Option<Aabb>,
 ) -> Option<RaycastHit> {
     let d = direction.try_normalize()?;
     if !origin.is_finite() || !reach.is_finite() || reach < 0. {
@@ -1336,9 +1376,8 @@ fn raycast_matching(
             z: cell.z,
         };
         let id = world.block(p);
-        if can_hit(id)
-            && let Some((distance, face)) =
-                ray_box(origin, d, bounds_at(world, p, id, world.meta(p)), reach)
+        if let Some(bounds) = hit_bounds(p, id)
+            && let Some((distance, face)) = ray_box(origin, d, bounds, reach)
         {
             return Some(RaycastHit {
                 pos: p,

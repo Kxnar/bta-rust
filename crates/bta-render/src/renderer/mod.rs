@@ -326,14 +326,31 @@ impl<'a> FrameWorld<'a> {
         render_distance_chunks: u32,
         partial_tick: f32,
     ) -> Self {
+        Self::from_sim_with_ray(
+            sim,
+            render_distance_chunks,
+            partial_tick,
+            sim.player.eye(),
+            sim.player.look(),
+        )
+    }
+
+    /// Pick blocks and entities along the same interpolated player ray, even in third person.
+    pub fn from_sim_with_ray(
+        sim: &'a bta_world::Sim,
+        render_distance_chunks: u32,
+        partial_tick: f32,
+        eye: DVec3,
+        look: DVec3,
+    ) -> Self {
         let p = &sim.player;
         let t = partial_tick.clamp(0., 1.);
         let lerp = |a: f32, b: f32| a + (b - a) * t;
         let swing = (p.swing_progress - p.prev_swing_progress).rem_euclid(1.);
         let carried = p.held_object.as_ref().map(|held| (held.block, held.meta));
         let held = sim.inventory.held();
-        let block = sim.target();
-        let entity = sim.hovered_entity(block, t);
+        let block = sim.target_from(eye, look);
+        let entity = sim.hovered_entity_from(eye, look, block, t);
         let selection = block.filter(|_| entity.is_none());
         let selected_entity_bounds = entity.and_then(|(_, kind, bounds)| {
             use bta_world::entities::WorldEntityKind::{FallingBlock, Painting};

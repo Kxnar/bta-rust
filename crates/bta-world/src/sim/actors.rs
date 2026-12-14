@@ -79,10 +79,20 @@ impl Sim {
         hit: Option<RaycastHit>,
         partial: f32,
     ) -> Option<(u64, WorldEntityKind, Aabb)> {
+        self.hovered_entity_from(self.player.eye(), self.player.look(), hit, partial)
+    }
+
+    pub fn hovered_entity_from(
+        &self,
+        eye: DVec3,
+        look: DVec3,
+        hit: Option<RaycastHit>,
+        partial: f32,
+    ) -> Option<(u64, WorldEntityKind, Aabb)> {
         let reach: f64 = if self.player.creative() { 4.5 } else { 3. };
         self.entities.target_entity(
-            self.player.eye(),
-            self.player.look(),
+            eye,
+            look,
             hit.map_or(reach, |h| reach.min(h.distance)),
             self.inventory.held().map(|s| s.id),
             self.mounted,

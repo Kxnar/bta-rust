@@ -382,12 +382,19 @@ pub(crate) fn renderer_config(opts: &PlayOptions) -> RendererConfig {
 fn frame_world(
     sim: &Sim,
     render_distance: u32,
-    partial_tick: f32,
+    view: SampledView,
     show_hand: bool,
 ) -> FrameWorld<'_> {
     FrameWorld {
         show_hand: show_hand && !sim.player.dead,
-        ..FrameWorld::from_sim(sim, render_distance, partial_tick)
+        held_layer: view.held_layer,
+        ..FrameWorld::from_sim_with_ray(
+            sim,
+            render_distance,
+            view.partial_tick,
+            view.pick_eye,
+            view.pick_look,
+        )
     }
 }
 
@@ -608,9 +615,7 @@ impl SampledEffects {
         distance: u32,
         show_hand: bool,
     ) -> bta_render::Frame<'_> {
-        let mut world = frame_world(sim, distance, view.partial_tick, show_hand);
-        world.held_layer = view.held_layer;
-        world.selection = view.selection;
+        let world = frame_world(sim, distance, view, show_hand);
         self.assemble(view.camera, world)
     }
 
@@ -689,7 +694,8 @@ pub(crate) struct SampledView {
     pub(crate) camera: FrameCamera,
     pub(crate) partial_tick: f32,
     pub(crate) held_layer: Option<u16>,
-    selection: Option<bta_world::physics::RaycastHit>,
+    pick_eye: DVec3,
+    pick_look: DVec3,
 }
 
 /// Sample the camera and first-person item layer for this view.
@@ -734,7 +740,8 @@ pub(crate) fn sample_view_from(
             underwater: eye_underwater(sim, eye),
         },
         partial_tick,
-        selection: sim.target_from(player.eye, look_vector(player.yaw, player.pitch).as_dvec3()),
+        pick_eye: player.eye,
+        pick_look: look_vector(player.yaw, player.pitch).as_dvec3(),
         held_layer: show_hand
             .then(|| sim.inventory.held().map(|s| icon(s.id)))
             .flatten(),
@@ -883,8 +890,23 @@ mod tests {
                 pitch: 0.,
             };
             let sample = sample_view_from(&sim, camera, head, 70., 0.5, |id| id, true);
-            assert_eq!(sample.selection.unwrap().pos, pos);
             assert!(sim.target().is_none());
+            assert_eq!(
+                frame_world(&sim, 4, sample, true).selection.unwrap().pos,
+                pos
+            );
+            // The tick ray misses, then hits stone. Neither may supply the sampled outline.
+            sim.world.set_block(pos, 570, 4);
+            for tick_block in [0, ids::STONE] {
+                sim.world
+                    .set_block(bta_world::BlockPos { x: 9, ..pos }, tick_block, 0);
+                let frame = SampledEffects::default().world_frame(sample, &sim, 4, true);
+                assert_eq!(frame.world.selection.unwrap().pos, pos);
+                assert_eq!(
+                    frame.world.selected_bounds,
+                    Some([0., 0., 0.8125, 1., 1., 1.])
+                );
+            }
         }
         {
             use bta_render::{Frame, Particle, ParticleKind, TileEntityKind, TileEntityRender};
@@ -942,12 +964,13 @@ mod tests {
                 |show_hand| sample_view(&sim, View::of_player(&sim), 70., 0., |id| id, show_hand);
             assert_eq!(frame(true).held_layer, None);
             assert_eq!(frame(false).held_layer, None);
-            let details = frame_world(&sim, 4, 0., true);
+            let view = frame(true);
+            let details = frame_world(&sim, 4, view, true);
             // MODEL-04: a selected item hides the carried block in first person.
             assert_eq!(details.carried, Some((ids::BASKET, 0)));
             assert_eq!(details.held_item_id, None);
             sim.inventory.slots[0] = Some(bta_world::ItemStack::new(ids::STONE, 16));
-            let details = frame_world(&sim, 4, 0., true);
+            let details = frame_world(&sim, 4, view, true);
             assert_eq!(details.held_item_id, Some(ids::STONE));
         }
         {
@@ -1002,7 +1025,10 @@ mod tests {
             let f = look_vector(90.0, 0.0);
             assert!((f - Vec3::NEG_X).length() < 1e-6);
             assert!(look_vector(0.0, 90.0).y < -0.99);
+            #[cfg(target_os = "linux")]
             assert!(rss_mib() > 0.0 && peak_rss_mib() >= rss_mib() * 0.5);
+            #[cfg(windows)]
+            assert_eq!((rss_mib(), peak_rss_mib()), (0., 0.));
         }
     }
 }

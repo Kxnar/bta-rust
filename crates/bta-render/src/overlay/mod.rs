@@ -554,7 +554,8 @@ pub(crate) fn build(
         let full = [0., 0., 0., 1., 1., 1.];
         let selection = world
             .selection
-            .map(|hit| (hit.pos, world.selected_bounds.unwrap_or(full)));
+            .zip(world.selected_bounds)
+            .map(|(hit, bounds)| (hit.pos, bounds));
         let bridge = effects.easy_bridge_outline.map(|p| (p, full));
         for (pos, bounds) in selection.into_iter().chain(bridge) {
             let origin = Vec3::new(pos.x as f32, pos.y as f32, pos.z as f32);

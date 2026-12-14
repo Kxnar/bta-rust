@@ -513,7 +513,7 @@ impl Player {
     pub fn eye(&self) -> DVec3 {
         self.position + DVec3::Y * f64::from(self.height() - 0.18)
     }
-    pub(crate) fn look(&self) -> DVec3 {
+    pub fn look(&self) -> DVec3 {
         let (sy, cy) = f64::from(self.yaw).to_radians().sin_cos();
         let (sp, cp) = f64::from(self.pitch).to_radians().sin_cos();
         DVec3::new(-sy * cp, -sp, cy * cp)
