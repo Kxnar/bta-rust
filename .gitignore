@@ -33,3 +33,4 @@
 .idea/
 __pycache__/
 *.pyc
+/AGENTS.md

@@ -21,10 +21,18 @@ If unavailable, the landscape alone is displayed.
 
 ## Player files
 
-The launcher checks the saved path, Prism's library and Downloads for the pinned
-8.0.1 client. Only the matching SHA-256 is accepted. It never bundles the BTA JAR
-or fetches it from a mirror. For portable Prism the file to choose is under
-`libraries/net/betterthanadventure/bta-client/v8.0.1/`.
+The launcher checks the saved location, Prism's usual data folder, nearby portable
+copies, common installation paths and Windows registry entries. If those fail,
+it checks Prism shortcuts on the desktop and Start menu, running Prism processes
+(including `-d` and `--dir`), then the client file in Downloads. It skips whole-drive
+searches and never reads Prism account files. Only the pinned 8.0.1 SHA-256 is accepted.
+
+**Help → Choose Prism folder** accepts the data folder, its libraries or instances
+folder, or a Prism instance. **Choose file** still accepts a standalone client JAR.
+After setup succeeds, the choice is saved in `client.txt`. A missing or outdated
+choice triggers discovery again. The launcher passes the selected data directory
+to both child processes through `BTA_PRISM_ROOT` so sounds and worlds come from
+the same installation. Each nonstandard root gets a separate prepared cache.
 
 Extracted binaries, preparation cache and logs live under %LOCALAPPDATA%\BTA Rust.
 The client continues to use %APPDATA%\bta-rust for saves and configuration.

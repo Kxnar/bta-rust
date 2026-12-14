@@ -9,10 +9,8 @@ use std::{
     sync::mpsc::Sender,
 };
 
-use super::Event;
+use super::{Event, prism};
 
-const CLIENT: &str =
-    "libraries/net/betterthanadventure/bta-client/v8.0.1/bta-client-v8.0.1-client.jar";
 const SHA: &str = "389f042bfd5c02f2bb282303a679a2371e6d6d8c80c6d7afec0a9f48c749b982";
 const GAME: &[u8] = include_bytes!(env!("GAME_ZIP"));
 
@@ -30,18 +28,6 @@ fn valid(path: &Path) -> bool {
     };
     let mut hash = Sha256::new();
     io::copy(&mut file, &mut hash).is_ok() && format!("{:x}", hash.finalize()) == SHA
-}
-
-fn find_client(home: &Path) -> Option<PathBuf> {
-    let saved = fs::read_to_string(home.join("client.txt"))
-        .ok()
-        .map(PathBuf::from);
-    let prism = dirs::data_dir().map(|p| p.join("PrismLauncher").join(CLIENT));
-    let download = dirs::download_dir().map(|p| p.join("bta-client-v8.0.1-client.jar"));
-    [saved, prism, download]
-        .into_iter()
-        .flatten()
-        .find(|path| valid(path))
 }
 
 fn unpack(home: &Path, payload: &[u8]) -> Result<PathBuf> {
@@ -79,14 +65,24 @@ fn unpack(home: &Path, payload: &[u8]) -> Result<PathBuf> {
     Ok(dir)
 }
 
-fn game(dir: &Path, home: &Path) -> Result<Command> {
+fn game(dir: &Path, home: &Path, source: &prism::Client) -> Result<Command> {
     let mut command = Command::new(dir.join("bta-rust.exe"));
+    let mut cache = home.join("cache");
+    if let Some(root) = &source.root {
+        command.env("BTA_PRISM_ROOT", root);
+        // The prepared sounds and manifest depend on the installation, even
+        // when two Prism folders contain byte-identical client JARs.
+        if dirs::data_dir().map(|p| p.join("PrismLauncher")).as_ref() != Some(root) {
+            let key = format!("{:x}", Sha256::digest(root.as_os_str().as_encoded_bytes()));
+            cache.push(&key[..20]);
+        }
+    }
     let log = File::create(home.join("game.log"))?;
     command
         .current_dir(home)
         .creation_flags(0x0800_0000)
         .env("JAVA_HOME", dir.join("runtime"))
-        .env("XDG_CACHE_HOME", home.join("cache"))
+        .env("XDG_CACHE_HOME", cache)
         .stdin(Stdio::null())
         .stderr(log.try_clone()?)
         .stdout(log);
@@ -104,29 +100,20 @@ pub(super) fn play(selected: Option<PathBuf>, events: &Sender<Event>) -> Result<
         events.send(Event::Problem("BTA Rust is already open."))?;
         return Ok(());
     }
-    let source = if let Some(path) = selected {
-        if !valid(&path) {
-            events.send(Event::Missing(
-                "That isn’t the BTA 8.0.1 client. Choose another file.",
-            ))?;
-            return Ok(());
-        }
-        fs::write(root.join("client.txt"), path.to_string_lossy().as_bytes())?;
-        path
-    } else if let Some(path) = find_client(&root) {
-        path
-    } else {
-        events.send(Event::Missing(
-            "Install BTA 8.0.1 in Prism Launcher, then click Play again.",
-        ))?;
+    let Some(source) = prism::find(&root, selected.as_deref(), valid) else {
+        events.send(Event::Missing(match selected {
+            Some(p) if p.is_dir() => "BTA 8.0.1 wasn’t found there. Choose the Prism folder that contains your instances.",
+            Some(_) => "That isn’t the BTA 8.0.1 client. Choose another file.",
+            None => "Can’t find BTA 8.0.1. Choose your Prism folder, or run BTA once in Prism Launcher and try again.",
+        }))?;
         return Ok(());
     };
     let dir = unpack(&root, GAME)?;
     events.send(Event::Status("Getting ready…"))?;
-    let prepared = game(&dir, &root)?
+    let prepared = game(&dir, &root, &source)?
         .arg("prepare")
         .arg("--source")
-        .arg(source)
+        .arg(&source.jar)
         .status()?;
     if !prepared.success() {
         events.send(Event::Problem(
@@ -134,7 +121,8 @@ pub(super) fn play(selected: Option<PathBuf>, events: &Sender<Event>) -> Result<
         ))?;
         return Ok(());
     }
-    let mut child = game(&dir, &root)?.arg("play").spawn()?;
+    source.remember(&root)?;
+    let mut child = game(&dir, &root, &source)?.arg("play").spawn()?;
     events.send(Event::Status("Playing"))?;
     if child.wait()?.success() {
         events.send(Event::Done)?;
