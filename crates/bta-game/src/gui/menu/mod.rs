@@ -168,6 +168,7 @@ impl MoveAction {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum MenuOp {
     ClearCreative,
+    DeleteCreative(SlotRef),
     /// Shift, Ctrl, Shift+Ctrl, Alt or Space click on a non-result slot. `alt`
     /// sends the items to the crafting grid in the Player and Workbench menus.
     Move {
@@ -638,14 +639,15 @@ impl Menu<'_> {
             return;
         }
         if button == Button::Middle {
-            if self.sim.player.creative()
-                && self.st.cursor.is_none()
-                && let Some(s) = self.get(slot)
-            {
-                self.st.cursor = Some(ItemStack {
-                    count: max_stack(self.sim, s),
-                    ..s
-                });
+            if self.sim.player.creative() {
+                if let Some(s) = self.get(slot) {
+                    self.st.cursor = Some(ItemStack {
+                        count: max_stack(self.sim, s),
+                        ..s
+                    });
+                } else {
+                    self.sort(slot);
+                }
             }
             return;
         }
@@ -1303,6 +1305,11 @@ pub(crate) fn apply(
         events: vec![],
     };
     match op {
+        MenuOp::DeleteCreative(slot) => {
+            if m.st.kind == MenuKind::Creative && m.sim.player.creative() {
+                m.set(slot, None);
+            }
+        }
         MenuOp::ClearCreative => {
             if m.st.kind == MenuKind::Creative && m.sim.player.creative() {
                 m.sim.inventory.slots.fill(None);

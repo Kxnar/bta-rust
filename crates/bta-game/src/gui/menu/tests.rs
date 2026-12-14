@@ -515,6 +515,29 @@ fn menu_containers_activator_cart_and_creative() {
             ..Default::default()
         };
         let book = RecipeBook::build(&s.registry);
+        let held = Some(ItemStack::new(4, 2));
+        state.cursor = held;
+        apply(
+            &mut state,
+            MenuOp::DeleteCreative(SlotRef::Inv(9)),
+            &mut s,
+            &book,
+        );
+        assert_eq!(s.inventory.slots[9], None);
+        assert_eq!(s.inventory.slots[10], stack);
+        assert_eq!(state.cursor, held);
+        s.inventory.slots.fill(None);
+        s.inventory.slots[12] = held;
+        s.inventory.slots[14] = stack;
+        click(&mut state, &mut s, SlotRef::Inv(9), Button::Middle, false);
+        assert_eq!(s.inventory.slots[9], stack);
+        assert_eq!(s.inventory.slots[10], held);
+        assert_eq!(state.cursor, held);
+        click(&mut state, &mut s, SlotRef::Inv(9), Button::Middle, false);
+        assert_eq!(state.cursor, Some(ItemStack::new(1, 64)));
+        assert_eq!(s.inventory.slots[9], stack);
+        state.cursor = stack;
+        s.inventory.slots.fill(stack);
         apply(&mut state, MenuOp::ClearCreative, &mut s, &book);
         assert!(
             s.inventory

@@ -981,6 +981,15 @@ impl GuiState {
         };
         let press_point = ui.input.shift_drag_start.map_or(start, logical);
         let pressed_slot = slot_at(press_point);
+        if !ui.consumed
+            && self.menu.kind == MenuKind::Creative
+            && ui.input.alt
+            && matches!(press, Some(Button::Left | Button::Right))
+            && let Some(h) = pressed_slot
+        {
+            out.push(menu(MenuOp::DeleteCreative(h.slot)));
+            ui.consumed = true;
+        }
         if let Some(h) = hovered
             && ui.input.sort_key
             && !matches!(h.slot, SlotRef::Palette(_))
@@ -1710,6 +1719,24 @@ mod tests {
 
     #[test]
     fn container_tooltips_and_creative_catalog() {
+        {
+            let mut catalog = CreativeState {
+                items: vec![GAP; 21 * PALETTE_COLS * PALETTE_ROWS + 1],
+                ..Default::default()
+            };
+            // ScreenInventoryCreative.scroll handles Shift before Control.
+            for (direction, shift, ctrl, page) in [
+                (1, false, false, 1),
+                (1, false, true, 11),
+                (1, true, true, 21),
+                (-1, false, true, 11),
+                (-1, true, false, 0),
+                (-1, false, true, 0),
+            ] {
+                catalog.turn(direction, shift, ctrl);
+                assert_eq!(catalog.page, page);
+            }
+        }
         {
             assert_eq!(
                 tooltip_lines("Stone", "A block of solid stone.", false, false, false),

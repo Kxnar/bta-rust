@@ -1046,6 +1046,25 @@ mod tests {
             assert_eq!(sim.inventory.hotbar_offset, 9);
             assert_eq!(sim.inventory.hotbar()[0].map(|s| s.id), Some(1));
             assert_eq!(row(&sim), 0);
+            sim.player.held_object = Some(bta_world::HeldObject {
+                block: bta_world::ids::DIRT,
+                meta: 0,
+                entity: None,
+            });
+            for cmd in [
+                InputCommand::SelectHotbar(5),
+                hotbar_switch(false),
+                hotbar_switch(true),
+            ] {
+                run(&mut sim, cmd);
+                assert_eq!(
+                    (sim.inventory.selected, sim.inventory.hotbar_offset),
+                    (0, 9)
+                );
+            }
+            sim.player.held_object = None;
+            run(&mut sim, InputCommand::SelectHotbar(5));
+            assert_eq!(sim.inventory.selected, 5);
         }
     }
 
