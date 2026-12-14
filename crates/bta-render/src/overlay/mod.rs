@@ -177,6 +177,26 @@ pub(crate) fn block_display_matrix(
 #[cfg(test)]
 #[test]
 fn pack_block_display_uses_pinned_hand_transforms() {
+    // PICK-09/11: zoom retains outlines. A lower slab supports only the
+    // lower edge on its walls, the entire bottom and none of the top.
+    {
+        let effects = FrameEffects {
+            outline_during_zoom: true,
+            ..Default::default()
+        };
+        assert!(outlines_visible(false, &effects));
+        let mut world = bta_world::World::new(0, bta_world::WorldType::Empty);
+        let pos = BlockPos { x: 8, y: 10, z: 8 };
+        world.ensure_chunk(pos.chunk()).unwrap();
+        world.set_block(pos, 140, 0);
+        let mut vertices = Vec::new();
+        support_markers(&mut vertices, &world, pos);
+        assert_eq!(vertices.len(), 6 * 5 * 6);
+        assert_eq!(vertices[0].color, [255, 0, 0, 64]);
+        assert_eq!(vertices[30].color, [0, 255, 0, 64]);
+        assert_eq!(vertices[66].color, [255, 0, 128, 64]);
+        assert_eq!(vertices[78].color, [0, 255, 128, 64]);
+    }
     let pose = bta_assets::models::ModelDisplayPos {
         translation: [4., 2., -6.],
         rotation: [18., 59., -33.],
@@ -334,8 +354,7 @@ pub(crate) fn build(
     let effects = &ctx.frame.effects;
     let assets = ctx.assets;
     out.clear();
-    let show_outlines =
-        (world.show_hand || effects.outline_during_zoom) && effects.photo_ortho.is_none();
+    let show_outlines = outlines_visible(world.show_hand, effects);
     for &(ends, color) in &effects.debug_lines {
         for p in ends {
             out.push(OverlayVertex {
@@ -404,6 +423,11 @@ pub(crate) fn build(
                 vp,
                 ctx.dimensions,
             );
+        }
+        if effects.view_support_mode
+            && let (Some(hit), Some(source)) = (world.selection, world.source)
+        {
+            support_markers(out, source, hit.pos);
         }
         if let Some(bounds) = world.selected_entity_bounds {
             // The box helper expands by 0.002. Java entity outlines expand by 0.02.
@@ -654,6 +678,57 @@ pub(crate) fn build(
         blend: hand_end..blend_end,
         add: blend_end..add_end,
         mul: add_end..mul_end,
+    }
+}
+
+fn outlines_visible(show_hand: bool, effects: &FrameEffects) -> bool {
+    (show_hand || effects.outline_during_zoom) && effects.photo_ortho.is_none()
+}
+
+/// RenderGlobal.drawTileSelectionBoxRaw draws a center square and four
+/// trapezoids on each face of the unit cube, independent of selection bounds.
+fn support_markers(out: &mut Vec<OverlayVertex>, world: &bta_world::World, pos: BlockPos) {
+    use bta_world::Direction::*;
+    let center = Vec3::new(pos.x as f32, pos.y as f32, pos.z as f32) + 0.5;
+    for (face, right, up) in [
+        (Up, Vec3::X, -Vec3::Z),
+        (Down, -Vec3::X, Vec3::Z),
+        (North, -Vec3::X, Vec3::Y),
+        (South, Vec3::X, Vec3::Y),
+        (West, Vec3::Z, Vec3::Y),
+        (East, -Vec3::Z, Vec3::Y),
+    ] {
+        let (x, y, z) = face.normal();
+        let origin = center + Vec3::new(x as f32, y as f32, z as f32) * 0.51;
+        let [middle, top, bottom, left, right_side] =
+            bta_world::sim::debug_face_support(world, pos, face);
+        let mut draw = |points, color| push_quad(out, points, [[0.; 2]; 4], color, u32::MAX, 0);
+        let corners = [-right + up, right + up, right - up, -right - up];
+        let inner = corners.map(|v| origin + v * 0.26);
+        let outer = corners.map(|v| origin + v * 0.51);
+        draw(
+            inner,
+            if middle {
+                [0, 255, 0, 64]
+            } else {
+                [255, 0, 0, 64]
+            },
+        );
+        for (i, supported) in [top, right_side, bottom, left].into_iter().enumerate() {
+            let j = (i + 1) % 4;
+            let blue = if i % 2 == 0 { 128 } else { 255 };
+            let red = if i == 0 && !face.is_horizontal() {
+                128
+            } else {
+                0
+            };
+            let color = if supported {
+                [red, 255, blue, 64]
+            } else {
+                [255, 0, blue, 64]
+            };
+            draw([outer[i], outer[j], inner[j], inner[i]], color);
+        }
     }
 }
 

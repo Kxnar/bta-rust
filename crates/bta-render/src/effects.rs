@@ -446,6 +446,7 @@ pub struct FrameEffects {
     pub easy_bridge_outline: Option<BlockPos>,
     /// Keep world outlines when first-person zoom hides the held item.
     pub outline_during_zoom: bool,
+    pub view_support_mode: bool,
     pub fullbright: bool,
     pub outline_visibility: f32,
     pub fancy_sign_outlines: bool,
@@ -605,6 +606,7 @@ impl Default for FrameEffects {
             camera_death_time: None,
             easy_bridge_outline: None,
             outline_during_zoom: false,
+            view_support_mode: false,
             fullbright: false,
             outline_visibility: 0.25,
             fancy_sign_outlines: true,

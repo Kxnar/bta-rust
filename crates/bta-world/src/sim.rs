@@ -3,6 +3,7 @@ mod activator;
 mod actors;
 mod beds;
 mod blocks;
+pub use blocks::debug_face_support;
 mod carry;
 pub mod clone_blocks;
 mod commands;
