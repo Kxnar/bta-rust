@@ -45,13 +45,23 @@ impl LiveApp {
                     }
                     Err(e) => self.gui.set_status(format!("{e:#}")),
                 },
-                Action::CreateDebugGallery => {
+                Action::CreateDebugGallery {
+                    name,
+                    seed,
+                    gamemode,
+                    cheats,
+                } => {
                     if self.creating_gallery.is_none() {
                         let paths = self.launcher.paths.clone();
                         self.gui
                             .push(Screen::Loading("Creating BTA Debug Gallery...".into()));
                         self.creating_gallery = Some(std::thread::spawn(move || {
-                            Ok(Launcher::open(paths)?.create_debug_gallery()?.path)
+                            let launcher = Launcher::open(paths)?;
+                            let (dir, display) = launcher
+                                .worlds
+                                .menu_world_names(&name, "BTA Debug Gallery")?;
+                            let world = launcher.generate_gallery(&dir, display, seed, cheats)?;
+                            Ok(OpenRequest::Path(world.path, Some(gamemode)))
                         }));
                     }
                 }
@@ -380,7 +390,7 @@ impl LiveApp {
             ))
         });
         match result {
-            Ok(path) => self.pending_open = Some((OpenRequest::Path(path, None), false)),
+            Ok(request) => self.pending_open = Some((request, false)),
             Err(error) => {
                 self.gui.pop();
                 tracing::warn!("Debug Gallery creation failed: {error:#}");

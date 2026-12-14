@@ -129,8 +129,8 @@ public final class BtaDebugWorld {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length < 1 || args.length > 2) {
-            throw new IllegalArgumentException("Usage: BtaDebugWorld.java <new output directory> [gallery name]");
+        if (args.length < 1 || args.length > 3) {
+            throw new IllegalArgumentException("Usage: BtaDebugWorld.java <new output directory> [gallery name [seed]]");
         }
         Class.forName("org.useless.seedviewer.bta.BTAChunkProvider");
         EntityDispatcher.init();
@@ -141,7 +141,8 @@ public final class BtaDebugWorld {
 
         var blocks = Arrays.stream(Blocks.blocksList)
             .filter(block -> block != null && block.id() != 0).toList();
-        writeGallery(output, blocks, args.length == 2 ? args[1] : "BTA Debug Gallery");
+        writeGallery(output, blocks, args.length >= 2 ? args[1] : "BTA Debug Gallery",
+            args.length == 3 ? Long.parseLong(args[2]) : 801L);
         if (args.length == 1) {
             writeMetadataArchive(output, blocks);
             System.out.printf("Saved %d non-air blocks and %,d raw metadata cases under %s%n",
@@ -151,10 +152,10 @@ public final class BtaDebugWorld {
         System.exit(0);
     }
 
-    private static Fixture newFixture(LevelStorageCore storage, String name, int spawnX, int spawnZ) {
+    private static Fixture newFixture(LevelStorageCore storage, String name, int spawnX, int spawnZ, long seed) {
         WorldConfiguration config = new WorldConfiguration();
         config.setWorldName(name);
-        config.setNumericSeed(801);
+        config.setNumericSeed(seed);
         config.setCheatsEnabled(true);
         config.setWorldTypeGroup(new WorldTypeGroups.Group(WorldTypes.DEBUG)
             .with(Dimension.OVERWORLD, WorldTypes.DEBUG));
@@ -174,10 +175,10 @@ public final class BtaDebugWorld {
         return world;
     }
 
-    private static void writeGallery(Path output, List<Block<?>> blocks, String name) throws IOException {
+    private static void writeGallery(Path output, List<Block<?>> blocks, String name, long seed) throws IOException {
         var format = new SaveFormat19135(output.toFile());
         var storage = new LevelStorageCore(format, output.toFile(), name);
-        Fixture world = newFixture(storage, name, -64, 2);
+        Fixture world = newFixture(storage, name, -64, 2, seed);
 
         Map<Integer, TreeSet<Integer>> creative = new TreeMap<>();
         for (var item : MenuInventoryCreative.creativeContents) {
@@ -282,7 +283,7 @@ public final class BtaDebugWorld {
         String name = "BTA Raw Metadata";
         var format = new SaveFormat19135(output.toFile());
         var storage = new LevelStorageCore(format, output.toFile(), name);
-        Fixture world = newFixture(storage, name, -48, 0);
+        Fixture world = newFixture(storage, name, -48, 0, 801L);
         var index = new ArrayList<>(List.of("id\tblock\tx\tz"));
         for (int i = 0; i < blocks.size(); i++) {
             Block<?> block = blocks.get(i);

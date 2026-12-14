@@ -128,7 +128,7 @@ struct LiveApp {
     last_frame: Instant,
     frame_errors: u32,
     preparing: Option<std::thread::JoinHandle<Result<String>>>,
-    creating_gallery: Option<std::thread::JoinHandle<Result<PathBuf>>>,
+    creating_gallery: Option<std::thread::JoinHandle<Result<OpenRequest>>>,
     fatal: Option<anyhow::Error>,
 }
 

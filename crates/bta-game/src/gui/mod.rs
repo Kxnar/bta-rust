@@ -137,7 +137,12 @@ pub(crate) enum Action {
     OpenWorld(PathBuf),
     Prepare,
     ImportPrism(usize),
-    CreateDebugGallery,
+    CreateDebugGallery {
+        name: String,
+        seed: i64,
+        gamemode: bta_world::Gamemode,
+        cheats: bool,
+    },
     DeleteWorld(String),
     RenameWorld(String, String),
     CreateWorld {

@@ -761,6 +761,15 @@ impl WorldManager {
         kind: WorldType,
         settings: bta_world::CreationSettings,
     ) -> Result<WorldSummary> {
+        let (dir, name) = self.menu_world_names(raw, default_name)?;
+        self.create_configured(&dir, name, seed, kind, settings)
+    }
+
+    pub(crate) fn menu_world_names<'a>(
+        &self,
+        raw: &'a str,
+        default_name: &'a str,
+    ) -> Result<(String, &'a str)> {
         let name = if raw.is_empty() { default_name } else { raw };
         let trimmed = raw.trim_matches(|c: char| c <= ' ');
         let base = if trimmed.is_empty() {
@@ -780,7 +789,7 @@ impl WorldManager {
             dir = format!("{base} ({count})");
             count += 1;
         }
-        self.create_configured(&dir, name, seed, kind, settings)
+        Ok((dir, name))
     }
 
     fn create_configured(

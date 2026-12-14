@@ -173,26 +173,43 @@ impl Launcher {
 
     pub(crate) fn create_debug_gallery(&self) -> Result<WorldSummary> {
         const BASE: &str = "BTA Debug Gallery";
-        let cache = self
-            .prepared_cache()
-            .context("prepare BTA 8.0.1 assets first")?;
-        let manifest = std::fs::File::open(cache.join(bta_assets::paths::MANIFEST_FILE))?;
-        let manifest =
-            serde_json::from_reader(manifest).context("reading the prepared manifest")?;
         let mut name = BASE.to_owned();
         let mut number = 2;
         while self.worlds.world_path(&name)?.exists() {
             name = format!("{BASE} ({number})");
             number += 1;
         }
+        self.generate_gallery(&name, &name, 801, true)
+    }
+
+    pub(crate) fn generate_gallery(
+        &self,
+        dir: &str,
+        name: &str,
+        seed: i64,
+        cheats: bool,
+    ) -> Result<WorldSummary> {
+        let cache = self
+            .prepared_cache()
+            .context("prepare BTA 8.0.1 assets first")?;
+        let manifest = std::fs::File::open(cache.join(bta_assets::paths::MANIFEST_FILE))?;
+        let manifest =
+            serde_json::from_reader(manifest).context("reading the prepared manifest")?;
         let scratch = crate::scenario::TempDir::new("debug-gallery")?;
         let save = bta_prepare::exporter::generate_debug_gallery(
             &manifest,
             &self.discovery_config(),
             scratch.path(),
-            &name,
+            dir,
+            seed,
         )?;
-        self.worlds.import_copy(&save, &name)
+        if name != dir || !cheats {
+            let mut storage = bta_world::WorldStorage::open(&save)?;
+            storage.level.level_name = name.to_owned();
+            storage.level.cheats_enabled = cheats;
+            storage.save_metadata()?;
+        }
+        self.worlds.import_copy(&save, dir)
     }
 
     pub(crate) fn delete_world(&mut self, name: &str) -> Result<()> {

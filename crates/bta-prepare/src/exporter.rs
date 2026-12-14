@@ -82,6 +82,7 @@ pub fn generate_debug_gallery(
     discovery: &crate::DiscoveryConfig,
     work_dir: &Path,
     name: &str,
+    seed: i64,
 ) -> Result<PathBuf> {
     let cp = prepared_classpath(manifest, discovery)?;
     let work_dir = work_dir.canonicalize()?;
@@ -95,6 +96,7 @@ pub fn generate_debug_gallery(
         .arg(&source)
         .arg(&saves)
         .arg(name)
+        .arg(seed.to_string())
         .current_dir(work_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
