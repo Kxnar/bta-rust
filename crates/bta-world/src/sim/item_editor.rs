@@ -8,6 +8,7 @@ const LABEL: u16 = 16518;
 pub enum ItemEditor {
     Label { slot: usize, color: u8 },
     Wand { slot: usize },
+    Spawner { pos: BlockPos },
     WrongMode,
 }
 
@@ -71,6 +72,16 @@ impl Sim {
             tags.insert("name".into(), Tag::String(text));
         }
         stack.data = ItemData::intern(tags);
+    }
+
+    pub fn set_spawner_mob(&mut self, pos: BlockPos, entity_id: String) {
+        if self.player.creative()
+            && self.world.block(pos) == MOB_SPAWNER
+            && let Some(Container::MobSpawner { delay, .. }) = self.world.container(pos)
+        {
+            self.world
+                .set_container(pos, Container::MobSpawner { entity_id, delay });
+        }
     }
 
     pub fn set_wand_mob(&mut self, slot: usize, key: String) {

@@ -529,6 +529,11 @@ impl LiveApp {
                         self.gui.wand = Default::default();
                         self.gui.push(Screen::WandMobPicker);
                     }
+                    ItemEditor::Spawner { pos } => {
+                        self.gui.wand = Default::default();
+                        self.gui.wand.spawner = Some(pos);
+                        self.gui.push(Screen::WandMobPicker);
+                    }
                     ItemEditor::WrongMode => self.gui.chat_line(
                         self.assets
                             .lang

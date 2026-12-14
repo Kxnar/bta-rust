@@ -245,6 +245,7 @@ impl LiveApp {
             e.entity_shadows = cfg.option_switch("entity_shadows", true);
             e.player_skin = crate::gui::player_skin(cfg);
             e.fullbright = self.fullbright;
+            e.view_support_mode = cfg.option_switch("view_support_mode", false);
             e.outline_during_zoom = hand_allowed
                 && !s.fx.camera.is_third_person()
                 && !s.sim.player.dead

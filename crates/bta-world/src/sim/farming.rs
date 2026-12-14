@@ -88,6 +88,16 @@ impl Sim {
         })
     }
 
+    // BlockLogicFlower.canPlaceAt checks soil alone. Only canStay also checks light.
+    pub(super) fn flower_soil(&self, id: u16, p: BlockPos) -> bool {
+        let floor = self.world.block(p.offset(Direction::Down));
+        match id {
+            MUSHROOM_BROWN | MUSHROOM_RED => self.world.blocks.is_opaque(floor),
+            310..=319 | DEADBUSH if floor == SAND => true,
+            _ => self.grows_flowers(floor),
+        }
+    }
+
     pub(super) fn check_plant_support(&mut self, p: BlockPos) {
         let id = self.world.block(p);
         let can_stay = match id {
@@ -101,12 +111,12 @@ impl Sim {
                 );
                 water && self.world.meta(below) == 0
             }
-            TALLGRASS | TALLGRASS_FERN | 330..=335 | 690..=691 => {
-                let floor = self.world.block(p.offset(Direction::Down));
+            MUSHROOM_BROWN | MUSHROOM_RED => self.flower_soil(id, p),
+            310..=323 | 330..=335 | 690..=691 => {
                 let suitable = if matches!(id, 690..=691) {
-                    floor == 700
+                    self.world.block(p.offset(Direction::Down)) == 700
                 } else {
-                    self.grows_flowers(floor)
+                    self.flower_soil(id, p)
                 };
                 let sees_sky = self
                     .world
@@ -379,8 +389,11 @@ impl Sim {
                     }
                 }
             }
-            ICE if (self.world.packed_light(p) & 15)
-                > 11u8.saturating_sub(self.world.blocks.light_block(ICE)) =>
+            DEADBUSH | 323 => self.check_plant_support(p),
+            ICE if (self.drop_rng.next_int_bounded(8) == 0
+                && self.world.generator.world_type.is_hot())
+                || (self.world.packed_light(p) & 15)
+                    > 11u8.saturating_sub(self.world.blocks.light_block(ICE)) =>
             {
                 self.world.set_block(p, FLUID_WATER_FLOWING, 0);
             }
@@ -414,6 +427,7 @@ impl Sim {
                 if id != 319 && self.world.block(p.offset(Direction::Down)) == SAND {
                     self.world.set_block(p, DEADBUSH, 0);
                 }
+                self.check_plant_support(p);
                 // BlockLogicSaplingPine runs the base callback first, then rechecks
                 // light and metadata even when the first roll already grew a tree.
                 // Chunk.setBlockIDWithMetadata queues block light propagation. The
@@ -574,13 +588,15 @@ impl Sim {
         }
     }
 
-    pub(super) fn harvest_foliage(&mut self, pos: BlockPos) -> bool {
+    pub(super) fn harvest_foliage(&mut self, pos: BlockPos, by_player: bool) -> bool {
         let id = self.world.block(pos);
         let meta = self.world.meta(pos);
         if !matches!(id, LEAVES_CHERRY_FLOWERING | LEAVES_CACAO) || meta >> 4 == 0 {
             return false;
         }
-        self.sounds.push((pos, "item.pickup"));
+        if by_player {
+            self.sounds.push((pos, "item.pickup"));
+        }
         if let Some(drop) =
             inventory::harvest_drop(&self.registry, id, meta, None, &mut self.drop_rng)
         {
@@ -1253,6 +1269,7 @@ const fn random_tick_block(id: u16) -> bool {
             | LAYER_LEAVES_OAK
             | TALLGRASS
             | TALLGRASS_FERN
+            | DEADBUSH | 323
             | 330..=335
             | 690
             | 691
@@ -1330,6 +1347,19 @@ mod plant_tests {
     /// SEASON-01: grass grows plants in Spring and Winter kills natural ones.
     #[test]
     fn seasonal_layers_grass_leaves_and_snow() {
+        // FARM-20: a scorched log supports leaves and marks them when removed.
+        {
+            let mut sim = scene();
+            sim.world.set_block(SOIL, LOG_SCORCHED, 0);
+            sim.world.set_block(PLANT, LEAVES_PINE, 8);
+            sim.tick_leaves(PLANT, LEAVES_PINE);
+            assert_eq!(
+                (sim.world.block(PLANT), sim.world.meta(PLANT)),
+                (LEAVES_PINE, 0)
+            );
+            sim.world.set_block(SOIL, AIR, 0);
+            assert_eq!(sim.world.meta(PLANT), 8);
+        }
         {
             use crate::seasons::Season;
             let mut sim = seasonal_scene();
@@ -1455,6 +1485,29 @@ mod plant_tests {
 
     #[test]
     fn random_tick_sampling_paths_farmland_and_wheat() {
+        // BLOCK-60: BlockLogicIce rolls before checking HOT, even in cool worlds.
+        for kind in [
+            WorldType::Empty,
+            WorldType::OverworldHell,
+            WorldType::Nether,
+        ] {
+            let mut sim = scene();
+            sim.world.generator.world_type = kind;
+            for (seed, light) in [(0, 0), (76513, 0), (0, 15)] {
+                sim.world.set_block(PLANT, ICE, 0);
+                sim.world.write_light(PLANT, 0, light);
+                let mut expected = JavaRandom::new(seed);
+                expected.next_int_bounded(8);
+                sim.drop_rng = JavaRandom::new(seed);
+                sim.random_block(PLANT);
+                let melt = light == 15 || (kind != WorldType::Empty && seed == 76513);
+                assert_eq!(
+                    sim.world.block(PLANT),
+                    if melt { FLUID_WATER_FLOWING } else { ICE }
+                );
+                assert_eq!(sim.drop_rng.next_int(), expected.next_int());
+            }
+        }
         {
             let mut sim = scene();
             let chunk = PLANT.chunk();
@@ -1725,6 +1778,33 @@ mod plant_tests {
 
     #[test]
     fn bonemeal_mushrooms_and_fire_spread_rules() {
+        // FIRE-03: moss burns off and six motes precede the ash roll.
+        for (burnt, bare) in [
+            (240, 1),
+            (243, 4),
+            (11, 10),
+            (122, 121),
+            (285, LOG_SCORCHED),
+        ] {
+            assert_eq!(fire_burn_result(burnt), bare);
+        }
+        for (layer, height, expected) in
+            [(AIR, 0, (723, 0)), (723, 2, (723, 3)), (723, 6, (741, 0))]
+        {
+            let mut sim = scene();
+            sim.world.set_block(SOIL, STONE, 0);
+            sim.world.set_block(PLANT, layer, height);
+            sim.drop_rng = JavaRandom::new(16);
+            sim.fire_ash(PLANT);
+            assert_eq!(
+                sim.drain_particles()
+                    .iter()
+                    .filter(|p| p.kind == ParticleKind::AshMote)
+                    .count(),
+                6
+            );
+            assert_eq!((sim.world.block(PLANT), sim.world.meta(PLANT)), expected);
+        }
         {
             let mut sim = scene();
             for (kind, soil, cover, expected, count) in [

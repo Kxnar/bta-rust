@@ -243,6 +243,60 @@ fn drops(sim: &Sim) -> Vec<ItemStack> {
 
 #[test]
 fn signs_flags_beds_and_paint_colors() {
+    // BLOCK-45: painting either half preserves hinge, open state and rotation.
+    for top in [false, true] {
+        let (mut sim, pos) = fixture();
+        let other = pos.offset(Direction::Up);
+        sim.world.set_block(pos, 590, 13);
+        sim.world.set_block(other, 591, 13);
+        let mut brush = ItemStack::new(PAINTBRUSH, 1);
+        brush.set_brush_color(Some(14));
+        sim.inventory.slots[0] = Some(brush);
+        sim.player.crouched = true;
+        use_on(&mut sim, if top { other } else { pos }, Direction::North);
+        for (cell, id) in [(pos, 594), (other, 595)] {
+            assert_eq!((sim.world.block(cell), sim.world.meta(cell)), (id, 29));
+            assert!(!sim.paint_block(cell));
+        }
+        assert_eq!(sim.inventory.held().unwrap().meta, brush.meta + 1);
+    }
+    // BLOCK-46: paint a complete frame, preserving the source and axis bits.
+    for (id, frame, axis) in [(830, OBSIDIAN, 0), (831, 820, 1)] {
+        let (mut sim, pos) = fixture();
+        let at = |a, b| BlockPos {
+            x: pos.x + a * (1 - axis),
+            y: pos.y + b,
+            z: pos.z + a * axis,
+        };
+        for a in 0..4 {
+            for b in 0..5 {
+                if a == 0 || a == 3 || b == 0 || b == 4 {
+                    sim.world.set_block(at(a, b), frame, 0);
+                } else {
+                    sim.world.set_block(
+                        at(a, b),
+                        id,
+                        axis as u8 | if (a, b) == (1, 1) { 2 } else { 0 },
+                    );
+                }
+            }
+        }
+        let mut brush = ItemStack::new(PAINTBRUSH, 1);
+        brush.set_brush_color(Some(14));
+        sim.inventory.slots[0] = Some(brush);
+        use_on(&mut sim, at(2, 2), Direction::North);
+        for a in 1..3 {
+            for b in 1..4 {
+                let cell = at(a, b);
+                assert_eq!(
+                    (sim.world.block(cell), sim.world.meta(cell)),
+                    (id, 24 | axis as u8 | if (a, b) == (1, 1) { 2 } else { 0 })
+                );
+            }
+        }
+        assert!(!sim.paint_block(at(1, 1)));
+        assert_eq!(sim.inventory.held().unwrap().meta, brush.meta + 1);
+    }
     {
         let (mut sim, pos) = fixture();
         sim.player.yaw = 90.;
@@ -527,6 +581,63 @@ fn signs_flags_beds_and_paint_colors() {
 
 #[test]
 fn specimens_jars_lanterns_and_decorations() {
+    // FARM-02: a rejected flower stays in hand. Losing grass drops it.
+    {
+        let (mut sim, pos) = fixture();
+        let below = pos.offset(Direction::Down);
+        sim.world.blocks.palette.extend([FLOWER_YELLOW]);
+        sim.inventory.slots[0] = Some(ItemStack::new(FLOWER_YELLOW, 1));
+        sim.world.set_block(below, STONE, 0);
+        use_on(&mut sim, below, Direction::Up);
+        assert_eq!(sim.world.block(pos), AIR);
+        assert!(sim.inventory.held().is_some());
+        sim.world.set_block(below, GRASS, 0);
+        use_on(&mut sim, below, Direction::Up);
+        assert_eq!(
+            (sim.world.block(pos), sim.world.meta(pos)),
+            (FLOWER_YELLOW, 128)
+        );
+        sim.world.set_block(below, STONE, 0);
+        sim.react_to_changes(0);
+        assert_eq!(sim.world.block(pos), AIR);
+        assert_eq!(drops(&sim), [ItemStack::new(FLOWER_YELLOW, 1)]);
+    }
+    // FARM-12: both player clicks and activators harvest, only players hear pickup.
+    for (id, meta, drop) in [
+        (LEAVES_CHERRY_FLOWERING, 17, ItemStack::new(FOOD_CHERRY, 2)),
+        (LEAVES_CACAO, 65, ItemStack::with_meta(DYE, 2, 3)),
+    ] {
+        for action in 0..3 {
+            let (mut sim, pos) = fixture();
+            sim.world.set_block(pos, id, meta);
+            sim.inventory.slots[0] = None;
+            sim.drop_rng = bta_core::rng::JavaRandom::new(0);
+            match action {
+                0 => use_on(&mut sim, pos, Direction::Up),
+                1 => sim.mine(
+                    RaycastHit {
+                        pos,
+                        face: Direction::Up,
+                        distance: 2.,
+                    },
+                    true,
+                    &mut Vec::new(),
+                ),
+                _ => {
+                    let source = pos.offset(Direction::West);
+                    sim.world
+                        .set_block(source, ACTIVATOR, Direction::East as u8);
+                    sim.fire_activator(source);
+                }
+            }
+            assert_eq!((sim.world.block(pos), sim.world.meta(pos)), (id, 1));
+            assert_eq!(drops(&sim), [drop]);
+            assert_eq!(
+                sim.interaction_sounds().contains(&(pos, "item.pickup")),
+                action != 2
+            );
+        }
+    }
     {
         let (mut sim, pos) = fixture();
         let floor = pos.offset(Direction::Down);
@@ -760,6 +871,22 @@ fn mine(sim: &mut Sim, pos: BlockPos) {
 
 #[test]
 fn mud_pumice_sponge_brazier_and_gold_mesh() {
+    // BLOCK-59: only placing the sponge runs absorption.
+    for water in [FLUID_WATER_FLOWING, FLUID_WATER_STILL] {
+        let (mut sim, pos) = fixture();
+        sim.world.set_block(pos, 230, 0);
+        sim.react_to_changes(0);
+        for side in Direction::ALL {
+            sim.world.set_block(pos.offset(side), water, 0);
+            sim.react_to_changes(0);
+            assert_eq!(sim.world.block(pos), 230);
+        }
+        sim.world.set_block(pos, AIR, 0);
+        sim.react_to_changes(0);
+        sim.world.set_block(pos, 230, 0);
+        sim.react_to_changes(0);
+        assert_eq!(sim.world.block(pos), SPONGE_WET);
+    }
     {
         let (mut sim, pos) = fixture();
         let floor = pos.offset(Direction::Down);
@@ -991,6 +1118,33 @@ fn mud_pumice_sponge_brazier_and_gold_mesh() {
 
 #[test]
 fn layers_moss_ladders_ropes_doors_and_gates() {
+    // PLACE-07: neither attachment can hang from the clicked ceiling.
+    for (id, side, meta) in [
+        (TORCH_COAL, Direction::Down, 5),
+        (LADDER, Direction::South, 2),
+    ] {
+        let (mut sim, pos) = fixture();
+        let ceiling = pos.offset(Direction::Up);
+        sim.world.set_block(ceiling, STONE, 0);
+        sim.world.set_block(pos.offset(side), STONE, 0);
+        sim.inventory.slots[0] = Some(ItemStack::new(id, 1));
+        use_on(&mut sim, ceiling, Direction::Down);
+        assert_eq!((sim.world.block(pos), sim.world.meta(pos)), (id, meta));
+        assert!(sim.inventory.held().is_none());
+    }
+    // BLOCK-22: dust loses support when an upper slab becomes a lower slab.
+    {
+        let (mut sim, pos) = fixture();
+        let floor = pos.offset(Direction::Down);
+        sim.world.set_block(floor, 140, 2);
+        sim.world.set_block(pos, REDSTONE_WIRE, 0);
+        sim.react_to_changes(0);
+        assert_eq!(sim.world.block(pos), REDSTONE_WIRE);
+        sim.world.set_block(floor, 140, 0);
+        sim.react_to_changes(0);
+        assert_eq!(sim.world.block(pos), AIR);
+        assert!(!sim.can_place_at(pos, REDSTONE_WIRE, Direction::Up));
+    }
     {
         let (mut sim, pos) = fixture();
         let floor = pos.offset(Direction::Down);
@@ -1255,6 +1409,59 @@ fn switches_rails_conduits_and_junctions() {
         assert_eq!(sim.world.meta(p), expected);
     }
 
+    // BLOCK-19: a closed conduit does not relay a powered torch below it.
+    {
+        let (mut sim, pos) = fixture();
+        sim.world
+            .set_block(pos.offset(Direction::Down), REDSTONE_TORCH_ACTIVE, 5);
+        for (id, powered) in [(STONE, true), (redstone::CONDUIT, false)] {
+            sim.world.set_block(pos, id, 0);
+            assert_eq!(
+                redstone::signal(&sim.world, pos, Direction::West, true),
+                powered
+            );
+        }
+    }
+    // BLOCK-41/44/47: try block use first, then fall through from a pressed button.
+    {
+        let (mut sim, pos) = fixture();
+        sim.player.crouched = true;
+        sim.inventory.slots[0] = None;
+        sim.world.set_block(pos, LEVER_COBBLE_STONE, 1);
+        use_on(&mut sim, pos, Direction::Up);
+        assert_eq!(sim.world.meta(pos), 17);
+        sim.player.crouched = false;
+        let mut brush = ItemStack::new(PAINTBRUSH, 1);
+        brush.set_brush_color(Some(14));
+        sim.inventory.slots[0] = Some(brush);
+        for (id, meta, expected) in [(90, 0, 4), (570, 0, 4), (471, 6, 14)] {
+            sim.world.set_block(pos, id, meta);
+            use_on(&mut sim, pos, Direction::Up);
+            assert_eq!((sim.world.block(pos), sim.world.meta(pos)), (id, expected));
+            assert_eq!(sim.inventory.held(), Some(brush));
+        }
+        sim.inventory.slots[0] = Some(ItemStack::new(STONE, 1));
+        use_on(&mut sim, pos, Direction::Up);
+        assert_eq!(sim.world.block(pos.offset(Direction::Up)), STONE);
+    }
+    // BLOCK-38: BlockLogicLamp.invertLamp preserves dye metadata.
+    for (id, powered, next) in [
+        (850, false, 853),
+        (850, true, 852),
+        (851, false, 852),
+        (852, false, 850),
+        (852, true, 851),
+        (853, false, 850),
+    ] {
+        let (mut sim, pos) = fixture();
+        if powered {
+            sim.world.set_block(pos.offset(Direction::West), 434, 0);
+        }
+        sim.inventory.slots[0] = None;
+        sim.world.set_block(pos, id, 13);
+        use_on(&mut sim, pos, Direction::North);
+        assert_eq!((sim.world.block(pos), sim.world.meta(pos)), (next, 13));
+    }
     {
         let (mut sim, p) = fixture();
         let wire = p.offset(Direction::East);
@@ -1503,6 +1710,35 @@ fn switches_rails_conduits_and_junctions() {
 // HAZ-10: contact sets the timer without dealing immediate damage.
 #[test]
 fn block_hazards_spawners_and_machine_breaks() {
+    // BLOCK-51: onPlacedOnSide clears the tile constructor's default pig.
+    {
+        let (mut sim, floor) = fixture();
+        sim.world.blocks.palette.extend([MOB_SPAWNER]);
+        sim.world.set_block(floor, STONE, 0);
+        sim.inventory.slots[0] = Some(ItemStack::new(MOB_SPAWNER, 1));
+        use_on(&mut sim, floor, Direction::Up);
+        assert_eq!(
+            sim.world.container(floor.offset(Direction::Up)),
+            Some(Container::MobSpawner {
+                entity_id: "none".into(),
+                delay: 20
+            })
+        );
+        let pos = floor.offset(Direction::Up);
+        use_on(&mut sim, pos, Direction::North);
+        assert_eq!(sim.take_item_editor(), None);
+        sim.player.set_creative(true);
+        use_on(&mut sim, pos, Direction::North);
+        assert_eq!(sim.take_item_editor(), Some(ItemEditor::Spawner { pos }));
+        sim.set_spawner_mob(pos, "minecraft:cow".into());
+        assert_eq!(
+            sim.world.container(pos),
+            Some(Container::MobSpawner {
+                entity_id: "minecraft:cow".into(),
+                delay: 20
+            })
+        );
+    }
     {
         let (mut sim, pos) = fixture();
         sim.world.ensure_chunk(pos.chunk()).unwrap();
@@ -1673,6 +1909,80 @@ fn block_hazards_spawners_and_machine_breaks() {
 
 #[test]
 fn pistons_statues_and_placement_modes() {
+    // BLOCK-42/43: target both body halves, swap the display, then break either half.
+    for break_top in [false, true] {
+        let (mut sim, base) = fixture();
+        let top = base.offset(Direction::Up);
+        sim.world.set_block(base, 1010, 0);
+        sim.world.set_block(top, 1011, 0);
+        sim.inventory.slots = [None; 36];
+        for (slot, (pos, face)) in [
+            (top, Direction::Up),
+            (top, Direction::Down),
+            (base, Direction::Up),
+            (base, Direction::Down),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let stack = ItemStack::new(16426 + slot as u16, 1);
+            sim.inventory.slots[0] = Some(stack);
+            use_on(&mut sim, pos, face);
+            assert!(sim.inventory.held().is_none());
+            let Some(Container::Statue { armor, .. }) = sim.world.container(base) else {
+                panic!()
+            };
+            assert_eq!(armor[slot], Some(stack));
+        }
+        sim.inventory.slots[0] = Some(ItemStack::new(STONE, 2));
+        use_on(&mut sim, base, Direction::North);
+        assert_eq!(sim.inventory.held(), Some(ItemStack::new(STONE, 1)));
+        sim.inventory.slots[0] = Some(ItemStack::new(DIRT, 1));
+        use_on(&mut sim, top, Direction::North);
+        assert_eq!(sim.inventory.slots[1], Some(ItemStack::new(STONE, 1)));
+        assert!(sim.inventory.held().is_none());
+        sim.player.crouched = true;
+        for n in 1..=9 {
+            use_on(&mut sim, top, Direction::North);
+            let Some(Container::Statue { pose, .. }) = sim.world.container(base) else {
+                panic!()
+            };
+            assert_eq!(pose, n % 9);
+        }
+        sim.player.crouched = false;
+        sim.player.set_creative(true);
+        mine(&mut sim, if break_top { top } else { base });
+        assert_eq!((sim.world.block(base), sim.world.block(top)), (AIR, AIR));
+        assert_eq!(
+            drops(&sim).iter().map(|s| s.id).collect::<Vec<_>>(),
+            [16426, 16427, 16428, 16429, DIRT]
+        );
+    }
+    // PLACE-13/14: accumulate in the second cell only if the full cube is clear.
+    for blocked in [false, true] {
+        use crate::entities::{MobSpecies, WorldEntityKind};
+        let (mut sim, base) = fixture();
+        let dest = base.offset(Direction::East);
+        sim.world.set_block(base, STONE, 0);
+        sim.world.set_block(dest, SLAB_COBBLE_STONE, 0);
+        if blocked {
+            sim.entities.spawn_extended(
+                WorldEntityKind::Mob(MobSpecies::Cow),
+                effects::center(dest),
+                DVec3::ZERO,
+            );
+        }
+        let item = ItemStack::new(SLAB_COBBLE_STONE, 1);
+        sim.inventory.slots[0] = Some(item);
+        let hit = RaycastHit {
+            pos: base,
+            face: Direction::East,
+            distance: 0.,
+        };
+        sim.place_held_block_at(hit, item, 0.75, &mut Vec::new());
+        assert_eq!(sim.world.meta(dest), u8::from(!blocked));
+        assert_eq!(sim.inventory.held(), blocked.then_some(item));
+    }
     {
         let (mut sim, base) = fixture();
         sim.world

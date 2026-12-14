@@ -965,7 +965,11 @@ pub(crate) fn world_break_drops(
         return boulder_drops(block, rng);
     }
     let drop = match block {
-        AIR | 322..=324 | FIRE | 633..=634 | LAYER_SNOW | 830..=831 => None,
+        DEADBUSH => {
+            let count = rng.next_int_bounded(3) as u16;
+            (count > 0).then(|| ItemStack::new(16408, count))
+        }
+        AIR | 323..=324 | FIRE | 633..=634 | LAYER_SNOW | 830..=831 => None,
         472 => Some(ItemStack::with_meta(
             block_item(reg, block),
             1,

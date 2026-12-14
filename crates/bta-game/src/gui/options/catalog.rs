@@ -620,6 +620,7 @@ pub(crate) fn page_sections(page: Page) -> Vec<(&'static str, Vec<Opt>)> {
                 "Settings",
                 vec![
                     Extra("developer_mode", "Developer Mode", E::Switch(false)),
+                    Extra("view_support_mode", "View Supports", E::Switch(false)),
                     Extra("lock_camera", "Lock Camera", E::Switch(false)),
                     Extra("show_debug_screen", "Show Debug Screen", E::Switch(false)),
                     Extra("show_frame_times", "Show Frame Times", E::Switch(false)),
@@ -1328,6 +1329,19 @@ mod tests {
 
     #[test]
     fn options_pages_defaults_and_controls() {
+        // PICK-11: GameSettings.VIEW_SUPPORT_MODE defaults to off.
+        {
+            let mut config = GameConfig::default();
+            let opt = page_sections(Page::Debug)[0]
+                .1
+                .iter()
+                .copied()
+                .find(|o| o.label() == "View Supports")
+                .unwrap();
+            assert!(!opt.changed(&config, 3));
+            opt.toggle(&mut config);
+            assert!(config.option_switch("view_support_mode", false));
+        }
         {
             let mut config = GameConfig::default();
             let opt = Opt::PlacementMode;

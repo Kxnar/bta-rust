@@ -102,16 +102,7 @@ impl Sim {
             632 => {
                 self.world.set_block(p, 631, 0);
             }
-            850..=853 => {
-                let inverted = match id {
-                    850 => 853,
-                    851 => 852,
-                    852 if redstone::powered(&self.world, p) => 851,
-                    852 => 850,
-                    _ => 850,
-                };
-                self.world.set_block(p, inverted, meta);
-            }
+            850..=853 => self.invert_lamp(p, id, meta),
             redstone::CONDUIT => {
                 if let Some(next) =
                     redstone::conduit::edit(&self.world, p, dir.opposite(), false, false)
@@ -137,7 +128,7 @@ impl Sim {
                 }
             }
             LEAVES_CHERRY_FLOWERING | LEAVES_CACAO => {
-                self.harvest_foliage(p);
+                self.harvest_foliage(p, false);
             }
             390..=394 | 400..=404 => self.activate_redstone_ore(p, id),
             _ => {
@@ -458,16 +449,6 @@ impl Sim {
             825 if !redstone::normal_cube(&self.world, pos.offset(dir)) => return false,
             522 | 523 | 525 | 591 | 593 | 595 | 597 | 599 => return false,
             690 | 691 if floor != 700 => return false,
-            310..=323 | 330..=335
-                if !self
-                    .registry
-                    .block_props(floor)
-                    .map_or(matches!(floor, GRASS | 201 | DIRT | MUD), |props| {
-                        props.tags.iter().any(|t| t == "GROWS_FLOWERS")
-                    }) =>
-            {
-                return false;
-            }
             id if (block_props::is_button(id) || id == LEVER_COBBLE_STONE)
                 && !self.center_supported(pos, dir) =>
             {

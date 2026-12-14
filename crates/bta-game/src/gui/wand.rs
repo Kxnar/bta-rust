@@ -1,4 +1,4 @@
-//! ScreenWandMobPicker and its PopupBuilder label and searchable ListComponent.
+//! ScreenMobPicker and ScreenWandMobPicker share the PopupBuilder label and searchable ListComponent.
 use super::{
     Action, BUTTON_HOVER, BUTTON_TEXT, GRAY, GuiContext, GuiState, Ui, WHITE, world_text::WorldText,
 };
@@ -34,15 +34,17 @@ const DIRT: [u8; 4] = [64, 64, 64, 255];
 
 #[derive(Default, Debug)]
 pub(crate) struct WandPicker {
+    pub(crate) spawner: Option<bta_world::BlockPos>,
     search: WorldText,
     focused: bool,
     scroll: f32,
     drag: Option<(f32, f32)>,
 }
 
-fn matches(query: &str) -> impl Iterator<Item = &'static str> {
+fn matches(query: &str, spawner: bool) -> impl Iterator<Item = &'static str> {
     let query = query.to_lowercase();
-    MOBS.into_iter().filter(move |name| name.contains(&query))
+    MOBS.into_iter()
+        .filter(move |name| (!spawner || *name != "firefly_cluster") && name.contains(&query))
 }
 
 struct List {
@@ -102,7 +104,7 @@ impl GuiState {
         let mouse = ui.mouse.map(f32::floor);
         let click =
             !ui.consumed && (ui.input.pressed || ui.input.right_pressed || ui.input.middle_pressed);
-        let old_count = matches(&picker.search.value).count();
+        let old_count = matches(&picker.search.value, picker.spawner.is_some()).count();
         let mut list = List::new(ui.lw, ui.lh, old_count);
         let (x, y) = (list.x, list.y);
         let search = [x, y, 134., 20.];
@@ -127,7 +129,7 @@ impl GuiState {
                 picker.search.edit(edit, 1000, &mut self.chat);
             }
         }
-        let rows: Vec<_> = matches(&picker.search.value).collect();
+        let rows: Vec<_> = matches(&picker.search.value, picker.spawner.is_some()).collect();
         if rows.len() != old_count {
             picker.scroll = 0.;
             list.content = 20. * rows.len() as f32;
@@ -164,7 +166,12 @@ impl GuiState {
             let hover = over && ui.hovered(row);
             if hover && click {
                 ui.clicks += 1;
-                actions.push(Action::SetWandMob(format!("minecraft:{name}")));
+                let key = format!("minecraft:{name}");
+                actions.push(if let Some(pos) = picker.spawner {
+                    Action::SetSpawnerMob(pos, key)
+                } else {
+                    Action::SetWandMob(key)
+                });
                 self.pop();
                 return;
             }
@@ -242,18 +249,21 @@ mod tests {
 
     #[test]
     fn wand_popup_names_search_and_clipping() {
+        // BLOCK-51: ScreenMobPicker alone excludes firefly clusters.
+        assert_eq!(matches("", true).count(), 20);
+        assert_eq!(matches("fly", true).collect::<Vec<_>>(), ["butterfly"]);
         {
-            assert_eq!(matches("").count(), 21);
+            assert_eq!(matches("", false).count(), 21);
             assert!(MOBS.windows(2).all(|pair| pair[0] < pair[1]));
             assert_eq!(
-                matches("ZoMb").collect::<Vec<_>>(),
+                matches("ZoMb", false).collect::<Vec<_>>(),
                 ["zombie", "zombie_armored", "zombie_pigman"]
             );
             assert_eq!(
-                matches("fly").collect::<Vec<_>>(),
+                matches("fly", false).collect::<Vec<_>>(),
                 ["butterfly", "firefly_cluster"]
             );
-            assert_eq!(matches("firefly cluster").count(), 0);
+            assert_eq!(matches("firefly cluster", false).count(), 0);
         }
         {
             let list = List::new(427., 240., 21);

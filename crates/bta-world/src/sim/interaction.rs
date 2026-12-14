@@ -2,6 +2,14 @@
 
 use super::*;
 
+fn armor_slot(item: ItemStack) -> Option<usize> {
+    match item.id {
+        QUIVER | QUIVER_GOLD => Some(1),
+        ICE_SKATES => Some(3),
+        id => inventory::armor_properties(id).map(|piece| piece.slot),
+    }
+}
+
 fn is_sword(id: u16) -> bool {
     matches!(id, 16395 | 16396 | 16400 | 16404 | 16411 | 16493)
 }
@@ -443,7 +451,7 @@ impl Sim {
                 .held()
                 .is_some_and(|s| inventory::prevents_attack_interaction(s.id))
         {
-            self.harvest_foliage(p);
+            self.harvest_foliage(p, true);
         }
         let mut data = self.world.meta(p);
         let h = self.world.blocks.hardness(id);
@@ -637,11 +645,7 @@ impl Sim {
             return true;
         }
         if let Some(held) = self.inventory.held()
-            && let Some(slot) = match held.id {
-                QUIVER | QUIVER_GOLD => Some(1),
-                ICE_SKATES => Some(3),
-                id => crate::inventory::armor_properties(id).map(|piece| piece.slot),
-            }
+            && let Some(slot) = armor_slot(held)
         {
             self.inventory.slots[self.inventory.active_slot_index()] =
                 self.player.armor[slot].replace(held);
@@ -705,6 +709,19 @@ impl Sim {
             });
         }
     }
+    pub(super) fn invert_lamp(&mut self, p: BlockPos, id: u16, meta: u8) {
+        // BlockLogicLamp.invertLamp swaps both flags. onPlacedByWorld
+        // immediately turns off an active result with the wrong signal.
+        let inverted = match id {
+            850 if redstone::powered(&self.world, p) => 852,
+            850 => 853,
+            851 => 852,
+            852 if redstone::powered(&self.world, p) => 851,
+            _ => 850,
+        };
+        self.world.set_block(p, inverted, meta);
+    }
+
     pub(super) fn operate_toggle(&mut self, p: BlockPos, id: u16, meta: u8, yaw: f32) -> bool {
         let opened = match id {
             LEVER_COBBLE_STONE => {
@@ -783,6 +800,78 @@ impl Sim {
                 pitch,
             });
         }
+    }
+
+    fn use_statue(&mut self, hit: RaycastHit, bottom: bool, events: &mut Vec<SimEvent>) -> bool {
+        let base = if bottom {
+            hit.pos
+        } else {
+            hit.pos.offset(Direction::Down)
+        };
+        let Some(Container::Statue {
+            mut armor,
+            mut held,
+            mut pose,
+        }) = self.world.container(base)
+        else {
+            return false;
+        };
+        let y = self.player.eye().y + self.player.look().y * hit.distance - f64::from(hit.pos.y);
+        let high = hit.face == Direction::Up || y >= 0.5;
+        let slot = usize::from(bottom) * 2 + usize::from(!high);
+        let item = self.inventory.held();
+        let equip = item.and_then(armor_slot) == Some(slot);
+        if self.player.crouched || (item.is_none() && held.is_none() && armor[slot].is_none()) {
+            pose = (pose + 1) % 9;
+            let (volume, pitch, range) = if self.player.crouched {
+                (0.7, 0.2, 0.4)
+            } else {
+                (1., 0.15, 0.7)
+            };
+            events.push(SimEvent::WorldSound {
+                key: "tile.scrape",
+                at: effects::center(hit.pos),
+                volume,
+                pitch: pitch + self.drop_rng.next_float() * range,
+            });
+        } else {
+            // BlockLogicStatue gives the hand priority over taking armor.
+            let take_armor = held.is_none() && (equip || item.is_none());
+            let target = if equip || take_armor {
+                &mut armor[slot]
+            } else {
+                &mut held
+            };
+            let old = *target;
+            let active = self.inventory.active_slot_index();
+            if let Some(stack) = item {
+                if stack.count == 0 {
+                    return false;
+                }
+                if !self.player.creative() {
+                    // Minecraft clears a depleted slot after the callback returns.
+                    self.inventory.slots[active].as_mut().unwrap().count -= 1;
+                }
+            }
+            *target = item.map(|stack| ItemStack { count: 1, ..stack });
+            if let Some(mut returned) = old.filter(|_| !equip || take_armor) {
+                let limit = returned.max_stack_size(&self.registry);
+                for empty in [false, true] {
+                    for i in 0..36 {
+                        let index = (usize::from(self.inventory.hotbar_offset) + i) % 36;
+                        let slot = &mut self.inventory.slots[index];
+                        if slot.is_none() == empty {
+                            inventory::put(slot, &mut returned, limit);
+                        }
+                    }
+                }
+            }
+            if self.inventory.held().is_some_and(|s| s.count == 0) {
+                self.inventory.slots[active] = None;
+            }
+        }
+        self.world
+            .set_container(base, Container::Statue { armor, held, pose })
     }
 
     #[cfg(test)]
@@ -868,6 +957,20 @@ impl Sim {
             )
         {
             self.apply_conduit_edit(p, next, events);
+            return true;
+        }
+        if can_use_tile
+            && let Some(bottom) = block_props::statue_bottom(id)
+            && self.use_statue(hit, bottom, events)
+        {
+            return true;
+        }
+        if can_use_tile && id == MOB_SPAWNER && self.player.creative() {
+            self.item_editor = Some(ItemEditor::Spawner { pos: p });
+            return true;
+        }
+        if can_use_tile && (850..=853).contains(&id) && self.inventory.held().is_none() {
+            self.invert_lamp(p, id, meta);
             return true;
         }
         if can_use_tile && self.use_block_attachment(p, id, meta) {
@@ -967,7 +1070,7 @@ impl Sim {
             return true;
         }
         if can_use_tile {
-            if self.harvest_foliage(p) || self.stack_flower(p, events) {
+            if self.harvest_foliage(p, true) || self.stack_flower(p, events) {
                 return true;
             }
             match id {
@@ -1132,6 +1235,7 @@ impl Sim {
                 510..=512 | 540..=542 | OVERLAY_PEBBLES => self.full_support_below(q),
                 REDSTONE_WIRE => self.center_supported(q, Direction::Down),
                 id if redstone::plate(id) => self.center_supported(q, face.opposite()),
+                310..=323 | 330..=335 | MUSHROOM_BROWN | MUSHROOM_RED => self.flower_soil(id, q),
                 SUGARCANE => self.cane_can_stay(q),
                 CACTUS => self.cactus_can_stay(q),
                 874 => self.jar_has_support(q),

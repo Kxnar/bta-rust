@@ -945,6 +945,17 @@ impl World {
     }
 
     pub(crate) fn apply_item_tile_data(&mut self, pos: BlockPos, stack: crate::ItemStack) -> bool {
+        // BlockLogicMobSpawner.onPlacedOnSide runs before IPlaceable restores
+        // a copied tile. A raw world write still gets the constructor's pig.
+        if stack.id == crate::ids::MOB_SPAWNER && self.block(pos) == crate::ids::MOB_SPAWNER {
+            self.set_container(
+                pos,
+                Container::MobSpawner {
+                    entity_id: "none".into(),
+                    delay: 20,
+                },
+            );
+        }
         if stack.data.is_empty() || self.tile_tag(pos).is_none() {
             return false;
         }

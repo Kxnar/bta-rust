@@ -1062,6 +1062,18 @@ fn door_has_support(world: &World, pos: BlockPos, meta: u8) -> bool {
     block_face_support(world, pos.offset(Direction::Down), Direction::Up) & (edge | second) != 0
 }
 
+/// Center, up, down, left and right support for RenderGlobal's debug overlay.
+/// PartialSupport.canSupport mirrors left and right for the opposite side
+/// of the bottom, north and west faces.
+pub fn debug_face_support(world: &World, pos: BlockPos, face: Direction) -> [bool; 5] {
+    let mask = block_face_support(world, pos, face);
+    let (left, right) = match face {
+        Direction::Down | Direction::North | Direction::West => (RIGHT_HALF, LEFT_HALF),
+        _ => (LEFT_HALF, RIGHT_HALF),
+    };
+    [CENTER, UPPER_HALF, LOWER_HALF, left, right].map(|bit| mask & bit != 0)
+}
+
 // Attachment support can differ from collision, opacity, and material solidity.
 // These are the face-support masks observed in the pinned 8.0.1 runtime.
 pub(super) fn block_face_support(world: &World, pos: BlockPos, face: Direction) -> u8 {

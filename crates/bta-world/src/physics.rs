@@ -735,6 +735,29 @@ mod collision_tests {
             let origin = DVec3::new(8.5, 10.5, 6.5);
             let hit = raycast_selection(&world, origin, DVec3::Z, 3.).unwrap();
             assert_eq!(hit.distance, 1.8125);
+            // PICK-03: a wall torch hugs its wall, a fence extends only toward its neighbor.
+            for id in [460, 461] {
+                world.set_block(p, id, 1);
+                assert_eq!(
+                    selection_bounds_at(&world, p, id, 1).max_x,
+                    8. + f64::from(0.3f32)
+                );
+            }
+            world.set_block(p, 80, 0);
+            world.set_block(p.offset(Direction::East), 80, 0);
+            assert_eq!(
+                selection_bounds_at(&world, p, 80, 0),
+                local_bounds(p, [0.375, 0., 0.375, 1., 1., 0.625])
+            );
+            // PICK-10: the stair outline includes the internal step.
+            world.set_block(p, 160, 0);
+            assert!(
+                selection_outline(&world, p)
+                    .unwrap()
+                    .iter()
+                    .flatten()
+                    .any(|point| point[0] == 0.5 && point[1] == 0.5)
+            );
         }
         {
             let (mut world, p) = fixture();

@@ -3,7 +3,7 @@
 
 use crate::{
     BlockPos, ChunkPos, World, WorldType,
-    ids::{AIR, FIRE, OBSIDIAN, PORTAL_NETHER},
+    ids::{AIR, BEDROCK, FIRE, GLOWSTONE, OBSIDIAN, PORTAL_DRIFT, PORTAL_NETHER},
 };
 use glam::DVec3;
 
@@ -74,15 +74,19 @@ impl PortalBounds {
 }
 
 impl World {
-    /// `BlockLogicPortal.getPortalDims` for the Nether portal (obsidian frame,
-    /// fire trigger). A failed X-first search retries once with Z first.
+    /// `BlockLogicPortal.getPortalDims`. A failed X-first search retries with Z first.
     pub(crate) fn portal_dims(
         &self,
         tile: BlockPos,
         swap: bool,
         expect_middle: bool,
     ) -> Option<PortalBounds> {
-        let frame = |x: i32, y: i32, z: i32| self.block(BlockPos { x, y, z }) == OBSIDIAN;
+        let (portal, border, trigger) = if expect_middle && self.block(tile) == PORTAL_DRIFT {
+            (PORTAL_DRIFT, GLOWSTONE, BEDROCK)
+        } else {
+            (PORTAL_NETHER, OBSIDIAN, FIRE)
+        };
+        let frame = |x: i32, y: i32, z: i32| self.block(BlockPos { x, y, z }) == border;
         let retry = || {
             if swap {
                 None
@@ -136,9 +140,9 @@ impl World {
                     z: p.z + a * dz,
                 };
                 let ok = if a == 0 || a == max_a || b == 0 || b == max_b {
-                    self.block(q) == OBSIDIAN
+                    self.block(q) == border
                 } else {
-                    matches!(self.block(q), AIR | FIRE | PORTAL_NETHER)
+                    [AIR, trigger, portal].contains(&self.block(q))
                 };
                 if !ok {
                     return retry();
@@ -151,7 +155,7 @@ impl World {
             max_a,
             max_b,
         };
-        if expect_middle && bounds.interior().any(|q| self.block(q) != PORTAL_NETHER) {
+        if expect_middle && bounds.interior().any(|q| self.block(q) != portal) {
             return retry();
         }
         Some(bounds)
@@ -194,7 +198,7 @@ impl World {
         };
         for q in bounds.interior() {
             let meta = self.meta(q) & 0x0f;
-            self.set_block(q, PORTAL_NETHER, meta | (color << 4) | 8);
+            self.set_block(q, self.block(q), meta | (color << 4) | 8);
         }
     }
 

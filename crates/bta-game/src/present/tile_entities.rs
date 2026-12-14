@@ -89,6 +89,9 @@ pub(crate) fn render(
                     rotation: meta & 15,
                 },
                 Container::MobSpawner { entity_id, .. } if id == MOB_SPAWNER => {
+                    if entity_id.is_empty() || entity_id.eq_ignore_ascii_case("none") {
+                        return None;
+                    }
                     // TileEntityMobSpawner.yaw advances 1000/(delay+200) deg/tick; the
                     // renderer adds its own spin, so feed a steady per-tick rotation.
                     TileEntityKind::MobSpawner {
@@ -233,6 +236,17 @@ mod tests {
             && matches!(&t.kind, TileEntityKind::Sign { lines, wall: false, picture: 4, .. } if lines[0] == "hello")));
             assert!(r.iter().any(|t| t.pos == q
                 && matches!(&t.kind, TileEntityKind::MobSpawner { mob, .. } if mob == "pig")));
+            // BLOCK-51: no preview entity for a blank spawner.
+            for id in ["none", ""] {
+                s.world.set_container(
+                    q,
+                    Container::MobSpawner {
+                        entity_id: id.into(),
+                        delay: 20,
+                    },
+                );
+                assert!(!render(&s, 0., None).iter().any(|t| t.pos == q));
+            }
             assert_eq!(spawner_model("minecraft:zombie_pigman"), "zombie.pig");
         }
     }

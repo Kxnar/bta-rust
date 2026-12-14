@@ -246,6 +246,11 @@ impl LiveApp {
                         s.sim.finish_label(self.gui.item_slot, &name);
                     }
                 }
+                Action::SetSpawnerMob(pos, key) => {
+                    if let Some(s) = &mut self.session {
+                        s.sim.set_spawner_mob(pos, key);
+                    }
+                }
                 Action::SetWandMob(key) => {
                     if let Some(s) = &mut self.session {
                         s.sim.set_wand_mob(self.gui.item_slot, key);
