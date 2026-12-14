@@ -624,6 +624,9 @@ fn machines_edge(row: &[&str], reg: &RegistryBundle) {
     let east = p.offset(Direction::East);
     let ahead = east.offset(Direction::East);
     let lever = p.offset(Direction::West);
+    // The oracle reports push/pull eligibility. Inspect the final payload after
+    // two half steps and tile completion, not the temporary moving block.
+    const SETTLED: usize = 3;
     match row[0] {
         "PUSH" => {
             let id = row[1].parse().unwrap();
@@ -631,7 +634,7 @@ fn machines_edge(row: &[&str], reg: &RegistryBundle) {
             sim.world.set_block(p, 521, 5);
             sim.world.set_block(lever.offset(Direction::Down), STONE, 0);
             sim.world.set_block(lever, LEVER_COBBLE_STONE, 21);
-            step(&mut sim, 1);
+            step(&mut sim, SETTLED);
             let encoded: usize = row[2].parse().unwrap();
             assert_eq!(
                 sim.world.block(ahead),
@@ -649,7 +652,7 @@ fn machines_edge(row: &[&str], reg: &RegistryBundle) {
             if id == CHEST_PLANKS_OAK {
                 sim.world.set_container(ahead, Container::Chest(slots));
             }
-            step(&mut sim, 1);
+            step(&mut sim, SETTLED);
             let pulled = row[2] == "1";
             assert_eq!(
                 sim.world.block(east),
