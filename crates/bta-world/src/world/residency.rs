@@ -765,9 +765,7 @@ impl World {
         } else {
             to_save
                 .into_par_iter()
-                .map(|(c, residents)| {
-                    Ok((c.meta.x_pos, c.meta.z_pos, c.encode_zlib(residents)?))
-                })
+                .map(|(c, residents)| Ok((c.meta.x_pos, c.meta.z_pos, c.encode_zlib(residents)?)))
                 .collect::<io::Result<_>>()?
         };
         let mut regions = BTreeMap::<(i32, i32), Vec<(i32, i32, Vec<u8>)>>::new();

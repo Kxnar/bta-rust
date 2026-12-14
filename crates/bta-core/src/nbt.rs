@@ -142,8 +142,7 @@ fn read_string(r: &mut impl Read) -> io::Result<String> {
 }
 pub(crate) fn write_string(w: &mut impl Write, s: &str) -> io::Result<()> {
     if s.bytes().all(|b| (1..=127).contains(&b)) {
-        let len = u16::try_from(s.len())
-            .map_err(|_| invalid("NBT string exceeds 65535 bytes"))?;
+        let len = u16::try_from(s.len()).map_err(|_| invalid("NBT string exceeds 65535 bytes"))?;
         w.write_all(&len.to_be_bytes())?;
         return w.write_all(s.as_bytes());
     }

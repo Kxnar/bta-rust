@@ -50,7 +50,11 @@ impl RegionFile {
             u32::from_be_bytes(header[4 * i..4 * i + 4].try_into().unwrap())
         });
         let timestamps = std::array::from_fn(|i| {
-            u32::from_be_bytes(header[SECTOR + 4 * i..SECTOR + 4 * i + 4].try_into().unwrap())
+            u32::from_be_bytes(
+                header[SECTOR + 4 * i..SECTOR + 4 * i + 4]
+                    .try_into()
+                    .unwrap(),
+            )
         });
         let mut used = vec![
             false;
@@ -192,8 +196,7 @@ impl RegionFile {
             run_buf.resize((run_end - run_start) * SECTOR, 0);
             for (start, _, payload) in &writes[i..j] {
                 let off = (*start - run_start) * SECTOR;
-                run_buf[off..off + 4]
-                    .copy_from_slice(&((payload.len() + 1) as u32).to_be_bytes());
+                run_buf[off..off + 4].copy_from_slice(&((payload.len() + 1) as u32).to_be_bytes());
                 run_buf[off + 4] = 2;
                 run_buf[off + 5..off + 5 + payload.len()].copy_from_slice(payload);
             }

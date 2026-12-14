@@ -579,7 +579,13 @@ impl ChunkData {
         CHUNK_NBT_SCRATCH.with(|cell| {
             let mut raw = cell.borrow_mut();
             raw.clear();
-            self.write_nbt_parts(height_map, sections, extra_entities, tile_entities, &mut raw)?;
+            self.write_nbt_parts(
+                height_map,
+                sections,
+                extra_entities,
+                tile_entities,
+                &mut raw,
+            )?;
             nbt::compress_zlib_fast(&raw)
         })
     }
