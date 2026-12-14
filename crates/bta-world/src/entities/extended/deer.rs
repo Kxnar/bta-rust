@@ -128,7 +128,7 @@ impl DeerBrain {
         }
         if e.ground_path.is_empty() || (random && e.rng.next_int_bounded(100) == 0) {
             e.ground_path.clear();
-            e.idle_look(player.position);
+            e.idle_look(Deer, player);
         } else {
             let speed = match self.state {
                 State::Fleeing { .. } => 2.5,
@@ -309,16 +309,7 @@ pub(super) fn tick(
                 .push((e.rng.next_int_bounded(bound), next));
         }
     }
-    // Mob.tick uses the AI's yRot directly. Suppress advance's generic
-    // nearby-player gaze, which would turn a fleeing deer back to the player.
-    e.state.head_yaw = e.state.yaw;
-    e.advance(
-        world,
-        DVec3::splat(f64::INFINITY),
-        e.ext_bounds(),
-        true,
-        false,
-    );
+    e.advance(world, e.ext_bounds(), true, false);
     herd.get_mut(&id).unwrap().walking = p.x != e.state.position.x || p.z != e.state.position.z;
 }
 

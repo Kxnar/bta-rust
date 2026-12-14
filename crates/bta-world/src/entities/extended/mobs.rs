@@ -322,7 +322,7 @@ pub(super) fn tick_slime(
             effects.attackers.push((e.state.id, MobSpecies::Slime));
         }
     }
-    e.advance(world, player.position, e.ext_bounds(), true, false);
+    e.advance(world, e.ext_bounds(), true, false);
     if e.grounded && !was_grounded {
         // `MobSlime.tick` landing: the item-particle rolls come first, then the
         // landing cue (AUDIO-25) for slimes above size 2, pitch divided by 0.8.

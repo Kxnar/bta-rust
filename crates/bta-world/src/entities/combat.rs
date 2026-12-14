@@ -457,6 +457,7 @@ impl Entities {
                       id: u64,
                       motion: &mut DVec3,
                       yaw: &mut f32,
+                      pitch: &mut f32,
                       pose_pos: DVec3,
                       data: &mut Compound,
                       species: MobSpecies,
@@ -464,6 +465,7 @@ impl Entities {
                       rng: &mut JavaRandom,
                       grounded: bool,
                       shots: &mut Vec<_>| {
+            *pitch = 0.;
             let delta = player.position - pose_pos;
             let range = delta.length();
             if peaceful {
@@ -544,6 +546,7 @@ impl Entities {
             }
             // MobPathfinder looks back at its target after steering along the path.
             pathfinding::turn_towards(yaw, delta);
+            *pitch = super::passive::look_pitch(species, player.eye() - pose_pos, 30.);
             if acquiring {
                 return true;
             }
@@ -659,6 +662,7 @@ impl Entities {
                 e.state.id,
                 &mut e.velocity,
                 &mut e.state.yaw,
+                &mut e.state.head_pitch,
                 e.state.position,
                 &mut e.original,
                 e.state.kind.into(),
@@ -722,6 +726,7 @@ impl Entities {
                         e.state.id,
                         &mut e.velocity,
                         &mut e.state.yaw,
+                        &mut e.state.head_pitch,
                         e.state.position,
                         &mut e.original,
                         k,
@@ -1460,7 +1465,7 @@ fn hostile_targeting_pounce_and_wall_climb() {
                 e.velocity.z = 0.3;
                 e.velocity.y = -0.6;
             }
-            e.advance(&w, DVec3::ZERO, e.ext_bounds(), true, false);
+            e.advance(&w, e.ext_bounds(), true, false);
             assert!(
                 e.state
                     .position

@@ -764,7 +764,7 @@ mod tests {
                 for _ in 0..40 {
                     let e = &mut mobs.list[0];
                     let body = e.bounds();
-                    e.advance(&world, DVec3::splat(100.), body, true, false);
+                    e.advance(&world, body, true, false);
                     mobs.mob_feedback(&world, &reg, &mut Vec::new());
                 }
                 assert_eq!(health(&mobs, cow), expected, "drop of {height}");
@@ -777,7 +777,7 @@ mod tests {
             let start = DVec3::new(5.5, 46.5, 5.5);
             let mut cow = Entity::new(1, EntityKind::Passive(MobKind::Cow), start, DVec3::Y * -0.5);
             let body = cow.bounds();
-            cow.advance(&world, DVec3::splat(100.), body, true, false);
+            cow.advance(&world, body, true, false);
             assert!(
                 (cow.state.position.y - 46.25).abs() < 1e-9,
                 "{}",
@@ -786,7 +786,7 @@ mod tests {
             world.set_block(ladder, crate::ids::AIR, 0);
             let mut air = Entity::new(2, EntityKind::Passive(MobKind::Cow), start, DVec3::Y * -0.5);
             let body = air.bounds();
-            air.advance(&world, DVec3::splat(100.), body, true, false);
+            air.advance(&world, body, true, false);
             assert!((air.state.position.y - 46.).abs() < 1e-9);
         }
     }
@@ -897,7 +897,7 @@ mod tests {
             );
             let e = &mut mobs.list[0];
             let body = e.bounds();
-            e.advance(&world, DVec3::splat(100.), body, true, false);
+            e.advance(&world, body, true, false);
             mobs.mob_feedback(&world, &RegistryBundle::default(), &mut Vec::new());
             assert_eq!(health(&mobs, cow), 9);
         }

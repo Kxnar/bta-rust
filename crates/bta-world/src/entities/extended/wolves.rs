@@ -306,13 +306,22 @@ pub(super) fn tick_wolf(
             e.ground_path.clear();
         }
         if e.ground_path.is_empty() {
-            e.idle_look(player.position);
+            e.idle_look(MobSpecies::Wolf, player);
         } else {
             e.follow_path(
                 world,
                 MobSpecies::Wolf,
                 1.1,
-                pursuing.then_some(dest),
+                pursuing.then(|| {
+                    if let Some((_, _, bounds)) = target {
+                        dest.with_y(bounds.min_y + (bounds.max_y - bounds.min_y) * 0.85)
+                    } else if let Some(drop) = item {
+                        let bounds = drop.bounds();
+                        dest.with_y((bounds.min_y + bounds.max_y) * 0.5)
+                    } else {
+                        player.eye()
+                    }
+                }),
                 false,
             );
         }
@@ -321,7 +330,7 @@ pub(super) fn tick_wolf(
             e.follow_owner(world, player.position, distance);
         }
     } else {
-        e.idle_look(player.position);
+        e.idle_look(MobSpecies::Wolf, player);
     }
     if !pursuing {
         choose_target(e, world, targets, drops, world_rng);
@@ -360,7 +369,7 @@ pub(super) fn tick_wolf(
     ) {
         e.original.insert("Sitting".into(), Tag::Byte(0));
     }
-    e.advance(world, player.position, e.ext_bounds(), true, false);
+    e.advance(world, e.ext_bounds(), true, false);
     collect_stack(e, drops);
 }
 

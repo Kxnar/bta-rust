@@ -2,6 +2,13 @@
 use super::*;
 use crate::{BlockPos, pathfinding};
 
+// MobPathfinder resets xRot before Mob.lookAt limits the vertical turn.
+pub(super) fn look_pitch(species: MobSpecies, to_eye: DVec3, limit: f32) -> f32 {
+    let dy = to_eye.y - f64::from(species.properties().height * 0.85);
+    let horizontal = (to_eye.x * to_eye.x + to_eye.z * to_eye.z).sqrt() as f32;
+    -(dy.atan2(f64::from(horizontal)).to_degrees() as f32).clamp(-limit, limit)
+}
+
 impl<K> Entity<K> {
     pub(super) fn set_path(&mut self, world: &World, to: DVec3, range: u16, species: MobSpecies) {
         self.ground_path =
@@ -70,9 +77,12 @@ impl<K> Entity<K> {
             }
             break;
         }
-        if let Some(player) = look_at {
-            pathfinding::turn_towards(&mut self.state.yaw, player - pos);
-        }
+        self.state.head_pitch = if let Some(eye) = look_at {
+            pathfinding::turn_towards(&mut self.state.yaw, eye - pos);
+            look_pitch(species, eye - pos, 30.)
+        } else {
+            0.
+        };
         if self.horizontal_collision && self.ground_path.is_empty() && self.grounded {
             self.velocity.y = if species == MobSpecies::Deer {
                 0.5
@@ -90,17 +100,22 @@ impl<K> Entity<K> {
         }
     }
 
-    pub(super) fn idle_look(&mut self, player: DVec3) {
+    pub(super) fn idle_look(&mut self, species: MobSpecies, player: &crate::Player) {
         self.forward = 0.;
-        let delta = player - self.state.position;
+        self.state.head_pitch = 0.;
+        let delta = player.position - self.state.position;
         if self.rng.next_float() < 0.02 {
-            if delta.length_squared() < 64. {
+            if !player.dead && delta.length_squared() < 64. {
                 self.wander = 11 + self.rng.next_int_bounded(20) as u32;
             } else {
                 self.idle_turn = (self.rng.next_float() - 0.5) * 20.;
             }
         }
+        if player.dead {
+            self.wander = 0;
+        }
         if self.wander > 0 {
+            self.state.head_pitch = look_pitch(species, player.eye() - self.state.position, 40.);
             pathfinding::turn_by(&mut self.state.yaw, delta, 10.);
             self.wander -= 1;
             if delta.length_squared() > 64. {
@@ -141,7 +156,7 @@ impl Entity {
         &mut self,
         world: &World,
         kind: MobKind,
-        player: DVec3,
+        actor: &crate::Player,
         held: Option<u16>,
         sky_darkness: u8,
     ) {
@@ -151,7 +166,8 @@ impl Entity {
             self.forward = 0.;
             return;
         }
-        if !player.is_finite() {
+        let player = actor.position;
+        if actor.dead || !player.is_finite() {
             self.target = None;
         }
         let chasing = self.target == Some(0);
@@ -164,16 +180,18 @@ impl Entity {
         }
         let idle = self.ground_path.is_empty() || self.rng.next_int_bounded(100) == 0;
         if idle {
-            self.idle_look(player);
+            self.idle_look(species, actor);
             self.ground_path.clear();
         }
         // MobAnimal checks food after MobPathfinder chooses the route.
         let distance = self.state.position.distance_squared(player);
-        self.target = ((chasing || distance < 100.) && held.is_some_and(|id| favourite(kind, id)))
-            .then_some(0);
+        self.target = (!actor.dead
+            && (chasing || distance < 100.)
+            && held.is_some_and(|id| favourite(kind, id)))
+        .then_some(0);
         if !idle {
             let stop = self.target.is_some() && distance < 9.;
-            self.follow_path(world, species, 0.7, chasing.then_some(player), stop);
+            self.follow_path(world, species, 0.7, chasing.then(|| actor.eye()), stop);
             self.rng.next_float();
         }
         self.idle_turn *= 0.9;

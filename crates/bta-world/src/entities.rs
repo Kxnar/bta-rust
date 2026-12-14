@@ -296,7 +296,7 @@ impl MobFeedback<'_> {
                 }
                 false
             } else {
-                e.advance(self.world, e.state.position, bounds, true, false);
+                e.advance(self.world, bounds, true, false);
                 true
             }
         } else {
@@ -708,7 +708,7 @@ impl Entities {
                 }
                 pushes.receive(e);
                 if let EntityKind::Passive(k) = e.state.kind {
-                    e.passive_ai(world, k, player, held, sky_darkness);
+                    e.passive_ai(world, k, actor, held, sky_darkness);
                 }
             }
             if let EntityKind::Dropped(stack) = e.state.kind
@@ -717,7 +717,7 @@ impl Entities {
                 e.remove_drop();
                 continue;
             }
-            e.advance(world, player, body, mob, chicken);
+            e.advance(world, body, mob, chicken);
             if mob {
                 let b = e.bounds();
                 pushes.moved(e, b);
@@ -764,7 +764,7 @@ impl Entities {
             }
             let body = e.bounds();
             pushes.receive(e);
-            e.advance(world, player, body, true, false);
+            e.advance(world, body, true, false);
             if e.jockey.is_some() {
                 e.position_jockey(&self.extra);
             }
@@ -1008,7 +1008,7 @@ impl<K> Entity<K> {
             self.velocity.z += c * accel;
         }
     }
-    fn advance(&mut self, world: &World, player: DVec3, body: Aabb, mob: bool, chicken: bool) {
+    fn advance(&mut self, world: &World, body: Aabb, mob: bool, chicken: bool) {
         let p = self.state.position;
         let fluid_pos = crate::BlockPos::from_coords([p.x, p.y + 0.1, p.z]);
         let fluid = world.block(fluid_pos);
@@ -1093,28 +1093,17 @@ impl<K> Entity<K> {
         }
         if mob {
             let state = &mut self.state;
-            let speed = (m.delta.x.hypot(m.delta.z) as f32 * 4.).min(1.);
+            let distance = m.delta.x.hypot(m.delta.z) as f32;
+            let speed = (distance * 4.).min(1.);
             state.limb_swing_amount += (speed - state.limb_swing_amount) * 0.4;
             state.limb_swing += state.limb_swing_amount;
             let wrap = |angle: f32| (angle + 180.).rem_euclid(360.) - 180.;
 
-            let to_player = player - p;
-            let (head, pitch) = if to_player.length_squared() < 36.
-                && self.original.get("BtaRustMoving") != Some(&Tag::Byte(1))
-            {
-                (
-                    (-to_player.x).atan2(to_player.z).to_degrees() as f32,
-                    (-to_player.y)
-                        .atan2(to_player.x.hypot(to_player.z))
-                        .to_degrees() as f32,
-                )
-            } else {
-                (state.yaw, 0.)
-            };
-            state.head_yaw += wrap(head - state.head_yaw).clamp(-10., 10.);
-            state.head_pitch += (pitch - state.head_pitch).clamp(-10., 10.);
-            if m.delta.x.hypot(m.delta.z) > 0.05 {
-                let direction = m.delta.z.atan2(m.delta.x).to_degrees() as f32 - 90.;
+            // Mob.tick uses the yaw chosen by updateAI for both movement and gaze.
+            state.head_yaw = state.yaw;
+            if distance > 0.05 {
+                let direction =
+                    m.delta.z.atan2(m.delta.x) as f32 * 180. / std::f32::consts::PI - 90.;
                 state.body_yaw += wrap(direction - state.body_yaw) * 0.3;
             }
             let twist = wrap(state.head_yaw - state.body_yaw).clamp(-75., 75.);
@@ -1496,19 +1485,34 @@ mod motion_tests {
         {
             let mut world = World::new(12345, crate::WorldType::Flat);
             world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
-            let start = DVec3::new(8.5, 7., 5.5);
+            let node = crate::BlockPos { x: 8, y: 7, z: 14 };
+            let start = crate::pathfinding::waypoint(node, MobSpecies::Sheep) - DVec3::Z * 9.;
             let mut sheep = Entity::new(1, EntityKind::Passive(MobKind::Sheep), start, DVec3::ZERO);
-            sheep.wander = 100;
             sheep.grounded = true;
-            sheep.original.insert("BtaRustMoving".into(), Tag::Byte(1));
-            let player_behind = start - DVec3::Z * 2.;
-            for _ in 0..20 {
-                sheep.wander_step(&world);
-                sheep.advance(&world, player_behind, sheep.bounds(), true, false);
+            sheep.rng = JavaRandom::new(1);
+            sheep.ground_path.push_back(node);
+            let player_behind = crate::Player::new(start - DVec3::Z * 2.);
+            // A nearby player is not a look target while following a normal path.
+            for _ in 0..16 {
+                sheep.passive_ai(&world, MobKind::Sheep, &player_behind, None, 0);
+                sheep.advance(&world, sheep.bounds(), true, false);
+                assert_eq!(sheep.state.head_yaw, sheep.state.yaw);
+                assert!(
+                    sheep.state.yaw.abs() < 1.,
+                    "{:?} {:?}",
+                    sheep.state,
+                    sheep.ground_path
+                );
             }
             assert!(sheep.state.position.z > start.z + 2.);
             assert!(sheep.state.body_yaw.abs() < 1.);
             assert!(sheep.state.head_yaw.abs() < 1.);
+            sheep.wander = 2;
+            sheep.ground_path.clear();
+            sheep.passive_ai(&world, MobKind::Sheep, &player_behind, None, 0);
+            sheep.advance(&world, sheep.bounds(), true, false);
+            assert_eq!(sheep.state.head_yaw.abs(), 10.);
+            assert!(sheep.state.head_pitch < 0.);
         }
         {
             let mut world = World::new(12345, crate::WorldType::Flat);

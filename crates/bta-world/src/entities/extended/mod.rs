@@ -440,7 +440,7 @@ impl Entities {
                         e.wander_step(world);
                     }
                     let bounds = e.ext_bounds();
-                    e.advance(world, player.position, bounds, true, false);
+                    e.advance(world, bounds, true, false);
                 }
                 _ => {}
             }
