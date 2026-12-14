@@ -14,27 +14,68 @@ pub(super) const DOWNLOAD: &str =
 const API: &str = "https://api.github.com/repos/Kxnar/bta-rust/releases/latest";
 const MAX: u64 = 256 * 1024 * 1024;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Version {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    beta: u64,
+}
+
+impl Version {
+    fn parse_str(raw: &str) -> Option<Self> {
+        let (base, beta) = raw.split_once("-b")?;
+        let mut parts = base.split('.');
+        let major = parse_uint(parts.next()?)?;
+        let minor = parse_uint(parts.next()?)?;
+        let patch = parse_uint(parts.next()?)?;
+        if parts.next().is_some() {
+            return None;
+        }
+        let beta = parse_uint(beta)?;
+        (beta >= 1).then_some(Self {
+            major,
+            minor,
+            patch,
+            beta,
+        })
+    }
+
+    fn parse_tag(tag: &str) -> Option<Self> {
+        Self::parse_str(tag.strip_prefix('v')?)
+    }
+
+    fn tag(self) -> String {
+        format!(
+            "v{}.{}.{}-b{}",
+            self.major, self.minor, self.patch, self.beta
+        )
+    }
+}
+
+fn parse_uint(s: &str) -> Option<u64> {
+    (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| s.parse().ok())
+        .flatten()
+}
+
 #[derive(Clone)]
 pub(super) struct Release {
-    number: u64,
+    tag: String,
     bytes: u64,
     sha: String,
 }
 
-pub(super) fn current() -> u64 {
-    option_env!("BTA_BUILD")
-        .unwrap_or("0")
-        .parse()
-        .expect("numeric build")
+fn current() -> Version {
+    Version::parse_str(env!("CARGO_PKG_VERSION")).expect("valid X.Y.Z-bN package version")
 }
 
-fn parse(data: &Value, installed: u64) -> Result<Option<Release>> {
-    let number = data["tag_name"]
+fn parse(data: &Value, installed: Version) -> Result<Option<Release>> {
+    let raw_tag = data["tag_name"]
         .as_str()
-        .and_then(|s| s.strip_prefix("windows-"))
-        .context("unexpected release tag")?
-        .parse::<u64>()?;
-    if number <= installed {
+        .context("unexpected release tag")?;
+    let version = Version::parse_tag(raw_tag).context("unexpected release tag")?;
+    if version <= installed {
         return Ok(None);
     }
     let asset = data["assets"]
@@ -53,7 +94,7 @@ fn parse(data: &Value, installed: u64) -> Result<Option<Release>> {
         .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
         .context("missing SHA-256")?;
     Ok(Some(Release {
-        number,
+        tag: version.tag(),
         bytes,
         sha: sha.to_ascii_lowercase(),
     }))
@@ -70,7 +111,7 @@ fn agent(seconds: u64) -> ureq::Agent {
 
 pub(super) fn check() -> Result<Option<Release>> {
     let mut response = match agent(10).get(API).call() {
-        Err(ureq::Error::StatusCode(404)) if current() == 0 => return Ok(None),
+        Err(ureq::Error::StatusCode(404)) => return Ok(None),
         result => result?,
     };
     let body = response
@@ -115,8 +156,8 @@ fn receive(
 pub(super) fn install(release: Release, events: &Sender<Event>) -> Result<()> {
     // Pin the version as well as the digest. "Latest" may change mid-download.
     let url = format!(
-        "https://github.com/Kxnar/bta-rust/releases/download/windows-{}/BTA-Rust-Launcher.exe",
-        release.number
+        "https://github.com/Kxnar/bta-rust/releases/download/{}/BTA-Rust-Launcher.exe",
+        release.tag
     );
     let mut response = agent(300).get(url).call()?;
     let exe = std::env::current_exe()?;
@@ -141,13 +182,20 @@ mod tests {
     use super::*;
     #[test]
     fn only_take_newer_complete_windows_releases() {
-        let mut data = serde_json::json!({"tag_name":"windows-10","assets":[{
+        let mut data = serde_json::json!({"tag_name":"v8.0.1-b3","assets":[{
             "name":"BTA-Rust-Launcher.exe","size":3,"digest":format!("sha256:{:x}",Sha256::digest(b"abc"))
         }]});
-        for n in [10, 11] {
-            assert!(parse(&data, n).unwrap().is_none());
+        for v in ["8.0.1-b3", "8.0.1-b4", "8.0.2-b1"] {
+            assert!(
+                parse(&data, Version::parse_str(v).unwrap())
+                    .unwrap()
+                    .is_none()
+            );
         }
-        let rel = parse(&data, 9).unwrap().unwrap();
+        let rel = parse(&data, Version::parse_str("8.0.1-b2").unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(rel.tag, "v8.0.1-b3");
         for bytes in [b"xx".as_slice(), b"xyz", b"abcd"] {
             assert!(receive(bytes, Vec::new(), &rel, |_| {}).is_err());
         }
@@ -155,8 +203,10 @@ mod tests {
         receive(&b"abc"[..], &mut dst, &rel, |_| {}).unwrap();
         assert_eq!(dst, b"abc");
         data["assets"][0]["digest"] = Value::Null;
-        assert!(parse(&data, 0).is_err());
-        data["tag_name"] = "windows-../".into();
-        assert!(parse(&data, 0).is_err());
+        assert!(parse(&data, Version::parse_str("8.0.1-b1").unwrap()).is_err());
+        for bad in ["v8.0.1-b0", "v8.0.1-b../", "windows-10", "8.0.1-b3"] {
+            data["tag_name"] = bad.into();
+            assert!(parse(&data, Version::parse_str("8.0.1-b1").unwrap()).is_err());
+        }
     }
 }

@@ -16,6 +16,7 @@ fn slot(x: i32, z: i32) -> usize {
 pub struct RegionFile {
     file: File,
     locations: [u32; 1024],
+    timestamps: [u32; 1024],
     used: Vec<bool>,
     writable: bool,
     header_write_failed: bool,
@@ -43,10 +44,13 @@ impl RegionFile {
         if len < (2 * SECTOR) as u64 {
             return Err(invalid("truncated region header"));
         }
-        let mut table = [0; SECTOR];
-        file.read_exact(&mut table)?;
+        let mut header = [0; 2 * SECTOR];
+        file.read_exact(&mut header)?;
         let mut locations = std::array::from_fn(|i| {
-            u32::from_be_bytes(table[4 * i..4 * i + 4].try_into().unwrap())
+            u32::from_be_bytes(header[4 * i..4 * i + 4].try_into().unwrap())
+        });
+        let timestamps = std::array::from_fn(|i| {
+            u32::from_be_bytes(header[SECTOR + 4 * i..SECTOR + 4 * i + 4].try_into().unwrap())
         });
         let mut used = vec![
             false;
@@ -95,6 +99,7 @@ impl RegionFile {
         Ok(Self {
             file,
             locations,
+            timestamps,
             used,
             writable,
             header_write_failed: false,
@@ -124,6 +129,20 @@ impl RegionFile {
         &mut self,
         chunks: impl IntoIterator<Item = (i32, i32, &'a str, T)>,
     ) -> io::Result<()> {
+        let mut compressed = Vec::new();
+        for (x, z, name, tag) in chunks {
+            compressed.push((x, z, nbt::write_zlib_bytes(name, tag.borrow())?));
+        }
+        self.write_compressed_chunks_batch(compressed)
+    }
+
+    /// Write pre-compressed zlib chunk records (compression type 2) before
+    /// publishing their locations. When a slot occurs more than once, its final
+    /// record wins.
+    pub fn write_compressed_chunks_batch(
+        &mut self,
+        chunks: impl IntoIterator<Item = (i32, i32, Vec<u8>)>,
+    ) -> io::Result<()> {
         if !self.writable {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -133,50 +152,86 @@ impl RegionFile {
         if self.header_write_failed {
             return Err(io::Error::other("reopen region after failed header write"));
         }
-        let mut used = self.used.clone();
-        let mut updates = BTreeMap::new();
-        for (x, z, name, tag) in chunks {
-            let b = nbt::write_zlib_bytes(name, tag.borrow())?;
-            let n = (b.len() + 5).div_ceil(SECTOR);
+        // Deduplicate slots before allocating so overwritten entries in the same
+        // batch never waste sectors or I/O.
+        let mut by_slot = BTreeMap::new();
+        for (x, z, payload) in chunks {
+            let n = (payload.len() + 5).div_ceil(SECTOR);
             if n >= 256 {
                 return Err(invalid("chunk exceeds sector count limit"));
             }
-            let idx = slot(x, z);
-            if let Some(previous) = updates.remove(&idx) {
-                free(&mut used, previous);
-            }
+            by_slot.insert(slot(x, z), (payload, n));
+        }
+        if by_slot.is_empty() {
+            return Ok(());
+        }
+
+        let mut used = self.used.clone();
+        let mut updates = BTreeMap::new();
+        let mut writes = Vec::with_capacity(by_slot.len());
+        for (idx, (payload, n)) in by_slot {
             // Reserve all old sectors until the replacement locations reach disk.
             let start = allocate(&mut used, n)?;
-            let mut record = vec![0; n * SECTOR];
-            record[..4].copy_from_slice(&((b.len() + 1) as u32).to_be_bytes());
-            record[4] = 2;
-            record[5..5 + b.len()].copy_from_slice(&b);
-            self.file
-                .seek(SeekFrom::Start(start as u64 * SECTOR as u64))?;
-            self.file.write_all(&record)?;
             updates.insert(idx, (start as u32) << 8 | n as u32);
+            writes.push((start, n, payload));
         }
-        if updates.is_empty() {
-            return Ok(());
+
+        // Coalesce contiguous sector runs into single sequential writes.
+        writes.sort_unstable_by_key(|&(start, _, _)| start);
+        let mut run_buf = Vec::new();
+        let mut i = 0;
+        while i < writes.len() {
+            let run_start = writes[i].0;
+            let mut run_end = run_start + writes[i].1;
+            let mut j = i + 1;
+            while j < writes.len() && writes[j].0 == run_end {
+                run_end += writes[j].1;
+                j += 1;
+            }
+            run_buf.clear();
+            run_buf.resize((run_end - run_start) * SECTOR, 0);
+            for (start, _, payload) in &writes[i..j] {
+                let off = (*start - run_start) * SECTOR;
+                run_buf[off..off + 4]
+                    .copy_from_slice(&((payload.len() + 1) as u32).to_be_bytes());
+                run_buf[off + 4] = 2;
+                run_buf[off + 5..off + 5 + payload.len()].copy_from_slice(payload);
+            }
+            self.file
+                .seek(SeekFrom::Start(run_start as u64 * SECTOR as u64))?;
+            self.file.write_all(&run_buf)?;
+            i = j;
         }
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as u32;
+        let mut next_timestamps = self.timestamps;
         for &idx in updates.keys() {
-            self.file.seek(SeekFrom::Start((SECTOR + 4 * idx) as u64))?;
-            self.file.write_all(&now.to_be_bytes())?;
+            next_timestamps[idx] = now;
         }
+        let mut sector_buf = [0u8; SECTOR];
+        for (idx, &ts) in next_timestamps.iter().enumerate() {
+            sector_buf[4 * idx..4 * idx + 4].copy_from_slice(&ts.to_be_bytes());
+        }
+        self.file.seek(SeekFrom::Start(SECTOR as u64))?;
+        self.file.write_all(&sector_buf)?;
         self.file.sync_data()?;
+        self.timestamps = next_timestamps;
 
         // If a location write or sync fails, the header may be partially updated.
         // Keep the old allocations reserved and require reopening before another write.
         self.header_write_failed = true;
+        let mut next_locations = self.locations;
         for (&idx, &word) in &updates {
-            self.file.seek(SeekFrom::Start((4 * idx) as u64))?;
-            self.file.write_all(&word.to_be_bytes())?;
+            next_locations[idx] = word;
         }
+        for (idx, &word) in next_locations.iter().enumerate() {
+            sector_buf[4 * idx..4 * idx + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        self.file.seek(SeekFrom::Start(0))?;
+        self.file.write_all(&sector_buf)?;
         self.file.sync_data()?;
         for (idx, word) in updates {
             free(&mut used, std::mem::replace(&mut self.locations[idx], word));

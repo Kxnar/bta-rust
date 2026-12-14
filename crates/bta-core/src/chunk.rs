@@ -1,5 +1,5 @@
-use crate::nbt::{Compound, NbtTag as Tag, invalid};
-use std::{collections::BTreeMap, io};
+use crate::nbt::{self, Compound, NbtTag as Tag, invalid};
+use std::{cell::RefCell, collections::BTreeMap, io};
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ChunkSection {
     pub(crate) y_pos: u8,
@@ -131,6 +131,63 @@ impl ChunkSection {
         }
         Tag::Compound(c)
     }
+    fn write_nbt(&self, out: &mut Vec<u8>) {
+        write_ascii_header(out, 3, "yPos");
+        out.extend_from_slice(&i32::from(self.y_pos).to_be_bytes());
+        write_ascii_header(out, 7, "BiomeMap");
+        out.extend_from_slice(&(512i32).to_be_bytes());
+        out.reserve(512);
+        for &b in &self.biome_map {
+            out.push(b as u8);
+        }
+        if !self.is_empty() {
+            write_ascii_header(out, 11, "Blocks");
+            out.extend_from_slice(&(4096i32).to_be_bytes());
+            out.reserve(8192);
+            for &v in &self.blocks {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        for (key, a) in [
+            ("Data", &self.data[..]),
+            ("SkyLight", &self.sky_light[..]),
+            ("BlockLight", &self.block_light[..]),
+        ] {
+            if a.iter().any(|&v| v != 0) {
+                write_ascii_header(out, 7, key);
+                out.extend_from_slice(&(a.len() as i32).to_be_bytes());
+                out.extend_from_slice(a);
+            }
+        }
+        out.push(0);
+    }
+}
+#[inline]
+fn write_ascii_header(out: &mut Vec<u8>, tag_id: u8, name: &str) {
+    debug_assert!(name.bytes().all(|b| (1..=127).contains(&b)));
+    out.push(tag_id);
+    out.extend_from_slice(&(name.len() as u16).to_be_bytes());
+    out.extend_from_slice(name.as_bytes());
+}
+fn write_compound_list<'a>(
+    out: &mut Vec<u8>,
+    name: &str,
+    items: impl ExactSizeIterator<Item = &'a Tag>,
+) -> io::Result<()> {
+    let count = items.len();
+    write_ascii_header(out, 9, name);
+    out.push(if count == 0 { 1 } else { 10 });
+    nbt::write_length(out, count)?;
+    for tag in items {
+        if tag.id() != 10 {
+            return Err(invalid("invalid NBT list type"));
+        }
+        nbt::write_payload(out, tag, 3)?;
+    }
+    Ok(())
+}
+thread_local! {
+    static CHUNK_NBT_SCRATCH: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(96 * 1024));
 }
 fn prefix<T: Copy, const N: usize>(s: &[T]) -> io::Result<[T; N]> {
     s.first_chunk()
@@ -399,5 +456,131 @@ impl ChunkData {
             c.insert(k.into(), v);
         }
         Tag::compound([("Level", Tag::Compound(c))])
+    }
+    /// Serialize directly to the same binary NBT root as [`Self::to_nbt`] without
+    /// constructing intermediate `NbtTag` maps or cloning section arrays.
+    pub fn write_nbt_bytes(&self, out: &mut Vec<u8>) -> io::Result<()> {
+        let sections = self.sections.each_ref().map(|s| s.as_deref());
+        self.write_nbt_parts(&self.height_map, &sections, &[], &self.tile_entities, out)
+    }
+    /// Serialize directly from borrowed height, section, entity and tile-entity slices.
+    pub fn write_nbt_parts(
+        &self,
+        height_map: &[i16; 256],
+        sections: &[Option<&ChunkSection>; 16],
+        extra_entities: &[Tag],
+        tile_entities: &[Tag],
+        out: &mut Vec<u8>,
+    ) -> io::Result<()> {
+        // Root Compound "" -> "Level" Compound
+        out.extend_from_slice(&[10, 0, 0]);
+        write_ascii_header(out, 10, "Level");
+        for (k, v) in &self.raw_extra_level_tags {
+            if matches!(
+                k.as_str(),
+                "TicksList"
+                    | "Version"
+                    | "xPos"
+                    | "zPos"
+                    | "AverageBlockHeight"
+                    | "TicksOnUnload"
+                    | "TerrainPopulated"
+                    | "HeightMap"
+                    | "TemperatureMap"
+                    | "HumidityMap"
+                    | "Entities"
+                    | "TileEntities"
+                    | "Sections"
+                    | "Registries"
+            ) {
+                continue;
+            }
+            if v.id() == 0 {
+                return Err(invalid("named End tag"));
+            }
+            out.push(v.id());
+            nbt::write_string(out, k)?;
+            nbt::write_payload(out, v, 2)?;
+        }
+        write_ascii_header(out, 9, "TicksList");
+        out.extend_from_slice(&[1, 0, 0, 0, 0]);
+        write_ascii_header(out, 3, "Version");
+        out.extend_from_slice(&3i32.to_be_bytes());
+        write_ascii_header(out, 3, "xPos");
+        out.extend_from_slice(&self.x_pos.to_be_bytes());
+        write_ascii_header(out, 3, "zPos");
+        out.extend_from_slice(&self.z_pos.to_be_bytes());
+        write_ascii_header(out, 3, "AverageBlockHeight");
+        out.extend_from_slice(&self.average_block_height.to_be_bytes());
+        write_ascii_header(out, 4, "TicksOnUnload");
+        out.extend_from_slice(&self.ticks_on_unload.to_be_bytes());
+        write_ascii_header(out, 1, "TerrainPopulated");
+        out.push(u8::from(self.terrain_populated));
+        write_ascii_header(out, 11, "HeightMap");
+        out.extend_from_slice(&256i32.to_be_bytes());
+        out.reserve(512);
+        for &h in height_map {
+            out.extend_from_slice(&h.to_le_bytes());
+        }
+        write_ascii_header(out, 12, "TemperatureMap");
+        out.extend_from_slice(&256i32.to_be_bytes());
+        out.reserve(2048);
+        for &t in &self.temperature_map {
+            out.extend_from_slice(&t.to_le_bytes());
+        }
+        write_ascii_header(out, 12, "HumidityMap");
+        out.extend_from_slice(&256i32.to_be_bytes());
+        out.reserve(2048);
+        for &h in &self.humidity_map {
+            out.extend_from_slice(&h.to_le_bytes());
+        }
+        let total_entities = self.entities.len() + extra_entities.len();
+        write_ascii_header(out, 9, "Entities");
+        out.push(if total_entities == 0 { 1 } else { 10 });
+        nbt::write_length(out, total_entities)?;
+        for tag in self.entities.iter().chain(extra_entities) {
+            if tag.id() != 10 {
+                return Err(invalid("invalid NBT list type"));
+            }
+            nbt::write_payload(out, tag, 3)?;
+        }
+        write_compound_list(out, "TileEntities", tile_entities.iter())?;
+        let section_count = sections.iter().flatten().count();
+        write_ascii_header(out, 9, "Sections");
+        out.push(if section_count == 0 { 1 } else { 10 });
+        out.extend_from_slice(&(section_count as i32).to_be_bytes());
+        for sec in sections.iter().flatten() {
+            sec.write_nbt(out);
+        }
+        write_ascii_header(out, 10, "Registries");
+        write_ascii_header(out, 10, "Biomes");
+        for (k, &v) in &self.biome_registry {
+            out.push(3);
+            nbt::write_string(out, k)?;
+            out.extend_from_slice(&v.to_be_bytes());
+        }
+        out.extend_from_slice(&[0, 0, 0, 0]);
+        Ok(())
+    }
+    /// Directly serialize and zlib-compress this chunk for McRegion storage.
+    pub fn to_zlib_bytes(&self) -> io::Result<Vec<u8>> {
+        let sections = self.sections.each_ref().map(|s| s.as_deref());
+        self.to_zlib_parts(&self.height_map, &sections, &[], &self.tile_entities)
+    }
+    /// Directly serialize and zlib-compress from borrowed chunk parts using a
+    /// thread-local scratch buffer.
+    pub fn to_zlib_parts(
+        &self,
+        height_map: &[i16; 256],
+        sections: &[Option<&ChunkSection>; 16],
+        extra_entities: &[Tag],
+        tile_entities: &[Tag],
+    ) -> io::Result<Vec<u8>> {
+        CHUNK_NBT_SCRATCH.with(|cell| {
+            let mut raw = cell.borrow_mut();
+            raw.clear();
+            self.write_nbt_parts(height_map, sections, extra_entities, tile_entities, &mut raw)?;
+            nbt::compress_zlib_fast(&raw)
+        })
     }
 }

@@ -204,6 +204,44 @@ fn chunk_nbt_layouts_and_malformed_recovery() {
     assert_eq!(decoded.raw_extra_level_tags.get("TicksList"), None);
     let nbt = decoded.to_nbt();
     assert_eq!(nbt.get("Level").unwrap().get("TicksList"), Some(&empty));
+
+    // Direct binary NBT and zlib serialization must decode identically to `to_nbt()`.
+    let mut rich = ChunkData {
+        x_pos: -3,
+        z_pos: 7,
+        average_block_height: 68,
+        ticks_on_unload: 12345,
+        terrain_populated: true,
+        height_map: std::array::from_fn(|i| (i as i16) - 64),
+        temperature_map: [f64::NEG_INFINITY; 256],
+        humidity_map: std::array::from_fn(|i| i as f64 / 256.0),
+        entities: vec![T::compound([("id", T::String("Pig".into()))])],
+        tile_entities: vec![T::compound([("id", T::String("Chest".into()))])],
+        ..Default::default()
+    };
+    rich.biome_registry
+        .insert("minecraft:overworld.plains".into(), 0);
+    rich.raw_extra_level_tags
+        .insert("CustomExtra".into(), T::Int(42));
+    rich.raw_extra_level_tags
+        .insert("Version".into(), T::Int(999));
+    let mut s0 = crate::chunk::ChunkSection::new(0);
+    s0.set_block(1, 2, 3, 260);
+    s0.set_meta(1, 2, 3, 5);
+    s0.set_sky_light(1, 2, 3, 14);
+    s0.set_block_light(1, 2, 3, 9);
+    s0.set_biome(1, 2, 3, 0);
+    rich.sections[0] = Some(Box::new(s0));
+    rich.sections[4] = Some(Box::new(crate::chunk::ChunkSection::new(4)));
+    let mut direct_raw = Vec::new();
+    rich.write_nbt_bytes(&mut direct_raw).unwrap();
+    let (root_name, direct_tag) = nbt::read_named_root(&direct_raw[..]).unwrap();
+    assert_eq!(root_name, "");
+    assert_eq!(direct_tag, rich.to_nbt());
+    let zlib_bytes = rich.to_zlib_bytes().unwrap();
+    let (zlib_name, zlib_tag) = nbt::read_zlib_bytes(&zlib_bytes).unwrap();
+    assert_eq!(zlib_name, "");
+    assert_eq!(zlib_tag, rich.to_nbt());
 }
 #[test]
 fn region_allocation_and_compression() {

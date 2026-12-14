@@ -44,29 +44,25 @@ for smoke tests.
 
 ## Releases
 
-Public releases use **BTA Rust Beta 1 for BTA 8.0.1** and the Git tag
-`bta-8.0.1-beta.1`. The target comes from `BTA_TARGET_VERSION` in bta-core.
-The beta number comes from the Cargo prerelease suffix. The Cargo package
-version prefix is internal. For Beta 2, change `-beta.1` to `-beta.2` in both
-Cargo manifests and lockfiles. Keep the beta on GitHub Latest so existing
-launchers can see it.
+Public releases use **`v<target>-b<n>`** (for example `v8.0.1-b2`) as both the
+Git tag and the GitHub release tag. The target comes from `BTA_TARGET_VERSION`
+in bta-core, and both Cargo manifests (`Cargo.toml` and `launcher/Cargo.toml`)
+and lockfiles use the matching SemVer version (`8.0.1-b2`). For the next beta,
+bump `-b2` to `-b3` in both manifests and lockfiles. Keep the newest beta on
+GitHub Latest so existing launchers can see it.
 
 In GitHub Actions, open **Windows download → Run workflow** on main. Enter a short
 release title and player-facing changes in Markdown. Pushes run CI only. The
 read-only Windows job builds and tests the package. The publish job requires
 successful push CI for the selected commit and skips it if main has moved on.
 
-Keep the workflow identity and `windows-<run number>` tags stable. Local packages
-use build zero. Link to `BTA-Rust-Launcher.exe`. Builds through 7 require the
-identical `BTA-Rust.exe` asset to update in place under their existing filename.
-
 The launcher checks the public GitHub latest release when opened. Play works
-offline. Only a newer numbered build with the expected asset, byte count and
-GitHub SHA-256 digest can be installed. The download uses that exact tag, even
-if a later version ships during the download. GitHub and the release workflow
-are trusted. A checksum isn't an independent publisher signature. The current
-build is unsigned. To roll back a bad release, revert the change on main and
-publish a higher build number.
+offline. Only a newer `vX.Y.Z-bN` tag with the expected `BTA-Rust-Launcher.exe`
+asset, byte count and GitHub SHA-256 digest can be installed. The download uses
+that exact tag, even if a later version ships during the download. GitHub and
+the release workflow are trusted. A checksum isn't an independent publisher
+signature. The current build is unsigned. To roll back a bad release, revert the
+change on main and publish a higher `-bN` version.
 
 To verify a live update, put an older release in a writable test directory,
 click Update now, compare the new file's SHA-256 with the latest GitHub asset

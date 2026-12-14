@@ -221,6 +221,20 @@ impl Loaded {
         }
         chunk
     }
+    fn encode_zlib(&self, residents: &[Tag]) -> io::Result<Vec<u8>> {
+        let sections = self.sections.each_ref().map(|s| s.as_deref());
+        if self.meta.tile_entities.is_empty() {
+            self.meta
+                .to_zlib_parts(&self.height, &sections, residents, &[])
+        } else {
+            let mut tiles = self.meta.tile_entities.clone();
+            for tile in &mut tiles {
+                containers::strip_tile_state(tile);
+            }
+            self.meta
+                .to_zlib_parts(&self.height, &sections, residents, &tiles)
+        }
+    }
 }
 /// See [`World::cursor`].
 pub(crate) struct BlockCursor<'a> {

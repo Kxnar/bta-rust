@@ -85,50 +85,121 @@ fn unix_millis() -> i64 {
         .map_or(0, |d| d.as_millis() as i64)
 }
 
+pub(crate) type CompressedChunk = (i32, i32, Vec<u8>);
+pub(crate) type CompressedRegionBatch = ((i32, i32), Vec<CompressedChunk>);
+type RegionHandle = Arc<Mutex<RegionFile>>;
+type RegionCache = HashMap<(i32, i32, i32), RegionHandle>;
+
 struct SaveGateInner {
     session: SessionLock,
     io: RwLock<()>,
-    regions: Mutex<HashMap<(i32, i32, i32), RegionFile>>,
+    regions: Mutex<RegionCache>,
     async_q: Mutex<AsyncQueue>,
     cv: Condvar,
 }
 
 impl SaveGateInner {
+    fn open_region_locked(
+        cache: &mut RegionCache,
+        root: &Path,
+        dim: i32,
+        (x, z): (i32, i32),
+    ) -> io::Result<RegionHandle> {
+        let key = (dim, x, z);
+        if let Some(region) = cache.get(&key) {
+            return Ok(Arc::clone(region));
+        }
+        // Bound the number of open files as the player visits new regions.
+        if cache.len() >= 64 {
+            cache.clear();
+        }
+        let path = root
+            .join("dimensions")
+            .join(dim.to_string())
+            .join("region")
+            .join(format!("r.{x}.{z}.mcr"));
+        fs::create_dir_all(path.parent().unwrap())?;
+        let region = Arc::new(Mutex::new(RegionFile::open_or_create(path)?));
+        cache.insert(key, Arc::clone(&region));
+        Ok(region)
+    }
+
     fn write_region_sync<T: Borrow<ChunkData>>(
         &self,
         root: &Path,
         dim: i32,
-        (x, z): (i32, i32),
+        region_pos: (i32, i32),
         chunks: impl IntoIterator<Item = T>,
     ) -> io::Result<()> {
+        use rayon::prelude::*;
+        let items: Vec<T> = chunks.into_iter().collect();
+        if items.is_empty() {
+            return Ok(());
+        }
+        let compressed: Vec<(i32, i32, Vec<u8>)> = if items.len() == 1 {
+            let c = items[0].borrow();
+            vec![(c.x_pos, c.z_pos, c.to_zlib_bytes()?)]
+        } else {
+            let refs: Vec<&ChunkData> = items.iter().map(Borrow::borrow).collect();
+            refs.into_par_iter()
+                .map(|c| Ok((c.x_pos, c.z_pos, c.to_zlib_bytes()?)))
+                .collect::<io::Result<_>>()?
+        };
+        self.write_compressed_regions_sync(root, dim, vec![(region_pos, compressed)])
+    }
+
+    fn write_compressed_regions_sync(
+        &self,
+        root: &Path,
+        dim: i32,
+        regions: Vec<CompressedRegionBatch>,
+    ) -> io::Result<()> {
+        use rayon::prelude::*;
+        if regions.is_empty() {
+            return Ok(());
+        }
         let _guard = self.io.write();
         self.session.check()?;
-        let mut cache = self.regions.lock();
-        let key = (dim, x, z);
-        // Bound the number of open files as the player visits new regions.
-        if cache.len() >= 64 && !cache.contains_key(&key) {
-            cache.clear();
-        }
-        let region = match cache.entry(key) {
-            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
-            std::collections::hash_map::Entry::Vacant(entry) => {
-                let path = root
-                    .join("dimensions")
-                    .join(dim.to_string())
-                    .join("region")
-                    .join(format!("r.{x}.{z}.mcr"));
-                fs::create_dir_all(path.parent().unwrap())?;
-                entry.insert(RegionFile::open_or_create(path)?)
+        let handles: Vec<((i32, i32), RegionHandle, Vec<CompressedChunk>)> = {
+            let mut cache = self.regions.lock();
+            if cache.len() + regions.len() > 64 {
+                cache.clear();
             }
+            let mut out = Vec::with_capacity(regions.len());
+            for (pos, chunks) in regions {
+                let handle = Self::open_region_locked(&mut cache, root, dim, pos)?;
+                out.push((pos, handle, chunks));
+            }
+            out
         };
-        let result = region.write_chunks_batch(chunks.into_iter().map(|c| {
-            let c = c.borrow();
-            (c.x_pos, c.z_pos, "", c.to_nbt())
-        }));
-        if result.is_err() {
-            cache.remove(&key);
+        if handles.len() == 1 {
+            let (pos, handle, chunks) = handles.into_iter().next().unwrap();
+            let result = handle.lock().write_compressed_chunks_batch(chunks);
+            if result.is_err() {
+                self.regions.lock().remove(&(dim, pos.0, pos.1));
+            }
+            return result;
         }
-        result
+        let results: Vec<((i32, i32), io::Result<()>)> = handles
+            .into_par_iter()
+            .map(|(pos, handle, chunks)| {
+                let res = handle.lock().write_compressed_chunks_batch(chunks);
+                (pos, res)
+            })
+            .collect();
+        let mut first_err = None;
+        for (pos, res) in results {
+            if let Err(e) = res {
+                self.regions.lock().remove(&(dim, pos.0, pos.1));
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
     }
 }
 
@@ -716,6 +787,29 @@ impl WorldStorage {
                 });
             }),
         )?;
+        if !saved.is_empty() {
+            let mut q = self.io_gate.inner.async_q.lock();
+            for p in saved {
+                q.pending.remove(&(self.dim, p));
+            }
+        }
+        Ok(())
+    }
+    pub(crate) fn save_compressed_regions(
+        &self,
+        regions: Vec<CompressedRegionBatch>,
+    ) -> io::Result<()> {
+        if regions.is_empty() {
+            return Ok(());
+        }
+        self.io_gate.flush()?;
+        let saved: Vec<ChunkPos> = regions
+            .iter()
+            .flat_map(|(_, chunks)| chunks.iter().map(|&(x, z, _)| ChunkPos { x, z }))
+            .collect();
+        self.io_gate
+            .inner
+            .write_compressed_regions_sync(&self.root, self.dim, regions)?;
         if !saved.is_empty() {
             let mut q = self.io_gate.inner.async_q.lock();
             for p in saved {

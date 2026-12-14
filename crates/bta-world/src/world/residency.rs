@@ -728,7 +728,8 @@ impl World {
         save_terrain: impl Fn(ChunkPos) -> bool,
         async_write: bool,
     ) -> io::Result<()> {
-        let mut regions = BTreeMap::<_, Vec<_>>::new();
+        use rayon::prelude::*;
+        let mut to_save: Vec<(&'a Loaded, &'a [Tag])> = Vec::new();
         for c in chunks {
             let pos = ChunkPos {
                 x: c.meta.x_pos,
@@ -738,25 +739,45 @@ impl World {
                 records.get(&pos).map_or(&[], Vec::as_slice)
             });
             if (c.dirty && save_terrain(pos)) || residents != c.resident_entities {
-                regions
-                    .entry((pos.x >> 5, pos.z >> 5))
-                    .or_default()
-                    .push((c, residents));
+                to_save.push((c, residents));
             }
         }
-        if regions.is_empty() {
+        if to_save.is_empty() {
             return Ok(());
         }
         let storage = self.storage()?;
-        for (region, chunks) in regions {
-            let encoded = chunks.into_iter().map(|(c, residents)| c.encode(residents));
-            if async_write {
-                storage.enqueue_region_chunks(region, encoded.collect())?;
-            } else {
-                storage.save_region_chunks(region, encoded)?;
+        if async_write {
+            let mut regions = BTreeMap::<_, Vec<_>>::new();
+            for (c, residents) in to_save {
+                regions
+                    .entry((c.meta.x_pos >> 5, c.meta.z_pos >> 5))
+                    .or_default()
+                    .push(c.encode(residents));
             }
+            for (region, chunks) in regions {
+                storage.enqueue_region_chunks(region, chunks)?;
+            }
+            return Ok(());
         }
-        Ok(())
+        let compressed: Vec<(i32, i32, Vec<u8>)> = if to_save.len() == 1 {
+            let (c, residents) = to_save[0];
+            vec![(c.meta.x_pos, c.meta.z_pos, c.encode_zlib(residents)?)]
+        } else {
+            to_save
+                .into_par_iter()
+                .map(|(c, residents)| {
+                    Ok((c.meta.x_pos, c.meta.z_pos, c.encode_zlib(residents)?))
+                })
+                .collect::<io::Result<_>>()?
+        };
+        let mut regions = BTreeMap::<(i32, i32), Vec<(i32, i32, Vec<u8>)>>::new();
+        for (x, z, payload) in compressed {
+            regions
+                .entry((x >> 5, z >> 5))
+                .or_default()
+                .push((x, z, payload));
+        }
+        storage.save_compressed_regions(regions.into_iter().collect())
     }
     fn storage(&self) -> io::Result<&WorldStorage> {
         self.storage.as_ref().ok_or_else(|| {

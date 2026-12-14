@@ -25,9 +25,7 @@ jobs:
     runs-on: windows-latest
     outputs:
       target: ${{ steps.version.outputs.target }}
-      beta: ${{ steps.version.outputs.beta }}
-    env:
-      BTA_BUILD: ${{ github.run_number }}
+      tag: ${{ steps.version.outputs.tag }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -45,12 +43,12 @@ jobs:
               raise SystemExit("Game and launcher versions must match")
           core = Path("crates/bta-core/src/lib.rs").read_text(encoding="utf8")
           target = re.search(r'(?m)^pub const BTA_TARGET_VERSION: &str = "(\d+\.\d+\.\d+)";', core)
-          beta = re.search(r'-beta\.([1-9]\d*)$', version)
-          if not target or not beta:
-              raise SystemExit("Expected a pinned BTA target and a -beta.N package version")
+          match = re.fullmatch(r'(\d+\.\d+\.\d+)-b([1-9]\d*)', version)
+          if not target or not match or match[1] != target[1]:
+              raise SystemExit(f"Expected package version {target[1] if target else 'X.Y.Z'}-bN, got {version}")
           with open(os.environ["GITHUB_OUTPUT"], "a") as output:
               print(f"target={target[1]}", file=output)
-              print(f"beta={beta[1]}", file=output)
+              print(f"tag=v{version}", file=output)
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-java@v4
         with:
@@ -92,14 +90,14 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TARGET: ${{ needs.build.outputs.target }}
-          BETA: ${{ needs.build.outputs.beta }}
+          TAG: ${{ needs.build.outputs.tag }}
           TITLE: ${{ inputs.title }}
           CHANGES: ${{ inputs.changes }}
           COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if gh release view "windows-$GITHUB_RUN_NUMBER" >/dev/null 2>&1; then
-            echo "This build has already been published."
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release $TAG has already been published."
             exit 0
           fi
           if [ "$(gh release view --json targetCommitish --jq .targetCommitish 2>/dev/null || true)" = "$COMMIT" ]; then
@@ -115,16 +113,8 @@ jobs:
             echo "::error::CI must pass on this commit before publishing."
             exit 1
           fi
-          VERSION="bta-$TARGET-beta.$BETA"
-          # Reserve the public version. A retry may reuse it only for the same commit.
-          if ! gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$VERSION" -f sha="$COMMIT" --silent; then
-            test "$(gh api "repos/$GH_REPO/git/ref/tags/$VERSION" --jq .object.sha)" = "$COMMIT"
-          fi
-          tag="windows-$GITHUB_RUN_NUMBER"
-          # Launchers through build 7 request the original filename directly.
-          cp BTA-Rust-Launcher.exe BTA-Rust.exe
           cat > notes.md <<EOF
-          **[Download BTA-Rust-Launcher.exe for Windows (64-bit)](https://github.com/$GH_REPO/releases/download/$tag/BTA-Rust-Launcher.exe)**
+          **[Download BTA-Rust-Launcher.exe for Windows (64-bit)](https://github.com/$GH_REPO/releases/download/$TAG/BTA-Rust-Launcher.exe)**
 
           $CHANGES
 
@@ -134,6 +124,6 @@ jobs:
 
           This unofficial build is unsigned. Windows may show an unknown publisher warning.
           EOF
-          gh release create "$tag" BTA-Rust-Launcher.exe 'BTA-Rust.exe#Compatibility download for older launchers' \
-            --target "$COMMIT" --title "BTA Rust Beta $BETA for BTA $TARGET - $TITLE" \
+          gh release create "$TAG" BTA-Rust-Launcher.exe \
+            --target "$COMMIT" --title "BTA Rust $TAG - $TITLE" \
             --notes-file notes.md --latest

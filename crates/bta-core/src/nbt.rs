@@ -140,8 +140,14 @@ fn read_string(r: &mut impl Read) -> io::Result<String> {
     }
     String::from_utf16(&units).map_err(|_| invalid("unpaired UTF-16 surrogate"))
 }
-fn write_string(w: &mut impl Write, s: &str) -> io::Result<()> {
-    let mut b = Vec::new();
+pub(crate) fn write_string(w: &mut impl Write, s: &str) -> io::Result<()> {
+    if s.bytes().all(|b| (1..=127).contains(&b)) {
+        let len = u16::try_from(s.len())
+            .map_err(|_| invalid("NBT string exceeds 65535 bytes"))?;
+        w.write_all(&len.to_be_bytes())?;
+        return w.write_all(s.as_bytes());
+    }
+    let mut b = Vec::with_capacity(s.len());
     for u in s.encode_utf16() {
         match u {
             1..=127 => b.push(u as u8),
@@ -236,14 +242,14 @@ pub fn read_named_root(mut r: impl Read) -> io::Result<(String, NbtTag)> {
     };
     Ok((name, payload(&mut r, id, 0)?))
 }
-fn length(w: &mut impl Write, n: usize) -> io::Result<()> {
+pub(crate) fn write_length(w: &mut impl Write, n: usize) -> io::Result<()> {
     w.write_all(
         &i32::try_from(n)
             .map_err(|_| invalid("NBT array too long"))?
             .to_be_bytes(),
     )
 }
-fn write_payload(w: &mut impl Write, t: &NbtTag, depth: usize) -> io::Result<()> {
+pub(crate) fn write_payload(w: &mut impl Write, t: &NbtTag, depth: usize) -> io::Result<()> {
     use NbtTag::*;
     if depth > 256 {
         return Err(invalid("NBT nesting exceeds 256"));
@@ -257,7 +263,7 @@ fn write_payload(w: &mut impl Write, t: &NbtTag, depth: usize) -> io::Result<()>
         Float(v) => w.write_all(&(if v.is_nan() { f32::NAN } else { *v }).to_be_bytes())?,
         Double(v) => w.write_all(&(if v.is_nan() { f64::NAN } else { *v }).to_be_bytes())?,
         ByteArray(b) => {
-            length(w, b.len())?;
+            write_length(w, b.len())?;
             w.write_all(b)?
         }
         String(s) => write_string(w, s)?,
@@ -266,7 +272,7 @@ fn write_payload(w: &mut impl Write, t: &NbtTag, depth: usize) -> io::Result<()>
                 return Err(invalid("invalid NBT list type"));
             }
             w.write_all(&[*elem_tag])?;
-            length(w, items.len())?;
+            write_length(w, items.len())?;
             for t in items {
                 write_payload(w, t, depth + 1)?
             }
@@ -283,19 +289,19 @@ fn write_payload(w: &mut impl Write, t: &NbtTag, depth: usize) -> io::Result<()>
             w.write_all(&[0])?
         }
         ShortArray(v) => {
-            length(w, v.len())?;
+            write_length(w, v.len())?;
             for n in v {
                 w.write_all(&n.to_le_bytes())?
             }
         }
         DoubleArray(v) => {
-            length(w, v.len())?;
+            write_length(w, v.len())?;
             for n in v {
                 w.write_all(&n.to_le_bytes())?
             }
         }
         LongArray(v) => {
-            length(w, v.len())?;
+            write_length(w, v.len())?;
             for n in v {
                 w.write_all(&n.to_le_bytes())?
             }
@@ -330,10 +336,13 @@ pub fn write_gzip_file(path: impl AsRef<Path>, name: &str, t: &NbtTag) -> io::Re
 pub(crate) fn read_zlib_bytes(b: &[u8]) -> io::Result<(String, NbtTag)> {
     read_compressed(ZlibDecoder::new(b))
 }
-pub(crate) fn write_zlib_bytes(name: &str, t: &NbtTag) -> io::Result<Vec<u8>> {
-    let mut raw = Vec::new();
-    write_named_root(&mut raw, name, t)?;
-    let mut z = ZlibEncoder::new(Vec::new(), Compression::default());
-    z.write_all(&raw)?;
+pub(crate) fn compress_zlib_fast(raw: &[u8]) -> io::Result<Vec<u8>> {
+    let mut z = ZlibEncoder::new(Vec::with_capacity(raw.len() / 6 + 64), Compression::fast());
+    z.write_all(raw)?;
     z.finish()
+}
+pub(crate) fn write_zlib_bytes(name: &str, t: &NbtTag) -> io::Result<Vec<u8>> {
+    let mut raw = Vec::with_capacity(64 * 1024);
+    write_named_root(&mut raw, name, t)?;
+    compress_zlib_fast(&raw)
 }
