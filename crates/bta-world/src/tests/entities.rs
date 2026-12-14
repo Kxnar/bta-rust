@@ -435,6 +435,9 @@ fn boat_and_vehicle_seat_physics() {
             .collect();
         assert!(boats[0].velocity.x < -0.05 && boats[1].velocity.x > 0.05);
         assert_eq!(boats[1].pose.position.x, 6.05);
+        // PLAYER-06: positionRider keeps the motion produced during the
+        // player's own tick. Pre-tick horizontal drift is gone.
+        assert_eq!(sim.player.velocity, DVec3::new(0., -0.08 * 0.98, 0.));
         assert_eq!(sim.player.health, 20);
     }
     {
@@ -448,6 +451,9 @@ fn boat_and_vehicle_seat_physics() {
                 DVec3::ZERO,
             );
             sim.turn_with_vehicle = enabled;
+            // PLAYER-06: the mount click must see the original eye, even
+            // with enough lateral drift to miss the boat after movement.
+            sim.player.velocity = DVec3::X * 2.;
             sim.step(InputFrame {
                 yaw: Some(0.0),
                 pitch: Some(0.0),

@@ -1374,9 +1374,12 @@ impl Player {
         }
     }
 
-    fn move_player(&mut self, w: &World, input: &InputFrame, medium: Option<Liquid>) {
+    pub(crate) fn apply_look(&mut self, input: &InputFrame) {
         self.yaw = (input.yaw.unwrap_or(self.yaw) + input.look_delta[0]).rem_euclid(360.);
         self.pitch = (input.pitch.unwrap_or(self.pitch) + input.look_delta[1]).clamp(-90., 90.);
+    }
+    fn move_player(&mut self, w: &World, input: &InputFrame, medium: Option<Liquid>) {
+        self.apply_look(input);
         if !self.flying {
             self.push_out_of_blocks(w);
         }

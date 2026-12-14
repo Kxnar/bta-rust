@@ -855,6 +855,87 @@ impl Sim {
             data.insert("hasRemovedBlock".into(), bta_core::nbt::NbtTag::Byte(0));
         }
     }
+    fn tick_player_body(
+        &mut self,
+        input: &InputFrame,
+        dwarf: bool,
+        old: DVec3,
+        events: &mut Vec<SimEvent>,
+    ) {
+        if !self.player.sleeping && self.seated.is_none() {
+            // Entity.rideTick clears the previous motion before Player.tick.
+            if self.mounted.is_some() {
+                self.player.velocity = DVec3::ZERO;
+            }
+            self.player.allow_sprinting = self.allows_sprinting();
+            let travel = if self.world.generator.world_type.is_hot()
+                && self
+                    .mounted
+                    .and_then(|id| self.entities.rider_stats(id))
+                    .is_some_and(|(kind, _, _)| kind == entities::WorldEntityKind::Boat)
+            {
+                crate::player::Travel::Boat
+            } else {
+                crate::player::Travel::Normal
+            };
+            self.player.tick_body(
+                &self.world,
+                input,
+                self.weather_manager.snapshot().current,
+                travel,
+                dwarf,
+            );
+            self.player_block_contacts();
+            self.emit_player_hurt_sound(events);
+            if self.mounted.is_none() && self.player.movement_stats.landed > 3.0 {
+                let at = self.player.position;
+                let below = BlockPos::from_coords((at - DVec3::Y * 0.2).to_array());
+                let id = self.world.block(below);
+                if id != AIR {
+                    events.push(SimEvent::LandingSound { id, at });
+                }
+            }
+            self.record_player_movement();
+            self.tick_last_death();
+        } else {
+            self.player.tick_body(
+                &self.world,
+                &InputFrame::default(),
+                self.weather_manager.snapshot().current,
+                crate::player::Travel::Stationary,
+                dwarf,
+            );
+            if std::mem::take(&mut self.player.startled) {
+                self.wake_up();
+            }
+            self.emit_player_hurt_sound(events);
+        }
+        if self.player.acid_wear != 0 {
+            for index in 0..self.inventory.slots.len() {
+                if let Some(id) = crate::inventory::corrode_tool(
+                    &mut self.inventory.slots[index],
+                    self.player.acid_wear,
+                    &self.registry,
+                ) {
+                    self.item_stat(id, "broken", 1);
+                }
+            }
+        }
+        self.on_death();
+        self.emit_player_death(events);
+        let old_feet = BlockPos::from_coords(old.to_array());
+        let new_feet = BlockPos::from_coords(self.player.position.to_array());
+        let water = |pos| {
+            matches!(
+                self.world.block(pos),
+                FLUID_WATER_FLOWING | FLUID_WATER_STILL
+            )
+        };
+        if old_feet != new_feet && !water(old_feet) && water(new_feet) {
+            self.particle(ParticleKind::Splash, self.player.position);
+        }
+    }
+
     pub fn step(&mut self, mut input: InputFrame) -> io::Result<Vec<SimEvent>> {
         self.world.begin_population_tick();
         // Load all chunks needed by this input before mutating player or clock state.
@@ -919,77 +1000,31 @@ impl Sim {
         if self.seated.is_some_and(|p| self.world.block(p) != 611) {
             self.seated = None;
         }
-        if !self.player.sleeping && self.seated.is_none() {
-            // Entity.rideTick clears the previous motion before Player.tick.
-            if self.mounted.is_some() {
-                self.player.velocity = DVec3::ZERO;
-            }
-            self.player.allow_sprinting = self.allows_sprinting();
-            let travel = if self.world.generator.world_type.is_hot()
-                && self
-                    .mounted
-                    .and_then(|id| self.entities.rider_stats(id))
-                    .is_some_and(|(kind, _, _)| kind == entities::WorldEntityKind::Boat)
-            {
-                crate::player::Travel::Boat
-            } else {
-                crate::player::Travel::Normal
-            };
-            self.player.tick_body(
-                &self.world,
-                &input,
-                self.weather_manager.snapshot().current,
-                travel,
-                dwarf,
-            );
-            self.player_block_contacts();
-            self.emit_player_hurt_sound(&mut events);
-            if self.mounted.is_none() && self.player.movement_stats.landed > 3.0 {
-                let at = self.player.position;
-                let below = BlockPos::from_coords((at - DVec3::Y * 0.2).to_array());
-                let id = self.world.block(below);
-                if id != AIR {
-                    events.push(SimEvent::LandingSound { id, at });
-                }
-            }
-            self.record_player_movement();
-            self.tick_last_death();
-        } else {
-            self.player.tick_body(
-                &self.world,
-                &InputFrame::default(),
-                self.weather_manager.snapshot().current,
-                crate::player::Travel::Stationary,
-                dwarf,
-            );
-            if std::mem::take(&mut self.player.startled) {
-                self.wake_up();
-            }
-            self.emit_player_hurt_sound(&mut events);
+        // World.updateEntity updates a vehicle before recursively ticking its
+        // rider. Keep the rider's previous motion available to EntityMinecart.
+        let can_ride =
+            !input.sneak && !self.player.dead && !self.player.sleeping && self.seated.is_none();
+        if can_ride && (self.mounted.is_some() || input.use_pressed) {
+            self.player.apply_look(&input);
+            input.yaw = None;
+            input.pitch = None;
+            input.look_delta = [0.; 2];
         }
-        if self.player.acid_wear != 0 {
-            for index in 0..self.inventory.slots.len() {
-                if let Some(id) = crate::inventory::corrode_tool(
-                    &mut self.inventory.slots[index],
-                    self.player.acid_wear,
-                    &self.registry,
-                ) {
-                    self.item_stat(id, "broken", 1);
-                }
-            }
-        }
-        self.on_death();
-        self.emit_player_death(&mut events);
-        let old_feet = BlockPos::from_coords(old.to_array());
-        let new_feet = BlockPos::from_coords(self.player.position.to_array());
-        let water = |pos| {
-            matches!(
-                self.world.block(pos),
-                FLUID_WATER_FLOWING | FLUID_WATER_STILL
-            )
-        };
-        if old_feet != new_feet && !water(old_feet) && water(new_feet) {
-            self.particle(ParticleKind::Splash, self.player.position);
+        // The click that starts riding also precedes travel. Cache the pick so
+        // that a use press still performs only one block and one entity ray.
+        let clicked = (can_ride && input.use_pressed).then(|| {
+            let hit = self.target();
+            (hit, self.actor_target(hit))
+        });
+        let mount_click = clicked
+            .and_then(|(_, actor)| actor)
+            .is_some_and(|(_, kind)| {
+                use entities::WorldEntityKind::{Boat, Minecart, Mob};
+                matches!(kind, Boat | Minecart | Mob(entities::MobSpecies::Pig))
+            });
+        let defer_rider_tick = can_ride && (self.mounted.is_some() || mount_click);
+        if !defer_rider_tick {
+            self.tick_player_body(&input, dwarf, old, &mut events);
         }
         // BTA repeats a held creative click at ticksPerSecond / 5.
         let creative_click = input
@@ -1011,12 +1046,15 @@ impl Sim {
                     0
                 };
         }
-        let hit = self.target();
-        let actor = if input.attack_held || input.use_pressed {
-            self.actor_target(hit)
-        } else {
-            None
-        };
+        let (hit, actor) = clicked.unwrap_or_else(|| {
+            let hit = self.target();
+            let actor = if input.attack_held || input.use_pressed {
+                self.actor_target(hit)
+            } else {
+                None
+            };
+            (hit, actor)
+        });
         // PlayerController: a Spectator (`!canInteract`) neither attacks nor mines.
         let interact = self.player.gamemode.can_interact();
         if interact
@@ -1213,13 +1251,17 @@ impl Sim {
         let env = self.mob_env();
         self.entities
             .tick_residency(&self.world, &env, self.player.position, self.mounted);
-        if let Some((seat, rotation)) = self.entities.tick_vehicles(
+        let rider_pose = self.entities.tick_vehicles(
             &mut self.world,
             self.mounted.map(|id| (id, self.player.riding_height())),
             &input,
             self.player.velocity,
             &mut events,
-        ) {
+        );
+        if defer_rider_tick {
+            self.tick_player_body(&input, dwarf, old, &mut events);
+        }
+        if let Some((seat, rotation)) = rider_pose.filter(|_| self.mounted.is_some()) {
             // Entity.rideTick accumulates turns across ticks and applies up to ten degrees.
             self.rider_yaw_delta =
                 (self.rider_yaw_delta + rotation + 180.0).rem_euclid(360.0) - 180.0;
@@ -1229,9 +1271,9 @@ impl Sim {
                 self.player.yaw += turn;
             }
             self.record_mounted_travel(old, seat);
+            // positionRider calls setPos and preserves the motion produced by
+            // this ride tick for the next vehicle update.
             self.player.position = seat;
-            self.player.velocity = DVec3::ZERO;
-            self.player.fall_distance = 0.;
         } else {
             self.rider_yaw_delta = 0.0;
             self.mounted = None;
