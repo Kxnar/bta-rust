@@ -197,7 +197,7 @@ impl<K> Entity<K> {
                     .min(i32::from(i16::MAX)),
                 _ => 1,
             },
-            _ => i32::from(mob.properties().max_health),
+            _ => mob.properties().max_health,
         };
         let health = self.health(mob);
         let before = *health;
