@@ -166,7 +166,7 @@ impl Loaded {
             ..self.meta.clone()
         };
         for tile in &mut chunk.tile_entities {
-            containers::strip_trommel_state(tile);
+            containers::strip_tile_state(tile);
         }
         chunk
     }

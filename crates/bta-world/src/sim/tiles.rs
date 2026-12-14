@@ -642,7 +642,7 @@ impl Sim {
             }
             true
         });
-        if changed {
+        if tile.remove(containers::BASKET_CACHE).is_some() || changed {
             self.world.restore_tile(p, Tag::Compound(tile));
         }
         true
@@ -702,6 +702,10 @@ impl Sim {
         let Tag::Compound(fields) = tile else {
             return false;
         };
+        let cached = fields.get(containers::BASKET_CACHE).and_then(|t| match t {
+            Tag::Int(n) => Some(*n as u64),
+            _ => None,
+        });
         let Tag::List { items, elem_tag } =
             fields.entry("Items".into()).or_insert_with(|| Tag::List {
                 elem_tag: 10,
@@ -722,12 +726,20 @@ impl Sim {
             max_y: origin.y + 2.,
             max_z: origin.z + 1.,
         };
+        // TileEntityBasket.tick checks actual contents before each candidate,
+        // but importItemStack uses the same cached capacity for the whole tick.
+        let cached = cached.unwrap_or(used);
         let mut changed = false;
+        let mut refresh = false;
         self.entities.absorb_dropped(area, |stack| {
+            if used >= containers::BASKET_CAPACITY || stack.count == 0 {
+                return 0;
+            }
             let units = u64::from(self.world.blocks.basket_unit_cost(stack.id));
-            let n = (containers::BASKET_CAPACITY.saturating_sub(used) / units)
+            let n = (containers::BASKET_CAPACITY.saturating_sub(cached) / units)
                 .min(u64::from(stack.count)) as u16;
-            if n == 0 {
+            refresh = n > 0;
+            if !refresh {
                 return 0;
             }
             *elem_tag = 10; // Native empty lists can have TAG_End as their element type.
@@ -736,6 +748,11 @@ impl Sim {
             changed = true;
             n
         });
+        if refresh {
+            fields.remove(containers::BASKET_CACHE);
+        } else if changed {
+            fields.insert(containers::BASKET_CACHE.into(), Tag::Int(cached as i32));
+        }
         changed
     }
     pub fn set_basket(&mut self, p: BlockPos, items: BasketItems) -> bool {

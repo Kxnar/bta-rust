@@ -638,7 +638,7 @@ impl BlockTable {
         if !matches!(tile.get_string("id"), Some("minecraft:trommel" | "Trommel")) {
             return;
         }
-        crate::containers::strip_trommel_state(tile);
+        crate::containers::strip_tile_state(tile);
         let slots = crate::containers::decode_slots::<5>(tile);
         let ticks = slots[4].map_or(0, |s| match s.bucket_contents() {
             Some((crate::bucket::BucketContent::Lava, _)) => 12800,

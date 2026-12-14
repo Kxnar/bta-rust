@@ -2,6 +2,49 @@ use super::*;
 
 #[test]
 fn basket_storage_pickup_and_discharge() {
+    // MECH-13/14: the loop guard sees real contents, importItemStack uses
+    // cached fill, and only the last eligible candidate controls refresh.
+    for (initial, count, last, total, cached) in [
+        (1690, 30, ItemStack::new(STONE, 30), 1750, 1750),
+        (1700, 5, ItemStack::new(QUIVER, 1), 1705, 1700),
+    ] {
+        let mut sim = Sim::new(flat()).unwrap();
+        let pos = p(4, 7, 6);
+        sim.world.set_block(pos, BASKET, 0);
+        assert!(sim.set_basket(pos, [((STONE, 0), initial)].into()));
+        let spawn = |s: &mut Sim, stack| {
+            s.entities.spawn(
+                EntityKind::Dropped(stack),
+                DVec3::new(4.5, 8., 6.5),
+                DVec3::ZERO,
+            );
+        };
+        spawn(&mut sim, ItemStack::new(STONE, count));
+        spawn(&mut sim, last);
+        sim.step(Default::default()).unwrap();
+        assert_eq!(sim.basket(pos).unwrap()[&(STONE, 0)], total);
+        let tile = sim.world.tile_tag(pos).unwrap();
+        assert_eq!(
+            crate::containers::basket_fill(tile, &sim.world.blocks),
+            cached
+        );
+        let saved = sim.world.chunk_data(pos.chunk()).unwrap();
+        let tile = saved
+            .tile_entities
+            .iter()
+            .find(|t| crate::containers::position(t) == Some(pos))
+            .unwrap();
+        assert_eq!(
+            crate::containers::basket_fill(tile, &sim.world.blocks),
+            u64::from(total)
+        );
+        if initial == 1700 {
+            spawn(&mut sim, ItemStack::new(STONE, 28));
+            sim.step(Default::default()).unwrap();
+            assert_eq!(sim.basket(pos).unwrap()[&(STONE, 0)], 1733);
+        }
+    }
+
     {
         let mut s = Sim::new(flat()).unwrap();
         s.player.position = DVec3::new(4.5, 7., 4.5);

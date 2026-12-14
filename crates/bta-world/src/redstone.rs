@@ -207,13 +207,9 @@ pub(crate) fn emits(w: &World, p: BlockPos, side: Direction, strong: bool, wires
     let id = w.block(p);
     let m = w.meta(p);
     match id {
-        BASKET => w
-            .tile_tag(p)
-            .and_then(|tile| tile.get_list("Items"))
-            .is_some_and(|items| {
-                crate::containers::basket_units(items, &w.blocks)
-                    >= crate::containers::BASKET_CAPACITY
-            }),
+        BASKET => w.tile_tag(p).is_some_and(|tile| {
+            crate::containers::basket_fill(tile, &w.blocks) >= crate::containers::BASKET_CAPACITY
+        }),
         // BlockLogicRedstone emits weak and direct power on every side.
         434 => true,
         // Lit redstone ore emits weak power only.
