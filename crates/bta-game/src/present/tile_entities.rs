@@ -94,11 +94,16 @@ impl FlagSway {
             use std::sync::atomic::{AtomicU64, Ordering};
             // Java Random() combines a seed uniquifier with the clock.
             static SEED: AtomicU64 = AtomicU64::new(8682522807148012);
-            let unique = SEED
-                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
-                    Some(v.wrapping_mul(1181783497276652981))
-                })
-                .unwrap();
+            // Keep the previous value as the seed on both Rust 1.90 and current stable.
+            let mut unique = SEED.load(Ordering::Relaxed);
+            loop {
+                let next = unique.wrapping_mul(1181783497276652981);
+                match SEED.compare_exchange_weak(unique, next, Ordering::Relaxed, Ordering::Relaxed)
+                {
+                    Ok(_) => break,
+                    Err(current) => unique = current,
+                }
+            }
             let mut rng = bta_core::rng::JavaRandom::new(unique as i64 ^ crate::cli::random_seed());
             (rng.next_int_bounded(100), true)
         });
