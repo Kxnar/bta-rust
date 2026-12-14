@@ -116,6 +116,7 @@ impl Sim {
         self.save_world_data_inner(true, async_write)
     }
     fn save_world_data_inner(&mut self, with_metadata: bool, async_write: bool) -> io::Result<()> {
+        self.maps.save(&self.world)?;
         let destinations = self.entities.positions().map(column);
         self.world.ensure_chunks(destinations)?;
         self.sync_chunk_entities();

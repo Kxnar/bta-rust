@@ -62,7 +62,8 @@ pub const REQUIRED_FILES: &[&str] = &[
 /// * 4: Ordered creative stacks, subtype names, GUI model transforms and full GUI sprite index.
 /// * 5: Block break sound names and sound volume/pitch in the registry.
 /// * 6: Block animation frame durations and pack-specific texture metadata.
-pub(crate) const CACHE_FORMAT_VERSION: u32 = 7;
+/// * 8: Native sprite extents, packed frames and independently animated masks.
+pub(crate) const CACHE_FORMAT_VERSION: u32 = 8;
 
 /// Exact contents of a valid `ready.stamp`.
 pub fn ready_stamp_contents() -> String {

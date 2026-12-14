@@ -26,10 +26,16 @@ pub(crate) struct AtlasGpu {
     pub(crate) aurora: TextureView,
     /// Rain, snow, shadow, cracks, particles, overlays and paintings at 256x256.
     pub(crate) misc: TextureView,
+    pub(crate) map_base: u32,
+    pub(crate) map_flag_colors: [[u8; 4]; 16],
+    pub(crate) blank_map: Option<u16>,
     pub(crate) painting_layers: rustc_hash::FxHashMap<String, u32>,
     atlas_texture: Texture,
     mask_textures: [Texture; 2],
-    terrain_pixels: Vec<u8>,
+    sizes: Vec<[u32; 2]>,
+    mask_sizes: [Vec<[u32; 2]>; 2],
+    terrain_pixels: Vec<Vec<u8>>,
+    animated_masks: [BTreeMap<u16, Vec<u8>>; 2],
     mipmaps: (u32, bool),
     animated_layers: std::collections::BTreeSet<u16>,
     pub(crate) sprite_sizes: Vec<[f32; 2]>,
@@ -216,6 +222,9 @@ pub(crate) mod misc {
     pub(crate) const ART_BACKING: u32 = 41;
     pub(crate) const BLOOD_RAIN: u32 = 42;
     pub(crate) const SIGN_PICTURES: u32 = 43;
+    pub(crate) const FLAG_CLOTH: u32 = SIGN_PICTURES + bta_assets::SIGN_PICTURES.len() as u32;
+    pub(crate) const FLAG_POLE: u32 = FLAG_CLOTH + 1;
+    const _: () = assert!(FLAG_CLOTH < 255); // Upper 24 bits carry a cloth row mask.
     fn paths() -> Vec<String> {
         let mut v: Vec<String> = [
             "environment/rain.png",
@@ -254,6 +263,9 @@ pub(crate) mod misc {
         );
         debug_assert_eq!(v.len(), SIGN_PICTURES as usize);
         v.extend(bta_assets::SIGN_PICTURES.map(|name| format!("gui/sign/{name}.png")));
+        debug_assert_eq!(v.len(), FLAG_CLOTH as usize);
+        v.push("entity/flag_ui.png".to_owned());
+        v.push("entity/flag.png".to_owned());
         v
     }
     /// Nearest-neighbour resample so every layer tiles with plain `fract(uv)`.
@@ -280,8 +292,19 @@ pub(crate) mod misc {
         d: &Device,
         q: &Queue,
         assets: &PreparedAssets,
-    ) -> (TextureView, rustc_hash::FxHashMap<String, u32>) {
+    ) -> (TextureView, u32, rustc_hash::FxHashMap<String, u32>) {
         let mut names = paths();
+        let map_base = names.len() as u32;
+        // Keep the dynamic page separate from the three resource-pack textures.
+        names.extend(
+            [
+                "misc/mapbg.png",
+                "misc/mapicons.png",
+                "misc/flagicon.png",
+                "misc/white.png",
+            ]
+            .map(String::from),
+        );
         let mut paintings = rustc_hash::FxHashMap::default();
         let art_dir = assets
             .cache_dir
@@ -299,6 +322,10 @@ pub(crate) mod misc {
         for m in motives {
             paintings.insert(m.clone(), names.len() as u32);
             names.push(format!("art/{m}.png"));
+        }
+        for (_, _, stem) in bta_world::sim::PAINTING_BORDERS {
+            paintings.insert(stem.to_owned(), names.len() as u32);
+            names.push(format!("art/borders/{stem}.png"));
         }
         let images: Vec<Vec<u8>> = names
             .par_iter()
@@ -324,28 +351,29 @@ pub(crate) mod misc {
                 dimension: Some(TextureViewDimension::D2Array),
                 ..Default::default()
             }),
+            map_base,
             paintings,
         )
     }
 }
-// Every terrain layer is a 16×16 tile, so mip 4 is the final isolated texel.
 const TERRAIN_MIP_LEVELS: u32 = 5;
 
-fn fill_transparent_rgb(pixels: &mut [u8], levels: u32) {
+fn fill_transparent_rgb(pixels: &mut [u8], [width, height]: [u32; 2], levels: u32) {
+    let (width, height) = (width as usize, height as usize);
     // Java scans each footprint from the requested level down, in X-major order.
-    for tile in pixels.as_chunks_mut::<1024>().0 {
+    for tile in pixels.chunks_exact_mut(width * height * 4) {
         let texels = tile.as_chunks_mut::<4>().0;
         for mip in (1..=levels).rev() {
             let side = 1 << mip;
-            for y in (0..16).step_by(side) {
-                for x in (0..16).step_by(side) {
-                    let source = (x..x + side)
-                        .flat_map(|px| (y..y + side).map(move |py| px + py * 16))
+            for y in (0..height).step_by(side) {
+                for x in (0..width).step_by(side) {
+                    let source = (x..(x + side).min(width))
+                        .flat_map(|px| (y..(y + side).min(height)).map(move |py| px + py * width))
                         .map(|i| texels[i])
                         .find(|p| p[3] > 0);
                     if let Some([r, g, b, _]) = source {
-                        for row in texels.as_chunks_mut::<16>().0.iter_mut().skip(y).take(side) {
-                            for px in &mut row[x..x + side] {
+                        for row in texels.chunks_exact_mut(width).skip(y).take(side) {
+                            for px in &mut row[x..(x + side).min(width)] {
                                 if px[3] == 0 {
                                     *px = [r, g, b, 0];
                                 }
@@ -384,44 +412,102 @@ fn blend_texels(mut a: [u8; 4], mut b: [u8; 4]) -> [u8; 4] {
 
 fn downsample<const N: usize>(
     pixels: &[u8],
-    side: u32,
+    [width, height]: [u32; 2],
     smooth: bool,
     blend: impl Fn([u8; N], [u8; N]) -> [u8; N],
 ) -> Vec<u8> {
-    let side = side as usize;
+    let tile = pixels.as_chunks::<N>().0;
     let mut out = Vec::with_capacity(pixels.len() / 4);
-    for tile in pixels.as_chunks::<N>().0.chunks_exact(side * side) {
-        for y in (0..side).step_by(2) {
-            for x in (0..side).step_by(2) {
-                let i = y * side + x;
-                let pixel = if smooth {
-                    blend(
-                        blend(tile[i], tile[i + 1]),
-                        blend(tile[i + side], tile[i + side + 1]),
-                    )
-                } else {
-                    tile[i]
-                };
-                out.extend_from_slice(&pixel);
-            }
+    for y in 0..(height / 2).max(1) {
+        for x in 0..(width / 2).max(1) {
+            let at = |dx: u32, dy: u32| {
+                tile[(((2 * y + dy).min(height - 1)) * width + (2 * x + dx).min(width - 1))
+                    as usize]
+            };
+            let pixel = if smooth {
+                blend(blend(at(0, 0), at(1, 0)), blend(at(0, 1), at(1, 1)))
+            } else {
+                at(0, 0)
+            };
+            out.extend_from_slice(&pixel);
         }
     }
     out
 }
 
-fn icon_alpha_map(tile: &[u8; 1024]) -> [u16; 16] {
+// Array layers share one extent. Expand only after filtering each native mip.
+fn expand(out: &mut Vec<u8>, pixels: &[u8], [w, h]: [u32; 2], side: u32, channels: usize) {
+    if w == side && h == side {
+        out.extend_from_slice(pixels);
+        return;
+    }
+    for y in 0..side {
+        for x in 0..side {
+            let i = ((y * h / side) * w + x * w / side) as usize * channels;
+            out.extend_from_slice(&pixels[i..i + channels]);
+        }
+    }
+}
+
+fn icon_alpha_map(tile: &[u8], [w, h]: [u32; 2]) -> [u16; 16] {
     std::array::from_fn(|y| {
         (0..16).fold(0, |bits, x| {
-            bits | (u16::from(tile[(y * 16 + x) * 4 + 3] > 0) << x)
+            let i = ((y as u32 * h / 16) * w + x * w / 16) as usize;
+            bits | (u16::from(tile[i * 4 + 3] > 0) << x)
         })
     })
+}
+
+fn upload_plane(q: &Queue, tex: &Texture, layer: u16, size: [u32; 2], pixels: &[u8], levels: u32) {
+    let channels = if tex.format() == TextureFormat::R8Unorm {
+        1
+    } else {
+        4
+    };
+    let mut buf = Vec::new();
+    for mip in 0..=levels {
+        let side = tex.width() >> mip;
+        let [w, h] = size.map(|v| (v >> mip).max(1));
+        buf.clear();
+        if mip == 0 {
+            expand(&mut buf, pixels, size, side, channels);
+        } else {
+            // Java decimates animated frames, even for smooth mipmaps.
+            for y in 0..side {
+                for x in 0..side {
+                    let i = ((((y * h / side) << mip) * size[0]) + ((x * w / side) << mip))
+                        as usize
+                        * channels;
+                    buf.extend_from_slice(&pixels[i..i + channels]);
+                }
+            }
+        }
+        q.write_texture(
+            TexelCopyTextureInfo {
+                mip_level: mip,
+                origin: Origin3d {
+                    x: 0,
+                    y: 0,
+                    z: layer.into(),
+                },
+                ..tex.as_image_copy()
+            },
+            &buf,
+            TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(side * channels as u32),
+                rows_per_image: Some(side),
+            },
+            extent(side, side, 1),
+        );
+    }
 }
 
 impl AtlasGpu {
     pub(crate) fn set_mipmaps(
         &mut self,
         q: &Queue,
-        atlas: &bta_assets::atlas::BlockTextureArray,
+        atlas: &bta_assets::BlockTextureArray,
         levels: u8,
         smooth: bool,
     ) {
@@ -433,32 +519,60 @@ impl AtlasGpu {
         if levels == 0 {
             return;
         }
-        let layers = atlas.layers;
+        let mut sizes = self.sizes.clone();
+        let mut mask_sizes = self.mask_sizes.clone();
         let mut pixels = self.terrain_pixels.clone();
-        fill_transparent_rgb(&mut pixels, levels);
-        let mut masks = [atlas.cmask_bytes.clone(), atlas.emiss_bytes.clone()];
-        for mip in 1..=levels {
-            let side = 16 >> mip;
-            pixels = downsample(&pixels, side * 2, smooth, blend_texels);
-            write(
-                q,
-                &self.atlas_texture,
-                mip,
-                extent(side, side, layers),
-                &pixels,
-            );
-            for (mask, texture) in masks.iter_mut().zip(&self.mask_textures) {
-                // Prepared masks already encode alpha in the single channel.
-                *mask = downsample(mask, side * 2, smooth, |[a], [b]| [a.midpoint(b)]);
-                write(q, texture, mip, extent(side, side, layers), mask);
+        let mut masks: Vec<_> = (0..atlas.layers as u16)
+            .map(|l| [atlas.layer_cmask(l).to_vec(), atlas.layer_emiss(l).to_vec()])
+            .collect();
+        for (tile, &size) in pixels.iter_mut().zip(&sizes) {
+            if smooth {
+                fill_transparent_rgb(tile, size, levels);
             }
-            for &layer in &self.animated_layers {
-                if u32::from(layer) >= atlas.layers {
-                    continue;
+        }
+        for mip in 1..=levels {
+            let side = self.atlas_texture.width() >> mip;
+            let mut base = Vec::new();
+            let mut planes = [Vec::new(), Vec::new()];
+            for (l, tile) in pixels.iter_mut().enumerate() {
+                let size = sizes[l];
+                sizes[l] = size.map(|v| (v / 2).max(1));
+                *tile = downsample(tile, size, smooth, blend_texels);
+                expand(&mut base, tile, sizes[l], side, 4);
+                for ((m, plane), dims) in masks[l].iter_mut().zip(&mut planes).zip(&mut mask_sizes)
+                {
+                    let size = dims[l];
+                    dims[l] = size.map(|v| (v / 2).max(1));
+                    *m = downsample(m, size, smooth, |[a], [b]| [a.midpoint(b)]);
+                    expand(plane, m, dims[l], side, 1);
                 }
-                let start = usize::from(layer) * 1024;
-                let rgba = self.terrain_pixels[start..start + 1024].try_into().unwrap();
-                self.upload_animated_mip(q, layer, rgba, mip);
+            }
+            let dims = extent(side, side, atlas.layers);
+            write(q, &self.atlas_texture, mip, dims, &base);
+            for (plane, texture) in planes.iter().zip(&self.mask_textures) {
+                write(q, texture, mip, dims, plane);
+            }
+        }
+        for &l in &self.animated_layers {
+            if let Some(tile) = self.terrain_pixels.get(l as usize) {
+                upload_plane(
+                    q,
+                    &self.atlas_texture,
+                    l,
+                    self.sizes[l as usize],
+                    tile,
+                    levels,
+                );
+            }
+        }
+        for ((updates, texture), sizes) in self
+            .animated_masks
+            .iter()
+            .zip(&self.mask_textures)
+            .zip(&self.mask_sizes)
+        {
+            for (&l, mask) in updates {
+                upload_plane(q, texture, l, sizes[l as usize], mask, levels);
             }
         }
     }
@@ -469,74 +583,67 @@ impl AtlasGpu {
         atlas: &bta_assets::BlockTextureArray,
     ) {
         for layer in std::mem::take(&mut self.animated_layers) {
-            if u32::from(layer) >= atlas.layers {
-                if let Some(animation) = self
-                    .item_animations
-                    .iter()
-                    .find(|animation| animation.layer == layer)
-                {
-                    let rgba = animation.frames_rgba[..1024].try_into().unwrap();
-                    self.icon_pixels[usize::from(layer)] = icon_alpha_map(rgba);
-                    self.upload_animated_mip(q, layer, rgba, 0);
-                }
+            let i = layer as usize;
+            let rgba = if let Some(tile) = self.terrain_pixels.get_mut(i) {
+                tile.copy_from_slice(atlas.layer_rgba(layer));
+                tile.as_slice()
+            } else if let Some(anim) = self.item_animations.iter().find(|a| a.layer == layer) {
+                &anim.frames_rgba[..anim.frames_rgba.len() / usize::from(anim.frame_count)]
+            } else {
                 continue;
-            }
-            let rgba: &[u8; 1024] = atlas.layer_rgba(layer).try_into().expect("16x16 RGBA tile");
-            let start = usize::from(layer) * 1024;
-            self.terrain_pixels[start..start + 1024].copy_from_slice(rgba);
-            self.upload_animated_mip(q, layer, rgba, 0);
+            };
+            self.icon_pixels[i] = icon_alpha_map(rgba, self.sizes[i]);
+            upload_plane(q, &self.atlas_texture, layer, self.sizes[i], rgba, 0);
         }
-        // The next frame rebuilds enabled higher levels using the static filter.
+        for (plane, updates) in self.animated_masks.iter_mut().enumerate() {
+            for (layer, _) in std::mem::take(updates) {
+                let mask = if plane == 0 {
+                    atlas.layer_cmask(layer)
+                } else {
+                    atlas.layer_emiss(layer)
+                };
+                upload_plane(
+                    q,
+                    &self.mask_textures[plane],
+                    layer,
+                    self.mask_sizes[plane][layer as usize],
+                    mask,
+                    0,
+                );
+            }
+        }
         self.mipmaps.0 = 0;
     }
 
-    /// Animated textures use nearest decimation in Java for both mipmap types.
-    pub(crate) fn upload_layer(&mut self, q: &Queue, layer: u16, rgba: &[u8; 1024]) {
-        self.animated_layers.insert(layer);
-        let start = usize::from(layer) * 1024;
-        if start >= self.terrain_pixels.len() {
-            self.icon_pixels[usize::from(layer)] = icon_alpha_map(rgba);
-            self.upload_animated_mip(q, layer, rgba, 0);
-            return;
-        }
-        self.terrain_pixels[start..start + 1024].copy_from_slice(rgba);
-        for mip in 0..=self.mipmaps.0 {
-            self.upload_animated_mip(q, layer, rgba, mip);
-        }
+    pub(crate) fn upload_mask(&mut self, q: &Queue, plane: usize, layer: u16, pixels: Vec<u8>) {
+        upload_plane(
+            q,
+            &self.mask_textures[plane],
+            layer,
+            self.mask_sizes[plane][layer as usize],
+            &pixels,
+            self.mipmaps.0,
+        );
+        self.animated_masks[plane].insert(layer, pixels);
     }
 
-    fn upload_animated_mip(&self, q: &Queue, layer: u16, rgba: &[u8; 1024], mip: u32) {
-        let side = 16 >> mip;
-        let stride = 1usize << mip;
-        let mut pixels = [0; 1024];
-        let count = (side * side) as usize;
-        for (i, pixel) in pixels.as_chunks_mut::<4>().0[..count]
-            .iter_mut()
-            .enumerate()
-        {
-            let side = side as usize;
-            let src = (i / side * 16 + i % side) * stride * 4;
-            pixel.copy_from_slice(&rgba[src..src + 4]);
+    pub(crate) fn upload_layer(&mut self, q: &Queue, layer: u16, rgba: &[u8]) {
+        let i = layer as usize;
+        let size = self.sizes[i];
+        if rgba.len() != size[0] as usize * size[1] as usize * 4 {
+            return;
         }
-        q.write_texture(
-            TexelCopyTextureInfo {
-                mip_level: mip,
-                origin: Origin3d {
-                    x: 0,
-                    y: 0,
-                    z: u32::from(layer),
-                },
-                ..self.atlas_texture.as_image_copy()
-            },
-            &pixels[..count * 4],
-            TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(side * 4),
-                rows_per_image: Some(side),
-            },
-            extent(side, side, 1),
-        );
+        self.animated_layers.insert(layer);
+        let levels = if let Some(tile) = self.terrain_pixels.get_mut(i) {
+            tile.copy_from_slice(rgba);
+            self.mipmaps.0
+        } else {
+            self.icon_pixels[i] = icon_alpha_map(rgba, size);
+            0
+        };
+        upload_plane(q, &self.atlas_texture, layer, size, rgba, levels);
     }
+
     pub(crate) fn new(
         d: &Device,
         q: &Queue,
@@ -545,12 +652,10 @@ impl AtlasGpu {
     ) -> Result<Self> {
         let a = &assets.atlas;
         ensure!(
-            a.width == 16
-                && a.height == 16
+            a.sprites.len() == a.layers as usize
                 && a.layers > 0
                 && a.layers <= d.limits().max_texture_array_layers
-                && a.layers <= 16384
-                && a.rgba_bytes.len() == a.layers as usize * 1024,
+                && a.layers <= 16384,
             "unsupported prepared block texture array dimensions"
         );
         // Preserve prepared block layer IDs. Inventory and hand draws can then
@@ -570,6 +675,7 @@ impl AtlasGpu {
             )
             .filter_map(|id| id.strip_prefix("minecraft:item/"))
             .map(str::to_owned)
+            .chain(std::iter::once("map_blank".to_owned()))
             // Partly filled buckets have sprites no catalog entry references.
             .chain(
                 bta_world::ItemStack::bucket_icon_variants()
@@ -597,52 +703,68 @@ impl AtlasGpu {
                         } else {
                             None
                         };
-                        let first = animation
-                            .as_ref()
-                            .map(|animation| animation.frames_rgba[..1024].to_vec())
-                            .or_else(|| {
-                                bta_assets::atlas::normalize_texture(&image)
-                                    .frames
-                                    .into_iter()
-                                    .next()
-                            })?;
-                        Some((first, animation))
+                        let width = image.width;
+                        let (pixels, height) = if let Some(anim) = &animation {
+                            (
+                                anim.frames_rgba[..(width * width * 4) as usize].to_vec(),
+                                width,
+                            )
+                        } else {
+                            (image.rgba, image.height)
+                        };
+                        Some((pixels, [width, height], animation))
                     }
                     Err(_) => None,
                 }
             })
             .collect::<Vec<_>>();
-        let mut base = a.rgba_bytes.clone();
+        let mut sizes: Vec<_> = a.sprites.iter().map(|s| [s.width, s.height]).collect();
+        let mut tiles: Vec<_> = (0..a.layers as u16)
+            .map(|l| a.layer_rgba(l).to_vec())
+            .collect();
         // BTA's DynamicTextureWaterStill/Flow desaturate water to grayscale when
         // biome water tinting is enabled so colormap/water/default.png tints it cleanly.
-        for (layer, name) in a.layer_names.iter().enumerate() {
+        for (name, tile) in a.layer_names.iter().zip(&mut tiles) {
             if name.ends_with("fluid/water/still") || name.ends_with("fluid/water/flowing") {
-                let start = layer * 1024;
-                if let Some(slice) = base.get_mut(start..start + 1024) {
-                    for px in slice.as_chunks_mut::<4>().0 {
-                        let g =
-                            ((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8;
-                        px[0] = g;
-                        px[1] = g;
-                        px[2] = g;
-                    }
+                for px in tile.as_chunks_mut::<4>().0 {
+                    let g = ((u16::from(px[0]) + u16::from(px[1]) + u16::from(px[2])) / 3) as u8;
+                    px[..3].fill(g);
                 }
             }
         }
         let mut icon_layers = BTreeMap::new();
         let mut item_animations = Vec::new();
         for (name, icon) in names.into_iter().zip(icons) {
-            if let Some((pixels, animation)) = icon {
-                let layer = u16::try_from(base.len() / 1024)?;
+            if let Some((pixels, size, animation)) = icon {
+                let layer = u16::try_from(tiles.len())?;
                 icon_layers.insert(name, layer);
-                base.extend_from_slice(&pixels);
+                tiles.push(pixels);
+                sizes.push(size);
                 if let Some(mut animation) = animation {
                     animation.layer = layer;
                     item_animations.push(animation);
                 }
             }
         }
-        let layers = (base.len() / 1024) as u32;
+        let layers = tiles.len() as u32;
+        let mask_sizes = a.mask_sprites.each_ref().map(|sprites| {
+            sprites
+                .iter()
+                .map(|sp| [sp.width, sp.height])
+                .collect::<Vec<_>>()
+        });
+        let side = sizes
+            .iter()
+            .chain(mask_sizes.iter().flatten())
+            .flatten()
+            .copied()
+            .max()
+            .unwrap()
+            .max(16);
+        ensure!(
+            side <= d.limits().max_texture_dimension_2d,
+            "sprite exceeds device texture limit"
+        );
         ensure!(
             layers <= d.limits().max_texture_array_layers,
             "combined block/item atlas needs {layers} layers"
@@ -687,37 +809,47 @@ impl AtlasGpu {
         let tex = texture(
             d,
             "block texture array",
-            extent(16, 16, layers),
+            extent(side, side, layers),
             TextureFormat::Rgba8Unorm,
             usage,
             TERRAIN_MIP_LEVELS,
         );
+        let mut base = Vec::new();
+        for (tile, &size) in tiles.iter().zip(&sizes) {
+            expand(&mut base, tile, size, side, 4);
+        }
         write(q, &tex, 0, tex.size(), &base);
-        let icon_pixels = base
-            .as_chunks::<1024>()
-            .0
+        drop(base);
+        let icon_pixels = tiles
             .iter()
-            .map(icon_alpha_map)
+            .zip(&sizes)
+            .map(|(p, &size)| icon_alpha_map(p, size))
             .collect();
-        let mask_texture = |label, bytes: &[u8]| -> Result<Texture> {
-            ensure!(
-                bytes.len() == a.layers as usize * 256,
-                "invalid {label} array"
-            );
+        tiles.truncate(a.layers as usize);
+        let mask_texture = |label, plane: usize| {
             let tex = texture(
                 d,
                 label,
-                extent(16, 16, a.layers),
+                extent(side, side, a.layers),
                 TextureFormat::R8Unorm,
                 usage,
                 TERRAIN_MIP_LEVELS,
             );
-            write(q, &tex, 0, tex.size(), bytes);
-            Ok(tex)
+            let mut bytes = Vec::new();
+            for l in 0..a.layers as u16 {
+                let mask = if plane == 0 {
+                    a.layer_cmask(l)
+                } else {
+                    a.layer_emiss(l)
+                };
+                expand(&mut bytes, mask, mask_sizes[plane][l as usize], side, 1);
+            }
+            write(q, &tex, 0, tex.size(), &bytes);
+            tex
         };
         let mask_textures = [
-            mask_texture("block color masks", &a.cmask_bytes)?,
-            mask_texture("block emission masks", &a.emiss_bytes)?,
+            mask_texture("block color masks", 0),
+            mask_texture("block emission masks", 1),
         ];
         let [cmask, emiss] = mask_textures.each_ref().map(|tex| {
             tex.create_view(&TextureViewDescriptor {
@@ -727,25 +859,45 @@ impl AtlasGpu {
         });
         let mut flags = vec![0u32; layers as usize];
         for (layer, flag) in flags.iter_mut().take(a.layers as usize).enumerate() {
-            let cs = &a.cmask_bytes[layer * 256..(layer + 1) * 256];
-            let cmode = if cs.iter().all(|&b| b == 0) {
+            let cs = a.layer_cmask(layer as u16);
+            let cmode = if a.mask_animations[0]
+                .iter()
+                .any(|a| usize::from(a.layer) == layer)
+            {
+                2
+            } else if cs.iter().all(|&b| b == 0) {
                 0u32
             } else if cs.iter().all(|&b| b == 255) {
                 1u32
             } else {
                 2u32
             };
-            let es = &a.emiss_bytes[layer * 256..(layer + 1) * 256];
-            let emode = if es.iter().all(|&b| b == 0) {
+            let es = a.layer_emiss(layer as u16);
+            let emode = if a.mask_animations[1]
+                .iter()
+                .any(|a| usize::from(a.layer) == layer)
+            {
+                2
+            } else if es.iter().all(|&b| b == 0) {
                 0u32
             } else if es.iter().all(|&b| b == 255) {
                 1u32
             } else {
                 2u32
             };
-            let fluid_top = a.layer_names[layer].ends_with("fluid/water/still")
-                || a.layer_names[layer].ends_with("fluid/lava/still");
-            *flag = cmode | (emode << 2) | (u32::from(fluid_top) << 4);
+            let fluid = a.layer_names[layer]
+                .strip_prefix("minecraft:block/fluid/")
+                .is_some_and(|path| {
+                    matches!(
+                        path.split_once('/'),
+                        Some(("water" | "lava" | "acid", "still" | "flowing"))
+                    )
+                });
+            // Terrain vertex input: modes, fluid marker, then two 13-bit native dimensions.
+            let [w, h] = sizes[layer];
+            ensure!(w <= 8192 && h <= 8192, "sprite too large for terrain flags");
+            *flag =
+                cmode | (emode << 2) | (u32::from(fluid) << 4) | ((w - 1) << 5) | ((h - 1) << 18);
         }
         // BlockModelWireRedstone colours the whole dust texture (setColorOpaque3f).
         for name in [
@@ -819,7 +971,11 @@ impl AtlasGpu {
             "entity skins",
             &skin_set.images.iter().collect::<Vec<_>>(),
         );
-        let (misc, painting_layers) = misc::build(d, q, assets);
+        let (misc, map_base, painting_layers) = misc::build(d, q, assets);
+        ensure!(
+            map_base + 3 < misc.texture().depth_or_array_layers(),
+            "misc array cannot fit held map layers"
+        );
         let backdrop = gui
             .load_title_background(0)
             .ok()
@@ -875,10 +1031,18 @@ impl AtlasGpu {
                     }),
             ),
             misc,
+            map_base,
+            map_flag_colors: assets
+                .color_palette("misc/colors_flag.png")
+                .unwrap_or([[255; 4]; 16]),
+            blank_map: icon_layers.get("map_blank").copied(),
             painting_layers,
             atlas_texture: tex,
             mask_textures,
-            terrain_pixels: base[..a.rgba_bytes.len()].to_vec(),
+            terrain_pixels: tiles,
+            mask_sizes,
+            sizes,
+            animated_masks: Default::default(),
             mipmaps: (0, true),
             animated_layers: Default::default(),
             sprite_sizes,
@@ -908,6 +1072,28 @@ impl AtlasGpu {
         effects: &crate::FrameEffects,
         config: &crate::RendererConfig,
     ) {
+        if frame.show_hand
+            && let Some(page) = &effects.held_map
+        {
+            let rgba = crate::overlay::map_pixels(page);
+            q.write_texture(
+                TexelCopyTextureInfo {
+                    origin: Origin3d {
+                        x: 0,
+                        y: 0,
+                        z: self.map_base + 3,
+                    },
+                    ..self.misc.texture().as_image_copy()
+                },
+                &rgba,
+                TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(128 * 4),
+                    rows_per_image: Some(128),
+                },
+                extent(128, 128, 1),
+            );
+        }
         let dimension = usize::from(effects.dimension == crate::Dimension::Nether);
         let mode = lightmap_mode(
             frame,
@@ -1209,6 +1395,11 @@ mod tests {
 
     #[test]
     fn terrain_mip_and_transparent_bleed() {
+        let mut expanded = Vec::new();
+        let hd: Vec<_> = (0..32 * 32).map(|i| (i % 32) as u8).collect();
+        super::expand(&mut expanded, &hd, [32, 32], 64, 1);
+        assert_eq!(&expanded[60..64], &[30, 30, 31, 31]);
+        assert_eq!(&expanded[..64], &expanded[64..128]);
         {
             let tile = [
                 [255, 0, 0, 255],
@@ -1217,11 +1408,11 @@ mod tests {
                 [0, 0, 255, 255],
             ];
             assert_eq!(
-                downsample(tile.as_flattened(), 2, false, blend_texels),
+                downsample(tile.as_flattened(), [2, 2], false, blend_texels),
                 tile[0]
             );
             assert_eq!(
-                downsample(tile.as_flattened(), 2, true, blend_texels),
+                downsample(tile.as_flattened(), [2, 2], true, blend_texels),
                 [50, 0, 204, 159],
             );
         }
@@ -1229,7 +1420,7 @@ mod tests {
             let mut tiles = [[0; 1024]; 2];
             tiles[0][4..8].copy_from_slice(&[0, 255, 0, 255]);
             tiles[0][64..68].copy_from_slice(&[255, 0, 0, 255]);
-            fill_transparent_rgb(tiles.as_flattened_mut(), 1);
+            fill_transparent_rgb(tiles.as_flattened_mut(), [16, 16], 1);
             assert_eq!(&tiles[0][..4], &[255, 0, 0, 0]);
             assert_eq!(&tiles[0][8..12], &[0; 4]);
             assert_eq!(tiles[1], [0; 1024]);

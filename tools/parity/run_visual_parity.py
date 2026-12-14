@@ -104,6 +104,7 @@ def collect_prism_classpath(jar: Path, prism_root: Path, instance_dir: Path) -> 
                 continue
             if "natives-" in n and not (
                 n.endswith(f"natives-{host_os}.jar") or n.endswith(f"natives-{host_os}-x86_64.jar")
+                or n.endswith(f"natives-{host_os}-3.3.3.jar")
             ):
                 continue
             add_jar(p)

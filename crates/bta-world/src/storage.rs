@@ -390,6 +390,10 @@ pub struct WorldStorage {
     pub(crate) dimension: DimensionData,
 }
 impl WorldStorage {
+    pub(crate) fn map_directory(&self) -> PathBuf {
+        self.root.join("data")
+    }
+
     pub fn open(path: impl AsRef<Path>) -> io::Result<Self> {
         Self::open_dimension(path, 0)
     }

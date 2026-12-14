@@ -157,9 +157,12 @@ pub enum ArmorMaterial {
     Gold,
     Diamond,
     Steel,
+    Quiver,
+    GoldenQuiver,
+    IceSkates,
 }
 impl ArmorMaterial {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const STANDARD: [Self; 6] = [
         Self::Leather,
         Self::Chain,
         Self::Iron,
@@ -175,6 +178,9 @@ impl ArmorMaterial {
             Self::Gold => "gold",
             Self::Diamond => "diamond",
             Self::Steel => "steel",
+            Self::Quiver => "quiver",
+            Self::GoldenQuiver => "quiver_golden",
+            Self::IceSkates => "skates",
         }
     }
 }
@@ -301,6 +307,7 @@ pub enum EntityAppearance {
     /// `art/<motive>.png`; size in blocks; yaw picks the wall facing.
     Painting {
         motive: String,
+        border: Option<&'static str>,
         width: u8,
         height: u8,
     },
@@ -360,7 +367,10 @@ pub enum TileEntityKind {
         rotation: u8,
     },
     /// Spins a miniature of `mob` (a `bta_assets` model id such as `"pig"`).
-    MobSpawner { mob: String, rotation: f32 },
+    MobSpawner {
+        mob: String,
+        rotation: f32,
+    },
     /// BTA 8.0.1 chests are plain blocks; `lid_angle` > 0 draws an opened lid.
     Chest {
         lid_angle: f32,
@@ -372,11 +382,17 @@ pub enum TileEntityKind {
         facing: u8,
         pose: u8,
         armor: [Option<ArmorMaterial>; 4],
+        held: Option<bta_world::ItemStack>,
+    },
+    Basket {
+        level: u8,
     },
     /// BTA 8.0.1 custom 24×16 flag (`TileEntityFlag`).
     Flag {
-        facing: u8,
-        /// 24×16 palette indices (0 = transparent/white, 1..=3 = color slots).
+        yaw: f32,
+        flipped: bool,
+        short: bool,
+        /// 24×16 palette indices (0 = white, 1..=3 = color slots).
         pixels: Vec<u8>,
         palette: [[u8; 3]; 3],
     },
@@ -421,6 +437,7 @@ pub struct TileEntityRender {
 /// Environment, player and display effects sampled for a frame.
 #[derive(Clone, Debug)]
 pub struct FrameEffects {
+    pub held_map: Option<bta_world::sim::maps::HeldMap>,
     pub dimension: Dimension,
     /// Terrain mip levels requested by the player (0–4).
     pub terrain_mipmap_levels: u8,
@@ -603,6 +620,7 @@ fn java_hand_projection_underwater_and_during_death() {
 impl Default for FrameEffects {
     fn default() -> Self {
         Self {
+            held_map: None,
             dimension: Dimension::Overworld,
             terrain_mipmap_levels: 0,
             terrain_mipmap_smooth: true,

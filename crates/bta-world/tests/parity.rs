@@ -1,7 +1,18 @@
 use bta_world::{WorldGenerator, WorldType};
 use std::{path::PathBuf, process::Command};
 fn oracle_jar() -> PathBuf {
-    std::env::var_os("BTA_JAR").map(PathBuf::from).unwrap_or_else(||PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/share/PrismLauncher/libraries/net/betterthanadventure/bta-client/v8.0.1/bta-client-v8.0.1-client.jar"))
+    let jar = std::env::var_os("BTA_JAR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            let data = if cfg!(windows) {
+                PathBuf::from(std::env::var_os("APPDATA").unwrap())
+            } else {
+                PathBuf::from(std::env::var_os("HOME").unwrap()).join(".local/share")
+            };
+            data.join("PrismLauncher/libraries/net/betterthanadventure/bta-client/v8.0.1/bta-client-v8.0.1-client.jar")
+        });
+    // Not `canonicalize`: Java cannot load a class path in Windows' verbatim `\\?\` form.
+    std::path::absolute(jar).unwrap()
 }
 fn jar_present() -> bool {
     let jar = oracle_jar();
@@ -239,7 +250,7 @@ fn compiled_world_oracle_classes() -> &'static PathBuf {
             std::env::temp_dir().join(format!("bta-world-oracle-classes-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&out);
         std::fs::create_dir_all(&out).unwrap();
-        let jar = oracle_jar().canonicalize().unwrap();
+        let jar = oracle_jar();
         let output = Command::new("javac")
             .arg("-cp")
             .arg(&jar)
@@ -271,7 +282,7 @@ fn live_oracle(cases: &[Vec<String>]) -> Vec<u8> {
         RUN.fetch_add(1, Ordering::Relaxed)
     ));
     std::fs::create_dir(&dir).unwrap();
-    let jar = oracle_jar().canonicalize().unwrap();
+    let jar = oracle_jar();
     let mut cmd = Command::new("java");
     let world_oracle = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/WorldOracle.java");
     cmd.current_dir(&dir)
@@ -279,7 +290,9 @@ fn live_oracle(cases: &[Vec<String>]) -> Vec<u8> {
         .env_remove("WAYLAND_DISPLAY")
         // The parallel JVMs exchange binary records on stdout. HotSpot writes
         // perf-data lock warnings there even when Java logging uses stderr.
-        .arg("-XX:-UsePerfData");
+        .arg("-XX:-UsePerfData")
+        // Windows' `println` would otherwise end lines with CRLF.
+        .arg("-Dline.separator=\n");
     if cases[0][0] == "swamp" {
         cmd.arg("-cp")
             .arg(&jar)
@@ -1237,10 +1250,17 @@ fn live_controls_tiles_scores_and_carry() {
                     sim.player = Player::new(start);
                     sim.player.set_creative(true);
                     sim.step(InputFrame {
+                        commands: vec![InputCommand::ToggleNoclip],
+                        ..Default::default()
+                    })
+                    .unwrap();
+                    // The oracle also clears the takeoff lift.
+                    sim.player.position = start;
+                    sim.player.velocity = DVec3::ZERO;
+                    sim.step(InputFrame {
                         forward: 1.,
                         jump: true,
                         commands: vec![
-                            InputCommand::ToggleNoclip,
                             InputCommand::SetFlightSpeed(num(1) as f32),
                             InputCommand::SetFlightSmoothness(num(2) as f32),
                         ],

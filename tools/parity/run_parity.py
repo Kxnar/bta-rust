@@ -21,7 +21,10 @@ else:
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "tools/parity/java/BtaOracle.java"
 OUTPUT = ROOT / "target/oracle"
-PRISM = Path.home() / ".local/share/PrismLauncher"
+if sys.platform == "win32":
+    PRISM = Path(os.environ.get("APPDATA", Path.home() / "AppData/Roaming")) / "PrismLauncher"
+else:
+    PRISM = Path.home() / ".local/share/PrismLauncher"
 DEFAULT_JAR = PRISM / "libraries/net/betterthanadventure/bta-client/v8.0.1/bta-client-v8.0.1-client.jar"
 DEFAULT_REGION = PRISM / "instances/bta.v8.0.1.mmc/minecraft/saves/New World/dimensions/0/region/r.0.2.mcr"
 DEFAULT_PROBE = ROOT / "target/debug/bta-rust"

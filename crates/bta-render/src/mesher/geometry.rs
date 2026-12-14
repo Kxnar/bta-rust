@@ -666,6 +666,19 @@ impl BlockMesh<'_> {
                 };
                 for (dir, face) in e.faces.iter().enumerate() {
                     if let Some(face) = face {
+                        // basket.json reverses X on the inner element. Normalizing
+                        // its bounds loses the inward winding. Keep each plane at
+                        // its original position but light it from inside the bowl.
+                        let (mut lo, mut hi, mut dir) = (lo, hi, dir);
+                        if self.id == BASKET && a.x > b.x {
+                            let axis = AXES[dir][0];
+                            if dir.is_multiple_of(2) {
+                                hi[axis] = lo[axis];
+                            } else {
+                                lo[axis] = hi[axis];
+                            }
+                            dir ^= 1;
+                        }
                         self.face(FaceDesc {
                             lo,
                             hi,

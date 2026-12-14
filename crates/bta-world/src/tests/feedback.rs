@@ -215,6 +215,57 @@ fn combat_death_and_item_audio_feedback() {
         assert_eq!(rng.next_int(), fresh.next_int());
     }
     {
+        // Offsets from (8.5, 8.5, 8.5) after ticks 6, 7 and 11 of a live pinned
+        // client's dead mobs: only `updateAI` and jumping stop.
+        let land = [1.4404359189558171, 1.6107967240267271, 1.9219211597997408];
+        let fly = [1.9205812252744217, 2.147728965368973, 2.869472925815675];
+        for (species, motion) in [
+            (MobSpecies::Slime, DVec3::X * 0.3),
+            (MobSpecies::Pig, DVec3::X * 0.3),
+            (MobSpecies::Zombie, DVec3::X * 0.3),
+            (MobSpecies::Spider, DVec3::X * 0.3),
+            (MobSpecies::Ghast, DVec3::Z * 0.4),
+        ] {
+            let mut sim = settled_sim();
+            load_rings(&mut sim.world);
+            sim.execute_command("/difficulty hard");
+            sim.player.position = DVec3::new(1.5, 7., 1.5);
+            let start = DVec3::splat(8.5);
+            let kind = WorldEntityKind::Mob(species);
+            let id = sim.entities.spawn_extended(kind, start, motion);
+            let data = sim.entities.data_mut(id).unwrap();
+            data.insert("Health".into(), bta_core::nbt::NbtTag::Short(0));
+            if species == MobSpecies::Slime {
+                data.insert("Size".into(), bta_core::nbt::NbtTag::Int(0));
+            }
+            let mut offsets = Vec::new();
+            for _ in 0..20 {
+                sim.step(InputFrame::default()).unwrap();
+                let mob = sim.extended_entities().find(|e| e.pose.id == id).unwrap();
+                offsets.push(mob.pose.position - start);
+            }
+            sim.step(InputFrame::default()).unwrap();
+            assert!(
+                sim.extended_entities().all(|e| e.pose.id != id),
+                "{species:?}"
+            );
+            for (i, tick) in [5, 6, 10].into_iter().enumerate() {
+                let want = if species == MobSpecies::Ghast {
+                    DVec3::Z * fly[i]
+                } else {
+                    let y = if tick == 5 {
+                        7.354893350656 - 8.5
+                    } else {
+                        -1.5
+                    };
+                    DVec3::new(land[i], y, 0.)
+                };
+                let off = (offsets[tick] - want).abs().max_element();
+                assert!(off < 1e-6, "{species:?} {tick}: {} {want}", offsets[tick]);
+            }
+        }
+    }
+    {
         let mut sim = Sim::with_registry(flat(), Arc::new(registry())).unwrap();
         sim.player.position = DVec3::new(3.5, 12., 3.5);
         sim.player.velocity = DVec3::new(0., -0.5, 0.);

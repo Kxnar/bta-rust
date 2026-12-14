@@ -32,9 +32,10 @@ pub(crate) struct Pipelines {
     pub(crate) overlay_add: RenderPipeline,
     /// Multiplicative block-breaking cracks.
     pub(crate) overlay_mul: RenderPipeline,
-    /// Translucent entity parts (slime jelly).
+    /// Slimes: blended, with depth writes as in `MobRenderer.render`.
     pub(crate) entity_blend: RenderPipeline,
     pub(crate) entity_charged: RenderPipeline,
+    pub(crate) spider_eyes: RenderPipeline,
     pub(crate) entity_tint: RenderPipeline,
 }
 #[derive(Clone, Copy)]
@@ -443,6 +444,17 @@ impl Pipelines {
                 tri,
                 model_layout.clone(),
             ),
+            spider_eyes: make(
+                &overlay,
+                "entity_vs",
+                "spider_eyes_fs",
+                PipelineSpec {
+                    depth_write: true,
+                    ..alpha
+                },
+                tri,
+                model_layout.clone(),
+            ),
             entity_tint: make(
                 &overlay,
                 "entity_vs",
@@ -458,7 +470,10 @@ impl Pipelines {
                 &overlay,
                 "entity_vs",
                 "overlay_blend_fs",
-                alpha,
+                PipelineSpec {
+                    depth_write: true,
+                    ..alpha
+                },
                 tri,
                 model_layout,
             ),

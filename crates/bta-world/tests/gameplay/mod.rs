@@ -22,12 +22,12 @@ fn stack(s: &str) -> Option<ItemStack> {
     })
 }
 fn registry() -> RegistryBundle {
-    let cmd = Command::new("python3")
+    let cmd = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/machine_registry.py"
         ))
-        .arg(oracle_jar().canonicalize().unwrap())
+        .arg(oracle_jar())
         .output()
         .unwrap();
     assert!(

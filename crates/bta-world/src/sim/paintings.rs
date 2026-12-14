@@ -112,6 +112,29 @@ pub(crate) fn painting_normal(dir: u8) -> DVec3 {
     }
 }
 
+/// EntityPainting.addBorder registrations (item, metadata, texture stem).
+pub const PAINTING_BORDERS: [(u16, i16, &str); 9] = [
+    (16393, 0, "border_iron"),
+    (16394, 0, "border_gold"),
+    (16498, 0, "border_steel"),
+    (16479, 4, "border_lapis"),
+    (DIAMOND, 0, "border_diamond"),
+    (DUST_REDSTONE, 0, "border_redstone"),
+    (16513, 0, "border_olivine"),
+    (16512, 0, "border_quartz"),
+    (16555, 0, "border_rubyglass"),
+];
+
+fn border_texture(stack: ItemStack) -> Option<&'static str> {
+    PAINTING_BORDERS
+        .into_iter()
+        .find_map(|(id, meta, name)| (stack.id == id && stack.meta == meta).then_some(name))
+}
+
+pub fn painting_border_texture(data: &Compound) -> Option<&'static str> {
+    painting_border(data).and_then(border_texture)
+}
+
 pub(crate) fn painting_border(data: &Compound) -> Option<ItemStack> {
     if data.get("itemExists") != Some(&Tag::Byte(1)) {
         return None;
@@ -190,15 +213,7 @@ impl Sim {
 
     pub(super) fn use_painting(&mut self, id: u64) -> bool {
         let held = self.inventory.held();
-        if held.is_some_and(|stack| {
-            !matches!(
-                (stack.id, stack.meta),
-                (
-                    16393 | 16394 | 16498 | DIAMOND | DUST_REDSTONE | 16512 | 16513 | 16555,
-                    0
-                ) | (16479, 4)
-            )
-        }) {
+        if held.is_some_and(|stack| border_texture(stack).is_none()) {
             return false;
         }
         let Some(data) = self.entities.data_mut(id) else {
@@ -265,6 +280,19 @@ mod tests {
 
     #[test]
     fn painting_support_and_border_replacement() {
+        let mut data = Compound::new();
+        data.insert("itemExists".into(), Tag::Byte(1));
+        for (id, meta, name) in PAINTING_BORDERS {
+            data.insert("itemID".into(), Tag::Int(id.into()));
+            data.insert("itemMeta".into(), Tag::Int(meta.into()));
+            assert_eq!(painting_border_texture(&data), Some(name));
+        }
+        data.insert("itemID".into(), Tag::Int(16479));
+        assert_eq!(painting_border_texture(&data), None);
+        data.insert("itemMeta".into(), Tag::Int(260));
+        assert_eq!(painting_border_texture(&data), Some("border_lapis"));
+        data.insert("itemExists".into(), Tag::Byte(0));
+        assert_eq!(painting_border_texture(&data), None);
         {
             let (mut sim, wall, _) = fixture();
             sim.world.set_block(wall, AIR, 0);

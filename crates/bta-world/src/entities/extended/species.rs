@@ -258,6 +258,8 @@ impl Entities {
         }
         match kind {
             WorldEntityKind::Mob(MobSpecies::Slime) => {
+                // `MobSlime.jumpDelay` starts at 20, also after a load.
+                e.wander = 20;
                 let size = [1, 2, 4][e.rng.next_int_bounded(3) as usize];
                 e.original.insert("Size".into(), Tag::Int(size - 1));
                 e.original

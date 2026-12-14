@@ -593,8 +593,8 @@ fn check_parity_assets(assets: &PreparedAssets) {
 
     // Block masks.
     let atlas = &assets.atlas;
-    assert_eq!(atlas.cmask_bytes.len(), atlas.layers as usize * 256);
-    assert_eq!(atlas.emiss_bytes.len(), atlas.layers as usize * 256);
+    assert_eq!(atlas.cmask_bytes.len(), atlas.rgba_bytes.len() / 4);
+    assert_eq!(atlas.emiss_bytes.len(), atlas.rgba_bytes.len() / 4);
     assert!(
         atlas
             .layer_names
@@ -602,6 +602,25 @@ fn check_parity_assets(assets: &PreparedAssets) {
             .all(|n| !n.ends_with(".cmask") && !n.ends_with(".emiss")),
         "mask PNGs must not be atlas layers"
     );
+    let acid = atlas.layer("block/fluid/acid/flowing");
+    let sprite = atlas.sprites[usize::from(acid)];
+    assert_eq!((sprite.width, sprite.height), (32, 32));
+    let strip = assets.load_texture("block/fluid/acid/flowing.png").unwrap();
+    let anim = atlas.animations.iter().find(|a| a.layer == acid).unwrap();
+    assert_eq!((anim.frame_count, anim.frame_time), (8, 7));
+    assert_eq!(anim.frames_rgba, strip.rgba);
+    assert_eq!(atlas.layer_rgba(acid), &strip.rgba[..32 * 32 * 4]);
+    let glow = atlas.mask_animations[1]
+        .iter()
+        .find(|a| a.layer == acid)
+        .unwrap();
+    assert_eq!(glow.frame_count, 8);
+    for frame in glow.frames_rgba.as_chunks::<4096>().0 {
+        assert_eq!(
+            bta_assets::atlas::mask_plane(frame),
+            atlas.layer_emiss(acid)
+        );
+    }
     let side = atlas.layer("minecraft:block/grass/side");
     assert_ne!(side, 0);
     let m = atlas.layer_cmask(side);

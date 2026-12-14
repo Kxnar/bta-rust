@@ -343,10 +343,15 @@ impl BtaRenderer {
             }
         }
     }
-    /// Charged creepers add light to whatever is behind them, so they follow the sky.
-    pub(super) fn draw_charged(&self, pass: &mut RenderPass) {
+    /// Slimes and charged creepers blend with whatever is behind them, so they follow the
+    /// sky. Java draws entities before water.
+    pub(super) fn draw_blended_entities(&self, pass: &mut RenderPass) {
+        self.models
+            .draw(pass, &self.pipes.entity_blend, Group::Translucent);
         self.models
             .draw(pass, &self.pipes.entity_charged, Group::Charged);
+        self.models
+            .draw(pass, &self.pipes.spider_eyes, Group::SpiderEyes);
         self.models.draw(pass, &self.pipes.entity_tint, Group::Tint);
     }
     pub(super) fn draw_block_overlays(
@@ -454,8 +459,6 @@ impl BtaRenderer {
         pass: &mut RenderPass,
         ranges: &overlay::OverlayRanges,
     ) {
-        self.models
-            .draw(pass, &self.pipes.entity_blend, Group::Translucent);
         pass.set_vertex_buffer(0, self.overlay.buf.slice(..));
         if !ranges.blend.is_empty() {
             pass.set_pipeline(&self.pipes.overlay_blend);

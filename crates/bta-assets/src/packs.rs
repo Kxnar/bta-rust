@@ -1139,12 +1139,13 @@ mod tests {
                     .animations
             };
             let mut strip = Vec::new();
-            image::RgbaImage::from_fn(16, 32, |_, y| image::Rgba([y as u8, 0, 0, 255]))
-                .write_to(
-                    &mut std::io::Cursor::new(&mut strip),
-                    image::ImageFormat::Png,
-                )
-                .unwrap();
+            let hd =
+                image::RgbaImage::from_fn(64, 128, |x, y| image::Rgba([y as u8, x as u8, 0, 255]));
+            hd.write_to(
+                &mut std::io::Cursor::new(&mut strip),
+                image::ImageFormat::Png,
+            )
+            .unwrap();
             for pack in [&lower, &higher] {
                 write(pack, "pack.txt", b"Synthetic pack");
             }
@@ -1164,7 +1165,9 @@ mod tests {
             let selected = select_packs(&found, &["lower".into(), "higher".into()]);
             assert_eq!(selected.len(), 2);
             let overlay = overlay_cache(&base, &selected).unwrap();
-            assert_eq!(animations(&overlay)[0].frame_time, 3);
+            let animation = animations(&overlay).remove(0);
+            assert_eq!(animation.frame_time, 3);
+            assert_eq!(animation.frames_rgba, *hd.as_raw());
             assert_eq!(
                 std::fs::read(overlay.join(meta(standalone))).unwrap(),
                 b"built-in standalone metadata"
@@ -1183,7 +1186,7 @@ mod tests {
             let atlas: crate::atlas::BlockTextureArray =
                 crate::read_bin(&overlay.join(paths::ATLAS_BIN)).unwrap();
             let pixels = atlas.layer_rgba(atlas.layer("block/test"));
-            assert_eq!(pixels[pixels.len() - 4], 30);
+            assert_eq!(pixels, hd.as_raw());
             let _ = std::fs::remove_dir_all(root);
         }
         {

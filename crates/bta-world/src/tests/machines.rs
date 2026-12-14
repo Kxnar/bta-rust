@@ -2,6 +2,14 @@ use super::*;
 
 #[test]
 fn basket_storage_pickup_and_discharge() {
+    let blocks = flat().blocks;
+    for (count, level) in [(0, 0), (1, 1), (172, 1), (173, 2), (1728, 10), (1750, 10)] {
+        let tile = crate::containers::Container::Basket {
+            items: [((STONE, 0), count)].into(),
+        }
+        .encode(p(4, 7, 6), None);
+        assert_eq!(crate::containers::basket_fill_level(&tile, &blocks), level);
+    }
     // MECH-13/14: the loop guard sees real contents, importItemStack uses
     // cached fill, and only the last eligible candidate controls refresh.
     for (initial, count, last, total, cached) in [

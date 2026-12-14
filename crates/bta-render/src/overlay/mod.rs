@@ -7,15 +7,15 @@ use crate::{
     effects::{EntityAppearance, FrameEffects, TileEntityKind},
     mesh::{AXES, CORNERS, TRI},
 };
-use blocks::{block_entities, cracks, flags_tile_entities, paintings, push_wire_box, sign_text};
+use blocks::{block_entities, cracks, paintings, push_wire_box, sign_text};
 use bta_assets::PreparedAssets;
 use bta_world::BlockPos;
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec3};
-pub(crate) use hand::hand_pose;
 use hand::held_item;
+pub(crate) use hand::{hand_pose, map_arm, map_pixels};
 use std::f32::consts::PI;
-use world::{bobbers_and_cannonballs, fireflies, push_solid_box, shadows};
+use world::{bobbers_and_cannonballs, fireflies, shadows};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -33,6 +33,8 @@ pub(crate) mod flags {
     pub(crate) const FONT: u32 = 16;
     pub(crate) const SOLID: u32 = 64;
     pub(crate) const NO_FOG: u32 = 128;
+    pub(crate) const BASKET_FILL: u32 = 1 << 24;
+    pub(crate) const FLAG_CLOTH: u32 = 1 << 25;
     /// Packed light in bits 8..16 and full face brightness in bits 16..24.
     pub(crate) fn lit(light: u8) -> u32 {
         (u32::from(light) << 8) | (255 << 16)
@@ -177,6 +179,82 @@ pub(crate) fn block_display_matrix(
 #[cfg(test)]
 #[test]
 fn pack_block_display_uses_pinned_hand_transforms() {
+    // The first painted texel is next to the pole on the north face. Mirroring
+    // the south UVs keeps it there when seen from behind.
+    for (eye, flipped, first_x) in [
+        (Vec3::Z, false, 0.5625),
+        (Vec3::Z, true, 0.5625),
+        (-Vec3::Z, false, 2.0625),
+        (-Vec3::Z, true, 0.5625),
+    ] {
+        let mut effects = FrameEffects::default();
+        let mut vertices = Vec::new();
+        for (yaw, short, shade) in [(0., false, 200), (90., true, 148)] {
+            effects.tile_entities.clear();
+            effects.tile_entities.push(crate::TileEntityRender {
+                pos: BlockPos { x: 0, y: 0, z: 0 },
+                kind: TileEntityKind::Flag {
+                    yaw,
+                    flipped,
+                    short,
+                    pixels: (0..384).map(|i| (i % 4) as u8).collect(),
+                    palette: [[1, 2, 3], [4, 5, 6], [7, 8, 9]],
+                },
+            });
+            vertices.clear();
+            blocks::flags_tile_entities(&mut vertices, &effects, eye, &|_| 0x42);
+            let (pole, cloth) = vertices.split_at(if short { 36 } else { 72 });
+            assert!(pole.iter().all(|v| v.layer == misc::FLAG_POLE));
+            assert_eq!(pole[0].p[1], if short { 1.125 } else { 0. });
+            assert_eq!(pole[0].flags >> 16, 128);
+            assert_eq!(pole[6].flags >> 16, 255);
+            assert_eq!(pole[12].flags >> 16, 200);
+            assert_eq!(pole[24].flags >> 16, 148);
+            assert_eq!(cloth.len(), 64 * 6);
+            if !short {
+                assert_eq!(cloth[0].p[0], first_x);
+            }
+            for row in cloth.as_chunks::<24>().0 {
+                for (slot, quad) in row.as_chunks::<6>().0.iter().enumerate() {
+                    assert_eq!(quad[0].layer >> 8, 0x111111 << slot);
+                    assert_eq!(quad[0].layer & 255, misc::FLAG_CLOTH);
+                    assert_eq!(
+                        quad[0].flags,
+                        flags::FLAG_CLOTH | flags::MISC | 0x4200 | shade << 16
+                    );
+                }
+                assert_eq!(row[6].color, [1, 2, 3, 255]);
+            }
+        }
+    }
+    if let Some(cache) = bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root()) {
+        let assets = PreparedAssets::load(&cache).unwrap();
+        let mut effects = FrameEffects::default();
+        let pos = BlockPos { x: 0, y: 0, z: 0 };
+        effects.tile_entities.push(crate::TileEntityRender {
+            pos,
+            kind: TileEntityKind::Basket { level: 3 },
+        });
+        let mut vertices = Vec::new();
+        effects.tile_entities.push(crate::TileEntityRender {
+            pos,
+            kind: TileEntityKind::Basket { level: 0 },
+        });
+        blocks::basket_fills(&mut vertices, &effects, &assets, |_| [(0xf2, 175); 4]);
+        assert_eq!(vertices.len(), 6);
+        let fill = assets.atlas.layer("minecraft:block/basket/fill");
+        assert_ne!(fill, 0);
+        assert_eq!(
+            vertices
+                .iter()
+                .filter(|v| v.layer == u32::from(fill)
+                    && v.p[1] == 0.25
+                    && v.flags == flags::BASKET_FILL
+                    && v.color == [34, 255, 175, 255])
+                .count(),
+            6
+        );
+    }
     // PICK-09/11: zoom retains outlines. A lower slab supports only the
     // lower edge on its walls, the entire bottom and none of the top.
     {
@@ -325,7 +403,7 @@ fn item(
     } else if let Some(bits) = atlas.icon_pixels.get(layer as usize) {
         let basis = if hand {
             // ItemModelStandard.DEFAULT_ITEM_FIRST_PERSON_RIGHT_HAND &
-            // ItemModelDispatcher.HANDHELD_FIRST_PERSON_RIGHT_HAND (rods use Ry(+90°)).
+            // ItemModelDispatcher.HANDHELD_FIRST_PERSON_RIGHT_HAND (rods use Ry(+90Â°)).
             let is_rod = id.is_some_and(|id| {
                 assets
                     .registry
@@ -417,6 +495,22 @@ fn third_person_item(id: u16, left_handed: bool) -> Mat4 {
     }
 }
 
+fn equipment_display(assets: &PreparedAssets, id: u16, meta: i16, left_handed: bool) -> Mat4 {
+    if let Some(visual) = assets.item_block_visual(id, meta) {
+        let context = if left_handed {
+            "thirdperson_lefthand"
+        } else {
+            "thirdperson_righthand"
+        };
+        let pose = assets
+            .pack_block_display(visual, context)
+            .unwrap_or_else(|| assets.third_person_block(block_of(assets, id), left_handed));
+        block_display_matrix(pose, left_handed)
+    } else {
+        third_person_item(id, left_handed)
+    }
+}
+
 /// `MobRendererBiped.renderAdditional` and `MobRendererPlayer.drawHeldObject`.
 fn held_in_third_person(
     cache: &mut ItemMeshes,
@@ -448,20 +542,7 @@ fn held_in_third_person(
     else {
         return;
     };
-    let display =
-        if let Some(visual) = assets.item_block_visual(id, i16::from(world.held_item_meta)) {
-            let context = if left_handed {
-                "thirdperson_lefthand"
-            } else {
-                "thirdperson_righthand"
-            };
-            let pose = assets
-                .pack_block_display(visual, context)
-                .unwrap_or_else(|| assets.third_person_block(block_of(assets, id), left_handed));
-            block_display_matrix(pose, left_handed)
-        } else {
-            third_person_item(id, left_handed)
-        };
+    let display = equipment_display(assets, id, i16::from(world.held_item_meta), left_handed);
     let layer = atlas
         .stack_layers
         .get(&(id, i16::from(world.held_item_meta)))
@@ -479,7 +560,7 @@ fn held_in_third_person(
             light,
             hand: false,
             tint: [255; 4],
-            normal_xform: None,
+            normal_xform: Some(Mat4::IDENTITY),
             nocked: world.nocked_arrow,
         },
     );
@@ -747,14 +828,55 @@ pub(crate) fn build(
                     layer,
                     meta: 0,
                     base: hand * third_person_item(id, false),
-                    light: sample_light(e.position.as_vec3() + Vec3::Y * 0.5),
+                    light: crate::entities_gpu::entity_light(ctx, e, sample_light),
                     hand: false,
                     tint: [255; 4],
-                    normal_xform: None,
+                    normal_xform: Some(Mat4::IDENTITY),
                     nocked: e.nocked.then_some(ARROW),
                 },
             );
         }
+    }
+    for te in &effects.tile_entities {
+        let TileEntityKind::Statue {
+            material,
+            facing,
+            pose,
+            held: Some(stack),
+            ..
+        } = &te.kind
+        else {
+            continue;
+        };
+        let p = Vec3::new(te.pos.x as f32, te.pos.y as f32, te.pos.z as f32);
+        let Some(hand) =
+            crate::entities_gpu::statue_item_attachment(assets, p, material, *facing, *pose)
+        else {
+            continue;
+        };
+        let layer = atlas
+            .stack_layers
+            .get(&(stack.id, stack.meta))
+            .or_else(|| atlas.item_layers.get(&stack.id))
+            .copied()
+            .unwrap_or(0);
+        item(
+            cache,
+            out,
+            ctx,
+            atlas,
+            ItemDraw {
+                id: Some(stack.id),
+                layer,
+                meta: stack.meta as u8,
+                base: hand * equipment_display(assets, stack.id, stack.meta, false),
+                light: sample_light(p),
+                hand: false,
+                tint: [255; 4],
+                normal_xform: Some(Mat4::IDENTITY),
+                nocked: None,
+            },
+        );
     }
     if let Some(player) = &effects.third_person_player {
         held_in_third_person(cache, out, ctx, atlas, player, sample_light);
@@ -762,8 +884,17 @@ pub(crate) fn build(
     let mut flashes = Vec::new();
     block_entities(cache, out, &mut flashes, ctx, sample_light);
     bobbers_and_cannonballs(out, ctx, sample_light);
+    // Canvas and alpha-tested frames both write depth before translucent water.
     paintings(out, ctx, atlas, sample_light);
-    flags_tile_entities(out, effects, sample_light);
+    blocks::basket_fills(out, effects, assets, |pos| {
+        if let Some(source) = world.source {
+            crate::mesher::basket_fill_lighting(source, pos, ctx.smooth_lighting, ctx.leaf_shadow)
+        } else {
+            let center = Vec3::new(pos.x as f32, pos.y as f32, pos.z as f32) + Vec3::splat(0.5);
+            [(sample_light(center), 255); 4]
+        }
+    });
+    blocks::flags_tile_entities(out, effects, eye, sample_light);
     sign_text(out, effects, assets, ctx.font, sample_light);
     let hand_start = out.len() as u32;
     if effects.photo_ortho.is_none() {

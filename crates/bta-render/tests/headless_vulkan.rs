@@ -1677,3 +1677,130 @@ fn vulkan_scene_doors_and_capes() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "disposable save and headless Vulkan map comparison"]
+fn held_map_pages() -> Result<()> {
+    use bta_world::{InputFrame, ItemStack, Sim, sim::maps::MAP};
+    let assets = Arc::new(PreparedAssets::load_default()?);
+    let mut renderer = BtaRenderer::new_headless(
+        assets,
+        RendererConfig {
+            width: 640,
+            height: 480,
+            ..Default::default()
+        },
+    )?;
+    let temp = TempSave(std::env::temp_dir().join(format!("bta-map-{}", std::process::id())));
+    fs::create_dir(&temp.0)?;
+    let dir = temp.0.join("flat");
+    let mut world = World::create_new(&dir, "Maps", 7, WorldType::Flat)?;
+    // Match the pinned visual oracle's 9x9 loaded flat region.
+    world.ensure_chunks((-4..=4).flat_map(|x| (-4..=4).map(move |z| ChunkPos { x, z })))?;
+    let mut sim = Sim::new(world)?;
+    sim.player.position = DVec3::new(0.5, 72., 0.5);
+    sim.player.yaw = 0.;
+    sim.player.pitch = 90.;
+    let slot = sim.inventory.active_slot_index();
+    sim.inventory.slots[slot] = Some(ItemStack::new(MAP, 1));
+    let mut capture = |sim: &Sim, name: &str, left: bool, sleeves: [bool; 2]| -> Result<Vec<u8>> {
+        let mut frame = Frame::default();
+        frame.camera.forward =
+            bta_world::physics::camera_direction(sim.player.yaw, sim.player.pitch).as_vec3();
+        frame.effects.preview_player = Some(bta_render::PlayerModel {
+            head_yaw: sim.player.yaw,
+            ..Default::default()
+        });
+        frame.camera.camera_pos = DVec3::new(0.5, 72., 0.5);
+        frame.world.source = Some(&sim.world);
+        frame.world.season.time = 6000;
+        frame.world.show_hand = true;
+        frame.world.equip_progress = 1.;
+        frame.world.held_item_id = sim.inventory.held().map(|s| s.id);
+        frame.effects.held_map = sim.held_map();
+        frame.effects.player_skin.left_handed = left;
+        frame.effects.player_skin.sleeve_left = sleeves[0];
+        frame.effects.player_skin.sleeve_right = sleeves[1];
+        renderer.render_frame(&frame, &UiDrawList::new())?;
+        if let Some(out) = std::env::var_os("BTA_MAP_CAPTURE") {
+            renderer.capture_screenshot_png(&PathBuf::from(out).join(format!("{name}.png")))?;
+        }
+        Ok(renderer.capture_offscreen_rgba()?.2)
+    };
+    assert!(sim.held_map().is_none());
+    let blank = capture(&sim, "blank", false, [true; 2])?;
+    let paper = (400 * 640 + 590) * 4;
+    assert_eq!(&blank[paper..paper + 3], &[124, 124, 87]);
+    let click = InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    };
+    sim.step(click.clone())?;
+    assert_eq!(sim.inventory.held().unwrap().meta, 0);
+    for _ in 0..7 {
+        sim.step(InputFrame::default())?;
+    }
+    let page = sim.held_map().context("initialized page")?;
+    for (i, &pixel) in page.colors.iter().enumerate() {
+        let (x, z) = (i % 128, i / 128);
+        let grass = (56..=73).contains(&x) && (57..=73).contains(&z);
+        assert_eq!(pixel, if grass { 5 } else { 0 }, "pixel {x},{z}");
+    }
+    let filled = capture(&sim, "filled", false, [true; 2])?;
+    assert!(differing_pixels(&blank, &filled) > 10000);
+    assert_eq!(
+        differing_pixels(&filled, &capture(&sim, "left", true, [true; 2])?),
+        0
+    );
+    for (name, sleeves) in [("no-left", [false, true]), ("no-right", [true, false])] {
+        let other = capture(&sim, name, false, sleeves)?;
+        // The stock Steve skin has transparent sleeves, as in the JVM captures.
+        assert_eq!(differing_pixels(&filled, &other), 0, "{name}");
+    }
+    // Pinned client framebuffer samples from the parchment and grass, away
+    // from the marker and HUD. Allow one byte of packed shade quantization.
+    for (yaw, pitch, paper, grass) in [
+        (0., 90., [168, 149, 117], [85, 120, 38]),
+        (90., 90., [124, 110, 87], [63, 89, 28]),
+        (180., 90., [168, 149, 117], [85, 120, 38]),
+        (270., 90., [124, 110, 87], [63, 89, 28]),
+        (45., 45., [214, 190, 150], [109, 153, 48]),
+    ] {
+        sim.player.yaw = yaw;
+        sim.player.pitch = pitch;
+        let image = capture(&sim, &format!("angle-{yaw}"), false, [true; 2])?;
+        for (x, y, rgb) in [(200, 200, paper), (305, 210, grass)] {
+            let start = (y * 640 + x) * 4;
+            let actual = &image[start..start + 3];
+            assert!(
+                actual.iter().zip(rgb).all(|(a, b)| a.abs_diff(b) <= 1),
+                "yaw {yaw}, ({x},{y}) {actual:?} vs {rgb:?}"
+            );
+        }
+    }
+    sim.step(click)?;
+    assert_ne!(page.colors, sim.held_map().unwrap().colors);
+    let colors = sim.held_map().unwrap().colors;
+    sim.save_dirty_chunks()?;
+    drop(sim);
+    for s in 0..5 {
+        assert!(dir.join(format!("data/map_0_scale_{s}.dat")).is_file());
+    }
+    let mut sim = Sim::new(World::open_save_dir(&dir)?)?;
+    assert_eq!(sim.held_map().context("reload")?.colors, colors);
+    sim.inventory.slots[slot] = Some(ItemStack::new(MAP, 2));
+    sim.step(InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    })?;
+    assert!(sim.held_map().is_none());
+    assert_eq!(sim.inventory.held().unwrap().count, 1);
+    assert!(
+        sim.inventory
+            .slots
+            .iter()
+            .flatten()
+            .any(|s| s.id == MAP && s.meta == 1 && s.data.get().contains_key("initialized"))
+    );
+    Ok(())
+}

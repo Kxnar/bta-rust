@@ -67,6 +67,55 @@ fn is_statue(id: u16) -> bool {
     )
 }
 
+// TileEntityFlag.sway is transient. Track only loaded flags, including those
+// outside the camera frustum. Rendering twice at the same tick must not advance it.
+#[derive(Default)]
+struct FlagSway {
+    world: (usize, i64, i32),
+    tick: u64,
+    phases: std::collections::HashMap<BlockPos, (i32, bool)>,
+}
+
+impl FlagSway {
+    fn begin(&mut self, world: (usize, i64, i32), tick: u64) {
+        if self.world != world || tick < self.tick {
+            self.phases.clear();
+        }
+        for (sway, seen) in self.phases.values_mut() {
+            *sway = sway.wrapping_add((tick - self.tick) as i32);
+            *seen = false;
+        }
+        self.world = world;
+        self.tick = tick;
+    }
+
+    fn angle(&mut self, pos: BlockPos, partial: f32, intensity: f32) -> f32 {
+        let (sway, seen) = self.phases.entry(pos).or_insert_with(|| {
+            use std::sync::atomic::{AtomicU64, Ordering};
+            // Java Random() combines a seed uniquifier with the clock.
+            static SEED: AtomicU64 = AtomicU64::new(8682522807148012);
+            let unique = SEED
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |v| {
+                    Some(v.wrapping_mul(1181783497276652981))
+                })
+                .unwrap();
+            let mut rng = bta_core::rng::JavaRandom::new(unique as i64 ^ crate::cli::random_seed());
+            (rng.next_int_bounded(100), true)
+        });
+        *seen = true;
+        let phase = (f64::from(*sway as f32 + partial) / 1.5 % std::f64::consts::TAU) as f32;
+        (f64::from(phase).sin() * f64::from(intensity) * 2.) as f32
+    }
+
+    fn finish(&mut self) {
+        self.phases.retain(|_, (_, seen)| *seen);
+    }
+}
+
+thread_local! {
+    static FLAG_SWAY: std::cell::RefCell<FlagSway> = Default::default();
+}
+
 /// Every renderable tile entity; the chest at `open_chest` lifts its lid.
 pub(crate) fn render(
     sim: &Sim,
@@ -74,10 +123,25 @@ pub(crate) fn render(
     open_chest: Option<BlockPos>,
 ) -> Vec<TileEntityRender> {
     let t = sim.ticks as f32 + partial;
-    sim.world
+    let mut wind = None;
+    let world = (
+        std::ptr::from_ref(sim) as usize,
+        sim.world.generator.seed,
+        sim.dimension,
+    );
+    FLAG_SWAY.with_borrow_mut(|state| state.begin(world, sim.ticks));
+    let rendered = sim
+        .world
         .tile_entity_tags()
         .filter_map(|(pos, tag)| {
             let id = sim.world.block(pos);
+            if id == bta_world::ids::BASKET {
+                let level = bta_world::containers::basket_fill_level(tag, &sim.world.blocks);
+                return (level > 0).then_some(TileEntityRender {
+                    pos,
+                    kind: TileEntityKind::Basket { level },
+                });
+            }
             if !is_sign(id)
                 && id != MOB_SPAWNER
                 && !CHEST_IDS.contains(&id)
@@ -120,7 +184,7 @@ pub(crate) fn render(
                     facing: meta & 3,
                     double: (meta >> 2) & 3 != 0,
                 },
-                Container::Statue { pose, armor, .. } => TileEntityKind::Statue {
+                Container::Statue { pose, armor, held } => TileEntityKind::Statue {
                     material: match id {
                         1010 => "stone",
                         1012 => "basalt",
@@ -136,21 +200,42 @@ pub(crate) fn render(
                     },
                     facing: meta & 15,
                     pose,
+                    held,
                     armor: armor.map(|stack| {
                         stack
                             .and_then(|item| super::effects::armor_material(&sim.registry, item.id))
                     }),
                 },
-                Container::Flag { pixels, colors, .. } if id == FLAG => TileEntityKind::Flag {
-                    facing: meta & 15,
-                    pixels: pixels.to_vec(),
-                    palette: colors.map(|c| c.map_or([238, 238, 238], |s| flag_rgb(s.meta))),
-                },
+                Container::Flag {
+                    pixels,
+                    colors,
+                    flipped,
+                } if id == FLAG => {
+                    let [direction, intensity] = *wind
+                        .get_or_insert_with(|| sim.world.wind_at_debug_height(sim.seasons.time));
+                    TileEntityKind::Flag {
+                        yaw: direction * 360.0
+                            + FLAG_SWAY
+                                .with_borrow_mut(|state| state.angle(pos, partial, intensity)),
+                        short: sim.world.block(BlockPos {
+                            y: pos.y - 1,
+                            ..pos
+                        }) == FLAG,
+                        flipped,
+                        pixels: pixels.to_vec(),
+                        palette: colors.map(|c| {
+                            c.filter(|s| s.id == bta_world::ids::DYE)
+                                .map_or([255; 3], |s| flag_rgb(s.meta))
+                        }),
+                    }
+                }
                 _ => return None,
             };
             Some(TileEntityRender { pos, kind })
         })
-        .collect()
+        .collect();
+    FLAG_SWAY.with_borrow_mut(FlagSway::finish);
+    rendered
 }
 
 #[cfg(test)]
@@ -160,6 +245,31 @@ mod tests {
 
     #[test]
     fn present_statues_signs_and_spawners() {
+        {
+            let mut sway = FlagSway::default();
+            let a = BlockPos { x: 0, y: 1, z: 0 };
+            let b = BlockPos { x: 1, ..a };
+            let world = (1, 123, 0);
+            sway.begin(world, 10);
+            sway.phases.insert(a, (0, true));
+            sway.phases.insert(b, (3, true));
+            assert_eq!(sway.angle(a, 0., 1.), 0.);
+            assert_eq!(sway.angle(b, 0., 1.), (2_f64.sin() * 2.) as f32);
+            sway.begin(world, 11);
+            assert_eq!(sway.angle(a, 0.5, 0.5), 1_f64.sin() as f32);
+            sway.finish();
+            assert!(!sway.phases.contains_key(&b));
+            sway.begin(world, 11);
+            assert_eq!(sway.angle(a, 0.5, 0.5), 1_f64.sin() as f32);
+            sway.angle(b, 0., 1.);
+            assert!((0..100).contains(&sway.phases[&b].0));
+            sway.begin(world, 12);
+            sway.finish();
+            assert!(sway.phases.is_empty());
+            sway.angle(a, 0., 1.);
+            sway.begin((1, 123, -1), 12);
+            assert!(sway.phases.is_empty());
+        }
         {
             let mut sim = Sim::new(World::new(5, WorldType::Flat)).unwrap();
             sim.world
@@ -177,6 +287,9 @@ mod tests {
                 (1079, "netherrack"),
                 (1081, "gloomstone"),
             ];
+            use bta_render::ArmorMaterial;
+            use bta_world::ItemStack;
+            let held = Some(ItemStack::new(16385, 1));
             for (i, &(id, _)) in statues.iter().enumerate() {
                 let pos = BlockPos {
                     x: i as i32,
@@ -192,8 +305,16 @@ mod tests {
                     pos,
                     Container::Statue {
                         pose: (i % 9) as u8,
-                        armor: [None; 4],
-                        held: None,
+                        armor: [
+                            None,
+                            Some(ItemStack::new(
+                                if i.is_multiple_of(2) { 16508 } else { 16501 },
+                                1,
+                            )),
+                            None,
+                            Some(ItemStack::new(16527, 1)),
+                        ],
+                        held,
                     }
                 ));
             }
@@ -208,7 +329,17 @@ mod tests {
                         material: statues[i].1,
                         facing: i as u8,
                         pose: (i % 9) as u8,
-                        armor: [None; 4],
+                        armor: [
+                            None,
+                            Some(if i.is_multiple_of(2) {
+                                ArmorMaterial::Quiver
+                            } else {
+                                ArmorMaterial::GoldenQuiver
+                            }),
+                            None,
+                            Some(ArmorMaterial::IceSkates),
+                        ],
+                        held,
                     }
                 );
             }

@@ -148,13 +148,16 @@ pub(crate) fn read_player(t: &Tag, player: &mut Player, inv: &mut Inventory) {
     let offset = hotbar_offset(t);
     inv.hotbar_offset = offset as u8;
     inv.select((t.get_int("CurrentItem").unwrap_or(0).rem_euclid(36) - offset).rem_euclid(9) as u8);
+    // ContainerInventory.load clears both arrays and skips null stacks, so
+    // an empty duplicate leaves the previous stack in that slot intact.
+    inv.slots.fill(None);
+    player.armor.fill(None);
     for item in t.get_list("Inventory").unwrap_or_default() {
-        if let Some(i) = item.get_byte("Slot")
-            && (0..36).contains(&i)
-        {
-            inv.slots[i as usize] = stack(item);
-        } else if let Some(slot @ 100..=103) = item.get_byte("Slot") {
-            player.armor[(slot - 100) as usize] = stack(item);
+        let Some(s) = stack(item) else { continue };
+        match item.get_byte("Slot").unwrap_or_default() as u8 {
+            i @ 0..36 => inv.slots[usize::from(i)] = Some(s),
+            i @ 100..=103 => player.armor[usize::from(i - 100)] = Some(s),
+            _ => {}
         }
     }
     player.refresh_armor();
@@ -182,12 +185,7 @@ pub(crate) fn write_player(old: &Tag, p: &Player, inv: &Inventory) -> Tag {
         p.grounded,
         p.bounds(),
     );
-    let previous = old.get_list("Inventory").unwrap_or_default();
-    let mut items: Vec<_> = previous
-        .iter()
-        .filter(|t| !matches!(t.get_byte("Slot"), Some(0..36 | 100..=103)))
-        .cloned()
-        .collect();
+    let mut items = Vec::new();
     for (i, s) in inv.slots.iter().enumerate() {
         let Some(s) = s else { continue };
         let slot = i as i8;

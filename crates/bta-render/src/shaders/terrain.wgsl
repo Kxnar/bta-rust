@@ -21,7 +21,7 @@ struct Vertex {
     @location(6) shade: f32,
     @location(3) rel: vec3f,
     @location(4) @interpolate(flat) layer: u32,
-    /// Bits 0..2: cmode, bits 2..4: emode, bit 4: reverse_uv (crossed squares).
+    // Mask modes, reverse UV, native width/height minus one, packed fluid side.
     @location(5) @interpolate(flat) flags: u32,
 }
 
@@ -36,7 +36,7 @@ fn vertex(local: vec3f, section: u32, uv: vec2f, layer: u32, light: u32,
         vec3f(vec3u(tint >> 16u, tint >> 8u, tint) & vec3u(255u)) / 255.,
         cmode != 0u,
     );
-    let flags = (lf & 15u) | ((reverse_uv & 1u) << 4u);
+    let flags = (lf & ~16u) | ((reverse_uv & 1u) << 4u);
     return Vertex(g.vp * vec4f(world, 1.), uv, light_uv, rgb, shade,
                   world - g.camera_distance.xyz, layer, flags);
 }
@@ -81,8 +81,12 @@ fn packed(@builtin(vertex_index) vi: u32, @builtin(instance_index) section: u32)
     }
     let directional = array(0.5, 1., 0.782958, 0.782958, 0.580845, 0.580845)[dir];
     let ao = AO_TABLE[ao_idx];
-    return vertex(p, section, uv, layer, q.z >> (8u * corner),
-                  q.w >> 8u, directional * ao, 0u);
+    var result = vertex(p, section, uv, layer, q.z >> (8u * corner),
+                        q.w >> 8u, directional * ao, 0u);
+    if dir >= 2u && (layer_flags[layer] & 16u) != 0u {
+        result.flags |= 0x80000000u;
+    }
+    return result;
 }
 
 @vertex
@@ -93,18 +97,24 @@ fn custom(@location(0) pos: vec3f, @location(1) uv: vec2f, @location(2) layer: u
     return vertex(pos, section, uv, layer, light_shade, tint, shade, light_shade >> 16u);
 }
 
-fn terrain_lod(uv: vec2f) -> f32 {
+fn terrain_lod(uv: vec2f, flags: u32) -> f32 {
     if g.terrain.x > 0. {
         // Derivatives must see the continuous coordinates across greedy-quad tile seams.
-        let dx = dpdx(uv);
-        let dy = dpdy(uv);
-        return clamp(0.5 * log2(max(dot(dx, dx), dot(dy, dy))) + 4.0, 0., g.terrain.x);
+        let native = (vec2u(flags >> 5u, flags >> 18u) & vec2u(8191u)) + vec2u(1u);
+        let size = vec2f(native) * select(1., 0.5, (flags >> 31u) != 0u);
+        let dx = dpdx(uv) * size;
+        let dy = dpdy(uv) * size;
+        return clamp(0.5 * log2(max(dot(dx, dx), dot(dy, dy))), 0., g.terrain.x);
     }
     return 0.;
 }
 
 // BlockModelCrossedSquares supplies fresh left-to-right UVs on the reverse face.
 fn terrain_uv(i: Vertex, front: bool) -> vec2f {
+    // Java BlockModelFluid maps each side into the upper-left sprite quadrant.
+    if (i.flags >> 31u) != 0u {
+        return fract(vec2f(-i.uv.x, i.uv.y)) * 0.5;
+    }
     return vec2f(select(-i.uv.x, i.uv.x, front || (i.flags & 16u) == 0u), i.uv.y);
 }
 
@@ -134,14 +144,15 @@ fn shade_terrain(i: Vertex, fuv: vec2f, lod: f32, tex: vec4f, blend: bool) -> ve
 
 // Pure opaque terrain: NO `discard`, unlocking full hardware Early-Z and Hi-Z on RADV.
 @fragment fn solid_opaque(i: Vertex) -> @location(0) vec4f {
-    let lod = terrain_lod(i.uv);
-    let tex = textureSampleLevel(atlas, pixel_sampler, i.uv, i32(i.layer), lod);
-    return shade_terrain(i, i.uv, lod, tex, false);
+    let lod = terrain_lod(i.uv, i.flags);
+    let fuv = terrain_uv(i, true);
+    let tex = textureSampleLevel(atlas, pixel_sampler, fuv, i32(i.layer), lod);
+    return shade_terrain(i, fuv, lod, tex, false);
 }
 
 @fragment fn solid_cutout(i: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let fuv = terrain_uv(i, front);
-    let lod = terrain_lod(i.uv);
+    let lod = terrain_lod(i.uv, i.flags);
     let tex = textureSampleLevel(atlas, pixel_sampler, fuv, i32(i.layer), lod);
     if tex.a < 0.5 { discard; }
     return shade_terrain(i, fuv, lod, tex, false);
@@ -149,7 +160,7 @@ fn shade_terrain(i: Vertex, fuv: vec2f, lod: f32, tex: vec4f, blend: bool) -> ve
 
 @fragment fn transparent(i: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let fuv = terrain_uv(i, front);
-    let lod = terrain_lod(i.uv);
+    let lod = terrain_lod(i.uv, i.flags);
     let tex = textureSampleLevel(atlas, pixel_sampler, fuv, i32(i.layer), lod);
     if tex.a <= 0.004 { discard; }
     return shade_terrain(i, fuv, lod, tex, true);
@@ -157,7 +168,7 @@ fn shade_terrain(i: Vertex, fuv: vec2f, lod: f32, tex: vec4f, blend: bool) -> ve
 
 // BTA transparencyDepthCheck establishes the nearest visible translucent surface.
 @fragment fn transparent_depth(i: Vertex, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    let lod = terrain_lod(i.uv);
+    let lod = terrain_lod(i.uv, i.flags);
     let alpha = textureSampleLevel(atlas, pixel_sampler, terrain_uv(i, front), i32(i.layer), lod).a;
     if alpha <= 0.004 { discard; }
     return vec4f(0.);

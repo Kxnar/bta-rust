@@ -308,7 +308,7 @@ pub(crate) fn write_payload(w: &mut impl Write, t: &NbtTag, depth: usize) -> io:
     }
     Ok(())
 }
-pub(crate) fn write_named_root(mut w: impl Write, name: &str, t: &NbtTag) -> io::Result<()> {
+pub fn write_named_root(mut w: impl Write, name: &str, t: &NbtTag) -> io::Result<()> {
     w.write_all(&[t.id()])?;
     if t.id() != 0 {
         write_string(&mut w, name)?

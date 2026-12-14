@@ -62,7 +62,7 @@ impl PushPass {
             })
         };
         for e in &mobs.list {
-            if matches!(e.state.kind, EntityKind::Passive(_)) && !e.dying() {
+            if matches!(e.state.kind, EntityKind::Passive(_)) {
                 add(
                     e.state.id,
                     e.state.position,
@@ -72,19 +72,16 @@ impl PushPass {
             }
         }
         for e in &mobs.hostiles {
-            if !e.dying() {
-                add(
-                    e.state.id,
-                    e.state.position,
-                    e.bounds(),
-                    e.jockey.map(|r| r.mount),
-                );
-            }
+            add(
+                e.state.id,
+                e.state.position,
+                e.bounds(),
+                e.jockey.map(|r| r.mount),
+            );
         }
         for e in &mobs.extra {
             if let WorldEntityKind::Mob(k) = e.state.kind
                 && !matches!(k, MobSpecies::Butterfly | MobSpecies::FireflyCluster)
-                && !e.dying()
             {
                 add(e.state.id, e.state.position, e.ext_bounds(), None);
             }

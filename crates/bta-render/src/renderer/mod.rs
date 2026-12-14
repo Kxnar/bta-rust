@@ -98,6 +98,8 @@ pub struct Frame<'a> {
 }
 
 pub(crate) struct FrameCtx<'a> {
+    pub(crate) smooth_lighting: bool,
+    pub(crate) leaf_shadow: bool,
     pub(crate) frame: &'a Frame<'a>,
     pub(crate) dimensions: [u32; 2],
     pub(crate) view_distance: f32,
@@ -771,6 +773,8 @@ impl BtaRenderer {
         let (view, surface) = self.gpu.acquire()?;
         let (width, height) = self.gpu.dimensions();
         let ctx = FrameCtx {
+            smooth_lighting: self.config.smooth_lighting,
+            leaf_shadow: self.config.mesh_options.leaf_shadow,
             frame,
             dimensions: [width, height],
             view_distance: self.config.view_distance,
@@ -797,6 +801,10 @@ impl BtaRenderer {
         );
         for (layer, rgba) in self.dynamic.take_dirty() {
             self.atlas.upload_layer(&self.gpu.queue, layer, &rgba);
+        }
+        for (plane, layer, pixels) in self.dynamic.dirty_masks.drain(..) {
+            self.atlas
+                .upload_mask(&self.gpu.queue, plane, layer, pixels);
         }
         let g = &self.gpu;
         let d = &g.device;
@@ -1206,7 +1214,7 @@ impl BtaRenderer {
             pass.set_bind_group(0, &self.bind, &[]);
             self.draw_opaque_phase2(&mut pass, culler, n);
             self.draw_sky(&mut pass, &env, false);
-            self.draw_charged(&mut pass);
+            self.draw_blended_entities(&mut pass);
             self.draw_block_overlays(&mut pass, &ranges);
             self.draw_water(&mut pass, Some(culler), n);
             self.draw_translucent_and_hand(&mut pass, &ranges);
@@ -1248,7 +1256,7 @@ impl BtaRenderer {
             if !covered {
                 self.draw_opaque(&mut pass, culler, n);
                 self.draw_sky(&mut pass, &env, ortho.is_some());
-                self.draw_charged(&mut pass);
+                self.draw_blended_entities(&mut pass);
                 self.draw_block_overlays(&mut pass, &ranges);
                 self.draw_water(&mut pass, culler, n);
                 self.draw_translucent_and_hand(&mut pass, &ranges);

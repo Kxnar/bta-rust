@@ -203,7 +203,8 @@ public class BtaPoseOracle {
         unsafe = (Unsafe) u.get(null);
         for (String f : new String[] {"player/player", "zombie/zombie", "skeleton/skeleton", "humanoid",
                 "creeper/creeper", "pig/pig", "cow/cow", "sheep/sheep", "chicken/chicken", "wolf/wolf",
-                "deer/deer", "spider/spider", "squid/squid", "scorpion/scorpion", "minecart/minecart"}) {
+                "deer/deer", "spider/spider", "squid/squid", "scorpion/scorpion", "minecart/minecart",
+                "slime/slime"}) {
             try (InputStream in = EntityGeometryMojangData.class.getResourceAsStream(
                     "/assets/minecraft/models/entity/" + f + ".geo.json")) {
                 EntityGeometryMojangData.Cache.loadModelsFromResource(in);
@@ -258,6 +259,14 @@ public class BtaPoseOracle {
         dump("spider", new MobRendererSpider(1f), sp, "geometry.spider", "main");
         MobScorpion sc = make(MobScorpion.class); walk(sc);
         dump("scorpion", new MobRendererScorpion(1f), sc, "geometry.scorpion", "main");
+        for (int size : new int[] {1, 2, 4}) {
+            MobSlime slime = make(MobSlime.class); walk(slime);
+            ((SynchedEntityData) get(slime, "entityData")).set(16, (byte) size);
+            put(slime, "oSquish", 0.6f); put(slime, "squish", 0.36f);
+            dump("slime_jump_" + size, new MobRendererSlime(0.25f), slime, "geometry.slime", "main");
+            put(slime, "oSquish", -0.3f); put(slime, "squish", -0.18f);
+            dump("slime_land_" + size, new MobRendererSlime(0.25f), slime, "geometry.slime", "main");
+        }
 
         cart("cart_hit", 30, 0, 9, 25, null, null, null);
         cart("cart_free", 200, 12, 0, 0, null, null, null);

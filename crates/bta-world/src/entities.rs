@@ -197,12 +197,15 @@ struct Entity<K = EntityKind> {
     wolf_shake: extended::WolfShake,
     wolf_interest: [f32; 2],
     wolf_attack: u8,
+    /// `MobSlime.oSquish` and `MobSlime.squish`, never saved.
+    slime_squish: [f32; 2],
     was_in_water: Option<bool>,
     water_entry: Option<crate::sim::ParticleEvent>,
     chicken_flapping: f32,
     wander: u32,
     idle_turn: f32,
     forward: f32,
+    strafe: f32,
     sheep_eating: u8,
     // MobGhast's AI fields are transient and never written to NBT.
     flight_waypoint: DVec3,
@@ -296,7 +299,6 @@ impl MobFeedback<'_> {
                 }
                 false
             } else {
-                e.advance(self.world, bounds, true, false);
                 true
             }
         } else {
@@ -703,11 +705,14 @@ impl Entities {
                 }
             }
             if mob {
-                if e.dying() || e.no_ai() {
+                if e.no_ai() {
                     continue;
                 }
                 pushes.receive(e);
-                if let EntityKind::Passive(k) = e.state.kind {
+                // Mob.isMovementBlocked: the dead skip updateAI and still move.
+                if let EntityKind::Passive(k) = e.state.kind
+                    && !e.dying()
+                {
                     e.passive_ai(world, k, actor, held, sky_darkness);
                 }
             }
@@ -751,7 +756,7 @@ impl Entities {
                 return true;
             }
             e.age = e.age.saturating_add(1);
-            if e.dying() || e.no_ai() {
+            if e.no_ai() {
                 return true;
             }
             let p = e.state.position;
@@ -930,12 +935,14 @@ impl<K> Entity<K> {
             wolf_shake: Default::default(),
             wolf_interest: [0.; 2],
             wolf_attack: 0,
+            slime_squish: [0.; 2],
             was_in_water: None,
             water_entry: None,
             chicken_flapping: 1.,
             wander: 0,
             idle_turn: 0.,
             forward: 0.,
+            strafe: 0.,
             sheep_eating: 0,
             flight_waypoint: DVec3::ZERO,
             ghast_charge: 0,
@@ -1038,7 +1045,11 @@ impl<K> Entity<K> {
         if mob {
             self.was_in_water = Some(water.is_some());
         }
-        if wet {
+        // Mob.isMovementBlocked clears isJumping for the dead.
+        let dying = self.dying();
+        // MobSlime.updateAI replaces the one that swims.
+        let slime = self.original.get("id") == Some(&Tag::String("minecraft:slime".into()));
+        if wet && !dying && !slime {
             // Java `Mob.onLivingUpdate`: land mobs swim upward in water instead of sinking.
             if self.rng.next_float() < 0.8 {
                 self.velocity.y += 0.04;
@@ -1148,6 +1159,7 @@ impl<K> Entity<K> {
                 self.velocity.y = (self.velocity.y - 0.08) * 0.98;
                 // Jump over 1-block obstacles when actively moving horizontally.
                 if !self.path_controlled
+                    && !dying
                     && (was_grounded || self.grounded)
                     && horiz_collided
                     && pre_vel.x.hypot(pre_vel.z) > 0.02

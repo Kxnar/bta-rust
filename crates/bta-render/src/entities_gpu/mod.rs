@@ -15,6 +15,7 @@ use bta_world::entities::EntityRenderState;
 use glam::{Mat4, Vec3};
 pub(crate) use pose::{
     GIANT_SCALE, carried_block_root, cart_cargo_root, player_item_attachment, skeleton_item_pose,
+    statue_item_attachment,
 };
 use pose::{VEHICLE_MODEL, vehicle_root};
 use std::{collections::BTreeMap, f32::consts::PI, ops::Range};
@@ -42,6 +43,7 @@ pub(crate) const SKINS: &[(&str, &str)] = &[
     ("skeleton", "entity/skeleton/0.png"),
     ("creeper", "entity/creeper/0.png"),
     ("spider", "entity/spider/0.png"),
+    ("spider_eyes", "entity/spider/eyes/0.png"),
     ("slime", "entity/slime/0.png"),
     ("squid", "entity/squid/0.png"),
     ("ghast", "entity/ghast/0.png"),
@@ -69,6 +71,9 @@ pub(crate) const SKINS: &[(&str, &str)] = &[
     ("statue_netherrack", "entity/statue/netherrack.png"),
     ("statue_gloomstone", "entity/statue/gloomstone.png"),
     ("arrows", "entity/arrows.png"),
+    ("armor_quiver", "armor/quiver.png"),
+    ("armor_quiver_golden", "armor/quiver_golden.png"),
+    ("armor_skates", "armor/skates.png"),
     ("armor_cloth_1", "armor/cloth_1.png"),
     ("armor_cloth_2", "armor/cloth_2.png"),
     ("armor_chain_1", "armor/chain_1.png"),
@@ -106,6 +111,7 @@ pub(crate) const SKIN_VARIANTS: &[(&str, &str, u8)] = &[
     ("zombie", "zombie", 16),
     ("skeleton", "skeleton", 5),
     ("spider", "spider", 4),
+    ("spider_eyes", "spider/eyes", 4),
     ("squid", "squid", 4),
     ("snowman", "snowman", 5),
     ("deer", "deer", 3),
@@ -272,8 +278,10 @@ pub(crate) enum Group {
     OpaqueCulled,
     /// `MobRendererCreeper`'s additive power layer.
     Charged,
+    SpiderEyes,
     /// `MobRenderer`'s tint over layered models, at equal depth.
     Tint,
+    /// Slimes, blended before water and ground shadows.
     Translucent,
     Hand,
     Preview(usize),
@@ -304,6 +312,27 @@ pub(crate) fn entity_light(
         || sample_light(e.light_sample.as_vec3()),
         |world| world.entity_light(bta_world::BlockPos::from_coords(e.light_sample.to_array())),
     )
+}
+
+fn statue_model(material: &str) -> &'static str {
+    if material == "pigman" {
+        "pigman"
+    } else {
+        "player.base.steve"
+    }
+}
+
+fn statue_pose(base: Vec3, facing: u8, pose: u8) -> (Mat4, Anim) {
+    let root = Mat4::from_translation(base + Vec3::new(0.5, 0., 0.5))
+        * Mat4::from_rotation_y(-f32::from(facing) * std::f32::consts::TAU / 16.)
+        * Mat4::from_scale(Vec3::new(0.062539086, 0.062539086, -0.062539086));
+    let anim = Anim {
+        kind: AnimKind::Statue {
+            angles: statue_angles(pose),
+        },
+        ..Default::default()
+    };
+    (root, anim)
 }
 
 fn armor_key(m: ArmorMaterial, piece: &str) -> String {
@@ -396,31 +425,32 @@ impl Models {
             }
 
             EntityAppearance::Slime { size, squish } => {
-                // MobRendererSlime.preRenderCallback.
-                let s = f32::from((*size).max(1));
-                let f2 = squish / (s * 0.5 + 1.);
-                let f3 = 1. / (f2 + 1.);
-                let root = Mat4::from_translation(p)
-                    * Mat4::from_rotation_y(PI - e.body_yaw.to_radians())
-                    * Self::death_rotation(e)
-                    * Mat4::from_scale(Vec3::new(f3 * s, s / f3, f3 * s) / 16.);
+                let root = Self::mob_root(e) * Mat4::from_scale(slime_scale(*size, *squish));
                 let anim = Anim {
                     kind: AnimKind::Static,
                     ..Default::default()
                 };
-                self.pose(ctx, "slime.inner", root, Some(&anim), material);
-                self.pose(
-                    ctx,
-                    "slime.outer",
-                    root,
-                    Some(&anim),
-                    PoseMaterial {
-                        group: Group::Translucent,
-                        ..material
-                    },
-                );
+                // `MobRenderer.render` draws each slime whole, in model order, with blending
+                // and depth writes on, then tints its nearest surface red.
+                let body = PoseMaterial {
+                    overlay: [0; 4],
+                    group: Group::Translucent,
+                    ..material
+                };
+                let hurt = PoseMaterial {
+                    group: Group::Tint,
+                    ..material
+                };
+                for material in [Some(body), (hurt.overlay[3] > 0).then_some(hurt)]
+                    .into_iter()
+                    .flatten()
+                {
+                    for part in ["slime.inner", "slime.outer"] {
+                        self.pose(ctx, part, root, Some(&anim), material);
+                    }
+                }
             }
-            EntityAppearance::Spider => simple(self, "spider", AnimKind::Spider),
+            EntityAppearance::Spider => self.spider(ctx, e, material),
             EntityAppearance::Squid {
                 tentacle_angle,
                 body_pitch,
@@ -612,35 +642,31 @@ impl Models {
                         "pig"
                     }
                     .to_owned();
-                    self.pose(
-                        ctx,
-                        &name,
-                        root,
-                        Some(&anim),
-                        PoseMaterial {
-                            tint: [255; 4],
-                            light: 0xff,
-                            flags: 0,
-                            overlay: [0; 4],
-                            group: Group::Opaque,
+                    let slime = name == "slime.inner";
+                    let material = PoseMaterial {
+                        tint: [255; 4],
+                        light: 0xff,
+                        flags: 0,
+                        overlay: [0; 4],
+                        group: if slime {
+                            Group::Translucent
+                        } else {
+                            Group::Opaque
                         },
-                    );
+                    };
+                    self.pose(ctx, &name, root, Some(&anim), material);
+                    if slime {
+                        self.pose(ctx, "slime.outer", root, Some(&anim), material);
+                    }
                 }
                 TileEntityKind::Statue {
                     material,
                     facing,
                     pose,
                     armor,
+                    ..
                 } => {
-                    let root = Mat4::from_translation(base + Vec3::new(0.5, 0., 0.5))
-                        * Mat4::from_rotation_y(-f32::from(*facing) * std::f32::consts::TAU / 16.)
-                        * Mat4::from_scale(Vec3::new(0.062539086, 0.062539086, -0.062539086));
-                    let anim = Anim {
-                        kind: AnimKind::Statue {
-                            angles: statue_angles(*pose),
-                        },
-                        ..Default::default()
-                    };
+                    let (root, anim) = statue_pose(base, *facing, *pose);
                     let lighting = PoseMaterial {
                         tint: [255; 4],
                         light,
@@ -664,7 +690,9 @@ impl Models {
                         }
                     }
                 }
-                TileEntityKind::Chest { .. } | TileEntityKind::Flag { .. } => {}
+                TileEntityKind::Chest { .. }
+                | TileEntityKind::Basket { .. }
+                | TileEntityKind::Flag { .. } => {}
             }
         }
     }
@@ -691,6 +719,30 @@ impl Models {
         }
         let spin = (world.season.time.rem_euclid(360 * 20) as f32 + world.partial_tick) % 3600.;
         self.tile_entities(ctx, effects, sample_light, spin);
+        if world.show_hand && effects.photo_ortho.is_none() && effects.held_map.is_some() {
+            let light = sample_light(camera.camera_pos.as_vec3());
+            let skin = effects.player_skin;
+            for (left, key) in [(true, "map.left_arm"), (false, "player.base.steve.arms")] {
+                self.pose_masked(
+                    ctx,
+                    key,
+                    crate::overlay::map_arm(ctx, left),
+                    None,
+                    PoseMaterial {
+                        tint: [255; 4],
+                        light,
+                        flags: FLAG_HAND,
+                        overlay: [0; 4],
+                        group: Group::Hand,
+                    },
+                    &|b| match b {
+                        "leftSleeve" => skin.sleeve_left,
+                        "rightSleeve" => skin.sleeve_right,
+                        _ => true,
+                    },
+                );
+            }
+        }
         if world.show_hand
             && effects.photo_ortho.is_none()
             && world.held_item_id.is_none()
@@ -789,6 +841,14 @@ impl Models {
         self.draws.iter().any(|d| d.2 == group)
     }
 }
+/// `MobRendererSlime`'s `cube` scale, which `BoneTransform` applies about the model
+/// origin. `squish` is already interpolated.
+fn slime_scale(size: u8, squish: f32) -> Vec3 {
+    let size = f32::from(size);
+    let side = 1. / (squish / (size * 0.5 + 1.) + 1.);
+    Vec3::new(side * size, 1. / side * size, side * size)
+}
+
 /// Pitch of the left/right arms, left/right legs and head, then head yaw.
 fn statue_angles(pose: u8) -> [f32; 6] {
     match pose {

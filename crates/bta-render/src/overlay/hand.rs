@@ -75,9 +75,16 @@ pub(super) fn held_item(
         push_block(cache, out, assets, block, basis, flags, [255; 4]);
         return;
     }
+    if let Some(map) = &ctx.frame.effects.held_map {
+        draw_map(ctx, atlas, out, map, lit);
+        return;
+    }
     let layer = world
         .held_item_id
         .and_then(|id| {
+            if id == bta_world::sim::maps::MAP {
+                return atlas.blank_map;
+            }
             atlas
                 .stack_layers
                 .get(&(id, i16::from(world.held_item_meta)))
@@ -142,4 +149,170 @@ pub(super) fn held_item(
             nocked: world.nocked_arrow,
         },
     );
+}
+
+// ItemModelMap.renderFirstPerson uses a common pivot for the page and both arms.
+fn map_pivot(ctx: &FrameCtx<'_>) -> Mat4 {
+    let w = &ctx.frame.world;
+    let pitch = (-ctx.frame.camera.forward.normalize_or_zero().y)
+        .asin()
+        .to_degrees();
+    let f = ((1. - pitch / 45. + 0.1).clamp(0., 1.) * PI).cos() * -0.5 + 0.5;
+    let s = w.swing_progress;
+    let a = s.sqrt() * PI;
+    w.view_bob(true)
+        * t(-a.sin() * 0.4, (a * 2.).sin() * 0.2, -(s * PI).sin() * 0.2)
+        * t(
+            0.,
+            -(1. - w.equip_progress) * 1.2 - f * 0.5 + 0.04,
+            -0.71999997,
+        )
+        * ry(90.)
+        * rz(-85. * f)
+}
+pub(crate) fn map_arm(ctx: &FrameCtx<'_>, left: bool) -> Mat4 {
+    let sign = if left { 1. } else { -1. };
+    map_pivot(ctx)
+        * t(0., -0.6, -1.1 * sign)
+        * ry(if left { 180. } else { 0. })
+        * rx(-45.)
+        * rz(31. * sign)
+        * ry(65. * sign)
+        * Mat4::from_scale(Vec3::new(1., 1., -1.) / 16.)
+        * t(0., 16., 0.)
+        * rx(180.)
+        * t(0., -8., 0.)
+}
+pub(crate) fn map_pixels(page: &bta_world::sim::maps::HeldMap) -> Vec<u8> {
+    use bta_world::sim::maps::PALETTE;
+    let mut rgba = Vec::with_capacity(128 * 128 * 4);
+    for (i, &v) in page.colors.iter().enumerate() {
+        if v >> 2 == 0 {
+            rgba.extend([0, 0, 0, 16 + 8 * ((i + i / 128) & 1) as u8]);
+        } else {
+            let [_, r, g, b] = PALETTE[(v >> 2) as usize].to_be_bytes();
+            let shade = match v & 3 {
+                0 => 180,
+                2 => 255,
+                _ => 220,
+            };
+            rgba.extend([r, g, b].map(|c| (u16::from(c) * shade / 255) as u8));
+            rgba.push(255);
+        }
+    }
+    rgba
+}
+fn draw_map(
+    ctx: &FrameCtx<'_>,
+    atlas: &AtlasGpu,
+    out: &mut Vec<OverlayVertex>,
+    map: &bta_world::sim::maps::HeldMap,
+    light: u8,
+) {
+    let s = ctx.frame.world.swing_progress;
+    let a = (s.sqrt() * PI).sin();
+    let page = map_pivot(ctx)
+        * ry(-(s * s * PI).sin() * 20.)
+        * rz(-a * 20.)
+        * rx(-a * 80.)
+        * Mat4::from_scale(Vec3::splat(0.38))
+        * ry(90.)
+        * rz(180.)
+        * t(-1., -1., 0.)
+        * Mat4::from_scale(Vec3::splat(1. / 64.));
+    // TessellatorShader.enableBufferedConfig supplies (0,-1,0) when
+    // addVertexWithUV did not set a normal. The icon transforms matter too.
+    let fwd = ctx.frame.camera.forward.normalize_or_zero();
+    let pitch = (-fwd.y).clamp(-1., 1.).asin().to_degrees();
+    let yaw = ctx.frame.effects.preview_player.as_ref().map_or_else(
+        || (-fwd.x).atan2(fwd.z).to_degrees(),
+        |player| player.head_yaw,
+    );
+    let normal_transform = (rx(pitch) * ry(yaw)).inverse();
+    let l0 = Vec3::new(0.2, 1., -0.7).normalize();
+    let l1 = Vec3::new(-0.2, 1., 0.7).normalize();
+    let mut rect =
+        |m: Mat4, lo: f32, hi: f32, z: f32, layer: u32, [u, v, du, dv]: [f32; 4], color| {
+            let n = (normal_transform * m)
+                .transform_vector3(Vec3::NEG_Y)
+                .normalize_or_zero();
+            let shade = 0.5 + 0.5 * (n.dot(l0).max(0.) + n.dot(l1).max(0.));
+            // The JVM's alpha test rejects both unexplored checker values.
+            let mat = Material {
+                color,
+                layer: atlas.map_base + layer,
+                flags: 1 | flags::MISC | flags::lit(light),
+            }
+            .with_shade(shade);
+            quad(
+                out,
+                [[lo, hi, z], [hi, hi, z], [hi, lo, z], [lo, lo, z]]
+                    .map(|p| m.transform_point3(Vec3::from_array(p))),
+                [[u, v], [u + du, v], [u + du, v + dv], [u, v + dv]],
+                mat,
+            );
+        };
+    rect(page, -7., 135., 0., 0, [0., 1., 1., -1.], [255; 4]);
+    let span = 128. / misc::SIZE as f32;
+    rect(page, 0., 128., -0.01, 3, [0., span, span, -span], [255; 4]);
+    let pos = |x: i8| x as f32 / 2. + 64.;
+    let icon = |x, z, angle| {
+        page * t(pos(x), pos(z), -0.02)
+            * rz(angle)
+            * Mat4::from_scale(Vec3::new(4., 4., 3.))
+            * t(-0.125, 0.125, 0.)
+    };
+    for &([x, z], _) in &map.flags {
+        rect(
+            icon(x, z, 180.),
+            -1.,
+            1.,
+            0.,
+            1,
+            [0.25, 0.25, 0.25, 0.25],
+            [255; 4],
+        );
+    }
+    if let Some([x, z, rot]) = map.marker {
+        rect(
+            icon(x, z, rot as f32 * 22.5),
+            -1.,
+            1.,
+            -1.,
+            1,
+            [0., 0., 0.25, 0.25],
+            [255; 4],
+        );
+    }
+    for &([mx, mz], colors) in &map.flags {
+        for y in 0..3 {
+            for x in 0..3 {
+                let Some(&color) = atlas
+                    .map_flag_colors
+                    .get(15usize.wrapping_sub(colors[x * 3 + y] as usize))
+                else {
+                    continue;
+                };
+                let m = page
+                    * t(pos(mx) + x as f32, pos(mz) + y as f32, 0.)
+                    * rz(180.)
+                    * Mat4::from_scale(Vec3::splat(0.5))
+                    * t(0., 4., 0.);
+                rect(
+                    m,
+                    -1.,
+                    1.,
+                    -0.1,
+                    2,
+                    [
+                        ((x + y) % 4) as f32 / 4.,
+                        ((x + y) / 4) as f32 / 4.,
+                        0.25,
+                        0.25,
+                    ],
+                    color,
+                );
+            }
+        }
+    }
 }

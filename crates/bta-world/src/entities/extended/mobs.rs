@@ -38,7 +38,7 @@ pub(super) fn tick_squid(e: &mut Entity<WorldEntityKind>, world: &World) {
         )
     };
     // MobSquid.updateAI.
-    if e.rng.next_int_bounded(50) == 0 || !was_in_water || t == [0.; 3] {
+    if !e.dying() && (e.rng.next_int_bounded(50) == 0 || !was_in_water || t == [0.; 3]) {
         let f = e.rng.next_float() * PI * 2.0;
         t[0] = crate::math::trig(f, true) * 0.2;
         let p = e.state.position;
@@ -244,7 +244,7 @@ fn butterfly_course(e: &mut Entity<WorldEntityKind>, world: &World, player: DVec
 
 pub(super) fn tick_flying_mob(e: &mut Entity<WorldEntityKind>, world: &World, player: DVec3) {
     e.state.hurt_ticks = e.state.hurt_ticks.saturating_sub(1);
-    if e.state.kind == WorldEntityKind::Mob(MobSpecies::Butterfly) {
+    if e.state.kind == WorldEntityKind::Mob(MobSpecies::Butterfly) && !e.dying() {
         butterfly_course(e, world, player);
     }
     if matches!(
@@ -279,25 +279,77 @@ pub(super) fn tick_flying_mob(e: &mut Entity<WorldEntityKind>, world: &World, pl
     e.velocity *= 0.91;
 }
 
+impl<K> Entity<K> {
+    /// `MobSlime.tick` around `super.tick`: an impulse replaces `squish` before the decay.
+    pub(super) fn tick_squish(&mut self, impulse: Option<f32>) {
+        let previous = self.slime_squish[1];
+        self.slime_squish = [previous, impulse.unwrap_or(previous) * 0.6];
+    }
+}
+
+/// `Entity.moveRelative`.
+fn relative_motion(yaw: f32, strafe: f32, forward: f32, speed: f32) -> DVec3 {
+    let length = (strafe * strafe + forward * forward).sqrt();
+    if length < 0.01 {
+        return DVec3::ZERO;
+    }
+    let scale = speed / length.max(1.);
+    let (strafe, forward) = (strafe * scale, forward * scale);
+    let angle = yaw * std::f32::consts::PI / 180.;
+    let sin = crate::math::trig(angle, false);
+    let cos = crate::math::trig(angle, true);
+    DVec3::new(
+        f64::from(strafe * cos - forward * sin),
+        0.,
+        f64::from(forward * cos + strafe * sin),
+    )
+}
+
 pub(super) fn tick_slime(
     e: &mut Entity<WorldEntityKind>,
     world: &World,
     player: &mut crate::Player,
     effects: &mut TickEffects,
+    world_rng: &mut JavaRandom,
 ) {
     let p = e.state.position;
     let delta = player.position - p;
     let was_grounded = e.grounded;
+    let mut squish = None;
+    let mut jumping = false;
     let size = match e.original.get("Size") {
         Some(Tag::Int(n)) => n.saturating_add(1).clamp(1, 4),
         _ => 1,
     };
-    if e.grounded {
-        if e.wander == 0 {
+    let head = p + DVec3::Y * f64::from(size as f32 * 0.5 * 0.85);
+    let to_eye = player.eye() - head;
+    // `MobSlime.updateAI`, which `Mob.isMovementBlocked` skips for the dead.
+    let near = delta.length_squared() < 256.;
+    let hostile = near && !player.creative() && player.gamemode.can_interact();
+    if e.dying() {
+        (e.strafe, e.forward) = (0., 0.);
+    } else {
+        if hostile {
+            // Mob.lookAt(player, 10, 20), which negates the stored pitch each tick.
+            let toward = |from: f32, to: f32, limit: f32| {
+                from + ((to - from + 180.).rem_euclid(360.) - 180.).clamp(-limit, limit)
+            };
+            let horizontal = f64::from(delta.x.hypot(delta.z) as f32);
+            let degrees = |angle: f64| (angle * 180. / std::f64::consts::PI) as f32;
+            let up = degrees(to_eye.y.atan2(horizontal));
+            let facing = degrees(delta.z.atan2(delta.x)) - 90.;
+            e.state.head_pitch = -toward(e.state.head_pitch, up, 20.);
+            e.state.yaw = toward(e.state.yaw, facing, 10.);
+        }
+        if e.grounded && e.wander == 0 {
+            if !hostile {
+                e.state.yaw += (world_rng.next_float() - 0.5) * 90.;
+            }
             e.wander = (e.rng.next_int_bounded(20) + 10) as u32;
-            if delta.length() < 16. {
+            if near {
                 e.wander /= 3;
             }
+            jumping = true;
             if size > 1 {
                 // AUDIO-25: `MobSlime.updateAI`'s jump cue, pitch scaled by 0.8.
                 let pitch = ((e.rng.next_float() - e.rng.next_float()) * 0.2 + 1.) * 0.8;
@@ -308,22 +360,55 @@ pub(super) fn tick_slime(
                     pitch,
                 });
             }
-            let dir = (delta * DVec3::new(1., 0., 1.)).normalize_or_zero();
-            e.velocity = dir * 0.1 * f64::from(size) + DVec3::Y * 0.42;
-        } else {
+            squish = Some(1.);
+            e.strafe = 1. - e.rng.next_float() * 2.;
+            e.forward = size as f32;
+        } else if e.grounded {
             e.wander -= 1;
+            (e.strafe, e.forward) = (0., 0.);
         }
     }
-    if size > 1 && delta.length() < 0.6 * f64::from(size) {
+    if jumping {
+        // Mob.onLivingUpdate: a jump in water or lava only adds lift.
+        let lava = matches!(
+            world.block(BlockPos::from_coords([p.x, p.y + 0.1, p.z])),
+            crate::ids::FLUID_LAVA_STILL | crate::ids::FLUID_LAVA_FLOWING
+        );
+        if lava || swimming::water_contact(world, e.ext_bounds()).is_some() {
+            e.velocity.y += 0.04;
+        } else {
+            e.velocity.y = 0.42;
+        }
+    }
+    // Input keeps fading in the air until the next landing.
+    e.strafe *= 0.98;
+    e.forward *= 0.98;
+    let speed = mob_acceleration(world, p, e.grounded, 0.1) as f32;
+    e.velocity += relative_motion(e.state.yaw, e.strafe, e.forward, speed);
+    // MobSlime.playerTouch.
+    if size > 1
+        && !player.dead
+        && f64::from(delta.length() as f32) < 0.6 * f64::from(size)
+        && physics::raycast_block(world, head, to_eye, to_eye.length()).is_none()
+    {
         let before = player.health;
-        let by = Assailant::mob(MobSpecies::Slime, e.state.position);
+        let by = Assailant::mob(MobSpecies::Slime, p);
         player.hurt(world.difficulty, size, DamageType::Combat, Some(by));
         if player.health < before {
             effects.attackers.push((e.state.id, MobSpecies::Slime));
+            effects.sounds.push(EntitySound {
+                key: "mob.slimeattack",
+                position: p,
+                volume: 1.,
+                pitch: (e.rng.next_float() - e.rng.next_float()) * 0.2 + 1.,
+            });
         }
     }
+    // Only `updateAI` makes a slime jump.
+    e.path_controlled = true;
     e.advance(world, e.ext_bounds(), true, false);
     if e.grounded && !was_grounded {
+        squish = Some(-0.5);
         // `MobSlime.tick` landing: the item-particle rolls come first, then the
         // landing cue (AUDIO-25) for slimes above size 2, pitch divided by 0.8.
         for _ in 0..size * 8 {
@@ -339,6 +424,7 @@ pub(super) fn tick_slime(
             });
         }
     }
+    e.tick_squish(squish);
 }
 impl Entities {
     pub(crate) fn water_entries(&mut self) -> impl Iterator<Item = crate::sim::ParticleEvent> + '_ {
@@ -421,5 +507,130 @@ fn butterfly_flight_matches_near_and_far_player_offsets() {
                 );
             }
         }
+    }
+}
+
+/// Feet, yaw, pitch and squish of a live pinned client's slimes after `tick`, with
+/// `Entity.random` seeded to 1234, and the health of the player they chase.
+#[test]
+fn slime_chases_like_the_pinned_client() {
+    let chase = [
+        (
+            1,
+            40,
+            [
+                18.822924266153773,
+                7.0,
+                13.11395048622359,
+                113.99814,
+                -6.0235443,
+                -0.038880005,
+            ],
+            20,
+        ),
+        (
+            1,
+            159,
+            [
+                9.332372399699551,
+                8.252203352512,
+                9.5074204479459,
+                139.10837,
+                2.1864696,
+                0.04665601,
+            ],
+            20,
+        ),
+        (
+            2,
+            70,
+            [
+                15.10368121408553,
+                7.0,
+                11.985929446633527,
+                117.54999,
+                -5.8298593,
+                -0.10800001,
+            ],
+            20,
+        ),
+        (
+            2,
+            159,
+            [
+                8.148230771513003,
+                7.121296887294278,
+                8.678308186666415,
+                108.76306,
+                -8.707591,
+                0.003627972,
+            ],
+            18,
+        ),
+        (
+            4,
+            100,
+            [
+                12.327212223860318,
+                7.495200905402324,
+                10.059908402415028,
+                112.135956,
+                10.881565,
+                0.0060466197,
+            ],
+            20,
+        ),
+        (
+            4,
+            159,
+            [
+                6.652950812622875,
+                7.42,
+                7.481172954957465,
+                113.706696,
+                -8.31904,
+                0.6,
+            ],
+            8,
+        ),
+    ];
+    let run = |size: i32, ticks: usize, creative: bool, start: DVec3| {
+        let mut world = World::new(5, crate::WorldType::Flat);
+        // Slimes sleep while a column within 32 blocks is unloaded.
+        for (x, z) in (-4..=4).flat_map(|x| (-4..=4).map(move |z| (x, z))) {
+            world.ensure_chunk(crate::ChunkPos { x, z }).unwrap();
+        }
+        let mut sim = crate::Sim::new(world).unwrap();
+        sim.execute_command("/gamerule doMobSpawning false");
+        sim.execute_command("/difficulty hard");
+        sim.player.set_creative(creative);
+        sim.player.position = DVec3::new(8.5, 7., 8.5);
+        let kind = WorldEntityKind::Mob(MobSpecies::Slime);
+        sim.entities.spawn_extended(kind, start, DVec3::ZERO);
+        let e = sim.entities.extra.last_mut().unwrap();
+        e.original.insert("Size".into(), Tag::Int(size - 1));
+        e.rng = JavaRandom::new(1234);
+        for _ in 0..=ticks {
+            sim.step(crate::InputFrame::default()).unwrap();
+        }
+        let e = &sim.entities.extra[0];
+        let p = e.state.position;
+        let [yaw, pitch] = [e.state.yaw, e.state.head_pitch].map(f64::from);
+        let squish = f64::from(e.slime_squish[1]);
+        ([p.x, p.y, p.z, yaw, pitch, squish], sim.player.health)
+    };
+    let near = DVec3::new(20.5, 7.5, 12.5);
+    for (size, tick, want, health) in chase {
+        let (got, hp) = run(size, tick, false, near);
+        assert_eq!(hp, health, "size {size} tick {tick}");
+        for (got, want) in got.into_iter().zip(want) {
+            assert!((got - want).abs() < 1e-4, "{size} {tick}: {got} {want}");
+        }
+    }
+    // Creative players and those 16 blocks away are never faced, only hopped around.
+    for (creative, start) in [(true, near), (false, DVec3::new(28.5, 7.5, 8.5))] {
+        let (got, _) = run(4, 40, creative, start);
+        assert_eq!(got[4], 0.);
+        assert!(got[3] != 0. && got[3].abs() <= 135., "{got:?}");
     }
 }

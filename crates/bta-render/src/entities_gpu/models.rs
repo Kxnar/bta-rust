@@ -63,6 +63,11 @@ fn mesh_defs() -> Vec<MeshDef> {
         def("creeper", "creeper", "creeper"),
         def("creeper.charged", "creeper.charged", "creeper_charged"),
         def("spider", "spider", "spider"),
+        def("spider_eyes", "spider", "spider_eyes"),
+        MeshDef {
+            bones: Some(&["leftArm", "leftSleeve"]),
+            ..def("map.left_arm", "player.base.steve.arms", "player")
+        },
         MeshDef {
             bones: Some(&["rightArm", "rightSleeve"]),
             ..def("player.base.steve.arms", "player.base.steve.arms", "player")
@@ -120,11 +125,7 @@ fn mesh_defs() -> Vec<MeshDef> {
     }
     v.extend(SKINS.iter().filter_map(|&(key, _)| {
         let material = key.strip_prefix("statue_")?;
-        let model = if material == "pigman" {
-            "pigman"
-        } else {
-            "player.base.steve"
-        };
+        let model = statue_model(material);
         Some(def(key, model, key))
     }));
     for &(key, _, count) in SKIN_VARIANTS {
@@ -137,7 +138,27 @@ fn mesh_defs() -> Vec<MeshDef> {
             ..base.clone()
         }));
     }
-    for m in ArmorMaterial::ALL {
+    // The two quivers and skates use the slot geometry with their own skins.
+    for (m, piece, model) in [
+        (
+            ArmorMaterial::Quiver,
+            "chestplate",
+            "humanoid.armor.chestplate",
+        ),
+        (
+            ArmorMaterial::GoldenQuiver,
+            "chestplate",
+            "humanoid.armor.chestplate",
+        ),
+        (ArmorMaterial::IceSkates, "boots", "humanoid.armor.boots"),
+    ] {
+        let skin = format!("armor_{}", m.texture_stem());
+        v.push(MeshDef {
+            inflate: 1.,
+            ..def(&armor_key(m, piece), model, &skin)
+        });
+    }
+    for m in ArmorMaterial::STANDARD {
         let stem = m.texture_stem();
         for (piece, model, layer, inflate) in [
             ("helmet", "humanoid.armor.helmet", 1, 1.),
@@ -440,6 +461,45 @@ mod tests {
                 Some(SKINS.len() + 4 + 3 + 2)
             );
             assert_eq!(SkinSet::layer("chicken_4"), None);
+            let defs = mesh_defs();
+            for (key, model, skin) in [
+                (
+                    "armor.quiver.chestplate",
+                    "humanoid.armor.chestplate",
+                    "armor_quiver",
+                ),
+                (
+                    "armor.quiver_golden.chestplate",
+                    "humanoid.armor.chestplate",
+                    "armor_quiver_golden",
+                ),
+                ("armor.skates.boots", "humanoid.armor.boots", "armor_skates"),
+            ] {
+                let gear = defs.iter().find(|d| d.key == key).unwrap();
+                assert_eq!(
+                    (gear.model, gear.skin.as_str(), gear.inflate),
+                    (model, skin, 1.)
+                );
+            }
+            for n in 0..4 {
+                let suffix = if n == 0 {
+                    String::new()
+                } else {
+                    format!("#{n}")
+                };
+                let eye = defs
+                    .iter()
+                    .find(|d| d.key == format!("spider_eyes{suffix}"))
+                    .unwrap();
+                assert_eq!(eye.model, "spider");
+                let layer = SkinSet::layer(&eye.skin).unwrap() as usize;
+                let path = if layer < SKINS.len() {
+                    SKINS[layer].1.to_owned()
+                } else {
+                    variant_skins().nth(layer - SKINS.len()).unwrap().1
+                };
+                assert_eq!(path, format!("entity/spider/eyes/{n}.png"));
+            }
         }
     }
 }

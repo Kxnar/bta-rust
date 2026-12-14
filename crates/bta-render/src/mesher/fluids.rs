@@ -6,7 +6,7 @@ impl BlockMesh<'_> {
     /// `BlockModelFluid`: per-corner heights from `getFluidHeight`, flowing
     /// texture rotated along the flow vector, sides down to each edge's corners.
     pub(super) fn fluid(&mut self) {
-        let same = |id: u16| fluid_kind(id) == fluid_kind(self.id);
+        let same = |id: u16| same_fluid(id, self.id);
         let percent = |meta: u8| f32::from(if meta >= 8 { 0 } else { meta } + 1) / 8.;
         let above_same = same(self.neighbor(1).id);
         // RenderBlocks.getFluidHeight for the corner at (+cx, +cz) of this block.
@@ -75,11 +75,8 @@ impl BlockMesh<'_> {
                 .fold(0u8, max_light)
         });
         let v = self.visual;
-        let flowing = self.assets.atlas.layer(if fluid_kind(self.id) == 2 {
-            "minecraft:block/fluid/lava/flowing"
-        } else {
-            "minecraft:block/fluid/water/flowing"
-        });
+        // BlockModelFluid assigns the material's flowing sprite to every side.
+        let flowing = v.side_layers[2];
         let flat = flow == Vec3::ZERO
             && (h[0] * 16.).fract() == 0.
             && h.iter().all(|&y| y == h[0])
@@ -103,12 +100,7 @@ impl BlockMesh<'_> {
                     flowing,
                     CORNERS.map(|[x, z]| {
                         let (u, w) = ((x as f32 - 0.5) * 0.5, (z as f32 - 0.5) * 0.5);
-                        // The 32px flowing water sprite repeats its 16px simulation twice.
-                        let repeat = if fluid_kind(self.id) == 1 { 2. } else { 1. };
-                        [
-                            (0.5 + u * c - w * s) * repeat,
-                            (0.5 + u * s + w * c) * repeat,
-                        ]
+                        [0.5 + u * c - w * s, 0.5 + u * s + w * c]
                     }),
                 )
             };
@@ -152,7 +144,12 @@ impl BlockMesh<'_> {
             };
             self.custom(
                 [pa, pb, pb + Vec3::Y * hb, pa + Vec3::Y * ha],
-                [[0., 1.], [1., 1.], [1., 1. - hb / 16.], [0., 1. - ha / 16.]],
+                [
+                    [0.5, 0.5],
+                    [0., 0.5],
+                    [0., 0.5 - hb / 32.],
+                    [0.5, 0.5 - ha / 32.],
+                ],
                 layer,
                 [self.neighbor(dir).light; 4],
                 [shade; 4],
@@ -161,11 +158,10 @@ impl BlockMesh<'_> {
         }
     }
 }
-/// 1 for water, 2 for lava, 0 otherwise.
-fn fluid_kind(id: u16) -> u8 {
-    match id {
-        270..=271 => 1,
-        272..=273 => 2,
-        _ => 0,
-    }
+pub(super) fn same_fluid(a: u16, b: u16) -> bool {
+    // Never give air and unclassified blocks a shared fluid identity.
+    matches!(
+        (a, b),
+        (270..=271, 270..=271) | (272..=273, 272..=273) | (1062..=1063, 1062..=1063)
+    )
 }

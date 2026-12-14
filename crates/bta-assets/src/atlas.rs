@@ -1,5 +1,4 @@
-//! Block `Texture2DArray` baker: every block/fluid/particle texture normalized to a
-//! 16x16 RGBA8 layer. Layer 0 is a procedural magenta/black "missing" texture.
+//! Native-resolution block sprites. Layer zero is the missing texture.
 //!
 //! BTA ships per-texel mask siblings next to some textures: `<tex>.cmask.png` (which
 //! texels receive the biome/colour tint) and `<tex>.emiss.png` (which texels glow at
@@ -19,8 +18,6 @@ pub(crate) const TILE: u32 = 16;
 pub(crate) const LAYER_BYTES: usize = (TILE * TILE * 4) as usize;
 pub(crate) const MISSING_LAYER: u16 = 0;
 pub(crate) const MISSING_NAME: &str = "minecraft:missingno";
-/// Bytes per layer in the 8-bit mask planes (`cmask_bytes`, `emiss_bytes`).
-pub(crate) const MASK_LAYER_BYTES: usize = (TILE * TILE) as usize;
 /// Colour-mask value for texels of a texture without a `.cmask.png` (tint everything).
 pub(crate) const CMASK_DEFAULT: u8 = 255;
 /// Emissive-mask value for texels of a texture without an `.emiss.png` (no glow).
@@ -43,13 +40,31 @@ fn pixel_bytes<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Err
     }
 }
 
-/// Pre-baked block texture array, uploaded directly as a GPU `Texture2DArray`.
+/// Offset in texels into the packed planes and native frame dimensions.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct Sprite {
+    pub offset: usize,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Sprite {
+    fn range(self, channels: usize) -> std::ops::Range<usize> {
+        self.offset * channels
+            ..(self.offset + self.width as usize * self.height as usize) * channels
+    }
+}
+
+/// Packed native frames. Width and height are maximum layer dimensions.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BlockTextureArray {
     pub width: u32,
     pub height: u32,
     pub layers: u32,
-    /// `layers * 16 * 16 * 4` bytes, layer-major, rows top-to-bottom.
+    pub sprites: Vec<Sprite>,
+    pub mask_sprites: [Vec<Sprite>; 2],
+    pub mask_animations: [Vec<TextureAnimation>; 2],
+    /// RGBA bytes, layer-major, rows top-to-bottom.
     #[serde(deserialize_with = "pixel_bytes")]
     pub rgba_bytes: Vec<u8>,
     pub(crate) name_to_layer: FxHashMap<String, u16>,
@@ -60,11 +75,11 @@ pub struct BlockTextureArray {
     pub(crate) layer_is_translucent: Vec<bool>,
     /// Animated textures (vertical frame strips); frame 0 is the base layer.
     pub animations: Vec<TextureAnimation>,
-    /// `layers * 16 * 16` bytes: per-texel tint weight from the sibling `.cmask.png`
+    /// Per-texel tint weight from the sibling `.cmask.png`
     /// (red channel scaled by alpha), or `CMASK_DEFAULT` (255) if there is none.
     #[serde(deserialize_with = "pixel_bytes")]
     pub cmask_bytes: Vec<u8>,
-    /// `layers * 16 * 16` bytes: per-texel emissive weight from the sibling `.emiss.png`
+    /// Per-texel emissive weight from the sibling `.emiss.png`
     /// (red channel scaled by alpha), or `EMISS_DEFAULT` (0) if there is none.
     #[serde(deserialize_with = "pixel_bytes")]
     pub emiss_bytes: Vec<u8>,
@@ -85,7 +100,7 @@ pub struct TextureAnimation {
     pub frame_order: Vec<u16>,
     /// Effective ticks for each entry of `frame_order`. Empty for uniform timing.
     pub frame_times: Vec<u32>,
-    /// `frame_count * 16 * 16 * 4` bytes of normalized frames.
+    /// Concatenated native RGBA frames.
     #[serde(deserialize_with = "pixel_bytes")]
     pub frames_rgba: Vec<u8>,
 }
@@ -108,20 +123,15 @@ impl BlockTextureArray {
     }
 
     pub fn layer_rgba(&self, layer: u16) -> &[u8] {
-        let start = layer as usize * LAYER_BYTES;
-        &self.rgba_bytes[start..start + LAYER_BYTES]
+        &self.rgba_bytes[self.sprites[layer as usize].range(4)]
     }
 
-    /// 256-byte colour mask of `layer` (row-major, top-to-bottom).
     pub fn layer_cmask(&self, layer: u16) -> &[u8] {
-        let start = layer as usize * MASK_LAYER_BYTES;
-        &self.cmask_bytes[start..start + MASK_LAYER_BYTES]
+        &self.cmask_bytes[self.mask_sprites[0][layer as usize].range(1)]
     }
 
-    /// 256-byte emissive mask of `layer` (row-major, top-to-bottom).
     pub fn layer_emiss(&self, layer: u16) -> &[u8] {
-        let start = layer as usize * MASK_LAYER_BYTES;
-        &self.emiss_bytes[start..start + MASK_LAYER_BYTES]
+        &self.emiss_bytes[self.mask_sprites[1][layer as usize].range(1)]
     }
 
     pub fn texture_count(&self) -> usize {
@@ -152,93 +162,30 @@ impl RgbaImage {
         let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
         Self::decode_png(&bytes).with_context(|| format!("decoding {}", path.display()))
     }
-
-    #[inline]
-    fn px(&self, x: u32, y: u32) -> [u8; 4] {
-        let i = ((y * self.width + x) * 4) as usize;
-        [
-            self.rgba[i],
-            self.rgba[i + 1],
-            self.rgba[i + 2],
-            self.rgba[i + 3],
-        ]
-    }
 }
 
-/// Result of normalizing one source texture.
-#[derive(Debug, Clone)]
-pub struct NormalizedTexture {
-    /// Frames, each exactly 16x16 RGBA8 (`LAYER_BYTES`). Frame 0 is the base layer.
-    pub frames: Vec<Vec<u8>>,
+/// Split only strips with animation metadata. Static rectangular sprites retain all rows.
+fn decode_sprite(img: RgbaImage, metadata: Option<&[u8]>) -> (RgbaImage, Option<TextureAnimation>) {
+    let meta = metadata
+        .and_then(|m| serde_json::from_slice::<McMeta>(m).ok())
+        .and_then(|m| m.animation);
+    if let Some(meta) = meta
+        && img.height > img.width
+        && img.height.is_multiple_of(img.width)
+    {
+        let size = img.width as usize * img.width as usize * 4;
+        let first = RgbaImage {
+            width: img.width,
+            height: img.width,
+            rgba: img.rgba[..size].to_vec(),
+        };
+        let count = img.height / img.width;
+        return (first, Some(meta.into_texture(count, img.rgba)));
+    }
+    (img, None)
 }
 
-/// Normalize a source image to 16x16 frames.
-///
-/// * `16 x (16*N)` vertical strips (and generally `W x (W*N)`) become N frames.
-/// * Frames whose size is an integer multiple of 16 are box-filtered (alpha weighted).
-/// * Anything else is nearest-neighbour resampled.
-pub fn normalize_texture(img: &RgbaImage) -> NormalizedTexture {
-    let (w, h) = (img.width.max(1), img.height.max(1));
-    let (frame_h, count) = if h > w && h % w == 0 {
-        (w, h / w)
-    } else {
-        (h, 1)
-    };
-    let frames = (0..count)
-        .map(|f| resample_frame(img, f * frame_h, w, frame_h))
-        .collect();
-    NormalizedTexture { frames }
-}
-
-fn resample_frame(img: &RgbaImage, y0: u32, w: u32, h: u32) -> Vec<u8> {
-    let mut out = vec![0u8; LAYER_BYTES];
-    if img.rgba.len() < (img.width * img.height * 4) as usize || img.width == 0 {
-        return missing_texture();
-    }
-    if w == TILE && h == TILE {
-        for y in 0..TILE {
-            let src = (((y0 + y) * img.width) * 4) as usize;
-            let dst = (y * TILE * 4) as usize;
-            out[dst..dst + (TILE * 4) as usize]
-                .copy_from_slice(&img.rgba[src..src + (TILE * 4) as usize]);
-        }
-        return out;
-    }
-    let box_filter = w.is_multiple_of(TILE) && h.is_multiple_of(TILE);
-    for ty in 0..TILE {
-        for tx in 0..TILE {
-            let px = if box_filter {
-                let (bw, bh) = (w / TILE, h / TILE);
-                let (mut r, mut g, mut b, mut a) = (0u64, 0u64, 0u64, 0u64);
-                for sy in 0..bh {
-                    for sx in 0..bw {
-                        let p = img.px(tx * bw + sx, y0 + ty * bh + sy);
-                        let pa = p[3] as u64;
-                        r += p[0] as u64 * pa;
-                        g += p[1] as u64 * pa;
-                        b += p[2] as u64 * pa;
-                        a += pa;
-                    }
-                }
-                let n = (bw * bh) as u64;
-                match (r.checked_div(a), g.checked_div(a), b.checked_div(a)) {
-                    (Some(r), Some(g), Some(b)) => [r as u8, g as u8, b as u8, (a / n) as u8],
-                    _ => [0, 0, 0, 0],
-                }
-            } else {
-                let sx = (tx * w / TILE).min(w - 1);
-                let sy = (ty * h / TILE).min(h - 1);
-                img.px(sx, y0 + sy)
-            };
-            let i = ((ty * TILE + tx) * 4) as usize;
-            out[i..i + 4].copy_from_slice(&px);
-        }
-    }
-    out
-}
-
-/// Procedural 16x16 magenta/black checkerboard (8x8 quadrants).
-pub(crate) fn missing_texture() -> Vec<u8> {
+fn missing_texture() -> Vec<u8> {
     let mut out = vec![0u8; LAYER_BYTES];
     for y in 0..TILE {
         for x in 0..TILE {
@@ -283,11 +230,8 @@ struct McMetaAnimation {
 }
 
 impl McMetaAnimation {
-    fn into_texture(self, layer: u16, tex: NormalizedTexture) -> Option<TextureAnimation> {
-        if tex.frames.len() < 2 {
-            return None;
-        }
-        let frame_count = tex.frames.len().min(u16::MAX as usize) as u16;
+    fn into_texture(self, count: u32, frames_rgba: Vec<u8>) -> TextureAnimation {
+        let frame_count = count.min(u16::MAX as u32) as u16;
         let frame_time = self.frametime.unwrap_or(1).max(1) as u32;
         let (frame_order, mut frame_times): (Vec<_>, Vec<_>) = self
             .frames
@@ -305,24 +249,21 @@ impl McMetaAnimation {
         if frame_times.iter().all(|&time| time == frame_time) {
             frame_times.clear();
         }
-        Some(TextureAnimation {
-            layer,
+        TextureAnimation {
+            layer: 0,
             frame_count,
             frame_time,
             interpolate: self.interpolate,
             frame_order,
             frame_times,
-            frames_rgba: tex.frames.concat(),
-        })
+            frames_rgba,
+        }
     }
 }
 
 /// Decode a runtime item icon's frame strip using the same metadata as blocks.
 pub fn decode_item_animation(img: &RgbaImage, metadata: &[u8]) -> Option<TextureAnimation> {
-    serde_json::from_slice::<McMeta>(metadata)
-        .ok()?
-        .animation?
-        .into_texture(0, normalize_texture(img))
+    decode_sprite(img.clone(), Some(metadata)).1
 }
 
 /// True for `.cmask.png` / `.emiss.png` mask siblings (never layers of their own).
@@ -339,6 +280,7 @@ pub(crate) struct TextureSourceData {
     pub(crate) cmask: Option<Vec<u8>>,
     /// Sibling `.emiss.png` bytes.
     pub(crate) emiss: Option<Vec<u8>>,
+    mask_meta: [Option<Vec<u8>>; 2],
 }
 
 /// Bake all PNGs under `<texture_dir>` (normally `.../assets/minecraft/textures/block`)
@@ -394,6 +336,7 @@ fn bake_block_sources(sources: &[(String, PathBuf)]) -> Result<BlockTextureArray
             mcmeta: std::fs::read(append_ext(p, ".mcmeta")).ok(),
             cmask: sibling(CMASK_SUFFIX),
             emiss: sibling(EMISS_SUFFIX),
+            mask_meta: [sibling(".cmask.png.mcmeta"), sibling(".emiss.png.mcmeta")],
         })
     })
 }
@@ -404,23 +347,18 @@ fn append_ext(p: &Path, ext: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// 16x16 single-channel mask from a mask PNG: red channel scaled by alpha, frame 0.
-pub(crate) fn mask_plane(png: &[u8]) -> Result<Vec<u8>> {
-    let img = RgbaImage::decode_png(png)?;
-    let frame = normalize_texture(&img).frames.swap_remove(0);
-    Ok(frame
-        .as_chunks::<4>()
+pub fn mask_plane(rgba: &[u8]) -> Vec<u8> {
+    rgba.as_chunks::<4>()
         .0
         .iter()
         .map(|p| ((p[0] as u32 * p[3] as u32 + 127) / 255) as u8)
-        .collect())
+        .collect()
 }
 
+type DecodedSprite = (RgbaImage, Option<TextureAnimation>);
 struct DecodedTexture {
-    tex: NormalizedTexture,
-    anim: Option<McMetaAnimation>,
-    cmask: Option<Vec<u8>>,
-    emiss: Option<Vec<u8>>,
+    base: DecodedSprite,
+    masks: [Option<DecodedSprite>; 2],
 }
 
 /// Bake from `(name, source)` pairs; `read` yields the PNG plus optional `.mcmeta`,
@@ -441,6 +379,7 @@ where
                 mcmeta: meta,
                 cmask,
                 emiss,
+                mask_meta,
             } = match read(src) {
                 Ok(v) => v,
                 Err(e) => {
@@ -448,17 +387,6 @@ where
                     return None;
                 }
             };
-            let plane = |bytes: Option<Vec<u8>>, kind: &str| {
-                bytes.and_then(|b| match mask_plane(&b) {
-                    Ok(p) => Some(p),
-                    Err(e) => {
-                        tracing::warn!("atlas: cannot decode {kind} mask of {name}: {e:#}");
-                        None
-                    }
-                })
-            };
-            let cmask = plane(cmask, "cmask");
-            let emiss = plane(emiss, "emiss");
             let img = match RgbaImage::decode_png(&png) {
                 Ok(i) => i,
                 Err(e) => {
@@ -466,22 +394,14 @@ where
                     return None;
                 }
             };
-            let anim = meta
-                .and_then(|m| serde_json::from_slice::<McMeta>(&m).ok())
-                .and_then(|m| m.animation);
-            let tex = if anim.is_some() {
-                normalize_texture(&img)
-            } else {
-                NormalizedTexture {
-                    frames: vec![resample_frame(&img, 0, img.width, img.height)],
-                }
-            };
-            Some(DecodedTexture {
-                tex,
-                anim,
-                cmask,
-                emiss,
-            })
+            let base = decode_sprite(img, meta.as_deref());
+            let mut meta = mask_meta.iter();
+            let masks = [cmask, emiss].map(|bytes| {
+                let metadata = meta.next().unwrap().as_deref();
+                let image = RgbaImage::decode_png(&bytes?).ok()?;
+                Some(decode_sprite(image, metadata))
+            });
+            Some(DecodedTexture { base, masks })
         })
         .collect();
 
@@ -490,29 +410,40 @@ where
         height: TILE,
         ..Default::default()
     };
-    let missing = missing_texture();
+    let missing = RgbaImage {
+        width: TILE,
+        height: TILE,
+        rgba: missing_texture(),
+    };
     push_layer(&mut atlas, MISSING_NAME.to_string(), &missing, None, None);
     for ((name, _), dec) in sources.iter().zip(decoded) {
         let Some(DecodedTexture {
-            tex,
-            anim,
-            cmask,
-            emiss,
+            base: (img, anim),
+            masks,
         }) = dec
         else {
             continue;
         };
-        if atlas.layers as usize >= u16::MAX as usize {
-            anyhow::bail!("too many block textures for u16 layer indices");
+        let layer = u16::try_from(atlas.layers).context("too many block textures")?;
+        let mut planes = [None, None];
+        for (index, mask) in masks.into_iter().enumerate() {
+            if let Some((image, animation)) = mask {
+                planes[index] = Some(image);
+                if let Some(mut animation) = animation {
+                    animation.layer = layer;
+                    atlas.mask_animations[index].push(animation);
+                }
+            }
         }
-        let layer = push_layer(
+        push_layer(
             &mut atlas,
             name.clone(),
-            &tex.frames[0],
-            cmask.as_deref(),
-            emiss.as_deref(),
+            &img,
+            planes[0].as_ref(),
+            planes[1].as_ref(),
         );
-        if let Some(anim) = anim.and_then(|meta| meta.into_texture(layer, tex)) {
+        if let Some(mut anim) = anim {
+            anim.layer = layer;
             atlas.animations.push(anim);
         }
     }
@@ -522,35 +453,53 @@ where
 fn push_layer(
     atlas: &mut BlockTextureArray,
     name: String,
-    rgba: &[u8],
-    cmask: Option<&[u8]>,
-    emiss: Option<&[u8]>,
-) -> u16 {
+    image: &RgbaImage,
+    cmask: Option<&RgbaImage>,
+    emiss: Option<&RgbaImage>,
+) {
     let layer = atlas.layers as u16;
+    let rgba = &image.rgba;
+    atlas.width = atlas.width.max(image.width);
+    atlas.height = atlas.height.max(image.height);
+    atlas.sprites.push(Sprite {
+        offset: atlas.rgba_bytes.len() / 4,
+        width: image.width,
+        height: image.height,
+    });
     let (has_alpha, translucent) = alpha_flags(rgba);
     atlas.rgba_bytes.extend_from_slice(rgba);
-    match cmask {
-        Some(m) => atlas.cmask_bytes.extend_from_slice(m),
-        None => atlas
-            .cmask_bytes
-            .extend(std::iter::repeat_n(CMASK_DEFAULT, MASK_LAYER_BYTES)),
-    }
-    match emiss {
-        Some(m) => atlas.emiss_bytes.extend_from_slice(m),
-        None => atlas
-            .emiss_bytes
-            .extend(std::iter::repeat_n(EMISS_DEFAULT, MASK_LAYER_BYTES)),
-    }
     atlas.layer_has_cmask.push(cmask.is_some());
-    atlas
-        .layer_is_emissive
-        .push(emiss.is_some_and(|m| m.iter().any(|&v| v != 0)));
+    atlas.layer_is_emissive.push(emiss.is_some_and(|m| {
+        m.rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|p| u16::from(p[0]) * u16::from(p[3]) >= 128)
+    }));
+    for (index, (mask, bytes, default)) in [
+        (cmask, &mut atlas.cmask_bytes, CMASK_DEFAULT),
+        (emiss, &mut atlas.emiss_bytes, EMISS_DEFAULT),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dims = mask.unwrap_or(image);
+        atlas.mask_sprites[index].push(Sprite {
+            offset: bytes.len(),
+            width: dims.width,
+            height: dims.height,
+        });
+        if let Some(mask) = mask {
+            bytes.extend(mask_plane(&mask.rgba));
+        } else {
+            bytes.extend(std::iter::repeat_n(default, rgba.len() / 4));
+        }
+    }
     atlas.name_to_layer.insert(name.clone(), layer);
     atlas.layer_names.push(name);
     atlas.layer_has_alpha.push(has_alpha);
     atlas.layer_is_translucent.push(translucent);
     atlas.layers += 1;
-    layer
 }
 
 fn collect_pngs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
@@ -572,58 +521,23 @@ fn collect_pngs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn solid(w: u32, h: u32, f: impl Fn(u32, u32) -> [u8; 4]) -> RgbaImage {
-        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-        for y in 0..h {
-            for x in 0..w {
-                rgba.extend_from_slice(&f(x, y));
-            }
-        }
-        RgbaImage {
-            width: w,
-            height: h,
-            rgba,
-        }
-    }
-
     #[test]
-    fn normalize_and_alpha_flags() {
-        let img = solid(16, 16, |x, y| [x as u8, y as u8, 7, 255]);
-        let n = normalize_texture(&img);
-        assert_eq!((n.frames.len(), &n.frames[0]), (1, &img.rgba));
-
-        let strip = solid(16, 64, |_, y| [(y / 16) as u8 * 10, 0, 0, 255]);
-        let n = normalize_texture(&strip);
-        assert_eq!(n.frames.len(), 4);
-        assert_eq!(&n.frames[0][0..4], &[0, 0, 0, 255]);
-        assert_eq!(&n.frames[3][0..4], &[30, 0, 0, 255]);
-        assert!(n.frames.iter().all(|f| f.len() == LAYER_BYTES));
-
-        let hi = solid(32, 32, |x, y| {
-            let v = if (x + y) % 2 == 0 { 0 } else { 200 };
-            [v, v, v, 255]
-        });
+    fn native_frames_and_alpha_flags() {
+        let image = RgbaImage {
+            width: 32,
+            height: 256,
+            rgba: (0..32 * 256)
+                .flat_map(|i| [i as u8, (i / 1024) as u8, 7, 255])
+                .collect(),
+        };
+        let (first, anim) = decode_sprite(image.clone(), Some(br#"{"animation":{"frametime":7}}"#));
+        let anim = anim.unwrap();
         assert_eq!(
-            &normalize_texture(&hi).frames[0][0..4],
-            &[100, 100, 100, 255]
+            (first.width, first.height, anim.frame_count, anim.frame_time),
+            (32, 32, 8, 7)
         );
-
-        let hi_alpha = solid(32, 32, |x, _| {
-            if x % 2 == 0 {
-                [255, 0, 0, 255]
-            } else {
-                [0, 255, 0, 0]
-            }
-        });
-        assert_eq!(
-            &normalize_texture(&hi_alpha).frames[0][0..4],
-            &[255, 0, 0, 127]
-        );
-
-        let lo = solid(8, 8, |x, y| [x as u8, y as u8, 0, 255]);
-        let i = (5 * 16 + 3) * 4;
-        assert_eq!(&normalize_texture(&lo).frames[0][i..i + 4], &[1, 2, 0, 255]);
-
+        assert_eq!(first.rgba, image.rgba[..4096]);
+        assert_eq!(anim.frames_rgba, image.rgba);
         let m = missing_texture();
         assert_eq!(
             (&m[0..4], &m[8 * 4..8 * 4 + 4]),
@@ -682,6 +596,30 @@ mod tests {
                 .unwrap();
             out
         };
+        let hd = image::RgbaImage::from_fn(64, 128, |x, y| image::Rgba([x as u8, y as u8, 0, 255]));
+        let meta = Some(br#"{"animation":{"frametime":3}}"#.to_vec());
+        let baked = bake_from_sources_with_masks(
+            &[("minecraft:block/hd".into(), png(hd.clone()))],
+            |bytes| {
+                Ok(TextureSourceData {
+                    png: bytes.clone(),
+                    mcmeta: meta.clone(),
+                    emiss: Some(bytes.clone()),
+                    mask_meta: [None, meta.clone()],
+                    cmask: Some(png(image::RgbaImage::from_pixel(
+                        16,
+                        16,
+                        image::Rgba([57, 0, 0, 255]),
+                    ))),
+                })
+            },
+        )
+        .unwrap();
+        assert_eq!(baked.layer_rgba(1), &hd.as_raw()[..64 * 64 * 4]);
+        assert_eq!(baked.layer_cmask(1), [57; 256]);
+        assert_eq!(baked.layer_emiss(1)[63], 63);
+        assert_eq!(baked.mask_animations[1][0].frames_rgba, *hd.as_raw());
+        assert_eq!(baked.animations[0].frames_rgba, *hd.as_raw());
         let base = png(image::RgbaImage::from_pixel(
             16,
             16,
@@ -706,6 +644,7 @@ mod tests {
                 mcmeta: None,
                 cmask: c.clone(),
                 emiss: e.clone(),
+                ..Default::default()
             })
         })
         .unwrap();

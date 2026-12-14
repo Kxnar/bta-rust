@@ -188,6 +188,13 @@ pub(crate) fn dimension_of(sim: &Sim) -> Dimension {
 
 /// Armor model material from an armor item's namespace id.
 pub(crate) fn armor_material(reg: &RegistryBundle, item: u16) -> Option<ArmorMaterial> {
+    // Both Java renderers dispatch these items before the generic armor material.
+    match item {
+        16508 => return Some(ArmorMaterial::Quiver),
+        16501 => return Some(ArmorMaterial::GoldenQuiver),
+        16527 => return Some(ArmorMaterial::IceSkates),
+        _ => {}
+    }
     let ns = &reg.items.iter().find(|i| i.id == item)?.namespace_id;
     if !ns.contains("armor_") {
         return None;
@@ -1007,6 +1014,7 @@ impl ClientEffects {
         };
         let model = self.player_model(sim, partial);
         FrameEffects {
+            held_map: sim.held_map(),
             contextual_fov: self.fov_modification,
             camera_death_time: sim.player.death_ticks().map(|ticks| f32::from(ticks) + t),
             dimension: dimension_of(sim),

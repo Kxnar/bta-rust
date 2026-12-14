@@ -487,10 +487,8 @@ pub(crate) fn decode_slots<const N: usize>(t: &Tag) -> [Option<ItemStack>; N] {
 fn decode_slot_list<const N: usize>(t: &Tag, key: &str) -> [Option<ItemStack>; N] {
     let mut out = [None; N];
     for v in t.get_list(key).unwrap_or_default() {
-        if let Some(slot) = v
-            .get_byte("Slot")
-            .and_then(|i| out.get_mut(i as u8 as usize))
-        {
+        let index = v.get_byte("Slot").unwrap_or_default() as u8;
+        if let Some(slot) = out.get_mut(usize::from(index)) {
             *slot = crate::save_state::stack(v);
         }
     }
@@ -511,6 +509,12 @@ pub(crate) const BASKET_CAPACITY: u64 = 1728;
 
 // Only stored when the final rejected pickup left the Java cache stale.
 pub(crate) const BASKET_CACHE: &str = "BtaRustBasketUnits";
+/// BlockLogicBasket.getFillLevel, in sixteenths above the basket floor.
+pub fn basket_fill_level(tile: &Tag, blocks: &crate::BlockTable) -> u8 {
+    let fraction = basket_fill(tile, blocks) as f32 / BASKET_CAPACITY as f32;
+    (10.0 * fraction.min(1.0)).ceil() as u8
+}
+
 pub(crate) fn basket_fill(tile: &Tag, blocks: &crate::BlockTable) -> u64 {
     tile.get_int(BASKET_CACHE).map_or_else(
         || basket_units(tile.get_list("Items").unwrap_or_default(), blocks),

@@ -12,6 +12,7 @@ pub(crate) mod farming;
 mod fluids;
 mod interaction;
 mod item_editor;
+pub mod maps;
 pub use item_editor::ItemEditor;
 mod layers;
 mod lightning;
@@ -38,6 +39,7 @@ pub use commands::FillMode;
 pub use effects::{ParticleEvent, ParticleKind};
 pub(crate) use layers::has_layer_support;
 pub use lightning::VisibleBolt;
+pub use paintings::{PAINTING_BORDERS, painting_border_texture};
 pub(crate) use paintings::{painting_border, painting_box, painting_has_wall, painting_normal};
 #[cfg(test)]
 pub(crate) use paintings::{painting_direction, painting_position};
@@ -127,6 +129,7 @@ pub enum PlacementMode {
     Side,
 }
 pub struct Sim {
+    maps: maps::Maps,
     pub world: World,
     pub player: Player,
     pub inventory: Inventory,
@@ -280,6 +283,7 @@ impl Sim {
             .filter(|t| entities.load(t))
             .map(|_| entities.last_id());
         let mut sim = Self {
+            maps: maps::Maps::default(),
             bed_spawn,
             last_death,
             fog_brightness: Default::default(),
@@ -359,6 +363,7 @@ impl Sim {
             sim.raise_player();
         }
         sim.wake_loaded_player()?;
+        sim.tick_maps(false)?;
         Ok(sim)
     }
     pub fn precipitation_at(&self, position: BlockPos) -> Option<crate::Weather> {
@@ -1204,6 +1209,7 @@ impl Sim {
                 self.command(cmd)?;
             }
         }
+        self.tick_maps(true)?;
         let displayed = self.inventory.held();
         // The registry lookup runs only when the held stack's damage changed.
         let slot = self.inventory.active_slot_index();

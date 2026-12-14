@@ -195,5 +195,39 @@ fn inventory_crafting_and_nbt_roundtrips() {
         let plain = save_state::stack(&bare).unwrap();
         assert_eq!(plain, ItemStack::new(16385, 1));
         assert!(!save_state::write_stack(plain).contains_key("Data"));
+
+        // Java defaults a missing Slot to zero. Only the player loader
+        // skips a null duplicate instead of clearing the earlier stack.
+        let mut unnumbered = named(0, 42, "Moved");
+        if let Tag::Compound(fields) = &mut unnumbered {
+            fields.remove("Slot");
+        }
+        let mut empty = named(2, 0, "Empty");
+        if let Tag::Compound(fields) = &mut empty {
+            fields.insert("Count".into(), Tag::Byte(0));
+        }
+        let entries = Tag::List {
+            elem_tag: 10,
+            items: vec![unnumbered, named(2, 7, "Kept"), empty, named(80, 0, "Out")],
+        };
+        let chest = Tag::compound([
+            ("id", Tag::String("minecraft:chest".into())),
+            ("Items", entries.clone()),
+        ]);
+        let mut container = Container::decode(&chest).unwrap();
+        let moved = container.slot_mut(0, false).unwrap().take();
+        *container.slot_mut(4, true).unwrap() = moved;
+        let saved = container.encode(p(0, 0, 0), Some(&chest));
+        assert_eq!(saved.get_list("Items").unwrap(), &[named(4, 42, "Moved")]);
+
+        let old = Tag::compound([("Inventory", entries)]);
+        let mut player = Player::new(DVec3::ZERO);
+        player.armor[0] = Some(ItemStack::new(16426, 1));
+        save_state::read_player(&old, &mut player, &mut inv);
+        let saved = save_state::write_player(&old, &player, &inv);
+        assert_eq!(
+            saved.get_list("Inventory").unwrap(),
+            &[named(0, 42, "Moved"), named(2, 7, "Kept")]
+        );
     }
 }

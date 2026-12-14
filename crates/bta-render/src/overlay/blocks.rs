@@ -101,7 +101,17 @@ pub(super) fn block_entities(
     }
 }
 
-/// `EntityRendererPainting`: art on the front, `art/backing.png` elsewhere.
+/// EntityRendererPainting.getIndex uses texture coordinates from the top left.
+fn painting_border_index(x: u8, y: u8, width: u8, height: u8) -> u8 {
+    let band = |i, size| match (i == 0, i + 1 == size) {
+        (true, true) => 3,
+        (true, false) => 0,
+        (false, true) => 2,
+        _ => 1,
+    };
+    band(x, width) + 4 * band(y, height)
+}
+
 pub(super) fn paintings(
     out: &mut Vec<OverlayVertex>,
     ctx: &FrameCtx<'_>,
@@ -111,75 +121,146 @@ pub(super) fn paintings(
     for e in &ctx.frame.world.entities {
         let EntityAppearance::Painting {
             motive,
+            border,
             width,
             height,
         } = &e.kind
         else {
             continue;
         };
-        let Some(&art) = atlas.painting_layers.get(motive.as_str()) else {
+        let Some(&art) = atlas.painting_layers.get(motive) else {
             continue;
         };
-        let p = e.position.as_vec3();
-        let lit = sample_light(p);
-        let (w, h, depth) = (f32::from(*width) * 0.5, f32::from(*height) * 0.5, 1. / 32.);
-        let m = Mat4::from_translation(p) * ry(e.yaw);
-        let f = flags::MISC | flags::lit(lit);
-        let corner = |x: f32, y: f32, z: f32| m.transform_point3(Vec3::new(x, y, z));
-        // Front faces -Z in entity space (away from the wall).
-        push_quad(
-            out,
-            [
-                corner(w, -h, -depth),
-                corner(-w, -h, -depth),
-                corner(-w, h, -depth),
-                corner(w, h, -depth),
-            ],
-            [[0., 1.], [1., 1.], [1., 0.], [0., 0.]],
-            [255; 4],
-            art,
-            f,
-        );
-        let back_uv = [
-            [0., f32::from(*height)],
-            [f32::from(*width), f32::from(*height)],
-            [f32::from(*width), 0.],
-            [0., 0.],
-        ];
-        for quad in [
-            [
-                corner(-w, -h, depth),
-                corner(w, -h, depth),
-                corner(w, h, depth),
-                corner(-w, h, depth),
-            ],
-            [
-                corner(-w, h, -depth),
-                corner(-w, h, depth),
-                corner(w, h, depth),
-                corner(w, h, -depth),
-            ],
-            [
-                corner(w, -h, -depth),
-                corner(w, -h, depth),
-                corner(-w, -h, depth),
-                corner(-w, -h, -depth),
-            ],
-            [
-                corner(-w, -h, depth),
-                corner(-w, -h, -depth),
-                corner(-w, h, -depth),
-                corner(-w, h, depth),
-            ],
-            [
-                corner(w, -h, -depth),
-                corner(w, -h, depth),
-                corner(w, h, depth),
-                corner(w, h, -depth),
-            ],
-        ] {
-            push_quad(out, quad, back_uv, [255; 4], misc::ART_BACKING, f);
+        let frame = border.and_then(|key| atlas.painting_layers.get(key).copied());
+        let (w, h) = (f32::from(*width), f32::from(*height));
+        // Exact cardinal axes keep floor() at the same block as getPaintingLightIndex.
+        let right = match (e.yaw / 90.).round() as i32 & 3 {
+            0 => Vec3::X,
+            1 => Vec3::NEG_Z,
+            2 => Vec3::NEG_X,
+            _ => Vec3::Z,
+        };
+        let back = right.cross(Vec3::Y);
+        let point =
+            |x: f32, y: f32, z: f32| e.position.as_vec3() + right * x + Vec3::Y * y + back * z;
+        let key = Vec3::new(0.2, 1., -0.7).normalize();
+        let fill = Vec3::new(-0.2, 1., 0.7).normalize();
+        // Java draws the whole canvas before the slightly larger frame.
+        for border_layer in std::iter::once(None).chain(frame.map(Some)) {
+            let framed = border_layer.is_some();
+            let pad = if framed { 0.1 / 16. } else { 0. };
+            let z = -0.5 / 16. - pad;
+            let depth = 0.5 / 16.;
+            for x in 0..*width {
+                for y in 0..*height {
+                    let left = x == 0;
+                    let right_edge = x + 1 == *width;
+                    let bottom = y == 0;
+                    let top = y + 1 == *height;
+                    let x0 = f32::from(x) - w / 2. - if left { pad } else { 0. };
+                    let x1 = f32::from(x + 1) - w / 2. + if right_edge { pad } else { 0. };
+                    let y0 = f32::from(y) - h / 2. - if bottom { pad } else { 0. };
+                    let y1 = f32::from(y + 1) - h / 2. + if top { pad } else { 0. };
+                    let light = sample_light(point((x0 + x1) / 2., (y0 + y1) / 2., 0.));
+                    let mut face = |layer, normal: Vec3, points, [u0, v0, u1, v1]: [f32; 4]| {
+                        let shade =
+                            0.5 + 0.5 * (normal.dot(key).max(0.) + normal.dot(fill).max(0.));
+                        let mat = Material {
+                            layer,
+                            flags: flags::MISC | flags::lit(light),
+                            color: [255; 4],
+                        };
+                        quad(
+                            out,
+                            points,
+                            [[u0, v1], [u1, v1], [u1, v0], [u0, v0]],
+                            mat.with_shade(shade),
+                        );
+                    };
+                    // Corners run bottom-left to top-left as seen from the front.
+                    let corners = |d| {
+                        [
+                            point(x1, y0, d),
+                            point(x0, y0, d),
+                            point(x0, y1, d),
+                            point(x1, y1, d),
+                        ]
+                    };
+                    let front = corners(z);
+                    let rear = corners(depth);
+                    let tx = *width - x - 1;
+                    let ty = *height - y - 1;
+                    let (layer, u, v, span) = if let Some(layer) = border_layer {
+                        let index = painting_border_index(tx, ty, *width, *height);
+                        (
+                            layer,
+                            f32::from(index % 4) / 4.,
+                            f32::from(index / 4) / 4.,
+                            0.25,
+                        )
+                    } else {
+                        face(
+                            art,
+                            -back,
+                            front,
+                            [
+                                f32::from(tx) / w,
+                                f32::from(ty) / h,
+                                f32::from(tx + 1) / w,
+                                f32::from(ty + 1) / h,
+                            ],
+                        );
+                        face(misc::ART_BACKING, back, rear, [0., 0., 1., 1.]);
+                        (misc::ART_BACKING, 0., 0., 1.)
+                    };
+                    let (u1, v1, strip) = (u + span, v + span, span / 16.);
+                    if framed {
+                        face(layer, back, front, [u, v, u1, v1]);
+                    }
+                    let [a, b, c, d] = front;
+                    let [aa, bb, cc, dd] = rear;
+                    if bottom {
+                        let (near, far) = if framed {
+                            (v1, v1 - strip)
+                        } else {
+                            (v1 - strip, v1)
+                        };
+                        face(layer, Vec3::NEG_Y, [a, b, bb, aa], [u, far, u1, near]);
+                    }
+                    if top {
+                        let (near, far) = if framed {
+                            (v + strip, v)
+                        } else {
+                            (v, v + strip)
+                        };
+                        face(layer, Vec3::Y, [d, c, cc, dd], [u, far, u1, near]);
+                    }
+                    // The pinned renderer uses the opposite X normal on each side.
+                    if left {
+                        face(layer, right, [bb, b, c, cc], [u1 - strip, v, u1, v1]);
+                    }
+                    if right_edge {
+                        face(layer, -right, [aa, a, d, dd], [u, v, u + strip, v1]);
+                    }
+                }
+            }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn painting_border_tiles() {
+    for (w, h, expected) in [
+        (1, 1, &[15][..]),
+        (1, 3, &[3, 7, 11]),
+        (3, 1, &[12, 13, 14]),
+        (3, 3, &[0, 1, 2, 4, 5, 6, 8, 9, 10]),
+    ] {
+        let actual: Vec<_> = (0..h)
+            .flat_map(|y| (0..w).map(move |x| painting_border_index(x, y, w, h)))
+            .collect();
+        assert_eq!(actual, expected);
     }
 }
 
@@ -308,77 +389,134 @@ pub(super) fn push_wire_box(
     }
 }
 
+pub(super) fn basket_fills(
+    out: &mut Vec<OverlayVertex>,
+    effects: &FrameEffects,
+    assets: &PreparedAssets,
+    lighting: impl Fn(BlockPos) -> [(u8, u8); 4],
+) {
+    for te in &effects.tile_entities {
+        let TileEntityKind::Basket { level: level @ 1.. } = te.kind else {
+            continue;
+        };
+        let origin = Vec3::new(te.pos.x as f32, te.pos.y as f32, te.pos.z as f32);
+        let y = f32::from(level + 1) / 16.;
+        let layer = assets.atlas.layer("minecraft:block/basket/fill").into();
+        let corners = lighting(te.pos);
+        out.extend(TRI.map(|i| {
+            let [x, z] = CORNERS[i].map(|v| v as f32);
+            let (light, shade) = corners[i];
+            // Unorm8x4 carries both lightmap axes and AO through interpolation.
+            OverlayVertex {
+                p: (origin + Vec3::new(x, y, z)).to_array(),
+                uv: [x, z],
+                color: [(light & 15) * 17, (light >> 4) * 17, shade, 255],
+                layer,
+                flags: flags::BASKET_FILL,
+            }
+        }));
+    }
+}
+
 pub(super) fn flags_tile_entities(
     out: &mut Vec<OverlayVertex>,
     effects: &FrameEffects,
+    eye: Vec3,
     sample_light: &impl Fn(Vec3) -> u8,
 ) {
     for te in &effects.tile_entities {
+        let origin = Vec3::new(te.pos.x as f32, te.pos.y as f32, te.pos.z as f32);
+        let base = origin + Vec3::new(0.5, 0., 0.5);
         let TileEntityKind::Flag {
-            facing,
+            yaw,
+            flipped,
+            short,
             pixels,
             palette,
         } = &te.kind
         else {
             continue;
         };
-        let base = Vec3::new(
-            te.pos.x as f32 + 0.5,
-            te.pos.y as f32,
-            te.pos.z as f32 + 0.5,
-        );
         let lit = sample_light(base + Vec3::Y * 0.5);
-        // Wooden flagpole.
-        push_solid_box(
-            out,
-            base + Vec3::Y * 0.75,
-            Vec3::new(0.06, 0.75, 0.06),
-            [134, 101, 61, 255],
-            lit,
-        );
-        // 24x16 flag banner (rendered as a compact 6x4 macro-grid to stay ultra-fast).
-        let rot = ry(f32::from(*facing & 15) * 22.5);
-        let cell_w = 1.5 / 6.0;
-        let cell_h = 1.0 / 4.0;
-        for gy in 0..4usize {
-            for gx in 0..6usize {
-                let idx = (gy * 4) * 24 + gx * 4;
-                let slot = pixels.get(idx).copied().unwrap_or(0);
-                let rgb = match slot {
-                    1..=3 => palette[usize::from(slot - 1)],
-                    _ => [238, 238, 238],
-                };
-                let x0 = 0.08 + gx as f32 * cell_w;
-                let x1 = x0 + cell_w;
-                let y1 = 1.5 - gy as f32 * cell_h;
-                let y0 = y1 - cell_h;
-                let pt = |x: f32, y: f32, z: f32| base + rot.transform_vector3(Vec3::new(x, y, z));
-                let col = [rgb[0], rgb[1], rgb[2], 255];
+        // entity.vsh transforms normals through the same reflected model as positions.
+        let key = Vec3::new(0.2, 1., -0.7).normalize();
+        let fill = Vec3::new(-0.2, 1., 0.7).normalize();
+        let shaded = |n: Vec3| {
+            let light = (0.5 + 0.5 * (n.dot(key).max(0.) + n.dot(fill).max(0.))).min(1.);
+            flags::MISC | (u32::from(lit) << 8) | (((light * 255.).round() as u32) << 16)
+        };
+        // The model's short pole is translated up by 18 model pixels.
+        let mut pole = |lo: Vec3, size: Vec3, uv_y: f32| {
+            let [w, h, d] = size.to_array();
+            let rects = [
+                [d + w, d, w, -d],
+                [d, 0., w, d],
+                [d, d, w, h],
+                [2. * d + w, d, w, h],
+                [0., d, d, h],
+                [d + w, d, d, h],
+            ];
+            for (dir, [axis, u, v]) in AXES.into_iter().enumerate() {
+                let points = CORNERS.map(|[a, b]| {
+                    let mut p = lo;
+                    p[axis] += size[axis] * (dir % 2) as f32;
+                    p[u] += size[u] * a as f32;
+                    p[v] += size[v] * b as f32;
+                    base + Vec3::new(p.x, p.y, -p.z) / 16.
+                });
+                let [x, y, du, dv] = rects[dir];
+                let uv = CORNERS.map(|[a, b]| {
+                    [
+                        (x + du * (if matches!(dir, 3 | 4) { 1 - a } else { a }) as f32) / 64.,
+                        (uv_y + y + dv * (if dir == 0 { b } else { 1 - b }) as f32) / 64.,
+                    ]
+                });
+                let mut normal = Vec3::ZERO;
+                normal[axis] = if dir % 2 == 0 { -1. } else { 1. };
+                normal.z = -normal.z;
+                push_quad(out, points, uv, [255; 4], misc::FLAG_POLE, shaded(normal));
+            }
+        };
+        if *short {
+            pole(Vec3::new(-1., 18., -1.), Vec3::new(2., 16., 2.), 0.);
+        } else {
+            pole(Vec3::new(-2., 0., -2.), Vec3::new(4., 1., 4.), 40.);
+            pole(Vec3::new(-1., 1., -1.), Vec3::new(2., 33., 2.), 0.);
+        }
+        // Java reflects the model's Z axis after the bone rotation.
+        let axis = ry(-*yaw).transform_vector3(Vec3::X);
+        let normal = axis.cross(Vec3::Y).normalize();
+        let back = (eye - base).dot(normal) < 0.;
+        let reverse = back && !flipped;
+        let cloth = flags::FLAG_CLOTH | shaded(if back { -normal } else { normal });
+        let pt = |x: u32, y: usize| {
+            let x = if reverse { 24 - x } else { x };
+            base + (axis * (1 + x) as f32 + Vec3::Y * (33 - y) as f32) / 16.
+        };
+        // One 24-bit coverage mask per distinct slot per row, even for checkerboards.
+        for (y, row) in pixels.as_chunks::<24>().0.iter().take(16).enumerate() {
+            let mut masks = [0u32; 4];
+            for (x, &slot) in row.iter().enumerate() {
+                let slot = if slot <= 3 { usize::from(slot) } else { 0 };
+                masks[slot] |= 1 << x;
+            }
+            for (mask, rgb) in masks
+                .into_iter()
+                .zip([[255; 3], palette[0], palette[1], palette[2]])
+            {
+                if mask == 0 {
+                    continue;
+                }
+                let a = mask.trailing_zeros();
+                let b = 32 - mask.leading_zeros();
+                let uv = |x: u32, y: usize| [x as f32, y as f32];
                 push_quad(
                     out,
-                    [
-                        pt(x0, y0, 0.02),
-                        pt(x1, y0, 0.02),
-                        pt(x1, y1, 0.02),
-                        pt(x0, y1, 0.02),
-                    ],
-                    [[0.; 2]; 4],
-                    col,
-                    u32::MAX,
-                    flags::lit(lit),
-                );
-                push_quad(
-                    out,
-                    [
-                        pt(x1, y0, -0.02),
-                        pt(x0, y0, -0.02),
-                        pt(x0, y1, -0.02),
-                        pt(x1, y1, -0.02),
-                    ],
-                    [[0.; 2]; 4],
-                    col,
-                    u32::MAX,
-                    flags::lit(lit),
+                    [pt(a, y + 1), pt(b, y + 1), pt(b, y), pt(a, y)],
+                    [uv(a, y + 1), uv(b, y + 1), uv(b, y), uv(a, y)],
+                    [rgb[0], rgb[1], rgb[2], 255],
+                    misc::FLAG_CLOTH | (mask << 8),
+                    cloth,
                 );
             }
         }

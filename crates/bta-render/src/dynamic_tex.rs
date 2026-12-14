@@ -119,25 +119,25 @@ pub(crate) enum FireKind {
 enum Sim {
     /// `DynamicTextureWaterStill`: horizontal three-tap wave sum / 3.3.
     WaterStill {
-        cur: Box<[f32; AREA]>,
-        next: Box<[f32; AREA]>,
-        heat: Box<[f32; AREA]>,
-        heata: Box<[f32; AREA]>,
+        cur: Vec<f32>,
+        next: Vec<f32>,
+        heat: Vec<f32>,
+        heata: Vec<f32>,
     },
     /// `DynamicTextureWaterFlow`: vertical three-tap sum / 3.2, scrolled one row per tick.
     WaterFlow {
-        cur: Box<[f32; AREA]>,
-        next: Box<[f32; AREA]>,
-        heat: Box<[f32; AREA]>,
-        heata: Box<[f32; AREA]>,
+        cur: Vec<f32>,
+        next: Vec<f32>,
+        heat: Vec<f32>,
+        heata: Vec<f32>,
         ticks: u32,
     },
     /// `DynamicTextureLavaStill` / `DynamicTextureLavaFlowing` (scrolls every 3 ticks).
     Lava {
-        arr1: Box<[f32; AREA]>,
-        arr2: Box<[f32; AREA]>,
-        arr3: Box<[f32; AREA]>,
-        arr4: Box<[f32; AREA]>,
+        arr1: Vec<f32>,
+        arr2: Vec<f32>,
+        arr3: Vec<f32>,
+        arr4: Vec<f32>,
         flowing: bool,
         ticks: u32,
     },
@@ -154,8 +154,9 @@ enum Sim {
     },
 }
 
-fn zeroed() -> Box<[f32; AREA]> {
-    Box::new([0.; AREA])
+#[cfg(test)]
+fn zeroed() -> Vec<f32> {
+    vec![0.; AREA]
 }
 
 /// Water colour from `DynamicTextureWaterStill/Flow.update`.
@@ -200,7 +201,9 @@ pub(crate) struct WaterStyle {
 }
 
 impl Sim {
-    fn step(&mut self, rng: &mut Random, water: WaterStyle, out: &mut [u8; AREA * 4]) {
+    fn step(&mut self, rng: &mut Random, water: WaterStyle, out: &mut [u8]) {
+        let area = out.len() / 4;
+        let side = area.isqrt();
         match self {
             Sim::WaterStill {
                 cur,
@@ -208,16 +211,16 @@ impl Sim {
                 heat,
                 heata,
             } => {
-                for i in 0..W {
-                    for j in 0..W {
+                for i in 0..side {
+                    for j in 0..side {
                         let mut f = 0.;
                         for k in i as i32 - 1..=i as i32 + 1 {
-                            f += cur[k.rem_euclid(W as i32) as usize + j * W];
+                            f += cur[k.rem_euclid(side as i32) as usize + j * side];
                         }
-                        next[i + j * W] = f / 3.3 + heat[i + j * W] * 0.8;
+                        next[i + j * side] = f / 3.3 + heat[i + j * side] * 0.8;
                     }
                 }
-                for i in 0..AREA {
+                for i in 0..area {
                     heat[i] += heata[i] * 0.05;
                     if heat[i] < 0. {
                         heat[i] = 0.;
@@ -240,16 +243,16 @@ impl Sim {
                 ticks,
             } => {
                 *ticks = ticks.wrapping_add(1);
-                for i in 0..W {
-                    for j in 0..W {
+                for i in 0..side {
+                    for j in 0..side {
                         let mut f = 0.;
                         for k in j as i32 - 2..=j as i32 {
-                            f += cur[i + k.rem_euclid(W as i32) as usize * W];
+                            f += cur[i + k.rem_euclid(side as i32) as usize * side];
                         }
-                        next[i + j * W] = f / 3.2 + heat[i + j * W] * 0.8;
+                        next[i + j * side] = f / 3.2 + heat[i + j * side] * 0.8;
                     }
                 }
-                for i in 0..AREA {
+                for i in 0..area {
                     heat[i] += heata[i] * 0.05;
                     if heat[i] < 0. {
                         heat[i] = 0.;
@@ -260,9 +263,9 @@ impl Sim {
                     }
                 }
                 std::mem::swap(cur, next);
-                let shift = (*ticks as usize % W) * W;
+                let shift = (*ticks as usize % side) * side;
                 for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    let src = (i + AREA - shift) % AREA;
+                    let src = (i + area - shift) % area;
                     water_rgba(cur[src], water, px);
                 }
             }
@@ -275,11 +278,13 @@ impl Sim {
                 ticks,
             } => {
                 *ticks = ticks.wrapping_add(1);
-                let w = W as i32;
+                let w = side as i32;
                 for i in 0..w {
                     for j in 0..w {
-                        let k = ((j as f32 * std::f32::consts::PI * 2. / 16.).sin() * 1.2) as i32;
-                        let l = ((i as f32 * std::f32::consts::PI * 2. / 16.).sin() * 1.2) as i32;
+                        let k = ((j as f32 * std::f32::consts::PI * 2. / side as f32).sin() * 1.2)
+                            as i32;
+                        let l = ((i as f32 * std::f32::consts::PI * 2. / side as f32).sin() * 1.2)
+                            as i32;
                         let mut f = 0.;
                         for x in i - 1..=i + 1 {
                             for y in j - 1..=j + 1 {
@@ -305,12 +310,12 @@ impl Sim {
                 }
                 std::mem::swap(arr1, arr2);
                 let shift = if *flowing {
-                    (*ticks as usize / 3 % W) * W
+                    (*ticks as usize / 3 % side) * side
                 } else {
                     0
                 };
                 for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                    let f = (arr1[(i + AREA - shift) % AREA] * 2.).clamp(0., 1.);
+                    let f = (arr1[(i + area - shift) % area] * 2.).clamp(0., 1.);
                     px[0] = (f * 100. + 155.) as u8;
                     px[1] = (f * f * 255.) as u8;
                     px[2] = (f * f * f * f * 128.) as u8;
@@ -421,7 +426,25 @@ fn portal_frames() -> Vec<[u8; AREA * 4]> {
 struct Procedural {
     layer: u16,
     sim: Sim,
-    pixels: [u8; AREA * 4],
+    pixels: Vec<u8>,
+    repeat: bool,
+}
+
+impl Procedural {
+    fn frame(&self) -> Vec<u8> {
+        if !self.repeat {
+            return self.pixels.clone();
+        }
+        // DynamicTextureWaterFlow and LavaFlowing address the half-size field modulo each axis.
+        let row = (self.pixels.len() / 4).isqrt() * 4;
+        let mut frame = Vec::with_capacity(self.pixels.len() * 4);
+        for line in self.pixels.chunks_exact(row) {
+            frame.extend_from_slice(line);
+            frame.extend_from_slice(line);
+        }
+        frame.extend_from_within(..);
+        frame
+    }
 }
 
 struct FrameAnimation {
@@ -500,10 +523,11 @@ impl FrameAnimation {
             duration,
         }
     }
-    fn render(&self, sample: FrameSample, out: &mut [u8; AREA * 4]) -> bool {
+    fn render(&self, sample: FrameSample, out: &mut [u8]) -> bool {
         let get = |f: u16| {
-            let start = usize::from(f) * AREA * 4;
-            self.anim.frames_rgba.get(start..start + AREA * 4)
+            let size = self.anim.frames_rgba.len() / usize::from(self.anim.frame_count);
+            let start = usize::from(f) * size;
+            self.anim.frames_rgba.get(start..start + size)
         };
         let (from, to, remaining, duration) = match sample {
             FrameSample::Frame(index) => (index, index, 1, 1),
@@ -542,7 +566,9 @@ pub(crate) struct DynamicTextures {
     tick: Option<u64>,
     water: WaterStyle,
     /// Layers whose pixels changed since the last [`Self::take_dirty`].
-    dirty: Vec<(u16, [u8; AREA * 4])>,
+    dirty: Vec<(u16, Vec<u8>)>,
+    masks: [Vec<FrameAnimation>; 2],
+    pub(crate) dirty_masks: Vec<(usize, u16, Vec<u8>)>,
 }
 
 impl DynamicTextures {
@@ -578,29 +604,68 @@ impl DynamicTextures {
         let mut procedural = Vec::new();
         let mut add = |name: &str, sim: Sim| {
             if let Some(layer) = find(name).filter(|l| enabled && !animated.contains(l)) {
+                let repeat = matches!(sim, Sim::WaterFlow { .. } | Sim::Lava { flowing: true, .. });
+                let mut sim = sim;
+                let area = match &mut sim {
+                    Sim::WaterStill {
+                        cur,
+                        next,
+                        heat,
+                        heata,
+                    }
+                    | Sim::WaterFlow {
+                        cur,
+                        next,
+                        heat,
+                        heata,
+                        ..
+                    }
+                    | Sim::Lava {
+                        arr1: cur,
+                        arr2: next,
+                        arr3: heat,
+                        arr4: heata,
+                        ..
+                    } => {
+                        let sprite = atlas.sprites[layer as usize];
+                        let side = sprite.width as usize / if repeat { 2 } else { 1 };
+                        if side == 0
+                            || sprite.width != sprite.height
+                            || (repeat && !sprite.width.is_multiple_of(2))
+                        {
+                            return;
+                        }
+                        for field in [cur, next, heat, heata] {
+                            field.resize(side * side, 0.);
+                        }
+                        side * side
+                    }
+                    _ => AREA,
+                };
                 procedural.push(Procedural {
                     layer,
                     sim,
-                    pixels: [0; AREA * 4],
+                    pixels: vec![0; area * 4],
+                    repeat,
                 });
             }
         };
         add(
             "minecraft:block/fluid/water/still",
             Sim::WaterStill {
-                cur: zeroed(),
-                next: zeroed(),
-                heat: zeroed(),
-                heata: zeroed(),
+                cur: Vec::new(),
+                next: Vec::new(),
+                heat: Vec::new(),
+                heata: Vec::new(),
             },
         );
         add(
             "minecraft:block/fluid/water/flowing",
             Sim::WaterFlow {
-                cur: zeroed(),
-                next: zeroed(),
-                heat: zeroed(),
-                heata: zeroed(),
+                cur: Vec::new(),
+                next: Vec::new(),
+                heat: Vec::new(),
+                heata: Vec::new(),
                 ticks: 0,
             },
         );
@@ -611,10 +676,10 @@ impl DynamicTextures {
             add(
                 name,
                 Sim::Lava {
-                    arr1: zeroed(),
-                    arr2: zeroed(),
-                    arr3: zeroed(),
-                    arr4: zeroed(),
+                    arr1: Vec::new(),
+                    arr2: Vec::new(),
+                    arr3: Vec::new(),
+                    arr4: Vec::new(),
                     flowing,
                     ticks: 0,
                 },
@@ -696,6 +761,13 @@ impl DynamicTextures {
             tick: None,
             water: DEFAULT_WATER,
             dirty: Vec::new(),
+            masks: atlas.mask_animations.each_ref().map(|list| {
+                list.iter()
+                    .filter(animate)
+                    .map(FrameAnimation::new)
+                    .collect()
+            }),
+            dirty_masks: Vec::new(),
         };
         for _ in 0..WARMUP_TICKS {
             this.step_procedural();
@@ -732,7 +804,7 @@ impl DynamicTextures {
                 self.rng = self.warm.1.clone();
                 // Publish the warmed-up procedural pixels.
                 for p in &self.procedural {
-                    self.dirty.push((p.layer, p.pixels));
+                    self.dirty.push((p.layer, p.frame()));
                 }
                 0
             }
@@ -742,7 +814,7 @@ impl DynamicTextures {
             self.step_procedural();
             if s + 1 == steps {
                 for p in &self.procedural {
-                    self.dirty.push((p.layer, p.pixels));
+                    self.dirty.push((p.layer, p.frame()));
                 }
             }
         }
@@ -753,21 +825,30 @@ impl DynamicTextures {
         let steps = steps.max(1);
         self.stock_tick += steps;
         for (layer, animation) in &mut self.stock {
-            self.dirty
-                .push((*layer, animation.update(self.stock_tick, steps, reset)));
+            self.dirty.push((
+                *layer,
+                animation.update(self.stock_tick, steps, reset).to_vec(),
+            ));
         }
-        for f in &mut self.frames {
+        let update = |f: &mut FrameAnimation| {
             let frame = f.frame_at(tick);
-            if f.last != Some(frame) {
-                let mut px = [0u8; AREA * 4];
-                if f.render(frame, &mut px) {
-                    self.dirty.push((f.anim.layer, px));
-                }
-                f.last = Some(frame);
+            if f.last == Some(frame) {
+                return None;
+            }
+            let mut pixels = vec![0; f.anim.frames_rgba.len() / usize::from(f.anim.frame_count)];
+            f.last = Some(frame);
+            f.render(frame, &mut pixels)
+                .then_some((f.anim.layer, pixels))
+        };
+        self.dirty.extend(self.frames.iter_mut().filter_map(update));
+        for (plane, animations) in self.masks.iter_mut().enumerate() {
+            for (layer, rgba) in animations.iter_mut().filter_map(update) {
+                self.dirty_masks
+                    .push((plane, layer, bta_assets::atlas::mask_plane(&rgba)));
             }
         }
     }
-    pub(crate) fn take_dirty(&mut self) -> std::vec::Drain<'_, (u16, [u8; AREA * 4])> {
+    pub(crate) fn take_dirty(&mut self) -> std::vec::Drain<'_, (u16, Vec<u8>)> {
         self.dirty.drain(..)
     }
 }
@@ -818,6 +899,18 @@ mod tests {
             };
             let assets = bta_assets::PreparedAssets::load(&cache).unwrap();
             let atlas = &assets.atlas;
+            let mut fluids = DynamicTextures::new(atlas, &[], true, true);
+            fluids.advance_to(0);
+            let updates: std::collections::BTreeMap<_, _> = fluids.take_dirty().collect();
+            for fluid in ["water", "lava"] {
+                let layer = atlas.layer(&format!("block/fluid/{fluid}/flowing"));
+                let frame = &updates[&layer];
+                assert_eq!(frame.len(), 32 * 32 * 4);
+                assert_eq!(frame[..2048], frame[2048..]);
+                for row in frame.as_chunks::<128>().0 {
+                    assert_eq!(row[..64], row[64..]);
+                }
+            }
             let ruby_image = assets.load_texture("item/rubyglass_crystal.png").unwrap();
             let ruby_metadata = std::fs::read(
                 cache
@@ -859,7 +952,7 @@ mod tests {
             for (enabled, custom) in [(false, true), (true, false), (true, true)] {
                 let mut textures = DynamicTextures::new(atlas, &items, enabled, custom);
                 let mut hashes = [0xcbf29ce484222325u64; 9];
-                let mut latest = [None; 9];
+                let mut latest = [const { None }; 9];
                 for tick in 0..128 {
                     textures.advance_to(tick);
                     for (layer, pixels) in textures.take_dirty() {
@@ -909,10 +1002,10 @@ mod tests {
         }
         {
             let mut sim = Sim::Lava {
-                arr1: Box::new([0.5; AREA]),
+                arr1: vec![0.5; AREA],
                 arr2: zeroed(),
                 arr3: zeroed(),
-                arr4: Box::new([-10.; AREA]),
+                arr4: vec![-10.; AREA],
                 flowing: false,
                 ticks: 0,
             };
@@ -933,6 +1026,31 @@ mod tests {
         {
             let mut atlas = BlockTextureArray::default();
             atlas.layers = 2;
+            let mut frames = vec![0; 2 * 64 * 64 * 4];
+            let end = frames.len();
+            frames[end - 4..].copy_from_slice(&[183, 117, 23, 255]);
+            let mut anim = TextureAnimation {
+                layer: 1,
+                frame_count: 2,
+                frame_time: 3,
+                frames_rgba: frames,
+                ..Default::default()
+            };
+            atlas.animations.push(anim.clone());
+            anim.frame_time = 1;
+            atlas.mask_animations[1].push(anim);
+            let mut textures = DynamicTextures::new(&atlas, &[], true, true);
+            textures.advance_to(0);
+            let (_, pixels) = textures.take_dirty().next().unwrap();
+            assert_eq!(&pixels[64 * 64 * 4 - 4..], &[183, 117, 23, 255]);
+            assert_eq!(textures.dirty_masks.pop().unwrap().2[4095], 183);
+            textures.advance_to(1);
+            assert_eq!(textures.take_dirty().count(), 0);
+            assert_eq!(textures.dirty_masks.pop().unwrap().2[4095], 0);
+        }
+        {
+            let mut atlas = BlockTextureArray::default();
+            atlas.layers = 2;
             atlas.animations.push(TextureAnimation {
                 layer: 1,
                 frame_count: 2,
@@ -946,7 +1064,7 @@ mod tests {
                     textures.advance_to(tick);
                     let updates: Vec<_> = textures.take_dirty().collect();
                     if enabled && custom {
-                        assert_eq!(updates, [(1, [value; AREA * 4])]);
+                        assert_eq!(updates, [(1, vec![value; AREA * 4])]);
                     } else {
                         assert!(updates.is_empty());
                     }
@@ -971,7 +1089,7 @@ mod tests {
             ] {
                 atlas.animations[0].interpolate = interpolate;
                 let mut textures = DynamicTextures::new(&atlas, &[], true, true);
-                let mut pixels = [0; AREA * 4];
+                let mut pixels = vec![0; AREA * 4];
                 for (tick, value) in [0, 1, 2, 3, 22, 23, 25, 2].into_iter().zip(expected) {
                     textures.advance_to(tick);
                     for (layer, rgba) in textures.take_dirty() {

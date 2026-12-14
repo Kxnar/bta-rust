@@ -123,13 +123,10 @@ pub(crate) fn appearance(
             | MobSpecies::Creeper => return None,
             MobSpecies::Slime => {
                 let size = int(d, "Size").map_or(1, |s| (s + 1).clamp(1, 4)) as u8;
-                // MobSlime squish: a bounce while airborne.
-                let squish = if e.velocity.y.abs() > 0.05 {
-                    (e.velocity.y as f32 * 2.0).clamp(-0.5, 0.5)
-                } else {
-                    0.0
-                };
-                EntityAppearance::Slime { size, squish }
+                EntityAppearance::Slime {
+                    size,
+                    squish: e.slime_squish,
+                }
             }
             MobSpecies::Spider => EntityAppearance::Spider,
             MobSpecies::Squid => EntityAppearance::Squid {
@@ -202,6 +199,7 @@ pub(crate) fn appearance(
             let (width, height) = painting_size(&key);
             EntityAppearance::Painting {
                 motive: key,
+                border: bta_world::sim::painting_border_texture(d),
                 width,
                 height,
             }
@@ -335,6 +333,7 @@ mod tests {
                 entity.data.insert("colour".into(), Tag::Byte(id));
                 let entity_ref = WorldEntityRef {
                     wolf_shake: entity.wolf_shake,
+                    slime_squish: 0.,
                     pose: entity.pose.clone(),
                     velocity: entity.velocity,
                     health: entity.health,

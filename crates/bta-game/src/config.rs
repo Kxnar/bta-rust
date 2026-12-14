@@ -19,7 +19,11 @@ const CONFIG_FILE: &str = "config.json";
 
 /// `$XDG_CONFIG_HOME/bta-rust` (falls back to `~/.config/bta-rust`).
 pub(crate) fn config_dir() -> PathBuf {
-    dirs::config_dir()
+    // `dirs` ignores the variable on Windows.
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .or_else(dirs::config_dir)
         .or_else(|| dirs::home_dir().map(|h| h.join(".config")))
         .unwrap_or_else(|| PathBuf::from("."))
         .join(APP_DIR)

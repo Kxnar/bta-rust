@@ -60,6 +60,56 @@ struct Cell {
     ao: u8,
 }
 const STRIDE: [isize; 3] = [1, 324, 18];
+
+/// StaticBlockModelMojang lights basket_fill's up face before translating
+/// the vertices by the fill level. Its lighting depth is always 15/16.
+pub(crate) fn basket_fill_lighting(
+    world: &bta_world::World,
+    pos: bta_world::BlockPos,
+    smooth_lighting: bool,
+    leaf_shadow: bool,
+) -> [(u8, u8); 4] {
+    if !smooth_lighting {
+        return [(world.packed_light(pos), 255); 4];
+    }
+    // Only the two horizontal 3x3 stencils are needed. Keep smooth's row stride.
+    const ROW: usize = STRIDE[2] as usize;
+    let plane = |y| {
+        let mut cells = [Cell {
+            id: 0,
+            meta: 0,
+            opaque: false,
+            light: 0,
+            ao: 0,
+        }; 2 * ROW + 3];
+        for z in 0..3 {
+            for x in 0..3 {
+                let p = bta_world::BlockPos {
+                    x: pos.x + x - 1,
+                    y,
+                    z: pos.z + z - 1,
+                };
+                let id = world.block(p);
+                let opaque = world.blocks.is_opaque(id);
+                cells[z as usize * ROW + x as usize] = Cell {
+                    id,
+                    meta: 0,
+                    opaque,
+                    light: if y == pos.y { world.entity_light(p) } else { 0 },
+                    ao: cell_ao(id, opaque, leaf_shadow),
+                };
+            }
+        }
+        smooth(&cells, ROW + 1, 1, 0, 10.)
+    };
+    let (lights, inner) = plane(pos.y);
+    let (_, outer) = plane(pos.y + 1);
+    std::array::from_fn(|i| {
+        let ao = outer[i] + (inner[i] - outer[i]) * (15. / 16.);
+        (lights[i], (255. * (1. - ao * 0.25)).round() as u8)
+    })
+}
+
 fn cell_index(p: [usize; 3]) -> usize {
     p[0] + 1 + (p[1] + 1) * 324 + (p[2] + 1) * 18
 }
@@ -204,6 +254,11 @@ impl BlockMesh<'_> {
     }
     fn hidden(&self, dir: usize) -> bool {
         let n = self.neighbor(dir);
+        // BlockModelFluid.shouldSideBeRendered always exposes the surface
+        // below a different material, even when the block overhead is opaque.
+        if self.visual.archetype == Archetype::Fluid {
+            return fluids::same_fluid(self.id, n.id) || (dir != 1 && n.opaque);
+        }
         n.opaque
             || match self.leaves_quality {
                 LeavesQuality::Fast => self.id == n.id && (290..=300).contains(&self.id),
@@ -213,13 +268,6 @@ impl BlockMesh<'_> {
                 }
                 LeavesQuality::Fancy => false,
             }
-            || (self.visual.archetype == Archetype::Fluid
-                && n.id != 0
-                && (self.id == n.id
-                    || matches!(
-                        (self.id, n.id),
-                        (270..=271, 270..=271) | (272..=273, 272..=273)
-                    )))
             || (self.visual.archetype == Archetype::Cube
                 && (self.visual.render_layer == 1 || matches!(self.id, 190..=192))
                 && self.id == n.id)
@@ -655,6 +703,104 @@ mod tests {
             };
             let assets = PreparedAssets::load(&cache).unwrap();
             let table = BlockTable::from_registry(&assets.registry);
+            for (first, material) in [(270, "water"), (272, "lava"), (1062, "acid")] {
+                assert!(fluids::same_fluid(first, first + 1));
+                let layer = assets
+                    .atlas
+                    .layer(&format!("minecraft:block/fluid/{material}/flowing"));
+                assert_ne!(layer, 0);
+                for id in [first, first + 1] {
+                    let mesh = model_fixture_mesh(&assets, &table, id, 0);
+                    let faces = mesh
+                        .quads
+                        .iter()
+                        .chain(&mesh.cutout_quads)
+                        .chain(&mesh.translucent_quads)
+                        .map(|q| q.unpack());
+                    assert_eq!(faces.clone().count(), 6, "{material} {id}");
+                    assert_eq!(
+                        faces
+                            .filter(|q| q.direction >= 2 && q.layer == layer)
+                            .count(),
+                        4
+                    );
+                    // Level 2 yields a non-integer height in sixteenths.
+                    let slope = model_fixture_mesh(&assets, &table, id, 2);
+                    let vertices = slope.custom_opaque.iter().chain(&slope.custom_translucent);
+                    assert_eq!(vertices.clone().count(), 36, "{material} {id}");
+                    assert!(vertices.skip(12).all(|v| v.tex_layer == u32::from(layer)));
+                }
+            }
+            // A recessed water top survives a solid ceiling. Stacked
+            // flowing/still water has no internal surface.
+            for above in [STONE, FLUID_WATER_FLOWING] {
+                let mut section = ChunkSection::new(0);
+                for x in 7..=9 {
+                    for z in 7..=9 {
+                        section.set_block(x, 8, z, FLUID_WATER_STILL);
+                    }
+                }
+                section.set_block(8, 9, 8, above);
+                let mut chunk = ChunkData::default();
+                chunk.sections[0] = Some(Box::new(section));
+                let mut world = World::new(0, WorldType::Empty);
+                world.insert_chunk(chunk, false);
+                let mesh = mesh_section(
+                    &world.snapshot_section_3x3(SectionPos::default()).unwrap(),
+                    &assets,
+                    &table,
+                    SeasonState::new(0),
+                    MeshOptions::default(),
+                );
+                let tops = mesh
+                    .translucent_quads
+                    .iter()
+                    .map(|q| q.unpack())
+                    .filter(|q| q.direction == 1 && matches!(q.origin, [128, 142 | 144, 128]))
+                    .count();
+                assert_eq!(tops, usize::from(above == STONE));
+            }
+            // The inside wall next to stone must receive the basket's light.
+            {
+                let mut section = ChunkSection::new(0);
+                section.set_block(8, 8, 8, BASKET);
+                section.set_sky_light(8, 8, 8, 15);
+                section.set_block(8, 8, 7, STONE);
+                let mut chunk = ChunkData::default();
+                chunk.sections[0] = Some(Box::new(section));
+                let mut world = World::new(0, WorldType::Empty);
+                // The fallback table treats unknown blocks as solid. Java's
+                // BlockLogicBasket.isSolidRender() is false.
+                world.blocks = table.clone();
+                world.insert_chunk(chunk, false);
+                let pos = bta_world::BlockPos { x: 8, y: 8, z: 8 };
+                assert_eq!(
+                    basket_fill_lighting(&world, pos, false, true),
+                    [(0xf0, 255); 4]
+                );
+                assert_eq!(
+                    basket_fill_lighting(&world, pos, true, true),
+                    [(0x70, 195), (0x70, 195), (0x30, 255), (0x30, 255)]
+                );
+                let mesh = mesh_section(
+                    &world.snapshot_section_3x3(SectionPos::default()).unwrap(),
+                    &assets,
+                    &table,
+                    SeasonState::new(0),
+                    MeshOptions::default(),
+                );
+                let side = u32::from(assets.atlas.layer("minecraft:block/basket/side"));
+                assert!(
+                    mesh.custom_opaque
+                        .as_chunks::<6>()
+                        .0
+                        .iter()
+                        .any(|face| face.iter().all(|v| v.tex_layer == side
+                            && v.pos[2] == 8.0625
+                            && v.light_and_shade & 0xf0 != 0
+                            && v.light_and_shade & 0xff00 != 0))
+                );
+            }
             for glass in [190, 192] {
                 let mut section = ChunkSection::new(0);
                 section.set_block(8, 8, 8, glass);

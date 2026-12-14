@@ -362,6 +362,24 @@ pub(crate) fn skeleton_item_pose(
     )
 }
 
+/// The statue renderer poses the model before translating to its rightItem bone.
+pub(crate) fn statue_item_attachment(
+    assets: &PreparedAssets,
+    base: Vec3,
+    material: &str,
+    facing: u8,
+    pose: u8,
+) -> Option<Mat4> {
+    let model = assets.entity_geo.model(statue_model(material))?;
+    let bone = model.bone("rightItem")?;
+    let (root, anim) = statue_pose(base, facing, pose);
+    Some(
+        root * bone_chain(model, bone, Some(&anim))
+            * Mat4::from_translation(bone.pivot.into())
+            * item_bone_scale(false),
+    )
+}
+
 fn player_anim(p: &PlayerModel, left_handed: bool) -> Anim {
     Anim {
         head_yaw: (p.head_yaw - p.body_yaw).to_radians(),
@@ -413,6 +431,17 @@ fn item_bone_scale(left_handed: bool) -> Mat4 {
         Vec3::new(-1., 1., 1.)
     };
     Mat4::from_scale(scale * 15.99)
+}
+
+/// MobRendererSpider uses Entity.calcBrightness, before lightmap gamma or smoothing.
+fn spider_eye_alpha(light: u8, darkness: u8, nether: bool) -> f32 {
+    let sky = if nether {
+        0
+    } else {
+        (light >> 4).saturating_sub(darkness)
+    };
+    let level = sky.max(light & 15);
+    (1. - crate::sky::brightness_ramp_with_min(level, if nether { 0.15 } else { 0.05 })) * 0.5
 }
 
 #[cfg(test)]
@@ -479,6 +508,14 @@ fn entity_pose_transforms_and_limbs() {
         assert!((Mat4::from_rotation_z(front.z) * Vec3::NEG_X.extend(0.)).y < 0.);
         assert_eq!(mirror, -front);
         assert_eq!(rear, Vec3::new(0., -PI / 4., PI / 4.));
+        assert_eq!(spider_eye_alpha(0xf0, 0, false), 0.);
+        assert_eq!(spider_eye_alpha(0x0f, 15, false), 0.);
+        assert_eq!(spider_eye_alpha(0, 0, false), 0.475);
+        assert_eq!(spider_eye_alpha(0xf0, 0, true), 0.425);
+        assert_eq!(
+            spider_eye_alpha(0xf7, 11, false),
+            spider_eye_alpha(7, 0, false)
+        );
     }
     {
         // MODEL-07: MobRendererGiant(0.5, 6).
@@ -541,6 +578,7 @@ impl Models {
         // MobWolf's last interpolated frame can exceed 1.0. Preserve the
         // float multiplier separately from the normalized sheep tint.
         let shading = match anim.map(|a| a.kind) {
+            Some(AnimKind::Spider) if group == Group::SpiderEyes => f32::from_le_bytes(tint),
             Some(AnimKind::Wolf {
                 shake: Some(pose), ..
             }) => pose.shading,
@@ -549,7 +587,11 @@ impl Models {
         let pose_flags = [
             FLAG_SKIN | flags | (u32::from(light) << 8),
             u32::from_le_bytes(overlay),
-            u32::from_le_bytes(tint),
+            if group == Group::SpiderEyes {
+                u32::MAX
+            } else {
+                u32::from_le_bytes(tint)
+            },
             shading.to_bits(),
         ];
         for bone in &model.bones {
@@ -628,7 +670,7 @@ impl Models {
         posed * Mat4::from_scale(Vec3::splat(0.9375))
     }
     // MobRenderer.preRenderTransform reflects the model along Z.
-    fn mob_root(e: &EntityRenderState<EntityAppearance>) -> Mat4 {
+    pub(super) fn mob_root(e: &EntityRenderState<EntityAppearance>) -> Mat4 {
         let p = e.position.as_vec3();
         let yaw = e.body_yaw;
         Mat4::from_translation(p)
@@ -673,6 +715,50 @@ impl Models {
             ..Self::anim_of(e, kind, e.age_ticks)
         };
         self.pose(ctx, name, root, Some(&anim), material);
+    }
+    pub(super) fn spider(
+        &mut self,
+        ctx: &crate::FrameCtx<'_>,
+        e: &EntityRenderState<EntityAppearance>,
+        material: PoseMaterial,
+    ) {
+        let world = &ctx.frame.world;
+        let effects = &ctx.frame.effects;
+        let kind = world.source.map(|w| w.generator.world_type);
+        let body = self.skin_mesh("spider", e.skin_variant);
+        let nether = kind.map_or(
+            effects.dimension == crate::Dimension::Nether,
+            bta_world::WorldType::is_nether,
+        );
+        let darkness = effects
+            .sky_darkness
+            .unwrap_or_else(|| world.season.sky_darkness(world.partial_tick));
+        let alpha = spider_eye_alpha(material.light, darkness, nether);
+        let base = PoseMaterial {
+            overlay: [0; 4],
+            ..material
+        };
+        self.mob(ctx, &body, e, AnimKind::Spider, base);
+        if !effects.fullbright && kind != Some(bta_world::WorldType::Debug) && alpha > 0. {
+            let eyes = self.skin_mesh("spider_eyes", e.skin_variant);
+            let glow = PoseMaterial {
+                light: 0xff,
+                tint: alpha.to_le_bytes(),
+                group: Group::SpiderEyes,
+                ..base
+            };
+            self.mob(ctx, &eyes, e, AnimKind::Spider, glow);
+        }
+        if material.overlay[3] > 0 {
+            // MobRenderer replays both entries in setupModels with COLOR_WORLD,
+            // even when the eyes were transparent. Both reference the main model.
+            let hurt = PoseMaterial {
+                group: Group::Tint,
+                ..material
+            };
+            self.mob(ctx, &body, e, AnimKind::Spider, hurt);
+            self.mob(ctx, &body, e, AnimKind::Spider, hurt);
+        }
     }
     /// `MobRendererCreeper`: the swelling body, its white fuse flash and the charged
     /// layer (MODEL-01, MODEL-02).
@@ -799,6 +885,105 @@ fn java_pose_matrices() {
         return;
     };
     let assets = PreparedAssets::load(&cache).unwrap();
+    // TileEntityRendererStatue.renderModel and translateToBone, facing 3.
+    let hands = [
+        [
+            -0.3826835, -0.0, -0.9238794, -0.0, -0.9238794, 0.0, 0.3826835, 0.0, 0.0, 0.9999999,
+            0.0, -0.0, 0.2408467, 0.750469, 0.2011939, 1.0,
+        ],
+        [
+            -0.3826835,
+            -0.0,
+            -0.9238794,
+            -0.0,
+            0.5437041,
+            0.8084964,
+            -0.2252097,
+            0.0,
+            0.7469532,
+            -0.5885012,
+            -0.3093982,
+            -0.0,
+            -0.04272833,
+            1.845028,
+            0.3186545,
+            1.0,
+        ],
+        [
+            -0.3826835, -0.0, -0.9238794, -0.0, -0.6759923, 0.6816388, 0.2800052, 0.0, 0.629752,
+            0.7316889, -0.2608519, -0.0, -0.1219892, 1.003526, 0.3514855, 1.0,
+        ],
+    ];
+    for material in ["stone", "pigman"] {
+        for pose in 0..9 {
+            let hand = statue_item_attachment(&assets, Vec3::ZERO, material, 3, pose).unwrap();
+            let index = match pose {
+                2 | 3 => 1,
+                4 => 2,
+                _ => 0,
+            };
+            assert!(
+                hand.abs_diff_eq(Mat4::from_cols_array(&hands[index]), 2e-6),
+                "{material} {pose}: {hand}"
+            );
+        }
+    }
+    let (root, anim) = statue_pose(Vec3::ZERO, 3, 4);
+    for (key, limb, expected) in [
+        (
+            "humanoid.armor.chestplate",
+            "rightArm",
+            [
+                0.02393268,
+                0.0,
+                0.05777858,
+                0.0,
+                0.03938412,
+                0.04575915,
+                -0.01631344,
+                0.0,
+                0.04227594,
+                -0.04262907,
+                -0.01751127,
+                -0.0,
+                0.3803366,
+                1.37586,
+                0.2111071,
+                1.0,
+            ],
+        ),
+        (
+            "humanoid.armor.boots",
+            "rightLeg",
+            [
+                0.02393268,
+                0.0,
+                0.05777858,
+                0.0,
+                -0.02770053,
+                0.05488321,
+                0.01147394,
+                0.0,
+                0.05070547,
+                0.02998283,
+                -0.0210029,
+                -0.0,
+                0.4545279,
+                0.750469,
+                0.3902207,
+                1.0,
+            ],
+        ),
+    ] {
+        let model = assets.entity_geo.model(key).unwrap();
+        let bone = model.bone(limb).unwrap();
+        let attachment =
+            root * bone_chain(model, bone, Some(&anim)) * Mat4::from_translation(bone.pivot.into());
+        assert!(
+            attachment.abs_diff_eq(Mat4::from_cols_array(&expected), 2e-6),
+            "{key}: {attachment}"
+        );
+    }
     // The oracle samples at partial tick 0.25.
     let walker = PlayerModel {
         body_yaw: 41.,
@@ -895,6 +1080,7 @@ fn java_pose_matrices() {
             ),
             "spider" => ("spider", Some(AnimKind::Spider)),
             "scorpion" => ("scorpion", Some(AnimKind::Scorpion)),
+            _ if case.starts_with("slime_") => ("slime", Some(AnimKind::Static)),
             _ => continue,
         };
         let model = assets.entity_geo.model(id).unwrap();
@@ -905,6 +1091,15 @@ fn java_pose_matrices() {
             root *= Mat4::from_scale(Vec3::splat(1. / 0.9375));
             if id == "chicken" {
                 root *= Mat4::from_translation(Vec3::Y * 0.3);
+            }
+            if let Some((state, size)) = case.strip_prefix("slime_").and_then(|c| c.split_once('_'))
+            {
+                // `oSquish` to `squish` of a live jump's and landing's second tick.
+                let squish = match state {
+                    "jump" => 0.6 + (0.36 - 0.6) * 0.25,
+                    _ => -0.3 + (-0.18 + 0.3) * 0.25,
+                };
+                root *= Mat4::from_scale(slime_scale(size.parse().unwrap(), squish));
             }
         }
         if case == "player_dead" {

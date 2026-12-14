@@ -213,14 +213,27 @@ fn mob_living_attack_and_slime_cues() {
     }
     {
         let mut sim = aimed_sim();
+        // Room to wander without a column within 32 blocks being unloaded.
+        for (x, z) in (-4..=4).flat_map(|x| (-4..=4).map(move |z| (x, z))) {
+            sim.world.ensure_chunk(ChunkPos { x, z }).unwrap();
+        }
         sim.entities.spawn_extended(
             WorldEntityKind::Mob(MobSpecies::Slime),
             DVec3::new(4.5, 9., 8.5),
             DVec3::ZERO,
         );
         let (mut jumps, mut lands) = (0, 0);
+        let mut squish = Vec::new();
         for _ in 0..200 {
             sim.step(InputFrame::default()).unwrap();
+            let at = |t| {
+                let mut extras = sim.entities.interpolated_extras_ref(&sim.world, t);
+                extras.next().unwrap().0.slime_squish
+            };
+            let (previous, now) = (at(0.), at(1.));
+            assert_eq!(previous, squish.last().copied().unwrap_or(0.));
+            assert!((at(0.5) - (previous + now) * 0.5).abs() < 1e-6);
+            squish.push(now);
             for cue in sim.entity_sounds().iter().filter(|c| c.key == "mob.slime") {
                 assert_eq!(cue.volume, 0.6);
                 if (0.64..=0.96).contains(&cue.pitch) {
@@ -230,6 +243,32 @@ fn mob_living_attack_and_slime_cues() {
                 }
             }
         }
+        // `MobSlime.squish` after each tick of a live pinned client's flat-ground jump,
+        // through its landing.
+        let land = squish.iter().position(|&s| s == -0.3).unwrap();
+        let jump = squish.iter().position(|&s| s > 0.).unwrap();
+        // `jumpDelay` starts at 20 and only counts down on the ground.
+        assert_eq!(jump - land, 21);
+        assert_eq!(
+            squish[jump..][..15],
+            [
+                0.6,
+                0.36,
+                0.21600002,
+                0.12960002,
+                0.07776001,
+                0.04665601,
+                0.027993606,
+                0.016796164,
+                0.010077699,
+                0.0060466197,
+                0.003627972,
+                -0.3,
+                -0.18,
+                -0.10800001,
+                -0.06480001,
+            ]
+        );
         println!("slime cues: {jumps} jumps, {lands} landings");
     }
 }

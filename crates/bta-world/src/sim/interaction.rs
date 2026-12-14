@@ -641,7 +641,7 @@ impl Sim {
         used
     }
     pub(super) fn use_held_item(&mut self) -> bool {
-        if self.painting_picker_use() || self.request_item_editor() {
+        if self.use_map() || self.painting_picker_use() || self.request_item_editor() {
             return true;
         }
         if let Some(held) = self.inventory.held()
@@ -1106,6 +1106,9 @@ impl Sim {
             // ItemWandSpawner centers the spawn on the clicked face.
             let center = effects::center(p);
             self.spawn_from_wand(stack, center.lerp(effects::center(p.offset(hit.face)), 0.5));
+            return true;
+        }
+        if id == 712 && self.mark_map_flag(p, stack) {
             return true;
         }
         if stack.id == 16526 && id == 712 && !self.player.crouched {

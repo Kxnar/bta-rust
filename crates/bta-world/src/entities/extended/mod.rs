@@ -65,6 +65,8 @@ pub struct WorldEntity {
 #[derive(Clone, Debug)]
 pub struct WorldEntityRef<'a> {
     pub wolf_shake: Option<WolfShakePose>,
+    /// `MobSlime.oSquish` to `squish` at the sampled partial tick.
+    pub slime_squish: f32,
     pub pose: EntityRenderState<WorldEntityKind>,
     pub velocity: DVec3,
     pub health: Option<i32>,
@@ -239,6 +241,8 @@ impl Entities {
                 WorldEntityRef {
                     pose,
                     wolf_shake: e.wolf_pose(partial),
+                    slime_squish: e.slime_squish[0]
+                        + (e.slime_squish[1] - e.slime_squish[0]) * partial,
                     velocity: e.velocity,
                     health,
                     fuse,
@@ -344,11 +348,29 @@ impl Entities {
                         }
                     }
                 }
-                Mob(k) if e.dying() || e.no_ai() => {
+                Mob(k) if e.no_ai() => {
                     if k == MobSpecies::Wolf {
                         wolf_shake::tick(e, world, env, &mut effects);
                     }
+                    if k == MobSpecies::Slime {
+                        e.tick_squish(None);
+                    }
                     return true;
+                }
+                // Mob.isMovementBlocked: the dead skip updateAI and still move. These
+                // species' own ticks do the same.
+                Mob(k)
+                    if e.dying()
+                        && !matches!(
+                            k,
+                            MobSpecies::Slime
+                                | MobSpecies::Squid
+                                | MobSpecies::Ghast
+                                | MobSpecies::Butterfly
+                                | MobSpecies::FireflyCluster
+                        ) =>
+                {
+                    e.advance(world, e.ext_bounds(), true, false);
                 }
                 PrimedTnt => {
                     // EntityPrimedTNT.tick calls checkOnWater twice at the same pose.
@@ -417,7 +439,9 @@ impl Entities {
                 Mob(MobSpecies::Ghast | MobSpecies::FireflyCluster | MobSpecies::Butterfly) => {
                     mobs::tick_flying_mob(e, world, player.position)
                 }
-                Mob(MobSpecies::Slime) => mobs::tick_slime(e, world, player, &mut effects),
+                Mob(MobSpecies::Slime) => {
+                    mobs::tick_slime(e, world, player, &mut effects, world_rng)
+                }
                 Mob(MobSpecies::Wolf) => wolves::tick_wolf(
                     e,
                     world,
@@ -452,7 +476,9 @@ impl Entities {
                         .as_ref()
                         .and_then(|(inv, _)| inv.held())
                         .map(|s| s.id);
-                    e.update_interest(held);
+                    if !e.dying() {
+                        e.update_interest(held);
+                    }
                     wolf_shake::tick(e, world, env, &mut effects);
                 }
                 let b = e.ext_bounds();

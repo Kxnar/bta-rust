@@ -16,6 +16,8 @@ const FONT: u32 = 16u;
 const SCREEN: u32 = 32u;
 const SOLID: u32 = 64u;
 const NO_FOG: u32 = 128u;
+const BASKET_FILL: u32 = 1u << 24u;
+const FLAG_CLOTH: u32 = 1u << 25u;
 
 struct Overlay {
     // Invariant, so the equal-depth tint pass meets the surface it covers.
@@ -98,9 +100,27 @@ fn shade_overlay(i: Overlay, blend: bool) -> vec4f {
     if i.layer == 0xffffffffu {
         return i.color;
     }
+    if (i.flags & FLAG_CLOTH) != 0u {
+        // Select the original 24x16 texel before sampling the rescaled misc layer.
+        let cell = clamp(floor(i.uv), vec2f(0.), vec2f(23., 15.));
+        if ((i.layer >> 8u) & (1u << u32(cell.x))) == 0u { discard; }
+        let st = (cell + 0.5) / vec2f(24., 16.);
+        let base = textureSampleLevel(misc, samp, st, i32(i.layer & 255u), 0.);
+        let lm = (vec2f(vec2u(i.flags >> 8u, i.flags >> 12u) & vec2u(15u)) + 0.5) / 16.;
+        let light = textureSampleLevel(lightmap, linear_samp, lm, 0.).rgb;
+        let shade = f32((i.flags >> 16u) & 255u) / 255.;
+        let fog = radial_fog(length(i.rel));
+        // TileEntityRendererFlag blends two entity.fsh results with
+        // ONE_MINUS_SRC_COLOR, SRC_COLOR, after both passes receive light and fog.
+        let dst = mix(base.rgb * light * shade, g.fog.rgb, fog);
+        let src = mix(i.color.rgb * light * shade, g.fog.rgb, fog);
+        return vec4f(src * (vec3f(1.) - src) + dst * src, 1.);
+    }
     var tex: vec4f;
     var overlay = vec4f(0.);
-    if (i.flags & SKIN) != 0u {
+    if (i.flags & BASKET_FILL) != 0u {
+        tex = textureSampleLevel(atlas, samp, i.uv, i32(i.layer), 0.);
+    } else if (i.flags & SKIN) != 0u {
         tex = textureSampleLevel(skins, samp, i.uv, i32(i.layer), 0.) * vec4f(i.skin_tint, 1.);
         overlay = i.color;
     } else if (i.flags & MISC) != 0u {
@@ -123,8 +143,11 @@ fn shade_overlay(i: Overlay, blend: bool) -> vec4f {
     }
     let uv = (vec2f(vec2u(i.flags >> 8u, i.flags >> 12u) & vec2u(15u)) + 0.5) / 16.;
     var rgb = tex.rgb;
-    if (i.flags & SOLID) == 0u {
-        rgb *= f32(i.flags >> 16u) / 255.;
+    if (i.flags & BASKET_FILL) != 0u {
+        let light_uv = (i.color.rg * 15. + 0.5) / 16.;
+        rgb *= i.color.b * textureSampleLevel(lightmap, linear_samp, light_uv, 0.).rgb;
+    } else if (i.flags & SOLID) == 0u {
+        rgb *= f32((i.flags >> 16u) & 255u) / 255.;
         if (i.flags & FULLBRIGHT) == 0u {
             rgb *= textureSampleLevel(lightmap, linear_samp, uv, 0.).rgb;
         }
@@ -136,6 +159,17 @@ fn shade_overlay(i: Overlay, blend: bool) -> vec4f {
     }
     if (i.flags & SCREEN) != 0u { return target_color(vec4f(rgb, tex.a)); }
     return vec4f(rgb, tex.a);
+}
+
+// Layer 1 keeps directional shading and uses the (15,15) lightmap texel.
+// The pose multiplier carries the unquantized alpha instead of an RGB tint.
+@fragment fn spider_eyes_fs(i: Overlay) -> @location(0) vec4f {
+    var eye = i;
+    eye.skin_tint = vec3f(1.);
+    let lit = shade_overlay(eye, false);
+    let alpha = lit.a * i.skin_tint.r;
+    if alpha < 0.1 { discard; }
+    return vec4f(lit.rgb, alpha);
 }
 
 @fragment fn overlay_fs(i: Overlay) -> @location(0) vec4f {
