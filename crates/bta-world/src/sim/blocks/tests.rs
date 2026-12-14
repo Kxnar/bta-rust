@@ -498,6 +498,63 @@ fn signs_flags_beds_and_paint_colors() {
 
 #[test]
 fn specimens_jars_lanterns_and_decorations() {
+    // FARM-02: a rejected flower stays in hand. Losing grass drops it.
+    {
+        let (mut sim, pos) = fixture();
+        let below = pos.offset(Direction::Down);
+        sim.world.blocks.palette.extend([FLOWER_YELLOW]);
+        sim.inventory.slots[0] = Some(ItemStack::new(FLOWER_YELLOW, 1));
+        sim.world.set_block(below, STONE, 0);
+        use_on(&mut sim, below, Direction::Up);
+        assert_eq!(sim.world.block(pos), AIR);
+        assert!(sim.inventory.held().is_some());
+        sim.world.set_block(below, GRASS, 0);
+        use_on(&mut sim, below, Direction::Up);
+        assert_eq!(
+            (sim.world.block(pos), sim.world.meta(pos)),
+            (FLOWER_YELLOW, 128)
+        );
+        sim.world.set_block(below, STONE, 0);
+        sim.react_to_changes(0);
+        assert_eq!(sim.world.block(pos), AIR);
+        assert_eq!(drops(&sim), [ItemStack::new(FLOWER_YELLOW, 1)]);
+    }
+    // FARM-12: both player clicks and activators harvest, only players hear pickup.
+    for (id, meta, drop) in [
+        (LEAVES_CHERRY_FLOWERING, 17, ItemStack::new(FOOD_CHERRY, 2)),
+        (LEAVES_CACAO, 65, ItemStack::with_meta(DYE, 2, 3)),
+    ] {
+        for action in 0..3 {
+            let (mut sim, pos) = fixture();
+            sim.world.set_block(pos, id, meta);
+            sim.inventory.slots[0] = None;
+            sim.drop_rng = bta_core::rng::JavaRandom::new(0);
+            match action {
+                0 => use_on(&mut sim, pos, Direction::Up),
+                1 => sim.mine(
+                    RaycastHit {
+                        pos,
+                        face: Direction::Up,
+                        distance: 2.,
+                    },
+                    true,
+                    &mut Vec::new(),
+                ),
+                _ => {
+                    let source = pos.offset(Direction::West);
+                    sim.world
+                        .set_block(source, ACTIVATOR, Direction::East as u8);
+                    sim.fire_activator(source);
+                }
+            }
+            assert_eq!((sim.world.block(pos), sim.world.meta(pos)), (id, 1));
+            assert_eq!(drops(&sim), [drop]);
+            assert_eq!(
+                sim.interaction_sounds().contains(&(pos, "item.pickup")),
+                action != 2
+            );
+        }
+    }
     {
         let (mut sim, pos) = fixture();
         let floor = pos.offset(Direction::Down);

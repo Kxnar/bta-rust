@@ -401,7 +401,7 @@ impl Sim {
                 .held()
                 .is_some_and(|s| inventory::prevents_attack_interaction(s.id))
         {
-            self.harvest_foliage(p);
+            self.harvest_foliage(p, true);
         }
         let mut data = self.world.meta(p);
         let h = self.world.blocks.hardness(id);
@@ -961,7 +961,7 @@ impl Sim {
             return true;
         }
         if can_use_tile {
-            if self.harvest_foliage(p) || self.stack_flower(p, events) {
+            if self.harvest_foliage(p, true) || self.stack_flower(p, events) {
                 return true;
             }
             match id {
@@ -1126,6 +1126,7 @@ impl Sim {
                 510..=512 | 540..=542 | OVERLAY_PEBBLES => self.full_support_below(q),
                 REDSTONE_WIRE => self.center_supported(q, Direction::Down),
                 id if redstone::plate(id) => self.center_supported(q, face.opposite()),
+                310..=323 | 330..=335 | MUSHROOM_BROWN | MUSHROOM_RED => self.flower_soil(id, q),
                 SUGARCANE => self.cane_can_stay(q),
                 CACTUS => self.cactus_can_stay(q),
                 874 => self.jar_has_support(q),
