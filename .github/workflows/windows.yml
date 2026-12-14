@@ -23,6 +23,8 @@ jobs:
   build:
     if: github.repository == 'Kxnar/bta-rust' && github.ref == 'refs/heads/main'
     runs-on: windows-latest
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     env:
       BTA_BUILD: ${{ github.run_number }}
     steps:
@@ -30,6 +32,18 @@ jobs:
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
+      - name: Read the release version
+        id: version
+        shell: python
+        run: |
+          import os, tomllib
+          from pathlib import Path
+          version = tomllib.loads(Path("Cargo.toml").read_text(encoding="utf8"))["workspace"]["package"]["version"]
+          launcher = tomllib.loads(Path("launcher/Cargo.toml").read_text(encoding="utf8"))["package"]["version"]
+          if launcher != version:
+              raise SystemExit("Game and launcher versions must match")
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"version=v{version}", file=output)
       - uses: dtolnay/rust-toolchain@stable
       - uses: actions/setup-java@v4
         with:
@@ -70,6 +84,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
           TITLE: ${{ inputs.title }}
           CHANGES: ${{ inputs.changes }}
           COMMIT: ${{ github.sha }}
@@ -92,6 +107,10 @@ jobs:
             echo "::error::CI must pass on this commit before publishing."
             exit 1
           fi
+          # Reserve the semantic version. A retry may reuse it only for the same commit.
+          if ! gh api "repos/$GH_REPO/git/refs" -f ref="refs/tags/$VERSION" -f sha="$COMMIT" --silent; then
+            test "$(gh api "repos/$GH_REPO/git/ref/tags/$VERSION" --jq .object.sha)" = "$COMMIT"
+          fi
           tag="windows-$GITHUB_RUN_NUMBER"
           # Launchers through build 7 request the original filename directly.
           cp BTA-Rust-Launcher.exe BTA-Rust.exe
@@ -107,5 +126,5 @@ jobs:
           This unofficial build is unsigned. Windows may show an unknown publisher warning.
           EOF
           gh release create "$tag" BTA-Rust-Launcher.exe 'BTA-Rust.exe#Compatibility download for older launchers' \
-            --target "$COMMIT" --title "BTA Rust for Windows - $TITLE" \
+            --target "$COMMIT" --title "BTA Rust $VERSION for Windows - $TITLE" \
             --notes-file notes.md --latest

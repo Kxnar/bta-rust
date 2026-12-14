@@ -44,6 +44,11 @@ for smoke tests.
 
 ## Releases
 
+Before a release, bump the workspace and launcher versions together in both
+Cargo manifests and lockfiles. Advance betas from `0.1.0-beta.1` to `0.1.0-beta.2`
+and so on. The workflow puts the version in the title and tags the same commit
+as `v<version>`. Keep the beta on GitHub Latest so existing launchers can see it.
+
 In GitHub Actions, open **Windows download → Run workflow** on main. Enter a short
 release title and player-facing changes in Markdown. Pushes run CI only. The
 read-only Windows job builds and tests the package. The publish job requires
