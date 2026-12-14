@@ -102,16 +102,7 @@ impl Sim {
             632 => {
                 self.world.set_block(p, 631, 0);
             }
-            850..=853 => {
-                let inverted = match id {
-                    850 => 853,
-                    851 => 852,
-                    852 if redstone::powered(&self.world, p) => 851,
-                    852 => 850,
-                    _ => 850,
-                };
-                self.world.set_block(p, inverted, meta);
-            }
+            850..=853 => self.invert_lamp(p, id, meta),
             redstone::CONDUIT => {
                 if let Some(next) =
                     redstone::conduit::edit(&self.world, p, dir.opposite(), false, false)

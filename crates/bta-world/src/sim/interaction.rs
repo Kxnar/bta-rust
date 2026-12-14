@@ -712,6 +712,19 @@ impl Sim {
             });
         }
     }
+    pub(super) fn invert_lamp(&mut self, p: BlockPos, id: u16, meta: u8) {
+        // BlockLogicLamp.invertLamp swaps both flags. onPlacedByWorld
+        // immediately turns off an active result with the wrong signal.
+        let inverted = match id {
+            850 if redstone::powered(&self.world, p) => 852,
+            850 => 853,
+            851 => 852,
+            852 if redstone::powered(&self.world, p) => 851,
+            _ => 850,
+        };
+        self.world.set_block(p, inverted, meta);
+    }
+
     pub(super) fn operate_toggle(&mut self, p: BlockPos, id: u16, meta: u8, yaw: f32) -> bool {
         let opened = match id {
             LEVER_COBBLE_STONE => {
@@ -948,6 +961,10 @@ impl Sim {
         }
         if can_use_tile && id == MOB_SPAWNER && self.player.creative() {
             self.item_editor = Some(ItemEditor::Spawner { pos: p });
+            return true;
+        }
+        if can_use_tile && (850..=853).contains(&id) && self.inventory.held().is_none() {
+            self.invert_lamp(p, id, meta);
             return true;
         }
         if can_use_tile && self.use_block_attachment(p, id, meta) {

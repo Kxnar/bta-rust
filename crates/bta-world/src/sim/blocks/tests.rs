@@ -1332,6 +1332,59 @@ fn layers_moss_ladders_ropes_doors_and_gates() {
 
 #[test]
 fn switches_rails_conduits_and_junctions() {
+    // BLOCK-19: a closed conduit does not relay a powered torch below it.
+    {
+        let (mut sim, pos) = fixture();
+        sim.world
+            .set_block(pos.offset(Direction::Down), REDSTONE_TORCH_ACTIVE, 5);
+        for (id, powered) in [(STONE, true), (redstone::CONDUIT, false)] {
+            sim.world.set_block(pos, id, 0);
+            assert_eq!(
+                redstone::signal(&sim.world, pos, Direction::West, true),
+                powered
+            );
+        }
+    }
+    // BLOCK-41/44/47: try block use first, then fall through from a pressed button.
+    {
+        let (mut sim, pos) = fixture();
+        sim.player.crouched = true;
+        sim.inventory.slots[0] = None;
+        sim.world.set_block(pos, LEVER_COBBLE_STONE, 1);
+        use_on(&mut sim, pos, Direction::Up);
+        assert_eq!(sim.world.meta(pos), 17);
+        sim.player.crouched = false;
+        let mut brush = ItemStack::new(PAINTBRUSH, 1);
+        brush.set_brush_color(Some(14));
+        sim.inventory.slots[0] = Some(brush);
+        for (id, meta, expected) in [(90, 0, 4), (570, 0, 4), (471, 6, 14)] {
+            sim.world.set_block(pos, id, meta);
+            use_on(&mut sim, pos, Direction::Up);
+            assert_eq!((sim.world.block(pos), sim.world.meta(pos)), (id, expected));
+            assert_eq!(sim.inventory.held(), Some(brush));
+        }
+        sim.inventory.slots[0] = Some(ItemStack::new(STONE, 1));
+        use_on(&mut sim, pos, Direction::Up);
+        assert_eq!(sim.world.block(pos.offset(Direction::Up)), STONE);
+    }
+    // BLOCK-38: BlockLogicLamp.invertLamp preserves dye metadata.
+    for (id, powered, next) in [
+        (850, false, 853),
+        (850, true, 852),
+        (851, false, 852),
+        (852, false, 850),
+        (852, true, 851),
+        (853, false, 850),
+    ] {
+        let (mut sim, pos) = fixture();
+        if powered {
+            sim.world.set_block(pos.offset(Direction::West), 434, 0);
+        }
+        sim.inventory.slots[0] = None;
+        sim.world.set_block(pos, id, 13);
+        use_on(&mut sim, pos, Direction::North);
+        assert_eq!((sim.world.block(pos), sim.world.meta(pos)), (next, 13));
+    }
     {
         let (mut sim, p) = fixture();
         let wire = p.offset(Direction::East);
