@@ -889,6 +889,30 @@ impl Sim {
             self.consume_brush_paint(brush);
             return true;
         }
+        if matches!(id, PORTAL_NETHER | PORTAL_DRIFT) {
+            if crate::portal::color_from_meta(self.world.meta(p)) == color {
+                return false;
+            }
+            self.world.set_portal_color(p, color);
+            self.consume_brush_paint(brush);
+            return true;
+        }
+        if matches!(id, 590 | 591 | 594 | 595) {
+            let data = self.world.meta(p);
+            if id >= 594 && data >> 4 == color {
+                return false;
+            }
+            let lower = if id & 1 == 0 {
+                p
+            } else {
+                p.offset(Direction::Down)
+            };
+            let meta = (data & 15) | (color << 4);
+            self.world.set_block(lower, 594, meta);
+            self.world.set_block(lower.offset(Direction::Up), 595, meta);
+            self.consume_brush_paint(brush);
+            return true;
+        }
         let (painted, upper) = match id {
             50 | 51 => (51, false),
             80 | 81 => (81, false),

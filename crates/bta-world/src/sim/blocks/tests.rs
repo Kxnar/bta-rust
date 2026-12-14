@@ -214,6 +214,60 @@ fn drops(sim: &Sim) -> Vec<ItemStack> {
 
 #[test]
 fn signs_flags_beds_and_paint_colors() {
+    // BLOCK-45: painting either half preserves hinge, open state and rotation.
+    for top in [false, true] {
+        let (mut sim, pos) = fixture();
+        let other = pos.offset(Direction::Up);
+        sim.world.set_block(pos, 590, 13);
+        sim.world.set_block(other, 591, 13);
+        let mut brush = ItemStack::new(PAINTBRUSH, 1);
+        brush.set_brush_color(Some(14));
+        sim.inventory.slots[0] = Some(brush);
+        sim.player.crouched = true;
+        use_on(&mut sim, if top { other } else { pos }, Direction::North);
+        for (cell, id) in [(pos, 594), (other, 595)] {
+            assert_eq!((sim.world.block(cell), sim.world.meta(cell)), (id, 29));
+            assert!(!sim.paint_block(cell));
+        }
+        assert_eq!(sim.inventory.held().unwrap().meta, brush.meta + 1);
+    }
+    // BLOCK-46: paint a complete frame, preserving the source and axis bits.
+    for (id, frame, axis) in [(830, OBSIDIAN, 0), (831, 820, 1)] {
+        let (mut sim, pos) = fixture();
+        let at = |a, b| BlockPos {
+            x: pos.x + a * (1 - axis),
+            y: pos.y + b,
+            z: pos.z + a * axis,
+        };
+        for a in 0..4 {
+            for b in 0..5 {
+                if a == 0 || a == 3 || b == 0 || b == 4 {
+                    sim.world.set_block(at(a, b), frame, 0);
+                } else {
+                    sim.world.set_block(
+                        at(a, b),
+                        id,
+                        axis as u8 | if (a, b) == (1, 1) { 2 } else { 0 },
+                    );
+                }
+            }
+        }
+        let mut brush = ItemStack::new(PAINTBRUSH, 1);
+        brush.set_brush_color(Some(14));
+        sim.inventory.slots[0] = Some(brush);
+        use_on(&mut sim, at(2, 2), Direction::North);
+        for a in 1..3 {
+            for b in 1..4 {
+                let cell = at(a, b);
+                assert_eq!(
+                    (sim.world.block(cell), sim.world.meta(cell)),
+                    (id, 24 | axis as u8 | if (a, b) == (1, 1) { 2 } else { 0 })
+                );
+            }
+        }
+        assert!(!sim.paint_block(at(1, 1)));
+        assert_eq!(sim.inventory.held().unwrap().meta, brush.meta + 1);
+    }
     {
         let (mut sim, pos) = fixture();
         sim.player.yaw = 90.;

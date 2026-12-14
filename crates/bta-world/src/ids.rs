@@ -171,7 +171,9 @@ pub const OBSIDIAN: u16 = 180;
 pub const FIRE: u16 = 630;
 pub(crate) const FIRE_COLD: u16 = 633;
 pub(crate) const FIRE_SULFURIC: u16 = 634;
+pub(crate) const GLOWSTONE: u16 = 820;
 pub(crate) const PORTAL_NETHER: u16 = 830;
+pub(crate) const PORTAL_DRIFT: u16 = 831;
 
 pub(crate) const SPONGE_WET: u16 = 231;
 
