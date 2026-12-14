@@ -908,6 +908,8 @@ impl Sim {
         }
         let was_sleeping = self.player.sleeping;
         let old = self.player.position;
+        // Minecraft.runTick processes clicks before the local player's travel.
+        let launch = (self.player.eye(), input.left_handed);
         self.check_armor_sound(old);
         if self.dimension == 1 {
             self.award("enter_nether");
@@ -1062,12 +1064,12 @@ impl Sim {
             let events_before = events.len();
             let mut tile_used = false;
             if let Some(hit) = hit.filter(|_| actor.is_none()) {
-                if self.use_block(hit, &mut events) {
+                if self.use_block_from(hit, &mut events, launch) {
                     self.player.swing_arm();
                     tile_used = true;
                 }
             } else if self.player.held_object.is_none()
-                && !self.launch_held()
+                && !self.launch_held(launch)
                 && !self.use_bucket(&mut events)
             {
                 if actor.is_none()

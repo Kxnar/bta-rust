@@ -494,12 +494,12 @@ impl Sim {
                 .inventory
                 .held()
                 .is_some_and(|s| s.id == HANDCANNON_LOADED)
-            && self.launch_projectile(true)
+            && self.launch_projectile(true, (self.player.eye(), false))
     }
-    pub(super) fn launch_held(&mut self) -> bool {
-        self.launch_projectile(false)
+    pub(super) fn launch_held(&mut self, launch: (DVec3, bool)) -> bool {
+        self.launch_projectile(false, launch)
     }
-    fn launch_projectile(&mut self, bouncy: bool) -> bool {
+    fn launch_projectile(&mut self, bouncy: bool, (eye, left): (DVec3, bool)) -> bool {
         use WorldEntityKind::*;
         let Some(item) = self.inventory.held() else {
             return false;
@@ -535,7 +535,6 @@ impl Sim {
                         count: 1,
                         ..remaining
                     });
-                self.player.velocity -= self.player.look() * 0.25;
                 Cannonball
             }
             16389 => {
@@ -588,24 +587,34 @@ impl Sim {
             }
             _ => return false,
         };
-        let yaw = f64::from(self.player.yaw).to_radians();
-        let from = self.player.eye() - DVec3::new(yaw.cos() * 0.16, 0.1, yaw.sin() * 0.16);
+        use crate::math::trig;
+        let yaw = self.player.yaw / 180. * std::f32::consts::PI;
+        let pitch = self.player.pitch / 180. * std::f32::consts::PI;
+        let side = if left { -0.16 } else { 0.16 };
+        let from = eye
+            - DVec3::new(
+                f64::from(trig(yaw, true) * side),
+                0.1,
+                f64::from(trig(yaw, false) * side),
+            );
         let scatter = DVec3::new(
             self.drop_rng.next_gaussian(),
             self.drop_rng.next_gaussian(),
             self.drop_rng.next_gaussian(),
         ) * 0.0075;
-        let direction = self.player.look() + scatter;
+        let heading = DVec3::new(
+            f64::from(-trig(yaw, false) * trig(pitch, true) * 0.4),
+            f64::from(-trig(pitch, false) * 0.4),
+            f64::from(trig(yaw, true) * trig(pitch, true) * 0.4),
+        );
+        let direction = heading / f64::from(heading.length() as f32) + scatter;
         let (from, velocity) = if bouncy {
             (
                 from + direction * 0.88,
                 direction.normalize_or_zero() * 0.75,
             )
         } else {
-            (
-                from,
-                direction * if kind == Cannonball { 0.88 } else { 1.5 },
-            )
+            (from, direction * 1.5)
         };
         let id = if bouncy {
             self.entities.spawn_bouncy_cannonball(from, velocity)
@@ -699,7 +708,7 @@ mod targeting_tests {
             let mut sim = at_eye();
             crate::tests::load_rings(&mut sim.world);
             sim.inventory.slots[0] = Some(ItemStack::new(FISHING_ROD, 1));
-            assert!(sim.launch_held());
+            assert!(sim.launch_held((sim.player.eye(), false)));
             let hook = sim
                 .extended_entities()
                 .find(|e| e.pose.kind == WorldEntityKind::FishingBobber)
@@ -710,9 +719,9 @@ mod targeting_tests {
                 .data_mut(hook)
                 .unwrap()
                 .insert("Catchable".into(), Tag::Short(5));
-            assert!(sim.launch_held());
+            assert!(sim.launch_held((sim.player.eye(), false)));
             assert_eq!(sim.inventory.held().unwrap().meta, 1);
-            assert!(sim.launch_held());
+            assert!(sim.launch_held((sim.player.eye(), false)));
             sim.inventory.select(1);
             sim.step(Default::default()).unwrap();
             assert!(
@@ -833,6 +842,47 @@ mod targeting_tests {
 
     #[test]
     fn projectile_release_reflection_and_swat_audio() {
+        // PROJ-08/09/10/16: initial velocity precedes drag, and the shooter
+        // moves independently of the release position.
+        for left in [false, true] {
+            let mut sim = at_eye();
+            sim.inventory.slots[0] = Some(ItemStack::new(HANDCANNON_LOADED, 1));
+            sim.player.velocity = DVec3::X * 0.2;
+            let eye = sim.player.eye();
+            assert!(sim.launch_held((eye, left)));
+            assert_eq!(sim.player.velocity, DVec3::X * 0.2);
+            let shot = sim.extended_entities().next().unwrap();
+            assert!((shot.velocity.length() - 1.5).abs() < 0.1);
+            assert_eq!(
+                shot.pose.position,
+                eye + DVec3::new(
+                    if left {
+                        0.16f32 as f64
+                    } else {
+                        -0.16f32 as f64
+                    },
+                    -0.1,
+                    0.
+                )
+            );
+
+            let mut sim = at_eye();
+            crate::tests::load_rings(&mut sim.world);
+            sim.inventory.slots[0] = Some(ItemStack::new(16472, 1));
+            sim.player.velocity = DVec3::X * 0.2;
+            sim.step(InputFrame {
+                use_pressed: true,
+                left_handed: left,
+                ..Default::default()
+            })
+            .unwrap();
+            let egg = sim
+                .extended_entities()
+                .find(|e| e.pose.kind == WorldEntityKind::Egg)
+                .unwrap();
+            let origin = egg.pose.position.x - egg.velocity.x / f64::from(0.99f32);
+            assert!((origin - shot.pose.position.x).abs() < 1e-9);
+        }
         {
             let feet = DVec3::new(6.375, 10.25, 7.625);
             let cases = [
