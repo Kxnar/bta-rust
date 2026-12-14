@@ -25,6 +25,22 @@ pub struct WolfShakePose {
     pub roll: [f32; 4],
 }
 
+impl<K> Entity<K> {
+    // MobRendererWolf adds interest to shake roll only on the head.
+    pub(super) fn wolf_pose(&self, partial: f32) -> Option<WolfShakePose> {
+        let mut pose = self.wolf_shake.sample(partial);
+        let [prev, now] = self.wolf_interest;
+        if prev != 0. || now != 0. {
+            pose.get_or_insert(WolfShakePose {
+                shading: 1.,
+                roll: [0.; 4],
+            })
+            .roll[0] += (prev + (now - prev) * partial) * 0.15 * PI;
+        }
+        pose
+    }
+}
+
 impl WolfShake {
     pub(super) fn sample(self, partial: f32) -> Option<WolfShakePose> {
         let time = match self {
@@ -102,6 +118,24 @@ mod tests {
         world.ensure_chunk(crate::ChunkPos { x: 0, z: 0 }).unwrap();
         let p = DVec3::new(4.5, 7., 8.5);
         let mut wolf = Entity::new(1, WorldEntityKind::Mob(MobSpecies::Wolf), p, DVec3::X);
+        // HEAL-08: only an idle wolf looking at the player tracks food.
+        for item in [16447, 16448, 16550, 16551] {
+            let mut observer =
+                Entity::new(2, WorldEntityKind::Mob(MobSpecies::Wolf), p, DVec3::ZERO);
+            observer
+                .original
+                .insert("BtaRustTamed".into(), Tag::Byte(1));
+            observer.update_interest(Some(item));
+            assert!(observer.wolf_pose(1.).is_none());
+            observer.wander = 2;
+            observer.update_interest(Some(item));
+            assert_eq!(
+                observer.wolf_pose(0.5).unwrap().roll,
+                [0.2 * 0.15 * PI, 0., 0., 0.]
+            );
+            observer.update_interest(Some(16480));
+            assert!(observer.wolf_pose(1.).unwrap().roll[0] < 0.4 * 0.15 * PI);
+        }
         let mut effects = TickEffects::default();
         let clear = MobEnv::default();
         let rain = MobEnv {

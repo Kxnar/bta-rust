@@ -89,7 +89,7 @@ impl<K> Entity<K> {
                 age_ticks: self.age as f32,
                 ..pose(&self.state, kind)
             },
-            wolf_shake: self.wolf_shake.sample(partial),
+            wolf_shake: self.wolf_pose(partial),
             velocity: self.velocity,
             target: self.target,
             health: match kind {
@@ -390,6 +390,11 @@ impl Entities {
                 && !matches!(k, MobSpecies::FireflyCluster | MobSpecies::Butterfly)
             {
                 if k == MobSpecies::Wolf {
+                    let held = pickup
+                        .as_ref()
+                        .and_then(|(inv, _)| inv.held())
+                        .map(|s| s.id);
+                    e.update_interest(held);
                     wolf_shake::tick(e, world, env, &mut effects);
                 }
                 let b = e.ext_bounds();

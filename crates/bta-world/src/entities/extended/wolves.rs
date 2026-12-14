@@ -200,6 +200,22 @@ impl Entities {
     }
 }
 impl Entity<WorldEntityKind> {
+    pub(super) fn update_interest(&mut self, held: Option<u16>) {
+        let interested = self.wander > 0
+            && self.ground_path.is_empty()
+            && self.original.get("Angry") != Some(&Tag::Byte(1))
+            && if tamed_wolf(&self.original) {
+                matches!(held, Some(16447 | 16448 | 16550 | 16551))
+            } else {
+                held == Some(16480)
+            };
+        let old = self.wolf_interest[1];
+        self.wolf_interest = [old, old + (f32::from(interested) - old) * 0.4];
+        if interested {
+            // idle_look decrements before testing expiry (Java post-decrements).
+            self.wander = 11;
+        }
+    }
     fn follow_owner(&mut self, world: &World, position: DVec3, distance: f32) {
         let to = BlockPos::from_coords(position.to_array());
         if distance < 17. {
@@ -290,7 +306,7 @@ pub(super) fn tick_wolf(
             e.ground_path.clear();
         }
         if e.ground_path.is_empty() {
-            e.forward = 0.;
+            e.idle_look(player.position);
         } else {
             e.follow_path(
                 world,
@@ -304,12 +320,14 @@ pub(super) fn tick_wolf(
         if e.ground_path.is_empty() && is_owner && distance > 5. {
             e.follow_owner(world, player.position, distance);
         }
+    } else {
+        e.idle_look(player.position);
     }
     if !pursuing {
         choose_target(e, world, targets, drops, world_rng);
     }
-    e.wander = e.wander.saturating_sub(1);
-    if !sitting && item.is_none() && delta.length_squared() < 1.5 * 1.5 && e.wander == 0 {
+    e.wolf_attack = e.wolf_attack.saturating_sub(1);
+    if !sitting && item.is_none() && delta.length_squared() < 1.5 * 1.5 && e.wolf_attack == 0 {
         if let Some(&(id, species, _)) = target {
             effects.hits.push(HitEffect {
                 golden: None,
@@ -324,7 +342,7 @@ pub(super) fn tick_wolf(
                 },
                 sound: None,
             });
-            e.wander = 20;
+            e.wolf_attack = 20;
         } else if pursuing && !is_owner {
             let before = player.health;
             let by = Assailant::mob(MobSpecies::Wolf, e.state.position);
@@ -332,7 +350,7 @@ pub(super) fn tick_wolf(
             if player.health < before {
                 effects.attackers.push((e.state.id, MobSpecies::Wolf));
             }
-            e.wander = 20;
+            e.wolf_attack = 20;
         }
     }
     let feet = BlockPos::from_coords(e.state.position.to_array());
