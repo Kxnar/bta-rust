@@ -228,16 +228,57 @@ impl Sim {
             return points;
         }
         for &p in &points {
-            match self.world.block(p) {
-                AIR => {}
-                580 => self.ignite_tnt(p, true),
-                _ => {
-                    self.world.set_block(p, AIR, 0);
-                }
-            }
+            self.destroy_by_explosion(p);
         }
         points
     }
+    // SIM-20: Explosion.addEffects drops the block before removal. TNT
+    // suppresses its item and primes a short fuse in onDestroyedByExplosion.
+    fn destroy_by_explosion(&mut self, p: BlockPos) {
+        let id = self.world.block(p);
+        match id {
+            AIR => return,
+            580 => return self.ignite_tnt(p, true),
+            _ => {}
+        }
+        let data = self.world.meta(p);
+        let drops = match id {
+            LAYER_SNOW => [
+                Some(ItemStack::new(AMMO_SNOWBALL, u16::from(data & 7) + 1)),
+                None,
+            ],
+            // Specimens only drop intact for WORLD, SILK_TOUCH and PICK_BLOCK.
+            870..=874 | 920..=923 => [None, None],
+            // BlockLogicPistonMoving.dropWithCause forwards WORLD to the payload.
+            523 => self
+                .world
+                .tile_tag(p)
+                .and_then(|t| t.get_int("blockId"))
+                .and_then(|id| u16::try_from(id).ok())
+                .filter(|&id| id != 523 && crate::world::known_block(id))
+                .map_or([None, None], |id| {
+                    inventory::world_break_drops(&self.registry, id, data, &mut self.drop_rng)
+                }),
+            _ if self.world.blocks.is_liquid(id) => [None, None],
+            _ => inventory::world_break_drops(&self.registry, id, data, &mut self.drop_rng),
+        };
+        for mut stack in drops.into_iter().flatten() {
+            if id == 712
+                && let Some(flag) = self.flag_item_data(p)
+            {
+                stack.data = flag;
+            }
+            self.drop_mined_item(p, stack);
+        }
+        if let Some(event) = self.spill_removed_block(p, id) {
+            self.pending_world_sounds.push(event);
+        }
+        self.world.set_block(p, AIR, 0);
+        if id == MOB_SPAWNER {
+            self.drop_removed_spawners();
+        }
+    }
+
     pub(super) fn spawner_tick(&mut self, p: BlockPos, id: &str, delay: &mut i16) {
         let origin = center(p);
         if self.player.position.distance_squared(origin) >= 256. {

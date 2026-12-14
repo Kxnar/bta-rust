@@ -277,6 +277,7 @@ impl Container {
         let mut fields = old.and_then(Tag::as_compound).cloned().unwrap_or_default();
         let id = match self {
             Self::Basket { items } => {
+                fields.remove(BASKET_CACHE);
                 fields.insert("Items".into(), basket_tags(items, old));
                 "minecraft:basket"
             }
@@ -456,14 +457,26 @@ pub(crate) fn position(t: &Tag) -> Option<BlockPos> {
     })
 }
 
-/// The live tile representation also holds transient sieve state. Java writes
-/// only BurnTime, CookTime and Items, and starts from the first input on load.
-pub(crate) fn strip_trommel_state(tile: &mut Tag) {
-    if matches!(tile.get_string("id"), Some("minecraft:trommel" | "Trommel"))
-        && let Tag::Compound(fields) = tile
-    {
-        fields.remove("NextInput");
-        fields.remove("MaxBurnTime");
+/// Java recalculates basket fill and resets the sieve slot on load.
+pub(crate) fn strip_tile_state(tile: &mut Tag) {
+    let Tag::Compound(fields) = tile else { return };
+    let Some(Tag::String(id)) = fields.get("id") else {
+        return;
+    };
+    match id.as_str() {
+        "minecraft:basket" | "Basket" => {
+            fields.remove(BASKET_CACHE);
+        }
+        "minecraft:trommel" | "Trommel" => {
+            fields.remove("NextInput");
+            fields.remove("MaxBurnTime");
+        }
+        "minecraft:piston_moving" => {
+            if let Some(nested) = fields.get_mut("tileEntity") {
+                strip_tile_state(nested);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -495,6 +508,15 @@ fn basket_entry(t: &Tag) -> Option<((u16, i16), u32)> {
 }
 
 pub(crate) const BASKET_CAPACITY: u64 = 1728;
+
+// Only stored when the final rejected pickup left the Java cache stale.
+pub(crate) const BASKET_CACHE: &str = "BtaRustBasketUnits";
+pub(crate) fn basket_fill(tile: &Tag, blocks: &crate::BlockTable) -> u64 {
+    tile.get_int(BASKET_CACHE).map_or_else(
+        || basket_units(tile.get_list("Items").unwrap_or_default(), blocks),
+        |n| n as u64,
+    )
+}
 
 pub(crate) fn basket_units(entries: &[Tag], blocks: &crate::BlockTable) -> u64 {
     entries

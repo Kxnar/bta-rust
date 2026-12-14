@@ -99,7 +99,7 @@ impl HeldObject {
         ]);
         if let Some(tile) = &self.entity {
             let mut tile = tile.clone();
-            crate::containers::strip_trommel_state(&mut tile);
+            crate::containers::strip_tile_state(&mut tile);
             fields.insert("entity".into(), tile);
         }
         Tag::Compound(fields)

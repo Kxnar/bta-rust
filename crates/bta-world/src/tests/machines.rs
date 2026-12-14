@@ -2,6 +2,49 @@ use super::*;
 
 #[test]
 fn basket_storage_pickup_and_discharge() {
+    // MECH-13/14: the loop guard sees real contents, importItemStack uses
+    // cached fill, and only the last eligible candidate controls refresh.
+    for (initial, count, last, total, cached) in [
+        (1690, 30, ItemStack::new(STONE, 30), 1750, 1750),
+        (1700, 5, ItemStack::new(QUIVER, 1), 1705, 1700),
+    ] {
+        let mut sim = Sim::new(flat()).unwrap();
+        let pos = p(4, 7, 6);
+        sim.world.set_block(pos, BASKET, 0);
+        assert!(sim.set_basket(pos, [((STONE, 0), initial)].into()));
+        let spawn = |s: &mut Sim, stack| {
+            s.entities.spawn(
+                EntityKind::Dropped(stack),
+                DVec3::new(4.5, 8., 6.5),
+                DVec3::ZERO,
+            );
+        };
+        spawn(&mut sim, ItemStack::new(STONE, count));
+        spawn(&mut sim, last);
+        sim.step(Default::default()).unwrap();
+        assert_eq!(sim.basket(pos).unwrap()[&(STONE, 0)], total);
+        let tile = sim.world.tile_tag(pos).unwrap();
+        assert_eq!(
+            crate::containers::basket_fill(tile, &sim.world.blocks),
+            cached
+        );
+        let saved = sim.world.chunk_data(pos.chunk()).unwrap();
+        let tile = saved
+            .tile_entities
+            .iter()
+            .find(|t| crate::containers::position(t) == Some(pos))
+            .unwrap();
+        assert_eq!(
+            crate::containers::basket_fill(tile, &sim.world.blocks),
+            u64::from(total)
+        );
+        if initial == 1700 {
+            spawn(&mut sim, ItemStack::new(STONE, 28));
+            sim.step(Default::default()).unwrap();
+            assert_eq!(sim.basket(pos).unwrap()[&(STONE, 0)], 1733);
+        }
+    }
+
     {
         let mut s = Sim::new(flat()).unwrap();
         s.player.position = DVec3::new(4.5, 7., 4.5);
@@ -518,6 +561,39 @@ fn activator_and_machine_tile_motion() {
 /// SAVE-15, SAVE-23, SAVE-26, SAVE-27, SAVE-28: Java's tile readers.
 #[test]
 fn legacy_tiles_netherrack_and_trommel_save() {
+    // MECH-11: WeightedRandomBag owns the selector. Each selected loot
+    // object consumes its own yield and metadata draws.
+    {
+        use bta_core::registry::WeightedOutputSpec;
+        use bta_core::rng::JavaRandom;
+        let mut reg = registry();
+        let mut recipe = reg.recipes[2].clone();
+        recipe.weighted_outputs = ["log", "plank"]
+            .map(|id| WeightedOutputSpec {
+                stack: spec(id, 1),
+                weight: 1.,
+                min_yield: 1,
+                max_yield: 5,
+                meta_range: Some([0, 7]),
+            })
+            .to_vec();
+        reg.trommel_recipes.push(recipe);
+        let mut streams = crate::machines::MachineRandom::new(123);
+        let mut seeds = JavaRandom::new(123);
+        let mut selector = JavaRandom::new(seeds.next_long());
+        let mut loot = [None, None];
+        for _ in 0..16 {
+            let i = usize::from(selector.next_double() > 0.5);
+            let rng = loot[i].get_or_insert_with(|| JavaRandom::new(seeds.next_long()));
+            let expected = ItemStack::with_meta(
+                [LOG_OAK, PLANKS_OAK][i],
+                1 + rng.next_int_bounded(5) as u16,
+                rng.next_int_bounded(8) as i16,
+            );
+            assert_eq!(streams.roll(&reg, 0), Some(expected));
+        }
+    }
+
     {
         use bta_core::nbt::NbtTag as Tag;
         let tile = |id: &str, fields: Vec<(&str, Tag)>| {

@@ -153,29 +153,53 @@ impl Sim {
         }
         (p, i)
     }
-    /// `TileEntityMovingPistonBlock.tick`. Pistons here move their blocks at once,
-    /// so this only finishes a move that Java saved halfway (SAVE-06).
+    /// Two half-block steps, then finalTick on the following tile update.
     fn tick_moving_block(&mut self, p: BlockPos) {
         let Some(tag) = self.world.tile_tag(p) else {
             return;
         };
         let lifetime = tag.get_int("lifetime").unwrap_or(0);
-        let mut tag = tag.clone();
         if lifetime < 2 {
-            if let Tag::Compound(fields) = &mut tag {
-                fields.insert("lifetime".into(), Tag::Int(lifetime + 1));
+            if let Some((bounds, delta)) = crate::physics::piston_motion(&self.world, p, tag) {
+                let swept = bounds.expand(delta.x, delta.y, delta.z);
+                if !self.player.flying && swept.intersects(&self.player.bounds()) {
+                    let motion = crate::physics::move_body(
+                        &self.world,
+                        self.player.bounds(),
+                        delta,
+                        self.player.grounded,
+                        0.5,
+                    );
+                    self.player.position += motion.delta;
+                }
+                self.entities.piston_move(&self.world, swept, delta);
             }
-            self.world.restore_tile(p, tag);
-            return;
+            self.world.advance_piston(p, lifetime + 1);
+        } else {
+            self.finish_piston_move(p);
         }
-        let id = tag.get_int("blockId").unwrap_or(0);
-        let id = u16::try_from(id)
-            .ok()
-            .filter(|&id| crate::world::known_block(id));
-        let meta = tag.get_int("blockData").unwrap_or(0) as u8;
-        self.world.set_block(p, id.unwrap_or(AIR), meta);
-        if let Some(tile @ Tag::Compound(_)) = tag.get("tileEntity") {
-            self.world.restore_tile(p, tile.clone());
+    }
+
+    pub(super) fn finish_piston_move(&mut self, p: BlockPos) {
+        let Some(Tag::Compound(mut fields)) = self.world.take_tile(p) else {
+            return;
+        };
+        let id = match fields.get("blockId") {
+            Some(Tag::Int(n)) => u16::try_from(*n)
+                .ok()
+                .filter(|&id| id != 523 && crate::world::known_block(id))
+                .unwrap_or(AIR),
+            _ => AIR,
+        };
+        let data = match fields.get("blockData") {
+            Some(Tag::Int(n)) => *n as u8,
+            _ => 0,
+        };
+        self.world.set_block(p, id, data);
+        if id != AIR
+            && let Some(tile @ Tag::Compound(_)) = fields.remove("tileEntity")
+        {
+            self.world.restore_tile(p, tile);
         }
     }
     pub(super) fn tick_machines(&mut self) -> Vec<BlockPos> {
@@ -642,7 +666,7 @@ impl Sim {
             }
             true
         });
-        if changed {
+        if tile.remove(containers::BASKET_CACHE).is_some() || changed {
             self.world.restore_tile(p, Tag::Compound(tile));
         }
         true
@@ -702,6 +726,10 @@ impl Sim {
         let Tag::Compound(fields) = tile else {
             return false;
         };
+        let cached = fields.get(containers::BASKET_CACHE).and_then(|t| match t {
+            Tag::Int(n) => Some(*n as u64),
+            _ => None,
+        });
         let Tag::List { items, elem_tag } =
             fields.entry("Items".into()).or_insert_with(|| Tag::List {
                 elem_tag: 10,
@@ -722,12 +750,20 @@ impl Sim {
             max_y: origin.y + 2.,
             max_z: origin.z + 1.,
         };
+        // TileEntityBasket.tick checks actual contents before each candidate,
+        // but importItemStack uses the same cached capacity for the whole tick.
+        let cached = cached.unwrap_or(used);
         let mut changed = false;
+        let mut refresh = false;
         self.entities.absorb_dropped(area, |stack| {
+            if used >= containers::BASKET_CAPACITY || stack.count == 0 {
+                return 0;
+            }
             let units = u64::from(self.world.blocks.basket_unit_cost(stack.id));
-            let n = (containers::BASKET_CAPACITY.saturating_sub(used) / units)
+            let n = (containers::BASKET_CAPACITY.saturating_sub(cached) / units)
                 .min(u64::from(stack.count)) as u16;
-            if n == 0 {
+            refresh = n > 0;
+            if !refresh {
                 return 0;
             }
             *elem_tag = 10; // Native empty lists can have TAG_End as their element type.
@@ -736,6 +772,11 @@ impl Sim {
             changed = true;
             n
         });
+        if refresh {
+            fields.remove(containers::BASKET_CACHE);
+        } else if changed {
+            fields.insert(containers::BASKET_CACHE.into(), Tag::Int(cached as i32));
+        }
         changed
     }
     pub fn set_basket(&mut self, p: BlockPos, items: BasketItems) -> bool {

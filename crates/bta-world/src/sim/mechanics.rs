@@ -452,6 +452,41 @@ impl Sim {
         self.world.set_block(pos, AIR, 0);
     }
 
+    // RED-03: MovingLine and both source parts use the same Java tile format.
+    fn start_piston_move(
+        &mut self,
+        to: BlockPos,
+        dir: Direction,
+        extending: bool,
+        source: Option<(u16, u8)>,
+    ) {
+        use bta_core::nbt::{Compound, NbtTag as Tag};
+        let from = to.offset(if extending { dir.opposite() } else { dir });
+        let (id, data) = source.unwrap_or_else(|| (self.world.block(from), self.world.meta(from)));
+        let mut fields = Compound::from([
+            ("id".into(), Tag::String("minecraft:piston_moving".into())),
+            ("blockId".into(), Tag::Int(id.into())),
+            ("blockData".into(), Tag::Int(data.into())),
+            ("facing".into(), Tag::Int(dir as i32)),
+            ("lifetime".into(), Tag::Int(0)),
+            ("extending".into(), Tag::Byte(i8::from(extending))),
+        ]);
+        if source.is_none() {
+            if let Some(tile) = self.world.take_tile(from) {
+                fields.insert("tileEntity".into(), tile);
+            }
+            // MovingLine clears the ID with setBlockTypeRaw, retaining data.
+            self.world.set_block(from, AIR, data);
+        }
+        let meta = if source.is_some() && !extending {
+            data | 64
+        } else {
+            data
+        };
+        self.world.set_piston_part(to, 523, meta);
+        self.world.restore_tile(to, Tag::Compound(fields));
+    }
+
     fn piston(&mut self, p: BlockPos, id: u16, meta: u8) {
         let data = redstone::piston_base_data(id, meta);
         let dir = Direction::ALL[usize::from(data & 7)];
@@ -490,25 +525,30 @@ impl Sim {
                 self.break_piston_tail(far, id);
                 for _ in 0..length {
                     let from = far.offset(dir.opposite());
-                    self.world.move_block(from, far);
+                    self.start_piston_move(far, dir, true, None);
                     far = from;
                 }
             }
-            self.world.set_block(head, head_id, base & 31);
+            self.start_piston_move(head, dir, true, Some((head_id, base & 31)));
             self.world.set_block(p, id, base | 64);
             self.piston_sound(p, "tile.piston.out");
         } else {
-            if self.world.block(head) == head_id {
-                self.world.set_piston_part(head, AIR, 0);
-                let q = head.offset(dir);
-                if id == 521
-                    && crate::redstone::piston_movable(&self.world, q)
-                    && !self.world.blocks.is_replaceable(self.world.block(q))
-                {
-                    self.world.move_block(q, head);
-                }
+            let q = head.offset(dir);
+            // testPullLine runs before retract finalizes a still-extending block.
+            // Movability.test never returns PULLS in 8.0.1 (RED-02).
+            let pull = id == 521
+                && redstone::piston_movable(&self.world, q)
+                && !self.world.blocks.is_replaceable(self.world.block(q));
+            self.world.set_piston_part(head, AIR, self.world.meta(head));
+            self.start_piston_move(p, dir, false, Some((id, base)));
+            if self.world.block(q) == 523
+                && self.world.tile_tag(q).and_then(|t| t.get_byte("extending")) == Some(1)
+            {
+                self.finish_piston_move(q);
             }
-            self.world.set_block(p, id, base);
+            if pull {
+                self.start_piston_move(head, dir, false, None);
+            }
             self.piston_sound(p, "tile.piston.in");
         }
     }

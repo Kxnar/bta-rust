@@ -1207,6 +1207,54 @@ fn layers_moss_ladders_ropes_doors_and_gates() {
 
 #[test]
 fn switches_rails_conduits_and_junctions() {
+    // RAIL-01/02: isolated placement, three-way switching and lost support.
+    {
+        use Direction::*;
+        let (mut sim, p) = fixture();
+        for d in [North, East, South, West] {
+            sim.world.set_block(p.offset(d).offset(Down), STONE, 0);
+        }
+        sim.world.set_block(p.offset(Down), STONE, 0);
+        sim.world.set_block(p, 540, 0);
+        redstone::place_track(&mut sim.world, p);
+        assert_eq!(sim.world.meta(p), 1);
+        for d in [North, East, South] {
+            sim.world.set_block(p.offset(d), 540, 0);
+        }
+        for (lever, shape) in [(5, 6), (21, 9), (5, 6)] {
+            sim.world
+                .set_block(p.offset(West), LEVER_COBBLE_STONE, lever);
+            sim.check_block_support(p, LEVER_COBBLE_STONE);
+            assert_eq!(sim.world.meta(p), shape);
+        }
+        for (slope, flat) in [(2, 1), (3, 1), (4, 0), (5, 0)] {
+            sim.world.set_block(p, 540, slope);
+            sim.check_block_support(p, STONE);
+            assert_eq!(sim.world.meta(p), flat);
+        }
+        // RAIL-02: flattening writes the bare direction, clearing the detector bit.
+        sim.world.set_block(p, 542, 10);
+        sim.check_block_support(p, STONE);
+        assert_eq!(sim.world.meta(p), 1);
+        sim.world.set_block(p, 540, 1);
+        sim.world.set_block(p.offset(Down), AIR, 0);
+        sim.check_block_support(p, STONE);
+        assert_eq!(sim.world.block(p), AIR);
+        assert_eq!(drops(&sim)[0].id, 540);
+    }
+    // RED-10: a cart grazing the outside eighth must not trip the detector.
+    for (offset, expected) in [(0.90, 1), (0.85, 9)] {
+        let (mut sim, p) = fixture();
+        sim.world.set_block(p, 542, 1);
+        sim.entities.spawn_extended(
+            entities::WorldEntityKind::Minecart,
+            effects::center(p) + DVec3::X * offset,
+            DVec3::ZERO,
+        );
+        sim.check_detector(p, 1, 0);
+        assert_eq!(sim.world.meta(p), expected);
+    }
+
     {
         let (mut sim, p) = fixture();
         let wire = p.offset(Direction::East);
@@ -1260,7 +1308,17 @@ fn switches_rails_conduits_and_junctions() {
                 sim.world.set_block(q, 541, 1);
             }
         }
+        // RAIL-05: power cannot traverse an inactive intermediate rail.
         let source = p.offset(Direction::West);
+        sim.world.set_block(source, LEVER_COBBLE_STONE, 21);
+        sim.world.set_block(p, 541, 9);
+        let bridge = p.offset(Direction::East);
+        let far = bridge.offset(Direction::East);
+        assert!(!redstone::rail_powered(&sim.world, far));
+        sim.world.set_block(bridge, 541, 9);
+        assert!(redstone::rail_powered(&sim.world, far));
+        sim.world.set_block(p, 541, 1);
+        sim.world.set_block(bridge, 541, 1);
         for on in [true, false] {
             sim.world
                 .set_block(source, LEVER_COBBLE_STONE, if on { 21 } else { 5 });
@@ -1749,6 +1807,9 @@ fn pistons_statues_and_placement_modes() {
             sim.world.set_block(head, block, meta);
             sim.world.set_block(wall, OBSIDIAN, 0);
             sim.circuit_reactions(&mut [p].into(), 0);
+            for _ in 0..3 {
+                sim.tick_machines();
+            }
             assert_eq!(
                 (sim.world.block(head), sim.world.block(wall)),
                 (522, OBSIDIAN)
@@ -1763,6 +1824,42 @@ fn pistons_statues_and_placement_modes() {
         }
     }
     {
+        // RED-03: a short pulse finalizes an extending payload without
+        // pulling it back. The tile and its inventory must survive both phases.
+        let (mut sim, base) = fixture();
+        let power = base.offset(Direction::West);
+        let head = base.offset(Direction::East);
+        let dest = head.offset(Direction::East);
+        sim.world.set_block(base, 521, 141);
+        sim.world.set_block(head, CHEST_PLANKS_OAK, 3);
+        let mut chest = sim.world.container(head).unwrap();
+        *chest.slot_mut(1, true).unwrap() = Some(ItemStack::new(STONE, 37));
+        sim.world.set_container(head, chest.clone());
+        sim.world.set_block(power, 434, 0);
+        sim.circuit_reactions(&mut [base].into(), 0);
+        assert_eq!(sim.world.block(dest), 523);
+        assert!(
+            sim.world
+                .tile_tag(dest)
+                .unwrap()
+                .get("tileEntity")
+                .is_some()
+        );
+        sim.player.position = effects::center(dest) - DVec3::Y * 0.5;
+        sim.tick_machines();
+        assert_eq!(sim.player.position.x, f64::from(dest.x) + 1.);
+        sim.world.set_block(power, AIR, 0);
+        sim.circuit_reactions(&mut [base].into(), 1);
+        assert_eq!(sim.world.block(head), AIR);
+        assert_eq!(sim.world.meta(head), 13);
+        assert_eq!(sim.world.block(base), 523);
+        assert_eq!(sim.world.container(dest), Some(chest));
+        for _ in 0..3 {
+            sim.tick_machines();
+        }
+        assert_eq!(sim.world.block(base), 521);
+    }
+    {
         for n in [1, 24, 25] {
             let (mut sim, p) = fixture();
             let at = |i| BlockPos { x: p.x + i, ..p };
@@ -1775,6 +1872,9 @@ fn pistons_statues_and_placement_modes() {
                 sim.world.set_block(at(i), PLANKS_OAK, 0);
             }
             sim.circuit_reactions(&mut [p].into(), 0);
+            for _ in 0..3 {
+                sim.tick_machines();
+            }
             assert_eq!(
                 sim.world.block(at(1)),
                 if n <= 24 { 525 } else { PLANKS_OAK }

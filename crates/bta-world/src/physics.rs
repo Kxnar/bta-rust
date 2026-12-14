@@ -63,6 +63,14 @@ pub fn bounds_at(world: &World, p: BlockPos, id: u16, meta: u8) -> Aabb {
     let mut b = world.blocks.bounds(id);
     use crate::ids::*;
     match id {
+        523 => {
+            if let Some((bounds, _)) = world
+                .tile_tag(p)
+                .and_then(|tag| piston_motion(world, p, tag))
+            {
+                return bounds;
+            }
+        }
         520 | 521 | 524 => {
             // PistonCommon.validateBaseData accepts both save formats.
             let extended = if meta & 128 != 0 {
@@ -487,6 +495,53 @@ pub(crate) fn visit_collision_boxes(world: &World, p: BlockPos, visit: impl FnMu
 }
 
 fn visit_block_collision_boxes(world: &World, p: BlockPos, id: u16, mut visit: impl FnMut(Aabb)) {
+    if id == 523 {
+        let Some(tile) = world.tile_tag(p) else {
+            return;
+        };
+        let Some((block, _, offset)) = moving_state(tile) else {
+            return;
+        };
+        visit_static_boxes(world, p, block, |part| {
+            visit(part.offset(offset.x, offset.y, offset.z))
+        });
+        // Retracting source pistons also collide with the stationary base.
+        if matches!(block, 520 | 521 | 524) && world.meta(p) & 64 != 0 {
+            visit(local_bounds(p, [0., 0., 0., 1., 1., 1.]));
+        }
+        return;
+    }
+    visit_static_boxes(world, p, id, visit);
+}
+
+fn moving_state(tile: &bta_core::nbt::NbtTag) -> Option<(u16, DVec3, DVec3)> {
+    let block = u16::try_from(tile.get_int("blockId")?).ok()?;
+    if block == 523 || !crate::world::known_block(block) {
+        return None;
+    }
+    let dir = Direction::ALL.get(tile.get_int("facing")? as usize)?;
+    let (x, y, z) = dir.normal();
+    let step = if tile.get_byte("extending") == Some(1) {
+        0.5
+    } else {
+        -0.5
+    };
+    let delta = DVec3::new(x.into(), y.into(), z.into()) * step;
+    let age = tile.get_int("lifetime").unwrap_or(0).clamp(0, 2);
+    Some((block, delta, delta * f64::from(age - 2)))
+}
+
+pub(crate) fn piston_motion(
+    world: &World,
+    p: BlockPos,
+    tile: &bta_core::nbt::NbtTag,
+) -> Option<(Aabb, DVec3)> {
+    let (block, delta, offset) = moving_state(tile)?;
+    let bounds = bounds_at(world, p, block, world.meta(p)).offset(offset.x, offset.y, offset.z);
+    Some((bounds, delta))
+}
+
+fn visit_static_boxes(world: &World, p: BlockPos, id: u16, mut visit: impl FnMut(Aabb)) {
     let meta = world.meta(p);
     let mut emit = |bounds| visit(local_bounds(p, bounds));
     match id {

@@ -207,13 +207,9 @@ pub(crate) fn emits(w: &World, p: BlockPos, side: Direction, strong: bool, wires
     let id = w.block(p);
     let m = w.meta(p);
     match id {
-        BASKET => w
-            .tile_tag(p)
-            .and_then(|tile| tile.get_list("Items"))
-            .is_some_and(|items| {
-                crate::containers::basket_units(items, &w.blocks)
-                    >= crate::containers::BASKET_CAPACITY
-            }),
+        BASKET => w.tile_tag(p).is_some_and(|tile| {
+            crate::containers::basket_fill(tile, &w.blocks) >= crate::containers::BASKET_CAPACITY
+        }),
         // BlockLogicRedstone emits weak and direct power on every side.
         434 => true,
         // Lit redstone ore emits weak power only.
@@ -409,6 +405,14 @@ pub(crate) fn piston_mate(w: &World, p: BlockPos) -> Option<BlockPos> {
         522 | 525 => (p.offset(dir.opposite()), p, p.offset(dir.opposite())),
         _ => return None,
     };
+    if base == p
+        && w.block(head) == 523
+        && let Some(tile) = w.tile_tag(head)
+        && matches!(tile.get_int("blockId"), Some(522 | 525))
+        && tile.get_int("facing") == Some(dir as i32)
+    {
+        return Some(head);
+    }
     (matches!(w.block(base), 520 | 521 | 524)
         && matches!(w.block(head), 522 | 525)
         && (piston_base_data(w.block(base), w.meta(base)) ^ w.meta(head)) & 31 == 0)

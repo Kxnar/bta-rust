@@ -534,6 +534,7 @@ impl BlockTable {
             p.normal_cube = p.opaque
                 && p.solid
                 && !is_stairs(id as u16)
+                && !matches!(id, 80 | 81 | 890..=892)
                 && id != usize::from(crate::redstone::CONDUIT);
             if crate::redstone::plate(id as u16) || is_button(id as u16) {
                 p.normal_cube = false;
@@ -637,7 +638,7 @@ impl BlockTable {
         if !matches!(tile.get_string("id"), Some("minecraft:trommel" | "Trommel")) {
             return;
         }
-        crate::containers::strip_trommel_state(tile);
+        crate::containers::strip_tile_state(tile);
         let slots = crate::containers::decode_slots::<5>(tile);
         let ticks = slots[4].map_or(0, |s| match s.bucket_contents() {
             Some((crate::bucket::BucketContent::Lava, _)) => 12800,
