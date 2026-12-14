@@ -518,6 +518,39 @@ fn activator_and_machine_tile_motion() {
 /// SAVE-15, SAVE-23, SAVE-26, SAVE-27, SAVE-28: Java's tile readers.
 #[test]
 fn legacy_tiles_netherrack_and_trommel_save() {
+    // MECH-11: WeightedRandomBag owns the selector. Each selected loot
+    // object consumes its own yield and metadata draws.
+    {
+        use bta_core::registry::WeightedOutputSpec;
+        use bta_core::rng::JavaRandom;
+        let mut reg = registry();
+        let mut recipe = reg.recipes[2].clone();
+        recipe.weighted_outputs = ["log", "plank"]
+            .map(|id| WeightedOutputSpec {
+                stack: spec(id, 1),
+                weight: 1.,
+                min_yield: 1,
+                max_yield: 5,
+                meta_range: Some([0, 7]),
+            })
+            .to_vec();
+        reg.trommel_recipes.push(recipe);
+        let mut streams = crate::machines::MachineRandom::new(123);
+        let mut seeds = JavaRandom::new(123);
+        let mut selector = JavaRandom::new(seeds.next_long());
+        let mut loot = [None, None];
+        for _ in 0..16 {
+            let i = usize::from(selector.next_double() > 0.5);
+            let rng = loot[i].get_or_insert_with(|| JavaRandom::new(seeds.next_long()));
+            let expected = ItemStack::with_meta(
+                [LOG_OAK, PLANKS_OAK][i],
+                1 + rng.next_int_bounded(5) as u16,
+                rng.next_int_bounded(8) as i16,
+            );
+            assert_eq!(streams.roll(&reg, 0), Some(expected));
+        }
+    }
+
     {
         use bta_core::nbt::NbtTag as Tag;
         let tile = |id: &str, fields: Vec<(&str, Tag)>| {

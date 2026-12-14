@@ -698,6 +698,15 @@ mod targeting_tests {
         {
             let mut sim = at_eye();
             crate::tests::load_rings(&mut sim.world);
+            // MECH-04: include the registered StatList.fishCaughtStat in this fixture.
+            let key = "minecraft:caught_fish";
+            sim.progress = progression::Progress::read(&Tag::Compound(
+                [(
+                    "BtaRustStats".into(),
+                    Tag::Compound([(key.into(), Tag::Long(0))].into()),
+                )]
+                .into(),
+            ));
             sim.inventory.slots[0] = Some(ItemStack::new(FISHING_ROD, 1));
             assert!(sim.launch_held());
             let hook = sim
@@ -712,6 +721,7 @@ mod targeting_tests {
                 .insert("Catchable".into(), Tag::Short(5));
             assert!(sim.launch_held());
             assert_eq!(sim.inventory.held().unwrap().meta, 1);
+            assert_eq!(sim.stats()[key], 1);
             assert!(sim.launch_held());
             sim.inventory.select(1);
             sim.step(Default::default()).unwrap();
