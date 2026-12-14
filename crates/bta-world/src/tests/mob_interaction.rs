@@ -270,8 +270,15 @@ fn jars_minecart_push_and_pigman_aggro() {
             .data_mut(id)
             .unwrap()
             .insert("Type".into(), Tag::Int(2));
+        // RAIL-07: refueling a legacy cart must retain its short Fuel value.
+        s.entities
+            .data_mut(id)
+            .unwrap()
+            .insert("Fuel".into(), Tag::Short(73));
+        s.inventory.slots[0] = Some(ItemStack::new(1, 1));
         s.player.yaw = 90.;
         assert!(s.use_actor(id, WorldEntityKind::Minecart));
+        assert_eq!(data(&mut s, id, "Fuel"), Some(Tag::Int(1273)));
         assert_eq!(data(&mut s, id, "PushX"), Some(Tag::Double(3.)));
         assert_eq!(data(&mut s, id, "PushZ"), Some(Tag::Double(0.)));
     }

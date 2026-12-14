@@ -329,26 +329,28 @@ impl Entity<WorldEntityKind> {
                 self.state.position.y += f64::from(y);
             }
         }
-        let mut pushing = false;
+        let furnace = self.original.get("Type") == Some(&Tag::Int(2));
+        let drive = if furnace {
+            if let Some(&Tag::Short(fuel)) = self.original.get("Fuel") {
+                self.original
+                    .insert("Fuel".into(), Tag::Int(i32::from(fuel)));
+            }
+            let push = |k| match self.original.get(k) {
+                Some(Tag::Double(v)) => *v,
+                _ => 0.,
+            };
+            DVec3::new(push("PushX"), 0., push("PushZ"))
+        } else {
+            DVec3::ZERO
+        };
+        let has_push = drive.length() > 0.01;
         if rider.is_some() {
             self.velocity *= 0.997;
         } else {
-            if self.original.get("Type") == Some(&Tag::Int(2)) {
-                if let Some(&Tag::Short(fuel)) = self.original.get("Fuel") {
-                    self.original
-                        .insert("Fuel".into(), Tag::Int(i32::from(fuel)));
-                }
-                let push = |k| match self.original.get(k) {
-                    Some(Tag::Double(v)) => *v,
-                    _ => 0.,
-                };
-                let v = DVec3::new(push("PushX"), 0., push("PushZ"));
-                if v.length() > 0.01 {
-                    pushing = true;
-                    self.velocity = self.velocity * 0.8 + v.normalize() * 0.04;
-                } else {
-                    self.velocity *= 0.9;
-                }
+            if has_push {
+                self.velocity = self.velocity * 0.8 + drive.normalize() * 0.04;
+            } else if furnace {
+                self.velocity *= 0.9;
             }
             self.velocity *= 0.96;
         }
@@ -364,14 +366,17 @@ impl Entity<WorldEntityKind> {
             self.velocity = self.velocity.length()
                 * DVec3::new(f64::from(cell.x - p.x), 0., f64::from(cell.z - p.z));
         }
-        if pushing {
+        // RAIL-06: passengers suppress propulsion and fuel use, but the
+        // push axis still follows the cart after a segment change.
+        if has_push {
             if self.velocity.length() > 0.001 {
                 self.original
                     .insert("PushX".into(), Tag::Double(self.velocity.x));
                 self.original
                     .insert("PushZ".into(), Tag::Double(self.velocity.z));
             }
-            if self.rng.next_int_bounded(4) == 0
+            if rider.is_none()
+                && self.rng.next_int_bounded(4) == 0
                 && let Some(Tag::Int(fuel)) = self.original.get_mut("Fuel")
             {
                 *fuel = fuel.saturating_sub(1);
@@ -985,7 +990,36 @@ mod damage_tests {
                 assert!((cart.state.position.x - x).abs() < 1e-7);
                 assert!((cart.velocity.x - speed).abs() < 1e-7);
             }
+            // RAIL-04: stopped carts need a normal cube at the rail end.
+            for (end, speed) in [(STAIRS_COBBLE_STONE, 0.), (80, 0.), (STONE, 0.02)] {
+                world.set_block(rail(5, 8), end, 0);
+                let mut entities = Entities::default();
+                entities.spawn_extended(
+                    WorldEntityKind::Minecart,
+                    DVec3::new(6.5, 11.5, 8.5),
+                    DVec3::ZERO,
+                );
+                let cart = &mut entities.extra[0];
+                cart.cart_iteration(&world, None);
+                assert_eq!(cart.velocity.x, speed);
+            }
+            // RAIL-06/07: rider drag still updates a legacy furnace cart's push axis.
             world.set_block(rail(8, 8), 540, 1);
+            let mut entities = Entities::default();
+            entities.spawn_extended(
+                WorldEntityKind::Minecart,
+                DVec3::new(8.5, 11.5, 8.5),
+                DVec3::X * 0.15,
+            );
+            let cart = &mut entities.extra[0];
+            cart.original.insert("Type".into(), Tag::Int(2));
+            cart.original.insert("PushZ".into(), Tag::Double(1.));
+            cart.original.insert("Fuel".into(), Tag::Short(73));
+            cart.cart_iteration(&world, Some(DVec3::ZERO));
+            assert_eq!(cart.velocity.x, 0.15 * 0.997);
+            assert_eq!(cart.original["PushX"], Tag::Double(cart.velocity.x));
+            assert_eq!(cart.original["PushZ"], Tag::Double(0.));
+            assert_eq!(cart.original["Fuel"], Tag::Int(73));
             world.set_block(rail(9, 8), 540, 7);
             world.set_block(rail(9, 9), 540, 0);
             for (furnace, x, z, speed) in [

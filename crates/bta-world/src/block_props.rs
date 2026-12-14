@@ -534,6 +534,7 @@ impl BlockTable {
             p.normal_cube = p.opaque
                 && p.solid
                 && !is_stairs(id as u16)
+                && !matches!(id, 80 | 81 | 890..=892)
                 && id != usize::from(crate::redstone::CONDUIT);
             if crate::redstone::plate(id as u16) || is_button(id as u16) {
                 p.normal_cube = false;

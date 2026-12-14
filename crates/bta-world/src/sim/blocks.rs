@@ -589,8 +589,7 @@ impl Sim {
                         Direction::South,
                     ][usize::from(shape - 2)];
                     if !self.full_support_below(pos.offset(high).offset(Direction::Up)) {
-                        self.world
-                            .set_block(pos, block, (meta & 8) | u8::from(shape <= 3));
+                        self.world.set_block(pos, block, u8::from(shape <= 3));
                     }
                 }
                 if block != 541 && redstone::signal_source(changed_id) {

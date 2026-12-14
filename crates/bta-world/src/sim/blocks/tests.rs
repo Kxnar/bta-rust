@@ -1178,6 +1178,54 @@ fn layers_moss_ladders_ropes_doors_and_gates() {
 
 #[test]
 fn switches_rails_conduits_and_junctions() {
+    // RAIL-01/02: isolated placement, three-way switching and lost support.
+    {
+        use Direction::*;
+        let (mut sim, p) = fixture();
+        for d in [North, East, South, West] {
+            sim.world.set_block(p.offset(d).offset(Down), STONE, 0);
+        }
+        sim.world.set_block(p.offset(Down), STONE, 0);
+        sim.world.set_block(p, 540, 0);
+        redstone::place_track(&mut sim.world, p);
+        assert_eq!(sim.world.meta(p), 1);
+        for d in [North, East, South] {
+            sim.world.set_block(p.offset(d), 540, 0);
+        }
+        for (lever, shape) in [(5, 6), (21, 9), (5, 6)] {
+            sim.world
+                .set_block(p.offset(West), LEVER_COBBLE_STONE, lever);
+            sim.check_block_support(p, LEVER_COBBLE_STONE);
+            assert_eq!(sim.world.meta(p), shape);
+        }
+        for (slope, flat) in [(2, 1), (3, 1), (4, 0), (5, 0)] {
+            sim.world.set_block(p, 540, slope);
+            sim.check_block_support(p, STONE);
+            assert_eq!(sim.world.meta(p), flat);
+        }
+        // RAIL-02: flattening writes the bare direction, clearing the detector bit.
+        sim.world.set_block(p, 542, 10);
+        sim.check_block_support(p, STONE);
+        assert_eq!(sim.world.meta(p), 1);
+        sim.world.set_block(p, 540, 1);
+        sim.world.set_block(p.offset(Down), AIR, 0);
+        sim.check_block_support(p, STONE);
+        assert_eq!(sim.world.block(p), AIR);
+        assert_eq!(drops(&sim)[0].id, 540);
+    }
+    // RED-10: a cart grazing the outside eighth must not trip the detector.
+    for (offset, expected) in [(0.90, 1), (0.85, 9)] {
+        let (mut sim, p) = fixture();
+        sim.world.set_block(p, 542, 1);
+        sim.entities.spawn_extended(
+            entities::WorldEntityKind::Minecart,
+            effects::center(p) + DVec3::X * offset,
+            DVec3::ZERO,
+        );
+        sim.check_detector(p, 1, 0);
+        assert_eq!(sim.world.meta(p), expected);
+    }
+
     {
         let (mut sim, p) = fixture();
         let wire = p.offset(Direction::East);
@@ -1231,7 +1279,17 @@ fn switches_rails_conduits_and_junctions() {
                 sim.world.set_block(q, 541, 1);
             }
         }
+        // RAIL-05: power cannot traverse an inactive intermediate rail.
         let source = p.offset(Direction::West);
+        sim.world.set_block(source, LEVER_COBBLE_STONE, 21);
+        sim.world.set_block(p, 541, 9);
+        let bridge = p.offset(Direction::East);
+        let far = bridge.offset(Direction::East);
+        assert!(!redstone::rail_powered(&sim.world, far));
+        sim.world.set_block(bridge, 541, 9);
+        assert!(redstone::rail_powered(&sim.world, far));
+        sim.world.set_block(p, 541, 1);
+        sim.world.set_block(bridge, 541, 1);
         for on in [true, false] {
             sim.world
                 .set_block(source, LEVER_COBBLE_STONE, if on { 21 } else { 5 });
