@@ -8,6 +8,7 @@ use gpui::{
     KeyDownEvent, ObjectFit, StyledImage, Timer, TitlebarOptions, Window, WindowBounds,
     WindowOptions, div, img, prelude::*, px, relative, rgb, rgba, size,
 };
+use sha2::{Digest, Sha256};
 use std::{
     path::PathBuf,
     sync::{Arc, mpsc},
@@ -22,6 +23,7 @@ const LIGHT: u32 = 0x86c553;
 const DARK: u32 = 0x376921;
 
 enum Event {
+    Logo(Vec<u8>),
     Status(&'static str),
     Problem(&'static str),
     Missing(&'static str),
@@ -42,7 +44,7 @@ enum Panel {
 struct Launcher {
     focus: FocusHandle,
     art: [Arc<Image>; 3],
-    title: Arc<Image>,
+    title: Option<Arc<Image>>,
     flower: Arc<Image>,
     slide: usize,
     panel: Option<Panel>,
@@ -56,6 +58,32 @@ fn png(bytes: &[u8]) -> Arc<Image> {
     Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()))
 }
 
+// Keep website artwork out of the repository and release payload. A first
+// launch without a connection simply shows the landscape.
+fn website_logo() -> anyhow::Result<Vec<u8>> {
+    const HASH: &str = "985bdb01eba59c8676f2c529f032337d044479230f332108b6fb0ce1102222eb";
+    let cache = game::home()?.join("logo-header.png");
+    let matches = |bytes: &[u8]| format!("{:x}", Sha256::digest(bytes)) == HASH;
+    if let Ok(bytes) = std::fs::read(&cache)
+        && matches(&bytes)
+    {
+        return Ok(bytes);
+    }
+    let bytes = ureq::get("https://www.betterthanadventure.net/images/logo-header.png")
+        .config()
+        .https_only(true)
+        .timeout_global(Some(Duration::from_secs(8)))
+        .build()
+        .call()?
+        .body_mut()
+        .with_config()
+        .limit(512 * 1024)
+        .read_to_vec()?;
+    anyhow::ensure!(matches(&bytes), "website image changed");
+    let _ = std::fs::write(cache, &bytes);
+    Ok(bytes)
+}
+
 impl Launcher {
     fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
@@ -67,7 +95,7 @@ impl Launcher {
                 png(include_bytes!("../../previews/outback.png")),
                 png(include_bytes!("../../previews/winter.png")),
             ],
-            title: png(include_bytes!(concat!(env!("OUT_DIR"), "/title.png"))),
+            title: None,
             flower: png(include_bytes!(concat!(env!("OUT_DIR"), "/flower.png"))),
             slide: 0,
             panel: None,
@@ -77,6 +105,11 @@ impl Launcher {
             available: None,
         };
         ui.check(false, cx);
+        Self::work(cx, |tx| {
+            if let Ok(bytes) = website_logo() {
+                let _ = tx.send(Event::Logo(bytes));
+            }
+        });
         ui
     }
 
@@ -103,6 +136,7 @@ impl Launcher {
 
     fn event(&mut self, e: Event, cx: &mut Context<Self>) {
         match e {
+            Event::Logo(bytes) => self.title = Some(png(&bytes)),
             Event::Checked(result, manual) => {
                 self.checking = false;
                 self.checked = manual && result.is_ok();
@@ -333,13 +367,15 @@ impl Render for Launcher {
                     .flex_col()
                     .items_center()
                     .justify_center()
-                    .child(
-                        img(self.title.clone())
-                            .w(relative(0.62))
-                            .max_w(px(740.))
-                            .h(relative(0.43))
-                            .object_fit(ObjectFit::Contain),
-                    )
+                    .when_some(self.title.clone(), |d, title| {
+                        d.child(
+                            img(title)
+                                .w(relative(0.53))
+                                .max_w(px(600.))
+                                .h(relative(0.55))
+                                .object_fit(ObjectFit::Contain),
+                        )
+                    })
                     .child(div().h(relative(0.12))),
             )
             .child(

@@ -15,7 +15,9 @@ Give players only `target/windows/BTA-Rust.exe`. A plain Cargo launcher build
 is for UI work and tests and has no game embedded. The package script uses jlink
 to include the Java tools, modules and legal notices. It packages only that runtime,
 the Rust client and the repository licenses. The launcher embeds the same three
-screenshots as the project README.
+screenshots as the project README. On first use it loads the original header logo
+from the BTA website and caches it locally after checking the file's SHA-256.
+If unavailable, the landscape alone is displayed.
 
 ## Player files
 
