@@ -1,12 +1,19 @@
 # Architecture
 
-This document describes how bta-rust is put together: the crates, how a tick
-and a frame move through them, and which threads exist. For build and
-contribution instructions see [CONTRIBUTING.md](CONTRIBUTING.md).
+[`bta-game`](crates/bta-game/src) builds the `bta-rust` executable. It owns
+the window, the active session and the main loop. The simulation lives in
+[`bta-world`](crates/bta-world/src). Its only dependency within the workspace
+is [`bta-core`](crates/bta-core/src), so world generation, saves and gameplay
+tests can run without a window, GPU or audio device.
 
-## Crates
+The [Windows launcher](launcher/README.md) has its own Cargo workspace under
+`launcher/`. It installs and updates the game. The similarly named
+[`bta-game/src/launcher.rs`](crates/bta-game/src/launcher.rs) handles world
+selection, imports and asset preparation for the game menus and CLI.
 
-Arrows point from a crate to the crates it depends on.
+## Crate dependencies
+
+Each arrow points to a dependency.
 
 ```mermaid
 graph TD
@@ -27,167 +34,113 @@ graph TD
     assets --> core
 ```
 
-As a list:
+## Assets and registries
 
-| Crate | Depends on |
-| --- | --- |
-| `bta-core` | nothing internal |
-| `bta-assets` | `bta-core` |
-| `bta-prepare` | `bta-core`, `bta-assets` |
-| `bta-audio` | `bta-core`, `bta-assets` |
-| `bta-world` | `bta-core` |
-| `bta-render` | `bta-core`, `bta-assets`, `bta-world` |
-| `bta-game` | all of the above |
+[`bta-prepare`](crates/bta-prepare/src/lib.rs) extracts textures, models,
+language files and sound indexes from the BTA 8.0.1 client JAR. It links
+downloaded sound files from the local installation when available.
+[BtaExporter.java](crates/bta-prepare/java/BtaExporter.java) reads the
+registries from the running JVM and exports them as JSON. Rust converts
+that JSON to a binary cache.
 
-`bta-core` and `bta-world` have no GPU, window or audio dependencies, so world
-generation, simulation and saves can be tested and benchmarked without a
-display. `bta-world` does not know about assets either; it works from the
-`RegistryBundle` schema in `bta-core`.
+On subsequent launches, [`bta-assets`](crates/bta-assets/src) loads the
+prepared data. [`paths.rs`](crates/bta-assets/src/paths.rs) defines the cache
+location, layout and format version. The registry types live in
+[`bta-core`](crates/bta-core/src/registry.rs) so the simulation can use block
+properties and recipes without depending on the asset loader.
 
-- **bta-core**: BTA's NBT dialect, McRegion files, chunk and level formats,
-  `JavaRandom` and the Perlin/Simplex noise generators, and the registry schema
-  (blocks, items, biomes, recipes, world types and so on).
-- **bta-prepare**: finds a BTA 8.0.1 client (Prism instance, `.mmc.zip` or
-  bare JAR), extracts textures, sounds, models and language files, runs
-  `java/BtaExporter.java` against the JAR to dump the registries as JSON, and
-  writes the binary cache.
-- **bta-assets**: loads the prepared cache from
-  `$XDG_CACHE_HOME/bta-rust/v8.0.1/` (cache format version 4, checked on load)
-  and builds the block texture array, block models, entity `.geo.json` models,
-  fonts, GUI sprites, colormaps and the sound index.
-- **bta-world**: the authoritative simulation (`Sim`) at 20 ticks per second,
-  world generation for every world type, sky and block light, weather and
-  seasons, player physics, inventories and machines, redstone, entities and
-  persistence (`WorldStorage`).
-- **bta-render**: the renderer (`BtaRenderer`): section meshing, a GPU chunk
-  arena, compute culling with multi-draw-indirect where supported, sky,
-  clouds, weather, particles, entities, the first-person hand and the UI.
-- **bta-audio**: sound effects and the music playlists through rodio.
-- **bta-game**: the `bta-rust` binary: CLI, window and event loop, GUI,
-  launcher, chunk streaming, headless rendering, scenarios, benchmarks and the
-  parity probes.
+## Main loop
 
-## A tick
+During play, [`live/frame.rs`](crates/bta-game/src/live/frame.rs) advances
+the simulation, processes completed chunks and submits a frame. Simulation
+and rendering share the main thread but run at different rates.
 
-The simulation runs at a fixed 50 ms step. Input never reaches `bta-world` as
-window events; it is translated into an `InputFrame` first:
+### Simulation
 
-```
-winit events ──► live::input ──► InputFrame { movement, look, buttons,
-                                             commands: Vec<InputCommand> }
-                                       │
-scenario JSON ──► scenario runner ─────┤
-                                       ▼
-                               Sim::step(InputFrame) ──► Vec<SimEvent>
-                                       │
-                         ClientEffects::tick (particles, sound cues,
-                         screen effects) and audio
-```
+`run_ticks` accumulates elapsed time and runs one tick per 50 ms. After five
+ticks in a single frame it clears the accumulator, dropping any remaining
+backlog. The fraction left between ticks drives camera interpolation.
 
-`InputCommand` covers discrete actions such as selecting a hotbar slot,
-crafting, teleporting or toggling flight. Because live play and the scenario
-runner build the same `InputFrame`, scripted runs exercise the same simulation
-path as a player does, and `bta-rust probe replay` can sample a scenario
-without a GPU.
+[`live/session.rs`](crates/bta-game/src/live/session.rs) builds an `InputFrame`
+from player movement, view angles, button state and queued `InputCommand`s.
+[`Sim::step`](crates/bta-world/src/sim.rs) updates the world in place and
+returns a list of `SimEvent`s. The session uses those events for client effects
+and sound playback. [`bta-audio`](crates/bta-audio/src/lib.rs) handles sound
+and music on the `bta-audio` thread.
 
-The live loop accumulates real time and runs up to five ticks per frame. If it
-falls further behind, the remainder is dropped rather than replayed.
+The [scenario runner](crates/bta-game/src/scenario.rs) supplies scripted
+input to the same `Sim::step`. A replay therefore covers the simulation but
+bypasses [window input handling](crates/bta-game/src/live/input.rs).
 
-## A frame
+### Chunk streaming and meshing
 
-Rendering samples the simulation at a partial tick so motion is interpolated
-between ticks:
+The [chunk streamer](crates/bta-game/src/streaming.rs) schedules nearby chunks
+first. Its Rayon pool loads chunks from disk or generates base terrain.
+Workers return `ChunkData` over a channel. The main thread limits how many
+chunks it inserts per frame. For world types with streamed population,
+[`World::insert_chunk`](crates/bta-world/src/world/residency.rs) triggers
+decoration on the main thread once the chunk and all eight neighbours
+are loaded. [Flat, Empty and Debug](crates/bta-world/src/worldgen/world_type.rs)
+run decoration on the worker instead. Headless runs can call
+`ChunkStreamer::flush` to wait for the requested chunks before rendering.
 
-```
-Sim ──► app::sample_view ──────► FrameCamera (position, look, FOV, underwater)
-  │                              + selection, held item
-  ├──► app::SampledEffects ────► FrameEffects (sky overrides, weather, particles,
-  │      ClientEffects,           tile entities, overlays, display settings)
-  │      present::entities ────► entity render states and models
-  ▼
-FrameWorld (partial tick, season, atmosphere, hand animation, entities, &World)
-  │
-  ▼
-Frame { camera, world, effects }  +  UiDrawList from GuiState::draw
-  │
-  ▼
-BtaRenderer::render_frame
-```
+[`World`](crates/bta-world/src/world/mod.rs) marks affected sections dirty
+and increments their revision numbers. `BtaRenderer::sync_world` queues
+dirty sections for the [meshing pool](crates/bta-render/src/mesher/mod.rs)
+and uploads completed meshes to the GPU. Each job reads a snapshot of the
+section and its neighbours. [`scene.rs`](crates/bta-render/src/scene.rs)
+checks the section revision before accepting a result, so an older mesh
+can't overwrite a more recent block change.
 
-`Frame` is the whole per-frame contract between the game and the renderer.
-The renderer keeps GPU resources and caches but no game state of its own;
-anything a pass needs comes in through `Frame` or the `UiDrawList`. Inside the
-renderer a `FrameCtx` bundles the frame with the target size, view distance and
-assets for the individual passes.
+### Rendering
 
-Before rendering, `BtaRenderer::sync_world` takes the sections the simulation
-marked dirty, queues them for meshing and uploads finished meshes into the
-chunk arena.
+[`present/`](crates/bta-game/src/present) translates simulation state into
+camera, entity and effect data. [`BtaRenderer::render_frame`](crates/bta-render/src/renderer/mod.rs)
+takes a `Frame` containing `FrameCamera`, `FrameWorld` and `FrameEffects`.
+[`GuiState::draw`](crates/bta-game/src/gui/mod.rs) reads the simulation
+without mutating it. It writes the HUD and menus to a separate `UiDrawList`
+and returns `Action` values that [the client](crates/bta-game/src/live/actions.rs)
+applies after rendering.
 
-Pass order within `render_frame`:
+The renderer uses reversed depth (1 near, 0 far). Most terrain faces fit
+in a 16-byte [`PackedQuad`](crates/bta-render/src/mesh.rs). Geometry that
+can't be represented that way uses `CustomVertex`. On supported hardware
+the renderer uses compute culling and indirect draws.
 
-1. Opaque terrain and entities, with depth.
-2. Sky, sunrise, celestial bodies, stars and clouds. Drawing these after opaque
-   geometry lets the GPU reject most sky fragments by depth.
-3. The selection outline and block-breaking cracks.
-4. Water and other translucent terrain, then translucent entity parts.
-5. Blended and additive overlays: rain and snow, particles, lightning.
-6. The first-person hand and held item, with its own fixed 70 degree
-   projection.
-7. A display correction pass for BTA's gamma setting and the colorblind modes,
-   skipped when it would be a no-op.
-8. The UI.
+[`render_frame`](crates/bta-render/src/renderer/mod.rs) calls the
+[draw routines](crates/bta-render/src/renderer/passes.rs) in this order.
 
-Depth is reversed (1 at the near plane, 0 at the far plane) for precision at
-long view distances. Terrain quads are packed into 16 bytes (`PackedQuad`);
-shapes that do not fit, such as rotated or non-axis-aligned faces, go through a
-separate `CustomVertex` path.
+1. Opaque terrain and entities write depth so the GPU can skip hidden sky pixels.
+2. The sky, clouds and charged entity effects draw before the selection outline
+   and block-breaking cracks.
+3. Water and other translucent terrain draw before translucent entity parts,
+   weather, particles and the first-person hand.
+4. The optional world pass scales the scene and applies effects such as
+   bloom, heat haze and colour grading.
+5. The renderer draws the HUD and menus, then the 3D previews.
+6. When enabled, [`final_color_fs`](crates/bta-render/src/shaders/display.wgsl)
+   applies colourblind correction and gamma to the entire image, including the UI.
 
-The renderer draws into either a window surface or an offscreen texture
-(`RenderTarget`, internal to `bta-render`). Headless screenshots, scenario
-checkpoints, benchmarks and the visual parity tool all use the offscreen path
-with the same passes as the window.
+Windowed play and offscreen captures both use `render_frame`. The
+[headless client](crates/bta-game/src/headless) renders to a texture for
+screenshots and visual comparisons.
 
-## Threads
+## Saves
 
-| Thread | Owner | Work |
-| --- | --- | --- |
-| Main | `bta-game` | winit event loop, simulation ticks, GUI, frame submission |
-| Chunk streaming pool (rayon) | `bta-game::streaming` | Load, generate and decorate chunks near the player |
-| Mesher pool (rayon) | `bta-render::mesher` | Mesh dirty sections from immutable neighborhood snapshots |
-| `bta-save` | `bta-world::storage` | Write region files off the main thread |
-| `bta-audio` | `bta-audio` | Decode and play sounds and music |
-| Prepare (short-lived) | `bta-game::live::actions` | Run asset preparation started from the GUI |
+[`bta-core`](crates/bta-core/src) implements BTA's NBT and McRegion formats.
+[`WorldStorage`](crates/bta-world/src/storage.rs) manages the save directory,
+session lock and asynchronous writes. The `bta-save` thread processes queued
+chunk and metadata writes.
 
-Asset loading in `bta-assets` also uses scoped threads to read the registry,
-models, textures and GUI assets in parallel at startup.
+A chunk can unload and reload before its last write reaches disk. Reads
+check the pending snapshot for that dimension and chunk first. When a
+write completes, it only clears the snapshot if no newer save has replaced
+it. Failed writes leave the snapshot available to readers.
 
-Worker results come back over channels and are applied on the main thread: the
-streamer hands over finished `ChunkData` for `World::insert_chunk`, and mesh
-jobs are tagged with the section revision so stale results are discarded. The
-simulation itself is single-threaded.
+## Java comparisons
 
-## bta-game modules
-
-| Module | Contents |
-| --- | --- |
-| `cli` | Command-line parsing and subcommand dispatch |
-| `app` | Shared startup: options, opening worlds, renderer config, frame sampling |
-| `live/` | The windowed client: `session` (world session and tick), `input`, `actions` (apply GUI actions), `frame` (per-frame update and render) |
-| `gui/` | All screens and the HUD, drawn immediate-mode into a `UiDrawList`; `GuiState` owns per-screen state |
-| `present/` | Turns simulation state into renderer input: camera, entity models, tile entities, particles and client effects |
-| `streaming` | Background chunk loading around the player |
-| `headless/` | Offscreen rendering for `play --headless` |
-| `scenario` | JSON scenario runner with assertions and screenshot checkpoints |
-| `bench` | GPU and simulation benchmarks |
-| `launcher`, `config`, `desktop` | Launcher backend, persisted settings, desktop entry installation |
-| `chat` | Singleplayer chat commands and completion |
-| `probe` | JSON probes used by the parity tools |
-
-## Parity tooling
-
-`tools/parity/` drives the Java client as a reference. It compiles oracle
-classes against the user's BTA JAR and compares their JSON output with
-`bta-rust probe`, replays a scenario tick by tick in both engines, and renders
-matching screenshots through Java's OpenGL renderer and bta-rust's offscreen
-path. [docs/parity.md](docs/parity.md) lists the suites and the latest results.
+[`tools/parity/`](tools/parity) compiles Java probes against the pinned
+8.0.1 JAR. The tests compare their output with [`bta-rust probe`](crates/bta-game/src/probe.rs),
+replay input tick by tick and compare Java OpenGL screenshots with Rust
+offscreen renders. See [Parity](docs/parity.md) for the commands and
+[Contributing](CONTRIBUTING.md) for setup.
