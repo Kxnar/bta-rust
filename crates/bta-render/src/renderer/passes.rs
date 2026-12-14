@@ -183,8 +183,14 @@ impl BtaRenderer {
             12,
             n,
         );
-        self.models.draw(pass, &self.pipes.entity, Group::Opaque);
+        self.draw_opaque_entities(pass);
     }
+    fn draw_opaque_entities(&self, pass: &mut RenderPass) {
+        self.models.draw(pass, &self.pipes.entity, Group::Opaque);
+        self.models
+            .draw(pass, &self.pipes.entity_culled, Group::OpaqueCulled);
+    }
+
     pub(super) fn draw_opaque(&self, pass: &mut RenderPass, culler: Option<&Culler>, n: u32) {
         // Draw opaque terrain (no `discard` -> full Early-Z/Hi-Z) before cutout & sky.
         pass.set_index_buffer(self.scene.quad_indices.slice(..), IndexFormat::Uint32);
@@ -306,7 +312,7 @@ impl BtaRenderer {
                 }
             }
         }
-        self.models.draw(pass, &self.pipes.entity, Group::Opaque);
+        self.draw_opaque_entities(pass);
     }
     pub(super) fn draw_sky(&self, pass: &mut RenderPass, env: &Environment, orthographic: bool) {
         pass.set_pipeline(&self.pipes.sky);

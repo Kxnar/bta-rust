@@ -199,6 +199,7 @@ enum Attachment {
     Door,
     Trapdoor,
     FenceGate,
+    Chest,
     Workbench,
     Rotatable,
     FullyRotatable,
@@ -223,6 +224,7 @@ impl Attachment {
             "BlockModelGenericDoor" | "BlockModelGenericDoorPainted" => Self::Door,
             "BlockModelGenericTrapdoor" | "BlockModelGenericTrapdoorPainted" => Self::Trapdoor,
             "BlockModelGenericFenceGate" | "BlockModelGenericFenceGatePainted" => Self::FenceGate,
+            "BlockModelGenericChest" | "BlockModelGenericChestPainted" => Self::Chest,
             "BlockModelGenericWorkbench" => Self::Workbench,
             "BlockModelGenericRotatable" => Self::Rotatable,
             "BlockModelGenericFullyRotatable" => Self::FullyRotatable,
@@ -247,7 +249,7 @@ impl Attachment {
             },
             Door => [0, ((4 - (meta & 3) - u8::from(meta & 4 != 0)) & 3) as i8, 0],
             Trapdoor => [0, [0, 2, 1, 3][usize::from(meta & 3)], 0],
-            FenceGate => [0, -((meta & 3) as i8), 0],
+            FenceGate | Chest => [0, -((meta & 3) as i8), 0],
             Workbench => [0, i8::from(matches!(side, 4 | 5)), 0],
             Rotatable => [
                 [-1, 0, 0],
@@ -350,7 +352,7 @@ pub struct BlockVisualLookup {
     extended: FxHashMap<(usize, u8), BlockVisual>,
     pub models: Vec<BakedModel>,
     leaf_models: FxHashMap<u16, [BlockVisual; 2]>,
-    switch_models: FxHashMap<u32, [u32; 2]>,
+    attached_pairs: FxHashMap<u32, [u32; 2]>,
     lever_active: Option<u32>,
     repeaters: Option<[[u32; 4]; 2]>,
     timers: Option<[[u32; 4]; 2]>,
@@ -441,7 +443,7 @@ impl BlockVisualLookup {
             }
             if matches!(
                 base.attachment,
-                Attachment::PressurePlate | Attachment::Button
+                Attachment::PressurePlate | Attachment::Button | Attachment::Chest
             ) {
                 for inventory in binding.json_model.iter().chain(
                     binding
@@ -449,15 +451,24 @@ impl BlockVisualLookup {
                         .values()
                         .filter_map(|variant| variant.json_model.as_ref()),
                 ) {
-                    let Some(prefix) = inventory.strip_suffix("/inventory") else {
-                        continue;
+                    // Java's getModelFromData returns the inventory model. Only
+                    // getModel(world, pos) selects the half, preserving the paint.
+                    let paths = if base.attachment == Attachment::Chest {
+                        let Some((prefix, material)) = inventory.split_once("/single/") else {
+                            continue;
+                        };
+                        ["left", "right"].map(|half| format!("{prefix}/{half}/{material}"))
+                    } else {
+                        let Some(prefix) = inventory.strip_suffix("/inventory") else {
+                            continue;
+                        };
+                        ["idle", "active"].map(|state| format!("{prefix}/{state}"))
                     };
                     let id = lookup.intern_model(Some(inventory), models, atlas);
-                    let attached = ["idle", "active"].map(|state| {
-                        lookup.intern_model(Some(&format!("{prefix}/{state}")), models, atlas)
-                    });
+                    let attached =
+                        paths.map(|path| lookup.intern_model(Some(&path), models, atlas));
                     if id != NO_MODEL {
-                        lookup.switch_models.insert(id, attached);
+                        lookup.attached_pairs.insert(id, attached);
                     }
                 }
             }
@@ -571,11 +582,15 @@ impl BlockVisualLookup {
 
     pub fn attached_model(&self, v: &BlockVisual, meta: u8) -> Option<&BakedModel> {
         use Attachment::*;
-        let delay = usize::from((meta >> 2) & 3);
+        let state = usize::from((meta >> 2) & 3);
         let index = match v.attachment {
+            Chest if matches!(state, 1 | 2) => self
+                .attached_pairs
+                .get(&v.model)
+                .map(|pair| pair[state - 1]),
             PressurePlate | Button => {
                 let bit = if v.attachment == Button { 8 } else { 1 };
-                self.switch_models
+                self.attached_pairs
                     .get(&v.model)
                     .map(|pair| pair[usize::from(meta & bit != 0)])
             }
@@ -583,11 +598,11 @@ impl BlockVisualLookup {
             Repeater | ActiveRepeater => self
                 .repeaters
                 .as_ref()
-                .map(|pair| pair[usize::from(v.attachment == ActiveRepeater)][delay]),
+                .map(|pair| pair[usize::from(v.attachment == ActiveRepeater)][state]),
             Timer => self
                 .timers
                 .as_ref()
-                .map(|pair| pair[usize::from(meta & 2 != 0)][delay]),
+                .map(|pair| pair[usize::from(meta & 2 != 0)][state]),
             PistonHead => self
                 .piston_heads
                 .map(|models| models[usize::from((meta >> 3) & 3) % models.len()]),

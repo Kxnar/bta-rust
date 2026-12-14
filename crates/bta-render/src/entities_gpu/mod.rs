@@ -268,6 +268,8 @@ struct PoseMaterial {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Group {
     Opaque,
+    /// Closed boxes rendered with Java's back-face culling enabled.
+    OpaqueCulled,
     /// `MobRendererCreeper`'s additive power layer.
     Charged,
     /// `MobRenderer`'s tint over layered models, at equal depth.
@@ -490,7 +492,16 @@ impl Models {
             }
             EntityAppearance::Minecart { pose, .. } => {
                 let root = vehicle_root(pose) * VEHICLE_MODEL;
-                self.pose(ctx, "minecart", root, None, material);
+                self.pose(
+                    ctx,
+                    "minecart",
+                    root,
+                    None,
+                    PoseMaterial {
+                        group: Group::OpaqueCulled,
+                        ..material
+                    },
+                );
             }
             EntityAppearance::Butterfly {
                 color,

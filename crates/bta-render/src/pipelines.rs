@@ -25,6 +25,7 @@ pub(crate) struct Pipelines {
     pub(crate) lines: RenderPipeline,
     pub(crate) boxes: RenderPipeline,
     pub(crate) entity: RenderPipeline,
+    pub(crate) entity_culled: RenderPipeline,
     /// Alpha-blended overlay quads (rain, shadows, particles, TNT flash).
     pub(crate) overlay_blend: RenderPipeline,
     /// Additive overlay quads (lightning, firefly glow).
@@ -417,6 +418,17 @@ impl Pipelines {
                 "entity_vs",
                 "overlay_fs",
                 opaque,
+                tri,
+                model_layout.clone(),
+            ),
+            entity_culled: make(
+                &overlay,
+                "entity_vs",
+                "overlay_fs",
+                PipelineSpec {
+                    cull: Some(Face::Back),
+                    ..opaque
+                },
                 tri,
                 model_layout.clone(),
             ),

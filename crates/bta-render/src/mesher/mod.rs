@@ -845,6 +845,53 @@ mod tests {
             let assets = PreparedAssets::load(&cache).unwrap();
             let table = BlockTable::from_registry(&assets.registry);
             let mesh = |id, meta| model_fixture_mesh(&assets, &table, id, meta);
+            // BlockLogicChest encodes N/E/S/W in bits 0..1 and the half in 2..3.
+            for (half, front, back, top) in [
+                (4, "left_front", "right_back", "top_right"),
+                (8, "right_front", "left_back", "top_left"),
+            ] {
+                for (facing, dir) in [2, 5, 3, 4].into_iter().enumerate() {
+                    let meta = half | facing as u8;
+                    let chest = mesh(682, meta);
+                    let mut layers = [0; 6];
+                    for q in &chest.quads {
+                        let q = q.unpack();
+                        layers[q.direction as usize] = q.layer;
+                    }
+                    for face in chest.custom_opaque.as_chunks::<6>().0 {
+                        let d = AXES
+                            .iter()
+                            .enumerate()
+                            .position(|(d, &[axis, _, _])| {
+                                face.iter().all(|v| v.pos[axis] == 8. + (d % 2) as f32)
+                            })
+                            .unwrap();
+                        layers[d] = face[0].tex_layer as u16;
+                    }
+                    let layer = |name| {
+                        assets
+                            .atlas
+                            .layer(&format!("minecraft:block/chest/planks/{name}"))
+                    };
+                    let mut expected = [layer("side"); 6];
+                    expected[..2].fill(layer(top));
+                    expected[dir] = layer(front);
+                    expected[dir ^ 1] = layer(back);
+                    assert!(!expected.contains(&0));
+                    assert_eq!(layers, expected, "chest meta {meta}");
+                }
+            }
+            let painted = assets.visuals.get(683, 0x14);
+            let single = assets.visuals.model(painted).unwrap();
+            assert!(single.id.contains("/single/"));
+            assert_eq!(
+                assets.visuals.attached_model(painted, 0x14).unwrap().id,
+                single.id.replace("/single/", "/left/")
+            );
+            assert_eq!(
+                assets.visuals.attached_model(painted, 0x18).unwrap().id,
+                single.id.replace("/single/", "/right/")
+            );
             let end = assets.atlas.layer("minecraft:block/log/oak_top");
             assert_ne!(end, 0);
             for (meta, axis) in [(1, 2), (2, 0)] {

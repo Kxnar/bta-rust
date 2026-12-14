@@ -9,7 +9,7 @@ fn face_uv(uv: &CubeUv, size: [f32; 3], dir: usize, mirror: bool) -> Option<[[f3
     let (u, v, du, dv) = match uv {
         CubeUv::Box([u, v]) => {
             let [x, y, s, t] = [
-                [d + w, 0., w, d],
+                [d + w, d, w, -d],
                 [d, 0., w, d],
                 [d, d, w, h],
                 [2. * d + w, d, w, h],
@@ -27,7 +27,7 @@ fn face_uv(uv: &CubeUv, size: [f32; 3], dir: usize, mirror: bool) -> Option<[[f3
         let flip = matches!(dir, 3 | 4) ^ mirror;
         [
             u + du * (if flip { 1 - x } else { x }) as f32,
-            v + dv * (if dir == 1 { y } else { 1 - y }) as f32,
+            v + dv * (if dir == 0 { y } else { 1 - y }) as f32,
         ]
     }))
 }
@@ -190,7 +190,17 @@ fn push_box(data: &mut Vec<ModelVertex>, cuboid: BoxPrimitive<'_>, layer: u32, b
         let normal = world
             .transform_vector3(Vec3::AXES[axis] * (if dir % 2 == 1 { 1. } else { -1. }))
             .normalize_or_zero();
-        for i in crate::mesh::TRI {
+        // StaticEntityModelMojang.renderBone winds inward in model space.
+        // The reflected entity root (including VEHICLE_MODEL) reverses it.
+        let corners = [
+            [3, 2, 1, 0],
+            [3, 0, 1, 2],
+            [0, 1, 2, 3],
+            [0, 3, 2, 1],
+            [1, 0, 3, 2],
+            [1, 2, 3, 0],
+        ][dir];
+        for i in crate::mesh::TRI.map(|i| corners[i]) {
             data.push(ModelVertex {
                 pos: points[i].to_array(),
                 normal: normal.to_array(),
@@ -370,6 +380,37 @@ mod tests {
 
     #[test]
     fn entity_mesh_defs_and_arrows() {
+        // The minecart wall and floor use separate strips of cart.png.
+        for (size, uv, inner, outer) in [
+            ([16., 8., 2.], [0., 0.], [2., 10.], [20., 10.]),
+            ([20., 16., 2.], [0., 10.], [2., 28.], [24., 28.]),
+        ] {
+            let mut vertices = Vec::new();
+            push_box(
+                &mut vertices,
+                BoxPrimitive {
+                    lo: Vec3::ZERO,
+                    size: size.into(),
+                    world: Mat4::IDENTITY,
+                    uv: &CubeUv::Box(uv),
+                    tex_size: size,
+                    mirror: false,
+                    scale: [1.; 2],
+                },
+                SkinSet::layer("minecart").unwrap(),
+                0,
+            );
+            assert_eq!(vertices.len(), 36);
+            assert_eq!(vertices[6].uv, [2., uv[1]]);
+            assert_eq!(vertices[7].uv, [2., uv[1] + 2.]);
+            assert_eq!(vertices[12].uv, inner);
+            assert_eq!(vertices[22].uv, outer);
+            for tri in vertices.as_chunks::<3>().0 {
+                let point = |i: usize| VEHICLE_MODEL.transform_point3(tri[i].pos.into());
+                let normal = VEHICLE_MODEL.transform_vector3(tri[0].normal.into());
+                assert!((point(1) - point(0)).cross(point(2) - point(0)).dot(normal) > 0.);
+            }
+        }
         {
             let layer = SkinSet::layer("arrows").unwrap() as usize;
             let mut images = vec![RgbaImage::default(); layer + 1];
