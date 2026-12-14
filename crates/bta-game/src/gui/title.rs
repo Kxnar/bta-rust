@@ -20,6 +20,18 @@ const SPLASH: Rgba = [0xFF, 0xFF, 0x00, 255];
 const FALLBACK_SPLASH: &str = "Better than Adventure!";
 const WORLD_DOUBLE_CLICK: Duration = Duration::from_millis(250);
 
+pub(super) const NEW_ISSUE: &str = "https://github.com/Kxnar/bta-rust/issues/new";
+const LINKS: &[(&str, [u8; 3], Option<&str>)] = &[
+    ("credits", [159, 159, 159], None),
+    (
+        "website",
+        [90, 169, 56],
+        Some("https://github.com/Kxnar/bta-rust"),
+    ),
+    // ("discord", [88, 101, 242], Some("https://betterthanadventure.net/discord")),
+    // ("youtube", [255, 0, 0], Some("https://www.youtube.com/channel/UC_GT4t8Io87-UTzaGNnsuMg")),
+];
+
 /// Title screen backdrop cycle and splash choice.
 #[derive(Clone, Debug)]
 pub(crate) struct TitleState {
@@ -28,7 +40,7 @@ pub(crate) struct TitleState {
     backdrop_seed: usize,
     /// Splash shown under the logo (index into `PreparedAssets::splashes`).
     splash: Option<usize>,
-    link_widths: [f32; 4],
+    link_widths: [f32; LINKS.len()],
     holiday: Option<&'static str>,
     snow: super::title_holidays::Snow,
 }
@@ -42,7 +54,7 @@ impl Default for TitleState {
             since: Instant::now(),
             backdrop_seed: seed,
             splash: None,
-            link_widths: [0.; 4],
+            link_widths: [0.; LINKS.len()],
             holiday: super::title_holidays::today(),
             snow: Default::default(),
         }
@@ -326,7 +338,8 @@ impl GuiState {
             ui.dirt_background();
         }
         let cx = (lw / 2.0).floor();
-        ui.sprite(UiSprite::McLogo, cx - 137.0, 30.0, 274.0, 50.0, WHITE);
+        // Keep the cog above the angled splash without moving it toward the buttons.
+        super::port_logo::draw(ui, cx, 18.);
         let splashes = &ctx.assets.splashes;
         if self.title.splash.is_none_or(|i| i >= splashes.len()) && !splashes.is_empty() {
             self.title.splash =
@@ -347,7 +360,8 @@ impl GuiState {
         };
         self.draw_splash(ui, cx + 140.0, 80.0, splash);
 
-        let y = (lh / 4.0).floor() + 48.0;
+        // Leave four pixels below the 104px button group for the three-line footer.
+        let y = ((lh / 4.0).floor() + 48.0).min(lh - 104. - 4. - 30.);
         let ready = ctx.info.cache.is_some();
         let tr = &ctx.assets.lang;
         if ui.button(
@@ -422,9 +436,7 @@ impl GuiState {
             [cx - 124., y + 84., 20., 20.],
             "gui/sprites/misc/button_support",
         ) {
-            out.push(Action::OpenUrl(
-                "https://bugs.betterthanadventure.net/".into(),
-            ));
+            out.push(Action::OpenUrl(NEW_ISSUE.into()));
         }
         ui.text(
             2.,
@@ -433,11 +445,14 @@ impl GuiState {
             if n == 0 { [80, 80, 80, 255] } else { WHITE },
         );
         if ready {
-            for (key, offset) in [
-                ("gui.main_menu.label.disclaimer.1", 20.),
-                ("gui.main_menu.label.disclaimer.2", 10.),
+            for (line, offset) in [
+                (tr.translate("gui.main_menu.label.disclaimer.1"), 30.),
+                (tr.translate("gui.main_menu.label.disclaimer.2"), 20.),
+                (
+                    "Not an official BTA product. Not approved by the BTA devs.",
+                    10.,
+                ),
             ] {
-                let line = tr.translate(key);
                 ui.text(lw - ui.width(line).ceil() - 2., lh - offset, line, WHITE);
             }
             self.title_links(ui, ctx, out);
@@ -451,39 +466,24 @@ impl GuiState {
 
     fn title_links(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>, out: &mut Vec<Action>) {
         // ClickableLabelElement hit-tests the width from the preceding frame.
-        for (i, (key, color, target)) in [
-            ("credits", [159, 159, 159], None),
-            (
-                "website",
-                [90, 169, 56],
-                Some("https://betterthanadventure.net"),
-            ),
-            (
-                "discord",
-                [88, 101, 242],
-                Some("https://betterthanadventure.net/discord"),
-            ),
-            (
-                "youtube",
-                [255, 0, 0],
-                Some("https://www.youtube.com/channel/UC_GT4t8Io87-UTzaGNnsuMg"),
-            ),
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        let top = ui.lh - 1. - LINKS.len() as f32 * 12.;
+        for (i, &(key, color, target)) in LINKS.iter().enumerate() {
             let Some(icon) = sheets::pixel_sprite(
                 ctx.assets,
                 &format!("gui/sprites/screen/main_menu/icon_{key}.png"),
             ) else {
                 continue;
             };
-            let y = ui.lh - 49. + i as f32 * 12.;
+            let y = top + i as f32 * 12.;
             let old = [1., y, self.title.link_widths[i], 12.];
             let hover = ui.hovered(old);
             let width = icon.size[0] as f32;
             let label_key = format!("gui.main_menu.button.{key}");
-            let label = ctx.assets.lang.translate(&label_key);
+            let label = if key == "website" {
+                "GitHub"
+            } else {
+                ctx.assets.lang.translate(&label_key)
+            };
             let w = width
                 + if hover {
                     8. + ui.width(label).ceil()

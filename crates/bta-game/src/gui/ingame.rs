@@ -4,9 +4,6 @@ use super::{Action, GuiContext, GuiState, Screen, Ui, WHITE, options, overlays, 
 #[cfg(test)]
 use bta_render::UiDrawList;
 
-/// `ScreenPause` button 10 (`button_support`): `UrlHelper.openURL` target in 8.0.1.
-const BUG_TRACKER: &str = "https://bugs.betterthanadventure.net/";
-
 impl GuiState {
     /// `ScreenPause` over the live world: title, yellow score, the BTA 8.0.1 button
     /// grid (`y0 = -16` offsets from `height / 4`) and the bug-report button.
@@ -103,7 +100,7 @@ impl GuiState {
                 ui.pixel_sprite(&sprite, support[0], support[1], 1.0);
                 if ui.clicked(support) {
                     ui.clicks += 1;
-                    out.push(Action::OpenUrl(BUG_TRACKER.into()));
+                    out.push(Action::OpenUrl(super::title::NEW_ISSUE.into()));
                 }
             }
             None => {

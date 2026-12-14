@@ -4,6 +4,8 @@ use bta_render::{UiSprite, UiTexture};
 
 const TOP: f32 = 24.;
 const LINE: f32 = 9.; // FontFile.fontHeight() + 1
+const LOGO_Y: f32 = 130.;
+const FIRST_ROW: f32 = LOGO_Y + 70.;
 const TEXT: Rgba = [127, 127, 127, 255];
 
 #[derive(Clone, Debug)]
@@ -20,6 +22,14 @@ pub(super) struct CreditsState {
     drag: Option<(f32, f32)>,
     overlay: Option<usize>,
     hue: u16,
+}
+
+impl CreditsState {
+    fn scroll_by_wheel(&mut self, wheel: f32, ctrl: bool, limit: f32) {
+        // PixelDelta can deliver less than one line per frame.
+        let delta = if ctrl { wheel * -0.01 } else { wheel / -0.05 };
+        self.scroll = (self.scroll + delta).clamp(0., limit);
+    }
 }
 
 fn parse(source: &str) -> Vec<Row> {
@@ -61,6 +71,16 @@ fn rainbow(hue: u16) -> Rgba {
         _ => [255, 0, down],
     };
     [r, g, b, 255]
+}
+
+fn heading(ui: &mut Ui<'_>, name: &str, y: f32, color: Rgba) {
+    let center = ((ui.lw - name.encode_utf16().count() as f32) / 2.).trunc();
+    ui.text_flat(
+        centered_left(center, ui.width(name).ceil()),
+        y,
+        &format!("§l{name}"),
+        color,
+    );
 }
 
 fn background(ui: &mut Ui<'_>, rect: [f32; 4], start: f32, end: f32, shade: u8) {
@@ -136,15 +156,15 @@ impl GuiState {
         let cx = (ui.lw / 2.).floor();
         let bottom = ui.lh - 28.;
         let region = bottom - TOP;
-        // ScreenCredits counts element heights without the 1px gaps.
-        let total = 150. + LINE * state.rows.len() as f32;
+        // Include the gaps so the final thanks scrolls clear of the footer.
+        let total = FIRST_ROW - TOP + (LINE + 1.) * state.rows.len() as f32 + 6.;
         let limit = (total - region).max(0.);
         let click = ui.input.pressed && !ui.consumed;
         let open = state.overlay.is_some();
         // mouseClicked runs before wheel scrolling and tests even the rows
         // behind the fixed strips. Scissor applies only to rendering.
         if click && !open {
-            let first = (100. - state.scroll).trunc();
+            let first = FIRST_ROW - state.scroll.trunc();
             if my >= first {
                 let index = ((my - first) / (LINE + 1.)) as usize;
                 if let Some(Row::Credit(name, _)) = state.rows.get(index) {
@@ -157,13 +177,7 @@ impl GuiState {
                 }
             }
         }
-        let wheel = ui.input.scroll.trunc();
-        let delta = if ui.input.ctrl {
-            wheel * -0.01
-        } else {
-            wheel / -0.05
-        };
-        state.scroll = (state.scroll + delta).clamp(0., limit);
+        state.scroll_by_wheel(ui.input.scroll, ui.input.ctrl, limit);
         ui.opaque_base();
         let offset = state.scroll.trunc();
         background(
@@ -174,7 +188,7 @@ impl GuiState {
             32,
         );
         let ratio = region / total;
-        if ratio <= 1. {
+        if limit > 0. {
             let x = ui.lw - 6.;
             let height = (ratio * region).trunc().max(32.);
             let y = (TOP + (region - height) * (state.scroll / limit)) as i32 as f32;
@@ -192,31 +206,27 @@ impl GuiState {
                 state.scroll = (old + (my - start) * ratio.recip()).clamp(0., limit);
             }
         }
-        ui.sprite(
-            UiSprite::McLogo,
-            cx - 137.,
-            30. - state.scroll.trunc(),
-            274.,
-            50.,
-            WHITE,
+        let logo_y = LOGO_Y - state.scroll.trunc();
+        super::port_logo::draw(ui, cx, logo_y - 100.);
+        heading(ui, "Lead Contributor", logo_y - 30., WHITE);
+        ui.text_flat(
+            centered_left(cx, ui.width("Kxnar").ceil()),
+            logo_y - 20.,
+            "Kxnar",
+            TEXT,
         );
-        let mut y = (100. - state.scroll).trunc();
+        ui.sprite(UiSprite::McLogo, cx - 137., logo_y, 274., 50., WHITE);
+        let mut y = FIRST_ROW - state.scroll.trunc();
         for row in &state.rows {
             if y + LINE >= TOP && y < bottom {
                 match row {
                     Row::Category(name) | Row::Thanks(name) => {
-                        let center = ((ui.lw - name.encode_utf16().count() as f32) / 2.).trunc();
                         let color = if matches!(row, Row::Thanks(_)) {
                             rainbow(state.hue)
                         } else {
                             WHITE
                         };
-                        ui.text_flat(
-                            centered_left(center, ui.width(name).ceil()),
-                            y,
-                            &format!("§l{name}"),
-                            color,
-                        );
+                        heading(ui, name, y, color);
                     }
                     Row::Credit(name, _) => {
                         let width = ui.width(name).ceil();
@@ -253,7 +263,13 @@ impl GuiState {
 }
 
 #[test]
-fn credits_group_contributions_and_keep_spacers() {
+fn credits_rows_and_scrolling() {
+    let mut state = CreditsState::default();
+    for (wheel, expected) in [(-0.25, 5.), (-1., 25.), (-1., 30.), (2., 0.)] {
+        state.scroll_by_wheel(wheel, false, 30.);
+        assert_eq!(state.scroll, expected);
+    }
+
     let rows = parse(
         "*Special Thanks\ncloud54\n--Gloomstone textures\n--Timer texture\n\n!Thank you for playing",
     );
