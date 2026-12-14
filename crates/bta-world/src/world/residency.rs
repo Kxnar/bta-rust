@@ -44,6 +44,16 @@ impl World {
     ) -> io::Result<ChunkData> {
         Self::prepare(storage, generator, block_table, pos).map(|(data, _)| data)
     }
+    /// Like [`Self::prepare_chunk_data`], also returning whether the chunk is newly
+    /// generated or repaired and therefore needs to be persisted (`dirty = true`).
+    pub fn prepare_chunk_for_insert(
+        storage: Option<&WorldStorage>,
+        generator: &WorldGenerator,
+        block_table: &BlockTable,
+        pos: ChunkPos,
+    ) -> io::Result<(ChunkData, bool)> {
+        Self::prepare(storage, generator, block_table, pos)
+    }
     fn prepare(
         storage: Option<&WorldStorage>,
         generator: &WorldGenerator,
@@ -91,8 +101,8 @@ impl World {
         if no_height_map {
             recalc_height_and_sky_light(&mut c, block_table, generator.world_type.has_ceiling());
         }
-        import::repair_chunk(&mut c, generator);
-        Ok(Some((c, no_height_map)))
+        let repaired = import::repair_chunk(&mut c, generator);
+        Ok(Some((c, no_height_map || repaired)))
     }
     pub(crate) fn load_entities(&mut self, entities: &mut crate::entities::Entities) {
         if self.unloaded_entity_chunks.is_empty() {

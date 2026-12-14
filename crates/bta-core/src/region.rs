@@ -16,6 +16,7 @@ fn slot(x: i32, z: i32) -> usize {
 pub struct RegionFile {
     file: File,
     locations: [u32; 1024],
+    timestamps: [u32; 1024],
     used: Vec<bool>,
     writable: bool,
     header_write_failed: bool,
@@ -43,10 +44,14 @@ impl RegionFile {
         if len < (2 * SECTOR) as u64 {
             return Err(invalid("truncated region header"));
         }
-        let mut table = [0; SECTOR];
-        file.read_exact(&mut table)?;
+        let mut header = [0; 2 * SECTOR];
+        file.read_exact(&mut header)?;
         let mut locations = std::array::from_fn(|i| {
-            u32::from_be_bytes(table[4 * i..4 * i + 4].try_into().unwrap())
+            u32::from_be_bytes(header[4 * i..4 * i + 4].try_into().unwrap())
+        });
+        let timestamps = std::array::from_fn(|i| {
+            let off = SECTOR + 4 * i;
+            u32::from_be_bytes(header[off..off + 4].try_into().unwrap())
         });
         let mut used = vec![
             false;
@@ -95,6 +100,7 @@ impl RegionFile {
         Ok(Self {
             file,
             locations,
+            timestamps,
             used,
             writable,
             header_write_failed: false,
@@ -114,6 +120,16 @@ impl RegionFile {
         }
         read_record(&mut self.file, word).map(|(tag, _)| tag)
     }
+    /// Compress a chunk NBT payload into zlib bytes ready for
+    /// [`Self::write_compressed_chunks_batch`]. Safe to run in parallel off the I/O lock.
+    pub fn encode_chunk_nbt(name: &str, t: &NbtTag) -> io::Result<Vec<u8>> {
+        let b = nbt::write_zlib_bytes(name, t)?;
+        let n = (b.len() + 5).div_ceil(SECTOR);
+        if n >= 256 {
+            return Err(invalid("chunk exceeds sector count limit"));
+        }
+        Ok(b)
+    }
     pub fn write_chunk_nbt(&mut self, x: i32, z: i32, name: &str, t: &NbtTag) -> io::Result<()> {
         self.write_chunks_batch([(x, z, name, t)])
     }
@@ -124,19 +140,24 @@ impl RegionFile {
         &mut self,
         chunks: impl IntoIterator<Item = (i32, i32, &'a str, T)>,
     ) -> io::Result<()> {
-        if !self.writable {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "read-only region",
-            ));
+        self.ensure_writable()?;
+        let mut encoded = Vec::new();
+        for (x, z, name, tag) in chunks {
+            encoded.push((x, z, Self::encode_chunk_nbt(name, tag.borrow())?));
         }
-        if self.header_write_failed {
-            return Err(io::Error::other("reopen region after failed header write"));
-        }
+        self.write_compressed_chunks_batch(encoded)
+    }
+
+    /// Write pre-compressed zlib chunk payloads (from [`Self::encode_chunk_nbt`]) before
+    /// publishing their locations. When a slot occurs more than once, its final record wins.
+    pub fn write_compressed_chunks_batch(
+        &mut self,
+        chunks: impl IntoIterator<Item = (i32, i32, Vec<u8>)>,
+    ) -> io::Result<()> {
+        self.ensure_writable()?;
         let mut used = self.used.clone();
         let mut updates = BTreeMap::new();
-        for (x, z, name, tag) in chunks {
-            let b = nbt::write_zlib_bytes(name, tag.borrow())?;
+        for (x, z, b) in chunks {
             let n = (b.len() + 5).div_ceil(SECTOR);
             if n >= 256 {
                 return Err(invalid("chunk exceeds sector count limit"));
@@ -160,29 +181,61 @@ impl RegionFile {
             return Ok(());
         }
 
+        let (&first, &last) = (
+            updates.keys().next().unwrap(),
+            updates.keys().next_back().unwrap(),
+        );
+        let span = last - first + 1;
+        let mut buf = [0u8; SECTOR];
+
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as u32;
+        let mut timestamps = self.timestamps;
         for &idx in updates.keys() {
-            self.file.seek(SeekFrom::Start((SECTOR + 4 * idx) as u64))?;
-            self.file.write_all(&now.to_be_bytes())?;
+            timestamps[idx] = now;
         }
+        for (i, &ts) in timestamps[first..=last].iter().enumerate() {
+            buf[4 * i..4 * i + 4].copy_from_slice(&ts.to_be_bytes());
+        }
+        self.file
+            .seek(SeekFrom::Start((SECTOR + 4 * first) as u64))?;
+        self.file.write_all(&buf[..4 * span])?;
         self.file.sync_data()?;
+        self.timestamps = timestamps;
 
         // If a location write or sync fails, the header may be partially updated.
         // Keep the old allocations reserved and require reopening before another write.
         self.header_write_failed = true;
+        let mut locations = self.locations;
         for (&idx, &word) in &updates {
-            self.file.seek(SeekFrom::Start((4 * idx) as u64))?;
-            self.file.write_all(&word.to_be_bytes())?;
+            locations[idx] = word;
         }
+        for (i, &word) in locations[first..=last].iter().enumerate() {
+            buf[4 * i..4 * i + 4].copy_from_slice(&word.to_be_bytes());
+        }
+        self.file.seek(SeekFrom::Start((4 * first) as u64))?;
+        self.file.write_all(&buf[..4 * span])?;
         self.file.sync_data()?;
         for (idx, word) in updates {
             free(&mut used, std::mem::replace(&mut self.locations[idx], word));
         }
         self.used = used;
         self.header_write_failed = false;
+        Ok(())
+    }
+
+    fn ensure_writable(&self) -> io::Result<()> {
+        if !self.writable {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "read-only region",
+            ));
+        }
+        if self.header_write_failed {
+            return Err(io::Error::other("reopen region after failed header write"));
+        }
         Ok(())
     }
 }

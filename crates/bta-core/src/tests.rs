@@ -233,6 +233,42 @@ fn region_allocation_and_compression() {
     );
     assert_eq!(r.read_chunk_nbt(31, 1).unwrap().1, small);
     assert!(r.write_chunk_nbt(3, 1, "", &small).is_err());
+    drop(r);
+    // Sparse batch writes must preserve untouched slots and their timestamps in between.
+    {
+        let mut r = RegionFile::open_or_create(&path).unwrap();
+        r.write_chunk_nbt(2, 1, "mid", &small).unwrap();
+        drop(r);
+        let mut raw_bytes = fs::read(&path).unwrap();
+        let mid_slot = 2 + 32;
+        let sentinel_ts = 0x1234_5678u32;
+        raw_bytes[4096 + 4 * mid_slot..4096 + 4 * mid_slot + 4]
+            .copy_from_slice(&sentinel_ts.to_be_bytes());
+        fs::write(&path, raw_bytes).unwrap();
+        let mut r = RegionFile::open_or_create(&path).unwrap();
+        let batch = vec![
+            (0, 1, RegionFile::encode_chunk_nbt("a", &small).unwrap()),
+            (5, 1, RegionFile::encode_chunk_nbt("b", &big).unwrap()),
+        ];
+        r.write_compressed_chunks_batch(batch).unwrap();
+        drop(r);
+        let after = fs::read(&path).unwrap();
+        assert_eq!(
+            u32::from_be_bytes(
+                after[4096 + 4 * mid_slot..4096 + 4 * mid_slot + 4]
+                    .try_into()
+                    .unwrap()
+            ),
+            sentinel_ts
+        );
+        let mut r = RegionFile::open_readonly(&path).unwrap();
+        assert_eq!(r.read_chunk_nbt(0, 1).unwrap(), ("a".into(), small.clone()));
+        assert_eq!(
+            r.read_chunk_nbt(2, 1).unwrap(),
+            ("mid".into(), small.clone())
+        );
+        assert_eq!(r.read_chunk_nbt(5, 1).unwrap(), ("b".into(), big.clone()));
+    }
     // Construct both alternate record types independently of the region writer.
     let mut raw = Vec::new();
     nbt::write_named_root(&mut raw, "alt", &small).unwrap();

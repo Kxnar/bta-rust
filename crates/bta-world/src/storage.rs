@@ -24,7 +24,7 @@ struct ChunkSaveJob {
     root: PathBuf,
     dim: i32,
     region: (i32, i32),
-    chunks: Vec<Arc<ChunkData>>,
+    chunks: BTreeMap<(i32, i32), Arc<ChunkData>>,
 }
 
 struct MetadataSaveJob {
@@ -94,13 +94,39 @@ struct SaveGateInner {
 }
 
 impl SaveGateInner {
-    fn write_region_sync<T: Borrow<ChunkData>>(
+    fn write_region_sync<T: Borrow<ChunkData> + Sync>(
         &self,
         root: &Path,
         dim: i32,
         (x, z): (i32, i32),
-        chunks: impl IntoIterator<Item = T>,
+        chunks: &[T],
     ) -> io::Result<()> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        // Encode and zlib-compress outside the I/O lock so concurrent chunk reads
+        // do not stall and multi-chunk batches use all CPU cores.
+        let encoded: Vec<(i32, i32, Vec<u8>)> = if chunks.len() == 1 {
+            let c = chunks[0].borrow();
+            vec![(
+                c.x_pos,
+                c.z_pos,
+                RegionFile::encode_chunk_nbt("", &c.to_nbt())?,
+            )]
+        } else {
+            use rayon::prelude::*;
+            chunks
+                .par_iter()
+                .map(|c| {
+                    let c = c.borrow();
+                    Ok((
+                        c.x_pos,
+                        c.z_pos,
+                        RegionFile::encode_chunk_nbt("", &c.to_nbt())?,
+                    ))
+                })
+                .collect::<io::Result<Vec<_>>>()?
+        };
         let _guard = self.io.write();
         self.session.check()?;
         let mut cache = self.regions.lock();
@@ -121,10 +147,7 @@ impl SaveGateInner {
                 entry.insert(RegionFile::open_or_create(path)?)
             }
         };
-        let result = region.write_chunks_batch(chunks.into_iter().map(|c| {
-            let c = c.borrow();
-            (c.x_pos, c.z_pos, "", c.to_nbt())
-        }));
+        let result = region.write_compressed_chunks_batch(encoded);
         if result.is_err() {
             cache.remove(&key);
         }
@@ -174,17 +197,14 @@ impl SaveGate {
                     };
                     match job {
                         SaveJob::Chunks(job) => {
-                            let res = inner.write_region_sync(
-                                &job.root,
-                                job.dim,
-                                job.region,
-                                job.chunks.iter().map(Arc::as_ref),
-                            );
+                            let chunks: Vec<Arc<ChunkData>> = job.chunks.into_values().collect();
+                            let res =
+                                inner.write_region_sync(&job.root, job.dim, job.region, &chunks);
                             let mut q = inner.async_q.lock();
                             if let Err(e) = res {
                                 // Keep failed snapshots in `pending` so reads see the
                                 // latest state and a later save can retry them.
-                                for c in &job.chunks {
+                                for c in &chunks {
                                     q.failed_chunks.push((
                                         job.dim,
                                         ChunkPos {
@@ -197,7 +217,7 @@ impl SaveGate {
                                     q.last_err = Some(e);
                                 }
                             } else {
-                                for c in &job.chunks {
+                                for c in &chunks {
                                     let key = (
                                         job.dim,
                                         ChunkPos {
@@ -579,7 +599,8 @@ impl WorldStorage {
             tracing::trace!(x = p.x, z = p.z, "read region chunk");
             // ChunkLoaderRegion.loadChunk relocates a chunk whose embedded
             // coordinates disagree with its region slot (SAVE-31).
-            if (c.x_pos, c.z_pos) != (p.x, p.z) {
+            let relocated = (c.x_pos, c.z_pos) != (p.x, p.z);
+            if relocated {
                 tracing::warn!(
                     x = p.x,
                     z = p.z,
@@ -589,7 +610,7 @@ impl WorldStorage {
                 );
                 (c.x_pos, c.z_pos) = (p.x, p.z);
             }
-            Ok((c, no_height_map))
+            Ok((c, no_height_map || relocated))
         };
         match read() {
             Ok(c) => Ok(Some(c)),
@@ -626,14 +647,39 @@ impl WorldStorage {
                 Arc::clone(c),
             );
         }
-        q.queue.push_back(SaveJob::Chunks(ChunkSaveJob {
-            root: self.root.clone(),
-            dim: self.dim,
-            region,
-            chunks: wrapped,
-        }));
+        // Coalesce into any already-queued job for the same region so repeated
+        // pause-save or eviction ticks don't multiply `FlushFileBuffers` / `fdatasync` calls.
+        if let Some(SaveJob::Chunks(existing)) = q.queue.iter_mut().find(|job| {
+            matches!(
+                job,
+                SaveJob::Chunks(j) if j.dim == self.dim && j.region == region && j.root == self.root
+            )
+        }) {
+            for c in wrapped {
+                existing.chunks.insert((c.x_pos, c.z_pos), c);
+            }
+        } else {
+            let chunks = wrapped
+                .into_iter()
+                .map(|c| ((c.x_pos, c.z_pos), c))
+                .collect();
+            q.queue.push_back(SaveJob::Chunks(ChunkSaveJob {
+                root: self.root.clone(),
+                dim: self.dim,
+                region,
+                chunks,
+            }));
+        }
         self.io_gate.inner.cv.notify_one();
         Ok(())
+    }
+    /// Drop any queued (not yet running) async metadata job for this dimension when
+    /// an authoritative synchronous save is about to write newer player + level metadata.
+    pub(crate) fn discard_queued_metadata(&self) {
+        let mut q = self.io_gate.inner.async_q.lock();
+        let dim = self.dim;
+        q.queue
+            .retain(|job| !matches!(job, SaveJob::Metadata(m) if m.dim == dim));
     }
     pub(crate) fn is_async_idle(&self) -> bool {
         self.io_gate.is_idle()
@@ -679,12 +725,10 @@ impl WorldStorage {
                 .push((p, c));
         }
         for (region, entries) in by_region {
-            self.io_gate.inner.write_region_sync(
-                &self.root,
-                dim,
-                region,
-                entries.iter().map(|(_, c)| c.as_ref()),
-            )?;
+            let chunks: Vec<Arc<ChunkData>> = entries.iter().map(|(_, c)| Arc::clone(c)).collect();
+            self.io_gate
+                .inner
+                .write_region_sync(&self.root, dim, region, &chunks)?;
             let mut q = self.io_gate.inner.async_q.lock();
             for (p, c) in entries {
                 if q.pending
@@ -697,25 +741,26 @@ impl WorldStorage {
         }
         Ok(())
     }
-    pub(crate) fn save_region_chunks(
+    pub(crate) fn save_region_chunks<T: Borrow<ChunkData> + Sync>(
         &self,
         region: (i32, i32),
-        chunks: impl IntoIterator<Item = impl Borrow<ChunkData>>,
+        chunks: impl IntoIterator<Item = T>,
     ) -> io::Result<()> {
         self.io_gate.flush()?;
-        let mut saved = Vec::new();
-        self.io_gate.inner.write_region_sync(
-            &self.root,
-            self.dim,
-            region,
-            chunks.into_iter().inspect(|c| {
+        let batch: Vec<T> = chunks.into_iter().collect();
+        let saved: Vec<ChunkPos> = batch
+            .iter()
+            .map(|c| {
                 let b = c.borrow();
-                saved.push(ChunkPos {
+                ChunkPos {
                     x: b.x_pos,
                     z: b.z_pos,
-                });
-            }),
-        )?;
+                }
+            })
+            .collect();
+        self.io_gate
+            .inner
+            .write_region_sync(&self.root, self.dim, region, &batch)?;
         if !saved.is_empty() {
             let mut q = self.io_gate.inner.async_q.lock();
             for p in saved {
@@ -745,6 +790,13 @@ impl WorldStorage {
     }
 
     pub fn save_metadata(&self) -> io::Result<()> {
+        {
+            let mut q = self.io_gate.inner.async_q.lock();
+            let dim = self.dim;
+            q.queue.retain(|job| {
+                !matches!(job, SaveJob::Metadata(m) if m.dim == dim && m.player_file.is_none())
+            });
+        }
         self.io_gate.flush()?;
         let _guard = self.io_gate.inner.io.write();
         self.io_gate.inner.session.check()?;

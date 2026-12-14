@@ -19,6 +19,9 @@ impl Sim {
     }
     /// Checkpoint terrain, moving entities and the active player to their native NBT records.
     pub fn save_dirty_chunks(&mut self) -> io::Result<()> {
+        if let Some(storage) = self.world.storage.as_ref() {
+            storage.discard_queued_metadata();
+        }
         self.save_world_data()?;
         self.world.save_dirty_chunks()
     }
