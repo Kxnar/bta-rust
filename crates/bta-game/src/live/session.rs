@@ -293,6 +293,9 @@ impl LiveApp {
         s.fx.player_sounds = crate::gui::player_hurt_sounds(cfg);
         let autosave_ticks = u64::from(crate::gui::autosave_seconds(cfg)) * 20;
         s.sim.turn_with_vehicle = cfg.option_switch("turn_with_vehicle", true);
+        self.gui
+            .hud
+            .tick_hotbar_swap(&input.commands, s.sim.player.held_object.is_some());
         // World.tick: `AUTOSAVE` when the timer is non-zero, saving whenever
         // `runtime % (seconds * 20) == 0`, tested before the runtime advances:
         // the first tick of a session saves (SAVE-10).

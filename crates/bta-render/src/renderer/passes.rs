@@ -222,10 +222,20 @@ impl BtaRenderer {
         if !self.sprites.is_empty() {
             pass.set_vertex_buffer(0, self.ui.buf.slice(..));
             let mut first = 0;
-            for batch in self
-                .sprites
-                .chunk_by(|a, b| (a.inverted(), a.posed_block()) == (b.inverted(), b.posed_block()))
-            {
+            for batch in self.sprites.chunk_by(|a, b| {
+                let key = |s: &crate::ui::Sprite| {
+                    (s.inverted(), s.posed_block(), s.scissor((0, 0)).is_some())
+                };
+                key(a) == key(b)
+            }) {
+                // HUD-08: only the last of adjacent scissor markers matters.
+                if let Some([x, y, w, h]) =
+                    batch.last().and_then(|s| s.scissor(self.gpu.dimensions()))
+                {
+                    pass.set_scissor_rect(x, y, w, h);
+                    first += batch.len() as u32;
+                    continue;
+                }
                 pass.set_pipeline(if batch[0].inverted() {
                     &self.pipes.invert
                 } else if batch[0].posed_block() {

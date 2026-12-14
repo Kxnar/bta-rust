@@ -506,7 +506,7 @@ impl GuiState {
                 let tooltip = ctx
                     .sim
                     .and_then(|sim| self.hud.tooltip(ctx, sim, sim_paused));
-                hud::draw_hud(&mut ui, ctx, tooltip, show_f3);
+                hud::draw_hud(&mut ui, ctx, tooltip, show_f3, self.hud.hotbar_swap);
             }
             let chat_open = matches!(screen, Some(Screen::Chat));
             let visibility = (ctx.config.option_value("chat_visibility", 0.0) * 2.0).round() as u8;

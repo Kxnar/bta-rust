@@ -63,8 +63,23 @@ impl Sprite {
     pub(crate) fn posed_block(&self) -> bool {
         matches!(self.kind, 17 | 18)
     }
+    /// For a [`UiDrawList::scissor`] marker, the `[x, y, w, h]` in target pixels that
+    /// later sprites are clipped to.
+    pub(crate) fn scissor(&self, (width, height): (u32, u32)) -> Option<[u32; 4]> {
+        if self.kind != SCISSOR {
+            return None;
+        }
+        let [x, y, w, h] = self.rect;
+        let left = (x.max(0.) as u32).min(width);
+        let top = (y.max(0.) as u32).min(height);
+        let right = ((x + w).max(0.) as u32).clamp(left, width);
+        let bottom = ((y + h).max(0.) as u32).clamp(top, height);
+        Some([left, top, right - left, bottom - top])
+    }
 }
 const FULL: [f32; 4] = [0., 0., 1., 1.];
+/// [`Sprite`] kind that draws nothing and sets the scissor rectangle.
+const SCISSOR: u32 = u32::MAX;
 #[derive(Debug, Clone)]
 enum Draw {
     Quad(Sprite),
@@ -249,6 +264,11 @@ impl UiDrawList {
     fn quad(&mut self, rect: [f32; 4], uv: [f32; 4], color: [u8; 4], kind: u32, layer: u32) {
         self.draws
             .push(Draw::Quad(Sprite::new(rect, uv, color, kind, layer)));
+    }
+    /// `Scissor.enable(x, y, w, h)` in pixels, or `Scissor.disable()` for `None`.
+    pub fn scissor(&mut self, rect: Option<[f32; 4]>) {
+        let rect = rect.unwrap_or([0., 0., f32::MAX, f32::MAX]);
+        self.quad(rect, FULL, [0; 4], SCISSOR, 0);
     }
     pub fn rect(&mut self, rect: [f32; 4], rgba: [u8; 4]) {
         self.quad(rect, FULL, rgba, 0, 0);

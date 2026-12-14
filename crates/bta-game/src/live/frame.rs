@@ -174,6 +174,7 @@ impl LiveApp {
                     .push(InputCommand::SetFlightSmoothness(cfg.flight_smoothness));
             }
             self.gui.sync_sleep(s.sim.player.sleeping);
+            self.gui.hud.set_partial_tick(alpha as f32);
             renderer.set_season(photo_season.unwrap_or(s.sim.seasons));
             let view = app::View {
                 eye,

@@ -4,7 +4,7 @@
 use super::{GuiContext, Ui, WHITE, draw_stack, sheets, short_world_type, stack_name};
 use bta_assets::PreparedAssets;
 use bta_render::UiSprite;
-use bta_world::{BlockPos, Direction, Sim, Weather};
+use bta_world::{BlockPos, Direction, InputCommand, Sim, Weather};
 use std::time::Instant;
 
 /// HUD state that outlives a frame.
@@ -14,7 +14,34 @@ pub(crate) struct HudState {
     pub(crate) show_f3: bool,
     /// `MusicToast`: `(title, artist, shown at)`.
     pub(super) music_toast: Option<(String, String, Instant)>,
+    pub(super) hotbar_swap: HotbarSwap,
     tooltip: Tooltip,
+}
+
+/// `Minecraft.hotbarSwapAnimationProgress` (HUD-08): 3 after advancing a hotbar row and
+/// -3 after going back, stepping to 0 once per tick.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct HotbarSwap {
+    ticks: i8,
+    partial: f32,
+}
+
+impl HotbarSwap {
+    /// The rows to draw as `(HotbarOffset delta, y offset)`, back to front.
+    fn rows(self) -> [Option<(u8, f32)>; 2] {
+        let progress = f32::from(self.ticks);
+        match self.ticks {
+            0 => [None, Some((0, 0.0))],
+            1.. => {
+                let y = (22.0 * (progress - self.partial) / 3.0).trunc();
+                [Some((27, y - 22.0)), Some((0, y))]
+            }
+            _ => {
+                let y = (22.0 * (progress + self.partial) / 3.0).trunc();
+                [Some((9, y + 22.0)), Some((0, y))]
+            }
+        }
+    }
 }
 
 /// `HudComponentDynamicTooltip` timers: 2.5 s shown, the last 0.5 s fading.
@@ -110,6 +137,23 @@ impl Tooltip {
 }
 
 impl HudState {
+    /// `Minecraft.runTick`: step the hotbar swap, then handle this tick's row keys.
+    pub(crate) fn tick_hotbar_swap(&mut self, commands: &[InputCommand], locked: bool) {
+        let swap = &mut self.hotbar_swap;
+        swap.ticks -= swap.ticks.signum();
+        for command in commands {
+            if let InputCommand::CycleHotbarRow { reverse } = command
+                && !locked
+            {
+                swap.ticks = if *reverse { -3 } else { 3 };
+            }
+        }
+    }
+
+    pub(crate) fn set_partial_tick(&mut self, partial: f32) {
+        self.hotbar_swap.partial = partial.clamp(0.0, 1.0);
+    }
+
     /// `HudComponentDynamicTooltip.setString`: a system message that replaces the
     /// item name for 2.5 seconds.
     pub(crate) fn show_option_feedback(&mut self, text: String) {
@@ -241,6 +285,7 @@ pub(super) fn draw_hud(
     ctx: &GuiContext<'_>,
     tooltip: Option<TooltipDraw>,
     show_f3: bool,
+    swap: HotbarSwap,
 ) {
     let Some(sim) = ctx.sim else { return };
     let (lw, lh) = (ui.lw, ui.lh);
@@ -281,10 +326,20 @@ pub(super) fn draw_hud(
             if carrying { [230, 178, 98, 255] } else { WHITE },
         );
     }
-    for (i, slot) in sim.inventory.hotbar().iter().enumerate() {
-        if let Some(it) = *slot {
-            draw_stack(ui, ctx, it, cx + 8.0 + i as f32 * 20.0, hy + 3.0);
+    if swap.ticks != 0 {
+        ui.list
+            .scissor(Some([cx + 8.0, hy + 3.0, 176.0, 16.0].map(|v| v * ui.s)));
+    }
+    for (delta, dy) in swap.rows().into_iter().flatten() {
+        let row = usize::from(sim.inventory.hotbar_offset + delta) % 36;
+        for i in 0..9 {
+            if let Some(it) = sim.inventory.slots[row + i] {
+                draw_stack(ui, ctx, it, cx + 8.0 + i as f32 * 20.0, hy + 3.0 + dy);
+            }
         }
+    }
+    if swap.ticks != 0 {
+        ui.list.scissor(None);
     }
     // HudComponentHealthBar.isVisible: hidden for invulnerable game modes.
     let survival = !sim.player.gamemode.invulnerable();
@@ -1287,6 +1342,30 @@ mod tests {
             assert_eq!(centered_left(213.5, 41.0), 193.0);
             assert_eq!(centered_left(213.0, 40.0), 193.0);
             assert_eq!(centered_left(10.9, 3.0), 9.0);
+        }
+        {
+            // HUD-08: Minecraft.runTick and HudComponentHotbar.render.
+            let mut hud = HudState::default();
+            let tick = |hud: &mut HudState, commands: &[InputCommand], locked| {
+                hud.tick_hotbar_swap(commands, locked);
+                hud.hotbar_swap.ticks
+            };
+            let next = [InputCommand::CycleHotbarRow { reverse: false }];
+            let back = [InputCommand::CycleHotbarRow { reverse: true }];
+            assert_eq!(tick(&mut hud, &next, true), 0, "carrying locks the hotbar");
+            let seen = [&next[..], &[], &[], &[], &[]].map(|c| tick(&mut hud, c, false));
+            assert_eq!(seen, [3, 2, 1, 0, 0]);
+            let seen = [&back[..], &[], &next, &back].map(|c| tick(&mut hud, c, false));
+            assert_eq!(seen, [-3, -2, 3, -3]);
+
+            let rows = |ticks, partial| HotbarSwap { ticks, partial }.rows();
+            assert_eq!(rows(0, 0.5), [None, Some((0, 0.0))]);
+            // The old row leaves upwards while the new one rises from 22 pixels below.
+            assert_eq!(rows(3, 0.0), [Some((27, 0.0)), Some((0, 22.0))]);
+            assert_eq!(rows(2, 0.5), [Some((27, -11.0)), Some((0, 11.0))]);
+            assert_eq!(rows(1, 0.75), [Some((27, -21.0)), Some((0, 1.0))]);
+            assert_eq!(rows(-3, 0.0), [Some((9, 0.0)), Some((0, -22.0))]);
+            assert_eq!(rows(-2, 0.25), [Some((9, 10.0)), Some((0, -12.0))]);
         }
     }
 }
