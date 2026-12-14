@@ -620,12 +620,14 @@ impl PrismWorldSummary {
     }
 }
 
+const MAX_WORLD_DIR_BYTES: usize = 128;
+
 /// Reject names that could escape the saves directory or confuse other tools.
 pub(crate) fn validate_world_dir_name(name: &str) -> Result<()> {
     ensure!(!name.trim().is_empty(), "world name must not be empty");
     ensure!(
-        name.len() <= 128,
-        "world name must be at most 128 bytes long"
+        name.len() <= MAX_WORLD_DIR_BYTES,
+        "world name must be at most {MAX_WORLD_DIR_BYTES} bytes long"
     );
     ensure!(
         name != "." && name != ".." && !name.starts_with('.'),
@@ -748,11 +750,13 @@ impl WorldManager {
         seed: i64,
         kind: WorldType,
     ) -> Result<WorldSummary> {
-        self.create_configured(dir_name, dir_name, seed, kind, Default::default())
+        validate_world_dir_name(dir_name)?;
+        let (dir, name) = self.menu_world_names(dir_name, dir_name)?;
+        self.create_configured(&dir, name, seed, kind, Default::default())
     }
 
     /// WorldConfiguration.getFinalWorldName and getFolderName are independent.
-    /// A duplicate menu name gets a fresh folder. Explicit CLI paths stay strict.
+    /// Only the save folder gets a suffix when the display name is reused.
     pub(crate) fn create_from_menu(
         &self,
         raw: &str,
@@ -786,7 +790,13 @@ impl WorldManager {
         let mut dir = base.clone();
         let mut count = 1;
         while self.world_path(&dir)?.try_exists()? {
-            dir = format!("{base} ({count})");
+            // Leave room for the suffix even at the native directory byte limit.
+            let suffix = format!(" ({count})");
+            let mut end = base.len().min(MAX_WORLD_DIR_BYTES - suffix.len());
+            while !base.is_char_boundary(end) {
+                end -= 1;
+            }
+            dir = format!("{}{suffix}", &base[..end]);
             count += 1;
         }
         Ok((dir, name))
@@ -1061,11 +1071,17 @@ pub(crate) mod tests {
         {
             let tmp = TempDir::new("menu-worlds").unwrap();
             let manager = WorldManager::new(tmp.path().join("saves"));
+            let long = "界".repeat(42);
+            fs::create_dir_all(manager.root.join(&long)).unwrap();
+            let (folder, display) = manager.menu_world_names(&long, "New World").unwrap();
+            assert_eq!(folder, format!("{} (1)", "界".repeat(41)));
+            assert_eq!(display, long);
             for (raw, display, folder) in [
                 ("Test", "Test", "Test"),
                 ("Test", "Test", "Test (1)"),
                 ("  Test ", "  Test ", "Test (2)"),
                 ("A:B/C?D", "A:B/C?D", "A_B_C_D"),
+                ("A_B_C_D", "A_B_C_D", "A_B_C_D (1)"),
                 ("", "New World", "New World"),
                 (" ", " ", "New World (1)"),
             ] {
@@ -1110,11 +1126,14 @@ pub(crate) mod tests {
             assert_eq!(created.name, "Flat Test");
             assert_eq!(created.seed, 42);
             assert_eq!(created.world_type, "minecraft:flat");
-            assert!(
-                manager
-                    .create_world("Flat Test", 1, WorldType::Flat)
-                    .is_err()
-            );
+            let duplicate = manager
+                .create_world("Flat Test", 1, WorldType::Flat)
+                .unwrap();
+            assert_eq!(duplicate.dir_name, "Flat Test (1)");
+            assert_eq!(duplicate.name, "Flat Test");
+            assert_eq!(duplicate.seed, 1);
+            assert_eq!(WorldSummary::read(&created.path).unwrap().seed, 42);
+            manager.delete_world(&duplicate.dir_name).unwrap();
             assert!(
                 manager
                     .create_world("../escape", 1, WorldType::Flat)

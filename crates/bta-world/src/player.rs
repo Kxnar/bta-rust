@@ -228,6 +228,9 @@ impl Gamemode {
     pub const fn has_player_flight(self) -> bool {
         matches!(self, Self::Creative | Self::Spectator)
     }
+    pub const fn has_instant_portal_travel(self) -> bool {
+        matches!(self, Self::Creative | Self::Spectator)
+    }
     /// `Gamemode.hasInvulnerablePlayer`.
     pub const fn invulnerable(self) -> bool {
         matches!(self, Self::Creative | Self::Spectator)
@@ -519,7 +522,11 @@ impl Player {
         DVec3::new(-sy * cp, -sp, cy * cp)
     }
     pub(crate) fn reach(&self) -> f64 {
-        if self.creative() { 6. } else { 4.5 }
+        match self.gamemode {
+            Gamemode::Spectator => 5000.,
+            Gamemode::Creative => 6.,
+            _ => 4.5,
+        }
     }
     pub fn underwater(&self, w: &World) -> bool {
         self.head_liquid(w) == Some(Liquid::Water)

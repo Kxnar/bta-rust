@@ -25,20 +25,21 @@ fn portal_charging_lighting_and_recoloring() {
     {
         // PORTAL-01: the request waits for `timeInPortal` to reach 1. The float
         // sum of 0.0125f first reaches 1 after 81 increments, plus the contact tick.
-        for (creative, ticks) in [(false, 82), (true, 2)] {
+        use crate::Gamemode::{Creative, Spectator, Survival};
+        for (mode, ticks) in [(Survival, 82), (Creative, 2), (Spectator, 2)] {
             let mut sim = Sim::new(flat()).unwrap();
             let origin = p(3, 21, 2);
             frame(&mut sim.world, origin, false);
             sim.world.set_block(origin, FIRE, 0);
             assert_eq!(sim.world.block(origin), PORTAL_NETHER);
             sim.player.position = DVec3::new(3.5, 21., 2.5);
-            sim.player.set_creative(creative);
+            sim.player.gamemode = mode;
             sim.portal_cooldown = 0;
             for tick in 1..=ticks {
                 assert!(!sim.portal_travel_requested(), "tick {tick}");
                 sim.step(InputFrame::default()).unwrap();
             }
-            assert!(sim.portal_travel_requested(), "creative {creative}");
+            assert!(sim.portal_travel_requested(), "{mode:?}");
             assert_eq!(sim.time_in_portal, 1.0);
         }
     }

@@ -89,7 +89,11 @@ impl Sim {
         hit: Option<RaycastHit>,
         partial: f32,
     ) -> Option<(u64, WorldEntityKind, Aabb)> {
-        let reach: f64 = if self.player.creative() { 4.5 } else { 3. };
+        let reach: f64 = match self.player.gamemode {
+            crate::Gamemode::Spectator => 5000.,
+            crate::Gamemode::Creative => 4.5,
+            _ => 3.,
+        };
         self.entities.target_entity(
             eye,
             look,
@@ -777,6 +781,19 @@ mod targeting_tests {
 
     #[test]
     fn player_entity_targeting_reach_and_interactions() {
+        {
+            let mut sim = at_eye();
+            let kind = WorldEntityKind::Mob(MobSpecies::Cow);
+            let cow = sim
+                .entities
+                .spawn_extended(kind, DVec3::new(8.5, 11., 24.), DVec3::ZERO);
+            let wall = BlockPos { x: 8, y: 11, z: 15 };
+            sim.world.set_block(wall, STONE, 0);
+            sim.player.gamemode = crate::Gamemode::Spectator;
+            assert_eq!(sim.actor_target(None), Some((cow, kind)));
+            assert_eq!(sim.target().unwrap().pos, wall);
+            assert_eq!(sim.actor_target(sim.target()), None);
+        }
         {
             let mut sim = at_eye();
             crate::tests::load_rings(&mut sim.world);

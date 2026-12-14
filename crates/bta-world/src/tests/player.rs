@@ -456,6 +456,41 @@ fn player_combat_food_equipment_and_modes() {
         assert_eq!(sim.player.gamemode, Gamemode::Spectator);
         sim.player.damage(40);
         assert_eq!(sim.player.health, 20);
+        // Spectator uses the normal flight toggle and inventory, without block interaction.
+        assert!(!sim.player.flying);
+        let before = sim.entities.records(None);
+        sim.throw_player_stack(ItemStack::new(STONE, 1));
+        assert_eq!(sim.entities.records(None), before);
+        sim.mounted = Some(1);
+        sim.step(InputFrame {
+            commands: vec![InputCommand::ToggleNoclip],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!sim.player.flying);
+        sim.dismount();
+        sim.player.position = DVec3::new(3.5, 7., 3.5);
+        sim.player.velocity = DVec3::ZERO;
+        sim.world.set_block(p(3, 9, 3), STONE, 0);
+        sim.step(InputFrame {
+            commands: vec![InputCommand::ToggleNoclip],
+            jump: true,
+            attack_held: true,
+            use_pressed: true,
+            pitch: Some(-90.),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(sim.player.flying && sim.player.position.y > 7.2);
+        assert!(sim.mining.is_none());
+        assert_eq!(sim.world.block(p(3, 9, 3)), STONE);
+        sim.step(InputFrame {
+            commands: vec![InputCommand::ToggleNoclip, InputCommand::OpenInventory],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(!sim.player.flying);
+        assert!(matches!(sim.screen, Some(crate::sim::Screen::Inventory)));
 
         let mut sim = Sim::new(flat()).unwrap();
         sim.player.set_creative(true);

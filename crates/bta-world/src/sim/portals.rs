@@ -32,13 +32,13 @@ fn inside_tiles(b: Aabb) -> impl Iterator<Item = BlockPos> {
 impl Sim {
     /// `PlayerLocal.onLivingUpdate`'s portal charge, using the contact recorded
     /// on the previous tick, followed by this tick's `checkInsideTiles` contact.
-    /// Survival charges for 80 ticks; Creative travels on the first charged tick.
+    /// Creative and Spectator travel on the first charged tick.
     pub(super) fn tick_portal(&mut self) {
         self.prev_time_in_portal = self.time_in_portal;
         self.portal_charging = self.in_portal;
         if self.in_portal {
             self.time_in_portal += 0.0125;
-            if self.time_in_portal >= 1.0 || self.player.creative() {
+            if self.time_in_portal >= 1.0 || self.player.gamemode.has_instant_portal_travel() {
                 self.time_in_portal = 1.0;
                 self.portal_cooldown = 10;
                 // BlockLogicPortal.targetDimension is the Nether: from there, go home.

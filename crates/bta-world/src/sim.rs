@@ -566,9 +566,15 @@ impl Sim {
             }
             InputCommand::WakeUp => self.wake_up(),
             InputCommand::ToggleFly | InputCommand::ToggleNoclip => {
-                if self.player.gamemode.has_player_flight() {
+                // Player.setNoclip refuses takeoff while riding. Enabling it
+                // adds a small lift to the existing motion, disabling preserves it.
+                if self.player.gamemode.has_player_flight()
+                    && (self.player.flying || !self.is_riding())
+                {
                     self.player.flying = !self.player.flying;
-                    self.player.velocity.y = 0.;
+                    if self.player.flying {
+                        self.player.velocity.y += 0.07900000363588333;
+                    }
                 }
             }
             InputCommand::Craft(name) => {
@@ -1410,7 +1416,8 @@ impl Sim {
 
     /// Throw a stack from the player's hand or inventory cursor.
     pub fn throw_player_stack(&mut self, stack: ItemStack) {
-        if stack.count == 0 {
+        // Player.dropItem checks interaction before spawning an item entity.
+        if stack.count == 0 || !self.player.gamemode.can_interact() {
             return;
         }
         self.count_stat("minecraft:drop", 1);

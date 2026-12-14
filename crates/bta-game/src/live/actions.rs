@@ -443,15 +443,27 @@ impl LiveApp {
     }
 }
 
-/// Hand a folder or URL to the desktop (`xdg-open`), detached.
+/// Pass the URL or folder as one literal argument, without a command shell.
+pub(super) fn external_command(target: &std::ffi::OsStr) -> std::process::Command {
+    let opener = if cfg!(windows) {
+        "explorer.exe"
+    } else if cfg!(target_os = "macos") {
+        "open"
+    } else {
+        "xdg-open"
+    };
+    let mut command = std::process::Command::new(opener);
+    command.arg(target);
+    command
+}
+
 fn open_external(target: &std::ffi::OsStr) {
-    if let Err(e) = std::process::Command::new("xdg-open")
-        .arg(target)
+    if let Err(e) = external_command(target)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn()
     {
-        tracing::warn!("xdg-open {}: {e}", target.to_string_lossy());
+        tracing::warn!("opening {}: {e}", target.to_string_lossy());
     }
 }

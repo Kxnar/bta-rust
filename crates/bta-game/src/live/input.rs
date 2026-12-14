@@ -11,7 +11,7 @@ use winit::{
     window::CursorGrabMode,
 };
 
-/// `KEY_FLY`: a Left-Ctrl tap shorter than this toggles creative flight; longer
+/// `KEY_FLY`: a Left-Ctrl tap shorter than this toggles flight; longer
 /// holds (with the wheel) adjust the flight speed instead.
 const FLY_TAP: Duration = Duration::from_millis(400);
 const MOUSE_KEYS: [&str; 5] = [
@@ -137,8 +137,7 @@ impl LiveApp {
             if name == self.launcher.config.key_for("fly")
                 && let Some(s) = &mut self.session
                 && let Some((t, wheeled)) = s.fly_press.take()
-                && is_fly_tap(t.elapsed(), wheeled)
-                && s.sim.player.creative()
+                && is_fly_tap(s.sim.player.gamemode, t.elapsed(), wheeled)
                 && self.gui.in_game()
             {
                 s.commands.push(InputCommand::ToggleNoclip);
@@ -920,8 +919,8 @@ impl MouseFilter {
 
 /// `KEY_FLY` released: a short tap toggles flight unless the wheel was used to
 /// change the flight speed during the hold.
-fn is_fly_tap(held: Duration, wheeled: bool) -> bool {
-    !wheeled && held < FLY_TAP
+fn is_fly_tap(mode: bta_world::Gamemode, held: Duration, wheeled: bool) -> bool {
+    mode.has_player_flight() && !wheeled && held < FLY_TAP
 }
 
 fn keyboard_look_speed(dt: f32, sensitivity: f32, zoom: f32, sneaking: bool) -> f32 {
@@ -961,6 +960,18 @@ mod tests {
 
     #[test]
     fn live_input_hotkeys_flight_filter_and_hotbar() {
+        for target in [
+            "https://github.com/Kxnar/bta-rust/issues/new?a=1&b=2",
+            "My Saves/Test (1)",
+        ] {
+            let command = crate::live::actions::external_command(target.as_ref());
+            assert_eq!(
+                command.get_args().collect::<Vec<_>>(),
+                [std::ffi::OsStr::new(target)]
+            );
+            #[cfg(windows)]
+            assert_eq!(command.get_program(), "explorer.exe");
+        }
         {
             assert_eq!(keyboard_look_speed(1.0, 0.5, 1.0, false), 150.0);
             assert_eq!(keyboard_look_speed(1.0, 0.5, 1.0, true), 75.0);
@@ -1012,15 +1023,21 @@ mod tests {
             }
             assert_eq!(v, 5.0);
             // A Ctrl press that wheeled never toggles flight on release.
-            assert!(!is_fly_tap(Duration::from_millis(50), true));
+            use bta_world::Gamemode::{Creative, Spectator, Survival};
+            let tap = Duration::from_millis(50);
+            assert!(is_fly_tap(Spectator, tap, false));
+            assert!(!is_fly_tap(Survival, tap, false));
+            assert!(!is_fly_tap(Spectator, tap, true));
+            assert!(!is_fly_tap(Creative, tap, true));
         }
         {
-            assert!(is_fly_tap(Duration::from_millis(120), false));
-            assert!(is_fly_tap(Duration::from_millis(399), false));
-            assert!(!is_fly_tap(Duration::from_millis(400), false));
-            assert!(!is_fly_tap(Duration::from_millis(900), false));
+            use bta_world::Gamemode::Creative;
+            assert!(is_fly_tap(Creative, Duration::from_millis(120), false));
+            assert!(is_fly_tap(Creative, Duration::from_millis(399), false));
+            assert!(!is_fly_tap(Creative, Duration::from_millis(400), false));
+            assert!(!is_fly_tap(Creative, Duration::from_millis(900), false));
             // Ctrl + wheel adjusted the flight speed: no toggle on release.
-            assert!(!is_fly_tap(Duration::from_millis(100), true));
+            assert!(!is_fly_tap(Creative, Duration::from_millis(100), true));
         }
         {
             let mut sim = bta_world::Sim::new(bta_world::World::new(1, WorldType::Empty)).unwrap();

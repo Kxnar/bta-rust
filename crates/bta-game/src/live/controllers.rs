@@ -394,7 +394,7 @@ impl LiveApp {
                 && self
                     .session
                     .as_ref()
-                    .is_some_and(|s| s.sim.player.creative())
+                    .is_some_and(|s| s.sim.player.gamemode.has_player_flight())
             {
                 self.queue(bta_world::InputCommand::ToggleNoclip);
             }

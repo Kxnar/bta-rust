@@ -281,7 +281,7 @@ pub(crate) struct LauncherArgs {
     /// With --prepare: rebuild the cache.
     #[arg(long, requires = "prepare")]
     pub(crate) force: bool,
-    /// Create a new native world with this directory name.
+    /// Create a native world, numbering its folder if the name is already taken.
     #[arg(long, value_name = "NAME")]
     pub(crate) create: Option<String>,
     #[arg(long, allow_hyphen_values = true, requires = "create")]
