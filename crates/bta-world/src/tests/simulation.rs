@@ -201,6 +201,28 @@ fn simulation_sky_seasons_and_debug_worlds() {
 
 #[test]
 fn simulation_commands_rules_and_world_bounds() {
+    // HEAL-07: raw healing counts changed mobs and can revive a fresh corpse.
+    {
+        use crate::entities::{MobSpecies, WorldEntityKind};
+        let mut sim = Sim::new(flat()).unwrap();
+        let id = sim.entities.spawn_extended(
+            WorldEntityKind::Mob(MobSpecies::Pig),
+            DVec3::ZERO,
+            DVec3::ZERO,
+        );
+        sim.entities
+            .data_mut(id)
+            .unwrap()
+            .insert("Health".into(), bta_core::nbt::NbtTag::Short(0));
+        sim.player.damage(20);
+        assert_eq!(sim.command_heal(&format!("entity.{id}"), 3), Some(1));
+        assert!(sim.player.dead);
+        assert_eq!(sim.command_heal("@e", 0), Some(0));
+        assert_eq!(sim.command_heal("@e", 32769), None);
+        assert_eq!(sim.command_heal("@e", 32768), Some(2));
+        assert_eq!(sim.command_heal("@e", 1), Some(0));
+        assert!(!sim.player.dead);
+    }
     {
         let mut sim = Sim::new(flat()).unwrap();
         let old = sim.player.position;

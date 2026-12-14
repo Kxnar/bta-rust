@@ -590,7 +590,27 @@ impl Player {
             self.knock_back(by.at);
         }
         if died {
-            self.death_message = Some("messages.death.player.generic");
+            // Player.getDeathMessageKey tests MobZombie before its subclasses.
+            self.death_message = Some(match by.map(|a| a.key) {
+                Some("minecraft:zombie" | "minecraft:zombie_armored" | "minecraft:giant") => {
+                    "messages.death.player.killed_by.zombie"
+                }
+                Some("minecraft:zombie_pigman") => "messages.death.player.killed_by.zombie_pig",
+                Some("minecraft:creeper") => "messages.death.player.killed_by.creeper",
+                Some("minecraft:skeleton") => "messages.death.player.killed_by.skeleton",
+                Some("minecraft:spider") => "messages.death.player.killed_by.spider",
+                Some("minecraft:ghast" | "minecraft:fireball") => {
+                    "messages.death.player.killed_by.ghast"
+                }
+                Some("minecraft:slime") => "messages.death.player.killed_by.slime",
+                Some("minecraft:wolf") => "messages.death.player.killed_by.wolf",
+                Some("minecraft:pig") => "messages.death.player.killed_by.pig",
+                Some("minecraft:arrow_golden") => "messages.death.player.killed_by.arrow_golden",
+                Some("minecraft:arrow" | "minecraft:arrow_purple" | "minecraft:arrow_flaming") => {
+                    "messages.death.player.killed_by.arrow"
+                }
+                _ => "messages.death.player.generic",
+            });
             self.begin_death(by.map(|by| by.at), fresh);
         }
         true
@@ -1743,6 +1763,28 @@ mod death_tests {
 
     #[test]
     fn player_environmental_deaths_and_rain_extinguish() {
+        // HEAL-06: the actual attacker selects the localized chat key.
+        for (mob, cause) in [
+            (MobSpecies::Skeleton, "skeleton"),
+            (MobSpecies::ZombiePigman, "zombie_pig"),
+            (MobSpecies::Giant, "zombie"),
+            (MobSpecies::Wolf, "wolf"),
+        ] {
+            let mut sim = fixture();
+            sim.player.hurt(
+                2,
+                2,
+                DamageType::Combat,
+                Some(Assailant::mob(mob, DVec3::ZERO)),
+            );
+            let key = format!("messages.death.player.killed_by.{cause}");
+            assert!(
+                sim.step(Default::default())
+                    .unwrap()
+                    .iter()
+                    .any(|e| matches!(e,SimEvent::PlayerDeath{key:k} if *k==key))
+            );
+        }
         // HEAL-05, PLAYER-20: save the actual timers, including negative fire.
         {
             let mut sim = fixture();
