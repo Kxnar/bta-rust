@@ -133,6 +133,30 @@ fn asleep_at(time: i64, weather: Weather, ticks: u16, power: f32) -> Sim {
 /// SIM-40: daylight wakes a sleeper at once, except in a storm.
 #[test]
 fn sleep_peaceful_regen_and_sprinting_rules() {
+    // SIM-23: exercise game-rule propagation through Sim, including Java's
+    // inclusive forward threshold and a rule change during a sprint.
+    {
+        let mut s = grounded_player();
+        for (allowed, forward, sprint, expected) in [
+            (false, 1., true, false),
+            (true, 0.8, true, true),
+            (true, 0.8, false, true),
+            (true, 0.799, false, false),
+            (true, 1., true, true),
+            (false, 1., false, false),
+        ] {
+            s.game_rules
+                .insert("allowSprinting".into(), Tag::Byte(i8::from(allowed)));
+            s.step(InputFrame {
+                forward,
+                sprint,
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(s.player.sprinting, expected, "{allowed} {forward} {sprint}");
+        }
+    }
+
     {
         for (weather, wakes) in [
             (Weather::Clear, true),
