@@ -1,0 +1,85 @@
+name: Windows download
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: bta-windows-release
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: >-
+      github.repository == 'Kxnar/bta-rust' &&
+      ((github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main') ||
+       (github.event.workflow_run.conclusion == 'success' &&
+        github.event.workflow_run.event == 'push' &&
+        github.event.workflow_run.head_repository.full_name == github.repository))
+    runs-on: windows-latest
+    env:
+      BTA_BUILD: ${{ github.run_number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            . -> target
+            launcher -> target
+      - run: cargo fmt --manifest-path launcher/Cargo.toml --check
+      - run: cargo test --release --locked --manifest-path launcher/Cargo.toml
+      - run: python launcher/package.py
+      - name: Check the bundled game and runtime
+        run: |
+          Expand-Archive target/windows/game.zip target/windows/test
+          ./target/windows/test/runtime/bin/javac.exe -version
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          ./target/windows/test/bta-rust.exe --version
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Windows
+          path: target/windows/BTA-Rust.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: Windows
+      - name: Publish only if this commit is still current
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          COMMIT: ${{ github.event.workflow_run.head_sha || github.sha }}
+        run: |
+          set -euo pipefail
+          if gh release view "windows-$GITHUB_RUN_NUMBER" >/dev/null 2>&1; then
+            echo "This build has already been published."
+            exit 0
+          fi
+          if [ "$(gh api "repos/$GH_REPO/commits/main" --jq .sha)" != "$COMMIT" ]; then
+            echo "A newer commit is on main. Skipping release."
+            exit 0
+          fi
+          gh release create "windows-$GITHUB_RUN_NUMBER" BTA-Rust.exe \
+            --target "$COMMIT" --title "BTA Rust for Windows · $GITHUB_RUN_NUMBER" \
+            --notes "Open BTA-Rust.exe and click Play. Requires your own BTA 8.0.1 installation." --latest

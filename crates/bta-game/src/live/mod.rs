@@ -62,7 +62,9 @@ pub(crate) enum StartMode {
 
 /// True when a graphical session looks available.
 pub(crate) fn display_available() -> bool {
-    std::env::var_os("WAYLAND_DISPLAY").is_some() || std::env::var_os("DISPLAY").is_some()
+    cfg!(windows)
+        || std::env::var_os("WAYLAND_DISPLAY").is_some()
+        || std::env::var_os("DISPLAY").is_some()
 }
 
 pub(crate) fn run_live(start: StartMode, assets: Arc<PreparedAssets>) -> Result<()> {

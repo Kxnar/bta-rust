@@ -12,6 +12,19 @@ pub(crate) const EXPORTER_SOURCE: &str = include_str!("../java/BtaExporter.java"
 const EXPORTER_CLASS: &str = "BtaExporter";
 const EXPORT_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 
+// Child JVMs would otherwise open a console over the graphical Windows launcher.
+fn java_command(program: &Path) -> Command {
+    let command = Command::new(program);
+    #[cfg(windows)]
+    let command = {
+        use std::os::windows::process::CommandExt;
+        let mut hidden = command;
+        hidden.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
+        hidden
+    };
+    command
+}
+
 #[derive(Debug, Clone)]
 pub struct JavaTools {
     pub(crate) java: PathBuf,
@@ -48,7 +61,7 @@ pub fn launch_seed_viewer(
 ) -> Result<()> {
     let cp = prepared_classpath(manifest, &crate::DiscoveryConfig::default())?;
     std::fs::create_dir_all(data_dir)?;
-    let mut child = Command::new(find_java()?.java)
+    let mut child = java_command(&find_java()?.java)
         .args(["-cp"])
         .arg(cp)
         .args(["org.useless.seedviewer.SeedViewerMain", "-main", "false"])
@@ -75,7 +88,7 @@ pub fn generate_debug_gallery(
     let source = work_dir.join("BtaDebugWorld.java");
     let saves = work_dir.join("saves");
     std::fs::write(&source, include_str!("../java/BtaDebugWorld.java"))?;
-    let output = Command::new(find_java()?.java)
+    let output = java_command(&find_java()?.java)
         .arg("-Djava.awt.headless=true")
         .arg("-cp")
         .arg(cp)
@@ -151,7 +164,7 @@ pub(crate) fn compile(
     std::fs::create_dir_all(&classes)?;
     let src = dir.join(format!("{EXPORTER_CLASS}.java"));
     std::fs::write(&src, EXPORTER_SOURCE)?;
-    let out = Command::new(&tools.javac)
+    let out = java_command(&tools.javac)
         .args(["-nowarn", "-encoding", "UTF-8", "-cp"])
         .arg(classpath(jar, extra_cp, None))
         .arg("-d")
@@ -186,7 +199,7 @@ pub(crate) fn run(
     std::fs::create_dir_all(&game_dir)?;
     let log_path = work_dir.join("exporter.log");
     let log = std::fs::File::create(&log_path)?;
-    let mut child = Command::new(&tools.java)
+    let mut child = java_command(&tools.java)
         .env_remove("DISPLAY")
         .env_remove("WAYLAND_DISPLAY")
         .arg("-Djava.awt.headless=true")
