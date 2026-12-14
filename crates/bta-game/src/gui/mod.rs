@@ -32,6 +32,7 @@ pub(crate) mod options;
 pub(crate) mod overlays;
 pub(crate) mod painting;
 pub(crate) mod photo;
+mod port_logo;
 pub(crate) mod recipes;
 pub(crate) mod sheets;
 mod sign_edit;
