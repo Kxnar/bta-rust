@@ -897,6 +897,15 @@ impl Sim {
             }
         }
         let dwarf = self.rule("dwarfMode");
+        // Mob.baseTick removes the body on death tick 21, before travel.
+        if self.player.death_ticks() == Some(20) {
+            for puff in self.player.death_puffs() {
+                if self.particles.len() == 4096 {
+                    self.particles.pop_front();
+                }
+                self.particles.push_back(puff);
+            }
+        }
         let was_sleeping = self.player.sleeping;
         let old = self.player.position;
         self.check_armor_sound(old);
@@ -1128,6 +1137,9 @@ impl Sim {
             };
             let moved = self.player.position - old;
             if let Some((p, id)) = self.player.advance_steps(&self.world, overrides, moved) {
+                if id == 723 {
+                    self.walk_on_ash(p);
+                }
                 // `onEntityWalking`: farmland may revert to dirt (or mud when wet).
                 if id == 700
                     && self.drop_rng.next_int_bounded(4) == 0

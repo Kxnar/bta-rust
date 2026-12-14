@@ -116,7 +116,9 @@ pub(crate) fn read_player(t: &Tag, player: &mut Player, inv: &mut Inventory) {
     // The world wakes the player once it is loaded (SAVE-03).
     player.sleeping = t.get_byte("Sleeping").unwrap_or(0) != 0;
     player.score = t.get_int("Score").unwrap_or(0);
-    player.fire_ticks = t.get_short("Fire").unwrap_or(0).max(0) as u16;
+    player.restore_fire(t.get_short("Fire").unwrap_or(0));
+    player.hurt_time = t.get_short("HurtTime").unwrap_or(0).clamp(0, 10) as u8;
+    player.death_time = t.get_short("DeathTime").unwrap_or(0).clamp(0, 21) as u8;
     if let Some(p) = vector(t, "Pos")
         && in_world(p)
     {
@@ -224,10 +226,9 @@ pub(crate) fn write_player(old: &Tag, p: &Player, inv: &Inventory) -> Tag {
     }
     fields.insert("Score".into(), Tag::Int(p.score));
     fields.insert("Health".into(), Tag::Short(p.health as i16));
-    fields.insert(
-        "Fire".into(),
-        Tag::Short(p.fire_ticks.min(i16::MAX as u16) as i16),
-    );
+    fields.insert("HurtTime".into(), Tag::Short(p.hurt_time.into()));
+    fields.insert("DeathTime".into(), Tag::Short(p.death_time.into()));
+    fields.insert("Fire".into(), Tag::Short(p.saved_fire()));
     fields.insert("FallDistance".into(), Tag::Float(p.fall_distance as f32));
     fields.insert("Air".into(), Tag::Short(p.air_supply as i16));
     fields.entry("Format".into()).or_insert(Tag::Int(1));
