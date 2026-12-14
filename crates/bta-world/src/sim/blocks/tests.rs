@@ -1686,6 +1686,55 @@ fn block_hazards_spawners_and_machine_breaks() {
 
 #[test]
 fn pistons_statues_and_placement_modes() {
+    // BLOCK-42/43: target both body halves, swap the display, then break either half.
+    for break_top in [false, true] {
+        let (mut sim, base) = fixture();
+        let top = base.offset(Direction::Up);
+        sim.world.set_block(base, 1010, 0);
+        sim.world.set_block(top, 1011, 0);
+        sim.inventory.slots = [None; 36];
+        for (slot, (pos, face)) in [
+            (top, Direction::Up),
+            (top, Direction::Down),
+            (base, Direction::Up),
+            (base, Direction::Down),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let stack = ItemStack::new(16426 + slot as u16, 1);
+            sim.inventory.slots[0] = Some(stack);
+            use_on(&mut sim, pos, face);
+            assert!(sim.inventory.held().is_none());
+            let Some(Container::Statue { armor, .. }) = sim.world.container(base) else {
+                panic!()
+            };
+            assert_eq!(armor[slot], Some(stack));
+        }
+        sim.inventory.slots[0] = Some(ItemStack::new(STONE, 2));
+        use_on(&mut sim, base, Direction::North);
+        assert_eq!(sim.inventory.held(), Some(ItemStack::new(STONE, 1)));
+        sim.inventory.slots[0] = Some(ItemStack::new(DIRT, 1));
+        use_on(&mut sim, top, Direction::North);
+        assert_eq!(sim.inventory.slots[1], Some(ItemStack::new(STONE, 1)));
+        assert!(sim.inventory.held().is_none());
+        sim.player.crouched = true;
+        for n in 1..=9 {
+            use_on(&mut sim, top, Direction::North);
+            let Some(Container::Statue { pose, .. }) = sim.world.container(base) else {
+                panic!()
+            };
+            assert_eq!(pose, n % 9);
+        }
+        sim.player.crouched = false;
+        sim.player.set_creative(true);
+        mine(&mut sim, if break_top { top } else { base });
+        assert_eq!((sim.world.block(base), sim.world.block(top)), (AIR, AIR));
+        assert_eq!(
+            drops(&sim).iter().map(|s| s.id).collect::<Vec<_>>(),
+            [16426, 16427, 16428, 16429, DIRT]
+        );
+    }
     // PLACE-13/14: accumulate in the second cell only if the full cube is clear.
     for blocked in [false, true] {
         use crate::entities::{MobSpecies, WorldEntityKind};
