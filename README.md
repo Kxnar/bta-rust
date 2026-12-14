@@ -12,6 +12,7 @@ Open **BTA-Rust.exe** and click **Play**. Keep the file somewhere you can find i
 The first launch takes a little longer.
 
 You'll need your own copy of [Better than Adventure! 8.0.1](https://www.betterthanadventure.net/installation-guide/).
-Run it once in Prism Launcher. If you use a portable installation, click **Help** to choose your client file.
+Run it once in Prism Launcher. If BTA Rust can't find it, click **Help → Choose Prism folder**
+and select the folder containing your Prism instances. BTA Rust remembers your choice.
 
 Click **Update now** when a new version is available. Your worlds and settings stay in place.

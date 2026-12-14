@@ -1,6 +1,7 @@
 #![windows_subsystem = "windows"]
 
 mod game;
+mod prism;
 mod update;
 
 use gpui::{
@@ -17,7 +18,7 @@ use std::{
 
 const SITE: &str = "https://www.betterthanadventure.net/";
 const GUIDE: &str = "https://www.betterthanadventure.net/installation-guide/";
-const HELP: &str = "Run BTA 8.0.1 once in Prism Launcher, then click Play. If you use a portable copy, choose its 8.0.1 client file.";
+const HELP: &str = "Run BTA 8.0.1 once in Prism Launcher, then click Play. To use a different copy, choose the Prism folder that contains your instances.";
 const GREEN: u32 = 0x5aa938;
 const LIGHT: u32 = 0x86c553;
 const DARK: u32 = 0x376921;
@@ -234,16 +235,26 @@ impl Launcher {
             .items_center()
             .gap_5()
             .when(matches!(panel, Panel::Setup(_)), |d| {
-                d.child(link("Installation guide").on_click(|_, _, cx| cx.open_url(GUIDE)))
-                    .child(link("Choose file…").on_click(cx.listener(|ui, _, _, cx| {
-                        if let Some(p) = rfd::FileDialog::new()
-                            .set_title("Choose the BTA 8.0.1 client")
-                            .add_filter("BTA client", &["jar"])
-                            .pick_file()
+                d.child(
+                    link("Choose Prism folder…").on_click(cx.listener(|ui, _, _, cx| {
+                        if let Some(folder) = rfd::FileDialog::new()
+                            .set_title("Choose your Prism Launcher folder")
+                            .pick_folder()
                         {
-                            ui.play(Some(p), cx);
+                            ui.play(Some(folder), cx);
                         }
-                    })))
+                    })),
+                )
+                .child(link("Choose file…").on_click(cx.listener(|ui, _, _, cx| {
+                    if let Some(p) = rfd::FileDialog::new()
+                        .set_title("Choose the BTA 8.0.1 client")
+                        .add_filter("BTA client", &["jar"])
+                        .pick_file()
+                    {
+                        ui.play(Some(p), cx);
+                    }
+                })))
+                .child(link("Installation guide").on_click(|_, _, cx| cx.open_url(GUIDE)))
             })
             .when(matches!(panel, Panel::Update), |d| {
                 d.child(link("Download").on_click(|_, _, cx| cx.open_url(update::DOWNLOAD)))
@@ -268,7 +279,7 @@ impl Launcher {
             .bg(rgba(0x12101699))
             .child(
                 div()
-                    .w(px(510.))
+                    .w(px(570.))
                     .p_6()
                     .bg(rgb(0x29282a))
                     .border_t_4()
