@@ -473,7 +473,7 @@ impl GuiState {
                 (tr.translate("gui.main_menu.label.disclaimer.1"), 30.),
                 (tr.translate("gui.main_menu.label.disclaimer.2"), 20.),
                 (
-                    "Not an official BTA product. Not approved by the BTA devs.",
+                    "Not an official BTA product. Not associated with the BTA devs.",
                     10.,
                 ),
             ] {
