@@ -19,15 +19,53 @@ impl World {
         if missing.is_empty() {
             return Ok(());
         }
-        let load = |p| Self::prepare(self.storage.as_ref(), &self.generator, &self.blocks, p);
-        let mut chunks: Vec<_> = if missing.len() == 1 {
-            vec![load(*missing.first().unwrap())?]
-        } else {
-            missing
-                .into_par_iter()
-                .map(load)
-                .collect::<io::Result<_>>()?
-        };
+        if missing.len() == 1 {
+            let p = *missing.first().unwrap();
+            let (c, changed) =
+                Self::prepare(self.storage.as_ref(), &self.generator, &self.blocks, p)?;
+            self.insert_chunk(c, changed);
+            return Ok(());
+        }
+        for &p in &missing {
+            if p.x.checked_mul(16).is_none() || p.z.checked_mul(16).is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "chunk exceeds block coordinate range",
+                ));
+            }
+        }
+        let mut loaded_map = FxHashMap::default();
+        if let Some(storage) = self.storage.as_ref() {
+            let missing_vec: Vec<ChunkPos> = missing.iter().copied().collect();
+            for (p, c, no_height_map, relocated) in storage.load_chunks_batch(&missing_vec)? {
+                loaded_map.insert(p, (c, no_height_map, relocated));
+            }
+        }
+        let generator = &self.generator;
+        let block_table = &self.blocks;
+        let work: Vec<_> = missing
+            .into_iter()
+            .map(|p| {
+                let saved = loaded_map.remove(&p);
+                (p, saved)
+            })
+            .collect();
+        let mut chunks: Vec<(ChunkData, bool)> = work
+            .into_par_iter()
+            .map(|(p, saved)| {
+                if let Some((c, no_height_map, relocated)) = saved {
+                    Ok(Self::finish_saved(
+                        c,
+                        no_height_map,
+                        relocated,
+                        generator,
+                        block_table,
+                    ))
+                } else {
+                    Ok(Self::generate_new(generator, block_table, p))
+                }
+            })
+            .collect::<io::Result<_>>()?;
         chunks.sort_unstable_by_key(|(c, _)| (c.x_pos, c.z_pos));
         for (c, changed) in chunks {
             self.insert_chunk(c, changed);
@@ -54,6 +92,40 @@ impl World {
     ) -> io::Result<(ChunkData, bool)> {
         Self::prepare(storage, generator, block_table, pos)
     }
+    fn finish_saved(
+        mut c: ChunkData,
+        no_height_map: bool,
+        relocated: bool,
+        generator: &WorldGenerator,
+        block_table: &BlockTable,
+    ) -> (ChunkData, bool) {
+        if no_height_map {
+            recalc_height_and_sky_light(&mut c, block_table, generator.world_type.has_ceiling());
+        }
+        let repaired = import::repair_chunk(&mut c, generator);
+        let dirty = no_height_map || relocated || repaired;
+        if generator.world_type.streamed_population() {
+            return (c, dirty);
+        }
+        let populated = c.terrain_populated;
+        generator.decorate_with_table(&mut c, block_table);
+        // `insert_chunk` finishes a new population with the world's weather.
+        c.terrain_populated = populated;
+        (c, dirty || !populated)
+    }
+    fn generate_new(
+        generator: &WorldGenerator,
+        block_table: &BlockTable,
+        pos: ChunkPos,
+    ) -> (ChunkData, bool) {
+        if generator.world_type.streamed_population() {
+            return (generator.generate(pos.x, pos.z), true);
+        }
+        let mut c = generator.generate_unlit(pos.x, pos.z);
+        generator.decorate_with_table(&mut c, block_table);
+        c.terrain_populated = false;
+        (c, true)
+    }
     fn prepare(
         storage: Option<&WorldStorage>,
         generator: &WorldGenerator,
@@ -67,41 +139,17 @@ impl World {
             ));
         }
         if let Some(storage) = storage
-            && let Some((mut c, dirty)) = Self::load_saved(storage, generator, block_table, pos)?
+            && let Some((c, no_height_map, relocated)) = storage.load_chunk_checked(pos)?
         {
-            if generator.world_type.streamed_population() {
-                return Ok((c, dirty));
-            }
-            let populated = c.terrain_populated;
-            generator.decorate_with_table(&mut c, block_table);
-            // `insert_chunk` finishes a new population with the world's weather.
-            c.terrain_populated = populated;
-            return Ok((c, dirty || !populated));
+            return Ok(Self::finish_saved(
+                c,
+                no_height_map,
+                relocated,
+                generator,
+                block_table,
+            ));
         }
-        if generator.world_type.streamed_population() {
-            return Ok((generator.generate(pos.x, pos.z), true));
-        }
-        let mut c = generator.generate_unlit(pos.x, pos.z);
-        generator.decorate_with_table(&mut c, block_table);
-        c.terrain_populated = false;
-        Ok((c, true))
-    }
-    /// Read a saved chunk as `ChunkLoaderRegion` does, also reporting whether
-    /// its height and sky light had to be recalculated (SAVE-07).
-    fn load_saved(
-        storage: &WorldStorage,
-        generator: &WorldGenerator,
-        block_table: &BlockTable,
-        pos: ChunkPos,
-    ) -> io::Result<Option<(ChunkData, bool)>> {
-        let Some((mut c, no_height_map, relocated)) = storage.load_chunk_checked(pos)? else {
-            return Ok(None);
-        };
-        if no_height_map {
-            recalc_height_and_sky_light(&mut c, block_table, generator.world_type.has_ceiling());
-        }
-        let repaired = import::repair_chunk(&mut c, generator);
-        Ok(Some((c, no_height_map || relocated || repaired)))
+        Ok(Self::generate_new(generator, block_table, pos))
     }
     pub(crate) fn load_entities(&mut self, entities: &mut crate::entities::Entities) {
         if self.unloaded_entity_chunks.is_empty() {
@@ -281,40 +329,46 @@ impl World {
         &mut self,
         positions: impl IntoIterator<Item = ChunkPos>,
     ) -> io::Result<Vec<ChunkPos>> {
-        let mut present = Vec::new();
+        use rayon::prelude::*;
+        let mut requested = Vec::new();
+        let mut missing = Vec::new();
+        let mut seen_missing = FxHashSet::default();
         for p in positions {
-            if !self.chunks.contains_key(&p) {
-                let Some(storage) = self.storage.as_ref() else {
-                    continue;
-                };
-                let Some((mut c, mut dirty)) =
-                    Self::load_saved(storage, &self.generator, &self.blocks, p)?
-                else {
-                    continue;
-                };
-                if !self.generator.world_type.streamed_population() {
-                    let populated = c.terrain_populated;
-                    dirty |= !populated;
-                    self.generator.decorate_with_table(&mut c, &self.blocks);
-                    // `insert_chunk` finishes a new population with the world's weather.
-                    c.terrain_populated = populated;
-                }
+            requested.push(p);
+            if !self.chunks.contains_key(&p) && seen_missing.insert(p) {
+                missing.push(p);
+            }
+        }
+        if !missing.is_empty()
+            && let Some(storage) = self.storage.as_ref()
+        {
+            let loaded = storage.load_chunks_batch(&missing)?;
+            let generator = &self.generator;
+            let block_table = &self.blocks;
+            let mut prepared: Vec<(ChunkData, bool)> = if loaded.len() <= 1 {
+                loaded
+                    .into_iter()
+                    .map(|(_, c, no_hm, relocated)| {
+                        Self::finish_saved(c, no_hm, relocated, generator, block_table)
+                    })
+                    .collect()
+            } else {
+                loaded
+                    .into_par_iter()
+                    .map(|(_, c, no_hm, relocated)| {
+                        Self::finish_saved(c, no_hm, relocated, generator, block_table)
+                    })
+                    .collect()
+            };
+            prepared.sort_unstable_by_key(|(c, _)| (c.x_pos, c.z_pos));
+            for (c, dirty) in prepared {
                 self.insert_chunk(c, dirty);
             }
-            present.push(p);
         }
-        Ok(present)
-    }
-    /// Direct block reads inside one resident chunk (local x/z, absolute y).
-    pub(crate) fn chunk_reader(&self, p: ChunkPos) -> Option<impl Fn(i32, i32, i32) -> u16 + '_> {
-        let c = self.chunks.get(&p)?;
-        Some(move |x: i32, y: i32, z: i32| {
-            if (0..256).contains(&y) {
-                c.block(x as usize, y as usize, z as usize)
-            } else {
-                0
-            }
-        })
+        Ok(requested
+            .into_iter()
+            .filter(|p| self.chunks.contains_key(p))
+            .collect())
     }
     /// `TilePos.inBounds` for a loaded column.
     pub fn contains(&self, p: BlockPos) -> bool {

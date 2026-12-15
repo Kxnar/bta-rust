@@ -395,7 +395,7 @@ fn mesh_section_lit(
                 smooth_lighting,
                 item: false,
             }
-            .emit();
+            .emit(n.pos);
         }
         for dir in 0..7 {
             if options.greedy_meshing && dir < 6 {
@@ -465,7 +465,7 @@ pub(crate) fn item_vertices(
             smooth_lighting: false,
             item: true,
         }
-        .emit();
+        .emit(SectionPos::default());
     });
     mesh.custom_opaque.append(&mut mesh.custom_translucent);
     mesh.custom_opaque
@@ -991,6 +991,167 @@ mod tests {
             let assets = PreparedAssets::load(&cache).unwrap();
             let table = BlockTable::from_registry(&assets.registry);
             let mesh = |id, meta| model_fixture_mesh(&assets, &table, id, meta);
+            let fire_mesh = |x, y, z, support| {
+                let mut section = ChunkSection::new(0);
+                section.set_block(8, 8, 8, FIRE);
+                section.set_block(x, y, z, support);
+                let mut chunk = ChunkData::default();
+                chunk.sections[0] = Some(Box::new(section));
+                let mut world = World::new(0, WorldType::Empty);
+                world.insert_chunk(chunk, false);
+                let mesh = mesh_section(
+                    &world.snapshot_section_3x3(SectionPos::default()).unwrap(),
+                    &assets,
+                    &table,
+                    SeasonState::new(0),
+                    MeshOptions::default(),
+                );
+                let layer = u32::from(assets.atlas.layer("minecraft:block/fire"));
+                mesh.custom_opaque
+                    .into_iter()
+                    .chain(mesh.custom_translucent)
+                    .filter(|v| v.tex_layer == layer)
+                    .collect::<Vec<_>>()
+            };
+            let fire = fire_mesh(8, 7, 8, STONE);
+            assert_eq!(fire.len(), 8 * 6);
+            for axis in [0, 2] {
+                for (bottom, top) in [(0., 0.1), (1., 0.9), (0.7, 0.2), (0.3, 0.8)] {
+                    assert!(
+                        fire.as_chunks::<6>()
+                            .0
+                            .iter()
+                            .any(|face| face.iter().all(|v| {
+                                (v.pos[1] == 8. && v.pos[axis] == 8. + bottom)
+                                    || (v.pos[1] == 9.4 && v.pos[axis] == 8. + top)
+                            }))
+                    );
+                }
+            }
+            // Oak planks beside or above unsupported fire.
+            assert_eq!(fire_mesh(7, 8, 8, 50).len(), 6);
+            assert_eq!(fire_mesh(8, 9, 8, 50).len(), 12);
+            // BlockModelGenericPortal: the source flag must not affect either
+            // the dye or the orientation of the two template_portal faces.
+            use bta_core::chunk::{ChunkData, ChunkSection};
+            use bta_world::{World, WorldType};
+            for (meta, color, dimension) in [
+                (0, "purple", WorldType::OverworldDefault),
+                (8, "white", WorldType::Nether),
+                (168, "purple", WorldType::OverworldDefault),
+                (168, "purple", WorldType::Nether),
+                (232, "red", WorldType::Nether),
+            ] {
+                let layer = assets
+                    .atlas
+                    .layer(&format!("minecraft:block/portal_nether/{color}"));
+                assert!(
+                    assets
+                        .atlas
+                        .animations
+                        .iter()
+                        .any(|a| a.layer == layer && a.frame_count > 1)
+                );
+                for (source, axes) in [(0, &[2][..]), (1, &[0][..]), (1, &[0, 2][..])] {
+                    let mut section = ChunkSection::new(0);
+                    section.set_block(8, 8, 8, 830);
+                    section.set_meta(8, 8, 8, meta | source | 2);
+                    for &axis in axes {
+                        let (x, z, bit) = if axis == 2 { (9, 8, 0) } else { (8, 9, 1) };
+                        section.set_block(x, 8, z, 830);
+                        section.set_meta(x, 8, z, meta | bit);
+                    }
+                    let mut chunk = ChunkData::default();
+                    chunk.sections[0] = Some(Box::new(section));
+                    let mut world = World::new(0, dimension);
+                    world.insert_chunk(chunk, false);
+                    let surface = mesh_section(
+                        &world.snapshot_section_3x3(SectionPos::default()).unwrap(),
+                        &assets,
+                        &table,
+                        SeasonState::new(0),
+                        MeshOptions::default(),
+                    );
+                    let vertices = &surface.custom_translucent;
+                    assert_eq!(vertices.len(), 24 * axes.len(), "portal {meta} {axes:?}");
+                    assert!(vertices.iter().all(|v| v.tex_layer == u32::from(layer)));
+                    for &axis in axes {
+                        for plane in [8.375, 8.625] {
+                            let count = vertices.iter().filter(|v| v.pos[axis] == plane).count();
+                            assert_eq!(count, 12, "portal {meta} {axes:?} axis {axis}");
+                        }
+                    }
+                }
+            }
+            // Check actual front planes in both packed and rotated meshes.
+            for (id, flags, texture) in [
+                (660, 0, "furnace_stone/idle_front"),
+                (661, 0, "furnace_stone/active_front"),
+                (662, 0, "furnace_blast/idle_front"),
+                (663, 0, "furnace_blast/active_front"),
+                (561, 0, "activator/front"),
+                (561, 8, "activator/front_active"),
+            ] {
+                let layer = assets.atlas.layer(&format!("minecraft:block/{texture}"));
+                assert_ne!(layer, 0);
+                for dir in 2..=5 {
+                    let m = mesh(id, flags | dir);
+                    let axis = AXES[dir as usize][0];
+                    let plane = 8. + f32::from(dir & 1);
+                    assert!(
+                        m.quads
+                            .iter()
+                            .chain(&m.cutout_quads)
+                            .map(|q| q.unpack())
+                            .any(|q| q.direction == dir && q.layer == layer)
+                            || m.custom_opaque
+                                .iter()
+                                .filter(|v| v.tex_layer == u32::from(layer) && v.pos[axis] == plane)
+                                .count()
+                                == 6,
+                        "{texture} direction {dir}"
+                    );
+                }
+            }
+            // In the source model U increases towards the pillow (+X).
+            for (dir, axis, sign) in [(0, 2, 1.), (1, 0, -1.), (2, 2, -1.), (3, 0, 1.)] {
+                for (flags, half) in [(0, "foot"), (8, "head"), (12, "head")] {
+                    let m = mesh(610, flags | dir);
+                    let layer = assets
+                        .atlas
+                        .layer(&format!("minecraft:block/bed/{half}_top"));
+                    let top = m
+                        .custom_opaque
+                        .iter()
+                        .filter(|v| v.tex_layer == u32::from(layer));
+                    if dir == 3 {
+                        assert!(
+                            m.quads
+                                .iter()
+                                .chain(&m.cutout_quads)
+                                .any(|q| q.unpack().layer == layer)
+                                || top.clone().count() == 6
+                        );
+                    } else {
+                        assert_eq!(top.clone().count(), 6);
+                    }
+                    for v in top {
+                        assert_eq!(v.pos[axis] - 8.5, sign * (v.uv[0] - 0.5));
+                    }
+                }
+            }
+            for (id, meta, turns, lock) in [
+                (1040, 1, [1, 0, 0], false),
+                (1041, 2, [0, 1, 3], false),
+                (550, 8, [1, 1, 0], false),
+                (550, 11, [1, 3, 0], false),
+                (160, 2, [0, 3, 0], true),
+                (171, 0xab, [2, 1, 0], true),
+            ] {
+                let visual = assets.visuals.get(id, meta);
+                assert_eq!(visual.attached_rotation(meta), Some((turns, lock)));
+            }
+            assert!(mesh(550, 8).custom_opaque.len() > mesh(550, 9).custom_opaque.len());
             // BlockLogicChest encodes N/E/S/W in bits 0..1 and the half in 2..3.
             for (half, front, back, top) in [
                 (4, "left_front", "right_back", "top_right"),

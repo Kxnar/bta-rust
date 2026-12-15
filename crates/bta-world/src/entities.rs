@@ -64,6 +64,8 @@ pub struct EntityRenderState<K = EntityKind> {
     pub head_yaw: f32,
     pub head_pitch: f32,
     pub hurt_ticks: u8,
+    /// Current bounding width and height for EntityRenderer.renderFire.
+    pub fire_size: Option<[f32; 2]>,
     /// Native DeathTime, sampled at the frame fraction for the fall pose.
     pub death_time: f32,
     /// Native entity visibility radius at 100% render distance.
@@ -97,6 +99,26 @@ fn mob_movement_scale(world: &World, position: DVec3, grounded: bool) -> f32 {
     }
 }
 
+// MobPathfinder sets moveForward from moveSpeed. Mob.onLivingUpdate damps
+// that input before moveEntityWithHeading applies ground or air acceleration.
+fn hostile_acceleration(
+    world: &World,
+    position: DVec3,
+    grounded: bool,
+    species: MobSpecies,
+    had_target: bool,
+) -> f64 {
+    use MobSpecies::*;
+    let input = match species {
+        ZombiePigman if had_target => 0.95,
+        Zombie | ArmoredZombie | Giant | Snowman | ZombiePigman => 0.5,
+        Spider | Scorpion => 0.8,
+        _ => 0.7,
+    };
+    let speed = mob_acceleration(world, position, grounded, 0.1) as f32;
+    f64::from((input * 0.98_f32) * speed)
+}
+
 fn mob_acceleration(world: &World, position: DVec3, grounded: bool, speed: f32) -> f64 {
     if grounded
         && !world
@@ -126,6 +148,7 @@ impl<K> EntityRenderState<K> {
             head_yaw: self.head_yaw,
             head_pitch: self.head_pitch,
             hurt_ticks: self.hurt_ticks,
+            fire_size: self.fire_size,
             death_time: self.death_time,
             render_radius: self.render_radius,
             skin_variant: self.skin_variant,
@@ -518,7 +541,11 @@ impl Entities {
         partial: f32,
     ) -> impl Iterator<Item = (EntityRenderState, &Compound)> + '_ {
         self.list.iter().map(move |e| {
-            let mut pose = e.sample_with_radius(partial, e.bounds(), 1.);
+            let mob = match e.state.kind {
+                EntityKind::Passive(k) => Some(k.into()),
+                EntityKind::Dropped(_) => None,
+            };
+            let mut pose = e.sample_with_radius(partial, e.bounds(), 1., mob);
             if matches!(e.state.kind, EntityKind::Dropped(_)) {
                 pose.fade_alpha = despawn_fade_alpha(e.age, e.lifetime, partial.clamp(0., 1.));
             }
@@ -531,7 +558,7 @@ impl Entities {
     ) -> impl Iterator<Item = EntityRenderState<HostileKind>> + '_ {
         self.hostiles
             .iter()
-            .map(move |e| e.sample_with_radius(partial, e.bounds(), 1.))
+            .map(move |e| e.sample_with_radius(partial, e.bounds(), 1., Some(e.state.kind.into())))
     }
     pub fn render_states(&self) -> impl Iterator<Item = &EntityRenderState> {
         self.list.iter().map(|e| &e.state)
@@ -788,8 +815,15 @@ impl<K: Clone> Entity<K> {
         partial: f32,
         bounds: Aabb,
         view_scale: f32,
+        mob: Option<MobSpecies>,
     ) -> EntityRenderState<K> {
         let mut pose = self.interpolated(partial);
+        if mob.is_some_and(|species| self.burning(species)) {
+            pose.fire_size = Some([
+                (bounds.max_x - bounds.min_x) as f32,
+                (bounds.max_y - bounds.min_y) as f32,
+            ]);
+        }
         let span =
             bounds.max_x - bounds.min_x + bounds.max_y - bounds.min_y + bounds.max_z - bounds.min_z;
         pose.render_radius = (span / 3.) as f32 * 64. * view_scale;
@@ -909,6 +943,7 @@ impl<K> Entity<K> {
                 head_yaw: 0.,
                 head_pitch: 0.,
                 hurt_ticks: 0,
+                fire_size: None,
                 death_time: 0.,
                 render_radius: 64.,
                 skin_variant: 0,
@@ -999,13 +1034,14 @@ impl<K> Entity<K> {
         }
         self.wander = self.wander.saturating_sub(1);
     }
-    pub(crate) fn wander_step(&mut self, world: &World) {
+    fn wander_step(&mut self, world: &World, species: MobSpecies) {
         self.update_wander();
-        self.apply_wander(mob_acceleration(
+        self.apply_wander(hostile_acceleration(
             world,
             self.state.position,
             self.grounded,
-            0.065,
+            species,
+            false,
         ));
     }
     fn apply_wander(&mut self, accel: f64) {
@@ -1569,6 +1605,48 @@ mod motion_tests {
             let pos = DVec3::new(5.5, 7., 5.5);
             let ground = crate::BlockPos::from_coords([5.5, 6., 5.5]);
             world.set_block(ground, crate::ids::STONE, 0);
+            world.difficulty = 2;
+            // Pinned Mob.moveEntityWithHeading, from horizontal rest on stone.
+            // Integer X aligns the pursuit path with +Z for all 20 ticks.
+            use MobSpecies::*;
+            for (species, first, distance) in [
+                (Zombie, 0.049000009894, 2.028790993141),
+                (Skeleton, 0.068600013852, 2.840307390397),
+                (Creeper, 0.068600013852, 2.840307390397),
+            ] {
+                let pos = DVec3::new(6., 7., 5.);
+                let mut mobs = Entities::default();
+                mobs.spawn_extended(WorldEntityKind::Mob(species), pos, -DVec3::Y * 0.0784);
+                mobs.hostiles[0].grounded = true;
+                mobs.hostiles[0].state.yaw = 0.;
+                let mut player = crate::Player::new(pos + DVec3::Z * 9.);
+                for tick in 1..=20 {
+                    mobs.update_hostiles(&world, &mut player, tick, 0);
+                    let e = &mut mobs.hostiles[0];
+                    e.advance(&world, e.bounds(), true, false);
+                    if tick == 1 || tick == 20 {
+                        let expected = if tick == 1 { first } else { distance };
+                        assert!(
+                            (e.state.position.z - pos.z - expected).abs() < 1e-9,
+                            "{species:?}"
+                        );
+                    }
+                }
+            }
+            for (species, target, ground_step, air_step) in [
+                (ArmoredZombie, false, 0.049000009894, 0.009800000116),
+                (Giant, false, 0.049000009894, 0.009800000116),
+                (Snowman, false, 0.049000009894, 0.009800000116),
+                (ZombiePigman, false, 0.049000009894, 0.009800000116),
+                (ZombiePigman, true, 0.093100011349, 0.018619999290),
+                (Spider, true, 0.078400015831, 0.015680000186),
+                (Scorpion, true, 0.078400015831, 0.015680000186),
+            ] {
+                for (grounded, step) in [(true, ground_step), (false, air_step)] {
+                    let a = hostile_acceleration(&world, pos, grounded, species, target);
+                    assert!((a - step).abs() < 1e-9, "{species:?} grounded={grounded}");
+                }
+            }
             let stone = mob_acceleration(&world, pos, true, 0.065);
             let stone_drag = mob_movement_scale(&world, pos, true);
             world.set_block(ground, crate::ids::ICE, 0);

@@ -382,7 +382,7 @@ fn armor_and_grid(
             st,
             ctx,
             sim,
-            SlotRef::Armor(3 - k),
+            SlotRef::Armor(k),
             gx + ax,
             gy + ay + k as f32 * 18.0,
         ));
@@ -412,7 +412,7 @@ fn armor_outlines(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim, gx: f32, gy:
     ];
     let [ax, ay] = layout::ARMOR;
     for (k, rel) in OUTLINES.iter().enumerate() {
-        if sim.player.armor[3 - k].is_some() {
+        if sim.player.armor[k].is_some() {
             continue;
         }
         if let Some(sprite) = sheets::pixel_sprite(ctx.assets, rel) {

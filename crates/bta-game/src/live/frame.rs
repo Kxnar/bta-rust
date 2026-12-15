@@ -259,6 +259,7 @@ impl LiveApp {
                     e.third_person_player = e.preview_player.clone();
                 }
             }
+            effects::apply_player_look(e, s.yaw, s.pitch);
             extra = Some(sample);
         }
         let debug = {
@@ -304,7 +305,8 @@ impl LiveApp {
         } else {
             self.launcher.config.font_choice()
         });
-        let icon = |id, meta| renderer.item_stack_icon_layer(id, meta);
+        let icon_world = self.session.as_ref().map(|s| &s.sim.world);
+        let icon = |id, meta| renderer.item_stack_icon_in_world(id, meta, icon_world);
         let measure = |t: &str| renderer.measure_text(t, 1.0);
         let shift =
             self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight);

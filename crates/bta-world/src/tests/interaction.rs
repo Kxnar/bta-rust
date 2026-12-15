@@ -23,25 +23,48 @@ fn slot_use_buckets_food_and_picking() {
     {
         use crate::bucket::BucketContent;
 
-        let mut sim = Sim::new(flat()).unwrap();
-        sim.player.position = DVec3::new(3.5, 7., 3.5);
-        let source = p(3, 8, 5);
-        sim.world.set_block(p(3, 8, 6), STONE, 0);
-        sim.world.set_block(source, FLUID_ACID_STILL, 0);
-        sim.inventory.slots[0] = Some(ItemStack::new(BUCKET_STEEL, 1));
         let right_click = InputFrame {
             use_pressed: true,
             ..Default::default()
         };
-        sim.step(right_click.clone()).unwrap();
-        assert_eq!(sim.world.block(source), AIR);
-        assert_eq!(
-            sim.inventory.held().unwrap().bucket_contents(),
-            Some((BucketContent::Acid, 1))
-        );
-        sim.step(right_click).unwrap();
-        assert_eq!(sim.world.block(source), FLUID_ACID_FLOWING);
-        assert_eq!(sim.inventory.held().unwrap().bucket_contents(), None);
+        for (kind, still, flowing) in [
+            (BucketContent::Water, FLUID_WATER_STILL, FLUID_WATER_FLOWING),
+            (BucketContent::Lava, FLUID_LAVA_STILL, FLUID_LAVA_FLOWING),
+            (BucketContent::Acid, FLUID_ACID_STILL, FLUID_ACID_FLOWING),
+        ] {
+            for (id, capacity) in [(BUCKET_IRON, 1), (BUCKET_STEEL, 3)] {
+                let mut sim = Sim::new(flat()).unwrap();
+                let source = p(3, 8, 5);
+                sim.world.set_block(p(3, 8, 6), STONE, 0);
+                let empty = ItemStack::new(id, 1);
+                for n in 1..=capacity {
+                    sim.player.position = DVec3::new(3.5, 7., 3.5);
+                    sim.player.velocity = DVec3::ZERO;
+                    sim.world.set_block(source, still, 0);
+                    let before = empty.filled_bucket(kind.key(), n - 1).unwrap_or(empty);
+                    sim.inventory.slots[0] = Some(before);
+                    sim.step(right_click.clone()).unwrap();
+                    assert_eq!(sim.world.block(source), AIR);
+                    assert_eq!(sim.inventory.held(), empty.filled_bucket(kind.key(), n));
+                    sim.step(right_click.clone()).unwrap();
+                    assert_eq!(sim.world.block(source), flowing);
+                    assert_eq!(sim.inventory.held(), Some(before));
+                }
+            }
+        }
+        let mut sim = Sim::new(flat()).unwrap();
+        for (id, capacity) in [(BUCKET_IRON, 1), (BUCKET_STEEL, 3)] {
+            for kind in [BucketContent::Milk, BucketContent::IceCream] {
+                let empty = ItemStack::new(id, 1);
+                sim.inventory.slots[0] = empty.filled_bucket(kind.key(), capacity);
+                for remaining in (0..capacity).rev() {
+                    sim.player.health = 10;
+                    sim.step(right_click.clone()).unwrap();
+                    let expected = empty.filled_bucket(kind.key(), remaining).unwrap_or(empty);
+                    assert_eq!(sim.inventory.held(), Some(expected));
+                }
+            }
+        }
     }
     {
         let mut sim = Sim::new(flat()).unwrap();
@@ -225,6 +248,32 @@ fn pick_block_and_creative_copy() {
 
 #[test]
 fn mining_tools_drops_and_progress() {
+    {
+        let mut sim = Sim::new(flat()).unwrap();
+        sim.player.position = DVec3::new(3.5, 7., 3.5);
+        sim.inventory.slots[0] = None;
+        let fire = p(3, 8, 5);
+        let support = fire.offset(Direction::Down);
+        sim.world.set_block(support, STONE, 0);
+        sim.world.set_block(fire, FIRE, 0);
+        let events = sim
+            .step(InputFrame {
+                attack_held: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(events.contains(&SimEvent::BlockBroken {
+            pos: fire,
+            id: FIRE
+        }));
+        assert_eq!(sim.world.block(fire), AIR);
+        assert_eq!(sim.world.block(support), STONE);
+        assert!(
+            !sim.entities
+                .render_states()
+                .any(|e| matches!(e.kind, EntityKind::Dropped(_)))
+        );
+    }
     {
         for (tool, opened) in [(None, true), (Some(TOOL_PICKAXE_IRON), false)] {
             let mut sim = Sim::new(flat()).unwrap();

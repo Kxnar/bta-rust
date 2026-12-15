@@ -2,6 +2,54 @@
 
 use super::*;
 
+/// EntityRenderer.postRender checks fire independently of shadow distance and settings.
+pub(super) fn mob_fire(out: &mut Vec<OverlayVertex>, ctx: &FrameCtx<'_>) {
+    for e in &ctx.frame.world.entities {
+        let Some([width, height]) = e.fire_size else {
+            continue;
+        };
+        let layer = ctx.assets.atlas.layer("minecraft:block/fire");
+        let forward = ctx.frame.camera.forward;
+        let z = Vec3::new(forward.x, 0., forward.z).normalize_or_zero();
+        let x = Vec3::Y.cross(z);
+        // EntityRenderer.renderFire rotates by -viewLerpYaw and scales the whole
+        // stack by width * 1.4. The loop still counts down the unscaled height.
+        let scale = width * 1.4;
+        let base = e.position.as_vec3() + z * (scale * (-0.3 + height.trunc() * 0.02));
+        let mut remaining = height;
+        let mut half = 0.5;
+        let mut rise = 0.;
+        let mut depth = 0.;
+        let mut sheet = 0;
+        while remaining > 0. {
+            let point = |u, v| base + (x * u + Vec3::Y * v + z * depth) * scale;
+            let (u, v) = if sheet / 2 % 2 == 0 {
+                (0., 1.)
+            } else {
+                (1., 0.)
+            };
+            push_quad(
+                out,
+                [
+                    point(half, rise),
+                    point(-half, rise),
+                    point(-half, rise + 1.4),
+                    point(half, rise + 1.4),
+                ],
+                [[u, 1.], [v, 1.], [v, 0.], [u, 0.]],
+                [255; 4],
+                layer.into(),
+                flags::lit(0xff),
+            );
+            remaining -= 0.45;
+            rise += 0.45;
+            half *= 0.9;
+            depth += 0.03;
+            sheet += 1;
+        }
+    }
+}
+
 /// Statue shadows cover only the cube directly below the statue.
 pub(super) fn statue_shadows(
     out: &mut Vec<OverlayVertex>,

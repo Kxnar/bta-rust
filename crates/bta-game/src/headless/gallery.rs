@@ -547,7 +547,8 @@ pub(crate) fn render(
         gui.refresh_worlds(sample_worlds(), vec![]);
         gui.worlds.selected = Some(0);
         let mut cfg = GameConfig::default();
-        let icon = |id, meta| r.item_stack_icon_layer(id, meta);
+        let icon_world = s.with_sim.then_some(&sim.world);
+        let icon = |id, meta| r.item_stack_icon_in_world(id, meta, icon_world);
         let measure = |t: &str| r.measure_text(t, 1.0);
         let input = UiInput {
             mouse: [s.mouse[0] * scale + 1.0, s.mouse[1] * scale + 1.0],

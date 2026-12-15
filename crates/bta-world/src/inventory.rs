@@ -969,7 +969,7 @@ pub(crate) fn world_break_drops(
             let count = rng.next_int_bounded(3) as u16;
             (count > 0).then(|| ItemStack::new(16408, count))
         }
-        AIR | 323..=324 | FIRE | 633..=634 | LAYER_SNOW | 830..=831 => None,
+        AIR | 323..=324 | LAYER_SNOW | 830..=831 => None,
         472 => Some(ItemStack::with_meta(
             block_item(reg, block),
             1,
@@ -1026,6 +1026,7 @@ pub(crate) fn block_drop(
     let mut count = 1;
     let mut meta = 0;
     let id = match block {
+        FIRE | FIRE_COLD | FIRE_SULFURIC => return None,
         SUGARCANE => SUGARCANE_ITEM,
         TALLGRASS | TALLGRASS_FERN => {
             if !silk_touch {

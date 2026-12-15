@@ -542,11 +542,8 @@ fn held_in_third_person(
     else {
         return;
     };
-    let display = equipment_display(assets, id, i16::from(world.held_item_meta), left_handed);
-    let layer = atlas
-        .stack_layers
-        .get(&(id, i16::from(world.held_item_meta)))
-        .or_else(|| atlas.item_layers.get(&id));
+    let display = equipment_display(assets, id, world.held_item_meta, left_handed);
+    let layer = atlas.stack_layer(id, world.held_item_meta, world.source);
     item(
         cache,
         out,
@@ -554,8 +551,8 @@ fn held_in_third_person(
         atlas,
         ItemDraw {
             id: Some(id),
-            layer: layer.copied().unwrap_or(0),
-            meta: world.held_item_meta,
+            layer: layer.unwrap_or(0),
+            meta: world.held_item_meta as u8,
             base: hand * display,
             light,
             hand: false,
@@ -712,10 +709,7 @@ pub(crate) fn build(
                 * Mat4::from_rotation_y(angle)
                 * Mat4::from_scale(Vec3::splat(scale));
             let layer = atlas
-                .stack_layers
-                .get(&(stack.id, stack.meta))
-                .or_else(|| atlas.item_layers.get(&stack.id))
-                .copied()
+                .stack_layer(stack.id, stack.meta, world.source)
                 .unwrap_or(0);
             let copies = match stack.count {
                 0..=1 => 1,
@@ -855,10 +849,7 @@ pub(crate) fn build(
             continue;
         };
         let layer = atlas
-            .stack_layers
-            .get(&(stack.id, stack.meta))
-            .or_else(|| atlas.item_layers.get(&stack.id))
-            .copied()
+            .stack_layer(stack.id, stack.meta, world.source)
             .unwrap_or(0);
         item(
             cache,
@@ -884,6 +875,7 @@ pub(crate) fn build(
     let mut flashes = Vec::new();
     block_entities(cache, out, &mut flashes, ctx, sample_light);
     bobbers_and_cannonballs(out, ctx, sample_light);
+    world::mob_fire(out, ctx);
     // Canvas and alpha-tested frames both write depth before translucent water.
     paintings(out, ctx, atlas, sample_light);
     blocks::basket_fills(out, effects, assets, |pos| {

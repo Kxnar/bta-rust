@@ -332,27 +332,6 @@ impl LiveApp {
         let Some(s) = &mut self.session else {
             return Ok(());
         };
-        // Nether portals: the simulation charges `timeInPortal` (instantly in
-        // Creative) and requests `Minecraft.usePortal` once it reaches 1.
-        if s.sim.portal_travel_requested() {
-            let pitch = s.fx.portal_sound_pitch();
-            self.audio
-                .play_sound("portal.travel", SoundCategory::World, 1.0, pitch);
-            match travel(s) {
-                Ok(()) => {
-                    if let Some(r) = &mut self.renderer {
-                        r.clear_world()?;
-                    }
-                    self.audio.stop_music();
-                }
-                Err(e) => self.gui.chat_line(format!("§cPortal travel failed: {e:#}")),
-            }
-        }
-        // Achievements and statistics the simulation recorded this tick.
-        self.gui.achievements.collect_sim_progress(&mut s.sim);
-        if s.sim.ticks.is_multiple_of(20) {
-            self.gui.achievements.stats.clone_from(s.sim.stats());
-        }
         let eye = s.sim.player.eye();
         let listener = eye.as_vec3().to_array();
         self.audio.set_listener_position(listener);
@@ -496,6 +475,32 @@ impl LiveApp {
             self.audio
                 .play_sound_at(key, SoundCategory::World, center(pos), listener, 1.0, 1.0);
         }
+        // Drain the departure tick against its own listener before usePortal
+        // blocks on saving and loading. changeWorld stops music and records,
+        // leaving both non-positional portal effects playing through the load.
+        if s.sim.portal_travel_requested() {
+            self.audio.stop_music();
+            let result = s.sim.use_portal();
+            // Exit search can fail after the simulation has switched worlds.
+            // Never let the old streamer's chunks enter the new dimension.
+            if s.sim.dimension != s.dimension {
+                enter_dimension(s)?;
+                let arrival = s.sim.player.eye().as_vec3().to_array();
+                self.audio.set_listener_position(arrival);
+                self.audio.set_camera_position(arrival);
+                if let Some(r) = &mut self.renderer {
+                    r.clear_world()?;
+                }
+            }
+            if let Err(e) = result {
+                self.gui.chat_line(format!("§cPortal travel failed: {e:#}"));
+            }
+        }
+        // Achievements and statistics the simulation recorded this tick.
+        self.gui.achievements.collect_sim_progress(&mut s.sim);
+        if s.sim.ticks.is_multiple_of(20) {
+            self.gui.achievements.stats.clone_from(s.sim.stats());
+        }
         if s.sim.dimension != s.dimension {
             s.dimension = s.sim.dimension;
         }
@@ -572,12 +577,7 @@ impl LiveApp {
     }
 }
 
-/// Move the session through the portal (`Minecraft.usePortal`) and restart streaming.
-fn travel(s: &mut Session) -> Result<()> {
-    s.sim.use_portal()?;
-    enter_dimension(s)
-}
-
+/// Restart streaming after the simulation has switched dimensions.
 pub(super) fn enter_dimension(s: &mut Session) -> Result<()> {
     s.dimension = s.sim.dimension;
     s.prev_pos = s.sim.player.position;

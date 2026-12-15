@@ -201,6 +201,17 @@ impl Sim {
     /// its current dimension. The caller may adjust the scaled position to the
     /// exit portal before passing it here.
     pub fn travel_to(&mut self, destination: portal::PortalDestination) -> io::Result<()> {
+        self.switch_dimension(destination, true)?;
+        self.save_dirty_chunks()
+    }
+
+    /// Portal travel resolves the exit before loading the arrival chunk and
+    /// checkpointing the destination. Direct travel already knows the exit.
+    pub(super) fn switch_dimension(
+        &mut self,
+        destination: portal::PortalDestination,
+        ensure_arrival_chunk: bool,
+    ) -> io::Result<()> {
         let dimension = if destination.dimension == -1 {
             1
         } else {
@@ -216,6 +227,8 @@ impl Sim {
         }
         self.dismount();
         self.wake_up();
+        // Complete checkpoint of the departed dimension before touching the
+        // destination so any failure in the destination leaves the save intact.
         self.save_dirty_chunks()?;
         let storage = self
             .world
@@ -226,7 +239,9 @@ impl Sim {
         let mut world = World::from_storage(storage)?;
         world.async_eviction = self.world.async_eviction;
         world.set_block_table(self.world.blocks.clone());
-        world.ensure_chunk(column(destination.position))?;
+        if ensure_arrival_chunk {
+            world.ensure_chunk(column(destination.position))?;
+        }
         let kind = world.generator.world_type;
         let mut weather = WeatherManager::new(kind);
         weather.restore(&world.storage.as_ref().unwrap().dimension.weather);
@@ -254,6 +269,6 @@ impl Sim {
         self.falling_spawns.clear();
         self.mining = None;
         self.screen = None;
-        self.save_dirty_chunks()
+        Ok(())
     }
 }

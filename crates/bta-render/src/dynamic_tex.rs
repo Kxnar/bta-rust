@@ -44,7 +44,9 @@ impl StockTexture {
                         *angle -= std::f64::consts::TAU;
                     }
                 }
-                trommel_frame(&images.0, &images.1, *angle)
+                let mut out = images.0;
+                rotate_dial(&mut out, W, W, &images.1, W, *angle);
+                out
             }
         }
     }
@@ -73,26 +75,107 @@ fn firefly_frame(source: &Tile, tick: u64) -> Tile {
     out
 }
 
-fn trommel_frame(background: &Tile, dial: &Tile, angle: f64) -> Tile {
-    let mut out = *background;
+/// DynamicTextureRotating replaces only the magenta mask, retaining its shading.
+fn rotate_dial(out: &mut [u8], width: usize, height: usize, dial: &[u8], side: usize, angle: f64) {
     let (sin, cos) = angle.sin_cos();
     for (i, pixel) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
         let [red, green, blue, _] = *pixel;
         if red == 0 || red != blue || green != 0 {
             continue;
         }
-        let x = 0.5 - (i % W) as f64 / (W - 1) as f64;
-        let y = (i / W) as f64 / (W - 1) as f64 - 0.5;
-        let sample = |axis| ((axis + 0.5) * W as f64) as usize;
-        let col = sample(x * cos + y * sin).min(W - 1);
-        let row = sample(y * cos - x * sin).min(W - 1);
-        let texel = &dial[(row * W + col) * 4..][..4];
+        let x = 0.5 - (i % width) as f64 / (width - 1) as f64;
+        let y = (i / width) as f64 / (height - 1) as f64 - 0.5;
+        let sample = |axis| (((axis + 0.5) * side as f64) as usize).min(side - 1);
+        let col = sample(x * cos + y * sin);
+        let row = sample(y * cos - x * sin);
+        let texel = &dial[(row * side + col) * 4..][..4];
         for c in 0..3 {
             pixel[c] = ((u16::from(texel[c]) * u16::from(red)) >> 8) as u8;
         }
         pixel[3] = texel[3];
     }
-    out
+}
+
+pub(crate) struct Clock {
+    pub(crate) layer: u16,
+    face: bta_assets::RgbaImage,
+    dial: bta_assets::RgbaImage,
+    pixels: Vec<u8>,
+    angle: f64,
+    delta: f64,
+    tick: Option<u64>,
+    random: bta_core::rng::JavaRandom,
+}
+
+impl Clock {
+    pub(crate) fn load(assets: &bta_assets::PreparedAssets, layer: u16) -> anyhow::Result<Self> {
+        let face = assets.load_texture("item/tool_clock.png")?;
+        let dial = assets.load_texture("misc/dial.png")?;
+        anyhow::ensure!(dial.width == dial.height, "clock dial must be square");
+        Ok(Self {
+            layer,
+            pixels: face.rgba.clone(),
+            face,
+            dial,
+            angle: 0.,
+            delta: 0.,
+            tick: None,
+            random: bta_core::rng::JavaRandom::new(
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos() as i64,
+            ),
+        })
+    }
+
+    fn step(&mut self, target: f64) {
+        // Java wraps using float constants, but integrates the motion in doubles.
+        let pi = f64::from(std::f32::consts::PI);
+        let mut error = target - self.angle;
+        while error < -pi {
+            error += 2. * pi;
+        }
+        while error >= pi {
+            error -= 2. * pi;
+        }
+        self.delta = (self.delta + error.clamp(-1., 1.) * 0.1) * 0.8;
+        self.angle += self.delta;
+    }
+
+    pub(crate) fn update(&mut self, tick: u64, world: &crate::FrameWorld<'_>) -> Option<&[u8]> {
+        let steps = match self.tick.replace(tick) {
+            Some(last) if last == tick => return None,
+            Some(last) if last < tick && tick - last <= MAX_STEPS_PER_UPDATE => tick - last,
+            _ => 1,
+        };
+        for back in (0..steps).rev() {
+            let target = world.source.map_or(0., |source| {
+                let kind = source.generator.world_type;
+                if kind.is_nether() {
+                    return self.random.next_double() * std::f64::consts::TAU;
+                }
+                let mut season = world.season;
+                season.time = season.time.wrapping_sub(back as i64);
+                -f64::from(kind.celestial_angle(&season, 1.)) * std::f64::consts::TAU
+            });
+            self.step(target);
+        }
+        Some(self.render())
+    }
+
+    fn render(&mut self) -> &[u8] {
+        self.pixels.copy_from_slice(&self.face.rgba);
+        rotate_dial(
+            &mut self.pixels,
+            self.face.width as usize,
+            self.face.height as usize,
+            &self.dial.rgba,
+            self.dial.width as usize,
+            self.angle,
+        );
+        &self.pixels
+    }
 }
 
 /// Deterministic stand-in for `java.lang.Math.random()`.
@@ -864,6 +947,19 @@ mod tests {
 
     #[test]
     fn stock_and_procedural_animations() {
+        // Exercise the clock mask even without a prepared asset cache.
+        let dial = [
+            10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120, 130, 140, 150, 160,
+        ];
+        for (angle, expected) in [
+            (0., [25, 30, 35, 80]),
+            (std::f64::consts::PI, [45, 50, 55, 120]),
+        ] {
+            let mut face = [128, 0, 128, 255, 1, 2, 3, 255, 0, 0, 0, 0, 0, 0, 0, 0];
+            rotate_dial(&mut face, 2, 2, &dial, 2, angle);
+            assert_eq!(face[..4], expected);
+            assert_eq!(face[4..8], [1, 2, 3, 255]);
+        }
         {
             let mut out = [0u8; AREA * 4];
             let mut run = |mut sim: Sim| {
@@ -898,6 +994,35 @@ mod tests {
                 return;
             };
             let assets = bta_assets::PreparedAssets::load(&cache).unwrap();
+            // Arrays.hashCode of pinned DynamicTextureClock.update() RGBA after
+            // 6 and 100 updates at each successive Overworld time (seed 12345).
+            let mut clock = Clock::load(&assets, 1).unwrap();
+            let source = bta_world::World::new(12345, bta_world::WorldType::OverworldDefault);
+            let mut world = crate::FrameWorld {
+                source: Some(&source),
+                ..Default::default()
+            };
+            let mut tick = 0;
+            for (time, moving, settled) in [
+                (6000, -1456737334, -1456737334),
+                (12300, 821353019, 518546094),
+                (18000, 587841224, 903779128),
+                (24000, -1697729643, -695196038),
+                (30000, 1732692463, -1456737334),
+            ] {
+                world.season.time = time;
+                for step in 1..=100 {
+                    tick += 1;
+                    let pixels = clock.update(tick, &world).unwrap();
+                    if step == 6 || step == 100 {
+                        let hash = pixels.iter().fold(1i32, |h, &b| {
+                            h.wrapping_mul(31).wrapping_add(i32::from(b as i8))
+                        });
+                        assert_eq!(hash, if step == 6 { moving } else { settled });
+                        assert!(clock.update(tick, &world).is_none());
+                    }
+                }
+            }
             let atlas = &assets.atlas;
             let mut fluids = DynamicTextures::new(atlas, &[], true, true);
             fluids.advance_to(0);

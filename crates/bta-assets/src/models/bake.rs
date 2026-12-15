@@ -195,7 +195,13 @@ pub struct BlockVisual {
 enum Attachment {
     #[default]
     Static,
+    Portal,
     Axis,
+    Bed,
+    Furnace,
+    Matcher,
+    Spikes,
+    Stairs,
     Door,
     Trapdoor,
     FenceGate,
@@ -217,10 +223,17 @@ impl Attachment {
     fn from_dispatcher(class: &str) -> Self {
         match class.rsplit('.').next().unwrap_or(class) {
             "BlockModelGenericLever" => Self::Lever,
+            "BlockModelGenericPortal" => Self::Portal,
             "BlockModelGenericButton" | "BlockModelGenericButtonPainted" => Self::Button,
             "BlockModelGenericRepeater" => Self::Repeater,
             "BlockModelGenericTimer" => Self::Timer,
             "BlockModelGenericAxis" => Self::Axis,
+            "BlockModelGenericBed" => Self::Bed,
+            "BlockModelGenericFurnace" => Self::Furnace,
+            "BlockModelGenericMatcher" => Self::Matcher,
+            "BlockModelGenericSpikes" => Self::Spikes,
+            "BlockModelGenericStairs" | "BlockModelGenericStairsPainted" => Self::Stairs,
+            "BlockModelGenericActivator" => Self::VeryRotatable,
             "BlockModelGenericDoor" | "BlockModelGenericDoorPainted" => Self::Door,
             "BlockModelGenericTrapdoor" | "BlockModelGenericTrapdoorPainted" => Self::Trapdoor,
             "BlockModelGenericFenceGate" | "BlockModelGenericFenceGatePainted" => Self::FenceGate,
@@ -242,7 +255,27 @@ impl Attachment {
         let side = usize::from(meta & 7);
         let axes = match self {
             Static => [0; 3],
-            Axis => match meta {
+            Portal => [0, (meta & 1) as i8, 0],
+            // renderAttached uses the raw block data, independently of the
+            // mask selecting the JSON variant (e.g. only bit 3 for beds).
+            Bed => [0, 3 - (meta & 3) as i8, 0],
+            Furnace => [
+                [-1, 2, 0],
+                [1, 2, 0],
+                [0, 0, 0],
+                [0, 2, 0],
+                [0, 1, 0],
+                [0, 3, 0],
+                [0, 2, 0],
+                [0, 2, 0],
+            ][side],
+            Stairs => [
+                ((meta & 8) >> 2) as i8,
+                [0, 2, 3, 1][usize::from(meta & 3)],
+                0,
+            ],
+            Matcher if meta == 2 => [0, 1, 3],
+            Axis | Matcher => match meta {
                 1 => [1, 0, 0],
                 2 => [0, 1, 1],
                 _ => [0; 3],
@@ -292,7 +325,8 @@ impl Attachment {
             },
             Repeater | ActiveRepeater => [0, (4 - (meta & 3)) as i8, 0],
             Timer => [0, (1 - (meta & 1)) as i8, 0],
-            PressurePlate => [
+            Spikes if (meta >> 1) & 7 >= 6 => [1, 0, 0],
+            PressurePlate | Spikes => [
                 [0, 0, 0],
                 [2, 0, 0],
                 [1, 0, 0],
@@ -330,9 +364,13 @@ impl BlockVisual {
             rotation,
             matches!(
                 self.attachment,
-                Attachment::PressurePlate | Attachment::Button
+                Attachment::PressurePlate | Attachment::Button | Attachment::Stairs
             ),
         ))
+    }
+
+    pub fn is_portal(&self) -> bool {
+        self.attachment == Attachment::Portal
     }
 }
 
@@ -357,6 +395,7 @@ pub struct BlockVisualLookup {
     repeaters: Option<[[u32; 4]; 2]>,
     timers: Option<[[u32; 4]; 2]>,
     piston_heads: Option<[u32; 3]>,
+    spikes: Option<u32>,
     pub(crate) model_index: FxHashMap<String, u32>,
 }
 
@@ -410,6 +449,10 @@ impl BlockVisualLookup {
                 rotation: [0; 2],
             };
             match base.attachment {
+                Attachment::Spikes => {
+                    lookup.spikes =
+                        Some(lookup.intern_model(Some("minecraft:block/spikes"), models, atlas));
+                }
                 Attachment::Lever => {
                     lookup.lever_active = Some(lookup.intern_model(
                         Some("minecraft:block/lever_active"),
@@ -512,6 +555,29 @@ impl BlockVisualLookup {
             for meta in 0..16 {
                 lookup.table[row | meta] = lookup.table[row | (meta & binding.meta_mask as usize)];
             }
+            // BlockModelGenericPortal indexes all 16 models by DyeColor.blockMeta.
+            // The four-bit table above already covers uncoloured and white.
+            // Bit 3 enables the dye in bits 4..7. Axis and source are independent.
+            if base.is_portal()
+                && let Some((prefix, _)) = binding
+                    .json_model
+                    .as_deref()
+                    .and_then(|s| s.rsplit_once('/'))
+            {
+                lookup.meta_masks[binding.block_id as usize] = 0xf8;
+                for (color, name) in crate::SIGN_BOARD_COLORS.into_iter().enumerate().skip(1) {
+                    let id = format!("{prefix}/{name}");
+                    let model = lookup.intern_model(Some(&id), models, atlas);
+                    let visual = BlockVisual {
+                        model,
+                        side_layers: [atlas.layer(&id); 6],
+                        ..base
+                    };
+                    lookup
+                        .extended
+                        .insert((binding.block_id as usize, (color as u8) << 4 | 8), visual);
+                }
+            }
         }
         lookup
     }
@@ -578,6 +644,13 @@ impl BlockVisualLookup {
         } else {
             self.models.get(v.model as usize)
         }
+    }
+
+    pub fn raised_spikes(&self, v: &BlockVisual, meta: u8) -> Option<&BakedModel> {
+        if v.attachment != Attachment::Spikes || meta & 1 != 0 {
+            return None;
+        }
+        self.models.get(self.spikes? as usize)
     }
 
     pub fn attached_model(&self, v: &BlockVisual, meta: u8) -> Option<&BakedModel> {

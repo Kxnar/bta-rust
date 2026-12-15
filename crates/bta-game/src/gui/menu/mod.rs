@@ -94,7 +94,7 @@ impl MenuKind {
 pub(crate) enum SlotRef {
     /// Player inventory, 0..9 hotbar then 9..36 main.
     Inv(usize),
-    /// `player.armor` index (0 boots .. 3 helmet).
+    /// `player.armor` index (0 helmet .. 3 boots).
     Armor(usize),
     /// Crafting grid cell (3x3 row-major).
     Craft(usize),
@@ -269,8 +269,8 @@ fn is_output(kind: MenuKind, slot: SlotRef) -> bool {
 fn accepts(kind: MenuKind, sim: &Sim, slot: SlotRef, item: ItemStack) -> bool {
     match slot {
         SlotRef::Armor(i) => match sim.registry.item_props(item.id).and_then(|p| p.armor_slot) {
-            Some(shape) => usize::from(shape) + i == 3,
-            None => i == 3,
+            Some(shape) => usize::from(shape) == i,
+            None => i == 0,
         },
         s if is_output(kind, s) => false,
         _ => true,
@@ -417,10 +417,10 @@ fn same(a: ItemStack, b: ItemStack) -> bool {
     a.can_stack_with(b)
 }
 
-/// Armor slot index (`player.armor`, 0 boots .. 3 helmet) an item is worn in.
+/// Armor slot index (`player.armor`, 0 helmet .. 3 boots) an item is worn in.
 pub(crate) fn armor_index(sim: &Sim, id: u16) -> Option<usize> {
     let slot = sim.registry.item_props(id)?.armor_slot?;
-    (slot < 4).then(|| 3 - usize::from(slot))
+    (slot < 4).then_some(usize::from(slot))
 }
 
 struct Menu<'a> {
@@ -1074,7 +1074,7 @@ impl Menu<'_> {
             .collect();
         v.extend(self.container_slots());
         if matches!(self.st.kind, MenuKind::Player | MenuKind::Creative) {
-            v.extend((0..4).rev().map(SlotRef::Armor));
+            v.extend((0..4).map(SlotRef::Armor));
         }
         v.extend((9..36).map(SlotRef::Inv));
         v.extend((0..9).map(SlotRef::Inv));

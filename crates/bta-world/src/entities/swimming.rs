@@ -19,7 +19,7 @@ pub(super) fn water_contact(world: &World, body: Aabb) -> Option<(f64, DVec3)> {
                 if !is_water(world, pos) {
                     continue;
                 }
-                let top = f64::from(y) + water_bounds_height(world, pos);
+                let top = f64::from(y) + fluid_bounds_height(world, pos, is_water);
                 if body.min_y + 0.001 < top {
                     surface = Some(surface.map_or(top, |previous| previous.max(top)));
                     current += world.water_current(pos);
@@ -34,9 +34,38 @@ fn is_water(world: &World, pos: BlockPos) -> bool {
     matches!(world.block(pos), FLUID_WATER_FLOWING | FLUID_WATER_STILL)
 }
 
+/// Entity.isInLava uses the full bounding box, without the water inset.
+pub(super) fn in_lava(world: &World, body: Aabb) -> bool {
+    fn is_lava(world: &World, pos: BlockPos) -> bool {
+        matches!(
+            world.block(pos),
+            crate::ids::FLUID_LAVA_FLOWING | crate::ids::FLUID_LAVA_STILL
+        )
+    }
+    let min = BlockPos::from_coords([body.min_x, body.min_y, body.min_z]);
+    let max = BlockPos::from_coords([body.max_x, body.max_y, body.max_z]);
+    for x in min.x..=max.x {
+        for y in min.y..=max.y {
+            for z in min.z..=max.z {
+                let pos = BlockPos { x, y, z };
+                if is_lava(world, pos)
+                    && body.min_y <= f64::from(y) + fluid_bounds_height(world, pos, is_lava)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// BlockLogicFluid.getBoundsFromState averages the four rendered corner heights.
-fn water_bounds_height(world: &World, pos: BlockPos) -> f64 {
-    if is_water(world, pos.offset(Direction::Up)) {
+fn fluid_bounds_height(
+    world: &World,
+    pos: BlockPos,
+    matches_fluid: fn(&World, BlockPos) -> bool,
+) -> f64 {
+    if matches_fluid(world, pos.offset(Direction::Up)) {
         return 1.;
     }
     let heights = [(0, 0), (1, 0), (0, 1), (1, 1)]
@@ -49,13 +78,14 @@ fn water_bounds_height(world: &World, pos: BlockPos) -> f64 {
                     z: pos.z + dz,
                     ..pos
                 },
+                matches_fluid,
             )
         })
         .sum::<f64>();
     (heights / 4.).max(0.2)
 }
 
-fn corner_height(world: &World, pos: BlockPos) -> f64 {
+fn corner_height(world: &World, pos: BlockPos, matches_fluid: fn(&World, BlockPos) -> bool) -> f64 {
     let mut sum = 0.;
     let mut weight = 0.;
     for (dx, dz) in [(0, 0), (-1, 0), (0, -1), (-1, -1)] {
@@ -64,10 +94,10 @@ fn corner_height(world: &World, pos: BlockPos) -> f64 {
             z: pos.z + dz,
             ..pos
         };
-        if is_water(world, neighbor.offset(Direction::Up)) {
+        if matches_fluid(world, neighbor.offset(Direction::Up)) {
             return 1.;
         }
-        if is_water(world, neighbor) {
+        if matches_fluid(world, neighbor) {
             let level = world.meta(neighbor) & 15;
             let depth = if level >= 8 { 0 } else { level };
             let w = if depth == 0 { 11. } else { 1. };

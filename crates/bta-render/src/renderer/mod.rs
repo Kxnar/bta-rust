@@ -255,7 +255,8 @@ pub struct FrameWorld<'a> {
     pub bob_skating: bool,
     pub bob_riding_pig: bool,
     pub held_item_id: Option<u16>,
-    pub held_item_meta: u8,
+    /// Full stack key, including bucket state in the upper byte.
+    pub held_item_meta: i16,
     /// The arrow on a held bow (`Player.getNextArrow`).
     pub nocked_arrow: Option<u16>,
     /// The block and metadata the player carries in both arms.
@@ -397,7 +398,7 @@ impl<'a> FrameWorld<'a> {
             swing_progress: (p.prev_swing_progress + t * swing).fract(),
             equip_progress: lerp(p.prev_equip_progress, p.equip_progress),
             held_item_id: held.map(|s| s.id),
-            held_item_meta: held.map_or(0, |s| s.meta as u8),
+            held_item_meta: held.map_or(0, |s| s.meta),
             nocked_arrow: held
                 .filter(|s| s.id == bta_world::ids::TOOL_BOW)
                 .and_then(|_| sim.next_arrow()),
@@ -482,6 +483,7 @@ pub struct BtaRenderer {
     drawn_quads: u32,
     season: SeasonState,
     dynamic: DynamicTextures,
+    clock: Option<crate::dynamic_tex::Clock>,
 }
 impl BtaRenderer {
     pub fn new_headless(
@@ -514,6 +516,15 @@ impl BtaRenderer {
         let scene = Scene::new(&gpu, &config)?;
         let skins = SkinSet::load(&assets);
         let atlas = AtlasGpu::new(d, &gpu.queue, &assets, &skins)?;
+        let clock = assets
+            .registry
+            .items
+            .iter()
+            .find(|item| item.icon_texture.as_deref() == Some("minecraft:item/tool_clock"))
+            .and_then(|item| atlas.item_layers.get(&item.id))
+            .filter(|&&layer| layer != 0)
+            .map(|&layer| crate::dynamic_tex::Clock::load(&assets, layer))
+            .transpose()?;
         let dynamic = DynamicTextures::new(
             &assets.atlas,
             &atlas.item_animations,
@@ -594,6 +605,7 @@ impl BtaRenderer {
             drawn_quads: 0,
             season: SeasonState::new(6000),
             dynamic,
+            clock,
         })
     }
     fn depth_buffer(g: &GpuContext) -> TextureView {
@@ -618,11 +630,11 @@ impl BtaRenderer {
     /// Icon layer for a specific stack: the creative catalog's per-metadata sprite
     /// (`ItemDye` colours...) when it differs, else [`Self::item_icon_layer`].
     pub fn item_stack_icon_layer(&self, item_id: u16, meta: i16) -> u16 {
-        self.atlas
-            .stack_layers
-            .get(&(item_id, meta))
-            .copied()
-            .unwrap_or_else(|| self.item_icon_layer(item_id))
+        self.item_stack_icon_in_world(item_id, meta, None)
+    }
+
+    pub fn item_stack_icon_in_world(&self, id: u16, meta: i16, world: Option<&World>) -> u16 {
+        self.atlas.stack_layer(id, meta, world).unwrap_or(0)
     }
     pub fn update_config(&mut self, cfg: RendererConfig) {
         self.gpu.set_vsync(cfg.vsync);
@@ -801,6 +813,12 @@ impl BtaRenderer {
         );
         for (layer, rgba) in self.dynamic.take_dirty() {
             self.atlas.upload_layer(&self.gpu.queue, layer, &rgba);
+        }
+        if let Some(clock) = &mut self.clock {
+            let layer = clock.layer;
+            if let Some(pixels) = clock.update(tick, world) {
+                self.atlas.upload_layer(&self.gpu.queue, layer, pixels);
+            }
         }
         for (plane, layer, pixels) in self.dynamic.dirty_masks.drain(..) {
             self.atlas

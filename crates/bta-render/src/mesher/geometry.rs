@@ -2,6 +2,7 @@
 
 use super::*;
 
+#[derive(Clone, Copy)]
 struct FaceDesc {
     lo: Vec3,
     hi: Vec3,
@@ -479,7 +480,80 @@ impl BlockMesh<'_> {
             self.cuboid([7., 0., 7.], [9., 16., 9.], None);
         }
     }
-    pub(super) fn emit(&mut self) {
+    // BlockModelFire.render. Custom terrain triangles are already two-sided.
+    fn fire(&mut self, section: SectionPos) {
+        let below = self.neighbor(0);
+        let standing = self.item
+            || self.table.is_normal_cube(below.id, below.meta)
+            || self.table.catches_fire(below.id);
+        let burning = [4, 5, 2, 3, 1].map(|dir| self.table.catches_fire(self.neighbor(dir).id));
+        let [x, y, z] = [section.x, section.y, section.z].map(|s| s * 16);
+        let [dx, dy, dz] = self.p.map(|v| v as i32);
+        let flip = !standing && (((x + dx) / 2 + (y + dy) / 2 + (z + dz) / 2) & 1 != 0);
+        let light = self.scratch.cells[self.index].light | 0xf0;
+        let mut sheet = |points: [[f32; 3]; 4], reverse: bool| {
+            let (u, v) = if reverse { (1., 0.) } else { (0., 1.) };
+            self.custom(
+                points.map(|p| Vec3::from_array(p) * 16.),
+                [[u, 0.], [u, 1.], [v, 1.], [v, 0.]],
+                self.visual.side_layers[0],
+                [light; 4],
+                [255; 4],
+                self.tint,
+            );
+        };
+        // Each upright sheet spans the full width and leans from bottom to top.
+        let mut upright = |along_x: bool, bottom: f32, top: f32, reverse: bool| {
+            let y = if standing { 0. } else { 0.0625 };
+            let points = [
+                [top, y + 1.4, 0.],
+                [bottom, y, 0.],
+                [bottom, y, 1.],
+                [top, y + 1.4, 1.],
+            ];
+            sheet(
+                points.map(|[a, b, c]| if along_x { [c, b, a] } else { [a, b, c] }),
+                reverse ^ flip,
+            );
+        };
+        if standing {
+            for along_x in [false, true] {
+                upright(along_x, 0.7, 0.2, along_x);
+                upright(along_x, 0.3, 0.8, !along_x);
+                upright(along_x, 0., 0.1, along_x);
+                upright(along_x, 1., 0.9, !along_x);
+            }
+            return;
+        }
+        for (side, &burns) in burning[..4].iter().enumerate() {
+            if burns {
+                let high = side % 2 == 1;
+                upright(
+                    side >= 2,
+                    if high { 1. } else { 0. },
+                    if high { 0.8 } else { 0.2 },
+                    side >= 2,
+                );
+            }
+        }
+        if burning[4] {
+            for (a, b) in [(0., 1.), (1., 0.)] {
+                let points = [[a, 0.8, a], [b, 1., a], [b, 1., b], [a, 0.8, b]];
+                sheet(
+                    points.map(|[x, y, z]| {
+                        if (dx + dy + dz) & 1 == 0 {
+                            [z, y, 1. - x]
+                        } else {
+                            [x, y, z]
+                        }
+                    }),
+                    true,
+                );
+            }
+        }
+    }
+
+    pub(super) fn emit(&mut self, section: SectionPos) {
         use Archetype::*;
         let v = self.visual;
         let meta = self.meta;
@@ -494,8 +568,9 @@ impl BlockMesh<'_> {
         };
         match v.archetype {
             Empty => return,
-            Cross | Fire => {
-                let inset = if v.archetype == Cross { 0.8 } else { 0. };
+            Fire => return self.fire(section),
+            Cross => {
+                let inset = 0.8;
                 let end = 16. - inset;
                 for (a, b) in [(inset, end), (end, inset)] {
                     self.custom(
@@ -514,7 +589,7 @@ impl BlockMesh<'_> {
                 self.fluid();
                 return;
             }
-            Stairs => {
+            Stairs if self.assets.visuals.model(&v).is_none() => {
                 // BTA stores facing in bits 0..1 and upside-down in bit 3.
                 let axis = if meta & 2 == 0 { 0 } else { 2 };
                 let positive = meta & 1 == 0;
@@ -622,7 +697,13 @@ impl BlockMesh<'_> {
         } else {
             None
         };
-        let attached = if self.item {
+        // BlockModelGenericPortal.renderAttached draws both orientations only
+        // where this portal type continues along both horizontal axes.
+        let junction = !self.item
+            && v.is_portal()
+            && (2..=3).any(|dir| self.neighbor(dir).id == self.id)
+            && (4..=5).any(|dir| self.neighbor(dir).id == self.id);
+        let attached = if self.item || junction {
             ([0; 3], false)
         } else if let Some(attached) = v.attached_rotation(meta) {
             attached
@@ -635,7 +716,15 @@ impl BlockMesh<'_> {
             self.assets.visuals.attached_model(&v, meta)
         };
         if let Some(model) = model.filter(|m| !m.elements.is_empty()) {
-            for e in &model.elements {
+            let spikes = if self.item {
+                None
+            } else {
+                self.assets.visuals.raised_spikes(&v, meta)
+            };
+            for (model, e) in std::iter::once(model)
+                .chain(spikes)
+                .flat_map(|m| m.elements.iter().map(move |e| (m, e)))
+            {
                 let a = Vec3::from(e.from);
                 let b = Vec3::from(e.to);
                 let lo = a.min(b);
@@ -679,7 +768,7 @@ impl BlockMesh<'_> {
                             }
                             dir ^= 1;
                         }
-                        self.face(FaceDesc {
+                        let desc = FaceDesc {
                             lo,
                             hi,
                             dir,
@@ -693,7 +782,14 @@ impl BlockMesh<'_> {
                                 && lo == Vec3::ZERO
                                 && hi == Vec3::splat(16.)
                                 && self.table.is_opaque(self.id),
-                        });
+                        };
+                        self.face(desc);
+                        if junction {
+                            self.face(FaceDesc {
+                                attached: ([0, 1, 0], false),
+                                ..desc
+                            });
+                        }
                     }
                 }
             }

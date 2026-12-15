@@ -523,6 +523,15 @@ fn storage_world_init_spawns_and_headers() -> io::Result<()> {
         let pos = ChunkPos::default();
         storage.save_chunk(&ChunkData::default())?;
         storage.level.level_name = "Updated".into();
+        // A failed level staging write must not rotate either dimension file.
+        let dim = tmp.0.join("dimensions/0/dimension.dat");
+        let original = fs::read(&dim)?;
+        let blocked = tmp.0.join("level.dat_new");
+        fs::create_dir(&blocked)?;
+        assert!(storage.save_metadata().is_err());
+        assert_eq!(fs::read(&dim)?, original);
+        assert!(!tmp.0.join("dimensions/0/dimension.dat_old").exists());
+        fs::remove_dir(blocked)?;
         storage.save_metadata()?;
         let backup = bta_core::nbt::read_gzip_file(tmp.0.join("level.dat_old"))?.1;
         assert_eq!(
@@ -709,6 +718,83 @@ fn storage_roundtrip_portals_tiles_and_repairs() -> io::Result<()> {
         assert_eq!((sim.dimension, sim.player.position), (0, home));
         sim.world.ensure_chunk(marker.chunk())?;
         assert_eq!(sim.world.block(marker), STONE);
+    }
+    {
+        // Portal round-trip durability: `use_portal` checkpoints both dimensions
+        // and the final arrival position (and generated portal) so an immediate
+        // reopen without another save lands cleanly on the portal.
+        use bta_world::{Gamemode, Sim};
+        const PORTAL_NETHER: u16 = 830;
+        let tmp = Temp::new()?;
+        let mut world =
+            World::create_new(&tmp.0, "PortalDurable", FLAT_ORIGIN_SEED, WorldType::Flat)?;
+        world.ensure_chunk(ChunkPos::default())?;
+        let origin = BlockPos { x: 3, y: 21, z: 2 };
+        for u in -1..3 {
+            for v in -1..4 {
+                if u == -1 || u == 2 || v == -1 || v == 3 {
+                    world.set_block(
+                        BlockPos {
+                            x: origin.x + u,
+                            y: origin.y + v,
+                            z: origin.z,
+                        },
+                        OBSIDIAN,
+                        0,
+                    );
+                }
+            }
+        }
+        world.set_block(origin, FIRE, 0);
+        let marker = BlockPos { x: 8, y: 21, z: 8 };
+        world.set_block(marker, GLASS, 0);
+        let mut sim = Sim::new(world)?;
+        sim.player.gamemode = Gamemode::Creative;
+        sim.player.flying = true;
+        sim.player.position = glam::DVec3::new(3.5, 31.0, 2.5);
+        for _ in 0..12 {
+            sim.step(InputFrame::default())?;
+        }
+        sim.player.position = glam::DVec3::new(3.5, 21.0, 2.5);
+        sim.step(InputFrame::default())?;
+        sim.step(InputFrame::default())?;
+        assert!(sim.use_portal()?);
+        let nether_arrive = sim.player.position;
+        drop(sim);
+
+        // Reopen immediately after OW -> Nether without an extra save call.
+        let mut sim = Sim::new(World::open_save_dir(&tmp.0)?)?;
+        assert_eq!(sim.dimension, 1);
+        assert_eq!(sim.player.position, nether_arrive);
+        let below =
+            BlockPos::from_coords([nether_arrive.x, nether_arrive.y - 0.5, nether_arrive.z]);
+        sim.world.ensure_chunk(below.chunk())?;
+        assert_eq!(sim.world.block(below), PORTAL_NETHER);
+        assert_eq!(sim.world.block(below.offset(Direction::Down)), OBSIDIAN);
+
+        // Return Nether -> OW and reopen immediately without an extra save call.
+        sim.player.gamemode = Gamemode::Creative;
+        sim.player.flying = true;
+        sim.player.position =
+            glam::DVec3::new(nether_arrive.x, nether_arrive.y + 10.0, nether_arrive.z);
+        for _ in 0..12 {
+            sim.step(InputFrame::default())?;
+        }
+        sim.player.position = nether_arrive;
+        sim.step(InputFrame::default())?;
+        sim.step(InputFrame::default())?;
+        assert!(sim.use_portal()?);
+        let ow_return = sim.player.position;
+        drop(sim);
+
+        let mut sim = Sim::new(World::open_save_dir(&tmp.0)?)?;
+        assert_eq!(sim.dimension, 0);
+        assert_eq!(sim.player.position, ow_return);
+        assert_eq!(ow_return.y, 21.5);
+        let home_below = BlockPos::from_coords([ow_return.x, ow_return.y - 0.5, ow_return.z]);
+        sim.world.ensure_chunk(home_below.chunk())?;
+        assert_eq!(sim.world.block(home_below), PORTAL_NETHER);
+        assert_eq!(sim.world.block(marker), GLASS);
     }
     {
         use bta_world::{
@@ -1365,7 +1451,7 @@ fn prepare_chunk_for_insert_dirty_flag_and_async_coalescing() -> anyhow::Result<
 
     // Reopening clean saved chunks must report dirty = false, while a brand-new chunk
     // reports dirty = true, and all coalesced edits must be on disk.
-    let reopened = World::open_save_dir(&tmp.0)?;
+    let mut reopened = World::open_save_dir(&tmp.0)?;
     for (i, &p) in positions.iter().enumerate() {
         let (data, dirty) = World::prepare_chunk_for_insert(
             reopened.storage.as_ref(),
@@ -1424,5 +1510,22 @@ fn prepare_chunk_for_insert_dirty_flag_and_async_coalescing() -> anyhow::Result<
     )?;
     assert!(repaired_dirty, "repaired chunk must be marked dirty");
     assert_eq!(repaired.get_block(0, 0, 0) & 0x3fff, AIR);
+
+    // Batch loading during travel must also persist both kinds of repair.
+    let moved = ChunkPos { x: 32, z: 0 };
+    reopened.ensure_chunks([repair_pos, moved])?;
+    reopened.save_dirty_chunks()?;
+    let storage = reopened.storage.as_ref().unwrap();
+    assert_eq!(
+        storage.load_chunk(repair_pos)?.unwrap().get_block(0, 0, 0) & 0x3fff,
+        AIR
+    );
+    let (_, still_dirty) = World::prepare_chunk_for_insert(
+        Some(storage),
+        &reopened.generator,
+        &reopened.blocks,
+        moved,
+    )?;
+    assert!(!still_dirty, "batch load failed to persist relocation");
     Ok(())
 }

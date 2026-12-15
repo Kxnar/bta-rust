@@ -128,10 +128,13 @@ impl Sim {
         let p = self.player.position;
         let feet = DVec3::new(p.x * scale, p.y + portal::PLAYER_HEIGHT_OFFSET, p.z * scale);
         self.record_dimension_transition(feet);
-        self.travel_to(PortalDestination {
-            dimension,
-            position: feet,
-        })?;
+        self.switch_dimension(
+            PortalDestination {
+                dimension,
+                position: feet,
+            },
+            false,
+        )?;
         let to = self.world.generator.world_type;
         let scaled_y = portal::scaled_portal_y(from, to, feet.y);
         let color = Some(self.portal_color);
@@ -156,7 +159,7 @@ impl Sim {
                 )?;
             exit = self
                 .world
-                .find_portal_exit(feet.x, feet.z, scaled_y, color)?;
+                .find_portal_exit_resident(feet.x, feet.z, scaled_y, color)?;
         }
         if let Some(exit) = exit {
             self.player.position = exit;
@@ -164,12 +167,15 @@ impl Sim {
             self.player.velocity = DVec3::ZERO;
             self.player.fall_distance = 0.0;
         }
+        self.world.ensure_chunk(column(self.player.position))?;
+        self.sync_chunk_entities();
         if let Some(record) = mount {
             // `mount.moveTo(player.x, player.y, player.z)`: Java's player `y` is
             // at eye level and a pig's height offset is zero.
             let at = self.player.position + DVec3::Y * portal::PLAYER_HEIGHT_OFFSET;
             self.mounted = self.entities.load_at(&record, at);
         }
+        self.save_dirty_chunks()?;
         Ok(true)
     }
 

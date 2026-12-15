@@ -535,7 +535,7 @@ impl Entities {
                 let dir = (DVec3::new(gx, 0., gz) - pose_pos * DVec3::new(1., 0., 1.))
                     .normalize_or_zero();
                 if dir.length_squared() > 0.01 {
-                    let accel = mob_acceleration(w, pose_pos, grounded, 0.08);
+                    let accel = hostile_acceleration(w, pose_pos, grounded, species, !acquiring);
                     motion.x += dir.x * accel;
                     motion.z += dir.z * accel;
                     pathfinding::turn_towards(yaw, dir);
@@ -679,7 +679,7 @@ impl Entities {
                     !matches!(e.original.get("AttackTime"), Some(Tag::Short(n)) if *n >= 5);
             }
             if retained && (e.target.is_none() || player.creative() || player.dead) {
-                e.wander_step(w);
+                e.wander_step(w, e.state.kind.into());
             }
             retained
         });

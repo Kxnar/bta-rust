@@ -656,6 +656,38 @@ mod tests {
             return;
         }
         let assets = PreparedAssets::load_default().expect("load prepared BTA cache");
+        // PlayerLocal's two global cues continue across a listener jump in either direction.
+        let mut voices = Voices::default();
+        let (mx, mut output) = mixer(2, 44_100);
+        let mut rng = JavaRandom::new(42);
+        let mut cache = HashMap::new();
+        for event in ["portal.trigger", "portal.travel"] {
+            let sound = resolve(
+                &assets.sounds,
+                &PlayRequest {
+                    volume: 1.0,
+                    placement: Placement::Global,
+                    ..request(event)
+                },
+                &mut rng,
+            )
+            .unwrap();
+            assert!(sound.position.is_none());
+            voices.start(sound.priority, sound.position, || {
+                let decoder = load_sound(&assets.sounds, &mut cache, sound.file)?;
+                Some(start_sink(&mx, decoder, &sound))
+            });
+        }
+        for head in [[392., 136., 292.], [63., 163., 25.], [392., 136., 292.]] {
+            voices.update_listener(head);
+            assert_eq!(voices.slots.iter().flatten().count(), 2);
+            let peak = output
+                .by_ref()
+                .take(17_640)
+                .map(f32::abs)
+                .fold(0., f32::max);
+            assert!(peak > 0.0, "silent portal mix at {head:?}");
+        }
         let (mixer, _output) = mixer(2, 44_100);
         let mut cache = HashMap::new();
         for (name, event) in &assets.sounds.events {

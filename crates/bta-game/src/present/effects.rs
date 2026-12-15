@@ -442,9 +442,14 @@ impl ClientEffects {
         std::mem::take(&mut self.cues)
     }
 
-    /// `PlayerLocal`'s `random.nextFloat() * 0.4 + 0.8` portal sound pitch.
-    pub(crate) fn portal_sound_pitch(&mut self) -> f32 {
-        self.particles.rng().next_float() * 0.4 + 0.8
+    /// PlayerLocal can start and finish charging in the same tick.
+    fn portal_sounds(&mut self, start: bool, travel: bool) {
+        for (play, key) in [(start, "portal.trigger"), (travel, "portal.travel")] {
+            if play {
+                let pitch = self.particles.rng().next_float() * 0.4 + 0.8;
+                self.cues.push(SoundCue::ui(key, 1.0, pitch));
+            }
+        }
     }
 
     /// `HudIngame.renderVignette`: converge 1% per rendered frame toward `1 - brightness`.
@@ -532,10 +537,10 @@ impl ClientEffects {
         // plays when a charge starts from zero.
         self.portal = sim.time_in_portal;
         self.prev_portal = sim.prev_time_in_portal;
-        if sim.portal_charging() && self.prev_portal == 0.0 {
-            let pitch = self.portal_sound_pitch();
-            self.cues.push(SoundCue::ui("portal.trigger", 1.0, pitch));
-        }
+        self.portal_sounds(
+            sim.portal_charging() && self.prev_portal == 0.0,
+            sim.portal_travel_requested(),
+        );
         // `BlockLogicPortal.animationTick` is the only source of `portal.portal`
         // (see `random_display_ticks`); standing in a portal makes no sound of its own.
         let now_in_water = p.touches_water(&sim.world);
@@ -925,8 +930,6 @@ impl ClientEffects {
     pub(crate) fn player_model(&self, sim: &Sim, partial: f32) -> PlayerModel {
         let t = partial.clamp(0.0, 1.0);
         let p = &sim.player;
-        let armor = p.armor;
-        let mat = |i: usize| armor[i].and_then(|s| armor_material(&sim.registry, s.id));
         let swing = (p.swing_progress - p.prev_swing_progress).rem_euclid(1.0);
         // MODEL-03: `Player.sleepInBedAt` puts the sleeper beside the pillow.
         let bed = p.sleep_pos.filter(|_| p.sleeping).map(|head| {
@@ -955,7 +958,9 @@ impl ClientEffects {
             holding_item: sim.inventory.held().is_some(),
             sleeping: bed.map(|(dir, _)| dir),
             hurt_ticks: self.hurt_time,
-            armor: [mat(3), mat(2), mat(1), mat(0)],
+            armor: p
+                .armor
+                .map(|stack| stack.and_then(|s| armor_material(&sim.registry, s.id))),
         }
     }
 
@@ -973,7 +978,7 @@ impl ClientEffects {
 
     /// Carved pumpkin (or redstone pumpkin) worn as a helmet.
     pub(crate) fn wearing_pumpkin(&self, sim: &Sim) -> bool {
-        sim.player.armor[3].is_some_and(|s| self.ids.pumpkin_items.contains(&s.id))
+        sim.player.armor[0].is_some_and(|s| self.ids.pumpkin_items.contains(&s.id))
     }
 
     /// Sample lighting, weather, particles and player overlays for this frame.
@@ -1041,6 +1046,15 @@ fn slime_chunk(seed: i64, x: i32, z: i32) -> bool {
         .wrapping_add(i64::from(z.wrapping_mul(z)) * 4_392_871)
         .wrapping_add(i64::from(z) * 389_711);
     bta_core::rng::JavaRandom::new(mix ^ 987_234_911).next_int_bounded(10) == 0
+}
+
+/// Entity.interpolateTurn shifts both rotation endpoints by the mouse delta,
+/// so even at partial tick zero the head follows the live player look.
+pub(crate) fn apply_player_look(frame: &mut FrameEffects, yaw: f32, pitch: f32) {
+    if let Some(player) = &mut frame.third_person_player {
+        player.head_yaw = yaw;
+        player.head_pitch = pitch;
+    }
 }
 
 pub(crate) fn wrap_degrees(a: f32) -> f32 {
@@ -1236,6 +1250,25 @@ mod tests {
     /// `1 + rand` and pitch `rand * 0.7 + 0.3`, half a block above the cell centre.
     #[test]
     fn effects_audio_weather_and_splashes() {
+        for instant in [false, true] {
+            let mut effects = ClientEffects::new(&sim());
+            *effects.particles.rng() = bta_core::rng::JavaRandom::new(42);
+            effects.portal_sounds(true, instant);
+            let mut cues = effects.take_cues();
+            if !instant {
+                assert_eq!(cues.len(), 1);
+                effects.portal_sounds(false, false);
+                effects.portal_sounds(false, true);
+                cues.extend(effects.take_cues());
+            }
+            assert_eq!(
+                cues,
+                [
+                    SoundCue::ui("portal.trigger", 1.0, 1.0910255),
+                    SoundCue::ui("portal.travel", 1.0, 0.8218661),
+                ]
+            );
+        }
         {
             let sim = sim();
             let mut effects = ClientEffects::new(&sim);
@@ -1445,6 +1478,28 @@ mod tests {
             );
             assert!(st.third_person_player.is_some());
             assert_eq!(st.screen.vignette, 0.0);
+            // One 20 Hz tick of mouse turns in either perspective, crossing yaw zero.
+            for (camera, sign) in [
+                (CameraMode::ThirdPersonBack, 1.0_f32),
+                (CameraMode::ThirdPersonFront, -1.0),
+            ] {
+                fx.camera = camera;
+                s.player.yaw = (-sign).rem_euclid(360.);
+                s.player.pitch = sign * 87.;
+                for fps in [20_u32, 30, 60, 144] {
+                    for i in 0..fps.div_ceil(20) {
+                        let t = (i * 20) as f32 / fps as f32;
+                        let delta = 1.5 * (i + 1) as f32;
+                        let yaw = sign * (delta - 1.);
+                        let pitch = sign * (87. + delta).min(90.);
+                        let mut frame = fx.render_state(&s, t, FrameOptions::default());
+                        apply_player_look(&mut frame, yaw.rem_euclid(360.), pitch);
+                        let p = frame.third_person_player.unwrap();
+                        assert_eq!(wrap_degrees(p.head_yaw - yaw), 0., "{camera:?} {fps} {i}");
+                        assert_eq!(p.head_pitch, pitch);
+                    }
+                }
+            }
             // Breaking a block spawns 64 debris particles.
             fx.tick(
                 &s,

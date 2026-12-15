@@ -32,15 +32,28 @@ fn inventory_crafting_and_nbt_roundtrips() {
     {
         use crate::bucket::BucketContent;
         use bta_core::nbt::NbtTag as Tag;
-        let mut bucket = ItemStack::new(16563, 1);
-        bucket.bucket_fill(BucketContent::Lava, 3);
-        let tag = Tag::Compound(crate::save_state::write_stack(bucket));
-        assert_eq!(tag.get_short("Damage"), Some(0));
-        assert_eq!(tag.get("Data").unwrap().get_int("Charges"), Some(3));
-        assert_eq!(crate::save_state::stack(&tag), Some(bucket));
-        bucket.bucket_fill(BucketContent::Lava, 0);
-        let empty = Tag::Compound(crate::save_state::write_stack(bucket));
-        assert!(empty.get("Data").is_none());
+        let reg = registry();
+        for (id, capacity) in [(BUCKET_IRON, 1), (BUCKET_STEEL, 3)] {
+            let empty = ItemStack::new(id, 1);
+            assert_eq!(empty.max_stack_size(&reg), 64);
+            let tag = Tag::Compound(crate::save_state::write_stack(empty));
+            assert!(tag.get("Data").is_none());
+            for state in BucketContent::ALL {
+                let mut previous = empty;
+                for n in 1..=capacity {
+                    let bucket = empty.filled_bucket(state.key(), n).unwrap();
+                    let tag = Tag::Compound(crate::save_state::write_stack(bucket));
+                    assert_eq!(tag.get_short("Damage"), Some(0));
+                    let data = tag.get("Data").unwrap();
+                    assert_eq!(data.get_int("Charges"), Some(i32::from(n)));
+                    assert_eq!(data.get_string("State"), Some(state.key()));
+                    assert_eq!(crate::save_state::stack(&tag), Some(bucket));
+                    assert_eq!(bucket.max_stack_size(&reg), 1);
+                    assert_eq!(bucket.bucket_crafting_remainder(), Some(previous));
+                    previous = bucket;
+                }
+            }
+        }
     }
     {
         use crate::entities::WorldEntityKind;

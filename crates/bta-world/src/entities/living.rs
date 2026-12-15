@@ -903,9 +903,16 @@ mod tests {
         }
         {
             let day = env(0, Weather::Clear);
-            assert!(ignition_ticks(MobSpecies::Zombie, day).is_some());
-            assert!(ignition_ticks(MobSpecies::Skeleton, day).is_some());
-            assert!(ignition_ticks(MobSpecies::Snowman, day).is_some());
+            for mob in [
+                MobSpecies::Zombie,
+                MobSpecies::ArmoredZombie,
+                MobSpecies::ZombiePigman,
+                MobSpecies::Giant,
+                MobSpecies::Skeleton,
+                MobSpecies::Snowman,
+            ] {
+                assert!(ignition_ticks(mob, day).is_some(), "{mob:?}");
+            }
             assert!(ignition_ticks(MobSpecies::Creeper, day).is_none());
             let night = env(11, Weather::Clear);
             assert!(ignition_ticks(MobSpecies::Zombie, night).is_none());
@@ -928,6 +935,10 @@ mod tests {
                 mobs.living_tick(&world, &env(11, Weather::Clear));
             }
             assert_eq!(health(&mobs, zombie), 18);
+            assert_eq!(
+                mobs.interpolated_hostiles(0.).next().unwrap().fire_size,
+                None
+            );
         }
     }
 
@@ -942,7 +953,21 @@ mod tests {
                 .first()
                 .map(|e| e.fire)
                 .or(mobs.extra.first().map(|e| e.fire));
-            e.unwrap() > 0
+            let burning = e.unwrap() > 0;
+            if burning {
+                let size = mobs
+                    .interpolated_hostiles(0.5)
+                    .map(|p| p.fire_size)
+                    .chain(
+                        mobs.interpolated_extras_ref(&world, 0.5)
+                            .map(|(e, _)| e.pose.fire_size),
+                    )
+                    .next()
+                    .unwrap();
+                let p = mob.properties();
+                assert_eq!(size, Some([p.width, p.height]), "{mob:?}");
+            }
+            burning
         })
     }
 

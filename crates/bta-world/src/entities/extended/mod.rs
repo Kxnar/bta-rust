@@ -87,6 +87,7 @@ fn pose<K>(s: &EntityRenderState<K>, kind: WorldEntityKind) -> EntityRenderState
         head_yaw: s.head_yaw,
         head_pitch: s.head_pitch,
         hurt_ticks: s.hurt_ticks,
+        fire_size: s.fire_size,
         death_time: s.death_time,
         render_radius: s.render_radius,
         skin_variant: s.skin_variant,
@@ -198,7 +199,7 @@ impl Entities {
                 | Egg | Pebble | Cannonball | Fireball => 4.,
                 _ => 1.,
             };
-            actor.pose = e.sample_with_radius(partial, e.ext_bounds(), view_scale);
+            actor.pose = e.sample_extended(partial, view_scale);
             if e.state.kind == Painting {
                 actor.pose.render_radius = 16.;
             }
@@ -219,7 +220,7 @@ impl Entities {
                 | Egg | Pebble | Cannonball | Fireball => 4.,
                 _ => 1.,
             };
-            let mut pose = e.sample_with_radius(partial, e.ext_bounds(), view_scale);
+            let mut pose = e.sample_extended(partial, view_scale);
             if e.state.kind == Painting {
                 pose.render_radius = 16.;
             }
@@ -456,12 +457,12 @@ impl Entities {
                 Mob(MobSpecies::Deer) => {
                     deer::tick(e, world, player, &targets, &mut self.deer, sky_darkness);
                 }
-                Mob(_) => {
-                    if player.position.distance_squared(p) > 16. * 16.
+                Mob(species) => {
+                    if (e.target.is_none() && player.position.distance_squared(p) > 16. * 16.)
                         || player.creative()
                         || player.dead
                     {
-                        e.wander_step(world);
+                        e.wander_step(world, species);
                     }
                     let bounds = e.ext_bounds();
                     e.advance(world, bounds, true, false);
@@ -608,6 +609,14 @@ impl Entity<WorldEntityKind> {
             );
             out.push((stack, position, velocity));
         }
+    }
+
+    fn sample_extended(&self, partial: f32, view_scale: f32) -> EntityRenderState<WorldEntityKind> {
+        let mob = match self.state.kind {
+            WorldEntityKind::Mob(k) => Some(k),
+            _ => None,
+        };
+        self.sample_with_radius(partial, self.ext_bounds(), view_scale, mob)
     }
 
     pub(super) fn ext_bounds(&self) -> Aabb {

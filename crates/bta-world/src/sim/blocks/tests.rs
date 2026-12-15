@@ -1909,6 +1909,51 @@ fn block_hazards_spawners_and_machine_breaks() {
 
 #[test]
 fn pistons_statues_and_placement_modes() {
+    // ItemBed stores the opposite heading's legacy index. Rotatable machines
+    // store the opposite heading's Direction.id instead.
+    for (yaw, heading, bed, front) in [
+        (0., Direction::South, 0, 2),
+        (90., Direction::West, 1, 5),
+        (180., Direction::North, 2, 3),
+        (270., Direction::East, 3, 4),
+    ] {
+        let (mut sim, base) = fixture();
+        sim.world.blocks.palette.extend([610, 660, 662, 670, 561]);
+        sim.world.ensure_chunk(base.chunk()).unwrap();
+        sim.player.yaw = yaw;
+        sim.player.pitch = 0.;
+        sim.player.position = DVec3::new(4.5, 15., 4.5);
+        let pos = base.offset(Direction::Up);
+        let head = pos.offset(heading);
+        sim.world.set_block(base, STONE, 0);
+        sim.world.set_block(base.offset(heading), STONE, 0);
+        let hit = RaycastHit {
+            pos: base,
+            face: Direction::Up,
+            distance: 1.,
+        };
+        for item_id in [660, 662, 670, 561, 16483] {
+            sim.world.set_block(pos, AIR, 0);
+            let item = ItemStack::new(item_id, 1);
+            sim.inventory.slots[0] = Some(item);
+            sim.place_held_block(hit, item, &mut Vec::new());
+            let expected = if item_id == 16483 {
+                (610, bed)
+            } else {
+                (item_id, front)
+            };
+            let check = |world: &World| {
+                assert_eq!((world.block(pos), world.meta(pos)), expected, "yaw {yaw}");
+                if item_id == 16483 {
+                    assert_eq!((world.block(head), world.meta(head)), (610, bed | 8));
+                }
+            };
+            check(&sim.world);
+            let mut reopened = World::new(555, WorldType::Flat);
+            reopened.insert_chunk(sim.world.chunk_data(base.chunk()).unwrap(), false);
+            check(&reopened);
+        }
+    }
     // BLOCK-42/43: target both body halves, swap the display, then break either half.
     for break_top in [false, true] {
         let (mut sim, base) = fixture();

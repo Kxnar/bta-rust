@@ -85,11 +85,7 @@ pub(super) fn held_item(
             if id == bta_world::sim::maps::MAP {
                 return atlas.blank_map;
             }
-            atlas
-                .stack_layers
-                .get(&(id, i16::from(world.held_item_meta)))
-                .or_else(|| atlas.item_layers.get(&id))
-                .copied()
+            atlas.stack_layer(id, world.held_item_meta, world.source)
         })
         .or(world.held_layer);
     let Some(layer) = layer else {
@@ -104,7 +100,7 @@ pub(super) fn held_item(
     });
     let visual = assets
         .visuals
-        .get(id.unwrap_or(0) as usize, world.held_item_meta);
+        .get(id.unwrap_or(0) as usize, world.held_item_meta as u8);
     let tint = visual
         .tint
         .colormap_name()
@@ -140,7 +136,7 @@ pub(super) fn held_item(
         ItemDraw {
             id,
             layer,
-            meta: world.held_item_meta,
+            meta: world.held_item_meta as u8,
             base: hand_pose(world, false, ctx.frame.effects.player_skin.left_handed),
             light: lit,
             hand: true,

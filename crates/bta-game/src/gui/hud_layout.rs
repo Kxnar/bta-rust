@@ -34,7 +34,7 @@ pub(super) struct Live {
     pub(super) vehicle: bool,
     pub(super) oxygen: bool,
     pub(super) fire: bool,
-    /// Boots, leggings, chestplate, helmet.
+    /// Helmet, chestplate, leggings, boots, matching Player::armor.
     pub(super) armor: [bool; 4],
 }
 
@@ -209,13 +209,13 @@ impl Part {
                 [x + w - 9.0, y - 13.0, 9.0, 12.0]
             }
             Self::Leggings => {
-                Self::armor_step(Self::Boots, live.armor[0], config, width, height, live)
+                Self::armor_step(Self::Boots, live.armor[3], config, width, height, live)
             }
             Self::Chestplate => {
-                Self::armor_step(Self::Leggings, live.armor[1], config, width, height, live)
+                Self::armor_step(Self::Leggings, live.armor[2], config, width, height, live)
             }
             Self::Helmet => {
-                Self::armor_step(Self::Chestplate, live.armor[2], config, width, height, live)
+                Self::armor_step(Self::Chestplate, live.armor[1], config, width, height, live)
             }
             Self::Vehicle => Self::stacked(Self::Hearts, live.hearts, config, width, height, live),
             Self::Oxygen => Self::stacked(Self::Vehicle, live.vehicle, config, width, height, live),
@@ -379,7 +379,7 @@ mod tests {
             assert_eq!(at(Part::Chestplate)[0], hx + hw - 33.0);
             assert_eq!(at(Part::Helmet)[0], hx + hw - 45.0);
             let mut live = Live::EDITOR;
-            live.armor = [false, true, true, true];
+            live.armor = [true, true, true, false];
             assert_eq!(
                 Part::Leggings.bounds_live(&config, w, h, &live)[0],
                 hx + hw - 9.0

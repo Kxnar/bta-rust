@@ -7,12 +7,15 @@ use bta_core::{
     pos::ChunkPos,
     region::RegionFile,
 };
-use parking_lot::{Condvar, Mutex, RwLock};
-use rustc_hash::FxHashMap;
+use parking_lot::{Condvar, Mutex, RwLock, RwLockReadGuard};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
     borrow::Borrow,
     collections::{BTreeMap, HashMap, VecDeque},
-    sync::{Arc, LazyLock, Weak},
+    sync::{
+        Arc, LazyLock, Weak,
+        atomic::{AtomicU64, Ordering},
+    },
     thread::JoinHandle,
 };
 use std::{
@@ -382,6 +385,95 @@ pub struct CreationSettings {
     pub nether_settings: bta_core::nbt::Compound,
 }
 
+/// Read-only batch scanner scoped to a single `io.read()` hold, reusing open
+/// `RegionFile` handles from the initial slot-presence pass across waves.
+pub(crate) struct SavedChunkScanner<'a> {
+    storage: &'a WorldStorage,
+    _guard: RwLockReadGuard<'a, ()>,
+    pending: FxHashMap<ChunkPos, Arc<ChunkData>>,
+    pool: Mutex<FxHashMap<(i32, i32), Vec<RegionFile>>>,
+}
+
+impl SavedChunkScanner<'_> {
+    /// Scan one distance-ordered wave in parallel, skipping any chunk whose
+    /// lower-bound squared distance strictly exceeds `best_d_sq_bits`.
+    pub(crate) fn scan_wave<T: Send>(
+        &self,
+        wave: &[(ChunkPos, f64)],
+        best_d_sq_bits: &AtomicU64,
+        hit_d_sq: impl Fn(&T) -> Option<f64> + Sync,
+        scan_pending: impl Fn(ChunkPos, &ChunkData) -> T + Sync,
+        scan_nbt: impl Fn(ChunkPos, &NbtTag) -> io::Result<T> + Sync,
+    ) -> io::Result<Vec<T>> {
+        use rayon::prelude::*;
+        if wave.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut disk = Vec::new();
+        for &(p, min_d_sq) in wave {
+            if min_d_sq > f64::from_bits(best_d_sq_bits.load(Ordering::Relaxed)) {
+                continue;
+            }
+            if let Some(cached) = self.pending.get(&p) {
+                let res = scan_pending(p, cached);
+                if let Some(d_sq) = hit_d_sq(&res) {
+                    best_d_sq_bits.fetch_min(d_sq.to_bits(), Ordering::Relaxed);
+                }
+                out.push(res);
+            } else {
+                disk.push((p, min_d_sq));
+            }
+        }
+        if disk.is_empty() {
+            return Ok(out);
+        }
+        let scan_one = |(p, min_d_sq): (ChunkPos, f64)| -> io::Result<Option<T>> {
+            if min_d_sq > f64::from_bits(best_d_sq_bits.load(Ordering::Relaxed)) {
+                return Ok(None);
+            }
+            let key = (p.x >> 5, p.z >> 5);
+            let mut rf = {
+                let mut pool = self.pool.lock();
+                pool.get_mut(&key).and_then(Vec::pop)
+            };
+            if rf.is_none() {
+                match RegionFile::open_readonly(self.storage.region(key)) {
+                    Ok(opened) => rf = Some(opened),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+                    Err(e) => return Err(e),
+                }
+            }
+            let mut rf = rf.unwrap();
+            let read = rf.read_chunk_nbt(p.x, p.z);
+            self.pool.lock().entry(key).or_default().push(rf);
+            match read {
+                Ok((_, t)) => {
+                    let res = scan_nbt(p, &t)?;
+                    if let Some(d_sq) = hit_d_sq(&res) {
+                        best_d_sq_bits.fetch_min(d_sq.to_bits(), Ordering::Relaxed);
+                    }
+                    Ok(Some(res))
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e),
+            }
+        };
+        if disk.len() == 1 {
+            if let Some(res) = scan_one(disk[0])? {
+                out.push(res);
+            }
+            return Ok(out);
+        }
+        let scanned: Vec<Option<T>> = disk
+            .into_par_iter()
+            .map(scan_one)
+            .collect::<io::Result<_>>()?;
+        out.extend(scanned.into_iter().flatten());
+        Ok(out)
+    }
+}
+
 pub struct WorldStorage {
     io_gate: Arc<SaveGate>,
     root: PathBuf,
@@ -446,6 +538,7 @@ impl WorldStorage {
         Ok(1)
     }
     pub(crate) fn linked_dimension(&self, dim: i32) -> io::Result<Self> {
+        self.io_gate.flush()?;
         let dim = Self::stored_dimension(&self.root, dim)?;
         let dir = self.root.join("dimensions").join(dim.to_string());
         {
@@ -460,7 +553,24 @@ impl WorldStorage {
                 write_metadata(&dir, "dimension.dat", &record.to_nbt())?;
             }
         }
-        Self::open_dimension(&self.root, dim)
+        let mut dimension = DimensionData::from_world_dir(&self.root, dim)?;
+        // Java `DimensionData.fromCompoundTag` replaces an unregistered type
+        // with `WorldTypeGroups.DEFAULT` for the dimension (SAVE-21).
+        if dimension.world_type.parse::<WorldType>().is_err() {
+            let kind = if dim == 0 {
+                WorldType::OverworldExtended
+            } else {
+                WorldType::Nether
+            };
+            dimension.world_type = kind.key().into();
+        }
+        Ok(Self {
+            io_gate: Arc::clone(&self.io_gate),
+            root: self.root.clone(),
+            dim,
+            level: self.level.clone(),
+            dimension,
+        })
     }
     fn new_dimension(kind: WorldType) -> io::Result<DimensionData> {
         let blank = NbtTag::compound([("Data", NbtTag::Compound(Default::default()))]);
@@ -626,6 +736,129 @@ impl WorldStorage {
     fn region(&self, (x, z): (i32, i32)) -> PathBuf {
         self.dim_dir().join("region").join(format!("r.{x}.{z}.mcr"))
     }
+    /// Open a scoped read-only scanner for `positions`, checking region headers
+    /// once and keeping any newly opened read-only `RegionFile`s pooled for
+    /// immediate reuse across subsequent waves.
+    pub(crate) fn open_chunk_scanner(
+        &self,
+        positions: &[ChunkPos],
+    ) -> io::Result<(SavedChunkScanner<'_>, FxHashSet<ChunkPos>)> {
+        let mut present = FxHashSet::default();
+        let mut pending = FxHashMap::default();
+        let mut by_region: FxHashMap<(i32, i32), Vec<ChunkPos>> = FxHashMap::default();
+        if !positions.is_empty() {
+            let q = self.io_gate.inner.async_q.lock();
+            for &p in positions {
+                if let Some(cached) = q.pending.get(&(self.dim, p)) {
+                    present.insert(p);
+                    pending.insert(p, Arc::clone(cached));
+                } else {
+                    by_region.entry((p.x >> 5, p.z >> 5)).or_default().push(p);
+                }
+            }
+        }
+        let guard = self.io_gate.inner.io.read();
+        let mut pool: FxHashMap<(i32, i32), Vec<RegionFile>> = FxHashMap::default();
+        let mark_present = |rf: &RegionFile, chunks: &[ChunkPos], out: &mut FxHashSet<ChunkPos>| {
+            let mut bits = [0u64; 16];
+            for (lx, lz) in rf.list_present_slots() {
+                let idx = (lx + 32 * lz) as usize;
+                bits[idx >> 6] |= 1u64 << (idx & 63);
+            }
+            for &p in chunks {
+                let idx = ((p.x & 31) + 32 * (p.z & 31)) as usize;
+                if bits[idx >> 6] & (1u64 << (idx & 63)) != 0 {
+                    out.insert(p);
+                }
+            }
+        };
+        for (region_pos, chunks) in by_region {
+            let cached = self
+                .io_gate
+                .inner
+                .regions
+                .lock()
+                .get(&(self.dim, region_pos.0, region_pos.1))
+                .cloned();
+            if let Some(handle) = cached {
+                let rf = handle.lock();
+                mark_present(&rf, &chunks, &mut present);
+                continue;
+            }
+            match RegionFile::open_readonly(self.region(region_pos)) {
+                Ok(rf) => {
+                    mark_present(&rf, &chunks, &mut present);
+                    pool.entry(region_pos).or_default().push(rf);
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok((
+            SavedChunkScanner {
+                storage: self,
+                _guard: guard,
+                pending,
+                pool: Mutex::new(pool),
+            },
+            present,
+        ))
+    }
+
+    /// Decode a saved chunk NBT record into `(ChunkData, no_height_map, relocated)` using
+    /// the exact SAVE-07 / SAVE-31 rules.
+    fn decode_loaded_chunk(p: ChunkPos, t: &NbtTag) -> io::Result<(ChunkData, bool, bool)> {
+        let mut c = ChunkData::from_nbt(t)?;
+        let no_height_map = t
+            .get("Level")
+            .is_none_or(|l| l.get_short_array("HeightMap").is_none());
+        tracing::trace!(x = p.x, z = p.z, "read region chunk");
+        // ChunkLoaderRegion.loadChunk relocates a chunk whose embedded
+        // coordinates disagree with its region slot (SAVE-31).
+        let relocated = (c.x_pos, c.z_pos) != (p.x, p.z);
+        if relocated {
+            tracing::warn!(
+                x = p.x,
+                z = p.z,
+                got_x = c.x_pos,
+                got_z = c.z_pos,
+                "relocating chunk"
+            );
+            (c.x_pos, c.z_pos) = (p.x, p.z);
+        }
+        Ok((c, no_height_map, relocated))
+    }
+
+    /// Load all existing saved chunks among `positions` in parallel, opening
+    /// each touched region file at most once per worker thread and skipping
+    /// missing regions/slots via a header pass.
+    pub(crate) fn load_chunks_batch(
+        &self,
+        positions: &[ChunkPos],
+    ) -> io::Result<Vec<(ChunkPos, ChunkData, bool, bool)>> {
+        if positions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let (scanner, existing) = self.open_chunk_scanner(positions)?;
+        let wave: Vec<(ChunkPos, f64)> = positions
+            .iter()
+            .copied()
+            .filter(|p| existing.contains(p))
+            .map(|p| (p, 0.0))
+            .collect();
+        let inf = AtomicU64::new(f64::INFINITY.to_bits());
+        scanner.scan_wave(
+            &wave,
+            &inf,
+            |_| None,
+            |p, c| (p, c.clone(), false, false),
+            |p, t| {
+                let (c, no_hm, relocated) = Self::decode_loaded_chunk(p, t)?;
+                Ok((p, c, no_hm, relocated))
+            },
+        )
+    }
+
     pub fn load_chunk(&self, p: ChunkPos) -> io::Result<Option<ChunkData>> {
         Ok(self.load_chunk_checked(p)?.map(|(c, _, _)| c))
     }
@@ -650,25 +883,7 @@ impl WorldStorage {
         let read = || -> io::Result<(ChunkData, bool, bool)> {
             let (_, t) = RegionFile::open_readonly(self.region((p.x >> 5, p.z >> 5)))?
                 .read_chunk_nbt(p.x, p.z)?;
-            let mut c = ChunkData::from_nbt(&t)?;
-            let no_height_map = t
-                .get("Level")
-                .is_none_or(|l| l.get_short_array("HeightMap").is_none());
-            tracing::trace!(x = p.x, z = p.z, "read region chunk");
-            // ChunkLoaderRegion.loadChunk relocates a chunk whose embedded
-            // coordinates disagree with its region slot (SAVE-31).
-            let relocated = (c.x_pos, c.z_pos) != (p.x, p.z);
-            if relocated {
-                tracing::warn!(
-                    x = p.x,
-                    z = p.z,
-                    got_x = c.x_pos,
-                    got_z = c.z_pos,
-                    "relocating chunk"
-                );
-                (c.x_pos, c.z_pos) = (p.x, p.z);
-            }
-            Ok((c, no_height_map, relocated))
+            Self::decode_loaded_chunk(p, &t)
         };
         match read() {
             Ok(c) => Ok(Some(c)),
@@ -882,7 +1097,8 @@ impl WorldStorage {
         self.io_gate.flush()?;
         let _guard = self.io_gate.inner.io.write();
         self.io_gate.inner.session.check()?;
-        write_metadata(&self.dim_dir(), "dimension.dat", &self.dimension.to_nbt())?;
+        let dim = self.dim_dir();
+        let dimension = self.dimension.to_nbt();
         // LevelData.serialize writes System.currentTimeMillis() (SAVE-11).
         let mut level = self.level.to_nbt();
         if let NbtTag::Compound(root) = &mut level
@@ -890,22 +1106,53 @@ impl WorldStorage {
         {
             data.insert("LastPlayed".into(), NbtTag::Long(unix_millis()));
         }
-        write_metadata(&self.root, "level.dat", &level)
+        // Both portal checkpoints used to serialize four disk flushes. Stage
+        // independent files under the save gate, then publish in the original
+        // order only after every write and sync has succeeded.
+        let (dim_backup, level_backup) = std::thread::scope(|scope| -> io::Result<_> {
+            let dim_write = std::thread::Builder::new().spawn_scoped(scope, || {
+                write_gzip_file(dim.join("dimension.dat_new"), "", &dimension)
+            })?;
+            let dim_old = std::thread::Builder::new()
+                .spawn_scoped(scope, || stage_backup(&dim, "dimension.dat"))?;
+            let level_old = std::thread::Builder::new()
+                .spawn_scoped(scope, || stage_backup(&self.root, "level.dat"))?;
+            write_gzip_file(self.root.join("level.dat_new"), "", &level)?;
+            dim_write.join().expect("dimension writer panicked")?;
+            Ok((
+                dim_old.join().expect("dimension backup panicked")?,
+                level_old.join().expect("level backup panicked")?,
+            ))
+        })?;
+        publish_metadata(&dim, "dimension.dat", dim_backup)?;
+        publish_metadata(&self.root, "level.dat", level_backup)
     }
 }
 fn write_metadata(dir: &Path, name: &str, tag: &NbtTag) -> io::Result<()> {
+    write_gzip_file(dir.join(format!("{name}_new")), "", tag)?;
+    publish_metadata(dir, name, stage_backup(dir, name)?)
+}
+
+fn stage_backup(dir: &Path, name: &str) -> io::Result<bool> {
     let path = dir.join(name);
-    let staging = dir.join(format!("{name}_new"));
-    write_gzip_file(&staging, "", tag)?;
     if path.exists() && bta_core::nbt::read_gzip_file(&path).is_ok() {
         let backup = dir.join(format!("{name}_old_new"));
         let mut copy = fs::File::create(&backup)?;
         io::copy(&mut fs::File::open(&path)?, &mut copy)?;
         copy.sync_all()?;
-        drop(copy);
-        fs::rename(backup, dir.join(format!("{name}_old")))?;
+        return Ok(true);
     }
-    fs::rename(staging, path)?;
+    Ok(false)
+}
+
+fn publish_metadata(dir: &Path, name: &str, backup: bool) -> io::Result<()> {
+    if backup {
+        fs::rename(
+            dir.join(format!("{name}_old_new")),
+            dir.join(format!("{name}_old")),
+        )?;
+    }
+    fs::rename(dir.join(format!("{name}_new")), dir.join(name))?;
     #[cfg(unix)]
     fs::File::open(dir)?.sync_all()?;
     Ok(())

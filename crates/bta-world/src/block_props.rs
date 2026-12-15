@@ -761,7 +761,7 @@ impl BlockTable {
         self.props(id).material_solid
     }
 
-    pub(crate) fn catches_fire(&self, id: u16) -> bool {
+    pub fn catches_fire(&self, id: u16) -> bool {
         self.props(id).catches_fire.unwrap_or({
             matches!(id, 50..=51 | 80..=81 | 100 | 110 | 140 | 154 | 160 | 240..=243 | 280..=287 | 290..=300 | 580)
         })
@@ -769,7 +769,7 @@ impl BlockTable {
     pub(crate) fn material_blocks_motion(&self, id: u16) -> bool {
         self.props(id).material_blocks_motion
     }
-    pub(crate) fn is_normal_cube(&self, id: u16, meta: u8) -> bool {
+    pub fn is_normal_cube(&self, id: u16, meta: u8) -> bool {
         if is_slab(id) {
             meta & 3 == 1
         } else {

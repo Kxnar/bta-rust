@@ -95,7 +95,8 @@ fn hud_list(
         open_screen(&mut gui, screen);
     }
     let mut config = hud.config.clone();
-    let icon = |id, meta| renderer.item_stack_icon_layer(id, meta);
+    let icon_world = Some(&sim.world);
+    let icon = |id, meta| renderer.item_stack_icon_in_world(id, meta, icon_world);
     let measure = |t: &str| renderer.measure_text(t, 1.0);
     let covered = hud.screen.is_some_and(app::StartScreen::covers_world);
     let mut ctx = GuiContext {

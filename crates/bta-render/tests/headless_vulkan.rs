@@ -337,6 +337,57 @@ fn check_mesher(assets: &PreparedAssets, table: &BlockTable) {
     }
 }
 
+fn check_mob_fire(renderer: &mut BtaRenderer) -> Result<()> {
+    use bta_render::EntityAppearance as Appearance;
+    use bta_world::entities::{Entities, MobSpecies, WorldEntityKind};
+
+    let mut frame = Frame::default();
+    frame.effects.entity_shadows = false;
+    let ui = UiDrawList::new();
+    for distance in [4., 48.] {
+        for species in [
+            MobSpecies::Zombie,
+            MobSpecies::Skeleton,
+            MobSpecies::ArmoredZombie,
+            MobSpecies::ZombiePigman,
+            MobSpecies::Giant,
+            MobSpecies::Snowman,
+        ] {
+            let p = species.properties();
+            let pos = DVec3::new(0., -0.5 * f64::from(p.height), -distance);
+            let mut mobs = Entities::default();
+            mobs.spawn_extended(WorldEntityKind::Mob(species), pos, DVec3::ZERO);
+            let pose = if let Some(e) = mobs.interpolated_hostiles(0.).next() {
+                e.map_kind(Appearance::Hostile)
+            } else {
+                mobs.interpolated_extras(0.)
+                    .next()
+                    .unwrap()
+                    .pose
+                    .map_kind(|_| match species {
+                        MobSpecies::ArmoredZombie => Appearance::ArmoredZombie,
+                        MobSpecies::ZombiePigman => Appearance::ZombiePigman,
+                        MobSpecies::Giant => Appearance::Giant,
+                        MobSpecies::Snowman => Appearance::Snowman,
+                        _ => unreachable!(),
+                    })
+            };
+            assert!(distance < f64::from(pose.render_radius));
+            frame.world.entities = vec![pose];
+            renderer.render_frame(&frame, &ui)?;
+            let cold = renderer.capture_offscreen_rgba()?.2;
+            frame.world.entities[0].fire_size = Some([p.width, p.height]);
+            renderer.render_frame(&frame, &ui)?;
+            let hot = renderer.capture_offscreen_rgba()?.2;
+            assert!(
+                differing_pixels(&cold, &hot) > 0,
+                "{species:?} at {distance}"
+            );
+        }
+    }
+    Ok(())
+}
+
 fn differing_pixels(a: &[u8], b: &[u8]) -> usize {
     assert_eq!(a.len(), b.len());
     a.as_chunks::<4>()
@@ -712,6 +763,7 @@ fn capture_parity(
         limb_swing: 0.,
         limb_swing_amount: 0.8,
         hurt_ticks: 0,
+        fire_size: None,
         death_time: 0.,
         render_radius: 64.,
         skin_variant: 0,
@@ -761,6 +813,7 @@ fn capture_parity(
         limb_swing: 0.,
         limb_swing_amount: 0.,
         hurt_ticks: 0,
+        fire_size: None,
         death_time: 0.,
         render_radius: 64.,
         skin_variant: 0,
@@ -1315,6 +1368,7 @@ fn vulkan_scene_doors_and_capes() -> Result<()> {
         ));
         assert!(!info.name.to_lowercase().contains("llvmpipe"));
         check_ui_and_sky(&mut renderer, &assets)?;
+        check_mob_fire(&mut renderer)?;
         check_water(&mut renderer, &blocks)?;
         check_material_masks(&mut renderer, &assets, &blocks)?;
         let mut menu = UiDrawList::new();
@@ -1702,6 +1756,42 @@ fn held_map_pages() -> Result<()> {
     sim.player.yaw = 0.;
     sim.player.pitch = 90.;
     let slot = sim.inventory.active_slot_index();
+    // ItemModelBucket uses the same state and charge count in slots and in hand.
+    let nether = World::new(7, WorldType::Nether);
+    let mut layers = BTreeSet::new();
+    let mut capture_bucket = |stack: ItemStack| -> Result<Vec<u8>> {
+        sim.inventory.slots[slot] = Some(stack);
+        let mut frame = Frame {
+            world: bta_render::FrameWorld::from_sim(&sim, 4, 1.),
+            ..Default::default()
+        };
+        frame.world.show_hand = true;
+        frame.world.equip_progress = 1.;
+        assert_eq!(frame.world.held_item_id, Some(stack.id));
+        assert_eq!(frame.world.held_item_meta, stack.meta);
+        let layer = renderer.item_stack_icon_layer(stack.id, stack.meta);
+        assert_ne!(layer, 0);
+        assert!(layers.insert(layer));
+        let hot = renderer.item_stack_icon_in_world(stack.id, stack.meta, Some(&nether));
+        if stack.language_key_suffix() == Some("water") {
+            assert_ne!(hot, 0);
+            assert!(layers.insert(hot));
+        } else {
+            assert_eq!(layer, hot);
+        }
+        renderer.render_frame(&frame, &UiDrawList::new())?;
+        Ok(renderer.capture_offscreen_rgba()?.2)
+    };
+    let variants = ItemStack::bucket_icon_variants();
+    for group in variants.chunk_by(|a, b| a.0.id == b.0.id) {
+        let id = group[0].0.id;
+        let empty = capture_bucket(ItemStack::new(id, 1))?;
+        for (stack, icon) in group {
+            let filled = capture_bucket(*stack)?;
+            assert!(differing_pixels(&empty, &filled) > 20, "{icon}");
+        }
+    }
+    assert_eq!(layers.len(), 26);
     sim.inventory.slots[slot] = Some(ItemStack::new(MAP, 1));
     let mut capture = |sim: &Sim, name: &str, left: bool, sleeves: [bool; 2]| -> Result<Vec<u8>> {
         let mut frame = Frame::default();

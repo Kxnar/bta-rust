@@ -11,7 +11,8 @@ pub(crate) struct AtlasGpu {
     pub(crate) item_layers: BTreeMap<u16, u16>,
     /// Creative-catalog stacks whose icon depends on the metadata (dye colours,
     /// coloured items...): `(id, meta) -> layer`.
-    pub(crate) stack_layers: BTreeMap<(u16, i16), u16>,
+    stack_layers: BTreeMap<(u16, i16), u16>,
+    boiling_layers: BTreeMap<(u16, i16), u16>,
     pub(crate) cmask: TextureView,
     pub(crate) emiss: TextureView,
     pub(crate) layer_flags: Buffer,
@@ -504,6 +505,24 @@ fn upload_plane(q: &Queue, tex: &Texture, layer: u16, size: [u32; 2], pixels: &[
 }
 
 impl AtlasGpu {
+    pub(crate) fn stack_layer(
+        &self,
+        id: u16,
+        meta: i16,
+        world: Option<&bta_world::World>,
+    ) -> Option<u16> {
+        let key = (id, meta);
+        if world.is_some_and(|w| w.generator.world_type.is_nether())
+            && let Some(&layer) = self.boiling_layers.get(&key)
+        {
+            return Some(layer);
+        }
+        self.stack_layers
+            .get(&key)
+            .or_else(|| self.item_layers.get(&id))
+            .copied()
+    }
+
     pub(crate) fn set_mipmaps(
         &mut self,
         q: &Queue,
@@ -660,6 +679,12 @@ impl AtlasGpu {
         );
         // Preserve prepared block layer IDs. Inventory and hand draws can then
         // use the same sampler and the same instanced batch for item icons.
+        let buckets = bta_world::ItemStack::bucket_icon_variants();
+        // ItemBucket.getTextureStateName uses the world type's NETHER tag.
+        let boiling = buckets.iter().filter_map(|(stack, icon)| {
+            let (prefix, charges) = icon.split_once("/water_")?;
+            Some((*stack, format!("{prefix}/waterboiling_{charges}")))
+        });
         let mut names = assets
             .registry
             .items
@@ -677,11 +702,8 @@ impl AtlasGpu {
             .map(str::to_owned)
             .chain(std::iter::once("map_blank".to_owned()))
             // Partly filled buckets have sprites no catalog entry references.
-            .chain(
-                bta_world::ItemStack::bucket_icon_variants()
-                    .into_iter()
-                    .map(|(_, icon)| icon),
-            )
+            .chain(buckets.iter().map(|(_, icon)| icon.clone()))
+            .chain(boiling.clone().map(|(_, icon)| icon))
             .collect::<Vec<_>>();
         names.sort_unstable();
         names.dedup();
@@ -785,6 +807,9 @@ impl AtlasGpu {
         // Keyed by the runtime stack, so tagged catalog entries (bucket `State`/
         // `Charges` in the item Data) land on the metadata their stack carries
         // instead of colliding with the untagged entry of the same id/meta.
+        let boiling_layers = boiling
+            .filter_map(|(s, icon)| Some(((s.id, s.meta), *icon_layers.get(&icon)?)))
+            .collect();
         let stack_layers = assets
             .registry
             .creative_catalog
@@ -800,7 +825,7 @@ impl AtlasGpu {
                 (item_layers.get(&c.id) != Some(&layer)).then_some(((stack.id, stack.meta), layer))
             })
             .chain(
-                bta_world::ItemStack::bucket_icon_variants()
+                buckets
                     .into_iter()
                     .filter_map(|(s, icon)| Some(((s.id, s.meta), *icon_layers.get(&icon)?))),
             )
@@ -1012,6 +1037,7 @@ impl AtlasGpu {
             item_animations,
             item_layers,
             stack_layers,
+            boiling_layers,
             light,
             font,
             sprites,

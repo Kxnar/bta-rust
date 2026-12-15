@@ -294,8 +294,7 @@ fn fire_mask(world: &World, p: BlockPos) -> usize {
     use Direction::{Down, East, North, South, Up, West};
     let support = p.offset(Down);
     let below = world.block(support);
-    let double_slab = crate::block_props::is_slab(below) && world.meta(support) & 3 == 1;
-    if world.blocks.is_opaque(below) || double_slab || world.blocks.catches_fire(below) {
+    if world.blocks.is_normal_cube(below, world.meta(support)) || world.blocks.catches_fire(below) {
         return 0;
     }
     [West, East, North, South, Up]

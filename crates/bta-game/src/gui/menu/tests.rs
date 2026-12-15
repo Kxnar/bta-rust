@@ -270,12 +270,12 @@ fn menu_quiver_brush_armor_and_close_order() {
             ..Default::default()
         };
         s.inventory.slots[9] = Some(ItemStack::new(1, 64));
-        let head = SlotRef::Armor(3);
+        let head = SlotRef::Armor(0);
         click(&mut st, &mut s, head, Button::Left, false);
-        assert_eq!(s.player.armor[3], Some(ItemStack::new(1, 1)));
+        assert_eq!(s.player.armor[0], Some(ItemStack::new(1, 1)));
         assert_eq!(st.cursor, Some(ItemStack::new(1, 8)));
         apply(&mut st, MenuOp::Gather(head), &mut s, &book);
-        assert_eq!(s.player.armor[3], None);
+        assert_eq!(s.player.armor[0], None);
         assert_eq!(st.cursor, Some(ItemStack::new(1, 9)));
         assert_eq!(s.inventory.slots[9], Some(ItemStack::new(1, 64)));
         s.inventory.slots[1] = Some(ItemStack::new(1, 5));
@@ -285,9 +285,40 @@ fn menu_quiver_brush_armor_and_close_order() {
             &mut s,
             &book,
         );
-        assert_eq!(s.player.armor[3], Some(ItemStack::new(1, 1)));
+        assert_eq!(s.player.armor[0], Some(ItemStack::new(1, 1)));
         assert_eq!(s.inventory.slots[0], Some(ItemStack::new(1, 4)));
         assert_eq!(s.inventory.slots[1], None);
+    }
+    {
+        let mut s = sim();
+        let mut st = MenuState::default();
+        // MenuInventory rows and ItemArmor.onUse share HumanArmorShape's order.
+        for (slot, (leather, diamond)) in (16426..=16429).zip(16438..=16441).enumerate() {
+            for id in [leather, diamond] {
+                std::sync::Arc::make_mut(&mut s.registry)
+                    .item_properties
+                    .entry(id)
+                    .or_default()
+                    .armor_slot = Some(slot as u8);
+            }
+            let worn = Some(ItemStack::new(leather, 1));
+            let piece = Some(ItemStack::new(diamond, 1));
+            s.inventory.slots[18] = worn;
+            click(&mut st, &mut s, SlotRef::Inv(18), Button::Left, true);
+            assert_eq!(s.player.armor[slot], worn);
+            s.inventory.slots[0] = piece;
+            s.step(bta_world::InputFrame {
+                use_pressed: true,
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(s.player.armor[slot], piece);
+            assert_eq!(s.inventory.held(), worn);
+            click(&mut st, &mut s, SlotRef::Armor(slot), Button::Left, false);
+            assert_eq!(st.cursor, piece);
+            click(&mut st, &mut s, SlotRef::Armor(slot), Button::Left, false);
+            assert_eq!(s.player.armor[slot], piece);
+        }
     }
     {
         let mut s = sim();
@@ -303,10 +334,10 @@ fn menu_quiver_brush_armor_and_close_order() {
             meta: 3,
             ..ItemStack::new(item, 1)
         });
-        s.player.armor[3] = worn;
+        s.player.armor[0] = worn;
         s.inventory.slots[18] = spare;
         click(&mut st, &mut s, SlotRef::Inv(18), Button::Left, true);
-        assert_eq!(s.player.armor[3], worn);
+        assert_eq!(s.player.armor[0], worn);
         assert_eq!(s.inventory.slots[18], spare);
     }
     {

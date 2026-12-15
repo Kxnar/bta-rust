@@ -170,7 +170,14 @@ fn portal_destination_mapping_and_reuse() {
         };
         sim.mounted_entity().expect("remounted");
         assert_eq!(pigs(&sim), vec![arrive + DVec3::Y * 1.62]);
+        // Reopen immediately after OW -> Nether to verify the ridden pig and arrival are persisted.
+        drop(sim);
+        let mut sim = Sim::new(World::open_save_dir(&dir).unwrap()).unwrap();
+        assert_eq!(sim.dimension, 1);
+        assert_eq!(sim.player.position, arrive);
+        sim.mounted_entity().expect("remounted after reopen");
         sim.dismount();
+        sim.player.gamemode = crate::player::Gamemode::Creative;
         let below = BlockPos::from_coords([arrive.x, arrive.y - 0.5, arrive.z]);
         assert_eq!(arrive.y.fract(), 0.5, "{arrive}");
         assert_eq!(sim.world.block(below), PORTAL_NETHER, "{arrive}");
@@ -190,6 +197,112 @@ fn portal_destination_mapping_and_reuse() {
         let home = sim.player.position;
         assert_eq!(home.y, 21.5, "{home}");
         assert!((3.0..=4.0).contains(&home.x) && home.z == 2.5, "{home}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    {
+        // Distance-ordered saved-chunk portal search: exact Java (cx, cz, wx, wz)
+        // tie-breaking, colour filtering, wave pruning, async-pending chunks, and
+        // resident-only post-generation lookup.
+        let dir = std::env::temp_dir().join(format!(
+            "bta-world-portal-search-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut world = World::create_new(&dir, "PortalSearch", 12345, WorldType::Flat).unwrap();
+        // Populate chunks across several rings, including two symmetric ties and a distant portal.
+        let coords = [
+            ChunkPos { x: 0, z: 0 },
+            ChunkPos { x: -2, z: 0 },
+            ChunkPos { x: 1, z: 0 },
+            ChunkPos { x: 3, z: 0 },
+            ChunkPos { x: 5, z: 5 },
+        ];
+        world.ensure_chunks(coords).unwrap();
+        // Closer red portal in (0, 0) must be ignored when searching for purple.
+        let red_origin = p(2, 21, 2);
+        frame(&mut world, red_origin, false);
+        world.set_block(red_origin, FIRE, 0);
+        world.set_portal_color(red_origin, 14);
+        // Exact horizontal distance tie from (0.0, 2.5):
+        // (-17, 2) -> (-16.5)^2 + 0.0^2 = 272.25 (cx = -2)
+        // ( 16, 2) -> ( 16.5)^2 + 0.0^2 = 272.25 (cx =  1)
+        // Java visits cx = -2 before cx = 1, so (-17, 2) must win.
+        let west_origin = p(-17, 21, 2);
+        frame(&mut world, west_origin, true);
+        world.set_block(west_origin, FIRE, 0);
+        assert_eq!(world.block(west_origin), PORTAL_NETHER);
+        let east_origin = p(16, 21, 2);
+        frame(&mut world, east_origin, true);
+        world.set_block(east_origin, FIRE, 0);
+        assert_eq!(world.block(east_origin), PORTAL_NETHER);
+        // Far purple portal (~115 blocks from origin, inside 128-block radius).
+        let far_origin = p(82, 21, 82);
+        frame(&mut world, far_origin, false);
+        world.set_block(far_origin, FIRE, 0);
+        assert_eq!(world.block(far_origin), PORTAL_NETHER);
+        world.save_dirty_chunks().unwrap();
+        drop(world);
+
+        // Fresh unopened chunks: search scans disk without inserting distant chunks.
+        let mut world = World::open_save_dir(&dir).unwrap();
+        let exit = world
+            .find_portal_exit(0.0, 2.5, 21.0, Some(portal::PURPLE))
+            .unwrap()
+            .expect("purple portal found");
+        assert_eq!(exit, DVec3::new(-16.5, 21.5, 3.0));
+        assert!(
+            !world.has_chunk(ChunkPos { x: 5, z: 5 }),
+            "distant non-winning chunk must not be inserted into World"
+        );
+        // Searching for red finds the closer red portal.
+        let red_exit = world
+            .find_portal_exit(0.0, 2.5, 21.0, Some(14))
+            .unwrap()
+            .expect("red portal found");
+        assert_eq!(red_exit, DVec3::new(3.0, 21.5, 2.5));
+        // Searching near the distant portal finds it even across waves.
+        let far_exit = world
+            .find_portal_exit(82.0, 82.0, 21.0, Some(portal::PURPLE))
+            .unwrap()
+            .expect("far portal found");
+        assert_eq!(far_exit, DVec3::new(83.0, 21.5, 82.5));
+
+        // Async-evicted chunk in the storage pending queue is still discovered.
+        world.set_async_eviction(true);
+        let async_origin = p(50, 21, 2);
+        world.ensure_chunk(async_origin.chunk()).unwrap();
+        frame(&mut world, async_origin, false);
+        world.set_block(async_origin, FIRE, 0);
+        world
+            .unload_chunks(|cp| cp != async_origin.chunk())
+            .unwrap();
+        assert!(!world.has_chunk(async_origin.chunk()));
+        let async_exit = world
+            .find_portal_exit(50.5, 2.5, 21.0, Some(portal::PURPLE))
+            .unwrap()
+            .expect("async-evicted portal found");
+        assert_eq!(async_exit, DVec3::new(51.0, 21.5, 2.5));
+
+        // Resident-only lookup after generate_portal finds the freshly lit frame
+        // with proper portal block light (11).
+        let mut gen_world = World::new(42, WorldType::Flat);
+        let blocks = gen_world.blocks.clone();
+        gen_world
+            .generate_portal(0.5, 0.5, 21.0, Some(portal::PURPLE), 0, |id| {
+                blocks.is_solid(id)
+            })
+            .unwrap();
+        let gen_exit = gen_world
+            .find_portal_exit_resident(0.5, 0.5, 21.0, Some(portal::PURPLE))
+            .unwrap()
+            .expect("generated portal found");
+        let cell = BlockPos::from_coords([gen_exit.x, gen_exit.y - 0.5, gen_exit.z]);
+        assert_eq!(gen_world.block(cell), PORTAL_NETHER);
+        assert_eq!(gen_world.packed_light(cell) & 15, 11);
+
+        drop(world);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

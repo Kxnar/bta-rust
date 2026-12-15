@@ -247,36 +247,27 @@ pub(super) fn tick_flying_mob(e: &mut Entity<WorldEntityKind>, world: &World, pl
     if e.state.kind == WorldEntityKind::Mob(MobSpecies::Butterfly) && !e.dying() {
         butterfly_course(e, world, player);
     }
-    if matches!(
-        e.state.kind,
-        WorldEntityKind::Mob(MobSpecies::Ghast | MobSpecies::Butterfly)
-    ) {
-        let drag = f64::from(mob_movement_scale(world, e.state.position, e.grounded));
-        let velocity = e.spike_motion();
-        let movement = move_body(world, e.ext_bounds(), velocity, e.grounded, 0.5);
-        e.state.position += movement.delta;
-        e.grounded = movement.grounded;
-        for axis in 0..3 {
-            if movement.delta[axis] != velocity[axis] {
-                e.velocity[axis] = 0.;
-            }
-        }
-        e.velocity *= drag;
-        return;
-    }
-    if e.wander == 0 {
-        let v = DVec3::new(
-            f64::from(e.rng.next_float() * 2. - 1.),
-            f64::from(e.rng.next_float() * 2. - 1.),
-            f64::from(e.rng.next_float() * 2. - 1.),
-        );
-        e.velocity += v.normalize_or_zero() * 0.1;
-        e.wander = e.rng.next_int_bounded(5) as u32 + 2;
-    }
-    e.wander -= 1;
+    // MobFireflyCluster.updateAI is empty. Its particles move independently
+    // of the cluster, which only carries existing motion through MobFlying.
+    let body = e.ext_bounds();
+    let drag = if let Some((_, current)) = swimming::water_contact(world, body) {
+        e.velocity += current;
+        0.8
+    } else if swimming::in_lava(world, body) {
+        0.5
+    } else {
+        f64::from(mob_movement_scale(world, e.state.position, e.grounded))
+    };
     let velocity = e.spike_motion();
-    e.state.position += move_body(world, e.ext_bounds(), velocity, false, 0.).delta;
-    e.velocity *= 0.91;
+    let movement = move_body(world, body, velocity, e.grounded, 0.5);
+    e.state.position += movement.delta;
+    e.grounded = movement.grounded;
+    for axis in 0..3 {
+        if movement.delta[axis] != velocity[axis] {
+            e.velocity[axis] = 0.;
+        }
+    }
+    e.velocity *= drag;
 }
 
 impl<K> Entity<K> {
@@ -474,6 +465,32 @@ fn butterfly_flight_matches_near_and_far_player_offsets() {
     let mut world = World::new(123, crate::WorldType::Empty);
     world.ensure_chunk(crate::ChunkPos { x: 0, z: 0 }).unwrap();
     let p = DVec3::new(8.5, 21.5, 8.5);
+    // MobFlying.moveEntityWithHeading over 20 ticks, with no AI impulse.
+    for (fluid, initial, distance) in [
+        (crate::ids::AIR, 0., 0.),
+        (crate::ids::AIR, 0.1, 0.942616940837),
+        (crate::ids::FLUID_WATER_STILL, 0.1, 0.494235392477),
+        (crate::ids::FLUID_LAVA_STILL, 0.1, 0.199999809265),
+    ] {
+        let start = p + DVec3::Y * 10.;
+        for x in 6..=11 {
+            for z in 6..=11 {
+                for y in 30..=34 {
+                    world.set_block(BlockPos { x, y, z }, fluid, 0);
+                }
+            }
+        }
+        let mut e = Entity::new(
+            1,
+            WorldEntityKind::Mob(MobSpecies::FireflyCluster),
+            start,
+            DVec3::Z * initial,
+        );
+        for _ in 0..20 {
+            tick_flying_mob(&mut e, &world, p);
+        }
+        assert!((e.state.position - start - DVec3::Z * distance).length() < 1e-9);
+    }
     for dx in [-3_f64, -1., -0.5, 0.5, 1., 3.] {
         for seed in 0..24 {
             let mut e = Entity::new(
