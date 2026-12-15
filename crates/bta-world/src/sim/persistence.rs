@@ -169,6 +169,9 @@ impl Sim {
         if async_write && with_metadata {
             storage.enqueue_metadata_and_player(tag.clone())?;
         } else {
+            if !with_metadata {
+                storage.discard_queued_metadata();
+            }
             storage.save_player(tag.clone())?;
             if with_metadata {
                 storage.save_metadata()?;

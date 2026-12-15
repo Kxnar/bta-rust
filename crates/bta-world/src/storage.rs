@@ -24,7 +24,7 @@ struct ChunkSaveJob {
     root: PathBuf,
     dim: i32,
     region: (i32, i32),
-    chunks: Vec<Arc<ChunkData>>,
+    chunks: BTreeMap<(i32, i32), Arc<ChunkData>>,
 }
 
 struct MetadataSaveJob {
@@ -249,13 +249,13 @@ impl SaveGate {
                                 &job.root,
                                 job.dim,
                                 job.region,
-                                job.chunks.iter().map(Arc::as_ref),
+                                job.chunks.values().map(Arc::as_ref),
                             );
                             let mut q = inner.async_q.lock();
                             if let Err(e) = res {
                                 // Keep failed snapshots in `pending` so reads see the
                                 // latest state and a later save can retry them.
-                                for c in &job.chunks {
+                                for c in job.chunks.values() {
                                     q.failed_chunks.push((
                                         job.dim,
                                         ChunkPos {
@@ -268,7 +268,7 @@ impl SaveGate {
                                     q.last_err = Some(e);
                                 }
                             } else {
-                                for c in &job.chunks {
+                                for c in job.chunks.values() {
                                     let key = (
                                         job.dim,
                                         ChunkPos {
@@ -627,11 +627,14 @@ impl WorldStorage {
         self.dim_dir().join("region").join(format!("r.{x}.{z}.mcr"))
     }
     pub fn load_chunk(&self, p: ChunkPos) -> io::Result<Option<ChunkData>> {
-        Ok(self.load_chunk_checked(p)?.map(|(c, _)| c))
+        Ok(self.load_chunk_checked(p)?.map(|(c, _, _)| c))
     }
     /// [`Self::load_chunk`], also reporting whether the saved chunk had no
-    /// `HeightMap` (Java then recalculates height and sky light, SAVE-07).
-    pub(crate) fn load_chunk_checked(&self, p: ChunkPos) -> io::Result<Option<(ChunkData, bool)>> {
+    /// `HeightMap` (SAVE-07) and whether its coordinates were relocated (SAVE-31).
+    pub(crate) fn load_chunk_checked(
+        &self,
+        p: ChunkPos,
+    ) -> io::Result<Option<(ChunkData, bool, bool)>> {
         if let Some(cached) = self
             .io_gate
             .inner
@@ -641,10 +644,10 @@ impl WorldStorage {
             .get(&(self.dim, p))
             .cloned()
         {
-            return Ok(Some(((*cached).clone(), false)));
+            return Ok(Some(((*cached).clone(), false, false)));
         }
         let _guard = self.io_gate.inner.io.read();
-        let read = || -> io::Result<(ChunkData, bool)> {
+        let read = || -> io::Result<(ChunkData, bool, bool)> {
             let (_, t) = RegionFile::open_readonly(self.region((p.x >> 5, p.z >> 5)))?
                 .read_chunk_nbt(p.x, p.z)?;
             let mut c = ChunkData::from_nbt(&t)?;
@@ -654,7 +657,8 @@ impl WorldStorage {
             tracing::trace!(x = p.x, z = p.z, "read region chunk");
             // ChunkLoaderRegion.loadChunk relocates a chunk whose embedded
             // coordinates disagree with its region slot (SAVE-31).
-            if (c.x_pos, c.z_pos) != (p.x, p.z) {
+            let relocated = (c.x_pos, c.z_pos) != (p.x, p.z);
+            if relocated {
                 tracing::warn!(
                     x = p.x,
                     z = p.z,
@@ -664,7 +668,7 @@ impl WorldStorage {
                 );
                 (c.x_pos, c.z_pos) = (p.x, p.z);
             }
-            Ok((c, no_height_map))
+            Ok((c, no_height_map, relocated))
         };
         match read() {
             Ok(c) => Ok(Some(c)),
@@ -701,14 +705,39 @@ impl WorldStorage {
                 Arc::clone(c),
             );
         }
-        q.queue.push_back(SaveJob::Chunks(ChunkSaveJob {
-            root: self.root.clone(),
-            dim: self.dim,
-            region,
-            chunks: wrapped,
-        }));
+        // Coalesce into any already-queued job for the same region so repeated
+        // pause-save or eviction ticks don't multiply `FlushFileBuffers` / `fdatasync` calls.
+        if let Some(SaveJob::Chunks(existing)) = q.queue.iter_mut().find(|job| {
+            matches!(
+                job,
+                SaveJob::Chunks(j) if j.dim == self.dim && j.region == region && j.root == self.root
+            )
+        }) {
+            for c in wrapped {
+                existing.chunks.insert((c.x_pos, c.z_pos), c);
+            }
+        } else {
+            let chunks = wrapped
+                .into_iter()
+                .map(|c| ((c.x_pos, c.z_pos), c))
+                .collect();
+            q.queue.push_back(SaveJob::Chunks(ChunkSaveJob {
+                root: self.root.clone(),
+                dim: self.dim,
+                region,
+                chunks,
+            }));
+        }
         self.io_gate.inner.cv.notify_one();
         Ok(())
+    }
+    /// Drop any queued (not yet running) async metadata job for this dimension when
+    /// an authoritative synchronous save is about to write newer player + level metadata.
+    pub(crate) fn discard_queued_metadata(&self) {
+        let mut q = self.io_gate.inner.async_q.lock();
+        let dim = self.dim;
+        q.queue
+            .retain(|job| !matches!(job, SaveJob::Metadata(m) if m.dim == dim));
     }
     pub(crate) fn is_async_idle(&self) -> bool {
         self.io_gate.is_idle()
@@ -843,6 +872,13 @@ impl WorldStorage {
     }
 
     pub fn save_metadata(&self) -> io::Result<()> {
+        {
+            let mut q = self.io_gate.inner.async_q.lock();
+            let dim = self.dim;
+            q.queue.retain(|job| {
+                !matches!(job, SaveJob::Metadata(m) if m.dim == dim && m.player_file.is_none())
+            });
+        }
         self.io_gate.flush()?;
         let _guard = self.io_gate.inner.io.write();
         self.io_gate.inner.session.check()?;

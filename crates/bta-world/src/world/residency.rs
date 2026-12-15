@@ -44,6 +44,16 @@ impl World {
     ) -> io::Result<ChunkData> {
         Self::prepare(storage, generator, block_table, pos).map(|(data, _)| data)
     }
+    /// Like [`Self::prepare_chunk_data`], also returning whether the chunk is newly
+    /// generated or repaired and therefore needs to be persisted (`dirty = true`).
+    pub fn prepare_chunk_for_insert(
+        storage: Option<&WorldStorage>,
+        generator: &WorldGenerator,
+        block_table: &BlockTable,
+        pos: ChunkPos,
+    ) -> io::Result<(ChunkData, bool)> {
+        Self::prepare(storage, generator, block_table, pos)
+    }
     fn prepare(
         storage: Option<&WorldStorage>,
         generator: &WorldGenerator,
@@ -57,17 +67,16 @@ impl World {
             ));
         }
         if let Some(storage) = storage
-            && let Some((mut c, no_height_map)) =
-                Self::load_saved(storage, generator, block_table, pos)?
+            && let Some((mut c, dirty)) = Self::load_saved(storage, generator, block_table, pos)?
         {
             if generator.world_type.streamed_population() {
-                return Ok((c, no_height_map));
+                return Ok((c, dirty));
             }
             let populated = c.terrain_populated;
             generator.decorate_with_table(&mut c, block_table);
             // `insert_chunk` finishes a new population with the world's weather.
             c.terrain_populated = populated;
-            return Ok((c, no_height_map || !populated));
+            return Ok((c, dirty || !populated));
         }
         if generator.world_type.streamed_population() {
             return Ok((generator.generate(pos.x, pos.z), true));
@@ -85,14 +94,14 @@ impl World {
         block_table: &BlockTable,
         pos: ChunkPos,
     ) -> io::Result<Option<(ChunkData, bool)>> {
-        let Some((mut c, no_height_map)) = storage.load_chunk_checked(pos)? else {
+        let Some((mut c, no_height_map, relocated)) = storage.load_chunk_checked(pos)? else {
             return Ok(None);
         };
         if no_height_map {
             recalc_height_and_sky_light(&mut c, block_table, generator.world_type.has_ceiling());
         }
-        import::repair_chunk(&mut c, generator);
-        Ok(Some((c, no_height_map)))
+        let repaired = import::repair_chunk(&mut c, generator);
+        Ok(Some((c, no_height_map || relocated || repaired)))
     }
     pub(crate) fn load_entities(&mut self, entities: &mut crate::entities::Entities) {
         if self.unloaded_entity_chunks.is_empty() {
@@ -371,7 +380,7 @@ impl World {
             .and_then(|storage| storage.load_chunk_checked(p).ok().flatten());
         let spill = self.population_spill.get(&p);
         let mut c = match stored {
-            Some((c, _)) => c,
+            Some((c, _, _)) => c,
             None if spill.is_some() => self.generator.generate_unlit(p.x, p.z),
             None => return None,
         };

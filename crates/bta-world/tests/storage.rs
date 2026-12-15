@@ -44,6 +44,7 @@ impl Drop for Temp {
 }
 #[test]
 fn storage_pause_save_corrupt_and_world_type_open() -> anyhow::Result<()> {
+    prepare_chunk_for_insert_dirty_flag_and_async_coalescing()?;
     {
         let temp = Temp::new()?;
         let mut world = World::new(0, WorldType::Empty);
@@ -1325,5 +1326,103 @@ fn storage_beds_respawn_and_ridden_mount() -> anyhow::Result<()> {
         assert!(!player_fields(&sim).contains_key("Vehicle"));
         assert_eq!(pigs(&sim), 1);
     }
+    Ok(())
+}
+
+fn prepare_chunk_for_insert_dirty_flag_and_async_coalescing() -> anyhow::Result<()> {
+    let tmp = Temp::new()?;
+    let mut sim = Sim::new(World::create_new(
+        &tmp.0,
+        "Coalesce",
+        FLAT_ORIGIN_SEED,
+        WorldType::Flat,
+    )?)?;
+    sim.world.set_async_eviction(true);
+
+    // Populate a row of chunks and flush via repeated async pause_screen_save ticks
+    // followed by a final save_dirty_chunks (which also discards stale queued metadata).
+    let positions: Vec<ChunkPos> = (0..16).map(|x| ChunkPos { x, z: 0 }).collect();
+    sim.world.ensure_chunks(positions.clone())?;
+    for (i, &p) in positions.iter().enumerate() {
+        sim.world.set_block(
+            BlockPos {
+                x: p.x * 16 + 1,
+                y: 8,
+                z: 1,
+            },
+            if i % 2 == 0 { STONE } else { SAND },
+            0,
+        );
+    }
+    // Enqueue first wave asynchronously, then modify chunk (0, 0) again so the
+    // coalesced region job must keep the newest snapshot.
+    assert!(!sim.pause_screen_save(0)?);
+    sim.world.set_block(BlockPos { x: 1, y: 8, z: 1 }, DIRT, 0);
+    let _ = sim.pause_screen_save(1)?;
+    let _ = sim.pause_screen_save(2)?;
+    sim.save_dirty_chunks()?;
+    drop(sim);
+
+    // Reopening clean saved chunks must report dirty = false, while a brand-new chunk
+    // reports dirty = true, and all coalesced edits must be on disk.
+    let reopened = World::open_save_dir(&tmp.0)?;
+    for (i, &p) in positions.iter().enumerate() {
+        let (data, dirty) = World::prepare_chunk_for_insert(
+            reopened.storage.as_ref(),
+            &reopened.generator,
+            &reopened.blocks,
+            p,
+        )?;
+        assert!(!dirty, "clean saved chunk {p:?} should not be marked dirty");
+        let expected = if i == 0 {
+            DIRT
+        } else if i % 2 == 0 {
+            STONE
+        } else {
+            SAND
+        };
+        assert_eq!(data.get_block(1, 8, 1) & 0x3fff, expected);
+    }
+    let (_, fresh_dirty) = World::prepare_chunk_for_insert(
+        reopened.storage.as_ref(),
+        &reopened.generator,
+        &reopened.blocks,
+        ChunkPos { x: 99, z: 99 },
+    )?;
+    assert!(fresh_dirty, "newly generated chunk must be marked dirty");
+
+    // A saved chunk needing repair (unknown block ID) must still report dirty = true.
+    let repair_pos = ChunkPos { x: 2, z: 0 };
+    let mut bad = reopened
+        .storage
+        .as_ref()
+        .unwrap()
+        .load_chunk(repair_pos)?
+        .unwrap();
+    // A relocated chunk needs rewriting, but its existing height map stays intact.
+    let mut misplaced = bad.clone();
+    misplaced.height_map[0] = 42;
+    bta_core::region::RegionFile::open_or_create(tmp.0.join("dimensions/0/region/r.1.0.mcr"))?
+        .write_chunk_nbt(32, 0, "", &misplaced.to_nbt())?;
+    let (relocated, dirty) = World::prepare_chunk_for_insert(
+        reopened.storage.as_ref(),
+        &reopened.generator,
+        &reopened.blocks,
+        ChunkPos { x: 32, z: 0 },
+    )?;
+    assert!(dirty);
+    assert_eq!((relocated.x_pos, relocated.z_pos), (32, 0));
+    assert_eq!(relocated.height_map[0], 42);
+
+    bad.sections[0].as_mut().unwrap().blocks[0] = 0x3ffe;
+    reopened.storage.as_ref().unwrap().save_chunk(&bad)?;
+    let (repaired, repaired_dirty) = World::prepare_chunk_for_insert(
+        reopened.storage.as_ref(),
+        &reopened.generator,
+        &reopened.blocks,
+        repair_pos,
+    )?;
+    assert!(repaired_dirty, "repaired chunk must be marked dirty");
+    assert_eq!(repaired.get_block(0, 0, 0) & 0x3fff, AIR);
     Ok(())
 }

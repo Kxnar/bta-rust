@@ -74,20 +74,24 @@ const fn is_tile_block(id: u16) -> bool {
     )
 }
 
-pub(super) fn repair_chunk(c: &mut ChunkData, generator: &WorldGenerator) {
-    rebind_tiles(c);
-    drop_foreign_entities(c);
-    remove_unknown_blocks(c);
-    resolve_climate(c, generator);
+pub(super) fn repair_chunk(c: &mut ChunkData, generator: &WorldGenerator) -> bool {
+    let mut changed = false;
+    changed |= rebind_tiles(c);
+    changed |= drop_foreign_entities(c);
+    changed |= remove_unknown_blocks(c);
+    changed |= resolve_climate(c, generator);
+    changed
 }
 
 /// `Chunk.addTileEntity`: a tile belongs to the cell of this chunk its X and Z
 /// wrap into, and is discarded when that cell holds no tile block (SAVE-30).
 /// The last tile bound to a cell replaces the others.
-fn rebind_tiles(c: &mut ChunkData) {
+fn rebind_tiles(c: &mut ChunkData) -> bool {
     let (x0, z0) = (c.x_pos.wrapping_mul(16), c.z_pos.wrapping_mul(16));
+    let before = c.tile_entities.len();
+    let mut changed = false;
     let mut taken = BTreeSet::new();
-    let mut kept: Vec<Tag> = Vec::with_capacity(c.tile_entities.len());
+    let mut kept: Vec<Tag> = Vec::with_capacity(before);
     for mut tile in std::mem::take(&mut c.tile_entities).into_iter().rev() {
         let [x, y, z] = ["x", "y", "z"].map(|key| tile.get_int(key).unwrap_or(0));
         let pos = BlockPos {
@@ -101,50 +105,59 @@ fn rebind_tiles(c: &mut ChunkData) {
             )
             || !taken.insert(pos)
         {
+            changed = true;
             continue;
         }
         let Tag::Compound(fields) = &mut tile else {
+            changed = true;
             continue;
         };
         if (x, z) != (pos.x, pos.z) || fields.get("y").is_none() {
             for (key, v) in [("x", pos.x), ("y", pos.y), ("z", pos.z)] {
                 fields.insert(key.into(), Tag::Int(v));
             }
+            changed = true;
         }
-        crate::legacy_items::convert_basket(fields);
+        changed |= crate::legacy_items::convert_basket(fields);
         kept.push(tile);
     }
     kept.reverse();
     c.tile_entities = kept;
+    changed || c.tile_entities.len() != before
 }
 
 /// `Chunk.addEntity` refuses an entity whose position is in another chunk, so
 /// it is neither simulated nor saved again (SAVE-48).
-fn drop_foreign_entities(c: &mut ChunkData) {
+fn drop_foreign_entities(c: &mut ChunkData) -> bool {
     let here = ChunkPos {
         x: c.x_pos,
         z: c.z_pos,
     };
+    let before = c.entities.len();
     c.entities.retain(|t| {
         crate::save_state::vector(t, "Pos").is_none_or(|p| crate::sim::column(p) == here)
     });
+    c.entities.len() != before
 }
 
 /// `MissingBlockFixer`: an ID without a registered block becomes air (SAVE-32).
-fn remove_unknown_blocks(c: &mut ChunkData) {
+fn remove_unknown_blocks(c: &mut ChunkData) -> bool {
+    let mut changed = false;
     for section in c.sections.iter_mut().flatten() {
         for id in &mut section.blocks {
             if !known_block(*id) {
                 *id = crate::ids::AIR;
+                changed = true;
             }
         }
     }
+    changed
 }
 
 /// `World.getBlockTemperature`, `getBlockHumidity` and `getBlockBiome` ask the
 /// biome provider for any cell the save left unset, and the reader unsets cells
 /// whose saved biome name is not registered (SAVE-09, SAVE-37).
-fn resolve_climate(c: &mut ChunkData, generator: &WorldGenerator) {
+fn resolve_climate(c: &mut ChunkData, generator: &WorldGenerator) -> bool {
     let mut registered = [false; 128];
     for (key, &id) in &c.biome_registry {
         if let Ok(id @ 0..=127) = usize::try_from(id)
@@ -153,7 +166,9 @@ fn resolve_climate(c: &mut ChunkData, generator: &WorldGenerator) {
             registered[id] = true;
         }
     }
+    let before_biomes = c.biome_registry.len();
     c.biome_registry.retain(|key, _| biomes::is_registered(key));
+    let mut changed = c.biome_registry.len() != before_biomes;
     let unset = |&id: &i8| id < 0 || !registered[id as usize];
     let no_biome = c
         .sections
@@ -163,8 +178,9 @@ fn resolve_climate(c: &mut ChunkData, generator: &WorldGenerator) {
     let missing = |map: &[f64; 256]| map.contains(&f64::NEG_INFINITY);
     let (no_temperature, no_humidity) = (missing(&c.temperature_map), missing(&c.humidity_map));
     if !(no_biome || no_temperature || no_humidity) {
-        return;
+        return changed;
     }
+    changed = true;
     let provider = generator.climate(c.x_pos, c.z_pos);
     for i in 0..256 {
         if c.temperature_map[i] == f64::NEG_INFINITY {
@@ -179,7 +195,7 @@ fn resolve_climate(c: &mut ChunkData, generator: &WorldGenerator) {
         }
     }
     if !no_biome {
-        return;
+        return changed;
     }
     // The provider's IDs are the native ones; the save may use others.
     let mut ids = [-1i8; 128];
@@ -204,6 +220,7 @@ fn resolve_climate(c: &mut ChunkData, generator: &WorldGenerator) {
             }
         }
     }
+    changed
 }
 
 #[cfg(test)]

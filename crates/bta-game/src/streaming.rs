@@ -1,7 +1,7 @@
 //! Off-thread chunk streaming around the player.
 //!
 //! Chunk load/generate/decorate work runs on a dedicated rayon pool through
-//! [`World::prepare_chunk_data`] and comes back over a crossbeam channel, so the
+//! [`World::prepare_chunk_for_insert`] and comes back over a crossbeam channel, so the
 //! render thread only pays for [`World::insert_chunk`]. Requests go out nearest-first
 //! (a precomputed spiral around the player chunk) and live play inserts a bounded
 //! number of chunks per frame; headless runs call [`ChunkStreamer::flush`] instead.
@@ -25,7 +25,7 @@ pub(crate) const LIVE_INSERT_BUDGET: usize = 6;
 /// Wall-clock cap for main-thread chunk insertions per live frame (always inserts >= 1).
 const LIVE_INSERT_TIME_CAP: Duration = Duration::from_micros(1500);
 
-type JobResult = (ChunkPos, u64, std::io::Result<ChunkData>);
+type JobResult = (ChunkPos, u64, std::io::Result<(ChunkData, bool)>);
 
 /// Chunk offsets in a square of `radius`, ordered by distance from the center.
 pub(crate) fn spiral(radius: u32) -> Vec<(i32, i32)> {
@@ -52,7 +52,7 @@ pub(crate) struct ChunkStreamer {
     table: Arc<BlockTable>,
     storage: Arc<Option<WorldStorage>>,
     pending: HashMap<ChunkPos, u64>,
-    ready: Vec<(ChunkPos, ChunkData)>,
+    ready: Vec<(ChunkPos, ChunkData, bool)>,
     ready_set: HashSet<ChunkPos>,
     next_ticket: u64,
     radius: u32,
@@ -140,7 +140,8 @@ impl ChunkStreamer {
             self.storage.clone(),
         );
         self.pool.spawn(move || {
-            let r = World::prepare_chunk_data(storage.as_ref().as_ref(), &generator, &table, p);
+            let r =
+                World::prepare_chunk_for_insert(storage.as_ref().as_ref(), &generator, &table, p);
             let _ = tx.send((p, ticket, r));
         });
     }
@@ -150,9 +151,9 @@ impl ChunkStreamer {
             return Ok(()); // cancelled by an unload or reset
         }
         self.pending.remove(&p);
-        let data = r.with_context(|| format!("preparing chunk {}, {}", p.x, p.z))?;
+        let (data, dirty) = r.with_context(|| format!("preparing chunk {}, {}", p.x, p.z))?;
         if !chunk_loaded(world, p) && self.ready_set.insert(p) {
-            self.ready.push((p, data));
+            self.ready.push((p, data, dirty));
         }
         Ok(())
     }
@@ -182,7 +183,7 @@ impl ChunkStreamer {
             return 0;
         }
         let r = self.radius as i32 + UNLOAD_MARGIN as i32;
-        self.ready.retain(|(p, _)| {
+        self.ready.retain(|(p, _, _)| {
             let keep = (p.x - center.x).abs().max((p.z - center.z).abs()) <= r;
             if !keep {
                 self.ready_set.remove(p);
@@ -190,7 +191,7 @@ impl ChunkStreamer {
             keep
         });
         // Nearest last so `pop` yields nearest first.
-        self.ready.sort_by_key(|(p, _)| {
+        self.ready.sort_by_key(|(p, _, _)| {
             std::cmp::Reverse((p.x - center.x).pow(2) + (p.z - center.z).pow(2))
         });
         let start = Instant::now();
@@ -200,12 +201,14 @@ impl ChunkStreamer {
             if capped && n > 0 && start.elapsed() >= LIVE_INSERT_TIME_CAP {
                 break;
             }
-            let Some((pos, data)) = self.ready.pop() else {
+            let Some((pos, data, dirty)) = self.ready.pop() else {
                 break;
             };
             self.ready_set.remove(&pos);
-            // Storage-less worlds never save, so their chunks must not be dirty.
-            sim.world.insert_chunk(data, self.storage.is_some());
+            // Storage-less worlds never save, and clean chunks loaded from disk
+            // should not be re-compressed and flushed on eviction or quit.
+            sim.world
+                .insert_chunk(data, self.storage.is_some() && dirty);
             on_insert(pos);
             n += 1;
         }

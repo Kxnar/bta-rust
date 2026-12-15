@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "bta-assets"
-version = "8.0.1-b4"
+version = "8.0.1-b5"
 dependencies = [
  "anyhow",
  "bincode",
@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "bta-audio"
-version = "8.0.1-b4"
+version = "8.0.1-b5"
 dependencies = [
  "bta-assets",
  "bta-core",
@@ -325,7 +325,7 @@ dependencies = [
 
 [[package]]
 name = "bta-core"
-version = "8.0.1-b4"
+version = "8.0.1-b5"
 dependencies = [
  "anyhow",
  "flate2",
@@ -334,7 +334,7 @@ dependencies = [
 
 [[package]]
 name = "bta-game"
-version = "8.0.1-b4"
+version = "8.0.1-b5"
 dependencies = [
  "anyhow",
  "arboard",
@@ -364,7 +364,7 @@ dependencies = [
 
 [[package]]
 name = "bta-prepare"
-version = "8.0.1-b4"
+version = "8.0.1-b5"
 dependencies = [
  "anyhow",
  "bta-assets",
@@ -380,7 +380,7 @@ dependencies = [
 
 [[package]]
 name = "bta-render"
-version = "8.0.1-b4"
+version = "8.0.1-b5"
 dependencies = [
  "anyhow",
  "bta-assets",
@@ -399,7 +399,7 @@ dependencies = [
 
 [[package]]
 name = "bta-world"
-version = "8.0.1-b4"
+version = "8.0.1-b5"
 dependencies = [
  "anyhow",
  "bta-core",

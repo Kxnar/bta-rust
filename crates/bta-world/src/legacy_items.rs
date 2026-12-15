@@ -104,17 +104,18 @@ pub(crate) fn read(t: &Tag) -> Option<(u16, i16, Option<Cow<'_, Tag>>)> {
 }
 
 /// `BasketEntry.read`: baskets keep their own entry codec, which converts
-/// only legacy buckets (SAVE-25).
-pub(crate) fn convert_basket(tile: &mut Compound) {
+/// only legacy buckets (SAVE-25). Returns whether any entry was rewritten.
+pub(crate) fn convert_basket(tile: &mut Compound) -> bool {
     if !matches!(
         tile.get("id"),
         Some(Tag::String(id)) if matches!(id.as_str(), "minecraft:basket" | "Basket")
     ) {
-        return;
+        return false;
     }
     let Some(Tag::List { items, .. }) = tile.get_mut("Items") else {
-        return;
+        return false;
     };
+    let mut changed = false;
     for entry in items {
         let version = entry.get_int("Version").unwrap_or(0);
         let Some(mut id) = entry.get_short("id").map(|id| id as u16) else {
@@ -129,8 +130,10 @@ pub(crate) fn convert_basket(tile: &mut Compound) {
             fields.insert("id".into(), Tag::Short(id as i16));
             fields.insert("Data".into(), Tag::Compound(data));
             fields.insert("Version".into(), Tag::Int(19135));
+            changed = true;
         }
     }
+    changed
 }
 
 #[cfg(test)]
