@@ -12,6 +12,8 @@ use bta_world::{BlockTable, SeasonState, SectionPos, World};
 use glam::{DVec3, Vec3};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
+    cmp::Reverse,
+    collections::BinaryHeap,
     ops::Range,
     sync::{
         Arc,
@@ -84,8 +86,8 @@ pub(crate) struct Scene {
     jobs: FxHashMap<SectionPos, Arc<AtomicBool>>,
     deferred: Option<MeshResult>,
     dirty: FxHashSet<SectionPos>,
-    dirty_queue: Vec<SectionPos>,
-    dirty_sorted: bool,
+    dirty_heap: BinaryHeap<Reverse<(i32, i32, i32, i32)>>,
+    dirty_needs_rebuild: bool,
     region: Option<SceneRegion>,
     last_sort_eye: Option<Vec3>,
     free_slots: Vec<u32>,
@@ -97,9 +99,27 @@ pub(crate) struct Scene {
 impl Scene {
     pub(crate) fn new(g: &GpuContext, c: &RendererConfig) -> Result<Self> {
         let initial_index_quads = 8192u32;
+        // Pre-size geometry arenas proportionally to view distance so high render
+        // distances do not stall mid-flight on repeated GPU buffer reallocations.
+        let rd = (c.view_distance / 16.0).ceil().clamp(4.0, 32.0);
+        let area_scale = (rd / 12.0).powi(2).clamp(1.0, 8.0);
+        let max_storage = g.device.limits().max_storage_buffer_binding_size;
+        let max_buf = g.device.limits().max_buffer_size;
+        let quad_bytes = ((((64u64 << 20) as f32 * area_scale) as u64)
+            .min(256u64 << 20)
+            .min(max_storage / 2)
+            .max(64u64 << 20)
+            .min(max_storage)
+            & !15) as u32;
+        let custom_bytes = ((((64u64 << 20) as f32 * (area_scale * 0.5).max(1.0)) as u64)
+            .min(128u64 << 20)
+            .min(max_buf / 4)
+            .max(64u64 << 20)
+            .min(max_buf)
+            & !31) as u32;
         Ok(Self {
-            quads: QuadArena::new(&g.device, 64 << 20, 16, BufferUsages::STORAGE),
-            custom: QuadArena::new(&g.device, 8 << 20, 32, BufferUsages::VERTEX),
+            quads: QuadArena::new(&g.device, quad_bytes, 16, BufferUsages::STORAGE),
+            custom: QuadArena::new(&g.device, custom_bytes, 32, BufferUsages::VERTEX),
             quad_indices: build_quad_indices(&g.device, &g.queue, initial_index_quads),
             quad_index_cap: initial_index_quads,
             mesh_pool: MeshWorkerPool::new(c.mesh_threads)?,
@@ -110,8 +130,8 @@ impl Scene {
             jobs: Default::default(),
             deferred: None,
             dirty: Default::default(),
-            dirty_queue: vec![],
-            dirty_sorted: true,
+            dirty_heap: BinaryHeap::new(),
+            dirty_needs_rebuild: false,
             region: None,
             last_sort_eye: None,
             free_slots: vec![],
@@ -205,7 +225,7 @@ impl Scene {
         }
         self.deferred = None;
         self.dirty.extend(self.ready.iter().copied());
-        self.dirty_sorted = false;
+        self.dirty_needs_rebuild = true;
     }
     pub(crate) fn reset(&mut self) -> Result<()> {
         if let Some(r) = self.deferred.take() {
@@ -223,8 +243,8 @@ impl Scene {
         self.ready.clear();
         self.light.clear();
         self.dirty.clear();
-        self.dirty_queue.clear();
-        self.dirty_sorted = true;
+        self.dirty_heap.clear();
+        self.dirty_needs_rebuild = false;
         self.table = None;
         self.region = None;
         self.last_sort_eye = None;
@@ -286,17 +306,16 @@ impl Scene {
                     }
                 }
             }
-            self.dirty_sorted = false;
+            self.dirty_needs_rebuild = true;
         }
-        let prev_len = self.dirty.len();
-        self.dirty.extend(
-            world
-                .take_dirty_sections()
-                .into_iter()
-                .filter(|p| Self::in_range(reg, *p)),
-        );
-        if self.dirty.len() != prev_len {
-            self.dirty_sorted = false;
+        let (cx, cz) = reg.center;
+        for p in world.take_dirty_sections() {
+            if Self::in_range(reg, p) && self.dirty.insert(p) && !self.dirty_needs_rebuild {
+                let dx = p.x - cx;
+                let dz = p.z - cz;
+                self.dirty_heap
+                    .push(Reverse((dx * dx + dz * dz, p.y, p.x, p.z)));
+            }
         }
         if self.table.is_none() {
             self.table = Some(Arc::new(world.blocks.clone()));
@@ -319,22 +338,26 @@ impl Scene {
         if self.jobs.len() >= limit || self.dirty.is_empty() {
             return;
         }
-        if !self.dirty_sorted {
+        if self.dirty_needs_rebuild {
             let (cx, cz) = self.region.map_or((0, 0), |r| r.center);
-            self.dirty_queue.clear();
-            self.dirty_queue.extend(self.dirty.iter().copied());
-            // Farthest first so `pop()` dispatches nearest sections in O(1).
-            self.dirty_queue.sort_unstable_by_key(|p| {
-                let dx = p.x - cx;
-                let dz = p.z - cz;
-                std::cmp::Reverse((dx * dx + dz * dz, p.y))
-            });
-            self.dirty_sorted = true;
+            let items: Vec<_> = self
+                .dirty
+                .iter()
+                .map(|p| {
+                    let dx = p.x - cx;
+                    let dz = p.z - cz;
+                    Reverse((dx * dx + dz * dz, p.y, p.x, p.z))
+                })
+                .collect();
+            // O(N) heapify instead of O(N log N) full sort on every frame.
+            self.dirty_heap = BinaryHeap::from(items);
+            self.dirty_needs_rebuild = false;
         }
         while self.jobs.len() < limit {
-            let Some(p) = self.dirty_queue.pop() else {
+            let Some(Reverse((_, y, x, z))) = self.dirty_heap.pop() else {
                 break;
             };
+            let p = SectionPos { x, y, z };
             if !self.dirty.remove(&p) {
                 continue;
             }
@@ -527,15 +550,25 @@ impl Scene {
             return Ok(0);
         }
         if world.section_revision(r.pos) != Some(r.revision) || r.day != reg.day {
-            self.dirty.insert(r.pos);
-            self.dirty_sorted = false;
+            if self.dirty.insert(r.pos) && !self.dirty_needs_rebuild {
+                let (cx, cz) = reg.center;
+                let dx = r.pos.x - cx;
+                let dz = r.pos.z - cz;
+                self.dirty_heap
+                    .push(Reverse((dx * dx + dz * dz, r.pos.y, r.pos.x, r.pos.z)));
+            }
             return Ok(0);
         }
         let size = r.mesh.bytes();
         self.dirty.remove(&r.pos);
         if let Err(e) = self.upload(g, r.pos, r.mesh) {
-            self.dirty.insert(r.pos);
-            self.dirty_sorted = false;
+            if self.dirty.insert(r.pos) && !self.dirty_needs_rebuild {
+                let (cx, cz) = reg.center;
+                let dx = r.pos.x - cx;
+                let dz = r.pos.z - cz;
+                self.dirty_heap
+                    .push(Reverse((dx * dx + dz * dz, r.pos.y, r.pos.x, r.pos.z)));
+            }
             return Err(e);
         }
         self.ready.insert(r.pos);

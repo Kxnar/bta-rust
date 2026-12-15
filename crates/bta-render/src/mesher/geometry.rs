@@ -638,11 +638,11 @@ impl BlockMesh<'_> {
                 return;
             }
             Rail => {
-                let shape = if self.id == 540 { meta & 15 } else { meta & 7 };
-                let layer = if v.archetype == Rail && shape >= 6 {
+                let shape = if self.id == 540 { meta } else { meta & 7 };
+                let layer = if self.id == 540 && shape >= 6 {
                     self.assets.atlas.layer("minecraft:block/rail/turn")
                 } else {
-                    v.side_layers[1]
+                    v.side_layers[0]
                 };
                 let turns = match shape {
                     1..=3 | 7 => 1,
@@ -663,16 +663,9 @@ impl BlockMesh<'_> {
                     5 => z,
                     _ => 0,
                 };
+                // BlockModelRail lifts the entire track 1/16 block above its support.
                 let points = CORNERS.map(|[x, z]| {
-                    Vec3::new(
-                        x as f32 * 16.,
-                        0.25 + if v.archetype == Rail {
-                            h(x, z) as f32 * 16.
-                        } else {
-                            0.
-                        },
-                        z as f32 * 16.,
-                    )
+                    Vec3::new(x as f32 * 16., 1. + h(x, z) as f32 * 16., z as f32 * 16.)
                 });
                 self.custom(
                     points,

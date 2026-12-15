@@ -39,11 +39,15 @@ impl LiveApp {
                     settings,
                 ) {
                     Ok(w) => {
+                        tracing::info!(?world_type, ?gamemode, "world created");
                         self.gui.stack = vec![Screen::Loading(format!("Creating {}...", w.name))];
                         self.pending_open =
                             Some((OpenRequest::Path(w.path, Some(gamemode)), false));
                     }
-                    Err(e) => self.gui.set_status(format!("{e:#}")),
+                    Err(e) => {
+                        tracing::warn!("world creation failed");
+                        self.gui.set_status(format!("{e:#}"));
+                    }
                 },
                 Action::CreateDebugGallery {
                     name,
@@ -52,6 +56,7 @@ impl LiveApp {
                     cheats,
                 } => {
                     if self.creating_gallery.is_none() {
+                        tracing::info!("creating debug gallery");
                         let paths = self.launcher.paths.clone();
                         self.gui
                             .push(Screen::Loading("Creating BTA Debug Gallery...".into()));
@@ -92,6 +97,7 @@ impl LiveApp {
                         }
                         match self.launcher.import_prism(&p.reference(), &name) {
                             Ok(w) => {
+                                tracing::info!("world imported");
                                 self.gui.set_status(format!(
                                     "Imported {} as {}",
                                     p.reference(),
@@ -99,13 +105,17 @@ impl LiveApp {
                                 ));
                                 self.refresh_worlds();
                             }
-                            Err(e) => self.gui.set_status(format!("import failed: {e:#}")),
+                            Err(e) => {
+                                tracing::warn!("world import failed: {e:#}");
+                                self.gui.set_status(format!("import failed: {e:#}"));
+                            }
                         }
                     }
                 }
                 Action::Prepare => {
                     if self.preparing.is_none() {
                         let force = self.info.cache.is_some();
+                        tracing::info!(force, "preparing assets");
                         self.gui.set_status("Preparing BTA 8.0.1 assets...");
                         self.preparing = Some(std::thread::spawn(move || {
                             let l = Launcher::open_default()?;
@@ -155,6 +165,7 @@ impl LiveApp {
                 }
                 Action::ConfigChanged { rebuild: _ } => {
                     if let Err(e) = self.launcher.save_config() {
+                        tracing::warn!("saving options failed: {e:#}");
                         self.gui.set_status(format!("saving options failed: {e:#}"));
                     }
                     self.apply_master_volume();
@@ -195,6 +206,7 @@ impl LiveApp {
                 Action::RefreshPackTextures => self.apply_asset_packs(false),
                 Action::ReloadLanguage => self.reload_language(),
                 Action::ReloadSound => {
+                    tracing::info!("reloading audio");
                     // `SoundEngine.destroy()` then `init()`, which also resets the
                     // music countdown (`resetMusicTicks`).
                     self.audio.stop_music();
@@ -239,6 +251,7 @@ impl LiveApp {
                         if let Some(storage) = &mut s.sim.world.storage {
                             storage.level.cheats_enabled = true;
                             if let Err(error) = storage.save_metadata() {
+                                tracing::warn!("saving world metadata failed: {error:#}");
                                 self.gui.set_status(format!("save failed: {error:#}"));
                             }
                         }
@@ -290,6 +303,7 @@ impl LiveApp {
                 Action::SaveCreativePage(page) => {
                     self.launcher.config.last_creative_inventory_page = page;
                     if let Err(e) = self.launcher.save_config() {
+                        tracing::warn!("saving options failed: {e:#}");
                         self.gui.set_status(format!("saving options failed: {e:#}"));
                     }
                 }
@@ -374,6 +388,7 @@ impl LiveApp {
                 Ok(Err(e)) => format!("prepare failed: {e:#}"),
                 Err(_) => "prepare panicked".into(),
             };
+            tracing::info!("asset preparation result: {msg}");
             self.info.cache =
                 bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root());
             self.gui.set_status(msg);

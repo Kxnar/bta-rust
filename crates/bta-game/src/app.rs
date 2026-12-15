@@ -223,7 +223,11 @@ pub(crate) fn open_world(
     opts: &PlayOptions,
     assets: Option<&PreparedAssets>,
 ) -> Result<OpenedWorld> {
-    open_world_impl(opts, assets, false)
+    let start = std::time::Instant::now();
+    tracing::info!(generated = opts.world.is_none(), "opening world");
+    let world = open_world_impl(opts, assets, false)?;
+    tracing::info!(elapsed_ms = ms_since(start), world_type = ?world.sim.world.generator.world_type, "world loaded");
+    Ok(world)
 }
 
 /// Like [`open_world`], but an existing save is copied to a temporary directory

@@ -23,11 +23,50 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) struct PendingChunk {
+    pub(crate) x_pos: i32,
+    pub(crate) z_pos: i32,
+    pub(crate) meta: ChunkData,
+    pub(crate) height: Arc<[i16; 256]>,
+    pub(crate) sections: [Option<Arc<bta_core::chunk::ChunkSection>>; 16],
+    pub(crate) residents: Vec<NbtTag>,
+}
+
+impl PendingChunk {
+    pub(crate) fn to_zlib_bytes(&self) -> io::Result<Vec<u8>> {
+        let sections = self.sections.each_ref().map(|s| s.as_deref());
+        self.meta.to_zlib_parts(
+            &self.height,
+            &sections,
+            &self.residents,
+            &self.meta.tile_entities,
+        )
+    }
+
+    pub(crate) fn to_chunk_data(&self) -> ChunkData {
+        ChunkData {
+            height_map: *self.height,
+            entities: self
+                .meta
+                .entities
+                .iter()
+                .chain(&self.residents)
+                .cloned()
+                .collect(),
+            sections: self
+                .sections
+                .each_ref()
+                .map(|s| s.as_deref().cloned().map(Box::new)),
+            ..self.meta.clone()
+        }
+    }
+}
+
 struct ChunkSaveJob {
     root: PathBuf,
     dim: i32,
     region: (i32, i32),
-    chunks: BTreeMap<(i32, i32), Arc<ChunkData>>,
+    chunks: BTreeMap<(i32, i32), Arc<PendingChunk>>,
 }
 
 struct MetadataSaveJob {
@@ -45,7 +84,7 @@ enum SaveJob {
 
 #[derive(Default)]
 struct AsyncQueue {
-    pending: FxHashMap<(i32, ChunkPos), Arc<ChunkData>>,
+    pending: FxHashMap<(i32, ChunkPos), Arc<PendingChunk>>,
     failed_chunks: Vec<(i32, ChunkPos)>,
     queue: VecDeque<SaveJob>,
     in_flight: usize,
@@ -125,6 +164,30 @@ impl SaveGateInner {
         let region = Arc::new(Mutex::new(RegionFile::open_or_create(path)?));
         cache.insert(key, Arc::clone(&region));
         Ok(region)
+    }
+
+    fn write_region_pending_sync<'a>(
+        &self,
+        root: &Path,
+        dim: i32,
+        region_pos: (i32, i32),
+        chunks: impl IntoIterator<Item = &'a PendingChunk>,
+    ) -> io::Result<()> {
+        use rayon::prelude::*;
+        let items: Vec<&PendingChunk> = chunks.into_iter().collect();
+        if items.is_empty() {
+            return Ok(());
+        }
+        let compressed: Vec<(i32, i32, Vec<u8>)> = if items.len() == 1 {
+            let c = items[0];
+            vec![(c.x_pos, c.z_pos, c.to_zlib_bytes()?)]
+        } else {
+            items
+                .into_par_iter()
+                .map(|c| Ok((c.x_pos, c.z_pos, c.to_zlib_bytes()?)))
+                .collect::<io::Result<_>>()?
+        };
+        self.write_compressed_regions_sync(root, dim, vec![(region_pos, compressed)])
     }
 
     fn write_region_sync<T: Borrow<ChunkData>>(
@@ -248,7 +311,7 @@ impl SaveGate {
                     };
                     match job {
                         SaveJob::Chunks(job) => {
-                            let res = inner.write_region_sync(
+                            let res = inner.write_region_pending_sync(
                                 &job.root,
                                 job.dim,
                                 job.region,
@@ -390,7 +453,7 @@ pub struct CreationSettings {
 pub(crate) struct SavedChunkScanner<'a> {
     storage: &'a WorldStorage,
     _guard: RwLockReadGuard<'a, ()>,
-    pending: FxHashMap<ChunkPos, Arc<ChunkData>>,
+    pending: FxHashMap<ChunkPos, Arc<PendingChunk>>,
     pool: Mutex<FxHashMap<(i32, i32), Vec<RegionFile>>>,
 }
 
@@ -416,7 +479,8 @@ impl SavedChunkScanner<'_> {
                 continue;
             }
             if let Some(cached) = self.pending.get(&p) {
-                let res = scan_pending(p, cached);
+                let chunk = cached.to_chunk_data();
+                let res = scan_pending(p, &chunk);
                 if let Some(d_sq) = hit_d_sq(&res) {
                     best_d_sq_bits.fetch_min(d_sq.to_bits(), Ordering::Relaxed);
                 }
@@ -877,7 +941,7 @@ impl WorldStorage {
             .get(&(self.dim, p))
             .cloned()
         {
-            return Ok(Some(((*cached).clone(), false, false)));
+            return Ok(Some((cached.to_chunk_data(), false, false)));
         }
         let _guard = self.io_gate.inner.io.read();
         let read = || -> io::Result<(ChunkData, bool, bool)> {
@@ -897,12 +961,12 @@ impl WorldStorage {
     pub(crate) fn enqueue_region_chunks(
         &self,
         region: (i32, i32),
-        chunks: Vec<ChunkData>,
+        chunks: Vec<PendingChunk>,
     ) -> io::Result<()> {
         if chunks.is_empty() {
             return Ok(());
         }
-        let wrapped: Vec<Arc<ChunkData>> = chunks.into_iter().map(Arc::new).collect();
+        let wrapped: Vec<Arc<PendingChunk>> = chunks.into_iter().map(Arc::new).collect();
         self.io_gate.ensure_worker();
         let mut q = self.io_gate.inner.async_q.lock();
         if let Some(err) = q.last_err.take() {
@@ -978,7 +1042,7 @@ impl WorldStorage {
     pub(crate) fn flush_pending_chunks(&self) -> io::Result<()> {
         self.io_gate.flush()?;
         let dim = self.dim;
-        let pending: Vec<(ChunkPos, Arc<ChunkData>)> = {
+        let pending: Vec<(ChunkPos, Arc<PendingChunk>)> = {
             let q = self.io_gate.inner.async_q.lock();
             q.pending
                 .iter()
@@ -989,7 +1053,7 @@ impl WorldStorage {
         if pending.is_empty() {
             return Ok(());
         }
-        type RegionPending = Vec<(ChunkPos, Arc<ChunkData>)>;
+        type RegionPending = Vec<(ChunkPos, Arc<PendingChunk>)>;
         let mut by_region: BTreeMap<(i32, i32), RegionPending> = BTreeMap::new();
         for (p, c) in pending {
             by_region
@@ -998,7 +1062,7 @@ impl WorldStorage {
                 .push((p, c));
         }
         for (region, entries) in by_region {
-            self.io_gate.inner.write_region_sync(
+            self.io_gate.inner.write_region_pending_sync(
                 &self.root,
                 dim,
                 region,

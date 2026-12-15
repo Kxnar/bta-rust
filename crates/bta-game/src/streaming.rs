@@ -22,8 +22,10 @@ use std::{
 pub(crate) const UNLOAD_MARGIN: u32 = 2;
 /// Default per-frame insertion budget during live play.
 pub(crate) const LIVE_INSERT_BUDGET: usize = 6;
-/// Wall-clock cap for main-thread chunk insertions per live frame (always inserts >= 1).
+/// Wall-clock cap for main-thread chunk insertions + decoration per live frame (always makes progress).
 const LIVE_INSERT_TIME_CAP: Duration = Duration::from_micros(1500);
+/// Maximum prepared chunks buffered in `ready` before pausing new worker requests.
+const LIVE_READY_CAP: usize = 32;
 
 type JobResult = (ChunkPos, u64, std::io::Result<(ChunkData, bool)>);
 
@@ -52,8 +54,10 @@ pub(crate) struct ChunkStreamer {
     table: Arc<BlockTable>,
     storage: Arc<Option<WorldStorage>>,
     pending: HashMap<ChunkPos, u64>,
-    ready: Vec<(ChunkPos, ChunkData, bool)>,
+    ready: Vec<(ChunkPos, Box<ChunkData>, bool)>,
     ready_set: HashSet<ChunkPos>,
+    ready_dirty: bool,
+    ready_sort_center: Option<ChunkPos>,
     next_ticket: u64,
     radius: u32,
     offsets: Vec<(i32, i32)>,
@@ -93,6 +97,8 @@ impl ChunkStreamer {
             pending: HashMap::new(),
             ready: Vec::new(),
             ready_set: HashSet::new(),
+            ready_dirty: false,
+            ready_sort_center: None,
             next_ticket: 0,
             radius: 0,
             offsets: Vec::new(),
@@ -112,6 +118,8 @@ impl ChunkStreamer {
         self.pending.clear();
         self.ready.clear();
         self.ready_set.clear();
+        self.ready_dirty = false;
+        self.ready_sort_center = None;
         self.last_center = None;
         self.generator = Arc::new(world.generator.clone());
         self.table = Arc::new(world.blocks.clone());
@@ -153,7 +161,8 @@ impl ChunkStreamer {
         self.pending.remove(&p);
         let (data, dirty) = r.with_context(|| format!("preparing chunk {}, {}", p.x, p.z))?;
         if !chunk_loaded(world, p) && self.ready_set.insert(p) {
-            self.ready.push((p, data, dirty));
+            self.ready.push((p, Box::new(data), dirty));
+            self.ready_dirty = true;
         }
         Ok(())
     }
@@ -179,26 +188,39 @@ impl ChunkStreamer {
         budget: usize,
         mut on_insert: impl FnMut(ChunkPos),
     ) -> usize {
+        let start = Instant::now();
+        let capped = budget < usize::MAX;
+        let deadline = start + LIVE_INSERT_TIME_CAP;
         if self.ready.is_empty() || budget == 0 {
+            if capped {
+                sim.world.populate_step(deadline, true);
+            } else {
+                sim.world.drain_pending_population();
+            }
             return 0;
         }
         let r = self.radius as i32 + UNLOAD_MARGIN as i32;
-        self.ready.retain(|(p, _, _)| {
-            let keep = (p.x - center.x).abs().max((p.z - center.z).abs()) <= r;
-            if !keep {
-                self.ready_set.remove(p);
-            }
-            keep
-        });
-        // Nearest last so `pop` yields nearest first.
-        self.ready.sort_by_key(|(p, _, _)| {
-            std::cmp::Reverse((p.x - center.x).pow(2) + (p.z - center.z).pow(2))
-        });
-        let start = Instant::now();
-        let capped = budget < usize::MAX;
+        if self.ready_sort_center != Some(center) {
+            self.ready.retain(|(p, _, _)| {
+                let keep = (p.x - center.x).abs().max((p.z - center.z).abs()) <= r;
+                if !keep {
+                    self.ready_set.remove(p);
+                }
+                keep
+            });
+            self.ready_dirty = true;
+        }
+        if self.ready_dirty {
+            // Nearest last so `pop` yields nearest first.
+            self.ready.sort_by_key(|(p, _, _)| {
+                std::cmp::Reverse((p.x - center.x).pow(2) + (p.z - center.z).pow(2))
+            });
+            self.ready_dirty = false;
+            self.ready_sort_center = Some(center);
+        }
         let mut n = 0;
         while n < budget {
-            if capped && n > 0 && start.elapsed() >= LIVE_INSERT_TIME_CAP {
+            if capped && n > 0 && Instant::now() >= deadline {
                 break;
             }
             let Some((pos, data, dirty)) = self.ready.pop() else {
@@ -207,10 +229,19 @@ impl ChunkStreamer {
             self.ready_set.remove(&pos);
             // Storage-less worlds never save, and clean chunks loaded from disk
             // should not be re-compressed and flushed on eviction or quit.
-            sim.world
-                .insert_chunk(data, self.storage.is_some() && dirty);
+            let save_dirty = self.storage.is_some() && dirty;
+            if capped {
+                sim.world.insert_chunk_streaming(*data, save_dirty);
+            } else {
+                sim.world.insert_chunk(*data, save_dirty);
+            }
             on_insert(pos);
             n += 1;
+        }
+        if capped {
+            sim.world.populate_step(deadline, true);
+        } else {
+            sim.world.drain_pending_population();
         }
         self.total_inserted += n;
         n
@@ -247,7 +278,8 @@ impl ChunkStreamer {
         }
         self.insert_ready(sim, center, budget, |_| {});
         let live_limit = self.max_in_flight.min(4);
-        let free = live_limit.saturating_sub(self.pending.len());
+        let ready_room = LIVE_READY_CAP.saturating_sub(self.ready.len());
+        let free = live_limit.saturating_sub(self.pending.len()).min(ready_room);
         if free > 0 {
             let wanted: Vec<ChunkPos> = self
                 .missing(&sim.world, center)

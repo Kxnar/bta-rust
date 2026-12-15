@@ -49,6 +49,7 @@ impl LiveApp {
         match self.pending_open.take() {
             Some((req, true)) => {
                 if let Err(e) = self.open(req) {
+                    tracing::warn!("world open failed: {e:#}");
                     self.refresh_worlds();
                     self.gui.stack = vec![Screen::Title, Screen::Worlds];
                     self.gui.set_status(format!("{e:#}"));
@@ -101,21 +102,29 @@ impl LiveApp {
             );
         }
         let mut alpha = 1.0;
-        let mut evicted_sections = Vec::new();
-        if self.session.is_some() && !self.gui.sim_paused() {
-            self.run_ticks(dt)?;
-        }
+        let tick_start = Instant::now();
+        let ticks = if self.session.is_some() && !self.gui.sim_paused() {
+            self.run_ticks(dt)?
+        } else {
+            0
+        };
+        let stream_start = Instant::now();
+        let mut stream = streaming::StreamStats::default();
+        let mut inserted = 0;
         if let Some(s) = &mut self.session {
-            let st = s.streamer.update(
+            let before = s.streamer.total_inserted;
+            stream = s.streamer.update(
                 &mut s.sim,
                 self.render_distance,
                 streaming::LIVE_INSERT_BUDGET,
             )?;
-            s.in_flight = st.in_flight + st.ready;
-            evicted_sections = st.unloaded_sections;
+            inserted = s.streamer.total_inserted - before;
+            s.in_flight = stream.in_flight + stream.ready;
             alpha = (s.acc / TICK).clamp(0.0, 1.0);
         }
 
+        let stream_ms = app::ms_since(stream_start);
+        let mut mesh_ms = 0.;
         let zoom_held = self.gui.in_game() && self.session.is_some() && self.held("zoom");
         let quick_chunks = self.focused && self.held("load_chunks_quickly");
         self.zoom.set_active(zoom_held);
@@ -123,8 +132,8 @@ impl LiveApp {
         let Some(renderer) = &mut self.renderer else {
             return Ok(());
         };
-        if !evicted_sections.is_empty() {
-            renderer.evict_sections(&evicted_sections);
+        if !stream.unloaded_sections.is_empty() {
+            renderer.evict_sections(&stream.unloaded_sections);
         }
         let (w, h) = renderer.gpu.dimensions();
         let mut input = app::SampledView::default();
@@ -191,11 +200,13 @@ impl LiveApp {
             // camera, not the head (AUDIO-34).
             self.audio
                 .set_camera_position(view.eye.as_vec3().to_array());
+            let mesh_start = Instant::now();
             if quick_chunks {
                 renderer.sync_world_quickly(&mut s.sim.world, view.eye)?;
             } else {
                 renderer.sync_world(&mut s.sim.world, view.eye)?;
             }
+            mesh_ms = app::ms_since(mesh_start);
             show_hand &= !s.fx.camera.is_third_person();
             // `getFOVModifier`: speed/underwater FOV first, then `KEY_ZOOM`.
             let underwater = app::eye_underwater(&s.sim, view.eye);
@@ -409,8 +420,23 @@ impl LiveApp {
             &self.launcher.config,
             self.session.as_ref().map(|s| &s.sim),
         );
+        let draw_start = Instant::now();
         match renderer.render_frame(&frame, &self.ui) {
             Ok(stats) => {
+                let timing = super::diagnostics::Timings {
+                    start: now,
+                    ticks,
+                    tick_ms: (stream_start - tick_start).as_secs_f64() * 1000.,
+                    stream_ms,
+                    mesh_ms,
+                    draw_start,
+                    pending: stream.in_flight,
+                    ready: stream.ready,
+                    inserted,
+                    evicted_sections: stream.unloaded_sections.len(),
+                    quick_chunks,
+                };
+                self.log_submission(Instant::now(), timing, &stats, debug.chunks_loaded);
                 self.frame_errors = 0;
                 // Frame-to-frame interval: what the player actually sees.
                 self.frames.push(dt * 1000.0);
@@ -418,7 +444,12 @@ impl LiveApp {
             }
             Err(e) => {
                 self.frame_errors += 1;
-                tracing::warn!("frame skipped: {e:#}");
+                tracing::warn!(
+                    consecutive = self.frame_errors,
+                    width = w,
+                    height = h,
+                    "frame skipped: {e:#}"
+                );
                 if self.frame_errors > 300 {
                     return Err(e.context("the window surface keeps failing"));
                 }
@@ -461,7 +492,10 @@ impl LiveApp {
                 Ok((p, _)) => self
                     .gui
                     .set_status(format!("Saved screenshot {}", p.display())),
-                Err(e) => self.gui.set_status(format!("screenshot failed: {e:#}")),
+                Err(e) => {
+                    tracing::warn!("screenshot failed: {e:#}");
+                    self.gui.set_status(format!("screenshot failed: {e:#}"));
+                }
             }
         }
         self.apply(actions, el)
@@ -469,7 +503,7 @@ impl LiveApp {
 
     /// Fixed 20 Hz simulation: run the ticks `dt` owes, at most
     /// [`MAX_TICKS_PER_FRAME`] (the remainder is dropped).
-    fn run_ticks(&mut self, dt: f64) -> Result<()> {
+    fn run_ticks(&mut self, dt: f64) -> Result<u32> {
         if let Some(s) = &mut self.session {
             s.acc += dt;
         }
@@ -483,7 +517,7 @@ impl LiveApp {
                 s.acc = 0.0;
             }
         }
-        Ok(())
+        Ok(n)
     }
 
     /// Apply the master slider and Java's focus mute state.
@@ -505,10 +539,19 @@ impl LiveApp {
         if tick < *next_tick {
             return;
         }
+        let first = *next_tick == 0;
+        if first {
+            tracing::debug!(tick = session.sim.ticks, "pause save started");
+        }
         let result = session.sim.pause_screen_save(*next_tick);
         *next_tick = tick + 1;
         match result {
-            Ok(done) => self.gui.pause_saving_since = (!done).then_some(*start),
+            Ok(done) => {
+                if done && (first || self.gui.pause_saving_since.is_some()) {
+                    tracing::debug!(elapsed_ms = app::ms_since(*start), "pause save finished");
+                }
+                self.gui.pause_saving_since = (!done).then_some(*start);
+            }
             Err(error) => {
                 tracing::warn!("pause save failed: {error:#}");
                 self.gui.pause_saving_since = None;

@@ -12,6 +12,7 @@
 
 mod actions;
 mod controllers;
+mod diagnostics;
 mod frame;
 mod input;
 mod packs;
@@ -122,6 +123,7 @@ struct LiveApp {
     last_focused_frame: Instant,
     screenshot: Option<panorama::Capture>,
     frames: FrameWindow,
+    frame_log: diagnostics::FrameLog,
     frame_times: crate::present::debug::FrameTimes,
     cached_mem: (Option<Instant>, f64, f64),
     last_stats: Option<FrameStats>,
@@ -145,6 +147,12 @@ impl LiveApp {
         let render_distance = cli
             .as_ref()
             .map_or(launcher.config.render_distance, |o| o.render_distance);
+        tracing::info!(
+            direct_play = cli.is_some(),
+            render_distance,
+            packs = launcher.config.asset_packs.len(),
+            "initializing client"
+        );
         let audio = app::audio_engine(&assets, false, launcher.config.master_volume);
         app::apply_sound_volumes(&audio, &launcher.config);
         let step_sounds = assets
@@ -210,6 +218,7 @@ impl LiveApp {
             last_focused_frame: Instant::now(),
             screenshot: None,
             frames: FrameWindow::new(240),
+            frame_log: Default::default(),
             frame_times: Default::default(),
             cached_mem: (None, 0.0, 0.0),
             last_stats: None,
@@ -304,6 +313,7 @@ impl LiveApp {
         if let Some(r) = &mut self.renderer {
             let (w, h) = r.gpu.dimensions();
             (config.width, config.height) = (w, h);
+            tracing::debug!(?config, frame_limit = ?self.launcher.config.frame_limit(), "renderer settings");
             r.update_config(config);
             self.info.gpu_culling = self.launcher.config.gpu_culling && r.gpu.supports_mdi;
         }
@@ -316,10 +326,13 @@ impl LiveApp {
         }
         let window = self.window.clone().context("no window")?;
         let config = self.renderer_config();
+        let start = Instant::now();
+        tracing::debug!(?config, frame_limit = ?self.launcher.config.frame_limit(), "initializing renderer");
         let r = BtaRenderer::new_windowed(window, self.assets.clone(), config)
             .context("creating the Vulkan renderer")?;
         self.info = app::system_info(&r, self.launcher.config.gpu_culling);
         tracing::info!(
+            elapsed_ms = app::ms_since(start),
             "renderer: {} ({:?}), MDI {}, GPU culling {}",
             self.info.gpu_name,
             r.adapter_info().backend,
@@ -367,17 +380,18 @@ impl ApplicationHandler for LiveApp {
     fn window_event(&mut self, el: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
         match event {
             WindowEvent::CloseRequested => {
-                if let Err(e) = self.save_session() {
-                    tracing::error!("{e:#}");
-                }
+                tracing::info!("window close requested");
+                let _ = self.save_session();
                 el.exit();
             }
             WindowEvent::Resized(size) => {
+                tracing::debug!(width = size.width, height = size.height, "window resized");
                 if let Some(r) = &mut self.renderer {
                     r.resize(size.width, size.height);
                 }
             }
             WindowEvent::Focused(f) => {
+                tracing::debug!(focused = f, "window focus");
                 self.focused = f;
                 self.apply_master_volume();
                 if !f {
@@ -466,7 +480,7 @@ impl ApplicationHandler for LiveApp {
             WindowEvent::MouseWheel { delta, .. } => self.mouse_wheel(delta),
             WindowEvent::RedrawRequested => {
                 if let Err(e) = self.frame(el) {
-                    tracing::error!("{e:#}");
+                    tracing::error!(skipped = self.frame_errors, "fatal frame error: {e:#}");
                     let _ = self.save_session();
                     self.fatal = Some(e);
                     el.exit();

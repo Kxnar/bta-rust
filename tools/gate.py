@@ -49,6 +49,13 @@ def parity_checks():
         command = [sys.executable, f"tools/parity/{script}", "--jar", str(jar), "--probe-bin", probe, *args]
         print(f"\n{shlex.join(command)}", flush=True)
         results.append((name, subprocess.run(command, cwd=ROOT).returncode))
+    command = [
+        sys.executable, "tools/parity/run_visual_parity.py", "--jar", str(jar),
+        "--rust-bin", probe, "--changed-blocks", "--render-distance", "3", "--min-ssim", "0.99",
+    ]
+    print(f"\n{shlex.join(command)}", flush=True)
+    status = subprocess.run(command, cwd=ROOT).returncode
+    results.append(("Block visuals", None if status == 77 else status))
     return results
 
 

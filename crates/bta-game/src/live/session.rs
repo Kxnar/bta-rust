@@ -85,7 +85,10 @@ fn click_actions(
 
 impl LiveApp {
     pub(super) fn refresh_worlds(&mut self) {
-        let native = self.launcher.worlds.list_native().unwrap_or_default();
+        let native = self.launcher.worlds.list_native().unwrap_or_else(|e| {
+            tracing::warn!("world list failed: {e:#}");
+            Vec::new()
+        });
         let prism = self.launcher.prism_worlds();
         self.gui.refresh_worlds(native, prism);
     }
@@ -144,6 +147,13 @@ impl LiveApp {
             .as_ref()
             .is_none_or(|storage| storage.level.cheats_enabled);
         self.gui.menu = menu::MenuState::default();
+        tracing::info!(
+            temporary = temp.is_some(),
+            render_distance,
+            dimension = sim.dimension,
+            tick = sim.ticks,
+            "world session started"
+        );
         self.session = Some(Session {
             fx,
             save_root: save_root.clone(),
@@ -203,20 +213,33 @@ impl LiveApp {
     pub(super) fn save_session(&mut self) -> Result<()> {
         if let Some(s) = &mut self.session {
             // Tile entities (machines, signs, chests) are saved with the chunks.
-            s.sim.save_dirty_chunks().context("saving world")?;
+            let start = Instant::now();
+            tracing::info!(
+                tick = s.sim.ticks,
+                dimension = s.sim.dimension,
+                "saving world"
+            );
+            s.sim
+                .save_dirty_chunks()
+                .context("saving world")
+                .inspect_err(|e| tracing::error!("save failed: {e:#}"))?;
+            tracing::info!(elapsed_ms = app::ms_since(start), "world saved");
         }
         Ok(())
     }
 
     pub(super) fn quit_to_title(&mut self) {
+        tracing::info!("returning to title");
         if let Err(e) = self.save_session() {
             self.gui.set_status(format!("save failed: {e:#}"));
         }
         self.audio.stop_music();
         self.session = None;
         self.launcher.config.extra.remove("show_collision_boxes");
-        if let Some(r) = &mut self.renderer {
-            let _ = r.clear_world();
+        if let Some(r) = &mut self.renderer
+            && let Err(e) = r.clear_world()
+        {
+            tracing::warn!("renderer world cleanup failed: {e:#}");
         }
         self.refresh_worlds();
         self.gui.stack.clear();
@@ -302,10 +325,16 @@ impl LiveApp {
         // World.tick: `AUTOSAVE` when the timer is non-zero, saving whenever
         // `runtime % (seconds * 20) == 0`, tested before the runtime advances:
         // the first tick of a session saves (SAVE-10).
-        if autosave_due(s.sim.ticks, autosave_ticks)
-            && let Err(e) = s.sim.autosave_tick()
-        {
-            tracing::warn!("autosave failed: {e:#}");
+        if autosave_due(s.sim.ticks, autosave_ticks) {
+            let start = Instant::now();
+            match s.sim.autosave_tick() {
+                Ok(()) => tracing::debug!(
+                    tick = s.sim.ticks,
+                    elapsed_ms = app::ms_since(start),
+                    "autosave tick"
+                ),
+                Err(e) => tracing::warn!(tick = s.sim.ticks, "autosave failed: {e:#}"),
+            }
         }
         let was_dead = s.sim.player.dead;
         let events = s.sim.step(input).context("simulation tick")?;
@@ -339,8 +368,15 @@ impl LiveApp {
             |p: bta_world::BlockPos| [p.x as f32 + 0.5, p.y as f32 + 0.5, p.z as f32 + 0.5];
         for e in &events {
             let (at, id, kind) = match *e {
-                SimEvent::BlockBroken { pos, id } => (center(pos), id, BlockSoundKind::Break),
-                SimEvent::BlockPlaced { pos, id } | SimEvent::BlockPlacementSound { pos, id } => {
+                SimEvent::BlockBroken { pos, id } => {
+                    tracing::debug!(tick = s.sim.ticks, ?pos, id, "block broken");
+                    (center(pos), id, BlockSoundKind::Break)
+                }
+                SimEvent::BlockPlaced { pos, id } => {
+                    tracing::debug!(tick = s.sim.ticks, ?pos, id, "block placed");
+                    (center(pos), id, BlockSoundKind::Place)
+                }
+                SimEvent::BlockPlacementSound { pos, id } => {
                     (center(pos), id, BlockSoundKind::Place)
                 }
                 SimEvent::Footstep { id, at, .. } => {
@@ -372,6 +408,7 @@ impl LiveApp {
                     continue;
                 }
                 SimEvent::PlayerDeath { key } => {
+                    tracing::info!(tick = s.sim.ticks, cause = key, "player died");
                     let template = self.assets.lang.translate(key);
                     let name = &self.launcher.config.profile_name;
                     let victim = format!("§0{name}§e");
@@ -403,7 +440,15 @@ impl LiveApp {
                     );
                     continue;
                 }
-                SimEvent::Pickup(_) => continue,
+                SimEvent::Pickup(ref stack) => {
+                    tracing::debug!(
+                        tick = s.sim.ticks,
+                        id = stack.id,
+                        count = stack.count,
+                        "item pickup"
+                    );
+                    continue;
+                }
             };
             if let Some(step) = self.step_sounds.get(&id) {
                 self.audio.play_block_sound(step, kind, at, listener);
@@ -480,6 +525,7 @@ impl LiveApp {
         // leaving both non-positional portal effects playing through the load.
         if s.sim.portal_travel_requested() {
             self.audio.stop_music();
+            tracing::info!(dimension = s.sim.dimension, "portal travel started");
             let result = s.sim.use_portal();
             // Exit search can fail after the simulation has switched worlds.
             // Never let the old streamer's chunks enter the new dimension.
@@ -493,6 +539,7 @@ impl LiveApp {
                 }
             }
             if let Err(e) = result {
+                tracing::warn!("portal travel failed: {e:#}");
                 self.gui.chat_line(format!("§cPortal travel failed: {e:#}"));
             }
         }
@@ -579,6 +626,11 @@ impl LiveApp {
 
 /// Restart streaming after the simulation has switched dimensions.
 pub(super) fn enter_dimension(s: &mut Session) -> Result<()> {
+    tracing::info!(
+        from = s.dimension,
+        to = s.sim.dimension,
+        "restarting dimension streaming"
+    );
     s.dimension = s.sim.dimension;
     s.prev_pos = s.sim.player.position;
     s.streamer.reset(&s.sim.world, Some(&s.save_root))?;

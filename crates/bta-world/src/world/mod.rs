@@ -200,6 +200,20 @@ impl Loaded {
             self.dirty = true;
         }
     }
+    fn snapshot(&self, residents: &[Tag]) -> crate::storage::PendingChunk {
+        let mut meta = self.meta.clone();
+        for tile in &mut meta.tile_entities {
+            containers::strip_tile_state(tile);
+        }
+        crate::storage::PendingChunk {
+            x_pos: self.meta.x_pos,
+            z_pos: self.meta.z_pos,
+            meta,
+            height: Arc::clone(&self.height),
+            sections: self.sections.clone(),
+            residents: residents.to_vec(),
+        }
+    }
     fn encode(&self, residents: &[Tag]) -> ChunkData {
         let mut chunk = ChunkData {
             height_map: *self.height,
@@ -308,6 +322,8 @@ pub struct World {
     population_sky: crate::worldgen::decorator::SavedSky,
     /// Blocks that far-reaching features left in chunks which have not arrived yet.
     population_spill: FxHashMap<ChunkPos, crate::worldgen::decorator::Population>,
+    pending_population: std::collections::VecDeque<ChunkPos>,
+    pending_population_set: FxHashSet<ChunkPos>,
     clock: u64,
     save_cursor: Option<ChunkPos>,
     pub(crate) async_eviction: bool,
@@ -347,6 +363,8 @@ impl World {
             population_ticks: Default::default(),
             population_sky: Default::default(),
             population_spill: Default::default(),
+            pending_population: Default::default(),
+            pending_population_set: Default::default(),
             clock: 0,
             save_cursor: None,
             async_eviction: false,

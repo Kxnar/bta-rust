@@ -30,6 +30,17 @@ pub(crate) struct Cli {
     pub(crate) command: Command,
 }
 
+impl Cli {
+    // Batch jobs, including parity probes, must not replace the last play logs.
+    pub(crate) fn windowed(&self) -> bool {
+        match &self.command {
+            Command::Play(a) => !a.headless && a.scenario.is_none(),
+            Command::Launcher(a) => a.opens_window(),
+            _ => false,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub(crate) enum Command {
     /// Extract and prepare BTA 8.0.1 assets into the cache.
@@ -583,6 +594,21 @@ fn apply_world_overrides(
     Ok(())
 }
 
+impl LauncherArgs {
+    fn opens_window(&self) -> bool {
+        !self.status
+            && !self.json
+            && !self.list_worlds
+            && !self.prepare
+            && self.set_source.is_none()
+            && self.import_prism.is_none()
+            && self.create.is_none()
+            && !self.create_debug_gallery
+            && self.delete.is_none()
+            && live::display_available()
+    }
+}
+
 fn launcher(a: LauncherArgs) -> Result<ExitCode> {
     let mut paths = LauncherPaths::default();
     if let Some(root) = &a.prism_root {
@@ -636,7 +662,7 @@ fn launcher(a: LauncherArgs) -> Result<ExitCode> {
         println!("deleted {name:?}");
         acted = true;
     }
-    if !acted && !a.list_worlds && !a.json && !a.status && live::display_available() {
+    if a.opens_window() {
         drop(l);
         live::run_live(live::StartMode::Title(None), gui_assets()?)?;
         return Ok(ExitCode::SUCCESS);
@@ -763,6 +789,20 @@ mod tests {
     fn cli_consistency_and_scenario_overrides() {
         {
             Cli::command().debug_assert();
+            for (args, windowed) in [
+                ("play", true),
+                ("play --headless", false),
+                ("play --scenario x.json", false),
+                ("launcher --json", false),
+                ("launcher --list-worlds", false),
+                ("launcher --create world", false),
+                ("prepare", false),
+            ] {
+                let cli =
+                    Cli::try_parse_from(["bta-rust"].into_iter().chain(args.split_whitespace()))
+                        .unwrap();
+                assert_eq!(cli.windowed(), windowed, "{args}");
+            }
         }
         {
             let parse = |args: &[&str]| {

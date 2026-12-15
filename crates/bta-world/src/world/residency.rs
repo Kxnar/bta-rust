@@ -232,6 +232,7 @@ impl World {
         for p in &removed {
             self.chunks.remove(p);
             self.tile_entity_chunks.remove(p);
+            self.pending_population_set.remove(p);
             self.count_near(*p, -1);
             for y in 0..16 {
                 let section = SectionPos { x: p.x, y, z: p.z };
@@ -378,7 +379,17 @@ impl World {
             && p.z.unsigned_abs() <= limit
             && self.chunks.contains_key(&p.chunk())
     }
-    pub fn insert_chunk(&mut self, mut c: ChunkData, mut dirty: bool) {
+    pub fn insert_chunk(&mut self, c: ChunkData, dirty: bool) {
+        self.insert_chunk_inner(c, dirty, false);
+    }
+
+    /// Like [`Self::insert_chunk`], but queues ready 3x3 decoration owners so live
+    /// streaming can spread population work across frames via [`Self::populate_step`].
+    pub fn insert_chunk_streaming(&mut self, c: ChunkData, dirty: bool) {
+        self.insert_chunk_inner(c, dirty, true);
+    }
+
+    fn insert_chunk_inner(&mut self, mut c: ChunkData, mut dirty: bool, defer_population: bool) {
         let p = ChunkPos {
             x: c.x_pos,
             z: c.z_pos,
@@ -416,8 +427,53 @@ impl World {
                     .get(&owner)
                     .is_some_and(|c| !c.meta.terrain_populated)
                 {
-                    self.try_populate_owner(owner);
+                    if defer_population {
+                        if self.pending_population_set.insert(owner) {
+                            self.pending_population.push_back(owner);
+                        }
+                    } else {
+                        self.try_populate_owner(owner);
+                    }
                 }
+            }
+        }
+    }
+
+    /// Populate queued decoration owners up to a wall-clock deadline (always runs
+    /// at most one owner if the deadline is already exceeded, when `at_least_one` is true).
+    pub fn populate_step(&mut self, deadline: std::time::Instant, at_least_one: bool) -> usize {
+        let mut done = 0;
+        while let Some(owner) = self.pending_population.pop_front() {
+            if !self.pending_population_set.remove(&owner) {
+                continue;
+            }
+            if !self
+                .chunks
+                .get(&owner)
+                .is_some_and(|c| !c.meta.terrain_populated)
+            {
+                continue;
+            }
+            if self.try_populate_owner(owner) {
+                done += 1;
+                if std::time::Instant::now() >= deadline && (!at_least_one || done > 0) {
+                    break;
+                }
+            }
+        }
+        done
+    }
+
+    /// Drain all deferred decoration owners synchronously (used by headless flush).
+    pub fn drain_pending_population(&mut self) {
+        while let Some(owner) = self.pending_population.pop_front() {
+            if self.pending_population_set.remove(&owner)
+                && self
+                    .chunks
+                    .get(&owner)
+                    .is_some_and(|c| !c.meta.terrain_populated)
+            {
+                self.try_populate_owner(owner);
             }
         }
     }
@@ -444,7 +500,7 @@ impl World {
         Some(c)
     }
 
-    fn try_populate_owner(&mut self, owner: ChunkPos) {
+    fn try_populate_owner(&mut self, owner: ChunkPos) -> bool {
         for dz in -1..=1 {
             for dx in -1..=1 {
                 let p = ChunkPos {
@@ -452,7 +508,7 @@ impl World {
                     z: owner.z + dz,
                 };
                 if !self.chunks.contains_key(&p) {
-                    return;
+                    return false;
                 }
             }
         }
@@ -465,6 +521,7 @@ impl World {
         self.population_rng = rng;
         self.population_ticks = ticks;
         self.commit_population(owner, updated);
+        true
     }
 
     fn commit_population(
@@ -815,7 +872,7 @@ impl World {
                 regions
                     .entry((c.meta.x_pos >> 5, c.meta.z_pos >> 5))
                     .or_default()
-                    .push(c.encode(residents));
+                    .push(c.snapshot(residents));
             }
             for (region, chunks) in regions {
                 storage.enqueue_region_chunks(region, chunks)?;

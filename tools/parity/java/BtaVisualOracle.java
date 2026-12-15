@@ -66,7 +66,7 @@ public final class BtaVisualOracle {
         String kind = "world"; // "title" | "screen" | "world"
         String save;           // save folder name inside <game-dir>/saves/
         Long create_seed;      // optional: create a fresh world with this seed
-        String world_type;     // optional: "overworld" | "flat" | "extended" | "retro" | "winter" | "hell" | "woods" | "floating" | "paradise" | "inland" | "amplified" | "islands" | "beta_173" | "empty"
+        String world_type;     // optional: "overworld" | "flat" | "extended" | "retro" | "winter" | "hell" | "woods" | "floating" | "paradise" | "inland" | "amplified" | "islands" | "beta_173" | "empty" | "debug"
         Integer dimension;     // optional: 0 (overworld), 1 (nether)
         String weather;        // optional: "clear" | "rain" | "snow" | "storm" | "blood-rain" | "fog"
         String screen;
@@ -324,6 +324,7 @@ public final class BtaVisualOracle {
                     case "islands" -> WorldTypes.OVERWORLD_ISLANDS;
                     case "beta_173", "b173" -> WorldTypes.OVERWORLD_BETA_173;
                     case "empty" -> WorldTypes.EMPTY;
+                    case "debug" -> WorldTypes.DEBUG;
                     default -> WorldTypes.OVERWORLD_DEFAULT;
                 };
                 cfg.setWorldTypeGroup(new WorldTypeGroups.Group(worldType));

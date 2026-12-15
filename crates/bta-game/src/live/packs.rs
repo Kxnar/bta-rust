@@ -22,8 +22,10 @@ impl LiveApp {
     }
 
     fn reload_asset_selection(&mut self, apply_selection: bool, force: bool) {
+        tracing::info!(apply_selection, force, "reloading resources");
         let root = bta_assets::paths::version_root();
         let Some(base) = bta_assets::paths::current_cache_dir(&root) else {
+            tracing::warn!("resource reload needs prepared assets");
             self.gui.set_status("Assets not prepared");
             return;
         };
@@ -34,6 +36,7 @@ impl LiveApp {
         let selection = match packs::load_selection(&base, &config) {
             Ok(selection) => selection,
             Err(e) => {
+                tracing::warn!("asset pack reload failed: {e:#}");
                 self.gui
                     .set_status(format!("asset packs failed to load: {e:#}"));
                 return;
@@ -62,6 +65,7 @@ impl LiveApp {
         if self.window.is_some()
             && let Err(e) = self.ensure_renderer()
         {
+            tracing::error!("renderer reload failed: {e:#}");
             self.gui
                 .set_status(format!("renderer reload failed: {e:#}"));
             return;
@@ -84,9 +88,11 @@ impl LiveApp {
     pub(super) fn reload_language(&mut self) {
         match packs::load_assets(&self.assets.cache_dir, &self.launcher.config) {
             Ok(a) => self.assets = sheets::shared(a),
-            Err(e) => self
-                .gui
-                .set_status(format!("language reload failed: {e:#}")),
+            Err(e) => {
+                tracing::warn!("language reload failed: {e:#}");
+                self.gui
+                    .set_status(format!("language reload failed: {e:#}"));
+            }
         }
     }
 }

@@ -20,8 +20,12 @@ import sys
 import tempfile
 
 if __package__:
+    from . import debug_blocks
+    from .run_parity import verify_jar
     from .oracle_compile import compile_classes
 else:
+    import debug_blocks
+    from run_parity import verify_jar
     from oracle_compile import compile_classes
 
 from PIL import Image, ImageChops, ImageDraw, ImageStat
@@ -118,6 +122,32 @@ def compile_visual_oracle(jar: Path, classpath: list[Path], extra_sources=()) ->
         root=ROOT, output=OUT_ROOT / "classes", jar=jar, sources=(ORACLE_SRC, *extra_sources),
         classpath=classpath, visual=True,
     )
+
+
+def debug_world_shots() -> list[dict]:
+    """Java ChunkDecoratorDebug puts ID i, metadata m at (2*i, 0, 2*m)."""
+    shots = [{
+        "name": "debug_grid", "kind": "world", "world_type": "debug", "create_seed": 801,
+        "camera": [8.5, 9, -3.5, 0, 48], "time": 6000,
+    }]
+    return shots + block_shots([
+        ("stone", 1, 0), ("painted_fence", 81, 7), ("wool", 110, 14),
+        ("slab", 140, 0), ("stairs", 160, 0), ("glass", 190, 0),
+        ("fern", 321, 0), ("rail", 540, 0), ("chest", 682, 0),
+    ])
+
+
+def block_shots(targets):
+    shots = []
+    for label, block, meta in targets:
+        # Look down the diagonal gap between neighboring rows at the block center.
+        shots.append({
+            "name": f"debug_{label}", "kind": "world", "world_type": "debug", "create_seed": 801,
+            "block_id": block, "metadata": meta,
+            "camera": [2 * block + 2, 2, 2 * meta - 1, 45, 35.2644],
+            "time": 6000, "fov": 44,
+        })
+    return shots
 
 
 def default_shots(saves_dir: Path) -> list[dict]:
@@ -521,7 +551,14 @@ def main() -> int:
     parser.add_argument("--width", type=int, default=1280)
     parser.add_argument("--height", type=int, default=720)
     parser.add_argument("--render-distance", type=int, default=8)
-    parser.add_argument("--shots-file", type=Path, help="Optional JSON file overriding the default shot list")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--debug-world", action="store_true", help="Run only the generated Debug world shots")
+    source.add_argument("--changed-blocks", nargs="?", const="HEAD", metavar="BASE",
+                        help="Compare blocks inferred from working tree changes against BASE (default HEAD)")
+    parser.add_argument("--block", action="append", default=[], metavar="KEY[:META]",
+                        help="Target a generated Debug block by name or ID, optionally with byte metadata (repeatable)")
+    parser.add_argument("--list-shots", action="store_true", help="Print selected cameras without rendering")
+    source.add_argument("--shots-file", type=Path, help="Optional JSON file overriding the default shot list")
     parser.add_argument("--full-ui", action="store_true", help="Include creative and settings screens, FOV and lighting shots")
     parser.add_argument("--extended", action="store_true", help="Include extended Nether, weather, and GUI shots")
     parser.add_argument("--only", nargs="+", help="Run only named shots")
@@ -536,10 +573,28 @@ def main() -> int:
     saves_dir = args.saves_dir.expanduser().resolve() if args.saves_dir else instance_dir / "minecraft/saves"
     rust_bin = args.rust_bin.expanduser().resolve()
 
-    if args.shots_file:
+    if args.block and (args.shots_file or args.debug_world):
+        parser.error("--block can be used alone or with --changed-blocks")
+    if args.changed_blocks or args.block:
+        try:
+            changes = debug_blocks.changed_lines(ROOT, args.changed_blocks) if args.changed_blocks else ()
+            targets, fallback = debug_blocks.targets(ROOT, debug_blocks.registry(), args.block, changes)
+        except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+            parser.error(str(exc))
+        if not targets and not fallback:
+            print("No changed Debug blocks identified. Use --block KEY[:META] for indirect changes.")
+            return 77  # Tell the parity gate that no comparisons ran.
+        shots = block_shots(targets)
+        if fallback:
+            print("Shared rendering changes detected. Including the Debug world sample.")
+            cameras = {tuple(s["camera"]) for s in shots}
+            shots.extend(s for s in debug_world_shots() if tuple(s["camera"]) not in cameras)
+    elif args.debug_world:
+        shots = debug_world_shots()
+    elif args.shots_file:
         shots = json.loads(args.shots_file.read_text(encoding="utf-8"))
     else:
-        shots = default_shots(saves_dir)
+        shots = default_shots(saves_dir) + debug_world_shots()
         if args.extended:
             shots += extended_shots(saves_dir)
         if args.full_ui:
@@ -550,6 +605,13 @@ def main() -> int:
     if not shots:
         print("No shots selected.", file=sys.stderr)
         return 1
+
+    if args.list_shots:
+        for shot in shots:
+            print(shot["name"], shot.get("camera", ""))
+        return 0
+    if (args.changed_blocks or args.block or args.debug_world) and not args.rust_only:
+        verify_jar(jar)
 
     java_dir = OUT_ROOT / "java"
     rust_dir = OUT_ROOT / "rust"
@@ -676,10 +738,12 @@ def main() -> int:
             flush=True,
         )
         if args.min_ssim is not None and metrics["ssim"] < args.min_ssim:
+            print(f"FAIL {name}: SSIM below {args.min_ssim}", file=sys.stderr)
             failed_threshold = True
 
         report["shots"].append({
             "name": name,
+            **{k: s[k] for k in ("world_type", "block_id", "metadata") if k in s},
             "camera": s.get("camera"),
             "time": s.get("time"),
             "hud": bool(s.get("hud") or s.get("f3")),

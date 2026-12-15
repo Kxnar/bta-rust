@@ -17,6 +17,7 @@ mod gui;
 mod headless;
 mod launcher;
 mod live;
+mod logging;
 mod packs;
 mod present;
 mod probe;
@@ -27,17 +28,19 @@ use clap::Parser;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    // Logs go to stderr: `probe` reserves stdout for a single JSON object.
-    tracing_subscriber::fmt()
-        .with_writer(crate::gui::ConsoleWriter::default)
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
-        )
-        .init();
-    match cli::run(cli::Cli::parse()) {
-        Ok(code) => code,
+    let cli = cli::Cli::parse();
+    let logs = logging::init(cli.windowed());
+    match cli::run(cli) {
+        Ok(code) => {
+            if logs.is_some() {
+                tracing::info!(?code, "client stopped");
+            }
+            code
+        }
         Err(e) => {
+            if logs.is_some() {
+                tracing::error!(target: logging::STDERR, "client failed: {e:#}");
+            }
             eprintln!("error: {e:#}");
             ExitCode::FAILURE
         }
