@@ -315,18 +315,8 @@ impl Sim {
         self.machine_rng.remove_tile((self.dimension, p));
     }
     pub(super) fn drop_mined_item(&mut self, p: BlockPos, stack: ItemStack) {
-        // World.dropItem(TilePosc, ItemStack) and EntityItem's initial throw.
-        let pos = effects::center(p)
-            + DVec3::new(
-                (self.drop_rng.next_double() - 0.5) * 0.7,
-                self.drop_rng.next_double() * 0.175,
-                (self.drop_rng.next_double() - 0.5) * 0.7,
-            );
-        let velocity = DVec3::new(
-            (self.drop_rng.next_double() * 0.2 - 0.1) as f32 as f64,
-            0.2,
-            (self.drop_rng.next_double() * 0.2 - 0.1) as f32 as f64,
-        );
+        let (pos, velocity) =
+            crate::entities::block_drop_motion(effects::center(p), &mut self.drop_rng);
         self.drop_stack(stack, pos, velocity);
     }
     pub(super) fn container_transfer(&mut self, slot: u8, player_slot: Option<u8>) {
@@ -727,6 +717,7 @@ impl Sim {
             LEVER_COBBLE_STONE => {
                 self.world.set_block(p, id, meta ^ 16);
                 self.switch_sounds.push((p, meta & 16 == 0));
+                self.circuit_reactions(&mut [p].into(), self.ticks);
                 return true;
             }
             id if block_props::is_button(id) => {
@@ -737,6 +728,7 @@ impl Sim {
                         self.ticks + if matches!(id, 471 | 472) { 10 } else { 20 },
                     );
                     self.switch_sounds.push((p, true));
+                    self.circuit_reactions(&mut [p].into(), self.ticks);
                     return true;
                 }
                 return false;
@@ -764,12 +756,15 @@ impl Sim {
                 if self.world.block(lower) != id & !1 {
                     return false;
                 }
-                let toggled = self.world.meta(lower) ^ 4;
+                let original = self.world.meta(lower);
+                let toggled = original ^ 4;
                 self.world.set_block(lower, id & !1, toggled);
                 let upper = lower.offset(Direction::Up);
                 if self.world.block(upper) == id | 1 {
                     self.world.set_block(upper, id | 1, toggled);
                 }
+                // BlockLogicDoor checks support against the pre-toggle orientation.
+                self.check_door_support(lower, Some(original));
                 self.door_event(lower);
                 return true;
             }
@@ -895,6 +890,10 @@ impl Sim {
                 .is_some_and(|s| s.id == SLIMEBALL && s.count > 0)
             && redstone::make_sticky(&mut self.world, p, hit.face)
         {
+            if id == 520 {
+                // setBlockTypeDataNotify runs onPlacedByWorld before use returns.
+                self.piston(p, 521, self.world.meta(p), true);
+            }
             if !self.player.creative() {
                 self.inventory.take_one();
             }

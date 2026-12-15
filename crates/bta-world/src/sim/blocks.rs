@@ -710,30 +710,7 @@ impl Sim {
                 } else {
                     pos.offset(Direction::Down)
                 };
-                let upper = lower.offset(Direction::Up);
-                let bottom_id = self.world.block(lower);
-                let has_lower = (590..=599).contains(&bottom_id);
-                let has_upper = (590..=599).contains(&self.world.block(upper));
-                let lower_meta = self.world.meta(lower);
-                let unsupported = has_lower && !door_has_support(&self.world, lower, lower_meta);
-                if unsupported {
-                    let mut item = ItemStack::new(
-                        [DOOR_OAK, 16458, 16532, 16533, 16537][usize::from((bottom_id - 590) / 2)],
-                        1,
-                    );
-                    if bottom_id & !1 == 594 {
-                        item.meta = 15 - i16::from(lower_meta >> 4);
-                    }
-                    self.drop_mined_item(lower, item);
-                }
-                if unsupported || !has_lower || !has_upper {
-                    if has_lower {
-                        self.world.set_block(lower, AIR, 0);
-                    }
-                    if has_upper {
-                        self.world.set_block(upper, AIR, 0);
-                    }
-                }
+                self.check_door_support(lower, None);
             }
             BRAZIER_LIT if self.world.blocks.is_liquid(changed_id(&self.world)) => {
                 self.world.set_block(pos, BRAZIER, 0);
@@ -744,6 +721,35 @@ impl Sim {
                 self.world.set_block(pos, AIR, 0);
             }
             _ => {}
+        }
+    }
+
+    pub(super) fn check_door_support(&mut self, lower: BlockPos, before_toggle: Option<u8>) {
+        let upper = lower.offset(Direction::Up);
+        let bottom_id = self.world.block(lower);
+        let has_lower = (590..=599).contains(&bottom_id);
+        let has_upper = (590..=599).contains(&self.world.block(upper));
+        let meta = self.world.meta(lower);
+        let unsupported =
+            has_lower && !door_has_support(&self.world, lower, before_toggle.unwrap_or(meta));
+        if unsupported {
+            let mut item = ItemStack::new(
+                [DOOR_OAK, 16458, 16532, 16533, 16537][usize::from((bottom_id - 590) / 2)],
+                1,
+            );
+            if bottom_id & !1 == 594 {
+                item.meta = 15 - i16::from(meta >> 4);
+            }
+            self.drop_mined_item(lower, item);
+        }
+        // Only neighbor changes also remove supported doors with a missing half.
+        if unsupported || (before_toggle.is_none() && (!has_lower || !has_upper)) {
+            if has_lower {
+                self.world.set_block(lower, AIR, 0);
+            }
+            if has_upper {
+                self.world.set_block(upper, AIR, 0);
+            }
         }
     }
 

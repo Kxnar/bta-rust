@@ -1312,6 +1312,26 @@ fn layers_moss_ladders_ropes_doors_and_gates() {
         use_on(&mut sim, pos, Direction::North);
         assert_eq!(sim.seat(pos), Some(true));
     }
+    // Activation checks support even when the other half is missing.
+    {
+        let (mut sim, pos) = fixture();
+        let upper = pos.offset(Direction::Up);
+        sim.world.set_block(pos, 594, 0x68);
+        use_on(&mut sim, pos, Direction::Up);
+        assert_eq!(sim.world.block(pos), AIR);
+        assert_eq!(drops(&sim), [ItemStack::with_meta(16532, 1, 9)]);
+
+        sim.world.set_block(pos.offset(Direction::Down), STONE, 0);
+        sim.world.set_block(pos, 590, 0);
+        use_on(&mut sim, pos, Direction::Up);
+        assert_eq!((sim.world.block(pos), sim.world.meta(pos)), (590, 4));
+        sim.world.set_block(upper, 591, 4);
+        use_on(&mut sim, upper, Direction::Up);
+        assert_eq!((sim.world.meta(pos), sim.world.meta(upper)), (0, 0));
+        sim.world.set_block(pos.offset(Direction::Down), AIR, 0);
+        use_on(&mut sim, upper, Direction::Up);
+        assert_eq!((sim.world.block(pos), sim.world.block(upper)), (AIR, AIR));
+    }
     {
         let (mut sim, pos) = fixture();
         let floor = pos.offset(Direction::Down);
@@ -1361,6 +1381,23 @@ fn layers_moss_ladders_ropes_doors_and_gates() {
 
 #[test]
 fn switches_rails_conduits_and_junctions() {
+    // Each click notifies the wire and its lamp before the next world tick.
+    for (off, on) in [(850, 851), (853, 852)] {
+        let (mut sim, lever) = fixture();
+        let wire = lever.offset(Direction::North);
+        let lamp = wire.offset(Direction::North);
+        for pos in [lever, wire] {
+            sim.world.set_block(pos.offset(Direction::Down), STONE, 0);
+        }
+        sim.world.set_block(lever, LEVER_COBBLE_STONE, 6);
+        sim.world.set_block(wire, REDSTONE_WIRE, 0);
+        sim.world.set_block(lamp, off, 9);
+        for (power, id) in [(15, on), (0, off)] {
+            use_on(&mut sim, lever, Direction::Up);
+            assert_eq!(sim.world.meta(wire) & 15, power);
+            assert_eq!((sim.world.block(lamp), sim.world.meta(lamp)), (id, 9));
+        }
+    }
     // RAIL-01/02: isolated placement, three-way switching and lost support.
     {
         use Direction::*;
@@ -2104,6 +2141,52 @@ fn pistons_statues_and_placement_modes() {
             assert_eq!(sim.world.block(top), AIR);
             assert!(sim.inventory.held().is_none());
         }
+    }
+    // ItemSlimeball sets bit 3 before onPlacedByWorld checks the signal.
+    // In legacy data it also means extended, even without a matching head.
+    for (meta, powered, clicked, settled) in [
+        (0, false, (523, 200), (521, 136)),
+        (0, true, (521, 8), (521, 8)),
+        (128, true, (521, 200), (521, 200)),
+    ] {
+        let (mut sim, p) = fixture();
+        let head = p.offset(Direction::Down);
+        let power = p.offset(Direction::Up);
+        sim.world.set_block(p, 520, meta);
+        sim.world.set_block(head, STONE, 0);
+        sim.world.set_block(head.offset(Direction::Down), AIR, 0);
+        if powered {
+            sim.world.set_block(power, 434, 0);
+        }
+        sim.world.take_changes();
+        sim.inventory.slots[0] = Some(ItemStack::new(SLIMEBALL, 5));
+        use_on(&mut sim, p, Direction::Down);
+        let state = |sim: &Sim| (sim.world.block(p), sim.world.meta(p));
+        assert_eq!(sim.inventory.held().unwrap().count, 4);
+        for _ in 0..3 {
+            assert_eq!(state(&sim), clicked);
+            sim.react_to_changes(0);
+            sim.tick_machines();
+        }
+        assert_eq!(state(&sim), settled);
+        if powered {
+            sim.world.set_block(power, AIR, 0);
+            sim.react_to_changes(0);
+            assert_eq!(state(&sim), if meta == 0 { (521, 136) } else { (523, 200) });
+            for _ in 0..3 {
+                sim.tick_machines();
+            }
+        }
+        assert_eq!(state(&sim), (521, 136));
+        assert_eq!(sim.world.block(head), if powered { STONE } else { AIR });
+        sim.world.set_block(power, 434, 0);
+        sim.react_to_changes(0);
+        assert_eq!(state(&sim), (521, 200));
+        assert_eq!((sim.world.block(head), sim.world.meta(head)), (523, 8));
+        for _ in 0..3 {
+            sim.tick_machines();
+        }
+        assert_eq!((sim.world.block(head), sim.world.meta(head)), (522, 8));
     }
     {
         let (mut sim, p) = fixture();

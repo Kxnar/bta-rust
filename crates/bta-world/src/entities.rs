@@ -1425,6 +1425,27 @@ impl Entities {
     }
 }
 
+pub(crate) fn block_drop_motion(center: DVec3, rng: &mut JavaRandom) -> (DVec3, DVec3) {
+    // World.dropItem(TilePosc, ItemStack) and EntityItem's initial throw.
+    let pos = center
+        + DVec3::new(
+            (rng.next_double() - 0.5) * 0.7,
+            rng.next_double() * 0.175,
+            (rng.next_double() - 0.5) * 0.7,
+        );
+    let velocity = DVec3::new(
+        (rng.next_double() * 0.2 - 0.1) as f32 as f64,
+        0.2,
+        (rng.next_double() * 0.2 - 0.1) as f32 as f64,
+    );
+    (pos, velocity)
+}
+
+pub(crate) fn generated_drop(stack: ItemStack, center: DVec3, rng: &mut JavaRandom) -> Tag {
+    let (pos, velocity) = block_drop_motion(center, rng);
+    Entity::new(0, EntityKind::Dropped(stack), pos, velocity).save()
+}
+
 /// Record passive residents as part of the population transaction. Preparing a
 /// chunk off-thread and reloading it later both take the same entity NBT path.
 pub(crate) fn populate_animals(c: &mut crate::ChunkData, seed: i64) {

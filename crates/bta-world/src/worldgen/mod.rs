@@ -240,7 +240,7 @@ impl WorldGenerator {
             }
         } else {
             if self.world_type == WorldType::Debug {
-                fill_debug_grid(c);
+                fill_debug_grid(c, self.seed);
             }
             if self.world_type == WorldType::Empty && (c.x_pos, c.z_pos) == (0, 0) {
                 put(c, 0, 0, 0, crate::ids::BEDROCK);
@@ -268,7 +268,10 @@ const fn registered_block(id: u16) -> bool {
         | 1030..=1041 | 1048..=1055 | 1060..=1063 | 1065 | 1070..=1072 | 1075..=1082
         | 1085..=1092 | 1098 | 1100..=1105 | 1110..=1129)
 }
-fn fill_debug_grid(c: &mut ChunkData) {
+fn fill_debug_grid(c: &mut ChunkData, seed: i64) {
+    use bta_core::nbt::{Compound, NbtTag as Tag};
+
+    let mut rng = bta_core::rng::JavaRandom::new(feature_seed(seed, c.x_pos, c.z_pos));
     let section = c.sections[0].get_or_insert_with(|| Box::new(ChunkSection::new(0)));
     for x in (0..16).step_by(2) {
         let id = i64::from(c.x_pos) * 8 + x as i64 / 2;
@@ -276,10 +279,63 @@ fn fill_debug_grid(c: &mut ChunkData) {
         if id == crate::ids::REDSTONE_WIRE || !registered_block(id) {
             continue;
         }
+        // ChunkDecoratorDebug places through Chunk.setBlockIDWithMetadata.
+        // Fire dies without a drop. Unsupported torches, cactus and powered
+        // rails drop items, including active torches from the idle row.
+        if matches!(id, 630 | 633 | 634) {
+            continue;
+        }
         for z in (0..16).step_by(2) {
             let metadata = (i64::from(c.z_pos) * 8 + z as i64 / 2) as u8;
-            section.set_block(x, 0, z, id);
-            section.set_meta(x, 0, z, metadata);
+            let pos = crate::BlockPos {
+                x: c.x_pos * 16 + x as i32,
+                y: 0,
+                z: c.z_pos.wrapping_mul(16).wrapping_add(z as i32),
+            };
+            let (block, data) = match id {
+                60 | 460 | 461 | 541 | 750 => {
+                    let item = if id == 460 { 461 } else { id };
+                    c.entities.push(crate::entities::generated_drop(
+                        crate::ItemStack::new(item, 1),
+                        glam::DVec3::new(f64::from(pos.x) + 0.5, 0.5, f64::from(pos.z) + 0.5),
+                        &mut rng,
+                    ));
+                    continue;
+                }
+                520 | 521 | 524 => {
+                    let base = crate::redstone::piston_base_data(id, metadata);
+                    if base & 64 == 0 {
+                        (id, metadata)
+                    } else {
+                        // The retracting head is part of the moving tile.
+                        // Its stored base has the extended bit cleared.
+                        c.tile_entities.push(Tag::Compound(Compound::from([
+                            ("id".into(), Tag::String("minecraft:piston_moving".into())),
+                            ("x".into(), Tag::Int(pos.x)),
+                            ("y".into(), Tag::Int(pos.y)),
+                            ("z".into(), Tag::Int(pos.z)),
+                            ("blockId".into(), Tag::Int(id.into())),
+                            ("blockData".into(), Tag::Int((base & !64).into())),
+                            ("facing".into(), Tag::Int((base & 7).into())),
+                            ("lifetime".into(), Tag::Int(0)),
+                            ("extending".into(), Tag::Byte(0)),
+                        ])));
+                        (523, base)
+                    }
+                }
+                // Isolated rails turn east-west.
+                540 => (id, 1),
+                542 => (id, 1 | (metadata & 8)),
+                561 => {
+                    let tile = crate::containers::Container::empty(id).unwrap();
+                    c.tile_entities.push(tile.encode(pos, None));
+                    (id, metadata & !8)
+                }
+                851 => (850, metadata),
+                _ => (id, metadata),
+            };
+            section.set_block(x, 0, z, block);
+            section.set_meta(x, 0, z, data);
         }
     }
 }
@@ -342,6 +398,88 @@ mod tests {
         let blocks = (0..256).filter(|i| section.get_block(i & 15, 0, i >> 4) != 0);
         assert_eq!(blocks.count(), 56);
         assert_eq!(section.get_meta(0, 0, 2), 1);
+
+        for (cz, detector) in [(0, 1), (1, 9), (-1, 9)] {
+            let mut rails = generator.generate(540 / 8, cz);
+            generator.decorate(&mut rails);
+            let section = rails.sections[0].as_ref().unwrap();
+            for z in (0..16).step_by(2) {
+                assert_eq!(section.get_meta(8, 0, z), 1);
+                assert_eq!(section.get_block(10, 0, z), 0);
+                assert_eq!(section.get_meta(12, 0, z), detector);
+            }
+            assert_eq!(rails.entities.len(), 8);
+        }
+
+        for (ids, item) in [
+            (60..=60, 60),
+            (460..=461, 461),
+            (630..=630, 0),
+            (633..=634, 0),
+            (750..=750, 750),
+        ] {
+            let mut chunk = generator.generate(*ids.start() / 8, 0);
+            generator.decorate(&mut chunk);
+            let section = chunk.sections[0].as_ref().unwrap();
+            let count = if item == 0 {
+                0
+            } else {
+                ids.clone().count() * 8
+            };
+            for id in ids {
+                let x = id as usize % 8 * 2;
+                for z in (0..16).step_by(2) {
+                    assert_eq!(
+                        (section.get_block(x, 0, z), section.get_meta(x, 0, z)),
+                        (0, 0)
+                    );
+                }
+            }
+            assert_eq!(chunk.entities.len(), count);
+            for drop in &chunk.entities {
+                let stack = drop.get("Item").and_then(crate::save_state::stack).unwrap();
+                assert_eq!(stack, crate::ItemStack::new(item, 1));
+            }
+        }
+
+        for cz in [0, 1] {
+            let mut lamps = generator.generate(851 / 8, cz);
+            generator.decorate(&mut lamps);
+            let section = lamps.sections[0].as_ref().unwrap();
+            for z in (0..16).step_by(2) {
+                assert_eq!(section.get_block(6, 0, z), 850);
+                assert_eq!(section.get_meta(6, 0, z), (cz * 8) as u8 + z as u8 / 2);
+            }
+        }
+
+        let mut activators = generator.generate(561 / 8, 1);
+        generator.decorate(&mut activators);
+        let section = activators.sections[0].as_ref().unwrap();
+        assert_eq!(section.get_meta(2, 0, 10), 5);
+        assert_eq!(activators.tile_entities.len(), 8);
+        assert_eq!(
+            activators.tile_entities[0].get_string("id"),
+            Some("minecraft:activator")
+        );
+
+        let mut pistons = generator.generate(520 / 8, 1);
+        generator.decorate(&mut pistons);
+        let section = pistons.sections[0].as_ref().unwrap();
+        assert_eq!(pistons.tile_entities.len(), 24);
+        for (id, data) in [(520, 192), (521, 200), (524, 208)] {
+            let x = (id as usize % 8) * 2;
+            assert_eq!(section.get_block(x, 0, 0), 523);
+            assert_eq!(section.get_meta(x, 0, 0), data);
+            let tile = pistons
+                .tile_entities
+                .iter()
+                .find(|t| t.get_int("x") == Some(id * 2) && t.get_int("z") == Some(16))
+                .unwrap();
+            assert_eq!(tile.get_int("blockId"), Some(id));
+            assert_eq!(tile.get_int("blockData"), Some(i32::from(data & !64)));
+            assert_eq!(tile.get_int("facing"), Some(0));
+            assert_eq!(tile.get_byte("extending"), Some(0));
+        }
 
         let mut wire = generator.generate(i32::from(REDSTONE_WIRE / 8), 0);
         generator.decorate(&mut wire);

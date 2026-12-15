@@ -121,7 +121,11 @@ impl Sim {
         for &p in changed.iter() {
             for q in std::iter::once(p).chain(Direction::ALL.map(|d| p.offset(d))) {
                 for n in std::iter::once(q).chain(Direction::ALL.map(|d| q.offset(d))) {
-                    if matches!(self.world.block(n),90|91|460|461|510|511|530|541|560|561|570..=574|590..=599|520|521|524|580)
+                    let id = self.world.block(n);
+                    // onPlacedByWorld only checks lit lamps. Idle lamps wait
+                    // for a neighbor notification before switching on.
+                    if matches!(id,90|91|460|461|510|511|530|541|560|561|570..=574|590..=599|520|521|524|580|851|853)
+                        || (n != p && matches!(id, 850 | 852))
                     {
                         devices.insert(n);
                     }
@@ -158,7 +162,7 @@ impl Sim {
                         }
                     }
                 }
-                520 | 521 | 524 => self.piston(p, id, m),
+                520 | 521 | 524 => self.piston(p, id, m, changed.contains(&p)),
                 NOTE_BLOCK => {
                     let on = powered(&self.world, p);
                     if (m & 128 != 0) != on {
@@ -170,6 +174,13 @@ impl Sim {
                 }
                 580 if powered(&self.world, p) => self.ignite_tnt(p, false),
                 ACTIVATOR | DISPENSER => self.update_device_signal(p, id, m, base),
+                850..=853 => {
+                    // BlockLogicLamp.onNeighborChanged keeps the dye and inversion.
+                    let lit = powered(&self.world, p) ^ (id >= 852);
+                    if lit != (id & 1 != 0) {
+                        self.world.set_block(p, id ^ 1, m);
+                    }
+                }
                 90 | 91 => {
                     let on = powered(&self.world, p);
                     if (m & 8 != 0) != on {
@@ -487,8 +498,21 @@ impl Sim {
         self.world.restore_tile(to, Tag::Compound(fields));
     }
 
-    fn piston(&mut self, p: BlockPos, id: u16, meta: u8) {
-        let data = redstone::piston_base_data(id, meta);
+    pub(super) fn piston(&mut self, p: BlockPos, id: u16, meta: u8, placed: bool) {
+        let mut data = redstone::piston_base_data(id, meta);
+        // onPlacedByWorld validates legacy bit 3 without writing back.
+        // Only onNeighborChanged calls fixLegacyBaseData, which infers
+        // extension from a matching head instead of that bit.
+        if !placed && meta & 128 == 0 {
+            data = redstone::piston_base_data(id, meta | 128);
+            if meta & 7 < 6
+                && let Some(head) = redstone::piston_mate(&self.world, p)
+                && self.world.meta(head) & 31 == data & 31
+            {
+                data |= 64;
+            }
+            self.world.set_block(p, id, data);
+        }
         let dir = Direction::ALL[usize::from(data & 7)];
         // RED-06: BlockLogicPistonBase.hasNeighborSignal also reads the
         // cell above each neighbor (except below, and above for an upward
@@ -500,9 +524,6 @@ impl Sim {
                     && !(dir == Direction::Up && d == Direction::Up)
                     && signal(&self.world, q.offset(Direction::Up), d, true))
         });
-        if data != meta {
-            self.world.set_block(p, id, data);
-        }
         if (data & 64 != 0) == power {
             return;
         }
