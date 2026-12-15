@@ -453,6 +453,24 @@ pub(super) fn external_command(target: &std::ffi::OsStr) -> std::process::Comman
         "xdg-open"
     };
     let mut command = std::process::Command::new(opener);
+    // An isolated game config can hide the user's browser association. Keep
+    // explicit overrides first, then check the desktop before system defaults.
+    #[cfg(target_os = "linux")]
+    if target.as_encoded_bytes().starts_with(b"https://")
+        && let Some(config) = std::env::var_os("XDG_CONFIG_HOME")
+        && let Some(home) = dirs::home_dir()
+    {
+        let desktop = home.join(".config");
+        if desktop != std::path::Path::new(&config) && desktop.join("mimeapps.list").is_file() {
+            let dirs = std::env::var_os("XDG_CONFIG_DIRS")
+                .filter(|v| !v.is_empty())
+                .unwrap_or_else(|| "/etc/xdg".into());
+            let paths = std::iter::once(desktop).chain(std::env::split_paths(&dirs));
+            if let Ok(paths) = std::env::join_paths(paths) {
+                command.env("XDG_CONFIG_DIRS", paths);
+            }
+        }
+    }
     command.arg(target);
     command
 }

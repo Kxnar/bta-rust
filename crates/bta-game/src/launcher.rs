@@ -331,7 +331,7 @@ pub(crate) fn format_status(s: &LauncherStatus, worlds_only: bool) -> String {
     }
     let _ = writeln!(
         out,
-        "prism worlds (read-only; import with --import-prism REF --as NAME)"
+        "Prism/MultiMC worlds (read-only; import with --import-prism REF --as NAME)"
     );
     if s.prism_worlds.is_empty() {
         let _ = writeln!(out, "  (none)");

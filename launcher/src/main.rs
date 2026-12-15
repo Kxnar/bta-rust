@@ -21,7 +21,7 @@ use std::{
 
 const SITE: &str = "https://www.betterthanadventure.net/";
 const GUIDE: &str = "https://www.betterthanadventure.net/installation-guide/";
-const HELP: &str = "Run BTA 8.0.1 once in Prism Launcher, then click Play. To find your Prism folder, open Folders → Launcher Root in Prism.";
+const HELP: &str = "Run BTA 8.0.1 once in Prism Launcher or MultiMC, then click Play. To switch installations, choose the folder containing instances and libraries.";
 const GREEN: u32 = 0x5aa938;
 const LIGHT: u32 = 0x86c553;
 const DARK: u32 = 0x376921;
@@ -307,9 +307,9 @@ impl Launcher {
             .flex_wrap()
             .when(matches!(panel, Panel::Setup(_)), |d| {
                 d.child(
-                    link("Choose Prism folder…").on_click(cx.listener(|ui, _, _, cx| {
+                    link("Choose launcher folder…").on_click(cx.listener(|ui, _, _, cx| {
                         if let Some(folder) = rfd::FileDialog::new()
-                            .set_title("Choose your Prism Launcher folder")
+                            .set_title("Choose your Prism or MultiMC folder")
                             .pick_folder()
                         {
                             ui.play(Some(folder), cx);

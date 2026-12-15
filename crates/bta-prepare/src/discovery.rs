@@ -3,7 +3,7 @@
 //! Priority for the BTA JAR:
 //! 1. explicit path (`.jar`, `.mmc.zip`, or an instance directory)
 //! 2. PrismLauncher shared client JAR (`libraries/net/betterthanadventure/bta-client/v8.0.1/...`)
-//! 3. PrismLauncher instance jarmods (`instances/*/jarmods/bta.jar`)
+//! 3. Prism or MultiMC instance jarmods (`instances/*/jarmods/bta.jar`)
 //! 4. `~/Downloads/bta.v8.0.1.mmc.zip` (nested `jarmods/bta.jar` extracted into the cache)
 //!
 //! This module only ever lists directories and reads instance `patches/*.json`
@@ -101,17 +101,42 @@ impl Default for DiscoveryConfig {
 }
 
 pub fn default_prism_root() -> Option<PathBuf> {
-    // The launcher may have found a portable or Flatpak installation. Both the
-    // preparer and the in-game world picker must use that same data directory.
-    if let Some(root) = std::env::var_os("BTA_PRISM_ROOT").map(PathBuf::from)
-        && root.is_absolute()
-        && root.is_dir()
-    {
-        return Some(root);
+    for key in ["BTA_PRISM_ROOT", "BTA_MULTIMC_ROOT"] {
+        if let Some(root) = std::env::var_os(key).map(PathBuf::from)
+            && root.is_absolute()
+            && root.is_dir()
+        {
+            return Some(root);
+        }
     }
-    dirs::data_dir()
-        .map(|d| d.join("PrismLauncher"))
-        .or_else(|| dirs::home_dir().map(|h| h.join(".local/share/PrismLauncher")))
+    let home = dirs::home_dir();
+    let data = dirs::data_dir().or_else(|| home.as_ref().map(|h| h.join(".local/share")))?;
+    Some(installation_root(&data, home.as_deref()))
+}
+
+fn installation_root(data: &Path, home: Option<&Path>) -> PathBuf {
+    let prism = data.join("PrismLauncher");
+    let mut roots = vec![prism.clone(), data.join("multimc"), data.join("MultiMC")];
+    if let Some(home) = home {
+        roots.extend(
+            [
+                "MultiMC",
+                "multimc",
+                "Applications/MultiMC",
+                "Downloads/MultiMC",
+            ]
+            .map(|dir| home.join(dir)),
+        );
+    }
+    roots
+        .into_iter()
+        .find(|root| {
+            root.join(SHARED_CLIENT_JAR_REL).is_file()
+                || list_instances(root)
+                    .iter()
+                    .any(|i| i.join(MMC_NESTED_JAR).is_file())
+        })
+        .unwrap_or(prism)
 }
 
 /// File names that may hold launcher credentials or account tokens. Never read.
@@ -229,7 +254,9 @@ fn classify_explicit(p: &Path) -> Result<JarSource> {
         return Ok(JarSource {
             kind: JarSourceKind::Explicit,
             path: p.to_path_buf(),
-            instance_dir: None,
+            instance_dir: p
+                .ends_with(MMC_NESTED_JAR)
+                .then(|| p.ancestors().nth(2).unwrap().to_owned()),
         });
     }
     bail!(
@@ -486,10 +513,20 @@ mod tests {
     #[test]
     fn priority_order_and_worlds() {
         let root = tmp("prio");
-        let prism = root.join("Prism");
+        let prism = root.join("PrismLauncher");
+        let mmc = root.join("multimc");
+        let jar = mmc.join("instances/Adventure/jarmods/bta.jar");
+        std::fs::create_dir_all(jar.parent().unwrap()).unwrap();
+        std::fs::write(&jar, b"x").unwrap();
+        assert_eq!(installation_root(&root, None), mmc);
+        assert_eq!(
+            classify_explicit(&jar).unwrap().instance_dir,
+            Some(mmc.join("instances/Adventure"))
+        );
         let shared = prism.join(SHARED_CLIENT_JAR_REL);
         std::fs::create_dir_all(shared.parent().unwrap()).unwrap();
         std::fs::write(&shared, b"x").unwrap();
+        assert_eq!(installation_root(&root, None), prism);
         let inst = prism.join("instances/A");
         std::fs::create_dir_all(inst.join("jarmods")).unwrap();
         std::fs::write(inst.join("jarmods/bta.jar"), b"x").unwrap();

@@ -1,4 +1,4 @@
-//! Locate Prism's data directory without reading its accounts or launching Prism.
+//! Locate Prism and MultiMC installations without opening account files.
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -13,6 +13,7 @@ fn flatpak_root(home: &Path) -> PathBuf {
     home.join(".var/app/org.prismlauncher.PrismLauncher/data/PrismLauncher")
 }
 
+const JARMOD: &str = "jarmods/bta.jar";
 const CLIENT: &str =
     "libraries/net/betterthanadventure/bta-client/v8.0.1/bta-client-v8.0.1-client.jar";
 
@@ -31,6 +32,13 @@ impl Client {
     }
 
     fn file(jar: PathBuf) -> Self {
+        if jar.ends_with(JARMOD)
+            && let Some(instances) = jar.ancestors().nth(3)
+            && instances.ends_with("instances")
+        {
+            let root = instances.parent().map(Path::to_owned);
+            return Self { jar, root };
+        }
         let root = jar
             .ancestors()
             .nth(Path::new(CLIENT).components().count())
@@ -40,12 +48,31 @@ impl Client {
     }
 
     pub fn remember(&self, home: &Path) -> std::io::Result<()> {
-        let path = self.root.as_ref().unwrap_or(&self.jar);
+        let path = if self.jar.ends_with(JARMOD) {
+            &self.jar
+        } else {
+            self.root.as_ref().unwrap_or(&self.jar)
+        };
         fs::write(home.join("client.txt"), path.to_string_lossy().as_bytes())
     }
 }
 
-// Also accept the libraries folder, instances folder or an individual Prism instance.
+fn at_root(root: &Path, valid: &impl Fn(&Path) -> bool) -> Option<Client> {
+    let client = Client::at(root);
+    if valid(&client.jar) {
+        return Some(client);
+    }
+    let mut jars: Vec<_> = fs::read_dir(root.join("instances"))
+        .ok()?
+        .flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+        .map(|e| e.path().join(JARMOD))
+        .collect();
+    jars.sort();
+    jars.into_iter().find(|jar| valid(jar)).map(Client::file)
+}
+
+// Also accept the libraries folder, instances folder or an individual instance.
 fn from_selection(path: &Path, valid: &impl Fn(&Path) -> bool) -> Option<Client> {
     if !path.is_dir() {
         return (path
@@ -63,18 +90,31 @@ fn from_selection(path: &Path, valid: &impl Fn(&Path) -> bool) -> Option<Client>
             })
         })
         .and_then(Path::parent);
-    std::iter::once(Client::at(path))
-        .chain(enclosing.map(Client::at))
-        .chain(
-            [
-                "PrismLauncher",
-                "Prism Launcher",
-                "data",
-                "data/PrismLauncher",
-            ]
-            .map(|sub| Client::at(&path.join(sub))),
-        )
-        .find(|c| valid(&c.jar))
+    if let Some(root) = enclosing {
+        if let Ok(relative) = path.strip_prefix(root.join("instances"))
+            && let Some(instance) = relative.iter().next()
+        {
+            let jar = root.join("instances").join(instance).join(JARMOD);
+            if valid(&jar) {
+                return Some(Client::file(jar));
+            }
+            let shared = Client::at(root);
+            return valid(&shared.jar).then_some(shared);
+        }
+        return at_root(root, valid);
+    }
+    at_root(path, valid).or_else(|| {
+        [
+            "PrismLauncher",
+            "Prism Launcher",
+            "data",
+            "data/PrismLauncher",
+            "MultiMC",
+            "multimc",
+        ]
+        .iter()
+        .find_map(|sub| at_root(&path.join(sub), valid))
+    })
 }
 
 pub(super) fn find(
@@ -106,7 +146,7 @@ pub(super) fn find(
     let executable = env::var_os("APPIMAGE")
         .map(PathBuf::from)
         .or_else(|| env::current_exe().ok());
-    if let Some(exe) = executable
+    if let Some(exe) = &executable
         && let Some(parent) = exe.parent()
     {
         roots.push(parent.to_owned());
@@ -130,6 +170,32 @@ pub(super) fn find(
     }
     #[cfg(windows)]
     roots.extend(windows_search::installed());
+    if let Some(user) = dirs::home_dir() {
+        roots.extend(
+            [
+                "MultiMC",
+                "multimc",
+                "Applications/MultiMC",
+                "Downloads/MultiMC",
+            ]
+            .map(|dir| user.join(dir)),
+        );
+    }
+    for base in [
+        dirs::data_dir(),
+        dirs::data_local_dir(),
+        dirs::download_dir(),
+        dirs::desktop_dir(),
+        executable
+            .as_deref()
+            .and_then(Path::parent)
+            .map(Path::to_owned),
+    ]
+    .into_iter()
+    .flatten()
+    {
+        roots.extend([base.join("MultiMC"), base.join("multimc")]);
+    }
     let roots = roots.into_iter();
     #[cfg(windows)]
     let roots = roots.chain(std::iter::once_with(windows_search::system_roots).flatten());
@@ -143,8 +209,7 @@ pub(super) fn find(
             continue;
         }
         for dir in [root.clone(), root.join("data")] {
-            let client = Client::at(&dir);
-            if valid(&client.jar) {
+            if let Some(client) = at_root(&dir, &valid) {
                 return Some(client);
             }
         }
@@ -206,6 +271,20 @@ mod tests {
                 "missing.jar"
             );
         }
+        let mmc = home.join("MultiMC");
+        let pack = mmc.join("instances/BTA Pack");
+        let jar = pack.join(JARMOD);
+        fs::create_dir_all(jar.parent().unwrap()).unwrap();
+        fs::write(&jar, b"test").unwrap();
+        let other = mmc.join("instances/AAA");
+        fs::create_dir_all(&other).unwrap();
+        for choice in [&mmc, &pack, &jar, &mmc.join("instances")] {
+            let found = find(home, Some(choice), |p| p == jar).unwrap();
+            assert_eq!(found.root.as_ref(), Some(&mmc));
+            found.remember(home).unwrap();
+            assert_eq!(find(home, None, |p| p == jar).unwrap(), found);
+        }
+        assert!(find(home, Some(&other), |p| p == jar).is_none());
         let standard = dirs::data_dir().unwrap().join("PrismLauncher");
         assert_eq!(
             find(home, None, |p| p == standard.join(CLIENT)).unwrap(),

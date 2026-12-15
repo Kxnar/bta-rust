@@ -1,6 +1,6 @@
 //! Screens over a running world: pause, game over and the in-bed screen.
 
-use super::{Action, GuiContext, GuiState, Screen, Ui, WHITE, options, overlays, sheets};
+use super::{Action, GuiContext, GuiState, Screen, Ui, WHITE, icon_button, options, overlays};
 #[cfg(test)]
 use bta_render::UiDrawList;
 
@@ -90,22 +90,8 @@ impl GuiState {
         }
         // `button_support` replaces the stone body; it opens the bug tracker in Java.
         let support = [cx - 124.0, q + 120.0, 20.0, 20.0];
-        let tex = if ui.hovered(support) {
-            "gui/sprites/misc/button_support_highlighted.png"
-        } else {
-            "gui/sprites/misc/button_support.png"
-        };
-        match sheets::pixel_sprite(ctx.assets, tex) {
-            Some(sprite) => {
-                ui.pixel_sprite(&sprite, support[0], support[1], 1.0);
-                if ui.clicked(support) {
-                    ui.clicks += 1;
-                    out.push(Action::OpenUrl(super::title::NEW_ISSUE.into()));
-                }
-            }
-            None => {
-                ui.button(support, "?", true);
-            }
+        if icon_button(ui, ctx, support, "gui/sprites/misc/button_support") {
+            out.push(Action::OpenUrl(super::title::NEW_ISSUE.into()));
         }
     }
 

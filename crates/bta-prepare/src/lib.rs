@@ -70,8 +70,8 @@ pub fn prepare(opts: &PrepareOptions) -> Result<PrepareOutcome> {
     }
     let disc = discover(&cfg)?;
     let source = disc.jar().cloned().context(
-        "no BTA 8.0.1 install found (looked for an explicit path, the PrismLauncher shared client JAR, \
-         Prism instance jarmods, and ~/Downloads/bta.v8.0.1.mmc.zip)",
+        "no BTA 8.0.1 install found (looked for an explicit path, the shared client JAR, \
+         Prism or MultiMC instance jarmods, and ~/Downloads/bta.v8.0.1.mmc.zip)",
     )?;
     let jar = source.materialize(&root)?;
     let jar_sha256 = cached_sha256(&root, &jar)?;

@@ -23,15 +23,17 @@ If unavailable, the landscape alone is displayed.
 
 ## Player files
 
-The launcher checks the saved location, Prism's usual data folder and nearby portable
+The launcher checks the saved location, Prism and MultiMC data folders and nearby portable
 copies. Linux also checks the [Flatpak data folder](https://prismlauncher.org/wiki/getting-started/data-location/).
 Windows checks common installation paths and registry entries. If those fail,
 it checks Prism shortcuts on the desktop and Start menu, running Prism processes
 (including `-d` and `--dir`), then the client file in Downloads. It skips whole-drive
-searches and never reads Prism account files. Only the pinned 8.0.1 SHA-256 is accepted.
+searches and never reads Prism account files. The launcher checks the SHA-256 of the 8.0.1 shared client or the MultiMC
+pack's `instances/<name>/jarmods/bta.jar`. The latter needs the instance's
+`patches` and the launcher's downloaded libraries.
 
-**Help → Choose Prism folder** accepts the data folder, its libraries or instances
-folder, or a Prism instance. **Choose file** still accepts a standalone client JAR.
+**Help → Choose launcher folder** accepts the data folder, its libraries or instances
+folder, or a Prism or MultiMC instance. **Choose file** still accepts a standalone client JAR.
 After setup succeeds, the choice is saved in `client.txt`. A missing or outdated
 choice triggers discovery again. The launcher passes the selected data directory
 to both child processes through `BTA_PRISM_ROOT` so sounds and worlds come from

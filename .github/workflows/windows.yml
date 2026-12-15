@@ -172,7 +172,7 @@ jobs:
 
           **Already installed?** Click **Check for updates**, then **Update now**.
 
-          **First time?** Run your own copy of [Better than Adventure! $TARGET](https://www.betterthanadventure.net/installation-guide/) once in Prism Launcher. On Linux, right-click the AppImage, open **Properties → Permissions** and allow execution. Open the launcher and click **Play**.
+          **First time?** Run your own copy of [Better than Adventure! $TARGET](https://www.betterthanadventure.net/installation-guide/) once in Prism Launcher or MultiMC. On Linux, right-click the AppImage, open **Properties → Permissions** and allow execution. Open the launcher and click **Play**.
 
           This unofficial build is unsigned. Windows may show an unknown publisher warning.
           EOF

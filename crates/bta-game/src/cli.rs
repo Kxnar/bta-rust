@@ -36,7 +36,7 @@ pub(crate) enum Command {
     Prepare(PrepareArgs),
     /// Play a world (live window or headless), or replay a scripted scenario.
     Play(PlayArgs),
-    /// Standalone launcher: worlds, Prism imports and asset preparation.
+    /// Standalone launcher: worlds, Prism/MultiMC imports and asset preparation.
     Launcher(LauncherArgs),
     /// Benchmarks: GPU (needs bta-render) or `--sim-only` generation and tick latency.
     Bench(BenchArgs),
@@ -52,7 +52,7 @@ pub(crate) enum Command {
 
 #[derive(Debug, Args)]
 pub(crate) struct PrepareArgs {
-    /// BTA 8.0.1 client `.jar`, `.mmc.zip`, or Prism instance directory.
+    /// BTA 8.0.1 client `.jar`, `.mmc.zip`, or Prism/MultiMC instance directory.
     #[arg(long)]
     pub(crate) source: Option<PathBuf>,
     /// Rebuild even if a valid cache exists.
@@ -266,11 +266,16 @@ pub(crate) struct PlayArgs {
 
 #[derive(Debug, Args)]
 pub(crate) struct LauncherArgs {
-    /// List native and Prism worlds and exit.
+    /// List native and Prism/MultiMC worlds and exit.
     #[arg(long)]
     pub(crate) list_worlds: bool,
-    /// Import a Prism world (`instance/world`) into native saves.
-    #[arg(long, value_name = "INSTANCE/WORLD", requires = "as_name")]
+    /// Import a Prism or MultiMC world (`instance/world`) into native saves.
+    #[arg(
+        long,
+        visible_alias = "import-multimc",
+        value_name = "INSTANCE/WORLD",
+        requires = "as_name"
+    )]
     pub(crate) import_prism: Option<String>,
     /// Native name for --import-prism.
     #[arg(long = "as", value_name = "NAME", requires = "import_prism")]
@@ -297,8 +302,8 @@ pub(crate) struct LauncherArgs {
     /// Remember a BTA source (`.jar`, `.mmc.zip`, or instance dir) in the config.
     #[arg(long, value_name = "PATH")]
     pub(crate) set_source: Option<PathBuf>,
-    /// Prism Launcher data directory (default `$XDG_DATA_HOME/PrismLauncher`).
-    #[arg(long, value_name = "DIR")]
+    /// Prism Launcher or MultiMC folder containing instances and libraries.
+    #[arg(long, visible_alias = "multimc-root", value_name = "DIR")]
     pub(crate) prism_root: Option<PathBuf>,
     /// Print status as JSON.
     #[arg(long)]

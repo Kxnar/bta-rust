@@ -13,6 +13,8 @@ use super::{Event, prism};
 #[cfg(windows)]
 use std::{io::Cursor, os::windows::process::CommandExt};
 
+// The MultiMC pack ships the same 8.0.1 classes without bundled libraries.
+const JARMOD_SHA: &str = "66d1c754ce8521ad4631ef4a22f3c91373ea89cb03517da6779ce86a30d10eec";
 const SHA: &str = "389f042bfd5c02f2bb282303a679a2371e6d6d8c80c6d7afec0a9f48c749b982";
 #[cfg(windows)]
 const GAME: &[u8] = include_bytes!(env!("GAME_ZIP"));
@@ -30,7 +32,11 @@ fn valid(path: &Path) -> bool {
         return false;
     };
     let mut hash = Sha256::new();
-    io::copy(&mut file, &mut hash).is_ok() && format!("{:x}", hash.finalize()) == SHA
+    if io::copy(&mut file, &mut hash).is_err() {
+        return false;
+    }
+    let digest = format!("{:x}", hash.finalize());
+    digest == SHA || (digest == JARMOD_SHA && path.ends_with("jarmods/bta.jar"))
 }
 
 #[cfg(windows)]
@@ -107,9 +113,9 @@ pub(super) fn play(selected: Option<PathBuf>, events: &Sender<Event>) -> Result<
     }
     let Some(source) = prism::find(&root, selected.as_deref(), valid) else {
         events.send(Event::Missing(match selected {
-            Some(p) if p.is_dir() => "BTA 8.0.1 wasn’t found there. Choose the Prism folder that contains your instances.",
+            Some(p) if p.is_dir() => "BTA 8.0.1 wasn’t found there. Choose the Prism or MultiMC folder containing your instances.",
             Some(_) => "That isn’t the BTA 8.0.1 client. Choose another file.",
-            None => "Can’t find BTA 8.0.1. Choose your Prism folder, or run BTA once in Prism Launcher and try again.",
+            None => "Can’t find BTA 8.0.1. Run it once in Prism Launcher or MultiMC, then choose your launcher folder.",
         }))?;
         return Ok(());
     };

@@ -907,10 +907,7 @@ pub(crate) fn icon_button(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, r: [f32; 4], ba
     };
     match sheets::pixel_sprite(ctx.assets, &tex) {
         Some(sprite) => ui.pixel_sprite(&sprite, r[0], r[1], 1.0),
-        None => {
-            ui.button(r, "?", true);
-            return false;
-        }
+        None => return ui.button(r, "?", true),
     }
     let hit = ui.clicked(r);
     ui.clicks += u32::from(hit);

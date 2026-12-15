@@ -499,9 +499,9 @@ impl GuiState {
                 continue;
             };
             let y = top + i as f32 * 12.;
-            let old = [1., y, self.title.link_widths[i], 12.];
-            let hover = ui.hovered(old);
             let width = icon.size[0] as f32;
+            let old = [1., y, self.title.link_widths[i].max(width + 4.), 12.];
+            let hover = ui.hovered(old);
             let label_key = format!("gui.main_menu.button.{key}");
             let label = if key == "website" {
                 "GitHub"
@@ -646,9 +646,9 @@ impl GuiState {
         if self.worlds.native.is_empty() {
             rows.push(Row::Note("No worlds yet - create one below."));
         }
-        rows.push(Row::Header("PrismLauncher BTA worlds"));
+        rows.push(Row::Header("Prism / MultiMC worlds"));
         if self.worlds.prism.is_empty() {
-            rows.push(Row::Note("No PrismLauncher BTA worlds found."));
+            rows.push(Row::Note("No Prism or MultiMC worlds found."));
         }
         rows.extend((0..self.worlds.prism.len()).map(Row::Prism));
         let row_h = |r: &Row| match r {
@@ -796,7 +796,7 @@ impl GuiState {
             self.push(Screen::Create);
         }
         if self.worlds.selected_prism.is_some() {
-            if ui.button([cx - 154., r2, 150., 20.], "Import Prism World", prism_ok)
+            if ui.button([cx - 154., r2, 150., 20.], "Import World", prism_ok)
                 && let Some(i) = self.worlds.selected_prism
             {
                 out.push(Action::ImportPrism(i));
@@ -1156,6 +1156,52 @@ mod tests {
     /// WORLD-28: Extended is the default. The gallery follows Java’s Debug preset.
     #[test]
     fn title_create_world_defaults_and_settings() {
+        let root = bta_assets::paths::version_root();
+        if let Some(assets) = crate::launcher::load_assets_if_prepared(&root).unwrap() {
+            let mut ctx = GuiContext {
+                config: &mut crate::config::GameConfig {
+                    gui_scale: 1,
+                    ..Default::default()
+                },
+                sim: None,
+                third_person: false,
+                assets: &assets,
+                subtitles: &[],
+                controllers: &[],
+                icon: &|_, _| 0,
+                measure: &|s| s.len() as f32 * 6.,
+                info: &crate::gui::SystemInfo {
+                    cache: Some(root),
+                    ..Default::default()
+                },
+                debug: None,
+                preparing: false,
+            };
+            for (screen, mouse, url) in [
+                (
+                    Screen::Title,
+                    [6., 293.],
+                    "https://github.com/Kxnar/bta-rust",
+                ),
+                (Screen::Title, [86., 217.], NEW_ISSUE),
+                (Screen::Pause, [86., 189.], NEW_ISSUE),
+            ] {
+                let mut gui = GuiState::default();
+                gui.push(screen);
+                let input = UiInput {
+                    mouse,
+                    pressed: true,
+                    down: true,
+                    ..Default::default()
+                };
+                let actions = gui.draw(&mut UiDrawList::new(), 400., 300., &input, &mut ctx);
+                assert!(
+                    actions
+                        .iter()
+                        .any(|a| matches!(a, Action::OpenUrl(u) if u == url))
+                );
+            }
+        }
         {
             use bta_core::nbt::NbtTag;
             let mut form = CreateForm {
