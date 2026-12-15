@@ -78,7 +78,6 @@ impl RegionFile {
             used[2..].fill(false);
             valid = resolve_overlaps(&mut file, &locations, &mut used);
         }
-        let mut repaired = false;
         for (idx, word) in locations.iter_mut().enumerate() {
             if *word == 0 || valid[idx] {
                 continue;
@@ -94,11 +93,7 @@ impl RegionFile {
                 // Clear invalid locations before their sectors can be reused or the file grows.
                 file.seek(SeekFrom::Start((4 * idx) as u64))?;
                 file.write_all(&0u32.to_be_bytes())?;
-                repaired = true;
             }
-        }
-        if repaired {
-            file.sync_data()?;
         }
         Ok(Self {
             file,
@@ -220,10 +215,10 @@ impl RegionFile {
         }
         self.file.seek(SeekFrom::Start(SECTOR as u64))?;
         self.file.write_all(&sector_buf)?;
-        self.file.sync_data()?;
         self.timestamps = next_timestamps;
 
-        // If a location write or sync fails, the header may be partially updated.
+        // Like Java RegionFile ("rw"), leave writeback to the OS.
+        // A failed location write may partially update the header.
         // Keep the old allocations reserved and require reopening before another write.
         self.header_write_failed = true;
         let mut next_locations = self.locations;
@@ -235,7 +230,6 @@ impl RegionFile {
         }
         self.file.seek(SeekFrom::Start(0))?;
         self.file.write_all(&sector_buf)?;
-        self.file.sync_data()?;
         for (idx, word) in updates {
             free(&mut used, std::mem::replace(&mut self.locations[idx], word));
         }

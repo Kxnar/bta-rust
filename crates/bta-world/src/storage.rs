@@ -696,7 +696,7 @@ impl WorldStorage {
         Ok(())
     }
     /// Non-blocking metadata + player checkpoint for live autosave / pause saves.
-    /// Keeps in-memory `level.player` immediately up to date and runs fsyncs on `bta-save`.
+    /// Keeps in-memory `level.player` immediately up to date and writes metadata on `bta-save`.
     pub(crate) fn enqueue_metadata_and_player(&mut self, tag: NbtTag) -> io::Result<()> {
         let player_file = if let Some(name) = self.player_name()? {
             Some((name, tag))
@@ -921,7 +921,7 @@ impl WorldStorage {
             );
         }
         // Coalesce into any already-queued job for the same region so repeated
-        // pause-save or eviction ticks don't multiply `FlushFileBuffers` / `fdatasync` calls.
+        // pause-save or eviction ticks avoid rewriting the same chunks.
         if let Some(SaveJob::Chunks(existing)) = q.queue.iter_mut().find(|job| {
             matches!(
                 job,
@@ -1106,9 +1106,8 @@ impl WorldStorage {
         {
             data.insert("LastPlayed".into(), NbtTag::Long(unix_millis()));
         }
-        // Both portal checkpoints used to serialize four disk flushes. Stage
-        // independent files under the save gate, then publish in the original
-        // order only after every write and sync has succeeded.
+        // Stage independent files in parallel under the save gate, then publish
+        // in the original order only after every write has succeeded.
         let (dim_backup, level_backup) = std::thread::scope(|scope| -> io::Result<_> {
             let dim_write = std::thread::Builder::new().spawn_scoped(scope, || {
                 write_gzip_file(dim.join("dimension.dat_new"), "", &dimension)
@@ -1139,7 +1138,6 @@ fn stage_backup(dir: &Path, name: &str) -> io::Result<bool> {
         let backup = dir.join(format!("{name}_old_new"));
         let mut copy = fs::File::create(&backup)?;
         io::copy(&mut fs::File::open(&path)?, &mut copy)?;
-        copy.sync_all()?;
         return Ok(true);
     }
     Ok(false)
@@ -1153,8 +1151,6 @@ fn publish_metadata(dir: &Path, name: &str, backup: bool) -> io::Result<()> {
         )?;
     }
     fs::rename(dir.join(format!("{name}_new")), dir.join(name))?;
-    #[cfg(unix)]
-    fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 

@@ -183,7 +183,7 @@ impl World {
         }
     }
     /// When enabled, `unload_chunks` hands dirty evicted chunks to the storage
-    /// background writer instead of blocking the render thread on fsync.
+    /// background writer instead of blocking the render thread on file writes.
     /// `load_chunk`, `save_dirty_chunks` and `Drop` keep reads and saves consistent.
     pub fn set_async_eviction(&mut self, enabled: bool) {
         self.async_eviction = enabled;

@@ -1,6 +1,6 @@
 [package]
 name = "bta-launcher"
-version = "8.0.1-b6"
+version = "8.0.1-b7"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 

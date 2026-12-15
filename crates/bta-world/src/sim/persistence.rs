@@ -24,7 +24,7 @@ impl Sim {
     }
     /// `World.tick` periodic autosave (`saveWorld(false, null, true)`): checkpoints
     /// world data and at most `PAUSE_SAVE_BATCH` (7) dirty chunks. When async eviction
-    /// is enabled (live play), hands disk compression and `fsync` to `bta-save`.
+    /// is enabled (live play), hands compression and file writes to `bta-save`.
     pub fn autosave_tick(&mut self) -> io::Result<()> {
         if self.world.storage.is_none() {
             return Ok(());

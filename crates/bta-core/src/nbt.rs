@@ -330,7 +330,8 @@ pub fn write_gzip_file(path: impl AsRef<Path>, name: &str, t: &NbtTag) -> io::Re
     write_named_root(&mut raw, name, t)?;
     let mut gz = GzEncoder::new(File::create(path)?, Compression::default());
     gz.write_all(&raw)?;
-    gz.finish()?.sync_all()
+    gz.finish()?;
+    Ok(())
 }
 pub(crate) fn read_zlib_bytes(b: &[u8]) -> io::Result<(String, NbtTag)> {
     read_compressed(ZlibDecoder::new(b))
