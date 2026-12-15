@@ -64,10 +64,11 @@ jobs:
       - run: python launcher/package.py
       - name: Check the bundled game and runtime
         run: |
-          Expand-Archive target/windows/game.zip target/windows/test
-          ./target/windows/test/runtime/bin/javac.exe -version
+          $testDir = Join-Path $env:RUNNER_TEMP "First launch $([guid]::NewGuid())"
+          Expand-Archive target/windows/game.zip $testDir
+          & "$testDir/runtime/bin/javac.exe" -version
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
-          ./target/windows/test/bta-rust.exe --version
+          & "$testDir/bta-rust.exe" --version
       - uses: actions/upload-artifact@v4
         with:
           name: Windows
@@ -105,10 +106,10 @@ jobs:
         working-directory: target/linux
         run: |
           set -euo pipefail
-          mkdir "First launch"
-          cd "First launch"
-          ../BTA-Rust-Launcher.AppImage --appimage-extract-and-run --version
-          ../BTA-Rust-Launcher.AppImage --appimage-extract >/dev/null
+          image="$PWD/BTA-Rust-Launcher.AppImage"
+          cd "$(mktemp -d "$RUNNER_TEMP/First launch.XXXXXXXX")"
+          "$image" --appimage-extract-and-run --version
+          "$image" --appimage-extract >/dev/null
           cd squashfs-root
           ./runtime/bin/java -version
           ./runtime/bin/javac -version | grep '^javac 21'
