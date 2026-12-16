@@ -203,6 +203,8 @@ impl Entity<WorldEntityKind> {
         self.velocity *= DVec3::new(0.99, 0.95, 0.99);
     }
     fn cart(&mut self, w: &World, rider: Option<DVec3>, before: &mut [Self], after: &mut [Self]) {
+        // EntityMinecart.tick restores xo/yo/zo after both motion iterations.
+        // Keep begin_tick's snapshot so the cart interpolates with its rider.
         let yaw = self.state.yaw;
         for _ in 0..2 {
             let start = self.state.position;
@@ -224,9 +226,6 @@ impl Entity<WorldEntityKind> {
                 {
                     self.push_cart(other);
                 }
-            }
-            if let Some(previous) = &mut self.previous {
-                previous.position = start;
             }
         }
     }
@@ -855,12 +854,15 @@ impl Entities {
                 }
             }
         }
+        Some(Self::cart_exit(world, pos))
+    }
+
+    /// EntityMinecart.ejectRider tests two normal cubes per candidate.
+    pub(crate) fn cart_exit(world: &World, pos: DVec3) -> DVec3 {
         let tile = BlockPos::from_coords(pos.to_array());
         let free = |pos| {
-            !world.blocks.is_opaque(world.block(pos))
-                && !world
-                    .blocks
-                    .is_opaque(world.block(pos.offset(Direction::Up)))
+            !crate::redstone::normal_cube(world, pos)
+                && !crate::redstone::normal_cube(world, pos.offset(Direction::Up))
         };
         let exit = [
             Direction::West,
@@ -872,11 +874,11 @@ impl Entities {
         .map(|side| tile.offset(side))
         .find(|&pos| free(pos))
         .unwrap_or_else(|| tile.offset(Direction::Up));
-        Some(DVec3::new(
+        DVec3::new(
             f64::from(exit.x) + 0.5,
             f64::from(exit.y),
             f64::from(exit.z) + 0.5,
-        ))
+        )
     }
 
     pub(crate) fn rider_stats(&self, id: u64) -> Option<(WorldEntityKind, bool, bool)> {
@@ -1171,6 +1173,17 @@ mod damage_tests {
                 poses(&entities)[2].rock * rock > 0.,
                 "each hit flips the direction"
             );
+
+            // EntityMinecart.ejectRider, including head obstructions and the fallback.
+            let pos = DVec3::new(6.85, 11.5, 8.65);
+            for (x, z, y) in [(5, 8, 12), (7, 8, 11), (6, 7, 12), (6, 9, 11)] {
+                assert_eq!(
+                    Entities::cart_exit(&world, pos),
+                    DVec3::new(f64::from(x) + 0.5, 11., f64::from(z) + 0.5)
+                );
+                world.set_block(BlockPos { x, y, z }, STONE, 0);
+            }
+            assert_eq!(Entities::cart_exit(&world, pos), DVec3::new(6.5, 12., 8.5));
         }
 
         {
@@ -1247,6 +1260,36 @@ mod damage_tests {
                     assert_eq!(cart.original["PushZ"], Tag::Double(cart.velocity.z));
                     assert!(matches!(cart.original["Fuel"], Tag::Int(_)));
                 }
+            }
+
+            // EntityMinecart.tick with a passenger, sampled at partial ticks.
+            for x in 6..=8 {
+                world.set_block(rail(x, 8), 540, 1);
+            }
+            let mut entities = Entities::default();
+            let mut start = 6.85;
+            entities.spawn_extended(
+                WorldEntityKind::Minecart,
+                DVec3::new(start, 11.5, 8.5),
+                DVec3::X * 0.15,
+            );
+            for end in [
+                7.0746625,
+                7.297979046962499,
+                7.519957704492148,
+                7.740606487884534,
+                7.959933364415619,
+            ] {
+                entities.begin_tick();
+                let cart = &mut entities.extra[0];
+                cart.cart(&world, Some(DVec3::ZERO), &mut [], &mut []);
+                for t in [0., 0.25, 0.5, 0.75, 1.] {
+                    let pose = cart.vehicle_pose(&world, t).unwrap();
+                    assert!(
+                        (pose.position.x - (start + (end - start) * f64::from(t))).abs() < 1e-9
+                    );
+                }
+                start = end;
             }
         }
         {

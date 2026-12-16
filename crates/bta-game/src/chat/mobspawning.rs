@@ -5,7 +5,7 @@ use bta_world::Sim;
 
 // /mobspawning list walks EntityDispatcher.idToEntryMap.keySet(), including
 // non-mobs. The prepared registry is sorted and loses this order.
-const ENTITIES: [&str; 39] = [
+pub(super) const ENTITIES: [&str; 39] = [
     "minecraft:arrow_flaming",
     "minecraft:primed_tnt",
     "minecraft:skeleton",
@@ -47,15 +47,7 @@ const ENTITIES: [&str; 39] = [
     "minecraft:painting",
 ];
 
-// Brigadier prints the ten UTF-16 units preceding the error cursor.
-fn syntax(reason: &str, prefix: &str) -> CommandOutput {
-    let units: Vec<_> = prefix.encode_utf16().collect();
-    let tail = String::from_utf16_lossy(&units[units.len().saturating_sub(10)..]);
-    CommandOutput::say(format!(
-        "§e{reason} at position {}: ...{tail}<--[HERE]",
-        units.len()
-    ))
-}
+use super::syntax;
 
 pub(super) fn execute(args: &[&str], sim: &mut Sim, msg: Messages<'_>) -> CommandOutput {
     let Some(store) = sim.world.storage.as_mut() else {

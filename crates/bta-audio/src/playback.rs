@@ -2,7 +2,7 @@ use std::collections::HashMap;
 use std::io::Cursor;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -36,6 +36,11 @@ pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<
         }
     };
     stream.log_on_drop(false);
+    let mut output = Output {
+        mixer: stream.mixer(),
+        listener: Listener::default(),
+        stereo: stream.config().channel_count() == 2,
+    };
 
     let mut voices = Voices::default();
     let mut cache = HashMap::new();
@@ -55,14 +60,20 @@ pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<
             music = None;
             controls.music_playing.store(false, Relaxed);
         }
-        if record.as_ref().is_some_and(|active| active.sink.empty()) {
+        if record
+            .as_ref()
+            .is_some_and(|active| active.playing.sink.empty())
+        {
             record = None;
             controls.record_playing.store(false, Relaxed);
         }
-        let listener = controls.listener_position.lock().map_or([0.0; 3], |p| *p);
-        voices.update_listener(listener);
-        if let Some(active) = &record {
-            active.update_listener(listener);
+        let listener = controls.listener.lock().map_or(Listener::default(), |p| *p);
+        if output.listener != listener {
+            output.listener = listener;
+            voices.update_listener(listener);
+            if let Some(active) = &record {
+                active.update_listener(listener);
+            }
         }
         let new_controls = controls.music_controls();
         let (music_gain, muted) = new_controls;
@@ -79,7 +90,7 @@ pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<
                 if let Some(sound) = resolve(sounds, &request, &mut rng) {
                     voices.start(sound.priority, sound.position, || {
                         let decoder = load_sound(sounds, &mut cache, sound.file)?;
-                        Some(start_sink(stream.mixer(), decoder, &sound))
+                        Some(start_sink(output, decoder, &sound))
                     });
                 }
             }
@@ -88,7 +99,7 @@ pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<
                 preview = request.and_then(|request| {
                     let sound = resolve(sounds, &request, &mut rng)?;
                     let decoder = load_sound(sounds, &mut cache, sound.file)?;
-                    Some(start_sink(stream.mixer(), decoder, &sound))
+                    Some(start_sink(output, decoder, &sound).sink)
                 });
             }
             Ok(Request::Music(event)) => {
@@ -108,13 +119,13 @@ pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<
                             placement: Placement::Unattenuated,
                         };
                         let sound = resolve(sounds, &request, &mut rng)?;
-                        let sink = start_streamed_sink(sounds, stream.mixer(), &sound)?;
+                        let sink = start_streamed_sink(sounds, output, &sound)?;
                         if let Some((title, artist)) = sound.credit
                             && let Ok(mut now) = controls.now_playing.lock()
                         {
                             *now = Some((title.to_owned(), artist.to_owned()));
                         }
-                        Some(sink)
+                        Some(sink.sink)
                     });
                 controls.music_playing.store(track.is_some(), Relaxed);
                 music = track;
@@ -126,13 +137,7 @@ pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<
                 {
                     drop(music.take());
                     controls.music_playing.store(false, Relaxed);
-                    record = RecordVoice::start(
-                        sounds,
-                        stream.mixer(),
-                        sound,
-                        request.position,
-                        listener,
-                    );
+                    record = RecordVoice::start(sounds, output, sound, request.position, listener);
                 }
                 controls.record_playing.store(record.is_some(), Relaxed);
             }
@@ -153,7 +158,7 @@ struct Voices {
 }
 
 struct Voice {
-    sink: Sink,
+    playing: Playing,
     priority: bool,
     position: Option<PositionalGain>,
 }
@@ -163,7 +168,7 @@ impl Voices {
         &mut self,
         priority: bool,
         position: Option<PositionalGain>,
-        create: impl FnOnce() -> Option<Sink>,
+        create: impl FnOnce() -> Option<Playing>,
     ) {
         let mut indices = (0..MAX_VOICES).map(|offset| (self.next + offset) % MAX_VOICES);
         let slot = indices
@@ -171,7 +176,7 @@ impl Voices {
             .find(|&slot| {
                 self.slots[slot]
                     .as_ref()
-                    .is_none_or(|voice| voice.sink.empty())
+                    .is_none_or(|voice| voice.playing.sink.empty())
             })
             .or_else(|| {
                 indices.find(|&slot| {
@@ -181,41 +186,171 @@ impl Voices {
                 })
             });
         if let Some(slot) = slot
-            && let Some(sink) = create()
+            && let Some(playing) = create()
         {
             self.slots[slot] = Some(Voice {
-                sink,
+                playing,
                 priority,
                 position,
             });
             self.next = (slot + 1) % MAX_VOICES;
         }
     }
-    fn update_listener(&self, listener: [f32; 3]) {
+    fn update_listener(&self, listener: Listener) {
         for voice in self.slots.iter().flatten() {
             if let Some(position) = voice.position
-                && !voice.sink.empty()
+                && !voice.playing.sink.empty()
             {
-                position.update(&voice.sink, listener);
+                position.update(&voice.playing, listener);
             }
         }
     }
 }
 
+// OpenAL Soft 1.23.1 pairwise stereo decoder. Positive yaw turns from +Z
+// towards -X, so the listener's right at zero yaw is -X.
+#[derive(Clone, Copy, Default, PartialEq)]
+pub(super) struct Listener {
+    pub position: [f32; 3],
+    pub yaw: f32,
+}
+
+const CENTER: f32 = 0.595_662_1;
+
+impl Listener {
+    fn gains(self, source: [f32; 3]) -> [f32; 2] {
+        let [x, y, z] = std::array::from_fn(|i| source[i] - self.position[i]);
+        let distance = (x * x + y * y + z * z).sqrt();
+        if distance == 0.0 {
+            return [CENTER; 2];
+        }
+        let (sin, cos) = self.yaw.to_radians().sin_cos();
+        let mut right = -x * cos - z * sin;
+        let mut front = z * cos - x * sin;
+        if front > 0.0 {
+            // Widen the front 120 degrees to fill the stereo field.
+            let angle = (1.5 * right.atan2(front))
+                .clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
+            let horizontal = (x * x + z * z).sqrt();
+            right = angle.sin() * horizontal;
+            front = angle.cos() * horizontal;
+        }
+        let mid = 0.5 + (CENTER - 0.5) * front / distance;
+        let side = 0.5 * right / distance;
+        // Preserve the small phase reversal just behind either ear.
+        [mid - side, mid + side]
+    }
+}
+
+// Publish both channel gains together. The mixer never takes a listener lock.
+#[derive(Clone)]
+struct Pan(Arc<AtomicU64>);
+
+impl Pan {
+    fn set(&self, [left, right]: [f32; 2]) {
+        self.0.store(
+            (u64::from(left.to_bits()) << 32) | u64::from(right.to_bits()),
+            Relaxed,
+        );
+    }
+
+    fn get(&self) -> [f32; 2] {
+        let bits = self.0.load(Relaxed);
+        [
+            f32::from_bits((bits >> 32) as u32),
+            f32::from_bits(bits as u32),
+        ]
+    }
+}
+
+struct Playing {
+    sink: Sink,
+    pan: Option<Pan>,
+}
+
+#[derive(Clone, Copy)]
+struct Output<'a> {
+    mixer: &'a Mixer,
+    listener: Listener,
+    stereo: bool,
+}
+
 fn start_sink(
-    mixer: &Mixer,
+    output: Output<'_>,
     source: impl Source + Send + 'static,
     sound: &ResolvedSound<'_>,
-) -> Sink {
-    let sink = Sink::connect_new(mixer);
+) -> Playing {
+    let (sink, queue) = Sink::new();
     sink.set_volume(sound.gain);
-    sink.append(source.speed(sound.pitch));
-    sink
+    let mono = output.stereo && source.channels() == 1;
+    let pan = sound.position.filter(|_| mono).map(|position| {
+        let pan = Pan(Arc::default());
+        pan.set(output.listener.gains(position.position));
+        pan
+    });
+    let gain = if mono && pan.is_none() { CENTER } else { 1.0 };
+    let source = source.speed(sound.pitch).amplify(gain);
+    let voice = VoiceOutput {
+        channels: if pan.is_some() { 2 } else { source.channels() },
+        pan: pan.clone(),
+        right: None,
+        rate: source.sample_rate(),
+        queue,
+    };
+    sink.append(source);
+    output.mixer.add(voice);
+    Playing { sink, pan }
+}
+
+// Each sink plays one fixed-format clip. Rodio 0.21's empty queue advertises
+// mono 48 kHz until its first next(), but the mixer configures its resampler
+// before then. Supply the clip format up front, including its pitch adjustment.
+struct VoiceOutput {
+    queue: rodio::queue::SourcesQueueOutput,
+    pan: Option<Pan>,
+    right: Option<f32>,
+    channels: u16,
+    rate: u32,
+}
+
+impl Iterator for VoiceOutput {
+    type Item = f32;
+
+    fn next(&mut self) -> Option<f32> {
+        let Some(pan) = &self.pan else {
+            return self.queue.next();
+        };
+        if let Some(right) = self.right.take() {
+            return Some(right);
+        }
+        let sample = self.queue.next()?;
+        let [left, right] = pan.get();
+        self.right = Some(sample * right);
+        Some(sample * left)
+    }
+}
+
+impl Source for VoiceOutput {
+    fn current_span_len(&self) -> Option<usize> {
+        None
+    }
+
+    fn channels(&self) -> u16 {
+        self.channels
+    }
+
+    fn sample_rate(&self) -> u32 {
+        self.rate
+    }
+
+    fn total_duration(&self) -> Option<Duration> {
+        None
+    }
 }
 
 /// Records have their own streaming source, admitted independent of distance.
 struct RecordVoice {
-    sink: Sink,
+    playing: Playing,
     position: PositionalGain,
 }
 
@@ -242,8 +377,12 @@ impl PositionalGain {
         }
     }
 
-    fn update(self, sink: &Sink, listener: [f32; 3]) {
-        let gain = self.at(listener);
+    fn update(self, playing: &Playing, listener: Listener) {
+        if let Some(pan) = &playing.pan {
+            pan.set(listener.gains(self.position));
+        }
+        let sink = &playing.sink;
+        let gain = self.at(listener.position);
         if gain != sink.volume() {
             sink.set_volume(gain);
         }
@@ -253,42 +392,46 @@ impl PositionalGain {
 impl RecordVoice {
     fn start(
         sounds: &SoundIndex,
-        mixer: &Mixer,
+        output: Output<'_>,
         mut sound: ResolvedSound<'_>,
         position: [f32; 3],
-        listener: [f32; 3],
+        listener: Listener,
     ) -> Option<Self> {
         let position = PositionalGain {
             position,
             gain: sound.gain,
             range: sound.attenuation_distance,
         };
-        sound.gain = position.at(listener);
-        let sink = start_streamed_sink(sounds, mixer, &sound)?;
-        Some(Self { sink, position })
+        sound.gain = position.at(listener.position);
+        sound.position = Some(position);
+        let sink = start_streamed_sink(sounds, output, &sound)?;
+        Some(Self {
+            playing: sink,
+            position,
+        })
     }
 
-    fn update_listener(&self, listener: [f32; 3]) {
-        self.position.update(&self.sink, listener);
+    fn update_listener(&self, listener: Listener) {
+        self.position.update(&self.playing, listener);
     }
 }
 
 fn start_streamed_sink(
     sounds: &SoundIndex,
-    mixer: &Mixer,
+    output: Output<'_>,
     sound: &ResolvedSound<'_>,
-) -> Option<Sink> {
+) -> Option<Playing> {
     let path = sounds.find_file(sound.file)?;
     if record_codec::is_mus(&path) {
         // MUS obfuscation depends on all preceding bytes. Decode the compressed
         // container once so that the Vorbis decoder can seek without restarting it.
         let bytes = record_codec::read_compressed(&path).ok()?;
         let source = Decoder::new_vorbis(Cursor::new(bytes)).ok()?;
-        Some(start_sink(mixer, source, sound))
+        Some(start_sink(output, source, sound))
     } else {
         let file = std::fs::File::open(path).ok()?;
         let source = Decoder::new_vorbis(std::io::BufReader::new(file)).ok()?;
-        Some(start_sink(mixer, source, sound))
+        Some(start_sink(output, source, sound))
     }
 }
 
@@ -499,6 +642,25 @@ mod tests {
             )
             .unwrap();
             assert_eq!(sound.pitch, expected);
+            // The first frame must already use the pitched rate and both channels.
+            let (mx, mut out) = mixer(2, 48_000);
+            let mut samples = vec![0.0; 1024];
+            samples[1] = 1.0;
+            samples[240] = 1.0;
+            let source = rodio::buffer::SamplesBuffer::new(2, 48_000, samples);
+            let _sink = start_sink(
+                Output {
+                    listener: Listener::default(),
+                    mixer: &mx,
+                    stereo: true,
+                },
+                source,
+                &sound,
+            );
+            let frames: Vec<_> = out.by_ref().take(512).collect();
+            assert_eq!(frames[0], 0.0);
+            assert_eq!(frames[1], sound.gain);
+            assert_eq!(frames[2 * (120.0 / expected) as usize], sound.gain);
         }
 
         let sounds = SoundIndex {
@@ -567,13 +729,84 @@ mod tests {
 
     #[test]
     fn voices_and_positional_gain() {
+        for (channels, gain_db) in [(1, 0.0), (2, -4.5)] {
+            let (mx, mut frames) = mixer(channels, 48_000);
+            let sound = ResolvedSound {
+                file: "tone",
+                gain: 0.5,
+                pitch: 1.0,
+                priority: false,
+                attenuation_distance: 16.0,
+                position: None,
+                credit: None,
+            };
+            let source = rodio::buffer::SamplesBuffer::new(1, 48_000, vec![1.0; 16]);
+            let _sink = start_sink(
+                Output {
+                    listener: Listener::default(),
+                    mixer: &mx,
+                    stereo: channels == 2,
+                },
+                source,
+                &sound,
+            );
+            for _ in 0..channels {
+                let sample = frames.next().unwrap();
+                assert!((20.0 * sample.log10() - (-6.0206 + gain_db)).abs() < 0.001);
+            }
+        }
+        // Turn around one uninterrupted mono voice. At yaw zero +Z is ahead.
+        let (mx, mut frames) = mixer(2, 48_000);
+        let position = PositionalGain {
+            position: [0., 0., 1.],
+            gain: 1.,
+            range: 16.,
+        };
+        let sound = ResolvedSound {
+            file: "pan",
+            gain: position.at([0.; 3]),
+            pitch: 1.,
+            priority: false,
+            attenuation_distance: 16.,
+            position: Some(position),
+            credit: None,
+        };
+        let playing = start_sink(
+            Output {
+                listener: Listener::default(),
+                mixer: &mx,
+                stereo: true,
+            },
+            rodio::buffer::SamplesBuffer::new(1, 48_000, vec![1.0; 128]),
+            &sound,
+        );
+        for (yaw, expected) in [
+            (0., [CENTER; 2]),
+            (90., [1., 0.]),
+            (180., [1. - CENTER; 2]),
+            (270., [0., 1.]),
+            (-105., [-0.00772, 0.95820]),
+            (360., [CENTER; 2]),
+        ] {
+            position.update(
+                &playing,
+                Listener {
+                    position: [0.; 3],
+                    yaw,
+                },
+            );
+            for gain in expected {
+                let actual = frames.next().unwrap() / sound.gain;
+                assert!((actual - gain).abs() < 0.0001, "{yaw}: {actual} vs {gain}");
+            }
+        }
         let (mx1, mut output) = mixer(1, 44_100);
         let mut voices = Voices::default();
         let create = |samples, volume| {
             let sink = Sink::connect_new(&mx1);
             sink.set_volume(volume);
             sink.append(Zero::new_samples(1, 44_100, samples));
-            Some(sink)
+            Some(Playing { sink, pan: None })
         };
         for slot in 0..28 {
             let samples = if slot == 3 { 32 } else { 44_100 };
@@ -611,12 +844,18 @@ mod tests {
             || {
                 let sink = Sink::connect_new(&mx);
                 sink.append(Zero::new_samples(1, 44_100, 44_100));
-                Some(sink)
+                Some(Playing { sink, pan: None })
             },
         );
         for (distance, expected) in [(8., 0.4), (17., 0.0), (4., 0.6)] {
-            voices.update_listener([8. + distance, 4., 2.]);
-            assert_eq!(voices.slots[0].as_ref().unwrap().sink.volume(), expected);
+            voices.update_listener(Listener {
+                position: [8. + distance, 4., 2.],
+                yaw: 0.,
+            });
+            assert_eq!(
+                voices.slots[0].as_ref().unwrap().playing.sink.volume(),
+                expected
+            );
         }
         let index = SoundIndex {
             events: parse_sounds_json(r#"{
@@ -675,11 +914,22 @@ mod tests {
             assert!(sound.position.is_none());
             voices.start(sound.priority, sound.position, || {
                 let decoder = load_sound(&assets.sounds, &mut cache, sound.file)?;
-                Some(start_sink(&mx, decoder, &sound))
+                Some(start_sink(
+                    Output {
+                        listener: Listener::default(),
+                        mixer: &mx,
+                        stereo: true,
+                    },
+                    decoder,
+                    &sound,
+                ))
             });
         }
         for head in [[392., 136., 292.], [63., 163., 25.], [392., 136., 292.]] {
-            voices.update_listener(head);
+            voices.update_listener(Listener {
+                position: head,
+                yaw: 0.,
+            });
             assert_eq!(voices.slots.iter().flatten().count(), 2);
             let peak = output
                 .by_ref()
@@ -712,13 +962,28 @@ mod tests {
                     position: None,
                     credit: None,
                 };
-                let voice =
-                    RecordVoice::start(&assets.sounds, &mixer, sound, [0.0; 3], [80.0, 0.0, 0.0])
-                        .unwrap_or_else(|| panic!("failed to stream {}", entry.name));
-                assert!(!voice.sink.empty());
-                assert_eq!(voice.sink.volume(), 0.0);
-                voice.update_listener([32.0, 0.0, 0.0]);
-                assert_eq!(voice.sink.volume(), 0.25);
+                let voice = RecordVoice::start(
+                    &assets.sounds,
+                    Output {
+                        listener: Listener::default(),
+                        mixer: &mixer,
+                        stereo: true,
+                    },
+                    sound,
+                    [0.0; 3],
+                    Listener {
+                        position: [80.0, 0.0, 0.0],
+                        yaw: 0.,
+                    },
+                )
+                .unwrap_or_else(|| panic!("failed to stream {}", entry.name));
+                assert!(!voice.playing.sink.empty());
+                assert_eq!(voice.playing.sink.volume(), 0.0);
+                voice.update_listener(Listener {
+                    position: [32.0, 0.0, 0.0],
+                    yaw: 0.,
+                });
+                assert_eq!(voice.playing.sink.volume(), 0.25);
             }
         }
         let engine = crate::AudioEngine::new(&assets, true);

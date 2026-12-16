@@ -890,6 +890,10 @@ impl Player {
         override_step_sound: impl Fn(u16) -> bool,
         moved: DVec3,
     ) -> Option<(BlockPos, u16)> {
+        // Noclip movement has no ground contact, even inside a solid block.
+        if self.flying {
+            return None;
+        }
         physics::advance_steps(
             &mut self.walk_dist,
             &mut self.next_step,

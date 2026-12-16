@@ -106,6 +106,106 @@ impl Messages<'_> {
     }
 }
 
+// CommandManager roots, including aliases, in Brigadier suggestion order.
+const ROOTS: &[&str] = &[
+    "achievement",
+    "biome",
+    "chunk",
+    "clear",
+    "clone",
+    "damage",
+    "fill",
+    "gamemode",
+    "gamerule",
+    "gen",
+    "generate",
+    "give",
+    "gr",
+    "heal",
+    "help",
+    "kill",
+    "message",
+    "mobspawning",
+    "msg",
+    "particle",
+    "place",
+    "playsound",
+    "say",
+    "seed",
+    "setblock",
+    "setspawn",
+    "setworldspawn",
+    "spawn",
+    "structure",
+    "summon",
+    "teleport",
+    "tell",
+    "tellraw",
+    "testfor",
+    "time",
+    "tp",
+    "w",
+    "weather",
+    "whisper",
+];
+
+// Roots whose first child can only be a literal.
+fn literal_children(root: &str) -> Option<&'static [&'static str]> {
+    Some(match root {
+        "achievement" => &["grant", "revoke"],
+        "biome" => &["get", "locate", "set"],
+        "chunk" => &["reset"],
+        "mobspawning" => &["hostile", "list", "passive", "set"],
+        "structure" => &["load", "save"],
+        "testfor" => &["block", "entity"],
+        "time" => &["add", "query", "set"],
+        "seed" => &[],
+        _ => return None,
+    })
+}
+
+fn root_error(cmd: &str, admin: bool) -> Option<CommandOutput> {
+    let mut words = cmd.split(' ');
+    let root = words.next()?;
+    if !known_root(root, admin) {
+        return Some(syntax_error(cmd, 0, "Unknown command"));
+    }
+    if let Some(child) = words.next() {
+        if literal_children(root).is_some_and(|names| !names.contains(&child)) {
+            return Some(syntax_error(
+                cmd,
+                root.len() + 1,
+                "Incorrect argument for command",
+            ));
+        }
+        if root == "time"
+            && child == "query"
+            && let Some(kind) = words.next()
+            && !matches!(kind, "day" | "daytime" | "gametime")
+        {
+            return Some(syntax_error(cmd, 11, "Incorrect argument for command"));
+        }
+    } else if !matches!(root, "clear" | "help" | "kill" | "seed" | "spawn") {
+        return Some(syntax_error(cmd, root.len(), "Unknown command"));
+    }
+    None
+}
+
+fn syntax_error(cmd: &str, cursor: usize, message: &str) -> CommandOutput {
+    syntax(message, &cmd[..cursor])
+}
+
+// Brigadier prints the ten UTF-16 units preceding the error cursor.
+fn syntax(reason: &str, prefix: &str) -> CommandOutput {
+    let units: Vec<_> = prefix.encode_utf16().collect();
+    let tail = String::from_utf16_lossy(&units[units.len().saturating_sub(10)..]);
+    let dots = if units.len() > 10 { "..." } else { "" };
+    CommandOutput::error(format!(
+        "{reason} at position {}: {dots}{tail}<--[HERE]",
+        units.len()
+    ))
+}
+
 pub(crate) const COMMANDS: &[(&str, &str)] = &[
     ("achievement", "/achievement <grant|revoke> <achievement|*>"),
     ("biome", "/biome get <x> <y> <z>"),
@@ -763,10 +863,7 @@ fn spawn_command(args: &[&str], player: &str, sim: &mut Sim, msg: Messages<'_>) 
 }
 
 fn ordinary_command(command: &str) -> bool {
-    matches!(
-        command,
-        "help" | "?" | "message" | "msg" | "whisper" | "tell"
-    )
+    matches!(command, "help" | "message" | "msg" | "whisper" | "tell")
 }
 
 const PUBLIC_HELP: [&str; 5] = [
@@ -1008,11 +1105,11 @@ pub(crate) fn execute_in_world(
     let msg = Messages(Some(assets));
     if let Some(cmd) = line.strip_prefix('/') {
         let (command, rest) = cmd.split_once(' ').unwrap_or((cmd, ""));
-        if matches!(command, "help" | "?") {
-            return help_command(rest, admin);
+        if let Some(error) = root_error(cmd, admin) {
+            return error;
         }
-        if !admin && !ordinary_command(command) {
-            return CommandOutput::error("Unknown command or insufficient permissions");
+        if command == "help" {
+            return help_command(rest, admin);
         }
         if command == "achievement" {
             return achievement_command(rest, player, sim, msg);
@@ -1024,6 +1121,9 @@ pub(crate) fn execute_in_world(
 /// Run one chat line. Plain text (no `/`) is echoed as a `<player>` message.
 #[cfg(test)]
 fn execute(line: &str, player: &str, sim: &mut Sim) -> CommandOutput {
+    if let Some(error) = line.strip_prefix('/').and_then(|cmd| root_error(cmd, true)) {
+        return error;
+    }
     run(line, player, sim, Messages(None))
 }
 
@@ -1120,12 +1220,53 @@ fn run(line: &str, player: &str, sim: &mut Sim, msg: Messages<'_>) -> CommandOut
                 Err(error) => CommandOutput::error(error),
             }
         }
-        "summon" | "gamerule" | "gr" | "place" | "gen" | "generate" => CommandOutput {
+        "summon" => match sim.command_summon(args[1], &args[2..]) {
+            Ok((_, Some(n))) => CommandOutput::say(msg.text(
+                "command.commands.summon.success_multiple_entities",
+                "Summoned %s entities",
+                &[&n],
+            )),
+            Ok((key, None)) => {
+                let (lang, fallback) = Sim::summon_name(key);
+                let name = msg.text(lang, fallback, &[]);
+                CommandOutput::say(msg.text(
+                    "command.commands.summon.success_single_entity",
+                    "Summoned %s",
+                    &[&format!("§+{name}§-")],
+                ))
+            }
+            Err("Invalid entity ID") => CommandOutput::error(msg.text(
+                "command.argument_types.entity_summon.invalid_entity",
+                "Invalid entity ID",
+                &[],
+            )),
+            Err("Expected an amount from 1 to 255") => {
+                let count = args[5];
+                let cursor = cmd.len() - count.len();
+                let number = &count[..count.find(|c| !numeric_char(c)).unwrap_or(count.len())];
+                let reason = match number.parse::<i32>() {
+                    _ if number.is_empty() => "Expected integer".into(),
+                    Ok(n) if n < 1 => format!("Integer must not be less than 1, found {n}"),
+                    Ok(n) if n > 255 => format!("Integer must not be more than 255, found {n}"),
+                    Ok(_) => {
+                        return syntax_error(
+                            cmd,
+                            cursor + number.len(),
+                            "Expected whitespace to end one argument, but found trailing data",
+                        );
+                    }
+                    Err(_) => format!("Invalid integer '{number}'"),
+                };
+                syntax_error(cmd, cursor, &reason)
+            }
+            Err(err) => CommandOutput::error(err),
+        },
+        "gamerule" | "gr" | "place" | "gen" | "generate" => CommandOutput {
             lines: sim.execute_command(cmd),
             effect: None,
             commands: vec![],
         },
-        "help" | "?" => help_command(cmd.split_once(' ').map_or("", |(_, query)| query), true),
+        "help" => help_command(cmd.split_once(' ').map_or("", |(_, query)| query), true),
         "seed" if args.len() == 1 => {
             let seed = sim.world.generator.seed;
             let mut out = CommandOutput::say(msg.text(
@@ -1262,11 +1403,62 @@ pub(crate) fn complete(line: &str, index: isize, sim: Option<&Sim>) -> Option<St
     candidates.into_iter().nth(index as usize)
 }
 
+fn has_admin(sim: Option<&Sim>) -> bool {
+    sim.and_then(|s| s.world.storage.as_ref())
+        .is_none_or(|s| s.level.cheats_enabled)
+}
+
+fn known_root(root: &str, admin: bool) -> bool {
+    ROOTS.contains(&root) && (admin || ordinary_command(root))
+}
+
+// ScreenChat parses with the slash in the reader, unlike submitted commands.
+pub(crate) fn input_style(input: &str, sim: Option<&Sim>) -> Option<(usize, char)> {
+    let cmd = input.strip_prefix('/')?;
+    let (root, rest) = cmd.split_once(' ').unwrap_or((cmd, ""));
+    if !known_root(root, has_admin(sim)) {
+        return Some((1, 'e'));
+    }
+    let start = root.len() + 2;
+    let arg = rest.split(' ').next()?;
+    if arg.is_empty() {
+        return None;
+    }
+    let valid = match root {
+        "summon" => mobspawning::ENTITIES.iter().any(|id| {
+            id.eq_ignore_ascii_case(arg)
+                || id
+                    .strip_prefix("minecraft:")
+                    .is_some_and(|short| short.eq_ignore_ascii_case(arg))
+        }),
+        "gamemode" => bta_world::Gamemode::from_argument(arg).is_some(),
+        "say" => true,
+        _ => {
+            return literal_children(root)
+                .filter(|names| !names.contains(&arg))
+                .map(|_| (start, 'e'));
+        }
+    };
+    Some((start, if valid { '3' } else { 'e' }))
+}
+
+pub(crate) fn unknown_input(input: &str, sim: Option<&Sim>) -> Option<String> {
+    let root = input.strip_prefix('/')?.split(' ').next()?;
+    if root.is_empty() || known_root(root, has_admin(sim)) {
+        return None;
+    }
+    syntax("Unknown command", "/").lines.pop()
+}
+
 pub(crate) fn completions(line: &str, sim: Option<&Sim>) -> Vec<String> {
     let Some(cmd) = line.strip_prefix('/') else {
         return Vec::new();
     };
     let parts: Vec<&str> = cmd.split(' ').collect();
+    let admin = has_admin(sim);
+    if parts.len() > 1 && !known_root(parts[0], admin) {
+        return Vec::new();
+    }
     match parts.as_slice() {
         ["playsound", event, partial] => sound::CATEGORIES
             .into_iter()
@@ -1280,18 +1472,39 @@ pub(crate) fn completions(line: &str, sim: Option<&Sim>) -> Vec<String> {
                 .map(|v| format!("{} {v}", line.rsplit_once(' ').unwrap().0))
                 .collect()
         }
-        [partial] => COMMANDS
-            .iter()
-            .filter(|(c, _)| c.starts_with(partial))
-            .map(|(c, _)| format!("/{c}"))
-            .collect(),
+        [partial] => {
+            let prefix = partial.to_ascii_lowercase();
+            ROOTS
+                .iter()
+                .filter(|&&name| {
+                    (admin || ordinary_command(name))
+                        && name.starts_with(&prefix)
+                        && name != *partial
+                })
+                .map(|name| format!("/{name}"))
+                .collect()
+        }
+        ["summon", partial] => {
+            let prefix = partial.to_ascii_lowercase();
+            let mut matches: Vec<_> = mobspawning::ENTITIES
+                .into_iter()
+                .filter_map(|full| {
+                    if full.starts_with(&prefix) {
+                        Some(full)
+                    } else {
+                        full.strip_prefix("minecraft:")
+                            .filter(|id| id.starts_with(&prefix))
+                    }
+                })
+                .filter(|id| id != partial)
+                .map(|id| format!("/summon {id}"))
+                .collect();
+            matches.sort();
+            matches
+        }
         [c, partial] => {
             let opts: Vec<String> = match *c {
-                "time" => ["set", "add", "query"].map(String::from).to_vec(),
-                "chunk" => vec!["reset".into()],
-                "mobspawning" => ["hostile", "list", "passive", "set"]
-                    .map(String::from)
-                    .to_vec(),
+                "clone" => vec!["from".into()],
                 "gamemode" => ["survival", "creative", "hardcore", "adventure", "spectator"]
                     .map(String::from)
                     .to_vec(),
@@ -1315,15 +1528,22 @@ pub(crate) fn completions(line: &str, sim: Option<&Sim>) -> Vec<String> {
                     names.sort();
                     return names;
                 }
-                "give" | "clear" | "kill" => ["@a", "@p", "@r", "@s"].map(String::from).to_vec(),
-                "spawn" => ["@a", "@p", "@r", "@s", "get"].map(String::from).to_vec(),
-                "biome" => vec!["get".into()],
-                "testfor" => vec!["block".into()],
-                _ => vec![],
+                "give" | "clear" | "kill" | "damage" | "heal" | "message" | "msg" | "whisper"
+                | "tell" | "tellraw" | "teleport" | "tp" => {
+                    ["@a", "@e", "@p", "@r", "@s"].map(String::from).to_vec()
+                }
+                "spawn" => ["@a", "@e", "@p", "@r", "@s", "get"]
+                    .map(String::from)
+                    .to_vec(),
+                root => literal_children(root)
+                    .unwrap_or_default()
+                    .iter()
+                    .map(|s| (*s).to_owned())
+                    .collect(),
             };
             let mut v: Vec<String> = opts
                 .into_iter()
-                .filter(|o| o.starts_with(partial))
+                .filter(|o| o.starts_with(&partial.to_ascii_lowercase()) && o != partial)
                 .map(|o| format!("/{c} {o}"))
                 .collect();
             v.sort();
@@ -1393,6 +1613,56 @@ mod tests {
     fn commands_player_mode_time_weather_and_items() {
         {
             let mut sim = Sim::new(World::new(77, WorldType::Empty)).unwrap();
+            assert_eq!(
+                &completions("/", None)[..10],
+                &[
+                    "/achievement",
+                    "/biome",
+                    "/chunk",
+                    "/clear",
+                    "/clone",
+                    "/damage",
+                    "/fill",
+                    "/gamemode",
+                    "/gamerule",
+                    "/gen"
+                ]
+            );
+            assert_eq!(input_style("/summon pig", None), Some((8, '3')));
+            assert_eq!(
+                unknown_input("/nope", None).as_deref(),
+                Some("§eUnknown command at position 1: /<--[HERE]")
+            );
+            assert_eq!(completions("/summon pi", None), ["/summon pig"]);
+            for (line, expected) in [
+                ("/summon pig", "Summoned §+Pig§-"),
+                ("/summon minecraft:pig ~ ~ ~ 1", "Summoned 1 entities"),
+                ("/summon nonsense", "§eInvalid entity ID"),
+                (
+                    "/summon pig ~ ~ ~ 0",
+                    "§eInteger must not be less than 1, found 0 at position 17: ...pig ~ ~ ~ <--[HERE]",
+                ),
+                (
+                    "/summon pig ~ ~ ~ +1",
+                    "§eExpected integer at position 17: ...pig ~ ~ ~ <--[HERE]",
+                ),
+                (
+                    "/seed x",
+                    "§eIncorrect argument for command at position 5: seed <--[HERE]",
+                ),
+                (
+                    "/time query bad",
+                    "§eIncorrect argument for command at position 11: ...ime query <--[HERE]",
+                ),
+                ("/", "§eUnknown command at position 0: <--[HERE]"),
+                ("/nope", "§eUnknown command at position 0: <--[HERE]"),
+                (
+                    "/summon",
+                    "§eUnknown command at position 6: summon<--[HERE]",
+                ),
+            ] {
+                assert_eq!(execute(line, "Steve", &mut sim).lines, [expected], "{line}");
+            }
             let p = sim.player.position;
             assert_eq!(
                 execute("/tp @a #1d 80f ~", "Steve", &mut sim).commands,
@@ -1461,12 +1731,13 @@ mod tests {
                 return;
             };
             let dir = crate::scenario::TempDir::new("command-lang").unwrap();
-            std::fs::write(dir.path().join("test.lang"),"command.commands.seed.success=Semilla %s\ncommand.commands.gamerule.set=%2$s → %1$s\ncommand.commands.clear.exception_failure=Nada\ngamemode.adventure.name=Aventura\ncommand.commands.gamemode.success_self=Modo %s\n").unwrap();
+            std::fs::write(dir.path().join("test.lang"),"guidebook.section.mob.pig.name=Cerdo\ncommand.commands.summon.success_single_entity=Invocado %s\ncommand.commands.seed.success=Semilla %s\ncommand.commands.gamerule.set=%2$s → %1$s\ncommand.commands.clear.exception_failure=Nada\ngamemode.adventure.name=Aventura\ncommand.commands.gamemode.success_self=Modo %s\n").unwrap();
             assets.lang = bta_assets::Lang::load_dir(dir.path()).unwrap();
             let mut sim = Sim::new(World::new(-77, WorldType::Empty)).unwrap();
             let mut call =
                 |cmd: &str, admin| execute_in_world(cmd, "Steve", &mut sim, admin, &assets);
             assert_eq!(call("/seed", false).effect, None);
+            assert_eq!(call("/summon pig", true).lines, ["Invocado §+Cerdo§-"]);
             let out = call("/seed", true);
             assert_eq!(out.lines, ["Semilla -77"]);
             assert_eq!(out.effect, Some(CommandEffect::CopySeed(-77)));

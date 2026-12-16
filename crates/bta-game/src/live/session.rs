@@ -555,6 +555,10 @@ impl LiveApp {
             |p: bta_world::BlockPos| [p.x as f32 + 0.5, p.y as f32 + 0.5, p.z as f32 + 0.5];
         for e in &events {
             let (at, id, kind) = match *e {
+                SimEvent::CartEjected => {
+                    s.prev_pos = s.sim.player.position;
+                    continue;
+                }
                 SimEvent::BlockBroken { pos, id } => {
                     tracing::debug!(tick = s.sim.ticks, ?pos, id, "block broken");
                     (center(pos), id, BlockSoundKind::Break)

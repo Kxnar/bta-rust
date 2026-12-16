@@ -63,6 +63,8 @@ use std::{
 pub const TICKS_PER_SECOND: u32 = 20;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum SimEvent {
+    /// Entity.moveTo resets the rider's previous position as well.
+    CartEjected,
     BlockBroken {
         pos: BlockPos,
         id: u16,
@@ -1051,8 +1053,19 @@ impl Sim {
         }
         // World.updateEntity updates a vehicle before recursively ticking its
         // rider. Keep the rider's previous motion available to EntityMinecart.
-        let can_ride =
-            !input.sneak && !self.player.dead && !self.player.sleeping && self.seated.is_none();
+        // Entity.rideTick checks the preceding Player.tick's sneak state.
+        // The cart still moves with its passenger before that check.
+        let sneaking_cart = self.mounted.filter(|&id| {
+            (input.sneak || self.player.crouched)
+                && self
+                    .entities
+                    .rider_stats(id)
+                    .is_some_and(|(kind, _, _)| kind == entities::WorldEntityKind::Minecart)
+        });
+        let can_ride = (!input.sneak || sneaking_cart.is_some())
+            && !self.player.dead
+            && !self.player.sleeping
+            && self.seated.is_none();
         // A seat skips travel, so move_player never applies the camera's turn.
         if self.seated.is_some() || (can_ride && (self.mounted.is_some() || input.use_pressed)) {
             self.player.apply_look(&input);
@@ -1296,7 +1309,7 @@ impl Sim {
         for p in activators {
             self.fire_activator(p);
         }
-        if input.sneak || self.player.dead {
+        if (input.sneak && sneaking_cart.is_none()) || self.player.dead {
             self.dismount();
         }
         let env = self.mob_env();
@@ -1309,7 +1322,15 @@ impl Sim {
             self.player.velocity,
             &mut events,
         );
-        if defer_rider_tick {
+        if let Some(id) = sneaking_cart
+            && self.mounted == Some(id)
+            && self.player.crouched
+            && let Some(pos) = self.entities.entity_position(id)
+        {
+            self.dismount();
+            self.player.position = entities::Entities::cart_exit(&self.world, pos);
+            events.push(SimEvent::CartEjected);
+        } else if defer_rider_tick {
             self.tick_player_body(&input, dwarf, old, &mut events);
         }
         if let Some((seat, rotation)) = rider_pose.filter(|_| self.mounted.is_some()) {

@@ -229,6 +229,49 @@ fn pack_block_display_uses_pinned_hand_transforms() {
     }
     if let Some(cache) = bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root()) {
         let assets = PreparedAssets::load(&cache).unwrap();
+        // ItemModelBlock.getColor after the stock 8.0.1 colorizers load.
+        let mut meshes = ItemMeshes::new(&assets);
+        for (id, rgb) in [
+            (290, 0x46b70d_u32),
+            (291, 0xffffff),
+            (292, 0x619961),
+            (293, 0x80a755),
+            (294, 0xffcceb),
+            (295, 0x92be48),
+            (296, 0x80a754),
+            (297, 0xffcceb),
+            (298, 0x49a81f),
+            (299, 0xb6b756),
+            (300, 0xb2e542),
+            (721, 0x46b70d),
+            (200, 0x6bc63e),
+            (240, 0x6bc63e),
+            (320, 0x6bc63e),
+            (321, 0x6bc63e),
+            (324, 0x6bc63e),
+            (270, 0x00d0c7),
+            (271, 0x00d0c7),
+        ] {
+            let [_, r, g, b] = rgb.to_be_bytes();
+            let tint = dropped_tint(&assets, id, 0);
+            assert_eq!(tint, [r, g, b, 255], "drop {id}");
+            if assets.item_is_render_3d(id) {
+                let mut vertices = Vec::new();
+                push_block(
+                    &mut meshes,
+                    &mut vertices,
+                    &assets,
+                    (id, 0),
+                    Mat4::IDENTITY,
+                    0,
+                    tint,
+                );
+                assert!(vertices.iter().any(|v| v.color == tint), "drop {id}");
+                if id == 200 {
+                    assert!(vertices.iter().any(|v| v.color == [255; 4]));
+                }
+            }
+        }
         let mut effects = FrameEffects::default();
         let pos = BlockPos { x: 0, y: 0, z: 0 };
         effects.tile_entities.push(crate::TileEntityRender {
@@ -372,6 +415,21 @@ fn push_geometry(
         },
         flags: flags | ((v.light_and_shade & 0xff00) << 8),
     }));
+}
+
+// BlockModelStandard.renderStandalone and ItemModelBlock.getColor both use
+// BlockColorCustom.getFallbackColor, independent of the drop's biome and season.
+fn dropped_tint(assets: &PreparedAssets, block: u16, meta: u8) -> [u8; 4] {
+    assets
+        .visuals
+        .get(usize::from(block), meta)
+        .tint
+        .colormap_name()
+        .and_then(|name| assets.colormaps.get(name, "default"))
+        .map_or([255; 4], |map| {
+            let [_, r, g, b] = map.sample(1.0, 0.7).to_be_bytes();
+            [r, g, b, 255]
+        })
 }
 
 fn item(
@@ -726,6 +784,9 @@ pub(crate) fn build(
             let layer = atlas
                 .stack_layer(stack.id, stack.meta, world.source)
                 .unwrap_or(0);
+            let id = block_of(assets, stack.id);
+            let meta = stack.meta as u8;
+            let tint = dropped_tint(assets, id, meta);
             let copies = match stack.count {
                 0..=1 => 1,
                 2..=5 => 2,
@@ -745,37 +806,35 @@ pub(crate) fn build(
                     }))
                 };
                 let base = basis * Mat4::from_translation(offset);
-                if !block && !effects.items_3d {
+                if block {
+                    push_block(
+                        cache,
+                        out,
+                        assets,
+                        (id, meta),
+                        base,
+                        u32::from(light) << 8,
+                        tint,
+                    );
+                } else {
                     let mut m = Material::block(layer, light, false);
-                    m.color = assets.flat_plant_item_color(stack.id);
+                    m.color = tint;
                     if assets.item_is_fullbright(stack.id) {
                         m.flags |= flags::FULLBRIGHT;
                     }
-                    let uv = CORNERS.map(|[x, y]| [x as f32, y as f32]);
-                    quad(
-                        out,
-                        uv.map(|[u, v]| base.transform_point3(Vec3::new(u - 0.5, 0.5 - v, 0.))),
-                        uv,
-                        m,
-                    );
-                } else {
-                    item(
-                        cache,
-                        out,
-                        ctx,
-                        atlas,
-                        ItemDraw {
-                            id: Some(stack.id),
-                            layer,
-                            meta: stack.meta as u8,
-                            base,
-                            light,
-                            hand: false,
-                            tint: [255; 4],
-                            normal_xform: None,
-                            nocked: None,
-                        },
-                    );
+                    if effects.items_3d {
+                        if let Some(bits) = atlas.icon_pixels.get(layer as usize) {
+                            extrude(out, base, bits, m, None);
+                        }
+                    } else {
+                        let uv = CORNERS.map(|[x, y]| [x as f32, y as f32]);
+                        quad(
+                            out,
+                            uv.map(|[u, v]| base.transform_point3(Vec3::new(u - 0.5, 0.5 - v, 0.))),
+                            uv,
+                            m,
+                        );
+                    }
                 }
             }
             // MODEL-06: a fading item is alpha-blended (`EntityRendererItem.render`).

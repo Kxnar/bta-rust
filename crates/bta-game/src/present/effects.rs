@@ -473,7 +473,11 @@ impl ClientEffects {
     /// Advance one 20 Hz game tick after `sim.step` produced `events`.
     pub(crate) fn tick(&mut self, sim: &Sim, events: &[SimEvent]) {
         let p = &sim.player;
-        self.prev_pos = self.pos;
+        self.prev_pos = if events.contains(&SimEvent::CartEjected) {
+            p.position
+        } else {
+            self.pos
+        };
         self.pos = p.position;
         self.prev_limb_swing = self.limb_swing;
         self.prev_limb_amount = self.limb_amount;

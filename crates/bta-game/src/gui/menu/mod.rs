@@ -107,7 +107,7 @@ pub(crate) enum SlotRef {
     /// A [`MenuKind::Tile`] container slot.
     Tile(usize),
     /// A creative palette entry.
-    Palette(ItemStack),
+    Palette(Option<ItemStack>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,16 +187,10 @@ pub(crate) enum MenuOp {
         count: u32,
     },
     PaletteClick {
-        stack: ItemStack,
+        stack: Option<ItemStack>,
         button: Button,
         shift: bool,
         ctrl: bool,
-    },
-    /// Quick-move each occupied slot crossed during a held Shift-click.
-    ShiftDrag {
-        slots: Vec<SlotRef>,
-        button: Button,
-        craft_amount: CraftAmount,
     },
     ActivatorLocks(Vec<usize>),
     /// Double-click with a stack on the cursor: gather matching items.
@@ -486,7 +480,7 @@ impl Menu<'_> {
                 };
                 tile_slot(self.sim, p, i)
             }
-            SlotRef::Palette(s) => Some(s),
+            SlotRef::Palette(s) => s,
         }
     }
 
@@ -593,7 +587,7 @@ impl Menu<'_> {
                 self.events.push(MenuEvent::Crafted(out));
                 Some(out)
             }
-            SlotRef::Palette(s) => Some(s),
+            SlotRef::Palette(s) => s,
             _ => {
                 let item = self.get(slot)?;
                 let taken = ItemStack {
@@ -752,7 +746,14 @@ impl Menu<'_> {
         }
     }
 
-    fn click_palette(&mut self, stack: ItemStack, button: Button, shift: bool, ctrl: bool) {
+    fn click_palette(&mut self, stack: Option<ItemStack>, button: Button, shift: bool, ctrl: bool) {
+        let Some(stack) = stack else {
+            // Empty SlotCreative sends CREATIVE_GRAB(0), except for middle-click sort.
+            if button != Button::Middle {
+                self.st.cursor = None;
+            }
+            return;
+        };
         let max = max_stack(self.sim, stack);
         let copy = |count| ItemStack { count, ..stack };
         if button == Button::Middle {
@@ -1322,7 +1323,8 @@ pub(crate) fn apply(
     };
     match op {
         MenuOp::DeleteCreative(slot) => {
-            if m.st.kind == MenuKind::Creative && m.sim.player.creative() {
+            if matches!(m.st.kind, MenuKind::Creative | MenuKind::Player) && m.sim.player.creative()
+            {
                 m.set(slot, None);
             }
         }
@@ -1354,20 +1356,6 @@ pub(crate) fn apply(
             shift,
             ctrl,
         } => m.click_palette(stack, button, shift, ctrl),
-        MenuOp::ShiftDrag {
-            slots,
-            button,
-            craft_amount,
-        } => {
-            for slot in slots {
-                if slot == SlotRef::CraftOut {
-                    m.st.refresh(book);
-                    m.craft_to_inventory(craft_amount);
-                } else if m.get(slot).is_some() {
-                    m.click(slot, button, true);
-                }
-            }
-        }
         MenuOp::ActivatorLocks(slots) => {
             if let MenuKind::Tile(pos, TileUi::Activator) = m.st.kind {
                 for slot in slots {
@@ -1426,18 +1414,14 @@ pub(crate) fn apply(
     m.events
 }
 
-/// Closing a menu returns the crafting grid and cursor to the inventory (dropping
-/// whatever does not fit), like `ContainerPlayer.onCraftGuiClosed`.
+/// MenuInventory and MenuCrafting call MenuAbstract.onCraftGuiClosed first.
+/// The cursor gets the last available space before the grid is returned.
 pub(crate) fn close(st: &mut MenuState, sim: &mut Sim) {
-    let cursor = st.cursor.take();
-    let mut items: Vec<ItemStack> = st.craft.iter_mut().filter_map(Option::take).collect();
-    if let Some(cursor) = cursor {
-        if st.kind == MenuKind::Player {
-            items.insert(0, cursor);
-        } else {
-            items.push(cursor);
-        }
-    }
+    let items = st
+        .cursor
+        .take()
+        .into_iter()
+        .chain(st.craft.iter_mut().filter_map(Option::take));
     let reg = sim.registry.clone();
     for it in items {
         let left = sim.inventory.insert(it, &reg);

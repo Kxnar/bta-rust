@@ -1688,9 +1688,18 @@ fn switches_rails_conduits_and_junctions() {
             ..Default::default()
         })
         .unwrap();
+        // rideTick checks the sneak state set by the preceding Player.tick.
+        assert_eq!(sim.mounted_entity(), Some(cart));
+        let events = sim.step(Default::default()).unwrap();
+        assert!(events.contains(&SimEvent::CartEjected));
         assert_eq!(sim.mounted_entity(), None);
+        assert_eq!(
+            sim.player.position,
+            effects::center(p) - DVec3::new(1., 0.5, 0.)
+        );
         sim.entities = entities::Entities::default();
-        for _ in 0..16 {
+        // The ejection tick above also advances the detector's scheduled check.
+        for _ in 0..15 {
             sim.step(Default::default()).unwrap();
         }
         assert_eq!(sim.world.meta(p), 9);

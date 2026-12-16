@@ -134,8 +134,19 @@ impl BlockMesh<'_> {
             }
             let [ax, az] = CORNERS[a];
             let [bx, bz] = CORNERS[b];
-            let pa = Vec3::new(ax as f32 * 16., 0., az as f32 * 16.);
-            let pb = Vec3::new(bx as f32 * 16., 0., bz as f32 * 16.);
+            // BlockModelFluid insets the side and extends both ends by 1e-4
+            // blocks. The packed path applies the same offset in terrain.wgsl.
+            let edge = |x: usize, z: usize| {
+                let p = Vec3::new(x as f32, 0., z as f32);
+                let delta = if dir < 4 {
+                    Vec3::new(1., 0., -1.)
+                } else {
+                    Vec3::new(-1., 0., 1.)
+                };
+                (p + (p * 2. - Vec3::ONE) * delta * 0.0001) * 16.
+            };
+            let pa = edge(ax, az);
+            let pb = edge(bx, bz);
             let (ha, hb) = (h[a] * 16., h[b] * 16.);
             let layer = if flowing != 0 {
                 flowing

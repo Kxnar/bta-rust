@@ -399,8 +399,9 @@ impl ApplicationHandler for LiveApp {
                     self.keys.clear();
                     self.mouse_keys = [false; 5];
                     self.gui.slots.cancel_drag();
-                    self.input.shift_drag_start = None;
-                    self.input.shift_drag_path.clear();
+                    self.input.slot_modifiers = None;
+                    self.input.slot_drag_start = None;
+                    self.input.slot_drag_path.clear();
                     self.input.right_drag_start = None;
                     self.input.right_drag_path.clear();
                     self.debug_pressed = false;
@@ -421,6 +422,8 @@ impl ApplicationHandler for LiveApp {
                                 | Screen::NbtEditor
                         )
                     ) || self.gui.world_type_search()
+                        || (self.gui.top() == Some(&Screen::Options)
+                            && self.gui.options.search_focus)
                         || (self.gui.top() == Some(&Screen::Inventory)
                             && self.gui.menu.kind == crate::gui::menu::MenuKind::Creative)
                     {
@@ -469,8 +472,10 @@ impl ApplicationHandler for LiveApp {
             }
             WindowEvent::CursorMoved { position, .. } => {
                 self.input.mouse = [position.x as f32, position.y as f32];
-                if (self.input.down || self.input.right_down) && self.inventory_shift_held() {
-                    self.input.shift_drag_path.push(self.input.mouse);
+                if (self.input.down || self.input.right_down || self.input.middle_down)
+                    && self.gui.top() == Some(&Screen::Inventory)
+                {
+                    self.input.slot_drag_path.push(self.input.mouse);
                 }
                 if self.input.right_down && self.activator_menu_open() {
                     self.input.right_drag_path.push(self.input.mouse);

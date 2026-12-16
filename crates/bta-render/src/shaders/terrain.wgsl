@@ -82,6 +82,13 @@ fn packed(@builtin(vertex_index) vi: u32, @builtin(instance_index) section: u32)
     if dir == 1u && fluid_uv {
         uv = vec2f(p.z, -p.x);
     }
+    // BlockModelFluid offsets side geometry after UVs are determined.
+    // Packed positions only store sixteenths. Match the sloped path in fluids.rs.
+    if dir >= 2u && fluid_uv {
+        let end = select(-0.0001, 0.0001, corners[corner].x == 1.);
+        let inset = select(0.0001, -0.0001, (dir & 1u) != 0u);
+        p += select(vec3f(inset, 0., end), vec3f(end, 0., inset), dir < 4u);
+    }
     let directional = array(0.5, 1., 0.782958, 0.782958, 0.580845, 0.580845)[dir];
     let ao = AO_TABLE[ao_idx];
     var result = vertex(p, section, uv, layer, q.z >> (8u * corner),

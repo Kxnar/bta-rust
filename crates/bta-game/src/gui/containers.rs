@@ -40,25 +40,27 @@ pub(crate) struct SlotInput {
     /// Inventory overlay icon clicked this frame (toggles `config.overlays[i]`).
     pub(super) overlay_click: Option<usize>,
     /// Button held and the slots painted by a drag across several slots.
-    drag: Option<(Button, Vec<SlotRef>)>,
-    shift_drag: Option<ShiftDrag>,
+    drag: Option<SlotDrag>,
+    modifier_drag: Option<SlotDrag>,
     activator_drag: Option<ActivatorDrag>,
     last_click: Option<(SlotRef, Instant)>,
 }
 
 impl SlotInput {
     pub(crate) fn cancel_drag(&mut self) {
+        self.last_click = None;
         self.drag = None;
-        self.shift_drag = None;
+        self.modifier_drag = None;
         self.activator_drag = None;
     }
 }
 
 #[derive(Clone, Debug)]
-struct ShiftDrag {
+struct SlotDrag {
     button: Button,
     previous: [f32; 2],
     visited: Vec<SlotRef>,
+    double: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -76,21 +78,10 @@ impl ActivatorDrag {
         toggled: &mut Vec<usize>,
     ) {
         let mut crossed = false;
-        for slot in slots.iter().filter(|slot| {
-            if self.previous == mouse {
-                return slot.contains(mouse);
-            }
-            let [x, y] = mouse;
-            let [px, py] = self.previous;
-            let (left, right) = (x.min(px), x.max(px));
-            let (top, bottom) = (y.min(py), y.max(py));
-            let (sx, sy) = (slot.x - 1., slot.y - 1.);
-            if left >= sx && right < sx + 18. {
-                top < sy + 18. && bottom > sy
-            } else {
-                top >= sy && bottom < sy + 18. && left < sx + 18. && right > sx
-            }
-        }) {
+        for slot in slots
+            .iter()
+            .filter(|slot| slot.crossed_by(self.previous, mouse))
+        {
             crossed = true;
             if let SlotRef::Tile(index) = slot.slot
                 && slot.item.is_none()
@@ -110,12 +101,13 @@ impl ActivatorDrag {
     }
 }
 
-impl ShiftDrag {
-    fn sweep(&mut self, mouse: [f32; 2], slots: &[SlotView], crossed: &mut Vec<SlotRef>) {
+impl SlotDrag {
+    fn sweep(&mut self, mouse: [f32; 2], slots: &[SlotView]) {
         for slot in slots {
-            if !self.visited.contains(&slot.slot) && slot.crossed_by(self.previous, mouse) {
+            if !self.visited.contains(&slot.slot)
+                && (slot.contains(mouse) || slot.crossed_by(self.previous, mouse))
+            {
                 self.visited.push(slot.slot);
-                crossed.push(slot.slot);
             }
         }
         self.previous = mouse;
@@ -161,30 +153,21 @@ impl SlotView {
     }
 
     fn crossed_by(&self, from: [f32; 2], to: [f32; 2]) -> bool {
-        if self.contains(to) {
-            return true;
+        // ScreenContainerAbstract.getHasMouseMovedOverSlot only interpolates
+        // within one row or column. A diagonal jump cannot paint unseen cells.
+        if from == to {
+            return self.contains(to);
         }
-        // Clip the cursor segment to the slot so fast diagonal motion still hits
-        // crossed slots, even when neither cursor sample lands inside them.
-        let (mut enter, mut exit) = (0.0_f32, 1.0_f32);
-        for (start, end, low) in [
-            (from[0], to[0], self.x - 1.0),
-            (from[1], to[1], self.y - 1.0),
-        ] {
-            let high = low + 18.0;
-            let delta = end - start;
-            if delta == 0.0 {
-                if start < low || start >= high {
-                    return false;
-                }
-                continue;
-            }
-            let a = (low - start) / delta;
-            let b = (high - start) / delta;
-            enter = enter.max(a.min(b));
-            exit = exit.min(a.max(b));
+        let [x, y] = to;
+        let [px, py] = from;
+        let (left, right) = (x.min(px), x.max(px));
+        let (top, bottom) = (y.min(py), y.max(py));
+        let (sx, sy) = (self.x - 1., self.y - 1.);
+        if left >= sx && right < sx + 18. {
+            top < sy + 18. && bottom > sy
+        } else {
+            top >= sy && bottom < sy + 18. && left < sx + 18. && right > sx
         }
-        enter < exit
     }
 }
 
@@ -193,7 +176,7 @@ const PALETTE_ROWS: usize = 6;
 /// `TextFieldEditor` limit of the creative search box.
 pub(crate) const SEARCH_MAX: usize = 14;
 
-/// A palette gap (`CreativeMenuContents.addGap`): drawn and clicked as nothing.
+/// A palette gap (`CreativeMenuContents.addGap`): empty but clickable.
 const GAP: ItemStack = ItemStack::with_meta(0, 0, 0);
 
 #[derive(Clone, Debug, Default)]
@@ -208,6 +191,24 @@ pub(crate) struct CreativeState {
 }
 
 impl CreativeState {
+    // MenuInventoryCreative retains all 36 slots on partial and empty pages.
+    fn add_slots(&self, slots: &mut Vec<SlotView>, gx: f32, gy: f32) {
+        let per = PALETTE_COLS * PALETTE_ROWS;
+        for i in 0..per {
+            let item = self
+                .items
+                .get(self.page * per + i)
+                .copied()
+                .filter(|it| it.id != 0);
+            slots.push(SlotView {
+                slot: SlotRef::Palette(item),
+                x: gx + 184.0 + (i % PALETTE_COLS) as f32 * 18.0,
+                y: gy + 30.0 + (i / PALETTE_COLS) as f32 * 18.0,
+                item,
+            });
+        }
+    }
+
     fn turn(&mut self, direction: isize, shift: bool, ctrl: bool) {
         let last = self.pages() - 1;
         let amount = if shift {
@@ -315,7 +316,7 @@ pub(crate) fn slot_item(
             MenuKind::Tile(p, _) => tile_slot(sim, p, i),
             _ => None,
         },
-        SlotRef::Palette(s) => Some(s),
+        SlotRef::Palette(s) => s,
     }
 }
 
@@ -523,19 +524,7 @@ impl GuiState {
                     // `ScreenInventory` draws its palette slots (no slot art) at the
                     // creative positions beside the survival panel.
                     self.creative.refresh(ctx.assets, sim);
-                    let per = PALETTE_COLS * PALETTE_ROWS;
-                    let first = self.creative.page * per;
-                    for (i, &it) in self.creative.items.iter().skip(first).take(per).enumerate() {
-                        if it.id == 0 {
-                            continue;
-                        }
-                        slots.push(SlotView {
-                            slot: SlotRef::Palette(it),
-                            x: gx + 184.0 + (i % PALETTE_COLS) as f32 * 18.0,
-                            y: gy + 30.0 + (i / PALETTE_COLS) as f32 * 18.0,
-                            item: Some(it),
-                        });
-                    }
+                    self.creative.add_slots(&mut slots, gx, gy);
                 }
                 [gx, gy, 176.0, 166.0]
             }
@@ -895,19 +884,7 @@ impl GuiState {
                 ui.input.ctrl,
             );
         }
-        let per = PALETTE_COLS * PALETTE_ROWS;
-        let first = cs.page * per;
-        for (i, &it) in cs.items.iter().skip(first).take(per).enumerate() {
-            if it.id == 0 {
-                continue;
-            }
-            slots.push(SlotView {
-                slot: SlotRef::Palette(it),
-                x: gx + 184.0 + (i % PALETTE_COLS) as f32 * 18.0,
-                y: gy + 30.0 + (i / PALETTE_COLS) as f32 * 18.0,
-                item: Some(it),
-            });
-        }
+        cs.add_slots(slots, gx, gy);
         let shift = ui.input.shift;
         let (back, fwd) = if shift { ("|<", ">|") } else { ("<", ">") };
         let page = self.creative.page;
@@ -950,8 +927,18 @@ impl GuiState {
         );
         let slot_at = |point| slots.iter().copied().find(|sv| sv.contains(point));
         let hovered = slot_at(ui.mouse);
+        // Recipe and usage lookups work even while carrying a stack.
+        self.slots.hover_item = hovered
+            .filter(|_| inside(window, ui.mouse))
+            .and_then(|h| h.item);
         let logical = |[x, y]: [f32; 2]| [x / ui.s, y / ui.s];
-        let press_shift = ui.input.shift || ui.input.shift_drag_start.is_some();
+        let [press_shift, ctrl, alt, space] = ui.input.slot_modifiers.unwrap_or([
+            ui.input.shift,
+            ui.input.ctrl,
+            ui.input.alt,
+            ui.input.space,
+        ]);
+        let modified = press_shift || ctrl || alt || space || ui.input.controller_quick_move;
         let drag_enabled = ctx.config.option_switch("item_dragging", true);
         let menu = |op| Action::Menu(op);
         if ui.input.controller_craft_repeats > 0
@@ -979,33 +966,33 @@ impl GuiState {
         } else {
             ui.mouse
         };
-        let press_point = ui.input.shift_drag_start.map_or(start, logical);
-        let pressed_slot = slot_at(press_point);
-        if !ui.consumed
-            && self.menu.kind == MenuKind::Creative
-            && ui.input.alt
-            && matches!(press, Some(Button::Left | Button::Right))
-            && let Some(h) = pressed_slot
-        {
-            out.push(menu(MenuOp::DeleteCreative(h.slot)));
-            ui.consumed = true;
-        }
-        if let Some(h) = hovered
-            && ui.input.sort_key
-            && !matches!(h.slot, SlotRef::Palette(_))
-        {
-            out.push(menu(MenuOp::Sort(h.slot)));
-            ui.consumed = true;
+        let press_point = ui.input.slot_drag_start.map_or(start, logical);
+        let pressed_slot = slot_at(press_point).filter(|_| inside(window, press_point));
+        if let Some(h) = hovered.filter(|_| inside(window, ui.mouse)) {
+            if ui.input.sort_key {
+                out.push(menu(MenuOp::Sort(h.slot)));
+                ui.consumed = true;
+            } else if let Some(key) = ui.input.hotbar_key {
+                out.push(menu(MenuOp::Hotbar { slot: h.slot, key }));
+                ui.consumed = true;
+            } else if ui.input.drop_key {
+                out.push(menu(MenuOp::Drop {
+                    slot: h.slot,
+                    all: ui.input.ctrl,
+                }));
+                ui.consumed = true;
+            }
         }
         if let Some(button @ (Button::Left | Button::Right)) = press
             && !ui.consumed
             && drag_enabled
-            && press_shift
+            && modified
         {
             self.slots.cancel_drag();
-            self.slots.shift_drag = Some(ShiftDrag {
+            self.slots.modifier_drag = Some(SlotDrag {
                 button,
                 previous: press_point,
+                double: false,
                 visited: pressed_slot.iter().map(|h| h.slot).collect(),
             });
         }
@@ -1018,8 +1005,7 @@ impl GuiState {
             let mut toggled = Vec::new();
             if press == Some(Button::Right)
                 && !ui.consumed
-                && !press_shift
-                && !ui.input.ctrl
+                && !modified
                 && self.slots.drag.is_none()
                 && slot_at(right_start).is_none_or(|slot| slot.item.is_none())
             {
@@ -1048,165 +1034,157 @@ impl GuiState {
         if !ui.input.right_down {
             self.slots.activator_drag = None;
         }
-        let craft_amount = |shift| {
-            CraftAmount::modifiers(
-                shift,
-                ui.input.ctrl,
-                ctx.config.option_switch("swap_crafting_buttons", false),
-            )
-        };
-        if let Some(h) = pressed_slot
-            && let Some(button) = press
-            && !ui.consumed
-        {
-            ui.consumed = true;
-            let now = Instant::now();
-            let double = button == Button::Left
-                && self
-                    .slots
-                    .last_click
-                    .is_some_and(|(s, t)| s == h.slot && now - t < DOUBLE_CLICK);
-            let takes_drag = !matches!(h.slot, SlotRef::Palette(_) | SlotRef::CraftOut);
-            let quick_move = press_shift || ui.input.controller_quick_move;
-            if button == Button::Right
-                && takes_drag
-                && sim.player.creative()
-                && cursor.is_some_and(|s| s.id == bta_world::ids::NBT_WAND)
-            {
-                out.push(menu(MenuOp::Click {
-                    slot: h.slot,
-                    button,
-                    shift: false,
-                }));
-            } else if h.slot == SlotRef::CraftOut
-                && let Some(amount) = craft_amount(quick_move)
-            {
-                out.push(menu(MenuOp::Craft(amount)));
-            } else if let SlotRef::Palette(stack) = h.slot {
-                out.push(menu(MenuOp::PaletteClick {
+        // ScreenContainerAbstract.clickInventory is shared by presses, releases
+        // and each occupied slot touched during a modifier drag.
+        let click = |slot, button, [shift, ctrl, alt, space]: [bool; 4]| {
+            if let SlotRef::Palette(stack) = slot {
+                return MenuOp::PaletteClick {
                     stack,
                     button,
-                    shift: quick_move,
-                    ctrl: ui.input.ctrl,
-                }));
-            } else if let Some(action) = (button != Button::Middle && h.slot != SlotRef::CraftOut)
-                .then(|| {
-                    MoveAction::from_modifiers(
-                        quick_move,
-                        ui.input.ctrl,
-                        ui.input.alt,
-                        ui.input.space,
-                    )
-                })
-                .flatten()
-            {
-                // INV-03: Shift, Ctrl, Shift+Ctrl, Alt and Space pick the move.
-                out.push(menu(if action == MoveAction::Stack && !ui.input.alt {
-                    MenuOp::Click {
-                        slot: h.slot,
-                        button,
-                        shift: true,
-                    }
-                } else {
-                    MenuOp::Move {
-                        slot: h.slot,
-                        action,
-                        alt: ui.input.alt,
-                    }
-                }));
-            } else if cursor.is_some() && double {
-                out.push(menu(MenuOp::Gather(h.slot)));
-                self.slots.last_click = None;
-            } else if drag_enabled
-                && takes_drag
-                && cursor.is_some_and(|c| drag_accepts(self.menu.kind, sim, h.slot, c, h.item))
-            {
-                self.slots.drag = Some((button, vec![h.slot]));
-            } else {
-                out.push(menu(MenuOp::Click {
-                    slot: h.slot,
-                    button,
-                    shift: false,
-                }));
-                self.slots.last_click = Some((h.slot, now));
+                    shift,
+                    ctrl,
+                };
             }
-        }
-        if let Some(h) = hovered {
-            if let Some(key) = ui.input.hotbar_key {
-                out.push(menu(MenuOp::Hotbar { slot: h.slot, key }));
-            }
-            if ui.input.drop_key {
-                out.push(menu(MenuOp::Drop {
-                    slot: h.slot,
-                    all: ui.input.ctrl,
-                }));
-            }
-        }
-        if let Some(drag) = &mut self.slots.shift_drag {
-            if drag_enabled {
-                let mut crossed = Vec::new();
-                for &point in &ui.input.shift_drag_path {
-                    drag.sweep(logical(point), slots, &mut crossed);
-                }
-                if ui.input.shift && button_down(ui.input, drag.button) {
-                    drag.sweep(ui.mouse, slots, &mut crossed);
-                }
-                if !crossed.is_empty() {
-                    out.push(menu(MenuOp::ShiftDrag {
-                        slots: crossed,
-                        button: drag.button,
-                        craft_amount: craft_amount(true).unwrap_or(CraftAmount::Stack),
-                    }));
-                }
-            }
-            if !drag_enabled || !ui.input.shift || !button_down(ui.input, drag.button) {
-                self.slots.shift_drag = None;
-            }
-        }
-        // Drag-distribute across slots while the button stays down.
-        if let Some((button, mut v)) = self.slots.drag.take() {
-            if button_down(ui.input, button) {
-                if let Some(h) = hovered
-                    && !v.contains(&h.slot)
-                    && cursor.is_some_and(|c| {
-                        drag_accepts(self.menu.kind, sim, h.slot, c, h.item)
-                            && (v.len() < usize::from(c.count)
-                                || DragMode::of(button, sim.player.creative())
-                                    == DragMode::Creative)
-                    })
+            if button != Button::Middle {
+                if alt
+                    && sim.player.creative()
+                    && matches!(self.menu.kind, MenuKind::Creative | MenuKind::Player)
                 {
-                    v.push(h.slot);
+                    return MenuOp::DeleteCreative(slot);
                 }
-                self.slots.drag = Some((button, v));
-            } else if v.len() == 1 {
-                out.push(menu(MenuOp::Click {
-                    slot: v[0],
+                if slot == SlotRef::CraftOut {
+                    if let Some(amount) = CraftAmount::modifiers(
+                        shift,
+                        ctrl,
+                        ctx.config.option_switch("swap_crafting_buttons", false),
+                    ) {
+                        return MenuOp::Craft(amount);
+                    }
+                } else if let Some(action) = MoveAction::from_modifiers(shift, ctrl, alt, space) {
+                    if action == MoveAction::Stack && !alt {
+                        return MenuOp::Click {
+                            slot,
+                            button,
+                            shift: true,
+                        };
+                    }
+                    return MenuOp::Move { slot, action, alt };
+                }
+            }
+            MenuOp::Click {
+                slot,
+                button,
+                shift: false,
+            }
+        };
+        let modifiers = [
+            press_shift || ui.input.controller_quick_move,
+            ctrl,
+            alt,
+            space,
+        ];
+        if let Some(button) = press
+            && !ui.consumed
+        {
+            let now = Instant::now();
+            let double = drag_enabled
+                && !modified
+                && button == Button::Left
+                && cursor.is_some()
+                && pressed_slot.is_some_and(|h| {
+                    !matches!(h.slot, SlotRef::Palette(_) | SlotRef::CraftOut)
+                        && self
+                            .slots
+                            .last_click
+                            .is_some_and(|(s, t)| s == h.slot && now - t < DOUBLE_CLICK)
+                });
+            if button == Button::Left {
+                self.slots.last_click = pressed_slot
+                    .filter(|_| drag_enabled && !modified && cursor.is_none())
+                    .map(|h| (h.slot, now));
+            }
+            if button == Button::Right && sim.player.creative()
+                && cursor.is_some_and(|s| s.id == bta_world::ids::NBT_WAND)
+                && let Some(h) = pressed_slot
+                && !matches!(h.slot, SlotRef::Palette(_) | SlotRef::CraftOut)
+            {
+                out.push(menu(MenuOp::Click { slot: h.slot, button, shift: false }));
+            } else if drag_enabled && !modified && cursor.is_some() {
+                self.slots.drag = Some(SlotDrag {
                     button,
-                    shift: false,
-                }));
-                self.slots.last_click = Some((v[0], Instant::now()));
-            } else {
-                out.push(menu(MenuOp::Distribute {
-                    slots: v,
-                    mode: DragMode::of(button, sim.player.creative()),
+                    previous: press_point,
+                    visited: vec![],
+                    double,
+                });
+            } else if let Some(h) = pressed_slot {
+                out.push(menu(click(h.slot, button, modifiers)));
+            } else if !inside(window, press_point) && cursor.is_some() && button != Button::Middle {
+                out.push(menu(MenuOp::DropCursor {
+                    all: button == Button::Left,
                 }));
             }
         }
-        // Clicking outside the window throws the cursor stack.
-        if (ui.input.pressed || ui.input.right_pressed)
-            && pressed_slot.is_none()
-            && !ui.consumed
-            && !inside(window, press_point)
-            && cursor.is_some()
+        if let Some(drag) = &mut self.slots.modifier_drag {
+            let previous = drag.visited.len();
+            for &point in &ui.input.slot_drag_path {
+                drag.sweep(logical(point), slots);
+            }
+            if button_down(ui.input, drag.button) {
+                drag.sweep(ui.mouse, slots);
+            }
+            for &slot in &drag.visited[previous..] {
+                if slots.iter().any(|sv| sv.slot == slot && sv.item.is_some()) {
+                    out.push(menu(click(slot, drag.button, modifiers)));
+                }
+            }
+            if !drag_enabled || !button_down(ui.input, drag.button) {
+                self.slots.modifier_drag = None;
+            }
+        }
+        if let Some(mut drag) = self.slots.drag.take()
+            && let Some(stack) = cursor
         {
-            ui.consumed = true;
-            out.push(menu(MenuOp::DropCursor {
-                all: ui.input.pressed,
-            }));
+            let button = drag.button;
+            let mode = DragMode::of(button, sim.player.creative());
+            for &point in &ui.input.slot_drag_path {
+                drag.sweep(logical(point), slots);
+            }
+            drag.sweep(ui.mouse, slots);
+            drag.visited.retain(|slot| {
+                slots.iter().any(|sv| {
+                    sv.slot == *slot && drag_accepts(self.menu.kind, sim, *slot, stack, sv.item)
+                })
+            });
+            if mode != DragMode::Creative {
+                drag.visited.truncate(usize::from(stack.count));
+            }
+            if button_down(ui.input, button) {
+                self.slots.drag = Some(drag);
+            } else if drag.double
+                && let Some(h) = hovered
+                && !matches!(h.slot, SlotRef::Palette(_) | SlotRef::CraftOut)
+            {
+                out.push(menu(MenuOp::Gather(h.slot)));
+            } else if drag.visited.len() > 1 {
+                out.push(menu(MenuOp::Distribute {
+                    slots: drag.visited,
+                    mode,
+                }));
+            } else if let Some(h) = hovered.filter(|_| inside(window, ui.mouse)) {
+                out.push(menu(click(h.slot, button, modifiers)));
+            } else if !inside(window, ui.mouse) {
+                out.push(menu(MenuOp::DropCursor {
+                    all: button != Button::Right,
+                }));
+            }
         }
         let mut cursor_preview = cursor;
         let mut preview = Vec::new();
-        if let Some((button, dragged)) = &self.slots.drag
+        if let Some(SlotDrag {
+            button,
+            visited: dragged,
+            ..
+        }) = &self.slots.drag
             && dragged.len() > 1
             && let Some(stack) = cursor
         {
@@ -1250,7 +1228,6 @@ impl GuiState {
         } else if let Some(h) = hovered
             && let Some(it) = h.item
         {
-            self.slots.hover_item = Some(it);
             let settings = super::options::tooltip_settings(ctx.config, &ctx.assets.lang);
             let keys = ModifierKeys {
                 description: ui.input.description,
@@ -1591,7 +1568,11 @@ mod tests {
             else {
                 return;
             };
-            let mut sim = Sim::new(bta_world::World::new(1, bta_world::WorldType::Empty)).unwrap();
+            let mut sim = Sim::with_registry(
+                bta_world::World::new(1, bta_world::WorldType::Empty),
+                std::sync::Arc::new(assets.registry.clone()),
+            )
+            .unwrap();
             sim.inventory.slots.fill(None);
             let cart = sim.spawn_storage_minecart(glam::DVec3::ZERO);
             let stack = Some(ItemStack::new(4, 5));
@@ -1607,7 +1588,7 @@ mod tests {
                 ..Default::default()
             };
             let [gx, gy, _, _] = cart_window(320., 240.);
-            let mut frame = |input, sim: &mut Sim| {
+            let mut frame = |input, sim: &mut Sim, state: &mut GuiState| {
                 let mut ctx = GuiContext {
                     config: &mut config,
                     sim: Some(sim),
@@ -1635,11 +1616,11 @@ mod tests {
                 shift: true,
                 ..Default::default()
             };
-            frame(input.clone(), &mut sim);
+            frame(input.clone(), &mut sim, &mut state);
             assert_eq!(sim.cart_slots(cart).unwrap()[..3], [None, stack, stack]);
             input.end_frame();
             input.mouse[0] += 36.;
-            frame(input.clone(), &mut sim);
+            frame(input.clone(), &mut sim, &mut state);
             assert_eq!(sim.cart_slots(cart).unwrap()[..3], [None; 3]);
             assert_eq!(sim.inventory.slots[8], Some(ItemStack::new(4, 15)));
 
@@ -1648,11 +1629,11 @@ mod tests {
             contents[0] = stack;
             assert!(sim.set_cart_slots(cart, contents));
             input.mouse[0] -= 36.;
-            frame(input.clone(), &mut sim);
+            frame(input.clone(), &mut sim, &mut state);
             assert_eq!(sim.cart_slots(cart).unwrap()[0], stack);
             input.down = false;
             input.released = true;
-            frame(input.clone(), &mut sim);
+            frame(input.clone(), &mut sim, &mut state);
 
             // A fresh Shift-right drag transfers in the other direction.
             sim.inventory.slots[0] = stack;
@@ -1661,11 +1642,11 @@ mod tests {
             input.mouse = [gx + 16., gy + 151.];
             input.right_pressed = true;
             input.right_down = true;
-            frame(input.clone(), &mut sim);
+            frame(input.clone(), &mut sim, &mut state);
             assert_eq!(sim.inventory.slots[0], None);
             input.end_frame();
             input.mouse[0] += 18.;
-            frame(input.clone(), &mut sim);
+            frame(input.clone(), &mut sim, &mut state);
             assert_eq!(sim.inventory.slots[1], None);
             assert_eq!(
                 sim.cart_slots(cart).unwrap()[0],
@@ -1683,15 +1664,109 @@ mod tests {
             input.right_down = false;
             input.pressed = true;
             input.released = true;
-            input.shift_drag_start = Some([gx + 16., gy + 26.]);
-            input.shift_drag_path = vec![[gx + 52., gy + 62.], [gx + 70., gy + 62.]];
+            input.slot_drag_start = Some([gx + 16., gy + 26.]);
+            input.slot_drag_path = vec![
+                [gx + 34., gy + 44.],
+                [gx + 52., gy + 62.],
+                [gx + 70., gy + 62.],
+            ];
             input.mouse = [gx + 88., gy + 62.];
-            frame(input, &mut sim);
+            frame(input, &mut sim, &mut state);
             let remaining = sim.cart_slots(cart).unwrap();
             for i in [0, 10, 20, 21] {
                 assert_eq!(remaining[i], None, "slot {i} was crossed before release");
             }
             assert_eq!(remaining[22], stack);
+
+            sim.player.set_creative(true);
+            sim.inventory.slots.fill(None);
+            state.menu.kind = MenuKind::Creative;
+            state.creative.search.set("statu".into());
+            let hotbar = [27., 187.];
+            let gap = [257., 119.];
+            let at = |mouse| UiInput {
+                mouse,
+                ..Default::default()
+            };
+            for right in [false, true] {
+                sim.inventory.slots[0] = stack;
+                frame(
+                    UiInput {
+                        pressed: true,
+                        ..at(hotbar)
+                    },
+                    &mut sim,
+                    &mut state,
+                );
+                assert_eq!(state.menu.cursor, stack);
+                assert_eq!(sim.inventory.slots[0], None);
+                let mut press = at(gap);
+                press.pressed = !right;
+                press.down = !right;
+                press.right_pressed = right;
+                press.right_down = right;
+                frame(press, &mut sim, &mut state);
+                assert_eq!(state.menu.cursor, stack);
+                frame(at(gap), &mut sim, &mut state);
+                assert_eq!(state.menu.cursor, None);
+                assert!(sim.inventory.slots.iter().all(Option::is_none));
+            }
+            sim.inventory.slots[..3].fill(stack);
+            let mut clone = at(hotbar);
+            clone.middle_pressed = true;
+            frame(clone, &mut sim, &mut state);
+            assert_eq!(state.menu.cursor, Some(ItemStack::new(4, 64)));
+            let mut sweep = at([63., 187.]);
+            sweep.pressed = true;
+            sweep.alt = true;
+            sweep.slot_drag_start = Some(hotbar);
+            sweep.slot_drag_path = vec![sweep.mouse];
+            frame(sweep, &mut sim, &mut state);
+            assert_eq!(sim.inventory.slots[..3], [None; 3]);
+            assert_eq!(state.menu.cursor, Some(ItemStack::new(4, 64)));
+            let mut clear = at(gap);
+            clear.ctrl = true;
+            clear.pressed = true;
+            frame(clear, &mut sim, &mut state);
+            assert_eq!(state.menu.cursor, None);
+            let mut swap = at([203., 75.]);
+            swap.hotbar_key = Some(8);
+            frame(swap, &mut sim, &mut state);
+            assert_eq!(
+                sim.inventory.slots[8],
+                state.creative.items.first().copied()
+            );
+            assert!(sim.inventory.slots[8].is_some());
+            state.menu.cursor = Some(ItemStack::new(4, 6));
+            let mut spread = at([63., 187.]);
+            spread.pressed = true;
+            spread.slot_drag_start = Some(hotbar);
+            spread.slot_drag_path.push(spread.mouse);
+            frame(spread, &mut sim, &mut state);
+            assert_eq!(sim.inventory.slots[..3], [Some(ItemStack::new(4, 2)); 3]);
+            assert_eq!(state.menu.cursor, None);
+            let mut single = at([63., 187.]);
+            single.pressed = true;
+            single.ctrl = true;
+            single.slot_drag_start = Some(hotbar);
+            single.slot_drag_path = vec![single.mouse, hotbar];
+            frame(single, &mut sim, &mut state);
+            assert_eq!(sim.inventory.slots[..3], [Some(ItemStack::new(4, 1)); 3]);
+            assert_eq!(sim.inventory.slots[9], Some(ItemStack::new(4, 3)));
+            let mut pickup = at(hotbar);
+            pickup.pressed = true;
+            frame(pickup.clone(), &mut sim, &mut state);
+            frame(pickup, &mut sim, &mut state);
+            assert_eq!(state.menu.cursor, Some(ItemStack::new(4, 6)));
+            state.menu.cursor = None;
+            sim.inventory.slots[0] = stack;
+            for (ctrl, expected) in [(false, Some(ItemStack::new(4, 4))), (true, None)] {
+                let mut drop = at(hotbar);
+                drop.drop_key = true;
+                drop.ctrl = ctrl;
+                frame(drop, &mut sim, &mut state);
+                assert_eq!(sim.inventory.slots[0], expected);
+            }
         }
     }
 
@@ -1734,6 +1809,20 @@ mod tests {
                 items: vec![GAP; 21 * PALETTE_COLS * PALETTE_ROWS + 1],
                 ..Default::default()
             };
+            for page in [0, 21] {
+                catalog.page = page;
+                let mut slots = Vec::new();
+                catalog.add_slots(&mut slots, 0., 0.);
+                assert_eq!(slots.len(), 36);
+                assert!(
+                    slots
+                        .iter()
+                        .all(|sv| sv.slot == SlotRef::Palette(None) && sv.item.is_none())
+                );
+                assert!(slots[35].contains([282., 128.]));
+                assert!(!slots[35].contains([291., 128.]));
+            }
+            catalog.page = 0;
             // ScreenInventoryCreative.scroll handles Shift before Control.
             for (direction, shift, ctrl, page) in [
                 (1, false, false, 1),

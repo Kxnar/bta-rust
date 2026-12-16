@@ -167,7 +167,7 @@ impl LiveApp {
                 s.prev_pos.lerp(p, alpha)
             };
             let head = interp + (s.sim.player.eye() - p);
-            self.audio.set_listener_position(head.as_vec3().to_array());
+            self.audio.set_listener(head.as_vec3().to_array(), s.yaw);
             // `Sim` already seats the player at Java's riding height.
             let eye = head;
             let cfg = &self.launcher.config;

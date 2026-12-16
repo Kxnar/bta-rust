@@ -91,7 +91,7 @@ struct Controls {
     available: AtomicBool,
     music_playing: AtomicBool,
     record_playing: AtomicBool,
-    listener_position: Mutex<[f32; 3]>,
+    listener: Mutex<playback::Listener>,
     /// `Minecraft.activeCamera`'s position, which admits new positional sounds.
     camera_position: Mutex<Option<[f32; 3]>>,
     /// `(title, artist)` of a track that just started, for the MusicToast.
@@ -107,7 +107,7 @@ impl Default for Controls {
             available: AtomicBool::new(false),
             music_playing: AtomicBool::new(false),
             record_playing: AtomicBool::new(false),
-            listener_position: Mutex::new([0.0; 3]),
+            listener: Mutex::default(),
             camera_position: Mutex::new(None),
             now_playing: Mutex::new(None),
         }
@@ -307,13 +307,23 @@ impl AudioEngine {
         }
     }
 
+    /// Publish the interpolated head and horizontal facing in degrees together.
+    pub fn set_listener(&self, position: [f32; 3], yaw: f32) {
+        if yaw.is_finite()
+            && position.into_iter().all(f32::is_finite)
+            && let Ok(mut listener) = self.controls.listener.lock()
+        {
+            *listener = playback::Listener { position, yaw };
+        }
+    }
+
     /// The interpolated player's head is the streaming source's listener.
     pub fn set_listener_position(&self, position: [f32; 3]) {
         if self.controls.can_play_sounds()
             && position.into_iter().all(f32::is_finite)
-            && let Ok(mut listener) = self.controls.listener_position.lock()
+            && let Ok(mut listener) = self.controls.listener.lock()
         {
-            *listener = position;
+            listener.position = position;
         }
     }
 

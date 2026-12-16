@@ -289,6 +289,19 @@ fn check_mesher(assets: &PreparedAssets, table: &BlockTable) {
     // leave the packed path. Two water blocks: 2 tops, 2 bottoms, 6 sides.
     assert!(m.translucent_quads.is_empty());
     assert_eq!(m.custom_translucent.len(), 10 * 6);
+    // The outer water sides sit just inside the block and overlap at corners.
+    for (x, z) in [
+        (-0.0001, 0.0001),
+        (0.0001, -0.0001),
+        (2.0001, 0.9999),
+        (1.9999, 1.0001),
+    ] {
+        assert!(
+            m.custom_translucent
+                .iter()
+                .any(|v| { (v.pos[0] - x).abs() < 1e-6 && (v.pos[2] - z).abs() < 1e-6 })
+        );
+    }
     let tops: Vec<f32> = m
         .custom_translucent
         .iter()

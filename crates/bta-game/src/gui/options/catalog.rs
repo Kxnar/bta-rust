@@ -253,8 +253,7 @@ pub(crate) fn autosave_seconds(c: &GameConfig) -> u32 {
 const AUTOSAVE_DEFAULT: f32 = 1.0 / 24.0;
 
 fn autosave_steps(v: f32) -> u32 {
-    // `f2i(v * 24)`; the epsilon keeps stored `k / 24` positions on step `k`.
-    (v.clamp(0.0, 1.0) * 24.0 + 1e-4) as u32
+    (v.clamp(0.0, 1.0) * 24.0) as u32
 }
 
 /// `(page, [(section, options)])`.
@@ -315,18 +314,9 @@ pub(crate) fn page_sections(page: Page) -> Vec<(&'static str, Vec<Opt>)> {
             ),
             (
                 "Miscellaneous",
-                vec![
-                    Extra(
-                        "discord_presence",
-                        "Discord Rich Presence",
-                        E::Switch(false),
-                    ),
-                    ItemClumping,
-                    Extra("autosave", "Autosave", E::Autosave),
-                    OpenWorlds,
-                    OpenScreenshots,
-                ],
+                vec![ItemClumping, Extra("autosave", "Autosave", E::Autosave)],
             ),
+            ("", vec![OpenWorlds, OpenScreenshots]),
         ],
         // `OptionsPages.PLAYER`: the nine `GameSettings.PLAYER_*` options.
         Page::Player => vec![(
@@ -885,8 +875,8 @@ impl Opt {
             Opt::GuiScale => "Global GUI Scale".into(),
             Opt::TooltipStyle => "Tooltip Style".into(),
             Opt::ItemClumping => "Enable Item Clumping".into(),
-            Opt::OpenWorlds => "Worlds Folder".into(),
-            Opt::OpenScreenshots => "Screenshots Folder".into(),
+            Opt::OpenWorlds => "Open Worlds Folder".into(),
+            Opt::OpenScreenshots => "Open Screenshots Folder".into(),
             Opt::MasterVolume => "Master Volume".into(),
             Opt::Music => "Music Volume".into(),
             Opt::Fullscreen => "Full Screen".into(),
@@ -974,7 +964,6 @@ impl Opt {
                 Widget::Slider(step(idx, n), label)
             }
             Opt::ItemClumping => Widget::Switch(c.item_clumping),
-            Opt::OpenWorlds | Opt::OpenScreenshots => Widget::Button("Open".into()),
             Opt::MasterVolume => Widget::Slider(c.master_volume, pct(c.master_volume)),
             Opt::Music => Widget::Slider(c.music_volume, pct(c.music_volume)),
             Opt::Fullscreen => Widget::Switch(extra(c, "fullscreen", 0.0) > 0.5),
@@ -1026,7 +1015,9 @@ impl Opt {
             Opt::FlightSmoothness => Widget::Slider(c.flight_smoothness, pct(c.flight_smoothness)),
             Opt::ToggleSneaking => Widget::Switch(c.toggle_sneaking),
             Opt::Pack(r) => Widget::Button(r.label().into()),
-            Opt::ReloadSound
+            Opt::OpenWorlds
+            | Opt::OpenScreenshots
+            | Opt::ReloadSound
             | Opt::OpenAchievements
             | Opt::EditHud
             | Opt::ControllerSetup
@@ -1157,8 +1148,8 @@ impl Opt {
                     ExtraKind::MipmapType => v.round(),
                     ExtraKind::Fps => step(from_step(v, 61), 61),
                     ExtraKind::RenderScale => step(from_step(v, 7), 7),
-                    // OptionFloat over 0..=1; snapped to the 25 displayed steps.
-                    ExtraKind::Autosave => (v * 24.0).round() / 24.0,
+                    // GameSettings' autosave callback wraps the raw float, not the display step.
+                    ExtraKind::Autosave => (v + 24.) % 24.,
                     ExtraKind::HurtSound => step(from_step(v, 3), 3),
                     ExtraKind::TextureAnimation => step(from_step(v, 3), 3),
                     ExtraKind::Choice(labels, _) => {
@@ -1514,6 +1505,9 @@ mod tests {
             assert_eq!(opt.widget(&c, 3), Widget::Slider(0.0, "Off".into()));
             opt.set_slider(&mut c, 0.5, 3);
             assert_eq!(autosave_seconds(&c), 60);
+            opt.set_slider(&mut c, 0.075, 3);
+            assert_eq!(autosave_seconds(&c), 5);
+            assert!(opt.changed(&c, 3));
         }
         {
             let mut c = GameConfig::default();

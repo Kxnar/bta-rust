@@ -423,6 +423,8 @@ impl GameConfig {
 
     /// Clamp out-of-range values (hand-edited files) to something the game can run.
     pub(crate) fn sanitized(mut self) -> Self {
+        // Ignore legacy opt-ins while Discord Rich Presence is unavailable.
+        self.extra.remove("discord_presence");
         self.render_distance = self
             .render_distance
             .clamp(*RENDER_DISTANCE_RANGE.start(), *RENDER_DISTANCE_RANGE.end());
@@ -1035,10 +1037,12 @@ pub(crate) mod tests {
             // Partial and out-of-range files load with defaults and clamping.
             fs::write(
                 &path,
-                r#"{"render_distance": 99, "fov": 75.5, "unknown": 1}"#,
+                r#"{"render_distance": 99, "fov": 75.5, "unknown": 1, "extra": {"discord_presence": 1, "item_descriptions": 1}}"#,
             )
             .unwrap();
             let partial = GameConfig::load_from(&path).unwrap();
+            assert!(!partial.option_switch("discord_presence", false));
+            assert_eq!(partial.option_value("item_descriptions", 0.), 1.);
             assert_eq!(partial.render_distance, 32);
             assert_eq!(partial.fov, 75.5);
             assert_eq!(partial.master_volume, 1.0);

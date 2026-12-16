@@ -13,12 +13,12 @@ pub(crate) const CHAT_HISTORY: usize = 100;
 const SEND_HISTORY_LIMIT: usize = 100;
 const INPUT_LIMIT: usize = 256;
 const SUGGESTION_ROWS: usize = 10;
-/// Seconds a chat line stays on the HUD (`GuiIngame`: 200 ticks).
-pub(crate) const CHAT_FADE_SECONDS: f32 = 10.0;
 
 #[derive(Default)]
 pub(crate) struct ChatState {
     pub(crate) log: Vec<(String, Instant)>,
+    visual_lines: Vec<(String, Instant)>,
+    wrap_key: Option<(f32, bta_assets::FontChoice)>,
     pub(crate) input: String,
     pub(crate) history: Vec<String>,
     cursor: usize,
@@ -189,6 +189,7 @@ fn chat_input_completion_editing_and_limits() {
 
 impl ChatState {
     pub(crate) fn push(&mut self, line: impl Into<String>) {
+        self.wrap_key = None;
         self.log.push((line.into(), Instant::now()));
         if self.log.len() > CHAT_HISTORY {
             self.log.remove(0);
@@ -214,9 +215,8 @@ impl ChatState {
         self.suggestion_scroll = 0;
     }
 
-    fn scroll_log(&mut self, wheel: f32, visible: usize) -> usize {
-        self.scroll =
-            (self.scroll + wheel).clamp(0.0, self.log.len().saturating_sub(visible) as f32);
+    fn scroll_log(&mut self, wheel: f32, visible: usize, total: usize) -> usize {
+        self.scroll = (self.scroll + wheel).clamp(0.0, total.saturating_sub(visible) as f32);
         self.scroll as usize
     }
 
@@ -330,7 +330,14 @@ impl ChatState {
         }
     }
 
-    fn draw_suggestions(&mut self, ui: &mut Ui<'_>, sim: Option<&Sim>, x: f32, y: f32) {
+    fn draw_suggestions(
+        &mut self,
+        ui: &mut Ui<'_>,
+        sim: Option<&Sim>,
+        x: f32,
+        y: f32,
+        starts: &[usize],
+    ) {
         const HEIGHT: f32 = 12.0;
         let prefix = self
             .tab
@@ -340,6 +347,13 @@ impl ChatState {
             });
         let candidates = crate::chat::completions(prefix, sim);
         if candidates.is_empty() {
+            if let Some(error) = crate::chat::unknown_input(&self.input, sim) {
+                ui.fill(
+                    [x - 2., y - 14., ui.width(&error).ceil() + 1., 12.],
+                    [0, 0, 0, 128],
+                );
+                ui.text(x - 1., y - 12., &error, BUTTON_TEXT);
+            }
             self.suggestion_area = None;
             return;
         }
@@ -354,10 +368,16 @@ impl ChatState {
             .map(|(_, _, current)| current.rem_euclid(labels.len() as isize) as usize);
         let visible = labels.len().min(SUGGESTION_ROWS);
         let max_scroll = labels.len() - visible;
-        let width = labels.iter().map(|s| ui.width(s)).fold(0.0, f32::max) + 4.0;
-        let x = (x + ui.width(&prefix[..start])).min(ui.lw - width).max(0.0);
+        let width = labels
+            .iter()
+            .map(|s| ui.width(s))
+            .fold(0.0, f32::max)
+            .ceil()
+            + 1.0;
+        let line = starts.partition_point(|&i| i <= start).saturating_sub(1);
+        let x = x + ui.width(&prefix[starts[line]..start]).ceil() - 1.;
         let height = HEIGHT * visible as f32;
-        let area = [x, (y - height - 1.0).max(0.0), width, height];
+        let area = [x, y - height - 3.0, width, height];
         self.suggestion_area = Some(area);
         let hovering = ui.hovered(area);
         if hovering && ui.input.scroll != 0.0 {
@@ -368,19 +388,49 @@ impl ChatState {
         }
         self.suggestion_scroll = self.suggestion_scroll.min(max_scroll);
         ui.fill(area, [0, 0, 0, 0x80]);
-        let clicked = (hovering && ui.input.pressed)
-            .then(|| self.suggestion_scroll + ((ui.mouse[1] - area[1]) / HEIGHT) as usize);
+        for (show, edge) in [
+            (self.suggestion_scroll > 0, area[1] - 1.),
+            (self.suggestion_scroll < max_scroll, area[1] + height),
+        ] {
+            if show {
+                for dx in (0..width as usize).step_by(2) {
+                    ui.fill([x + dx as f32, edge, 1., 1.], [255; 4]);
+                }
+            }
+        }
+        let hovered =
+            hovering.then(|| self.suggestion_scroll + ((ui.mouse[1] - area[1]) / HEIGHT) as usize);
+        if self.cursor == self.input.len() {
+            let preview = labels[hovered.unwrap_or(0)];
+            if preview.starts_with(&self.input[start..]) {
+                ui.text(
+                    x + 1.,
+                    y + 2. + line as f32 * 10.,
+                    &format!("§8{preview}"),
+                    [255; 4],
+                );
+            }
+        }
         for (row, label) in labels
             .iter()
             .skip(self.suggestion_scroll)
             .take(visible)
             .enumerate()
         {
-            let selected = active == Some(self.suggestion_scroll + row);
-            let color = if selected { super::YELLOW } else { BUTTON_TEXT };
-            ui.text(x + 2.0, area[1] + 2.0 + row as f32 * HEIGHT, label, color);
+            let index = Some(self.suggestion_scroll + row);
+            let code = if active == index || hovered == index {
+                '4'
+            } else {
+                '8'
+            };
+            ui.text(
+                x + 1.0,
+                area[1] + 2.0 + row as f32 * HEIGHT,
+                &format!("§{code}{label}"),
+                BUTTON_TEXT,
+            );
         }
-        if let Some(index) = clicked {
+        if let Some(index) = hovered.filter(|_| ui.input.pressed) {
             self.select_completion(sim, index as isize);
         }
     }
@@ -493,6 +543,113 @@ fn wrap_starts(text: &str, width: f32, measure: impl Fn(&str) -> f32) -> Vec<usi
     starts
 }
 
+// FontRendererDefault splits before HudComponentChat carries formatting.
+fn chat_lines(text: &str, max: f32, measure: impl Fn(&str) -> f32) -> Vec<String> {
+    let mut lines = Vec::new();
+    let (mut line, mut word) = (String::new(), String::new());
+    let (mut width, mut word_width) = (0., 0.);
+    let dash = measure("-");
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '§'
+            && let Some(&next) = chars.peek()
+        {
+            if "0123456789abcdefklmnopr+-".contains(next) {
+                word.push(c);
+                word.push(chars.next().unwrap());
+                continue;
+            }
+            if next == '<' && chars.clone().take(9).any(|c| c == '>') {
+                word.push(c);
+                for ch in chars.by_ref() {
+                    word.push(ch);
+                    if ch == '>' {
+                        break;
+                    }
+                }
+                continue;
+            }
+        }
+        if c == '\n' {
+            line.push_str(&word);
+            lines.push(std::mem::take(&mut line));
+            word.clear();
+            width = 0.;
+            word_width = 0.;
+            continue;
+        }
+        if c == '\t' {
+            word.push_str("   ");
+            word_width += 3. * measure(" ");
+            continue;
+        }
+        let advance = measure(c.encode_utf8(&mut [0; 4]));
+        if word_width + advance + dash > max {
+            line.push_str(&word);
+            line.push('-');
+            word.clear();
+            word_width = 0.;
+        } else if width + word_width + advance <= max {
+            if c == ' ' {
+                line.push_str(&word);
+                line.push(c);
+                width += word_width + advance;
+                word.clear();
+                word_width = 0.;
+            } else {
+                word.push(c);
+                word_width += advance;
+            }
+            continue;
+        }
+        lines.push(line.trim().to_owned());
+        line.clear();
+        width = 0.;
+        word.push(c);
+        word_width += advance;
+    }
+    line.push_str(&word);
+    if !line.trim().is_empty() {
+        lines.push(line.trim().to_owned());
+    }
+    let mut active = String::new();
+    let mut stack = Vec::new();
+    for line in &mut lines {
+        let prefix = active.clone();
+        let mut chars = line.chars();
+        while let Some(c) = chars.next() {
+            if c != '§' {
+                continue;
+            }
+            let Some(code) = chars.next() else { break };
+            match code.to_ascii_lowercase() {
+                '+' => stack.push(active.clone()),
+                '-' => active = stack.pop().unwrap_or_default(),
+                'r' => active.clear(),
+                '<' => {
+                    active.clear();
+                    active.push_str("§<");
+                    for c in chars.by_ref() {
+                        active.push(c);
+                        if c == '>' {
+                            break;
+                        }
+                    }
+                }
+                code => {
+                    if code.is_ascii_hexdigit() {
+                        active.clear();
+                    }
+                    active.push('§');
+                    active.push(code);
+                }
+            }
+        }
+        line.insert_str(0, &prefix);
+    }
+    lines
+}
+
 impl GuiState {
     /// `GuiChat`: the input bar; Enter sends, Up/Down browse history, Tab completes.
     pub(super) fn chat(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>, out: &mut Vec<Action>) {
@@ -521,25 +678,58 @@ impl GuiState {
             self.pop();
             return;
         }
-        let [x, y, width, h] = Part::ChatInput.bounds(ctx.config, ui.lw, ui.lh);
+        let [x, y, width, _] = Part::ChatInput.bounds(ctx.config, ui.lw, ui.lh);
         let width_px = (width - 18.).max(1.);
         let rows = wrap_starts(&self.chat.input, width_px, |text| ui.width(text)).len();
         self.chat
-            .emote_picker(ui, x, y + h - 12., y - (rows - 1) as f32 * 10. - 66.);
+            .emote_picker(ui, x, y, y - (rows - 1) as f32 * 10. - 66.);
         let input = &self.chat.input;
         let text_x = x + 16.;
         let starts = wrap_starts(input, width_px, |text| ui.width(text));
         let extension = (starts.len() - 1) as f32 * 10.0;
         let top = y - extension;
-        ui.fill([x + 14., top, width - 14., h + extension], [0, 0, 0, 0x80]);
+        ui.fill(
+            [x + 14., top, width - 14., 12. + extension],
+            [0, 0, 0, 0x80],
+        );
+        if !self.chat.picker {
+            self.chat
+                .draw_suggestions(ui, ctx.sim, text_x, top, &starts);
+        }
+        let input = &self.chat.input;
+        let style = crate::chat::input_style(input, ctx.sim);
         for (row, &start) in starts.iter().enumerate() {
             let end = starts.get(row + 1).copied().unwrap_or(input.len());
-            ui.text(
-                text_x,
-                top + 2.0 + row as f32 * 10.0,
-                &input[start..end],
-                BUTTON_TEXT,
-            );
+            let text = &input[start..end];
+            let mut colored = String::new();
+            let text = if input.starts_with('/') {
+                colored.push_str("§8");
+                if let Some((at, code)) = style.filter(|(at, _)| *at < end) {
+                    let stop = if code == 'e' || input.starts_with("/say ") {
+                        input.len()
+                    } else {
+                        input[at..].find(' ').map_or(input.len(), |n| at + n)
+                    };
+                    if start < stop {
+                        let left = at.max(start);
+                        let right = stop.min(end);
+                        colored.push_str(&input[start..left]);
+                        colored.push('§');
+                        colored.push(code);
+                        colored.push_str(&input[left..right]);
+                        colored.push_str("§8");
+                        colored.push_str(&input[right..end]);
+                    } else {
+                        colored.push_str(text);
+                    }
+                } else {
+                    colored.push_str(text);
+                }
+                &colored
+            } else {
+                text
+            };
+            ui.text(text_x, top + 2. + row as f32 * 10., text, BUTTON_TEXT);
         }
         if (self.gui_tick() / 6).is_multiple_of(2) {
             let cursor = self.chat.cursor;
@@ -549,18 +739,37 @@ impl GuiState {
             let caret = text_x + ui.width(&input[starts[row]..cursor]);
             ui.text(caret, top + 2.0 + row as f32 * 10.0, "_", BUTTON_TEXT);
         }
-        if !self.chat.picker {
-            self.chat.draw_suggestions(ui, ctx.sim, text_x, top);
-        }
     }
 
     /// Chat log above the hotbar: recent lines fade out, all recent lines while typing.
     pub(super) fn draw_chat_log(&mut self, ui: &mut Ui<'_>, open: bool, config: &GameConfig) {
-        let [x, top, w, h] = Part::Chat.bounds(config, ui.lw, ui.lh);
+        let [x, mut top, w, h] = Part::Chat.bounds(config, ui.lw, ui.lh);
+        let width = (w - 4.).max(1.);
+        if open {
+            let rows = wrap_starts(&self.chat.input, w - 18., |t| ui.width(t)).len();
+            top -= (rows - 1) as f32 * 10.;
+        }
+        if self.chat.log.is_empty() {
+            self.chat.visual_lines.clear();
+            return;
+        }
+        let key = (width, config.font_choice());
+        if self.chat.wrap_key != Some(key) {
+            self.chat.visual_lines.clear();
+            for (text, at) in self.chat.log.iter().rev() {
+                self.chat.visual_lines.extend(
+                    chat_lines(text, width, |s| ui.width(s))
+                        .into_iter()
+                        .rev()
+                        .map(|line| (line, *at)),
+                );
+            }
+            self.chat.wrap_key = Some(key);
+        }
         let visible = if open {
             ((ui.lh - 96.0) / 11.0).max((h - 4.0) / 11.0).max(1.0) as usize
         } else {
-            10
+            ((h - 4.) / 11.).max(1.) as usize
         };
         let offset = if open {
             let hovering_suggestion = self
@@ -574,32 +783,33 @@ impl GuiState {
                     ui.input.scroll
                 },
                 visible,
+                self.chat.visual_lines.len(),
             )
         } else {
             0
         };
         for (i, (line, at)) in self
             .chat
-            .log
+            .visual_lines
             .iter()
-            .rev()
             .skip(offset)
             .take(visible)
             .enumerate()
         {
-            let age = at.elapsed().as_secs_f32();
-            let alpha = if open {
-                1.0
-            } else {
-                let a = ((1.0 - age / CHAT_FADE_SECONDS) * 10.0).clamp(0.0, 1.0);
-                a * a
-            };
-            if alpha <= 0.02 {
-                continue;
+            let ticks = at.elapsed().as_millis() / 50;
+            if !open && ticks >= 190 {
+                break;
             }
-            let y = top + h - 2.0 - i as f32 * 9.0;
-            ui.fill([x, y - 1.0, w, 9.0], [0, 0, 0, (alpha * 127.0) as u8]);
-            ui.text(x, y, line, [255, 255, 255, (alpha * 255.0) as u8]);
+            let alpha = if open {
+                255
+            } else {
+                let fade = ((1. - ticks as f64 / 200.) * 10.).min(1.);
+                (255. * fade * fade) as u8
+            };
+            let y = top + h - 13. - i as f32 * 11.;
+            let text_width = ui.width(line).ceil().min(width);
+            ui.fill([x + 1., y - 1., text_width + 2., 11.], [0, 0, 0, alpha / 2]);
+            ui.text(x + 2., y, line, [255, 255, 255, alpha]);
         }
     }
 }
@@ -611,18 +821,22 @@ mod tests {
 
     #[test]
     fn chat_history_scroll_and_draft_restore() {
+        assert_eq!(
+            chat_lines("§eUnknown command at position 0: <--[HERE]", 31., |_| 1.),
+            ["§eUnknown command at position 0:", "§e<--[HERE]"]
+        );
         {
             let mut gui = GuiState::default();
             for i in 0..30 {
                 gui.chat.push(i.to_string());
             }
             gui.push(Screen::Chat);
-            assert_eq!(gui.chat.scroll_log(1.0, 20), 1);
-            assert_eq!(gui.chat.scroll_log(100.0, 20), 10);
-            assert_eq!(gui.chat.scroll_log(-1.0, 20), 9);
+            assert_eq!(gui.chat.scroll_log(1.0, 20, 30), 1);
+            assert_eq!(gui.chat.scroll_log(100.0, 20, 30), 10);
+            assert_eq!(gui.chat.scroll_log(-1.0, 20, 30), 9);
             gui.pop();
             gui.push(Screen::Chat);
-            assert_eq!(gui.chat.scroll_log(0.0, 20), 0);
+            assert_eq!(gui.chat.scroll_log(0.0, 20, 30), 0);
         }
         {
             let mut chat = ChatState {

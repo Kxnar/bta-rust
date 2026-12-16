@@ -28,6 +28,23 @@ fn footsteps(events: &[SimEvent]) -> Vec<(BlockPos, u16, DVec3)> {
 fn footstep_and_sneak_audio_feedback() {
     {
         let mut sim = settled_sim();
+        sim.player.flying = true;
+        sim.player.position.y = 6.9;
+        let start = sim.player.position;
+        for _ in 0..20 {
+            let events = sim
+                .step(InputFrame {
+                    forward: 1.,
+                    ..Default::default()
+                })
+                .unwrap();
+            assert!(footsteps(&events).is_empty());
+        }
+        assert!(sim.player.position.distance(start) > 4.);
+        assert_eq!(sim.player.walk_dist, 0.);
+    }
+    {
+        let mut sim = settled_sim();
         let walk = InputFrame {
             forward: 1.,
             ..Default::default()

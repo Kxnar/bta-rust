@@ -56,7 +56,7 @@ pub(crate) const KEY_CLEAR_W: f32 = 12.0;
 impl OptionsLayout {
     pub(crate) fn new(w: f32) -> Self {
         let sidebar = (w * 0.25).floor();
-        let row_x = sidebar + 16.0;
+        let row_x = sidebar + SEPARATOR + PAD;
         let row_w = w - sidebar - 32.0;
         let control_x = row_x + row_w - CONTROL_W;
         Self {

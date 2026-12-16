@@ -32,7 +32,7 @@ pub(crate) const BUTTON_DISABLED_CUTS: [f32; 4] = [1.0, 1.0, 1.0, 1.0];
 /// 9-slice border of `tooltip/default/border.png`.
 pub(crate) const TOOLTIP_CUTS: [f32; 4] = [3.0, 3.0, 3.0, 3.0];
 /// Second click on the same row or slot within this window counts as a double click.
-pub(crate) const DOUBLE_CLICK: Duration = Duration::from_millis(300);
+pub(crate) const DOUBLE_CLICK: Duration = Duration::from_millis(250);
 
 /// One `18x18` slot frame cut from `inventory.png` (the first main-inventory slot).
 const SLOT_UV: [f32; 4] = [7.0 / 256.0, 83.0 / 256.0, 25.0 / 256.0, 101.0 / 256.0];
@@ -78,9 +78,11 @@ pub(crate) struct UiInput {
     /// Device-pixel positions from an activator right-button gesture.
     pub(crate) right_drag_start: Option<[f32; 2]>,
     pub(crate) right_drag_path: Vec<[f32; 2]>,
-    /// Device-pixel positions sampled by the window during a Shift-drag.
-    pub(crate) shift_drag_start: Option<[f32; 2]>,
-    pub(crate) shift_drag_path: Vec<[f32; 2]>,
+    /// Shift, Ctrl, Alt and Space at button press, before the next redraw.
+    pub(crate) slot_modifiers: Option<[bool; 4]>,
+    /// Device-pixel positions sampled by the window during an inventory drag.
+    pub(crate) slot_drag_start: Option<[f32; 2]>,
+    pub(crate) slot_drag_path: Vec<[f32; 2]>,
     pub(crate) scroll: f32,
     pub(crate) text: String,
     pub(crate) text_edits: Vec<TextEdit>,
@@ -123,8 +125,9 @@ impl UiInput {
         self.right_pressed = false;
         self.right_drag_start = None;
         self.right_drag_path.clear();
-        self.shift_drag_start = None;
-        self.shift_drag_path.clear();
+        self.slot_modifiers = None;
+        self.slot_drag_start = None;
+        self.slot_drag_path.clear();
         self.scroll = 0.0;
         self.text.clear();
         self.text_edits.clear();

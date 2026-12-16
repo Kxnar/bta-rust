@@ -185,7 +185,11 @@ impl LiveApp {
         }
         self.input.key = Some(name.clone());
         let in_game = self.gui.in_game() && self.session.is_some();
-        if code == KeyCode::Escape {
+        if code == KeyCode::Escape
+            || (code == KeyCode::Backspace
+                && self.gui.top() == Some(&Screen::Inventory)
+                && !self.typing())
+        {
             match self.gui.top().cloned() {
                 Some(
                     Screen::Title | Screen::Loading(_) | Screen::Death | Screen::ControllerSetup,
@@ -616,7 +620,10 @@ impl LiveApp {
                     self.input.drop_key = true;
                 }
             }
-            "chat" | "command" | "guidebook" | "achievements" if in_game => {
+            "chat" | "command" | "guidebook" | "achievements"
+                if in_game
+                    || (action == "guidebook" && self.gui.top() == Some(&Screen::Inventory)) =>
+            {
                 if let Some(screen) = screen_for_action(action) {
                     // The key's own character must not land in the chat line.
                     self.input.text.clear();
@@ -707,7 +714,15 @@ impl LiveApp {
                 {
                     return;
                 }
-                if !self.typing() {
+                let creative_middle = button == MouseButton::Middle
+                    && self.gui.top() == Some(&Screen::Inventory)
+                    && self
+                        .session
+                        .as_ref()
+                        .is_some_and(|session| session.sim.player.creative());
+                if !creative_middle
+                    && (!self.typing() || self.gui.top() == Some(&Screen::Inventory))
+                {
                     self.dispatch_binding(MOUSE_KEYS[index], in_game);
                 }
                 if in_game {
@@ -716,11 +731,21 @@ impl LiveApp {
             }
         }
         if pressed
-            && matches!(button, MouseButton::Left | MouseButton::Right)
-            && self.inventory_shift_held()
+            && matches!(
+                button,
+                MouseButton::Left | MouseButton::Right | MouseButton::Middle
+            )
+            && self.gui.top() == Some(&Screen::Inventory)
         {
-            self.input.shift_drag_start = Some(self.input.mouse);
-            self.input.shift_drag_path.clear();
+            self.input.slot_modifiers = Some([
+                self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight),
+                self.keys.contains(&KeyCode::ControlLeft)
+                    || self.keys.contains(&KeyCode::ControlRight),
+                self.keys.contains(&KeyCode::AltLeft) || self.keys.contains(&KeyCode::AltRight),
+                self.keys.contains(&KeyCode::Space),
+            ]);
+            self.input.slot_drag_start = Some(self.input.mouse);
+            self.input.slot_drag_path.clear();
         }
         if pressed && button == MouseButton::Right && self.activator_menu_open() {
             self.input.right_drag_start = Some(self.input.mouse);
@@ -735,11 +760,6 @@ impl LiveApp {
                 self.gui.menu.kind,
                 crate::gui::menu::MenuKind::Tile(_, crate::gui::menu::TileUi::Activator)
             )
-    }
-
-    pub(super) fn inventory_shift_held(&self) -> bool {
-        self.gui.top() == Some(&Screen::Inventory)
-            && (self.keys.contains(&KeyCode::ShiftLeft) || self.keys.contains(&KeyCode::ShiftRight))
     }
 
     pub(super) fn ui_mouse_button(&mut self, button: MouseButton, pressed: bool) {

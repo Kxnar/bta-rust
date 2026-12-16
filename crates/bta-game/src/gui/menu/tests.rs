@@ -340,12 +340,16 @@ fn menu_quiver_brush_armor_and_close_order() {
         assert_eq!(s.player.armor[0], worn);
         assert_eq!(s.inventory.slots[18], spare);
     }
-    {
+    for kind in [
+        MenuKind::Player,
+        MenuKind::Creative,
+        MenuKind::Workbench(bta_world::BlockPos { x: 0, y: 0, z: 0 }),
+    ] {
         let mut s = sim();
         let cursor = ItemStack::new(4, 1);
         let ingredient = ItemStack::new(5, 1);
         let mut st = MenuState {
-            kind: MenuKind::Player,
+            kind,
             cursor: Some(cursor),
             ..Default::default()
         };
@@ -479,7 +483,7 @@ fn menu_containers_activator_cart_and_creative() {
         click(
             &mut st,
             &mut s,
-            SlotRef::Palette(ItemStack::new(4, 1)),
+            SlotRef::Palette(Some(ItemStack::new(4, 1))),
             Button::Left,
             false,
         );
@@ -487,7 +491,7 @@ fn menu_containers_activator_cart_and_creative() {
         click(
             &mut st,
             &mut s,
-            SlotRef::Palette(ItemStack::new(4, 1)),
+            SlotRef::Palette(Some(ItemStack::new(4, 1))),
             Button::Left,
             false,
         );
@@ -496,7 +500,7 @@ fn menu_containers_activator_cart_and_creative() {
         click(
             &mut st,
             &mut s,
-            SlotRef::Palette(ItemStack::new(4, 1)),
+            SlotRef::Palette(Some(ItemStack::new(4, 1))),
             Button::Left,
             true,
         );
@@ -512,11 +516,19 @@ fn menu_containers_activator_cart_and_creative() {
         click(
             &mut st,
             &mut s,
-            SlotRef::Palette(filled),
+            SlotRef::Palette(Some(filled)),
             Button::Left,
             false,
         );
         assert_eq!(st.cursor, Some(filled));
+        let before = s.inventory.slots;
+        for button in [Button::Middle, Button::Left, Button::Right] {
+            st.cursor = Some(filled);
+            click(&mut st, &mut s, SlotRef::Palette(None), button, false);
+            assert_eq!(st.cursor, (button == Button::Middle).then_some(filled));
+            assert_eq!(s.inventory.slots, before);
+            assert!(s.entities.render_states().next().is_none());
+        }
     }
     {
         let mut s = sim();
@@ -526,7 +538,7 @@ fn menu_containers_activator_cart_and_creative() {
         click(
             &mut st,
             &mut s,
-            SlotRef::Palette(ItemStack::new(4, 1)),
+            SlotRef::Palette(Some(ItemStack::new(4, 1))),
             Button::Left,
             true,
         );

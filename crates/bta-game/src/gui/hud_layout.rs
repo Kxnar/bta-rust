@@ -165,7 +165,7 @@ impl Part {
         let pad = config.screen_padding();
         let hotbar = || Self::Hotbar.bounds(config, width, height);
         let [mut x, mut y, w, h] = match self {
-            Self::ChatInput => [pad, height - pad - 12.0, (width - 2.0 * pad).max(0.0), 12.0],
+            Self::ChatInput => [pad, height - pad - 14.0, 220.0, 14.0],
             Self::Hotbar => {
                 let [x, y] = hud::hotbar_origin(width, height, pad);
                 [x, y, 187.0, 22.0]
@@ -182,12 +182,7 @@ impl Part {
             Self::Log => [width - pad - 160.0, pad, 160.0, 59.0],
             Self::Chat => {
                 let [x, y, _, _] = Self::ChatInput.bounds(config, width, height);
-                [
-                    x,
-                    y - 124.0,
-                    320.0_f32.min((width - 2.0 * pad).max(0.0)),
-                    92.0,
-                ]
+                [x, y - 160.0, 220.0, 110.0]
             }
             Self::HeldName => {
                 let [x, y, w, _] = hotbar();
@@ -336,9 +331,9 @@ mod tests {
             let [x, y, width, _] = Part::ChatInput.bounds(&config, 404.0, 244.0);
             assert!((x - 150.0).abs() < 0.01);
             assert!((y - 140.0).abs() < 0.01);
-            assert_eq!(x + width, 402.0);
+            assert_eq!(width, 220.0);
             let [chat_x, chat_y, _, _] = Part::Chat.bounds(&config, 404.0, 244.0);
-            assert_eq!([chat_x, chat_y], [x, y - 124.0]);
+            assert_eq!([chat_x, chat_y], [x, y - 160.0]);
         }
         {
             // HUD-04 / HUD-02: health -> vehicle -> oxygen -> fire -> acid chain.

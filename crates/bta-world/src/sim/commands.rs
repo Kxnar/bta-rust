@@ -60,6 +60,70 @@ impl Sim {
         ])
     }
 
+    /// EntityDispatcher name key and English fallback, or NamespaceID.value().
+    pub fn summon_name(key: &'static str) -> (&'static str, &'static str) {
+        let id = key.strip_prefix("minecraft:").unwrap_or(key);
+        match id {
+            "pig" => ("guidebook.section.mob.pig.name", "Pig"),
+            "sheep" => ("guidebook.section.mob.sheep.name", "Sheep"),
+            "cow" => ("guidebook.section.mob.cow.name", "Cow"),
+            "chicken" => ("guidebook.section.mob.chicken.name", "Chicken"),
+            "deer" => ("guidebook.section.mob.deer.name", "Deer"),
+            "squid" => ("guidebook.section.mob.squid.name", "Squid"),
+            "wolf" => ("guidebook.section.mob.wolf.name", "Wolf"),
+            "firefly_cluster" => ("guidebook.section.mob.firefly_cluster.name", "Firefly"),
+            "butterfly" => ("guidebook.section.mob.butterfly.name", "Butterfly"),
+            "zombie" => ("guidebook.section.mob.zombie.name", "Zombie"),
+            "creeper" => ("guidebook.section.mob.creeper.name", "Creeper"),
+            "skeleton" => ("guidebook.section.mob.skeleton.name", "Skeleton"),
+            "spider" => ("guidebook.section.mob.spider.name", "Spider"),
+            "slime" => ("guidebook.section.mob.slime.name", "Slime"),
+            "ghast" => ("guidebook.section.mob.ghast.name", "Ghast"),
+            "zombie_pigman" => ("guidebook.section.mob.zombie_pigman.name", "Zombie Pigman"),
+            "snowman" => ("guidebook.section.mob.snowman.name", "Snowman"),
+            "zombie_armored" => (
+                "guidebook.section.mob.armored_zombie.name",
+                "Armored Zombie",
+            ),
+            _ => ("", id),
+        }
+    }
+
+    pub fn command_summon(
+        &mut self,
+        name: &str,
+        args: &[&str],
+    ) -> Result<(&'static str, Option<u8>), &'static str> {
+        let k = WorldEntityKind::from_key(&name.to_ascii_lowercase()).ok_or("Invalid entity ID")?;
+        let (xyz, amount) = match args {
+            [xyz @ .., count] if xyz.len() == 3 => {
+                let count = count
+                    .parse::<u8>()
+                    .ok()
+                    .filter(|&n| n > 0 && !count.starts_with('+'))
+                    .ok_or("Expected an amount from 1 to 255")?;
+                (xyz, Some(count))
+            }
+            _ => (args, None),
+        };
+        let p = if xyz.is_empty() {
+            self.player.position
+        } else {
+            DVec3::from_array(self.command_vector(xyz).ok_or("Invalid position")?)
+        };
+        if p.abs().max_element() >= 30_000_000. {
+            return Err("Invalid position");
+        }
+        self.world
+            .ensure_chunk(column(p))
+            .map_err(|_| "Could not load chunk")?;
+        for _ in 0..amount.unwrap_or(1) {
+            let id = self.entities.spawn_extended(k, p, DVec3::ZERO);
+            self.entities.spawn_init(&self.world, id);
+        }
+        Ok((k.key(), amount))
+    }
+
     pub fn execute_command(&mut self, line: &str) -> Vec<String> {
         let words: Vec<_> = line
             .trim()
@@ -297,44 +361,11 @@ impl Sim {
                 Ok(format!("Block {} at {} {} {}", id, p.x, p.y, p.z))
             }
             ["summon", name, args @ ..] => {
-                let k = WorldEntityKind::from_key(&name.to_ascii_lowercase())
-                    .ok_or("Unknown entity")?;
-                let (xyz, amount) = match args {
-                    [xyz @ .., count] if xyz.len() == 3 => {
-                        let count = count
-                            .parse::<u8>()
-                            .ok()
-                            .filter(|&n| n > 0 && !count.starts_with('+'))
-                            .ok_or("Expected an amount from 1 to 255")?;
-                        (xyz, Some(count))
-                    }
-                    _ => (args, None),
-                };
-                let p = if xyz.is_empty() {
-                    self.player.position
-                } else {
-                    DVec3::from_array(self.command_vector(xyz).ok_or("Invalid position")?)
-                };
-                if p.abs().max_element() >= 30_000_000. {
-                    return Err("Invalid position");
-                }
-                self.world
-                    .ensure_chunk(column(p))
-                    .map_err(|_| "Could not load chunk")?;
-                let mut spawn = || {
-                    let id = self.entities.spawn_extended(k, p, DVec3::ZERO);
-                    self.entities.spawn_init(&self.world, id);
-                    id
-                };
-                if let Some(amount) = amount {
-                    for _ in 0..amount {
-                        spawn();
-                    }
-                    Ok(format!("Summoned {amount} entities"))
-                } else {
-                    let id = spawn();
-                    Ok(format!("Summoned {} ({id})", k.key()))
-                }
+                let (key, amount) = self.command_summon(name, args)?;
+                Ok(match amount {
+                    Some(n) => format!("Summoned {n} entities"),
+                    None => format!("Summoned {}", Self::summon_name(key).1),
+                })
             }
             ["kill"] | ["kill", "@s" | "@a" | "@p" | "@r"] => {
                 if !self.player.dead {
