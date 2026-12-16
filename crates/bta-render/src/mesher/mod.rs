@@ -1127,6 +1127,22 @@ mod tests {
                     };
                     assert!(!moving(base as u16, meta | 192, MovingModel::Block).is_empty());
                     let head = if base == 524 { 525 } else { 522 };
+                    // The open shaft has four sides. Its far wall must be culled
+                    // when looking into the exposed end of a detached head.
+                    let detached = mesh(head, meta);
+                    let shaft = u32::from(assets.atlas.layer(match base {
+                        524 => "minecraft:block/piston_steel/shaft",
+                        _ => "minecraft:block/piston/shaft",
+                    }));
+                    assert_eq!(
+                        detached
+                            .leaf_faces
+                            .iter()
+                            .filter(|v| v.tex_layer == shaft)
+                            .count(),
+                        4 * 6,
+                        "piston {base} facing {dir}"
+                    );
                     let full = moving(head, meta, MovingModel::Block);
                     let half = moving(head, meta, MovingModel::HalfHead);
                     assert!(!full.is_empty() && !half.is_empty());
@@ -1192,6 +1208,7 @@ mod tests {
             let layer = u32::from(assets.atlas.layer("minecraft:block/fire"));
             for (id, expected) in [(631, 0), (632, fire.len())] {
                 let brazier = mesh(id, 0);
+                assert_eq!(brazier.leaf_faces.len(), 5 * 6 + expected);
                 let flames = brazier.leaf_faces.iter().filter(|v| v.tex_layer == layer);
                 assert_eq!(flames.count(), expected);
                 assert!(
