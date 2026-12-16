@@ -1322,6 +1322,15 @@ impl Sim {
         } else {
             p.offset(hit.face)
         };
+        if id == 825 {
+            if let Some(pos) = self.place_rubyglass(q, hit.face) {
+                if !self.player.creative() {
+                    self.inventory.take_one();
+                }
+                events.push(SimEvent::BlockPlaced { pos, id });
+            }
+            return;
+        }
         if block_props::is_slab(id)
             && let Some(target) = [p, q].into_iter().find(|&pos| {
                 let meta = self.world.meta(pos);

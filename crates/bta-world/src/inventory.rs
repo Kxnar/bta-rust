@@ -923,7 +923,7 @@ pub(crate) struct ToolWear {
 }
 fn fallback_harvestable(block: u16, tool: Option<Tool>) -> bool {
     use crate::block_props::effective_tool;
-    if matches!(block, 190..=192 | 500..=501 | 870..=873 | 920..=923) {
+    if matches!(block, 190..=192 | 500..=501 | 825 | 870..=873 | 920..=923) {
         return true;
     }
     if matches!(block, 720 | 723 | 740..=741) {
@@ -1091,6 +1091,15 @@ pub(crate) fn harvest_drop(
 ) -> Option<ItemStack> {
     use crate::ids::*;
     let props = MiningProperties::for_block(reg, block, held);
+    // BlockLogicGrowthRubyglass.onHarvest overrides the generic plant material.
+    if block == 825
+        && !props.silk_touch
+        && !held
+            .and_then(|s| mining_tool(s.id))
+            .is_some_and(|tool| matches!(tool.kind, ToolKind::Pickaxe | ToolKind::Shears))
+    {
+        return None;
+    }
     if !props.harvestable
         && !props.silk_touch
         && !matches!(block, 631..=632 | BLOCK_SNOW | 820 | 850..=853)

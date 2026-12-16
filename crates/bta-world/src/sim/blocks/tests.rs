@@ -36,6 +36,69 @@ fn use_on(sim: &mut Sim, pos: BlockPos, face: Direction) {
 
 #[test]
 fn rubyglass_and_ember_mechanics() {
+    // Wiki: Rubyglass Growth. Buds attach to all six faces and stack only twice.
+    for face in Direction::ALL {
+        let (mut sim, anchor) = fixture();
+        sim.world.blocks.palette.push(825);
+        let bud = anchor.offset(face);
+        let tip = bud.offset(face);
+        sim.world.set_block(anchor, STONE, 0);
+        sim.inventory.slots[0] = Some(ItemStack::new(825, 3));
+        use_on(&mut sim, anchor, face);
+        sim.scheduled_blocks();
+        assert_eq!(
+            (sim.world.block(bud), sim.world.meta(bud)),
+            (825, face as u8)
+        );
+        let side = if matches!(face, Direction::Up | Direction::Down) {
+            Direction::East
+        } else {
+            Direction::Up
+        };
+        sim.world.set_block(tip, STONE, 0);
+        use_on(&mut sim, bud, side);
+        assert_eq!(sim.world.block(tip), STONE);
+        assert_eq!(sim.inventory.held().unwrap().count, 2);
+        sim.world.set_block(tip, AIR, 0);
+        use_on(
+            &mut sim,
+            bud,
+            if face == Direction::Up { side } else { face },
+        );
+        sim.scheduled_blocks();
+        assert_eq!(sim.world.meta(bud), 8 | face as u8);
+        assert_eq!(
+            (sim.world.block(tip), sim.world.meta(tip)),
+            (825, 16 | face as u8)
+        );
+        assert_eq!(sim.world.block(bud.offset(side)), AIR);
+        use_on(&mut sim, tip, face);
+        assert_eq!(sim.world.block(tip.offset(face)), AIR);
+        assert_eq!(sim.inventory.held().unwrap().count, 1);
+    }
+    for (tool, yields_growth) in [
+        (None, false),
+        (Some(TOOL_SHOVEL_IRON), false),
+        (Some(TOOL_PICKAXE_WOOD), true),
+        (Some(16487), true),
+        (Some(TOOL_PICKAXE_GOLD), true),
+    ] {
+        let (mut sim, pos) = fixture();
+        sim.world.set_block(pos.offset(Direction::Down), STONE, 0);
+        sim.world.set_block(pos, 825, 9);
+        sim.world.set_block(pos.offset(Direction::Up), 825, 17);
+        sim.inventory.slots[0] = tool.map(|id| ItemStack::new(id, 1));
+        sim.player.grounded = true;
+        mine(&mut sim, pos);
+        sim.scheduled_blocks();
+        assert_eq!(sim.world.block(pos.offset(Direction::Up)), AIR);
+        let count: u16 = drops(&sim)
+            .iter()
+            .filter(|s| s.id == 825)
+            .map(|s| s.count)
+            .sum();
+        assert_eq!(count, if yields_growth { 2 } else { 0 }, "{tool:?}");
+    }
     // PROJ-02: tile-specific fire callbacks take priority over adjacent fire.
     for (id, result, adjacent) in [
         (BRAZIER, BRAZIER_LIT, AIR),

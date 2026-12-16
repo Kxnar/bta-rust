@@ -877,6 +877,36 @@ impl Sim {
         }
     }
 
+    // ItemRubyglassGrowth extends a bud along its original axis, even on a side click.
+    pub(super) fn place_rubyglass(&mut self, pos: BlockPos, face: Direction) -> Option<BlockPos> {
+        if !self.can_place_inside(pos) {
+            return None;
+        }
+        let anchor = pos.offset(face.opposite());
+        let data = self.world.meta(anchor);
+        if self.world.block(anchor) == 825 && data & 24 == 0 {
+            let facing = *Direction::ALL.get(usize::from(data & 7))?;
+            let tip = anchor.offset(facing);
+            if tip != pos && (self.world.block(pos) != AIR || self.world.block(tip) != AIR) {
+                return None;
+            }
+            return self.extend_rubyglass(anchor, facing);
+        }
+        let facing = std::iter::once(face)
+            .chain(Direction::ALL)
+            .find(|dir| self.is_rubyglass_anchor(pos.offset(dir.opposite())))?;
+        self.world.set_block(pos, 825, facing as u8).then_some(pos)
+    }
+
+    fn extend_rubyglass(&mut self, base: BlockPos, facing: Direction) -> Option<BlockPos> {
+        let tip = base.offset(facing);
+        if !self.world.set_block(tip, 825, 16 | facing as u8) {
+            return None;
+        }
+        self.world.set_block(base, 825, 8 | facing as u8);
+        Some(tip)
+    }
+
     pub(super) fn grow_rubyglass(&mut self, pos: BlockPos) {
         if self.drop_rng.next_int_bounded(16) != 0 {
             return;
@@ -889,9 +919,8 @@ impl Sim {
         if data & 24 == 0
             && self.world.block(pos.offset(facing.opposite())) == 826
             && self.world.block(tip) == AIR
-            && self.world.set_block(tip, 825, 16 | facing as u8)
         {
-            self.world.set_block(pos, 825, 8 | facing as u8);
+            self.extend_rubyglass(pos, facing);
         }
     }
 
