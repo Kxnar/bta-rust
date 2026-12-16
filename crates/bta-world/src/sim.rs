@@ -1049,7 +1049,8 @@ impl Sim {
         // rider. Keep the rider's previous motion available to EntityMinecart.
         let can_ride =
             !input.sneak && !self.player.dead && !self.player.sleeping && self.seated.is_none();
-        if can_ride && (self.mounted.is_some() || input.use_pressed) {
+        // A seat skips travel, so move_player never applies the camera's turn.
+        if self.seated.is_some() || (can_ride && (self.mounted.is_some() || input.use_pressed)) {
             self.player.apply_look(&input);
             input.yaw = None;
             input.pitch = None;

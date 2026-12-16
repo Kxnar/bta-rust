@@ -40,6 +40,7 @@ pub struct QuadFace {
     pub ao: [u8; 4],
     pub tint: u32,
     pub(crate) flip: bool,
+    pub(crate) fluid_uv: bool,
 }
 #[repr(C)]
 #[derive(Pod, Zeroable, Clone, Copy, Debug, PartialEq, Eq, Default)]
@@ -78,7 +79,8 @@ impl PackedQuad {
         };
         Self([
             word0,
-            w | h << 9 | u32::from(q.layer) << 18,
+            // Width is 1..=256. Store width - 1 to free bit 8 for BlockModelFluid.
+            (w - 1) | u32::from(q.fluid_uv) << 8 | h << 9 | u32::from(q.layer) << 18,
             u32::from_le_bytes(q.light),
             lo_ao | q.tint << 8,
         ])
@@ -103,7 +105,8 @@ impl PackedQuad {
         };
         QuadFace {
             origin,
-            size: [(b & 511) as u16, ((b >> 9) & 511) as u16],
+            size: [(b & 255) as u16 + 1, ((b >> 9) & 511) as u16],
+            fluid_uv: b & 256 != 0,
             direction: ((a >> 27) & 7) as u8,
             flip: a & (1 << 30) != 0,
             layer: (b >> 18) as u16,
@@ -138,6 +141,14 @@ pub struct SectionMesh {
     pub(crate) aabb_max: [f32; 3],
 }
 impl SectionMesh {
+    /// All non-packed terrain vertices, including back-face-culled models.
+    pub fn custom_vertices(&self) -> impl Iterator<Item = &CustomVertex> {
+        self.custom_opaque
+            .iter()
+            .chain(&self.leaf_faces)
+            .chain(&self.custom_translucent)
+    }
+
     pub(crate) fn bytes(&self) -> usize {
         (self.quads.len() + self.cutout_quads.len() + self.translucent_quads.len()) * 16
             + (self.custom_opaque.len() + self.leaf_faces.len() + self.custom_translucent.len())
@@ -168,12 +179,7 @@ impl SectionMesh {
             include(o);
             include(m);
         }
-        for v in self
-            .custom_opaque
-            .iter()
-            .chain(&self.leaf_faces)
-            .chain(&self.custom_translucent)
-        {
+        for v in self.custom_vertices() {
             include(v.pos);
         }
         if lo[0].is_finite() {
@@ -221,6 +227,7 @@ mod tests {
                     ao,
                     tint: 0x8fa531,
                     flip: x % 2 == 0,
+                    fluid_uv: dir % 2 == 0,
                 };
                 assert_eq!(PackedQuad::pack(q).unpack(), q);
             }

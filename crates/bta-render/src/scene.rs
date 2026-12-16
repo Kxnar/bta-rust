@@ -185,6 +185,10 @@ impl Scene {
             0
         }
     }
+    pub(crate) fn pending_mesh(&self, pos: SectionPos) -> bool {
+        self.jobs.contains_key(&pos) || self.dirty.contains(&pos)
+    }
+
     pub(crate) fn active(&self) -> usize {
         self.jobs.len() + self.dirty.len()
     }

@@ -266,7 +266,7 @@ mod tests {
                 rot_y: 0,
             },
         );
-        let reg = RegistryBundle {
+        let mut reg = RegistryBundle {
             block_models: vec![BlockModelBinding {
                 block_id: 110,
                 model_class: "BlockModelGenericWool".into(),
@@ -279,7 +279,22 @@ mod tests {
             }],
             ..Default::default()
         };
+        for block_id in [713, 714] {
+            reg.block_models.push(BlockModelBinding {
+                block_id,
+                model_class: "net.minecraft.client.render.block.model.BlockModelSignPainted".into(),
+                archetype: "custom".into(),
+                render_layer: 0,
+                side_textures: Default::default(),
+                json_model: None,
+                meta_mask: 255,
+                meta_variants: Default::default(),
+            });
+        }
         let lk = BlockVisualLookup::build(&reg, &models, &atlas);
+        for id in [713, 714] {
+            assert_eq!(lk.get(id, 0xf9).archetype, Archetype::Empty);
+        }
         assert_eq!(lk.get(110, 0).side_layers, [1; 6]);
         assert_eq!(lk.get(110, 14).side_layers, [2; 6]);
         assert_eq!(lk.get(110, 30).side_layers, [2; 6]);

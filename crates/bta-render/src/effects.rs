@@ -356,6 +356,13 @@ impl From<EntityKind> for EntityAppearance {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum TileEntityKind {
+    MovingBlock {
+        block: u16,
+        meta: u8,
+        offset: [f32; 3],
+        half_head: bool,
+        retracting_base: Option<u16>,
+    },
     /// `rotation` is the standing sign's 0..15 metadata or the wall facing 2..5.
     Sign {
         ink: u8,
@@ -365,6 +372,12 @@ pub enum TileEntityKind {
         lines: [String; 4],
         wall: bool,
         rotation: u8,
+    },
+    JarButterfly {
+        color: u8,
+        y: f32,
+        yaw: f32,
+        flap: f32,
     },
     /// Spins a miniature of `mob` (a `bta_assets` model id such as `"pig"`).
     MobSpawner {

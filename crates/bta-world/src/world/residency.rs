@@ -262,6 +262,9 @@ impl World {
         }
         self.triggers.retain(|p| !removed.contains(&p.chunk()));
         self.furnaces.retain(|p| !removed.contains(&p.chunk()));
+        self.jar_ticks.retain(|p, _| !removed.contains(&p.chunk()));
+        self.spawner_yaw
+            .retain(|p, _| !removed.contains(&p.chunk()));
         self.vents.retain(|p| !removed.contains(&p.chunk()));
         self.changed.retain(|p| !removed.contains(&p.chunk()));
         for p in bordering {
@@ -774,6 +777,7 @@ impl World {
                                 | "Furnace"
                                 | "minecraft:furnace_blast"
                                 | "minecraft:trommel"
+                                | "minecraft:jar_butterfly"
                                 | "minecraft:mob_spawner"
                                 | "MobSpawner"
                                 | "minecraft:basket"
@@ -786,7 +790,7 @@ impl World {
                         && (0..256).contains(&b.y)
                         && matches!(
                             local.block((b.x & 15) as usize, b.y as usize, (b.z & 15) as usize),
-                            523 | 660..=663 | 670..=671 | 640 | 900
+                            523 | 660..=663 | 670..=671 | 640 | 900 | 920..=923
                         )
                 }),
         );

@@ -14,7 +14,7 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use bta_audio::{BlockSoundKind, SoundCategory};
-use bta_world::{AttackClick, BlockPos, InputCommand, InputFrame, SimEvent, WorldType};
+use bta_world::{AttackClick, InputCommand, InputFrame, SimEvent, WorldType};
 use glam::DVec3;
 use std::{path::PathBuf, time::Instant};
 
@@ -658,7 +658,10 @@ fn menu_for(sim: &bta_world::Sim, sc: bta_world::sim::Screen) -> MenuKind {
             .and_then(crate::gui::menu::TileUi::of_container)
         {
             Some(tile) => MenuKind::Tile(p, tile),
-            None => MenuKind::Chest(p, double_chest(sim, p)),
+            None => match sim.chest_pair(p) {
+                Some([left, right]) => MenuKind::Chest(left, Some(right)),
+                None => MenuKind::Chest(p, None),
+            },
         },
         S::Furnace(p) => MenuKind::Furnace(p),
         S::Inventory => match sim.open_cart() {
@@ -668,26 +671,39 @@ fn menu_for(sim: &bta_world::Sim, sc: bta_world::sim::Screen) -> MenuKind {
     }
 }
 
-/// The other half of a double chest next to `p` (west/north halves come first in BTA,
-/// but slot order only needs to be stable).
-fn double_chest(sim: &bta_world::Sim, p: BlockPos) -> Option<BlockPos> {
-    let id = sim.world.block(p);
-    [(-1, 0), (1, 0), (0, -1), (0, 1)]
-        .into_iter()
-        .map(|(dx, dz)| BlockPos {
-            x: p.x + dx,
-            y: p.y,
-            z: p.z + dz,
-        })
-        .find(|q| sim.world.block(*q) == id)
-}
-
 #[cfg(test)]
 mod click_tests {
     use super::*;
 
     #[test]
     fn session_click_repeat_and_initial_autosave() {
+        {
+            use bta_world::{BlockPos, Sim, World, sim::Screen};
+            let mut sim = Sim::new(World::new(1, WorldType::Empty)).unwrap();
+            let at = |x, z| BlockPos { x, y: 8, z };
+            sim.world.ensure_chunk(at(2, 2).chunk()).unwrap();
+            let (right, left, single, corner) = (at(2, 2), at(3, 2), at(4, 2), at(2, 3));
+            sim.world.set_block(right, 682, 8);
+            sim.world.set_block(single, 682, 0);
+            sim.world.set_block(corner, 682, 1);
+            for (id, meta) in [(682, 4), (683, 0x34)] {
+                sim.world.set_block(left, id, meta);
+                for p in [left, right] {
+                    assert_eq!(
+                        menu_for(&sim, Screen::Chest(p)),
+                        MenuKind::Chest(left, Some(right))
+                    );
+                }
+                for p in [single, corner] {
+                    assert_eq!(menu_for(&sim, Screen::Chest(p)), MenuKind::Chest(p, None));
+                }
+            }
+            sim.world.set_block(left, 0, 0);
+            assert_eq!(
+                menu_for(&sim, Screen::Chest(right)),
+                MenuKind::Chest(right, None)
+            );
+        }
         {
             let mut clock = 10_004;
             assert_eq!(

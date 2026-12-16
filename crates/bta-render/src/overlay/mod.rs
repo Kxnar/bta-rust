@@ -295,12 +295,17 @@ fn pack_block_display_uses_pinned_hand_transforms() {
 pub(crate) struct ItemMeshes {
     table: bta_world::BlockTable,
     pub(crate) leaves_quality: bta_assets::models::LeavesQuality,
+    pub(crate) landing: std::collections::BTreeMap<BlockPos, (u16, u8)>,
+    pub(crate) moving:
+        std::collections::BTreeMap<(u16, u8, crate::mesher::MovingModel), Vec<crate::CustomVertex>>,
     pub(crate) geometry: std::collections::BTreeMap<(u16, u8), Vec<crate::CustomVertex>>,
 }
 impl ItemMeshes {
     pub(crate) fn new(assets: &PreparedAssets) -> Self {
         Self {
             table: bta_world::BlockTable::from_registry(&assets.registry),
+            landing: Default::default(),
+            moving: Default::default(),
             geometry: Default::default(),
             leaves_quality: Default::default(),
         }
@@ -346,6 +351,16 @@ fn push_block(
     let geometry = cache.geometry.entry((block, meta)).or_insert_with(|| {
         crate::mesher::item_vertices(assets, &cache.table, block, meta, cache.leaves_quality)
     });
+    push_geometry(out, geometry, basis, flags, tint);
+}
+
+fn push_geometry(
+    out: &mut Vec<OverlayVertex>,
+    geometry: &[crate::CustomVertex],
+    basis: Mat4,
+    flags: u32,
+    tint: [u8; 4],
+) {
     out.extend(geometry.iter().map(|v| OverlayVertex {
         p: basis.transform_point3(Vec3::from(v.pos) - 0.5).to_array(),
         uv: v.uv,

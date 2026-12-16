@@ -281,7 +281,9 @@ impl Sim {
 
     pub(super) fn spawner_tick(&mut self, p: BlockPos, id: &str, delay: &mut i16) {
         let origin = center(p);
-        if self.player.position.distance_squared(origin) >= 256. {
+        let active = self.player.position.distance_squared(origin) < 256.;
+        self.world.tick_spawner_yaw(p, *delay, active);
+        if !active {
             return;
         }
         let mut point = || f64::from(self.drop_rng.next_float()) - 0.5;

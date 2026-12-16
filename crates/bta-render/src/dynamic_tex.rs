@@ -283,6 +283,27 @@ pub(crate) struct WaterStyle {
     pub biome_water: bool,
 }
 
+fn water_heat(
+    side: usize,
+    heat: &mut [f32],
+    heata: &mut [f32],
+    rng: &mut Random,
+    decay: f32,
+    chance: f64,
+) {
+    // Both Java water textures consume Math.random() down columns.
+    for x in 0..side {
+        for y in 0..side {
+            let i = x + y * side;
+            heat[i] = (heat[i] + heata[i] * 0.05).max(0.);
+            heata[i] -= decay;
+            if rng.next() < chance {
+                heata[i] = 0.5;
+            }
+        }
+    }
+}
+
 impl Sim {
     fn step(&mut self, rng: &mut Random, water: WaterStyle, out: &mut [u8]) {
         let area = out.len() / 4;
@@ -303,16 +324,7 @@ impl Sim {
                         next[i + j * side] = f / 3.3 + heat[i + j * side] * 0.8;
                     }
                 }
-                for i in 0..area {
-                    heat[i] += heata[i] * 0.05;
-                    if heat[i] < 0. {
-                        heat[i] = 0.;
-                    }
-                    heata[i] -= 0.1;
-                    if rng.next() < 0.05 {
-                        heata[i] = 0.5;
-                    }
-                }
+                water_heat(side, heat, heata, rng, 0.1, 0.05);
                 std::mem::swap(cur, next);
                 for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     water_rgba(cur[i], water, px);
@@ -335,16 +347,7 @@ impl Sim {
                         next[i + j * side] = f / 3.2 + heat[i + j * side] * 0.8;
                     }
                 }
-                for i in 0..area {
-                    heat[i] += heata[i] * 0.05;
-                    if heat[i] < 0. {
-                        heat[i] = 0.;
-                    }
-                    heata[i] -= 0.3;
-                    if rng.next() < 0.2 {
-                        heata[i] = 0.5;
-                    }
-                }
+                water_heat(side, heat, heata, rng, 0.3, 0.2);
                 std::mem::swap(cur, next);
                 let shift = (*ticks as usize % side) * side;
                 for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -1027,9 +1030,16 @@ mod tests {
             let mut fluids = DynamicTextures::new(atlas, &[], true, true);
             fluids.advance_to(0);
             let updates: std::collections::BTreeMap<_, _> = fluids.take_dirty().collect();
-            for fluid in ["water", "lava"] {
+            // Pinned DynamicTexture updates with the same noise stream for 80 ticks.
+            for (fluid, still, flowing) in [
+                ("water", 0x53fb2dc0babdf3f3, 0x701d36c7cb10c694),
+                ("lava", 0x44d4798feca6e091, 0xc7962d29740af0cc),
+            ] {
+                let still_layer = atlas.layer(&format!("block/fluid/{fluid}/still"));
+                assert_eq!(checksum(&updates[&still_layer]), still);
                 let layer = atlas.layer(&format!("block/fluid/{fluid}/flowing"));
                 let frame = &updates[&layer];
+                assert_eq!(checksum(frame), flowing);
                 assert_eq!(frame.len(), 32 * 32 * 4);
                 assert_eq!(frame[..2048], frame[2048..]);
                 for row in frame.as_chunks::<128>().0 {

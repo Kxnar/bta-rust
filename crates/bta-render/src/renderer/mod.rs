@@ -672,6 +672,7 @@ impl BtaRenderer {
         if self.items.leaves_quality != cfg.mesh_options.leaves_quality {
             self.items.leaves_quality = cfg.mesh_options.leaves_quality;
             self.items.geometry.clear();
+            self.items.moving.clear();
         }
         self.config = cfg;
     }
@@ -723,6 +724,7 @@ impl BtaRenderer {
         self.display_transition = DisplayTransition::default();
         self.hiz_settled = false;
         self.hiz_bootstrap = true;
+        self.items.landing.clear();
         self.scene.reset()
     }
     /// Release geometry and cancel mesh jobs for sections returned by world unloading.
@@ -1045,6 +1047,29 @@ impl BtaRenderer {
                 .and_then(|w| w.height(x, z))
                 .or_else(|| scene_ref.height_at(x, z))
         };
+        // Hand off between animated and terrain geometry at upload time.
+        // The old section still draws the stationary piston until then.
+        self.items.landing.retain(|&pos, target| {
+            scene_ref.pending_mesh(pos.section())
+                && world.source.is_some_and(|w| {
+                    w.block(pos) == 523 || (w.block(pos) == target.0 && w.meta(pos) == target.1)
+                })
+        });
+        for tile in &effects.tile_entities {
+            if let crate::TileEntityKind::MovingBlock {
+                block,
+                meta,
+                retracting_base,
+                ..
+            } = tile.kind
+                && (!scene_ref.pending_mesh(tile.pos.section())
+                    || self.items.landing.contains_key(&tile.pos))
+            {
+                self.items
+                    .landing
+                    .insert(tile.pos, (retracting_base.unwrap_or(block), meta));
+            }
+        }
         let ranges = overlay::build(
             &mut self.items,
             &sample_light,

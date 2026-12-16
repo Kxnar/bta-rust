@@ -401,6 +401,24 @@ mod tests {
 
     #[test]
     fn entity_mesh_defs_and_arrows() {
+        // The smooth board face (model -Z) must face the text at every yaw.
+        for rotation in 0..16 {
+            let model = sign_model_root(Vec3::ZERO, false, rotation);
+            let text = sign_root(Vec3::ZERO, false, rotation);
+            let face = model.transform_point3(Vec3::new(0., 20., -1.));
+            assert!(face.abs_diff_eq(text.transform_point3(Vec3::new(0., 20., 1.)), 1e-6));
+            assert!((model.transform_vector3(Vec3::X * 2.).length() - 1. / 12.).abs() < 1e-6);
+        }
+        for (rotation, offset) in [
+            (0, -Vec3::X),
+            (2, Vec3::Z),
+            (3, -Vec3::Z),
+            (4, Vec3::X),
+            (5, -Vec3::X),
+        ] {
+            let origin = sign_root(Vec3::ZERO, true, rotation).transform_point3(Vec3::ZERO);
+            assert!(origin.abs_diff_eq(Vec3::new(0.5, 0., 0.5) + offset * (11. / 24.), 1e-6));
+        }
         // The minecart wall and floor use separate strips of cart.png.
         for (size, uv, inner, outer) in [
             ([16., 8., 2.], [0., 0.], [2., 10.], [20., 10.]),
