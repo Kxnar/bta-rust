@@ -168,10 +168,28 @@ class WorldOracle {
                         stack == null ? -1 : stack.itemID, stack == null ? 0 : stack.getMetadata());
                 }
             }
+            // Use each standalone item on the top of a clean grass platform.
+            // A false return permits a second (air-use) action in the client.
+            player.setGamemodeOnLogin(net.minecraft.core.player.gamemode.Gamemodes.SURVIVAL);
+            world.isClientSide = false;
+            player.setPos(8.5, 81, 6.5);
+            player.yRot = 0;
+            player.xRot = 40;
+            var pos = new TilePos(8, 80, 8);
             for (int id = 0; id <= net.minecraft.core.item.Item.highestItemId; id++) {
                 if (net.minecraft.core.item.Item.itemsList[id] == null) continue;
                 var stack = new net.minecraft.core.item.ItemStack(id, 1, 0);
                 output.printf("I %d %d%n", id, stack.getMaxStackSize());
+                if (id < 16384) continue;
+                loaded.put(new Pos(0, 0), new Chunk(world, 0, 0));
+                for (int z = 7; z <= 9; z++)
+                    world.setBlockAndMetadataRaw(8, 80, z, Blocks.GRASS.id(), 0);
+                player.inventory.setItem(0, stack);
+                boolean used = stack.useItemOnBlock(player, world, pos, net.minecraft.core.util.helper.Side.TOP,
+                                                    0.5, 0.45);
+                output.printf("U %d %b %d %d %d %d %d%n", id, used, world.getBlockId(8, 80, 8),
+                    world.getBlockId(8, 81, 8), world.getBlockMetadata(8, 81, 8), stack.stackSize,
+                    stack.getMetadata());
             }
             return;
         }

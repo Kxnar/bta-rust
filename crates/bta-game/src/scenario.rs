@@ -688,11 +688,11 @@ mod tests {
             .flatten()
             .map(ItemStack::from_creative_entry)
             .collect();
-        // Include items absent from the creative menu and default metadata
+        // Include every non-air item and its default metadata
         // alongside the palette's colors, charged buckets and other subtypes.
         for item in &registry.items {
             let stack = ItemStack::new(item.id, 1);
-            if !stacks.contains(&stack) {
+            if item.id != bta_world::ids::AIR && !stacks.contains(&stack) {
                 stacks.push(stack);
             }
         }

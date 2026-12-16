@@ -802,6 +802,8 @@ fn block_placement_bridging_and_paintings() {
             ),
             (DOOR_PLANKS_OAK_BOTTOM, DOOR_PLANKS_OAK_TOP)
         );
+        assert_eq!(s.world.meta(slab) & 0xf0, 0xf0);
+        assert_eq!(s.world.meta(slab.offset(Direction::Up)), s.world.meta(slab));
         s.player.position.x = 4.05;
         let events = s.step(click.clone()).unwrap();
         assert_ne!(s.world.meta(slab) & 4, 0);

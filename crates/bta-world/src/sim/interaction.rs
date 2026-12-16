@@ -1451,12 +1451,9 @@ impl Sim {
                 } else {
                     facing
                 };
-                hinge
-                    | if id == 594 {
-                        (15 - (data & 15)) << 4
-                    } else {
-                        0
-                    }
+                // ItemDoor writes the inverted dye nibble on every material,
+                // including unpainted doors. Activators use the same encoding.
+                hinge | ((15 - (data & 15)) << 4)
             }
             id if block_props::statue_bottom(id) == Some(true) => {
                 if self.placement_rotation.is_some() {

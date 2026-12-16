@@ -21,6 +21,7 @@ fn live_catalog_pick_and_stack() {
     sim.step(InputFrame::default()).unwrap();
     let mut blocks = std::collections::BTreeSet::new();
     let mut items = std::collections::BTreeSet::new();
+    let mut used_items = std::collections::BTreeSet::new();
     let mut notes = std::collections::BTreeSet::new();
     let fallback = RegistryBundle::default();
     let mut failures = Vec::new();
@@ -70,6 +71,46 @@ fn live_catalog_pick_and_stack() {
                     failures.push(format!("{line}: picked {actual:?}"));
                 }
             }
+            "U" => {
+                assert!(used_items.insert(id));
+                let mut game =
+                    Sim::with_registry(World::new(0, WorldType::Flat), reg.clone()).unwrap();
+                game.execute_command("/gamerule doMobSpawning false");
+                game.player.position = glam::DVec3::new(8.5, 7., 6.5);
+                game.inventory.slots[0] = Some(ItemStack::new(id, 1));
+                game.step(InputFrame {
+                    yaw: Some(0.),
+                    pitch: Some(40.),
+                    use_pressed: true,
+                    ..Default::default()
+                })
+                .unwrap();
+                let grass = BlockPos { x: 8, y: 6, z: 8 };
+                let above = grass.offset(Direction::Up);
+                let actual = (
+                    game.world.block(grass),
+                    game.world.block(above),
+                    game.world.meta(above),
+                );
+                let expected = (
+                    fields[3].parse::<u16>().unwrap(),
+                    fields[4].parse::<u16>().unwrap(),
+                    fields[5].parse::<u8>().unwrap(),
+                );
+                if actual != expected {
+                    failures.push(format!("{line}: grass and placement {actual:?}"));
+                }
+                // Only compare consumption when the block action handled the
+                // click. Otherwise the held item can still be used in air.
+                if fields[2] == "true" {
+                    let held = game.inventory.held().map(|s| (s.id, s.count, s.meta));
+                    let expected = (fields[6] != "0")
+                        .then(|| (id, fields[6].parse().unwrap(), fields[7].parse().unwrap()));
+                    if held != expected {
+                        failures.push(format!("{line}: held {held:?}"));
+                    }
+                }
+            }
             "I" => {
                 assert!(items.insert(id));
                 let limit: u16 = fields[2].parse().unwrap();
@@ -90,6 +131,7 @@ fn live_catalog_pick_and_stack() {
             _ => panic!("{line}"),
         }
     }
+    assert_eq!(used_items.len(), 192);
     assert_eq!(items.len(), 647);
     assert_eq!(items, reg.items.iter().map(|i| i.id).collect());
     assert_eq!(notes.len(), 455);
