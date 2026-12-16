@@ -1103,12 +1103,17 @@ impl GuiState {
                     .filter(|_| drag_enabled && !modified && cursor.is_none())
                     .map(|h| (h.slot, now));
             }
-            if button == Button::Right && sim.player.creative()
+            if button == Button::Right
+                && sim.player.creative()
                 && cursor.is_some_and(|s| s.id == bta_world::ids::NBT_WAND)
                 && let Some(h) = pressed_slot
                 && !matches!(h.slot, SlotRef::Palette(_) | SlotRef::CraftOut)
             {
-                out.push(menu(MenuOp::Click { slot: h.slot, button, shift: false }));
+                out.push(menu(MenuOp::Click {
+                    slot: h.slot,
+                    button,
+                    shift: false,
+                }));
             } else if drag_enabled && !modified && cursor.is_some() {
                 self.slots.drag = Some(SlotDrag {
                     button,
