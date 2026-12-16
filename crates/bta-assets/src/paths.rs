@@ -63,7 +63,8 @@ pub const REQUIRED_FILES: &[&str] = &[
 /// * 5: Block break sound names and sound volume/pitch in the registry.
 /// * 6: Block animation frame durations and pack-specific texture metadata.
 /// * 8: Native sprite extents, packed frames and independently animated masks.
-pub(crate) const CACHE_FORMAT_VERSION: u32 = 8;
+/// * 9: Random frame selection for animated textures.
+pub(crate) const CACHE_FORMAT_VERSION: u32 = 9;
 
 /// Exact contents of a valid `ready.stamp`.
 pub fn ready_stamp_contents() -> String {

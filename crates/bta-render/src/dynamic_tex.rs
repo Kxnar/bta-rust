@@ -617,6 +617,56 @@ struct FrameAnimation {
     /// Exclusive end tick of each slot when the delays vary.
     frame_ends: Vec<u64>,
     last: Option<FrameSample>,
+    random: Option<Box<RandomFrames>>,
+}
+
+// DynamicTextureCustom.progressFrame reads the delay before picking a new
+// slot. Repeats are possible, and the first draw has no previous frame.
+struct RandomFrames {
+    rng: bta_core::rng::JavaRandom,
+    slot: usize,
+    from: Option<u16>,
+    to: Option<u16>,
+    remaining: u32,
+    duration: u32,
+}
+
+impl RandomFrames {
+    fn advance(&mut self, anim: &TextureAnimation, steps: u64) -> FrameSample {
+        let slots = if anim.frame_order.is_empty() {
+            usize::from(anim.frame_count)
+        } else {
+            anim.frame_order.len()
+        };
+        for _ in 0..steps {
+            self.remaining = self.remaining.saturating_sub(1);
+            if self.remaining == 0 {
+                self.duration = anim
+                    .frame_times
+                    .get(self.slot)
+                    .copied()
+                    .unwrap_or(anim.frame_time)
+                    .max(1);
+                self.remaining = self.duration;
+                self.slot = self.rng.next_int_bounded(slots as i32) as usize;
+                self.from = self.to;
+                self.to = Some(
+                    anim.frame_order
+                        .get(self.slot)
+                        .copied()
+                        .unwrap_or(self.slot as u16),
+                );
+            }
+        }
+        let to = self.to.expect("animation advances at least one tick");
+        FrameSample::sample(
+            anim.interpolate,
+            self.from,
+            to,
+            self.remaining,
+            self.duration,
+        )
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -630,8 +680,31 @@ enum FrameSample {
     },
 }
 
+impl FrameSample {
+    fn sample(
+        interpolate: bool,
+        from: Option<u16>,
+        to: u16,
+        remaining: u32,
+        duration: u32,
+    ) -> Self {
+        let Some(from) = from.filter(|_| interpolate) else {
+            return Self::Frame(to);
+        };
+        if remaining == duration || from == to {
+            return Self::Frame(from);
+        }
+        Self::Blend {
+            from,
+            to,
+            remaining,
+            duration,
+        }
+    }
+}
+
 impl FrameAnimation {
-    fn new(anim: &TextureAnimation) -> Self {
+    fn new(anim: &TextureAnimation, seed: i64) -> Self {
         let mut end = 0;
         let frame_ends = anim
             .frame_times
@@ -645,6 +718,16 @@ impl FrameAnimation {
             anim: anim.clone(),
             frame_ends,
             last: None,
+            random: anim.random.then(|| {
+                Box::new(RandomFrames {
+                    rng: bta_core::rng::JavaRandom::new(seed),
+                    slot: 0,
+                    from: None,
+                    to: None,
+                    remaining: 0,
+                    duration: 0,
+                })
+            }),
         }
     }
 
@@ -674,19 +757,8 @@ impl FrameAnimation {
         let pick = |index: usize| a.frame_order.get(index).copied().unwrap_or(index as u16);
         // Java reads the delay for the current slot, then advances the index.
         let to = pick((slot + 1) % order_len);
-        if !a.interpolate || (slot == 0 && tick < u64::from(duration)) {
-            return FrameSample::Frame(to);
-        }
-        let from = pick(slot);
-        if remaining == duration || from == to {
-            return FrameSample::Frame(from);
-        }
-        FrameSample::Blend {
-            from,
-            to,
-            remaining,
-            duration,
-        }
+        let from = (slot != 0 || tick >= u64::from(duration)).then(|| pick(slot));
+        FrameSample::sample(a.interpolate, from, to, remaining, duration)
     }
     fn render(&self, sample: FrameSample, out: &mut [u8]) -> bool {
         let get = |f: u16| {
@@ -908,13 +980,19 @@ impl DynamicTextures {
                 }
             }
         }
+        // A texture and its masks consume the same random frame sequence.
+        let seeds = std::hash::RandomState::new();
+        let animation = |a: &TextureAnimation| {
+            use std::hash::BuildHasher;
+            FrameAnimation::new(a, seeds.hash_one(a.layer) as i64)
+        };
         let frames = atlas
             .animations
             .iter()
             .filter(|a| u32::from(a.layer) < atlas.layers)
             .chain(items)
             .filter(animate)
-            .map(FrameAnimation::new)
+            .map(animation)
             .collect();
         let mut this = Self {
             procedural,
@@ -926,12 +1004,10 @@ impl DynamicTextures {
             tick: None,
             water: DEFAULT_WATER,
             dirty: Vec::new(),
-            masks: atlas.mask_animations.each_ref().map(|list| {
-                list.iter()
-                    .filter(animate)
-                    .map(FrameAnimation::new)
-                    .collect()
-            }),
+            masks: atlas
+                .mask_animations
+                .each_ref()
+                .map(|list| list.iter().filter(animate).map(animation).collect()),
             dirty_masks: Vec::new(),
         };
         for _ in 0..WARMUP_TICKS {
@@ -996,7 +1072,10 @@ impl DynamicTextures {
             ));
         }
         let update = |f: &mut FrameAnimation| {
-            let frame = f.frame_at(tick);
+            let frame = match &mut f.random {
+                Some(random) => random.advance(&f.anim, steps),
+                None => f.frame_at(tick),
+            };
             if f.last == Some(frame) {
                 return None;
             }
@@ -1121,6 +1200,37 @@ mod tests {
                 return;
             };
             let assets = bta_assets::PreparedAssets::load(&cache).unwrap();
+            // Pinned DynamicTextureCustom, ember, java.util.Random seed 0.
+            let ember = assets.atlas.layer("minecraft:block/ember");
+            let anim = assets
+                .atlas
+                .animations
+                .iter()
+                .find(|a| a.layer == ember)
+                .unwrap();
+            let mut frames = FrameAnimation::new(anim, 0);
+            let mut pixels = vec![0; anim.frames_rgba.len() / usize::from(anim.frame_count)];
+            for hash in [
+                102132451,
+                102132451,
+                102132451,
+                102132451,
+                1099807709,
+                43570695,
+                -1669346108,
+                -1051424322,
+                1632237671,
+                1986772965,
+            ] {
+                let sample = frames.random.as_mut().unwrap().advance(anim, 1);
+                assert!(frames.render(sample, &mut pixels));
+                assert_eq!(
+                    pixels.iter().fold(1i32, |h, &b| h
+                        .wrapping_mul(31)
+                        .wrapping_add(i32::from(b as i8))),
+                    hash
+                );
+            }
             // Arrays.hashCode of pinned DynamicTextureClock.update() RGBA after
             // 6 and 100 updates at each successive Overworld time (seed 12345).
             let mut clock = InstrumentTexture::load(&assets, 1, Instrument::Clock).unwrap();

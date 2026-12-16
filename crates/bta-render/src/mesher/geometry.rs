@@ -340,7 +340,7 @@ impl BlockMesh<'_> {
             if !self.item
                 && self.moving.is_none()
                 && !self.transparent()
-                && matches!(self.id, 290..=300 | 510..=512 | 550 | 570..=574 | 590..=599 | 610 | 825 | 870..=874 | 890..=892 | 920..=923 | BASKET | 691 | 721)
+                && matches!(self.id, 290..=300 | 510..=512 | 522 | 525 | 550 | 570..=574 | 590..=599 | 610 | 631 | 632 | 825 | 870..=874 | 890..=892 | 920..=923 | BASKET | 691 | 721)
             {
                 // Java culls back faces in its solid terrain pass. Keep the model's
                 // winding for open ends, cutouts and mirrored interior elements.
@@ -878,16 +878,22 @@ impl BlockMesh<'_> {
                 };
                 for (dir, face) in e.faces.iter().enumerate() {
                     if let Some(face) = face {
-                        // basket.json reverses X on the inner element. Normalizing
+                        // Baskets and braziers reverse X on the inner element. Normalizing
                         // its bounds loses the inward winding. Keep each plane at
-                        // its original position but light it from inside the bowl.
+                        // its original position but light it from inside the model.
                         let (mut lo, mut hi, mut dir) = (lo, hi, dir);
-                        if self.id == BASKET && a.x > b.x {
+                        let mut face = *face;
+                        if matches!(self.id, BASKET | 631 | 632) && a.x > b.x {
                             let axis = AXES[dir][0];
                             if dir.is_multiple_of(2) {
                                 hi[axis] = lo[axis];
                             } else {
                                 lo[axis] = hi[axis];
+                            }
+                            // The mirrored down face reverses X. Switching to
+                            // the up face also reverses the V convention.
+                            if matches!(self.id, 631 | 632) && dir == 0 {
+                                face.rotation = (face.rotation + 180) % 360;
                             }
                             dir ^= 1;
                         }
@@ -895,7 +901,7 @@ impl BlockMesh<'_> {
                             lo,
                             hi,
                             dir,
-                            face: *face,
+                            face,
                             rotation,
                             shaded: e.shade,
                             ambient: model.ambient_occlusion,
