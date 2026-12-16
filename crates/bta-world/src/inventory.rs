@@ -965,11 +965,7 @@ pub(crate) fn world_break_drops(
         return boulder_drops(block, rng);
     }
     let drop = match block {
-        DEADBUSH => {
-            let count = rng.next_int_bounded(3) as u16;
-            (count > 0).then(|| ItemStack::new(16408, count))
-        }
-        AIR | 323..=324 | LAYER_SNOW | 830..=831 => None,
+        AIR | LAYER_SNOW | 830..=831 => None,
         472 => Some(ItemStack::with_meta(
             block_item(reg, block),
             1,
@@ -1028,7 +1024,14 @@ pub(crate) fn block_drop(
     let id = match block {
         FIRE | FIRE_COLD | FIRE_SULFURIC => return None,
         SUGARCANE => SUGARCANE_ITEM,
-        TALLGRASS | TALLGRASS_FERN => {
+        DEADBUSH if !silk_touch => {
+            count = rng.next_int_bounded(3) as u16;
+            if count == 0 {
+                return None;
+            }
+            16408 // stick
+        }
+        TALLGRASS | TALLGRASS_FERN | SPINIFEX | ALGAE => {
             if !silk_touch {
                 return None;
             }
@@ -1074,7 +1077,7 @@ pub(crate) fn block_drop(
         TROMMEL_ACTIVE => TROMMEL_IDLE,
         680..=681 => CHEST_PLANKS_OAK,
         690 => {
-            count = if data == 7 && !silk_touch {
+            count = if data == 7 {
                 1 + rng.next_int_bounded(3) as u16
             } else {
                 1

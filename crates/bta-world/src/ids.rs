@@ -98,6 +98,7 @@ pub(crate) const FLOWER_LIGHT_BLUE: u16 = 334;
 pub(crate) const FLOWER_PINK: u16 = 332;
 pub(crate) const CACTUS: u16 = 750;
 pub(crate) const PUMPKIN: u16 = 790;
+pub(crate) const PUMPKIN_CARVED_IDLE: u16 = 791;
 pub const SUGARCANE: u16 = 770;
 pub const SUGARCANE_ITEM: u16 = 16466;
 pub(crate) const BUTTON_STONE: u16 = 470;

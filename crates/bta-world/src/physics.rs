@@ -63,6 +63,16 @@ pub fn bounds_at(world: &World, p: BlockPos, id: u16, meta: u8) -> Aabb {
     let mut b = world.blocks.bounds(id);
     use crate::ids::*;
     match id {
+        691 => {
+            let size = if meta <= 4 {
+                f32::from(meta + 3) / 8.
+            } else {
+                0.
+            };
+            let min = 0.5 - size / 2.;
+            let max = 0.5 + size / 2.;
+            b = [min, 0., min, max, size, max];
+        }
         523 => {
             if let Some((bounds, _)) = world
                 .tile_tag(p)
@@ -566,17 +576,8 @@ fn visit_static_boxes(world: &World, p: BlockPos, id: u16, mut visit: impl FnMut
                 emit(bounds);
             }
         }
-        691 => {
-            if meta != 0 {
-                let height = match meta {
-                    1..=4 => f64::from(meta + 3) / 8.,
-                    _ => 0.,
-                };
-                let min = 0.5 - height / 2.;
-                let max = 0.5 + height / 2.;
-                emit([min, 0., min, max, height, max]);
-            }
-        }
+        691 if meta != 0 => visit(bounds_at(world, p, id, meta)),
+        691 => {}
         crate::ids::LAYER_SNOW | 722 | 723 => {
             let depth = (meta & 7).min(6) + u8::from(id != crate::ids::LAYER_SNOW);
             emit([0., 0., 0., 1., f64::from(depth) / 8., 1.]);
@@ -1180,6 +1181,16 @@ pub fn raycast_selection(
     direction: DVec3,
     reach: f64,
 ) -> Option<RaycastHit> {
+    raycast_selection_with_sources(world, origin, direction, reach, false)
+}
+
+pub(crate) fn raycast_selection_with_sources(
+    world: &World,
+    origin: DVec3,
+    direction: DVec3,
+    reach: f64,
+    sources: bool,
+) -> Option<RaycastHit> {
     let length = direction.length();
     if !origin.is_finite()
         || !length.is_finite()
@@ -1203,7 +1214,7 @@ pub fn raycast_selection(
             z: cell.z,
         };
         let id = world.block(p);
-        if id == 0 || world.blocks.is_liquid(id) {
+        if id == 0 || world.blocks.is_liquid(id) && (!sources || world.meta(p) != 0) {
             return None;
         }
         let meta = world.meta(p);

@@ -10,7 +10,7 @@ fn armor_slot(item: ItemStack) -> Option<usize> {
     }
 }
 
-fn is_sword(id: u16) -> bool {
+pub(super) fn is_sword(id: u16) -> bool {
     matches!(id, 16395 | 16396 | 16400 | 16404 | 16411 | 16493)
 }
 
@@ -92,7 +92,14 @@ impl Sim {
         self.target_from(self.player.eye(), self.player.look())
     }
     pub fn target_from(&self, eye: DVec3, look: DVec3) -> Option<RaycastHit> {
-        physics::raycast_selection(&self.world, eye, look, self.player.reach())
+        let sources = self.inventory.held().is_some_and(|stack| stack.id == ALGAE);
+        physics::raycast_selection_with_sources(
+            &self.world,
+            eye,
+            look,
+            self.player.reach(),
+            sources,
+        )
     }
 
     pub fn pick_target(&self) -> Option<RaycastHit> {
@@ -1073,6 +1080,14 @@ impl Sim {
                 return true;
             }
             match id {
+                PUMPKIN if self.inventory.held().is_some_and(|s| is_sword(s.id)) => {
+                    // Carving uses the horizontal heading as the placement side.
+                    let heading = self.placement_directions(hit.face).heading;
+                    let facing = self.placement_directions(heading).horizontal.opposite();
+                    self.damage_held(1);
+                    self.world.set_block(p, PUMPKIN_CARVED_IDLE, facing as u8);
+                    return true;
+                }
                 _ if self.open_tile_entity(p) => return true,
                 REPEATER_IDLE | REPEATER_ACTIVE => {
                     self.world
@@ -1240,6 +1255,7 @@ impl Sim {
                 310..=323 | 330..=335 | MUSHROOM_BROWN | MUSHROOM_RED => self.flower_soil(id, q),
                 SUGARCANE => self.cane_can_stay(q),
                 CACTUS => self.cactus_can_stay(q),
+                ALGAE => self.world.block(q) == AIR && self.algae_support(q),
                 874 => self.jar_has_support(q),
                 id if block_props::statue_bottom(id) == Some(true) => {
                     self.can_place_inside(q.offset(Direction::Up))
@@ -1299,7 +1315,9 @@ impl Sim {
             id &= !1;
         }
         let data = stack.meta as u8;
-        let q = if self.world.block(p) != id && self.can_place_inside(p) {
+        let q = if id == ALGAE {
+            p.offset(Direction::Up)
+        } else if self.world.block(p) != id && self.can_place_inside(p) {
             p
         } else {
             p.offset(hit.face)

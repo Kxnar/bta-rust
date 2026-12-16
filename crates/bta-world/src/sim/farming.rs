@@ -98,19 +98,39 @@ impl Sim {
         }
     }
 
+    pub(super) fn algae_support(&self, p: BlockPos) -> bool {
+        let below = p.offset(Direction::Down);
+        let soil = self.world.block(below);
+        self.world.meta(below) == 0
+            && self.registry.block_props(soil).map_or_else(
+                || water(soil),
+                |props| props.tags.iter().any(|tag| tag == "IS_WATER"),
+            )
+    }
+
+    // BlockLogicAlgae.onBonemealUsed walks horizontally over contiguous sources.
+    fn spread_algae(&mut self, origin: BlockPos) {
+        'attempt: for i in 0..128 {
+            let mut p = origin;
+            for _ in 0..i / 16 {
+                p.x += self.drop_rng.next_int_bounded(3) - 1;
+                p.z += self.drop_rng.next_int_bounded(3) - 1;
+                let below = p.offset(Direction::Down);
+                if !water(self.world.block(below)) || self.world.meta(below) != 0 {
+                    continue 'attempt;
+                }
+            }
+            if self.world.block(p) == AIR && self.drop_rng.next_float() > 0.75 {
+                self.world.set_block(p, ALGAE, 0);
+            }
+        }
+    }
+
     pub(super) fn check_plant_support(&mut self, p: BlockPos) {
         let id = self.world.block(p);
         let can_stay = match id {
             CACTUS => self.cactus_can_stay(p),
-            ALGAE => {
-                let below = p.offset(Direction::Down);
-                let soil = self.world.block(below);
-                let water = self.registry.block_props(soil).map_or_else(
-                    || water(soil),
-                    |props| props.tags.iter().any(|tag| tag == "IS_WATER"),
-                );
-                water && self.world.meta(below) == 0
-            }
+            ALGAE => self.algae_support(p),
             MUSHROOM_BROWN | MUSHROOM_RED => self.flower_soil(id, p),
             310..=323 | 330..=335 | 690..=691 => {
                 let suitable = if matches!(id, 690..=691) {
@@ -738,6 +758,76 @@ impl Sim {
         }
     }
 
+    /// ItemDye also runs for activators. None rejects the interaction, while
+    /// Some(false) handles it without consuming the meal (e.g. a blocked cactus).
+    pub(super) fn apply_bonemeal(&mut self, p: BlockPos) -> Option<bool> {
+        let id = self.world.block(p);
+        let up = p.offset(Direction::Up);
+        let applied = match id {
+            LEAVES_CHERRY_FLOWERING | LEAVES_CACAO => {
+                use crate::seasons::Season;
+                let (ripe, season) = if id == LEAVES_CHERRY_FLOWERING {
+                    (1, Season::Spring)
+                } else {
+                    (4, Season::Summer)
+                };
+                let meta = self.world.meta(p);
+                if meta >> 4 >= ripe {
+                    return None;
+                }
+                if self.seasons.season() != season {
+                    return Some(false);
+                }
+                self.world.set_block(p, id, meta & 15 | ripe << 4)
+            }
+            690 if self.world.meta(p) < 7 => self.world.set_block(p, id, 7),
+            691 if self.world.meta(p) < 5 => self.world.set_block(p, PUMPKIN, 0),
+            700 if self.world.meta(p) & 16 == 0 => {
+                self.world.set_block(p, id, self.world.meta(p) | 16)
+            }
+            ALGAE => {
+                self.spread_algae(p);
+                true
+            }
+            CACTUS | SUGARCANE => {
+                let mut q = up;
+                while self.world.block(q) == id {
+                    q = q.offset(Direction::Up);
+                }
+                let grew = self.world.block(q) == AIR && self.world.set_block(q, id, 0);
+                return Some(id == SUGARCANE || grew);
+            }
+            310..=319 => {
+                worldgen::decorator::grow_sapling(&mut self.world, p, &mut self.drop_rng);
+                true
+            }
+            DIRT | DIRT_SCORCHED => {
+                if self.world.blocks.light_block(self.world.block(up)) > 2 {
+                    return Some(false);
+                }
+                let grass = match self.world.generator.world_type {
+                    _ if id == DIRT_SCORCHED => GRASS_SCORCHED,
+                    WorldType::OverworldRetro
+                    | WorldType::OverworldIndev
+                    | WorldType::OverworldClassic => 201,
+                    _ => GRASS,
+                };
+                self.world.set_block(p, grass, 0)
+            }
+            FLOWER_YELLOW..=FLOWER_ORANGE => {
+                self.add_flower_stem(p, id);
+                self.spread_bonemeal(p, Some(id));
+                true
+            }
+            _ if self.grows_flowers(id) => {
+                self.spread_bonemeal(up, None);
+                true
+            }
+            _ => false,
+        };
+        applied.then_some(true)
+    }
+
     pub(super) fn farm_use(
         &mut self,
         p: BlockPos,
@@ -767,26 +857,7 @@ impl Sim {
                     && matches!(id, GRASS | 201 | DIRT | 210 | MUD) =>
             {
                 self.world.set_block(p, 700, u8::from(id == MUD));
-                if !self.player.creative() {
-                    let max = self.registry.item_props(s.id).map_or_else(
-                        || match s.id {
-                            16418 => 64,
-                            16419 => 128,
-                            16421 => 1536,
-                            16497 => 4608,
-                            _ => 384,
-                        },
-                        |v| v.max_damage,
-                    );
-                    let i = self.inventory.active_slot_index();
-                    let slot = &mut self.inventory.slots[i];
-                    if let Some(tool) = slot {
-                        tool.meta = tool.meta.saturating_add(1);
-                        if i32::from(tool.meta) > max {
-                            *slot = None;
-                        }
-                    }
-                }
+                self.damage_held(1);
                 if matches!(id, GRASS | 201) && self.drop_rng.next_int_bounded(5) == 0 {
                     self.drop_stack(ItemStack::new(16423, 1), effects::center(up), DVec3::ZERO);
                 }
@@ -804,66 +875,10 @@ impl Sim {
                         .world
                         .set_block(target, if s.id == SEEDS_WHEAT { 690 } else { 691 }, 0)
             }
-            DYE if s.meta == 15 => match id {
-                LEAVES_CHERRY_FLOWERING | LEAVES_CACAO => {
-                    use crate::seasons::Season;
-                    let (ripe, season) = if id == LEAVES_CHERRY_FLOWERING {
-                        (1, Season::Spring)
-                    } else {
-                        (4, Season::Summer)
-                    };
-                    let meta = self.world.meta(p);
-                    if meta >> 4 >= ripe {
-                        return false;
-                    }
-                    if self.seasons.season() == season {
-                        self.world.set_block(p, id, meta & 15 | ripe << 4);
-                        if !self.player.creative() {
-                            self.inventory.take_one();
-                        }
-                    }
-                    return true;
-                }
-                690 if self.world.meta(p) < 7 => self.world.set_block(p, id, 7),
-                691 if self.world.meta(p) < 5 => self.world.set_block(p, PUMPKIN, 0),
-                700 if self.world.meta(p) & 16 == 0 => {
-                    self.world.set_block(p, id, self.world.meta(p) | 16)
-                }
-                CACTUS | SUGARCANE => {
-                    let mut q = up;
-                    while self.world.block(q) == id {
-                        q = q.offset(Direction::Up);
-                    }
-                    let grew = self.world.block(q) == AIR && self.world.set_block(q, id, 0);
-                    id == SUGARCANE || grew
-                }
-                310..=319 => {
-                    worldgen::decorator::grow_sapling(&mut self.world, p, &mut self.drop_rng);
-                    true
-                }
-                DIRT | DIRT_SCORCHED => {
-                    if self.world.blocks.light_block(self.world.block(up)) > 2 {
-                        return true;
-                    }
-                    let grass = match self.world.generator.world_type {
-                        _ if id == DIRT_SCORCHED => GRASS_SCORCHED,
-                        WorldType::OverworldRetro
-                        | WorldType::OverworldIndev
-                        | WorldType::OverworldClassic => 201,
-                        _ => GRASS,
-                    };
-                    self.world.set_block(p, grass, 0)
-                }
-                FLOWER_YELLOW..=FLOWER_ORANGE => {
-                    self.add_flower_stem(p, id);
-                    self.spread_bonemeal(p, Some(id));
-                    true
-                }
-                _ if self.grows_flowers(id) => {
-                    self.spread_bonemeal(up, None);
-                    true
-                }
-                _ => false,
+            DYE if s.meta == 15 => match self.apply_bonemeal(p) {
+                Some(true) => true,
+                Some(false) => return true,
+                None => return false,
             },
             _ => false,
         };
@@ -1348,6 +1363,130 @@ mod plant_tests {
 
     fn season(sim: &mut Sim, season: crate::seasons::Season) {
         sim.seasons = crate::seasons::SeasonState::fixed(0, season);
+    }
+
+    #[test]
+    fn algae_targets_sources_and_spreads_only_across_water() {
+        let mut sim = scene();
+        sim.world.blocks.palette.push(ALGAE);
+        sim.player.position = DVec3::new(8.5, 40., 5.5);
+        sim.player.pitch = 30.;
+        sim.world.set_block(offset(SOIL, 0, 0, -3), STONE, 0);
+        for x in -3..=3 {
+            for z in 0..=3 {
+                sim.world
+                    .set_block(offset(SOIL, x, 0, z), FLUID_WATER_STILL, 0);
+            }
+        }
+        sim.inventory.slots[0] = Some(ItemStack::new(ALGAE, 2));
+        assert_eq!(sim.target().unwrap().pos, SOIL);
+        sim.step(InputFrame {
+            use_pressed: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(sim.world.block(PLANT), ALGAE);
+        assert_eq!(sim.inventory.held(), Some(ItemStack::new(ALGAE, 1)));
+        sim.world.set_block(offset(PLANT, 1, 0, 0), STONE, 0);
+        sim.world
+            .set_block(offset(SOIL, -1, 0, 0), FLUID_WATER_FLOWING, 1);
+        sim.world
+            .set_block(offset(SOIL, 0, 0, -2), FLUID_WATER_STILL, 0);
+        sim.inventory.slots[0] = Some(ItemStack::with_meta(DYE, 1, 15));
+        sim.drop_rng = JavaRandom::new(42);
+        assert!(sim.farm_use(PLANT, Direction::Up, &mut Vec::new()));
+        assert_eq!(sim.inventory.held(), None);
+        assert_eq!(sim.world.block(offset(PLANT, 1, 0, 0)), STONE);
+        assert_eq!(sim.world.block(offset(PLANT, -1, 0, 0)), AIR);
+        assert_eq!(sim.world.block(offset(PLANT, 0, 0, -2)), AIR);
+        assert!(
+            (-3..=3).any(|x| (1..=3).any(|z| sim.world.block(offset(PLANT, x, 0, z)) == ALGAE))
+        );
+    }
+
+    #[test]
+    fn vegetation_harvest_requires_shears_or_gold() {
+        let sim = scene();
+        for id in [ALGAE, SPINIFEX, TALLGRASS, TALLGRASS_FERN, DEADBUSH] {
+            for tool in [16487, 16528, TOOL_SHOVEL_GOLD] {
+                let held = Some(ItemStack::new(tool, 1));
+                assert_eq!(
+                    inventory::harvest_drop(&sim.registry, id, 0, held, &mut JavaRandom::new(0)),
+                    Some(ItemStack::new(id, 1))
+                );
+            }
+            for count in 0..3 {
+                let mut rng = rolls(&[(3, count)]);
+                let drop = inventory::harvest_drop(&sim.registry, id, 0, None, &mut rng);
+                assert_eq!(
+                    drop,
+                    (id == DEADBUSH && count > 0).then(|| ItemStack::new(16408, count as u16))
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pumpkin_growth_bounds_and_carving() {
+        let mut sim = scene();
+        for age in 0..=4 {
+            sim.world.set_block(PLANT, 691, age);
+            let bounds = physics::selection_bounds_at(&sim.world, PLANT, 691, age);
+            let size = f64::from(age + 3) / 8.;
+            assert_eq!(bounds.max_y - bounds.min_y, size);
+            assert_eq!(bounds.max_x - bounds.min_x, size);
+        }
+        sim.player.position = DVec3::new(8.5, 39., 5.5);
+        sim.player.yaw = 0.;
+        sim.player.pitch = 0.;
+        sim.world.set_block(offset(SOIL, 0, -1, -3), STONE, 0);
+        for sword in [16395, 16396, 16400, 16404, 16411, 16493] {
+            sim.inventory.slots[0] = Some(ItemStack::new(sword, 1));
+            sim.world.set_block(PLANT, PUMPKIN, Direction::East as u8);
+            sim.step(InputFrame {
+                use_pressed: true,
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!(sim.world.block(PLANT), PUMPKIN_CARVED_IDLE);
+            assert_eq!(sim.world.meta(PLANT), Direction::North as u8);
+            assert_eq!(sim.inventory.held().unwrap().meta, 1);
+        }
+    }
+
+    #[test]
+    fn hoe_to_harvest() {
+        let mut sim = scene();
+        let mut events = vec![];
+        for hoe in [16418, 16419, 16420, 16421, 16422, 16497] {
+            for soil in [GRASS, 201, DIRT, 210, MUD] {
+                sim.inventory.slots[0] = Some(ItemStack::new(hoe, 1));
+                sim.world.set_block(SOIL, soil, 0);
+                assert!(!sim.farm_use(SOIL, Direction::Down, &mut events));
+                sim.world.set_block(PLANT, LAYER_SNOW, 0);
+                assert!(!sim.farm_use(SOIL, Direction::Up, &mut events));
+                sim.world.set_block(PLANT, AIR, 0);
+                assert!(sim.farm_use(SOIL, Direction::Up, &mut events));
+                assert_eq!(sim.world.block(SOIL), 700);
+                assert_eq!(sim.world.meta(SOIL), u8::from(soil == MUD));
+                assert_eq!(sim.inventory.held().unwrap().meta, 1);
+            }
+        }
+        for (seed, crop, ripe, age) in [(SEEDS_WHEAT, 690, 690, 7), (16530, 691, PUMPKIN, 0)] {
+            sim.world.set_block(PLANT, AIR, 0);
+            sim.world.set_block(SOIL, 700, 1);
+            sim.inventory.slots[0] = Some(ItemStack::new(seed, 1));
+            assert!(sim.farm_use(SOIL, Direction::Up, &mut events));
+            assert_eq!(sim.world.block(PLANT), crop);
+            assert!(sim.inventory.held().is_none());
+            sim.inventory.slots[0] = Some(ItemStack::with_meta(DYE, 2, 15));
+            assert!(sim.farm_use(SOIL, Direction::Up, &mut events));
+            assert!(sim.farm_use(PLANT, Direction::Up, &mut events));
+            assert_eq!((sim.world.block(PLANT), sim.world.meta(PLANT)), (ripe, age));
+            sim.check_farmland_cover(SOIL);
+            assert_eq!((sim.world.block(SOIL), sim.world.meta(SOIL)), (700, 17));
+            assert!(sim.inventory.held().is_none());
+        }
     }
 
     /// SEASON-01: grass grows plants in Spring and Winter kills natural ones.
