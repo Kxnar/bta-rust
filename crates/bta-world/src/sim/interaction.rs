@@ -1476,7 +1476,7 @@ impl Sim {
             REPEATER_IDLE | REPEATER_ACTIVE => (rotation + 2) & 3,
             290..=300 => 1,
             310..=323 | MUSHROOM_BROWN | MUSHROOM_RED => 128,
-            330..=335 => data | 128,
+            330..=335 | 1030 | 1031 | 1060 | 1061 => data | 128,
             id if redstone::plate(id) => (hit.face.opposite() as u8) << 1 | data & 0xf0,
             680..=683 => rotation | (data & 0xf0),
             660..=663 | 670..=671 => dirs.horizontal.opposite() as u8,

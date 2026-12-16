@@ -131,11 +131,57 @@ fn live_catalog_pick_and_stack() {
             _ => panic!("{line}"),
         }
     }
-    assert_eq!(used_items.len(), 192);
+    assert_eq!(used_items.len(), 646);
     assert_eq!(items.len(), 647);
     assert_eq!(items, reg.items.iter().map(|i| i.id).collect());
     assert_eq!(notes.len(), 455);
     assert_eq!(notes, reg.blocks.iter().map(|b| b.id).collect());
     assert_eq!(blocks.len(), 455 * 6);
+    survival_pickup(reg);
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+fn survival_pickup(reg: std::sync::Arc<RegistryBundle>) {
+    use bta_world::entities::EntityKind;
+    use glam::DVec3;
+    let mut stacks: Vec<_> = reg.items.iter().map(|i| ItemStack::new(i.id, 1)).collect();
+    stacks.extend(
+        reg.creative_catalog
+            .iter()
+            .flatten()
+            .map(ItemStack::from_creative_entry),
+    );
+    println!("{} pickup cases", stacks.len());
+    let mut sim = Sim::with_registry(World::new(887, WorldType::Empty), reg).unwrap();
+    sim.execute_command("/gamerule doMobSpawning false");
+    sim.player.position = DVec3::new(8.5, 10., 8.5);
+    sim.player.set_creative(false);
+    sim.world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+    sim.world
+        .set_block(BlockPos { x: 8, y: 9, z: 8 }, ids::STONE, 0);
+    for stack in stacks {
+        sim.inventory.slots.fill(None);
+        sim.entities
+            .spawn(EntityKind::Dropped(stack), sim.player.position, DVec3::ZERO);
+        for _ in 0..10 {
+            sim.step(InputFrame::default()).unwrap();
+        }
+        assert!(sim.inventory.slots.iter().all(Option::is_none), "{stack:?}");
+        sim.step(InputFrame::default()).unwrap();
+        assert_eq!(
+            sim.inventory
+                .slots
+                .iter()
+                .flatten()
+                .copied()
+                .collect::<Vec<_>>(),
+            [stack],
+            "{stack:?}"
+        );
+        assert!(
+            !sim.entities
+                .render_states()
+                .any(|e| matches!(e.kind, EntityKind::Dropped(_)))
+        );
+    }
 }

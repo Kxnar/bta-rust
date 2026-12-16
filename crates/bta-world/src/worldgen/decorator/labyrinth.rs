@@ -289,3 +289,27 @@ impl Labyrinth<'_, '_> {
         self.extend(p - IVec3::Y * (depth - 2));
     }
 }
+
+#[cfg(test)]
+pub(super) fn test_dungeon(c: &mut Area, r: &mut JavaRandom, p: IVec3) {
+    Labyrinth {
+        c,
+        r,
+        palette: Palette {
+            wall: 10,
+            moss: 11,
+            brick: 121,
+            aged_brick: 122,
+            slab: 144,
+            plate: 492,
+        },
+        size: 0,
+        dungeons: 0,
+        library: false,
+        treasure: false,
+        cold: false,
+        last: None,
+        platform: None,
+    }
+    .dungeon(p, true);
+}

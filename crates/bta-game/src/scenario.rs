@@ -714,7 +714,14 @@ mod tests {
             drop(sim);
             sim = open_sim(&save, Some(&registry))?;
             for (expected, actual) in before.iter().zip(sim.inventory.slots) {
-                assert_eq!(*expected, actual);
+                // ItemStack.readFromNBT migrates even current-version legacy chests.
+                let expected = expected.map(|mut stack| {
+                    if matches!(stack.id, 680 | 681) {
+                        stack.id += 2;
+                    }
+                    stack
+                });
+                assert_eq!(expected, actual);
             }
         }
         println!("Reopened {} catalog stacks", stacks.len());

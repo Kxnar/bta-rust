@@ -74,10 +74,13 @@ def scenario():
             count = item["max_stack_size"]
             steps.append(command(f"/give {item['namespace_id']} {count}", f"Added {count} items"))
         steps.append("save_and_reopen")
+        # Legacy chest items migrate to their current counterparts on read.
+        totals = {}
         for item in batch:
-            steps.append({"assert": {"inventory_contains": {
-                "item_id": item["id"], "min_count": item["max_stack_size"],
-            }}})
+            saved_id = {680: 682, 681: 683}.get(item["id"], item["id"])
+            totals[saved_id] = totals.get(saved_id, 0) + item["max_stack_size"]
+        for item_id, count in totals.items():
+            steps.append({"assert": {"inventory_contains": {"item_id": item_id, "min_count": count}}})
     return {
         "name": "creative_catalog_placement",
         "world": {"kind": "flat", "seed": 2},
