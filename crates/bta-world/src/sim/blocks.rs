@@ -982,6 +982,30 @@ impl Sim {
             return;
         }
         let neighbor = pos.offset(Direction::ALL[self.drop_rng.next_int_bounded(6) as usize]);
+        self.try_moss_conversion(neighbor);
+    }
+
+    pub(super) fn bonemeal_moss(&mut self, pos: BlockPos) -> bool {
+        let mut faces = Direction::ALL;
+        if !faces
+            .iter()
+            .any(|&face| self.world.block(pos.offset(face)) == AIR)
+        {
+            return false;
+        }
+        // BlockLogicMoss.onBonemealUsed samples without replacement and
+        // stops drawing from World.rand on the first successful conversion.
+        for i in 0..faces.len() {
+            let j = i + self.drop_rng.next_int_bounded((faces.len() - i) as i32) as usize;
+            faces.swap(i, j);
+            if self.try_moss_conversion(pos.offset(faces[i])) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn try_moss_conversion(&mut self, neighbor: BlockPos) -> bool {
         let darkness = self.sky_darkness(0.0);
         if !self.world.contains(neighbor)
             || Direction::ALL.into_iter().any(|face| {
@@ -993,7 +1017,7 @@ impl Sim {
                     || light >> 4 > darkness
             })
         {
-            return;
+            return false;
         }
         let moss = match self.world.block(neighbor) {
             1..=4 => 239 + self.world.block(neighbor),
@@ -1001,9 +1025,9 @@ impl Sim {
             12..=14 => 4 + self.world.block(neighbor),
             121 => 122,
             LOG_OAK => 285,
-            _ => return,
+            _ => return false,
         };
-        self.world.set_block(neighbor, moss, 0);
+        self.world.set_block(neighbor, moss, 0)
     }
 
     fn mud_near(&self, pos: BlockPos, range: i32, matches: impl Fn(u16, u8) -> bool) -> bool {

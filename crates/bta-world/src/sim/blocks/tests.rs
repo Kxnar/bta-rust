@@ -1299,6 +1299,31 @@ fn layers_moss_ladders_ropes_doors_and_gates() {
         sim.drop_rng = bta_core::rng::JavaRandom::new(0);
         sim.spread_moss(pos);
         assert_eq!(sim.world.block(target), 240);
+
+        // Moss takes priority over the generic GROWS_FLOWERS dye handler.
+        sim.inventory.slots[0] = Some(ItemStack::with_meta(DYE, 10, 15));
+        for (base, moss) in [
+            (STONE, 240),
+            (BASALT, 241),
+            (LIMESTONE, 242),
+            (GRANITE, 243),
+            (10, 11),
+            (12, 16),
+            (13, 17),
+            (14, 18),
+            (121, 122),
+            (LOG_OAK, 285),
+        ] {
+            sim.world.set_block(target, base, 0);
+            use_on(&mut sim, pos, Direction::Up);
+            assert_eq!(sim.world.block(target), moss);
+            assert_eq!(sim.world.block(pos.offset(Direction::Up)), AIR);
+        }
+        assert_eq!(sim.inventory.held(), None);
+        sim.world.set_block(target, STONE, 0);
+        sim.world.set_block(light, TORCH_COAL, 5);
+        assert!(!sim.bonemeal_moss(pos));
+        assert_eq!(sim.world.block(target), STONE);
     }
     {
         let (mut sim, top) = fixture();
@@ -2009,6 +2034,39 @@ fn block_hazards_spawners_and_machine_breaks() {
 
 #[test]
 fn pistons_statues_and_placement_modes() {
+    // All 8.0.1 slab and stair families can be mounted upside down.
+    // Harvesting strips the orientation, retaining painted oak's high nibble.
+    {
+        let (mut sim, pos) = fixture();
+        let ceiling = pos.offset(Direction::Up);
+        sim.world.set_block(ceiling, STONE, 0);
+        for id in 140..=1091 {
+            let (mask, upper) = match id {
+                140..=159 | 805..=807 | 998..=1009 | 1035..=1037 | 1071 | 1087 | 1090 => (3, 2),
+                160..=177 | 808..=809 | 1038..=1039 | 1048..=1055 | 1088 | 1091 => (8, 8),
+                _ => continue,
+            };
+            sim.world.blocks.palette.push(id);
+            sim.world.set_block(pos, AIR, 0);
+            let color = if matches!(id, 154 | 171) { 0xa0 } else { 0 };
+            let stack = ItemStack::with_meta(id, 1, color);
+            sim.inventory.slots[0] = Some(stack);
+            use_on(&mut sim, ceiling, Direction::Down);
+            assert_eq!(sim.world.block(pos), id);
+            let meta = sim.world.meta(pos);
+            assert_eq!(meta & mask, upper, "block {id}");
+            assert_eq!(
+                crate::inventory::harvest_drop(
+                    &sim.registry,
+                    id,
+                    meta,
+                    Some(ItemStack::new(TOOL_PICKAXE_IRON, 1)),
+                    &mut sim.drop_rng
+                ),
+                Some(stack)
+            );
+        }
+    }
     // ItemBed stores the opposite heading's legacy index. Rotatable machines
     // store the opposite heading's Direction.id instead.
     for (yaw, heading, bed, front) in [

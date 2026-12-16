@@ -934,8 +934,8 @@ fn fallback_harvestable(block: u16, tool: Option<Tool>) -> bool {
     }
     let level = match block {
         crate::ids::OBSIDIAN => 3,
-        360..=363 | 380..=383 => 1,
-        370..=373 | 390..=393 | 400..=403 | 410..=413 => 2,
+        360..=363 | 380..=383 | 431 | 433 => 1,
+        370..=373 | 390..=393 | 400..=403 | 410..=413 | 420..=422 | 432 | 434..=435 | 437 => 2,
         _ => 0,
     };
     tool.is_some_and(|t| t.kind == ToolKind::Pickaxe && t.level >= level)

@@ -5,6 +5,7 @@ use std::sync::OnceLock;
 #[derive(Default, Clone, Copy)]
 pub(crate) struct MobContacts {
     pub cactus: bool,
+    pub cobweb: bool,
     pub spikes: bool,
     pub burning: bool,
     pub hot_surface: bool,
@@ -29,6 +30,7 @@ pub(crate) fn mob_contacts(world: &World, body: Aabb) -> MobContacts {
                 let pos = BlockPos { x, y, z };
                 match world.block(pos) {
                     crate::ids::CACTUS => contacts.cactus = true,
+                    crate::ids::COBWEB => contacts.cobweb = true,
                     crate::ids::MAGMA | crate::ids::BRIMTHAW => contacts.hot_surface = true,
                     550 if world.meta(pos) & 1 == 0 => contacts.spikes = true,
                     crate::ids::FIRE | 633 | 634 => {

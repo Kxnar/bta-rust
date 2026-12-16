@@ -639,6 +639,10 @@ impl<K> Entity<K> {
     pub(super) fn block_effects(&mut self, world: &World, moved: Aabb, wet: bool) {
         self.contacts = crate::physics::mob_contacts(world, moved);
         self.stuck_in_spikes |= self.contacts.spikes;
+        if self.contacts.cobweb {
+            self.stuck_in_cobweb = true;
+            self.fall_distance = 0.;
+        }
         if self.contacts.burning {
             if !wet {
                 self.fire += 1;
@@ -845,6 +849,23 @@ mod tests {
             assert_eq!(health(&mobs, clear), 10);
         }
         {
+            let mut world = flat();
+            world.set_block(BlockPos { x: 8, y: 12, z: 8 }, crate::ids::COBWEB, 0);
+            let mut mobs = Entities::default();
+            spawn(&mut mobs, MobSpecies::Cow, DVec3::new(8.5, 11.5, 8.5));
+            let e = &mut mobs.list[0];
+            e.fall_distance = 12.;
+            e.entity_move_effects(&world, e.bounds(), -1.);
+            assert_eq!(e.fall_distance, 0.);
+            world.set_block(BlockPos { x: 8, y: 12, z: 8 }, crate::ids::AIR, 0);
+            e.velocity = DVec3::new(0.4, -1., -0.4);
+            let start = e.state.position;
+            e.advance(&world, e.bounds(), true, false);
+            assert_eq!(e.state.position, start + DVec3::new(0.1, -0.05, -0.1));
+            assert_eq!(e.velocity.x, 0.);
+            assert!(!e.stuck_in_cobweb);
+        }
+        {
             for (id, meta, expected, fire, trapped) in [
                 (550, 0, [10, 10, 8, 8, 6], -1, true),
                 (550, 1, [10; 5], -1, false),
@@ -865,7 +886,7 @@ mod tests {
                 for t in 1..=20 {
                     mobs.living_tick(&world, &env(0, Weather::Clear));
                     let e = &mut mobs.list[0];
-                    let _ = e.spike_motion();
+                    let _ = e.trapped_motion();
                     e.entity_move_effects(&world, e.bounds(), 0.);
                     mobs.mob_feedback(&world, &RegistryBundle::default(), &mut Vec::new());
                     if let Some(index) = [1, 9, 10, 19, 20].iter().position(|&tick| tick == t) {
@@ -881,7 +902,7 @@ mod tests {
                 if trapped {
                     let e = &mut mobs.list[0];
                     e.velocity = DVec3::new(0.4, 0.1, -0.4);
-                    assert_eq!(e.spike_motion(), DVec3::new(0.1, 0.1, -0.1));
+                    assert_eq!(e.trapped_motion(), DVec3::new(0.1, 0.1, -0.1));
                     assert_eq!(e.velocity, DVec3::ZERO);
                 }
             }

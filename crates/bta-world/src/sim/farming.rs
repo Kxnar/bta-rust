@@ -819,6 +819,7 @@ impl Sim {
                 self.spread_bonemeal(p, Some(id));
                 true
             }
+            240..=243 if self.bonemeal_moss(p) => true,
             _ if self.grows_flowers(id) => {
                 self.spread_bonemeal(up, None);
                 true

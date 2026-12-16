@@ -253,6 +253,7 @@ struct Entity<K = EntityKind> {
     pending_fall: i32,
     contacts: crate::physics::MobContacts,
     stuck_in_spikes: bool,
+    stuck_in_cobweb: bool,
     /// `random.fizz` from a burning mob that `Entity.move` put out this tick.
     pending_fizz: Option<f32>,
     /// `EntityItemHoming.homingTicks` for a drop flying to the player.
@@ -915,13 +916,18 @@ impl ExposureClock {
 }
 
 impl<K> Entity<K> {
-    fn spike_motion(&mut self) -> DVec3 {
-        if std::mem::take(&mut self.stuck_in_spikes) {
-            // Entity.move scales horizontal displacement and clears stored velocity.
-            std::mem::take(&mut self.velocity) * DVec3::new(0.25, 1., 0.25)
-        } else {
-            self.velocity
+    fn trapped_motion(&mut self) -> DVec3 {
+        // Entity.move applies both contacts to displacement before collision.
+        let mut delta = self.velocity;
+        if std::mem::take(&mut self.stuck_in_cobweb) {
+            delta *= DVec3::new(0.25, 0.05, 0.25);
+            self.velocity = DVec3::ZERO;
         }
+        if std::mem::take(&mut self.stuck_in_spikes) {
+            delta *= DVec3::new(0.25, 1., 0.25);
+            self.velocity = DVec3::ZERO;
+        }
+        delta
     }
 
     fn new(id: u64, kind: K, position: DVec3, velocity: DVec3) -> Self {
@@ -995,6 +1001,7 @@ impl<K> Entity<K> {
             pending_fall: 0,
             contacts: Default::default(),
             stuck_in_spikes: false,
+            stuck_in_cobweb: false,
             pending_fizz: None,
             homing: None,
             idle: 0,
@@ -1114,17 +1121,17 @@ impl<K> Entity<K> {
             self.fall_distance = 0.;
             self.velocity.y = self.velocity.y.max(-0.25);
         }
-        let pre_vel = self.spike_motion();
         let old_y = self.state.position.y;
         if self.homing.is_some_and(|t| t > 10) {
             // Entity.move with noPhysics.
             self.state.position += self.velocity;
             return;
         }
+        let pre_vel = self.trapped_motion();
         let m = if mob {
             move_body(world, body, pre_vel, self.grounded && !wet, 0.5)
         } else {
-            crate::physics::move_dropped_item(world, body, self.velocity, self.grounded && !wet)
+            crate::physics::move_dropped_item(world, body, pre_vel, self.grounded && !wet)
         };
         let horiz_collided = m.delta.x != pre_vel.x || m.delta.z != pre_vel.z;
         self.horizontal_collision = horiz_collided;

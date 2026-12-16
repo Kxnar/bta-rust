@@ -404,19 +404,46 @@ fn mining_tools_drops_and_progress() {
             drop(STONE, wood, &mut rng),
             Some(ItemStack::new(COBBLE_STONE, 1))
         );
-        assert_eq!(drop(ORE_DIAMOND_STONE, wood, &mut rng), None);
-        assert_eq!(
-            drop(ORE_DIAMOND_STONE, iron, &mut rng),
-            Some(ItemStack::new(DIAMOND, 1))
-        );
-        assert_eq!(
-            drop(ORE_COAL_STONE, wood, &mut rng),
-            Some(ItemStack::new(COAL, 1))
-        );
-        assert_eq!(
-            drop(ORE_IRON_STONE, iron, &mut rng),
-            Some(ItemStack::new(ORE_RAW_IRON, 1))
-        );
+        let stone = Some(ItemStack::new(TOOL_PICKAXE_STONE, 1));
+        let gold = Some(ItemStack::new(TOOL_PICKAXE_GOLD, 1));
+        // Wiki ore and mineral pages, with the pinned 8.0.1 mining levels.
+        // Permafrost ores have no level override, unlike the other four hosts.
+        for host in 0..5 {
+            for (ore, item, level) in [
+                (350, COAL, 0),
+                (360, ORE_RAW_IRON, 1),
+                (370, ORE_RAW_GOLD, 2),
+                (380, DYE, 1),
+                (390, DUST_REDSTONE, 2),
+                (400, DUST_REDSTONE, 2),
+                (410, DIAMOND, 2),
+            ] {
+                let id = ore + host;
+                assert_eq!(drop(id, hand, &mut rng), None);
+                assert_eq!(drop(id, wood, &mut rng).is_some(), host == 4 || level == 0);
+                assert_eq!(drop(id, stone, &mut rng).is_some(), host == 4 || level <= 1);
+                let stack = drop(id, iron, &mut rng).unwrap();
+                assert_eq!(stack.id, item);
+                match item {
+                    DYE => assert!(stack.meta == 4 && (4..=8).contains(&stack.count)),
+                    DUST_REDSTONE => assert!((4..=5).contains(&stack.count)),
+                    _ => assert_eq!(stack.count, 1),
+                }
+                let normal = if ore == 400 { id - 10 } else { id };
+                assert_eq!(drop(id, gold, &mut rng), Some(ItemStack::new(normal, 1)));
+            }
+        }
+        for id in [420, 421, 422, 431, 432, 433, 434, 435, 437] {
+            assert_eq!(drop(id, wood, &mut rng), None);
+            assert_eq!(drop(id, stone, &mut rng).is_some(), matches!(id, 431 | 433));
+            let item = if id <= 422 { 16488 } else { id };
+            assert_eq!(drop(id, iron, &mut rng), Some(ItemStack::new(item, 1)));
+            assert_eq!(drop(id, gold, &mut rng), Some(ItemStack::new(id, 1)));
+        }
+        for (block, item) in [(BLOCK_CLAY, 16465), (GLOWSTONE, 16476)] {
+            assert_eq!(drop(block, iron, &mut rng), Some(ItemStack::new(item, 4)));
+            assert_eq!(drop(block, gold, &mut rng), Some(ItemStack::new(block, 1)));
+        }
         assert_eq!(drop(GRASS, hand, &mut rng), Some(ItemStack::new(DIRT, 1)));
         assert_eq!(drop(GLASS, iron, &mut rng), None);
     }

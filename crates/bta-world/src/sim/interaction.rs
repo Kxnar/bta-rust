@@ -1344,6 +1344,7 @@ impl Sim {
             if !self.placement_blocked(target, id, data | 1)
                 && self.world.set_block(target, id, data | 1)
             {
+                self.item_used(stack.id);
                 if !self.player.creative() {
                     self.inventory.take_one();
                 }
