@@ -262,6 +262,9 @@ impl World {
         }
         self.triggers.retain(|p| !removed.contains(&p.chunk()));
         self.furnaces.retain(|p| !removed.contains(&p.chunk()));
+        self.jar_ticks.retain(|p, _| !removed.contains(&p.chunk()));
+        self.spawner_yaw
+            .retain(|p, _| !removed.contains(&p.chunk()));
         self.vents.retain(|p| !removed.contains(&p.chunk()));
         self.changed.retain(|p| !removed.contains(&p.chunk()));
         for p in bordering {
@@ -774,6 +777,7 @@ impl World {
                                 | "Furnace"
                                 | "minecraft:furnace_blast"
                                 | "minecraft:trommel"
+                                | "minecraft:jar_butterfly"
                                 | "minecraft:mob_spawner"
                                 | "MobSpawner"
                                 | "minecraft:basket"
@@ -786,7 +790,7 @@ impl World {
                         && (0..256).contains(&b.y)
                         && matches!(
                             local.block((b.x & 15) as usize, b.y as usize, (b.z & 15) as usize),
-                            523 | 660..=663 | 670..=671 | 640 | 900
+                            523 | 660..=663 | 670..=671 | 640 | 900 | 920..=923
                         )
                 }),
         );
@@ -874,10 +878,7 @@ impl World {
                     .or_default()
                     .push(c.snapshot(residents));
             }
-            for (region, chunks) in regions {
-                storage.enqueue_region_chunks(region, chunks)?;
-            }
-            return Ok(());
+            return storage.enqueue_regions_chunks(regions);
         }
         let compressed: Vec<(i32, i32, Vec<u8>)> = if to_save.len() == 1 {
             let (c, residents) = to_save[0];
@@ -931,12 +932,14 @@ impl World {
             .filter(|(_, c)| c.dirty)
             .map(|(&p, _)| p)
             .collect();
-        batch.sort_unstable();
-        if let Some(cursor) = self.save_cursor {
-            let split = batch.partition_point(|&p| p <= cursor);
-            batch.rotate_left(split);
+        if limit < usize::MAX {
+            batch.sort_unstable();
+            if let Some(cursor) = self.save_cursor {
+                let split = batch.partition_point(|&p| p <= cursor);
+                batch.rotate_left(split);
+            }
+            batch.truncate(limit);
         }
-        batch.truncate(limit);
         if batch.is_empty() {
             if !async_write {
                 self.storage()?.flush_async()?;
@@ -957,10 +960,16 @@ impl World {
                 c.dirty = false;
             }
         }
-        self.save_cursor = batch.last().copied();
-        Ok(batch.len() < limit)
+        if limit < usize::MAX {
+            self.save_cursor = batch.last().copied();
+            Ok(batch.len() < limit)
+        } else {
+            self.save_cursor = None;
+            // Report unfinished on the enqueue tick so callers poll async completion.
+            Ok(!async_write)
+        }
     }
-    pub fn save_dirty_chunks(&mut self) -> io::Result<()> {
+    pub(crate) fn save_dirty_chunks_without_metadata(&mut self) -> io::Result<()> {
         self.requeue_failed_saves();
         while !self.population_spill.is_empty() {
             let waiting: Vec<_> = self.population_spill.keys().copied().collect();
@@ -972,11 +981,14 @@ impl World {
         }
         let storage = self.storage()?;
         storage.flush_pending_chunks()?;
-        storage.save_metadata()?;
         for c in self.chunks.values_mut() {
             c.dirty = false;
         }
         Ok(())
+    }
+    pub fn save_dirty_chunks(&mut self) -> io::Result<()> {
+        self.save_dirty_chunks_without_metadata()?;
+        self.storage()?.save_metadata()
     }
 }
 

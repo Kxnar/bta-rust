@@ -760,7 +760,7 @@ fn generated_chest_positions_facing_and_slots() {
         for x in 2..=14 {
             for z in 2..=14 {
                 for y in 26..=37 {
-                    if lab || !(x >= 11 && x <= 12 && z == 8 && (32..=33).contains(&y)) {
+                    if lab || !((11..=12).contains(&x) && z == 8 && (32..=33).contains(&y)) {
                         area.write(IVec3::new(x, y, z), STONE, 0);
                     }
                 }

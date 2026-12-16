@@ -127,7 +127,6 @@ pub(crate) fn render(
     partial: f32,
     open_chest: Option<BlockPos>,
 ) -> Vec<TileEntityRender> {
-    let t = sim.ticks as f32 + partial;
     let mut wind = None;
     let world = (
         std::ptr::from_ref(sim) as usize,
@@ -140,6 +139,44 @@ pub(crate) fn render(
         .tile_entity_tags()
         .filter_map(|(pos, tag)| {
             let id = sim.world.block(pos);
+            if id == 523 {
+                let block = u16::try_from(tag.get_int("blockId")?).ok()?;
+                if block == 523 || block == 0 || block >= 16384 {
+                    return None;
+                }
+                let meta = tag.get_int("blockData")? as u8;
+                let dir = bta_world::Direction::ALL.get(tag.get_int("facing")? as usize)?;
+                let (x, y, z) = dir.normal();
+                let extending = tag.get_byte("extending") == Some(1);
+                // TileEntityMovingPistonBlock.progressSigned uses thirds for rendering.
+                let age = tag.get_int("lifetime").unwrap_or(0) as f32;
+                let progress = age * (1. / 3.) + partial.min(1.) * (1. / 3.);
+                if progress >= 1. {
+                    return None;
+                }
+                let distance = if extending {
+                    progress - 1.
+                } else {
+                    1. - progress
+                };
+                // A retracting source leaves the extended bit on the placeholder.
+                let source =
+                    !extending && matches!(block, 520 | 521 | 524) && sim.world.meta(pos) & 64 != 0;
+                return Some(TileEntityRender {
+                    pos,
+                    kind: TileEntityKind::MovingBlock {
+                        block: if source { 522 } else { block },
+                        meta,
+                        offset: [x, y, z].map(|n| n as f32 * distance),
+                        half_head: if source {
+                            progress >= 0.5
+                        } else {
+                            matches!(block, 522 | 525) && progress < 0.5
+                        },
+                        retracting_base: source.then_some(block),
+                    },
+                });
+            }
             if id == bta_world::ids::BASKET {
                 let level = bta_world::containers::basket_fill_level(tag, &sim.world.blocks);
                 return (level > 0).then_some(TileEntityRender {
@@ -148,6 +185,7 @@ pub(crate) fn render(
                 });
             }
             if !is_sign(id)
+                && !matches!(id, 920..=923)
                 && id != MOB_SPAWNER
                 && !CHEST_IDS.contains(&id)
                 && !is_statue(id)
@@ -173,15 +211,22 @@ pub(crate) fn render(
                     wall: matches!(id, SIGN_WALL | SIGN_WALL_PAINTED),
                     rotation: meta & 15,
                 },
+                Container::JarButterfly { color } if matches!(id, 920..=923) => {
+                    let (y, yaw, flap) = sim.world.jar_pose(pos, partial);
+                    TileEntityKind::JarButterfly {
+                        color,
+                        y,
+                        yaw,
+                        flap,
+                    }
+                }
                 Container::MobSpawner { entity_id, .. } if id == MOB_SPAWNER => {
                     if entity_id.is_empty() || entity_id.eq_ignore_ascii_case("none") {
                         return None;
                     }
-                    // TileEntityMobSpawner.yaw advances 1000/(delay+200) deg/tick; the
-                    // renderer adds its own spin, so feed a steady per-tick rotation.
                     TileEntityKind::MobSpawner {
                         mob: spawner_model(&entity_id).to_string(),
-                        rotation: (t * 10.0).rem_euclid(360.0),
+                        rotation: sim.world.spawner_rotation(pos, partial),
                     }
                 }
                 Container::Chest(_) if CHEST_IDS.contains(&id) => TileEntityKind::Chest {
@@ -280,6 +325,54 @@ mod tests {
             sim.world
                 .ensure_chunk(bta_world::ChunkPos { x: 0, z: 0 })
                 .unwrap();
+            for (i, base) in [520, 521, 524].into_iter().enumerate() {
+                let p = BlockPos {
+                    x: 4,
+                    y: 12,
+                    z: 3 + i as i32 * 4,
+                };
+                let power = p.offset(bta_world::Direction::West);
+                let head = p.offset(bta_world::Direction::East);
+                sim.world.set_block(p, base, 5);
+                for extending in [true, false] {
+                    sim.world
+                        .set_block(power, if extending { 434 } else { 0 }, 0);
+                    // The machine tick increments lifetime before the first frame.
+                    for age in 1..=2 {
+                        sim.step(Default::default()).unwrap();
+                        let pos = if extending { head } else { p };
+                        for partial in [0., 0.5] {
+                            let tiles = render(&sim, partial, None);
+                            let tile = tiles.iter().find(|te| te.pos == pos).unwrap();
+                            let TileEntityKind::MovingBlock {
+                                offset,
+                                half_head,
+                                retracting_base,
+                                ..
+                            } = tile.kind
+                            else {
+                                panic!()
+                            };
+                            let progress = (age as f32 + partial) / 3.;
+                            let expected = if extending {
+                                progress - 1.
+                            } else {
+                                1. - progress
+                            };
+                            assert!((offset[0] - expected).abs() < 1e-6);
+                            assert_eq!(half_head, extending == (progress < 0.5));
+                            assert_eq!(retracting_base, (!extending).then_some(base));
+                        }
+                    }
+                    sim.step(Default::default()).unwrap();
+                    assert!(
+                        render(&sim, 0., None)
+                            .iter()
+                            .all(|te| !matches!(te.kind, TileEntityKind::MovingBlock { .. }))
+                    );
+                    assert_eq!(sim.world.block(p), base);
+                }
+            }
             let statues = [
                 (1010, "stone"),
                 (1012, "basalt"),
@@ -388,6 +481,30 @@ mod tests {
             && matches!(&t.kind, TileEntityKind::Sign { lines, wall: false, picture: 4, .. } if lines[0] == "hello")));
             assert!(r.iter().any(|t| t.pos == q
                 && matches!(&t.kind, TileEntityKind::MobSpawner { mob, .. } if mob == "pig")));
+            assert_eq!(s.world.spawner_rotation(q, 0.5), 0.);
+            let jar = BlockPos { x: 7, ..q };
+            for color in 0..4 {
+                for (meta, height) in [(0, 0.125), (1, 0.5)] {
+                    assert!(s.world.set_block(jar, 920 + color, meta));
+                    let tiles = render(&s, 0., None);
+                    let tile = tiles.iter().find(|t| t.pos == jar).unwrap();
+                    assert!(matches!(tile.kind, TileEntityKind::JarButterfly {
+                        color: c, y, yaw: 0., flap: 27.5,
+                    } if u16::from(c) == color && y == height));
+                }
+            }
+            s.step(Default::default()).unwrap();
+            let angle = s.world.spawner_rotation(q, 1.);
+            assert!((angle - 10000. / 220.).abs() < 1e-5);
+            assert_eq!(s.world.spawner_rotation(q, 0.5), angle / 2.);
+            assert_ne!(s.world.jar_pose(jar, 0.), (0.5, 0., 27.5));
+            s.player.position.y = 45.;
+            s.step(Default::default()).unwrap();
+            assert_eq!(s.world.spawner_rotation(q, 0.5), angle);
+            for id in [641, 874, 870, 871, 872, 873] {
+                assert!(s.world.set_block(jar, id, 0));
+                assert!(!render(&s, 0., None).iter().any(|t| t.pos == jar));
+            }
             // BLOCK-51: no preview entity for a blank spawner.
             for id in ["none", ""] {
                 s.world.set_container(

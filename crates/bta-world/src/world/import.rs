@@ -77,6 +77,9 @@ const fn is_tile_block(id: u16) -> bool {
 pub(super) fn repair_chunk(c: &mut ChunkData, generator: &WorldGenerator) -> bool {
     let mut changed = false;
     changed |= rebind_tiles(c);
+    if generator.world_type == crate::WorldType::Debug && c.terrain_populated {
+        changed |= crate::worldgen::ensure_debug_display_tiles(c);
+    }
     changed |= drop_foreign_entities(c);
     changed |= remove_unknown_blocks(c);
     changed |= resolve_climate(c, generator);

@@ -504,7 +504,7 @@ public final class BtaExporter {
         if (cls.contains("WireRedstone")) return "wire";
         if (cls.contains("Layer")) return "layer";
         if (cls.contains("CrossedSquares")) return "cross";
-        if (cls.equals("BlockModelEmpty")) return "empty";
+        if (cls.equals("BlockModelEmpty") || cls.equals("BlockModelSignPainted")) return "empty";
         if (json != null) {
             Set<String> chain = parentChain(json);
             if (chain.contains("minecraft:block/cross") || chain.contains("minecraft:block/tinted_cross")) return "cross";

@@ -19,6 +19,7 @@ struct Vertex {
     @location(1) light: vec2f,
     @location(2) @interpolate(flat) color: vec3f,
     @location(6) shade: f32,
+    @location(7) directional: f32,
     @location(3) rel: vec3f,
     @location(4) @interpolate(flat) layer: u32,
     // Mask modes, reverse UV, native width/height minus one, packed fluid side.
@@ -37,7 +38,7 @@ fn vertex(local: vec3f, section: u32, uv: vec2f, layer: u32, light: u32,
         cmode != 0u,
     );
     let flags = (lf & ~16u) | ((reverse_uv & 1u) << 4u);
-    return Vertex(g.vp * vec4f(world, 1.), uv, light_uv, rgb, shade,
+    return Vertex(g.vp * vec4f(world, 1.), uv, light_uv, rgb, shade, shade,
                   world - g.camera_distance.xyz, layer, flags);
 }
 
@@ -50,7 +51,9 @@ fn packed(@builtin(vertex_index) vi: u32, @builtin(instance_index) section: u32)
     let c = select(raw, (4u - raw) & 3u, flip_winding);
     let corner = (c + ((q.x >> 30u) & 1u)) & 3u;
     let corners = array(vec2f(0,0), vec2f(1,0), vec2f(1,1), vec2f(0,1));
-    let size = vec2f(vec2u(q.y, q.y >> 9u) & vec2u(511u)) / 16.;
+    // Wet pumice shares the lava sprite but uses ordinary model UVs.
+    let fluid_uv = (q.y & 256u) != 0u;
+    let size = vec2f(vec2u((q.y & 255u) + 1u, (q.y >> 9u) & 511u)) / 16.;
     let offset = corners[corner] * size;
     let block_aligned = (q.x >> 31u) != 0u;
     var p: vec3f;
@@ -76,14 +79,15 @@ fn packed(@builtin(vertex_index) vi: u32, @builtin(instance_index) section: u32)
         uv = vec2f(select(p.z, -p.z, dir == 5u), -p.y);
     }
     let layer = q.y >> 18u;
-    if dir == 1u && (layer_flags[layer] & 16u) != 0u {
+    if dir == 1u && fluid_uv {
         uv = vec2f(p.z, -p.x);
     }
     let directional = array(0.5, 1., 0.782958, 0.782958, 0.580845, 0.580845)[dir];
     let ao = AO_TABLE[ao_idx];
     var result = vertex(p, section, uv, layer, q.z >> (8u * corner),
                         q.w >> 8u, directional * ao, 0u);
-    if dir >= 2u && (layer_flags[layer] & 16u) != 0u {
+    result.directional = directional;
+    if dir >= 2u && fluid_uv {
         result.flags |= 0x80000000u;
     }
     return result;
@@ -119,7 +123,6 @@ fn terrain_uv(i: Vertex, front: bool) -> vec2f {
 }
 
 fn shade_terrain(i: Vertex, fuv: vec2f, lod: f32, tex: vec4f, blend: bool) -> vec4f {
-    let light = textureSampleLevel(lightmap, light_sampler, i.light, 0.0).rgb;
     var tinted = tex.rgb;
     if (i.flags & 3u) == 2u {
         let mask = textureSampleLevel(cmasks, pixel_sampler, fuv, i32(i.layer), lod).r;
@@ -127,16 +130,16 @@ fn shade_terrain(i: Vertex, fuv: vec2f, lod: f32, tex: vec4f, blend: bool) -> ve
     } else {
         tinted *= i.color;
     }
-    var lit = light * i.shade;
+    // terrain.fsh raises the block light coordinate and removes AO. The
+    // normal-based Light from terrain.vsh still multiplies emissive texels.
     let emode = (i.flags >> 2u) & 3u;
-    if emode != 0u {
-        if emode == 1u {
-            lit = vec3f(1.);
-        } else {
-            let emiss = textureSampleLevel(emiss_masks, pixel_sampler, fuv, i32(i.layer), lod).r;
-            lit = mix(lit, vec3f(1.), emiss);
-        }
+    var emiss = select(0., 1., emode == 1u);
+    if emode == 2u {
+        emiss = textureSampleLevel(emiss_masks, pixel_sampler, fuv, i32(i.layer), lod).r;
     }
+    let light_uv = vec2f(max(i.light.x, emiss), i.light.y);
+    let light = textureSampleLevel(lightmap, light_sampler, light_uv, 0.0).rgb;
+    let lit = light * mix(i.shade, i.directional, emiss);
     let fog = radial_fog(length(i.rel));
     let rgb = mix(tinted * lit, g.fog.rgb, fog);
     return vec4f(rgb, select(1., tex.a, blend));

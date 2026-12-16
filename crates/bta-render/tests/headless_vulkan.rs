@@ -324,11 +324,16 @@ fn check_mesher(assets: &PreparedAssets, table: &BlockTable) {
         }
         n.sections[13] = Some(Arc::new(s));
         let m = mesh(&n, true);
-        for q in m.quads.iter().chain(&m.translucent_quads) {
+        for q in m
+            .quads
+            .iter()
+            .chain(&m.cutout_quads)
+            .chain(&m.translucent_quads)
+        {
             let f = q.unpack();
             assert!(u32::from(f.layer) < assets.atlas.layers && f.direction < 6);
         }
-        for v in m.custom_opaque.iter().chain(&m.custom_translucent) {
+        for v in m.custom_vertices() {
             assert!(
                 v.pos.iter().chain(&v.uv).all(|f| f.is_finite())
                     && v.tex_layer < assets.atlas.layers
@@ -445,7 +450,7 @@ fn check_material_masks(
             .context("fixture mask covers whole face")?;
         let lightmap =
             LightmapHelper::generate_gray_lightmap(frame.world.season.sky_darkness(0.), 0.);
-        let light = lightmap[face.light[0] as usize];
+
         let tint = [
             (face.tint >> 16) as u8,
             (face.tint >> 8) as u8,
@@ -462,11 +467,14 @@ fn check_material_masks(
             renderer.render_frame(&frame, &UiDrawList::new())?;
             let (w, h, image) = renderer.capture_offscreen_rgba()?;
             let center = 4 * (h / 2 * w + w / 2) as usize;
-            let (m, e) = (f32::from(mask[i]) / 255., f32::from(emit[i]) / 255.);
+            let m = f32::from(mask[i]) / 255.;
+            // Nethercoal has binary emission. Both samples retain the same south normal.
+            assert!(matches!(emit[i], 0 | 255));
+            let light = lightmap[usize::from(face.light[0] | (emit[i] & 15))];
             for c in 0..3 {
                 let tinted =
                     f32::from(pixels[4 * i + c]) * (1. - m + m * f32::from(tint[c]) / 255.);
-                let expected = tinted * (e + (1. - e) * 0.782958 * f32::from(light[c]) / 255.);
+                let expected = tinted * 0.782958 * f32::from(light[c]) / 255.;
                 assert!(
                     (expected - f32::from(image[center + c])).abs() < 1.6,
                     "block {id} texel {i} channel {c}: expected {expected}, read {}",
@@ -1635,12 +1643,17 @@ fn vulkan_scene_doors_and_capes() -> Result<()> {
             );
             let mut lo = Vec3::splat(f32::INFINITY);
             let mut hi = Vec3::splat(f32::NEG_INFINITY);
-            for vertex in mesh.custom_opaque.iter().chain(&mesh.custom_translucent) {
+            for vertex in mesh.custom_vertices() {
                 let pos = Vec3::from_array(vertex.pos);
                 lo = lo.min(pos);
                 hi = hi.max(pos);
             }
-            for packed in mesh.quads.iter().chain(&mesh.translucent_quads) {
+            for packed in mesh
+                .quads
+                .iter()
+                .chain(&mesh.cutout_quads)
+                .chain(&mesh.translucent_quads)
+            {
                 let quad = packed.unpack();
                 let from = Vec3::from_array(quad.origin.map(f32::from)) / 16.;
                 let mut to = from;

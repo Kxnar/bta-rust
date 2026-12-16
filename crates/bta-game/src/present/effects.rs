@@ -872,9 +872,9 @@ impl ClientEffects {
             {
                 let rng = self.particles.rng();
                 let p = c + DVec3::new(
-                    rng.next_double() * 2.0 - 1.0,
-                    rng.next_double() * 1.5,
-                    rng.next_double() * 2.0 - 1.0,
+                    f64::from(rng.next_float()) - 0.5,
+                    f64::from(rng.next_float()),
+                    f64::from(rng.next_float()) - 0.5,
                 );
                 self.particles.firefly(p, color);
             }

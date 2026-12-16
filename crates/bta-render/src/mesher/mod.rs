@@ -229,6 +229,7 @@ struct BlockMesh<'a> {
     leaves_quality: LeavesQuality,
     smooth_lighting: bool,
     item: bool,
+    moving: Option<MovingModel>,
 }
 /// Attached translation from BTA's BlockModelGenericShifted. Arithmetic wraps as a Java long.
 fn plant_offset(section: SectionPos, local: [usize; 3]) -> Vec3 {
@@ -394,6 +395,7 @@ fn mesh_section_lit(
                 leaves_quality: options.leaves_quality,
                 smooth_lighting,
                 item: false,
+                moving: None,
             }
             .emit(n.pos);
         }
@@ -431,6 +433,23 @@ pub(crate) fn item_vertices(
     meta: u8,
     leaves_quality: LeavesQuality,
 ) -> Vec<CustomVertex> {
+    standalone_vertices(assets, table, id, meta, leaves_quality, None)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum MovingModel {
+    Block,
+    HalfHead,
+}
+
+pub(crate) fn standalone_vertices(
+    assets: &PreparedAssets,
+    table: &BlockTable,
+    id: u16,
+    meta: u8,
+    leaves_quality: LeavesQuality,
+    moving: Option<MovingModel>,
+) -> Vec<CustomVertex> {
     let mut mesh = SectionMesh::default();
     SCRATCH.with_borrow_mut(|scratch| {
         let p = [0; 3];
@@ -447,6 +466,7 @@ pub(crate) fn item_vertices(
             },
         );
         scratch.cells[index].id = id;
+        scratch.cells[index].meta = meta;
         BlockMesh {
             scratch,
             mesh: &mut mesh,
@@ -463,7 +483,8 @@ pub(crate) fn item_vertices(
             connected_glass: false,
             leaves_quality: LeavesQuality::Fancy,
             smooth_lighting: false,
-            item: true,
+            item: moving.is_none(),
+            moving,
         }
         .emit(SectionPos::default());
     });
@@ -586,6 +607,45 @@ mod tests {
             };
             let assets = PreparedAssets::load(&cache).unwrap();
             let table = BlockTable::from_registry(&assets.registry);
+            let visuals = &assets.visuals;
+            for id in 330..=335 {
+                for count in 0..4 {
+                    let meta = (count << 5) | 0x9f;
+                    let model = visuals.model(visuals.get(id, meta)).unwrap();
+                    assert!(model.id.ends_with(&format!("/{count}")), "{}", model.id);
+                }
+            }
+            for meta in 16..=255 {
+                assert_eq!(visuals.get(880, meta), visuals.get(880, meta % 3));
+            }
+            for (id, meta, item, suffix) in [
+                (297, 15, false, "cherry_overlay_flowering"),
+                (297, 16, false, "cherry_overlay"),
+                (297, 0, true, "cherry_overlay"),
+                (298, 16, false, "cacao_overlay_stage0"),
+                (298, 255, false, "cacao_overlay_stage3"),
+                (298, 0, true, "cacao_overlay_stage3"),
+                (691, 1, false, "crops_pumpkin/stage1"),
+                (691, 255, false, "crops_pumpkin/stage3"),
+            ] {
+                let overlay = visuals.plant_overlay(id, meta, item).unwrap();
+                assert!(overlay.id.ends_with(suffix), "{}", overlay.id);
+            }
+            assert!(visuals.plant_overlay(691, 0, false).is_none());
+            assert!(visuals.plant_overlay(691, 1, true).is_none());
+            assert!(visuals.plant_overlay(298, 15, false).is_none());
+            let pumpkin = model_fixture_mesh(&assets, &table, 691, 0);
+            assert_eq!(pumpkin.leaf_faces.len(), 24);
+            let tip = pumpkin
+                .leaf_faces
+                .iter()
+                .map(|v| v.pos[0])
+                .fold(f32::NEG_INFINITY, f32::max);
+            assert!((tip - 9.258831).abs() < 1e-5, "{tip}");
+            // The half-height south face has non-default UVs. It still needs
+            // backface culling through the holes in the top of the layer.
+            let layer = model_fixture_mesh(&assets, &table, 721, 3);
+            assert_eq!(layer.leaf_faces.len(), 6);
             let mut section = ChunkSection::new(0);
             section.set_block(8, 8, 8, 290);
             section.set_block(9, 9, 8, 290);
@@ -718,6 +778,7 @@ mod tests {
                         .chain(&mesh.translucent_quads)
                         .map(|q| q.unpack());
                     assert_eq!(faces.clone().count(), 6, "{material} {id}");
+                    assert!(faces.clone().all(|q| q.fluid_uv));
                     assert_eq!(
                         faces
                             .filter(|q| q.direction >= 2 && q.layer == layer)
@@ -760,6 +821,46 @@ mod tests {
                     .count();
                 assert_eq!(tops, usize::from(above == STONE));
             }
+            for (id, material) in [(890, "chain"), (891, "paper"), (892, "steel")] {
+                let mesh = model_fixture_mesh(&assets, &table, id, 0);
+                let layer = assets
+                    .atlas
+                    .layer(&format!("minecraft:block/fence_{material}/column"));
+                assert_eq!(mesh.leaf_faces.len(), 36, "{material}");
+                assert!(
+                    mesh.leaf_faces
+                        .iter()
+                        .all(|v| v.tex_layer == u32::from(layer))
+                );
+
+                // Three in a row have two endpoint posts and four double-sided half panels.
+                let mut section = ChunkSection::new(0);
+                for x in 7..=9 {
+                    section.set_block(x, 8, 8, id);
+                }
+                let mut chunk = ChunkData::default();
+                chunk.sections[0] = Some(Box::new(section));
+                let mut world = World::new(0, WorldType::Empty);
+                world.insert_chunk(chunk, false);
+                let mesh = mesh_section(
+                    &world.snapshot_section_3x3(SectionPos::default()).unwrap(),
+                    &assets,
+                    &table,
+                    SeasonState::new(0),
+                    MeshOptions::default(),
+                );
+                assert_eq!(mesh.leaf_faces.len(), 2 * 36 + 4 * 12, "{material}");
+            }
+            let spikes = model_fixture_mesh(&assets, &table, 550, 0);
+            let side = u32::from(assets.atlas.layer("minecraft:block/spikes/side"));
+            assert_eq!(
+                spikes
+                    .leaf_faces
+                    .iter()
+                    .filter(|v| v.tex_layer == side)
+                    .count(),
+                72
+            );
             // The inside wall next to stone must receive the basket's light.
             {
                 let mut section = ChunkSection::new(0);
@@ -791,7 +892,7 @@ mod tests {
                 );
                 let side = u32::from(assets.atlas.layer("minecraft:block/basket/side"));
                 assert!(
-                    mesh.custom_opaque
+                    mesh.leaf_faces
                         .as_chunks::<6>()
                         .0
                         .iter()
@@ -832,6 +933,21 @@ mod tests {
                 assert_eq!(cell_ao(block, true, true), 0);
             }
             assert_eq!(cell_ao(822, true, true), 10); // Solid rubyglass block has ordinary AO.
+            for (meta, shape) in [(0, "bud"), (9, "bottom"), (18, "top"), (24, "bud")] {
+                let growth = model_fixture_mesh(&assets, &table, 825, meta);
+                let layer = assets
+                    .atlas
+                    .layer(&format!("minecraft:block/rubyglass/growth/{shape}"));
+                assert!(growth.quads.is_empty());
+                // Cull the reversed UVs on the back of each crossed plane.
+                assert_eq!(growth.leaf_faces.len(), 24);
+                assert!(
+                    growth
+                        .leaf_faces
+                        .iter()
+                        .all(|v| v.tex_layer == u32::from(layer))
+                );
+            }
         }
         {
             use bta_core::chunk::{ChunkData, ChunkSection};
@@ -876,6 +992,7 @@ mod tests {
                     .unwrap()
             };
             let lava = top("minecraft:block/fluid/lava/still");
+            assert!(!lava.fluid_uv, "pumice uses the full unrotated lava sprite");
             assert_eq!(lava.ao, [0; 4]);
             assert!(lava.light.iter().all(|n| n & 15 == 15));
             let overlay = top("minecraft:block/pumice_overlay");
@@ -991,6 +1108,34 @@ mod tests {
             let assets = PreparedAssets::load(&cache).unwrap();
             let table = BlockTable::from_registry(&assets.registry);
             let mesh = |id, meta| model_fixture_mesh(&assets, &table, id, meta);
+            for (base, kind) in [(520, 0), (521, 8), (524, 16)] {
+                for dir in 0..6 {
+                    let meta = kind | dir;
+                    let visual = |data| assets.visuals.get(base, data).model;
+                    assert_eq!(visual(meta | 128), visual(dir));
+                    assert_eq!(visual(meta | 192), visual(dir | 8));
+                    assert_ne!(visual(meta | 128), visual(meta | 192));
+                    let moving = |block, data, model| {
+                        standalone_vertices(
+                            &assets,
+                            &table,
+                            block,
+                            data,
+                            Default::default(),
+                            Some(model),
+                        )
+                    };
+                    assert!(!moving(base as u16, meta | 192, MovingModel::Block).is_empty());
+                    let head = if base == 524 { 525 } else { 522 };
+                    let full = moving(head, meta, MovingModel::Block);
+                    let half = moving(head, meta, MovingModel::HalfHead);
+                    assert!(!full.is_empty() && !half.is_empty());
+                    assert_ne!(
+                        full.iter().map(|v| v.pos).collect::<Vec<_>>(),
+                        half.iter().map(|v| v.pos).collect::<Vec<_>>()
+                    );
+                }
+            }
             let fire_mesh = |x, y, z, support| {
                 let mut section = ChunkSection::new(0);
                 section.set_block(8, 8, 8, FIRE);
@@ -1007,14 +1152,29 @@ mod tests {
                     MeshOptions::default(),
                 );
                 let layer = u32::from(assets.atlas.layer("minecraft:block/fire"));
-                mesh.custom_opaque
+                // Only walls use the two-sided pass.
+                let vertices = if y == 8 {
+                    mesh.custom_opaque
+                } else {
+                    mesh.leaf_faces
+                };
+                vertices
                     .into_iter()
-                    .chain(mesh.custom_translucent)
                     .filter(|v| v.tex_layer == layer)
                     .collect::<Vec<_>>()
             };
             let fire = fire_mesh(8, 7, 8, STONE);
             assert_eq!(fire.len(), 8 * 6);
+            for (index, face) in fire.as_chunks::<6>().0.iter().enumerate() {
+                let [a, b, c] = std::array::from_fn(|i| Vec3::from(face[i].pos));
+                let normal = (b - a).cross(c - a);
+                let axis = if index % 4 < 2 { 0 } else { 2 };
+                assert_eq!(
+                    normal[axis] > 0.,
+                    [true, false, false, true, false, true, true, false][index]
+                );
+                assert_eq!(face[0].uv, [if index < 4 { 1. } else { 0. }, 0.]);
+            }
             for axis in [0, 2] {
                 for (bottom, top) in [(0., 0.1), (1., 0.9), (0.7, 0.2), (0.3, 0.8)] {
                     assert!(
@@ -1027,6 +1187,18 @@ mod tests {
                             }))
                     );
                 }
+            }
+            // Floating Debug braziers have no support. Only the active world model burns.
+            let layer = u32::from(assets.atlas.layer("minecraft:block/fire"));
+            for (id, expected) in [(631, 0), (632, fire.len())] {
+                let brazier = mesh(id, 0);
+                let flames = brazier.leaf_faces.iter().filter(|v| v.tex_layer == layer);
+                assert_eq!(flames.count(), expected);
+                assert!(
+                    item_vertices(&assets, &table, id, 0, Default::default())
+                        .iter()
+                        .all(|v| v.tex_layer != layer)
+                );
             }
             // Oak planks beside or above unsupported fire.
             assert_eq!(fire_mesh(7, 8, 8, 50).len(), 6);
@@ -1113,6 +1285,26 @@ mod tests {
                     );
                 }
             }
+            for meta in 0..=u8::MAX {
+                let cake = assets.visuals.get(840, meta);
+                assert_eq!(cake.model, assets.visuals.get(840, meta % 6).model);
+            }
+            // Custom faces behind the openings must be back-face culled.
+            for (id, meta) in [
+                (570, 4),
+                (572, 7),
+                (573, 0xf5),
+                (590, 0),
+                (591, 1),
+                (594, 0xf8),
+                (595, 0xfc),
+                (596, 10),
+                (597, 15),
+            ] {
+                let m = mesh(id, meta);
+                assert!(m.custom_opaque.is_empty(), "{id}:{meta}");
+                assert!(!m.leaf_faces.is_empty(), "{id}:{meta}");
+            }
             // In the source model U increases towards the pillow (+X).
             for (dir, axis, sign) in [(0, 2, 1.), (1, 0, -1.), (2, 2, -1.), (3, 0, 1.)] {
                 for (flags, half) in [(0, "foot"), (8, "head"), (12, "head")] {
@@ -1120,8 +1312,20 @@ mod tests {
                     let layer = assets
                         .atlas
                         .layer(&format!("minecraft:block/bed/{half}_top"));
+                    let bottom = assets.atlas.layer("minecraft:block/bed/bottom");
+                    let underside = m
+                        .leaf_faces
+                        .as_chunks::<3>()
+                        .0
+                        .iter()
+                        .filter(|tri| tri[0].tex_layer == u32::from(bottom));
+                    assert_eq!(underside.clone().count(), 2);
+                    for tri in underside {
+                        let [a, b, c] = tri.map(|v| Vec3::from(v.pos));
+                        assert!((b - a).cross(c - a).y < 0.);
+                    }
                     let top = m
-                        .custom_opaque
+                        .leaf_faces
                         .iter()
                         .filter(|v| v.tex_layer == u32::from(layer));
                     if dir == 3 {
@@ -1151,7 +1355,7 @@ mod tests {
                 let visual = assets.visuals.get(id, meta);
                 assert_eq!(visual.attached_rotation(meta), Some((turns, lock)));
             }
-            assert!(mesh(550, 8).custom_opaque.len() > mesh(550, 9).custom_opaque.len());
+            assert!(mesh(550, 8).leaf_faces.len() > mesh(550, 9).leaf_faces.len());
             // BlockLogicChest encodes N/E/S/W in bits 0..1 and the half in 2..3.
             for (half, front, back, top) in [
                 (4, "left_front", "right_back", "top_right"),
@@ -1235,6 +1439,11 @@ mod tests {
             };
             let assets = PreparedAssets::load(&cache).unwrap();
             let table = BlockTable::from_registry(&assets.registry);
+            let inert = assets.visuals.get(824, 0xf0);
+            assert_eq!(
+                assets.visuals.model(inert).unwrap().id,
+                "minecraft:block/rubyglass/conduit/conduit_core"
+            );
             for (id, meta, suffix, rotation) in [
                 (470, 1, "button/stone/stone/idle", [1, 1, 0]),
                 (470, 9, "button/stone/stone/active", [1, 1, 0]),
@@ -1244,13 +1453,36 @@ mod tests {
                 (511, 10, "repeater/active2", [0, 2, 0]),
                 (512, 4, "timer/1_b", [0, 1, 0]),
                 (512, 7, "timer/1_a", [0, 0, 0]),
+                (824, 9, "rubyglass/conduit/conduit_corner_off", [2, 0, 0]),
+                (824, 0x12, "rubyglass/conduit/conduit_straight", [1, 0, 0]),
+                (824, 0x2e, "rubyglass/conduit/conduit_corner", [0, 2, 3]),
+                (824, 0x50, "rubyglass/conduit/conduit_cap_off", [0, 0, 3]),
+                (824, 0xe0, "rubyglass/conduit/conduit_cap", [0, 0, 1]),
             ] {
                 let visual = assets.visuals.get(id, meta);
                 let model = assets.visuals.attached_model(visual, meta).unwrap();
                 assert_eq!(model.id, format!("minecraft:block/{suffix}"));
                 assert_eq!(visual.attached_rotation(meta).unwrap().0, rotation);
                 let mesh = model_fixture_mesh(&assets, &table, id as u16, meta);
-                assert!(!mesh.custom_opaque.is_empty(), "{id} {meta}");
+                if id == 824 && matches!(meta, 0x12 | 0x2e | 0xe0) {
+                    let red = match meta {
+                        0x12 => 110,
+                        0x2e => 120,
+                        _ => 250,
+                    };
+                    assert!(
+                        mesh.custom_opaque
+                            .iter()
+                            .all(|v| v.tint_rgba == (0xff000000 | red << 16))
+                    );
+                }
+                if matches!(id, 510..=512) {
+                    // The torch panels extend beyond the tips. Their backs must be culled.
+                    assert!(!mesh.leaf_faces.is_empty(), "{id} {meta}");
+                    assert!(mesh.custom_opaque.is_empty(), "{id} {meta}");
+                } else {
+                    assert!(!mesh.custom_opaque.is_empty(), "{id} {meta}");
+                }
             }
         }
         {
@@ -1270,7 +1502,11 @@ mod tests {
                 let vertices: usize = fields.next().unwrap().parse().unwrap();
                 let mesh = model_fixture_mesh(&assets, &table, id, meta);
                 let quads = mesh.quads.iter().chain(&mesh.translucent_quads);
-                let custom = mesh.custom_opaque.iter().chain(&mesh.custom_translucent);
+                let custom = mesh
+                    .custom_opaque
+                    .iter()
+                    .chain(&mesh.leaf_faces)
+                    .chain(&mesh.custom_translucent);
                 assert_eq!(
                     quads.clone().count() * 4 + custom.clone().count() / 6 * 4,
                     vertices,
@@ -1322,6 +1558,7 @@ mod tests {
                         ao: [0; 4],
                         tint: if x == 4 { 0 } else { 0xffffff },
                         flip: false,
+                        fluid_uv: false,
                     });
                 }
             }

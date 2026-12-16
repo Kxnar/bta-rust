@@ -36,6 +36,7 @@ impl LiveApp {
         self.last_frame = now;
         self.poll_prepare();
         self.poll_debug_gallery();
+        self.poll_closing_sessions();
         if let Some(start) = self.start.take() {
             match start {
                 StartMode::Title(_) => self.refresh_worlds(),
@@ -535,8 +536,7 @@ impl LiveApp {
             return;
         };
         let (start, next_tick) = self.pause_save.get_or_insert((now, 0));
-        let tick = ((now - *start).as_millis() / 50) as u32;
-        if tick < *next_tick {
+        if *next_tick == u32::MAX {
             return;
         }
         let first = *next_tick == 0;
@@ -544,13 +544,18 @@ impl LiveApp {
             tracing::debug!(tick = session.sim.ticks, "pause save started");
         }
         let result = session.sim.pause_screen_save(*next_tick);
-        *next_tick = tick + 1;
         match result {
             Ok(done) => {
-                if done && (first || self.gui.pause_saving_since.is_some()) {
-                    tracing::debug!(elapsed_ms = app::ms_since(*start), "pause save finished");
+                if done {
+                    if first || self.gui.pause_saving_since.is_some() {
+                        tracing::debug!(elapsed_ms = app::ms_since(*start), "pause save finished");
+                    }
+                    *next_tick = u32::MAX;
+                    self.gui.pause_saving_since = None;
+                } else {
+                    *next_tick = next_tick.saturating_add(1).min(u32::MAX - 1);
+                    self.gui.pause_saving_since = Some(*start);
                 }
-                self.gui.pause_saving_since = (!done).then_some(*start);
             }
             Err(error) => {
                 tracing::warn!("pause save failed: {error:#}");

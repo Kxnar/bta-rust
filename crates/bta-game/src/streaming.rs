@@ -14,7 +14,10 @@ use crossbeam_channel::{Receiver, Sender};
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -48,6 +51,7 @@ pub(crate) struct StreamStats {
 
 pub(crate) struct ChunkStreamer {
     pool: rayon::ThreadPool,
+    cancelled: Arc<AtomicBool>,
     tx: Sender<JobResult>,
     rx: Receiver<JobResult>,
     generator: Arc<WorldGenerator>,
@@ -89,6 +93,7 @@ impl ChunkStreamer {
         let (tx, rx) = crossbeam_channel::unbounded();
         Ok(Self {
             pool,
+            cancelled: Arc::new(AtomicBool::new(false)),
             tx,
             rx,
             generator: Arc::new(world.generator.clone()),
@@ -113,13 +118,21 @@ impl ChunkStreamer {
         std::thread::available_parallelism().map_or(2, |n| (n.get() / 2).max(1))
     }
 
-    /// Forget all queued work (e.g. after the world was replaced).
-    pub(crate) fn reset(&mut self, world: &World, save_root: Option<&PathBuf>) -> Result<()> {
+    /// Cancel queued streaming work so worker threads stop reading storage or
+    /// generating chunks for a session that is closing.
+    pub(crate) fn cancel(&mut self) {
+        self.cancelled.store(true, Ordering::Relaxed);
         self.pending.clear();
         self.ready.clear();
         self.ready_set.clear();
         self.ready_dirty = false;
         self.ready_sort_center = None;
+    }
+
+    /// Forget all queued work (e.g. after the world was replaced).
+    pub(crate) fn reset(&mut self, world: &World, save_root: Option<&PathBuf>) -> Result<()> {
+        self.cancel();
+        self.cancelled = Arc::new(AtomicBool::new(false));
         self.last_center = None;
         self.generator = Arc::new(world.generator.clone());
         self.table = Arc::new(world.blocks.clone());
@@ -141,16 +154,22 @@ impl ChunkStreamer {
         let ticket = self.next_ticket;
         self.next_ticket += 1;
         self.pending.insert(p, ticket);
-        let (tx, generator, table, storage) = (
+        let (tx, generator, table, storage, cancelled) = (
             self.tx.clone(),
             self.generator.clone(),
             self.table.clone(),
             self.storage.clone(),
+            self.cancelled.clone(),
         );
         self.pool.spawn(move || {
+            if cancelled.load(Ordering::Relaxed) {
+                return;
+            }
             let r =
                 World::prepare_chunk_for_insert(storage.as_ref().as_ref(), &generator, &table, p);
-            let _ = tx.send((p, ticket, r));
+            if !cancelled.load(Ordering::Relaxed) {
+                let _ = tx.send((p, ticket, r));
+            }
         });
     }
 

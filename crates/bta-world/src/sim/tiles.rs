@@ -113,7 +113,8 @@ impl Sim {
             self.world.set_container(q, items);
         }
     }
-    fn chest_pair(&self, p: BlockPos) -> Option<[BlockPos; 2]> {
+    /// Both halves in Java inventory order (LEFT first), from either opening position.
+    pub fn chest_pair(&self, p: BlockPos) -> Option<[BlockPos; 2]> {
         // A legacy chest's metadata says nothing about halves.
         if !(682..=683).contains(&self.world.block(p)) {
             return None;
@@ -208,6 +209,10 @@ impl Sim {
     pub(super) fn tick_machines(&mut self) -> Vec<BlockPos> {
         let mut spawners = Vec::new();
         for p in self.world.furnaces() {
+            if matches!(self.world.block(p), 920..=923) {
+                self.world.tick_jar(p);
+                continue;
+            }
             if self.world.block(p) == 523 {
                 self.tick_moving_block(p);
                 continue;

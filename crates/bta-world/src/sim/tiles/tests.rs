@@ -41,6 +41,10 @@ fn chest_pairing_and_replacement_rules() {
     {
         let mut sim = sim();
         place(&mut sim, p(2, 8, 5), 682, 0, None);
+        // Sneaking on the floor beside a compatible single skips auto-pairing.
+        place(&mut sim, p(1, 8, 5), 682, 0, Some(Direction::Up));
+        assert_eq!(kind(&sim, p(1, 8, 5)), 0);
+        assert_eq!(kind(&sim, p(2, 8, 5)), 0);
         // The new chest would face south (2) but crouching against the east
         // face of a north-facing chest joins it as LEFT/RIGHT with its facing.
         place(&mut sim, p(3, 8, 5), 682, 2, Some(Direction::East));

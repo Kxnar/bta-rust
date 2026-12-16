@@ -910,19 +910,10 @@ impl AtlasGpu {
             } else {
                 2u32
             };
-            let fluid = a.layer_names[layer]
-                .strip_prefix("minecraft:block/fluid/")
-                .is_some_and(|path| {
-                    matches!(
-                        path.split_once('/'),
-                        Some(("water" | "lava" | "acid", "still" | "flowing"))
-                    )
-                });
-            // Terrain vertex input: modes, fluid marker, then two 13-bit native dimensions.
+            // Terrain vertex input: mask modes, reserved reverse UV bit, native dimensions.
             let [w, h] = sizes[layer];
             ensure!(w <= 8192 && h <= 8192, "sprite too large for terrain flags");
-            *flag =
-                cmode | (emode << 2) | (u32::from(fluid) << 4) | ((w - 1) << 5) | ((h - 1) << 18);
+            *flag = cmode | (emode << 2) | ((w - 1) << 5) | ((h - 1) << 18);
         }
         // BlockModelWireRedstone colours the whole dust texture (setColorOpaque3f).
         for name in [

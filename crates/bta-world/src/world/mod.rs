@@ -202,17 +202,31 @@ impl Loaded {
         }
     }
     fn snapshot(&self, residents: &[Tag]) -> crate::storage::PendingChunk {
-        let mut meta = self.meta.clone();
-        for tile in &mut meta.tile_entities {
-            containers::strip_tile_state(tile);
-        }
+        let tile_entities = if self.meta.tile_entities.is_empty() {
+            Vec::new()
+        } else {
+            let mut tiles = self.meta.tile_entities.clone();
+            for tile in &mut tiles {
+                containers::strip_tile_state(tile);
+            }
+            tiles
+        };
         crate::storage::PendingChunk {
             x_pos: self.meta.x_pos,
             z_pos: self.meta.z_pos,
-            meta,
+            version: self.meta.version,
+            average_block_height: self.meta.average_block_height,
+            ticks_on_unload: self.meta.ticks_on_unload,
+            terrain_populated: self.meta.terrain_populated,
             height: Arc::clone(&self.height),
+            temperature: Arc::clone(&self.temperature),
+            humidity: Arc::clone(&self.humidity),
+            biomes: Arc::clone(&self.biomes),
             sections: self.sections.clone(),
+            entities: self.meta.entities.clone(),
             residents: residents.to_vec(),
+            tile_entities,
+            raw_extra_level_tags: self.meta.raw_extra_level_tags.clone(),
         }
     }
     fn encode(&self, residents: &[Tag]) -> ChunkData {
@@ -238,17 +252,34 @@ impl Loaded {
     }
     fn encode_zlib(&self, residents: &[Tag]) -> io::Result<Vec<u8>> {
         let sections = self.sections.each_ref().map(|s| s.as_deref());
-        if self.meta.tile_entities.is_empty() {
-            self.meta
-                .to_zlib_parts(&self.height, &sections, residents, &[])
+        let stripped;
+        let tiles: &[Tag] = if self.meta.tile_entities.is_empty() {
+            &[]
         } else {
-            let mut tiles = self.meta.tile_entities.clone();
-            for tile in &mut tiles {
+            let mut t = self.meta.tile_entities.clone();
+            for tile in &mut t {
                 containers::strip_tile_state(tile);
             }
-            self.meta
-                .to_zlib_parts(&self.height, &sections, residents, &tiles)
+            stripped = t;
+            &stripped
+        };
+        bta_core::chunk::ChunkSaveParts {
+            x_pos: self.meta.x_pos,
+            z_pos: self.meta.z_pos,
+            average_block_height: self.meta.average_block_height,
+            ticks_on_unload: self.meta.ticks_on_unload,
+            terrain_populated: self.meta.terrain_populated,
+            height_map: &self.height,
+            temperature_map: &self.temperature,
+            humidity_map: &self.humidity,
+            biome_registry: &self.biomes,
+            sections: &sections,
+            entities: &self.meta.entities,
+            extra_entities: residents,
+            tile_entities: tiles,
+            raw_extra_level_tags: &self.meta.raw_extra_level_tags,
         }
+        .to_zlib_bytes()
     }
 }
 /// See [`World::cursor`].
@@ -308,6 +339,10 @@ pub struct World {
     // Capture the outgoing tile before set_block replaces its NBT.
     pub(crate) removed_spawners: Vec<(BlockPos, String)>,
     furnaces: BTreeSet<BlockPos>,
+    // Transient tile state, reset on replacement and chunk unload, never saved.
+    jar_ticks: FxHashMap<BlockPos, i32>,
+    jar_rng: bta_core::rng::JavaRandom,
+    spawner_yaw: FxHashMap<BlockPos, [f64; 2]>,
     pub(crate) triggers: BTreeSet<BlockPos>,
     chunks: FxHashMap<ChunkPos, Loaded>,
     tile_entity_chunks: FxHashSet<ChunkPos>,
@@ -350,6 +385,9 @@ impl World {
         let blocks = BlockTable::default();
         Self {
             furnaces: Default::default(),
+            jar_ticks: Default::default(),
+            jar_rng: bta_core::rng::JavaRandom::new(seed),
+            spawner_yaw: Default::default(),
             triggers: Default::default(),
             changed: Default::default(),
             owned_vents: Default::default(),
@@ -1263,8 +1301,14 @@ impl World {
             } else {
                 self.triggers.remove(&p);
             }
+            if matches!(old, 920..=923) {
+                self.jar_ticks.remove(&p);
+            }
+            if old == crate::ids::MOB_SPAWNER {
+                self.spawner_yaw.remove(&p);
+            }
             let new = Container::empty(id);
-            if matches!(id, 523 | 660..=663 | 670..=671 | 640 | 900) {
+            if matches!(id, 523 | 660..=663 | 670..=671 | 640 | 900 | 920..=923) {
                 self.furnaces.insert(p);
             } else {
                 self.furnaces.remove(&p);
@@ -1545,6 +1589,48 @@ impl World {
         }
         true
     }
+    pub(crate) fn tick_jar(&mut self, p: BlockPos) {
+        let ticks = self.jar_ticks.entry(p).or_insert(0);
+        if *ticks == 0 {
+            *ticks = self.jar_rng.next_int_bounded(360);
+        }
+        *ticks = ticks.wrapping_add(1);
+    }
+
+    /// TileEntityRendererJarButterfly and MobRendererButterfly.drawButterfly.
+    pub fn jar_pose(&self, p: BlockPos, partial: f32) -> (f32, f32, f32) {
+        let age = self.jar_ticks.get(&p).copied().unwrap_or(0) as f32 + partial;
+        let phase = f64::from(age / 500.) % std::f64::consts::TAU;
+        let yaw = ((10. * phase).sin() + 2. * (10. * phase / 3.).sin() - 5. * phase.sin()
+            + 2. * (10. * phase / 3.).sin()
+            - 3.464 * (phase / 4.).sin())
+            * 37.;
+        let y = if self.meta(p) & 1 != 0 { 0.5 } else { 0.125 };
+        let flap = (crate::math::trig(age, false) + 1.) * 22.5 + 5.;
+        (
+            y + (f64::from(age) / 20.).sin() as f32 / 16.,
+            yaw as f32,
+            flap,
+        )
+    }
+
+    pub(crate) fn tick_spawner_yaw(&mut self, p: BlockPos, delay: i16, active: bool) {
+        let [prev, yaw] = self.spawner_yaw.entry(p).or_default();
+        *prev = *yaw;
+        if active {
+            *yaw += f64::from(1000.0 / (f32::from(delay) + 200.0));
+            if *yaw > 360. {
+                *yaw -= 360.;
+                *prev -= 360.;
+            }
+        }
+    }
+
+    pub fn spawner_rotation(&self, p: BlockPos, partial: f32) -> f32 {
+        let [prev, yaw] = self.spawner_yaw.get(&p).copied().unwrap_or_default();
+        ((prev + (yaw - prev) * f64::from(partial)) * 10.) as f32
+    }
+
     pub(crate) fn furnaces(&self) -> Vec<BlockPos> {
         self.furnaces.iter().copied().collect()
     }

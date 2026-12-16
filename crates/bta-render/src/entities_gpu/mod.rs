@@ -545,19 +545,7 @@ impl Models {
                     * Mat4::from_rotation_y(e.yaw.to_radians())
                     * Mat4::from_rotation_x(-22.5_f32.to_radians());
                 let flap = ((wing_phase.sin() + 1.) * 22.5 + 5.).to_radians();
-                for (range, angle) in self.butterfly_wings[skin]
-                    .clone()
-                    .into_iter()
-                    .zip([-flap, flap])
-                {
-                    self.single(
-                        range,
-                        root * Mat4::from_rotation_z(angle),
-                        light,
-                        0,
-                        Group::Opaque,
-                    );
-                }
+                self.butterfly(skin, root, flap, light);
             }
             EntityAppearance::Arrow { pitch, shake } => {
                 let shake = (shake - ctx.frame.world.partial_tick).max(0.);
@@ -583,12 +571,27 @@ impl Models {
             | EntityAppearance::Cannonball { .. } => {}
         }
     }
+    fn butterfly(&mut self, skin: usize, root: Mat4, flap: f32, light: u8) {
+        for (range, angle) in self.butterfly_wings[skin]
+            .clone()
+            .into_iter()
+            .zip([-flap, flap])
+        {
+            self.single(
+                range,
+                root * Mat4::from_rotation_z(angle),
+                light,
+                0,
+                Group::Opaque,
+            );
+        }
+    }
+
     fn tile_entities(
         &mut self,
         ctx: &crate::FrameCtx<'_>,
         effects: &FrameEffects,
         sample_light: &impl Fn(Vec3) -> u8,
-        spin: f32,
     ) {
         for te in &effects.tile_entities {
             let base = Vec3::new(te.pos.x as f32, te.pos.y as f32, te.pos.z as f32);
@@ -600,7 +603,7 @@ impl Models {
                     paint,
                     ..
                 } => {
-                    let root = sign_root(base, *wall, *rotation);
+                    let root = sign_model_root(base, *wall, *rotation);
                     let model = if *wall { "sign.wall" } else { "sign.post" };
                     let painted = paint.map(|n| {
                         format!("{model}#{}", bta_assets::SIGN_BOARD_COLORS[usize::from(n)])
@@ -624,14 +627,26 @@ impl Models {
                         },
                     );
                 }
+                TileEntityKind::JarButterfly {
+                    color,
+                    y,
+                    yaw,
+                    flap,
+                } => {
+                    let root = Mat4::from_translation(base + Vec3::new(0.5, *y, 0.5))
+                        * Mat4::from_scale(Vec3::splat(0.5 * 0.65))
+                        * Mat4::from_rotation_y(yaw.to_radians())
+                        * Mat4::from_rotation_x(-22.5_f32.to_radians());
+                    self.butterfly(usize::from(*color) * 2, root, flap.to_radians(), light);
+                }
                 TileEntityKind::MobSpawner { mob, rotation } => {
                     // TileEntityRendererMobSpawner: 0.4375 scale, -30 deg tilt, spinning.
-                    let angle = rotation + spin * 10.;
                     let root = Mat4::from_translation(base + Vec3::new(0.5, 0.4, 0.5))
-                        * Mat4::from_rotation_y(angle.to_radians())
+                        * Mat4::from_rotation_y(rotation.to_radians())
                         * Mat4::from_rotation_x((-30f32).to_radians())
                         * Mat4::from_translation(Vec3::Y * -0.4)
-                        * Mat4::from_scale(Vec3::splat(0.4375 / 16.));
+                        // The dispatcher still applies MobRenderer's model transform.
+                        * Mat4::from_scale(Vec3::new(1., 1., -1.) * (0.4375 / 15.99));
                     let anim = Anim {
                         kind: AnimKind::Static,
                         ..Default::default()
@@ -645,7 +660,7 @@ impl Models {
                     let slime = name == "slime.inner";
                     let material = PoseMaterial {
                         tint: [255; 4],
-                        light: 0xff,
+                        light,
                         flags: 0,
                         overlay: [0; 4],
                         group: if slime {
@@ -690,7 +705,8 @@ impl Models {
                         }
                     }
                 }
-                TileEntityKind::Chest { .. }
+                TileEntityKind::MovingBlock { .. }
+                | TileEntityKind::Chest { .. }
                 | TileEntityKind::Basket { .. }
                 | TileEntityKind::Flag { .. } => {}
             }
@@ -717,8 +733,7 @@ impl Models {
             let light = sample_light(pos + Vec3::Y * 0.5);
             self.player(ctx, p, Self::player_root(pos, p), light, 0, Group::Opaque);
         }
-        let spin = (world.season.time.rem_euclid(360 * 20) as f32 + world.partial_tick) % 3600.;
-        self.tile_entities(ctx, effects, sample_light, spin);
+        self.tile_entities(ctx, effects, sample_light);
         if world.show_hand && effects.photo_ortho.is_none() && effects.held_map.is_some() {
             let light = sample_light(camera.camera_pos.as_vec3());
             let skin = effects.player_skin;
@@ -864,14 +879,20 @@ fn statue_angles(pose: u8) -> [f32; 6] {
     }
 }
 
+// TileEntityRendererSign reflects the Dragonfly model only. Text and pictures
+// stay on local +Z, over the smooth north face of the board.
+fn sign_model_root(base: Vec3, wall: bool, rotation: u8) -> Mat4 {
+    sign_root(base, wall, rotation) * Mat4::from_scale(Vec3::new(1., 1., -1.))
+}
+
 /// Model transform of a sign board (`TileEntityRendererSign`), in 1/16 block units.
 pub(crate) fn sign_root(base: Vec3, wall: bool, rotation: u8) -> Mat4 {
     let yaw = if wall {
-        match rotation {
+        match rotation & 15 {
             2 => 180.,
+            3 => 0.,
             4 => 90.,
-            5 => -90.,
-            _ => 0.,
+            _ => -90.,
         }
     } else {
         f32::from(rotation & 15) * 360. / 16.
@@ -879,7 +900,7 @@ pub(crate) fn sign_root(base: Vec3, wall: bool, rotation: u8) -> Mat4 {
     let mut m = Mat4::from_translation(base + Vec3::new(0.5, 0., 0.5))
         * Mat4::from_rotation_y(-yaw.to_radians());
     if wall {
-        m *= Mat4::from_translation(Vec3::new(0., -1. / 48., -7. / 16.));
+        m *= Mat4::from_translation(Vec3::new(0., 0., -11. / 24.));
     }
     m * Mat4::from_scale(Vec3::splat(2. / 3. / 16.))
 }

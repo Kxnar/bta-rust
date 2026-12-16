@@ -338,6 +338,40 @@ fn fill_debug_grid(c: &mut ChunkData, seed: i64) {
             section.set_meta(x, 0, z, data);
         }
     }
+    ensure_debug_display_tiles(c);
+}
+
+// Chunk.setBlockIDWithMetadata creates these tiles, and Chunk.getTileEntity
+// recreates missing ones on lookup. Rust enumerates tags for rendering, so
+// also check the original grid cells when importing older Debug chunks.
+pub(crate) fn ensure_debug_display_tiles(c: &mut ChunkData) -> bool {
+    let before = c.tile_entities.len();
+    for x in (0..16).step_by(2) {
+        let column = i64::from(c.x_pos) * 8 + x as i64 / 2;
+        if !matches!(column, 640 | 710..=714 | 874 | 920..=923 | 1010..=1021 | 1075..=1082) {
+            continue;
+        }
+        let Some(tile) = crate::containers::Container::empty(column as u16) else {
+            continue; // Upper statue halves have no tile.
+        };
+        for z in (0..16).step_by(2) {
+            if c.get_block(x, 0, z) != column as u16 {
+                continue;
+            }
+            let pos = crate::BlockPos {
+                x: column as i32 * 2,
+                y: 0,
+                z: c.z_pos.wrapping_mul(16) + z as i32,
+            };
+            if !c.tile_entities[..before]
+                .iter()
+                .any(|tag| crate::containers::position(tag) == Some(pos))
+            {
+                c.tile_entities.push(tile.encode(pos, None));
+            }
+        }
+    }
+    c.tile_entities.len() != before
 }
 
 fn put(c: &mut ChunkData, x: usize, y: usize, z: usize, id: u16) {
@@ -449,6 +483,42 @@ mod tests {
             for z in (0..16).step_by(2) {
                 assert_eq!(section.get_block(6, 0, z), 850);
                 assert_eq!(section.get_meta(6, 0, z), (cz * 8) as u8 + z as u8 / 2);
+            }
+        }
+
+        for id in (640..=641)
+            .chain(710..=714)
+            .chain([874])
+            .chain(920..=923)
+            .chain(1010..=1021)
+            .chain(1075..=1082)
+        {
+            use crate::containers::{Container, position};
+            let mut grid = generator.generate(id / 8, 0);
+            generator.decorate(&mut grid);
+            let expected = Container::empty(id as u16);
+            let mut tiles = grid.tile_entities.iter().filter_map(|tag| {
+                let p = position(tag)?;
+                (p.x == id * 2).then_some((p, tag))
+            });
+            if expected.is_some() {
+                for z in (0..16).step_by(2) {
+                    let (p, tag) = tiles.next().unwrap();
+                    assert_eq!((p.y, p.z), (0, z));
+                    assert_eq!(Container::decode(tag), expected, "block {id}");
+                }
+            }
+            assert!(tiles.next().is_none(), "block {id}");
+            if id == 710 {
+                let pos = position(&grid.tile_entities[0]).unwrap();
+                let sign =
+                    Container::Sign(["keep".into(), String::new(), String::new(), String::new()]);
+                grid.tile_entities[0] = sign.encode(pos, None);
+                let saved = grid.tile_entities.clone();
+                grid.tile_entities.pop();
+                assert!(ensure_debug_display_tiles(&mut grid));
+                assert!(!ensure_debug_display_tiles(&mut grid));
+                assert_eq!(grid.tile_entities, saved);
             }
         }
 

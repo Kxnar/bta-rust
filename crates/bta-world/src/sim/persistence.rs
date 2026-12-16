@@ -3,8 +3,11 @@
 use super::*;
 
 /// `ChunkProviderThreaded.saveChunks(false)` (the default `CHUNK_PROVIDER`) returns
-/// after its seventh chunk.
+/// after its seventh chunk (kept exact for synchronous saves/tests).
 const PAUSE_SAVE_BATCH: usize = 7;
+/// In live async mode, drain dirty chunks quickly in the background so pauses and quits
+/// never inherit a huge backlog of newly generated chunks.
+const ASYNC_AUTOSAVE_BATCH: usize = 256;
 
 impl Sim {
     /// The end of `Minecraft.createAndStartWorld`: the player takes the chosen
@@ -19,28 +22,45 @@ impl Sim {
     }
     /// Checkpoint terrain, moving entities and the active player to their native NBT records.
     pub fn save_dirty_chunks(&mut self) -> io::Result<()> {
-        self.save_world_data()?;
-        self.world.save_dirty_chunks()
+        let tag = self.prepare_world_data()?;
+        self.world
+            .storage
+            .as_ref()
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotConnected, "world has no save directory")
+            })?
+            .discard_queued_metadata();
+        self.world.save_dirty_chunks_without_metadata()?;
+        let storage = self.world.storage.as_mut().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "world has no save directory")
+        })?;
+        storage.dimension.weather = self.weather_manager.saved();
+        storage.level.time = self.seasons.time;
+        storage.save_metadata_and_player(tag.clone())?;
+        self.original_player = tag;
+        Ok(())
     }
     /// `World.tick` periodic autosave (`saveWorld(false, null, true)`): checkpoints
-    /// world data and at most `PAUSE_SAVE_BATCH` (7) dirty chunks. When async eviction
-    /// is enabled (live play), hands compression and file writes to `bta-save`.
+    /// world data and a batch of dirty chunks. When async eviction is enabled (live play),
+    /// hands compression and file writes to `bta-save`.
     pub fn autosave_tick(&mut self) -> io::Result<()> {
         if self.world.storage.is_none() {
             return Ok(());
         }
         let async_write = self.world.async_eviction;
         self.save_world_data_and_metadata(async_write)?;
-        let _ = self
-            .world
-            .save_dirty_chunk_batch_mode(PAUSE_SAVE_BATCH, async_write)?;
+        let batch = if async_write {
+            ASYNC_AUTOSAVE_BATCH
+        } else {
+            PAUSE_SAVE_BATCH
+        };
+        let _ = self.world.save_dirty_chunk_batch_mode(batch, async_write)?;
         Ok(())
     }
     /// `World.pauseScreenSave(tickCount)`, called by `ScreenPause` on open (tick 0)
     /// and every screen tick: the first call writes the world data, then each call
-    /// writes one `ChunkProviderThreaded.saveChunks(false)` batch. `false` while
-    /// chunks remain (the pause screen shows "Saving..."); unsaved worlds report
-    /// done (`canSave() == false`).
+    /// writes dirty chunks. In async live mode, enqueues all dirty chunks at once for
+    /// parallel background compression and region writes.
     pub fn pause_screen_save(&mut self, tick: u32) -> io::Result<bool> {
         if self.world.storage.is_none() {
             return Ok(true);
@@ -49,9 +69,12 @@ impl Sim {
         if tick == 0 {
             self.save_world_data_and_metadata(async_write)?;
         }
-        let done = self
-            .world
-            .save_dirty_chunk_batch_mode(PAUSE_SAVE_BATCH, async_write)?;
+        let batch = if async_write {
+            usize::MAX
+        } else {
+            PAUSE_SAVE_BATCH
+        };
+        let done = self.world.save_dirty_chunk_batch_mode(batch, async_write)?;
         if async_write && done {
             let Some(storage) = self.world.storage.as_ref() else {
                 return Ok(true);
@@ -109,13 +132,22 @@ impl Sim {
     fn chunk_records(&self) -> std::collections::BTreeMap<ChunkPos, Vec<bta_core::nbt::NbtTag>> {
         self.entities.records(self.ridden_pig())
     }
-    fn save_world_data(&mut self) -> io::Result<()> {
-        self.save_world_data_inner(false, false)
-    }
     fn save_world_data_and_metadata(&mut self, async_write: bool) -> io::Result<()> {
-        self.save_world_data_inner(true, async_write)
+        let tag = self.prepare_world_data()?;
+        let storage = self.world.storage.as_mut().ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotConnected, "world has no save directory")
+        })?;
+        storage.dimension.weather = self.weather_manager.saved();
+        storage.level.time = self.seasons.time;
+        if async_write {
+            storage.enqueue_metadata_and_player(tag.clone())?;
+        } else {
+            storage.save_metadata_and_player(tag.clone())?;
+        }
+        self.original_player = tag;
+        Ok(())
     }
-    fn save_world_data_inner(&mut self, with_metadata: bool, async_write: bool) -> io::Result<()> {
+    fn prepare_world_data(&mut self) -> io::Result<bta_core::nbt::NbtTag> {
         self.maps.save(&self.world)?;
         let destinations = self.entities.positions().map(column);
         self.world.ensure_chunks(destinations)?;
@@ -161,24 +193,7 @@ impl Sim {
                 bta_core::nbt::NbtTag::Int(self.dimension),
             );
         }
-        let storage = self.world.storage.as_mut().ok_or_else(|| {
-            io::Error::new(io::ErrorKind::NotConnected, "world has no save directory")
-        })?;
-        storage.dimension.weather = self.weather_manager.saved();
-        storage.level.time = self.seasons.time;
-        if async_write && with_metadata {
-            storage.enqueue_metadata_and_player(tag.clone())?;
-        } else {
-            if !with_metadata {
-                storage.discard_queued_metadata();
-            }
-            storage.save_player(tag.clone())?;
-            if with_metadata {
-                storage.save_metadata()?;
-            }
-        }
-        self.original_player = tag;
-        Ok(())
+        Ok(tag)
     }
     /// Evict chunks outside the player-centered square of the given radius.
     /// Entities are removed from the simulation only after their records are saved.

@@ -185,6 +185,10 @@ impl Scene {
             0
         }
     }
+    pub(crate) fn pending_mesh(&self, pos: SectionPos) -> bool {
+        self.jobs.contains_key(&pos) || self.dirty.contains(&pos)
+    }
+
     pub(crate) fn active(&self) -> usize {
         self.jobs.len() + self.dirty.len()
     }
@@ -228,18 +232,14 @@ impl Scene {
         self.dirty_needs_rebuild = true;
     }
     pub(crate) fn reset(&mut self) -> Result<()> {
-        if let Some(r) = self.deferred.take() {
-            self.jobs.remove(&r.pos);
+        for (_, cancel) in self.jobs.drain() {
+            cancel.store(true, Ordering::Relaxed);
         }
-        while !self.jobs.is_empty() {
-            let r = self.mesh_pool.rx.recv()?;
-            if !r.is_cancelled() {
-                self.jobs.remove(&r.pos);
-            }
-        }
-        for p in self.ready.clone() {
-            self.remove(p);
-        }
+        self.deferred = None;
+        while self.mesh_pool.rx.try_recv().is_ok() {}
+        self.resident.clear();
+        self.quads.reset();
+        self.custom.reset();
         self.ready.clear();
         self.light.clear();
         self.dirty.clear();
