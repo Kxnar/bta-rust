@@ -94,7 +94,12 @@ fn live_catalog_pick_and_stack() {
                 );
                 let expected = (
                     fields[3].parse::<u16>().unwrap(),
-                    fields[4].parse::<u16>().unwrap(),
+                    // ItemStack.useItemOnBlock returns before the tile tick.
+                    // Sim::step also lets the sensor detect the player in front.
+                    match fields[4].parse::<u16>().unwrap() {
+                        500 => 501,
+                        block => block,
+                    },
                     fields[5].parse::<u8>().unwrap(),
                 );
                 if actual != expected {
@@ -156,7 +161,10 @@ fn survival_pickup(reg: std::sync::Arc<RegistryBundle>) {
     sim.execute_command("/gamerule doMobSpawning false");
     sim.player.position = DVec3::new(8.5, 10., 8.5);
     sim.player.set_creative(false);
-    sim.world.ensure_chunk(ChunkPos { x: 0, z: 0 }).unwrap();
+    // Dropped entities are ticked only while the surrounding 5x5 area is loaded.
+    sim.world
+        .ensure_chunks((-2..=2).flat_map(|x| (-2..=2).map(move |z| ChunkPos { x, z })))
+        .unwrap();
     sim.world
         .set_block(BlockPos { x: 8, y: 9, z: 8 }, ids::STONE, 0);
     for stack in stacks {

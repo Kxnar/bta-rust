@@ -793,7 +793,7 @@ impl Sim {
         } else if id == CACTUS && p == q {
             // Growth can put a new segment beside a pre-existing solid block.
             self.check_plant_support(q);
-        } else if id == PORTAL_NETHER {
+        } else if id == PORTAL_NETHER && q != p {
             // PORTAL-03: BlockLogicPortal.onNeighborChanged.
             self.world.portal_neighbor_changed(q);
         }

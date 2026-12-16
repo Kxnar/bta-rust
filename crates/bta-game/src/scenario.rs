@@ -115,7 +115,10 @@ pub(crate) enum ScenarioStep {
     /// One tick carrying a single command and otherwise idle input.
     Command(InputCommand),
     /// Run a simulation command in the private world and check its reply.
-    GameCommand { line: String, expect: String },
+    GameCommand {
+        line: String,
+        expect: String,
+    },
     /// Press a physical hotbar digit using the live keyboard mapping.
     KeyPress(String),
     /// Renderer hook; in sim-only mode a state checkpoint is recorded instead.

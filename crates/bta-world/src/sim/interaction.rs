@@ -1232,6 +1232,11 @@ impl Sim {
     pub(super) fn can_place_at(&self, q: BlockPos, id: u16, face: Direction) -> bool {
         self.can_place_inside(q)
             && match id {
+                522 | 523 | 525 => false,
+                591 | 593 | 595 | 597 | 599 => {
+                    self.world.block(q.offset(Direction::Down)) == id - 1
+                }
+                690 | 691 => self.world.block(q.offset(Direction::Down)) == 700,
                 510..=512 | 540..=542 | OVERLAY_PEBBLES => self.full_support_below(q),
                 REDSTONE_WIRE => self.center_supported(q, Direction::Down),
                 id if redstone::plate(id) => self.center_supported(q, face.opposite()),
@@ -1294,9 +1299,9 @@ impl Sim {
         if self.place_layer_item(hit, stack, id, hit_y, events) {
             return;
         }
-        if (590..=599).contains(&id) {
-            id &= !1;
-        }
+        // Raw block IDs can also be obtained with /give. Only dedicated
+        // door, bed and statue items place and orient a pair of blocks.
+        let paired_item = stack.id >= 16384;
         let data = stack.meta as u8;
         let q = if id == ALGAE {
             p.offset(Direction::Up)
@@ -1305,6 +1310,9 @@ impl Sim {
         } else {
             p.offset(hit.face)
         };
+        if id == 852 && !redstone::powered(&self.world, q) {
+            id = 853;
+        }
         if id == 825 {
             if let Some(pos) = self.place_rubyglass(q, hit.face) {
                 if !self.player.creative() {
@@ -1370,7 +1378,7 @@ impl Sim {
             redstone::MATCHER | redstone::MATCHER_ACTIVE => axis_meta(dirs.facing),
             90 | 91 => (data & !3) | ((rotation + 2) & 3),
             WORKBENCH => dirs.horizontal.opposite() as u8,
-            261 | 500 | ACTIVATOR | DISPENSER | 790..=793 => dirs.facing.opposite() as u8,
+            261 | 500 | 501 | ACTIVATOR | DISPENSER | 790..=793 => dirs.facing.opposite() as u8,
             520 | 521 | 524 => {
                 dirs.facing.opposite() as u8
                     | match id {
@@ -1426,7 +1434,7 @@ impl Sim {
                 };
                 (data & 0xf0) | side
             }
-            590..=599 => {
+            590..=599 if paired_item => {
                 let left = Direction::HORIZONTAL[((rotation + 1) % 4) as usize];
                 let right = left.opposite();
                 let support = |dir| {
@@ -1456,7 +1464,7 @@ impl Sim {
                 // including unpainted doors. Activators use the same encoding.
                 hinge | ((15 - (data & 15)) << 4)
             }
-            id if block_props::statue_bottom(id) == Some(true) => {
+            id if paired_item && block_props::statue_bottom(id) == Some(true) => {
                 if self.placement_rotation.is_some() {
                     (PlacementDirections::rotation(dirs.heading) * 4 + 8) & 15
                 } else {
@@ -1464,7 +1472,7 @@ impl Sim {
                         as u8
                 }
             }
-            610 => PlacementDirections::rotation(dirs.heading),
+            610 if paired_item => PlacementDirections::rotation(dirs.heading),
             512 => rotation & 1,
             550 => {
                 let direction = if self.placement_rotation.is_some() {
@@ -1494,7 +1502,7 @@ impl Sim {
         if self.placement_blocked(q, id, meta) {
             return;
         }
-        if (590..=599).contains(&id) {
+        if paired_item && (590..=599).contains(&id) {
             let up = q.offset(Direction::Up);
             if !self.world.contains(up)
                 || !self.world.blocks.is_replaceable(self.world.block(up))
@@ -1508,7 +1516,7 @@ impl Sim {
             }
             self.world.set_block(up, id + 1, meta);
         }
-        if id == 610 {
+        if paired_item && id == 610 {
             let h = q.offset(redstone::repeater_input(meta));
             if !self.world.contains(h)
                 || !self.world.blocks.is_replaceable(self.world.block(h))
@@ -1519,7 +1527,7 @@ impl Sim {
             self.world.set_block(h, id, meta | 8);
         }
         if self.world.set_block(q, id, meta) {
-            if block_props::statue_bottom(id) == Some(true) {
+            if paired_item && block_props::statue_bottom(id) == Some(true) {
                 self.world.set_block(q.offset(Direction::Up), id + 1, meta);
             }
             self.world.apply_item_tile_data(q, stack);

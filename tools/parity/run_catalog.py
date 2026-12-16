@@ -98,10 +98,14 @@ def main():
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "catalog.json"
         path.write_text(json.dumps(scenario()), encoding="utf-8")
-        subprocess.run([
+        run = subprocess.run([
             args.probe_bin, "play", "--headless", "--scenario", path, "--render-distance", "3",
             "--screenshot-dir", args.output, "--report", args.output / "report.json",
-        ], check=True)
+        ], stdout=subprocess.PIPE, text=True)
+        for line in run.stdout.splitlines():
+            if "FAIL" in line or line.startswith("PASS:"):
+                print(line)
+        raise SystemExit(run.returncode)
 
 
 if __name__ == "__main__":
