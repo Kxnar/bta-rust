@@ -1034,6 +1034,28 @@ mod tests {
     /// SIM-04: pigmen drop pork, raw gold or a gold sword, never cloth.
     #[test]
     fn mob_death_loot_and_special_drops() {
+        // 8.0.1 MobSnowman.dropDeathItems, seeded before the two death-pitch draws.
+        // The wiki's Snowball page omits both rare ice cream drops.
+        for (seed, bucket) in [
+            (0, None),
+            (3720, Some((16562, 1))),
+            (1744, Some((16563, 3))),
+        ] {
+            let mut mobs = Entities::default();
+            let id = spawn(&mut mobs, MobSpecies::Snowman, DVec3::new(0.5, 7., 0.5));
+            mobs.extra[0].rng = JavaRandom::new(seed);
+            kill(&mut mobs, id, MobSpecies::Snowman, Attacker::Player);
+            let loot = drops(&mobs);
+            let mut rest = loot.as_slice();
+            if let Some((id, charges)) = bucket {
+                let expected = ItemStack::new(id, 1)
+                    .filled_bucket("minecraft:icecream", charges)
+                    .unwrap();
+                assert_eq!(rest.first(), Some(&expected));
+                rest = &rest[1..];
+            }
+            assert!(rest.len() <= 2 && rest.iter().all(|s| *s == ItemStack::new(16460, 1)));
+        }
         {
             let mut mobs = Entities::default();
             for i in 0..200 {
