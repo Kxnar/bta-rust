@@ -441,7 +441,12 @@ impl Sim {
             {
                 self.thin_leaf_layer(p);
             }
-            690 | 691 if self.light(up) >= 9 => self.crop(p, id),
+            690 | 691 => {
+                self.check_plant_support(p);
+                if self.world.block(p) == id && self.light(up) >= 9 {
+                    self.crop(p, id);
+                }
+            }
             700 => self.hydrate(p),
             FIRE | FIRE_COLD | FIRE_SULFURIC => self.fire_tick(p),
             MAGMA | BRIMTHAW => self.melt_block(p, id),
@@ -1364,6 +1369,75 @@ mod plant_tests {
 
     fn season(sim: &mut Sim, season: crate::seasons::Season) {
         sim.seasons = crate::seasons::SeasonState::fixed(0, season);
+    }
+
+    #[test]
+    fn crop_ticks_recheck_support_even_in_darkness() {
+        let mut sim = scene();
+        for crop in [690, 691] {
+            sim.world.set_block(SOIL, 700, 1);
+            sim.world.set_block(PLANT, crop, 1);
+            sim.world.set_block(offset(PLANT, 0, 2, 0), STONE, 0);
+            sim.world.write_light(PLANT, 0, 0);
+            sim.random_block(PLANT);
+            assert_eq!(sim.world.block(PLANT), AIR);
+        }
+    }
+
+    #[test]
+    fn cactus_growth_breaks_against_a_preexisting_wall() {
+        let mut sim = scene();
+        let top = PLANT.offset(Direction::Up);
+        sim.world.set_block(SOIL, DIRT_SCORCHED, 0);
+        sim.world.set_block(PLANT, CACTUS, 15);
+        sim.world.set_block(top.offset(Direction::East), STONE, 0);
+        sim.scheduled_blocks();
+        sim.random_block(PLANT);
+        assert_eq!(sim.world.block(top), CACTUS);
+        sim.scheduled_blocks();
+        assert_eq!(sim.world.block(top), AIR);
+        assert_eq!(sim.world.block(PLANT), CACTUS);
+        assert_eq!(sim.world.meta(PLANT), 0);
+    }
+
+    #[test]
+    fn bonemeal_moss_requires_exposure_and_darkness() {
+        let mut sim = scene_in(WorldType::NetherSkyblock);
+        let pos = BlockPos { y: 142, ..PLANT };
+        let target = pos.offset(Direction::West);
+        let light = target.offset(Direction::Up);
+        for source in 240..=243 {
+            sim.world.set_block(pos, source, 0);
+            sim.world.set_block(target, LOG_OAK, 2);
+            sim.inventory.slots[0] = Some(ItemStack::with_meta(DYE, 2, 15));
+            sim.world.set_block(light, TORCH_COAL, 5);
+            assert!(!sim.bonemeal_moss(pos));
+            assert_eq!(sim.world.block(target), LOG_OAK);
+            sim.world.set_block(light, AIR, 0);
+            assert!(sim.farm_use(pos, Direction::Up, &mut vec![]));
+            assert_eq!(sim.world.block(target), LOG_OAK_MOSSY);
+            assert_eq!(sim.inventory.held().unwrap().count, 1);
+        }
+        for face in Direction::ALL {
+            sim.world.set_block(pos.offset(face), STONE, 0);
+        }
+        assert!(!sim.bonemeal_moss(pos));
+        assert_eq!(sim.inventory.held().unwrap().count, 1);
+    }
+
+    #[test]
+    fn wheat_seed_yield_is_independent_of_tool() {
+        let sim = scene();
+        for held in [None, Some(ItemStack::new(16422, 1))] {
+            for roll in 0..3 {
+                let mut rng = rolls(&[(3, roll)]);
+                for age in 0..=7 {
+                    let seeds = inventory::harvest_drop(&sim.registry, 690, age, held, &mut rng);
+                    let count = if age == 7 { roll as u16 + 1 } else { 1 };
+                    assert_eq!(seeds, Some(ItemStack::new(SEEDS_WHEAT, count)));
+                }
+            }
+        }
     }
 
     #[test]
