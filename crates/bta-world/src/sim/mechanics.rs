@@ -458,7 +458,30 @@ impl Sim {
         let meta = self.world.meta(pos);
         // A solid tail is the single block trapped against a crushing surface.
         let crushed = !matches!(id, 710..=714) && !self.world.blocks.is_replaceable(id);
-        let drops = if crushed && piston != 524 {
+        // Steel uses PISTON_CRUSH for a trapped block. A fragile tail
+        // broken while pushing still uses WORLD, like an ordinary break.
+        let crush_drop = if crushed && piston == 524 {
+            match id {
+                LOG_SCORCHED => Some(ItemStack::with_meta(COAL, 1, 1)),
+                10..=18 => Some(ItemStack::new(GRAVEL, 1)),
+                GRAVEL => Some(ItemStack::new(SAND, 1)),
+                SANDSTONE | 1086 => {
+                    let sand = if id == SANDSTONE { SAND } else { 1085 };
+                    Some(ItemStack::new(
+                        sand,
+                        1 + self.drop_rng.next_int_bounded(2) as u16,
+                    ))
+                }
+                1033 => Some(ItemStack::new(741, 1)), // Cobbled gloomstone to ash.
+                811 => Some(ItemStack::new(810, 1)),  // Soul schist to soul sand.
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let drops = if let Some(stack) = crush_drop {
+            [Some(stack), None]
+        } else if crushed && piston != 524 {
             [
                 inventory::block_drop(&self.registry, id, meta, true, &mut self.drop_rng),
                 None,

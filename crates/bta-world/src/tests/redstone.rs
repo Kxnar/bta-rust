@@ -837,3 +837,43 @@ fn matcher_reads_capped_conduit_strength() {
     assert_eq!(sim.world.meta(p(9, 7, 8)), 0xb0);
     assert_eq!(sim.world.block(eye), 1040);
 }
+
+// Steel Piston: a single block trapped against obsidian is crushed rather
+// than launched. Check the item entity, including charcoal's coal subtype.
+#[test]
+fn steel_piston_crush_drops() {
+    for (piston, block, item, meta) in [
+        (524, LOG_SCORCHED, COAL, 1),
+        (520, LOG_SCORCHED, LOG_SCORCHED, 0),
+        (521, LOG_SCORCHED, LOG_SCORCHED, 0),
+        (524, COBBLE_STONE, GRAVEL, 0),
+        (524, 18, GRAVEL, 0),
+        (524, COBBLE_NETHERRACK, COBBLE_NETHERRACK, 0),
+        (524, GRAVEL, SAND, 0),
+        (524, SANDSTONE, SAND, 0),
+        (524, 1086, 1085, 0),
+        (524, 1033, 741, 0),
+        (524, 811, 810, 0),
+    ] {
+        let mut sim = loaded(1);
+        sim.world
+            .set_block(p(8, 12, 8), piston, Direction::East as u8);
+        sim.world.set_block(p(9, 12, 8), block, 0);
+        sim.world.set_block(p(10, 12, 8), OBSIDIAN, 0);
+        sim.world.set_block(p(7, 12, 8), 434, 0);
+        step(&mut sim, 1);
+        let drops = dropped(&sim);
+        assert_eq!(drops.len(), 1, "{piston} crushing {block}");
+        assert_eq!(
+            (drops[0].id, drops[0].meta),
+            (item, meta),
+            "{piston} crushing {block}"
+        );
+        let limit = if matches!(block, SANDSTONE | 1086) {
+            2
+        } else {
+            1
+        };
+        assert!((1..=limit).contains(&drops[0].count));
+    }
+}
