@@ -745,7 +745,13 @@ fn armor_specialties_and_wolf_body_protection() {
         let mut player = Player::new(DVec3::ZERO);
         player.armor = [0, 1, 2, 3].map(|slot| Some(ItemStack::new(first + slot, 1)));
         assert!(player.hurt(2, 10, kind, None));
-        let damage = 10.0 * (1.0_f32 - resistance).max(0.01);
+        // Java adds four f32 contributions. For gold the sum is just over
+        // 70%, so rounding down a ten-point hit can yield two damage.
+        let total: f32 = [3., 8., 6., 3.]
+            .into_iter()
+            .map(|points| resistance * (points / 20.0_f32))
+            .sum();
+        let damage = 10.0 * (1.0_f32 - total).max(0.01);
         assert!(((damage.floor() as i32)..=(damage.ceil() as i32)).contains(&(20 - player.health)));
         assert!(player.armor.iter().all(|slot| slot.unwrap().meta > 0));
         let body = crate::entities::wolf_armor_material(wolf).unwrap();
