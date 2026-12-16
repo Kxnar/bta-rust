@@ -188,10 +188,16 @@ pub(crate) fn default_maximum(id: u16) -> u16 {
         crate::ids::FOOD_CAKE
         | crate::ids::FOOD_PUMPKIN_PIE
         | crate::ids::PAINTBRUSH
+        | crate::ids::TOOL_BOW
+        | crate::ids::ICE_SKATES
+        | 16387
+        | 16529
+        | 16556..=16561
         | crate::ids::QUIVER
         | crate::ids::QUIVER_GOLD
         | crate::ids::HANDCANNON_LOADED
         | crate::ids::HANDCANNON_UNLOADED => 1,
+        _ if mining_tool(id).is_some() || armor_properties(id).is_some() => 1,
         _ => food_properties(id).map_or(64, |v| v.2),
     }
 }
@@ -655,10 +661,42 @@ pub(crate) fn fallback_registry() -> RegistryBundle {
         props.fuel_ticks = ticks;
         props.attack_damage = 1;
     }
-    for (id, damage) in [(TOOL_BOW, 384), (HANDCANNON_LOADED, 100)] {
+    for (id, damage) in [
+        (TOOL_BOW, 384),
+        (HANDCANNON_LOADED, 100),
+        (HANDCANNON_UNLOADED, 100),
+        (16387, 192),  // Iron fire striker
+        (16529, 4608), // Steel fire striker
+    ] {
         let props = r.item_properties.entry(id).or_default();
         props.max_damage = damage;
         props.attack_damage = 1;
+    }
+    r.item_properties.entry(TOOL_BOW).or_default().fuel_ticks = 300;
+    // ItemTool and ItemToolSword use different damage formulas. Diamond
+    // overrides its material damage to four while retaining mining level three.
+    for id in TOOL_SHOVEL_IRON..=16528 {
+        let Some(tool) = mining_tool(id) else {
+            continue;
+        };
+        let props = r.item_properties.entry(id).or_default();
+        props.max_damage = i32::from(tool.durability);
+        props.mining_speed = tool.efficiency;
+        let bonus = if matches!(id, 16404..=TOOL_AXE_DIAMOND | 16421) {
+            4
+        } else {
+            tool.level
+        };
+        props.attack_damage = match tool.kind {
+            ToolKind::Sword => 4 + 2 * bonus,
+            ToolKind::Axe | ToolKind::Hoe => 3 + bonus,
+            ToolKind::Pickaxe => 2 + bonus,
+            ToolKind::Shovel => 1 + bonus,
+            ToolKind::Shears => 1,
+        };
+        if tool.level == 0 {
+            props.fuel_ticks = 500;
+        }
     }
     let stack = |key: &str, amount| ItemStackSpec {
         id: format!("minecraft:block/{key}"),
@@ -934,6 +972,7 @@ fn fallback_harvestable(block: u16, tool: Option<Tool>) -> bool {
     }
     let level = match block {
         crate::ids::OBSIDIAN => 3,
+        // ItemToolPickaxe.miningLevels omits permafrost ore variants in 8.0.1.
         360..=363 | 380..=383 | 431 | 433 => 1,
         370..=373 | 390..=393 | 400..=403 | 410..=413 | 420..=422 | 432 | 434..=435 | 437 => 2,
         _ => 0,

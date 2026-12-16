@@ -1123,3 +1123,47 @@ fn pebbles_jukebox_snowballs_and_switches() {
         assert!(release);
     }
 }
+
+#[test]
+fn pickaxe_tiers_for_storage_blocks_and_nether_coal() {
+    let sim = Sim::new(flat()).unwrap();
+    for (pick, level) in [
+        (TOOL_PICKAXE_WOOD, 0),
+        (TOOL_PICKAXE_STONE, 1),
+        (TOOL_PICKAXE_IRON, 2),
+        (TOOL_PICKAXE_GOLD, 2),
+        (TOOL_PICKAXE_DIAMOND, 3),
+        (TOOL_PICKAXE_STEEL, 3),
+    ] {
+        let held = Some(ItemStack::new(pick, 1));
+        for block in [420, 421, 422, 431, 432, 433, 434, 435, 437] {
+            let required = if matches!(block, 431 | 433) { 1 } else { 2 };
+            let props = inventory::MiningProperties::for_block(&sim.registry, block, held);
+            assert_eq!(props.harvestable, level >= required, "{pick} on {block}");
+            assert_eq!(props.silk_touch, pick == TOOL_PICKAXE_GOLD);
+        }
+    }
+}
+
+#[test]
+fn tool_materials_have_distinct_damage_wear_and_fuel() {
+    let reg = inventory::fallback_registry();
+    for (ids, sword, durability, fuel) in [
+        ([16396, 16397, 16398, 16399, 16418], 4, 64, 500),
+        ([16400, 16401, 16402, 16403, 16419], 6, 128, 0),
+        ([16395, 16384, 16385, 16386, 16420], 8, 384, 0),
+        ([16411, 16412, 16413, 16414, 16422], 8, 384, 0),
+        ([16404, 16405, 16406, 16407, 16421], 12, 1536, 0),
+        ([16493, 16494, 16495, 16496, 16497], 10, 4608, 0),
+    ] {
+        let axe = sword / 2 + 1;
+        for (id, damage) in ids.into_iter().zip([sword, axe - 2, axe - 1, axe, axe]) {
+            let stack = ItemStack::new(id, 1);
+            assert_eq!(stack.max_stack_size(&reg), 1);
+            assert_eq!(Furnace::fuel_ticks(&reg, stack), fuel);
+            assert_eq!(reg.item_props(id).unwrap().attack_damage, damage);
+            let wear = if id == ids[0] { 1 } else { 2 };
+            assert_eq!(inventory::attack_tool_wear(id), Some((wear, durability)));
+        }
+    }
+}

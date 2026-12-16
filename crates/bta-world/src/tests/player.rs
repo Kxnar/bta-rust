@@ -729,3 +729,29 @@ fn player_fluid_fire_and_fall_mechanics() {
         assert_eq!(sim.player.fire_bar(), 10);
     }
 }
+
+#[test]
+fn armor_specialties_and_wolf_body_protection() {
+    use crate::entities::DamageType::{Blast, Combat, Fall, Fire};
+    // Full suits and WolfArmorShape.BODY use 20 and 10 protection points.
+    for (first, wolf, kind, resistance) in [
+        (16426, 16556, Fall, 1.20),
+        (16430, 16557, Combat, 1.20),
+        (16434, 16558, Combat, 0.45),
+        (16438, 16559, Fire, 1.24),
+        (16442, 16560, Combat, 0.70),
+        (16489, 16561, Blast, 1.50),
+    ] {
+        let mut player = Player::new(DVec3::ZERO);
+        player.armor = [0, 1, 2, 3].map(|slot| Some(ItemStack::new(first + slot, 1)));
+        assert!(player.hurt(2, 10, kind, None));
+        let damage = 10.0 * (1.0_f32 - resistance).max(0.01);
+        assert!(((damage.floor() as i32)..=(damage.ceil() as i32)).contains(&(20 - player.health)));
+        assert!(player.armor.iter().all(|slot| slot.unwrap().meta > 0));
+        let body = crate::entities::wolf_armor_material(wolf).unwrap();
+        assert_eq!(
+            body.weight * body.resist[kind.resist_index().unwrap()],
+            resistance / 2.
+        );
+    }
+}

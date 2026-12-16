@@ -1,26 +1,8 @@
 use super::*;
-use bta_core::registry::ItemDef;
 
 fn fixture() -> (Sim, BlockPos) {
-    let mut registry = crate::inventory::fallback_registry();
-    registry.items.extend(
-        [(16487, 384), (16387, 192)].map(|(id, max_damage)| ItemDef {
-            id,
-            namespace_id: String::new(),
-            translation_key: String::new(),
-            max_stack_size: 1,
-            max_damage,
-            has_subtypes: false,
-            is_block_item: false,
-            block_id: None,
-            icon_texture: None,
-        }),
-    );
     let world = World::new(555, WorldType::Flat);
-    (
-        Sim::with_registry(world, Arc::new(registry)).unwrap(),
-        BlockPos { x: 8, y: 14, z: 8 },
-    )
+    (Sim::new(world).unwrap(), BlockPos { x: 8, y: 14, z: 8 })
 }
 
 fn use_on(sim: &mut Sim, pos: BlockPos, face: Direction) {
@@ -2583,5 +2565,33 @@ fn wiki_statue_item_variants_and_pose_cycle() {
         }
         sim.world.set_block(top, AIR, 0);
         sim.world.set_block(base, AIR, 0);
+    }
+}
+
+#[test]
+fn fire_striker_wear_requires_successful_ignition() {
+    for (id, durability) in [(16387, 192), (16529, 4608)] {
+        let (mut sim, pos) = fixture();
+        let above = pos.offset(Direction::Up);
+        sim.world.set_block(pos, STONE, 0);
+        sim.world.set_block(above, STONE, 0);
+        sim.inventory.slots[0] = Some(ItemStack::with_meta(id, 1, durability));
+        use_on(&mut sim, pos, Direction::Up);
+        assert_eq!(sim.inventory.held().unwrap().meta, durability);
+        sim.world.set_block(above, AIR, 0);
+        use_on(&mut sim, pos, Direction::Up);
+        assert_eq!(sim.world.block(above), FIRE);
+        assert!(sim.inventory.held().is_none());
+
+        sim.world.set_block(pos, 580, 0);
+        sim.inventory.slots[0] = Some(ItemStack::new(id, 1));
+        use_on(&mut sim, pos, Direction::Up);
+        assert_eq!(sim.inventory.held().unwrap().meta, 1);
+        assert_eq!(sim.world.block(pos), AIR);
+        let tnt = sim
+            .extended_entities()
+            .find(|e| e.pose.kind == crate::entities::WorldEntityKind::PrimedTnt)
+            .unwrap();
+        assert_eq!(tnt.fuse, Some(80));
     }
 }
