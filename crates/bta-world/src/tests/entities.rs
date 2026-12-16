@@ -639,3 +639,29 @@ fn boat_and_vehicle_seat_physics() {
         }
     }
 }
+
+#[test]
+fn wiki_boat_breaks_into_three_planks_and_two_sticks_on_cactus() {
+    let mut sim = Sim::new(flat_area()).unwrap();
+    sim.world.set_block(p(9, 6, 8), SAND, 0);
+    sim.world.set_block(p(9, 7, 8), CACTUS, 0);
+    let boat = sim.entities.spawn_extended(
+        entities::WorldEntityKind::Boat,
+        DVec3::new(8.3, 7.3, 8.5),
+        DVec3::ZERO,
+    );
+    // A cactus hits for one each tick. The hull recovers one damage unit
+    // per tick, so the fifth contact crosses the 40-unit threshold.
+    for _ in 0..4 {
+        sim.step(InputFrame::default()).unwrap();
+        assert!(sim.entities.data_mut(boat).is_some());
+    }
+    sim.step(InputFrame::default()).unwrap();
+    assert!(sim.entities.data_mut(boat).is_none());
+    let mut drops = Vec::new();
+    sim.entities.visit_dropped(|_, stack| {
+        drops.extend(std::iter::repeat_n(stack.id, stack.count as usize));
+    });
+    drops.sort_unstable();
+    assert_eq!(drops, [PLANKS_OAK, PLANKS_OAK, PLANKS_OAK, 16408, 16408]);
+}

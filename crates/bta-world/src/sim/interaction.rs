@@ -598,29 +598,17 @@ impl Sim {
     /// sneaking spawns the wand's `monster` entity (a pig by default) half a
     /// block out from the clicked face, and the wand stays held.
     pub(super) fn use_spawner_wand(&mut self, hit: RaycastHit) -> bool {
-        use crate::entities::WorldEntityKind;
         let Some(stack) = self.inventory.held() else {
             return false;
         };
-        if stack.id != 16536 || !self.player.creative() || self.player.crouched {
+        if stack.id != SPAWNER_WAND || !self.player.creative() || self.player.crouched {
             return false;
         }
-        let key = match stack.data.get().get("monster") {
-            Some(bta_core::nbt::NbtTag::String(id)) if !id.is_empty() => id.clone(),
-            _ => "Pig".to_owned(),
-        };
-        // Entity ids may be stored in the legacy dispatcher spelling ("Pig").
-        let kind = WorldEntityKind::from_key(&crate::containers::spawner_mob_id(&key));
-        if let Some(kind) = kind {
-            let (nx, ny, nz) = hit.face.normal();
-            let at = DVec3::new(
-                f64::from(hit.pos.x) + 0.5 + f64::from(nx) * 0.5,
-                f64::from(hit.pos.y) + 0.5 + f64::from(ny) * 0.5,
-                f64::from(hit.pos.z) + 0.5 + f64::from(nz) * 0.5,
-            );
-            let id = self.entities.spawn_extended(kind, at, DVec3::ZERO);
-            self.entities.spawn_init(&self.world, id);
-        }
+        let center = effects::center(hit.pos);
+        self.spawn_from_wand(
+            stack,
+            center.lerp(effects::center(hit.pos.offset(hit.face)), 0.5),
+        );
         true
     }
     /// `farm_use` plus STAT-21: `Item.onUseOnBlock` returning true counts a use.
@@ -1116,12 +1104,6 @@ impl Sim {
         let Some(stack) = self.inventory.held() else {
             return false;
         };
-        if stack.id == SPAWNER_WAND && self.player.creative() && !self.player.crouched {
-            // ItemWandSpawner centers the spawn on the clicked face.
-            let center = effects::center(p);
-            self.spawn_from_wand(stack, center.lerp(effects::center(p.offset(hit.face)), 0.5));
-            return true;
-        }
         if id == 712 && self.mark_map_flag(p, stack) {
             return true;
         }

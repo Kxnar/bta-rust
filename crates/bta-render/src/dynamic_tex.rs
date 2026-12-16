@@ -96,10 +96,53 @@ fn rotate_dial(out: &mut [u8], width: usize, height: usize, dial: &[u8], side: u
     }
 }
 
-pub(crate) struct Clock {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Instrument {
+    Clock,
+    Calendar,
+    Compass,
+}
+
+impl Instrument {
+    pub(crate) fn texture(self) -> &'static str {
+        match self {
+            Self::Clock => "item/tool_clock",
+            Self::Calendar => "item/tool_calendar",
+            Self::Compass => "item/tool_compass",
+        }
+    }
+}
+
+// DynamicTextureCompass draws a foreshortened crossbar and two-tone needle.
+fn compass_needle(out: &mut [u8], width: usize, height: usize, angle: f64) {
+    let (sin, cos) = angle.sin_cos();
+    let scale = width as f64 / 16.;
+    let mut draw = |x: f64, y: f64, red: bool| {
+        let x = (width as f64 * 0.5 + 0.5 + x * 0.3) as usize;
+        let y = (height as f64 * 0.5 - 0.5 + y * 0.15) as usize;
+        if x < width && y < height {
+            let i = 4 * (x + y * width);
+            out[i..i + 4].copy_from_slice(if red {
+                &[255, 20, 20, 255]
+            } else {
+                &[100, 100, 100, 255]
+            });
+        }
+    };
+    let radius = (4. * scale) as i32;
+    for i in -radius..=radius {
+        draw(cos * i as f64, -sin * i as f64, false);
+    }
+    for i in (-8. * scale) as i32..=(16. * scale) as i32 {
+        draw(sin * i as f64, cos * i as f64, i >= 0);
+    }
+}
+
+pub(crate) struct InstrumentTexture {
+    kind: Instrument,
     pub(crate) layer: u16,
     face: bta_assets::RgbaImage,
-    dial: bta_assets::RgbaImage,
+    dial: Option<bta_assets::RgbaImage>,
     pixels: Vec<u8>,
     angle: f64,
     delta: f64,
@@ -107,12 +150,23 @@ pub(crate) struct Clock {
     random: bta_core::rng::JavaRandom,
 }
 
-impl Clock {
-    pub(crate) fn load(assets: &bta_assets::PreparedAssets, layer: u16) -> anyhow::Result<Self> {
-        let face = assets.load_texture("item/tool_clock.png")?;
-        let dial = assets.load_texture("misc/dial.png")?;
-        anyhow::ensure!(dial.width == dial.height, "clock dial must be square");
+impl InstrumentTexture {
+    pub(crate) fn load(
+        assets: &bta_assets::PreparedAssets,
+        layer: u16,
+        kind: Instrument,
+    ) -> anyhow::Result<Self> {
+        let face = assets.load_texture(&format!("{}.png", kind.texture()))?;
+        let dial = match kind {
+            Instrument::Clock => Some(assets.load_texture("misc/dial.png")?),
+            Instrument::Calendar => Some(assets.load_texture("misc/dialseason.png")?),
+            Instrument::Compass => None,
+        };
+        if let Some(dial) = &dial {
+            anyhow::ensure!(dial.width == dial.height, "instrument dial must be square");
+        }
         Ok(Self {
+            kind,
             layer,
             pixels: face.rgba.clone(),
             face,
@@ -131,7 +185,11 @@ impl Clock {
 
     fn step(&mut self, target: f64) {
         // Java wraps using float constants, but integrates the motion in doubles.
-        let pi = f64::from(std::f32::consts::PI);
+        let pi = if self.kind == Instrument::Compass {
+            std::f64::consts::PI
+        } else {
+            f64::from(std::f32::consts::PI)
+        };
         let mut error = target - self.angle;
         while error < -pi {
             error += 2. * pi;
@@ -152,12 +210,24 @@ impl Clock {
         for back in (0..steps).rev() {
             let target = world.source.map_or(0., |source| {
                 let kind = source.generator.world_type;
-                if kind.is_nether() {
+                if kind.is_nether()
+                    || (self.kind == Instrument::Calendar && world.season.fixed.is_some())
+                {
                     return self.random.next_double() * std::f64::consts::TAU;
                 }
                 let mut season = world.season;
                 season.time = season.time.wrapping_sub(back as i64);
-                -f64::from(kind.celestial_angle(&season, 1.)) * std::f64::consts::TAU
+                match self.kind {
+                    Instrument::Clock => {
+                        -f64::from(kind.celestial_angle(&season, 1.)) * std::f64::consts::TAU
+                    }
+                    Instrument::Calendar => {
+                        let year = 4 * bta_world::seasons::SEASON_TICKS;
+                        let progress = (season.time % year) as f32 / year as f32;
+                        f64::from(progress - 0.25) * std::f64::consts::TAU
+                    }
+                    Instrument::Compass => world.compass_angle,
+                }
             });
             self.step(target);
         }
@@ -166,12 +236,21 @@ impl Clock {
 
     fn render(&mut self) -> &[u8] {
         self.pixels.copy_from_slice(&self.face.rgba);
+        let Some(dial) = &self.dial else {
+            compass_needle(
+                &mut self.pixels,
+                self.face.width as usize,
+                self.face.height as usize,
+                self.angle,
+            );
+            return &self.pixels;
+        };
         rotate_dial(
             &mut self.pixels,
             self.face.width as usize,
             self.face.height as usize,
-            &self.dial.rgba,
-            self.dial.width as usize,
+            &dial.rgba,
+            dial.width as usize,
             self.angle,
         );
         &self.pixels
@@ -946,6 +1025,51 @@ mod tests {
     }
 
     #[test]
+    fn wiki_compass_points_to_world_spawn_and_calendar_tracks_year() {
+        let mut sim = bta_world::Sim::new(bta_world::World::new(
+            12345,
+            bta_world::WorldType::OverworldDefault,
+        ))
+        .unwrap();
+        sim.player.position = glam::DVec3::new(0., 80., 0.);
+        sim.player.yaw = 0.;
+        for (x, z, tip) in [
+            (0, 10, (8, 5)),
+            (-10, 0, (13, 7)),
+            (10, 0, (3, 7)),
+            (0, -10, (8, 9)),
+        ] {
+            sim.set_world_spawn_position(bta_world::BlockPos { x, y: 80, z });
+            let frame = crate::FrameWorld::from_sim(&sim, 2, 0.);
+            let mut pixels = [0; 16 * 16 * 4];
+            compass_needle(&mut pixels, 16, 16, frame.compass_angle);
+            let start = (tip.1 * 16 + tip.0) * 4;
+            assert_eq!(&pixels[start..start + 4], &[255, 20, 20, 255], "{x}, {z}");
+        }
+        let Some(cache) = bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
+        else {
+            return;
+        };
+        let assets = bta_assets::PreparedAssets::load(&cache).unwrap();
+        let mut calendar = InstrumentTexture::load(&assets, 1, Instrument::Calendar).unwrap();
+        let mut frame = crate::FrameWorld::from_sim(&sim, 2, 0.);
+        let mut faces = std::collections::BTreeSet::new();
+        for quarter in 0..4 {
+            frame.season =
+                bta_world::seasons::SeasonState::new(quarter * bta_world::seasons::SEASON_TICKS);
+            for step in 0..100 {
+                calendar
+                    .update(quarter as u64 * 100 + step, &frame)
+                    .unwrap();
+            }
+            let target = (quarter as f64 - 1.) * std::f64::consts::FRAC_PI_2;
+            assert!((calendar.angle - target).abs() < 0.001);
+            faces.insert(checksum(&calendar.pixels));
+        }
+        assert_eq!(faces.len(), 4);
+    }
+
+    #[test]
     fn stock_and_procedural_animations() {
         // Exercise the clock mask even without a prepared asset cache.
         let dial = [
@@ -996,7 +1120,7 @@ mod tests {
             let assets = bta_assets::PreparedAssets::load(&cache).unwrap();
             // Arrays.hashCode of pinned DynamicTextureClock.update() RGBA after
             // 6 and 100 updates at each successive Overworld time (seed 12345).
-            let mut clock = Clock::load(&assets, 1).unwrap();
+            let mut clock = InstrumentTexture::load(&assets, 1, Instrument::Clock).unwrap();
             let source = bta_world::World::new(12345, bta_world::WorldType::OverworldDefault);
             let mut world = crate::FrameWorld {
                 source: Some(&source),

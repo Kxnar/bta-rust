@@ -28,6 +28,7 @@ pub use extended::{
 };
 use glam::DVec3;
 use std::collections::BTreeMap;
+pub(crate) use vehicles::VehicleHit;
 pub use vehicles::VehiclePose;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MobKind {
@@ -625,12 +626,20 @@ impl Entities {
         }
     }
 
-    pub(crate) fn block_contacts(&mut self) -> impl Iterator<Item = (Aabb, &mut i32)> {
+    pub(crate) fn block_contacts(&mut self) -> impl Iterator<Item = (Aabb, &mut i32, Option<u64>)> {
         self.list
             .iter_mut()
-            .map(|e| (e.bounds(), &mut e.fire))
-            .chain(self.hostiles.iter_mut().map(|e| (e.bounds(), &mut e.fire)))
-            .chain(self.extra.iter_mut().map(|e| (e.ext_bounds(), &mut e.fire)))
+            .map(|e| (e.bounds(), &mut e.fire, None))
+            .chain(
+                self.hostiles
+                    .iter_mut()
+                    .map(|e| (e.bounds(), &mut e.fire, None)),
+            )
+            .chain(self.extra.iter_mut().map(|e| {
+                let boat =
+                    (!e.asleep && e.state.kind == WorldEntityKind::Boat).then_some(e.state.id);
+                (e.ext_bounds(), &mut e.fire, boat)
+            }))
     }
     pub(crate) fn supports_rubyglass(&self, bounds: &Aabb) -> bool {
         self.mob_bounds().any(|other| bounds.intersects(&other))

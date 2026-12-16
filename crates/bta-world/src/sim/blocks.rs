@@ -52,15 +52,32 @@ impl Sim {
 
     pub(super) fn entity_block_contacts(&mut self) {
         let mut observed = BTreeSet::new();
-        for (bounds, fire) in self.entities.block_contacts() {
+        let mut cactus_hits = Vec::new();
+        for (bounds, fire, boat) in self.entities.block_contacts() {
             for pos in contact_blocks(&self.world, bounds) {
                 match self.world.block(pos) {
+                    CACTUS => cactus_hits.extend(boat),
                     BOULDER_MAGMATIC | BOULDER_SULFURIC => *fire = 100,
                     RUBYGLASS_CRYSTAL => {
                         observed.insert(pos);
                     }
                     _ => {}
                 }
+            }
+        }
+        for id in cactus_hits {
+            let lifetime = self.rule_integer("itemDespawnDelay", 600);
+            if let Some(exit) = self.entities.hurt_vehicle(
+                &self.world,
+                id,
+                1,
+                entities::VehicleHit::Environment,
+                lifetime,
+                &mut self.drop_rng,
+            ) && self.mounted == Some(id)
+            {
+                self.dismount();
+                self.player.position = exit;
             }
         }
         for pos in observed {

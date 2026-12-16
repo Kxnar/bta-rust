@@ -175,7 +175,7 @@ impl Sim {
                         &self.world,
                         id,
                         5,
-                        false,
+                        entities::VehicleHit::Environment,
                         lifetime,
                         &mut self.drop_rng,
                     ) && self.mounted == Some(id)

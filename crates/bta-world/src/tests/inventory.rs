@@ -244,3 +244,26 @@ fn inventory_crafting_and_nbt_roundtrips() {
         );
     }
 }
+
+#[test]
+fn wiki_fallback_utility_stack_limits() {
+    let sim = Sim::new(flat()).unwrap();
+    for (id, limit) in [
+        (16457, 1),
+        (16461, 1),
+        (16472, 16),
+        (FISHING_ROD, 1),
+        (SPAWNER_WAND, 1),
+        (16473, 64),
+        (16475, 64),
+        (16509, 64),
+        (16486, 64),
+        (16553, 64),
+    ] {
+        assert_eq!(
+            ItemStack::new(id, 1).max_stack_size(&sim.registry),
+            limit,
+            "{id}"
+        );
+    }
+}

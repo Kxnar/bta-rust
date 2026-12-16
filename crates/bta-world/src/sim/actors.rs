@@ -124,7 +124,9 @@ impl Sim {
                 &self.world,
                 id,
                 damage,
-                self.player.creative(),
+                entities::VehicleHit::Player {
+                    creative: self.player.creative(),
+                },
                 lifetime,
                 &mut self.drop_rng,
             ) && self.mounted == Some(id)

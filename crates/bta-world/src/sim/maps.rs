@@ -824,3 +824,34 @@ pub const PALETTE: [u32; 64] = [
     6320915, 12808079, 16777215, 15233318, 11813826, 5930698, 13878623, 5550671, 14380941, 4737096,
     9871006, 3770262, 8144091, 2175465, 7221788, 2515750, 248722484, 131586,
 ];
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        WorldType,
+        ids::{AIR, DYE},
+    };
+
+    #[test]
+    fn wiki_map_centers_on_chunk_and_tracks_flag_until_broken() {
+        let mut sim = Sim::new(World::new(17, WorldType::Flat)).unwrap();
+        sim.player.position = glam::DVec3::new(-0.5, 7., 19.5);
+        let pos = BlockPos { x: -2, y: 7, z: 21 };
+        sim.world.ensure_chunk(pos.chunk()).unwrap();
+        sim.inventory.slots[0] = Some(ItemStack::new(MAP, 1));
+        assert!(sim.use_map());
+        let map = sim.inventory.held().unwrap();
+        assert_eq!(sim.maps.pages[&(map.meta, 3)].center, [-16, 16]);
+        sim.world.set_block(pos, 712, 0);
+        let dyes = [Some(ItemStack::with_meta(DYE, 1, 4)), None, None];
+        assert!(sim.set_flag(pos, [1; 384], dyes));
+        assert!(sim.mark_map_flag(pos, map));
+        assert!(sim.set_flag(pos, [0; 384], dyes));
+        sim.tick_maps(true).unwrap();
+        assert_eq!(sim.held_map().unwrap().flags, [([4, 1], [4; 9])]);
+        sim.world.set_block(pos, AIR, 0);
+        sim.tick_maps(true).unwrap();
+        assert!(sim.held_map().unwrap().flags.is_empty());
+    }
+}

@@ -755,13 +755,18 @@ impl Entities {
     }
 }
 
+pub(crate) enum VehicleHit {
+    Player { creative: bool },
+    Environment,
+}
+
 impl Entities {
     pub(crate) fn hurt_vehicle(
         &mut self,
         world: &World,
         id: u64,
         damage: i32,
-        creative: bool,
+        source: VehicleHit,
         lifetime: i32,
         rng: &mut JavaRandom,
     ) -> Option<DVec3> {
@@ -770,6 +775,7 @@ impl Entities {
             .extra
             .iter()
             .position(|e| e.state.id == id && matches!(e.state.kind, Boat | Minecart))?;
+        let creative = matches!(source, VehicleHit::Player { creative: true });
         let vehicle = &mut self.extra[index];
         vehicle.vehicle_rock = !vehicle.vehicle_rock;
         vehicle.vehicle_hit = 10;
@@ -791,8 +797,15 @@ impl Entities {
         };
         let mut drop_part = |stack| self.spawn_item(stack, pos, throw(rng), lifetime, false);
         if vehicle.state.kind == Boat {
-            if !creative {
-                drop_part(ItemStack::new(ITEM_BOAT, 1));
+            match source {
+                VehicleHit::Environment => {
+                    // EntityBoat.hurt drops each piece separately for non-player damage.
+                    for id in [PLANKS_OAK, PLANKS_OAK, PLANKS_OAK, 16408, 16408] {
+                        drop_part(ItemStack::new(id, 1));
+                    }
+                }
+                VehicleHit::Player { creative: false } => drop_part(ItemStack::new(ITEM_BOAT, 1)),
+                VehicleHit::Player { creative: true } => {}
             }
             if let Some(flag) = vehicle.original.remove("Flag")
                 && let Some(stack) = crate::save_state::stack(&flag)
@@ -1041,7 +1054,14 @@ mod damage_tests {
                 let pos = entities.entity_position(cow).unwrap();
                 assert!((pos - DVec3::new(x, 10.2, 8.5)).length() < 1e-10, "{pos:?}");
             }
-            entities.hurt_vehicle(&world, cart, 5, true, 600, &mut JavaRandom::new(0));
+            entities.hurt_vehicle(
+                &world,
+                cart,
+                5,
+                VehicleHit::Player { creative: true },
+                600,
+                &mut JavaRandom::new(0),
+            );
             assert!(!entities.cart_occupied(cart));
             assert!(entities.entity_position(cow).is_some());
         }
@@ -1129,10 +1149,24 @@ mod damage_tests {
             assert_eq!((loose.pitch, loose.rock), (0., 0.));
 
             let mut rng = JavaRandom::new(0);
-            entities.hurt_vehicle(&world, hit, 1, false, 600, &mut rng);
+            entities.hurt_vehicle(
+                &world,
+                hit,
+                1,
+                VehicleHit::Player { creative: false },
+                600,
+                &mut rng,
+            );
             let rock = 9.75_f32.sin() * 9.75 * 9.75 / 10.;
             assert_eq!(poses(&entities)[2].rock, -rock);
-            entities.hurt_vehicle(&world, hit, 1, false, 600, &mut rng);
+            entities.hurt_vehicle(
+                &world,
+                hit,
+                1,
+                VehicleHit::Player { creative: false },
+                600,
+                &mut rng,
+            );
             assert!(
                 poses(&entities)[2].rock * rock > 0.,
                 "each hit flips the direction"
@@ -1278,7 +1312,14 @@ mod damage_tests {
                             let mut rng = JavaRandom::new(887);
                             let mut hits = 0;
                             while entities.entity_position(id).is_some() && hits < 12 {
-                                entities.hurt_vehicle(&world, id, damage, creative, 600, &mut rng);
+                                entities.hurt_vehicle(
+                                    &world,
+                                    id,
+                                    damage,
+                                    VehicleHit::Player { creative },
+                                    600,
+                                    &mut rng,
+                                );
                                 hits += 1;
                                 if entities.entity_position(id).is_some() {
                                     for _ in 0..gap {

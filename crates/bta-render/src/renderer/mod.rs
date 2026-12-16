@@ -242,6 +242,7 @@ pub struct FrameWorld<'a> {
     pub selection: Option<RaycastHit>,
     pub partial_tick: f32,
     pub season: SeasonState,
+    pub compass_angle: f64,
     pub atmosphere: Option<bta_world::AtmosphereState>,
     /// Ambient light at the frame fraction and the end of the tick, respectively.
     pub ambient_light: Option<[f32; 2]>,
@@ -297,6 +298,7 @@ impl Default for FrameWorld<'_> {
             entities: Vec::new(),
             mob_labels: Vec::new(),
             source: None,
+            compass_angle: 0.,
             first_person_overlay: None,
             show_hand: false,
         }
@@ -417,6 +419,12 @@ impl<'a> FrameWorld<'a> {
                 .collect(),
             mob_labels: sim.entities.named_mobs(t).collect(),
             source: Some(&sim.world),
+            compass_angle: {
+                let spawn = sim.world_spawn_position();
+                let dx = f64::from(spawn.x) - sim.player.position.x;
+                let dz = f64::from(spawn.z) - sim.player.position.z;
+                f64::from(sim.player.yaw - 90.).to_radians() - dz.atan2(dx)
+            },
             first_person_overlay: Some((
                 [p.yaw, p.pitch],
                 bta_world::BlockPos::from_coords(
@@ -483,7 +491,7 @@ pub struct BtaRenderer {
     drawn_quads: u32,
     season: SeasonState,
     dynamic: DynamicTextures,
-    clock: Option<crate::dynamic_tex::Clock>,
+    instruments: Vec<crate::dynamic_tex::InstrumentTexture>,
 }
 impl BtaRenderer {
     pub fn new_headless(
@@ -516,15 +524,21 @@ impl BtaRenderer {
         let scene = Scene::new(&gpu, &config)?;
         let skins = SkinSet::load(&assets);
         let atlas = AtlasGpu::new(d, &gpu.queue, &assets, &skins)?;
-        let clock = assets
-            .registry
-            .items
-            .iter()
-            .find(|item| item.icon_texture.as_deref() == Some("minecraft:item/tool_clock"))
-            .and_then(|item| atlas.item_layers.get(&item.id))
-            .filter(|&&layer| layer != 0)
-            .map(|&layer| crate::dynamic_tex::Clock::load(&assets, layer))
-            .transpose()?;
+        use crate::dynamic_tex::{Instrument, InstrumentTexture};
+        let mut instruments = Vec::new();
+        for kind in [Instrument::Clock, Instrument::Calendar, Instrument::Compass] {
+            let texture = format!("minecraft:{}", kind.texture());
+            if let Some(&layer) = assets
+                .registry
+                .items
+                .iter()
+                .find(|item| item.icon_texture.as_deref() == Some(texture.as_str()))
+                .and_then(|item| atlas.item_layers.get(&item.id))
+                .filter(|&&layer| layer != 0)
+            {
+                instruments.push(InstrumentTexture::load(&assets, layer, kind)?);
+            }
+        }
         let dynamic = DynamicTextures::new(
             &assets.atlas,
             &atlas.item_animations,
@@ -605,7 +619,7 @@ impl BtaRenderer {
             drawn_quads: 0,
             season: SeasonState::new(6000),
             dynamic,
-            clock,
+            instruments,
         })
     }
     fn depth_buffer(g: &GpuContext) -> TextureView {
@@ -814,9 +828,9 @@ impl BtaRenderer {
         for (layer, rgba) in self.dynamic.take_dirty() {
             self.atlas.upload_layer(&self.gpu.queue, layer, &rgba);
         }
-        if let Some(clock) = &mut self.clock {
-            let layer = clock.layer;
-            if let Some(pixels) = clock.update(tick, world) {
+        for instrument in &mut self.instruments {
+            let layer = instrument.layer;
+            if let Some(pixels) = instrument.update(tick, world) {
                 self.atlas.upload_layer(&self.gpu.queue, layer, pixels);
             }
         }

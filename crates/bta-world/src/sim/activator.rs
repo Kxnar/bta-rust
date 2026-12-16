@@ -151,7 +151,9 @@ impl Sim {
             Some(Tag::String(s)) if !s.is_empty() => s.as_str(),
             _ => "Pig",
         };
-        let Some(kind) = WorldEntityKind::from_key(&name.to_ascii_lowercase()) else {
+        let Some(kind) = WorldEntityKind::from_key(
+            &crate::containers::spawner_mob_id(name).to_ascii_lowercase(),
+        ) else {
             return;
         };
         let handle = self.entities.spawn_extended(kind, position, DVec3::ZERO);
