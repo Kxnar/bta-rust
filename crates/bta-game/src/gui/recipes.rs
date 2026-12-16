@@ -9,7 +9,7 @@
 use bta_core::registry::{RecipeDef, RecipeIngredient, RegistryBundle};
 use bta_world::{
     ItemStack,
-    inventory::{block_item, resolve},
+    inventory::{block_item, craft_label, is_label_recipe, resolve},
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -143,6 +143,7 @@ impl Entry {
             "minecraft:crafting/dyeing"
             | "minecraft:crafting/undyeing"
             | "minecraft:crafting/repairable" => filled >= 2,
+            kind if is_label_recipe(kind) => filled == 2,
             _ => self.cells() == filled,
         }
     }
@@ -352,7 +353,8 @@ impl RecipeBook {
         for &i in self.category(Category::Crafting) {
             let e = &self.entries[i];
             if !e.matches_cell_count(filled)
-                || !grid.iter().flatten().all(|s| e.ids.contains(&s.id))
+                || (!is_label_recipe(&e.recipe_type)
+                    && !grid.iter().flatten().all(|s| e.ids.contains(&s.id)))
             {
                 continue;
             }
@@ -386,6 +388,11 @@ impl RecipeBook {
         e: &Entry,
         grid: &[Option<ItemStack>; 9],
     ) -> Option<(ItemStack, [Option<ItemStack>; 9])> {
+        if is_label_recipe(&e.recipe_type) {
+            let mut next = *grid;
+            let out = craft_label(&e.recipe_type, &mut next)?;
+            return Some((out, next));
+        }
         let mut out = e.output?;
         if e.shaped {
             for dy in 0..=3 - e.height {

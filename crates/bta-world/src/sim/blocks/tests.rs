@@ -2330,3 +2330,137 @@ fn pistons_statues_and_placement_modes() {
         }
     }
 }
+
+// Wiki: Door and its four material pages, Trapdoor, Fence Gate.
+// Painted variants share the manual controls and retain their color bits.
+#[test]
+fn wiki_barrier_manual_controls() {
+    let (mut sim, pos) = fixture();
+    let top = pos.offset(Direction::Up);
+    sim.world.set_block(pos.offset(Direction::Down), STONE, 0);
+    sim.inventory.slots[0] = None;
+    for (id, manual) in [
+        (590, true),
+        (592, false),
+        (594, true),
+        (596, true),
+        (598, false),
+        (570, true),
+        (571, false),
+        (572, true),
+        (573, true),
+        (574, false),
+        (90, true),
+        (91, true),
+    ] {
+        let initial = if matches!(id, 594 | 573 | 91) {
+            0xd0
+        } else {
+            0
+        };
+        sim.world.set_block(pos, id, initial);
+        let door = id >= 590;
+        sim.world
+            .set_block(top, if door { id + 1 } else { AIR }, initial);
+        use_on(&mut sim, if door { top } else { pos }, Direction::North);
+        let expected = initial | if manual { 4 } else { 0 };
+        assert_eq!(sim.world.meta(pos), expected, "{id}");
+        if door {
+            assert_eq!(sim.world.meta(top), expected, "{id}");
+        }
+        use_on(&mut sim, pos, Direction::North);
+        assert_eq!(sim.world.meta(pos), initial, "{id}");
+        if door {
+            assert_eq!(sim.world.meta(top), initial, "{id}");
+        }
+    }
+}
+
+// Wiki: Music Disc and Jukebox. A record survives saving and can be ejected once.
+#[test]
+fn wiki_jukebox_record_roundtrip() {
+    let (mut sim, pos) = fixture();
+    let hit = RaycastHit {
+        pos,
+        face: Direction::Up,
+        distance: 2.5,
+    };
+    sim.world.set_block(pos, JUKEBOX, 0);
+    sim.world.set_container(pos, Container::Jukebox(None));
+    for (index, event) in [
+        "record.13",
+        "record.cat",
+        "record.blocks",
+        "record.chirp",
+        "record.far",
+        "record.mall",
+        "record.mellohi",
+        "record.stal",
+        "record.strad",
+        "record.ward",
+        "record.wait",
+        "record.dog",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = 18384 + index as u16;
+        let record = ItemStack::new(id, 1);
+        sim.inventory.slots[0] = Some(record);
+        let mut events = Vec::new();
+        assert!(sim.use_block(hit, &mut events));
+        assert!(sim.inventory.held().is_none());
+        assert!(
+            matches!(events.as_slice(), [SimEvent::Record { event: Some(key), .. }] if *key == event)
+        );
+        let chunk = sim.world.chunk_data(pos.chunk()).unwrap();
+        sim.world = World::new(555, WorldType::Flat);
+        sim.world.insert_chunk(chunk, false);
+        assert!(
+            matches!(sim.world.container(pos), Some(Container::Jukebox(Some(stored))) if stored == id)
+        );
+        events.clear();
+        assert!(sim.use_block(hit, &mut events));
+        assert!(matches!(
+            events.as_slice(),
+            [SimEvent::Record { event: None, .. }]
+        ));
+        assert!(matches!(
+            sim.world.container(pos),
+            Some(Container::Jukebox(None))
+        ));
+        assert_eq!(drops(&sim).last(), Some(&record));
+        assert_eq!(drops(&sim).len(), index + 1);
+    }
+}
+
+// Wiki: Statue. The four additional materials in 8.0.1 start on an odd block ID.
+#[test]
+fn wiki_statue_item_variants_and_pose_cycle() {
+    let (mut sim, base) = fixture();
+    let top = base.offset(Direction::Up);
+    let floor = base.offset(Direction::Down);
+    sim.world.set_block(floor, STONE, 0);
+    sim.player.position = DVec3::new(4.5, 15., 4.5);
+    for (item, lower) in (16543..=16548)
+        .chain(16571..=16574)
+        .zip([1010, 1012, 1014, 1016, 1018, 1020, 1075, 1077, 1079, 1081])
+    {
+        sim.world.blocks.palette.extend([lower, lower + 1]);
+        sim.inventory.slots[0] = Some(ItemStack::new(item, 1));
+        use_on(&mut sim, floor, Direction::Up);
+        assert_eq!(
+            (sim.world.block(base), sim.world.block(top)),
+            (lower, lower + 1)
+        );
+        assert!(sim.inventory.held().is_none());
+        for n in 1..=9 {
+            use_on(&mut sim, top, Direction::North);
+            assert!(
+                matches!(sim.world.container(base), Some(Container::Statue { pose, .. }) if pose == n % 9)
+            );
+        }
+        sim.world.set_block(top, AIR, 0);
+        sim.world.set_block(base, AIR, 0);
+    }
+}

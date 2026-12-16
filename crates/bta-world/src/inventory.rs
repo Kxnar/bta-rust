@@ -391,11 +391,84 @@ fn allocate(
     }
     false
 }
+
+pub fn is_label_recipe(kind: &str) -> bool {
+    matches!(
+        kind,
+        "procedural:RecipeEntryLabel" | "procedural:RecipeEntryLabelDye"
+    )
+}
+
+/// RecipeEntryLabel and RecipeEntryLabelDye have no static inputs or output.
+/// A colored label names the dye itself instead of being recolored.
+pub fn craft_label(kind: &str, grid: &mut [Option<ItemStack>; 9]) -> Option<ItemStack> {
+    use bta_core::nbt::NbtTag as Tag;
+    const LABEL: u16 = 16518;
+    let mut slots = grid
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.map(|s| (i, s)));
+    let (first, second) = (slots.next()?, slots.next()?);
+    let ((i, label), (j, target)) = match (first.1.id, second.1.id) {
+        (LABEL, LABEL) => return None,
+        (LABEL, _) => (first, second),
+        (_, LABEL) => (second, first),
+        _ => return None,
+    };
+    if slots.next().is_some() || label.count == 0 || target.count == 0 {
+        return None;
+    }
+    let tags = label.data.get();
+    let Tag::String(name) = tags.get("name")? else {
+        return None;
+    };
+    if tags.get("overrideName") != Some(&Tag::Byte(1)) || name.is_empty() {
+        return None;
+    }
+    let color =
+        |data: &bta_core::nbt::Compound| match (data.get("overrideColor"), data.get("color")) {
+            (Some(Tag::Byte(1)), Some(Tag::Byte(c))) => Some(*c),
+            _ => None,
+        };
+    let dyeing = target.id == crate::ids::DYE && color(&tags).is_none();
+    let mut out = match (kind, dyeing) {
+        ("procedural:RecipeEntryLabelDye", true) => label,
+        ("procedural:RecipeEntryLabel", false) => target,
+        _ => return None,
+    };
+    let mut data = (*out.data.get()).clone();
+    if dyeing {
+        data.insert("overrideColor".into(), Tag::Byte(1));
+        data.insert("color".into(), Tag::Byte(15 - (target.meta & 15) as i8));
+        consume(&mut grid[i], 1);
+    } else {
+        if data.get("overrideName") == Some(&Tag::Byte(1))
+            && data.get("name") == tags.get("name")
+            && color(&data) == color(&tags)
+        {
+            return None;
+        }
+        data.insert("overrideName".into(), Tag::Byte(1));
+        data.insert("name".into(), Tag::String(name.clone()));
+        if let Some(c) = color(&tags) {
+            data.insert("overrideColor".into(), Tag::Byte(1));
+            data.insert("color".into(), Tag::Byte(c));
+        }
+    }
+    consume(&mut grid[j], 1);
+    out.count = 1;
+    out.data = crate::ItemData::intern(data);
+    Some(out)
+}
+
 pub(crate) fn craft_grid(
     reg: &RegistryBundle,
     r: &RecipeDef,
     grid: &mut [Option<ItemStack>; 9],
 ) -> Option<ItemStack> {
+    if is_label_recipe(&r.recipe_type) {
+        return craft_label(&r.recipe_type, grid);
+    }
     let output = craft_output(reg, r)?;
     let inputs = ingredients(r)?;
     if grid.iter().flatten().count() != inputs.len() {
