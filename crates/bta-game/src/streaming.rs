@@ -279,7 +279,9 @@ impl ChunkStreamer {
         self.insert_ready(sim, center, budget, |_| {});
         let live_limit = self.max_in_flight.min(4);
         let ready_room = LIVE_READY_CAP.saturating_sub(self.ready.len());
-        let free = live_limit.saturating_sub(self.pending.len()).min(ready_room);
+        let free = live_limit
+            .saturating_sub(self.pending.len())
+            .min(ready_room);
         if free > 0 {
             let wanted: Vec<ChunkPos> = self
                 .missing(&sim.world, center)
