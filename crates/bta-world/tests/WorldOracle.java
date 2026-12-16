@@ -147,6 +147,34 @@ class WorldOracle {
         };
         if (world.getWorldType() != type)
             throw new AssertionError("wrong world type");
+        if (args[0].equals("catalog")) {
+            loaded.put(new Pos(0, 0), new Chunk(world, 0, 0));
+            var player = new net.minecraft.core.entity.player.Player(world) {
+                public void animate4() {}
+                public void sendMessage(boolean b, net.minecraft.core.net.command.TextFormatting.Base f, String s) {}
+                public void sendMessageTranslated(boolean b, net.minecraft.core.net.command.TextFormatting.Base f,
+                                                  String s, String... args) {}
+            };
+            player.setGamemodeOnLogin(net.minecraft.core.player.gamemode.Gamemodes.CREATIVE);
+            for (var block : Blocks.blocksList) {
+                if (block == null) continue;
+                output.printf("N %d %s%n", block.id(), net.minecraft.core.block.BlockLogicNote.Instrument.getInstrumentFromBlock(block).soundKey());
+                for (int meta : new int[] {0, 1, 7, 16, 32, 64}) {
+                    player.inventory.setItem(0, null);
+                    world.setBlockAndMetadataRaw(8, 80, 8, block.id(), meta);
+                    player.pickBlock(8, 80, 8, false);
+                    var stack = player.inventory.getCurrentItem();
+                    output.printf("B %d %d %d %d%n", block.id(), meta,
+                        stack == null ? -1 : stack.itemID, stack == null ? 0 : stack.getMetadata());
+                }
+            }
+            for (int id = 0; id <= net.minecraft.core.item.Item.highestItemId; id++) {
+                if (net.minecraft.core.item.Item.itemsList[id] == null) continue;
+                var stack = new net.minecraft.core.item.ItemStack(id, 1, 0);
+                output.printf("I %d %d%n", id, stack.getMaxStackSize());
+            }
+            return;
+        }
         if (args[0].equals("tiles")) {
             tiles(output);
             return;

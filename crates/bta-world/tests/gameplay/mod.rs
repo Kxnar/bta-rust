@@ -1,3 +1,4 @@
+mod catalog;
 use super::{jar_present, live_oracle, oracle_jar};
 use bta_core::{registry::*, rng::JavaRandom};
 use bta_world::{
@@ -21,13 +22,14 @@ fn stack(s: &str) -> Option<ItemStack> {
         ItemStack::with_meta(st.id.parse().unwrap(), st.amount, st.meta)
     })
 }
-fn registry() -> RegistryBundle {
+fn export_registry(args: &[&str]) -> Vec<u8> {
     let cmd = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/machine_registry.py"
         ))
         .arg(oracle_jar())
+        .args(args)
         .output()
         .unwrap();
     assert!(
@@ -35,8 +37,12 @@ fn registry() -> RegistryBundle {
         "{}",
         String::from_utf8_lossy(&cmd.stderr)
     );
+    cmd.stdout
+}
+
+fn registry() -> RegistryBundle {
     let mut reg = RegistryBundle::default();
-    for line in String::from_utf8(cmd.stdout).unwrap().lines() {
+    for line in String::from_utf8(export_registry(&[])).unwrap().lines() {
         let s: Vec<_> = line.split_whitespace().collect();
         match s[0] {
             "I" => {
