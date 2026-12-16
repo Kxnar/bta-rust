@@ -36,7 +36,25 @@ fn child(t: &mut Tag, index: usize) -> Option<&mut Tag> {
     }
 }
 
-fn scalar(t: &Tag) -> Option<(&'static str, String)> {
+fn array_text<T: ToString>(values: &[T], preview: bool) -> String {
+    if preview {
+        return format!("{} entries", values.len());
+    }
+    values
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn array_values<T: std::str::FromStr>(text: &str) -> Option<Vec<T>> {
+    if text.trim().is_empty() {
+        return Some(Vec::new());
+    }
+    text.split(',').map(|s| s.trim().parse().ok()).collect()
+}
+
+fn scalar(t: &Tag, preview: bool) -> Option<(&'static str, String)> {
     Some(match t {
         Tag::Byte(v) => ("Byte", v.to_string()),
         Tag::Short(v) => ("Short", v.to_string()),
@@ -45,6 +63,10 @@ fn scalar(t: &Tag) -> Option<(&'static str, String)> {
         Tag::Float(v) => ("Float", v.to_string()),
         Tag::Double(v) => ("Double", v.to_string()),
         Tag::String(v) => ("String", v.clone()),
+        Tag::ByteArray(v) => ("Bytes (0-255)", array_text(v, preview)),
+        Tag::ShortArray(v) => ("Shorts", array_text(v, preview)),
+        Tag::LongArray(v) => ("Longs", array_text(v, preview)),
+        Tag::DoubleArray(v) => ("Doubles", array_text(v, preview)),
         _ => return None,
     })
 }
@@ -58,6 +80,32 @@ fn assign(t: &mut Tag, text: &str) -> Option<()> {
         Tag::Float(_) => Tag::Float(text.parse().ok().filter(|v: &f32| v.is_finite())?),
         Tag::Double(_) => Tag::Double(text.parse().ok().filter(|v: &f64| v.is_finite())?),
         Tag::String(_) => Tag::String(text.into()),
+        Tag::ByteArray(_) => Tag::ByteArray(array_values(text)?),
+        Tag::ShortArray(_) => Tag::ShortArray(array_values(text)?),
+        Tag::LongArray(_) => Tag::LongArray(array_values(text)?),
+        Tag::DoubleArray(_) => Tag::DoubleArray(
+            array_values::<f64>(text)?
+                .into_iter()
+                .map(|n| n.is_finite().then_some(n))
+                .collect::<Option<_>>()?,
+        ),
+        Tag::List { elem_tag, items } => {
+            let mut parsed = parse_snbt_compound(&format!("{{v: [{text}]}}"))?;
+            let Tag::List {
+                elem_tag: kind,
+                items: mut added,
+            } = parsed.remove("v")?
+            else {
+                return None;
+            };
+            if !parsed.is_empty() || added.len() != 1 || (!items.is_empty() && *elem_tag != kind) {
+                return None;
+            }
+            bta_core::nbt::write_named_root(std::io::sink(), "", &added[0]).ok()?;
+            *elem_tag = kind;
+            items.append(&mut added);
+            return Some(());
+        }
         Tag::Compound(fields) => {
             let mut added = parse_snbt_compound(&format!("{{{text}}}"))?;
             if added.len() != 1 || added.keys().any(|key| fields.contains_key(key)) {
@@ -120,12 +168,17 @@ impl GuiState {
         for (index, _) in &e.path {
             node = child(node, *index).expect("editor owns path");
         }
-        let editing = e.adding || scalar(node).is_some();
+        let summary = scalar(node, true);
+        let editing = e.adding || summary.is_some();
         if editing {
             for edit in &ui.input.text_edits {
                 e.field.edit(edit, 4096, &mut self.chat);
             }
-            let label = scalar(node).map_or("New tag (key: value)", |(ty, _)| ty);
+            let label = if matches!(node, Tag::List { .. }) {
+                "New list entry (SNBT)"
+            } else {
+                summary.map_or("New tag (key: value)", |(ty, _)| ty)
+            };
             ui.centered(cx, 36., label, WHITE);
             e.field.draw(ui, [x, 52., width, 20.], "", true, tick);
             if ui.button([cx, 80., width / 2., 20.], "Set", true) || ui.input.enter {
@@ -150,13 +203,14 @@ impl GuiState {
                     .saturating_add_signed((-ui.input.scroll.signum()) as isize);
             }
             e.scroll = e.scroll.min(len.saturating_sub(visible));
+            let row_width = width - 22.;
             for i in e.scroll..(e.scroll + visible).min(len) {
                 let name = match &*node {
                     Tag::Compound(c) => c.keys().nth(i).unwrap().clone(),
                     _ => format!("[{i}]"),
                 };
                 let value = child(node, i).unwrap();
-                let leaf = scalar(value);
+                let leaf = scalar(value, true);
                 let branch = matches!(value, Tag::Compound(_) | Tag::List { .. });
                 let locked = e.path.is_empty()
                     && (name == "id"
@@ -173,18 +227,34 @@ impl GuiState {
                     None => format!("{name} (array)"),
                 };
                 label = label.chars().take((width / 4.) as usize).collect();
-                while !label.is_empty() && ui.width(&label) > width - 12. {
+                while !label.is_empty() && ui.width(&label) > row_width - 12. {
                     label.pop();
                 }
+                let y = 24. + 20. * (i - e.scroll) as f32;
+                if ui.button([x + row_width + 2., y, 20., 20.], "-", !locked) {
+                    match node {
+                        Tag::Compound(fields) => {
+                            fields.remove(&name);
+                        }
+                        Tag::List { items, .. } => {
+                            items.remove(i);
+                        }
+                        _ => unreachable!(),
+                    }
+                    e.error = false;
+                    break;
+                }
                 if ui.button(
-                    [x, 24. + 20. * (i - e.scroll) as f32, width, 20.],
+                    [x, y, row_width, 20.],
                     &label,
                     !locked && (branch || leaf.is_some()),
                 ) {
                     e.path.push((i, name));
                     e.scroll = 0;
                     e.error = false;
-                    e.field.set(leaf.map_or_else(String::new, |(_, s)| s));
+                    e.field.set(
+                        scalar(child(node, i).unwrap(), false).map_or_else(String::new, |(_, s)| s),
+                    );
                     e.field.focus(tick);
                     break;
                 }
@@ -216,7 +286,7 @@ impl GuiState {
             out.push(Action::ApplyNbt);
         }
         if !editing
-            && matches!(node, Tag::Compound(_))
+            && matches!(node, Tag::Compound(_) | Tag::List { .. })
             && ui.button([x + w * 2., bottom, w, 20.], "+ Tag", true)
         {
             e.adding = true;
@@ -235,6 +305,35 @@ mod tests {
         recipes::RecipeBook,
     };
     use bta_world::{Gamemode, World, WorldType, ids::NBT_WAND};
+
+    #[test]
+    fn nbt_wand_array_and_list_edits_are_atomic() {
+        for mut tag in [
+            Tag::ByteArray(vec![0, 255]),
+            Tag::ShortArray(vec![-1, 3]),
+            Tag::LongArray(vec![i64::MIN]),
+            Tag::DoubleArray(vec![0.5]),
+        ] {
+            let old = tag.clone();
+            assert!(assign(&mut tag, "2, bad").is_none());
+            assert_eq!(tag, old);
+            assign(&mut tag, &scalar(&old, false).unwrap().1).unwrap();
+            assert_eq!(tag, old);
+        }
+        let mut list = Tag::List {
+            elem_tag: 0,
+            items: vec![],
+        };
+        assign(&mut list, "12").unwrap();
+        assert!(assign(&mut list, "wrong").is_none());
+        assert_eq!(
+            list,
+            Tag::List {
+                elem_tag: 3,
+                items: vec![Tag::Int(12)]
+            }
+        );
+    }
 
     #[test]
     fn nbt_wand_inventory_cancel_apply_and_stale_slot() {
@@ -270,6 +369,7 @@ mod tests {
         };
         assert!(assign(c.get_mut("Count").unwrap(), "128").is_none());
         assign(c.get_mut("Count").unwrap(), "7").unwrap();
+        assign(c.get_mut("Data").unwrap(), "overrideName: 1b").unwrap();
         assign(c.get_mut("Data").unwrap(), "name: Pip").unwrap();
         let draft = item_snapshot(stack);
         gui.apply_nbt(&mut sim);
