@@ -183,6 +183,9 @@ impl Sim {
     /// `Player.useCurrentItemOnEntity`: `Entity.interact`, then the held item's
     /// `useOnEntity`.
     pub(crate) fn use_actor(&mut self, id: u64, k: WorldEntityKind) -> bool {
+        if matches!(k, WorldEntityKind::Mob(_)) && self.request_nbt(nbt_editor::Target::Mob(id)) {
+            return true;
+        }
         if k == WorldEntityKind::Painting {
             return self.use_painting(id);
         }

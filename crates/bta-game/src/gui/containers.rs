@@ -1068,7 +1068,17 @@ impl GuiState {
                     .is_some_and(|(s, t)| s == h.slot && now - t < DOUBLE_CLICK);
             let takes_drag = !matches!(h.slot, SlotRef::Palette(_) | SlotRef::CraftOut);
             let quick_move = press_shift || ui.input.controller_quick_move;
-            if h.slot == SlotRef::CraftOut
+            if button == Button::Right
+                && takes_drag
+                && sim.player.creative()
+                && cursor.is_some_and(|s| s.id == bta_world::ids::NBT_WAND)
+            {
+                out.push(menu(MenuOp::Click {
+                    slot: h.slot,
+                    button,
+                    shift: false,
+                }));
+            } else if h.slot == SlotRef::CraftOut
                 && let Some(amount) = craft_amount(quick_move)
             {
                 out.push(menu(MenuOp::Craft(amount)));

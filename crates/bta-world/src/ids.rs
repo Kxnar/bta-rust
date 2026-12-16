@@ -202,3 +202,4 @@ pub(crate) const BRIMTHAW: u16 = 1092;
 pub const THERMAL_VENT: u16 = 1025;
 pub(crate) const BOULDER_MAGMATIC: u16 = 1060;
 pub(crate) const BOULDER_SULFURIC: u16 = 1061;
+pub const NBT_WAND: u16 = 16553;

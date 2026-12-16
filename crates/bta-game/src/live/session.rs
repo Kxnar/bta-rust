@@ -588,6 +588,11 @@ impl LiveApp {
                         self.gui.wand.spawner = Some(pos);
                         self.gui.push(Screen::WandMobPicker);
                     }
+                    ItemEditor::Nbt(target) => {
+                        if let Some(tag) = s.sim.nbt_snapshot(target) {
+                            self.gui.open_world_nbt(target, tag);
+                        }
+                    }
                     ItemEditor::WrongMode => self.gui.chat_line(
                         self.assets
                             .lang

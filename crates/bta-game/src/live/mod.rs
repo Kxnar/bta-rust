@@ -417,6 +417,7 @@ impl ApplicationHandler for LiveApp {
                                 | Screen::LabelEditor
                                 | Screen::Guidebook
                                 | Screen::WandMobPicker
+                                | Screen::NbtEditor
                         )
                     ) || self.gui.world_type_search()
                         || (self.gui.top() == Some(&Screen::Inventory)

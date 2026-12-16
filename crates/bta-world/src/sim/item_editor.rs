@@ -9,6 +9,7 @@ pub enum ItemEditor {
     Label { slot: usize, color: u8 },
     Wand { slot: usize },
     Spawner { pos: BlockPos },
+    Nbt(nbt_editor::Target),
     WrongMode,
 }
 

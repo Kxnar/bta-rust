@@ -1093,7 +1093,8 @@ impl Sim {
             }
             return false;
         }
-        if self.use_spawner_wand(hit)
+        if self.request_nbt(nbt_editor::Target::Tile(p))
+            || self.use_spawner_wand(hit)
             || self.paint_block(p)
             || self.vehicle_item(p, hit.face)
             || self.counted_farm_use(p, hit.face, events)

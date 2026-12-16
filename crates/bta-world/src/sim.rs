@@ -13,6 +13,7 @@ mod fluids;
 mod interaction;
 mod item_editor;
 pub mod maps;
+pub mod nbt_editor;
 pub use item_editor::ItemEditor;
 mod layers;
 mod lightning;

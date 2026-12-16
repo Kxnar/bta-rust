@@ -179,12 +179,21 @@ impl LiveApp {
                 Action::Menu(op) => {
                     if let Some(s) = &mut self.session {
                         let book = RecipeBook::shared(&s.sim.registry);
-                        menu::apply(&mut self.gui.menu, op, &mut s.sim, &book);
+                        for event in menu::apply(&mut self.gui.menu, op, &mut s.sim, &book) {
+                            if let menu::MenuEvent::Nbt(slot, stack) = event {
+                                self.gui.open_item_nbt(slot, stack);
+                            }
+                        }
                         self.gui.achievements.collect_sim_progress(&mut s.sim);
                         self.gui.achievements.stats.clone_from(s.sim.stats());
                     }
                 }
                 Action::Chat(line) => self.chat(&line)?,
+                Action::ApplyNbt => {
+                    if let Some(s) = &mut self.session {
+                        self.gui.apply_nbt(&mut s.sim);
+                    }
+                }
                 Action::SignDone(pos, lines, picture) => {
                     if let Some(s) = &mut self.session {
                         s.sim.finish_sign_edit(pos, lines, picture);
