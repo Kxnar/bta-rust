@@ -739,3 +739,58 @@ fn legacy_tiles_netherrack_and_trommel_save() {
         }
     }
 }
+
+#[test]
+fn furnace_and_blast_keep_named_output_when_smelting_to_capacity() {
+    use crate::machines::BlastFurnace;
+    use bta_core::nbt::NbtTag as Tag;
+    let mut reg = registry();
+    let mut recipe = reg
+        .recipes
+        .iter()
+        .find(|r| r.name == "smelt")
+        .unwrap()
+        .clone();
+    recipe.recipe_type = "minecraft:smelting/blast".into();
+    reg.blast_furnace_recipes.push(recipe);
+    let mut stored = ItemStack::new(PLANKS_OAK, 63);
+    stored.data = ItemData::intern(
+        [
+            ("name".into(), Tag::String("Home".into())),
+            ("overrideName".into(), Tag::Byte(1)),
+        ]
+        .into(),
+    );
+    let input = Some(ItemStack::new(LOG_OAK, 2));
+    let mut furnace = Furnace {
+        input,
+        fuel: Some(ItemStack::new(1, 1)),
+        output: Some(stored),
+        ..Default::default()
+    };
+    let mut blast = BlastFurnace {
+        slots: [None, input, Some(ItemStack::new(16488, 1)), Some(stored)],
+        ..Default::default()
+    };
+    for _ in 0..99 {
+        furnace.tick(&reg);
+        blast.tick(&reg);
+    }
+    assert_eq!(blast.slots[3], Some(stored));
+    blast.tick(&reg);
+    stored.count = 64;
+    assert_eq!(blast.slots[3], Some(stored));
+    for _ in 99..199 {
+        furnace.tick(&reg);
+    }
+    assert_eq!(furnace.output.unwrap().count, 63);
+    furnace.tick(&reg);
+    for _ in 0..200 {
+        furnace.tick(&reg);
+        blast.tick(&reg);
+    }
+    assert_eq!(furnace.output, Some(stored));
+    assert_eq!(blast.slots[3], Some(stored));
+    assert_eq!(furnace.input, Some(ItemStack::new(LOG_OAK, 1)));
+    assert_eq!(blast.slots[1], furnace.input);
+}

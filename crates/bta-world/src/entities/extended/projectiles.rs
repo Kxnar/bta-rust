@@ -139,6 +139,16 @@ pub(super) fn tick_projectile(
         e.fall_distance = 0.;
         e.fire = 0;
     }
+    // Entity.baseTick checks lava after water. A lit arrow keeps its original
+    // impact damage and only calls fireHurt after a successful combat hit.
+    if arrow {
+        if swimming::in_lava(world, e.ext_bounds()) {
+            e.fire = 600;
+        } else if e.fire > 0 {
+            e.fire -= 1;
+        }
+    }
+    let burning_arrow = arrow && e.fire > 0;
     let owner_mob = |owner: Option<u64>| {
         let id = owner?;
         let (_, species, b) = targets.iter().find(|(i, _, _)| *i == id)?;
@@ -242,6 +252,9 @@ pub(super) fn tick_projectile(
         } else {
             player.hurt(world.difficulty, damage, DamageType::Combat, by)
         };
+        if accepted && burning_arrow && kind != FlamingArrow {
+            player.fire_hurt(world);
+        }
         if arrow && accepted {
             effects.sounds.push(e.arrow_impact_sound(p));
         }
@@ -269,7 +282,7 @@ pub(super) fn tick_projectile(
         let flaming = kind == FlamingArrow && k != MobSpecies::ZombiePigman;
         effects.hits.push(HitEffect {
             golden: (kind == GoldenArrow && owner == Some(0)).then_some(effects.shot_index),
-            flaming,
+            flaming: flaming || burning_arrow,
             id,
             species: k,
             hurt: Hurt {
@@ -432,6 +445,48 @@ pub(super) fn tick_projectile(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arrow_lava_ignition_and_water_extinguishing() {
+        use crate::ids::*;
+        for (fluid, initial, expected) in [
+            (FLUID_LAVA_STILL, 0, 300),
+            (FLUID_WATER_STILL, 600, 0),
+            (AIR, 2, 300),
+            (AIR, 1, 0),
+        ] {
+            let mut world = World::new(887, crate::WorldType::Empty);
+            world.ensure_chunk(ChunkPos::default()).unwrap();
+            world.set_block(BlockPos { x: 5, y: 10, z: 5 }, fluid, 0);
+            let mut entities = Entities::default();
+            entities.spawn_extended(
+                WorldEntityKind::Arrow,
+                DVec3::new(5.5, 10.25, 5.25),
+                DVec3::X,
+            );
+            entities.extra[0].fire = initial;
+            let target = DVec3::new(6.45, 9.8, 5.25);
+            let mut player = crate::Player::new(target);
+            entities.tick_extra(&mut world, &mut player, &Default::default(), false);
+            assert_eq!(player.health, 15);
+            assert_eq!(
+                player.fire_ticks, expected,
+                "fluid {fluid}, initial {initial}"
+            );
+
+            let mut mobs = Entities::default();
+            mobs.spawn(EntityKind::Passive(MobKind::Cow), target, DVec3::ZERO);
+            mobs.spawn_extended(
+                WorldEntityKind::Arrow,
+                DVec3::new(5.5, 10.25, 5.25),
+                DVec3::X,
+            );
+            mobs.extra[0].fire = initial;
+            player.position = DVec3::ZERO;
+            mobs.tick_extra(&mut world, &mut player, &Default::default(), false);
+            assert_eq!(mobs.list[0].fire, i32::from(expected));
+        }
+    }
 
     #[test]
     fn projectile_flight_collision_and_impact_audio() {

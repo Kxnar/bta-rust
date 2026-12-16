@@ -1440,8 +1440,25 @@ fn prepare_chunk_for_insert_dirty_flag_and_async_coalescing() -> anyhow::Result<
             0,
         );
     }
-    // Enqueue first wave asynchronously, then modify chunk (0, 0) again so the
-    // coalesced region job must keep the newest snapshot.
+    // Enqueue first wave asynchronously across multiple regions, then modify chunk (0, 0)
+    // again so coalesced/follow-up region writes keep the newest snapshot.
+    let multi_region = [
+        ChunkPos { x: -1, z: -1 },
+        ChunkPos { x: 33, z: 0 },
+        ChunkPos { x: 0, z: 32 },
+    ];
+    sim.world.ensure_chunks(multi_region)?;
+    for p in multi_region {
+        sim.world.set_block(
+            BlockPos {
+                x: p.x * 16 + 2,
+                y: 8,
+                z: p.z * 16 + 2,
+            },
+            LOG_OAK,
+            0,
+        );
+    }
     assert!(!sim.pause_screen_save(0)?);
     sim.world.set_block(BlockPos { x: 1, y: 8, z: 1 }, DIRT, 0);
     let _ = sim.pause_screen_save(1)?;
@@ -1452,6 +1469,16 @@ fn prepare_chunk_for_insert_dirty_flag_and_async_coalescing() -> anyhow::Result<
     // Reopening clean saved chunks must report dirty = false, while a brand-new chunk
     // reports dirty = true, and all coalesced edits must be on disk.
     let mut reopened = World::open_save_dir(&tmp.0)?;
+    for p in multi_region {
+        let (data, dirty) = World::prepare_chunk_for_insert(
+            reopened.storage.as_ref(),
+            &reopened.generator,
+            &reopened.blocks,
+            p,
+        )?;
+        assert!(!dirty, "multi-region saved chunk {p:?} should be clean");
+        assert_eq!(data.get_block(2, 8, 2) & 0x3fff, LOG_OAK);
+    }
     for (i, &p) in positions.iter().enumerate() {
         let (data, dirty) = World::prepare_chunk_for_insert(
             reopened.storage.as_ref(),

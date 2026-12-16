@@ -722,3 +722,76 @@ impl<'w> Area<'w> {
             .collect()
     }
 }
+
+#[test]
+fn generated_chest_positions_facing_and_slots() {
+    use crate::containers::Container;
+    // BTA 8.0.1 WorldFeatureDungeon.place and WorldFeatureLabyrinth.generateDungeon
+    // in a stone chamber centered on (8,32,8), with a two-high east opening for the former.
+    for (lab, seed, expected) in [
+        (
+            false,
+            0,
+            vec!["7 32 5 2 0=16424x4/0 5=16480x1/0 13=230x3/0 15=16425x1/0 25=16457x1/0"],
+        ),
+        (
+            false,
+            1,
+            vec![
+                "10 32 10 0 1=16425x1/0 11=16425x1/0 12=16415x4/0 13=16480x4/0 15=16417x1/0 16=16459x2/0 19=230x4/0 22=16415x2/0",
+                "11 32 9 3 0=16424x1/0 1=18389x1/0 8=16415x4/0 11=16459x2/0 17=16424x4/0 20=16562x1/0 24=16393x1/0",
+            ],
+        ),
+        (
+            true,
+            0,
+            vec![
+                "5 31 6 1 6=16394x2/0 7=16394x2/0 10=230x4/0 13=16388x1/0 15=16432x1/119 16=16392x2/0",
+            ],
+        ),
+        (
+            true,
+            3,
+            vec!["7 31 5 2 6=16499x1/0 11=16417x7/0 14=16388x1/0 24=230x2/0 25=16433x1/144"],
+        ),
+    ] {
+        let mut area = Area::new(std::array::from_fn(|_| Arc::new(ChunkData::default())));
+        area.origin = IVec3::new(16, 0, 16);
+        for x in 2..=14 {
+            for z in 2..=14 {
+                for y in 26..=37 {
+                    if lab || !((11..=12).contains(&x) && z == 8 && (32..=33).contains(&y)) {
+                        area.write(IVec3::new(x, y, z), STONE, 0);
+                    }
+                }
+            }
+        }
+        let p = IVec3::new(8, 32, 8);
+        let mut rng = JavaRandom::new(seed);
+        if lab {
+            labyrinth::test_dungeon(&mut area, &mut rng, p);
+        } else {
+            dungeon::place(&mut area, &mut rng, p, 10, 11);
+        }
+        let mut actual = vec![];
+        for (q, id, tag) in &area.tile_entities {
+            if *id != CHEST_PLANKS_OAK {
+                continue;
+            }
+            assert_eq!(area.block(*q), *id);
+            let Some(Container::Chest(slots)) = Container::decode(tag) else {
+                panic!("invalid chest")
+            };
+            let mut row = format!("{} {} {} {}", q.x, q.y, q.z, area.meta(*q));
+            for (i, s) in slots.iter().enumerate() {
+                if let Some(s) = s {
+                    use std::fmt::Write;
+                    write!(row, " {i}={}x{}/{}", s.id, s.count, s.meta).unwrap();
+                }
+            }
+            actual.push(row);
+        }
+        actual.sort();
+        assert_eq!(actual, expected, "labyrinth={lab} seed={seed}");
+    }
+}

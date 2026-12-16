@@ -1,26 +1,8 @@
 use super::*;
-use bta_core::registry::ItemDef;
 
 fn fixture() -> (Sim, BlockPos) {
-    let mut registry = crate::inventory::fallback_registry();
-    registry.items.extend(
-        [(16487, 384), (16387, 192)].map(|(id, max_damage)| ItemDef {
-            id,
-            namespace_id: String::new(),
-            translation_key: String::new(),
-            max_stack_size: 1,
-            max_damage,
-            has_subtypes: false,
-            is_block_item: false,
-            block_id: None,
-            icon_texture: None,
-        }),
-    );
     let world = World::new(555, WorldType::Flat);
-    (
-        Sim::with_registry(world, Arc::new(registry)).unwrap(),
-        BlockPos { x: 8, y: 14, z: 8 },
-    )
+    (Sim::new(world).unwrap(), BlockPos { x: 8, y: 14, z: 8 })
 }
 
 fn use_on(sim: &mut Sim, pos: BlockPos, face: Direction) {
@@ -36,6 +18,69 @@ fn use_on(sim: &mut Sim, pos: BlockPos, face: Direction) {
 
 #[test]
 fn rubyglass_and_ember_mechanics() {
+    // Wiki: Rubyglass Growth. Buds attach to all six faces and stack only twice.
+    for face in Direction::ALL {
+        let (mut sim, anchor) = fixture();
+        sim.world.blocks.palette.push(825);
+        let bud = anchor.offset(face);
+        let tip = bud.offset(face);
+        sim.world.set_block(anchor, STONE, 0);
+        sim.inventory.slots[0] = Some(ItemStack::new(825, 3));
+        use_on(&mut sim, anchor, face);
+        sim.scheduled_blocks();
+        assert_eq!(
+            (sim.world.block(bud), sim.world.meta(bud)),
+            (825, face as u8)
+        );
+        let side = if matches!(face, Direction::Up | Direction::Down) {
+            Direction::East
+        } else {
+            Direction::Up
+        };
+        sim.world.set_block(tip, STONE, 0);
+        use_on(&mut sim, bud, side);
+        assert_eq!(sim.world.block(tip), STONE);
+        assert_eq!(sim.inventory.held().unwrap().count, 2);
+        sim.world.set_block(tip, AIR, 0);
+        use_on(
+            &mut sim,
+            bud,
+            if face == Direction::Up { side } else { face },
+        );
+        sim.scheduled_blocks();
+        assert_eq!(sim.world.meta(bud), 8 | face as u8);
+        assert_eq!(
+            (sim.world.block(tip), sim.world.meta(tip)),
+            (825, 16 | face as u8)
+        );
+        assert_eq!(sim.world.block(bud.offset(side)), AIR);
+        use_on(&mut sim, tip, face);
+        assert_eq!(sim.world.block(tip.offset(face)), AIR);
+        assert_eq!(sim.inventory.held().unwrap().count, 1);
+    }
+    for (tool, yields_growth) in [
+        (None, false),
+        (Some(TOOL_SHOVEL_IRON), false),
+        (Some(TOOL_PICKAXE_WOOD), true),
+        (Some(16487), true),
+        (Some(TOOL_PICKAXE_GOLD), true),
+    ] {
+        let (mut sim, pos) = fixture();
+        sim.world.set_block(pos.offset(Direction::Down), STONE, 0);
+        sim.world.set_block(pos, 825, 9);
+        sim.world.set_block(pos.offset(Direction::Up), 825, 17);
+        sim.inventory.slots[0] = tool.map(|id| ItemStack::new(id, 1));
+        sim.player.grounded = true;
+        mine(&mut sim, pos);
+        sim.scheduled_blocks();
+        assert_eq!(sim.world.block(pos.offset(Direction::Up)), AIR);
+        let count: u16 = drops(&sim)
+            .iter()
+            .filter(|s| s.id == 825)
+            .map(|s| s.count)
+            .sum();
+        assert_eq!(count, if yields_growth { 2 } else { 0 }, "{tool:?}");
+    }
     // PROJ-02: tile-specific fire callbacks take priority over adjacent fire.
     for (id, result, adjacent) in [
         (BRAZIER, BRAZIER_LIT, AIR),
@@ -1236,6 +1281,31 @@ fn layers_moss_ladders_ropes_doors_and_gates() {
         sim.drop_rng = bta_core::rng::JavaRandom::new(0);
         sim.spread_moss(pos);
         assert_eq!(sim.world.block(target), 240);
+
+        // Moss takes priority over the generic GROWS_FLOWERS dye handler.
+        sim.inventory.slots[0] = Some(ItemStack::with_meta(DYE, 10, 15));
+        for (base, moss) in [
+            (STONE, 240),
+            (BASALT, 241),
+            (LIMESTONE, 242),
+            (GRANITE, 243),
+            (10, 11),
+            (12, 16),
+            (13, 17),
+            (14, 18),
+            (121, 122),
+            (LOG_OAK, 285),
+        ] {
+            sim.world.set_block(target, base, 0);
+            use_on(&mut sim, pos, Direction::Up);
+            assert_eq!(sim.world.block(target), moss);
+            assert_eq!(sim.world.block(pos.offset(Direction::Up)), AIR);
+        }
+        assert_eq!(sim.inventory.held(), None);
+        sim.world.set_block(target, STONE, 0);
+        sim.world.set_block(light, TORCH_COAL, 5);
+        assert!(!sim.bonemeal_moss(pos));
+        assert_eq!(sim.world.block(target), STONE);
     }
     {
         let (mut sim, top) = fixture();
@@ -1946,6 +2016,39 @@ fn block_hazards_spawners_and_machine_breaks() {
 
 #[test]
 fn pistons_statues_and_placement_modes() {
+    // All 8.0.1 slab and stair families can be mounted upside down.
+    // Harvesting strips the orientation, retaining painted oak's high nibble.
+    {
+        let (mut sim, pos) = fixture();
+        let ceiling = pos.offset(Direction::Up);
+        sim.world.set_block(ceiling, STONE, 0);
+        for id in 140..=1091 {
+            let (mask, upper) = match id {
+                140..=159 | 805..=807 | 998..=1009 | 1035..=1037 | 1071 | 1087 | 1090 => (3, 2),
+                160..=177 | 808..=809 | 1038..=1039 | 1048..=1055 | 1088 | 1091 => (8, 8),
+                _ => continue,
+            };
+            sim.world.blocks.palette.push(id);
+            sim.world.set_block(pos, AIR, 0);
+            let color = if matches!(id, 154 | 171) { 0xa0 } else { 0 };
+            let stack = ItemStack::with_meta(id, 1, color);
+            sim.inventory.slots[0] = Some(stack);
+            use_on(&mut sim, ceiling, Direction::Down);
+            assert_eq!(sim.world.block(pos), id);
+            let meta = sim.world.meta(pos);
+            assert_eq!(meta & mask, upper, "block {id}");
+            assert_eq!(
+                crate::inventory::harvest_drop(
+                    &sim.registry,
+                    id,
+                    meta,
+                    Some(ItemStack::new(TOOL_PICKAXE_IRON, 1)),
+                    &mut sim.drop_rng
+                ),
+                Some(stack)
+            );
+        }
+    }
     // ItemBed stores the opposite heading's legacy index. Rotatable machines
     // store the opposite heading's Direction.id instead.
     for (yaw, heading, bed, front) in [
@@ -2328,5 +2431,167 @@ fn pistons_statues_and_placement_modes() {
                 );
             }
         }
+    }
+}
+
+// Wiki: Door and its four material pages, Trapdoor, Fence Gate.
+// Painted variants share the manual controls and retain their color bits.
+#[test]
+fn wiki_barrier_manual_controls() {
+    let (mut sim, pos) = fixture();
+    let top = pos.offset(Direction::Up);
+    sim.world.set_block(pos.offset(Direction::Down), STONE, 0);
+    sim.inventory.slots[0] = None;
+    for (id, manual) in [
+        (590, true),
+        (592, false),
+        (594, true),
+        (596, true),
+        (598, false),
+        (570, true),
+        (571, false),
+        (572, true),
+        (573, true),
+        (574, false),
+        (90, true),
+        (91, true),
+    ] {
+        let initial = if matches!(id, 594 | 573 | 91) {
+            0xd0
+        } else {
+            0
+        };
+        sim.world.set_block(pos, id, initial);
+        let door = id >= 590;
+        sim.world
+            .set_block(top, if door { id + 1 } else { AIR }, initial);
+        use_on(&mut sim, if door { top } else { pos }, Direction::North);
+        let expected = initial | if manual { 4 } else { 0 };
+        assert_eq!(sim.world.meta(pos), expected, "{id}");
+        if door {
+            assert_eq!(sim.world.meta(top), expected, "{id}");
+        }
+        use_on(&mut sim, pos, Direction::North);
+        assert_eq!(sim.world.meta(pos), initial, "{id}");
+        if door {
+            assert_eq!(sim.world.meta(top), initial, "{id}");
+        }
+    }
+}
+
+// Wiki: Music Disc and Jukebox. A record survives saving and can be ejected once.
+#[test]
+fn wiki_jukebox_record_roundtrip() {
+    let (mut sim, pos) = fixture();
+    let hit = RaycastHit {
+        pos,
+        face: Direction::Up,
+        distance: 2.5,
+    };
+    sim.world.set_block(pos, JUKEBOX, 0);
+    sim.world.set_container(pos, Container::Jukebox(None));
+    for (index, event) in [
+        "record.13",
+        "record.cat",
+        "record.blocks",
+        "record.chirp",
+        "record.far",
+        "record.mall",
+        "record.mellohi",
+        "record.stal",
+        "record.strad",
+        "record.ward",
+        "record.wait",
+        "record.dog",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let id = 18384 + index as u16;
+        let record = ItemStack::new(id, 1);
+        sim.inventory.slots[0] = Some(record);
+        let mut events = Vec::new();
+        assert!(sim.use_block(hit, &mut events));
+        assert!(sim.inventory.held().is_none());
+        assert!(
+            matches!(events.as_slice(), [SimEvent::Record { event: Some(key), .. }] if *key == event)
+        );
+        let chunk = sim.world.chunk_data(pos.chunk()).unwrap();
+        sim.world = World::new(555, WorldType::Flat);
+        sim.world.insert_chunk(chunk, false);
+        assert!(
+            matches!(sim.world.container(pos), Some(Container::Jukebox(Some(stored))) if stored == id)
+        );
+        events.clear();
+        assert!(sim.use_block(hit, &mut events));
+        assert!(matches!(
+            events.as_slice(),
+            [SimEvent::Record { event: None, .. }]
+        ));
+        assert!(matches!(
+            sim.world.container(pos),
+            Some(Container::Jukebox(None))
+        ));
+        assert_eq!(drops(&sim).last(), Some(&record));
+        assert_eq!(drops(&sim).len(), index + 1);
+    }
+}
+
+// Wiki: Statue. The four additional materials in 8.0.1 start on an odd block ID.
+#[test]
+fn wiki_statue_item_variants_and_pose_cycle() {
+    let (mut sim, base) = fixture();
+    let top = base.offset(Direction::Up);
+    let floor = base.offset(Direction::Down);
+    sim.world.set_block(floor, STONE, 0);
+    sim.player.position = DVec3::new(4.5, 15., 4.5);
+    for (item, lower) in (16543..=16548)
+        .chain(16571..=16574)
+        .zip([1010, 1012, 1014, 1016, 1018, 1020, 1075, 1077, 1079, 1081])
+    {
+        sim.world.blocks.palette.extend([lower, lower + 1]);
+        sim.inventory.slots[0] = Some(ItemStack::new(item, 1));
+        use_on(&mut sim, floor, Direction::Up);
+        assert_eq!(
+            (sim.world.block(base), sim.world.block(top)),
+            (lower, lower + 1)
+        );
+        assert!(sim.inventory.held().is_none());
+        for n in 1..=9 {
+            use_on(&mut sim, top, Direction::North);
+            assert!(
+                matches!(sim.world.container(base), Some(Container::Statue { pose, .. }) if pose == n % 9)
+            );
+        }
+        sim.world.set_block(top, AIR, 0);
+        sim.world.set_block(base, AIR, 0);
+    }
+}
+
+#[test]
+fn fire_striker_wear_requires_successful_ignition() {
+    for (id, durability) in [(16387, 192), (16529, 4608)] {
+        let (mut sim, pos) = fixture();
+        let above = pos.offset(Direction::Up);
+        sim.world.set_block(pos, STONE, 0);
+        sim.world.set_block(above, STONE, 0);
+        sim.inventory.slots[0] = Some(ItemStack::with_meta(id, 1, durability));
+        use_on(&mut sim, pos, Direction::Up);
+        assert_eq!(sim.inventory.held().unwrap().meta, durability);
+        sim.world.set_block(above, AIR, 0);
+        use_on(&mut sim, pos, Direction::Up);
+        assert_eq!(sim.world.block(above), FIRE);
+        assert!(sim.inventory.held().is_none());
+
+        sim.world.set_block(pos, 580, 0);
+        sim.inventory.slots[0] = Some(ItemStack::new(id, 1));
+        use_on(&mut sim, pos, Direction::Up);
+        assert_eq!(sim.inventory.held().unwrap().meta, 1);
+        assert_eq!(sim.world.block(pos), AIR);
+        let tnt = sim
+            .extended_entities()
+            .find(|e| e.pose.kind == crate::entities::WorldEntityKind::PrimedTnt)
+            .unwrap();
+        assert_eq!(tnt.fuse, Some(80));
     }
 }

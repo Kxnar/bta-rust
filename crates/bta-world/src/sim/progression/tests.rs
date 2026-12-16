@@ -447,6 +447,33 @@ fn track(sim: &mut Sim, keys: &[&str]) {
 /// STAT-20: play time, jump, drop, death, damage taken and damage dealt.
 #[test]
 fn stat_counters_and_most_wanted() {
+    // IAccumulatable returns success when the second slab fills the cell.
+    {
+        let mut registry = crate::inventory::fallback_registry();
+        let mut slab = registry.items[0].clone();
+        slab.id = 154;
+        slab.block_id = Some(154);
+        slab.namespace_id = "minecraft:block/slab_planks_oak_painted".into();
+        let used = format!("{}_stat_used", slab.namespace_id);
+        registry.items.push(slab);
+        let mut sim =
+            Sim::with_registry(World::new(555, WorldType::Flat), Arc::new(registry)).unwrap();
+        track(&mut sim, &[&used]);
+        sim.world.blocks.palette.extend([154]);
+        let pos = BlockPos { x: 8, y: 14, z: 8 };
+        sim.world.set_block(pos, 154, 0x70);
+        let stack = ItemStack::with_meta(154, 1, 0x70);
+        sim.inventory.slots[0] = Some(stack);
+        let hit = RaycastHit {
+            pos,
+            face: Direction::Up,
+            distance: 2.,
+        };
+        sim.place_held_block_at(hit, stack, 0.5, &mut Vec::new());
+        assert_eq!(sim.world.meta(pos), 0x71);
+        assert!(sim.inventory.held().is_none());
+        assert_eq!(stat(&sim, &used), 1);
+    }
     {
         let mut sim = setup(&[]);
         track(

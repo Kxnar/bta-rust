@@ -114,6 +114,11 @@ pub(crate) enum ScenarioStep {
     },
     /// One tick carrying a single command and otherwise idle input.
     Command(InputCommand),
+    /// Run a simulation command in the private world and check its reply.
+    GameCommand {
+        line: String,
+        expect: String,
+    },
     /// Press a physical hotbar digit using the live keyboard mapping.
     KeyPress(String),
     /// Renderer hook; in sim-only mode a state checkpoint is recorded instead.
@@ -401,6 +406,7 @@ fn step_kind(step: &ScenarioStep) -> &'static str {
     match step {
         ScenarioStep::Tick { .. } => "tick",
         ScenarioStep::Command(_) => "command",
+        ScenarioStep::GameCommand { .. } => "game_command",
         ScenarioStep::KeyPress(_) => "key_press",
         ScenarioStep::Screenshot { .. } => "screenshot",
         ScenarioStep::Assert(_) => "assert",
@@ -507,6 +513,13 @@ pub(crate) fn run_scenario(
                         ..Default::default()
                     },
                 )?;
+            }
+            ScenarioStep::GameCommand { line, expect } => {
+                let reply = sim.execute_command(line);
+                ensure!(
+                    reply.as_slice() == [expect.as_str()],
+                    "step {index}: {line:?} returned {reply:?}, expected {expect:?}"
+                );
             }
             ScenarioStep::Command(cmd) => {
                 let held = InputFrame {
@@ -660,6 +673,63 @@ pub(crate) fn validate(s: &Scenario) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires the prepared 8.0.1 registry"]
+    fn catalog_inventory_round_trip() -> Result<()> {
+        use bta_world::ItemStack;
+        let Some(assets) =
+            crate::launcher::load_assets_if_prepared(&bta_assets::paths::version_root())?
+        else {
+            eprintln!("skipping: no prepared BTA assets");
+            return Ok(());
+        };
+        let registry = Arc::new(assets.registry.clone());
+        let mut stacks: Vec<_> = registry
+            .creative_catalog
+            .iter()
+            .flatten()
+            .map(ItemStack::from_creative_entry)
+            .collect();
+        // Include every non-air item and its default metadata
+        // alongside the palette's colors, charged buckets and other subtypes.
+        for item in &registry.items {
+            let stack = ItemStack::new(item.id, 1);
+            if item.id != bta_world::ids::AIR && !stacks.contains(&stack) {
+                stacks.push(stack);
+            }
+        }
+        assert_eq!(registry.items.len(), 647);
+        let temp = TempDir::new("catalog")?;
+        let save = temp.path().join("world");
+        World::create_new(&save, "Catalog", 2, WorldType::Flat)?;
+        let mut sim = open_sim(&save, Some(&registry))?;
+        for batch in stacks.chunks(36) {
+            sim.inventory.slots.fill(None);
+            for (slot, &stack) in sim.inventory.slots.iter_mut().zip(batch) {
+                *slot = Some(ItemStack {
+                    count: stack.max_stack_size(&registry),
+                    ..stack
+                });
+            }
+            let before = sim.inventory.slots;
+            sim.save_dirty_chunks()?;
+            drop(sim);
+            sim = open_sim(&save, Some(&registry))?;
+            for (expected, actual) in before.iter().zip(sim.inventory.slots) {
+                // ItemStack.readFromNBT migrates even current-version legacy chests.
+                let expected = expected.map(|mut stack| {
+                    if matches!(stack.id, 680 | 681) {
+                        stack.id += 2;
+                    }
+                    stack
+                });
+                assert_eq!(expected, actual);
+            }
+        }
+        println!("Reopened {} catalog stacks", stacks.len());
+        Ok(())
+    }
 
     fn scenario_path(name: &str) -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR"))

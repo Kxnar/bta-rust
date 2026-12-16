@@ -299,7 +299,7 @@ dependencies = [
 
 [[package]]
 name = "bta-assets"
-version = "8.0.1-b8"
+version = "8.0.1-b9"
 dependencies = [
  "anyhow",
  "bincode",
@@ -315,7 +315,7 @@ dependencies = [
 
 [[package]]
 name = "bta-audio"
-version = "8.0.1-b8"
+version = "8.0.1-b9"
 dependencies = [
  "bta-assets",
  "bta-core",
@@ -325,16 +325,17 @@ dependencies = [
 
 [[package]]
 name = "bta-core"
-version = "8.0.1-b8"
+version = "8.0.1-b9"
 dependencies = [
  "anyhow",
+ "bytemuck",
  "flate2",
  "serde",
 ]
 
 [[package]]
 name = "bta-game"
-version = "8.0.1-b8"
+version = "8.0.1-b9"
 dependencies = [
  "anyhow",
  "arboard",
@@ -364,7 +365,7 @@ dependencies = [
 
 [[package]]
 name = "bta-prepare"
-version = "8.0.1-b8"
+version = "8.0.1-b9"
 dependencies = [
  "anyhow",
  "bta-assets",
@@ -380,7 +381,7 @@ dependencies = [
 
 [[package]]
 name = "bta-render"
-version = "8.0.1-b8"
+version = "8.0.1-b9"
 dependencies = [
  "anyhow",
  "bta-assets",
@@ -399,7 +400,7 @@ dependencies = [
 
 [[package]]
 name = "bta-world"
-version = "8.0.1-b8"
+version = "8.0.1-b9"
 dependencies = [
  "anyhow",
  "bta-core",
@@ -408,6 +409,7 @@ dependencies = [
  "rayon",
  "rustc-hash 2.1.4",
  "serde",
+ "serde_json",
  "tracing",
 ]
 

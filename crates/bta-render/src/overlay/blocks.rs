@@ -44,6 +44,54 @@ pub(super) fn block_entities(
     sample_light: &impl Fn(Vec3) -> u8,
 ) {
     let assets = ctx.assets;
+    let center = |p: BlockPos| Vec3::new(p.x as f32, p.y as f32, p.z as f32) + 0.5;
+    let mut draw = |id, data, half, pos, light| {
+        use crate::mesher::MovingModel;
+        let half = if half {
+            MovingModel::HalfHead
+        } else {
+            MovingModel::Block
+        };
+        let geometry = cache.moving.entry((id, data, half)).or_insert_with(|| {
+            crate::mesher::standalone_vertices(
+                assets,
+                &cache.table,
+                id,
+                data,
+                cache.leaves_quality,
+                Some(half),
+            )
+        });
+        push_geometry(out, geometry, Mat4::from_translation(pos), light, [255; 4]);
+    };
+    for (&p, &(id, meta)) in &cache.landing {
+        if ctx.frame.world.source.is_some_and(|w| w.block(p) == 523) {
+            continue;
+        }
+        let pos = center(p);
+        draw(id, meta, false, pos, u32::from(sample_light(pos)) << 8);
+    }
+    for te in &ctx.frame.effects.tile_entities {
+        let TileEntityKind::MovingBlock {
+            block,
+            meta,
+            offset,
+            half_head,
+            retracting_base,
+        } = te.kind
+        else {
+            continue;
+        };
+        if !cache.landing.contains_key(&te.pos) {
+            continue;
+        }
+        let center = center(te.pos);
+        let light = u32::from(sample_light(center)) << 8;
+        if let Some(base) = retracting_base {
+            draw(base, meta | 64, false, center, light);
+        }
+        draw(block, meta, half_head, center + Vec3::from(offset), light);
+    }
     for e in &ctx.frame.world.entities {
         let p = e.position.as_vec3();
         let centred = |scale| {

@@ -216,7 +216,7 @@ pub(crate) fn emits(w: &World, p: BlockPos, side: Direction, strong: bool, wires
         400..=404 => !strong,
         PUMPKIN_REDSTONE => side_from_id(m) == Some(side.opposite()),
         MATCHER_ACTIVE => !strong && matcher_axis(m) != axis(side),
-        CONDUIT => {
+        CONDUIT if wires => {
             let toward = side.opposite();
             conduit_power(m) != 0
                 && conduit_open(m) & 1 << toward as u8 != 0
@@ -340,13 +340,42 @@ pub(crate) fn powered(w: &World, p: BlockPos) -> bool {
 fn add_neighbors(candidates: &mut BTreeSet<BlockPos>, w: &World, p: BlockPos) {
     for q in std::iter::once(p).chain(Direction::ALL.map(|d| p.offset(d))) {
         for n in std::iter::once(q).chain(Direction::ALL.map(|d| q.offset(d))) {
-            if w.block(n) == REDSTONE_WIRE {
+            if matches!(w.block(n), REDSTONE_WIRE | CONDUIT) {
                 candidates.insert(n);
             }
         }
     }
 }
-/// Relax affected wires after block or metadata changes. A removed source may
+fn wire_strength(w: &World, p: BlockPos) -> u8 {
+    if Direction::ALL
+        .into_iter()
+        .any(|d| signal(w, p.offset(d), d, false))
+    {
+        return 15;
+    }
+    Direction::ALL
+        .into_iter()
+        .map(|d| {
+            let q = p.offset(d);
+            let direct = match w.block(q) {
+                REDSTONE_WIRE if d.is_horizontal() => w.meta(q) & 15,
+                CONDUIT if wire_connects(CONDUIT, d, w.meta(q)) => conduit_power(w.meta(q)),
+                _ => 0,
+            };
+            if !d.is_horizontal() {
+                return direct;
+            }
+            let slope = diagonal(w, p, d)
+                .filter(|&n| w.block(n) == REDSTONE_WIRE)
+                .map_or(0, |n| w.meta(n) & 15);
+            direct.max(slope)
+        })
+        .max()
+        .unwrap_or(0)
+        .saturating_sub(1)
+}
+
+/// Relax affected wires and conduits after block or metadata changes. A removed source may
 /// require several passes as both ends of a previously powered loop discharge.
 pub(crate) fn propagate(w: &mut World, changed: &mut BTreeSet<BlockPos>) {
     let mut queue = BTreeSet::new();
@@ -354,25 +383,22 @@ pub(crate) fn propagate(w: &mut World, changed: &mut BTreeSet<BlockPos>) {
         add_neighbors(&mut queue, w, p);
     }
     while let Some(p) = queue.pop_first() {
-        let direct = Direction::ALL
-            .into_iter()
-            .any(|d| signal(w, p.offset(d), d, false));
-        let value = if direct {
-            15
+        let id = w.block(p);
+        let metadata = if id == CONDUIT {
+            conduit::updated_data(w, p)
         } else {
-            Direction::HORIZONTAL
-                .into_iter()
-                .flat_map(|d| std::iter::once(p.offset(d)).chain(diagonal(w, p, d)))
-                .filter(|&n| w.block(n) == REDSTONE_WIRE)
-                .map(|n| w.meta(n) & 15)
-                .max()
-                .unwrap_or(0)
-                .saturating_sub(1)
+            wire_connections(w, p) << 4 | wire_strength(w, p)
         };
-        let metadata = wire_connections(w, p) << 4 | value;
-        if w.set_block(p, REDSTONE_WIRE, metadata) {
+        if w.set_block(p, id, metadata) {
             changed.insert(p);
             add_neighbors(&mut queue, w, p);
+        } else if id == CONDUIT && metadata & 0x8f == 0x80 && conduit_open(metadata) != 0 {
+            // A cap's input can change strength without changing its powered
+            // bit. Neighboring matchers still need a notification.
+            let side = Direction::ALL[conduit_open(metadata).trailing_zeros() as usize];
+            if changed.contains(&p.offset(side)) {
+                changed.insert(p);
+            }
         }
     }
 }

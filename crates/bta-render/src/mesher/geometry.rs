@@ -181,7 +181,8 @@ impl BlockMesh<'_> {
                 rotation = Some((
                     transform(pivot),
                     attached * q * attached.conjugate(),
-                    rotate_attached(scale, turns).abs(),
+                    // Permute scale axes without discarding the bed underside reflection.
+                    basis.abs() * scale,
                 ));
             }
             Some(attached_uvs(face, source_dir, dir, turns, uvlock))
@@ -258,6 +259,7 @@ impl BlockMesh<'_> {
         let start = Vec3::from_array(self.p.map(|x| (x * 16) as f32)) + anchor;
         let def = default_uv(dir as u8, lo.to_array(), hi.to_array());
         let ao_codes = if !self.item
+            && self.moving.is_none()
             && rotation.is_none()
             && uv_override.is_none()
             && face.rotation == 0
@@ -301,6 +303,7 @@ impl BlockMesh<'_> {
                 light: lights,
                 ao,
                 tint,
+                fluid_uv: self.visual.archetype == Archetype::Fluid,
                 flip: all_integer_ao && occlusion[0] + occlusion[2] > occlusion[1] + occlusion[3],
             });
             if self.transparent() {
@@ -334,9 +337,13 @@ impl BlockMesh<'_> {
             };
             let shades =
                 occlusion.map(|a| (255. * shade * (1. - a * 0.25).clamp(0., 1.)).round() as u8);
-            if !self.item && !self.transparent() && (290..=300).contains(&self.id) {
+            if !self.item
+                && self.moving.is_none()
+                && !self.transparent()
+                && matches!(self.id, 290..=300 | 510..=512 | 522 | 525 | 550 | 570..=574 | 590..=599 | 610 | 631 | 632 | 825 | 870..=874 | 890..=892 | 920..=923 | BASKET | 691 | 721)
+            {
                 // Java culls back faces in its solid terrain pass. Keep the model's
-                // winding even when Smart leaves mirror an element to face inwards.
+                // winding for open ends, cutouts and mirrored interior elements.
                 let mut vertices =
                     self.custom_vertices(points, uv, face.layer, lights, shades, tint);
                 if matches!(dir, 1 | 2 | 5) {
@@ -459,31 +466,90 @@ impl BlockMesh<'_> {
         let uv = CORNERS.map(|[x, z]| [xs[x] / 16., zs[z] / 16.]);
         self.custom(points, uv, layer, lights, [255; 4], tint);
     }
-    /// `BlockModelFenceThin` (chainlink, paper wall): a 2px post with full-height
-    /// panels toward solid blocks and other thin fences.
+    fn fence_connects(&self, cell: Cell, dir: usize) -> bool {
+        // BlockLogicSign.getAttachedSide uses the opposite of the facing.
+        if matches!(cell.id, 710 | 711 | 713 | 714) && usize::from(cell.meta & 15) == dir {
+            return true;
+        }
+        let tag = if matches!(self.id, 890 | 892) {
+            "CHAINLINK_FENCES_CONNECT"
+        } else {
+            "FENCES_CONNECT"
+        };
+        self.assets
+            .registry
+            .block_props(cell.id)
+            .is_some_and(|p| p.tags.iter().any(|t| t == tag))
+    }
+
+    /// BlockModelGenericFenceThin uses a rotated half panel for each connection.
     fn thin_fence(&mut self) {
-        let mut any = false;
-        for (dir, &[axis, _, _]) in AXES.iter().enumerate().skip(2) {
-            let cell = self.neighbor(dir);
-            if cell.opaque || matches!(cell.id, 890..=892) {
-                any = true;
-                let mut lo = [7., 0., 7.];
-                let mut hi = [9., 16., 9.];
-                lo[axis] = if dir % 2 == 0 { 0. } else { 9. };
-                hi[axis] = if dir % 2 == 0 { 7. } else { 16. };
-                self.cuboid(lo, hi, None);
+        let connections = |dy: isize| {
+            let index = self.index.wrapping_add_signed(dy * STRIDE[1]);
+            [2, 4, 3, 5].map(|dir| {
+                let cell = self.scratch.cells[index.wrapping_add_signed(normal(dir))];
+                self.fence_connects(cell, dir)
+            })
+        };
+        let here = connections(0);
+        let above = if self.neighbor(1).id == self.id {
+            connections(1)
+        } else {
+            [false; 4]
+        };
+        // A turn or endpoint anywhere in a continuous stack carries the post
+        // through straight segments as well (BlockLogicFenceThin.shouldDrawColumn).
+        let needs_post = |links: [bool; 4]| {
+            !matches!(
+                links,
+                [true, false, true, false] | [false, true, false, true]
+            )
+        };
+        let mut post = needs_post(here);
+        for step in [-1, 1] {
+            let mut dy = step;
+            while !post
+                && (-1..=16).contains(&(self.p[1] as isize + dy))
+                && self.cell_at(0, dy, 0).id == self.id
+            {
+                post = needs_post(connections(dy));
+                dy += step;
             }
         }
-        if !any {
-            self.cuboid([0., 0., 7.], [16., 16., 9.], None);
-        } else {
-            self.cuboid([7., 0., 7.], [9., 16., 9.], None);
+        let [column, side, top] = self.assets.visuals.thin_fence_models(self.id);
+        for (turn, model) in here
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, connected)| {
+                connected.then_some((i, if above[i] { side } else { top }))
+            })
+            .chain(post.then_some((0, column)))
+        {
+            let Some(model) = model else { continue };
+            for e in &model.elements {
+                for (dir, face) in e.faces.iter().enumerate() {
+                    let Some(face) = face else { continue };
+                    self.face(FaceDesc {
+                        lo: e.from.into(),
+                        hi: e.to.into(),
+                        dir,
+                        face: *face,
+                        rotation: None,
+                        shaded: e.shade,
+                        ambient: model.ambient_occlusion,
+                        light_emission: e.light_emission,
+                        attached: ([0, turn as i8, 0], turn != 0),
+                        merge: false,
+                    });
+                }
+            }
         }
     }
-    // BlockModelFire.render. Custom terrain triangles are already two-sided.
-    fn fire(&mut self, section: SectionPos) {
+    // BlockModelFire.render emits both windings only for wall-mounted fire.
+    fn fire(&mut self, section: SectionPos, layer: u16, force_standing: bool) {
         let below = self.neighbor(0);
-        let standing = self.item
+        let standing = force_standing
+            || self.item
             || self.table.is_normal_cube(below.id, below.meta)
             || self.table.catches_fire(below.id);
         let burning = [4, 5, 2, 3, 1].map(|dir| self.table.catches_fire(self.neighbor(dir).id));
@@ -491,38 +557,47 @@ impl BlockMesh<'_> {
         let [dx, dy, dz] = self.p.map(|v| v as i32);
         let flip = !standing && (((x + dx) / 2 + (y + dy) / 2 + (z + dz) / 2) & 1 != 0);
         let light = self.scratch.cells[self.index].light | 0xf0;
-        let mut sheet = |points: [[f32; 3]; 4], reverse: bool| {
+        let item = self.item;
+        let mut sheet = |points: [[f32; 3]; 4], reverse: bool, single_sided: bool| {
             let (u, v) = if reverse { (1., 0.) } else { (0., 1.) };
-            self.custom(
-                points.map(|p| Vec3::from_array(p) * 16.),
-                [[u, 0.], [u, 1.], [v, 1.], [v, 0.]],
-                self.visual.side_layers[0],
-                [light; 4],
-                [255; 4],
-                self.tint,
-            );
+            let points = points.map(|p| Vec3::from_array(p) * 16.);
+            let uv = [[u, 0.], [u, 1.], [v, 1.], [v, 0.]];
+            if single_sided && !item {
+                // Reuse the back-face-culled terrain pass for Java's single quads.
+                let vertices =
+                    self.custom_vertices(points, uv, layer, [light; 4], [255; 4], self.tint);
+                self.mesh.leaf_faces.extend(vertices);
+            } else {
+                self.custom(points, uv, layer, [light; 4], [255; 4], self.tint);
+            }
         };
-        // Each upright sheet spans the full width and leans from bottom to top.
-        let mut upright = |along_x: bool, bottom: f32, top: f32, reverse: bool| {
+        let mut upright = |along_x: bool, bottom: f32, top: f32, back: bool, flip_u: bool| {
             let y = if standing { 0. } else { 0.0625 };
-            let points = [
+            let mut points = [
                 [top, y + 1.4, 0.],
                 [bottom, y, 0.],
                 [bottom, y, 1.],
                 [top, y + 1.4, 1.],
             ];
+            if back {
+                points.reverse();
+            }
             sheet(
                 points.map(|[a, b, c]| if along_x { [c, b, a] } else { [a, b, c] }),
-                reverse ^ flip,
+                flip_u,
+                standing,
             );
         };
         if standing {
-            for along_x in [false, true] {
-                upright(along_x, 0.7, 0.2, along_x);
-                upright(along_x, 0.3, 0.8, !along_x);
-                upright(along_x, 0., 0.1, along_x);
-                upright(along_x, 1., 0.9, !along_x);
-            }
+            // Inner sheets start at uMax, outer sheets at uMin.
+            upright(false, 0.7, 0.2, true, true);
+            upright(false, 0.3, 0.8, false, true);
+            upright(true, 0.3, 0.8, true, true);
+            upright(true, 0.7, 0.2, false, true);
+            upright(false, 0., 0.1, false, false);
+            upright(false, 1., 0.9, true, false);
+            upright(true, 1., 0.9, false, false);
+            upright(true, 0., 0.1, true, false);
             return;
         }
         for (side, &burns) in burning[..4].iter().enumerate() {
@@ -532,7 +607,8 @@ impl BlockMesh<'_> {
                     side >= 2,
                     if high { 1. } else { 0. },
                     if high { 0.8 } else { 0.2 },
-                    side >= 2,
+                    false,
+                    (side >= 2) ^ flip,
                 );
             }
         }
@@ -548,15 +624,54 @@ impl BlockMesh<'_> {
                         }
                     }),
                     true,
+                    true,
                 );
             }
         }
+    }
+
+    // BlockLogicConduit.getPower(WorldSource, pos) in the chunk render cache.
+    fn conduit_power(&self) -> u8 {
+        let upper = self.meta >> 4;
+        if self.meta & 15 != 0 || upper == 15 {
+            return upper;
+        }
+        if !(9..=14).contains(&upper) {
+            return 0;
+        }
+        // A powered cap uses its incoming signal minus one, defaulting to
+        // full strength when no positive converted signal reaches the cap.
+        let side = usize::from(upper - 9);
+        let neighbor = self.neighbor(side);
+        let shape = neighbor.meta & 15;
+        let signal = match neighbor.id {
+            REDSTONE_WIRE => shape,
+            824 if shape != 0 => {
+                let (turns, _) = self.visual.attached_rotation(neighbor.meta).unwrap();
+                let other = if shape <= 3 { 1 } else { 2 };
+                if [0, other]
+                    .iter()
+                    .any(|&d| rotate_direction(d, turns) == (side ^ 1))
+                {
+                    neighbor.meta >> 4
+                } else {
+                    0
+                }
+            }
+            _ => 0,
+        };
+        if signal > 1 { signal - 1 } else { 15 }
     }
 
     pub(super) fn emit(&mut self, section: SectionPos) {
         use Archetype::*;
         let v = self.visual;
         let meta = self.meta;
+        if self.id == 824 {
+            // BlockColorConduit's pinned colors_conduit.png has 16 red swatches.
+            let power = if self.item { 0 } else { self.conduit_power() };
+            self.tint = (100 + 10 * u32::from(power)) << 16;
+        }
         let full = [16.; 3];
         let zero = [0.; 3];
         let upright = |angle: f32, axis: Vec3| {
@@ -566,9 +681,14 @@ impl BlockMesh<'_> {
                 Vec3::ONE,
             ))
         };
+        // BlockModelGenericBrazier adds standing fire to the attached active model.
+        if self.id == 632 && !self.item {
+            let layer = self.assets.atlas.layer("minecraft:block/fire");
+            self.fire(section, layer, true);
+        }
         match v.archetype {
             Empty => return,
-            Fire => return self.fire(section),
+            Fire => return self.fire(section, v.side_layers[0], false),
             Cross => {
                 let inset = 0.8;
                 let end = 16. - inset;
@@ -617,7 +737,7 @@ impl BlockMesh<'_> {
                 self.cuboid([6., 0., 6.], [10., 16., 10.], None);
                 for (dir, &[axis, _, _]) in AXES.iter().enumerate().skip(2) {
                     let cell = self.neighbor(dir);
-                    if cell.opaque || is_post_fence(cell.id) || matches!(cell.id, 90 | 91) {
+                    if self.fence_connects(cell, dir) {
                         for y in [6., 12.] {
                             let mut lo = [7., y, 7.];
                             let mut hi = [9., y + 3., 9.];
@@ -633,7 +753,7 @@ impl BlockMesh<'_> {
                 self.wire();
                 return;
             }
-            Fence if matches!(self.id, 890 | 891) => {
+            Fence if !self.item && matches!(self.id, 890..=892) => {
                 self.thin_fence();
                 return;
             }
@@ -703,7 +823,9 @@ impl BlockMesh<'_> {
         } else {
             return;
         };
-        let model = if self.item {
+        let model = if self.moving == Some(super::MovingModel::HalfHead) {
+            self.assets.visuals.piston_head(meta, true)
+        } else if self.item {
             self.assets.visuals.model(&v)
         } else {
             self.assets.visuals.attached_model(&v, meta)
@@ -716,17 +838,22 @@ impl BlockMesh<'_> {
             };
             for (model, e) in std::iter::once(model)
                 .chain(spikes)
+                .chain(self.assets.visuals.plant_overlay(self.id, meta, self.item))
                 .flat_map(|m| m.elements.iter().map(move |e| (m, e)))
             {
                 let a = Vec3::from(e.from);
                 let b = Vec3::from(e.to);
                 let lo = a.min(b);
                 let hi = a.max(b);
-                // The Smart leaf model's second cuboid reverses the X axis to
+                // Smart leaves, jars and lanterns reverse the inner cuboid's X axis to
                 // expose an inside-facing surface with the same UV layout.
-                let mirrored_leaf = (290..=300).contains(&self.id) && a.x > b.x;
-                let rotation = if mirrored_leaf {
+                let mirrored_inner =
+                    matches!(self.id, 290..=300 | 870..=874 | 920..=923) && a.x > b.x;
+                let rotation = if mirrored_inner {
                     Some(((lo + hi) * 0.5, Quat::IDENTITY, Vec3::new(-1., 1., 1.)))
+                } else if self.id == 610 && a.z > b.z {
+                    // Both bed halves reverse Z to face the bottom boards inward.
+                    Some(((lo + hi) * 0.5, Quat::IDENTITY, Vec3::new(1., 1., -1.)))
                 } else {
                     e.rotation
                         .as_ref()
@@ -734,7 +861,10 @@ impl BlockMesh<'_> {
                             let axis = [Vec3::X, Vec3::Y, Vec3::Z][r.axis as usize];
                             let angle = r.angle.to_radians();
                             let scale = if r.rescale {
-                                axis + (Vec3::ONE - axis) / angle.cos().abs().max(0.01)
+                                // Dragonfly C_Element folds degrees into a quarter turn.
+                                // The pumpkin leaves use ±10°, where secant differs.
+                                let t = (45. - ((r.angle + 90.) % 90. - 45.).abs()) / 45.;
+                                axis + (Vec3::ONE - axis) * (1. + t * t).sqrt()
                             } else {
                                 Vec3::ONE
                             };
@@ -748,16 +878,22 @@ impl BlockMesh<'_> {
                 };
                 for (dir, face) in e.faces.iter().enumerate() {
                     if let Some(face) = face {
-                        // basket.json reverses X on the inner element. Normalizing
+                        // Baskets and braziers reverse X on the inner element. Normalizing
                         // its bounds loses the inward winding. Keep each plane at
-                        // its original position but light it from inside the bowl.
+                        // its original position but light it from inside the model.
                         let (mut lo, mut hi, mut dir) = (lo, hi, dir);
-                        if self.id == BASKET && a.x > b.x {
+                        let mut face = *face;
+                        if matches!(self.id, BASKET | 631 | 632) && a.x > b.x {
                             let axis = AXES[dir][0];
                             if dir.is_multiple_of(2) {
                                 hi[axis] = lo[axis];
                             } else {
                                 lo[axis] = hi[axis];
+                            }
+                            // The mirrored down face reverses X. Switching to
+                            // the up face also reverses the V convention.
+                            if matches!(self.id, 631 | 632) && dir == 0 {
+                                face.rotation = (face.rotation + 180) % 360;
                             }
                             dir ^= 1;
                         }
@@ -765,7 +901,7 @@ impl BlockMesh<'_> {
                             lo,
                             hi,
                             dir,
-                            face: *face,
+                            face,
                             rotation,
                             shaded: e.shade,
                             ambient: model.ambient_occlusion,
@@ -823,5 +959,5 @@ pub(super) fn connected_glass_mask(dir: usize, same: impl Fn(usize) -> bool) -> 
 }
 /// Post-and-rail fences (`BlockModelFence`); gates and thin fences differ.
 fn is_post_fence(id: u16) -> bool {
-    matches!(id, 80 | 81 | 892)
+    matches!(id, 80 | 81)
 }

@@ -825,3 +825,71 @@ fn mv(st: &mut MenuState, s: &mut Sim, slot: SlotRef, action: MoveAction, alt: b
     let book = RecipeBook::build(&s.registry);
     apply(st, MenuOp::Move { slot, action, alt }, s, &book);
 }
+
+// Wiki: Label and Dye. The Java recipe book has no static symbols for these two entries.
+#[test]
+fn wiki_label_dye_and_reuse_in_both_crafting_grids() {
+    use bta_core::nbt::NbtTag as Tag;
+    let mut s = sim();
+    for kind in ["RecipeEntryLabel", "RecipeEntryLabelDye"] {
+        std::sync::Arc::make_mut(&mut s.registry).recipes.push(
+            serde_json::from_value(serde_json::json!({
+                "name": kind, "recipe_type": format!("procedural:{kind}")
+            }))
+            .unwrap(),
+        );
+    }
+    let mut st = MenuState::default();
+    s.inventory.slots[0] = Some(ItemStack::new(16518, 1));
+    st.craft[4] = s.inventory.slots[0];
+    st.craft[0] = Some(ItemStack::new(16479, 1));
+    assert_eq!(s.craft_3x3(&mut st.craft), None);
+    s.finish_label(0, "Fern");
+    let plain = s.inventory.slots[0];
+    for dye in 0..16 {
+        st.craft[4] = plain;
+        st.craft[0] = Some(ItemStack::with_meta(16479, 2, dye));
+        let mut grid = st.craft;
+        let dyed = s.craft_3x3(&mut grid).unwrap();
+        assert_eq!(dyed.id, 16518);
+        assert_eq!(
+            dyed.data.get().get("color"),
+            Some(&Tag::Byte(15 - dye as i8))
+        );
+        click(&mut st, &mut s, SlotRef::CraftOut, Button::Left, false);
+        assert_eq!(st.cursor.take(), Some(dyed));
+        assert_eq!(st.craft, grid);
+        assert_eq!(grid[4], None);
+        assert_eq!(grid[0].unwrap().count, 1);
+        // A colored label applied to another dye names the dye.
+        grid[8] = Some(dyed);
+        assert_eq!(s.craft_3x3(&mut grid).unwrap().id, 16479);
+        assert_eq!(grid[8], Some(dyed));
+    }
+    st.craft[4] = plain;
+    st.craft[0] = Some(ItemStack::with_meta(16479, 1, 1));
+    let colored = s.craft_3x3(&mut st.craft);
+    st.craft[4] = colored;
+    let mut target = ItemStack::with_meta(16534, 2, 5);
+    target.data = bta_world::ItemData::intern([("extra".into(), Tag::Int(7))].into());
+    st.craft[0] = Some(target);
+    let label = st.craft[4];
+    click(&mut st, &mut s, SlotRef::CraftOut, Button::Left, false);
+    let named = st.cursor.unwrap();
+    assert_eq!((named.count, named.meta), (1, 5));
+    assert_eq!(named.data.get().get("extra"), Some(&Tag::Int(7)));
+    assert_eq!(
+        named.data.get().get("name"),
+        Some(&Tag::String("Fern".into()))
+    );
+    assert_eq!(st.craft[4], label);
+    assert_eq!(st.craft[0].unwrap().count, 1);
+    st.craft[0] = Some(named);
+    assert_eq!(s.craft_3x3(&mut st.craft), None);
+    s.finish_label(0, "Oak");
+    st.craft[4] = s.inventory.slots[0];
+    assert_eq!(
+        s.craft_3x3(&mut st.craft).unwrap().data.get().get("color"),
+        Some(&Tag::Byte(14))
+    );
+}

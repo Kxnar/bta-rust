@@ -147,6 +147,53 @@ class WorldOracle {
         };
         if (world.getWorldType() != type)
             throw new AssertionError("wrong world type");
+        if (args[0].equals("catalog")) {
+            loaded.put(new Pos(0, 0), new Chunk(world, 0, 0));
+            var player = new net.minecraft.core.entity.player.Player(world) {
+                public void animate4() {}
+                public void sendMessage(boolean b, net.minecraft.core.net.command.TextFormatting.Base f, String s) {}
+                public void sendMessageTranslated(boolean b, net.minecraft.core.net.command.TextFormatting.Base f,
+                                                  String s, String... args) {}
+            };
+            player.setGamemodeOnLogin(net.minecraft.core.player.gamemode.Gamemodes.CREATIVE);
+            for (var block : Blocks.blocksList) {
+                if (block == null) continue;
+                output.printf("N %d %s%n", block.id(), net.minecraft.core.block.BlockLogicNote.Instrument.getInstrumentFromBlock(block).soundKey());
+                for (int meta : new int[] {0, 1, 7, 16, 32, 64}) {
+                    player.inventory.setItem(0, null);
+                    world.setBlockAndMetadataRaw(8, 80, 8, block.id(), meta);
+                    player.pickBlock(8, 80, 8, false);
+                    var stack = player.inventory.getCurrentItem();
+                    output.printf("B %d %d %d %d%n", block.id(), meta,
+                        stack == null ? -1 : stack.itemID, stack == null ? 0 : stack.getMetadata());
+                }
+            }
+            // Use each non-air item on the top of a clean grass platform.
+            // A false return permits a second (air-use) action in the client.
+            player.setGamemodeOnLogin(net.minecraft.core.player.gamemode.Gamemodes.SURVIVAL);
+            world.isClientSide = false;
+            player.setPos(8.5, 81, 6.5);
+            player.yRot = 0;
+            player.xRot = 40;
+            player.placementModeOverride = net.minecraft.core.enums.PlacementMode.DEFAULT;
+            var pos = new TilePos(8, 80, 8);
+            for (int id = 0; id <= net.minecraft.core.item.Item.highestItemId; id++) {
+                if (net.minecraft.core.item.Item.itemsList[id] == null) continue;
+                var stack = new net.minecraft.core.item.ItemStack(id, 1, 0);
+                output.printf("I %d %d%n", id, stack.getMaxStackSize());
+                if (id == 0) continue;
+                loaded.put(new Pos(0, 0), new Chunk(world, 0, 0));
+                for (int z = 7; z <= 9; z++)
+                    world.setBlockAndMetadataRaw(8, 80, z, Blocks.GRASS.id(), 0);
+                player.inventory.setItem(0, stack);
+                boolean used = stack.useItemOnBlock(player, world, pos, net.minecraft.core.util.helper.Side.TOP,
+                                                    0.5, 0.45);
+                output.printf("U %d %b %d %d %d %d %d%n", id, used, world.getBlockId(8, 80, 8),
+                    world.getBlockId(8, 81, 8), world.getBlockMetadata(8, 81, 8), stack.stackSize,
+                    stack.getMetadata());
+            }
+            return;
+        }
         if (args[0].equals("tiles")) {
             tiles(output);
             return;

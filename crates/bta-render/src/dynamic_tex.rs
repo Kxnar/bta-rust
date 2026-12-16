@@ -96,10 +96,53 @@ fn rotate_dial(out: &mut [u8], width: usize, height: usize, dial: &[u8], side: u
     }
 }
 
-pub(crate) struct Clock {
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Instrument {
+    Clock,
+    Calendar,
+    Compass,
+}
+
+impl Instrument {
+    pub(crate) fn texture(self) -> &'static str {
+        match self {
+            Self::Clock => "item/tool_clock",
+            Self::Calendar => "item/tool_calendar",
+            Self::Compass => "item/tool_compass",
+        }
+    }
+}
+
+// DynamicTextureCompass draws a foreshortened crossbar and two-tone needle.
+fn compass_needle(out: &mut [u8], width: usize, height: usize, angle: f64) {
+    let (sin, cos) = angle.sin_cos();
+    let scale = width as f64 / 16.;
+    let mut draw = |x: f64, y: f64, red: bool| {
+        let x = (width as f64 * 0.5 + 0.5 + x * 0.3) as usize;
+        let y = (height as f64 * 0.5 - 0.5 + y * 0.15) as usize;
+        if x < width && y < height {
+            let i = 4 * (x + y * width);
+            out[i..i + 4].copy_from_slice(if red {
+                &[255, 20, 20, 255]
+            } else {
+                &[100, 100, 100, 255]
+            });
+        }
+    };
+    let radius = (4. * scale) as i32;
+    for i in -radius..=radius {
+        draw(cos * i as f64, -sin * i as f64, false);
+    }
+    for i in (-8. * scale) as i32..=(16. * scale) as i32 {
+        draw(sin * i as f64, cos * i as f64, i >= 0);
+    }
+}
+
+pub(crate) struct InstrumentTexture {
+    kind: Instrument,
     pub(crate) layer: u16,
     face: bta_assets::RgbaImage,
-    dial: bta_assets::RgbaImage,
+    dial: Option<bta_assets::RgbaImage>,
     pixels: Vec<u8>,
     angle: f64,
     delta: f64,
@@ -107,12 +150,23 @@ pub(crate) struct Clock {
     random: bta_core::rng::JavaRandom,
 }
 
-impl Clock {
-    pub(crate) fn load(assets: &bta_assets::PreparedAssets, layer: u16) -> anyhow::Result<Self> {
-        let face = assets.load_texture("item/tool_clock.png")?;
-        let dial = assets.load_texture("misc/dial.png")?;
-        anyhow::ensure!(dial.width == dial.height, "clock dial must be square");
+impl InstrumentTexture {
+    pub(crate) fn load(
+        assets: &bta_assets::PreparedAssets,
+        layer: u16,
+        kind: Instrument,
+    ) -> anyhow::Result<Self> {
+        let face = assets.load_texture(&format!("{}.png", kind.texture()))?;
+        let dial = match kind {
+            Instrument::Clock => Some(assets.load_texture("misc/dial.png")?),
+            Instrument::Calendar => Some(assets.load_texture("misc/dialseason.png")?),
+            Instrument::Compass => None,
+        };
+        if let Some(dial) = &dial {
+            anyhow::ensure!(dial.width == dial.height, "instrument dial must be square");
+        }
         Ok(Self {
+            kind,
             layer,
             pixels: face.rgba.clone(),
             face,
@@ -131,7 +185,11 @@ impl Clock {
 
     fn step(&mut self, target: f64) {
         // Java wraps using float constants, but integrates the motion in doubles.
-        let pi = f64::from(std::f32::consts::PI);
+        let pi = if self.kind == Instrument::Compass {
+            std::f64::consts::PI
+        } else {
+            f64::from(std::f32::consts::PI)
+        };
         let mut error = target - self.angle;
         while error < -pi {
             error += 2. * pi;
@@ -152,12 +210,24 @@ impl Clock {
         for back in (0..steps).rev() {
             let target = world.source.map_or(0., |source| {
                 let kind = source.generator.world_type;
-                if kind.is_nether() {
+                if kind.is_nether()
+                    || (self.kind == Instrument::Calendar && world.season.fixed.is_some())
+                {
                     return self.random.next_double() * std::f64::consts::TAU;
                 }
                 let mut season = world.season;
                 season.time = season.time.wrapping_sub(back as i64);
-                -f64::from(kind.celestial_angle(&season, 1.)) * std::f64::consts::TAU
+                match self.kind {
+                    Instrument::Clock => {
+                        -f64::from(kind.celestial_angle(&season, 1.)) * std::f64::consts::TAU
+                    }
+                    Instrument::Calendar => {
+                        let year = 4 * bta_world::seasons::SEASON_TICKS;
+                        let progress = (season.time % year) as f32 / year as f32;
+                        f64::from(progress - 0.25) * std::f64::consts::TAU
+                    }
+                    Instrument::Compass => world.compass_angle,
+                }
             });
             self.step(target);
         }
@@ -166,12 +236,21 @@ impl Clock {
 
     fn render(&mut self) -> &[u8] {
         self.pixels.copy_from_slice(&self.face.rgba);
+        let Some(dial) = &self.dial else {
+            compass_needle(
+                &mut self.pixels,
+                self.face.width as usize,
+                self.face.height as usize,
+                self.angle,
+            );
+            return &self.pixels;
+        };
         rotate_dial(
             &mut self.pixels,
             self.face.width as usize,
             self.face.height as usize,
-            &self.dial.rgba,
-            self.dial.width as usize,
+            &dial.rgba,
+            dial.width as usize,
             self.angle,
         );
         &self.pixels
@@ -283,6 +362,27 @@ pub(crate) struct WaterStyle {
     pub biome_water: bool,
 }
 
+fn water_heat(
+    side: usize,
+    heat: &mut [f32],
+    heata: &mut [f32],
+    rng: &mut Random,
+    decay: f32,
+    chance: f64,
+) {
+    // Both Java water textures consume Math.random() down columns.
+    for x in 0..side {
+        for y in 0..side {
+            let i = x + y * side;
+            heat[i] = (heat[i] + heata[i] * 0.05).max(0.);
+            heata[i] -= decay;
+            if rng.next() < chance {
+                heata[i] = 0.5;
+            }
+        }
+    }
+}
+
 impl Sim {
     fn step(&mut self, rng: &mut Random, water: WaterStyle, out: &mut [u8]) {
         let area = out.len() / 4;
@@ -303,16 +403,7 @@ impl Sim {
                         next[i + j * side] = f / 3.3 + heat[i + j * side] * 0.8;
                     }
                 }
-                for i in 0..area {
-                    heat[i] += heata[i] * 0.05;
-                    if heat[i] < 0. {
-                        heat[i] = 0.;
-                    }
-                    heata[i] -= 0.1;
-                    if rng.next() < 0.05 {
-                        heata[i] = 0.5;
-                    }
-                }
+                water_heat(side, heat, heata, rng, 0.1, 0.05);
                 std::mem::swap(cur, next);
                 for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     water_rgba(cur[i], water, px);
@@ -335,16 +426,7 @@ impl Sim {
                         next[i + j * side] = f / 3.2 + heat[i + j * side] * 0.8;
                     }
                 }
-                for i in 0..area {
-                    heat[i] += heata[i] * 0.05;
-                    if heat[i] < 0. {
-                        heat[i] = 0.;
-                    }
-                    heata[i] -= 0.3;
-                    if rng.next() < 0.2 {
-                        heata[i] = 0.5;
-                    }
-                }
+                water_heat(side, heat, heata, rng, 0.3, 0.2);
                 std::mem::swap(cur, next);
                 let shift = (*ticks as usize % side) * side;
                 for (i, px) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -535,6 +617,56 @@ struct FrameAnimation {
     /// Exclusive end tick of each slot when the delays vary.
     frame_ends: Vec<u64>,
     last: Option<FrameSample>,
+    random: Option<Box<RandomFrames>>,
+}
+
+// DynamicTextureCustom.progressFrame reads the delay before picking a new
+// slot. Repeats are possible, and the first draw has no previous frame.
+struct RandomFrames {
+    rng: bta_core::rng::JavaRandom,
+    slot: usize,
+    from: Option<u16>,
+    to: Option<u16>,
+    remaining: u32,
+    duration: u32,
+}
+
+impl RandomFrames {
+    fn advance(&mut self, anim: &TextureAnimation, steps: u64) -> FrameSample {
+        let slots = if anim.frame_order.is_empty() {
+            usize::from(anim.frame_count)
+        } else {
+            anim.frame_order.len()
+        };
+        for _ in 0..steps {
+            self.remaining = self.remaining.saturating_sub(1);
+            if self.remaining == 0 {
+                self.duration = anim
+                    .frame_times
+                    .get(self.slot)
+                    .copied()
+                    .unwrap_or(anim.frame_time)
+                    .max(1);
+                self.remaining = self.duration;
+                self.slot = self.rng.next_int_bounded(slots as i32) as usize;
+                self.from = self.to;
+                self.to = Some(
+                    anim.frame_order
+                        .get(self.slot)
+                        .copied()
+                        .unwrap_or(self.slot as u16),
+                );
+            }
+        }
+        let to = self.to.expect("animation advances at least one tick");
+        FrameSample::sample(
+            anim.interpolate,
+            self.from,
+            to,
+            self.remaining,
+            self.duration,
+        )
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -548,8 +680,31 @@ enum FrameSample {
     },
 }
 
+impl FrameSample {
+    fn sample(
+        interpolate: bool,
+        from: Option<u16>,
+        to: u16,
+        remaining: u32,
+        duration: u32,
+    ) -> Self {
+        let Some(from) = from.filter(|_| interpolate) else {
+            return Self::Frame(to);
+        };
+        if remaining == duration || from == to {
+            return Self::Frame(from);
+        }
+        Self::Blend {
+            from,
+            to,
+            remaining,
+            duration,
+        }
+    }
+}
+
 impl FrameAnimation {
-    fn new(anim: &TextureAnimation) -> Self {
+    fn new(anim: &TextureAnimation, seed: i64) -> Self {
         let mut end = 0;
         let frame_ends = anim
             .frame_times
@@ -563,6 +718,16 @@ impl FrameAnimation {
             anim: anim.clone(),
             frame_ends,
             last: None,
+            random: anim.random.then(|| {
+                Box::new(RandomFrames {
+                    rng: bta_core::rng::JavaRandom::new(seed),
+                    slot: 0,
+                    from: None,
+                    to: None,
+                    remaining: 0,
+                    duration: 0,
+                })
+            }),
         }
     }
 
@@ -592,19 +757,8 @@ impl FrameAnimation {
         let pick = |index: usize| a.frame_order.get(index).copied().unwrap_or(index as u16);
         // Java reads the delay for the current slot, then advances the index.
         let to = pick((slot + 1) % order_len);
-        if !a.interpolate || (slot == 0 && tick < u64::from(duration)) {
-            return FrameSample::Frame(to);
-        }
-        let from = pick(slot);
-        if remaining == duration || from == to {
-            return FrameSample::Frame(from);
-        }
-        FrameSample::Blend {
-            from,
-            to,
-            remaining,
-            duration,
-        }
+        let from = (slot != 0 || tick >= u64::from(duration)).then(|| pick(slot));
+        FrameSample::sample(a.interpolate, from, to, remaining, duration)
     }
     fn render(&self, sample: FrameSample, out: &mut [u8]) -> bool {
         let get = |f: u16| {
@@ -826,13 +980,19 @@ impl DynamicTextures {
                 }
             }
         }
+        // A texture and its masks consume the same random frame sequence.
+        let seeds = std::hash::RandomState::new();
+        let animation = |a: &TextureAnimation| {
+            use std::hash::BuildHasher;
+            FrameAnimation::new(a, seeds.hash_one(a.layer) as i64)
+        };
         let frames = atlas
             .animations
             .iter()
             .filter(|a| u32::from(a.layer) < atlas.layers)
             .chain(items)
             .filter(animate)
-            .map(FrameAnimation::new)
+            .map(animation)
             .collect();
         let mut this = Self {
             procedural,
@@ -844,12 +1004,10 @@ impl DynamicTextures {
             tick: None,
             water: DEFAULT_WATER,
             dirty: Vec::new(),
-            masks: atlas.mask_animations.each_ref().map(|list| {
-                list.iter()
-                    .filter(animate)
-                    .map(FrameAnimation::new)
-                    .collect()
-            }),
+            masks: atlas
+                .mask_animations
+                .each_ref()
+                .map(|list| list.iter().filter(animate).map(animation).collect()),
             dirty_masks: Vec::new(),
         };
         for _ in 0..WARMUP_TICKS {
@@ -914,7 +1072,10 @@ impl DynamicTextures {
             ));
         }
         let update = |f: &mut FrameAnimation| {
-            let frame = f.frame_at(tick);
+            let frame = match &mut f.random {
+                Some(random) => random.advance(&f.anim, steps),
+                None => f.frame_at(tick),
+            };
             if f.last == Some(frame) {
                 return None;
             }
@@ -943,6 +1104,51 @@ mod tests {
     fn checksum(p: &[u8]) -> u64 {
         p.iter()
             .fold(0u64, |h, &b| h.wrapping_mul(31).wrapping_add(u64::from(b)))
+    }
+
+    #[test]
+    fn wiki_compass_points_to_world_spawn_and_calendar_tracks_year() {
+        let mut sim = bta_world::Sim::new(bta_world::World::new(
+            12345,
+            bta_world::WorldType::OverworldDefault,
+        ))
+        .unwrap();
+        sim.player.position = glam::DVec3::new(0., 80., 0.);
+        sim.player.yaw = 0.;
+        for (x, z, tip) in [
+            (0, 10, (8, 5)),
+            (-10, 0, (13, 7)),
+            (10, 0, (3, 7)),
+            (0, -10, (8, 9)),
+        ] {
+            sim.set_world_spawn_position(bta_world::BlockPos { x, y: 80, z });
+            let frame = crate::FrameWorld::from_sim(&sim, 2, 0.);
+            let mut pixels = [0; 16 * 16 * 4];
+            compass_needle(&mut pixels, 16, 16, frame.compass_angle);
+            let start = (tip.1 * 16 + tip.0) * 4;
+            assert_eq!(&pixels[start..start + 4], &[255, 20, 20, 255], "{x}, {z}");
+        }
+        let Some(cache) = bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
+        else {
+            return;
+        };
+        let assets = bta_assets::PreparedAssets::load(&cache).unwrap();
+        let mut calendar = InstrumentTexture::load(&assets, 1, Instrument::Calendar).unwrap();
+        let mut frame = crate::FrameWorld::from_sim(&sim, 2, 0.);
+        let mut faces = std::collections::BTreeSet::new();
+        for quarter in 0..4 {
+            frame.season =
+                bta_world::seasons::SeasonState::new(quarter * bta_world::seasons::SEASON_TICKS);
+            for step in 0..100 {
+                calendar
+                    .update(quarter as u64 * 100 + step, &frame)
+                    .unwrap();
+            }
+            let target = (quarter as f64 - 1.) * std::f64::consts::FRAC_PI_2;
+            assert!((calendar.angle - target).abs() < 0.001);
+            faces.insert(checksum(&calendar.pixels));
+        }
+        assert_eq!(faces.len(), 4);
     }
 
     #[test]
@@ -994,9 +1200,40 @@ mod tests {
                 return;
             };
             let assets = bta_assets::PreparedAssets::load(&cache).unwrap();
+            // Pinned DynamicTextureCustom, ember, java.util.Random seed 0.
+            let ember = assets.atlas.layer("minecraft:block/ember");
+            let anim = assets
+                .atlas
+                .animations
+                .iter()
+                .find(|a| a.layer == ember)
+                .unwrap();
+            let mut frames = FrameAnimation::new(anim, 0);
+            let mut pixels = vec![0; anim.frames_rgba.len() / usize::from(anim.frame_count)];
+            for hash in [
+                102132451,
+                102132451,
+                102132451,
+                102132451,
+                1099807709,
+                43570695,
+                -1669346108,
+                -1051424322,
+                1632237671,
+                1986772965,
+            ] {
+                let sample = frames.random.as_mut().unwrap().advance(anim, 1);
+                assert!(frames.render(sample, &mut pixels));
+                assert_eq!(
+                    pixels.iter().fold(1i32, |h, &b| h
+                        .wrapping_mul(31)
+                        .wrapping_add(i32::from(b as i8))),
+                    hash
+                );
+            }
             // Arrays.hashCode of pinned DynamicTextureClock.update() RGBA after
             // 6 and 100 updates at each successive Overworld time (seed 12345).
-            let mut clock = Clock::load(&assets, 1).unwrap();
+            let mut clock = InstrumentTexture::load(&assets, 1, Instrument::Clock).unwrap();
             let source = bta_world::World::new(12345, bta_world::WorldType::OverworldDefault);
             let mut world = crate::FrameWorld {
                 source: Some(&source),
@@ -1027,9 +1264,16 @@ mod tests {
             let mut fluids = DynamicTextures::new(atlas, &[], true, true);
             fluids.advance_to(0);
             let updates: std::collections::BTreeMap<_, _> = fluids.take_dirty().collect();
-            for fluid in ["water", "lava"] {
+            // Pinned DynamicTexture updates with the same noise stream for 80 ticks.
+            for (fluid, still, flowing) in [
+                ("water", 0x53fb2dc0babdf3f3, 0x701d36c7cb10c694),
+                ("lava", 0x44d4798feca6e091, 0xc7962d29740af0cc),
+            ] {
+                let still_layer = atlas.layer(&format!("block/fluid/{fluid}/still"));
+                assert_eq!(checksum(&updates[&still_layer]), still);
                 let layer = atlas.layer(&format!("block/fluid/{fluid}/flowing"));
                 let frame = &updates[&layer];
+                assert_eq!(checksum(frame), flowing);
                 assert_eq!(frame.len(), 32 * 32 * 4);
                 assert_eq!(frame[..2048], frame[2048..]);
                 for row in frame.as_chunks::<128>().0 {

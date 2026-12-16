@@ -28,6 +28,7 @@ mod label;
 pub(crate) mod machines;
 pub(crate) mod menu;
 mod mob_settings;
+mod nbt_editor;
 pub(crate) mod options;
 pub(crate) mod overlays;
 pub(crate) mod painting;
@@ -129,6 +130,7 @@ pub(crate) enum Screen {
     PaintingPicker,
     LabelEditor,
     WandMobPicker,
+    NbtEditor,
 }
 
 /// Things the GUI asks the app to do.
@@ -164,6 +166,7 @@ pub(crate) enum Action {
     Menu(menu::MenuOp),
     /// A chat line or `/command`.
     Chat(String),
+    ApplyNbt,
     /// Sign text confirmed in the editor.
     SignDone(BlockPos, [String; 4], u8),
     CloseScreen,
@@ -230,6 +233,7 @@ pub(crate) struct GuiState {
     pub(crate) item_slot: usize,
     label: label::LabelEditor,
     pub(crate) wand: wand::WandPicker,
+    nbt: Option<nbt_editor::Editor>,
     pub(crate) flag: flag::FlagEditor,
     pub(crate) ach_view: achievements::AchievementView,
     pub(crate) achievements: achievements::Achievements,
@@ -277,6 +281,7 @@ impl Default for GuiState {
             item_slot: 0,
             label: Default::default(),
             wand: Default::default(),
+            nbt: None,
             flag: flag::FlagEditor::default(),
             ach_view: achievements::AchievementView::default(),
             achievements: achievements::Achievements::default(),
@@ -398,6 +403,9 @@ impl GuiState {
     }
 
     pub(crate) fn pop(&mut self) {
+        if self.top() == Some(&Screen::NbtEditor) {
+            self.nbt = None;
+        }
         self.stack.pop();
         self.slots.cancel_drag();
         self.options.rebinding = None;
@@ -440,6 +448,7 @@ impl GuiState {
                 Screen::Chat
                 | Screen::RenameWorld(_)
                 | Screen::LabelEditor
+                | Screen::NbtEditor
                 | Screen::Create
                 | Screen::Console
                 | Screen::TextureViewer
@@ -588,6 +597,7 @@ impl GuiState {
                 ),
                 Some(Screen::LabelEditor) => self.label_editor(&mut ui, ctx, &mut actions),
                 Some(Screen::WandMobPicker) => self.wand_picker_screen(&mut ui, ctx, &mut actions),
+                Some(Screen::NbtEditor) => self.nbt_screen(&mut ui, &mut actions),
                 Some(Screen::PaintingPicker) => {
                     self.painting_picker_screen(&mut ui, ctx, &mut actions)
                 }

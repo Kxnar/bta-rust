@@ -124,7 +124,7 @@ impl Sim {
                     let id = self.world.block(n);
                     // onPlacedByWorld only checks lit lamps. Idle lamps wait
                     // for a neighbor notification before switching on.
-                    if matches!(id,90|91|460|461|510|511|530|541|560|561|570..=574|590..=599|520|521|524|580|851|853)
+                    if matches!(id,90|91|460|461|510|511|530|541|550|560|561|570..=574|590..=599|520|521|524|580|851|853)
                         || (n != p && matches!(id, 850 | 852))
                     {
                         devices.insert(n);
@@ -145,6 +145,20 @@ impl Sim {
                 REPEATER_ACTIVE | REPEATER_IDLE => {
                     if (id == REPEATER_ACTIVE) != self.repeater_power(p, m) {
                         self.schedule_tick(p, id, base + 2 * u64::from(1 + ((m >> 2) & 3)));
+                    }
+                }
+                550 => {
+                    let retracted = powered(&self.world, p);
+                    if retracted != (m & 1 != 0) {
+                        self.world.set_block(p, id, m ^ 1);
+                        self.piston_sound(
+                            p,
+                            if retracted {
+                                "tile.piston.in"
+                            } else {
+                                "tile.piston.out"
+                            },
+                        );
                     }
                 }
                 541 => {
@@ -444,7 +458,30 @@ impl Sim {
         let meta = self.world.meta(pos);
         // A solid tail is the single block trapped against a crushing surface.
         let crushed = !matches!(id, 710..=714) && !self.world.blocks.is_replaceable(id);
-        let drops = if crushed && piston != 524 {
+        // Steel uses PISTON_CRUSH for a trapped block. A fragile tail
+        // broken while pushing still uses WORLD, like an ordinary break.
+        let crush_drop = if crushed && piston == 524 {
+            match id {
+                LOG_SCORCHED => Some(ItemStack::with_meta(COAL, 1, 1)),
+                10..=18 => Some(ItemStack::new(GRAVEL, 1)),
+                GRAVEL => Some(ItemStack::new(SAND, 1)),
+                SANDSTONE | 1086 => {
+                    let sand = if id == SANDSTONE { SAND } else { 1085 };
+                    Some(ItemStack::new(
+                        sand,
+                        1 + self.drop_rng.next_int_bounded(2) as u16,
+                    ))
+                }
+                1033 => Some(ItemStack::new(741, 1)), // Cobbled gloomstone to ash.
+                811 => Some(ItemStack::new(810, 1)),  // Soul schist to soul sand.
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let drops = if let Some(stack) = crush_drop {
+            [Some(stack), None]
+        } else if crushed && piston != 524 {
             [
                 inventory::block_drop(&self.registry, id, meta, true, &mut self.drop_rng),
                 None,

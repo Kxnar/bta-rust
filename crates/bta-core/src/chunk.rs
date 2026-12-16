@@ -136,17 +136,11 @@ impl ChunkSection {
         out.extend_from_slice(&i32::from(self.y_pos).to_be_bytes());
         write_ascii_header(out, 7, "BiomeMap");
         out.extend_from_slice(&(512i32).to_be_bytes());
-        out.reserve(512);
-        for &b in &self.biome_map {
-            out.push(b as u8);
-        }
+        out.extend_from_slice(bytemuck::cast_slice(&self.biome_map));
         if !self.is_empty() {
             write_ascii_header(out, 11, "Blocks");
             out.extend_from_slice(&(4096i32).to_be_bytes());
-            out.reserve(8192);
-            for &v in &self.blocks {
-                out.extend_from_slice(&v.to_le_bytes());
-            }
+            extend_le_u16s(out, &self.blocks);
         }
         for (key, a) in [
             ("Data", &self.data[..]),
@@ -160,6 +154,42 @@ impl ChunkSection {
             }
         }
         out.push(0);
+    }
+}
+#[inline]
+fn extend_le_u16s(out: &mut Vec<u8>, values: &[u16]) {
+    #[cfg(target_endian = "little")]
+    out.extend_from_slice(bytemuck::cast_slice(values));
+    #[cfg(not(target_endian = "little"))]
+    {
+        out.reserve(values.len() * 2);
+        for &v in values {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+#[inline]
+fn extend_le_i16s(out: &mut Vec<u8>, values: &[i16]) {
+    #[cfg(target_endian = "little")]
+    out.extend_from_slice(bytemuck::cast_slice(values));
+    #[cfg(not(target_endian = "little"))]
+    {
+        out.reserve(values.len() * 2);
+        for &v in values {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+}
+#[inline]
+fn extend_le_f64s(out: &mut Vec<u8>, values: &[f64]) {
+    #[cfg(target_endian = "little")]
+    out.extend_from_slice(bytemuck::cast_slice(values));
+    #[cfg(not(target_endian = "little"))]
+    {
+        out.reserve(values.len() * 8);
+        for &v in values {
+            out.extend_from_slice(&v.to_le_bytes());
+        }
     }
 }
 #[inline]
@@ -472,10 +502,82 @@ impl ChunkData {
         tile_entities: &[Tag],
         out: &mut Vec<u8>,
     ) -> io::Result<()> {
+        ChunkSaveParts {
+            x_pos: self.x_pos,
+            z_pos: self.z_pos,
+            average_block_height: self.average_block_height,
+            ticks_on_unload: self.ticks_on_unload,
+            terrain_populated: self.terrain_populated,
+            height_map,
+            temperature_map: &self.temperature_map,
+            humidity_map: &self.humidity_map,
+            biome_registry: &self.biome_registry,
+            sections,
+            entities: &self.entities,
+            extra_entities,
+            tile_entities,
+            raw_extra_level_tags: &self.raw_extra_level_tags,
+        }
+        .write_nbt_bytes(out)
+    }
+    /// Directly serialize and zlib-compress this chunk for McRegion storage.
+    pub fn to_zlib_bytes(&self) -> io::Result<Vec<u8>> {
+        let sections = self.sections.each_ref().map(|s| s.as_deref());
+        self.to_zlib_parts(&self.height_map, &sections, &[], &self.tile_entities)
+    }
+    /// Directly serialize and zlib-compress from borrowed chunk parts using a
+    /// thread-local scratch buffer.
+    pub fn to_zlib_parts(
+        &self,
+        height_map: &[i16; 256],
+        sections: &[Option<&ChunkSection>; 16],
+        extra_entities: &[Tag],
+        tile_entities: &[Tag],
+    ) -> io::Result<Vec<u8>> {
+        ChunkSaveParts {
+            x_pos: self.x_pos,
+            z_pos: self.z_pos,
+            average_block_height: self.average_block_height,
+            ticks_on_unload: self.ticks_on_unload,
+            terrain_populated: self.terrain_populated,
+            height_map,
+            temperature_map: &self.temperature_map,
+            humidity_map: &self.humidity_map,
+            biome_registry: &self.biome_registry,
+            sections,
+            entities: &self.entities,
+            extra_entities,
+            tile_entities,
+            raw_extra_level_tags: &self.raw_extra_level_tags,
+        }
+        .to_zlib_bytes()
+    }
+}
+
+/// Borrowed fields for zero-copy chunk NBT serialization and zlib compression.
+pub struct ChunkSaveParts<'a> {
+    pub x_pos: i32,
+    pub z_pos: i32,
+    pub average_block_height: i32,
+    pub ticks_on_unload: i64,
+    pub terrain_populated: bool,
+    pub height_map: &'a [i16; 256],
+    pub temperature_map: &'a [f64; 256],
+    pub humidity_map: &'a [f64; 256],
+    pub biome_registry: &'a BTreeMap<String, i32>,
+    pub sections: &'a [Option<&'a ChunkSection>; 16],
+    pub entities: &'a [Tag],
+    pub extra_entities: &'a [Tag],
+    pub tile_entities: &'a [Tag],
+    pub raw_extra_level_tags: &'a Compound,
+}
+
+impl ChunkSaveParts<'_> {
+    pub fn write_nbt_bytes(&self, out: &mut Vec<u8>) -> io::Result<()> {
         // Root Compound "" -> "Level" Compound
         out.extend_from_slice(&[10, 0, 0]);
         write_ascii_header(out, 10, "Level");
-        for (k, v) in &self.raw_extra_level_tags {
+        for (k, v) in self.raw_extra_level_tags {
             if matches!(
                 k.as_str(),
                 "TicksList"
@@ -518,43 +620,34 @@ impl ChunkData {
         out.push(u8::from(self.terrain_populated));
         write_ascii_header(out, 11, "HeightMap");
         out.extend_from_slice(&256i32.to_be_bytes());
-        out.reserve(512);
-        for &h in height_map {
-            out.extend_from_slice(&h.to_le_bytes());
-        }
+        extend_le_i16s(out, self.height_map);
         write_ascii_header(out, 12, "TemperatureMap");
         out.extend_from_slice(&256i32.to_be_bytes());
-        out.reserve(2048);
-        for &t in &self.temperature_map {
-            out.extend_from_slice(&t.to_le_bytes());
-        }
+        extend_le_f64s(out, self.temperature_map);
         write_ascii_header(out, 12, "HumidityMap");
         out.extend_from_slice(&256i32.to_be_bytes());
-        out.reserve(2048);
-        for &h in &self.humidity_map {
-            out.extend_from_slice(&h.to_le_bytes());
-        }
-        let total_entities = self.entities.len() + extra_entities.len();
+        extend_le_f64s(out, self.humidity_map);
+        let total_entities = self.entities.len() + self.extra_entities.len();
         write_ascii_header(out, 9, "Entities");
         out.push(if total_entities == 0 { 1 } else { 10 });
         nbt::write_length(out, total_entities)?;
-        for tag in self.entities.iter().chain(extra_entities) {
+        for tag in self.entities.iter().chain(self.extra_entities) {
             if tag.id() != 10 {
                 return Err(invalid("invalid NBT list type"));
             }
             nbt::write_payload(out, tag, 3)?;
         }
-        write_compound_list(out, "TileEntities", tile_entities.iter())?;
-        let section_count = sections.iter().flatten().count();
+        write_compound_list(out, "TileEntities", self.tile_entities.iter())?;
+        let section_count = self.sections.iter().flatten().count();
         write_ascii_header(out, 9, "Sections");
         out.push(if section_count == 0 { 1 } else { 10 });
         out.extend_from_slice(&(section_count as i32).to_be_bytes());
-        for sec in sections.iter().flatten() {
+        for sec in self.sections.iter().flatten() {
             sec.write_nbt(out);
         }
         write_ascii_header(out, 10, "Registries");
         write_ascii_header(out, 10, "Biomes");
-        for (k, &v) in &self.biome_registry {
+        for (k, &v) in self.biome_registry {
             out.push(3);
             nbt::write_string(out, k)?;
             out.extend_from_slice(&v.to_be_bytes());
@@ -562,30 +655,12 @@ impl ChunkData {
         out.extend_from_slice(&[0, 0, 0, 0]);
         Ok(())
     }
-    /// Directly serialize and zlib-compress this chunk for McRegion storage.
+
     pub fn to_zlib_bytes(&self) -> io::Result<Vec<u8>> {
-        let sections = self.sections.each_ref().map(|s| s.as_deref());
-        self.to_zlib_parts(&self.height_map, &sections, &[], &self.tile_entities)
-    }
-    /// Directly serialize and zlib-compress from borrowed chunk parts using a
-    /// thread-local scratch buffer.
-    pub fn to_zlib_parts(
-        &self,
-        height_map: &[i16; 256],
-        sections: &[Option<&ChunkSection>; 16],
-        extra_entities: &[Tag],
-        tile_entities: &[Tag],
-    ) -> io::Result<Vec<u8>> {
         CHUNK_NBT_SCRATCH.with(|cell| {
             let mut raw = cell.borrow_mut();
             raw.clear();
-            self.write_nbt_parts(
-                height_map,
-                sections,
-                extra_entities,
-                tile_entities,
-                &mut raw,
-            )?;
+            self.write_nbt_bytes(&mut raw)?;
             nbt::compress_zlib_fast(&raw)
         })
     }

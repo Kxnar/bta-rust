@@ -9,6 +9,7 @@ pub enum ItemEditor {
     Label { slot: usize, color: u8 },
     Wand { slot: usize },
     Spawner { pos: BlockPos },
+    Nbt(nbt_editor::Target),
     WrongMode,
 }
 
@@ -103,6 +104,42 @@ impl Sim {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn wiki_wand_label_is_visible_on_each_summoned_mob() {
+        let mut sim = Sim::new(World::new(112, WorldType::Empty)).unwrap();
+        let pos = BlockPos { x: 8, y: 10, z: 8 };
+        sim.world.set_block(pos, STONE, 0);
+        sim.player.gamemode = Gamemode::Creative;
+        let mut wand = ItemStack::new(SPAWNER_WAND, 1);
+        wand.data = ItemData::intern(
+            [
+                ("overrideName".into(), Tag::Byte(1)),
+                ("name".into(), Tag::String("Pip".into())),
+                ("overrideColor".into(), Tag::Byte(1)),
+                ("color".into(), Tag::Byte(7)),
+            ]
+            .into(),
+        );
+        sim.inventory.slots[0] = Some(wand);
+        for face in [Direction::Up, Direction::East] {
+            assert!(sim.use_block(
+                RaycastHit {
+                    pos,
+                    face,
+                    distance: 1.
+                },
+                &mut vec![]
+            ));
+        }
+        let labels: Vec<_> = sim
+            .entities
+            .named_mobs(1.)
+            .map(|(name, color, ..)| (name, color))
+            .collect();
+        assert_eq!(labels, [("Pip", 7); 2]);
+        assert_eq!(sim.inventory.held(), Some(wand));
+    }
+
     #[test]
     fn label_and_spawner_wand_editors() {
         {

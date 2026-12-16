@@ -63,7 +63,7 @@ pub(super) fn tick_squid(e: &mut Entity<WorldEntityKind>, world: &World) {
         t[2] = crate::math::trig(f, false) * 0.2;
     }
     // MobSquid.moveEntityWithHeading: a plain Entity.move.
-    let velocity = e.spike_motion();
+    let velocity = e.trapped_motion();
     let m = move_body(world, e.ext_bounds(), velocity, e.grounded, 0.5);
     e.state.position += m.delta;
     e.grounded = m.grounded;
@@ -258,7 +258,7 @@ pub(super) fn tick_flying_mob(e: &mut Entity<WorldEntityKind>, world: &World, pl
     } else {
         f64::from(mob_movement_scale(world, e.state.position, e.grounded))
     };
-    let velocity = e.spike_motion();
+    let velocity = e.trapped_motion();
     let movement = move_body(world, body, velocity, e.grounded, 0.5);
     e.state.position += movement.delta;
     e.grounded = movement.grounded;

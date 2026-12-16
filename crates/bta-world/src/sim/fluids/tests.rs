@@ -119,6 +119,36 @@ fn acid_and_magma_fluid_contacts() {
 
 #[test]
 fn water_displacement_sources_and_drains() {
+    // Wiki: Water, Lava and Acid. Follow a single level channel to its last cell.
+    for kind in [WorldType::Empty, WorldType::Nether] {
+        let mut sim = scene(kind);
+        for (z, fluid) in [
+            (3, FLUID_WATER_FLOWING),
+            (8, FLUID_LAVA_FLOWING),
+            (13, FLUID_ACID_FLOWING),
+        ] {
+            let mut cell = BlockPos { z, ..ORIGIN };
+            sim.world.set_block(cell.offset(Direction::East), STONE, 0);
+            for x in 0..=cell.x {
+                for side in [Direction::North, Direction::South] {
+                    sim.world
+                        .set_block(BlockPos { x, ..cell }.offset(side), STONE, 0);
+                }
+            }
+            sim.world.set_block(cell, fluid, 0);
+            let step = if kind.is_nether() || fluid == FLUID_WATER_FLOWING {
+                1
+            } else {
+                2
+            };
+            for depth in (0..8).step_by(step) {
+                assert_eq!(block(&sim, cell), (fluid, depth));
+                sim.flow(cell, fluid);
+                cell = cell.offset(Direction::West);
+            }
+            assert_eq!(sim.world.block(cell), AIR);
+        }
+    }
     {
         let mut sim = scene(WorldType::Empty);
         let west = ORIGIN.offset(Direction::West);

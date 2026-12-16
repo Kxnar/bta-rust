@@ -612,3 +612,268 @@ fn dispenser_dispatch_and_feedback() {
         assert!(sounds.contains(&(d, "tile.dispenser.fire")));
     }
 }
+
+// Wiki: Conduit, Redstone Dust and Spike Trap. A mixed line crosses a chunk
+// boundary, powers a device on its open end and discharges when disconnected.
+#[test]
+fn conduit_line_attenuates_and_releases_spikes() {
+    let mut sim = loaded(2);
+    let at = |x| p(x, 12, 5);
+    for x in 1..=16 {
+        sim.world.set_block(at(x).offset(Direction::Down), STONE, 0);
+        let (id, m) = if (5..=6).contains(&x) {
+            (REDSTONE_WIRE, 0)
+        } else {
+            (824, 3)
+        };
+        sim.world.set_block(at(x), id, m);
+    }
+    let spikes = at(16);
+    let closed = at(2).offset(Direction::North);
+    sim.world.set_block(closed, 850, 0);
+    sim.world.set_block(at(0), 434, 0);
+    step(&mut sim, 1);
+    for x in 1..=16 {
+        let m = sim.world.meta(at(x));
+        let power = if (5..=6).contains(&x) { m & 15 } else { m >> 4 };
+        assert_eq!(power, (16 - x) as u8, "hop {x}");
+    }
+    assert_eq!(sim.world.block(closed), 850);
+    sim.world.set_block(spikes, 550, 6);
+    step(&mut sim, 1);
+    assert_eq!(sim.world.meta(spikes), 7);
+    for (state, expected) in [(2, 6), (3, 7)] {
+        sim.world.set_block(at(4), 824, state);
+        step(&mut sim, 1);
+        assert_eq!(sim.world.meta(spikes), expected);
+    }
+    sim.world.set_block(at(0), AIR, 0);
+    step(&mut sim, 1);
+    assert_eq!(sim.world.meta(spikes), 6);
+    assert_eq!(sim.world.meta(at(1)), 3);
+}
+
+// Wiki: Matcher. Rails compare shape and power, chests compare size and dye.
+#[test]
+fn matcher_ignores_rail_and_chest_facing() {
+    let mut sim = loaded(2);
+    let eye = p(8, 12, 8);
+    sim.world.set_block(eye, 1040, 2);
+    for d in [Direction::West, Direction::East] {
+        sim.world
+            .set_block(eye.offset(d).offset(Direction::Down), STONE, 0);
+    }
+    for (id, left, right, active) in [
+        (540, 0, 1, true),
+        (540, 1, 6, false),
+        (540, 6, 9, true),
+        (541, 0, 1, true),
+        (542, 0, 1, true),
+        (682, 0, 3, true),
+        (682, 0, 8, false),
+        (683, 0x14, 0x18, true),
+        (683, 0x14, 0x28, false),
+    ] {
+        if id == 682 || id == 683 {
+            // Complete the outer halves so neighbor events keep the double chests intact.
+            if left & 12 != 0 {
+                sim.world.set_block(p(6, 12, 8), id, left ^ 12);
+            }
+            if right & 12 != 0 {
+                sim.world.set_block(p(10, 12, 8), id, right ^ 12);
+            }
+        }
+        sim.world.set_block(eye.offset(Direction::West), id, left);
+        sim.world.set_block(eye.offset(Direction::East), id, right);
+        step(&mut sim, 3);
+        assert_eq!(sim.world.block(eye) == 1041, active, "{id} {left} {right}");
+    }
+}
+
+// 8.0.1 Blocks registers Mob for stone and Player for cobble, the reverse
+// of the wiki descriptions. Wood accepts nonliving entities as well.
+#[test]
+fn pressure_plate_material_filters() {
+    let mut sim = loaded(2);
+    sim.player.position = DVec3::new(2.5, 7., 2.5);
+    let plates = (490..=493).chain(1100..=1105).chain(1110..=1119);
+    for (i, id) in plates.enumerate() {
+        let x = 4 + i as i32;
+        sim.world.set_block(p(x, 7, 5), id, 0);
+        sim.world.set_block(p(x, 7, 9), id, 0);
+        sim.entities.spawn_extended(
+            WorldEntityKind::Mob(crate::entities::MobSpecies::Pig),
+            DVec3::new(x as f64 + 0.5, 7., 5.5),
+            DVec3::ZERO,
+        );
+        sim.entities.spawn(
+            EntityKind::Dropped(ItemStack::new(STONE, 1)),
+            DVec3::new(x as f64 + 0.5, 7.05, 9.5),
+            DVec3::ZERO,
+        );
+    }
+    step(&mut sim, 1);
+    for (i, id) in (490..=493)
+        .chain(1100..=1105)
+        .chain(1110..=1119)
+        .enumerate()
+    {
+        let x = 4 + i as i32;
+        assert_eq!(
+            sim.world.meta(p(x, 7, 5)) & 1 != 0,
+            !matches!(id, 492 | 1100..=1105),
+            "pig on {id}"
+        );
+        assert_eq!(
+            sim.world.meta(p(x, 7, 9)) & 1 != 0,
+            matches!(id, 491 | 493),
+            "item on {id}"
+        );
+    }
+}
+
+// Wooden Button's article lists 20 ticks, but BlockLogicButtonPlanksOak
+// overrides tickDelay to 10 for both unpainted and painted wood.
+#[test]
+fn button_release_times_and_paint() {
+    let mut sim = loaded(2);
+    let buttons = (470..=472).chain(1120..=1129);
+    for (x, id) in buttons.clone().enumerate() {
+        let pos = p(x as i32 + 1, 7, 12);
+        sim.world
+            .set_block(pos, id, if id == 472 { 0xae } else { 14 });
+    }
+    for tick in [9, 10, 19, 20] {
+        let elapsed = sim.ticks as usize;
+        step(&mut sim, tick - elapsed);
+        for (x, id) in buttons.clone().enumerate() {
+            let pos = p(x as i32 + 1, 7, 12);
+            let delay = if matches!(id, 471 | 472) { 10 } else { 20 };
+            let idle = if id == 472 { 0xa6 } else { 6 };
+            assert_eq!(
+                sim.world.meta(pos),
+                idle | if tick < delay { 8 } else { 0 },
+                "{id} at {tick}"
+            );
+        }
+    }
+}
+
+#[test]
+fn motion_sensor_glass_extends_range_but_stone_blocks_it() {
+    let mut sim = loaded(1);
+    let sensor = p(2, 8, 2);
+    sim.world.set_block(sensor, 500, Direction::East as u8);
+    for (lens, distance, expected) in [
+        (AIR, 4, 501),
+        (AIR, 5, 500),
+        (GLASS, 8, 501),
+        (GLASS, 9, 500),
+        (STONE, 2, 500),
+    ] {
+        sim.world.set_block(sensor.offset(Direction::East), lens, 0);
+        sim.player.position = DVec3::new(2.5 + distance as f64, 7., 2.5);
+        step(&mut sim, 1);
+        assert_eq!(sim.world.block(sensor), expected, "{lens} at {distance}");
+    }
+}
+
+// Minecart with Chest: sneak-use removes the chest, not its cargo. Putting
+// it back into another cart must preserve both ends of the inventory.
+#[test]
+fn minecart_chest_transfer_preserves_slots() {
+    let mut sim = loaded(1);
+    let src = sim.spawn_storage_minecart(DVec3::new(3.5, 7.5, 5.5));
+    let dst = sim.entities.spawn_extended(
+        WorldEntityKind::Minecart,
+        DVec3::new(6.5, 7.5, 5.5),
+        DVec3::ZERO,
+    );
+    let mut items = [None; 27];
+    items[0] = Some(ItemStack::new(434, 4));
+    items[26] = Some(ItemStack::new(16459, 15));
+    assert!(sim.set_cart_slots(src, items));
+    sim.inventory.slots[0] = None;
+    sim.player.crouched = true;
+    assert!(sim.use_actor(src, WorldEntityKind::Minecart));
+    assert_eq!(sim.cart_slots(src), None);
+    assert!(sim.use_actor(dst, WorldEntityKind::Minecart));
+    assert_eq!(sim.cart_slots(dst), Some(items));
+    assert!(sim.player.held_object.is_none());
+}
+
+#[test]
+fn vertical_conduit_drives_dust_only_through_open_port() {
+    let mut sim = loaded(1);
+    let dust = p(8, 7, 8);
+    let link = dust.offset(Direction::Up);
+    sim.world.set_block(dust, REDSTONE_WIRE, 0);
+    sim.world.set_block(link.offset(Direction::Up), 434, 0);
+    for (shape, strength) in [(1, 14), (2, 0), (8, 0)] {
+        sim.world.set_block(link, 824, shape);
+        step(&mut sim, 1);
+        assert_eq!(sim.world.meta(dust) & 15, strength);
+    }
+}
+
+// BlockLogicConduit.isEquivalent compares actual input levels for powered
+// caps even though the saved state has only one bit left for power.
+#[test]
+fn matcher_reads_capped_conduit_strength() {
+    let mut sim = loaded(1);
+    let eye = p(8, 7, 8);
+    sim.world.set_block(eye, 1040, 2);
+    for x in [7, 9] {
+        sim.world.set_block(p(x, 7, 8), 824, 0x30); // North port
+        sim.world.set_block(p(x, 7, 7), REDSTONE_WIRE, 0);
+        sim.world.set_block(p(x, 7, 6), 434, 0);
+    }
+    step(&mut sim, 3);
+    assert_eq!(sim.world.block(eye), 1041);
+    sim.world.set_block(p(9, 7, 6), REDSTONE_WIRE, 0);
+    sim.world.set_block(p(9, 7, 5), 434, 0);
+    step(&mut sim, 3);
+    assert_eq!(sim.world.meta(p(7, 7, 8)), 0xb0);
+    assert_eq!(sim.world.meta(p(9, 7, 8)), 0xb0);
+    assert_eq!(sim.world.block(eye), 1040);
+}
+
+// Steel Piston: a single block trapped against obsidian is crushed rather
+// than launched. Check the item entity, including charcoal's coal subtype.
+#[test]
+fn steel_piston_crush_drops() {
+    for (piston, block, item, meta) in [
+        (524, LOG_SCORCHED, COAL, 1),
+        (520, LOG_SCORCHED, LOG_SCORCHED, 0),
+        (521, LOG_SCORCHED, LOG_SCORCHED, 0),
+        (524, COBBLE_STONE, GRAVEL, 0),
+        (524, 18, GRAVEL, 0),
+        (524, COBBLE_NETHERRACK, COBBLE_NETHERRACK, 0),
+        (524, GRAVEL, SAND, 0),
+        (524, SANDSTONE, SAND, 0),
+        (524, 1086, 1085, 0),
+        (524, 1033, 741, 0),
+        (524, 811, 810, 0),
+    ] {
+        let mut sim = loaded(1);
+        sim.world
+            .set_block(p(8, 12, 8), piston, Direction::East as u8);
+        sim.world.set_block(p(9, 12, 8), block, 0);
+        sim.world.set_block(p(10, 12, 8), OBSIDIAN, 0);
+        sim.world.set_block(p(7, 12, 8), 434, 0);
+        step(&mut sim, 1);
+        let drops = dropped(&sim);
+        assert_eq!(drops.len(), 1, "{piston} crushing {block}");
+        assert_eq!(
+            (drops[0].id, drops[0].meta),
+            (item, meta),
+            "{piston} crushing {block}"
+        );
+        let limit = if matches!(block, SANDSTONE | 1086) {
+            2
+        } else {
+            1
+        };
+        assert!((1..=limit).contains(&drops[0].count));
+    }
+}

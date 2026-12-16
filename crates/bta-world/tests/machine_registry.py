@@ -12,6 +12,9 @@ with tempfile.TemporaryDirectory() as tmp:
     env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
     subprocess.run(["java", "-cp", sys.argv[1], root / "crates/bta-prepare/java/BtaExporter.java",
                     tmp, output], cwd=tmp, env=env, stdout=sys.stderr, check=True)
+    if "--full" in sys.argv:
+        sys.stdout.buffer.write(output.read_bytes())
+        sys.exit(0)
     registry = json.loads(output.read_text())
 
 def stack(s):

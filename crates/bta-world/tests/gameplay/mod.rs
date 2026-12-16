@@ -1,3 +1,4 @@
+mod catalog;
 use super::{jar_present, live_oracle, oracle_jar};
 use bta_core::{registry::*, rng::JavaRandom};
 use bta_world::{
@@ -21,13 +22,14 @@ fn stack(s: &str) -> Option<ItemStack> {
         ItemStack::with_meta(st.id.parse().unwrap(), st.amount, st.meta)
     })
 }
-fn registry() -> RegistryBundle {
+fn export_registry(args: &[&str]) -> Vec<u8> {
     let cmd = Command::new(if cfg!(windows) { "python" } else { "python3" })
         .arg(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/tests/machine_registry.py"
         ))
         .arg(oracle_jar())
+        .args(args)
         .output()
         .unwrap();
     assert!(
@@ -35,8 +37,12 @@ fn registry() -> RegistryBundle {
         "{}",
         String::from_utf8_lossy(&cmd.stderr)
     );
+    cmd.stdout
+}
+
+fn registry() -> RegistryBundle {
     let mut reg = RegistryBundle::default();
-    for line in String::from_utf8(cmd.stdout).unwrap().lines() {
+    for line in String::from_utf8(export_registry(&[])).unwrap().lines() {
         let s: Vec<_> = line.split_whitespace().collect();
         match s[0] {
             "I" => {
@@ -247,7 +253,7 @@ fn live_gameplay() {
                     (f.slots[3], f.burn_ticks)
                 };
                 assert_eq!(result, stack(s[4]), "{line}");
-                assert_eq!(burn, s[6].parse().unwrap(), "{line}");
+                assert_eq!(burn, s[6].parse::<i16>().unwrap(), "{line}");
             }
             "T" => trommel_input = stack(s[1]),
             "R" => {
@@ -278,12 +284,12 @@ fn live_gameplay() {
                 let id = s[1].parse().unwrap();
                 assert_eq!(
                     reg.item_props(id).unwrap().fuel_ticks,
-                    s[2].parse().unwrap(),
+                    s[2].parse::<i32>().unwrap(),
                     "{line}"
                 );
                 assert_eq!(
                     BlastFurnace::fuel_ticks(id),
-                    s[3].parse().unwrap(),
+                    s[3].parse::<u16>().unwrap(),
                     "{line}"
                 );
             }
@@ -361,7 +367,7 @@ fn circuit(s: &[&str]) {
                 assert_eq!(sim.world.block(p(-1, 16, 0)), REDSTONE_TORCH_ACTIVE);
             }
             sim.step(Default::default()).unwrap();
-            assert_eq!(sim.world.block(p(-1, 16, 0)), s[1].parse().unwrap());
+            assert_eq!(sim.world.block(p(-1, 16, 0)), s[1].parse::<u16>().unwrap());
         }
         "DELAY" => {
             let dest = p(6, 20, 0);
@@ -697,7 +703,7 @@ fn machines_edge(row: &[&str], reg: &RegistryBundle) {
                     if i % 2 == 0 { 18 } else { 2 },
                 );
                 step(&mut sim, 3);
-                assert_eq!(sim.world.block(p), v.parse().unwrap(), "toggle {i}");
+                assert_eq!(sim.world.block(p), v.parse::<u16>().unwrap(), "toggle {i}");
             }
         }
         "DISP" => {

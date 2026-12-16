@@ -26,38 +26,67 @@ use std::{
 pub(crate) struct PendingChunk {
     pub(crate) x_pos: i32,
     pub(crate) z_pos: i32,
-    pub(crate) meta: ChunkData,
+    pub(crate) version: i32,
+    pub(crate) average_block_height: i32,
+    pub(crate) ticks_on_unload: i64,
+    pub(crate) terrain_populated: bool,
     pub(crate) height: Arc<[i16; 256]>,
+    pub(crate) temperature: Arc<[f64; 256]>,
+    pub(crate) humidity: Arc<[f64; 256]>,
+    pub(crate) biomes: Arc<BTreeMap<String, i32>>,
     pub(crate) sections: [Option<Arc<bta_core::chunk::ChunkSection>>; 16],
+    pub(crate) entities: Vec<NbtTag>,
     pub(crate) residents: Vec<NbtTag>,
+    pub(crate) tile_entities: Vec<NbtTag>,
+    pub(crate) raw_extra_level_tags: bta_core::nbt::Compound,
 }
 
 impl PendingChunk {
     pub(crate) fn to_zlib_bytes(&self) -> io::Result<Vec<u8>> {
         let sections = self.sections.each_ref().map(|s| s.as_deref());
-        self.meta.to_zlib_parts(
-            &self.height,
-            &sections,
-            &self.residents,
-            &self.meta.tile_entities,
-        )
+        bta_core::chunk::ChunkSaveParts {
+            x_pos: self.x_pos,
+            z_pos: self.z_pos,
+            average_block_height: self.average_block_height,
+            ticks_on_unload: self.ticks_on_unload,
+            terrain_populated: self.terrain_populated,
+            height_map: &self.height,
+            temperature_map: &self.temperature,
+            humidity_map: &self.humidity,
+            biome_registry: &self.biomes,
+            sections: &sections,
+            entities: &self.entities,
+            extra_entities: &self.residents,
+            tile_entities: &self.tile_entities,
+            raw_extra_level_tags: &self.raw_extra_level_tags,
+        }
+        .to_zlib_bytes()
     }
 
     pub(crate) fn to_chunk_data(&self) -> ChunkData {
         ChunkData {
+            x_pos: self.x_pos,
+            z_pos: self.z_pos,
+            version: self.version,
+            average_block_height: self.average_block_height,
+            ticks_on_unload: self.ticks_on_unload,
+            terrain_populated: self.terrain_populated,
             height_map: *self.height,
+            temperature_map: *self.temperature,
+            humidity_map: *self.humidity,
+            biome_registry: (*self.biomes).clone(),
             entities: self
-                .meta
                 .entities
                 .iter()
                 .chain(&self.residents)
                 .cloned()
                 .collect(),
+            tile_entities: self.tile_entities.clone(),
+            raw_extra_level_tags: self.raw_extra_level_tags.clone(),
             sections: self
                 .sections
                 .each_ref()
                 .map(|s| s.as_deref().cloned().map(Box::new)),
-            ..self.meta.clone()
         }
     }
 }
@@ -129,6 +158,7 @@ fn unix_millis() -> i64 {
 
 pub(crate) type CompressedChunk = (i32, i32, Vec<u8>);
 pub(crate) type CompressedRegionBatch = ((i32, i32), Vec<CompressedChunk>);
+type PendingRegions = BTreeMap<(i32, i32), BTreeMap<(i32, i32), Arc<PendingChunk>>>;
 type RegionHandle = Arc<Mutex<RegionFile>>;
 type RegionCache = HashMap<(i32, i32, i32), RegionHandle>;
 
@@ -166,15 +196,17 @@ impl SaveGateInner {
         Ok(region)
     }
 
-    fn write_region_pending_sync<'a>(
+    fn write_regions_pending_sync(
         &self,
         root: &Path,
         dim: i32,
-        region_pos: (i32, i32),
-        chunks: impl IntoIterator<Item = &'a PendingChunk>,
+        regions: &PendingRegions,
     ) -> io::Result<()> {
         use rayon::prelude::*;
-        let items: Vec<&PendingChunk> = chunks.into_iter().collect();
+        let items: Vec<&PendingChunk> = regions
+            .values()
+            .flat_map(|chunks| chunks.values().map(Arc::as_ref))
+            .collect();
         if items.is_empty() {
             return Ok(());
         }
@@ -187,7 +219,14 @@ impl SaveGateInner {
                 .map(|c| Ok((c.x_pos, c.z_pos, c.to_zlib_bytes()?)))
                 .collect::<io::Result<_>>()?
         };
-        self.write_compressed_regions_sync(root, dim, vec![(region_pos, compressed)])
+        let mut by_region: BTreeMap<(i32, i32), Vec<CompressedChunk>> = BTreeMap::new();
+        for (x, z, payload) in compressed {
+            by_region
+                .entry((x >> 5, z >> 5))
+                .or_default()
+                .push((x, z, payload));
+        }
+        self.write_compressed_regions_sync(root, dim, by_region.into_iter().collect())
     }
 
     fn write_region_sync<T: Borrow<ChunkData>>(
@@ -296,34 +335,55 @@ impl SaveGate {
         let handle = std::thread::Builder::new()
             .name("bta-save".into())
             .spawn(move || {
+                enum WorkerBatch {
+                    Chunks {
+                        root: PathBuf,
+                        dim: i32,
+                        regions: PendingRegions,
+                    },
+                    Metadata(MetadataSaveJob),
+                }
                 loop {
-                    let job = {
+                    let batch = {
                         let mut q = inner.async_q.lock();
                         while q.queue.is_empty() && !q.closed {
                             inner.cv.wait(&mut q);
                         }
-                        if let Some(job) = q.queue.pop_front() {
-                            q.in_flight += 1;
-                            job
-                        } else {
-                            break;
+                        match q.queue.pop_front() {
+                            Some(SaveJob::Chunks(first)) => {
+                                let root = first.root;
+                                let dim = first.dim;
+                                let mut regions = BTreeMap::new();
+                                regions.insert(first.region, first.chunks);
+                                while let Some(SaveJob::Chunks(next)) = q.queue.front()
+                                    && next.dim == dim
+                                    && next.root == root
+                                {
+                                    let Some(SaveJob::Chunks(next)) = q.queue.pop_front() else {
+                                        unreachable!()
+                                    };
+                                    regions.entry(next.region).or_default().extend(next.chunks);
+                                }
+                                q.in_flight += 1;
+                                WorkerBatch::Chunks { root, dim, regions }
+                            }
+                            Some(SaveJob::Metadata(job)) => {
+                                q.in_flight += 1;
+                                WorkerBatch::Metadata(job)
+                            }
+                            None => break,
                         }
                     };
-                    match job {
-                        SaveJob::Chunks(job) => {
-                            let res = inner.write_region_pending_sync(
-                                &job.root,
-                                job.dim,
-                                job.region,
-                                job.chunks.values().map(Arc::as_ref),
-                            );
+                    match batch {
+                        WorkerBatch::Chunks { root, dim, regions } => {
+                            let res = inner.write_regions_pending_sync(&root, dim, &regions);
                             let mut q = inner.async_q.lock();
                             if let Err(e) = res {
                                 // Keep failed snapshots in `pending` so reads see the
                                 // latest state and a later save can retry them.
-                                for c in job.chunks.values() {
+                                for c in regions.values().flat_map(|m| m.values()) {
                                     q.failed_chunks.push((
-                                        job.dim,
+                                        dim,
                                         ChunkPos {
                                             x: c.x_pos,
                                             z: c.z_pos,
@@ -334,9 +394,9 @@ impl SaveGate {
                                     q.last_err = Some(e);
                                 }
                             } else {
-                                for c in job.chunks.values() {
+                                for c in regions.values().flat_map(|m| m.values()) {
                                     let key = (
-                                        job.dim,
+                                        dim,
                                         ChunkPos {
                                             x: c.x_pos,
                                             z: c.z_pos,
@@ -352,7 +412,7 @@ impl SaveGate {
                                 inner.cv.notify_all();
                             }
                         }
-                        SaveJob::Metadata(job) => {
+                        WorkerBatch::Metadata(job) => {
                             let res = (|| -> io::Result<()> {
                                 let _guard = inner.io.write();
                                 inner.session.check()?;
@@ -746,19 +806,6 @@ impl WorldStorage {
         }
         Ok(self.level.player.clone().map(NbtTag::Compound))
     }
-    pub(crate) fn save_player(&mut self, tag: NbtTag) -> io::Result<()> {
-        self.io_gate.flush()?;
-        let _guard = self.io_gate.inner.io.write();
-        self.io_gate.inner.session.check()?;
-        if let Some(name) = self.player_name()? {
-            let dir = self.root.join("players");
-            fs::create_dir_all(&dir)?;
-            write_metadata(&dir, &name, &tag)?;
-        } else {
-            self.level.player = tag.as_compound().cloned();
-        }
-        Ok(())
-    }
     /// Non-blocking metadata + player checkpoint for live autosave / pause saves.
     /// Keeps in-memory `level.player` immediately up to date and writes metadata on `bta-save`.
     pub(crate) fn enqueue_metadata_and_player(&mut self, tag: NbtTag) -> io::Result<()> {
@@ -958,56 +1005,64 @@ impl WorldStorage {
     pub fn save_chunk(&self, c: &ChunkData) -> io::Result<()> {
         self.save_region_chunks((c.x_pos >> 5, c.z_pos >> 5), [c])
     }
-    pub(crate) fn enqueue_region_chunks(
+    pub(crate) fn enqueue_regions_chunks(
         &self,
-        region: (i32, i32),
-        chunks: Vec<PendingChunk>,
+        regions: BTreeMap<(i32, i32), Vec<PendingChunk>>,
     ) -> io::Result<()> {
-        if chunks.is_empty() {
+        if regions.is_empty() {
             return Ok(());
         }
-        let wrapped: Vec<Arc<PendingChunk>> = chunks.into_iter().map(Arc::new).collect();
         self.io_gate.ensure_worker();
         let mut q = self.io_gate.inner.async_q.lock();
         if let Some(err) = q.last_err.take() {
             return Err(err);
         }
-        for c in &wrapped {
-            q.pending.insert(
-                (
-                    self.dim,
-                    ChunkPos {
-                        x: c.x_pos,
-                        z: c.z_pos,
-                    },
-                ),
-                Arc::clone(c),
-            );
-        }
-        // Coalesce into any already-queued job for the same region so repeated
-        // pause-save or eviction ticks avoid rewriting the same chunks.
-        if let Some(SaveJob::Chunks(existing)) = q.queue.iter_mut().find(|job| {
-            matches!(
-                job,
-                SaveJob::Chunks(j) if j.dim == self.dim && j.region == region && j.root == self.root
-            )
-        }) {
-            for c in wrapped {
-                existing.chunks.insert((c.x_pos, c.z_pos), c);
+        let mut pushed = false;
+        for (region, chunks) in regions {
+            if chunks.is_empty() {
+                continue;
             }
-        } else {
-            let chunks = wrapped
-                .into_iter()
-                .map(|c| ((c.x_pos, c.z_pos), c))
-                .collect();
-            q.queue.push_back(SaveJob::Chunks(ChunkSaveJob {
-                root: self.root.clone(),
-                dim: self.dim,
-                region,
-                chunks,
-            }));
+            pushed = true;
+            let wrapped: Vec<Arc<PendingChunk>> = chunks.into_iter().map(Arc::new).collect();
+            for c in &wrapped {
+                q.pending.insert(
+                    (
+                        self.dim,
+                        ChunkPos {
+                            x: c.x_pos,
+                            z: c.z_pos,
+                        },
+                    ),
+                    Arc::clone(c),
+                );
+            }
+            // Coalesce into any already-queued job for the same region so repeated
+            // pause-save or eviction ticks avoid rewriting the same chunks.
+            if let Some(SaveJob::Chunks(existing)) = q.queue.iter_mut().find(|job| {
+                matches!(
+                    job,
+                    SaveJob::Chunks(j) if j.dim == self.dim && j.region == region && j.root == self.root
+                )
+            }) {
+                for c in wrapped {
+                    existing.chunks.insert((c.x_pos, c.z_pos), c);
+                }
+            } else {
+                let chunks = wrapped
+                    .into_iter()
+                    .map(|c| ((c.x_pos, c.z_pos), c))
+                    .collect();
+                q.queue.push_back(SaveJob::Chunks(ChunkSaveJob {
+                    root: self.root.clone(),
+                    dim: self.dim,
+                    region,
+                    chunks,
+                }));
+            }
         }
-        self.io_gate.inner.cv.notify_one();
+        if pushed {
+            self.io_gate.inner.cv.notify_one();
+        }
         Ok(())
     }
     /// Drop any queued (not yet running) async metadata job for this dimension when
@@ -1053,29 +1108,23 @@ impl WorldStorage {
         if pending.is_empty() {
             return Ok(());
         }
-        type RegionPending = Vec<(ChunkPos, Arc<PendingChunk>)>;
-        let mut by_region: BTreeMap<(i32, i32), RegionPending> = BTreeMap::new();
-        for (p, c) in pending {
+        let mut by_region: PendingRegions = BTreeMap::new();
+        for (p, c) in &pending {
             by_region
                 .entry((p.x >> 5, p.z >> 5))
                 .or_default()
-                .push((p, c));
+                .insert((p.x, p.z), Arc::clone(c));
         }
-        for (region, entries) in by_region {
-            self.io_gate.inner.write_region_pending_sync(
-                &self.root,
-                dim,
-                region,
-                entries.iter().map(|(_, c)| c.as_ref()),
-            )?;
-            let mut q = self.io_gate.inner.async_q.lock();
-            for (p, c) in entries {
-                if q.pending
-                    .get(&(dim, p))
-                    .is_some_and(|cur| Arc::ptr_eq(cur, &c))
-                {
-                    q.pending.remove(&(dim, p));
-                }
+        self.io_gate
+            .inner
+            .write_regions_pending_sync(&self.root, dim, &by_region)?;
+        let mut q = self.io_gate.inner.async_q.lock();
+        for (p, c) in pending {
+            if q.pending
+                .get(&(dim, p))
+                .is_some_and(|cur| Arc::ptr_eq(cur, &c))
+            {
+                q.pending.remove(&(dim, p));
             }
         }
         Ok(())
@@ -1151,11 +1200,29 @@ impl WorldStorage {
     }
 
     pub fn save_metadata(&self) -> io::Result<()> {
+        self.save_metadata_with_player(None)
+    }
+
+    pub(crate) fn save_metadata_and_player(&mut self, tag: NbtTag) -> io::Result<()> {
+        let player_file = if let Some(name) = self.player_name()? {
+            Some((name, tag))
+        } else {
+            self.level.player = tag.as_compound().cloned();
+            None
+        };
+        self.save_metadata_with_player(player_file)
+    }
+
+    fn save_metadata_with_player(&self, player_file: Option<(String, NbtTag)>) -> io::Result<()> {
         {
             let mut q = self.io_gate.inner.async_q.lock();
             let dim = self.dim;
             q.queue.retain(|job| {
-                !matches!(job, SaveJob::Metadata(m) if m.dim == dim && m.player_file.is_none())
+                !matches!(
+                    job,
+                    SaveJob::Metadata(m)
+                        if m.dim == dim && (player_file.is_some() || m.player_file.is_none())
+                )
             });
         }
         self.io_gate.flush()?;
@@ -1170,23 +1237,43 @@ impl WorldStorage {
         {
             data.insert("LastPlayed".into(), NbtTag::Long(unix_millis()));
         }
+        let players_dir = self.root.join("players");
+        if player_file.is_some() {
+            fs::create_dir_all(&players_dir)?;
+        }
         // Stage independent files in parallel under the save gate, then publish
         // in the original order only after every write has succeeded.
-        let (dim_backup, level_backup) = std::thread::scope(|scope| -> io::Result<_> {
-            let dim_write = std::thread::Builder::new().spawn_scoped(scope, || {
-                write_gzip_file(dim.join("dimension.dat_new"), "", &dimension)
+        let (player_backup, dim_backup, level_backup) =
+            std::thread::scope(|scope| -> io::Result<_> {
+                let player_task = player_file.as_ref().map(|(name, tag)| {
+                    let dir = &players_dir;
+                    std::thread::Builder::new().spawn_scoped(scope, move || -> io::Result<bool> {
+                        write_gzip_file(dir.join(format!("{name}_new")), "", tag)?;
+                        stage_backup(dir, name)
+                    })
+                });
+                let dim_write = std::thread::Builder::new().spawn_scoped(scope, || {
+                    write_gzip_file(dim.join("dimension.dat_new"), "", &dimension)
+                })?;
+                let dim_old = std::thread::Builder::new()
+                    .spawn_scoped(scope, || stage_backup(&dim, "dimension.dat"))?;
+                let level_old = std::thread::Builder::new()
+                    .spawn_scoped(scope, || stage_backup(&self.root, "level.dat"))?;
+                write_gzip_file(self.root.join("level.dat_new"), "", &level)?;
+                dim_write.join().expect("dimension writer panicked")?;
+                let player_backup = match player_task {
+                    Some(h) => h?.join().expect("player writer panicked")?,
+                    None => false,
+                };
+                Ok((
+                    player_backup,
+                    dim_old.join().expect("dimension backup panicked")?,
+                    level_old.join().expect("level backup panicked")?,
+                ))
             })?;
-            let dim_old = std::thread::Builder::new()
-                .spawn_scoped(scope, || stage_backup(&dim, "dimension.dat"))?;
-            let level_old = std::thread::Builder::new()
-                .spawn_scoped(scope, || stage_backup(&self.root, "level.dat"))?;
-            write_gzip_file(self.root.join("level.dat_new"), "", &level)?;
-            dim_write.join().expect("dimension writer panicked")?;
-            Ok((
-                dim_old.join().expect("dimension backup panicked")?,
-                level_old.join().expect("level backup panicked")?,
-            ))
-        })?;
+        if let Some((name, _)) = &player_file {
+            publish_metadata(&players_dir, name, player_backup)?;
+        }
         publish_metadata(&dim, "dimension.dat", dim_backup)?;
         publish_metadata(&self.root, "level.dat", level_backup)
     }
@@ -1198,10 +1285,11 @@ fn write_metadata(dir: &Path, name: &str, tag: &NbtTag) -> io::Result<()> {
 
 fn stage_backup(dir: &Path, name: &str) -> io::Result<bool> {
     let path = dir.join(name);
-    if path.exists() && bta_core::nbt::read_gzip_file(&path).is_ok() {
-        let backup = dir.join(format!("{name}_old_new"));
-        let mut copy = fs::File::create(&backup)?;
-        io::copy(&mut fs::File::open(&path)?, &mut copy)?;
+    let Ok(bytes) = fs::read(&path) else {
+        return Ok(false);
+    };
+    if bta_core::nbt::read_gzip_bytes(&bytes).is_ok() {
+        fs::write(dir.join(format!("{name}_old_new")), &bytes)?;
         return Ok(true);
     }
     Ok(false)

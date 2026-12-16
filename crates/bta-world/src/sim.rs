@@ -13,6 +13,7 @@ mod fluids;
 mod interaction;
 mod item_editor;
 pub mod maps;
+pub mod nbt_editor;
 pub use item_editor::ItemEditor;
 mod layers;
 mod lightning;
@@ -789,7 +790,10 @@ impl Sim {
             self.update_vent_stack(q, p == q);
         } else if id == SUGARCANE {
             self.check_cane_support(q);
-        } else if id == PORTAL_NETHER {
+        } else if id == CACTUS && p == q {
+            // Growth can put a new segment beside a pre-existing solid block.
+            self.check_plant_support(q);
+        } else if id == PORTAL_NETHER && q != p {
             // PORTAL-03: BlockLogicPortal.onNeighborChanged.
             self.world.portal_neighbor_changed(q);
         }
@@ -1049,7 +1053,8 @@ impl Sim {
         // rider. Keep the rider's previous motion available to EntityMinecart.
         let can_ride =
             !input.sneak && !self.player.dead && !self.player.sleeping && self.seated.is_none();
-        if can_ride && (self.mounted.is_some() || input.use_pressed) {
+        // A seat skips travel, so move_player never applies the camera's turn.
+        if self.seated.is_some() || (can_ride && (self.mounted.is_some() || input.use_pressed)) {
             self.player.apply_look(&input);
             input.yaw = None;
             input.pitch = None;

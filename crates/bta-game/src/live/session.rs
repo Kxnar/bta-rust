@@ -14,9 +14,34 @@ use crate::{
 };
 use anyhow::{Context, Result};
 use bta_audio::{BlockSoundKind, SoundCategory};
-use bta_world::{AttackClick, BlockPos, InputCommand, InputFrame, SimEvent, WorldType};
+use bta_world::{AttackClick, InputCommand, InputFrame, SimEvent, WorldType};
 use glam::DVec3;
-use std::{path::PathBuf, time::Instant};
+use std::{
+    path::{Path, PathBuf},
+    thread::JoinHandle,
+    time::{Instant, SystemTime, UNIX_EPOCH},
+};
+use winit::event_loop::ActiveEventLoop;
+
+pub(super) struct ClosingSession {
+    save_root: PathBuf,
+    canonical_root: Option<PathBuf>,
+    handle: JoinHandle<Result<()>>,
+}
+
+fn same_world_path(a: &Path, a_canon: Option<&Path>, b: &Path, b_canon: Option<&Path>) -> bool {
+    if let (Some(ac), Some(bc)) = (a_canon, b_canon) {
+        ac == bc
+    } else {
+        a == b
+    }
+}
+
+fn unix_millis() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as i64)
+}
 
 pub(super) struct Session {
     pub(super) sim: bta_world::Sim,
@@ -122,6 +147,7 @@ impl LiveApp {
             temp,
             save_root,
         } = world;
+        sim.world.set_async_eviction(true);
         sim.player.flight_speed = self.launcher.config.flight_speed;
         // The client profile predates per-world counters and may already have unlocks.
         self.gui.achievements.restore_into_sim(&mut sim);
@@ -187,6 +213,7 @@ impl LiveApp {
     pub(super) fn open(&mut self, req: OpenRequest) -> Result<()> {
         let (opts, gamemode) = match req {
             OpenRequest::Path(path, gamemode) => {
+                self.wait_for_closing_path(&path);
                 let name = path
                     .file_name()
                     .map(|n| n.to_string_lossy().into_owned())
@@ -210,40 +237,200 @@ impl LiveApp {
         self.start_session(opts, world)
     }
 
-    pub(super) fn save_session(&mut self) -> Result<()> {
-        if let Some(s) = &mut self.session {
-            // Tile entities (machines, signs, chests) are saved with the chunks.
-            let start = Instant::now();
-            tracing::info!(
-                tick = s.sim.ticks,
-                dimension = s.sim.dimension,
-                "saving world"
-            );
-            s.sim
-                .save_dirty_chunks()
-                .context("saving world")
-                .inspect_err(|e| tracing::error!("save failed: {e:#}"))?;
-            tracing::info!(elapsed_ms = app::ms_since(start), "world saved");
+    pub(super) fn poll_closing_sessions(&mut self) {
+        let mut i = 0;
+        while i < self.closing_sessions.len() {
+            if self.closing_sessions[i].handle.is_finished() {
+                let closing = self.closing_sessions.remove(i);
+                self.finish_closing_session(closing);
+            } else {
+                i += 1;
+            }
         }
-        Ok(())
+    }
+
+    pub(super) fn wait_for_closing_path(&mut self, path: &Path) {
+        let target_canon = path.canonicalize().ok();
+        let mut i = 0;
+        while i < self.closing_sessions.len() {
+            let matches = same_world_path(
+                &self.closing_sessions[i].save_root,
+                self.closing_sessions[i].canonical_root.as_deref(),
+                path,
+                target_canon.as_deref(),
+            );
+            if matches {
+                let closing = self.closing_sessions.remove(i);
+                self.finish_closing_session(closing);
+            } else {
+                i += 1;
+            }
+        }
+    }
+
+    pub(super) fn wait_all_closing(&mut self) {
+        for closing in std::mem::take(&mut self.closing_sessions) {
+            self.finish_closing_session(closing);
+        }
+    }
+
+    fn finish_closing_session(&mut self, closing: ClosingSession) {
+        match closing.handle.join() {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => self.gui.set_status(format!("save failed: {e:#}")),
+            Err(_) => {
+                tracing::error!("background world close thread panicked");
+                self.gui
+                    .set_status("save failed: background saver panicked");
+            }
+        }
+    }
+
+    fn update_closed_world_summary(&mut self, session: &Session) {
+        if session._temp.is_some() {
+            return;
+        }
+        let now = unix_millis();
+        let target_canon = session.save_root.canonicalize().ok();
+        let storage = session.sim.world.storage.as_ref();
+        if let Some(entry) = self.gui.worlds.native.iter_mut().find(|w| {
+            same_world_path(
+                &w.path,
+                w.path.canonicalize().ok().as_deref(),
+                &session.save_root,
+                target_canon.as_deref(),
+            )
+        }) {
+            entry.last_played = now;
+            if let Some(storage) = storage {
+                if !storage.level.level_name.is_empty() {
+                    entry.name = storage.level.level_name.clone();
+                }
+                entry.seed = storage.level.random_seed;
+                if session.dimension == 0 {
+                    entry.world_type = session.sim.world.generator.world_type.key().to_owned();
+                }
+            }
+        } else if let Some(storage) = storage
+            && session.save_root.parent().is_some_and(|parent| {
+                same_world_path(
+                    parent,
+                    parent.canonicalize().ok().as_deref(),
+                    &self.launcher.paths.saves_root,
+                    self.launcher
+                        .paths
+                        .saves_root
+                        .canonicalize()
+                        .ok()
+                        .as_deref(),
+                )
+            })
+        {
+            let dir_name = session
+                .save_root
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let name = if storage.level.level_name.is_empty() {
+                dir_name.clone()
+            } else {
+                storage.level.level_name.clone()
+            };
+            self.gui.worlds.native.push(crate::config::WorldSummary {
+                dir_name,
+                path: session.save_root.clone(),
+                name,
+                seed: storage.level.random_seed,
+                last_played: now,
+                world_type: if session.dimension == 0 {
+                    session.sim.world.generator.world_type.key().to_owned()
+                } else {
+                    bta_core::level::DimensionData::from_world_dir(&session.save_root, 0)
+                        .map(|d| d.world_type)
+                        .unwrap_or_default()
+                },
+                corrupted: false,
+            });
+        }
+        self.gui.worlds.native.sort_by(|a, b| {
+            b.last_played
+                .cmp(&a.last_played)
+                .then_with(|| a.dir_name.cmp(&b.dir_name))
+        });
+    }
+
+    fn spawn_close_session(&mut self, mut session: Session) {
+        session.streamer.cancel();
+        let save_root = session.save_root.clone();
+        let canonical_root = save_root.canonicalize().ok();
+        let is_temp = session._temp.is_some();
+        let handle = std::thread::Builder::new()
+            .name("bta-world-close".into())
+            .spawn(move || {
+                if !is_temp {
+                    // Tile entities (machines, signs, chests) are saved with the chunks.
+                    let start = Instant::now();
+                    tracing::info!(
+                        tick = session.sim.ticks,
+                        dimension = session.sim.dimension,
+                        "saving world"
+                    );
+                    session
+                        .sim
+                        .save_dirty_chunks()
+                        .context("saving world")
+                        .inspect_err(|e| tracing::error!("save failed: {e:#}"))?;
+                    tracing::info!(elapsed_ms = app::ms_since(start), "world saved");
+                }
+                drop(session);
+                Ok(())
+            })
+            .expect("spawning bta-world-close thread");
+        self.closing_sessions.push(ClosingSession {
+            save_root,
+            canonical_root,
+            handle,
+        });
     }
 
     pub(super) fn quit_to_title(&mut self) {
         tracing::info!("returning to title");
-        if let Err(e) = self.save_session() {
-            self.gui.set_status(format!("save failed: {e:#}"));
-        }
         self.audio.stop_music();
-        self.session = None;
         self.launcher.config.extra.remove("show_collision_boxes");
+        self.pause_save = None;
+        self.gui.pause_saving_since = None;
+        // Release renderer references while Session still holds chunk Arcs so
+        // deallocation runs off the main thread when Session drops.
         if let Some(r) = &mut self.renderer
             && let Err(e) = r.clear_world()
         {
             tracing::warn!("renderer world cleanup failed: {e:#}");
         }
-        self.refresh_worlds();
+        if let Some(session) = self.session.take() {
+            self.update_closed_world_summary(&session);
+            self.spawn_close_session(session);
+        }
         self.gui.stack.clear();
         self.gui.push(Screen::Title);
+    }
+
+    pub(super) fn exit_app(&mut self, el: &ActiveEventLoop) {
+        self.audio.stop_music();
+        // Hide the window immediately so exiting feels instantaneous while
+        // final world saves and GPU teardown complete cleanly before exit.
+        if let Some(window) = &self.window {
+            window.set_visible(false);
+        }
+        if let Some(r) = &mut self.renderer {
+            let _ = r.clear_world();
+        }
+        if let Some(session) = self.session.take() {
+            self.spawn_close_session(session);
+        }
+        // Tear down GPU resources in parallel with any background save thread.
+        self.renderer = None;
+        self.wait_all_closing();
+        el.exit();
     }
 
     pub(super) fn tick(&mut self) -> Result<()> {
@@ -588,6 +775,11 @@ impl LiveApp {
                         self.gui.wand.spawner = Some(pos);
                         self.gui.push(Screen::WandMobPicker);
                     }
+                    ItemEditor::Nbt(target) => {
+                        if let Some(tag) = s.sim.nbt_snapshot(target) {
+                            self.gui.open_world_nbt(target, tag);
+                        }
+                    }
                     ItemEditor::WrongMode => self.gui.chat_line(
                         self.assets
                             .lang
@@ -658,7 +850,10 @@ fn menu_for(sim: &bta_world::Sim, sc: bta_world::sim::Screen) -> MenuKind {
             .and_then(crate::gui::menu::TileUi::of_container)
         {
             Some(tile) => MenuKind::Tile(p, tile),
-            None => MenuKind::Chest(p, double_chest(sim, p)),
+            None => match sim.chest_pair(p) {
+                Some([left, right]) => MenuKind::Chest(left, Some(right)),
+                None => MenuKind::Chest(p, None),
+            },
         },
         S::Furnace(p) => MenuKind::Furnace(p),
         S::Inventory => match sim.open_cart() {
@@ -668,26 +863,39 @@ fn menu_for(sim: &bta_world::Sim, sc: bta_world::sim::Screen) -> MenuKind {
     }
 }
 
-/// The other half of a double chest next to `p` (west/north halves come first in BTA,
-/// but slot order only needs to be stable).
-fn double_chest(sim: &bta_world::Sim, p: BlockPos) -> Option<BlockPos> {
-    let id = sim.world.block(p);
-    [(-1, 0), (1, 0), (0, -1), (0, 1)]
-        .into_iter()
-        .map(|(dx, dz)| BlockPos {
-            x: p.x + dx,
-            y: p.y,
-            z: p.z + dz,
-        })
-        .find(|q| sim.world.block(*q) == id)
-}
-
 #[cfg(test)]
 mod click_tests {
     use super::*;
 
     #[test]
     fn session_click_repeat_and_initial_autosave() {
+        {
+            use bta_world::{BlockPos, Sim, World, sim::Screen};
+            let mut sim = Sim::new(World::new(1, WorldType::Empty)).unwrap();
+            let at = |x, z| BlockPos { x, y: 8, z };
+            sim.world.ensure_chunk(at(2, 2).chunk()).unwrap();
+            let (right, left, single, corner) = (at(2, 2), at(3, 2), at(4, 2), at(2, 3));
+            sim.world.set_block(right, 682, 8);
+            sim.world.set_block(single, 682, 0);
+            sim.world.set_block(corner, 682, 1);
+            for (id, meta) in [(682, 4), (683, 0x34)] {
+                sim.world.set_block(left, id, meta);
+                for p in [left, right] {
+                    assert_eq!(
+                        menu_for(&sim, Screen::Chest(p)),
+                        MenuKind::Chest(left, Some(right))
+                    );
+                }
+                for p in [single, corner] {
+                    assert_eq!(menu_for(&sim, Screen::Chest(p)), MenuKind::Chest(p, None));
+                }
+            }
+            sim.world.set_block(left, 0, 0);
+            assert_eq!(
+                menu_for(&sim, Screen::Chest(right)),
+                MenuKind::Chest(right, None)
+            );
+        }
         {
             let mut clock = 10_004;
             assert_eq!(
@@ -728,4 +936,18 @@ mod click_tests {
 }
 
 #[cfg(test)]
-mod tests {}
+mod tests {
+    use super::*;
+
+    #[test]
+    fn world_path_matching_handles_canonical_and_raw_paths() {
+        let a = PathBuf::from("saves/world");
+        let b = PathBuf::from("saves/world");
+        let c = PathBuf::from("saves/other");
+        let canon = PathBuf::from("/abs/saves/world");
+        assert!(same_world_path(&a, None, &b, None));
+        assert!(!same_world_path(&a, None, &c, None));
+        assert!(same_world_path(&a, Some(&canon), &c, Some(&canon)));
+        assert!(!same_world_path(&a, Some(&canon), &c, Some(&c)));
+    }
+}

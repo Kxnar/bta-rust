@@ -396,6 +396,25 @@ fn player_hazards_acid_and_cave_ambience() {
     }
     {
         let mut s = flat();
+        let seat = BlockPos { x: 8, y: 10, z: 8 };
+        s.world.set_block(seat, 611, 228);
+        assert!(s.set_seat(seat, true));
+        // The live camera hands its absolute angles to the simulation each tick.
+        for (yaw, pitch) in [(3., 1.5), (6., 3.), (9., 4.5), (12., 6.)] {
+            s.step(InputFrame {
+                yaw: Some(yaw),
+                pitch: Some(pitch),
+                ..Default::default()
+            })
+            .unwrap();
+            assert_eq!((s.player.yaw, s.player.pitch), (yaw, pitch));
+            assert_eq!(s.player.position, effects::center(seat));
+        }
+        s.step(InputFrame::default()).unwrap();
+        assert_eq!((s.player.yaw, s.player.pitch), (12., 6.));
+    }
+    {
+        let mut s = flat();
         let seat = BlockPos { x: 8, y: 4, z: 8 };
         s.world.set_block(seat, 611, 0);
         s.seated = Some(seat);

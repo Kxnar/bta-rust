@@ -9,7 +9,7 @@
 use bta_core::registry::{RecipeDef, RecipeIngredient, RegistryBundle};
 use bta_world::{
     ItemStack,
-    inventory::{block_item, resolve},
+    inventory::{block_item, craft_label, is_label_recipe, resolve},
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
@@ -143,6 +143,7 @@ impl Entry {
             "minecraft:crafting/dyeing"
             | "minecraft:crafting/undyeing"
             | "minecraft:crafting/repairable" => filled >= 2,
+            kind if is_label_recipe(kind) => filled == 2,
             _ => self.cells() == filled,
         }
     }
@@ -224,20 +225,7 @@ impl RecipeBook {
         let mut grid: [Option<Choice>; 9] = Default::default();
         let mut inputs = vec![];
         let shaped = !r.pattern.is_empty();
-        // These 8.0.1 recipes carry state tags and consumeContainers in the source.
-        let bucket_transform = match r.name.as_str() {
-            "minecraft:workbench/icecream_bucket_iron_from_milk"
-            | "minecraft:workbench/icecream_bucket_steel_from_milk" => {
-                Some(("minecraft:milk", 1..=3, 1))
-            }
-            "minecraft:workbench/icecream_bucket_steel_upgrade_1_to_2" => {
-                Some(("minecraft:icecream", 1..=1, 2))
-            }
-            "minecraft:workbench/icecream_bucket_steel_upgrade_2_to_3" => {
-                Some(("minecraft:icecream", 2..=2, 3))
-            }
-            _ => None,
-        };
+        let bucket_transform = bta_world::inventory::bucket_transform(r);
         let (mut width, mut height) = (0, 0);
         if shaped {
             height = r.pattern.len().min(3);
@@ -349,13 +337,24 @@ impl RecipeBook {
     /// currently forms, with its output.
     pub(crate) fn match_grid(&self, grid: &[Option<ItemStack>; 9]) -> Option<(usize, ItemStack)> {
         let filled = grid.iter().flatten().count();
+        if filled >= 2
+            && let Some(out) = bta_world::sim::maps::duplicate_result(grid)
+        {
+            let index = self
+                .category(Category::Crafting)
+                .iter()
+                .copied()
+                .find(|&i| self.entries[i].recipe_type == "procedural:RecipeEntryMapDuplication")?;
+            return Some((index, out));
+        }
         if filled == 0 {
             return None;
         }
         for &i in self.category(Category::Crafting) {
             let e = &self.entries[i];
             if !e.matches_cell_count(filled)
-                || !grid.iter().flatten().all(|s| e.ids.contains(&s.id))
+                || (!is_label_recipe(&e.recipe_type)
+                    && !grid.iter().flatten().all(|s| e.ids.contains(&s.id)))
             {
                 continue;
             }
@@ -373,6 +372,9 @@ impl RecipeBook {
         grid: &mut [Option<ItemStack>; 9],
     ) -> Option<ItemStack> {
         let e = self.entries.get(index)?;
+        if e.recipe_type == "procedural:RecipeEntryMapDuplication" {
+            return bta_world::sim::maps::duplicate(grid);
+        }
         if !e.matches_cell_count(grid.iter().flatten().count()) {
             return None;
         }
@@ -386,6 +388,11 @@ impl RecipeBook {
         e: &Entry,
         grid: &[Option<ItemStack>; 9],
     ) -> Option<(ItemStack, [Option<ItemStack>; 9])> {
+        if is_label_recipe(&e.recipe_type) {
+            let mut next = *grid;
+            let out = craft_label(&e.recipe_type, &mut next)?;
+            return Some((out, next));
+        }
         let mut out = e.output?;
         if e.shaped {
             for dy in 0..=3 - e.height {
@@ -609,6 +616,111 @@ mod tests {
     use super::*;
     use bta_core::registry::{ItemDef, ItemStackSpec};
     use std::collections::BTreeMap;
+    #[test]
+    fn prepared_workbench_ingredients_and_container_returns() {
+        use bta_world::{Sim, World, WorldType};
+        let Some(dir) = bta_assets::paths::current_cache_dir(&bta_assets::paths::version_root())
+        else {
+            return;
+        };
+        let Ok(text) = std::fs::read_to_string(dir.join("registry.json")) else {
+            return;
+        };
+        let reg: Arc<RegistryBundle> = Arc::new(serde_json::from_str(&text).unwrap());
+        let book = RecipeBook::build(&reg);
+        let mut sim = Sim::with_registry(World::new(42, WorldType::Flat), reg.clone()).unwrap();
+        let mut tested = 0;
+        for &index in book.category(Category::Crafting) {
+            let entry = &book.entries[index];
+            if entry.recipe_type.starts_with("procedural:") {
+                continue;
+            }
+            let name = &reg.recipes[index].name;
+            let sample = entry.grid.each_ref().map(|cell| cell.as_ref()?.shown(0));
+            for (slot, choice) in entry.grid.iter().enumerate() {
+                let Some(choice) = choice else { continue };
+                assert!(!choice.options.is_empty(), "{name}");
+                for &option in &choice.options {
+                    let mut grid = sample;
+                    grid[slot] = Some(ItemStack {
+                        meta: option.meta.max(0),
+                        ..option
+                    });
+                    let before = grid;
+                    let result = book
+                        .craft(index, &mut grid)
+                        .unwrap_or_else(|| panic!("{name} {before:?}"));
+                    assert!(result.count > 0, "{name}");
+                    if matches!(
+                        entry.recipe_type.as_str(),
+                        "minecraft:crafting/shaped" | "minecraft:crafting/shapeless"
+                    ) {
+                        assert_eq!(Some(result), entry.output, "{name}");
+                        for (ingredient, remaining) in before.iter().zip(grid) {
+                            let expected = if entry.consumes_container {
+                                None
+                            } else {
+                                ingredient.and_then(ItemStack::bucket_crafting_remainder)
+                            };
+                            assert_eq!(remaining, expected, "{name}");
+                        }
+                    }
+                    if option.bucket_crafting_remainder().is_some() {
+                        let mut workbench = before;
+                        assert_eq!(sim.craft_3x3(&mut workbench), Some(result), "{name}");
+                        assert_eq!(workbench, grid, "{name}");
+                        let mut empty = before;
+                        empty[slot] = Some(ItemStack::new(option.id, 1));
+                        assert_eq!(sim.craft_3x3(&mut empty), None, "{name}");
+                    }
+                    tested += 1;
+                }
+            }
+        }
+        assert!(tested > 1000);
+    }
+
+    #[test]
+    fn workbench_clones_maps_with_shared_identity() {
+        use bta_core::nbt::NbtTag as Tag;
+        use bta_world::ItemData;
+        let mut reg = RegistryBundle::default();
+
+        reg.recipes.push(RecipeDef {
+            name: "minecraft:workbench/map_duplication".into(),
+            recipe_type: "procedural:RecipeEntryMapDuplication".into(),
+            pattern: vec![],
+            symbols: BTreeMap::new(),
+            inputs: vec![],
+            output: None,
+            weighted_outputs: vec![],
+        });
+        let book = RecipeBook::build(&reg);
+        let mut grid = [None; 9];
+        let mut map = ItemStack::with_meta(16486, 2, 42);
+        map.data = ItemData::intern(
+            [
+                ("initialized".into(), Tag::Byte(1)),
+                ("scale".into(), Tag::Byte(2)),
+            ]
+            .into(),
+        );
+        grid[0] = Some(map);
+        grid[4] = Some(map);
+        grid[8] = Some(ItemStack::new(16486, 5));
+        assert!(book.match_grid(&grid).is_none());
+        grid[4] = Some(ItemStack::new(16486, 1));
+        let (index, preview) = book.match_grid(&grid).unwrap();
+        assert_eq!(preview, ItemStack { count: 3, ..map });
+        assert_eq!(book.craft(index, &mut grid), Some(preview));
+        assert_eq!(grid[0], Some(ItemStack { count: 1, ..map }));
+        assert_eq!(grid[4], None);
+        assert_eq!(grid[8], Some(ItemStack::new(16486, 4)));
+
+        grid[0] = None;
+        grid[1] = grid[8];
+        assert!(book.match_grid(&grid).is_none());
+    }
 
     fn item(id: u16, ns: &str) -> ItemDef {
         ItemDef {

@@ -52,15 +52,32 @@ impl Sim {
 
     pub(super) fn entity_block_contacts(&mut self) {
         let mut observed = BTreeSet::new();
-        for (bounds, fire) in self.entities.block_contacts() {
+        let mut cactus_hits = Vec::new();
+        for (bounds, fire, boat) in self.entities.block_contacts() {
             for pos in contact_blocks(&self.world, bounds) {
                 match self.world.block(pos) {
+                    CACTUS => cactus_hits.extend(boat),
                     BOULDER_MAGMATIC | BOULDER_SULFURIC => *fire = 100,
                     RUBYGLASS_CRYSTAL => {
                         observed.insert(pos);
                     }
                     _ => {}
                 }
+            }
+        }
+        for id in cactus_hits {
+            let lifetime = self.rule_integer("itemDespawnDelay", 600);
+            if let Some(exit) = self.entities.hurt_vehicle(
+                &self.world,
+                id,
+                1,
+                entities::VehicleHit::Environment,
+                lifetime,
+                &mut self.drop_rng,
+            ) && self.mounted == Some(id)
+            {
+                self.dismount();
+                self.player.position = exit;
             }
         }
         for pos in observed {
@@ -877,6 +894,36 @@ impl Sim {
         }
     }
 
+    // ItemRubyglassGrowth extends a bud along its original axis, even on a side click.
+    pub(super) fn place_rubyglass(&mut self, pos: BlockPos, face: Direction) -> Option<BlockPos> {
+        if !self.can_place_inside(pos) {
+            return None;
+        }
+        let anchor = pos.offset(face.opposite());
+        let data = self.world.meta(anchor);
+        if self.world.block(anchor) == 825 && data & 24 == 0 {
+            let facing = *Direction::ALL.get(usize::from(data & 7))?;
+            let tip = anchor.offset(facing);
+            if tip != pos && (self.world.block(pos) != AIR || self.world.block(tip) != AIR) {
+                return None;
+            }
+            return self.extend_rubyglass(anchor, facing);
+        }
+        let facing = std::iter::once(face)
+            .chain(Direction::ALL)
+            .find(|dir| self.is_rubyglass_anchor(pos.offset(dir.opposite())))?;
+        self.world.set_block(pos, 825, facing as u8).then_some(pos)
+    }
+
+    fn extend_rubyglass(&mut self, base: BlockPos, facing: Direction) -> Option<BlockPos> {
+        let tip = base.offset(facing);
+        if !self.world.set_block(tip, 825, 16 | facing as u8) {
+            return None;
+        }
+        self.world.set_block(base, 825, 8 | facing as u8);
+        Some(tip)
+    }
+
     pub(super) fn grow_rubyglass(&mut self, pos: BlockPos) {
         if self.drop_rng.next_int_bounded(16) != 0 {
             return;
@@ -889,9 +936,8 @@ impl Sim {
         if data & 24 == 0
             && self.world.block(pos.offset(facing.opposite())) == 826
             && self.world.block(tip) == AIR
-            && self.world.set_block(tip, 825, 16 | facing as u8)
         {
-            self.world.set_block(pos, 825, 8 | facing as u8);
+            self.extend_rubyglass(pos, facing);
         }
     }
 
@@ -953,6 +999,30 @@ impl Sim {
             return;
         }
         let neighbor = pos.offset(Direction::ALL[self.drop_rng.next_int_bounded(6) as usize]);
+        self.try_moss_conversion(neighbor);
+    }
+
+    pub(super) fn bonemeal_moss(&mut self, pos: BlockPos) -> bool {
+        let mut faces = Direction::ALL;
+        if !faces
+            .iter()
+            .any(|&face| self.world.block(pos.offset(face)) == AIR)
+        {
+            return false;
+        }
+        // BlockLogicMoss.onBonemealUsed samples without replacement and
+        // stops drawing from World.rand on the first successful conversion.
+        for i in 0..faces.len() {
+            let j = i + self.drop_rng.next_int_bounded((faces.len() - i) as i32) as usize;
+            faces.swap(i, j);
+            if self.try_moss_conversion(pos.offset(faces[i])) {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn try_moss_conversion(&mut self, neighbor: BlockPos) -> bool {
         let darkness = self.sky_darkness(0.0);
         if !self.world.contains(neighbor)
             || Direction::ALL.into_iter().any(|face| {
@@ -964,7 +1034,7 @@ impl Sim {
                     || light >> 4 > darkness
             })
         {
-            return;
+            return false;
         }
         let moss = match self.world.block(neighbor) {
             1..=4 => 239 + self.world.block(neighbor),
@@ -972,9 +1042,9 @@ impl Sim {
             12..=14 => 4 + self.world.block(neighbor),
             121 => 122,
             LOG_OAK => 285,
-            _ => return,
+            _ => return false,
         };
-        self.world.set_block(neighbor, moss, 0);
+        self.world.set_block(neighbor, moss, 0)
     }
 
     fn mud_near(&self, pos: BlockPos, range: i32, matches: impl Fn(u16, u8) -> bool) -> bool {

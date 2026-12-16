@@ -404,19 +404,46 @@ fn mining_tools_drops_and_progress() {
             drop(STONE, wood, &mut rng),
             Some(ItemStack::new(COBBLE_STONE, 1))
         );
-        assert_eq!(drop(ORE_DIAMOND_STONE, wood, &mut rng), None);
-        assert_eq!(
-            drop(ORE_DIAMOND_STONE, iron, &mut rng),
-            Some(ItemStack::new(DIAMOND, 1))
-        );
-        assert_eq!(
-            drop(ORE_COAL_STONE, wood, &mut rng),
-            Some(ItemStack::new(COAL, 1))
-        );
-        assert_eq!(
-            drop(ORE_IRON_STONE, iron, &mut rng),
-            Some(ItemStack::new(ORE_RAW_IRON, 1))
-        );
+        let stone = Some(ItemStack::new(TOOL_PICKAXE_STONE, 1));
+        let gold = Some(ItemStack::new(TOOL_PICKAXE_GOLD, 1));
+        // Wiki ore and mineral pages, with the pinned 8.0.1 mining levels.
+        // Permafrost ores have no level override, unlike the other four hosts.
+        for host in 0..5 {
+            for (ore, item, level) in [
+                (350, COAL, 0),
+                (360, ORE_RAW_IRON, 1),
+                (370, ORE_RAW_GOLD, 2),
+                (380, DYE, 1),
+                (390, DUST_REDSTONE, 2),
+                (400, DUST_REDSTONE, 2),
+                (410, DIAMOND, 2),
+            ] {
+                let id = ore + host;
+                assert_eq!(drop(id, hand, &mut rng), None);
+                assert_eq!(drop(id, wood, &mut rng).is_some(), host == 4 || level == 0);
+                assert_eq!(drop(id, stone, &mut rng).is_some(), host == 4 || level <= 1);
+                let stack = drop(id, iron, &mut rng).unwrap();
+                assert_eq!(stack.id, item);
+                match item {
+                    DYE => assert!(stack.meta == 4 && (4..=8).contains(&stack.count)),
+                    DUST_REDSTONE => assert!((4..=5).contains(&stack.count)),
+                    _ => assert_eq!(stack.count, 1),
+                }
+                let normal = if ore == 400 { id - 10 } else { id };
+                assert_eq!(drop(id, gold, &mut rng), Some(ItemStack::new(normal, 1)));
+            }
+        }
+        for id in [420, 421, 422, 431, 432, 433, 434, 435, 437] {
+            assert_eq!(drop(id, wood, &mut rng), None);
+            assert_eq!(drop(id, stone, &mut rng).is_some(), matches!(id, 431 | 433));
+            let item = if id <= 422 { 16488 } else { id };
+            assert_eq!(drop(id, iron, &mut rng), Some(ItemStack::new(item, 1)));
+            assert_eq!(drop(id, gold, &mut rng), Some(ItemStack::new(id, 1)));
+        }
+        for (block, item) in [(BLOCK_CLAY, 16465), (GLOWSTONE, 16476)] {
+            assert_eq!(drop(block, iron, &mut rng), Some(ItemStack::new(item, 4)));
+            assert_eq!(drop(block, gold, &mut rng), Some(ItemStack::new(block, 1)));
+        }
         assert_eq!(drop(GRASS, hand, &mut rng), Some(ItemStack::new(DIRT, 1)));
         assert_eq!(drop(GLASS, iron, &mut rng), None);
     }
@@ -775,6 +802,8 @@ fn block_placement_bridging_and_paintings() {
             ),
             (DOOR_PLANKS_OAK_BOTTOM, DOOR_PLANKS_OAK_TOP)
         );
+        assert_eq!(s.world.meta(slab) & 0xf0, 0xf0);
+        assert_eq!(s.world.meta(slab.offset(Direction::Up)), s.world.meta(slab));
         s.player.position.x = 4.05;
         let events = s.step(click.clone()).unwrap();
         assert_ne!(s.world.meta(slab) & 4, 0);
@@ -1094,5 +1123,49 @@ fn pebbles_jukebox_snowballs_and_switches() {
             release |= sim.switch_sounds().contains(&(pos, false));
         }
         assert!(release);
+    }
+}
+
+#[test]
+fn pickaxe_tiers_for_storage_blocks_and_nether_coal() {
+    let sim = Sim::new(flat()).unwrap();
+    for (pick, level) in [
+        (TOOL_PICKAXE_WOOD, 0),
+        (TOOL_PICKAXE_STONE, 1),
+        (TOOL_PICKAXE_IRON, 2),
+        (TOOL_PICKAXE_GOLD, 2),
+        (TOOL_PICKAXE_DIAMOND, 3),
+        (TOOL_PICKAXE_STEEL, 3),
+    ] {
+        let held = Some(ItemStack::new(pick, 1));
+        for block in [420, 421, 422, 431, 432, 433, 434, 435, 437] {
+            let required = if matches!(block, 431 | 433) { 1 } else { 2 };
+            let props = inventory::MiningProperties::for_block(&sim.registry, block, held);
+            assert_eq!(props.harvestable, level >= required, "{pick} on {block}");
+            assert_eq!(props.silk_touch, pick == TOOL_PICKAXE_GOLD);
+        }
+    }
+}
+
+#[test]
+fn tool_materials_have_distinct_damage_wear_and_fuel() {
+    let reg = inventory::fallback_registry();
+    for (ids, sword, durability, fuel) in [
+        ([16396, 16397, 16398, 16399, 16418], 4, 64, 500),
+        ([16400, 16401, 16402, 16403, 16419], 6, 128, 0),
+        ([16395, 16384, 16385, 16386, 16420], 8, 384, 0),
+        ([16411, 16412, 16413, 16414, 16422], 8, 384, 0),
+        ([16404, 16405, 16406, 16407, 16421], 12, 1536, 0),
+        ([16493, 16494, 16495, 16496, 16497], 10, 4608, 0),
+    ] {
+        let axe = sword / 2 + 1;
+        for (id, damage) in ids.into_iter().zip([sword, axe - 2, axe - 1, axe, axe]) {
+            let stack = ItemStack::new(id, 1);
+            assert_eq!(stack.max_stack_size(&reg), 1);
+            assert_eq!(Furnace::fuel_ticks(&reg, stack), fuel);
+            assert_eq!(reg.item_props(id).unwrap().attack_damage, damage);
+            let wear = if id == ids[0] { 1 } else { 2 };
+            assert_eq!(inventory::attack_tool_wear(id), Some((wear, durability)));
+        }
     }
 }

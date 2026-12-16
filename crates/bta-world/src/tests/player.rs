@@ -729,3 +729,127 @@ fn player_fluid_fire_and_fall_mechanics() {
         assert_eq!(sim.player.fire_bar(), 10);
     }
 }
+
+#[test]
+fn armor_specialties_and_wolf_body_protection() {
+    use crate::entities::DamageType::{Blast, Combat, Fall, Fire};
+    // Full suits and WolfArmorShape.BODY use 20 and 10 protection points.
+    for (first, wolf, kind, resistance) in [
+        (16426, 16556, Fall, 1.20),
+        (16430, 16557, Combat, 1.20),
+        (16434, 16558, Combat, 0.45),
+        (16438, 16559, Fire, 1.24),
+        (16442, 16560, Combat, 0.70),
+        (16489, 16561, Blast, 1.50),
+    ] {
+        let mut player = Player::new(DVec3::ZERO);
+        player.armor = [0, 1, 2, 3].map(|slot| Some(ItemStack::new(first + slot, 1)));
+        assert!(player.hurt(2, 10, kind, None));
+        // Java adds four f32 contributions. For gold the sum is just over
+        // 70%, so rounding down a ten-point hit can yield two damage.
+        let total: f32 = [3., 8., 6., 3.]
+            .into_iter()
+            .map(|points| resistance * (points / 20.0_f32))
+            .sum();
+        let damage = 10.0 * (1.0_f32 - total).max(0.01);
+        assert!(((damage.floor() as i32)..=(damage.ceil() as i32)).contains(&(20 - player.health)));
+        assert!(player.armor.iter().all(|slot| slot.unwrap().meta > 0));
+        let body = crate::entities::wolf_armor_material(wolf).unwrap();
+        assert_eq!(
+            body.weight * body.resist[kind.resist_index().unwrap()],
+            resistance / 2.
+        );
+    }
+}
+
+#[test]
+fn wiki_hand_food_nutrition_stacks_and_bowl_return() {
+    // Food table, with ItemFood's instant cookie and capped golden apple.
+    for (id, limit, healing, immediate) in [
+        (FOOD_APPLE, 8, 4, false),
+        (FOOD_BREAD, 8, 5, false),
+        (FOOD_CHERRY, 2, 2, false),
+        (FOOD_COOKIE, 16, 1, true),
+        (FOOD_FISH_RAW, 8, 2, false),
+        (FOOD_FISH_COOKED, 8, 5, false),
+        (FOOD_APPLE_GOLD, 1, 19, true),
+        (FOOD_STEW_MUSHROOM, 1, 10, false),
+        (FOOD_PORKCHOP_RAW, 4, 3, false),
+        (FOOD_PORKCHOP_COOKED, 4, 8, false),
+        (FOOD_VENISON_RAW, 4, 3, false),
+        (FOOD_VENISON_COOKED, 4, 12, false),
+    ] {
+        let mut sim = Sim::new(flat()).unwrap();
+        sim.player.position = DVec3::new(4.5, 7., 4.5);
+        sim.player.health = 1;
+        let stack = ItemStack::new(id, 1);
+        assert_eq!(stack.max_stack_size(&sim.registry), limit);
+        sim.inventory.slots[0] = Some(stack);
+        sim.step(InputFrame {
+            use_pressed: true,
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            sim.inventory.held(),
+            (id == FOOD_STEW_MUSHROOM).then(|| ItemStack::new(BOWL, 1))
+        );
+        assert_eq!(
+            sim.player.health,
+            if immediate { 1 + healing } else { 1 },
+            "{id}"
+        );
+        assert_eq!(
+            sim.player.queued_healing(),
+            if immediate { 0 } else { healing },
+            "{id}"
+        );
+    }
+}
+
+#[test]
+fn wiki_pumpkin_pie_has_four_five_point_slices() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(4.5, 7., 4.5);
+    sim.player.pitch = 35.;
+    sim.inventory.slots[0] = Some(ItemStack::new(FOOD_PUMPKIN_PIE, 1));
+    let eat = InputFrame {
+        use_pressed: true,
+        ..Default::default()
+    };
+    sim.step(eat.clone()).unwrap();
+    sim.player.position.x = 4.75;
+    sim.player.pitch = 30.;
+    let pie = p(4, 7, 6);
+    assert!(sim.inventory.held().is_none());
+    for slice in 0..4 {
+        assert_eq!(
+            (sim.world.block(pie), sim.world.meta(pie)),
+            (PUMPKIN_PIE, slice)
+        );
+        sim.player.health = 10;
+        sim.step(eat.clone()).unwrap();
+        assert_eq!(sim.player.health, 15);
+    }
+    assert_eq!(sim.world.block(pie), AIR);
+}
+
+#[test]
+fn wiki_different_foods_heal_concurrently() {
+    let mut sim = Sim::new(flat()).unwrap();
+    sim.player.position = DVec3::new(4.5, 7., 4.5);
+    sim.player.health = 5;
+    for id in [FOOD_APPLE, FOOD_CHERRY] {
+        sim.inventory.slots[0] = Some(ItemStack::new(id, 1));
+        sim.step(InputFrame {
+            use_pressed: true,
+            ..Default::default()
+        })
+        .unwrap();
+    }
+    for _ in 0..7 {
+        sim.step(InputFrame::default()).unwrap();
+    }
+    // Both cherry points and the apple's first point have arrived.
+    assert_eq!((sim.player.health, sim.player.queued_healing()), (8, 3));
+}

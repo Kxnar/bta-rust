@@ -236,11 +236,20 @@ impl Entity {
         };
         let body = liquid::inset(self.bounds(), 0.001);
         let wet = self.was_in_water == Some(true);
-        if liquid::cells(body).any(|p| match world.block(p) {
-            FLUID_LAVA_STILL | FLUID_LAVA_FLOWING => Liquid::Lava.intersects_at(world, body, p),
-            FIRE | 633 | 634 => crate::player::fire_touches(world, p, body),
-            _ => false,
-        }) {
+        let mut burning = false;
+        for p in liquid::cells(body) {
+            burning |= match world.block(p) {
+                COBWEB => {
+                    self.stuck_in_cobweb = true;
+                    self.fall_distance = 0.;
+                    false
+                }
+                FLUID_LAVA_STILL | FLUID_LAVA_FLOWING => Liquid::Lava.intersects_at(world, body, p),
+                FIRE | 633 | 634 => crate::player::fire_touches(world, p, body),
+                _ => false,
+            };
+        }
+        if burning {
             if !fireproof(stack.id) {
                 self.drop_health = self.drop_health.saturating_sub(1);
                 if self.drop_health == 0 {
@@ -285,6 +294,21 @@ mod tests {
     // HAZ-07: DroppedAudit uses a zero-velocity drop with its bottom 0.15 above the floor.
     #[test]
     fn dropped_item_damage_buoyancy_and_currents() {
+        {
+            let world = pool(COBWEB);
+            let mut entities = Entities::default();
+            entities.spawn(
+                EntityKind::Dropped(ItemStack::new(STONE, 1)),
+                DVec3::new(8.5, 12., 8.5),
+                DVec3::ZERO,
+            );
+            let mut inv = Inventory::default();
+            let reg = crate::inventory::fallback_registry();
+            for y in [11.96, 11.95604, 11.95404] {
+                entities.tick(&world, DVec3::ZERO, &mut inv, &reg);
+                assert!((entities.list[0].state.position.y - y).abs() < 1e-9);
+            }
+        }
         {
             for (fluid, id, ticks, removed) in [
                 (FLUID_LAVA_STILL, STONE, 2, true),

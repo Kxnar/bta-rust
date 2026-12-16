@@ -124,6 +124,10 @@ impl QuadArena {
     pub(crate) fn release(&mut self, r: Range<u32>) {
         self.slab.release(r)
     }
+    pub(crate) fn reset(&mut self) {
+        self.slab.free.clear();
+        self.slab.release(0..self.capacity);
+    }
 }
 /// Reusable frame data; only capacity changes require re-binding.
 pub(crate) struct Stream {
@@ -170,6 +174,9 @@ mod tests {
         assert_eq!(s.take(8), Some(0..8));
         s.release(0..8);
         s.release(b);
+        assert_eq!(s.take(32), Some(0..32));
+        s.free.clear();
+        s.release(0..32);
         assert_eq!(s.take(32), Some(0..32));
     }
 }

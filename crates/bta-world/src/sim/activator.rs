@@ -151,7 +151,9 @@ impl Sim {
             Some(Tag::String(s)) if !s.is_empty() => s.as_str(),
             _ => "Pig",
         };
-        let Some(kind) = WorldEntityKind::from_key(&name.to_ascii_lowercase()) else {
+        let Some(kind) = WorldEntityKind::from_key(
+            &crate::containers::spawner_mob_id(name).to_ascii_lowercase(),
+        ) else {
             return;
         };
         let handle = self.entities.spawn_extended(kind, position, DVec3::ZERO);
@@ -273,6 +275,13 @@ impl Sim {
         let block = self.world.block(target);
         let above = target.offset(Direction::Up);
         let consumed = match item.id {
+            DYE if item.meta == 15 => self.apply_bonemeal(target) == Some(true),
+            id if block == PUMPKIN && super::interaction::is_sword(id) => {
+                self.world
+                    .set_block(target, PUMPKIN_CARVED_IDLE, dir.opposite() as u8);
+                self.wear_activator_tool(slot);
+                false
+            }
             16487 | 16528 => {
                 if let Some(id) = self
                     .entities
@@ -303,7 +312,7 @@ impl Sim {
             ALGAE => {
                 if matches!(block, FLUID_WATER_FLOWING | FLUID_WATER_STILL)
                     && self.world.meta(target) == 0
-                    && self.can_place_inside(above)
+                    && self.world.block(above) == AIR
                     && self.world.set_block(above, ALGAE, 0)
                 {
                     if block == FLUID_WATER_STILL {
@@ -591,6 +600,37 @@ mod tests {
             },
         );
         (sim, p, q)
+    }
+
+    #[test]
+    fn activator_fertilizes_soil_and_matures_crops() {
+        for (front, expected, meta, remaining) in [
+            (700, 700, 16, 1),
+            (690, 690, 7, 1),
+            (691, PUMPKIN, 0, 1),
+            (STONE, STONE, 0, 2),
+        ] {
+            let (mut sim, p, q) = fixture(front, Some(ItemStack::with_meta(DYE, 2, 15)));
+            sim.world.set_block(q.offset(Direction::Down), 700, 1);
+            sim.fire_activator(p);
+            assert_eq!((sim.world.block(q), sim.world.meta(q)), (expected, meta));
+            let Some(Container::Activator { slots, .. }) = sim.world.container(p) else {
+                panic!()
+            };
+            assert_eq!(slots[0], Some(ItemStack::with_meta(DYE, remaining, 15)));
+        }
+    }
+
+    #[test]
+    fn activator_carves_pumpkin_towards_itself() {
+        let (mut sim, p, q) = fixture(PUMPKIN, Some(ItemStack::new(16396, 1)));
+        sim.fire_activator(p);
+        assert_eq!(sim.world.block(q), PUMPKIN_CARVED_IDLE);
+        assert_eq!(sim.world.meta(q), Direction::West as u8);
+        let Some(Container::Activator { slots, .. }) = sim.world.container(p) else {
+            panic!()
+        };
+        assert_eq!(slots[0], Some(ItemStack::with_meta(16396, 1, 1)));
     }
 
     #[test]

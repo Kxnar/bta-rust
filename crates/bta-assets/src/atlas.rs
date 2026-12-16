@@ -96,6 +96,7 @@ pub struct TextureAnimation {
     /// Ticks per frame (`.mcmeta` `frametime`, default 1).
     pub frame_time: u32,
     pub interpolate: bool,
+    pub random: bool,
     /// Explicit frame order from `.mcmeta`. Empty means `0..frame_count`.
     pub frame_order: Vec<u16>,
     /// Effective ticks for each entry of `frame_order`. Empty for uniform timing.
@@ -226,6 +227,8 @@ struct McMetaAnimation {
     frametime: Option<i32>,
     #[serde(default)]
     interpolate: bool,
+    #[serde(default)]
+    random: bool,
     frames: Option<Vec<serde_json::Value>>,
 }
 
@@ -254,6 +257,7 @@ impl McMetaAnimation {
             frame_count,
             frame_time,
             interpolate: self.interpolate,
+            random: self.random,
             frame_order,
             frame_times,
             frames_rgba,
@@ -568,7 +572,7 @@ mod tests {
             Ok(TextureSourceData {
                 png: b.clone(),
                 mcmeta: Some(
-                    br#"{"animation":{"frametime":3,"frames":[{"index":1,"time":2},0,{"index":1,"time":200000}]}}"#
+                    br#"{"animation":{"frametime":3,"random":true,"frames":[{"index":1,"time":2},0,{"index":1,"time":200000}]}}"#
                         .to_vec(),
                 ),
                 ..Default::default()
@@ -584,6 +588,7 @@ mod tests {
             ),
             (2, 1, 1, 0)
         );
+        assert!(atlas.animations[0].random);
         assert_eq!(atlas.animations[0].frame_order, [1, 0, 1]);
         assert_eq!(atlas.animations[0].frame_times, [2, 3, 200000]);
         assert_eq!(atlas.layer_rgba(1)[0], 1);

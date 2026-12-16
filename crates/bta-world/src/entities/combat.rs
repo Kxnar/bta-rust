@@ -335,6 +335,26 @@ impl Entities {
                 }
             }
         }
+        if mob == Snowman {
+            use crate::ids::{BUCKET_IRON, BUCKET_STEEL};
+            // MobSnowman.dropDeathItems rolls steel only if iron missed, then
+            // delegates to the normal snowball drops.
+            let bucket = if rng.next_int_bounded(1000) == 0 {
+                Some(BUCKET_IRON)
+            } else if rng.next_int_bounded(8192) == 0 {
+                Some(BUCKET_STEEL)
+            } else {
+                None
+            };
+            if let Some(id) = bucket {
+                let mut stack = ItemStack::new(id, 1);
+                stack.bucket_fill(
+                    crate::bucket::BucketContent::IceCream,
+                    stack.bucket_capacity(),
+                );
+                drop(self, stack);
+            }
+        }
         if mob == Ghast {
             // MobGhast.onDeath rolls the yield from its own random; a player's kill
             // sends each gunpowder homing toward them.

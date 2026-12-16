@@ -367,6 +367,7 @@ pub(crate) fn drag_plan(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MenuEvent {
+    Nbt(SlotRef, ItemStack),
     Crafted(ItemStack),
     /// Taken out of a furnace/blast furnace output.
     Smelted(ItemStack),
@@ -621,6 +622,21 @@ impl Menu<'_> {
     }
 
     fn click(&mut self, slot: SlotRef, button: Button, shift: bool) {
+        if button == Button::Right
+            && self
+                .st
+                .cursor
+                .is_some_and(|s| s.id == bta_world::ids::NBT_WAND)
+            && self.sim.player.creative()
+        {
+            if !self.is_output(slot)
+                && !matches!(slot, SlotRef::Palette(_))
+                && let Some(stack) = self.get(slot)
+            {
+                self.events.push(MenuEvent::Nbt(slot, stack));
+            }
+            return;
+        }
         if button == Button::Right
             && self.st.cursor.is_none()
             && let (MenuKind::Tile(p, TileUi::Activator), SlotRef::Tile(i)) = (self.st.kind, slot)
@@ -1435,3 +1451,38 @@ pub(crate) fn close(st: &mut MenuState, sim: &mut Sim) {
 
 #[cfg(test)]
 mod tests;
+
+pub(crate) fn apply_nbt(
+    st: &mut MenuState,
+    sim: &mut Sim,
+    slot: SlotRef,
+    old: ItemStack,
+    draft: &bta_core::nbt::NbtTag,
+) -> bool {
+    let book = RecipeBook::shared(&sim.registry);
+    let mut menu = Menu {
+        st,
+        sim,
+        book: &book,
+        events: vec![],
+    };
+    if !menu.sim.player.creative()
+        || !menu
+            .st
+            .cursor
+            .is_some_and(|s| s.id == bta_world::ids::NBT_WAND)
+        || menu.is_output(slot)
+        || menu.get(slot) != Some(old)
+    {
+        return false;
+    }
+    let Some(item) = bta_world::sim::nbt_editor::edited_item(old, draft) else {
+        return false;
+    };
+    if item.count > menu.limit(slot, item) || !menu.accepts(slot, item) {
+        return false;
+    }
+    menu.set(slot, Some(item));
+    menu.st.refresh(&book);
+    true
+}

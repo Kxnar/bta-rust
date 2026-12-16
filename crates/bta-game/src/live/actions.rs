@@ -140,6 +140,9 @@ impl LiveApp {
                 }
                 Action::Respawn => self.queue(InputCommand::Respawn),
                 Action::RenameWorld(dir, name) => {
+                    if let Ok(path) = self.launcher.worlds.world_path(&dir) {
+                        self.wait_for_closing_path(&path);
+                    }
                     if let Err(e) = self.launcher.worlds.rename_world(&dir, &name) {
                         self.gui.set_status(format!("rename failed: {e:#}"));
                     }
@@ -152,6 +155,9 @@ impl LiveApp {
                         .position(|world| world.dir_name == dir);
                 }
                 Action::DeleteWorld(dir) => {
+                    if let Ok(path) = self.launcher.worlds.world_path(&dir) {
+                        self.wait_for_closing_path(&path);
+                    }
                     match self.launcher.worlds.delete_world(&dir) {
                         Ok(()) => self.gui.set_status(format!("Deleted {dir}")),
                         Err(e) => self.gui.set_status(format!("delete failed: {e:#}")),
@@ -159,10 +165,7 @@ impl LiveApp {
                     self.refresh_worlds();
                 }
                 Action::SaveQuit => self.quit_to_title(),
-                Action::Quit => {
-                    let _ = self.save_session();
-                    el.exit();
-                }
+                Action::Quit => self.exit_app(el),
                 Action::ConfigChanged { rebuild: _ } => {
                     if let Err(e) = self.launcher.save_config() {
                         tracing::warn!("saving options failed: {e:#}");
@@ -179,12 +182,21 @@ impl LiveApp {
                 Action::Menu(op) => {
                     if let Some(s) = &mut self.session {
                         let book = RecipeBook::shared(&s.sim.registry);
-                        menu::apply(&mut self.gui.menu, op, &mut s.sim, &book);
+                        for event in menu::apply(&mut self.gui.menu, op, &mut s.sim, &book) {
+                            if let menu::MenuEvent::Nbt(slot, stack) = event {
+                                self.gui.open_item_nbt(slot, stack);
+                            }
+                        }
                         self.gui.achievements.collect_sim_progress(&mut s.sim);
                         self.gui.achievements.stats.clone_from(s.sim.stats());
                     }
                 }
                 Action::Chat(line) => self.chat(&line)?,
+                Action::ApplyNbt => {
+                    if let Some(s) = &mut self.session {
+                        self.gui.apply_nbt(&mut s.sim);
+                    }
+                }
                 Action::SignDone(pos, lines, picture) => {
                     if let Some(s) = &mut self.session {
                         s.sim.finish_sign_edit(pos, lines, picture);

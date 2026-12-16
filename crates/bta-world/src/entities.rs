@@ -28,6 +28,7 @@ pub use extended::{
 };
 use glam::DVec3;
 use std::collections::BTreeMap;
+pub(crate) use vehicles::VehicleHit;
 pub use vehicles::VehiclePose;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum MobKind {
@@ -253,6 +254,7 @@ struct Entity<K = EntityKind> {
     pending_fall: i32,
     contacts: crate::physics::MobContacts,
     stuck_in_spikes: bool,
+    stuck_in_cobweb: bool,
     /// `random.fizz` from a burning mob that `Entity.move` put out this tick.
     pending_fizz: Option<f32>,
     /// `EntityItemHoming.homingTicks` for a drop flying to the player.
@@ -624,12 +626,20 @@ impl Entities {
         }
     }
 
-    pub(crate) fn block_contacts(&mut self) -> impl Iterator<Item = (Aabb, &mut i32)> {
+    pub(crate) fn block_contacts(&mut self) -> impl Iterator<Item = (Aabb, &mut i32, Option<u64>)> {
         self.list
             .iter_mut()
-            .map(|e| (e.bounds(), &mut e.fire))
-            .chain(self.hostiles.iter_mut().map(|e| (e.bounds(), &mut e.fire)))
-            .chain(self.extra.iter_mut().map(|e| (e.ext_bounds(), &mut e.fire)))
+            .map(|e| (e.bounds(), &mut e.fire, None))
+            .chain(
+                self.hostiles
+                    .iter_mut()
+                    .map(|e| (e.bounds(), &mut e.fire, None)),
+            )
+            .chain(self.extra.iter_mut().map(|e| {
+                let boat =
+                    (!e.asleep && e.state.kind == WorldEntityKind::Boat).then_some(e.state.id);
+                (e.ext_bounds(), &mut e.fire, boat)
+            }))
     }
     pub(crate) fn supports_rubyglass(&self, bounds: &Aabb) -> bool {
         self.mob_bounds().any(|other| bounds.intersects(&other))
@@ -915,13 +925,18 @@ impl ExposureClock {
 }
 
 impl<K> Entity<K> {
-    fn spike_motion(&mut self) -> DVec3 {
-        if std::mem::take(&mut self.stuck_in_spikes) {
-            // Entity.move scales horizontal displacement and clears stored velocity.
-            std::mem::take(&mut self.velocity) * DVec3::new(0.25, 1., 0.25)
-        } else {
-            self.velocity
+    fn trapped_motion(&mut self) -> DVec3 {
+        // Entity.move applies both contacts to displacement before collision.
+        let mut delta = self.velocity;
+        if std::mem::take(&mut self.stuck_in_cobweb) {
+            delta *= DVec3::new(0.25, 0.05, 0.25);
+            self.velocity = DVec3::ZERO;
         }
+        if std::mem::take(&mut self.stuck_in_spikes) {
+            delta *= DVec3::new(0.25, 1., 0.25);
+            self.velocity = DVec3::ZERO;
+        }
+        delta
     }
 
     fn new(id: u64, kind: K, position: DVec3, velocity: DVec3) -> Self {
@@ -995,6 +1010,7 @@ impl<K> Entity<K> {
             pending_fall: 0,
             contacts: Default::default(),
             stuck_in_spikes: false,
+            stuck_in_cobweb: false,
             pending_fizz: None,
             homing: None,
             idle: 0,
@@ -1114,17 +1130,17 @@ impl<K> Entity<K> {
             self.fall_distance = 0.;
             self.velocity.y = self.velocity.y.max(-0.25);
         }
-        let pre_vel = self.spike_motion();
         let old_y = self.state.position.y;
         if self.homing.is_some_and(|t| t > 10) {
             // Entity.move with noPhysics.
             self.state.position += self.velocity;
             return;
         }
+        let pre_vel = self.trapped_motion();
         let m = if mob {
             move_body(world, body, pre_vel, self.grounded && !wet, 0.5)
         } else {
-            crate::physics::move_dropped_item(world, body, self.velocity, self.grounded && !wet)
+            crate::physics::move_dropped_item(world, body, pre_vel, self.grounded && !wet)
         };
         let horiz_collided = m.delta.x != pre_vel.x || m.delta.z != pre_vel.z;
         self.horizontal_collision = horiz_collided;
@@ -1524,6 +1540,55 @@ fn populate_animals_from(
         }
     }
     herd.list.iter().map(|e| e.save()).collect()
+}
+
+impl Entities {
+    pub(crate) fn mob_tag(&self, id: u64) -> Option<Tag> {
+        if let Some(e) = self
+            .list
+            .iter()
+            .find(|e| e.state.id == id && matches!(e.state.kind, EntityKind::Passive(_)))
+        {
+            return Some(e.save());
+        }
+        if let Some(e) = self.hostiles.iter().find(|e| e.state.id == id) {
+            return Some(e.save());
+        }
+        self.extra
+            .iter()
+            .find(|e| e.state.id == id && matches!(e.state.kind, WorldEntityKind::Mob(_)))
+            .map(Entity::save_extra)
+    }
+
+    // Keep the live handle, mount relationships and AI state.
+    pub(crate) fn edit_mob(&mut self, id: u64, t: &Tag) -> bool {
+        let Some(pos) = save_state::vector(t, "Pos").filter(|p| save_state::in_world(*p)) else {
+            return false;
+        };
+        let motion = save_state::motion(t);
+        if save_state::vector(t, "Motion") != Some(motion)
+            || !matches!(t.get_list("Rotation"),Some([Tag::Float(y),Tag::Float(p)]) if y.is_finite() && p.is_finite())
+        {
+            return false;
+        }
+        fn update<K: Copy>(e: &mut Entity<K>, t: &Tag, pos: DVec3, motion: DVec3) {
+            e.state.position = pos;
+            e.velocity = motion;
+            e.restore(t);
+        }
+        if let Some(e) = self.list.iter_mut().find(|e| e.state.id == id) {
+            update(e, t, pos, motion);
+        } else if let Some(e) = self.hostiles.iter_mut().find(|e| e.state.id == id) {
+            update(e, t, pos, motion);
+            e.state.charged =
+                e.state.kind == HostileKind::Creeper && t.get_byte("powered") == Some(1);
+        } else if let Some(e) = self.extra.iter_mut().find(|e| e.state.id == id) {
+            update(e, t, pos, motion);
+        } else {
+            return false;
+        }
+        true
+    }
 }
 
 #[cfg(test)]

@@ -307,3 +307,20 @@ fn jars_minecart_push_and_pigman_aggro() {
         assert_eq!(data(&mut s, far, "Anger"), None);
     }
 }
+
+#[test]
+fn shears_wear_out_on_the_last_sheep() {
+    for (id, durability) in [(SHEARS, 384), (16528, 4608)] {
+        let mut sim = Sim::new(flat()).unwrap();
+        sim.inventory.slots[0] = Some(ItemStack::with_meta(id, 1, durability - 1));
+        for x in [5., 7.] {
+            let (sheep, kind) = mob(&mut sim, MobSpecies::Sheep, DVec3::new(x, 4., 5.));
+            assert!(sim.use_actor(sheep, kind));
+            assert_eq!(data(&mut sim, sheep, "Sheared"), Some(Tag::Byte(1)));
+            if x == 5. {
+                assert_eq!(sim.inventory.held().unwrap().meta, durability);
+            }
+        }
+        assert!(sim.inventory.held().is_none());
+    }
+}

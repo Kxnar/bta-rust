@@ -45,6 +45,25 @@ fn nbt_wire_utf8_and_empty_lists() {
         let b = nbt::write_zlib_bytes("list", &t).unwrap();
         assert_eq!(nbt::read_zlib_bytes(&b).unwrap(), ("list".into(), t))
     }
+    // Exercise reusable thread-local zlib compressor across empty, repetitive,
+    // and incompressible pseudo-random payloads.
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    let random: Vec<u8> = (0..96 * 1024)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    for payload in [Vec::new(), vec![0x42; 64 * 1024], random] {
+        let tag = T::ByteArray(payload);
+        let compressed = nbt::write_zlib_bytes("blob", &tag).unwrap();
+        assert_eq!(
+            nbt::read_zlib_bytes(&compressed).unwrap(),
+            ("blob".into(), tag)
+        );
+    }
 }
 /// SAVE-32, SAVE-34, SAVE-35, SCHED-01: dense/sectioned chunk readers, malformed arrays and TicksList.
 #[test]

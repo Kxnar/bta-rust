@@ -1,12 +1,13 @@
 //! Named Binary Tag with BTA's little-endian numeric array payloads.
 use flate2::{
-    Compression,
+    Compress, Compression, FlushCompress, Status,
     read::{GzDecoder, ZlibDecoder},
-    write::{GzEncoder, ZlibEncoder},
+    write::GzEncoder,
 };
 use std::{
+    cell::RefCell,
     collections::BTreeMap,
-    fs::File,
+    fs::{self, File},
     io::{self, BufReader, Read, Write},
     path::Path,
 };
@@ -322,24 +323,47 @@ pub(crate) fn read_compressed(reader: impl Read) -> io::Result<(String, NbtTag)>
     io::copy(&mut reader, &mut io::sink())?;
     Ok(root)
 }
+pub fn read_gzip_bytes(bytes: &[u8]) -> io::Result<(String, NbtTag)> {
+    read_compressed(GzDecoder::new(bytes))
+}
 pub fn read_gzip_file(path: impl AsRef<Path>) -> io::Result<(String, NbtTag)> {
     read_compressed(GzDecoder::new(File::open(path)?))
 }
 pub fn write_gzip_file(path: impl AsRef<Path>, name: &str, t: &NbtTag) -> io::Result<()> {
-    let mut raw = Vec::new();
+    let mut raw = Vec::with_capacity(2048);
     write_named_root(&mut raw, name, t)?;
-    let mut gz = GzEncoder::new(File::create(path)?, Compression::default());
+    let mut gz = GzEncoder::new(Vec::with_capacity(raw.len() / 2 + 64), Compression::fast());
     gz.write_all(&raw)?;
-    gz.finish()?;
-    Ok(())
+    let compressed = gz.finish()?;
+    fs::write(path, compressed)
 }
 pub(crate) fn read_zlib_bytes(b: &[u8]) -> io::Result<(String, NbtTag)> {
     read_compressed(ZlibDecoder::new(b))
 }
+thread_local! {
+    static ZLIB_COMPRESSOR: RefCell<Compress> =
+        RefCell::new(Compress::new(Compression::fast(), true));
+}
 pub(crate) fn compress_zlib_fast(raw: &[u8]) -> io::Result<Vec<u8>> {
-    let mut z = ZlibEncoder::new(Vec::with_capacity(raw.len() / 6 + 64), Compression::fast());
-    z.write_all(raw)?;
-    z.finish()
+    ZLIB_COMPRESSOR.with(|cell| {
+        let mut compress = cell.borrow_mut();
+        compress.reset();
+        let mut out = Vec::with_capacity((raw.len() / 5 + 64).max(256));
+        loop {
+            let consumed = compress.total_in() as usize;
+            if out.capacity() - out.len() < 64 {
+                out.reserve(out.capacity().max(4096));
+            }
+            let status = compress
+                .compress_vec(&raw[consumed..], &mut out, FlushCompress::Finish)
+                .map_err(io::Error::other)?;
+            match status {
+                Status::StreamEnd => return Ok(out),
+                Status::Ok => {}
+                Status::BufError => out.reserve(out.len().max(4096)),
+            }
+        }
+    })
 }
 pub(crate) fn write_zlib_bytes(name: &str, t: &NbtTag) -> io::Result<Vec<u8>> {
     let mut raw = Vec::with_capacity(64 * 1024);

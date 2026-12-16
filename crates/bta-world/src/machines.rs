@@ -1,5 +1,5 @@
 //! Machine inventories use the native slot ordering used by BTA tile NBT.
-use crate::inventory::{ItemStack, consume, ignite_fuel, maximum, put, required, resolve};
+use crate::inventory::{ItemStack, consume, finish_smelt, ignite_fuel, maximum, required, resolve};
 use bta_core::{
     registry::{RecipeDef, RegistryBundle, WeightedOutputSpec},
     rng::JavaRandom,
@@ -44,7 +44,7 @@ impl BlastFurnace {
     }
     pub fn tick(&mut self, reg: &RegistryBundle) {
         self.burn_ticks -= i16::from(self.burn_ticks > 0);
-        let Some(mut item) = self.recipe(reg) else {
+        let Some(item) = self.recipe(reg) else {
             self.cook_ticks = 0;
             return;
         };
@@ -66,8 +66,7 @@ impl BlastFurnace {
             self.cook_ticks = 0;
             consume(&mut self.slots[0], 1);
             consume(&mut self.slots[1], 1);
-            let limit = maximum(reg, item.id);
-            put(&mut self.slots[3], &mut item, limit);
+            finish_smelt(&mut self.slots[3], item);
         }
     }
 }

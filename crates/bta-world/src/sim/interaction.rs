@@ -10,7 +10,7 @@ fn armor_slot(item: ItemStack) -> Option<usize> {
     }
 }
 
-fn is_sword(id: u16) -> bool {
+pub(super) fn is_sword(id: u16) -> bool {
     matches!(id, 16395 | 16396 | 16400 | 16404 | 16411 | 16493)
 }
 
@@ -92,7 +92,14 @@ impl Sim {
         self.target_from(self.player.eye(), self.player.look())
     }
     pub fn target_from(&self, eye: DVec3, look: DVec3) -> Option<RaycastHit> {
-        physics::raycast_selection(&self.world, eye, look, self.player.reach())
+        let sources = self.inventory.held().is_some_and(|stack| stack.id == ALGAE);
+        physics::raycast_selection_with_sources(
+            &self.world,
+            eye,
+            look,
+            self.player.reach(),
+            sources,
+        )
     }
 
     pub fn pick_target(&self) -> Option<RaycastHit> {
@@ -591,29 +598,17 @@ impl Sim {
     /// sneaking spawns the wand's `monster` entity (a pig by default) half a
     /// block out from the clicked face, and the wand stays held.
     pub(super) fn use_spawner_wand(&mut self, hit: RaycastHit) -> bool {
-        use crate::entities::WorldEntityKind;
         let Some(stack) = self.inventory.held() else {
             return false;
         };
-        if stack.id != 16536 || !self.player.creative() || self.player.crouched {
+        if stack.id != SPAWNER_WAND || !self.player.creative() || self.player.crouched {
             return false;
         }
-        let key = match stack.data.get().get("monster") {
-            Some(bta_core::nbt::NbtTag::String(id)) if !id.is_empty() => id.clone(),
-            _ => "Pig".to_owned(),
-        };
-        // Entity ids may be stored in the legacy dispatcher spelling ("Pig").
-        let kind = WorldEntityKind::from_key(&crate::containers::spawner_mob_id(&key));
-        if let Some(kind) = kind {
-            let (nx, ny, nz) = hit.face.normal();
-            let at = DVec3::new(
-                f64::from(hit.pos.x) + 0.5 + f64::from(nx) * 0.5,
-                f64::from(hit.pos.y) + 0.5 + f64::from(ny) * 0.5,
-                f64::from(hit.pos.z) + 0.5 + f64::from(nz) * 0.5,
-            );
-            let id = self.entities.spawn_extended(kind, at, DVec3::ZERO);
-            self.entities.spawn_init(&self.world, id);
-        }
+        let center = effects::center(hit.pos);
+        self.spawn_from_wand(
+            stack,
+            center.lerp(effects::center(hit.pos.offset(hit.face)), 0.5),
+        );
         true
     }
     /// `farm_use` plus STAT-21: `Item.onUseOnBlock` returning true counts a use.
@@ -1073,6 +1068,14 @@ impl Sim {
                 return true;
             }
             match id {
+                PUMPKIN if self.inventory.held().is_some_and(|s| is_sword(s.id)) => {
+                    // Carving uses the horizontal heading as the placement side.
+                    let heading = self.placement_directions(hit.face).heading;
+                    let facing = self.placement_directions(heading).horizontal.opposite();
+                    self.damage_held(1);
+                    self.world.set_block(p, PUMPKIN_CARVED_IDLE, facing as u8);
+                    return true;
+                }
                 _ if self.open_tile_entity(p) => return true,
                 REPEATER_IDLE | REPEATER_ACTIVE => {
                     self.world
@@ -1090,7 +1093,8 @@ impl Sim {
             }
             return false;
         }
-        if self.use_spawner_wand(hit)
+        if self.request_nbt(nbt_editor::Target::Tile(p))
+            || self.use_spawner_wand(hit)
             || self.paint_block(p)
             || self.vehicle_item(p, hit.face)
             || self.counted_farm_use(p, hit.face, events)
@@ -1101,12 +1105,6 @@ impl Sim {
         let Some(stack) = self.inventory.held() else {
             return false;
         };
-        if stack.id == SPAWNER_WAND && self.player.creative() && !self.player.crouched {
-            // ItemWandSpawner centers the spawn on the clicked face.
-            let center = effects::center(p);
-            self.spawn_from_wand(stack, center.lerp(effects::center(p.offset(hit.face)), 0.5));
-            return true;
-        }
         if id == 712 && self.mark_map_flag(p, stack) {
             return true;
         }
@@ -1234,12 +1232,18 @@ impl Sim {
     pub(super) fn can_place_at(&self, q: BlockPos, id: u16, face: Direction) -> bool {
         self.can_place_inside(q)
             && match id {
+                522 | 523 | 525 => false,
+                591 | 593 | 595 | 597 | 599 => {
+                    self.world.block(q.offset(Direction::Down)) == id - 1
+                }
+                690 | 691 => self.world.block(q.offset(Direction::Down)) == 700,
                 510..=512 | 540..=542 | OVERLAY_PEBBLES => self.full_support_below(q),
                 REDSTONE_WIRE => self.center_supported(q, Direction::Down),
                 id if redstone::plate(id) => self.center_supported(q, face.opposite()),
                 310..=323 | 330..=335 | MUSHROOM_BROWN | MUSHROOM_RED => self.flower_soil(id, q),
                 SUGARCANE => self.cane_can_stay(q),
                 CACTUS => self.cactus_can_stay(q),
+                ALGAE => self.world.block(q) == AIR && self.algae_support(q),
                 874 => self.jar_has_support(q),
                 id if block_props::statue_bottom(id) == Some(true) => {
                     self.can_place_inside(q.offset(Direction::Up))
@@ -1295,15 +1299,29 @@ impl Sim {
         if self.place_layer_item(hit, stack, id, hit_y, events) {
             return;
         }
-        if (590..=599).contains(&id) {
-            id &= !1;
-        }
+        // Raw block IDs can also be obtained with /give. Only dedicated
+        // door, bed and statue items place and orient a pair of blocks.
+        let paired_item = stack.id >= 16384;
         let data = stack.meta as u8;
-        let q = if self.world.block(p) != id && self.can_place_inside(p) {
+        let q = if id == ALGAE {
+            p.offset(Direction::Up)
+        } else if self.world.block(p) != id && self.can_place_inside(p) {
             p
         } else {
             p.offset(hit.face)
         };
+        if id == 852 && !redstone::powered(&self.world, q) {
+            id = 853;
+        }
+        if id == 825 {
+            if let Some(pos) = self.place_rubyglass(q, hit.face) {
+                if !self.player.creative() {
+                    self.inventory.take_one();
+                }
+                events.push(SimEvent::BlockPlaced { pos, id });
+            }
+            return;
+        }
         if block_props::is_slab(id)
             && let Some(target) = [p, q].into_iter().find(|&pos| {
                 let meta = self.world.meta(pos);
@@ -1317,6 +1335,7 @@ impl Sim {
             if !self.placement_blocked(target, id, data | 1)
                 && self.world.set_block(target, id, data | 1)
             {
+                self.item_used(stack.id);
                 if !self.player.creative() {
                     self.inventory.take_one();
                 }
@@ -1359,7 +1378,7 @@ impl Sim {
             redstone::MATCHER | redstone::MATCHER_ACTIVE => axis_meta(dirs.facing),
             90 | 91 => (data & !3) | ((rotation + 2) & 3),
             WORKBENCH => dirs.horizontal.opposite() as u8,
-            261 | 500 | ACTIVATOR | DISPENSER | 790..=793 => dirs.facing.opposite() as u8,
+            261 | 500 | 501 | ACTIVATOR | DISPENSER | 790..=793 => dirs.facing.opposite() as u8,
             520 | 521 | 524 => {
                 dirs.facing.opposite() as u8
                     | match id {
@@ -1415,7 +1434,7 @@ impl Sim {
                 };
                 (data & 0xf0) | side
             }
-            590..=599 => {
+            590..=599 if paired_item => {
                 let left = Direction::HORIZONTAL[((rotation + 1) % 4) as usize];
                 let right = left.opposite();
                 let support = |dir| {
@@ -1441,14 +1460,11 @@ impl Sim {
                 } else {
                     facing
                 };
-                hinge
-                    | if id == 594 {
-                        (15 - (data & 15)) << 4
-                    } else {
-                        0
-                    }
+                // ItemDoor writes the inverted dye nibble on every material,
+                // including unpainted doors. Activators use the same encoding.
+                hinge | ((15 - (data & 15)) << 4)
             }
-            id if block_props::statue_bottom(id) == Some(true) => {
+            id if paired_item && block_props::statue_bottom(id) == Some(true) => {
                 if self.placement_rotation.is_some() {
                     (PlacementDirections::rotation(dirs.heading) * 4 + 8) & 15
                 } else {
@@ -1456,7 +1472,7 @@ impl Sim {
                         as u8
                 }
             }
-            610 => PlacementDirections::rotation(dirs.heading),
+            610 if paired_item => PlacementDirections::rotation(dirs.heading),
             512 => rotation & 1,
             550 => {
                 let direction = if self.placement_rotation.is_some() {
@@ -1469,7 +1485,7 @@ impl Sim {
             REPEATER_IDLE | REPEATER_ACTIVE => (rotation + 2) & 3,
             290..=300 => 1,
             310..=323 | MUSHROOM_BROWN | MUSHROOM_RED => 128,
-            330..=335 => data | 128,
+            330..=335 | 1030 | 1031 | 1060 | 1061 => data | 128,
             id if redstone::plate(id) => (hit.face.opposite() as u8) << 1 | data & 0xf0,
             680..=683 => rotation | (data & 0xf0),
             660..=663 | 670..=671 => dirs.horizontal.opposite() as u8,
@@ -1486,7 +1502,7 @@ impl Sim {
         if self.placement_blocked(q, id, meta) {
             return;
         }
-        if (590..=599).contains(&id) {
+        if paired_item && (590..=599).contains(&id) {
             let up = q.offset(Direction::Up);
             if !self.world.contains(up)
                 || !self.world.blocks.is_replaceable(self.world.block(up))
@@ -1500,7 +1516,7 @@ impl Sim {
             }
             self.world.set_block(up, id + 1, meta);
         }
-        if id == 610 {
+        if paired_item && id == 610 {
             let h = q.offset(redstone::repeater_input(meta));
             if !self.world.contains(h)
                 || !self.world.blocks.is_replaceable(self.world.block(h))
@@ -1511,7 +1527,7 @@ impl Sim {
             self.world.set_block(h, id, meta | 8);
         }
         if self.world.set_block(q, id, meta) {
-            if block_props::statue_bottom(id) == Some(true) {
+            if paired_item && block_props::statue_bottom(id) == Some(true) {
                 self.world.set_block(q.offset(Direction::Up), id + 1, meta);
             }
             self.world.apply_item_tile_data(q, stack);

@@ -79,6 +79,7 @@ impl LiveApp {
                 | Screen::RenameWorld(_)
                 | Screen::LabelEditor
                 | Screen::WandMobPicker
+                | Screen::NbtEditor
                 | Screen::SignEdit
                 | Screen::Create
                 | Screen::Console

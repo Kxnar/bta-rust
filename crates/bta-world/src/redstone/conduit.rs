@@ -1,5 +1,42 @@
-//! Face editing and placement from BlockLogicConduit.
+//! Signal strength, face editing and placement from BlockLogicConduit.
 use super::*;
+
+/// BlockLogicConduit.getAndConvertNeighborSignal. Only mutually open
+/// ports conduct. Dust and conduits lose one level at each hop.
+pub(crate) fn input(w: &World, p: BlockPos, m: u8) -> u8 {
+    let open = conduit_open(m);
+    Direction::ALL
+        .into_iter()
+        .filter(|&d| open & (1 << d as u8) != 0)
+        .map(|d| {
+            let q = p.offset(d);
+            match w.block(q) {
+                REDSTONE_WIRE => (w.meta(q) & 15).saturating_sub(1),
+                CONDUIT if wire_connects(CONDUIT, d, w.meta(q)) => {
+                    conduit_power(w.meta(q)).saturating_sub(1)
+                }
+                CONDUIT => 0,
+                _ if signal(w, q, d, false) => 15,
+                _ => 0,
+            }
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+pub(super) fn updated_data(w: &World, p: BlockPos) -> u8 {
+    let m = w.meta(p);
+    if conduit_open(m) == 0 {
+        return m;
+    }
+    let power = input(w, p, m);
+    if m & 15 == 0 {
+        // A single port stores its side and a powered bit instead of a level.
+        (m & 127) | (u8::from(power != 0) << 7)
+    } else {
+        (m & 15) | power << 4
+    }
+}
 
 fn cap(side: Direction) -> u8 {
     (side as u8 + 1) << 4

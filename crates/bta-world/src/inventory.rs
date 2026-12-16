@@ -152,7 +152,7 @@ pub(crate) fn required(
     ingredient: &RecipeIngredient,
     item: ItemStack,
 ) -> Option<u16> {
-    let amount = |s: &ItemStackSpec| {
+    let amount = |s: &ItemStackSpec, item: ItemStack| {
         let stack = resolve(reg, s)?;
         (stack.id == item.id
             && (stack.meta < 0 || stack.meta == item.meta)
@@ -161,12 +161,21 @@ pub(crate) fn required(
             .then_some(stack.count)
     };
     if let Some(s) = &ingredient.stack {
-        return amount(s);
+        return amount(s, item);
+    }
+    let group = ingredient.group.as_ref()?.trim_start_matches('#');
+    let mut item = item;
+    if let Some(state) = group.strip_suffix("_buckets") {
+        let (content, _) = item.bucket_contents()?;
+        if content.key() != state {
+            return None;
+        }
+        item.meta = 0;
     }
     reg.item_groups
-        .get(ingredient.group.as_ref()?.trim_start_matches('#'))?
+        .get(group)?
         .iter()
-        .find_map(amount)
+        .find_map(|s| amount(s, item))
 }
 pub(crate) fn maximum(reg: &RegistryBundle, id: u16) -> u16 {
     reg.items
@@ -178,11 +187,26 @@ pub(crate) fn default_maximum(id: u16) -> u16 {
     match id {
         crate::ids::FOOD_CAKE
         | crate::ids::FOOD_PUMPKIN_PIE
+        | crate::ids::FISHING_ROD
+        | crate::ids::SPAWNER_WAND
+        | 16456 | 16470 | 16471 // Minecarts
+        | 16483 // Bed
+        | 16518 | 16526 // Label and flag
+        | 18384..=18395 // Records
+        | 16457 // Saddle
+        | 16461 // Boat
         | crate::ids::PAINTBRUSH
+        | crate::ids::TOOL_BOW
+        | crate::ids::ICE_SKATES
+        | 16387
+        | 16529
+        | 16556..=16561
         | crate::ids::QUIVER
         | crate::ids::QUIVER_GOLD
         | crate::ids::HANDCANNON_LOADED
         | crate::ids::HANDCANNON_UNLOADED => 1,
+        _ if mining_tool(id).is_some() || armor_properties(id).is_some() => 1,
+        16472 | 16505 => 16, // Chicken eggs and explosive charges
         _ => food_properties(id).map_or(64, |v| v.2),
     }
 }
@@ -262,7 +286,7 @@ impl Inventory {
         let Some(r) = reg.recipes.iter().find(|r| r.name == name) else {
             return false;
         };
-        let Some(output) = r.output.as_ref().and_then(|s| resolve(reg, s)) else {
+        let Some(output) = craft_output(reg, r) else {
             return false;
         };
         let Some(mut inputs) = ingredients(r) else {
@@ -274,17 +298,70 @@ impl Inventory {
             self.slots
                 .iter()
                 .flatten()
-                .filter(|s| required(reg, ing, **s).is_some())
+                .filter(|s| craft_amount(reg, r, ing, **s).is_some())
                 .count()
         });
         let mut next = self.clone();
-        if !allocate(reg, &inputs, &mut next.slots, false, 0) || next.insert(output, reg) > 0 {
+        if !allocate(reg, r, &inputs, &mut next.slots, false, 0) || next.insert(output, reg) > 0 {
             return false;
         }
         *self = next;
         true
     }
 }
+/// The exporter flattens the original bucket State, Charges and consumeContainers tags.
+pub fn bucket_transform(r: &RecipeDef) -> Option<(&'static str, std::ops::RangeInclusive<u8>, u8)> {
+    match r.name.as_str() {
+        "minecraft:workbench/icecream_bucket_iron_from_milk"
+        | "minecraft:workbench/icecream_bucket_steel_from_milk" => {
+            Some(("minecraft:milk", 1..=3, 1))
+        }
+        "minecraft:workbench/icecream_bucket_steel_upgrade_1_to_2" => {
+            Some(("minecraft:icecream", 1..=1, 2))
+        }
+        "minecraft:workbench/icecream_bucket_steel_upgrade_2_to_3" => {
+            Some(("minecraft:icecream", 2..=2, 3))
+        }
+        _ => None,
+    }
+}
+
+fn craft_output(reg: &RegistryBundle, r: &RecipeDef) -> Option<ItemStack> {
+    let output = resolve(reg, r.output.as_ref()?)?;
+    match bucket_transform(r) {
+        Some((_, _, charges)) => output.filled_bucket("minecraft:icecream", charges),
+        None => Some(output),
+    }
+}
+
+fn craft_amount(
+    reg: &RegistryBundle,
+    r: &RecipeDef,
+    ing: &RecipeIngredient,
+    mut item: ItemStack,
+) -> Option<u16> {
+    if item.bucket_capacity() != 0
+        && let Some((state, range, _)) = bucket_transform(r)
+    {
+        let (content, charges) = item.bucket_contents()?;
+        if state != content.key() || !range.contains(&charges) {
+            return None;
+        }
+        item.meta = 0;
+    }
+    required(reg, ing, item)
+}
+
+fn use_ingredient(r: &RecipeDef, slot: &mut Option<ItemStack>, amount: u16) {
+    if let Some(rest) = slot.and_then(ItemStack::bucket_crafting_remainder)
+        && bucket_transform(r).is_none()
+    {
+        *slot = Some(rest);
+    } else {
+        consume(slot, amount);
+    }
+}
+
 fn ingredients(r: &RecipeDef) -> Option<Vec<&RecipeIngredient>> {
     let kind = r.recipe_type.rsplit('/').next()?;
     let inputs = match kind {
@@ -303,6 +380,7 @@ fn ingredients(r: &RecipeDef) -> Option<Vec<&RecipeIngredient>> {
 /// Backtrack on group ingredients so an exact ingredient can claim its only matching slot.
 fn allocate(
     reg: &RegistryBundle,
+    r: &RecipeDef,
     inputs: &[&RecipeIngredient],
     slots: &mut [Option<ItemStack>],
     distinct: bool,
@@ -312,34 +390,108 @@ fn allocate(
         return true;
     };
     for i in 0..slots.len() {
-        if distinct && used & (1 << i) != 0 {
+        if used & (1 << i) != 0 && (distinct || slots[i].is_some_and(|s| s.bucket_capacity() != 0))
+        {
             continue;
         }
         let Some(item) = slots[i] else { continue };
-        let Some(n) = required(reg, first, item) else {
+        let Some(n) = craft_amount(reg, r, first, item) else {
             continue;
         };
-        consume(&mut slots[i], n);
-        if allocate(reg, rest, slots, distinct, used | 1 << i) {
+        use_ingredient(r, &mut slots[i], n);
+        if allocate(reg, r, rest, slots, distinct, used | 1 << i) {
             return true;
         }
         slots[i] = Some(item);
     }
     false
 }
+
+pub fn is_label_recipe(kind: &str) -> bool {
+    matches!(
+        kind,
+        "procedural:RecipeEntryLabel" | "procedural:RecipeEntryLabelDye"
+    )
+}
+
+/// RecipeEntryLabel and RecipeEntryLabelDye have no static inputs or output.
+/// A colored label names the dye itself instead of being recolored.
+pub fn craft_label(kind: &str, grid: &mut [Option<ItemStack>; 9]) -> Option<ItemStack> {
+    use bta_core::nbt::NbtTag as Tag;
+    const LABEL: u16 = 16518;
+    let mut slots = grid
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| s.map(|s| (i, s)));
+    let (first, second) = (slots.next()?, slots.next()?);
+    let ((i, label), (j, target)) = match (first.1.id, second.1.id) {
+        (LABEL, LABEL) => return None,
+        (LABEL, _) => (first, second),
+        (_, LABEL) => (second, first),
+        _ => return None,
+    };
+    if slots.next().is_some() || label.count == 0 || target.count == 0 {
+        return None;
+    }
+    let tags = label.data.get();
+    let Tag::String(name) = tags.get("name")? else {
+        return None;
+    };
+    if tags.get("overrideName") != Some(&Tag::Byte(1)) || name.is_empty() {
+        return None;
+    }
+    let color =
+        |data: &bta_core::nbt::Compound| match (data.get("overrideColor"), data.get("color")) {
+            (Some(Tag::Byte(1)), Some(Tag::Byte(c))) => Some(*c),
+            _ => None,
+        };
+    let dyeing = target.id == crate::ids::DYE && color(&tags).is_none();
+    let mut out = match (kind, dyeing) {
+        ("procedural:RecipeEntryLabelDye", true) => label,
+        ("procedural:RecipeEntryLabel", false) => target,
+        _ => return None,
+    };
+    let mut data = (*out.data.get()).clone();
+    if dyeing {
+        data.insert("overrideColor".into(), Tag::Byte(1));
+        data.insert("color".into(), Tag::Byte(15 - (target.meta & 15) as i8));
+        consume(&mut grid[i], 1);
+    } else {
+        if data.get("overrideName") == Some(&Tag::Byte(1))
+            && data.get("name") == tags.get("name")
+            && color(&data) == color(&tags)
+        {
+            return None;
+        }
+        data.insert("overrideName".into(), Tag::Byte(1));
+        data.insert("name".into(), Tag::String(name.clone()));
+        if let Some(c) = color(&tags) {
+            data.insert("overrideColor".into(), Tag::Byte(1));
+            data.insert("color".into(), Tag::Byte(c));
+        }
+    }
+    consume(&mut grid[j], 1);
+    out.count = 1;
+    out.data = crate::ItemData::intern(data);
+    Some(out)
+}
+
 pub(crate) fn craft_grid(
     reg: &RegistryBundle,
     r: &RecipeDef,
     grid: &mut [Option<ItemStack>; 9],
 ) -> Option<ItemStack> {
-    let output = resolve(reg, r.output.as_ref()?)?;
+    if is_label_recipe(&r.recipe_type) {
+        return craft_label(&r.recipe_type, grid);
+    }
+    let output = craft_output(reg, r)?;
     let inputs = ingredients(r)?;
     if grid.iter().flatten().count() != inputs.len() {
         return None;
     }
     if r.recipe_type.ends_with("shapeless") {
         let mut next = *grid;
-        if !allocate(reg, &inputs, &mut next, true, 0) {
+        if !allocate(reg, r, &inputs, &mut next, true, 0) {
             return None;
         }
         *grid = next;
@@ -362,8 +514,8 @@ pub(crate) fn craft_grid(
                         }
                         let ix = dx + if mirror { width - 1 - x } else { x } + 3 * (y + dy);
                         let ing = r.symbols.get(&symbol.to_string())?;
-                        if let Some(n) = next[ix].and_then(|i| required(reg, ing, i)) {
-                            consume(&mut next[ix], n);
+                        if let Some(n) = next[ix].and_then(|i| craft_amount(reg, r, ing, i)) {
+                            use_ingredient(r, &mut next[ix], n);
                         } else {
                             matched = false;
                             break;
@@ -426,10 +578,19 @@ impl Furnace {
         self.cook_ticks = self.cook_ticks.wrapping_add(1);
         if self.cook_ticks == 200 {
             consume(&mut self.input, n);
-            let mut item = out;
-            put(&mut self.output, &mut item, maximum(reg, out.id));
+            finish_smelt(&mut self.output, out);
             self.cook_ticks = 0;
         }
+    }
+}
+
+/// Both furnaces check isItemEqual (id and metadata) before cooking. Java
+/// increments the existing stack in place, preserving its custom Data.
+pub(crate) fn finish_smelt(slot: &mut Option<ItemStack>, result: ItemStack) {
+    if let Some(stored) = slot {
+        stored.count += result.count;
+    } else {
+        *slot = Some(result);
     }
 }
 
@@ -509,10 +670,42 @@ pub(crate) fn fallback_registry() -> RegistryBundle {
         props.fuel_ticks = ticks;
         props.attack_damage = 1;
     }
-    for (id, damage) in [(TOOL_BOW, 384), (HANDCANNON_LOADED, 100)] {
+    for (id, damage) in [
+        (TOOL_BOW, 384),
+        (HANDCANNON_LOADED, 100),
+        (HANDCANNON_UNLOADED, 100),
+        (16387, 192),  // Iron fire striker
+        (16529, 4608), // Steel fire striker
+    ] {
         let props = r.item_properties.entry(id).or_default();
         props.max_damage = damage;
         props.attack_damage = 1;
+    }
+    r.item_properties.entry(TOOL_BOW).or_default().fuel_ticks = 300;
+    // ItemTool and ItemToolSword use different damage formulas. Diamond
+    // overrides its material damage to four while retaining mining level three.
+    for id in TOOL_SHOVEL_IRON..=16528 {
+        let Some(tool) = mining_tool(id) else {
+            continue;
+        };
+        let props = r.item_properties.entry(id).or_default();
+        props.max_damage = i32::from(tool.durability);
+        props.mining_speed = tool.efficiency;
+        let bonus = if matches!(id, 16404..=TOOL_AXE_DIAMOND | 16421) {
+            4
+        } else {
+            tool.level
+        };
+        props.attack_damage = match tool.kind {
+            ToolKind::Sword => 4 + 2 * bonus,
+            ToolKind::Axe | ToolKind::Hoe => 3 + bonus,
+            ToolKind::Pickaxe => 2 + bonus,
+            ToolKind::Shovel => 1 + bonus,
+            ToolKind::Shears => 1,
+        };
+        if tool.level == 0 {
+            props.fuel_ticks = 500;
+        }
     }
     let stack = |key: &str, amount| ItemStackSpec {
         id: format!("minecraft:block/{key}"),
@@ -777,7 +970,7 @@ pub(crate) struct ToolWear {
 }
 fn fallback_harvestable(block: u16, tool: Option<Tool>) -> bool {
     use crate::block_props::effective_tool;
-    if matches!(block, 190..=192 | 500..=501 | 870..=873 | 920..=923) {
+    if matches!(block, 190..=192 | 500..=501 | 825 | 870..=873 | 920..=923) {
         return true;
     }
     if matches!(block, 720 | 723 | 740..=741) {
@@ -788,8 +981,9 @@ fn fallback_harvestable(block: u16, tool: Option<Tool>) -> bool {
     }
     let level = match block {
         crate::ids::OBSIDIAN => 3,
-        360..=363 | 380..=383 => 1,
-        370..=373 | 390..=393 | 400..=403 | 410..=413 => 2,
+        // ItemToolPickaxe.miningLevels omits permafrost ore variants in 8.0.1.
+        360..=363 | 380..=383 | 431 | 433 => 1,
+        370..=373 | 390..=393 | 400..=403 | 410..=413 | 420..=422 | 432 | 434..=435 | 437 => 2,
         _ => 0,
     };
     tool.is_some_and(|t| t.kind == ToolKind::Pickaxe && t.level >= level)
@@ -945,6 +1139,15 @@ pub(crate) fn harvest_drop(
 ) -> Option<ItemStack> {
     use crate::ids::*;
     let props = MiningProperties::for_block(reg, block, held);
+    // BlockLogicGrowthRubyglass.onHarvest overrides the generic plant material.
+    if block == 825
+        && !props.silk_touch
+        && !held
+            .and_then(|s| mining_tool(s.id))
+            .is_some_and(|tool| matches!(tool.kind, ToolKind::Pickaxe | ToolKind::Shears))
+    {
+        return None;
+    }
     if !props.harvestable
         && !props.silk_touch
         && !matches!(block, 631..=632 | BLOCK_SNOW | 820 | 850..=853)
@@ -965,11 +1168,7 @@ pub(crate) fn world_break_drops(
         return boulder_drops(block, rng);
     }
     let drop = match block {
-        DEADBUSH => {
-            let count = rng.next_int_bounded(3) as u16;
-            (count > 0).then(|| ItemStack::new(16408, count))
-        }
-        AIR | 323..=324 | LAYER_SNOW | 830..=831 => None,
+        AIR | LAYER_SNOW | 830..=831 => None,
         472 => Some(ItemStack::with_meta(
             block_item(reg, block),
             1,
@@ -1028,7 +1227,14 @@ pub(crate) fn block_drop(
     let id = match block {
         FIRE | FIRE_COLD | FIRE_SULFURIC => return None,
         SUGARCANE => SUGARCANE_ITEM,
-        TALLGRASS | TALLGRASS_FERN => {
+        DEADBUSH if !silk_touch => {
+            count = rng.next_int_bounded(3) as u16;
+            if count == 0 {
+                return None;
+            }
+            16408 // stick
+        }
+        TALLGRASS | TALLGRASS_FERN | SPINIFEX | ALGAE => {
             if !silk_touch {
                 return None;
             }
@@ -1074,7 +1280,7 @@ pub(crate) fn block_drop(
         TROMMEL_ACTIVE => TROMMEL_IDLE,
         680..=681 => CHEST_PLANKS_OAK,
         690 => {
-            count = if data == 7 && !silk_touch {
+            count = if data == 7 {
                 1 + rng.next_int_bounded(3) as u16
             } else {
                 1

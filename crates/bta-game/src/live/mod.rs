@@ -35,7 +35,7 @@ use anyhow::{Context, Result};
 use bta_assets::PreparedAssets;
 use bta_audio::{AudioEngine, MusicDirector};
 use bta_render::{BtaRenderer, FrameStats, RendererConfig, UiDrawList};
-use session::{OpenRequest, Session};
+use session::{ClosingSession, OpenRequest, Session};
 use std::{
     collections::{HashMap, HashSet},
     path::PathBuf,
@@ -106,6 +106,7 @@ struct LiveApp {
     last_extra: Option<app::SampledEffects>,
     start: Option<StartMode>,
     session: Option<Session>,
+    closing_sessions: Vec<ClosingSession>,
     pending_open: Option<(OpenRequest, bool)>,
     gui: GuiState,
     input: UiInput,
@@ -202,6 +203,7 @@ impl LiveApp {
             last_extra: None,
             start: Some(start),
             session: None,
+            closing_sessions: Vec::new(),
             pending_open: None,
             gui,
             input: UiInput::default(),
@@ -381,8 +383,7 @@ impl ApplicationHandler for LiveApp {
         match event {
             WindowEvent::CloseRequested => {
                 tracing::info!("window close requested");
-                let _ = self.save_session();
-                el.exit();
+                self.exit_app(el);
             }
             WindowEvent::Resized(size) => {
                 tracing::debug!(width = size.width, height = size.height, "window resized");
@@ -417,6 +418,7 @@ impl ApplicationHandler for LiveApp {
                                 | Screen::LabelEditor
                                 | Screen::Guidebook
                                 | Screen::WandMobPicker
+                                | Screen::NbtEditor
                         )
                     ) || self.gui.world_type_search()
                         || (self.gui.top() == Some(&Screen::Inventory)
@@ -481,9 +483,8 @@ impl ApplicationHandler for LiveApp {
             WindowEvent::RedrawRequested => {
                 if let Err(e) = self.frame(el) {
                     tracing::error!(skipped = self.frame_errors, "fatal frame error: {e:#}");
-                    let _ = self.save_session();
                     self.fatal = Some(e);
-                    el.exit();
+                    self.exit_app(el);
                 }
             }
             _ => {}
@@ -512,8 +513,16 @@ impl ApplicationHandler for LiveApp {
     }
 
     fn exiting(&mut self, _: &ActiveEventLoop) {
-        // Drop GPU resources before the window goes away.
+        // Drop GPU resources before the window goes away, then wait for any
+        // background world close saves to complete cleanly.
         self.renderer = None;
+        self.wait_all_closing();
+    }
+}
+
+impl Drop for LiveApp {
+    fn drop(&mut self) {
+        self.wait_all_closing();
     }
 }
 
