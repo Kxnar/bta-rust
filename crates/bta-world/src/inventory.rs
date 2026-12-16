@@ -189,6 +189,10 @@ pub(crate) fn default_maximum(id: u16) -> u16 {
         | crate::ids::FOOD_PUMPKIN_PIE
         | crate::ids::FISHING_ROD
         | crate::ids::SPAWNER_WAND
+        | 16456 | 16470 | 16471 // Minecarts
+        | 16483 // Bed
+        | 16518 | 16526 // Label and flag
+        | 18384..=18395 // Records
         | 16457 // Saddle
         | 16461 // Boat
         | crate::ids::PAINTBRUSH
@@ -202,7 +206,7 @@ pub(crate) fn default_maximum(id: u16) -> u16 {
         | crate::ids::HANDCANNON_LOADED
         | crate::ids::HANDCANNON_UNLOADED => 1,
         _ if mining_tool(id).is_some() || armor_properties(id).is_some() => 1,
-        16472 => 16, // Chicken egg
+        16472 | 16505 => 16, // Chicken eggs and explosive charges
         _ => food_properties(id).map_or(64, |v| v.2),
     }
 }

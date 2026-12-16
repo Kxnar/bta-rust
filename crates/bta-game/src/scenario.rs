@@ -114,6 +114,8 @@ pub(crate) enum ScenarioStep {
     },
     /// One tick carrying a single command and otherwise idle input.
     Command(InputCommand),
+    /// Run a simulation command in the private world and check its reply.
+    GameCommand { line: String, expect: String },
     /// Press a physical hotbar digit using the live keyboard mapping.
     KeyPress(String),
     /// Renderer hook; in sim-only mode a state checkpoint is recorded instead.
@@ -401,6 +403,7 @@ fn step_kind(step: &ScenarioStep) -> &'static str {
     match step {
         ScenarioStep::Tick { .. } => "tick",
         ScenarioStep::Command(_) => "command",
+        ScenarioStep::GameCommand { .. } => "game_command",
         ScenarioStep::KeyPress(_) => "key_press",
         ScenarioStep::Screenshot { .. } => "screenshot",
         ScenarioStep::Assert(_) => "assert",
@@ -507,6 +510,13 @@ pub(crate) fn run_scenario(
                         ..Default::default()
                     },
                 )?;
+            }
+            ScenarioStep::GameCommand { line, expect } => {
+                let reply = sim.execute_command(line);
+                ensure!(
+                    reply.as_slice() == [expect.as_str()],
+                    "step {index}: {line:?} returned {reply:?}, expected {expect:?}"
+                );
             }
             ScenarioStep::Command(cmd) => {
                 let held = InputFrame {

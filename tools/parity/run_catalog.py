@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exercise every creative block ID through the prepared game's placement controls."""
+"""Exercise creative placement and inventory persistence in the prepared game."""
 
 import argparse
 import json
@@ -24,12 +24,16 @@ def scenario():
     def check(pos, block):
         return {"assert": {"block_at": {"pos": pos, "block_id": block}}}
 
-    steps = []
+    def command(line, expect):
+        return {"game_command": {"line": line, "expect": expect}}
+
+    # Keep wandering animals out of the ray and placement volume.
+    steps = [command("/gamerule doMobSpawning false", "Set game rule doMobSpawning to false")]
     for index, block in enumerate(ids):
         x, z = index % 19 * 4, index // 19 * 4
-        # Ladder and Cactus require side support and suitable soil respectively.
+        # Ladders, algae and cacti require a wall, water and suitable soil.
         # A Motion Sensor faces its placer and immediately detects them.
-        expected = {70: 0, 750: 0, 500: 501}.get(block, block)
+        expected = {70: 0, 324: 0, 500: 501, 750: 0}.get(block, block)
         steps.extend([
             {"command": {"teleport": [x + .5, 7, z + .5]}},
             {"command": {"pick_creative": block}},
@@ -46,6 +50,7 @@ def scenario():
     for x, support, block, pitch, target in [
         (0, 1, 70, 30, [0, 7, 81]),
         (4, 250, 750, 15, [4, 8, 82]),
+        (8, 271, 324, 15, [8, 8, 82]),
     ]:
         steps.extend([
             {"command": {"teleport": [x + .5, 7, 80.5]}},
@@ -57,6 +62,22 @@ def scenario():
             check(target, block),
         ])
     steps.extend(["save_and_reopen", {"command": {"teleport": [.5, 7, .5]}}, check([0, 7, 2], 1)])
+    # Include technical IDs and items absent from Creative. Air is a sentinel
+    # and the give command rejects it. Check a full inventory after each reload.
+    items = [item for item in reg["items"] if item["id"]]
+    if len(items) != 646:
+        raise ValueError(f"Expected 646 non-air item IDs, found {len(items)}")
+    for start in range(0, len(items), 36):
+        batch = items[start:start + 36]
+        steps.append(command("/clear", "Inventory cleared"))
+        for item in batch:
+            count = item["max_stack_size"]
+            steps.append(command(f"/give {item['namespace_id']} {count}", f"Added {count} items"))
+        steps.append("save_and_reopen")
+        for item in batch:
+            steps.append({"assert": {"inventory_contains": {
+                "item_id": item["id"], "min_count": item["max_stack_size"],
+            }}})
     return {
         "name": "creative_catalog_placement",
         "world": {"kind": "flat", "seed": 2},

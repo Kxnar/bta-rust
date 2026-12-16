@@ -22,6 +22,7 @@ fn live_catalog_pick_and_stack() {
     let mut blocks = std::collections::BTreeSet::new();
     let mut items = std::collections::BTreeSet::new();
     let mut notes = std::collections::BTreeSet::new();
+    let fallback = RegistryBundle::default();
     let mut failures = Vec::new();
     for line in std::str::from_utf8(&rows).unwrap().lines() {
         let fields: Vec<_> = line.split_whitespace().collect();
@@ -72,6 +73,11 @@ fn live_catalog_pick_and_stack() {
             "I" => {
                 assert!(items.insert(id));
                 let limit: u16 = fields[2].parse().unwrap();
+                assert_eq!(
+                    ItemStack::new(id, 1).max_stack_size(&fallback),
+                    limit,
+                    "fallback {line}"
+                );
                 let mut inventory = Inventory::default();
                 assert_eq!(inventory.insert(ItemStack::new(id, limit + 1), &reg), 0);
                 assert_eq!(
