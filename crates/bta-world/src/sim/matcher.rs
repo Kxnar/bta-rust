@@ -26,17 +26,13 @@ fn data_mask(id: u16) -> Option<u8> {
         | 140..=159
         | 270..=273
         | 530
-        | 540..=542
         | 570..=574
-        | 682
-        | 683
         | 700
         | 722
         | 723
         | 780
         | 805..=807
         | 823
-        | 824
         | 840
         | 841
         | 874
@@ -103,6 +99,18 @@ impl Sim {
             return false;
         }
         match a {
+            // Rail direction and the left/right half of a double chest are immaterial.
+            540..=542 => {
+                let mask = if a == 540 { 15 } else { 7 };
+                let shape = |m: u8| match m & mask {
+                    0..=1 => Some(0),
+                    2..=5 => Some(1),
+                    6..=9 => Some(2),
+                    _ => None,
+                };
+                (a == 540 || ma & 8 == mb & 8) && shape(ma).is_some_and(|s| Some(s) == shape(mb))
+            }
+            682 | 683 => ma & 0xf0 == mb & 0xf0 && (ma & 12 == 0) == (mb & 12 == 0),
             // BlockLogicNote also compares the instrument below.
             NOTE_BLOCK => {
                 ma == mb
@@ -111,7 +119,8 @@ impl Sim {
             }
             // BlockLogicConduit compares its shape class and power.
             CONDUIT => {
-                conduit_shape(ma) == conduit_shape(mb) && conduit_power(ma) == conduit_power(mb)
+                conduit_shape(ma) == conduit_shape(mb)
+                    && conduit_power(w, this, ma) == conduit_power(w, that, mb)
             }
             // BlockLogicJukebox: equal data, then equal records.
             JUKEBOX => ma == mb && (ma == 0 || w.container(this) == w.container(that)),
@@ -165,10 +174,13 @@ fn conduit_shape(m: u8) -> u8 {
 }
 
 /// `BlockLogicConduit.getMatcherPower`: inert conduits count as full power.
-fn conduit_power(m: u8) -> u8 {
+fn conduit_power(w: &World, p: BlockPos, m: u8) -> u8 {
     match (m & 15, m >> 4) {
         (0, 15) => 15,
-        (0, n) if (1..=6).contains(&(n & 7)) => n >> 3,
+        (0, 9..=14) => match crate::redstone::conduit::input(w, p, m) {
+            0 => 15,
+            power => power,
+        },
         (0, _) => 0,
         (_, n) => n,
     }

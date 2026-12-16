@@ -124,7 +124,7 @@ impl Sim {
                     let id = self.world.block(n);
                     // onPlacedByWorld only checks lit lamps. Idle lamps wait
                     // for a neighbor notification before switching on.
-                    if matches!(id,90|91|460|461|510|511|530|541|560|561|570..=574|590..=599|520|521|524|580|851|853)
+                    if matches!(id,90|91|460|461|510|511|530|541|550|560|561|570..=574|590..=599|520|521|524|580|851|853)
                         || (n != p && matches!(id, 850 | 852))
                     {
                         devices.insert(n);
@@ -145,6 +145,20 @@ impl Sim {
                 REPEATER_ACTIVE | REPEATER_IDLE => {
                     if (id == REPEATER_ACTIVE) != self.repeater_power(p, m) {
                         self.schedule_tick(p, id, base + 2 * u64::from(1 + ((m >> 2) & 3)));
+                    }
+                }
+                550 => {
+                    let retracted = powered(&self.world, p);
+                    if retracted != (m & 1 != 0) {
+                        self.world.set_block(p, id, m ^ 1);
+                        self.piston_sound(
+                            p,
+                            if retracted {
+                                "tile.piston.in"
+                            } else {
+                                "tile.piston.out"
+                            },
+                        );
                     }
                 }
                 541 => {
