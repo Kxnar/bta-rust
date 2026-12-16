@@ -130,6 +130,7 @@ pub(crate) const COMMANDS: &[(&str, &str)] = &[
         "/playsound <soundId> <type> [<position>|<target>]",
     ),
     ("seed", "/seed - shows the world seed"),
+    ("place", "/place <feature> <position>"),
     ("setblock", "/setblock <x> <y> <z> <block>[metadata]"),
     ("setworldspawn", "/setworldspawn <x> <y> <z>"),
     ("spawn", "/spawn [get|player]"),
@@ -1119,7 +1120,7 @@ fn run(line: &str, player: &str, sim: &mut Sim, msg: Messages<'_>) -> CommandOut
                 Err(error) => CommandOutput::error(error),
             }
         }
-        "summon" | "gamerule" | "gr" => CommandOutput {
+        "summon" | "gamerule" | "gr" | "place" | "gen" | "generate" => CommandOutput {
             lines: sim.execute_command(cmd),
             effect: None,
             commands: vec![],

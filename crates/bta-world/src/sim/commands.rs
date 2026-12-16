@@ -266,6 +266,12 @@ impl Sim {
                     .insert(ItemStack::with_meta(id, count, meta), &self.registry);
                 Ok(format!("Added {} items", count - n))
             }
+            ["place" | "gen" | "generate", feature, xyz @ ..] => {
+                let pos = position(xyz, self.player.position).ok_or("Invalid position")?;
+                let p = BlockPos::from_coords(pos.to_array());
+                self.world.place_hanging_dungeon(feature, p)?;
+                Ok(format!("Placed {feature} at {} {} {}", p.x, p.y, p.z))
+            }
             ["setblock", x, y, z, name, rest @ ..] if rest.len() <= 1 => {
                 let v = position(&[x, y, z], self.player.position)
                     .ok_or("Invalid position")?
