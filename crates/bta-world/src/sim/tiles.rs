@@ -20,6 +20,9 @@ impl Sim {
     }
     pub fn craft_3x3(&mut self, grid: &mut [Option<ItemStack>; 9]) -> Option<ItemStack> {
         let (item, acid_conversion) = self.registry.recipes.iter().find_map(|recipe| {
+            if recipe.recipe_type == "procedural:RecipeEntryMapDuplication" {
+                return maps::duplicate(grid).map(|item| (item, false));
+            }
             inventory::craft_grid(&self.registry, recipe, grid).map(|item| {
                 (
                     item,

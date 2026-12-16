@@ -152,7 +152,7 @@ pub(crate) fn required(
     ingredient: &RecipeIngredient,
     item: ItemStack,
 ) -> Option<u16> {
-    let amount = |s: &ItemStackSpec| {
+    let amount = |s: &ItemStackSpec, item: ItemStack| {
         let stack = resolve(reg, s)?;
         (stack.id == item.id
             && (stack.meta < 0 || stack.meta == item.meta)
@@ -161,12 +161,21 @@ pub(crate) fn required(
             .then_some(stack.count)
     };
     if let Some(s) = &ingredient.stack {
-        return amount(s);
+        return amount(s, item);
+    }
+    let group = ingredient.group.as_ref()?.trim_start_matches('#');
+    let mut item = item;
+    if let Some(state) = group.strip_suffix("_buckets") {
+        let (content, _) = item.bucket_contents()?;
+        if content.key() != state {
+            return None;
+        }
+        item.meta = 0;
     }
     reg.item_groups
-        .get(ingredient.group.as_ref()?.trim_start_matches('#'))?
+        .get(group)?
         .iter()
-        .find_map(amount)
+        .find_map(|s| amount(s, item))
 }
 pub(crate) fn maximum(reg: &RegistryBundle, id: u16) -> u16 {
     reg.items
@@ -262,7 +271,7 @@ impl Inventory {
         let Some(r) = reg.recipes.iter().find(|r| r.name == name) else {
             return false;
         };
-        let Some(output) = r.output.as_ref().and_then(|s| resolve(reg, s)) else {
+        let Some(output) = craft_output(reg, r) else {
             return false;
         };
         let Some(mut inputs) = ingredients(r) else {
@@ -274,17 +283,70 @@ impl Inventory {
             self.slots
                 .iter()
                 .flatten()
-                .filter(|s| required(reg, ing, **s).is_some())
+                .filter(|s| craft_amount(reg, r, ing, **s).is_some())
                 .count()
         });
         let mut next = self.clone();
-        if !allocate(reg, &inputs, &mut next.slots, false, 0) || next.insert(output, reg) > 0 {
+        if !allocate(reg, r, &inputs, &mut next.slots, false, 0) || next.insert(output, reg) > 0 {
             return false;
         }
         *self = next;
         true
     }
 }
+/// The exporter flattens the original bucket State, Charges and consumeContainers tags.
+pub fn bucket_transform(r: &RecipeDef) -> Option<(&'static str, std::ops::RangeInclusive<u8>, u8)> {
+    match r.name.as_str() {
+        "minecraft:workbench/icecream_bucket_iron_from_milk"
+        | "minecraft:workbench/icecream_bucket_steel_from_milk" => {
+            Some(("minecraft:milk", 1..=3, 1))
+        }
+        "minecraft:workbench/icecream_bucket_steel_upgrade_1_to_2" => {
+            Some(("minecraft:icecream", 1..=1, 2))
+        }
+        "minecraft:workbench/icecream_bucket_steel_upgrade_2_to_3" => {
+            Some(("minecraft:icecream", 2..=2, 3))
+        }
+        _ => None,
+    }
+}
+
+fn craft_output(reg: &RegistryBundle, r: &RecipeDef) -> Option<ItemStack> {
+    let output = resolve(reg, r.output.as_ref()?)?;
+    match bucket_transform(r) {
+        Some((_, _, charges)) => output.filled_bucket("minecraft:icecream", charges),
+        None => Some(output),
+    }
+}
+
+fn craft_amount(
+    reg: &RegistryBundle,
+    r: &RecipeDef,
+    ing: &RecipeIngredient,
+    mut item: ItemStack,
+) -> Option<u16> {
+    if item.bucket_capacity() != 0
+        && let Some((state, range, _)) = bucket_transform(r)
+    {
+        let (content, charges) = item.bucket_contents()?;
+        if state != content.key() || !range.contains(&charges) {
+            return None;
+        }
+        item.meta = 0;
+    }
+    required(reg, ing, item)
+}
+
+fn use_ingredient(r: &RecipeDef, slot: &mut Option<ItemStack>, amount: u16) {
+    if let Some(rest) = slot.and_then(ItemStack::bucket_crafting_remainder)
+        && bucket_transform(r).is_none()
+    {
+        *slot = Some(rest);
+    } else {
+        consume(slot, amount);
+    }
+}
+
 fn ingredients(r: &RecipeDef) -> Option<Vec<&RecipeIngredient>> {
     let kind = r.recipe_type.rsplit('/').next()?;
     let inputs = match kind {
@@ -303,6 +365,7 @@ fn ingredients(r: &RecipeDef) -> Option<Vec<&RecipeIngredient>> {
 /// Backtrack on group ingredients so an exact ingredient can claim its only matching slot.
 fn allocate(
     reg: &RegistryBundle,
+    r: &RecipeDef,
     inputs: &[&RecipeIngredient],
     slots: &mut [Option<ItemStack>],
     distinct: bool,
@@ -312,15 +375,16 @@ fn allocate(
         return true;
     };
     for i in 0..slots.len() {
-        if distinct && used & (1 << i) != 0 {
+        if used & (1 << i) != 0 && (distinct || slots[i].is_some_and(|s| s.bucket_capacity() != 0))
+        {
             continue;
         }
         let Some(item) = slots[i] else { continue };
-        let Some(n) = required(reg, first, item) else {
+        let Some(n) = craft_amount(reg, r, first, item) else {
             continue;
         };
-        consume(&mut slots[i], n);
-        if allocate(reg, rest, slots, distinct, used | 1 << i) {
+        use_ingredient(r, &mut slots[i], n);
+        if allocate(reg, r, rest, slots, distinct, used | 1 << i) {
             return true;
         }
         slots[i] = Some(item);
@@ -332,14 +396,14 @@ pub(crate) fn craft_grid(
     r: &RecipeDef,
     grid: &mut [Option<ItemStack>; 9],
 ) -> Option<ItemStack> {
-    let output = resolve(reg, r.output.as_ref()?)?;
+    let output = craft_output(reg, r)?;
     let inputs = ingredients(r)?;
     if grid.iter().flatten().count() != inputs.len() {
         return None;
     }
     if r.recipe_type.ends_with("shapeless") {
         let mut next = *grid;
-        if !allocate(reg, &inputs, &mut next, true, 0) {
+        if !allocate(reg, r, &inputs, &mut next, true, 0) {
             return None;
         }
         *grid = next;
@@ -362,8 +426,8 @@ pub(crate) fn craft_grid(
                         }
                         let ix = dx + if mirror { width - 1 - x } else { x } + 3 * (y + dy);
                         let ing = r.symbols.get(&symbol.to_string())?;
-                        if let Some(n) = next[ix].and_then(|i| required(reg, ing, i)) {
-                            consume(&mut next[ix], n);
+                        if let Some(n) = next[ix].and_then(|i| craft_amount(reg, r, ing, i)) {
+                            use_ingredient(r, &mut next[ix], n);
                         } else {
                             matched = false;
                             break;
@@ -426,10 +490,19 @@ impl Furnace {
         self.cook_ticks = self.cook_ticks.wrapping_add(1);
         if self.cook_ticks == 200 {
             consume(&mut self.input, n);
-            let mut item = out;
-            put(&mut self.output, &mut item, maximum(reg, out.id));
+            finish_smelt(&mut self.output, out);
             self.cook_ticks = 0;
         }
+    }
+}
+
+/// Both furnaces check isItemEqual (id and metadata) before cooking. Java
+/// increments the existing stack in place, preserving its custom Data.
+pub(crate) fn finish_smelt(slot: &mut Option<ItemStack>, result: ItemStack) {
+    if let Some(stored) = slot {
+        stored.count += result.count;
+    } else {
+        *slot = Some(result);
     }
 }
 

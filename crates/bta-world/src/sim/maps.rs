@@ -41,6 +41,37 @@ fn scale(stack: ItemStack) -> Option<u8> {
         _ => 3,
     })
 }
+/// RecipeEntryMapDuplication counts occupied blank slots, not individual maps.
+pub fn duplicate_result(grid: &[Option<ItemStack>; 9]) -> Option<ItemStack> {
+    let mut source = None;
+    let mut blanks = 0;
+    for &stack in grid.iter().flatten() {
+        if stack.id != MAP || stack.count == 0 {
+            return None;
+        }
+        if scale(stack).is_some() {
+            if source.replace(stack).is_some() {
+                return None;
+            }
+        } else {
+            blanks += 1;
+        }
+    }
+    let original = source?;
+    (blanks > 0).then_some(ItemStack {
+        count: blanks + 1,
+        ..original
+    })
+}
+
+pub fn duplicate(grid: &mut [Option<ItemStack>; 9]) -> Option<ItemStack> {
+    let result = duplicate_result(grid)?;
+    for slot in grid {
+        crate::inventory::consume(slot, 1);
+    }
+    Some(result)
+}
+
 fn waypoint_pos(t: &Tag) -> Option<BlockPos> {
     Some(BlockPos {
         x: t.get_int("xPos")?,
