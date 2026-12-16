@@ -150,6 +150,7 @@ pub struct GameplayAssetsIndex {
 #[derive(Debug)]
 pub struct PreparedAssets {
     pub chat_colors: [[u8; 4]; 16],
+    pub portal_colors: [[u8; 4]; 16],
     pub sign_colors: [[u8; 4]; 16],
     pub cache_dir: PathBuf,
     pub manifest: PreparedManifest,
@@ -358,6 +359,7 @@ impl PreparedAssets {
         );
         let mut assets = Self {
             chat_colors: [[255; 4]; 16],
+            portal_colors: [[255; 4]; 16],
             sign_colors: [[0, 0, 0, 255]; 16],
             cache_dir,
             manifest,
@@ -384,6 +386,9 @@ impl PreparedAssets {
         }
         if let Ok(colors) = assets.color_palette("misc/colors_signs.png") {
             assets.sign_colors = colors;
+        }
+        if let Ok(colors) = assets.color_palette("misc/colors_portal.png") {
+            assets.portal_colors = colors;
         }
         Ok(assets)
     }

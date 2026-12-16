@@ -148,6 +148,27 @@ pub(super) fn tick_projectile(
             e.fire -= 1;
         }
     }
+    if kind == FlamingArrow {
+        use crate::sim::{ParticleEvent, ParticleKind};
+        let velocity = e.velocity * 0.05 - DVec3::Y * 0.1;
+        for kind in [
+            ParticleKind::VentFlame { velocity },
+            ParticleKind::DirectionalSmoke { velocity },
+        ] {
+            for _ in 0..2 {
+                effects.particles.push(ParticleEvent { position: p, kind });
+            }
+        }
+    }
+    if kind == GoldenArrow {
+        let velocity = e.velocity * 0.05 - DVec3::Y * 0.1;
+        for position in [p, p + e.velocity * 0.5] {
+            effects.particles.push(crate::sim::ParticleEvent {
+                position,
+                kind: crate::sim::ParticleKind::ArrowTrail { velocity },
+            });
+        }
+    }
     let burning_arrow = arrow && e.fire > 0;
     let owner_mob = |owner: Option<u64>| {
         let id = owner?;
@@ -330,7 +351,32 @@ pub(super) fn tick_projectile(
             } else {
                 p - motion / speed * 0.05
             };
+            if kind == PurpleArrow
+                || (kind != FlamingArrow
+                    && !(owner == Some(0) || e.original.get("player") == Some(&Tag::Byte(1))))
+            {
+                let item = if kind == PurpleArrow { 16517 } else { 16390 };
+                for _ in 0..4 {
+                    effects.particles.push(crate::sim::ParticleEvent {
+                        position: origin,
+                        kind: crate::sim::ParticleKind::ItemFragment { item },
+                    });
+                }
+            }
             if kind == FlamingArrow {
+                use crate::sim::{ParticleEvent, ParticleKind};
+                let velocity = motion * 0.05 - DVec3::Y * 0.1;
+                for kind in [
+                    ParticleKind::DeathPuff { velocity },
+                    ParticleKind::VentTrail { velocity },
+                ] {
+                    for _ in 0..2 {
+                        effects.particles.push(ParticleEvent {
+                            position: origin,
+                            kind,
+                        });
+                    }
+                }
                 effects.ignitions.push(block.unwrap());
                 effects.sounds.push(EntitySound {
                     key: "random.fizz",
@@ -365,6 +411,19 @@ pub(super) fn tick_projectile(
             e.age = 0;
         }
         if !arrow || strike.is_some() {
+            if matches!(kind, Snowball | Egg) {
+                let item = if kind == Egg {
+                    16472
+                } else {
+                    crate::ids::AMMO_SNOWBALL
+                };
+                for _ in 0..8 {
+                    effects.particles.push(crate::sim::ParticleEvent {
+                        position: p,
+                        kind: crate::sim::ParticleKind::ItemFragment { item },
+                    });
+                }
+            }
             if kind == Pebble {
                 // ProjectilePebble.onHit runs before Projectile.afterTick moves.
                 effects
@@ -420,6 +479,16 @@ pub(super) fn tick_projectile(
         e.state.position += e.velocity;
         if arrow {
             e.update_arrow_rotation();
+        }
+        if wet {
+            for _ in 0..4 {
+                effects.particles.push(crate::sim::ParticleEvent {
+                    position: e.state.position - e.velocity * 0.25,
+                    kind: crate::sim::ParticleKind::FishingBubble {
+                        velocity: e.velocity,
+                    },
+                });
+            }
         }
         let drag = if wet {
             0.8f32

@@ -1485,7 +1485,7 @@ fn hostile_targeting_pounce_and_wall_climb() {
                 e.velocity.z = 0.3;
                 e.velocity.y = -0.6;
             }
-            e.advance(&w, e.ext_bounds(), true, false);
+            e.advance(&w, e.ext_bounds(), None, false);
             assert!(
                 e.state
                     .position

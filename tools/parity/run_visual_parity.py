@@ -302,7 +302,8 @@ def full_ui_shots(saves_dir: Path) -> list[dict]:
     # then reports which fixture is needed instead of passing an incomplete group.
     flat = {"kind": "world", "save": save.name, "camera": [0.5, 11.0, 0.5, 45.0, 18.0],
             "time": 6000, "hud": True}
-    shots = [dict(flat, name="fov_103_hand", fov=103.0)]
+    shots = [dict(flat, name="fov_103_hand", fov=103.0),
+             dict(flat, name="achievements", screen="achievements")]
     for name, value in [("moody", 0.0), ("bright", 1.0)]:
         shots.append(dict(flat, name=f"brightness_{name}", brightness=value, gamma=0.5,
                           time=14000, hud=False))

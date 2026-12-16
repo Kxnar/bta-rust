@@ -449,10 +449,14 @@ pub(crate) fn is_free(world: &World, b: Aabb) -> bool {
 }
 
 fn bounded_obstacles(world: &World, b: Aabb) -> Option<Vec<Aabb>> {
-    obstacles_matching(world, b, |_| true)
+    obstacles_matching(world, b, |_, _| true)
 }
 
-fn obstacles_matching(world: &World, b: Aabb, collides: impl Fn(u16) -> bool) -> Option<Vec<Aabb>> {
+fn obstacles_matching(
+    world: &World,
+    b: Aabb,
+    collides: impl Fn(BlockPos, u16) -> bool,
+) -> Option<Vec<Aabb>> {
     const MAX_SWEEP_CELLS: u64 = 32_768;
     let min = [b.min_x, b.min_y, b.min_z];
     let max = [b.max_x, b.max_y, b.max_z];
@@ -479,7 +483,7 @@ fn obstacles_matching(world: &World, b: Aabb, collides: impl Fn(u16) -> bool) ->
             for z in z0..=z1 {
                 let p = BlockPos { x, y, z };
                 let id = world.block(p);
-                if id != crate::ids::AIR && collides(id) {
+                if id != crate::ids::AIR && collides(p, id) {
                     visit_block_collision_boxes(world, p, id, |part| {
                         if part.intersects(&b) {
                             out.push(part);
@@ -958,7 +962,7 @@ mod collision_tests {
                 -0.3125
             );
             assert_eq!(
-                move_dropped_item(&world, body, velocity, false).delta,
+                move_dropped_item(&world, body, velocity, false, crate::ItemStack::new(1, 1)).delta,
                 velocity
             );
         }
@@ -1071,7 +1075,7 @@ pub(crate) fn move_body(
     grounded: bool,
     step: f64,
 ) -> Motion {
-    move_body_with(world, body, velocity, grounded, step, |_| true)
+    move_body_with(world, body, velocity, grounded, step, |_, _| true)
 }
 
 pub(crate) fn move_dropped_item(
@@ -1079,8 +1083,21 @@ pub(crate) fn move_dropped_item(
     body: Aabb,
     velocity: DVec3,
     grounded: bool,
+    stack: crate::ItemStack,
 ) -> Motion {
-    move_body_with(world, body, velocity, grounded, 0., |id| id != 550)
+    move_body_with(world, body, velocity, grounded, 0., |p, id| {
+        drop_collides(world, p, id, stack)
+    })
+}
+
+pub(crate) fn drop_collides(world: &World, p: BlockPos, id: u16, stack: crate::ItemStack) -> bool {
+    match id {
+        550 | 600 => false,
+        601 => {
+            !matches!(world.container(p), Some(crate::containers::Container::MeshGold { filter: Some(f) }) if stack.can_stack_with(f))
+        }
+        _ => true,
+    }
 }
 
 fn move_body_with(
@@ -1089,7 +1106,7 @@ fn move_body_with(
     velocity: DVec3,
     grounded: bool,
     step: f64,
-    collides: impl Fn(u16) -> bool,
+    collides: impl Fn(BlockPos, u16) -> bool,
 ) -> Motion {
     let sweep = body.expand(velocity.x, velocity.y, velocity.z);
     let Some(hits) = obstacles_matching(world, sweep, &collides).filter(|_| velocity.is_finite())

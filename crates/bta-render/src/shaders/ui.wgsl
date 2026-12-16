@@ -137,13 +137,13 @@ fn styled_glyph(i: UiVertex) -> vec4f {
             let mask=textureSampleLevel(cmasks,samp,i.uv,i32(i.layer),0.).r;
             // Exact Lighting.enableInventoryLight shading for +Y top, +X left, -Z right.
             let shade=array(1.,0.6657,0.4625)[i.kind-7u];
-            color=vec4f(tex.rgb*mix(vec3f(1.),color.rgb,mask)*shade,color.a*tex.a);
+            color=vec4f(tex.rgb*mix(vec3f(1.),color.rgb,mask)*shade*i.shade,color.a*tex.a);
         }
         case 14u,15u,16u: {
             let tex=textureSampleLevel(atlas,samp,i.uv,i32(i.layer),0.);
             let mask=textureSampleLevel(cmasks,samp,i.uv,i32(i.layer),0.).r;
             let shade=array(1.,0.6657,0.4625)[i.kind-14u];
-            color=vec4f(tex.rgb*mix(vec3f(1.),color.rgb,mask)*shade,color.a*tex.a);
+            color=vec4f(tex.rgb*mix(vec3f(1.),color.rgb,mask)*shade*i.shade,color.a*tex.a);
         }
         case 17u,18u: {
             let tex = textureSampleLevel(atlas, samp, i.uv, i32(i.layer), 0.);

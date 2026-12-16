@@ -113,6 +113,9 @@ impl Sim {
             _ => return,
         };
         self.world.set_block(p, result, m);
+        if matches!(id, REPEATER_ACTIVE | REPEATER_IDLE) {
+            self.notify_through(p, repeater_input(m).opposite(), now);
+        }
     }
     /// Neighbor callbacks of redstone devices around changed blocks.
     pub(super) fn circuit_reactions(&mut self, changed: &mut BTreeSet<BlockPos>, base: u64) {
@@ -143,7 +146,12 @@ impl Sim {
                     }
                 }
                 REPEATER_ACTIVE | REPEATER_IDLE => {
-                    if (id == REPEATER_ACTIVE) != self.repeater_power(p, m) {
+                    // The radius-two power scan also sees unrelated repeaters.
+                    // An unsupported one can only drop on a real notification,
+                    // never schedule a power transition.
+                    if (id == REPEATER_ACTIVE) != self.repeater_power(p, m)
+                        && self.full_support_below(p)
+                    {
                         self.schedule_tick(p, id, base + 2 * u64::from(1 + ((m >> 2) & 3)));
                     }
                 }
@@ -165,6 +173,10 @@ impl Sim {
                     let powered = crate::redstone::rail_powered(&self.world, p);
                     if powered != (m & 8 != 0) {
                         self.world.set_block(p, id, m ^ 8);
+                        self.notify_through(p, Direction::Down, base);
+                        if matches!(m & 7, 2..=5) {
+                            self.notify_through(p, Direction::Up, base);
+                        }
                         // A changed power bit notifies adjacent rails in this tick.
                         for d in Direction::HORIZONTAL {
                             let q = p.offset(d);
@@ -696,6 +708,7 @@ impl Sim {
         let present = self.entities.cart_in(area);
         if present != (m & 8 != 0) {
             self.world.set_block(p, 542, m ^ 8);
+            self.notify_through(p, Direction::Down, base);
         }
         if present {
             self.schedule_tick(p, 542, base + 20);
@@ -771,6 +784,17 @@ impl Sim {
                 let remaining = delay - time.rem_euclid(interval) as u16;
                 if let Some(n) = crate::redstone::timer_meta(m, time) {
                     self.world.set_block(p, id, n);
+                    // TileEntityTimer notifies both ends even when the output
+                    // bit was already correct. Both neighborhoods include the
+                    // timer itself. Resolve support before the next tile ticks.
+                    let axis = repeater_input(m);
+                    self.check_block_support(p, id);
+                    for face in [axis, axis.opposite()] {
+                        self.notify_through(p, face, self.ticks);
+                    }
+                    if self.world.block(p) != id {
+                        continue;
+                    }
                 }
                 self.world
                     .set_container(p, Container::Timer { delay, remaining });

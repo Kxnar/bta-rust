@@ -72,6 +72,59 @@ pub(crate) fn timer_meta(m: u8, time: i64) -> Option<u8> {
         m & 0xc | output | m & 1
     })
 }
+pub(crate) enum NeighborUpdate {
+    Through(Direction),
+    Vertical,
+    Shell,
+}
+
+pub(crate) fn extended_update(old: u16, data: u8, id: u16, meta: u8) -> Option<NeighborUpdate> {
+    let shell = |b| {
+        matches!(
+            b,
+            REDSTONE_TORCH_IDLE | REDSTONE_TORCH_ACTIVE | PUMPKIN_REDSTONE
+        )
+    };
+    if old != id && (shell(old) || shell(id)) {
+        return Some(NeighborUpdate::Shell);
+    }
+    // Timer and repeater removal notifies through the old output, even
+    // when idle. Scheduled repeater flips already notify synchronously.
+    if old != id && matches!(old, 510..=512) && !(old != 512 && matches!(id, 510 | 511)) {
+        return Some(NeighborUpdate::Through(repeater_input(data).opposite()));
+    }
+    if old != id && (old == REDSTONE_WIRE || id == REDSTONE_WIRE) {
+        return Some(NeighborUpdate::Vertical);
+    }
+    // onRemoved uses the old mounting face and only fires while powered.
+    let bit = match old {
+        LEVER_COBBLE_STONE => 16,
+        b if block_props::is_button(b) => 8,
+        b if plate(b) => 1,
+        _ => return None,
+    };
+    let next = if old == id { meta } else { 0 };
+    if (data ^ next) & bit == 0 {
+        return None;
+    }
+    switch_mount(old, data).map(NeighborUpdate::Through)
+}
+
+/// Direction of the extra neighbor updates on a power transition or removal.
+/// Invalid switch rotations map to Java Direction.NONE (adjacent cells only).
+pub(crate) fn switch_mount(id: u16, meta: u8) -> Option<Direction> {
+    match id {
+        LEVER_COBBLE_STONE if (1..=8).contains(&(meta & 15)) => Some(support(meta)),
+        id if block_props::is_button(id) => match meta & 7 {
+            5 => Some(Direction::Up),
+            n @ (1..=4 | 6) => Some(support(n)),
+            _ => None,
+        },
+        id if plate(id) => side_from_id((meta >> 1) & 7),
+        _ => None,
+    }
+}
+
 pub(crate) fn support(meta: u8) -> Direction {
     match meta & 15 {
         1 => Direction::West,

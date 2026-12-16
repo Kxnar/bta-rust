@@ -7,7 +7,12 @@ impl BlockMesh<'_> {
     /// texture rotated along the flow vector, sides down to each edge's corners.
     pub(super) fn fluid(&mut self) {
         let same = |id: u16| same_fluid(id, self.id);
-        let percent = |meta: u8| f32::from(if meta >= 8 { 0 } else { meta } + 1) / 8.;
+        // BlockLogicFluid.getRenderedDepth and getFluidHeight use only the
+        // low nibble. Falling levels (8..15) render like sources.
+        let rendered_depth = |c: Cell| match c.meta & 15 {
+            8.. => 0,
+            depth => depth,
+        };
         let above_same = same(self.neighbor(1).id);
         // RenderBlocks.getFluidHeight for the corner at (+cx, +cz) of this block.
         let corner = |cx: isize, cz: isize| -> f32 {
@@ -18,12 +23,13 @@ impl BlockMesh<'_> {
                 }
                 let c = self.cell_at(dx, 0, dz);
                 if same(c.id) {
-                    let m = c.meta;
-                    if m >= 8 || m == 0 {
-                        sum += percent(m) * 10.;
+                    let m = rendered_depth(c);
+                    let percent = f32::from(m + 1) / 8.;
+                    if m == 0 {
+                        sum += percent * 10.;
                         count += 10.;
                     }
-                    sum += percent(m);
+                    sum += percent;
                     count += 1.;
                 } else if !self.table.is_solid(c.id) {
                     sum += 1.;
@@ -43,7 +49,7 @@ impl BlockMesh<'_> {
             [corner(0, 0), corner(1, 0), corner(1, 1), corner(0, 1)]
         };
         // BlockFluid.getFlowVector: toward lower levels and open drops.
-        let level = |c: Cell| if c.meta >= 8 { 0 } else { i32::from(c.meta) };
+        let level = |c| i32::from(rendered_depth(c));
         let me = level(self.scratch.cells[self.index]);
         let mut flow = Vec3::ZERO;
         for (dir, (dx, dz)) in [

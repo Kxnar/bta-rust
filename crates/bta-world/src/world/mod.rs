@@ -333,6 +333,7 @@ impl BlockCursor<'_> {
 pub(crate) const MAX_BLOCK: i32 = 32_000_000;
 pub struct World {
     changed: BTreeSet<BlockPos>,
+    pub(crate) extended_updates: Vec<(BlockPos, crate::redstone::NeighborUpdate)>,
     // Live ownership is local to a dimension and ends on removal.
     pub(crate) owned_vents: BTreeSet<BlockPos>,
     vents: BTreeSet<BlockPos>,
@@ -390,6 +391,7 @@ impl World {
             spawner_yaw: Default::default(),
             triggers: Default::default(),
             changed: Default::default(),
+            extended_updates: Vec::new(),
             owned_vents: Default::default(),
             vents: Default::default(),
             removed_spawners: Vec::new(),
@@ -836,6 +838,31 @@ impl World {
         })?;
         Some(c.humidity[((x & 15) * 16 + (z & 15)) as usize])
     }
+    /// WindProviderGeneric scales its time samples by altitude and local terrain.
+    pub fn wind_at(&self, time: i64, pos: glam::DVec3) -> [f32; 2] {
+        let [dir, intensity] = self.wind_at_debug_height(time);
+        let chunk = ChunkPos {
+            x: (pos.x as i32) >> 4,
+            z: (pos.z as i32) >> 4,
+        };
+        if self
+            .chunks
+            .get(&chunk)
+            .is_some_and(|c| pos.y < f64::from(c.meta.average_block_height))
+        {
+            return [dir, 0.];
+        }
+        let h = (pos.y as f32 / self.generator.world_type.height() as f32).clamp(0., 1.);
+        let weight = if h < 0.4 {
+            0.25 * h / 0.4
+        } else if h < 0.6 {
+            0.25 + 0.5 * (h - 0.4) / 0.2
+        } else {
+            0.75 + 0.25 * (h - 0.6) / 0.4
+        };
+        [dir, intensity * weight]
+    }
+
     /// WindProviderGeneric sampled at the F3 overlay's (0, 500, 0).
     pub fn wind_at_debug_height(&self, time: i64) -> [f32; 2] {
         use bta_core::{noise::ImprovedPerlinNoise, rng::JavaRandom};
@@ -1286,6 +1313,9 @@ impl World {
         {
             self.removed_spawners.push((p, entity_id));
         }
+        if let Some(update) = crate::redstone::extended_update(old, old_meta, id, meta) {
+            self.extended_updates.push((p, update));
+        }
         self.store_block(p, id).set_meta(x, y, z, meta);
         if old != id {
             self.changed.insert(p);
@@ -1308,7 +1338,7 @@ impl World {
                 self.spawner_yaw.remove(&p);
             }
             let new = Container::empty(id);
-            if matches!(id, 523 | 660..=663 | 670..=671 | 640 | 900 | 920..=923) {
+            if matches!(id, 523 | 600..=601 | 660..=663 | 670..=671 | 640 | 900 | 920..=923) {
                 self.furnaces.insert(p);
             } else {
                 self.furnaces.remove(&p);
@@ -1324,11 +1354,15 @@ impl World {
                     .retain(|t| containers::position(t) != Some(p));
                 if let Some(v) = new {
                     c.meta.tile_entities.push(v.encode(p, None));
-                } else if id == crate::ids::THERMAL_VENT {
+                } else if matches!(id, 600 | crate::ids::THERMAL_VENT) {
                     c.meta
                         .tile_entities
                         .push(Tag::Compound(crate::worldgen::decorator::entity(
-                            "minecraft:thermal_vent",
+                            if id == 600 {
+                                "minecraft:mesh"
+                            } else {
+                                "minecraft:thermal_vent"
+                            },
                             p,
                         )));
                 }

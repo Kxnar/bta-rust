@@ -114,17 +114,8 @@ impl Sim {
             }
             JUKEBOX if meta != 0 => {
                 if let Some(Container::Jukebox(Some(record))) = self.world.container(p) {
-                    self.drop_stack(
-                        ItemStack::new(record, 1),
-                        effects::center(p) + DVec3::Y,
-                        DVec3::ZERO,
-                    );
-                    self.world.set_container(p, Container::Jukebox(None));
-                    self.world.set_block(p, JUKEBOX, 0);
-                    self.pending_world_sounds.push(SimEvent::Record {
-                        pos: p,
-                        event: None,
-                    });
+                    let stop = self.eject_record(p, record);
+                    self.pending_world_sounds.push(stop);
                 }
             }
             LEAVES_CHERRY_FLOWERING | LEAVES_CACAO => {
@@ -635,6 +626,23 @@ mod tests {
 
     #[test]
     fn activator_smoke_controls_and_placement() {
+        {
+            let (mut sim, p, q) = fixture(JUKEBOX, None);
+            sim.world.set_block(q, JUKEBOX, 1);
+            sim.world.set_container(q, Container::Jukebox(Some(18385)));
+            sim.fire_activator(p);
+            sim.fire_activator(p);
+            assert_eq!(sim.world.container(q), Some(Container::Jukebox(None)));
+            assert_eq!(sim.world.meta(q), 0);
+            assert_eq!(sim.entities.render_states().count(), 1);
+            assert_eq!(
+                sim.pending_world_sounds,
+                [SimEvent::Record {
+                    pos: q,
+                    event: None
+                }]
+            );
+        }
         {
             // RenderGlobal.levelEvent(2000) with Random(391), hashing all ten
             // (x, y, z, xd, yd, zd) tuples as raw Java double bits.

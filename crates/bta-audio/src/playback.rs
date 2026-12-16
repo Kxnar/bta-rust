@@ -14,6 +14,8 @@ use rodio::{Decoder, OutputStreamBuilder, Sink, Source};
 
 use crate::{Controls, MAX_VOICES, Placement, PlayRequest, RecordRequest, Request, record_codec};
 
+mod hrtf;
+
 const UPDATE_INTERVAL: Duration = Duration::from_millis(10);
 type SoundBytes = Arc<[u8]>;
 
@@ -22,6 +24,7 @@ pub(super) fn run(sounds: &SoundIndex, controls: &Controls, requests: &Receiver<
     let stream_failed = Arc::clone(&failed);
     let stream = OutputStreamBuilder::from_default_device().and_then(|builder| {
         builder
+            .with_sample_rate(hrtf::RATE)
             .with_error_callback(move |error| {
                 stream_failed.store(true, Relaxed);
                 tracing::debug!(%error, "audio output failed");
@@ -207,7 +210,7 @@ impl Voices {
     }
 }
 
-// OpenAL Soft 1.23.1 pairwise stereo decoder. Positive yaw turns from +Z
+// Positive yaw turns from +Z
 // towards -X, so the listener's right at zero yaw is -X.
 #[derive(Clone, Copy, Default, PartialEq)]
 pub(super) struct Listener {
@@ -215,41 +218,28 @@ pub(super) struct Listener {
     pub yaw: f32,
 }
 
-const CENTER: f32 = 0.595_662_1;
-
 impl Listener {
-    fn gains(self, source: [f32; 3]) -> [f32; 2] {
+    fn angles(self, source: [f32; 3]) -> [f32; 2] {
         let [x, y, z] = std::array::from_fn(|i| source[i] - self.position[i]);
-        let distance = (x * x + y * y + z * z).sqrt();
-        if distance == 0.0 {
-            return [CENTER; 2];
+        let horizontal = x.hypot(z);
+        if horizontal == 0. && y == 0. {
+            return hrtf::LOCAL;
         }
         let (sin, cos) = self.yaw.to_radians().sin_cos();
-        let mut right = -x * cos - z * sin;
-        let mut front = z * cos - x * sin;
-        if front > 0.0 {
-            // Widen the front 120 degrees to fill the stereo field.
-            let angle = (1.5 * right.atan2(front))
-                .clamp(-std::f32::consts::FRAC_PI_2, std::f32::consts::FRAC_PI_2);
-            let horizontal = (x * x + z * z).sqrt();
-            right = angle.sin() * horizontal;
-            front = angle.cos() * horizontal;
-        }
-        let mid = 0.5 + (CENTER - 0.5) * front / distance;
-        let side = 0.5 * right / distance;
-        // Preserve the small phase reversal just behind either ear.
-        [mid - side, mid + side]
+        let right = -x * cos - z * sin;
+        let front = z * cos - x * sin;
+        [right.atan2(front), y.atan2(horizontal)]
     }
 }
 
-// Publish both channel gains together. The mixer never takes a listener lock.
+// Publish both angles together without taking a lock on the mixer thread.
 #[derive(Clone)]
 struct Pan(Arc<AtomicU64>);
 
 impl Pan {
-    fn set(&self, [left, right]: [f32; 2]) {
+    fn set(&self, [azimuth, elevation]: [f32; 2]) {
         self.0.store(
-            (u64::from(left.to_bits()) << 32) | u64::from(right.to_bits()),
+            (u64::from(azimuth.to_bits()) << 32) | u64::from(elevation.to_bits()),
             Relaxed,
         );
     }
@@ -282,23 +272,28 @@ fn start_sink(
 ) -> Playing {
     let (sink, queue) = Sink::new();
     sink.set_volume(sound.gain);
-    let mono = output.stereo && source.channels() == 1;
-    let pan = sound.position.filter(|_| mono).map(|position| {
-        let pan = Pan(Arc::default());
-        pan.set(output.listener.gains(position.position));
-        pan
-    });
-    let gain = if mono && pan.is_none() { CENTER } else { 1.0 };
-    let source = source.speed(sound.pitch).amplify(gain);
+    // OpenAL auto-spatializes mono. Stereo retains its channel positions at any distance.
+    let headphones = output.stereo && matches!(source.channels(), 1 | 2);
+    let pan = sound
+        .position
+        .filter(|_| headphones && source.channels() == 1)
+        .map(|position| {
+            let pan = Pan(Arc::default());
+            pan.set(output.listener.angles(position.position));
+            pan
+        });
+    let source = source.speed(sound.pitch);
     let voice = VoiceOutput {
-        channels: if pan.is_some() { 2 } else { source.channels() },
-        pan: pan.clone(),
-        right: None,
+        channels: source.channels(),
         rate: source.sample_rate(),
         queue,
     };
     sink.append(source);
-    output.mixer.add(voice);
+    if headphones {
+        output.mixer.add(hrtf::Headphones::new(voice, pan.clone()));
+    } else {
+        output.mixer.add(voice);
+    }
     Playing { sink, pan }
 }
 
@@ -307,8 +302,6 @@ fn start_sink(
 // before then. Supply the clip format up front, including its pitch adjustment.
 struct VoiceOutput {
     queue: rodio::queue::SourcesQueueOutput,
-    pan: Option<Pan>,
-    right: Option<f32>,
     channels: u16,
     rate: u32,
 }
@@ -317,16 +310,7 @@ impl Iterator for VoiceOutput {
     type Item = f32;
 
     fn next(&mut self) -> Option<f32> {
-        let Some(pan) = &self.pan else {
-            return self.queue.next();
-        };
-        if let Some(right) = self.right.take() {
-            return Some(right);
-        }
-        let sample = self.queue.next()?;
-        let [left, right] = pan.get();
-        self.right = Some(sample * right);
-        Some(sample * left)
+        self.queue.next()
     }
 }
 
@@ -379,7 +363,7 @@ impl PositionalGain {
 
     fn update(self, playing: &Playing, listener: Listener) {
         if let Some(pan) = &playing.pan {
-            pan.set(listener.gains(self.position));
+            pan.set(listener.angles(self.position));
         }
         let sink = &playing.sink;
         let gain = self.at(listener.position);
@@ -652,7 +636,7 @@ mod tests {
                 Output {
                     listener: Listener::default(),
                     mixer: &mx,
-                    stereo: true,
+                    stereo: false,
                 },
                 source,
                 &sound,
@@ -729,33 +713,6 @@ mod tests {
 
     #[test]
     fn voices_and_positional_gain() {
-        for (channels, gain_db) in [(1, 0.0), (2, -4.5)] {
-            let (mx, mut frames) = mixer(channels, 48_000);
-            let sound = ResolvedSound {
-                file: "tone",
-                gain: 0.5,
-                pitch: 1.0,
-                priority: false,
-                attenuation_distance: 16.0,
-                position: None,
-                credit: None,
-            };
-            let source = rodio::buffer::SamplesBuffer::new(1, 48_000, vec![1.0; 16]);
-            let _sink = start_sink(
-                Output {
-                    listener: Listener::default(),
-                    mixer: &mx,
-                    stereo: channels == 2,
-                },
-                source,
-                &sound,
-            );
-            for _ in 0..channels {
-                let sample = frames.next().unwrap();
-                assert!((20.0 * sample.log10() - (-6.0206 + gain_db)).abs() < 0.001);
-            }
-        }
-        // Turn around one uninterrupted mono voice. At yaw zero +Z is ahead.
         let (mx, mut frames) = mixer(2, 48_000);
         let position = PositionalGain {
             position: [0., 0., 1.],
@@ -771,23 +728,18 @@ mod tests {
             position: Some(position),
             credit: None,
         };
+        let mut impulses = vec![0.; 1024];
+        impulses.iter_mut().step_by(128).for_each(|v| *v = 1.);
         let playing = start_sink(
             Output {
                 listener: Listener::default(),
                 mixer: &mx,
                 stereo: true,
             },
-            rodio::buffer::SamplesBuffer::new(1, 48_000, vec![1.0; 128]),
+            rodio::buffer::SamplesBuffer::new(1, 48_000, impulses),
             &sound,
         );
-        for (yaw, expected) in [
-            (0., [CENTER; 2]),
-            (90., [1., 0.]),
-            (180., [1. - CENTER; 2]),
-            (270., [0., 1.]),
-            (-105., [-0.00772, 0.95820]),
-            (360., [CENTER; 2]),
-        ] {
+        let mut turn = |yaw| {
             position.update(
                 &playing,
                 Listener {
@@ -795,11 +747,25 @@ mod tests {
                     yaw,
                 },
             );
-            for gain in expected {
-                let actual = frames.next().unwrap() / sound.gain;
-                assert!((actual - gain).abs() < 0.0001, "{yaw}: {actual} vs {gain}");
+            let mut ears = [[0.; 128]; 2];
+            for i in 0..128 {
+                for ear in &mut ears {
+                    ear[i] = frames.next().unwrap();
+                }
             }
+            ears
+        };
+        let front = turn(0.);
+        let left = turn(90.);
+        let rear = turn(180.);
+        let right = turn(270.);
+        assert_eq!(front[0], front[1]);
+        assert_ne!(front, rear);
+        for (a, b) in left[0].iter().zip(right[1]) {
+            assert!((a - b).abs() < 0.00001);
         }
+        assert!(left[0][0].abs() > 0.01);
+        assert!(left[1][..40].iter().all(|&v| v == 0.));
         let (mx1, mut output) = mixer(1, 44_100);
         let mut voices = Voices::default();
         let create = |samples, volume| {
@@ -895,6 +861,45 @@ mod tests {
             return;
         }
         let assets = PreparedAssets::load_default().expect("load prepared BTA cache");
+        {
+            let (mx, mut out) = mixer(2, 48000);
+            let sound = resolve(
+                &assets.sounds,
+                &PlayRequest {
+                    volume: 1.,
+                    placement: Placement::Global,
+                    ..request("random.click")
+                },
+                &mut JavaRandom::new(1),
+            )
+            .unwrap();
+            let src = load_sound(&assets.sounds, &mut HashMap::new(), sound.file).unwrap();
+            let _playing = start_sink(
+                Output {
+                    listener: Listener::default(),
+                    mixer: &mx,
+                    stereo: true,
+                },
+                src,
+                &sound,
+            );
+            // Full-scale GUI request, measured with OpenAL Soft HRTF at 48 kHz.
+            // Check both the energy and the stereo image of the default click.
+            let mut energy = [0.0_f64; 2];
+            let mut cross = 0.;
+            for _ in 0..16_000 {
+                let l = f64::from(out.next().unwrap());
+                let r = f64::from(out.next().unwrap());
+                energy[0] += l * l;
+                energy[1] += r * r;
+                cross += l * r;
+            }
+            for (actual, reference) in energy.into_iter().zip([0.74945, 0.80855]) {
+                assert!((10. * (actual / reference).log10()).abs() < 0.25);
+            }
+            let correlation = cross / (energy[0] * energy[1]).sqrt();
+            assert!(correlation > 0.288 && correlation < 0.348);
+        }
         // PlayerLocal's two global cues continue across a listener jump in either direction.
         let mut voices = Voices::default();
         let (mx, mut output) = mixer(2, 44_100);

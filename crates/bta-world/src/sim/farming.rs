@@ -416,6 +416,10 @@ impl Sim {
                 }
             }
             DEADBUSH | 323 => self.check_plant_support(p),
+            // Bone piles, soul catchers and boulders inherit BlockLogicFlower.checkAlive.
+            1030 | 1031 | BOULDER_MAGMATIC | BOULDER_SULFURIC => {
+                self.check_block_support_at(p, id, |_| AIR);
+            }
             ICE if (self.drop_rng.next_int_bounded(8) == 0
                 && self.world.generator.world_type.is_hot())
                 || (self.world.packed_light(p) & 15)
@@ -452,6 +456,15 @@ impl Sim {
             MAGMA | BRIMTHAW => self.melt_block(p, id),
             THERMAL_VENT => self.tick_vent(p),
             FLUID_LAVA_STILL => self.still_lava_tick(p),
+            821 | 827 if self.dimension == 1 && self.drop_rng.next_int_bounded(10) == 0 => {
+                let face = Direction::ALL[self.drop_rng.next_int_bounded(6) as usize];
+                if self.world.block(p.offset(face)) == AIR {
+                    self.particle(
+                        ParticleKind::Rubyglass { face },
+                        DVec3::new(p.x.into(), p.y.into(), p.z.into()),
+                    );
+                }
+            }
             825 => self.grow_rubyglass(p),
             240..=243 => self.spread_moss(p),
             310..=319 => {
@@ -1297,6 +1310,7 @@ const fn random_tick_block(id: u16) -> bool {
             | TALLGRASS
             | TALLGRASS_FERN
             | DEADBUSH | 323
+            | 1030 | 1031 | BOULDER_MAGMATIC | BOULDER_SULFURIC
             | 330..=335
             | 690
             | 691
@@ -1307,7 +1321,7 @@ const fn random_tick_block(id: u16) -> bool {
             | FLUID_LAVA_STILL
             | MAGMA | BRIMTHAW
             | THERMAL_VENT
-            | 825
+            | 821 | 825 | 827
             | 240..=243
             | 290..=300
             | 310..=319
@@ -1705,6 +1719,52 @@ mod plant_tests {
 
     #[test]
     fn random_tick_sampling_paths_farmland_and_wheat() {
+        {
+            let mut nether = scene_in(WorldType::NetherSkyblock);
+            nether.dimension = 1;
+            assert!(!has_random_tick(823));
+            for id in [821, 827] {
+                assert!(has_random_tick(id));
+                nether.world.set_block(PLANT, id, 0);
+                nether.world.set_block(PLANT.offset(Direction::Up), AIR, 0);
+                nether.drop_rng = rolls(&[(10, 0), (6, 1)]);
+                nether.random_block(PLANT);
+                assert!(matches!(
+                    nether.drain_particles().last().unwrap().kind,
+                    ParticleKind::Rubyglass {
+                        face: Direction::Up
+                    }
+                ));
+                nether
+                    .world
+                    .set_block(PLANT.offset(Direction::Up), STONE, 0);
+                nether.drop_rng = rolls(&[(10, 0), (6, 1)]);
+                nether.random_block(PLANT);
+                assert!(nether.drain_particles().is_empty());
+            }
+        }
+        // Debug grid rows float at y=0 without a neighbor change. The first
+        // draw from this seed samples (0, 0, 0) in the empty chunk.
+        let mut sim = scene();
+        let origin = BlockPos { x: 0, y: 0, z: 0 };
+        sim.world.set_block(SOIL, STONE, 0);
+        for id in [1030, 1031, BOULDER_MAGMATIC, BOULDER_SULFURIC] {
+            for data in [0, 128] {
+                sim.world.set_block(origin, id, data);
+                let mut seed = -337_968_074;
+                let sampled = sim
+                    .world
+                    .next_random_tick(origin.chunk(), 4, &mut 0, &mut seed);
+                assert_eq!(sampled, Some(origin), "{id}");
+                sim.random_block(origin);
+                assert_eq!(sim.world.block(origin), AIR);
+
+                sim.world.set_block(PLANT, id, data);
+                sim.random_block(PLANT);
+                assert_eq!(sim.world.block(PLANT), id);
+            }
+        }
+
         // BLOCK-60: BlockLogicIce rolls before checking HOT, even in cool worlds.
         for kind in [
             WorldType::Empty,

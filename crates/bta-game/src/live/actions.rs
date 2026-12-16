@@ -249,11 +249,7 @@ impl LiveApp {
                 Action::UnlockStats => {
                     if let Some(s) = &mut self.session {
                         s.sim.unlock_all_stats();
-                        self.gui.achievements.sync_from_sim(
-                            &s.sim.registry,
-                            s.sim.unlocked_achievements().iter().map(String::as_str),
-                            false,
-                        );
+                        self.gui.achievements.collect_sim_progress(&mut s.sim);
                         self.gui.achievements.stats.clone_from(s.sim.stats());
                     }
                 }
@@ -337,6 +333,7 @@ impl LiveApp {
         let name = self.launcher.config.profile_name.clone();
         let mut out =
             crate::chat::execute_in_world(line, &name, &mut s.sim, s.cheats, &self.assets);
+        self.gui.achievements.collect_sim_progress(&mut s.sim);
         use crate::chat::CommandEffect;
         match out.effect {
             Some(CommandEffect::DimensionChanged) => {
@@ -350,6 +347,26 @@ impl LiveApp {
                 self.gui.chat.input = line.to_owned();
                 self.gui.push(Screen::Chat);
                 return Ok(());
+            }
+            Some(CommandEffect::Particle {
+                name,
+                position,
+                motion,
+                data,
+                distance,
+                all_entities,
+            }) => {
+                let mut spawn = |p: glam::DVec3| {
+                    if p.distance_squared(s.sim.player.eye())
+                        <= (distance * s.fx.particle_distance / 16.).powi(2)
+                    {
+                        s.fx.named_particle(&s.sim, name, p, motion, data);
+                    }
+                };
+                spawn(position);
+                if all_entities {
+                    s.sim.entities.positions().for_each(spawn);
+                }
             }
             Some(CommandEffect::PlaySound {
                 event,

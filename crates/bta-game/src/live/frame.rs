@@ -234,6 +234,7 @@ impl LiveApp {
             );
             if !photo && cfg.option_switch("lock_camera", false) {
                 input.camera.forward = glam::Vec3::NEG_Z;
+                input.camera.right = None;
             }
             let vignette = immersive < 2 && self.launcher.config.vignette;
             if world_overlays && vignette {
@@ -457,6 +458,14 @@ impl LiveApp {
             }
         }
         self.input.end_frame();
+        for _ in 0..self.gui.achievements.take_unlock_sounds() {
+            self.audio.play_sound(
+                "random.achievement",
+                bta_audio::SoundCategory::Gui,
+                1.0,
+                1.0,
+            );
+        }
         if self.gui.take_button_click() {
             self.audio
                 .play_sound("random.click", bta_audio::SoundCategory::Gui, 1.0, 1.0);

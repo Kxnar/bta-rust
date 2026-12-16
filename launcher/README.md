@@ -55,11 +55,11 @@ for smoke tests.
 
 ## Releases
 
-Public releases use **`v<target>-b<n>`** (for example `v8.0.1-b10`) as both the
+Public releases use **`v<target>-b<n>`** (for example `v8.0.1-b11`) as both the
 Git tag and the GitHub release tag. The target comes from `BTA_TARGET_VERSION`
 in bta-core, and both Cargo manifests (`Cargo.toml` and `launcher/Cargo.toml`)
-and lockfiles use the matching SemVer version (`8.0.1-b10`). For the next beta,
-bump `-b10` to `-b11` in both manifests and lockfiles. Keep the newest beta on
+and lockfiles use the matching SemVer version (`8.0.1-b11`). For the next beta,
+bump `-b11` to `-b12` in both manifests and lockfiles. Keep the newest beta on
 GitHub Latest so existing launchers can see it.
 
 In GitHub Actions, open **Windows and Linux downloads → Run workflow** on main. Enter a short

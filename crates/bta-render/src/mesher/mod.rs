@@ -785,6 +785,30 @@ mod tests {
                             .count(),
                         4
                     );
+                    // Debug rows and saved blocks can carry flags above the depth nibble.
+                    for meta in [2u8, 0x82, 0x93, 0xf5, 7, 0x97, 0x98] {
+                        let mesh = model_fixture_mesh(&assets, &table, id, meta);
+                        let packed = mesh
+                            .quads
+                            .iter()
+                            .chain(&mesh.cutout_quads)
+                            .chain(&mesh.translucent_quads)
+                            .map(|q| q.unpack())
+                            .filter(|q| q.direction == 1)
+                            .map(|q| f32::from(q.origin[1]) / 16.);
+                        let top = mesh
+                            .custom_opaque
+                            .iter()
+                            .chain(&mesh.custom_translucent)
+                            .map(|v| v.pos[1])
+                            .chain(packed)
+                            .reduce(f32::max);
+                        let height = match meta & 15 {
+                            1..=7 => f32::from(7 - (meta & 15)) / 32.,
+                            _ => 0.6875,
+                        };
+                        assert_eq!(top, Some(8. + height.max(0.015)), "{material} {id}:{meta}");
+                    }
                     // Level 2 yields a non-integer height in sixteenths.
                     let slope = model_fixture_mesh(&assets, &table, id, 2);
                     let vertices = slope.custom_opaque.iter().chain(&slope.custom_translucent);

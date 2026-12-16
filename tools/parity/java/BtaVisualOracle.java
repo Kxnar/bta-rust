@@ -8,6 +8,7 @@ import net.minecraft.client.gui.ScreenMainMenu;
 import net.minecraft.client.gui.ScreenPause;
 import net.minecraft.client.gui.ScreenPhotoMode;
 import net.minecraft.client.gui.ScreenStats;
+import net.minecraft.client.gui.achievements.ScreenAchievements;
 import net.minecraft.client.gui.guidebook.ScreenGuidebook;
 import net.minecraft.client.gui.options.ScreenOptions;
 import net.minecraft.client.gui.options.data.OptionsPages;
@@ -184,6 +185,8 @@ public final class BtaVisualOracle {
         Debug.push("root");
         try {
             mc.renderer.beginRenderGame(1.0f);
+            // Minecraft runs PlayerController.render before drawing the world.
+            mc.ppm.render(1.0f);
             mc.worldRenderer.updateCameraAndRender(1.0f);
             mc.renderer.endRenderGame(1.0f);
         } finally {
@@ -283,6 +286,7 @@ public final class BtaVisualOracle {
             case "guidebook" -> new ScreenGuidebook(null);
             case "photo_mode" -> new ScreenPhotoMode();
             case "create_world" -> new ScreenCreateWorld(null);
+            case "achievements" -> new ScreenAchievements(null, mc.statsCounter);
             case "stats" -> new ScreenStats(null, mc.statsCounter);
             default -> throw new IllegalArgumentException("Unknown screen " + screen);
         });
@@ -465,10 +469,19 @@ public final class BtaVisualOracle {
                             mc.currentWorld.setWorldTime(shot.time);
                             mc.currentWorld.updateSkyBrightness();
                         }
+                        // PlayerController ticks post-processing in the live client.
+                        mc.ppm.tick();
                         mc.worldRenderer.updateRenderer();
                         if (mc.textureManager != null) {
                             mc.textureManager.updateDynamicTextures(false);
                         }
+                    }
+
+                    // Match Sim.settle_fog_brightness (100 ticks) and converge the slower
+                    // 5% color adjustment without advancing animated textures.
+                    for (int t = 60; t < 300; t++) {
+                        if (t < 100) mc.worldRenderer.fogManager.updateBrightness();
+                        mc.ppm.tick();
                     }
 
                     // Render frames until RenderGlobal.updateDirtyChunks returns true (dirtyChunks.isEmpty()).
@@ -507,6 +520,14 @@ public final class BtaVisualOracle {
                         mc.currentWorld.updateSkyBrightness();
                         mc.currentWorld.updateSeasonAndLight();
                         net.minecraft.client.render.colorizer.Colorizers.update(true);
+                    }
+                    // ScreenInventory awards Taking Inventory. Keep one capture's
+                    // unlocks and timed notifications out of subsequent captures.
+                    mc.guiToasts = new net.minecraft.client.gui.toasts.GuiElementToastsHud(mc);
+                    if ("achievements".equals(shot.screen)) {
+                        for (var achievement : net.minecraft.core.achievement.Achievements.achievementList) {
+                            mc.statsCounter.remove(achievement);
+                        }
                     }
                     if (shot.screen != null && !shot.screen.isEmpty()) {
                         openScreen(mc, shot.screen);

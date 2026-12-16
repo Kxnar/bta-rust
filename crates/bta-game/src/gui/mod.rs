@@ -494,6 +494,7 @@ impl GuiState {
                 .unwrap_or(0);
             ui.tooltip_styles = styles;
             ui.tooltip_style = index;
+            ui.gui_background_color = ctx.config.gui_background_color;
             let covered = matches!(
                 screen,
                 Some(
@@ -540,6 +541,7 @@ impl GuiState {
             {
                 hud::draw_f3(&mut ui, ctx, sim);
             }
+            self.achievements.draw_toasts(&mut ui, ctx);
             match screen {
                 None => {}
                 Some(Screen::Credits) => self.credits_screen(&mut ui, ctx, &mut actions),
@@ -629,18 +631,12 @@ impl GuiState {
                     ui.centered(lw / 2.0, lh / 2.0 - 4.0, &msg, WHITE);
                 }
             }
-            if ctx.sim.is_some() && !covered {
-                self.draw_toast(&mut ui, ctx);
-            }
             if let Some(keyboard) = keyboard
                 && self.top() == keyboard_screen.as_ref()
                 && (self.top() != Some(&Screen::SignEdit)
                     || self.sign.as_ref().is_some_and(|s| s.keyboard))
             {
                 keyboard.draw(&mut ui, self.keyboard_shift);
-            }
-            if self.top() != Some(&Screen::PhotoMode) {
-                self.draw_music_toast(&mut ui, ctx);
             }
             self.cursor_icon = if ctx.config.option_switch("dynamic_cursor", true) {
                 ui.cursor_icon

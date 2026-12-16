@@ -1200,7 +1200,7 @@ class WorldOracle {
             player.killed(mob);
             out.println("KILL " + mob.getClass().getSimpleName() + " " + String.join(" ", earned));
         }
-        for (int id : new int[] {280, 16462, 16392, 16393, 16498}) {
+        for (int id : new int[] {280, 1072, 16462, 16392, 16393, 16498, 16488, 16555, 232, 233, 730}) {
             earned.clear();
             var drop = new net.minecraft.core.entity.EntityItem(
                 world, 4, 20, 4, new net.minecraft.core.item.ItemStack(id, 1, 0));
@@ -1217,7 +1217,8 @@ class WorldOracle {
         }
         var result = new net.minecraft.core.player.inventory.slot.SlotResult(player, grid, grid, 0, 0, 0);
         for (int id : new int[] {
-                 650, 16398, 16402, 16385, 16406, 16413, 16495, 660, 16418, 16396, 16425, 16482, 662, 16498}) {
+                 650, 16398, 16402, 16385, 16406, 16413, 16495, 660, 16418, 16396, 16425, 16482, 662, 16498,
+                 16535, 16502, 16430, 16433, 824, 16563}) {
             earned.clear();
             result.onTake(new net.minecraft.core.item.ItemStack(id, 1, 0));
             out.println("CRAFT " + id + " " + String.join(" ", earned));

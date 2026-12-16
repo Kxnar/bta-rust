@@ -5,10 +5,13 @@
 //! and handed to the renderer as [`bta_render::Particle`]s, interpolated by the
 //! partial tick. A seeded [`JavaRandom`] keeps headless captures deterministic.
 
+mod dispatch;
+mod lit;
 use bta_core::rng::JavaRandom;
 use bta_render::{Particle, ParticleKind};
 use bta_world::{Aabb, BlockPos, Direction, World};
 use glam::DVec3;
+use lit::Lit;
 
 /// `GameSettings.PARTICLES_CAP` default: `ParticleEngine` keeps at most this many
 /// particles per layer.
@@ -30,8 +33,30 @@ struct Live {
     /// Older `EntityFX` slowed grounded particles to 0.7; BTA's base `Particle`
     /// (block debris and cracks) does not.
     ground_friction: bool,
-    /// Portal particles fly from `origin + offset` back towards `origin`.
-    origin: Option<(DVec3, DVec3)>,
+    motion: Motion,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Motion {
+    Normal,
+    Siphon {
+        pos: BlockPos,
+        face: Direction,
+        phase: f32,
+        swirl: f32,
+        pull: f32,
+    },
+    Boiling {
+        reverse: bool,
+    },
+    SnowShovel,
+    Portal {
+        origin: DVec3,
+    },
+    Firefly {
+        reversed: bool,
+        jitter: [f32; 3],
+    },
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -44,10 +69,9 @@ pub(crate) enum ParticleQuality {
 
 /// Owns every live particle of a session.
 pub(crate) struct ParticleSystem {
-    // ParticleEngine.WORLD_TEXTURE. All currently represented ParticleKind
-    // variants use this layer, including block debris, smoke and flames.
-    // Java reserves its separate entity list for footsteps, pickup animations
-    // and rubyglass lightning.
+    // ParticleEngine caps the normal and entity layers independently.
+    lit: Vec<Lit>,
+    pub(super) time: i64,
     live: Vec<Live>,
     eviction_rng: JavaRandom,
     rng: JavaRandom,
@@ -65,6 +89,8 @@ impl Default for ParticleSystem {
 impl ParticleSystem {
     pub(crate) fn new(seed: i64) -> Self {
         Self {
+            lit: Vec::new(),
+            time: 0,
             live: Vec::with_capacity(512),
             eviction_rng: JavaRandom::new(seed),
             rng: JavaRandom::new(seed),
@@ -77,7 +103,7 @@ impl ParticleSystem {
         self.cap = cap.max(1);
         self.quality = quality;
         if quality == ParticleQuality::None {
-            self.live.clear();
+            self.clear();
         }
     }
 
@@ -90,11 +116,12 @@ impl ParticleSystem {
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.live.len()
+        self.live.len() + self.lit.len()
     }
 
     pub(crate) fn clear(&mut self) {
         self.live.clear();
+        self.lit.clear();
     }
 
     pub(crate) fn rng(&mut self) -> &mut JavaRandom {
@@ -158,7 +185,7 @@ impl ParticleSystem {
             gravity: 0.0,
             collide: true,
             ground_friction: true,
-            origin: None,
+            motion: Motion::Normal,
         }
     }
 
@@ -264,12 +291,22 @@ impl ParticleSystem {
 
     /// `ParticleFlame`: slow drift, shrinks over its life.
     pub(crate) fn flame(&mut self, p: DVec3) {
-        // ParticleFlame keeps `motion * 0.01` of its (zero) spawn velocity.
-        let mut l = self.base(ParticleKind::Flame, p, DVec3::ZERO);
-        l.max_age = (8.0 / (self.rand() * 0.8 + 0.2)) as u32 + 4;
-        l.collide = false;
-        l.size = (self.rand() * 0.5 + 0.5) as f32 * 0.1;
-        self.push(l);
+        self.flame_with_velocity(p, DVec3::ZERO);
+    }
+
+    fn flame_with_velocity(&mut self, p: DVec3, velocity: DVec3) {
+        self.typed_flame(p, velocity, ParticleKind::Flame);
+    }
+
+    fn typed_flame(&mut self, p: DVec3, velocity: DVec3, kind: ParticleKind) {
+        let vel = self.jittered(velocity) * 0.01 + velocity;
+        let mut flame = self.base(kind, p, vel);
+        for axis in 0..3 {
+            flame.pos[axis] += f64::from((self.rng.next_float() - self.rng.next_float()) * 0.05);
+        }
+        flame.max_age = (8.0 / (self.rand() * 0.8 + 0.2)) as u32 + 4;
+        flame.collide = false;
+        self.push(flame);
     }
 
     /// `ParticleSmoke` (`scale` 1 = small, 2.5 = large).
@@ -309,6 +346,27 @@ impl ParticleSystem {
         self.push(smoke);
     }
 
+    /// BlockLogicEmber.animationTick draws both offsets even under a solid cover.
+    pub(crate) fn ember(&mut self, world: &World, pos: BlockPos) {
+        let x = f64::from(pos.x) + self.rand();
+        let z = f64::from(pos.z) + self.rand();
+        let above = pos.offset(Direction::Up);
+        let mut y = f64::from(pos.y) + 1.1;
+        match world.block(above) {
+            0 => {}
+            723 => y += f64::from((world.meta(above) & 7) + 1) * 0.125,
+            _ => return,
+        }
+        let smoke = DVec3::new(x, y + 0.3, z);
+        if self.rng.next_int_bounded(3) == 0 {
+            self.flame_with_velocity(DVec3::new(x, y, z), DVec3::Y * f64::from(0.01_f32));
+            for lift in [0.02_f32, 0.01] {
+                self.spawn_smoke(smoke, DVec3::Y * f64::from(lift), 2.5, false, false);
+            }
+        }
+        self.spawn_smoke(smoke, DVec3::Y * f64::from(0.015_f32), 2.5, false, false);
+    }
+
     pub(crate) fn vent_plume(&mut self, p: DVec3, charged: bool) {
         self.vent_smoke(p, 0.005, true, true);
         if charged {
@@ -325,8 +383,15 @@ impl ParticleSystem {
     }
 
     pub(crate) fn redstone_dust(&mut self, pos: DVec3) {
+        self.dust(pos, 10);
+    }
+    fn dust(&mut self, pos: DVec3, power: u8) {
         let velocity = self.jittered(DVec3::ZERO) * 0.1;
-        let mut dust = self.base(ParticleKind::RedstoneDust { stage: 7 }, pos, velocity);
+        let mut dust = self.base(
+            ParticleKind::RedstoneDust { stage: 7, power },
+            pos,
+            velocity,
+        );
         let tint = 0.6 + self.rand() as f32 * 0.4;
         for channel in &mut dust.color[..3] {
             *channel = (0.8 + (self.rand() * 0.2) as f32) * tint;
@@ -335,31 +400,26 @@ impl ParticleSystem {
         self.push(dust);
     }
 
-    /// `ParticleRain`: bounces off the ground once.
     pub(crate) fn rain_splash(&mut self, p: DVec3) {
-        let mut l = self.base(ParticleKind::RainSplash, p, DVec3::ZERO);
-        l.vel = DVec3::new(
-            self.spread(0.03),
-            self.rand() * 0.1 + 0.1,
-            self.spread(0.03),
-        );
-        l.gravity = 0.06;
-        l.size *= 0.5;
-        l.max_age = (8.0 / (self.rand() * 0.8 + 0.2)) as u32;
-        self.push(l);
+        self.water_drop(p, 0.06, DVec3::ZERO);
     }
 
-    /// `ParticleSplash` when something enters water.
     pub(crate) fn splash(&mut self, p: DVec3) {
-        let mut l = self.base(ParticleKind::Splash, p, DVec3::ZERO);
-        l.vel = DVec3::new(
-            self.spread(0.15),
-            self.rand() * 0.2 + 0.1,
-            self.spread(0.15),
-        );
-        l.gravity = 0.04;
-        l.size *= 0.6;
-        self.push(l);
+        self.water_drop(p, 0.04, DVec3::ZERO);
+    }
+
+    /// ParticleSplash inherits ParticleWaterDrop's sprite and initial motion.
+    fn water_drop(&mut self, p: DVec3, gravity: f64, velocity: DVec3) {
+        let stage = self.rng.next_int_bounded(4) as u8;
+        let mut vel = self.jittered(DVec3::ZERO) * 0.3;
+        vel.y = self.rand() * 0.2 + 0.1;
+        if velocity.y == 0. && (velocity.x != 0. || velocity.z != 0.) {
+            vel = velocity + DVec3::Y * 0.1;
+        }
+        let mut drop = self.base(ParticleKind::Splash { stage }, p, vel);
+        drop.gravity = gravity;
+        drop.max_age += 1;
+        self.push(drop);
     }
 
     /// `ParticleBubble`: rises and pops at the water surface.
@@ -381,25 +441,36 @@ impl ParticleSystem {
         self.push(bubble);
     }
 
-    /// `ParticlePortal`: spirals from a random offset back into the portal block.
-    pub(crate) fn portal(&mut self, block_center: DVec3) {
-        let offset = DVec3::new(self.spread(1.0), self.spread(1.0) * 0.5, self.spread(1.0));
-        let mut l = self.base(ParticleKind::Portal, block_center + offset, DVec3::ZERO);
-        let tint = (self.rand() * 0.6 + 0.4) as f32;
-        l.color = [tint * 0.9, tint * 0.3, tint, 1.0];
+    /// BlockLogicPortal.animationTick chooses a face and sends the particle out along its normal.
+    pub(crate) fn portal(&mut self, center: DVec3, meta: u8) {
+        let mut origin = center
+            + DVec3::from_array(std::array::from_fn(|_| {
+                f64::from(self.rng.next_float()) - 0.5
+            }));
+        let side = f64::from(self.rng.next_int_bounded(2) * 2 - 1);
+        let mut offset = DVec3::from_array(std::array::from_fn(|_| self.spread(0.25)));
+        let axis = if meta & 1 == 0 { 2 } else { 0 };
+        origin[axis] = center[axis] + side * 0.25;
+        offset[axis] = f64::from(self.rng.next_float()) * 2.0 * side;
+        let dye = if meta & 8 == 0 { 10 } else { meta >> 4 };
+        self.portal_at(origin, offset, dye);
+    }
+    fn portal_at(&mut self, origin: DVec3, offset: DVec3, dye: u8) {
+        let stage = self.rng.next_int_bounded(8) as u8;
+        let mut l = self.base(ParticleKind::Portal { dye, stage }, origin, offset);
+        let tint = self.rng.next_float() * 0.6 + 0.4;
+        l.color = [tint, tint, tint, 1.0];
+        l.size = (self.rng.next_float() * 0.2 + 0.5) * 0.1;
         l.max_age = (self.rand() * 10.0) as u32 + 40;
-        l.collide = false;
-        l.origin = Some((block_center, offset));
+        l.motion = Motion::Portal { origin };
         self.push(l);
     }
 
     pub(crate) fn lava_spark(&mut self, p: DVec3) {
         let mut l = self.base(ParticleKind::LavaSpark, p, DVec3::ZERO);
-        l.vel = DVec3::new(
-            self.spread(0.08),
-            self.rand() * 0.4 + 0.05,
-            self.spread(0.08),
-        );
+        l.vel = self.jittered(DVec3::ZERO) * 0.8;
+        l.vel.y = self.rand() * 0.4 + 0.05;
+        l.size *= self.rng.next_float() * 2. + 0.2;
         l.gravity = 0.03;
         l.max_age = (16.0 / (self.rand() * 0.8 + 0.2)) as u32;
         self.push(l);
@@ -423,15 +494,16 @@ impl ParticleSystem {
     /// `ParticleHeart`: floats upwards.
     pub(crate) fn heart(&mut self, p: DVec3) {
         let mut l = self.base(ParticleKind::Heart, p, DVec3::ZERO);
-        l.vel = DVec3::new(self.spread(0.02), 0.1, self.spread(0.02));
+        l.vel = self.jittered(DVec3::ZERO) * 0.01 + DVec3::Y * 0.1;
+        l.size *= 1.5;
         l.gravity = 0.0;
         l.collide = false;
-        l.max_age = 16;
+        l.max_age = 17;
         self.push(l);
     }
 
     pub(crate) fn slime_chunk(&mut self, pos: DVec3) {
-        let uv = [self.rand() as f32 * 0.75, self.rand() as f32 * 0.75];
+        let uv = [self.rand() as f32 * 0.75; 2];
         let velocity = self.jittered(DVec3::ZERO);
         let mut p = self.base(ParticleKind::SlimeChunk { uv }, pos, velocity);
         p.gravity = 0.08;
@@ -441,14 +513,24 @@ impl ParticleSystem {
         self.push(p);
     }
 
-    /// Glowing firefly that wanders around a light source.
-    pub(crate) fn firefly(&mut self, p: DVec3, color: [f32; 3]) {
-        let mut l = self.base(ParticleKind::Firefly, p, DVec3::ZERO);
-        l.vel = DVec3::new(self.spread(0.02), self.spread(0.01), self.spread(0.02));
-        l.color = [color[0], color[1], color[2], 1.0];
-        l.size = 0.05;
-        l.max_age = 60 + self.rng.next_int_bounded(60) as u32;
-        l.collide = false;
+    pub(crate) fn firefly(&mut self, p: DVec3, color: u8) {
+        self.firefly_with_velocity(p, color, DVec3::ZERO);
+    }
+    fn firefly_with_velocity(&mut self, p: DVec3, color: u8, v: DVec3) {
+        let mut l = self.base(ParticleKind::Firefly, p, DVec3::splat(0.01) + v);
+        let [r, g, b] = match color {
+            1 => [1., 0.9, 0.58],
+            2 => [0.67, 1., 0.99],
+            3 => [1., 0.25, 0.25],
+            _ => [0.7, 0.95, 0.35],
+        };
+        l.color = [r, g, b, 1.];
+        l.size = 0.2;
+        l.max_age = 24 + self.rng.next_int_bounded(6) as u32;
+        l.motion = Motion::Firefly {
+            reversed: self.rng.next_int_bounded(2) == 0,
+            jitter: std::array::from_fn(|_| self.rng.next_float() * 0.06 - 0.03),
+        };
         self.push(l);
     }
 
@@ -462,8 +544,8 @@ impl ParticleSystem {
             l.vel = off.normalize_or_zero() * (0.5 / (off.length() + 0.1)) * self.rand() * 0.2;
             let gray = (self.rand() * 0.3 + 0.7) as f32;
             l.color = [gray, gray, gray, 1.0];
-            l.size = ((self.rand() * 0.5 + 0.5) * 0.4) as f32;
-            l.max_age = (16.0 / (self.rand() * 0.8 + 0.2)) as u32 + 2;
+            l.size = ((self.rand() * self.rand() * 6. + 1.) * 0.1) as f32;
+            l.max_age = (16.0 / (self.rand() * 0.8 + 0.2)) as u32 + 3;
             l.gravity = -0.004;
             l.collide = false;
             self.push(l);
@@ -473,6 +555,9 @@ impl ParticleSystem {
 
     /// `ParticleNote`: a coloured note rising off a note block (`pitch` 0..24).
     pub(crate) fn note(&mut self, p: DVec3, pitch: u8) {
+        self.note_with_velocity(p, pitch, DVec3::ZERO);
+    }
+    fn note_with_velocity(&mut self, p: DVec3, pitch: u8, v: DVec3) {
         let mut l = self.base(ParticleKind::Note, p, DVec3::ZERO);
         let t = f32::from(pitch) / 24.0;
         let c = |o: f32| ((t + o) * std::f32::consts::TAU).sin() * 0.65 + 0.35;
@@ -482,9 +567,9 @@ impl ParticleSystem {
             c(2.0 / 3.0).max(0.0),
             1.0,
         ];
-        l.vel = DVec3::new(0.0, 0.2, 0.0) * 0.01;
+        l.vel = self.jittered(v) * 0.01 + DVec3::Y * 0.2;
         l.size *= 0.75 * 2.0;
-        l.max_age = 6;
+        l.max_age = 7;
         l.collide = false;
         self.push(l);
     }
@@ -511,15 +596,7 @@ impl ParticleSystem {
             K::BlockBreak { .. } => {}
             K::VentSmoke { lift } => self.vent_smoke(p, lift, true, true),
             K::VentFlame { velocity } => {
-                let vel = self.jittered(velocity) * 0.01 + velocity;
-                let mut flame = self.base(ParticleKind::Flame, p, vel);
-                for axis in 0..3 {
-                    flame.pos[axis] +=
-                        f64::from((self.rng.next_float() - self.rng.next_float()) * 0.05);
-                }
-                flame.max_age = (8.0 / (self.rand() * 0.8 + 0.2)) as u32 + 4;
-                flame.collide = false;
-                self.push(flame);
+                self.flame_with_velocity(p, velocity);
             }
             K::Flame => self.flame(p),
             K::Smoke => self.smoke(p, 1.0),
@@ -539,18 +616,7 @@ impl ParticleSystem {
                 self.push(puff);
             }
             K::FishingBubble { velocity } => self.bubble_with_velocity(p, velocity),
-            K::FishingSplash { velocity } => {
-                let mut splash = self.base(ParticleKind::Splash, p, DVec3::ZERO);
-                if velocity.y == 0. && (velocity.x != 0. || velocity.z != 0.) {
-                    splash.vel = velocity + DVec3::Y * 0.1;
-                } else {
-                    splash.vel *= 0.3;
-                    splash.vel.y = self.rand() * 0.2 + 0.1;
-                }
-                splash.max_age = (8.0 / (self.rand() * 0.8 + 0.2)) as u32;
-                splash.gravity = 0.04;
-                self.push(splash);
-            }
+            K::FishingSplash { velocity } => self.water_drop(p, 0.04, velocity),
             K::Splash => {
                 for _ in 0..8 {
                     let q = p + DVec3::new(self.spread(0.5), 0.0, self.spread(0.5));
@@ -566,7 +632,27 @@ impl ParticleSystem {
                     self.splash(splash);
                 }
             }
-            K::Portal => self.portal(p),
+            K::Rubyglass { face } => self.rubyglass(p, face),
+            K::ArrowTrail { velocity } => self.puff(p, velocity, "arrowtrail", 0),
+            K::ItemFragment { item } => self.item(p, item),
+            K::VentTrail { velocity } => self.spawn_smoke(
+                p,
+                DVec3::new(velocity.x, velocity.y, velocity.x),
+                2.5,
+                true,
+                false,
+            ),
+            K::AcidBurst { width, height } => {
+                for _ in 0..6 {
+                    let q = p + DVec3::new(
+                        self.spread(width * 0.5),
+                        self.rand() * height,
+                        self.spread(width * 0.5),
+                    );
+                    self.boiling(q, DVec3::Y * 0.02, true);
+                }
+            }
+            K::Portal => self.portal(p, 0),
             K::Heart => {
                 for _ in 0..7 {
                     let q = p + DVec3::new(self.spread(0.5), self.rand() * 0.5, self.spread(0.5));
@@ -575,7 +661,7 @@ impl ParticleSystem {
             }
             K::Crit => self.crit(p),
             K::Note { pitch, .. } => self.note(p, pitch),
-            K::Firefly => self.firefly(p, [0.6, 1.0, 0.3]),
+            K::Firefly { color } => self.firefly(p, color),
         }
     }
 
@@ -585,9 +671,105 @@ impl ParticleSystem {
             let id = world.block(BlockPos::from_coords(p.to_array()));
             id != 0 && world.blocks.is_collidable(id) && !world.blocks.is_liquid(id)
         };
+        self.tick_lit();
+        let mut pops = Vec::new();
+        let mut trails = Vec::new();
         self.live.retain_mut(|l| {
             l.prev = l.pos;
             l.age += 1;
+            if let Motion::Siphon {
+                pos,
+                face,
+                phase,
+                swirl,
+                pull,
+            } = l.motion
+            {
+                let center =
+                    DVec3::new(pos.x.into(), pos.y.into(), pos.z.into()) + DVec3::splat(0.5);
+                let (x, y, z) = face.normal();
+                let normal = DVec3::new(x.into(), y.into(), z.into());
+                let wander =
+                    (f64::from(l.age - 1) * 0.15 + f64::from(phase) * std::f64::consts::TAU).sin()
+                        * 0.1;
+                l.pos += bta_world::entities::siphon_velocity(
+                    center,
+                    normal,
+                    l.pos,
+                    wander,
+                    0.8 + f64::from(swirl) * 0.4,
+                    0.85 + f64::from(pull) * 0.3,
+                );
+                return l.age <= l.max_age
+                    && center.distance_squared(l.pos) >= 0.35 * 0.35
+                    && matches!(
+                        world.block(BlockPos::from_coords(l.pos.to_array())),
+                        270 | 271
+                    );
+            }
+            match l.kind {
+                ParticleKind::Boiling { acid, .. } => {
+                    let Motion::Boiling { reverse } = l.motion else {
+                        unreachable!()
+                    };
+                    let cell =
+                        BlockPos::from_coords(if acid { l.pos.trunc() } else { l.pos }.to_array());
+                    let inside = if acid {
+                        matches!(world.block(cell), 1062 | 1063)
+                    } else {
+                        matches!(world.block(cell), 270 | 271)
+                    };
+                    if inside {
+                        let angle = (l.age % 101) as f32 * 0.95;
+                        let d = if reverse { -30. } else { 30. };
+                        l.vel =
+                            DVec3::new(f64::from(angle.sin() / d), 0.2, f64::from(angle.cos() / d));
+                    } else {
+                        l.vel.y = l.vel.y.clamp(-0.05, if acid { 0.05 } else { 0.005 });
+                        l.max_age = l.max_age.min(l.age + 7);
+                    }
+                    move_particle(l, world);
+                    l.vel *= 0.85;
+                    if l.max_age == l.age + 5 {
+                        l.kind = ParticleKind::Boiling {
+                            acid,
+                            popping: true,
+                        };
+                        pops.push((l.pos, acid));
+                    }
+                    return l.age <= l.max_age;
+                }
+                ParticleKind::Drip { .. } => {
+                    if l.age >= l.max_age / 4 {
+                        l.vel.y -= 0.02;
+                        move_particle(l, world);
+                    }
+                    return l.age <= l.max_age;
+                }
+                ParticleKind::Leaf { .. } => {
+                    let [dir, power] = world.wind_at(self.time, l.pos);
+                    let (sin, cos) = (f64::from(dir) * std::f64::consts::TAU).sin_cos();
+                    if l.age == 1 || l.vel.y != 0. {
+                        l.vel += DVec3::new(cos, 0., sin) * f64::from(power * 0.01);
+                    }
+                    l.vel.y -= 0.005;
+                    move_particle(l, world);
+                    l.vel *= 0.98;
+                    return l.age <= l.max_age;
+                }
+                ParticleKind::ItemFragment { .. } => {
+                    l.vel.y -= l.gravity;
+                    move_particle(l, world);
+                    l.vel *= 0.98;
+                    return l.age <= l.max_age;
+                }
+                _ => {}
+            }
+            if l.kind == ParticleKind::LavaSpark
+                && self.rng.next_float() > l.age as f32 / l.max_age as f32
+            {
+                trails.push((l.pos, l.vel));
+            }
             if l.kind == ParticleKind::AshMote {
                 if l.age > l.max_age {
                     return false;
@@ -610,13 +792,20 @@ impl ParticleSystem {
             }
             if matches!(
                 l.kind,
-                ParticleKind::RedstoneDust { .. } | ParticleKind::Smoke | ParticleKind::LargeSmoke
+                ParticleKind::Puff { .. }
+                    | ParticleKind::RedstoneDust { .. }
+                    | ParticleKind::Smoke
+                    | ParticleKind::LargeSmoke
             ) {
                 if l.age > l.max_age {
                     return false;
                 }
                 l.vel.y -= l.gravity;
                 move_particle(l, world);
+                if matches!(l.motion, Motion::SnowShovel) {
+                    l.vel *= 0.99;
+                    return true;
+                }
                 if l.pos.y == l.prev.y {
                     l.vel.x *= 1.1;
                     l.vel.z *= 1.1;
@@ -624,15 +813,33 @@ impl ParticleSystem {
                 l.vel *= 0.96;
                 return true;
             }
+            match l.motion {
+                Motion::Portal { origin } => {
+                    let t = (l.age - 1) as f32 / l.max_age as f32;
+                    let k = 1.0 - (-t + t * t * 2.0);
+                    l.pos = origin + l.vel * f64::from(k) + DVec3::Y * f64::from(1.0 - t);
+                    return l.age <= l.max_age;
+                }
+                Motion::Firefly { reversed, .. } => {
+                    if l.age > l.max_age && firefly_brightness(l.age) < 0.01 {
+                        return false;
+                    }
+                    let angle = l.age as f32 * 0.15;
+                    l.vel.x = f64::from(angle.sin() / 60.);
+                    l.vel.z = f64::from(angle.cos() / 60.);
+                    if reversed {
+                        l.vel = -l.vel;
+                    }
+                    move_particle(l, world);
+                    return true;
+                }
+                Motion::Normal
+                | Motion::SnowShovel
+                | Motion::Boiling { .. }
+                | Motion::Siphon { .. } => {}
+            }
             if l.age >= l.max_age {
                 return false;
-            }
-            if let Some((origin, offset)) = l.origin {
-                // ParticlePortal.onUpdate: pos = origin + offset * (1 - t) with a lift.
-                let t = l.age as f64 / l.max_age as f64;
-                let k = 1.0 - (-t + t * t * 2.0);
-                l.pos = origin + offset * k + DVec3::new(0.0, 1.0 - t, 0.0);
-                return true;
             }
             l.vel.y -= l.gravity;
             let next = l.pos + l.vel;
@@ -648,7 +855,10 @@ impl ParticleSystem {
                             l.vel.x *= 0.7;
                             l.vel.z *= 0.7;
                         }
-                        if axis == 1 && l.kind == ParticleKind::RainSplash && l.age > 1 {
+                        if axis == 1
+                            && matches!(l.kind, ParticleKind::Splash { .. })
+                            && self.rng.next_double() < 0.5
+                        {
                             return false;
                         }
                     } else {
@@ -660,12 +870,25 @@ impl ParticleSystem {
                 l.pos = next;
             }
             l.vel *= match l.kind {
-                ParticleKind::DeathPuff => 0.9,
-                ParticleKind::Flame => 0.96,
+                ParticleKind::DeathPuff | ParticleKind::Explosion => 0.9,
+                ParticleKind::Heart => 0.86,
+                ParticleKind::Note => 0.66,
+                ParticleKind::LavaSpark => 0.999,
+                ParticleKind::Flame | ParticleKind::BlueFlame | ParticleKind::SoulFlame => 0.96,
                 _ => 0.98,
             };
             true
         });
+        for (pos, acid) in pops {
+            if acid {
+                self.puff(pos, DVec3::ZERO, "arrowtrail", 1)
+            } else {
+                self.spawn_smoke(pos, DVec3::ZERO, 1., false, true)
+            }
+        }
+        for (pos, velocity) in trails {
+            self.spawn_smoke(pos, velocity, 1., false, false);
+        }
     }
 
     /// Renderer particles interpolated to `partial` (0..=1).
@@ -674,29 +897,50 @@ impl ParticleSystem {
         self.live
             .iter()
             .filter_map(|l| {
-                let kind = if matches!(l.kind, ParticleKind::RedstoneDust { .. }) {
+                let kind = if let ParticleKind::RedstoneDust { power, .. } = l.kind {
                     if l.age == 0 {
                         return None;
                     }
                     ParticleKind::RedstoneDust {
                         stage: (7 - l.age * 7 / l.max_age) as u8,
+                        power,
                     }
                 } else {
                     l.kind
                 };
                 let age = ((l.age as f32 + partial) / l.max_age.max(1) as f32).clamp(0.0, 1.0);
                 let size = match l.kind {
+                    ParticleKind::Drip { .. } => {
+                        l.size * (l.age.min(l.max_age / 4 - 1) as f32 / (l.max_age / 4) as f32)
+                    }
+                    ParticleKind::Portal { .. } => l.size * (1. - (1. - age).powi(2)),
+                    ParticleKind::LavaSpark => l.size * (1. - age * age),
                     // Flames shrink: scale * (1 - age^2 * 0.5).
-                    ParticleKind::Flame => l.size * (1.0 - age * age * 0.5),
+                    ParticleKind::Flame | ParticleKind::BlueFlame | ParticleKind::SoulFlame => {
+                        l.size * (1.0 - age * age * 0.5)
+                    }
                     // Smoke and redstone dust grow during the opening fraction.
-                    ParticleKind::Smoke
+                    ParticleKind::Puff { .. }
+                    | ParticleKind::Heart
+                    | ParticleKind::Note
+                    | ParticleKind::Smoke
                     | ParticleKind::LargeSmoke
                     | ParticleKind::RedstoneDust { .. } => l.size * (age * 32.0).clamp(0.0, 1.0),
                     _ => l.size,
                 };
                 let mut color = l.color;
-                if l.kind == ParticleKind::Firefly {
-                    color[3] = (age * std::f32::consts::PI).sin().max(0.0);
+
+                if let Motion::Firefly { jitter, .. } = l.motion {
+                    let pulse = firefly_brightness(l.age) * 2. - 1.;
+                    for (i, min) in [96. / 255., 54. / 255., 0.].into_iter().enumerate() {
+                        let mid = color[i];
+                        let span = if pulse < 0. {
+                            mid - min
+                        } else {
+                            (1. - mid).min(0.25)
+                        };
+                        color[i] = mid + pulse * span + jitter[i];
+                    }
                 }
                 Some(Particle {
                     kind,
@@ -706,8 +950,13 @@ impl ParticleSystem {
                     color,
                 })
             })
+            .chain(self.lit_particles(partial))
             .collect()
     }
+}
+
+fn firefly_brightness(age: u32) -> f32 {
+    ((f64::from(age) * 0.25).sin() + 1.) as f32 * 0.5
 }
 
 fn move_particle(particle: &mut Live, world: &World) {
@@ -720,6 +969,12 @@ fn move_particle(particle: &mut Live, world: &World) {
         let mut target = particle.pos;
         target[axis] += motion;
         let block = BlockPos::from_coords(target.to_array());
+        if matches!(particle.kind, ParticleKind::Leaf { .. })
+            && matches!(world.block(block), 290..=300)
+        {
+            particle.pos = target;
+            continue;
+        }
         let hit = bta_world::physics::collision_boxes(world, block)
             .into_iter()
             .find_map(|b| {
@@ -1031,13 +1286,17 @@ mod tests {
                 impact: 0.2,
             }));
             let kinds: Vec<_> = ps.render(0.0).iter().map(|p| p.kind).collect();
+            assert!(
+                kinds
+                    .iter()
+                    .any(|k| matches!(k, ParticleKind::Splash { stage: 0..=3 }))
+            );
             for k in [
                 ParticleKind::Explosion,
                 ParticleKind::LargeSmoke,
                 ParticleKind::Note,
                 ParticleKind::Flame,
                 ParticleKind::Bubble,
-                ParticleKind::Splash,
             ] {
                 assert!(kinds.contains(&k), "{k:?}");
             }
@@ -1047,7 +1306,7 @@ mod tests {
             let run = || {
                 let mut ps = ParticleSystem::new(42);
                 ps.rain_splash(DVec3::new(0.5, 120.0, 0.5));
-                ps.portal(DVec3::new(0.5, 120.5, 0.5));
+                ps.portal(DVec3::new(0.5, 120.5, 0.5), 0);
                 for _ in 0..3 {
                     ps.tick(&world);
                 }
@@ -1056,14 +1315,49 @@ mod tests {
             assert_eq!(run(), run());
             let mut ps = ParticleSystem::new(1);
             let c = DVec3::new(0.5, 120.5, 0.5);
-            ps.portal(c);
-            let start = ps.render(0.0)[0].pos.distance(c);
-            for _ in 0..30 {
+            for meta in 0..=255 {
+                ps.clear();
+                ps.portal(c, meta);
+                let initial = ps.render(0.)[0];
+                let ParticleKind::Portal { dye, stage } = initial.kind else {
+                    panic!()
+                };
+                assert_eq!(dye, if meta & 8 == 0 { 10 } else { meta >> 4 });
+                assert!(stage < 8);
+                let axis = if meta & 1 == 0 { 2 } else { 0 };
+                assert_eq!((initial.pos[axis] - c[axis]).abs(), 0.25);
+                assert_eq!(initial.size, 0.);
+                let lifetime = ps.live[0].max_age;
+                for _ in 0..lifetime {
+                    ps.tick(&world);
+                }
+                let last = ps.render(0.)[0];
+                assert_eq!(last.kind, initial.kind);
+                assert!((0.05..=0.07).contains(&last.size));
+                ps.tick(&world);
+                assert_eq!(ps.len(), 0);
+            }
+            for color in 0..4 {
+                ps.firefly(c, color);
+            }
+            for _ in 0..6 {
                 ps.tick(&world);
             }
-            if let Some(p) = ps.render(0.0).first() {
-                assert!(p.pos.distance(c) < start + 1.0);
+            let bright = ps.render(0.);
+            assert_eq!(bright.len(), 4);
+            assert!(bright.iter().all(|p| p.size == 0.2 && p.color[3] == 1.));
+            for _ in 6..19 {
+                ps.tick(&world);
             }
+            assert!(
+                ps.render(0.)
+                    .iter()
+                    .all(|p| p.color[2] < 0.04 && p.color[3] == 1.)
+            );
+            for _ in 19..44 {
+                ps.tick(&world);
+            }
+            assert_eq!(ps.len(), 0);
         }
     }
 }

@@ -239,6 +239,24 @@ impl Sim {
             }
         }
     }
+    // TileEntityJukebox.dropContents uses a higher spawn range than ordinary block drops.
+    pub(super) fn eject_record(&mut self, p: BlockPos, record: u16) -> SimEvent {
+        let [x, y, z] = [(); 3].map(|_| f64::from(self.drop_rng.next_float() * 0.7));
+        let pos = DVec3::new(
+            f64::from(p.x) + (x + f64::from(0.15_f32)),
+            f64::from(p.y) + (y + 0.06000000238418579 + 0.6),
+            f64::from(p.z) + (z + f64::from(0.15_f32)),
+        );
+        let velocity = crate::entities::item_throw_velocity(&mut self.drop_rng);
+        self.drop_stack(ItemStack::new(record, 1), pos, velocity);
+        self.world.set_container(p, Container::Jukebox(None));
+        self.world.set_block(p, JUKEBOX, 0);
+        SimEvent::Record {
+            pos: p,
+            event: None,
+        }
+    }
+
     /// Block.onRemoved runs for both player breaks and explosion destruction.
     pub(super) fn spill_removed_block(&mut self, p: BlockPos, id: u16) -> Option<SimEvent> {
         let center = DVec3::new(p.x as f64 + 0.5, p.y as f64 + 0.25, p.z as f64 + 0.5);
@@ -260,11 +278,7 @@ impl Sim {
                 items.push(*filter);
             }
             if let Container::Jukebox(Some(record)) = container {
-                items.push(Some(ItemStack::new(record, 1)));
-                stop_record = Some(SimEvent::Record {
-                    pos: p,
-                    event: None,
-                });
+                stop_record = Some(self.eject_record(p, record));
             }
             if matches!(
                 container,
@@ -707,23 +721,31 @@ impl Sim {
         self.world.set_block(p, inverted, meta);
     }
 
+    fn switch_click(&mut self, p: BlockPos, id: u16, meta: u8, powered: bool) {
+        self.world.set_metadata_without_neighbor_updates(p, meta);
+        self.switch_sounds.push((p, powered));
+        self.circuit_reactions(&mut [p].into(), self.ticks);
+        for d in Direction::ALL {
+            self.neighbor_changed(p, p.offset(d), self.ticks);
+        }
+        if let Some(face) = redstone::switch_mount(id, meta) {
+            self.notify_through(p, face, self.ticks);
+        }
+    }
+
     pub(super) fn operate_toggle(&mut self, p: BlockPos, id: u16, meta: u8, yaw: f32) -> bool {
         let opened = match id {
             LEVER_COBBLE_STONE => {
-                self.world.set_block(p, id, meta ^ 16);
-                self.switch_sounds.push((p, meta & 16 == 0));
-                self.circuit_reactions(&mut [p].into(), self.ticks);
+                self.switch_click(p, id, meta ^ 16, meta & 16 == 0);
                 return true;
             }
             id if block_props::is_button(id) => {
                 if meta & 8 == 0 {
-                    self.world.set_block(p, id, meta | 8);
                     self.button_releases.insert(
                         p,
                         self.ticks + if matches!(id, 471 | 472) { 10 } else { 20 },
                     );
-                    self.switch_sounds.push((p, true));
-                    self.circuit_reactions(&mut [p].into(), self.ticks);
+                    self.switch_click(p, id, meta | 8, true);
                     return true;
                 }
                 return false;
@@ -1003,17 +1025,7 @@ impl Sim {
             if let Some(record) = record
                 && (!self.player.crouched || self.inventory.held().is_none())
             {
-                self.drop_stack(
-                    ItemStack::new(record, 1),
-                    effects::center(p) + DVec3::Y,
-                    DVec3::ZERO,
-                );
-                self.world.set_container(p, Container::Jukebox(None));
-                self.world.set_block(p, JUKEBOX, 0);
-                events.push(SimEvent::Record {
-                    pos: p,
-                    event: None,
-                });
+                events.push(self.eject_record(p, record));
                 return true;
             } else if !carrying
                 && record.is_none()

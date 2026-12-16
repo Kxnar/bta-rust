@@ -89,6 +89,7 @@ fn click_actions(
     attack_held: bool,
     use_held: bool,
     auto_hit: bool,
+    accumulated: f64,
 ) -> (AttackClick, bool) {
     *cooldown = cooldown.saturating_sub(1);
     let due = *cooldown == 0;
@@ -104,6 +105,11 @@ fn click_actions(
     let use_item = use_pressed || due && use_held && attack == AttackClick::Inactive;
     if attack != AttackClick::Inactive || use_item {
         *cooldown = 4;
+        // A fresh use belongs to this frame. Ticks already owed before the
+        // press cannot count as time spent holding it (e.g. insert then eject).
+        if use_pressed {
+            *cooldown += ((accumulated / super::TICK) as u32).saturating_sub(1);
+        }
     }
     (attack, use_item)
 }
@@ -493,6 +499,7 @@ impl LiveApp {
                 lmb,
                 rmb,
                 self.launcher.config.auto_hit,
+                s.acc,
             );
             input.attack_click = Some(attack);
             input.use_pressed = use_item;
@@ -736,6 +743,7 @@ impl LiveApp {
         }
         // Achievements and statistics the simulation recorded this tick.
         self.gui.achievements.collect_sim_progress(&mut s.sim);
+        self.gui.achievements.show_hints();
         if s.sim.ticks.is_multiple_of(20) {
             self.gui.achievements.stats.clone_from(s.sim.stats());
         }
@@ -901,31 +909,40 @@ mod click_tests {
             );
         }
         {
+            let mut clock = 0;
+            let tick = super::super::TICK;
+            let uses: Vec<_> = (0..9)
+                .filter(|&i| {
+                    let acc = f64::from((5 - i).max(1)) * tick;
+                    click_actions(&mut clock, false, i == 0, false, true, true, acc).1
+                })
+                .collect();
+            assert_eq!(uses, [0, 8]);
             let mut clock = 10_004;
             assert_eq!(
-                click_actions(&mut clock, false, false, true, true, true),
+                click_actions(&mut clock, false, false, true, true, true, tick),
                 (AttackClick::Inactive, false)
             );
             assert_eq!(
-                click_actions(&mut clock, true, false, true, true, true),
+                click_actions(&mut clock, true, false, true, true, true, tick),
                 (AttackClick::Any, false)
             );
             for _ in 0..3 {
                 assert_eq!(
-                    click_actions(&mut clock, false, false, true, true, true),
+                    click_actions(&mut clock, false, false, true, true, true, tick),
                     (AttackClick::Inactive, false)
                 );
             }
             assert_eq!(
-                click_actions(&mut clock, false, false, true, true, false),
+                click_actions(&mut clock, false, false, true, true, false, tick),
                 (AttackClick::Tile, false)
             );
             assert_eq!(
-                click_actions(&mut clock, false, true, true, true, true),
+                click_actions(&mut clock, false, true, true, true, true, tick),
                 (AttackClick::Inactive, true)
             );
             assert_eq!(
-                click_actions(&mut clock, false, false, true, false, true),
+                click_actions(&mut clock, false, false, true, false, true, tick),
                 (AttackClick::Inactive, false)
             );
         }

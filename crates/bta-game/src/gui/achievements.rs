@@ -1,6 +1,7 @@
 //! The achievement tree, client profile unlocks, and achievement toasts.
 
 mod background;
+mod toasts;
 
 use super::{
     GuiContext, GuiState, Rgba, Ui, WHITE, YELLOW, centered_left, draw_item_icon, sheets, wrap,
@@ -9,18 +10,15 @@ use crate::config::key_display;
 use bta_core::registry::{AchievementDef, RegistryBundle};
 use bta_render::UiTexture;
 use bta_world::ItemStack;
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
-use std::time::Instant;
-
-/// Seconds a toast stays (including its slide in/out).
-pub(crate) const TOAST_SECONDS: f32 = 3.0;
 
 #[derive(Default)]
 pub(crate) struct Achievements {
     unlocked: BTreeSet<String>,
-    toasts: VecDeque<(String, Instant)>,
+    toasts: toasts::Toasts,
     path: Option<PathBuf>,
+    has_profile: bool,
     /// The simulation's statistics (`Sim::stats`: blocks mined, items crafted, kills...).
     pub(crate) stats: BTreeMap<String, i64>,
 }
@@ -33,11 +31,11 @@ impl Achievements {
     pub(crate) fn load(path: PathBuf) -> Self {
         let unlocked = std::fs::read(&path)
             .ok()
-            .and_then(|b| serde_json::from_slice::<BTreeSet<String>>(&b).ok())
-            .unwrap_or_default();
+            .and_then(|b| serde_json::from_slice::<BTreeSet<String>>(&b).ok());
         Self {
-            unlocked,
-            toasts: VecDeque::new(),
+            has_profile: unlocked.is_some(),
+            unlocked: unlocked.unwrap_or_default(),
+            toasts: toasts::Toasts::default(),
             path: Some(path),
             stats: BTreeMap::new(),
         }
@@ -60,7 +58,7 @@ impl Achievements {
             };
             if self.unlocked.insert(a.key.clone()) {
                 if toast {
-                    self.toasts.push_back((a.key.clone(), Instant::now()));
+                    self.toasts.unlock(a.key.clone());
                 }
                 out.push(a.key.clone());
             }
@@ -74,11 +72,12 @@ impl Achievements {
     pub(crate) fn wipe(&mut self) {
         self.unlocked.clear();
         self.stats.clear();
-        self.toasts.clear();
+        self.toasts = Default::default();
         self.save();
     }
 
-    fn save(&self) {
+    fn save(&mut self) {
+        self.has_profile = true;
         if let Some(p) = &self.path
             && let Ok(json) = serde_json::to_vec(&self.unlocked)
         {
@@ -96,39 +95,35 @@ impl Achievements {
     }
 
     pub(crate) fn restore_into_sim(&self, sim: &mut bta_world::Sim) {
-        sim.restore_achievement_unlocks(self.unlocked.iter().map(String::as_str));
+        // A legacy world can seed a missing profile. Once the profile exists,
+        // old world snapshots must not undo a revoke or a stats wipe.
+        if self.has_profile {
+            sim.apply_achievement_profile(&self.unlocked);
+        }
     }
 
     pub(crate) fn collect_sim_progress(&mut self, sim: &mut bta_world::Sim) {
         let toasts = sim.drain_achievement_toasts();
         self.sync_from_sim(&sim.registry, toasts.iter().map(String::as_str), true);
-    }
-
-    /// The toast to draw now with its age in seconds (older ones expire).
-    pub(crate) fn current_toast(&mut self) -> Option<(String, f32)> {
-        while let Some((_, at)) = self.toasts.front() {
-            if at.elapsed().as_secs_f32() > TOAST_SECONDS {
-                self.toasts.pop_front();
-                // The next toast starts when the previous one leaves.
-                if let Some(next) = self.toasts.front_mut() {
-                    next.1 = Instant::now();
-                }
-            } else {
-                break;
-            }
+        if self.unlocked.len() <= sim.unlocked_achievements().len() {
+            return;
         }
-        self.toasts
-            .front()
-            .map(|(k, at)| (k.clone(), at.elapsed().as_secs_f32()))
+        // A revoke removes progress from the profile too, including descendants.
+        let before = self.unlocked.len();
+        self.unlocked.retain(|key| {
+            sim.registry
+                .achievements
+                .iter()
+                .find(|a| a.key == *key)
+                .is_none_or(|a| {
+                    sim.unlocked_achievements()
+                        .contains(if a.id.is_empty() { key } else { &a.id })
+                })
+        });
+        if self.unlocked.len() != before {
+            self.save();
+        }
     }
-}
-
-/// Toast slide offset (0 = fully shown, 1 = above the screen), `GuiAchievement`.
-pub(crate) fn toast_slide(age: f32) -> f32 {
-    let t = age / TOAST_SECONDS;
-    let edge = if t < 0.5 { t * 2.0 } else { (1.0 - t) * 2.0 };
-    let e = (1.0 - edge * 4.0).clamp(0.0, 1.0);
-    e * e * e
 }
 
 /// Pan and page of the achievement tree screen.
@@ -151,41 +146,6 @@ fn ay(a: &bta_core::registry::AchievementDef) -> i32 {
 }
 
 impl GuiState {
-    /// "Achievement get!" toast sliding down at the top right.
-    pub(super) fn draw_toast(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>) {
-        let Some((key, age)) = self.achievements.current_toast() else {
-            return;
-        };
-        if age > TOAST_SECONDS {
-            return;
-        }
-        let Some(a) = ctx
-            .assets
-            .registry
-            .achievements
-            .iter()
-            .find(|a| a.key == key)
-        else {
-            return;
-        };
-        let y = -32.0 * toast_slide(age);
-        let x = ui.lw - 160.0;
-        if !ui.sheet("toast", [0.0, 0.0, 160.0, 32.0], x, y) {
-            ui.panel([x, y, 160.0, 32.0]);
-        }
-        ui.text(x + 30.0, y + 7.0, "Achievement get!", [255, 255, 0, 255]);
-        let name = ctx.assets.lang.translate(&a.name_key).to_string();
-        ui.text(x + 30.0, y + 18.0, &name, WHITE);
-        draw_item_icon(
-            ui,
-            ctx,
-            ItemStack::with_meta(a.icon_item_id, 1, a.icon_meta.max(0)),
-            x + 8.0,
-            y + 8.0,
-            16.0,
-        );
-    }
-
     pub(super) fn achievements_screen(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>) {
         let (w, h) = (ui.lw, ui.lh);
         let [mx, my] = ui.mouse.map(f32::trunc);
@@ -294,13 +254,13 @@ impl GuiState {
                 [b, b, b, 255],
             );
             if !hidden {
-                draw_item_icon(
+                let brightness = if stats.can_unlock(a) { b } else { 26 };
+                super::draw_item_icon_tinted(
                     ui,
                     ctx,
                     ItemStack::with_meta(a.icon_item_id, 1, a.icon_meta.max(0)),
-                    x + 3. * zoom,
-                    y + 3. * zoom,
-                    16. * zoom,
+                    [x + 3. * zoom, y + 3. * zoom, 16. * zoom],
+                    Some([brightness, brightness, brightness, 255]),
                 );
             }
             if (0. ..w).contains(&mx)
@@ -504,6 +464,30 @@ impl AchievementView {
     }
 }
 
+fn description(ctx: &GuiContext<'_>, a: &AchievementDef) -> String {
+    let desc = ctx
+        .assets
+        .lang
+        .translate(&format!("{}.desc", a.desc_key))
+        .to_owned();
+    let action = match a.key.as_str() {
+        "achievement/open_inventory" => Some("inventory"),
+        "achievement/open_guidebook" => Some("guidebook"),
+        _ => None,
+    };
+    if let Some(action) = action {
+        let binding = ctx.config.key_for(action);
+        if binding.is_empty() {
+            format!("Set your {action} keybind in the controls menu!")
+        } else {
+            let key = key_display(binding);
+            desc.replace("%1$s", &key).replace("%s", &key)
+        }
+    } else {
+        desc
+    }
+}
+
 impl Achievements {
     fn hidden(&self, a: &AchievementDef) -> bool {
         a.is_secret && !self.is_unlocked(&a.key)
@@ -523,22 +507,7 @@ impl Achievements {
             lang.translate("gui.achievements.label.secret.desc")
                 .to_owned()
         } else if available {
-            let desc = lang.translate(&format!("{}.desc", a.desc_key)).to_owned();
-            let action = match a.key.as_str() {
-                "achievement/open_inventory" => Some("inventory"),
-                "achievement/open_guidebook" => Some("guidebook"),
-                _ => None,
-            };
-            if let Some(action) = action {
-                let binding = ctx.config.key_for(action);
-                if binding.is_empty() {
-                    format!("Set your {action} keybind in the controls menu!")
-                } else {
-                    desc.replace("%1$s", &key_display(binding))
-                }
-            } else {
-                desc
-            }
+            description(ctx, a)
         } else {
             let Some(parent) = ctx
                 .assets
@@ -608,6 +577,44 @@ mod tests {
 
     #[test]
     fn achievements_wheel_unlocks_and_persistence() {
+        toasts::check_stack();
+        {
+            let reg = RegistryBundle {
+                achievements: vec![
+                    ach("achievement/open_inventory", None),
+                    ach(
+                        "achievement/open_guidebook",
+                        Some("achievement/open_inventory"),
+                    ),
+                ],
+                ..Default::default()
+            };
+            let mut sim = bta_world::Sim::with_registry(
+                bta_world::World::new(1, bta_world::WorldType::Flat),
+                std::sync::Arc::new(reg),
+            )
+            .unwrap();
+            let mut client = Achievements::default();
+            for (action, sounds) in [
+                ("open_guidebook", 0),
+                ("open_inventory", 1),
+                ("open_guidebook", 1),
+                ("open_guidebook", 0),
+            ] {
+                sim.award(action);
+                client.collect_sim_progress(&mut sim);
+                assert_eq!(client.take_unlock_sounds(), sounds);
+            }
+            assert!(sim.command_achievement(Some("achievement/open_inventory"), false));
+            client.collect_sim_progress(&mut sim);
+            assert!(client.unlocked.is_empty());
+            sim.restore_achievement_unlocks(["achievement/open_inventory"]);
+            client.restore_into_sim(&mut sim);
+            assert!(sim.unlocked_achievements().is_empty());
+            assert!(sim.command_achievement(Some("achievement/open_guidebook"), true));
+            client.collect_sim_progress(&mut sim);
+            assert_eq!(client.take_unlock_sounds(), 2);
+        }
         {
             let mut view = AchievementView {
                 zoom: 1.,
@@ -647,11 +654,11 @@ mod tests {
                 .len(),
                 2
             );
-            assert!(a.current_toast().is_some());
+            assert_eq!(a.take_unlock_sounds(), 2);
             let back = Achievements::load(path.clone());
             assert_eq!(back.unlocked.len(), 2);
             let _ = std::fs::remove_file(path);
-            assert!(toast_slide(TOAST_SECONDS / 2.0) < 1e-6);
+            assert_eq!(a.take_unlock_sounds(), 0);
             // Simulation unlocks mirror in by id, ignoring parents.
             let mut reg2 = reg.clone();
             reg2.achievements[1].id = "minecraft:mine_wood".into();
@@ -661,12 +668,12 @@ mod tests {
                 vec!["achievement/mine_wood".to_string()]
             );
             assert!(b.is_unlocked("achievement/mine_wood"));
-            assert!(b.current_toast().is_some());
+            assert_eq!(b.take_unlock_sounds(), 1);
             assert!(
                 b.sync_from_sim(&reg2, ["minecraft:mine_wood"], true)
                     .is_empty()
             );
-            assert!((toast_slide(0.0) - 1.0).abs() < 1e-6);
+            assert_eq!(b.take_unlock_sounds(), 0);
         }
     }
 }

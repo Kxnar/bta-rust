@@ -13,11 +13,10 @@ use glam::Vec3;
 fn appearance(
     p: &Particle,
     assets: &PreparedAssets,
-    slimeball_layer: u16,
+    items: &std::collections::BTreeMap<u16, u16>,
+    dimension: crate::effects::Dimension,
 ) -> (u32, [[f32; 2]; 4], u32, [f32; 4]) {
     let full = [[0., 1.], [1., 1.], [1., 0.], [0., 0.]];
-    let age = p.age.clamp(0., 0.999);
-    let frames = |base: u32, n: u32| base + ((age * n as f32) as u32).min(n - 1);
     let misc_flags = flags::MISC;
     let glow = flags::MISC | flags::FULLBRIGHT;
     let c = p.color;
@@ -34,51 +33,98 @@ fn appearance(
             let hi = lo + 0.25;
             (layer, [[lo, hi], [hi, hi], [hi, lo], [lo, lo]], 0, c)
         }
-        // ParticleSmoke counts its frame down from 7 to 0.
-        ParticleKind::Smoke | ParticleKind::LargeSmoke | ParticleKind::DeathPuff => {
-            (misc::PUFF + 7 - frames(0, 8), full, misc_flags, c)
-        }
-        ParticleKind::RedstoneDust { stage } => {
-            let tint = crate::mesher::redstone_color(assets, 10);
+        // ParticleTextureCache.getPuffStage uses the last index as the multiplier.
+        ParticleKind::Puff { .. }
+        | ParticleKind::Smoke
+        | ParticleKind::LargeSmoke
+        | ParticleKind::DeathPuff
+        | ParticleKind::Explosion => (misc::PUFF + 7 - (p.age * 7.) as u32, full, misc_flags, c),
+        ParticleKind::RedstoneDust { stage, power } => {
+            let tint = crate::mesher::redstone_color(assets, power);
             let rgb = [16, 8, 0].map(|shift| ((tint >> shift) & 255u32) as f32 / 255.);
             let color = [c[0] * rgb[0], c[1] * rgb[1], c[2] * rgb[2], c[3]];
             (misc::PUFF + u32::from(stage), full, misc_flags, color)
         }
         ParticleKind::AshMote => (misc::PUFF, full, misc_flags, c),
         ParticleKind::SlimeChunk { uv: [u, v] } => (
-            u32::from(slimeball_layer),
+            u32::from(items.get(&16469).copied().unwrap_or(0)),
             [[u, v + 0.25], [u + 0.25, v + 0.25], [u + 0.25, v], [u, v]],
             0,
             c,
         ),
-        ParticleKind::Explosion => (frames(misc::PUFF_LARGE, 4), full, misc_flags, c),
         ParticleKind::Flame => (misc::FIRE, full, glow, c),
         // ParticleLava: ICON_BUBBLE_LAVA, calcBrightness = 1.
         ParticleKind::LavaSpark => (misc::BUBBLE_LAVA, full, glow, c),
         ParticleKind::SoulFlame => (misc::FIRE_SOUL, full, glow, c),
         ParticleKind::BlueFlame => (misc::FIRE_BLUE, full, glow, c),
-        ParticleKind::Splash | ParticleKind::RainSplash => {
-            (frames(misc::SPLASH, 4), full, misc_flags, c)
+        ParticleKind::Splash { stage } => {
+            let base = if dimension == crate::effects::Dimension::Nether {
+                misc::BLOOD_SPLASH
+            } else {
+                misc::SPLASH
+            };
+            (base + u32::from(stage), full, misc_flags, c)
         }
-        ParticleKind::WaterDrip => (
-            misc::SPLASH,
+        ParticleKind::Drip { fluid, uv } => {
+            let path = match fluid {
+                270 | 271 => "minecraft:block/fluid/water/flowing",
+                272 | 273 => "minecraft:block/fluid/lava/flowing",
+                _ => "minecraft:block/fluid/acid/flowing",
+            };
+            let hi = uv + 1. / 512.;
+            (
+                assets.atlas.layer(path).into(),
+                [[uv, hi], [hi, hi], [hi, uv], [uv, uv]],
+                0,
+                c,
+            )
+        }
+        ParticleKind::Leaf { uv: [u, v] } => (
+            assets
+                .atlas
+                .layer("minecraft:block/leaves/oak_fancy")
+                .into(),
+            [[u, v + 0.25], [u + 0.25, v + 0.25], [u + 0.25, v], [u, v]],
+            0,
+            c,
+        ),
+        ParticleKind::ItemFragment { item, uv } => {
+            let hi = uv + 0.25;
+            (
+                u32::from(items.get(&item).copied().unwrap_or(0)),
+                [[uv, hi], [hi, hi], [hi, uv], [uv, uv]],
+                0,
+                c,
+            )
+        }
+        ParticleKind::Boiling { acid, popping } => (
+            misc::BOILING + 2 * u32::from(acid) + u32::from(popping),
             full,
             misc_flags,
-            [c[0] * 0.2, c[1] * 0.3, c[2], c[3]],
+            c,
         ),
-        ParticleKind::LavaDrip => (
-            misc::SPLASH,
+        ParticleKind::Footstep => (misc::FOOTPRINT, full, misc_flags, c),
+        ParticleKind::Rubyglass { .. } => unreachable!("rendered in the additive pass"),
+        ParticleKind::Bubble => (
+            if dimension == crate::effects::Dimension::Nether {
+                misc::BOILING
+            } else {
+                misc::BUBBLE
+            },
             full,
-            glow,
-            [c[0], c[1] * 0.3, c[2] * 0.1, c[3]],
+            misc_flags,
+            c,
         ),
-        ParticleKind::Bubble => (misc::BUBBLE, full, misc_flags, c),
-        ParticleKind::Portal => (
-            misc::PUFF + 7 - frames(0, 8),
-            full,
-            glow,
-            [c[0] * 0.8, c[1] * 0.4, c[2], c[3]],
-        ),
+        ParticleKind::Portal { dye, stage } => {
+            let [r, g, b, _] = assets.portal_colors[usize::from(dye & 15)];
+            let rgb = [r, g, b].map(|v| c[0] * (f32::from(v) / 255.));
+            (
+                misc::PUFF + u32::from(stage),
+                full,
+                misc_flags,
+                [rgb[0], rgb[1], rgb[2], 1.],
+            )
+        }
         ParticleKind::Heart => (misc::HEART, full, misc_flags, c),
         ParticleKind::Crit => (
             misc::PUFF,
@@ -87,7 +133,7 @@ fn appearance(
             [c[0], c[1] * 0.9, c[2] * 0.6, c[3]],
         ),
         ParticleKind::Note => (misc::NOTE, full, misc_flags, c),
-        ParticleKind::Firefly => (misc::FIREFLY, full, glow, c),
+        ParticleKind::Firefly => (misc::FIREFLY, full, misc_flags, c),
         // One flake cell of the snow sheet.
         ParticleKind::Snowflake => (
             misc::SNOW,
@@ -98,41 +144,46 @@ fn appearance(
     }
 }
 
-/// Emit particles sorted back to front so alpha blending composes correctly.
+/// ParticleEngine renders in insertion order with a strict depth test.
 pub(crate) fn particles(
     out: &mut Vec<OverlayVertex>,
-    list: &[Particle],
-    eye: Vec3,
-    forward: Vec3,
+    effects: &crate::effects::FrameEffects,
+    (right, up): (Vec3, Vec3),
     assets: &PreparedAssets,
-    slimeball_layer: u16,
+    items: &std::collections::BTreeMap<u16, u16>,
     light: &impl Fn(Vec3) -> u8,
-) {
-    if list.is_empty() {
-        return;
-    }
-    let up_world = if forward.y.abs() > 0.999 {
-        Vec3::Z
-    } else {
-        Vec3::Y
-    };
-    let right = forward.cross(up_world).normalize_or_zero();
-    let up = right.cross(forward).normalize_or_zero();
-    let mut order: Vec<(f32, usize)> = list
-        .iter()
-        .enumerate()
-        .map(|(i, p)| (p.pos.as_vec3().distance_squared(eye), i))
-        .collect();
-    order.sort_unstable_by(|a, b| b.0.total_cmp(&a.0));
-    for (_, i) in order {
-        let p = &list[i];
+) -> u32 {
+    // Client effects append the entity layer after all world billboards.
+    let mut footprints = None;
+    for p in &effects.particles {
+        if matches!(p.kind, ParticleKind::Rubyglass { .. }) {
+            continue;
+        }
         let pos = p.pos.as_vec3();
-        let (layer, uv, extra_flags, color) = appearance(p, assets, slimeball_layer);
+        let (layer, uv, extra_flags, color) = appearance(p, assets, items, effects.dimension);
         let s = p.size.max(0.001);
-        let (r, u) = (right * s, up * s);
+        let (r, u) = if p.kind == ParticleKind::Footstep {
+            footprints.get_or_insert(out.len() as u32);
+            (Vec3::X * s, -Vec3::Z * s)
+        } else {
+            (right * s, up * s)
+        };
         let mut lit = light(pos);
-        if matches!(p.kind, ParticleKind::RedstoneDust { .. }) {
-            lit = lit & 0xf0 | (lit & 0x0f).max(10);
+        if let ParticleKind::RedstoneDust { power, .. } = p.kind {
+            lit = lit & 0xf0 | (lit & 0x0f).max(power);
+        }
+        if let ParticleKind::Puff { light } = p.kind {
+            lit = lit & 0xf0 | (lit & 15).max(light);
+        }
+        if matches!(
+            p.kind,
+            ParticleKind::Firefly
+                | ParticleKind::Drip {
+                    fluid: 272 | 273 | 1062 | 1063,
+                    ..
+                }
+        ) {
+            lit |= 15;
         }
         let rgba = color.map(|c| (c.clamp(0., 1.) * 255.).round() as u8);
         push_quad(
@@ -144,4 +195,5 @@ pub(crate) fn particles(
             extra_flags | flags::lit(lit),
         );
     }
+    footprints.unwrap_or(out.len() as u32)
 }

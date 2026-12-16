@@ -1024,7 +1024,7 @@ fn pebbles_jukebox_snowballs_and_switches() {
         );
     }
     {
-        let mut sim = Sim::new(flat()).unwrap();
+        let mut sim = Sim::new(flat_area()).unwrap();
         sim.player.position = DVec3::new(4.5, 7., 4.5);
         let pos = p(4, 8, 7);
         sim.world.set_block(pos, JUKEBOX, 0);
@@ -1064,8 +1064,30 @@ fn pebbles_jukebox_snowballs_and_switches() {
         }
 
         sim.inventory.slots[0] = Some(ItemStack::new(18385, 1));
-        sim.step(click).unwrap();
         sim.player.gamemode = crate::player::Gamemode::Creative;
+        let mut tap = click;
+        tap.defer_hotbar_controls = true;
+        sim.step(tap.clone()).unwrap();
+        for _ in 0..10 {
+            let idle = sim.step(InputFrame::default()).unwrap();
+            assert!(!idle.iter().any(|e| matches!(e, SimEvent::Record { .. })));
+            assert_eq!(
+                sim.world.container(pos),
+                Some(Container::Jukebox(Some(18385)))
+            );
+        }
+        sim.step(tap.clone()).unwrap();
+        let disc = sim.entities.render_states().last().unwrap();
+        let (entity, start) = (disc.id, disc.position);
+        sim.step(InputFrame::default()).unwrap();
+        let end = sim
+            .entities
+            .render_states()
+            .find(|e| e.id == entity)
+            .unwrap()
+            .position;
+        assert!(end.y > start.y && (end.x != start.x || end.z != start.z));
+        sim.step(tap).unwrap();
         let broken = sim
             .step(InputFrame {
                 attack_held: true,

@@ -39,6 +39,66 @@ fn count(sim: &Sim, key: &str) -> i64 {
 #[test]
 fn achievements_core_collection_and_armor() {
     {
+        let mut sim = setup(&[
+            ("acquire_iron", None),
+            ("down_the_drain", Some("acquire_iron")),
+        ]);
+        let pos = BlockPos { x: 4, y: 10, z: 4 };
+        sim.world.ensure_chunk(pos.chunk()).unwrap();
+        sim.world.set_block(pos, 600, 0);
+        for x in 2..=6 {
+            for z in 2..=6 {
+                for y in 11..=12 {
+                    sim.world
+                        .set_block(BlockPos { x, y, z }, FLUID_WATER_STILL, 0);
+                }
+            }
+        }
+        let (_, meshes) = sim.tick_machines();
+        assert_eq!(meshes, [pos]);
+        let stack = ItemStack::new(16468, 1);
+        sim.entities.spawn(
+            EntityKind::Dropped(stack),
+            DVec3::new(4.5, 11.4, 4.5),
+            DVec3::ZERO,
+        );
+        sim.player.position = DVec3::new(0.5, 10., 0.5);
+        sim.entities
+            .tick_actors(&sim.world, sim.player.position, false);
+        sim.tick_meshes(&meshes);
+        assert_eq!(count(&sim, "down_the_drain"), 0);
+        sim.restore_achievement_unlocks(["achievement/acquire_iron"]);
+        sim.tick_meshes(&meshes);
+        assert_eq!(count(&sim, "down_the_drain"), 1);
+        sim.player.position.x = 16.;
+        sim.tick_meshes(&meshes);
+        assert_eq!(count(&sim, "down_the_drain"), 1);
+        sim.player.position.x = 0.5;
+        let side = pos.offset(Direction::East);
+        sim.world.set_block(side, FLUID_WATER_STILL, 0);
+        sim.tick_meshes(&meshes);
+        assert_eq!(count(&sim, "down_the_drain"), 1);
+        sim.world.set_block(side, AIR, 0);
+        sim.world.set_block(pos, 601, 0);
+        for (filter, expected) in [
+            (None, 1),
+            (Some(ItemStack::new(STONE, 1)), 1),
+            (Some(stack), 2),
+        ] {
+            sim.world.set_container(pos, Container::MeshGold { filter });
+            sim.tick_meshes(&meshes);
+            assert_eq!(count(&sim, "down_the_drain"), expected);
+            assert_eq!(
+                physics::drop_collides(&sim.world, pos, 601, stack),
+                filter != Some(stack)
+            );
+        }
+        assert_eq!(
+            sim.drain_achievement_toasts(),
+            ["minecraft:achievement/down_the_drain"]
+        );
+    }
+    {
         let mut registry = crate::inventory::fallback_registry();
         registry.achievements = vec![achievement("enter_nether", None)];
         let mut sim =
@@ -299,6 +359,80 @@ fn achievements_travel_biomes_and_riding() {
 
 #[test]
 fn achievements_acid_and_combat_encounters() {
+    {
+        let mut sim = setup(&[
+            ("light_sign", None),
+            ("get_sensed", None),
+            ("flingVent", None),
+            ("explode_stacked_vent", None),
+        ]);
+        let p = BlockPos { x: 8, y: 9, z: 8 };
+        sim.world.ensure_chunk(p.chunk()).unwrap();
+        sim.world.set_block(p, 710, 0);
+        sim.inventory.slots[0] = Some(ItemStack::new(16476, 2));
+        assert!(sim.use_sign(p));
+        assert!(!sim.use_sign(p));
+        assert_eq!(count(&sim, "light_sign"), 1);
+
+        sim.world.set_block(p, 500, Direction::West as u8);
+        sim.player.position = DVec3::new(10.5, 9., 8.5);
+        sim.update_sensors();
+        assert_eq!(count(&sim, "get_sensed"), 0);
+        sim.player.position.x = 6.5;
+        sim.update_sensors();
+        assert_eq!(count(&sim, "get_sensed"), 1);
+
+        sim.world.set_block(p, THERMAL_VENT, 0);
+        let top = p.offset(Direction::Up);
+        let stack = ItemStack::new(THERMAL_VENT, 1);
+        sim.inventory.slots[0] = Some(stack);
+        sim.place_held_block_at(
+            RaycastHit {
+                pos: p,
+                face: Direction::Up,
+                distance: 2.,
+            },
+            stack,
+            0.5,
+            &mut Vec::new(),
+        );
+        assert_eq!(sim.world.block(top), THERMAL_VENT);
+        sim.player.position = DVec3::new(8.5, 11., 8.5);
+        for _ in 0..32 {
+            sim.tick_vent(top);
+            if count(&sim, "flingVent") > 0 {
+                break;
+            }
+        }
+        assert_eq!(count(&sim, "flingVent"), 1);
+        assert_eq!(count(&sim, "explode_stacked_vent"), 1);
+    }
+    for (depth, key) in [(0, "acid_sulfur_conversion"), (2, "acid_stone_generation")] {
+        let mut sim = setup(&[("collect_acid", None), (key, Some("collect_acid"))]);
+        sim.player.position = DVec3::new(8.5, 7., 5.5);
+        sim.player.yaw = 0.;
+        sim.player.pitch = 0.;
+        let p = BlockPos { x: 8, y: 8, z: 8 };
+        sim.world.ensure_chunk(p.chunk()).unwrap();
+        sim.world.set_block(p, FLUID_ACID_STILL, 0);
+        sim.inventory.slots[0] = Some(ItemStack::new(16562, 1));
+        sim.use_bucket(&mut Vec::new());
+        assert_eq!(count(&sim, "collect_acid"), 1);
+        sim.world.set_block(p.offset(Direction::South), STONE, 0);
+        sim.use_bucket(&mut Vec::new());
+        assert_eq!(sim.world.block(p), FLUID_ACID_FLOWING);
+        let target = if depth == 0 {
+            p
+        } else {
+            let q = p.offset(Direction::East);
+            sim.world.set_block(q, FLUID_ACID_FLOWING, depth);
+            q
+        };
+        sim.world
+            .set_block(target.offset(Direction::East), FLUID_WATER_STILL, 0);
+        sim.neighborhood_fluids(target, true);
+        assert_eq!(count(&sim, key), 1, "{key}");
+    }
     {
         let mut sim = setup(&[("acid_cobble_conversion", None)]);
         let stone = ItemStack::new(STONE, 1);

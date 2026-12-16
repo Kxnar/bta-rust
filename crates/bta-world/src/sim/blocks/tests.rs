@@ -1451,6 +1451,81 @@ fn layers_moss_ladders_ropes_doors_and_gates() {
 
 #[test]
 fn switches_rails_conduits_and_junctions() {
+    // A switch reaches through its mounting cell, even when that cell is air.
+    for (id, meta, face) in [
+        (LEVER_COBBLE_STONE, 1, Direction::West),
+        (LEVER_COBBLE_STONE, 24, Direction::Up),
+        (470, 6, Direction::Down),
+        (472, 0xa5, Direction::Up),
+        (1129, 4, Direction::South),
+    ] {
+        let (mut sim, p) = fixture();
+        let mount = p.offset(face);
+        let target = mount.offset(face);
+        let outside = p.offset(face.opposite()).offset(face.opposite());
+        sim.world.set_block(p, id, meta);
+        for q in [target, outside] {
+            sim.world.set_block(q, LEVER_COBBLE_STONE, 1);
+        }
+        sim.world.take_changes();
+        use_on(&mut sim, p, Direction::Up);
+        let bit = if id == LEVER_COBBLE_STONE { 16 } else { 8 };
+        assert_eq!(sim.world.meta(p), meta ^ bit);
+        assert_eq!(sim.world.block(target), AIR, "{id} facing {face:?}");
+        assert_eq!(sim.world.block(p), id);
+        assert_eq!(sim.world.block(outside), LEVER_COBBLE_STONE);
+        assert_eq!(drops(&sim).len(), 1);
+    }
+    // Release, powered removal and repeater output use the same reach.
+    for (id, meta, face) in [
+        (470, 14, Direction::Down),
+        (492, 1, Direction::Down),
+        (542, 8, Direction::Down),
+        (REPEATER_IDLE, 0, Direction::North),
+        (LEVER_COBBLE_STONE, 18, Direction::East),
+        (LEVER_COBBLE_STONE, 2, Direction::East),
+    ] {
+        let (mut sim, p) = fixture();
+        let target = p.offset(face).offset(face);
+        sim.world.set_block(p, id, meta);
+        sim.world.set_block(target, TORCH_COAL, 5);
+        sim.world.take_changes();
+        match id {
+            LEVER_COBBLE_STONE => {
+                sim.world.set_block(p, AIR, 0);
+            }
+            470 => {
+                sim.button_releases.insert(p, sim.ticks);
+                sim.scheduled_blocks();
+            }
+            _ => sim.scheduled_update(p, id, &mut Vec::new()),
+        }
+        sim.react_to_changes(sim.ticks);
+        let idle_removal = id == LEVER_COBBLE_STONE && meta == 2;
+        assert_eq!(sim.world.block(target) == AIR, !idle_removal, "{id}:{meta}");
+        assert_eq!(drops(&sim).len(), usize::from(!idle_removal));
+    }
+    for id in [
+        REDSTONE_TORCH_ACTIVE,
+        crate::redstone::PUMPKIN_REDSTONE,
+        REDSTONE_WIRE,
+    ] {
+        let (mut sim, p) = fixture();
+        let east = p.offset(Direction::East);
+        sim.world.set_block(p.offset(Direction::Down), STONE, 0);
+        let diagonal = east.offset(Direction::Up);
+        let axial = east.offset(Direction::East);
+        for q in [diagonal, axial] {
+            sim.world.set_block(q, TORCH_COAL, 5);
+        }
+        sim.world.take_changes();
+        sim.world
+            .set_block(p, id, if id == REDSTONE_WIRE { 0 } else { 5 });
+        sim.react_to_changes(sim.ticks);
+        assert_eq!(sim.world.block(diagonal), AIR);
+        assert_eq!(sim.world.block(axial) == AIR, id != REDSTONE_WIRE);
+        assert_eq!(drops(&sim).len(), 1 + usize::from(id != REDSTONE_WIRE));
+    }
     // Each click notifies the wire and its lamp before the next world tick.
     for (off, on) in [(850, 851), (853, 852)] {
         let (mut sim, lever) = fixture();

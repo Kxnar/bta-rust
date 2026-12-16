@@ -314,7 +314,13 @@ impl BtaRenderer {
         }
         self.draw_opaque_entities(pass);
     }
-    pub(super) fn draw_sky(&self, pass: &mut RenderPass, env: &Environment, orthographic: bool) {
+    pub(super) fn draw_sky(
+        &self,
+        pass: &mut RenderPass,
+        env: &Environment,
+        orthographic: bool,
+        ranges: &overlay::OverlayRanges,
+    ) {
         pass.set_pipeline(&self.pipes.sky);
         pass.draw(0..3, 0..1);
         if !env.fog_hidden && env.plan.sky {
@@ -333,6 +339,27 @@ impl BtaRenderer {
                 pass.set_pipeline(&self.pipes.stars);
                 pass.set_vertex_buffer(0, self.sky.stars.buf.slice(..));
                 pass.draw(0..self.sky.star_vertices, 0..1);
+            }
+        }
+        // WorldRenderer draws lit effects, then depth-tested particles before clouds.
+        if !ranges.rubyglass.is_empty()
+            || !ranges.particles.is_empty()
+            || !ranges.footprints.is_empty()
+        {
+            pass.set_vertex_buffer(0, self.overlay.buf.slice(..));
+            if !ranges.rubyglass.is_empty() {
+                pass.set_pipeline(&self.pipes.rubyglass);
+                pass.draw(ranges.rubyglass.clone(), 0..1);
+            }
+            // Footprints use LEQUAL like the other lit particles. Overlapping
+            // prints on one surface accumulate opacity.
+            if !ranges.footprints.is_empty() {
+                pass.set_pipeline(&self.pipes.overlay_blend);
+                pass.draw(ranges.footprints.clone(), 0..1);
+            }
+            if !ranges.particles.is_empty() {
+                pass.set_pipeline(&self.pipes.particles);
+                pass.draw(ranges.particles.clone(), 0..1);
             }
         }
         if !env.fog_hidden && env.plan.clouds && !orthographic && self.sky.cloud_faces > 0 {

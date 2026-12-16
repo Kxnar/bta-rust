@@ -761,8 +761,9 @@ impl Sim {
     fn react_to_changes(&mut self, base: u64) {
         for _ in 0..16 {
             self.drop_removed_spawners();
+            let updates = std::mem::take(&mut self.world.extended_updates);
             let mut changed = self.world.take_changes();
-            if changed.is_empty() {
+            if changed.is_empty() && updates.is_empty() {
                 return;
             }
             self.circuit_reactions(&mut changed, base);
@@ -779,8 +780,40 @@ impl Sim {
                     self.neighbor_changed(p, q, base);
                 }
             }
+            for (p, update) in updates {
+                use crate::redstone::NeighborUpdate;
+                match update {
+                    NeighborUpdate::Through(face) => self.notify_through(p, face, base),
+                    NeighborUpdate::Vertical => {
+                        self.notify_through(p, Direction::Up, base);
+                        self.notify_through(p, Direction::Down, base);
+                    }
+                    NeighborUpdate::Shell => {
+                        // diamondD2Shell: six axial and twelve diagonal cells, once each.
+                        for (i, face) in Direction::ALL.into_iter().enumerate() {
+                            for &d in &Direction::ALL[i..] {
+                                if d != face.opposite() {
+                                    self.neighbor_changed(p, p.offset(face).offset(d), base);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
+
+    /// Second half of NeighborUpdates.diamondD2SingleDir. The first six
+    /// neighbors are handled by the normal change or the synchronous click.
+    fn notify_through(&mut self, p: BlockPos, face: Direction, base: u64) {
+        let center = p.offset(face);
+        for d in Direction::ALL {
+            if d != face.opposite() {
+                self.neighbor_changed(p, center.offset(d), base);
+            }
+        }
+    }
+
     /// `onNeighborChanged` of `q` after `p` changed (`onPlacedByWorld` when they
     /// are the same cell).
     fn neighbor_changed(&mut self, p: BlockPos, q: BlockPos, base: u64) {
@@ -962,6 +995,13 @@ impl Sim {
             self.emit_player_hurt_sound(events);
         }
         if self.player.acid_wear != 0 {
+            self.particle(
+                ParticleKind::AcidBurst {
+                    width: 0.6,
+                    height: 1.8,
+                },
+                self.player.position,
+            );
             for index in 0..self.inventory.slots.len() {
                 if let Some(id) = crate::inventory::corrode_tool(
                     &mut self.inventory.slots[index],
@@ -1304,7 +1344,7 @@ impl Sim {
         self.grow_random_blocks();
         self.weather_manager
             .update_day(self.seasons.time, &mut self.drop_rng);
-        let spawners = self.tick_machines();
+        let (spawners, meshes) = self.tick_machines();
         // Items emitted by a pulse enter the next basket collection pass.
         for p in activators {
             self.fire_activator(p);
@@ -1427,15 +1467,16 @@ impl Sim {
         );
         self.entities.cart_contacts(&mut self.player, self.mounted);
         self.entity_block_contacts();
-        // Java ticks spawners after all actors have finished moving.
+        // Java ticks these tiles after all actors have finished moving.
+        self.tick_meshes(&meshes);
         self.tick_spawners(spawners);
         self.recolor_portals_with_dye();
         self.mob_feedback(&mut events);
         if std::mem::take(&mut self.player.startled) {
             self.wake_up();
         }
-        let water_entries: Vec<_> = self.entities.water_entries().collect();
-        for entry in water_entries {
+        let fluid_events: Vec<_> = self.entities.fluid_events().collect();
+        for entry in fluid_events {
             self.particle(entry.kind, entry.position);
         }
         self.emit_player_hurt_sound(&mut events);

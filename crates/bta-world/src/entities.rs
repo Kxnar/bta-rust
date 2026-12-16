@@ -1,8 +1,10 @@
 mod combat;
 mod drops;
+mod mesh;
 #[cfg(test)]
 pub(crate) use combat::WolfVoice;
 pub use combat::{DebugOutline, EntitySound};
+pub use mesh::{siphon_face, siphon_velocity};
 mod extended;
 mod interact;
 mod lifecycle;
@@ -225,6 +227,7 @@ struct Entity<K = EntityKind> {
     slime_squish: [f32; 2],
     was_in_water: Option<bool>,
     water_entry: Option<crate::sim::ParticleEvent>,
+    acid_burst: bool,
     chicken_flapping: f32,
     wander: u32,
     idle_turn: f32,
@@ -369,6 +372,9 @@ pub struct Entities {
     cart_passengers: std::collections::BTreeMap<u64, u64>,
     /// Boat indices rebuilt once per vehicle pass, reusing the backing storage.
     boat_indices: Vec<usize>,
+    /// An equal-distance mesh cannot take a drop from its current owner.
+    collected: Vec<EntityRenderState<ItemStack>>,
+    mesh_owners: rustc_hash::FxHashMap<u64, crate::BlockPos>,
     next: u64,
     list: Vec<Entity>,
     hostiles: Vec<Entity<HostileKind>>,
@@ -395,8 +401,7 @@ impl Entities {
     ) {
         self.spawn_item(stack, pos, DVec3::ZERO, lifetime, false);
         let item = self.list.last_mut().unwrap();
-        let mut scatter = || f64::from((item.rng.next_double() * 0.2 - 0.1) as f32);
-        item.velocity = DVec3::new(scatter(), 0.2, scatter());
+        item.velocity = item_throw_velocity(&mut item.rng);
         item.push.fling(&mut item.velocity, direction * 0.3125);
     }
 
@@ -474,6 +479,7 @@ impl Entities {
     }
     pub(crate) fn begin_tick(&mut self) {
         self.sounds.clear();
+        self.collected.clear();
         for e in &mut self.list {
             e.push.begin_tick();
             e.previous = Some(e.state.clone());
@@ -658,7 +664,7 @@ impl Entities {
                     && bounds.intersects(&entity.ext_bounds())
             })
     }
-    pub(crate) fn positions(&self) -> impl Iterator<Item = DVec3> + '_ {
+    pub fn positions(&self) -> impl Iterator<Item = DVec3> + '_ {
         self.render_states()
             .map(|e| e.position)
             .chain(self.hostile_render_states().map(|e| e.position))
@@ -712,7 +718,11 @@ impl Entities {
             }
             e.basket_pickup_delay = e.basket_pickup_delay.saturating_sub(1);
             e.pickup_delay = e.pickup_delay.saturating_sub(1);
-            let mob = matches!(e.state.kind, EntityKind::Passive(_));
+            let drop = match e.state.kind {
+                EntityKind::Dropped(stack) => Some(stack),
+                _ => None,
+            };
+            let mob = drop.is_none();
             if mob {
                 e.age = e.age.saturating_add(1);
             }
@@ -728,9 +738,9 @@ impl Entities {
             let chicken = e.state.kind == EntityKind::Passive(MobKind::Chicken);
             // Older Rust saves and some emitters put an item's center at its feet.
             // Resolve the half-height overlap before sweeping against the floor.
-            if !mob {
+            if let Some(stack) = drop {
                 let floor = crate::BlockPos::from_coords([p.x, body.min_y, p.z]);
-                if world.block(floor) != 550 {
+                if crate::physics::drop_collides(world, floor, world.block(floor), stack) {
                     let mut dy: f64 = 0.;
                     crate::physics::visit_collision_boxes(world, floor, |a| {
                         if a.intersects(&body) && a.max_y <= p.y + 1e-8 {
@@ -753,13 +763,13 @@ impl Entities {
                     e.passive_ai(world, k, actor, held, sky_darkness);
                 }
             }
-            if let EntityKind::Dropped(stack) = e.state.kind
+            if let Some(stack) = drop
                 && !e.tick_drop(world, body, stack)
             {
                 e.remove_drop();
                 continue;
             }
-            e.advance(world, body, mob, chicken);
+            e.advance(world, body, drop, chicken);
             if mob {
                 let b = e.bounds();
                 pushes.moved(e, b);
@@ -806,7 +816,7 @@ impl Entities {
             }
             let body = e.bounds();
             pushes.receive(e);
-            e.advance(world, body, true, false);
+            e.advance(world, body, None, false);
             if e.jockey.is_some() {
                 e.position_jockey(&self.extra);
             }
@@ -988,6 +998,7 @@ impl<K> Entity<K> {
             slime_squish: [0.; 2],
             was_in_water: None,
             water_entry: None,
+            acid_burst: false,
             chicken_flapping: 1.,
             wander: 0,
             idle_turn: 0.,
@@ -1067,7 +1078,8 @@ impl<K> Entity<K> {
             self.velocity.z += c * accel;
         }
     }
-    fn advance(&mut self, world: &World, body: Aabb, mob: bool, chicken: bool) {
+    fn advance(&mut self, world: &World, body: Aabb, drop: Option<ItemStack>, chicken: bool) {
+        let mob = drop.is_none();
         let p = self.state.position;
         let fluid_pos = crate::BlockPos::from_coords([p.x, p.y + 0.1, p.z]);
         let fluid = world.block(fluid_pos);
@@ -1137,10 +1149,10 @@ impl<K> Entity<K> {
             return;
         }
         let pre_vel = self.trapped_motion();
-        let m = if mob {
-            move_body(world, body, pre_vel, self.grounded && !wet, 0.5)
+        let m = if let Some(stack) = drop {
+            crate::physics::move_dropped_item(world, body, pre_vel, self.grounded, stack)
         } else {
-            crate::physics::move_dropped_item(world, body, pre_vel, self.grounded && !wet)
+            move_body(world, body, pre_vel, self.grounded && !wet, 0.5)
         };
         let horiz_collided = m.delta.x != pre_vel.x || m.delta.z != pre_vel.z;
         self.horizontal_collision = horiz_collided;
@@ -1449,12 +1461,12 @@ pub(crate) fn block_drop_motion(center: DVec3, rng: &mut JavaRandom) -> (DVec3, 
             rng.next_double() * 0.175,
             (rng.next_double() - 0.5) * 0.7,
         );
-    let velocity = DVec3::new(
-        (rng.next_double() * 0.2 - 0.1) as f32 as f64,
-        0.2,
-        (rng.next_double() * 0.2 - 0.1) as f32 as f64,
-    );
-    (pos, velocity)
+    (pos, item_throw_velocity(rng))
+}
+
+pub(crate) fn item_throw_velocity(rng: &mut JavaRandom) -> DVec3 {
+    let mut scatter = || f64::from((rng.next_double() * 0.2 - 0.1) as f32);
+    DVec3::new(scatter(), 0.2, scatter())
 }
 
 pub(crate) fn generated_drop(stack: ItemStack, center: DVec3, rng: &mut JavaRandom) -> Tag {
@@ -1629,7 +1641,7 @@ mod motion_tests {
             // A nearby player is not a look target while following a normal path.
             for _ in 0..16 {
                 sheep.passive_ai(&world, MobKind::Sheep, &player_behind, None, 0);
-                sheep.advance(&world, sheep.bounds(), true, false);
+                sheep.advance(&world, sheep.bounds(), None, false);
                 assert_eq!(sheep.state.head_yaw, sheep.state.yaw);
                 assert!(
                     sheep.state.yaw.abs() < 1.,
@@ -1644,7 +1656,7 @@ mod motion_tests {
             sheep.wander = 2;
             sheep.ground_path.clear();
             sheep.passive_ai(&world, MobKind::Sheep, &player_behind, None, 0);
-            sheep.advance(&world, sheep.bounds(), true, false);
+            sheep.advance(&world, sheep.bounds(), None, false);
             assert_eq!(sheep.state.head_yaw.abs(), 10.);
             assert!(sheep.state.head_pitch < 0.);
         }
@@ -1709,7 +1721,7 @@ mod motion_tests {
                 for tick in 1..=20 {
                     mobs.update_hostiles(&world, &mut player, tick, 0);
                     let e = &mut mobs.hostiles[0];
-                    e.advance(&world, e.bounds(), true, false);
+                    e.advance(&world, e.bounds(), None, false);
                     if tick == 1 || tick == 20 {
                         let expected = if tick == 1 { first } else { distance };
                         assert!(

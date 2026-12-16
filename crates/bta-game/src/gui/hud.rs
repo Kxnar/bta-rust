@@ -12,8 +12,6 @@ use std::time::Instant;
 pub(crate) struct HudState {
     /// F3 debug overlay.
     pub(crate) show_f3: bool,
-    /// `MusicToast`: `(title, artist, shown at)`.
-    pub(super) music_toast: Option<(String, String, Instant)>,
     pub(super) hotbar_swap: HotbarSwap,
     tooltip: Tooltip,
 }
@@ -867,22 +865,8 @@ pub(super) fn draw_f3(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
     left.gap();
     if calendar {
         let lang = &ctx.assets.lang;
-        let season = match (sim.world.generator.world_type, sim.seasons.season()) {
-            (bta_world::WorldType::OverworldHell, _) => "season.overworld.hell.name",
-            (bta_world::WorldType::OverworldWinter, _) => "season.overworld.winter.endless.name",
-            (_, bta_world::seasons::Season::Spring) => "season.overworld.spring.name",
-            (_, bta_world::seasons::Season::Summer) => "season.overworld.summer.name",
-            (_, bta_world::seasons::Season::Fall) => "season.overworld.fall.name",
-            (_, bta_world::seasons::Season::Winter) => "season.overworld.winter.name",
-        };
-        left.line(format!(
-            "Season: {}",
-            lang.translate(if sim.seasons.default_colormap {
-                "season.null.name"
-            } else {
-                season
-            })
-        ));
+        let season = season_label_key(sim.world.generator.world_type, sim.seasons);
+        left.line(format!("Season: {}", lang.translate(season)));
         let weather = sim.weather();
         let (name, duration, power) =
             sim.weather_manager
@@ -1162,6 +1146,21 @@ fn format_floor10(v: f64) -> String {
     format!("{scaled:.1}")
 }
 
+fn season_label_key(kind: bta_world::WorldType, state: bta_world::SeasonState) -> &'static str {
+    use bta_world::{WorldType, seasons::Season};
+    if state.default_colormap {
+        return "season.null.name";
+    }
+    match (kind, state.season()) {
+        (WorldType::OverworldHell, _) => "season.overworld.hell.name",
+        (WorldType::OverworldWinter, _) => "season.overworld.winter.endless.name",
+        (_, Season::Spring) => "season.overworld.spring.name",
+        (_, Season::Summer) => "season.overworld.summer.name",
+        (_, Season::Fall) => "season.overworld.fall.name",
+        (_, Season::Winter) => "season.overworld.winter.name",
+    }
+}
+
 fn weather_label_key(weather: Weather) -> Option<&'static str> {
     Some(match weather {
         Weather::Clear => "weather.overworld.clear.name",
@@ -1234,13 +1233,11 @@ fn draw_info_overlay(ui: &mut Ui<'_>, ctx: &GuiContext<'_>, sim: &Sim) {
         }
     }
     if show_calendar && on[3] {
-        let season = match sim.seasons.season() {
-            bta_world::seasons::Season::Spring => "Spring",
-            bta_world::seasons::Season::Summer => "Summer",
-            bta_world::seasons::Season::Fall => "Fall",
-            bta_world::seasons::Season::Winter => "Winter",
-        };
-        lines.push((season.into(), color([128, 255, 255, 255])));
+        let key = season_label_key(sim.world.generator.world_type, sim.seasons);
+        lines.push((
+            ctx.assets.lang.translate(key).to_owned(),
+            color([128, 255, 255, 255]),
+        ));
     }
     if show_calendar && on[5] {
         let default = Weather::default_for(sim.world.generator.world_type);
@@ -1277,6 +1274,21 @@ mod tests {
 
     #[test]
     fn hud_hearts_armor_tooltips_and_overlays() {
+        use bta_world::WorldType;
+        for (kind, key) in [
+            (WorldType::Debug, "season.null.name"),
+            (WorldType::OverworldDefault, "season.overworld.spring.name"),
+            (
+                WorldType::OverworldWinter,
+                "season.overworld.winter.endless.name",
+            ),
+            (WorldType::OverworldHell, "season.overworld.hell.name"),
+        ] {
+            assert_eq!(
+                season_label_key(kind, kind.season_config().state(2500)),
+                key
+            );
+        }
         {
             // HUD-03: `heartsFlashTime / 3 % 2 == 1` from ten ticks up.
             let flashing: Vec<u32> = (0..=20).filter(|t| heart_flash(*t)).collect();

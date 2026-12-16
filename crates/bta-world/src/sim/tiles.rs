@@ -206,9 +206,14 @@ impl Sim {
             self.world.restore_tile(p, tile);
         }
     }
-    pub(super) fn tick_machines(&mut self) -> Vec<BlockPos> {
+    pub(super) fn tick_machines(&mut self) -> (Vec<BlockPos>, Vec<BlockPos>) {
+        let mut meshes = Vec::new();
         let mut spawners = Vec::new();
         for p in self.world.furnaces() {
+            if matches!(self.world.block(p), 600 | 601) {
+                meshes.push(p);
+                continue;
+            }
             if matches!(self.world.block(p), 920..=923) {
                 self.world.tick_jar(p);
                 continue;
@@ -236,7 +241,16 @@ impl Sim {
                 self.world.set_container(p, machine);
             }
         }
-        spawners
+        (spawners, meshes)
+    }
+
+    pub(super) fn tick_meshes(&mut self, positions: &[BlockPos]) {
+        let claims = self
+            .entities
+            .siphon_items(&self.world, positions, self.player.position);
+        for _ in 0..claims {
+            self.award("down_the_drain");
+        }
     }
 
     pub(super) fn tick_spawners(&mut self, spawners: Vec<BlockPos>) {

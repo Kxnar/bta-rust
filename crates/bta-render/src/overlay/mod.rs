@@ -644,6 +644,9 @@ pub(crate) struct OverlayRanges {
     pub(crate) opaque: std::ops::Range<u32>,
     pub(crate) hand: std::ops::Range<u32>,
     pub(crate) blend: std::ops::Range<u32>,
+    pub(crate) rubyglass: std::ops::Range<u32>,
+    pub(crate) particles: std::ops::Range<u32>,
+    pub(crate) footprints: std::ops::Range<u32>,
     pub(crate) add: std::ops::Range<u32>,
     pub(crate) mul: std::ops::Range<u32>,
 }
@@ -973,17 +976,29 @@ pub(crate) fn build(
     }
     world::statue_shadows(out, ctx, sample_light);
     crate::weather_gpu::precipitation(out, ctx, height, sample_light);
-    crate::particles_gpu::particles(
-        out,
-        &effects.particles,
-        camera.camera_pos.as_vec3(),
-        camera.forward.normalize_or_zero(),
-        assets,
-        atlas.item_layers.get(&16469).copied().unwrap_or(0),
-        sample_light,
-    );
     world::mob_labels(out, ctx);
     let blend_end = out.len() as u32;
+    let particle_light = |p: Vec3| {
+        world.source.map_or_else(
+            || sample_light(p),
+            |source| source.entity_light(BlockPos::from_coords(p.as_dvec3().to_array())),
+        )
+    };
+    let particles_end = crate::particles_gpu::particles(
+        out,
+        effects,
+        camera.axes(),
+        assets,
+        &atlas.item_layers,
+        &particle_light,
+    );
+    let footprints_end = out.len() as u32;
+    for particle in &effects.particles {
+        if let crate::ParticleKind::Rubyglass { face, seed } = particle.kind {
+            crate::weather_gpu::rubyglass(out, particle.pos, seed, face);
+        }
+    }
+    let rubyglass_end = out.len() as u32;
     out.append(&mut flashes);
     for bolt in &effects.lightning {
         crate::weather_gpu::lightning(out, bolt);
@@ -1005,7 +1020,10 @@ pub(crate) fn build(
         opaque: outline_end..hand_start,
         hand: hand_start..hand_end,
         blend: hand_end..blend_end,
-        add: blend_end..add_end,
+        particles: blend_end..particles_end,
+        footprints: particles_end..footprints_end,
+        rubyglass: footprints_end..rubyglass_end,
+        add: rubyglass_end..add_end,
         mul: add_end..mul_end,
     }
 }

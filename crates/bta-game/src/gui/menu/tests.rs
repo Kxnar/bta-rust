@@ -595,8 +595,190 @@ fn menu_containers_activator_cart_and_creative() {
     }
 }
 
+// Use the exported parent graph and actual slot gestures. Seed ancestors only,
+// so a missing pickup, recipe match or onTake callback fails the case.
+fn prepared_achievement_actions() {
+    use bta_assets::paths;
+    let Some(dir) = paths::current_cache_dir(&paths::version_root()) else {
+        return;
+    };
+    let Ok(data) = std::fs::read(dir.join(paths::REGISTRY_JSON)) else {
+        return;
+    };
+    let reg: std::sync::Arc<bta_core::registry::RegistryBundle> =
+        std::sync::Arc::new(serde_json::from_slice(&data).unwrap());
+    let book = RecipeBook::build(&reg);
+    let p = BlockPos { x: 5, y: 12, z: 5 };
+    let mut sim = Sim::with_registry(World::new(42, WorldType::Flat), reg.clone()).unwrap();
+    let prepare = |s: &mut Sim, key: &str| {
+        s.clear_stats();
+        s.inventory.slots.fill(None);
+        s.player.armor.fill(None);
+        let target = format!("achievement/{key}");
+        let mut node = reg.achievements.iter().find(|a| a.key == target).unwrap();
+        while let Some(parent) = &node.parent_key {
+            s.restore_achievement_unlocks([parent.as_str()]);
+            node = reg.achievements.iter().find(|a| &a.key == parent).unwrap();
+        }
+    };
+    let check = |s: &mut Sim, key: &str| {
+        let id = format!("minecraft:achievement/{key}");
+        assert_eq!(s.stats().get(&id), Some(&1), "{key}");
+        assert_eq!(s.drain_achievement_toasts(), [id], "{key}");
+        eprintln!("trigger {key}");
+    };
+    let take = |st: &mut MenuState, s: &mut Sim, slot| {
+        apply(
+            st,
+            MenuOp::Click {
+                slot,
+                button: Button::Left,
+                shift: false,
+            },
+            s,
+            &book,
+        );
+    };
+    for (recipe, key) in [
+        ("workbench", "build_workbench"),
+        ("wooden_pickaxe", "build_pickaxe"),
+        ("stone_pickaxe", "build_better_pickaxe"),
+        ("furnace", "build_furnace"),
+        ("wooden_hoe", "build_hoe"),
+        ("cake", "bake_cake"),
+        ("icecream_bucket_iron_from_milk", "craft_icecream"),
+        ("icecream_bucket_steel_from_milk", "craft_icecream"),
+        ("icecream_bucket_steel_upgrade_1_to_2", "craft_icecream"),
+        ("icecream_bucket_steel_upgrade_2_to_3", "craft_icecream"),
+        ("pumpkin_pie", "craft_pumpkin_pie"),
+        ("wooden_sword", "build_sword"),
+        ("hand_cannon", "craft_hand_cannon"),
+        ("repair_chainmail_boots", "repair_armor"),
+        ("conduit", "craft_conduit"),
+        (
+            "acid_conversion_tile_cobble_stone",
+            "acid_cobble_conversion",
+        ),
+        ("blast_furnace", "blast_furnace"),
+        ("crude_steel_to_steel_ingot", "obtain_steel"),
+        ("steel_bucket", "craft_steel_bucket"),
+    ] {
+        prepare(&mut sim, key);
+        let name = format!("minecraft:workbench/{recipe}");
+        let i = reg.recipes.iter().position(|r| r.name == name).unwrap();
+        let mut st = MenuState {
+            kind: MenuKind::Workbench(p),
+            ..Default::default()
+        };
+        st.craft = book.entries[i]
+            .grid
+            .each_ref()
+            .map(|c| c.as_ref()?.shown(0));
+        if key == "repair_armor" {
+            st.craft[0].as_mut().unwrap().meta = 4;
+        }
+        st.refresh(&book);
+        assert_eq!(st.matched.map(|m| m.0), Some(i), "{name}");
+        take(&mut st, &mut sim, SlotRef::CraftOut);
+        let result = st.cursor.expect("crafted output");
+        if key == "craft_icecream" {
+            // SlotResult tests the pooled state by identity in 8.0.1.
+            let charges = match recipe {
+                "icecream_bucket_steel_upgrade_1_to_2" => 2,
+                "icecream_bucket_steel_upgrade_2_to_3" => 3,
+                _ => 1,
+            };
+            assert_eq!(
+                result.filled_bucket("minecraft:icecream", charges),
+                Some(result)
+            );
+            assert!(
+                !sim.unlocked_achievements()
+                    .contains("minecraft:achievement/craft_icecream")
+            );
+            assert!(sim.drain_achievement_toasts().is_empty());
+            eprintln!("locked {key} {recipe}");
+        } else {
+            check(&mut sim, key);
+        }
+    }
+    for (id, key) in [
+        (16393, "acquire_iron"),
+        (16425, "make_bread"),
+        (16478, "cook_fish"),
+    ] {
+        prepare(&mut sim, key);
+        sim.world
+            .set_block(p, bta_world::ids::FURNACE_STONE_IDLE, 0);
+        let result = ItemStack::new(id, 1);
+        sim.world.set_container(
+            p,
+            Container::Furnace(Furnace {
+                output: Some(result),
+                ..Default::default()
+            }),
+        );
+        let mut st = MenuState {
+            kind: MenuKind::Furnace(p),
+            ..Default::default()
+        };
+        take(&mut st, &mut sim, SlotRef::Furnace(2));
+        assert_eq!(st.cursor, Some(result));
+        check(&mut sim, key);
+    }
+    for (gear, key) in [
+        ([16430, 16431, 16432, 16433], "get_chainmail"),
+        ([16426, 16431, 16436, 16441], "all_armor_types"),
+    ] {
+        prepare(&mut sim, key);
+        let mut st = MenuState::default();
+        for (i, id) in gear.into_iter().enumerate() {
+            assert!(sim.drain_achievement_toasts().is_empty());
+            st.cursor = Some(ItemStack::new(id, 1));
+            take(&mut st, &mut sim, SlotRef::Armor(i));
+            assert_eq!(st.cursor, None, "{key} {id}");
+        }
+        check(&mut sim, key);
+    }
+    sim.player.position = glam::DVec3::new(4.5, 7., 4.5);
+    sim.world
+        .ensure_chunks((-2..=2).flat_map(|x| (-2..=2).map(move |z| bta_world::ChunkPos { x, z })))
+        .unwrap();
+    for (ids, key) in [
+        (280..=280, "mine_wood"),
+        (16462..=16462, "kill_cow"),
+        (16392..=16392, "get_diamonds"),
+        (16488..=16488, "get_nethercoal"),
+        (16498..=16498, "obtain_steel"),
+        (16555..=16555, "collect_rubyglass"),
+        (233..=233, "collect_pumice"),
+        (730..=730, "crush_blocks"),
+        (16520..=16523, "caught_em_all"),
+        (18384..=18395, "all_music_discs"),
+    ] {
+        prepare(&mut sim, key);
+        for id in ids {
+            assert!(sim.drain_achievement_toasts().is_empty());
+            sim.entities.spawn(
+                EntityKind::Dropped(ItemStack::new(id, 1)),
+                sim.player.position,
+                glam::DVec3::ZERO,
+            );
+            for _ in 0..11 {
+                sim.step(Default::default()).unwrap();
+            }
+            assert!(
+                sim.inventory.slots.iter().flatten().any(|it| it.id == id),
+                "{key} {id}"
+            );
+        }
+        check(&mut sim, key);
+    }
+}
+
 #[test]
 fn menu_furnace_crafting_and_result_slots() {
+    prepared_achievement_actions();
     {
         let mut s = sim();
         let p = BlockPos { x: 1, y: 8, z: 1 };

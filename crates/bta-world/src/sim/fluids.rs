@@ -280,6 +280,11 @@ impl Sim {
         }
 
         // Even an unfed cell which just disappeared can send a falling update.
+        // Java sees air below y=0 and attempts a downward write that fails.
+        // The world boundary therefore cannot support sideways spread.
+        if down.y < 0 {
+            return;
+        }
         if self.can_flow_into(down) {
             self.displace_with_fluid(down, fluid, 8, true);
         } else if let Some(depth) = depth

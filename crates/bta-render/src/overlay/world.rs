@@ -237,14 +237,9 @@ pub(super) fn shadows(
 /// `MobRendererFireflyCluster`: additive glowing points around the cluster.
 pub(super) fn fireflies(out: &mut Vec<OverlayVertex>, ctx: &FrameCtx) {
     let camera = &ctx.frame.camera;
-    let forward = camera.forward.normalize_or_zero();
-    let up_world = if forward.y.abs() > 0.999 {
-        Vec3::Z
-    } else {
-        Vec3::Y
-    };
-    let right = forward.cross(up_world).normalize_or_zero() * 0.06;
-    let up = right.cross(forward).normalize_or_zero() * 0.06;
+    let (right, up) = camera.axes();
+    let right = right * 0.06;
+    let up = up * 0.06;
     let t = ctx.frame.world.season.time as f32 + ctx.frame.world.partial_tick;
     for e in &ctx.frame.world.entities {
         let EntityAppearance::FireflyCluster { count, color } = &e.kind else {
@@ -402,14 +397,7 @@ pub(super) fn bobbers_and_cannonballs(
 /// Camera-facing, depth-tested nicknames (EntityRenderer.renderLivingLabel).
 pub(super) fn mob_labels(out: &mut Vec<OverlayVertex>, ctx: &FrameCtx<'_>) {
     let camera = &ctx.frame.camera;
-    let forward = camera.forward.normalize_or_zero();
-    let up_axis = if forward.y.abs() > 0.999 {
-        Vec3::Z
-    } else {
-        Vec3::Y
-    };
-    let right = forward.cross(up_axis).normalize_or_zero();
-    let up = right.cross(forward);
+    let (right, up) = camera.axes();
     let mut glyphs = Vec::new();
     for &(name, color, feet, height) in &ctx.frame.world.mob_labels {
         if camera.camera_pos.distance_squared(feet) > 64. * 64. {

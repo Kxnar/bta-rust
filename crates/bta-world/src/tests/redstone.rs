@@ -146,6 +146,50 @@ fn scheduled_updates_sand_and_torches() {
 #[test]
 fn plates_timers_and_sneak_use() {
     {
+        // Loading a supported powered repeater is not a power update.
+        let mut source = flat();
+        let pos = p(8, 7, 8);
+        source.set_block(pos, REPEATER_ACTIVE, 0);
+        let mut world = World::new(12345, WorldType::Flat);
+        world.insert_chunk(source.chunk_data(pos.chunk()).unwrap(), false);
+        world
+            .ensure_chunks((-1..=1).flat_map(|x| (-1..=1).map(move |z| ChunkPos { x, z })))
+            .unwrap();
+        let mut sim = Sim::new(world).unwrap();
+        step(&mut sim, 4);
+        assert_eq!(sim.world.block(pos), REPEATER_ACTIVE);
+    }
+    {
+        // Java Debug grid across the repeater/timer chunk boundary.
+        let mut world = World::new(801, WorldType::Debug);
+        world
+            .ensure_chunks((62..=65).flat_map(|x| (3..=6).map(move |z| ChunkPos { x, z })))
+            .unwrap();
+        let mut sim = Sim::new(world).unwrap();
+        for tick in 1..=16 {
+            step(&mut sim, 1);
+            for m in 32..48 {
+                let delay = 2 * (1 + (m >> 2 & 3));
+                for id in 510..=512 {
+                    let pos = p(id * 2, 0, m * 2);
+                    // The first timer also reaches the previous group's last cell.
+                    let removed =
+                        (tick >= delay || (m == 47 && tick >= 2)) && (id == 512 || m % 4 == 3);
+                    let expected = if removed {
+                        (AIR, 0)
+                    } else {
+                        (id as u16, m as u8)
+                    };
+                    assert_eq!(
+                        (sim.world.block(pos), sim.world.meta(pos)),
+                        expected,
+                        "tick {tick} at {pos:?}"
+                    );
+                }
+            }
+        }
+    }
+    {
         let mut sim = loaded(1);
         let plate = p(2, 7, 2);
         sim.world.set_block(plate, 492, 0);

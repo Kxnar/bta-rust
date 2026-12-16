@@ -110,7 +110,7 @@ struct FxIds {
     furnaces_active: [u16; 3],
     fire: [u16; 3],
     portal: [u16; 2],
-    fireflies: [(u16, [f32; 3]); 4],
+    fireflies: [(u16, u8); 4],
     pumpkin_items: [u16; 2],
     brazier_lit: u16,
     acid: [u16; 2],
@@ -143,10 +143,10 @@ impl FxIds {
             fire: [b("fire", 630), b("fire_cold", 633), b("fire_sulfuric", 634)],
             portal: [b("portal_nether", 830), b("portal_drift", 831)],
             fireflies: [
-                (b("lantern_firefly_green", 870), [0.6, 1.0, 0.3]),
-                (b("lantern_firefly_blue", 871), [0.3, 0.7, 1.0]),
-                (b("lantern_firefly_orange", 872), [1.0, 0.6, 0.2]),
-                (b("lantern_firefly_red", 873), [1.0, 0.25, 0.2]),
+                (b("lantern_firefly_green", 870), 0),
+                (b("lantern_firefly_blue", 871), 2),
+                (b("lantern_firefly_orange", 872), 1),
+                (b("lantern_firefly_red", 873), 3),
             ],
             pumpkin_items: [
                 block_item(reg, b("pumpkin_carved_idle", 791)),
@@ -393,8 +393,17 @@ impl ClientEffects {
     /// hearts, critical hits, note-block notes) into the client particle system.
     /// Call once per simulation tick, before [`Self::tick`].
     pub(crate) fn absorb_world(&mut self, sim: &mut Sim) {
+        for item in sim.entities.drain_collected() {
+            self.particles.pickup(item);
+        }
         for e in sim.drain_particles() {
             match e.kind {
+                bta_world::sim::ParticleKind::Rubyglass { .. }
+                    if e.position.distance_squared(sim.player.eye())
+                        > (self.particle_distance * 100.).powi(2) =>
+                {
+                    continue;
+                }
                 // Water entry: `tick` plays the splash sound and spawns the full
                 // `handleWaterMovement` bubble/splash burst itself.
                 bta_world::sim::ParticleKind::Splash => continue,
@@ -421,7 +430,13 @@ impl ClientEffects {
         }
     }
 
-    fn block_particle_tints(&self, sim: &Sim, pos: BlockPos, block: u16, meta: u8) -> [u32; 6] {
+    pub(super) fn block_particle_tints(
+        &self,
+        sim: &Sim,
+        pos: BlockPos,
+        block: u16,
+        meta: u8,
+    ) -> [u32; 6] {
         self.particle_assets
             .as_ref()
             .map_or([0xffffff; 6], |assets| {
@@ -585,6 +600,7 @@ impl ClientEffects {
         self.snowfall(sim);
         self.vent_plumes(sim);
         self.random_display_ticks(sim);
+        self.particles.time = sim.seasons.time;
         self.particles.tick(&sim.world);
     }
 
@@ -719,8 +735,7 @@ impl ClientEffects {
         }
     }
 
-    /// `Block.randomDisplayTick` for torches, burning furnaces, fire, lava, portals and
-    /// firefly lanterns around the player.
+    /// Sample nearby blocks for their client-side animation ticks.
     fn random_display_ticks(&mut self, sim: &Sim) {
         let feet = BlockPos::from_coords(sim.player.position.to_array());
         let ids = self.ids.clone();
@@ -739,6 +754,20 @@ impl ClientEffects {
                 continue;
             }
             let c = DVec3::new(pos.x as f64 + 0.5, pos.y as f64, pos.z as f64 + 0.5);
+            if matches!(id, 600 | 601) {
+                if let Some(face) = bta_world::entities::siphon_face(&sim.world, pos) {
+                    self.particles.siphon(&sim.world, pos, face);
+                }
+                continue;
+            }
+            if matches!(id, 231 | 233 | 290 | 294..=297) {
+                self.surface_particles(sim, pos, id);
+                continue;
+            }
+            if id == 1065 {
+                self.particles.ember(&sim.world, pos);
+                continue;
+            }
             if id == ids::THERMAL_VENT {
                 if let Some(charged) = sim.world.vent_smoke(pos) {
                     self.particles.vent_plume(c + DVec3::Y * 1.125, charged);
@@ -811,6 +840,7 @@ impl ClientEffects {
                     // `FluidLava.animationTick` spawns the spark silently (AUDIO-41).
                     self.particles.lava_spark(p);
                 }
+                self.fluid_particles(sim, pos, id);
             } else if id == ids.brazier_lit {
                 // `BlockLogicBrazier.animationTick` (AUDIO-39): the fire crackle, then
                 // three large smoke puffs.
@@ -838,6 +868,7 @@ impl ClientEffects {
                         pitch,
                     ));
                 }
+                self.fluid_particles(sim, pos, id);
             } else if ids.acid.contains(&id) {
                 // `FluidAcid.animationTick` (AUDIO-38): two independent one-in-64 rolls.
                 let at = c + DVec3::Y * 0.5;
@@ -853,10 +884,12 @@ impl ClientEffects {
                     self.cues
                         .push(SoundCue::at("tile.acidbubble", at, volume, pitch));
                 }
+                self.fluid_particles(sim, pos, id);
             } else if ids.portal.contains(&id) {
                 // `BlockLogicPortal.animationTick` (AUDIO-40): only the source cell
                 // (meta bit 2) hums, one time in twenty, from the cell centre.
-                if sim.world.meta(pos) & 2 != 0 {
+                let meta = sim.world.meta(pos);
+                if meta & 2 != 0 {
                     let rng = self.particles.rng();
                     if rng.next_int_bounded(20) == 0 {
                         let pitch = rng.next_float() * 0.4 + 0.8;
@@ -869,7 +902,7 @@ impl ClientEffects {
                     }
                 }
                 for _ in 0..4 {
-                    self.particles.portal(c + DVec3::Y * 0.5);
+                    self.particles.portal(c + DVec3::Y * 0.5, meta);
                 }
             } else if let Some(&(_, color)) = ids.fireflies.iter().find(|(f, _)| *f == id)
                 && self.particles.rng().next_int_bounded(3) == 0
@@ -985,6 +1018,10 @@ impl ClientEffects {
         sim.player.armor[0].is_some_and(|s| self.ids.pumpkin_items.contains(&s.id))
     }
 
+    pub(crate) fn pickup_target(&self, partial: f32) -> DVec3 {
+        self.prev_pos.lerp(self.pos, f64::from(partial)) - DVec3::Y * 0.5
+    }
+
     /// Sample lighting, weather, particles and player overlays for this frame.
     pub(crate) fn render_state(&self, sim: &Sim, partial: f32, opts: FrameOptions) -> FrameEffects {
         let t = partial.clamp(0.0, 1.0);
@@ -1072,6 +1109,120 @@ mod tests {
 
     #[test]
     fn effects_world_particles_vents_and_mining() {
+        {
+            let mut sim = sim();
+            let mut fx = ClientEffects::new(&sim);
+            let p = DVec3::new(3.5, 65.5, 3.5);
+            let pos = BlockPos::from_coords(p.to_array());
+            for (id, name) in [(271, "bubbleboiling"), (1063, "acidBoiling")] {
+                sim.world.set_block(pos, id, 0);
+                fx.particles.clear();
+                fx.named_particle(&sim, name, p, DVec3::ZERO, 0);
+                fx.particles.tick(&sim.world);
+                assert!(fx.particles.render(1.)[0].pos.y > p.y);
+                sim.world.set_block(pos, 0, 0);
+                for _ in 0..3 {
+                    fx.particles.tick(&sim.world);
+                }
+                assert_eq!(fx.particles.len(), 2);
+                assert!(matches!(
+                    fx.particles.render(0.)[0].kind,
+                    bta_render::ParticleKind::Boiling { popping: true, .. }
+                ));
+            }
+            fx.particles.clear();
+            for face in 0..6 {
+                fx.named_particle(&sim, "rubyglassLightning", p, DVec3::ZERO, face);
+            }
+            fx.named_particle(&sim, "footstep", p, DVec3::ZERO, 0);
+            for _ in 0..2 {
+                fx.particles.tick(&sim.world);
+                assert_eq!(fx.particles.len(), 7);
+            }
+            fx.particles.tick(&sim.world);
+            assert_eq!(fx.particles.len(), 1);
+            for _ in 3..200 {
+                fx.particles.tick(&sim.world);
+            }
+            assert_eq!(fx.particles.len(), 0);
+            sim.world.set_block(pos, 600, 0);
+            for x in 2..=4 {
+                for z in 2..=4 {
+                    sim.world.set_block(BlockPos { x, y: 66, z }, 271, 0);
+                }
+            }
+            fx.particles.siphon(&sim.world, pos, Direction::Up);
+            assert!((4..=5).contains(&fx.particles.len()));
+            let before = fx.particles.render(1.)[0].pos;
+            fx.particles.tick(&sim.world);
+            assert!(fx.particles.render(1.)[0].pos.distance(p) < before.distance(p));
+            fx.particles.clear();
+            sim.world.set_block(pos, 0, 0);
+            for name in ["dripWater", "dripAcid", "dripLava"] {
+                fx.named_particle(&sim, name, p, DVec3::ZERO, 0);
+            }
+            fx.particles.tick(&sim.world);
+            assert!(
+                fx.particles
+                    .render(1.)
+                    .iter()
+                    .all(|drop| drop.pos == p && drop.size > 0.)
+            );
+        }
+        {
+            use bta_render::ParticleKind::{Flame, LargeSmoke};
+
+            let mut sim = sim();
+            let pos = BlockPos { x: 3, y: 64, z: 5 };
+            let above = pos.offset(bta_world::Direction::Up);
+            for (cover, meta, height) in [(0, 0, 0.), (723, 0, 0.125), (723, 15, 1.)] {
+                sim.world.set_block(above, cover, meta);
+                // Java Random(42) rolls a flame burst, Random(0) only smoke.
+                let mut particles = ParticleSystem::new(42);
+                particles.ember(&sim.world, pos);
+                let burst = particles.render(0.);
+                assert_eq!(
+                    burst.iter().map(|p| p.kind).collect::<Vec<_>>(),
+                    [Flame, LargeSmoke, LargeSmoke, LargeSmoke]
+                );
+                let base = DVec3::new(3.727563680032868, 65.1 + height, 5.683223471759845);
+                assert!(burst[0].pos.distance(base) < 1e-12);
+                assert!(
+                    burst[1..]
+                        .iter()
+                        .all(|p| p.pos.distance(base + DVec3::Y * 0.3) < 1e-12)
+                );
+                let mut particles = ParticleSystem::new(0);
+                particles.ember(&sim.world, pos);
+                let smoke = particles.render(0.);
+                assert_eq!(smoke.len(), 1);
+                assert_eq!(smoke[0].kind, LargeSmoke);
+                let expected = DVec3::new(3.730967787376657, 65.4 + height, 5.240536415671486);
+                assert!(smoke[0].pos.distance(expected) < 1e-12);
+            }
+            sim.world.set_block(above, bta_world::ids::STONE, 0);
+            let mut particles = ParticleSystem::new(42);
+            particles.ember(&sim.world, pos);
+            assert!(particles.render(0.).is_empty());
+
+            // Exercise the display sampler against a row of exposed embers.
+            sim.player.position = DVec3::new(8., 64., 5.);
+            sim.world.set_block(above, 0, 0);
+            for x in 0..16 {
+                sim.world.set_block(BlockPos { x, ..pos }, 1065, 0);
+            }
+            let mut effects = ClientEffects::new(&sim);
+            for _ in 0..4 {
+                effects.random_display_ticks(&sim);
+            }
+            assert!(
+                effects
+                    .particles
+                    .render(0.)
+                    .iter()
+                    .any(|p| p.kind == LargeSmoke && (p.pos.y - 65.4).abs() < 1e-12)
+            );
+        }
         {
             use MachineParticles::*;
             use bta_render::ParticleKind::{Flame, LargeSmoke, Smoke};
@@ -1164,6 +1315,16 @@ mod tests {
             );
             sim.world.set_block(pos, 0, 0);
             assert_eq!(sim.world.thermal_vents().count(), 1);
+
+            // A non-Debug chunk can also arrive without the vent tile tag.
+            let mut chunk = sim.world.chunk_data(pos.chunk()).unwrap();
+            chunk.tile_entities.clear();
+            sim.world = World::new(5, WorldType::Flat);
+            sim.world.insert_chunk(chunk, false);
+            let bottom = pos.offset(Direction::Down);
+            assert_eq!(sim.world.thermal_vents().collect::<Vec<_>>(), [bottom]);
+            sim.world.set_block(bottom, 0, 0);
+            assert_eq!(sim.world.thermal_vents().count(), 0);
         }
         {
             assert!(slime_chunk(5, 0, 2));

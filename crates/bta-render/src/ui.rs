@@ -261,6 +261,25 @@ impl UiDrawList {
             && x + w >= width as f32
             && y + h >= height as f32
     }
+    /// Apply the GUI light multiplier to every face, including unmasked texels.
+    pub fn with_block_brightness(&mut self, brightness: f32, draw: impl FnOnce(&mut Self)) {
+        let first = self.draws.len();
+        draw(self);
+        if brightness != 1.0 {
+            for draw in &mut self.draws[first..] {
+                match draw {
+                    Draw::Quad(sprite) => sprite.model[0] *= brightness,
+                    Draw::PosedBlock(faces) => {
+                        for sprite in faces {
+                            sprite.model[0] *= brightness;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
     fn quad(&mut self, rect: [f32; 4], uv: [f32; 4], color: [u8; 4], kind: u32, layer: u32) {
         self.draws
             .push(Draw::Quad(Sprite::new(rect, uv, color, kind, layer)));

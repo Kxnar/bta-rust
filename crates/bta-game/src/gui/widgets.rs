@@ -181,6 +181,7 @@ pub(crate) struct Ui<'a> {
     pub(crate) mouse: [f32; 2],
     pub(crate) tooltip_styles: &'a [bta_assets::TooltipStyle],
     pub(crate) tooltip_style: usize,
+    pub(crate) gui_background_color: Rgba,
     measure: &'a dyn Fn(&str) -> f32,
     drag: &'a mut Option<u32>,
     next_id: u32,
@@ -218,6 +219,7 @@ impl<'a> Ui<'a> {
             mouse: [input.mouse[0] / s, input.mouse[1] / s],
             tooltip_styles: &[],
             tooltip_style: 0,
+            gui_background_color: crate::config::DEFAULT_GUI_BACKGROUND,
             measure,
             drag,
             next_id: 0,
@@ -341,10 +343,10 @@ impl<'a> Ui<'a> {
         );
     }
 
-    /// `drawDefaultBackground` over a live world: dark translucent gradient.
+    /// Java `Screen.renderBackground` uses the same color at both ends.
     pub(crate) fn world_scrim(&mut self) {
         let r = [0.0, 0.0, self.lw, self.lh];
-        self.gradient(r, [16, 16, 16, 0xC0], [16, 16, 16, 0xD0]);
+        self.fill(r, self.gui_background_color);
     }
 
     /// Text width in logical pixels.
@@ -817,7 +819,7 @@ pub(super) fn draw_item_icon_tinted(
                     let c = map.sample(0.5, 1.0);
                     [(c >> 16) as u8, (c >> 8) as u8, c as u8, 255]
                 });
-            let tint = color.unwrap_or(tint);
+            let brightness = color.map_or(1., |c| f32::from(c[0]) / 255.);
             let s = ui.s;
             // Real model cuboids (slabs, stairs, fences, chests...); plain cubes
             // fall back to the three-face icon.
@@ -826,12 +828,11 @@ pub(super) fn draw_item_icon_tinted(
                 y: y * s,
                 size: size * s,
             };
-            if !ui
-                .list
-                .iso_block_model_for(assets, block, meta, v, tint, tint, slot)
-            {
-                ui.list.iso_block_icon(top, south, east, tint, tint, slot);
-            }
+            ui.list.with_block_brightness(brightness, |list| {
+                if !list.iso_block_model_for(assets, block, meta, v, tint, tint, slot) {
+                    list.iso_block_icon(top, south, east, tint, tint, slot);
+                }
+            });
             return;
         }
     }

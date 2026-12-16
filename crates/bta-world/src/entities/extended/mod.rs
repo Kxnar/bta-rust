@@ -371,7 +371,7 @@ impl Entities {
                                 | MobSpecies::FireflyCluster
                         ) =>
                 {
-                    e.advance(world, e.ext_bounds(), true, false);
+                    e.advance(world, e.ext_bounds(), None, false);
                 }
                 PrimedTnt => {
                     // EntityPrimedTNT.tick calls checkOnWater twice at the same pose.
@@ -465,7 +465,7 @@ impl Entities {
                         e.wander_step(world, species);
                     }
                     let bounds = e.ext_bounds();
-                    e.advance(world, bounds, true, false);
+                    e.advance(world, bounds, None, false);
                 }
                 _ => {}
             }

@@ -6,6 +6,11 @@ use std::collections::VecDeque;
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ParticleKind {
     BlockBreak { block: u16, meta: u8 },
+    Rubyglass { face: Direction },
+    ArrowTrail { velocity: DVec3 },
+    ItemFragment { item: u16 },
+    AcidBurst { width: f64, height: f64 },
+    VentTrail { velocity: DVec3 },
     Flame,
     Smoke,
     DirectionalSmoke { velocity: DVec3 },
@@ -24,7 +29,7 @@ pub enum ParticleKind {
     Heart,
     Crit,
     Note { pitch: u8, instrument: u8 },
-    Firefly,
+    Firefly { color: u8 },
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ParticleEvent {

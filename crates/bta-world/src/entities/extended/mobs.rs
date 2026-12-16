@@ -397,13 +397,19 @@ pub(super) fn tick_slime(
     }
     // Only `updateAI` makes a slime jump.
     e.path_controlled = true;
-    e.advance(world, e.ext_bounds(), true, false);
+    e.advance(world, e.ext_bounds(), None, false);
     if e.grounded && !was_grounded {
         squish = Some(-0.5);
         // `MobSlime.tick` landing: the item-particle rolls come first, then the
         // landing cue (AUDIO-25) for slimes above size 2, pitch divided by 0.8.
         for _ in 0..size * 8 {
-            let _ = (e.rng.next_float(), e.rng.next_float());
+            let angle = e.rng.next_float() * std::f32::consts::TAU;
+            let radius = size as f64 * 0.5 * (f64::from(e.rng.next_float()) * 0.5 + 0.5);
+            effects.particles.push(crate::sim::ParticleEvent {
+                position: e.state.position
+                    + DVec3::new(angle.sin().into(), 0., angle.cos().into()) * radius,
+                kind: crate::sim::ParticleKind::ItemFragment { item: 16469 },
+            });
         }
         if size > 2 {
             let pitch = ((e.rng.next_float() - e.rng.next_float()) * 0.2 + 1.) / 0.8;
@@ -418,16 +424,36 @@ pub(super) fn tick_slime(
     e.tick_squish(squish);
 }
 impl Entities {
-    pub(crate) fn water_entries(&mut self) -> impl Iterator<Item = crate::sim::ParticleEvent> + '_ {
+    pub(crate) fn fluid_events(&mut self) -> impl Iterator<Item = crate::sim::ParticleEvent> + '_ {
+        fn events<K>(
+            e: &mut Entity<K>,
+            bounds: impl FnOnce(&Entity<K>) -> Aabb,
+        ) -> impl Iterator<Item = crate::sim::ParticleEvent> {
+            let acid = std::mem::take(&mut e.acid_burst).then(|| {
+                let b = bounds(e);
+                crate::sim::ParticleEvent {
+                    position: DVec3::new(e.state.position.x, b.min_y, e.state.position.z),
+                    kind: crate::sim::ParticleKind::AcidBurst {
+                        width: b.max_x - b.min_x,
+                        height: b.max_y - b.min_y,
+                    },
+                }
+            });
+            e.water_entry.take().into_iter().chain(acid)
+        }
         self.list
             .iter_mut()
-            .filter_map(|e| e.water_entry.take())
+            .flat_map(|e| events(e, |e| e.bounds()))
             .chain(
                 self.hostiles
                     .iter_mut()
-                    .filter_map(|e| e.water_entry.take()),
+                    .flat_map(|e| events(e, |e| e.bounds())),
             )
-            .chain(self.extra.iter_mut().filter_map(|e| e.water_entry.take()))
+            .chain(
+                self.extra
+                    .iter_mut()
+                    .flat_map(|e| events(e, |e| e.ext_bounds())),
+            )
     }
 
     pub(crate) fn ambient_particles(&mut self) -> Vec<(crate::sim::ParticleKind, DVec3)> {
@@ -447,7 +473,11 @@ impl Entities {
                         (e.rng.next_double() * 2. - 1.) * (b.max_z - b.min_z),
                     );
                     if e.rng.next_int_bounded((10 - n).max(1)) == 0 {
-                        out.push((ParticleKind::Firefly, e.state.position + delta));
+                        let color = match e.original.get("colour") {
+                            Some(Tag::Byte(c)) => *c as u8,
+                            _ => 0,
+                        };
+                        out.push((ParticleKind::Firefly { color }, e.state.position + delta));
                     }
                 }
                 WorldEntityKind::PrimedTnt => {

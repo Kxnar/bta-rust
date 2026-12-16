@@ -348,10 +348,11 @@ pub(crate) fn ensure_debug_display_tiles(c: &mut ChunkData) -> bool {
     let before = c.tile_entities.len();
     for x in (0..16).step_by(2) {
         let column = i64::from(c.x_pos) * 8 + x as i64 / 2;
-        if !matches!(column, 640 | 710..=714 | 874 | 920..=923 | 1010..=1021 | 1075..=1082) {
+        if !matches!(column, 640 | 710..=714 | 874 | 920..=923 | 1010..=1021 | 1025 | 1075..=1082) {
             continue;
         }
-        let Some(tile) = crate::containers::Container::empty(column as u16) else {
+        let tile = crate::containers::Container::empty(column as u16);
+        if tile.is_none() && column != i64::from(crate::ids::THERMAL_VENT) {
             continue; // Upper statue halves have no tile.
         };
         for z in (0..16).step_by(2) {
@@ -367,7 +368,13 @@ pub(crate) fn ensure_debug_display_tiles(c: &mut ChunkData) -> bool {
                 .iter()
                 .any(|tag| crate::containers::position(tag) == Some(pos))
             {
-                c.tile_entities.push(tile.encode(pos, None));
+                c.tile_entities.push(match &tile {
+                    Some(tile) => tile.encode(pos, None),
+                    None => bta_core::nbt::NbtTag::Compound(decorator::entity(
+                        "minecraft:thermal_vent",
+                        pos,
+                    )),
+                });
             }
         }
     }
@@ -521,6 +528,14 @@ mod tests {
                 assert_eq!(grid.tile_entities, saved);
             }
         }
+
+        let mut vents = generator.generate(i32::from(crate::ids::THERMAL_VENT) / 8, 0);
+        generator.decorate(&mut vents);
+        assert_eq!(vents.tile_entities.len(), 8);
+        vents.tile_entities.pop();
+        assert!(ensure_debug_display_tiles(&mut vents));
+        assert_eq!(vents.tile_entities.len(), 8);
+        assert!(!ensure_debug_display_tiles(&mut vents));
 
         let mut activators = generator.generate(561 / 8, 1);
         generator.decorate(&mut activators);

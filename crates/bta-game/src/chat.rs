@@ -10,6 +10,7 @@ mod chunk;
 mod clone_blocks;
 mod dimension;
 mod mobspawning;
+mod particle;
 mod sound;
 
 use bta_world::{
@@ -23,6 +24,14 @@ pub(crate) enum CommandEffect {
     CopySeed(i64),
     KeepChatOpen,
     DimensionChanged,
+    Particle {
+        name: &'static str,
+        position: glam::DVec3,
+        motion: glam::DVec3,
+        data: i32,
+        distance: f64,
+        all_entities: bool,
+    },
     PlaySound {
         event: String,
         category: bta_audio::SoundCategory,
@@ -1280,6 +1289,7 @@ fn run(line: &str, player: &str, sim: &mut Sim, msg: Messages<'_>) -> CommandOut
 
         "clone" => clone_blocks::execute(&args[1..], sim, msg),
         "mobspawning" => mobspawning::execute(&args[1..], sim, msg),
+        "particle" => particle::execute(&args[1..], player, sim, msg),
         "playsound" => sound::execute(&args[1..], player, sim, msg),
         "clear" => clear_command(&args[1..], player, sim, msg),
         "fill" => fill_command(&args[1..], sim, msg),
@@ -1460,6 +1470,14 @@ pub(crate) fn completions(line: &str, sim: Option<&Sim>) -> Vec<String> {
         return Vec::new();
     }
     match parts.as_slice() {
+        ["particle", partial] => particle::IDS
+            .iter()
+            .filter(|key| {
+                key.to_ascii_lowercase()
+                    .starts_with(&partial.to_ascii_lowercase())
+            })
+            .map(|key| format!("/particle {key}"))
+            .collect(),
         ["playsound", event, partial] => sound::CATEGORIES
             .into_iter()
             .filter(|(key, _)| key.starts_with(&partial.to_ascii_lowercase()))
@@ -1611,6 +1629,21 @@ mod tests {
     // CMD-04 and CMD-07: singleplayer selectors resolve before mutating the world.
     #[test]
     fn commands_player_mode_time_weather_and_items() {
+        {
+            let mut sim = Sim::new(World::new(77, WorldType::Empty)).unwrap();
+            assert_eq!(
+                completions("/particle ruby", None),
+                ["/particle rubyglassLightning"]
+            );
+            for &name in particle::IDS {
+                let input = format!("/particle {name} ~ ~ ~ 0 1 0 3 40");
+                let output = execute(&input, "Steve", &mut sim);
+                assert!(
+                    matches!(output.effect,Some(CommandEffect::Particle{name:id,data:3,..}) if id==name),
+                    "{input}: {output:?}"
+                );
+            }
+        }
         {
             let mut sim = Sim::new(World::new(77, WorldType::Empty)).unwrap();
             assert_eq!(

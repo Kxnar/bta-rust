@@ -402,6 +402,19 @@ impl World {
         }
         if let Some(spill) = self.population_spill.remove(&p) {
             apply_spill(&mut c, &spill);
+            // These are new placements from a neighboring decorator, just
+            // like the ones applied directly by commit_population.
+            for &(pos, id, _) in &spill.blocks {
+                if matches!(
+                    id,
+                    crate::ids::FLUID_WATER_FLOWING | crate::ids::FLUID_LAVA_FLOWING
+                ) {
+                    let (x, _, z) = coords(pos);
+                    if c.get_block(x, pos.y as usize, z) == id {
+                        self.changed.insert(pos);
+                    }
+                }
+            }
             lighting::solve_chunk_lighting(
                 &mut c,
                 &self.blocks,
@@ -555,7 +568,7 @@ impl World {
                 relight.insert(pos.chunk());
             }
             if old != id {
-                if matches!(id, 270 | 272 | 460 | 461 | 510 | 511 | 630 | 700) {
+                if matches!(id, 270 | 272 | 460 | 461 | 630 | 700) {
                     self.changed.insert(pos);
                 }
                 if crate::redstone::plate(id) || matches!(id, 500 | 501 | 512 | 542) {
@@ -564,7 +577,9 @@ impl World {
                     self.triggers.remove(&pos);
                 }
                 self.furnaces.remove(&pos);
-                if old == crate::ids::THERMAL_VENT {
+                if id == crate::ids::THERMAL_VENT {
+                    self.vents.insert(pos);
+                } else if old == crate::ids::THERMAL_VENT {
                     self.vents.remove(&pos);
                     self.owned_vents.remove(&pos);
                 }
@@ -593,10 +608,7 @@ impl World {
                     .push((p, id, tile));
             } else if self.block(p) == id {
                 self.restore_tile(p, tile);
-                if id == crate::ids::THERMAL_VENT {
-                    self.vents.insert(p);
-                }
-                if matches!(id, 640 | 660..=663 | 670..=671 | 900) {
+                if matches!(id, 600..=601 | 640 | 660..=663 | 670..=671 | 900) {
                     self.furnaces.insert(p);
                 }
             }
@@ -670,12 +682,24 @@ impl World {
         for tile in &mut c.tile_entities {
             self.blocks.load_trommel(tile);
         }
+        // ChunkDecoratorDebug places flowing blocks through onPlacedByWorld.
+        // Only a fresh grid gets placement ticks, never a saved row on reload.
+        let new_grid = self.generator.world_type == WorldType::Debug && !c.terrain_populated;
         let mut ticking = 0u16;
         for (section_y, sec) in c.sections.iter().enumerate() {
             let Some(sec) = sec else { continue };
             for (i, &block) in sec.blocks.iter().enumerate() {
                 let id = block & 0x3fff;
                 ticking |= u16::from(crate::sim::farming::has_random_tick(id)) << section_y;
+                // Chunk.getTileEntity can recreate missing vent tiles. Index the
+                // block itself for animation, including older saves without a tag.
+                if id == crate::ids::THERMAL_VENT {
+                    self.vents.insert(BlockPos {
+                        x: p.x * 16 + (i as i32 & 15),
+                        y: section_y as i32 * 16 + (i as i32 >> 8),
+                        z: p.z * 16 + (i as i32 >> 4 & 15),
+                    });
+                }
                 if crate::redstone::plate(block) || matches!(block, 500 | 501 | 512 | 542) {
                     self.triggers.insert(BlockPos {
                         x: p.x * 16 + (i as i32 & 15),
@@ -683,11 +707,16 @@ impl World {
                         z: p.z * 16 + (i as i32 >> 4 & 15),
                     });
                 }
-                if matches!(block, 460 | 461 | 510 | 511 | 630 | 700)
-                    || matches!(
-                        id,
-                        crate::ids::FLUID_WATER_FLOWING | crate::ids::FLUID_LAVA_FLOWING
-                    )
+                // ChunkSection.onLoad calls onChunkLoad, which is a no-op
+                // for flowing fluids and repeaters. Loading is not a placement event.
+                if matches!(block, 460 | 461 | 630 | 700)
+                    || (new_grid
+                        && matches!(
+                            id,
+                            crate::ids::FLUID_WATER_FLOWING
+                                | crate::ids::FLUID_LAVA_FLOWING
+                                | crate::ids::FLUID_ACID_FLOWING
+                        ))
                     || (crate::block_props::is_button(id) && sec.data[i] & 8 != 0)
                 {
                     self.changed.insert(BlockPos {
@@ -754,14 +783,6 @@ impl World {
             }
         }
         let local = &self.chunks[&p];
-        self.vents.extend(
-            local
-                .meta
-                .tile_entities
-                .iter()
-                .filter(|t| t.get_string("id") == Some("minecraft:thermal_vent"))
-                .filter_map(containers::position),
-        );
         self.furnaces.extend(
             local
                 .meta
@@ -772,6 +793,9 @@ impl World {
                         t.get_string("id"),
                         Some(
                             "minecraft:furnace"
+                                | "minecraft:mesh"
+                                | "minecraft:mesh_gold"
+                                | "MeshGold"
                                 | "minecraft:piston_moving"
                                 | "Piston"
                                 | "Furnace"
@@ -790,7 +814,7 @@ impl World {
                         && (0..256).contains(&b.y)
                         && matches!(
                             local.block((b.x & 15) as usize, b.y as usize, (b.z & 15) as usize),
-                            523 | 660..=663 | 670..=671 | 640 | 900 | 920..=923
+                            523 | 600..=601 | 660..=663 | 670..=671 | 640 | 900 | 920..=923
                         )
                 }),
         );

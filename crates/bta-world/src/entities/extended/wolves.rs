@@ -369,7 +369,7 @@ pub(super) fn tick_wolf(
     ) {
         e.original.insert("Sitting".into(), Tag::Byte(0));
     }
-    e.advance(world, e.ext_bounds(), true, false);
+    e.advance(world, e.ext_bounds(), None, false);
     collect_stack(e, drops);
 }
 

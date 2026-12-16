@@ -213,7 +213,7 @@ pub(crate) struct PlayArgs {
     pub(crate) weather: Option<WeatherArg>,
     /// Open this screen over the world in headless captures (pause, inventory,
     /// creative, options_general, options_video, options_controls, guidebook,
-    /// photo_mode, create_world, stats).
+    /// photo_mode, create_world, achievements, stats).
     #[arg(long, value_enum)]
     pub(crate) screen: Option<app::StartScreen>,
     /// Vertical world field of view in degrees (30..=130; the hand stays at 70).

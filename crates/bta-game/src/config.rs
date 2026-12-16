@@ -15,6 +15,8 @@ use std::{
 };
 
 pub(crate) const APP_DIR: &str = "bta-rust";
+/// Java GUI_BACKGROUND_COLOR defaults to ARGB 0xC0101010.
+pub(crate) const DEFAULT_GUI_BACKGROUND: [u8; 4] = [16, 16, 16, 192];
 const CONFIG_FILE: &str = "config.json";
 
 /// `$XDG_CONFIG_HOME/bta-rust` (falls back to `~/.config/bta-rust`).
@@ -75,6 +77,7 @@ pub(crate) struct GameConfig {
     /// Java `GameSettings.GUI_SCALE`: `0` = Auto (the largest that fits), else `n`x
     /// capped by the maximum (see [`crate::gui::scaled_resolution`]).
     pub(crate) gui_scale: u32,
+    pub(crate) gui_background_color: [u8; 4],
     pub(crate) last_creative_inventory_page: usize,
     /// Draw the BTA HUD vignette.
     pub(crate) vignette: bool,
@@ -324,6 +327,7 @@ impl Default for GameConfig {
             gamma: 0.5,
             colorblind: 0,
             gui_scale: 0,
+            gui_background_color: DEFAULT_GUI_BACKGROUND,
             last_creative_inventory_page: 0,
             vignette: true,
             keybinds: default_keybinds(),
@@ -1049,6 +1053,7 @@ pub(crate) mod tests {
         }
         {
             let d = GameConfig::default();
+            assert_eq!(d.gui_background_color, [16, 16, 16, 192]);
             assert_eq!((d.brightness, d.gamma, d.gui_scale), (0.5, 0.5, 0));
             assert_eq!(d.key_for("guidebook"), "KeyR");
             assert_eq!(d.key_for("show_usage"), "KeyU");

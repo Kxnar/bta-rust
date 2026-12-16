@@ -62,11 +62,7 @@ impl CameraMatrices {
                 && (0.001..std::f32::consts::PI).contains(&fov),
             "invalid camera projection"
         );
-        let up = if forward.y.abs() > 0.9999 {
-            Vec3::Z
-        } else {
-            Vec3::Y
-        };
+        let (_, up) = camera.axes();
         let aspect = width as f32 / height as f32;
         let ortho = effects.photo_ortho;
         let projection = match ortho {

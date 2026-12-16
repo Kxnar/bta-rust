@@ -1222,7 +1222,8 @@ impl GuiState {
                 if let Some(item) = sv.item {
                     draw_stack(ui, ctx, item, sv.x, sv.y);
                 }
-                if hovered.is_some_and(|h| h.slot == sv.slot) {
+                // Palette cells can share a SlotRef, including every empty search result.
+                if sv.contains(ui.mouse) {
                     ui.fill([sv.x, sv.y, 16., 16.], [255, 255, 255, 128]);
                 }
             }

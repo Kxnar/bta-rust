@@ -207,8 +207,7 @@ pub(crate) mod misc {
     pub(crate) const BREAKING: u32 = 6;
     /// `particle/puff_0..7.png`.
     pub(crate) const PUFF: u32 = 16;
-    /// `particle/puff_large_0..3.png`.
-    pub(crate) const PUFF_LARGE: u32 = 24;
+    pub(crate) const BLOOD_SPLASH: u32 = 24;
     pub(crate) const FIRE: u32 = 28;
     pub(crate) const FIRE_SOUL: u32 = 29;
     pub(crate) const FIRE_BLUE: u32 = 30;
@@ -225,6 +224,8 @@ pub(crate) mod misc {
     pub(crate) const SIGN_PICTURES: u32 = 43;
     pub(crate) const FLAG_CLOTH: u32 = SIGN_PICTURES + bta_assets::SIGN_PICTURES.len() as u32;
     pub(crate) const FLAG_POLE: u32 = FLAG_CLOTH + 1;
+    pub(crate) const FOOTPRINT: u32 = FLAG_POLE + 1;
+    pub(crate) const BOILING: u32 = FOOTPRINT + 1;
     const _: () = assert!(FLAG_CLOTH < 255); // Upper 24 bits carry a cloth row mask.
     fn paths() -> Vec<String> {
         let mut v: Vec<String> = [
@@ -239,7 +240,7 @@ pub(crate) mod misc {
         .to_vec();
         v.extend((0..10).map(|i| format!("block/breaking/{i}.png")));
         v.extend((0..8).map(|i| format!("particle/puff_{i}.png")));
-        v.extend((0..4).map(|i| format!("particle/puff_large_{i}.png")));
+        v.extend((0..4).map(|i| format!("particle/splash_rain_blood_{i}.png")));
         v.extend(
             [
                 "particle/fire.png",
@@ -267,6 +268,13 @@ pub(crate) mod misc {
         debug_assert_eq!(v.len(), FLAG_CLOTH as usize);
         v.push("entity/flag_ui.png".to_owned());
         v.push("entity/flag.png".to_owned());
+        debug_assert_eq!(v.len(), FOOTPRINT as usize);
+        v.push("misc/footprint.png".into());
+        for fluid in ["bubble", "acid"] {
+            for suffix in ["", "_pop"] {
+                v.push(format!("particle/{fluid}_boiling{suffix}.png"));
+            }
+        }
         v
     }
     /// Nearest-neighbour resample so every layer tiles with plain `fract(uv)`.

@@ -1,11 +1,7 @@
-//! `ScreenStats` (General / Blocks / Items) and the BTA `MusicToast`.
+//! `ScreenStats` (General / Blocks / Items).
 
 use super::{Action, GuiContext, GuiState, Rgba, Ui, WHITE, draw_item_icon, sheets};
 use bta_world::ItemStack;
-use std::time::Instant;
-
-/// Seconds a music toast stays fully visible (plus slide in/out).
-pub(crate) const MUSIC_TOAST_SECONDS: f32 = 5.0;
 /// Alternate rows of the General list.
 const ROW_GRAY: Rgba = [0x90, 0x90, 0x90, 255];
 
@@ -385,66 +381,6 @@ impl GuiState {
             self.pop();
         }
     }
-
-    /// Show the `MusicToast` for a track that just started.
-    pub(crate) fn show_music_toast(&mut self, title: impl Into<String>, artist: impl Into<String>) {
-        self.hud.music_toast = Some((title.into(), artist.into(), Instant::now()));
-    }
-
-    /// BTA `MusicToast`: `toast_music.png` sliding in at the top right with a disc
-    /// icon, the track title and its artist.
-    pub(super) fn draw_music_toast(&mut self, ui: &mut Ui<'_>, ctx: &GuiContext<'_>) {
-        if ctx.config.extra.get("music_toast").copied().unwrap_or(1.0) < 0.5 {
-            return;
-        }
-        let Some((title, artist, at)) = &self.hud.music_toast else {
-            return;
-        };
-        let Some(slide) = music_toast_slide(at.elapsed().as_secs_f32()) else {
-            self.hud.music_toast = None;
-            return;
-        };
-        let x = ui.lw - 160.0;
-        let y = -32.0 * slide;
-        // On the title screen `UiSprite::TitleBackdrop` is bound to the panorama
-        // photo rather than the packed GUI sheet atlas, so draw `toast_music.png`
-        // directly via `PixelSprite` whenever the sheet atlas isn't the active backdrop.
-        let atlas_active = sheets::atlas().is_some_and(|a| self.backdrop == Some(a.backdrop_index));
-        let drew = atlas_active && ui.sheet("toast_music", [0.0, 0.0, 160.0, 32.0], x, y);
-        if !drew {
-            if let Some(sp) = sheets::pixel_sprite(ctx.assets, "gui/sprites/toast_music.png") {
-                ui.pixel_sprite(&sp, x, y, 1.0);
-            } else {
-                ui.panel([x, y, 160.0, 32.0]);
-            }
-        }
-        if let Some(id) = ctx
-            .assets
-            .registry
-            .items
-            .iter()
-            .find(|i| i.namespace_id == "minecraft:item/record_cat")
-            .map(|i| i.id)
-        {
-            draw_item_icon(ui, ctx, ItemStack::new(id, 1), x + 8.0, y + 8.0, 16.0);
-        }
-        let t = ui.ellipsize(title, 124.0);
-        let a = ui.ellipsize(artist, 124.0);
-        if artist.is_empty() {
-            ui.text(x + 30.0, y + 12.0, &t, WHITE);
-        } else {
-            ui.text(x + 30.0, y + 7.0, &t, WHITE);
-            ui.text(x + 30.0, y + 18.0, &a, [175, 175, 175, 255]);
-        }
-    }
-}
-
-/// How far the `MusicToast` is slid out above the screen (`1` hidden .. `0` fully
-/// shown) `age` seconds after the track started; `None` once it should be dropped.
-pub(crate) fn music_toast_slide(age: f32) -> Option<f32> {
-    let total = MUSIC_TOAST_SECONDS + 1.0;
-    (age <= total)
-        .then(|| super::achievements::toast_slide(age / total * super::achievements::TOAST_SECONDS))
 }
 
 #[cfg(test)]
@@ -452,23 +388,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn overlays_music_toast_and_stats_formatting() {
-        {
-            let mut g = GuiState::default();
-            assert!(g.hud.music_toast.is_none());
-            g.show_music_toast("Sweden", "C418");
-            let (title, artist, _) = g.hud.music_toast.as_ref().unwrap();
-            assert_eq!((title.as_str(), artist.as_str()), ("Sweden", "C418"));
-            // Hidden at the start, fully shown mid-way, sliding out, gone after 6 s.
-            assert_eq!(music_toast_slide(0.0), Some(1.0));
-            assert_eq!(music_toast_slide(3.0), Some(0.0));
-            let early = music_toast_slide(0.4).unwrap();
-            let later = music_toast_slide(0.6).unwrap();
-            assert!(1.0 > early && early > later && later >= 0.0);
-            let leaving = music_toast_slide(5.8).unwrap();
-            assert!(0.0 < leaving && leaving < 1.0);
-            assert_eq!(music_toast_slide(MUSIC_TOAST_SECONDS + 1.01), None);
-        }
+    fn overlays_stats_formatting() {
         {
             let mut state = StatsState::default();
             let mut rows = [

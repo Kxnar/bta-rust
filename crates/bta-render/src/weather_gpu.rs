@@ -139,6 +139,32 @@ fn rain_columns(
 
 /// `EntityRendererLightningBolt.doRender`: four nested jagged ribbons, additive.
 pub(crate) fn lightning(out: &mut Vec<OverlayVertex>, bolt: &LightningBolt) {
+    bolt_geometry(out, bolt, None);
+}
+
+/// ParticleRubyglassLightning uses the weather bolt's random walk with local
+/// branch heights, a face rotation and a one-eighth scale.
+pub(crate) fn rubyglass(
+    out: &mut Vec<OverlayVertex>,
+    pos: glam::DVec3,
+    seed: i64,
+    face: bta_world::Direction,
+) {
+    use bta_world::Direction::*;
+    use std::f32::consts::{FRAC_PI_2 as Q, PI};
+    let (pitch, yaw) = match face {
+        Down => (0., 0.),
+        Up => (PI, 0.),
+        North => (Q, 0.),
+        South => (-Q, 0.),
+        West => (Q, Q),
+        East => (Q, -Q),
+    };
+    let rotation = glam::Quat::from_rotation_y(yaw) * glam::Quat::from_rotation_x(pitch);
+    bolt_geometry(out, &LightningBolt { pos, seed }, Some(rotation));
+}
+
+fn bolt_geometry(out: &mut Vec<OverlayVertex>, bolt: &LightningBolt, rotation: Option<glam::Quat>) {
     let mut xs = [0f64; 8];
     let mut zs = [0f64; 8];
     let (mut dx, mut dz) = (0f64, 0f64);
@@ -149,13 +175,21 @@ pub(crate) fn lightning(out: &mut Vec<OverlayVertex>, bolt: &LightningBolt) {
         dx += f64::from(rng.next_int_bounded(11) - 5);
         dz += f64::from(rng.next_int_bounded(11) - 5);
     }
-    let base = bolt.pos;
-    let color = [
-        (0.45 * 255.) as u8,
-        (0.45 * 255.) as u8,
-        (0.5 * 255.) as u8,
-        77,
-    ];
+    let base = if rotation.is_some() {
+        glam::DVec3::ZERO
+    } else {
+        bolt.pos
+    };
+    let color = if rotation.is_some() {
+        [127, 38, 12, 76]
+    } else {
+        [
+            (0.45 * 255.) as u8,
+            (0.45 * 255.) as u8,
+            (0.5 * 255.) as u8,
+            77,
+        ]
+    };
     let f = flags::MISC | flags::FULLBRIGHT | flags::lit(0xff);
     for k in 0..4 {
         let mut branch = JavaRandom::new(bolt.seed);
@@ -188,7 +222,13 @@ pub(crate) fn lightning(out: &mut Vec<OverlayVertex>, bolt: &LightningBolt) {
                     if i == 2 || i == 3 {
                         z += w * 2.;
                     }
-                    Vec3::new((x + offx) as f32, (base.y + yy) as f32, (z + offz) as f32)
+                    let v = Vec3::new((x + offx) as f32, (base.y + yy) as f32, (z + offz) as f32);
+                    match rotation {
+                        Some(rot) => {
+                            bolt.pos.as_vec3() + rot * ((v - Vec3::Y * (top as f32 * 16.)) * 0.125)
+                        }
+                        None => v,
+                    }
                 };
                 let (ylo, yhi) = (f64::from(y) * 16., f64::from(y + 1) * 16.);
                 for i in 0..4 {
@@ -196,7 +236,13 @@ pub(crate) fn lightning(out: &mut Vec<OverlayVertex>, bolt: &LightningBolt) {
                     let b = corner(i, w0, px, pz, yhi);
                     let c = corner(i + 1, w0, px, pz, yhi);
                     let d = corner(i + 1, w1, ox, oz, ylo);
-                    push_quad(out, [a, d, c, b], [[0.5; 2]; 4], color, misc::WHITE, f);
+                    // The rubyglass triangle strip alternates bottom/top vertices.
+                    let quad = if rotation.is_some() {
+                        [b, c, d, a]
+                    } else {
+                        [a, d, c, b]
+                    };
+                    push_quad(out, quad, [[0.5; 2]; 4], color, misc::WHITE, f);
                 }
             }
         }

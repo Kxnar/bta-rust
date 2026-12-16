@@ -472,6 +472,7 @@ impl<K> Entity<K> {
                 self.hit(mob, Hurt::environment(1, Some(DamageType::Fire)), sounds) == Some(true);
         }
         if self.exposure.tick(acid) && !self.dying() {
+            self.acid_burst = true;
             died |= self.hit(mob, Hurt::environment(4, None), sounds) == Some(true);
         }
         // Entity.baseTick: Mob.outOfWorld is hurt(null, 4, null), which the hurt
@@ -768,7 +769,7 @@ mod tests {
                 for _ in 0..40 {
                     let e = &mut mobs.list[0];
                     let body = e.bounds();
-                    e.advance(&world, body, true, false);
+                    e.advance(&world, body, None, false);
                     mobs.mob_feedback(&world, &reg, &mut Vec::new());
                 }
                 assert_eq!(health(&mobs, cow), expected, "drop of {height}");
@@ -781,7 +782,7 @@ mod tests {
             let start = DVec3::new(5.5, 46.5, 5.5);
             let mut cow = Entity::new(1, EntityKind::Passive(MobKind::Cow), start, DVec3::Y * -0.5);
             let body = cow.bounds();
-            cow.advance(&world, body, true, false);
+            cow.advance(&world, body, None, false);
             assert!(
                 (cow.state.position.y - 46.25).abs() < 1e-9,
                 "{}",
@@ -790,7 +791,7 @@ mod tests {
             world.set_block(ladder, crate::ids::AIR, 0);
             let mut air = Entity::new(2, EntityKind::Passive(MobKind::Cow), start, DVec3::Y * -0.5);
             let body = air.bounds();
-            air.advance(&world, body, true, false);
+            air.advance(&world, body, None, false);
             assert!((air.state.position.y - 46.).abs() < 1e-9);
         }
     }
@@ -860,7 +861,7 @@ mod tests {
             world.set_block(BlockPos { x: 8, y: 12, z: 8 }, crate::ids::AIR, 0);
             e.velocity = DVec3::new(0.4, -1., -0.4);
             let start = e.state.position;
-            e.advance(&world, e.bounds(), true, false);
+            e.advance(&world, e.bounds(), None, false);
             assert_eq!(e.state.position, start + DVec3::new(0.1, -0.05, -0.1));
             assert_eq!(e.velocity.x, 0.);
             assert!(!e.stuck_in_cobweb);
@@ -918,7 +919,7 @@ mod tests {
             );
             let e = &mut mobs.list[0];
             let body = e.bounds();
-            e.advance(&world, body, true, false);
+            e.advance(&world, body, None, false);
             mobs.mob_feedback(&world, &RegistryBundle::default(), &mut Vec::new());
             assert_eq!(health(&mobs, cow), 9);
         }

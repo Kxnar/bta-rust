@@ -63,6 +63,7 @@ pub enum ParticleKind {
     Smoke,
     LargeSmoke,
     RedstoneDust {
+        power: u8,
         stage: u8,
     },
     AshMote,
@@ -74,13 +75,38 @@ pub enum ParticleKind {
     Flame,
     SoulFlame,
     BlueFlame,
-    Splash,
-    RainSplash,
-    WaterDrip,
-    LavaDrip,
+    Splash {
+        stage: u8,
+    },
+    Drip {
+        fluid: u16,
+        uv: f32,
+    },
+    Boiling {
+        acid: bool,
+        popping: bool,
+    },
+    Leaf {
+        uv: [f32; 2],
+    },
+    ItemFragment {
+        item: u16,
+        uv: f32,
+    },
+    Footstep,
+    Rubyglass {
+        face: bta_world::Direction,
+        seed: i64,
+    },
+    Puff {
+        light: u8,
+    },
     LavaSpark,
     Bubble,
-    Portal,
+    Portal {
+        dye: u8,
+        stage: u8,
+    },
     Heart,
     Crit,
     Note,

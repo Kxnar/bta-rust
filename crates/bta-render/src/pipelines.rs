@@ -30,6 +30,8 @@ pub(crate) struct Pipelines {
     pub(crate) overlay_blend: RenderPipeline,
     /// Additive overlay quads (lightning, firefly glow).
     pub(crate) overlay_add: RenderPipeline,
+    pub(crate) rubyglass: RenderPipeline,
+    pub(crate) particles: RenderPipeline,
     /// Multiplicative block-breaking cracks.
     pub(crate) overlay_mul: RenderPipeline,
     /// Slimes: blended, with depth writes as in `MobRenderer.render`.
@@ -482,6 +484,32 @@ impl Pipelines {
                 "overlay_vs",
                 "overlay_blend_fs",
                 alpha,
+                tri,
+                overlay_layout.clone(),
+            ),
+            // ParticleRubyglassLightning renders before the transparent pass,
+            // with depth writes and back-face culling still enabled.
+            particles: make(
+                &overlay,
+                "overlay_vs",
+                "overlay_blend_fs",
+                PipelineSpec {
+                    depth: CompareFunction::Greater,
+                    depth_write: true,
+                    ..alpha
+                },
+                tri,
+                overlay_layout.clone(),
+            ),
+            rubyglass: make(
+                &overlay,
+                "overlay_vs",
+                "overlay_blend_fs",
+                PipelineSpec {
+                    cull: Some(Face::Back),
+                    depth_write: true,
+                    ..additive
+                },
                 tri,
                 overlay_layout.clone(),
             ),

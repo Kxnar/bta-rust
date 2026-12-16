@@ -115,6 +115,18 @@ fn linear_display_filter(render_scale: f32) -> bool {
 #[cfg(test)]
 #[test]
 fn renderer_scale_filter_and_entity_outlines() {
+    for forward in [Vec3::Y, Vec3::NEG_Y] {
+        for right in [Vec3::NEG_X, Vec3::NEG_Z] {
+            let camera = FrameCamera {
+                forward,
+                right: Some(right),
+                ..Default::default()
+            };
+            let (_, up) = camera.axes();
+            let view = Mat4::look_to_rh(Vec3::ZERO, forward, up);
+            assert_eq!(view.transform_vector3(right), Vec3::X);
+        }
+    }
     {
         let projection = uniforms::hand_projection(70_f32.to_radians(), 16. / 9., 192.);
         let depth = |distance| projection.project_point3(Vec3::NEG_Z * distance).z;
@@ -216,15 +228,29 @@ impl DisplayTransition {
 pub struct FrameCamera {
     pub camera_pos: DVec3,
     pub forward: Vec3,
+    /// Yaw-derived screen right. A vertical direction alone loses yaw.
+    pub right: Option<Vec3>,
     pub vertical_fov_radians: f32,
     pub near: f32,
     pub underwater: bool,
+}
+impl FrameCamera {
+    pub(crate) fn axes(&self) -> (Vec3, Vec3) {
+        let right = self.right.unwrap_or_else(|| {
+            self.forward
+                .cross(Vec3::Y)
+                .try_normalize()
+                .unwrap_or(Vec3::NEG_X)
+        });
+        (right, right.cross(self.forward).normalize_or_zero())
+    }
 }
 impl Default for FrameCamera {
     fn default() -> Self {
         Self {
             camera_pos: DVec3::ZERO,
             forward: Vec3::NEG_Z,
+            right: None,
             vertical_fov_radians: 70f32.to_radians(),
             near: 0.05,
             underwater: false,
@@ -1270,7 +1296,7 @@ impl BtaRenderer {
             );
             pass.set_bind_group(0, &self.bind, &[]);
             self.draw_opaque_phase2(&mut pass, culler, n);
-            self.draw_sky(&mut pass, &env, false);
+            self.draw_sky(&mut pass, &env, false, &ranges);
             self.draw_blended_entities(&mut pass);
             self.draw_block_overlays(&mut pass, &ranges);
             self.draw_water(&mut pass, Some(culler), n);
@@ -1312,7 +1338,7 @@ impl BtaRenderer {
             pass.set_bind_group(0, &self.bind, &[]);
             if !covered {
                 self.draw_opaque(&mut pass, culler, n);
-                self.draw_sky(&mut pass, &env, ortho.is_some());
+                self.draw_sky(&mut pass, &env, ortho.is_some(), &ranges);
                 self.draw_blended_entities(&mut pass);
                 self.draw_block_overlays(&mut pass, &ranges);
                 self.draw_water(&mut pass, culler, n);

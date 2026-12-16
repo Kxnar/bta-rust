@@ -15,6 +15,10 @@ fn still(id: u16) -> bool {
 }
 
 impl Entities {
+    pub fn drain_collected(&mut self) -> impl Iterator<Item = EntityRenderState<ItemStack>> + '_ {
+        self.collected.drain(..)
+    }
+
     // Player.onLivingUpdate runs before EntityItem.tick decrements pickupDelay.
     pub(crate) fn pickup_drops(
         &mut self,
@@ -25,11 +29,13 @@ impl Entities {
         let reach = player.expand(-1., -0.5, -1.).expand(1., 0.5, 1.);
         let mut pickups = Vec::new();
         let sounds = &mut self.sounds;
+        let collected = &mut self.collected;
         self.list.retain_mut(|e| {
             if e.pickup_delay == 0
                 && reach.intersects(&e.bounds())
                 && let EntityKind::Dropped(item) = &mut e.state.kind
             {
+                let original = *item;
                 let old = item.count;
                 item.count = inv.insert(*item, reg);
                 if old != item.count {
@@ -50,7 +56,11 @@ impl Entities {
                         item.count == 0,
                     ));
                 }
-                return item.count > 0;
+                if item.count == 0 {
+                    collected.push(e.interpolated(1.).map_kind(|_| original));
+                    return false;
+                }
+                return true;
             }
             true
         });
@@ -159,6 +169,7 @@ impl Entity {
             self.fire = 600;
         }
         if self.exposure.tick(acid) {
+            self.acid_burst = true;
             damage += 4;
         }
         if damage > 0 {
@@ -294,6 +305,39 @@ mod tests {
     // HAZ-07: DroppedAudit uses a zero-velocity drop with its bottom 0.15 above the floor.
     #[test]
     fn dropped_item_damage_buoyancy_and_currents() {
+        // Pinned TileEntityMesh, book entity 52 at age 1, one wet face above.
+        {
+            let mut world = pool(FLUID_WATER_STILL);
+            let pos = BlockPos { x: 8, y: 10, z: 8 };
+            world.set_block(pos, 600, 0);
+            let mut drops = Entities {
+                next: 51,
+                ..Default::default()
+            };
+            drops.spawn(
+                EntityKind::Dropped(ItemStack::new(16468, 1)),
+                DVec3::new(8.5, 11.4, 8.5),
+                DVec3::ZERO,
+            );
+            drops.tick_actors(&world, DVec3::ZERO, false);
+            let player = DVec3::new(4.5, 10., 4.5);
+            assert_eq!(drops.siphon_items(&world, &[pos], player), 1);
+            let velocity = DVec3::new(
+                -0.15005990284046436,
+                -0.03229221475340002,
+                -0.09731868514348999,
+            );
+            assert!(
+                drops.list[0].velocity.abs_diff_eq(velocity, 1e-12),
+                "{:?}",
+                drops.list[0].velocity
+            );
+            for _ in 0..32 {
+                drops.tick_actors(&world, player, false);
+                drops.siphon_items(&world, &[pos], player);
+            }
+            assert!(drops.list[0].state.position.y < 10.);
+        }
         {
             let world = pool(COBWEB);
             let mut entities = Entities::default();
@@ -427,6 +471,9 @@ mod tests {
             drop_at(&mut drops, DVec3::Y * 2.4, 3, 0);
             let got = drops.tick(&w, player, &mut inv, &reg);
             assert_eq!(got, [(ItemStack::new(STONE, 1), true)]);
+            let collected = drops.drain_collected().collect::<Vec<_>>();
+            assert_eq!(collected.len(), 1);
+            assert_eq!(collected[0].kind, ItemStack::new(STONE, 1));
             let mut drops = Entities::default();
             drop_at(&mut drops, DVec3::X * 0.1, 20, 0);
             drop_at(&mut drops, DVec3::ZERO, 5, 40);

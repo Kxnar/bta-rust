@@ -77,6 +77,16 @@ impl Sim {
             }
         }
     }
+    /// Java keeps the local player's achievements in one profile across saves.
+    pub fn apply_achievement_profile(&mut self, keys: &BTreeSet<String>) {
+        for def in &self.registry.achievements {
+            let id = achievement_id(def);
+            if !keys.contains(&def.key) && self.progress.unlocked.remove(id) {
+                self.progress.stats.remove(id);
+            }
+        }
+        self.restore_achievement_unlocks(keys.iter().map(String::as_str));
+    }
     pub fn stats(&self) -> &BTreeMap<String, i64> {
         &self.progress.stats
     }
@@ -537,12 +547,9 @@ impl Sim {
         if crafted {
             self.item_stat(s.id, "crafted", s.count);
         }
-        if crafted
-            && s.bucket_contents()
-                .is_some_and(|(kind, _)| kind == crate::bucket::BucketContent::IceCream)
-        {
-            self.award("craft_icecream");
-        }
+        // 8.0.1 SlotResult compares ItemBucket.getState() to STATE_ICECREAM
+        // by reference. The pooled ID never equals the constant by identity,
+        // so none of the four ice cream recipes awards craft_icecream.
         let key = match (crafted, s.id) {
             (false, 280..=287 | 1072) => "mine_wood",
             (false, 16462) => "kill_cow",

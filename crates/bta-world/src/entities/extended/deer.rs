@@ -309,7 +309,7 @@ pub(super) fn tick(
                 .push((e.rng.next_int_bounded(bound), next));
         }
     }
-    e.advance(world, e.ext_bounds(), true, false);
+    e.advance(world, e.ext_bounds(), None, false);
     herd.get_mut(&id).unwrap().walking = p.x != e.state.position.x || p.z != e.state.position.z;
 }
 

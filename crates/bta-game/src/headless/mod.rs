@@ -74,6 +74,7 @@ fn open_screen(gui: &mut GuiState, screen: app::StartScreen) {
             gui.form.seed_hint = Some(1_694_224_006_195_277_731);
             gui.stack = vec![Screen::Create];
         }
+        app::StartScreen::Achievements => gui.stack = vec![Screen::Achievements],
         app::StartScreen::Stats => gui.stack = vec![Screen::Stats],
     }
 }

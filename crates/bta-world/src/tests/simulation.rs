@@ -2,6 +2,46 @@ use super::*;
 
 #[test]
 fn simulation_fluids_falling_and_pistons() {
+    // Loading a block with a flowing ID is not a placement callback.
+    for kind in [WorldType::Flat, WorldType::Debug] {
+        let mut world = World::new(12345, kind);
+        let fluids = [FLUID_WATER_FLOWING, FLUID_LAVA_FLOWING];
+        let mut original = World::new(12345, kind);
+        let positions = if kind == WorldType::Debug {
+            fluids.map(|id| p(i32::from(id) * 2, 0, 0))
+        } else {
+            let positions = [p(3, 12, 3), p(12, 12, 12)];
+            original.ensure_chunk(positions[0].chunk()).unwrap();
+            for (pos, id) in positions.into_iter().zip(fluids) {
+                original.set_block(pos, id, 0);
+            }
+            positions
+        };
+        // Load both populated Debug chunks before generating any neighbors.
+        for c in positions.map(|pos| pos.chunk()) {
+            if !world.has_chunk(c) {
+                original.ensure_chunk(c).unwrap();
+                let saved = original.chunk_data(c).unwrap().to_nbt();
+                world.insert_chunk(bta_core::chunk::ChunkData::from_nbt(&saved).unwrap(), false);
+            }
+        }
+        for pos in positions {
+            let c = pos.chunk();
+            world
+                .ensure_chunks(
+                    (c.x - 1..=c.x + 1).flat_map(|x| (-1..=1).map(move |z| ChunkPos { x, z })),
+                )
+                .unwrap();
+        }
+        let mut sim = Sim::new(world).unwrap();
+        for _ in 0..40 {
+            sim.step(InputFrame::default()).unwrap();
+        }
+        for (pos, id) in positions.into_iter().zip(fluids) {
+            assert_eq!(sim.world.block(pos), id, "{kind:?} {pos:?}");
+            assert_eq!(sim.world.block(p(pos.x + 1, pos.y, pos.z)), AIR);
+        }
+    }
     {
         fn play() -> (DVec3, u16, u16, i64) {
             let mut sim = Sim::new(flat()).unwrap();

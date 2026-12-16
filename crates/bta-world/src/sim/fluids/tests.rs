@@ -27,6 +27,28 @@ fn block(sim: &Sim, p: BlockPos) -> (u16, u8) {
 #[test]
 fn acid_and_magma_fluid_contacts() {
     {
+        let mut sim = Sim::new(World::new(801, WorldType::Debug)).unwrap();
+        sim.world
+            .ensure_chunks((131..=133).flat_map(|x| (17..=19).map(move |z| ChunkPos { x, z })))
+            .unwrap();
+        let cell = |x, z| BlockPos { x, y: 0, z };
+        sim.ticks = 1;
+        sim.scheduled_blocks();
+        assert_eq!(block(&sim, cell(2124, 290)), (FLUID_ACID_FLOWING, 145));
+        sim.ticks = 40;
+        sim.scheduled_blocks();
+        assert_eq!(block(&sim, cell(2124, 290)), (AIR, 0));
+        assert_eq!(block(&sim, cell(2126, 290)), (FLUID_ACID_STILL, 145));
+        assert_eq!(block(&sim, cell(2124, 288)), (FLUID_ACID_STILL, 144));
+        assert_eq!(block(&sim, cell(2125, 288)), (AIR, 0));
+
+        let mut saved = sim.world.generator.generate(132, 20);
+        sim.world.generator.decorate(&mut saved);
+        assert!(saved.terrain_populated);
+        sim.world.insert_chunk(saved, false);
+        assert!(!sim.world.take_changes().contains(&cell(2124, 322)));
+    }
+    {
         for (kind, delay, depth) in [(WorldType::Empty, 40, 2), (WorldType::Nether, 25, 1)] {
             let mut sim = scene(kind);
             sim.world.set_block(ORIGIN, FLUID_ACID_FLOWING, 0);

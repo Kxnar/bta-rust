@@ -189,6 +189,8 @@ pub(crate) enum StartScreen {
     /// `ScreenCreateWorld(null)` without a world loaded.
     #[value(name = "create_world")]
     CreateWorld,
+    /// `ScreenAchievements(null, statsCounter)` (Overworld page).
+    Achievements,
     /// `ScreenStats(null, statsCounter)` (General tab).
     Stats,
 }
@@ -404,9 +406,16 @@ fn frame_world(
 
 /// Unit look vector for yaw/pitch in degrees (BTA convention: yaw 0 faces +Z).
 pub(crate) fn look_vector(yaw: f32, pitch: f32) -> Vec3 {
+    view_axes(yaw, pitch).0
+}
+
+fn view_axes(yaw: f32, pitch: f32) -> (Vec3, Vec3) {
     let (sy, cy) = yaw.to_radians().sin_cos();
     let (sp, cp) = pitch.to_radians().sin_cos();
-    Vec3::new(-sy * cp, -sp, cy * cp)
+    // At the pitch limits f32 cos(π/2) rounds slightly negative, reversing
+    // the heading for consumers that recover yaw from the horizontal vector.
+    let cp = if pitch.abs() == 90. { cp.abs() } else { cp };
+    (Vec3::new(-sy * cp, -sp, cy * cp), Vec3::new(-cy, 0., -sy))
 }
 
 /// Place the player so its eye sits at the camera position, looking along it.
@@ -500,10 +509,18 @@ pub(crate) fn apply_post_settings(
     let [x, z] = [position.x.floor() as i32, position.z.floor() as i32];
     let temp = sim.world.temperature_at(x, z).unwrap_or(0.5) as f32;
     let humidity = sim.world.humidity_at(x, z).unwrap_or(0.5) as f32;
-    let height = kind.height() as f32;
-    let altitude = (position.y as f32 / (height * 0.25) - 1.0).clamp(0.0, 1.0);
+    // PostProcessingManager divides the inclusive Y span with integer arithmetic.
+    let span = kind.height() - 1;
+    let start = span / 4;
+    let end = span / 2;
+    let altitude = ((position.y as f32 - start as f32) / (end - start) as f32).clamp(0.0, 1.0);
     let season = frame.world.season.season();
-    let seasonal = (1.0 - (frame.world.season.progress() * 2.0 - 1.0).abs()) * altitude;
+    // Seasons.NULL uses Spring as a calendar placeholder only.
+    let seasonal = if frame.world.season.default_colormap {
+        0.0
+    } else {
+        (1.0 - (frame.world.season.progress() * 2.0 - 1.0).abs()) * altitude
+    };
     let mut post = bta_render::PostProcessing {
         fxaa: config.option_switch("fxaa", false),
         bloom: (config.option_value("bloom", 0.0) * 2.0).round() as u8,
@@ -606,9 +623,14 @@ impl SampledEffects {
         partial: f32,
         options: FrameOptions,
     ) -> Self {
+        let mut actors = entities::render_states(sim, partial);
+        actors.extend(
+            fx.particles
+                .pickup_poses(fx.pickup_target(partial), partial),
+        );
         Self {
             effects: fx.render_state(sim, partial, options),
-            actors: entities::render_states(sim, partial),
+            actors,
         }
     }
 
@@ -667,13 +689,10 @@ pub(crate) fn apply_visibility_settings(
     let particle_distance =
         16. * (1. + (config.option_value("particle_render_distance", 7. / 23.) * 23.).round());
     frame.effects.particles.retain(|p| {
-        let range = f64::from(particle_distance)
-            * if p.kind == bta_render::ParticleKind::AshMote {
-                2.0
-            } else {
-                1.0
-            };
-        p.pos.distance_squared(eye) <= range.powi(2)
+        matches!(
+            p.kind,
+            bta_render::ParticleKind::Footstep | bta_render::ParticleKind::Rubyglass { .. }
+        ) || p.pos.distance_squared(eye) <= f64::from(particle_distance).powi(2)
     });
     frame.effects.tile_entities.retain(|te| {
         let pos = glam::DVec3::new(
@@ -734,10 +753,12 @@ pub(crate) fn sample_view_from(
     show_hand: bool,
 ) -> SampledView {
     let eye = view.eye;
+    let (forward, right) = view_axes(view.yaw, view.pitch);
     SampledView {
         camera: FrameCamera {
             camera_pos: eye,
-            forward: look_vector(view.yaw, view.pitch),
+            forward,
+            right: Some(right),
             // 30..=130 from the options; the `KEY_ZOOM` curve spans 5..=160.
             vertical_fov_radians: fov_degrees.clamp(1.0, 170.0).to_radians(),
             near: 0.05,
@@ -880,6 +901,23 @@ mod tests {
 
     #[test]
     fn app_visibility_hand_and_saved_player() {
+        for (kind, y, red) in [
+            (WorldType::Flat, 7., 0.0),
+            (WorldType::Flat, 11., 0.025),
+            (WorldType::Flat, 15., 0.05),
+            (WorldType::Empty, 128., 0.0),
+        ] {
+            let mut sim = Sim::new(World::new(0, kind)).unwrap();
+            sim.player.position.y = y;
+            let mut frame = bta_render::Frame {
+                world: FrameWorld::from_sim(&sim, 8, 0.),
+                ..Default::default()
+            };
+            apply_post_settings(&mut frame, &crate::config::GameConfig::default(), &sim);
+            let post = frame.effects.post_processing;
+            assert_eq!(post.channels, [red, red, 0.0]);
+            assert_eq!(post.saturation, 0.0);
+        }
         // MOVE-06: the camera and current tick pose are both in other columns.
         {
             let mut sim = Sim::new(World::new(0, WorldType::Empty)).unwrap();
@@ -1028,7 +1066,15 @@ mod tests {
             assert!((f - Vec3::Z).length() < 1e-6);
             let f = look_vector(90.0, 0.0);
             assert!((f - Vec3::NEG_X).length() < 1e-6);
-            assert!(look_vector(0.0, 90.0).y < -0.99);
+            for pitch in [-90., -89.5, -89., 89., 89.5, 90.] {
+                for yaw in [0., 90., 137., -45.] {
+                    let (forward, right) = view_axes(yaw, pitch);
+                    let heading = look_vector(yaw, 0.);
+                    assert!(forward.dot(heading) > 0.);
+                    assert!(right.abs_diff_eq(heading.cross(Vec3::Y), 1e-6));
+                    assert!((forward.y + pitch.signum()).abs() < 0.001);
+                }
+            }
             #[cfg(target_os = "linux")]
             assert!(rss_mib() > 0.0 && peak_rss_mib() >= rss_mib() * 0.5);
             #[cfg(windows)]
