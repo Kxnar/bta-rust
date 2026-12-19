@@ -786,17 +786,16 @@ impl Models {
             && world.carried.is_none()
         {
             let light = sample_light(camera.camera_pos.as_vec3());
-            // `drawFirstPersonHand`: the drawn arm's sleeve follows its toggle; a
-            // left-handed player sees the left arm (the mirrored right-arm mesh).
+            // `drawFirstPersonHand`: hide the unused arm and draw the remaining
+            // one. Left-handed play mirrors the right-hand pose (`s * m * s`)
+            // and renders `leftArm`; the inner X scale maps that mesh onto the
+            // rest pose the first-person transform is authored for.
             let skin = effects.player_skin;
-            let sleeve = if skin.left_handed {
-                skin.sleeve_left
-            } else {
-                skin.sleeve_right
-            };
+            let sleeve = empty_hand_sleeve_bone(skin.left_handed);
+            let sleeve_on = skin.bone_visible(sleeve);
             self.pose_masked(
                 ctx,
-                "player.base.steve.arms",
+                empty_hand_arm_mesh(skin.left_handed),
                 crate::overlay::hand_pose(world, true, skin.left_handed),
                 None,
                 PoseMaterial {
@@ -806,7 +805,7 @@ impl Models {
                     overlay: [0; 4],
                     group: Group::Hand,
                 },
-                &|b| b != "rightSleeve" || sleeve,
+                &|b| b != sleeve || sleeve_on,
             );
         }
         let default_player = PlayerModel::default();
@@ -906,6 +905,25 @@ fn sign_model_root(base: Vec3, wall: bool, rotation: u8) -> Mat4 {
     sign_root(base, wall, rotation) * Mat4::from_scale(Vec3::new(1., 1., -1.))
 }
 
+/// Empty-hand mesh: Java `drawFirstPersonHand` hides `rightArm` when left-handed
+/// and `leftArm` otherwise. The baked meshes keep only the drawn arm.
+fn empty_hand_arm_mesh(left_handed: bool) -> &'static str {
+    if left_handed {
+        "map.left_arm"
+    } else {
+        "player.base.steve.arms"
+    }
+}
+
+/// Sleeve bone on the empty-hand mesh selected by [`empty_hand_arm_mesh`].
+fn empty_hand_sleeve_bone(left_handed: bool) -> &'static str {
+    if left_handed {
+        "leftSleeve"
+    } else {
+        "rightSleeve"
+    }
+}
+
 /// Model transform of a sign board (`TileEntityRendererSign`), in 1/16 block units.
 pub(crate) fn sign_root(base: Vec3, wall: bool, rotation: u8) -> Mat4 {
     let yaw = if wall {
@@ -924,4 +942,32 @@ pub(crate) fn sign_root(base: Vec3, wall: bool, rotation: u8) -> Mat4 {
         m *= Mat4::from_translation(Vec3::new(0., 0., -11. / 24.));
     }
     m * Mat4::from_scale(Vec3::splat(2. / 3. / 16.))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::effects::PlayerSkin;
+
+    #[test]
+    fn empty_hand_selects_java_arm_bones_and_sleeve() {
+        assert_eq!(empty_hand_arm_mesh(false), "player.base.steve.arms");
+        assert_eq!(empty_hand_arm_mesh(true), "map.left_arm");
+        assert_eq!(empty_hand_sleeve_bone(false), "rightSleeve");
+        assert_eq!(empty_hand_sleeve_bone(true), "leftSleeve");
+
+        let mut skin = PlayerSkin {
+            left_handed: true,
+            sleeve_left: false,
+            sleeve_right: true,
+            ..Default::default()
+        };
+        let sleeve = empty_hand_sleeve_bone(skin.left_handed);
+        assert_eq!(sleeve, "leftSleeve");
+        assert!(!skin.bone_visible(sleeve));
+        skin.sleeve_left = true;
+        skin.sleeve_right = false;
+        assert!(skin.bone_visible(empty_hand_sleeve_bone(true)));
+        assert!(!skin.bone_visible(empty_hand_sleeve_bone(false)));
+    }
 }

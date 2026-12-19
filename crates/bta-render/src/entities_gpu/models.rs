@@ -497,6 +497,14 @@ mod tests {
             for def in mesh_defs() {
                 assert!(SkinSet::layer(&def.skin).is_some(), "{} skin", def.key);
             }
+            let defs = mesh_defs();
+            let right = defs
+                .iter()
+                .find(|d| d.key == "player.base.steve.arms")
+                .unwrap();
+            let left = defs.iter().find(|d| d.key == "map.left_arm").unwrap();
+            assert_eq!(right.bones, Some(&["rightArm", "rightSleeve"][..]));
+            assert_eq!(left.bones, Some(&["leftArm", "leftSleeve"][..]));
             assert_eq!(SkinSet::layer("player"), Some(0));
             assert_eq!(SkinSet::layer("pig_1"), Some(SKINS.len() as u32));
             assert_eq!(
