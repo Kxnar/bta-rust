@@ -19,6 +19,9 @@ pub(crate) const SHARED_CLIENT_JAR_REL: &str =
     "libraries/net/betterthanadventure/bta-client/v8.0.1/bta-client-v8.0.1-client.jar";
 pub(crate) const MMC_ZIP_NAME: &str = "bta.v8.0.1.mmc.zip";
 const MMC_NESTED_JAR: &str = "jarmods/bta.jar";
+/// Prism/MultiMC component UID used by Better than Adventure! instance packs.
+const BTA_PACK_UID: &str = "custom.jarmod.bta";
+const BTA_PATCH_REL: &str = "patches/custom.jarmod.bta.json";
 /// Class that is only present in a fat client JAR (bundled libraries).
 const FAT_JAR_MARKER: &str = "com/google/gson/Gson.class";
 
@@ -188,6 +191,7 @@ pub fn discover(cfg: &DiscoveryConfig) -> Result<Discovery> {
                     instance_dir: Some(inst.clone()),
                 });
             }
+            let bta_instance = is_bta_instance(&inst);
             for mc in ["minecraft", ".minecraft"] {
                 let game = inst.join(mc);
                 for (sub, pack) in [("resources", false), ("packResources", true)] {
@@ -205,7 +209,9 @@ pub fn discover(cfg: &DiscoveryConfig) -> Result<Discovery> {
                         });
                     }
                 }
-                d.worlds.extend(list_worlds(&game.join("saves")));
+                if bta_instance {
+                    d.worlds.extend(list_worlds(&game.join("saves")));
+                }
             }
         }
     }
@@ -275,6 +281,30 @@ fn list_instances(root: &Path) -> Vec<PathBuf> {
         .collect();
     v.sort();
     v
+}
+
+/// Whether a Prism or MultiMC instance belongs to Better than Adventure!
+///
+/// Official 8.0.1 packs ship `jarmods/bta.jar` and the `custom.jarmod.bta`
+/// component. Some BTA packs keep that component and patch without a local jarmod.
+pub fn is_bta_instance(instance: &Path) -> bool {
+    if instance.join(MMC_NESTED_JAR).is_file() || instance.join(BTA_PATCH_REL).is_file() {
+        return true;
+    }
+    let Ok(bytes) = read_non_sensitive(&instance.join("mmc-pack.json")) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return false;
+    };
+    value
+        .get("components")
+        .and_then(|c| c.as_array())
+        .is_some_and(|components| {
+            components.iter().any(|component| {
+                component.get("uid").and_then(|uid| uid.as_str()) == Some(BTA_PACK_UID)
+            })
+        })
 }
 
 fn list_worlds(saves: &Path) -> Vec<PrismWorld> {
@@ -539,6 +569,40 @@ mod tests {
         std::fs::create_dir_all(inst.join("minecraft/saves/World1")).unwrap();
         std::fs::write(inst.join("minecraft/saves/World1/level.dat"), b"x").unwrap();
         std::fs::create_dir_all(inst.join("minecraft/saves/NotAWorld")).unwrap();
+        let fabric = prism.join("instances/BTA-Legacy");
+        std::fs::create_dir_all(fabric.join("patches")).unwrap();
+        std::fs::write(
+            fabric.join("mmc-pack.json"),
+            br#"{"components":[{"uid":"custom.jarmod.bta"}]}"#,
+        )
+        .unwrap();
+        std::fs::write(fabric.join("patches/custom.jarmod.bta.json"), b"{}").unwrap();
+        std::fs::create_dir_all(fabric.join("minecraft/saves/Legacy World")).unwrap();
+        std::fs::write(fabric.join("minecraft/saves/Legacy World/level.dat"), b"x").unwrap();
+        let pack_only = prism.join("instances/BTA-Pack");
+        std::fs::create_dir_all(pack_only.join("minecraft/saves/Pack World")).unwrap();
+        std::fs::write(pack_only.join("minecraft/saves/Pack World/level.dat"), b"x").unwrap();
+        std::fs::write(
+            pack_only.join("mmc-pack.json"),
+            br#"{"components":[{"uid":"custom.jarmod.bta"}]}"#,
+        )
+        .unwrap();
+        let vanilla = prism.join("instances/Re-Console");
+        std::fs::create_dir_all(vanilla.join("minecraft/saves/Vanilla World")).unwrap();
+        std::fs::write(
+            vanilla.join("minecraft/saves/Vanilla World/level.dat"),
+            b"x",
+        )
+        .unwrap();
+        std::fs::write(
+            vanilla.join("mmc-pack.json"),
+            br#"{"components":[{"uid":"net.minecraft","version":"26.1.2"}]}"#,
+        )
+        .unwrap();
+        assert!(is_bta_instance(&inst));
+        assert!(is_bta_instance(&fabric));
+        assert!(is_bta_instance(&pack_only));
+        assert!(!is_bta_instance(&vanilla));
         // An accounts file sitting in the root must simply be ignored.
         std::fs::write(prism.join("accounts.json"), b"{\"secret\":1}").unwrap();
         let dl = root.join("Downloads");
@@ -564,8 +628,8 @@ mod tests {
             ]
         );
         assert_eq!(d.jar().unwrap().path, explicit);
-        assert_eq!(d.worlds.len(), 1);
-        assert_eq!(d.worlds[0].name, "World1");
+        let world_names: Vec<_> = d.worlds.iter().map(|w| w.name.as_str()).collect();
+        assert_eq!(world_names, ["World1", "Legacy World", "Pack World"]);
         assert_eq!(d.best_sound_resources().unwrap().sound_files, 1);
 
         let dest = import_world(&d.worlds[0], &root.join("imported")).unwrap();
