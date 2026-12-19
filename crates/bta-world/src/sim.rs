@@ -1203,7 +1203,14 @@ impl Sim {
             && !self.player.sleeping
             && self.screen.is_none()
             && input.use_pressed
-            && !actor.is_some_and(|(id, kind)| self.use_actor(id, kind))
+            && !actor.is_some_and(|(id, kind)| {
+                // `Player.useCurrentItemOnEntity` swings after a successful interact or item use.
+                let used = self.use_actor(id, kind);
+                if used {
+                    self.player.swing_arm();
+                }
+                used
+            })
         {
             let held_before = self.inventory.held();
             let events_before = events.len();
