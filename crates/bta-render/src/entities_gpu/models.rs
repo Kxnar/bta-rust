@@ -290,9 +290,13 @@ fn arrow_mesh(data: &mut Vec<ModelVertex>, skins: &SkinSet) {
         Vec3::new(-7., 2., -2.),
     ];
     let tail_uv = [uv(0., b0), uv(5. / 16., b0), uv(5. / 16., b1), uv(0., b1)];
-    // The entity pass draws both sides. Duplicate faces compete for depth and
-    // flicker because their opposite normals give them different shading.
-    quad(tail, tail_uv, -Vec3::X);
+    // `EntityRendererArrow` calls `setNormal(0, 1, 0)` once and never changes it.
+    // The pose matrix omits the renderer's `rotateX(45°)`, so bake that roll into
+    // the shared model-space up normal. Geometric face normals shade the shaft
+    // at 0.5 while Java stays fully lit on a ground-level arrow.
+    let normal = Mat4::from_rotation_x(PI / 4.).transform_vector3(Vec3::Y);
+    // The entity pass draws both sides. Duplicate faces compete for depth.
+    quad(tail, tail_uv, normal);
     for j in 0..2 {
         let r = Mat4::from_rotation_x(j as f32 * PI / 2. + PI / 4.);
         let p = [
@@ -305,7 +309,7 @@ fn arrow_mesh(data: &mut Vec<ModelVertex>, skins: &SkinSet) {
         quad(
             p,
             [uv(0., 0.), uv(1., 0.), uv(1., 5. / 16.), uv(0., 5. / 16.)],
-            r.transform_vector3(Vec3::Z),
+            normal,
         );
     }
 }
@@ -493,6 +497,17 @@ mod tests {
             let mut vertices = Vec::new();
             arrow_mesh(&mut vertices, &skins);
             assert_eq!(vertices.len(), 3 * crate::mesh::TRI.len());
+            // Java `EntityRendererArrow.setNormal(0, 1, 0)` after `rotateX(45°)`.
+            let expected = Mat4::from_rotation_x(PI / 4.).transform_vector3(Vec3::Y);
+            for vertex in &vertices {
+                assert!(Vec3::from(vertex.normal).abs_diff_eq(expected, 1e-6));
+            }
+            let key = Vec3::new(0.2, 1., -0.7).normalize();
+            let fill = Vec3::new(-0.2, 1., 0.7).normalize();
+            let shade = |n: Vec3| (0.5 + 0.5 * (n.dot(key).max(0.) + n.dot(fill).max(0.))).min(1.);
+            // Ground-level arrow: yaw/pitch leave the rolled up-normal fully lit.
+            let pose = Mat4::from_rotation_y((-90_f32).to_radians());
+            assert!((shade(pose.transform_vector3(expected).normalize()) - 1.).abs() < 1e-5);
         }
         {
             for def in mesh_defs() {

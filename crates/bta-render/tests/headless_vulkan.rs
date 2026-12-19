@@ -2160,3 +2160,104 @@ fn photo_mode_tiltshift_odd_resolution_keeps_center() -> Result<()> {
     assert_ne!(baseline, tilted, "TILTSHIFT must still blur the edges");
     Ok(())
 }
+
+#[test]
+#[ignore = "slow headless Vulkan GPU test; run with --ignored or gate.py --parity"]
+fn vulkan_daylight_arrow_uses_java_light_and_shade() -> Result<()> {
+    if paths::current_cache_dir(&paths::version_root()).is_none() {
+        return Ok(());
+    }
+    let assets = Arc::new(PreparedAssets::load_default()?);
+    let table = BlockTable::from_registry(&assets.registry);
+    let mut renderer = BtaRenderer::new_headless(
+        assets,
+        RendererConfig {
+            width: 320,
+            height: 240,
+            clouds: false,
+            ..Default::default()
+        },
+    )?;
+    let mut world = World::new(0, WorldType::Flat);
+    world.blocks = table;
+    world.ensure_chunk(ChunkPos::default())?;
+    let ground = world.height(8, 8).context("flat grass height")?;
+    let position = DVec3::new(8.5, f64::from(ground), 8.5);
+    // `Entity.calcLightIndex` for a 0.25-tall arrow: feet + bbHeight * 0.66.
+    let light_sample = DVec3::new(position.x, position.y + 0.25 * 0.66, position.z);
+    let sample = bta_world::BlockPos::from_coords(light_sample.to_array());
+    let light = world.entity_light(sample);
+    assert_eq!(
+        light, 0xf0,
+        "daylight arrow sample {sample:?} light {light:#x}"
+    );
+    renderer.flush_all_meshes(&mut world, DVec3::new(8.5, f64::from(ground) + 2.2, 11.5))?;
+    let mut frame = Frame {
+        camera: FrameCamera {
+            camera_pos: DVec3::new(8.5, f64::from(ground) + 1.6, 11.2),
+            forward: Vec3::new(0., -0.45, -1.).normalize(),
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    frame.world.season.time = 6000;
+    frame.world.source = Some(&world);
+    let ui = UiDrawList::new();
+    renderer.render_frame(&frame, &ui)?;
+    let terrain = renderer.capture_offscreen_rgba()?.2;
+    frame.world.entities = vec![bta_world::entities::EntityRenderState {
+        id: 1,
+        kind: bta_render::EntityAppearance::Arrow {
+            pitch: 0.,
+            shake: 0.,
+        },
+        position,
+        light_sample,
+        yaw: 0.,
+        age_ticks: 0.,
+        limb_swing: 0.,
+        limb_swing_amount: 0.,
+        body_yaw: 0.,
+        head_yaw: 0.,
+        head_pitch: 0.,
+        hurt_ticks: 0,
+        fire_size: None,
+        death_time: 0.,
+        render_radius: 64.,
+        skin_variant: 0,
+        chicken_flap: [0.; 2],
+        fade_alpha: 1.,
+        swelling: 0.,
+        charged: false,
+        nocked: false,
+    }];
+    renderer.render_frame(&frame, &ui)?;
+    let (width, _, drawn) = renderer.capture_offscreen_rgba()?;
+    let mut shaft = Vec::new();
+    for (i, (before, after)) in terrain
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(drawn.as_chunks::<4>().0)
+        .enumerate()
+    {
+        if before == after {
+            continue;
+        }
+        let [r, g, b, _] = *after;
+        // Brown shaft texels, excluding white fletching and grass.
+        if r > g && r > b && r > 40 && g + 15 < r + 40 {
+            shaft.push((i % width as usize, r, g, b));
+        }
+    }
+    assert!(shaft.len() > 20, "arrow shaft pixels {}", shaft.len());
+    let mean_r = shaft.iter().map(|p| f32::from(p.1)).sum::<f32>() / shaft.len() as f32;
+    // Java's shared up-normal keeps a daylight shaft near the bright capture
+    // (~168). Geometric face normals drop it to the dark capture (~89).
+    assert!(
+        mean_r > 130.,
+        "daylight arrow shaft mean R {mean_r:.1} from {} pixels; light {light:#x}",
+        shaft.len()
+    );
+    Ok(())
+}

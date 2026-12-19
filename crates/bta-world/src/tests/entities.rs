@@ -81,6 +81,28 @@ fn mob_lighting_projectiles_and_poses() {
             }
             assert_eq!(world.entity_light(sample), 0xee);
         }
+        {
+            use entities::{Entities, WorldEntityKind};
+            // `Projectile.setSize(0.25, 0.25)` and `Entity.calcLightIndex`:
+            // y - heightOffset + ySlideOffset + bbHeight * 0.66, heightOffset = 0.
+            let mut world = flat();
+            let mut mobs = Entities::default();
+            let position = DVec3::new(4.5, 10., 4.5);
+            let id = mobs.spawn_extended(WorldEntityKind::Arrow, position, DVec3::X);
+            let pose = mobs
+                .interpolated_extras(0.25)
+                .find(|e| e.pose.id == id)
+                .unwrap()
+                .pose;
+            assert_eq!(pose.light_sample.x, position.x);
+            assert_eq!(pose.light_sample.z, position.z);
+            assert!((pose.light_sample.y - (position.y + 0.25 * 0.66)).abs() < 1e-12);
+            let sample = BlockPos::from_coords(pose.light_sample.to_array());
+            assert_eq!(sample, p(4, 10, 4));
+            world.set_block(sample, AIR, 0);
+            world.write_light(sample, 15, 0);
+            assert_eq!(world.entity_light(sample), 0xf0);
+        }
     }
     {
         use bta_core::nbt::NbtTag as Tag;
