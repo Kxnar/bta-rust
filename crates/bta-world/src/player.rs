@@ -224,6 +224,10 @@ impl Gamemode {
             Self::Spectator => "gamemode.spectator",
         }
     }
+    /// `Gamemode.hasBlockConsumption`. Creative and Spectator keep the stack.
+    pub const fn has_block_consumption(self) -> bool {
+        matches!(self, Self::Survival | Self::Hardcore | Self::Adventure)
+    }
     /// `Gamemode.hasPlayerFlight`.
     pub const fn has_player_flight(self) -> bool {
         matches!(self, Self::Creative | Self::Spectator)

@@ -322,6 +322,7 @@ mod tests {
                 WorldEntityKind::Snowball,
                 WorldEntityKind::Egg,
                 WorldEntityKind::Pebble,
+                WorldEntityKind::Cannonball,
                 WorldEntityKind::PrimedTnt,
                 WorldEntityKind::Painting,
             ];
@@ -341,6 +342,10 @@ mod tests {
             assert!(has(|k| matches!(
                 k,
                 EntityAppearance::Projectile { item: FIREBALL, .. }
+            )));
+            assert!(has(|k| matches!(
+                k,
+                EntityAppearance::Cannonball { bouncy: false }
             )));
             assert!(has(|k| matches!(k, EntityAppearance::Boat { .. })));
         }

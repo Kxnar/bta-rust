@@ -139,6 +139,7 @@ fn mesh_defs() -> Vec<MeshDef> {
         def("deer", "deer", "deer"),
         def("boat", "boat", "boat"),
         def("minecart", "minecart", "minecart"),
+        def("cannonball", "cannonball", "cannonball"),
         def("sign.post", "sign.post", "sign"),
         def("sign.wall", "sign.wall", "sign"),
     ];
@@ -505,6 +506,19 @@ mod tests {
             let left = defs.iter().find(|d| d.key == "map.left_arm").unwrap();
             assert_eq!(right.bones, Some(&["rightArm", "rightSleeve"][..]));
             assert_eq!(left.bones, Some(&["leftArm", "leftSleeve"][..]));
+            assert!(SkinSet::layer("cannonball").is_some());
+            let cannon = mesh_defs()
+                .into_iter()
+                .find(|d| d.key == "cannonball")
+                .unwrap();
+            assert_eq!(
+                (cannon.model, cannon.skin.as_str()),
+                ("cannonball", "cannonball")
+            );
+            assert_eq!(
+                SKINS.iter().find(|(k, _)| *k == "cannonball").unwrap().1,
+                "entity/cannonball.png"
+            );
             assert_eq!(SkinSet::layer("player"), Some(0));
             assert_eq!(SkinSet::layer("pig_1"), Some(SKINS.len() as u32));
             assert_eq!(

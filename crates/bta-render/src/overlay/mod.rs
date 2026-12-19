@@ -15,7 +15,7 @@ use glam::{Mat4, Vec3};
 use hand::held_item;
 pub(crate) use hand::{hand_pose, map_arm, map_pixels};
 use std::f32::consts::PI;
-use world::{bobbers_and_cannonballs, fireflies, shadows};
+use world::{bobbers, fireflies, shadows};
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -951,7 +951,7 @@ pub(crate) fn build(
     }
     let mut flashes = Vec::new();
     block_entities(cache, out, &mut flashes, ctx, sample_light);
-    bobbers_and_cannonballs(out, ctx, sample_light);
+    bobbers(out, ctx, sample_light);
     world::mob_fire(out, ctx);
     // Canvas and alpha-tested frames both write depth before translucent water.
     paintings(out, ctx, atlas, sample_light);

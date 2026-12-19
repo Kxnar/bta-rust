@@ -350,7 +350,7 @@ pub enum EntityAppearance {
         scale: f32,
         wing_phase: f32,
     },
-    /// 3D hand-cannon cannonball (normal dark iron or bouncy purple).
+    /// Hand-cannon cannonball. Both variants use `minecraft:cannonball`.
     Cannonball {
         bouncy: bool,
     },

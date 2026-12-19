@@ -597,7 +597,11 @@ impl Sim {
                     .iter()
                     .position(|s| s.is_some_and(|s| s.id == CHARGE_EXPLOSIVE))
                 {
-                    inventory::consume(&mut self.inventory.slots[i], 1);
+                    // ContainerInventory.consumeInventoryItem still requires a
+                    // charge, then decrements only when hasBlockConsumption.
+                    if self.player.gamemode.has_block_consumption() {
+                        inventory::consume(&mut self.inventory.slots[i], 1);
+                    }
                     self.inventory.slots[self.inventory.active_slot_index()] = Some(ItemStack {
                         id: HANDCANNON_LOADED,
                         ..item
@@ -1204,6 +1208,71 @@ mod targeting_tests {
                 .unwrap();
                 assert!(sim.entities.entity_position(id).is_none());
             }
+        }
+    }
+
+    #[test]
+    fn hand_cannon_reload_respects_block_consumption() {
+        use crate::entities::WorldEntityKind;
+        let use_item = InputFrame {
+            use_pressed: true,
+            ..Default::default()
+        };
+        for gamemode in [
+            crate::Gamemode::Survival,
+            crate::Gamemode::Creative,
+            crate::Gamemode::Hardcore,
+            crate::Gamemode::Adventure,
+        ] {
+            let mut sim = at_eye();
+            sim.player.gamemode = gamemode;
+            sim.inventory.slots[0] = Some(ItemStack::new(HANDCANNON_UNLOADED, 1));
+            sim.inventory.slots[1] = Some(ItemStack::new(CHARGE_EXPLOSIVE, 4));
+            sim.step(use_item.clone()).unwrap();
+            assert_eq!(
+                sim.inventory.held().map(|s| s.id),
+                Some(HANDCANNON_LOADED),
+                "{gamemode:?} loads when a charge is present"
+            );
+            let remaining = if gamemode.has_block_consumption() {
+                3
+            } else {
+                4
+            };
+            assert_eq!(
+                sim.inventory.slots[1].map(|s| s.count),
+                Some(remaining),
+                "{gamemode:?} charge count"
+            );
+            sim.step(use_item.clone()).unwrap();
+            assert_eq!(
+                sim.inventory.held().map(|s| s.id),
+                Some(HANDCANNON_UNLOADED),
+                "{gamemode:?} firing returns the unloaded cannon"
+            );
+            assert!(
+                sim.extended_entities()
+                    .any(|e| e.pose.kind == WorldEntityKind::Cannonball)
+            );
+            sim.step(use_item.clone()).unwrap();
+            assert_eq!(sim.inventory.held().map(|s| s.id), Some(HANDCANNON_LOADED));
+            let remaining = if gamemode.has_block_consumption() {
+                2
+            } else {
+                4
+            };
+            assert_eq!(sim.inventory.slots[1].map(|s| s.count), Some(remaining));
+        }
+        {
+            let mut sim = at_eye();
+            sim.player.set_creative(true);
+            sim.inventory.slots[0] = Some(ItemStack::new(HANDCANNON_UNLOADED, 1));
+            sim.step(use_item).unwrap();
+            assert_eq!(
+                sim.inventory.held().map(|s| s.id),
+                Some(HANDCANNON_UNLOADED),
+                "creative still needs a charge in the inventory"
+            );
         }
     }
 }

@@ -71,6 +71,7 @@ pub(crate) const SKINS: &[(&str, &str)] = &[
     ("statue_netherrack", "entity/statue/netherrack.png"),
     ("statue_gloomstone", "entity/statue/gloomstone.png"),
     ("arrows", "entity/arrows.png"),
+    ("cannonball", "entity/cannonball.png"),
     ("armor_quiver", "armor/quiver.png"),
     ("armor_quiver_golden", "armor/quiver_golden.png"),
     ("armor_skates", "armor/skates.png"),
@@ -568,6 +569,16 @@ impl Models {
                 let flap = ((wing_phase.sin() + 1.) * 22.5 + 5.).to_radians();
                 self.butterfly(skin, root, flap, light);
             }
+            EntityAppearance::Cannonball { .. } => {
+                // EntityRendererCannonball: translate, rotateY(yaw), then
+                // scale(0.062539086, 0.062539086, -0.062539086). Bouncy uses
+                // the same renderer through ProjectileCannonball.
+                const SCALE: f32 = 0.062539086;
+                let root = Mat4::from_translation(p)
+                    * Mat4::from_rotation_y(e.yaw.to_radians())
+                    * Mat4::from_scale(Vec3::new(SCALE, SCALE, -SCALE));
+                self.pose(ctx, "cannonball", root, None, material);
+            }
             EntityAppearance::Arrow { pitch, shake } => {
                 let shake = (shake - ctx.frame.world.partial_tick).max(0.);
                 let wobble = -(shake * 3.).sin() * shake;
@@ -588,8 +599,7 @@ impl Models {
             | EntityAppearance::PrimedTnt { .. }
             | EntityAppearance::Projectile { .. }
             | EntityAppearance::Painting { .. }
-            | EntityAppearance::FishingBobber { .. }
-            | EntityAppearance::Cannonball { .. } => {}
+            | EntityAppearance::FishingBobber { .. } => {}
         }
     }
     fn butterfly(&mut self, skin: usize, root: Mat4, flap: f32, light: u8) {
