@@ -177,6 +177,22 @@ subtitles. Native controller tests use a virtual SDL gamepad. Optional local cap
 art follows the Cape setting. Java 8.0.1 shows Discord Rich Presence on
 General → Miscellaneous (default off). BTA-Rust keeps that switch unavailable
 until the remaining IPC and multiplayer gaps are closed.
+
+Linux mock IPC covers Discord absent, a listening socket, disable clearing
+through the crate `SET_ACTIVITY` packet with a null activity separately from
+IPC close (`op = 2`), real socket shutdown then a fresh handshake, mock restart,
+world-to-menu payloads, Drop cleanup, and the 4096 ms refresh cadence via
+simulated `Instant`. Those checks run in an isolated child test process whose
+`XDG_RUNTIME_DIR`/`TMPDIR`/`TMP`/`TEMP` point at a private directory with
+`SNAP` removed, and the parent requires a child completion marker so an exact
+filter matching zero tests cannot pass. Disabled and throttled updates return
+before reading biome or weather state. Java 8.0.1 activity text was compared
+from `RichPresenceHandlerThread` in the pinned JAR. The live Discord UI was not
+compared: Java uses Discord Game SDK 2.5.6, while this client uses
+`discord-rich-presence` IPC. Multiplayer party size is unimplemented here.
+Windows and macOS IPC were not run. Process quit on a real Discord client was
+not observed.
+
 Arbitrary custom item data and specialized HUD and Debug tools still have
 coverage gaps beyond the stock catalog.
 

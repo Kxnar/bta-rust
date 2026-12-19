@@ -30,6 +30,20 @@ pub(super) struct Presence {
 
 impl Presence {
     pub(super) fn update(&mut self, enabled: bool, now: Instant, sim: Option<&Sim>, paused: bool) {
+        self.publish_with(enabled, now, || scene(sim, paused));
+    }
+
+    #[cfg(test)]
+    fn publish(&mut self, enabled: bool, now: Instant, scene: Scene<'_>) {
+        self.publish_with(enabled, now, || scene);
+    }
+
+    fn publish_with<'a>(
+        &mut self,
+        enabled: bool,
+        now: Instant,
+        build_scene: impl FnOnce() -> Scene<'a>,
+    ) {
         if !enabled {
             self.worker = None;
             self.next = None;
@@ -38,7 +52,8 @@ impl Presence {
         if self.next.is_some_and(|t| t > now) {
             return;
         }
-        self.next = Some(now + update_interval());
+        let scene = build_scene();
+        self.next = Some(now + UPDATE_INTERVAL);
         if self.worker.is_none() {
             let (tx, rx) = sync_channel::<activity::Activity<'static>>(1);
             let worker = std::thread::Builder::new()
@@ -74,19 +89,8 @@ impl Presence {
             }
         }
         if let Some(tx) = &self.worker {
-            let _ = tx.try_send(activity_for(scene(sim, paused)));
+            let _ = tx.try_send(activity_for(scene));
         }
-    }
-}
-
-fn update_interval() -> Duration {
-    #[cfg(test)]
-    {
-        Duration::from_millis(25)
-    }
-    #[cfg(not(test))]
-    {
-        UPDATE_INTERVAL
     }
 }
 
@@ -212,21 +216,30 @@ mod tests {
     use super::*;
     use serde_json::{Value, json};
     use std::io::{Read, Write};
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::thread::{self, JoinHandle};
     use std::time::Duration;
 
-    static ENV: Mutex<()> = Mutex::new(());
-
     fn payload(scene: Scene<'_>) -> Value {
         serde_json::to_value(activity_for(scene)).unwrap()
+    }
+
+    fn forest() -> Scene<'static> {
+        Scene::World {
+            dimension: 0,
+            biome: Some("minecraft:overworld.forest"),
+            weather: Weather::Clear,
+            paused: false,
+            party: None,
+        }
     }
 
     #[test]
     fn presence_state_uses_native_biome_and_weather_labels() {
         assert_eq!(UPDATE_INTERVAL, Duration::from_millis(4096));
         assert!(!AVAILABLE);
+        assert!(matches!(scene(None, false), Scene::Menu));
         assert_eq!(
             world_state(0, Some("minecraft:overworld.birch_forest"), Weather::Rain),
             "In the Overworld, exploring a birch forest in the rain"
@@ -292,13 +305,7 @@ mod tests {
         assert_eq!(paused["details"], "Singleplayer (paused)");
         assert_eq!(paused["state"], "In the Overworld, exploring a forest");
 
-        let playing = payload(Scene::World {
-            dimension: 0,
-            biome: Some("minecraft:overworld.forest"),
-            weather: Weather::Clear,
-            paused: false,
-            party: None,
-        });
+        let playing = payload(forest());
         assert_eq!(playing["details"], "Singleplayer");
 
         let multi = payload(Scene::World {
@@ -316,117 +323,217 @@ mod tests {
         }
     }
 
+    #[test]
+    fn presence_guards_skip_scene_work_when_disabled_or_throttled() {
+        let mut presence = Presence::default();
+        let t0 = Instant::now();
+        let mut calls = 0usize;
+
+        presence.publish_with(false, t0, || {
+            calls += 1;
+            Scene::Menu
+        });
+        assert_eq!(calls, 0);
+        assert!(presence.next.is_none());
+        assert!(presence.worker.is_none());
+
+        // Seed throttle window directly so this unit test never touches IPC.
+        presence.next = Some(t0 + UPDATE_INTERVAL);
+        presence.publish_with(true, t0 + UPDATE_INTERVAL - Duration::from_millis(1), || {
+            calls += 1;
+            forest()
+        });
+        assert_eq!(calls, 0);
+        assert_eq!(presence.next, Some(t0 + UPDATE_INTERVAL));
+
+        // Disabling clears both worker and throttle schedule without building a scene.
+        presence.publish_with(false, t0 + UPDATE_INTERVAL, || {
+            calls += 1;
+            forest()
+        });
+        assert_eq!(calls, 0);
+        assert!(presence.next.is_none());
+    }
+
+    #[cfg(unix)]
+    const IPC_TEST: &str =
+        "live::presence::tests::presence_ipc_covers_absent_running_disable_and_reconnect";
+    #[cfg(unix)]
+    const IPC_CHILD: &str = "BTA_PRESENCE_IPC_CHILD";
+    #[cfg(unix)]
+    const IPC_DIR: &str = "BTA_PRESENCE_IPC_DIR";
+    #[cfg(unix)]
+    const IPC_OK: &str = "BTA_PRESENCE_IPC_CHILD_OK";
+    #[cfg(unix)]
+    const IPC_ENV: [&str; 4] = ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP"];
+
     #[cfg(unix)]
     #[test]
     fn presence_ipc_covers_absent_running_disable_and_reconnect() {
-        let _guard = ENV.lock().unwrap();
-        let isolated = IsolatedEnv::new();
-
-        let mut presence = Presence::default();
-        let started = Instant::now();
-        presence.update(true, Instant::now(), None, false);
+        if std::env::var_os(IPC_CHILD).is_some() {
+            presence_ipc_child();
+            println!("{IPC_OK}");
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!(
+            "bta-p-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--exact", IPC_TEST, "--nocapture"])
+            .env(IPC_CHILD, "1")
+            .env(IPC_DIR, &dir)
+            .env_remove("SNAP");
+        for key in IPC_ENV {
+            cmd.env(key, &dir);
+        }
+        let output = cmd.output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
         assert!(
-            started.elapsed() < Duration::from_millis(50),
-            "missing Discord must not stall the caller"
+            output.status.success(),
+            "isolated IPC child failed:\n{stdout}\n{stderr}"
         );
-        thread::sleep(Duration::from_millis(40));
-        presence.update(false, Instant::now(), None, false);
+        assert!(
+            stdout.lines().any(|line| line == IPC_OK),
+            "isolated IPC child did not run to completion (missing {IPC_OK}):\n{stdout}\n{stderr}"
+        );
+    }
 
-        let mock = MockDiscord::start(isolated.dir.clone(), Duration::ZERO);
+    #[cfg(unix)]
+    fn presence_ipc_child() {
+        let dir = std::path::PathBuf::from(std::env::var_os(IPC_DIR).unwrap());
+        for key in IPC_ENV {
+            assert_eq!(std::env::var_os(key).as_deref(), Some(dir.as_os_str()));
+        }
+        assert!(std::env::var_os("SNAP").is_none());
+        assert!(
+            !dir.join("discord-ipc-0").exists(),
+            "isolated dir must start without a Discord socket"
+        );
+
+        let mock = MockDiscord::start(dir.clone(), Duration::ZERO);
         let mut presence = Presence::default();
+        let t0 = Instant::now();
+        let mut now = t0;
         let started = Instant::now();
-        presence.update(true, Instant::now(), None, false);
+        presence.publish(true, now, Scene::Menu);
         assert!(started.elapsed() < Duration::from_millis(50));
-        let menu = mock.wait_activity(Duration::from_secs(2));
+        let menu = mock.wait_activity(0, Duration::from_secs(2));
         assert_eq!(menu["state"], "In the main menu");
         assert_eq!(menu["assets"]["large_image"], "bta-logo");
         assert!(menu["timestamps"]["start"].as_i64().unwrap() > 1_700_000_000);
+        assert_eq!(mock.handshake_count(), 1);
+        assert_eq!(mock.activity_count(), 1);
 
-        presence.update(false, Instant::now(), None, false);
+        now = t0 + UPDATE_INTERVAL - Duration::from_millis(1);
+        presence.publish(true, now, forest());
+        let until = Instant::now() + Duration::from_millis(80);
+        while Instant::now() < until {
+            assert_eq!(mock.activity_count(), 1, "refresh must wait 4096 ms");
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(presence.next, Some(t0 + UPDATE_INTERVAL));
+
+        now = t0 + UPDATE_INTERVAL;
+        presence.publish(true, now, forest());
+        let world = mock.wait_activity(1, Duration::from_secs(2));
+        assert_eq!(world["details"], "Singleplayer");
+        assert_eq!(world["state"], "In the Overworld, exploring a forest");
+        now += UPDATE_INTERVAL;
+        presence.publish(true, now, Scene::Menu);
+        let back = mock.wait_activity(2, Duration::from_secs(2));
+        assert_eq!(back["state"], "In the main menu");
+        assert!(back.get("details").is_none());
+
+        presence.publish(false, now, Scene::Menu);
         mock.wait_cleared(Duration::from_secs(2));
+        mock.wait_closed(Duration::from_secs(2));
 
         mock.clear_events();
         let mut presence = Presence::default();
-        presence.update(true, Instant::now(), None, false);
-        mock.wait_activity(Duration::from_secs(2));
+        now = Instant::now();
+        presence.publish(true, now, Scene::Menu);
+        mock.wait_activity(0, Duration::from_secs(2));
+        let handshakes = mock.handshake_count();
         mock.disconnect();
+        mock.wait_idle(Duration::from_secs(2));
         mock.clear_events();
-        thread::sleep(update_interval() + Duration::from_millis(20));
-        presence.update(true, Instant::now(), None, false);
-        let again = mock.wait_activity(Duration::from_secs(2));
+        now += UPDATE_INTERVAL;
+        presence.publish(true, now, Scene::Menu);
+        let until = Instant::now() + Duration::from_millis(200);
+        while Instant::now() < until {
+            assert_eq!(
+                mock.handshake_count(),
+                handshakes,
+                "disconnect must fail a write before the next handshake"
+            );
+            thread::sleep(Duration::from_millis(10));
+        }
+        now += UPDATE_INTERVAL;
+        presence.publish(true, now, Scene::Menu);
+        mock.wait_handshake(handshakes + 1, Duration::from_secs(2));
+        let again = mock.wait_activity(0, Duration::from_secs(2));
         assert_eq!(again["state"], "In the main menu");
-        presence.update(false, Instant::now(), None, false);
+
+        drop(presence);
         mock.wait_cleared(Duration::from_secs(2));
+        mock.wait_closed(Duration::from_secs(2));
 
         drop(mock);
-        let delayed = MockDiscord::start(isolated.dir.clone(), Duration::from_millis(200));
+        let restarted = MockDiscord::start(dir.clone(), Duration::ZERO);
         let mut presence = Presence::default();
+        now = Instant::now();
+        presence.publish(true, now, Scene::Menu);
+        restarted.wait_activity(0, Duration::from_secs(2));
+        drop(restarted);
+        now += UPDATE_INTERVAL;
+        presence.publish(true, now, Scene::Menu);
+        // Let the worker consume and fail the dead-socket write so the 1-slot channel is free.
+        thread::sleep(Duration::from_millis(50));
+        let restarted = MockDiscord::start(dir.clone(), Duration::from_millis(200));
         let started = Instant::now();
-        presence.update(true, Instant::now(), None, false);
+        now += UPDATE_INTERVAL;
+        presence.publish(true, now, Scene::Menu);
         assert!(
             started.elapsed() < Duration::from_millis(50),
             "slow Discord handshake must stay off the caller thread"
         );
-        delayed.wait_activity(Duration::from_secs(2));
-        presence.update(false, Instant::now(), None, false);
-        delayed.wait_cleared(Duration::from_secs(2));
-    }
+        restarted.wait_handshake(1, Duration::from_secs(2));
+        restarted.wait_activity(0, Duration::from_secs(2));
+        presence.publish(false, now, Scene::Menu);
+        restarted.wait_cleared(Duration::from_secs(2));
+        restarted.wait_closed(Duration::from_secs(2));
+        drop(restarted);
 
-    #[cfg(unix)]
-    struct IsolatedEnv {
-        dir: std::path::PathBuf,
-        saved: Vec<(&'static str, Option<std::ffi::OsString>)>,
-    }
-
-    #[cfg(unix)]
-    impl IsolatedEnv {
-        fn new() -> Self {
-            let dir = std::env::temp_dir().join(format!(
-                "bta-presence-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            let _ = std::fs::remove_dir_all(&dir);
-            std::fs::create_dir_all(&dir).unwrap();
-            let keys = ["XDG_RUNTIME_DIR", "TMPDIR", "TMP", "TEMP", "SNAP"];
-            let saved = keys
-                .into_iter()
-                .map(|key| (key, std::env::var_os(key)))
-                .collect::<Vec<_>>();
-            unsafe {
-                std::env::set_var("XDG_RUNTIME_DIR", &dir);
-                std::env::set_var("TMPDIR", &dir);
-                std::env::set_var("TMP", &dir);
-                std::env::set_var("TEMP", &dir);
-                std::env::remove_var("SNAP");
-            }
-            Self { dir, saved }
-        }
-    }
-
-    #[cfg(unix)]
-    impl Drop for IsolatedEnv {
-        fn drop(&mut self) {
-            for (key, value) in &self.saved {
-                unsafe {
-                    match value {
-                        Some(v) => std::env::set_var(key, v),
-                        None => std::env::remove_var(key),
-                    }
-                }
-            }
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
+        let mut presence = Presence::default();
+        let started = Instant::now();
+        presence.publish(true, Instant::now(), Scene::Menu);
+        assert!(
+            started.elapsed() < Duration::from_millis(50),
+            "missing Discord must not stall the caller"
+        );
+        presence.publish(false, Instant::now(), Scene::Menu);
+        assert!(
+            !dir.join("discord-ipc-0").exists(),
+            "absent Discord must not create a socket"
+        );
     }
 
     #[cfg(unix)]
     struct MockDiscord {
         events: Arc<Mutex<Vec<Value>>>,
         stop: Arc<AtomicBool>,
-        hangup: Arc<AtomicBool>,
+        clients: Arc<AtomicUsize>,
+        handshakes: Arc<AtomicUsize>,
+        live: Arc<Mutex<Option<std::os::unix::net::UnixStream>>>,
         thread: Option<JoinHandle<()>>,
         path: std::path::PathBuf,
     }
@@ -440,16 +547,24 @@ mod tests {
             listener.set_nonblocking(true).unwrap();
             let events = Arc::new(Mutex::new(Vec::new()));
             let stop = Arc::new(AtomicBool::new(false));
-            let hangup = Arc::new(AtomicBool::new(false));
+            let clients = Arc::new(AtomicUsize::new(0));
+            let handshakes = Arc::new(AtomicUsize::new(0));
+            let live = Arc::new(Mutex::new(None));
             let thread = {
                 let events = Arc::clone(&events);
                 let stop = Arc::clone(&stop);
-                let hangup = Arc::clone(&hangup);
+                let clients = Arc::clone(&clients);
+                let handshakes = Arc::clone(&handshakes);
+                let live = Arc::clone(&live);
                 thread::spawn(move || {
                     while !stop.load(Ordering::SeqCst) {
                         match listener.accept() {
                             Ok((stream, _)) => {
-                                handle_client(stream, &events, &stop, &hangup, handshake_delay)
+                                clients.fetch_add(1, Ordering::SeqCst);
+                                *live.lock().unwrap() = stream.try_clone().ok();
+                                handle_client(stream, &events, &stop, &handshakes, handshake_delay);
+                                *live.lock().unwrap() = None;
+                                clients.fetch_sub(1, Ordering::SeqCst);
                             }
                             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                                 thread::sleep(Duration::from_millis(5));
@@ -462,44 +577,108 @@ mod tests {
             Self {
                 events,
                 stop,
-                hangup,
+                clients,
+                handshakes,
+                live,
                 thread: Some(thread),
                 path,
             }
         }
 
-        fn wait_activity(&self, timeout: Duration) -> Value {
+        fn wait_activity(&self, previous: usize, timeout: Duration) -> Value {
+            self.wait(timeout, "Discord activity", |events| {
+                let found: Vec<_> = events
+                    .iter()
+                    .filter_map(|event| {
+                        event
+                            .pointer("/payload/args/activity")
+                            .filter(|activity| !activity.is_null())
+                            .cloned()
+                    })
+                    .collect();
+                (found.len() > previous).then(|| found.last().cloned().unwrap())
+            })
+        }
+
+        fn wait_cleared(&self, timeout: Duration) {
+            self.wait(timeout, "SET_ACTIVITY clear", |events| {
+                events
+                    .iter()
+                    .any(|event| {
+                        event.pointer("/payload/cmd") == Some(&json!("SET_ACTIVITY"))
+                            && event
+                                .pointer("/payload/args/activity")
+                                .is_some_and(Value::is_null)
+                    })
+                    .then_some(())
+            });
+        }
+
+        fn wait_closed(&self, timeout: Duration) {
+            self.wait(timeout, "IPC close", |events| {
+                events
+                    .iter()
+                    .any(|event| event.get("op") == Some(&json!(2)))
+                    .then_some(())
+            });
+        }
+
+        fn wait_handshake(&self, count: usize, timeout: Duration) {
             let start = Instant::now();
-            loop {
-                if let Some(activity) = self.events.lock().unwrap().iter().rev().find_map(|event| {
-                    event
-                        .pointer("/args/activity")
-                        .filter(|activity| !activity.is_null())
-                        .cloned()
-                }) {
-                    return activity;
-                }
+            while self.handshake_count() < count {
                 if start.elapsed() > timeout {
-                    panic!("timed out waiting for Discord activity: {:?}", self.events);
+                    panic!(
+                        "timed out waiting for handshake {count}: {}",
+                        self.handshake_count()
+                    );
                 }
                 thread::sleep(Duration::from_millis(10));
             }
         }
 
-        fn wait_cleared(&self, timeout: Duration) {
+        fn wait_idle(&self, timeout: Duration) {
             let start = Instant::now();
-            loop {
-                if self.events.lock().unwrap().iter().any(|event| {
-                    event.pointer("/args/activity").is_some_and(Value::is_null)
-                        || event.get("cleared") == Some(&Value::Bool(true))
-                }) {
-                    return;
-                }
+            while self.clients.load(Ordering::SeqCst) != 0 {
                 if start.elapsed() > timeout {
-                    panic!("timed out waiting for Discord clear: {:?}", self.events);
+                    panic!("timed out waiting for Discord socket shutdown");
                 }
                 thread::sleep(Duration::from_millis(10));
             }
+        }
+
+        fn wait<T>(
+            &self,
+            timeout: Duration,
+            what: &str,
+            mut find: impl FnMut(&[Value]) -> Option<T>,
+        ) -> T {
+            let start = Instant::now();
+            loop {
+                if let Some(value) = find(&self.events.lock().unwrap()) {
+                    return value;
+                }
+                if start.elapsed() > timeout {
+                    panic!("timed out waiting for {what}: {:?}", self.events);
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+        }
+
+        fn activity_count(&self) -> usize {
+            self.events
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|event| {
+                    event
+                        .pointer("/payload/args/activity")
+                        .is_some_and(|activity| !activity.is_null())
+                })
+                .count()
+        }
+
+        fn handshake_count(&self) -> usize {
+            self.handshakes.load(Ordering::SeqCst)
         }
 
         fn clear_events(&self) {
@@ -507,9 +686,9 @@ mod tests {
         }
 
         fn disconnect(&self) {
-            self.hangup.store(true, Ordering::SeqCst);
-            thread::sleep(Duration::from_millis(30));
-            self.hangup.store(false, Ordering::SeqCst);
+            if let Some(stream) = self.live.lock().unwrap().take() {
+                let _ = stream.shutdown(std::net::Shutdown::Both);
+            }
         }
     }
 
@@ -517,6 +696,7 @@ mod tests {
     impl Drop for MockDiscord {
         fn drop(&mut self) {
             self.stop.store(true, Ordering::SeqCst);
+            self.disconnect();
             let _ = std::os::unix::net::UnixStream::connect(&self.path);
             if let Some(thread) = self.thread.take() {
                 let _ = thread.join();
@@ -530,31 +710,33 @@ mod tests {
         mut stream: std::os::unix::net::UnixStream,
         events: &Mutex<Vec<Value>>,
         stop: &AtomicBool,
-        hangup: &AtomicBool,
+        handshakes: &AtomicUsize,
         handshake_delay: Duration,
     ) {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
         let mut handshake = true;
-        while !stop.load(Ordering::SeqCst) && !hangup.load(Ordering::SeqCst) {
+        while !stop.load(Ordering::SeqCst) {
             match read_packet(&mut stream) {
                 Ok((op, value)) => {
                     if handshake {
                         thread::sleep(handshake_delay);
                         handshake = false;
+                        handshakes.fetch_add(1, Ordering::SeqCst);
                         let _ = write_packet(
                             &mut stream,
                             1,
                             &json!({"cmd":"DISPATCH","evt":"READY","data":{}}),
                         );
                     } else {
-                        events.lock().unwrap().push(value.clone());
-                        let _ = write_packet(&mut stream, 1, &value);
-                    }
-                    if op == 2 {
                         events
                             .lock()
                             .unwrap()
-                            .push(json!({"cleared": true, "args": {"activity": null}}));
+                            .push(json!({"op": op, "payload": value.clone()}));
+                        if op != 2 {
+                            let _ = write_packet(&mut stream, 1, &value);
+                        }
+                    }
+                    if op == 2 {
                         break;
                     }
                 }
