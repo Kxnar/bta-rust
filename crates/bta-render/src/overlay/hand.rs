@@ -348,6 +348,11 @@ mod tests {
         for corner in corners {
             let view = pose.transform_point3(corner);
             let clip = proj * view.extend(1.);
+            assert!(
+                clip.w > 0.,
+                "arm corner {corner:?} is behind the camera (clip.w {})",
+                clip.w
+            );
             let ndc = clip.truncate() / clip.w;
             let pixel = Vec3::new(
                 (ndc.x + 1.) * 0.5 * width,
@@ -360,9 +365,17 @@ mod tests {
         (min.x, max.x, min.y, max.y)
     }
 
+    fn overlaps_viewport(bounds: (f32, f32, f32, f32), width: f32, height: f32) -> bool {
+        let (min_x, max_x, min_y, max_y) = bounds;
+        min_x < width && max_x > 0. && min_y < height && max_y > 0.
+    }
+
     #[test]
     fn empty_hand_arms_land_in_java_screen_regions() {
         let world = FrameWorld::default();
+        // Equipped idle pose: Java draws the empty hand fully raised, with no swing.
+        assert_eq!(world.equip_progress, 1.);
+        assert_eq!(world.swing_progress, 0.);
         let (width, height) = (1280., 720.);
         let right = screen_bounds(
             hand_pose(&world, true, false),
@@ -382,6 +395,43 @@ mod tests {
         assert!(right.2 > height * 0.5, "right-handed arm min y {}", right.2);
         assert!(left.1 < width * 0.5, "left-handed arm max x {}", left.1);
         assert!(left.2 > height * 0.5, "left-handed arm min y {}", left.2);
+        let right_vis_x = right.1.min(width) - right.0.max(0.);
+        let right_vis_y = right.3.min(height) - right.2.max(0.);
+        let left_vis_x = left.1.min(width) - left.0.max(0.);
+        let left_vis_y = left.3.min(height) - left.2.max(0.);
+        assert!(
+            overlaps_viewport(right, width, height) && right_vis_x > 0. && right_vis_y > 0.,
+            "right-handed arm {right:?} visible overlap ({right_vis_x}, {right_vis_y}) misses the {width}x{height} viewport"
+        );
+        assert!(
+            overlaps_viewport(left, width, height) && left_vis_x > 0. && left_vis_y > 0.,
+            "left-handed arm {left:?} visible overlap ({left_vis_x}, {left_vis_y}) misses the {width}x{height} viewport"
+        );
+        let tol = 1e-3;
+        assert!(
+            (left.0 - (width - right.1)).abs() < tol,
+            "mirrored min x {} vs {}",
+            left.0,
+            width - right.1
+        );
+        assert!(
+            (left.1 - (width - right.0)).abs() < tol,
+            "mirrored max x {} vs {}",
+            left.1,
+            width - right.0
+        );
+        assert!(
+            (left.2 - right.2).abs() < tol,
+            "mirrored min y {} vs {}",
+            left.2,
+            right.2
+        );
+        assert!(
+            (left.3 - right.3).abs() < tol,
+            "mirrored max y {} vs {}",
+            left.3,
+            right.3
+        );
 
         // Mirroring the right-arm mesh leaves it near the bottom centre, which
         // is the misplaced empty-hand arm from issue 35.
