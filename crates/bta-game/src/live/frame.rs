@@ -273,10 +273,8 @@ impl LiveApp {
                 .easy_bridge_outline
                 .then(|| s.sim.easy_bridge_target().map(|(p, _)| p))
                 .flatten();
-            if let Some(camera) = photo_camera {
-                e.photo_ortho = Some(camera.ortho(h as f32));
-                e.photo_shader = self.gui.photo.shader;
-                e.photo_intensity = self.gui.photo.intensity;
+            if photo_camera.is_some() {
+                apply_photo_effects(e, &self.gui.photo, h as f32, alpha as f32);
                 if self.gui.photo.show_player {
                     e.third_person_player = e.preview_player.clone();
                 }
@@ -424,9 +422,12 @@ impl LiveApp {
             None => self.last_extra.clone().unwrap_or_default(),
         };
         if photo {
-            sample.effects.photo_shader = self.gui.photo.shader;
-            sample.effects.photo_intensity = self.gui.photo.intensity;
-            sample.effects.photo_ortho = Some(self.gui.photo.camera(alpha as f32).ortho(h as f32));
+            apply_photo_effects(
+                &mut sample.effects,
+                &self.gui.photo,
+                h as f32,
+                alpha as f32,
+            );
         }
         if sampled_now {
             if need_screenshot_sample {
@@ -769,6 +770,17 @@ fn reserve_screenshot(dir: &Path, stamp: &str) -> std::io::Result<(PathBuf, File
     unreachable!("screenshot suffixes exhausted")
 }
 
+fn apply_photo_effects(
+    effects: &mut bta_render::FrameEffects,
+    photo: &crate::gui::photo::PhotoState,
+    viewport_h: f32,
+    partial_tick: f32,
+) {
+    effects.photo_ortho = Some(photo.camera(partial_tick).ortho(viewport_h));
+    effects.photo_shader = photo.shader;
+    effects.photo_intensity = photo.intensity;
+}
+
 fn apply_photo_season(
     frame: &mut bta_render::Frame<'_>,
     sim: &bta_world::Sim,
@@ -795,34 +807,52 @@ impl LiveApp {
         let Some(session) = &mut self.session else {
             return;
         };
-        let original = self.gui.photo.remember_season(session.sim.seasons);
-        let preview = self.gui.photo.render_season(original);
-        if session.sim.seasons != preview {
-            session.sim.seasons = preview;
-            session.sim.settle_sky_darkness();
-            session.sim.settle_fog_brightness();
-        }
+        let preview = write_photo_clock(&mut session.sim, &mut self.gui.photo);
         if let Some(renderer) = &mut self.renderer {
             renderer.set_season(preview);
         }
     }
 
     /// `ScreenPhotoMode.removed`: restore `originalTOD` and refresh season lighting.
-    fn restore_photo_clock(&mut self) {
-        let Some(original) = self.gui.photo.original_season.take() else {
+    /// Close and quit save the session without another redraw, so they restore first.
+    pub(super) fn restore_photo_clock(&mut self) {
+        let Some(session) = &mut self.session else {
+            self.gui.photo.original_season = None;
             return;
         };
-        if let Some(session) = &mut self.session
-            && session.sim.seasons != original
-        {
-            session.sim.seasons = original;
-            session.sim.settle_sky_darkness();
-            session.sim.settle_fog_brightness();
-        }
+        let Some(original) = restore_photo_clock_sim(&mut session.sim, &mut self.gui.photo) else {
+            return;
+        };
         if let Some(renderer) = &mut self.renderer {
             renderer.set_season(original);
         }
     }
+}
+
+/// Writes the Photo Mode preview clock into the live simulation.
+fn write_photo_clock(sim: &mut bta_world::Sim, photo: &mut crate::gui::photo::PhotoState) -> SeasonState {
+    let original = photo.remember_season(sim.seasons);
+    let preview = photo.render_season(original);
+    if sim.seasons != preview {
+        sim.seasons = preview;
+        sim.settle_sky_darkness();
+        sim.settle_fog_brightness();
+    }
+    preview
+}
+
+/// Restores `originalTOD` after Photo Mode preview. Returns the restored season.
+fn restore_photo_clock_sim(
+    sim: &mut bta_world::Sim,
+    photo: &mut crate::gui::photo::PhotoState,
+) -> Option<SeasonState> {
+    let original = photo.original_season.take()?;
+    if sim.seasons != original {
+        sim.seasons = original;
+        sim.settle_sky_darkness();
+        sim.settle_fog_brightness();
+    }
+    Some(original)
 }
 
 /// Per-frame option state: `MIPMAP_LEVELS`/`MIPMAP_TYPE`, and `MOB_VARIANTS`
@@ -927,6 +957,76 @@ mod tests {
             std::fs::remove_file(&second)?;
             assert_eq!(reserve_screenshot(&dir, stamp)?.0, second);
             assert_eq!(std::fs::read(first)?, b"existing photo");
+            Ok(())
+        })();
+        std::fs::remove_dir_all(dir)?;
+        result
+    }
+
+    #[test]
+    fn photo_effects_follow_live_shader_and_intensity() {
+        let mut photo = crate::gui::photo::PhotoState::default();
+        photo.cycle_shader(false);
+        photo.cycle_shader(false);
+        photo.intensity = 0.4;
+        let mut effects = bta_render::FrameEffects::default();
+        apply_photo_effects(&mut effects, &photo, 720.0, 1.0);
+        assert_eq!(photo.shader_name(), "SILHOUETTE");
+        assert_eq!(effects.photo_shader, photo.shader);
+        assert!((effects.photo_intensity - photo.intensity).abs() < f32::EPSILON);
+        assert!(effects.photo_ortho.is_some());
+        photo.cycle_shader(true);
+        apply_photo_effects(&mut effects, &photo, 720.0, 1.0);
+        assert_eq!(effects.photo_shader, 0, "NONE disables the photo pass");
+    }
+
+    #[test]
+    fn photo_preview_clock_restores_before_save_and_next_session() -> Result<()> {
+        use bta_world::{Sim, World, WorldType};
+
+        let dir = std::env::temp_dir().join(format!(
+            "bta-photo-clock-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir)?;
+        let result = (|| -> Result<()> {
+            let world = World::create_new(&dir, "PhotoClock", 1, WorldType::Flat)?;
+            let mut sim = Sim::new(world)?;
+            sim.seasons = SeasonState::new(9_000);
+            let original = sim.seasons;
+            let mut photo = crate::gui::photo::PhotoState::default();
+            photo.time = 0.5;
+            photo.start_clock_preview();
+            let preview = write_photo_clock(&mut sim, &mut photo);
+            assert_eq!(preview.time, 12_000);
+            assert_eq!(sim.seasons.time, 12_000);
+            assert_eq!(photo.original_season, Some(original));
+
+            // Immediate close/quit restores before the session is saved.
+            let restored = restore_photo_clock_sim(&mut sim, &mut photo).expect("preview captured");
+            assert_eq!(restored, original);
+            assert_eq!(sim.seasons, original);
+            assert_eq!(photo.original_season, None);
+            sim.save_dirty_chunks()?;
+            drop(sim);
+
+            let reopened = Sim::new(World::open_save_dir(&dir)?)?;
+            assert_eq!(
+                reopened.seasons.time, original.time,
+                "preview time must not leak into the save"
+            );
+
+            // A later session starts from the restored clock, not leftover preview state.
+            let mut next = reopened;
+            let mut next_photo = crate::gui::photo::PhotoState::default();
+            next_photo.time = 0.25;
+            next_photo.start_clock_preview();
+            write_photo_clock(&mut next, &mut next_photo);
+            assert_eq!(next.seasons.time, 6_000);
+            restore_photo_clock_sim(&mut next, &mut next_photo);
+            assert_eq!(next.seasons.time, original.time);
             Ok(())
         })();
         std::fs::remove_dir_all(dir)?;

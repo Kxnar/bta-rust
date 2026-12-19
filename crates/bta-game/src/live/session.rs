@@ -403,6 +403,7 @@ impl LiveApp {
 
     pub(super) fn quit_to_title(&mut self) {
         tracing::info!("returning to title");
+        self.restore_photo_clock();
         self.audio.stop_music();
         self.launcher.config.extra.remove("show_collision_boxes");
         self.pause_save = None;
@@ -423,6 +424,7 @@ impl LiveApp {
     }
 
     pub(super) fn exit_app(&mut self, el: &ActiveEventLoop) {
+        self.restore_photo_clock();
         self.audio.stop_music();
         // Hide the window immediately so exiting feels instantaneous while
         // final world saves and GPU teardown complete cleanly before exit.

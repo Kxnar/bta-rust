@@ -220,6 +220,11 @@ impl PhotoState {
         *self.original_season.get_or_insert(original)
     }
 
+    #[cfg(test)]
+    pub(crate) fn start_clock_preview(&mut self) {
+        self.preview_clock = true;
+    }
+
     pub(crate) fn render_season(&self, original: SeasonState) -> SeasonState {
         let original = self.original_season.unwrap_or(original);
         if !self.preview_clock {
@@ -496,19 +501,15 @@ mod tests {
             assert_eq!(p.render_season(SeasonState::new(0)).time, 6_014);
         }
         {
-            let mut fx = bta_render::FrameEffects::default();
             let mut p = PhotoState::default();
             p.cycle_shader(false);
             p.cycle_shader(false);
             p.intensity = 0.4;
-            fx.photo_shader = p.shader;
-            fx.photo_intensity = p.intensity;
             assert_eq!(p.shader_name(), "SILHOUETTE");
-            assert_eq!(fx.photo_shader, 2);
-            assert!((fx.photo_intensity - 0.4).abs() < f32::EPSILON);
+            assert_eq!(p.shader, 2);
+            assert!((p.intensity - 0.4).abs() < f32::EPSILON);
             p.cycle_shader(true);
-            fx.photo_shader = p.shader;
-            assert_eq!(fx.photo_shader, 0, "NONE disables the photo pass");
+            assert_eq!(p.shader, 0, "NONE disables the photo pass");
         }
         {
             use std::time::Duration;

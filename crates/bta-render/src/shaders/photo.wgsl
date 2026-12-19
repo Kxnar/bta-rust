@@ -5,7 +5,8 @@ struct Photo {
     shader: u32,
     intensity: f32,
     srgb: u32,
-    _pad: u32,
+    /// `RenderScale.useLinearFiltering`: 1x/2x/4x sample depth with GL_LINEAR.
+    linear_depth: u32,
     window: vec2f,
     _pad2: vec2f,
 }
@@ -36,10 +37,25 @@ fn color_uv(uv: vec2f) -> vec3f {
     return display_rgb(textureSampleLevel(colortex0, photo_sampler, uv, 0.0).rgb);
 }
 
+fn reversed_depth_at(pixel: vec2i, size: vec2i) -> f32 {
+    return textureLoad(depthtex0, clamp(pixel, vec2i(0), size - 1), 0);
+}
+
 fn java_depth_uv(uv: vec2f) -> f32 {
     let size = vec2i(textureDimensions(depthtex0));
-    let pixel = clamp(vec2i(uv * vec2f(size)), vec2i(0), size - 1);
-    return 1.0 - textureLoad(depthtex0, pixel, 0);
+    if photo.linear_depth == 0u {
+        let pixel = clamp(vec2i(uv * vec2f(size)), vec2i(0), size - 1);
+        return 1.0 - reversed_depth_at(pixel, size);
+    }
+    // Match `texture(depthtex0, uv)` with GL_LINEAR and GL_CLAMP_TO_EDGE.
+    let coord = uv * vec2f(size) - 0.5;
+    let base = vec2i(floor(coord));
+    let f = fract(coord);
+    let d00 = 1.0 - reversed_depth_at(base, size);
+    let d10 = 1.0 - reversed_depth_at(base + vec2i(1, 0), size);
+    let d01 = 1.0 - reversed_depth_at(base + vec2i(0, 1), size);
+    let d11 = 1.0 - reversed_depth_at(base + vec2i(1, 1), size);
+    return mix(mix(d00, d10, f.x), mix(d01, d11, f.x), f.y);
 }
 
 fn java_depth_at(tex_coords: vec2f, offset: vec2f) -> f32 {
@@ -62,6 +78,11 @@ fn get_blur(tex_coords: vec2f, q: i32) -> vec3f {
 }
 
 fn tiltshift_blur(tex_coords: vec2f, r: f32) -> vec3f {
+    // Java `getBlur(0)` divides by `pow(0, 1.975)` and yields NaN. Odd windows
+    // put a pixel on the exact center, where `blurFactor * 15` is 0.
+    if r <= 0.0 {
+        return color_uv(tex_coords);
+    }
     let rr = r * r;
     let w0 = 0.3780 / pow(r, 1.975);
     var col = vec3f(0.0);

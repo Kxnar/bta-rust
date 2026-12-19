@@ -1,5 +1,5 @@
-use anyhow::{Context, Result, ensure};
-use bta_assets::{PreparedAssets, paths};
+use anyhow::{ensure, Context, Result};
+use bta_assets::{paths, PreparedAssets};
 use bta_render::{BtaRenderer, Frame, FrameCamera, RendererConfig, UiDrawList};
 use bta_world::{BlockTable, ChunkPos, World, WorldType};
 use glam::{DVec3, Vec3};
@@ -216,8 +216,8 @@ fn fixture_section() -> bta_world::SectionNeighborhood {
 }
 
 fn check_mesher(assets: &PreparedAssets, table: &BlockTable) {
-    use bta_render::{MeshOptions, mesher::mesh_section};
-    use bta_world::{ChunkSection, ids::*};
+    use bta_render::{mesher::mesh_section, MeshOptions};
+    use bta_world::{ids::*, ChunkSection};
     let mut n = fixture_section();
     let mut s = ChunkSection::new(0);
     s.sky_light.fill(0xff);
@@ -296,11 +296,10 @@ fn check_mesher(assets: &PreparedAssets, table: &BlockTable) {
         (2.0001, 0.9999),
         (1.9999, 1.0001),
     ] {
-        assert!(
-            m.custom_translucent
-                .iter()
-                .any(|v| { (v.pos[0] - x).abs() < 1e-6 && (v.pos[2] - z).abs() < 1e-6 })
-        );
+        assert!(m
+            .custom_translucent
+            .iter()
+            .any(|v| { (v.pos[0] - x).abs() < 1e-6 && (v.pos[2] - z).abs() < 1e-6 }));
     }
     let tops: Vec<f32> = m
         .custom_translucent
@@ -423,7 +422,7 @@ fn check_material_masks(
     assets: &PreparedAssets,
     blocks: &BlockTable,
 ) -> Result<()> {
-    use bta_world::{ChunkData, ChunkSection, SectionPos, ids::GRASS, lighting::LightmapHelper};
+    use bta_world::{ids::GRASS, lighting::LightmapHelper, ChunkData, ChunkSection, SectionPos};
     let ore = assets
         .block_by_name("minecraft:block/ore_nethercoal_basalt")
         .context("missing nethercoal basalt fixture")?;
@@ -504,8 +503,8 @@ fn check_material_masks(
 /// (1 - source_alpha). This exercises the translucent/depth pipeline on the GPU.
 fn check_water(renderer: &mut BtaRenderer, blocks: &BlockTable) -> Result<()> {
     use bta_world::{
-        ChunkData, ChunkSection,
         ids::{FLUID_WATER_STILL, SAND, STONE},
+        ChunkData, ChunkSection,
     };
     let mut sample = |bed, wet, gamma| -> Result<[u8; 3]> {
         let mut chunk = ChunkData::default();
@@ -585,11 +584,9 @@ fn check_ui_and_sky(renderer: &mut BtaRenderer, assets: &PreparedAssets) -> Resu
     let gui = &assets.gui_sprites;
     assert!(gui.title_backgrounds.len() >= 33);
     renderer.set_title_backdrop(32)?;
-    assert!(
-        renderer
-            .set_title_backdrop(gui.title_backgrounds.len())
-            .is_err()
-    );
+    assert!(renderer
+        .set_title_backdrop(gui.title_backgrounds.len())
+        .is_err());
     let mut ui = UiDrawList::new();
     ui.sprite(UiSprite::TitleBackdrop, 0., 0., 1280., 720., [255; 4]);
     renderer.render_frame(&frame, &ui)?;
@@ -660,9 +657,9 @@ fn capture_parity(
 ) -> Result<()> {
     use bta_render::{FrameWorld, UiSprite};
     use bta_world::{
-        BlockPos,
         entities::{Entities, EntityKind, MobKind},
         ids::{GRASS, TORCH_COAL},
+        BlockPos,
     };
     let mut frame = view.clone();
     frame.world.season.time = 9800;
@@ -1624,8 +1621,8 @@ fn vulkan_scene_doors_and_capes() -> Result<()> {
         assert_eq!(stats.drawn_quads, 0);
     }
     {
-        use bta_render::{MeshOptions, mesher::mesh_section};
-        use bta_world::{BlockPos, ChunkSection, physics::selection_bounds_at};
+        use bta_render::{mesher::mesh_section, MeshOptions};
+        use bta_world::{physics::selection_bounds_at, BlockPos, ChunkSection};
         if paths::current_cache_dir(&paths::version_root()).is_none() {
             return Ok(());
         }
@@ -1761,7 +1758,7 @@ fn vulkan_scene_doors_and_capes() -> Result<()> {
 #[test]
 #[ignore = "disposable save and headless Vulkan map comparison"]
 fn held_map_pages() -> Result<()> {
-    use bta_world::{InputFrame, ItemStack, Sim, sim::maps::MAP};
+    use bta_world::{sim::maps::MAP, InputFrame, ItemStack, Sim};
     let assets = Arc::new(PreparedAssets::load_default()?);
     let mut renderer = BtaRenderer::new_headless(
         assets,
@@ -1911,13 +1908,12 @@ fn held_map_pages() -> Result<()> {
     })?;
     assert!(sim.held_map().is_none());
     assert_eq!(sim.inventory.held().unwrap().count, 1);
-    assert!(
-        sim.inventory
-            .slots
-            .iter()
-            .flatten()
-            .any(|s| s.id == MAP && s.meta == 1 && s.data.get().contains_key("initialized"))
-    );
+    assert!(sim
+        .inventory
+        .slots
+        .iter()
+        .flatten()
+        .any(|s| s.id == MAP && s.meta == 1 && s.data.get().contains_key("initialized")));
     Ok(())
 }
 
@@ -2098,5 +2094,65 @@ fn photo_mode_outline2_and_sepia_captures() -> Result<()> {
     renderer.render_frame(&frame, &ui)?;
     let none = renderer.capture_offscreen_rgba()?.2;
     assert_eq!(baseline, none, "NONE disables the photo pass");
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "slow headless Vulkan GPU test; run with --ignored or gate.py --parity"]
+fn photo_mode_tiltshift_odd_resolution_keeps_center() -> Result<()> {
+    if paths::current_cache_dir(&paths::version_root()).is_none() {
+        return Ok(());
+    }
+    let assets = Arc::new(PreparedAssets::load_default()?);
+    let (width, height) = (321, 181);
+    let mut renderer = BtaRenderer::new_headless(
+        assets,
+        RendererConfig {
+            width,
+            height,
+            clouds: false,
+            ..Default::default()
+        },
+    )?;
+    let mut world = World::new(1, WorldType::Flat);
+    world.ensure_chunk(ChunkPos::default())?;
+    let camera = FrameCamera {
+        camera_pos: DVec3::new(8.0, 18.0, 8.0),
+        forward: Vec3::new(0.0, -0.6, -0.8).normalize(),
+        ..Default::default()
+    };
+    renderer.flush_all_meshes(&mut world, camera.camera_pos)?;
+    let mut frame = Frame {
+        camera,
+        world: bta_render::FrameWorld {
+            source: Some(&world),
+            season: bta_world::SeasonState::new(6000),
+            ..Default::default()
+        },
+        effects: bta_render::FrameEffects {
+            photo_ortho: Some(bta_render::OrthoCamera {
+                half_height: 16.0,
+                fog_multiplier: 1.0,
+            }),
+            ..Default::default()
+        },
+    };
+    let ui = UiDrawList::new();
+    renderer.render_frame(&frame, &ui)?;
+    let baseline = renderer.capture_offscreen_rgba()?.2;
+    frame.effects.photo_shader = 4;
+    frame.effects.photo_intensity = 1.0;
+    renderer.render_frame(&frame, &ui)?;
+    let tilted = renderer.capture_offscreen_rgba()?.2;
+    let cx = width as usize / 2;
+    let cy = height as usize / 2;
+    let i = (cy * width as usize + cx) * 4;
+    assert_eq!(
+        baseline[i..i + 3],
+        tilted[i..i + 3],
+        "TILTSHIFT radius 0 at the odd-resolution center must keep the source pixel"
+    );
+    assert_ne!(baseline, tilted, "TILTSHIFT must still blur the edges");
     Ok(())
 }

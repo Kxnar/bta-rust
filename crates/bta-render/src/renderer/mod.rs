@@ -174,7 +174,7 @@ pub(crate) struct PhotoUniforms {
     shader: u32,
     intensity: f32,
     srgb: u32,
-    pad: u32,
+    linear_depth: u32,
     window: [f32; 2],
     pad2: [f32; 2],
 }
@@ -1138,7 +1138,7 @@ impl BtaRenderer {
                     shader: u32::from(effects.photo_shader),
                     intensity: effects.photo_intensity,
                     srgb: u32::from(g.format().is_srgb()),
-                    pad: 0,
+                    linear_depth: u32::from(linear_display_filter(self.config.render_scale)),
                     window: [width as f32, height as f32],
                     pad2: [0.; 2],
                 }),

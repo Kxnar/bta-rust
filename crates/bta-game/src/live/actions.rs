@@ -136,6 +136,7 @@ impl LiveApp {
                     {
                         session.cancel_attack_until_release = true;
                     }
+                    self.restore_photo_clock();
                     self.gui.stack.clear();
                 }
                 Action::Respawn => self.queue(InputCommand::Respawn),
