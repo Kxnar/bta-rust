@@ -1936,7 +1936,9 @@ fn piston_and_brazier_gui_icons_match_java_model_projection() -> Result<()> {
     };
     let mut renderer = BtaRenderer::new_headless(assets.clone(), cfg)?;
     let mut ui = UiDrawList::new();
-    ui.rect([0., 0., 192., 48.], [0, 0, 0, 255]);
+    // Distinct from every sampled icon texel, so a blank icon cannot pass.
+    let background = [36, 54, 78, 255];
+    ui.rect([0., 0., 192., 48.], background);
     for (i, id) in [520_u16, 521, 524, 631].into_iter().enumerate() {
         let slot = bta_render::SlotRect {
             x: 8. + i as f32 * 46.,
@@ -1951,18 +1953,63 @@ fn piston_and_brazier_gui_icons_match_java_model_projection() -> Result<()> {
         let i = ((y * 192 + x) * 4) as usize;
         [pixels[i], pixels[i + 1], pixels[i + 2], pixels[i + 3]]
     };
-    for (i, id) in [520_u16, 521, 524, 631].into_iter().enumerate() {
-        let opaque = (0..32)
-            .flat_map(|dy| (0..32).map(move |dx| (dx, dy)))
-            .filter(|&(dx, dy)| sample(8 + i as u32 * 46 + dx, 8 + dy)[3] > 200)
-            .count();
-        assert!(opaque > 200, "block {id} GUI icon coverage {opaque}");
+    // Interior RGB from the pinned Java 8.0.1 InvSpriteDumper icons. Each
+    // sample sits inside a 3x3 opaque neighborhood and distinguishes faces,
+    // UV orientation, or the filled brazier bowl.
+    let checks: [(u16, &[(u32, u32, [u8; 3])]); 4] = [
+        (
+            520,
+            &[
+                (16, 6, [110, 110, 110]),
+                (10, 16, [65, 65, 65]),
+                (22, 16, [74, 61, 36]),
+                (24, 20, [57, 46, 27]),
+                (18, 12, [122, 94, 51]),
+            ],
+        ),
+        (
+            521,
+            &[
+                (16, 6, [110, 110, 110]),
+                (10, 16, [65, 65, 65]),
+                (22, 16, [53, 59, 32]),
+                (24, 20, [54, 61, 36]),
+                (16, 24, [51, 37, 21]),
+            ],
+        ),
+        (
+            524,
+            &[
+                (16, 6, [192, 190, 190]),
+                (8, 20, [120, 120, 120]),
+                (10, 16, [37, 37, 37]),
+                (22, 16, [30, 30, 30]),
+                (16, 16, [20, 20, 20]),
+            ],
+        ),
+        (
+            631,
+            &[
+                (16, 22, [80, 80, 80]),
+                (10, 16, [91, 91, 91]),
+                (8, 20, [47, 47, 47]),
+                (24, 20, [33, 33, 33]),
+                (17, 18, [63, 63, 63]),
+            ],
+        ),
+    ];
+    for (i, (id, samples)) in checks.into_iter().enumerate() {
+        let origin_x = 8 + i as u32 * 46;
+        let origin_y = 8;
+        for &(x, y, rgb) in samples {
+            let pixel = sample(origin_x + x, origin_y + y);
+            assert_eq!(
+                &pixel[..3],
+                &rgb,
+                "block {id} GUI icon at ({x},{y}) {pixel:?} != Java {rgb:?}"
+            );
+        }
+        assert_eq!(sample(origin_x, origin_y), background);
     }
-    // The Java brazier bowl is a filled isometric vessel, not a hollow frame.
-    let bowl = sample(8 + 3 * 46 + 16, 24);
-    assert!(
-        bowl[3] > 200 && bowl[0] > 20,
-        "brazier icon fills the bowl instead of leaving a hollow frame: {bowl:?}"
-    );
     Ok(())
 }

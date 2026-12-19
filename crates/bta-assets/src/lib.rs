@@ -437,38 +437,6 @@ impl PreparedAssets {
         Some(display.get(context).copied().unwrap_or_default())
     }
 
-    /// GUI pose for a JSON block model: pack override, otherwise the item
-    /// `gui` transform exported from `ItemModelBlock.getDisplayPos("gui")`.
-    pub fn block_gui_display(
-        &self,
-        visual: &BlockVisual,
-        block_id: u16,
-    ) -> Option<models::ModelDisplayPos> {
-        if let Some(pose) = self.pack_block_display(visual, "gui") {
-            return Some(pose);
-        }
-        self.visuals.model(visual)?;
-        if let Some(transform) = self
-            .registry
-            .item_models
-            .iter()
-            .find(|model| model.item_id == block_id)
-            .and_then(|model| model.gui_transform.as_ref())
-        {
-            return Some(models::ModelDisplayPos {
-                // The exporter stores `DisplayPos` translations, already divided by 16.
-                translation: transform.translation.map(|value| value * 16.),
-                rotation: transform.rotation,
-                scale: transform.scale,
-            });
-        }
-        Some(models::ModelDisplayPos {
-            rotation: [30., 225., 0.],
-            scale: [0.625; 3],
-            ..Default::default()
-        })
-    }
-
     fn model_extras(&self) -> &models::BlockModelExtras {
         self.model_extras.wait()
     }
