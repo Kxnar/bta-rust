@@ -97,14 +97,12 @@ impl Launcher {
         {
             let launcher = cx.weak_entity();
             window.on_window_should_close(cx, move |window, cx| {
-                if launcher
-                    .upgrade()
-                    .is_some_and(|ui| ui.read(cx).status.is_some())
-                {
-                    window.minimize_window();
-                    return false;
-                }
-                true
+                allow_linux_close(
+                    launcher
+                        .upgrade()
+                        .is_some_and(|ui| ui.read(cx).status.is_some()),
+                    || window.minimize_window(),
+                )
             });
         }
         let mut ui = Self {
@@ -398,6 +396,18 @@ fn nav(text: &'static str) -> gpui::Stateful<gpui::Div> {
         .child(text)
 }
 
+// Native close requests go through `on_window_should_close`. `Window::remove_window`
+// skips that callback, so the in-app Close control must apply the same policy.
+#[cfg(target_os = "linux")]
+fn allow_linux_close(busy: bool, minimize: impl FnOnce()) -> bool {
+    if busy {
+        minimize();
+        false
+    } else {
+        true
+    }
+}
+
 fn bevel() -> gpui::Div {
     div()
         .flex()
@@ -412,32 +422,35 @@ fn edge() -> gpui::Div {
 
 impl Render for Launcher {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let top = bevel()
-            .flex_none()
+        let top_bar = div()
+            .flex()
+            .h(px(48.))
+            .items_center()
+            .px_5()
+            .font_weight(FontWeight::BOLD)
+            .child(img(self.flower.clone()).size(px(36.)))
             .child(
                 div()
-                    .flex()
-                    .h(px(48.))
-                    .items_center()
-                    .px_5()
-                    .font_weight(FontWeight::BOLD)
-                    .child(img(self.flower.clone()).size(px(36.)))
-                    .child(
-                        div()
-                            .ml_3()
-                            .flex_1()
-                            .text_size(px(20.))
-                            .child("Better than Adventure!"),
-                    )
-                    .child(nav("Website").on_click(|_, _, cx| cx.open_url(SITE)))
-                    .child(nav("Help").on_click(cx.listener(|ui, _, _, cx| {
-                        if ui.status.is_none() {
-                            ui.panel = Some(Panel::Setup(HELP));
-                            cx.notify();
-                        }
-                    }))),
+                    .ml_3()
+                    .flex_1()
+                    .text_size(px(20.))
+                    .child("Better than Adventure!"),
             )
-            .child(edge());
+            .child(nav("Website").on_click(|_, _, cx| cx.open_url(SITE)))
+            .child(nav("Help").on_click(cx.listener(|ui, _, _, cx| {
+                if ui.status.is_none() {
+                    ui.panel = Some(Panel::Setup(HELP));
+                    cx.notify();
+                }
+            })));
+        #[cfg(target_os = "linux")]
+        let top_bar = top_bar.child(nav("Close").on_click(cx.listener(|ui, _, window, _| {
+            // Idle closes; preparing or playing minimises so the AppImage stays mounted.
+            if allow_linux_close(ui.status.is_some(), || window.minimize_window()) {
+                window.remove_window();
+            }
+        })));
+        let top = bevel().flex_none().child(top_bar).child(edge());
         let scene = div()
             .relative()
             .w_full()
@@ -634,4 +647,20 @@ fn main() {
         }
         cx.activate(true);
     });
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn linux_close_matches_native_busy_policy() {
+        let mut idle_minimized = false;
+        assert!(allow_linux_close(false, || idle_minimized = true));
+        assert!(!idle_minimized);
+
+        let mut busy_minimized = false;
+        assert!(!allow_linux_close(true, || busy_minimized = true));
+        assert!(busy_minimized);
+    }
 }
