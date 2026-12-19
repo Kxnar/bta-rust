@@ -62,6 +62,36 @@ fn png(bytes: &[u8]) -> Arc<Image> {
     Arc::new(Image::from_bytes(ImageFormat::Png, bytes.to_vec()))
 }
 
+fn footer_update_label(available: bool, checking: bool, checked: bool) -> &'static str {
+    if available {
+        "Update now"
+    } else if checking {
+        "Checking…"
+    } else if checked {
+        "Up to date"
+    } else {
+        "Check for updates"
+    }
+}
+
+fn apply_checked(
+    checking: &mut bool,
+    checked: &mut bool,
+    available: &mut Option<update::Release>,
+    panel: &mut Option<Panel>,
+    idle: bool,
+    result: Result<Option<update::Release>, String>,
+    manual: bool,
+) {
+    *checking = false;
+    *checked = result.is_ok();
+    match result {
+        Ok(release) => *available = release,
+        Err(_) if manual && idle => *panel = Some(Panel::Update),
+        _ => {}
+    }
+}
+
 // Keep website artwork out of the repository and release payload. A first
 // launch without a connection simply shows the landscape.
 fn website_logo() -> anyhow::Result<Vec<u8>> {
@@ -163,13 +193,15 @@ impl Launcher {
         match e {
             Event::Logo(bytes) => self.title = Some(png(&bytes)),
             Event::Checked(result, manual) => {
-                self.checking = false;
-                self.checked = manual && result.is_ok();
-                match result {
-                    Ok(release) => self.available = release,
-                    Err(_) if manual && self.status.is_none() => self.panel = Some(Panel::Update),
-                    _ => {}
-                }
+                apply_checked(
+                    &mut self.checking,
+                    &mut self.checked,
+                    &mut self.available,
+                    &mut self.panel,
+                    self.status.is_none(),
+                    result,
+                    manual,
+                );
             }
             Event::Updated => cx.quit(),
             Event::Progress(p) => self.status = Some(format!("Updating… {p}%")),
@@ -533,15 +565,7 @@ impl Render for Launcher {
                     .child(self.status.clone().unwrap_or_else(|| "Play".into())),
             )
             .child(edge());
-        let update = if self.available.is_some() {
-            "Update now"
-        } else if self.checking {
-            "Checking…"
-        } else if self.checked {
-            "Up to date"
-        } else {
-            "Check for updates"
-        };
+        let update = footer_update_label(self.available.is_some(), self.checking, self.checked);
         let footer = div()
             .flex_none()
             .flex()
@@ -634,4 +658,97 @@ fn main() {
         }
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn after_check(
+        result: Result<Option<update::Release>, String>,
+        manual: bool,
+        idle: bool,
+    ) -> (
+        bool,
+        bool,
+        Option<update::Release>,
+        Option<Panel>,
+        &'static str,
+    ) {
+        let mut checking = true;
+        let mut checked = false;
+        let mut available = None;
+        let mut panel = None;
+        apply_checked(
+            &mut checking,
+            &mut checked,
+            &mut available,
+            &mut panel,
+            idle,
+            result,
+            manual,
+        );
+        let label = footer_update_label(available.is_some(), checking, checked);
+        (checking, checked, available, panel, label)
+    }
+
+    #[test]
+    fn automatic_success_on_latest_shows_up_to_date() {
+        let (checking, checked, available, panel, label) = after_check(Ok(None), false, true);
+        assert!(!checking);
+        assert!(checked);
+        assert!(available.is_none());
+        assert!(panel.is_none());
+        assert_eq!(label, "Up to date");
+    }
+
+    #[test]
+    fn automatic_failure_keeps_check_for_updates_without_error_panel() {
+        let (checking, checked, available, panel, label) =
+            after_check(Err("offline".into()), false, true);
+        assert!(!checking);
+        assert!(!checked);
+        assert!(available.is_none());
+        assert!(panel.is_none());
+        assert_eq!(label, "Check for updates");
+    }
+
+    #[test]
+    fn manual_success_still_shows_up_to_date() {
+        let (_, checked, _, panel, label) = after_check(Ok(None), true, true);
+        assert!(checked);
+        assert!(panel.is_none());
+        assert_eq!(label, "Up to date");
+    }
+
+    #[test]
+    fn manual_failure_still_opens_the_error_panel() {
+        let (_, checked, _, panel, label) = after_check(Err("offline".into()), true, true);
+        assert!(!checked);
+        assert!(matches!(panel, Some(Panel::Update)));
+        assert_eq!(label, "Check for updates");
+    }
+
+    #[test]
+    fn busy_manual_failure_does_not_replace_status_with_error_panel() {
+        let (_, _, _, panel, _) = after_check(Err("offline".into()), true, false);
+        assert!(panel.is_none());
+    }
+
+    #[test]
+    fn available_update_keeps_update_now_ahead_of_checked() {
+        let (_, checked, available, panel, label) =
+            after_check(Ok(Some(update::test_release())), false, true);
+        assert!(checked);
+        assert!(available.is_some());
+        assert!(panel.is_none());
+        assert_eq!(label, "Update now");
+        assert_eq!(footer_update_label(true, true, true), "Update now");
+        assert_eq!(footer_update_label(false, true, true), "Checking…");
+        assert_eq!(footer_update_label(false, false, true), "Up to date");
+        assert_eq!(
+            footer_update_label(false, false, false),
+            "Check for updates"
+        );
+    }
 }

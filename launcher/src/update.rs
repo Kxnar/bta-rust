@@ -71,6 +71,15 @@ pub(super) struct Release {
     sha: String,
 }
 
+#[cfg(test)]
+pub(super) fn test_release() -> Release {
+    Release {
+        tag: "v8.0.1-b12".into(),
+        bytes: 1,
+        sha: "0".repeat(64),
+    }
+}
+
 fn current() -> Version {
     Version::parse_str(env!("CARGO_PKG_VERSION")).expect("valid X.Y.Z-bN package version")
 }
